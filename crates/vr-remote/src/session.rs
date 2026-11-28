@@ -996,6 +996,31 @@ impl Stream {
     pub fn cancel(&self) {
         self.session.sh.cancel_stream(self.id);
     }
+
+    /// A handle that cancels this stream from another thread, also while this one waits in
+    /// [`Stream::recv`] (a search's cancel flag, a git shutdown).
+    pub fn canceller(&self) -> Canceller {
+        Canceller {
+            sh: Arc::downgrade(&self.session.sh),
+            id: self.id,
+        }
+    }
+}
+
+/// Cancels one stream from any thread. Holds no session alive; once the stream has its answer
+/// (stream ids are never reused) or the session is gone, `cancel` does nothing.
+#[derive(Clone)]
+pub struct Canceller {
+    sh: Weak<Shared>,
+    id: u32,
+}
+
+impl Canceller {
+    pub fn cancel(&self) {
+        if let Some(sh) = self.sh.upgrade() {
+            sh.cancel_stream(self.id);
+        }
+    }
 }
 
 impl Drop for Stream {

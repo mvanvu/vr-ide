@@ -82,6 +82,30 @@ impl FileIndex {
         }
     }
 
+    /// An index of a listing made elsewhere (the remote helper's file list), shaped as
+    /// [`FileIndex::build_roots`] shapes a local walk: `roots` as `(folder, name)` in order,
+    /// `files` relative — behind the root's name when there are several roots — in listing
+    /// order, and `truncated` when the listing stopped at a cap.
+    pub fn from_listing(
+        roots: Vec<(PathBuf, String)>,
+        files: Vec<PathBuf>,
+        truncated: bool,
+    ) -> Self {
+        let first = roots.first().map(|r| r.0.clone()).unwrap_or_default();
+        let mut index = if roots.len() > 1 {
+            FileIndex {
+                root: first,
+                files,
+                truncated: false,
+                roots,
+            }
+        } else {
+            FileIndex::from_paths(first, files)
+        };
+        index.truncated = truncated;
+        index
+    }
+
     pub fn root(&self) -> &Path {
         &self.root
     }
