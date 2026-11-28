@@ -264,3 +264,74 @@ Artifacts: qa-artifacts/R4/qc/ (recheck-test.txt, harness-run2.txt).
 Note: the dev `dist/` and cache copies are now skipped on mismatch, only the two packaged locations refuse; consistent with the doc comment and tests.
 
 QC R4 post-merge: cargo build --workspace pass, builds:: 44 passed 0 failed, fmt --check + clippy -D warnings pass (exit codes in qa-artifacts/R4/qc/pm-rc.txt).
+
+## QC R9
+Engine: cargo test + scratch harness crate (`qa-artifacts/R9/qc/`, outside the tree, path dep on vr-git) + strace. Tools: Bash, Read, Write; no browser needed.
+| Check | Result | Evidence |
+|---|---|---|
+| `run-heavy.sh cargo test -p vr-git` | pass | lib 28, exec 5, fence 5, read 14, security 27, worker 9 ok, bench 1 ignored; 0 failed |
+| check_args, 24 hostile vectors (`-c core.pager=sh`, `--exec-path=/tmp`, `log --output=/tmp/x`, `fetch`, `push`, `config --global`, `config core.autocrlf true`, `-C /etc status`, `ext::sh -c id` remote, `--upload-pack=x`, NUL in word and path, abs/`..` path, `--contents /etc/passwd`, `--ext-diff`, `cat-file --textconv`, non-oid cat-file, empty) | pass | every one refused, `HOSTILE_ACCEPTED=0` (run.log) |
+| Real temp repo through LocalRunner / Repo | pass | `Repo::discover` + head (main), rev-parse, ls-files, ls-tree, check-attr, config --get, blame --porcelain via stdin all ran with code 0 and real output; `fetch` through the runner returns `Refused` without spawning |
+| Fence armed on another dir, `LocalRunner::run` status-class call in a decoy repo, `strace -f -e execve` | pass | result `Err(Io("remote path used on the local disk"))`; strace.log holds only the harness's own execve, no git execve |
+Artifacts: qa-artifacts/R9/qc/{run.log,strace.log,src/main.rs}. Temp dirs under /tmp removed. No file added or edited in any project tree (git status of the worktree unchanged by QC).
+Observation (not a defect): `rev-parse` accepts `--short`/`--verify` etc. in any order and combination; harmless since all are read-only words.
+
+## Rule check R9
+| Rule | Status | Evidence |
+|---|---|---|
+| AC-R12 (seam part) | pass | tests/exec.rs 5 ok; real repo reads answer through LocalRunner/Repo |
+| SEC-R22 | pass | 24/24 hostile argv refused; runner refuses before spawn |
+| SEC-R8 | pass | fence.rs 5 ok; strace: no git execve with fence armed on another dir |
+| BASE-5/10 | pass | heavy commands via run-heavy.sh |
+| BASE-14 | pass | no polling |
+| BASE-15 | pass | stopped nothing |
+| BASE-17 | pass | no DB/app data; temp dirs removed |
+| BASE-18 | pass | no agents |
+| BASE-19 | pass | results recorded as checked |
+| BASE-50 | pass | no project file touched; harness only under $TEAM_WS/qa-artifacts |
+
+## QC R8
+Verdict: QC_FAIL R8. Engines: cargo test (via run-heavy.sh), a scratch Rust harness plus `strace -f`. No browser (no UI). Tree `/home/rainy/DEV/vr-ide/.claude/worktrees/agent-acac31ed0a7b0fd3f` (uncommitted R8).
+
+Tests (log `qa-artifacts/R8/qc/tests.log`):
+- `cargo test -p vr-fs --features test-util`: lib 70 passed / 1 ignored, fence 7, place 5, racing_writer 2. EXIT 0.
+- `cargo test -p vr-search`: lib 43 / 1 ignored, fence 6, racing_writer 2. EXIT 0.
+- `cargo test -p vr-core`: lib 170 / 2 ignored, fence 13. EXIT 0.
+- AC-R6 and AC-R7 are exercised by the conformance suite on LocalFs inside the vr-fs lib run (70 passed); no extra check added.
+
+Scratch harness (outside the tree: `qa-artifacts/R8/qc/`, `src/main.rs`, binary `target/debug/r8qc`). It arms the fence on `allowed/`, then drives each zone with create_file/create_dir, rename, copy (both ways), move_to, FakeTrash and LocalFs.delete, LocalFs.save_doc(As), open_doc, children, search_project/search_roots, plan_replace/plan_replace_roots + apply_replace, and the four safe_replace functions. Zones: `decoy/` (outside), `allowed/link` (symlink inside allowed -> decoy), `allowed/work` (allowed). Output `run.out`, strace `strace.log` (`-f -e trace=openat,rename,renameat2,unlink,unlinkat,mkdir,mkdirat,linkat,open,creat,symlinkat,rmdir`), decoy before/after snapshots `decoy_{before,after}.{txt,sha}`.
+
+| Zone | Result |
+|---|---|
+| decoy (direct path), 18 ops | 18/18 refused. strace: 0 lines mention the decoy path. Decoy unchanged for this zone. |
+| allowed/work (inside allowed), 19 ops | 19/19 succeed (create, rename, copy, move, trash, save, search 5 matches, replace plan+apply, 4 safe_replace functions). |
+| allowed/link (symlink to decoy), 18 ops | 12 refused, 6 NOT refused (below). |
+
+Defects (all reproduce with `r8qc <base>`, fence armed on `<base>/allowed`, `<base>/allowed/link` -> `<base>/decoy`):
+1. D46 gap, major: `safe_replace::replace_if_unchanged`, `create_if_absent`, `exchange_files`, `rename_noreplace` return Ok and write into the decoy through the link. `fence_both` (`crates/vr-core/src/safe_replace.rs:315`) is lexical only (`fence::check`), so a link inside an allowed dir leads out. strace: `renameat2(".../allowed/s1.tmp", ".../allowed/link/d.txt", RENAME_EXCHANGE) = 0`, `renameat2(s2.tmp, link/sr_new.txt, RENAME_NOREPLACE) = 0`, same for `s3`, `s4`. Decoy after: `d.txt` content changed (sha differs), new `sr_new.txt`, `rn_new.txt`. Expected: refused, 0 writes. The vr-core test `safe_replace_write_functions_refuse_decoy_targets` only uses direct decoy paths, so it does not catch this.
+2. Document write/open through a link, major: `LocalFs.save_doc(SaveHow::As(allowed/link/saved_as.txt))` returns Ok and creates `decoy/saved_as.txt` (strace: `openat(".../allowed/link/.vr-ide-save-*.tmp", O_WRONLY|O_CREAT|O_EXCL)`, `renameat2(..., ".../allowed/link/saved_as.txt", RENAME_NOREPLACE) = 0`). `LocalFs.open_doc(allowed/link/a.txt)` returns Ok (reads the decoy). Root cause is the same lexical `fence::check` in `crates/vr-core/src/document.rs` (lines 123, 734-737, etc., R3 code reached from R8's LocalFs). If the plan makes Document's fence deliberately lexical, vr-fs must resolve before delegating; either way AC-R17 is not met for this path.
+3. Project replace plan reads through a link, minor/medium: `plan_replace` / `plan_replace_roots` on root `allowed/link` return previews with no error and open decoy files (strace: `openat(".../allowed/link/a.txt", O_RDONLY)`, `.../link/sub/b.txt`, `.../link/d.txt`, plus `openat(".../allowed/link", O_RDONLY)`). `apply_replace` then refuses, so no write, but the "0 opens on the decoy" criterion fails. `search_project`/`search_roots`/`children` on the link root are refused correctly.
+
+Fence refusals verified correct (also through the link): ops create/rename/copy/move_to, FakeTrash, LocalFs.delete, children, search_project, search_roots, apply_replace.
+
+Decoy after the run: direct-path zone untouched; the changes in `decoy_after.*` are all from defects 1 and 2 (`d.txt` replaced, `saved_as.txt`, `sr_new.txt`, `rn_new.txt` created). No file of the tree was added or edited by QC (`git -C <wt> status` identical to the dev state; no `rel.txt` in the worktree, `crates/vr-fs/` or the repo root). Harness and scratch base (`$scratchpad/r8base`) live outside every project tree.
+
+Suggested proposed test (not added, BASE-50): in `crates/vr-core/tests/fence.rs`, a link `allowed/link -> decoy` and the four safe_replace calls on `allowed/link/..`; in `crates/vr-fs/tests/fence.rs`, `save_doc(As)`/`open_doc` through the link; in `crates/vr-search/tests/fence.rs`, `plan_replace` with root = link.
+
+## Rule check R8
+| Rule | Status | Evidence |
+|---|---|---|
+| AC-R6 | pass | conformance suite on LocalFs, vr-fs lib 70 passed |
+| AC-R7 | pass | conformance suite on LocalFs, vr-fs lib 70 passed |
+| AC-R17 | fail | defects 1-3 above: writes/opens reach the decoy through a symlink inside an allowed dir (strace.log) |
+| D46 | fail | defect 1 (lexical `fence_both`) |
+| D47 | pass (not contradicted) | vr-core fence 13 passed; harness did not exercise watch_dirs through a link (dev test covers it) |
+| BASE-14 | pass | heavy runs through run-heavy.sh as background tasks, no polling loop |
+| BASE-15 | pass | nothing stopped |
+| BASE-17 | pass | no database or running app probed; scratch dir outside any tree |
+| BASE-19 | pass | results written as checked |
+| BASE-50 | pass | no file added/edited in any project tree; harness under `$TEAM_WS/qa-artifacts/R8/qc/` |
+
+QC_FAIL R8
+
+QC R9 post-merge (0f147f8): cargo build --workspace pass, cargo test -p vr-git 88 passed 0 failed (lib 28, exec 5, fence 5, read 14, security 27, worker 9; 1 bench ignored), fmt --check + clippy --workspace -D warnings pass (log qa-artifacts/R9/postmerge.log).

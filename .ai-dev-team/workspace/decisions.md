@@ -57,3 +57,6 @@
 - D54 (user, 13:30): "tử vi" = per-day from tables (good/bad day, ruling star, ages compatible/clashing with the day, travel direction) — no personal content.
 - D55 (user, 13:30): Vietnamese language for the whole IDE UI (welcome, F1 palette, menus, dialogs, notices, status bar, popups); language = "vi" in settings.toml and a /lang command switching live; README/docs stay English; code/comments stay English (CLAUDE.md).
 - D56 (user, 13:30): calendar and Vietnamese run in parallel with the remote work.
+- D57 (leader, 13:38; from the R9 review): R19 git_exec() returns a fresh handle per call with shutdown scoped to it; R13 follows the code (bare --git-dir allowed only as a rev-parse query word) and enforces the 256-byte HEAD limit server-side; R19 may cache canonical_lenient lookups.
+- D58 (leader, UI trade-off while away, 13:41; confirm-on-return): T7 menu on small terminals keeps a scroll offset so the selected row is always drawn (review option a); no row can be selected while hidden.
+- D59 (leader, 13:41; from the R8 review): WorkspaceFs::children takes the root too — children(root, dir, hidden, ignored) — amending 02_plan-remote.md for R17/R22; vr-core gets check_resolved / check_resolved_parent as the one fence-plus-resolved helper (no copies in other crates).
