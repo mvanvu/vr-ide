@@ -223,8 +223,9 @@ impl Remote {
         lock(&self.inner.subscribers).push(Box::new(f));
     }
 
-    /// The live session and its generation, for a PTY start that takes a [`PtyTicket`].
-    pub(crate) fn session_for_pty(&self) -> Result<(Session, u64), RemoteError> {
+    /// The live session and its generation (a PTY start takes a [`PtyTicket`] for it; a request
+    /// built from root ids goes out only on the session it read them under, see `fs::Live`).
+    pub(crate) fn live_session(&self) -> Result<(Session, u64), RemoteError> {
         let link = lock(&self.inner.link);
         match link.state {
             LinkState::Connected => Ok((link.session.clone(), link.generation)),

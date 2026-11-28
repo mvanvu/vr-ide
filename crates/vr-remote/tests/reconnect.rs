@@ -17,7 +17,7 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -62,13 +62,70 @@ impl Clock for FakeClock {
 struct Counting {
     inner: UnixStream,
     n: Arc<AtomicU64>,
+    hold: Option<Arc<Hold>>,
 }
 
 impl Read for Counting {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let got = self.inner.read(buf)?;
         self.n.fetch_add(got as u64, Ordering::SeqCst);
+        if let Some(h) = &self.hold
+            && got > 0
+            && h.armed.swap(false, Ordering::SeqCst)
+        {
+            h.wait(got as u64);
+        }
         Ok(got)
+    }
+}
+
+/// A gate the test opens: each [`wait`](Hold::wait) is recorded and blocks until then.
+#[derive(Default)]
+struct Hold {
+    /// Set when the next read of a helper is to be held (see [`Counting`]).
+    armed: AtomicBool,
+    st: Mutex<(bool, Vec<u64>)>,
+    cv: Condvar,
+}
+
+impl Hold {
+    fn wait(&self, n: u64) {
+        let mut st = self.st.lock().unwrap();
+        st.1.push(n);
+        self.cv.notify_all();
+        while !st.0 {
+            st = self.cv.wait(st).unwrap();
+        }
+    }
+
+    fn open(&self) {
+        self.st.lock().unwrap().0 = true;
+        self.cv.notify_all();
+    }
+
+    /// Waits until `count` callers are held; what each reported.
+    fn until_held(&self, count: usize) -> Vec<u64> {
+        let end = Instant::now() + T;
+        let mut st = self.st.lock().unwrap();
+        while st.1.len() < count {
+            let left = end.saturating_duration_since(Instant::now());
+            assert!(
+                !left.is_zero(),
+                "only {} of {count} held in time",
+                st.1.len()
+            );
+            st = self.cv.wait_timeout(st, left).unwrap().0;
+        }
+        st.1.clone()
+    }
+}
+
+/// Opens the hold when the test ends, also by a panic, so no held thread is left behind.
+struct Opener(Arc<Hold>);
+
+impl Drop for Opener {
+    fn drop(&mut self) {
+        self.0.open();
     }
 }
 
@@ -122,6 +179,8 @@ struct TestConnector {
     /// Every launch fails with this.
     always: Option<ConnectError>,
     /// The `uid` the next helper reports is moved by this (a uid change on the host).
+    /// Holds the first read of the next helper after its handshake (the fence request).
+    hold: Option<Arc<Hold>>,
     uid_shift: u32,
     log: Arc<Mutex<Log>>,
 }
@@ -136,6 +195,7 @@ impl TestConnector {
                 fails: VecDeque::new(),
                 always: None,
                 uid_shift: 0,
+                hold: None,
                 log: log.clone(),
             },
             log,
@@ -159,7 +219,7 @@ impl Connector for TestConnector {
                 installed,
             };
         }
-        let (session, mut info, served) = serve(&self.dir);
+        let (session, mut info, served) = serve(&self.dir, self.hold.clone());
         info.uid = info.uid.wrapping_add(self.uid_shift);
         self.log.lock().unwrap().served.push(served);
         Attempt {
@@ -170,7 +230,7 @@ impl Connector for TestConnector {
 }
 
 /// Starts an in-process helper over a pipe pair whose input is counted.
-fn serve(dir: &Path) -> (Session, HostInfo, Served) {
+fn serve(dir: &Path, hold: Option<Arc<Hold>>) -> (Session, HostInfo, Served) {
     fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
     let (transport, peer) = transport::pipe().unwrap();
     let read = Arc::new(AtomicU64::new(0));
@@ -181,6 +241,7 @@ fn serve(dir: &Path) -> (Session, HostInfo, Served) {
     let reader = Counting {
         inner: peer.reader,
         n: read.clone(),
+        hold: hold.clone(),
     };
     let opts = ServeOptions {
         install_dir: Some(dir.to_path_buf()),
@@ -192,6 +253,9 @@ fn serve(dir: &Path) -> (Session, HostInfo, Served) {
     let (session, info) =
         Session::start(transport, testkit::session_options()).expect("helper handshake");
     let at_hello = read.load(Ordering::SeqCst);
+    if let Some(h) = &hold {
+        h.armed.store(true, Ordering::SeqCst);
+    }
     (
         session,
         info,
@@ -465,6 +529,207 @@ fn reconnect_to_a_replaced_root_folder_refuses_before_any_save_or_watch() {
     assert!(sent > 0 && sent < 256, "{sent} bytes");
     drop(log);
     drop(watch);
+    sup.stop();
+}
+
+#[test]
+fn reconnect_never_sends_a_root_id_of_the_old_helper_to_the_new_one() {
+    let w = Window::new();
+    let dirs: Vec<PathBuf> = ["x", "a", "b"]
+        .into_iter()
+        .map(|n| {
+            let d = w.tmp.path().join(n);
+            fs::create_dir(&d).unwrap();
+            fs::write(d.join("f.txt"), "same\n").unwrap();
+            d
+        })
+        .collect();
+    let x = w.place.open_root(&dirs[0]).unwrap();
+    let a = w.place.open_root(&dirs[1]).unwrap();
+    let b = w.place.open_root(&dirs[2]).unwrap();
+    // The next helper numbers w, a, b without the gap x leaves: the id `a` has on this helper
+    // is the one `b` gets on the next.
+    w.place.close_root(&x);
+    let to = a.join("new.txt");
+    let seen = w.place.seen(&to).unwrap();
+    let mut doc = w.open("a.txt");
+    let (conn, _log) = TestConnector::new(&w.server_dir());
+    let events = w.remote.events();
+    let sup = Supervisor::start(
+        w.place.clone(),
+        Box::new(conn),
+        Box::new(FakeClock::default()),
+    );
+
+    // A delete and a save to a new file of `a` have placed their path and are held before
+    // sending, like a save hashing a large buffer while the link drops and comes back.
+    let hold = Arc::new(Hold::default());
+    let _open = Opener(hold.clone());
+    {
+        let (hold, targets) = (hold.clone(), [a.join("f.txt"), to.clone()]);
+        w.place.set_locate_hook(move |p| {
+            if targets.iter().any(|t| t == p) {
+                hold.wait(0);
+            }
+        });
+    }
+    let place = w.place.clone();
+    let gone = a.join("f.txt");
+    let delete = thread::spawn(move || place.delete(&[gone]));
+    let place = w.place.clone();
+    let save = thread::spawn(move || {
+        place
+            .save_doc(&mut doc, SaveHow::AsSeen(&to, &seen))
+            .map(|_| ())
+    });
+    hold.until_held(2);
+    w.handle.kill();
+    until(&events, |e| *e == RemoteEvent::Reconnected);
+    hold.open();
+    let deleted = delete.join().unwrap();
+    let saved = save.join().unwrap();
+
+    assert_eq!(
+        fs::read(b.join("f.txt")).unwrap(),
+        b"same\n",
+        "the delete of a/f.txt reached b"
+    );
+    assert!(
+        !b.join("new.txt").exists(),
+        "the save to a/new.txt landed in b"
+    );
+    // Taken under the old helper, both are refused instead of being sent to the new one.
+    assert!(deleted[0].1.is_err(), "{deleted:?}");
+    assert!(
+        matches!(&saved, Err(DocError::Io(e)) if e.kind() == io::ErrorKind::NotConnected),
+        "{saved:?}"
+    );
+    assert!(a.join("f.txt").exists());
+    assert!(!a.join("new.txt").exists());
+    // Placed after the reconnect, the same request reaches `a`.
+    let again = w.place.delete(&[a.join("f.txt")]);
+    assert!(again[0].1.is_ok(), "{again:?}");
+    assert!(!a.join("f.txt").exists());
+    assert!(b.join("f.txt").exists());
+    sup.stop();
+}
+
+#[test]
+fn reconnect_drops_a_folder_whose_open_the_old_helper_answered() {
+    let w = Window::new();
+    let late = w.tmp.path().join("late");
+    fs::create_dir(&late).unwrap();
+    let (conn, _log) = TestConnector::new(&w.server_dir());
+    let events = w.remote.events();
+    let sup = Supervisor::start(
+        w.place.clone(),
+        Box::new(conn),
+        Box::new(FakeClock::default()),
+    );
+    // The old helper answered with its id for `late`; the reconnect runs before it is kept.
+    let hold = Arc::new(Hold::default());
+    let _open = Opener(hold.clone());
+    {
+        let (hold, target) = (hold.clone(), late.clone());
+        w.place.set_locate_hook(move |p| {
+            if p == target {
+                hold.wait(0);
+            }
+        });
+    }
+    let place = w.place.clone();
+    let dir = late.clone();
+    let opened = thread::spawn(move || place.open_root(&dir));
+    hold.until_held(1);
+    w.handle.kill();
+    until(&events, |e| *e == RemoteEvent::Reconnected);
+    hold.open();
+    let r = opened.join().unwrap();
+
+    assert!(
+        matches!(r, Err(vr_remote::error::RemoteError::Disconnected)),
+        "{r:?}"
+    );
+    let real = fs::canonicalize(&late).unwrap();
+    assert!(
+        !w.place.roots().iter().any(|r| r.path == real),
+        "a folder with an id of the old helper was kept"
+    );
+    // Opened again on the new helper, it is a folder of the window.
+    let real = w.place.open_root(&late).unwrap();
+    fs::write(real.join("f.txt"), "x\n").unwrap();
+    let gone = w.place.delete(&[real.join("f.txt")]);
+    assert!(gone[0].1.is_ok(), "{gone:?}");
+    assert!(!real.join("f.txt").exists());
+    sup.stop();
+}
+
+#[test]
+fn reconnect_refuses_ui_calls_during_the_fence_and_sends_none_of_them_later() {
+    let w = Window::new();
+    let (mut conn, log) = TestConnector::new(&w.server_dir());
+    let hold = Arc::new(Hold::default());
+    let _open = Opener(hold.clone());
+    conn.hold = Some(hold.clone());
+    let events = w.remote.events();
+    let mut doc = w.open("a.txt");
+    type_at_end(&mut doc, "two\n");
+    let sup = Supervisor::start(
+        w.place.clone(),
+        Box::new(conn),
+        Box::new(FakeClock::default()),
+    );
+    w.handle.kill();
+
+    // The new helper holds the fence's first request unread: the fence is running.
+    let fence = hold.until_held(1)[0];
+    assert!(
+        matches!(w.remote.state(), LinkState::Reconnecting { .. }),
+        "{:?}",
+        w.remote.state()
+    );
+    let saved = w.place.save_doc(&mut doc, SaveHow::Checked);
+    assert!(
+        matches!(&saved, Err(DocError::Io(e)) if e.kind() == io::ErrorKind::NotConnected),
+        "{saved:?}"
+    );
+    let pty = w.remote.spawn_pty(PtyRequest {
+        dir: None,
+        program: Program::Shell,
+        env: Vec::new(),
+        cols: 80,
+        rows: 24,
+        px_w: 0,
+        px_h: 0,
+    });
+    assert!(
+        matches!(pty, Err(vr_remote::error::RemoteError::Disconnected)),
+        "{:?}",
+        pty.err()
+    );
+    let deleted = w.place.delete(&[w.at("c.txt")]);
+    assert!(deleted[0].1.is_err(), "{deleted:?}");
+    assert!(w.place.create_file(&w.at("new.txt")).is_err());
+    assert!(w.place.rename(&w.at("b.txt"), &w.at("bb.txt")).is_err());
+    assert!(w.place.children(&w.root, &w.root, false, false).is_err());
+    hold.open();
+
+    until(&events, |e| *e == RemoteEvent::Reconnected);
+    assert!(
+        fence > 0 && fence < 256,
+        "the held read was the fence: {fence} bytes"
+    );
+    // None of the refused calls was queued and sent once the link was back.
+    assert_eq!(fs::read(w.at("a.txt")).unwrap(), b"one\n");
+    assert!(w.at("c.txt").exists());
+    assert!(w.at("b.txt").exists());
+    assert!(!w.at("new.txt").exists());
+    assert!(!w.at("bb.txt").exists());
+    assert_eq!(w.place.lost_saves(), 0, "a refused save is not a lost one");
+    assert_eq!(log.lock().unwrap().served.len(), 1);
+    // The window works again: the same save now lands.
+    w.place.save_doc(&mut doc, SaveHow::Checked).unwrap();
+    assert_eq!(fs::read(w.at("a.txt")).unwrap(), b"one\ntwo\n");
     sup.stop();
 }
 

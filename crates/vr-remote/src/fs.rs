@@ -21,7 +21,9 @@ use std::fmt;
 use std::io;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
@@ -38,7 +40,7 @@ use vr_proto::msg::{
 use crate::error::RemoteError;
 use crate::fs_cache::{self, Answer, Cache, Key};
 use crate::remote::Remote;
-use crate::session::Item;
+use crate::session::{Item, Session, Stream};
 use crate::watch::{self, Hub, OwnSaves};
 
 /// Deadline of a call that moves no file content (stat, hash, create, rename, …).
@@ -46,6 +48,8 @@ pub const CALL_DEADLINE: Duration = Duration::from_secs(10);
 /// Added to [`CALL_DEADLINE`] per started MiB of file content a call moves.
 pub const PER_MIB: Duration = Duration::from_secs(1);
 const MIB: u64 = 1024 * 1024;
+/// Token re-checks after a reconnect that run at once ([`RemoteFs::changed_docs`]).
+const HASHES_IN_FLIGHT: usize = 8;
 
 /// Why a remote file call failed, carried inside the `io::Error` of a `DocError::Io` or
 /// `FsOpError::Io` so the caller can tell the cases apart ([`failure`]).
@@ -250,7 +254,13 @@ pub(crate) struct Shared {
     pub(crate) hub: Hub,
     pub(crate) own: OwnSaves,
     base: Duration,
+    /// Test seam, see [`RemoteFs::set_locate_hook`].
+    #[cfg(feature = "testkit")]
+    locate_hook: Mutex<Option<LocateHook>>,
 }
+
+#[cfg(feature = "testkit")]
+type LocateHook = Arc<dyn Fn(&Path) + Send + Sync>;
 
 impl Shared {
     /// The deadline of a call that moves `bytes` of file content.
@@ -264,21 +274,58 @@ impl Shared {
         self.base
     }
 
-    /// `(root id, rel)` of `p`: the open root with the longest path that `p` lies below.
-    pub(crate) fn locate(&self, p: &Path) -> Result<(u32, Vec<u8>), Unplaced> {
+    /// The session a request built from root ids goes out on; take it *before* the ids
+    /// ([`locate`](Self::locate) needs it).
+    pub(crate) fn live(&self) -> Live {
+        Live(self.remote.live_session())
+    }
+
+    /// `true` while `live` is still the live session (no reconnect since it was taken).
+    fn still_live(&self, live: &Live) -> bool {
+        matches!(
+            (&live.0, self.remote.live_session()),
+            (Ok((_, g)), Ok((_, now))) if *g == now
+        )
+    }
+
+    /// `(root id, rel)` of `p` for a request sent on `live`, which must be taken before this
+    /// call (see [`Live`]).
+    pub(crate) fn locate(&self, _live: &Live, p: &Path) -> Result<(u32, Vec<u8>), Unplaced> {
+        let placed = self.root_of(p)?;
+        self.seam(p);
+        Ok(placed)
+    }
+
+    #[cfg(feature = "testkit")]
+    fn seam(&self, p: &Path) {
+        let hook = lock(&self.locate_hook).clone();
+        if let Some(f) = hook {
+            f(p);
+        }
+    }
+
+    #[cfg(not(feature = "testkit"))]
+    fn seam(&self, _p: &Path) {}
+
+    /// `(root id, rel)` of `p`: the open root with the longest path that `p` lies below. For
+    /// naming a path only; an id for a request comes from [`locate`](Self::locate).
+    pub(crate) fn root_of(&self, p: &Path) -> Result<(u32, Vec<u8>), Unplaced> {
         if !p.is_absolute() {
             return Err(Unplaced::NotInRoot);
         }
-        let roots = lock(&self.roots);
-        let best = roots
-            .iter()
-            .filter(|r| p.starts_with(&r.path))
-            .max_by_key(|r| r.path.components().count())
-            .ok_or(Unplaced::NotInRoot)?;
-        let rest = p
-            .strip_prefix(&best.path)
-            .map_err(|_| Unplaced::NotInRoot)?;
-        Ok((best.id, rel_bytes(rest)?))
+        let (id, rest) = {
+            let roots = lock(&self.roots);
+            let best = roots
+                .iter()
+                .filter(|r| p.starts_with(&r.path))
+                .max_by_key(|r| r.path.components().count())
+                .ok_or(Unplaced::NotInRoot)?;
+            let rest = p
+                .strip_prefix(&best.path)
+                .map_err(|_| Unplaced::NotInRoot)?;
+            (best.id, rest.to_path_buf())
+        };
+        Ok((id, rel_bytes(&rest)?))
     }
 
     /// The paths of the open workspace folders.
@@ -324,16 +371,46 @@ impl Shared {
 
     /// `Stat` of `p`.
     pub(crate) fn stat(&self, p: &Path) -> Result<FileStat, RemoteError> {
+        let live = self.live();
         let (root, rel) = self
-            .locate(p)
+            .locate(&live, p)
             .map_err(|_| RemoteError::Rpc(RpcError::BadPath))?;
-        match self
-            .remote
-            .call(Request::Stat { root, rel }, self.call_deadline())?
-        {
+        match live.call(Request::Stat { root, rel }, self.call_deadline())? {
             Response::Stat(s) => Ok(s),
             _ => Err(RemoteError::Disconnected),
         }
+    }
+}
+
+/// The live session and its generation, taken before the root ids of a request are read.
+///
+/// Root ids are numbers of one helper process (SEC-R16): after a reconnect the same folder
+/// can have another id, and an old id can name another folder. The supervisor installs the
+/// new helper's ids before it makes the new session live, so ids read after this snapshot
+/// belong to its helper; when the ids moved in between, the snapshot is the session that
+/// dropped, which refuses every request. A request with root ids is sent only on the `Live`
+/// it read them under, so it never reaches a helper that did not hand them out.
+pub(crate) struct Live(Result<(Session, u64), RemoteError>);
+
+impl Live {
+    fn session(&self) -> Result<&Session, RemoteError> {
+        match &self.0 {
+            Ok((s, _)) => Ok(s),
+            Err(e) => Err(e.clone()),
+        }
+    }
+
+    pub(crate) fn call(&self, req: Request, deadline: Duration) -> Result<Response, RemoteError> {
+        self.session()?.call(req, deadline)
+    }
+
+    pub(crate) fn open(&self, req: Request) -> Result<Stream, RemoteError> {
+        self.session()?.open(req)
+    }
+
+    /// The session and its generation, for work that outlives this call (a listing fetch).
+    pub(crate) fn parts(&self) -> Result<(Session, u64), RemoteError> {
+        self.0.clone()
     }
 }
 
@@ -483,12 +560,23 @@ impl RemoteFs {
                 hub: Hub::default(),
                 own: OwnSaves::default(),
                 base,
+                #[cfg(feature = "testkit")]
+                locate_hook: Mutex::new(None),
             }),
         }
     }
 
     pub fn remote(&self) -> &Remote {
         &self.sh.remote
+    }
+
+    /// Test seam: `f` runs with every path this place maps to a root id for a request, and with
+    /// every folder [`open_root`](Self::open_root) got an answer for, before the request is
+    /// sent or the answer kept (tests hold an operation there across a reconnect).
+    #[cfg(feature = "testkit")]
+    #[doc(hidden)]
+    pub fn set_locate_hook(&self, f: impl Fn(&Path) + Send + Sync + 'static) {
+        *lock(&self.sh.locate_hook) = Some(Arc::new(f));
     }
 
     /// Opens `path` as a workspace folder on the helper and returns the helper's resolved path
@@ -498,12 +586,13 @@ impl RemoteFs {
         let req = Request::OpenRoot {
             path: path.as_os_str().as_bytes().to_vec(),
         };
+        let live = self.sh.live();
         let Response::Root {
             root,
             real,
             dev,
             ino,
-        } = self.sh.remote.call(req, self.sh.call_deadline())?
+        } = live.call(req, self.sh.call_deadline())?
         else {
             return Err(RemoteError::Disconnected);
         };
@@ -511,15 +600,22 @@ impl RemoteFs {
         if !normal_absolute(&real) {
             // Every file of the root is named below this path: a `..`, `.` or doubled slash
             // would let paths match it that the helper never meant (SEC-R7).
-            self.close_id(root);
+            self.close_id(&live, root);
             return Err(RemoteError::Invalid(ProtoError::Bound(
                 "Response::Root.real",
             )));
         }
+        self.sh.seam(path);
         let mut roots = lock(&self.sh.roots);
+        // The id is the answering helper's. A reconnect since the request re-opened only the
+        // folders it saw, so this one would keep an id the new helper never gave out (the
+        // roots lock keeps the supervisor from reading the folders while this is decided).
+        if !self.sh.still_live(&live) {
+            return Err(RemoteError::Disconnected);
+        }
         if roots.iter().any(|r| r.path == real) {
             drop(roots);
-            self.close_id(root);
+            self.close_id(&live, root);
             return Ok(real);
         }
         roots.push(RootInfo {
@@ -534,6 +630,7 @@ impl RemoteFs {
     /// Closes the workspace folder opened as `path` (the path [`open_root`](Self::open_root)
     /// returned).
     pub fn close_root(&self, path: &Path) {
+        let live = self.sh.live();
         let id = {
             let mut roots = lock(&self.sh.roots);
             let Some(at) = roots.iter().position(|r| r.path == path) else {
@@ -541,16 +638,12 @@ impl RemoteFs {
             };
             roots.remove(at).id
         };
-        self.close_id(id);
+        self.close_id(&live, id);
     }
 
-    fn close_id(&self, id: u32) {
+    fn close_id(&self, live: &Live, id: u32) {
         self.sh.cache.forget_root(id);
-        if let Err(e) = self
-            .sh
-            .remote
-            .call(Request::CloseRoot { root: id }, self.sh.call_deadline())
-        {
+        if let Err(e) = live.call(Request::CloseRoot { root: id }, self.sh.call_deadline()) {
             tracing::debug!(root = id, error = %e, "close root failed");
         }
     }
@@ -662,19 +755,30 @@ impl RemoteFs {
             .filter(|(p, _)| !held.contains(*p))
             .filter_map(|(p, m)| m.token.map(|t| (p.clone(), t)))
             .collect();
-        let mut changed: Vec<PathBuf> = known
-            .into_iter()
-            .filter_map(|(p, seen)| match self.hash(&p) {
-                Ok(Some(now)) if now == seen => None,
-                Ok(_) => Some(p),
-                Err(e) => {
+        // A few hashes in flight at once: one by one, each a full round trip (and a read of the
+        // file on the helper), many open files would hold `Reconnected` back for long.
+        let next = AtomicUsize::new(0);
+        let changed = Mutex::new(Vec::new());
+        let check = || {
+            while let Some((p, seen)) = known.get(next.fetch_add(1, Ordering::Relaxed)) {
+                match self.hash(p) {
+                    Ok(Some(now)) if now == *seen => {}
+                    Ok(_) => lock(&changed).push(p.clone()),
                     // Not answerable now (link down again, root closed): the next check or
                     // save finds out.
-                    tracing::debug!(error = %e, "token re-check failed");
-                    None
+                    Err(e) => tracing::debug!(error = %e, "token re-check failed"),
                 }
-            })
-            .collect();
+            }
+        };
+        let workers = known.len().min(HASHES_IN_FLIGHT);
+        thread::scope(|s| {
+            for _ in 1..workers {
+                // A thread that cannot start leaves its share to the others.
+                let _ = thread::Builder::new().spawn_scoped(s, check);
+            }
+            check();
+        });
+        let mut changed = changed.into_inner().unwrap_or_else(|p| p.into_inner());
         changed.sort();
         changed
     }
@@ -683,10 +787,9 @@ impl RemoteFs {
 
     /// Reads `p` whole: its bytes and token. `allow` sets `allow_outside` on the request.
     fn read(&self, p: &Path, allow: bool) -> Result<(Vec<u8>, Token), DocError> {
-        let (root, rel) = self.sh.locate(p).map_err(|u| u.doc(p))?;
-        let mut st = self
-            .sh
-            .remote
+        let live = self.sh.live();
+        let (root, rel) = self.sh.locate(&live, p).map_err(|u| u.doc(p))?;
+        let mut st = live
             .open(Request::Read {
                 root,
                 rel,
@@ -721,12 +824,9 @@ impl RemoteFs {
 
     /// `Hash` of `p`: its token now, `None` when it does not exist.
     fn hash(&self, p: &Path) -> Result<Option<Token>, DocError> {
-        let (root, rel) = self.sh.locate(p).map_err(|u| u.doc(p))?;
-        match self
-            .sh
-            .remote
-            .call(Request::Hash { root, rel }, self.sh.deadline(MAX_FILE))
-        {
+        let live = self.sh.live();
+        let (root, rel) = self.sh.locate(&live, p).map_err(|u| u.doc(p))?;
+        match live.call(Request::Hash { root, rel }, self.sh.deadline(MAX_FILE)) {
             Ok(Response::Token(t)) => Ok(Some(t)),
             Ok(_) => Err(doc_err(RemoteError::Disconnected, p)),
             Err(RemoteError::Rpc(RpcError::NotFound)) => Ok(None),
@@ -758,7 +858,11 @@ impl RemoteFs {
                 p,
             )));
         }
-        let (root, rel) = self.sh.locate(p).map_err(|u| WriteFail::Other(u.doc(p)))?;
+        let live = self.sh.live();
+        let (root, rel) = self
+            .sh
+            .locate(&live, p)
+            .map_err(|u| WriteFail::Other(u.doc(p)))?;
         let save_id = match save_id {
             Some(id) => id,
             None => fresh_save_id().map_err(|e| WriteFail::Other(DocError::Io(e)))?,
@@ -773,7 +877,7 @@ impl RemoteFs {
             new_mode,
         };
         self.sh.own.begin(p);
-        let r = self.write_stream(p, req, &bytes);
+        let r = self.write_stream(&live, p, req, &bytes);
         let stamp = r.as_ref().ok().map(|t| t.stamp);
         self.sh.own.finish(p, stamp);
         match r {
@@ -809,6 +913,7 @@ impl RemoteFs {
     /// The stream part of [`send_write`]; the flag tells whether all bytes and `End` went out.
     fn write_stream(
         &self,
+        live: &Live,
         p: &Path,
         req: Request,
         bytes: &[u8],
@@ -821,7 +926,7 @@ impl RemoteFs {
             };
             (f, sent)
         };
-        let mut st = self.sh.remote.open(req).map_err(|e| fail(e, false))?;
+        let mut st = live.open(req).map_err(|e| fail(e, false))?;
         st.set_deadline(Instant::now() + self.sh.deadline(bytes.len() as u64));
         let early = |item: Item| match item {
             Item::Done(Response::Written { token }) => Ok(token),
@@ -953,20 +1058,21 @@ impl RemoteFs {
 
     // --- file operations ---------------------------------------------------------------------
 
-    fn place(&self, p: &Path) -> Result<(u32, Vec<u8>), FsOpError> {
-        self.sh.locate(p).map_err(|u| u.op(p))
+    fn place(&self, live: &Live, p: &Path) -> Result<(u32, Vec<u8>), FsOpError> {
+        self.sh.locate(live, p).map_err(|u| u.op(p))
     }
 
-    fn op_call(&self, req: Request, from: &Path, to: &Path) -> Result<(), FsOpError> {
-        match self.sh.remote.call(req, self.sh.call_deadline()) {
+    fn op_call(&self, live: &Live, req: Request, from: &Path, to: &Path) -> Result<(), FsOpError> {
+        match live.call(req, self.sh.call_deadline()) {
             Ok(_) => Ok(()),
             Err(e) => Err(op_err(e, from, to)),
         }
     }
 
     fn create(&self, p: &Path, dir: bool) -> Result<(), FsOpError> {
-        let (root, rel) = self.place(p)?;
-        self.op_call(Request::Create { root, rel, dir }, p, p)
+        let live = self.sh.live();
+        let (root, rel) = self.place(&live, p)?;
+        self.op_call(&live, Request::Create { root, rel, dir }, p, p)
     }
 }
 
@@ -1090,8 +1196,11 @@ impl WorkspaceFs for RemoteFs {
             )
         })?;
         let depth = below.components().count();
-        let (rid, rel) = self.sh.locate(dir).map_err(|u| u.io(dir))?;
+        let live = self.sh.live();
+        let (rid, rel) = self.sh.locate(&live, dir).map_err(|u| u.io(dir))?;
+        let (session, generation) = live.parts().map_err(|e| io_of(e, dir))?;
         let key = Key {
+            generation,
             root: rid,
             rel,
             hidden,
@@ -1107,7 +1216,7 @@ impl WorkspaceFs for RemoteFs {
         let listing = match self
             .sh
             .cache
-            .list(&self.sh.remote, key, fs_cache::LIST_WAIT, notify)
+            .list(&session, key, fs_cache::LIST_WAIT, notify)
         {
             Ok(Answer::Fresh(l) | Answer::Stale(l)) => l,
             Ok(Answer::Pending) => {
@@ -1155,9 +1264,11 @@ impl WorkspaceFs for RemoteFs {
                 to: to.to_path_buf(),
             });
         }
-        let (root, f) = self.place(from)?;
-        let (to_root, t) = self.place(to)?;
+        let live = self.sh.live();
+        let (root, f) = self.place(&live, from)?;
+        let (to_root, t) = self.place(&live, to)?;
         self.op_call(
+            &live,
             Request::Rename {
                 root,
                 from: f,
@@ -1176,9 +1287,11 @@ impl WorkspaceFs for RemoteFs {
                 to: to.to_path_buf(),
             });
         }
-        let (root, f) = self.place(from)?;
-        let (to_root, t) = self.place(to)?;
+        let live = self.sh.live();
+        let (root, f) = self.place(&live, from)?;
+        let (to_root, t) = self.place(&live, to)?;
         self.op_call(
+            &live,
             Request::Copy {
                 root,
                 from: f,
@@ -1211,10 +1324,11 @@ impl WorkspaceFs for RemoteFs {
 
     fn delete(&self, paths: &[PathBuf]) -> BatchResult {
         let mut out: Vec<Option<Result<(), FsOpError>>> = paths.iter().map(|_| None).collect();
+        let live = self.sh.live();
         // Index of each path in `paths`, grouped by root in first-seen order.
         let mut groups: Vec<(u32, Vec<Indexed>)> = Vec::new();
         for (i, p) in paths.iter().enumerate() {
-            match self.place(p) {
+            match self.place(&live, p) {
                 Ok((root, rel)) => match groups.iter_mut().find(|g| g.0 == root) {
                     Some(g) => g.1.push((i, rel)),
                     None => groups.push((root, vec![(i, rel)])),
@@ -1229,7 +1343,7 @@ impl WorkspaceFs for RemoteFs {
         for (root, items) in groups {
             for chunk in items.chunks(DELETE_MAX) {
                 let rels = chunk.iter().map(|(_, r)| r.clone()).collect();
-                let answer = self.sh.remote.call(
+                let answer = live.call(
                     Request::Delete { root, rels },
                     self.sh.deadline(0).saturating_mul(2),
                 );
@@ -1290,7 +1404,7 @@ impl Remote {
             dir: dir.as_os_str().as_bytes().to_vec(),
             hidden,
         };
-        let listing = fs_cache::fetch(self, req)?;
+        let listing = fs_cache::fetch(&self.session()?, req)?;
         Ok(listing
             .entries
             .into_iter()

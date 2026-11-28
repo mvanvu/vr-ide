@@ -20,8 +20,7 @@ use vr_proto::msg::{DirEntry, Event, Request, Response};
 
 use crate::error::RemoteError;
 use crate::fs::lock;
-use crate::remote::Remote;
-use crate::session::Item;
+use crate::session::{Item, Session};
 
 /// How long `children` waits for a listing before it answers from the cache or "pending".
 pub const LIST_WAIT: Duration = Duration::from_millis(300);
@@ -37,6 +36,9 @@ pub const LIST_DEADLINE: Duration = Duration::from_secs(30);
 /// One listing request: folder and flags.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct Key {
+    /// The session generation whose helper gave out `root`: root ids are per helper process,
+    /// so a listing is never shared across a reconnect (SEC-R16).
+    pub generation: u64,
     pub root: u32,
     pub rel: Vec<u8>,
     pub hidden: bool,
@@ -118,7 +120,7 @@ impl Cache {
     /// fetch thread when an answer this ask did not wait for arrives.
     pub(crate) fn list(
         &self,
-        remote: &Remote,
+        session: &Session,
         key: Key,
         wait: Duration,
         notice: Notice,
@@ -131,7 +133,7 @@ impl Cache {
                     let f = Arc::new(Fetch::default());
                     st.inflight.insert(key.clone(), f.clone());
                     drop(st);
-                    self.spawn(remote.clone(), key.clone(), f.clone())?;
+                    self.spawn(session.clone(), key.clone(), f.clone())?;
                     f
                 }
             }
@@ -170,7 +172,7 @@ impl Cache {
         lock(&self.st).last.retain(|k, _| k.root != root);
     }
 
-    fn spawn(&self, remote: Remote, key: Key, job: Arc<Fetch>) -> Result<(), RemoteError> {
+    fn spawn(&self, session: Session, key: Key, job: Arc<Fetch>) -> Result<(), RemoteError> {
         let state = self.st.clone();
         let k = key.clone();
         let f = job.clone();
@@ -183,7 +185,7 @@ impl Cache {
                     hidden: k.hidden,
                     ignored: k.ignored,
                 };
-                let r = fetch(&remote, req).map(Arc::new);
+                let r = fetch(&session, req).map(Arc::new);
                 {
                     let mut st = lock(&state);
                     match &r {
@@ -226,9 +228,9 @@ fn plain_name(name: &[u8]) -> bool {
 }
 
 /// Runs one `List` or `Browse` stream to its end under the client caps.
-pub(crate) fn fetch(remote: &Remote, req: Request) -> Result<Listing, RemoteError> {
+pub(crate) fn fetch(session: &Session, req: Request) -> Result<Listing, RemoteError> {
     let list = matches!(req, Request::List { .. });
-    let mut st = remote.open(req)?;
+    let mut st = session.open(req)?;
     st.set_deadline(Instant::now() + LIST_DEADLINE);
     let mut out = Listing::default();
     loop {
@@ -276,6 +278,7 @@ mod tests {
 
     fn key(root: u32, rel: &str) -> Key {
         Key {
+            generation: 0,
             root,
             rel: rel.as_bytes().to_vec(),
             hidden: false,

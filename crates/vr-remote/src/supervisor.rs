@@ -479,6 +479,9 @@ impl Worker {
             return Next::Stop;
         }
 
+        // Ids first, session second: a request reads its root ids after taking the live
+        // session (`fs::Live`), so new ids go out only on the new session and old ids only on
+        // the dropped one, which refuses them.
         self.fs.adopt_root_ids(&ids);
         self.remote.replace_session(session.clone());
         match self.remote.state() {

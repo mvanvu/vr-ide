@@ -259,7 +259,7 @@ impl Remote {
     /// run it off the UI thread. `Disconnected` at once while the link is down (D32); `Busy`
     /// at 16 PTYs (SEC-R29) or when no pipe or thread can be made here.
     pub fn spawn_pty(&self, req: PtyRequest) -> Result<PtyLink, RemoteError> {
-        let (session, generation) = self.session_for_pty()?;
+        let (session, generation) = self.live_session()?;
         let env = filter_env(req.env.iter().map(|(k, v)| (k, v)));
         // Pipes first: a local failure must not start anything on the server.
         let pipes = std::io::pipe().and_then(|o| std::io::pipe().map(|i| (o, i)));
