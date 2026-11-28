@@ -6,6 +6,7 @@
 //! stream is answered by the connection and every later send returns [`SendError::Gone`].
 
 use std::io;
+use std::ops::Deref;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -99,15 +100,29 @@ pub(crate) struct StreamShared {
     pub(crate) pty: bool,
 }
 
+/// The client frames of one stream. A Write's input also holds that Write's share of the
+/// connection's input budget: the loop keeps queueing the upload for as long as this receiver
+/// lives, so the share is given back only when the input is dropped, however long a handler keeps
+/// it after its answer.
+pub struct Input {
+    rx: Receiver<Inbound>,
+    _reservation: Option<Reservation>,
+}
+
+impl Deref for Input {
+    type Target = Receiver<Inbound>;
+
+    fn deref(&self) -> &Receiver<Inbound> {
+        &self.rx
+    }
+}
+
 /// One request's side of a stream. Owned by the handler thread.
 pub struct Stream {
     id: u32,
     shared: Arc<StreamShared>,
     out: Out,
-    input: Option<Receiver<Inbound>>,
-    /// A Write's share of the connection's input budget; given back when the handler is done with
-    /// the stream (answered or dropped). The handler must not keep the input past that.
-    _reservation: Option<Reservation>,
+    input: Option<Input>,
     answered: bool,
 }
 
@@ -123,8 +138,10 @@ impl Stream {
             id,
             shared,
             out,
-            input,
-            _reservation: reservation,
+            input: input.map(|rx| Input {
+                rx,
+                _reservation: reservation,
+            }),
             answered: false,
         }
     }
@@ -144,11 +161,11 @@ impl Stream {
     }
 
     /// Client frames for this stream; only `Write` and `PtyOpen` streams have them.
-    pub fn input(&self) -> Option<&Receiver<Inbound>> {
+    pub fn input(&self) -> Option<&Input> {
         self.input.as_ref()
     }
 
-    pub fn take_input(&mut self) -> Option<Receiver<Inbound>> {
+    pub fn take_input(&mut self) -> Option<Input> {
         self.input.take()
     }
 

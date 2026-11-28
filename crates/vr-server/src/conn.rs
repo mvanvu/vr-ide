@@ -720,7 +720,7 @@ struct Conn {
     streams: HashMap<u32, Entry>,
     max_seen: u32,
     gaps: Gaps,
-    /// Declared Write bytes reserved by Write streams whose handler still runs.
+    /// Declared Write bytes reserved by Write streams whose input is still alive.
     input_used: Arc<AtomicUsize>,
     input_cap: usize,
     hello_done: bool,
@@ -1480,6 +1480,52 @@ mod tests {
                 res: Err(RpcError::Cancelled)
             },
             "budget freed by the finished handlers"
+        );
+    }
+
+    #[test]
+    fn conn_input_kept_after_the_answer_still_holds_its_budget() {
+        // A handler may answer and go on reading its upload elsewhere; the loop keeps queueing
+        // that upload, so its share of the budget must stay taken while the input lives.
+        let parked = Arc::new(Mutex::new(Vec::new()));
+        let keep = Arc::clone(&parked);
+        let h: Handler = Arc::new(move |_ctx, mut s: Stream, _req| {
+            if let Some(input) = s.take_input() {
+                keep.lock().expect("lock").push(input);
+            }
+            s.finish(Ok(Response::Ok));
+        });
+        let caps = Caps {
+            input: 2048,
+            ..Caps::default()
+        };
+        let mut t = T::launch(opts(), h, caps);
+        let a = t.req(write_of(1024));
+        assert_eq!(
+            t.recv(),
+            ServerMsg::Res {
+                stream: a,
+                res: Ok(Response::Ok)
+            }
+        );
+        let b = t.req(write_of(2048));
+        assert_eq!(
+            t.recv(),
+            ServerMsg::Res {
+                stream: b,
+                res: Err(RpcError::Busy("input budget in use".into()))
+            },
+            "the kept input of `a` still holds 1024 bytes"
+        );
+        parked.lock().expect("lock").clear();
+        let c = t.req(write_of(2048));
+        assert_eq!(
+            t.recv(),
+            ServerMsg::Res {
+                stream: c,
+                res: Ok(Response::Ok)
+            },
+            "dropping the input gave the budget back"
         );
     }
 
