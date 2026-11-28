@@ -1076,7 +1076,14 @@ fn ai_tab_menu_scrolls_to_the_selected_row_on_a_short_screen() {
         }
         app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
     }
-    for want in ["alpha", "beta", "personal", "Remove account…", "Rename…", "Close"] {
+    for want in [
+        "alpha",
+        "beta",
+        "personal",
+        "Remove account…",
+        "Rename…",
+        "Close",
+    ] {
         assert!(seen.iter().any(|s| s == want), "{want} reached: {seen:?}");
     }
 
@@ -1139,7 +1146,10 @@ fn ai_tab_menu_removes_an_account() {
     draw(&mut app, 120, 40);
     right_click_tab(&mut app, 1);
     choose(&mut app, &|r| *r == Row::Remove);
-    choose(&mut app, &|r| matches!(r, Row::RemoveAccount(n) if n == "work"));
+    choose(
+        &mut app,
+        &|r| matches!(r, Row::RemoveAccount(n) if n == "work"),
+    );
     assert!(app.dialog.is_none());
     assert!(
         app.notices
@@ -1151,20 +1161,31 @@ fn ai_tab_menu_removes_an_account() {
     // Not in use: asked (Cancel first), then removed.
     right_click_tab(&mut app, 1);
     choose(&mut app, &|r| *r == Row::Remove);
-    choose(&mut app, &|r| matches!(r, Row::RemoveAccount(n) if n == "personal"));
+    choose(
+        &mut app,
+        &|r| matches!(r, Row::RemoveAccount(n) if n == "personal"),
+    );
     let text = format!("{:?}", app.dialog.as_ref().expect("asks").widget);
     assert!(text.contains("Remove account personal?"), "{text}");
     press(&mut app, KeyCode::Enter);
-    assert!(state.path().join("accounts/personal").is_dir(), "Cancel keeps it");
+    assert!(
+        state.path().join("accounts/personal").is_dir(),
+        "Cancel keeps it"
+    );
     right_click_tab(&mut app, 1);
     choose(&mut app, &|r| *r == Row::Remove);
-    choose(&mut app, &|r| matches!(r, Row::RemoveAccount(n) if n == "personal"));
+    choose(
+        &mut app,
+        &|r| matches!(r, Row::RemoveAccount(n) if n == "personal"),
+    );
     press(&mut app, KeyCode::Left);
     press(&mut app, KeyCode::Enter);
     assert!(!state.path().join("accounts/personal").exists());
     assert!(state.path().join("accounts/work").is_dir());
     assert!(
-        app.notices.iter().any(|n| n.text == "Account personal removed"),
+        app.notices
+            .iter()
+            .any(|n| n.text == "Account personal removed"),
         "{:?}",
         app.notices
     );

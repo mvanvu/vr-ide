@@ -517,9 +517,8 @@ fn all_limited_notifies_and_keeps_session() {
         e.step(1100);
     }
     let want = format!(
-        "no other claude account can be used now (claude: limited until {}; claude@fresh: not \
-         used in vr-ide yet; claude@personal: limited until {})",
-        clock(now + 7200),
+        "no other claude account can be used now (claude@fresh: not used in vr-ide yet; \
+         claude@personal: limited until {})",
         clock(now + 600)
     );
     assert_eq!(
@@ -576,8 +575,7 @@ fn no_usable_account_names_each_reason() {
     e.limit(i);
     e.step(1100);
     let want = format!(
-        "no other claude account can be used now (claude: not used in vr-ide yet; \
-         claude@fourth: limited until {}; claude@personal: not used in vr-ide yet; \
+        "no other claude account can be used now (claude@fourth: limited until {}; claude@personal: not used in vr-ide yet; \
          claude@third: busy (being removed or set up))",
         clock(now + 600)
     );
@@ -1876,7 +1874,11 @@ fn menu_switch_without_an_id_starts_new_on_the_chosen_account() {
     e.settle(a, "ACCT:personal");
     menu_choose(&mut e, a, Some("work"));
     let text = e.switched(a, Some("work"));
-    let argv = text.lines().rev().find(|l| l.starts_with("ARGV:")).unwrap_or("");
+    let argv = text
+        .lines()
+        .rev()
+        .find(|l| l.starts_with("ARGV:"))
+        .unwrap_or("");
     assert!(!argv.contains("--resume"), "{text}");
     assert!(
         e.notices().contains(

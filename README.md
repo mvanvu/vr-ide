@@ -33,20 +33,9 @@ Contents: [Requirements](#requirements) · [Install](#install) · [Quick start](
 
   Check with `cargo --version`.
 - **git** to fetch the source.
-- **WebKitGTK 4.1 and GTK 3** (development packages to build, the libraries to run), for the
-  [login window](#login-window) of the AI panel. On Debian / Ubuntu:
-
-  ```
-  sudo apt install libwebkit2gtk-4.1-dev libgtk-3-dev
-  ```
-
-  Without them, build without the login window: add `--no-default-features` to the `cargo`
-  commands below. claude then opens its sign-in page in your own browser, as it does outside
-  vr-ide. (`--no-default-features` also turns the native window off, see the next item.)
 - **The native window** needs a display: X11 or Wayland on Linux. It does not need GNOME Terminal
-  or GTK; only the login window above uses WebKitGTK. The window is the cargo feature `window`,
-  on by default. `--no-default-features` gives a terminal-only build; to keep the window but drop
-  the login window, build with `--no-default-features --features window`.
+  or GTK. The window is the cargo feature `window`, on by default. `--no-default-features` gives a
+  terminal-only build.
 - **A terminal** is needed only for `--tui`, a session without a display (SSH, a console) or a
   build without the window. Keyboard-enhancement support (the kitty keyboard protocol: kitty,
   WezTerm, foot, Ghostty, recent Alacritty and others) is not required: every default key works
@@ -452,15 +441,18 @@ folder, for that session only; `default` is the tool's own config (no variable).
 each tool's accounts under it.
 
 - Add: `+ Add account…`, type a name (`a-z 0-9 - _`, up to 32, unique across tools), `enter`: the
-  folder is made and a session starts on it. Sign in once with `/login` in that tab; the tool
-  writes its login into the folder. vr-ide never reads, copies or stores tokens.
+  folder is made and a terminal tab opens running the tool's own login with that folder
+  (`claude` with `CLAUDE_CONFIG_DIR`, then type `/login`; `codex login` with `CODEX_HOME`). The
+  sign-in page opens in your normal browser and signs in the claude.ai / ChatGPT account that
+  browser is logged in to: sign out there first, or use a private window, when adding a second
+  account. Then pick `tool@name` in the AI panel. vr-ide never reads, copies or stores tokens.
 - Use: pick the account in the picker, or `/ai claude @work` (`tab` after `@` completes the names). The tab shows it (`2 claude@work`);
   a restored session reopens on the same account, or not at all (a notice) when its folder is
   missing or not safe — never on `default`.
 - Remove: `del` on the account in the picker. It asks first, and is refused while a session on it
-  is open or its login window is showing. The folder is deleted for good (not to the trash):
-  the tool's login and settings, and with it the web sign-in the [login window](#login-window)
-  kept for the account. Conversation history is shared and stays: only the account's link to it
+  is open. The folder is deleted for good (not to the trash): the tool's login and settings, and
+  the web sign-in data an earlier vr-ide version kept for the account under
+  `~/.local/state/vr-ide/ai-login/`. Conversation history is shared and stays: only the account's link to it
   is removed (history that could not be shared, see below, lies in the folder and goes with it;
   the question says which applies). The sign-in stays valid at the provider, so run `/logout`
   in a session on that account first if you want it ended.
@@ -477,45 +469,6 @@ each tool's accounts under it.
   It is tried again on the next start. Removing an account removes only the link.
 - A folder that is a symlink, belongs to another user, or is open to others is refused or made
   private (0700) before use. vr-ide switches accounts on its own only at a usage limit (below).
-
-#### Login window
-
-When claude asks you to sign in (`/login`, or the first start on a new account), its sign-in page
-opens in a small vr-ide window titled with the account (`vr-ide login - claude@work`), not in
-your browser. Each account has its own web data (cookies, storage, cache) in
-`~/.local/state/vr-ide/ai-login/claude-<account>/` (private, 0700), so the browser's own claude
-login and the other accounts never get in the way, and signing the same account in again later
-is quick. When you approve, the window closes and claude continues.
-
-- How it works: vr-ide starts each claude session with `BROWSER` set to a launcher of that
-  account, `~/.local/state/vr-ide/ai-login/bin/vr-ide-login.claude.<account>`, a link to the
-  vr-ide program (claude runs `$BROWSER <url>` as one program, claude 2.1.332). Only that claude
-  session gets it; terminals, ssh sessions and other agents do not.
-- The window loads only `https://claude.ai`, `claude.com`, `platform.claude.com`,
-  `*.anthropic.com`, the sign-in pages of Google (`accounts.google.com`) and Apple
-  (`appleid.apple.com`), and claude's own `http://localhost:<port>` callback. Any other page is
-  not loaded; the window title then says `blocked <scheme>://<host>`. Downloads, pop-up windows
-  and camera / microphone / location requests are refused. Sign-in by e-mail code works; a
-  sign-in link from an e-mail opens in your browser, not in this window, so use the code. If a
-  provider refuses to sign in inside an embedded window, close it: claude shows the URL to open
-  in your browser and asks for the code.
-- Everything else that claude or a program under it opens (a documentation link, `gh auth
-  login`, an MCP server's sign-in, a local dev server) goes to your normal browser through
-  `xdg-open`, as without vr-ide.
-- One window per account. If `/login` is run again while that account's window is still open,
-  no second window opens: close the open one first, then run `/login` again (the open window
-  belongs to the earlier sign-in and its code no longer reaches claude). It closes itself after
-  15 minutes. Closing it by hand is fine: claude
-  still shows the URL and the "paste code" prompt.
-- No display (an SSH session, no `DISPLAY` / `WAYLAND_DISPLAY`), a build without the window, or
-  a vr-ide or state folder path with characters other than `A-Z a-z 0-9 / . _ + -`: no launcher
-  is set and claude signs in its own way (it prints the URL; open it anywhere and paste the
-  code). For the path case a notice says so once.
-- The web sign-in is as private as the account folder: any program running as you could read
-  either. Removing the account deletes its web data here; it stays valid at the provider.
-- A program running as you could open this window for an account with a real claude sign-in URL
-  of its own; the window always names the account in its title: approve only a sign-in you
-  started.
 
 #### Usage
 
@@ -547,8 +500,8 @@ dismissed: `switched from claude@work to claude@personal (claude@work limited un
 (`claude` alone is the default account). Reaching 100 %
 alone switches nothing; only the limit message does.
 
-- The next account is the one after the current in the picker's order (`default`, then the
-  names), wrapping. Skipped: accounts limited until a later time, accounts whose history is not
+- The next account is the one after the current among the named accounts in the picker's order,
+  wrapping (the tool's own config, `default`, is never a target). Skipped: accounts limited until a later time, accounts whose history is not
   shared, and accounts vr-ide has not yet seen working — an account counts as working once
   claude has run on it in vr-ide and reported its usage, so sign in and use each account once.
   An account that shows the login screen is taken as not working and the next one is tried.

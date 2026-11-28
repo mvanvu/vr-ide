@@ -1275,7 +1275,9 @@ fn add_account(app: &mut App) {
         }
         Err(e) => {
             rebuild_picker(app);
-            app.error(format!("AI: account {name} created; its sign-in did not start: {e}"));
+            app.error(format!(
+                "AI: account {name} created; its sign-in did not start: {e}"
+            ));
         }
     }
 }

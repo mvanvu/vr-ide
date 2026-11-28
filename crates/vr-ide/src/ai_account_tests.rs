@@ -176,7 +176,9 @@ fn picker_groups_accounts_per_tool() {
         .collect();
     assert_eq!(
         shown,
-        ["[claude]", "work", "+claude", "[codex]", "cx", "+codex", "single"]
+        [
+            "[claude]", "work", "+claude", "[codex]", "cx", "+codex", "single"
+        ]
     );
     // Enter at once never starts the tool's own config while the tool has accounts.
     let p = e.app.ai.picker.as_ref().unwrap();
@@ -252,16 +254,23 @@ fn add_account_creates_the_folder_and_starts_on_it() {
     assert_eq!(e.app.terminal.tabs.len(), 1);
     assert_eq!(e.app.terminal.active, 0);
     assert!(e.app.terminal.visible);
-    assert_eq!(e.app.focus, crate::app::Focus::Terminal, "keys go to the login");
+    assert_eq!(
+        e.app.focus,
+        crate::app::Focus::Terminal,
+        "keys go to the login"
+    );
     let text = term_wait(&e.app, 0, |s| s.contains("CXH:"));
     let flat = text.replace('\n', "");
     // The plain tool (no statusLine settings, no resume words) on the account's folder only.
-    assert!(flat.contains("ARGV:CCD:"), "{text}");
+    assert!(flat.contains("ARGV:|CCD:"), "{text}");
     assert!(
         flat.contains(&format!("CCD:{}|", folder.display())),
         "{text}"
     );
-    assert!(flat.contains(&format!("CXH:{}", inherited("CODEX_HOME"))), "{text}");
+    assert!(
+        flat.contains(&format!("CXH:{}", inherited("CODEX_HOME"))),
+        "{text}"
+    );
     assert!(
         notices(&e.app).contains(
             &"Account personal created: type /login in its terminal tab (the browser signs in \
@@ -683,7 +692,8 @@ fn named_sessions_share_the_tools_history() {
     std::fs::write(alt.join("projects"), "file").unwrap();
     crate::ai::open_tool(&mut e.app, "claude @work").unwrap();
     crate::ai::open_tool(&mut e.app, "claude @alt").unwrap();
-    crate::ai::open_tool(&mut e.app, "claude").unwrap();
+    // D63 (A1): with accounts, `claude` alone is refused; codex has none.
+    assert!(crate::ai::open_tool(&mut e.app, "claude").is_err());
     crate::ai::open_tool(&mut e.app, "codex").unwrap();
     assert_eq!(
         std::fs::read_link(work.join("projects")).unwrap(),
@@ -698,7 +708,7 @@ fn named_sessions_share_the_tools_history() {
         "file"
     );
     let flags: Vec<bool> = e.app.ai.sessions.iter().map(|s| s.shared).collect();
-    assert_eq!(flags, [true, false, true, false]);
+    assert_eq!(flags, [true, false, false]);
     let warned: Vec<String> = notices(&e.app)
         .into_iter()
         .filter(|n| n.contains("history"))
@@ -714,11 +724,11 @@ fn named_sessions_share_the_tools_history() {
         .filter(|n| n.contains("history not shared"))
         .count();
     assert_eq!(again, 1, "{:?}", notices(&e.app));
-    crate::ai::close(&mut e.app, 4);
+    crate::ai::close(&mut e.app, 3);
     // A second session on the linked account keeps the link.
     crate::ai::open_tool(&mut e.app, "claude @work").unwrap();
-    assert!(e.app.ai.sessions[4].shared);
-    assert_eq!(ccd(&e.app, 4), format!("{}|", work.display()));
+    assert!(e.app.ai.sessions[3].shared);
+    assert_eq!(ccd(&e.app, 3), format!("{}|", work.display()));
 }
 
 /// FR-1 R2 (D91): a limit on an account, kept unwritten while another program held the state

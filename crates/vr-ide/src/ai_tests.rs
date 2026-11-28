@@ -107,11 +107,11 @@ fn f12_opens_the_empty_picker_with_installed_tools_and_hides_again() {
     let p = app.ai.picker.as_ref().expect("empty state");
     assert_eq!(p.back, None);
     assert_eq!(p.missing, ["aider"]);
-    assert_eq!(p.choice(), Some(("claude", None)), "the first default");
+    assert_eq!(p.choice(), Some(("claude", None)), "the first tool");
     assert_eq!(
         p.rows.len(),
-        4,
-        "claude header + default + add account, gemini row"
+        3,
+        "claude (no accounts yet) + add account, gemini row"
     );
     // Esc in the empty state hides the panel; f12 hides it too once shown and focused.
     press(&mut app, KeyCode::Esc);

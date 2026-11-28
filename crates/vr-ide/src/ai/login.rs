@@ -126,7 +126,9 @@ mod tests {
         for bad in ["--help", "-oProxyCommand=x", "-https://x"] {
             assert!(!target_ok(OsStr::new(bad)), "{bad}");
         }
-        assert!(target_ok(OsStr::new("https://claude.com/cai/oauth/authorize?x")));
+        assert!(target_ok(OsStr::new(
+            "https://claude.com/cai/oauth/authorize?x"
+        )));
     }
 
     #[test]
