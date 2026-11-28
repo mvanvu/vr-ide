@@ -71,7 +71,7 @@ pub enum Step {
 
 /// Why a connection could not start. R4 / R33 (helper lookup and download) and R6 (session
 /// start) produce the variants below; the ssh bootstrap task adds its own.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[derive(Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ConnectError {
     #[error(
         "this vr-ide build carries no remote helper: build it with scripts/build-server.sh \
@@ -114,7 +114,10 @@ pub enum ConnectError {
     StartGarbage { details: String },
     /// `Welcome.proto` or `Welcome.server` is not exactly this build's (SEC-R7); `server` is
     /// the protocol number the helper named.
-    #[error("the remote helper is a different version (protocol {server})")]
+    #[error(
+        "the remote helper is not the version this vr-ide expects (it reports protocol {server}): \
+         reinstall the helper that matches this build"
+    )]
     Proto { server: u16 },
     #[error("timed out while {}", step_text(.0))]
     Timeout(Step),
@@ -222,5 +225,37 @@ fn rpc_text(e: &RpcError) -> String {
         RpcError::Proto { server } => format!("protocol mismatch (helper speaks {server})"),
         RpcError::Io { msg, .. } => format!("i/o error on the host: {}", server_text(msg)),
         RpcError::BadRequest(m) => format!("the helper refused the request: {}", server_text(m)),
+    }
+}
+
+/// Debug prints variant names and sizes only: `details`, `tail` and `why` hold remote text that
+/// must not reach logs through `{:?}` (SEC-R26).
+impl std::fmt::Debug for ConnectError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoHelperBuild => f.write_str("NoHelperBuild"),
+            Self::HelperFileMismatch => f.write_str("HelperFileMismatch"),
+            Self::HelperFileChanged { .. } => f.write_str("HelperFileChanged"),
+            Self::DownloadOff => f.write_str("DownloadOff"),
+            Self::DownloadFailed { why } => f
+                .debug_struct("DownloadFailed")
+                .field("why_len", &why.len())
+                .finish(),
+            Self::DownloadMismatch => f.write_str("DownloadMismatch"),
+            Self::NoCurl => f.write_str("NoCurl"),
+            Self::StartGarbage { details } => f
+                .debug_struct("StartGarbage")
+                .field("details_len", &details.len())
+                .finish(),
+            Self::Proto { server } => f.debug_struct("Proto").field("server", server).finish(),
+            Self::Timeout(step) => f.debug_tuple("Timeout").field(step).finish(),
+            Self::Ssh { code, tail } => f
+                .debug_struct("Ssh")
+                .field("code", code)
+                .field("tail_len", &tail.len())
+                .finish(),
+            Self::Protocol(v) => f.debug_tuple("Protocol").field(v).finish(),
+            Self::Cancelled => f.write_str("Cancelled"),
+        }
     }
 }

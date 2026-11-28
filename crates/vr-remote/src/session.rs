@@ -34,11 +34,16 @@ use crate::error::{self, ConnectError, RemoteError, Step, Violation};
 use crate::remote::HostInfo;
 use crate::transport::{Killer, Transport};
 
+/// Both caps count wire body bytes. A decoded batch (`DirBatch` of short names) costs up to about
+/// 4x its wire size, so real memory is bounded by about 4x these caps (16 MiB per stream, 128 MiB
+/// per session); it stays bounded, which is what SEC-R29 needs.
 /// Bytes a stream may hold that its consumer has not taken yet; past it the stream is cancelled
 /// with [`RemoteError::Overflow`] (SEC-R29 client mirror).
 pub const STREAM_QUEUE_MAX: usize = 4 * 1024 * 1024;
 /// The same cap over all streams of one session.
 pub const SESSION_QUEUE_MAX: usize = 32 * 1024 * 1024;
+/// How long `Shutdown` may wait: the helper grants its processes about 8 s before it answers.
+pub const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(10);
 /// Data frames waiting for the writer; a sender blocks above it.
 const BULK_QUEUE_MAX: usize = 1024 * 1024;
 const READ_CHUNK: usize = 16 * 1024;
@@ -441,6 +446,15 @@ impl Shared {
                     .ok_or(Violation::UnknownStream { stream })?;
                 tracing::debug!(stream, ok = res.is_ok(), "res");
                 if slot.cancelled {
+                    // Overflow and a deadline are reported by the stream itself; a plain cancel
+                    // must not look like a dropped link.
+                    let _ =
+                        slot.tx
+                            .send(Delivery::Fail(if slot.overflowed.load(Ordering::Relaxed) {
+                                RemoteError::Overflow
+                            } else {
+                                RemoteError::Cancelled
+                            }));
                     return Ok(());
                 }
                 let d = match res {
@@ -618,8 +632,8 @@ impl Session {
             move || reader_main(&sh, reader, &nonce, &started_tx)
         });
 
-        match started_rx.recv_timeout(opts.start_timeout) {
-            Ok(Ok(())) => {}
+        let pre_tail = match started_rx.recv_timeout(opts.start_timeout) {
+            Ok(Ok(t)) => t,
             Ok(Err(StartFail::Garbage(tail))) => {
                 sh.end(SessionState::Closed);
                 return Err(ConnectError::StartGarbage {
@@ -637,7 +651,7 @@ impl Session {
                 sh.end(SessionState::Closed);
                 return Err(ConnectError::Timeout(Step::Starting));
             }
-        }
+        };
 
         let hello = Request::Hello {
             proto: PROTO,
@@ -649,8 +663,8 @@ impl Session {
                 sh.end(SessionState::Closed);
                 return Err(match e {
                     RemoteError::Invalid(p) => ConnectError::Protocol(Violation::Frame(p)),
-                    RemoteError::Disconnected
-                    | RemoteError::Rpc(..)
+                    RemoteError::Disconnected => ended_error(&sh, &pre_tail),
+                    RemoteError::Rpc(..)
                     | RemoteError::Busy
                     | RemoteError::Timeout
                     | RemoteError::Cancelled
@@ -676,19 +690,7 @@ impl Session {
                 return fail(ConnectError::Proto { server });
             }
             Err(RemoteError::Timeout) => return fail(ConnectError::Timeout(Step::Starting)),
-            Err(RemoteError::Disconnected) => {
-                let e = match sh.state() {
-                    SessionState::Violated(v) => ConnectError::Protocol(v),
-                    SessionState::Connected
-                    | SessionState::Stalled
-                    | SessionState::Dropped
-                    | SessionState::Closed => ConnectError::Ssh {
-                        code: None,
-                        tail: String::new(),
-                    },
-                };
-                return fail(e);
-            }
+            Err(RemoteError::Disconnected) => return fail(ended_error(&sh, &pre_tail)),
             Err(
                 RemoteError::Rpc(..)
                 | RemoteError::Busy
@@ -813,11 +815,11 @@ impl Session {
         self.sh.end(SessionState::Closed);
     }
 
-    /// With `kill_processes`, first asks the helper to end its processes now (`Shutdown`, 3 s);
+    /// With `kill_processes`, first asks the helper to end its processes now (`Shutdown`, [`SHUTDOWN_DEADLINE`]);
     /// then closes.
     pub fn shutdown(&self, kill_processes: bool) {
         if kill_processes && self.sh.connected() {
-            let _ = self.call(Request::Shutdown, Duration::from_secs(3));
+            let _ = self.call(Request::Shutdown, SHUTDOWN_DEADLINE);
         }
         self.close();
     }
@@ -1021,6 +1023,21 @@ fn writer_main(sh: &Arc<Shared>, mut w: Box<dyn Write + Send>) {
     }
 }
 
+/// The error for a link that ended during the handshake: what the session ended with, with the
+/// sanitized pre-marker tail for "Details" when the remote side just stopped.
+fn ended_error(sh: &Shared, pre_tail: &[u8]) -> ConnectError {
+    match sh.state() {
+        SessionState::Violated(v) => ConnectError::Protocol(v),
+        SessionState::Connected
+        | SessionState::Stalled
+        | SessionState::Dropped
+        | SessionState::Closed => ConnectError::Ssh {
+            code: None,
+            tail: error::details(pre_tail),
+        },
+    }
+}
+
 /// Reads one chunk; `Ok(0)` at end of stream.
 fn read_chunk(r: &mut dyn Read, buf: &mut [u8]) -> std::io::Result<usize> {
     loop {
@@ -1035,7 +1052,7 @@ fn reader_main(
     sh: &Arc<Shared>,
     mut r: Box<dyn Read + Send>,
     nonce: &Nonce,
-    started: &Sender<Result<(), StartFail>>,
+    started: &Sender<Result<Vec<u8>, StartFail>>,
 ) {
     let mut buf = vec![0u8; READ_CHUNK];
     let mut scanner = MarkerScanner::new(nonce);
@@ -1065,7 +1082,7 @@ fn reader_main(
             Ok(Scan::Found(rest)) => {
                 tracing::debug!(dropped = scanner.dropped(), "start marker seen");
                 let rest = rest.to_vec();
-                let _ = started.send(Ok(()));
+                let _ = started.send(Ok(tail.iter().copied().collect()));
                 if !demux(sh, &mut dec, &rest) {
                     return;
                 }

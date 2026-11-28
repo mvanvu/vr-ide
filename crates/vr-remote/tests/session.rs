@@ -1172,4 +1172,69 @@ mod session {
         let b: ConnectError = a;
         assert_eq!(b, vr_remote::error::ConnectError::NoHelperBuild);
     }
+
+    #[test]
+    fn a_cancelled_stream_that_did_not_overflow_reports_cancelled() {
+        let (s, mut f) = connect();
+        let mut st = s.open(Request::Watch).unwrap();
+        let (id, _) = f.req();
+        st.cancel();
+        assert!(matches!(f.recv(), Some(ClientMsg::Cancel { stream }) if stream == id));
+        f.res(id, Err(RpcError::Cancelled));
+        assert!(matches!(next(&mut st), Err(RemoteError::Cancelled)));
+        assert_eq!(s.state(), SessionState::Connected);
+    }
+
+    #[test]
+    fn marker_then_end_of_output_is_an_ssh_error_with_the_tail() {
+        let (h, mut f) = start_with(opts());
+        let n = f.start_line();
+        f.raw(b"vr-server: cannot start\n");
+        f.raw(&marker::start_marker(&n));
+        drop(f);
+        let err = h.join().unwrap().err().unwrap();
+        let ConnectError::Ssh { tail, .. } = &err else {
+            panic!("{err:?}");
+        };
+        assert!(tail.contains("cannot start"), "{tail}");
+    }
+
+    #[test]
+    fn marker_then_bad_bytes_is_a_protocol_error() {
+        let (h, mut f) = start_with(opts());
+        let n = f.start_line();
+        f.raw(&marker::start_marker(&n));
+        f.raw(&[0xff; 64]);
+        let err = h.join().unwrap().err().unwrap();
+        assert!(matches!(&err, ConnectError::Protocol(_)), "{err:?}");
+    }
+
+    #[test]
+    fn version_mismatch_wording_does_not_blame_the_protocol_number() {
+        let text = ConnectError::Proto { server: PROTO }.to_string();
+        assert!(text.contains("version"), "{text}");
+    }
+
+    #[test]
+    fn debug_of_connect_errors_never_prints_remote_text() {
+        let secret = "TOPSECRET-remote-text";
+        for e in [
+            ConnectError::StartGarbage {
+                details: secret.into(),
+            },
+            ConnectError::Ssh {
+                code: Some(255),
+                tail: secret.into(),
+            },
+            ConnectError::DownloadFailed { why: secret.into() },
+        ] {
+            let d = format!("{e:?}");
+            assert!(!d.contains(secret), "{d}");
+        }
+    }
+
+    #[test]
+    fn shutdown_deadline_covers_the_server_grace() {
+        assert!(vr_remote::session::SHUTDOWN_DEADLINE >= Duration::from_secs(8));
+    }
 }
