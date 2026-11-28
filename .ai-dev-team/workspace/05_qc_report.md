@@ -335,3 +335,45 @@ Suggested proposed test (not added, BASE-50): in `crates/vr-core/tests/fence.rs`
 QC_FAIL R8
 
 QC R9 post-merge (0f147f8): cargo build --workspace pass, cargo test -p vr-git 88 passed 0 failed (lib 28, exec 5, fence 5, read 14, security 27, worker 9; 1 bench ignored), fmt --check + clippy --workspace -D warnings pass (log qa-artifacts/R9/postmerge.log).
+
+## QC T7
+Engine: PTY-driven `vr-ide --tui` (driver qa-artifacts/T7/qc/tui_drive.py, copied from T5) against a fake `claude`/`codex` (qa-artifacts/T7/qc/fakebin/) on a temp HOME/XDG/state dir with two fake accounts (work, personal); CLAUDE_CONFIG_DIR unset in the harness, no real claude or account touched. The fake logs its CLAUDE_CONFIG_DIR and args, and feeds the statusLine helper a usage JSON (the way the code reads usage); `busy` = it prints continuously. Tools: Bash, Read, Write; no browser. Window mode shares `App::handle_mouse` with --tui (dev notes, event_loop.rs:318) and was not driven separately (no display).
+Build of the worktree with own target dir: pass. `cargo test -p vr-ide --lib -- ai_switch_tests:: ai_view_tests::`: 58 passed, 0 failed (tests.log).
+| Check | Size | Result | Evidence |
+|---|---|---|---|
+| Two AI tabs (default, work); right-click tab 1 | 120x40 | pass | menu: top `5-hour 33% (resets ..)`, `weekly 16% (resets Nov 30 ..)`; accounts `● default`, `personal  no usage yet`, `work  5h 71% · wk 35%`; then `Rename…`, `Close` (a120/out/menu.txt) |
+| Choose `personal` | 120x40 | pass | tab bar `1 claude@personal 12%  2 claude@work 71%` (c120/out/after.txt); fake.log: third start `CFG=.../accounts/personal --settings .. --resume <tab 1 session id>` (resume by id, the D14 step; unit test covers the continue-args path); tab 2 not restarted (only 3 starts total, tab 2's pid untouched); old tab-1 process ended (no leftover fake processes) |
+| Choose `work` (same account as tab 2) | 120x40 | pass | labels `1 claude@work`, `2 claude@work·2`, `--resume` start on work (b120) |
+| Busy agent asks first | 80x24 | pass | dialog "claude is working; switching ends its run and resumes it on personal." `[Switch] [Cancel]` (e80/out/ask.txt); Esc/Cancel: no new start in fake.log (2 starts only); confirm Switch: tab 1 `claude@personal 12%`, start on personal with `--resume` (f80) |
+| Esc closes the menu | 120x40 | pass | g120/out/esc.txt: menu gone, no action, no restart |
+| Tool without accounts (codex) | 120x40 | pass | menu: `codex does not report usage`, only `● default`, `Rename…`, `Close`; no other account rows (g120/out/menu.txt) |
+| 80x24 layout | 80x24 | pass | tab 1 label is cut to `1` by the narrow bar (existing tab-bar behaviour, tab still hit by the click); menu and ask dialog fit and are readable (e80, f80) |
+Artifacts: qa-artifacts/T7/qc/{a120,b120,c120,g120,e80,f80,d80}/out/*.txt, fake.log per scenario, flow.sh, codex.sh, busy80*.sh, build.log, tests.log. Own target dir deleted. Nothing added or edited in any project tree (worktree git status shows only the developer's files).
+Observations (not defects): the screen model of the driver garbles lines where a status monitor overwrites text (SGR remnants); the AI panel content itself is clear. AC-12 "window" mouse path not run by hand (no display); covered by `right_click_tab` tests.
+
+## Rule check T7
+| Rule | Status | Evidence |
+|---|---|---|
+| AC-12 | pass | right-click -> choose account restarts tab 1 on its CLAUDE_CONFIG_DIR with resume args, label `claude@personal`, tab 2 untouched, busy asks (--tui; window via shared handler + tests) |
+| AC-13 | pass | menu shows both windows, percent, reset times, account usage, codex "does not report usage" |
+| BASE-5/10 | pass | build and tests through run-heavy.sh; related modules only |
+| BASE-14 | pass | background job, turn ended, no polling |
+| BASE-15 | pass | stopped nothing; fake processes ended with their tabs |
+| BASE-17 | pass | no database/app data; temp state under qa-artifacts/T7/qc/<scenario> only |
+| BASE-18 | pass | no agents |
+| BASE-19 | pass | results recorded as checked |
+| BASE-50 | pass | no project file touched |
+
+## QC R8 re-check round 1
+Verdict: QC_PASS R8 (fix round 1, `check_resolved` in vr-core).
+- Harness replayed unchanged (rebuilt against the fixed worktree; fresh base, `qa-artifacts/R8/qc/run2.out`, `strace2.log`): TOTAL_FAIL=0, 57 PASS = 19 per zone. decoy 19/19 refused, allowed/link 19/19 refused (the 6 earlier failures now refused: 4 safe_replace functions, save_doc As + open_doc, plan_replace/plan_replace_roots), allowed/work 19/19 succeed.
+- strace (same syscall set): 0 lines mention the decoy path, 0 lines mention `allowed/link`.
+- Decoy snapshot (names, types, sizes, mtimes, inodes, sha256) before/after identical (`r2_before.*` vs `r2_after.*`).
+- Tests (`tests2.log`, run-heavy.sh, all EXIT 0): vr-fs lib 72 / fence 8 / place 5 / racing_writer 2; vr-search lib 43 / fence 7 / racing_writer 2; vr-core lib 170 / fence 17.
+- Worktree git status: only R8 files, no stray file. No file added or edited in any project tree.
+
+Rule check R8 (re-check): AC-R17 pass, D46 pass, AC-R6/AC-R7 pass (conformance in vr-fs lib 72 passed), BASE-14/15/17/19/50 pass.
+
+QC_PASS R8
+
+R8 post-merge (842717c + master merged): PASS. build --workspace ok; vr-core 170+17; vr-fs 72+8+5+2; vr-search 43+7+2; vr-git 28+5+5+14+27+9 (1 ignored); guard (fmt + clippy -D warnings) exit 0. Log qa-artifacts/R8/qc/postmerge.log.
