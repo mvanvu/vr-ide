@@ -15,14 +15,18 @@
 mod blame;
 mod cmd;
 mod diff;
+mod exec;
 mod parse;
+mod read_commands;
 mod repo;
 mod sanitize;
 mod worker;
 
 pub use blame::{Blame, BlameCommit, BlameLine, Signature};
-pub use cmd::Options;
+pub use cmd::{FIXED_CONFIG, Limits, LocalRunner, Options, Output};
 pub use diff::{ChangeKind, LineChange, equal_lines};
+pub use exec::{GitExec, HEAD_MAX, PathProbe};
+pub use read_commands::{GitRefused, MAX_ARGS, OID, READ_COMMANDS, check_args};
 pub use repo::{AheadBehind, Head, Repo};
 pub use sanitize::sanitize_line;
 pub use worker::{GitWorker, Reply, Request, Response};
@@ -60,6 +64,9 @@ pub enum GitError {
     Parse { cmd: String, what: String },
     #[error("i/o error: {}", sanitize_line(.0))]
     Io(String),
+    /// The argument vector is not one vr-git issues ([`READ_COMMANDS`]).
+    #[error("{0}")]
+    Refused(GitRefused),
     #[error("request superseded by a newer one")]
     Superseded,
     #[error("git access was shut down")]

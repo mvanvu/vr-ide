@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use ratatui::style::Color;
 
 use super::*;
-use crate::monitor::{MemInfo, Monitor, Reading};
+use crate::monitor::{DiskUsage, MemInfo, Monitor, Reading};
 use crate::theme::{ColorDepth, contrast, to_rgb};
 
 const ROOT: &str = "/home/user/DEV/shop";
@@ -26,6 +26,84 @@ fn reading() -> Reading {
         uptime: Some(3 * 86_400 + 4 * 3600 + 120),
         own_cpu: Some(1.2),
         own_rss: Some(49_152),
+        // 465.8 GiB disk, 120.0 used, 345.8 free (74 % free).
+        disk: Some(disk(465.8, 345.8)),
+    }
+}
+
+fn disk(total_gib: f64, free_gib: f64) -> DiskUsage {
+    let gib = (1u64 << 30) as f64;
+    DiskUsage {
+        total: (total_gib * gib) as u64,
+        used: ((total_gib - free_gib) * gib) as u64,
+        free: (free_gib * gib) as u64,
+    }
+}
+
+fn with_disk(app: &mut App, d: Option<DiskUsage>) {
+    let mut r = reading();
+    r.disk = d;
+    app.monitor = Monitor::fixed(r, &history(0), &history(5));
+}
+
+#[test]
+fn disk_row_shows_used_total_and_free_at_every_size() {
+    let mut app = welcome_app();
+    for (w, h) in [(120, 40), (80, 24), (40, 12)] {
+        let screen = lines(&mut app, w, h).join("\n");
+        assert!(screen.contains("DSK "), "{w}x{h}:\n{screen}");
+        assert!(screen.contains("345.8 GiB free"), "{w}x{h}:\n{screen}");
+        assert!(screen.contains("26%"), "{w}x{h}:\n{screen}");
+    }
+    let wide = lines(&mut app, 80, 24).join("\n");
+    assert!(wide.contains("120.0/465.8 GiB"), "{wide}");
+    // The rows that were there before are still on screen.
+    for kept in ["CPU ", "RAM ", "SWP ", "LOAD", "VR-IDE", "RSS"] {
+        assert!(wide.contains(kept), "{kept:?} pushed off:\n{wide}");
+    }
+    let tiny = lines(&mut app, 40, 12).join("\n");
+    for kept in ["CPU ", "RAM ", "Go to file", "Quit"] {
+        assert!(tiny.contains(kept), "{kept:?} pushed off:\n{tiny}");
+    }
+}
+
+#[test]
+fn disk_row_colours_follow_the_free_space() {
+    let mut app = welcome_app();
+    let theme = Theme::from_name(&app.settings.theme);
+    let colour = |app: &mut App| {
+        let t = draw(app, 120, 40);
+        let buf = t.backend().buffer();
+        for y in 0..buf.area.height {
+            let row: String = (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect();
+            if row.contains("DSK ") {
+                let i = row.rfind('%').unwrap();
+                let x = row[..i].chars().count() as u16 - 1;
+                return buf[(x, y)].fg;
+            }
+        }
+        panic!("no DSK row");
+    };
+    with_disk(&mut app, Some(disk(100.0, 50.0)));
+    assert_eq!(colour(&mut app), theme.ok.fg.unwrap());
+    with_disk(&mut app, Some(disk(100.0, 10.0)));
+    assert_eq!(colour(&mut app), theme.warning.fg.unwrap());
+    with_disk(&mut app, Some(disk(100.0, 2.0)));
+    assert_eq!(colour(&mut app), theme.error.fg.unwrap());
+}
+
+#[test]
+fn disk_in_tib_and_unreadable_disk() {
+    let mut app = welcome_app();
+    with_disk(&mut app, Some(disk(2048.0, 1024.0)));
+    let screen = lines(&mut app, 120, 40).join("\n");
+    assert!(screen.contains("1.0/2.0 TiB"), "{screen}");
+    assert!(screen.contains("1.0 TiB free"), "{screen}");
+    with_disk(&mut app, None);
+    for (w, h) in [(120, 40), (80, 24), (40, 12)] {
+        let screen = lines(&mut app, w, h).join("\n");
+        let row = screen.lines().find(|l| l.contains("DSK ")).unwrap();
+        assert!(row.contains('—'), "{w}x{h}: {row}");
     }
 }
 
@@ -228,6 +306,8 @@ fn off_linux_the_panel_says_so() {
         let screen = lines(&mut app, w, h).join("\n");
         assert!(screen.contains("monitor: Linux only"), "{w}x{h}:\n{screen}");
         assert!(!screen.contains("RAM "), "{w}x{h}:\n{screen}");
+        assert!(screen.contains("disk: n/a"), "{w}x{h}:\n{screen}");
+        assert!(!screen.contains("DSK "), "{w}x{h}:\n{screen}");
     }
 }
 

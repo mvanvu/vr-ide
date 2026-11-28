@@ -1,0 +1,439 @@
+//! The AI tab's right-click menu (AC-12, AC-13, D14, D15): the tab's usage on top (what
+//! `/ai usage` says), its tool's accounts with the current one marked and each one's last known
+//! usage, then Rename / Close. Choosing another account moves the tab there through the
+//! automatic switch's steps ([`super::switch::to_account`]), after asking while the agent is
+//! busy. Drawn by `ui::ai_view::render_menu`; its keys work only while it is open.
+
+use std::time::Instant;
+
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, MouseButton, MouseEvent, MouseEventKind};
+use ratatui::layout::Rect;
+use ratatui::text::Span;
+
+use super::limits::{self, Zone};
+use super::{accounts, switch, usage};
+use crate::app::{App, Focus};
+use crate::commands::dialog::DialogAction;
+use crate::commands::file::CANCEL;
+use crate::ui::dialog::{ConfirmDialog, DialogWidget};
+
+/// The dialog's button that goes on with the switch.
+const SWITCH: &str = "Switch";
+/// Cells between an account's name and its usage.
+const GAP: usize = 3;
+/// The current account's mark.
+pub const CURRENT: &str = "● ";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Row {
+    /// A line of the tab's usage, or why there is none.
+    Info(String),
+    /// A rule between the parts.
+    Rule,
+    /// One account of the tab's tool (`None`: the default one) and its last known usage.
+    Account {
+        name: Option<String>,
+        current: bool,
+        usage: String,
+    },
+    Rename,
+    Close,
+}
+
+impl Row {
+    /// Rows the arrows and the pointer stop on.
+    pub fn enabled(&self) -> bool {
+        match self {
+            Row::Account { current, .. } => !current,
+            Row::Rename | Row::Close => true,
+            Row::Info(_) | Row::Rule => false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Menu {
+    /// The session it is for ([`super::AiSession::serial`]): a tab closed or moved meanwhile
+    /// is never acted on by mistake.
+    pub serial: u64,
+    /// The box's title: the tab's account (`claude@work`).
+    pub title: String,
+    pub rows: Vec<Row>,
+    /// Always an enabled row (Rename and Close always are).
+    pub selected: usize,
+    /// First row drawn: a box cut by a short screen scrolls so `selected` is always drawn
+    /// (D58); set by [`Menu::place`].
+    pub top: usize,
+    /// Pointer cell of the right click.
+    pub at: (u16, u16),
+    /// Box on screen, borders included, as the last frame placed it.
+    pub area: Rect,
+}
+
+fn width_of(s: &str) -> usize {
+    Span::raw(s).width()
+}
+
+impl Menu {
+    /// The width of an account's name column (mark included).
+    pub fn name_width(&self) -> usize {
+        self.rows
+            .iter()
+            .filter_map(|r| match r {
+                Row::Account { name, .. } => Some(width_of(CURRENT) + width_of(label(name))),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Width and height of the box, borders included.
+    fn size(&self) -> (u16, u16) {
+        let names = self.name_width();
+        let inner = self
+            .rows
+            .iter()
+            .map(|r| match r {
+                Row::Info(t) => width_of(t),
+                Row::Rule => 0,
+                Row::Account { usage, .. } if usage.is_empty() => names,
+                Row::Account { usage, .. } => names + GAP + width_of(usage),
+                Row::Rename => width_of(CURRENT) + width_of(RENAME),
+                Row::Close => width_of(CURRENT) + width_of(CLOSE),
+            })
+            .chain([width_of(&self.title) + 2])
+            .max()
+            .unwrap_or(0);
+        // Border and a space on each side.
+        let w = u16::try_from(inner + 4).unwrap_or(u16::MAX);
+        (w, u16::try_from(self.rows.len() + 2).unwrap_or(u16::MAX))
+    }
+
+    /// Rows the box has room for (borders left out).
+    pub fn visible(&self) -> usize {
+        usize::from(self.area.height.saturating_sub(2))
+    }
+
+    /// Just under the pointer's row (the tab bar stays readable), moved left as needed to stay
+    /// inside `screen`, cut at its bottom and scrolled so the selected row is drawn (D58).
+    pub fn place(&mut self, screen: Rect) {
+        let room = (screen.y + screen.height).saturating_sub(self.at.1 + 1);
+        if self.size().1 > room && self.rows.contains(&Row::Rule) {
+            // A short screen: the rules give way so Close stays (none of them is selectable).
+            let chosen = self.rows[self.selected].clone();
+            self.rows.retain(|r| *r != Row::Rule);
+            self.selected = self.rows.iter().position(|r| *r == chosen).unwrap_or(0);
+        }
+        let (w, h) = self.size();
+        let w = w.min(screen.width);
+        let right = screen.x + screen.width;
+        let bottom = screen.y + screen.height;
+        let x = self.at.0.clamp(screen.x, right.saturating_sub(w));
+        let y = (self.at.1 + 1).clamp(screen.y, bottom.saturating_sub(1));
+        self.area = Rect::new(x, y, w, h.min(bottom - y));
+        let shown = self.visible().max(1);
+        if self.selected < self.top {
+            self.top = self.selected;
+        } else if self.selected >= self.top + shown {
+            self.top = self.selected + 1 - shown;
+        }
+        self.top = self.top.min(self.rows.len().saturating_sub(shown));
+    }
+
+    /// Row index under the screen cell, when it is drawn.
+    fn row_at(&self, column: u16, row: u16) -> Option<usize> {
+        let a = self.area;
+        let inside =
+            column > a.x && column + 1 < a.x + a.width && row > a.y && row + 1 < a.y + a.height;
+        inside
+            .then(|| self.top + usize::from(row - a.y - 1))
+            .filter(|&i| i < self.rows.len())
+    }
+
+    fn contains(&self, column: u16, row: u16) -> bool {
+        let a = self.area;
+        column >= a.x && column < a.x + a.width && row >= a.y && row < a.y + a.height
+    }
+
+    /// Next enabled row from `selected` in direction `step` (stays when there is none).
+    fn step(&mut self, step: isize) {
+        let mut i = self.selected as isize;
+        loop {
+            i += step;
+            if i < 0 || i as usize >= self.rows.len() {
+                return;
+            }
+            if self.rows[i as usize].enabled() {
+                self.selected = i as usize;
+                return;
+            }
+        }
+    }
+}
+
+pub const RENAME: &str = "Rename…";
+pub const CLOSE: &str = "Close";
+
+/// An account's name in the menu.
+pub fn label(name: &Option<String>) -> &str {
+    name.as_deref().unwrap_or(accounts::DEFAULT)
+}
+
+/// `5h 63% · wk 41%`: an account row's usage; the windows not reported are left out.
+pub fn short_usage(u: &usage::Usage) -> Option<String> {
+    let parts: Vec<String> = [("5h", u.five_hour), ("wk", u.seven_day)]
+        .into_iter()
+        .filter_map(|(name, w)| w.map(|w| format!("{name} {}%", w.used_percentage.floor() as u32)))
+        .collect();
+    (!parts.is_empty()).then(|| parts.join(" · "))
+}
+
+fn has_windows(u: &usage::Usage) -> bool {
+    u.five_hour.is_some() || u.seven_day.is_some()
+}
+
+/// Opens the menu of session `i` with its pointer cell `at`; the tab becomes the active one.
+pub fn open(app: &mut App, i: usize, at: (u16, u16)) {
+    let Some(s) = app.ai.sessions.get(i) else {
+        return;
+    };
+    let tool = s.tool.clone();
+    let now = usage::now_secs();
+    let zone = Zone::local();
+    let mut rows = Vec::new();
+    let reports = usage::reports_usage(&tool);
+    // The tab's usage: what `/ai usage` says, one window a line.
+    if !reports {
+        rows.push(Row::Info(format!("{tool} does not report usage")));
+    } else {
+        match s.usage.as_ref().filter(|u| has_windows(u)) {
+            Some(u) => rows.extend(usage::window_texts(u, now, zone).into_iter().map(Row::Info)),
+            None => rows.push(Row::Info("no usage reported yet".into())),
+        }
+    }
+    // The tool's accounts, in the picker's order (the default one, then the named ones).
+    let state = app.ai.state_dir.clone();
+    if let Some(state) = state
+        .as_deref()
+        .filter(|_| accounts::var_for(&tool).is_some())
+    {
+        let known = app.ai.state_writes.load(state);
+        let names: Vec<Option<String>> = std::iter::once(None)
+            .chain(accounts::for_tool(state, &tool).into_iter().map(Some))
+            .collect();
+        rows.push(Row::Rule);
+        for name in names {
+            let current = name == s.account;
+            let usage = if !reports {
+                String::new()
+            } else {
+                account_usage(app, s, &name, &known, now, zone)
+            };
+            rows.push(Row::Account {
+                name,
+                current,
+                usage,
+            });
+        }
+    }
+    rows.push(Row::Rule);
+    rows.push(Row::Rename);
+    rows.push(Row::Close);
+    let selected = rows.iter().position(Row::enabled).unwrap_or(0);
+    let mut menu = Menu {
+        serial: s.serial,
+        title: usage::account_name(&tool, s.account.as_deref()),
+        rows,
+        selected,
+        top: 0,
+        at,
+        area: Rect::default(),
+    };
+    // Placed now as the next frame will place it, so a click before that frame hits a row.
+    let l = app.layout;
+    menu.place(Rect::new(
+        0,
+        0,
+        l.status.x + l.status.width,
+        l.ai.y + l.ai.height,
+    ));
+    app.ai.menu = Some(menu);
+    app.ai.active = i;
+    app.ai.selection = None;
+    super::reveal(app);
+}
+
+/// An account's last known usage: the tab's own report for its account, else the last report
+/// any tab of this run had on it, else its limit, else that none is known.
+fn account_usage(
+    app: &App,
+    s: &super::AiSession,
+    name: &Option<String>,
+    known: &std::collections::BTreeMap<String, limits::AccountState>,
+    now: i64,
+    zone: &Zone,
+) -> String {
+    let key = limits::state_key(&s.tool, name.as_deref());
+    let own = s
+        .usage
+        .as_ref()
+        .filter(|u| *name == s.account && has_windows(u));
+    let last = own.or_else(|| key.as_ref().and_then(|k| app.ai.account_usage.get(k)));
+    if let Some(text) = last.and_then(short_usage) {
+        return text;
+    }
+    match key.and_then(|k| known.get(&k).copied()) {
+        Some(a) if a.limited_until.is_some_and(|t| t > now) => match a.limited_until {
+            Some(t) if !a.guessed => format!("limited until {}", usage::reset_clock(t, now, zone)),
+            _ => "limited".into(),
+        },
+        _ => "no usage yet".into(),
+    }
+}
+
+pub fn close(app: &mut App) {
+    if app.ai.menu.take().is_some() {
+        app.dirty = true;
+    }
+}
+
+/// Runs row `i` when it is enabled: the menu closes first.
+fn choose(app: &mut App, i: usize) {
+    let Some(menu) = app.ai.menu.as_ref() else {
+        return;
+    };
+    let Some(row) = menu.rows.get(i).filter(|r| r.enabled()).cloned() else {
+        return;
+    };
+    let serial = menu.serial;
+    close(app);
+    let Some(at) = app.ai.sessions.iter().position(|s| s.serial == serial) else {
+        return;
+    };
+    match row {
+        Row::Account { name, .. } => ask_switch(app, at, name),
+        Row::Rename => {
+            app.ai.active = at;
+            app.run_command("ai.rename", crate::commands::registry::CmdArgs::None);
+        }
+        Row::Close => super::close_asking(app, at),
+        Row::Info(_) | Row::Rule => {}
+    }
+}
+
+/// D14: switches session `i` to `to` at once while its agent is quiet; while it printed within
+/// the last second, "Switch account?" asks first, Cancel selected.
+fn ask_switch(app: &mut App, i: usize, to: Option<String>) {
+    let now = app.now();
+    let s = &app.ai.sessions[i];
+    let busy = s.running() && !s.limit_watch.quiet(now);
+    if !busy {
+        switch_now(app, i, to, now);
+        return;
+    }
+    let target = usage::account_name(&s.tool, to.as_deref());
+    let message = format!(
+        "{} is working; switching ends its run and resumes it on {target}.",
+        app.ai.label(i)
+    );
+    let mut dialog = ConfirmDialog::new("Switch account?", message, &[SWITCH, CANCEL]);
+    dialog.selected = 1;
+    let action = DialogAction::SwitchAiAccount {
+        serial: s.serial,
+        pid: s.tab.pid(),
+        account: to,
+    };
+    app.open_dialog(DialogWidget::Confirm(dialog), action);
+}
+
+/// Switch was chosen: the session asked about moves when it is still on the run it was asked
+/// about, or that run simply ended (an exited tab needs no asking); a run that replaced it is
+/// left alone with a notice. A closed session is nothing to do.
+pub fn answer_switch(app: &mut App, serial: u64, pid: Option<u32>, to: Option<String>) {
+    let Some(i) = app.ai.sessions.iter().position(|s| s.serial == serial) else {
+        return;
+    };
+    let s = &app.ai.sessions[i];
+    if s.running() && s.tab.pid() != pid {
+        let label = app.ai.label(i);
+        app.warn(format!("{label}: its run changed; not switched"));
+        return;
+    }
+    let now = app.now();
+    switch_now(app, i, to, now);
+}
+
+fn switch_now(app: &mut App, i: usize, to: Option<String>, now: Instant) {
+    if let Err(e) = switch::to_account(app, i, to, now) {
+        app.error(format!("AI: {e}"));
+    }
+    app.dirty = true;
+}
+
+/// Keys while the menu is open: Up/Down/Home/End move over the rows that can be chosen, Enter
+/// runs one, Esc closes. Any other key closes the menu and is handled as usual (false).
+pub fn handle_key(app: &mut App, key: &KeyEvent) -> bool {
+    if app.ai.menu.is_none() {
+        return false;
+    }
+    if app.focus != Focus::Ai || !app.ai.visible || !key.modifiers.is_empty() {
+        close(app);
+        return false;
+    }
+    let Some(menu) = &mut app.ai.menu else {
+        return false;
+    };
+    app.dirty = true;
+    match key.code {
+        KeyCode::Up => menu.step(-1),
+        KeyCode::Down => menu.step(1),
+        KeyCode::Home => menu.selected = menu.rows.iter().position(Row::enabled).unwrap_or(0),
+        KeyCode::End => menu.selected = menu.rows.iter().rposition(Row::enabled).unwrap_or(0),
+        // A held Enter never chooses.
+        KeyCode::Enter if key.kind == KeyEventKind::Repeat => {}
+        KeyCode::Enter => {
+            let i = menu.selected;
+            choose(app, i);
+        }
+        KeyCode::Esc => close(app),
+        _ => {
+            close(app);
+            return false;
+        }
+    }
+    true
+}
+
+/// Mouse while the menu is open; true when the event is used up. Motion highlights a row that
+/// can be chosen, a left press runs it; a press outside closes the menu and does nothing else,
+/// except a right press on the AI tab bar, which goes on to open the menu there (false).
+pub fn handle_mouse(app: &mut App, ev: &MouseEvent) -> bool {
+    let Some(menu) = &mut app.ai.menu else {
+        return false;
+    };
+    let on = menu.row_at(ev.column, ev.row);
+    match ev.kind {
+        MouseEventKind::Moved => {
+            if let Some(i) = on
+                && menu.rows[i].enabled()
+                && menu.selected != i
+            {
+                menu.selected = i;
+                app.dirty = true;
+            }
+        }
+        MouseEventKind::Down(button) if !menu.contains(ev.column, ev.row) => {
+            close(app);
+            let a = app.layout.ai;
+            let on_bar = ev.row == a.y && ev.column >= a.x && ev.column < a.x + a.width;
+            return !(button == MouseButton::Right && on_bar);
+        }
+        MouseEventKind::Down(MouseButton::Left) => {
+            if let Some(i) = on {
+                choose(app, i);
+            }
+        }
+        _ => {}
+    }
+    true
+}

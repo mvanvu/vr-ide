@@ -40,6 +40,8 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::fence;
+
 static CONFLICT_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// What `replace_if_unchanged` did.
@@ -103,6 +105,9 @@ pub fn replace_if_unchanged(
     swap: &mut dyn FnMut(&Path, &Path) -> io::Result<()>,
     seam: &mut dyn FnMut(Step),
 ) -> io::Result<Outcome> {
+    // Refused before anything is read or swapped, so `tmp` still holds only our bytes (the
+    // `Err` contract below).
+    fence_both(tmp, target)?;
     let ours = Mark::of(tmp)?;
     if !(checks.target_unchanged)(target)? {
         remove_unexposed(tmp);
@@ -246,6 +251,7 @@ fn proven(
 /// no-replace) where that is unsupported; on filesystems with neither (vfat, exFAT) it checks
 /// and renames, with the D32 window.
 pub fn create_if_absent(tmp: &Path, target: &Path) -> io::Result<bool> {
+    fence_both(tmp, target)?;
     let refused = |tmp: &Path| {
         remove_unexposed(tmp);
         Ok(false)
@@ -279,11 +285,13 @@ pub fn create_if_absent(tmp: &Path, target: &Path) -> io::Result<bool> {
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub fn exchange_files(a: &Path, b: &Path) -> io::Result<()> {
     use rustix::fs::{CWD, RenameFlags, renameat_with};
+    fence_both(a, b)?;
     renameat_with(CWD, a, CWD, b, RenameFlags::EXCHANGE).map_err(io::Error::from)
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
-pub fn exchange_files(_a: &Path, _b: &Path) -> io::Result<()> {
+pub fn exchange_files(a: &Path, b: &Path) -> io::Result<()> {
+    fence_both(a, b)?;
     Err(io::Error::from(io::ErrorKind::Unsupported))
 }
 
@@ -292,12 +300,23 @@ pub fn exchange_files(_a: &Path, _b: &Path) -> io::Result<()> {
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub fn rename_noreplace(a: &Path, b: &Path) -> io::Result<()> {
     use rustix::fs::{CWD, RenameFlags, renameat_with};
+    fence_both(a, b)?;
     renameat_with(CWD, a, CWD, b, RenameFlags::NOREPLACE).map_err(io::Error::from)
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
-pub fn rename_noreplace(_a: &Path, _b: &Path) -> io::Result<()> {
+pub fn rename_noreplace(a: &Path, b: &Path) -> io::Result<()> {
+    fence_both(a, b)?;
     Err(io::Error::from(io::ErrorKind::Unsupported))
+}
+
+/// The remote fence (SEC-R8) on both names a write function touches: each is renamed onto,
+/// swapped or created through its folder, which must resolve inside (a symlinked folder
+/// beneath an allowed one must not carry the rename out); a refusal stops the call before
+/// any write.
+fn fence_both(a: &Path, b: &Path) -> io::Result<()> {
+    fence::check_resolved_parent(a)?;
+    fence::check_resolved_parent(b)
 }
 
 /// Deletes `tmp` while it has never been at the target: only the caller's own private file

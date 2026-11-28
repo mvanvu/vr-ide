@@ -333,7 +333,17 @@ pub fn account_name(tool: &str, account: Option<&str>) -> String {
 /// What `/ai usage` says: `claude@work: 5-hour 63% (resets 15:00) · weekly 41% (resets Dec 3
 /// 15:00)`; a window the tool did not report says so.
 pub fn usage_text(who: &str, u: &Usage, now: i64, zone: &super::limits::Zone) -> String {
-    let parts: Vec<String> = [("5-hour", u.five_hour), ("weekly", u.seven_day)]
+    format!("{who}: {}", window_texts(u, now, zone).join(" · "))
+}
+
+/// Only claude reports usage windows (its statusLine); codex reports its id alone.
+pub fn reports_usage(tool: &str) -> bool {
+    tool == "claude"
+}
+
+/// Each window as `/ai usage` names it: `5-hour 63% (resets 15:00)`, `weekly not reported`.
+pub fn window_texts(u: &Usage, now: i64, zone: &super::limits::Zone) -> Vec<String> {
+    [("5-hour", u.five_hour), ("weekly", u.seven_day)]
         .into_iter()
         .map(|(name, w)| match w {
             Some(w) => {
@@ -345,8 +355,7 @@ pub fn usage_text(who: &str, u: &Usage, now: i64, zone: &super::limits::Zone) ->
             }
             None => format!("{name} not reported"),
         })
-        .collect();
-    format!("{who}: {}", parts.join(" · "))
+        .collect()
 }
 
 /// `/ai usage`: the active session's windows, reset times and account, as an info notice.
@@ -359,8 +368,7 @@ pub fn show(app: &mut crate::app::App, rest: &str) -> Result<(), String> {
         .active_session()
         .ok_or("/ai usage: no AI session is active")?;
     let who = account_name(&s.tool, s.account.as_deref());
-    // Only claude reports usage windows (its statusLine); codex reports its id alone.
-    if s.tool != "claude" {
+    if !reports_usage(&s.tool) {
         return Err(format!("/ai usage: {} does not report usage", s.tool));
     }
     let u = s

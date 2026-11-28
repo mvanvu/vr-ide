@@ -17,7 +17,7 @@ use std::time::SystemTime;
 
 use vr_core::{
     DiskStamp, DiskState, DiskVersion, DocError, Document, WatchError, Watcher, create_temp, fence,
-    motion,
+    motion, safe_replace,
 };
 
 static LOCK: Mutex<()> = Mutex::new(());
@@ -33,9 +33,29 @@ impl Drop for Armed {
     }
 }
 
+/// The process cwd moved into the fixture folder for the test and moved back on drop, so a
+/// relative path that got past a broken fence lands in the temp folder, not in the crate.
+struct Cwd(PathBuf);
+
+impl Cwd {
+    fn enter(dir: &Path) -> Self {
+        let prev = std::env::current_dir().unwrap();
+        std::env::set_current_dir(dir).unwrap();
+        Cwd(prev)
+    }
+}
+
+impl Drop for Cwd {
+    fn drop(&mut self) {
+        let _ = std::env::set_current_dir(&self.0);
+    }
+}
+
 /// Holds `LOCK` for the whole test, setup included: another test's armed fence would refuse
-/// the setup's own writes.
+/// the setup's own writes. `_cwd` is first so it drops while `LOCK` is held and before the
+/// folder is removed.
 struct Fx {
+    _cwd: Cwd,
     _lock: MutexGuard<'static, ()>,
     _dir: tempfile::TempDir,
     allowed: PathBuf,
@@ -52,6 +72,7 @@ fn fixture() -> Fx {
     fs::write(decoy.join("a.txt"), "decoy a\n").unwrap();
     fs::write(decoy.join("sub/b.txt"), "decoy b\n").unwrap();
     Fx {
+        _cwd: Cwd::enter(dir.path()),
         _lock: lock,
         _dir: dir,
         allowed,
@@ -311,4 +332,240 @@ fn bad_allowed_entries_narrow_the_set() {
     assert!(is_violation(
         &fence::check(&fx.allowed.join("x")).unwrap_err()
     ));
+}
+
+#[test]
+fn safe_replace_write_functions_refuse_decoy_targets() {
+    let fx = fixture();
+    let tmp = fx.allowed.join("ours.tmp");
+    fs::write(&tmp, "ours\n").unwrap();
+    let a = fx.decoy.join("a.txt");
+    let new = fx.decoy.join("new.txt");
+    let before = snapshot(&fx.decoy);
+    let _armed = arm(&fx);
+
+    let (mut t1, mut t2, mut t3) = (
+        |_: &Path| Ok(true),
+        |_: &Path| Ok(true),
+        |_: &Path| Ok(true),
+    );
+    let mut swaps = 0;
+    let replaced = safe_replace::replace_if_unchanged(
+        &tmp,
+        &a,
+        safe_replace::Checks {
+            target_unchanged: &mut t1,
+            holds_expected: &mut t2,
+            holds_ours: &mut t3,
+        },
+        &mut |x, y| {
+            swaps += 1;
+            safe_replace::exchange_files(x, y)
+        },
+        &mut |_| {},
+    );
+    assert!(is_violation(&replaced.unwrap_err()));
+    assert_eq!(swaps, 0, "refused before the swap");
+    assert!(is_violation(
+        &safe_replace::create_if_absent(&tmp, &new).unwrap_err()
+    ));
+    assert!(is_violation(
+        &safe_replace::exchange_files(&tmp, &a).unwrap_err()
+    ));
+    assert!(is_violation(
+        &safe_replace::exchange_files(&a, &tmp).unwrap_err()
+    ));
+    assert!(is_violation(
+        &safe_replace::rename_noreplace(&tmp, &new).unwrap_err()
+    ));
+    assert!(is_violation(
+        &safe_replace::rename_noreplace(&a, &fx.allowed.join("took")).unwrap_err()
+    ));
+    // Relative and `..` targets too (the process cwd is local).
+    assert!(is_violation(
+        &safe_replace::create_if_absent(&tmp, Path::new("rel.txt")).unwrap_err()
+    ));
+    let through_parent = fx.allowed.join("../project/a.txt");
+    assert!(is_violation(
+        &safe_replace::exchange_files(&tmp, &through_parent).unwrap_err()
+    ));
+
+    assert_eq!(
+        fs::read_to_string(&tmp).unwrap(),
+        "ours\n",
+        "our temp file is untouched"
+    );
+    assert!(!Path::new("rel.txt").exists());
+    assert_eq!(snapshot(&fx.decoy), before, "the decoy is unchanged");
+}
+
+#[test]
+fn safe_replace_keeps_working_inside_allowed_dirs() {
+    let fx = fixture();
+    let target = fx.allowed.join("t.txt");
+    let tmp = fx.allowed.join("ours.tmp");
+    fs::write(&tmp, "new\n").unwrap();
+    let _armed = arm(&fx);
+    assert!(safe_replace::create_if_absent(&tmp, &target).unwrap());
+    fs::write(&tmp, "newer\n").unwrap();
+    let (mut t1, mut t2, mut t3) = (
+        |_: &Path| Ok(true),
+        |_: &Path| Ok(true),
+        |_: &Path| Ok(true),
+    );
+    let outcome = safe_replace::replace_if_unchanged(
+        &tmp,
+        &target,
+        safe_replace::Checks {
+            target_unchanged: &mut t1,
+            holds_expected: &mut t2,
+            holds_ours: &mut t3,
+        },
+        &mut |x, y| safe_replace::exchange_files(x, y),
+        &mut |_| {},
+    )
+    .unwrap();
+    assert!(
+        matches!(outcome, safe_replace::Outcome::Replaced),
+        "{outcome:?}"
+    );
+    assert_eq!(fs::read_to_string(&target).unwrap(), "newer\n");
+}
+
+#[test]
+fn watch_dirs_refuses_a_symlink_in_an_allowed_dir_that_leads_out() {
+    let fx = fixture();
+    let dir_link = fx.allowed.join("project-link");
+    symlink(&fx.decoy, &dir_link).unwrap();
+    let inner = fx.allowed.join("inner");
+    fs::create_dir(&inner).unwrap();
+    let (tx, _rx) = mpsc::channel();
+    let mut w = Watcher::new(tx).unwrap();
+    let _armed = arm(&fx);
+    // A tree walk that met the link would hand its path over as a directory to watch.
+    let failed = w.watch_dirs(&[dir_link.clone(), dir_link.join("sub"), inner.clone()]);
+    let refused: Vec<&PathBuf> = failed.iter().map(|(p, _)| p).collect();
+    assert_eq!(refused, [&dir_link, &dir_link.join("sub")], "{failed:?}");
+    for (_, e) in failed {
+        fenced_watch(Err(e));
+    }
+}
+
+/// `allowed/link` -> the decoy folder: a symlinked folder beneath an allowed directory.
+fn folder_link(fx: &Fx) -> PathBuf {
+    let link = fx.allowed.join("link");
+    symlink(&fx.decoy, &link).unwrap();
+    link
+}
+
+#[test]
+fn safe_replace_through_a_folder_link_is_refused() {
+    let fx = fixture();
+    let link = folder_link(&fx);
+    let tmp = fx.allowed.join("ours.tmp");
+    fs::write(&tmp, "ours\n").unwrap();
+    let before = snapshot(&fx.decoy);
+    let _armed = arm(&fx);
+
+    let (mut t1, mut t2, mut t3) = (
+        |_: &Path| Ok(true),
+        |_: &Path| Ok(true),
+        |_: &Path| Ok(true),
+    );
+    let mut swaps = 0;
+    let replaced = safe_replace::replace_if_unchanged(
+        &tmp,
+        &link.join("a.txt"),
+        safe_replace::Checks {
+            target_unchanged: &mut t1,
+            holds_expected: &mut t2,
+            holds_ours: &mut t3,
+        },
+        &mut |x, y| {
+            swaps += 1;
+            safe_replace::exchange_files(x, y)
+        },
+        &mut |_| {},
+    );
+    assert!(is_violation(&replaced.unwrap_err()));
+    assert_eq!(swaps, 0, "refused before the swap");
+    for r in [
+        safe_replace::create_if_absent(&tmp, &link.join("new.txt")).map(|_| ()),
+        safe_replace::exchange_files(&tmp, &link.join("a.txt")),
+        safe_replace::rename_noreplace(&tmp, &link.join("new.txt")),
+        safe_replace::rename_noreplace(&link.join("a.txt"), &fx.allowed.join("took")),
+    ] {
+        assert!(is_violation(&r.unwrap_err()));
+    }
+    assert_eq!(fs::read_to_string(&tmp).unwrap(), "ours\n");
+    assert_eq!(snapshot(&fx.decoy), before, "the decoy is unchanged");
+}
+
+#[test]
+fn document_through_a_folder_link_is_refused() {
+    let fx = fixture();
+    let link = folder_link(&fx);
+    let a = link.join("a.txt");
+    let before = snapshot(&fx.decoy);
+    let _armed = arm(&fx);
+
+    fenced(Document::open(&a, 1 << 20));
+    fenced(Document::open(&link.join("sub/b.txt"), 1 << 20));
+    fenced(DiskVersion::of_path(&a));
+    assert!(is_violation(&DiskStamp::of(&a).unwrap_err()));
+    assert!(is_violation(&create_temp(&link, 0o600).unwrap_err()));
+    let mut doc = Document::untitled();
+    type_at_end(&mut doc, "x");
+    fenced(doc.save_as(&link.join("saved_as.txt")));
+    fenced(doc.save_as(&link.join("sub/new/deeper.txt")));
+    fenced(doc.save_as(&a));
+    assert_eq!(snapshot(&fx.decoy), before, "the decoy is unchanged");
+}
+
+#[test]
+fn a_dangling_link_in_an_allowed_dir_is_refused() {
+    let fx = fixture();
+    // Where it leads is unknown until it is followed, so it is not taken to be inside.
+    let dangling = fx.allowed.join("dangling");
+    symlink(fx.decoy.join("missing"), &dangling).unwrap();
+    let before = snapshot(&fx.decoy);
+    let _armed = arm(&fx);
+    let mut doc = Document::untitled();
+    type_at_end(&mut doc, "x");
+    fenced(doc.save_as(&dangling.join("x.txt")));
+    fenced(doc.save_as(&dangling));
+    assert!(is_violation(
+        &fence::check_resolved(&dangling.join("x")).unwrap_err()
+    ));
+    assert!(is_violation(
+        &fence::check_resolved_parent(&dangling.join("x")).unwrap_err()
+    ));
+    assert_eq!(snapshot(&fx.decoy), before);
+}
+
+#[test]
+fn resolved_checks_pass_inside_allowed_dirs() {
+    let fx = fixture();
+    let inner = fx.allowed.join("inner");
+    fs::create_dir(&inner).unwrap();
+    let inner_link = fx.allowed.join("inner-link");
+    symlink(&inner, &inner_link).unwrap();
+    let _armed = arm(&fx);
+    for p in [
+        fx.allowed.clone(),
+        inner.join("not/yet/there.txt"),
+        inner_link.join("new.txt"),
+        inner_link.clone(),
+    ] {
+        fence::check_resolved(&p).unwrap();
+        fence::check_resolved_parent(&p).unwrap();
+    }
+    let mut doc = Document::untitled();
+    type_at_end(&mut doc, "x");
+    doc.save_as(&inner_link.join("via-link.txt")).unwrap();
+    assert_eq!(fs::read_to_string(inner.join("via-link.txt")).unwrap(), "x");
+    // A link inside an allowed dir that leads out is refused by both checks.
+    let out = folder_link(&fx);
+    assert!(fence::check_resolved(&out).is_err());
+    assert!(fence::check_resolved_parent(&out.join("a.txt")).is_err());
 }
