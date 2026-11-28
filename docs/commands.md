@@ -107,7 +107,7 @@ third, `/recent main.rs` the newest whose path contains `main.rs`.
 
 Text commands change the selected lines (`/sort`, `/unique`, `/trim`, `/indent`) or the selected
 text (`/upper`, `/lower`), or the whole file when nothing is selected. Like typing they need edit
-mode (`space` `i`); in read mode they show the read-mode hint and change nothing. Each one is a
+mode (`ctrl+i`; `--tui` without the kitty protocol: Enter Edit Mode from the palette); in read mode they show the read-mode hint and change nothing. Each one is a
 single undo step. `/unique` keeps the first of equal lines; `/trim` drops trailing spaces and tabs.
 `/indent 2|4|tab` re-indents: the old indent step is the most common indent increase between
 lines of the whole file (blank lines and block-comment lines such as ` * text` are skipped; a
