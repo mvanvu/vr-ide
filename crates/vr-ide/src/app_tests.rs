@@ -23,13 +23,12 @@ pub(crate) fn test_app(root: &Path) -> (App, MemoryClipboard) {
     (app, clip)
 }
 
-/// Read mode's built-in edit key (T21): space, then i.
-pub(crate) fn space_i(app: &mut App) {
-    app.handle_key(key(KeyCode::Char(' '), KeyModifiers::NONE));
-    app.handle_key(key(KeyCode::Char('i'), KeyModifiers::NONE));
+/// Read mode's edit key (D30): ctrl+i, as the window (or a kitty-protocol terminal) sends it.
+pub(crate) fn ctrl_i(app: &mut App) {
+    app.handle_key(key(KeyCode::Char('i'), KeyModifiers::CONTROL));
 }
 
-/// A temp project with one file, opened in the app and put in edit mode with space i (D145),
+/// A temp project with one file, opened in the app and put in edit mode with ctrl+i (D145, D30),
 /// the state the editing tests start from; `mode_tests` covers read mode.
 pub(crate) fn app_with_file(content: &str) -> (tempfile::TempDir, PathBuf, App, MemoryClipboard) {
     let dir = tempfile::tempdir().unwrap();
@@ -37,7 +36,7 @@ pub(crate) fn app_with_file(content: &str) -> (tempfile::TempDir, PathBuf, App, 
     std::fs::write(&path, content).unwrap();
     let (mut app, clip) = test_app(dir.path());
     app.open_path(&path).unwrap();
-    space_i(&mut app);
+    ctrl_i(&mut app);
     (dir, path, app, clip)
 }
 
@@ -175,7 +174,7 @@ fn unknown_command_in_keymap_shows_notice_not_crash() {
     // The rest of the keymap still works and the unknown key does nothing.
     std::fs::write(dir.path().join("f.txt"), "1").unwrap();
     app.open_path(Path::new("f.txt")).unwrap();
-    space_i(&mut app);
+    ctrl_i(&mut app);
     app.handle_key(key(KeyCode::F(10), KeyModifiers::NONE));
     typ(&mut app, "x");
     app.handle_key(ctrl('s'));
@@ -442,10 +441,18 @@ fn title_shows_project_root() {
 #[test]
 fn legacy_terminal_notice_lists_only_unreachable_user_keys() {
     let dir = tempfile::tempdir().unwrap();
-    // The default keymap is deliverable by every terminal (USER-5): no notice.
+    // The window is the key reference (USER-5): a legacy terminal cannot send the default
+    // ctrl+shift+f, ctrl+shift+r, ctrl+shift+s and ctrl+i, and the notice points at the palette
+    // (D24, D30, D44).
     let (mut app, _) = test_app(dir.path());
     app.report_startup(Vec::new(), false);
-    assert!(app.notices.is_empty(), "{:?}", notices(&app));
+    assert_eq!(app.notices.len(), 1, "{:?}", notices(&app));
+    assert!(notices(&app)[0].contains("(f1)"), "{:?}", notices(&app));
+    let detail = app.notices[0].detail.clone().unwrap_or_default();
+    for k in ["ctrl+shift+f", "ctrl+shift+r", "ctrl+shift+s", "ctrl+i"] {
+        assert!(detail.contains(k), "{k}: {detail}");
+    }
+    assert_eq!(detail.matches(", ").count(), 3, "only those four: {detail}");
     // A user key that needs the kitty protocol is listed, with the palette as the way out.
     let app = legacy_notice_app(dir.path());
     let all = format!(
@@ -507,7 +514,7 @@ fn rescan_renamed_and_error_events() {
     let (mut app, _) = test_app(dir.path());
     app.open_path(&a).unwrap();
     app.open_path(&b).unwrap();
-    space_i(&mut app);
+    ctrl_i(&mut app);
     typ(&mut app, "mine ");
     std::fs::write(&a, "a2\n").unwrap();
     std::fs::write(&b, "b2\n").unwrap();
@@ -619,67 +626,52 @@ fn recent_files_are_most_recent_first_unique_and_bounded() {
     assert!(!app.recent.iter().any(|p| p.ends_with("missing.txt")));
 }
 
-/// USER-5 / D261: the default keymap is one separate key set. One key per command (no
-/// exception), every key a single key deliverable by a legacy terminal, none taken by GNOME
-/// Terminal or the desktop, none that shares a byte with another key (except ctrl+h, approved
-/// by the user: GNOME Terminal's Backspace sends 0x7f, ctrl+h 0x08), no alt and no ctrl+shift
-/// anywhere; F keys alone or with ctrl or shift. The other approved exception, the `space`
-/// prefix in read mode, is built in and not in the keymap.
+/// USER-5 (rewritten by the user, D28): the window is the key reference. One key per command
+/// (no fallback keys) and no key the desktop takes before the app sees it (super chords cannot
+/// be named at all; alt+tab, alt+f4, ctrl+alt+arrows and the other GNOME shortcuts of
+/// docs/keymap.md). ctrl+shift+letter and ctrl+i are allowed; `--tui` reaches a key its
+/// terminal cannot send through f1, and the default set has only the ones the user named
+/// (D22, D30). The `space space` prefix in read mode is built in and not in the keymap.
 #[test]
 fn default_keymap_obeys_user_5() {
     use crate::event_loop::legacy_unreachable;
     use std::collections::BTreeMap;
-    use vr_config::{KeyChord, KeyCode as C};
-    const FORBIDDEN: [&str; 14] = [
-        "ctrl+pageup",
-        "ctrl+pagedown",
-        "ctrl+shift+=",
-        "ctrl+-",
-        "ctrl+0",
-        "f10",
-        "f11",
+    use vr_config::KeyChord;
+    const DESKTOP: [&str; 20] = [
+        "alt+tab",
+        "shift+alt+tab",
+        "alt+`",
+        "alt+escape",
+        "alt+space",
         "alt+f1",
         "alt+f2",
         "alt+f4",
         "alt+f6",
         "alt+f7",
         "alt+f8",
-        "alt+space",
+        "ctrl+alt+up",
+        "ctrl+alt+down",
+        "ctrl+alt+left",
+        "ctrl+alt+right",
+        "ctrl+alt+t",
+        "ctrl+alt+d",
+        "ctrl+alt+delete",
+        "ctrl+alt+tab",
+        "ctrl+alt+escape",
     ];
-    // Share a byte with Tab, Enter, Escape, Enter (ctrl+j) or NUL. ctrl+h is the approved
-    // exception (T21).
-    const AMBIGUOUS: [&str; 7] = [
-        "ctrl+m",
-        "ctrl+[",
-        "ctrl+i",
-        "ctrl+j",
-        "ctrl+2",
-        "ctrl+space",
-        "ctrl+@",
-    ];
+    const WINDOW_ONLY: [&str; 4] = ["ctrl+shift+f", "ctrl+shift+r", "ctrl+shift+s", "ctrl+i"];
     let check_first = |k: &KeyChord, what: &str| {
         let s = k.to_string();
-        assert!(!k.mods.alt, "{s} ({what}) uses alt");
+        let desktop = DESKTOP.iter().any(|d| d.parse::<KeyChord>().unwrap() == *k);
+        assert!(!desktop, "{s} ({what}) is taken by the desktop");
         assert!(
-            !legacy_unreachable(k),
-            "{s} ({what}) is not legacy-deliverable"
+            !legacy_unreachable(k) || WINDOW_ONLY.contains(&s.as_str()),
+            "{s} ({what}) does not reach --tui and the user did not name it"
         );
-        assert!(
-            !FORBIDDEN.contains(&s.as_str()),
-            "{s} ({what}) is forbidden"
-        );
-        assert!(
-            !AMBIGUOUS.contains(&s.as_str()),
-            "{s} ({what}) is ambiguous"
-        );
-        assert!(
-            !(k.mods.ctrl && k.mods.shift),
-            "{s} ({what}) is a ctrl+shift chord"
-        );
-        if let C::F(n) = k.code {
-            assert!(n != 10 && n != 11, "{s} ({what}): F10/F11 belong to GNOME");
-        }
     };
+    for k in WINDOW_ONLY {
+        assert!(legacy_unreachable(&k.parse().unwrap()), "{k}");
+    }
     let dir = tempfile::tempdir().unwrap();
     let (app, _) = test_app(dir.path());
     let mut per_cmd: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -717,7 +709,10 @@ pub(crate) const KEYSET_V2: &[(&str, &str, &str)] = &[
     ("editor", "shift+f4", "find.prev"),
     ("editor", "ctrl+r", "find.replace_open"),
     ("editor", "ctrl+g", "nav.goto_line"),
-    ("global", "ctrl+r", "search.replace_project"),
+    ("editor", "ctrl+i", "editor.edit_mode"),
+    ("global", "ctrl+shift+f", "search.workspace_folder"),
+    ("global", "ctrl+shift+s", "file.save_as"),
+    ("global", "ctrl+shift+r", "search.replace_workspace_folder"),
     ("global", "ctrl+s", "file.save"),
     ("global", "ctrl+o", "file.open"),
     ("global", "ctrl+p", "file.goto"),
@@ -750,9 +745,9 @@ pub(crate) const KEYSET_V2: &[(&str, &str, &str)] = &[
 
 /// Keys the spec removed (T21; ctrl+f2 by the user's later changes; f3 / shift+f3,
 /// ctrl+f4 and ctrl+f12 by D279 / D280). ctrl+f7, kept free for T19, is the panel position key.
+/// ctrl+i came back as the edit key (D30).
 pub(crate) const REMOVED_V2: &[&str] = &[
-    "ctrl+i", "ctrl+]", "ctrl+u", "ctrl+t", "shift+f3", "ctrl+f1", "ctrl+f2", "ctrl+f3", "ctrl+f5",
-    "ctrl+f4",
+    "ctrl+]", "ctrl+u", "ctrl+t", "shift+f3", "ctrl+f1", "ctrl+f2", "ctrl+f3", "ctrl+f5", "ctrl+f4",
 ];
 
 /// The bytes GNOME Terminal (VTE) sends for `k` without the kitty protocol, and the event
@@ -780,6 +775,10 @@ pub(crate) fn legacy_event(k: &str) -> (Vec<u8>, Option<KeyEvent>) {
     let byte = match k {
         "ctrl+`" | "ctrl+space" => Some(0x00),
         "ctrl+/" => Some(0x1f),
+        // Shift is lost: the bytes of ctrl+f / ctrl+s / ctrl+r.
+        "ctrl+shift+f" => Some(0x06),
+        "ctrl+shift+s" => Some(0x13),
+        "ctrl+shift+r" => Some(0x12),
         "escape" => Some(0x1b),
         "backspace" => Some(0x7f),
         "tab" => Some(0x09),
@@ -892,6 +891,16 @@ fn every_keyset_v2_key_runs_its_command() {
                     continue;
                 };
                 app.handle_key(ev);
+                // A window-only key (USER-5, D22, D30) is not what a legacy terminal sends:
+                // --tui runs its command from the palette, the bytes never run it.
+                if !enhanced && crate::event_loop::legacy_unreachable(&k.parse().unwrap()) {
+                    assert_ne!(
+                        app.ran.first().map(String::as_str),
+                        Some(cmd),
+                        "{k} in {place}"
+                    );
+                    continue;
+                }
                 assert_eq!(
                     app.ran.first().map(String::as_str),
                     Some(cmd),
@@ -978,11 +987,7 @@ fn display_key_is_the_one_key_of_a_command() {
     let dir = tempfile::tempdir().unwrap();
     let (mut app, _) = test_app(dir.path());
     let mut cases: Vec<(&str, &str)> = KEYSET_V2.iter().map(|&(_, k, c)| (c, k)).collect();
-    cases.extend([
-        ("editor.edit_mode", "space i"),
-        ("focus.cycle", "tab"),
-        ("edit.indent", "tab"),
-    ]);
+    cases.extend([("focus.cycle", "tab"), ("edit.indent", "tab")]);
     for enhanced in [true, false] {
         app.keyboard_enhanced = enhanced;
         for (cmd, key) in &cases {
@@ -1061,7 +1066,7 @@ fn user_binding_with_a_shifted_symbol_fires_from_either_spelling_of_the_key() {
         );
         std::fs::write(dir.path().join("f.txt"), "\tx\n").unwrap();
         app.open_path(Path::new("f.txt")).unwrap();
-        space_i(&mut app);
+        ctrl_i(&mut app);
         app.handle_key(key(KeyCode::Char('{'), sent));
         assert_eq!(text(&app), "x\n", "bound {bound}, sent {sent:?}");
     }
@@ -1081,7 +1086,7 @@ fn super_chords_never_type_or_run_the_plain_key() {
     assert_eq!(text(&app), "ab\n", "edit mode");
     assert!(!app.active_doc().unwrap().is_modified());
 
-    // Read mode: super+space, super+i is not space i (no edit mode).
+    // Read mode: super+i is not ctrl+i (no edit mode).
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("r.txt"), "r\n").unwrap();
     let (mut app, _) = test_app(dir.path());

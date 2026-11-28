@@ -210,12 +210,13 @@ fn esc_closes_the_window_and_returns_to_read_mode() {
     assert!(!app.edit_mode(), "Esc returns in read (normal) mode");
 }
 
+/// D29: space space is Go to File now; the slash commands window is the palette key (f1).
 #[test]
-fn space_space_opens_the_window_for_slash_commands() {
+fn the_palette_key_opens_the_window_for_slash_commands() {
     let (_d, _p, mut app, _) = app_with_file("a\n");
     key(&mut app, KeyCode::Esc);
     assert!(!app.edit_mode());
-    typ(&mut app, "  ");
+    crate::app_tests::press(&mut app, "f1");
     assert_eq!(app.focus, Focus::Palette);
     typ(&mut app, "/theme dracula");
     key(&mut app, KeyCode::Enter);
@@ -944,7 +945,7 @@ fn ws_open_a_folder_asks_about_unsaved_files_first() {
     std::fs::write(d.path().join("main/a.txt"), "a\n").unwrap();
     app.recovery_dir = Some(d.path().join("recovery"));
     app.open_path(&d.path().join("main/a.txt")).unwrap();
-    crate::app_tests::space_i(&mut app);
+    crate::app_tests::ctrl_i(&mut app);
     typ(&mut app, "x");
     key(&mut app, KeyCode::Esc);
     let before = root_paths(&app);
