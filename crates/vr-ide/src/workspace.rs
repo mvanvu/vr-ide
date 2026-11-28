@@ -64,6 +64,8 @@ pub enum WorkspaceError {
     NotUtf8(PathBuf),
     /// `/ws open` was given something that is neither a folder nor a `.vr-workspace` file.
     NotAWorkspace(PathBuf),
+    /// The path is, or is under, a private folder (the AI accounts folder): never opened.
+    Private(PathBuf),
 }
 
 impl fmt::Display for WorkspaceError {
@@ -93,6 +95,7 @@ impl fmt::Display for WorkspaceError {
                 "{} has a name that is not UTF-8; vr-ide cannot keep it in a workspace",
                 p.display()
             ),
+            Self::Private(p) => write!(f, "private folder: {} cannot be opened", p.display()),
             Self::NotAWorkspace(p) => {
                 write!(f, "{} is not a folder or a .vr-workspace file", p.display())
             }
