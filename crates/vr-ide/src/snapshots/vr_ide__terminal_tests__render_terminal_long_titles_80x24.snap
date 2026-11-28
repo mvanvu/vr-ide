@@ -1,6 +1,5 @@
 ---
 source: crates/vr-ide/src/terminal_tests.rs
-assertion_line: 1460
 expression: t.backend()
 ---
 " /home/user/DEV/shop                                                            "

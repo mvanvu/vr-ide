@@ -1,6 +1,5 @@
 ---
 source: crates/vr-ide/src/ui/mod.rs
-assertion_line: 149
 expression: t.backend()
 ---
 " /home/user/DEV/shop                    "

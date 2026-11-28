@@ -20,7 +20,7 @@ vr-term.workspace = true
 vr-git.workspace = true
 vr-remote.workspace = true
 vr-proto.workspace = true
-vr-almanac = { path = "../vr-almanac" }
+vr-almanac.workspace = true
 rustix = { workspace = true, features = ["event", "process", "rand"] }
 ratatui.workspace = true
 crossterm.workspace = true

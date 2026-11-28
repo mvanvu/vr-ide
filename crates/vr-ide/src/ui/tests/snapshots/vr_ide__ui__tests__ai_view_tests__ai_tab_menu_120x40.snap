@@ -1,6 +1,5 @@
 ---
 source: crates/vr-ide/src/ui/tests/ai_view_tests.rs
-assertion_line: 909
 expression: t.backend()
 ---
 " /home/user/DEV/vr-ide                                                  │ 1 claude  2 claude@work 63% x  3 codex      + "
