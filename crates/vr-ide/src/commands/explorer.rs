@@ -962,8 +962,27 @@ fn select_path(app: &mut App, path: &Path) {
     }
 }
 
+/// New File (global ctrl+n, D22): in the explorer its selection's folder; elsewhere the active
+/// file's folder, else the explorer's selected folder, else the active root.
 fn new_file(app: &mut App, _: CmdArgs) -> CmdResult {
-    prompt_new(app, false);
+    if app.needs_folder("New File") {
+        return Ok(());
+    }
+    ensure_loaded(app);
+    let file_dir = app
+        .active_doc()
+        .and_then(|d| d.path.as_deref())
+        .filter(|p| app.workspace.root_of(p).is_some())
+        .and_then(Path::parent)
+        .map(Path::to_path_buf);
+    let dir = match file_dir {
+        Some(dir) if app.focus != Focus::Explorer => dir,
+        _ if app.explorer.current().is_some() => target_dir(app),
+        _ => app
+            .active_root()
+            .map_or_else(|| app.explorer.root().to_path_buf(), |r| r.path.clone()),
+    };
+    prompt_new_in(app, dir, false);
     Ok(())
 }
 

@@ -210,12 +210,13 @@ fn esc_closes_the_window_and_returns_to_read_mode() {
     assert!(!app.edit_mode(), "Esc returns in read (normal) mode");
 }
 
+/// D29: space space is Go to File now; the slash commands window is the palette key (f1).
 #[test]
-fn space_space_opens_the_window_for_slash_commands() {
+fn the_palette_key_opens_the_window_for_slash_commands() {
     let (_d, _p, mut app, _) = app_with_file("a\n");
     key(&mut app, KeyCode::Esc);
     assert!(!app.edit_mode());
-    typ(&mut app, "  ");
+    crate::app_tests::press(&mut app, "f1");
     assert_eq!(app.focus, Focus::Palette);
     typ(&mut app, "/theme dracula");
     key(&mut app, KeyCode::Enter);
@@ -875,6 +876,22 @@ fn ws_open_a_folder_replaces_the_workspace_with_it() {
 }
 
 #[test]
+fn ws_open_refuses_the_accounts_folder_and_what_is_under_it() {
+    let (d, mut app) = ws_app();
+    let state = d.path().join("state");
+    let accounts = crate::ai::accounts::accounts_dir(&state);
+    std::fs::create_dir_all(accounts.join("work")).unwrap();
+    app.ai.state_dir = Some(state);
+    for target in [accounts.clone(), accounts.join("work")] {
+        let before = root_paths(&app);
+        set_input_and_enter(&mut app, &format!("/ws open {}", target.display()));
+        let e = error(&app).unwrap_or_default();
+        assert!(e.contains("private folder"), "{e:?}");
+        assert_eq!(root_paths(&app), before, "{target:?} was opened");
+    }
+}
+
+#[test]
 fn ws_open_still_opens_a_workspace_file_after_a_folder() {
     let (d, mut app) = ws_app();
     app.add_root(&d.path().join("other")).unwrap();
@@ -928,7 +945,7 @@ fn ws_open_a_folder_asks_about_unsaved_files_first() {
     std::fs::write(d.path().join("main/a.txt"), "a\n").unwrap();
     app.recovery_dir = Some(d.path().join("recovery"));
     app.open_path(&d.path().join("main/a.txt")).unwrap();
-    crate::app_tests::space_i(&mut app);
+    crate::app_tests::ctrl_i(&mut app);
     typ(&mut app, "x");
     key(&mut app, KeyCode::Esc);
     let before = root_paths(&app);

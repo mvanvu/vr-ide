@@ -7,10 +7,10 @@ use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 
 use crate::app::{App, Focus, View};
-use crate::app_tests::{space_i, test_app};
+use crate::app_tests::{ctrl_i, test_app};
 use crate::clipboard::{Clipboard, MemoryClipboard};
 
-const HINT: &str = "Read mode: space i to edit";
+const HINT: &str = "Read mode: ctrl+i to edit";
 
 fn key(code: KeyCode) -> KeyEvent {
     KeyEvent::new(code, KeyModifiers::NONE)
@@ -44,7 +44,7 @@ fn hints(app: &App) -> usize {
 }
 
 /// A temp project with `files` (name, content), the first one opened the way a user opens
-/// it (no space i pressed).
+/// it (no ctrl+i pressed), with the keyboard of the window (ctrl+i arrives as itself).
 fn project(files: &[(&str, &str)]) -> (tempfile::TempDir, Vec<PathBuf>, App, MemoryClipboard) {
     let dir = tempfile::tempdir().unwrap();
     let paths: Vec<PathBuf> = files
@@ -56,6 +56,7 @@ fn project(files: &[(&str, &str)]) -> (tempfile::TempDir, Vec<PathBuf>, App, Mem
         })
         .collect();
     let (mut app, clip) = test_app(dir.path());
+    app.keyboard_enhanced = true;
     app.open_path(&paths[0]).unwrap();
     (dir, paths, app, clip)
 }
@@ -93,7 +94,7 @@ fn opened_file_is_in_read_mode_and_typing_shows_the_hint() {
 #[test]
 fn space_i_enters_edit_mode_and_edits_and_undo_work() {
     let (_d, _p, mut app, _) = one("ab\n");
-    space_i(&mut app);
+    ctrl_i(&mut app);
     app.handle_key(key(KeyCode::Enter));
     app.handle_key(key(KeyCode::Backspace));
     assert_eq!(text(&app), "ab\n");
@@ -107,8 +108,8 @@ fn space_i_enters_edit_mode_and_edits_and_undo_work() {
 }
 
 /// AC-21b: in read mode Tab moves the focus (editor, explorer, terminal, editor) and changes
-/// no text; in edit mode it indents. ctrl+i is not an edit key any more: a legacy terminal
-/// sends it as Tab, and with the kitty protocol it is unbound.
+/// no text; in edit mode it indents. ctrl+i (the window, the kitty protocol) is the edit key
+/// (D30); a legacy terminal sends it as Tab, which stays the focus key.
 #[test]
 fn tab_cycles_focus_in_read_mode_and_indents_in_edit_mode() {
     let (_d, _p, mut app, _) = one("ab\n");
@@ -135,10 +136,8 @@ fn tab_cycles_focus_in_read_mode_and_indents_in_edit_mode() {
     assert_eq!(app.focus, Focus::Terminal, "explorer -> terminal");
     crate::commands::terminal::shutdown(&mut app);
     app.focus = Focus::Editor;
-    // ctrl+i (kitty) does nothing; edit mode: Tab indents.
-    app.handle_key(ctrl('i'));
-    assert!(!app.edit_mode(), "ctrl+i is no edit key");
-    space_i(&mut app);
+    // ctrl+i edits; edit mode: Tab indents.
+    ctrl_i(&mut app);
     assert!(app.edit_mode());
     typ(&mut app, "x");
     assert_eq!(text(&app), "xab\n");
@@ -154,8 +153,8 @@ fn tab_cycles_focus_in_read_mode_and_indents_in_edit_mode() {
     assert!(!app.edit_mode(), "Esc: back to read mode");
 }
 
-/// AC-21b: space i edits, space space opens the palette (like f1), space + any other key only
-/// shows a hint; in edit mode a space is a space.
+/// AC-21b, D29, D30: space space opens Go to File, space + any other key (i included) only
+/// shows a hint; ctrl+i edits; in edit mode a space is a space.
 #[test]
 fn space_sequences_in_read_mode_and_spaces_in_edit_mode() {
     let (_d, _p, mut app, _) = one("ab\n");
@@ -168,7 +167,8 @@ fn space_sequences_in_read_mode_and_spaces_in_edit_mode() {
     );
     assert!(!app.edit_mode());
     app.handle_key(space());
-    assert_eq!(app.focus, Focus::Palette, "space space opens the palette");
+    assert_eq!(app.focus, Focus::Palette, "space space opens Go to File");
+    assert_eq!(app.ran.last().map(String::as_str), Some("file.goto"));
     app.handle_key(key(KeyCode::Esc));
     assert_eq!(app.focus, Focus::Editor);
     // space + another key: a hint, nothing else (no text, no mode, no command).
@@ -200,8 +200,13 @@ fn space_sequences_in_read_mode_and_spaces_in_edit_mode() {
     app.ran.clear();
     crate::app_tests::press(&mut app, "f9");
     assert!(app.ran.is_empty(), "{:?}", app.ran);
-    // space i: edit mode, and then spaces are text.
-    space_i(&mut app);
+    // space i: only the hint.
+    app.notices.clear();
+    app.handle_key(space());
+    typ(&mut app, "i");
+    assert!(!app.edit_mode(), "space i no longer edits");
+    // ctrl+i: edit mode, and then spaces are text.
+    ctrl_i(&mut app);
     assert!(app.edit_mode());
     typ(&mut app, "a b  c");
     assert_eq!(text(&app), "a b  cab\n");
@@ -220,7 +225,7 @@ fn space_sequences_in_read_mode_and_spaces_in_edit_mode() {
     );
 }
 
-const SPACE_HINT: &str = "space i: edit · space space: commands";
+const SPACE_HINT: &str = "space space: go to file";
 
 /// A real mouse click on the editor between `space` and the second key forgets the space.
 #[test]
@@ -335,7 +340,7 @@ fn ctrl_r_with_no_file_open_is_the_project_replace() {
 #[test]
 fn esc_returns_to_read_mode_and_clears_the_selection() {
     let (_d, _p, mut app, _) = one("abc\n");
-    space_i(&mut app);
+    ctrl_i(&mut app);
     app.handle_key(with(KeyCode::Right, KeyModifiers::SHIFT));
     assert_eq!(selection(&app), (0, 1));
     app.handle_key(key(KeyCode::Esc));
@@ -349,7 +354,7 @@ fn esc_returns_to_read_mode_and_clears_the_selection() {
 #[test]
 fn esc_in_edit_mode_goes_to_read_even_with_a_notice_shown() {
     let (_d, _p, mut app, _) = one("abc\n");
-    space_i(&mut app);
+    ctrl_i(&mut app);
     app.warn("something to read");
     app.handle_key(key(KeyCode::Esc));
     typ(&mut app, "x");
@@ -364,7 +369,7 @@ fn esc_in_edit_mode_goes_to_read_even_with_a_notice_shown() {
 fn tab_switch_returns_to_read_mode() {
     let (_d, paths, mut app, _) = project(&[("a.txt", "a\n"), ("b.txt", "b\n")]);
     app.open_path(&paths[1]).unwrap();
-    space_i(&mut app);
+    ctrl_i(&mut app);
     typ(&mut app, "1");
     assert_eq!(text(&app), "1b\n");
     crate::app_tests::press(&mut app, "shift+f9");
@@ -382,7 +387,7 @@ fn tab_switch_returns_to_read_mode() {
 #[test]
 fn back_from_the_explorer_is_read_mode() {
     let (_d, _p, mut app, _) = one("a\n");
-    space_i(&mut app);
+    ctrl_i(&mut app);
     app.handle_key(ctrl('e'));
     assert_eq!(app.focus, Focus::Explorer);
     app.handle_key(ctrl('e'));
@@ -394,7 +399,7 @@ fn back_from_the_explorer_is_read_mode() {
 #[test]
 fn palette_esc_returns_to_read_mode() {
     let (_d, _p, mut app, _) = one("a\n");
-    space_i(&mut app);
+    ctrl_i(&mut app);
     app.handle_key(key(KeyCode::F(1)));
     assert_eq!(app.focus, Focus::Palette);
     app.handle_key(key(KeyCode::Esc));
@@ -407,7 +412,7 @@ fn palette_esc_returns_to_read_mode() {
 fn palette_click_outside_returns_to_read_mode() {
     use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
     let (_d, _p, mut app, _) = one("a\n");
-    space_i(&mut app);
+    ctrl_i(&mut app);
     app.handle_key(key(KeyCode::F(1)));
     draw(&mut app, 80, 24);
     let area = app.palette.as_ref().unwrap().area;
@@ -427,7 +432,7 @@ fn palette_click_outside_returns_to_read_mode() {
 #[test]
 fn palette_go_to_file_on_the_active_tab_lands_in_read_mode() {
     let (_d, _p, mut app, _) = one("a\n");
-    space_i(&mut app);
+    ctrl_i(&mut app);
     crate::commands::palette::open_files(&mut app);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while app.index_rx.is_some() {
@@ -487,7 +492,7 @@ fn read_mode_blocks_every_text_changing_key_and_command() {
     let (_d, _p, mut app, mut clip) = one(body);
     clip.set("PASTED").unwrap();
     // Undo and redo history first (q stays, r is undone), then leave edit mode.
-    space_i(&mut app);
+    ctrl_i(&mut app);
     typ(&mut app, "q");
     app.handle_key(key(KeyCode::Right));
     typ(&mut app, "r");
@@ -518,7 +523,8 @@ fn read_mode_blocks_every_text_changing_key_and_command() {
     for k in ["ctrl+d", "ctrl+l", "ctrl+/", "ctrl+up", "ctrl+down"] {
         app.handle_key(key(KeyCode::Down));
         app.notices.clear();
-        crate::app_tests::press(&mut app, k);
+        // The window's keyboard (project() sets it): ctrl+/ arrives as itself.
+        app.handle_key(crate::app_tests::kitty_event(k));
         assert_eq!(text(&app), body, "{k} changed the text in read mode");
         assert_eq!(hints(&app), 1, "{k}: {:?}", app.notices);
     }
@@ -595,7 +601,7 @@ fn ctrl_r_opens_the_in_file_replace_in_edit_mode() {
 #[test]
 fn esc_in_the_find_box_returns_to_read_mode() {
     let (_d, _p, mut app, _) = one("ab\n");
-    space_i(&mut app);
+    ctrl_i(&mut app);
     app.handle_key(ctrl('f'));
     app.handle_key(key(KeyCode::Esc));
     assert!(!app.find.open, "Esc closes the box");
@@ -621,7 +627,7 @@ fn read_mode_allows_moving_selecting_copying_and_saving() {
     assert_eq!(selection(&app), (0, 8));
     assert_eq!(hints(&app), 0, "{:?}", app.notices);
     // An edit made in edit mode is saved from read mode.
-    space_i(&mut app);
+    ctrl_i(&mut app);
     typ(&mut app, "z");
     app.handle_key(key(KeyCode::Esc));
     app.handle_key(ctrl('s'));
@@ -646,7 +652,7 @@ fn narrow_status_bar_shrinks_the_badge_before_dropping_eol_and_encoding() {
     for edit in [false, true] {
         let (_d, _p, mut app, _) = one("abc\n");
         if edit {
-            space_i(&mut app);
+            ctrl_i(&mut app);
         }
         let mut dropped = false;
         for w in (28..=50).rev() {
@@ -684,7 +690,7 @@ fn status_bar_shows_read_and_edit() {
         let (_d, _p, mut app, _) = one("abc\n");
         let row = status_row(&mut app, w, h);
         assert!(row.contains("READ"), "{w}x{h}: {row:?}");
-        space_i(&mut app);
+        ctrl_i(&mut app);
         let row = status_row(&mut app, w, h);
         assert!(
             row.contains("EDIT") && !row.contains("READ"),
@@ -698,7 +704,7 @@ fn status_bar_shows_read_and_edit() {
 fn cursor_is_a_block_in_read_mode_and_a_bar_where_text_is_typed() {
     let (_d, _p, mut app, _) = one("abc\n");
     assert!(!app.wants_bar_cursor(), "read mode: block");
-    space_i(&mut app);
+    ctrl_i(&mut app);
     assert!(app.wants_bar_cursor(), "edit mode: bar");
     app.handle_key(key(KeyCode::Esc));
     assert!(!app.wants_bar_cursor());
@@ -716,12 +722,12 @@ fn cursor_is_a_block_in_read_mode_and_a_bar_where_text_is_typed() {
 fn closing_the_edited_tab_leaves_the_next_one_in_read_mode() {
     let (_d, paths, mut app, _) = project(&[("a.txt", "a\n"), ("b.txt", "b\n")]);
     app.open_path(&paths[1]).unwrap();
-    space_i(&mut app);
+    ctrl_i(&mut app);
     app.handle_key(ctrl('w'));
     assert_eq!(app.docs.len(), 1);
     typ(&mut app, "x");
     assert_eq!(text(&app), "a\n");
-    space_i(&mut app);
+    ctrl_i(&mut app);
     typ(&mut app, "x");
     assert_eq!(text(&app), "xa\n");
 }
@@ -729,7 +735,7 @@ fn closing_the_edited_tab_leaves_the_next_one_in_read_mode() {
 #[test]
 fn save_as_and_the_external_change_prompt_return_in_read_mode_and_keep_the_edits() {
     let (d, path, mut app, _) = one("old\n");
-    space_i(&mut app);
+    ctrl_i(&mut app);
     typ(&mut app, "mine ");
     std::fs::write(&path, "theirs\n").unwrap();
     app.handle_fs_event(vr_core::FsEvent::Modified(path.clone()));
@@ -772,7 +778,7 @@ fn save_as_and_the_external_change_prompt_return_in_read_mode_and_keep_the_edits
 #[test]
 fn quit_from_edit_mode_still_asks_about_unsaved_changes() {
     let (_d, _p, mut app, _) = one("a\n");
-    space_i(&mut app);
+    ctrl_i(&mut app);
     typ(&mut app, "x");
     app.handle_key(ctrl('q'));
     assert!(!app.quit && app.dialog.is_some(), "quit guard");
@@ -797,10 +803,10 @@ fn has_notice(app: &App, text: &str) -> bool {
 }
 
 #[test]
-fn read_only_file_stays_in_read_mode_on_space_i_ctrl_r_and_palette() {
+fn read_only_file_stays_in_read_mode_on_ctrl_i_ctrl_r_and_palette() {
     let (_d, mut app) = read_only_app();
-    space_i(&mut app);
-    assert!(!app.edit_mode(), "space i");
+    ctrl_i(&mut app);
+    assert!(!app.edit_mode(), "ctrl+i");
     assert!(!app.wants_bar_cursor(), "block cursor stays");
     assert!(has_notice(&app, RO_WARNING), "{:?}", app.notices);
     app.notices.clear();
@@ -833,7 +839,7 @@ fn notice_esc_hint_is_only_shown_when_esc_dismisses_it() {
     app.warn("careful");
     assert_eq!(notice_text(&app).unwrap(), "careful  (Esc)");
     // In edit mode the first Esc leaves it (D151): no hint that promises a dismissal.
-    space_i(&mut app);
+    ctrl_i(&mut app);
     assert_eq!(notice_text(&app).unwrap(), "careful");
     app.warn("second");
     assert_eq!(notice_text(&app).unwrap(), "careful  (+1 more)");
@@ -854,7 +860,7 @@ fn read_only_warning_names_the_real_encoding() {
     app.open_path(&path).unwrap();
     assert!(app.active_doc().unwrap().read_only);
     app.notices.clear();
-    space_i(&mut app);
+    ctrl_i(&mut app);
     assert!(!app.edit_mode());
     let n = &app.notices.front().expect("a warning").text;
     assert_eq!(n, "wide.txt: read-only (UTF-16LE, not UTF-8)");

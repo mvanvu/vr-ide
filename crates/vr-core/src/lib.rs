@@ -5,6 +5,7 @@
 
 pub mod document;
 pub mod edit_ops;
+pub mod fence;
 pub mod history;
 pub mod motion;
 pub mod safe_replace;
@@ -16,8 +17,8 @@ pub mod transaction;
 pub mod watch;
 
 pub use document::{
-    BINARY_SNIFF_LEN, DiskStamp, DiskState, DiskVersion, DocError, Document, Encoding, LineEnding,
-    OwnWrites, Saved, create_temp, is_save_temp,
+    BINARY_SNIFF_LEN, Backing, DiskStamp, DiskState, DiskVersion, DocError, Document, Encoding,
+    LineEnding, OwnWrites, Saved, create_temp, is_save_temp,
 };
 pub use history::{Clock, EditKind, History, ManualClock, SystemClock};
 pub use ropey;

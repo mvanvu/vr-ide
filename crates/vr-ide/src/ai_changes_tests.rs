@@ -462,7 +462,7 @@ fn revert_refuses_unsaved_edits_and_a_clean_tab_reloads() {
     let mut fx = changed();
     let p = fx.path(SESSION_RS);
     fx.app.open_path(&p).unwrap();
-    crate::app_tests::space_i(&mut fx.app);
+    crate::app_tests::ctrl_i(&mut fx.app);
     key(&mut fx.app, KeyCode::Char('x'));
     assert!(fx.app.docs[0].is_modified());
     press(&mut fx.app, "f6");
@@ -551,7 +551,7 @@ fn sec13_the_diff_tab_is_read_only_and_kept_out_of_recovery_and_recent() {
     press(&mut fx.app, "f3");
     let i = review::diff_index(&fx.app).unwrap();
     let before = diff_text(&fx.app);
-    crate::app_tests::space_i(&mut fx.app);
+    crate::app_tests::ctrl_i(&mut fx.app);
     key(&mut fx.app, KeyCode::Char('x'));
     press(&mut fx.app, "ctrl+d");
     assert_eq!(diff_text(&fx.app), before);
@@ -748,7 +748,7 @@ fn an_own_save_the_agent_wrote_over_is_not_undone_by_revert() {
     let mut fx = fixture();
     let p = fx.path(SESSION_RS);
     fx.app.open_path(&p).unwrap();
-    crate::app_tests::space_i(&mut fx.app);
+    crate::app_tests::ctrl_i(&mut fx.app);
     key(&mut fx.app, KeyCode::Char('x'));
     key(&mut fx.app, KeyCode::Esc);
     press(&mut fx.app, "ctrl+s");

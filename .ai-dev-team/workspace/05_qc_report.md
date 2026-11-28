@@ -82,3 +82,170 @@ Same worktree (base b90dac5 + uncommitted T3 diff).
 | env -u BROWSER vr-ide lib ai_tests:: ssh_tests:: terminal_tests:: | 157 passed (qc/ide4.txt; first invocation errored on cargo's single-filter syntax, rerun with filters after `--`) | pass |
 | after-round3/exited.txt (developer's real-claude --tui replay, read only) | content kept above `[exited 0]`, not blank; driver garbles some columns | developer evidence, not reproduced |
 Window: unverified (manual).
+
+## QC T8 (keys, AC-14 / AC-15)
+Tree: worktree /home/rainy/DEV/vr-ide/.claude/worktrees/agent-a5678d1a256a68ae2 (HEAD 7e0f00a + uncommitted T8 changes), own target dir, `cargo build -p vr-ide` ok. Temp HOME/XDG, project = 2 folders p1 (a.txt, sub/b.rs) and p2 (c.txt). Engine: PTY driver (copy of T1's with an added kitty answer: replies `ESC[?0u ESC[?62;c` to the query, so the app enabled kitty flags: marker `kitty_query_answered` in qa-artifacts/T8/qc/s*/out). No project file touched.
+
+| Criterion | Evidence | Result |
+|---|---|---|
+| AC-14 ctrl+shift+s (ESC[115;6u), no active folder | s1: "Project" content-search box over both folders | pass |
+| AC-14 ctrl+shift+s scoped to active folder | s2/out/search_p1.txt: header "Project: p1" after opening p1/a.txt | pass |
+| AC-14 ctrl+shift+r (ESC[114;6u) same scope | s2/out/replace_p1.txt: "Project: p1" + Replace row "enter preview" | pass |
+| AC-14 space space = go to file | s3/out/spacespace.txt: Go to File list (a.txt, b.rs, c.txt) | pass |
+| AC-14 ctrl+n by focus | editor focus: s4 ctrl_n_editor "New File - File name (in p1)"; terminal focus (ESC[110;5u): tabs "1 bash" -> "1 bash, 2 bash" (term_ctrl_n) | pass |
+| AC-14 ctrl+w by focus | terminal focus: tab 2 closed (term_ctrl_w), last one closes the panel (term_ctrl_w2); editor focus: file tab closed (s5 ctrl_w_editor) | pass |
+| AC-14 zero folders notices | TUI cannot start with zero folders (cwd becomes the folder; s6 shows the cwd as folder, search opened over it, as expected). Covered by test `without_a_folder_search_replace_and_new_file_ask_for_one` (asserts notice "<what>: NO_FOLDER", no find box/dialog) | pass (cargo), unverified in the live TUI |
+| AC-15 space space only go to file; space i no edit | s3/out/space_i.txt: stays READ, hint "space space: go to file" | pass |
+| AC-15 ctrl+i (ESC[105;5u) edits | s3/out/ctrl_i.txt status EDIT; typed x edits buffer | pass |
+| AC-15 read-mode notice names new key | s4/out/readnotice.txt: "Read mode: ctrl+i to edit" | pass |
+| Window (vr-window) | no key injector: covered by `window_only_chords_stay_distinct`; live window keys unverified(manual) | unverified(manual) |
+
+Cargo: `context_keys_tests::` 15/15 pass; `vr-window input` 17/17 pass; `vr-config` 29+8 pass, 0 failed. No flaky tests.
+Non-kitty fallback (legacy tab != ctrl+i, hint pointing to palette) covered by tests `a_legacy_tab_is_not_ctrl_i`, `the_read_mode_hint_names_ctrl_i_or_the_palette_in_a_legacy_terminal`.
+
+## Rule check T8
+| Rule | Result |
+|---|---|
+| BASE-50 no project-tree edits; harness in qa-artifacts/T8/qc | ok |
+| BASE-14 / BASE-15 no polling, no kill of others | ok |
+| COST heavy commands via run-heavy.sh | ok |
+| BASE-17 no data committed to a shared DB/app | n/a |
+
+## QC T8 re-check (D44)
+Same worktree (rebuilt, ok), kitty-replying PTY driver, scenario qa-artifacts/T8/qc/r1/out.
+- ctrl+shift+f (ESC[102;6u) with a.txt open: "Project: p1  needle" (f_p1; the result rows were not yet drawn in that dump, but the scope label is right and ctrl+shift+r shows the p1 result list); pass.
+- Query "needle" kept, active file closed (ctrl+w), ctrl+shift+f: "Project  needle  2 results in 2 files" (p1/a.txt, p2/c.txt) = searched again over all folders (f_all); pass.
+- ctrl+shift+s (ESC[115;6u): Save As dialog, name "p1/a.txt" (saveas); pass.
+- ctrl+shift+r: Replace, scope "Project: p1", 1 result (ctrl_shift_r); pass.
+- ctrl+f: "File  needle" in-file find (ctrl_f); ctrl+r: "File" + Replace row (ctrl_r); pass.
+Cargo: `context_keys_tests:: search_tests::` 52/52; `vr-window input` 17/17; `vr-config` 29+8, all pass.
+Rule check T8 re-check: BASE-50, BASE-14/15, heavy via run-heavy.sh: ok.
+
+## QC R3
+Engine: cargo test + strace -f harness (no browser). Tree: worktree agent-aef0b65f7465c7fdd (uncommitted R3 diff). Artifacts: $TEAM_WS/qa-artifacts/R3/qc/ (run.sh, run.log, strace_fenced.txt, strace_external.txt, scratch crate src/main.rs).
+- Flakiness: `cargo test -p vr-core` x2: lib 169 pass / 2 ignored both runs; tests/fence.rs 8/8 both runs. `--test fence -- --test-threads=8`: 8/8. No flaky test.
+- AC-R17 (fence refuses decoy, relative, `..`): harness armed with an allowed temp dir; Document::open(decoy), save_as(decoy), save_as("rel.txt"), save_as(allowed/../x.txt), Watcher::watch(decoy file), watch(decoy dir), watch("rel"), watch(allowed/..) all refused. Control: save_as inside the allowed dir succeeds. strace -f (openat/rename/unlink/mkdir/statx/inotify_add_watch...): 0 syscalls mention the decoy dir; 0 mention rel.txt/x.txt (refused before any syscall). Decoy file unchanged (content "orig", no new files).
+- AC-R7 (remote document never touches local disk): External document (from_bytes) save, save_overwrite, reload, save_as all return NotLocal ("the document is not a local file"); to_bytes returns the buffer. strace: 9 lines total, 0 reference the decoy path or file; decoy unchanged.
+- Note: save/reload on the External doc were not given a refused-path check beyond NotLocal (it short-circuits first), which is what AC-R7 asks for.
+
+## Rule check R3
+| Rule | Result | Evidence |
+|---|---|---|
+| AC-R7 | PASS | NotLocal x4 + strace 0 decoy syscalls |
+| AC-R17 | PASS | 8 refusal cases + strace 0 decoy syscalls; fence.rs 8/8 |
+| BASE-50 | PASS | no file added/edited in project or worktree; harness only under $TEAM_WS/qa-artifacts/R3/qc/ (scratch crate has its own target dir there) |
+| BASE-14/15 | PASS | one background heavy run via run-heavy.sh, no polling |
+| BASE-17 | N/A | no database/app data committed; temp decoy dir removed |
+
+QC_PASS R3
+- T8 post-merge (HEAD 890b8d0): `ai_tests:: context_keys_tests:: search_tests:: terminal_tests::` 156 passed, 0 failed; `cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings` exit 0 (only 2 vr-term manifest unused-dependency warnings, not errors).
+
+## QC R3 re-check round 1
+Artifacts: qa-artifacts/R3/qc/ (run2.sh, run2.log, strace2_fenced.txt, strace2_external.txt).
+- `cargo test -p vr-core`: lib 170 pass / 2 ignored; tests/fence.rs 10/10.
+- Harness updated for to_bytes -> Result (External doc: Ok(bytes), save/save_overwrite/reload/save_as all NotLocal, 0 decoy syscalls, decoy unchanged).
+- Fenced cases all still refused (open, save_as decoy/relative/`..`, watch decoy file/dir/relative/`..`). New: symlink in allowed dir -> decoy dir: watch(link), watch(link/decoy.txt), watch_dir(link) all refused.
+- strace on the symlink case: 0 openat/statx/stat/inotify_add_watch/rename/unlink/mkdir on the decoy. 7 readlink calls resolve the link and its target (metadata-only path resolution by the resolved-path check; no content read, no watch, no stat of the decoy). Strict "0 syscalls on decoy" holds for the non-symlink cases; for the symlink case only readlink touches it. Informational, not a defect.
+- Decoy unchanged ("orig", no new files).
+QC_PASS R3 (round 1)
+- R3 post-merge check (5ce43df): PASS. build --workspace ok; vr-core lib 170 pass/2 ignored + fence 10/10; fmt --check exit 0; clippy -D warnings exit 0 (only manifest-level unused-dependency notices from the empty R1 crates). Log: qa-artifacts/R3/qc/run3.log
+
+## QC T5
+Engine: real `vr-ide --tui --session` in a PTY (driver `qa-artifacts/T5/qc/tui_drive.py`, scenarios `run.sh`/`run2.sh`/`env.sh`, dumps in `qa-artifacts/T5/qc/<scenario>/out/*.txt`), temp HOME/XDG/state per scenario. Binary `target/debug/vr-ide` of the worktree is newer than every source file (no rebuild needed). Window (:0): no key-injection tool (`xdotool` absent); the developer's `window.result` run is not re-done here. Lightpanda/browser not applicable.
+Note on the harness: Enter within the modal settle time after the popup opens (or within the repeat gap of the last Enter) is ignored by the existing `enter_is_not_deliberate` guard; scripts wait 0.6 s. Not a defect.
+
+| Check | Result | Evidence |
+|---|---|---|
+| shift+f1 opens popup (80x24, 120x40, 40x12) | pass | s1..s6, z120/z40 `picker.txt`: "Add Workspace" popup, `~`, `..`, folders, [Open this folder] [Cancel], key hint |
+| click on "+ Add workspace" opens popup (3 sizes) | pass | s8 (80x24), y120, y40 `clicked.txt` |
+| up/down/enter go in; backspace on empty input and `..` row go up | pass | s2 (enter alpha, up to `..`, enter, back at `~`), s4 (`..` from ~/proj), s5 (backspace up from ~/unread) |
+| typing filters | pass | s0 run: `be` shows only beta/; `no folder matches` row on a miss (s9) |
+| leading `.` and ctrl+t show hidden | pass | s1 `dot_filter`: only `.hid/`; ctrl+t `[x] hidden` lists `.hid/`, second ctrl+t restores |
+| typed absolute path, `~/x`, followed | pass | s4 `~/proj` shows "enter: go to ~/proj" then enters it; s6 absolute path likewise |
+| ctrl+o and [Open this folder] pick | pass | s10/s11: typed `~/proj` + ctrl+o opens workspace; s8, y120, y40: click on [Open this folder] after entering proj; `session.toml roots = [".../home/proj"]` after ctrl+q; dashboard "master · 2 files" (80x24, 120x40; hidden at 40x12 by layout, session.toml names it) |
+| Esc cancels, nothing changes | pass | s1 `esc`, s11 `after_esc`, y120/y40 `esc_welcome`; session.toml `roots = []` (s9 after Esc) |
+| unreadable folder (chmod 000) notice row | pass | s5 `unread`: "cannot read: permission denied", `..` still works |
+| >20k entries bounded with notice | pass | s9: 25000 sub-folders created in temp, picker shows 20002 rows (`..` + 20000 + notice), "first 20000 entries only"; UI responsive; folder deleted afterwards (`ls s9/home` shows no `big`) |
+| accounts dir never appears | partial/observation | s7: contents never listed: entering `state/accounts` shows "private folder: not listed", and a typed path into it is only "go to" (no listing). The folder name `accounts/` itself is listed in its parent `state/` (design: SEC-16 hides contents, not the folder). No account names leak. |
+| pick with terminal running asks the usual question | pass | s11: "Switching workspace closes 1 terminal." [Continue] [Cancel]; Esc keeps proj; with nothing running the pick switches without a question (s10) |
+| pick with unsaved files asks | not run live; unit test `a_pick_with_unsaved_work_asks_first` passes (same `/ws open` path as the terminal case, verified live) |
+| wheel / double click | unit test only (`folder_picker_mouse_click_double_click_and_wheel`) |
+| related tests | pass | `env -u BROWSER cargo test -p vr-ide --lib -- folder_picker:: empty_workspace_tests:: welcome_tests::` 66 passed, 0 failed (`qa-artifacts/T5/qc/related.log`, run via run-heavy.sh) |
+
+AC-2: pass (button click and shift+f1 on welcome open the folder picker, which replaced the command-line action per D5; picked folder opens as workspace).
+AC-8: pass for everything exercised; two items by unit test only (unsaved question, wheel), window render not re-run.
+Cleanup: all PTY children exited (driver kills them); the 25k test folder removed; chmod 000 folders are inside the QC temp dirs only. No project-tree file changed (files only under `$TEAM_WS/qa-artifacts/T5/qc/` and this report).
+
+## Rule check T5
+| Rule | Status | Evidence |
+|---|---|---|
+| AC-2 | pass | s8/y120/y40 click, s1..s6 shift+f1 |
+| AC-8 | pass | table above |
+| SEC-16 (private accounts dir) | pass (note) | contents not listed; folder name visible in parent |
+| BASE-14 | pass | long runs foreground-short; no waiting loops |
+| BASE-15 | pass | only own PTY children, all exited |
+| BASE-17 | pass | 25k-folder probe removed, count shown (6 entries remain in temp home) |
+| BASE-19 | pass | results written after checks |
+| BASE-35 | pass | temp HOME/XDG only |
+| BASE-50 | pass | no project file edited |
+
+QC T5 post-merge (41901e2): related tests incl. slash_tests/context_keys_tests/workspace_ui_tests 174 passed, 0 failed, 1 ignored; fmt+clippy guard exit 0; --tui 80x24 replay: shift+f1 picker, ctrl+o picks proj, ctrl+shift+f opens Project search (qa-artifacts/T5/qc/p1). PASS.
+
+## QC R2
+Engines: cargo test (via run-heavy.sh), scratch crate `qa-artifacts/R2/qc/` (path dep on vr-proto, outside the project tree, own target dir; logs `run-main.log`, `run-fuzz.log`, `build.log`). No project file touched (BASE-50). No browser: not a UI task.
+
+| Criterion | Evidence | Result |
+|---|---|---|
+| `cargo test -p vr-proto` | codec 33 passed, golden 4 passed, exit 0 (41.7 s) | PASS |
+| AC-R22 oversized frame | 262145-byte Req/Res/Data header (300 KB of body available) -> `Oversized{262145}`, reader consumed exactly 9 bytes; same for u32::MAX; incremental decoder errors on the 9 header bytes alone | PASS |
+| AC-R22 / SEC-R6 Data cap | 65537-byte Data (both sides) -> `BadBody(Data)`, 9 bytes consumed; 65536 Data and 262144 Req accepted | PASS |
+| AC-R22 unknown kind | unknown kinds refused (dev test `unknown_kinds_are_refused` green; fuzz exercised random kind bytes) | PASS |
+| AC-R22 / SEC-R5 pre-marker cap | right marker after 65536 noise bytes accepted; after 65537 and 70536 -> `StartGarbage`, at chunk sizes 1, 4096, 1 MiB; endless noise errors at 66000 B fed; tail held = 4096 | PASS |
+| SEC-R5 nonce | login banner + MOTD + fake valid frames + marker with WRONG nonce + fake frames + right marker: only the right marker accepted, bytes after it returned exactly, dropped = 185 = pre-marker length, at 8 chunk sizes (1..whole); wrong-only marker and mangled-prefix marker never accepted | PASS |
+| SEC-R6 no panic, bounded memory | 10 MB random bytes x2 sides, 10 MB with spliced valid-looking headers x2 sides, 10 MB to MarkerScanner, random chunk sizes 1..70000: no panic, exit 0; harness max RSS 2480 KB for the fuzz run (5256 KB for the functional run incl. 1 MiB buffers); worst decode allocation in dev tests 606212 B | PASS |
+| Round trip all variants | 33 client + 53 server sample messages (every ClientMsg/ServerMsg/Request/Response/RpcError/Event variant, from the golden set) encode -> decode -> equal | PASS |
+| Field limits | at limit round-trips and one past gives `Bound(field)` with 0 bytes written: Hello.client 256, OpenRoot.path 4096, Stat.rel 4096 (+NUL, `..`, leading `/`), Delete.rels 1024, Which names 8 / name 64, GitRun args 64 / arg 4096, WatchSet 1024, DirBatch 16384, Data 65536; dev test covers all 66 table rows | PASS |
+
+Observation (not a defect against the criteria): `GitRun.stdin` documents a 1 MiB cap but the 262144 frame cap refuses it first (`Oversized{1052684}`); 200000 B round-trips. The effective limit is the frame cap; R-later tasks (git) must chunk stdin or lower the documented cap.
+Observation: fuzz decode errors are counted, not logged; errors carry kinds/field names only (no peer bytes), consistent with AC-R22's no-content-in-notices.
+Not verifiable in R2: "one notice", "no local file written", "path not beneath a workspace folder" are connection/session behaviour (R5/R6, vr-core fence).
+Also noted from dev notes (not re-verified): rand 0.10.4 in Cargo.lock is under 14 days old (dev-dependency via proptest), leader to decide on `cargo update -p rand --precise 0.10.3`.
+
+## Rule check R2
+| Rule | Check | Result |
+|---|---|---|
+| SEC-R5 | nonce marker, 64 KiB pre-marker cap, 4 KiB raw tail | PASS |
+| SEC-R6 | bounded header/body/list decode, any decode error -> `ProtoError`, 40 MB hostile input, no panic | PASS |
+| SEC-R7 | server cannot send request kinds (direction checks, dev exhaustive test) | PASS (dev test) |
+| BASE-50 | no project-tree file added/edited by QC | PASS |
+| BASE-17 | no database or app state touched | n/a |
+| BASE-8 | rand 0.10.4 under 14 days (dev-dep only), reported by dev | FLAG for leader |
+
+QC_PASS R2
+
+## QC R4
+Engines: shell + cargo only (no UI). Artifacts: $TEAM_WS/qa-artifacts/R4/qc/ (build.txt, tamper-test.txt, release.txt, harness/, harness-run.txt).
+| Check | Result | Evidence |
+|---|---|---|
+| `scripts/build-server.sh` (run-heavy) | pass | exit 0, `build-server: check passed`; hashes equal the dev hashes (dev-before.txt) |
+| `file`: static + stripped, both triples | pass | x86-64 and aarch64 "statically linked, stripped" |
+| `--check` clean | pass | rc 0 |
+| Tamper 1 byte of x86_64 vr-server | pass | `--check` rc 1 `FAIL ... sha256 differs`; fresh `cargo test -p vr-remote builds::` 34 passed with `cargo:warning: dist/server/manifest.toml ignored: ... sha256 differs`; restored by rebuild, hashes identical to before |
+| `--release` with VR_SERVER_DIST / VR_SERVER_RELEASE_MANIFEST in qc/ | pass | `sha256sum -c SHA256SUMS` both OK; hashes = dev hashes; override manifest has the same hashes + sizes |
+| Committed server-release.toml unchanged | pass | `cmp` identical; `git status` shows only build.rs, builds.rs, 2 scripts, notes |
+| FIFO at first lookup location | pass | scratch harness (own crate, path dep, 5 s watchdog) against the real compiled table: FIFO, directory, tampered file at first location each -> `HelperFileMismatch`, no hang; good copy at 2nd location does not rescue a bad 1st; good at 1st -> Ok |
+| install.sh | skipped | `--root` exists but it builds all of vr-ide in release, runs `cargo install` (uses ~/.cargo registry/cache), needs GTK; not run, as allowed |
+
+Observation (not a defect): the brief expected a fresh `builds::` run on a tampered dist file to report `HelperFileMismatch`. Actual design: build.rs refuses the stale dev manifest at compile time (warning, table falls back to empty/Missing -> runtime `NoHelperBuild`), so it fails closed earlier. `HelperFileMismatch` for a file that disagrees with the compiled table is proven by the harness and the unit tests (tampered_or_truncated_file_beside_the_app_refuses, non_regular_candidate_refuses_without_blocking). One wrinkle: the dev-hash test skips (prints "skip") rather than fails in that state; `--check` is the tamper detector.
+
+## Rule check R4
+| Rule | Status | Evidence |
+|---|---|---|
+| BASE-5/10 | pass | heavy commands via run-heavy.sh, builds:: tests only |
+| BASE-14 | pass | background tasks, turn ended, no polling |
+| BASE-15 | pass | stopped nothing |
+| BASE-17 | pass | no data committed to a DB or app; FIFO/layout files only under qc/layouts |
+| BASE-18 | pass | no agents |
+| BASE-19 | pass | results recorded as checked |
+| BASE-50 | pass | no tracked file added/edited (git status unchanged); only dist/ (ignored) rebuilt, scratch crate under $TEAM_WS |
+| SEC-R2 (local side) | pass | compiled hash/size is the anchor; tampered, FIFO, dir at first location refused; no fallback past a bad packaged file |

@@ -12,7 +12,7 @@ const TAB_DOUBLE_CLICK: Duration = Duration::from_millis(400);
 use crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
-use vr_config::{ConfigWarning, Context, Keymap, Settings};
+use vr_config::{ConfigWarning, Context, KeyChord, Keymap, Settings};
 use vr_core::{BufferOptions, DiskState, Document, FsEvent, Selection, Watcher};
 
 use crate::clipboard::Clipboard;
@@ -105,7 +105,7 @@ pub const RECENT_MAX: usize = 8;
 pub const DISMISS_KEY: KeyCode = KeyCode::Esc;
 
 /// Shown for `space` + a key that is not a read-mode sequence.
-pub const SPACE_HINT: &str = "space i: edit · space space: commands";
+pub const SPACE_HINT: &str = "space space: go to file";
 
 /// Lines one wheel notch scrolls.
 pub const WHEEL_LINES: usize = 3;
@@ -171,6 +171,11 @@ pub struct App {
     pub dialog: Option<Dialog>,
     /// The command palette while open (`Focus::Palette`).
     pub palette: Option<Palette>,
+    /// The folder picker popup while open (AC-8; takes all input) and what its pick is for.
+    pub folder_picker: Option<(
+        crate::folder_picker::FolderPicker,
+        crate::folder_picker::PickFor,
+    )>,
     /// Printed to stderr after the terminal is restored (e.g. where discarded buffers went).
     pub exit_messages: Vec<String>,
     /// [`ENTER_SETTLE`] and [`ENTER_REPEAT_GAP`]; tests that do not exercise timing set zero.
@@ -204,7 +209,7 @@ pub struct App {
     /// The tab that had the editor focus at the last [`App::sync_mode`] (None: the keys were
     /// elsewhere), to tell when the editor gains the keys on a tab.
     editor_seen: Option<usize>,
-    /// Read mode got a `space` and waits for the second key (T21: `space i`, `space space`).
+    /// Read mode got a `space` and waits for the second key (`space space`, D29).
     pub(crate) space_pending: bool,
     /// Keys, pastes and mouse presses handled so far: tells whether the user did anything
     /// between two moments (an SSH session whose probe answers late takes the keys only if not).
@@ -322,6 +327,7 @@ impl App {
             recovery_dir: None,
             dialog: None,
             palette: None,
+            folder_picker: None,
             exit_messages: Vec::new(),
             enter_settle: ENTER_SETTLE,
             enter_repeat_gap: ENTER_REPEAT_GAP,
@@ -524,8 +530,9 @@ impl App {
             return None;
         }
         let names = commands::command_names();
-        // The default keymap is deliverable everywhere (USER-5); this lists the keys a user
-        // keymap binds that this terminal cannot send, unless the command has another one.
+        // The keymap's keys this terminal cannot send (the window is the key reference,
+        // USER-5: ctrl+shift+f / ctrl+shift+r / ctrl+shift+s / ctrl+i by default), unless the
+        // command has another one; `--tui` reaches them through the palette.
         let mut lost: Vec<String> = Vec::new();
         for (_, k, c) in self.keymap.bindings() {
             let has_reachable = self
@@ -1001,7 +1008,7 @@ impl App {
         self.warn(format!("{name}: read-only ({what})"));
     }
 
-    /// Edit mode on the active tab (space i in read mode, T21); a read-only document stays in read mode.
+    /// Edit mode on the active tab (ctrl+i in read mode, D30); a read-only document stays in read mode.
     pub fn enter_edit_mode(&mut self) {
         if self.active_doc().is_some_and(|d| d.read_only) {
             self.read_only_warning();
@@ -1047,9 +1054,10 @@ impl App {
     }
 
     /// Built-in keys of the editor in read (normal) mode (T21, D261), also on the welcome
-    /// screen: `space i` edits, `space space` opens the palette, `space` + another key only
-    /// shows [`SPACE_HINT`]; Tab moves the focus to the next part. These are not keymap
-    /// sequences (a user keymap still has single keys only). True when the key was used.
+    /// screen: `space space` opens Go to File (D29), `space` + another key only shows
+    /// [`SPACE_HINT`]; Tab moves the focus to the next part. Edit mode is the keymap's ctrl+i
+    /// (D30). `space space` is not a keymap sequence (a user keymap still has single keys
+    /// only). True when the key was used.
     fn read_mode_key(&mut self, key: &KeyEvent) -> bool {
         if self.focus != Focus::Editor || self.edit_mode() {
             return false;
@@ -1060,11 +1068,8 @@ impl App {
                 return false;
             }
             match key.code {
-                KeyCode::Char('i') if key.modifiers.is_empty() => {
-                    self.run_command("editor.edit_mode", CmdArgs::None);
-                }
                 KeyCode::Char(' ') if key.modifiers.is_empty() => {
-                    self.run_command("app.palette", CmdArgs::None);
+                    self.run_command("file.goto", CmdArgs::None);
                 }
                 _ => self.info(SPACE_HINT),
             }
@@ -1237,7 +1242,7 @@ impl App {
     /// The one key every place shows for `cmd` (USER-5, D261). The default keymap has one key
     /// per command; with a user keymap that adds more, the shortest key this terminal can send
     /// wins (a key it cannot send only when nothing else is bound). Without a keymap key, the
-    /// built-in key of the editor (T21: `space i`, `tab`); `None` when there is neither.
+    /// built-in key of the editor (`tab`); `None` when there is neither.
     pub fn display_key(&self, cmd: &str) -> Option<String> {
         // Each key with whether a legacy terminal sends it.
         let keys: Vec<(bool, String)> = self
@@ -1257,10 +1262,24 @@ impl App {
             .or_else(|| builtin_key(cmd).map(str::to_owned))
     }
 
-    /// The key to name in a notice or hint for `cmd` (never hard-coded, USER-1).
+    /// The key to name in a notice or hint for `cmd` (never hard-coded, USER-1). A key this
+    /// terminal cannot send (ctrl+i arrives as Tab without the kitty protocol) is named as the
+    /// way `--tui` reaches it: the palette key and the command's title (USER-5, D30).
     pub fn key_hint(&self, cmd: &str) -> String {
-        self.display_key(cmd)
-            .unwrap_or_else(|| format!("run {cmd}"))
+        let Some(key) = self.display_key(cmd) else {
+            return format!("run {cmd}");
+        };
+        let unsendable = !self.keyboard_enhanced
+            && key
+                .parse::<KeyChord>()
+                .is_ok_and(|k| legacy_unreachable(&k));
+        let palette = self
+            .display_key("app.palette")
+            .filter(|p| p.parse::<KeyChord>().is_ok_and(|k| !legacy_unreachable(&k)));
+        match (unsendable, palette, commands::find(cmd)) {
+            (true, Some(p), Some(spec)) => format!("{p} → {}", spec.title),
+            _ => key,
+        }
     }
 
     /// Writes the unsaved buffers of `idxs` to the recovery directory before they are
@@ -1366,14 +1385,21 @@ impl App {
         if key.code == KeyCode::Enter {
             self.last_enter = Some(now);
         }
-        let modal =
-            self.dialog.is_some() || self.focus == Focus::Palette || self.explorer.menu.is_some();
+        let modal = self.dialog.is_some()
+            || self.folder_picker.is_some()
+            || self.focus == Focus::Palette
+            || self.explorer.menu.is_some();
         if modal && enter_ignored {
             return;
         }
         if let Some(d) = &mut self.dialog {
             let outcome = d.widget.handle_key(&key);
             self.answer_dialog(outcome);
+            return;
+        }
+        if let Some((p, _)) = &mut self.folder_picker {
+            let outcome = p.handle_key(&key);
+            self.answer_folder_picker(outcome);
             return;
         }
         // The explorer's right-click menu takes the keys it uses (T23).
@@ -1477,6 +1503,10 @@ impl App {
             d.widget.handle_paste(text);
             return;
         }
+        if let Some((p, _)) = &mut self.folder_picker {
+            p.handle_paste(text);
+            return;
+        }
         match self.focus {
             Focus::Palette => commands::palette::paste(self, text),
             Focus::FindBar => commands::find::paste(self, text),
@@ -1525,6 +1555,13 @@ impl App {
         if let Some(d) = &mut self.dialog {
             let outcome = d.widget.handle_mouse(&ev);
             self.answer_dialog(outcome);
+            return;
+        }
+        // The picker is modal: a click outside it does nothing.
+        let now = self.now();
+        if let Some((p, _)) = &mut self.folder_picker {
+            let outcome = p.handle_mouse_at(&ev, now);
+            self.answer_folder_picker(outcome);
             return;
         }
         // An open explorer menu sees every mouse event first (T23).
@@ -1880,11 +1917,10 @@ pub fn encoding_name(doc: &Document) -> String {
     }
 }
 
-/// Keys built into the editor that run a command (T21): read mode's `space i` and Tab, edit
-/// mode's Tab. Shown where a command has no keymap key.
+/// Keys built into the editor that run a command (T21): read mode's Tab, edit mode's Tab.
+/// Shown where a command has no keymap key.
 fn builtin_key(cmd: &str) -> Option<&'static str> {
     match cmd {
-        "editor.edit_mode" => Some("space i"),
         "focus.cycle" | "edit.indent" => Some("tab"),
         _ => None,
     }

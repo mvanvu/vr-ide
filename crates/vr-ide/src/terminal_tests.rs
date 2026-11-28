@@ -1782,7 +1782,7 @@ fn the_close_x_is_styled_apart_from_the_title() {
 }
 
 /// FR-26 (AC-T1): cells a program leaves at the default colour, the unused rows and the right
-/// margin all take the theme's terminal background, which differs from the editor's.
+/// margin all take the theme's terminal background (the editor's own surface in themes that paint one).
 #[test]
 fn panel_default_background_is_the_terminal_token_in_every_theme() {
     use crate::theme::Theme;
@@ -1813,7 +1813,10 @@ fn panel_default_background_is_the_terminal_token_in_every_theme() {
         ] {
             assert_eq!(cell(x, y).bg, theme.terminal_bg, "{name}: {what}");
         }
-        assert_ne!(theme.terminal_bg, editor_bg, "{name}");
+        // Both panels share the editor's own surface in themes that paint one (AC-10).
+        if theme.text.bg.is_some() {
+            assert_eq!(theme.terminal_bg, editor_bg, "{name}");
+        }
     }
 }
 
