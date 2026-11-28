@@ -69,13 +69,30 @@ fn not_color(canvas: &Canvas, color: Rgb) -> Vec<(u32, u32)> {
     changed(canvas, &blank)
 }
 
+/// The tallest and deepest letters (stacked Vietnamese marks, descenders) lie wholly inside the
+/// cell, whichever font draws them.
+fn assert_holds_tall_letters(b: &mut PixelBackend) {
+    let m = b.layout().cell;
+    for c in ["Ấ", "Ẳ", "Ổ", "ỗ", "ậ", "Ỵ", "g", "j", "y"] {
+        for image in b.fonts.glyph(c, GlyphStyle::default()) {
+            let bottom = image.top + image.height as i32;
+            assert!(
+                image.top >= 0 && bottom <= m.height as i32,
+                "{c}: {image:?} in {m:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn grid_size_comes_from_the_pixel_size_and_the_cell_size() {
     let mut b = backend(1000, 700);
     let m = b.layout().cell;
     assert!(m.width >= 5 && m.height > m.width, "{m:?}");
-    // 12 pt at 96 dpi = 16 px, line height 1.2.
-    assert_eq!(m.height, 19);
+    // 12 pt at 96 dpi = 16 px, line height 1.2: 16 px * 1.2 rounds to 19, and the cell grows past
+    // that only as far as the configured family's tallest letters need.
+    assert!(m.height >= 19, "{m:?}");
+    assert_holds_tall_letters(&mut b);
     let size = b.size().unwrap();
     assert_eq!(u32::from(size.width), 1000 / m.width);
     assert_eq!(u32::from(size.height), 700 / m.height);
@@ -428,7 +445,11 @@ fn resize_relays_the_grid_and_scale_grows_the_cells() {
     assert_eq!(b.take_damage(), vec![PixelRect::new(0, 0, 600, 400)]);
     b.resize(600, 400, 2.0).unwrap();
     let big = b.layout();
-    assert_eq!(big.cell.height, 38);
+    assert!(
+        big.cell.height + 1 >= 2 * small.cell.height,
+        "{big:?} vs {small:?}"
+    );
+    assert_holds_tall_letters(&mut b);
     assert!(big.cell.width >= 2 * small.cell.width - 1);
     assert_eq!(u32::from(big.cols), 600 / big.cell.width);
     // A cell drawn after the change lands in the new grid.
@@ -828,5 +849,136 @@ fn a_hollow_block_cursor_is_an_outline() {
         px(r.x + r.width / 2, r.y + r.height / 2),
         RED,
         "inside stays"
+    );
+}
+
+/// The pixels of the cell at (col, row) in rows `0..rows` from its top, row by row.
+fn cell_rows(b: &PixelBackend, col: u16, row: u16, rows: u32) -> Vec<Rgb> {
+    let rect = b.layout().cell_rect(col, row, 1);
+    (rect.y..rect.y + rows.min(rect.height))
+        .flat_map(|y| (rect.x..rect.right()).map(move |x| (x, y)))
+        .map(|(x, y)| b.canvas().pixel(x, y))
+        .collect()
+}
+
+/// The first row (from the cell top) of the cell at (col, row) that holds ink.
+fn first_ink_row(b: &PixelBackend, col: u16, row: u16) -> u32 {
+    let rect = b.layout().cell_rect(col, row, 1);
+    (rect.y..rect.bottom())
+        .find(|&y| (rect.x..rect.right()).any(|x| b.canvas().pixel(x, y) != BG))
+        .map_or(rect.height, |y| y - rect.y)
+}
+
+/// A letter with two stacked marks draws its top mark even when the font lacks the precomposed
+/// glyph and does not stack the decomposed tone on the lower mark: its cell differs from the cell
+/// of the letter with the lower mark alone.
+#[test]
+fn stacked_vietnamese_marks_differ_from_the_lower_mark_alone() {
+    let pairs = [
+        ("a", "â", "ấ"),
+        ("a", "â", "ầ"),
+        ("a", "â", "ẩ"),
+        ("a", "â", "ẫ"),
+        ("a", "â", "ậ"),
+        ("a", "ă", "ắ"),
+        ("a", "ă", "ẳ"),
+        ("e", "ê", "ế"),
+        ("e", "ê", "ể"),
+        ("e", "ê", "ễ"),
+        ("o", "ô", "ỗ"),
+        ("o", "ô", "ố"),
+        ("A", "Â", "Ấ"),
+        ("A", "Ă", "Ẳ"),
+        ("E", "Ê", "Ế"),
+        ("O", "Ô", "Ổ"),
+    ];
+    let white = Color::Rgb(255, 255, 255);
+    for config in [
+        TWELVE_PT,
+        FontConfig::default(),
+        FontConfig {
+            line_height: 1.0,
+            ..FontConfig::default()
+        },
+        FontConfig {
+            size_pt: 20.0,
+            line_height: 1.0,
+            ..FontConfig::default()
+        },
+    ] {
+        let m = fonts(&config).metrics();
+        let mut b = PixelBackend::new(fonts(&config), palette(), 50 * m.width, 4 * m.height);
+        for (i, (base, plain, stacked)) in pairs.iter().enumerate() {
+            let col = i as u16 * 3;
+            let before = b.canvas().clone();
+            b.draw(
+                [
+                    (col, 1, &cell(base, white, Color::Reset)),
+                    (col + 1, 1, &cell(plain, white, Color::Reset)),
+                    (col + 2, 1, &cell(stacked, white, Color::Reset)),
+                ]
+                .into_iter(),
+            )
+            .unwrap();
+            let three = b.layout().cell_rect(col, 1, 3);
+            assert!(
+                changed(&before, b.canvas())
+                    .iter()
+                    .all(|&(x, y)| three.contains(x, y)),
+                "{stacked}: ink stays in its cells"
+            );
+            // The rows above the letter's body hold its marks.
+            let marks = first_ink_row(&b, col, 1);
+            assert!(marks > 0, "{config:?}: {base} leaves room for marks");
+            assert!(
+                first_ink_row(&b, col + 2, 1) < marks,
+                "{config:?}: {stacked} has marks above its body"
+            );
+            assert_ne!(
+                cell_rows(&b, col + 1, 1, marks),
+                cell_rows(&b, col + 2, 1, marks),
+                "{config:?}: {stacked} differs from {plain} above the letter's body"
+            );
+        }
+    }
+}
+
+/// A cell forced two cells wide draws its glyph fitted into both cells, as wide as the cell paint
+/// clears, instead of the one-cell fit of its symbol's own width.
+#[test]
+fn a_forced_wide_cell_draws_the_two_cell_glyph() {
+    use crate::font::GlyphImage;
+    use ratatui::buffer::CellDiffOption;
+    let mut fonts = fonts(&TWELVE_PT);
+    let style = GlyphStyle::default();
+    let same = |a: &[GlyphImage], b: &[GlyphImage]| {
+        a.len() == b.len()
+            && a.iter().zip(b).all(|(p, q)| {
+                (p.left, p.top, p.width, p.height, &p.data)
+                    == (q.left, q.top, q.width, q.height, &q.data)
+            })
+    };
+    // A letter whose one-cell glyph is fitted (narrowed or moved) differently from two cells; a
+    // machine with no such letter has nothing to check.
+    let Some(letter) = "ỬỨỰỮỪửứựữừƯỞỚỢỠỜẤẲẪ".chars().map(String::from).find(|c| {
+        let one = fonts.glyph_in(c, style, 1).to_vec();
+        !same(&one, fonts.glyph_in(c, style, 2))
+    }) else {
+        return;
+    };
+    let white = Color::Rgb(255, 255, 255);
+    let draw = |forced: bool| {
+        let mut b = backend(200, 100);
+        let mut wide = cell(&letter, white, Color::Reset);
+        if forced {
+            wide.diff_option = CellDiffOption::ForcedWidth(std::num::NonZeroU16::new(2).unwrap());
+        }
+        b.draw([(1, 1, &wide)].into_iter()).unwrap();
+        b.canvas().clone()
+    };
+    assert_ne!(
+        changed(&draw(false), &draw(true)),
+        vec![],
+        "{letter}: the forced-wide cell uses the two-cell glyph"
     );
 }
