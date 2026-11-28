@@ -1,8 +1,9 @@
 //! The session picker (ui-spec S2, D14): the installed tools of `ai_tools`, grouped by tool,
-//! then — for a tool that can pick up an earlier conversation — New / Continue last / Choose
-//! earlier. It only looks for the programs on `PATH`; it never reads the tools' history.
+//! then the folder when the workspace has several or none (AC-5), then — for a tool that can
+//! pick up an earlier conversation — New / Continue last / Choose earlier. It only
+//! looks for the programs on `PATH`; it never reads the tools' history.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use super::spawn::{self, StartMode};
 use crate::app::App;
@@ -25,6 +26,56 @@ pub enum Row {
     },
 }
 
+/// The folder step (AC-5, D3) after the tool: the workspace folders, then `+ Add folder…`.
+/// Shown with two or more workspace folders, or with none (then only `+ Add folder…`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FolderStep {
+    pub tool: String,
+    pub account: Option<String>,
+    /// Each workspace folder: its name and path.
+    pub roots: Vec<(String, PathBuf)>,
+    /// A root, or `roots.len()` for `+ Add folder…`.
+    pub selected: usize,
+    /// Opened by `/ai <tool>`: the folder starts a New session, with no second step.
+    pub new_only: bool,
+}
+
+impl FolderStep {
+    /// The step for `tool` on `account` over the workspace's folders now; the folder `prefer`
+    /// (where the session would start) is preselected when it is one of them.
+    pub fn build(app: &App, tool: &str, account: Option<&str>, prefer: &Path) -> Self {
+        let roots: Vec<(String, PathBuf)> = app
+            .workspace
+            .roots()
+            .iter()
+            .map(|r| (r.name.clone(), r.path.clone()))
+            .collect();
+        let selected = roots.iter().position(|(_, p)| p == prefer).unwrap_or(0);
+        FolderStep {
+            tool: tool.to_string(),
+            account: account.map(str::to_string),
+            roots,
+            selected,
+            new_only: false,
+        }
+    }
+
+    /// The selected folder; `None` on `+ Add folder…`.
+    pub fn folder(&self) -> Option<&PathBuf> {
+        self.roots.get(self.selected).map(|(_, p)| p)
+    }
+
+    /// Rows: the folders, then `+ Add folder…`.
+    pub fn rows(&self) -> usize {
+        self.roots.len() + 1
+    }
+}
+
+/// The folder step is asked when the workspace does not have exactly one folder (AC-5).
+pub fn asks_folder(app: &App) -> bool {
+    app.workspace.len() != 1
+}
+
 /// The second step for the chosen tool and account.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Second {
@@ -45,6 +96,9 @@ pub struct Picker {
     pub configured: Vec<String>,
     pub selected: usize,
     pub second: Option<Second>,
+    /// The folder step while it is open; it stays under an open second step, so Esc there
+    /// comes back to it.
+    pub folders: Option<FolderStep>,
     /// The name field of `+ Add account…` while it is open.
     pub adding: Option<AddField>,
     /// The tab to go back to on Esc; `None`: the picker is the empty state (Esc hides).
@@ -156,6 +210,7 @@ impl Picker {
                 .collect(),
             selected,
             second: None,
+            folders: None,
             adding: None,
             back,
         }
@@ -184,6 +239,14 @@ impl Picker {
                 (s.selected + 1).min(s.modes.len().saturating_sub(1))
             } else {
                 s.selected.saturating_sub(1)
+            };
+            return;
+        }
+        if let Some(f) = &mut self.folders {
+            f.selected = if down {
+                (f.selected + 1).min(f.rows() - 1)
+            } else {
+                f.selected.saturating_sub(1)
             };
             return;
         }

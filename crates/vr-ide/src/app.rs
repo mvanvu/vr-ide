@@ -1660,6 +1660,10 @@ impl App {
                         .map(|(_, h)| *h);
                     match hit {
                         Some(WelcomeHit::AddWorkspace) => self.add_workspace_action(),
+                        // The same command as its key, so the no-tool notice matches (AC-9).
+                        Some(WelcomeHit::AiSession) => {
+                            self.run_command(crate::ui::welcome::AI_SESSION_COMMAND, CmdArgs::None);
+                        }
                         Some(WelcomeHit::Recent(i)) => {
                             if let Some(entry) = self.recent_workspaces.entries.get(i).cloned()
                                 && let Err(e) = commands::slash::open_recent_workspace(self, &entry)

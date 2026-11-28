@@ -30,6 +30,11 @@ pub const ADD_WORKSPACE: &str = " + Add workspace ";
 /// Shown above the buttons while the workspace has no folder.
 pub const NO_FOLDER_LINE: &str = "No folder open";
 
+/// The command the welcome screen's AI button runs (AC-9, D6): the AI picker, as `ctrl+f12`.
+pub const AI_SESSION_COMMAND: &str = "ai.new";
+/// The AI button's face.
+pub const AI_SESSION: &str = " + AI session ";
+
 /// One button of the welcome screen's action list: its face, the command whose key is shown
 /// beside it, and what a click on it reaches.
 pub struct Action {
@@ -40,11 +45,18 @@ pub struct Action {
 
 /// The action list shown without a folder, one button per row in this order. Rows suit any
 /// width (40 columns too); the layout below keeps room for three of them at 80x24 and 40x12.
-pub const ACTIONS: &[Action] = &[Action {
-    face: ADD_WORKSPACE,
-    command: ADD_WORKSPACE_COMMAND,
-    hit: WelcomeHit::AddWorkspace,
-}];
+pub const ACTIONS: &[Action] = &[
+    Action {
+        face: ADD_WORKSPACE,
+        command: ADD_WORKSPACE_COMMAND,
+        hit: WelcomeHit::AddWorkspace,
+    },
+    Action {
+        face: AI_SESSION,
+        command: AI_SESSION_COMMAND,
+        hit: WelcomeHit::AiSession,
+    },
+];
 
 /// What a click on the welcome screen reaches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,6 +65,8 @@ pub enum WelcomeHit {
     Recent(usize),
     /// The Add workspace button.
     AddWorkspace,
+    /// The AI button: the AI picker (AC-9).
+    AiSession,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
