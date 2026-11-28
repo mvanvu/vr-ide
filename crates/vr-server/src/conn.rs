@@ -1785,7 +1785,7 @@ mod tests {
     /// count as client silence: the client can only answer once it has the reply.
     #[test]
     fn conn_slow_frame_handling_is_not_client_silence() {
-        let silence = Duration::from_millis(300);
+        let silence = Duration::from_millis(500);
         let out = Out::new(Caps::default(), None);
         let log = Log::default();
         let mut conn = Conn {
@@ -1825,9 +1825,13 @@ mod tests {
         tx.send(Input::Msg(ClientMsg::Ping(1))).expect("ping");
         thread::sleep(2 * silence);
         drop(held);
-        // The client answers well inside one window after the reply, then hangs up.
-        thread::sleep(silence / 3);
-        let _ = tx.send(Input::Msg(ClientMsg::Ping(2)));
+        // Hang up as soon as Pong(1) is queued: the fresh window is far from over, so only a
+        // loop that already counted the slow frame as silence drops for `Silence`.
+        let t = Instant::now();
+        while out.lock().inter.len() < 2 {
+            assert!(t.elapsed() < WAIT, "no Pong(1)");
+            thread::sleep(Duration::from_millis(5));
+        }
         let _ = tx.send(Input::Eof);
         assert_eq!(
             done.recv_timeout(WAIT).expect("loop ended"),
