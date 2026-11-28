@@ -659,9 +659,10 @@ pub(crate) fn in_accounts(app: &App, dir: &Path) -> bool {
     dir.starts_with(accounts)
 }
 
-/// The one way path completion reads a folder: an empty listing for the accounts folder.
+/// The one way path completion reads a folder: an empty listing for the accounts folder, and
+/// for every folder in a remote window (its paths name server folders, AC-R17).
 fn read_listing(app: &App, base: &Path) -> DirListing {
-    if in_accounts(app, base) {
+    if app.is_remote() || in_accounts(app, base) {
         return DirListing {
             base: base.to_path_buf(),
             entries: Vec::new(),
@@ -857,6 +858,11 @@ pub fn enter(app: &mut App) {
     match submit(&text, &rows(app, &text), selected) {
         Submit::Run(c, arg) => {
             palette::close(app);
+            // The command guard (SEC-R8, AC-R19): the notice replaces the window.
+            if !app.place_allows(crate::place_table::slash(c.name, &arg)) {
+                app.dirty = true;
+                return;
+            }
             app.ssh.picked = picked.clone().filter(|_| c.arg == ArgKind::Ssh);
             let ran = (c.run)(app, &arg);
             app.ssh.picked = None;
