@@ -1,10 +1,11 @@
 ---
 source: crates/vr-ide/src/terminal_tests.rs
+assertion_line: 1415
 expression: t.backend()
 ---
 " /home/user/DEV/shop                                                            "
 "  vr-ide v0.1.0                                                                 "
-"                                                                                "
+"  Thứ tư 01/01/2025  ÂL 2/12/2024                                               "
 "   + AI session   ctrl+f12                                                      "
 "  CPU                                                                        —  "
 "  RAM ░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░ —    —  "

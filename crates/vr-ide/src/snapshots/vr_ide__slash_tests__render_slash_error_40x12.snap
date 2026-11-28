@@ -1,10 +1,11 @@
 ---
 source: crates/vr-ide/src/slash_tests.rs
+assertion_line: 1064
 expression: t.backend()
 ---
 " /home/user/DEV/shop                    "
 " v┌ Command Palette ─────────────────┐  "
-"  │> /theme pink                     │  "
+" T│> /theme pink                     │  "
 "  │ /theme: pink is not one of       │  "
 " C│ synthwave, dracula, dark, light  │— "
 " R│ /theme synthwave|dr…  Switch th… │— "
