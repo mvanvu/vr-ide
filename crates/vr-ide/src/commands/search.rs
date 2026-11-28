@@ -827,6 +827,12 @@ fn selection_seed(app: &App) -> Option<String> {
 /// Shows the project scope of the find box (`find::open_project`) and gives it the keys. A
 /// selection in the editor becomes the query, typed so that it searches literally.
 pub(crate) fn show(app: &mut App, replace: bool) {
+    // A remote window replaces in no files yet (SEC-R8): the row is refused with its notice, and
+    // never left on from before.
+    let replace = replace && app.place_allows(crate::place_table::REPLACE_FILES);
+    if app.is_remote() {
+        app.search.replace_mode = false;
+    }
     // A running replace is shown as it is: its fields stay what it was confirmed with.
     if replacing(app) {
         app.search.visible = true;

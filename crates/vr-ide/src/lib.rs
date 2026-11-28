@@ -16,8 +16,11 @@ pub mod folder_picker;
 pub mod frontend;
 pub mod git;
 pub mod monitor;
+pub mod place;
+pub mod place_table;
 mod recent_files;
 pub mod recovery;
+pub mod remote;
 pub mod session;
 pub mod ssh;
 pub mod syntax;
@@ -67,6 +70,8 @@ mod language_snapshot_tests;
 mod mode_tests;
 #[cfg(test)]
 mod nested_add_tests;
+#[cfg(test)]
+mod place_tests;
 #[cfg(test)]
 mod search_tests;
 #[cfg(test)]

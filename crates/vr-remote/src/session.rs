@@ -44,8 +44,11 @@ pub const STREAM_QUEUE_MAX: usize = 4 * 1024 * 1024;
 pub const SESSION_QUEUE_MAX: usize = 32 * 1024 * 1024;
 /// How long `Shutdown` may wait: the helper grants its processes about 8 s before it answers.
 pub const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(10);
-/// Data frames waiting for the writer; a sender blocks above it.
+/// Data frames waiting for the writer; a sender blocks above it, up to its deadline.
 const BULK_QUEUE_MAX: usize = 1024 * 1024;
+/// How long the reader may go on after a write failed before the link is declared lost, so an
+/// answer the helper sent before it closed still reaches its stream.
+const WRITE_FAIL_GRACE: Duration = Duration::from_secs(1);
 const READ_CHUNK: usize = 16 * 1024;
 
 /// `Hello.client` of this build.
@@ -62,6 +65,9 @@ pub struct SessionOptions {
     pub ping_every: Duration,
     /// No frame for this long → `Stalled` and the transport is killed.
     pub stall_after: Duration,
+    /// How long a data send may wait for room in the send queue when its stream has no
+    /// deadline of its own (SEC-R29).
+    pub send_timeout: Duration,
 }
 
 impl SessionOptions {
@@ -72,6 +78,7 @@ impl SessionOptions {
             start_timeout: Duration::from_secs(15),
             ping_every: Duration::from_secs(5),
             stall_after: Duration::from_secs(15),
+            send_timeout: Duration::from_secs(30),
         }
     }
 }
@@ -223,6 +230,9 @@ struct Slot {
     tx: Sender<Delivery>,
     queued: Arc<AtomicUsize>,
     overflowed: Arc<AtomicBool>,
+    /// Set when the stream's answer was queued, so a state watcher can tell an answer that
+    /// arrived before a drop from one that never came.
+    answered: Arc<AtomicBool>,
     rule: DataRule,
     data_seen: u64,
     credit: u64,
@@ -244,17 +254,25 @@ struct State {
 
 struct OutQ {
     control: VecDeque<Vec<u8>>,
-    bulk: VecDeque<Vec<u8>>,
+    /// Data and `End` frames with their stream id.
+    bulk: VecDeque<(u32, Vec<u8>)>,
     bulk_bytes: usize,
     closed: bool,
 }
 
 /// Frames waiting for the writer thread. Control frames (requests, cancel, credit, ping) never
 /// block their sender and go first; data and `End` keep their order behind them and block the
-/// sender while more than [`BULK_QUEUE_MAX`] is queued.
+/// sender while more than [`BULK_QUEUE_MAX`] is queued, never past the sender's deadline.
 struct Outbox {
     q: Mutex<OutQ>,
     cv: Condvar,
+}
+
+enum Push {
+    Queued,
+    Closed,
+    /// No room before the deadline; nothing was queued.
+    TimedOut,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -272,18 +290,43 @@ impl Outbox {
         true
     }
 
-    fn push_bulk(&self, b: Vec<u8>) -> bool {
+    /// Queues stream `id`'s frame, waiting for room until `deadline` (a helper that stops
+    /// reading must not hang the sender, SEC-R29).
+    fn push_bulk(&self, id: u32, b: Vec<u8>, deadline: Instant) -> Push {
         let mut q = lock(&self.q);
         while !q.closed && q.bulk_bytes >= BULK_QUEUE_MAX {
-            q = self.cv.wait(q).unwrap_or_else(|p| p.into_inner());
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Push::TimedOut;
+            }
+            q = self
+                .cv
+                .wait_timeout(q, left)
+                .unwrap_or_else(|p| p.into_inner())
+                .0;
         }
         if q.closed {
-            return false;
+            return Push::Closed;
         }
         q.bulk_bytes += b.len();
-        q.bulk.push_back(b);
+        q.bulk.push_back((id, b));
         self.cv.notify_all();
-        true
+        Push::Queued
+    }
+
+    /// Drops stream `id`'s frames still queued; its stream was cancelled, so the helper would
+    /// drop them anyway, and they would only hold back other streams' data. `cancel` is queued
+    /// in the same step, so no frame of `id` can reach the wire after it.
+    fn purge(&self, id: u32, cancel: Option<Vec<u8>>) {
+        let mut q = lock(&self.q);
+        q.bulk.retain(|(s, _)| *s != id);
+        q.bulk_bytes = q.bulk.iter().map(|(_, b)| b.len()).sum();
+        if let Some(b) = cancel
+            && !q.closed
+        {
+            q.control.push_back(b);
+        }
+        self.cv.notify_all();
     }
 
     /// Next frame to write; `None` once closed.
@@ -296,7 +339,7 @@ impl Outbox {
             if let Some(b) = q.control.pop_front() {
                 return Some(b);
             }
-            if let Some(b) = q.bulk.pop_front() {
+            if let Some((_, b)) = q.bulk.pop_front() {
                 q.bulk_bytes -= b.len();
                 self.cv.notify_all();
                 return Some(b);
@@ -317,12 +360,15 @@ impl Outbox {
 
 struct Shared {
     st: Mutex<State>,
+    /// Signalled when the session leaves `Connected`.
+    ended: Condvar,
     out: Outbox,
     killer: Killer,
     queued_total: AtomicUsize,
     epoch: Instant,
     last_rx_ms: AtomicU64,
     stop_heartbeat: Mutex<Option<Sender<()>>>,
+    send_timeout: Duration,
 }
 
 impl Shared {
@@ -352,6 +398,7 @@ impl Shared {
                 return;
             }
             st.state = s.clone();
+            self.ended.notify_all();
             (st.watchers.clone(), std::mem::take(&mut st.slots))
         };
         match &s {
@@ -370,6 +417,15 @@ impl Shared {
         for w in watchers {
             w(&s);
         }
+    }
+
+    /// Waits at most `d` for the session to leave `Connected`.
+    fn wait_end(&self, d: Duration) {
+        let st = lock(&self.st);
+        let _ = self
+            .ended
+            .wait_timeout_while(st, d, |s| s.state == SessionState::Connected)
+            .unwrap_or_else(|p| p.into_inner());
     }
 
     fn send_control(&self, m: &ClientMsg) -> Result<(), RemoteError> {
@@ -391,6 +447,25 @@ impl Shared {
             tracing::debug!(stream = id, "cancel");
             let _ = self.send_control(&ClientMsg::Cancel { stream: id });
         }
+    }
+
+    /// Cancels stream `id` and drops its queued frames in one outbox step (a send that missed its
+    /// deadline): the writer never sends a frame of `id` after the Cancel.
+    fn cancel_and_purge(&self, id: u32) {
+        let mut st = lock(&self.st);
+        let mut cancel = None;
+        if let Some(slot) = st.slots.get_mut(&id)
+            && !slot.cancelled
+        {
+            slot.cancelled = true;
+            tracing::debug!(stream = id, "cancel");
+            let mut b = Vec::new();
+            let msg = ClientMsg::Cancel { stream: id };
+            if msg.encode(&mut b).is_ok() {
+                cancel = Some(b);
+            }
+        }
+        self.out.purge(id, cancel);
     }
 
     fn ping(&self) {
@@ -463,6 +538,9 @@ impl Shared {
                     Err(RpcError::Cancelled) => Delivery::Fail(RemoteError::Cancelled),
                     Err(e) => Delivery::Fail(RemoteError::Rpc(e)),
                 };
+                if matches!(d, Delivery::Item(Item::Done(..), _)) {
+                    slot.answered.store(true, Ordering::Release);
+                }
                 let _ = slot.tx.send(d);
                 Ok(())
             }
@@ -601,6 +679,7 @@ impl Session {
                 last_ping: 0,
                 last_pong: 0,
             }),
+            ended: Condvar::new(),
             out: Outbox {
                 q: Mutex::new(OutQ {
                     control: VecDeque::new(),
@@ -615,6 +694,7 @@ impl Session {
             epoch: Instant::now(),
             last_rx_ms: AtomicU64::new(0),
             stop_heartbeat: Mutex::new(None),
+            send_timeout: opts.send_timeout,
         });
         let session = Session {
             sh: sh.clone(),
@@ -770,6 +850,7 @@ impl Session {
         let (tx, rx) = mpsc::channel();
         let queued = Arc::new(AtomicUsize::new(0));
         let overflowed = Arc::new(AtomicBool::new(false));
+        let answered = Arc::new(AtomicBool::new(false));
         st.slots.insert(
             id,
             Slot {
@@ -777,6 +858,7 @@ impl Session {
                 tx,
                 queued: queued.clone(),
                 overflowed: overflowed.clone(),
+                answered: answered.clone(),
                 rule,
                 data_seen: 0,
                 credit: u64::from(INITIAL_PTY_CREDIT),
@@ -797,6 +879,7 @@ impl Session {
             rx,
             queued,
             overflowed,
+            answered,
             session: self.clone(),
             deadline: None,
             done: false,
@@ -847,6 +930,7 @@ pub struct Stream {
     rx: Receiver<Delivery>,
     queued: Arc<AtomicUsize>,
     overflowed: Arc<AtomicBool>,
+    answered: Arc<AtomicBool>,
     session: Session,
     deadline: Option<Instant>,
     done: bool,
@@ -963,23 +1047,35 @@ impl Stream {
         if !ok {
             return Err(RemoteError::Invalid(vr_proto::ProtoError::Encode));
         }
-        if !self.session.sh.connected() {
+        let st = lock(&self.session.sh.st);
+        // A cancelled stream (its deadline passed, or the caller cancelled it) takes no more data.
+        if st.state != SessionState::Connected
+            || st.slots.get(&self.id).is_some_and(|s| s.cancelled)
+        {
             return Err(RemoteError::Disconnected);
         }
         Ok(())
     }
 
-    /// Sends bytes on a `Write` or PTY stream, split into frames of at most 64 KiB. Blocks
-    /// while the writer is behind.
-    pub fn send_data(&self, bytes: &[u8]) -> Result<(), RemoteError> {
-        self.check_send(false)?;
-        push_data(&self.session.sh, self.id, bytes)
+    /// Until when a send may wait for room: the stream's deadline, else the session's
+    /// `send_timeout` from now.
+    fn send_deadline(&self) -> Instant {
+        self.deadline
+            .unwrap_or_else(|| Instant::now() + self.session.sh.send_timeout)
     }
 
-    /// Ends this client's data on the stream.
+    /// Sends bytes on a `Write` or PTY stream, split into frames of at most 64 KiB. Blocks
+    /// while the writer is behind, up to the send deadline; past it the stream is cancelled and
+    /// this returns `Timeout`.
+    pub fn send_data(&self, bytes: &[u8]) -> Result<(), RemoteError> {
+        self.check_send(false)?;
+        push_data(&self.session.sh, self.id, bytes, self.send_deadline())
+    }
+
+    /// Ends this client's data on the stream; waits like [`Stream::send_data`].
     pub fn send_end(&self) -> Result<(), RemoteError> {
         self.check_send(false)?;
-        push_end(&self.session.sh, self.id)
+        push_end(&self.session.sh, self.id, self.send_deadline())
     }
 
     /// A handle that sends this `Write` or PTY stream's data from another thread while this one
@@ -1015,6 +1111,12 @@ impl Stream {
         self.session.sh.cancel_stream(self.id);
     }
 
+    /// True once this stream's answer was queued; set under the session lock before a drop
+    /// can be announced, so a state watcher sees an answer that arrived before the drop.
+    pub fn answered(&self) -> Arc<AtomicBool> {
+        self.answered.clone()
+    }
+
     /// A handle that cancels this stream from another thread, also while this one waits in
     /// [`Stream::recv`] (a search's cancel flag, a git shutdown).
     pub fn canceller(&self) -> Canceller {
@@ -1041,7 +1143,22 @@ impl Canceller {
     }
 }
 
-fn push_data(sh: &Shared, id: u32, bytes: &[u8]) -> Result<(), RemoteError> {
+/// Queues one bulk frame of stream `id`. When there is no room before `deadline` the stream is
+/// cancelled, its queued frames are dropped and the send fails with `Timeout`; the session and
+/// its other streams go on.
+fn push_frame(sh: &Shared, id: u32, b: Vec<u8>, deadline: Instant) -> Result<(), RemoteError> {
+    match sh.out.push_bulk(id, b, deadline) {
+        Push::Queued => Ok(()),
+        Push::Closed => Err(RemoteError::Disconnected),
+        Push::TimedOut => {
+            tracing::debug!(stream = id, "send deadline passed");
+            sh.cancel_and_purge(id);
+            Err(RemoteError::Timeout)
+        }
+    }
+}
+
+fn push_data(sh: &Shared, id: u32, bytes: &[u8], deadline: Instant) -> Result<(), RemoteError> {
     for chunk in bytes.chunks(MAX_DATA) {
         let mut b = Vec::new();
         ClientMsg::Data {
@@ -1050,23 +1167,17 @@ fn push_data(sh: &Shared, id: u32, bytes: &[u8]) -> Result<(), RemoteError> {
         }
         .encode(&mut b)
         .map_err(RemoteError::Invalid)?;
-        if !sh.out.push_bulk(b) {
-            return Err(RemoteError::Disconnected);
-        }
+        push_frame(sh, id, b, deadline)?;
     }
     Ok(())
 }
 
-fn push_end(sh: &Shared, id: u32) -> Result<(), RemoteError> {
+fn push_end(sh: &Shared, id: u32, deadline: Instant) -> Result<(), RemoteError> {
     let mut b = Vec::new();
     ClientMsg::End { stream: id }
         .encode(&mut b)
         .map_err(RemoteError::Invalid)?;
-    if sh.out.push_bulk(b) {
-        Ok(())
-    } else {
-        Err(RemoteError::Disconnected)
-    }
+    push_frame(sh, id, b, deadline)
 }
 
 /// Sends one stream's data from any thread (see [`Stream::sender`]). Holds no session alive.
@@ -1079,6 +1190,9 @@ pub struct StreamSender {
 }
 
 impl StreamSender {
+    // Best effort: the state can change between this check and the push, so a Data frame may
+    // still be queued after the answer. That is safe: the helper drops late frames of a closed
+    // or cancelled stream.
     fn live(&self) -> Result<Arc<Shared>, RemoteError> {
         let sh = self.sh.upgrade().ok_or(RemoteError::Disconnected)?;
         let open = {
@@ -1093,14 +1207,18 @@ impl StreamSender {
         }
     }
 
-    /// [`Stream::send_data`] from another thread.
+    /// [`Stream::send_data`] from another thread; waits at most the session's `send_timeout`.
     pub fn send_data(&self, bytes: &[u8]) -> Result<(), RemoteError> {
-        push_data(&*self.live()?, self.id, bytes)
+        let sh = self.live()?;
+        let deadline = Instant::now() + sh.send_timeout;
+        push_data(&sh, self.id, bytes, deadline)
     }
 
-    /// [`Stream::send_end`] from another thread.
+    /// [`Stream::send_end`] from another thread; waits at most the session's `send_timeout`.
     pub fn send_end(&self) -> Result<(), RemoteError> {
-        push_end(&*self.live()?, self.id)
+        let sh = self.live()?;
+        let deadline = Instant::now() + sh.send_timeout;
+        push_end(&sh, self.id, deadline)
     }
 }
 
@@ -1123,6 +1241,12 @@ fn writer_main(sh: &Arc<Shared>, mut w: Box<dyn Write + Send>) {
     while let Some(b) = sh.out.pop() {
         if let Err(e) = w.write_all(&b).and_then(|()| w.flush()) {
             tracing::debug!(kind = ?e.kind(), "remote write failed");
+            // The helper may have answered and then closed both ways (an exit). Nothing more is
+            // sent, but the reader first hands out what already arrived; it ends the session
+            // itself at end of stream, and a helper that keeps the link open silently is
+            // declared lost after a bounded grace.
+            sh.out.close();
+            sh.wait_end(WRITE_FAIL_GRACE);
             sh.end(SessionState::Dropped);
             return;
         }

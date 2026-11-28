@@ -414,13 +414,29 @@ mod pty {
         let link = h.join().unwrap().unwrap();
         assert_eq!(link.control.pid(), Some(42));
         drop(link);
-        assert_eq!(f.recv(), Some(ClientMsg::Cancel { stream: pty }));
+        // The input pump may push its End on either side of the Cancel (best effort, dropped by
+        // the helper): at most one End in total, and the Cancel must arrive.
+        let end = ClientMsg::End { stream: pty };
+        let cancel = ClientMsg::Cancel { stream: pty };
+        let mut ends = 0;
+        let mut first = f.recv();
+        if first == Some(end.clone()) {
+            ends += 1;
+            first = f.recv();
+        }
+        assert_eq!(first, Some(cancel));
 
         // A relative folder is refused before anything is sent.
         let mut r = req(Program::Shell);
         r.dir = Some(PathBuf::from("rel/dir"));
         assert!(matches!(remote.spawn_pty(r), Err(RemoteError::Invalid(_))));
-        assert_eq!(f.recv_within(Duration::from_millis(300)), None);
+        let late = f.recv_within(Duration::from_millis(300));
+        if late == Some(end) {
+            ends += 1;
+        } else {
+            assert!(late.is_none(), "{late:?}");
+        }
+        assert!(ends <= 1, "{ends} End frames");
     }
 
     #[test]
@@ -605,6 +621,65 @@ mod pty {
         let mut out = Out::new(link.output);
         assert!(out.until_eof(T));
         assert!(out.seen.len() < INITIAL_PTY_CREDIT as usize);
+    }
+
+    #[test]
+    fn an_exit_that_arrived_before_the_drop_is_reported_as_the_exit() {
+        let (remote, mut f) = connect();
+        let h = spawn_async(&remote, req(Program::Shell));
+        let (pty, _) = f.start_pty(5);
+        let link = h.join().unwrap().unwrap();
+        // Nobody reads the pipe, so the output pump holds the answer unread.
+        let chunk = 64 * 1024;
+        for _ in 0..(INITIAL_PTY_CREDIT as usize / chunk) {
+            f.send(ServerMsg::Data {
+                stream: pty,
+                data: vec![b'x'; chunk],
+            });
+        }
+        f.res(
+            pty,
+            Ok(Response::PtyExit {
+                code: Some(0),
+                signal: None,
+            }),
+        );
+        // Only the server's sending side closes, as after a normal exit: closing the receiving side
+        // too would make the client's next credit write fail and end the session before its
+        // reader reached the answer, which is a lost link, not an exit that came first.
+        let _ = f.w.shutdown(std::net::Shutdown::Write);
+        let mut out = Out::new(link.output);
+        assert!(out.until_eof(T));
+        assert_eq!(link.control.wait(T), Some(TermStatus::Exited(0)));
+        drop(f);
+    }
+
+    #[test]
+    fn an_exit_then_a_full_close_while_credits_are_in_flight_is_reported_as_the_exit() {
+        let (remote, mut f) = connect();
+        let h = spawn_async(&remote, req(Program::Shell));
+        let (pty, _) = f.start_pty(5);
+        let link = h.join().unwrap().unwrap();
+        let chunk = 64 * 1024;
+        for _ in 0..(INITIAL_PTY_CREDIT as usize / chunk) {
+            f.send(ServerMsg::Data {
+                stream: pty,
+                data: vec![b'x'; chunk],
+            });
+        }
+        f.res(
+            pty,
+            Ok(Response::PtyExit {
+                code: Some(0),
+                signal: None,
+            }),
+        );
+        // Both halves close: the credits the client grants while the terminal reads its output
+        // fail to write. The exit was sent before the close, so it must still win (FR-6).
+        f.hang_up();
+        let mut out = Out::new(link.output);
+        assert!(out.until_eof(T));
+        assert_eq!(link.control.wait(T), Some(TermStatus::Exited(0)));
     }
 
     #[test]
