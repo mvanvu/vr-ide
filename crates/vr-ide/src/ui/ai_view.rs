@@ -171,11 +171,15 @@ pub fn render_menu(buf: &mut Buffer, app: &mut App, theme: &Theme) {
                     buf.set_string(ux, y, usage, style);
                 }
             }
-            ai::tab_menu::Row::Rename | ai::tab_menu::Row::Close => {
-                let word = if *row == ai::tab_menu::Row::Rename {
-                    ai::tab_menu::RENAME
-                } else {
-                    ai::tab_menu::CLOSE
+            ai::tab_menu::Row::RemoveAccount(name) => {
+                let x = text_x + mark_w;
+                buf.set_stringn(x, y, name, room(x), base);
+            }
+            ai::tab_menu::Row::Remove | ai::tab_menu::Row::Rename | ai::tab_menu::Row::Close => {
+                let word = match row {
+                    ai::tab_menu::Row::Remove => ai::tab_menu::REMOVE,
+                    ai::tab_menu::Row::Rename => ai::tab_menu::RENAME,
+                    _ => ai::tab_menu::CLOSE,
                 };
                 let x = text_x + mark_w;
                 buf.set_stringn(x, y, word, room(x), base);
@@ -781,7 +785,7 @@ fn render_picker(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) {
             )
         });
     let mut keys: Vec<(&str, &str)> = if pk.adding.is_some() {
-        vec![("enter", "create + start"), ("esc", "cancel")]
+        vec![("enter", "create + sign in"), ("esc", "cancel")]
     } else if accounts {
         vec![("enter", "start"), ("del", "remove"), ("esc", esc)]
     } else {

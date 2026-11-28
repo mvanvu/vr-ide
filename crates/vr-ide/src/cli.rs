@@ -142,23 +142,8 @@ pub fn ai_codex_notify(args: &[OsString]) -> Option<(PathBuf, OsString)> {
     }
 }
 
-/// The login window process (SEC-34): `vr-ide --login-window <tool> <account> <url>`, started
-/// by the launcher below, never by claude itself.
-pub const LOGIN_WINDOW_FLAG: &str = "--login-window";
-
-/// Tool, account and URL, only for exactly the four arguments `--login-window <tool> <account>
-/// <url>` with a tool that has a login window and `default` or a valid account name.
-pub fn login_window(args: &[OsString]) -> Option<(String, String, String)> {
-    use crate::ai::login;
-    let [flag, tool, account, url] = args else {
-        return None;
-    };
-    let (tool, account, url) = (tool.to_str()?, account.to_str()?, url.to_str()?);
-    let valid = flag == LOGIN_WINDOW_FLAG && login::tool_ok(tool) && login::account_ok(account);
-    valid.then(|| (tool.to_string(), account.to_string(), url.to_string()))
-}
-
-/// A call through an account's launcher (D63): what claude's `$BROWSER <url>` becomes.
+/// A call through a launcher left by an earlier version (D63; see `ai::login`): what such a
+/// claude's `$BROWSER <url>` becomes.
 #[derive(Debug, PartialEq, Eq)]
 pub struct LoginLauncher {
     /// The state folder the launcher lies in.
@@ -561,42 +546,6 @@ mod tests {
         }
         // Never the statusLine helper's form either.
         assert_eq!(ai_statusline(&[os("--ai-codex-notify"), os("/r")]), None);
-    }
-
-    /// SEC-34: the window process is exactly `--login-window <tool> <account> <url>`.
-    #[test]
-    fn login_window_flag_form() {
-        let url = "https://claude.ai/oauth/authorize?x=1";
-        let call = |words: &[&str]| login_window(&words.iter().map(|w| os(w)).collect::<Vec<_>>());
-        assert_eq!(
-            call(&["--login-window", "claude", "work", url]),
-            Some(("claude".into(), "work".into(), url.into()))
-        );
-        assert_eq!(
-            call(&["--login-window", "claude", "default", url]).map(|c| c.1),
-            Some("default".into())
-        );
-        for words in [
-            &[][..],
-            &["--login-window"],
-            &["--login-window", "claude", "work"],
-            &["--login-window", "claude", "work", url, "x"],
-            &["claude", "--login-window", "work", url],
-            &["--login-window", "claude", "../x", url],
-            &["--login-window", "claude", "", url],
-            &["--login-window", "claude", "a b", url],
-            &["--login-window", "claude", "Work", url],
-            &["--login-window", "codex", "work", url],
-            &["--login-window", "../claude", "work", url],
-            &["--ai-statusline", "claude", "work", url],
-        ] {
-            assert_eq!(call(words), None, "{words:?}");
-        }
-        // The other helpers never take its form, nor it theirs.
-        let args: Vec<_> = ["--login-window", "claude", "work", url].map(os).into();
-        assert_eq!(ai_statusline(&args), None);
-        assert_eq!(ai_codex_notify(&args), None);
-        assert_eq!(call(&["--ai-codex-notify", "/r", "{}"]), None);
     }
 
     /// D63: claude runs `$BROWSER <url>` as one program, so the launcher is known by its name

@@ -38,6 +38,24 @@ pub fn var_for(tool: &str) -> Option<&'static str> {
     }
 }
 
+/// How `tool` signs in to a new account (D64): the words its program runs with in the login
+/// terminal tab, and what the user does there. A fixed map like [`var_for`]: claude takes
+/// `/login` inside its own screen, codex has the `login` subcommand. claude's and codex's logins
+/// open the system browser, which signs in the provider account it is logged in to.
+pub fn login(tool: &str) -> Option<(&'static [&'static str], &'static str)> {
+    match tool {
+        "claude" => Some((
+            &[],
+            "type /login in its terminal tab (the browser signs in the account it is logged in to)",
+        )),
+        "codex" => Some((
+            &["login"],
+            "sign in in its terminal tab (the browser signs in the account it is logged in to)",
+        )),
+        _ => None,
+    }
+}
+
 /// Why a name is refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NameError {

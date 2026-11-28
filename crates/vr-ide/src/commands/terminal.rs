@@ -784,7 +784,7 @@ fn show(app: &mut App) {
     reveal(app);
 }
 
-fn reveal(app: &mut App) {
+pub(crate) fn reveal(app: &mut App) {
     if !app.terminal.visible {
         // While hidden, tabs were not snapshot after a wake (their Notify stays disarmed until
         // the next snapshot): take one of each so titles and exit markers are current, which

@@ -1815,43 +1815,100 @@ fn menu_switch_restarts_the_tab_on_the_chosen_account() {
         e.app.ai.sessions[a].auto_switch,
         "a chosen switch leaves auto-switch alone"
     );
-    // Back to the default account the same way.
+    // Back to work the same way.
     e.settle(a, "ACCT:personal");
-    menu_choose(&mut e, a, None);
-    let text = e.switched(a, None);
+    menu_choose(&mut e, a, Some("work"));
+    let text = e.switched(a, Some("work"));
     assert!(text.contains(&format!("--base|--resume|{ID}|")), "{text}");
-    assert_eq!(e.app.ai.label(a), "claude");
+    assert_eq!(e.app.ai.label(a), "claude@work");
     assert!(accounts::hold_exclusive(&e.state, "personal").is_ok());
 }
 
-/// D14: a busy agent (it printed within the last second) is asked about first; Cancel keeps
-/// it running on its account, Switch moves it.
+/// D65 (A1): a busy agent (it printed within the last second) is switched at once, like an idle
+/// one: no question, the run ends and the same conversation goes on on the chosen account.
 #[test]
-fn menu_switch_asks_while_the_agent_is_busy() {
-    let mut e = setup(&["work"]);
-    let a = e.open(None, Some(ID));
+fn menu_switch_of_a_busy_agent_switches_at_once() {
+    let mut e = setup(&["work", "personal"]);
+    let a = e.open(Some("work"), Some(ID));
     say(&e.app, a, "hello");
     wait_for(&e.app, a, |s| s.contains("GOT:hello"));
     e.step(0);
-    menu_choose(&mut e, a, Some("work"));
-    let d = e.app.dialog.take().expect("a busy agent asks");
-    let shown = format!("{:?}", d.widget);
-    assert!(shown.contains("Switch account?"), "{shown}");
-    assert!(shown.contains("claude@work"), "{shown}");
-    crate::commands::dialog::answer(&mut e.app, d, crate::ui::dialog::Outcome::Chosen(1));
-    e.step(6000);
-    assert_eq!(e.account(a), None);
-    assert!(e.app.ai.sessions[a].running());
-    assert_eq!(e.log(), ["start default", "got default hello"]);
-
-    say(&e.app, a, "again");
-    wait_for(&e.app, a, |s| s.contains("GOT:again"));
-    e.step(0);
-    menu_choose(&mut e, a, Some("work"));
-    let d = e.app.dialog.take().expect("busy again: asks");
-    crate::commands::dialog::answer(&mut e.app, d, crate::ui::dialog::Outcome::Chosen(0));
-    let text = e.switched(a, Some("work"));
+    assert!(
+        !e.app.ai.sessions[a].limit_watch.quiet(e.t),
+        "the agent counts as busy"
+    );
+    menu_choose(&mut e, a, Some("personal"));
+    assert!(e.app.dialog.is_none(), "no question");
+    let text = e.switched(a, Some("personal"));
     assert!(text.contains(&format!("--base|--resume|{ID}|")), "{text}");
+    assert!(text.contains("ACCT:personal"), "{text}");
+    assert_eq!(e.app.ai.label(a), "claude@personal");
+}
+
+/// D65 (A1): without a conversation id the tab cannot take its conversation along: the chosen
+/// account starts a new one (never `--continue`, which would pick the folder's latest
+/// conversation of any tab and account) and one notice says the old one stays where it was.
+#[test]
+fn menu_switch_without_an_id_starts_new_on_the_chosen_account() {
+    let mut e = setup(&["work", "personal"]);
+    let a = e.open(Some("work"), None);
+    e.settle(a, "ACCT:work");
+    menu_choose(&mut e, a, Some("personal"));
+    let text = e.switched(a, Some("personal"));
+    let argv = text.lines().find(|l| l.starts_with("ARGV:")).unwrap_or("");
+    assert!(!argv.contains("--continue"), "{text}");
+    assert!(!argv.contains("--resume"), "{text}");
+    assert!(
+        e.notices().contains(
+            &"claude@personal: new conversation; the old one stays on claude@work".to_string()
+        ),
+        "{:?}",
+        e.notices()
+    );
+    assert_eq!(e.app.ai.sessions[a].mode, StartMode::New);
+
+    // An unshared history cannot be resumed elsewhere either: a new conversation, not a refusal.
+    e.app.ai.sessions[a].usage = Some(usage::Usage {
+        session_id: Some(ID.to_string()),
+        ..Default::default()
+    });
+    e.app.ai.sessions[a].shared = false;
+    e.settle(a, "ACCT:personal");
+    menu_choose(&mut e, a, Some("work"));
+    let text = e.switched(a, Some("work"));
+    let argv = text.lines().rev().find(|l| l.starts_with("ARGV:")).unwrap_or("");
+    assert!(!argv.contains("--resume"), "{text}");
+    assert!(
+        e.notices().contains(
+            &"claude@work: new conversation; the old one stays on claude@personal".to_string()
+        ),
+        "{:?}",
+        e.notices()
+    );
+}
+
+/// D63 (A1): the tab menu lists the tool's named accounts only (no `default`), so a tab can
+/// never be moved onto the tool's own config by the menu.
+#[test]
+fn menu_lists_named_accounts_only() {
+    use crate::ai::tab_menu::Row;
+    let mut e = setup(&["work", "personal"]);
+    let a = e.open(Some("work"), Some(ID));
+    crate::ai::tab_menu::open(&mut e.app, a, (0, 0));
+    let names: Vec<Option<String>> = e
+        .app
+        .ai
+        .menu
+        .as_ref()
+        .unwrap()
+        .rows
+        .iter()
+        .filter_map(|r| match r {
+            Row::Account { name, .. } => Some(name.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(names, [Some("personal".into()), Some("work".into())]);
 }
 
 /// An exited tab starts on the chosen account at once; a target that cannot be held is refused
@@ -1904,45 +1961,6 @@ fn rerun(e: &mut Env, i: usize) {
     e.app.handle_key_at(enter, e.t);
     assert!(e.app.ai.sessions[i].running(), "started again");
     assert_ne!(e.app.ai.sessions[i].tab.pid(), old, "a new run");
-}
-
-/// Asks "Switch account?" for the busy session `i` and returns the dialog unanswered.
-fn ask_busy_switch(e: &mut Env, i: usize, to: Option<&str>, line: &str) -> crate::app::Dialog {
-    say(&e.app, i, line);
-    wait_for(&e.app, i, |s| s.contains(&format!("GOT:{line}")));
-    e.step(0);
-    menu_choose(e, i, to);
-    e.app.dialog.take().expect("a busy agent asks")
-}
-
-/// Switch answered after the asked-about run changed: a run that was replaced is left alone
-/// with a notice; a run that simply ended moves (an exited tab needs no asking).
-#[test]
-fn menu_switch_answered_after_the_run_changed() {
-    let mut e = setup(&["work"]);
-    let a = e.open(None, Some(ID));
-    let d = ask_busy_switch(&mut e, a, Some("work"), "hello");
-    rerun(&mut e, a);
-    let pid = e.app.ai.sessions[a].tab.pid();
-    crate::commands::dialog::answer(&mut e.app, d, crate::ui::dialog::Outcome::Chosen(0));
-    assert!(
-        e.notices()
-            .contains(&"claude: its run changed; not switched".to_string()),
-        "{:?}",
-        e.notices()
-    );
-    e.step(6000);
-    assert_eq!(e.account(a), None);
-    assert_eq!(e.app.ai.sessions[a].tab.pid(), pid, "the new run is kept");
-
-    wait_for(&e.app, a, |s| s.matches("ACCT:default").count() >= 1);
-    let d = ask_busy_switch(&mut e, a, Some("work"), "again");
-    e.app.ai.sessions[a].tab.hang_up();
-    wait_exit(&e.app, a);
-    e.step(0);
-    crate::commands::dialog::answer(&mut e.app, d, crate::ui::dialog::Outcome::Chosen(0));
-    let text = e.switched(a, Some("work"));
-    assert!(text.contains(&format!("--base|--resume|{ID}|")), "{text}");
 }
 
 /// Close answered after the asked-about run changed: a replaced run stays with a notice; a run

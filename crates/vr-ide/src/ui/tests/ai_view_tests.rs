@@ -206,7 +206,12 @@ fn ai_picker() {
     let state = tempfile::tempdir().unwrap();
     crate::ai::accounts::create(state.path(), "claude", "work").unwrap();
     app.ai.state_dir = Some(state.path().to_path_buf());
-    let picker = Picker::build(&app, PathBuf::from(ROOT), Some(("claude", None)), Some(0));
+    let picker = Picker::build(
+        &app,
+        PathBuf::from(ROOT),
+        Some(("claude", Some("work"))),
+        Some(0),
+    );
     app.ai.picker = Some(picker);
     app.ai.active = 3;
     snap("ai_picker", &mut app, &[(120, 40)]);
@@ -214,7 +219,6 @@ fn ai_picker() {
     let text = format!("{:?}", t.backend());
     for want in [
         "New session in /home/user/DEV/vr-ide",
-        "   default",
         "   work",
         "   + Add account…",
         "1 open",
@@ -226,6 +230,8 @@ fn ai_picker() {
     ] {
         assert!(text.contains(want), "{want}:\n{text}");
     }
+    // D63 (A1): no `default` row while claude has accounts.
+    assert!(!text.contains("default"), "{text}");
     // The second step (D14) for claude.
     app.handle_key(crossterm::event::KeyEvent::new(
         crossterm::event::KeyCode::Enter,
@@ -270,7 +276,7 @@ fn ai_account_screens() {
     for want in [
         "   name personal▌",
         "   a-z 0-9 - _, for claude",
-        "enter create + start  esc cancel",
+        "enter create + sign in  esc cancel",
         "new account · /home/user/DEV/vr-ide",
     ] {
         assert!(text.contains(want), "{want}:\n{text}");
@@ -849,17 +855,18 @@ fn ai_tab_menu_lists_usage_and_accounts() {
             "5-hour 63%",
             "weekly 41%",
             "● work 5h 63% · wk 41%",
-            "default 5h 20% · wk 5%",
             "personal limited",
+            "Remove account…",
             "Rename…",
             "Close",
         ] {
             assert!(rows.iter().any(|r| r == want), "{want}: {rows:?}");
         }
-        // Accounts in the picker's order: default first, then the named ones.
+        // The named accounts in the picker's order, never `default` (D63, A1).
         let at = |name: &str| rows.iter().position(|r| r.contains(name)).unwrap();
-        assert!(at("default") < at("personal") && at("personal") < at("work"));
-        assert!(at("weekly") < at("default"), "usage on top");
+        assert!(at("personal") < at("work") && at("work") < at("Remove account"));
+        assert!(at("weekly") < at("personal"), "usage on top");
+        assert!(!rows.iter().any(|r| r.contains("default")), "{rows:?}");
         assert_eq!(app.ai.sessions.len(), 3);
     }
 }
@@ -906,7 +913,7 @@ fn ai_tab_menu_tools_without_usage_or_accounts() {
     let t = draw(&mut app, 120, 40);
     let rows = squeezed(&menu_rows(&app, &t));
     assert_eq!(rows[0], "codex does not report usage");
-    assert!(rows.iter().any(|r| r == "● default"), "{rows:?}");
+    assert!(!rows.iter().any(|r| r.contains("default")), "{rows:?}");
     assert!(rows.iter().any(|r| r == "team"), "{rows:?}");
     assert_eq!(rows.iter().filter(|r| r.contains('%')).count(), 0);
     assert!(
@@ -933,10 +940,8 @@ fn ai_tab_menu_tools_without_usage_or_accounts() {
     let t = draw(&mut app, 120, 40);
     let rows = squeezed(&menu_rows(&app, &t));
     assert_eq!(rows[0], "no usage reported yet");
-    assert!(
-        rows.iter().any(|r| r == "● default 5h 20% · wk 5%"),
-        "{rows:?}"
-    );
+    assert!(!rows.iter().any(|r| r.contains("default")), "{rows:?}");
+    assert!(rows.iter().any(|r| r == "personal limited"), "{rows:?}");
 }
 
 /// Keys inside the menu only: arrows skip the usage lines and the current account, Enter on
@@ -957,15 +962,11 @@ fn ai_tab_menu_keys_and_mouse() {
         let m = app.ai.menu.as_ref().unwrap();
         format!("{:?}", m.rows[m.selected])
     };
-    assert!(
-        selected(&app).contains("None"),
-        "default: {}",
-        selected(&app)
-    );
-    press(&mut app, KeyCode::Down);
     assert!(selected(&app).contains("personal"), "{}", selected(&app));
     press(&mut app, KeyCode::Down);
-    assert_eq!(selected(&app), "Rename", "the current account is skipped");
+    assert_eq!(selected(&app), "Remove", "the current account is skipped");
+    press(&mut app, KeyCode::Down);
+    assert_eq!(selected(&app), "Rename");
     press(&mut app, KeyCode::End);
     assert_eq!(selected(&app), "Close");
     press(&mut app, KeyCode::Down);
@@ -1043,6 +1044,7 @@ fn ai_tab_menu_scrolls_to_the_selected_row_on_a_short_screen() {
     right_click_tab(&mut app, 1);
     let shown = |r: &Row| match r {
         Row::Account { name, .. } => crate::ai::tab_menu::label(name).to_string(),
+        Row::Remove => crate::ai::tab_menu::REMOVE.to_string(),
         Row::Rename => crate::ai::tab_menu::RENAME.to_string(),
         Row::Close => crate::ai::tab_menu::CLOSE.to_string(),
         other => panic!("not selectable: {other:?}"),
@@ -1074,7 +1076,7 @@ fn ai_tab_menu_scrolls_to_the_selected_row_on_a_short_screen() {
         }
         app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
     }
-    for want in ["default", "alpha", "beta", "personal", "Rename…", "Close"] {
+    for want in ["alpha", "beta", "personal", "Remove account…", "Rename…", "Close"] {
         assert!(seen.iter().any(|s| s == want), "{want} reached: {seen:?}");
     }
 
@@ -1101,4 +1103,73 @@ fn ai_tab_menu_scrolls_to_the_selected_row_on_a_short_screen() {
             "hover on {text:?} chose {row:?}"
         );
     }
+}
+
+/// D63 (A1): the menu's "Remove account…" lists the tool's named accounts; choosing one asks
+/// the remove question (SEC-17, Cancel selected), Remove deletes only that account; one with a
+/// session open on it is refused with the tabs to close first.
+#[test]
+fn ai_tab_menu_removes_an_account() {
+    use crate::ai::tab_menu::Row;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    let press = |app: &mut App, code: KeyCode| {
+        app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+    };
+    let state = tempfile::tempdir().unwrap();
+    let mut app = menu_app(state.path());
+    let choose = |app: &mut App, row: &dyn Fn(&Row) -> bool| {
+        let m = app.ai.menu.as_mut().expect("menu open");
+        m.selected = m.rows.iter().position(row).expect("row");
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    };
+    for (w, h) in [(120, 40), (80, 24), (40, 12)] {
+        draw(&mut app, w, h);
+        right_click_tab(&mut app, 1);
+        choose(&mut app, &|r| *r == Row::Remove);
+        let m = app.ai.menu.as_ref().expect("the menu lists the accounts");
+        assert_eq!(m.title, "Remove account");
+        let t = draw(&mut app, w, h);
+        insta::assert_snapshot!(format!("ai_tab_menu_remove_{w}x{h}"), t.backend());
+        let rows = squeezed(&menu_rows(&app, &t));
+        assert_eq!(rows, ["personal", "work"], "{w}x{h}");
+        press(&mut app, KeyCode::Esc);
+        assert!(app.ai.menu.is_none());
+    }
+    // In use by tab 2: refused, nothing asked.
+    draw(&mut app, 120, 40);
+    right_click_tab(&mut app, 1);
+    choose(&mut app, &|r| *r == Row::Remove);
+    choose(&mut app, &|r| matches!(r, Row::RemoveAccount(n) if n == "work"));
+    assert!(app.dialog.is_none());
+    assert!(
+        app.notices
+            .iter()
+            .any(|n| n.text == "Not removed: close the session on work first, tab 2"),
+        "{:?}",
+        app.notices
+    );
+    // Not in use: asked (Cancel first), then removed.
+    right_click_tab(&mut app, 1);
+    choose(&mut app, &|r| *r == Row::Remove);
+    choose(&mut app, &|r| matches!(r, Row::RemoveAccount(n) if n == "personal"));
+    let text = format!("{:?}", app.dialog.as_ref().expect("asks").widget);
+    assert!(text.contains("Remove account personal?"), "{text}");
+    press(&mut app, KeyCode::Enter);
+    assert!(state.path().join("accounts/personal").is_dir(), "Cancel keeps it");
+    right_click_tab(&mut app, 1);
+    choose(&mut app, &|r| *r == Row::Remove);
+    choose(&mut app, &|r| matches!(r, Row::RemoveAccount(n) if n == "personal"));
+    press(&mut app, KeyCode::Left);
+    press(&mut app, KeyCode::Enter);
+    assert!(!state.path().join("accounts/personal").exists());
+    assert!(state.path().join("accounts/work").is_dir());
+    assert!(
+        app.notices.iter().any(|n| n.text == "Account personal removed"),
+        "{:?}",
+        app.notices
+    );
+    // The row stays while the tool has an account.
+    draw(&mut app, 120, 40);
+    right_click_tab(&mut app, 1);
+    assert!(app.ai.menu.as_ref().unwrap().rows.contains(&Row::Remove));
 }

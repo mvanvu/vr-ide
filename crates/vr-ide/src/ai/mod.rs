@@ -287,10 +287,6 @@ pub struct AiPanel {
     pub(crate) usage_swept: bool,
     /// The "usage not available" notice was shown (once per run).
     pub(crate) usage_warned: bool,
-    /// A display for the login window: `None` asks the environment; tests set it.
-    pub login_display: Option<bool>,
-    /// The "login window not available" notice was shown (once per run).
-    pub(crate) login_warned: bool,
     /// `tool@account` whose "history not shared" warning was shown (once per account per run:
     /// every start and switch attempt on it would repeat it).
     pub(crate) history_warned: std::collections::BTreeSet<String>,
@@ -332,8 +328,6 @@ impl AiPanel {
             usage_exe: None,
             usage_swept: false,
             usage_warned: false,
-            login_display: None,
-            login_warned: false,
             history_warned: Default::default(),
             state_writes: Default::default(),
             usage_reads: 0,
@@ -700,29 +694,35 @@ pub fn open_tool(app: &mut App, arg: &str) -> Result<(), String> {
         None => None,
         Some(a) => {
             let a = a.strip_prefix('@').ok_or("/ai takes <tool> [@account]")?;
-            if a == accounts::DEFAULT {
-                None
-            } else {
-                let a = accounts::validate(a)
-                    .map_err(|e| format!("/ai: account name: {}", e.message()))?;
-                Some(a.to_string())
-            }
+            // `@default` is refused like any reserved name (D63): the tool's own config is no
+            // account to pick.
+            let a =
+                accounts::validate(a).map_err(|e| format!("/ai: account name: {}", e.message()))?;
+            Some(a.to_string())
         }
     };
     if app.workspace.is_empty() {
         return Err(format!("/ai: {}", crate::app::NO_FOLDER));
     }
     let tool = find_tool(app, name)?;
+    let named = match app.ai.state_dir.as_deref() {
+        Some(s) if picker::supports_accounts(&tool.name) => accounts::for_tool(s, &tool.name),
+        _ => Vec::new(),
+    };
+    // With accounts, a start names one (D63): never the tool's own config by omission.
+    if account.is_none() && !named.is_empty() {
+        let list: Vec<String> = named.iter().map(|n| format!("@{n}")).collect();
+        return Err(format!(
+            "/ai: {} has accounts; name one: {}",
+            tool.name,
+            list.join(", ")
+        ));
+    }
     if let Some(a) = &account {
         if !picker::supports_accounts(&tool.name) {
             return Err(format!("/ai: {} cannot use accounts", tool.name));
         }
-        let known = app
-            .ai
-            .state_dir
-            .as_deref()
-            .is_some_and(|s| accounts::for_tool(s, &tool.name).contains(a));
-        if !known {
+        if !named.contains(a) {
             return Err(format!("/ai: account {a} not found for {}", tool.name));
         }
     }
@@ -915,8 +915,6 @@ fn start_program(
         tool,
         account,
     )?);
-    // SEC-33: this spawn's environment only; set after the removals below.
-    env.extend(login_browser(app, tool, account));
     let mut env_remove = spawn::internal_vars(std::env::vars_os());
     // SEC-38: an inherited variable pointing at one of vr-ide's accounts never reaches an agent
     // started without that account (a named account's own variable is set after the removal).
@@ -934,58 +932,6 @@ fn start_program(
     let t = term::spawn_sized(app, &output, &program, args, root, extras, env, size)
         .map_err(|e| e.to_string())?;
     Ok((t, program, output, usage_files))
-}
-
-/// AC-9, SEC-33: `BROWSER` for a claude session, its account's login launcher, so that claude's
-/// sign-in page opens in vr-ide's login window. Nothing for another tool, without a state
-/// folder, in a build without the window, or without a display (claude then shows the URL and
-/// asks for the code, as it does on its own). A vr-ide or state path that cannot stand in
-/// `BROWSER` gives one notice per run and a start without it.
-fn login_browser(
-    app: &mut App,
-    tool: &AiTool,
-    account: Option<&str>,
-) -> Option<(OsString, OsString)> {
-    if !login::ENABLED || !login::tool_ok(&tool.name) {
-        return None;
-    }
-    let state = app.ai.state_dir.clone()?;
-    if !app
-        .ai
-        .login_display
-        .unwrap_or_else(login::display_available)
-    {
-        return None;
-    }
-    let exe = match app.ai.usage_exe.clone() {
-        Some(e) => Ok(e),
-        None => std::env::current_exe().map_err(|_| "vr-ide path unusable"),
-    };
-    match exe.and_then(|e| login::browser_env(&state, &e, &tool.name, account)) {
-        Ok(launcher) => Some((OsString::from("BROWSER"), launcher)),
-        Err(why) => {
-            if !app.ai.login_warned {
-                app.ai.login_warned = true;
-                app.warn(format!("{} login window not available ({why})", tool.name));
-            }
-            None
-        }
-    }
-}
-
-/// What the "account created" notice adds when the sign-in cannot use the login window here.
-fn login_hint(app: &App, tool: &str) -> &'static str {
-    let window = login::ENABLED
-        && login::tool_ok(tool)
-        && !app
-            .ai
-            .login_display
-            .unwrap_or_else(login::display_available);
-    if window {
-        " (no display for the login window: open the URL it shows and paste the code)"
-    } else {
-        ""
-    }
 }
 
 /// AC-3, SEC-22: claude with a state folder reports through the statusLine helper, codex
@@ -1296,8 +1242,9 @@ pub fn close(app: &mut App, i: usize) {
 
 // ---- accounts (D11) ---------------------------------------------------------------------------
 
-/// Enter in the name field: the account folder is made (SEC-15, SEC-16) and a session starts on
-/// it (New); a refused name stays in the field with the reason under it.
+/// Enter in the name field (D64): the account folder is made (SEC-15, SEC-16) and the tool's
+/// own login runs in a new terminal tab on that folder ([`login_tab`]); vr-ide shows no sign-in
+/// window of its own. A refused name stays in the field with the reason under it.
 fn add_account(app: &mut App) {
     let Some(p) = &app.ai.picker else {
         return;
@@ -1317,23 +1264,63 @@ fn add_account(app: &mut App) {
         app.dirty = true;
         return;
     }
-    let started = find_tool(app, &tool)
-        .and_then(|t| spawn_session(app, &t, Some(name.clone()), StartMode::New, &folder, None));
-    match started {
-        Ok(()) => {
-            app.ai.picker = None;
-            app.ai.active = app.ai.sessions.len() - 1;
-            reveal(app);
-            let hint = login_hint(app, &tool);
+    let opened = find_tool(app, &tool).and_then(|t| login_tab(app, &t, &name, &folder));
+    match opened {
+        Ok(hint) => {
+            close_picker(app);
+            let who = usage::account_name(&tool, Some(&name));
             app.info(format!(
-                "Account {name} created; sign in with /login in its tab{hint}"
+                "Account {name} created: {hint}, then pick {who} in the AI panel"
             ));
         }
         Err(e) => {
             rebuild_picker(app);
-            app.error(format!("AI: {e}"));
+            app.error(format!("AI: account {name} created; its sign-in did not start: {e}"));
         }
     }
+}
+
+/// D64: the tool's own login for account `name` in a new terminal tab of the panel, started in
+/// `root`: the tool's program (found as a session's is, SEC-8) with its fixed login words
+/// ([`accounts::login`]), the account's variable in that tab's environment only (SEC-18), no
+/// `VR_IDE_*` and no inherited account variable (SEC-38). The history entry is linked first, as
+/// a session start does (AC-2). Returns what the user does in the tab.
+fn login_tab(
+    app: &mut App,
+    tool: &AiTool,
+    name: &str,
+    root: &Path,
+) -> Result<&'static str, String> {
+    let (words, hint) = accounts::login(&tool.name).ok_or("no login for this tool")?;
+    let path = std::env::var_os("PATH");
+    let program = spawn::resolve(&tool.command, path.as_deref())
+        .ok_or_else(|| format!("{} not on PATH (ai_tools in settings)", tool.name))?;
+    share_history(app, &tool.name, Some(name));
+    let mut env = Vec::new();
+    if let Some(p) = &path {
+        env.push((OsString::from("PATH"), spawn::absolute_path(p)));
+    }
+    env.extend(spawn::account_env(
+        app.ai.state_dir.as_deref(),
+        tool,
+        Some(name),
+    )?);
+    let extras = SpawnExtras {
+        marker: None,
+        env_remove: spawn::internal_vars(std::env::vars_os()),
+        attention: false,
+        hosts_programs: false,
+    };
+    let args = words.iter().map(OsString::from).collect();
+    let output = Arc::new(AtomicBool::new(false));
+    let t = term::spawn_program_env(app, &output, &program, args, root, extras, env)
+        .map_err(|e| e.to_string())?;
+    term::push_tab(app, t, program, output, None, true);
+    if let Some(tab) = app.terminal.tabs.last_mut() {
+        tab.cwd = Some(root.to_path_buf());
+    }
+    term::reveal(app);
+    Ok(hint)
 }
 
 /// Why account `name` cannot be removed now: sessions are open on it (running or not; names are
@@ -1360,9 +1347,9 @@ fn account_busy(app: &App, name: &str) -> Option<String> {
     }
 }
 
-/// Delete on a picker row: a named account asks first (Cancel selected, SEC-17) unless a
-/// session is open on it; `default` is the tool's own config and stays.
-fn ask_remove_account(app: &mut App) {
+/// Delete on a picker row: a named account asks first ([`ask_remove_account`]); the tool's own
+/// config (the single row of a tool without accounts) stays.
+fn ask_remove_picked(app: &mut App) {
     let Some(p) = &app.ai.picker else {
         return;
     };
@@ -1375,11 +1362,17 @@ fn ask_remove_account(app: &mut App) {
     let tool = tool.to_string();
     let Some(name) = account.map(str::to_string) else {
         if picker::supports_accounts(&tool) {
-            app.info(format!("default is {tool}'s own config"));
+            app.info(format!("{tool}'s own config is no account to remove"));
         }
         return;
     };
-    if let Some(why) = account_busy(app, &name) {
+    ask_remove_account(app, &tool, &name);
+}
+
+/// Remove for account `name` of `tool` (the picker's Delete, the tab menu's Remove account…):
+/// asks first, Cancel selected (SEC-17), unless a session is open on it.
+pub(crate) fn ask_remove_account(app: &mut App, tool: &str, name: &str) {
+    if let Some(why) = account_busy(app, name) {
         app.warn(why);
         return;
     }
@@ -1387,18 +1380,13 @@ fn ask_remove_account(app: &mut App) {
         .ai
         .state_dir
         .as_deref()
-        .and_then(|s| accounts::path_of(s, &name).ok())
+        .and_then(|s| accounts::path_of(s, name).ok())
     else {
         return;
     };
     let shown = crate::git::home_relative(&path);
-    let web = if login::tool_ok(&tool) {
-        ", and the web sign-in vr-ide's login window kept for it"
-    } else {
-        ""
-    };
     // The history entry itself, never what is behind it: a link is the shared history.
-    let history = match history::entry(&tool).map(|e| path.join(e).symlink_metadata()) {
+    let history = match history::entry(tool).map(|e| path.join(e).symlink_metadata()) {
         Some(Ok(m)) if m.file_type().is_symlink() => {
             "The shared conversation history stays; only this account's link to it goes.\n"
         }
@@ -1406,7 +1394,7 @@ fn ask_remove_account(app: &mut App) {
         _ => "",
     };
     let message = format!(
-        "Deletes {shown}/ for good: its {tool} login and settings{web}.\n\
+        "Deletes {shown}/ for good: its {tool} login and settings.\n\
          {history}\
          The sign-in stays valid at the provider; to end it, run /logout in a session on \
          {name} first.\n\
@@ -1420,7 +1408,7 @@ fn ask_remove_account(app: &mut App) {
     dialog.selected = 1;
     app.open_dialog(
         DialogWidget::Confirm(dialog),
-        DialogAction::RemoveAiAccount(name),
+        DialogAction::RemoveAiAccount(name.to_string()),
     );
 }
 
@@ -1447,7 +1435,7 @@ pub fn answer_remove_account(app: &mut App, name: &str) {
     rebuild_picker(app);
 }
 
-/// The open picker listed again (accounts changed), on the same tool's `default`.
+/// The open picker listed again (accounts changed), on the same tool's first row.
 fn rebuild_picker(app: &mut App) {
     let Some(old) = app.ai.picker.take() else {
         return;
@@ -1653,7 +1641,7 @@ fn picker_key(app: &mut App, key: &KeyEvent) {
         return;
     }
     match key.code {
-        K::Delete => ask_remove_account(app),
+        K::Delete => ask_remove_picked(app),
         K::Up | K::Down => {
             if let Some(p) = &mut app.ai.picker {
                 p.step(key.code == K::Down);

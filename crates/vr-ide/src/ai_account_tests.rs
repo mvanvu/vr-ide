@@ -152,8 +152,10 @@ fn select_add(app: &mut App, tool: &str) {
         .unwrap();
 }
 
-/// S2: tools with a variable list `default`, their own accounts, then `+ Add account…`; a tool
-/// without one is a single row. An account is listed under the tool it was added under only.
+/// S2, D63 (A1): a tool with a variable lists its own accounts (never `default`), then
+/// `+ Add account…`; a tool without accounts yet is one row (its own config) and the add row; a
+/// tool without a variable is a single row. An account is listed under the tool it was added
+/// under only.
 #[test]
 fn picker_groups_accounts_per_tool() {
     let mut e = setup();
@@ -174,9 +176,34 @@ fn picker_groups_accounts_per_tool() {
         .collect();
     assert_eq!(
         shown,
+        ["[claude]", "work", "+claude", "[codex]", "cx", "+codex", "single"]
+    );
+    // Enter at once never starts the tool's own config while the tool has accounts.
+    let p = e.app.ai.picker.as_ref().unwrap();
+    assert_eq!(p.choice(), Some(("claude", Some("work"))));
+    // A tool without accounts yet: one row (its own config) and the add row.
+    accounts::remove(&e.state, "cx").unwrap();
+    e.app.ai.picker = None;
+    e.app.run_command("ai.new", CmdArgs::None);
+    let rows = &e.app.ai.picker.as_ref().unwrap().rows;
+    let codex: Vec<&Row> = rows
+        .iter()
+        .filter(|r| match r {
+            Row::Choice { tool, .. } | Row::Add { tool } | Row::Header { tool } => tool == "codex",
+        })
+        .collect();
+    assert_eq!(
+        codex,
         [
-            "[claude]", "default", "work", "+claude", "[codex]", "default", "cx", "+codex",
-            "single"
+            &Row::Choice {
+                tool: "codex".into(),
+                account: None,
+                open: 0,
+                single: true
+            },
+            &Row::Add {
+                tool: "codex".into()
+            }
         ]
     );
 }
@@ -216,26 +243,69 @@ fn add_account_creates_the_folder_and_starts_on_it() {
     press(&mut e.app, KeyCode::Enter);
     type_text(&mut e.app, "personal");
     press(&mut e.app, KeyCode::Enter);
-    assert_eq!(e.app.ai.sessions.len(), 1, "{:?}", notices(&e.app));
+    // D64 (A1): the folder is made and the tool's own login runs in a terminal tab on it; no AI
+    // session starts and no login window is involved.
+    assert!(e.app.ai.sessions.is_empty(), "{:?}", notices(&e.app));
     assert!(e.app.ai.picker.is_none());
     let folder = e.state.join("accounts/personal");
     assert_eq!(std::fs::metadata(&folder).unwrap().mode() & 0o777, 0o700);
-    assert_eq!(e.app.ai.label(0), "claude@personal");
-    assert_eq!(ccd(&e.app, 0), format!("{}|", folder.display()));
-    let text = wait_for(&e.app, 0, |s| s.contains("ARGV:"));
-    // claude gets its statusLine settings (T3) before its own (here no) arguments.
+    assert_eq!(e.app.terminal.tabs.len(), 1);
+    assert_eq!(e.app.terminal.active, 0);
+    assert!(e.app.terminal.visible);
+    assert_eq!(e.app.focus, crate::app::Focus::Terminal, "keys go to the login");
+    let text = term_wait(&e.app, 0, |s| s.contains("CXH:"));
+    let flat = text.replace('\n', "");
+    // The plain tool (no statusLine settings, no resume words) on the account's folder only.
+    assert!(flat.contains("ARGV:CCD:"), "{text}");
     assert!(
-        text.replace('\n', "")
-            .contains(&format!("ARGV:--settings|{}|CCD:", settings_of(&e.app, 0))),
-        "New: {text}"
+        flat.contains(&format!("CCD:{}|", folder.display())),
+        "{text}"
     );
+    assert!(flat.contains(&format!("CXH:{}", inherited("CODEX_HOME"))), "{text}");
     assert!(
-        notices(&e.app)
-            .contains(&"Account personal created; sign in with /login in its tab".to_string()),
+        notices(&e.app).contains(
+            &"Account personal created: type /login in its terminal tab (the browser signs in \
+              the account it is logged in to), then pick claude@personal in the AI panel"
+                .to_string()
+        ),
         "{:?}",
         notices(&e.app)
     );
+    assert!(!e.state.join("ai-login").exists(), "no login window data");
     assert_eq!(accounts::for_tool(&e.state, "claude"), ["personal"]);
+    // Picked afterwards, the account runs exactly on its folder.
+    press(&mut e.app, KeyCode::F(12));
+    select(&mut e.app, "claude", Some("personal"));
+    press(&mut e.app, KeyCode::Enter);
+    press(&mut e.app, KeyCode::Enter);
+    assert_eq!(e.app.ai.label(0), "claude@personal");
+    assert_eq!(ccd(&e.app, 0), format!("{}|", folder.display()));
+
+    // codex logs in with its own subcommand.
+    e.app.run_command("ai.new", CmdArgs::None);
+    select_add(&mut e.app, "codex");
+    press(&mut e.app, KeyCode::Enter);
+    type_text(&mut e.app, "cxwork");
+    press(&mut e.app, KeyCode::Enter);
+    assert_eq!(e.app.terminal.tabs.len(), 2);
+    let cx = e.state.join("accounts/cxwork");
+    let text = term_wait(&e.app, 1, |s| s.contains("CXH:"));
+    let flat = text.replace('\n', "");
+    assert!(flat.contains("ARGV:login|CCD:"), "{text}");
+    assert!(flat.contains(&format!("CXH:{}|", cx.display())), "{text}");
+}
+
+/// What terminal tab `i` shows once `want` holds.
+fn term_wait(app: &App, i: usize, want: impl Fn(&str) -> bool) -> String {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let text = app.terminal.tabs[i].screen_text();
+        if want(&text) {
+            return text;
+        }
+        assert!(Instant::now() < deadline, "timed out; screen:\n{text}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// AC-12, SEC-18: two claude sessions on two accounts side by side, each with its own folder;
@@ -252,15 +322,16 @@ fn sessions_on_accounts_get_their_own_variable_only() {
     let cx = accounts::create(&e.state, "codex", "cx").unwrap();
     crate::ai::open_tool(&mut e.app, "claude @work").unwrap();
     crate::ai::open_tool(&mut e.app, "claude @alt").unwrap();
-    crate::ai::open_tool(&mut e.app, "claude").unwrap();
+    crate::ai::open_tool(&mut e.app, "gemini").unwrap();
     crate::ai::open_tool(&mut e.app, "codex @cx").unwrap();
-    crate::ai::open_tool(&mut e.app, "claude @default").unwrap();
+    crate::ai::open_tool(&mut e.app, "claude @work").unwrap();
     assert_eq!(ccd(&e.app, 0), format!("{}|", work.display()));
     assert_eq!(ccd(&e.app, 1), format!("{}|", alt.display()));
     assert_eq!(ccd(&e.app, 2), inherited("CLAUDE_CONFIG_DIR"));
+    assert_eq!(cxh(&e.app, 2), inherited("CODEX_HOME"));
     assert_eq!(cxh(&e.app, 3), format!("{}|", cx.display()));
     assert_eq!(ccd(&e.app, 3), inherited("CLAUDE_CONFIG_DIR"));
-    assert_eq!(ccd(&e.app, 4), inherited("CLAUDE_CONFIG_DIR"));
+    assert_eq!(ccd(&e.app, 4), format!("{}|", work.display()));
     assert_eq!(cxh(&e.app, 0), inherited("CODEX_HOME"));
     let labels: Vec<String> = (0..5).map(|i| e.app.ai.label(i)).collect();
     assert_eq!(
@@ -268,10 +339,19 @@ fn sessions_on_accounts_get_their_own_variable_only() {
         [
             "claude@work",
             "claude@alt",
-            "claude",
+            "gemini",
             "codex@cx",
-            "claude·2"
+            "claude@work·2"
         ]
+    );
+    // D63 (A1): with accounts, the tool's own config is no choice: name the account.
+    assert_eq!(
+        crate::ai::open_tool(&mut e.app, "claude").unwrap_err(),
+        "/ai: claude has accounts; name one: @alt, @work"
+    );
+    assert_eq!(
+        crate::ai::open_tool(&mut e.app, "claude @default").unwrap_err(),
+        "/ai: account name: default is reserved"
     );
     assert_eq!(
         (
@@ -337,7 +417,7 @@ fn remove_account_asks_refuses_while_in_use_and_deletes_only_it() {
     let work = accounts::create(&e.state, "claude", "work").unwrap();
     let alt = accounts::create(&e.state, "claude", "alt").unwrap();
     crate::ai::open_tool(&mut e.app, "claude @work").unwrap();
-    crate::ai::open_tool(&mut e.app, "claude").unwrap();
+    crate::ai::open_tool(&mut e.app, "claude @alt").unwrap();
     crate::ai::open_tool(&mut e.app, "claude @work").unwrap();
     e.app.run_command("ai.new", CmdArgs::None);
     select(&mut e.app, "claude", Some("work"));
@@ -355,16 +435,8 @@ fn remove_account_asks_refuses_while_in_use_and_deletes_only_it() {
         "Not removed: close the session on work first, tab 1"
     );
     crate::ai::close(&mut e.app, 0);
+    crate::ai::close(&mut e.app, 0);
     assert!(work.is_dir());
-    // default: nothing to remove.
-    select(&mut e.app, "claude", None);
-    press(&mut e.app, KeyCode::Delete);
-    assert!(e.app.dialog.is_none());
-    // An info notice is shown at once, ahead of the warnings above (FR-1 F1).
-    assert_eq!(
-        e.app.notices.front().unwrap().text,
-        "default is claude's own config"
-    );
     // Asks; Cancel is the default.
     select(&mut e.app, "claude", Some("work"));
     press(&mut e.app, KeyCode::Delete);
@@ -372,7 +444,7 @@ fn remove_account_asks_refuses_while_in_use_and_deletes_only_it() {
     for want in [
         "Remove account work?",
         "accounts/work/",
-        "for good: its claude login and settings, and the web sign-in vr-ide's login window kept for it.",
+        "for good: its claude login and settings.",
         "run /logout in a session on work first.",
         "Other accounts and claude's own config stay.",
     ] {
