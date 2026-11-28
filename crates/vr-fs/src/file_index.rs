@@ -137,7 +137,7 @@ impl FileIndex {
         let needle: String = q
             .chars()
             .filter(|c| !c.is_whitespace() && !('\u{300}'..='\u{36f}').contains(c))
-            .map(nucleo_matcher::chars::normalize)
+            .map(fold)
             .collect();
         if limit == 0 {
             return Vec::new();
@@ -163,7 +163,7 @@ impl FileIndex {
         let mut indices = Vec::new();
         let mut hits: Vec<(usize, u32, Vec<u32>)> = Vec::new();
         for (i, path) in self.files.iter().enumerate() {
-            let text = path.to_string_lossy();
+            let text: String = path.to_string_lossy().chars().map(fold).collect();
             let base_start = text.rfind('/').map_or(0, |b| b + 1);
             if !whole_path_only {
                 let base = &text[base_start..];
@@ -204,6 +204,22 @@ impl FileIndex {
         hits.into_iter()
             .map(|(i, score, idx)| (self.files[i].clone(), score, idx))
             .collect()
+    }
+}
+
+/// Folds one char the way the needle and the haystack are compared. nucleo's own table lacks
+/// the capital Đ, Ă, Ơ and Ư, so a capital falls back to its lowercase fold.
+fn fold(c: char) -> char {
+    let n = nucleo_matcher::chars::normalize(c);
+    if n != c || c.is_ascii() {
+        return n;
+    }
+    let lower = nucleo_matcher::chars::to_lower_case(c);
+    let folded = nucleo_matcher::chars::normalize(lower);
+    if lower != c && folded.is_ascii() {
+        folded.to_ascii_uppercase()
+    } else {
+        c
     }
 }
 
@@ -428,10 +444,19 @@ mod tests {
     fn file_index_query_matches_accented_names_with_accented_or_plain_needles() {
         let index = FileIndex::from_paths(
             "/p",
-            ["Không gian.md", "Làm việc.md", "Lưu tệp.md", "save.rs"]
-                .iter()
-                .map(PathBuf::from)
-                .collect(),
+            [
+                "Không gian.md",
+                "Làm việc.md",
+                "Lưu tệp.md",
+                "save.rs",
+                "Đóng.md",
+                "Ưu.md",
+                "Ăn.md",
+                "Ơ.md",
+            ]
+            .iter()
+            .map(PathBuf::from)
+            .collect(),
         );
         for (q, want) in [
             ("không", "Không gian.md"),
@@ -442,6 +467,12 @@ mod tests {
             ("luu", "Lưu tệp.md"),
             ("Lưu tệp", "Lưu tệp.md"),
             ("lu\u{31b}u", "Lưu tệp.md"),
+            ("đóng", "Đóng.md"),
+            ("dong", "Đóng.md"),
+            ("Đóng", "Đóng.md"),
+            ("uu", "Ưu.md"),
+            ("an", "Ăn.md"),
+            ("o", "Ơ.md"),
             ("kho\u{302}ng", "Không gian.md"),
             ("la\u{300}m", "Làm việc.md"),
         ] {
