@@ -12,10 +12,11 @@ use crate::app::App;
 pub enum Row {
     /// A tool's name above its account rows (not selectable).
     Header { tool: String },
-    /// `+ Add account…` under a tool with accounts.
+    /// `+ Add account…` under a tool that can take accounts.
     Add { tool: String },
-    /// A start: `tool` on `account` (`None`: the tool's own config, shown `default`). `single`:
-    /// a tool without accounts, drawn as one row with its name. `open`: its sessions now.
+    /// A start: `tool` on `account` (`None`: the tool's own config, offered only while the tool
+    /// has no accounts, D63). `single`: drawn as one row with the tool's name. `open`: its
+    /// sessions now.
     Choice {
         tool: String,
         account: Option<String>,
@@ -91,27 +92,34 @@ impl Picker {
                     .filter(|s| s.tool == tool.name && s.account.as_deref() == account)
                     .count()
             };
-            let single = !supports_accounts(&tool.name);
-            if !single {
-                rows.push(Row::Header {
+            let named = if supports_accounts(&tool.name) {
+                app.ai
+                    .state_dir
+                    .as_deref()
+                    .map(|s| super::accounts::for_tool(s, &tool.name))
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            // The tool's own config only while it has no accounts (D63): with accounts, each
+            // row runs exactly the account it names.
+            if named.is_empty() {
+                rows.push(Row::Choice {
                     tool: tool.name.clone(),
+                    account: None,
+                    open: open(None),
+                    single: true,
                 });
-            }
-            rows.push(Row::Choice {
-                tool: tool.name.clone(),
-                account: None,
-                open: open(None),
-                single,
-            });
-            if single {
+                if supports_accounts(&tool.name) {
+                    rows.push(Row::Add {
+                        tool: tool.name.clone(),
+                    });
+                }
                 continue;
             }
-            let named = app
-                .ai
-                .state_dir
-                .as_deref()
-                .map(|s| super::accounts::for_tool(s, &tool.name))
-                .unwrap_or_default();
+            rows.push(Row::Header {
+                tool: tool.name.clone(),
+            });
             for name in named {
                 rows.push(Row::Choice {
                     tool: tool.name.clone(),

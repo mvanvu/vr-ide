@@ -327,7 +327,7 @@ pub fn search(
         }
         match rx.recv_timeout(TICK.min(deadline_left)) {
             Ok(SearchMsg::Batch(found)) => {
-                let wire = run.accept(found);
+                let wire = run.admit(found);
                 if !wire.is_empty() && send_matches(wire, emit).is_err() {
                     cancelled = true;
                     break;
@@ -389,7 +389,7 @@ struct SearchRun {
 
 impl SearchRun {
     /// The matches of one engine batch that may go out, as wire matches, within the caps.
-    fn accept(&mut self, found: Vec<ProjectMatch>) -> Vec<MatchWire> {
+    fn admit(&mut self, found: Vec<ProjectMatch>) -> Vec<MatchWire> {
         let mut out = Vec::with_capacity(found.len());
         for m in found {
             if self.truncated {

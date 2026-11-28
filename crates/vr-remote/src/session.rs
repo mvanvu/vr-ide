@@ -691,6 +691,11 @@ impl Session {
             }
             Err(RemoteError::Timeout) => return fail(ConnectError::Timeout(Step::Starting)),
             Err(RemoteError::Disconnected) => return fail(ended_error(&sh, &pre_tail)),
+            // The helper answers Hello with an I/O error only when its install id is unusable
+            // (vr-server `conn.rs`, "install id unavailable").
+            Err(RemoteError::Rpc(RpcError::Io { .. })) => {
+                return fail(ConnectError::Protocol(Violation::InstallIdRefused));
+            }
             Err(
                 RemoteError::Rpc(..)
                 | RemoteError::Busy
