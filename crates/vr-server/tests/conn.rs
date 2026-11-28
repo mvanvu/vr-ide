@@ -779,10 +779,14 @@ fn conn_binary_is_hardened_and_holds_no_socket() {
         .lines()
         .find(|l| l.starts_with("Max core file size"))
         .expect("core line");
+    // Only the current limit is 0: the maximum is kept, so a terminal's shell may raise it.
+    let hard = rustix::process::getrlimit(rustix::process::Resource::Core)
+        .maximum
+        .map_or_else(|| "unlimited".to_string(), |n| n.to_string());
     assert_eq!(
         core.split_whitespace().skip(4).take(2).collect::<Vec<_>>(),
-        ["0", "0"],
-        "RLIMIT_CORE 0"
+        ["0", hard.as_str()],
+        "RLIMIT_CORE current 0, maximum unchanged"
     );
     if rustix::process::getuid().as_raw() != 0 {
         // A non-dumpable process has its /proc entries owned by root.

@@ -8,6 +8,7 @@
 use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
@@ -32,6 +33,9 @@ escape) setsid sleep 991 & (setsid sleep 992 &); printf 'READY\n'; exec sleep 10
 flood) head -c 600000 /dev/zero | tr '\0' x; printf '\nDONE\n'; exec sleep 1000;;
 noread) printf 'READY\n'; exec sleep 1000;;
 code) exit "$2";;
+orphan) (sleep 0.2 &); printf 'READY\n'; exec sleep 1000;;
+recorded) sh -c 'setsid sleep 993 & sleep 3' & printf 'READY\n'; exec sleep 1000;;
+limits) : > "$LC_VRPROBE/umask-probe"; printf 'U[%s] C[%s] H[%s]\n' "$(umask)" "$(ulimit -c)" "$(ulimit -Hc)"; exit 0;;
 esac
 "#;
 
@@ -90,7 +94,27 @@ struct Helper {
 impl Helper {
     /// Starts the helper with `PATH` = `path`, `HOME` in the temp dir, cwd `cwd`, plus `extra`.
     fn start(place: &Place, path: &str, cwd: &Path, extra: &[(&str, &str)]) -> Helper {
+        Helper::start_with(place, path, cwd, extra, None)
+    }
+
+    /// `start`, with the helper's starting umask set to `umask`.
+    fn start_with(
+        place: &Place,
+        path: &str,
+        cwd: &Path,
+        extra: &[(&str, &str)],
+        umask: Option<u32>,
+    ) -> Helper {
         let mut cmd = Command::new(&place.exe);
+        if let Some(m) = umask {
+            // SAFETY: umask(2) is async-signal-safe and allocates nothing.
+            unsafe {
+                cmd.pre_exec(move || {
+                    rustix::process::umask(rustix::fs::Mode::from_raw_mode(m));
+                    Ok(())
+                });
+            }
+        }
         cmd.arg("--stdio")
             .env_clear()
             .env("PATH", path)
@@ -342,14 +366,18 @@ fn pty_login_shell_runs_in_home_and_reports_the_exit_code() {
     };
     let m = marker("shell");
     let (id, _pid) = h.open(Program::Shell, &[("LC_IDENTIFICATION", m.as_str())]);
-    // The command echo shows the expression; only the shell's answer shows the sum.
+    // The command echo shows the expressions; only the shell's answers show the sums. One wait
+    // for the last answer: both answers may come in the same frame.
     h.type_in(
         id,
-        "case $0 in -*) echo LOG$((40+2))IN;; esac; echo \"P[$(pwd)]\"; exit 7\r",
+        "case $0 in -*) echo LOG$((40+2))IN;; esac; echo \"P[$(pwd)]E$((1+1))\"; exit 7\r",
     );
-    let out = h.output_until(id, "LOG42IN", WAIT);
-    let out = out + &h.output_until(id, "]", WAIT);
-    assert!(out.contains(&format!("P[{home}]")), "cwd is home: {out:?}");
+    let out = h.output_until(id, "]E2", WAIT);
+    assert!(out.contains("LOG42IN"), "login shell: {out:?}");
+    assert!(
+        out.contains(&format!("P[{home}]E2")),
+        "cwd is home: {out:?}"
+    );
     assert_eq!(
         h.res(id, WAIT),
         Ok(Response::PtyExit {
@@ -754,5 +782,131 @@ fn pty_input_overflow_ends_the_stream_busy_and_closes_the_session() {
         other => panic!("{other:?}"),
     }
     wait_none(&m, Duration::from_secs(8));
+    h.shutdown();
+}
+
+/// (pid, state, ppid) of `/proc/<pid>/stat`.
+fn stat_of(pid: u32) -> Option<(u8, u32)> {
+    let s = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let (_, rest) = s.rsplit_once(')')?;
+    let mut f = rest.split_ascii_whitespace();
+    let state = *f.next()?.as_bytes().first()?;
+    let ppid = f.next()?.parse().ok()?;
+    Some((state, ppid))
+}
+
+/// Zombie children of `parent`.
+fn zombies_of(parent: u32) -> Vec<u32> {
+    fs::read_dir("/proc")
+        .expect("proc")
+        .flatten()
+        .filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok())
+        .filter(|pid| stat_of(*pid) == Some((b'Z', parent)))
+        .collect()
+}
+
+#[test]
+fn pty_orphans_that_stay_in_the_session_are_reaped() {
+    let place = Place::new();
+    let mut h = Helper::start(&place, &path_with_bin(&place), place.tmp.path(), &[]);
+    let helper = h.child.as_ref().expect("helper").id();
+    let m = marker("orphan");
+    // `(sleep 0.2 &)`: the subshell exits at once, `sleep` is re-parented to the helper (a child
+    // subreaper) while still in the PTY session, and exits 0.2 s later.
+    let (id, _) = h.agent(&["orphan"], &m);
+    h.output_until(id, "READY", WAIT);
+    thread::sleep(Duration::from_millis(500));
+    // Reaped within the record interval (2 s), not left for the connection's life.
+    let until = Instant::now() + Duration::from_secs(5);
+    loop {
+        let z = zombies_of(helper);
+        if z.is_empty() {
+            break;
+        }
+        assert!(
+            Instant::now() < until,
+            "zombie children of the helper: {z:?}"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+    h.send(ClientMsg::Cancel { stream: id });
+    assert_eq!(h.res(id, WAIT), Err(RpcError::Cancelled));
+    h.shutdown();
+    wait_none(&m, Duration::from_secs(2));
+}
+
+#[test]
+fn pty_tab_close_ends_recorded_descendants_that_left_the_session() {
+    let place = Place::new();
+    let mut h = Helper::start(&place, &path_with_bin(&place), place.tmp.path(), &[]);
+    let helper = h.child.as_ref().expect("helper").id();
+    let m = marker("recorded");
+    // `sleep 993` leaves the session (setsid) under a parent that lives 3 s, long enough to be
+    // recorded; then it is orphaned and re-parented to the helper.
+    let (id, _) = h.agent(&["recorded"], &m);
+    h.output_until(id, "READY", WAIT);
+    thread::sleep(Duration::from_millis(3500));
+    let left = with_marker(&m);
+    assert_eq!(left.len(), 2, "agent's sleep + escaped sleep: {left:?}");
+    assert!(
+        left.iter()
+            .any(|p| stat_of(*p).is_some_and(|(_, pp)| pp == helper)),
+        "the escapee is an orphan of the helper by now: {left:?}"
+    );
+    h.send(ClientMsg::Cancel { stream: id });
+    assert_eq!(h.res(id, WAIT), Err(RpcError::Cancelled));
+    // Gone on tab close, with the connection still up.
+    wait_none(&m, Duration::from_secs(7));
+    h.send(ClientMsg::Ping(4));
+    let until = Instant::now() + WAIT;
+    loop {
+        match h.next_msg(until) {
+            Some(ServerMsg::Pong(4)) => break,
+            Some(_) => {}
+            None => panic!("no pong"),
+        }
+    }
+    h.shutdown();
+}
+
+#[test]
+fn pty_children_get_the_starting_umask_and_may_raise_the_core_limit() {
+    let place = Place::new();
+    // A starting umask other than the usual 022, so a fixed value cannot pass.
+    let mut h = Helper::start_with(
+        &place,
+        &path_with_bin(&place),
+        place.tmp.path(),
+        &[],
+        Some(0o027),
+    );
+    let m = marker("limits");
+    let dir = place.tmp.path().join("home");
+    let (id, _) = h.open(
+        Program::Agent {
+            tool: AgentTool::Claude,
+            args: vec![b"limits".to_vec()],
+        },
+        &[
+            ("LC_IDENTIFICATION", m.as_str()),
+            ("LC_VRPROBE", dir.to_str().expect("utf8")),
+        ],
+    );
+    let out = h.output_until(id, "]\r\n", WAIT);
+    assert!(
+        out.contains("U[0027] C[0] H["),
+        "umask 0027 (not the helper's 077), soft core limit 0: {out:?}"
+    );
+    // The shell prints the hard limit in its own block unit; only "unlimited" vs 0 matters.
+    let hard = out.split("H[").nth(1).and_then(|s| s.split(']').next());
+    match rustix::process::getrlimit(rustix::process::Resource::Core).maximum {
+        None => assert_eq!(hard, Some("unlimited"), "{out:?}"),
+        Some(0) => assert_eq!(hard, Some("0"), "{out:?}"),
+        Some(_) => assert_ne!(hard, Some("0"), "hard core limit kept: {out:?}"),
+    }
+    let _ = h.res(id, WAIT);
+    let probe = dir.join("umask-probe");
+    let mode = fs::metadata(&probe).expect("probe").permissions().mode() & 0o777;
+    assert_eq!(mode, 0o640, "file made by a terminal child");
     h.shutdown();
 }

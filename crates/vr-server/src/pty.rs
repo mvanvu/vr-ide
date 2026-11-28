@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -50,6 +50,16 @@ const TICK: Duration = Duration::from_millis(100);
 const EXIT_DRAIN: Duration = Duration::from_millis(500);
 /// Descriptors above this are not walked when marking close-on-exec.
 const FD_WALK_MAX: u64 = 65_536;
+
+/// The umask children get: the helper's own from before `main` hardened it to 077. Unset when the
+/// helper never hardened itself (in-process tests): children then inherit the current one.
+static CHILD_UMASK: OnceLock<u32> = OnceLock::new();
+
+/// Records the umask the helper started with, for the terminals it starts: a remote shell must
+/// create files as a plain `ssh` login would (0644 under 022), not 0600.
+pub fn set_child_umask(mask: u32) {
+    let _ = CHILD_UMASK.set(mask & 0o777);
+}
 
 /// Per-connection state of this module: the open PTYs by the id of their `PtyOpen` stream.
 #[derive(Debug, Default)]
@@ -360,14 +370,18 @@ fn spawn(l: &Launch, size: Winsize) -> std::io::Result<(Child, OwnedFd)> {
         .current
         .unwrap_or(FD_WALK_MAX)
         .min(FD_WALK_MAX) as i32;
+    let mask = CHILD_UMASK.get().map(|m| Mode::from_raw_mode(*m));
     // SAFETY: the closure runs in the forked child before exec and only makes raw system calls
-    // (setsid, ioctl, fchdir, fcntl), which are async-signal-safe; it allocates nothing.
+    // (setsid, ioctl, fchdir, umask, fcntl), which are async-signal-safe; it allocates nothing.
     unsafe {
         cmd.pre_exec(move || {
             rustix::process::setsid()?;
             // fd 0 is the PTY slave by now (stdio is set up before this closure runs).
             rustix::process::ioctl_tiocsctty(BorrowedFd::borrow_raw(0))?;
             rustix::process::fchdir(BorrowedFd::borrow_raw(dir))?;
+            if let Some(m) = mask {
+                rustix::process::umask(m);
+            }
             // Nothing of the helper above stdio survives exec, whoever opened it.
             for fd in 3..nofile {
                 let _ = rustix::io::fcntl_setfd(BorrowedFd::borrow_raw(fd), FdFlags::CLOEXEC);
@@ -491,9 +505,16 @@ fn open(
         status: Mutex::new(None),
     });
 
+    // The waiter takes the child from here; if its thread cannot start, the child is still here
+    // to be ended and reaped.
+    let held = Arc::new(Mutex::new(Some(child)));
     let waiter = {
-        let (ctx, shared) = (Arc::clone(ctx), Arc::clone(&shared));
-        move || wait_child(&ctx, &shared, child)
+        let (ctx, shared, held) = (Arc::clone(ctx), Arc::clone(&shared), Arc::clone(&held));
+        move || {
+            if let Some(child) = lock(&held).take() {
+                wait_child(&ctx, &shared, child);
+            }
+        }
     };
     let started = spawn_thread("vr-server-pty-wait", waiter);
     if started {
@@ -515,10 +536,9 @@ fn open(
             writer.then_some(tx),
             &queued,
         );
-    } else {
-        // The waiter (and the child with it) was dropped with the closure: end the session.
-        procs::kill_now(ctx, pid);
-        procs::exited(ctx, pid);
+    } else if let Some(child) = lock(&held).take() {
+        // No waiter: end the session here and reap the leader.
+        procs::abandon(ctx, child);
     }
     lock(&ctx.pty.open).remove(&id);
     let status = lock(&shared.status).take();
