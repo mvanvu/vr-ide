@@ -1,6 +1,7 @@
 //! Remote workspace client: helper lookup, ssh transport, session, `Remote` facade and adapters.
 
 pub mod builds;
+pub mod error;
 pub mod fetch;
 pub mod fs;
 pub mod git;

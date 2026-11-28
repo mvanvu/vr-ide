@@ -5377,6 +5377,7 @@ dependencies = [
  "vr-fs",
  "vr-git",
  "vr-proto",
+ "vr-remote",
  "vr-search",
  "vr-server",
  "vr-term",

@@ -1,6 +1,5 @@
 ---
 source: crates/vr-ide/src/slash_tests.rs
-assertion_line: 911
 expression: t.backend()
 ---
 " /home/user/DEV/shop                    "
@@ -8,7 +7,7 @@ expression: t.backend()
 "  │> /theme pink                     │  "
 " C│ /theme: pink is not one of       │— "
 " R│ synthwave, dracula, dark, light  │— "
-"  │ /theme synthwave|dr…  Switch th… │  "
+" D│ /theme synthwave|dr…  Switch th… │— "
 " c│ ──────────────────────────────── │  "
 " f│ /theme                           │  "
 " c│ synthwave|dracula|dark|light     │  "
