@@ -12,7 +12,7 @@
 | T9 | Nested folder add asks Replace instead of refusing | fe | T1 (workspace.rs, commands/workspace.rs), T5 (picker add path) | crates/vr-ide/src/{workspace.rs,app_workspace.rs,commands/workspace.rs} + tests | ui | BASE, COST, AC-16 | cargo test -p vr-ide workspace; guard | review | 0 |
 | FR-2 | ai_tests BROWSER env tests independent of the caller's BROWSER | fe | T3 merged | crates/vr-ide/src/ai_tests.rs (main tree) | test | BASE, COST | env BROWSER=x cargo test -p vr-ide --lib ai_tests:: | done | 0 |
 | R* | Remote workspace phase 1: 34 tasks on the board 02_tasks-remote.md (R1–R35, R16 dropped) | be/fe | see that board | see that board | security, ui | see that board | see that board | in progress (R1, R3) | — |
-| T10 | Welcome resource monitor shows disk usage | fe | — (welcome.rs vs T2 later) | crates/vr-ide/src/monitor.rs, crates/vr-ide/src/ui/welcome.rs + tests | ui | BASE, COST, AC-17 | related tests; guard | review | 0 |
+| T10 | Welcome resource monitor shows disk usage | fe | — (welcome.rs vs T2 later) | crates/vr-ide/src/monitor.rs, crates/vr-ide/src/ui/welcome.rs + tests | ui | BASE, COST, AC-17 | related tests; guard | done | 0 |
 | C1 | Almanac engine: lunar calendar, can chi, tiết khí, hoàng đạo, giờ hoàng đạo, xung, nên/kiêng, sayings | fe | — | crates/vr-almanac/** (new crate) + Cargo.toml + tests | — | BASE, COST, AC-18 (engine) | cargo test -p vr-almanac; guard | review | 0 |
 | C2 | Welcome calendar block | fe | C1, T10, T2 (welcome.rs) | crates/vr-ide/src/ui/welcome.rs + tests | ui | BASE, COST, AC-18 | related tests; snapshots | waiting (C1, welcome chain) | 0 |
 | I1 | i18n: string catalog, language setting, /lang, fallback, missing-string test | fe | — (touches many vr-ide files: run after T9, T2, T10 merge) | crates/vr-i18n or vr-ide/src/i18n/**, vr-config settings + tests | ui | BASE, COST, AC-19 | related tests; guard | waiting (vr-ide UI tasks first) | 0 |
@@ -155,3 +155,10 @@
 - 14:04 monitor-last: 14:04 (4 findings: 1 plugin+run-fix disk enforcement, 3 notes). disk: 38G free.
 - 14:06 verdict gate T9 review ✓ CHANGES_REQUESTED (major: AI picker left on the replaced folder after Replace; major: Save all + project-replace refusal untested; minors: refusal label, close-before-swap order). No unsaved-text loss found. Fix round waits for QC T9.
 - 14:06 R8 post-merge ✓ (build, vr-core/fs/search/git tests, guard 0). R8 done: merged into master; worktree target/ deleted. disk: 35G free before delete.
+- 14:07 R8 merged into master a4a0f6e. monitor apply landed e60af2f (rule-checks.sh disk; COST-22 checkable; runs at each checkpoint) — run it from plugin_src until the plugin is updated.
+- 14:07 T10 quick pass 1 DONE (tick lookup only while drawn; resample on path change; 70 tests; guard 0). Re-check by the reviewer.
+- 14:07 T10 quick pass re-check ✓ APPROVED; committed 7b6c577, master merged in; post-merge check by the T10 developer. C1 QC ✓ QC_PASS (xemlicham 2026-11-28 and leap 2028-06-25 match every field; Tết 2026–2028, 2033 match; sayings clean). Waiting for C1 review.
+- 14:08 verdict gate C1 review ✓ APPROVED (minors 1–3 → quick pass; 4 → D62 for C2).
+- 14:08 T7 quick pass 1 DONE (run-changed notice; D58 scroll; 61 tests; guard 0). Re-check by the opus reviewer.
+- 14:09 T7 quick pass re-check ✓ APPROVED. Committed 80e2d87 on its branch; master merged in (e4f01c3, ui/mod.rs auto-merged). Post-merge check by T7's qc.
+- 14:12 T10 post-merge ✓ (70 tests, guard 0). T10 done: merged into master; worktree target/ deleted.

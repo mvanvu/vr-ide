@@ -62,3 +62,4 @@
 - D59 (leader, 13:41; from the R8 review): WorkspaceFs::children takes the root too — children(root, dir, hidden, ignored) — amending 02_plan-remote.md for R17/R22; vr-core gets check_resolved / check_resolved_parent as the one fence-plus-resolved helper (no copies in other crates).
 - D60 (leader, 13:52): Agent-tool worktrees start at the session's start commit (b90dac5), not current master; every new worktree task first fast-forwards to master (clean tree) before working; the leader checks the base at the DONE gate.
 - D61 (leader, 14:00; confirm-on-return): almanac uses the classical rules where sources disagree — trực by solar month (tiết), hỷ thần traditional table (Tây Bắc for Canh, Tây Nam for Tân); UTC+7 for all years (pre-1968 printed calendars may differ by a day).
+- D62 (leader, 14:08; for C2): C2 uses Almanac::try_for_date with the local date and falls back to a 'no almanac' state; never for_date on clock input.
