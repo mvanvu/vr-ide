@@ -75,7 +75,8 @@ fn grid_size_comes_from_the_pixel_size_and_the_cell_size() {
     let m = b.layout().cell;
     assert!(m.width >= 5 && m.height > m.width, "{m:?}");
     // 12 pt at 96 dpi = 16 px, line height 1.2.
-    assert_eq!(m.height, 19);
+    // 16 px * 1.2 rounds to 19, but the cell grows to 20 to hold the tallest Vietnamese letters.
+    assert_eq!(m.height, 20);
     let size = b.size().unwrap();
     assert_eq!(u32::from(size.width), 1000 / m.width);
     assert_eq!(u32::from(size.height), 700 / m.height);
@@ -428,7 +429,7 @@ fn resize_relays_the_grid_and_scale_grows_the_cells() {
     assert_eq!(b.take_damage(), vec![PixelRect::new(0, 0, 600, 400)]);
     b.resize(600, 400, 2.0).unwrap();
     let big = b.layout();
-    assert_eq!(big.cell.height, 38);
+    assert_eq!(big.cell.height, 40);
     assert!(big.cell.width >= 2 * small.cell.width - 1);
     assert_eq!(u32::from(big.cols), 600 / big.cell.width);
     // A cell drawn after the change lands in the new grid.
@@ -829,4 +830,96 @@ fn a_hollow_block_cursor_is_an_outline() {
         RED,
         "inside stays"
     );
+}
+
+/// The pixels of the cell at (col, row) in rows `0..rows` from its top, row by row.
+fn cell_rows(b: &PixelBackend, col: u16, row: u16, rows: u32) -> Vec<Rgb> {
+    let rect = b.layout().cell_rect(col, row, 1);
+    (rect.y..rect.y + rows.min(rect.height))
+        .flat_map(|y| (rect.x..rect.right()).map(move |x| (x, y)))
+        .map(|(x, y)| b.canvas().pixel(x, y))
+        .collect()
+}
+
+/// The first row (from the cell top) of the cell at (col, row) that holds ink.
+fn first_ink_row(b: &PixelBackend, col: u16, row: u16) -> u32 {
+    let rect = b.layout().cell_rect(col, row, 1);
+    (rect.y..rect.bottom())
+        .find(|&y| (rect.x..rect.right()).any(|x| b.canvas().pixel(x, y) != BG))
+        .map_or(rect.height, |y| y - rect.y)
+}
+
+/// The user's bug (V1): a letter with two stacked marks lost its tone mark ("bấm" showed as
+/// "bâm"), because the default monospace font has no precomposed glyph for it and does not stack
+/// the decomposed tone on the circumflex; the tone landed in the next cell and was clipped, so the
+/// cell was pixel for pixel the one of the letter without the tone.
+#[test]
+fn stacked_vietnamese_marks_differ_from_the_lower_mark_alone() {
+    let pairs = [
+        ("a", "â", "ấ"),
+        ("a", "â", "ầ"),
+        ("a", "â", "ẩ"),
+        ("a", "â", "ẫ"),
+        ("a", "â", "ậ"),
+        ("a", "ă", "ắ"),
+        ("a", "ă", "ẳ"),
+        ("e", "ê", "ế"),
+        ("e", "ê", "ể"),
+        ("e", "ê", "ễ"),
+        ("o", "ô", "ỗ"),
+        ("o", "ô", "ố"),
+        ("A", "Â", "Ấ"),
+        ("A", "Ă", "Ẳ"),
+        ("E", "Ê", "Ế"),
+        ("O", "Ô", "Ổ"),
+    ];
+    let white = Color::Rgb(255, 255, 255);
+    for config in [
+        TWELVE_PT,
+        FontConfig::default(),
+        FontConfig {
+            line_height: 1.0,
+            ..FontConfig::default()
+        },
+        FontConfig {
+            size_pt: 20.0,
+            line_height: 1.0,
+            ..FontConfig::default()
+        },
+    ] {
+        let m = fonts(&config).metrics();
+        let mut b = PixelBackend::new(fonts(&config), palette(), 50 * m.width, 4 * m.height);
+        for (i, (base, plain, stacked)) in pairs.iter().enumerate() {
+            let col = i as u16 * 3;
+            let before = b.canvas().clone();
+            b.draw(
+                [
+                    (col, 1, &cell(base, white, Color::Reset)),
+                    (col + 1, 1, &cell(plain, white, Color::Reset)),
+                    (col + 2, 1, &cell(stacked, white, Color::Reset)),
+                ]
+                .into_iter(),
+            )
+            .unwrap();
+            let three = b.layout().cell_rect(col, 1, 3);
+            assert!(
+                changed(&before, b.canvas())
+                    .iter()
+                    .all(|&(x, y)| three.contains(x, y)),
+                "{stacked}: ink stays in its cells"
+            );
+            // The rows above the letter's body hold its marks.
+            let marks = first_ink_row(&b, col, 1);
+            assert!(marks > 0, "{config:?}: {base} leaves room for marks");
+            assert!(
+                first_ink_row(&b, col + 2, 1) < marks,
+                "{config:?}: {stacked} has marks above its body"
+            );
+            assert_ne!(
+                cell_rows(&b, col + 1, 1, marks),
+                cell_rows(&b, col + 2, 1, marks),
+                "{config:?}: {stacked} differs from {plain} above the letter's body"
+            );
+        }
+    }
 }
