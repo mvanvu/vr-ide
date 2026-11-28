@@ -14,7 +14,7 @@
 //!   quit and at most [`SAVE_DELAY`] + 2 × [`CHECK_EVERY`] after a change.
 //! - A file that is not a regular file of the user's, writable by others or over
 //!   [`MAX_BYTES`] is ignored; one that does not parse is kept as [`BAD_FILE`]. Both give one
-//!   notice and open the home folder. Counts are capped and numbers clamped on load; roots go
+//!   notice and start without a folder. Counts are capped and numbers clamped on load; roots go
 //!   through the workspace's folder rules and tabs open only regular files inside a root.
 //!
 //! # The AI panel's section
@@ -140,7 +140,7 @@ pub struct AiSession {
     pub session_id: String,
 }
 
-/// The home folder (`$HOME` when absolute), where `--session` opens without a session.
+/// The home folder (`$HOME` when absolute): where a terminal starts without a workspace folder.
 pub fn home_dir() -> Option<PathBuf> {
     std::env::var_os("HOME")
         .filter(|h| !h.is_empty())
@@ -165,8 +165,9 @@ pub struct Restore {
 }
 
 /// Takes the lock and reads the session kept in `dir`; without one (or with a file that is
-/// ignored or unreadable) the workspace is `home` alone.
-pub fn start(dir: &Path, home: &Path) -> Started {
+/// ignored or unreadable) the workspace has no folder (D1); a session saved without a folder
+/// starts without one again (AC-4).
+pub fn start(dir: &Path) -> Started {
     let file = dir.join(SESSION_FILE);
     let mut notices = Vec::new();
     let mut other_window = false;
@@ -197,21 +198,23 @@ pub fn start(dir: &Path, home: &Path) -> Started {
         Loaded::Ignored(reason) => {
             notices.push((
                 NoticeLevel::Error,
-                format!("Session file ignored ({reason}); opened ~/"),
+                format!("Session file ignored ({reason}); started without a folder"),
             ));
             None
         }
         Loaded::Corrupt { line, handle } => {
             let at = line.map(|l| format!(" (line {l})")).unwrap_or_default();
             let text = if lock.is_none() {
-                format!("Session file unreadable{at}; opened ~/")
+                format!("Session file unreadable{at}; started without a folder")
             } else {
                 match keep_bad(&file, &handle) {
                     Ok(()) => {
-                        format!("Session file unreadable{at}; opened ~/, kept it as {BAD_FILE}")
+                        format!(
+                            "Session file unreadable{at}; started without a folder, kept it as {BAD_FILE}"
+                        )
                     }
                     Err(e) => format!(
-                        "Session file unreadable{at}; opened ~/ (cannot keep it as {BAD_FILE}: {e})"
+                        "Session file unreadable{at}; started without a folder (cannot keep it as {BAD_FILE}: {e})"
                     ),
                 }
             };
@@ -219,12 +222,11 @@ pub fn start(dir: &Path, home: &Path) -> Started {
             None
         }
     };
-    let home = home.canonicalize().unwrap_or_else(|_| home.to_path_buf());
-    let (workspace, refused) = match session.as_ref().filter(|s| !s.roots.is_empty()) {
-        Some(s) => Workspace::from_paths(&s.roots)
-            .unwrap_or_else(|_| (Workspace::single(home.clone()), Vec::new())),
-        None => (Workspace::single(home), Vec::new()),
-    };
+    // `from_paths` refuses only an empty list: no folder saved is no folder now.
+    let (workspace, refused) = session
+        .as_ref()
+        .and_then(|s| Workspace::from_paths(&s.roots).ok())
+        .unwrap_or_else(|| (Workspace::empty(), Vec::new()));
     for e in refused {
         if !matches!(e, WorkspaceError::Duplicate { .. }) {
             notices.push((NoticeLevel::Warning, e.to_string()));
@@ -422,7 +424,8 @@ fn terminal_dir(app: &App, f: &Path) -> PathBuf {
         .iter()
         .map(|r| r.path.clone())
         .find(|p| p.is_dir())
-        .unwrap_or_else(|| app.workspace.primary().path.clone())
+        .or_else(|| app.workspace.primary().map(|r| r.path.clone()))
+        .unwrap_or_else(|| app.work_dir())
 }
 
 fn shown_name(app: &App, p: &Path) -> String {
@@ -754,7 +757,7 @@ pub fn snapshot(app: &App) -> Session {
             .and_then(|pid| std::fs::read_link(format!("/proc/{pid}/cwd")).ok())
             .or_else(|| tab.cwd.clone())
             .filter(|d| utf8(d))
-            .unwrap_or_else(|| app.workspace.primary().path.clone());
+            .unwrap_or_else(|| app.work_dir());
         folders.push(dir);
     }
     Session {

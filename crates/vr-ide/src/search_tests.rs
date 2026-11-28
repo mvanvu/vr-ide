@@ -514,7 +514,7 @@ fn project_replace_preview_and_confirm() {
     // The open file's change is one undo step.
     app.set_active(ci);
     app.focus = Focus::Editor;
-    crate::app_tests::space_i(&mut app);
+    crate::app_tests::ctrl_i(&mut app);
     app.handle_key(ctrl('z'));
     assert_eq!(app.docs[ci].buffer.text().to_string(), "foo c\n");
     assert!(!app.docs[ci].buffer.history().can_undo());
@@ -555,7 +555,7 @@ fn project_replace_never_writes_behind_a_tab() {
         .unwrap();
     app.set_active(bi);
     app.focus = Focus::Editor;
-    crate::app_tests::space_i(&mut app);
+    crate::app_tests::ctrl_i(&mut app);
     typ(&mut app, "mine ");
     let ci = app
         .docs
@@ -810,7 +810,7 @@ fn narrow_click_on_result_gives_keys_to_the_editor() {
     app.handle_key(key(KeyCode::Esc));
     assert_eq!(app.focus, Focus::Editor);
     app.handle_key(key(KeyCode::End));
-    crate::app_tests::space_i(&mut app);
+    crate::app_tests::ctrl_i(&mut app);
     typ(&mut app, "X");
     assert!(
         app.active_doc()
@@ -1089,7 +1089,7 @@ fn quit_is_refused_while_a_replace_runs() {
     let (d, mut app, hold, names) = held_apply(40, 0);
     app.open_path(Path::new("f000.txt")).unwrap();
     app.focus = Focus::Editor;
-    crate::app_tests::space_i(&mut app);
+    crate::app_tests::ctrl_i(&mut app);
     app.handle_key(key(KeyCode::Char('x')));
     app.run_command("app.quit", crate::commands::CmdArgs::None);
     assert!(!app.quit, "quit during a replace");
@@ -1269,7 +1269,7 @@ fn tab_opened_during_a_replace_is_never_written() {
     let (d, mut app, hold, names) = held_apply(40, 0);
     app.open_path(Path::new("f005.txt")).unwrap();
     app.focus = Focus::Editor;
-    crate::app_tests::space_i(&mut app);
+    crate::app_tests::ctrl_i(&mut app);
     app.handle_key(key(KeyCode::Char('x')));
     let i = app.active;
     hold.store(usize::MAX, Ordering::SeqCst);
@@ -1287,11 +1287,11 @@ fn tab_opened_during_a_replace_is_never_written() {
 
 /// Renames `rel` in the explorer to `name` (F2 prompt).
 fn explorer_rename(app: &mut App, rel: &str, name: &str) {
-    let target = app.root().join(rel);
+    let target = app.root().unwrap().join(rel);
     app.explorer.visible = true;
     crate::commands::explorer::ensure_loaded(app);
     for a in target.ancestors().collect::<Vec<_>>().into_iter().rev() {
-        if a.starts_with(app.root()) && a != target && !app.explorer.expanded.contains(a) {
+        if a.starts_with(app.root().unwrap()) && a != target && !app.explorer.expanded.contains(a) {
             app.explorer.expand(a).unwrap();
         }
     }

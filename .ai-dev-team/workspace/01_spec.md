@@ -1,200 +1,63 @@
----
-has_ui: true            # a new window frontend: text rendering, input, IME
+# Spec — run 7: empty start, Add workspace, AI folder choice, AI exit screen
+
+has_ui: true (terminal UI and native window; USER-3: no mockup round, design QA on the real build)
 security_sensitive: false
-approved: pending (builder check done 2026-11-28)
----
 
-# Native window for vr-ide — design
+## Goal
+Opening vr-ide from the desktop icon without a saved session shows an empty welcome screen with an
+"Add workspace" button instead of opening the home folder. The AI panel lets the user choose the
+folder a new session runs in. Ending an agent with ctrl+c no longer leaves a blank AI tab.
 
-Date: 2026-11-28. Status: draft, waiting for the user's approval.
+## Decisions (user, 11:33)
+- D1: `--session` with a saved session restores it as today; with no saved session (or an unreadable
+  one) it starts with **no workspace folder** and the welcome screen. Plain `vr-ide`, `vr-ide <dir>`
+  are unchanged (cwd / the given paths).
+- D2: The "Add workspace" button opens the command line prefilled with `/ws open ` (path completion
+  as today). Works in the window and `--tui`.
+- D3 (leader reading, decisions.md): the AI picker gets a folder step after the tool step, listing the
+  workspace folders plus `+ Add folder…` (prefills `/ws add `; the session starts there once added).
+  With exactly one folder the step is skipped. With none, the picker shows only `+ Add folder…`.
 
-## Intent and why
+## Acceptance criteria
+- AC-1: `vr-ide --session` (window and `--tui`) with no `session.toml` opens with zero workspace
+  folders: welcome screen shown, window title without a folder name, explorer empty with a hint;
+  no crash and no panic anywhere a root is expected (`Workspace::primary` callers).
+- AC-2: The welcome screen shows an "Add workspace" button (mouse click and a key from the welcome
+  screen's key list); activating it opens the command line with `/ws open ` and the cursor at the end.
+- AC-3: In the empty state, `/ws open <dir>`, `/ws open <x>.vr-workspace`, `/ws add <dir>` and a recent
+  workspace row each give a working workspace without the "Switching workspace closes…" question when
+  nothing runs. Features that need a folder (search, git, AI session, new terminal folder, `/run`)
+  either work from the home folder (terminal: home) or say in one notice that a folder must be added
+  first; none panics.
+- AC-4: A `--session` window that starts empty saves a session with zero folders; the next start
+  restores the empty state (welcome). A session with folders restores as today (regression).
+- AC-5: Starting an AI session (`ctrl+f12`, `+`, `/ai`, `/ai <tool>`) with two or more workspace folders
+  asks for the folder after the tool; the session's cwd is that folder; the tab shows which folder when
+  several are open. One folder: no extra step (regression). Zero: only `+ Add folder…`.
+- AC-6: Bug — an agent (claude) ended with ctrl+c (twice, as claude requires) in the AI panel keeps
+  its last screen and shows the exit line ("Enter to restart…") as the README states; the tab is never
+  blank. Holds in the window and in `--tui`. Reproduced before the fix.
+- AC-7: README / docs describe the empty start, the Add workspace button and the folder step.
 
-vr-ide is a ratatui TUI. On the desktop it runs inside GNOME Terminal (the `.desktop` entry runs
-`gnome-terminal --title=vr-ide -- vr-ide --session`). The user wants:
-
-1. vr-ide to run on its own, with no terminal emulator underneath, so it can later run the same
-   way on Linux, macOS and Windows.
-2. Full freedom over the keymap: today GNOME Terminal (VTE) keeps its own shortcuts and does not
-   speak the kitty keyboard protocol, so chords like `ctrl+shift+<letter>`, `ctrl+/`, `ctrl+[`,
-   `ctrl+h` vs Backspace are merged or lost (`event_loop::legacy_unreachable`).
-
-## Goals
-
-- `vr-ide` opens its own native window when a display is available; the whole IDE (editor,
-  explorer, embedded terminals, AI panel, dialogs) works in it exactly as in the terminal.
-- Every key chord the OS delivers to an application reaches vr-ide with full modifiers; the
-  "keys this terminal cannot send" startup notice never appears in the window.
-- Vietnamese input through the system input method (IBus/Fcitx with Bamboo/Unikey on Linux, the
-  OS IME on macOS/Windows) works in the editor, prompts and embedded terminals, with the
-  composing text shown at the cursor.
-- The desktop launcher runs vr-ide directly; GNOME Terminal is no longer needed.
-- The TUI stays: `vr-ide --tui`, and automatically when there is no display (SSH).
-
-## Non-goals
-
-- The Windows port itself (Unix-only code: `rustix`, process groups, 0600 files, PTY handling).
-  It is a separate project after this one. This work only keeps the new window code free of
-  Unix-only APIs so it does not add to that port.
-- A general-purpose terminal application (`vr-terminal` as approach B). The name can be used for
-  this window if the user wants.
-- Ligatures, images in the terminal, tabs as OS windows, several windows per process.
-
-## Anti-goals (failure even if it "works")
-
-- Keys behaving differently between the window and `--tui` for chords both can deliver.
-- Typing lag: a key press shows on screen within one frame (target ≤ 16 ms on this machine at
-  its normal resolution; best effort, measured by the spike below).
-- Broken Vietnamese: diacritics drawn in the wrong cell, double-typed letters with Telex, or the
-  IME's composing text inserted twice.
-- The window version needing GNOME or GTK to run.
-- Losing unsaved work on a window close: closing the window goes through the same quit path as
-  `ctrl+q` (dirty-buffer prompt, running-terminal prompt, recovery).
-
-## Constraints
-
-- One binary. The window is a cargo feature `window` (on by default), independent of
-  `login-window`: it builds on a machine with no display and needs no GTK. "No GTK" is about the
-  main window: the login window (separate process, feature `login-window`) still uses
-  WebKitGTK on Linux; a build with `--no-default-features --features window` has no GTK at all.
-- Linux: X11 and Wayland, no GTK/GNOME library for the main window.
-- Dependencies: versions at least two weeks old, pinned as in run 5 (D74).
-- The existing test suite (insta snapshots on `TestBackend`, `App::handle_key` tests) keeps
-  working unchanged: the app core does not learn about the window.
-
-## Approaches (the user picked A on 2026-11-27)
-
-- **A. Own window, own ratatui backend (chosen).** `winit` window, a ratatui `Backend` that draws
-  the cell grid into the window, keys taken straight from the OS. Most control, one app on every
-  OS; we own text drawing, IME, clipboard, DPI.
-- B. `vr-terminal`: a separate terminal emulator (winit + alacritty_terminal) running vr-ide via
-  the kitty protocol. Rewrites a terminal, two layers, keys still pass through an encoding.
-- C. Require a cross-platform terminal (WezTerm, Alacritty, kitty). Cheapest, keeps an external
-  dependency and its shortcuts.
-
-## How the code splits today (findings)
-
-- The app core takes crossterm events: `App::handle_key(KeyEvent)`, `handle_mouse(MouseEvent)`,
-  `handle_paste(&str)`, `on_resize()`; drawing is `ui::render(frame, app)`;
-  `event_loop::run<B: Backend>` is already generic over the ratatui backend.
-- Terminal-only calls are few and in two files: `main.rs` (raw mode, alternate screen, mouse
-  capture, bracketed paste, title, kitty flags, `restore_terminal` in the panic hook) and
-  `event_loop.rs` (cursor shape, title, `event::poll/read`). The clipboard falls back to OSC 52
-  on stdout (`clipboard.rs`).
-- Embedded terminals (vr-term, alacritty_terminal) are drawn as ratatui cells and encode keys to
-  PTY bytes from `KeyEvent` — both unchanged by a new frontend.
-- `tao` is already a dependency, but only for the login window (separate process, GTK on Linux).
-
-## Decided parts of the how (designer's calls, for the user to check)
-
-### Frontend split
-
-- Threading (designer's call after review): winit owns the main thread (`ApplicationHandler`).
-  `event_loop::run` is split into a `step(app, events, now)` function (handle the events,
-  background pass, draw if needed, report the next wake time); the crossterm loop becomes
-  `poll → read → step`, and the winit handler calls `step` from its callbacks. `App` stays on
-  the main thread; background threads wake the loop through an `EventLoopProxy`. No `Send`
-  requirement is added to `App`.
-
-- A small `Frontend` seam in `vr-ide`: `set_title`, `set_cursor_shape`, `set_ime_position`,
-  `wake` (from background threads), and the event source. Two implementations: the existing
-  crossterm one (moved, not rewritten) and the window one in a new module `window/`.
-- The window translates OS events into the same crossterm types the app already takes
-  (`KeyEvent` with `KeyEventKind` and full modifiers, `MouseEvent` in cell coordinates, paste,
-  resize). The app core, keymap parser, terminal key encoding and all tests stay as they are.
-- In the window, `chord_from_key` runs with `enhanced = true`; `legacy_unreachable` warnings are
-  not shown. The keymap defaults do not change: bindings on chords the TUI cannot deliver simply
-  start working in the window; a chord both can deliver behaves the same in both.
-- Bell and OSC 9/777 from embedded programs keep today's handling (AI attention mark and
-  notice); in addition the window asks for attention (`request_user_attention`, the taskbar
-  hint) when it is not focused.
-- Embedded PTYs get the cell size in pixels with the cell grid on resize (`TIOCSWINSZ`
-  `ws_xpixel`/`ws_ypixel`).
-
-### Window and drawing
-
-- Window: `winit` (X11 + Wayland on Linux, AppKit, Win32). Not `tao`: it pulls GTK on Linux,
-  which is what the user wants to drop. The login window stays on tao/wry in its own process.
-- Wayland on GNOME has no server-side title bars: winit's client-side decorations
-  (`sctk-adwaita` feature) draw the title bar. X11 and Wayland are both supported; the app id /
-  WM_CLASS is `vr-ide` so the desktop groups the window with its launcher.
-- Drawing: CPU, `softbuffer` for the pixel buffer + `cosmic-text`/`swash` for shaping and glyph
-  rasterising (font fallback, combining marks for Vietnamese, emoji, wide CJK cells). Glyphs are
-  cached per (char, style, size). Only cells ratatui reports as changed are redrawn. A GPU path
-  (wgpu) is not needed for a cell grid and adds driver risk; it can be added later behind the
-  same backend if profiling asks for it.
-- The grid: cell size from the font's advance and line height; the window size in pixels gives
-  the grid size in cells; leftover pixels are padding in the background colour. HiDPI: scale
-  factor from winit, font size in points × scale.
-- Colours: ratatui `Color::Rgb` as is; the 16 named and 256 indexed colours from a palette in the
-  theme (the current themes already use Rgb in most places).
-- Cursor: block / bar / underline drawn by the backend, blinking like today's
-  `BlinkingBar`/`SteadyBlock` choice.
-
-### Input
-
-- Keys: winit's logical key + physical key + modifiers → `KeyEvent`. For `ctrl`/`alt` chords
-  the logical key is used when it is a Latin letter or ASCII symbol, else the physical key's US
-  name (so chords work on non-Latin layouts, as kitty's alternate keys do); key repeat as
-  `KeyEventKind::Repeat`, release as `Release` (as with the kitty flags today, so held quit/close
-  keys still cannot confirm themselves).
-- IME: enabled on the window; the composing (preedit) text is drawn underlined at the cursor cell
-  and is not sent to the app until committed. While the IME is composing, raw key events are
-  not sent; committed text goes in as one key event per character (so an embedded terminal
-  gets its UTF-8 bytes and the editor's normal typing path runs). Without an active
-  composition, keys go in as key events as usual. The IME candidate window is placed at the cursor
-  via `set_ime_cursor_area` every frame the cursor moves.
-- Mouse: pixel position → cell; buttons, drag, wheel (line steps, pixel deltas accumulated into
-  lines).
-- Clipboard: `arboard` as today (it does not need a terminal); the OSC 52 fallback is only for
-  the TUI.
-- Window close button = the `ctrl+q` quit path.
-
-### Launch
-
-- `vr-ide` (any arguments) opens the window when the `window` feature is built and a display is
-  present (Linux: `WAYLAND_DISPLAY` or `DISPLAY` set; macOS/Windows: always). Otherwise it runs
-  the TUI as today.
-- `vr-ide --tui` forces the terminal UI.
-- Started from a terminal, the window process stays in the foreground of that shell; the user
-  adds `&` to keep the shell. The desktop launcher runs `vr-ide --session` directly.
-- `--install-desktop` writes the new form: `Exec=<exe> --session`, `Terminal=false`,
-  `StartupWMClass=vr-ide`, the same icon and marker. An existing entry that carries vr-ide's
-  marker (`desktop::is_ours`) and still has the gnome-terminal form is rewritten on the first
-  window start, with a notice saying so; an entry without the marker is never touched.
-- A window close or SIGTERM while a dialog is open goes through the same quit path (the dialog
-  is closed first).
-
-### Settings
-
-- `font_family` (default: the fontconfig `monospace` match on Linux, Menlo on macOS, Consolas on
-  Windows; no bundled font), `font_size` (points, default 11), `line_height` (default 1.2). A
-  family that is not found gives a warning and the default.
-  Read on start and on settings reload; a change re-lays the grid.
-- The theme gets an optional 16-colour palette; without it a built-in palette is used.
-
-### Keys the OS keeps
-
-- Keys the OS or desktop shell grabs before any app (`super`, `alt+tab`, GNOME's
-  `ctrl+alt+arrows`, macOS `cmd+q`/`cmd+tab`) still cannot reach vr-ide. `docs/keymap.md` lists
-  them per OS.
-
-### Order of work
-
-- First a spike task: open a winit window, draw a full screen of text with softbuffer +
-  cosmic-text at the machine's resolution, measure full redraw and one-line change times, and
-  type Vietnamese through IBus. If a full redraw cannot stay under ~16 ms, the plan switches the
-  drawing to a GPU path before building on it.
-
-## Left to the builder
-
-- Exact crate versions (winit 0.30.x, softbuffer, cosmic-text) and their two-week age check.
-- Glyph cache size, damage tracking details, frame pacing (draw on event or wake, no busy loop;
-  background threads wake the event loop through an `EventLoopProxy`).
-- How `poll_interval`'s fast polling for running programs maps to winit (`ControlFlow::WaitUntil`).
-- Wide characters and combining marks in cells: follow ratatui's cell symbols (a cell may hold
-  a grapheme cluster).
-- Tests: unit tests for key translation (table of winit key → `KeyEvent`), mouse pixel → cell,
-  grid size from window size, preedit handling; one headless render test that draws a small
-  buffer into a pixel buffer and checks a few pixels. Manual check list for X11, Wayland and
-  IBus-Bamboo Telex.
+## Scope change (user, after start)
+- AC-8: A folder picker popup drawn in the IDE (window and --tui): starts in the home folder (or the
+  active workspace folder's parent when there is one), lists sub-folders (hidden ones behind a toggle),
+  up/down + enter to go in, backspace / `..` to go up, typing filters the list, a path can be typed
+  or pasted, "Open this folder" (and a key) picks the current folder, esc cancels; mouse click and
+  wheel work; unreadable folders show a notice row, never panic. Welcome "Add workspace" opens it and
+  opens the picked folder as the workspace (same rules as `/ws open`); the AI picker's
+  "+ Add folder…" opens it and adds the folder (`/ws add` rules) then starts the session there.
+  AC-2's action becomes this popup (D5).
+- AC-9: The welcome screen shows an AI button (click + listed key) that opens the AI picker (D6); with
+  no `ai_tools` on PATH it shows the same notice as `ctrl+f12`.
+- AC-10: The AI panel has its own colours (D7): its screen background, default text, tab bar and border
+  differ from the terminal panel's in every built-in theme (light and dark), contrast ≥ 4.5:1 for
+  default text; switching theme updates both; a user theme without the new keys still loads.
+- AC-11: The welcome screen shows an SSH button (click + listed key) opening the existing SSH: Connect to Host list (D8); a connection made from there opens in the terminal panel as today, also with zero workspace folders.
+- AC-12: Right-click on an AI tab shows the account menu (D14); choosing an account restarts that tab on it with its continue arguments, the tab label shows the new account (`2 claude@work`), the session's other tabs are untouched; window and --tui (mouse).
+- AC-13: The right-click menu shows the tab's full usage (both windows, percent, reset times — same data as /ai usage) and each account row its last known usage (D15); codex and others show 'does not report usage'.
+- AC-10 (reshaped by D21): terminal panel and AI panel use the active IDE theme's colours (background, text, ANSI palette, cursor, selection) in every built-in theme, updated live on theme switch; the AI panel differs from the terminal only by its accent (tab bar, border); default text contrast ≥ 4.5:1; a user theme without new keys still loads.
+- AC-14 (D22): ctrl+shift+s opens content search scoped to the active workspace folder (all folders when none is active); ctrl+shift+r opens replace with the same scope; space space in read mode opens go-to-file; ctrl+w closes the active terminal when the terminal panel has focus, else the active file tab; ctrl+n opens a new terminal when the terminal panel has focus, else a new file in the current folder; with zero folders search/replace/new file give the add-a-folder notice. Window and kitty-protocol terminals.
+- AC-15 (D29, D30): read mode `space space` opens go-to-file and nothing else; `ctrl+i` enters edit mode, `space i` no longer does; hints and the read-mode notice name the new keys.
+- AC-16 (D31): adding a folder nested in (or containing) existing workspace folders asks Replace / Cancel instead of refusing; Replace swaps the roots with the switch rules (running terminals/agents named and asked, unsaved files asked), Cancel changes nothing; works from /ws add, the folder picker and the AI picker's + Add folder….
+- AC-14b (D44): ctrl+f/ctrl+r find/replace in the open file; ctrl+shift+f workspace search; ctrl+shift+r workspace replace; ctrl+s save; ctrl+shift+s Save As.

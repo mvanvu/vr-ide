@@ -7,7 +7,7 @@ expression: t.backend()
 "  │> sa                              │  "
 "  │ Save  file.save           ctrl+s │  "
 "  │ Save (overwrite)                 │  "
-"  │ Save As  file.save_as            │  "
+"  │ Save As             ctrl+shift+s │  "
 "  │ Workspace: Save As…              │  "
 "  │ ──────────────────────────────── │  "
 "  │                                  │  "
