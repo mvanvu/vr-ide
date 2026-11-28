@@ -418,11 +418,107 @@ fn place_remote_hooks_are_quiet_until_a_connect_runs() {
     let (app, server) = remote_app(dir.path());
     assert!(!crate::remote::busy(&app));
     // The host shown later in the status bar comes from the server's own report.
-    let place = match &app.place {
+    let place = match app.place.get() {
         place::Place::Remote(r) => r,
         place::Place::Local(_) => unreachable!(),
     };
     assert!(!place.host().is_empty());
     drop(app);
     server.handle.kill();
+}
+
+// ---- fix round 1: entry points beside the dispatchers ---------------------------------------
+
+/// A window with no folder, as the welcome screen shows it.
+fn empty_app() -> App {
+    App::with_workspace(
+        crate::workspace::Workspace::empty(),
+        vr_config::Keymap::load(None).0,
+        vr_config::Settings::default(),
+        Box::new(crate::clipboard::MemoryClipboard::new()),
+    )
+}
+
+#[test]
+fn place_remote_welcome_recent_row_opens_nothing_local() {
+    let dir = tempfile::tempdir().unwrap();
+    let local = dir.path().join("web");
+    std::fs::create_dir_all(&local).unwrap();
+    let mut app = empty_app();
+    app.recent_workspaces.push(vr_config::RecentWorkspace {
+        file: None,
+        roots: vec![local.clone()],
+    });
+    let (place, _server) = server_place();
+    app.become_remote(place).unwrap();
+    let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
+    t.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+    // A row that is drawn must refuse; a row that is not drawn cannot be clicked.
+    let hit = app
+        .welcome_hits
+        .iter()
+        .find(|(_, h)| *h == crate::ui::welcome::WelcomeHit::Recent(0))
+        .map(|(r, _)| *r);
+    if let Some(r) = hit {
+        for kind in [
+            crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            crossterm::event::MouseEventKind::Up(crossterm::event::MouseButton::Left),
+        ] {
+            app.handle_mouse(crossterm::event::MouseEvent {
+                kind,
+                column: r.x,
+                row: r.y,
+                modifiers: crossterm::event::KeyModifiers::NONE,
+            });
+        }
+        assert!(
+            notices(&app).contains(&refused("Opening a recent workspace")),
+            "{}",
+            notices(&app)
+        );
+    }
+    assert!(app.workspace.paths().is_empty(), "no local root opened");
+    assert!(app.dialog.is_none());
+}
+
+#[test]
+fn place_remote_replace_open_refuses_the_project_replace() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, _server) = remote_app(dir.path());
+    // No file open: ctrl+r is the project replace.
+    app.run_command("find.replace_open", CmdArgs::None);
+    assert!(!app.search.replace_mode, "no replace row in Project scope");
+    assert!(
+        notices(&app).contains(&refused("Replace in files")),
+        "{}",
+        notices(&app)
+    );
+}
+
+#[test]
+fn place_remote_scope_switch_drops_the_file_replace_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.txt");
+    std::fs::write(&path, "a\n").unwrap();
+    let (mut app, _) = test_app(dir.path());
+    app.open_path(&path).unwrap();
+    crate::app_tests::ctrl_i(&mut app);
+    let (place, _server) = server_place();
+    app.become_remote(place).unwrap();
+    // File scope keeps its replace row: it edits the buffer only.
+    app.run_command("find.replace_open", CmdArgs::None);
+    assert!(app.find.replace_mode, "file-scope replace stays usable");
+    assert!(
+        !notices(&app).contains("SSH workspace"),
+        "{}",
+        notices(&app)
+    );
+    // ctrl+f in the box: Project scope, where the row would replace in files.
+    app.run_command("find.open", CmdArgs::None);
+    assert!(app.find.project(), "the scope switched");
+    assert!(
+        !app.search.replace_mode,
+        "the replace row does not carry over"
+    );
+    assert!(notices(&app).contains(&refused("Replace in files")));
 }

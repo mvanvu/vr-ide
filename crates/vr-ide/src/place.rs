@@ -81,8 +81,21 @@ impl Place {
     }
 }
 
+/// The place as `App` holds it: anyone reads it, only [`App::become_remote`] changes it (arming
+/// the fence first), and nothing sets it back to local.
+#[derive(Default)]
+pub struct PlaceSlot(Place);
+
+impl PlaceSlot {
+    pub fn get(&self) -> &Place {
+        &self.0
+    }
+}
+
 /// What stays usable on the local disk while the fence is armed: vr-ide's own config and
 /// state folders (settings, keymap, themes, recovery, recent lists, the ssh login tab's cwd).
+/// vr-ide keeps no cache folder (vr-config has no cache path), so none is allowed: an allowed
+/// folder nothing uses would only widen what a server path may reach.
 pub fn fence_allowed() -> Vec<PathBuf> {
     vec![vr_config::config_dir(), vr_config::state_dir()]
 }
@@ -99,16 +112,16 @@ pub enum BecomeRemoteError {
 impl App {
     /// The workspace file system of this window: the local disk, or the server's.
     pub fn fs(&self) -> Arc<dyn WorkspaceFs> {
-        self.place.fs()
+        self.place.0.fs()
     }
 
     /// The connection of a remote window.
     pub fn remote(&self) -> Option<&Remote> {
-        self.place.remote()
+        self.place.0.remote()
     }
 
     pub fn is_remote(&self) -> bool {
-        self.place.is_remote()
+        self.place.0.is_remote()
     }
 
     /// Turns this window into an SSH workspace, once. Arms the process fence when
@@ -125,7 +138,7 @@ impl App {
         if FENCE_ENABLED {
             vr_core::fence::arm(fence_allowed());
         }
-        self.place = Place::Remote(Box::new(place));
+        self.place.0 = Place::Remote(Box::new(place));
         // What the window learnt about the local disk is not the server's.
         self.monitor.branch = None;
         self.dirty = true;

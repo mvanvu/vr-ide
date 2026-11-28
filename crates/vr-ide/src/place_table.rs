@@ -19,10 +19,10 @@ pub enum Where {
 
 use Where::{Any, LocalOnly, RemoteOk};
 
-const REPLACE_FILES: Where = LocalOnly("Replace in files");
+pub const REPLACE_FILES: Where = LocalOnly("Replace in files");
 const AI_CHANGES: Where = LocalOnly("AI change review");
 const WORKSPACE_FILE: Where = LocalOnly("Saving a workspace file");
-const RECENT_WORKSPACES: Where = LocalOnly("Opening a recent workspace");
+pub const RECENT_WORKSPACES: Where = LocalOnly("Opening a recent workspace");
 /// AC-R19: a remote window opens no plain `ssh` tab.
 const PLAIN_SSH: Where = LocalOnly("A plain SSH tab");
 

@@ -402,15 +402,18 @@ fn switch_scope(app: &mut App) {
             if app.needs_folder("Search in Project") {
                 return;
             }
+            // A remote window replaces in no files yet (SEC-R8): the row stays in File scope.
+            let replace_mode =
+                app.find.replace_mode && app.place_allows(crate::place_table::REPLACE_FILES);
             let s = &mut app.search;
             let changed = s.input.text() != app.find.input.text()
                 || s.replace.text() != app.find.replace.text();
             s.input.set(app.find.input.text());
             s.replace.set(app.find.replace.text());
-            s.replace_mode = app.find.replace_mode;
+            s.replace_mode = replace_mode;
             s.field = match app.find.field {
-                Field::Find => super::search::Field::Query,
-                Field::Replace => super::search::Field::Replace,
+                Field::Replace if replace_mode => super::search::Field::Replace,
+                _ => super::search::Field::Query,
             };
             app.find.scope = Scope::Project;
             s.visible = true;

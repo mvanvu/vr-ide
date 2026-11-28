@@ -256,7 +256,7 @@ pub struct App {
     /// writes the session.
     pub session: Option<crate::session::Keeper>,
     /// Where the workspace lives: the local disk, or a server after the connect (SEC-R8).
-    pub place: crate::place::Place,
+    pub place: crate::place::PlaceSlot,
     /// The remote overlays and connect state ([`crate::remote`]).
     pub remote_ui: crate::remote::RemoteUi,
 }
@@ -1684,6 +1684,10 @@ impl App {
                         Some(WelcomeHit::AiSession) => {
                             self.run_command(crate::ui::welcome::AI_SESSION_COMMAND, CmdArgs::None);
                         }
+                        // A remote window opens no local workspace (SEC-R8): the same guard as
+                        // `/ws recent`, with its notice.
+                        Some(WelcomeHit::Recent(_))
+                            if !self.place_allows(crate::place_table::RECENT_WORKSPACES) => {}
                         Some(WelcomeHit::Recent(i)) => {
                             if let Some(entry) = self.recent_workspaces.entries.get(i).cloned()
                                 && let Err(e) = commands::slash::open_recent_workspace(self, &entry)
