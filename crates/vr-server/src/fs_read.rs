@@ -46,6 +46,9 @@ pub struct Root {
     server_path: PathBuf,
     /// The path the client sees (`Root.real`).
     client_path: Vec<u8>,
+    /// The testkit's `fs_prefix` directory: a consented read that leaves the root re-anchors
+    /// here instead of at `/` (`None` outside the testkit).
+    top: Option<OwnedFd>,
     dev: u64,
     ino: u64,
     /// The user's global excludes, rooted here so they apply to this root's paths.
@@ -75,6 +78,17 @@ impl Root {
         (self.dev, self.ino)
     }
 
+    /// The root's path while it still names the directory `OpenRoot` opened (SEC-R16): a folder
+    /// renamed away and replaced by another at the same path answers `NotFound`.
+    pub fn server_path_if_unchanged(&self) -> Result<&Path, RpcError> {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::metadata(&self.server_path).map_err(|e| crate::dispatch::rpc_io(&e))?;
+        if (meta.dev(), meta.ino()) != (self.dev, self.ino) {
+            return Err(RpcError::NotFound);
+        }
+        Ok(&self.server_path)
+    }
+
     /// Resolves `rel` beneath this root. `allow_outside` follows a link out of the root (reads
     /// the user consented to only); everything else refuses it with `OutsideRoot`.
     pub fn resolve(
@@ -94,8 +108,10 @@ impl Root {
         allow_outside: bool,
     ) -> Result<Resolved, ResolveError> {
         let policy = if allow_outside {
+            // The client path is the root's path below `top` (`/`, or the testkit prefix).
             Policy::AllowOutside {
-                base_abs: self.server_path.as_os_str().as_bytes(),
+                base_abs: &self.client_path,
+                top: self.top.as_ref().map(AsFd::as_fd),
             }
         } else {
             Policy::Beneath
@@ -249,7 +265,10 @@ impl Anchor {
         match self.prefix {
             Some(_) => Policy::Beneath,
             // From `/`, an absolute link simply starts again at `/`: plain path resolution.
-            None => Policy::AllowOutside { base_abs: b"/" },
+            None => Policy::AllowOutside {
+                base_abs: b"/",
+                top: None,
+            },
         }
     }
 
@@ -288,11 +307,13 @@ fn open_root(ctx: &Ctx, path: &[u8]) -> Result<Response, RpcError> {
             .fold(p.clone(), |acc, n| acc.join(bytes_path(n))),
         None => bytes_path(&client_path).to_path_buf(),
     };
+    let top = anchor.prefix.is_some().then_some(anchor.fd);
     let root = ctx.fs_read.add(|id| Root {
         id,
         fd: w.fd,
         server_path,
         client_path: client_path.clone(),
+        top,
         dev: stamp.dev,
         ino: stamp.ino,
         global: OnceLock::new(),
@@ -666,8 +687,9 @@ fn stat(root: &Root, rel: &[u8]) -> Result<Response, RpcError> {
 }
 
 /// Opens a regular file of at most `max` bytes for reading. The type and size are checked on an
-/// `O_PATH` handle first, so a FIFO or device is never opened at all; the read open is then
-/// checked to be that same file.
+/// `O_PATH` handle first, and the read fd is opened from that handle ([`reopen`]), so a FIFO or
+/// device is never opened, even when swapped in after the check; the read fd is then checked to
+/// be that same file.
 fn open_regular(
     root: &Root,
     rel: &[u8],
@@ -677,11 +699,28 @@ fn open_regular(
     let probe = root.resolve(rel, Open::Path, allow_outside)?;
     let st = rustix::fs::fstat(&probe.fd).map_err(io_rpc)?;
     token::check_regular(&st, max).map_err(|e| token_rpc(&e))?;
-    let r = root.resolve(rel, Open::Read, allow_outside)?;
-    if dev_ino(&r.fd) != Some((token::stamp(&st).dev, token::stamp(&st).ino)) {
+    #[cfg(test)]
+    tests::after_probe();
+    let fd = match reopen(&probe.fd) {
+        Some(fd) => fd,
+        // No `/proc`: resolve the name again; an entry swapped since is refused below (though
+        // it was opened, non-blocking, to find that out).
+        None => root.resolve(rel, Open::Read, allow_outside)?.fd,
+    };
+    if dev_ino(&fd) != Some((token::stamp(&st).dev, token::stamp(&st).ino)) {
         return Err(RpcError::ChangedWhileReading);
     }
-    Ok((r.fd, r.outside))
+    Ok((fd, probe.outside))
+}
+
+/// Opens the inode behind an `O_PATH` handle for reading, through its `/proc/self/fd` entry:
+/// no name is looked up again, so an entry renamed or replaced since the type check cannot be
+/// what gets opened (CWE-367). `None` when `/proc` is not there.
+fn reopen(probe: &OwnedFd) -> Option<OwnedFd> {
+    use std::os::fd::AsRawFd;
+    let path = format!("/proc/self/fd/{}", probe.as_raw_fd());
+    let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC;
+    rustix::fs::open(path.as_str(), flags, Mode::empty()).ok()
 }
 
 fn token_rpc(e: &TokenError) -> RpcError {
@@ -738,6 +777,69 @@ mod tests {
             .map(|e| String::from_utf8_lossy(&e.name).into_owned())
             .collect();
         assert_eq!(names, ["alpha", "loop", "Zeta", "A.txt", "b.txt", "pipe"]);
+    }
+
+    type Hook = Box<dyn FnMut()>;
+
+    thread_local! {
+        /// Runs in `open_regular` between the type check and the read open (race seam).
+        static AFTER_PROBE: std::cell::RefCell<Option<Hook>> = const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn after_probe() {
+        AFTER_PROBE.with(|h| {
+            if let Some(f) = h.borrow_mut().as_mut() {
+                f();
+            }
+        });
+    }
+
+    fn root_at(dir: &Path) -> Root {
+        let fd = rustix::fs::open(
+            dir,
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .expect("root fd");
+        let (dev, ino) = dev_ino(&fd).expect("fstat");
+        Root {
+            id: 0,
+            fd,
+            server_path: dir.to_path_buf(),
+            client_path: dir.as_os_str().as_bytes().to_vec(),
+            top: None,
+            dev,
+            ino,
+            global: OnceLock::new(),
+        }
+    }
+
+    #[test]
+    fn fs_read_read_open_is_the_probed_file_even_when_the_entry_is_swapped() {
+        // R10 review (CWE-367): the entry is replaced by another file after the type check on the
+        // `O_PATH` probe. The read must open the probed inode, not resolve the name again (which
+        // would open whatever is there now: a FIFO, or a device).
+        let tmp = tempfile::tempdir().expect("tmp");
+        let dir = std::fs::canonicalize(tmp.path()).expect("canon");
+        std::fs::write(dir.join("f"), b"probed").expect("f");
+        let probed_ino =
+            std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(dir.join("f")).expect("m"));
+        let root = root_at(&dir);
+        let d = dir.clone();
+        AFTER_PROBE.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move || {
+                std::fs::rename(d.join("f"), d.join("f.old")).expect("rename");
+                std::fs::write(d.join("f"), b"swapped in").expect("swap");
+            }));
+        });
+        let res = open_regular(&root, b"f", false, MAX_FILE);
+        AFTER_PROBE.with(|h| *h.borrow_mut() = None);
+        let (fd, outside) = res.expect("the probed file is read");
+        assert!(!outside);
+        assert_eq!(dev_ino(&fd).map(|d| d.1), Some(probed_ino));
+        let mut buf = [0u8; 16];
+        let n = rustix::io::read(&fd, &mut buf).expect("read");
+        assert_eq!(&buf[..n], b"probed");
     }
 
     #[test]

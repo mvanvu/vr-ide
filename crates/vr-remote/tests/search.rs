@@ -729,7 +729,6 @@ mod search {
     }
 
     #[test]
-    #[ignore = "waits for R10b: the server's Search / FileList read R10's root table"]
     fn testkit_search_and_file_list_run_on_the_server() {
         let dir = tempfile::tempdir().unwrap();
         let work = tempfile::tempdir().unwrap();
