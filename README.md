@@ -472,7 +472,7 @@ asking (see [Workspace](#workspace-several-folders)).
   toward the text colour until they read on the background (at least 3:1). A colour a program sets
   itself (256-colour or true colour) is drawn as it asked. A theme switch repaints both panels at
   once. The AI panel differs from the terminal panel only by an accent (the theme's AI colour) on
-  its active tab, its `+` and its left border while it does not have the keys.
+  its active tab and its `+`, and on its left border while it does not have the keys.
 - With the kitty keyboard protocol `ctrl+space` is a separate key that reaches the program.
 - Without it your terminal sends ``ctrl+` `` as NUL, the same byte as `ctrl+space` and `ctrl+@`.
   vr-ide takes NUL as ``ctrl+` `` everywhere, so it hides the panel from inside a terminal too,
@@ -994,7 +994,9 @@ Environment overrides:
 
 ## Troubleshooting
 
-- **A key does nothing.** The default keys work in every terminal, but your window manager or
+- **A key does nothing.** Every default key works in the window; in `--tui` without the kitty
+  protocol, `ctrl+shift+f`, `ctrl+shift+r`, `ctrl+shift+s` and `ctrl+i` cannot be sent (use the
+  palette, `F1`). Your window manager or
   terminal may take one (rebind it in `keymap.toml`). If your own keymap binds a key the terminal
   cannot send, vr-ide shows a notice at start-up; use the palette (`F1`) or rebind it.
 - **Typing does nothing and "Read mode: ctrl+i to edit" appears.** The tab is in read mode;
