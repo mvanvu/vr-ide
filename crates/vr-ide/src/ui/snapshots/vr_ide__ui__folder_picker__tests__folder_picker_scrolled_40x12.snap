@@ -1,0 +1,16 @@
+---
+source: crates/vr-ide/src/ui/folder_picker.rs
+expression: t.backend()
+---
+"                                        "
+"  ┌ Add Workspace ───────────────────┐  "
+"  │ ~/many                     32/41 │  "
+"  │> filter or path (~/…) [ ] hidden │  "
+"  │ ▸ folder-28/                     │  "
+"  │ ▸ folder-29/                     │  "
+"  │ ▸ folder-30/                     │  "
+"  │ [Open this folder] [Cancel]      │  "
+"  │ enter in  bksp up  ctrl+o open   │  "
+"  │ ctrl+t hidden  esc cancel        │  "
+"  └──────────────────────────────────┘  "
+"                                        "
