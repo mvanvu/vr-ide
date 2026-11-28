@@ -479,6 +479,15 @@ struct Entry {
     input: InputRule,
 }
 
+impl Entry {
+    /// A Write whose upload ended. Past End its save answers for itself: a cut connection lets it
+    /// complete, and a client Cancel stops it only before the rename (SEC-R14), so the client is
+    /// never told `Cancelled` for a save that then lands.
+    fn write_ended(&self) -> bool {
+        matches!(self.input, InputRule::Write { ended: true, .. })
+    }
+}
+
 /// What the client may send on a stream after its `Req`. A `None` sender means the handler no
 /// longer reads input (it answered, the stream was cancelled, or its queue overflowed): frames the
 /// client sent before it saw the answer are then dropped without closing the connection.
@@ -763,9 +772,11 @@ impl Conn {
         self.streams.retain(|_, e| Arc::strong_count(&e.shared) > 1);
     }
 
+    /// Flags the streams to stop. A drop (`including_pty` false) spares PTYs, which outlive it until
+    /// the grace ends, and Writes past End, which complete; a Shutdown stops every stream.
     fn cancel_streams(&mut self, including_pty: bool) {
         for e in self.streams.values() {
-            if including_pty || !e.shared.pty {
+            if including_pty || !(e.shared.pty || e.write_ended()) {
                 e.shared.cancel.store(true, Ordering::Release);
             }
         }
@@ -793,7 +804,7 @@ impl Conn {
             ClientMsg::Cancel { stream } => match self.streams.get(&stream) {
                 Some(e) => {
                     e.shared.cancel.store(true, Ordering::Release);
-                    if self.out.finish(stream, Err(RpcError::Cancelled)) {
+                    if !e.write_ended() && self.out.finish(stream, Err(RpcError::Cancelled)) {
                         self.log.event("cancel", stream, 0);
                     }
                     Ok(())

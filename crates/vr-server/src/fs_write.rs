@@ -4,7 +4,8 @@
 //! Every path resolves beneath its root fd ([`crate::resolve`]); a link that leaves the root is
 //! never followed: it is refused with `OutsideRoot` when it sits in the middle of a path, and a
 //! final link is renamed, copied or deleted as the link itself. A save through a final link that
-//! stays inside the root writes the file the link names, as a local editor does.
+//! stays inside the root writes the file the link names (or creates it when only its last name is
+//! missing), as a local editor does.
 //!
 //! A save is put in place only after the whole upload arrived and matched its size and sha256: it
 //! goes to a private temp file beside the target, is fsynced, and is renamed over the target under
@@ -14,14 +15,15 @@
 
 use std::collections::HashSet;
 use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use rustix::fd::{AsFd, BorrowedFd, OwnedFd};
 use rustix::fs::{
-    AtFlags, Dir, FileType, FlockOperation, Gid, Mode, OFlags, RenameFlags, Stat, Uid,
+    AtFlags, Dir, FileType, FlockOperation, Gid, Mode, OFlags, RenameFlags, Stat, StatxFlags, Uid,
 };
 use rustix::io::Errno;
 use sha2::{Digest, Sha256};
@@ -50,6 +52,43 @@ const COPY_CHUNK: usize = 256 * 1024;
 pub const TMP_MARK: &[u8] = b".vr-tmp.";
 const NAME_MAX: usize = 255;
 const SETID_BITS: u32 = 0o6000;
+
+/// The umask the user's own tools apply (see [`user_umask`]).
+static USER_UMASK: OnceLock<u32> = OnceLock::new();
+
+/// Records the umask the helper started with, before it hardened its own to 077.
+pub fn set_user_umask(mask: u32) {
+    let _ = USER_UMASK.set(mask & 0o777);
+}
+
+/// The umask files and folders made for the user get, so they come out as the user's own tools
+/// make them (0644 / 0755 under 022), not with the helper's private 077. Stand-in until the
+/// umask `main` saves before hardening (R11) is on master: then this reads that one. With none
+/// recorded (in-process tests), the process's current umask.
+fn user_umask() -> u32 {
+    USER_UMASK.get().copied().unwrap_or_else(current_umask)
+}
+
+/// The process umask, read without changing it (`umask(2)` can only swap it).
+fn current_umask() -> u32 {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find_map(|l| l.strip_prefix("Umask:"))
+                .and_then(|v| u32::from_str_radix(v.trim(), 8).ok())
+        })
+        .unwrap_or(0o077)
+}
+
+/// Mode of a new file / folder made for the user.
+fn new_file_mode() -> u32 {
+    0o666 & !user_umask()
+}
+
+fn new_dir_mode() -> u32 {
+    0o777 & !user_umask()
+}
 
 /// Per-connection state: the save ids of the Writes still running.
 #[derive(Debug, Default)]
@@ -210,8 +249,11 @@ fn save_target(root: &Root, rel: &[u8]) -> Result<Place, RpcError> {
     let p = place(root, rel, Open::Dir)?;
     match lstat(p.dir.as_fd(), &p.name)? {
         Some(st) if kind(&st) == FileType::Symlink => {
-            let w = resolve::walk(root.fd(), rel, Open::Path, Policy::Beneath)
-                .map_err(|e| e.to_rpc())?;
+            let w = match resolve::walk(root.fd(), rel, Open::Path, Policy::Beneath) {
+                Ok(w) => w,
+                Err(e) if e.is_missing() => return dangling_target(root, &p, rel),
+                Err(e) => return Err(e.to_rpc()),
+            };
             let real = w.names.join(&b'/');
             let p = place(root, &real, Open::Dir)?;
             match lstat(p.dir.as_fd(), &p.name)? {
@@ -222,6 +264,39 @@ fn save_target(root: &Root, rel: &[u8]) -> Result<Place, RpcError> {
         }
         _ => Ok(p),
     }
+}
+
+/// The place a final link names when its target does not exist yet: a save there creates the
+/// target, as a local editor does. Only the last name may be missing; the folder it goes in must
+/// exist beneath the root (a link out of the root is refused by the walk, never made through).
+fn dangling_target(root: &Root, link: &Place, rel: &[u8]) -> Result<Place, RpcError> {
+    let text = rustix::fs::readlinkat(link.dir.as_fd(), link.name.as_slice(), Vec::new())
+        .map_err(io_rpc)?
+        .into_bytes();
+    let (tdir, tname) = match text.iter().rposition(|&c| c == b'/') {
+        Some(i) => (
+            text.get(..i).unwrap_or_default(),
+            text.get(i + 1..).unwrap_or_default(),
+        ),
+        None => (&b""[..], text.as_slice()),
+    };
+    // An absolute link was refused by the walk already; `x/`, `.` and `..` name no new file.
+    if text.starts_with(b"/") || matches!(tname, b"" | b"." | b"..") {
+        return Err(RpcError::NotFound);
+    }
+    let (link_parent, _) = split(rel)?;
+    let mut path = link_parent.to_vec();
+    if !tdir.is_empty() {
+        if !path.is_empty() {
+            path.push(b'/');
+        }
+        path.extend_from_slice(tdir);
+    }
+    let w = resolve::walk(root.fd(), &path, Open::Dir, Policy::Beneath).map_err(|e| e.to_rpc())?;
+    Ok(Place {
+        dir: w.fd,
+        name: tname.to_vec(),
+    })
 }
 
 /// A save only ever replaces a regular file.
@@ -251,17 +326,26 @@ fn write(
     if let Some(st) = lstat(target.dir.as_fd(), &target.name)? {
         check_replaceable(&st)?;
     }
-    let tmp = Temp::create(target.dir.as_fd(), &target.name)?;
+    let tmp = {
+        // Made under the folder lock, which the sweep holds too: a temp is locked from its first
+        // instant, so a sweep never takes the temp of a save still running.
+        let _lock = DirLock::take(target.dir.as_fd())?;
+        let tmp = Temp::create(target.dir.as_fd(), &target.name)?;
+        sweep_stale(target.dir.as_fd(), &target.name, &tmp.name);
+        tmp
+    };
     receive(stream, &input, tmp.fd.as_fd(), s.size, &s.sha256)?;
     // The upload is complete: its share of the input budget goes back now, not after the disk.
     drop(input);
     rustix::fs::fsync(&tmp.fd).map_err(io_rpc)?;
     let _lock = DirLock::take(target.dir.as_fd())?;
-    commit(&target, tmp, s)
+    commit(&target, tmp, s, &stream.cancel_flag())
 }
 
 /// Receives the upload into `fd` and checks it against `size` and `sha256`. A cancel or a cut
-/// connection before End throws the upload away; once End arrived the save goes on (SEC-R14).
+/// connection before End throws the upload away. Past End a cut connection no longer flags the
+/// stream (the save completes, SEC-R14); a client Cancel still does and is honoured in [`commit`]
+/// up to the rename, the save answering with what really happened.
 fn receive(
     stream: &Stream,
     input: &Input,
@@ -329,12 +413,16 @@ impl<'a> Temp<'a> {
             let name = tmp_name(target, &rand);
             match rustix::fs::openat(dir, name.as_slice(), flags, Mode::from_raw_mode(0o600)) {
                 Ok(fd) => {
-                    return Ok(Temp {
+                    let tmp = Temp {
                         dir,
                         name,
                         fd,
                         placed: false,
-                    });
+                    };
+                    // Held for the temp's life: it marks the temp as live for `sweep_stale`.
+                    rustix::fs::flock(&tmp.fd, FlockOperation::NonBlockingLockExclusive)
+                        .map_err(io_rpc)?;
+                    return Ok(tmp);
                 }
                 Err(Errno::EXIST) => continue,
                 Err(e) => return Err(io_rpc(e)),
@@ -354,15 +442,72 @@ impl Drop for Temp<'_> {
 
 /// `.<name>.vr-tmp.<16 hex>`, with `name` shortened so the whole stays within 255 bytes.
 pub fn tmp_name(target: &[u8], rand: &[u8; 16]) -> Vec<u8> {
-    let keep = NAME_MAX - 1 - TMP_MARK.len() - 16;
+    let mut out = tmp_prefix(target);
+    for b in rand.iter().take(TMP_HEX / 2) {
+        out.extend_from_slice(format!("{b:02x}").as_bytes());
+    }
+    out
+}
+
+/// Hex digits ending a temp name.
+const TMP_HEX: usize = 16;
+
+/// `.<name>.vr-tmp.`: what every temp name of `target` starts with.
+fn tmp_prefix(target: &[u8]) -> Vec<u8> {
+    let keep = NAME_MAX - 1 - TMP_MARK.len() - TMP_HEX;
     let mut out = Vec::with_capacity(NAME_MAX);
     out.push(b'.');
     out.extend_from_slice(target.get(..keep).unwrap_or(target));
     out.extend_from_slice(TMP_MARK);
-    for b in rand.iter().take(8) {
-        out.extend_from_slice(format!("{b:02x}").as_bytes());
-    }
     out
+}
+
+/// Whether `name` is a temp name of the target whose prefix is `prefix`.
+fn is_tmp_of(name: &[u8], prefix: &[u8]) -> bool {
+    name.len() == prefix.len() + TMP_HEX
+        && name.starts_with(prefix)
+        && name
+            .get(prefix.len()..)
+            .unwrap_or_default()
+            .iter()
+            .all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Removes the temps of `target` left by a helper that died mid-save (killed, host power loss):
+/// they hold unsaved content and would stay beside the file for good (SEC-R14). A running save
+/// holds a lock on its temp from the moment it is made, so only temps nobody holds are removed.
+/// Called under the folder lock; best effort.
+fn sweep_stale(dir: BorrowedFd<'_>, target: &[u8], own: &[u8]) {
+    let Ok(names) = entry_names(dir) else {
+        return;
+    };
+    let prefix = tmp_prefix(target);
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY;
+    for n in names {
+        if n == own || !is_tmp_of(&n, &prefix) {
+            continue;
+        }
+        let Ok(fd) = rustix::fs::openat(dir, n.as_slice(), flags | OFlags::CLOEXEC, Mode::empty())
+        else {
+            continue;
+        };
+        let Ok(st) = rustix::fs::fstat(&fd) else {
+            continue;
+        };
+        if kind(&st) != FileType::RegularFile
+            || rustix::fs::flock(&fd, FlockOperation::NonBlockingLockExclusive).is_err()
+        {
+            continue;
+        }
+        // Still the file that name holds (nothing renamed another file over it meanwhile).
+        if lstat(dir, &n)
+            .ok()
+            .flatten()
+            .is_some_and(|now| same_file(&now, &st))
+        {
+            let _ = rustix::fs::unlinkat(dir, n.as_slice(), AtFlags::empty());
+        }
+    }
 }
 
 /// An exclusive `flock` on a directory, released on drop.
@@ -411,7 +556,12 @@ fn hash_entry(dir: BorrowedFd<'_>, name: &[u8], st: &Stat) -> Result<Option<Toke
 }
 
 /// The checks and the swap, under the directory lock.
-fn commit(target: &Place, mut tmp: Temp<'_>, s: &Save<'_>) -> Result<Response, RpcError> {
+fn commit(
+    target: &Place,
+    mut tmp: Temp<'_>,
+    s: &Save<'_>,
+    cancel: &AtomicBool,
+) -> Result<Response, RpcError> {
     let dir = target.dir.as_fd();
     let name = target.name.as_slice();
     let current = lstat(dir, name)?;
@@ -455,9 +605,14 @@ fn commit(target: &Place, mut tmp: Temp<'_>, s: &Save<'_>) -> Result<Response, R
             );
             token::stamp(st).mode & 0o7777 & !SETID_BITS
         }
-        None => s.new_mode.map_or(0o600, |m| m & 0o777),
+        None => s.new_mode.map_or_else(new_file_mode, |m| m & 0o777),
     };
     rustix::fs::fchmod(&tmp.fd, Mode::from_raw_mode(mode)).map_err(io_rpc)?;
+    // A client Cancel that came past End stops the save here, before anything changed; from the
+    // rename on, the answer is `Written` whatever the client sent meanwhile.
+    if cancel.load(Ordering::Acquire) {
+        return Err(RpcError::Cancelled);
+    }
     let placed = match current {
         Some(_) => rename_over(dir, &tmp.name, name),
         None => rename_noreplace(dir, &tmp.name, dir, name, false),
@@ -528,15 +683,25 @@ fn rename_noreplace(
 fn create(root: &Root, rel: &[u8], dir: bool) -> Result<Response, RpcError> {
     let (parent, name) = split(rel)?;
     let pdir = make_parents(root, parent)?;
-    let made = if dir {
-        rustix::fs::mkdirat(&pdir, name, Mode::from_raw_mode(0o777))
+    if dir {
+        rustix::fs::mkdirat(&pdir, name, Mode::from_raw_mode(0o700)).map_err(io_rpc)?;
+        set_new_dir_mode(pdir.as_fd(), name)?;
     } else {
         let flags =
             OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        rustix::fs::openat(&pdir, name, flags, Mode::from_raw_mode(0o666)).map(drop)
-    };
-    made.map_err(io_rpc)?;
+        let fd =
+            rustix::fs::openat(&pdir, name, flags, Mode::from_raw_mode(0o600)).map_err(io_rpc)?;
+        rustix::fs::fchmod(&fd, Mode::from_raw_mode(new_file_mode())).map_err(io_rpc)?;
+    }
     Ok(Response::Ok)
+}
+
+/// Gives a folder just made the user's mode (the helper's own umask made it private). Opened
+/// without following, so a link swapped in meanwhile is never changed through.
+fn set_new_dir_mode(parent: BorrowedFd<'_>, name: &[u8]) -> Result<(), RpcError> {
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let fd = rustix::fs::openat(parent, name, flags, Mode::empty()).map_err(io_rpc)?;
+    rustix::fs::fchmod(&fd, Mode::from_raw_mode(new_dir_mode())).map_err(io_rpc)
 }
 
 /// The directory `parent` beneath the root, made (with its own missing parents) when absent. Each
@@ -556,8 +721,9 @@ fn make_parents(root: &Root, parent: &[u8]) -> Result<OwnedFd, RpcError> {
         dir = match root.resolve(prefix, Open::DirPath, false) {
             Ok(r) => r.fd,
             Err(RpcError::NotFound) => {
-                match rustix::fs::mkdirat(&dir, comp, Mode::from_raw_mode(0o777)) {
-                    Ok(()) | Err(Errno::EXIST) => {}
+                match rustix::fs::mkdirat(&dir, comp, Mode::from_raw_mode(0o700)) {
+                    Ok(()) => set_new_dir_mode(dir.as_fd(), comp)?,
+                    Err(Errno::EXIST) => {}
                     Err(e) => return Err(io_rpc(e)),
                 }
                 root.resolve(prefix, Open::DirPath, false)?.fd
@@ -680,6 +846,11 @@ fn copy_entry(
             }
             let dflags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
             let from = rustix::fs::openat(sdir, sname, dflags, Mode::empty()).map_err(io_rpc)?;
+            // Like Delete: a mount inside the tree (another file system, or a bind mount that may
+            // loop back to an ancestor) is not walked into.
+            if !same_mount(sdir, from.as_fd())? {
+                return Err(other_mount("a mounted file system inside is not copied"));
+            }
             let names = entry_names(from.as_fd())?;
             rustix::fs::mkdirat(ddir, dname, Mode::from_raw_mode(0o700)).map_err(io_rpc)?;
             let to = rustix::fs::openat(ddir, dname, dflags, Mode::empty()).map_err(io_rpc)?;
@@ -737,6 +908,30 @@ fn entry_names(dir: BorrowedFd<'_>) -> Result<Vec<Vec<u8>>, RpcError> {
     Ok(out)
 }
 
+/// Whether two open entries sit on the same mount. The mount id where the kernel gives it (5.8+):
+/// a bind mount of the same file system has the device of its source but is another mount, and
+/// one of an ancestor would make a walk loop. Else the device.
+fn same_mount(a: BorrowedFd<'_>, b: BorrowedFd<'_>) -> Result<bool, RpcError> {
+    let mnt = |fd| {
+        rustix::fs::statx(fd, c"", AtFlags::EMPTY_PATH, StatxFlags::MNT_ID)
+            .ok()
+            .filter(|x| StatxFlags::from_bits_retain(x.stx_mask).contains(StatxFlags::MNT_ID))
+            .map(|x| x.stx_mnt_id)
+    };
+    if let (Some(x), Some(y)) = (mnt(a), mnt(b)) {
+        return Ok(x == y);
+    }
+    let dev = |fd| rustix::fs::fstat(fd).map(|st| token::stamp(&st).dev);
+    Ok(dev(a).map_err(io_rpc)? == dev(b).map_err(io_rpc)?)
+}
+
+fn other_mount(msg: &str) -> RpcError {
+    RpcError::Io {
+        kind: u8::try_from(Errno::XDEV.raw_os_error()).unwrap_or(0),
+        msg: msg.into(),
+    }
+}
+
 // --- Delete -----------------------------------------------------------------------------------
 
 /// Deletes an entry for good (D35): a file or link with `unlinkat`, a directory with everything in
@@ -745,8 +940,7 @@ fn entry_names(dir: BorrowedFd<'_>) -> Result<Vec<Vec<u8>>, RpcError> {
 fn delete(stream: &Stream, root: &Root, rel: &[u8]) -> Result<(), RpcError> {
     let p = place(root, rel, Open::DirPath)?;
     let st = lstat(p.dir.as_fd(), &p.name)?.ok_or(RpcError::NotFound)?;
-    let parent = rustix::fs::fstat(&p.dir).map_err(io_rpc)?;
-    remove_entry(stream, p.dir.as_fd(), &p.name, &st, &parent, 0)
+    remove_entry(stream, p.dir.as_fd(), &p.name, &st, 0)
 }
 
 fn remove_entry(
@@ -754,7 +948,6 @@ fn remove_entry(
     dir: BorrowedFd<'_>,
     name: &[u8],
     st: &Stat,
-    parent: &Stat,
     depth: usize,
 ) -> Result<(), RpcError> {
     if stream.is_cancelled() {
@@ -775,16 +968,12 @@ fn remove_entry(
         }
         Err(e) => return Err(io_rpc(e)),
     };
-    let here = rustix::fs::fstat(&fd).map_err(io_rpc)?;
-    if token::stamp(&here).dev != token::stamp(parent).dev {
-        return Err(RpcError::Io {
-            kind: u8::try_from(Errno::XDEV.raw_os_error()).unwrap_or(0),
-            msg: "a mounted file system inside is not deleted".into(),
-        });
+    if !same_mount(dir, fd.as_fd())? {
+        return Err(other_mount("a mounted file system inside is not deleted"));
     }
     for n in entry_names(fd.as_fd())? {
         if let Some(cst) = lstat(fd.as_fd(), &n)? {
-            remove_entry(stream, fd.as_fd(), &n, &cst, &here, depth + 1)?;
+            remove_entry(stream, fd.as_fd(), &n, &cst, depth + 1)?;
         }
     }
     rustix::fs::unlinkat(dir, name, AtFlags::REMOVEDIR).map_err(io_rpc)
@@ -815,6 +1004,36 @@ mod tests {
         assert_eq!(long.len(), NAME_MAX);
         assert!(long.starts_with(b".x"));
         assert!(long.ends_with(b".vr-tmp.abababababababab"));
+    }
+
+    #[test]
+    fn fs_write_only_temp_names_of_the_same_file_are_swept() {
+        let prefix = tmp_prefix(b"a.txt");
+        assert!(is_tmp_of(&tmp_name(b"a.txt", &[7; 16]), &prefix));
+        assert!(!is_tmp_of(&tmp_name(b"a.txt.bak", &[7; 16]), &prefix));
+        assert!(!is_tmp_of(b".a.txt.vr-tmp.0123456789ABCDEF", &prefix));
+        assert!(!is_tmp_of(b".a.txt.vr-tmp.0123456789abcde", &prefix));
+        assert!(!is_tmp_of(b"a.txt", &prefix));
+        let long = [b'x'; NAME_MAX];
+        assert!(is_tmp_of(&tmp_name(&long, &[1; 16]), &tmp_prefix(&long)));
+    }
+
+    #[test]
+    fn fs_write_same_mount_tells_mounts_apart() {
+        let open = |p: &std::path::Path| {
+            rustix::fs::open(
+                p,
+                OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .expect("open")
+        };
+        let tmp = tempfile::tempdir().expect("tmp");
+        fs::create_dir(tmp.path().join("sub")).expect("sub");
+        let (a, b) = (open(tmp.path()), open(&tmp.path().join("sub")));
+        assert!(same_mount(a.as_fd(), b.as_fd()).expect("same"));
+        let (root, proc_) = (open("/".as_ref()), open("/proc".as_ref()));
+        assert!(!same_mount(root.as_fd(), proc_.as_fd()).expect("other"));
     }
 
     #[test]
@@ -851,7 +1070,7 @@ mod tests {
                 new_mode: None,
             };
             RENAME_FAULT.with(|c| c.set(Some(fault)));
-            let res = commit(&target, t, &save);
+            let res = commit(&target, t, &save, &AtomicBool::new(false));
             match res {
                 Err(RpcError::Io { kind, msg }) => {
                     assert_eq!(i32::from(kind), fault.raw_os_error());

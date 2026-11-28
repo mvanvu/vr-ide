@@ -383,7 +383,7 @@ fn fs_write_absent_creates_the_file_with_new_mode_and_refuses_an_existing_one() 
         "{res:?}"
     );
     assert_eq!(fs::read(&p).expect("read"), b"#!/bin/sh\n");
-    // A dangling link counts as existing; nothing is created through it.
+    // A dangling link with an absolute target is refused like any absolute link; nothing is made.
     symlink(fx.ws.join("nowhere"), fx.ws.join("dangling")).expect("link");
     let res = c.write(&save(root, "dangling", Expect::Absent, b"x"));
     assert!(res.is_err(), "{res:?}");
@@ -894,4 +894,220 @@ fn fs_write_delete_is_permanent_recursive_and_per_item() {
         fs::read(fx.outside.join("secret")).expect("read"),
         b"SECRET-OUTSIDE"
     );
+}
+
+// --- Fix round 1: client cancel, user modes, stale temps, mounts, dangling links ---------------
+
+/// An exclusive `flock` on `dir`, as another helper finishing a save holds it.
+fn hold_dir_lock(dir: &Path) -> rustix::fd::OwnedFd {
+    let held = rustix::fs::open(
+        dir,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .expect("dir");
+    rustix::fs::flock(&held, FlockOperation::LockExclusive).expect("flock");
+    held
+}
+
+#[test]
+fn fs_write_client_cancel_before_end_discards_the_save_and_its_temp() {
+    let fx = fixture();
+    let p = fx.ws.join("a.txt");
+    touch(&p, b"original");
+    let mut c = Client::start();
+    let root = c.open_root(&fx.ws);
+    let t = c.token(root, "a.txt");
+    let bytes = vec![b'n'; 300_000];
+    let s = save(root, "a.txt", Expect::Token(t), &bytes);
+    let id = c.begin_write(&s, &bytes[..150_000]);
+    wait_for("the temp file", || temps(&fx.ws).len() == 1);
+    c.send(ClientMsg::Cancel { stream: id });
+    assert_eq!(c.answer(id), Err(RpcError::Cancelled));
+    wait_for("the temp file to go", || temps(&fx.ws).is_empty());
+    // End and the rest of the upload after the Cancel change nothing.
+    for chunk in bytes[150_000..].chunks(MAX_DATA) {
+        c.send(ClientMsg::Data {
+            stream: id,
+            data: chunk.to_vec(),
+        });
+    }
+    c.send(ClientMsg::End { stream: id });
+    assert_eq!(c.token(root, "a.txt"), t, "untouched");
+    assert_eq!(fs::read(&p).expect("read"), b"original");
+}
+
+#[test]
+fn fs_write_client_cancel_after_end_answers_what_is_on_disk() {
+    // The save waits for the folder lock past End; the user cancels it. The answer comes from
+    // the save itself and states what happened: here it is stopped before the rename.
+    let fx = fixture();
+    let p = fx.ws.join("a.txt");
+    touch(&p, b"original");
+    let mut c = Client::start();
+    let root = c.open_root(&fx.ws);
+    let t = c.token(root, "a.txt");
+    let held = hold_dir_lock(&fx.ws);
+    let s = save(root, "a.txt", Expect::Token(t), b"new");
+    let id = c.begin_write(&s, b"new");
+    c.send(ClientMsg::End { stream: id });
+    c.send(ClientMsg::Cancel { stream: id });
+    assert!(
+        c.rx.recv_timeout(Duration::from_millis(300)).is_err(),
+        "no answer before the save itself knows the outcome"
+    );
+    rustix::fs::flock(&held, FlockOperation::Unlock).expect("unlock");
+    let res = c.answer(id);
+    match &res {
+        Err(RpcError::Cancelled) => assert_eq!(fs::read(&p).expect("read"), b"original"),
+        Ok(Response::Written { .. }) => assert_eq!(fs::read(&p).expect("read"), b"new"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(res, Err(RpcError::Cancelled), "cancelled before the rename");
+    wait_for("no temp left", || temps(&fx.ws).is_empty());
+    // A Cancel after the answer is a late frame: ignored, the connection goes on.
+    c.send(ClientMsg::Cancel { stream: id });
+    assert_eq!(c.token(root, "a.txt"), t);
+}
+
+#[test]
+fn fs_write_cut_after_end_completes_the_save_waiting_for_the_lock() {
+    let fx = fixture();
+    let p = fx.ws.join("a.txt");
+    touch(&p, b"original");
+    let mut c = Client::start();
+    let root = c.open_root(&fx.ws);
+    let t = c.token(root, "a.txt");
+    let held = hold_dir_lock(&fx.ws);
+    let s = save(root, "a.txt", Expect::Token(t), b"saved after the cut");
+    let id = c.begin_write(&s, b"saved after the cut");
+    c.send(ClientMsg::End { stream: id });
+    c.cut();
+    rustix::fs::flock(&held, FlockOperation::Unlock).expect("unlock");
+    wait_for("the save to land", || {
+        fs::read(&p).is_ok_and(|b| b == b"saved after the cut")
+    });
+    wait_for("no temp left", || temps(&fx.ws).is_empty());
+}
+
+#[test]
+fn fs_write_new_entries_get_the_users_umask_modes() {
+    // The helper itself runs with umask 077; what it makes for the user follows the umask the
+    // user's own login has (0o027 here, unlike this process's).
+    vr_server::fs_write::set_user_umask(0o027);
+    let fx = fixture();
+    let mut c = Client::start();
+    let root = c.open_root(&fx.ws);
+    let create = |c: &mut Client, rel: &str, dir: bool| {
+        c.call(Request::Create {
+            root,
+            rel: rel.as_bytes().to_vec(),
+            dir,
+        })
+    };
+    assert_eq!(create(&mut c, "made/sub/new.txt", false), Ok(Response::Ok));
+    assert_eq!(mode_of(&fx.ws.join("made/sub/new.txt")), 0o640);
+    assert_eq!(
+        mode_of(&fx.ws.join("made/sub")),
+        0o750,
+        "a parent made on the way"
+    );
+    assert_eq!(mode_of(&fx.ws.join("made")), 0o750);
+    assert_eq!(create(&mut c, "dir", true), Ok(Response::Ok));
+    assert_eq!(mode_of(&fx.ws.join("dir")), 0o750);
+    let res = c.write(&save(root, "saved.txt", Expect::Absent, b"x"));
+    assert!(matches!(res, Ok(Response::Written { .. })), "{res:?}");
+    assert_eq!(mode_of(&fx.ws.join("saved.txt")), 0o640, "new_mode: None");
+    // An explicit mode wins, without setuid / setgid.
+    let mut s = save(root, "run.sh", Expect::Absent, b"#!/bin/sh\n");
+    s.new_mode = Some(0o6777);
+    assert!(matches!(c.write(&s), Ok(Response::Written { .. })));
+    assert_eq!(mode_of(&fx.ws.join("run.sh")), 0o777);
+}
+
+#[test]
+fn fs_write_sweeps_stale_temps_of_the_name_but_never_a_live_one() {
+    let fx = fixture();
+    let p = fx.ws.join("a.txt");
+    touch(&p, b"v1");
+    // Left by a helper killed mid-save: nobody holds them.
+    let stale = fx.ws.join(".a.txt.vr-tmp.0123456789abcdef");
+    touch(&stale, b"unsaved content of a dead helper");
+    // A save still running in another helper holds a lock on its temp.
+    let live = fx.ws.join(".a.txt.vr-tmp.fedcba9876543210");
+    touch(&live, b"being written");
+    let live_fd =
+        rustix::fs::open(&live, OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty()).expect("live");
+    rustix::fs::flock(&live_fd, FlockOperation::LockExclusive).expect("flock");
+    // Not temps of this name, or not temps at all: left alone.
+    let other = fx.ws.join(".b.txt.vr-tmp.1111111111111111");
+    touch(&other, b"b");
+    let lookalike = fx.ws.join(".a.txt.vr-tmp.not-hex-at-all!!");
+    touch(&lookalike, b"user file");
+    let mut c = Client::start();
+    let root = c.open_root(&fx.ws);
+    let t = c.token(root, "a.txt");
+    let res = c.write(&save(root, "a.txt", Expect::Token(t), b"v2"));
+    assert!(matches!(res, Ok(Response::Written { .. })), "{res:?}");
+    assert!(!stale.exists(), "the stale temp is removed");
+    assert_eq!(fs::read(&live).expect("live"), b"being written");
+    assert!(other.exists() && lookalike.exists());
+    assert_eq!(fs::read(&p).expect("read"), b"v2");
+}
+
+#[test]
+fn fs_write_copy_does_not_cross_into_another_mounted_file_system() {
+    // `/proc` is another file system than `/` on every Linux host.
+    let fx = fixture();
+    let mut c = Client::start();
+    let slash = c.open_root(Path::new("/"));
+    let root = c.open_root(&fx.ws);
+    let res = c.call(Request::Copy {
+        root: slash,
+        from: b"proc".to_vec(),
+        to_root: root,
+        to: b"p".to_vec(),
+    });
+    match res {
+        Err(RpcError::Io { kind, .. }) => {
+            assert_eq!(i32::from(kind), rustix::io::Errno::XDEV.raw_os_error())
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(!fx.ws.join("p").exists(), "nothing copied");
+}
+
+#[test]
+fn fs_write_save_through_a_dangling_link_inside_the_root_creates_its_target() {
+    let fx = fixture();
+    fs::create_dir_all(fx.ws.join("new")).expect("new");
+    symlink("new/a.txt", fx.ws.join("l")).expect("l");
+    fs::create_dir_all(fx.ws.join("sub")).expect("sub");
+    symlink("../new/b.txt", fx.ws.join("sub/up")).expect("up");
+    symlink("missing/a.txt", fx.ws.join("m")).expect("m");
+    symlink("../outside/x", fx.ws.join("out")).expect("out");
+    let mut c = Client::start();
+    let root = c.open_root(&fx.ws);
+    let res = c.write(&save(root, "l", Expect::Absent, b"made"));
+    assert!(matches!(res, Ok(Response::Written { .. })), "{res:?}");
+    assert_eq!(fs::read(fx.ws.join("new/a.txt")).expect("read"), b"made");
+    assert!(
+        fs::symlink_metadata(fx.ws.join("l"))
+            .expect("l")
+            .file_type()
+            .is_symlink(),
+        "the link stays a link"
+    );
+    let res = c.write(&save(root, "sub/up", Expect::Absent, b"up"));
+    assert!(matches!(res, Ok(Response::Written { .. })), "{res:?}");
+    assert_eq!(fs::read(fx.ws.join("new/b.txt")).expect("read"), b"up");
+    // Its folder is missing too: not made, as a local editor does not make it.
+    let res = c.write(&save(root, "m", Expect::Absent, b"x"));
+    assert_eq!(res, Err(RpcError::NotFound));
+    assert!(!fx.ws.join("missing").exists());
+    // Out of the root: refused, nothing made outside.
+    let res = c.write(&save(root, "out", Expect::Absent, b"x"));
+    assert!(matches!(res, Err(RpcError::OutsideRoot { .. })), "{res:?}");
+    assert!(!fx.outside.join("x").exists());
+    assert!(temps(&fx.ws).is_empty());
 }
