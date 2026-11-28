@@ -125,3 +125,10 @@
 - 13:26 disk full → all agents stopped; user asked to clean up: freed to 59 GB (D51). Resumed: R4 (fix 1), T7, R8, R9, R2 quick pass. Queued: R7, T9, T10 (new, D52).
 - 13:30 user: almanac calendar on welcome + Vietnamese UI (D53–D56) → C1, C2, I1, I2. DONE gates: T7, R8, R9 sent back (incomplete rule tables; R8/R9 guard narrowed). R2 quick pass re-check sent. User away again. eta: T-tasks ~17:00, calendar/Vietnamese ~19:30, remote ~06:00 2026-11-29 (set 13:30; disk stop + new scope)
 - 13:31 R2 quick pass re-check ✓ APPROVED (lock change limited, all ≥ 14 days). R2 done, committed.
+- 13:31 R4 round 1 DONE (6 findings fixed; 44 tests; check_binary never skips; HelperFileChanged variant; reproducible claim withdrawn). Re-check: opus reviewer + QC (lookup/install cases).
+- 13:32 R5 started (opus, main tree — vr-server; slot freed by R4's developer).
+- 13:32 verdict gate R4 review re-check ✓ APPROVED (all 6 fixed; notes for R14: upload read_verified bytes; R33: write downloads to the re-checked cache path). Waiting for QC re-check.
+- 13:34 verdict gate R4 QC re-check ✓ QC_PASS (new case: plain file 'server' → absent; check-binary refuses /bin/sh). R4 committed ca3aad7 on its branch; master merged in (notes conflict resolved by the leader). Post-merge build/tests/guard by R4's qc.
+- 13:36 R9 DONE gate ✓ (full guard quoted, every ID listed, red logs + 4 mutations). Review (opus, SEC-R22 allow-list) + QC (sonnet) started.
+- 13:36 T9 resumed (was stopped by the disk-full stop right after it started; told to fast-forward its clean worktree to master first).
+- 13:36 R4 post-merge ✓ (workspace build, 44 tests, guard 0). R4 done: merged into master; its worktree target/ deleted (D51). R6 next when a slot frees.

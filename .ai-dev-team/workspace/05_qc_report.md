@@ -249,3 +249,18 @@ Observation (not a defect): the brief expected a fresh `builds::` run on a tampe
 | BASE-19 | pass | results recorded as checked |
 | BASE-50 | pass | no tracked file added/edited (git status unchanged); only dist/ (ignored) rebuilt, scratch crate under $TEAM_WS |
 | SEC-R2 (local side) | pass | compiled hash/size is the anchor; tampered, FIFO, dir at first location refused; no fallback past a bad packaged file |
+
+## QC R4 re-check round 1
+Artifacts: qa-artifacts/R4/qc/ (recheck-test.txt, harness-run2.txt).
+| Check | Result | Evidence |
+|---|---|---|
+| `cargo test -p vr-remote builds::` | pass | 44 passed, 0 failed |
+| `build-server.sh --check` | pass | both triples ok, rc 0 |
+| `--check-binary /bin/sh` | pass (refused) | rc 1, "not statically linked: ... dynamically linked" |
+| `--check-binary` on both dist helpers | pass | rc 0, "static, stripped" each |
+| Harness (real compiled table, 5 s watchdog): FIFO / directory / tampered file at first location | pass | each `HelperFileMismatch`, no hang; bad first location not rescued by good second; good first = Ok |
+| New: plain file named `server` beside fake exe | pass | treated as absent (ENOTDIR), falls through to the dist fallback, Ok; not HelperFileMismatch |
+| install.sh tests (read, not run against real ~/.cargo) | covers no-zig path | FakeRepo copies the scripts into a tempdir, fake `cargo`/`pkg-config` on a PATH of `fakebin:/usr/bin:/bin` (excludes ~/.local/bin zig), `HOME` = tempdir, `--root` = tempdir/prefix, env cleared. Three tests: matching dist used, stale dist ignored with a download notice, no dist/no release says no helper (plus an old share helper being removed). Not covered: the with-zig build path and the missing-GTK message (no test seen). |
+Note: the dev `dist/` and cache copies are now skipped on mismatch, only the two packaged locations refuse; consistent with the doc comment and tests.
+
+QC R4 post-merge: cargo build --workspace pass, builds:: 44 passed 0 failed, fmt --check + clippy -D warnings pass (exit codes in qa-artifacts/R4/qc/pm-rc.txt).
