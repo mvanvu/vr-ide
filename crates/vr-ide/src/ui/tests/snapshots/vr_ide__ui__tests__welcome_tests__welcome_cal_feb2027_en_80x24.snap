@@ -1,0 +1,28 @@
+---
+source: crates/vr-ide/src/ui/tests/welcome_tests.rs
+expression: t.backend()
+---
+" /home/user/DEV/shop                                                            "
+"                                        │                                       "
+"  vr-ide v0.1.0                         │ SYSTEM ─────────────────────────────  "
+"  /home/user/DEV/shop                   │ CPU ▃▃▄▂▅▅▅▃▂▅▂▃▂▅▅▃▅▄▄▅▃▅▅▂▃▂▅  37%  "
+"  main · 1,284 files                    │ CORE 0▄ 1▂ 2▅ 3▂ 4▇ 5▃ 6▃ 7▄          "
+"                                        │ RAM ████████░░░░░░ 9.4/15.5 GiB  61%  "
+"  START ──────────────────────────────  │ SWP ██░░░░░░░░░░░░  0.3/2.0 GiB  15%  "
+"   + AI session   ctrl+f12              │ DSK ███░░░░░░░░ 120.0/465.8 GiB  26%  "
+"  ctrl+p  Go to file                    │                       345.8 GiB free  "
+"  f1      Command palette               │ LOAD                  1.42 1.18 0.97  "
+"  ctrl+e  Explorer                      │ UP                             3d 4h  "
+"  ctrl+o  Open file                     │                                       "
+"  ctrl+`  Terminal                      │ VR-IDE ─────────────────────────────  "
+"  f12     AI panel                      │ CPU                             1.2%  "
+"  ctrl+q  Quit                          │ RSS                           48 MiB  "
+"                                        │                                       "
+"  RECENT ─────────────────────────────  │ CALENDAR · Thứ Tư 10/02/2027 ───────  "
+"  src/main.rs                           │  Mo   Tu   We   Th   Fr   Sa   Su     "
+"  src/app.rs                            │   8    9   10   11   12   13   14     "
+"  Cargo.toml                            │ Âm lịch 5/1/2027 · Ngày Canh Thân     "
+"                                        │ Tháng Nhâm Dần · Tiết Lập xuân        "
+"                                        │ Thiên Lao Hắc Đạo · Xung tuổi Dần     "
+"                                        │ Giờ tốt  Tý Sửu Thìn Tỵ Mùi Tuất      "
+" /home/user/DEV/shop                                                            "
