@@ -23,12 +23,14 @@ use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 use vr_core::{DocError, Document, FsEvent, motion};
+use vr_fs::IndexMsg;
 use vr_fs::place::{SaveHow, WorkspaceFs};
 use vr_remote::builds::{CompiledBuild, HelperFile, HelperOptions, TRIPLES};
 use vr_remote::error::ConnectError;
 use vr_remote::fs::RemoteFs;
 use vr_remote::pty::{Program, PtyRequest};
 use vr_remote::remote::{FailReason, HostInfo, LinkState, Remote, RemoteEvent};
+use vr_remote::search::{self, LeaseStep};
 use vr_remote::session::Session;
 use vr_remote::ssh::argv::forbidden_word;
 use vr_remote::ssh::install::connect_with;
@@ -38,6 +40,7 @@ use vr_remote::supervisor::{
     Attempt, BACKOFF, Clock, Connector, MAX_TRIES, SshConnector, Stop, Supervisor, SystemClock,
 };
 use vr_remote::{testkit, transport};
+use vr_search::{Query, SearchMsg};
 use vr_server::{End, ServeOptions};
 use vr_term::TermStatus;
 
@@ -178,9 +181,9 @@ struct TestConnector {
     fails: VecDeque<ConnectError>,
     /// Every launch fails with this.
     always: Option<ConnectError>,
-    /// The `uid` the next helper reports is moved by this (a uid change on the host).
     /// Holds the first read of the next helper after its handshake (the fence request).
     hold: Option<Arc<Hold>>,
+    /// The `uid` the next helper reports is moved by this (a uid change on the host).
     uid_shift: u32,
     log: Arc<Mutex<Log>>,
 }
@@ -661,6 +664,119 @@ fn reconnect_drops_a_folder_whose_open_the_old_helper_answered() {
     let gone = w.place.delete(&[real.join("f.txt")]);
     assert!(gone[0].1.is_ok(), "{gone:?}");
     assert!(!real.join("f.txt").exists());
+    sup.stop();
+}
+
+/// A search or file list of folder `s`, held at `step` across a reconnect, while the window opens
+/// folder `w2` on the old helper: `s` has id 2 there, `w2` id 3, and the next helper numbers
+/// the window's folders `w` 1, `w2` 2, so the run's old id names `w2` on the new helper.
+/// Returns `w2` as the window opened it and what the run sent, once its thread has ended, with
+/// the supervisor (its helper ends with it).
+fn hold_a_lease_across_a_reconnect<M: Send + 'static>(
+    w: &Window,
+    step: LeaseStep,
+    start: impl FnOnce(&Remote, &Path, mpsc::Sender<M>),
+) -> (PathBuf, Vec<M>, Supervisor) {
+    let s = w.tmp.path().join("s");
+    let w2 = w.tmp.path().join("w2");
+    for d in [&s, &w2] {
+        fs::create_dir(d).unwrap();
+    }
+    fs::write(s.join("hay.txt"), "hay\n").unwrap();
+    fs::write(w2.join("f.txt"), "needle\n").unwrap();
+    let (conn, _log) = TestConnector::new(&w.server_dir());
+    let events = w.remote.events();
+    let sup = Supervisor::start(
+        w.place.clone(),
+        Box::new(conn),
+        Box::new(FakeClock::default()),
+    );
+    let hold = Arc::new(Hold::default());
+    let _open = Opener(hold.clone());
+    {
+        let (hold, target) = (hold.clone(), vec![s.clone()]);
+        search::add_lease_hook(move |at, folders| {
+            if at == step && folders == target.as_slice() {
+                hold.wait(0);
+            }
+        });
+    }
+    let (tx, rx) = mpsc::channel();
+    start(&w.remote, &s, tx);
+    hold.until_held(1);
+    let w2 = w.place.open_root(&w2).unwrap();
+    w.handle.kill();
+    until(&events, |e| *e == RemoteEvent::Reconnected);
+    hold.open();
+    // The run's thread holds the only sender: the channel closes when it has ended.
+    let end = Instant::now() + T;
+    let mut got = Vec::new();
+    loop {
+        match rx.recv_timeout(end.saturating_duration_since(Instant::now())) {
+            Ok(m) => got.push(m),
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) => panic!("the held run did not end"),
+        }
+    }
+    (w2, got, sup)
+}
+
+/// `w2` is still a folder of the new helper: a delete in it goes through.
+fn assert_still_open(w: &Window, w2: &Path) {
+    let gone = w.place.delete(&[w2.join("f.txt")]);
+    assert!(
+        gone[0].1.is_ok(),
+        "the old run closed w2 on the new helper: {gone:?}"
+    );
+    assert!(!w2.join("f.txt").exists());
+}
+
+#[test]
+fn reconnect_never_sends_a_search_of_the_old_helper_to_the_new_one() {
+    let w = Window::new();
+    let q = Query {
+        pattern: "needle".into(),
+        regex: false,
+        case_sensitive: true,
+        whole_word: false,
+    };
+    let (w2, got, sup) = hold_a_lease_across_a_reconnect(&w, LeaseStep::Run, |remote, s, tx| {
+        remote.search(&[s.to_path_buf()], &q, Arc::new(AtomicBool::new(false)), tx);
+    });
+    let hits: Vec<_> = got
+        .iter()
+        .filter_map(|m| match m {
+            SearchMsg::Batch(b) if !b.is_empty() => Some(b.clone()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert!(hits.is_empty(), "w2's hits listed under s: {hits:?}");
+    assert!(
+        got.iter().any(|m| matches!(m, SearchMsg::Error(_))),
+        "the search of a dropped session fails: {got:?}"
+    );
+    assert!(
+        matches!(got.last(), Some(SearchMsg::Done { matches: 0, .. })),
+        "{got:?}"
+    );
+    assert_still_open(&w, &w2);
+    sup.stop();
+}
+
+#[test]
+fn reconnect_never_closes_a_folder_of_the_new_helper_for_an_old_file_list() {
+    let w = Window::new();
+    let (w2, got, sup) = hold_a_lease_across_a_reconnect(&w, LeaseStep::Close, |remote, s, tx| {
+        remote.file_list(vec![(s.to_path_buf(), "s".into())], tx);
+    });
+    // Listed on the old helper before the hold: the list itself is fine.
+    assert!(
+        got.iter().any(|m| matches!(m, IndexMsg::Ready(_))),
+        "{} messages, no Ready",
+        got.len()
+    );
+    assert_still_open(&w, &w2);
     sup.stop();
 }
 
