@@ -33,7 +33,7 @@ use rustix::pty::OpenptFlags;
 use rustix::termios::Winsize;
 use vr_proto::msg::{AgentTool, Event, Program, PtySig, Request, Response, RpcError};
 
-use crate::dispatch::{Ctx, Inbound, Lane, Stream, rpc_io};
+use crate::dispatch::{Ctx, Inbound, Input, Lane, Stream, rpc_io};
 use crate::limits::{MAX_DATA, MAX_PTYS};
 use crate::{hello, procs};
 
@@ -59,6 +59,11 @@ static CHILD_UMASK: OnceLock<u32> = OnceLock::new();
 /// create files as a plain `ssh` login would (0644 under 022), not 0600.
 pub fn set_child_umask(mask: u32) {
     let _ = CHILD_UMASK.set(mask & 0o777);
+}
+
+/// The umask recorded by [`set_child_umask`]; also what files made for the user follow (fs_write).
+pub fn child_umask() -> Option<u32> {
+    CHILD_UMASK.get().copied()
 }
 
 /// Per-connection state of this module: the open PTYs by the id of their `PtyOpen` stream.
@@ -582,7 +587,7 @@ fn run(
     shared: &Shared,
     pid: u32,
     master: &OwnedFd,
-    mut input: Option<Receiver<Inbound>>,
+    mut input: Option<Input>,
     mut writer: Option<Sender<Vec<u8>>>,
     queued: &AtomicUsize,
 ) {

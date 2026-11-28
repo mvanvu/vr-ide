@@ -17,7 +17,7 @@ use std::collections::HashSet;
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -53,20 +53,12 @@ pub const TMP_MARK: &[u8] = b".vr-tmp.";
 const NAME_MAX: usize = 255;
 const SETID_BITS: u32 = 0o6000;
 
-/// The umask the user's own tools apply (see [`user_umask`]).
-static USER_UMASK: OnceLock<u32> = OnceLock::new();
-
-/// Records the umask the helper started with, before it hardened its own to 077.
-pub fn set_user_umask(mask: u32) {
-    let _ = USER_UMASK.set(mask & 0o777);
-}
-
 /// The umask files and folders made for the user get, so they come out as the user's own tools
-/// make them (0644 / 0755 under 022), not with the helper's private 077. Stand-in until the
-/// umask `main` saves before hardening (R11) is on master: then this reads that one. With none
-/// recorded (in-process tests), the process's current umask.
+/// make them (0644 / 0755 under 022), not with the helper's private 077: the umask `main` saved before
+/// hardening ([`crate::pty::child_umask`]). With none recorded (in-process tests), the process's
+/// current umask.
 fn user_umask() -> u32 {
-    USER_UMASK.get().copied().unwrap_or_else(current_umask)
+    crate::pty::child_umask().unwrap_or_else(current_umask)
 }
 
 /// The process umask, read without changing it (`umask(2)` can only swap it).

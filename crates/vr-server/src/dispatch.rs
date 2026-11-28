@@ -3,7 +3,9 @@
 //! Each request runs on its own thread with a [`Stream`]: events and data go out through it, the
 //! stream ends with exactly one [`Stream::finish`] (dropping it unanswered sends an error), and the
 //! client's Data / End / Credit for it arrive on [`Stream::input`]. After a Cancel or a drop the
-//! stream is answered by the connection and every later send returns [`SendError::Gone`].
+//! stream is answered by the connection and every later send returns [`SendError::Gone`]; a Write
+//! past End is the exception: it answers itself (a client Cancel stops it only before the rename,
+//! a drop lets it complete).
 
 use std::io;
 use std::ops::Deref;

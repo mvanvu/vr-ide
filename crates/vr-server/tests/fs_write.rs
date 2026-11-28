@@ -994,7 +994,7 @@ fn fs_write_cut_after_end_completes_the_save_waiting_for_the_lock() {
 fn fs_write_new_entries_get_the_users_umask_modes() {
     // The helper itself runs with umask 077; what it makes for the user follows the umask the
     // user's own login has (0o027 here, unlike this process's).
-    vr_server::fs_write::set_user_umask(0o027);
+    vr_server::pty::set_child_umask(0o027);
     let fx = fixture();
     let mut c = Client::start();
     let root = c.open_root(&fx.ws);
