@@ -79,29 +79,23 @@ mod fs_conformance {
         delete_reports_each_path,
     );
 
-    // The helper's Watch / WatchSet read the root table only once R10b lands (its
-    // `search::root_dir` stand-in answers NotFound for every root until then). The watch rules
-    // of RemoteFs are covered on the fake helper below meanwhile.
+    // Watch cases over the real helper; the fake-helper tests below add the client-only rules.
     #[test]
-    #[ignore = "waits for R10b: the server's Watch / WatchSet read R10's root table"]
     fn watch_dir_reports_an_entry_made_elsewhere() {
         with_remote(vr_fs::conformance::watch_dir_reports_an_entry_made_elsewhere)
     }
 
     #[test]
-    #[ignore = "waits for R10b: the server's Watch / WatchSet read R10's root table"]
     fn watch_reports_a_file_changed_elsewhere() {
         with_remote(vr_fs::conformance::watch_reports_a_file_changed_elsewhere)
     }
 
     #[test]
-    #[ignore = "waits for R10b: the server's Watch / WatchSet read R10's root table"]
     fn own_save_is_not_reported() {
         with_remote(vr_fs::conformance::own_save_is_not_reported)
     }
 
     #[test]
-    #[ignore = "waits for R10b: the server's Watch / WatchSet read R10's root table"]
     fn watch_dirs_and_unwatch_follow_the_set() {
         with_remote(vr_fs::conformance::watch_dirs_and_unwatch_follow_the_set)
     }
