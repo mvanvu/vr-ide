@@ -568,6 +568,10 @@ fn start_folder(app: &App) -> PathBuf {
 
 /// The picker in its own tab (or the open one again), preselecting the active session's tool.
 pub fn open_picker(app: &mut App) {
+    // No workspace folder: no agent starts (run 7 T1, AC-3; the folder step is T2's).
+    if app.needs_folder("AI") {
+        return;
+    }
     let prefer = app
         .ai
         .active_session()
@@ -697,6 +701,9 @@ pub fn open_tool(app: &mut App, arg: &str) -> Result<(), String> {
             }
         }
     };
+    if app.workspace.is_empty() {
+        return Err(format!("/ai: {}", crate::app::NO_FOLDER));
+    }
     let tool = find_tool(app, name)?;
     if let Some(a) = &account {
         if !picker::supports_accounts(&tool.name) {
@@ -912,6 +919,7 @@ fn start_program(
         marker: None,
         env_remove,
         attention: true,
+        hosts_programs: false,
     };
     let output = Arc::new(AtomicBool::new(false));
     let size = grid_size(app);

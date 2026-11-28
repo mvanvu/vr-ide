@@ -398,7 +398,7 @@ fn replace_one_and_all_single_undo() {
     assert_eq!(count_text(&app), "2/3");
     app.handle_key(key(KeyCode::Esc));
     assert!(!app.edit_mode(), "Esc returns to read mode");
-    crate::app_tests::space_i(&mut app);
+    crate::app_tests::ctrl_i(&mut app);
     app.handle_key(ctrl('z'));
     assert_eq!(text(&app), ORIGINAL, "replace one is one undo step");
     assert!(!app.active_doc().unwrap().buffer.history().can_undo());
@@ -412,7 +412,7 @@ fn replace_one_and_all_single_undo() {
     assert_eq!(text(&app), ALL);
     assert!(app.notices.iter().any(|n| n.text.contains('3')));
     app.handle_key(key(KeyCode::Esc));
-    crate::app_tests::space_i(&mut app);
+    crate::app_tests::ctrl_i(&mut app);
     app.handle_key(ctrl('z'));
     assert_eq!(text(&app), ORIGINAL, "replace all is one undo step");
     assert!(!app.active_doc().unwrap().buffer.history().can_undo());

@@ -12,6 +12,7 @@ pub mod commands;
 mod config_reload;
 pub mod desktop;
 pub mod event_loop;
+pub mod folder_picker;
 pub mod frontend;
 pub mod git;
 pub mod monitor;
@@ -43,9 +44,13 @@ mod completion_tests;
 #[cfg(test)]
 mod config_reload_tests;
 #[cfg(test)]
+mod context_keys_tests;
+#[cfg(test)]
 mod desktop_tests;
 #[cfg(test)]
 mod dialog_tests;
+#[cfg(test)]
+mod empty_workspace_tests;
 #[cfg(test)]
 mod explorer_menu_tests;
 #[cfg(test)]

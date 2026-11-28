@@ -154,7 +154,7 @@ fn go_to_file_lists_every_root_by_name_and_opens_from_the_second() {
     );
     // The status bar / tab names show the root.
     assert_eq!(app.active_name(), "web/src/main.rs");
-    assert_eq!(app.active_root().path, roots[1]);
+    assert_eq!(app.active_root().unwrap().path, roots[1]);
     assert_eq!(app.title(), "vr-ide — api, web");
 }
 
@@ -245,7 +245,7 @@ fn add_and_remove_root_update_index_search_and_watches_live() {
     let two = roots[1].join("two.txt");
     app.open_path(&two).unwrap();
     app.refocus_editor_in_read_mode();
-    crate::app_tests::space_i(&mut app);
+    crate::app_tests::ctrl_i(&mut app);
     typ(&mut app, "x");
     let removed = app.remove_root(id).unwrap();
     assert_eq!(removed.path, roots[1]);
@@ -281,7 +281,7 @@ fn add_root_refuses_nested_and_duplicate_folders_and_the_last_root_stays() {
         app.add_root(roots[0].parent().unwrap()),
         Err(WorkspaceError::Contains { .. })
     ));
-    let only = app.workspace.primary().id;
+    let only = app.workspace.primary().unwrap().id;
     assert_eq!(app.remove_root(only).unwrap_err(), WorkspaceError::LastRoot);
     assert_eq!(app.workspace.len(), 1);
 }
@@ -293,7 +293,7 @@ fn removing_the_first_root_moves_the_explorer_to_the_next() {
     app.start_watcher();
     app.watch_root();
     crate::commands::explorer::ensure_loaded(&mut app);
-    let first = app.workspace.primary().id;
+    let first = app.workspace.primary().unwrap().id;
     app.remove_root(first).unwrap();
     assert_eq!(app.explorer.root(), roots[1]);
     assert!(app.explorer.is_loaded());
@@ -320,7 +320,7 @@ fn open_workspace_asks_for_unsaved_files_then_replaces_the_roots() {
     app.recovery_dir = Some(state.path().join("recovery"));
     app.recent_workspaces_file = Some(state.path().join("recent.toml"));
     app.open_path(&roots[0].join("one.txt")).unwrap();
-    crate::app_tests::space_i(&mut app);
+    crate::app_tests::ctrl_i(&mut app);
     typ(&mut app, "x");
 
     let target = Workspace::from_paths(&roots[1..]).unwrap().0;
@@ -362,7 +362,7 @@ fn open_workspace_asks_for_unsaved_files_then_replaces_the_roots() {
     assert!(app.dialog.is_none());
     assert_eq!(app.workspace.paths(), roots[..1]);
     app.open_path(&roots[0].join("one.txt")).unwrap();
-    crate::app_tests::space_i(&mut app);
+    crate::app_tests::ctrl_i(&mut app);
     typ(&mut app, "y");
     app.open_workspace(target);
     choose(&mut app, "Save all");
@@ -418,7 +418,7 @@ fn recovery_entries_record_the_root_of_each_file() {
     app.recovery_dir = Some(state.path().join("recovery"));
     for r in &roots {
         app.open_path(&r.join("x.txt")).unwrap();
-        crate::app_tests::space_i(&mut app);
+        crate::app_tests::ctrl_i(&mut app);
         typ(&mut app, "z");
     }
     let written = app.keep_discarded(&[0, 1]).unwrap();
@@ -445,7 +445,7 @@ fn open_workspace_switches_nothing_when_unsaved_work_cannot_be_kept() {
     let blocker = tempfile::NamedTempFile::new().unwrap();
     app.recovery_dir = Some(blocker.path().join("recovery"));
     app.open_path(&roots[0].join("one.txt")).unwrap();
-    crate::app_tests::space_i(&mut app);
+    crate::app_tests::ctrl_i(&mut app);
     typ(&mut app, "x");
     app.open_workspace(Workspace::single(roots[1].clone()));
     choose(&mut app, "Discard");

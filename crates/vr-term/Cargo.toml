@@ -5,10 +5,12 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+vr-core.workspace = true
 portable-pty.workspace = true
 alacritty_terminal.workspace = true
 thiserror.workspace = true
-rustix = { workspace = true, features = ["process", "event", "fs"] }
+rustix = { workspace = true, features = ["process", "event", "fs", "termios"] }
 
 [dev-dependencies]
+vr-core = { workspace = true, features = ["test-util"] }
 tempfile.workspace = true

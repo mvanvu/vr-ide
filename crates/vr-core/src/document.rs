@@ -17,6 +17,7 @@ use std::time::{Duration, SystemTime};
 
 use ropey::Rope;
 
+use crate::fence;
 use crate::safe_replace;
 use crate::text::Buffer;
 use crate::transaction::{Change, Transaction};
@@ -88,6 +89,21 @@ pub enum DocError {
     ChangedOnDisk,
     #[error("document has no path")]
     NoPath,
+    /// A local disk method was called on a document whose bytes live elsewhere
+    /// (`Backing::External`); nothing was read or written.
+    #[error("the document is not a local file")]
+    NotLocal,
+}
+
+/// Where a document's bytes live.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Backing {
+    /// A file on this machine's disk: `open`, `save*`, `reload` and `check_disk` use it.
+    LocalDisk,
+    /// Supplied and taken by someone else (a remote workspace) through `from_bytes` /
+    /// `to_bytes` / `mark_saved_at`; every local disk method returns `DocError::NotLocal`
+    /// and touches no file, even when a local file has the same path.
+    External,
 }
 
 /// Cheap identity of a file's state on disk. `ctime` is included because tools that restore
@@ -104,6 +120,7 @@ pub struct DiskStamp {
 impl DiskStamp {
     /// Stamp of the file `path` points to (links followed); `None` when it does not exist.
     pub fn of(path: &Path) -> io::Result<Option<Self>> {
+        fence::check(path)?;
         match fs::metadata(path) {
             Ok(m) => Ok(Some(Self::from_meta(&m))),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -372,6 +389,7 @@ pub struct Document {
     saved_revision: u64,
     disk: Option<Snapshot>,
     own_writes: Option<OwnWrites>,
+    backing: Backing,
 }
 
 impl Document {
@@ -389,6 +407,7 @@ impl Document {
             highlight_limit: u64::MAX,
             disk: None,
             own_writes: None,
+            backing: Backing::LocalDisk,
         }
     }
 
@@ -407,7 +426,78 @@ impl Document {
             highlight_limit: max_size_highlight,
             disk: Some(loaded.snapshot),
             own_writes: None,
+            backing: Backing::LocalDisk,
         })
+    }
+
+    /// A document over bytes a remote workspace supplied (`Backing::External`). Decoded like
+    /// `open` (BOM, UTF-16 and non-UTF-8 read-only, binary refused); `path` is kept for
+    /// display and matching only and is never read or written here.
+    pub fn from_bytes(path: &Path, bytes: Vec<u8>, max_highlight: u64) -> Result<Self, DocError> {
+        let len = bytes.len() as u64;
+        let (text, encoding) = decode(bytes)?;
+        let buffer = Buffer::from_str(&text);
+        Ok(Self {
+            path: Some(path.to_path_buf()),
+            saved_revision: buffer.revision(),
+            buffer,
+            line_ending: LineEnding::detect(&text),
+            read_only: matches!(encoding, Encoding::Other(_)),
+            encoding,
+            disk_state: DiskState::InSync,
+            highlight: len <= max_highlight,
+            highlight_limit: max_highlight,
+            disk: None,
+            own_writes: None,
+            backing: Backing::External,
+        })
+    }
+
+    /// The bytes a save writes: the UTF-8 BOM when the document had one, then the text with
+    /// its line breaks as they are. `Err(NotUtf8ReadOnly)` for a read-only document, like a
+    /// local save: its buffer holds a display decoding (Latin-1, UTF-16), and sending that
+    /// would rewrite the file in another encoding.
+    pub fn to_bytes(&self) -> Result<Vec<u8>, DocError> {
+        if self.read_only {
+            return Err(DocError::NotUtf8ReadOnly);
+        }
+        let text = self.buffer.text();
+        let bom = self.encoding == Encoding::Utf8Bom;
+        let mut out = Vec::with_capacity(text.len_bytes() + if bom { UTF8_BOM.len() } else { 0 });
+        if bom {
+            out.extend_from_slice(UTF8_BOM);
+        }
+        for chunk in text.chunks() {
+            out.extend_from_slice(chunk.as_bytes());
+        }
+        Ok(out)
+    }
+
+    /// Marks the text at undo `revision` as saved (a remote save that sent that revision):
+    /// typing after it reads as modified, the next edit starts a new undo group, and the disk
+    /// state is `InSync`.
+    pub fn mark_saved_at(&mut self, revision: u64) {
+        self.buffer.break_undo_group();
+        self.saved_revision = revision;
+        self.disk_state = DiskState::InSync;
+    }
+
+    /// For a remote workspace that tracks the file itself.
+    pub fn set_disk_state(&mut self, s: DiskState) {
+        self.disk_state = s;
+    }
+
+    pub fn backing(&self) -> Backing {
+        self.backing
+    }
+
+    /// `Err(NotLocal)` for a document whose bytes are not on the local disk; every local disk
+    /// method asks this before anything else, so it never reads or writes a file.
+    fn local(&self) -> Result<(), DocError> {
+        match self.backing {
+            Backing::LocalDisk => Ok(()),
+            Backing::External => Err(DocError::NotLocal),
+        }
     }
 
     /// Compares undo revisions (D26), so editing and undoing back reads as unmodified.
@@ -434,6 +524,7 @@ impl Document {
     /// reading the text the prompt shows: the user then sees this version or a later one,
     /// and a later one makes `save_overwrite_seen` refuse.
     pub fn disk_version(&self) -> Result<DiskVersion, DocError> {
+        self.local()?;
         DiskVersion::of_path(self.path.as_deref().ok_or(DocError::NoPath)?)
     }
 
@@ -442,6 +533,7 @@ impl Document {
     /// (or a file where none was shown) is there, so the UI asks again with a fresh
     /// `disk_version`. Same commit as `save`: that newer version is never replaced.
     pub fn save_overwrite_seen(&mut self, seen: &DiskVersion) -> Result<Saved, DocError> {
+        self.local()?;
         if self.read_only {
             return Err(DocError::NotUtf8ReadOnly);
         }
@@ -460,9 +552,12 @@ impl Document {
     /// during the save is never replaced (`Err(ChangedOnDisk)`), D89. A prompt uses
     /// `save_as_seen` with the version the user was shown.
     pub fn save_as(&mut self, p: &Path) -> Result<Saved, DocError> {
+        self.local()?;
         if self.read_only {
             return Err(DocError::NotUtf8ReadOnly);
         }
+        // Before `is_own_path`, which resolves both paths on disk.
+        fence::check(p)?;
         if self.is_own_path(p) {
             return self.save();
         }
@@ -485,9 +580,11 @@ impl Document {
     /// last loaded or saved: a fresh version does not help. The UI shows the external-change
     /// prompt instead (Keep mine → `save_overwrite_seen`, or Reload; D81).
     pub fn save_as_seen(&mut self, p: &Path, seen: &DiskVersion) -> Result<Saved, DocError> {
+        self.local()?;
         if self.read_only {
             return Err(DocError::NotUtf8ReadOnly);
         }
+        fence::check(p)?;
         let own = self.is_own_path(p);
         // Refuse before the temp file is written; the commit checks again.
         if !still_fresh(p, &seen.0).map_err(|e| io_error(e, p))? {
@@ -516,6 +613,7 @@ impl Document {
     /// Replaces the text with the file's content as one undo step, keeping the cursor
     /// clamped; the document is unmodified afterwards. A failed load leaves the buffer as is.
     pub fn reload(&mut self) -> Result<(), DocError> {
+        self.local()?;
         let path = self.path.clone().ok_or(DocError::NoPath)?;
         let loaded = match load(&path) {
             Err(DocError::Io(e)) if e.kind() == io::ErrorKind::NotFound => {
@@ -551,8 +649,12 @@ impl Document {
 
     /// Compares the file on disk with what we last loaded or saved and updates `disk_state`.
     /// Reads the file only when its stamp changed (to ignore touches without content changes).
-    /// An I/O error keeps the previous state.
+    /// An I/O error keeps the previous state. A `Backing::External` document is not on this
+    /// disk: its state is the one the remote side set (`set_disk_state`), and nothing is read.
     pub fn check_disk(&mut self) -> DiskState {
+        if self.backing == Backing::External {
+            return self.disk_state;
+        }
         let Some(path) = self.path.clone() else {
             return self.disk_state;
         };
@@ -581,6 +683,7 @@ impl Document {
     }
 
     fn save_to_own_path(&mut self, check: bool) -> Result<Saved, DocError> {
+        self.local()?;
         if self.read_only {
             return Err(DocError::NotUtf8ReadOnly);
         }
@@ -628,7 +731,10 @@ impl Document {
     }
 
     fn write_to(&mut self, path: &Path, expect: Option<Expected>) -> Result<Saved, DocError> {
+        fence::check(path)?;
         let target = resolve_links(path).map_err(|e| io_error(e, path))?;
+        // A symlink beneath an allowed directory must not carry the write out of it.
+        fence::check(&target)?;
         let bom = self.encoding == Encoding::Utf8Bom;
         let written = write_atomic(&target, bom, self.buffer.text(), expect)
             .map_err(|e| io_error(e, path))?;
@@ -687,6 +793,7 @@ struct Loaded {
 }
 
 fn load(path: &Path) -> Result<Loaded, DocError> {
+    fence::check(path)?;
     let mut file = File::open(path).map_err(|e| io_error(e, path))?;
     // Stamp before reading: a write racing the read then shows up as a changed stamp and hash.
     let meta = file.metadata().map_err(|e| io_error(e, path))?;
@@ -835,6 +942,7 @@ impl Drop for TempGuard {
 /// A new file in `dir`, created exclusively with `mode`, under a name `is_save_temp` knows (the
 /// watcher never reports it): the temp file of an atomic replace next to its target.
 pub fn create_temp(dir: &Path, mode: u32) -> io::Result<(PathBuf, File)> {
+    fence::check(dir)?;
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     for _ in 0..100 {
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -878,6 +986,7 @@ impl DiskVersion {
     /// As, or at submit for a name that does not exist, and pass it to
     /// `Document::save_as_seen`.
     pub fn of_path(path: &Path) -> Result<DiskVersion, DocError> {
+        fence::check(path)?;
         // A stamp and a hash taken around a write would describe two different versions, and
         // the save would then accept the later one as "seen": read until the file held still.
         for _ in 0..DISK_VERSION_TRIES {
@@ -2391,6 +2500,187 @@ mod tests {
         );
         type_at_end(&mut doc, "c");
         assert_eq!(doc.save().unwrap().other_hard_links, 0);
+    }
+
+    // Byte API and Backing::External (remote documents, SEC-R8 layer 1).
+
+    /// Byte samples covering every decoding branch of `open`.
+    const SAMPLES: &[&[u8]] = &[
+        b"hello\nxin ch\xC3\xA0o\n",
+        b"a\r\nb\r\n",
+        b"a\rb",
+        b"no newline",
+        b"",
+        b"\xEF\xBB\xBFhi\n",
+        b"caf\xE9\n",
+        b"\xFF\xFEh\0i\0",
+        b"\xFE\xFF\0h\0i",
+    ];
+
+    #[test]
+    fn from_bytes_decodes_like_open() {
+        let dir = tempfile::tempdir().unwrap();
+        for (i, bytes) in SAMPLES.iter().enumerate() {
+            let p = dir.path().join(format!("s{i}"));
+            fs::write(&p, bytes).unwrap();
+            let local = Document::open(&p, 4).unwrap();
+            let remote = Document::from_bytes(Path::new("/srv/x"), bytes.to_vec(), 4).unwrap();
+            assert_eq!(remote.buffer.text(), local.buffer.text(), "sample {i}");
+            assert_eq!(remote.encoding, local.encoding, "sample {i}");
+            assert_eq!(remote.line_ending, local.line_ending, "sample {i}");
+            assert_eq!(remote.read_only, local.read_only, "sample {i}");
+            assert_eq!(remote.highlight, local.highlight, "sample {i}");
+            assert!(!remote.is_modified());
+            assert_eq!(remote.disk_state, DiskState::InSync);
+            assert_eq!(remote.path.as_deref(), Some(Path::new("/srv/x")));
+            assert_eq!(remote.backing(), Backing::External);
+            assert_eq!(local.backing(), Backing::LocalDisk);
+            assert_eq!(remote.disk_stamp(), None);
+        }
+    }
+
+    #[test]
+    fn from_bytes_refuses_binary() {
+        let r = Document::from_bytes(Path::new("/srv/bin"), b"ab\0cd".to_vec(), 1 << 20);
+        assert!(matches!(r, Err(DocError::Binary)));
+    }
+
+    #[test]
+    fn from_bytes_never_touches_a_local_file_of_the_same_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("decoy.txt");
+        fs::write(&p, "local").unwrap();
+        let doc = Document::from_bytes(&p, b"remote".to_vec(), 1 << 20).unwrap();
+        assert_eq!(doc.buffer.text().to_string(), "remote");
+        assert_eq!(fs::read(&p).unwrap(), b"local");
+    }
+
+    #[test]
+    fn to_bytes_round_trips_from_bytes() {
+        for bytes in SAMPLES.iter().take(6) {
+            let doc = Document::from_bytes(Path::new("/srv/x"), bytes.to_vec(), 1 << 20).unwrap();
+            assert_eq!(doc.to_bytes().unwrap(), *bytes);
+        }
+    }
+
+    #[test]
+    fn to_bytes_refuses_a_read_only_document() {
+        // The buffer holds a display decoding: sending it would rewrite the server file.
+        for bytes in SAMPLES.iter().skip(6) {
+            let doc = Document::from_bytes(Path::new("/srv/x"), bytes.to_vec(), 1 << 20).unwrap();
+            assert!(doc.read_only);
+            assert!(matches!(doc.to_bytes(), Err(DocError::NotUtf8ReadOnly)));
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("l1");
+        fs::write(&p, b"caf\xE9").unwrap();
+        let local = Document::open(&p, 1 << 20).unwrap();
+        assert!(matches!(local.to_bytes(), Err(DocError::NotUtf8ReadOnly)));
+    }
+
+    #[test]
+    fn to_bytes_equals_what_a_local_save_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        for (i, bytes) in SAMPLES.iter().take(6).enumerate() {
+            let p = dir.path().join(format!("s{i}"));
+            fs::write(&p, bytes).unwrap();
+            let mut doc = Document::open(&p, 1 << 20).unwrap();
+            type_at_end(&mut doc, "é\r\nz");
+            doc.save().unwrap();
+            assert_eq!(doc.to_bytes().unwrap(), fs::read(&p).unwrap(), "sample {i}");
+        }
+    }
+
+    #[test]
+    fn mark_saved_at_keeps_typing_after_the_sent_revision_modified() {
+        let mut doc = Document::from_bytes(Path::new("/srv/x"), b"a".to_vec(), 1 << 20).unwrap();
+        type_at_end(&mut doc, "b");
+        let sent = doc.buffer.revision();
+        // The save job ends the typing group when it takes the bytes.
+        doc.buffer.break_undo_group();
+        doc.set_disk_state(DiskState::ChangedOnDisk);
+        assert_eq!(doc.disk_state, DiskState::ChangedOnDisk);
+        // Typing while the save is on its way.
+        type_at_end(&mut doc, "c");
+        doc.mark_saved_at(sent);
+        assert!(doc.is_modified(), "text typed during the save is unsaved");
+        assert_eq!(doc.disk_state, DiskState::InSync);
+        doc.buffer.undo();
+        assert!(
+            !doc.is_modified(),
+            "undo back to the sent text reads as saved"
+        );
+        doc.buffer.redo();
+        doc.mark_saved_at(doc.buffer.revision());
+        assert!(!doc.is_modified());
+        // The save ended the typing group: the next edit is its own undo step.
+        type_at_end(&mut doc, "d");
+        doc.buffer.undo();
+        assert_eq!(doc.buffer.text().to_string(), "abc");
+        assert!(!doc.is_modified());
+    }
+
+    #[test]
+    fn external_document_refuses_every_local_disk_method() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("decoy.txt");
+        fs::write(&p, "local").unwrap();
+        let other = dir.path().join("other.txt");
+        let mut doc = Document::from_bytes(&p, b"remote".to_vec(), 1 << 20).unwrap();
+        type_at_end(&mut doc, "!");
+        let seen = DiskVersion::of_path(&p).unwrap();
+        let absent = DiskVersion::of_path(&other).unwrap();
+
+        assert!(matches!(doc.save(), Err(DocError::NotLocal)));
+        assert!(matches!(doc.save_overwrite(), Err(DocError::NotLocal)));
+        assert!(matches!(
+            doc.save_overwrite_seen(&seen),
+            Err(DocError::NotLocal)
+        ));
+        assert!(matches!(doc.save_as(&p), Err(DocError::NotLocal)));
+        assert!(matches!(doc.save_as(&other), Err(DocError::NotLocal)));
+        assert!(matches!(
+            doc.save_as_seen(&p, &seen),
+            Err(DocError::NotLocal)
+        ));
+        assert!(matches!(
+            doc.save_as_seen(&other, &absent),
+            Err(DocError::NotLocal)
+        ));
+        assert!(matches!(doc.reload(), Err(DocError::NotLocal)));
+        assert!(matches!(doc.disk_version(), Err(DocError::NotLocal)));
+
+        // check_disk returns a state, not a Result: it keeps the state the remote side set.
+        fs::write(&p, "changed locally").unwrap();
+        assert_eq!(doc.check_disk(), DiskState::InSync);
+        doc.set_disk_state(DiskState::DeletedOnDisk);
+        fs::remove_file(&p).unwrap();
+        fs::write(&p, "local").unwrap();
+        assert_eq!(doc.check_disk(), DiskState::DeletedOnDisk);
+
+        // Nothing was written: the file and the directory are as before, no temp file.
+        assert_eq!(fs::read(&p).unwrap(), b"local");
+        assert_eq!(dir_names(dir.path()), vec!["decoy.txt"]);
+        assert_eq!(
+            doc.path.as_deref(),
+            Some(p.as_path()),
+            "save_as kept the path"
+        );
+        assert_eq!(doc.buffer.text().to_string(), "remote!");
+        assert!(doc.is_modified());
+    }
+
+    #[test]
+    fn external_read_only_document_still_says_not_local() {
+        let mut doc =
+            Document::from_bytes(Path::new("/srv/l1"), b"caf\xE9".to_vec(), 1 << 20).unwrap();
+        assert!(doc.read_only);
+        assert!(matches!(doc.save(), Err(DocError::NotLocal)));
+    }
+
+    #[test]
+    fn untitled_document_is_local() {
+        assert_eq!(Document::untitled().backing(), Backing::LocalDisk);
     }
 
     #[test]

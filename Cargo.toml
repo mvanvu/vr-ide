@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/vr-core", "crates/vr-config", "crates/vr-fs", "crates/vr-search", "crates/vr-syntax", "crates/vr-ide", "crates/vr-term", "crates/vr-git", "crates/vr-window"]
+members = ["crates/vr-core", "crates/vr-config", "crates/vr-fs", "crates/vr-search", "crates/vr-syntax", "crates/vr-ide", "crates/vr-term", "crates/vr-git", "crates/vr-window", "crates/vr-proto", "crates/vr-server", "crates/vr-remote"]
 
 [workspace.package]
 version = "0.1.0"
@@ -34,6 +34,12 @@ insta = "1.49.0"
 tempfile = "3.27.0"
 similar = "3.2.1"
 serde_json = "1.0.154"
+
+# Remote workspace (vr-proto, vr-server, vr-remote). postcard 1.1.3 and sha2 0.10.9 are the newest
+# releases published at least 14 days ago (BASE-8); both are API-compatible with the planned 1.2.0 / 0.11.2.
+postcard = { version = "=1.1.3", default-features = false, features = ["use-std"] }
+sha2 = "=0.10.9"
+proptest = "=1.12.0"
 
 # AI login window (vr-ide feature `login-window`): URL parsing for its allow-list, the window
 # and the web view (WebKitGTK 4.1 on Linux).
@@ -70,6 +76,9 @@ vr-syntax = { path = "crates/vr-syntax" }
 vr-term = { path = "crates/vr-term" }
 vr-git = { path = "crates/vr-git" }
 vr-window = { path = "crates/vr-window" }
+vr-proto = { path = "crates/vr-proto" }
+vr-server = { path = "crates/vr-server" }
+vr-remote = { path = "crates/vr-remote" }
 
 # Integrated terminal (M5): PTY (MIT) and emulator (Apache-2.0), wrapped by vr-term's own types.
 portable-pty = "=0.9.0"

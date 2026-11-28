@@ -7,6 +7,7 @@ pub mod editor_view;
 pub mod explorer;
 pub mod explorer_menu;
 pub mod find_bar;
+pub mod folder_picker;
 pub mod layout;
 pub mod palette;
 pub mod safe_text;
@@ -41,6 +42,9 @@ pub fn render_with(frame: &mut Frame, app: &mut App, theme: &Theme) {
         ssh_view::render(frame, area, app, theme);
         if app.palette.is_some() {
             palette::render(frame, area, app, theme);
+        }
+        if let Some((p, _)) = &mut app.folder_picker {
+            folder_picker::render(frame, area, p, theme);
         }
         app.syntax.frame_drawn();
         return;
@@ -99,6 +103,9 @@ pub fn render_with(frame: &mut Frame, app: &mut App, theme: &Theme) {
     explorer_menu::render(frame.buffer_mut(), area, app, theme);
     if app.palette.is_some() {
         palette::render(frame, area, app, theme);
+    }
+    if let Some((p, _)) = &mut app.folder_picker {
+        folder_picker::render(frame, area, p, theme);
     }
     if let Some(d) = &mut app.dialog {
         d.widget.render(frame, area, theme);
@@ -229,10 +236,10 @@ mod tests {
         }
         // second.rs: modified; third.md: active, changed on disk while modified.
         app.set_active(1);
-        crate::app_tests::space_i(&mut app);
+        crate::app_tests::ctrl_i(&mut app);
         key(&mut app, KeyCode::Char('x'), KeyModifiers::NONE);
         app.set_active(2);
-        crate::app_tests::space_i(&mut app);
+        crate::app_tests::ctrl_i(&mut app);
         key(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
         app.docs[2].disk_state = vr_core::DiskState::ChangedOnDisk;
         app.notices.clear();
@@ -389,7 +396,7 @@ mod tests {
         key(&mut app, KeyCode::Char('x'), KeyModifiers::NONE);
         std::fs::write(d.path().join("second.rs"), "fn a() {}\n").unwrap();
         app.open_path(std::path::Path::new("second.rs")).unwrap();
-        crate::app_tests::space_i(&mut app);
+        crate::app_tests::ctrl_i(&mut app);
         key(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
         app.run_command("app.quit", crate::commands::CmdArgs::None);
         snap("render_confirm_dialog", &mut app);
@@ -423,7 +430,7 @@ mod tests {
         // Dialog buttons answer clicks; clicks elsewhere do nothing while it is open.
         std::fs::write(d.path().join("b.txt"), "b\n").unwrap();
         // Closed from outside: back in read mode (D145).
-        crate::app_tests::space_i(&mut app);
+        crate::app_tests::ctrl_i(&mut app);
         key(&mut app, KeyCode::Char('y'), KeyModifiers::NONE);
         app.run_command("app.quit", crate::commands::CmdArgs::None);
         draw(&mut app, 40, 12);
@@ -581,7 +588,7 @@ mod tests {
         std::fs::write(dir.path().join("l1.txt"), b"caf\xe9\n").unwrap();
         let (mut app, _) = test_app(dir.path());
         app.open_path(&deep.join("handler.rs")).unwrap();
-        crate::app_tests::space_i(&mut app);
+        crate::app_tests::ctrl_i(&mut app);
         key(&mut app, KeyCode::Char('x'), KeyModifiers::NONE);
         app.docs[0].disk_state = vr_core::DiskState::ChangedOnDisk;
         for w in [40u16, 30, 80] {
