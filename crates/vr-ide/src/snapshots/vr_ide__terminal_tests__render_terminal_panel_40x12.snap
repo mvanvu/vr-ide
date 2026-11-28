@@ -7,7 +7,7 @@ expression: t.backend()
 "                                        "
 " CPU                                  — "
 " RAM ░░░░░░░░░░░░░░░░░░░░░░░░░░░ —    — "
-"                                        "
+" DSK ░░░░░░░░░░░░░░░░░░░░░░░░░░░ —    — "
 " 1 sh x  2 htop [0] x  +    ctrl+` hide "
 "$ ls --color                            "
 "docs  src  README.md  run.sh            "
