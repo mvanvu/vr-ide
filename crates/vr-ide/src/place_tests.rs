@@ -453,30 +453,29 @@ fn place_remote_welcome_recent_row_opens_nothing_local() {
     app.become_remote(place).unwrap();
     let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
     t.draw(|f| crate::ui::render(f, &mut app)).unwrap();
-    // A row that is drawn must refuse; a row that is not drawn cannot be clicked.
-    let hit = app
+    // The welcome draws the row in a remote window too; its click must refuse.
+    let r = app
         .welcome_hits
         .iter()
         .find(|(_, h)| *h == crate::ui::welcome::WelcomeHit::Recent(0))
-        .map(|(r, _)| *r);
-    if let Some(r) = hit {
-        for kind in [
-            crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
-            crossterm::event::MouseEventKind::Up(crossterm::event::MouseButton::Left),
-        ] {
-            app.handle_mouse(crossterm::event::MouseEvent {
-                kind,
-                column: r.x,
-                row: r.y,
-                modifiers: crossterm::event::KeyModifiers::NONE,
-            });
-        }
-        assert!(
-            notices(&app).contains(&refused("Opening a recent workspace")),
-            "{}",
-            notices(&app)
-        );
+        .map(|(r, _)| *r)
+        .expect("the recent workspace row");
+    for kind in [
+        crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+        crossterm::event::MouseEventKind::Up(crossterm::event::MouseButton::Left),
+    ] {
+        app.handle_mouse(crossterm::event::MouseEvent {
+            kind,
+            column: r.x,
+            row: r.y,
+            modifiers: crossterm::event::KeyModifiers::NONE,
+        });
     }
+    assert!(
+        notices(&app).contains(&refused("Opening a recent workspace")),
+        "{}",
+        notices(&app)
+    );
     assert!(app.workspace.paths().is_empty(), "no local root opened");
     assert!(app.dialog.is_none());
 }
@@ -521,4 +520,30 @@ fn place_remote_scope_switch_drops_the_file_replace_row() {
         "the replace row does not carry over"
     );
     assert!(notices(&app).contains(&refused("Replace in files")));
+}
+
+#[test]
+fn place_become_remote_closes_an_open_project_replace() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("a.txt");
+    std::fs::write(&file, "foo\n").unwrap();
+    let (mut app, _) = test_app(dir.path());
+    // A local Replace in Project with its preview ready, as the window turns remote.
+    app.run_command("search.replace_project", CmdArgs::None);
+    assert!(app.search.replace_mode);
+    crate::slash_tests::typ(&mut app, "foo");
+    key(&mut app, KeyCode::Tab);
+    crate::slash_tests::typ(&mut app, "bar");
+    key(&mut app, KeyCode::Enter);
+    crate::search_tests::wait_search(&mut app);
+    assert!(app.search.preview.is_some(), "{}", notices(&app));
+
+    let (place, _server) = server_place();
+    app.become_remote(place).unwrap();
+    assert!(!app.search.replace_mode, "the replace row closes");
+    assert!(app.search.preview.is_none(), "the preview goes");
+    // Enter can no longer reach the confirm and the local write.
+    key(&mut app, KeyCode::Enter);
+    assert!(app.dialog.is_none());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "foo\n");
 }

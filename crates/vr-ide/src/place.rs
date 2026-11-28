@@ -139,6 +139,14 @@ impl App {
             vr_core::fence::arm(fence_allowed());
         }
         self.place.0 = Place::Remote(Box::new(place));
+        // A Replace in Project opened while local would write local files on its next Enter: the
+        // row closes and its preview goes (a replace already writing keeps its job; the fence
+        // stops its local writes from here on).
+        self.search.replace_mode = false;
+        self.search.field = crate::commands::search::Field::Query;
+        if !crate::commands::search::replacing(self) {
+            self.search.preview = None;
+        }
         // What the window learnt about the local disk is not the server's.
         self.monitor.branch = None;
         self.dirty = true;
