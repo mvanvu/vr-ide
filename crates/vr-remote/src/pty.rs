@@ -17,6 +17,7 @@ use std::ffi::{OsStr, OsString};
 use std::io::{PipeReader, PipeWriter, Read, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
@@ -293,8 +294,11 @@ impl Remote {
         drop(lease);
         // Registered after the start: a drop during the start already failed it above.
         let weak = Arc::downgrade(&state);
+        let answered = stream.answered();
         session.on_state(move |s| {
             if *s != SessionState::Connected
+                // An exit that arrived before the drop is reported by the pump as the exit.
+                && !answered.load(Ordering::Acquire)
                 && let Some(state) = weak.upgrade()
             {
                 state.end(TermStatus::ConnectionLost);
