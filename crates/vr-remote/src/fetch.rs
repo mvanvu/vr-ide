@@ -8,7 +8,7 @@
 
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -74,7 +74,7 @@ pub fn find_curl(path_env: Option<&OsStr>) -> Option<PathBuf> {
 
 /// The complete curl argv. `--disable` must stay first so `~/.curlrc` cannot loosen the checks;
 /// HTTPS only, also for redirects; the size cap and time limit bound what a hostile server costs.
-pub fn curl_argv(url: &str, size: u64, out: &Path, max_secs: u64) -> Vec<OsString> {
+pub fn curl_argv(url: &str, size: u64, max_secs: u64) -> Vec<OsString> {
     let mut argv: Vec<OsString> = [
         "--disable",
         "--proto",
@@ -97,7 +97,8 @@ pub fn curl_argv(url: &str, size: u64, out: &Path, max_secs: u64) -> Vec<OsStrin
     argv.push("--max-time".into());
     argv.push(max_secs.to_string().into());
     argv.push("--output".into());
-    argv.push(out.as_os_str().to_owned());
+    // curl writes to its stdout, which is the temp file vr-ide holds open: it never opens a path.
+    argv.push("-".into());
     argv.push("--url".into());
     argv.push(url.into());
     argv
@@ -170,15 +171,16 @@ fn fetch_inner(
     same_dir(&dir, dir_path)?;
     remove_stale_temps(&dir, dir_path);
     let temp = Temp::create(&dir)?;
-    let out = dir_path.join(&temp.name);
-    let argv = curl_argv(&opts.url, build.size, &out, opts.max_time.as_secs().max(1));
+    let argv = curl_argv(&opts.url, build.size, opts.max_time.as_secs().max(1));
 
     progress(0, build.size);
     let child = Command::new(curl)
         .args(&argv)
         .current_dir(dir_path)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(Stdio::from(temp.file.try_clone().map_err(|_| {
+            failed("could not hand the download file to curl")
+        })?))
         // curl's own text could carry server-chosen bytes; the exit code says enough.
         .stderr(Stdio::null())
         .spawn()
@@ -266,7 +268,7 @@ impl<'a> Temp<'a> {
             match rustix::fs::openat(
                 dir,
                 name.as_str(),
-                OFlags::RDONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
                 Mode::from_raw_mode(0o600),
             ) {
                 Ok(fd) => {
@@ -301,6 +303,10 @@ impl<'a> Temp<'a> {
         {
             return Err(mismatch);
         }
+        // curl wrote through a dup of this descriptor, so the shared offset is at the end.
+        (&self.file)
+            .seek(SeekFrom::Start(0))
+            .map_err(|_| mismatch.clone())?;
         let mut bytes = Vec::with_capacity(usize::try_from(build.size).unwrap_or(0));
         (&self.file)
             .take(build.size.saturating_add(1))
@@ -397,8 +403,15 @@ fn open_private_dirs(base: &Path, parts: &[String; 4]) -> Result<OwnedFd, Connec
     }
     .map_err(|_| unsafe_cache())?;
     let st = rustix::fs::fstat(&base_fd).map_err(|_| unsafe_cache())?;
-    if st.st_uid != euid() || st.st_mode & 0o022 != 0 {
+    if st.st_uid != euid() {
         return Err(unsafe_cache());
+    }
+    if st.st_mode & 0o022 != 0 {
+        return Err(failed(&format!(
+            "the folder {} can be written by other users; run: chmod go-w {}",
+            base.display(),
+            base.display()
+        )));
     }
     let mut cur = base_fd;
     for part in parts {

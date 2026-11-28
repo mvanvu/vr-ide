@@ -122,12 +122,7 @@ fn fetch_release_url_is_pinned_https_for_this_version() {
 
 #[test]
 fn fetch_curl_argv_is_the_pinned_list() {
-    let argv = fetch::curl_argv(
-        URL,
-        4096,
-        Path::new("/c/.vr-server.dl.0123456789abcdef"),
-        300,
-    );
+    let argv = fetch::curl_argv(URL, 4096, 300);
     let want: Vec<OsString> = [
         "--disable",
         "--proto",
@@ -146,7 +141,7 @@ fn fetch_curl_argv_is_the_pinned_list() {
         "--max-time",
         "300",
         "--output",
-        "/c/.vr-server.dl.0123456789abcdef",
+        "-",
         "--url",
         URL,
     ]
@@ -231,23 +226,18 @@ fn fetch_good_download_is_kept_0500_in_private_folders() {
     assert_eq!(seen.first(), Some(&(0, 4096)));
     assert_eq!(seen.last(), Some(&(4096, 4096)));
 
-    // The argv curl got: the pinned list, the output a fresh temp name in the final folder.
+    // The argv curl got: the pinned list, with the body on stdout (no path to open).
     let argv = fx.argv().unwrap();
-    let out = &argv[argv.iter().position(|a| a == "--output").unwrap() + 1];
-    let name = Path::new(out).file_name().unwrap().to_str().unwrap();
-    let hex = name.strip_prefix(".vr-server.dl.").expect(name);
-    assert_eq!(hex.len(), 16);
-    assert!(
-        hex.bytes()
-            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-    );
-    assert_eq!(Path::new(out).parent(), dest.parent());
-    let want = fetch::curl_argv(URL, 4096, Path::new(out), 300);
+    let want = fetch::curl_argv(URL, 4096, 300);
     assert_eq!(
         argv,
         want.iter()
             .map(|a| a.to_str().unwrap().to_string())
             .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        argv[argv.iter().position(|a| a == "--output").unwrap() + 1],
+        "-"
     );
     let cwd = fs::read_to_string(fx.bin.join("cwd")).unwrap();
     assert_eq!(Path::new(cwd.trim()), dest.parent().unwrap());
@@ -255,7 +245,7 @@ fn fetch_good_download_is_kept_0500_in_private_folders() {
 
 #[test]
 fn fetch_bad_bytes_are_never_kept() {
-    for mode in ["truncated", "tampered", "oversized", "capped"] {
+    for mode in ["truncated", "tampered", "oversized", "capped", "replace"] {
         let fx = Fx::new(mode);
         assert_eq!(
             fx.run(&fx.opts()),
@@ -470,4 +460,40 @@ fn fetch_removes_old_leftover_temps_but_not_a_parallel_download() {
     fx.run(&fx.opts()).unwrap();
     assert!(!old.exists());
     assert!(young.exists());
+}
+
+#[test]
+fn fetch_refuses_when_the_folder_at_the_cache_path_is_swapped() {
+    let fx = Fx::new("swapdir");
+    match fx.run(&fx.opts()) {
+        Err(ConnectError::DownloadFailed { why }) => assert!(why.contains("cache"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+    assert!(!fx.dest().exists(), "kept");
+    assert!(fx.leftovers().is_empty(), "{:?}", fx.leftovers());
+}
+
+#[test]
+fn fetch_group_writable_cache_base_names_the_folder_and_the_fix() {
+    let fx = Fx::new("good");
+    fs::set_permissions(&fx.cache, fs::Permissions::from_mode(0o775)).unwrap();
+    match fx.run(&fx.opts()) {
+        Err(ConnectError::DownloadFailed { why }) => {
+            let dir = fx.cache.display().to_string();
+            assert!(why.contains(&dir), "{why}");
+            assert!(why.contains(&format!("chmod go-w {dir}")), "{why}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(fx.argv().is_none(), "curl ran");
+}
+
+#[test]
+fn fetch_refuses_a_download_file_with_a_second_link() {
+    let fx = Fx::new("hardlink");
+    assert_eq!(fx.run(&fx.opts()), Err(ConnectError::DownloadMismatch));
+    assert!(!fx.dest().exists(), "kept");
+    // Only the extra name the attacker made is left; the download file itself is removed.
+    let left = fx.leftovers();
+    assert!(left.iter().all(|n| n.ends_with(".link")), "{left:?}");
 }
