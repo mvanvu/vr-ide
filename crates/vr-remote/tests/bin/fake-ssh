@@ -1,0 +1,103 @@
+#!/bin/sh
+# Stand-in for ssh in the bootstrap tests: it never opens a network connection. Each test copies
+# it into its own folder as `ssh`; the files beside it set the behaviour:
+#   home    the remote $HOME (required for remote commands)
+#   path    the remote PATH (default /usr/local/bin:/usr/bin:/bin)
+#   mode    empty, or one of: banner, password, truncate, fail255, stall (an upload never reads
+#           its input), tamper-after-probe (the installed helper changes right after a probe),
+#           close-stdout (a launch closes its stdout, then exits 3 a moment later)
+#   master  present = the control master answers `-O check`
+#   ssh-g   output of `ssh -G` (default: controlpath none, forwardagent no)
+# It appends every call to argv.log (words separated by 0x1f, one call per line) and the working
+# folder to cwd.log. Like ssh it joins the words after the target with spaces and hands them to a
+# shell on the "remote" side, here a local `sh -c` with a clean environment.
+here=$(dirname "$0")
+{ for w in "$@"; do printf '%s\037' "$w"; done; echo; } >> "$here/argv.log"
+pwd >> "$here/cwd.log"
+mode=$(cat "$here/mode" 2>/dev/null)
+
+batch=no; op=; config=no; target=
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -o) [ "$2" = BatchMode=yes ] && batch=yes; shift 2 ;;
+        -O) op=$2; shift 2 ;;
+        -G) config=yes; shift ;;
+        -T|-N) shift ;;
+        --) shift; break ;;
+        -*) echo "fake-ssh: unexpected option $1" >&2; exit 254 ;;
+        *)
+            target=$1; shift
+            if [ "$1" = -- ]; then shift; fi
+            break
+            ;;
+    esac
+done
+[ -n "$target" ] || { echo "fake-ssh: no target" >&2; exit 254; }
+
+if [ "$config" = yes ]; then
+    if [ -f "$here/ssh-g" ]; then cat "$here/ssh-g"; else printf 'controlpath none\nforwardagent no\n'; fi
+    exit 0
+fi
+case "$op" in
+    check)
+        [ -e "$here/master" ] && exit 0
+        echo "Control socket connect(fake): No such file or directory" >&2
+        exit 255
+        ;;
+    exit)
+        echo exit >> "$here/ops.log"
+        rm -f "$here/master"
+        exit 0
+        ;;
+    '') ;;
+    *) echo "fake-ssh: unknown -O $op" >&2; exit 254 ;;
+esac
+
+if [ $# -eq 0 ]; then
+    # The visible login: become the master until killed.
+    touch "$here/master"
+    exec sleep 600
+fi
+
+case "$mode" in
+    password)
+        if [ "$batch" = yes ]; then
+            echo "Permission denied (publickey,password)." >&2
+            exit 255
+        fi
+        ;;
+    fail255) echo "ssh: connect to host $target port 22: Connection refused" >&2; exit 255 ;;
+    banner) echo "Welcome to the fake host. Have a nice day." ;;
+esac
+
+cmd="$*"
+case "$cmd" in
+    *--stdio*) echo $$ > "$here/launch.pid" ;;
+esac
+remote_path=$(cat "$here/path" 2>/dev/null || echo /usr/local/bin:/usr/bin:/bin)
+remote_home=$(cat "$here/home")
+case "$mode:$cmd" in
+    close-stdout:*--stdio*)
+        exec >&-
+        sleep 0.3
+        exit 3
+        ;;
+    truncate:*vr-server.tmp*)
+        head -c 100 | env -i HOME="$remote_home" PATH="$remote_path" /bin/sh -c "$cmd"
+        exit $?
+        ;;
+    stall:*vr-server.tmp*)
+        echo $$ > "$here/upload.pid"
+        exec sleep 600
+        ;;
+    tamper-after-probe:*state=*)
+        env -i HOME="$remote_home" PATH="$remote_path" /bin/sh -c "$cmd"
+        code=$?
+        for f in "$remote_home"/.vr-ide-server/*/vr-server; do
+            [ -f "$f" ] && chmod u+w "$f" && printf 'X' >> "$f"
+        done
+        rm -f "$here/mode"
+        exit $code
+        ;;
+esac
+exec env -i HOME="$remote_home" PATH="$remote_path" /bin/sh -c "$cmd"

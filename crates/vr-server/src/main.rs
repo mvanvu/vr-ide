@@ -1,7 +1,8 @@
 //! The `vr-server` helper binary: `--stdio` serves one client over stdin/stdout.
 //!
 //! Start-up order: exact arguments, the id rule (SEC-R28, root refusal), process hardening
-//! (umask 077, not dumpable, no core files, child subreaper — SEC-R20, SEC-R26), the SIGHUP
+//! (umask 077 for the helper, not dumpable, no core files, child subreaper — SEC-R20, SEC-R26;
+//! terminals get the starting umask back and may raise their core limit), the SIGHUP
 //! hook, then [`vr_server::serve`] on stdin/stdout. Nothing reaches stdout before the start
 //! marker; a refusal exits with its code and writes only a short fixed line to stderr.
 //! SIGPIPE is already ignored by the Rust runtime, so a closed stdout is an `EPIPE` the writer
@@ -22,22 +23,24 @@ const EXIT_ELEVATED: u8 = 4;
 const EXIT_BAD_START: u8 = 5;
 const EXIT_HARDENING: u8 = 6;
 
-fn harden() -> io::Result<()> {
+/// Hardens the helper itself; returns the umask it had before, which its terminals get back.
+fn harden() -> io::Result<u32> {
     use rustix::process::{
-        DumpableBehavior, Resource, Rlimit, getpid, set_child_subreaper, set_dumpable_behavior,
-        setrlimit, umask,
+        DumpableBehavior, Resource, Rlimit, getpid, getrlimit, set_child_subreaper,
+        set_dumpable_behavior, setrlimit, umask,
     };
-    umask(rustix::fs::Mode::from_raw_mode(0o077));
+    let before = umask(rustix::fs::Mode::from_raw_mode(0o077));
     set_dumpable_behavior(DumpableBehavior::NotDumpable)?;
+    // Only the current limit: a user's shell started on a PTY may still raise `ulimit -c`.
     setrlimit(
         Resource::Core,
         Rlimit {
             current: Some(0),
-            maximum: Some(0),
+            maximum: getrlimit(Resource::Core).maximum,
         },
     )?;
     set_child_subreaper(Some(getpid()))?;
-    Ok(())
+    Ok(before.bits())
 }
 
 /// SIGHUP → a message on the returned channel, through a self-pipe: the handler only writes one
@@ -104,9 +107,12 @@ fn run(allow_root: bool) -> u8 {
             Refusal::Elevated => EXIT_ELEVATED,
         };
     }
-    if harden().is_err() {
-        eprintln!("vr-server: process hardening failed");
-        return EXIT_HARDENING;
+    match harden() {
+        Ok(mask) => vr_server::pty::set_child_umask(mask),
+        Err(_) => {
+            eprintln!("vr-server: process hardening failed");
+            return EXIT_HARDENING;
+        }
     }
     // Without the hook a drop is still seen through stdin EOF and the heartbeat.
     let hangup = sighup::install().ok();
