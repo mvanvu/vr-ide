@@ -132,7 +132,13 @@ impl FileIndex {
     /// in the query makes it case-sensitive. An empty query lists files in
     /// path order with score 0.
     pub fn query(&self, q: &str, limit: usize) -> Vec<(PathBuf, u32, Vec<u32>)> {
-        let needle: String = q.chars().filter(|c| !c.is_whitespace()).collect();
+        // nucleo folds diacritics in the haystack only, so fold the needle the same way (and
+        // drop the combining marks of decomposed input).
+        let needle: String = q
+            .chars()
+            .filter(|c| !c.is_whitespace() && !('\u{300}'..='\u{36f}').contains(c))
+            .map(fold)
+            .collect();
         if limit == 0 {
             return Vec::new();
         }
@@ -155,9 +161,18 @@ impl FileIndex {
 
         let mut hay_buf = Vec::new();
         let mut indices = Vec::new();
+        let mut fold_buf = String::new();
         let mut hits: Vec<(usize, u32, Vec<u32>)> = Vec::new();
         for (i, path) in self.files.iter().enumerate() {
-            let text = path.to_string_lossy();
+            let raw = path.to_string_lossy();
+            // An ASCII path folds to itself, so only the others need the shared buffer.
+            let text: &str = if raw.is_ascii() {
+                &raw
+            } else {
+                fold_buf.clear();
+                fold_buf.extend(raw.chars().map(fold));
+                &fold_buf
+            };
             let base_start = text.rfind('/').map_or(0, |b| b + 1);
             if !whole_path_only {
                 let base = &text[base_start..];
@@ -175,7 +190,7 @@ impl FileIndex {
             }
             indices.clear();
             if let Some(score) = matcher.fuzzy_indices(
-                Utf32Str::new(&text, &mut hay_buf),
+                Utf32Str::new(text, &mut hay_buf),
                 needle_utf32,
                 &mut indices,
             ) {
@@ -198,6 +213,22 @@ impl FileIndex {
         hits.into_iter()
             .map(|(i, score, idx)| (self.files[i].clone(), score, idx))
             .collect()
+    }
+}
+
+/// Folds one char the way the needle and the haystack are compared. nucleo's own table lacks
+/// the capital Đ, Ă, Ơ and Ư, so a capital falls back to its lowercase fold.
+fn fold(c: char) -> char {
+    let n = nucleo_matcher::chars::normalize(c);
+    if n != c || c.is_ascii() {
+        return n;
+    }
+    let lower = nucleo_matcher::chars::to_lower_case(c);
+    let folded = nucleo_matcher::chars::normalize(lower);
+    if lower != c && folded.is_ascii() {
+        folded.to_ascii_uppercase()
+    } else {
+        c
     }
 }
 
@@ -416,6 +447,64 @@ mod tests {
                 .all(|h| h.0 != Path::new("src/Controller/OrderService.php"))
         );
         assert_eq!(index.query("ordctl", 1).len(), 1);
+    }
+
+    #[test]
+    fn file_index_query_matches_accented_names_with_accented_or_plain_needles() {
+        let index = FileIndex::from_paths(
+            "/p",
+            [
+                "Không gian.md",
+                "Làm việc.md",
+                "Lưu tệp.md",
+                "save.rs",
+                "Đóng.md",
+                "Ưu.md",
+                "Ăn.md",
+                "Ơ.md",
+            ]
+            .iter()
+            .map(PathBuf::from)
+            .collect(),
+        );
+        for (q, want) in [
+            ("không", "Không gian.md"),
+            ("khong", "Không gian.md"),
+            ("làm", "Làm việc.md"),
+            ("lam", "Làm việc.md"),
+            ("lưu", "Lưu tệp.md"),
+            ("luu", "Lưu tệp.md"),
+            ("Lưu tệp", "Lưu tệp.md"),
+            ("lu\u{31b}u", "Lưu tệp.md"),
+            ("đóng", "Đóng.md"),
+            ("dong", "Đóng.md"),
+            ("Đóng", "Đóng.md"),
+            ("uu", "Ưu.md"),
+            ("an", "Ăn.md"),
+            ("o", "Ơ.md"),
+            ("kho\u{302}ng", "Không gian.md"),
+            ("la\u{300}m", "Làm việc.md"),
+        ] {
+            assert_eq!(top(&index, q, 1), [want], "needle {q:?}");
+        }
+        assert_eq!(top(&index, "sav", 5), ["save.rs"]);
+    }
+
+    #[test]
+    fn file_index_query_matches_ascii_and_mixed_paths_with_right_indices() {
+        let index = FileIndex::from_paths(
+            "/p",
+            ["src/lib.rs", "src/Đóng.rs"]
+                .iter()
+                .map(PathBuf::from)
+                .collect(),
+        );
+        assert_eq!(top(&index, "lib", 5), ["src/lib.rs"]);
+        let hit = index.query("dong", 5);
+        assert_eq!(hit.len(), 1);
+        assert_eq!(hit[0].0, PathBuf::from("src/Đóng.rs"));
+        // Char indices point into the display string: "src/" is 4 chars, then Đ ó n g.
+        assert_eq!(hit[0].2, [4, 5, 6, 7]);
     }
 
     #[test]
