@@ -114,6 +114,9 @@ impl App {
                     self.error(format!("Add workspace: {e}"));
                 }
             }
+            PickFor::AiAddFolder { tool, account } => {
+                crate::ai::add_folder_picked(self, tool, account, path);
+            }
         }
     }
 
@@ -803,6 +806,7 @@ impl App {
         // Branches and missing marks of new roots come with the next monitor sample.
         let paths = self.workspace.paths();
         self.root_info.retain(|i| paths.contains(&i.path));
+        crate::ai::roots_changed(self);
         self.dirty = true;
     }
 

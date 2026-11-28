@@ -973,33 +973,25 @@ impl Stream {
     /// while the writer is behind.
     pub fn send_data(&self, bytes: &[u8]) -> Result<(), RemoteError> {
         self.check_send(false)?;
-        for chunk in bytes.chunks(MAX_DATA) {
-            let mut b = Vec::new();
-            ClientMsg::Data {
-                stream: self.id,
-                data: chunk.to_vec(),
-            }
-            .encode(&mut b)
-            .map_err(RemoteError::Invalid)?;
-            if !self.session.sh.out.push_bulk(b) {
-                return Err(RemoteError::Disconnected);
-            }
-        }
-        Ok(())
+        push_data(&self.session.sh, self.id, bytes)
     }
 
     /// Ends this client's data on the stream.
     pub fn send_end(&self) -> Result<(), RemoteError> {
         self.check_send(false)?;
-        let mut b = Vec::new();
-        ClientMsg::End { stream: self.id }
-            .encode(&mut b)
-            .map_err(RemoteError::Invalid)?;
-        if self.session.sh.out.push_bulk(b) {
-            Ok(())
-        } else {
-            Err(RemoteError::Disconnected)
+        push_end(&self.session.sh, self.id)
+    }
+
+    /// A handle that sends this `Write` or PTY stream's data from another thread while this one
+    /// waits in [`Stream::recv`] (a PTY's input pump). `Invalid` for any other stream.
+    pub fn sender(&self) -> Result<StreamSender, RemoteError> {
+        if !matches!(self.op, Op::Write | Op::PtyOpen) {
+            return Err(RemoteError::Invalid(vr_proto::ProtoError::Encode));
         }
+        Ok(StreamSender {
+            sh: Arc::downgrade(&self.session.sh),
+            id: self.id,
+        })
     }
 
     /// Grants the server `bytes` more PTY output on this stream.
@@ -1046,6 +1038,69 @@ impl Canceller {
         if let Some(sh) = self.sh.upgrade() {
             sh.cancel_stream(self.id);
         }
+    }
+}
+
+fn push_data(sh: &Shared, id: u32, bytes: &[u8]) -> Result<(), RemoteError> {
+    for chunk in bytes.chunks(MAX_DATA) {
+        let mut b = Vec::new();
+        ClientMsg::Data {
+            stream: id,
+            data: chunk.to_vec(),
+        }
+        .encode(&mut b)
+        .map_err(RemoteError::Invalid)?;
+        if !sh.out.push_bulk(b) {
+            return Err(RemoteError::Disconnected);
+        }
+    }
+    Ok(())
+}
+
+fn push_end(sh: &Shared, id: u32) -> Result<(), RemoteError> {
+    let mut b = Vec::new();
+    ClientMsg::End { stream: id }
+        .encode(&mut b)
+        .map_err(RemoteError::Invalid)?;
+    if sh.out.push_bulk(b) {
+        Ok(())
+    } else {
+        Err(RemoteError::Disconnected)
+    }
+}
+
+/// Sends one stream's data from any thread (see [`Stream::sender`]). Holds no session alive.
+/// Once the stream has its answer or was cancelled, or the session is gone, sends fail with
+/// `Disconnected` and nothing is queued.
+#[derive(Clone)]
+pub struct StreamSender {
+    sh: Weak<Shared>,
+    id: u32,
+}
+
+impl StreamSender {
+    fn live(&self) -> Result<Arc<Shared>, RemoteError> {
+        let sh = self.sh.upgrade().ok_or(RemoteError::Disconnected)?;
+        let open = {
+            let st = lock(&sh.st);
+            st.state == SessionState::Connected
+                && st.slots.get(&self.id).is_some_and(|s| !s.cancelled)
+        };
+        if open {
+            Ok(sh)
+        } else {
+            Err(RemoteError::Disconnected)
+        }
+    }
+
+    /// [`Stream::send_data`] from another thread.
+    pub fn send_data(&self, bytes: &[u8]) -> Result<(), RemoteError> {
+        push_data(&*self.live()?, self.id, bytes)
+    }
+
+    /// [`Stream::send_end`] from another thread.
+    pub fn send_end(&self) -> Result<(), RemoteError> {
+        push_end(&*self.live()?, self.id)
     }
 }
 

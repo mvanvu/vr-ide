@@ -45,6 +45,12 @@ pub const DEFAULT_TITLE: &str = "Open Folder";
 pub enum PickFor {
     /// Welcome "Add workspace": the folder opens as the workspace (`/ws open` rules).
     OpenWorkspace,
+    /// The AI picker's `+ Add folder…` (AC-8): the folder is added (`/ws add` rules), then a
+    /// New session of `tool` on `account` starts there.
+    AiAddFolder {
+        tool: String,
+        account: Option<String>,
+    },
 }
 
 /// Counts a reader thread as running until it ends.
