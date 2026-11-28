@@ -1007,3 +1007,177 @@ fn install_scripts_run_under_bash_too() {
     );
     assert_eq!(h.execs(), ["run --stdio", "run --stdio"]);
 }
+
+/// A remote `mkdir` that fails as on a full disk. A real ENOSPC needs a small mount, which these
+/// tests cannot make; R30's sshd suite covers the real one.
+const FULL_DISK_MKDIR: &str =
+    "#!/bin/sh\necho \"mkdir: cannot create directory: No space left on device\" >&2\nexit 1\n";
+
+fn is_root() -> bool {
+    rustix::process::getuid().is_root()
+}
+
+/// Runs one script the way the fake ssh does (`env -i sh -c`), without a connect around it.
+fn run_script(h: &Host, cmd: &scripts::RemoteCommand, stdin: &[u8]) -> Option<i32> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let path = fs::read_to_string(h.bin.join("path"))
+        .unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin".into());
+    let mut child = Command::new("/bin/sh")
+        .env_clear()
+        .env("HOME", &h.home)
+        .env("PATH", path)
+        .arg("-c")
+        .arg(cmd.script())
+        .arg("vr-ide")
+        .args(cmd.args())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("sh");
+    let mut input = child.stdin.take().expect("stdin");
+    let _ = input.write_all(stdin);
+    drop(input);
+    child.wait().expect("wait").code()
+}
+
+#[test]
+fn install_full_disk_at_folder_creation_is_no_space() {
+    let no_space = ConnectError::NoSpace {
+        dir: "~/.vr-ide-server".into(),
+    };
+    // Fresh install: `mkdir "$D"` fails.
+    let h = Host::new();
+    h.remote_path(&[], &[("mkdir", FULL_DISK_MKDIR)]);
+    let err = h.connect(&h.options(InstallDir::default())).err();
+    assert_eq!(err, no_space);
+    assert_eq!(h.scripts_run(), ["PROBE", "UPLOAD"]);
+    assert!(!h.install_dir().exists());
+    assert!(h.execs().is_empty());
+    let b = h.table()[0];
+    let upload = scripts::upload(&InstallDir::default(), &b, "0123456789abcdef").expect("cmd");
+    assert_eq!(
+        run_script(&h, &upload, &h.bytes),
+        Some(scripts::EXIT_NO_SPACE)
+    );
+
+    // Upgrade: the install folder is there (an older version in it), the new version folder
+    // cannot be made.
+    let h = Host::new();
+    fs::create_dir(h.install_dir()).expect("mkdir");
+    set_mode(&h.install_dir(), 0o700);
+    fs::create_dir(h.install_dir().join("0.0.1-old")).expect("mkdir");
+    h.remote_path(&[], &[("mkdir", FULL_DISK_MKDIR)]);
+    let err = h.connect(&h.options(InstallDir::default())).err();
+    assert_eq!(err, no_space);
+    assert!(err.to_string().contains("no space left"), "{err}");
+    assert!(!h.version_dir().exists());
+    assert!(h.execs().is_empty());
+    assert_eq!(
+        run_script(&h, &upload, &h.bytes),
+        Some(scripts::EXIT_NO_SPACE)
+    );
+}
+
+#[test]
+fn install_read_only_folder_at_creation_stays_not_writable() {
+    if is_root() {
+        eprintln!("skipped: root can write any folder");
+        return;
+    }
+    let not_writable = ConnectError::NotWritable {
+        dir: "~/.vr-ide-server".into(),
+    };
+    // Fresh install under a home the account cannot write.
+    let h = Host::new();
+    set_mode(&h.home, 0o500);
+    let err = h.connect(&h.options(InstallDir::default())).err();
+    set_mode(&h.home, 0o700);
+    assert_eq!(err, not_writable);
+    assert!(!h.install_dir().exists());
+
+    // Upgrade: the install folder is there but read-only.
+    let h = Host::new();
+    fs::create_dir(h.install_dir()).expect("mkdir");
+    set_mode(&h.install_dir(), 0o500);
+    let err = h.connect(&h.options(InstallDir::default())).err();
+    set_mode(&h.install_dir(), 0o700);
+    assert_eq!(err, not_writable);
+    assert!(!h.version_dir().exists());
+    assert!(h.execs().is_empty());
+}
+
+#[test]
+fn install_missing_parent_of_a_nested_setting_is_named() {
+    let h = Host::new();
+    let dir = InstallDir::parse("~/apps/vr").expect("setting");
+    let err = h.connect(&h.options(dir.clone())).err();
+    assert_eq!(
+        err,
+        ConnectError::NoParent {
+            dir: "~/apps/vr".into()
+        }
+    );
+    let text = err.to_string();
+    assert!(text.contains("parent folder does not exist"), "{text}");
+    assert!(!text.contains("group or others"), "{text}");
+    assert_eq!(h.scripts_run(), ["PROBE"]);
+    assert!(!h.home.join("apps").exists());
+    assert!(h.execs().is_empty());
+
+    // UPLOAD and LAUNCH give the same answer when they run without a probe first.
+    let b = h.table()[0];
+    let upload = scripts::upload(&dir, &b, "0123456789abcdef").expect("cmd");
+    let launch = scripts::launch(&dir, &b, false).expect("cmd");
+    assert_eq!(
+        run_script(&h, &upload, &h.bytes),
+        Some(scripts::EXIT_NO_PARENT)
+    );
+    assert_eq!(run_script(&h, &launch, b""), Some(scripts::EXIT_NO_PARENT));
+    assert!(!h.home.join("apps").exists());
+
+    // A missing folder deeper down: `~/apps` is there, `~/apps/x` is not.
+    fs::create_dir(h.home.join("apps")).expect("mkdir");
+    set_mode(&h.home.join("apps"), 0o700);
+    let deeper = InstallDir::parse("~/apps/x/vr").expect("setting");
+    assert_eq!(
+        h.connect(&h.options(deeper)).err(),
+        ConnectError::NoParent {
+            dir: "~/apps/x/vr".into()
+        }
+    );
+}
+
+#[test]
+fn install_helper_refusing_its_install_id_names_the_folder() {
+    // The scripts accept the folder, the helper then refuses its install id (a file of the wrong
+    // size): the helper did run, so the message must not say nothing was run.
+    let h = Host::new();
+    fs::create_dir(h.install_dir()).expect("mkdir");
+    set_mode(&h.install_dir(), 0o700);
+    let id = h.install_dir().join("install-id");
+    fs::write(&id, b"short").expect("id");
+    set_mode(&id, 0o600);
+    let err = h.connect(&h.options(InstallDir::default())).err();
+    assert_eq!(
+        err,
+        ConnectError::InstallIdRefused {
+            dir: "~/.vr-ide-server".into()
+        }
+    );
+    let text = err.to_string();
+    assert!(text.contains("~/.vr-ide-server"), "{text}");
+    assert!(!text.contains("nothing was run"), "{text}");
+    assert_eq!(h.execs(), ["run --stdio"]);
+}
+
+#[test]
+fn install_exit_code_survives_stdout_closing_before_exit() {
+    // ssh closes its stdout, then exits 3 (root refused) a moment later: the code still counts.
+    let h = Host::new();
+    h.mode("close-stdout");
+    let out = h.connect(&h.options(InstallDir::default()));
+    assert!(out.took < Duration::from_secs(10), "{:?}", out.took);
+    assert_eq!(out.err(), ConnectError::RootRefused);
+}

@@ -13,8 +13,8 @@
 //! that is a link, owned by someone other than the uid or root, or writable by group/others
 //! without the sticky bit. These checks run on every probe, upload and launch.
 //!
-//! Exit codes: 40 missing, 41 size or sha256 mismatch, 42 unsafe folder, 44 no hasher, 45 no
-//! space, 46 folder not writable, 126 noexec (the shell's own code for a failed `exec`). Answer
+//! Exit codes: 40 missing, 41 size or sha256 mismatch, 42 unsafe folder, 43 a parent folder
+//! missing, 44 no hasher, 45 no space, 46 folder not writable, 126 noexec (the shell's own code for a failed `exec`). Answer
 //! lines start with [`TAG`]; other output (a login banner) is ignored.
 
 use std::ffi::OsString;
@@ -28,6 +28,7 @@ pub const TAG: &str = "vride1:";
 pub const EXIT_MISSING: i32 = 40;
 pub const EXIT_MISMATCH: i32 = 41;
 pub const EXIT_BAD_DIR: i32 = 42;
+pub const EXIT_NO_PARENT: i32 = 43;
 pub const EXIT_NO_HASHER: i32 = 44;
 pub const EXIT_NO_SPACE: i32 = 45;
 pub const EXIT_NOT_WRITABLE: i32 = 46;
@@ -47,31 +48,32 @@ macro_rules! prelude {
 
 /// `c`: own folder (not a link, a folder, owner = uid, no group/other write). `o`: parent
 /// (owner uid or root, no group/other write unless sticky). `w`: every parent of `$1` up to
-/// `$HOME` is no link and passes `o`, then `$HOME` itself passes `o`. `k`: the first hasher whose
+/// `$HOME` is no link, exists (else status 3) and passes `o`, then `$HOME` itself passes `o`. `k`: the first hasher whose
 /// `command -v` path is absolute (`K`, `X`). `s`: the sha256 of a file into `S`.
 macro_rules! checks {
     () => {
-        r#"c() { [ -h "$1" ] && return 1; [ -d "$1" ] || return 1; set -- $(ls -ldn -- "$1"); [ "$3" = "$U" ] || return 1; case $1 in d????-??-*) return 0;; esac; return 1; }; o() { set -- $(ls -ldn -- "$1"); case $3 in "$U"|0) ;; *) return 1;; esac; case $1 in d????-??-*|d????????[tT]*) return 0;; esac; return 1; }; w() { x=$1; while :; do x=${x%/*}; [ -z "$x" ] && return 0; [ "$x" = "$H" ] && break; [ -h "$x" ] && return 1; o "$x" || return 1; done; o "$H/."; }; k() { for n in sha256sum shasum openssl; do X=$(command -v $n 2>/dev/null) || continue; case $X in /*) K=$n; return 0;; esac; done; K=none; return 1; }; s() { S=; case $K in openssl) set -- $("$X" dgst -sha256 <"$1");; shasum) set -- $("$X" -a 256 <"$1");; *) set -- $("$X" <"$1");; esac; for f; do S=$f; [ $K = openssl ] || break; done; [ -n "$S" ]; }; "#
+        r#"c() { [ -h "$1" ] && return 1; [ -d "$1" ] || return 1; set -- $(ls -ldn -- "$1"); [ "$3" = "$U" ] || return 1; case $1 in d????-??-*) return 0;; esac; return 1; }; o() { set -- $(ls -ldn -- "$1"); case $3 in "$U"|0) ;; *) return 1;; esac; case $1 in d????-??-*|d????????[tT]*) return 0;; esac; return 1; }; w() { x=$1; while :; do x=${x%/*}; [ -z "$x" ] && return 0; [ "$x" = "$H" ] && break; [ -h "$x" ] && return 1; [ -e "$x" ] || return 3; o "$x" || return 1; done; o "$H/."; }; k() { for n in sha256sum shasum openssl; do X=$(command -v $n 2>/dev/null) || continue; case $X in /*) K=$n; return 0;; esac; done; K=none; return 1; }; s() { S=; case $K in openssl) set -- $("$X" dgst -sha256 <"$1");; shasum) set -- $("$X" -a 256 <"$1");; *) set -- $("$X" <"$1");; esac; for f; do S=$f; [ $K = openssl ] || break; done; [ -n "$S" ]; }; "#
     };
 }
 
-/// `PROBE <dir> <verid> <sha>` → `vride1: os=… arch=… state=ok|missing|mismatch|badperm
+/// `PROBE <dir> <verid> <sha>` → `vride1: os=… arch=… state=ok|missing|mismatch|badperm|noparent
 /// hasher=sha256sum|shasum|openssl|none`. Creates and changes nothing.
 pub const PROBE: &str = concat!(
     prelude!(),
     checks!(),
-    r#"p() { w "$D" || { echo badperm; return; }; [ -e "$D" ] || [ -h "$D" ] || { echo missing; return; }; c "$D" || { echo badperm; return; }; [ -e "$V" ] || [ -h "$V" ] || { echo missing; return; }; c "$V" || { echo badperm; return; }; [ -e "$F" ] || [ -h "$F" ] || { echo missing; return; }; [ -h "$F" ] && { echo mismatch; return; }; [ -f "$F" ] || { echo mismatch; return; }; [ $K = none ] && { echo mismatch; return; }; s "$F" && [ "$S" = "$Z" ] && { echo ok; return; }; echo mismatch; }; k; os=$(uname -s); ar=$(uname -m); st=$(p); echo "vride1: os=$os arch=$ar state=$st hasher=$K""#
+    r#"p() { w "$D" || { [ $? = 3 ] && { echo noparent; return; }; echo badperm; return; }; [ -e "$D" ] || [ -h "$D" ] || { echo missing; return; }; c "$D" || { echo badperm; return; }; [ -e "$V" ] || [ -h "$V" ] || { echo missing; return; }; c "$V" || { echo badperm; return; }; [ -e "$F" ] || [ -h "$F" ] || { echo missing; return; }; [ -h "$F" ] && { echo mismatch; return; }; [ -f "$F" ] || { echo mismatch; return; }; [ $K = none ] && { echo mismatch; return; }; s "$F" && [ "$S" = "$Z" ] && { echo ok; return; }; echo mismatch; }; k; os=$(uname -s); ar=$(uname -m); st=$(p); echo "vride1: os=$os arch=$ar state=$st hasher=$K""#
 );
 
 /// `UPLOAD <dir> <verid> <sha> <size> <tmpid>`, the helper's bytes on stdin. Folders are made
-/// with a plain `mkdir` (never `-p`, which would follow a link) and checked after; the bytes go
+/// with a plain `mkdir` (never `-p`, which would follow a link) and checked after (a failed
+/// `mkdir` is a full disk when its parent is writable, else not writable); the bytes go
 /// to `.vr-server.tmp.<tmpid>` created with noclobber, are checked for size and sha256, made
 /// 0500 and renamed onto `vr-server`. A trap removes the temp file on every exit; temp files of
 /// earlier attempts (older than 10 minutes, so a concurrent installer's file is kept) are removed.
 pub const UPLOAD: &str = concat!(
     prelude!(),
     checks!(),
-    r#"w "$D" || exit 42; k || exit 44; mkdir "$D" 2>/dev/null; [ -e "$D" ] || [ -h "$D" ] || exit 46; c "$D" || exit 42; mkdir "$V" 2>/dev/null; [ -e "$V" ] || [ -h "$V" ] || exit 46; c "$V" || exit 42; find "$V" -maxdepth 1 -type f -name .vr-server.tmp.* -mmin +10 -exec rm -f -- {} + 2>/dev/null; t=$V/.vr-server.tmp.$5; r() { rm -f -- "$t"; }; trap r EXIT; trap "exit 1" HUP INT TERM PIPE; set -C; cat >"$t" || { [ -w "$V" ] || exit 46; exit 45; }; set +C; n=$(wc -c <"$t"); [ $n -eq $4 ] || exit 41; s "$t" && [ "$S" = "$3" ] || exit 41; chmod 0500 "$t" || exit 46; [ -h "$F" ] && rm -f -- "$F"; [ -d "$F" ] && exit 42; mv -f -- "$t" "$F" || exit 46; echo "vride1: ok""#
+    r#"w "$D" || { [ $? = 3 ] && exit 43; exit 42; }; k || exit 44; mkdir "$D" 2>/dev/null; [ -e "$D" ] || [ -h "$D" ] || { P=${D%/*}; [ -w "${P:-/}" ] || exit 46; exit 45; }; c "$D" || exit 42; mkdir "$V" 2>/dev/null; [ -e "$V" ] || [ -h "$V" ] || { [ -w "$D" ] || exit 46; exit 45; }; c "$V" || exit 42; find "$V" -maxdepth 1 -type f -name .vr-server.tmp.* -mmin +10 -exec rm -f -- {} + 2>/dev/null; t=$V/.vr-server.tmp.$5; r() { rm -f -- "$t"; }; trap r EXIT; trap "exit 1" HUP INT TERM PIPE; set -C; cat >"$t" || { [ -w "$V" ] || exit 46; exit 45; }; set +C; n=$(wc -c <"$t"); [ $n -eq $4 ] || exit 41; s "$t" && [ "$S" = "$3" ] || exit 41; chmod 0500 "$t" || exit 46; [ -h "$F" ] && rm -f -- "$F"; [ -d "$F" ] && exit 42; mv -f -- "$t" "$F" || exit 46; echo "vride1: ok""#
 );
 
 /// `LAUNCH <dir> <verid> <sha> [root=1]`: the same folder checks and the checksum again, then
@@ -79,7 +81,7 @@ pub const UPLOAD: &str = concat!(
 pub const LAUNCH: &str = concat!(
     prelude!(),
     checks!(),
-    r#"w "$D" || exit 42; [ -e "$D" ] || [ -h "$D" ] || exit 40; c "$D" || exit 42; [ -e "$V" ] || [ -h "$V" ] || exit 40; c "$V" || exit 42; [ -h "$F" ] && exit 41; [ -f "$F" ] || exit 40; k || exit 44; s "$F" && [ "$S" = "$3" ] || exit 41; A=; [ "$4" = root=1 ] && A=--allow-root; exec "$F" --stdio $A"#
+    r#"w "$D" || { [ $? = 3 ] && exit 43; exit 42; }; [ -e "$D" ] || [ -h "$D" ] || exit 40; c "$D" || exit 42; [ -e "$V" ] || [ -h "$V" ] || exit 40; c "$V" || exit 42; [ -h "$F" ] && exit 41; [ -f "$F" ] || exit 40; k || exit 44; s "$F" && [ "$S" = "$3" ] || exit 41; A=; [ "$4" = root=1 ] && A=--allow-root; exec "$F" --stdio $A"#
 );
 
 /// Every script, for the rule tests.

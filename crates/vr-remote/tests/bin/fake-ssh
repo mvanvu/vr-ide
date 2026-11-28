@@ -4,7 +4,8 @@
 #   home    the remote $HOME (required for remote commands)
 #   path    the remote PATH (default /usr/local/bin:/usr/bin:/bin)
 #   mode    empty, or one of: banner, password, truncate, fail255, stall (an upload never reads
-#           its input), tamper-after-probe (the installed helper changes right after a probe)
+#           its input), tamper-after-probe (the installed helper changes right after a probe),
+#           close-stdout (a launch closes its stdout, then exits 3 a moment later)
 #   master  present = the control master answers `-O check`
 #   ssh-g   output of `ssh -G` (default: controlpath none, forwardagent no)
 # It appends every call to argv.log (words separated by 0x1f, one call per line) and the working
@@ -76,6 +77,11 @@ esac
 remote_path=$(cat "$here/path" 2>/dev/null || echo /usr/local/bin:/usr/bin:/bin)
 remote_home=$(cat "$here/home")
 case "$mode:$cmd" in
+    close-stdout:*--stdio*)
+        exec >&-
+        sleep 0.3
+        exit 3
+        ;;
     truncate:*vr-server.tmp*)
         head -c 100 | env -i HOME="$remote_home" PATH="$remote_path" /bin/sh -c "$cmd"
         exit $?

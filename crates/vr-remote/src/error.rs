@@ -160,6 +160,20 @@ pub enum ConnectError {
          to another user or can be written by group or others; nothing was run"
     )]
     BadDir { dir: String, why: &'static str },
+    /// A parent of a nested install folder does not exist; nothing was created or run.
+    #[error(
+        "a parent folder does not exist for the remote folder {dir}: create it or change \
+         remote.install_dir"
+    )]
+    NoParent { dir: String },
+    /// The helper started and refused its install id (`<dir>/install-id` or the folder is a link,
+    /// has the wrong size, another owner or a group/other write bit), then stopped.
+    #[error(
+        "the remote helper stopped because its install id in {dir} is unusable (a link, the \
+         wrong size, another owner or writable by group or others): remove {dir}/install-id \
+         and connect again"
+    )]
+    InstallIdRefused { dir: String },
     #[error("the remote folder {dir} cannot be written (read-only or no permission)")]
     NotWritable { dir: String },
     #[error("no space left on the remote host for the helper in {dir}")]
@@ -228,6 +242,9 @@ pub enum Violation {
     UnsolicitedPong,
     #[error("the helper refused the hello")]
     HelloRefused,
+    /// The helper refused the hello because its install id is unusable (R5 `hello::install_id`).
+    #[error("the helper could not use its install id")]
+    InstallIdRefused,
 }
 
 /// Why a call on a running connection failed.
@@ -320,6 +337,8 @@ impl std::fmt::Debug for ConnectError {
                 .finish(),
             Self::NoExec { .. } => f.write_str("NoExec"),
             Self::BadDir { why, .. } => f.debug_struct("BadDir").field("why", why).finish(),
+            Self::NoParent { .. } => f.write_str("NoParent"),
+            Self::InstallIdRefused { .. } => f.write_str("InstallIdRefused"),
             Self::NotWritable { .. } => f.write_str("NotWritable"),
             Self::NoSpace { .. } => f.write_str("NoSpace"),
             Self::NoHasher => f.write_str("NoHasher"),

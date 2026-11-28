@@ -120,6 +120,7 @@ pub fn connect_with(
     }
     match answer.state {
         State::BadPerm => return Err(run.bad_dir()),
+        State::NoParent => return Err(run.no_parent()),
         _ if answer.hasher == "none" => return Err(ConnectError::NoHasher),
         _ => {}
     }
@@ -152,6 +153,8 @@ enum State {
     Missing,
     Mismatch,
     BadPerm,
+    /// A parent of the install folder does not exist.
+    NoParent,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -196,6 +199,7 @@ fn parse_probe(out: &[u8]) -> Option<Probe> {
                     "missing" => State::Missing,
                     "mismatch" => State::Mismatch,
                     "badperm" => State::BadPerm,
+                    "noparent" => State::NoParent,
                     _ => return None,
                 });
             }
@@ -242,6 +246,12 @@ impl Runner<'_> {
         ConnectError::BadDir {
             dir: self.dir.display(),
             why: "link, owner or mode check failed",
+        }
+    }
+
+    fn no_parent(&self) -> ConnectError {
+        ConnectError::NoParent {
+            dir: self.dir.display(),
         }
     }
 
@@ -332,14 +342,19 @@ impl Runner<'_> {
             Ok((session, info)) => return Ok(Remote::new(session, info)),
             Err(e) => e,
         };
+        // The shell or the helper ended before the marker: its exit code says why, so it gets a
+        // bounded wait to exit by itself before the kill.
+        let code = match &err {
+            ConnectError::Ssh { .. } if !self.cancelled() => handle.wait_timeout(EXIT_WAIT),
+            _ => None,
+        };
         handle.kill();
         if self.cancelled() {
             return Err(fail(ConnectError::Cancelled));
         }
         match err {
-            // The shell or the helper ended before the marker: its exit code says why.
             ConnectError::Ssh { tail, .. } => {
-                let code = handle.wait_timeout(EXIT_WAIT).flatten();
+                let code = code.or_else(|| handle.wait_timeout(EXIT_WAIT)).flatten();
                 match code {
                     Some(scripts::EXIT_MISSING | scripts::EXIT_MISMATCH) => Err(Launch::Reinstall),
                     _ => {
@@ -354,10 +369,19 @@ impl Runner<'_> {
                     }
                 }
             }
-            // The helper refuses Hello only when its install id is unusable: a folder that is
-            // not private (R5 `hello::install_id`).
-            ConnectError::Protocol(Violation::HelloRefused) => Err(fail(self.bad_dir())),
-            other => Err(fail(other)),
+            other => Err(fail(self.start_error(other))),
+        }
+    }
+
+    /// A handshake failure other than an early end. Only the helper's install id refusal names the
+    /// folder; any other refused hello stays a protocol error (the helper ran, so no message may
+    /// claim nothing was run).
+    fn start_error(&self, e: ConnectError) -> ConnectError {
+        match e {
+            ConnectError::Protocol(Violation::InstallIdRefused) => ConnectError::InstallIdRefused {
+                dir: self.dir.display(),
+            },
+            other => other,
         }
     }
 
@@ -367,6 +391,7 @@ impl Runner<'_> {
         match code {
             Some(scripts::EXIT_MISSING | scripts::EXIT_MISMATCH) => ConnectError::HashMismatch,
             Some(scripts::EXIT_BAD_DIR) => self.bad_dir(),
+            Some(scripts::EXIT_NO_PARENT) => self.no_parent(),
             Some(scripts::EXIT_NO_HASHER) => ConnectError::NoHasher,
             Some(scripts::EXIT_NO_SPACE) => ConnectError::NoSpace { dir },
             Some(scripts::EXIT_NOT_WRITABLE) => ConnectError::NotWritable { dir },
@@ -466,6 +491,7 @@ mod tests {
                     why: "link, owner or mode check failed",
                 },
             ),
+            (Some(43), b"", ConnectError::NoParent { dir: d.clone() }),
             (Some(44), b"", ConnectError::NoHasher),
             (Some(45), b"", ConnectError::NoSpace { dir: d.clone() }),
             (Some(46), b"", ConnectError::NotWritable { dir: d.clone() }),
@@ -513,6 +539,31 @@ mod tests {
     }
 
     #[test]
+    fn ssh_only_an_install_id_refusal_names_the_folder() {
+        let (ep, cm, dir, cancel) = runner_parts();
+        let r = Runner {
+            ep: &ep,
+            cm: &cm,
+            dir: &dir,
+            cancel: &cancel,
+        };
+        assert_eq!(
+            r.start_error(ConnectError::Protocol(Violation::InstallIdRefused)),
+            ConnectError::InstallIdRefused {
+                dir: "~/.vr-ide-server".into()
+            }
+        );
+        // Any other refused hello is the helper breaking the protocol, not a folder problem.
+        let other = ConnectError::Protocol(Violation::HelloRefused);
+        assert_eq!(r.start_error(other.clone()), other);
+        assert!(!other.to_string().contains("nothing was run"));
+        assert_eq!(
+            r.start_error(ConnectError::Timeout(Step::Starting)),
+            ConnectError::Timeout(Step::Starting)
+        );
+    }
+
+    #[test]
     fn ssh_probe_answer_parsing() {
         let p = parse_probe(
             b"Welcome to the host\nvride1: os=Linux arch=aarch64 state=missing hasher=shasum\n",
@@ -529,6 +580,9 @@ mod tests {
                 arch: "amd64".into()
             })
         );
+        let p =
+            parse_probe(b"vride1: os=Linux arch=x86_64 state=noparent hasher=sha256sum").unwrap();
+        assert_eq!(p.state, State::NoParent);
         let p = parse_probe(b"vride1: os=Linux arch=riscv64 state=ok hasher=sha256sum").unwrap();
         assert!(matches!(p.triple(), Err(ConnectError::Unsupported { .. })));
         // Remote words are sanitized and capped.

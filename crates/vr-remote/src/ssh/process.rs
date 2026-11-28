@@ -29,6 +29,9 @@ const CANCEL_SLICE: Duration = Duration::from_millis(50);
 const UPLOAD_CHUNK: usize = 64 * 1024;
 /// How long a finished child's stderr may take to reach its end (a grandchild can hold it).
 const STDERR_WAIT: Duration = Duration::from_secs(2);
+/// How long a kill waits for a child whose stdout already ended to exit by itself, so the exit
+/// code that says why a launch failed (missing, mismatch, root) is not lost to the kill.
+const EOF_GRACE: Duration = Duration::from_secs(1);
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
@@ -178,16 +181,44 @@ impl Proc {
     }
 
     /// The child's stdout and stdin as a transport whose killer ends the process group; plus a
-    /// handle for the exit code and stderr.
+    /// handle for the exit code and stderr. Once stdout has ended the killer first gives the
+    /// child [`EOF_GRACE`] to exit on its own.
     pub fn into_transport(mut self) -> io::Result<(Transport, ProcHandle)> {
         let (Some(stdout), Some(stdin)) = (self.stdout.take(), self.stdin.take()) else {
             return Err(io::Error::other("ssh pipes missing"));
         };
-        let killer = self.killer();
+        let eof = Arc::new(AtomicBool::new(false));
+        let reader = EofReader {
+            inner: stdout,
+            eof: eof.clone(),
+        };
+        let sh = self.sh.clone();
+        let killer = Killer::new(move || {
+            if eof.load(Ordering::Acquire) {
+                let _ = wait_life(&sh, EOF_GRACE);
+            }
+            sh.kill();
+        });
         Ok((
-            Transport::new(stdout, stdin, killer),
+            Transport::new(reader, stdin, killer),
             ProcHandle { sh: self.sh },
         ))
+    }
+}
+
+/// stdout that remembers reaching its end.
+struct EofReader {
+    inner: ChildStdout,
+    eof: Arc<AtomicBool>,
+}
+
+impl Read for EofReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n == 0 && !buf.is_empty() {
+            self.eof.store(true, Ordering::Release);
+        }
+        Ok(n)
     }
 }
 
