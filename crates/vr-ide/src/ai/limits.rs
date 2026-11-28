@@ -5,7 +5,9 @@
 //! these (SEC-26):
 //! - a fixed per-tool message, matched against a whole line after only the tool's own markers
 //!   (claude's `⎿` result elbow, codex's `■` error mark, a box border on both sides) — never a
-//!   substring of a longer line;
+//!   substring of a longer line; the rows under it that the width says might be its wrap are
+//!   joined only as far as they keep it a whole message, since the tool's own rows under the
+//!   message at the same column cannot be told from a wrap;
 //! - among the last [`WINDOW`] non-empty rows of the visible screen, outside the input box (the
 //!   rows between the last two rules, a rounded box, or a prompt row and its continuation);
 //! - the last thing above the input box: rows after it may only belong to its own block
@@ -329,14 +331,6 @@ const CLAUDE_LIMIT_DIALOG: &str = "What do you want to do?";
 /// choice (`❯ 1. Stop and wait for limit to reset`) somewhere below. The dialog alone proves no
 /// limit: [`find_limit`] still needs the limit line right above it.
 fn limit_dialog(rows: &[&str]) -> Option<usize> {
-    let choice = |row: &str| {
-        let text = strip(row).1;
-        is_prompt(text)
-            && text[text.char_indices().nth(1).map_or(text.len(), |(i, _)| i)..]
-                .trim_start()
-                .split_once('.')
-                .is_some_and(|(n, _)| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
-    };
     (0..rows.len()).rev().find(|&top| {
         if !is_rule(rows[top]) {
             return false;
@@ -347,8 +341,20 @@ fn limit_dialog(rows: &[&str]) -> Option<usize> {
         let titled = below
             .next()
             .is_some_and(|r| rows[r].trim() == CLAUDE_LIMIT_DIALOG);
-        titled && rows[top + 1..].iter().any(|row| choice(row))
+        titled && rows[top + 1..].iter().any(|row| is_choice(strip(row).1))
     })
+}
+
+/// A selected choice of a list (`❯ 1. Yes`): the tool waits for an answer.
+pub(super) fn is_choice(text: &str) -> bool {
+    is_prompt(text)
+        && text
+            .chars()
+            .skip(1)
+            .collect::<String>()
+            .trim_start()
+            .split_once('.')
+            .is_some_and(|(n, _)| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
 }
 
 /// The rows of one screen and which of them are the input box.
@@ -378,8 +384,14 @@ impl<'a> Screen<'a> {
             if is_prompt(text) {
                 input[r] = true;
                 r += 1;
-                // What the user typed over several rows.
-                while r < rows.len() && !rows[r].trim().is_empty() && indent(rows[r]) > col {
+                // What the user typed over several rows. A row starting with one of the tool's
+                // markers is its answer under a request in the transcript (claude's `⎿` limit
+                // line right under the request that met it), never typed text.
+                while r < rows.len()
+                    && !rows[r].trim().is_empty()
+                    && indent(rows[r]) > col
+                    && !rows[r].trim_start().starts_with(MARKS)
+                {
                     input[r] = true;
                     r += 1;
                 }
@@ -439,21 +451,36 @@ impl<'a> Screen<'a> {
         used + 1 + word > self.cols.saturating_sub(WRAP_SLACK)
     }
 
-    /// The message starting at row `r`: its column, its text joined over wrapped rows, and its
-    /// last row.
-    fn message(&self, r: usize) -> (usize, String, usize) {
+    /// The message starting at row `r` that `accept` takes: its column, its text joined over
+    /// wrapped rows, and its last row. [`Screen::wraps`] only guesses from the width, and a row
+    /// of the tool's own under the message at the same column (claude's dim `/upgrade …` or
+    /// `Opening your options…` under its limit line) looks like a wrap whenever its first word
+    /// would not have fitted on the row above. So the longest join is tried first, then each
+    /// shorter one down to the first row alone.
+    fn message_where(
+        &self,
+        r: usize,
+        accept: impl Fn(&str) -> bool,
+    ) -> Option<(usize, String, usize)> {
         let (col, first) = strip(self.rows[r]);
-        let mut text = first.to_string();
-        let mut last = r;
-        while last + 1 < self.rows.len()
-            && last + 1 - r < JOIN_MAX
-            && self.wraps(last, last + 1, col)
+        let mut texts = vec![first.to_string()];
+        while r + texts.len() < self.rows.len()
+            && texts.len() < JOIN_MAX
+            && self.wraps(r + texts.len() - 1, r + texts.len(), col)
         {
-            last += 1;
-            text.push(' ');
-            text.push_str(self.rows[last].trim());
+            let joined = format!(
+                "{} {}",
+                texts[texts.len() - 1],
+                self.rows[r + texts.len()].trim()
+            );
+            texts.push(joined);
         }
-        (col, text, last)
+        texts
+            .into_iter()
+            .enumerate()
+            .rev()
+            .find(|(_, text)| accept(text))
+            .map(|(n, text)| (col, text, r + n))
     }
 
     /// Nothing but blank rows or rows indented under column `col` from `after` down to the input
@@ -497,7 +524,9 @@ fn find_limit(
         if screen.blank(r) || screen.input[r] {
             continue;
         }
-        let (col, text, last) = screen.message(r);
+        let Some((col, text, last)) = screen.message_where(r, |t| kind.limit(t).is_some()) else {
+            continue;
+        };
         let Some(found) = kind.limit(&text) else {
             continue;
         };
@@ -536,9 +565,12 @@ fn agents_limit(
         .filter(|&r| !screen.blank(r) && !screen.input[r])
         .filter(|&r| screen.rows[r].trim_start().starts_with('⎿'))
         .find_map(|r| {
-            let (_, text, _) = screen.message(r);
+            let ends_in_limit = |t: &str| {
+                t.find(CLAUDE_HEAD)
+                    .is_some_and(|at| claude_limit(&t[at..]).is_some())
+            };
+            let (_, text, _) = screen.message_where(r, ends_in_limit)?;
             let at = text.find(CLAUDE_HEAD)?;
-            claude_limit(&text[at..])?;
             let hit = LimitHit {
                 resets_at: Some(until),
                 sticky: false,
@@ -567,10 +599,7 @@ pub(super) fn login_in(kind: Tool, screen: &Screen<'_>, typed: &str) -> bool {
     (first..screen.rows.len())
         .rev()
         .filter(|&r| !screen.blank(r))
-        .find_map(|r| {
-            let (col, text, last) = screen.message(r);
-            kind.login(&text).then_some((col, text, last))
-        })
+        .find_map(|r| screen.message_where(r, |t| kind.login(t)))
         .is_some_and(|(col, text, last)| screen.last_content(last, col) && !typed_has(typed, &text))
 }
 

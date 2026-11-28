@@ -100,9 +100,10 @@ struct Pending {
     from: Option<String>,
     /// Until when that account is limited, when known.
     until: Option<i64>,
-    /// The conversation, a canonical UUID; `None` only for a switch chosen by hand that cannot
-    /// take its conversation along (D65): the id is not known, or one of the two histories is
-    /// not the shared one. The new run then starts a new conversation.
+    /// The conversation, a canonical UUID; `None` when the switch cannot take its conversation
+    /// along, whether chosen by hand (D65) or made by itself at a limit (AC-20): the id is not
+    /// known, or one of the two histories is not the shared one. The new run then starts a new
+    /// conversation.
     id: Option<String>,
     /// The target's history is the shared one.
     shared: bool,
@@ -844,18 +845,6 @@ const CLAUDE_DIALOGS: &[&str] = &[
     "Paste code here",
 ];
 
-/// A selected choice of a list (`❯ 1. Yes`): the tool waits for an answer.
-fn is_choice(text: &str) -> bool {
-    limits::is_prompt(text)
-        && text
-            .chars()
-            .skip(1)
-            .collect::<String>()
-            .trim_start()
-            .split_once('.')
-            .is_some_and(|(n, _)| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
-}
-
 /// The words of a row a dialog line is matched on: without a box border or a title drawn into
 /// it (`╭─ Accessing workspace: ─╮`), a choice mark (lists may hide their numbers) and a leading
 /// count (`3 new MCP servers …`).
@@ -892,7 +881,7 @@ pub fn start_screen(tool: &str, rows: &[&str], cols: usize) -> Shown {
     let dialog = last.iter().any(|&r| {
         let text = limits::strip(rows[r]).1;
         let words = dialog_text(rows[r]);
-        is_choice(text) || CLAUDE_DIALOGS.iter().any(|d| words.starts_with(d))
+        limits::is_choice(text) || CLAUDE_DIALOGS.iter().any(|d| words.starts_with(d))
     });
     if dialog {
         return Shown::Dialog;

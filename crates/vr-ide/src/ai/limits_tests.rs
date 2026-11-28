@@ -455,6 +455,8 @@ fn the_limit_dialog_under_the_line_is_a_hit() {
     ];
     let rows = claude_limit_dialog(LIMIT_TAIL, &three);
     assert_eq!(hit("claude", &rows), reset(Some(at(27, 15, 0))));
+    // Review A2: at 60 columns the dim `/upgrade …` row under the line looks like its wrap.
+    assert_eq!(hit_cols("claude", &rows, 60), reset(Some(at(27, 15, 0))));
     let many = [
         "Switch to Sonnet for this session",
         "Continue now at lower priority",
@@ -502,6 +504,206 @@ fn the_limit_dialog_alone_proves_nothing() {
     .map(String::from)
     .to_vec();
     assert_eq!(hit("claude", &printed), None);
+}
+
+/// `text` after `lead` word-wrapped the way claude's transcript wraps it at `width` cells: the
+/// rows after the first indented to the text's column.
+fn wrap_rows(lead: &str, text: &str, width: usize) -> Vec<String> {
+    let pad = " ".repeat(lead.chars().count());
+    let room = width.saturating_sub(pad.len()).max(1);
+    let mut lines: Vec<String> = vec![String::new()];
+    for word in text.split(' ') {
+        let line = lines.last_mut().expect("one line");
+        if line.is_empty() {
+            line.push_str(word);
+        } else if line.chars().count() + 1 + word.chars().count() <= room {
+            line.push(' ');
+            line.push_str(word);
+        } else {
+            lines.push(word.to_string());
+        }
+    }
+    lines
+        .iter()
+        .enumerate()
+        .map(|(n, l)| format!("{}{l}", if n == 0 { lead } else { &pad }))
+        .collect()
+}
+
+/// The narrowest AI panel vr-ide draws beside the editor (its separator taken off).
+fn narrowest_panel() -> usize {
+    usize::from(crate::ui::layout::AI_MIN_COLS) - 1
+}
+
+/// claude's limit messages as 2.1.332 composes them, with a short and a long zone name, and
+/// where each one resets.
+fn limit_variants() -> Vec<(&'static str, Zone, Option<LimitHit>)> {
+    let hcm = || Zone::fixed("Asia/Ho_Chi_Minh", 7 * 3600);
+    let dec3 = |h: i64| days_from_civil(2026, 12, 3) * 86_400 + h * 3600;
+    let sticky = |at: i64| {
+        Some(LimitHit {
+            resets_at: Some(at),
+            sticky: true,
+        })
+    };
+    vec![
+        (
+            "You've hit your 5-hour limit · resets 3pm (UTC)",
+            utc(),
+            reset(Some(at(27, 15, 0))),
+        ),
+        (
+            "You've hit your weekly limit · resets Dec 3, 3pm (UTC)",
+            utc(),
+            reset(Some(dec3(15))),
+        ),
+        (
+            "You've hit your Opus limit · resets 3:30pm (UTC)",
+            utc(),
+            sticky(at(27, 15, 30)),
+        ),
+        (
+            "You've hit your 5-hour limit · resets 7:10pm (Asia/Ho_Chi_Minh)",
+            hcm(),
+            reset(Some(at(27, 12, 10))),
+        ),
+        (
+            "You've hit your weekly limit · resets Dec 3, 3pm (Asia/Ho_Chi_Minh)",
+            hcm(),
+            reset(Some(dec3(8))),
+        ),
+        (
+            "You've hit your Opus limit · resets 11:30pm (Asia/Ho_Chi_Minh)",
+            hcm(),
+            sticky(at(27, 16, 30)),
+        ),
+    ]
+}
+
+/// What claude shows right above the limit line: an agent's own row, or the user's request
+/// (the request itself met the limit) in either prompt mark.
+const ABOVE: [&str; 3] = [
+    "⏺ Starting 3 background agents.",
+    "❯ do the task",
+    "> do the task",
+];
+
+/// USER-7: the request the user typed met the limit, so the line comes right under the request
+/// in the transcript (the prompt row there is history, not the input box).
+#[test]
+fn the_limit_line_right_under_the_request_is_a_hit() {
+    let three = ["Stop and wait for limit to reset", "Upgrade your plan"];
+    for prompt in ["❯ do the task", "> do the task"] {
+        let tail = [
+            prompt,
+            "  ⎿  You've hit your 5-hour limit · resets 3pm (UTC)",
+            "     /upgrade to increase your usage limit.",
+        ];
+        let rows = claude_limit_dialog(&tail, &three);
+        assert_eq!(hit("claude", &rows), reset(Some(at(27, 15, 0))), "{prompt}");
+        let rows = claude_screen(&tail);
+        assert_eq!(hit("claude", &rows), reset(Some(at(27, 15, 0))), "{prompt}");
+    }
+}
+
+/// USER-7, review A2: the limit line is found at every panel width, whatever dim row claude
+/// puts under it at the same column, whatever is above it, and whether the limit dialog or the
+/// input box follows. The line is wrapped at the panel width and up to [`WRAP_SLACK`] cells
+/// inside it.
+#[test]
+fn the_limit_line_is_found_at_every_panel_width() {
+    // Every dim row claude 2.1.332 draws under the line (its `s0` map), none, and two.
+    let hints: [&[&str]; 10] = [
+        &[],
+        &["Opening your options…"],
+        &["/usage-credits to adjust your monthly spend limit."],
+        &["/usage-credits to finish what you’re working on."],
+        &["/login to switch to an API usage-billed account."],
+        &["Your admin can enable extra usage at https://claude.ai/admin-settings/usage."],
+        &["/usage-credits to request more usage from your admin."],
+        &["/upgrade to increase your usage limit."],
+        &["/upgrade or /usage-credits to finish what you’re working on."],
+        &[
+            "/upgrade to increase your usage limit.",
+            "Opening your options…",
+        ],
+    ];
+    let choices = [
+        "Stop and wait for limit to reset",
+        "Upgrade your plan",
+        "Wait here, then continue automatically at 3pm",
+    ];
+    let mut misses = Vec::new();
+    for (message, zone, want) in limit_variants() {
+        for cols in narrowest_panel()..=200 {
+            for width in cols - WRAP_SLACK..=cols {
+                for (n, hint) in hints.into_iter().enumerate() {
+                    // Each row above in turn: every one meets every width and hint row.
+                    let above = ABOVE[(cols + width + n) % ABOVE.len()];
+                    let mut transcript = vec![above.to_string()];
+                    transcript.extend(wrap_rows("  ⎿  ", message, width));
+                    for h in hint {
+                        transcript.extend(wrap_rows("     ", h, width));
+                    }
+                    let lines: Vec<&str> = transcript.iter().map(String::as_str).collect();
+                    let mut dialog = claude_limit_dialog(&lines, &choices);
+                    let rule = lines.len() + 1;
+                    dialog[rule] = "─".repeat(cols);
+                    for (name, rows) in [("dialog", dialog), ("box", claude_screen(&lines))] {
+                        let refs: Vec<&str> = rows.iter().map(String::as_str).collect();
+                        let got = limit_hit_at("claude", &refs, cols, now(), &zone);
+                        if got != want {
+                            misses.push(format!(
+                                "{cols} cols (wrap {width}), {name}, above {above:?}, hint {hint:?}: {message:?} -> {got:?}"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        misses.is_empty(),
+        "{} misses, first: {:#?}",
+        misses.len(),
+        &misses[..misses.len().min(8)]
+    );
+}
+
+/// AC-20 at every panel width: a failed agent's 429 row wrapped at the panel width still counts
+/// with a full report.
+#[test]
+fn background_agents_rows_are_found_at_every_panel_width() {
+    let until = at(27, 15, 0);
+    let full = report(100.0, Some(until));
+    let mut misses = Vec::new();
+    // claude 2.1.332 gives a subscriber the limit message itself as the request's error (no
+    // `API Error:` prefix) and shows a failed tool's result as `Error: <message>`; the
+    // `API Error: 429` form is kept in case the row carries the status.
+    let forms = ["", "Error: ", "Error: API Error: 429 "];
+    let rows = limit_variants()
+        .into_iter()
+        .flat_map(|(message, _, _)| forms.map(|f| format!("{f}{message}")));
+    for row in rows {
+        for cols in narrowest_panel()..=200 {
+            for width in cols - WRAP_SLACK..=cols {
+                let mut transcript = vec!["⏺ Agent(review A)".to_string()];
+                transcript.extend(wrap_rows("  ⎿  ", &row, width));
+                transcript.push("⏺ Both review agents failed; waiting for you.".into());
+                let lines: Vec<&str> = transcript.iter().map(String::as_str).collect();
+                let got = agents_hit(&claude_screen(&lines), Some(&full), cols);
+                if got != reset(Some(until)) {
+                    misses.push(format!("{cols} cols (wrap {width}): {row:?} -> {got:?}"));
+                }
+            }
+        }
+    }
+    assert!(
+        misses.is_empty(),
+        "{} misses, first: {:#?}",
+        misses.len(),
+        &misses[..misses.len().min(8)]
+    );
 }
 
 fn report(used: f64, resets_at: Option<i64>) -> Usage {
