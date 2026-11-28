@@ -386,7 +386,7 @@ fn pty_login_shell_runs_in_home_and_reports_the_exit_code() {
         })
     );
     wait_none(&m, WAIT);
-    // No root table yet in this task: a PTY in a root that was never opened is refused.
+    // A PTY in a root that was never opened is refused.
     let r = h.req(Request::PtyOpen {
         root: Some(0),
         rel: Vec::new(),
@@ -396,7 +396,10 @@ fn pty_login_shell_runs_in_home_and_reports_the_exit_code() {
         rows: 24,
         px: (0, 0),
     });
-    assert_eq!(h.res(r, WAIT), Err(RpcError::NotFound));
+    assert_eq!(
+        h.res(r, WAIT),
+        Err(RpcError::BadRequest("unknown root".into()))
+    );
     h.shutdown();
 }
 
@@ -908,5 +911,64 @@ fn pty_children_get_the_starting_umask_and_may_raise_the_core_limit() {
     let probe = dir.join("umask-probe");
     let mode = fs::metadata(&probe).expect("probe").permissions().mode() & 0o777;
     assert_eq!(mode, 0o640, "file made by a terminal child");
+    h.shutdown();
+}
+
+#[test]
+fn pty_open_in_an_open_root_starts_in_that_folder_until_close() {
+    // R10b: `PtyOpen.root` reads fs_read's root table; the PTY starts in `rel` beneath it.
+    let place = Place::new();
+    let work = fs::canonicalize(place.tmp.path())
+        .expect("canon")
+        .join("work");
+    fs::create_dir_all(work.join("sub")).expect("mkdir");
+    std::os::unix::fs::symlink(place.tmp.path(), work.join("out")).expect("symlink");
+    let mut h = Helper::start(&place, &path_with_bin(&place), place.tmp.path(), &[]);
+    let r = h.req(Request::OpenRoot {
+        path: work.as_os_str().as_encoded_bytes().to_vec(),
+    });
+    let root = match h.res(r, WAIT) {
+        Ok(Response::Root { root, .. }) => root,
+        other => panic!("{other:?}"),
+    };
+    let open = |h: &mut Helper, rel: &str| {
+        h.req(Request::PtyOpen {
+            root: Some(root),
+            rel: rel.as_bytes().to_vec(),
+            program: Program::Agent {
+                tool: AgentTool::Claude,
+                args: vec![b"noread".to_vec()],
+            },
+            env: Vec::new(),
+            cols: 80,
+            rows: 24,
+            px: (0, 0),
+        })
+    };
+    let id = open(&mut h, "sub");
+    let pid = match h.event(id, WAIT) {
+        Event::PtyStarted { pid } => pid,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(
+        fs::read_link(format!("/proc/{pid}/cwd")).expect("cwd"),
+        work.join("sub")
+    );
+    let k = h.req(Request::PtySignal {
+        pty: id,
+        sig: PtySig::Kill,
+    });
+    assert_eq!(h.res(k, WAIT), Ok(Response::Ok));
+    let _ = h.res(id, WAIT);
+    // A link out of the root is not a starting folder.
+    let id = open(&mut h, "out");
+    assert!(h.res(id, WAIT).is_err());
+    let r = h.req(Request::CloseRoot { root });
+    assert_eq!(h.res(r, WAIT), Ok(Response::Ok));
+    let id = open(&mut h, "sub");
+    assert_eq!(
+        h.res(id, WAIT),
+        Err(RpcError::BadRequest("unknown root".into()))
+    );
     h.shutdown();
 }

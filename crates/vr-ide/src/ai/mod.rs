@@ -300,6 +300,19 @@ pub struct AiPanel {
     /// Each account's last report with usage windows this run, by [`limits::state_key`]: what
     /// the tab menu shows for an account no tab is on now (AC-13).
     pub account_usage: std::collections::BTreeMap<String, usage::Usage>,
+    /// A session waiting for its folder from `+ Add folder…` while the add is still checked
+    /// off the UI thread or the nested-folder question is open (AC-8); started by
+    /// [`roots_changed`] once that folder is a root.
+    pub(crate) pending_add: Option<PendingAdd>,
+}
+
+/// What `+ Add folder…` starts once its folder is added.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PendingAdd {
+    pub tool: String,
+    pub account: Option<String>,
+    /// The folder picked, as the picker gave it (links not resolved).
+    pub picked: PathBuf,
 }
 
 impl AiPanel {
@@ -333,6 +346,7 @@ impl AiPanel {
             usage_reads: 0,
             menu: None,
             account_usage: Default::default(),
+            pending_add: None,
         }
     }
 
@@ -413,11 +427,12 @@ impl AiPanel {
         }
     }
 
-    /// The folder's name when it differs from the first session's.
-    pub fn folder(&self, i: usize) -> Option<String> {
+    /// The folder's name for the tab: always while the workspace has `several` folders
+    /// (AC-5), else when it differs from the first session's.
+    pub fn folder(&self, i: usize, several: bool) -> Option<String> {
         let first = &self.sessions.first()?.root;
         let root = &self.sessions[i].root;
-        (root != first).then(|| {
+        (several || root != first).then(|| {
             root.file_name().map_or_else(
                 || root.display().to_string(),
                 |n| n.to_string_lossy().into_owned(),
@@ -570,10 +585,8 @@ pub(crate) fn start_folder(app: &App) -> PathBuf {
 
 /// The picker in its own tab (or the open one again), preselecting the active session's tool.
 pub fn open_picker(app: &mut App) {
-    // No workspace folder: no agent starts (run 7 T1, AC-3; the folder step is T2's).
-    if app.needs_folder("AI") {
-        return;
-    }
+    // A new intent: a session still waiting for an added folder no longer starts.
+    app.ai.pending_add = None;
     let prefer = app
         .ai
         .active_session()
@@ -701,9 +714,6 @@ pub fn open_tool(app: &mut App, arg: &str) -> Result<(), String> {
             Some(a.to_string())
         }
     };
-    if app.workspace.is_empty() {
-        return Err(format!("/ai: {}", crate::app::NO_FOLDER));
-    }
     let tool = find_tool(app, name)?;
     let named = named_accounts(app, &tool.name);
     // With accounts, a start names one (D63): never the tool's own config by omission.
@@ -724,6 +734,16 @@ pub fn open_tool(app: &mut App, arg: &str) -> Result<(), String> {
         }
     }
     let folder = start_folder(app);
+    // Two or more workspace folders, or none: the picker asks for the folder (AC-5).
+    if picker::asks_folder(app) {
+        open_picker(app);
+        let mut step = picker::FolderStep::build(app, &tool.name, account.as_deref(), &folder);
+        step.new_only = true;
+        if let Some(p) = &mut app.ai.picker {
+            p.folders = Some(step);
+        }
+        return Ok(());
+    }
     spawn_session(app, &tool, account, StartMode::New, &folder, None)?;
     app.ai.picker = None;
     app.ai.active = app.ai.sessions.len() - 1;
@@ -1041,34 +1061,168 @@ fn picker_enter(app: &mut App) {
         app.dirty = true;
         return;
     }
-    let folder = p.folder.clone();
     let (tool, account, mode) = if let Some(s) = &p.second {
         (s.tool.clone(), s.account.clone(), s.modes[s.selected])
+    } else if let Some(f) = &p.folders {
+        let (tool, account, new_only) = (f.tool.clone(), f.account.clone(), f.new_only);
+        let Some(folder) = f.folder().cloned() else {
+            add_folder(app, tool, account);
+            return;
+        };
+        p.folder = folder;
+        if !new_only && open_second(app, &tool, &account) {
+            return;
+        }
+        (tool, account, StartMode::New)
     } else {
         let Some((tool, account)) = p.choice() else {
             return;
         };
         let (tool, account) = (tool.to_string(), account.map(str::to_string));
-        let Ok(t) = find_tool(app, &tool) else {
-            return;
-        };
-        let modes = spawn::modes(&t);
-        if modes.len() > 1 {
+        // Two or more workspace folders, or none: the folder comes next (AC-5, D3).
+        if picker::asks_folder(app) {
+            let start = start_folder(app);
+            let step = picker::FolderStep::build(app, &tool, account.as_deref(), &start);
             if let Some(p) = &mut app.ai.picker {
-                p.second = Some(picker::Second {
-                    tool,
-                    account,
-                    modes,
-                    selected: 0,
-                });
+                p.folders = Some(step);
             }
             app.dirty = true;
             return;
         }
+        if open_second(app, &tool, &account) {
+            return;
+        }
         (tool, account, StartMode::New)
+    };
+    let Some(folder) = app.ai.picker.as_ref().map(|p| p.folder.clone()) else {
+        return;
     };
     let started =
         find_tool(app, &tool).and_then(|t| spawn_session(app, &t, account, mode, &folder, None));
+    match started {
+        Ok(()) => {
+            app.ai.picker = None;
+            app.ai.active = app.ai.sessions.len() - 1;
+            reveal(app);
+        }
+        Err(e) => app.error(format!("AI: {e}")),
+    }
+}
+
+/// The second step (D14) for `tool` when it can pick up an earlier conversation: true when it
+/// opened, false when the tool only starts New.
+fn open_second(app: &mut App, tool: &str, account: &Option<String>) -> bool {
+    let Ok(t) = find_tool(app, tool) else {
+        return false;
+    };
+    let modes = spawn::modes(&t);
+    if modes.len() < 2 {
+        return false;
+    }
+    if let Some(p) = &mut app.ai.picker {
+        p.second = Some(picker::Second {
+            tool: tool.to_string(),
+            account: account.clone(),
+            modes,
+            selected: 0,
+        });
+    }
+    app.dirty = true;
+    true
+}
+
+/// `+ Add folder…` (AC-8, D5): the folder picker popup over the AI picker, which stays open
+/// under it (Esc in the popup comes back to the folder step).
+fn add_folder(app: &mut App, tool: String, account: Option<String>) {
+    app.ai.pending_add = None;
+    app.open_folder_picker(
+        "Add Folder",
+        crate::folder_picker::PickFor::AiAddFolder { tool, account },
+    );
+}
+
+/// The folder picked from `+ Add folder…`: added with the `/ws add` rules, then a New session
+/// of `tool` starts there. While the add is still checked or the nested-folder question is
+/// open, the session waits for that folder ([`roots_changed`]); a refused folder says why.
+pub(crate) fn add_folder_picked(
+    app: &mut App,
+    tool: String,
+    account: Option<String>,
+    picked: PathBuf,
+) {
+    match app.add_root_checked(&picked) {
+        Some(Ok(id)) => {
+            let Some(root) = app.workspace.get(id).map(|r| r.path.clone()) else {
+                return;
+            };
+            start_new_in(app, &tool, account, &root);
+        }
+        Some(Err(e)) => app.error(format!("AI: Add Folder: {e}")),
+        None => {
+            app.ai.pending_add = Some(PendingAdd {
+                tool,
+                account,
+                picked,
+            })
+        }
+    }
+}
+
+/// The workspace folders changed: a session waiting for an added folder starts once that
+/// folder is a root. Any other change drops the wait, so a later, unrelated add never starts
+/// a session.
+pub(crate) fn roots_changed(app: &mut App) {
+    refresh_folder_step(app);
+    let Some(wait) = app.ai.pending_add.take() else {
+        return;
+    };
+    // The picked folder passed the add check a moment ago, so resolving its links answers at
+    // once; roots are stored resolved.
+    let canon = wait.picked.canonicalize().ok();
+    let root = app
+        .workspace
+        .roots()
+        .iter()
+        .find(|r| r.path == wait.picked || canon.as_ref() == Some(&r.path))
+        .map(|r| r.path.clone());
+    if let Some(root) = root {
+        start_new_in(app, &wait.tool, wait.account, &root);
+    }
+}
+
+/// An open folder step lists the workspace folders as they are now, keeping the selected
+/// folder (or `+ Add folder…`) when it is still there; a second step on a folder that left
+/// the workspace goes back to the folder step. A session only starts in a workspace folder
+/// (D3: only those are restored).
+fn refresh_folder_step(app: &mut App) {
+    let Some(old) = app.ai.picker.as_ref().and_then(|p| p.folders.clone()) else {
+        return;
+    };
+    let keep = old.folder().cloned();
+    let mut step = picker::FolderStep::build(
+        app,
+        &old.tool,
+        old.account.as_deref(),
+        keep.as_deref().unwrap_or(Path::new("")),
+    );
+    step.new_only = old.new_only;
+    if keep.is_none() {
+        step.selected = step.roots.len();
+    }
+    let roots: Vec<PathBuf> = step.roots.iter().map(|(_, p)| p.clone()).collect();
+    if let Some(p) = &mut app.ai.picker {
+        if p.second.is_some() && !roots.contains(&p.folder) {
+            p.second = None;
+        }
+        p.folders = Some(step);
+    }
+    app.dirty = true;
+}
+
+/// A New session of `tool` on `account` in `root`, in place of the picker.
+fn start_new_in(app: &mut App, tool: &str, account: Option<String>, root: &Path) {
+    let started = find_tool(app, tool)
+        .and_then(|t| spawn_session(app, &t, account, StartMode::New, root, None));
     match started {
         Ok(()) => {
             app.ai.picker = None;
@@ -1377,7 +1531,7 @@ fn ask_remove_picked(app: &mut App) {
     let Some(p) = &app.ai.picker else {
         return;
     };
-    if p.second.is_some() {
+    if p.second.is_some() || p.folders.is_some() {
         return;
     }
     let Some((tool, account)) = p.choice() else {
@@ -1674,9 +1828,14 @@ fn picker_key(app: &mut App, key: &KeyEvent) {
             }
         }
         K::Enter => picker_enter(app),
+        // Esc steps back: second step → folder step → tools → closed.
         K::Esc => {
-            let second = app.ai.picker.as_mut().and_then(|p| p.second.take());
-            if second.is_none() {
+            let back = app
+                .ai
+                .picker
+                .as_mut()
+                .is_some_and(|p| p.second.take().is_some() || p.folders.take().is_some());
+            if !back {
                 close_picker(app);
             }
         }
@@ -1950,6 +2109,12 @@ fn picker_click(app: &mut App, line: u16) {
             return;
         };
         s.selected = m;
+    } else if let Some(f) = &mut p.folders {
+        // The tool's name heads the folder step too.
+        let Some(r) = i.checked_sub(1).filter(|&r| r < f.rows()) else {
+            return;
+        };
+        f.selected = r;
     } else {
         if !matches!(
             p.rows.get(i),

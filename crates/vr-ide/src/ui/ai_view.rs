@@ -423,7 +423,7 @@ pub fn tab_bar(app: &App, width: u16) -> TabBar {
             num: i + 1,
             full: p.label(i),
             short: p.short_label(i),
-            folder: p.folder(i),
+            folder: p.folder(i, app.workspace.is_multi()),
             mark: p.sessions[i].attention.is_some(),
             active: i == p.active && !p.picker_active(),
             usage: p.sessions[i]
@@ -635,7 +635,18 @@ fn render_picker(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) {
         }
     };
     let empty = app.ai.sessions.is_empty();
-    let (lead, folder) = if empty && pk.back.is_none() {
+    // The folder is asked after the tool (AC-5) when the workspace has several or none, so
+    // the title names none before that step.
+    let (lead, folder) = if pk.folders.is_some() && pk.second.is_none() {
+        ("Choose a folder", String::new())
+    } else if picker::asks_folder(app) && pk.second.is_none() {
+        let lead = if empty && pk.back.is_none() {
+            "Start an AI session"
+        } else {
+            "New session"
+        };
+        (lead, String::new())
+    } else if empty && pk.back.is_none() {
         let name = pk.folder.file_name().map_or_else(
             || pk.folder.display().to_string(),
             |n| n.to_string_lossy().into_owned(),
@@ -678,6 +689,10 @@ fn render_picker(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) {
     };
     if let Some(sec) = &pk.second {
         put(buf, y, area.x + 1, &sec.tool, header);
+        if let Some(a) = &sec.account {
+            let x = area.x + 1 + width_of(&sec.tool) as u16;
+            put(buf, y, x, &format!("@{a}"), account_style(theme));
+        }
         y += 1;
         let tool = app.settings.ai_tools.iter().find(|t| t.name == sec.tool);
         for (i, mode) in sec.modes.iter().enumerate() {
@@ -692,6 +707,31 @@ fn render_picker(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) {
             row_line(buf, y, &left, &extra, Style::default(), i == sec.selected);
             y += 1;
         }
+    } else if let Some(step) = &pk.folders {
+        // The tool (and its account) heads the step; each folder by name with its path on
+        // the right, then `+ Add folder…`.
+        put(buf, y, area.x + 1, &step.tool, header);
+        if let Some(a) = &step.account {
+            let x = area.x + 1 + width_of(&step.tool) as u16;
+            put(buf, y, x, &format!("@{a}"), account_style(theme));
+        }
+        y += 1;
+        for (i, (name, path)) in step.roots.iter().enumerate() {
+            let left = format!("   {}", crate::ui::safe_text::sanitize(name));
+            // The path gives way first; what is left of it keeps its tail.
+            let room = w.saturating_sub(width_of(&left) + 3);
+            let right = crate::ui::status_bar::shorten_left(&crate::git::home_relative(path), room);
+            row_line(buf, y, &left, &right, Style::default(), i == step.selected);
+            y += 1;
+        }
+        row_line(
+            buf,
+            y,
+            "   + Add folder…",
+            "",
+            theme.note,
+            step.selected == step.roots.len(),
+        );
     } else {
         for (i, row) in pk.rows.iter().enumerate() {
             match row {
@@ -767,13 +807,14 @@ fn render_picker(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) {
     let fy = bottom - 1;
     // A list longer than the grid reaches this row: the footer replaces what was drawn there.
     buf.set_string(area.x, fy, " ".repeat(w), theme.text);
-    let esc = if empty && pk.back.is_none() && pk.second.is_none() {
+    let esc = if empty && pk.back.is_none() && pk.second.is_none() && pk.folders.is_none() {
         "hide"
     } else {
         "back"
     };
     // `del remove` only when there is a named account to remove.
     let accounts = pk.second.is_none()
+        && pk.folders.is_none()
         && pk.rows.iter().any(|r| {
             matches!(
                 r,
@@ -831,10 +872,15 @@ pub fn render_status(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) {
             )
         }
         None => {
+            // Before the folder step (AC-5) no folder is known; in it, the selected one.
             let folder = p
                 .picker
                 .as_ref()
-                .map(|k| crate::git::home_relative(&k.folder))
+                .and_then(|k| match &k.folders {
+                    Some(f) => f.folder().map(|r| crate::git::home_relative(r)),
+                    None if k.second.is_none() && picker::asks_folder(app) => None,
+                    None => Some(crate::git::home_relative(&k.folder)),
+                })
                 .unwrap_or_default();
             let adding = p.picker.as_ref().is_some_and(|k| k.adding.is_some());
             let what = if adding {
@@ -870,7 +916,11 @@ pub fn render_status(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) {
         }
     };
     let room = width - bw;
-    let lefts = [format!(" {what} · {folder}"), format!(" {what}")];
+    let lefts = if folder.is_empty() {
+        [format!(" {what}"), format!(" {what}")]
+    } else {
+        [format!(" {what} · {folder}"), format!(" {what}")]
+    };
     let rights = [tail(true), tail(false)];
     let mut chosen = None;
     'fit: for r in &rights {

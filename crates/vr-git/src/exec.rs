@@ -71,13 +71,22 @@ pub(crate) fn probe_local(p: &Path) -> Option<PathProbe> {
     })
 }
 
+/// The text of `p` when it is still a regular file once open. The name was checked before, but
+/// the entry can be swapped since: the open is non-blocking (a FIFO cannot hang it) and the type
+/// is checked again on the descriptor, so only a regular file is ever read.
 fn read_head(p: &Path) -> Option<String> {
-    let mut buf = Vec::new();
-    std::fs::File::open(p)
-        .ok()?
-        .take(HEAD_MAX as u64 + 1)
-        .read_to_end(&mut buf)
+    use std::os::unix::fs::OpenOptionsExt;
+    let flags = rustix::fs::OFlags::NONBLOCK | rustix::fs::OFlags::NOCTTY;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(i32::try_from(flags.bits()).ok()?)
+        .open(p)
         .ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut buf = Vec::new();
+    file.take(HEAD_MAX as u64 + 1).read_to_end(&mut buf).ok()?;
     if buf.len() > HEAD_MAX {
         return None;
     }
@@ -319,6 +328,25 @@ mod tests {
         assert!(made.success());
         let p = probe_local(&fifo).unwrap();
         assert_eq!(p.head, None);
+    }
+
+    #[test]
+    fn head_read_never_blocks_on_a_fifo_swapped_in_after_the_type_check() {
+        // R13 review: `probe_local` checks the type by name, then opens by name; a FIFO swapped
+        // in between must not block the open or the read.
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("HEAD");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(read_head(&fifo));
+        });
+        let got = rx.recv_timeout(std::time::Duration::from_secs(2));
+        assert_eq!(got, Ok(None), "the HEAD read blocked on a FIFO");
     }
 
     #[test]

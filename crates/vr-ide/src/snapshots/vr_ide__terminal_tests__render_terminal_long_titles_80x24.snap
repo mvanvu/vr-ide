@@ -4,7 +4,8 @@ expression: t.backend()
 ---
 " /home/user/DEV/shop                                                            "
 "  vr-ide v0.1.0                                                                 "
-"                                                                                "
+"  Thứ tư 01/01/2025  ÂL 2/12/2024                                               "
+"   + AI session   ctrl+f12                                                      "
 "  CPU                                                                        —  "
 "  RAM ░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░ —    —  "
 "  DSK ░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░ —    —  "
@@ -13,7 +14,6 @@ expression: t.backend()
 "  ctrl+e  Explorer                                                              "
 "  ctrl+o  Open file                                                             "
 "  ctrl+`  Terminal                                                              "
-"  f12     AI panel                                                              "
 "  ctrl+q  Quit                                                                  "
 " 1 …DEV/alpha x  2 …/DEV/beta x  3 …DEV/gamma x  4 …DEV/delta x  +  ctrl+` hide "
 "$ ls --color                                                                    "

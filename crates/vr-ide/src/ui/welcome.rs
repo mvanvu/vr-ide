@@ -13,6 +13,10 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::Span;
 use vr_syntax::Capture;
 
+use vr_almanac::{Almanac, Day, LunarDate, Weekday};
+
+use crate::ai::limits::Zone;
+use crate::ai::usage::civil_from_days;
 use crate::app::App;
 use crate::monitor::{HISTORY, MemInfo, Monitor, Ring};
 use crate::theme::Theme;
@@ -30,6 +34,11 @@ pub const ADD_WORKSPACE: &str = " + Add workspace ";
 /// Shown above the buttons while the workspace has no folder.
 pub const NO_FOLDER_LINE: &str = "No folder open";
 
+/// The command the welcome screen's AI button runs (AC-9, D6): the AI picker, as `ctrl+f12`.
+pub const AI_SESSION_COMMAND: &str = "ai.new";
+/// The AI button's face.
+pub const AI_SESSION: &str = " + AI session ";
+
 /// One button of the welcome screen's action list: its face, the command whose key is shown
 /// beside it, and what a click on it reaches.
 pub struct Action {
@@ -40,10 +49,25 @@ pub struct Action {
 
 /// The action list shown without a folder, one button per row in this order. Rows suit any
 /// width (40 columns too); the layout below keeps room for three of them at 80x24 and 40x12.
-pub const ACTIONS: &[Action] = &[Action {
-    face: ADD_WORKSPACE,
-    command: ADD_WORKSPACE_COMMAND,
-    hit: WelcomeHit::AddWorkspace,
+pub const ACTIONS: &[Action] = &[
+    Action {
+        face: ADD_WORKSPACE,
+        command: ADD_WORKSPACE_COMMAND,
+        hit: WelcomeHit::AddWorkspace,
+    },
+    Action {
+        face: AI_SESSION,
+        command: AI_SESSION_COMMAND,
+        hit: WelcomeHit::AiSession,
+    },
+];
+
+/// The buttons shown while the workspace has folders (AC-9, D77): the AI button, at the head
+/// of the START list (in the compact layout, above the meters).
+pub const FOLDER_ACTIONS: &[Action] = &[Action {
+    face: AI_SESSION,
+    command: AI_SESSION_COMMAND,
+    hit: WelcomeHit::AiSession,
 }];
 
 /// What a click on the welcome screen reaches.
@@ -53,6 +77,8 @@ pub enum WelcomeHit {
     Recent(usize),
     /// The Add workspace button.
     AddWorkspace,
+    /// The AI button: the AI picker (AC-9).
+    AiSession,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -540,14 +566,20 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) -> Vec<(Re
 /// The action list from `row` (AC-2): each button in the theme's button colours, padded to
 /// the widest face so they line up, then the key that does the same when the keymap has one.
 /// Returns the buttons' screen areas (rows drawn only) and the rows the list takes.
-fn action_rows(pen: &mut Pen, row: u16, app: &App, p: &Palette) -> (Vec<(Rect, WelcomeHit)>, u16) {
-    let face_w = ACTIONS
+fn action_rows(
+    pen: &mut Pen,
+    row: u16,
+    app: &App,
+    p: &Palette,
+    actions: &[Action],
+) -> (Vec<(Rect, WelcomeHit)>, u16) {
+    let face_w = actions
         .iter()
         .map(|a| text_width(a.face))
         .max()
         .unwrap_or(0);
     let mut hits = Vec::new();
-    for (i, a) in ACTIONS.iter().enumerate() {
+    for (i, a) in actions.iter().enumerate() {
         let y = row + i as u16;
         if pen.top + y >= pen.bottom || pen.width == 0 {
             break;
@@ -559,7 +591,7 @@ fn action_rows(pen: &mut Pen, row: u16, app: &App, p: &Palette) -> (Vec<(Rect, W
         }
         hits.push((Rect::new(pen.left, pen.top + y, end, 1), a.hit));
     }
-    (hits, ACTIONS.len() as u16)
+    (hits, actions.len() as u16)
 }
 
 /// `name  branch · N files` per root (several roots, W-2), at most `cap` of them; the rest
@@ -707,15 +739,22 @@ fn compact(buf: &mut Buffer, area: Rect, app: &App, p: &Palette) -> Vec<(Rect, W
             p.ok,
         );
     }
-    // The root is in the status bar; its row goes to the hints. Without a folder the action
-    // list comes first (AC-2).
-    let mut row = 2;
-    let mut hits = Vec::new();
-    if app.workspace.is_empty() {
-        let (buttons, rows) = action_rows(&mut pen, row, app, p);
-        hits = buttons;
-        row += rows + 1;
+    // The blank row under the name takes the one date line (AC-18 "date lines only"): every
+    // other row is spoken for by the actions, the meters and the hints.
+    let date = today();
+    if let Some(line) = date_line(date, almanac_day(date).as_ref(), pen.width) {
+        pen.put(0, 1, &line, p.dim);
     }
+    // The root is in the status bar; its row goes to the hints. The action list comes first:
+    // every action without a folder (AC-2), the AI button with folders (AC-9, D77).
+    let actions = if app.workspace.is_empty() {
+        ACTIONS
+    } else {
+        FOLDER_ACTIONS
+    };
+    let (hits, rows) = action_rows(&mut pen, 2, app, p, actions);
+    // The one AI row sits on the meters (no blank row): the hints keep their room at 40x12.
+    let mut row = 2 + rows + u16::from(app.workspace.is_empty());
     if m.supported() {
         cpu_trace_row(&mut pen, row, m, p);
         let (used, total) = (m.reading.mem.used(), m.reading.mem.total);
@@ -787,7 +826,7 @@ fn left_column(pen: &mut Pen, app: &App, p: &Palette, mode: Mode) -> Vec<(Rect, 
         // No folder (AC-1, AC-2): the action list in place of the root path and its branch
         // line.
         pen.put(0, 1, NO_FOLDER_LINE, p.dim);
-        let (buttons, rows) = action_rows(pen, 2, app, p);
+        let (buttons, rows) = action_rows(pen, 2, app, p, ACTIONS);
         hits = buttons;
         2 + rows + 1
     } else if app.workspace.is_multi() {
@@ -805,16 +844,25 @@ fn left_column(pen: &mut Pen, app: &App, p: &Palette, mode: Mode) -> Vec<(Rect, 
     let keys = hints(app);
     let n = keys.len() as u16;
     pen.rule(row, "START", p.head, p.line);
-    key_rows(pen, row + 1, &keys, p);
-    row += 1 + n + 1;
+    let mut start = row + 1;
+    // With folders the AI button heads the START list (AC-9, D77); without, it is in the action
+    // list above.
+    if !app.workspace.is_empty() {
+        let (buttons, rows) = action_rows(pen, start, app, p, FOLDER_ACTIONS);
+        hits.extend(buttons);
+        start += rows;
+    }
+    key_rows(pen, start, &keys, p);
+    row = start + n + 1;
     let workspaces = other_workspaces(app);
-    if !app.recent.is_empty() {
+    let cap = if full { 5 } else { 3 };
+    // Rows the workspaces block below needs (rule, one entry, blank) stay free.
+    let keep = if workspaces > 0 { 3 } else { 0 };
+    let room = usize::from(pen.rows().saturating_sub(row + 1 + keep));
+    let shown = cap.min(room).min(app.recent.len());
+    // No rule over an empty block.
+    if shown > 0 {
         pen.rule(row, "RECENT", p.head, p.line);
-        let cap = if full { 5 } else { 3 };
-        // Rows the workspaces block below needs (rule, one entry, blank) stay free.
-        let keep = if workspaces > 0 { 3 } else { 0 };
-        let room = usize::from(pen.rows().saturating_sub(row + 1 + keep));
-        let shown = cap.min(room).min(app.recent.len());
         recent_rows(pen, row + 1, app, shown, p);
         row += 1 + shown as u16 + 1;
     }
@@ -834,6 +882,7 @@ fn right_column(pen: &mut Pen, app: &App, p: &Palette, mode: Mode) {
     if !m.supported() {
         pen.put(0, 1, "monitor: Linux only", p.dim);
         pen.put(0, 2, "disk: n/a", p.dim);
+        calendar_block(pen, 3, p);
         return;
     }
     let r = &m.reading;
@@ -940,6 +989,7 @@ fn right_column(pen: &mut Pen, app: &App, p: &Palette, mode: Mode) {
     } else {
         pen.put_right(row + 1, &rss, p.text);
     }
+    calendar_block(pen, row + 2, p);
 }
 
 /// CPU history as stacked blocks, one column per sample, newest at the right.
@@ -1017,5 +1067,459 @@ fn core_glyphs(pen: &mut Pen, row: u16, cores: &[f32], p: &Palette) {
     }
     if shown < cores.len() {
         pen.put(x + 1, row, &format!("+{}", cores.len() - shown), p.dim);
+    }
+}
+
+// ---- calendar (AC-18, D53, D54) ---------------------------------------------------------------
+
+/// A solar date: year, month, day.
+pub type Date = (i32, u32, u32);
+
+/// The local calendar date at the instant `utc` (seconds since the epoch) in `zone`.
+pub fn local_date(utc: i64, zone: &Zone) -> Date {
+    let (y, m, d) = civil_from_days(utc.saturating_add(zone.offset(utc)).div_euclid(86_400));
+    // A year past i32 is out of the almanac's range either way (D62).
+    (i32::try_from(y).unwrap_or(i32::MAX), m as u32, d as u32)
+}
+
+/// The date every unit test sees unless it sets another one, so each screen with the welcome
+/// behind it renders the same whatever the clock says.
+#[cfg(test)]
+pub const TEST_TODAY: Date = (2025, 1, 1);
+
+#[cfg(test)]
+thread_local! {
+    static TODAY: std::cell::Cell<Date> = const { std::cell::Cell::new(TEST_TODAY) };
+}
+
+/// Sets the date the welcome screen shows on this test thread.
+#[cfg(test)]
+pub fn set_today(date: Date) {
+    TODAY.with(|t| t.set(date));
+}
+
+#[cfg(test)]
+fn today() -> Date {
+    TODAY.with(std::cell::Cell::get)
+}
+
+#[cfg(not(test))]
+fn today() -> Date {
+    local_date(crate::ai::usage::now_secs(), Zone::local())
+}
+
+/// The almanac day of `date`, `None` outside its range (D62: the clock is input, so never
+/// `for_date`). The last day is kept: the screen redraws every second while it shows.
+fn almanac_day(date: Date) -> Option<Day> {
+    thread_local! {
+        static LAST: std::cell::RefCell<Option<(Date, Option<Day>)>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    LAST.with(|last| {
+        let mut last = last.borrow_mut();
+        if let Some((d, day)) = last.as_ref()
+            && *d == date
+        {
+            return day.clone();
+        }
+        let day = Almanac::try_for_date(date.0, date.1, date.2);
+        *last = Some((date, day.clone()));
+        day
+    })
+}
+
+fn solar_text((y, m, d): Date) -> String {
+    format!("{d:02}/{m:02}/{y}")
+}
+
+fn lunar_text(l: &LunarDate) -> String {
+    let leap = if l.leap { " (nhuận)" } else { "" };
+    format!("{}/{}/{}{leap}", l.day, l.month, l.year)
+}
+
+/// "T2".."T7", "CN": the weekday as Vietnamese calendars abbreviate it.
+fn weekday_short(w: Weekday) -> &'static str {
+    match w {
+        Weekday::Sunday => "CN",
+        Weekday::Monday => "T2",
+        Weekday::Tuesday => "T3",
+        Weekday::Wednesday => "T4",
+        Weekday::Thursday => "T5",
+        Weekday::Friday => "T6",
+        Weekday::Saturday => "T7",
+    }
+}
+
+/// The one date line of the compact welcome (AC-18 "date lines only" at 40x12): the longest
+/// of its forms that fits `w`, so it shortens instead of clipping.
+fn date_line(date: Date, day: Option<&Day>, w: u16) -> Option<String> {
+    let solar = solar_text(date);
+    let forms = match day {
+        Some(day) => {
+            let lunar = lunar_text(&day.lunar);
+            let short = format!("{}/{}", day.lunar.day, day.lunar.month);
+            vec![
+                format!("{} {solar}  ÂL {lunar}", day.weekday.name()),
+                format!("{} {solar}  ÂL {lunar}", weekday_short(day.weekday)),
+                format!("{solar}  ÂL {short}"),
+                solar,
+            ]
+        }
+        None => vec![solar],
+    };
+    forms.into_iter().find(|f| text_width(f) <= w)
+}
+
+/// One row of the calendar block: styled pieces from the left, one piece at the right edge.
+#[derive(Default)]
+struct CalLine {
+    left: Vec<(String, Style)>,
+    right: Option<(String, Style)>,
+}
+
+impl CalLine {
+    fn of(parts: &[(&str, Style)]) -> CalLine {
+        CalLine {
+            left: parts.iter().map(|(s, st)| (s.to_string(), *st)).collect(),
+            right: None,
+        }
+    }
+
+    fn left_width(&self) -> u16 {
+        self.left.iter().map(|(s, _)| text_width(s)).sum()
+    }
+
+    fn width(&self) -> u16 {
+        let r = self.right.as_ref().map_or(0, |(s, _)| 2 + text_width(s));
+        self.left_width() + r
+    }
+}
+
+/// `left` with `right` at the right edge when both fit `w` on one row, else on two rows.
+fn pair(left: CalLine, right: (String, Style), w: u16) -> Vec<CalLine> {
+    let one = CalLine {
+        left: left.left.clone(),
+        right: Some(right.clone()),
+    };
+    if one.width() <= w {
+        vec![one]
+    } else {
+        vec![
+            left,
+            CalLine {
+                left: vec![right],
+                right: None,
+            },
+        ]
+    }
+}
+
+/// `label  a, b, c` wrapped at `w`, later rows under the first item.
+fn wrap_list(label: &str, items: &[String], sep: &str, w: u16, p: &Palette) -> Vec<CalLine> {
+    let indent = text_width(label) + 2;
+    let mut lines = vec![CalLine::of(&[(label, p.dim), ("  ", p.dim)])];
+    let mut x = indent;
+    for (i, item) in items.iter().enumerate() {
+        let last = i + 1 == items.len();
+        let piece = if last {
+            item.clone()
+        } else {
+            format!("{item}{}", sep.trim_end())
+        };
+        let pw = text_width(&piece);
+        if x > indent && x + 1 + pw > w {
+            lines.push(CalLine::of(&[(&" ".repeat(usize::from(indent)), p.dim)]));
+            x = indent;
+        } else if x > indent {
+            lines.last_mut().unwrap().left.push((" ".into(), p.text));
+            x += 1;
+        }
+        lines.last_mut().unwrap().left.push((piece, p.text));
+        x += pw;
+    }
+    lines
+}
+
+/// `label  a, b, …` on one row: the whole items that fit `w`, a `…` when some are left out.
+fn cut_list(label: &str, items: &[String], w: u16, p: &Palette) -> Vec<CalLine> {
+    let mut line = CalLine::of(&[(label, p.dim), ("  ", p.dim)]);
+    let mut shown = Vec::new();
+    for (i, item) in items.iter().enumerate() {
+        let rest = i + 1 < items.len();
+        let mut text = shown.clone();
+        text.push(item.as_str());
+        let joined = text.join(", ");
+        let tail = if rest { ", …" } else { "" };
+        if line.left_width() + text_width(&joined) + text_width(tail) > w {
+            break;
+        }
+        shown.push(item.as_str());
+    }
+    if shown.is_empty() {
+        return Vec::new();
+    }
+    let mut text = shown.join(", ");
+    if shown.len() < items.len() {
+        text.push_str(", …");
+    }
+    line.left.push((text, p.text));
+    vec![line]
+}
+
+/// Words of `s` wrapped at `w` (a word wider than `w` leaves the text unshown).
+fn wrap_words(s: &str, w: u16) -> Option<Vec<String>> {
+    let mut lines: Vec<String> = Vec::new();
+    for word in s.split_whitespace() {
+        let ww = text_width(word);
+        if ww > w {
+            return None;
+        }
+        match lines.last_mut() {
+            Some(l) if text_width(l) + 1 + ww <= w => {
+                l.push(' ');
+                l.push_str(word);
+            }
+            _ => lines.push(word.to_string()),
+        }
+    }
+    Some(lines)
+}
+
+/// One part of the block, with its layouts from fewest rows to most.
+struct CalItem {
+    /// Lower is kept first when rows run out.
+    priority: u8,
+    forms: Vec<Vec<CalLine>>,
+}
+
+impl CalItem {
+    /// Keeps only the forms whose every row fits `w`.
+    fn new(priority: u8, forms: Vec<Vec<CalLine>>, w: u16) -> CalItem {
+        let mut forms: Vec<Vec<CalLine>> = forms
+            .into_iter()
+            .filter(|f| !f.is_empty() && f.iter().all(|l| l.width() <= w))
+            .collect();
+        forms.sort_by_key(Vec::len);
+        CalItem { priority, forms }
+    }
+}
+
+/// The form each item gets in `rows` rows: first every item its smallest form by priority
+/// (one that does not fit is left out), then the spare rows go to larger forms by priority.
+fn fit(items: &[CalItem], rows: usize) -> Vec<Option<usize>> {
+    let mut order: Vec<usize> = (0..items.len()).collect();
+    order.sort_by_key(|&i| items[i].priority);
+    let mut chosen = vec![None; items.len()];
+    let mut free = rows;
+    for &i in &order {
+        if let Some(first) = items[i].forms.first()
+            && first.len() <= free
+        {
+            chosen[i] = Some(0);
+            free -= first.len();
+        }
+    }
+    for &i in &order {
+        let Some(f) = chosen[i] else { continue };
+        let base = items[i].forms[f].len();
+        if let Some(g) = (f + 1..items[i].forms.len())
+            .rev()
+            .find(|&g| items[i].forms[g].len() - base <= free)
+        {
+            free -= items[i].forms[g].len() - base;
+            chosen[i] = Some(g);
+        }
+    }
+    chosen
+}
+
+/// The parts of the block for `day` at width `w`, in display order.
+fn calendar_items(date: Date, day: &Day, w: u16, p: &Palette) -> Vec<CalItem> {
+    let solar = solar_text(date);
+    let lunar = lunar_text(&day.lunar);
+    let date_lines = {
+        let left = || {
+            CalLine::of(&[
+                (day.weekday.name(), p.text),
+                (" ", p.text),
+                (&solar, p.name),
+            ])
+        };
+        let long = (format!("Âm lịch {lunar}"), p.head);
+        let short = (format!("ÂL {lunar}"), p.head);
+        // One row with the long label, else one row with the short one, else two rows.
+        let long_rows = pair(left(), long, w);
+        let short_rows = pair(left(), short, w);
+        if long_rows.len() == 1 || short_rows.len() > 1 {
+            long_rows
+        } else {
+            short_rows
+        }
+    };
+    let (dc, mc, yc) = (
+        day.day_can_chi.to_string(),
+        day.month_can_chi.to_string(),
+        day.year_can_chi.to_string(),
+    );
+    let day_month = || {
+        CalLine::of(&[
+            ("Ngày ", p.dim),
+            (&dc, p.text),
+            (" · ", p.sep),
+            ("Tháng ", p.dim),
+            (&mc, p.text),
+        ])
+    };
+    let year = || CalLine::of(&[("Năm ", p.dim), (&yc, p.text)]);
+    let mut all_three = day_month();
+    all_three.left.extend(CalLine::of(&[(" · ", p.sep)]).left);
+    all_three.left.extend(year().left);
+    let can_chi = if all_three.width() <= w {
+        vec![vec![all_three]]
+    } else {
+        vec![vec![day_month()], vec![day_month(), year()]]
+    };
+    let spirit_style = if day.is_hoang_dao() { p.ok } else { p.warn };
+    let spirit = pair(
+        CalLine::of(&[("Tiết ", p.dim), (day.solar_term.name(), p.text)]),
+        (day.spirit.label(), spirit_style),
+        w,
+    );
+    let good: Vec<&vr_almanac::Hour> = day.auspicious_hours().collect();
+    let names: Vec<String> = good
+        .iter()
+        .map(|h| h.can_chi.branch.name().to_string())
+        .collect();
+    let spans: Vec<String> = good
+        .iter()
+        .map(|h| format!("{} {}–{}", h.can_chi.branch.name(), h.start, h.end))
+        .collect();
+    let hours = vec![
+        wrap_list("Giờ tốt", &names, " ", w, p),
+        wrap_list("Giờ tốt", &spans, ", ", w, p),
+    ];
+    let clash = (format!("Xung tuổi {}", day.clashing_branch.name()), p.text);
+    let mansion_style = if day.mansion.is_auspicious() {
+        p.ok
+    } else {
+        p.warn
+    };
+    let verdict = if day.mansion.is_auspicious() {
+        " (tốt)"
+    } else {
+        " (xấu)"
+    };
+    let officer = |star: &str| {
+        CalLine::of(&[
+            ("Trực ", p.dim),
+            (day.officer.name(), p.text),
+            (" · ", p.sep),
+            ("Sao ", p.dim),
+            (star, mansion_style),
+        ])
+    };
+    let full_star = format!("{}{verdict}", day.mansion.full_name());
+    let short_star = format!("{}{verdict}", day.mansion.name());
+    let officer_forms = vec![
+        pair(officer(&short_star), clash.clone(), w),
+        pair(officer(&full_star), clash, w),
+    ];
+    let saying = wrap_words(&format!("“{}”", day.saying), w)
+        .map(|rows| {
+            rows.iter()
+                .map(|r| CalLine::of(&[(r, p.dim.add_modifier(Modifier::ITALIC))]))
+                .collect()
+        })
+        .unwrap_or_default();
+    let list = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let (good_for, avoid) = (list(day.good_for()), list(day.avoid()));
+    let travel = {
+        let joy = (day.joy_god.name(), day.wealth_god.name());
+        let one = CalLine::of(&[
+            ("Xuất hành  ", p.dim),
+            ("Hỷ thần ", p.dim),
+            (joy.0, p.text),
+            (" · ", p.sep),
+            ("Tài thần ", p.dim),
+            (joy.1, p.text),
+        ]);
+        if one.width() <= w {
+            vec![one]
+        } else {
+            pair(
+                CalLine::of(&[("Hỷ thần ", p.dim), (joy.0, p.text)]),
+                (format!("Tài thần {}", joy.1), p.text),
+                w,
+            )
+        }
+    };
+    vec![
+        CalItem::new(0, vec![date_lines], w),
+        CalItem::new(1, can_chi, w),
+        CalItem::new(2, vec![spirit], w),
+        CalItem::new(3, hours, w),
+        CalItem::new(4, officer_forms, w),
+        CalItem::new(5, vec![saying], w),
+        CalItem::new(
+            6,
+            vec![
+                cut_list("Nên", &good_for, w, p),
+                wrap_list("Nên", &good_for, ", ", w, p),
+            ],
+            w,
+        ),
+        CalItem::new(
+            7,
+            vec![
+                cut_list("Kiêng", &avoid, w, p),
+                wrap_list("Kiêng", &avoid, ", ", w, p),
+            ],
+            w,
+        ),
+        CalItem::new(8, vec![travel], w),
+    ]
+}
+
+fn cal_line(pen: &mut Pen, row: u16, line: &CalLine) {
+    let mut x = 0;
+    for (s, st) in &line.left {
+        x = pen.put(x, row, s, *st);
+    }
+    if let Some((s, st)) = &line.right {
+        pen.put_right(row, s, *st);
+    }
+}
+
+/// The calendar block from `row` down to the bottom of the column: a blank row, the `LỊCH`
+/// rule, then as many parts as fit by priority. Nothing is drawn when not even the date fits.
+fn calendar_block(pen: &mut Pen, row: u16, p: &Palette) {
+    let rule = row + 1;
+    let rows = usize::from(pen.rows().saturating_sub(rule + 1));
+    let date = today();
+    let lines: Vec<CalLine> = match almanac_day(date) {
+        Some(day) => {
+            let items = calendar_items(date, &day, pen.width, p);
+            let chosen = fit(&items, rows);
+            if chosen.first().copied().flatten().is_none() {
+                return;
+            }
+            items
+                .into_iter()
+                .zip(chosen)
+                .filter_map(|(item, f)| f.map(|f| item.forms.into_iter().nth(f).unwrap()))
+                .flatten()
+                .collect()
+        }
+        None => {
+            let line = CalLine::of(&[(&solar_text(date), p.text), ("  không có lịch âm", p.dim)]);
+            if rows == 0 || line.width() > pen.width {
+                return;
+            }
+            vec![line]
+        }
+    };
+    pen.rule(rule, "LỊCH", p.head, p.line);
+    for (i, line) in lines.iter().enumerate() {
+        cal_line(pen, rule + 1 + i as u16, line);
     }
 }
