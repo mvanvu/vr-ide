@@ -26,7 +26,7 @@
 - TEAM_BIN → /home/rainy/.claude/plugins/cache/mvanvu/ai-dev-team/1.0.45/skills/project-profiling/references
 - archive: workspace → workspace_20261128-0608 (uncommitted; first commit of the run is the archive alone)
 - phase0: paths ✓ · profile fields ✓ (tui) · local fields ✓ · upstream ✓ (0/0) · commit identity ✓ (as run 5) · display ✓ (wayland-0 + :0, 1920x1080) · no IME daemon running (IME checks manual) · fc-match monospace = DejaVu Sans Mono · monitor on (local.md)
-- presence: away (user, 06:09: "Làm đi, tôi treo máy")
+- presence: present (user typed, 10:56)
 - fable-policy: auto (carried from run 5 while away — confirm-on-return)
 - commits: one local commit per task when done (reversible, confirm-on-return); push held for user
 - parallel: T1 ∥ T2 — files disjoint (vr-ide vs new crate vr-window; T2 owns Cargo.toml/lock), test_isolation per-crate
@@ -88,3 +88,4 @@
 - 08:36 FR-1 quick pass re-checked ✓ APPROVED. FR-1 done, committed. Full suite rerun by qc (FR-1 touched app core route_key).
 - 08:40 sign-off after FR-1 ✓ SIGNOFF_PASS on --no-fail-fast run (1743 passed, 0 failed, 18 ignored); run 1 had 1 flake in FR-1's new test super_chords_are_not_forwarded_to_the_terminal (no prompt wait). known-red: terminal_tests.rs super_chords… — until FR-1 quick pass 2 (sent).
 - 08:41 FR-1 quick pass 2 (test sync only) spot-checked by the leader on the diff (prompt wait, unambiguous output marker, asserts unchanged in strength; mutation shown red by dev; 5/5 green). known-red cleared. Run 6 complete; push held for the user.
+- 10:56 user pushed origin master 5562f28..b90dac5 (answers D2 push). Dependabot reports 1 moderate alert.
