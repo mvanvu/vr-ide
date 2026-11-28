@@ -223,6 +223,9 @@ struct Slot {
     tx: Sender<Delivery>,
     queued: Arc<AtomicUsize>,
     overflowed: Arc<AtomicBool>,
+    /// Set when the stream's answer was queued, so a state watcher can tell an answer that
+    /// arrived before a drop from one that never came.
+    answered: Arc<AtomicBool>,
     rule: DataRule,
     data_seen: u64,
     credit: u64,
@@ -463,6 +466,9 @@ impl Shared {
                     Err(RpcError::Cancelled) => Delivery::Fail(RemoteError::Cancelled),
                     Err(e) => Delivery::Fail(RemoteError::Rpc(e)),
                 };
+                if matches!(d, Delivery::Item(Item::Done(..), _)) {
+                    slot.answered.store(true, Ordering::Release);
+                }
                 let _ = slot.tx.send(d);
                 Ok(())
             }
@@ -770,6 +776,7 @@ impl Session {
         let (tx, rx) = mpsc::channel();
         let queued = Arc::new(AtomicUsize::new(0));
         let overflowed = Arc::new(AtomicBool::new(false));
+        let answered = Arc::new(AtomicBool::new(false));
         st.slots.insert(
             id,
             Slot {
@@ -777,6 +784,7 @@ impl Session {
                 tx,
                 queued: queued.clone(),
                 overflowed: overflowed.clone(),
+                answered: answered.clone(),
                 rule,
                 data_seen: 0,
                 credit: u64::from(INITIAL_PTY_CREDIT),
@@ -797,6 +805,7 @@ impl Session {
             rx,
             queued,
             overflowed,
+            answered,
             session: self.clone(),
             deadline: None,
             done: false,
@@ -847,6 +856,7 @@ pub struct Stream {
     rx: Receiver<Delivery>,
     queued: Arc<AtomicUsize>,
     overflowed: Arc<AtomicBool>,
+    answered: Arc<AtomicBool>,
     session: Session,
     deadline: Option<Instant>,
     done: bool,
@@ -1015,6 +1025,12 @@ impl Stream {
         self.session.sh.cancel_stream(self.id);
     }
 
+    /// True once this stream's answer was queued; set under the session lock before a drop
+    /// can be announced, so a state watcher sees an answer that arrived before the drop.
+    pub fn answered(&self) -> Arc<AtomicBool> {
+        self.answered.clone()
+    }
+
     /// A handle that cancels this stream from another thread, also while this one waits in
     /// [`Stream::recv`] (a search's cancel flag, a git shutdown).
     pub fn canceller(&self) -> Canceller {
@@ -1079,6 +1095,9 @@ pub struct StreamSender {
 }
 
 impl StreamSender {
+    // Best effort: the state can change between this check and the push, so a Data frame may
+    // still be queued after the answer. That is safe: the helper drops late frames of a closed
+    // or cancelled stream.
     fn live(&self) -> Result<Arc<Shared>, RemoteError> {
         let sh = self.sh.upgrade().ok_or(RemoteError::Disconnected)?;
         let open = {

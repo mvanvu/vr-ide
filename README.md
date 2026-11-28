@@ -38,8 +38,8 @@ Contents: [Requirements](#requirements) · [Install](#install) · [Quick start](
   terminal-only build.
 - **A terminal** is needed only for `--tui`, a session without a display (SSH, a console) or a
   build without the window. Keyboard-enhancement support (the kitty keyboard protocol: kitty,
-  WezTerm, foot, Ghostty, recent Alacritty and others) is not required: every default key works
-  without it. See [Terminal notes](#terminal-notes).
+  WezTerm, foot, Ghostty, recent Alacritty and others) is not required: every default command works
+  without it (four keys do not, but the palette runs their commands). See [Terminal notes](#terminal-notes).
 
 ## Install
 
@@ -96,8 +96,10 @@ This removes only the binary. Your settings and keymap (`~/.config/vr-ide`) and 
 vr-ide              # open the current directory as the project root
 vr-ide <dir>        # open <dir> as the project root
 vr-ide <file>       # open <file>; the project root is its enclosing git root
+vr-ide --session    # reopen the last session; the first time (or with none saved) no folder is open
 ```
 
+- vr-ide can run with no folder open ([Starting without a folder](#starting-without-a-folder)).
 - The explorer starts hidden: `ctrl+e` shows it with the keys in the tree (arrows move, `enter`
   opens) and hides it again.
 - The explorer colours names by kind from the theme: folders in one colour, files by group (source
@@ -107,9 +109,17 @@ vr-ide <file>       # open <file>; the project root is its enclosing git root
   typing does nothing. Press `space` then `i` to edit (`EDIT`) and `esc` to go back to reading;
   `space` `space` opens the command palette and `tab` moves the focus to the next part. A new file
   from `ctrl+n` opens ready to type.
-- With no file open, the welcome dashboard shows the project, the keys to start with and, on Linux,
-  a live resource monitor (CPU with history and per core, RAM, swap, load, uptime, vr-ide's own CPU
-  and memory). It is sampled once a second only while it is on screen.
+- With no file open, the welcome dashboard shows the project, the keys to start with, an
+  `+ AI session` button (the AI picker, like `ctrl+f12`) and, on Linux, a live resource monitor
+  (CPU with history and per core, RAM, swap, load, uptime, vr-ide's own CPU and memory, and disk
+  usage). It is sampled once a second only while it is on screen. Disk usage is the file system of
+  the active workspace folder (your home folder when no folder is open): a `DSK` row with a bar,
+  `used/total` and the used percentage, and `NN GiB free` (TiB from 1 TiB). The bar and the
+  percentage turn to the warning colour below 15 % free space and to the error colour below
+  5 % free (free space as a normal user can write it; the percentage is used / (used + free),
+  as `df` shows it). A file system that cannot be read shows `—`; off Linux the dashboard
+  has no monitor and says `monitor: Linux only` and `disk: n/a`. In a small terminal the disk
+  figures shrink to one row (`DSK`, bar, free space, percentage).
 - The **project root** is the folder the explorer shows and the one project search, "Go to File" and
   relative paths in prompts refer to (with several folders, see
   [Workspace](#workspace-several-folders)).
@@ -125,11 +135,12 @@ vr-ide <file>       # open <file>; the project root is its enclosing git root
   folders, the open file tabs (cursor, scroll, read/edit mode), the active tab, the explorer's
   expanded folders and the terminal panel (shown, position, size); each terminal starts as a fresh
   shell in its folder and nothing is re-run. Files are read as they are on disk now; a file that is
-  gone is skipped with one notice. With no saved session it opens your home folder. The session is
+  gone is skipped with one notice. With no saved session, or one saved with no folder open, no
+  folder is open (see [Starting without a folder](#starting-without-a-folder)). The session is
   saved on quit and about a second after each change to `~/.local/state/vr-ide/session.toml`
   (mode 0600; unsaved text is never stored). Only one `--session` window saves it; a second one says
-  so. An unreadable file gives one notice, opens the home folder and is kept as
-  `session.toml.bad`. Plain `vr-ide` and `vr-ide <folder|file|.vr-workspace>` never read or write
+  so. An unreadable file gives one notice (`Session file unreadable …; started without a
+  folder`), starts without a folder and is kept as `session.toml.bad`. Plain `vr-ide` and `vr-ide <folder|file|.vr-workspace>` never read or write
   the session.
 - In the terminal it needs an interactive terminal; it cannot run with its input or output
   redirected. The window does not need one.
@@ -138,6 +149,58 @@ Press `F1` to open the command palette, which lists every command with its
 key. A row whose description is cut shows it in full (up to 3 lines) under the list.
 Press `ctrl+q` to quit. If any file has unsaved changes, vr-ide asks first (see
 [Quit guard](#quit-guard)). Closing the window is the same as `ctrl+q`.
+
+### Starting without a folder
+
+`vr-ide --session` (the desktop launcher) starts with no folder open when there is no saved
+session, when the saved session had none, or when `session.toml` cannot be read. Plain `vr-ide`,
+`vr-ide <dir>`, `vr-ide <file>` and `vr-ide <workspace file>` always open what you name (or the
+current directory). With no folder:
+
+- The welcome screen says `No folder open` and shows two buttons, each with its key beside it:
+  `+ Add workspace` (`shift+f1`) and `+ AI session` (`ctrl+f12`). A click, or the key, runs it.
+  The explorer says `No folder open` / `shift+f1: add one`, the status bar says `No folder open`
+  and the window title is `vr-ide`.
+- **Add workspace** opens the in-IDE folder picker (below), titled `Add Workspace`. The folder you
+  pick opens as the workspace, exactly as `/ws open <folder>` does (the palette lists it as
+  `Workspace: Add Workspace…`; `shift+f1` works with folders open too, where it asks the same
+  questions as `/ws open`, see [Workspace](#workspace-several-folders)). With nothing open there
+  is no question. A folder that cannot be opened gives the error `Add workspace: …` and changes
+  nothing. The first folder goes to the front of `/ws recent` like any opened workspace, and
+  `/ws open`, `/ws add` and a recent workspace on the welcome screen work as well.
+- **AI session** opens the AI picker: tool, then its folder step with only `+ Add folder…`
+  (see [AI panel](#ai-panel)). With folders open the welcome screen keeps the `+ AI session`
+  button, at the head of its START list, and drops `+ Add workspace`.
+- A terminal starts in your home folder, and `/run` types into a terminal there. Project search
+  and replace, New File and New Folder have no folder to act on and say
+  `<command>: add a workspace folder first (/ws open or /ws add)`.
+- A `--session` window saves "no folder" as it is: the next start is empty again, until you
+  add a folder.
+
+#### Folder picker
+
+The picker is a popup over the window that lists folders only, so you can choose one without
+typing a path. It starts in the parent of the active workspace folder (its siblings are the likely
+picks), else in your home folder. Everything else is blocked while it is open: keys, paste and
+clicks outside it do nothing.
+
+| Task | Key or mouse |
+|---|---|
+| Move over `..` and the folders | `up` / `down` / `pageup` / `pagedown`, or the wheel |
+| Go into the highlighted folder (or to the typed path) | `enter`, or a double click on it |
+| Go up one level | `backspace` with the input empty, or `enter` on the `..` row |
+| Filter the list | type: the folders whose name contains the text (ignoring case) stay; a typed `.` also shows hidden folders |
+| Type a path | text with a `/` in it, or `~`: `enter` goes there; a relative path is read from the folder shown |
+| Open the folder shown (or the typed path) | `ctrl+o`, or the `[Open this folder]` button |
+| Show / hide hidden folders | `ctrl+t`, or the `[ ] hidden` toggle (hidden ones start hidden) |
+| Cancel | `esc`, or the `[Cancel]` button |
+
+Folders that are links to folders are listed. A folder that cannot be read shows why in the list
+(for example `cannot read: permission denied`); the AI accounts folder under
+`~/.local/state/vr-ide/accounts/` is listed as `private folder: not listed`, and typing its path
+does not open it. A slow folder (a hung mount, a huge directory) shows `reading…` and the window stays
+usable; a folder with more than 20 000 entries lists the first 20 000. The picker does not
+check what you pick: the owner applies its own rules and reports what it refuses.
 
 ### Workspace (several folders)
 
@@ -156,14 +219,28 @@ Press `ctrl+q` to quit. If any file has unsaved changes, vr-ide asks first (see
   screen). Open terminals and AI sessions run in the old folders: "Switching workspace closes 2
   terminals and 1 AI session." asks first (Continue / Cancel, Cancel is the default), then unsaved
   files are asked about; Cancel at either step changes nothing. The window title follows.
+- Adding a folder that lies inside a workspace folder (or one that holds workspace folders) is not
+  refused: `/ws add` asks `<new> is inside workspace folder <root>. Replace <root> with <new>?`
+  (or `Replace a, b with <new>?` when the new folder holds several), with Replace / Cancel, Cancel
+  selected. The same question comes from `+ Add folder…` in the AI picker. Terminals and AI sessions
+  whose folder is in a replaced folder (and not in the new one) close; the question names them
+  (`Replacing closes terminal sh and AI session gemini.`). Open files in a replaced folder outside the new one close
+  too, and unsaved ones are asked about first (Save all / Discard, which keeps a recovery copy /
+  Cancel). Terminals, sessions and files inside the new folder stay. Replace puts the new folder where the first replaced one was, with the
+  notice `workspace: replaced api with sub`; Cancel changes nothing and reports no error. Adding
+  a folder that is already a workspace folder is still refused, and so is a replace while a project replace is
+  writing files.
 
 ## Using vr-ide
 
-vr-ide has its own key set: one key per command, each a single key: `ctrl` with a letter, or an F
-key alone, with `ctrl` or with `shift` (no `alt`, no `ctrl+shift`, no key sequences), and every key
-works in any terminal. Two exceptions: read mode's built-in `space` keys (`space i`, `space space`)
-and `ctrl+h` (the terminal sends Backspace as a different byte). The complete list, with command
-names, is in
+vr-ide has its own key set: one key per command, each a single key (no `alt`, no key sequences).
+vr-ide's own window is the reference: it gets every chord the desktop leaves to the app, so the
+defaults include `ctrl+shift+f`, `ctrl+shift+r`, `ctrl+shift+s` and `ctrl+i`. In `--tui` a terminal
+without the kitty keyboard protocol cannot send those four (it sends `ctrl+i` as `tab`): a
+start-up notice lists them and the palette (`F1`) runs the same commands. Every other default is
+`ctrl` with a letter, or an F key alone, with `ctrl` or with `shift`. Read mode's `space space` is
+built in rather than in the keymap, and `ctrl+h` is an exception (the terminal sends Backspace as
+a different byte). The complete list, with command names, is in
 [docs/keymap.md](docs/keymap.md); every key can be overridden ([Configuration](#configuration)).
 Commands without a default key can be run from the palette (`F1`).
 Typing `/` in the palette runs slash commands (`/run`, `/ai`, `/ws add`, `/theme`, `/help`, ...);
@@ -178,12 +255,12 @@ files of `/ssh -i`), `/ssh` hosts and `/ai` tools; a second `tab` lists the cand
 |---|---|
 | Open a file by path (relative to the project root) | `ctrl+o` |
 | Show a file in the explorer (shows, expands, selects and focuses it) | double left click on its tab (two clicks within 400 ms; tabs without a file do nothing extra), or `ctrl+k` |
-| Go to File (fuzzy search by name) | `ctrl+p` |
-| New file (created on disk at once; there are no untitled buffers) | `ctrl+n` |
+| Go to File (fuzzy search by name) | `ctrl+p`, or `space` `space` in read mode |
+| New file (created on disk at once; there are no untitled buffers; in the active file's folder, else the explorer's selected folder, else the active workspace folder; in the explorer it asks File / Folder first; in a focused terminal it opens a new terminal) | `ctrl+n` |
 | Save | `ctrl+s` |
-| Save As (a new file name, relative to the project root) | palette: Save As |
+| Save As (a new file name, relative to the project root) | `ctrl+shift+s` |
 | Reload the file from disk | palette: Reload File from Disk |
-| Close the tab | `ctrl+w`, or left click the `x` at the end of its label (any tab, without switching to it) |
+| Close the tab (in a focused terminal `ctrl+w` closes that terminal instead; an AI session gets the key) | `ctrl+w`, or left click the `x` at the end of its label (any tab, without switching to it) |
 | Next / previous tab | `f9` / `shift+f9` |
 | Command palette | `F1` |
 
@@ -192,23 +269,25 @@ changes in the [recovery folder](#recovery).
 
 ### Editing
 
-Files open in read mode, so a stray key never changes them. `space` then `i` switches the tab to
-edit mode and `esc` back to read mode (it also clears the selection). In read mode `space` `space`
-opens the command palette, `space` followed by any other key only shows a short hint, and `tab`
+Files open in read mode, so a stray key never changes them. `ctrl+i` switches the tab to
+edit mode (in `--tui` without the kitty keyboard protocol, which sends it as `tab`, run Enter Edit
+Mode from the palette) and `esc` goes back to read mode (it also clears the selection). In read
+mode `space` `space` opens Go to File, `space` followed by any other key only shows the hint `space space: go to file`, and `tab`
 moves the focus (editor, explorer, terminal; the find box is reached with `ctrl+f` and keeps
 `tab` for its fields); in edit mode `tab` / `shift+tab` indent
 and outdent. The tab returns to read mode whenever
 the editor gets the keys on it again: switching tabs, coming back from the explorer, the find box
 or a dialog, or closing the palette without running a command. In read mode, typing and the
-editing keys below show the hint "Read mode: space i to edit"; moving, selecting, copying, find,
+editing keys below show the hint "Read mode: ctrl+i to edit" (in `--tui` without the kitty protocol: "Read mode: f1 → Enter Edit Mode to edit"); moving, selecting, copying, find,
 Go to Line and save work as usual. The status bar shows `READ` or `EDIT`, and where the terminal
 supports it the cursor is a block in read mode and a bar in edit mode. Project replace and reloads
 from disk still update open files in either mode.
 
 | Task | Keys |
 |---|---|
-| Edit mode / read mode | `space` `i` (in read mode) / `esc` |
-| Command palette from read mode | `space` `space` (or `F1` anywhere) |
+| Edit mode / read mode | `ctrl+i` / `esc` |
+| Go to File from read mode | `space` `space` (or `ctrl+p` anywhere) |
+| Command palette | `F1` |
 | Focus the next part (read mode) | `tab` |
 | Undo / redo | `ctrl+z` / `ctrl+y` |
 | Copy / cut / paste | `ctrl+c` / `ctrl+x` / `ctrl+v` |
@@ -240,6 +319,7 @@ visible under the box and highlights the matches while the box is open.
 | Previous match, staying in the box (kitty keyboard protocol terminals) | `shift+enter` |
 | Next / previous match or project result | `f4` / `shift+f4` |
 | Replace in the box's scope (File: switches the tab to edit mode; find works in read mode) | `ctrl+r` |
+| Search / replace in the active workspace folder (Project scope limited to the folder of the active file, else of the explorer's selected row; every folder when neither is in one) | `ctrl+shift+f` / `ctrl+shift+r` |
 | Replace in the file: asks Replace: One / All / Cancel (the box shows "enter replace") | `enter` in the replace field |
 | Switch between the find and replace fields | `tab` / `shift+tab` |
 | Close the box (back to read mode) | `esc` |
@@ -264,8 +344,9 @@ matched by `.gitignore` are not searched; hidden files are.
 
 Replacing across files is always previewed first:
 
-1. Press `ctrl+r` in the box on the project (or with no file open, or run Replace in Project from
-   the palette), fill in the search and the replace field.
+1. Press `ctrl+r` in the box on the project (or with no file open), press `ctrl+shift+r` (the active
+   workspace folder only), or run Replace in Project from the palette (every folder), fill in the
+   search and the replace field.
 2. Press `enter` in the replace field: the box lists a preview per file. Nothing is written yet.
 3. Move through the preview; `space` checks or unchecks a file (unchecked files are left alone).
 4. Press `enter` to confirm. A dialog asks Replace or Cancel; Cancel is the default button.
@@ -384,10 +465,14 @@ asking (see [Workspace](#workspace-several-folders)).
   use the mouse get it; hold `shift` to select text anyway.
 - Dragging the mouse selects and copies to the clipboard; `ctrl+shift+v` pastes (bracketed when the
   program asked for it), as does your terminal's own paste.
-- Colours: `synthwave` and `dracula` give programs their own 16 ANSI colours and background;
-  `dark` and `light` leave your terminal's colours for the editor, but the panel itself has a fixed
-  background (dark `#3a3a3a`, light `#bcbcbc`) so it reads as a separate area; it may blend in on a
-  terminal whose own background is that exact grey.
+- Colours: the terminal panel and the AI panel follow the theme. In `synthwave` and `dracula` they
+  take the editor's own background, text and selection colours; in `dark` and `light`, which leave
+  the editor on the colours of your terminal (the window's own palette in the window), the panels
+  do the same, so they look like the editor in both. The 16 ANSI colours of each theme are moved
+  toward the text colour until they read on the background (at least 3:1). A colour a program sets
+  itself (256-colour or true colour) is drawn as it asked. A theme switch repaints both panels at
+  once. The AI panel differs from the terminal panel only by an accent (the theme's AI colour) on
+  its active tab and its `+`, and on its left border while it does not have the keys.
 - With the kitty keyboard protocol `ctrl+space` is a separate key that reaches the program.
 - Without it your terminal sends ``ctrl+` `` as NUL, the same byte as `ctrl+space` and `ctrl+@`.
   vr-ide takes NUL as ``ctrl+` `` everywhere, so it hides the panel from inside a terminal too,
@@ -401,20 +486,22 @@ asking (see [Workspace](#workspace-several-folders)).
 `f12` shows a column right of the editor, the window's full height, for terminal coding agents
 (claude, codex, gemini, aider, cursor-agent: the `ai_tools` setting; only the ones found on `PATH`
 are offered). Each tab is one agent session, and several sessions of one tool can run at once
-(`1 claude`, `2 claude·2`). A session starts in the active file's workspace folder. Switching to
+(`1 claude`, `2 claude·2`). With one workspace folder a session starts there; with two or more, or
+none, the picker asks for the folder after the tool (below). Switching to
 another workspace closes every session, running or exited, after asking (see
 [Workspace](#workspace-several-folders)); a `--session` window then keeps none of them.
 
 | Task | Keys |
 |---|---|
 | Show the AI panel with the keys / hide it (the agents keep running) | `f12` |
-| Start a session (picker: tool, then New / Continue last / Choose earlier) | `ctrl+f12`, or the `+` of its tab bar, or `/ai` (picker) or `/ai <tool>` |
+| Start a session (picker: tool, then the folder when the workspace does not have exactly one, then New / Continue last / Choose earlier) | `ctrl+f12`, or the `+` of its tab bar, or `/ai` (picker) or `/ai <tool>`, or the welcome screen's `+ AI session` button |
 | Next / previous session | `f7` / `shift+f7` |
 | See what changed while the session ran | `f6` (list at the top of its tab), `enter` opens a file as a diff in the editor |
 | Keep / revert the selected change (list or diff tab) | `f5` / `shift+f5` |
 | Back to the editor (panel stays) | `f3` |
 | Panel width while it has the keys | `ctrl+f8` / `ctrl+f9`, or drag its separator |
-| Rename / close a session | palette: AI: Rename Session…, AI: Close Session (or the tab's `x`) |
+| Account, usage, rename or close for a session | right-click its tab (below) |
+| Rename / close a session | the tab's menu, or palette: AI: Rename Session…, AI: Close Session (or the tab's `x`) |
 
 A focused session takes every key except `f1`, `f3`, `f6`, `f7`, `shift+f7`, `f12`, `ctrl+f12`,
 `ctrl+f8`, `ctrl+f9` and ``ctrl+` ``; `ctrl+w`, `ctrl+n` and `f5` reach the agent (`f6` opens the changes list). Continue last and
@@ -431,6 +518,52 @@ in `ai_tools` or on `PATH`, or whose folder is no longer a workspace folder, is 
 notice each). While the panel shows, a terminal set to the right sits at the bottom of
 the editor column. The tools are started directly (no shell), found only in the absolute
 `PATH` entries, and get no `VR_IDE_*` variables.
+
+#### Choosing the folder
+
+A session runs in a workspace folder. The picker asks which one when the workspace does not have
+exactly one folder, so a start is never in a folder the workspace does not hold:
+
+- One folder: no question; the session starts there.
+- Two or more folders: after the tool (and its account), a folder step lists the workspace folders
+  (name and path, the path shortened from the left when it is long), then `+ Add folder…`. The
+  folder of the active file is highlighted. `up` / `down` move, `enter` or a click picks, `esc`
+  steps back to the tools. A tool that can pick up an earlier conversation then shows its New /
+  Continue last / Choose earlier step for that folder.
+- No folder (a window started without one): the step offers only `+ Add folder…`.
+- `/ai <tool>` (with `@account` when the tool has accounts) asks the same step when the workspace
+  does not have exactly one folder, and the folder you pick starts a New session at once, with no
+  second step.
+- `+ Add folder…` opens the [folder picker](#folder-picker) titled `Add Folder` over the AI picker.
+  The folder is added with the `/ws add` rules (a folder inside a workspace folder asks the
+  Replace question, see [Workspace](#workspace-several-folders)), then a New session of that tool
+  and account starts in it. `esc` in the popup comes back to the folder step; a folder that is
+  refused says why (`AI: Add Folder: …`) and nothing starts; while the check is still running, or
+  the Replace question is open, the session starts once the folder is in the workspace, and
+  Cancel starts nothing.
+
+#### Tab menu
+
+A right click on a session's tab opens a menu under the pointer and makes that tab the active
+one. From top to bottom:
+
+- The tab's usage, one window a line as `/ai usage` shows it (`no usage reported yet` before the
+  first report; `codex does not report usage` for a tool that reports none). The box's title is
+  the tab's account, e.g. `claude@work`.
+- For claude and codex, the tool's named accounts, never the tool's own config, with `●` on the
+  tab's current one and, for claude, each account's last known usage (`5h 63% · wk 41%`, else
+  `limited until 15:00`, `limited` or `no usage yet`). Choosing another account switches the tab
+  at once, busy or not, by the rules under [Accounts](#accounts) (Switch). `Remove account…`
+  turns the menu into the list of accounts to remove; choosing one asks the remove question
+  described there.
+- `Rename…` (the same as AI: Rename Session…) and `Close` (asks first while the agent is running:
+  "is running; closing the session ends it.", Close / Cancel, Cancel being the default).
+
+`up` / `down` / `home` / `end` move over the rows that can be chosen (the current account and the
+usage lines cannot), `enter` chooses, `esc` or a click outside closes it, and any other key closes
+it and then does its usual job. A mouse move highlights a row and a left click chooses it. A
+right click on another tab opens that tab's menu. On a short screen the rule lines drop out and the
+list scrolls so the selected row stays visible.
 
 #### Accounts
 
@@ -452,7 +585,7 @@ config is not reopened (one notice names those tabs and the accounts to pick).
 - Use: pick the account in the picker, or `/ai claude @work` (`tab` after `@` completes the names). The tab shows it (`2 claude@work`);
   a restored session reopens on the same account, or not at all (a notice) when its folder is
   missing or not safe — never on `default`.
-- Switch: right-click a session's tab and pick another account. The tab switches at once, busy or
+- Switch: right-click a session's tab ([Tab menu](#tab-menu)) and pick another account. The tab switches at once, busy or
   not, with no question: it resumes the conversation by its id when that account shares the
   history, else it starts a new conversation with the notice `claude@personal: new conversation;
   the old one stays on claude@work`. Without a known id a restart (Enter on an exited tab, a
@@ -775,7 +908,7 @@ vr-ide --tui <dir>  # --tui goes with any of the forms in Quick start
 
 | File | Purpose |
 |---|---|
-| `~/.config/vr-ide/settings.toml` | Tab width, spaces vs tabs, theme (`synthwave` by default, `dracula` also paints its own colours; `dark` and `light` share a neutral terminal palette; the terminal panel is black with green text in every theme), hidden/ignored files in the explorer, highlight size limit, terminal scrollback (`scrollback`), panel height, position and width (`terminal_height_percent`, `terminal_position`, `terminal_width_percent`) and whether NUL reaches terminal programs in a terminal without the kitty protocol (`terminal_pass_nul`, off), whether a logged-in SSH session takes the whole window (`ssh_fullscreen`, on), and the inline git blame of the cursor line (`git_inline_blame`, off), and, for the window only, the font (`font_family`, `font_size`, `line_height`, see below). Built-in values: `crates/vr-config/defaults/settings.toml` |
+| `~/.config/vr-ide/settings.toml` | Tab width, spaces vs tabs, theme (`synthwave` by default, `dracula` also paints its own colours; `dark` and `light` share a neutral terminal palette; the terminal and AI panels use the theme's own background, text and selection colours), hidden/ignored files in the explorer, highlight size limit, terminal scrollback (`scrollback`), panel height, position and width (`terminal_height_percent`, `terminal_position`, `terminal_width_percent`) and whether NUL reaches terminal programs in a terminal without the kitty protocol (`terminal_pass_nul`, off), whether a logged-in SSH session takes the whole window (`ssh_fullscreen`, on), and the inline git blame of the cursor line (`git_inline_blame`, off), and, for the window only, the font (`font_family`, `font_size`, `line_height`, see below). Built-in values: `crates/vr-config/defaults/settings.toml` |
 | `~/.config/vr-ide/keymap.toml` | Key overrides on top of the defaults; see [docs/keymap.md](docs/keymap.md) |
 | `~/.config/vr-ide/languages.toml` | File patterns → language for syntax highlighting; see [Syntax highlighting](#syntax-highlighting). Built-in table: `crates/vr-config/defaults/languages.toml` |
 
@@ -861,12 +994,15 @@ Environment overrides:
 
 ## Troubleshooting
 
-- **A key does nothing.** The default keys work in every terminal, but your window manager or
+- **A key does nothing.** Every default key works in the window; in `--tui` without the kitty
+  protocol, `ctrl+shift+f`, `ctrl+shift+r`, `ctrl+shift+s` and `ctrl+i` cannot be sent (use the
+  palette, `F1`). Your window manager or
   terminal may take one (rebind it in `keymap.toml`). If your own keymap binds a key the terminal
   cannot send, vr-ide shows a notice at start-up; use the palette (`F1`) or rebind it.
-- **Typing does nothing and "Read mode: space i to edit" appears.** The tab is in read mode;
-  press `space` then `i` to edit. (`space` followed by another key shows "space i: edit · space
-  space: commands" and does nothing else.)
+- **Typing does nothing and "Read mode: ctrl+i to edit" appears.** The tab is in read mode;
+  press `ctrl+i` to edit (in `--tui` without the kitty protocol the hint reads "Read mode: f1 →
+  Enter Edit Mode to edit": run that command from the palette). `space` followed by another key
+  shows "space space: go to file" and does nothing else.
 - **Backspace toggles hidden files.** Your terminal sends Backspace as `ctrl+h` (byte 0x08);
   GNOME Terminal sends 0x7f. Set the terminal's Backspace to send ASCII DEL (0x7f), or rebind
   `explorer.toggle_hidden` in `keymap.toml`.
@@ -910,10 +1046,12 @@ These apply when vr-ide runs in a terminal (`--tui`, no display, terminal-only b
 has no such limits.
 
 - A terminal with the kitty keyboard protocol (kitty, WezTerm, foot, Ghostty, recent Alacritty and
-  others) is not required: the default keys are all `ctrl` keys and `F` keys (alone, with `ctrl` or
-  with `shift`), which any terminal can send.
-- A key you add that a terminal without it cannot send is listed in a startup notice; `F1` always
-  opens the palette, from which every command can be run.
+  others) is not required: except for the four keys named next, the default keys are `ctrl` keys
+  and `F` keys (alone, with `ctrl` or with `shift`), which any terminal can send.
+- `ctrl+shift+f`, `ctrl+shift+r`, `ctrl+shift+s` and `ctrl+i` are defaults a terminal without it
+  cannot send (it sends `ctrl+i` as `tab`); the startup notice lists them, and the palette runs the
+  commands. A key you add that such a terminal cannot send is listed too; `F1` always opens the
+  palette, from which every command can be run.
 
 ## Scope and roadmap
 

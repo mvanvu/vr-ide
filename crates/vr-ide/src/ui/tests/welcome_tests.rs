@@ -761,3 +761,233 @@ fn welcome_has_no_recent_rule_without_a_recent_row() {
         }
     }
 }
+
+// ---- calendar block (AC-18, D53/D54, D62) ----
+
+use crate::ui::welcome::{TEST_TODAY, local_date, set_today};
+
+/// Seconds since the epoch of a UTC wall time.
+fn utc(y: i64, mo: i64, d: i64, h: i64) -> i64 {
+    crate::ai::usage::days_from_civil(y, mo, d) * 86_400 + h * 3600
+}
+
+#[test]
+fn local_date_follows_the_zone() {
+    use crate::ai::limits::Zone;
+    let at = utc(2025, 1, 1, 20);
+    assert_eq!(local_date(at, &Zone::fixed("UTC", 0)), (2025, 1, 1));
+    assert_eq!(
+        local_date(at, &Zone::fixed("Asia/Ho_Chi_Minh", 7 * 3600)),
+        (2025, 1, 2)
+    );
+    let early = utc(2025, 1, 1, 2);
+    assert_eq!(
+        local_date(early, &Zone::fixed("America/New_York", -5 * 3600)),
+        (2024, 12, 31)
+    );
+}
+
+/// What the almanac says about `TEST_TODAY` (2025-01-01), as the block must show it.
+fn test_day() -> vr_almanac::Day {
+    let (y, m, d) = TEST_TODAY;
+    vr_almanac::Almanac::try_for_date(y, m, d).unwrap()
+}
+
+#[test]
+fn the_calendar_block_shows_the_whole_day_at_120x40() {
+    set_today(TEST_TODAY);
+    for mut app in [welcome_app(), empty_welcome_app(), multi_root_app()] {
+        let screen = lines(&mut app, 120, 40).join("\n");
+        let day = test_day();
+        let mut want = vec![
+            "LỊCH".to_string(),
+            "Thứ tư 01/01/2025".to_string(),
+            "Âm lịch 2/12/2024".to_string(),
+            "Ngày Canh Ngọ".to_string(),
+            "Tháng Đinh Sửu".to_string(),
+            "Năm Giáp Thìn".to_string(),
+            "Tiết Đông chí".to_string(),
+            "Thiên Lao Hắc Đạo".to_string(),
+            "Trực Phá".to_string(),
+            "Sâm".to_string(),
+            "Xung tuổi Tý".to_string(),
+            "Hỷ thần Tây Bắc".to_string(),
+            "Tài thần Tây Nam".to_string(),
+            "Nên".to_string(),
+            "Kiêng".to_string(),
+        ];
+        want.extend(
+            day.auspicious_hours()
+                .map(|h| h.can_chi.branch.name().to_string()),
+        );
+        want.push(day.good_for()[0].to_string());
+        want.push(day.avoid()[0].to_string());
+        // The saying may wrap: its first word is enough to find it.
+        want.push(day.saying.split_whitespace().next().unwrap().to_string());
+        for w in &want {
+            assert!(screen.contains(w.as_str()), "{w:?} missing:\n{screen}");
+        }
+        // The monitor above it is untouched.
+        for kept in ["SYSTEM", "DSK ", "VR-IDE", "RSS"] {
+            assert!(screen.contains(kept), "{kept:?} pushed off:\n{screen}");
+        }
+    }
+}
+
+/// The text of columns `from..` of each row.
+fn right_part(rows: &[String], from: usize) -> Vec<String> {
+    rows.iter()
+        .map(|r| r.chars().skip(from).collect::<String>())
+        .collect()
+}
+
+#[test]
+fn the_calendar_block_has_a_compact_form_at_80x24() {
+    set_today(TEST_TODAY);
+    for mut app in [welcome_app(), empty_welcome_app(), multi_root_app()] {
+        let rows = lines(&mut app, 80, 24);
+        let right = right_part(&rows, 41).join("\n");
+        for w in [
+            "LỊCH",
+            "Thứ tư 01/01/2025",
+            "2/12/2024",
+            "Ngày Canh Ngọ",
+            "Tiết Đông chí",
+            "Thiên Lao Hắc Đạo",
+            "Giờ tốt",
+            "Xung tuổi Tý",
+        ] {
+            assert!(right.contains(w), "{w:?} missing:\n{right}");
+        }
+        for kept in ["SYSTEM", "DSK ", "LOAD", "VR-IDE", "RSS"] {
+            assert!(right.contains(kept), "{kept:?} pushed off:\n{right}");
+        }
+        // The block sits under the monitor and leaves the status bar alone.
+        let rss = rows.iter().position(|r| r.contains("RSS")).unwrap();
+        let rule = rows.iter().position(|r| r.contains("LỊCH")).unwrap();
+        assert!(rule > rss + 1, "{}", rows.join("\n"));
+        assert!(!rows[23].contains('│'), "{}", rows.join("\n"));
+    }
+}
+
+#[test]
+fn the_compact_welcome_shows_one_date_line_and_keeps_the_rest() {
+    set_today(TEST_TODAY);
+    for mut app in [welcome_app(), empty_welcome_app(), multi_root_app()] {
+        let before = lines(&mut app, 40, 12);
+        let date = &before[2];
+        assert!(date.contains("01/01/2025"), "{}", before.join("\n"));
+        assert!(date.contains("ÂL 2/12/2024"), "{}", before.join("\n"));
+        let screen = before.join("\n");
+        for kept in ["AI session", "CPU ", "RAM ", "DSK ", "Go to file"] {
+            assert!(screen.contains(kept), "{kept:?} pushed off:\n{screen}");
+        }
+        // Only that line: no other almanac row at 40x12.
+        assert!(!screen.contains("LỊCH"), "{screen}");
+        assert!(!screen.contains("Giờ tốt"), "{screen}");
+    }
+}
+
+#[test]
+fn the_compact_date_line_shortens_the_weekday_before_it_clips() {
+    set_today(TEST_TODAY);
+    let mut app = welcome_app();
+    let narrow = lines(&mut app, 30, 12);
+    assert!(narrow[2].contains("T4 01/01/2025"), "{}", narrow.join("\n"));
+    let tiny = lines(&mut app, 16, 12);
+    assert!(tiny[2].contains("01/01/2025"), "{}", tiny.join("\n"));
+    assert!(!tiny[2].contains('…'), "{}", tiny.join("\n"));
+}
+
+#[test]
+fn a_leap_month_is_marked() {
+    // The first day of 2023's leap month (Vietnam: tháng 2 nhuận Quý Mão).
+    let leap = (1..=120)
+        .map(|n| {
+            let (y, m, d) = crate::ai::usage::civil_from_days(
+                crate::ai::usage::days_from_civil(2023, 1, 1) + n,
+            );
+            (y as i32, m as u32, d as u32)
+        })
+        .find(|&(y, m, d)| {
+            vr_almanac::Almanac::try_for_date(y, m, d)
+                .unwrap()
+                .lunar
+                .leap
+        })
+        .unwrap();
+    set_today(leap);
+    let mut app = welcome_app();
+    let wide = lines(&mut app, 120, 40).join("\n");
+    assert!(wide.contains("(nhuận)"), "{wide}");
+    let tiny = lines(&mut app, 40, 12);
+    assert!(tiny[2].contains("nhuận"), "{}", tiny.join("\n"));
+    set_today(TEST_TODAY);
+}
+
+#[test]
+fn the_block_follows_the_date_when_the_day_changes() {
+    let mut app = welcome_app();
+    set_today((2025, 1, 1));
+    let first = lines(&mut app, 120, 40).join("\n");
+    set_today((2025, 1, 2));
+    let second = lines(&mut app, 120, 40).join("\n");
+    set_today(TEST_TODAY);
+    assert!(first.contains("01/01/2025") && !first.contains("02/01/2025"));
+    assert!(second.contains("Thứ năm 02/01/2025"), "{second}");
+    assert!(second.contains("Âm lịch 3/12/2024"), "{second}");
+}
+
+#[test]
+fn a_date_outside_the_almanac_shows_the_date_and_says_so() {
+    // D62: the clock is input; a date the almanac cannot read never panics.
+    set_today((2250, 3, 4));
+    let mut app = welcome_app();
+    for (w, h) in [(120, 40), (80, 24), (40, 12)] {
+        let screen = lines(&mut app, w, h).join("\n");
+        assert!(screen.contains("04/03/2250"), "{w}x{h}:\n{screen}");
+        assert!(!screen.contains("Giờ tốt"), "{w}x{h}:\n{screen}");
+        if w > 40 {
+            assert!(screen.contains("không có lịch âm"), "{w}x{h}:\n{screen}");
+        }
+    }
+    set_today((2025, 2, 30));
+    for (w, h) in [(120, 40), (40, 12), (1, 1), (30, 8)] {
+        let _ = lines(&mut app, w, h);
+    }
+    set_today(TEST_TODAY);
+}
+
+#[test]
+fn the_calendar_block_never_runs_past_the_screen_with_many_cores() {
+    set_today(TEST_TODAY);
+    let mut app = welcome_app();
+    let mut r = reading();
+    r.cores = vec![50.0; 16];
+    app.monitor = Monitor::fixed(r, &history(0), &history(5));
+    for (w, h) in [
+        (120, 40),
+        (110, 26),
+        (200, 60),
+        (80, 24),
+        (64, 16),
+        (100, 20),
+    ] {
+        let rows = lines(&mut app, w, h);
+        assert_eq!(rows.len(), usize::from(h));
+        // The status bar (last row) is not overdrawn.
+        assert_eq!(
+            rows[usize::from(h) - 1].trim(),
+            ROOT,
+            "{w}x{h}:\n{}",
+            rows.join("\n")
+        );
+        let screen = rows.join("\n");
+        if screen.contains("LỊCH") {
+            assert!(
+                screen.contains("01/01/2025"),
+                "{w}x{h}: rule without the date\n{screen}"
+            );
+        }
+    }
+}

@@ -2,7 +2,7 @@
 //!
 //! `GitRun` forwards one vr-git read: the argument vector must be one vr-git itself issues
 //! (`vr_git::check_args` over `vr_git::READ_COMMANDS`, checked before anything else), the working
-//! directory must be an open root, beneath one, or an ancestor of one (a parent repository), and
+//! directory must be an open root, beneath one, or the parent repository of one, and
 //! git runs through `vr_git::LocalRunner`, the same hardened runner a local window uses (cleared
 //! environment, forced config list, driver programs blanked, `GIT_ALLOW_PROTOCOL=none`). There is
 //! no second copy of any of that here. `GitProbe` reports path metadata and the text of a regular
@@ -55,11 +55,6 @@ pub struct State {
     env: Option<Vec<(OsString, OsString)>>,
     /// Built on first use; a lookup that found no git is tried again on the next request.
     runner: Mutex<Option<LocalRunner>>,
-    /// Canonical real paths of the open roots, by root id.
-    // R10 consolidation: fs_read owns the root table. Until it lands this module keeps its own
-    // list, filled through `root_opened` / `root_closed`; afterwards `roots()` reads fs_read's
-    // table and these two go.
-    roots: Mutex<Vec<(u32, PathBuf)>>,
 }
 
 impl State {
@@ -69,29 +64,6 @@ impl State {
             env: Some(env),
             ..State::default()
         }
-    }
-
-    /// Records an open root by its canonical real path (server namespace, after any prefix).
-    pub fn root_opened(&self, root: u32, real: PathBuf) {
-        let mut roots = self.roots.lock().unwrap_or_else(PoisonError::into_inner);
-        roots.retain(|(id, _)| *id != root);
-        roots.push((root, real));
-    }
-
-    pub fn root_closed(&self, root: u32) {
-        self.roots
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .retain(|(id, _)| *id != root);
-    }
-
-    fn roots(&self) -> Vec<PathBuf> {
-        self.roots
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .iter()
-            .map(|(_, p)| p.clone())
-            .collect()
     }
 
     fn runner(&self) -> Result<LocalRunner, RpcError> {
@@ -105,15 +77,17 @@ impl State {
     }
 
     /// One `GitRun`: arguments, then the working directory, then the runner. `prefix` is the
-    /// testkit's `fs_prefix` (always `None` in a release build).
+    /// testkit's `fs_prefix` (always `None` in a release build); `roots` are the canonical server
+    /// paths of the connection's open roots ([`root_paths`]).
     pub fn run(
         &self,
         prefix: Option<&Path>,
+        roots: &[PathBuf],
         req: RunArgs<'_>,
         cancel: Arc<AtomicBool>,
     ) -> Result<RunOutput, RpcError> {
         check_args(req.args)?;
-        let cwd = check_cwd(req.cwd, prefix, &self.roots())?;
+        let cwd = check_cwd(req.cwd, prefix, roots)?;
         let runner = self.runner()?;
         let args: Vec<&OsStr> = req.args.iter().map(|a| OsStr::from_bytes(a)).collect();
         let lim = Limits {
@@ -192,8 +166,9 @@ pub fn limits(timeout_ms: u32, max_output: u64) -> Limits {
 }
 
 /// The working directory of a `GitRun`, canonical: an absolute path that resolves to an open
-/// root, a directory beneath one, or an ancestor of one (parent repository). Decided on the
-/// resolved path, so `..` and symlinks cannot carry it elsewhere.
+/// root, a directory beneath one, or the parent repository of one (the nearest ancestor of the
+/// root that holds `.git`, [`parent_repo`]). Decided on the resolved path, so `..` and symlinks
+/// cannot carry it elsewhere.
 pub fn check_cwd(
     cwd: &[u8],
     prefix: Option<&Path>,
@@ -205,16 +180,33 @@ pub fn check_cwd(
     if !meta.is_dir() {
         return Err(RpcError::NotDir);
     }
-    if roots
-        .iter()
-        .any(|root| real.starts_with(root) || root.starts_with(&real))
-    {
+    let top = prefix.and_then(|p| std::fs::canonicalize(p).ok());
+    if roots.iter().any(|root| {
+        real.starts_with(root) || parent_repo(root, top.as_deref()).as_deref() == Some(&*real)
+    }) {
         Ok(real)
     } else {
         Err(RpcError::OutsideRoot {
             target: cwd.to_vec(),
         })
     }
+}
+
+/// The repository a root is a subfolder of: the nearest strict ancestor of `root` holding a
+/// `.git` entry (a directory, or the file of a worktree or submodule), looked for no higher than
+/// `top` (the testkit prefix). `None` when the root holds `.git` itself (it is its own
+/// repository, so no ancestor is needed) or no ancestor does. Only that one folder is allowed
+/// above a root, never an outer repository around it or any other parent.
+pub fn parent_repo(root: &Path, top: Option<&Path>) -> Option<PathBuf> {
+    for dir in root.ancestors() {
+        if top.is_some_and(|t| !dir.starts_with(t)) {
+            return None;
+        }
+        if dir.join(".git").symlink_metadata().is_ok() {
+            return (dir != root).then(|| dir.to_path_buf());
+        }
+    }
+    None
 }
 
 /// A client path in the server's namespace: absolute and free of NUL, else `None`. With the
@@ -280,6 +272,17 @@ fn error_kind(e: &RpcError) -> &'static str {
     }
 }
 
+/// The canonical server paths of this connection's open roots, from fs_read's root table (after
+/// the testkit prefix, as `check_cwd` compares them). A root whose folder was replaced since
+/// `OpenRoot` is left out (SEC-R16), so a cwd in it answers `OutsideRoot`.
+pub fn root_paths(ctx: &Ctx) -> Vec<PathBuf> {
+    ctx.fs_read
+        .roots()
+        .iter()
+        .filter_map(|r| r.server_path_if_unchanged().ok().map(Path::to_path_buf))
+        .collect()
+}
+
 /// Answers the requests `dispatch` routes here (`GitRun`, `GitProbe`).
 pub fn handle(ctx: &Arc<Ctx>, stream: Stream, req: Request) {
     let log = ctx.log();
@@ -298,7 +301,11 @@ pub fn handle(ctx: &Arc<Ctx>, stream: Stream, req: Request) {
                 timeout_ms,
                 max_output,
             };
-            match ctx.git.run(ctx.fs_prefix(), run, stream.cancel_flag()) {
+            let roots = root_paths(ctx);
+            match ctx
+                .git
+                .run(ctx.fs_prefix(), &roots, run, stream.cancel_flag())
+            {
                 Ok(out) => {
                     log.event("git_run", stream.id(), out.stdout.len() as u64);
                     // Gone = cancelled or dropped: the connection has answered the stream.
@@ -329,19 +336,6 @@ pub fn handle(ctx: &Arc<Ctx>, stream: Stream, req: Request) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn git_roots_are_replaced_and_closed_by_id() {
-        let s = State::default();
-        s.root_opened(1, PathBuf::from("/a"));
-        s.root_opened(2, PathBuf::from("/b"));
-        s.root_opened(1, PathBuf::from("/c"));
-        let mut r = s.roots();
-        r.sort();
-        assert_eq!(r, vec![PathBuf::from("/b"), PathBuf::from("/c")]);
-        s.root_closed(2);
-        assert_eq!(s.roots(), vec![PathBuf::from("/c")]);
-    }
 
     #[test]
     fn git_server_paths_are_absolute_and_go_beneath_the_prefix() {

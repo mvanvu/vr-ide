@@ -70,6 +70,7 @@ vr-syntax = { path = "crates/vr-syntax" }
 vr-term = { path = "crates/vr-term" }
 vr-git = { path = "crates/vr-git" }
 vr-window = { path = "crates/vr-window" }
+vr-almanac = { path = "crates/vr-almanac" }
 vr-proto = { path = "crates/vr-proto" }
 vr-server = { path = "crates/vr-server" }
 vr-remote = { path = "crates/vr-remote" }

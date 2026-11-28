@@ -441,16 +441,17 @@ impl Client {
 }
 
 #[test]
-fn search_wire_unknown_roots_are_not_found() {
+fn search_wire_unknown_roots_are_bad_requests() {
     let mut c = Client::launch();
+    let unknown = Err(RpcError::BadRequest("unknown root".into()));
     let id = c.req(Request::Search {
         roots: vec![9],
         scope: None,
         query: QueryWire::literal("x"),
     });
-    assert_eq!(c.res(id), Err(RpcError::NotFound));
+    assert_eq!(c.res(id), unknown);
     let id = c.req(Request::FileList { roots: vec![9] });
-    assert_eq!(c.res(id), Err(RpcError::NotFound));
+    assert_eq!(c.res(id), unknown);
     let id = c.req(Request::Search {
         roots: Vec::new(),
         scope: None,
