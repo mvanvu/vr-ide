@@ -754,8 +754,9 @@ impl App {
     /// Puts the current workspace in front of the recent list and writes the list. The file
     /// is read again first, so workspaces another vr-ide recorded meanwhile are kept.
     pub fn remember_workspace(&mut self) {
-        // No folder: nothing to come back to.
-        if self.workspace.is_empty() {
+        // No folder: nothing to come back to. A remote window's roots are server folders: they
+        // never go to the local list (AC-R20, SEC-R27; the remote recent list is R28's).
+        if self.workspace.is_empty() || self.is_remote() {
             return;
         }
         // TOML cannot hold such a path: the entry would fail the whole list's write (or

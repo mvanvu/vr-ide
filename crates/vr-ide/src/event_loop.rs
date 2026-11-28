@@ -197,7 +197,7 @@ pub(crate) fn poll_interval(app: &App) -> Duration {
         .sessions
         .iter()
         .any(|s| s.tab.status() == vr_term::TermStatus::Running);
-    if (app.terminal.visible && running) || (app.ai.visible && agents) {
+    if (app.terminal.visible && running) || (app.ai.visible && agents) || crate::remote::busy(app) {
         TERMINAL_POLL
     } else {
         POLL

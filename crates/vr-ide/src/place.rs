@@ -1,0 +1,167 @@
+//! Where this window's workspace lives (SEC-R8, D11: one window is one place).
+//!
+//! A window starts local. [`App::become_remote`] turns it into an SSH workspace once, for the
+//! rest of the process: from then on [`App::fs`] answers with the server's file system, the
+//! command guard ([`crate::place_table`]) refuses what only works on the local disk, and the
+//! process fence of `vr_core::fence` refuses local I/O on any path outside vr-ide's own state.
+//!
+//! Arming policy: the fence is process-global and a crate's unit tests run as threads of one
+//! process, so [`FENCE_ENABLED`] is false in vr-ide's unit tests; production and the
+//! integration-test binaries (`tests/remote_guard.rs`, one process each) arm it.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use vr_fs::{LocalFs, PlaceKind, WorkspaceFs};
+use vr_remote::remote::Remote;
+
+use crate::app::App;
+use crate::place_table::Where;
+
+/// Whether [`App::become_remote`] arms the process fence (see the module docs).
+pub const FENCE_ENABLED: bool = cfg!(not(test));
+
+/// The notice of a refused command: "<feature> is not available in an SSH workspace yet".
+pub fn not_available(feature: &str) -> String {
+    format!("{feature} is not available in an SSH workspace yet")
+}
+
+/// The server side of a remote window: the connection and the file system on top of it.
+pub struct RemotePlace {
+    remote: Remote,
+    fs: Arc<dyn WorkspaceFs>,
+}
+
+impl RemotePlace {
+    /// `fs` is the server's file system over `remote` (vr-remote's `RemoteFs`, filled in by the
+    /// connect flow); it must report [`PlaceKind::Remote`].
+    pub fn new(remote: Remote, fs: Arc<dyn WorkspaceFs>) -> RemotePlace {
+        RemotePlace { remote, fs }
+    }
+
+    pub fn remote(&self) -> &Remote {
+        &self.remote
+    }
+
+    /// The host as the server reported it, for the status bar and notices.
+    pub fn host(&self) -> &str {
+        &self.remote.info().host
+    }
+}
+
+/// The place of a window.
+pub enum Place {
+    Local(Arc<LocalFs>),
+    Remote(Box<RemotePlace>),
+}
+
+impl Default for Place {
+    fn default() -> Place {
+        Place::Local(Arc::new(LocalFs::new()))
+    }
+}
+
+impl Place {
+    pub fn fs(&self) -> Arc<dyn WorkspaceFs> {
+        match self {
+            Place::Local(fs) => fs.clone(),
+            Place::Remote(r) => r.fs.clone(),
+        }
+    }
+
+    pub fn remote(&self) -> Option<&Remote> {
+        match self {
+            Place::Local(_) => None,
+            Place::Remote(r) => Some(&r.remote),
+        }
+    }
+
+    pub fn is_remote(&self) -> bool {
+        matches!(self, Place::Remote(_))
+    }
+}
+
+/// The place as `App` holds it: anyone reads it, only [`App::become_remote`] changes it (arming
+/// the fence first), and nothing sets it back to local.
+#[derive(Default)]
+pub struct PlaceSlot(Place);
+
+impl PlaceSlot {
+    pub fn get(&self) -> &Place {
+        &self.0
+    }
+}
+
+/// What stays usable on the local disk while the fence is armed: vr-ide's own config and
+/// state folders (settings, keymap, themes, recovery, recent lists, the ssh login tab's cwd).
+/// vr-ide keeps no cache folder (vr-config has no cache path), so none is allowed: an allowed
+/// folder nothing uses would only widen what a server path may reach.
+pub fn fence_allowed() -> Vec<PathBuf> {
+    vec![vr_config::config_dir(), vr_config::state_dir()]
+}
+
+/// Why [`App::become_remote`] refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BecomeRemoteError {
+    /// The window is already an SSH workspace (one window, one place).
+    AlreadyRemote,
+    /// The file system given does not report a remote place.
+    NotRemoteFs,
+}
+
+impl App {
+    /// The workspace file system of this window: the local disk, or the server's.
+    pub fn fs(&self) -> Arc<dyn WorkspaceFs> {
+        self.place.0.fs()
+    }
+
+    /// The connection of a remote window.
+    pub fn remote(&self) -> Option<&Remote> {
+        self.place.0.remote()
+    }
+
+    pub fn is_remote(&self) -> bool {
+        self.place.0.is_remote()
+    }
+
+    /// Turns this window into an SSH workspace, once. Arms the process fence when
+    /// [`FENCE_ENABLED`]; nothing turns it back (a remote window stays remote until it closes).
+    pub fn become_remote(&mut self, place: RemotePlace) -> Result<(), BecomeRemoteError> {
+        if self.is_remote() {
+            return Err(BecomeRemoteError::AlreadyRemote);
+        }
+        if place.fs.kind() != PlaceKind::Remote {
+            return Err(BecomeRemoteError::NotRemoteFs);
+        }
+        // The fence first: from the moment the window is remote, no lower-crate entry point may
+        // reach a local path the server named.
+        if FENCE_ENABLED {
+            vr_core::fence::arm(fence_allowed());
+        }
+        self.place.0 = Place::Remote(Box::new(place));
+        // A Replace in Project opened while local would write local files on its next Enter: the
+        // row closes and its preview goes (a replace already writing keeps its job; the fence
+        // stops its local writes from here on).
+        self.search.replace_mode = false;
+        self.search.field = crate::commands::search::Field::Query;
+        if !crate::commands::search::replacing(self) {
+            self.search.preview = None;
+        }
+        // What the window learnt about the local disk is not the server's.
+        self.monitor.branch = None;
+        self.dirty = true;
+        Ok(())
+    }
+
+    /// The command guard: `true` when `rule` lets the command run in this window, else the
+    /// refusal notice is shown.
+    pub(crate) fn place_allows(&mut self, rule: Where) -> bool {
+        match rule {
+            Where::LocalOnly(feature) if self.is_remote() => {
+                self.warn(not_available(feature));
+                false
+            }
+            _ => true,
+        }
+    }
+}
