@@ -1,0 +1,28 @@
+---
+source: crates/vr-ide/src/ui/tests/ai_view_tests.rs
+expression: t.backend()
+---
+" /home/user/DEV/vr-ide                          │ 1  2 claude@work 63%  3     + "
+" vr-ide v0.1.0                                  ┌ claude@work ─────────────────┐"
+"                                                │ 5-hour 63%                   │"
+" CPU                                          — │ weekly 41%                   │"
+" RAM ░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░ —    — │──────────────────────────────│"
+"                                                │   default     5h 20% · wk 5% │"
+" ctrl+p  Go to file                             │   personal           limited │"
+" f1      Command palette                        │ ● work       5h 63% · wk 41% │"
+" ctrl+e  Explorer                               │──────────────────────────────│"
+" ctrl+o  Open file                              │   Rename…                    │"
+" ctrl+`  Terminal                               │   Close                      │"
+" f12     AI panel                               └──────────────────────────────┘"
+" ctrl+q  Quit                                   │                               "
+"                                                │                               "
+"                                                │                               "
+"                                                │                               "
+"                                                │                               "
+"                                                │                               "
+"                                                │                               "
+"                                                │                               "
+"                                                │                               "
+"                                                │                               "
+"                                                │                               "
+" AI  claude@work · /home/user/DEV/vr-ide                         2/3 · f12 hide "

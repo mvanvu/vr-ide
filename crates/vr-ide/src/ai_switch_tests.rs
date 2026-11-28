@@ -1743,6 +1743,235 @@ fn restore_resumes_each_tab_by_its_stored_id() {
     assert_eq!(ids, [ID, ID2, ""]);
 }
 
+// ---- switch chosen in the tab menu (AC-12, D14) -----------------------------------------------
+
+/// Chooses `account` in the tab menu of session `i` with Enter, at the loop's time.
+fn menu_choose(e: &mut Env, i: usize, account: Option<&str>) {
+    use crate::ai::tab_menu::Row;
+    e.app.ai.visible = true;
+    e.app.focus = Focus::Ai;
+    crate::ai::tab_menu::open(&mut e.app, i, (0, 0));
+    let m = e.app.ai.menu.as_mut().expect("menu open");
+    m.selected = m
+        .rows
+        .iter()
+        .position(|r| matches!(r, Row::Account { name, .. } if name.as_deref() == account))
+        .expect("account row");
+    let enter =
+        crossterm::event::KeyEvent::new(KeyCode::Enter, crossterm::event::KeyModifiers::NONE);
+    e.app.handle_key_at(enter, e.t);
+}
+
+/// AC-12: an idle tab moves to the chosen account through the switch's steps: the old run ends,
+/// the same tab resumes its own conversation by id on the new account, the label names it, the
+/// holds follow; the other tab is untouched and nothing is typed into the new run.
+#[test]
+fn menu_switch_restarts_the_tab_on_the_chosen_account() {
+    let mut e = setup(&["work", "personal"]);
+    let a = e.open(Some("work"), Some(ID));
+    let b = e.open(Some("work"), Some(ID2));
+    let other = e.app.ai.sessions[b].tab.pid();
+    e.settle(a, "ACCT:work");
+    menu_choose(&mut e, a, Some("personal"));
+    assert!(e.app.ai.menu.is_none());
+    assert!(e.app.dialog.is_none(), "an idle agent is not asked about");
+    let text = e.switched(a, Some("personal"));
+    assert!(text.contains(&format!("--base|--resume|{ID}|")), "{text}");
+    assert!(!text.contains("--continue"), "{text}");
+    assert_eq!(e.app.ai.sessions.len(), 2, "the same tab");
+    assert_eq!(e.app.ai.label(a), "claude@personal");
+    let bar = crate::ui::ai_view::tab_bar(&e.app, 120);
+    assert!(
+        bar.tabs[0].label.starts_with(" 1 claude@personal"),
+        "{}",
+        bar.tabs[0].label
+    );
+    assert_eq!(
+        e.app.ai.sessions[b].tab.pid(),
+        other,
+        "the other tab keeps its run"
+    );
+    assert_eq!(e.account(b), Some("work"));
+    assert!(
+        e.notices()
+            .contains(&"switched from claude@work to claude@personal".to_string()),
+        "{:?}",
+        e.notices()
+    );
+    // `personal` is held by the tab now, `work` still by the other tab.
+    assert!(accounts::hold_exclusive(&e.state, "personal").is_err());
+    assert!(accounts::hold_exclusive(&e.state, "work").is_err());
+    wait_for(&e.app, a, |s| s.contains('❯'));
+    for _ in 0..5 {
+        e.step(1100);
+    }
+    let log = e.log();
+    assert_eq!(
+        log,
+        ["start work", "start work", "start personal"],
+        "one run after the other, nothing typed"
+    );
+    assert!(
+        e.app.ai.sessions[a].auto_switch,
+        "a chosen switch leaves auto-switch alone"
+    );
+    // Back to the default account the same way.
+    e.settle(a, "ACCT:personal");
+    menu_choose(&mut e, a, None);
+    let text = e.switched(a, None);
+    assert!(text.contains(&format!("--base|--resume|{ID}|")), "{text}");
+    assert_eq!(e.app.ai.label(a), "claude");
+    assert!(accounts::hold_exclusive(&e.state, "personal").is_ok());
+}
+
+/// D14: a busy agent (it printed within the last second) is asked about first; Cancel keeps
+/// it running on its account, Switch moves it.
+#[test]
+fn menu_switch_asks_while_the_agent_is_busy() {
+    let mut e = setup(&["work"]);
+    let a = e.open(None, Some(ID));
+    say(&e.app, a, "hello");
+    wait_for(&e.app, a, |s| s.contains("GOT:hello"));
+    e.step(0);
+    menu_choose(&mut e, a, Some("work"));
+    let d = e.app.dialog.take().expect("a busy agent asks");
+    let shown = format!("{:?}", d.widget);
+    assert!(shown.contains("Switch account?"), "{shown}");
+    assert!(shown.contains("claude@work"), "{shown}");
+    crate::commands::dialog::answer(&mut e.app, d, crate::ui::dialog::Outcome::Chosen(1));
+    e.step(6000);
+    assert_eq!(e.account(a), None);
+    assert!(e.app.ai.sessions[a].running());
+    assert_eq!(e.log(), ["start default", "got default hello"]);
+
+    say(&e.app, a, "again");
+    wait_for(&e.app, a, |s| s.contains("GOT:again"));
+    e.step(0);
+    menu_choose(&mut e, a, Some("work"));
+    let d = e.app.dialog.take().expect("busy again: asks");
+    crate::commands::dialog::answer(&mut e.app, d, crate::ui::dialog::Outcome::Chosen(0));
+    let text = e.switched(a, Some("work"));
+    assert!(text.contains(&format!("--base|--resume|{ID}|")), "{text}");
+}
+
+/// An exited tab starts on the chosen account at once; a target that cannot be held is refused
+/// before the run is touched (SEC-28) and the tab stays as it was.
+#[test]
+fn menu_switch_of_an_exited_tab_and_a_refused_target() {
+    let mut e = setup(&["work", "personal"]);
+    let a = e.open(Some("work"), Some(ID));
+    e.settle(a, "ACCT:work");
+    let lock = accounts::hold_exclusive(&e.state, "personal").unwrap();
+    let pid = e.app.ai.sessions[a].tab.pid();
+    menu_choose(&mut e, a, Some("personal"));
+    assert!(
+        e.notices()
+            .iter()
+            .any(|n| n.contains("claude@personal: busy")),
+        "{:?}",
+        e.notices()
+    );
+    e.step(6000);
+    assert_eq!(e.account(a), Some("work"));
+    assert_eq!(e.app.ai.sessions[a].tab.pid(), pid, "not hung up");
+    drop(lock);
+
+    e.app.ai.sessions[a].tab.hang_up();
+    wait_exit(&e.app, a);
+    e.step(0);
+    menu_choose(&mut e, a, Some("personal"));
+    assert!(e.app.dialog.is_none());
+    let text = e.switched(a, Some("personal"));
+    assert!(text.contains(&format!("--base|--resume|{ID}|")), "{text}");
+    assert!(e.app.ai.sessions[a].running());
+    assert!(
+        accounts::hold_exclusive(&e.state, "work").is_ok(),
+        "work is let go"
+    );
+}
+
+/// Ends session `i`'s run and starts it again with Enter (a new run, a new pid).
+fn rerun(e: &mut Env, i: usize) {
+    let old = e.app.ai.sessions[i].tab.pid();
+    e.app.ai.sessions[i].tab.hang_up();
+    wait_exit(&e.app, i);
+    e.step(0);
+    e.app.ai.visible = true;
+    e.app.ai.active = i;
+    e.app.focus = Focus::Ai;
+    let enter =
+        crossterm::event::KeyEvent::new(KeyCode::Enter, crossterm::event::KeyModifiers::NONE);
+    e.app.handle_key_at(enter, e.t);
+    assert!(e.app.ai.sessions[i].running(), "started again");
+    assert_ne!(e.app.ai.sessions[i].tab.pid(), old, "a new run");
+}
+
+/// Asks "Switch account?" for the busy session `i` and returns the dialog unanswered.
+fn ask_busy_switch(e: &mut Env, i: usize, to: Option<&str>, line: &str) -> crate::app::Dialog {
+    say(&e.app, i, line);
+    wait_for(&e.app, i, |s| s.contains(&format!("GOT:{line}")));
+    e.step(0);
+    menu_choose(e, i, to);
+    e.app.dialog.take().expect("a busy agent asks")
+}
+
+/// Switch answered after the asked-about run changed: a run that was replaced is left alone
+/// with a notice; a run that simply ended moves (an exited tab needs no asking).
+#[test]
+fn menu_switch_answered_after_the_run_changed() {
+    let mut e = setup(&["work"]);
+    let a = e.open(None, Some(ID));
+    let d = ask_busy_switch(&mut e, a, Some("work"), "hello");
+    rerun(&mut e, a);
+    let pid = e.app.ai.sessions[a].tab.pid();
+    crate::commands::dialog::answer(&mut e.app, d, crate::ui::dialog::Outcome::Chosen(0));
+    assert!(
+        e.notices()
+            .contains(&"claude: its run changed; not switched".to_string()),
+        "{:?}",
+        e.notices()
+    );
+    e.step(6000);
+    assert_eq!(e.account(a), None);
+    assert_eq!(e.app.ai.sessions[a].tab.pid(), pid, "the new run is kept");
+
+    wait_for(&e.app, a, |s| s.matches("ACCT:default").count() >= 1);
+    let d = ask_busy_switch(&mut e, a, Some("work"), "again");
+    e.app.ai.sessions[a].tab.hang_up();
+    wait_exit(&e.app, a);
+    e.step(0);
+    crate::commands::dialog::answer(&mut e.app, d, crate::ui::dialog::Outcome::Chosen(0));
+    let text = e.switched(a, Some("work"));
+    assert!(text.contains(&format!("--base|--resume|{ID}|")), "{text}");
+}
+
+/// Close answered after the asked-about run changed: a replaced run stays with a notice; a run
+/// that simply ended is closed (an exited tab needs no asking).
+#[test]
+fn menu_close_answered_after_the_run_changed() {
+    let mut e = setup(&["work"]);
+    let a = e.open(None, Some(ID));
+    crate::ai::close_asking(&mut e.app, a);
+    let d = e.app.dialog.take().expect("a running session asks");
+    rerun(&mut e, a);
+    crate::commands::dialog::answer(&mut e.app, d, crate::ui::dialog::Outcome::Chosen(0));
+    assert_eq!(e.app.ai.sessions.len(), 1, "the new run is not closed");
+    assert!(
+        e.notices()
+            .contains(&"claude: its run changed; not closed".to_string()),
+        "{:?}",
+        e.notices()
+    );
+
+    crate::ai::close_asking(&mut e.app, a);
+    let d = e.app.dialog.take().expect("running again: asks");
+    e.app.ai.sessions[a].tab.hang_up();
+    wait_exit(&e.app, a);
+    e.step(0);
+    crate::commands::dialog::answer(&mut e.app, d, crate::ui::dialog::Outcome::Chosen(0));
+    assert!(e.app.ai.sessions.is_empty(), "the ended run is closed");
+}
+
 /// Runs a slash command as the palette's Enter does.
 fn slash(app: &mut App, input: &str) -> Result<(), String> {
     let (c, arg) = crate::commands::slash::parse(input)?;

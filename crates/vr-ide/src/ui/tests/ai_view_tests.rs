@@ -748,3 +748,357 @@ fn ai_panel_follows_the_theme_and_wears_the_accent() {
         assert_eq!(tab.fg, theme.ai_accent(), "{name}: active tab");
     }
 }
+
+// ---- tab menu (AC-12, AC-13) ------------------------------------------------------------------
+
+/// Right-clicks tab `i` of the bar as last drawn.
+fn right_click_tab(app: &mut App, i: usize) {
+    use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+    let bar = crate::ui::ai_view::tab_bar(app, app.layout.ai.width);
+    let t = bar.tabs.iter().find(|t| t.index == i).expect("tab drawn");
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Right),
+        column: app.layout.ai.x + t.x + 1,
+        row: app.layout.ai.y,
+        modifiers: KeyModifiers::NONE,
+    });
+}
+
+/// The rows of the drawn menu box (its inner text, trimmed).
+fn menu_rows(app: &App, t: &Terminal<TestBackend>) -> Vec<String> {
+    let a = app.ai.menu.as_ref().expect("menu open").area;
+    let buf = t.backend().buffer();
+    (a.y + 1..a.y + a.height - 1)
+        .map(|y| {
+            (a.x + 1..a.x + a.width - 1)
+                .map(|x| buf[(x, y)].symbol().to_string())
+                .collect::<String>()
+                .trim()
+                .to_string()
+        })
+        .collect()
+}
+
+/// Rows with their runs of spaces squeezed to one.
+fn squeezed(rows: &[String]) -> Vec<String> {
+    rows.iter()
+        .map(|r| r.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect()
+}
+
+/// `1 claude`, `2 claude@work` (63 % / 41 %), `3 codex`; claude has the accounts `work` and
+/// `personal`, the default account's last report said 20 %, `personal` is limited.
+fn menu_app(state: &Path) -> App {
+    let mut app = panel_app(3);
+    app.ai.sessions[1].attention = None;
+    for (tool, name) in [
+        ("claude", "work"),
+        ("claude", "personal"),
+        ("codex", "team"),
+    ] {
+        if crate::ai::accounts::path_of(state, name)
+            .unwrap()
+            .symlink_metadata()
+            .is_err()
+        {
+            crate::ai::accounts::create(state, tool, name).unwrap();
+        }
+    }
+    app.ai.state_dir = Some(state.to_path_buf());
+    app.ai.sessions[1].usage = usage(63.0, Some(41.0));
+    app.ai
+        .account_usage
+        .insert("claude/default".into(), usage(20.0, Some(5.0)).unwrap());
+    let mut known = std::collections::BTreeMap::new();
+    known.insert(
+        "claude/personal".to_string(),
+        crate::ai::limits::AccountState {
+            works: true,
+            limited_until: Some(crate::ai::usage::now_secs() + 3600),
+            sticky: false,
+            guessed: true,
+        },
+    );
+    crate::ai::limits::save_state(state, &known).unwrap();
+    app
+}
+
+/// AC-12, AC-13: right-click on `2 claude@work` opens the menu under the pointer: the tab's
+/// usage at the top, the claude accounts with the current one marked and each one's last known
+/// usage, then Rename / Close. The tab becomes the active one; no session is touched.
+#[test]
+fn ai_tab_menu_lists_usage_and_accounts() {
+    let state = tempfile::tempdir().unwrap();
+    for (w, h) in [(120, 40), (80, 24), (40, 12)] {
+        let mut app = menu_app(state.path());
+        app.ai.active = 0;
+        draw(&mut app, w, h);
+        right_click_tab(&mut app, 1);
+        assert!(app.ai.menu.is_some(), "{w}x{h}: menu open");
+        assert_eq!(app.ai.active, 1, "the clicked tab is the active one");
+        let t = draw(&mut app, w, h);
+        insta::assert_snapshot!(format!("ai_tab_menu_{w}x{h}"), t.backend());
+        let m = app.ai.menu.as_ref().unwrap().area;
+        assert!(m.x + m.width <= w && m.y + m.height <= h, "{w}x{h}: {m:?}");
+        assert_eq!(m.y, app.layout.ai.y + 1, "{w}x{h}: under the tab bar");
+        if w < 80 {
+            continue;
+        }
+        let rows = squeezed(&menu_rows(&app, &t));
+        for want in [
+            "5-hour 63%",
+            "weekly 41%",
+            "● work 5h 63% · wk 41%",
+            "default 5h 20% · wk 5%",
+            "personal limited",
+            "Rename…",
+            "Close",
+        ] {
+            assert!(rows.iter().any(|r| r == want), "{want}: {rows:?}");
+        }
+        // Accounts in the picker's order: default first, then the named ones.
+        let at = |name: &str| rows.iter().position(|r| r.contains(name)).unwrap();
+        assert!(at("default") < at("personal") && at("personal") < at("work"));
+        assert!(at("weekly") < at("default"), "usage on top");
+        assert_eq!(app.ai.sessions.len(), 3);
+    }
+}
+
+/// AC-13: the reset times are those `/ai usage` shows.
+#[test]
+fn ai_tab_menu_usage_has_reset_times() {
+    let state = tempfile::tempdir().unwrap();
+    let mut app = menu_app(state.path());
+    let now = crate::ai::usage::now_secs();
+    let (five, week) = (now + 2 * 3600, now + 3 * 86_400);
+    let u = app.ai.sessions[1].usage.as_mut().unwrap();
+    u.five_hour.as_mut().unwrap().resets_at = Some(five);
+    u.seven_day.as_mut().unwrap().resets_at = Some(week);
+    draw(&mut app, 120, 40);
+    right_click_tab(&mut app, 1);
+    let t = draw(&mut app, 120, 40);
+    let rows = menu_rows(&app, &t);
+    let zone = crate::ai::limits::Zone::local();
+    let clock = |at| crate::ai::usage::reset_clock(at, now, zone);
+    assert_eq!(rows[0], format!("5-hour 63% (resets {})", clock(five)));
+    assert_eq!(rows[1], format!("weekly 41% (resets {})", clock(week)));
+    let full = crate::ai::usage::usage_text(
+        "claude@work",
+        app.ai.sessions[1].usage.as_ref().unwrap(),
+        now,
+        zone,
+    );
+    assert_eq!(full, format!("claude@work: {} · {}", rows[0], rows[1]));
+}
+
+/// AC-13: codex reports no usage: one row says so, its account rows carry no usage; AC-12: a
+/// tool without accounts (gemini) has no account rows; a claude tab with no report yet says so.
+#[test]
+fn ai_tab_menu_tools_without_usage_or_accounts() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    let state = tempfile::tempdir().unwrap();
+    let mut app = menu_app(state.path());
+    app.ai
+        .sessions
+        .push(session("gemini", None, ROOT, TermStatus::Running));
+    draw(&mut app, 120, 40);
+    right_click_tab(&mut app, 2);
+    let t = draw(&mut app, 120, 40);
+    let rows = squeezed(&menu_rows(&app, &t));
+    assert_eq!(rows[0], "codex does not report usage");
+    assert!(rows.iter().any(|r| r == "● default"), "{rows:?}");
+    assert!(rows.iter().any(|r| r == "team"), "{rows:?}");
+    assert_eq!(rows.iter().filter(|r| r.contains('%')).count(), 0);
+    assert!(
+        rows.iter().all(|r| !r.contains("work")),
+        "only codex accounts"
+    );
+
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(app.ai.menu.is_none(), "esc closes the menu");
+    draw(&mut app, 120, 40);
+    right_click_tab(&mut app, 3);
+    let t = draw(&mut app, 120, 40);
+    let rows = squeezed(&menu_rows(&app, &t));
+    let rows: Vec<&str> = rows
+        .iter()
+        .map(String::as_str)
+        .filter(|r| !r.is_empty() && !r.starts_with('─'))
+        .collect();
+    assert_eq!(rows, ["gemini does not report usage", "Rename…", "Close"]);
+
+    app.ai.menu = None;
+    draw(&mut app, 120, 40);
+    right_click_tab(&mut app, 0);
+    let t = draw(&mut app, 120, 40);
+    let rows = squeezed(&menu_rows(&app, &t));
+    assert_eq!(rows[0], "no usage reported yet");
+    assert!(
+        rows.iter().any(|r| r == "● default 5h 20% · wk 5%"),
+        "{rows:?}"
+    );
+}
+
+/// Keys inside the menu only: arrows skip the usage lines and the current account, Enter on
+/// Close asks as the tab's 'x' does, a key the menu does not use closes it and goes on.
+#[test]
+fn ai_tab_menu_keys_and_mouse() {
+    use crossterm::event::{
+        KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    };
+    let press = |app: &mut App, code: KeyCode| {
+        app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+    };
+    let state = tempfile::tempdir().unwrap();
+    let mut app = menu_app(state.path());
+    draw(&mut app, 120, 40);
+    right_click_tab(&mut app, 1);
+    let selected = |app: &App| {
+        let m = app.ai.menu.as_ref().unwrap();
+        format!("{:?}", m.rows[m.selected])
+    };
+    assert!(
+        selected(&app).contains("None"),
+        "default: {}",
+        selected(&app)
+    );
+    press(&mut app, KeyCode::Down);
+    assert!(selected(&app).contains("personal"), "{}", selected(&app));
+    press(&mut app, KeyCode::Down);
+    assert_eq!(selected(&app), "Rename", "the current account is skipped");
+    press(&mut app, KeyCode::End);
+    assert_eq!(selected(&app), "Close");
+    press(&mut app, KeyCode::Down);
+    assert_eq!(selected(&app), "Close");
+    press(&mut app, KeyCode::Enter);
+    assert!(app.ai.menu.is_none());
+    assert!(
+        app.dialog.is_some(),
+        "a running session asks before closing"
+    );
+    assert_eq!(app.ai.sessions.len(), 3);
+    app.dialog = None;
+
+    // Rename: the palette with `/ai rename ` for the clicked tab.
+    draw(&mut app, 120, 40);
+    right_click_tab(&mut app, 2);
+    let m = app.ai.menu.as_ref().unwrap();
+    let rename = m
+        .rows
+        .iter()
+        .position(|r| format!("{r:?}") == "Rename")
+        .unwrap();
+    let a = m.area;
+    let at = (a.x + 2, a.y + 1 + rename as u16);
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Moved,
+        column: at.0,
+        row: at.1,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(selected(&app), "Rename", "the pointer highlights");
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: at.0,
+        row: at.1,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(app.ai.menu.is_none());
+    assert_eq!(app.ai.active, 2);
+    assert_eq!(app.focus, Focus::Palette);
+
+    // A press outside closes it and does nothing else.
+    app.focus = Focus::Ai;
+    app.palette = None;
+    draw(&mut app, 120, 40);
+    right_click_tab(&mut app, 1);
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: 0,
+        row: 5,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(app.ai.menu.is_none());
+    assert_eq!(app.ai.active, 1);
+    // Another key closes it and reaches the session as usual.
+    draw(&mut app, 120, 40);
+    right_click_tab(&mut app, 1);
+    press(&mut app, KeyCode::Char('x'));
+    assert!(app.ai.menu.is_none());
+}
+
+/// D58: on a short screen the box scrolls so the selected row is always drawn; no row can be
+/// selected while hidden, by keys or by the pointer. 40x12 with five claude accounts.
+#[test]
+fn ai_tab_menu_scrolls_to_the_selected_row_on_a_short_screen() {
+    use crate::ai::tab_menu::Row;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
+    let state = tempfile::tempdir().unwrap();
+    let mut app = menu_app(state.path());
+    for name in ["alpha", "beta"] {
+        crate::ai::accounts::create(state.path(), "claude", name).unwrap();
+    }
+    let (w, h) = (40, 12);
+    draw(&mut app, w, h);
+    right_click_tab(&mut app, 1);
+    let shown = |r: &Row| match r {
+        Row::Account { name, .. } => crate::ai::tab_menu::label(name).to_string(),
+        Row::Rename => crate::ai::tab_menu::RENAME.to_string(),
+        Row::Close => crate::ai::tab_menu::CLOSE.to_string(),
+        other => panic!("not selectable: {other:?}"),
+    };
+    let theme = Theme::from_name(&app.settings.theme);
+    let mut seen: Vec<String> = Vec::new();
+    for step in 0..12 {
+        let t = draw(&mut app, w, h);
+        let m = app.ai.menu.as_ref().unwrap();
+        assert!(
+            m.area.y + m.area.height <= h,
+            "inside the screen: {:?}",
+            m.area
+        );
+        let rows = menu_rows(&app, &t);
+        let want = shown(&m.rows[m.selected]);
+        let at = rows
+            .iter()
+            .position(|r| r.contains(&want))
+            .unwrap_or_else(|| panic!("step {step}: {want} not drawn: {rows:?}"));
+        let y = m.area.y + 1 + at as u16;
+        assert_eq!(
+            t.backend().buffer()[(m.area.x + 2, y)].bg,
+            theme.list_selected.bg.unwrap(),
+            "step {step}: the drawn {want} is the highlighted one"
+        );
+        if !seen.contains(&want) {
+            seen.push(want);
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    }
+    for want in ["default", "alpha", "beta", "personal", "Rename…", "Close"] {
+        assert!(seen.iter().any(|s| s == want), "{want} reached: {seen:?}");
+    }
+
+    // The pointer picks the row drawn under it, never a hidden one.
+    let t = draw(&mut app, w, h);
+    let rows = menu_rows(&app, &t);
+    let area = app.ai.menu.as_ref().unwrap().area;
+    for (k, text) in rows.iter().enumerate() {
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: area.x + 2,
+            row: area.y + 1 + k as u16,
+            modifiers: KeyModifiers::NONE,
+        });
+        // Usage lines, rules and the current account cannot be chosen: the selection stays.
+        let fixed = ["5-hour", "weekly", "─", "● "];
+        if text.is_empty() || fixed.iter().any(|f| text.starts_with(f)) {
+            continue;
+        }
+        let m = app.ai.menu.as_ref().unwrap();
+        let row = &m.rows[m.selected];
+        assert!(
+            text.contains(&shown(row)),
+            "hover on {text:?} chose {row:?}"
+        );
+    }
+}
