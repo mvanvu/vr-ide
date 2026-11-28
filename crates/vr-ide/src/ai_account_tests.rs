@@ -821,3 +821,65 @@ fn removing_an_account_drops_its_unwritten_records() {
         Some(until)
     );
 }
+
+/// The rows of claude in the open picker: its account names, `own` for its own config, `+` for
+/// the add row.
+fn claude_rows(app: &App) -> Vec<String> {
+    app.ai
+        .picker
+        .as_ref()
+        .expect("picker open")
+        .rows
+        .iter()
+        .filter_map(|r| match r {
+            Row::Choice { tool, account, .. } if tool == "claude" => {
+                Some(account.clone().unwrap_or_else(|| "own".into()))
+            }
+            Row::Add { tool } if tool == "claude" => Some("+".into()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A3: accounts are global. A picker left open in this window (the empty state, a picker tab)
+/// follows accounts another window adds or removes through the shared store, within a check of
+/// the loop; what is selected and an open name field stay as they were.
+#[test]
+fn an_open_picker_follows_accounts_of_other_windows() {
+    use crate::event_loop::background_pass;
+    let mut e = setup();
+    let t0 = Instant::now();
+    let later = |s: u64| t0 + Duration::from_secs(s);
+    press(&mut e.app, KeyCode::F(12));
+    background_pass(&mut e.app, t0);
+    assert_eq!(claude_rows(&e.app), ["own", "+"]);
+    // Another window adds `work`: only the shared store changes.
+    accounts::create(&e.state, "claude", "work").unwrap();
+    background_pass(&mut e.app, t0 + Duration::from_millis(500));
+    assert_eq!(claude_rows(&e.app), ["own", "+"], "looked at once a second");
+    background_pass(&mut e.app, later(2));
+    assert_eq!(claude_rows(&e.app), ["work", "+"], "empty state");
+    assert_eq!(
+        e.app.ai.picker.as_ref().unwrap().choice(),
+        Some(("claude", Some("work")))
+    );
+    // A picker tab next to a session, with the add field of codex open.
+    crate::ai::open_tool(&mut e.app, "gemini").unwrap();
+    e.app.run_command("ai.new", CmdArgs::None);
+    select_add(&mut e.app, "codex");
+    press(&mut e.app, KeyCode::Enter);
+    type_text(&mut e.app, "x");
+    background_pass(&mut e.app, later(4));
+    accounts::create(&e.state, "claude", "alt").unwrap();
+    accounts::remove(&e.state, "work").unwrap();
+    background_pass(&mut e.app, later(6));
+    assert_eq!(claude_rows(&e.app), ["alt", "+"], "picker tab");
+    let p = e.app.ai.picker.as_ref().unwrap();
+    assert_eq!(p.add_tool(), Some("codex"), "selection kept");
+    assert_eq!(p.adding.as_ref().map(|a| a.text.as_str()), Some("x"));
+    assert_eq!(p.back, Some(0));
+    // The last account removed elsewhere: claude's own config is offered again (D63).
+    accounts::remove(&e.state, "alt").unwrap();
+    background_pass(&mut e.app, later(8));
+    assert_eq!(claude_rows(&e.app), ["own", "+"]);
+}

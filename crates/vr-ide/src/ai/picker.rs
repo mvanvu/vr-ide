@@ -4,6 +4,7 @@
 //! looks for the programs on `PATH`; it never reads the tools' history.
 
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use super::spawn::{self, StartMode};
 use crate::app::App;
@@ -103,6 +104,10 @@ pub struct Picker {
     pub adding: Option<AddField>,
     /// The tab to go back to on Esc; `None`: the picker is the empty state (Esc hides).
     pub back: Option<usize>,
+    /// The account store as it was when the rows were read ([`sync`]).
+    pub stamp: StoreStamp,
+    /// When [`sync`] last looked at the store; `None`: not yet.
+    pub checked: Option<Instant>,
 }
 
 /// The name field of `+ Add account…`: what is typed and why Enter refused it.
@@ -131,6 +136,8 @@ impl Picker {
         prefer: Option<(&str, Option<&str>)>,
         back: Option<usize>,
     ) -> Picker {
+        // Taken before the rows are read: a change made meanwhile is seen by the next [`sync`].
+        let stamp = store_stamp(app.ai.state_dir.as_deref());
         let path = std::env::var_os("PATH");
         let mut rows = Vec::new();
         let mut missing = Vec::new();
@@ -213,6 +220,8 @@ impl Picker {
             folders: None,
             adding: None,
             back,
+            stamp,
+            checked: None,
         }
     }
 
@@ -267,4 +276,99 @@ impl Picker {
             }
         }
     }
+}
+
+/// How often an open picker looks at the account store again. Accounts are global: another
+/// window can add or remove one at any time, and the store is the only thing they share.
+pub const STORE_CHECK: Duration = Duration::from_secs(1);
+
+/// The file and folder of the account store as they are on disk (inode, size, change times):
+/// any account added, removed or re-recorded changes one of them (the record is replaced by a
+/// rename, a folder made or removed changes `accounts/`). Nothing inside the folders is looked at
+/// (SEC-16).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StoreStamp(Vec<Option<[i64; 7]>>);
+
+/// The [`StoreStamp`] of the store under `state` now; empty without a state folder.
+pub fn store_stamp(state: Option<&Path>) -> StoreStamp {
+    use std::os::unix::fs::MetadataExt;
+    let Some(state) = state else {
+        return StoreStamp::default();
+    };
+    let of = |p: PathBuf| {
+        std::fs::symlink_metadata(p).ok().map(|m| {
+            [
+                m.dev() as i64,
+                m.ino() as i64,
+                m.size() as i64,
+                m.mtime(),
+                m.mtime_nsec(),
+                m.ctime(),
+                m.ctime_nsec(),
+            ]
+        })
+    };
+    StoreStamp(vec![
+        of(state.join(super::accounts::INDEX_FILE)),
+        of(super::accounts::accounts_dir(state)),
+    ])
+}
+
+/// The open picker, at most every [`STORE_CHECK`], takes in accounts other windows added or
+/// removed since its rows were read (run each pass of the loop). The rows are read again; the
+/// selected row, an open name field, folder step or second step and the tab to go back to stay.
+/// True when the rows changed.
+pub fn sync(app: &mut App, now: Instant) -> bool {
+    let Some(p) = app.ai.picker.as_mut() else {
+        return false;
+    };
+    if p.checked
+        .is_some_and(|t| now.saturating_duration_since(t) < STORE_CHECK)
+    {
+        return false;
+    }
+    p.checked = Some(now);
+    if store_stamp(app.ai.state_dir.as_deref()) == p.stamp {
+        return false;
+    }
+    let Some(old) = app.ai.picker.take() else {
+        return false;
+    };
+    let mut new = Picker::build(app, old.folder.clone(), None, old.back);
+    let same = |r: &Row| match (r, old.rows.get(old.selected)) {
+        (
+            Row::Choice { tool, account, .. },
+            Some(Row::Choice {
+                tool: t,
+                account: a,
+                ..
+            }),
+        ) => tool == t && account == a,
+        (Row::Add { tool }, Some(Row::Add { tool: t })) => tool == t,
+        _ => false,
+    };
+    // The selected account may be gone: then the first start of the same tool.
+    let tool = old.rows.get(old.selected).and_then(|r| match r {
+        Row::Choice { tool, .. } | Row::Add { tool } => Some(tool.as_str()),
+        Row::Header { .. } => None,
+    });
+    let same_tool = |r: &Row| match r {
+        Row::Choice { tool: t, .. } => Some(t.as_str()) == tool,
+        _ => false,
+    };
+    if let Some(i) = new
+        .rows
+        .iter()
+        .position(same)
+        .or_else(|| new.rows.iter().position(same_tool))
+    {
+        new.selected = i;
+    }
+    new.second = old.second;
+    new.folders = old.folders;
+    new.adding = old.adding;
+    new.checked = Some(now);
+    let changed = new.rows != old.rows;
+    app.ai.picker = Some(new);
+    changed
 }
