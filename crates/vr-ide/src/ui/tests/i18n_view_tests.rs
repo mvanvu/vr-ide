@@ -146,6 +146,11 @@ fn lang_without_a_writable_settings_file_switches_for_the_session_and_warns() {
         "{}",
         n.text
     );
+    assert!(
+        n.text.contains("có lỗi") && !n.text.contains("fix it first"),
+        "{}",
+        n.text
+    );
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "tab_width = = 2\n");
 
     let (mut bare, _) = test_app(Path::new(ROOT));
@@ -153,7 +158,7 @@ fn lang_without_a_writable_settings_file_switches_for_the_session_and_warns() {
     run(&mut bare, "/lang vi");
     assert_eq!(bare.lang(), UiLanguage::Vi);
     assert!(
-        notices(&bare).contains("no configuration folder is known"),
+        notices(&bare).contains("chưa biết thư mục cấu hình"),
         "{}",
         notices(&bare)
     );

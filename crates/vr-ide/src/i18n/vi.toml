@@ -1,4 +1,4 @@
-# Giao diện vr-ide, tiếng Việt. Same keys as en.toml; a key left out here shows in English.
+# vr-ide interface text, Vietnamese. Same keys as en.toml; a key left out here shows in English.
 # Keep every `{name}` placeholder; write composed (NFC) text with full diacritics.
 
 [welcome]
@@ -36,7 +36,7 @@ mode_read_initial = "Đ"
 position = "Dòng {line}, Cột {col}"
 position_short = "Dòng {line}:{col}"
 read_only = "[chỉ đọc]"
-read_only_short = "[chỉ đọc]"
+read_only_short = "[đọc]"
 changed = "[đã đổi trên đĩa]"
 changed_short = "[đã đổi]"
 deleted = "[đã xóa trên đĩa]"
@@ -55,4 +55,9 @@ no_files = "Không có tệp nào khớp"
 row = "ngôn ngữ giao diện"
 switched = "Ngôn ngữ giao diện: {name} (đã lưu vào settings.toml)"
 session_only = "Ngôn ngữ giao diện: {name} cho phiên này; chưa ghi được settings.toml: {error}"
+err_no_config_dir = "chưa biết thư mục cấu hình"
+err_unknown = "không có cài đặt {key}"
+err_io = "{path}: {error}"
+err_broken = "{path} có lỗi ({detail}); hãy sửa lỗi trước"
+err_place = "{path}: không đặt được {key} vào tệp"
 already = "Ngôn ngữ giao diện đã là {name}"

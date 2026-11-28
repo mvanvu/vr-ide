@@ -7,40 +7,107 @@ use std::path::{Path, PathBuf};
 
 use crate::i18n::{self, Lang};
 
-/// The catalog keys named in Rust source `src`: the first argument of `.t(` / `.tf(` (an
-/// `App` method) and the second of `i18n::t(` / `i18n::tf(`. A key that is not a string literal
-/// is an error: the test could not see it.
-fn call_site_keys(src: &str) -> Result<Vec<String>, String> {
-    let mut keys = Vec::new();
-    for (n, line) in src.lines().enumerate() {
-        // A forwarding helper (`App::t`) marks its line; its key comes from its caller.
-        if line.trim_start().starts_with("//") || line.contains("// i18n-scan: forwards") {
+/// `src` with every `//` comment removed (not one inside a string literal); a line carrying the
+/// `i18n-scan: forwards` marker is blanked whole: a forwarding helper's key comes from its
+/// caller.
+fn strip_comments(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    for line in src.split_inclusive('\n') {
+        let (body, eol) = match line.strip_suffix('\n') {
+            Some(b) => (b, "\n"),
+            None => (line, ""),
+        };
+        if body.contains("// i18n-scan: forwards") {
+            out.push_str(eol);
             continue;
         }
-        for (pattern, skip_args) in [(".t(", 0), (".tf(", 0), ("i18n::t(", 1), ("i18n::tf(", 1)] {
-            let mut rest = line;
-            while let Some(at) = rest.find(pattern) {
-                let mut args = &rest[at + pattern.len()..];
-                rest = args;
-                for _ in 0..skip_args {
-                    match args.find(',') {
-                        Some(c) => args = &args[c + 1..],
-                        None => return Err(format!("line {}: {}", n + 1, line.trim())),
-                    }
+        let bytes = body.as_bytes();
+        let (mut i, mut in_str) = (0, false);
+        let mut end = body.len();
+        while i < bytes.len() {
+            match bytes[i] {
+                b'\\' if in_str => i += 1,
+                b'"' => in_str = !in_str,
+                b'/' if !in_str && bytes.get(i + 1) == Some(&b'/') => {
+                    end = i;
+                    break;
                 }
-                let args = args.trim_start();
-                let Some(body) = args.strip_prefix('"') else {
-                    return Err(format!(
-                        "line {}: the key is not a string literal: {}",
-                        n + 1,
-                        line.trim()
-                    ));
-                };
-                let Some(end) = body.find('"') else {
-                    return Err(format!("line {}: {}", n + 1, line.trim()));
-                };
-                keys.push(body[..end].to_string());
+                _ => {}
             }
+            i += 1;
+        }
+        out.push_str(&body[..end]);
+        out.push_str(eol);
+    }
+    out
+}
+
+/// Whether a `use` statement of `text` brings `t` or `tf` out of the `i18n` module, so a bare
+/// `t(lang, "key")` is a catalog call.
+fn imports_bare_t(text: &str) -> bool {
+    text.split(';').any(|stmt| {
+        let stmt = stmt.trim_start();
+        stmt.contains("i18n::")
+            && (stmt.starts_with("use ") || stmt.starts_with("pub use "))
+            && stmt
+                .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                .any(|w| w == "t" || w == "tf")
+    })
+}
+
+/// The catalog keys named in Rust source `src`: the first argument of `.t(` / `.tf(` (an
+/// `App` method) and the second of `i18n::t(` / `i18n::tf(` or of a bare `t(` / `tf(` (after a
+/// `use` of the function). Calls may be wrapped over lines. A key that is not a string literal
+/// is an error: the test could not see it.
+fn call_site_keys(src: &str) -> Result<Vec<String>, String> {
+    let text = strip_comments(src);
+    let line_of = |at: usize| text[..at].matches('\n').count() + 1;
+    let is_ident = |c: char| c.is_alphanumeric() || c == '_';
+    let bare_imported = imports_bare_t(&text);
+    let mut keys = Vec::new();
+    for (pattern, skip_args, bare) in [
+        (".t(", 0, false),
+        (".tf(", 0, false),
+        ("i18n::t(", 1, false),
+        ("i18n::tf(", 1, false),
+        ("t(", 1, true),
+        ("tf(", 1, true),
+    ] {
+        let mut from = 0;
+        while let Some(rel) = text[from..].find(pattern) {
+            let at = from + rel;
+            from = at + pattern.len();
+            if bare {
+                if !bare_imported {
+                    continue;
+                }
+                let before = &text[..at];
+                let prev = before.chars().next_back();
+                // Only a free call: not `x.t(`, `a::t(`, `format(` or the `fn t(` definition.
+                if prev.is_some_and(|c| is_ident(c) || c == '.' || c == ':')
+                    || before.trim_end().ends_with("fn") && before.trim_end().len() < before.len()
+                {
+                    continue;
+                }
+            }
+            let mut args = &text[from..];
+            for _ in 0..skip_args {
+                match args.find(',') {
+                    Some(c) => args = &args[c + 1..],
+                    None => return Err(format!("line {}: no key argument", line_of(at))),
+                }
+            }
+            let args = args.trim_start();
+            let Some(body) = args.strip_prefix('"') else {
+                return Err(format!(
+                    "line {}: the key is not a string literal",
+                    line_of(at)
+                ));
+            };
+            let Some(end) = body.find('"') else {
+                return Err(format!("line {}: unterminated key", line_of(at)));
+            };
+            keys.push(body[..end].to_string());
         }
     }
     Ok(keys)
@@ -97,6 +164,23 @@ fn the_scanner_finds_literal_keys_and_refuses_others() {
     );
     assert!(call_site_keys("app.t(key)").is_err());
     assert!(call_site_keys("i18n::t(lang, format!(\"a.{b}\"))").is_err());
+}
+
+#[test]
+fn the_scanner_reads_wrapped_calls_comments_and_bare_calls() {
+    let src = "let a = app.tf(\n    \"status.x\",\n    &[(\"n\", &1)],\n);\nlet b = i18n::tf(\n    lang,\n    \"x.y\",\n    &[],\n);\nuse crate::i18n::t;\nlet c = t(lang, \"bare.key\");\nlet d = 1; // app.t(\"trailing.comment\")\nlet e = \"a // b\"; let f = app.t(\"after.slashes\");\n";
+    assert_eq!(
+        call_site_keys(src).unwrap(),
+        ["after.slashes", "status.x", "x.y", "bare.key"]
+    );
+    assert!(
+        call_site_keys("fn t(&self, key: &str) {}\nlet a = format(1);")
+            .unwrap()
+            .is_empty()
+    );
+    // No import of `t`: a local function of that name is not a catalog call.
+    assert!(call_site_keys("let a = t(lang, key);").unwrap().is_empty());
+    assert!(call_site_keys("use crate::i18n::{self, t};\nlet a = t(lang, key);").is_err());
 }
 
 /// The missing-string test: a migrated call site whose key has no English entry fails here.

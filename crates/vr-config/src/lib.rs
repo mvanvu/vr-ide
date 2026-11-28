@@ -23,7 +23,7 @@ pub use recent::{
 };
 pub use recent_files::{RECENT_FILES_FILE, RECENT_FILES_MAX, RecentFiles};
 pub use settings::{
-    AiTool, DEFAULT_SETTINGS, Settings, TerminalPosition, UiLanguage, valid_tool_name,
+    AiTool, DEFAULT_SETTINGS, SaveError, Settings, TerminalPosition, UiLanguage, valid_tool_name,
 };
 pub use workspace_file::{
     MAX_WORKSPACE_FILE, WORKSPACE_EXT, format_workspace, is_workspace_file, parse_workspace,

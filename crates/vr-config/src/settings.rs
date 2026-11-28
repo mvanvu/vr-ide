@@ -28,7 +28,6 @@ pub struct AiTool {
     pub resume_args: Vec<String>,
 }
 
-/// Where the terminal panel sits (D227).
 /// The language of the interface text (AC-19, D55). Key names, file paths and program output
 /// are never translated.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Deserialize, Serialize)]
@@ -67,6 +66,7 @@ impl UiLanguage {
     }
 }
 
+/// Where the terminal panel sits (D227).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TerminalPosition {
@@ -237,50 +237,63 @@ impl Settings {
     /// first `[table]`. Every other line, comments included, stays as it was; a symlink is
     /// written through. A file that does not parse, or an edit that would not read back as
     /// this value, leaves the file untouched and is an error.
-    pub fn save_value(&self, path: &Path, key: &str) -> Result<(), String> {
+    pub fn save_value(&self, path: &Path, key: &str) -> Result<(), SaveError> {
         let value = self
             .value_text(key)
-            .ok_or_else(|| format!("unknown setting {key}"))?;
-        let shown = path.display();
+            .ok_or_else(|| SaveError::UnknownSetting(key.to_string()))?;
+        let shown = path.display().to_string();
         // Write to the file a symlink names, so a link into a dotfiles folder stays a link.
-        let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+        let target = link_target(path);
         let text = match std::fs::read_to_string(&target) {
             Ok(t) => t,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-            Err(e) => return Err(format!("{shown}: {e}")),
+            Err(e) => {
+                return Err(SaveError::Io {
+                    path: shown,
+                    error: e.to_string(),
+                });
+            }
         };
         if let Err(e) = toml::from_str::<toml::Table>(&text) {
-            return Err(format!(
-                "{shown} has an error ({}); fix it first",
-                toml_error_message(&text, &e)
-            ));
+            return Err(SaveError::Broken {
+                path: shown,
+                detail: toml_error_message(&text, &e),
+            });
         }
-        let line = format!("{key} = {value}");
+        let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
         let is_key_line = |l: &str| {
             l.trim_start()
                 .strip_prefix(key)
                 .is_some_and(|rest| rest.trim_start().starts_with('='))
         };
-        let mut lines: Vec<&str> = text.lines().collect();
+        let lines: Vec<&str> = text.lines().collect();
         let first_table = lines
             .iter()
             .position(|l| l.trim_start().starts_with('['))
             .unwrap_or(lines.len());
+        let mut lines: Vec<String> = lines.into_iter().map(str::to_string).collect();
         match lines[..first_table].iter().position(|l| is_key_line(l)) {
-            Some(i) => lines[i] = &line,
-            None => lines.insert(first_table, &line),
+            // The comment after the old value stays.
+            Some(i) => lines[i] = format!("{key} = {value}{}", trailing_comment(&lines[i])),
+            None => lines.insert(first_table, format!("{key} = {value}")),
         }
-        let mut out = lines.join("\n");
-        out.push('\n');
+        let mut out = lines.join(eol);
+        out.push_str(eol);
         let reads_back = toml::from_str::<toml::Table>(&out)
             .ok()
             .and_then(|t| t.get(key).map(toml::Value::to_string))
             .is_some_and(|v| v == value);
         if !reads_back {
-            return Err(format!("{shown}: could not place {key} in the file"));
+            return Err(SaveError::CouldNotPlace {
+                path: shown,
+                key: key.to_string(),
+            });
         }
         let mode = std::fs::metadata(&target).map(|m| m.permissions()).ok();
-        crate::write_atomic(&target, out.as_bytes()).map_err(|e| format!("{shown}: {e}"))?;
+        crate::write_atomic(&target, out.as_bytes()).map_err(|e| SaveError::Io {
+            path: shown,
+            error: e.to_string(),
+        })?;
         if let Some(mode) = mode {
             let _ = std::fs::set_permissions(&target, mode);
         }
@@ -292,6 +305,92 @@ impl Settings {
             Ok(toml::Value::Table(t)) => t,
             _ => toml::Table::new(),
         }
+    }
+}
+
+/// Why `Settings::save_value` did not write. The program shows the reason in the interface
+/// language, so the parts are kept apart; `Display` is the English text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SaveError {
+    UnknownSetting(String),
+    Io {
+        path: String,
+        error: String,
+    },
+    /// The user file does not parse; `detail` says where.
+    Broken {
+        path: String,
+        detail: String,
+    },
+    /// The edit would not read back as the value.
+    CouldNotPlace {
+        path: String,
+        key: String,
+    },
+}
+
+impl std::fmt::Display for SaveError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnknownSetting(key) => write!(f, "unknown setting {key}"),
+            Self::Io { path, error } => write!(f, "{path}: {error}"),
+            Self::Broken { path, detail } => {
+                write!(f, "{path} has an error ({detail}); fix it first")
+            }
+            Self::CouldNotPlace { path, key } => {
+                write!(f, "{path}: could not place {key} in the file")
+            }
+        }
+    }
+}
+
+impl std::error::Error for SaveError {}
+
+/// The file a write to `path` must reach: what a symlink names (also one whose target does not
+/// exist yet), so a link into a dotfiles folder stays a link.
+fn link_target(path: &Path) -> std::path::PathBuf {
+    if let Ok(real) = std::fs::canonicalize(path) {
+        return real;
+    }
+    match std::fs::read_link(path) {
+        Ok(to) if to.is_relative() => path.parent().map_or(to.clone(), |dir| dir.join(&to)),
+        Ok(to) => to,
+        Err(_) => path.to_owned(),
+    }
+}
+
+/// The text of `line` after its value when that is a `# comment` (with the blanks before it).
+fn trailing_comment(line: &str) -> &str {
+    let Some(eq) = line.find('=') else { return "" };
+    let value = line[eq + 1..].trim_start();
+    let offset = line.len() - value.len();
+    let end = match value.chars().next() {
+        Some(q @ ('"' | '\'')) => {
+            let mut escaped = false;
+            let mut end = value.len();
+            for (i, c) in value.char_indices().skip(1) {
+                if q == '"' && c == '\\' && !escaped {
+                    escaped = true;
+                    continue;
+                }
+                if c == q && !escaped {
+                    end = i + 1;
+                    break;
+                }
+                escaped = false;
+            }
+            end
+        }
+        _ => value.find('#').unwrap_or(value.len()),
+    };
+    let rest = &line[offset + end..];
+    let comment_at = rest.find('#');
+    match comment_at {
+        Some(at) if rest[..at].trim().is_empty() => {
+            let blanks = rest[..at].len();
+            &rest[..blanks + rest[at..].len()]
+        }
+        _ => "",
     }
 }
 
@@ -455,7 +554,7 @@ mod language_tests {
         let text = std::fs::read_to_string(&p).unwrap();
         assert_eq!(
             text,
-            "# my settings\ntab_width = 2\nlanguage = \"vi\"\n\n[[ai_tools]]\nname = \"x\"\ncommand = \"x\"\n"
+            "# my settings\ntab_width = 2\nlanguage = \"vi\" # was en\n\n[[ai_tools]]\nname = \"x\"\ncommand = \"x\"\n"
         );
         assert_eq!(Settings::load(Some(&p)).0.language, UiLanguage::Vi);
     }
@@ -492,9 +591,59 @@ mod language_tests {
         let (_d, p) = user("tab_width = = 2\n");
         let s = Settings::default().with_value("language", "vi").unwrap();
         let e = s.save_value(&p, "language").unwrap_err();
-        assert!(e.contains("settings.toml"), "{e}");
+        assert!(e.to_string().contains("settings.toml"), "{e}");
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "tab_width = = 2\n");
         assert!(s.save_value(&p, "nope").is_err());
+    }
+
+    #[test]
+    fn save_value_keeps_crlf_line_breaks() {
+        let (_d, p) = user("tab_width = 2\r\nlanguage = \"en\"\r\n");
+        let s = Settings::default().with_value("language", "vi").unwrap();
+        s.save_value(&p, "language").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&p).unwrap(),
+            "tab_width = 2\r\nlanguage = \"vi\"\r\n"
+        );
+        let (_d, p) = user("tab_width = 2\r\n[x]\r\n");
+        s.save_value(&p, "language").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&p).unwrap(),
+            "tab_width = 2\r\nlanguage = \"vi\"\r\n[x]\r\n"
+        );
+    }
+
+    #[test]
+    fn save_value_keeps_a_comment_after_a_value_with_a_hash() {
+        let (_d, p) = user("language = \"en\"#tight\n");
+        let s = Settings::default().with_value("language", "vi").unwrap();
+        s.save_value(&p, "language").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&p).unwrap(),
+            "language = \"vi\"#tight\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_value_writes_through_a_dangling_symlink() {
+        let d = tempfile::tempdir().unwrap();
+        let real = d.path().join("dotfiles").join("settings.toml");
+        std::fs::create_dir(d.path().join("dotfiles")).unwrap();
+        let link = d.path().join("settings.toml");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let s = Settings::default().with_value("language", "vi").unwrap();
+        s.save_value(&link, "language").unwrap();
+        assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
+        assert_eq!(
+            std::fs::read_to_string(&real).unwrap(),
+            "language = \"vi\"\n"
+        );
+        // A relative link resolves against the link's own folder.
+        let rel = d.path().join("rel.toml");
+        std::os::unix::fs::symlink("dotfiles/rel-target.toml", &rel).unwrap();
+        s.save_value(&rel, "language").unwrap();
+        assert!(d.path().join("dotfiles/rel-target.toml").is_file());
     }
 
     #[cfg(unix)]

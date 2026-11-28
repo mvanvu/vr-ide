@@ -118,7 +118,7 @@ pub fn fill(text: &str, args: &[(&str, &dyn Display)]) -> String {
 
 /// The text of `key` in `lang` with its `{name}` placeholders filled from `args`.
 pub fn tf(lang: Lang, key: &'static str, args: &[(&str, &dyn Display)]) -> String {
-    fill(t(lang, key), args)
+    fill(t(lang, key), args) // i18n-scan: forwards
 }
 
 /// The `{name}` placeholders of `text`.

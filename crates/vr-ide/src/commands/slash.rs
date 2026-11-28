@@ -1444,8 +1444,9 @@ fn interface_language(app: &mut App, to: vr_config::UiLanguage) {
     let saved = match &app.config_dir {
         Some(dir) => app
             .settings
-            .save_value(&dir.join(crate::config_reload::SETTINGS_FILE), "language"),
-        None => Err("no configuration folder is known".to_string()),
+            .save_value(&dir.join(crate::config_reload::SETTINGS_FILE), "language")
+            .map_err(|e| save_error_text(app, &e)),
+        None => Err(app.t("lang.err_no_config_dir").to_string()),
     };
     match saved {
         Ok(()) => {
@@ -1454,6 +1455,21 @@ fn interface_language(app: &mut App, to: vr_config::UiLanguage) {
             app.info(app.tf("lang.switched", &[("name", &name)]));
         }
         Err(e) => app.warn(app.tf("lang.session_only", &[("name", &name), ("error", &e)])),
+    }
+}
+
+/// The reason a settings write failed, in the interface language.
+fn save_error_text(app: &App, e: &vr_config::SaveError) -> String {
+    use vr_config::SaveError;
+    match e {
+        SaveError::UnknownSetting(key) => app.tf("lang.err_unknown", &[("key", key)]),
+        SaveError::Io { path, error } => app.tf("lang.err_io", &[("path", path), ("error", error)]),
+        SaveError::Broken { path, detail } => {
+            app.tf("lang.err_broken", &[("path", path), ("detail", detail)])
+        }
+        SaveError::CouldNotPlace { path, key } => {
+            app.tf("lang.err_place", &[("path", path), ("key", key)])
+        }
     }
 }
 
