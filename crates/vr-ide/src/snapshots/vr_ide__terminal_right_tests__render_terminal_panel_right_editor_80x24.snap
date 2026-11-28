@@ -7,7 +7,7 @@ expression: t.backend()
 "                                               │$ ls --color                    "
 " CPU                                         — │docs  src  README.md  run.sh    "
 " RAM ░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░ —    — │$ echo 'xin chào 世界'          " Hidden by multi-width symbols: [(66, " "), (68, " ")]
-"                                               │xin chào 世界                   " Hidden by multi-width symbols: [(58, " "), (60, " ")]
+" DSK ░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░ —    — │xin chào 世界                   " Hidden by multi-width symbols: [(58, " "), (60, " ")]
 " ctrl+p  Go to file                            │$                               "
 " f1      Command palette                       │                                "
 " ctrl+e  Explorer                              │                                "

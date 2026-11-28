@@ -1990,6 +1990,6 @@ fn copy_selection(app: &mut App) {
 pub fn exit_code(s: &AiSession) -> Option<i32> {
     match s.tab.status() {
         TermStatus::Exited(c) => Some(c),
-        TermStatus::Running => None,
+        TermStatus::Running | TermStatus::ConnectionLost => None,
     }
 }

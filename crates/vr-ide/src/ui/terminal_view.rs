@@ -160,6 +160,7 @@ pub fn tab_bar(app: &App, width: u16) -> TabBar {
         .map(|t| {
             let exit = match t.status() {
                 TermStatus::Exited(code) => format!(" [{code}]"),
+                TermStatus::ConnectionLost => " [connection lost]".to_string(),
                 TermStatus::Running => String::new(),
             };
             (t.title(), exit)
@@ -395,6 +396,7 @@ pub fn render_status(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) {
     let state = match tab.status() {
         TermStatus::Running => String::new(),
         TermStatus::Exited(code) => format!(" [exited {code}]"),
+        TermStatus::ConnectionLost => " [ended: connection lost]".to_string(),
     };
     let (i, n) = (p.active + 1, p.tabs.len());
     // The way out of a focused terminal outranks its size: the size gives way first.
