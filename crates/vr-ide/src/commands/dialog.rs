@@ -93,8 +93,16 @@ pub enum DialogAction {
     QuitTerminalsDiscard,
     /// A terminal tab's 'x' while a program holds it (D296): Close / Cancel; the tab's pid.
     CloseTerminal(Option<u32>),
-    /// An AI session's close while its program runs (D7): Close / Cancel; the session's pid.
-    CloseAiSession(Option<u32>),
+    /// An AI session's close while its program runs (D7): Close / Cancel; the session (serial)
+    /// and its run (pid) asked about.
+    CloseAiSession { serial: u64, pid: Option<u32> },
+    /// The AI tab menu's account while its agent is busy (D14): Switch / Cancel, Cancel first.
+    /// The session (serial) and its run (pid) asked about, and the account chosen.
+    SwitchAiAccount {
+        serial: u64,
+        pid: Option<u32>,
+        account: Option<String>,
+    },
     /// AI changes: Revert / Cancel, Cancel first. `seen` is the version of the file the user
     /// was shown; Revert replaces only that one (SEC-12).
     AiRevert {
@@ -171,9 +179,17 @@ pub fn answer(app: &mut App, dialog: Dialog, outcome: Outcome) {
         (DialogAction::CloseTerminal(pid), Outcome::Chosen(0)) => {
             super::terminal::answer_close(app, pid);
         }
-        (DialogAction::CloseAiSession(pid), Outcome::Chosen(0)) => {
-            crate::ai::answer_close(app, pid)
+        (DialogAction::CloseAiSession { serial, pid }, Outcome::Chosen(0)) => {
+            crate::ai::answer_close(app, serial, pid)
         }
+        (
+            DialogAction::SwitchAiAccount {
+                serial,
+                pid,
+                account,
+            },
+            Outcome::Chosen(0),
+        ) => crate::ai::tab_menu::answer_switch(app, serial, pid, account),
         (DialogAction::AiRevert { session, rel, seen }, Outcome::Chosen(0)) => {
             crate::ai::review::answer_revert(app, session, &rel, &seen);
         }
