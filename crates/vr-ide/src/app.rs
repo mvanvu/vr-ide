@@ -1164,6 +1164,10 @@ impl App {
         // Before the first frame nothing is known: sample as usual.
         let covered = self.layout.status.height > 0 && self.layout.editor.height == 0;
         let welcome_drawn = self.docs.is_empty() && !covered;
+        if self.monitor.disk_path() != self.active_root().path {
+            let root = self.active_root().path.clone();
+            self.monitor.set_disk_path(&root);
+        }
         if self.monitor.tick(now, welcome_drawn) {
             self.monitor.branch = self.git.branch_of_root(&self.active_root().path);
             if self.workspace.is_multi() {

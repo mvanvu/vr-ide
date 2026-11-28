@@ -3,11 +3,12 @@
 //!
 //! There is no thread and no timer: [`Monitor::tick`] runs from the event loop and reads the
 //! (tiny) `/proc` files at most once a second, and only while the welcome screen is visible.
+//! The same sample reads the disk size of the active workspace folder with `statvfs`.
 //! Every field is optional; a file or line that is missing or unreadable leaves it `None`
 //! (drawn as "—") and never panics.
 
 use std::collections::VecDeque;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// Samples kept for the CPU history graphs (about a minute).
@@ -165,6 +166,63 @@ impl ProcSource for ProcFs {
     }
 }
 
+/// Free-space share below which the disk row warns, and the share below which it errors.
+pub const DISK_WARN_FREE_PCT: f32 = 15.0;
+pub const DISK_ERROR_FREE_PCT: f32 = 5.0;
+
+/// Size of one filesystem in bytes. `free` is what an unprivileged user can still write
+/// (`df`'s "Avail"), so `used + free` can be below `total` on filesystems with a reserve.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DiskUsage {
+    pub total: u64,
+    pub used: u64,
+    pub free: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiskLevel {
+    Ok,
+    Warning,
+    Error,
+}
+
+impl DiskUsage {
+    /// Used share as `df` shows it (`used / (used + free)`), 0..=100.
+    pub fn used_pct(&self) -> Option<f32> {
+        let denom = self.used.checked_add(self.free).filter(|&d| d > 0)?;
+        Some(self.used as f32 * 100.0 / denom as f32)
+    }
+
+    pub fn free_pct(&self) -> Option<f32> {
+        Some(100.0 - self.used_pct()?)
+    }
+
+    pub fn level(&self) -> DiskLevel {
+        match self.free_pct() {
+            Some(f) if f < DISK_ERROR_FREE_PCT => DiskLevel::Error,
+            Some(f) if f < DISK_WARN_FREE_PCT => DiskLevel::Warning,
+            _ => DiskLevel::Ok,
+        }
+    }
+}
+
+/// The filesystem holding `path`; `None` when it cannot be read and off Linux.
+#[cfg(target_os = "linux")]
+pub fn disk_usage(path: &Path) -> Option<DiskUsage> {
+    let s = rustix::fs::statvfs(path).ok()?;
+    let unit = s.f_frsize;
+    Some(DiskUsage {
+        total: s.f_blocks.saturating_mul(unit),
+        used: s.f_blocks.saturating_sub(s.f_bfree).saturating_mul(unit),
+        free: s.f_bavail.saturating_mul(unit),
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn disk_usage(_path: &Path) -> Option<DiskUsage> {
+    None
+}
+
 /// A bounded history, oldest first.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Ring {
@@ -202,10 +260,14 @@ pub struct Reading {
     pub uptime: Option<u64>,
     pub own_cpu: Option<f32>,
     pub own_rss: Option<u64>,
+    /// The filesystem of the active workspace folder.
+    pub disk: Option<DiskUsage>,
 }
 
 pub struct Monitor {
     source: Box<dyn ProcSource>,
+    disk_probe: fn(&Path) -> Option<DiskUsage>,
+    disk_path: PathBuf,
     supported: bool,
     /// A baseline exists, i.e. sampling is on (welcome visible).
     running: bool,
@@ -231,6 +293,8 @@ impl Monitor {
     pub fn new(source: Box<dyn ProcSource>, supported: bool) -> Monitor {
         Monitor {
             source,
+            disk_probe: disk_usage,
+            disk_path: PathBuf::from("/"),
             supported,
             running: false,
             last: None,
@@ -255,6 +319,20 @@ impl Monitor {
             m.own_history.push(v);
         }
         m
+    }
+
+    /// The folder whose filesystem the disk row shows (the active workspace folder).
+    pub fn set_disk_path(&mut self, path: &Path) {
+        self.disk_path = path.to_path_buf();
+    }
+
+    pub fn disk_path(&self) -> &Path {
+        &self.disk_path
+    }
+
+    /// Replaces the disk reader (tests).
+    pub fn set_disk_probe(&mut self, probe: fn(&Path) -> Option<DiskUsage>) {
+        self.disk_probe = probe;
     }
 
     /// False off Linux: the welcome screen shows "monitor: Linux only".
@@ -341,6 +419,7 @@ impl Monitor {
             .source
             .read("self/status")
             .and_then(|t| parse_self_rss(&t));
+        r.disk = (self.disk_probe)(&self.disk_path);
     }
 }
 
@@ -527,6 +606,7 @@ cpu1 100 0 50 400 50 0 0 0 0 0\n";
     #[test]
     fn missing_files_degrade_to_none() {
         let mut m = Monitor::new(Box::new(Fake::default()), true);
+        m.set_disk_probe(|_| None);
         assert!(m.tick(Instant::now(), true));
         assert_eq!(m.reading, Reading::default());
         let f = Fake::default();
@@ -535,6 +615,7 @@ cpu1 100 0 50 400 50 0 0 0 0 0\n";
         f.set("uptime", "");
         f.set("self/status", "VmRSS: x kB");
         let mut m = Monitor::new(Box::new(f), true);
+        m.set_disk_probe(|_| None);
         assert!(m.tick(Instant::now(), true));
         assert_eq!(m.reading, Reading::default());
     }
@@ -565,6 +646,62 @@ cpu1 100 0 50 400 50 0 0 0 0 0\n";
         }
         assert_eq!(m.cpu_history.len(), HISTORY);
         assert_eq!(m.own_history.len(), HISTORY);
+    }
+
+    const GIB: u64 = 1 << 30;
+
+    fn usage(total_gib: u64, free_gib: u64) -> DiskUsage {
+        DiskUsage {
+            total: total_gib * GIB,
+            used: (total_gib - free_gib) * GIB,
+            free: free_gib * GIB,
+        }
+    }
+
+    #[test]
+    fn disk_free_share_and_levels_use_the_documented_thresholds() {
+        assert_eq!(usage(100, 50).free_pct(), Some(50.0));
+        assert_eq!(usage(100, 50).level(), DiskLevel::Ok);
+        // Warning below 15 % free, error below 5 % free; the limits themselves are fine.
+        assert_eq!(usage(100, 15).level(), DiskLevel::Ok);
+        assert_eq!(usage(100, 14).level(), DiskLevel::Warning);
+        assert_eq!(usage(100, 5).level(), DiskLevel::Warning);
+        assert_eq!(usage(1000, 49).level(), DiskLevel::Error);
+        assert_eq!(DiskUsage::default().free_pct(), None);
+    }
+
+    #[test]
+    fn disk_of_a_real_path_is_consistent_on_linux() {
+        if !cfg!(target_os = "linux") {
+            assert_eq!(disk_usage(Path::new("/")), None);
+            return;
+        }
+        let d = disk_usage(Path::new("/")).expect("statvfs of /");
+        assert!(d.total > 0 && d.used <= d.total && d.free <= d.total);
+        assert_eq!(disk_usage(Path::new("/definitely/not/here")), None);
+    }
+
+    #[test]
+    fn disk_is_sampled_with_the_monitor_only_while_visible_and_follows_the_path() {
+        struct NoProc;
+        impl ProcSource for NoProc {
+            fn read(&self, _: &str) -> Option<String> {
+                None
+            }
+        }
+        let mut m = Monitor::new(Box::new(NoProc), true);
+        m.set_disk_probe(|_| Some(usage(200, 20)));
+        m.set_disk_path(Path::new("/work/a"));
+        let t0 = Instant::now();
+        assert!(!m.tick(t0, false));
+        assert_eq!(m.reading.disk, None, "nothing is read while hidden");
+        assert!(m.tick(t0, true));
+        assert_eq!(m.reading.disk, Some(usage(200, 20)));
+        assert_eq!(m.disk_path(), Path::new("/work/a"));
+        // A failing probe shows "—" again instead of keeping a stale figure.
+        m.set_disk_probe(|_| None);
+        assert!(m.tick(t0 + Duration::from_secs(1), true));
+        assert_eq!(m.reading.disk, None);
     }
 
     #[test]
