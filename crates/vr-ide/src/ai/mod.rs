@@ -569,7 +569,7 @@ pub fn hide(app: &mut App) {
 }
 
 /// The folder a new session starts in: the active file's workspace folder (D7), canonical.
-fn start_folder(app: &App) -> PathBuf {
+pub(crate) fn start_folder(app: &App) -> PathBuf {
     let dir = term::new_tab_dir(app);
     dir.canonicalize().unwrap_or(dir)
 }

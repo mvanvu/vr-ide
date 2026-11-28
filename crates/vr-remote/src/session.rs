@@ -1082,6 +1082,9 @@ fn reader_main(
             Ok(Scan::Found(rest)) => {
                 tracing::debug!(dropped = scanner.dropped(), "start marker seen");
                 let rest = rest.to_vec();
+                // The tail was filled from the whole chunk: cut the marker and what followed it.
+                let cut = (rest.len() + marker::start_marker(nonce).len()).min(tail.len());
+                tail.truncate(tail.len() - cut);
                 let _ = started.send(Ok(tail.iter().copied().collect()));
                 if !demux(sh, &mut dec, &rest) {
                     return;
