@@ -7,6 +7,7 @@ pub mod editor_view;
 pub mod explorer;
 pub mod explorer_menu;
 pub mod find_bar;
+pub mod folder_picker;
 pub mod layout;
 pub mod palette;
 pub mod safe_text;
@@ -41,6 +42,9 @@ pub fn render_with(frame: &mut Frame, app: &mut App, theme: &Theme) {
         ssh_view::render(frame, area, app, theme);
         if app.palette.is_some() {
             palette::render(frame, area, app, theme);
+        }
+        if let Some((p, _)) = &mut app.folder_picker {
+            folder_picker::render(frame, area, p, theme);
         }
         app.syntax.frame_drawn();
         return;
@@ -100,6 +104,9 @@ pub fn render_with(frame: &mut Frame, app: &mut App, theme: &Theme) {
     ai_view::render_menu(frame.buffer_mut(), app, theme);
     if app.palette.is_some() {
         palette::render(frame, area, app, theme);
+    }
+    if let Some((p, _)) = &mut app.folder_picker {
+        folder_picker::render(frame, area, p, theme);
     }
     if let Some(d) = &mut app.dialog {
         d.widget.render(frame, area, theme);

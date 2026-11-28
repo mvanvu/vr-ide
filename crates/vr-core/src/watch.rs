@@ -25,6 +25,7 @@ use notify_debouncer_full::{
 };
 
 use crate::document::{OwnWrites, is_save_temp};
+use crate::fence;
 
 /// Quiet time before a burst of changes to one path is reported.
 pub const DEBOUNCE: Duration = Duration::from_millis(200);
@@ -157,6 +158,7 @@ impl Watcher {
     /// (existing or not yet created) is reported only for itself. Symlinks are followed and
     /// events use the path given here.
     pub fn watch(&mut self, p: &Path) -> Result<(), WatchError> {
+        fence::check_resolved(p).map_err(|e| WatchError::Path(p.to_path_buf(), e))?;
         let is_dir = fs::metadata(p).is_ok_and(|m| m.is_dir());
         let resolved = resolve(p).map_err(|e| WatchError::Path(p.to_path_buf(), e))?;
         {
@@ -202,6 +204,7 @@ impl Watcher {
     /// thread (about 1 ms, debug build, for a directory of 10,000 subdirectories). Symlinked
     /// entries are not followed; a symlink passed as `dir` itself is resolved once.
     pub fn watch_dir(&mut self, dir: &Path) -> Result<(), WatchError> {
+        fence::check_resolved(dir).map_err(|e| WatchError::Path(dir.to_path_buf(), e))?;
         let resolved = fs::canonicalize(dir).map_err(|e| WatchError::Path(dir.to_path_buf(), e))?;
         if !resolved.is_dir() {
             let e = io::Error::from(io::ErrorKind::NotADirectory);
@@ -239,6 +242,10 @@ impl Watcher {
     pub fn watch_dirs(&mut self, dirs: &[PathBuf]) -> Vec<(PathBuf, WatchError)> {
         let mut failed = Vec::new();
         for dir in dirs {
+            if let Err(e) = fence::check_resolved(dir) {
+                failed.push((dir.clone(), WatchError::Path(dir.clone(), e)));
+                continue;
+            }
             let covered = {
                 let mut scope = lock(&self.scope);
                 if scope.flat.contains_key(dir) {

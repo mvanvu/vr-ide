@@ -1,0 +1,28 @@
+---
+source: crates/vr-ide/src/ui/folder_picker.rs
+expression: t.backend()
+---
+"                                                                                "
+"    ┌ Add Workspace ───────────────────────────────────────────────────────┐    "
+"    │ ~/DEV                                                                │    "
+"    │> sh                                                       [ ] hidden │    "
+"    │ ▸ shop/                                                              │    "
+"    │                                                                      │    "
+"    │                                                                      │    "
+"    │                                                                      │    "
+"    │                                                                      │    "
+"    │                                                                      │    "
+"    │                                                                      │    "
+"    │                                                                      │    "
+"    │                                                                      │    "
+"    │                                                                      │    "
+"    │                                                                      │    "
+"    │                                                                      │    "
+"    │ [Open this folder] [Cancel]                                          │    "
+"    │ enter in  bksp up  ctrl+o open  ctrl+t hidden  esc cancel            │    "
+"    └──────────────────────────────────────────────────────────────────────┘    "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
