@@ -125,15 +125,19 @@ pub fn handle(ctx: &Arc<Ctx>, stream: Stream, req: Request) {
     stream.finish(res);
 }
 
-/// The canonical directory of root `root` of this connection.
-///
-/// Consolidation point with R10, which owns the root table (`OpenRoot`) and `resolve.rs`: until
-/// that lands no root is known on this connection, so every root id is `NotFound`. Replace the
-/// body with the root-table lookup; the rest of this module and `watch.rs` only need the
-/// canonical directory.
+/// The directory of open root `root` of this connection, from fs_read's root table: its
+/// canonical server path (beneath the testkit prefix). vr-search and the watcher work on paths,
+/// so the path must still name the directory `OpenRoot` opened (SEC-R16): a root folder
+/// replaced since by another one answers `NotFound` instead of searching the newcomer. An
+/// unknown or closed id is a bad request, as for every root-relative request.
 pub(crate) fn root_dir(ctx: &Ctx, root: u32) -> Result<PathBuf, RpcError> {
-    let _ = (ctx, root);
-    Err(RpcError::NotFound)
+    use std::os::unix::fs::MetadataExt;
+    let r = ctx.fs_read.root(root)?;
+    let meta = fs::metadata(r.server_path()).map_err(|e| rpc_io(&e))?;
+    if (meta.dev(), meta.ino()) != r.dev_ino() {
+        return Err(RpcError::NotFound);
+    }
+    Ok(r.server_path().to_path_buf())
 }
 
 fn resolve_roots(ctx: &Ctx, ids: &[u32]) -> Result<Vec<Root>, RpcError> {
@@ -208,7 +212,8 @@ pub(crate) enum Found {
 
 /// Walks `rel` beneath `root` without following links. A link before the last component is
 /// refused (`OutsideRoot` when it leads out, `BadPath` otherwise): directory links are never
-/// followed (SEC-R12). Minimal stand-in for R10's `resolve.rs`; consolidate when it lands.
+/// followed (SEC-R12). Not `resolve.rs`: search scopes and watch items need a path, and a link
+/// even inside the root is refused here, where the fd resolver follows inside links.
 pub(crate) fn beneath(root: &Path, rel: &[u8]) -> Result<Found, RpcError> {
     if rel.is_empty() {
         return Ok(Found::Dir(root.to_path_buf()));

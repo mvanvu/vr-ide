@@ -285,10 +285,17 @@ fn open_dir(path: &[u8]) -> Result<OwnedFd, RpcError> {
     .map_err(errno_rpc)
 }
 
-/// The directory of workspace root `root`. The root table belongs to `fs_read` (R10); until it
-/// offers a lookup no root is known here, so a PTY in a root answers `NotFound`.
-fn root_dir(_ctx: &Ctx, _root: u32) -> Result<OwnedFd, RpcError> {
-    Err(RpcError::NotFound)
+/// The directory of open root `root`, opened from the root's held `O_PATH` fd (fs_read's root
+/// table), so no path is looked up again; an unknown or closed id is a bad request.
+fn root_dir(ctx: &Ctx, root: u32) -> Result<OwnedFd, RpcError> {
+    let r = ctx.fs_read.root(root)?;
+    rustix::fs::openat(
+        r.fd(),
+        c".",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(errno_rpc)
 }
 
 struct Launch {

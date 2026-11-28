@@ -957,6 +957,7 @@ fn resolve_follows_out_only_when_allowed_and_marks_it() {
     for m in [Method::Openat2, Method::Walk, Method::Auto] {
         let policy = Policy::AllowOutside {
             base_abs: ws_abs.as_os_str().as_bytes(),
+            top: None,
         };
         for rel in ["k", "krel"] {
             let r = resolve(base.as_fd(), rel.as_bytes(), Open::Read, policy, m)
@@ -967,4 +968,64 @@ fn resolve_follows_out_only_when_allowed_and_marks_it() {
         let r = resolve(base.as_fd(), b"in", Open::Read, policy, m).expect("in");
         assert!(!r.outside);
     }
+}
+
+#[test]
+fn resolve_outside_target_names_the_link_whose_dotdot_left_the_root() {
+    // R10 review: `a -> b/../..`, `b -> c`; the `..` that leaves comes from `a`'s text, so the
+    // consent prompt must show `a`'s target, not the harmless inside link `b -> c` met later.
+    let f = fixture();
+    fs::create_dir_all(f.ws.join("c")).expect("c");
+    symlink("b/../..", f.ws.join("a")).expect("a");
+    symlink("c", f.ws.join("b")).expect("b");
+    let base = dir_fd(&f.ws);
+    for m in METHODS {
+        match resolve(base.as_fd(), b"a", Open::Path, Policy::Beneath, m) {
+            Err(ResolveError::Outside { target }) => {
+                assert_eq!(target, b"b/../..", "{m:?}");
+            }
+            other => panic!("{m:?}: {other:?}"),
+        }
+    }
+    let mut c = Client::start();
+    let (root, ..) = c.open_root(&f.ws);
+    assert_eq!(
+        c.read(root, "a", false, MAX_FILE).res,
+        Err(RpcError::OutsideRoot {
+            target: b"b/../..".to_vec()
+        })
+    );
+    c.shutdown();
+}
+
+#[cfg(feature = "testkit")]
+#[test]
+fn fs_read_fs_prefix_keeps_consented_outside_reads_beneath_the_prefix() {
+    // R10 review: a read with `allow_outside` follows the link out of the root, but in the
+    // testkit it must stay beneath `fs_prefix` (the local decoy path outside it is never read).
+    let f = fixture();
+    let prefix = f.ws.parent().expect("parent").join("remote");
+    touch(&prefix.join("home/u/proj/a.txt"), b"remote bytes");
+    // The same absolute path exists on this machine and beneath the prefix.
+    let target = f.outside.join("secret");
+    let rel_target = target.strip_prefix("/").expect("absolute");
+    touch(&prefix.join(rel_target), b"PREFIXED");
+    symlink(&target, prefix.join("home/u/proj/k")).expect("k");
+    symlink("../../../..", prefix.join("home/u/proj/up")).expect("up");
+    let mut c = Client::launch(ServeOptions {
+        fs_prefix: Some(prefix.clone()),
+        ..ServeOptions::default()
+    });
+    let (root, ..) = c.open_root(Path::new("/home/u/proj"));
+    let r = c.read(root, "k", true, MAX_FILE);
+    assert_eq!(r.got.data, b"PREFIXED", "{:?}", r.res);
+    assert!(matches!(
+        r.res,
+        Ok(Response::ReadDone { outside: true, .. })
+    ));
+    // `..` above the prefix stays at its top, as `/..` does at `/`.
+    let up = format!("up/{}", rel_target.display());
+    let r = c.read(root, &up, true, MAX_FILE);
+    assert_eq!(r.got.data, b"PREFIXED", "{:?}", r.res);
+    c.shutdown();
 }

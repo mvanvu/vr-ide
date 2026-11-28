@@ -339,3 +339,51 @@ fn forced_config_is_exported_for_the_helper() {
         assert!(FIXED_CONFIG.contains(&want), "{want:?}");
     }
 }
+
+#[test]
+fn the_driver_list_read_honours_the_call_timeout() {
+    // QC R13: the driver-list read ran under the runner's own 10 s, not the caller's limit.
+    let f = rich_repo();
+    let bin = f.tmp.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let git = bin.join("git");
+    std::fs::write(&git, "#!/bin/sh\nsleep 5\n").unwrap();
+    std::fs::set_permissions(
+        &git,
+        <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o755),
+    )
+    .unwrap();
+    let mut path = bin.into_os_string();
+    path.push(":/usr/bin:/bin");
+    let runner = LocalRunner::new(Options {
+        env: Some(vec![("PATH".into(), path)]),
+        ..Options::default()
+    })
+    .unwrap();
+    let args = ["ls-files", "-z", "--stage", "--", "a.txt"].map(OsStr::new);
+    let t = std::time::Instant::now();
+    let res = runner.run(
+        &f.dir,
+        &args,
+        None,
+        &Limits::new(Duration::from_millis(300), 1 << 20),
+    );
+    assert!(matches!(res, Err(GitError::Timeout(_))), "{res:?}");
+    assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+    // The cancel flag stops the driver read too.
+    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let lim = Limits {
+        cancel: Some(cancel.clone()),
+        ..Limits::new(Duration::from_secs(10), 1 << 20)
+    };
+    let c = cancel.clone();
+    let stop = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(200));
+        c.store(true, std::sync::atomic::Ordering::SeqCst);
+    });
+    let t = std::time::Instant::now();
+    let res = runner.run(&f.dir, &args, None, &lim);
+    stop.join().unwrap();
+    assert!(matches!(res, Err(GitError::Superseded)), "{res:?}");
+    assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+}

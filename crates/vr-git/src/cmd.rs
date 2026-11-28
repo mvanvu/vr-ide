@@ -136,8 +136,18 @@ pub const FIXED_CONFIG: &[(&str, &str)] = &[
     ("log.showRoot", "true"),
 ];
 
-/// Drivers (`filter.<d>.*`, `diff.<d>.*`) whose program keys are blanked on every command.
-const DRIVER_KEYS: &str = r"^(filter|diff)\..+\.(clean|smudge|process|textconv|command)$";
+/// Drivers (`filter.<d>.*`, `diff.<d>.*`) whose program keys are blanked on every command, and
+/// `blame.ignoreRevsFile` (see [`IGNORE_REVS_KEY`]).
+const DRIVER_KEYS: &str =
+    r"^((filter|diff)\..+\.(clean|smudge|process|textconv|command)|blame\.ignorerevsfile)$";
+
+/// `blame.ignoreRevsFile` names a file git reads (and echoes a line of in an error), so a
+/// hostile repo could point it at any file the user can read. The forced empty value does not
+/// undo it: git keeps the values in a sorted list and applies the empty "reset" before the path.
+/// When the key is set, `blame` gets `--no-ignore-revs-file`, which clears the list (git 2.23,
+/// the first git that reads the key at all).
+const IGNORE_REVS_KEY: &[u8] = b"blame.ignorerevsfile";
+const NO_IGNORE_REVS: &str = "--no-ignore-revs-file";
 
 const STDERR_CAP: usize = 64 << 10;
 
@@ -186,7 +196,15 @@ struct Live {
 
 struct Drivers {
     stamp: ConfigStamp,
+    forced: Forced,
+}
+
+/// What the driver-list read found: the extra config to force, and whether `blame` needs
+/// [`NO_IGNORE_REVS`].
+#[derive(Clone, Default)]
+struct Forced {
     config: Vec<(OsString, OsString)>,
+    no_ignore_revs: bool,
 }
 
 struct Inner {
@@ -272,14 +290,16 @@ impl LocalRunner {
 
     /// Blank the program keys of every configured filter/diff driver. An empty
     /// `filter.<d>.process` / `clean` / `smudge` makes git skip the driver, and `required=false`
-    /// keeps a required one from failing the read (proved by the hostile-config tests).
-    fn driver_config(&self, cwd: &Path) -> Result<Vec<(OsString, OsString)>> {
+    /// keeps a required one from failing the read (proved by the hostile-config tests). The read
+    /// runs under the caller's limits (its timeout, at most the runner's, and its cancel flag),
+    /// so a hung git cannot hold a call longer than the caller asked for.
+    fn driver_config(&self, cwd: &Path, call: &Limits) -> Result<Forced> {
         let stamp = self.config_stamp();
         if let Some(d) = self.inner.drivers.lock().unwrap().as_ref()
             && !stamp.is_empty()
             && d.stamp == stamp
         {
-            return Ok(d.config.clone());
+            return Ok(d.forced.clone());
         }
         let args: [&OsStr; 4] = [
             "config".as_ref(),
@@ -287,7 +307,13 @@ impl LocalRunner {
             "--get-regexp".as_ref(),
             DRIVER_KEYS.as_ref(),
         ];
-        let lim = Limits::new(self.inner.opts.timeout, self.inner.opts.max_output);
+        let lim = Limits {
+            cancel: call.cancel.clone(),
+            ..Limits::new(
+                self.inner.opts.timeout.min(call.timeout),
+                self.inner.opts.max_output,
+            )
+        };
         let out = self.spawn(cwd, &args, None, lim, &[])?;
         // Exit 1 = no such key; anything else unexpected is an error rather than an unprotected run.
         if out.code != 0 && out.code != 1 {
@@ -298,9 +324,14 @@ impl LocalRunner {
             });
         }
         let mut config = Vec::new();
+        let mut no_ignore_revs = false;
         let mut seen: Vec<Vec<u8>> = Vec::new();
         for rec in out.stdout.split(|&b| b == 0).filter(|r| !r.is_empty()) {
             let key = rec.split(|&b| b == b'\n').next().unwrap_or_default();
+            if key.eq_ignore_ascii_case(IGNORE_REVS_KEY) {
+                no_ignore_revs = true;
+                continue;
+            }
             let Some(first) = key.iter().position(|&b| b == b'.') else {
                 continue;
             };
@@ -330,11 +361,15 @@ impl LocalRunner {
             }
             seen.push(section_and_name);
         }
+        let forced = Forced {
+            config,
+            no_ignore_revs,
+        };
         *self.inner.drivers.lock().unwrap() = Some(Drivers {
             stamp,
-            config: config.clone(),
+            forced: forced.clone(),
         });
-        Ok(config)
+        Ok(forced)
     }
 
     fn config_stamp(&self) -> ConfigStamp {
@@ -541,9 +576,33 @@ impl GitExec for LocalRunner {
     ) -> Result<Output> {
         check_os_args(args)?;
         vr_core::fence::check(cwd)?;
+        let started = Instant::now();
         // Only reads run, so the driver programs are always blanked.
-        let drivers = self.driver_config(cwd)?;
-        self.spawn(cwd, args, stdin, lim.clone(), &drivers)
+        let forced = self.driver_config(cwd, lim).map_err(|e| match e {
+            GitError::Timeout(_) => GitError::Timeout(cmd_name(args)),
+            e => e,
+        })?;
+        // One deadline for both: the driver-list read used part of the caller's time.
+        let left = lim.timeout.saturating_sub(started.elapsed());
+        if left.is_zero() {
+            return Err(GitError::Timeout(cmd_name(args)));
+        }
+        let lim = Limits {
+            timeout: left,
+            ..lim.clone()
+        };
+        let with_flag: Vec<&OsStr>;
+        let args = match args.split_first() {
+            Some((&sub, rest)) if forced.no_ignore_revs && sub == OsStr::new("blame") => {
+                with_flag = [sub, OsStr::new(NO_IGNORE_REVS)]
+                    .into_iter()
+                    .chain(rest.iter().copied())
+                    .collect();
+                &with_flag[..]
+            }
+            _ => args,
+        };
+        self.spawn(cwd, args, stdin, lim, &forced.config)
     }
 
     fn probe(&self, paths: &[&Path]) -> Vec<Option<PathProbe>> {
