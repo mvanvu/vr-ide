@@ -308,14 +308,14 @@ pub fn selected_row(app: &App) -> usize {
 /// selection is on none, "No results" without matches.
 pub fn count_text(app: &App) -> String {
     if app.find.error.is_some() {
-        return "invalid regex".to_string();
+        return app.t("find.invalid_regex").to_string();
     }
     if app.find.input.text().is_empty() {
         return String::new();
     }
     let n = app.find.matches.len();
     if n == 0 {
-        return "No results".to_string();
+        return app.t("search.no_results").to_string();
     }
     let more = if app.find.capped { "+" } else { "" };
     match current(app) {
@@ -338,7 +338,7 @@ fn selection_text(app: &App) -> Option<String> {
 /// unless it is a match of the current query (reopening keeps what was searched for).
 fn open_bar(app: &mut App, replace: bool) {
     let Some(doc) = app.active_doc() else {
-        app.info("Find: no file is open");
+        app.info(app.t("find.no_file"));
         return;
     };
     let origin = doc.buffer.selection().primary().from();
@@ -370,7 +370,7 @@ fn open_bar(app: &mut App, replace: bool) {
 /// Opens the box in Project scope (the project replace when `replace`) and gives it the
 /// keys. The open file keeps showing the query's matches.
 pub fn open_project(app: &mut App, replace: bool) {
-    if app.needs_folder("Search in Project") {
+    if app.needs_folder(app.t("what.search_project")) {
         return;
     }
     super::search::show(app, replace);
@@ -399,7 +399,7 @@ pub(crate) fn mirror_project_fields(app: &mut App) {
 fn switch_scope(app: &mut App) {
     match app.find.scope {
         Scope::File => {
-            if app.needs_folder("Search in Project") {
+            if app.needs_folder(app.t("what.search_project")) {
                 return;
             }
             // A remote window replaces in no files yet (SEC-R8): the row stays in File scope.
@@ -432,11 +432,11 @@ fn switch_scope(app: &mut App) {
         }
         Scope::Project => {
             if super::search::replacing(app) {
-                app.info("Replace in Project: the replace is running; Esc cancels it");
+                app.info(app.t("search.replace_running"));
                 return;
             }
             if app.active_doc().is_none() {
-                app.info("Find in file: no file is open");
+                app.info(app.t("find.in_file_no_file"));
                 return;
             }
             mirror_project_fields(app);
@@ -555,7 +555,7 @@ fn step(app: &mut App, forward: bool) {
         return;
     }
     let Some(doc) = app.active_doc() else {
-        app.info("Find: no file is open");
+        app.info(app.t("find.no_file"));
         return;
     };
     let from = doc.buffer.selection().primary().from();
@@ -565,13 +565,16 @@ fn step(app: &mut App, forward: bool) {
     }
     refresh_now(app);
     if let Some(e) = app.find.error.clone() {
-        app.warn(format!("Find: {e}"));
+        app.warn(app.tf("find.error", &[("error", &e)]));
         return;
     }
     let m = &app.find.matches;
     let n = m.len();
     if n == 0 {
-        let msg = format!("Find: no results for {:?}", app.find.input.text());
+        let msg = app.tf(
+            "find.no_results_for",
+            &[("query", &format!("{:?}", app.find.input.text()))],
+        );
         app.info(msg);
         return;
     }
@@ -610,12 +613,15 @@ fn move_in_list(app: &mut App, delta: isize) {
 fn jump(app: &mut App) {
     refresh_now(app);
     if let Some(e) = app.find.error.clone() {
-        app.warn(format!("Find: {e}"));
+        app.warn(app.tf("find.error", &[("error", &e)]));
         return;
     }
     if app.find.matches.is_empty() {
         if !app.find.input.text().is_empty() {
-            let msg = format!("Find: no results for {:?}", app.find.input.text());
+            let msg = app.tf(
+                "find.no_results_for",
+                &[("query", &format!("{:?}", app.find.input.text()))],
+            );
             app.info(msg);
         }
         return;
@@ -690,13 +696,17 @@ fn replace_all(app: &mut App, _: CmdArgs) -> CmdResult {
     }
     refresh_now(app);
     if n == 0 {
-        let msg = format!("Replace All: no results for {:?}", app.find.input.text());
+        let msg = app.tf(
+            "find.all_no_results",
+            &[("query", &format!("{:?}", app.find.input.text()))],
+        );
         app.info(msg);
     } else {
-        app.info(format!(
-            "Replaced {n} occurrence{}",
-            if n == 1 { "" } else { "s" }
-        ));
+        app.info(if n == 1 {
+            app.t("find.replaced_one").to_string()
+        } else {
+            app.tf("find.replaced_many", &[("n", &n)])
+        });
     }
     Ok(())
 }
@@ -796,9 +806,6 @@ pub fn handle_key(app: &mut App, key: &KeyEvent) -> bool {
     true
 }
 
-pub const ONE: &str = "One";
-pub const ALL: &str = "All";
-
 /// Enter in the replace field (D279): asks Replace: One / All / Cancel. One is the default:
 /// an in-file replacement is one undo step and Enter, Enter goes on to the next match. With no
 /// match it only says so; the box keeps the keys either way.
@@ -806,18 +813,33 @@ fn ask_replace(app: &mut App) {
     refresh_now(app);
     let n = app.find.matches.len();
     if n == 0 {
-        let msg = format!("Replace: no results for {:?}", app.find.input.text());
+        let msg = app.tf(
+            "find.one_no_results",
+            &[("query", &format!("{:?}", app.find.input.text()))],
+        );
         app.info(msg);
         return;
     }
     let name = app.active_name();
-    let message = format!(
-        "Replace {:?} with {:?} in {name} ({n} match{})?",
-        app.find.input.text(),
-        app.find.replace.text(),
-        if n == 1 { "" } else { "es" }
+    let args: [(&str, &dyn std::fmt::Display); 3] = [
+        ("from", &format!("{:?}", app.find.input.text())),
+        ("to", &format!("{:?}", app.find.replace.text())),
+        ("name", &name),
+    ];
+    let message = if n == 1 {
+        app.tf("find.ask_one", &args)
+    } else {
+        app.tf("find.ask_many", &[args[0], args[1], args[2], ("n", &n)])
+    };
+    let dialog = ConfirmDialog::new(
+        app.t("find.replace_title"),
+        message,
+        &[
+            app.t("find.button_one"),
+            app.t("find.button_all"),
+            app.t("dialog.cancel"),
+        ],
     );
-    let dialog = ConfirmDialog::new("Replace", message, &[ONE, ALL, super::file::CANCEL]);
     app.open_dialog(DialogWidget::Confirm(dialog), DialogAction::ReplaceInFile);
 }
 
@@ -842,7 +864,7 @@ pub fn answer_replace(app: &mut App, button: Option<usize>) {
 /// Runs a command function, turning an error into a notice like `App::run_command`.
 fn run(app: &mut App, f: fn(&mut App, CmdArgs) -> CmdResult) -> CmdResult {
     if let Err(e) = f(app, CmdArgs::None) {
-        app.error(format!("Replace: {e}"));
+        app.error(app.tf("find.replace_error", &[("error", &e)]));
     }
     Ok(())
 }

@@ -65,14 +65,20 @@ fn render_status(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) {
         .map(|s| s.target.to_string())
         .unwrap_or_default();
     // The way back outranks a long target: the target is cut first.
-    let hint = format!(" {} editor ", app.key_hint("terminal.toggle"));
+    let hint = format!(
+        " {} ",
+        app.tf(
+            "terminal.ssh_editor",
+            &[("key", &app.key_hint("terminal.toggle"))],
+        )
+    );
     let hint_w = Span::raw(hint.as_str()).width();
     let hint_w = if hint_w + 2 <= room { hint_w } else { 0 };
     // Notices wait for the IDE layout (D325); the count says there is something to read.
     let count = match app.notices.len() {
         0 => String::new(),
-        1 => " 1 notice ".to_string(),
-        n => format!(" {n} notices "),
+        1 => format!(" {} ", app.t("terminal.ssh_one_notice")),
+        n => format!(" {} ", app.tf("terminal.ssh_notices", &[("n", &n)])),
     };
     let count_w = Span::raw(count.as_str()).width();
     // The way back outranks the count: no count without the hint.

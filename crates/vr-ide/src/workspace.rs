@@ -104,6 +104,40 @@ impl fmt::Display for WorkspaceError {
     }
 }
 
+impl WorkspaceError {
+    /// The text shown in the UI, in `lang`; `Display` stays English for logs.
+    pub fn message(&self, lang: crate::i18n::Lang) -> String {
+        use crate::i18n::tf;
+        match self {
+            Self::NotFound(p) => tf(lang, "wserr.not_found", &[("path", &p.display())]),
+            Self::NotADirectory(p) => tf(lang, "wserr.not_dir", &[("path", &p.display())]),
+            Self::Io(p, e) => tf(lang, "wserr.io", &[("path", &p.display()), ("error", e)]),
+            Self::Duplicate { path, root } => tf(
+                lang,
+                "wserr.duplicate",
+                &[("path", &path.display()), ("root", root)],
+            ),
+            Self::Nested { path, root } => tf(
+                lang,
+                "wserr.nested",
+                &[("path", &path.display()), ("root", root)],
+            ),
+            Self::Contains { path, root } => tf(
+                lang,
+                "wserr.contains",
+                &[("path", &path.display()), ("root", root)],
+            ),
+            Self::LastRoot => tf(lang, "wserr.last_root", &[]),
+            Self::UnknownRoot => tf(lang, "wserr.unknown_root", &[]),
+            Self::File(m) if m == "no folder to open" => tf(lang, "wserr.no_folder", &[]),
+            Self::File(m) => m.clone(),
+            Self::NotUtf8(p) => tf(lang, "wserr.not_utf8", &[("path", &p.display())]),
+            Self::Private(p) => tf(lang, "wserr.private", &[("path", &p.display())]),
+            Self::NotAWorkspace(p) => tf(lang, "wserr.not_workspace", &[("path", &p.display())]),
+        }
+    }
+}
+
 impl std::error::Error for WorkspaceError {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]

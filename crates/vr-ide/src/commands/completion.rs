@@ -73,27 +73,31 @@ pub struct Completion {
 
 impl Completion {
     /// Right of the input: `tab: list (N)` or `i/N`.
-    pub fn tag(&self) -> String {
+    pub fn tag(&self, lang: crate::i18n::Lang) -> String {
         match self.phase {
-            Phase::Common => format!("tab: list ({})", self.cands.len()),
+            Phase::Common => crate::i18n::tf(lang, "completion.tag", &[("n", &self.cands.len())]),
             Phase::List(i) => format!("{}/{}", i + 1, self.cands.len()),
         }
     }
 
     /// A shorter tag for a narrow input (`tab (N)`); `None` when there is none.
-    pub fn short_tag(&self) -> Option<String> {
+    pub fn short_tag(&self, lang: crate::i18n::Lang) -> Option<String> {
         match self.phase {
-            Phase::Common => Some(format!("tab ({})", self.cands.len())),
+            Phase::Common => Some(crate::i18n::tf(
+                lang,
+                "completion.short_tag",
+                &[("n", &self.cands.len())],
+            )),
             _ => None,
         }
     }
 
     /// The text under the list, before wrapping (the ssh line is built by the renderer).
-    pub fn detail(&self) -> String {
+    pub fn detail(&self, lang: crate::i18n::Lang) -> String {
         match (self.phase, &self.note) {
             (Phase::Common, _) => {
                 let names: Vec<String> = self.cands.iter().map(short_label).collect();
-                format!("Common part completed: {}", names.join("  "))
+                crate::i18n::tf(lang, "completion.common", &[("names", &names.join("  "))])
             }
             (Phase::List(_), Note::Text(t)) => t.clone(),
             (Phase::List(_), _) => {
@@ -102,9 +106,10 @@ impl Completion {
                 } else {
                     self.back.as_str()
                 };
-                format!(
-                    "tab next  shift+tab previous  enter take  esc back to {}",
-                    safe_text::sanitize(back)
+                crate::i18n::tf(
+                    lang,
+                    "completion.keys",
+                    &[("back", &safe_text::sanitize(back))],
                 )
             }
         }
@@ -533,9 +538,9 @@ fn ssh_found(app: &mut App, head: &str, arg: &str) -> Option<Found> {
             let word = &arg[start..];
             let lead = format!("{head}{}", &arg[..start]);
             let cands = path_cands(app, &base, &lead, word, Filter::All, Style::Word);
-            let note = Note::Text(format!(
-                "files in {} (workspace folder of the active file)",
-                tilde(&base, app.ssh.home.as_deref())
+            let note = Note::Text(app.tf(
+                "completion.files_in",
+                &[("dir", &tilde(&base, app.ssh.home.as_deref()))],
             ));
             Some(found(cands, word, note))
         }
@@ -673,7 +678,7 @@ fn show_common(app: &mut App, c: Completion) {
             name: "",
             title: cmd.usage(),
             path: None,
-            detail: cmd.description.to_string(),
+            detail: cmd.describe(app.lang()).to_string(),
             keys: String::new(),
             hits: Vec::new(),
         };

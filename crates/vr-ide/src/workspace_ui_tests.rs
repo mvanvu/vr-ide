@@ -953,7 +953,7 @@ fn slow_second_click_is_a_single_click_and_a_triple_is_not_two_doubles() {
 #[test]
 fn double_click_on_a_tab_without_a_file_does_nothing_extra() {
     let (_d, _r, mut app) = two_tabs();
-    let (cmd, arg) = crate::commands::slash::parse("/keys").unwrap();
+    let (cmd, arg) = crate::commands::slash::parse(crate::i18n::Lang::En, "/keys").unwrap();
     (cmd.run)(&mut app, &arg).unwrap();
     let keys = app.docs.len() - 1;
     assert!(app.docs[keys].path.is_none());

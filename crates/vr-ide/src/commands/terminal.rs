@@ -21,7 +21,6 @@ use vr_term::{
 };
 
 use super::dialog::DialogAction;
-use super::file::CANCEL;
 use super::registry::{CmdArgs, CmdResult, CommandSpec};
 use crate::app::{App, Focus, WHEEL_LINES};
 use crate::event_loop::chord_from_key;
@@ -87,9 +86,6 @@ pub const HEIGHT_MAX: u16 = 90;
 
 /// The shell when `$SHELL` is unset or cannot be started.
 const FALLBACK_SHELL: &str = "/bin/sh";
-
-pub const QUIT_ANYWAY: &str = "Quit anyway";
-const CLOSE: &str = "Close";
 
 /// One terminal tab: the running (or exited) program and what the panel last showed of it.
 pub struct TermTab {
@@ -546,9 +542,15 @@ pub fn close_tab_asking(app: &mut App, i: usize) {
         close_tab(app, i);
         return;
     }
-    let program = tab.foreground_name().unwrap_or_else(|| "A program".into());
-    let message = format!("{program} is running; closing the terminal ends it.");
-    let mut dialog = ConfirmDialog::new("Close terminal?", message, &[CLOSE, CANCEL]);
+    let program = tab
+        .foreground_name()
+        .unwrap_or_else(|| app.t("terminal.a_program").into());
+    let message = app.tf("terminal.close_running", &[("program", &program)]);
+    let mut dialog = ConfirmDialog::new(
+        app.t("terminal.close_title"),
+        message,
+        &[app.t("terminal.close_button"), app.t("dialog.cancel")],
+    );
     dialog.selected = 1;
     let pid = tab.pid();
     app.open_dialog(
@@ -615,7 +617,7 @@ fn held_in_full_screen(app: &mut App) -> bool {
         return false;
     }
     let back = app.key_hint("terminal.toggle");
-    let text = format!("The terminal panel changes in the IDE layout ({back} gives it back)");
+    let text = app.tf("terminal.full_screen", &[("back", &back)]);
     // Repeated presses must not stack copies for when the layout is back.
     if !app.notices.iter().any(|n| n.text == text) {
         app.info(text);
@@ -698,11 +700,11 @@ pub fn set_position(app: &mut App, to: TerminalPosition) {
         TerminalPosition::Right => "right",
     };
     let place = match to {
-        TerminalPosition::Bottom => "at the bottom",
-        TerminalPosition::Right => "on the right",
+        TerminalPosition::Bottom => app.t("terminal.at_bottom"),
+        TerminalPosition::Right => app.t("terminal.on_right"),
     };
     if app.terminal.position == to {
-        app.info(format!("Terminal panel is already {place}"));
+        app.info(app.tf("terminal.already", &[("place", &place)]));
         return;
     }
     // L1-A: the AI panel holds the right column; the choice applies once it hides.
@@ -717,23 +719,18 @@ pub fn set_position(app: &mut App, to: TerminalPosition) {
     app.dirty = true;
     if ai_holds {
         let key = app.key_hint("ai.toggle");
-        app.info(format!(
-            "Terminal goes to the right when the AI panel hides ({key})"
-        ));
+        app.info(app.tf("terminal.ai_holds", &[("key", &key)]));
         return;
     }
-    let mut text = format!("Terminal panel {place}");
+    let mut text = app.tf("terminal.placed", &[("place", &place)]);
     if to == TerminalPosition::Right && !right_now(app) {
-        text.push_str(&format!(
-            " (shown at the bottom while the editor is under {} columns wide)",
-            crate::ui::layout::TERMINAL_RIGHT_MIN_COLUMNS
+        text.push_str(&app.tf(
+            "terminal.narrow",
+            &[("n", &crate::ui::layout::TERMINAL_RIGHT_MIN_COLUMNS)],
         ));
     }
     if app.settings.terminal_position != to {
-        text.push_str(&format!(
-            "; to keep it, set terminal_position = \"{}\" in settings.toml (/config)",
-            name(to)
-        ));
+        text.push_str(&app.tf("terminal.keep", &[("name", &name(to))]));
     }
     app.info(text);
 }
@@ -869,7 +866,7 @@ pub(crate) fn add_tab_in(app: &mut App, cwd: &Path) -> bool {
             true
         }
         Err(e) => {
-            app.error(format!("Terminal: {e}"));
+            app.error(app.tf("terminal.error", &[("error", &e)]));
             false
         }
     }
@@ -930,7 +927,7 @@ fn restart(app: &mut App) {
     let cwd = app.work_dir();
     match spawn(app, &output, &cwd) {
         Ok((term, shell)) => replace_term(app, i, term, shell, output),
-        Err(e) => app.error(format!("Terminal: {e}")),
+        Err(e) => app.error(app.tf("terminal.error", &[("error", &e)])),
     }
 }
 
@@ -1443,12 +1440,10 @@ pub fn type_line(app: &mut App, line: &str, target: LineTarget) -> Result<(), St
     let busy = target == LineTarget::Active && active.is_some_and(|t| !t.shell_in_foreground());
     let reuse = target == LineTarget::Active && active.is_some() && !busy;
     if !reuse && !add_tab(app) {
-        return Err("no terminal could be started".into());
+        return Err(app.t("terminal.none_started").into());
     }
     if busy {
-        app.info(
-            "the active terminal is running a program: the command runs in a new terminal tab",
-        );
+        app.info(app.t("terminal.busy_new_tab"));
     }
     reveal(app);
     if let Some(tab) = app.terminal.active_mut() {
@@ -1468,7 +1463,7 @@ fn send(app: &mut App, bytes: &[u8]) {
     match tab.write(bytes) {
         Ok(()) | Err(TermError::Closed) => {}
         Err(e) => {
-            let text = format!("Terminal: {e}");
+            let text = app.tf("terminal.error", &[("error", &e)]);
             if !app.notices.iter().any(|n| n.text == text) {
                 app.warn(text);
             }
@@ -1852,7 +1847,10 @@ fn copy_selection(app: &mut App) {
         return;
     }
     if let Err(e) = app.clipboard.set(&text) {
-        app.error(format!("Terminal: copy failed: {e}"));
+        app.error(app.tf(
+            "terminal.copy_failed",
+            &[("error", &crate::clipboard::error_text(app.lang(), &e))],
+        ));
     }
 }
 
@@ -1897,21 +1895,23 @@ pub fn quit_allowed_for(app: &mut App, action: DialogAction) -> bool {
     let mut parts = Vec::new();
     match n {
         0 => {}
-        1 => parts.push("1 terminal still running; quitting ends it.".to_string()),
-        n => parts.push(format!("{n} terminals still running; quitting ends them.")),
+        1 => parts.push(app.t("terminal.quit_one").to_string()),
+        n => parts.push(app.tf("terminal.quit_many", &[("n", &n)])),
     }
     match app.ai.running() {
         0 => {}
-        1 => parts.push("1 AI session still running; quitting ends it.".to_string()),
-        n => parts.push(format!(
-            "{n} AI sessions still running; quitting ends them."
-        )),
+        1 => parts.push(app.t("terminal.quit_ai_one").to_string()),
+        n => parts.push(app.tf("terminal.quit_ai_many", &[("n", &n)])),
     }
     if parts.is_empty() {
         return true;
     }
     let message = parts.join(" ");
-    let mut dialog = ConfirmDialog::new("Quit", message, &[QUIT_ANYWAY, CANCEL]);
+    let mut dialog = ConfirmDialog::new(
+        app.t("quit.title"),
+        message,
+        &[app.t("quit.anyway"), app.t("dialog.cancel")],
+    );
     dialog.selected = 1;
     app.open_dialog(DialogWidget::Confirm(dialog), action);
     false

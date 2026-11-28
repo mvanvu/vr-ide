@@ -15,6 +15,7 @@ use crate::theme::Theme;
 /// list has the keys (Down or Tab from the fields).
 pub fn render_list(buf: &mut Buffer, list: Rect, app: &mut App, focused: bool, theme: &Theme) {
     let root = app.workspace.clone();
+    let lang = app.lang();
     let s = &mut app.search;
     let show_sel = s.field == Field::Results;
     let sel_style = if focused {
@@ -24,7 +25,7 @@ pub fn render_list(buf: &mut Buffer, list: Rect, app: &mut App, focused: bool, t
     };
     let sel = show_sel.then_some(sel_style);
     if let Some(p) = &mut s.preview {
-        render_preview(buf, list, p, &root, sel, theme);
+        render_preview(buf, list, p, &root, sel, theme, lang);
     } else {
         render_results(buf, list, s, &root, sel, theme);
     }
@@ -150,6 +151,7 @@ fn render_preview(
     root: &crate::workspace::Workspace,
     sel: Option<Style>,
     theme: &Theme,
+    lang: crate::i18n::Lang,
 ) {
     let rows = p.rows();
     let height = usize::from(list.height);
@@ -195,9 +197,28 @@ fn render_preview(
             PreviewRow::Note(fi) => {
                 let f = &p.files[fi];
                 let (text, style) = match (&f.result, &f.error) {
-                    (Some(Ok(n)), _) => (format!("    replaced {n}"), theme.info),
-                    (Some(Err(e)), _) => (format!("    skipped: {e}"), theme.warning),
-                    (None, Some(e)) => (format!("    {e}"), theme.warning),
+                    (Some(Ok(n)), _) => (
+                        format!(
+                            "    {}",
+                            crate::i18n::tf(lang, "search.w_replaced", &[("n", n)])
+                        ),
+                        theme.info,
+                    ),
+                    (Some(Err(e)), _) => (
+                        format!(
+                            "    {}",
+                            crate::i18n::tf(
+                                lang,
+                                "search.w_skipped",
+                                &[("why", &crate::commands::search::worker_text(lang, e))]
+                            )
+                        ),
+                        theme.warning,
+                    ),
+                    (None, Some(e)) => (
+                        format!("    {}", crate::commands::search::worker_text(lang, e)),
+                        theme.warning,
+                    ),
                     (None, None) => (String::new(), theme.popup),
                 };
                 put(buf, list.x, y, end, &text, base.patch(style));

@@ -65,17 +65,24 @@ fn width_of(s: &str) -> usize {
 /// not passed to the program (D214); otherwise only a click on the editor does.
 fn leave_text(app: &App) -> String {
     if term::hide_key_works(app) {
-        format!("{} hide", first_key(app, "terminal.toggle"))
+        leave_hide(app)
     } else {
-        "click editor".to_string()
+        app.t("terminal.view_click_editor").to_string()
     }
+}
+
+fn leave_hide(app: &App) -> String {
+    app.tf(
+        "terminal.view_hide",
+        &[("key", &first_key(app, "terminal.toggle"))],
+    )
 }
 
 /// What the panel's key hint says, in the state the panel is in: ctrl+` hides a shown panel
 /// wherever the keys are (D280).
 fn hint(app: &App) -> String {
     if !term::has_keys(app) {
-        format!("{} hide ", first_key(app, "terminal.toggle"))
+        format!("{} ", leave_hide(app))
     } else {
         format!("{} ", leave_text(app))
     }
@@ -395,8 +402,8 @@ pub fn render_status(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) {
     let (cols, rows) = tab.size();
     let state = match tab.status() {
         TermStatus::Running => String::new(),
-        TermStatus::Exited(code) => format!(" [exited {code}]"),
-        TermStatus::ConnectionLost => " [ended: connection lost]".to_string(),
+        TermStatus::Exited(code) => app.tf("terminal.view_exited", &[("code", &code)]),
+        TermStatus::ConnectionLost => app.t("terminal.view_lost").to_string(),
     };
     let (i, n) = (p.active + 1, p.tabs.len());
     // The way out of a focused terminal outranks its size: the size gives way first.

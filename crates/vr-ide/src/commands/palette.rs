@@ -189,7 +189,16 @@ fn command_items(app: &App, query: &str) -> Vec<PaletteItem> {
             })
             .collect();
     }
-    let cmds = candidates();
+    let lang = app.lang();
+    // Titles are matched and listed in the language in use.
+    let localized: Vec<CommandSpec> = candidates()
+        .into_iter()
+        .map(|c| CommandSpec {
+            title: crate::i18n::command_title(lang, c.name, c.title),
+            ..*c
+        })
+        .collect();
+    let cmds: Vec<&CommandSpec> = localized.iter().collect();
     rank(query, &cmds)
         .into_iter()
         .map(|(i, hits)| {

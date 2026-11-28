@@ -90,6 +90,16 @@ pub fn t(lang: Lang, key: &'static str) -> &'static str {
     lookup(primary, catalog(Lang::En), key)
 }
 
+/// The palette title of command `name` in `lang`: the `cmd.<name>` entry of that language, else
+/// `english` (the title in the command table). The key is built from the name, so the source scan
+/// does not see it; `i18n_tests` checks that every registered command has an entry.
+pub fn command_title(lang: Lang, name: &str, english: &'static str) -> &'static str {
+    if lang == Lang::En {
+        return english;
+    }
+    catalog(lang).get(&format!("cmd.{name}")).unwrap_or(english)
+}
+
 /// `text` with each `{name}` of `args` replaced; other braces stay as they are.
 pub fn fill(text: &str, args: &[(&str, &dyn Display)]) -> String {
     // One pass: a value that itself holds `{name}` (a file name) is not filled again.
@@ -114,6 +124,111 @@ pub fn fill(text: &str, args: &[(&str, &dyn Display)]) -> String {
     }
     out.push_str(rest);
     out
+}
+
+/// The description of slash command `name` in `lang`: its `slash.<name>` entry, else `english`.
+pub fn slash_description(lang: Lang, name: &str, english: &'static str) -> &'static str {
+    if lang == Lang::En {
+        return english;
+    }
+    catalog(lang)
+        .get(&format!("slash.{name}"))
+        .unwrap_or(english)
+}
+
+/// A configuration warning as shown in `lang`; the warning's own `Display` stays English for logs.
+pub fn config_warning(lang: Lang, w: &vr_config::ConfigWarning) -> String {
+    use vr_config::ConfigWarning as W;
+    match w {
+        W::Io { file, message } => crate::i18n::tf(
+            lang,
+            "cfgw.io",
+            &[("file", &file.display()), ("message", message)],
+        ),
+        W::Malformed { file, message } => crate::i18n::tf(
+            lang,
+            "cfgw.malformed",
+            &[("file", &file.display()), ("message", message)],
+        ),
+        W::UnknownContext { file, name } => crate::i18n::tf(
+            lang,
+            "cfgw.unknown_context",
+            &[("file", &file.display()), ("name", name)],
+        ),
+        W::InvalidKey { file, key, reason } => crate::i18n::tf(
+            lang,
+            "cfgw.invalid_key",
+            &[
+                ("file", &file.display()),
+                ("key", &format!("{key:?}")),
+                ("reason", reason),
+            ],
+        ),
+        W::InvalidValue { file, key, message } => crate::i18n::tf(
+            lang,
+            "cfgw.invalid_value",
+            &[
+                ("file", &file.display()),
+                ("key", key),
+                ("message", message),
+            ],
+        ),
+        W::UnknownSetting { file, key } => crate::i18n::tf(
+            lang,
+            "cfgw.unknown_setting",
+            &[("file", &file.display()), ("key", &format!("{key:?}"))],
+        ),
+        W::DuplicateKey {
+            file,
+            context,
+            first,
+            second,
+        } => crate::i18n::tf(
+            lang,
+            "cfgw.duplicate_key",
+            &[
+                ("file", &file.display()),
+                ("context", context),
+                ("first", &format!("{first:?}")),
+                ("second", &format!("{second:?}")),
+            ],
+        ),
+        W::UnknownCommand {
+            context,
+            key,
+            command,
+        } => crate::i18n::tf(
+            lang,
+            "cfgw.unknown_command",
+            &[
+                ("context", context),
+                ("key", key),
+                ("command", &format!("{command:?}")),
+            ],
+        ),
+    }
+}
+
+/// A document error as shown: the file-state errors in `lang`, an OS error as the system words it.
+pub fn doc_error(lang: Lang, e: &vr_core::DocError) -> String {
+    use vr_core::DocError;
+    match e {
+        DocError::Io(e) => e.to_string(),
+        DocError::Binary => crate::i18n::t(lang, "doc.binary").into(),
+        DocError::PermissionDenied(p) => {
+            crate::i18n::tf(lang, "doc.permission_denied", &[("path", &p.display())])
+        }
+        DocError::NotUtf8ReadOnly => crate::i18n::t(lang, "doc.not_utf8").into(),
+        DocError::ChangedOnDisk => crate::i18n::t(lang, "doc.changed").into(),
+        DocError::NoPath => crate::i18n::t(lang, "doc.no_path").into(),
+        DocError::NotLocal => crate::i18n::t(lang, "doc.not_local").into(),
+    }
+}
+
+/// `one` for a count of 1, else `other`; the caller builds both with literal keys, so the source
+/// scan sees each key (the languages without plural forms hold the same text twice).
+pub fn pick(n: usize, one: String, other: String) -> String {
+    if n == 1 { one } else { other }
 }
 
 /// The text of `key` in `lang` with its `{name}` placeholders filled from `args`.

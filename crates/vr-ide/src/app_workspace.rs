@@ -10,9 +10,8 @@ use vr_core::{DiskVersion, Document};
 
 use crate::app::{App, RootInfo};
 use crate::commands;
-use crate::commands::app::{DISCARD, SAVE_ALL};
 use crate::commands::dialog::DialogAction;
-use crate::commands::file::{CANCEL, SaveOutcome, save_doc};
+use crate::commands::file::{SaveOutcome, save_doc};
 use crate::folder_picker::{FolderPicker, PickFor, PickOutcome, start_dir};
 use crate::ui::dialog::{ConfirmDialog, DialogWidget};
 use crate::workspace::{Root, RootId, Workspace, WorkspaceError};
@@ -21,12 +20,6 @@ use crate::workspace::{Root, RootId, Workspace, WorkspaceError};
 /// A local disk answers well within it, so the result (or the error under the F1 input)
 /// comes at once; a hung mount leaves the UI responsive and the result comes later.
 pub const JOB_WAIT: Duration = Duration::from_millis(300);
-
-/// The open-sessions question's button that goes on with the switch.
-pub const CONTINUE: &str = "Continue";
-
-/// The D31 question's button that puts a nested (or holding) folder in place of roots.
-pub const REPLACE: &str = "Replace";
 
 /// `p` lies in one of the replaced roots `gone` and not in the folder `new` replacing them.
 fn leaves_with(p: &Path, gone: &[PathBuf], new: &Path) -> bool {
@@ -67,7 +60,7 @@ impl App {
     /// entry point both reach. Opens the folder picker popup; the folder picked opens as the
     /// workspace with the `/ws open` rules ([`App::answer_folder_picker`]).
     pub fn add_workspace_action(&mut self) {
-        self.open_folder_picker("Add Workspace", PickFor::OpenWorkspace);
+        self.open_folder_picker(self.t("ws.add_workspace_title"), PickFor::OpenWorkspace);
     }
 
     /// Opens the folder picker popup (AC-8) in the parent of the active workspace folder,
@@ -111,7 +104,7 @@ impl App {
             // recent list and the index start are all its own.
             PickFor::OpenWorkspace => {
                 if let Err(e) = self.open_folder_or_workspace(path) {
-                    self.error(format!("Add workspace: {e}"));
+                    self.error(self.tf("ws.add_failed", &[("error", &e.message(self.lang()))]));
                 }
             }
             PickFor::AiAddFolder { tool, account } => {
@@ -135,24 +128,22 @@ impl App {
                 let _ = tx.send(work());
             });
         if let Err(e) = spawned {
-            self.error(format!("{what}: cannot start a thread: {e}"));
+            self.error(self.tf("ws.no_thread", &[("what", &what), ("error", &e)]));
             return None;
         }
         // A request made while another waits replaces it; the user was promised the old
         // one, so say it will not come (D292).
         if let Some(old) = self.ws_job.take() {
-            self.info(format!("{} cancelled by {what}", old.what));
+            self.info(self.tf("ws.cancelled_by", &[("old", &old.what), ("what", &what)]));
         }
         match rx.recv_timeout(self.ws_job_wait) {
             Ok(done) => Some(done),
             Err(RecvTimeoutError::Disconnected) => {
-                self.error(format!("{what}: the check stopped"));
+                self.error(self.tf("ws.check_stopped", &[("what", &what)]));
                 None
             }
             Err(RecvTimeoutError::Timeout) => {
-                self.info(format!(
-                    "{what}: waiting for the file system; it is applied when it answers"
-                ));
+                self.info(self.tf("ws.waiting_fs", &[("what", &what)]));
                 self.ws_job = Some(WsJob {
                     what,
                     rx,
@@ -180,7 +171,7 @@ impl App {
                 Err(TryRecvError::Disconnected) => {
                     let what = job.what.clone();
                     self.ws_job = None;
-                    self.error(format!("{what}: the check stopped"));
+                    self.error(self.tf("ws.check_stopped", &[("what", &what)]));
                     return;
                 }
             }
@@ -196,7 +187,7 @@ impl App {
             JobDone::Open(r) => self.finish_open(r),
         };
         if let Err(e) = result {
-            self.warn(format!("workspace: {e}"));
+            self.warn(self.tf("ws.error", &[("error", &e.message(self.lang()))]));
         }
         self.dirty = true;
     }
@@ -209,13 +200,16 @@ impl App {
         let target = path.to_path_buf();
         #[cfg(test)]
         let gate = self.ws_check_gate.take();
-        let done = self.run_ws_job(format!("Add Folder {}", path.display()), move || {
-            #[cfg(test)]
-            if let Some(g) = gate {
-                let _ = g.recv_timeout(Duration::from_secs(20));
-            }
-            JobDone::Add(Workspace::check_folder(&target, &roots))
-        })?;
+        let done = self.run_ws_job(
+            self.tf("ws.job_add_folder", &[("path", &path.display())]),
+            move || {
+                #[cfg(test)]
+                if let Some(g) = gate {
+                    let _ = g.recv_timeout(Duration::from_secs(20));
+                }
+                JobDone::Add(Workspace::check_folder(&target, &roots))
+            },
+        )?;
         match done {
             JobDone::Add(r) => self.finish_add(r).transpose(),
             JobDone::Open(_) => None,
@@ -242,7 +236,7 @@ impl App {
         self.roots_changed();
         self.remember_first_folder();
         if let Some(r) = self.workspace.get(id) {
-            let msg = format!("workspace: added {}", r.name);
+            let msg = self.tf("ws.added", &[("name", &r.name)]);
             self.info(msg);
         }
         Ok(Some(id))
@@ -260,14 +254,21 @@ impl App {
         let shown = new.display();
         let message = match gone.as_slice() {
             [(root, path)] if new.starts_with(path) => {
-                format!("{shown} is inside workspace folder {root}. Replace {root} with {shown}?")
+                self.tf("ws.nested_inside", &[("shown", &shown), ("root", &root)])
             }
             roots => {
                 let names: Vec<&str> = roots.iter().map(|(n, _)| n.as_str()).collect();
-                format!("Replace {} with {shown}?", names.join(", "))
+                self.tf(
+                    "ws.nested_replace",
+                    &[("names", &names.join(", ")), ("shown", &shown)],
+                )
             }
         };
-        let mut dialog = ConfirmDialog::new("Add Folder", message, &[REPLACE, CANCEL]);
+        let mut dialog = ConfirmDialog::new(
+            self.t("ws.add_folder_title"),
+            message,
+            &[self.t("dialog.replace"), self.t("dialog.cancel")],
+        );
         dialog.selected = 1;
         dialog.note = self.nested_sessions_note(&new);
         self.open_dialog(
@@ -304,32 +305,66 @@ impl App {
     /// "Replacing closes terminal sh and AI session gemini." or `None` when nothing closes.
     fn nested_sessions_note(&self, new: &Path) -> Option<String> {
         let (terminals, sessions) = self.nested_sessions(new);
-        let named = |n: usize, one: &str, many: &str, names: Vec<String>| match n {
-            0 => None,
-            1 => Some(format!("{one} {}", names.join(", "))),
-            _ => Some(format!("{many} {}", names.join(", "))),
-        };
+        let names = |n: Vec<String>| n.join(", ");
         let parts: Vec<String> = [
-            named(
-                terminals.len(),
-                "terminal",
-                "terminals",
-                terminals
-                    .iter()
-                    .map(|&i| self.terminal.tabs[i].title())
-                    .collect(),
-            ),
-            named(
-                sessions.len(),
-                "AI session",
-                "AI sessions",
-                sessions.iter().map(|&i| self.ai.label(i)).collect(),
-            ),
+            match terminals.len() {
+                0 => None,
+                1 => Some(
+                    self.tf(
+                        "ws.nested_terminal_one",
+                        &[(
+                            "names",
+                            &names(
+                                terminals
+                                    .iter()
+                                    .map(|&i| self.terminal.tabs[i].title())
+                                    .collect(),
+                            ),
+                        )],
+                    ),
+                ),
+                _ => Some(
+                    self.tf(
+                        "ws.nested_terminal_many",
+                        &[(
+                            "names",
+                            &names(
+                                terminals
+                                    .iter()
+                                    .map(|&i| self.terminal.tabs[i].title())
+                                    .collect(),
+                            ),
+                        )],
+                    ),
+                ),
+            },
+            match sessions.len() {
+                0 => None,
+                1 => Some(self.tf(
+                    "ws.nested_ai_one",
+                    &[(
+                        "names",
+                        &names(sessions.iter().map(|&i| self.ai.label(i)).collect()),
+                    )],
+                )),
+                _ => Some(self.tf(
+                    "ws.nested_ai_many",
+                    &[(
+                        "names",
+                        &names(sessions.iter().map(|&i| self.ai.label(i)).collect()),
+                    )],
+                )),
+            },
         ]
         .into_iter()
         .flatten()
         .collect();
-        (!parts.is_empty()).then(|| format!("Replacing closes {}.", parts.join(" and ")))
+        (!parts.is_empty()).then(|| {
+            self.tf(
+                "ws.replacing_closes",
+                &[("parts", &parts.join(self.t("ws.and")))],
+            )
+        })
     }
 
     /// Open files in a replaced root outside `new`, by index (they close with the replace).
@@ -348,7 +383,7 @@ impl App {
     /// Replace in the D31 question: the unsaved files that would close are asked about (Save
     /// all / Discard / Cancel, as a switch asks), then the roots are replaced.
     pub(crate) fn answer_replace_nested(&mut self, new: PathBuf) {
-        if !self.replace_allows_switch("Add Folder") {
+        if !self.replace_allows_switch(self.t("ws.add_folder_title")) {
             return;
         }
         let unsaved: Vec<String> = self
@@ -361,16 +396,19 @@ impl App {
             self.replace_nested_now(new);
             return;
         }
-        let message = format!(
-            "{} unsaved file(s) close with the replace: {}. Discard keeps a copy in the recovery folder.",
-            unsaved.len(),
-            unsaved.join(", ")
+        let message = self.tf(
+            "ws.unsaved_replace",
+            &[("n", &unsaved.len()), ("files", &unsaved.join(", "))],
         );
         self.open_dialog(
             DialogWidget::Confirm(ConfirmDialog::new(
-                "Add Folder",
+                self.t("ws.add_folder_title"),
                 message,
-                &[SAVE_ALL, DISCARD, CANCEL],
+                &[
+                    self.t("quit.save_all"),
+                    self.t("dialog.discard"),
+                    self.t("dialog.cancel"),
+                ],
             )),
             DialogAction::ReplaceNestedUnsaved(new),
         );
@@ -398,10 +436,7 @@ impl App {
                     if self.replace_nested_now(new) && !files.is_empty() {
                         let list: Vec<String> =
                             files.iter().map(|f| f.display().to_string()).collect();
-                        self.info(format!(
-                            "unsaved changes were kept in the recovery folder: {}",
-                            list.join(", ")
-                        ));
+                        self.info(self.tf("quit.kept", &[("files", &list.join(", "))]));
                     }
                 }
                 Err(e) => self.error(e),
@@ -420,7 +455,7 @@ impl App {
         let id = match next.replace_nested(new.clone()) {
             Ok(id) => id,
             Err(e) => {
-                self.warn(format!("Add Folder: {e}"));
+                self.warn(self.tf("ws.add_folder_error", &[("error", &e)]));
                 return false;
             }
         };
@@ -454,7 +489,10 @@ impl App {
             self.ai.picker = Some(crate::ai::picker::Picker::build(self, folder, None, back));
         }
         if let Some(r) = self.workspace.get(id) {
-            let msg = format!("workspace: replaced {} with {}", gone.join(", "), r.name);
+            let msg = self.tf(
+                "ws.replaced",
+                &[("gone", &gone.join(", ")), ("name", &r.name)],
+            );
             self.info(msg);
         }
         true
@@ -469,8 +507,8 @@ impl App {
         roots: Vec<PathBuf>,
     ) -> Result<(), WorkspaceError> {
         let what = match &file {
-            Some(f) => format!("Open Workspace {}", f.display()),
-            None => "Open Workspace".to_string(),
+            Some(f) => self.tf("ws.job_open_file", &[("path", &f.display())]),
+            None => self.t("ws.job_open").to_string(),
         };
         let Some(done) = self.run_ws_job(what, move || {
             JobDone::Open(match &file {
@@ -494,7 +532,7 @@ impl App {
         if crate::commands::slash::in_accounts(self, &path) {
             return Err(WorkspaceError::Private(path));
         }
-        let what = format!("Open Workspace {}", path.display());
+        let what = self.tf("ws.job_open_file", &[("path", &path.display())]);
         let Some(done) = self.run_ws_job(what, move || {
             JobDone::Open(Workspace::from_folder_or_file(&path))
         }) else {
@@ -512,12 +550,12 @@ impl App {
     ) -> Result<(), WorkspaceError> {
         let (ws, refused) = read?;
         for e in refused {
-            self.warn(format!("workspace: {e}"));
+            self.warn(self.tf("ws.error", &[("error", &e)]));
         }
         // The same folders and no file to read again: switching would only close the tabs.
         // A workspace file is still reopened, which takes its current version for /ws save.
         if ws.file().is_none() && ws.paths() == self.workspace.paths() {
-            let msg = format!("workspace: {} is already the open workspace", ws.label());
+            let msg = self.tf("ws.already_open", &[("label", &ws.label())]);
             self.info(msg);
             return Ok(());
         }
@@ -591,11 +629,15 @@ impl App {
     /// either step leaves everything as it was. Every tab, terminal and AI session is closed.
     /// Refused while a project replace writes files.
     pub fn open_workspace(&mut self, ws: Workspace) {
-        if !self.replace_allows_switch("Open Workspace") {
+        if !self.replace_allows_switch(self.t("ws.open_title")) {
             return;
         }
         if let Some(message) = self.sessions_closing_message() {
-            let mut dialog = ConfirmDialog::new("Open Workspace", message, &[CONTINUE, CANCEL]);
+            let mut dialog = ConfirmDialog::new(
+                self.t("ws.open_title"),
+                message,
+                &[self.t("ws.continue"), self.t("dialog.cancel")],
+            );
             dialog.selected = 1;
             self.open_dialog(
                 DialogWidget::Confirm(dialog),
@@ -610,27 +652,39 @@ impl App {
     /// AI session open, running or exited (an exited one still shows the old folder's output);
     /// `None` when there is none.
     fn sessions_closing_message(&self) -> Option<String> {
-        fn count(n: usize, one: &str, many: &str) -> Option<String> {
-            match n {
-                0 => None,
-                1 => Some(format!("1 {one}")),
-                n => Some(format!("{n} {many}")),
-            }
-        }
         let parts: Vec<String> = [
-            count(self.terminal.tabs.len(), "terminal", "terminals"),
-            count(self.ai.sessions.len(), "AI session", "AI sessions"),
+            match self.terminal.tabs.len() {
+                0 => None,
+                n => Some(crate::i18n::pick(
+                    n,
+                    self.tf("ws.count_terminal_one", &[("n", &n)]),
+                    self.tf("ws.count_terminal_other", &[("n", &n)]),
+                )),
+            },
+            match self.ai.sessions.len() {
+                0 => None,
+                n => Some(crate::i18n::pick(
+                    n,
+                    self.tf("ws.count_ai_one", &[("n", &n)]),
+                    self.tf("ws.count_ai_other", &[("n", &n)]),
+                )),
+            },
         ]
         .into_iter()
         .flatten()
         .collect();
-        (!parts.is_empty()).then(|| format!("Switching workspace closes {}.", parts.join(" and ")))
+        (!parts.is_empty()).then(|| {
+            self.tf(
+                "ws.switching_closes",
+                &[("parts", &parts.join(self.t("ws.and")))],
+            )
+        })
     }
 
     /// [`App::open_workspace`] once the terminals and AI sessions may close (Continue, or none
     /// open): the unsaved-files question, then the switch.
     pub(crate) fn open_workspace_closing_sessions(&mut self, ws: Workspace) {
-        if !self.replace_allows_switch("Open Workspace") {
+        if !self.replace_allows_switch(self.t("ws.open_title")) {
             return;
         }
         let unsaved: Vec<String> = self
@@ -638,25 +692,29 @@ impl App {
             .iter()
             .filter(|d| d.is_modified())
             .map(|d| {
-                d.path
-                    .as_deref()
-                    .map_or_else(|| "untitled".to_string(), |p| self.display_path(p))
+                d.path.as_deref().map_or_else(
+                    || self.t("file.untitled").to_string(),
+                    |p| self.display_path(p),
+                )
             })
             .collect();
         if unsaved.is_empty() {
             self.switch_workspace(ws);
             return;
         }
-        let message = format!(
-            "{} unsaved file(s): {}. Discard keeps a copy in the recovery folder.",
-            unsaved.len(),
-            unsaved.join(", ")
+        let message = self.tf(
+            "quit.unsaved",
+            &[("n", &unsaved.len()), ("files", &unsaved.join(", "))],
         );
         self.open_dialog(
             DialogWidget::Confirm(ConfirmDialog::new(
-                "Open Workspace",
+                self.t("ws.open_title"),
                 message,
-                &[SAVE_ALL, DISCARD, CANCEL],
+                &[
+                    self.t("quit.save_all"),
+                    self.t("dialog.discard"),
+                    self.t("dialog.cancel"),
+                ],
             )),
             DialogAction::OpenWorkspace(Box::new(ws)),
         );
@@ -666,7 +724,7 @@ impl App {
     /// modified file is saved (stops at a failure or a prompt). Discard: switches once the
     /// buffers are in the recovery folder; when that write fails nothing is discarded.
     pub(crate) fn answer_open_workspace(&mut self, ws: Workspace, button: usize) {
-        if !self.replace_allows_switch("Open Workspace") {
+        if !self.replace_allows_switch(self.t("ws.open_title")) {
             return;
         }
         match button {
@@ -686,10 +744,7 @@ impl App {
                         if !files.is_empty() {
                             let list: Vec<String> =
                                 files.iter().map(|f| f.display().to_string()).collect();
-                            self.info(format!(
-                                "unsaved changes were kept in the recovery folder: {}",
-                                list.join(", ")
-                            ));
+                            self.info(self.tf("quit.kept", &[("files", &list.join(", "))]));
                         }
                     }
                     Err(e) => self.error(e),
@@ -710,9 +765,15 @@ impl App {
     ) -> Result<(), String> {
         let shown = path.display();
         if let Some(p) = self.workspace.non_utf8_root() {
-            return Err(format!(
-                "{shown} not written: {}",
-                WorkspaceError::NotUtf8(p.to_path_buf())
+            return Err(self.tf(
+                "ws.not_written",
+                &[
+                    ("path", &shown),
+                    (
+                        "why",
+                        &WorkspaceError::NotUtf8(p.to_path_buf()).message(self.lang()),
+                    ),
+                ],
             ));
         }
         let fresh;
@@ -762,9 +823,12 @@ impl App {
         // TOML cannot hold such a path: the entry would fail the whole list's write (or
         // come back as another, missing folder), so this workspace is not listed.
         if let Some(p) = self.workspace.non_utf8_root() {
-            let msg = format!(
-                "recent workspaces: not listed; {}",
-                WorkspaceError::NotUtf8(p.to_path_buf())
+            let msg = self.tf(
+                "ws.recent_not_listed",
+                &[(
+                    "why",
+                    &WorkspaceError::NotUtf8(p.to_path_buf()).message(self.lang()),
+                )],
             );
             self.info(msg);
             return;
@@ -777,9 +841,9 @@ impl App {
         let (mut list, _) = vr_config::RecentWorkspaces::load(&file);
         list.push(entry);
         if let Err(e) = list.save(&file) {
-            self.warn(format!(
-                "recent workspaces: cannot write {}: {e}",
-                file.display()
+            self.warn(self.tf(
+                "ws.recent_write",
+                &[("path", &file.display()), ("error", &e)],
             ));
         }
         self.recent_workspaces = list;
@@ -849,9 +913,7 @@ impl App {
         if commands::search::quit_block(self).is_none() {
             return true;
         }
-        self.warn(format!(
-            "{action}: a replace is running; Esc in the find box cancels it"
-        ));
+        self.warn(self.tf("ws.replace_running", &[("action", &action)]));
         false
     }
 }

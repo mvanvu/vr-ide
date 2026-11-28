@@ -1,7 +1,7 @@
 //! `app.*` commands.
 
 use super::dialog::DialogAction;
-use super::file::{CANCEL, SaveOutcome, save_doc};
+use super::file::{SaveOutcome, save_doc};
 use super::registry::{CmdArgs, CmdResult, CommandSpec};
 use super::search::QuitBlock;
 use crate::app::App;
@@ -33,33 +33,34 @@ fn quit(app: &mut App, _: CmdArgs) -> CmdResult {
         .iter()
         .filter(|d| d.is_modified())
         .map(|d| {
-            d.path
-                .as_deref()
-                .map_or_else(|| "untitled".to_string(), |p| app.display_path(p))
+            d.path.as_deref().map_or_else(
+                || app.t("file.untitled").to_string(),
+                |p| app.display_path(p),
+            )
         })
         .collect();
     if unsaved.is_empty() {
         app.quit = true;
         return Ok(());
     }
-    let message = format!(
-        "{} unsaved file(s): {}. Discard keeps a copy in the recovery folder.",
-        unsaved.len(),
-        unsaved.join(", ")
+    let message = app.tf(
+        "quit.unsaved",
+        &[("n", &unsaved.len()), ("files", &unsaved.join(", "))],
     );
     app.open_dialog(
         DialogWidget::Confirm(ConfirmDialog::new(
-            "Quit",
+            app.t("quit.title"),
             message,
-            &[SAVE_ALL, DISCARD, CANCEL],
+            &[
+                app.t("quit.save_all"),
+                app.t("dialog.discard"),
+                app.t("dialog.cancel"),
+            ],
         )),
         DialogAction::Quit,
     );
     Ok(())
 }
-
-pub const SAVE_ALL: &str = "Save all";
-pub const DISCARD: &str = "Discard";
 
 /// Save all: quits once every modified file is saved (stops at a failure or a prompt).
 /// Discard: quits once the buffers are in the recovery folder (D57), and prints where after
@@ -84,10 +85,8 @@ pub fn answer_quit(app: &mut App, button: usize) {
                     if !files.is_empty() {
                         let list: Vec<String> =
                             files.iter().map(|f| f.display().to_string()).collect();
-                        app.exit_messages.push(format!(
-                            "unsaved changes were kept in the recovery folder: {}",
-                            list.join(", ")
-                        ));
+                        app.exit_messages
+                            .push(app.tf("quit.kept", &[("files", &list.join(", "))]));
                     }
                     app.quit = true;
                 }
@@ -108,7 +107,7 @@ fn quit_unblocked_for(app: &mut App, action: DialogAction) -> bool {
     match super::search::quit_block(app) {
         None => true,
         Some(QuitBlock::Replacing) => {
-            app.warn("Quit: a replace is running; Esc in the find box cancels it");
+            app.warn(app.t("quit.replace_running"));
             false
         }
         Some(QuitBlock::Stuck(file)) => {

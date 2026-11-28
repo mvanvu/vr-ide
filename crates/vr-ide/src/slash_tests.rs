@@ -107,39 +107,48 @@ fn registry_has_the_phase_1_commands_once() {
 
 #[test]
 fn parse_finds_the_command_and_its_argument() {
-    let (c, a) = parse("/run  echo hi ").unwrap();
+    let (c, a) = parse(crate::i18n::Lang::En, "/run  echo hi ").unwrap();
     assert_eq!((c.name, a.as_str()), ("run", "echo hi"));
-    let (c, a) = parse("/ws add ../x").unwrap();
+    let (c, a) = parse(crate::i18n::Lang::En, "/ws add ../x").unwrap();
     assert_eq!((c.name, a.as_str()), ("ws add", "../x"));
-    let (c, a) = parse("/q!").unwrap();
+    let (c, a) = parse(crate::i18n::Lang::En, "/q!").unwrap();
     assert_eq!((c.name, a.as_str()), ("q!", ""));
-    let (c, _) = parse("/q").unwrap();
+    let (c, _) = parse(crate::i18n::Lang::En, "/q").unwrap();
     assert_eq!(c.name, "q");
-    let (c, a) = parse("/theme dracula").unwrap();
+    let (c, a) = parse(crate::i18n::Lang::En, "/theme dracula").unwrap();
     assert_eq!((c.name, a.as_str()), ("theme", "dracula"));
 }
 
 #[test]
 fn parse_reports_bad_commands_and_arguments() {
     assert_eq!(
-        parse("/nope").unwrap_err(),
+        parse(crate::i18n::Lang::En, "/nope").unwrap_err(),
         "unknown command /nope (/help lists them)"
     );
     assert_eq!(
-        parse("/term").unwrap_err(),
+        parse(crate::i18n::Lang::En, "/term").unwrap_err(),
         "unknown command /term (/help lists them)"
     );
     assert_eq!(
-        parse("/reload now").unwrap_err(),
+        parse(crate::i18n::Lang::En, "/reload now").unwrap_err(),
         "/reload takes no argument"
     );
-    assert_eq!(parse("/run").unwrap_err(), "/run needs <command>");
-    assert_eq!(parse("/ws add   ").unwrap_err(), "/ws add needs <folder>");
     assert_eq!(
-        parse("/theme pink").unwrap_err(),
+        parse(crate::i18n::Lang::En, "/run").unwrap_err(),
+        "/run needs <command>"
+    );
+    assert_eq!(
+        parse(crate::i18n::Lang::En, "/ws add   ").unwrap_err(),
+        "/ws add needs <folder>"
+    );
+    assert_eq!(
+        parse(crate::i18n::Lang::En, "/theme pink").unwrap_err(),
         "/theme: pink is not one of synthwave, dracula, dark, light"
     );
-    assert_eq!(parse("/").unwrap_err(), "type a command (/help lists them)");
+    assert_eq!(
+        parse(crate::i18n::Lang::En, "/").unwrap_err(),
+        "type a command (/help lists them)"
+    );
 }
 
 // ---- the window ---------------------------------------------------------------------------
@@ -443,7 +452,9 @@ fn removed_commands_are_unknown_and_change_nothing() {
     use_sh(&mut app);
     for gone in ["/wrap", "/term new", "/term close"] {
         assert!(
-            parse(gone).unwrap_err().starts_with("unknown command"),
+            parse(crate::i18n::Lang::En, gone)
+                .unwrap_err()
+                .starts_with("unknown command"),
             "{gone}"
         );
         slash(&mut app, gone);

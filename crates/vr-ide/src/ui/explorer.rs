@@ -20,9 +20,6 @@ const IGNORED_MARK: &str = " ·";
 /// After the name of a workspace root whose folder is gone (W-2).
 const MISSING_MARK: &str = " (missing)";
 
-/// The empty explorer's first line while the workspace has no folder (AC-1).
-pub const NO_FOLDER_HINT: &str = "No folder open";
-
 pub fn render(buf: &mut Buffer, area: Rect, app: &mut App, theme: &Theme) {
     app.explorer.area = area;
     if area.width < 3 || area.height == 0 {
@@ -47,11 +44,17 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &mut App, theme: &Theme) {
         // No folder (AC-1): a short hint and the key of the welcome screen's button.
         let key = app
             .display_key(crate::ui::welcome::ADD_WORKSPACE_COMMAND)
-            .map_or_else(|| "/ws open".to_string(), |k| format!("{k}: add one"));
-        for (dy, (text, style)) in [(NO_FOLDER_HINT, theme.dim), (key.as_str(), theme.dim)]
-            .into_iter()
-            .enumerate()
-            .take(height)
+            .map_or_else(
+                || "/ws open".to_string(),
+                |k| app.tf("explorer.add_one", &[("key", &k)]),
+            );
+        for (dy, (text, style)) in [
+            (app.t("welcome.no_folder"), theme.dim),
+            (key.as_str(), theme.dim),
+        ]
+        .into_iter()
+        .enumerate()
+        .take(height)
         {
             buf.set_stringn(
                 area.x + 1,
