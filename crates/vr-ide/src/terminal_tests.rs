@@ -995,10 +995,25 @@ fn an_exited_terminal_shows_the_banner_and_enter_restarts_it() {
     wait_status(&app, TermStatus::Exited(3));
     let t = draw(&mut app, 80, 24);
     let text = frame_text(&t);
+    let exited = crate::i18n::tf(
+        crate::i18n::Lang::En,
+        "terminal.exit_long",
+        &[("code", &3), ("close_key", &"ctrl+w")],
+    );
+    assert!(text.contains(exited.trim()), "{text}");
+    // The Vietnamese screen holds no English.
+    app.settings.language = vr_config::UiLanguage::Vi;
+    let text = frame_text(&draw(&mut app, 80, 24));
     assert!(
-        text.contains("[process exited 3] — Enter to restart, ctrl+w to close"),
+        text.contains("[tiến trình đã thoát 3] — Enter để chạy lại, ctrl+w để đóng"),
         "{text}"
     );
+    assert!(
+        !text.contains("to restart") && !text.contains("process exited"),
+        "{text}"
+    );
+    app.settings.language = vr_config::UiLanguage::En;
+    let t = draw(&mut app, 80, 24);
     let bar = row_text(&t, app.layout.terminal.y);
     assert!(bar.contains("[3]"), "exit marker in the tab bar: {bar}");
     // Other keys do nothing; Enter restarts in the same tab.

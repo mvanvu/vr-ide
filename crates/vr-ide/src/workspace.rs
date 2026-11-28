@@ -58,6 +58,8 @@ pub enum WorkspaceError {
     /// A workspace keeps at least one root.
     LastRoot,
     UnknownRoot,
+    /// Nothing was given to open: no path, or none that could be taken.
+    NoFolder,
     /// A workspace file could not be read or written.
     File(String),
     /// The folder's path is not valid UTF-8: workspace files and the recent list (TOML)
@@ -90,6 +92,7 @@ impl fmt::Display for WorkspaceError {
             ),
             Self::LastRoot => write!(f, "the last folder of the workspace cannot be removed"),
             Self::UnknownRoot => write!(f, "that folder is no longer in the workspace"),
+            Self::NoFolder => write!(f, "no folder to open"),
             Self::File(m) => f.write_str(m),
             Self::NotUtf8(p) => write!(
                 f,
@@ -129,7 +132,7 @@ impl WorkspaceError {
             ),
             Self::LastRoot => tf(lang, "wserr.last_root", &[]),
             Self::UnknownRoot => tf(lang, "wserr.unknown_root", &[]),
-            Self::File(m) if m == "no folder to open" => tf(lang, "wserr.no_folder", &[]),
+            Self::NoFolder => tf(lang, "wserr.no_folder", &[]),
             Self::File(m) => m.clone(),
             Self::NotUtf8(p) => tf(lang, "wserr.not_utf8", &[("path", &p.display())]),
             Self::Private(p) => tf(lang, "wserr.private", &[("path", &p.display())]),
@@ -191,7 +194,7 @@ impl Workspace {
                 }
             }
         }
-        let ws = ws.ok_or_else(|| WorkspaceError::File("no folder to open".to_string()))?;
+        let ws = ws.ok_or(WorkspaceError::NoFolder)?;
         Ok((ws, refused))
     }
 

@@ -225,6 +225,20 @@ pub fn doc_error(lang: Lang, e: &vr_core::DocError) -> String {
     }
 }
 
+/// A sort key for a title: lowercase, with the Vietnamese accents and the stroke of đ removed,
+/// so "Đóng" sorts among the D's as a reader of that language expects (a plain byte order puts
+/// every accented first letter after Z). Other characters keep their lowercase form.
+pub fn sort_key(title: &str) -> String {
+    const FROM: &str = "àáảãạăằắẳẵặâầấẩẫậèéẻẽẹêềếểễệìíỉĩịòóỏõọôồốổỗộơờớởỡợùúủũụưừứửữựỳýỷỹỵđ";
+    const TO: &str = "aaaaaaaaaaaaaaaaaeeeeeeeeeeeiiiiiooooooooooooooooouuuuuuuuuuuyyyyyd";
+    let map: Vec<(char, char)> = FROM.chars().zip(TO.chars()).collect();
+    title
+        .chars()
+        .flat_map(char::to_lowercase)
+        .map(|c| map.iter().find(|(f, _)| *f == c).map_or(c, |&(_, t)| t))
+        .collect()
+}
+
 /// `one` for a count of 1, else `other`; the caller builds both with literal keys, so the source
 /// scan sees each key (the languages without plural forms hold the same text twice).
 pub fn pick(n: usize, one: String, other: String) -> String {

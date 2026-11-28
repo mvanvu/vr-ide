@@ -28,7 +28,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App, theme: &Theme) {
         return;
     }
     let close = first_key(app, "file.close");
-    if let Some(pos) = render_grid(buf, grid_area, &app.terminal, &close, theme)
+    if let Some(pos) = render_grid(buf, grid_area, &app.terminal, &close, app.lang(), theme)
         && focused
     {
         frame.set_cursor_position(pos);
@@ -310,6 +310,7 @@ pub(crate) fn render_grid(
     area: Rect,
     panel: &TerminalPanel,
     close_key: &str,
+    lang: crate::i18n::Lang,
     theme: &Theme,
 ) -> Option<(u16, u16)> {
     let Some(tab) = panel.active_tab() else {
@@ -323,10 +324,12 @@ pub(crate) fn render_grid(
         let row = Rect::new(area.x, y, area.width, 1);
         buf.set_style(row, theme.popup);
         // Both actions stay visible: the wording shortens before anything is cut.
+        let args: [(&str, &dyn std::fmt::Display); 2] =
+            [("code", &code), ("close_key", &close_key)];
         let forms = [
-            format!(" [process exited {code}] — Enter to restart, {close_key} to close"),
-            format!(" exited {code} · Enter restart · {close_key} close"),
-            format!(" exited {code} · Enter · {close_key}"),
+            crate::i18n::tf(lang, "terminal.exit_long", &args),
+            crate::i18n::tf(lang, "terminal.exit_mid", &args),
+            crate::i18n::tf(lang, "terminal.exit_short", &args),
         ];
         let text = forms.iter().find(|t| width_of(t) <= w).unwrap_or(&forms[2]);
         buf.set_stringn(area.x, y, text, w, theme.popup);

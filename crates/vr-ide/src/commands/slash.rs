@@ -1541,6 +1541,9 @@ pub(crate) fn apply_settings(app: &mut App, new: vr_config::Settings) {
         app.terminal.position = new.terminal_position;
         app.dirty = true;
     }
+    if old.language != new.language {
+        refresh_keys_tab(app);
+    }
     if hidden {
         app.run_command("explorer.toggle_hidden", CmdArgs::None);
     }
@@ -1636,6 +1639,14 @@ pub fn key_table(app: &App) -> String {
         out.push('\n');
     }
     out
+}
+
+/// Writes the key table again into an open `/keys` tab, so a language change reaches it.
+fn refresh_keys_tab(app: &mut App) {
+    let table = key_table(app);
+    if let Some(i) = app.views.iter().position(|v| v.title == Some(KEYS_TITLE)) {
+        app.docs[i].buffer = vr_core::Buffer::from_str(&table);
+    }
 }
 
 /// A read-only tab without a file holding [`key_table`]; a second `/keys` shows it again.

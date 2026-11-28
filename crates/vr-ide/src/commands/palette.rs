@@ -371,7 +371,13 @@ type TextOf = fn(&CommandSpec) -> &'static str;
 pub fn rank(query: &str, cmds: &[&CommandSpec]) -> Vec<(usize, Vec<usize>)> {
     if query.trim().is_empty() {
         let mut all: Vec<usize> = (0..cmds.len()).collect();
-        all.sort_by_key(|&i| (cmds[i].title, cmds[i].name));
+        all.sort_by_cached_key(|&i| {
+            (
+                crate::i18n::sort_key(cmds[i].title),
+                cmds[i].title,
+                cmds[i].name,
+            )
+        });
         return all.into_iter().map(|i| (i, Vec::new())).collect();
     }
     let mut best: HashMap<usize, (u32, Vec<usize>)> = HashMap::new();
@@ -398,6 +404,9 @@ pub fn rank(query: &str, cmds: &[&CommandSpec]) -> Vec<(usize, Vec<usize>)> {
         best.into_iter().map(|(i, (s, h))| (i, s, h)).collect();
     out.sort_by(|a, b| {
         b.1.cmp(&a.1)
+            .then_with(|| {
+                crate::i18n::sort_key(cmds[a.0].title).cmp(&crate::i18n::sort_key(cmds[b.0].title))
+            })
             .then_with(|| cmds[a.0].title.cmp(cmds[b.0].title))
     });
     out.into_iter().map(|(i, _, h)| (i, h)).collect()

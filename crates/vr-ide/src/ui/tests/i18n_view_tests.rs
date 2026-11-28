@@ -240,3 +240,47 @@ fn the_palette_chrome_speaks_vietnamese() {
         "{s}"
     );
 }
+
+/// The empty-query list in Vietnamese is in the order of that alphabet: Đ among the D's, not
+/// after Z.
+#[test]
+fn the_vietnamese_palette_lists_accented_titles_among_their_letters() {
+    let mut app = super::welcome_tests::welcome_app();
+    app.settings.language = UiLanguage::Vi;
+    key(&mut app, KeyCode::F(1));
+    let t = titles(&app);
+    let keys: Vec<String> = t.iter().map(|s| crate::i18n::sort_key(s)).collect();
+    assert!(keys.windows(2).all(|w| w[0] <= w[1]), "{t:?}");
+    let close = t.iter().position(|s| s.starts_with("Đóng")).expect("Đóng…");
+    let last = t.iter().rposition(|s| s.starts_with("Đ")).unwrap();
+    let z = t.iter().rposition(|s| s.starts_with('T')).unwrap();
+    assert!(close < z && last < t.len() - 1, "{t:?}");
+}
+
+#[test]
+fn the_sort_key_table_is_aligned() {
+    assert_eq!(crate::i18n::sort_key("Đóng Tệp ƯỞ"), "dong tep uo");
+}
+
+/// A `/keys` tab keeps up with the interface language.
+#[test]
+fn an_open_keys_tab_is_written_again_when_the_language_changes() {
+    let cfg = tempfile::tempdir().unwrap();
+    let mut app = app_with_config(cfg.path());
+    app.settings.language = UiLanguage::Vi;
+    run(&mut app, "/keys");
+    let heading = crate::i18n::t(crate::i18n::Lang::Vi, "slash.keys_heading");
+    assert!(
+        app.docs
+            .last()
+            .unwrap()
+            .buffer
+            .text()
+            .to_string()
+            .contains(heading)
+    );
+    run(&mut app, "/lang en");
+    let en = crate::i18n::t(crate::i18n::Lang::En, "slash.keys_heading");
+    let table = app.docs.last().unwrap().buffer.text().to_string();
+    assert!(table.contains(en) && !table.contains(heading), "{table}");
+}

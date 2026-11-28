@@ -36,8 +36,14 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App, theme: &Theme) {
         term::fit(app, grid);
         term::snapshot_active(app);
         let close = app.key_hint("file.close");
-        let cursor =
-            terminal_view::render_grid(frame.buffer_mut(), grid, &app.terminal, &close, theme);
+        let cursor = terminal_view::render_grid(
+            frame.buffer_mut(),
+            grid,
+            &app.terminal,
+            &close,
+            app.lang(),
+            theme,
+        );
         if let Some(pos) = cursor
             && term::has_keys(app)
         {
