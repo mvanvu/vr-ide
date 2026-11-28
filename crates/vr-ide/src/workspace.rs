@@ -3,8 +3,9 @@
 //! Roots are kept in the order they were added; the first one is the primary root (the
 //! explorer tree until it shows every root, the fallback of the active-root rule). Each
 //! root has a display name, its folder name, disambiguated with the parent folder when two
-//! roots share it. Roots are never nested: a folder inside (or around) a root is refused,
-//! the same folder twice (also through a link) is a duplicate.
+//! roots share it. Roots are never nested: a folder inside (or around) a root is refused by
+//! `add`, or replaces those roots when the user agrees (`replace_nested`, D31); the same
+//! folder twice (also through a link) is a duplicate.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -298,6 +299,47 @@ impl Workspace {
             self.roots.iter().map(|r| (r.path.clone(), r.name.as_str())),
         )?;
         Ok(self.push(canon))
+    }
+
+    /// The roots `canon` sits in or holds (compared as stored, like [`Workspace::add_checked`]):
+    /// what [`Workspace::replace_nested`] would replace. Empty for a repeat or an unrelated
+    /// folder.
+    pub fn overlapping(&self, canon: &Path) -> Vec<&Root> {
+        self.roots
+            .iter()
+            .filter(|r| {
+                r.path != canon && (canon.starts_with(&r.path) || r.path.starts_with(canon))
+            })
+            .collect()
+    }
+
+    /// Puts `canon` (from [`Workspace::check_folder`]) in place of the roots it sits in or
+    /// holds (D31), at the position of the first of them; the other roots keep their order.
+    /// A repeat is still refused, and a folder that overlaps no root is simply added.
+    pub fn replace_nested(&mut self, canon: PathBuf) -> Result<RootId, WorkspaceError> {
+        if let Some(r) = self.roots.iter().find(|r| r.path == canon) {
+            return Err(WorkspaceError::Duplicate {
+                path: canon,
+                root: r.name.clone(),
+            });
+        }
+        let gone: Vec<RootId> = self.overlapping(&canon).iter().map(|r| r.id).collect();
+        let Some(at) = self.roots.iter().position(|r| gone.contains(&r.id)) else {
+            return Ok(self.push(canon));
+        };
+        self.roots.retain(|r| !gone.contains(&r.id));
+        let id = RootId(self.next_id);
+        self.next_id += 1;
+        self.roots.insert(
+            at,
+            Root {
+                id,
+                path: canon,
+                name: String::new(),
+            },
+        );
+        self.rename();
+        Ok(id)
     }
 
     /// The first root whose path is not valid UTF-8: a workspace file or the recent list
@@ -657,5 +699,37 @@ mod tests {
             }
         );
         assert!(Workspace::from_file(&base.join("none.vr-workspace")).is_err());
+    }
+
+    /// D31: a nested folder takes its root's place, a holding one replaces every root in it
+    /// at the first one's place; a repeat is refused and an unrelated folder is appended.
+    #[test]
+    fn replace_nested_swaps_overlapping_roots_in_place() {
+        let (_d, base) = tmp();
+        let a = mkdir(&base.join("x/a"));
+        let o = mkdir(&base.join("o"));
+        let b = mkdir(&base.join("x/b"));
+        let sub = mkdir(&base.join("x/a/sub"));
+        let (mut ws, _) = Workspace::from_paths(&[a.clone(), o.clone(), b.clone()]).unwrap();
+
+        assert_eq!(ws.overlapping(&sub).len(), 1);
+        let id = ws.replace_nested(sub.clone()).unwrap();
+        assert_eq!(ws.paths(), [sub.clone(), o.clone(), b.clone()]);
+        assert_eq!(ws.get(id).unwrap().name, "sub");
+
+        let x = base.join("x");
+        let names: Vec<&str> = ws.overlapping(&x).iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, ["sub", "b"]);
+        ws.replace_nested(x.clone()).unwrap();
+        assert_eq!(ws.paths(), [x.clone(), o.clone()]);
+
+        assert!(matches!(
+            ws.replace_nested(o.clone()),
+            Err(WorkspaceError::Duplicate { .. })
+        ));
+        let lone = mkdir(&base.join("lone"));
+        assert!(ws.overlapping(&lone).is_empty());
+        ws.replace_nested(lone.clone()).unwrap();
+        assert_eq!(ws.paths(), [x, o, lone]);
     }
 }
