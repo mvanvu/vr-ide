@@ -27,6 +27,11 @@ free = "còn trống {size}"
 of_ram = "{pct}% RAM"
 monitor_linux_only = "theo dõi: chỉ có trên Linux"
 disk_na = "ổ đĩa: không rõ"
+calendar = "LỊCH"
+cal_weekdays = "T2 T3 T4 T5 T6 T7 CN"
+cal_new = "mùng 1"
+cal_full = "rằm"
+cal_month = "Tháng {m} · {y}"
 
 [status]
 mode_edit = "SỬA"

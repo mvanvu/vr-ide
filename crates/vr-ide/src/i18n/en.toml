@@ -29,6 +29,11 @@ free = "{size} free"
 of_ram = "{pct}% of RAM"
 monitor_linux_only = "monitor: Linux only"
 disk_na = "disk: n/a"
+calendar = "CALENDAR"
+cal_weekdays = "Mo Tu We Th Fr Sa Su"
+cal_new = "new moon"
+cal_full = "full moon"
+cal_month = "Month {m} · {y}"
 
 [status]
 mode_edit = "EDIT"

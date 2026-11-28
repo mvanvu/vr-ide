@@ -28,7 +28,7 @@ use vr_proto::limits::WATCH_ITEMS_MAX;
 use vr_proto::msg::{Event, FileStat, FsWire, Request, Stamp, WatchItem, WatchMode};
 
 use crate::error::{RemoteError, server_text};
-use crate::fs::{Shared, io_of, lock};
+use crate::fs::{Live, Shared, io_of, lock};
 use crate::session::{Canceller, Item, Stream};
 
 /// Events passed on per [`WINDOW`] before the rest of the window becomes one `Rescan` per root.
@@ -385,7 +385,7 @@ fn root_of(sh: &Shared, ev: &FsEvent) -> Option<PathBuf> {
         | FsEvent::Renamed(_, p) => p,
         FsEvent::Error(_) => return None,
     };
-    let (root, _) = sh.locate(p).ok()?;
+    let (root, _) = sh.root_of(p).ok()?;
     sh.path_of(root, b"")
 }
 
@@ -444,8 +444,8 @@ pub(crate) fn new_set(sh: &Arc<Shared>, tx: Sender<FsEvent>) -> RemoteWatchSet {
     RemoteWatchSet { sh: sh.clone(), id }
 }
 
-fn item_of(sh: &Shared, key: &ItemKey) -> Result<WatchItem, std::io::Error> {
-    let (root, rel) = sh.locate(&key.0).map_err(|u| u.io(&key.0))?;
+fn item_of(sh: &Shared, live: &Live, key: &ItemKey) -> Result<WatchItem, std::io::Error> {
+    let (root, rel) = sh.locate(live, &key.0).map_err(|u| u.io(&key.0))?;
     Ok(WatchItem {
         root,
         rel,
@@ -453,16 +453,22 @@ fn item_of(sh: &Shared, key: &ItemKey) -> Result<WatchItem, std::io::Error> {
     })
 }
 
-fn send_set(sh: &Shared, add: Vec<WatchItem>, remove: Vec<WatchItem>) -> Result<(), RemoteError> {
-    sh.remote
-        .call(Request::WatchSet { add, remove }, sh.call_deadline())
+fn send_set(
+    sh: &Shared,
+    live: &Live,
+    add: Vec<WatchItem>,
+    remove: Vec<WatchItem>,
+) -> Result<(), RemoteError> {
+    live.call(Request::WatchSet { add, remove }, sh.call_deadline())
         .map(|_| ())
 }
 
 impl RemoteWatchSet {
     fn add(&mut self, p: &Path, mode: Mode) -> Result<(), WatchError> {
         let key: ItemKey = (p.to_path_buf(), mode);
-        let item = item_of(&self.sh, &key).map_err(|e| WatchError::Path(p.to_path_buf(), e))?;
+        let live = self.sh.live();
+        let item =
+            item_of(&self.sh, &live, &key).map_err(|e| WatchError::Path(p.to_path_buf(), e))?;
         ensure_stream(&self.sh).map_err(|e| WatchError::Path(p.to_path_buf(), io_of(e, p)))?;
         let first = {
             let mut st = lock(&self.sh.hub.st);
@@ -474,7 +480,7 @@ impl RemoteWatchSet {
             }
             first
         };
-        if first && let Err(e) = send_set(&self.sh, vec![item], Vec::new()) {
+        if first && let Err(e) = send_set(&self.sh, &live, vec![item], Vec::new()) {
             self.release(&key, false);
             return Err(WatchError::Path(p.to_path_buf(), io_of(e, p)));
         }
@@ -508,10 +514,11 @@ impl RemoteWatchSet {
                 None => false,
             }
         };
+        let live = self.sh.live();
         if last
             && tell
-            && let Ok(item) = item_of(&self.sh, key)
-            && let Err(e) = send_set(&self.sh, Vec::new(), vec![item])
+            && let Ok(item) = item_of(&self.sh, &live, key)
+            && let Err(e) = send_set(&self.sh, &live, Vec::new(), vec![item])
         {
             tracing::debug!(error = %e, "watch remove failed");
         }
@@ -586,9 +593,13 @@ pub(crate) fn rearm(sh: &Arc<Shared>) -> Result<(), RemoteError> {
         st.counts.keys().cloned().collect()
     };
     ensure_stream(sh)?;
-    let items: Vec<WatchItem> = keys.iter().filter_map(|k| item_of(sh, k).ok()).collect();
+    let live = sh.live();
+    let items: Vec<WatchItem> = keys
+        .iter()
+        .filter_map(|k| item_of(sh, &live, k).ok())
+        .collect();
     for chunk in items.chunks(WATCH_ITEMS_MAX) {
-        send_set(sh, chunk.to_vec(), Vec::new())?;
+        send_set(sh, &live, chunk.to_vec(), Vec::new())?;
     }
     Ok(())
 }

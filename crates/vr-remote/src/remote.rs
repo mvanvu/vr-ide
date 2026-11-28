@@ -7,7 +7,7 @@
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStringExt;
 use std::path::PathBuf;
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
@@ -121,10 +121,13 @@ pub enum RemoteEvent {
     PtysLost(usize),
 }
 
+/// One event subscriber; it answers `false` once it is gone, and is then dropped.
+type Subscriber = Box<dyn Fn(&RemoteEvent) -> bool + Send>;
+
 struct Inner {
     info: HostInfo,
     link: Mutex<Link>,
-    subscribers: Mutex<Vec<Sender<RemoteEvent>>>,
+    subscribers: Mutex<Vec<Subscriber>>,
 }
 
 struct Link {
@@ -133,6 +136,38 @@ struct Link {
     /// ignored.
     generation: u64,
     state: LinkState,
+    /// PTY links started on this generation's session and not ended by an exit or a local
+    /// close: the ones a drop of that session loses (`PtysLost`).
+    ptys: usize,
+}
+
+/// Counts one live PTY link of a session generation until the link ends (see `Link::ptys`).
+pub(crate) struct PtyTicket {
+    inner: Weak<Inner>,
+    generation: u64,
+    armed: bool,
+}
+
+impl PtyTicket {
+    /// The link ended because the connection was lost: it stays counted for `PtysLost`.
+    pub(crate) fn lost(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PtyTicket {
+    /// The link ended any other way (exit, local close): it is no longer live.
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Some(inner) = self.inner.upgrade() {
+            let mut link = lock(&inner.link);
+            if link.generation == self.generation {
+                link.ptys = link.ptys.saturating_sub(1);
+            }
+        }
+    }
 }
 
 /// One connected host; cheap to clone.
@@ -160,6 +195,7 @@ impl Remote {
                 session: session.clone(),
                 generation: 0,
                 state,
+                ptys: 0,
             }),
             subscribers: Mutex::new(Vec::new()),
         });
@@ -178,8 +214,42 @@ impl Remote {
     /// A new receiver of every later event. Each call is its own subscriber.
     pub fn events(&self) -> Receiver<RemoteEvent> {
         let (tx, rx) = mpsc::channel();
-        lock(&self.inner.subscribers).push(tx);
+        self.subscribe(move |e| tx.send(e.clone()).is_ok());
         rx
+    }
+
+    /// Calls `f` with every later event until it returns `false` (supervisor use).
+    pub(crate) fn subscribe(&self, f: impl Fn(&RemoteEvent) -> bool + Send + 'static) {
+        lock(&self.inner.subscribers).push(Box::new(f));
+    }
+
+    /// The live session and its generation (a PTY start takes a [`PtyTicket`] for it; a request
+    /// built from root ids goes out only on the session it read them under, see `fs::Live`).
+    pub(crate) fn live_session(&self) -> Result<(Session, u64), RemoteError> {
+        let link = lock(&self.inner.link);
+        match link.state {
+            LinkState::Connected => Ok((link.session.clone(), link.generation)),
+            LinkState::Stalled
+            | LinkState::Reconnecting { .. }
+            | LinkState::LoginNeeded
+            | LinkState::Failed(_)
+            | LinkState::Closed => Err(RemoteError::Disconnected),
+        }
+    }
+
+    /// Counts a PTY link started on the session of `generation`. A ticket for a session that is
+    /// no longer the live, connected one counts nothing: its drop was already reported.
+    pub(crate) fn pty_ticket(&self, generation: u64) -> PtyTicket {
+        let mut link = lock(&self.inner.link);
+        let live = link.generation == generation && link.state == LinkState::Connected;
+        if live {
+            link.ptys += 1;
+        }
+        PtyTicket {
+            inner: Arc::downgrade(&self.inner),
+            generation,
+            armed: live,
+        }
     }
 
     /// The live session, or `Disconnected` at once in any state other than `Connected`.
@@ -220,12 +290,12 @@ impl Remote {
     }
 
     /// Installs a fresh session after a reconnect (supervisor use).
-    #[allow(dead_code)]
     pub(crate) fn replace_session(&self, session: Session) {
         let generation = {
             let mut link = lock(&self.inner.link);
             link.generation += 1;
             link.session = session.clone();
+            link.ptys = 0;
             link.generation
         };
         watch(&self.inner, &session, generation);
@@ -233,31 +303,44 @@ impl Remote {
     }
 
     /// Sends `e` to every live subscriber.
-    #[allow(dead_code)]
     pub(crate) fn emit(&self, e: RemoteEvent) {
         emit(&self.inner, e);
     }
 }
 
 fn emit(inner: &Inner, e: RemoteEvent) {
-    lock(&inner.subscribers).retain(|tx| tx.send(e.clone()).is_ok());
+    lock(&inner.subscribers).retain(|f| f(&e));
 }
 
+/// `generation` is that of the session reporting `s`, `None` for the supervisor's own states.
 fn set_state(inner: &Inner, generation: Option<u64>, s: LinkState) {
-    let changed = {
+    let (changed, lost) = {
         let mut link = lock(&inner.link);
-        if generation.is_some_and(|g| g != link.generation) || link.state == s {
-            false
-        } else if link.state == LinkState::Closed {
-            // Closed is final: a late report of the old session must not reopen it.
-            false
+        if generation.is_some_and(|g| g != link.generation) {
+            (false, 0)
         } else {
-            link.state = s.clone();
-            true
+            // The live session ended other than by the user's close: every PTY link still
+            // counted ends with `ConnectionLost` now (D32), reported once with the drop.
+            let lost = match (&s, generation) {
+                (LinkState::Stalled | LinkState::Failed(_), Some(_)) => {
+                    std::mem::take(&mut link.ptys)
+                }
+                _ => 0,
+            };
+            if link.state == s || link.state == LinkState::Closed {
+                // Closed is final: a late report of the old session must not reopen it.
+                (false, lost)
+            } else {
+                link.state = s.clone();
+                (true, lost)
+            }
         }
     };
     if changed {
         emit(inner, RemoteEvent::StateChanged(s));
+    }
+    if lost > 0 {
+        emit(inner, RemoteEvent::PtysLost(lost));
     }
 }
 

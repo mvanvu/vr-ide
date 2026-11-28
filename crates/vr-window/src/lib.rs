@@ -9,7 +9,7 @@ mod font;
 pub mod input;
 mod palette;
 
-pub use backend::{CursorShape, GridLayout, PixelBackend, Preedit};
+pub use backend::{CursorShape, GridLayout, PixelBackend, Preedit, cell_width};
 pub use canvas::{Canvas, PixelRect};
 pub use font::{
     CellMetrics, FontConfig, FontError, FontSet, GlyphImage, GlyphStyle, system_font_system,
