@@ -108,6 +108,9 @@ pub struct TermTab {
     pub ssh: Option<super::ssh::Session>,
     /// The folder the shell was started in (a restored session reopens an exited one there).
     pub cwd: Option<PathBuf>,
+    /// An account's login running in this tab (D64) and its hold on the account (SEC-37): a
+    /// removal is refused until the program exits ([`release_login_holds`]) or the tab closes.
+    pub login: Option<(String, crate::ai::accounts::AccountLock)>,
 }
 
 impl TermTab {
@@ -123,6 +126,7 @@ impl TermTab {
             fake_title: title.to_string(),
             ssh: None,
             cwd: None,
+            login: None,
         }
     }
 
@@ -290,6 +294,7 @@ impl TermTab {
             fake_title: String::new(),
             ssh: None,
             cwd: None,
+            login: None,
         }
     }
 
@@ -890,6 +895,7 @@ pub(crate) fn push_tab(
         fake_title: String::new(),
         ssh,
         cwd: None,
+        login: None,
     });
     if !activate {
         return;
@@ -1103,6 +1109,7 @@ fn spawn_size(app: &App) -> (u16, u16) {
 /// to it. True when the panel must be redrawn.
 pub fn refresh(app: &mut App) -> bool {
     let mut changed = super::ssh::poll(app);
+    release_login_holds(app);
     let p = &mut app.terminal;
     for (i, tab) in p.tabs.iter_mut().enumerate() {
         if !tab.output.swap(false, Ordering::AcqRel) {
@@ -1121,6 +1128,16 @@ pub fn refresh(app: &mut App) -> bool {
         changed |= p.visible;
     }
     changed
+}
+
+/// Lets go of the account holds of login tabs whose program has exited (SEC-37), so that the
+/// account can be removed; a closed tab drops its hold with it.
+pub fn release_login_holds(app: &mut App) {
+    for tab in &mut app.terminal.tabs {
+        if tab.login.is_some() && !tab.running() {
+            tab.login = None;
+        }
+    }
 }
 
 /// Gives every terminal the panel's grid size (after each layout change; a no-op when equal).

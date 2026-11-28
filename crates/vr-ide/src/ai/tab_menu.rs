@@ -26,10 +26,10 @@ pub enum Row {
     Info(String),
     /// A rule between the parts.
     Rule,
-    /// One named account of the tab's tool and its last known usage (`name` is `None` only for
-    /// the tool's own config, which is never listed: D63).
+    /// One named account of the tab's tool and its last known usage (the tool's own config is
+    /// never listed: D63).
     Account {
-        name: Option<String>,
+        name: String,
         current: bool,
         usage: String,
     },
@@ -81,7 +81,7 @@ impl Menu {
         self.rows
             .iter()
             .filter_map(|r| match r {
-                Row::Account { name, .. } => Some(width_of(CURRENT) + width_of(label(name))),
+                Row::Account { name, .. } => Some(width_of(CURRENT) + width_of(name)),
                 _ => None,
             })
             .max()
@@ -178,11 +178,6 @@ pub const REMOVE: &str = "Remove account…";
 pub const RENAME: &str = "Rename…";
 pub const CLOSE: &str = "Close";
 
-/// An account's name in the menu.
-pub fn label(name: &Option<String>) -> &str {
-    name.as_deref().unwrap_or(accounts::DEFAULT)
-}
-
 /// `5h 63% · wk 41%`: an account row's usage; the windows not reported are left out.
 pub fn short_usage(u: &usage::Usage) -> Option<String> {
     let parts: Vec<String> = [("5h", u.five_hour), ("wk", u.seven_day)]
@@ -223,16 +218,13 @@ pub fn open(app: &mut App, i: usize, at: (u16, u16)) {
         .filter(|_| accounts::var_for(&tool).is_some())
     {
         let known = app.ai.state_writes.load(state);
-        let names: Vec<Option<String>> = accounts::for_tool(state, &tool)
-            .into_iter()
-            .map(Some)
-            .collect();
+        let names = accounts::for_tool(state, &tool);
         if !names.is_empty() {
             rows.push(Row::Rule);
         }
         let any = !names.is_empty();
         for name in names {
-            let current = name == s.account;
+            let current = s.account.as_deref() == Some(name.as_str());
             let usage = if !reports {
                 String::new()
             } else {
@@ -280,16 +272,16 @@ pub fn open(app: &mut App, i: usize, at: (u16, u16)) {
 fn account_usage(
     app: &App,
     s: &super::AiSession,
-    name: &Option<String>,
+    name: &str,
     known: &std::collections::BTreeMap<String, limits::AccountState>,
     now: i64,
     zone: &Zone,
 ) -> String {
-    let key = limits::state_key(&s.tool, name.as_deref());
+    let key = limits::state_key(&s.tool, Some(name));
     let own = s
         .usage
         .as_ref()
-        .filter(|u| *name == s.account && has_windows(u));
+        .filter(|u| s.account.as_deref() == Some(name) && has_windows(u));
     let last = own.or_else(|| key.as_ref().and_then(|k| app.ai.account_usage.get(k)));
     if let Some(text) = last.and_then(short_usage) {
         return text;
@@ -327,7 +319,7 @@ fn choose(app: &mut App, i: usize) {
         // D65: at once, busy or not; nothing is asked.
         Row::Account { name, .. } => {
             let now = app.now();
-            switch_now(app, at, name, now);
+            switch_now(app, at, Some(name), now);
         }
         Row::Remove => open_remove(app, at, pointer),
         Row::RemoveAccount(name) => {

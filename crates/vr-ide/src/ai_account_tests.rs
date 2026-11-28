@@ -304,6 +304,52 @@ fn add_account_creates_the_folder_and_starts_on_it() {
     assert!(flat.contains(&format!("CXH:{}|", cx.display())), "{text}");
 }
 
+/// SEC-37 (A1 review): while an account's login runs in its terminal tab, Remove is refused and
+/// names that tab; once the login program exits, or its tab is closed, the removal goes through.
+#[test]
+fn remove_is_refused_while_the_login_tab_runs() {
+    let mut e = setup();
+    let add = |e: &mut Env, name: &str| {
+        e.app.run_command("ai.new", CmdArgs::None);
+        select_add(&mut e.app, "claude");
+        press(&mut e.app, KeyCode::Enter);
+        type_text(&mut e.app, name);
+        press(&mut e.app, KeyCode::Enter);
+        let at = e.app.terminal.tabs.len() - 1;
+        term_wait(&e.app, at, |s| s.contains("CXH:"));
+    };
+    add(&mut e, "personal");
+    let folder = e.state.join("accounts/personal");
+    let refused = "Not removed: the login of personal runs in terminal tab 1; finish it or close \
+                   the tab first";
+    crate::ai::ask_remove_account(&mut e.app, "claude", "personal");
+    assert!(e.app.dialog.is_none(), "not even asked");
+    crate::ai::answer_remove_account(&mut e.app, "personal");
+    let seen = notices(&e.app);
+    assert_eq!(seen.iter().filter(|n| *n == refused).count(), 2, "{seen:?}");
+    assert!(folder.is_dir());
+    assert_eq!(accounts::for_tool(&e.state, "claude"), ["personal"]);
+    // The login program ends (EOF to the agent's `cat`): its hold goes with it.
+    e.app.terminal.tabs[0].write(b"\x04").unwrap();
+    let deadline = Instant::now() + WAIT;
+    while e.app.terminal.tabs[0].running() {
+        assert!(Instant::now() < deadline, "login did not exit");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    crate::ai::answer_remove_account(&mut e.app, "personal");
+    assert!(!folder.exists(), "{:?}", notices(&e.app));
+    // A closed login tab lets go too.
+    add(&mut e, "second");
+    let closed = e.app.terminal.tabs.remove(1);
+    closed.close_later();
+    crate::ai::answer_remove_account(&mut e.app, "second");
+    assert!(
+        accounts::for_tool(&e.state, "claude").is_empty(),
+        "{:?}",
+        notices(&e.app)
+    );
+}
+
 /// What terminal tab `i` shows once `want` holds.
 fn term_wait(app: &App, i: usize, want: impl Fn(&str) -> bool) -> String {
     let deadline = Instant::now() + WAIT;
@@ -521,7 +567,9 @@ fn remove_account_asks_refuses_while_in_use_and_deletes_only_it() {
 
 /// AC-12, SEC-18: restore reopens each session on its own account; a missing, unsafe, invalid
 /// or reserved account is not reopened, one notice each, never on Default; a wide folder is made
-/// private before use.
+/// private before use. D71: tabs saved on the tool's own config are not reopened once the tool
+/// has accounts; one warning names them all with the accounts to pick. D72: no id, no
+/// `--continue`.
 #[test]
 fn restore_reopens_on_the_same_account_or_not_at_all() {
     let mut e = setup();
@@ -547,29 +595,23 @@ fn restore_reopens_on_the_same_account_or_not_at_all() {
             s("claude", Some("Default")),
             s("claude", Some("cx")),
             s("gemini", Some("work")),
+            s("codex", None),
         ],
         ..Default::default()
     };
     crate::ai::restore::restore(&mut e.app, &state);
-    assert_eq!(e.app.ai.sessions.len(), 3, "{:?}", notices(&e.app));
+    assert_eq!(e.app.ai.sessions.len(), 2, "{:?}", notices(&e.app));
     assert_eq!(e.app.ai.label(0), "claude@work");
-    assert_eq!(e.app.ai.label(1), "claude");
-    assert_eq!(e.app.ai.label(2), "claude@alt");
+    assert_eq!(e.app.ai.label(1), "claude@alt");
     assert_eq!(ccd(&e.app, 0), format!("{}|", work.display()));
-    assert_eq!(
-        ccd(&e.app, 1),
-        inherited("CLAUDE_CONFIG_DIR"),
-        "default: no variable"
-    );
-    assert_eq!(ccd(&e.app, 2), format!("{}|", alt.display()));
+    assert_eq!(ccd(&e.app, 1), format!("{}|", alt.display()));
     let text = wait_for(&e.app, 0, |s| s.contains("ARGV:"));
     assert!(
-        text.replace('\n', "").contains(&format!(
-            "ARGV:--settings|{}|--continue|",
-            settings_of(&e.app, 0)
-        )),
-        "{text}"
+        text.replace('\n', "")
+            .contains(&format!("ARGV:--settings|{}|CCD", settings_of(&e.app, 0))),
+        "no id with accounts: a new conversation, never --continue (D72): {text}"
     );
+    let shown = crate::git::home_relative(&root);
     assert_eq!(
         std::fs::metadata(&work).unwrap().mode() & 0o777,
         0o700,
@@ -578,17 +620,23 @@ fn restore_reopens_on_the_same_account_or_not_at_all() {
     assert_eq!(
         notices(&e.app),
         [
-            "Not reopened: claude@old-team, account folder missing (no fallback)",
-            "Not reopened: claude@../x, account name invalid (no fallback)",
-            "Not reopened: claude@Default, account name invalid (no fallback)",
-            "Not reopened: claude@cx, account belongs to codex (no fallback)",
-            "Not reopened: gemini@work, gemini cannot use accounts (no fallback)",
+            "claude@work: conversation id not known; started a new conversation".to_string(),
+            "claude@alt: conversation id not known; started a new conversation".to_string(),
+            "Not reopened: claude@old-team, account folder missing (no fallback)".to_string(),
+            "Not reopened: claude@../x, account name invalid (no fallback)".to_string(),
+            "Not reopened: claude@Default, account name invalid (no fallback)".to_string(),
+            "Not reopened: claude@cx, account belongs to codex (no fallback)".to_string(),
+            "Not reopened: gemini@work, gemini cannot use accounts (no fallback)".to_string(),
+            format!(
+                "Not reopened: claude in {shown} ran on claude's own config; pick an account: \
+                 @alt, @work; codex in {shown} ran on codex's own config; pick an account: @cx"
+            ),
         ]
     );
     // The saved state keeps each account.
     let saved = crate::ai::restore::capture(&e.app);
     let kept: Vec<&str> = saved.sessions.iter().map(|s| s.account.as_str()).collect();
-    assert_eq!(kept, ["work", "", "alt"]);
+    assert_eq!(kept, ["work", "alt"]);
 }
 
 /// Restart of an exited session on an account whose folder went away is refused, not run on

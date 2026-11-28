@@ -705,10 +705,7 @@ pub fn open_tool(app: &mut App, arg: &str) -> Result<(), String> {
         return Err(format!("/ai: {}", crate::app::NO_FOLDER));
     }
     let tool = find_tool(app, name)?;
-    let named = match app.ai.state_dir.as_deref() {
-        Some(s) if picker::supports_accounts(&tool.name) => accounts::for_tool(s, &tool.name),
-        _ => Vec::new(),
-    };
+    let named = named_accounts(app, &tool.name);
     // With accounts, a start names one (D63): never the tool's own config by omission.
     if account.is_none() && !named.is_empty() {
         let list: Vec<String> = named.iter().map(|n| format!("@{n}")).collect();
@@ -1120,15 +1117,16 @@ fn restart(app: &mut App) {
         },
         _ => None,
     };
+    let with_accounts = !named_accounts(app, &name).is_empty();
     let result = find_tool(app, &name).and_then(|tool| {
         // SEC-31: the known conversation, not the folder's latest one.
         let start = if fresh {
             spawn::Start::Mode(StartMode::New)
         } else {
-            spawn::again(&tool, id.as_deref())
+            spawn::again(&tool, id.as_deref(), with_accounts)
         };
-        let unknown =
-            start == spawn::Start::Mode(StartMode::New) && (fresh || spawn::new_without_id(&tool));
+        let unknown = start == spawn::Start::Mode(StartMode::New)
+            && (fresh || spawn::new_without_id(&tool, with_accounts));
         start_program(app, &tool, account.as_deref(), start, &root).map(|r| {
             let by_id = matches!(start, spawn::Start::Id(_));
             (r, start.mode(), by_id, unknown)
@@ -1282,6 +1280,14 @@ fn add_account(app: &mut App) {
     }
 }
 
+/// The named accounts of `tool` (D63): once there is one, the tool's own config is offered nowhere.
+pub(crate) fn named_accounts(app: &App, tool: &str) -> Vec<String> {
+    match app.ai.state_dir.as_deref() {
+        Some(s) if picker::supports_accounts(tool) => accounts::for_tool(s, tool),
+        _ => Vec::new(),
+    }
+}
+
 /// D64: the tool's own login for account `name` in a new terminal tab of the panel, started in
 /// `root`: the tool's program (found as a session's is, SEC-8) with its fixed login words
 /// ([`accounts::login`]), the account's variable in that tab's environment only (SEC-18), no
@@ -1298,6 +1304,10 @@ fn login_tab(
     let program = spawn::resolve(&tool.command, path.as_deref())
         .ok_or_else(|| format!("{} not on PATH (ai_tools in settings)", tool.name))?;
     share_history(app, &tool.name, Some(name));
+    // SEC-37: held for as long as the login runs, so the folder cannot be removed under it
+    // (taken after the history link, which needs the account to itself).
+    let state = app.ai.state_dir.clone().ok_or("no state folder")?;
+    let hold = accounts::hold(&state, name)?;
     let mut env = Vec::new();
     if let Some(p) = &path {
         env.push((OsString::from("PATH"), spawn::absolute_path(p)));
@@ -1320,14 +1330,26 @@ fn login_tab(
     term::push_tab(app, t, program, output, None, true);
     if let Some(tab) = app.terminal.tabs.last_mut() {
         tab.cwd = Some(root.to_path_buf());
+        tab.login = Some((name.to_string(), hold));
     }
     term::reveal(app);
     Ok(hint)
 }
 
 /// Why account `name` cannot be removed now: sessions are open on it (running or not; names are
-/// unique across tools).
+/// unique across tools), or its login runs in a terminal tab (SEC-37).
 fn account_busy(app: &App, name: &str) -> Option<String> {
+    if let Some(at) = app
+        .terminal
+        .tabs
+        .iter()
+        .position(|t| t.running() && t.login.as_ref().is_some_and(|(n, _)| n == name))
+    {
+        return Some(format!(
+            "Not removed: the login of {name} runs in terminal tab {}; finish it or close the tab first",
+            at + 1
+        ));
+    }
     let tabs: Vec<String> = app
         .ai
         .sessions
@@ -1374,6 +1396,7 @@ fn ask_remove_picked(app: &mut App) {
 /// Remove for account `name` of `tool` (the picker's Delete, the tab menu's Remove account…):
 /// asks first, Cancel selected (SEC-17), unless a session is open on it.
 pub(crate) fn ask_remove_account(app: &mut App, tool: &str, name: &str) {
+    term::release_login_holds(app);
     if let Some(why) = account_busy(app, name) {
         app.warn(why);
         return;
@@ -1417,6 +1440,7 @@ pub(crate) fn ask_remove_account(app: &mut App, tool: &str, name: &str) {
 /// Remove was chosen: checked again (a session may have started on it meanwhile), then the
 /// folder is deleted for good (SEC-17) and the picker lists what is left.
 pub fn answer_remove_account(app: &mut App, name: &str) {
+    term::release_login_holds(app);
     if let Some(why) = account_busy(app, name) {
         app.warn(why);
         return;

@@ -158,8 +158,7 @@ pub fn render_menu(buf: &mut Buffer, app: &mut App, theme: &Theme) {
                     buf.set_stringn(text_x, y, ai::tab_menu::CURRENT, room(text_x), accent);
                 }
                 let name_x = text_x + mark_w;
-                let label = ai::tab_menu::label(name);
-                buf.set_stringn(name_x, y, label, room(name_x), base);
+                buf.set_stringn(name_x, y, name, room(name_x), base);
                 let uw = width_of(usage) as u16;
                 let ux = end.saturating_sub(uw + 1);
                 if uw > 0 && ux > text_x + names {

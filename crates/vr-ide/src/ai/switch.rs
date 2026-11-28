@@ -624,12 +624,6 @@ fn start(app: &mut App, i: usize, now: Instant) {
             s.account_lock = lock;
             s.shared = p.shared;
             s.mode = mode;
-            if mode == StartMode::New
-                && let Some(u) = &mut s.usage
-            {
-                // Another conversation: the old id must not be resumed for it.
-                u.session_id = None;
-            }
             // The windows and the warnings shown belong to the account left (D36).
             s.usage = None;
             s.high_warned = Default::default();

@@ -1753,7 +1753,7 @@ fn menu_choose(e: &mut Env, i: usize, account: Option<&str>) {
     m.selected = m
         .rows
         .iter()
-        .position(|r| matches!(r, Row::Account { name, .. } if name.as_deref() == account))
+        .position(|r| matches!(r, Row::Account { name, .. } if Some(name.as_str()) == account))
         .expect("account row");
     let enter =
         crossterm::event::KeyEvent::new(KeyCode::Enter, crossterm::event::KeyModifiers::NONE);
@@ -1897,7 +1897,7 @@ fn menu_lists_named_accounts_only() {
     let mut e = setup(&["work", "personal"]);
     let a = e.open(Some("work"), Some(ID));
     crate::ai::tab_menu::open(&mut e.app, a, (0, 0));
-    let names: Vec<Option<String>> = e
+    let names: Vec<String> = e
         .app
         .ai
         .menu
@@ -1910,7 +1910,7 @@ fn menu_lists_named_accounts_only() {
             _ => None,
         })
         .collect();
-    assert_eq!(names, [Some("personal".into()), Some("work".into())]);
+    assert_eq!(names, ["personal", "work"]);
 }
 
 /// An exited tab starts on the chosen account at once; a target that cannot be held is refused

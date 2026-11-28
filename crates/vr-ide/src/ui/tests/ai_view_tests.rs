@@ -1043,7 +1043,7 @@ fn ai_tab_menu_scrolls_to_the_selected_row_on_a_short_screen() {
     draw(&mut app, w, h);
     right_click_tab(&mut app, 1);
     let shown = |r: &Row| match r {
-        Row::Account { name, .. } => crate::ai::tab_menu::label(name).to_string(),
+        Row::Account { name, .. } => name.clone(),
         Row::Remove => crate::ai::tab_menu::REMOVE.to_string(),
         Row::Rename => crate::ai::tab_menu::RENAME.to_string(),
         Row::Close => crate::ai::tab_menu::CLOSE.to_string(),

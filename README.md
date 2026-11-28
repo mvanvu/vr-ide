@@ -438,7 +438,10 @@ claude and codex sessions can each run on their own account, side by side. vr-id
 config folder per account, `~/.local/state/vr-ide/accounts/<name>/` (private to you, 0700),
 and starts a session on it with `CLAUDE_CONFIG_DIR` (claude) or `CODEX_HOME` (codex) set to that
 folder, for that session only; `default` is the tool's own config (no variable). The picker lists
-each tool's accounts under it.
+each tool's accounts under it. Once a tool has an account, its own config is no longer offered:
+the picker shows only the accounts, `/ai claude` without `@` is refused with the accounts to name
+(`/ai: claude has accounts; name one: @alt, @work`), and a saved tab that ran on the tool's own
+config is not reopened (one notice names those tabs and the accounts to pick).
 
 - Add: `+ Add account…`, type a name (`a-z 0-9 - _`, up to 32, unique across tools), `enter`: the
   folder is made and a terminal tab opens running the tool's own login with that folder
@@ -449,8 +452,14 @@ each tool's accounts under it.
 - Use: pick the account in the picker, or `/ai claude @work` (`tab` after `@` completes the names). The tab shows it (`2 claude@work`);
   a restored session reopens on the same account, or not at all (a notice) when its folder is
   missing or not safe — never on `default`.
-- Remove: `del` on the account in the picker. It asks first, and is refused while a session on it
-  is open. The folder is deleted for good (not to the trash): the tool's login and settings, and
+- Switch: right-click a session's tab and pick another account. The tab switches at once, busy or
+  not, with no question: it resumes the conversation by its id when that account shares the
+  history, else it starts a new conversation with the notice `claude@personal: new conversation;
+  the old one stays on claude@work`. Without a known id a restart (Enter on an exited tab, a
+  reopened tab) of a tool that has accounts also starts a new conversation, never `--continue`.
+- Remove: `del` on the account in the picker, or `Remove account…` in a tab's right-click menu
+  (then the account). It asks first, and is refused while a session on it is open or its login
+  terminal tab still runs. The folder is deleted for good (not to the trash): the tool's login and settings, and
   the web sign-in data an earlier vr-ide version kept for the account under
   `~/.local/state/vr-ide/ai-login/`. Conversation history is shared and stays: only the account's link to it
   is removed (history that could not be shared, see below, lies in the folder and goes with it;
