@@ -1,0 +1,16 @@
+---
+source: crates/vr-ide/src/ui/mod.rs
+expression: t.backend()
+---
+" /home/user/DEV/shop                    "
+" v┌ Bảng lệnh ───────────────────────┐  "
+" T│>                                 │  "
+"  │ AI: Close Session  ai.close      │  "
+" C│ AI: Decrease Panel Width         │% "
+" R│ AI: Increase Panel Width         │% "
+" D│ AI: Keep Change  ai.keep      f5 │% "
+" c│ ──────────────────────────────── │  "
+" f│                                  │  "
+" c│                                  │  "
+" c└──────────────────────────────────┘  "
+" /home/user/DEV/shop                    "
