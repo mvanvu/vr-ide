@@ -334,7 +334,7 @@ impl Terminal {
             });
         }
         // Before anything on disk is looked at: a remote window's cwd must not touch the local disk.
-        vr_core::fence::check(&opts.cwd).map_err(TermError::Fenced)?;
+        vr_core::fence::check_resolved(&opts.cwd).map_err(TermError::Fenced)?;
         // portable-pty silently falls back to $HOME for a missing directory; refuse instead.
         if !opts.cwd.is_dir() {
             return Err(TermError::BadCwd(opts.cwd.clone()));
@@ -729,6 +729,9 @@ impl Terminal {
             return false;
         }
         if let Some(control) = &self.control {
+            // A control may block on its link: not under the status lock. A signal that races the
+            // end of the program is answered false by the control.
+            drop(status);
             return control.signal(signal);
         }
         if let Some(pid) = self.pid {

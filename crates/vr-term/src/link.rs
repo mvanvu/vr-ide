@@ -29,6 +29,7 @@ pub trait PtyControl: Send + Sync {
     /// Resizes the PTY; `px_w` / `px_h` are the whole window in pixels (0: not known).
     fn resize(&self, cols: u16, rows: u16, px_w: u16, px_h: u16) -> Result<(), TermError>;
     /// Signals the program's process group; false once it has exited (or the link is gone).
+    /// Called without any terminal lock held, but it still runs on the caller's thread: keep it short.
     fn signal(&self, sig: PtySignal) -> bool;
     /// The last known foreground group.
     fn foreground(&self) -> Option<Foreground>;

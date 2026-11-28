@@ -107,6 +107,18 @@ fn a_cwd_beneath_the_decoy_is_refused_and_nothing_runs() {
 }
 
 #[test]
+fn a_cwd_symlinked_out_of_the_fence_is_refused_and_nothing_runs() {
+    let fx = fixture();
+    let link = fx.allowed.join("link");
+    std::os::unix::fs::symlink(&fx.decoy, &link).unwrap();
+    let before = names(&fx.decoy);
+    let _armed = arm(&fx);
+    assert_fenced(spawn_in(link.clone()));
+    assert_fenced(spawn_in(link.join("sub")));
+    assert_eq!(names(&fx.decoy), before);
+}
+
+#[test]
 fn relative_and_dotdot_cwds_are_refused() {
     let fx = fixture();
     let _armed = arm(&fx);
