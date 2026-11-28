@@ -24,7 +24,7 @@ use super::process::{self, CancelWatch, RunFail};
 use super::scripts::{self, InstallDir, RemoteCommand};
 use crate::builds::{self, CompiledBuild, HelperFile, HelperOptions, TRIPLES};
 use crate::error::{self, ConnectError, Step, Violation};
-use crate::remote::Remote;
+use crate::remote::{HostInfo, Remote};
 use crate::session::{Session, SessionOptions};
 
 /// Deadline of one probe.
@@ -94,6 +94,37 @@ pub fn connect_with(
     progress: &Sender<Step>,
     cancel: &Arc<AtomicBool>,
 ) -> Result<Remote, ConnectError> {
+    let mut build = None;
+    let started = start_helper(
+        ep, cm, opts, table, locate, progress, cancel, &mut build, true, &mut false,
+    )?;
+    Ok(Remote::new(started.session, started.info))
+}
+
+/// A helper [`start_helper`] started.
+pub(crate) struct Started {
+    pub(crate) session: Session,
+    pub(crate) info: HostInfo,
+}
+
+/// Starts a fresh helper: probe (only while `build` is unknown; it is then set) → install when
+/// missing → launch, reinstalling once when the launch finds the helper missing or changed.
+/// Without `may_install` nothing is uploaded: a missing helper fails with `HashMismatch` (the
+/// supervisor's one reinstall per reconnect cycle, SEC-R17). `installed` is set once an upload
+/// went through, also when a later step fails.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn start_helper(
+    ep: &SshEndpoint,
+    cm: &ControlMaster,
+    opts: &ConnectOptions,
+    table: &[CompiledBuild],
+    locate: Locate<'_>,
+    progress: &Sender<Step>,
+    cancel: &Arc<AtomicBool>,
+    build: &mut Option<CompiledBuild>,
+    may_install: bool,
+    installed: &mut bool,
+) -> Result<Started, ConnectError> {
     let first = *table.first().ok_or(ConnectError::NoHelperBuild)?;
     if !ep.ssh.is_absolute() {
         return Err(ConnectError::NoSsh);
@@ -108,38 +139,46 @@ pub fn connect_with(
         let _ = progress.send(s);
     };
 
-    step(Step::Probing);
-    let mut answer = run.probe(&first)?;
-    let triple = answer.triple()?;
-    let build = *table
-        .iter()
-        .find(|b| b.triple == triple)
-        .ok_or(ConnectError::NoHelperBuild)?;
-    if build != first {
-        answer = run.probe(&build)?;
-    }
-    match answer.state {
-        State::BadPerm => return Err(run.bad_dir()),
-        State::NoParent => return Err(run.no_parent()),
-        _ if answer.hasher == "none" => return Err(ConnectError::NoHasher),
-        _ => {}
-    }
-
-    let mut reinstalled = false;
-    if answer.state != State::Ok {
-        run.install(&build, locate, &step)?;
-        reinstalled = true;
-    }
+    let known = match *build {
+        Some(b) => b,
+        None => {
+            step(Step::Probing);
+            let mut answer = run.probe(&first)?;
+            let triple = answer.triple()?;
+            let found = *table
+                .iter()
+                .find(|b| b.triple == triple)
+                .ok_or(ConnectError::NoHelperBuild)?;
+            if found != first {
+                answer = run.probe(&found)?;
+            }
+            match answer.state {
+                State::BadPerm => return Err(run.bad_dir()),
+                State::NoParent => return Err(run.no_parent()),
+                _ if answer.hasher == "none" => return Err(ConnectError::NoHasher),
+                _ => {}
+            }
+            *build = Some(found);
+            if answer.state != State::Ok {
+                if !may_install {
+                    return Err(ConnectError::HashMismatch);
+                }
+                run.install(&found, locate, &step)?;
+                *installed = true;
+            }
+            found
+        }
+    };
     loop {
         step(Step::Starting);
-        match run.launch(&build, opts) {
-            Ok(remote) => {
+        match run.launch(&known, opts) {
+            Ok((session, info)) => {
                 step(Step::Ready);
-                return Ok(remote);
+                return Ok(Started { session, info });
             }
-            Err(Launch::Reinstall) if !reinstalled => {
-                run.install(&build, locate, &step)?;
-                reinstalled = true;
+            Err(Launch::Reinstall) if may_install && !*installed => {
+                run.install(&known, locate, &step)?;
+                *installed = true;
             }
             Err(Launch::Reinstall) => return Err(ConnectError::HashMismatch),
             Err(Launch::Fail(e)) => return Err(e),
@@ -324,7 +363,11 @@ impl Runner<'_> {
         }
     }
 
-    fn launch(&self, build: &CompiledBuild, opts: &ConnectOptions) -> Result<Remote, Launch> {
+    fn launch(
+        &self,
+        build: &CompiledBuild,
+        opts: &ConnectOptions,
+    ) -> Result<(Session, HostInfo), Launch> {
         let fail = Launch::Fail;
         if self.cancelled() {
             return Err(fail(ConnectError::Cancelled));
@@ -339,7 +382,7 @@ impl Runner<'_> {
         let started = Session::start(transport, opts.session.clone());
         drop(watch);
         let err = match started {
-            Ok((session, info)) => return Ok(Remote::new(session, info)),
+            Ok(started) => return Ok(started),
             Err(e) => e,
         };
         // The shell or the helper ended before the marker: its exit code says why, so it gets a
