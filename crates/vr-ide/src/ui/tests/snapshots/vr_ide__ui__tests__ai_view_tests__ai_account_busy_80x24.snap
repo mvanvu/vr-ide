@@ -7,7 +7,7 @@ expression: t.backend()
 "                                                │ New session in …er/DEV/vr-ide "
 " CPU                                          — │                               "
 " RAM ░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░ —    — │ claude                        "
-"                                                │   default              1 open "
+" DSK ░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░ —    — │   default              1 open "
 " ctrl+p  Go to file                             │   old-team                new "
 " f1      Command palette                        │   work                 1 open "
 " ctrl+e  Explorer                               │   + Add account…              "
