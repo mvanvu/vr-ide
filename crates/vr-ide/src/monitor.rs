@@ -323,7 +323,11 @@ impl Monitor {
 
     /// The folder whose filesystem the disk row shows (the active workspace folder).
     pub fn set_disk_path(&mut self, path: &Path) {
-        self.disk_path = path.to_path_buf();
+        if self.disk_path != path {
+            self.disk_path = path.to_path_buf();
+            // The next tick samples at once instead of showing the old filesystem for a second.
+            self.last = None;
+        }
     }
 
     pub fn disk_path(&self) -> &Path {
@@ -702,6 +706,35 @@ cpu1 100 0 50 400 50 0 0 0 0 0\n";
         m.set_disk_probe(|_| None);
         assert!(m.tick(t0 + Duration::from_secs(1), true));
         assert_eq!(m.reading.disk, None);
+    }
+
+    #[test]
+    fn changing_the_disk_path_samples_again_at_once() {
+        struct NoProc;
+        impl ProcSource for NoProc {
+            fn read(&self, _: &str) -> Option<String> {
+                None
+            }
+        }
+        let mut m = Monitor::new(Box::new(NoProc), true);
+        m.set_disk_probe(|p| {
+            Some(if p.ends_with("b") {
+                usage(200, 100)
+            } else {
+                usage(200, 20)
+            })
+        });
+        m.set_disk_path(Path::new("/work/a"));
+        let t0 = Instant::now();
+        assert!(m.tick(t0, true));
+        assert_eq!(m.reading.disk, Some(usage(200, 20)));
+        // Same path again: still waits for the interval.
+        m.set_disk_path(Path::new("/work/a"));
+        assert!(!m.tick(t0 + Duration::from_millis(100), true));
+        // A new folder: no old figures for up to a second.
+        m.set_disk_path(Path::new("/work/b"));
+        assert!(m.tick(t0 + Duration::from_millis(200), true));
+        assert_eq!(m.reading.disk, Some(usage(200, 100)));
     }
 
     #[test]

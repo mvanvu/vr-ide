@@ -1202,9 +1202,21 @@ impl App {
         // Before the first frame nothing is known: sample as usual.
         let covered = self.layout.status.height > 0 && self.layout.editor.height == 0;
         let welcome_drawn = self.docs.is_empty() && !covered;
-        if self.monitor.disk_path() != self.active_root().path {
-            let root = self.active_root().path.clone();
-            self.monitor.set_disk_path(&root);
+        // No folder open (empty workspace): the home folder's filesystem.
+        // Only while the welcome is drawn: nothing reads the figure otherwise.
+        if welcome_drawn {
+            let root = self.active_root().map(|r| r.path.as_path());
+            if let Some(dir) = root
+                && self.monitor.disk_path() != dir
+            {
+                let dir = dir.to_path_buf();
+                self.monitor.set_disk_path(&dir);
+            } else if root.is_none()
+                && let Some(home) = crate::session::home_dir()
+                && self.monitor.disk_path() != home
+            {
+                self.monitor.set_disk_path(&home);
+            }
         }
         if self.monitor.tick(now, welcome_drawn) {
             let branch = self
