@@ -888,26 +888,68 @@ fn left_column(
     key_rows(pen, start, &keys, p);
     row = start + n + 1;
     let workspaces = other_workspaces(app);
+    let recent = app.recent.len();
+    let rows = pen.rows();
+    // Where the lists end for the given caps: (recent shown, workspaces shown, end row). Rows
+    // the workspaces block needs (rule, one entry, blank) stay free of the recent files.
+    let place = |rcap: usize, wcap: usize| {
+        let keep = if workspaces > 0 { 3 } else { 0 };
+        let room = usize::from(rows.saturating_sub(row + 1 + keep));
+        let r = rcap.min(room).min(recent);
+        let mut end = row;
+        if r > 0 {
+            end += 1 + r as u16 + 1;
+        }
+        if workspaces == 0 || end + 1 >= rows {
+            return (r, 0, end);
+        }
+        let room = usize::from(rows.saturating_sub(end + 1));
+        let w = wcap.min(room).min(workspaces);
+        (r, w, end + 1 + w as u16 + 1)
+    };
     let cap = if full { 5 } else { 3 };
-    // Rows the workspaces block below needs (rule, one entry, blank) stay free.
-    let keep = if workspaces > 0 { 3 } else { 0 };
-    let room = usize::from(pen.rows().saturating_sub(row + 1 + keep));
-    let shown = cap.min(room).min(app.recent.len());
+    // The month grid and the day's page need `reserve` rows under the lists: the lists shrink
+    // (workspaces first, then recent files, down to two recent files and one workspace) before the calendar gives way to the week strip.
+    // The hidden entries stay reachable: `/ws recent` and the open-recent command list every
+    // workspace (the numbers shown are its numbers); ctrl+p and ctrl+o reach every file.
+    let reserve = calendar::page_reserve(pen.width);
+    let (shown_r, shown_w, end) = [(cap, cap), (cap, 3), (cap, 2), (3, 2), (2, 2), (2, 1)]
+        .into_iter()
+        .map(|(r, w)| place(r.min(cap), w.min(cap)))
+        .find(|&(_, _, end)| reserve == 0 || rows.saturating_sub(end) >= reserve)
+        .unwrap_or_else(|| place(cap, cap));
     // No rule over an empty block.
-    if shown > 0 {
-        pen.rule(row, app.t("welcome.section_recent"), p.head, p.line);
-        recent_rows(pen, row + 1, app, shown, p);
-        row += 1 + shown as u16 + 1;
+    if shown_r > 0 {
+        let hidden = recent.saturating_sub(shown_r);
+        section_rule(pen, row, app, app.t("welcome.section_recent"), hidden, p);
+        recent_rows(pen, row + 1, app, shown_r, p);
+        row += 1 + shown_r as u16 + 1;
     }
-    if workspaces == 0 || row + 1 >= pen.rows() {
+    if workspaces == 0 || row + 1 >= rows {
         return (hits, row);
     }
-    pen.rule(row, app.t("welcome.section_workspaces"), p.head, p.line);
-    let cap = if full { 5 } else { 3 };
-    let room = usize::from(pen.rows().saturating_sub(row + 1));
-    let shown = cap.min(room).min(workspaces);
-    hits.extend(workspace_rows(pen, row + 1, app, shown, p));
-    (hits, row + 1 + shown as u16 + 1)
+    let hidden = workspaces.saturating_sub(shown_w);
+    section_rule(
+        pen,
+        row,
+        app,
+        app.t("welcome.section_workspaces"),
+        hidden,
+        p,
+    );
+    hits.extend(workspace_rows(pen, row + 1, app, shown_w, p));
+    (hits, end)
+}
+
+/// A section rule; when entries are left out it says how many (`WORKSPACES · +4 more`) so the
+/// rest can be found (`/ws recent`), without costing a row.
+fn section_rule(pen: &mut Pen, row: u16, app: &App, label: &str, hidden: usize, p: &Palette) {
+    if hidden == 0 {
+        pen.rule(row, label, p.head, p.line);
+    } else {
+        let more = app.tf("welcome.more", &[("n", &hidden)]);
+        pen.rule(row, &format!("{label} · {more}"), p.head, p.line);
+    }
 }
 
 fn right_column(pen: &mut Pen, app: &App, p: &Palette, mode: Mode, strip: bool) {

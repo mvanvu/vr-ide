@@ -521,6 +521,21 @@ const MOON_FULL: &str = "○";
 const MOON_NEW_FALLBACK: &str = "*";
 const MOON_FULL_FALLBACK: &str = "o";
 
+/// Cells the window renderer gives `s`: its own width function, so the check follows the real
+/// rule. Without the window (no `window` feature) the text width stands in.
+fn render_width(s: &str) -> u16 {
+    #[cfg(feature = "window")]
+    {
+        let mut cell = ratatui::buffer::Cell::default();
+        cell.set_symbol(s);
+        vr_window::cell_width(&cell)
+    }
+    #[cfg(not(feature = "window"))]
+    {
+        text_width(s)
+    }
+}
+
 /// The new / full moon glyphs, given how many cells `width` says each takes.
 fn moon_glyphs(width: impl Fn(&str) -> u16) -> (&'static str, &'static str) {
     if width(MOON_NEW) == 1 && width(MOON_FULL) == 1 {
@@ -604,7 +619,7 @@ fn moon_of((y, m, d): Date) -> Moon {
 /// A day number right-aligned in three cells with its moon mark in the fourth: today in the
 /// chip colours (the mark stays outside the chip), Sundays red.
 fn day_cell(pen: &mut Pen, x: u16, row: u16, date: Date, today: Date, in_month: bool, p: &Palette) {
-    let glyphs = moon_glyphs(text_width);
+    let glyphs = moon_glyphs(render_width);
     let style = if date == today {
         p.button
     } else if !in_month {
@@ -657,7 +672,7 @@ fn calendar_rule(pen: &mut Pen, row: u16, label: &str, legend: bool, lang: Lang,
     if !legend {
         return;
     }
-    let glyphs = moon_glyphs(text_width);
+    let glyphs = moon_glyphs(render_width);
     let (new, full) = (
         i18n::t(lang, "welcome.cal_new"),
         i18n::t(lang, "welcome.cal_full"),
@@ -701,6 +716,17 @@ pub(super) const PAGE_MIN_WIDTH: u16 = 52;
 /// more of the day.
 fn page_rows_needed(date: Date) -> u16 {
     1 + (1 + weeks_in(date)).max(PAGE_ROWS) + 4
+}
+
+/// Rows the left column keeps for the month grid and the day's page; 0 when that form cannot
+/// show (column too narrow, date outside the almanac) and the strip is the only form.
+pub(super) fn page_reserve(width: u16) -> u16 {
+    let date = today();
+    if width < PAGE_MIN_WIDTH || almanac_day(date).is_none() {
+        0
+    } else {
+        page_rows_needed(date)
+    }
 }
 
 fn weeks_in((y, m, _): Date) -> u16 {
@@ -860,8 +886,8 @@ mod tests {
         assert_eq!(moon_glyphs(|g| if g == MOON_FULL { 2 } else { 1 }).0, "*");
     }
 
-    /// The window backend counts a cell as `symbol().width()` clamped to 1..=2
-    /// (`vr_window::backend::cell_width`); the same `unicode-width` rules text_width uses.
+    /// The window renderer's own width function (`vr_window::cell_width`) says one cell for each
+    /// glyph the grid draws, so the pair stays and no fallback is chosen.
     #[test]
     fn the_real_cell_width_of_the_marks_is_one_so_the_glyphs_stay() {
         for g in [
@@ -871,10 +897,15 @@ mod tests {
             MOON_FULL_FALLBACK,
             "│",
         ] {
-            let cell = ratatui::buffer::Cell::new(g);
-            assert_eq!(text_width(cell.symbol()), 1, "{g}");
+            assert_eq!(render_width(g), 1, "{g}");
+            #[cfg(feature = "window")]
+            assert_eq!(
+                vr_window::cell_width(&ratatui::buffer::Cell::new(g)),
+                1,
+                "{g}"
+            );
         }
-        assert_eq!(moon_glyphs(text_width), (MOON_NEW, MOON_FULL));
+        assert_eq!(moon_glyphs(render_width), (MOON_NEW, MOON_FULL));
     }
 
     #[test]

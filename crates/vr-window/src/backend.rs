@@ -600,8 +600,9 @@ impl Palette {
     }
 }
 
-/// Cells a symbol occupies, as ratatui counts them (1 or 2).
-fn cell_width(cell: &Cell) -> u16 {
+/// Cells a symbol occupies, as ratatui counts them (1 or 2); shared with the welcome calendar,
+/// which picks its moon glyphs by it.
+pub fn cell_width(cell: &Cell) -> u16 {
     let width = match cell.diff_option {
         CellDiffOption::ForcedWidth(n) => usize::from(n.get()),
         _ => cell.symbol().width(),

@@ -18,7 +18,7 @@ expression: t.backend()
 "  f12     AI panel                      │ CPU                             1.2%  "
 "  ctrl+q  Quit                          │ RSS                           48 MiB  "
 "                                        │                                       "
-"  RECENT ─────────────────────────────  │ CALENDAR · Thứ Bảy 28/11/2026 ──────  "
+"  RECENT · +2 more ───────────────────  │ CALENDAR · Thứ Bảy 28/11/2026 ──────  "
 "  src/main.rs                           │  Mo   Tu   We   Th   Fr   Sa   Su     "
 "  src/app.rs                            │  23○  24   25   26   27   28   29     "
 "  Cargo.toml                            │ Âm lịch 20/10/2026 · Ngày Bính Ngọ    "

@@ -18,7 +18,7 @@ expression: t.backend()
 "  f12     Khung AI                      │ CPU                             1.2%  "
 "  ctrl+q  Thoát                         │ RSS                           48 MiB  "
 "                                        │                                       "
-"  GẦN ĐÂY ────────────────────────────  │ LỊCH · Thứ Bảy 28/11/2026 ──────────  "
+"  GẦN ĐÂY · +2 mục khác ──────────────  │ LỊCH · Thứ Bảy 28/11/2026 ──────────  "
 "  src/main.rs                           │  T2   T3   T4   T5   T6   T7   CN     "
 "  src/app.rs                            │  23○  24   25   26   27   28   29     "
 "  Cargo.toml                            │ Âm lịch 20/10/2026 · Ngày Bính Ngọ    "

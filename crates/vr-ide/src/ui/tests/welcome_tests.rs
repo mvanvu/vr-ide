@@ -819,9 +819,11 @@ fn the_calendar_block_shows_the_whole_day_at_120x40() {
             "Nên".to_string(),
             "Kiêng".to_string(),
         ];
-        // Several roots leave the narrow form two rows less: the travel line is the first to go.
+        // Several roots leave the page the fewest rows: the late lines (trực/sao, xung, saying,
+        // travel) are the first to go.
+        let late = ["thần", "Trực", "Sâm"];
         if i == 2 {
-            want.retain(|w| !w.contains("thần"));
+            want.retain(|w| !late.iter().any(|l| w.contains(l)));
         }
         want.extend(
             day.auspicious_hours()
@@ -830,7 +832,9 @@ fn the_calendar_block_shows_the_whole_day_at_120x40() {
         want.push(day.good_for()[0].to_string());
         want.push(day.avoid()[0].to_string());
         // The saying may wrap: its first word is enough to find it.
-        want.push(day.saying.split_whitespace().next().unwrap().to_string());
+        if i != 2 {
+            want.push(day.saying.split_whitespace().next().unwrap().to_string());
+        }
         for w in &want {
             assert!(screen.contains(w.as_str()), "{w:?} missing:\n{screen}");
         }
@@ -1266,5 +1270,94 @@ fn the_today_chip_and_the_light_dim_follow_the_theme() {
             assert_eq!(Some(fg), theme.dim.fg);
         }
     }
+    set_today(TEST_TODAY);
+}
+
+// ---- the page form wins over long lists (fix round 1) ----
+
+/// `welcome_app` with five other recent workspaces, as a user who has used the editor a while.
+fn five_workspaces_app() -> App {
+    let mut app = welcome_app();
+    app.recent_workspaces.entries = (1..=5)
+        .map(|i| vr_config::RecentWorkspace {
+            file: None,
+            roots: vec![PathBuf::from(format!("/home/user/old/proj{i}"))],
+        })
+        .collect();
+    app
+}
+
+/// Whether the month grid sits in the left column (the strip puts it in the right one).
+fn page_in_left(rows: &[String]) -> bool {
+    rows.iter().any(|r| {
+        let l = r.chars().take(58).collect::<String>();
+        l.contains("CALENDAR") || l.contains("LỊCH")
+    })
+}
+
+#[test]
+fn five_workspaces_at_120x36_still_get_the_month_page() {
+    for lang in [Lang::En, Lang::Vi] {
+        let mut app = on(five_workspaces_app(), NOV_2026, lang);
+        let t = draw(&mut app, 120, 36);
+        insta::assert_snapshot!(
+            format!("welcome_cal_five_workspaces_{}_120x36", lang_name(lang)),
+            t.backend()
+        );
+        let rows = lines(&mut app, 120, 36);
+        let head = if lang == Lang::Vi { " T2 " } else { " Mo " };
+        // Four workspaces and three recent files are left out: each rule says so.
+        let (more_w, more_r) = if lang == Lang::Vi {
+            ("KHÔNG GIAN LÀM VIỆC · +4 mục khác", "GẦN ĐÂY · +3 mục khác")
+        } else {
+            ("WORKSPACES · +4 more", "RECENT · +3 more")
+        };
+        let screen = rows.join("\n");
+        assert!(
+            screen.contains(more_w) && screen.contains(more_r),
+            "{screen}"
+        );
+        assert!(page_in_left(&rows), "{}", rows.join("\n"));
+        let left_has_grid = rows
+            .iter()
+            .any(|r| r.chars().take(58).collect::<String>().contains(head));
+        assert!(left_has_grid, "{}", rows.join("\n"));
+        // The workspaces list shrank but is still there, with its numbers (`/ws recent N`).
+        assert!(
+            rows.iter().any(|r| r.trim_start().starts_with("2  ")),
+            "{}",
+            rows.join("\n")
+        );
+    }
+    set_today(TEST_TODAY);
+}
+
+#[test]
+fn the_page_shows_whenever_the_shortest_lists_fit() {
+    let mut app = on(five_workspaces_app(), NOV_2026, Lang::En);
+    let mut first_page = None;
+    for h in 20..=50u16 {
+        let rows = lines(&mut app, 120, h);
+        let page = page_in_left(&rows);
+        match (first_page, page) {
+            (None, true) => first_page = Some(h),
+            (Some(from), false) => panic!("page gone at {h} rows (shown from {from})"),
+            _ => {}
+        }
+    }
+    // Shortest lists: 3 recent files and 2 workspaces plus the 12 calendar rows fit in 36 rows,
+    // and a taller screen never loses the page.
+    let from = first_page.expect("the page never shows");
+    assert!(from <= 36, "the page needs {from} rows");
+    set_today(TEST_TODAY);
+}
+
+#[test]
+fn a_section_rule_shows_a_count_only_when_entries_are_hidden() {
+    // Nothing hidden: five recent files fit their cap of five, no other workspaces.
+    let mut app = on(welcome_app(), NOV_2026, Lang::En);
+    let screen = lines(&mut app, 120, 40).join("\n");
+    assert!(screen.contains("RECENT ─"), "{screen}");
+    assert!(!screen.contains(" · +"), "{screen}");
     set_today(TEST_TODAY);
 }
