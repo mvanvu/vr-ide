@@ -11,6 +11,7 @@
 
 use std::collections::VecDeque;
 use std::io;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use rustix::fd::{AsFd, BorrowedFd, OwnedFd};
@@ -64,14 +65,18 @@ impl Open {
 }
 
 /// What happens when the path leaves the base.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy)]
 pub enum Policy<'a> {
     /// Refused with [`ResolveError::Outside`] (every request but a consented read).
     Beneath,
     /// Followed out (a read with `allow_outside`, or an absolute server path walked from `/`).
-    /// `base_abs` is the canonical absolute path of the base, needed when a relative link climbs
-    /// above it.
-    AllowOutside { base_abs: &'a [u8] },
+    /// `base_abs` is the absolute path of the base below `top`, needed when a relative link
+    /// climbs above it. `top` is the directory an absolute link or a climb out re-anchors at:
+    /// `None` is `/`; the testkit passes its `fs_prefix`, so nothing above it is reachable.
+    AllowOutside {
+        base_abs: &'a [u8],
+        top: Option<BorrowedFd<'a>>,
+    },
 }
 
 /// Which mechanism resolves. `Auto` in production; the tests force each one.
@@ -233,7 +238,6 @@ pub fn walk(
         cur: None,
         names: Vec::new(),
         links: 0,
-        last_link: None,
     }
     .run(path, open)
 }
@@ -247,8 +251,11 @@ struct Walker<'a> {
     cur: Option<OwnedFd>,
     names: Vec<Vec<u8>>,
     links: u32,
-    last_link: Option<Vec<u8>>,
 }
+
+/// A path component still to walk, with the text of the link it came from (`None` for the
+/// client's own path), so an escape names the link that caused it.
+type Step = (Vec<u8>, Option<Rc<[u8]>>);
 
 fn components(path: &[u8]) -> impl DoubleEndedIterator<Item = &[u8]> {
     path.split(|&c| c == b'/').filter(|c| !c.is_empty())
@@ -270,12 +277,12 @@ impl Walker<'_> {
     }
 
     fn run(mut self, path: &[u8], open: Open) -> Result<Walked, ResolveError> {
-        let mut queue: VecDeque<Vec<u8>> = components(path).map(<[u8]>::to_vec).collect();
+        let mut queue: VecDeque<Step> = components(path).map(|c| (c.to_vec(), None)).collect();
         if queue.is_empty() {
             let fd = rustix::fs::openat(self.dir(), c".", open.flags(), Mode::empty())?;
             return Ok(self.done(fd));
         }
-        while let Some(name) = queue.pop_front() {
+        while let Some((name, from)) = queue.pop_front() {
             match name.as_slice() {
                 b"." => {
                     if queue.is_empty() {
@@ -285,7 +292,7 @@ impl Walker<'_> {
                     continue;
                 }
                 b".." => {
-                    self.up()?;
+                    self.up(from.as_deref())?;
                     if queue.is_empty() {
                         let fd = rustix::fs::openat(self.dir(), c".", open.flags(), Mode::empty())?;
                         return Ok(self.done(fd));
@@ -340,7 +347,7 @@ impl Walker<'_> {
         }
     }
 
-    fn expand(&mut self, text: Vec<u8>, queue: &mut VecDeque<Vec<u8>>) -> Result<(), ResolveError> {
+    fn expand(&mut self, text: Vec<u8>, queue: &mut VecDeque<Step>) -> Result<(), ResolveError> {
         self.links += 1;
         if self.links > MAX_LINKS {
             return Err(Errno::LOOP.into());
@@ -348,8 +355,9 @@ impl Walker<'_> {
         if text.is_empty() {
             return Err(Errno::NOENT.into());
         }
+        let from: Rc<[u8]> = Rc::from(text.as_slice());
         for c in components(&text).rev() {
-            queue.push_front(c.to_vec());
+            queue.push_front((c.to_vec(), Some(Rc::clone(&from))));
         }
         if text.starts_with(b"/") {
             match self.policy {
@@ -357,24 +365,24 @@ impl Walker<'_> {
                 Policy::AllowOutside { .. } => self.leave(Vec::new())?,
             }
         }
-        self.last_link = Some(text);
         Ok(())
     }
 
-    /// One `..`: the parent among the names walked, or out of the base.
-    fn up(&mut self) -> Result<(), ResolveError> {
+    /// One `..` (from the text of link `from`, or from the client's path): the parent among the
+    /// names walked, or out of the base.
+    fn up(&mut self, from: Option<&[u8]>) -> Result<(), ResolveError> {
         if self.names.pop().is_some() {
             return self.rewalk();
         }
         if self.slash.is_some() {
-            // `/..` is `/`.
+            // `/..` is `/` (and the top of the testkit prefix stays the top).
             return Ok(());
         }
         match self.policy {
             Policy::Beneath => Err(ResolveError::Outside {
-                target: self.last_link.clone().unwrap_or_else(|| b"..".to_vec()),
+                target: from.unwrap_or(b"..").to_vec(),
             }),
-            Policy::AllowOutside { base_abs } => {
+            Policy::AllowOutside { base_abs, .. } => {
                 let mut parent: Vec<Vec<u8>> = components(base_abs).map(<[u8]>::to_vec).collect();
                 parent.pop();
                 self.leave(parent)
@@ -382,13 +390,16 @@ impl Walker<'_> {
         }
     }
 
-    /// Re-anchors at `/` with `names` below it.
+    /// Re-anchors at the policy's top (`/` unless the testkit gave its prefix) with `names`
+    /// below it.
     fn leave(&mut self, names: Vec<Vec<u8>>) -> Result<(), ResolveError> {
-        let slash = rustix::fs::open(
-            "/",
-            OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
-            Mode::empty(),
-        )?;
+        let flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC;
+        let slash = match self.policy {
+            Policy::AllowOutside { top: Some(top), .. } => {
+                rustix::fs::openat(top, c".", flags, Mode::empty())?
+            }
+            _ => rustix::fs::open("/", flags, Mode::empty())?,
+        };
         self.slash = Some(slash);
         self.names = names;
         self.rewalk()
