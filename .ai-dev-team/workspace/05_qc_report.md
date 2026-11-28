@@ -149,3 +149,44 @@ Artifacts: qa-artifacts/R3/qc/ (run2.sh, run2.log, strace2_fenced.txt, strace2_e
 - Decoy unchanged ("orig", no new files).
 QC_PASS R3 (round 1)
 - R3 post-merge check (5ce43df): PASS. build --workspace ok; vr-core lib 170 pass/2 ignored + fence 10/10; fmt --check exit 0; clippy -D warnings exit 0 (only manifest-level unused-dependency notices from the empty R1 crates). Log: qa-artifacts/R3/qc/run3.log
+
+## QC T5
+Engine: real `vr-ide --tui --session` in a PTY (driver `qa-artifacts/T5/qc/tui_drive.py`, scenarios `run.sh`/`run2.sh`/`env.sh`, dumps in `qa-artifacts/T5/qc/<scenario>/out/*.txt`), temp HOME/XDG/state per scenario. Binary `target/debug/vr-ide` of the worktree is newer than every source file (no rebuild needed). Window (:0): no key-injection tool (`xdotool` absent); the developer's `window.result` run is not re-done here. Lightpanda/browser not applicable.
+Note on the harness: Enter within the modal settle time after the popup opens (or within the repeat gap of the last Enter) is ignored by the existing `enter_is_not_deliberate` guard; scripts wait 0.6 s. Not a defect.
+
+| Check | Result | Evidence |
+|---|---|---|
+| shift+f1 opens popup (80x24, 120x40, 40x12) | pass | s1..s6, z120/z40 `picker.txt`: "Add Workspace" popup, `~`, `..`, folders, [Open this folder] [Cancel], key hint |
+| click on "+ Add workspace" opens popup (3 sizes) | pass | s8 (80x24), y120, y40 `clicked.txt` |
+| up/down/enter go in; backspace on empty input and `..` row go up | pass | s2 (enter alpha, up to `..`, enter, back at `~`), s4 (`..` from ~/proj), s5 (backspace up from ~/unread) |
+| typing filters | pass | s0 run: `be` shows only beta/; `no folder matches` row on a miss (s9) |
+| leading `.` and ctrl+t show hidden | pass | s1 `dot_filter`: only `.hid/`; ctrl+t `[x] hidden` lists `.hid/`, second ctrl+t restores |
+| typed absolute path, `~/x`, followed | pass | s4 `~/proj` shows "enter: go to ~/proj" then enters it; s6 absolute path likewise |
+| ctrl+o and [Open this folder] pick | pass | s10/s11: typed `~/proj` + ctrl+o opens workspace; s8, y120, y40: click on [Open this folder] after entering proj; `session.toml roots = [".../home/proj"]` after ctrl+q; dashboard "master · 2 files" (80x24, 120x40; hidden at 40x12 by layout, session.toml names it) |
+| Esc cancels, nothing changes | pass | s1 `esc`, s11 `after_esc`, y120/y40 `esc_welcome`; session.toml `roots = []` (s9 after Esc) |
+| unreadable folder (chmod 000) notice row | pass | s5 `unread`: "cannot read: permission denied", `..` still works |
+| >20k entries bounded with notice | pass | s9: 25000 sub-folders created in temp, picker shows 20002 rows (`..` + 20000 + notice), "first 20000 entries only"; UI responsive; folder deleted afterwards (`ls s9/home` shows no `big`) |
+| accounts dir never appears | partial/observation | s7: contents never listed: entering `state/accounts` shows "private folder: not listed", and a typed path into it is only "go to" (no listing). The folder name `accounts/` itself is listed in its parent `state/` (design: SEC-16 hides contents, not the folder). No account names leak. |
+| pick with terminal running asks the usual question | pass | s11: "Switching workspace closes 1 terminal." [Continue] [Cancel]; Esc keeps proj; with nothing running the pick switches without a question (s10) |
+| pick with unsaved files asks | not run live; unit test `a_pick_with_unsaved_work_asks_first` passes (same `/ws open` path as the terminal case, verified live) |
+| wheel / double click | unit test only (`folder_picker_mouse_click_double_click_and_wheel`) |
+| related tests | pass | `env -u BROWSER cargo test -p vr-ide --lib -- folder_picker:: empty_workspace_tests:: welcome_tests::` 66 passed, 0 failed (`qa-artifacts/T5/qc/related.log`, run via run-heavy.sh) |
+
+AC-2: pass (button click and shift+f1 on welcome open the folder picker, which replaced the command-line action per D5; picked folder opens as workspace).
+AC-8: pass for everything exercised; two items by unit test only (unsaved question, wheel), window render not re-run.
+Cleanup: all PTY children exited (driver kills them); the 25k test folder removed; chmod 000 folders are inside the QC temp dirs only. No project-tree file changed (files only under `$TEAM_WS/qa-artifacts/T5/qc/` and this report).
+
+## Rule check T5
+| Rule | Status | Evidence |
+|---|---|---|
+| AC-2 | pass | s8/y120/y40 click, s1..s6 shift+f1 |
+| AC-8 | pass | table above |
+| SEC-16 (private accounts dir) | pass (note) | contents not listed; folder name visible in parent |
+| BASE-14 | pass | long runs foreground-short; no waiting loops |
+| BASE-15 | pass | only own PTY children, all exited |
+| BASE-17 | pass | 25k-folder probe removed, count shown (6 entries remain in temp home) |
+| BASE-19 | pass | results written after checks |
+| BASE-35 | pass | temp HOME/XDG only |
+| BASE-50 | pass | no project file edited |
+
+QC T5 post-merge (41901e2): related tests incl. slash_tests/context_keys_tests/workspace_ui_tests 174 passed, 0 failed, 1 ignored; fmt+clippy guard exit 0; --tui 80x24 replay: shift+f1 picker, ctrl+o picks proj, ctrl+shift+f opens Project search (qa-artifacts/T5/qc/p1). PASS.
