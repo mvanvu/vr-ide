@@ -48,6 +48,8 @@ mod desktop_tests;
 #[cfg(test)]
 mod dialog_tests;
 #[cfg(test)]
+mod empty_workspace_tests;
+#[cfg(test)]
 mod explorer_menu_tests;
 #[cfg(test)]
 mod explorer_tests;

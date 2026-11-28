@@ -66,6 +66,8 @@ const KEYSET_V2: &[(&str, &str, &str)] = &[
     ("global", "f12", "ai.toggle"),
     ("global", "ctrl+f12", "ai.new"),
     ("global", "f3", "focus.editor"),
+    // The welcome screen's Add workspace button (run 7, D2).
+    ("global", "shift+f1", "workspace.add_workspace"),
     ("global", "f7", "ai.next"),
     ("global", "shift+f7", "ai.prev"),
     // AI changes (D8).
@@ -93,6 +95,7 @@ const REMOVED_V2: &[&str] = &[
 
 /// Every command name the plan's registry lists, plus the M5 reserved one.
 const KNOWN: &[&str] = &[
+    "workspace.add_workspace",
     "app.quit",
     "app.palette",
     "file.save",

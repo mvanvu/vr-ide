@@ -114,14 +114,20 @@ pub struct Workspace {
 }
 
 impl Workspace {
-    /// One root, taken as given (today's single project root).
-    pub fn single(path: PathBuf) -> Workspace {
-        let mut ws = Workspace {
+    /// No folder at all (D1: a `--session` start without a saved session): the welcome
+    /// screen until a folder is added or a workspace opened.
+    pub fn empty() -> Workspace {
+        Workspace {
             roots: Vec::new(),
             next_id: 0,
             file: None,
             file_version: None,
-        };
+        }
+    }
+
+    /// One root, taken as given (today's single project root).
+    pub fn single(path: PathBuf) -> Workspace {
+        let mut ws = Workspace::empty();
         ws.push(path);
         ws
     }
@@ -188,9 +194,9 @@ impl Workspace {
         &self.roots
     }
 
-    /// The first root.
-    pub fn primary(&self) -> &Root {
-        &self.roots[0]
+    /// The first root; `None` while the workspace has no folder.
+    pub fn primary(&self) -> Option<&Root> {
+        self.roots.first()
     }
 
     pub fn len(&self) -> usize {
@@ -323,20 +329,20 @@ impl Workspace {
     /// The active-root rule: the root of the active file, else the first root whose folder
     /// exists (the first root when all are gone). Stats roots only without an active file in
     /// a root, and only up to the first one found; callers act on it (a terminal spawn, a
-    /// typed path), never a frame.
-    pub fn active_root(&self, active_file: Option<&Path>) -> &Root {
+    /// typed path), never a frame. `None` only while the workspace has no folder.
+    pub fn active_root(&self, active_file: Option<&Path>) -> Option<&Root> {
         active_file
             .and_then(|p| self.root_of(p))
             .or_else(|| self.roots.iter().find(|r| !r.missing()))
-            .unwrap_or_else(|| self.primary())
+            .or_else(|| self.primary())
     }
 
     /// `p` for display: relative to the root (one root, as before), `root-name/relative`
     /// with several roots, the full path outside every root.
     pub fn display_path(&self, p: &Path) -> String {
-        if !self.is_multi() {
+        if let (false, Some(root)) = (self.is_multi(), self.primary()) {
             return p
-                .strip_prefix(&self.primary().path)
+                .strip_prefix(&root.path)
                 .unwrap_or(p)
                 .display()
                 .to_string();
@@ -355,13 +361,13 @@ impl Workspace {
     }
 
     /// What the window is called: the root's path (one root), the workspace file's name, or
-    /// the root names.
+    /// the root names; empty without a folder.
     pub fn label(&self) -> String {
         if let Some(stem) = self.file.as_deref().and_then(Path::file_stem) {
             return stem.to_string_lossy().into_owned();
         }
-        if !self.is_multi() {
-            return self.primary().path.display().to_string();
+        if let (false, Some(root)) = (self.is_multi(), self.primary()) {
+            return root.path.display().to_string();
         }
         let names: Vec<&str> = self.roots.iter().map(|r| r.name.as_str()).collect();
         names.join(", ")
@@ -587,9 +593,32 @@ mod tests {
         assert_eq!(ws.display_path(&b), "b");
         assert_eq!(ws.display_path(Path::new("/etc/hosts")), "/etc/hosts");
         assert_eq!(ws.label(), "a, b");
-        assert_eq!(ws.active_root(Some(&b.join("y.rs"))).path, b);
-        assert_eq!(ws.active_root(Some(Path::new("/etc/hosts"))).path, a);
-        assert_eq!(ws.active_root(None).path, a);
+        assert_eq!(ws.active_root(Some(&b.join("y.rs"))).unwrap().path, b);
+        assert_eq!(
+            ws.active_root(Some(Path::new("/etc/hosts"))).unwrap().path,
+            a
+        );
+        assert_eq!(ws.active_root(None).unwrap().path, a);
+    }
+
+    /// AC-1: a workspace with no folder answers every question without a root.
+    #[test]
+    fn an_empty_workspace_has_no_primary_or_active_root() {
+        let (_d, base) = tmp();
+        let mut ws = Workspace::empty();
+        assert!(ws.is_empty() && !ws.is_multi());
+        assert!(ws.primary().is_none());
+        assert!(ws.active_root(None).is_none());
+        assert!(ws.active_root(Some(Path::new("/etc/hosts"))).is_none());
+        assert_eq!(ws.display_path(Path::new("/etc/hosts")), "/etc/hosts");
+        assert_eq!(ws.label(), "");
+        assert!(ws.paths().is_empty());
+        assert!(ws.recent_entry().roots.is_empty());
+        // The first folder added becomes the primary root.
+        let a = mkdir(&base.join("a"));
+        ws.add(&a).unwrap();
+        assert_eq!(ws.primary().map(|r| r.path.clone()), Some(a.clone()));
+        assert_eq!(ws.active_root(None).map(|r| r.path.clone()), Some(a));
     }
 
     #[test]

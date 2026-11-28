@@ -89,6 +89,8 @@
 "shift+f5" = "ai.revert"
 # The editor gets the keys; the panels stay shown.
 "f3" = "focus.editor"
+# The welcome screen's Add workspace button: choose a folder to work in.
+"shift+f1" = "workspace.add_workspace"
 
 [editor]
 # Read mode / edit mode (D145): a file opens in read mode; space i edits (built in), escape

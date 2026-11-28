@@ -390,7 +390,7 @@ fn find(app: &mut App, input: &str) -> Option<Found> {
             if ws.len() < 2 {
                 return None;
             }
-            let base = app.active_root().path.clone();
+            let base = app.work_dir();
             let lead = format!("{head}{}", &arg[..start]);
             let cands = path_cands(app, &base, &lead, word, Filter::All, Style::Word);
             Some(found(cands, word, Note::Keys))
@@ -463,7 +463,7 @@ fn find(app: &mut App, input: &str) -> Option<Found> {
                 (false, "ws open") => Filter::Workspaces,
                 _ => Filter::All,
             };
-            let base = app.active_root().path.clone();
+            let base = app.work_dir();
             let cands = path_cands(app, &base, head, arg, filter, Style::Plain);
             Some(found(cands, arg, Note::Keys))
         }

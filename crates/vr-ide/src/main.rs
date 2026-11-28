@@ -92,7 +92,7 @@ fn main() -> Result<()> {
     } = launch;
     // `--session` only (D2): lock and read the saved session, which names the roots.
     let (workspace, restore) = if keep_session {
-        let started = session::start(&vr_config::state_dir(), &workspace.primary().path);
+        let started = session::start(&vr_config::state_dir());
         (started.workspace, Some(started.restore))
     } else {
         (workspace, None)
