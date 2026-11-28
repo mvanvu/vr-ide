@@ -160,22 +160,24 @@ pub fn args_by_id(tool: &AiTool, id: &str) -> Option<Vec<String>> {
 
 /// How a restored or exited session starts again (SEC-31): by its id when one is known and
 /// usable, in place of the continue arguments, which with a shared history would pick the
-/// folder's latest conversation of any tab and account; else [`again_mode`].
-pub fn again<'a>(tool: &AiTool, id: Option<&'a str>) -> Start<'a> {
+/// folder's latest conversation of any tab and account; else [`again_mode`]. `with_accounts`:
+/// the tool has named accounts ([`new_without_id`]).
+pub fn again<'a>(tool: &AiTool, id: Option<&'a str>, with_accounts: bool) -> Start<'a> {
     let mode = again_mode(tool);
     match id {
         Some(id) if mode == StartMode::Continue && args_by_id(tool, id).is_some() => Start::Id(id),
-        _ if new_without_id(tool) => Start::Mode(StartMode::New),
+        _ if new_without_id(tool, with_accounts) => Start::Mode(StartMode::New),
         _ => Start::Mode(mode),
     }
 }
 
 /// A restart or restore of `tool` with no usable id starts a new conversation instead of the
 /// continue arguments: codex's `resume --last` takes the newest conversation of the shared
-/// sessions folder, which may be another tab's (FR-1). claude keeps `--continue` for a session
-/// from before ids were kept (D5).
-pub fn new_without_id(tool: &AiTool) -> bool {
-    tool.name == "codex" && again_mode(tool) == StartMode::Continue
+/// sessions folder, which may be another tab's (FR-1). Likewise for any tool once it has named
+/// accounts (D72): `--continue` may open a conversation of another account. claude without
+/// accounts keeps `--continue` for a session from before ids were kept (D5).
+pub fn new_without_id(tool: &AiTool, with_accounts: bool) -> bool {
+    again_mode(tool) == StartMode::Continue && (tool.name == "codex" || with_accounts)
 }
 
 /// The start as a line for the screen (`claude --continue`); a word with a space or a quote is
@@ -340,8 +342,14 @@ mod tests {
             args_by_id(&claude, ID).unwrap(),
             ["--model", "o4 mini", "--resume", ID]
         );
-        assert_eq!(again(&claude, Some(ID)), Start::Id(ID));
-        assert_eq!(again(&claude, None), Start::Mode(StartMode::Continue));
+        assert_eq!(again(&claude, Some(ID), true), Start::Id(ID));
+        assert_eq!(
+            again(&claude, None, false),
+            Start::Mode(StartMode::Continue)
+        );
+        // D72: with named accounts no id never means the folder's latest conversation.
+        assert_eq!(again(&claude, None, true), Start::Mode(StartMode::New));
+        assert!(new_without_id(&claude, true) && !new_without_id(&claude, false));
         for bad in [
             "--dangerously-skip-permissions",
             "-x",
@@ -353,7 +361,7 @@ mod tests {
         ] {
             assert_eq!(args_by_id(&claude, bad), None, "{bad:?}");
             assert_eq!(
-                again(&claude, Some(bad)),
+                again(&claude, Some(bad), false),
                 Start::Mode(StartMode::Continue),
                 "{bad:?}"
             );
@@ -363,7 +371,7 @@ mod tests {
             args_by_id(&tool(), ID).unwrap(),
             ["--model", "o4 mini", "resume", ID]
         );
-        assert_eq!(again(&tool(), Some(ID)), Start::Id(ID));
+        assert_eq!(again(&tool(), Some(ID), false), Start::Id(ID));
         assert_eq!(
             args_by_id(&tool(), "--dangerously-bypass-approvals-and-sandbox"),
             None
@@ -372,9 +380,16 @@ mod tests {
         let mut gemini = tool();
         gemini.name = "gemini".into();
         assert_eq!(args_by_id(&gemini, ID), None);
-        assert_eq!(again(&gemini, Some(ID)), Start::Mode(StartMode::Continue));
+        assert_eq!(
+            again(&gemini, Some(ID), false),
+            Start::Mode(StartMode::Continue)
+        );
         claude.continue_args.clear();
-        assert_eq!(again(&claude, Some(ID)), Start::Mode(StartMode::New));
+        assert_eq!(again(&claude, Some(ID), false), Start::Mode(StartMode::New));
+        assert!(
+            !new_without_id(&claude, true),
+            "nothing to continue: its own mode"
+        );
     }
 
     /// `line` the way a terminal `width` wide shows it: cut into rows, each without its trailing
