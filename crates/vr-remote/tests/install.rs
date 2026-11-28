@@ -26,6 +26,8 @@ use vr_remote::ssh::scripts::{self, InstallDir};
 use vr_remote::ssh::{ConnectOptions, SshEndpoint};
 
 const FAKE_SSH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/bin/fake-ssh");
+const FAKE_UNAME_FREEBSD: &str =
+    concat!(env!("CARGO_MANIFEST_DIR"), "/tests/bin/fake-uname-freebsd");
 const TARGET: &str = "testhost";
 
 /// Runs only when started by the fake helper script: serves the real protocol on stdio.
@@ -91,8 +93,9 @@ impl Host {
             fs::create_dir(d).expect("mkdir");
             set_mode(d, 0o700);
         }
-        fs::copy(FAKE_SSH, bin.join("ssh")).expect("copy fake ssh");
-        set_mode(&bin.join("ssh"), 0o755);
+        // A link, not a copy: writing an executable while sibling test threads fork leaks the write
+        // handle into a child, and exec then fails with ETXTBSY (reported as NoSsh).
+        symlink(FAKE_SSH, bin.join("ssh")).expect("link fake ssh");
         fs::write(bin.join("home"), home.as_os_str().as_encoded_bytes()).expect("home");
         let exe = std::env::current_exe().expect("test binary");
         let mut script = format!(
@@ -271,7 +274,7 @@ impl Host {
             .unwrap_or_default()
     }
 
-    /// A remote PATH folder with the tools the scripts use, minus `drop`, plus `extra` scripts.
+    /// A remote PATH folder with the tools the scripts use, minus `drop`, plus `extra` stubs (name, path of a committed script).
     fn remote_path(&self, drop: &[&str], extra: &[(&str, &str)]) {
         let dir = self.root.join("rbin");
         fs::create_dir_all(&dir).expect("rbin");
@@ -305,11 +308,12 @@ impl Host {
             };
             let _ = symlink(src, dir.join(tool));
         }
-        for (name, body) in extra {
+        for (name, src) in extra {
+            // Linked, never written here: a write handle leaked into a forked child would make
+            // the later exec fail with ETXTBSY.
             let p = dir.join(name);
             let _ = fs::remove_file(&p);
-            fs::write(&p, body).expect("tool");
-            set_mode(&p, 0o755);
+            symlink(src, &p).expect("link tool");
         }
         fs::write(self.bin.join("path"), dir.as_os_str().as_encoded_bytes()).expect("path");
     }
@@ -611,13 +615,7 @@ fn install_without_hasher_refuses_before_upload() {
 #[test]
 fn install_unsupported_system_uploads_nothing() {
     let h = Host::new();
-    h.remote_path(
-        &["uname"],
-        &[(
-            "uname",
-            "#!/bin/sh\ncase $1 in -s) echo FreeBSD ;; -m) echo amd64 ;; esac\n",
-        )],
-    );
+    h.remote_path(&["uname"], &[("uname", FAKE_UNAME_FREEBSD)]);
     let out = h.connect(&h.options(InstallDir::default()));
     assert_eq!(out.located, 0);
     let err = out.err();
@@ -690,11 +688,25 @@ fn install_cancel_during_upload_stops_ssh() {
     let h = Host::with_padding(1024 * 1024);
     h.mode("stall");
     let cancel = Arc::new(AtomicBool::new(false));
-    let out = h.connect_cancel(&h.options(InstallDir::default()), cancel, |s, cancel| {
-        if matches!(s, Step::Uploading { sent, .. } if *sent > 0) {
-            cancel.store(true, Ordering::SeqCst);
-        }
-    });
+    let pid_file = h.bin.join("upload.pid");
+    let out = h.connect_cancel(
+        &h.options(InstallDir::default()),
+        cancel,
+        move |s, cancel| {
+            if matches!(s, Step::Uploading { sent, .. } if *sent > 0) {
+                // The first bytes can reach the pipe before the fake ssh has recorded its pid; cancel
+                // only once it has, or there is no process to prove gone.
+                let deadline = Instant::now() + Duration::from_secs(10);
+                // The file is created before the pid is written, so wait for content.
+                while !fs::read_to_string(&pid_file).is_ok_and(|s| !s.trim().is_empty())
+                    && Instant::now() < deadline
+                {
+                    std::thread::park_timeout(Duration::from_millis(1));
+                }
+                cancel.store(true, Ordering::SeqCst);
+            }
+        },
+    );
     assert!(out.took < Duration::from_secs(10));
     assert_eq!(out.err(), ConnectError::Cancelled);
     let pid: i32 = fs::read_to_string(h.bin.join("upload.pid"))
@@ -1008,10 +1020,7 @@ fn install_scripts_run_under_bash_too() {
     assert_eq!(h.execs(), ["run --stdio", "run --stdio"]);
 }
 
-/// A remote `mkdir` that fails as on a full disk. A real ENOSPC needs a small mount, which these
-/// tests cannot make; R30's sshd suite covers the real one.
-const FULL_DISK_MKDIR: &str =
-    "#!/bin/sh\necho \"mkdir: cannot create directory: No space left on device\" >&2\nexit 1\n";
+const FULL_DISK_MKDIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/bin/fake-mkdir-full");
 
 fn is_root() -> bool {
     rustix::process::getuid().is_root()

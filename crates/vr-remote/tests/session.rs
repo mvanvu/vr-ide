@@ -1253,4 +1253,286 @@ mod session {
     fn shutdown_deadline_covers_the_server_grace() {
         assert!(vr_remote::session::SHUTDOWN_DEADLINE >= Duration::from_secs(8));
     }
+
+    // ------------------------------------------- stalled writes and write failures (SEC-R29)
+
+    mod stalled_writes {
+        use std::io::{self, ErrorKind};
+        use std::sync::mpsc;
+        use std::sync::{Arc, Condvar, Mutex};
+
+        use vr_remote::transport::{Killer, Transport};
+
+        use super::*;
+
+        fn write_req(size: usize) -> Request {
+            Request::Write {
+                root: 0,
+                rel: b"a".to_vec(),
+                expect: vr_proto::msg::Expect::Absent,
+                save_id: [1; 16],
+                size: size as u64,
+                sha256: [0; 32],
+                new_mode: None,
+            }
+        }
+
+        fn stat_res() -> Result<Response, RpcError> {
+            Ok(Response::Stat(vr_proto::msg::FileStat {
+                kind: EntryKind::Dir,
+                stamp: stamp(),
+            }))
+        }
+
+        /// Reads client frames until one matches `stop` (or EOF / read timeout); returns the
+        /// data bytes seen on `stream` before it and whether `stop` was seen.
+        fn read_until(
+            f: &mut Fake,
+            stream: u32,
+            stop: impl Fn(&ClientMsg) -> bool,
+        ) -> (usize, bool) {
+            let mut data = 0;
+            while let Some(m) = f.recv() {
+                if stop(&m) {
+                    return (data, true);
+                }
+                if let ClientMsg::Data { stream: s, data: d } = &m
+                    && *s == stream
+                {
+                    data += d.len();
+                }
+            }
+            (data, false)
+        }
+
+        #[test]
+        fn a_write_whose_helper_stops_reading_times_out_at_the_stream_deadline() {
+            let (s, mut f) = connect();
+            // Far more than the socket buffer and the client's send queue hold together.
+            let body = vec![b'z'; 16 * 1024 * 1024];
+            let mut st = s.open(write_req(body.len())).unwrap();
+            let id = st.id();
+            st.set_deadline(Instant::now() + Duration::from_millis(800));
+            let (got, _) = f.req();
+            assert_eq!(got, id);
+            // The fake now reads nothing more while the client sends.
+            let t0 = Instant::now();
+            let r = st.send_data(&body);
+            let took = t0.elapsed();
+            assert!(matches!(r, Err(RemoteError::Timeout)), "{r:?}");
+            assert!(took < Duration::from_secs(3), "{took:?}");
+            assert!(took >= Duration::from_millis(500), "{took:?}");
+            // The timed-out stream is cancelled: further sends on it queue nothing.
+            assert!(matches!(
+                st.send_data(b"late"),
+                Err(RemoteError::Disconnected)
+            ));
+            assert!(matches!(st.send_end(), Err(RemoteError::Disconnected)));
+            // The helper reads again: the stream was cancelled and its queued data dropped, so
+            // nothing of it follows the Cancel, and the session still serves other requests.
+            let (_, cancelled) = read_until(&mut f, id, |m| *m == ClientMsg::Cancel { stream: id });
+            assert!(cancelled, "the timed-out stream is cancelled");
+            let s2 = s.clone();
+            let h = thread::spawn(move || s2.call(stat_req(), T));
+            let (after, req_seen) = read_until(&mut f, id, |m| matches!(m, ClientMsg::Req { .. }));
+            assert!(req_seen);
+            assert_eq!(
+                after, 0,
+                "data of the cancelled stream still sent after the Cancel"
+            );
+            f.res(id + 1, stat_res());
+            assert!(matches!(h.join().unwrap(), Ok(Response::Stat(_))));
+            f.res(id, Err(RpcError::Cancelled));
+            // The first deadline is long gone; wait for the cancel's answer instead.
+            st.set_deadline(Instant::now() + T);
+            assert!(matches!(st.recv(), Err(RemoteError::Cancelled)));
+            assert_eq!(s.state(), SessionState::Connected);
+            // Nothing of the cancelled stream is still queued behind other traffic.
+            f.r.set_read_timeout(Some(Duration::from_millis(300)))
+                .unwrap();
+            let (late, _) = read_until(&mut f, id, |_| false);
+            assert_eq!(late, 0);
+        }
+
+        #[test]
+        fn a_send_without_a_stream_deadline_gives_up_after_the_session_send_timeout() {
+            let mut o = opts();
+            o.send_timeout = Duration::from_millis(500);
+            let (s, _, mut f) = connect_with(o);
+            let st = s.open(write_req(16 * 1024 * 1024)).unwrap();
+            let _ = f.req();
+            // The PTY input pump sends through a StreamSender, which has no deadline of its own.
+            let sender = st.sender().unwrap();
+            let t0 = Instant::now();
+            let r = sender.send_data(&vec![b'z'; 16 * 1024 * 1024]);
+            let took = t0.elapsed();
+            assert!(matches!(r, Err(RemoteError::Timeout)), "{r:?}");
+            assert!(took < Duration::from_secs(3), "{took:?}");
+            assert!(took >= Duration::from_millis(300), "{took:?}");
+            // Later sends on the cancelled stream fail at once.
+            assert!(matches!(
+                sender.send_data(b"x"),
+                Err(RemoteError::Disconnected)
+            ));
+            assert_eq!(s.state(), SessionState::Connected);
+        }
+
+        #[test]
+        fn default_send_timeout_is_thirty_seconds() {
+            assert_eq!(
+                SessionOptions::new(SERVER).send_timeout,
+                Duration::from_secs(30)
+            );
+        }
+
+        /// What the gated client transport does: writes start failing on demand, and once a write
+        /// failed the reader holds bytes it already read until the transport is killed or
+        /// `HOLD` passes, so a write failure lands before the reader handles an answer that had
+        /// already arrived.
+        #[derive(Default)]
+        struct GateSt {
+            fail_writes: bool,
+            hold: bool,
+            write_failed_at: Option<Instant>,
+            killed: bool,
+        }
+
+        #[derive(Default)]
+        struct Gate {
+            st: Mutex<GateSt>,
+            cv: Condvar,
+        }
+
+        const HOLD: Duration = Duration::from_millis(200);
+
+        impl Gate {
+            fn set(&self, f: impl FnOnce(&mut GateSt)) {
+                f(&mut self.st.lock().unwrap());
+                self.cv.notify_all();
+            }
+        }
+
+        struct GatedReader(UnixStream, Arc<Gate>);
+
+        impl Read for GatedReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let n = self.0.read(buf)?;
+                let g = &self.1;
+                let st = g.st.lock().unwrap();
+                if st.hold && n > 0 {
+                    let (st, _) = g
+                        .cv
+                        .wait_timeout_while(st, T, |s| s.write_failed_at.is_none() && !s.killed)
+                        .unwrap();
+                    let _ = g.cv.wait_timeout_while(st, HOLD, |s| !s.killed).unwrap();
+                }
+                Ok(n)
+            }
+        }
+
+        struct GatedWriter(UnixStream, Arc<Gate>);
+
+        impl Write for GatedWriter {
+            fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+                if self.1.st.lock().unwrap().fail_writes {
+                    self.1.set(|s| s.write_failed_at = Some(Instant::now()));
+                    return Err(io::Error::from(ErrorKind::BrokenPipe));
+                }
+                self.0.write(b)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                self.0.flush()
+            }
+        }
+
+        fn connect_gated() -> (Session, Fake, Arc<Gate>) {
+            let (client, server) = UnixStream::pair().unwrap();
+            let gate = Arc::new(Gate::default());
+            let killer = {
+                let (c, g) = (client.try_clone().unwrap(), gate.clone());
+                Killer::new(move || {
+                    let _ = c.shutdown(std::net::Shutdown::Both);
+                    g.set(|s| s.killed = true);
+                })
+            };
+            let t = Transport::new(
+                GatedReader(client.try_clone().unwrap(), gate.clone()),
+                GatedWriter(client, gate.clone()),
+                killer,
+            );
+            let h = thread::spawn(move || Session::start(t, opts()));
+            let mut f = Fake::new(vr_remote::transport::PipePeer {
+                reader: server.try_clone().unwrap(),
+                writer: server,
+            });
+            handshake(&mut f);
+            let (s, _) = h.join().unwrap().unwrap();
+            (s, f, gate)
+        }
+
+        #[test]
+        fn an_answer_read_before_a_write_failure_still_reaches_its_stream() {
+            let (s, mut f, gate) = connect_gated();
+            let (ended_tx, ended_rx) = mpsc::channel();
+            s.on_state(move |st| {
+                let _ = ended_tx.send((st.clone(), Instant::now()));
+            });
+            let s2 = s.clone();
+            let h = thread::spawn(move || s2.call(stat_req(), T));
+            let (id, _) = f.req();
+            gate.set(|g| g.hold = true);
+            // The answer is on the wire; the client's reader has it but has not handled it yet.
+            f.res(id, stat_res());
+            gate.set(|g| g.fail_writes = true);
+            // Any write now fails, as when the helper closed its end fully after answering.
+            let _ = s.open(stat_req());
+            assert!(
+                matches!(h.join().unwrap(), Ok(Response::Stat(_))),
+                "the answer that arrived first is given, not a lost link"
+            );
+            // Nothing more can be sent once a write failed.
+            assert!(matches!(s.open(stat_req()), Err(RemoteError::Disconnected)));
+            // The helper stays silent without closing: the link is still declared lost, bounded.
+            let (state, at) = ended_rx.recv_timeout(T).expect("session ends");
+            assert_eq!(state, SessionState::Dropped);
+            let failed = gate.st.lock().unwrap().write_failed_at.unwrap();
+            let lag = at.saturating_duration_since(failed);
+            assert!(lag < Duration::from_secs(3), "{lag:?}");
+            drop(f);
+        }
+
+        #[test]
+        fn a_write_failure_waits_for_the_reader_and_the_helper_close_ends_it_before_the_grace() {
+            let (s, f, gate) = connect_gated();
+            let (ended_tx, ended_rx) = mpsc::channel();
+            s.on_state(move |st| {
+                let _ = ended_tx.send(st.clone());
+            });
+            gate.set(|g| g.fail_writes = true);
+            let _ = s.open(stat_req());
+            {
+                let g = gate.st.lock().unwrap();
+                let (g, _) = gate
+                    .cv
+                    .wait_timeout_while(g, T, |g| g.write_failed_at.is_none())
+                    .unwrap();
+                assert!(g.write_failed_at.is_some(), "the write failed");
+            }
+            // The failed write alone does not end the session: the reader may still have answers.
+            assert_eq!(
+                ended_rx.recv_timeout(Duration::from_millis(150)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            );
+            // The helper's close reaches the reader, which ends the session well inside the grace.
+            let t0 = Instant::now();
+            let _ = f.w.shutdown(std::net::Shutdown::Write);
+            assert_eq!(ended_rx.recv_timeout(T), Ok(SessionState::Dropped));
+            assert!(
+                t0.elapsed() < Duration::from_millis(500),
+                "{:?}",
+                t0.elapsed()
+            );
+        }
+    }
 }
