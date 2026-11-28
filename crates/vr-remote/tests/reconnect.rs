@@ -1,0 +1,1241 @@
+//! Supervisor (R21): reconnect after a drop with a fresh helper, the host and root fence before
+//! anything is sent (SEC-R16), bounded backoff with one reinstall per cycle (SEC-R17), what is
+//! restored after the fence (roots, watches, tokens, lost saves, SEC-R15) and the events.
+//!
+//! The first connection is the testkit's in-process helper; each reconnect starts another
+//! in-process helper over a pipe pair whose input is counted, so "nothing sent" is a byte count.
+//! The end-to-end cases run [`SshConnector`] against `tests/bin/fake-ssh` (no network, no real
+//! ssh), whose "helper" is this test binary serving the real protocol (`fake_helper_entry`).
+
+use std::collections::VecDeque;
+use std::ffi::OsString;
+use std::fs;
+use std::io::{self, Read};
+use std::os::fd::AsFd;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use sha2::{Digest, Sha256};
+use vr_core::{DocError, Document, FsEvent, motion};
+use vr_fs::place::{SaveHow, WorkspaceFs};
+use vr_remote::builds::{CompiledBuild, HelperFile, HelperOptions, TRIPLES};
+use vr_remote::error::ConnectError;
+use vr_remote::fs::RemoteFs;
+use vr_remote::pty::{Program, PtyRequest};
+use vr_remote::remote::{FailReason, HostInfo, LinkState, Remote, RemoteEvent};
+use vr_remote::session::Session;
+use vr_remote::ssh::argv::forbidden_word;
+use vr_remote::ssh::install::connect_with;
+use vr_remote::ssh::scripts::InstallDir;
+use vr_remote::ssh::{ConnectOptions, ControlMaster, SshEndpoint};
+use vr_remote::supervisor::{
+    Attempt, BACKOFF, Clock, Connector, MAX_TRIES, SshConnector, Stop, Supervisor, SystemClock,
+};
+use vr_remote::{testkit, transport};
+use vr_server::{End, ServeOptions};
+use vr_term::TermStatus;
+
+/// Upper bound for anything a test waits for; a pass is much faster.
+const T: Duration = Duration::from_secs(20);
+
+// ------------------------------------------------------------------------------ test parts
+
+/// A clock that never waits and records every wait asked of it.
+#[derive(Clone, Default)]
+struct FakeClock {
+    waits: Arc<Mutex<Vec<Duration>>>,
+}
+
+impl Clock for FakeClock {
+    fn wait(&mut self, d: Duration, _stop: &Stop) {
+        self.waits.lock().unwrap().push(d);
+    }
+}
+
+/// Counts the bytes the helper read from the client.
+struct Counting {
+    inner: UnixStream,
+    n: Arc<AtomicU64>,
+    hold: Option<Arc<Hold>>,
+}
+
+impl Read for Counting {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let got = self.inner.read(buf)?;
+        self.n.fetch_add(got as u64, Ordering::SeqCst);
+        if let Some(h) = &self.hold
+            && got > 0
+            && h.armed.swap(false, Ordering::SeqCst)
+        {
+            h.wait(got as u64);
+        }
+        Ok(got)
+    }
+}
+
+/// A gate the test opens: each [`wait`](Hold::wait) is recorded and blocks until then.
+#[derive(Default)]
+struct Hold {
+    /// Set when the next read of a helper is to be held (see [`Counting`]).
+    armed: AtomicBool,
+    st: Mutex<(bool, Vec<u64>)>,
+    cv: Condvar,
+}
+
+impl Hold {
+    fn wait(&self, n: u64) {
+        let mut st = self.st.lock().unwrap();
+        st.1.push(n);
+        self.cv.notify_all();
+        while !st.0 {
+            st = self.cv.wait(st).unwrap();
+        }
+    }
+
+    fn open(&self) {
+        self.st.lock().unwrap().0 = true;
+        self.cv.notify_all();
+    }
+
+    /// Waits until `count` callers are held; what each reported.
+    fn until_held(&self, count: usize) -> Vec<u64> {
+        let end = Instant::now() + T;
+        let mut st = self.st.lock().unwrap();
+        while st.1.len() < count {
+            let left = end.saturating_duration_since(Instant::now());
+            assert!(
+                !left.is_zero(),
+                "only {} of {count} held in time",
+                st.1.len()
+            );
+            st = self.cv.wait_timeout(st, left).unwrap().0;
+        }
+        st.1.clone()
+    }
+}
+
+/// Opens the hold when the test ends, also by a panic, so no held thread is left behind.
+struct Opener(Arc<Hold>);
+
+impl Drop for Opener {
+    fn drop(&mut self) {
+        self.0.open();
+    }
+}
+
+/// One helper a reconnect started.
+struct Served {
+    /// Bytes read by the helper in all.
+    read: Arc<AtomicU64>,
+    /// Bytes read when the handshake was done (VRC1 line and Hello).
+    at_hello: u64,
+    server: Option<JoinHandle<End>>,
+    streams: Vec<UnixStream>,
+}
+
+impl Served {
+    /// Bytes the client sent after the handshake, once this helper has ended.
+    fn sent_after_hello(&mut self) -> u64 {
+        if let Some(s) = self.server.take() {
+            let (tx, rx) = mpsc::channel();
+            thread::spawn(move || {
+                let _ = tx.send(s.join());
+            });
+            let _ = rx.recv_timeout(T).expect("the refused helper ends");
+        }
+        self.read.load(Ordering::SeqCst) - self.at_hello
+    }
+}
+
+impl Drop for Served {
+    fn drop(&mut self) {
+        for s in &self.streams {
+            let _ = s.shutdown(std::net::Shutdown::Both);
+        }
+    }
+}
+
+/// What the test connector saw and started.
+#[derive(Default)]
+struct Log {
+    master_checks: usize,
+    may_install: Vec<bool>,
+    served: Vec<Served>,
+}
+
+/// A connector that starts in-process helpers whose install dir is `dir`.
+struct TestConnector {
+    dir: PathBuf,
+    /// Answers of the master check, one per try; `true` once empty.
+    masters: VecDeque<bool>,
+    /// Errors of the next launches, one per try; a helper is served once empty.
+    fails: VecDeque<ConnectError>,
+    /// Every launch fails with this.
+    always: Option<ConnectError>,
+    /// The `uid` the next helper reports is moved by this (a uid change on the host).
+    /// Holds the first read of the next helper after its handshake (the fence request).
+    hold: Option<Arc<Hold>>,
+    uid_shift: u32,
+    log: Arc<Mutex<Log>>,
+}
+
+impl TestConnector {
+    fn new(dir: &Path) -> (TestConnector, Arc<Mutex<Log>>) {
+        let log = Arc::new(Mutex::new(Log::default()));
+        (
+            TestConnector {
+                dir: dir.to_path_buf(),
+                masters: VecDeque::new(),
+                fails: VecDeque::new(),
+                always: None,
+                uid_shift: 0,
+                hold: None,
+                log: log.clone(),
+            },
+            log,
+        )
+    }
+}
+
+impl Connector for TestConnector {
+    fn master_alive(&mut self) -> bool {
+        self.log.lock().unwrap().master_checks += 1;
+        self.masters.pop_front().unwrap_or(true)
+    }
+
+    fn launch(&mut self, may_install: bool, _stop: &Stop) -> Attempt {
+        self.log.lock().unwrap().may_install.push(may_install);
+        // Installs whenever it may, like a host whose helper keeps going missing.
+        let installed = may_install;
+        if let Some(e) = self.always.clone().or_else(|| self.fails.pop_front()) {
+            return Attempt {
+                result: Err(e),
+                installed,
+            };
+        }
+        let (session, mut info, served) = serve(&self.dir, self.hold.clone());
+        info.uid = info.uid.wrapping_add(self.uid_shift);
+        self.log.lock().unwrap().served.push(served);
+        Attempt {
+            result: Ok((session, info)),
+            installed,
+        }
+    }
+}
+
+/// Starts an in-process helper over a pipe pair whose input is counted.
+fn serve(dir: &Path, hold: Option<Arc<Hold>>) -> (Session, HostInfo, Served) {
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let (transport, peer) = transport::pipe().unwrap();
+    let read = Arc::new(AtomicU64::new(0));
+    let streams = vec![
+        peer.reader.try_clone().unwrap(),
+        peer.writer.try_clone().unwrap(),
+    ];
+    let reader = Counting {
+        inner: peer.reader,
+        n: read.clone(),
+        hold: hold.clone(),
+    };
+    let opts = ServeOptions {
+        install_dir: Some(dir.to_path_buf()),
+        grace: Duration::from_millis(100),
+        ..ServeOptions::default()
+    };
+    let writer = peer.writer;
+    let server = thread::spawn(move || vr_server::serve(reader, writer, opts));
+    let (session, info) =
+        Session::start(transport, testkit::session_options()).expect("helper handshake");
+    let at_hello = read.load(Ordering::SeqCst);
+    if let Some(h) = &hold {
+        h.armed.store(true, Ordering::SeqCst);
+    }
+    (
+        session,
+        info,
+        Served {
+            read,
+            at_hello,
+            server: Some(server),
+            streams,
+        },
+    )
+}
+
+/// Collects events until `done` matches one; panics with what came when it does not in time.
+fn until(rx: &Receiver<RemoteEvent>, done: impl Fn(&RemoteEvent) -> bool) -> Vec<RemoteEvent> {
+    let end = Instant::now() + T;
+    let mut got = Vec::new();
+    loop {
+        let left = end.saturating_duration_since(Instant::now());
+        match rx.recv_timeout(left) {
+            Ok(e) => {
+                let stop = done(&e);
+                got.push(e);
+                if stop {
+                    return got;
+                }
+            }
+            Err(_) => panic!("no matching event in time; got {got:?}"),
+        }
+    }
+}
+
+fn type_at_end(doc: &mut Document, s: &str) {
+    motion::doc_end(&mut doc.buffer, false);
+    doc.buffer.insert_text(s);
+}
+
+/// A connected window: the testkit helper, its place with one open folder `w`, and the files
+/// `a.txt`, `b.txt`, `c.txt` in it.
+struct Window {
+    tmp: tempfile::TempDir,
+    remote: Remote,
+    place: RemoteFs,
+    handle: testkit::ServerHandle,
+    root: PathBuf,
+}
+
+impl Window {
+    fn new() -> Window {
+        let tmp = tempfile::tempdir().unwrap();
+        let server = tmp.path().join("server");
+        let w = tmp.path().join("w");
+        fs::create_dir_all(&server).unwrap();
+        fs::create_dir_all(&w).unwrap();
+        for (n, b) in [("a.txt", "one\n"), ("b.txt", "bee\n"), ("c.txt", "sea\n")] {
+            fs::write(w.join(n), b).unwrap();
+        }
+        let (remote, handle) = testkit::remote(&server);
+        // Short enough for a cut save to time out soon, long enough for a loaded machine.
+        let place = RemoteFs::with_deadline(remote.clone(), Duration::from_secs(2));
+        let root = place.open_root(&w).unwrap();
+        Window {
+            tmp,
+            remote,
+            place,
+            handle,
+            root,
+        }
+    }
+
+    fn server_dir(&self) -> PathBuf {
+        self.tmp.path().join("server")
+    }
+
+    fn at(&self, name: &str) -> PathBuf {
+        self.root.join(name)
+    }
+
+    fn open(&self, name: &str) -> Document {
+        self.place.open_doc(&self.at(name), 1 << 20, false).unwrap()
+    }
+
+    /// Saves `a.txt` with a line added while the link is held: the bytes go out, the answer
+    /// never comes. The link stays cut.
+    fn lose_a_save(&self) {
+        let mut doc = self.open("a.txt");
+        type_at_end(&mut doc, "two\n");
+        self.handle.cut();
+        let r = self.place.save_doc(&mut doc, SaveHow::Checked);
+        assert!(
+            matches!(&r, Err(DocError::Io(e)) if e.kind() == io::ErrorKind::TimedOut),
+            "{r:?}"
+        );
+        assert_eq!(self.place.lost_saves(), 1);
+    }
+}
+
+fn is_failed(e: &RemoteEvent) -> bool {
+    matches!(e, RemoteEvent::StateChanged(LinkState::Failed(_)))
+}
+
+// ------------------------------------------------------------------------- reconnect cases
+
+#[test]
+fn reconnect_reopens_roots_rearms_watches_rechecks_tokens_and_resends_the_lost_save() {
+    let w = Window::new();
+    let (conn, log) = TestConnector::new(&w.server_dir());
+    let clock = FakeClock::default();
+    let events = w.remote.events();
+    let sup = Supervisor::start(w.place.clone(), Box::new(conn), Box::new(clock.clone()));
+
+    let _b = w.open("b.txt");
+    let _c = w.open("c.txt");
+    let (tx, fs_rx) = mpsc::channel();
+    let mut watch = w.place.watcher(tx).unwrap();
+    watch.watch_dir(&w.root).unwrap();
+    w.lose_a_save();
+    // Changed elsewhere while the link is down.
+    fs::write(w.at("b.txt"), "changed elsewhere\n").unwrap();
+    w.handle.kill();
+
+    let got = until(&events, |e| *e == RemoteEvent::Reconnected);
+    let pos = |want: &RemoteEvent| got.iter().position(|e| e == want);
+    let stalled = pos(&RemoteEvent::StateChanged(LinkState::Stalled)).expect("stalled");
+    let trying =
+        pos(&RemoteEvent::StateChanged(LinkState::Reconnecting { n: 1 })).expect("reconnecting");
+    let connected = pos(&RemoteEvent::StateChanged(LinkState::Connected)).expect("connected");
+    let changed = pos(&RemoteEvent::FilesChanged(vec![w.at("b.txt")])).expect("b.txt changed");
+    assert!(
+        stalled < trying && trying < connected && connected < changed,
+        "{got:?}"
+    );
+    assert_eq!(*got.last().unwrap(), RemoteEvent::Reconnected);
+    assert_eq!(w.remote.state(), LinkState::Connected);
+    assert_eq!(*clock.waits.lock().unwrap(), [BACKOFF[0]]);
+    {
+        let log = log.lock().unwrap();
+        assert_eq!(log.served.len(), 1, "one fresh helper");
+        assert_eq!(log.may_install, [true]);
+    }
+
+    // The root is the same folder under the new helper's id; calls work again.
+    let roots = w.place.roots();
+    assert_eq!(roots.len(), 1);
+    assert_eq!(roots[0].path, w.root);
+    assert!(w.place.is_dir(&w.root));
+
+    // The lost save was sent again once, with its bytes; nothing is held any more.
+    assert_eq!(w.place.lost_saves(), 0);
+    assert_eq!(fs::read(w.at("a.txt")).unwrap(), b"one\ntwo\n");
+
+    // The watch works on the new helper.
+    fs::write(w.at("new.txt"), "x").unwrap();
+    let end = Instant::now() + T;
+    loop {
+        let ev = fs_rx
+            .recv_timeout(end.saturating_duration_since(Instant::now()))
+            .expect("the watch event after the reconnect");
+        if ev == FsEvent::Created(w.at("new.txt")) {
+            break;
+        }
+    }
+    drop(watch);
+    sup.stop();
+}
+
+#[test]
+fn reconnect_into_another_install_refuses_and_sends_nothing() {
+    let w = Window::new();
+    let other = w.tmp.path().join("other-install");
+    fs::create_dir_all(&other).unwrap();
+    let (conn, log) = TestConnector::new(&other);
+    let events = w.remote.events();
+    let sup = Supervisor::start(
+        w.place.clone(),
+        Box::new(conn),
+        Box::new(FakeClock::default()),
+    );
+    w.lose_a_save();
+    w.handle.kill();
+
+    let got = until(&events, is_failed);
+    assert_eq!(
+        *got.last().unwrap(),
+        RemoteEvent::StateChanged(LinkState::Failed(FailReason::DifferentServer)),
+        "{got:?}"
+    );
+    assert!(!got.contains(&RemoteEvent::Reconnected));
+    assert!(matches!(
+        w.remote.session(),
+        Err(vr_remote::error::RemoteError::Disconnected)
+    ));
+    // Nothing after the handshake: no root, watch, save or PTY reached the other helper.
+    let mut log = log.lock().unwrap();
+    assert_eq!(log.served.len(), 1, "no second try after a refusal");
+    assert_eq!(log.served[0].sent_after_hello(), 0);
+    drop(log);
+    // The save is still held, and the file was not written.
+    assert_eq!(w.place.lost_saves(), 1);
+    assert_eq!(fs::read(w.at("a.txt")).unwrap(), b"one\n");
+    sup.stop();
+}
+
+#[test]
+fn reconnect_as_another_uid_refuses_and_sends_nothing() {
+    let w = Window::new();
+    let (mut conn, log) = TestConnector::new(&w.server_dir());
+    conn.uid_shift = 1;
+    let events = w.remote.events();
+    let sup = Supervisor::start(
+        w.place.clone(),
+        Box::new(conn),
+        Box::new(FakeClock::default()),
+    );
+    w.lose_a_save();
+    w.handle.kill();
+
+    let got = until(&events, is_failed);
+    assert_eq!(
+        *got.last().unwrap(),
+        RemoteEvent::StateChanged(LinkState::Failed(FailReason::DifferentServer)),
+        "{got:?}"
+    );
+    let mut log = log.lock().unwrap();
+    assert_eq!(log.served.len(), 1);
+    assert_eq!(log.served[0].sent_after_hello(), 0);
+    drop(log);
+    assert_eq!(w.place.lost_saves(), 1);
+    assert_eq!(fs::read(w.at("a.txt")).unwrap(), b"one\n");
+    sup.stop();
+}
+
+#[test]
+fn reconnect_to_a_replaced_root_folder_refuses_before_any_save_or_watch() {
+    let w = Window::new();
+    let (conn, log) = TestConnector::new(&w.server_dir());
+    let events = w.remote.events();
+    let sup = Supervisor::start(
+        w.place.clone(),
+        Box::new(conn),
+        Box::new(FakeClock::default()),
+    );
+    let (tx, _fs_rx) = mpsc::channel();
+    let mut watch = w.place.watcher(tx).unwrap();
+    watch.watch_dir(&w.root).unwrap();
+    w.lose_a_save();
+    // A new folder with the same path: same name, other inode.
+    let old = w.tmp.path().join("w-old");
+    fs::rename(&w.root, &old).unwrap();
+    fs::create_dir(&w.root).unwrap();
+    assert_ne!(
+        fs::metadata(&old).unwrap().ino(),
+        fs::metadata(&w.root).unwrap().ino()
+    );
+    w.handle.kill();
+
+    let got = until(&events, is_failed);
+    assert_eq!(
+        *got.last().unwrap(),
+        RemoteEvent::StateChanged(LinkState::Failed(FailReason::DifferentFolder)),
+        "{got:?}"
+    );
+    assert!(!got.contains(&RemoteEvent::Reconnected));
+    // The held save went nowhere: not into the new folder, not into the old one.
+    assert!(!w.at("a.txt").exists());
+    assert_eq!(fs::read(old.join("a.txt")).unwrap(), b"one\n");
+    assert_eq!(w.place.lost_saves(), 1);
+    let mut log = log.lock().unwrap();
+    assert_eq!(log.served.len(), 1, "no second try after a refusal");
+    // Only the `OpenRoot` that the fence needs went out: one short frame.
+    let sent = log.served[0].sent_after_hello();
+    assert!(sent > 0 && sent < 256, "{sent} bytes");
+    drop(log);
+    drop(watch);
+    sup.stop();
+}
+
+#[test]
+fn reconnect_never_sends_a_root_id_of_the_old_helper_to_the_new_one() {
+    let w = Window::new();
+    let dirs: Vec<PathBuf> = ["x", "a", "b"]
+        .into_iter()
+        .map(|n| {
+            let d = w.tmp.path().join(n);
+            fs::create_dir(&d).unwrap();
+            fs::write(d.join("f.txt"), "same\n").unwrap();
+            d
+        })
+        .collect();
+    let x = w.place.open_root(&dirs[0]).unwrap();
+    let a = w.place.open_root(&dirs[1]).unwrap();
+    let b = w.place.open_root(&dirs[2]).unwrap();
+    // The next helper numbers w, a, b without the gap x leaves: the id `a` has on this helper
+    // is the one `b` gets on the next.
+    w.place.close_root(&x);
+    let to = a.join("new.txt");
+    let seen = w.place.seen(&to).unwrap();
+    let mut doc = w.open("a.txt");
+    let (conn, _log) = TestConnector::new(&w.server_dir());
+    let events = w.remote.events();
+    let sup = Supervisor::start(
+        w.place.clone(),
+        Box::new(conn),
+        Box::new(FakeClock::default()),
+    );
+
+    // A delete and a save to a new file of `a` have placed their path and are held before
+    // sending, like a save hashing a large buffer while the link drops and comes back.
+    let hold = Arc::new(Hold::default());
+    let _open = Opener(hold.clone());
+    {
+        let (hold, targets) = (hold.clone(), [a.join("f.txt"), to.clone()]);
+        w.place.set_locate_hook(move |p| {
+            if targets.iter().any(|t| t == p) {
+                hold.wait(0);
+            }
+        });
+    }
+    let place = w.place.clone();
+    let gone = a.join("f.txt");
+    let delete = thread::spawn(move || place.delete(&[gone]));
+    let place = w.place.clone();
+    let save = thread::spawn(move || {
+        place
+            .save_doc(&mut doc, SaveHow::AsSeen(&to, &seen))
+            .map(|_| ())
+    });
+    hold.until_held(2);
+    w.handle.kill();
+    until(&events, |e| *e == RemoteEvent::Reconnected);
+    hold.open();
+    let deleted = delete.join().unwrap();
+    let saved = save.join().unwrap();
+
+    assert_eq!(
+        fs::read(b.join("f.txt")).unwrap(),
+        b"same\n",
+        "the delete of a/f.txt reached b"
+    );
+    assert!(
+        !b.join("new.txt").exists(),
+        "the save to a/new.txt landed in b"
+    );
+    // Taken under the old helper, both are refused instead of being sent to the new one.
+    assert!(deleted[0].1.is_err(), "{deleted:?}");
+    assert!(
+        matches!(&saved, Err(DocError::Io(e)) if e.kind() == io::ErrorKind::NotConnected),
+        "{saved:?}"
+    );
+    assert!(a.join("f.txt").exists());
+    assert!(!a.join("new.txt").exists());
+    // Placed after the reconnect, the same request reaches `a`.
+    let again = w.place.delete(&[a.join("f.txt")]);
+    assert!(again[0].1.is_ok(), "{again:?}");
+    assert!(!a.join("f.txt").exists());
+    assert!(b.join("f.txt").exists());
+    sup.stop();
+}
+
+#[test]
+fn reconnect_drops_a_folder_whose_open_the_old_helper_answered() {
+    let w = Window::new();
+    let late = w.tmp.path().join("late");
+    fs::create_dir(&late).unwrap();
+    let (conn, _log) = TestConnector::new(&w.server_dir());
+    let events = w.remote.events();
+    let sup = Supervisor::start(
+        w.place.clone(),
+        Box::new(conn),
+        Box::new(FakeClock::default()),
+    );
+    // The old helper answered with its id for `late`; the reconnect runs before it is kept.
+    let hold = Arc::new(Hold::default());
+    let _open = Opener(hold.clone());
+    {
+        let (hold, target) = (hold.clone(), late.clone());
+        w.place.set_locate_hook(move |p| {
+            if p == target {
+                hold.wait(0);
+            }
+        });
+    }
+    let place = w.place.clone();
+    let dir = late.clone();
+    let opened = thread::spawn(move || place.open_root(&dir));
+    hold.until_held(1);
+    w.handle.kill();
+    until(&events, |e| *e == RemoteEvent::Reconnected);
+    hold.open();
+    let r = opened.join().unwrap();
+
+    assert!(
+        matches!(r, Err(vr_remote::error::RemoteError::Disconnected)),
+        "{r:?}"
+    );
+    let real = fs::canonicalize(&late).unwrap();
+    assert!(
+        !w.place.roots().iter().any(|r| r.path == real),
+        "a folder with an id of the old helper was kept"
+    );
+    // Opened again on the new helper, it is a folder of the window.
+    let real = w.place.open_root(&late).unwrap();
+    fs::write(real.join("f.txt"), "x\n").unwrap();
+    let gone = w.place.delete(&[real.join("f.txt")]);
+    assert!(gone[0].1.is_ok(), "{gone:?}");
+    assert!(!real.join("f.txt").exists());
+    sup.stop();
+}
+
+#[test]
+fn reconnect_refuses_ui_calls_during_the_fence_and_sends_none_of_them_later() {
+    let w = Window::new();
+    let (mut conn, log) = TestConnector::new(&w.server_dir());
+    let hold = Arc::new(Hold::default());
+    let _open = Opener(hold.clone());
+    conn.hold = Some(hold.clone());
+    let events = w.remote.events();
+    let mut doc = w.open("a.txt");
+    type_at_end(&mut doc, "two\n");
+    let sup = Supervisor::start(
+        w.place.clone(),
+        Box::new(conn),
+        Box::new(FakeClock::default()),
+    );
+    w.handle.kill();
+
+    // The new helper holds the fence's first request unread: the fence is running.
+    let fence = hold.until_held(1)[0];
+    assert!(
+        matches!(w.remote.state(), LinkState::Reconnecting { .. }),
+        "{:?}",
+        w.remote.state()
+    );
+    let saved = w.place.save_doc(&mut doc, SaveHow::Checked);
+    assert!(
+        matches!(&saved, Err(DocError::Io(e)) if e.kind() == io::ErrorKind::NotConnected),
+        "{saved:?}"
+    );
+    let pty = w.remote.spawn_pty(PtyRequest {
+        dir: None,
+        program: Program::Shell,
+        env: Vec::new(),
+        cols: 80,
+        rows: 24,
+        px_w: 0,
+        px_h: 0,
+    });
+    assert!(
+        matches!(pty, Err(vr_remote::error::RemoteError::Disconnected)),
+        "{:?}",
+        pty.err()
+    );
+    let deleted = w.place.delete(&[w.at("c.txt")]);
+    assert!(deleted[0].1.is_err(), "{deleted:?}");
+    assert!(w.place.create_file(&w.at("new.txt")).is_err());
+    assert!(w.place.rename(&w.at("b.txt"), &w.at("bb.txt")).is_err());
+    assert!(w.place.children(&w.root, &w.root, false, false).is_err());
+    hold.open();
+
+    until(&events, |e| *e == RemoteEvent::Reconnected);
+    assert!(
+        fence > 0 && fence < 256,
+        "the held read was the fence: {fence} bytes"
+    );
+    // None of the refused calls was queued and sent once the link was back.
+    assert_eq!(fs::read(w.at("a.txt")).unwrap(), b"one\n");
+    assert!(w.at("c.txt").exists());
+    assert!(w.at("b.txt").exists());
+    assert!(!w.at("new.txt").exists());
+    assert!(!w.at("bb.txt").exists());
+    assert_eq!(w.place.lost_saves(), 0, "a refused save is not a lost one");
+    assert_eq!(log.lock().unwrap().served.len(), 1);
+    // The window works again: the same save now lands.
+    w.place.save_doc(&mut doc, SaveHow::Checked).unwrap();
+    assert_eq!(fs::read(w.at("a.txt")).unwrap(), b"one\ntwo\n");
+    sup.stop();
+}
+
+#[test]
+fn reconnect_backoff_runs_ten_tries_on_the_table_with_one_reinstall_then_gives_up() {
+    let w = Window::new();
+    let (mut conn, log) = TestConnector::new(&w.server_dir());
+    conn.always = Some(ConnectError::Ssh {
+        code: Some(1),
+        tail: String::new(),
+    });
+    let clock = FakeClock::default();
+    let events = w.remote.events();
+    let sup = Supervisor::start(w.place.clone(), Box::new(conn), Box::new(clock.clone()));
+    w.handle.kill();
+
+    let got = until(&events, is_failed);
+    assert_eq!(
+        *got.last().unwrap(),
+        RemoteEvent::StateChanged(LinkState::Failed(FailReason::GaveUp))
+    );
+    let tries: Vec<u32> = got
+        .iter()
+        .filter_map(|e| match e {
+            RemoteEvent::StateChanged(LinkState::Reconnecting { n }) => Some(*n),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(tries, (1..=10).collect::<Vec<u32>>());
+    assert_eq!(MAX_TRIES, 10);
+    let waits = clock.waits.lock().unwrap().clone();
+    assert_eq!(waits, BACKOFF);
+    let secs: Vec<u64> = waits.iter().map(Duration::as_secs).collect();
+    assert_eq!(secs, [1, 2, 4, 8, 16, 30, 60, 60, 60, 60]);
+    assert_eq!(waits.iter().sum::<Duration>(), Duration::from_secs(301));
+    {
+        let log = log.lock().unwrap();
+        assert_eq!(log.may_install.len(), 10, "exactly ten tries");
+        assert_eq!(
+            log.may_install.iter().filter(|m| **m).count(),
+            1,
+            "one reinstall per cycle: {:?}",
+            log.may_install
+        );
+        assert!(log.may_install[0]);
+    }
+
+    // Retry is the user's: a new cycle, with its own reinstall.
+    sup.retry();
+    let got = until(&events, is_failed);
+    assert!(got.contains(&RemoteEvent::StateChanged(LinkState::Reconnecting { n: 1 })));
+    let log = log.lock().unwrap();
+    assert_eq!(log.may_install.len(), 20);
+    assert!(log.may_install[10]);
+    assert_eq!(log.may_install.iter().filter(|m| **m).count(), 2);
+    drop(log);
+    sup.stop();
+}
+
+#[test]
+fn reconnect_asks_for_a_login_once_per_cycle_while_the_master_is_gone() {
+    let w = Window::new();
+    let (mut conn, log) = TestConnector::new(&w.server_dir());
+    conn.masters = VecDeque::from([false, false, false]);
+    let events = w.remote.events();
+    let sup = Supervisor::start(
+        w.place.clone(),
+        Box::new(conn),
+        Box::new(FakeClock::default()),
+    );
+    w.handle.kill();
+
+    let got = until(&events, |e| *e == RemoteEvent::Reconnected);
+    let logins = got
+        .iter()
+        .filter(|e| **e == RemoteEvent::StateChanged(LinkState::LoginNeeded))
+        .count();
+    assert_eq!(logins, 1, "{got:?}");
+    let login = got
+        .iter()
+        .position(|e| *e == RemoteEvent::StateChanged(LinkState::LoginNeeded))
+        .unwrap();
+    let fourth = got
+        .iter()
+        .position(|e| *e == RemoteEvent::StateChanged(LinkState::Reconnecting { n: 4 }))
+        .expect("the try after the login");
+    assert!(login < fourth, "{got:?}");
+    let log = log.lock().unwrap();
+    assert_eq!(log.master_checks, 4);
+    assert_eq!(log.may_install.len(), 1, "no launch without the master");
+    drop(log);
+    sup.stop();
+}
+
+#[test]
+fn reconnect_login_error_of_a_launch_asks_for_the_login_and_tries_again() {
+    let w = Window::new();
+    let (mut conn, log) = TestConnector::new(&w.server_dir());
+    conn.fails = VecDeque::from([ConnectError::AuthNeeded, ConnectError::MasterGone]);
+    let events = w.remote.events();
+    let sup = Supervisor::start(
+        w.place.clone(),
+        Box::new(conn),
+        Box::new(FakeClock::default()),
+    );
+    w.handle.kill();
+    let got = until(&events, |e| *e == RemoteEvent::Reconnected);
+    assert_eq!(
+        got.iter()
+            .filter(|e| **e == RemoteEvent::StateChanged(LinkState::LoginNeeded))
+            .count(),
+        1,
+        "{got:?}"
+    );
+    assert_eq!(log.lock().unwrap().may_install.len(), 3);
+    sup.stop();
+}
+
+#[test]
+fn reconnect_stops_at_once_on_a_helper_of_another_version() {
+    let w = Window::new();
+    let (mut conn, log) = TestConnector::new(&w.server_dir());
+    conn.always = Some(ConnectError::Proto { server: 99 });
+    let events = w.remote.events();
+    let sup = Supervisor::start(
+        w.place.clone(),
+        Box::new(conn),
+        Box::new(FakeClock::default()),
+    );
+    w.handle.kill();
+    let got = until(&events, is_failed);
+    assert_eq!(
+        *got.last().unwrap(),
+        RemoteEvent::StateChanged(LinkState::Failed(FailReason::Version { server: 99 }))
+    );
+    assert_eq!(log.lock().unwrap().may_install.len(), 1);
+    sup.stop();
+}
+
+#[test]
+fn reconnect_reports_lost_ptys_before_reconnected() {
+    let w = Window::new();
+    let (conn, _log) = TestConnector::new(&w.server_dir());
+    let events = w.remote.events();
+    let sup = Supervisor::start(
+        w.place.clone(),
+        Box::new(conn),
+        Box::new(FakeClock::default()),
+    );
+    let link = w
+        .remote
+        .spawn_pty(PtyRequest {
+            dir: None,
+            program: Program::Shell,
+            env: Vec::new(),
+            cols: 80,
+            rows: 24,
+            px_w: 0,
+            px_h: 0,
+        })
+        .unwrap();
+    w.handle.kill();
+
+    let got = until(&events, |e| *e == RemoteEvent::Reconnected);
+    let lost = got
+        .iter()
+        .position(|e| *e == RemoteEvent::PtysLost(1))
+        .unwrap_or_else(|| panic!("PtysLost(1) in {got:?}"));
+    let stalled = got
+        .iter()
+        .position(|e| *e == RemoteEvent::StateChanged(LinkState::Stalled))
+        .unwrap();
+    assert!(stalled < lost && lost < got.len() - 1, "{got:?}");
+    assert_eq!(
+        link.control.wait(T),
+        Some(TermStatus::ConnectionLost),
+        "the link ends, no reattach (D32)"
+    );
+    drop(link);
+    sup.stop();
+}
+
+#[test]
+fn reconnect_does_not_start_while_connected_and_stops_with_the_window() {
+    let w = Window::new();
+    let (mut conn, log) = TestConnector::new(&w.server_dir());
+    conn.always = Some(ConnectError::Timeout(vr_remote::error::Step::Starting));
+    let events = w.remote.events();
+    let sup = Supervisor::start(w.place.clone(), Box::new(conn), Box::new(SystemClock));
+    thread::sleep(Duration::from_millis(50));
+    assert!(
+        log.lock().unwrap().may_install.is_empty(),
+        "no auto-connect"
+    );
+    w.handle.kill();
+    until(&events, |e| {
+        *e == RemoteEvent::StateChanged(LinkState::Reconnecting { n: 1 })
+    });
+    // The window closes during the first backoff wait (1 s): the supervisor ends at once.
+    let started = Instant::now();
+    w.remote.shutdown(false);
+    sup.stop();
+    assert!(started.elapsed() < Duration::from_millis(900));
+    assert!(
+        log.lock().unwrap().may_install.is_empty(),
+        "no launch after the close"
+    );
+    assert_eq!(w.remote.state(), LinkState::Closed);
+}
+
+#[test]
+fn supervisor_system_clock_waits_and_ends_early_on_stop() {
+    let stop = Arc::new(Stop::default());
+    let started = Instant::now();
+    SystemClock.wait(Duration::from_millis(60), &stop);
+    assert!(started.elapsed() >= Duration::from_millis(60));
+
+    let s2 = stop.clone();
+    let t = thread::spawn(move || {
+        let started = Instant::now();
+        SystemClock.wait(Duration::from_secs(60), &s2);
+        started.elapsed()
+    });
+    thread::sleep(Duration::from_millis(50));
+    stop.set();
+    assert!(stop.is_set());
+    assert!(
+        stop.flag().load(Ordering::SeqCst),
+        "the launch cancel flag follows"
+    );
+    assert!(t.join().unwrap() < Duration::from_secs(5));
+}
+
+// ----------------------------------------------------------- end to end through fake ssh
+
+const FAKE_SSH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/bin/fake-ssh");
+const TARGET: &str = "testhost";
+
+/// Runs only when started by the fake helper script: serves the real protocol on stdio.
+#[test]
+fn fake_helper_entry() {
+    let Some(dir) = std::env::var_os("VR_REMOTE_FAKE_INSTALL") else {
+        return;
+    };
+    let stdin = fs::File::from(io::stdin().as_fd().try_clone_to_owned().expect("stdin"));
+    let stdout = fs::File::from(io::stdout().as_fd().try_clone_to_owned().expect("stdout"));
+    let opts = ServeOptions {
+        install_dir: Some(PathBuf::from(dir)),
+        grace: Duration::from_millis(200),
+        silence: Duration::from_secs(5),
+        ..Default::default()
+    };
+    let _ = vr_server::serve(stdin, stdout, opts);
+    std::process::exit(0);
+}
+
+/// A fake host: `bin/ssh` is the fake ssh, `home` its `$HOME`, `state` the window's state dir.
+struct Host {
+    _tmp: tempfile::TempDir,
+    root: PathBuf,
+    bin: PathBuf,
+    home: PathBuf,
+    state: PathBuf,
+    helper: PathBuf,
+    bytes: Vec<u8>,
+}
+
+impl Host {
+    fn new() -> Host {
+        let tmp = tempfile::Builder::new().prefix("r21-").tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
+        let (bin, home, state) = (root.join("bin"), root.join("home"), root.join("state"));
+        for d in [&bin, &home, &state] {
+            fs::create_dir(d).unwrap();
+            fs::set_permissions(d, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        fs::copy(FAKE_SSH, bin.join("ssh")).unwrap();
+        fs::set_permissions(bin.join("ssh"), fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(bin.join("home"), home.as_os_str().as_encoded_bytes()).unwrap();
+        fs::write(bin.join("master"), "").unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let script = format!(
+            "#!/bin/sh\necho \"run $*\" >> {logs}/exec.log\n\
+             VR_REMOTE_FAKE_INSTALL=$(dirname \"$(dirname \"$0\")\") exec {exe} fake_helper_entry --exact --nocapture --test-threads=1 -q\n",
+            logs = root.display(),
+            exe = exe.display(),
+        );
+        let helper = root.join("local-vr-server");
+        fs::write(&helper, script.as_bytes()).unwrap();
+        Host {
+            _tmp: tmp,
+            root,
+            bin,
+            home,
+            state,
+            helper,
+            bytes: script.into_bytes(),
+        }
+    }
+
+    fn table(&self) -> Vec<CompiledBuild> {
+        let (sha256, size) = (Sha256::digest(&self.bytes).into(), self.bytes.len() as u64);
+        let local = if std::env::consts::ARCH == "aarch64" {
+            [TRIPLES[1], TRIPLES[0]]
+        } else {
+            [TRIPLES[0], TRIPLES[1]]
+        };
+        local
+            .iter()
+            .map(|t| CompiledBuild {
+                triple: t,
+                sha256,
+                size,
+            })
+            .collect()
+    }
+
+    fn ep(&self) -> SshEndpoint {
+        SshEndpoint {
+            ssh: self.bin.join("ssh"),
+            target: vec![TARGET.into()],
+            path_env: std::env::var_os("PATH").unwrap_or_default(),
+            env_remove: vec!["VR_REMOTE_FAKE_INSTALL".into()],
+            cwd: self.state.clone(),
+        }
+    }
+
+    fn cm(&self) -> ControlMaster {
+        ControlMaster::plan(&self.state, None, false).unwrap()
+    }
+
+    fn options(&self) -> ConnectOptions {
+        let mut o = ConnectOptions::new(
+            InstallDir::default(),
+            HelperOptions {
+                exe_dir: self.root.join("nowhere"),
+                cache_dir: self.root.join("nowhere"),
+                download: false,
+            },
+        );
+        o.session.ping_every = Duration::from_secs(3600);
+        o.session.stall_after = Duration::from_secs(7200);
+        o
+    }
+
+    fn locate(
+        &self,
+    ) -> impl Fn(&str, &dyn Fn(u64, u64), &AtomicBool) -> Result<HelperFile, ConnectError> + Send + 'static
+    {
+        let (path, first) = (self.helper.clone(), self.table()[0]);
+        move |_t: &str, _p: &dyn Fn(u64, u64), _c: &AtomicBool| {
+            Ok(HelperFile {
+                path: path.clone(),
+                sha256: first.sha256,
+                size: first.size,
+            })
+        }
+    }
+
+    fn connect(&self) -> Remote {
+        let (tx, _rx) = mpsc::channel();
+        let locate = self.locate();
+        connect_with(
+            &self.ep(),
+            &self.cm(),
+            &self.options(),
+            &self.table(),
+            &locate,
+            &tx,
+            &Arc::new(AtomicBool::new(false)),
+        )
+        .expect("first connect")
+    }
+
+    fn connector(&self) -> SshConnector {
+        SshConnector::with_builds(
+            self.ep(),
+            self.cm(),
+            self.options(),
+            self.table(),
+            Box::new(self.locate()),
+        )
+    }
+
+    /// Every ssh call as its argv words.
+    fn calls(&self) -> Vec<Vec<OsString>> {
+        fs::read_to_string(self.bin.join("argv.log"))
+            .unwrap_or_default()
+            .lines()
+            .map(|l| {
+                l.split('\u{1f}')
+                    .filter(|w| !w.is_empty())
+                    .map(OsString::from)
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn helper_runs(&self) -> usize {
+        fs::read_to_string(self.root.join("exec.log"))
+            .unwrap_or_default()
+            .lines()
+            .count()
+    }
+
+    fn uploads(&self) -> usize {
+        self.calls()
+            .iter()
+            .filter(|c| {
+                c.iter()
+                    .any(|w| w.to_string_lossy().contains("vr-server.tmp"))
+            })
+            .count()
+    }
+
+    /// Ends the running helper as a dead ssh channel would.
+    fn kill_helper(&self) {
+        let pid: i32 = fs::read_to_string(self.bin.join("launch.pid"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let pid = rustix::process::Pid::from_raw(pid).unwrap();
+        rustix::process::kill_process(pid, rustix::process::Signal::KILL).unwrap();
+    }
+
+    /// No call widens ssh, and every one is a hidden BatchMode call (SEC-R25).
+    fn assert_argv_rules(&self) {
+        let calls = self.calls();
+        assert!(!calls.is_empty());
+        for call in calls {
+            let t = call.iter().position(|w| w == TARGET).expect("target");
+            let own = &call[..t];
+            assert_eq!(forbidden_word(own, false), None, "{call:?}");
+            assert!(
+                own.windows(2)
+                    .any(|w| w[0] == "-o" && w[1] == "BatchMode=yes"),
+                "{call:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn reconnect_through_ssh_starts_a_fresh_helper_with_the_same_argv_rules() {
+    let h = Host::new();
+    let w = h.home.join("w");
+    fs::create_dir(&w).unwrap();
+    let remote = h.connect();
+    let place = RemoteFs::new(remote.clone());
+    let root = place.open_root(&w).unwrap();
+    assert_eq!(h.helper_runs(), 1);
+    let events = remote.events();
+    let sup = Supervisor::start(
+        place.clone(),
+        Box::new(h.connector()),
+        Box::new(FakeClock::default()),
+    );
+    h.kill_helper();
+
+    let got = until(&events, |e| *e == RemoteEvent::Reconnected || is_failed(e));
+    assert_eq!(*got.last().unwrap(), RemoteEvent::Reconnected, "{got:?}");
+    assert_eq!(h.helper_runs(), 2, "a fresh helper (D32)");
+    assert_eq!(
+        h.uploads(),
+        1,
+        "installed helper reused: only the first connect uploaded"
+    );
+    assert!(place.is_dir(&root));
+    h.assert_argv_rules();
+    sup.stop();
+    remote.shutdown(false);
+}
+
+#[test]
+fn reconnect_through_ssh_into_another_home_reinstalls_once_and_refuses() {
+    let h = Host::new();
+    let w = h.home.join("w");
+    fs::create_dir(&w).unwrap();
+    let remote = h.connect();
+    let place = RemoteFs::new(remote.clone());
+    place.open_root(&w).unwrap();
+    let events = remote.events();
+    let sup = Supervisor::start(
+        place.clone(),
+        Box::new(h.connector()),
+        Box::new(FakeClock::default()),
+    );
+    // The same target now reaches another account home: another install, another install id.
+    let home2 = h.root.join("home2");
+    fs::create_dir(&home2).unwrap();
+    fs::set_permissions(&home2, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::create_dir(home2.join("w")).unwrap();
+    fs::write(h.bin.join("home"), home2.as_os_str().as_encoded_bytes()).unwrap();
+    h.kill_helper();
+
+    let got = until(&events, is_failed);
+    assert_eq!(
+        *got.last().unwrap(),
+        RemoteEvent::StateChanged(LinkState::Failed(FailReason::DifferentServer)),
+        "{got:?}"
+    );
+    assert_eq!(h.uploads(), 2, "one reinstall in the cycle");
+    let left: Vec<_> = fs::read_dir(home2.join("w")).unwrap().collect();
+    assert!(left.is_empty(), "zero writes in the other home's folder");
+    h.assert_argv_rules();
+    sup.stop();
+    remote.shutdown(false);
+}

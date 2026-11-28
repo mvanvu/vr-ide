@@ -29,7 +29,7 @@ use vr_proto::msg::{Event, PtySig, Request, Response};
 use vr_term::{Foreground, PtyControl, PtyLink, PtySignal, TermError, TermStatus};
 
 use crate::error::RemoteError;
-use crate::remote::Remote;
+use crate::remote::{PtyTicket, Remote};
 use crate::search::{CALL_DEADLINE, close_root, open_root};
 use crate::session::{Canceller, Item, Session, SessionState, Stream, StreamSender};
 
@@ -126,6 +126,8 @@ struct St {
     status: TermStatus,
     pid: Option<u32>,
     fg: Option<Foreground>,
+    /// Counts this link for `PtysLost` while it runs.
+    live: Option<PtyTicket>,
 }
 
 /// What the pumps learn and the control reports.
@@ -140,7 +142,13 @@ impl PtyState {
         let mut st = lock(&self.st);
         if st.status == TermStatus::Running {
             st.status = status;
+            let live = st.live.take();
             drop(st);
+            if let Some(t) = live
+                && status == TermStatus::ConnectionLost
+            {
+                t.lost();
+            }
             self.cv.notify_all();
         }
     }
@@ -251,7 +259,7 @@ impl Remote {
     /// run it off the UI thread. `Disconnected` at once while the link is down (D32); `Busy`
     /// at 16 PTYs (SEC-R29) or when no pipe or thread can be made here.
     pub fn spawn_pty(&self, req: PtyRequest) -> Result<PtyLink, RemoteError> {
-        let session = self.session()?;
+        let (session, generation) = self.live_session()?;
         let env = filter_env(req.env.iter().map(|(k, v)| (k, v)));
         // Pipes first: a local failure must not start anything on the server.
         let pipes = std::io::pipe().and_then(|o| std::io::pipe().map(|i| (o, i)));
@@ -287,11 +295,13 @@ impl Remote {
                 status: TermStatus::Running,
                 pid: None,
                 fg: None,
+                live: None,
             }),
             cv: Condvar::new(),
         });
         let first = wait_started(&mut stream, &state)?;
         drop(lease);
+        lock(&state.st).live = Some(self.pty_ticket(generation));
         // Registered after the start: a drop during the start already failed it above.
         let weak = Arc::downgrade(&state);
         let answered = stream.answered();
