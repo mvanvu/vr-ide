@@ -222,14 +222,15 @@ impl Drop for RemotePty {
 
 /// Closes the root opened for the start folder once the program started (or failed to).
 struct RootLease<'a> {
-    remote: &'a Remote,
+    /// The session the start runs on; the id is only a number of its helper (SEC-R16).
+    session: &'a Session,
     id: Option<u32>,
 }
 
 impl Drop for RootLease<'_> {
     fn drop(&mut self) {
         if let Some(id) = self.id.take() {
-            close_root(self.remote, id);
+            close_root(self.session, id);
         }
     }
 }
@@ -268,13 +269,13 @@ impl Remote {
             RemoteError::Busy
         })?;
         let mut lease = RootLease {
-            remote: self,
+            session: &session,
             id: None,
         };
         let root = match &req.dir {
             None => None,
             Some(dir) if dir.is_absolute() => {
-                let (id, _) = open_root(self, dir)?;
+                let (id, _) = open_root(&session, dir)?;
                 lease.id = Some(id);
                 Some(id)
             }
