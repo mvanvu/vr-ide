@@ -130,6 +130,60 @@ pub enum ConnectError {
     Protocol(Violation),
     #[error("cancelled")]
     Cancelled,
+    /// `remote.install_dir` breaks the install folder rules (SEC-R1); nothing was started.
+    #[error(
+        "remote.install_dir is not allowed: use ~/<folder> or an absolute path made of letters, \
+         digits and . _ / - without a .. part, outside /tmp, /var/tmp, /dev/shm and /run/user"
+    )]
+    BadInstallDir,
+    /// No `ssh` on an absolute PATH entry.
+    #[error("ssh was not found on PATH: install the OpenSSH client")]
+    NoSsh,
+    /// A local control socket folder failed its checks (SEC-R24). `why` is a fixed text.
+    #[error("vr-ide's ssh control folder {} {why}", dir.display())]
+    LocalDir { dir: PathBuf, why: &'static str },
+    /// The probe named another system than Linux on x86_64 / aarch64; nothing was uploaded.
+    /// `os` and `arch` are the remote's words, sanitized and capped when built.
+    #[error(
+        "the remote host runs {os} on {arch}; the remote helper supports Linux on x86_64 and \
+         aarch64 only"
+    )]
+    Unsupported { os: String, arch: String },
+    /// `dir` is the install folder as configured (`~/…` or absolute), never a server-sent path.
+    #[error(
+        "the remote folder {dir} does not allow running programs (noexec): set remote.install_dir \
+         to a folder on another file system"
+    )]
+    NoExec { dir: String },
+    #[error(
+        "the remote folder {dir} or one of its parents up to the home folder is a link, belongs \
+         to another user or can be written by group or others; nothing was run"
+    )]
+    BadDir { dir: String, why: &'static str },
+    #[error("the remote folder {dir} cannot be written (read-only or no permission)")]
+    NotWritable { dir: String },
+    #[error("no space left on the remote host for the helper in {dir}")]
+    NoSpace { dir: String },
+    #[error(
+        "the remote host has no sha256sum, shasum or openssl to check the helper; nothing was run"
+    )]
+    NoHasher,
+    /// The uploaded helper's size or sha256 on the host is not the compiled one; the copy was
+    /// removed.
+    #[error("the helper copied to the remote host did not match its checksum and was removed")]
+    HashMismatch,
+    /// A background ssh call asked for a login (BatchMode refused it).
+    #[error("ssh needs a login for this host: log in again in the terminal tab")]
+    AuthNeeded,
+    /// The control master of this window is gone.
+    #[error("the ssh login of this window has ended: log in again")]
+    MasterGone,
+    /// The remote account is root and the helper was started without the root confirmation.
+    #[error("the remote account is root: confirm to start the remote helper as root")]
+    RootRefused,
+    /// The helper refused an identity whose real and effective ids differ.
+    #[error("the remote helper refused to start with raised privileges")]
+    Elevated,
 }
 
 fn step_text(s: &Step) -> &'static str {
@@ -256,6 +310,24 @@ impl std::fmt::Debug for ConnectError {
                 .finish(),
             Self::Protocol(v) => f.debug_tuple("Protocol").field(v).finish(),
             Self::Cancelled => f.write_str("Cancelled"),
+            Self::BadInstallDir => f.write_str("BadInstallDir"),
+            Self::NoSsh => f.write_str("NoSsh"),
+            Self::LocalDir { why, .. } => f.debug_struct("LocalDir").field("why", why).finish(),
+            Self::Unsupported { os, arch } => f
+                .debug_struct("Unsupported")
+                .field("os_len", &os.len())
+                .field("arch_len", &arch.len())
+                .finish(),
+            Self::NoExec { .. } => f.write_str("NoExec"),
+            Self::BadDir { why, .. } => f.debug_struct("BadDir").field("why", why).finish(),
+            Self::NotWritable { .. } => f.write_str("NotWritable"),
+            Self::NoSpace { .. } => f.write_str("NoSpace"),
+            Self::NoHasher => f.write_str("NoHasher"),
+            Self::HashMismatch => f.write_str("HashMismatch"),
+            Self::AuthNeeded => f.write_str("AuthNeeded"),
+            Self::MasterGone => f.write_str("MasterGone"),
+            Self::RootRefused => f.write_str("RootRefused"),
+            Self::Elevated => f.write_str("Elevated"),
         }
     }
 }

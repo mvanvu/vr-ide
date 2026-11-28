@@ -1,0 +1,375 @@
+//! ssh child processes: the launch channel as a [`Transport`], and short runs (probe, upload,
+//! `-O check`, `-O exit`, `-G`) with a deadline, cancel and upload progress.
+//!
+//! Every child is the leader of its own process group, so a kill reaches whatever ssh started
+//! (a `ProxyCommand` from the user's config included). A waiter thread first waits without
+//! reaping (`WNOWAIT`), then marks the child gone and reaps it under the same lock a kill takes:
+//! a kill never reaches a recycled process id. stderr is drained all the time into a bounded tail
+//! so the remote side never blocks on a full pipe; that tail is shown only through
+//! [`crate::error::details`] in a "Details" view and never logged (SEC-R26).
+
+use std::io::{self, Read, Write};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, kill_process_group, waitid};
+
+use crate::transport::{Killer, Transport};
+
+/// Kept stderr tail, in bytes.
+pub const STDERR_TAIL: usize = 16 * 1024;
+/// Kept stdout of a short run, in bytes; more is read and dropped.
+pub const STDOUT_MAX: usize = 64 * 1024;
+/// How often a waiting caller looks at its cancel flag.
+const CANCEL_SLICE: Duration = Duration::from_millis(50);
+const UPLOAD_CHUNK: usize = 64 * 1024;
+/// How long a finished child's stderr may take to reach its end (a grandchild can hold it).
+const STDERR_WAIT: Duration = Duration::from_secs(2);
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Life {
+    Running,
+    /// Exit code, `None` for a signal.
+    Gone(Option<i32>),
+}
+
+struct Shared {
+    pid: Pid,
+    life: Mutex<Life>,
+    cv: Condvar,
+    tail: Mutex<Tail>,
+    tail_cv: Condvar,
+}
+
+#[derive(Default)]
+struct Tail {
+    buf: Vec<u8>,
+    /// stderr reached its end (or there was none).
+    done: bool,
+}
+
+impl Shared {
+    /// The stderr tail once stderr ended, or what is there after `STDERR_WAIT`.
+    fn tail(&self) -> Vec<u8> {
+        let deadline = Instant::now() + STDERR_WAIT;
+        let mut t = lock(&self.tail);
+        while !t.done {
+            let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            t = self
+                .tail_cv
+                .wait_timeout(t, left)
+                .unwrap_or_else(|p| p.into_inner())
+                .0;
+        }
+        t.buf.clone()
+    }
+}
+
+impl Shared {
+    fn kill(&self) {
+        let life = lock(&self.life);
+        if *life == Life::Running {
+            // ESRCH: the group already ended.
+            let _ = kill_process_group(self.pid, Signal::KILL);
+        }
+    }
+}
+
+/// A running ssh child. Dropping it does not stop the process; use [`Proc::kill`].
+pub struct Proc {
+    sh: Arc<Shared>,
+    stdin: Option<ChildStdin>,
+    stdout: Option<ChildStdout>,
+}
+
+/// Starts `cmd` in its own process group with piped standard streams.
+pub fn spawn(mut cmd: Command) -> io::Result<Proc> {
+    use std::os::unix::process::CommandExt;
+    cmd.process_group(0)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn()?;
+    let pid = Pid::from_child(&child);
+    let stdin = child.stdin.take();
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let sh = Arc::new(Shared {
+        pid,
+        life: Mutex::new(Life::Running),
+        cv: Condvar::new(),
+        tail: Mutex::new(Tail {
+            buf: Vec::new(),
+            done: stderr.is_none(),
+        }),
+        tail_cv: Condvar::new(),
+    });
+    if let Some(mut err) = stderr {
+        let sh = sh.clone();
+        thread::Builder::new()
+            .name("vr-remote-ssh-stderr".into())
+            .spawn(move || {
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = err.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    let t = &mut lock(&sh.tail).buf;
+                    t.extend_from_slice(buf.get(..n).unwrap_or_default());
+                    if t.len() > STDERR_TAIL {
+                        let cut = t.len() - STDERR_TAIL;
+                        t.drain(..cut);
+                    }
+                }
+                lock(&sh.tail).done = true;
+                sh.tail_cv.notify_all();
+            })?;
+    }
+    {
+        let sh = sh.clone();
+        thread::Builder::new()
+            .name("vr-remote-ssh-wait".into())
+            .spawn(move || reap(&sh, child))?;
+    }
+    Ok(Proc { sh, stdin, stdout })
+}
+
+fn reap(sh: &Shared, mut child: Child) {
+    while let Err(rustix::io::Errno::INTR) = waitid(
+        WaitId::Pid(sh.pid),
+        WaitIdOptions::EXITED | WaitIdOptions::NOWAIT,
+    ) {}
+    let mut life = lock(&sh.life);
+    let code = child.wait().ok().and_then(|s| s.code());
+    *life = Life::Gone(code);
+    sh.cv.notify_all();
+}
+
+impl Proc {
+    pub fn killer(&self) -> Killer {
+        let sh = self.sh.clone();
+        Killer::new(move || sh.kill())
+    }
+
+    pub fn kill(&self) {
+        self.sh.kill();
+    }
+
+    /// The exit code once the child is gone: `Some(None)` after a signal, `None` while it runs
+    /// past `timeout`.
+    pub fn wait_timeout(&self, timeout: Duration) -> Option<Option<i32>> {
+        wait_life(&self.sh, timeout)
+    }
+
+    /// The last [`STDERR_TAIL`] bytes ssh and the remote side wrote to stderr; waits up to 2 s for
+    /// its end, so call it once the child is gone.
+    pub fn stderr_tail(&self) -> Vec<u8> {
+        self.sh.tail()
+    }
+
+    /// The child's stdout and stdin as a transport whose killer ends the process group; plus a
+    /// handle for the exit code and stderr.
+    pub fn into_transport(mut self) -> io::Result<(Transport, ProcHandle)> {
+        let (Some(stdout), Some(stdin)) = (self.stdout.take(), self.stdin.take()) else {
+            return Err(io::Error::other("ssh pipes missing"));
+        };
+        let killer = self.killer();
+        Ok((
+            Transport::new(stdout, stdin, killer),
+            ProcHandle { sh: self.sh },
+        ))
+    }
+}
+
+/// Exit code and stderr of a child whose pipes became a transport.
+#[derive(Clone)]
+pub struct ProcHandle {
+    sh: Arc<Shared>,
+}
+
+impl ProcHandle {
+    pub fn wait_timeout(&self, timeout: Duration) -> Option<Option<i32>> {
+        wait_life(&self.sh, timeout)
+    }
+
+    pub fn stderr_tail(&self) -> Vec<u8> {
+        self.sh.tail()
+    }
+
+    pub fn kill(&self) {
+        self.sh.kill();
+    }
+
+    pub fn pid(&self) -> i32 {
+        self.sh.pid.as_raw_nonzero().get()
+    }
+}
+
+fn wait_life(sh: &Shared, timeout: Duration) -> Option<Option<i32>> {
+    let deadline = Instant::now() + timeout;
+    let mut life = lock(&sh.life);
+    loop {
+        if let Life::Gone(code) = *life {
+            return Some(code);
+        }
+        let left = deadline.checked_duration_since(Instant::now())?;
+        life = sh
+            .cv
+            .wait_timeout(life, left)
+            .unwrap_or_else(|p| p.into_inner())
+            .0;
+    }
+}
+
+/// What a finished short run left.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Output {
+    /// `None` when a signal ended it.
+    pub code: Option<i32>,
+    /// At most [`STDOUT_MAX`] bytes.
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunFail {
+    Spawn,
+    Cancelled,
+    Timeout,
+}
+
+/// Runs `cmd` to its end: writes `input` to its stdin (then closes it), collects stdout and the
+/// stderr tail, reports bytes written through `sent`. The process group is killed when `cancel`
+/// is set or `timeout` passes; the call returns within about [`CANCEL_SLICE`] of either.
+pub fn run(
+    cmd: Command,
+    input: Option<Arc<Vec<u8>>>,
+    timeout: Duration,
+    cancel: &AtomicBool,
+    sent: &dyn Fn(u64),
+) -> Result<Output, RunFail> {
+    let mut p = spawn(cmd).map_err(|_| RunFail::Spawn)?;
+    let written = Arc::new(AtomicU64::new(0));
+    let stdin = p.stdin.take();
+    let writer = {
+        let written = written.clone();
+        thread::Builder::new()
+            .name("vr-remote-ssh-stdin".into())
+            .spawn(move || {
+                let Some(mut w) = stdin else { return };
+                if let Some(bytes) = input {
+                    for chunk in bytes.chunks(UPLOAD_CHUNK) {
+                        if w.write_all(chunk).is_err() {
+                            return;
+                        }
+                        written.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+                    }
+                }
+                // Dropping `w` closes stdin: the remote side sees the end of the bytes.
+            })
+    };
+    let (out_tx, out_rx) = mpsc::channel();
+    if let Some(mut out) = p.stdout.take() {
+        let spawned = thread::Builder::new()
+            .name("vr-remote-ssh-stdout".into())
+            .spawn(move || {
+                let mut kept = Vec::new();
+                let mut buf = [0u8; 8192];
+                while let Ok(n) = out.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    let room = STDOUT_MAX.saturating_sub(kept.len());
+                    kept.extend_from_slice(buf.get(..n.min(room)).unwrap_or_default());
+                }
+                let _ = out_tx.send(kept);
+            });
+        if spawned.is_err() {
+            p.kill();
+            return Err(RunFail::Spawn);
+        }
+    }
+    if writer.is_err() {
+        p.kill();
+        return Err(RunFail::Spawn);
+    }
+
+    let deadline = Instant::now() + timeout;
+    let mut reported = 0;
+    let code = loop {
+        if let Some(code) = p.wait_timeout(CANCEL_SLICE) {
+            break code;
+        }
+        let now = written.load(Ordering::Relaxed);
+        if now != reported {
+            reported = now;
+            sent(now);
+        }
+        let fail = if cancel.load(Ordering::Relaxed) {
+            Some(RunFail::Cancelled)
+        } else if Instant::now() >= deadline {
+            Some(RunFail::Timeout)
+        } else {
+            None
+        };
+        if let Some(f) = fail {
+            p.kill();
+            let _ = p.wait_timeout(Duration::from_secs(5));
+            return Err(f);
+        }
+    };
+    let now = written.load(Ordering::Relaxed);
+    if now != reported {
+        sent(now);
+    }
+    // A grandchild that kept the pipe open must not hold the caller.
+    let stdout = out_rx
+        .recv_timeout(Duration::from_secs(2))
+        .unwrap_or_default();
+    Ok(Output {
+        code,
+        stdout,
+        stderr: p.sh.tail(),
+    })
+}
+
+/// Kills `killer` when `cancel` is set, until dropped. For calls that block without a cancel of
+/// their own (the session handshake).
+pub struct CancelWatch {
+    stop: Arc<AtomicBool>,
+}
+
+impl CancelWatch {
+    pub fn new(cancel: Arc<AtomicBool>, killer: Killer) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let s = stop.clone();
+        let _ = thread::Builder::new()
+            .name("vr-remote-cancel".into())
+            .spawn(move || {
+                while !s.load(Ordering::Relaxed) {
+                    if cancel.load(Ordering::Relaxed) {
+                        killer.kill();
+                        return;
+                    }
+                    thread::sleep(CANCEL_SLICE);
+                }
+            });
+        CancelWatch { stop }
+    }
+}
+
+impl Drop for CancelWatch {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
