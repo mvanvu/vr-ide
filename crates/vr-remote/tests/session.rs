@@ -1322,6 +1322,12 @@ mod session {
             assert!(matches!(r, Err(RemoteError::Timeout)), "{r:?}");
             assert!(took < Duration::from_secs(3), "{took:?}");
             assert!(took >= Duration::from_millis(500), "{took:?}");
+            // The timed-out stream is cancelled: further sends on it queue nothing.
+            assert!(matches!(
+                st.send_data(b"late"),
+                Err(RemoteError::Disconnected)
+            ));
+            assert!(matches!(st.send_end(), Err(RemoteError::Disconnected)));
             // The helper reads again: the stream was cancelled and its queued data dropped, so
             // nothing of it follows the Cancel, and the session still serves other requests.
             let (_, cancelled) = read_until(&mut f, id, |m| *m == ClientMsg::Cancel { stream: id });
@@ -1497,16 +1503,30 @@ mod session {
         }
 
         #[test]
-        fn a_write_failure_after_the_helper_closed_ends_the_session_at_once() {
+        fn a_write_failure_waits_for_the_reader_and_the_helper_close_ends_it_before_the_grace() {
             let (s, f, gate) = connect_gated();
             let (ended_tx, ended_rx) = mpsc::channel();
             s.on_state(move |st| {
                 let _ = ended_tx.send(st.clone());
             });
             gate.set(|g| g.fail_writes = true);
-            let _ = f.w.shutdown(std::net::Shutdown::Write);
-            let t0 = Instant::now();
             let _ = s.open(stat_req());
+            {
+                let g = gate.st.lock().unwrap();
+                let (g, _) = gate
+                    .cv
+                    .wait_timeout_while(g, T, |g| g.write_failed_at.is_none())
+                    .unwrap();
+                assert!(g.write_failed_at.is_some(), "the write failed");
+            }
+            // The failed write alone does not end the session: the reader may still have answers.
+            assert_eq!(
+                ended_rx.recv_timeout(Duration::from_millis(150)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            );
+            // The helper's close reaches the reader, which ends the session well inside the grace.
+            let t0 = Instant::now();
+            let _ = f.w.shutdown(std::net::Shutdown::Write);
             assert_eq!(ended_rx.recv_timeout(T), Ok(SessionState::Dropped));
             assert!(
                 t0.elapsed() < Duration::from_millis(500),

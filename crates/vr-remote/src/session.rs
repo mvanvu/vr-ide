@@ -315,11 +315,17 @@ impl Outbox {
     }
 
     /// Drops stream `id`'s frames still queued; its stream was cancelled, so the helper would
-    /// drop them anyway, and they would only hold back other streams' data.
-    fn purge(&self, id: u32) {
+    /// drop them anyway, and they would only hold back other streams' data. `cancel` is queued
+    /// in the same step, so no frame of `id` can reach the wire after it.
+    fn purge(&self, id: u32, cancel: Option<Vec<u8>>) {
         let mut q = lock(&self.q);
         q.bulk.retain(|(s, _)| *s != id);
         q.bulk_bytes = q.bulk.iter().map(|(_, b)| b.len()).sum();
+        if let Some(b) = cancel
+            && !q.closed
+        {
+            q.control.push_back(b);
+        }
         self.cv.notify_all();
     }
 
@@ -441,6 +447,25 @@ impl Shared {
             tracing::debug!(stream = id, "cancel");
             let _ = self.send_control(&ClientMsg::Cancel { stream: id });
         }
+    }
+
+    /// Cancels stream `id` and drops its queued frames in one outbox step (a send that missed its
+    /// deadline): the writer never sends a frame of `id` after the Cancel.
+    fn cancel_and_purge(&self, id: u32) {
+        let mut st = lock(&self.st);
+        let mut cancel = None;
+        if let Some(slot) = st.slots.get_mut(&id)
+            && !slot.cancelled
+        {
+            slot.cancelled = true;
+            tracing::debug!(stream = id, "cancel");
+            let mut b = Vec::new();
+            let msg = ClientMsg::Cancel { stream: id };
+            if msg.encode(&mut b).is_ok() {
+                cancel = Some(b);
+            }
+        }
+        self.out.purge(id, cancel);
     }
 
     fn ping(&self) {
@@ -1022,7 +1047,11 @@ impl Stream {
         if !ok {
             return Err(RemoteError::Invalid(vr_proto::ProtoError::Encode));
         }
-        if !self.session.sh.connected() {
+        let st = lock(&self.session.sh.st);
+        // A cancelled stream (its deadline passed, or the caller cancelled it) takes no more data.
+        if st.state != SessionState::Connected
+            || st.slots.get(&self.id).is_some_and(|s| s.cancelled)
+        {
             return Err(RemoteError::Disconnected);
         }
         Ok(())
@@ -1123,8 +1152,7 @@ fn push_frame(sh: &Shared, id: u32, b: Vec<u8>, deadline: Instant) -> Result<(),
         Push::Closed => Err(RemoteError::Disconnected),
         Push::TimedOut => {
             tracing::debug!(stream = id, "send deadline passed");
-            sh.cancel_stream(id);
-            sh.out.purge(id);
+            sh.cancel_and_purge(id);
             Err(RemoteError::Timeout)
         }
     }
