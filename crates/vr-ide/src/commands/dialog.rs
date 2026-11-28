@@ -119,6 +119,11 @@ pub enum DialogAction {
     /// Terminals and AI sessions are open before the roots are replaced: Continue (closes
     /// them with the switch) / Cancel, Cancel first. Asked before [`DialogAction::OpenWorkspace`].
     OpenWorkspaceSessions(Box<crate::workspace::Workspace>),
+    /// Add Folder of a folder nested in (or holding) roots (D31): Replace / Cancel, Cancel
+    /// first. The folder, links resolved.
+    ReplaceNested(std::path::PathBuf),
+    /// Unsaved files that close with that replace: Save all / Discard / Cancel.
+    ReplaceNestedUnsaved(std::path::PathBuf),
 }
 
 pub fn answer(app: &mut App, dialog: Dialog, outcome: Outcome) {
@@ -207,6 +212,10 @@ pub fn answer(app: &mut App, dialog: Dialog, outcome: Outcome) {
         (DialogAction::OpenWorkspace(ws), Outcome::Chosen(b)) => app.answer_open_workspace(*ws, b),
         (DialogAction::OpenWorkspaceSessions(ws), Outcome::Chosen(0)) => {
             app.open_workspace_closing_sessions(*ws)
+        }
+        (DialogAction::ReplaceNested(new), Outcome::Chosen(0)) => app.answer_replace_nested(new),
+        (DialogAction::ReplaceNestedUnsaved(new), Outcome::Chosen(b)) => {
+            app.answer_replace_nested_unsaved(new, b)
         }
         _ => {}
     }
