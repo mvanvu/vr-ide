@@ -329,12 +329,12 @@ impl Client {
 fn watch_wire_one_stream_per_connection_unknown_roots_and_cancel() {
     let mut c = Client::launch();
     let w = c.req(Request::Watch);
-    // WatchSet may arrive before or after Watch; an unknown root is NotFound.
+    // WatchSet may arrive before or after Watch; an unknown root is a bad request.
     let id = c.req(Request::WatchSet {
         add: vec![item(9, "", WatchMode::Dir)],
         remove: Vec::new(),
     });
-    assert_eq!(c.res(id), Err(RpcError::NotFound));
+    assert_eq!(c.res(id), Err(RpcError::BadRequest("unknown root".into())));
     let second = c.req(Request::Watch);
     assert!(matches!(c.res(second), Err(RpcError::Busy(_))));
     c.send(ClientMsg::Cancel { stream: w });

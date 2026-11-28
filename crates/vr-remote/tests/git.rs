@@ -552,7 +552,6 @@ mod git {
     }
 
     #[test]
-    #[ignore = "waits for R10b: the server's GitRun cwd check reads R10's root table"]
     fn testkit_repo_state_comes_from_the_server() {
         let dir = tempfile::tempdir().unwrap();
         let work = tempfile::tempdir().unwrap();

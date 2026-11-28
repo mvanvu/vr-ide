@@ -64,8 +64,45 @@ fn no_cancel() -> Arc<AtomicBool> {
     Arc::new(AtomicBool::new(false))
 }
 
+/// The module state with the root list the handler takes from fs_read's root table (canonical
+/// server paths).
+struct Rooted {
+    st: State,
+    roots: std::cell::RefCell<Vec<PathBuf>>,
+}
+
+impl Rooted {
+    fn new(st: State, roots: &[PathBuf]) -> Rooted {
+        Rooted {
+            st,
+            roots: std::cell::RefCell::new(roots.to_vec()),
+        }
+    }
+
+    fn run(
+        &self,
+        prefix: Option<&Path>,
+        req: RunArgs<'_>,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<RunOutput, RpcError> {
+        self.st.run(prefix, &self.roots.borrow(), req, cancel)
+    }
+
+    fn probe(
+        &self,
+        prefix: Option<&Path>,
+        paths: &[Vec<u8>],
+    ) -> Result<Vec<Option<PathProbe>>, RpcError> {
+        self.st.probe(prefix, paths)
+    }
+
+    fn close_all(&self) {
+        self.roots.borrow_mut().clear();
+    }
+}
+
 fn run_in(
-    st: &State,
+    st: &Rooted,
     cwd: &Path,
     args: &[&str],
     stdin: Option<&[u8]>,
@@ -139,7 +176,7 @@ fn fake() -> Fake {
 }
 
 impl Fake {
-    fn state(&self, mode: &str) -> State {
+    fn state(&self, mode: &str) -> Rooted {
         let mut path = self.bin.as_os_str().to_os_string();
         path.push(":/usr/bin:/bin");
         let mut env = vec![
@@ -149,9 +186,7 @@ impl Fake {
         env.push(("FAKE_MODE".into(), mode.into()));
         env.push(("GIT_DIR".into(), "/evil".into()));
         env.push(("GIT_CONFIG_PARAMETERS".into(), "'core.pager'='evil'".into()));
-        let st = State::with_env(env);
-        st.root_opened(1, self.work.clone());
-        st
+        Rooted::new(State::with_env(env), std::slice::from_ref(&self.work))
     }
 
     fn ran(&self, sub: &str) -> bool {
@@ -208,7 +243,10 @@ fn git_dir_is_only_a_bare_rev_parse_query_word() {
 
 #[test]
 fn git_arguments_are_checked_before_the_cwd_and_the_runner() {
-    let st = State::with_env(env_of(&[("PATH", Path::new("/nonexistent"))]));
+    let st = Rooted::new(
+        State::with_env(env_of(&[("PATH", Path::new("/nonexistent"))])),
+        &[],
+    );
     let a = words(&["rev-parse", "--output=/x"]);
     let r = st.run(
         None,
@@ -237,16 +275,19 @@ fn git_cwd_must_be_a_root_beneath_one_or_an_ancestor() {
     fs::create_dir_all(&sibling).expect("mkdir");
     fs::write(root.join("file"), "x").expect("write");
     std::os::unix::fs::symlink(&sibling, root.join("out")).expect("symlink");
+    fs::create_dir(base.join("parent/.git")).expect("mkdir");
     let roots = vec![root.clone()];
     let ok = |p: &Path| git::check_cwd(&bytes(p), None, &roots);
 
     assert_eq!(ok(&root), Ok(root.clone()));
     assert_eq!(ok(&sub), Ok(sub.clone()));
-    // Parent repository: an ancestor of a root.
+    // Parent repository: the nearest ancestor of a root that holds `.git`.
     assert_eq!(ok(&base.join("parent")), Ok(base.join("parent")));
-    assert_eq!(ok(&base), Ok(base.clone()));
 
     let outside = |p: &Path| RpcError::OutsideRoot { target: bytes(p) };
+    // Above the parent repository: no longer the repository of any root.
+    assert_eq!(ok(&base), Err(outside(&base)));
+    assert_eq!(ok(Path::new("/")), Err(outside(Path::new("/"))));
     assert_eq!(ok(&sibling), Err(outside(&sibling)));
     // Decided on the resolved path: a link and `..` cannot leave the root.
     assert_eq!(ok(&root.join("out")), Err(outside(&root.join("out"))));
@@ -271,6 +312,38 @@ fn git_cwd_must_be_a_root_beneath_one_or_an_ancestor() {
 }
 
 #[test]
+fn git_cwd_of_an_outer_repository_around_a_nested_root_repository_is_outside() {
+    // R13 review: a root that is its own repository inside another one (dotfiles in the home
+    // folder) must not open the outer repository to `ls-files` / `cat-file`.
+    let t = tempfile::tempdir().expect("tempdir");
+    let base = fs::canonicalize(t.path()).expect("canon");
+    let outer = base.join("outer");
+    let inner = outer.join("work/inner");
+    fs::create_dir_all(outer.join(".git")).expect("mkdir");
+    fs::create_dir_all(inner.join(".git")).expect("mkdir");
+    // A `.git` file (worktree or submodule) counts as a repository too.
+    let wt = outer.join("wt");
+    let wt_root = wt.join("src");
+    fs::create_dir_all(&wt_root).expect("mkdir");
+    fs::write(wt.join(".git"), "gitdir: /elsewhere\n").expect("write");
+    let roots = vec![inner.clone(), wt_root.clone()];
+    let ok = |p: &Path| git::check_cwd(&bytes(p), None, &roots);
+    let outside = |p: &Path| RpcError::OutsideRoot { target: bytes(p) };
+    assert_eq!(ok(&inner), Ok(inner.clone()));
+    assert_eq!(ok(&outer), Err(outside(&outer)));
+    assert_eq!(ok(&outer.join("work")), Err(outside(&outer.join("work"))));
+    assert_eq!(ok(&wt), Ok(wt.clone()));
+    // A root in no repository at all allows no ancestor.
+    let plain = base.join("plain/root");
+    fs::create_dir_all(&plain).expect("mkdir");
+    let plain_roots = vec![plain.clone()];
+    assert_eq!(
+        git::check_cwd(&bytes(&base.join("plain")), None, &plain_roots),
+        Err(outside(&base.join("plain")))
+    );
+}
+
+#[test]
 fn git_runs_only_in_open_roots_and_stops_after_close() {
     let f = fake();
     let st = f.state("");
@@ -282,7 +355,7 @@ fn git_runs_only_in_open_roots_and_stops_after_close() {
     ));
     assert!(!f.ran("rev-parse"));
     assert!(run_in(&st, &f.work, &["rev-parse", "HEAD"], None).is_ok());
-    st.root_closed(1);
+    st.close_all();
     assert!(matches!(
         run_in(&st, &f.work, &["rev-parse", "HEAD"], None),
         Err(RpcError::OutsideRoot { .. })
@@ -293,8 +366,7 @@ fn git_runs_only_in_open_roots_and_stops_after_close() {
 fn git_cwd_and_probes_go_beneath_the_testkit_prefix() {
     let (_t, w) = repo();
     let prefix = w.parent().expect("parent").to_path_buf();
-    let st = State::default();
-    st.root_opened(1, w.clone());
+    let st = Rooted::new(State::default(), std::slice::from_ref(&w));
     let a = words(&["rev-parse", "--show-toplevel"]);
     let out = st
         .run(
@@ -396,8 +468,7 @@ fn git_hostile_repository_runs_no_program() {
     assert!(marker.exists(), "control: the hostile config is live");
     fs::remove_file(&marker).expect("rm");
 
-    let st = State::default();
-    st.root_opened(1, w.clone());
+    let st = Rooted::new(State::default(), std::slice::from_ref(&w));
     let oid = {
         let o =
             run_in(&st, &w, &["ls-files", "-z", "--stage", "--", "a.txt"], None).expect("ls-files");
@@ -429,8 +500,7 @@ fn git_hostile_repository_runs_no_program() {
 #[test]
 fn git_answers_the_servers_repository_state() {
     let (_t, w) = repo();
-    let st = State::default();
-    st.root_opened(1, w.clone());
+    let st = Rooted::new(State::default(), std::slice::from_ref(&w));
     let top = run_in(&st, &w, &["rev-parse", "--show-toplevel"], None).expect("run");
     assert_eq!(code_of(&top).0, 0);
     assert_eq!(top.stdout, [bytes(&w), b"\n".to_vec()].concat());
@@ -472,8 +542,7 @@ fn git_answers_the_servers_repository_state() {
     // Parent repository: a root below the work tree may run git at the top.
     let sub = w.join("sub");
     fs::create_dir(&sub).expect("mkdir");
-    let st2 = State::default();
-    st2.root_opened(1, sub);
+    let st2 = Rooted::new(State::default(), &[sub]);
     assert!(run_in(&st2, &w, &["rev-parse", "--show-toplevel"], None).is_ok());
 }
 
@@ -560,8 +629,10 @@ fn git_missing_on_the_server_answers_no_git() {
     let rel = w.join("git");
     fs::write(&rel, "#!/bin/sh\n").expect("write");
     fs::set_permissions(&rel, fs::Permissions::from_mode(0o755)).expect("chmod");
-    let st = State::with_env(vec![("PATH".into(), ".".into())]);
-    st.root_opened(1, w.clone());
+    let st = Rooted::new(
+        State::with_env(vec![("PATH".into(), ".".into())]),
+        std::slice::from_ref(&w),
+    );
     assert_eq!(
         run_in(&st, &w, &["rev-parse", "HEAD"], None),
         Err(RpcError::NoGit)
