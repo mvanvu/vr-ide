@@ -43,6 +43,8 @@ mod completion_tests;
 #[cfg(test)]
 mod config_reload_tests;
 #[cfg(test)]
+mod context_keys_tests;
+#[cfg(test)]
 mod desktop_tests;
 #[cfg(test)]
 mod dialog_tests;

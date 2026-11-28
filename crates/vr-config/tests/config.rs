@@ -31,6 +31,7 @@ const KEYSET_V2: &[(&str, &str, &str)] = &[
     ("editor", "ctrl+/", "edit.toggle_comment"),
     ("editor", "shift+tab", "edit.outdent"),
     ("editor", "escape", "editor.read_mode"),
+    ("editor", "ctrl+i", "editor.edit_mode"),
     // Both modes.
     ("editor", "ctrl+a", "edit.select_all"),
     ("editor", "ctrl+c", "edit.copy"),
@@ -38,7 +39,9 @@ const KEYSET_V2: &[(&str, &str, &str)] = &[
     ("editor", "f4", "find.next"),
     ("editor", "shift+f4", "find.prev"),
     ("editor", "ctrl+r", "find.replace_open"),
-    ("global", "ctrl+r", "search.replace_project"),
+    ("global", "ctrl+shift+f", "search.workspace_folder"),
+    ("global", "ctrl+shift+s", "file.save_as"),
+    ("global", "ctrl+shift+r", "search.replace_workspace_folder"),
     ("global", "ctrl+s", "file.save"),
     ("global", "ctrl+o", "file.open"),
     ("global", "ctrl+p", "file.goto"),
@@ -87,10 +90,9 @@ const KEYSET_V2: &[(&str, &str, &str)] = &[
 
 /// Keys the spec removed (T21 "Removed"; ctrl+f2 by the user's later change; f3 / shift+f3,
 /// ctrl+f4 and ctrl+f12 by D279 / D280): bound nowhere. ctrl+f7, kept free for T19, is the
-/// panel position key now.
+/// panel position key now. ctrl+i came back as the edit key (D30).
 const REMOVED_V2: &[&str] = &[
-    "ctrl+i", "ctrl+]", "ctrl+u", "ctrl+t", "shift+f3", "ctrl+f1", "ctrl+f2", "ctrl+f3", "ctrl+f5",
-    "ctrl+f4",
+    "ctrl+]", "ctrl+u", "ctrl+t", "shift+f3", "ctrl+f1", "ctrl+f2", "ctrl+f3", "ctrl+f5", "ctrl+f4",
 ];
 
 /// Every command name the plan's registry lists, plus the M5 reserved one.
@@ -147,6 +149,8 @@ const KNOWN: &[&str] = &[
     "search.next_result",
     "search.prev_result",
     "search.replace_project",
+    "search.workspace_folder",
+    "search.replace_workspace_folder",
     "focus.cycle",
     "focus.editor",
     "terminal.toggle",
@@ -349,7 +353,7 @@ fn defaults_load_without_user_file() {
             assert_eq!(km.command_for_in(ctx, &chord(k)), None, "{ctx} {k}");
         }
     }
-    // Commands that lost their key run from the palette; the read-mode keys are built in.
+    // Commands that lost their key run from the palette (Replace in Project left ctrl+r, D22).
     for cmd in [
         "search.project",
         "search.next_result",
@@ -359,9 +363,8 @@ fn defaults_load_without_user_file() {
         "explorer.new_folder",
         "edit.indent",
         "focus.cycle",
-        "file.save_as",
         "file.reload",
-        "editor.edit_mode",
+        "search.replace_project",
     ] {
         assert!(km.keys_for(cmd).is_empty(), "{cmd} has no key");
     }

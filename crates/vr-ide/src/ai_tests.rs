@@ -971,7 +971,7 @@ fn the_sessions_question_comes_before_the_unsaved_files_one() {
     std::fs::write(d.path().join("a.txt"), "a\n").unwrap();
     app.open_path(&d.path().join("a.txt")).unwrap();
     app.focus = Focus::Editor;
-    crate::app_tests::space_i(&mut app);
+    crate::app_tests::ctrl_i(&mut app);
     press(&mut app, KeyCode::Char('x'));
     press(&mut app, KeyCode::Esc);
     assert!(app.docs[0].is_modified());

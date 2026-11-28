@@ -17,9 +17,10 @@
 //! palette's): typing and line editing in the fields, Tab / shift+Tab move between the fields
 //! and the list, Up/Down/PageUp/PageDown/Home/End move in the list (Down leaves a field for
 //! the list), Enter searches / previews / opens the result, Space checks a preview file, Esc
-//! closes a preview first, then the box (read mode). A key the keymap binds globally (ctrl+r:
-//! project replace, ctrl+h, f1) runs its command first; so do the box's editor keys (ctrl+f
-//! switches the scope, f4 / shift+f4 step through the results).
+//! closes a preview first, then the box (read mode). A key the keymap binds globally (ctrl+h,
+//! ctrl+shift+f / ctrl+shift+r, f1) runs its command first; so do the box's editor keys
+//! (`BOX_COMMANDS`: ctrl+f switches the scope, f4 / shift+f4 step through the results, ctrl+r
+//! shows the replace row).
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -62,6 +63,16 @@ pub const COMMANDS: &[CommandSpec] = &[
         name: "search.replace_project",
         title: "Replace in Project",
         run: replace_project,
+    },
+    CommandSpec {
+        name: "search.workspace_folder",
+        title: "Search in Workspace Folder",
+        run: search_workspace_folder,
+    },
+    CommandSpec {
+        name: "search.replace_workspace_folder",
+        title: "Replace in Workspace Folder",
+        run: replace_workspace_folder,
     },
 ];
 
@@ -662,11 +673,17 @@ pub(crate) fn set_folder(app: &mut App, folder: Option<PathBuf>) {
 /// FR-31 (D328): opens the find box in Project scope limited to `folder`, with the keys in
 /// the query field; `replace` shows the replace row.
 pub fn open_folder(app: &mut App, folder: &Path, replace: bool) {
+    open_scope(app, Some(folder.to_path_buf()), replace);
+}
+
+/// The find box in Project scope over `folder` (every folder when `None`), with the keys in the
+/// query field; a kept query is searched again in that scope. Not while a replace writes.
+fn open_scope(app: &mut App, folder: Option<PathBuf>, replace: bool) {
     if replacing(app) {
         app.info("Replace in Project: the replace is running; Esc cancels it");
         return;
     }
-    set_folder(app, Some(folder.to_path_buf()));
+    set_folder(app, folder);
     super::find::open_project(app, replace);
     // The keys go to the search field even when an earlier query is kept (AC-R1).
     if !replacing(app) {
@@ -842,6 +859,42 @@ fn search_project(app: &mut App, _: CmdArgs) -> CmdResult {
 fn replace_project(app: &mut App, _: CmdArgs) -> CmdResult {
     super::find::open_project(app, true);
     Ok(())
+}
+
+fn search_workspace_folder(app: &mut App, _: CmdArgs) -> CmdResult {
+    open_workspace_folder(app, false);
+    Ok(())
+}
+
+fn replace_workspace_folder(app: &mut App, _: CmdArgs) -> CmdResult {
+    open_workspace_folder(app, true);
+    Ok(())
+}
+
+/// The active workspace folder (D22): the root of the active file, else the root of the
+/// explorer's selected row; `None` when neither is in a root (the scope is then every folder).
+pub(crate) fn active_workspace_folder(app: &App) -> Option<PathBuf> {
+    let file = app.active_doc().and_then(|d| d.path.as_deref());
+    file.and_then(|p| app.workspace.root_of(p))
+        .or_else(|| {
+            let row = app.explorer.current()?;
+            app.workspace.root_of(&row.path)
+        })
+        .map(|r| r.path.clone())
+}
+
+/// ctrl+shift+f / ctrl+shift+r (AC-14, D44): the find box in Project scope limited to the active
+/// workspace folder, every folder when none is active; `replace` shows the replace row.
+fn open_workspace_folder(app: &mut App, replace: bool) {
+    let what = if replace {
+        "Replace in Workspace Folder"
+    } else {
+        "Search in Workspace Folder"
+    };
+    if app.needs_folder(what) {
+        return;
+    }
+    open_scope(app, active_workspace_folder(app), replace);
 }
 
 /// Opens the file of match `mi` of group `gi` and selects the match (file:line:col); false
@@ -1813,8 +1866,9 @@ fn escape(app: &mut App) {
 }
 
 /// The find box commands whose keys the editor table holds (ctrl+f switches the scope, f4 /
-/// shift+f4 step through the results): they work in the box on the project too.
-const BOX_COMMANDS: &[&str] = &["find.open", "find.next", "find.prev"];
+/// shift+f4 step through the results, ctrl+r shows the replace row): they work in the box on
+/// the project too.
+const BOX_COMMANDS: &[&str] = &["find.open", "find.next", "find.prev", "find.replace_open"];
 
 /// Keys while the box has the keys in Project scope; true when used.
 pub fn handle_key(app: &mut App, key: &KeyEvent) -> bool {
