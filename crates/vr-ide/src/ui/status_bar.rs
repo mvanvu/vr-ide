@@ -170,7 +170,11 @@ fn render_bar(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) {
     // Branch, ahead/behind and the parent-repo label (M7-4a); sanitized by `git`.
     let git = crate::git::status_label(app);
     let Some(doc) = app.active_doc() else {
-        let mut root = format!(" {}", app.workspace.label());
+        let mut root = if app.workspace.is_empty() {
+            format!(" {}", crate::ui::welcome::NO_FOLDER_LINE)
+        } else {
+            format!(" {}", app.workspace.label())
+        };
         if let Some(g) = &git {
             let full = format!("{root} · {}", g.full);
             root = if width_of(&full) <= width {

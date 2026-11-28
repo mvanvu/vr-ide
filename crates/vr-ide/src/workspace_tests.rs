@@ -154,7 +154,7 @@ fn go_to_file_lists_every_root_by_name_and_opens_from_the_second() {
     );
     // The status bar / tab names show the root.
     assert_eq!(app.active_name(), "web/src/main.rs");
-    assert_eq!(app.active_root().path, roots[1]);
+    assert_eq!(app.active_root().unwrap().path, roots[1]);
     assert_eq!(app.title(), "vr-ide — api, web");
 }
 
@@ -281,7 +281,7 @@ fn add_root_refuses_nested_and_duplicate_folders_and_the_last_root_stays() {
         app.add_root(roots[0].parent().unwrap()),
         Err(WorkspaceError::Contains { .. })
     ));
-    let only = app.workspace.primary().id;
+    let only = app.workspace.primary().unwrap().id;
     assert_eq!(app.remove_root(only).unwrap_err(), WorkspaceError::LastRoot);
     assert_eq!(app.workspace.len(), 1);
 }
@@ -293,7 +293,7 @@ fn removing_the_first_root_moves_the_explorer_to_the_next() {
     app.start_watcher();
     app.watch_root();
     crate::commands::explorer::ensure_loaded(&mut app);
-    let first = app.workspace.primary().id;
+    let first = app.workspace.primary().unwrap().id;
     app.remove_root(first).unwrap();
     assert_eq!(app.explorer.root(), roots[1]);
     assert!(app.explorer.is_loaded());

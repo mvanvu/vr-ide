@@ -23,6 +23,38 @@ const GRAPH_ROWS: u16 = 6;
 const WARN_AT: f32 = 60.0;
 const CRIT_AT: f32 = 85.0;
 
+/// The command the welcome screen's Add workspace button runs (AC-2, D2).
+pub const ADD_WORKSPACE_COMMAND: &str = "workspace.add_workspace";
+/// The button's face.
+pub const ADD_WORKSPACE: &str = " + Add workspace ";
+/// Shown above the buttons while the workspace has no folder.
+pub const NO_FOLDER_LINE: &str = "No folder open";
+
+/// One button of the welcome screen's action list: its face, the command whose key is shown
+/// beside it, and what a click on it reaches.
+pub struct Action {
+    pub face: &'static str,
+    pub command: &'static str,
+    pub hit: WelcomeHit,
+}
+
+/// The action list shown without a folder, one button per row in this order. Rows suit any
+/// width (40 columns too); the layout below keeps room for three of them at 80x24 and 40x12.
+pub const ACTIONS: &[Action] = &[Action {
+    face: ADD_WORKSPACE,
+    command: ADD_WORKSPACE_COMMAND,
+    hit: WelcomeHit::AddWorkspace,
+}];
+
+/// What a click on the welcome screen reaches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WelcomeHit {
+    /// A recent workspace row (index into `recent_workspaces.entries`).
+    Recent(usize),
+    /// The Add workspace button.
+    AddWorkspace,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
     /// One column: name, root, CPU and RAM lines, a few keys.
@@ -54,6 +86,7 @@ struct Palette {
     ok: Style,
     warn: Style,
     crit: Style,
+    button: Style,
 }
 
 fn fg_only(s: Style) -> Style {
@@ -80,6 +113,7 @@ impl Palette {
             ok: fg_only(t.ok),
             warn: fg_only(t.warning),
             crit: fg_only(t.error),
+            button: t.button_selected.add_modifier(bold),
         }
     }
 
@@ -407,17 +441,41 @@ fn recent_rows(pen: &mut Pen, row: u16, app: &App, n: usize, p: &Palette) {
     }
 }
 
-/// Draws the screen; returns the rows that open a recent workspace when clicked (screen
-/// area, index into `recent_workspaces.entries`).
-pub fn render(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) -> Vec<(Rect, usize)> {
+/// Draws the screen; returns what a click reaches (screen area, target): the recent
+/// workspace rows and, without a folder, the Add workspace button.
+pub fn render(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) -> Vec<(Rect, WelcomeHit)> {
     let p = Palette::new(theme);
     let mode = mode_for(area);
     if mode == Mode::Compact {
-        compact(buf, area, app, &p);
-        Vec::new()
+        compact(buf, area, app, &p)
     } else {
         columns(buf, area, app, &p, mode)
     }
+}
+
+/// The action list from `row` (AC-2): each button in the theme's button colours, padded to
+/// the widest face so they line up, then the key that does the same when the keymap has one.
+/// Returns the buttons' screen areas (rows drawn only) and the rows the list takes.
+fn action_rows(pen: &mut Pen, row: u16, app: &App, p: &Palette) -> (Vec<(Rect, WelcomeHit)>, u16) {
+    let face_w = ACTIONS
+        .iter()
+        .map(|a| text_width(a.face))
+        .max()
+        .unwrap_or(0);
+    let mut hits = Vec::new();
+    for (i, a) in ACTIONS.iter().enumerate() {
+        let y = row + i as u16;
+        if pen.top + y >= pen.bottom || pen.width == 0 {
+            break;
+        }
+        let pad = usize::from(face_w - text_width(a.face));
+        let end = pen.put(0, y, &format!("{}{}", a.face, " ".repeat(pad)), p.button);
+        if let Some(key) = app.display_key(a.command) {
+            pen.put(end + 2, y, &key, p.head);
+        }
+        hits.push((Rect::new(pen.left, pen.top + y, end, 1), a.hit));
+    }
+    (hits, ACTIONS.len() as u16)
 }
 
 /// `name  branch · N files` per root (several roots, W-2), at most `cap` of them; the rest
@@ -494,7 +552,13 @@ fn recent_workspace_label(e: &vr_config::RecentWorkspace) -> String {
 
 /// `n  label` for up to `n` recent workspaces other than the one open (the number is the
 /// one `/ws recent` takes); returns the clickable rows.
-fn workspace_rows(pen: &mut Pen, row: u16, app: &App, n: usize, p: &Palette) -> Vec<(Rect, usize)> {
+fn workspace_rows(
+    pen: &mut Pen,
+    row: u16,
+    app: &App,
+    n: usize,
+    p: &Palette,
+) -> Vec<(Rect, WelcomeHit)> {
     let current = app.workspace.recent_entry();
     let mut hits = Vec::new();
     let others = app
@@ -514,7 +578,10 @@ fn workspace_rows(pen: &mut Pen, row: u16, app: &App, n: usize, p: &Palette) -> 
         let x = text_width(&num) + 2;
         let label = recent_workspace_label(e);
         let end = pen.put(x, y, &label, p.text);
-        hits.push((Rect::new(pen.left, pen.top + y, end.max(x), 1), i));
+        hits.push((
+            Rect::new(pen.left, pen.top + y, end.max(x), 1),
+            WelcomeHit::Recent(i),
+        ));
     }
     hits
 }
@@ -529,7 +596,7 @@ fn other_workspaces(app: &App) -> usize {
         .count()
 }
 
-fn compact(buf: &mut Buffer, area: Rect, app: &App, p: &Palette) {
+fn compact(buf: &mut Buffer, area: Rect, app: &App, p: &Palette) -> Vec<(Rect, WelcomeHit)> {
     let pad = if area.width < 50 { 1 } else { 2 };
     let mut pen = Pen {
         buf,
@@ -556,8 +623,15 @@ fn compact(buf: &mut Buffer, area: Rect, app: &App, p: &Palette) {
             p.ok,
         );
     }
-    // The root is in the status bar; its row goes to the hints.
+    // The root is in the status bar; its row goes to the hints. Without a folder the action
+    // list comes first (AC-2).
     let mut row = 2;
+    let mut hits = Vec::new();
+    if app.workspace.is_empty() {
+        let (buttons, rows) = action_rows(&mut pen, row, app, p);
+        hits = buttons;
+        row += rows + 1;
+    }
     if m.supported() {
         cpu_trace_row(&mut pen, row, m, p);
         let (used, total) = (m.reading.mem.used(), m.reading.mem.total);
@@ -577,9 +651,16 @@ fn compact(buf: &mut Buffer, area: Rect, app: &App, p: &Palette) {
     }
     let free = usize::from(pen.rows().saturating_sub(row));
     key_rows(&mut pen, row, &keep(hints(app), free), p);
+    hits
 }
 
-fn columns(buf: &mut Buffer, area: Rect, app: &App, p: &Palette, mode: Mode) -> Vec<(Rect, usize)> {
+fn columns(
+    buf: &mut Buffer,
+    area: Rect,
+    app: &App,
+    p: &Palette,
+    mode: Mode,
+) -> Vec<(Rect, WelcomeHit)> {
     let divider = if area.width >= 110 {
         58
     } else {
@@ -610,16 +691,26 @@ fn columns(buf: &mut Buffer, area: Rect, app: &App, p: &Palette, mode: Mode) -> 
     hits
 }
 
-fn left_column(pen: &mut Pen, app: &App, p: &Palette, mode: Mode) -> Vec<(Rect, usize)> {
+fn left_column(pen: &mut Pen, app: &App, p: &Palette, mode: Mode) -> Vec<(Rect, WelcomeHit)> {
     name_line(pen, 0, p);
     let full = mode == Mode::Full;
-    let mut row = if app.workspace.is_multi() {
+    let mut hits = Vec::new();
+    let mut row = if app.workspace.is_empty() {
+        // No folder (AC-1, AC-2): the action list in place of the root path and its branch
+        // line.
+        pen.put(0, 1, NO_FOLDER_LINE, p.dim);
+        let (buttons, rows) = action_rows(pen, 2, app, p);
+        hits = buttons;
+        2 + rows + 1
+    } else if app.workspace.is_multi() {
         // Several roots (W-2): one row each instead of the root path and its branch line.
         pen.rule(2, "PROJECT", p.head, p.line);
         let cap = if full { 6 } else { 3 };
         3 + root_rows(pen, 3, app, cap, p) + 1
     } else {
-        root_line(pen, 1, app.root(), p);
+        if let Some(root) = app.root() {
+            root_line(pen, 1, root, p);
+        }
         project_line(pen, 2, app, p);
         4
     };
@@ -640,12 +731,13 @@ fn left_column(pen: &mut Pen, app: &App, p: &Palette, mode: Mode) -> Vec<(Rect, 
         row += 1 + shown as u16 + 1;
     }
     if workspaces == 0 || row + 1 >= pen.rows() {
-        return Vec::new();
+        return hits;
     }
     pen.rule(row, "WORKSPACES", p.head, p.line);
     let cap = if full { 5 } else { 3 };
     let room = usize::from(pen.rows().saturating_sub(row + 1));
-    workspace_rows(pen, row + 1, app, cap.min(room), p)
+    hits.extend(workspace_rows(pen, row + 1, app, cap.min(room), p));
+    hits
 }
 
 fn right_column(pen: &mut Pen, app: &App, p: &Palette, mode: Mode) {

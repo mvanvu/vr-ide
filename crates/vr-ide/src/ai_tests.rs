@@ -487,7 +487,11 @@ fn restore_reopens_with_continue_args_and_refuses_the_rest() {
 /// A `--session` window as `main` starts it (lock, workspace, session restore, then the AI
 /// panel's restore), with the test agents in `ai_tools`.
 fn session_window(state: &Path, home: &Path, tools: &[AiTool]) -> App {
-    let started = crate::session::start(state, home);
+    // Without a saved folder the window gets `home`, as if the user added it at once.
+    let mut started = crate::session::start(state);
+    if started.workspace.is_empty() {
+        started.workspace = crate::workspace::Workspace::single(home.to_path_buf());
+    }
     let mut app = App::with_workspace(
         started.workspace,
         vr_config::Keymap::load(None).0,

@@ -374,9 +374,11 @@ fn workspace_palette_commands_open_their_slash_command() {
         assert_eq!(crate::slash_tests::input(&app), text, "{title}");
         key(&mut app, KeyCode::Esc);
     }
-    // No default key for any of them (keys are the user's choice).
+    // No default key for any of them (keys are the user's choice), except the welcome
+    // screen's Add workspace button (run 7 T1).
     for c in crate::commands::workspace::COMMANDS {
-        assert_eq!(app.display_key(c.name), None, "{}", c.name);
+        let want = (c.name == "workspace.add_workspace").then(|| "shift+f1".to_string());
+        assert_eq!(app.display_key(c.name), want, "{}", c.name);
     }
 }
 
@@ -465,7 +467,7 @@ fn terminal_and_relative_paths_skip_a_missing_first_root() {
     let gone = d.path().canonicalize().unwrap().join("gone");
     let app = ws_app(&[gone.clone(), roots[0].clone()]);
     assert_eq!(app.workspace.paths(), [gone, roots[0].clone()]);
-    assert_eq!(app.active_root().path, roots[0]);
+    assert_eq!(app.active_root().unwrap().path, roots[0]);
 }
 
 // ---- W-1 review follow-ups --------------------------------------------------------------------

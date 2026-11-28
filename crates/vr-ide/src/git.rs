@@ -1251,7 +1251,7 @@ pub fn inline_text(app: &App) -> Option<String> {
 pub fn status_label(app: &App) -> Option<StatusLabel> {
     let path = match app.active_doc() {
         Some(d) => d.path.clone()?,
-        None => app.active_root().path.clone(),
+        None => app.active_root()?.path.clone(),
     };
     let RootState::Repo { serial, parent } = app.git.root_state(&path)? else {
         return None;
