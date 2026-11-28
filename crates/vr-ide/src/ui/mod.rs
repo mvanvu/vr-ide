@@ -7,6 +7,7 @@ pub mod editor_view;
 pub mod explorer;
 pub mod explorer_menu;
 pub mod find_bar;
+pub mod folder_picker;
 pub mod layout;
 pub mod palette;
 pub mod safe_text;

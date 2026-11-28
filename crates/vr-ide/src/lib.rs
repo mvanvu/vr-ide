@@ -12,6 +12,7 @@ pub mod commands;
 mod config_reload;
 pub mod desktop;
 pub mod event_loop;
+pub mod folder_picker;
 pub mod frontend;
 pub mod git;
 pub mod monitor;
