@@ -20,6 +20,8 @@ vr-search.workspace = true
 vr-syntax.workspace = true
 vr-term.workspace = true
 vr-git.workspace = true
+vr-remote.workspace = true
+vr-proto.workspace = true
 rustix = { workspace = true, features = ["event", "process", "rand"] }
 ratatui.workspace = true
 crossterm.workspace = true
@@ -41,6 +43,8 @@ vr-window = { workspace = true, optional = true }
 signal-hook = { workspace = true, optional = true }
 
 [dev-dependencies]
+vr-remote = { workspace = true, features = ["testkit"] }
+vr-fs = { workspace = true, features = ["test-util"] }
 vr-core = { workspace = true, features = ["test-util"] }
 insta.workspace = true
 tempfile.workspace = true

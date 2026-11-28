@@ -186,6 +186,10 @@ pub struct SpawnExtras {
     pub attention: bool,
     /// Inherited variables the child must not get.
     pub env_remove: Vec<OsString>,
+    /// The program hosts programs of its own that share its process group here (ssh, `docker
+    /// exec -it`): one of those leaving the alternate screen is not the program quitting, so the
+    /// first key after it drops the kept screen, as for vim in a local shell.
+    pub hosts_programs: bool,
 }
 
 /// The marker is a secret of the session (whoever knows it can fake the event), so debug
@@ -195,6 +199,7 @@ impl std::fmt::Debug for SpawnExtras {
         f.debug_struct("SpawnExtras")
             .field("marker", &self.marker.as_ref().map(|_| ".."))
             .field("env_remove", &self.env_remove)
+            .field("hosts_programs", &self.hosts_programs)
             .finish()
     }
 }

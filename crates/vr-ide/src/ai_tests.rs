@@ -266,6 +266,49 @@ fn close_asks_while_running_and_the_last_leaves_the_empty_state() {
     assert!(app.ai.picker_active(), "empty state");
 }
 
+/// Draws on the alternate screen and, on ctrl+c (SIGINT), leaves it and exits without printing
+/// on the main screen, as claude does on its second ctrl+c.
+const ALT_AGENT: &str = "#!/bin/sh\ntrap 'printf \"\\033[?1049l\"; exit 0' INT\n\
+                         printf '\\033[?1049h\\033[2J\\033[HAGENT SCREEN\\r\\n> prompt line'\n\
+                         stty -echo\nwhile :; do read x; done\n";
+
+/// AC-6: ending an agent with ctrl+c keeps its last screen above the exited line (never a blank
+/// tab), at every panel size; Enter then restarts it.
+#[test]
+fn ctrl_c_ending_an_alternate_screen_agent_keeps_its_screen() {
+    let (d, mut app) = ai_app();
+    let agent = script(d.path(), "alt", ALT_AGENT);
+    app.settings.ai_tools.push(tool("codex", &agent, true));
+    for (w, h) in [(80, 24), (120, 40), (40, 12)] {
+        crate::terminal_tests::draw(&mut app, w, h);
+        crate::ai::open_tool(&mut app, "codex").unwrap();
+        let i = app.ai.sessions.len() - 1;
+        crate::terminal_tests::draw(&mut app, w, h);
+        wait_for(&app, i, |s| s.contains("> prompt line"));
+        key(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL);
+        wait_exit(&app, i);
+        wait_for(&app, i, |s| s.contains("> prompt line"));
+        crate::terminal_tests::draw(&mut app, w, h);
+        let t = crate::terminal_tests::draw(&mut app, w, h);
+        let rows: Vec<String> = (0..h)
+            .map(|y| crate::terminal_tests::row_text(&t, y))
+            .collect();
+        let screen = rows.join("\n");
+        let agent_row = rows.iter().position(|r| r.contains("AGENT SCREEN"));
+        let prompt = rows.iter().position(|r| r.contains("> prompt line"));
+        let exited = rows.iter().position(|r| r.contains("[exited 0]"));
+        assert!(
+            matches!((agent_row, prompt, exited), (Some(a), Some(p), Some(e)) if a < p && p < e),
+            "{w}x{h}:\n{screen}"
+        );
+    }
+    press(&mut app, KeyCode::Enter);
+    let last = app.ai.sessions.len() - 1;
+    wait_for(&app, last, |s| s.contains("> prompt line"));
+    assert!(app.ai.sessions[last].running(), "restarted");
+    crate::ai::shutdown(&mut app);
+}
+
 /// An exited session keeps its screen; Enter starts it again with the continue arguments.
 #[test]
 fn enter_restarts_an_exited_session_with_continue_args() {
@@ -1693,6 +1736,15 @@ fn browser_of(app: &App, i: usize) -> String {
     rest.split_once(']').unwrap().0.to_string()
 }
 
+/// The `BROWSER` a child without a launcher of its own sees: the caller's, except that an
+/// account's login launcher is dropped for it (SEC-38), as it is when the suite runs inside vr-ide.
+fn child_browser() -> String {
+    match std::env::var_os("BROWSER") {
+        Some(v) if !crate::ai::login::is_helper_browser(&v) => v.to_string_lossy().into_owned(),
+        _ => "unset".into(),
+    }
+}
+
 fn login_notices(app: &App) -> Vec<&str> {
     app.notices
         .iter()
@@ -1708,7 +1760,8 @@ fn claude_gets_browser_env() {
     use crate::ai::login;
     let (d, mut app, helper) = login_app();
     let state = app.ai.state_dir.clone().unwrap();
-    let inherited = std::env::var("BROWSER").unwrap_or_else(|_| "unset".into());
+    let own = std::env::var_os("BROWSER");
+    let inherited = child_browser();
     crate::ai::accounts::create(&state, "claude", "work").unwrap();
     let claude = app.settings.ai_tools[0].clone();
     let root = canonical(&d);
@@ -1730,8 +1783,8 @@ fn claude_gets_browser_env() {
     );
     assert_eq!(gemini, inherited, "only claude gets the launcher");
     assert_eq!(
-        std::env::var("BROWSER").unwrap_or_else(|_| "unset".into()),
-        inherited,
+        std::env::var_os("BROWSER"),
+        own,
         "never set in vr-ide's own environment"
     );
     if !login::ENABLED {
@@ -1767,7 +1820,7 @@ fn an_unusable_vr_ide_path_gives_no_browser_and_one_notice() {
         return;
     }
     let (d, mut app, _) = login_app();
-    let inherited = std::env::var("BROWSER").unwrap_or_else(|_| "unset".into());
+    let inherited = child_browser();
     for (i, odd) in ["a b", "a:b"].into_iter().enumerate() {
         let dir = d.path().join(odd);
         std::fs::create_dir(&dir).unwrap();

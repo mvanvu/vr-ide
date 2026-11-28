@@ -4,19 +4,21 @@
 |---|---|---|---|---|---|---|---|---|---|
 | T1 | Zero-folder workspace, empty `--session` start, welcome Add workspace button | fe | — | crates/vr-ide/src/{workspace.rs,cli.rs,session.rs,app.rs,app_workspace.rs,ui/welcome*,explorer*,commands/*} + tests (main tree) | ui | BASE, COST, AC-1..AC-4 | cargo test -p vr-ide (related); guard | done | 2 |
 | T2 | AI picker folder step + welcome AI button | fe | T1, T5, T7 (ai_view.rs) | crates/vr-ide/src/{ai/mod.rs,ui/ai_view.rs} + ai tests | ui | BASE, COST, AC-5, AC-9 | cargo test -p vr-ide ai; guard | waiting (T1 zero-folder model, T5 popup) | 0 |
-| T3 | Bug: ctrl+c ending an agent leaves a blank AI tab | fe | — | AI panel / terminal render path (found by repro) + tests (worktree) | ui | BASE, COST, AC-6 | repro before/after (window + --tui); related tests; guard | fix | 2 |
+| T3 | Bug: ctrl+c ending an agent leaves a blank AI tab | fe | — | AI panel / terminal render path (found by repro) + tests (worktree) | ui | BASE, COST, AC-6 | repro before/after (window + --tui); related tests; guard | review | 2 |
 | T5 | In-IDE folder picker popup + wire welcome Add workspace | fe | T1 (relaxed: new files only until "T1 committed", then wiring in welcome) | crates/vr-ide/src/ui/folder_picker.rs, crates/vr-ide/src/folder_picker.rs (state) + tests; wiring in welcome/app after T1 (worktree) | ui | BASE, COST, AC-8, AC-2 | cargo test -p vr-ide folder_picker; guard; window + --tui run | in progress | 0 |
-| T6 | Terminal + AI panel follow the IDE theme (AI by accent) | fe | T3 (shares ui/ai_view.rs) | crates/vr-ide/src/theme.rs, crates/vr-ide/src/ui/ai_view.rs + terminal panel view (colours only), vr-term palette mapping, built-in theme files + tests | ui | BASE, COST, AC-10 | cargo test -p vr-ide theme ai_view; guard; snapshots per theme | waiting (T3: same file ai_view.rs) | 0 |
+| T6 | Terminal + AI panel follow the IDE theme (AI by accent) | fe | T3 (shares ui/ai_view.rs) | crates/vr-ide/src/theme.rs, crates/vr-ide/src/ui/ai_view.rs + terminal panel view (colours only), vr-term palette mapping, built-in theme files + tests | ui | BASE, COST, AC-10 | cargo test -p vr-ide theme ai_view; guard; snapshots per theme | in progress | 0 |
 | T7 | AI tab right-click: switch account + full usage | fe | T6 (shares ui/ai_view.rs) | crates/vr-ide/src/ui/ai_view.rs (tab bar menu), crates/vr-ide/src/ai/*.rs (switch reuse) + tests | ui | BASE, COST, AC-12, AC-13 | cargo test -p vr-ide ai; guard | waiting (T6: same file ai_view.rs) | 0 |
-| T8 | Keys: ctrl+shift+s/r scoped search/replace, space space go-to-file (no f1 alias), ctrl+i edit mode, context ctrl+w / ctrl+n | fe | T1 (app/commands files), T5 phase B (app key routing) | crates/vr-config/defaults/keymap.toml, crates/vr-ide/src/commands/{find.rs,search*,explorer.rs,terminal.rs}, read-mode space handling + tests (worktree) | ui | BASE, COST, AC-14, AC-15 | cargo test -p vr-ide -p vr-config related; guard | waiting (T1 commit) | 0 |
+| T8 | Keys: ctrl+shift+s/r scoped search/replace, space space go-to-file (no f1 alias), ctrl+i edit mode, context ctrl+w / ctrl+n | fe | T1 (app/commands files), T5 phase B (app key routing) | crates/vr-config/defaults/keymap.toml, crates/vr-ide/src/commands/{find.rs,search*,explorer.rs,terminal.rs}, read-mode space handling + tests (worktree) | ui | BASE, COST, AC-14, AC-15 | cargo test -p vr-ide -p vr-config related; guard | review | 0 |
 | T9 | Nested folder add asks Replace instead of refusing | fe | T1 (workspace.rs, commands/workspace.rs), T5 (picker add path) | crates/vr-ide/src/{workspace.rs,app_workspace.rs,commands/workspace.rs} + tests | ui | BASE, COST, AC-16 | cargo test -p vr-ide workspace; guard | waiting (T1 commit, T5) | 0 |
+| FR-2 | ai_tests BROWSER env tests independent of the caller's BROWSER | fe | T3 merged | crates/vr-ide/src/ai_tests.rs (main tree) | test | BASE, COST | env BROWSER=x cargo test -p vr-ide --lib ai_tests:: | done | 0 |
+| R* | Remote workspace phase 1: 34 tasks on the board 02_tasks-remote.md (R1–R35, R16 dropped) | be/fe | see that board | see that board | security, ui | see that board | see that board | in progress (R1, R3) | — |
 | T4 | Docs: empty start, Add workspace, folder picker, folder step, welcome AI | fe | T1, T2, T3, T5 | README.md, docs/*.md | docs | BASE, AC-7 | sonnet reviewer | waiting (T1, T2, T3, T5) | 0 |
 
 ## Notes
 - TEAM_BIN → /home/rainy/.local/state/vr-ide/accounts/fixecom_1/plugins/cache/mvanvu/ai-dev-team/1.0.45/skills/project-profiling/references
 - archive: workspace → workspace_20261128-1133 (uncommitted; first commit of the run is the archive alone)
 - pre-run changes: .ai-dev-team/specs/2026-11-28-native-window-design.md (untracked, run 6 team file)
-- presence: present (user typed, 12:04)
+- presence: away (user, 12:4x; answered: D44 ctrl+shift+f, 12:40)
 - fable-policy: auto (user, 11:33)
 - phase0: paths ✓ · profile ✓ (2026-11-24, stack unchanged) · local fields ✓ · upstream ✓ (0/0) · commit identity ✓ (mvanvu <mvanvu@gmail.com>, as runs 5–6) · temporary values ✓ (none) · plugin ✓ (1.0.45 loaded, up to date) · monitor on
 - parallel: T1 ∥ T3 — same crate vr-ide (one compile unit) → T3 in its own worktree; T3's files (AI panel/terminal render) disjoint from T1's list; T2 waits for T1 (touches the zero-folder model).
@@ -34,14 +36,13 @@
 - 11:51 user: right-click AI tab → switch account (D14), new T7 after T6 (ai_view.rs chain T3 → T6 → T7 → T2). eta: ~15:15 (set 11:51, was ~14:45: T7 on the ai_view.rs chain)
 - 11:51 user: right-click also shows full usage (D15), folded into T7.
 - 11:54 T3 DONE gate ✓ (root cause in vr-term: alternate screen not kept on exit; 42 table rows, guard-line ok). Review (opus — reason: reader-thread lock/race in vr-term) + QC (sonnet, worktree) started. Window replay with real keys not possible (no key injector) → manual check for the user.
-- env-red: crates/vr-ide/src/ai_tests.rs claude_gets_browser_env, an_unusable_vr_ide_path_gives_no_browser_and_one_notice — fail when the shell inherits BROWSER from a running vr-ide (agents' shells do); owner: quick pass (sonnet) after T3 merges.
 - research: technical + risk lenses done; synthesis (opus) running.
 - 11:56 remote: user picked option 2 phased (D16–D19). Started: E1 env task (sonnet: cross toolchain), threat model R-TM (reviewer opus), remote plan R-P (planner on fable, case 4). Plan gate with the user before any R build task (> 8 tasks).
 - 11:57 verdict gate T3 QC ✓ QC_PASS (rule table ✓; real-claude replay by qc missed claude's double-press window — relies on dev's before/after files; window unverified (manual)).
 - 11:57 verdict gate T3 review ✓ CHANGES_REQUESTED (rule table ✓, files read ✓; 1 major: key during exit drops the copy → blank again; 1 minor: absolute line position with full history). Fix round 1 sent to the T3 developer (both).
 - 11:58 T1 DONE gate ✓ (37 rows, guard-line ok; also touched ai/mod.rs (8-line guard), ai_tests.rs helper hunk, vr-config keymap shift+f1 → overlap with T3's ai_tests.rs: resolved at T3's merge in its worktree). Review (opus — reason: explorer file operations confinement to the root = user-file safety) + QC (sonnet, temp HOME) started.
 - 11:58 user: terminal + AI follow the IDE theme (D21 → T6 reshaped); keys D22/D23 → new T8 after T1 commit, worktree; USER-5 note added. eta: ~15:45 (set 11:58, was ~15:15: T8 added)
-- hand-off: ready (12:02) — answers D24–D27; account_switch none (local.md); Phase 5 via Agent (no Workflow)
+- hand-off: ready (12:40) — no open questions; D44 reading confirm-on-return; pushes approved (D27, D37)
 - 11:59 E1 done (musl x86_64+aarch64 static hello builds; vr-term compiles on musl x86_64); tools line in local.md.
 - 12:02 verdict gate T1 review ✓ APPROVED (rule table ✓; 2 minor: dead root_or_notice + 3 duplicated no-folder checks; rename/move/trash lack the explicit no-root guard → quick pass after QC). Waiting for QC T1.
 - 12:02 threat model remote done: 29 SEC-R (21 blockers), gaps: no terminal reattach after drop (UI text), no hash tool → fail closed, remote AI change capture refused in phase 1 unless moved to the helper.
@@ -59,3 +60,27 @@
 - 12:12 T1 round 2 DONE (index_wanted; red→green test; 256 related, guard ok). Re-check sent to the reviewer and QC.
 - 12:12 verdict gate T1 review re-check 2 ✓ APPROVED. Waiting for QC re-check 2, then commit.
 - 12:13 verdict gate T1 QC re-check 2 ✓ QC_PASS (4 files indexed after /ws open, no ctrl+p). T1 done, committed. T8, T9 can start (T5 phase B too).
+- 12:14 T8 started (developer opus, worktree from 7e0f00a). parallel: T8 ∥ T3 ∥ T5 — own worktrees; T8 avoids app_workspace.rs/workspace.rs. Remote plan received (32 tasks R1–R32, critical path ~14 h): saved as 02_plan-remote-raw.md; open questions to the user before the proxy review.
+- 12:14 T3 round 2 DONE (pgrp at alt-screen enter; width freeze; 9 alt_exit tests ×20 runs; guard ok). Re-check sent to the reviewer and QC.
+- 12:18 verdict gate T3 QC re-check 2 ✓ QC_PASS; review re-check 2 ✓ CHANGES_REQUESTED (new major: ssh tab programs count as root → stale vim screen in exited ssh tabs). Fix round 3 (last) sent to the T3 developer.
+- 12:18 user answers on the remote plan: D32–D36. Proxy review of the remote plan next (opus reviewer), with these answers.
+- 12:18 user: remove cswap from the ai-dev-team plugin (D37) → task P1 (sonnet removal, repo /home/rainy/DEV/ai-dev-team). ai-dev-team: commit identity ✓ (mvanvu <mvanvu@gmail.com>) · upstream ✓ (0/0, fetched) · pre-run ✓ (none).
+- 12:19 P1 DONE (3 files; grep clean except unrelated attack-classes.md:85; check-plugin ok). Review (sonnet, docs stating behaviour) started.
+- 12:20 P1 review ✓ APPROVED (1 minor: old change-log clauses edited — repo allows it; kept). P1 done: committed 003ee6e in ai-dev-team and pushed (0/0 with upstream). account_switch line removed from local.md (field no longer exists).
+- 12:23 T3 round 3 DONE (hosts_programs flag; ssh tabs drop the copy; red→green; test race fixed 25/25; guard ok). Re-check sent to the reviewer and QC.
+- 12:24 verdict gate T3 QC re-check 3 ✓ QC_PASS (alt_exit 10, marker 6, lib 31, ide 157). Waiting for the review re-check 3.
+- 12:25 verdict gate T3 review re-check 3 ✓ APPROVED (stated gap — local tab whose program is ssh directly — accepted as minor, in report). T3 done: committed cf04e0c on its branch, master merged in clean, merged into master 5af724a (--no-ff).
+- 12:25 T6 started (developer sonnet — theme/colours, worktree from 5af724a).
+- 12:26 monitor-last: 12:26 (5 notes, 0 run-fix, 0 plugin). Acting on note 5: FR-2 (sonnet, main tree, ai_tests.rs only) clears the env-red. Note 3: untracked team files go into the next team commit.
+- 12:30 FR-2 DONE (tests mirror the SEC-38 launcher rule; red with the real launcher value; guard ok). Review (sonnet) started. T8 at 199 turns → COST-8 reminder sent.
+- 12:30 verdict gate FR-2 review ✓ APPROVED (no findings; light tier, no qc). FR-2 done, committed; env-red cleared.
+- 12:33 T5 PHASE-A DONE (20 tests, guard ok). Leader: wip commit 7fa4e6d on its branch, master merged in clean (f9ca20d). Phase B (wiring) sent.
+- 12:33 remote plan APPROVED by proxy (D38; confirm-on-return D39–D41). Remote board: 02_tasks-remote.md (status kept there). R1 started (developer sonnet, main tree — scaffolding), R3 started (developer opus, worktree — vr-core fence). parallel: R1 ∥ R3 — R1 vr-core Cargo.toml dev-deps only, R3 vr-core src; R3 in a worktree (dependency closure).
+- eta: T-tasks ~16:05; remote ~04:00 2026-11-29 (no rounds) / 07:00–11:00 (with rounds) (set 12:33, basis: R-PR critical path 830 min + sign-off)
+- 12:35 T8 DONE gate ✓ (32 rows, guard-line ok; notes copied from the worktree — isolation blocked TEAM_WS writes; whole vr-ide lib 1199 passed). Review (sonnet) + QC (sonnet, window + --tui keys) started.
+- 12:36 T6 DONE gate ✗ sent back (compliance table one row per pack, no red proof, no colour evidence; notes could not be written to TEAM_WS from the worktree → worktree copy).
+- 12:36 verdict gate T8 review ✓ APPROVED (rule table ✓; minors 1–2 → quick pass after QC; minor 3 = D22 order, reported). Review text saved by the leader (reviewer withheld the file per BASE-50). Waiting for QC T8.
+- 12:38 verdict gate T8 QC ✓ QC_PASS (live TUI with kitty flags: ctrl+shift+s/r scope, space space, ctrl+i, ctrl+w/ctrl+n by focus; window unverified(manual)). Quick pass 1 (review minors 1–2) sent to the T8 developer.
+- 12:39 R1 DONE gate ✓ (21 rows, guard ok, vr-server links statically on musl; D43 versions). Review (sonnet) started.
+- 12:40 user: D44 keys → T8 scope addendum (sent with the quick pass). User leaving again: hand-off ready (no open questions; D44 reading confirm-on-return).
+- 12:40 user confirmed D44 = ctrl+shift+f. R1 review ✓ APPROVED (minors: proptest caret pin → folded into R2; transitive publish dates → R2 spot check). R1 done, committed.

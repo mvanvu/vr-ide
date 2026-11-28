@@ -19,12 +19,13 @@ use std::time::{Duration, Instant};
 
 use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::grid::{Dimensions, Scroll};
-use alacritty_terminal::term::{Config, Osc52, Term};
+use alacritty_terminal::term::{Config, Osc52, Term, TermMode};
 use alacritty_terminal::vte::ansi::Processor;
 use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
 use rustix::event::{PollFd, PollFlags, poll};
 use rustix::io::Errno;
 
+use crate::alt::{self, Found};
 use crate::attention::{Attention, AttentionScan};
 use crate::marker::MarkerScan;
 use crate::snapshot;
@@ -176,6 +177,11 @@ struct Shared {
     watch_attention: bool,
     /// Bells and notifications since the UI last took them (at most [`MAX_ATTENTION`]).
     attention: Mutex<Vec<Attention>>,
+    /// The alternate screen the program last left (see [`alt`]): an exited program's snapshot
+    /// shows it while [`alt::Left::holds`].
+    alt_left: Mutex<Option<alt::Left>>,
+    /// The history's cap (`SpawnOptions::scrollback`).
+    scrollback: usize,
     notify: Notify,
 }
 
@@ -326,6 +332,8 @@ impl Terminal {
             marker_seen: AtomicBool::new(false),
             watch_attention: extras.attention,
             attention: Mutex::default(),
+            alt_left: Mutex::default(),
+            scrollback: opts.scrollback,
             notify,
         });
 
@@ -368,10 +376,12 @@ impl Terminal {
             wake: wake.clone(),
         };
         let reader_wake = wake.clone();
+        // A host (ssh) is never the program that left: what its group shows is the remote side.
+        let root = if extras.hosts_programs { None } else { pid };
         let scan = extras.marker.and_then(MarkerScan::new);
         terminal.threads.push(spawn_thread(
             "vr-term-reader",
-            Box::new(move || read_loop(&reader, &reader_wake, &shared, scan)),
+            Box::new(move || read_loop(&reader, &reader_wake, &shared, scan, root)),
         )?);
         terminal.threads.push(spawn_thread(
             "vr-term-writer",
@@ -425,6 +435,12 @@ impl Terminal {
         if bytes.is_empty() {
             return Ok(());
         }
+        // Keys after a program the terminal's program ran left the alternate screen mean the
+        // terminal's program went on in the main screen (`alt::Left::holds`); keys to the
+        // terminal's own program while it shuts down change nothing.
+        if let Some(left) = lock(&self.shared.alt_left).as_mut() {
+            left.input = true;
+        }
         reserve(&self.pending, bytes.len()).map_err(TermError::InputBacklog)?;
         self.input.send(Input::Bytes(bytes.to_vec())).map_err(|_| {
             self.pending.fetch_sub(bytes.len(), Ordering::SeqCst);
@@ -449,11 +465,17 @@ impl Terminal {
             return Err(TermError::BadSize { cols, rows });
         }
         let mut size = lock(&self.size);
+        let exited = self.status() != TermStatus::Running;
         // Emulator first, so what the program redraws after SIGWINCH lands on the new grid.
-        lock(&self.shared.term).resize(Size {
+        let mut term = lock(&self.shared.term);
+        if term.columns() != usize::from(cols) {
+            self.keep_left_across_width(&term, exited);
+        }
+        term.resize(Size {
             cols: usize::from(cols),
             rows: usize::from(rows),
         });
+        drop(term);
         if let Some(master) = &self.master {
             master
                 .resize(pty_size(cols, rows, cell_w, cell_h))
@@ -462,6 +484,28 @@ impl Terminal {
         *size = (cols, rows);
         *lock(&self.cell_px) = (cell_w, cell_h);
         Ok(())
+    }
+
+    /// Before a width change, which re-wraps the main screen and so moves the line the program
+    /// left the alternate screen at: an exited program's view is fixed as it is now; a running
+    /// program may still print after leaving, so its copy is dropped.
+    fn keep_left_across_width(&self, term: &Term<Listener>, exited: bool) {
+        let mut slot = lock(&self.shared.alt_left);
+        let Some(left) = slot.as_mut() else { return };
+        if left.frozen.is_some() {
+            return;
+        }
+        let at_bottom =
+            term.grid().display_offset() == 0 && !term.mode().contains(TermMode::ALT_SCREEN);
+        if exited && at_bottom {
+            let main = snapshot::capture(term).into_grid(None);
+            if left.holds(&main, self.shared.scrollback) {
+                left.frozen = alt::content(left, &main);
+            }
+        }
+        if left.frozen.is_none() {
+            *slot = None;
+        }
     }
 
     /// The marker given at spawn came through this terminal's own output while its child ran.
@@ -569,15 +613,31 @@ impl Terminal {
     }
 
     /// The screen at the view's offset into the history (see [`Terminal::scroll`]), with
-    /// cursor, title and modes. Also re-arms `Notify`.
+    /// cursor, title and modes. Also re-arms `Notify`. A program that exited right after
+    /// leaving the alternate screen shows that screen at the bottom of the view (see [`alt`]).
     pub fn snapshot(&self) -> Grid {
+        let exited = self.status() != TermStatus::Running;
         let term = self.term();
         self.shared.dirty.store(false, Ordering::SeqCst);
         let captured = snapshot::capture(&term);
+        let at_bottom =
+            term.grid().display_offset() == 0 && !term.mode().contains(TermMode::ALT_SCREEN);
         // The title lives beside the emulator but is written under its lock (by the listener).
         let title = lock(&self.shared.title).clone();
         drop(term);
-        captured.into_grid(title)
+        let grid = captured.into_grid(title);
+        let left = if exited && at_bottom {
+            lock(&self.shared.alt_left)
+                .as_ref()
+                .filter(|left| left.holds(&grid, self.shared.scrollback))
+                .cloned()
+        } else {
+            None
+        };
+        match left {
+            Some(left) => alt::compose(&left, grid),
+            None => grid,
+        }
     }
 }
 
@@ -651,21 +711,139 @@ fn ready(fd: &OwnedFd, events: PollFlags, wake: &OwnedFd) -> bool {
     }
 }
 
-fn read_loop(reader: &OwnedFd, wake: &OwnedFd, shared: &Shared, mut scan: Option<MarkerScan>) {
-    let mut parser: Processor = Processor::new();
+/// Feeds the emulator, copying the alternate screen just before each sequence that leaves it.
+struct Feed<'a> {
+    shared: &'a Shared,
+    parser: Processor,
+    /// The end of the last output when it may be the start of such a sequence.
+    held: Vec<u8>,
+    /// The reader's copy of the master, for the terminal's foreground process group.
+    master: &'a OwnedFd,
+    /// The child's pid, which is also its process group; `None` for a program that hosts others
+    /// (`SpawnExtras::hosts_programs`), so none of the leaves it shows counts as its own.
+    pid: Option<rustix::process::Pid>,
+    /// Whether the child's own process group held the terminal when the alternate screen was
+    /// last entered.
+    entered_by_root: Option<bool>,
+}
+
+impl Feed<'_> {
+    fn parse(&mut self, bytes: &[u8]) {
+        for slice in bytes.chunks(PARSE_SLICE) {
+            while self.shared.snapshot_waiting.load(Ordering::SeqCst) > 0 {
+                thread::yield_now();
+            }
+            self.parser.advance(&mut *lock(&self.shared.term), slice);
+        }
+    }
+
+    fn feed(&mut self, bytes: &[u8]) {
+        let joined;
+        let mut rest = if self.held.is_empty() {
+            bytes
+        } else {
+            let mut held = std::mem::take(&mut self.held);
+            held.extend_from_slice(bytes);
+            joined = held;
+            &joined[..]
+        };
+        loop {
+            match alt::find_switch(rest) {
+                Found::Switch { start, end, enter } => {
+                    self.parse(&rest[..start]);
+                    if enter {
+                        // A job-control shell gives a program the terminal before starting it,
+                        // so whoever enters holds it; by a leave a quitting program may already
+                        // be gone and its shell holding the terminal again.
+                        self.entered_by_root = Some(self.root_in_foreground());
+                        self.parse(&rest[start..end]);
+                    } else {
+                        let root = match self.entered_by_root.take() {
+                            Some(root) => root,
+                            None => self.root_in_foreground(),
+                        };
+                        self.leave(&rest[start..end], root);
+                    }
+                    rest = &rest[end..];
+                }
+                Found::Partial(start) => {
+                    self.parse(&rest[..start]);
+                    self.held = rest[start..].to_vec();
+                    return;
+                }
+                Found::None => {
+                    self.parse(rest);
+                    return;
+                }
+            }
+        }
+    }
+
+    /// The child's own process group holds the terminal (`tcgetpgrp`): no program it started
+    /// (vim from a shell with job control) is in the foreground. False when it cannot be told
+    /// and for a program that hosts others.
+    fn root_in_foreground(&self) -> bool {
+        self.pid
+            .is_some_and(|pid| rustix::termios::tcgetpgrp(self.master).ok() == Some(pid))
+    }
+
+    /// Parses `seq` (a mode reset that leaves the alternate screen), keeping the screen it left;
+    /// `root`: the terminal's own program wrote it.
+    fn leave(&mut self, seq: &[u8], root: bool) {
+        let mut term = lock(&self.shared.term);
+        let before = term
+            .mode()
+            .contains(TermMode::ALT_SCREEN)
+            .then(|| snapshot::capture(&term));
+        self.parser.advance(&mut *term, seq);
+        let Some(before) = before else { return };
+        if term.mode().contains(TermMode::ALT_SCREEN) {
+            return;
+        }
+        let g = term.grid();
+        let line = g.history_size() + usize::try_from(g.cursor.point.line.0).unwrap_or(0);
+        let history = g.history_size();
+        // Stored before the emulator lock is released: a snapshot never sees the main screen
+        // of an exited program without the copy.
+        *lock(&self.shared.alt_left) = Some(alt::Left {
+            grid: before.into_grid(None),
+            line,
+            history,
+            cols: g.columns(),
+            root,
+            input: false,
+            frozen: None,
+        });
+    }
+
+    /// The held bytes turned out to be the end of the output: plain output after all.
+    fn flush(&mut self) {
+        let held = std::mem::take(&mut self.held);
+        self.parse(&held);
+    }
+}
+
+fn read_loop(
+    reader: &OwnedFd,
+    wake: &OwnedFd,
+    shared: &Shared,
+    mut scan: Option<MarkerScan>,
+    pid: Option<rustix::process::Pid>,
+) {
+    let mut feed = Feed {
+        shared,
+        parser: Processor::new(),
+        held: Vec::new(),
+        master: reader,
+        pid,
+        entered_by_root: None,
+    };
     let mut buf = vec![0u8; READ_BUF];
     let mut seen = AttentionScan::default();
     let mut found = Vec::new();
     // What is left of a read once the marker scanner took its bytes out.
     let mut kept = Vec::new();
-    let mut parse = |bytes: &[u8]| {
-        for slice in bytes.chunks(PARSE_SLICE) {
-            while shared.snapshot_waiting.load(Ordering::SeqCst) > 0 {
-                thread::yield_now();
-            }
-            parser.advance(&mut *lock(&shared.term), slice);
-        }
-    };
+    let mut parse = |bytes: &[u8]| feed.feed(bytes);
     loop {
         // A holder of the slave that writes faster than we parse would never let the read hit
         // EAGAIN (where the wake fd is polled), so look at the close flag on every round too.
@@ -717,6 +895,10 @@ fn read_loop(reader: &OwnedFd, wake: &OwnedFd, shared: &Shared, mut scan: Option
             parse(&kept);
             shared.mark_dirty();
         }
+    }
+    if !feed.held.is_empty() && !shared.closed.load(Ordering::SeqCst) {
+        feed.flush();
+        shared.mark_dirty();
     }
 }
 
