@@ -1,0 +1,28 @@
+---
+source: crates/vr-ide/src/ui/tests/ai_view_tests.rs
+expression: t.backend()
+---
+" /home/user/DEV/vr-ide                          │ 1  2 ◆  3  4 new              "
+" vr-ide v0.1.0                                  │                               "
+"                                                │ Choose a folder               "
+"  + AI session   ctrl+f12                       │                               "
+" CPU                                          — │ claude@work                   "
+" RAM ░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░ —    — │   vr-ide  …me/user/DEV/vr-ide "
+" DSK ░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░ —    — │   shop    /home/user/DEV/shop "
+" ctrl+p  Go to file                             │   billing-service  …g-service "
+" f1      Command palette                        │   + Add folder…               "
+" ctrl+e  Explorer                               │                               "
+" ctrl+o  Open file                              │                               "
+" ctrl+`  Terminal                               │                               "
+" f12     AI panel                               │                               "
+" ctrl+q  Quit                                   │                               "
+"                                                │                               "
+"                                                │                               "
+"                                                │                               "
+"                                                │                               "
+"                                                │                               "
+"                                                │                               "
+"                                                │                               "
+"                                                │                               "
+"                                                │ enter start  esc back         "
+" AI  new session · /home/user/DEV/shop                           4/4 · f12 hide "

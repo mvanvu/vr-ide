@@ -193,8 +193,8 @@ fn ai_panel_short_labels() {
     assert_eq!(app.ai.short_label(4), "@work·2");
     assert_eq!(app.ai.short_label(2), "codex");
     assert_eq!(app.ai.label(4), "claude@work·2");
-    assert_eq!(app.ai.folder(2).as_deref(), Some("shop"));
-    assert_eq!(app.ai.folder(1), None);
+    assert_eq!(app.ai.folder(2, false).as_deref(), Some("shop"));
+    assert_eq!(app.ai.folder(1, false), None);
     app.ai.sessions[3].name = Some("review".into());
     assert_eq!(app.ai.label(3), "review");
     assert_eq!(app.ai.short_label(3), "review");
@@ -492,6 +492,69 @@ fn badge_reflows_the_status_text() {
         !before.ends_with("Co") && !before.ends_with("Ln"),
         "{status}"
     );
+}
+
+/// AC-5 (T2): the folder step after the tool — the tool and account head it, each workspace
+/// folder by name with its path (left-shortened) on the right, then `+ Add folder…`; the
+/// status bar names the selected folder. With no folder only `+ Add folder…`.
+#[test]
+fn ai_picker_folder_step() {
+    use crate::ai::picker::FolderStep;
+    let mut app = panel_app(3);
+    let mut picker = Picker::build(&app, PathBuf::from(ROOT), Some(("claude", None)), Some(0));
+    picker.folders = Some(FolderStep {
+        tool: "claude".into(),
+        account: Some("work".into()),
+        roots: vec![
+            ("vr-ide".into(), PathBuf::from(ROOT)),
+            ("shop".into(), PathBuf::from("/home/user/DEV/shop")),
+            (
+                "billing-service".into(),
+                PathBuf::from("/srv/projects/acme/backend/services/billing-service"),
+            ),
+        ],
+        selected: 1,
+        new_only: false,
+    });
+    app.ai.picker = Some(picker);
+    app.ai.active = 3;
+    snap(
+        "ai_picker_folder_step",
+        &mut app,
+        &[(120, 40), (80, 24), (40, 12)],
+    );
+    let t = draw(&mut app, 120, 40);
+    let text = format!("{:?}", t.backend());
+    for want in [
+        "Choose a folder",
+        "claude@work",
+        "   vr-ide",
+        "   shop",
+        "/home/user/DEV/shop",
+        "   + Add folder…",
+        "enter start  esc back",
+        "new session · /home/user/DEV/shop",
+    ] {
+        assert!(text.contains(want), "{want}:\n{text}");
+    }
+    assert!(
+        !text.contains("del remove"),
+        "no account removal in this step"
+    );
+    // A long path is shortened from the left inside the panel at 80 columns: its tail stays.
+    let t = draw(&mut app, 80, 24);
+    let line = (0..24)
+        .map(|y| row(&t, y))
+        .find(|l| l.contains("billing-service "))
+        .expect("billing row");
+    let tail = line.trim_end();
+    assert!(tail.ends_with("-service") && tail.contains('…'), "{line:?}");
+    // No workspace folder: only `+ Add folder…`, selected.
+    if let Some(f) = app.ai.picker.as_mut().and_then(|p| p.folders.as_mut()) {
+        f.roots.clear();
+        f.selected = 0;
+    }
+    snap("ai_picker_folder_step_none", &mut app, &[(80, 24)]);
 }
 
 /// The picker title is width-aware: the folder is left-shortened with an ellipsis so its

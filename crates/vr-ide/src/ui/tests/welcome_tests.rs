@@ -224,8 +224,8 @@ fn compact_drops_everything_but_cpu_ram_and_four_keys() {
     ] {
         assert!(screen.contains(kept), "{kept:?} missing:\n{screen}");
     }
-    // The row the project root used to take shows one more key (Open file).
-    assert!(screen.contains("Open file"), "{screen}");
+    // The row the project root used to take holds the AI button (D77).
+    assert!(screen.contains("+ AI session"), "{screen}");
 }
 
 #[test]
@@ -389,7 +389,9 @@ fn welcome_colours_meet_contrast_in_every_painted_theme() {
                         } else {
                             4.5
                         };
-                        let ratio = contrast(to_rgb(c.fg).unwrap(), bg);
+                        // A button (AI, D77) is read against its own background.
+                        let under = to_rgb(c.bg).unwrap_or(bg);
+                        let ratio = contrast(to_rgb(c.fg).unwrap(), under);
                         assert!(
                             ratio >= floor,
                             "{depth:?} {w}x{h} {s:?} at {x},{y}: {:?} on bg is {ratio:.2}",
@@ -508,7 +510,8 @@ fn compact_welcome_does_not_repeat_the_root_and_shows_one_more_hint() {
     .iter()
     .filter(|t| body.contains(*t))
     .count();
-    assert_eq!(shown, 3, "{body}");
+    // The AI button (D77) takes the row of the extra hint.
+    assert_eq!(shown, 2, "{body}");
 }
 
 // ---- several roots (W-2) ----------------------------------------------------------------------
@@ -740,4 +743,21 @@ fn welcome_without_a_folder_shows_the_add_workspace_button_and_its_key() {
             .iter()
             .all(|(_, h)| *h != crate::ui::welcome::WelcomeHit::AddWorkspace)
     );
+}
+
+#[test]
+fn welcome_has_no_recent_rule_without_a_recent_row() {
+    let mut app = multi_root_app();
+    let rows = lines(&mut app, 80, 24);
+    for (i, line) in rows.iter().enumerate() {
+        if line.contains("RECENT") {
+            let next = rows.get(i + 1).map_or("", String::as_str);
+            let left: String = next.chars().take(40).collect();
+            assert!(
+                !left.trim().is_empty(),
+                "RECENT rule with nothing under it:\n{}",
+                rows.join("\n")
+            );
+        }
+    }
 }

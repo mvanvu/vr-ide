@@ -538,35 +538,8 @@ fn features_that_need_a_folder_say_so_once() {
                 app.run_command("search.project", CmdArgs::None);
             }),
         ),
-        (
-            "ai",
-            Box::new(|app: &mut App| {
-                app.run_command("ai.new", CmdArgs::None);
-            }),
-        ),
-        (
-            "/ai",
-            Box::new(|app: &mut App| {
-                key(app, KeyCode::F(1));
-                typ(app, "/ai");
-                key(app, KeyCode::Enter);
-            }),
-        ),
-        (
-            "/ai tool",
-            Box::new(|app: &mut App| {
-                app.settings.ai_tools = vec![vr_config::AiTool {
-                    name: "sh".into(),
-                    command: "/bin/sh".into(),
-                    args: Vec::new(),
-                    continue_args: Vec::new(),
-                    resume_args: Vec::new(),
-                }];
-                key(app, KeyCode::F(1));
-                typ(app, "/ai sh");
-                key(app, KeyCode::Enter);
-            }),
-        ),
+        // AI starts without a folder offer `+ Add folder…` instead (T2, AC-5):
+        // ai_folder_tests::zero_folders_offer_only_add_folder_and_start_in_the_folder_added.
         (
             "replace in project",
             Box::new(|app: &mut App| {
