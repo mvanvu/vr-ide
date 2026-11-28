@@ -131,3 +131,40 @@ test result: FAILED. 1 passed; 7 failed; 0 ignored  (tests/fence.rs)
 | COST-16 | pass | guard output in `qa-artifacts/R3/guard.log`, only its tail read |
 
 n-a: BASE-7 (no commit in this task) · BASE-8 (no dependency change) · BASE-12 (nothing written outside the repo except team files) · BASE-13 (no untracked file deleted, no shared environment) · BASE-20 (nothing removed) · BASE-21 (no secrets in output) · BASE-22 (no new config/env names) · BASE-23 (one entry path per API; both document and watcher paths tested) · BASE-26 (not a rewrite) · BASE-27, BASE-30 (no shared data) · BASE-28 (own code) · BASE-29 (no browser) · BASE-31 (no container) · BASE-32 (D11, D32–D41 kept; D40 implemented) · BASE-33 (no external system) · BASE-34 (no blocked step) · BASE-35 (no USER rule touches vr-core paths) · BASE-36 (vr-core in scope) · BASE-37 (not a runtime defect fix) · BASE-39 (no schema) · BASE-40 (no outward write) · BASE-41 (no sign-in) · BASE-42 (no test settings changed) · BASE-43 (no access rule) · BASE-44 (no fake data adapter flow) · BASE-45 (AC-R7/AC-R17 are in 01_spec-remote.md) · BASE-46 (no runtime walk; tests on final code) · BASE-47 (no computed value changed) · BASE-48 (no machine state claimed) · BASE-49 (no program probed with --help) · BASE-50 (developer, not verifier) · COST-2, COST-4, COST-5, COST-6, COST-7, COST-11, COST-12, COST-14, COST-15, COST-17, COST-18, COST-19, COST-20, COST-21 (no UI, browser, e2e, goldens, CI, full suite or qc role in this task)
+
+## Round 1
+Findings from the leader (QC_PASS; review CHANGES_REQUESTED):
+1. [major] `to_bytes` re-encoded read-only text — **fixed**: `to_bytes(&self) -> Result<Vec<u8>, DocError>`, `Err(NotUtf8ReadOnly)` when `read_only` (Latin-1, UTF-16), same refusal as a local save. Contract change from the plan's `-> Vec<u8>` (reviewer's suggestion); no callers exist yet (R17/R22+ will use the Result). Test `document::tests::to_bytes_refuses_a_read_only_document` (External caf\xE9, UTF-16LE, UTF-16BE, and a local Latin-1 doc).
+2. [minor] symlink-target check uncovered — **fixed**: `write_through_a_symlink_in_an_allowed_dir_is_refused` makes the decoy target 0444 (skips as root), so without the target check the save stops at the writability probe with PermissionDenied instead of a fence refusal.
+3. [minor] reads/watch follow symlinks — **fixed** for watches: `Watcher::watch` and `watch_dir` also check the resolved (canonical) path. `fence.rs` module doc states the lexical limit for reads (open/reload, DiskStamp::of, Save As own-path test follow a symlink placed in vr-ide's own dirs). Because resolved paths are now checked, `arm` also allows each allowed dir's canonical form (a HOME reached through a symlink would otherwise refuse vr-ide's own config watch) — test `an_allowed_dir_given_through_a_symlink_can_still_be_watched`. New test `watching_a_symlink_in_an_allowed_dir_that_leads_out_is_refused`.
+
+Files changed this round: crates/vr-core/src/{document.rs,fence.rs,watch.rs}, crates/vr-core/tests/fence.rs.
+
+### Red → green (round 1)
+| Test | Red | Green |
+|---|---|---|
+| to_bytes_refuses_a_read_only_document | signature change: compile error E0599/E0308 before the code; then mutation (read-only check removed): FAILED | ok |
+| write_through_a_symlink_in_an_allowed_dir_is_refused | mutation (target check removed): `FAILED ... expected a fence refusal, got Err(PermissionDenied("/tmp/.tmpsXkyui/state/link.txt"))` | ok |
+| watching_a_symlink_in_an_allowed_dir_that_leads_out_is_refused | before the code: `FAILED ... expected a fence refusal, got Ok(())` | ok |
+| an_allowed_dir_given_through_a_symlink_can_still_be_watched | mutation (canonical forms not added in `arm`): FAILED | ok |
+
+### Mutations (BASE-51, round 1)
+- document.rs: `cp document.rs qa-artifacts/R3/document.rs.r1` → target check removed → FAILED as above → `cp` back; `cmp` identical ("restored").
+- fence.rs + document.rs: `cp` to `qa-artifacts/R3/fence.rs.r1` / `document.rs.r1b` → `allowed.extend(canonical)` dropped, read-only check in `to_bytes` dropped → the two tests FAILED → `cp` back; `cmp` both identical ("restored").
+
+### Commands (round 1, trimmed)
+- `rustfmt --edition 2024` on the 4 changed files.
+- `cargo test -p vr-core` → lib `ok. 170 passed; 0 failed; 2 ignored`; fence `ok. 10 passed; 0 failed`; doc-tests `ok. 0 passed`
+- `cargo clippy -p vr-core --all-targets -- -D warnings` → `Finished dev profile` (clean)
+- Guard (as written, via `$TEAM_BIN/run-heavy.sh bash -c "..."`): `cargo fmt --all --check` → no output (pass); `cargo clippy --workspace --all-targets -- -D warnings` → `Finished `dev` profile [unoptimized + debuginfo] target(s) in 12.74s`, `exit=0` (log: qa-artifacts/R3/guard-r1.log)
+
+### Rule compliance changes (round 1)
+| Rule | Status | Evidence |
+|---|---|---|
+| AC-R7 | pass | adds `to_bytes_refuses_a_read_only_document`: a remote save cannot rewrite a Latin-1/UTF-16 server file |
+| SEC-R8 | pass | adds resolved-path checks in watch/watch_dir + 3 tests above; read limit documented in fence.rs |
+| BASE-2 | pass | `to_bytes` signature change is the leader's finding 1 (reviewer suggestion), recorded here as the contract deviation |
+| BASE-3 | pass | Red → green (round 1) table |
+| BASE-25 | pass | guard below |
+| BASE-51 | pass | Mutations (round 1), cmp identical |
+Other rows unchanged.

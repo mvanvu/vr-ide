@@ -81,3 +81,22 @@ n-a: BASE-2 (no contracts), BASE-7 (no commit), BASE-8 (no dependency), BASE-9 (
 Counts: pass 25, n-a lines above for the rest.
 
 Nothing left running.
+
+## Round 1 (supersedes the dark/light description above)
+1. dark / light panels now use `Color::Reset` for background and default text, like the editor (`terminal_bg == terminal_fg == Reset`, selection = the editor's own). In `--tui` and in the native window the panels equal the editor; the window draws Reset through `window_frontend::palette_for`, which is now the single source (the fixed RGB pair and the duplicated light hex values are gone from `theme.rs`). Contrast checks for dark/light run against that palette in `window_frontend_tests::the_palette_follows_the_theme` (assumption stated in the test comment: Reset is drawn as `palette_for(name)`): text 4.5, text on selection 3.0, all 16 ANSI 3.0. On a host terminal whose theme differs from the window's palette the ANSI table is only guaranteed for that palette (leader decision D45 b).
+2. Brights: `LIGHT_ANSI` redone (dark to light greys 0/8/7/15 = #3a3a3a #6c6c6c #808080 #949494; green #005f00 / #008700, yellow #875f00 / #af8700, blue #0000d7 / #005fff, cyan #005f87 / #0087af, red #af0000 / #d70000, magenta #870087 / #d700d7), all >= 3:1 on white after 256-colour snapping (checked by the window test). `NEUTRAL_ANSI` black raised to #767676 so it reads on the window's dark background. `ansi::palette` now also keeps a bright colour off its normal one when 256-colour snapping would merge them (dracula / synthwave). Test: `terminal_and_ai_panels_follow_the_theme` asserts normal != bright for ANSI 0..7 in every theme and both depths.
+3. Typo in the `terminal_tests.rs` comment fixed.
+
+Red proof (`qa-artifacts/T6/redproof2.log`, `redproof2.sh`; copies in `qa-artifacts/T6/final/`, each run ended `restored ... (cmp ok)`):
+| mutation | red |
+|---|---|
+| M5 light green back to #007a00 | theme test: "ANSI 2 and its bright one", Indexed(28) == Indexed(28) |
+| M6 bright may snap onto normal | theme test: "ANSI 1 and its bright one", Indexed(203) == Indexed(203) |
+| M7 dark panel back to fixed RGB | theme test and `window_frontend_tests::the_palette_follows_the_theme`: (Rgb(30,30,30), Rgb(229,229,229)) != (Reset, Reset) |
+The Reset tests were also red before the code change (same output as M7).
+
+Dumps regenerated after the final code (throwaway test, removed, file restored and cmp-checked): `qa-artifacts/T6/ans/*-120x40.ans`. In dark and light the panels now show the terminal default colours exactly like the editor.
+
+Commands (`qa-artifacts/T6/round1.log`): `FMT-OK`; `cargo clippy --workspace --all-targets -- -D warnings` Finished, no warnings; `cargo clippy -p vr-ide --no-default-features` Finished; `theme::` 29 passed, `terminal_tests::` 57 passed, `ai_view_tests::` 16 passed, `window_frontend_tests::` 16 passed.
+
+Rule compliance for this round: AC-10 pass (tests above), BASE-3 pass (red proof), BASE-51 pass (cp + cmp), BASE-25 pass (guard above), BASE-38 pass (rustfmt on changed files only), all other rows of the table above unchanged. Nothing left running.
