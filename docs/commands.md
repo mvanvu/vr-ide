@@ -14,8 +14,8 @@ The list shows the matching slash commands with their arguments and a short desc
   `ai_tools`) followed by its words `usage`, `autoswitch` and `rename`, and `on` / `off` after
   `/ai autoswitch`; the theme names, the workspace folders of
   `/ws remove`, the numbers of `/ws recent` and `/recent`, the values of `/indent` and `/eol`,
-  the language ids of `/lang`, and for `/set` the setting names (with their value now), then
-  `true` / `false` or the theme names. Hidden files are offered only when what you typed starts
+  `en` / `vi` and the language ids of `/lang`, and for `/set` the setting names (with their value now), then
+  `true` / `false`, the theme names or `en` / `vi` (for `language`). Hidden files are offered only when what you typed starts
   with `.`; a folder is read up to 1000 entries and at most 100 are offered.
 - One match is completed (a folder ends with `/`; a finished `/ssh`, `/run` or `/ai` word gets a
   space). Several: `Tab` fills in what they share and the input shows `tab: list (N)`; the next
@@ -114,7 +114,10 @@ lines of the whole file (blank lines and block-comment lines such as ` * text` a
 selection uses the step of the whole file too), each step becomes the new unit and columns left
 over stay spaces; the file then indents with that unit. `/eol lf|crlf` converts every line break
 and marks the file changed; in a file with no line break yet it sets the break that Enter and
-paste insert. `/lang <id>` highlights the file as that language until the tab closes.
+paste insert. `/lang en` and `/lang vi` switch the interface language at once and write
+`language = "en"` or `"vi"` into `settings.toml`, so the next start keeps it (text without a
+Vietnamese translation yet shows in English); any other `/lang <id>` highlights the file as that
+language until the tab closes.
 
 `/set <name> <value>` changes one `settings.toml` setting for this session (the file is not
 written); the value is checked as in the file (type, range, theme names). Only that setting is
@@ -144,7 +147,7 @@ protocol does not send are marked).
 | `/trim` | Drop trailing spaces (selection or file) |
 | `/indent 2\|4\|tab` | Re-indent; set the file's indent unit |
 | `/eol lf\|crlf` | Convert the file's line breaks |
-| `/lang <id>` | Highlight the file as another language |
+| `/lang en\|vi\|<id>` | Interface language (en, vi; kept in settings.toml), or highlight the file as language <id> |
 | `/term right` | Terminal panel on the right, for this session |
 | `/term bottom` | Terminal panel at the bottom, for this session |
 | `/run <command>` | Type the command and Enter into the terminal (opens one) |

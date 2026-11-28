@@ -1,0 +1,16 @@
+---
+source: crates/vr-ide/src/ui/tests/i18n_view_tests.rs
+expression: t.backend()
+---
+" /home/user/DEV/shop                    "
+" vr-ide v0.1.0  main                    "
+" Thứ tư 01/01/2025  ÂL 2/12/2024        "
+"  + Phiên AI   ctrl+f12                 "
+" CPU ▅▃▃▃▄▂▅▅▅▃▂▅▂▃▂▅▅▃▅▄▄▅▃▅▅▂▃▂▅  37% "
+" RAM ██████████░░░░░░ 9.4/15.5 GiB  61% "
+" DSK ██░░░░░░░ còn trống 345.8 GiB  26% "
+" ctrl+p  Đi tới tệp                     "
+" f1      Bảng lệnh                      "
+" ctrl+e  Cây thư mục                    "
+" ctrl+q  Thoát                          "
+" /home/user/DEV/shop                    "

@@ -1,0 +1,65 @@
+# vr-ide interface text, English: the source text and the fallback of every other language.
+# Keys are stable `area.name` ids named by the code (`app.t("area.name")`); never rename one
+# without its call sites. `{name}` is filled in by the code and must stay in every translation.
+# Key names, file paths, key chords and program output are never put here.
+
+[welcome]
+no_folder = "No folder open"
+add_workspace = "+ Add workspace"
+ai_session = "+ AI session"
+section_project = "PROJECT"
+section_start = "START"
+section_recent = "RECENT"
+section_workspaces = "WORKSPACES"
+section_system = "SYSTEM"
+hint_goto = "Go to file"
+hint_palette = "Command palette"
+hint_explorer = "Explorer"
+hint_open = "Open file"
+hint_terminal = "Terminal"
+hint_ai = "AI panel"
+hint_quit = "Quit"
+indexing = "indexing…"
+missing = "missing"
+more = "+{n} more"
+folders = "{n} folders"
+files_one = "{n} file"
+files_other = "{n} files"
+free = "{size} free"
+of_ram = "{pct}% of RAM"
+monitor_linux_only = "monitor: Linux only"
+disk_na = "disk: n/a"
+
+[status]
+mode_edit = "EDIT"
+mode_edit_initial = "E"
+mode_read = "READ"
+mode_read_initial = "R"
+position = "Ln {line}, Col {col}"
+position_short = "Ln {line}:{col}"
+read_only = "[read-only]"
+read_only_short = "[RO]"
+changed = "[changed on disk]"
+changed_short = "[changed]"
+deleted = "[deleted on disk]"
+deleted_short = "[deleted]"
+more_notices = "+{n} more"
+click = "click"
+
+[palette]
+title_commands = "Command Palette"
+title_files = "Go to File"
+no_commands = "No matching commands"
+indexing = "Indexing files…"
+no_files = "No matching files"
+
+[lang]
+row = "interface language"
+switched = "Interface language: {name} (saved in settings.toml)"
+session_only = "Interface language: {name} for this session; settings.toml was not written: {error}"
+err_no_config_dir = "no configuration folder is known"
+err_unknown = "unknown setting {key}"
+err_io = "{path}: {error}"
+err_broken = "{path} has an error ({detail}); fix it first"
+err_place = "{path}: could not place {key} in the file"
+already = "Interface language is already {name}"

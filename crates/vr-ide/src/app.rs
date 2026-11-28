@@ -1198,6 +1198,22 @@ impl App {
         self.notify(NoticeLevel::Info, text);
     }
 
+    /// The interface language in use (`settings.language`, AC-19); read on every frame, so a
+    /// change shows at once.
+    pub fn lang(&self) -> crate::i18n::Lang {
+        self.settings.language
+    }
+
+    /// Interface text `key` in the language in use (see [`crate::i18n`]).
+    pub fn t(&self, key: &'static str) -> &'static str {
+        crate::i18n::t(self.lang(), key) // i18n-scan: forwards
+    }
+
+    /// [`App::t`] with its `{name}` placeholders filled from `args`.
+    pub fn tf(&self, key: &'static str, args: &[(&str, &dyn std::fmt::Display)]) -> String {
+        crate::i18n::tf(self.lang(), key, args) // i18n-scan: forwards
+    }
+
     pub fn warn(&mut self, text: impl Into<String>) {
         self.notify(NoticeLevel::Warning, text);
     }

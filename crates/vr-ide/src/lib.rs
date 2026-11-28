@@ -15,6 +15,7 @@ pub mod event_loop;
 pub mod folder_picker;
 pub mod frontend;
 pub mod git;
+pub mod i18n;
 pub mod monitor;
 pub mod place;
 pub mod place_table;
@@ -64,6 +65,8 @@ mod explorer_tests;
 mod find_tests;
 #[cfg(test)]
 mod git_tests;
+#[cfg(test)]
+mod i18n_tests;
 #[cfg(test)]
 mod language_snapshot_tests;
 #[cfg(test)]
