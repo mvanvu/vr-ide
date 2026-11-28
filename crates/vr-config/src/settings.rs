@@ -29,6 +29,44 @@ pub struct AiTool {
 }
 
 /// Where the terminal panel sits (D227).
+/// The language of the interface text (AC-19, D55). Key names, file paths and program output
+/// are never translated.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UiLanguage {
+    /// English: the source text and the fallback of every other language.
+    #[default]
+    En,
+    /// Vietnamese.
+    Vi,
+}
+
+impl UiLanguage {
+    /// Every language, in the order `/lang` lists them.
+    pub const ALL: [UiLanguage; 2] = [UiLanguage::En, UiLanguage::Vi];
+
+    /// The id settings.toml and `/lang` take (`en`, `vi`).
+    pub fn id(self) -> &'static str {
+        match self {
+            UiLanguage::En => "en",
+            UiLanguage::Vi => "vi",
+        }
+    }
+
+    /// The language whose id is `id`.
+    pub fn from_id(id: &str) -> Option<UiLanguage> {
+        UiLanguage::ALL.into_iter().find(|l| l.id() == id)
+    }
+
+    /// Its own name for itself, the same in every interface language.
+    pub fn native_name(self) -> &'static str {
+        match self {
+            UiLanguage::En => "English",
+            UiLanguage::Vi => "Tiếng Việt",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TerminalPosition {
@@ -77,6 +115,8 @@ pub struct Settings {
     /// Line height as a multiple of the font size (1.2 at 11 pt: rows of about 18 px at scale
     /// 1), 1.0..=2.0.
     pub line_height: f32,
+    /// Language of the interface text: "en" or "vi" (AC-19).
+    pub language: UiLanguage,
     pub ai_tools: Vec<AiTool>,
 }
 
@@ -190,6 +230,61 @@ impl Settings {
                 format!("{key}: {e}")
             }
         })
+    }
+
+    /// Writes this value of setting `key` into the user file `path` (made, with its folder,
+    /// when missing): the key's own top-level line is replaced, else a line is added before the
+    /// first `[table]`. Every other line, comments included, stays as it was; a symlink is
+    /// written through. A file that does not parse, or an edit that would not read back as
+    /// this value, leaves the file untouched and is an error.
+    pub fn save_value(&self, path: &Path, key: &str) -> Result<(), String> {
+        let value = self
+            .value_text(key)
+            .ok_or_else(|| format!("unknown setting {key}"))?;
+        let shown = path.display();
+        // Write to the file a symlink names, so a link into a dotfiles folder stays a link.
+        let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+        let text = match std::fs::read_to_string(&target) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(format!("{shown}: {e}")),
+        };
+        if let Err(e) = toml::from_str::<toml::Table>(&text) {
+            return Err(format!(
+                "{shown} has an error ({}); fix it first",
+                toml_error_message(&text, &e)
+            ));
+        }
+        let line = format!("{key} = {value}");
+        let is_key_line = |l: &str| {
+            l.trim_start()
+                .strip_prefix(key)
+                .is_some_and(|rest| rest.trim_start().starts_with('='))
+        };
+        let mut lines: Vec<&str> = text.lines().collect();
+        let first_table = lines
+            .iter()
+            .position(|l| l.trim_start().starts_with('['))
+            .unwrap_or(lines.len());
+        match lines[..first_table].iter().position(|l| is_key_line(l)) {
+            Some(i) => lines[i] = &line,
+            None => lines.insert(first_table, &line),
+        }
+        let mut out = lines.join("\n");
+        out.push('\n');
+        let reads_back = toml::from_str::<toml::Table>(&out)
+            .ok()
+            .and_then(|t| t.get(key).map(toml::Value::to_string))
+            .is_some_and(|v| v == value);
+        if !reads_back {
+            return Err(format!("{shown}: could not place {key} in the file"));
+        }
+        let mode = std::fs::metadata(&target).map(|m| m.permissions()).ok();
+        crate::write_atomic(&target, out.as_bytes()).map_err(|e| format!("{shown}: {e}"))?;
+        if let Some(mode) = mode {
+            let _ = std::fs::set_permissions(&target, mode);
+        }
+        Ok(())
     }
 
     fn table(&self) -> toml::Table {
@@ -306,5 +401,116 @@ mod tests {
         assert!(s.with_value("tab_width", "").is_err());
         // The original is untouched.
         assert_eq!(s, Settings::default());
+    }
+}
+
+#[cfg(test)]
+mod language_tests {
+    use super::*;
+
+    fn user(text: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("settings.toml");
+        std::fs::write(&p, text).unwrap();
+        (d, p)
+    }
+
+    #[test]
+    fn language_defaults_to_english_and_takes_vi() {
+        assert_eq!(Settings::default().language, UiLanguage::En);
+        let (_d, p) = user("language = \"vi\"\n");
+        let (s, w) = Settings::load(Some(&p));
+        assert!(w.is_empty(), "{w:?}");
+        assert_eq!(s.language, UiLanguage::Vi);
+        assert!(Settings::names().contains(&"language".to_string()));
+        assert_eq!(
+            Settings::default()
+                .with_value("language", "vi")
+                .unwrap()
+                .language,
+            UiLanguage::Vi
+        );
+    }
+
+    #[test]
+    fn an_unknown_language_is_a_warning_and_english_stays() {
+        let (_d, p) = user("language = \"fr\"\ntab_width = 2\n");
+        let (s, w) = Settings::load(Some(&p));
+        assert_eq!(s.language, UiLanguage::En);
+        assert_eq!(s.tab_width, 2, "the other keys still apply");
+        assert!(
+            matches!(&w[..], [ConfigWarning::InvalidValue { key, .. }] if key == "language"),
+            "{w:?}"
+        );
+        assert!(Settings::default().with_value("language", "fr").is_err());
+    }
+
+    #[test]
+    fn save_value_replaces_the_line_and_keeps_comments_and_tables() {
+        let (_d, p) = user(
+            "# my settings\ntab_width = 2\nlanguage = \"en\" # was en\n\n[[ai_tools]]\nname = \"x\"\ncommand = \"x\"\n",
+        );
+        let s = Settings::default().with_value("language", "vi").unwrap();
+        s.save_value(&p, "language").unwrap();
+        let text = std::fs::read_to_string(&p).unwrap();
+        assert_eq!(
+            text,
+            "# my settings\ntab_width = 2\nlanguage = \"vi\"\n\n[[ai_tools]]\nname = \"x\"\ncommand = \"x\"\n"
+        );
+        assert_eq!(Settings::load(Some(&p)).0.language, UiLanguage::Vi);
+    }
+
+    #[test]
+    fn save_value_adds_the_key_before_the_first_table() {
+        let (_d, p) = user(
+            "# language = \"en\"\ntab_width = 2\n[[ai_tools]]\nname = \"x\"\ncommand = \"x\"\n",
+        );
+        let s = Settings::default().with_value("language", "vi").unwrap();
+        s.save_value(&p, "language").unwrap();
+        let text = std::fs::read_to_string(&p).unwrap();
+        assert_eq!(
+            text,
+            "# language = \"en\"\ntab_width = 2\nlanguage = \"vi\"\n[[ai_tools]]\nname = \"x\"\ncommand = \"x\"\n"
+        );
+        let (loaded, w) = Settings::load(Some(&p));
+        assert!(w.is_empty(), "{w:?}");
+        assert_eq!(loaded.language, UiLanguage::Vi);
+        assert_eq!(loaded.ai_tools.len(), 1, "the table keeps its entry");
+    }
+
+    #[test]
+    fn save_value_makes_a_missing_file_and_its_folder() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("cfg").join("settings.toml");
+        let s = Settings::default().with_value("language", "vi").unwrap();
+        s.save_value(&p, "language").unwrap();
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "language = \"vi\"\n");
+    }
+
+    #[test]
+    fn save_value_refuses_a_broken_file_and_leaves_it_alone() {
+        let (_d, p) = user("tab_width = = 2\n");
+        let s = Settings::default().with_value("language", "vi").unwrap();
+        let e = s.save_value(&p, "language").unwrap_err();
+        assert!(e.contains("settings.toml"), "{e}");
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "tab_width = = 2\n");
+        assert!(s.save_value(&p, "nope").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_value_writes_through_a_symlink() {
+        let d = tempfile::tempdir().unwrap();
+        let real = d.path().join("dotfiles-settings.toml");
+        std::fs::write(&real, "tab_width = 2\n").unwrap();
+        let link = d.path().join("settings.toml");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let s = Settings::default().with_value("language", "vi").unwrap();
+        s.save_value(&link, "language").unwrap();
+        assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
+        assert_eq!(
+            std::fs::read_to_string(&real).unwrap(),
+            "tab_width = 2\nlanguage = \"vi\"\n"
+        );
     }
 }

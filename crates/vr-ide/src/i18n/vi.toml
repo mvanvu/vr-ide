@@ -1,0 +1,58 @@
+# Giao diện vr-ide, tiếng Việt. Same keys as en.toml; a key left out here shows in English.
+# Keep every `{name}` placeholder; write composed (NFC) text with full diacritics.
+
+[welcome]
+no_folder = "Chưa mở thư mục nào"
+add_workspace = "+ Không gian làm việc"
+ai_session = "+ Phiên AI"
+section_project = "DỰ ÁN"
+section_start = "BẮT ĐẦU"
+section_recent = "GẦN ĐÂY"
+section_workspaces = "KHÔNG GIAN LÀM VIỆC"
+section_system = "HỆ THỐNG"
+hint_goto = "Đi tới tệp"
+hint_palette = "Bảng lệnh"
+hint_explorer = "Cây thư mục"
+hint_open = "Mở tệp"
+hint_terminal = "Dòng lệnh"
+hint_ai = "Khung AI"
+hint_quit = "Thoát"
+indexing = "đang lập chỉ mục…"
+missing = "không tìm thấy"
+more = "+{n} mục khác"
+folders = "{n} thư mục"
+files_one = "{n} tệp"
+files_other = "{n} tệp"
+free = "còn trống {size}"
+of_ram = "{pct}% RAM"
+monitor_linux_only = "theo dõi: chỉ có trên Linux"
+disk_na = "ổ đĩa: không rõ"
+
+[status]
+mode_edit = "SỬA"
+mode_edit_initial = "S"
+mode_read = "ĐỌC"
+mode_read_initial = "Đ"
+position = "Dòng {line}, Cột {col}"
+position_short = "Dòng {line}:{col}"
+read_only = "[chỉ đọc]"
+read_only_short = "[chỉ đọc]"
+changed = "[đã đổi trên đĩa]"
+changed_short = "[đã đổi]"
+deleted = "[đã xóa trên đĩa]"
+deleted_short = "[đã xóa]"
+more_notices = "+{n} nữa"
+click = "nhấp chuột"
+
+[palette]
+title_commands = "Bảng lệnh"
+title_files = "Đi tới tệp"
+no_commands = "Không có lệnh nào khớp"
+indexing = "Đang lập chỉ mục tệp…"
+no_files = "Không có tệp nào khớp"
+
+[lang]
+row = "ngôn ngữ giao diện"
+switched = "Ngôn ngữ giao diện: {name} (đã lưu vào settings.toml)"
+session_only = "Ngôn ngữ giao diện: {name} cho phiên này; chưa ghi được settings.toml: {error}"
+already = "Ngôn ngữ giao diện đã là {name}"

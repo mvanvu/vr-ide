@@ -205,9 +205,9 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
     ),
     cmd(
         "lang",
-        "<id>",
+        "en|vi|<id>",
         ArgKind::Language,
-        "Highlight the file as another language",
+        "Interface language (en, vi; kept in settings.toml), or highlight the file as language <id>",
         lang,
     ),
     cmd(
@@ -535,12 +535,21 @@ fn candidates(app: &App, c: &SlashCommand, arg: &str) -> Vec<(String, String)> {
                     .then(|| (n.clone(), format!("{n}  {shown}")))
             })
             .collect(),
-        ArgKind::Language => app
-            .syntax
-            .language_ids()
+        // The interface languages first (AC-19), then the grammars.
+        ArgKind::Language => vr_config::UiLanguage::ALL
             .into_iter()
-            .filter(|id| id.starts_with(arg))
-            .map(|id| (id.clone(), id))
+            .filter(|l| l.id().starts_with(arg))
+            .map(|l| {
+                let label = format!("{}  {} · {}", l.id(), l.native_name(), app.t("lang.row"));
+                (l.id().to_string(), label)
+            })
+            .chain(
+                app.syntax
+                    .language_ids()
+                    .into_iter()
+                    .filter(|id| id.starts_with(arg))
+                    .map(|id| (id.clone(), id)),
+            )
             .collect(),
         ArgKind::Setting => setting_candidates(app, arg),
         ArgKind::Ssh => {
@@ -567,6 +576,7 @@ fn setting_candidates(app: &App, arg: &str) -> Vec<(String, String)> {
     let choices: &[&str] = match app.settings.value_text(name).as_deref() {
         Some("true" | "false") => &["true", "false"],
         _ if name == "theme" => THEMES,
+        _ if name == "language" => &["en", "vi"],
         _ => &[],
     };
     choices
@@ -1400,8 +1410,13 @@ fn eol(app: &mut App, arg: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Works in read mode too: the text does not change.
+/// `/lang en|vi`: the interface language; any other id: the active file's grammar. Works in
+/// read mode too: the text does not change.
 fn lang(app: &mut App, id: &str) -> Result<(), String> {
+    if let Some(to) = vr_config::UiLanguage::from_id(id) {
+        interface_language(app, to);
+        return Ok(());
+    }
     if app.docs.is_empty() {
         return Err(NO_FILE.into());
     }
@@ -1411,6 +1426,35 @@ fn lang(app: &mut App, id: &str) -> Result<(), String> {
     app.sync_syntax();
     app.info(format!("highlighted as {id} until the tab closes"));
     Ok(())
+}
+
+/// Switches the interface text to `to` at once (every frame reads `settings.language`) and
+/// writes `language` into settings.toml so the next start keeps it (AC-19). A file that cannot
+/// be written leaves the switch for this session and says why.
+fn interface_language(app: &mut App, to: vr_config::UiLanguage) {
+    let name = to.native_name();
+    if app.settings.language == to && app.settings_file.language == to {
+        app.info(app.tf("lang.already", &[("name", &name)]));
+        return;
+    }
+    let mut new = app.settings.clone();
+    new.language = to;
+    apply_settings(app, new);
+    app.dirty = true;
+    let saved = match &app.config_dir {
+        Some(dir) => app
+            .settings
+            .save_value(&dir.join(crate::config_reload::SETTINGS_FILE), "language"),
+        None => Err("no configuration folder is known".to_string()),
+    };
+    match saved {
+        Ok(()) => {
+            // The file now says `to`: the watcher's event for this write applies nothing.
+            app.settings_file.language = to;
+            app.info(app.tf("lang.switched", &[("name", &name)]));
+        }
+        Err(e) => app.warn(app.tf("lang.session_only", &[("name", &name), ("error", &e)])),
+    }
 }
 
 // ---- phase 2: settings ----------------------------------------------------------------------

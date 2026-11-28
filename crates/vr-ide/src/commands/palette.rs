@@ -396,11 +396,12 @@ pub fn rank(query: &str, cmds: &[&CommandSpec]) -> Vec<(usize, Vec<usize>)> {
 
 impl Palette {
     /// Shown instead of an empty list.
-    pub fn empty_text(&self) -> &'static str {
+    pub fn empty_text(&self, lang: crate::i18n::Lang) -> &'static str {
+        use crate::i18n;
         match self.mode {
-            PaletteMode::Commands => "No matching commands",
-            PaletteMode::Files if self.indexing => "Indexing files…",
-            PaletteMode::Files => "No matching files",
+            PaletteMode::Commands => i18n::t(lang, "palette.no_commands"),
+            PaletteMode::Files if self.indexing => i18n::t(lang, "palette.indexing"),
+            PaletteMode::Files => i18n::t(lang, "palette.no_files"),
         }
     }
 }
