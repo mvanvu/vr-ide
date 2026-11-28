@@ -655,6 +655,34 @@ mod pty {
     }
 
     #[test]
+    fn an_exit_then_a_full_close_while_credits_are_in_flight_is_reported_as_the_exit() {
+        let (remote, mut f) = connect();
+        let h = spawn_async(&remote, req(Program::Shell));
+        let (pty, _) = f.start_pty(5);
+        let link = h.join().unwrap().unwrap();
+        let chunk = 64 * 1024;
+        for _ in 0..(INITIAL_PTY_CREDIT as usize / chunk) {
+            f.send(ServerMsg::Data {
+                stream: pty,
+                data: vec![b'x'; chunk],
+            });
+        }
+        f.res(
+            pty,
+            Ok(Response::PtyExit {
+                code: Some(0),
+                signal: None,
+            }),
+        );
+        // Both halves close: the credits the client grants while the terminal reads its output
+        // fail to write. The exit was sent before the close, so it must still win (FR-6).
+        f.hang_up();
+        let mut out = Out::new(link.output);
+        assert!(out.until_eof(T));
+        assert_eq!(link.control.wait(T), Some(TermStatus::Exited(0)));
+    }
+
+    #[test]
     fn the_seventeenth_pty_is_busy_before_anything_is_sent() {
         let (remote, mut f) = connect();
         let mut links = Vec::new();
