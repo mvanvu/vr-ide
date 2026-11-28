@@ -86,13 +86,17 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App, theme: &Theme) {
     }
 }
 
-/// The column left of the panel, dim, in the focus colour while the panel has the keys. With
-/// the panel over the whole area the explorer's edge shows the focus instead.
+/// The column left of the panel, in the AI accent, in the focus colour while the panel has the
+/// keys. With the panel over the whole area the explorer's edge shows the focus instead.
 pub fn render_separator(buf: &mut Buffer, app: &App, theme: &Theme) {
     let l = app.layout;
     let focus = ai::has_keys(app);
     if l.ai_sep.width > 0 {
-        let style = if focus { theme.focus } else { theme.dim };
+        let style = if focus {
+            theme.focus
+        } else {
+            Style::default().fg(theme.ai_accent())
+        };
         for y in l.ai_sep.y..l.ai_sep.y + l.ai_sep.height {
             buf.set_string(l.ai_sep.x, y, "│", style);
         }
@@ -457,7 +461,7 @@ fn render_tab_bar(buf: &mut Buffer, row: Rect, p: &AiPanel, bar: &TabBar, theme:
             break;
         }
         let mut style = if t.index == active {
-            theme.tab_active
+            theme.tab_active.fg(theme.ai_accent())
         } else {
             theme.tab_inactive
         };
@@ -503,7 +507,13 @@ fn render_tab_bar(buf: &mut Buffer, row: Rect, p: &AiPanel, bar: &TabBar, theme:
     if let Some(at) = bar.plus {
         let x = row.x + at;
         if x < right {
-            buf.set_stringn(x, row.y, PLUS, usize::from(right - x), theme.tab_inactive);
+            buf.set_stringn(
+                x,
+                row.y,
+                PLUS,
+                usize::from(right - x),
+                theme.tab_inactive.fg(theme.ai_accent()),
+            );
         }
     }
 }

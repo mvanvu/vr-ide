@@ -717,3 +717,34 @@ fn label_marks_auto_switch_off() {
         bar_fits(&mut app, w);
     }
 }
+
+/// AC-10: the AI panel paints the theme's panel surface, like the terminal panel; the accent
+/// shows on its left border and active tab, and switching theme repaints it.
+#[test]
+fn ai_panel_follows_the_theme_and_wears_the_accent() {
+    let mut app = panel_app(1);
+    // The border shows the accent while the keys are elsewhere (focus has its own colour).
+    app.focus = Focus::Editor;
+    for name in crate::commands::slash::THEMES {
+        app.settings.theme = name.to_string();
+        let t = draw(&mut app, 120, 40);
+        let theme = Theme::from_name(name);
+        let buf = t.backend().buffer();
+        let l = app.layout;
+        let (x, y) = (l.ai.x + l.ai.width - 1, l.ai.y + l.ai.height - 1);
+        assert_eq!(buf[(x, y)].bg, theme.terminal_bg, "{name}: panel surface");
+        if let Some(editor_bg) = theme.text.bg {
+            assert_eq!(
+                buf[(x, y)].bg,
+                editor_bg,
+                "{name}: same surface as the editor"
+            );
+        }
+        assert_eq!(buf[(x, y)].fg, theme.terminal_fg, "{name}: panel text");
+        assert_eq!(l.ai_sep.width, 1, "{name}");
+        let sep = &buf[(l.ai_sep.x, l.ai_sep.y)];
+        assert_eq!(sep.fg, theme.ai_accent(), "{name}: border");
+        let tab = &buf[(l.ai.x + 1, l.ai.y)];
+        assert_eq!(tab.fg, theme.ai_accent(), "{name}: active tab");
+    }
+}
