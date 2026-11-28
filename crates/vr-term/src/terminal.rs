@@ -9,6 +9,9 @@
 //!   program that does not read its input;
 //! - waiter: waits for the child without reaping it, then reaps it under the status lock so a
 //!   process-group signal can never reach a recycled pid.
+//!
+//! [`Terminal::attach`] runs the same reader and writer over the two pipes of a [`PtyLink`]; its
+//! waiter asks the link's [`PtyControl`] instead, and signals, size and foreground go there too.
 
 use std::os::fd::{BorrowedFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -27,6 +30,7 @@ use rustix::io::Errno;
 
 use crate::alt::{self, Found};
 use crate::attention::{Attention, AttentionScan};
+use crate::link::{AttachOptions, PtyControl, PtyLink, PtySignal};
 use crate::marker::MarkerScan;
 use crate::snapshot;
 use crate::types::{Grid, Notify, SpawnExtras, SpawnOptions, TermError, TermStatus};
@@ -171,6 +175,8 @@ struct Shared {
     dirty: AtomicBool,
     /// Set by `Drop`: no more `Notify` calls for a terminal the UI already let go.
     closed: AtomicBool,
+    /// Set by `Drop` once its signals are sent: an attached terminal's waiter stops asking.
+    waiter_stop: AtomicBool,
     /// The session's marker came through its own output while its child ran (sticky).
     marker_seen: AtomicBool,
     /// Scan the output for bells and notifications (AI sessions only).
@@ -208,6 +214,71 @@ impl Shared {
     }
 }
 
+/// The parts of a terminal every backend builds the same way.
+struct Parts {
+    shared: Arc<Shared>,
+    input_tx: Sender<Input>,
+    input_rx: Receiver<Input>,
+    pending: Arc<AtomicUsize>,
+}
+
+impl Parts {
+    fn new(cols: u16, rows: u16, scrollback: usize, attention: bool, notify: Notify) -> Parts {
+        let (input_tx, input_rx) = mpsc::channel();
+        let pending = Arc::new(AtomicUsize::new(0));
+        let title = Arc::new(Mutex::new(None));
+        let listener = Listener {
+            title: title.clone(),
+            input: input_tx.clone(),
+            pending: pending.clone(),
+        };
+        let config = Config {
+            scrolling_history: scrollback,
+            osc52: Osc52::Disabled,
+            ..Config::default()
+        };
+        let size = Size {
+            cols: usize::from(cols),
+            rows: usize::from(rows),
+        };
+        let shared = Arc::new(Shared {
+            term: Mutex::new(Term::new(config, &size, listener)),
+            snapshot_waiting: AtomicUsize::new(0),
+            title,
+            status: Mutex::new(TermStatus::Running),
+            status_changed: Condvar::new(),
+            dirty: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+            waiter_stop: AtomicBool::new(false),
+            marker_seen: AtomicBool::new(false),
+            watch_attention: attention,
+            attention: Mutex::default(),
+            alt_left: Mutex::default(),
+            scrollback,
+            notify,
+        });
+        Parts {
+            shared,
+            input_tx,
+            input_rx,
+            pending,
+        }
+    }
+}
+
+/// Starts a helper thread that holds a clone of `alive` until it ends.
+fn spawn_thread(
+    alive: &Sender<()>,
+    name: &str,
+    body: impl FnOnce() + Send + 'static,
+) -> std::io::Result<JoinHandle<()>> {
+    let alive = alive.clone();
+    thread::Builder::new().name(name.into()).spawn(move || {
+        let _alive = alive;
+        body();
+    })
+}
+
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     // A panic on a helper thread must not take the UI down with it; the data stays usable.
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -217,6 +288,8 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 pub struct Terminal {
     shared: Arc<Shared>,
     master: Option<Box<dyn MasterPty + Send>>,
+    /// The PTY elsewhere of an attached terminal (then `master` and `pid` are `None`).
+    control: Option<Arc<dyn PtyControl>>,
     input: Sender<Input>,
     pending: Arc<AtomicUsize>,
     /// The child's pid, which is also its process group and session id (portable-pty `setsid`s).
@@ -260,6 +333,8 @@ impl Terminal {
                 rows: opts.rows,
             });
         }
+        // Before anything on disk is looked at: a remote window's cwd must not touch the local disk.
+        vr_core::fence::check_resolved(&opts.cwd).map_err(TermError::Fenced)?;
         // portable-pty silently falls back to $HOME for a missing directory; refuse instead.
         if !opts.cwd.is_dir() {
             return Err(TermError::BadCwd(opts.cwd.clone()));
@@ -304,54 +379,25 @@ impl Terminal {
             }
         };
 
-        let (input_tx, input_rx) = mpsc::channel();
-        let pending = Arc::new(AtomicUsize::new(0));
-        let title = Arc::new(Mutex::new(None));
-        let listener = Listener {
-            title: title.clone(),
-            input: input_tx.clone(),
-            pending: pending.clone(),
-        };
-        let config = Config {
-            scrolling_history: opts.scrollback,
-            osc52: Osc52::Disabled,
-            ..Config::default()
-        };
-        let size = Size {
-            cols: usize::from(opts.cols),
-            rows: usize::from(opts.rows),
-        };
-        let shared = Arc::new(Shared {
-            term: Mutex::new(Term::new(config, &size, listener)),
-            snapshot_waiting: AtomicUsize::new(0),
-            title,
-            status: Mutex::new(TermStatus::Running),
-            status_changed: Condvar::new(),
-            dirty: AtomicBool::new(false),
-            closed: AtomicBool::new(false),
-            marker_seen: AtomicBool::new(false),
-            watch_attention: extras.attention,
-            attention: Mutex::default(),
-            alt_left: Mutex::default(),
-            scrollback: opts.scrollback,
+        let Parts {
+            shared,
+            input_tx,
+            input_rx,
+            pending,
+        } = Parts::new(
+            opts.cols,
+            opts.rows,
+            opts.scrollback,
+            extras.attention,
             notify,
-        });
-
+        );
         let (alive_tx, alive) = mpsc::channel::<()>();
-        let spawn_thread = |name: &str, body: Box<dyn FnOnce() + Send>| {
-            let alive = alive_tx.clone();
-            thread::Builder::new().name(name.into()).spawn(move || {
-                let _alive = alive;
-                body();
-            })
-        };
         // The waiter goes first: once it runs, dropping the half-built terminal below kills and
         // reaps the child like any other terminal.
         let waiter_shared = shared.clone();
-        let waiter = spawn_thread(
-            "vr-term-waiter",
-            Box::new(move || wait_loop(child, pid, &waiter_shared)),
-        );
+        let waiter = spawn_thread(&alive_tx, "vr-term-waiter", move || {
+            wait_loop(child, pid, &waiter_shared)
+        });
         let waiter = match waiter {
             Ok(handle) => handle,
             Err(e) => {
@@ -366,35 +412,124 @@ impl Terminal {
         let mut terminal = Terminal {
             shared: shared.clone(),
             master: Some(pair.master),
+            control: None,
             input: input_tx,
-            pending: pending.clone(),
+            pending,
             pid,
             size: Mutex::new((opts.cols, opts.rows)),
             cell_px: Mutex::new((0, 0)),
             threads: vec![waiter],
             alive,
-            wake: wake.clone(),
+            wake,
         };
-        let reader_wake = wake.clone();
         // A host (ssh) is never the program that left: what its group shows is the remote side.
-        let root = if extras.hosts_programs { None } else { pid };
+        let root = match pid {
+            Some(pid) if !extras.hosts_programs => Root::Pid(pid),
+            _ => Root::None,
+        };
         let scan = extras.marker.and_then(MarkerScan::new);
-        terminal.threads.push(spawn_thread(
-            "vr-term-reader",
-            Box::new(move || read_loop(&reader, &reader_wake, &shared, scan, root)),
-        )?);
-        terminal.threads.push(spawn_thread(
-            "vr-term-writer",
-            Box::new(move || write_loop(&writer, &wake, input_rx, &pending)),
-        )?);
-        drop(alive_tx);
+        terminal.start_io(&alive_tx, reader, writer, input_rx, scan, root)?;
         Ok(terminal)
+    }
+
+    /// Runs the emulator over a PTY that lives elsewhere: `link.output` is read as the program's
+    /// output, `link.input` gets its input, and the waiter, signals, size and foreground go to
+    /// `link.control`. The PTY was sized by whoever created it. Marker, attention and the
+    /// alternate-screen copy work as for [`Terminal::spawn_with`] (`extras.env_remove` has
+    /// nothing to act on). Dropping it hangs up (then kills) the program and closes both pipes.
+    pub fn attach(
+        opts: AttachOptions,
+        extras: SpawnExtras,
+        link: PtyLink,
+        notify: Notify,
+    ) -> Result<Terminal, TermError> {
+        if opts.cols == 0 || opts.rows == 0 {
+            return Err(TermError::BadSize {
+                cols: opts.cols,
+                rows: opts.rows,
+            });
+        }
+        let PtyLink {
+            output,
+            input,
+            control,
+        } = link;
+        let wake = pipe_io(&output, &input).map_err(|e| TermError::Pty(e.to_string()))?;
+        let Parts {
+            shared,
+            input_tx,
+            input_rx,
+            pending,
+        } = Parts::new(
+            opts.cols,
+            opts.rows,
+            opts.scrollback,
+            extras.attention,
+            notify,
+        );
+        let (alive_tx, alive) = mpsc::channel::<()>();
+        let waiter_shared = shared.clone();
+        let waiter_control = control.clone();
+        // Nothing to undo if this fails: the link's owner still holds the program.
+        let waiter = spawn_thread(&alive_tx, "vr-term-waiter", move || {
+            link_wait_loop(&*waiter_control, &waiter_shared)
+        })?;
+        let mut terminal = Terminal {
+            shared,
+            master: None,
+            control: Some(control.clone()),
+            input: input_tx,
+            pending,
+            pid: None,
+            size: Mutex::new((opts.cols, opts.rows)),
+            cell_px: Mutex::new((0, 0)),
+            threads: vec![waiter],
+            alive,
+            wake,
+        };
+        let root = if extras.hosts_programs {
+            Root::None
+        } else {
+            Root::Link(control)
+        };
+        let scan = extras.marker.and_then(MarkerScan::new);
+        terminal.start_io(&alive_tx, output, input, input_rx, scan, root)?;
+        Ok(terminal)
+    }
+
+    /// Starts the reader and the writer. On failure the caller drops `self`, which ends the
+    /// program like any other terminal.
+    fn start_io(
+        &mut self,
+        alive_tx: &Sender<()>,
+        reader: OwnedFd,
+        writer: OwnedFd,
+        input_rx: Receiver<Input>,
+        scan: Option<MarkerScan>,
+        root: Root,
+    ) -> std::io::Result<()> {
+        let shared = self.shared.clone();
+        let reader_wake = self.wake.clone();
+        let reader = spawn_thread(alive_tx, "vr-term-reader", move || {
+            read_loop(&reader, &reader_wake, &shared, scan, root)
+        })?;
+        self.threads.push(reader);
+        let wake = self.wake.clone();
+        let pending = self.pending.clone();
+        let writer = spawn_thread(alive_tx, "vr-term-writer", move || {
+            write_loop(&writer, &wake, input_rx, &pending)
+        })?;
+        self.threads.push(writer);
+        Ok(())
     }
 
     /// The shell itself is the terminal's foreground process group (`tcgetpgrp` on the PTY
     /// equals its pid): no program it started (an editor, a pager, an agent, `sudo`) holds the
     /// keyboard. False when that cannot be told (exited, closed, no pid).
     pub fn shell_in_foreground(&self) -> bool {
+        if let Some(control) = &self.control {
+            return control.foreground().is_some_and(|f| f.shell);
+        }
         match (&self.master, self.pid) {
             (Some(m), Some(pid)) => m.process_group_leader() == Some(pid.as_raw_nonzero().get()),
             _ => false,
@@ -403,12 +538,18 @@ impl Terminal {
 
     /// The terminal's foreground process group id (`tcgetpgrp`); `None` when it cannot be told.
     pub fn foreground_pgid(&self) -> Option<u32> {
+        if let Some(control) = &self.control {
+            return control.foreground().map(|f| f.pgid).filter(|p| *p > 0);
+        }
         let pgid = self.master.as_ref()?.process_group_leader()?;
         u32::try_from(pgid).ok().filter(|p| *p > 0)
     }
 
     /// The child's pid (also its process group id).
     pub fn pid(&self) -> Option<u32> {
+        if let Some(control) = &self.control {
+            return control.pid();
+        }
         self.pid.map(|p| p.as_raw_nonzero().get() as u32)
     }
 
@@ -481,6 +622,13 @@ impl Terminal {
                 .resize(pty_size(cols, rows, cell_w, cell_h))
                 .map_err(|e| TermError::Pty(e.to_string()))?;
         }
+        // An ended program's PTY is gone (or out of reach); only the view changes then.
+        if let Some(control) = &self.control
+            && !exited
+        {
+            let px = pty_size(cols, rows, cell_w, cell_h);
+            control.resize(cols, rows, px.pixel_width, px.pixel_height)?;
+        }
         *size = (cols, rows);
         *lock(&self.cell_px) = (cell_w, cell_h);
         Ok(())
@@ -520,7 +668,7 @@ impl Terminal {
         std::mem::take(&mut *lock(&self.shared.attention))
     }
 
-    /// Running, or exited with its code once the child is reaped.
+    /// Running, exited with its code once the child is reaped, or (attached only) the link lost.
     pub fn status(&self) -> TermStatus {
         *lock(&self.shared.status)
     }
@@ -548,8 +696,7 @@ impl Terminal {
     /// still running, and returns once it is reaped (or after a second grace period, so at
     /// most `2 * KILL_GRACE`). A no-op once the child has exited.
     pub fn kill(&self) {
-        use rustix::process::Signal;
-        for signal in [Signal::HUP, Signal::KILL] {
+        for signal in [PtySignal::Hup, PtySignal::Kill] {
             if !self.signal_group(signal) {
                 return;
             }
@@ -563,24 +710,35 @@ impl Terminal {
     /// [`Terminal::status`] and decides how long the child gets (a restart that must not overlap
     /// the old run). False once the child has exited.
     pub fn hang_up(&self) -> bool {
-        self.signal_group(rustix::process::Signal::HUP)
+        self.signal_group(PtySignal::Hup)
     }
 
     /// Sends SIGKILL to the child's process group and returns at once (for a child that outlived
     /// its time after [`Terminal::hang_up`]). False once the child has exited.
     pub fn force_kill(&self) -> bool {
-        self.signal_group(rustix::process::Signal::KILL)
+        self.signal_group(PtySignal::Kill)
     }
 
-    /// Signals the child's process group while the child is unreaped; false once it has exited.
-    fn signal_group(&self, signal: rustix::process::Signal) -> bool {
+    /// Signals the child's process group while the child is unreaped; false once it has exited
+    /// (attached: also once the link is lost, or when the control says so).
+    fn signal_group(&self, signal: PtySignal) -> bool {
         // The waiter reaps under this lock, so while it reads Running the pid cannot have been
         // recycled and the group is still ours.
         let status = lock(&self.shared.status);
         if *status != TermStatus::Running {
             return false;
         }
+        if let Some(control) = &self.control {
+            // A control may block on its link: not under the status lock. A signal that races the
+            // end of the program is answered false by the control.
+            drop(status);
+            return control.signal(signal);
+        }
         if let Some(pid) = self.pid {
+            let signal = match signal {
+                PtySignal::Hup => rustix::process::Signal::HUP,
+                PtySignal::Kill => rustix::process::Signal::KILL,
+            };
             let _ = rustix::process::kill_process_group(pid, signal);
         }
         true
@@ -645,8 +803,10 @@ impl Drop for Terminal {
     fn drop(&mut self) {
         self.shared.closed.store(true, Ordering::SeqCst);
         self.kill();
+        self.shared.waiter_stop.store(true, Ordering::SeqCst);
         let _ = self.input.send(Input::Stop);
-        // Wake the reader and writer: they return and close their master fds, so with ours
+        // Wake the reader and writer: they return and close their master fds (an attached
+        // terminal: its pipes, which tells the link's owner we are gone), so with ours
         // gone the master is closed and the kernel hangs up whatever still holds the slave.
         let _ = rustix::io::write(&*self.wake, &1u64.to_ne_bytes());
         self.master.take();
@@ -698,6 +858,31 @@ fn pty_io(master: &(dyn MasterPty + Send)) -> std::io::Result<(OwnedFd, OwnedFd,
     Ok((reader, writer, Arc::new(wake)))
 }
 
+/// Makes an attached terminal's pipes non-blocking and close-on-exec, and creates the wake
+/// eventfd. Each pipe end is its own open file description, so both get `O_NONBLOCK`.
+fn pipe_io(output: &OwnedFd, input: &OwnedFd) -> std::io::Result<Arc<OwnedFd>> {
+    use rustix::event::{EventfdFlags, eventfd};
+    use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
+    use rustix::io::{FdFlags, fcntl_getfd, fcntl_setfd};
+    for fd in [output, input] {
+        fcntl_setfl(fd, fcntl_getfl(fd)? | OFlags::NONBLOCK)?;
+        fcntl_setfd(fd, fcntl_getfd(fd)? | FdFlags::CLOEXEC)?;
+    }
+    let wake = eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK)?;
+    Ok(Arc::new(wake))
+}
+
+/// Whose foreground group counts as the terminal's own program for the alternate-screen copy.
+enum Root {
+    /// A program that hosts others (`SpawnExtras::hosts_programs`), or no pid: none of the
+    /// leaves it shows counts as its own.
+    None,
+    /// A local child: its pid is also its process group.
+    Pid(rustix::process::Pid),
+    /// An attached PTY: the control's last known foreground.
+    Link(Arc<dyn PtyControl>),
+}
+
 /// Waits until `fd` is ready for `events` or `wake` fires; false on wake or a poll error.
 fn ready(fd: &OwnedFd, events: PollFlags, wake: &OwnedFd) -> bool {
     loop {
@@ -719,9 +904,7 @@ struct Feed<'a> {
     held: Vec<u8>,
     /// The reader's copy of the master, for the terminal's foreground process group.
     master: &'a OwnedFd,
-    /// The child's pid, which is also its process group; `None` for a program that hosts others
-    /// (`SpawnExtras::hosts_programs`), so none of the leaves it shows counts as its own.
-    pid: Option<rustix::process::Pid>,
+    root: Root,
     /// Whether the child's own process group held the terminal when the alternate screen was
     /// last entered.
     entered_by_root: Option<bool>,
@@ -783,8 +966,11 @@ impl Feed<'_> {
     /// (vim from a shell with job control) is in the foreground. False when it cannot be told
     /// and for a program that hosts others.
     fn root_in_foreground(&self) -> bool {
-        self.pid
-            .is_some_and(|pid| rustix::termios::tcgetpgrp(self.master).ok() == Some(pid))
+        match &self.root {
+            Root::None => false,
+            Root::Pid(pid) => rustix::termios::tcgetpgrp(self.master).ok() == Some(*pid),
+            Root::Link(control) => control.foreground().is_some_and(|f| f.shell),
+        }
     }
 
     /// Parses `seq` (a mode reset that leaves the alternate screen), keeping the screen it left;
@@ -828,14 +1014,14 @@ fn read_loop(
     wake: &OwnedFd,
     shared: &Shared,
     mut scan: Option<MarkerScan>,
-    pid: Option<rustix::process::Pid>,
+    root: Root,
 ) {
     let mut feed = Feed {
         shared,
         parser: Processor::new(),
         held: Vec::new(),
         master: reader,
-        pid,
+        root,
         entered_by_root: None,
     };
     let mut buf = vec![0u8; READ_BUF];
@@ -960,6 +1146,23 @@ fn wait_loop(
     drop(status);
     shared.status_changed.notify_all();
     shared.mark_dirty();
+}
+
+/// The attached terminal's waiter: asks the control until the program ended or the link was
+/// lost, or until `Drop` stops it once its signals are sent.
+fn link_wait_loop(control: &dyn PtyControl, shared: &Shared) {
+    const ASK: Duration = Duration::from_millis(100);
+    loop {
+        if let Some(end) = control.wait(ASK) {
+            *lock(&shared.status) = end;
+            shared.status_changed.notify_all();
+            shared.mark_dirty();
+            return;
+        }
+        if shared.waiter_stop.load(Ordering::SeqCst) {
+            return;
+        }
+    }
 }
 
 #[cfg(test)]

@@ -17,6 +17,7 @@ pub mod restore;
 pub mod review;
 pub mod spawn;
 pub mod switch;
+pub mod tab_menu;
 pub mod usage;
 
 use std::ffi::OsString;
@@ -298,6 +299,11 @@ pub struct AiPanel {
     pub(crate) state_writes: limits::Writes,
     /// Report reads so far (SEC-39 test seam).
     pub usage_reads: u64,
+    /// The open right-click menu of a tab (AC-12).
+    pub menu: Option<tab_menu::Menu>,
+    /// Each account's last report with usage windows this run, by [`limits::state_key`]: what
+    /// the tab menu shows for an account no tab is on now (AC-13).
+    pub account_usage: std::collections::BTreeMap<String, usage::Usage>,
 }
 
 impl AiPanel {
@@ -331,6 +337,8 @@ impl AiPanel {
             history_warned: Default::default(),
             state_writes: Default::default(),
             usage_reads: 0,
+            menu: None,
+            account_usage: Default::default(),
         }
     }
 
@@ -1036,6 +1044,12 @@ pub(crate) fn read_usage(app: &mut App, now: std::time::Instant) -> bool {
             s.switch.unconfirmed = false;
             if s.usage.as_ref() != Some(&u) || !s.run_reported {
                 s.run_reported = true;
+                // Kept past a switch or a close: the tab menu's last known usage (AC-13).
+                if (u.five_hour.is_some() || u.seven_day.is_some())
+                    && let Some(key) = limits::state_key(&s.tool, s.account.as_deref())
+                {
+                    p.account_usage.insert(key, u.clone());
+                }
                 s.usage = Some(u);
                 reported.push(i);
             }
@@ -1228,18 +1242,27 @@ pub fn close_asking(app: &mut App, i: usize) {
     );
     let mut dialog = ConfirmDialog::new("Close session?", message, &[CLOSE, CANCEL]);
     dialog.selected = 1;
-    let pid = s.tab.pid();
-    app.open_dialog(
-        DialogWidget::Confirm(dialog),
-        DialogAction::CloseAiSession(pid),
-    );
+    let action = DialogAction::CloseAiSession {
+        serial: s.serial,
+        pid: s.tab.pid(),
+    };
+    app.open_dialog(DialogWidget::Confirm(dialog), action);
 }
 
-/// Close was chosen: the session asked about goes (found by pid; already gone = nothing).
-pub fn answer_close(app: &mut App, pid: Option<u32>) {
-    if let Some(i) = app.ai.sessions.iter().position(|s| s.tab.pid() == pid) {
-        close(app, i);
+/// Close was chosen: the session asked about goes when it is still on the run it was asked
+/// about, or that run simply ended (an exited tab needs no asking); a run that replaced it
+/// stays with a notice. A session already gone is nothing to do.
+pub fn answer_close(app: &mut App, serial: u64, pid: Option<u32>) {
+    let Some(i) = app.ai.sessions.iter().position(|s| s.serial == serial) else {
+        return;
+    };
+    let s = &app.ai.sessions[i];
+    if s.running() && s.tab.pid() != pid {
+        let label = app.ai.label(i);
+        app.warn(format!("{label}: its run changed; not closed"));
+        return;
     }
+    close(app, i);
 }
 
 /// Closes session `i` without asking (its process group is hung up). The last one leaves the
@@ -1519,6 +1542,10 @@ pub fn handle_key(app: &mut App, key: &KeyEvent) -> bool {
     if app.dialog.is_some() {
         return false;
     }
+    // The tab menu takes the keys it uses while it is open (AC-12).
+    if tab_menu::handle_key(app, key) {
+        return true;
+    }
     // A panel over the whole editor area leaves nothing else to type into.
     if covers_editor(app) && matches!(app.focus, Focus::Editor | Focus::FindBar | Focus::Search) {
         app.focus = Focus::Ai;
@@ -1715,6 +1742,10 @@ pub enum BarHit {
 /// when it asked for it (shift bypasses that), otherwise a drag selects and copies and the wheel
 /// scrolls back. False for events outside the panel.
 pub fn handle_mouse(app: &mut App, ev: &MouseEvent) -> bool {
+    // An open tab menu sees every mouse event first (AC-12).
+    if tab_menu::handle_mouse(app, ev) {
+        return true;
+    }
     if app.ai.resizing {
         match ev.kind {
             MK::Drag(MB::Left) => resize_to(app, ev.column),
@@ -1789,6 +1820,11 @@ pub fn handle_mouse(app: &mut App, ev: &MouseEvent) -> bool {
                 }
                 None => app.focus = Focus::Ai,
             }
+        } else if ev.kind == MK::Down(MB::Right)
+            && let Some(BarHit::Tab(i) | BarHit::Close(i)) = bar_hit(app, ev.column - area.x)
+            && i < app.ai.sessions.len()
+        {
+            tab_menu::open(app, i, (ev.column, ev.row));
         }
         return true;
     }
@@ -1954,6 +1990,6 @@ fn copy_selection(app: &mut App) {
 pub fn exit_code(s: &AiSession) -> Option<i32> {
     match s.tab.status() {
         TermStatus::Exited(c) => Some(c),
-        TermStatus::Running => None,
+        TermStatus::Running | TermStatus::ConnectionLost => None,
     }
 }

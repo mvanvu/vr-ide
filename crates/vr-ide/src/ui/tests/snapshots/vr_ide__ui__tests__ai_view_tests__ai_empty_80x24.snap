@@ -7,7 +7,7 @@ expression: t.backend()
 "                                                │ Start in vr-ide               "
 " CPU                                          — │                               "
 " RAM ░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░ —    — │ claude                        "
-"                                                │   default                 new "
+" DSK ░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░ —    — │   default                 new "
 " ctrl+p  Go to file                             │   + Add account…              "
 " f1      Command palette                        │ codex                         "
 " ctrl+e  Explorer                               │   default                 new "

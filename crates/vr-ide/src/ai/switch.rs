@@ -100,8 +100,12 @@ struct Pending {
     from: Option<String>,
     /// Until when that account is limited, when known.
     until: Option<i64>,
-    /// The conversation, a canonical UUID.
-    id: String,
+    /// The conversation, a canonical UUID; `None` only for a switch chosen by hand of a session
+    /// whose id is not known, which starts as a restart would ([`spawn::again`]).
+    id: Option<String>,
+    /// Chosen by hand in the tab menu (D14): no other account is tried, nothing is typed into
+    /// the new run and the start does not count towards [`SWITCH_MAX`].
+    manual: bool,
     /// Accounts already used or refused for this limit event, the first one included.
     tried: Vec<Option<String>>,
     /// Why each account passed over for this event was not taken, for the notice when none is
@@ -372,7 +376,8 @@ pub fn on_limit(app: &mut App, i: usize, now: Instant) {
     s.switch.pending = Some(Pending {
         from,
         until,
-        id,
+        id: Some(id),
+        manual: false,
         tried,
         skipped,
         phase: Phase::Ending {
@@ -427,24 +432,93 @@ fn choose(
             skipped.push((cand, why));
             continue;
         }
-        // The link first: making it needs the account to itself (as a session start does).
-        if !super::share_history(app, tool, cand.as_deref()) {
-            skipped.push((cand, Skip::NotShared));
-            continue;
+        match take(app, &state, tool, cand.as_deref()) {
+            Ok(lock) => return Some((cand, lock)),
+            Err(why) => skipped.push((cand, why)),
         }
-        let Some(name) = cand.as_deref() else {
-            return Some((None, None));
-        };
-        let Ok(lock) = accounts::hold(&state, name) else {
-            skipped.push((cand, Skip::Busy));
-            continue;
-        };
-        if accounts::ready(Some(&state), tool, name).is_ok() {
-            return Some((cand, Some(lock)));
-        }
-        skipped.push((cand, Skip::NotReady));
     }
     None
+}
+
+/// The checks every switch target passes before the run it replaces is touched (SEC-28): its
+/// history is the shared one, its hold is taken, its folder passes the account checks. The
+/// default account needs no hold.
+fn take(
+    app: &mut App,
+    state: &std::path::Path,
+    tool: &str,
+    account: Option<&str>,
+) -> Result<Option<AccountLock>, Skip> {
+    // The link first: making it needs the account to itself (as a session start does).
+    if !super::share_history(app, tool, account) {
+        return Err(Skip::NotShared);
+    }
+    let Some(name) = account else {
+        return Ok(None);
+    };
+    let lock = accounts::hold(state, name).map_err(|_| Skip::Busy)?;
+    accounts::ready(Some(state), tool, name).map_err(|_| Skip::NotReady)?;
+    Ok(Some(lock))
+}
+
+/// AC-12, D14: session `i` moves to account `to`, chosen in its tab menu, through the steps of
+/// an automatic switch: the target is checked and held before the old run is touched, the old
+/// run is hung up and must have ended (killed after [`END_WAIT`]) before the new one starts in
+/// the same tab on the same conversation (by id; without a known id as a restart starts). No
+/// other account is tried, nothing is typed into the new run, and auto-switch's own count is
+/// left alone. An exited session starts on `to` at once.
+pub fn to_account(app: &mut App, i: usize, to: Option<String>, now: Instant) -> Result<(), String> {
+    let s = app.ai.sessions.get(i).ok_or("the session is gone")?;
+    let (tool, from) = (s.tool.clone(), s.account.clone());
+    let who = usage::account_name(&tool, from.as_deref());
+    let target = usage::account_name(&tool, to.as_deref());
+    if to == from {
+        return Ok(());
+    }
+    if s.switch.busy() {
+        return Err(format!("{who}: an account switch is under way"));
+    }
+    if accounts::var_for(&tool).is_none() {
+        return Err(format!("{tool} has no accounts"));
+    }
+    // Another account reads the shared history only: an unshared one's conversation is not
+    // there to resume.
+    if !s.shared {
+        return Err(format!(
+            "{who}: history not shared; its conversation cannot move"
+        ));
+    }
+    let id = s.session_id().map(str::to_string);
+    let state = app.ai.state_dir.clone().ok_or("account folder missing")?;
+    if let Some(name) = &to
+        && !accounts::for_tool(&state, &tool).contains(name)
+    {
+        return Err(format!("{target}: no such account"));
+    }
+    let lock = take(app, &state, &tool, to.as_deref())
+        .map_err(|why| format!("{target}: {}", why.text(usage::now_secs())))?;
+    let s = &mut app.ai.sessions[i];
+    if s.running() {
+        s.tab.hang_up();
+    }
+    s.switch.pending = Some(Pending {
+        from: from.clone(),
+        until: None,
+        id,
+        manual: true,
+        tried: vec![from, to.clone()],
+        skipped: Vec::new(),
+        phase: Phase::Ending {
+            to,
+            lock,
+            since: now,
+            killed: None,
+        },
+    });
+    // An exited run has nothing to end: the new one starts now.
+    advance(app, i, now);
+    app.dirty = true;
+    Ok(())
 }
 
 /// No account to switch to: why, per account (see [`none_left_text`]). A tool with only its
@@ -503,8 +577,15 @@ fn start(app: &mut App, i: usize, now: Instant) {
     if let Some(c) = &s.changes {
         c.resume();
     }
+    let id = p.id.clone();
     let started = super::find_tool(app, &tool_name).and_then(|tool| {
-        super::start_program(app, &tool, to.as_deref(), spawn::Start::Id(&p.id), &root)
+        // The automatic switch always has the id; one chosen by hand without it starts as a
+        // restart does (SEC-31: never codex's `resume --last`).
+        let start = match id.as_deref() {
+            Some(id) => spawn::Start::Id(id),
+            None => spawn::again(&tool, None),
+        };
+        super::start_program(app, &tool, to.as_deref(), start, &root).map(|r| (r, start.mode()))
     });
     let s = &mut app.ai.sessions[i];
     let target = usage::account_name(&tool_name, to.as_deref());
@@ -515,13 +596,13 @@ fn start(app: &mut App, i: usize, now: Instant) {
             drop(lock);
             app.error(format!("AI: switch to {target} failed: {e}"));
         }
-        Ok((t, program, output, usage_files)) => {
+        Ok(((t, program, output, usage_files), mode)) => {
             // The run it replaces has exited, so nothing of it is left to end.
             s.tab.replace(t, program, output);
             s.account = to.clone();
             s.account_lock = lock;
             s.shared = true;
-            s.mode = StartMode::Continue;
+            s.mode = mode;
             // The windows and the warnings shown belong to the account left (D36).
             s.usage = None;
             s.high_warned = Default::default();
@@ -530,12 +611,26 @@ fn start(app: &mut App, i: usize, now: Instant) {
             s.usage_poll = Default::default();
             s.limit_seen = false;
             s.limit_watch.restarted();
-            s.started(spawn::Start::Id(&p.id));
+            s.started(match id.as_deref() {
+                Some(id) => spawn::Start::Id(id),
+                None => spawn::Start::Mode(mode),
+            });
             s.switch.handled = false;
-            s.switch.times.push(now);
-            let pid = s.tab.pid();
             // The account names every other notice uses (`claude`, `claude@work`).
             let from = usage::account_name(&tool_name, p.from.as_deref());
+            if p.manual {
+                // The user chose it and is there: no screen to watch, nothing to type.
+                let fresh = if mode == StartMode::New {
+                    " (conversation id not known; started a new conversation)"
+                } else {
+                    ""
+                };
+                app.info(format!("switched from {from} to {target}{fresh}"));
+                app.dirty = true;
+                return;
+            }
+            s.switch.times.push(now);
+            let pid = s.tab.pid();
             let text = match p.until {
                 Some(t) => format!(
                     "switched from {from} to {target} ({from} limited until {})",

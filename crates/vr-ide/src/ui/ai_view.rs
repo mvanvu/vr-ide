@@ -86,6 +86,104 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App, theme: &Theme) {
     }
 }
 
+/// The tab menu (AC-12, AC-13): a box under the right-clicked tab, its border and title in the
+/// AI accent; the usage lines, a rule, the accounts (the current one marked, each one's usage
+/// on the right, dim), a rule, Rename / Close. Rows that cannot be chosen are never highlighted.
+/// Drawn with the overlays, over the panel's separator and whatever lies left of the panel,
+/// never over the notice and status rows below it.
+pub fn render_menu(buf: &mut Buffer, app: &mut App, theme: &Theme) {
+    let l = app.layout;
+    let screen = Rect::new(0, 0, l.status.x + l.status.width, l.ai.y + l.ai.height);
+    let p = &mut app.ai;
+    let gone = p
+        .menu
+        .as_ref()
+        .is_some_and(|m| !p.sessions.iter().any(|s| s.serial == m.serial));
+    if !p.visible || gone || screen.height < 2 {
+        p.menu = None;
+    }
+    let Some(menu) = &mut p.menu else {
+        return;
+    };
+    menu.place(screen);
+    let rect = menu.area;
+    if rect.width < 4 || rect.height < 3 {
+        return;
+    }
+    use ratatui::widgets::{Block, Clear, Widget};
+    let accent = Style::default().fg(theme.ai_accent());
+    Clear.render(rect, buf);
+    Block::bordered()
+        .title(Span::styled(format!(" {} ", menu.title), accent))
+        .style(theme.popup)
+        .border_style(theme.popup_border.patch(accent))
+        .render(rect, buf);
+    let x0 = rect.x + 1;
+    let inner = rect.width - 2;
+    let end = x0 + inner;
+    let names = menu.name_width() as u16;
+    let mark_w = width_of(ai::tab_menu::CURRENT) as u16;
+    // Scrolled by `place` so the selected row is among the drawn ones (D58).
+    for (i, row) in menu
+        .rows
+        .iter()
+        .enumerate()
+        .skip(menu.top)
+        .take(menu.visible())
+    {
+        let y = rect.y + 1 + (i - menu.top) as u16;
+        let sel = i == menu.selected && row.enabled();
+        let base = if sel {
+            theme.list_selected
+        } else {
+            theme.popup
+        };
+        let dim = if sel { base } else { base.patch(theme.dim) };
+        buf.set_style(Rect::new(x0, y, inner, 1), base);
+        let room = |x: u16| usize::from(end.saturating_sub(x + 1));
+        let text_x = x0 + 1;
+        match row {
+            ai::tab_menu::Row::Info(t) => {
+                buf.set_stringn(text_x, y, t, room(text_x), base);
+            }
+            ai::tab_menu::Row::Rule => {
+                buf.set_string(x0, y, "─".repeat(usize::from(inner)), theme.popup_border);
+            }
+            ai::tab_menu::Row::Account {
+                name,
+                current,
+                usage,
+            } => {
+                if *current {
+                    buf.set_stringn(text_x, y, ai::tab_menu::CURRENT, room(text_x), accent);
+                }
+                let name_x = text_x + mark_w;
+                let label = ai::tab_menu::label(name);
+                buf.set_stringn(name_x, y, label, room(name_x), base);
+                let uw = width_of(usage) as u16;
+                let ux = end.saturating_sub(uw + 1);
+                if uw > 0 && ux > text_x + names {
+                    let style = if usage.starts_with("limited") && !sel {
+                        base.patch(theme.warning)
+                    } else {
+                        dim
+                    };
+                    buf.set_string(ux, y, usage, style);
+                }
+            }
+            ai::tab_menu::Row::Rename | ai::tab_menu::Row::Close => {
+                let word = if *row == ai::tab_menu::Row::Rename {
+                    ai::tab_menu::RENAME
+                } else {
+                    ai::tab_menu::CLOSE
+                };
+                let x = text_x + mark_w;
+                buf.set_stringn(x, y, word, room(x), base);
+            }
+        }
+    }
+}
+
 /// The column left of the panel, in the AI accent, in the focus colour while the panel has the
 /// keys. With the panel over the whole area the explorer's edge shows the focus instead.
 pub fn render_separator(buf: &mut Buffer, app: &App, theme: &Theme) {
