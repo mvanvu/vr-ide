@@ -255,6 +255,10 @@ pub struct App {
     /// The `--session` store (D2, D3); `None` for every other launch, which never reads or
     /// writes the session.
     pub session: Option<crate::session::Keeper>,
+    /// Where the workspace lives: the local disk, or a server after the connect (SEC-R8).
+    pub place: crate::place::PlaceSlot,
+    /// The remote overlays and connect state ([`crate::remote`]).
+    pub remote_ui: crate::remote::RemoteUi,
 }
 
 /// What the welcome screen shows of one root besides its name.
@@ -365,6 +369,8 @@ impl App {
             ws_check_gate: None,
             git: Default::default(),
             session: None,
+            place: Default::default(),
+            remote_ui: Default::default(),
         }
     }
 
@@ -692,6 +698,10 @@ impl App {
     // ---- documents ---------------------------------------------------------------------
 
     fn remember_recent(&mut self, path: &Path) {
+        // A server path never goes to a local recent list (AC-R20, SEC-R27).
+        if self.is_remote() {
+            return;
+        }
         self.recent.retain(|p| p != path);
         self.recent.insert(0, path.to_path_buf());
         self.recent.truncate(RECENT_MAX);
@@ -724,6 +734,9 @@ impl App {
 
     /// The file `from` is now `to`: the recent-files list follows (in memory and on disk).
     pub fn recent_file_renamed(&mut self, from: &Path, to: &Path) {
+        if self.is_remote() {
+            return;
+        }
         if self.recent.iter().any(|p| p == from) {
             self.recent.retain(|p| p != to);
             for p in &mut self.recent {
@@ -1196,12 +1209,14 @@ impl App {
     /// Drops expired info notices and runs a find rescan whose typing pause is over.
     pub fn tick(&mut self, now: Instant) {
         crate::session::tick(self, now);
+        crate::remote::tick(self, now);
         crate::git::tick(self, now);
         commands::find::poll(self, now);
         // The welcome screen is the only reader of the monitor: nothing is read behind a file or a panel that covers it.
         // Before the first frame nothing is known: sample as usual.
         let covered = self.layout.status.height > 0 && self.layout.editor.height == 0;
-        let welcome_drawn = self.docs.is_empty() && !covered;
+        // A remote window samples nothing local: its root paths name server folders (AC-R17).
+        let welcome_drawn = self.docs.is_empty() && !covered && !self.is_remote();
         // No folder open (empty workspace): the home folder's filesystem.
         // Only while the welcome is drawn: nothing reads the figure otherwise.
         if welcome_drawn {
@@ -1353,6 +1368,11 @@ impl App {
             self.warn(format!("unknown command {name:?}"));
             return false;
         };
+        // The command guard (SEC-R8): one table decides what a remote window may run.
+        if !self.place_allows(crate::place_table::command(name)) {
+            self.dirty = true;
+            return true;
+        }
         #[cfg(test)]
         self.ran.push(name.to_owned());
         if let Err(e) = (spec.run)(self, args) {
@@ -1664,6 +1684,10 @@ impl App {
                         Some(WelcomeHit::AiSession) => {
                             self.run_command(crate::ui::welcome::AI_SESSION_COMMAND, CmdArgs::None);
                         }
+                        // A remote window opens no local workspace (SEC-R8): the same guard as
+                        // `/ws recent`, with its notice.
+                        Some(WelcomeHit::Recent(_))
+                            if !self.place_allows(crate::place_table::RECENT_WORKSPACES) => {}
                         Some(WelcomeHit::Recent(i)) => {
                             if let Some(entry) = self.recent_workspaces.entries.get(i).cloned()
                                 && let Err(e) = commands::slash::open_recent_workspace(self, &entry)

@@ -11,6 +11,7 @@ pub mod find;
 pub mod nav;
 pub mod palette;
 pub mod registry;
+pub mod remote;
 pub mod search;
 pub mod slash;
 pub mod ssh;

@@ -285,6 +285,10 @@ fn path_cands(
     filter: Filter,
     style: Style,
 ) -> Vec<Cand> {
+    // A remote window completes no path: the local disk is not its workspace (AC-R17).
+    if app.is_remote() {
+        return Vec::new();
+    }
     let typed = match style {
         Style::Plain => word.to_string(),
         Style::Word => unescape(word),
