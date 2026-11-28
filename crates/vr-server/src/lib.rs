@@ -22,7 +22,9 @@ pub mod limits;
 pub mod log;
 pub mod procs;
 pub mod pty;
+pub mod resolve;
 pub mod search;
+pub mod token;
 pub mod watch;
 
 pub use conn::{DropReason, End, ServeOptions, serve};

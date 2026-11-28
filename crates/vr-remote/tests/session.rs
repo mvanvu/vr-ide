@@ -1200,6 +1200,22 @@ mod session {
     }
 
     #[test]
+    fn the_details_tail_stops_before_the_start_marker() {
+        let (h, mut f) = start_with(opts());
+        let n = f.start_line();
+        let mut chunk = b"vr-server: cannot start\n".to_vec();
+        chunk.extend_from_slice(&marker::start_marker(&n));
+        // One write, so text and marker arrive in the same read.
+        f.raw(&chunk);
+        drop(f);
+        let err = h.join().unwrap().err().unwrap();
+        let ConnectError::Ssh { tail, .. } = &err else {
+            panic!("{err:?}");
+        };
+        assert_eq!(tail.trim_end(), "vr-server: cannot start", "{tail:?}");
+    }
+
+    #[test]
     fn marker_then_bad_bytes_is_a_protocol_error() {
         let (h, mut f) = start_with(opts());
         let n = f.start_line();

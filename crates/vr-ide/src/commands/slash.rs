@@ -987,7 +987,8 @@ fn ai(app: &mut App, arg: &str) -> Result<(), String> {
     crate::ai::open_tool(app, arg)
 }
 
-/// The W-1 checks apply: a missing folder, a file, a repeat or a nested folder is refused.
+/// The W-1 checks apply: a missing folder, a file or a repeat is refused; a folder nested in
+/// (or holding) roots asks whether to replace them (D31).
 fn ws_add(app: &mut App, arg: &str) -> Result<(), String> {
     let path = resolve_arg(app, arg);
     // The checks run off the UI thread (W-2); a slow answer comes later as a notice.
