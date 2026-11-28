@@ -213,14 +213,16 @@ fn a_stale_preedit_after_a_commit_does_not_swallow_the_next_key() {
     // mutter's order for fast Telex ("thieeus "): the done that commits "thiếu" re-sends the
     // old preedit, then the space arrives a few ms later.
     let mut ime = ImeInput::new();
-    ime.ime(&Ime::Enabled);
-    ime.ime(&preedit("thiếu"));
-    ime.ime(&Ime::Preedit(String::new(), None));
+    let t0 = Instant::now();
+    ime.ime_at(&Ime::Enabled, t0);
+    ime.ime_at(&preedit("thiếu"), t0);
+    ime.ime_at(&Ime::Preedit(String::new(), None), t0);
     assert_eq!(
-        codes(&ime.ime(&Ime::Commit("thiếu".into()))),
+        codes(&ime.ime_at(&Ime::Commit("thiếu".into()), t0)),
         presses("thiếu")
     );
-    assert!(ime.ime(&preedit("thiếu")).is_empty());
+    let gap = t0 + Duration::from_millis(5);
+    assert!(ime.ime_at(&preedit("thiếu"), gap).is_empty());
     assert!(ime.preedit().is_none(), "no stale preedit after a commit");
     assert!(!ime.is_composing());
     assert_eq!(
@@ -253,4 +255,21 @@ fn esc_still_drops_a_composition_after_a_commit() {
     ime.ime_at(&preedit("x"), t0 + Duration::from_millis(100));
     assert!(ime.key(&esc(ElementState::Pressed), NONE).is_empty());
     assert!(ime.take_cancel_request());
+}
+
+#[test]
+fn a_different_preedit_in_the_commit_batch_is_kept() {
+    // A partial commit: the IME commits "nǐ" and keeps composing "hao" in the same done.
+    let mut ime = ImeInput::new();
+    let t0 = Instant::now();
+    ime.ime_at(&preedit("nǐhao"), t0);
+    ime.ime_at(&Ime::Preedit(String::new(), None), t0);
+    assert_eq!(
+        codes(&ime.ime_at(&Ime::Commit("nǐ".into()), t0)),
+        presses("nǐ")
+    );
+    assert!(ime.ime_at(&preedit("hao"), t0).is_empty());
+    assert_eq!(ime.preedit().map(|p| p.text.as_str()), Some("hao"));
+    assert!(ime.is_composing(), "keys stay with the IME");
+    assert!(ime.key(&ch("a", Code::KeyA), NONE).is_empty());
 }
