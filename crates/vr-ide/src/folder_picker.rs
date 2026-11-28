@@ -15,6 +15,7 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
 use std::time::{Duration, Instant};
 
@@ -29,12 +30,31 @@ use crate::ui::dialog::LineInput;
 pub const LOAD_WAIT: Duration = Duration::from_millis(150);
 /// Entries read from one folder at most (files included); the rest is left out with a notice.
 pub const READ_LIMIT: usize = 20_000;
+/// Folder reads running at once (a hung mount keeps its reader thread); more are refused.
+pub const MAX_READS: usize = 4;
 /// Two clicks on the same row within this time go into it.
 pub const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 /// Rows one wheel notch moves.
 pub const WHEEL_STEP: usize = 3;
 /// Title used when the owner gives none.
 pub const DEFAULT_TITLE: &str = "Open Folder";
+
+/// What the owner does with a pick (`App.folder_picker` holds it beside the picker). One
+/// variant per use; add yours and its arm in `App::answer_folder_picker`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PickFor {
+    /// Welcome "Add workspace": the folder opens as the workspace (`/ws open` rules).
+    OpenWorkspace,
+}
+
+/// Counts a reader thread as running until it ends.
+struct InFlight(Arc<AtomicUsize>);
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 
 /// What a key, click or paste did to the picker.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -144,6 +164,10 @@ pub struct FolderPicker {
     /// Bumped per read: an answer for an older read is dropped.
     generation: u64,
     job: Option<Receiver<(u64, ReadResult)>>,
+    /// The folder `job` reads.
+    job_dir: Option<PathBuf>,
+    /// Reader threads still running (a hung mount keeps its thread).
+    in_flight: Arc<AtomicUsize>,
     /// After a read, highlight this folder (the one just left by going up).
     prefer: Option<OsString>,
     last_click: Option<(Instant, usize)>,
@@ -257,6 +281,8 @@ impl FolderPicker {
             wait,
             generation: 0,
             job: None,
+            job_dir: None,
+            in_flight: Arc::default(),
             prefer: None,
             last_click: None,
         };
@@ -393,21 +419,39 @@ impl FolderPicker {
         self.selected = usize::MAX;
         self.top = 0;
         self.last_click = None;
-        self.generation += 1;
-        let generation = self.generation;
-        let (tx, rx) = mpsc::channel();
-        let reader = Arc::clone(&self.reader);
-        let path = self.dir.clone();
-        let spawned = std::thread::Builder::new()
-            .name("vr-folder-picker".into())
-            .spawn(move || {
-                let _ = tx.send((generation, reader(&path)));
-            });
-        if let Err(e) = spawned {
-            self.job = None;
-            self.listing = Listing::Failed(format!("cannot start a thread: {e}"));
-            return;
-        }
+        // The folder is already being read: wait on that read, never start a second one.
+        let rx = match self.job.take() {
+            Some(rx) if self.job_dir.as_deref() == Some(self.dir.as_path()) => rx,
+            _ => {
+                if self.in_flight.load(Ordering::SeqCst) >= MAX_READS {
+                    self.job = None;
+                    self.listing = Listing::Failed(
+                        "too many folder reads are stuck; wait or go elsewhere".into(),
+                    );
+                    return;
+                }
+                self.generation += 1;
+                let generation = self.generation;
+                let (tx, rx) = mpsc::channel();
+                let reader = Arc::clone(&self.reader);
+                let path = self.dir.clone();
+                self.in_flight.fetch_add(1, Ordering::SeqCst);
+                let guard = InFlight(Arc::clone(&self.in_flight));
+                let spawned = std::thread::Builder::new()
+                    .name("vr-folder-picker".into())
+                    .spawn(move || {
+                        let _guard = guard;
+                        let _ = tx.send((generation, reader(&path)));
+                    });
+                if let Err(e) = spawned {
+                    self.job = None;
+                    self.listing = Listing::Failed(format!("cannot start a thread: {e}"));
+                    return;
+                }
+                self.job_dir = Some(self.dir.clone());
+                rx
+            }
+        };
         match rx.recv_timeout(self.wait) {
             Ok((g, r)) => {
                 self.job = None;
@@ -462,6 +506,11 @@ impl FolderPicker {
                 true
             }
         }
+    }
+
+    /// Reader threads still running, answered or not.
+    pub fn reads_in_flight(&self) -> usize {
+        self.in_flight.load(Ordering::SeqCst)
     }
 
     /// Whether a read is still under way.
@@ -976,6 +1025,65 @@ mod tests {
         }
         assert_eq!(names(&p), ["..", "in-/other"]);
         assert!(!p.loading());
+    }
+
+    /// Reads of folders on a hung mount do not pile up: no second read for the folder already
+    /// being read, and only a few reads at a time.
+    #[test]
+    fn folder_picker_reads_in_flight_are_bounded_and_not_repeated() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let release = Arc::new(AtomicBool::new(false));
+        let started = Arc::new(AtomicUsize::new(0));
+        let (r, s) = (Arc::clone(&release), Arc::clone(&started));
+        let reader: Reader = Arc::new(move |_: &Path| {
+            s.fetch_add(1, Ordering::SeqCst);
+            while !r.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Ok((Vec::new(), false))
+        });
+        let wait = Duration::from_millis(1);
+        let mut p = FolderPicker::with_reader(Path::new("/m0"), Path::new("/h"), reader, wait);
+        assert_eq!(p.reads_in_flight(), 1);
+        // The same folder again (typed path, Enter): no new read.
+        for _ in 0..5 {
+            p.handle_paste("/m0");
+            p.handle_key(&k(KeyCode::Enter));
+        }
+        assert_eq!(p.reads_in_flight(), 1, "the folder is already loading");
+        // Many different folders: reads stay within the bound.
+        for i in 1..20 {
+            p.handle_paste(&format!("/m{i}"));
+            p.handle_key(&k(KeyCode::Enter));
+            assert!(p.reads_in_flight() <= MAX_READS, "{}", p.reads_in_flight());
+        }
+        assert_eq!(p.reads_in_flight(), MAX_READS);
+        assert!(
+            matches!(p.listing(), Listing::Failed(_)),
+            "{:?}",
+            p.listing()
+        );
+        // Once the stuck reads end, folders read again.
+        release.store(true, Ordering::SeqCst);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while p.reads_in_flight() > 0 {
+            assert!(Instant::now() < deadline, "reads never ended");
+            std::thread::yield_now();
+        }
+        p.handle_paste("/ok");
+        p.handle_key(&k(KeyCode::Enter));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while matches!(p.listing(), Listing::Loading) {
+            p.poll();
+            assert!(Instant::now() < deadline, "no answer");
+            std::thread::yield_now();
+        }
+        assert!(
+            matches!(p.listing(), Listing::Ready { .. }),
+            "{:?}",
+            p.listing()
+        );
+        assert!(started.load(Ordering::SeqCst) <= MAX_READS + 1);
     }
 
     #[test]

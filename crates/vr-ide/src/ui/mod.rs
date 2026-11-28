@@ -43,6 +43,9 @@ pub fn render_with(frame: &mut Frame, app: &mut App, theme: &Theme) {
         if app.palette.is_some() {
             palette::render(frame, area, app, theme);
         }
+        if let Some((p, _)) = &mut app.folder_picker {
+            folder_picker::render(frame, area, p, theme);
+        }
         app.syntax.frame_drawn();
         return;
     }
@@ -100,6 +103,9 @@ pub fn render_with(frame: &mut Frame, app: &mut App, theme: &Theme) {
     explorer_menu::render(frame.buffer_mut(), area, app, theme);
     if app.palette.is_some() {
         palette::render(frame, area, app, theme);
+    }
+    if let Some((p, _)) = &mut app.folder_picker {
+        folder_picker::render(frame, area, p, theme);
     }
     if let Some(d) = &mut app.dialog {
         d.widget.render(frame, area, theme);

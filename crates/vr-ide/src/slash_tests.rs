@@ -875,6 +875,22 @@ fn ws_open_a_folder_replaces_the_workspace_with_it() {
 }
 
 #[test]
+fn ws_open_refuses_the_accounts_folder_and_what_is_under_it() {
+    let (d, mut app) = ws_app();
+    let state = d.path().join("state");
+    let accounts = crate::ai::accounts::accounts_dir(&state);
+    std::fs::create_dir_all(accounts.join("work")).unwrap();
+    app.ai.state_dir = Some(state);
+    for target in [accounts.clone(), accounts.join("work")] {
+        let before = root_paths(&app);
+        set_input_and_enter(&mut app, &format!("/ws open {}", target.display()));
+        let e = error(&app).unwrap_or_default();
+        assert!(e.contains("private folder"), "{e:?}");
+        assert_eq!(root_paths(&app), before, "{target:?} was opened");
+    }
+}
+
+#[test]
 fn ws_open_still_opens_a_workspace_file_after_a_folder() {
     let (d, mut app) = ws_app();
     app.add_root(&d.path().join("other")).unwrap();
