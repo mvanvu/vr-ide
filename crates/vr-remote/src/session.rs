@@ -1,1 +1,1152 @@
-//! Protocol session over a transport.
+//! Protocol session over a transport: handshake, demux, requests, streams, deadlines, cancel,
+//! credit, heartbeat and states.
+//!
+//! The server is untrusted (SEC-R6, SEC-R7, SEC-R29). It can only answer requests this client
+//! opened and push events or data on their streams, and each of those must fit the request that
+//! opened the stream: the right answer variant, only that request's event kinds, data only where
+//! the request reads data, never more than the request's byte limit or the granted PTY credit.
+//! Anything else is a [`Violation`]: the connection is closed and every call fails. Nothing the
+//! server sends makes this module touch a local file, start a process or act on its own; it only
+//! hands typed items to the code that opened the stream. Client-side buffers are capped per
+//! stream and per session, so a server that floods a stream nobody reads cannot grow memory.
+//!
+//! Threads: one reader (marker scan, then frame demux), one writer (control frames before bulk
+//! data) and one heartbeat timer. Logs carry event names, stream ids, sizes and error kinds only
+//! (SEC-R26).
+
+use std::collections::{HashMap, VecDeque};
+use std::io::{ErrorKind, Read, Write};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use vr_proto::PROTO;
+use vr_proto::frame::{FrameDecoder, Side};
+use vr_proto::limits::{
+    INITIAL_PTY_CREDIT, MAX_DATA, MAX_FILE, MAX_PTYS, MAX_STREAMS, PRE_MARKER_TAIL,
+};
+use vr_proto::marker::{self, MarkerScanner, Nonce, Scan};
+use vr_proto::msg::{ClientMsg, Event, Request, Response, RpcError, ServerMsg};
+
+use crate::error::{self, ConnectError, RemoteError, Step, Violation};
+use crate::remote::HostInfo;
+use crate::transport::{Killer, Transport};
+
+/// Bytes a stream may hold that its consumer has not taken yet; past it the stream is cancelled
+/// with [`RemoteError::Overflow`] (SEC-R29 client mirror).
+pub const STREAM_QUEUE_MAX: usize = 4 * 1024 * 1024;
+/// The same cap over all streams of one session.
+pub const SESSION_QUEUE_MAX: usize = 32 * 1024 * 1024;
+/// Data frames waiting for the writer; a sender blocks above it.
+const BULK_QUEUE_MAX: usize = 1024 * 1024;
+const READ_CHUNK: usize = 16 * 1024;
+
+/// `Hello.client` of this build.
+pub const CLIENT: &str = concat!("vr-ide ", env!("CARGO_PKG_VERSION"));
+
+#[derive(Debug, Clone)]
+pub struct SessionOptions {
+    /// Sent in `Hello`.
+    pub client: String,
+    /// `Welcome.server` must equal this exactly (SEC-R7).
+    pub expect_server: String,
+    /// Marker and `Welcome` must arrive within this (SEC-R5: 15 s).
+    pub start_timeout: Duration,
+    pub ping_every: Duration,
+    /// No frame for this long → `Stalled` and the transport is killed.
+    pub stall_after: Duration,
+}
+
+impl SessionOptions {
+    pub fn new(expect_server: impl Into<String>) -> Self {
+        SessionOptions {
+            client: CLIENT.into(),
+            expect_server: expect_server.into(),
+            start_timeout: Duration::from_secs(15),
+            ping_every: Duration::from_secs(5),
+            stall_after: Duration::from_secs(15),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionState {
+    Connected,
+    /// No frame within `stall_after`; the transport was killed.
+    Stalled,
+    /// The transport ended or failed.
+    Dropped,
+    /// The server broke the protocol; the transport was killed.
+    Violated(Violation),
+    /// Closed by this client.
+    Closed,
+}
+
+/// One thing a stream delivers, in arrival order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Item {
+    Event(Event),
+    Data(Vec<u8>),
+    /// End of the server's data on this stream.
+    End,
+    /// The answer; the stream is closed.
+    Done(Response),
+}
+
+enum Delivery {
+    Item(Item, usize),
+    Fail(RemoteError),
+}
+
+/// The request kind a stream was opened for; decides which frames may arrive on it. List
+/// lengths of answers that must match the request are kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Op {
+    Hello,
+    OpenRoot,
+    CloseRoot,
+    Browse,
+    List,
+    Stat,
+    Hash,
+    Read,
+    Write,
+    Create,
+    Rename,
+    Copy,
+    Delete(usize),
+    Watch,
+    WatchSet,
+    Search,
+    FileList,
+    GitRun,
+    GitProbe(usize),
+    Which(usize),
+    PtyOpen,
+    PtyResize,
+    PtySignal,
+    Shutdown,
+}
+
+/// Data the server may send on a stream.
+#[derive(Debug, Clone, Copy)]
+enum DataRule {
+    None,
+    /// At most this many bytes over the stream's life.
+    Limit(u64),
+    /// PTY output, bounded by the credit the client granted.
+    Credit,
+}
+
+fn op_of(req: &Request) -> (Op, DataRule) {
+    let none = DataRule::None;
+    match req {
+        Request::Hello { .. } => (Op::Hello, none),
+        Request::OpenRoot { .. } => (Op::OpenRoot, none),
+        Request::CloseRoot { .. } => (Op::CloseRoot, none),
+        Request::Browse { .. } => (Op::Browse, none),
+        Request::List { .. } => (Op::List, none),
+        Request::Stat { .. } => (Op::Stat, none),
+        Request::Hash { .. } => (Op::Hash, none),
+        Request::Read { max, .. } => (Op::Read, DataRule::Limit((*max).min(MAX_FILE))),
+        Request::Write { .. } => (Op::Write, none),
+        Request::Create { .. } => (Op::Create, none),
+        Request::Rename { .. } => (Op::Rename, none),
+        Request::Copy { .. } => (Op::Copy, none),
+        Request::Delete { rels, .. } => (Op::Delete(rels.len()), none),
+        Request::Watch => (Op::Watch, none),
+        Request::WatchSet { .. } => (Op::WatchSet, none),
+        Request::Search { .. } => (Op::Search, none),
+        Request::FileList { .. } => (Op::FileList, none),
+        Request::GitRun { max_output, .. } => (Op::GitRun, DataRule::Limit(*max_output)),
+        Request::GitProbe { paths } => (Op::GitProbe(paths.len()), none),
+        Request::Which { names } => (Op::Which(names.len()), none),
+        Request::PtyOpen { .. } => (Op::PtyOpen, DataRule::Credit),
+        Request::PtyResize { .. } => (Op::PtyResize, none),
+        Request::PtySignal { .. } => (Op::PtySignal, none),
+        Request::Shutdown => (Op::Shutdown, none),
+    }
+}
+
+/// Whether `res` is a possible answer to `op`.
+fn answer_fits(op: Op, res: &Response) -> bool {
+    match res {
+        Response::Welcome { .. } => op == Op::Hello,
+        Response::Root { .. } => op == Op::OpenRoot,
+        Response::Ok => matches!(
+            op,
+            Op::CloseRoot
+                | Op::Create
+                | Op::Rename
+                | Op::Copy
+                | Op::Watch
+                | Op::WatchSet
+                | Op::PtyResize
+                | Op::PtySignal
+                | Op::Shutdown
+        ),
+        Response::Dir { .. } => matches!(op, Op::List | Op::Browse),
+        Response::Stat(..) => op == Op::Stat,
+        Response::Token(..) => op == Op::Hash,
+        Response::ReadDone { .. } => op == Op::Read,
+        Response::Written { .. } => op == Op::Write,
+        Response::Deleted(v) => op == Op::Delete(v.len()),
+        Response::SearchDone { .. } => op == Op::Search,
+        Response::FileListDone { .. } => op == Op::FileList,
+        Response::GitDone { .. } => op == Op::GitRun,
+        Response::Probes(v) => op == Op::GitProbe(v.len()),
+        Response::Found(v) => op == Op::Which(v.len()),
+        Response::PtyExit { .. } => op == Op::PtyOpen,
+    }
+}
+
+/// Whether `evt` may arrive on a stream opened for `op`.
+fn event_fits(op: Op, evt: &Event) -> bool {
+    match evt {
+        Event::DirBatch(..) => matches!(op, Op::List | Op::Browse),
+        Event::Fs(..) => op == Op::Watch,
+        Event::SearchBatch(..) => op == Op::Search,
+        Event::Files(..) => op == Op::FileList,
+        Event::PtyStarted { .. } | Event::PtyFg { .. } => op == Op::PtyOpen,
+    }
+}
+
+struct Slot {
+    op: Op,
+    tx: Sender<Delivery>,
+    queued: Arc<AtomicUsize>,
+    overflowed: Arc<AtomicBool>,
+    rule: DataRule,
+    data_seen: u64,
+    credit: u64,
+    ended: bool,
+    /// Cancelled by this client: its late frames are dropped, its answer closes it.
+    cancelled: bool,
+}
+
+type Watcher = Arc<dyn Fn(&SessionState) + Send + Sync>;
+
+struct State {
+    state: SessionState,
+    next_id: u32,
+    slots: HashMap<u32, Slot>,
+    watchers: Vec<Watcher>,
+    last_ping: u64,
+    last_pong: u64,
+}
+
+struct OutQ {
+    control: VecDeque<Vec<u8>>,
+    bulk: VecDeque<Vec<u8>>,
+    bulk_bytes: usize,
+    closed: bool,
+}
+
+/// Frames waiting for the writer thread. Control frames (requests, cancel, credit, ping) never
+/// block their sender and go first; data and `End` keep their order behind them and block the
+/// sender while more than [`BULK_QUEUE_MAX`] is queued.
+struct Outbox {
+    q: Mutex<OutQ>,
+    cv: Condvar,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+impl Outbox {
+    fn push_control(&self, b: Vec<u8>) -> bool {
+        let mut q = lock(&self.q);
+        if q.closed {
+            return false;
+        }
+        q.control.push_back(b);
+        self.cv.notify_all();
+        true
+    }
+
+    fn push_bulk(&self, b: Vec<u8>) -> bool {
+        let mut q = lock(&self.q);
+        while !q.closed && q.bulk_bytes >= BULK_QUEUE_MAX {
+            q = self.cv.wait(q).unwrap_or_else(|p| p.into_inner());
+        }
+        if q.closed {
+            return false;
+        }
+        q.bulk_bytes += b.len();
+        q.bulk.push_back(b);
+        self.cv.notify_all();
+        true
+    }
+
+    /// Next frame to write; `None` once closed.
+    fn pop(&self) -> Option<Vec<u8>> {
+        let mut q = lock(&self.q);
+        loop {
+            if q.closed {
+                return None;
+            }
+            if let Some(b) = q.control.pop_front() {
+                return Some(b);
+            }
+            if let Some(b) = q.bulk.pop_front() {
+                q.bulk_bytes -= b.len();
+                self.cv.notify_all();
+                return Some(b);
+            }
+            q = self.cv.wait(q).unwrap_or_else(|p| p.into_inner());
+        }
+    }
+
+    fn close(&self) {
+        let mut q = lock(&self.q);
+        q.closed = true;
+        q.control.clear();
+        q.bulk.clear();
+        q.bulk_bytes = 0;
+        self.cv.notify_all();
+    }
+}
+
+struct Shared {
+    st: Mutex<State>,
+    out: Outbox,
+    killer: Killer,
+    queued_total: AtomicUsize,
+    epoch: Instant,
+    last_rx_ms: AtomicU64,
+    stop_heartbeat: Mutex<Option<Sender<()>>>,
+}
+
+impl Shared {
+    fn touch(&self) {
+        let ms = u64::try_from(self.epoch.elapsed().as_millis()).unwrap_or(u64::MAX);
+        self.last_rx_ms.store(ms, Ordering::Relaxed);
+    }
+
+    fn last_rx(&self) -> Instant {
+        self.epoch + Duration::from_millis(self.last_rx_ms.load(Ordering::Relaxed))
+    }
+
+    fn state(&self) -> SessionState {
+        lock(&self.st).state.clone()
+    }
+
+    fn connected(&self) -> bool {
+        lock(&self.st).state == SessionState::Connected
+    }
+
+    /// Moves a connected session to its final state `s`: closes the outbox, kills the transport,
+    /// fails every open stream and tells the watchers. Later calls do nothing.
+    fn end(&self, s: SessionState) {
+        let (watchers, slots) = {
+            let mut st = lock(&self.st);
+            if st.state != SessionState::Connected {
+                return;
+            }
+            st.state = s.clone();
+            (st.watchers.clone(), std::mem::take(&mut st.slots))
+        };
+        match &s {
+            SessionState::Violated(v) => tracing::warn!(violation = ?v, "remote session ended"),
+            SessionState::Connected
+            | SessionState::Stalled
+            | SessionState::Dropped
+            | SessionState::Closed => tracing::debug!(state = ?s, "remote session ended"),
+        }
+        self.out.close();
+        self.killer.kill();
+        lock(&self.stop_heartbeat).take();
+        for slot in slots.into_values() {
+            let _ = slot.tx.send(Delivery::Fail(RemoteError::Disconnected));
+        }
+        for w in watchers {
+            w(&s);
+        }
+    }
+
+    fn send_control(&self, m: &ClientMsg) -> Result<(), RemoteError> {
+        let mut b = Vec::new();
+        m.encode(&mut b).map_err(RemoteError::Invalid)?;
+        if self.out.push_control(b) {
+            Ok(())
+        } else {
+            Err(RemoteError::Disconnected)
+        }
+    }
+
+    fn cancel_stream(&self, id: u32) {
+        let mut st = lock(&self.st);
+        if let Some(slot) = st.slots.get_mut(&id)
+            && !slot.cancelled
+        {
+            slot.cancelled = true;
+            tracing::debug!(stream = id, "cancel");
+            let _ = self.send_control(&ClientMsg::Cancel { stream: id });
+        }
+    }
+
+    fn ping(&self) {
+        let v = {
+            let mut st = lock(&self.st);
+            st.last_ping += 1;
+            st.last_ping
+        };
+        let _ = self.send_control(&ClientMsg::Ping(v));
+    }
+
+    /// Queues `item` for the slot's consumer, or cancels the stream when the caps are hit.
+    fn deliver(&self, id: u32, slot: &mut Slot, item: Item, n: usize) {
+        if slot.overflowed.load(Ordering::Relaxed) {
+            return;
+        }
+        let stream_q = slot.queued.load(Ordering::Relaxed);
+        let total = self.queued_total.load(Ordering::Relaxed);
+        if stream_q + n > STREAM_QUEUE_MAX || total + n > SESSION_QUEUE_MAX {
+            tracing::debug!(
+                stream = id,
+                queued = stream_q,
+                "stream buffer full, cancelling"
+            );
+            slot.overflowed.store(true, Ordering::Relaxed);
+            slot.cancelled = true;
+            let _ = self.send_control(&ClientMsg::Cancel { stream: id });
+            return;
+        }
+        slot.queued.fetch_add(n, Ordering::Relaxed);
+        self.queued_total.fetch_add(n, Ordering::Relaxed);
+        if slot.tx.send(Delivery::Item(item, n)).is_err() {
+            slot.queued.fetch_sub(n, Ordering::Relaxed);
+            self.queued_total.fetch_sub(n, Ordering::Relaxed);
+        }
+    }
+
+    /// Applies one server frame; `n` is its body size. An error closes the connection.
+    fn dispatch(&self, m: ServerMsg, n: usize) -> Result<(), Violation> {
+        let mut st = lock(&self.st);
+        match m {
+            ServerMsg::Pong(v) => {
+                if v <= st.last_pong || v > st.last_ping {
+                    return Err(Violation::UnsolicitedPong);
+                }
+                st.last_pong = v;
+                Ok(())
+            }
+            ServerMsg::Res { stream, res } => {
+                let slot = st
+                    .slots
+                    .remove(&stream)
+                    .ok_or(Violation::UnknownStream { stream })?;
+                tracing::debug!(stream, ok = res.is_ok(), "res");
+                if slot.cancelled {
+                    return Ok(());
+                }
+                let d = match res {
+                    Ok(r) if answer_fits(slot.op, &r) => Delivery::Item(Item::Done(r), 0),
+                    Ok(_) => return Err(Violation::WrongResponse { stream }),
+                    Err(RpcError::Cancelled) => Delivery::Fail(RemoteError::Cancelled),
+                    Err(e) => Delivery::Fail(RemoteError::Rpc(e)),
+                };
+                let _ = slot.tx.send(d);
+                Ok(())
+            }
+            ServerMsg::Evt { stream, evt } => {
+                let slot = st
+                    .slots
+                    .get_mut(&stream)
+                    .ok_or(Violation::UnknownStream { stream })?;
+                if slot.cancelled {
+                    return Ok(());
+                }
+                if !event_fits(slot.op, &evt) {
+                    return Err(Violation::UnexpectedEvent { stream });
+                }
+                tracing::trace!(stream, len = n, "evt");
+                self.deliver(stream, slot, Item::Event(evt), n);
+                Ok(())
+            }
+            ServerMsg::Data { stream, data } => {
+                let slot = st
+                    .slots
+                    .get_mut(&stream)
+                    .ok_or(Violation::UnknownStream { stream })?;
+                if slot.cancelled {
+                    return Ok(());
+                }
+                if slot.ended {
+                    return Err(Violation::DataAfterEnd { stream });
+                }
+                let len = data.len() as u64;
+                match slot.rule {
+                    DataRule::None => return Err(Violation::UnexpectedData { stream }),
+                    DataRule::Limit(max) => {
+                        slot.data_seen = slot.data_seen.saturating_add(len);
+                        if slot.data_seen > max {
+                            return Err(Violation::OverDataLimit { stream });
+                        }
+                    }
+                    DataRule::Credit => {
+                        if len > slot.credit {
+                            return Err(Violation::OverCredit { stream });
+                        }
+                        slot.credit -= len;
+                    }
+                }
+                tracing::trace!(stream, len = n, "data");
+                self.deliver(stream, slot, Item::Data(data), n);
+                Ok(())
+            }
+            ServerMsg::End { stream } => {
+                let slot = st
+                    .slots
+                    .get_mut(&stream)
+                    .ok_or(Violation::UnknownStream { stream })?;
+                if slot.cancelled {
+                    return Ok(());
+                }
+                match slot.rule {
+                    DataRule::None => return Err(Violation::UnexpectedData { stream }),
+                    DataRule::Limit(..) | DataRule::Credit => {}
+                }
+                if slot.ended {
+                    return Err(Violation::DataAfterEnd { stream });
+                }
+                slot.ended = true;
+                self.deliver(stream, slot, Item::End, 0);
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Closes the session when the last [`Session`] / [`Stream`] handle is gone; the worker threads
+/// hold only the shared state, so they never keep a forgotten connection alive.
+struct Guard(Arc<Shared>);
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        self.0.end(SessionState::Closed);
+    }
+}
+
+/// A running protocol session; cheap to clone.
+#[derive(Clone)]
+pub struct Session {
+    sh: Arc<Shared>,
+    _guard: Arc<Guard>,
+}
+
+enum StartFail {
+    Garbage(Vec<u8>),
+    Ended(Vec<u8>),
+}
+
+/// A fresh 128-bit launch nonce from the OS random source.
+pub fn fresh_nonce() -> std::io::Result<Nonce> {
+    let mut b = [0u8; 16];
+    let mut got = 0;
+    while let Some(rest) = b.get_mut(got..) {
+        if rest.is_empty() {
+            break;
+        }
+        got += rustix::rand::getrandom(rest, rustix::rand::GetRandomFlags::empty())?;
+    }
+    Ok(Nonce::from_bytes(b))
+}
+
+impl Session {
+    /// Runs the launch handshake on `transport`: writes `VRC1 <nonce>` first, drops everything
+    /// before the start marker (64 KiB cap, sanitized tail for "Details"), sends `Hello` on
+    /// stream 1 and checks that `Welcome` names exactly this protocol and `expect_server`, all
+    /// within `start_timeout`. On any failure the transport is killed.
+    pub fn start(
+        transport: Transport,
+        opts: SessionOptions,
+    ) -> Result<(Session, HostInfo), ConnectError> {
+        let deadline = Instant::now() + opts.start_timeout;
+        let (reader, writer, killer) = transport.into_parts();
+        let nonce = match fresh_nonce() {
+            Ok(n) => n,
+            Err(_) => {
+                killer.kill();
+                return Err(ConnectError::Ssh {
+                    code: None,
+                    tail: String::new(),
+                });
+            }
+        };
+        let sh = Arc::new(Shared {
+            st: Mutex::new(State {
+                state: SessionState::Connected,
+                // Stream 0 is Ping/Pong; Hello takes 1 (D50).
+                next_id: 1,
+                slots: HashMap::new(),
+                watchers: Vec::new(),
+                last_ping: 0,
+                last_pong: 0,
+            }),
+            out: Outbox {
+                q: Mutex::new(OutQ {
+                    control: VecDeque::new(),
+                    bulk: VecDeque::new(),
+                    bulk_bytes: 0,
+                    closed: false,
+                }),
+                cv: Condvar::new(),
+            },
+            killer,
+            queued_total: AtomicUsize::new(0),
+            epoch: Instant::now(),
+            last_rx_ms: AtomicU64::new(0),
+            stop_heartbeat: Mutex::new(None),
+        });
+        let session = Session {
+            sh: sh.clone(),
+            _guard: Arc::new(Guard(sh.clone())),
+        };
+        // The start line is the first and, until the marker, the only thing written.
+        sh.out.push_control(marker::start_line(&nonce));
+        let (started_tx, started_rx) = mpsc::channel();
+        spawn("vr-remote-writer", {
+            let sh = sh.clone();
+            move || writer_main(&sh, writer)
+        });
+        spawn("vr-remote-reader", {
+            let sh = sh.clone();
+            move || reader_main(&sh, reader, &nonce, &started_tx)
+        });
+
+        match started_rx.recv_timeout(opts.start_timeout) {
+            Ok(Ok(())) => {}
+            Ok(Err(StartFail::Garbage(tail))) => {
+                sh.end(SessionState::Closed);
+                return Err(ConnectError::StartGarbage {
+                    details: error::details(&tail),
+                });
+            }
+            Ok(Err(StartFail::Ended(tail))) => {
+                sh.end(SessionState::Closed);
+                return Err(ConnectError::Ssh {
+                    code: None,
+                    tail: error::details(&tail),
+                });
+            }
+            Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => {
+                sh.end(SessionState::Closed);
+                return Err(ConnectError::Timeout(Step::Starting));
+            }
+        }
+
+        let hello = Request::Hello {
+            proto: PROTO,
+            client: opts.client.clone(),
+        };
+        let mut st = match session.open(hello) {
+            Ok(st) => st,
+            Err(e) => {
+                sh.end(SessionState::Closed);
+                return Err(match e {
+                    RemoteError::Invalid(p) => ConnectError::Protocol(Violation::Frame(p)),
+                    RemoteError::Disconnected
+                    | RemoteError::Rpc(..)
+                    | RemoteError::Busy
+                    | RemoteError::Timeout
+                    | RemoteError::Cancelled
+                    | RemoteError::Overflow => ConnectError::Timeout(Step::Starting),
+                });
+            }
+        };
+        st.deadline = Some(deadline);
+        let answer = st.recv();
+        drop(st);
+        let fail = |e: ConnectError| {
+            sh.end(SessionState::Closed);
+            Err(e)
+        };
+        let res = match answer {
+            Ok(Item::Done(res)) => res,
+            Ok(Item::Event(..) | Item::Data(..) | Item::End) => {
+                return fail(ConnectError::Protocol(Violation::UnexpectedEvent {
+                    stream: 1,
+                }));
+            }
+            Err(RemoteError::Rpc(RpcError::Proto { server })) => {
+                return fail(ConnectError::Proto { server });
+            }
+            Err(RemoteError::Timeout) => return fail(ConnectError::Timeout(Step::Starting)),
+            Err(RemoteError::Disconnected) => {
+                let e = match sh.state() {
+                    SessionState::Violated(v) => ConnectError::Protocol(v),
+                    SessionState::Connected
+                    | SessionState::Stalled
+                    | SessionState::Dropped
+                    | SessionState::Closed => ConnectError::Ssh {
+                        code: None,
+                        tail: String::new(),
+                    },
+                };
+                return fail(e);
+            }
+            Err(
+                RemoteError::Rpc(..)
+                | RemoteError::Busy
+                | RemoteError::Cancelled
+                | RemoteError::Overflow
+                | RemoteError::Invalid(..),
+            ) => return fail(ConnectError::Protocol(Violation::HelloRefused)),
+        };
+        if let Response::Welcome { proto, server, .. } = &res
+            && (*proto != PROTO || *server != opts.expect_server)
+        {
+            tracing::warn!(proto = *proto, "remote helper version mismatch");
+            return fail(ConnectError::Proto { server: *proto });
+        }
+        let Some(info) = HostInfo::from_welcome(res) else {
+            return fail(ConnectError::Protocol(Violation::WrongResponse {
+                stream: 1,
+            }));
+        };
+
+        sh.touch();
+        let (stop_tx, stop_rx) = mpsc::channel();
+        *lock(&sh.stop_heartbeat) = Some(stop_tx);
+        spawn("vr-remote-heartbeat", {
+            let weak = Arc::downgrade(&sh);
+            let (every, stall) = (opts.ping_every, opts.stall_after);
+            move || heartbeat_main(&weak, &stop_rx, every, stall)
+        });
+        tracing::debug!("remote session connected");
+        Ok((session, info))
+    }
+
+    pub fn state(&self) -> SessionState {
+        self.sh.state()
+    }
+
+    /// Calls `f` on every later state change; at once when the session already ended.
+    pub fn on_state(&self, f: impl Fn(&SessionState) + Send + Sync + 'static) {
+        let now = {
+            let mut st = lock(&self.sh.st);
+            if st.state == SessionState::Connected {
+                st.watchers.push(Arc::new(f));
+                return;
+            }
+            st.state.clone()
+        };
+        f(&now);
+    }
+
+    /// Opens a stream for `req`. Fails at once when not connected, when 64 streams (or 16
+    /// PTYs) are open, or when `req` breaks a field bound (nothing is sent then).
+    pub fn open(&self, req: Request) -> Result<Stream, RemoteError> {
+        let (op, rule) = op_of(&req);
+        let mut st = lock(&self.sh.st);
+        if st.state != SessionState::Connected {
+            return Err(RemoteError::Disconnected);
+        }
+        if st.slots.len() >= MAX_STREAMS {
+            return Err(RemoteError::Busy);
+        }
+        if op == Op::PtyOpen
+            && st.slots.values().filter(|s| s.op == Op::PtyOpen).count() >= MAX_PTYS
+        {
+            return Err(RemoteError::Busy);
+        }
+        let id = st.next_id;
+        let next = id.checked_add(1).ok_or(RemoteError::Busy)?;
+        let mut frame = Vec::new();
+        ClientMsg::Req { stream: id, req }
+            .encode(&mut frame)
+            .map_err(RemoteError::Invalid)?;
+        let (tx, rx) = mpsc::channel();
+        let queued = Arc::new(AtomicUsize::new(0));
+        let overflowed = Arc::new(AtomicBool::new(false));
+        st.slots.insert(
+            id,
+            Slot {
+                op,
+                tx,
+                queued: queued.clone(),
+                overflowed: overflowed.clone(),
+                rule,
+                data_seen: 0,
+                credit: u64::from(INITIAL_PTY_CREDIT),
+                ended: false,
+                cancelled: false,
+            },
+        );
+        st.next_id = next;
+        // Pushed under the lock so request ids reach the wire in rising order.
+        if !self.sh.out.push_control(frame) {
+            st.slots.remove(&id);
+            return Err(RemoteError::Disconnected);
+        }
+        tracing::debug!(stream = id, op = ?op, "req");
+        Ok(Stream {
+            id,
+            op,
+            rx,
+            queued,
+            overflowed,
+            session: self.clone(),
+            deadline: None,
+            done: false,
+        })
+    }
+
+    /// One request and its answer within `deadline`; events and data are skipped.
+    pub fn call(&self, req: Request, deadline: Duration) -> Result<Response, RemoteError> {
+        let mut st = self.open(req)?;
+        st.deadline = Some(Instant::now() + deadline);
+        loop {
+            match st.recv()? {
+                Item::Done(r) => return Ok(r),
+                Item::Event(..) | Item::Data(..) | Item::End => {}
+            }
+        }
+    }
+
+    /// Kills the transport; every open and later call fails with `Disconnected`.
+    pub fn close(&self) {
+        self.sh.end(SessionState::Closed);
+    }
+
+    /// With `kill_processes`, first asks the helper to end its processes now (`Shutdown`, 3 s);
+    /// then closes.
+    pub fn shutdown(&self, kill_processes: bool) {
+        if kill_processes && self.sh.connected() {
+            let _ = self.call(Request::Shutdown, Duration::from_secs(3));
+        }
+        self.close();
+    }
+
+    /// Streams open now (answered or not yet; cancelled ones until their answer arrives).
+    pub fn open_streams(&self) -> usize {
+        lock(&self.sh.st).slots.len()
+    }
+
+    /// Bytes received and not yet taken by any stream's consumer.
+    pub fn queued_bytes(&self) -> usize {
+        self.sh.queued_total.load(Ordering::Relaxed)
+    }
+}
+
+/// One open request. Dropping it before its answer cancels it.
+pub struct Stream {
+    id: u32,
+    op: Op,
+    rx: Receiver<Delivery>,
+    queued: Arc<AtomicUsize>,
+    overflowed: Arc<AtomicBool>,
+    session: Session,
+    deadline: Option<Instant>,
+    done: bool,
+}
+
+impl Stream {
+    pub fn id(&self) -> u32 {
+        self.id
+    }
+
+    /// The whole stream must finish by `at`; past it the stream is cancelled and `recv`
+    /// returns `Timeout`.
+    pub fn set_deadline(&mut self, at: Instant) {
+        self.deadline = Some(at);
+    }
+
+    fn took(&self, n: usize) {
+        self.queued.fetch_sub(n, Ordering::Relaxed);
+        self.session.sh.queued_total.fetch_sub(n, Ordering::Relaxed);
+    }
+
+    /// Releases everything still queued.
+    fn drain(&mut self) {
+        while let Ok(d) = self.rx.try_recv() {
+            if let Delivery::Item(_, n) = d {
+                self.took(n);
+            }
+        }
+    }
+
+    fn finish(&mut self, r: Result<Item, RemoteError>) -> Result<Item, RemoteError> {
+        self.done = true;
+        self.drain();
+        r
+    }
+
+    /// The next item. After `Done` or an error the stream is over and later calls return
+    /// `Disconnected`. Once the session is down only an answer that already arrived is given;
+    /// anything else fails at once.
+    pub fn recv(&mut self) -> Result<Item, RemoteError> {
+        if self.done {
+            return Err(RemoteError::Disconnected);
+        }
+        if self.overflowed.load(Ordering::Relaxed) {
+            return self.finish(Err(RemoteError::Overflow));
+        }
+        if !self.session.sh.connected() {
+            loop {
+                match self.rx.try_recv() {
+                    Ok(Delivery::Item(Item::Done(r), _)) => return self.finish(Ok(Item::Done(r))),
+                    Ok(Delivery::Item(_, n)) => self.took(n),
+                    Ok(Delivery::Fail(RemoteError::Disconnected))
+                    | Err(TryRecvError::Empty | TryRecvError::Disconnected) => {
+                        return self.finish(Err(RemoteError::Disconnected));
+                    }
+                    Ok(Delivery::Fail(e)) => return self.finish(Err(e)),
+                }
+            }
+        }
+        let got = match self.deadline {
+            Some(at) => self
+                .rx
+                .recv_timeout(at.saturating_duration_since(Instant::now())),
+            None => self.rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+        };
+        match got {
+            Ok(Delivery::Item(item, n)) => {
+                self.took(n);
+                if matches!(item, Item::Done(..)) {
+                    return self.finish(Ok(item));
+                }
+                if self.overflowed.load(Ordering::Relaxed) {
+                    return self.finish(Err(RemoteError::Overflow));
+                }
+                Ok(item)
+            }
+            Ok(Delivery::Fail(e)) => self.finish(Err(e)),
+            Err(RecvTimeoutError::Timeout) => {
+                tracing::debug!(stream = self.id, "deadline passed");
+                self.session.sh.cancel_stream(self.id);
+                self.finish(Err(RemoteError::Timeout))
+            }
+            Err(RecvTimeoutError::Disconnected) => self.finish(Err(RemoteError::Disconnected)),
+        }
+    }
+
+    fn check_send(&self, credit: bool) -> Result<(), RemoteError> {
+        let ok = if credit {
+            self.op == Op::PtyOpen
+        } else {
+            matches!(self.op, Op::Write | Op::PtyOpen)
+        };
+        if !ok {
+            return Err(RemoteError::Invalid(vr_proto::ProtoError::Encode));
+        }
+        if !self.session.sh.connected() {
+            return Err(RemoteError::Disconnected);
+        }
+        Ok(())
+    }
+
+    /// Sends bytes on a `Write` or PTY stream, split into frames of at most 64 KiB. Blocks
+    /// while the writer is behind.
+    pub fn send_data(&self, bytes: &[u8]) -> Result<(), RemoteError> {
+        self.check_send(false)?;
+        for chunk in bytes.chunks(MAX_DATA) {
+            let mut b = Vec::new();
+            ClientMsg::Data {
+                stream: self.id,
+                data: chunk.to_vec(),
+            }
+            .encode(&mut b)
+            .map_err(RemoteError::Invalid)?;
+            if !self.session.sh.out.push_bulk(b) {
+                return Err(RemoteError::Disconnected);
+            }
+        }
+        Ok(())
+    }
+
+    /// Ends this client's data on the stream.
+    pub fn send_end(&self) -> Result<(), RemoteError> {
+        self.check_send(false)?;
+        let mut b = Vec::new();
+        ClientMsg::End { stream: self.id }
+            .encode(&mut b)
+            .map_err(RemoteError::Invalid)?;
+        if self.session.sh.out.push_bulk(b) {
+            Ok(())
+        } else {
+            Err(RemoteError::Disconnected)
+        }
+    }
+
+    /// Grants the server `bytes` more PTY output on this stream.
+    pub fn credit(&self, bytes: u32) -> Result<(), RemoteError> {
+        self.check_send(true)?;
+        let sh = &self.session.sh;
+        let mut st = lock(&sh.st);
+        if let Some(slot) = st.slots.get_mut(&self.id) {
+            // Counted before the frame leaves, so output answering it is never over credit.
+            slot.credit = slot.credit.saturating_add(u64::from(bytes));
+            sh.send_control(&ClientMsg::Credit {
+                stream: self.id,
+                bytes,
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Cancels the request; its late frames are dropped and its answer closes it.
+    pub fn cancel(&self) {
+        self.session.sh.cancel_stream(self.id);
+    }
+}
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        if !self.done {
+            self.session.sh.cancel_stream(self.id);
+        }
+        self.drain();
+    }
+}
+
+fn spawn(name: &str, f: impl FnOnce() + Send + 'static) {
+    if let Err(e) = thread::Builder::new().name(name.into()).spawn(f) {
+        tracing::warn!(error = %e, "could not start a remote session thread");
+    }
+}
+
+fn writer_main(sh: &Arc<Shared>, mut w: Box<dyn Write + Send>) {
+    while let Some(b) = sh.out.pop() {
+        if let Err(e) = w.write_all(&b).and_then(|()| w.flush()) {
+            tracing::debug!(kind = ?e.kind(), "remote write failed");
+            sh.end(SessionState::Dropped);
+            return;
+        }
+    }
+}
+
+/// Reads one chunk; `Ok(0)` at end of stream.
+fn read_chunk(r: &mut dyn Read, buf: &mut [u8]) -> std::io::Result<usize> {
+    loop {
+        match r.read(buf) {
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            other => return other,
+        }
+    }
+}
+
+fn reader_main(
+    sh: &Arc<Shared>,
+    mut r: Box<dyn Read + Send>,
+    nonce: &Nonce,
+    started: &Sender<Result<(), StartFail>>,
+) {
+    let mut buf = vec![0u8; READ_CHUNK];
+    let mut scanner = MarkerScanner::new(nonce);
+    let mut dec = FrameDecoder::new(Side::Server);
+    // The scanner's own tail misses the bytes it holds back as a possible partial marker, so a
+    // short message before an EOF (e.g. "vr-server: not found") is kept here instead.
+    let mut tail: VecDeque<u8> = VecDeque::with_capacity(PRE_MARKER_TAIL);
+    // Phase 1: everything before this launch's marker is noise.
+    loop {
+        let n = match read_chunk(&mut *r, &mut buf) {
+            Ok(0) | Err(_) => {
+                let _ = started.send(Err(StartFail::Ended(tail.into())));
+                return;
+            }
+            Ok(n) => n,
+        };
+        let chunk = buf.get(..n).unwrap_or_default();
+        let keep = chunk
+            .get(n.saturating_sub(PRE_MARKER_TAIL)..)
+            .unwrap_or_default();
+        tail.extend(keep);
+        while tail.len() > PRE_MARKER_TAIL {
+            tail.pop_front();
+        }
+        match scanner.feed(chunk) {
+            Ok(Scan::More) => {}
+            Ok(Scan::Found(rest)) => {
+                tracing::debug!(dropped = scanner.dropped(), "start marker seen");
+                let rest = rest.to_vec();
+                let _ = started.send(Ok(()));
+                if !demux(sh, &mut dec, &rest) {
+                    return;
+                }
+                break;
+            }
+            Err(_) => {
+                let _ = started.send(Err(StartFail::Garbage(tail.into())));
+                return;
+            }
+        }
+    }
+    // Phase 2: frames.
+    loop {
+        match read_chunk(&mut *r, &mut buf) {
+            Ok(0) => {
+                let v = if dec.is_idle() {
+                    SessionState::Dropped
+                } else {
+                    SessionState::Violated(Violation::Frame(vr_proto::ProtoError::Truncated))
+                };
+                sh.end(v);
+                return;
+            }
+            Err(e) => {
+                tracing::debug!(kind = ?e.kind(), "remote read failed");
+                sh.end(SessionState::Dropped);
+                return;
+            }
+            Ok(n) => {
+                if !demux(sh, &mut dec, buf.get(..n).unwrap_or_default()) {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// Decodes and applies every frame in `input`; false once the session ended.
+fn demux(sh: &Shared, dec: &mut FrameDecoder, mut input: &[u8]) -> bool {
+    loop {
+        let frame = match dec.feed(&mut input) {
+            Ok(Some(f)) => f,
+            Ok(None) => return sh.connected(),
+            Err(e) => {
+                sh.end(SessionState::Violated(Violation::Frame(e)));
+                return false;
+            }
+        };
+        sh.touch();
+        let n = frame.body.len();
+        let applied = ServerMsg::from_frame(frame)
+            .map_err(Violation::Frame)
+            .and_then(|m| sh.dispatch(m, n));
+        if let Err(v) = applied {
+            sh.end(SessionState::Violated(v));
+            return false;
+        }
+    }
+}
+
+fn heartbeat_main(sh: &Weak<Shared>, stop: &Receiver<()>, every: Duration, stall: Duration) {
+    let mut next_ping = Instant::now() + every;
+    loop {
+        let wake = {
+            let Some(sh) = sh.upgrade() else { return };
+            let now = Instant::now();
+            let stall_at = sh.last_rx() + stall;
+            if now >= stall_at {
+                tracing::debug!("no frame from the helper, link stalled");
+                sh.end(SessionState::Stalled);
+                return;
+            }
+            if now >= next_ping {
+                sh.ping();
+                next_ping = now + every;
+            }
+            next_ping.min(stall_at)
+        };
+        match stop.recv_timeout(wake.saturating_duration_since(Instant::now())) {
+            Err(RecvTimeoutError::Timeout) => {}
+            Ok(()) | Err(RecvTimeoutError::Disconnected) => return,
+        }
+    }
+}
