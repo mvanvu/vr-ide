@@ -100,3 +100,7 @@
 - 12:49 R3 round 1 DONE (to_bytes → Result; target check now covered; resolved-path watch checks; arm allows canonical forms). Re-check sent to the opus reviewer (QC passed earlier; no runtime change to what qc proved besides watch).
 - 12:49 T5 phase B DONE gate ✓ (guard-line ok; 101 related tests; window + --tui runs at 3 sizes). Review (sonnet, code + design QA) + QC (sonnet) started.
 - 12:50 T6 post-merge check ✓ (136 tests, guard 0). T6 done: merged into master. T7 starts (developer opus, worktree).
+- 12:50 verdict gate R3 review re-check ✓ APPROVED (canonical-form rule does not widen; minor: watch_dirs trusts callers' resolved paths → R8). QC re-check for the watch change sent.
+- 12:50 verdict gate T5 review ✓ APPROVED (rule table ✓; minors: ctrl+o can pick the private accounts dir (same as /ws open today) → refuse in pick/answer; thread per navigation on a hung mount → quick pass after QC). Waiting for QC T5.
+- 12:51 verdict gate R3 QC re-check ✓ QC_PASS (symlink watch refused; readlink calls on the decoy only, informational). R3 committed f1837fe on its branch, master merged in clean; post-merge build/tests/guard by R3's qc before merging into master.
+- 12:53 R3 post-merge check ✓ (workspace build, vr-core 170+10, guard 0). R3 done: merged into master. Next ready on the remote board: R8, R9 (after R3), R7 (after R3 + T6 — both done).

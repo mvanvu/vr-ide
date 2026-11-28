@@ -139,3 +139,13 @@ Engine: cargo test + strace -f harness (no browser). Tree: worktree agent-aef0b6
 
 QC_PASS R3
 - T8 post-merge (HEAD 890b8d0): `ai_tests:: context_keys_tests:: search_tests:: terminal_tests::` 156 passed, 0 failed; `cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings` exit 0 (only 2 vr-term manifest unused-dependency warnings, not errors).
+
+## QC R3 re-check round 1
+Artifacts: qa-artifacts/R3/qc/ (run2.sh, run2.log, strace2_fenced.txt, strace2_external.txt).
+- `cargo test -p vr-core`: lib 170 pass / 2 ignored; tests/fence.rs 10/10.
+- Harness updated for to_bytes -> Result (External doc: Ok(bytes), save/save_overwrite/reload/save_as all NotLocal, 0 decoy syscalls, decoy unchanged).
+- Fenced cases all still refused (open, save_as decoy/relative/`..`, watch decoy file/dir/relative/`..`). New: symlink in allowed dir -> decoy dir: watch(link), watch(link/decoy.txt), watch_dir(link) all refused.
+- strace on the symlink case: 0 openat/statx/stat/inotify_add_watch/rename/unlink/mkdir on the decoy. 7 readlink calls resolve the link and its target (metadata-only path resolution by the resolved-path check; no content read, no watch, no stat of the decoy). Strict "0 syscalls on decoy" holds for the non-symlink cases; for the symlink case only readlink touches it. Informational, not a defect.
+- Decoy unchanged ("orig", no new files).
+QC_PASS R3 (round 1)
+- R3 post-merge check (5ce43df): PASS. build --workspace ok; vr-core lib 170 pass/2 ignored + fence 10/10; fmt --check exit 0; clippy -D warnings exit 0 (only manifest-level unused-dependency notices from the empty R1 crates). Log: qa-artifacts/R3/qc/run3.log
