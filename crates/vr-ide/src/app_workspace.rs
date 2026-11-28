@@ -345,7 +345,7 @@ impl App {
     /// Replace in the D31 question: the unsaved files that would close are asked about (Save
     /// all / Discard / Cancel, as a switch asks), then the roots are replaced.
     pub(crate) fn answer_replace_nested(&mut self, new: PathBuf) {
-        if !self.replace_allows_switch() {
+        if !self.replace_allows_switch("Add Folder") {
             return;
         }
         let unsaved: Vec<String> = self
@@ -377,7 +377,7 @@ impl App {
     /// that close (stops at a failure or a prompt); Discard keeps them in the recovery folder
     /// first (nothing is discarded when that write fails).
     pub(crate) fn answer_replace_nested_unsaved(&mut self, new: PathBuf, button: usize) {
-        if !self.replace_allows_switch() {
+        if !self.replace_allows_switch("Add Folder") {
             return;
         }
         let closing = self.nested_docs(&new);
@@ -409,8 +409,26 @@ impl App {
     }
 
     /// Closes what runs or is open in the replaced roots outside `new`, then puts `new` in
-    /// their place. Files, terminals and sessions inside `new` stay.
+    /// their place. Files, terminals and sessions inside `new` stay; an AI picker that would
+    /// start in a replaced root is rebuilt for the new roots.
     fn replace_nested_now(&mut self, new: PathBuf) {
+        // The swap is tried on a copy first: when it is refused (the roots changed since the
+        // question), nothing has been closed yet.
+        let mut next = self.workspace.clone();
+        let id = match next.replace_nested(new.clone()) {
+            Ok(id) => id,
+            Err(e) => {
+                self.warn(format!("Add Folder: {e}"));
+                return;
+            }
+        };
+        let gone_paths = self.replaced_paths(&new);
+        let gone: Vec<String> = self
+            .workspace
+            .overlapping(&new)
+            .iter()
+            .map(|r| r.name.clone())
+            .collect();
         let (terminals, sessions) = self.nested_sessions(&new);
         for i in sessions.into_iter().rev() {
             crate::ai::close(self, i);
@@ -421,23 +439,22 @@ impl App {
         for i in self.nested_docs(&new).into_iter().rev() {
             self.close_doc(i);
         }
-        let gone: Vec<String> = self
-            .workspace
-            .overlapping(&new)
-            .iter()
-            .map(|r| r.name.clone())
-            .collect();
-        match self.workspace.replace_nested(new) {
-            Ok(id) => {
-                self.roots_changed();
-                self.sync_mode();
-                self.remember_workspace();
-                if let Some(r) = self.workspace.get(id) {
-                    let msg = format!("workspace: replaced {} with {}", gone.join(", "), r.name);
-                    self.info(msg);
-                }
-            }
-            Err(e) => self.warn(format!("workspace: {e}")),
+        self.workspace = next;
+        self.roots_changed();
+        self.sync_mode();
+        self.remember_workspace();
+        // Built (or rebuilt by the last session's close) while the old roots were in place.
+        if let Some(p) = &self.ai.picker
+            && leaves_with(&p.folder, &gone_paths, &new)
+        {
+            let back = p.back;
+            let dir = commands::terminal::new_tab_dir(self);
+            let folder = dir.canonicalize().unwrap_or(dir);
+            self.ai.picker = Some(crate::ai::picker::Picker::build(self, folder, None, back));
+        }
+        if let Some(r) = self.workspace.get(id) {
+            let msg = format!("workspace: replaced {} with {}", gone.join(", "), r.name);
+            self.info(msg);
         }
     }
 
@@ -572,7 +589,7 @@ impl App {
     /// either step leaves everything as it was. Every tab, terminal and AI session is closed.
     /// Refused while a project replace writes files.
     pub fn open_workspace(&mut self, ws: Workspace) {
-        if !self.replace_allows_switch() {
+        if !self.replace_allows_switch("Open Workspace") {
             return;
         }
         if let Some(message) = self.sessions_closing_message() {
@@ -611,7 +628,7 @@ impl App {
     /// [`App::open_workspace`] once the terminals and AI sessions may close (Continue, or none
     /// open): the unsaved-files question, then the switch.
     pub(crate) fn open_workspace_closing_sessions(&mut self, ws: Workspace) {
-        if !self.replace_allows_switch() {
+        if !self.replace_allows_switch("Open Workspace") {
             return;
         }
         let unsaved: Vec<String> = self
@@ -647,7 +664,7 @@ impl App {
     /// modified file is saved (stops at a failure or a prompt). Discard: switches once the
     /// buffers are in the recovery folder; when that write fails nothing is discarded.
     pub(crate) fn answer_open_workspace(&mut self, ws: Workspace, button: usize) {
-        if !self.replace_allows_switch() {
+        if !self.replace_allows_switch("Open Workspace") {
             return;
         }
         match button {
@@ -824,11 +841,13 @@ impl App {
 
     /// Roots are not replaced while a project replace writes files: the tabs it hands
     /// buffers to would close under it.
-    fn replace_allows_switch(&mut self) -> bool {
+    fn replace_allows_switch(&mut self, action: &str) -> bool {
         if commands::search::quit_block(self).is_none() {
             return true;
         }
-        self.warn("Open Workspace: a replace is running; Esc in the find box cancels it");
+        self.warn(format!(
+            "{action}: a replace is running; Esc in the find box cancels it"
+        ));
         false
     }
 }

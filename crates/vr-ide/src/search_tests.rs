@@ -60,7 +60,7 @@ fn progress(app: &App) -> usize {
 /// helper; the app never blocks). The replace worker fsyncs every file, so on a loaded
 /// disk its wall time is unbounded; the wait fails only when nothing advanced for
 /// `STALL_LIMIT`, which is a hang.
-fn wait_search(app: &mut App) {
+pub(crate) fn wait_search(app: &mut App) {
     let mut watch = StallWatch::new(STALL_LIMIT, ABSOLUTE_LIMIT, progress(app));
     loop {
         app.drain_search();
@@ -1021,7 +1021,10 @@ fn project_replace_apply_runs_on_a_worker_with_progress_and_cancel() {
 
 /// A previewed replace of `n` files ("foo" → "bar") confirmed with a held worker that may
 /// pass `permits` batches of 32 files.
-fn held_apply(n: usize, permits: usize) -> (tempfile::TempDir, App, Arc<AtomicUsize>, Vec<String>) {
+pub(crate) fn held_apply(
+    n: usize,
+    permits: usize,
+) -> (tempfile::TempDir, App, Arc<AtomicUsize>, Vec<String>) {
     let files = many_files(n);
     let refs: Vec<(&str, &str)> = files
         .iter()

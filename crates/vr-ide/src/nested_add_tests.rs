@@ -265,7 +265,9 @@ fn replace_asks_about_unsaved_files_that_close() {
     assert_eq!(kept, ["x2\n"]);
 }
 
-/// AI sessions started in the replaced root are named in the question and closed by Replace.
+/// AI sessions started in the replaced root are named in the question and closed by Replace
+/// (their process ends); one started inside the new root keeps running. The picker the last
+/// close leaves starts in the new root, not the replaced one.
 #[test]
 fn replace_names_and_closes_ai_sessions_of_the_replaced_root() {
     let (d, mut app) = crate::ai_tests::ai_app();
@@ -282,7 +284,9 @@ fn replace_names_and_closes_ai_sessions_of_the_replaced_root() {
     );
     choose(&mut app, "Replace");
     assert!(app.ai.sessions.is_empty());
-    assert_eq!(app.workspace.paths(), [sub]);
+    assert_eq!(app.workspace.paths(), std::slice::from_ref(&sub));
+    let picker = app.ai.picker.as_ref().expect("the empty state is shown");
+    assert_eq!(picker.folder, sub, "the picker starts in the new root");
     if let Some(pid) = pid {
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         while Path::new(&format!("/proc/{pid}")).exists() {
@@ -304,4 +308,167 @@ fn the_same_folder_is_still_refused() {
     assert!(app.dialog.is_none());
     let err = crate::slash_tests::error(&app).unwrap_or_default();
     assert!(err.contains("already in the workspace"), "{err}");
+}
+
+/// A session started inside the new root stays (process and tab); only the one in the
+/// replaced root is named and closed.
+#[test]
+fn an_ai_session_inside_the_new_root_keeps_running() {
+    let (d, mut app) = crate::ai_tests::ai_app();
+    let root = crate::ai_tests::canonical(&d);
+    let sub = root.join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    crate::ai::open_tool(&mut app, "gemini").unwrap();
+    crate::ai::open_tool(&mut app, "claude").unwrap();
+    // As if started while sub was the active file's folder.
+    app.ai.sessions[1].root = sub.clone();
+    let kept = app.ai.sessions[1].serial;
+
+    ws_add(&mut app, &sub);
+    assert_eq!(
+        confirm(&app).note.as_deref(),
+        Some("Replacing closes AI session gemini.")
+    );
+    choose(&mut app, "Replace");
+    assert_eq!(app.ai.sessions.len(), 1);
+    assert_eq!(app.ai.sessions[0].serial, kept);
+    assert_eq!(app.ai.sessions[0].tab.status(), TermStatus::Running);
+}
+
+/// The QC repro (g1): the picker opened on the old root (no session yet) says "Start in
+/// <root>"; after Replace it starts in the new root, as after a workspace switch.
+#[test]
+fn an_open_ai_picker_is_rebuilt_for_the_new_root() {
+    let (d, mut app) = crate::ai_tests::ai_app();
+    let root = crate::ai_tests::canonical(&d);
+    let sub = root.join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    crate::ai::open_picker(&mut app);
+    assert_eq!(app.ai.picker.as_ref().unwrap().folder, root);
+
+    ws_add(&mut app, &sub);
+    choose(&mut app, "Replace");
+    assert_eq!(app.workspace.paths(), std::slice::from_ref(&sub));
+    let picker = app.ai.picker.as_ref().expect("the picker stays open");
+    assert_eq!(picker.folder, sub);
+    assert_eq!(picker.back, None, "still the empty state");
+}
+
+/// One file inside the new root and one that closes, both edited.
+fn two_edited(app: &mut App, root: &Path) {
+    app.open_path(&root.join("sub/in.txt")).unwrap();
+    crate::app_tests::ctrl_i(app);
+    crate::slash_tests::typ(app, "y");
+    app.open_path(&root.join("out.txt")).unwrap();
+    crate::app_tests::ctrl_i(app);
+    crate::slash_tests::typ(app, "x");
+    key(app, KeyCode::Esc);
+}
+
+/// Save all writes the files that close, then replaces; the file inside the new root stays
+/// open with its edit, unsaved.
+#[test]
+fn save_all_writes_the_closing_files_then_replaces() {
+    let (_d, roots) = folders(&[("api", &[("sub/in.txt", "1\n"), ("out.txt", "2\n")])]);
+    let mut app = ws_app(&roots);
+    let sub = roots[0].join("sub");
+    two_edited(&mut app, &roots[0]);
+
+    ws_add(&mut app, &sub);
+    choose(&mut app, "Replace");
+    choose(&mut app, "Save all");
+    assert!(app.dialog.is_none(), "{}", notices(&app));
+    assert_eq!(
+        std::fs::read_to_string(roots[0].join("out.txt")).unwrap(),
+        "x2\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(roots[0].join("sub/in.txt")).unwrap(),
+        "1\n"
+    );
+    assert_eq!(app.workspace.paths(), std::slice::from_ref(&sub));
+    assert_eq!(open_paths(&app), [roots[0].join("sub/in.txt")]);
+    assert!(app.docs[0].is_modified());
+}
+
+/// A Save all that fails replaces nothing and closes nothing: the roots, the open files and
+/// their edits stay as they were.
+#[test]
+fn a_failed_save_all_leaves_workspace_and_buffers_unchanged() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_d, roots) = folders(&[("api", &[("sub/in.txt", "1\n"), ("out.txt", "2\n")])]);
+    let mut app = ws_app(&roots);
+    let sub = roots[0].join("sub");
+    two_edited(&mut app, &roots[0]);
+    let out = roots[0].join("out.txt");
+    let set = |p: &Path, mode| std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode));
+    set(&out, 0o444).unwrap();
+    set(&roots[0], 0o555).unwrap();
+
+    ws_add(&mut app, &sub);
+    choose(&mut app, "Replace");
+    choose(&mut app, "Save all");
+    let shown = notices(&app);
+    set(&roots[0], 0o755).unwrap();
+    set(&out, 0o644).unwrap();
+
+    assert_eq!(app.workspace.paths(), roots, "{shown}");
+    assert_eq!(open_paths(&app), [roots[0].join("sub/in.txt"), out.clone()]);
+    assert!(app.docs.iter().all(|d| d.is_modified()), "{shown}");
+    assert_eq!(app.docs[1].buffer.text().to_string(), "x2\n");
+    assert_eq!(std::fs::read_to_string(&out).unwrap(), "2\n");
+    assert!(!shown.contains("workspace: replaced"), "{shown}");
+}
+
+/// While a project replace writes files, Replace is refused with a notice naming Add Folder
+/// (at either question) and nothing changes; once the replace is over, Replace works.
+#[test]
+fn replace_is_refused_while_a_project_replace_writes() {
+    let (d, mut app, hold, _) = crate::search_tests::held_apply(40, 0);
+    let root = d.path().canonicalize().unwrap();
+    let sub = root.join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    let before = app.workspace.paths();
+
+    ws_add(&mut app, &sub);
+    choose(&mut app, "Replace");
+    assert!(app.dialog.is_none());
+    assert_eq!(app.workspace.paths(), before);
+    let shown = notices(&app);
+    assert!(
+        shown.contains("Add Folder: a replace is running"),
+        "{shown}"
+    );
+    app.answer_replace_nested_unsaved(sub.clone(), 0);
+    assert_eq!(app.workspace.paths(), before);
+
+    hold.store(usize::MAX, std::sync::atomic::Ordering::SeqCst);
+    crate::search_tests::wait_search(&mut app);
+    ws_add(&mut app, &sub);
+    choose(&mut app, "Replace");
+    assert_eq!(app.workspace.paths(), [sub]);
+}
+
+/// The roots changed while the question was open (the folder is now a root itself): Replace
+/// is refused with an Add Folder notice before anything closes.
+#[test]
+fn a_replace_the_roots_no_longer_allow_closes_nothing() {
+    let (_d, roots) = folders(&[("api", &[("sub/in.txt", "1\n"), ("out.txt", "2\n")])]);
+    let mut app = ws_app(&roots);
+    let sub = roots[0].join("sub");
+    app.open_path(&roots[0].join("out.txt")).unwrap();
+    fake_terminal(&mut app, "sh", &roots[0]);
+
+    ws_add(&mut app, &sub);
+    assert_eq!(confirm(&app).buttons, ["Replace", "Cancel"]);
+    let (changed, _) = Workspace::from_paths(std::slice::from_ref(&sub)).unwrap();
+    app.workspace = changed;
+    let before = app.workspace.paths();
+    choose(&mut app, "Replace");
+
+    assert_eq!(app.workspace.paths(), before);
+    assert_eq!(open_paths(&app), [roots[0].join("out.txt")]);
+    assert_eq!(app.terminal.tabs.len(), 1);
+    let shown = notices(&app);
+    assert!(shown.contains("Add Folder: "), "{shown}");
 }
