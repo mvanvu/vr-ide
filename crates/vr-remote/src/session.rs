@@ -872,16 +872,29 @@ impl Stream {
         }
     }
 
-    fn finish(&mut self, r: Result<Item, RemoteError>) -> Result<Item, RemoteError> {
+    fn finish(&mut self, r: Result<Item, RemoteError>) -> Result<Option<Item>, RemoteError> {
         self.done = true;
         self.drain();
-        r
+        r.map(Some)
     }
 
     /// The next item. After `Done` or an error the stream is over and later calls return
     /// `Disconnected`. Once the session is down only an answer that already arrived is given;
     /// anything else fails at once.
     pub fn recv(&mut self) -> Result<Item, RemoteError> {
+        match self.recv_inner(None)? {
+            Some(item) => Ok(item),
+            None => Err(RemoteError::Disconnected),
+        }
+    }
+
+    /// [`Stream::recv`] that gives up waiting after `tick` with `Ok(None)` and leaves the
+    /// stream open, so a caller can look at its own flags between waits.
+    pub fn recv_within(&mut self, tick: Duration) -> Result<Option<Item>, RemoteError> {
+        self.recv_inner(Some(tick))
+    }
+
+    fn recv_inner(&mut self, tick: Option<Duration>) -> Result<Option<Item>, RemoteError> {
         if self.done {
             return Err(RemoteError::Disconnected);
         }
@@ -901,10 +914,17 @@ impl Stream {
                 }
             }
         }
-        let got = match self.deadline {
-            Some(at) => self
-                .rx
-                .recv_timeout(at.saturating_duration_since(Instant::now())),
+        let left = self
+            .deadline
+            .map(|at| at.saturating_duration_since(Instant::now()));
+        // A tick shorter than the time left to the deadline ends the wait, not the stream.
+        let (wait, ticking) = match (left, tick) {
+            (Some(l), Some(t)) if t < l => (Some(t), true),
+            (None, Some(t)) => (Some(t), true),
+            (l, _) => (l, false),
+        };
+        let got = match wait {
+            Some(w) => self.rx.recv_timeout(w),
             None => self.rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
         };
         match got {
@@ -916,9 +936,10 @@ impl Stream {
                 if self.overflowed.load(Ordering::Relaxed) {
                     return self.finish(Err(RemoteError::Overflow));
                 }
-                Ok(item)
+                Ok(Some(item))
             }
             Ok(Delivery::Fail(e)) => self.finish(Err(e)),
+            Err(RecvTimeoutError::Timeout) if ticking => Ok(None),
             Err(RecvTimeoutError::Timeout) => {
                 tracing::debug!(stream = self.id, "deadline passed");
                 self.session.sh.cancel_stream(self.id);

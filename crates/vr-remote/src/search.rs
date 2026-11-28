@@ -8,13 +8,14 @@
 //! Both requests name roots by id. The caller passes folders, so each run opens its own roots
 //! (`OpenRoot`), maps results back to the caller's folders and closes them when it ends.
 
+use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
-use std::thread::{self, Thread};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use vr_fs::{FileIndex, IndexMsg};
@@ -24,7 +25,7 @@ use vr_search::{ProjectMatch, Query, SearchMsg};
 
 use crate::error::{RemoteError, server_text};
 use crate::remote::Remote;
-use crate::session::{Canceller, Item};
+use crate::session::Item;
 
 /// Matches one search may return (SEC-R23, D41); the helper's cap mirrored on the client.
 pub const MAX_HITS: usize = 10_000;
@@ -43,6 +44,11 @@ const HIT_OVERHEAD: usize = 48;
 pub(crate) const CALL_DEADLINE: Duration = Duration::from_secs(10);
 /// How often a cancel flag is looked at while a stream waits for the server.
 const FLAG_POLL: Duration = Duration::from_millis(20);
+/// How often a run that sends nothing checks that its receiver is still there.
+const RECEIVER_POLL: Duration = Duration::from_millis(250);
+/// After the client sent `Cancel`, how long it waits for the server to close the stream before
+/// it ends the call on its own.
+pub(crate) const CANCEL_GRACE: Duration = Duration::from_millis(500);
 
 /// The client-side caps of one search; [`Remote::search`] uses the defaults.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -192,13 +198,19 @@ fn pump_search(
     started: Instant,
 ) -> Pumped {
     stream.set_deadline(started + caps.deadline);
-    let _watch = FlagWatch::start(cancel.clone(), stream.canceller());
+    let mut watch = CancelWatch::new();
     let mut out = Pumped::default();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
     let mut bytes = 0usize;
     let mut stopped: Option<String> = None;
     let mut gone = false;
     loop {
-        match stream.recv() {
+        let item = watch.recv(
+            &mut stream,
+            || cancel.load(Ordering::Acquire),
+            || tx.send(SearchMsg::Batch(Vec::new())).is_ok(),
+        );
+        match item {
             Ok(Item::Event(Event::SearchBatch(batch))) => {
                 if stopped.is_some() || gone || cancel.load(Ordering::Acquire) {
                     continue;
@@ -225,13 +237,17 @@ fn pump_search(
                     }
                     out.hits += 1;
                     bytes += size;
+                    seen.insert(m.path.clone());
                     found.push(m);
                 }
                 if !found.is_empty() && tx.send(SearchMsg::Batch(found)).is_err() {
                     gone = true;
                 }
                 if stopped.is_some() || gone {
-                    stream.cancel();
+                    watch.cancel(&stream);
+                }
+                if gone {
+                    break;
                 }
             }
             Ok(Item::Done(Response::SearchDone { files, errors, .. })) => {
@@ -265,6 +281,8 @@ fn pump_search(
     if let Some(why) = stopped {
         let _ = tx.send(SearchMsg::Error(why));
     }
+    // A stop before the server's answer: the files the delivered hits sit in.
+    out.files = out.files.max(seen.len());
     out
 }
 
@@ -321,7 +339,9 @@ fn run_file_list(remote: &Remote, roots: Vec<(PathBuf, String)>, tx: &Sender<Ind
         Ok((buckets, truncated)) => {
             let several = roots.len() > 1;
             let mut files = Vec::with_capacity(buckets.iter().map(Vec::len).sum());
-            for ((_, name), bucket) in roots.iter().zip(buckets) {
+            for ((_, name), mut bucket) in roots.iter().zip(buckets) {
+                // As the local walker: each root's files sorted before the roots join.
+                bucket.sort();
                 if several {
                     files.extend(bucket.into_iter().map(|rel| Path::new(name).join(rel)));
                 } else {
@@ -350,10 +370,17 @@ fn pump_files(
     tx: &Sender<IndexMsg>,
 ) -> Listed {
     stream.set_deadline(Instant::now() + SEARCH_DEADLINE);
+    let mut watch = CancelWatch::new();
     let mut buckets: Vec<Vec<PathBuf>> = vec![Vec::new(); n_roots];
     let (mut total, mut bytes, mut truncated) = (0usize, 0usize, false);
     loop {
-        match stream.recv() {
+        let total_now = total;
+        let item = watch.recv(
+            &mut stream,
+            || false,
+            || tx.send(IndexMsg::Progress(total_now)).is_ok(),
+        );
+        match item {
             Ok(Item::Event(Event::Files(list))) => {
                 if truncated {
                     continue;
@@ -368,7 +395,7 @@ fn pump_files(
                     let len = rel.as_os_str().len();
                     if total >= MAX_FILES || bytes + len > MAX_FILE_LIST_BYTES {
                         truncated = true;
-                        stream.cancel();
+                        watch.cancel(&stream);
                         break;
                     }
                     if let Some(b) = buckets.get_mut(slot) {
@@ -378,7 +405,7 @@ fn pump_files(
                     }
                 }
                 if tx.send(IndexMsg::Progress(total)).is_err() {
-                    stream.cancel();
+                    watch.cancel(&stream);
                     return Err(None);
                 }
             }
@@ -470,44 +497,57 @@ pub(crate) fn close_root(remote: &Remote, id: u32) {
     }
 }
 
-/// Cancels a stream once `flag` is set; stops looking when dropped. The stream's owner waits
-/// in `recv`, so the flag is watched from a thread of its own.
-pub(crate) struct FlagWatch {
-    done: Arc<AtomicBool>,
-    thread: Option<Thread>,
+/// Waits on a stream in short ticks so a call can end on its own terms: it sends `Cancel` once
+/// asked to (a flag, a shutdown, a receiver that is gone) and, when the server then does not
+/// close the stream within [`CANCEL_GRACE`], ends the call locally with `Cancelled`.
+pub(crate) struct CancelWatch {
+    cancelled: Option<Instant>,
+    probed: Instant,
 }
 
-impl FlagWatch {
-    pub(crate) fn start(flag: Arc<AtomicBool>, canceller: Canceller) -> FlagWatch {
-        let done = Arc::new(AtomicBool::new(false));
-        let stop = done.clone();
-        let spawned = thread::Builder::new()
-            .name("vr-remote-cancel".into())
-            .spawn(move || {
-                while !stop.load(Ordering::Acquire) {
-                    if flag.load(Ordering::Acquire) {
-                        canceller.cancel();
-                        return;
-                    }
-                    thread::park_timeout(FLAG_POLL);
-                }
-            });
-        let thread = match spawned {
-            Ok(h) => Some(h.thread().clone()),
-            Err(e) => {
-                tracing::warn!(error = %e, "could not start a cancel watch");
-                None
-            }
-        };
-        FlagWatch { done, thread }
+impl CancelWatch {
+    pub(crate) fn new() -> CancelWatch {
+        CancelWatch {
+            cancelled: None,
+            probed: Instant::now(),
+        }
     }
-}
 
-impl Drop for FlagWatch {
-    fn drop(&mut self) {
-        self.done.store(true, Ordering::Release);
-        if let Some(t) = &self.thread {
-            t.unpark();
+    /// Sends `Cancel` for `stream` (once) and starts the grace.
+    pub(crate) fn cancel(&mut self, stream: &crate::session::Stream) {
+        if self.cancelled.is_none() {
+            stream.cancel();
+            self.cancelled = Some(Instant::now());
+        }
+    }
+
+    /// `stream.recv()`, with `wants_cancel` looked at every tick and `receiver_alive` (which
+    /// may send a no-op message to find out) every [`RECEIVER_POLL`].
+    pub(crate) fn recv(
+        &mut self,
+        stream: &mut crate::session::Stream,
+        wants_cancel: impl Fn() -> bool,
+        mut receiver_alive: impl FnMut() -> bool,
+    ) -> Result<Item, RemoteError> {
+        loop {
+            if self.cancelled.is_none() {
+                let gone = self.probed.elapsed() >= RECEIVER_POLL && {
+                    self.probed = Instant::now();
+                    !receiver_alive()
+                };
+                if gone || wants_cancel() {
+                    self.cancel(stream);
+                }
+            }
+            if self
+                .cancelled
+                .is_some_and(|at| at.elapsed() >= CANCEL_GRACE)
+            {
+                return Err(RemoteError::Cancelled);
+            }
+            if let Some(item) = stream.recv_within(FLAG_POLL)? {
+                return Ok(item);
+            }
         }
     }
 }

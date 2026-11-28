@@ -553,6 +553,113 @@ mod search {
     }
 
     #[test]
+    fn file_list_sorts_each_roots_files_before_joining() {
+        let (r, mut f) = connect();
+        let (tx, rx) = mpsc::channel();
+        r.file_list(
+            vec![
+                (PathBuf::from("/srv/web"), "web".into()),
+                (PathBuf::from("/srv/api"), "api".into()),
+            ],
+            tx,
+        );
+        f.open_roots(&[7, 8]);
+        let (id, _) = f.req();
+        f.evt(id, files(7, &["z.ts", "a.ts"]));
+        f.evt(id, files(8, &["m.rs", "b/c.rs", "b.rs"]));
+        f.res(id, Ok(Response::FileListDone { truncated: false }));
+        let (_, index) = index_of(&rx);
+        f.close_roots(&[7, 8]);
+        assert_eq!(
+            index.files(),
+            ["web/a.ts", "web/z.ts", "api/b/c.rs", "api/b.rs", "api/m.rs"].map(PathBuf::from)
+        );
+    }
+
+    #[test]
+    fn a_stopped_search_reports_the_files_it_delivered() {
+        let (r, mut f) = connect();
+        let (tx, rx) = mpsc::channel();
+        let caps = SearchCaps {
+            max_hits: 3,
+            ..SearchCaps::default()
+        };
+        r.search_with(
+            &[PathBuf::from("/srv/a")],
+            &query("x"),
+            Arc::default(),
+            tx,
+            caps,
+        );
+        f.open_roots(&[1]);
+        let (id, _) = f.req();
+        f.evt(
+            id,
+            Event::SearchBatch(
+                ["a", "a", "b", "c", "d"]
+                    .iter()
+                    .map(|n| hit(1, n, "x", (0, 1)))
+                    .collect(),
+            ),
+        );
+        f.expect_cancel(id);
+        f.res(id, Err(RpcError::Cancelled));
+        let msgs = collect(&rx);
+        f.close_roots(&[1]);
+        assert_eq!(done_of(&msgs), (2, 3));
+    }
+
+    #[test]
+    fn a_silent_server_does_not_hold_a_cancelled_search() {
+        let (r, mut f) = connect();
+        let (tx, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        r.search(&[PathBuf::from("/srv/a")], &query("x"), cancel.clone(), tx);
+        f.open_roots(&[1]);
+        let (id, _) = f.req();
+        let set = Instant::now();
+        cancel.store(true, Ordering::Release);
+        f.expect_cancel(id);
+        // The server never answers the Cancel.
+        let msgs = collect(&rx);
+        assert!(
+            set.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            set.elapsed()
+        );
+        f.close_roots(&[1]);
+        assert!(errors_of(&msgs).is_empty(), "{msgs:?}");
+    }
+
+    #[test]
+    fn a_dropped_search_receiver_cancels_without_waiting_for_a_batch() {
+        let (r, mut f) = connect();
+        let (tx, rx) = mpsc::channel();
+        r.search(&[PathBuf::from("/srv/a")], &query("x"), Arc::default(), tx);
+        f.open_roots(&[1]);
+        let (id, _) = f.req();
+        let at = Instant::now();
+        drop(rx);
+        f.expect_cancel(id);
+        assert!(at.elapsed() < Duration::from_secs(2), "{:?}", at.elapsed());
+        f.close_roots(&[1]);
+    }
+
+    #[test]
+    fn a_dropped_file_list_receiver_cancels_without_waiting_for_files() {
+        let (r, mut f) = connect();
+        let (tx, rx) = mpsc::channel();
+        r.file_list(vec![(PathBuf::from("/srv/a"), "a".into())], tx);
+        f.open_roots(&[1]);
+        let (id, _) = f.req();
+        let at = Instant::now();
+        drop(rx);
+        f.expect_cancel(id);
+        assert!(at.elapsed() < Duration::from_secs(2), "{:?}", at.elapsed());
+        f.close_roots(&[1]);
+    }
+
+    #[test]
     fn file_list_stops_at_the_local_file_cap() {
         let (r, mut f) = connect();
         let (tx, rx) = mpsc::channel();

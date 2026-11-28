@@ -325,6 +325,67 @@ mod git {
         assert_eq!(o.join().unwrap().unwrap().code, 0);
     }
 
+    #[test]
+    fn helper_stderr_is_sanitized_line_by_line() {
+        let (r, mut f) = connect();
+        let exec = r.git_exec();
+        let h = run_bg(&exec, &["symbolic-ref", "-q", "HEAD"], lim());
+        let (id, _) = f.req();
+        f.res(
+            id,
+            git_done(128, b"fatal: \x1b[31mbad\x1b[0m\nhint: two\n", false),
+        );
+        let out = h.join().unwrap().unwrap();
+        assert!(!out.stderr.contains('\u{1b}'), "{:?}", out.stderr);
+        assert_eq!(out.stderr, "fatal: ^[[31mbad^[[0m\nhint: two");
+    }
+
+    #[test]
+    fn a_silent_server_does_not_hold_a_cancelled_run() {
+        let (r, mut f) = connect();
+        let exec = r.git_exec();
+        let flag = Arc::new(AtomicBool::new(false));
+        let l = Limits {
+            cancel: Some(flag.clone()),
+            ..lim()
+        };
+        let h = run_bg(&exec, &["symbolic-ref", "-q", "HEAD"], l);
+        let (id, _) = f.req();
+        let set = Instant::now();
+        flag.store(true, Ordering::Release);
+        match f.recv() {
+            Some(ClientMsg::Cancel { stream }) => assert_eq!(stream, id),
+            other => panic!("{other:?}"),
+        }
+        // The server never answers the Cancel.
+        assert!(matches!(h.join().unwrap(), Err(GitError::Superseded)));
+        assert!(
+            set.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            set.elapsed()
+        );
+    }
+
+    #[test]
+    fn a_silent_server_does_not_hold_a_run_past_shutdown() {
+        let (r, mut f) = connect();
+        let exec = r.git_exec();
+        let h = run_bg(&exec, &["symbolic-ref", "-q", "HEAD"], lim());
+        let (id, _) = f.req();
+        let set = Instant::now();
+        exec.shutdown();
+        match f.recv() {
+            Some(ClientMsg::Cancel { stream }) => assert_eq!(stream, id),
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(h.join().unwrap(), Err(GitError::ShutDown)));
+        assert!(
+            set.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            set.elapsed()
+        );
+    }
+
     // ------------------------------------------------------------ probe and canonicalize
 
     #[test]

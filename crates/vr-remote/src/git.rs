@@ -18,9 +18,9 @@ use vr_git::{GitError, GitExec, GitRefused, Limits, Output, PathProbe};
 use vr_proto::limits::{GIT_PROBE_MAX, PATH_MAX};
 use vr_proto::msg::{Request, Response, RpcError};
 
-use crate::error::RemoteError;
+use crate::error::{RemoteError, server_text};
 use crate::remote::Remote;
-use crate::search::{CALL_DEADLINE, FlagWatch, close_root, open_root};
+use crate::search::{CALL_DEADLINE, CancelWatch, close_root, open_root};
 use crate::session::{Canceller, Item};
 
 /// How long past the run's own timeout the client waits: the helper's timeout answers first.
@@ -148,13 +148,18 @@ impl GitExec for RemoteGit {
         if self.is_shut() {
             stream.cancel();
         }
-        let _watch = cancel.map(|f| FlagWatch::start(f, stream.canceller()));
+        let mut watch = CancelWatch::new();
         let mut stdout = Vec::new();
         loop {
-            match stream.recv() {
+            let item = watch.recv(
+                &mut stream,
+                || self.is_shut() || cancel.as_ref().is_some_and(|c| c.load(Ordering::Acquire)),
+                || true,
+            );
+            match item {
                 Ok(Item::Data(bytes)) => {
                     if stdout.len() + bytes.len() > lim.max_output {
-                        stream.cancel();
+                        watch.cancel(&stream);
                         return Err(GitError::TooLarge {
                             cmd,
                             limit: lim.max_output,
@@ -176,7 +181,7 @@ impl GitExec for RemoteGit {
                     return Ok(Output {
                         code,
                         stdout,
-                        stderr: String::from_utf8_lossy(&stderr).trim_end().to_string(),
+                        stderr: sanitized_stderr(&stderr),
                     });
                 }
                 // The session lets nothing else answer a `GitRun`.
@@ -250,4 +255,14 @@ impl GitExec for RemoteGit {
             c.cancel();
         }
     }
+}
+
+/// The helper's stderr as text safe to show, line by line so the line breaks stay.
+fn sanitized_stderr(raw: &[u8]) -> String {
+    String::from_utf8_lossy(raw)
+        .trim_end()
+        .split('\n')
+        .map(server_text)
+        .collect::<Vec<_>>()
+        .join("\n")
 }
