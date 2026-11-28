@@ -40,7 +40,8 @@ pub const OWN_WAIT: Duration = Duration::from_secs(2);
 const REOPEN_FIRST: Duration = Duration::from_millis(50);
 /// Longest pause between two tries to open the watch stream again.
 pub const REOPEN_MAX: Duration = Duration::from_secs(2);
-/// A stream that lived this long, or brought an event, starts a new outage when it ends.
+/// A stream that stayed open this long starts a new outage when it ends; one that ended sooner,
+/// even after an event, keeps the growing pause and the one `Rescan` already sent.
 const STREAM_SETTLED: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -255,7 +256,8 @@ fn pump(stream: Stream, sh: Weak<Shared>, generation: u64) {
     loop {
         if let Some(s) = stream.take() {
             let started = Instant::now();
-            if run(s, &sh, &mut flood, &tx) || started.elapsed() >= STREAM_SETTLED {
+            run(s, &sh, &mut flood, &tx);
+            if started.elapsed() >= STREAM_SETTLED {
                 outage = false;
                 pause = REOPEN_FIRST;
             }
@@ -289,34 +291,32 @@ fn pump(stream: Stream, sh: Weak<Shared>, generation: u64) {
     }
 }
 
-/// Passes the events of one watch stream on until it ends; tells whether it brought any.
-fn run(mut stream: Stream, sh: &Weak<Shared>, flood: &mut Flood, tx: &SyncSender<FsEvent>) -> bool {
-    let mut brought = false;
+/// Passes the events of one watch stream on until it ends.
+fn run(mut stream: Stream, sh: &Weak<Shared>, flood: &mut Flood, tx: &SyncSender<FsEvent>) {
     loop {
         let item = match stream.recv_within(Duration::from_millis(500)) {
             Ok(Some(i)) => i,
             Ok(None) => {
                 if sh.strong_count() == 0 {
-                    return brought;
+                    return;
                 }
                 continue;
             }
             Err(e) => {
                 tracing::debug!(stream = stream.id(), error = %e, "watch stream ended");
-                return brought;
+                return;
             }
         };
         let Some(sh) = sh.upgrade() else {
-            return brought;
+            return;
         };
         match item {
             Item::Event(Event::Fs(w)) => {
-                brought = true;
                 if let Some(ev) = to_event(&sh, w) {
                     flood.pass(&sh, ev, tx);
                 }
             }
-            Item::Done(_) => return brought,
+            Item::Done(_) => return,
             Item::Event(_) | Item::Data(_) | Item::End => {}
         }
     }

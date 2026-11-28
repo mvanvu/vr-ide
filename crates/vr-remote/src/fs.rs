@@ -281,13 +281,13 @@ impl Shared {
         Ok((best.id, rel_bytes(rest)?))
     }
 
-    /// The path a wire `(root, rel)` names, or `None` for an unknown root or a `rel` that breaks
-    /// the wire rule (the server is untrusted, SEC-R7).
     /// The paths of the open workspace folders.
     pub(crate) fn root_paths(&self) -> Vec<PathBuf> {
         lock(&self.roots).iter().map(|r| r.path.clone()).collect()
     }
 
+    /// The path a wire `(root, rel)` names, or `None` for an unknown root or a `rel` that breaks
+    /// the wire rule (the server is untrusted, SEC-R7).
     pub(crate) fn path_of(&self, root: u32, rel: &[u8]) -> Option<PathBuf> {
         let base = lock(&self.roots)
             .iter()

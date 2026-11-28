@@ -1439,4 +1439,24 @@ mod fs_conformance {
         }
         assert_eq!(place.roots().len(), 1, "only /w");
     }
+
+    #[test]
+    fn watch_stream_that_ends_after_one_event_backs_off_and_rescans_once() {
+        let (place, mut f) = fake();
+        let (_w, rx, ws) = watch_on_fake(&place, &mut f, true, "/w/d");
+        let mut id = ws.unwrap();
+        // A helper that sends one event and ends the stream, again and again.
+        for _ in 0..4 {
+            f.evt(id, Event::Fs(FsWire::Created(rr("d/x"))));
+            f.res(id, Err(RpcError::Cancelled));
+            let (next, req) = f.req_past_cancels();
+            assert_eq!(req, Request::Watch);
+            id = next;
+        }
+        let mut rescans = 0;
+        while let Ok(ev) = rx.recv_timeout(Duration::from_millis(300)) {
+            rescans += usize::from(matches!(ev, FsEvent::Rescan(_)));
+        }
+        assert_eq!(rescans, 1, "short-lived streams are one outage");
+    }
 }
