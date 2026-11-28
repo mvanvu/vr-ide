@@ -4,6 +4,7 @@
 mod alt;
 mod attention;
 mod input;
+mod link;
 mod marker;
 mod snapshot;
 mod terminal;
@@ -14,6 +15,7 @@ pub use input::{
     KeyCode, KeyEvent, Modifiers, MouseButton, MouseEvent, MouseKind, encode_key, encode_mouse,
     encode_paste,
 };
+pub use link::{AttachOptions, Foreground, PtyControl, PtyLink, PtySignal};
 pub use terminal::{KILL_GRACE, MAX_PENDING_INPUT, Terminal};
 pub use types::{
     Cell, CellFlags, Color, Cursor, CursorShape, Grid, Modes, Notify, SpawnExtras, SpawnOptions,
