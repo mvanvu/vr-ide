@@ -1,0 +1,28 @@
+---
+source: crates/vr-ide/src/ui/tests/welcome_tests.rs
+expression: t.backend()
+---
+"                                                                                "
+"                                        │                                       "
+"  vr-ide v0.1.0                         │ SYSTEM ─────────────────────────────  "
+"  No folder open                        │ CPU ▃▃▄▂▅▅▅▃▂▅▂▃▂▅▅▃▅▄▄▅▃▅▅▂▃▂▅  37%  "
+"   + Add workspace   shift+f1           │ CORE 0▄ 1▂ 2▅ 3▂ 4▇ 5▃ 6▃ 7▄          "
+"                                        │ RAM ████████░░░░░░ 9.4/15.5 GiB  61%  "
+"  START ──────────────────────────────  │ SWP ██░░░░░░░░░░░░  0.3/2.0 GiB  15%  "
+"  ctrl+p  Go to file                    │ LOAD                  1.42 1.18 0.97  "
+"  f1      Command palette               │ UP                             3d 4h  "
+"  ctrl+e  Explorer                      │                                       "
+"  ctrl+o  Open file                     │ VR-IDE ─────────────────────────────  "
+"  ctrl+`  Terminal                      │ CPU                             1.2%  "
+"  f12     AI panel                      │ RSS                           48 MiB  "
+"  ctrl+q  Quit                          │                                       "
+"                                        │                                       "
+"                                        │                                       "
+"                                        │                                       "
+"                                        │                                       "
+"                                        │                                       "
+"                                        │                                       "
+"                                        │                                       "
+"                                        │                                       "
+"                                        │                                       "
+" No folder open                                                                 "

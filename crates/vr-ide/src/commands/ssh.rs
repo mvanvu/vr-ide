@@ -323,10 +323,10 @@ fn stored_base(app: &App, text: &str) -> Option<PathBuf> {
 /// missing folder is shown and then refused, never swapped for another.
 fn active_base(app: &App) -> PathBuf {
     let file = app.active_doc().and_then(|d| d.path.as_deref());
+    // Without a folder: the home folder, like a new terminal (AC-3).
     file.and_then(|f| app.workspace.root_of(f))
-        .unwrap_or_else(|| app.workspace.primary())
-        .path
-        .clone()
+        .or_else(|| app.workspace.primary())
+        .map_or_else(|| app.work_dir(), |r| r.path.clone())
 }
 
 /// The detail of the `/ssh` window (UI spec S5): for the highlighted row (or what is typed),

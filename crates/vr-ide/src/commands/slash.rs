@@ -727,7 +727,7 @@ fn split_path_arg<'a>(app: &App, arg: &'a str) -> (&'a str, &'a str, PathBuf) {
         None => ("", arg),
     };
     let base = if dir_part.is_empty() {
-        app.active_root().path.clone()
+        app.work_dir()
     } else {
         resolve_arg(app, dir_part)
     };
@@ -1000,7 +1000,9 @@ fn ws_add(app: &mut App, arg: &str) -> Result<(), String> {
 /// Nothing on disk is touched and no tab is closed (W-1).
 fn ws_remove(app: &mut App, arg: &str) -> Result<(), String> {
     let id = if arg.is_empty() {
-        app.active_root().id
+        app.active_root()
+            .ok_or_else(|| "the workspace has no folder to remove".to_string())?
+            .id
     } else {
         let path = resolve_arg(app, arg);
         app.workspace

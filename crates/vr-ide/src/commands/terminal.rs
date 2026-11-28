@@ -513,9 +513,11 @@ fn close_cmd(app: &mut App, _: CmdArgs) -> CmdResult {
 
 /// Where the '+' starts a shell: the active file's root, else the first root whose folder
 /// exists; the active root when none does (the start then fails with a notice). One stat per
-/// click.
+/// click. Without a folder: the home folder (AC-3).
 pub(crate) fn new_tab_dir(app: &App) -> PathBuf {
-    let active = app.active_root().path.clone();
+    let Some(active) = app.active_root().map(|r| r.path.clone()) else {
+        return app.work_dir();
+    };
     if active.is_dir() {
         return active;
     }
@@ -919,7 +921,7 @@ pub(crate) fn replace_term(
 fn restart(app: &mut App) {
     let i = app.terminal.active;
     let output = Arc::new(AtomicBool::new(false));
-    let cwd = app.active_root().path.clone();
+    let cwd = app.work_dir();
     match spawn(app, &output, &cwd) {
         Ok((term, shell)) => replace_term(app, i, term, shell, output),
         Err(e) => app.error(format!("Terminal: {e}")),

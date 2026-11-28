@@ -110,6 +110,9 @@ pub const SPACE_HINT: &str = "space i: edit · space space: commands";
 /// Lines one wheel notch scrolls.
 pub const WHEEL_LINES: usize = 3;
 
+/// What a feature that needs a project folder says while the workspace has none (AC-3).
+pub const NO_FOLDER: &str = "add a workspace folder first (/ws open or /ws add)";
+
 /// Per-tab scroll state.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct View {
@@ -188,6 +191,9 @@ pub struct App {
     /// Go-to-file index (built in the background) and its build in progress.
     pub file_index: Option<vr_fs::FileIndex>,
     pub(crate) index_rx: Option<Receiver<vr_fs::IndexMsg>>,
+    /// An index was asked for (at startup or by go to file), even if there was no folder to
+    /// list yet: the first folder added then builds it.
+    pub(crate) index_wanted: bool,
     /// The "go to file lists the first N files" notice was shown (once per session: the
     /// index is rebuilt on every go-to-file open).
     index_cap_noticed: bool,
@@ -228,9 +234,9 @@ pub struct App {
     /// Files of each root in the go-to-file index, by root name (several roots), counted
     /// once when the index is ready.
     pub root_files: std::collections::HashMap<String, usize>,
-    /// Rows of the welcome screen that open a recent workspace when clicked (screen area,
-    /// index into `recent_workspaces.entries`), from the last frame.
-    pub welcome_hits: Vec<(ratatui::layout::Rect, usize)>,
+    /// What a click on the welcome screen reaches (a recent workspace row, the Add workspace
+    /// button), from the last frame.
+    pub welcome_hits: Vec<(ratatui::layout::Rect, crate::ui::welcome::WelcomeHit)>,
     /// Add Folder / Open Workspace checks running off the UI thread (W-2).
     pub(crate) ws_job: Option<crate::app_workspace::WsJob>,
     /// How long the UI thread waits for such a check before it goes on and the result comes
@@ -271,11 +277,12 @@ impl App {
         settings: Settings,
         clipboard: Box<dyn Clipboard>,
     ) -> App {
-        let mut explorer = Explorer::new(
-            &workspace.primary().path,
-            settings.show_hidden,
-            settings.show_ignored,
-        );
+        // Without a folder the tree has no root: `set_roots` below leaves the explorer empty.
+        let first = workspace
+            .primary()
+            .map(|r| r.path.clone())
+            .unwrap_or_default();
+        let mut explorer = Explorer::new(&first, settings.show_hidden, settings.show_ignored);
         let roots: Vec<(PathBuf, String)> = workspace
             .roots()
             .iter()
@@ -326,6 +333,7 @@ impl App {
             trash: Box::new(vr_fs::SystemTrash),
             file_index: None,
             index_rx: None,
+            index_wanted: false,
             index_cap_noticed: false,
             find: Default::default(),
             search: Default::default(),
@@ -432,19 +440,44 @@ impl App {
             .chars()
             .map(|c| if c.is_control() { '?' } else { c })
             .collect();
+        if label.is_empty() {
+            // No folder (AC-1): the name alone.
+            return "vr-ide".to_string();
+        }
         format!("vr-ide — {label}")
     }
 
-    /// The first root: the explorer's tree (one root: the project root).
-    pub fn root(&self) -> &Path {
-        &self.workspace.primary().path
+    /// The first root: the explorer's tree (one root: the project root); `None` without a
+    /// folder.
+    pub fn root(&self) -> Option<&Path> {
+        self.workspace.primary().map(|r| r.path.as_path())
     }
 
     /// The root of the active file, else the first root (spec W): where a new terminal
-    /// starts and relative paths are taken from.
-    pub fn active_root(&self) -> &Root {
+    /// starts and relative paths are taken from. `None` without a folder (see
+    /// [`App::work_dir`]).
+    pub fn active_root(&self) -> Option<&Root> {
         let file = self.active_doc().and_then(|d| d.path.as_deref());
         self.workspace.active_root(file)
+    }
+
+    /// Where something that needs a folder but not a project runs (a new terminal, a
+    /// relative path): the active root, else the home folder, else `/` (AC-3).
+    pub fn work_dir(&self) -> PathBuf {
+        self.active_root()
+            .map(|r| r.path.clone())
+            .or_else(crate::session::home_dir)
+            .unwrap_or_else(|| PathBuf::from("/"))
+    }
+
+    /// For a feature that only works on a project folder: without a workspace folder it says
+    /// once that one must be added first and gives `true`, so the caller stops (AC-3).
+    pub fn needs_folder(&mut self, what: &str) -> bool {
+        let none = self.workspace.is_empty();
+        if none {
+            self.warn(format!("{what}: {NO_FOLDER}"));
+        }
+        none
     }
 
     /// Startup notice: config warnings, unknown command names in the keymap (AC-5) and,
@@ -765,7 +798,7 @@ impl App {
         if path.is_absolute() {
             crate::workspace::normalize(path)
         } else {
-            crate::workspace::normalize(&self.active_root().path.join(path))
+            crate::workspace::normalize(&self.work_dir().join(path))
         }
     }
 
@@ -1165,7 +1198,10 @@ impl App {
         let covered = self.layout.status.height > 0 && self.layout.editor.height == 0;
         let welcome_drawn = self.docs.is_empty() && !covered;
         if self.monitor.tick(now, welcome_drawn) {
-            self.monitor.branch = self.git.branch_of_root(&self.active_root().path);
+            let branch = self
+                .active_root()
+                .and_then(|r| self.git.branch_of_root(&r.path));
+            self.monitor.branch = branch;
             if self.workspace.is_multi() {
                 self.refresh_root_info();
             }
@@ -1556,19 +1592,29 @@ impl App {
                         }
                     }
                 } else if self.docs.is_empty() && inside(l.editor) {
-                    // The welcome screen: a recent workspace row opens it (W-2).
-                    let hit = self.welcome_hits.iter().find(|(r, _)| {
-                        ev.column >= r.x
-                            && ev.column < r.x + r.width
-                            && ev.row >= r.y
-                            && ev.row < r.y + r.height
-                    });
-                    if let Some(entry) = hit
-                        .and_then(|(_, i)| self.recent_workspaces.entries.get(*i))
-                        .cloned()
-                        && let Err(e) = commands::slash::open_recent_workspace(self, &entry)
-                    {
-                        self.warn(format!("workspace: {e}"));
+                    // The welcome screen: a recent workspace row opens it (W-2); the Add
+                    // workspace button runs its command (AC-2).
+                    use crate::ui::welcome::WelcomeHit;
+                    let hit = self
+                        .welcome_hits
+                        .iter()
+                        .find(|(r, _)| {
+                            ev.column >= r.x
+                                && ev.column < r.x + r.width
+                                && ev.row >= r.y
+                                && ev.row < r.y + r.height
+                        })
+                        .map(|(_, h)| *h);
+                    match hit {
+                        Some(WelcomeHit::AddWorkspace) => self.add_workspace_action(),
+                        Some(WelcomeHit::Recent(i)) => {
+                            if let Some(entry) = self.recent_workspaces.entries.get(i).cloned()
+                                && let Err(e) = commands::slash::open_recent_workspace(self, &entry)
+                            {
+                                self.warn(format!("workspace: {e}"));
+                            }
+                        }
+                        None => {}
                     }
                 } else if inside(l.editor)
                     && let Some(pos) = self.char_at_screen(ev.column, ev.row)
@@ -1759,6 +1805,8 @@ impl App {
                 self.file_index = Some(index);
                 self.count_root_files();
             }
+            // A failure without a reason says nothing the user can act on.
+            Err(e) if e.is_empty() => {}
             Err(e) => self.warn(format!("go to file: {e}")),
         }
         commands::palette::refresh_keeping_selection(self);
@@ -1781,9 +1829,10 @@ impl App {
     }
 
     /// Builds the go-to-file index on a background thread; [`App::drain_index`] takes it.
-    /// A build already running is kept.
+    /// A build already running is kept. Without a folder there is nothing to list.
     pub fn start_index(&mut self) {
-        if self.index_rx.is_some() {
+        self.index_wanted = true;
+        if self.index_rx.is_some() || self.workspace.is_empty() {
             return;
         }
         let (tx, rx) = mpsc::channel();
