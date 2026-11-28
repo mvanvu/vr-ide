@@ -4,7 +4,7 @@ expression: t.backend()
 ---
 " /home/user/DEV/shop                    "
 " v┌ Command Palette ─────────────────┐  "
-"  │> /theme pink                     │  "
+" T│> /theme pink                     │  "
 "  │ /theme: pink is not one of       │  "
 " C│ synthwave, dracula, dark, light  │— "
 " R│ /theme synthwave|dr…  Switch th… │— "

@@ -273,12 +273,13 @@ fn error_kind(e: &RpcError) -> &'static str {
 }
 
 /// The canonical server paths of this connection's open roots, from fs_read's root table (after
-/// the testkit prefix, as `check_cwd` compares them).
+/// the testkit prefix, as `check_cwd` compares them). A root whose folder was replaced since
+/// `OpenRoot` is left out (SEC-R16), so a cwd in it answers `OutsideRoot`.
 pub fn root_paths(ctx: &Ctx) -> Vec<PathBuf> {
     ctx.fs_read
         .roots()
         .iter()
-        .map(|r| r.server_path().to_path_buf())
+        .filter_map(|r| r.server_path_if_unchanged().ok().map(Path::to_path_buf))
         .collect()
 }
 

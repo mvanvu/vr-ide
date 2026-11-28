@@ -78,6 +78,17 @@ impl Root {
         (self.dev, self.ino)
     }
 
+    /// The root's path while it still names the directory `OpenRoot` opened (SEC-R16): a folder
+    /// renamed away and replaced by another at the same path answers `NotFound`.
+    pub fn server_path_if_unchanged(&self) -> Result<&Path, RpcError> {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::metadata(&self.server_path).map_err(|e| crate::dispatch::rpc_io(&e))?;
+        if (meta.dev(), meta.ino()) != (self.dev, self.ino) {
+            return Err(RpcError::NotFound);
+        }
+        Ok(&self.server_path)
+    }
+
     /// Resolves `rel` beneath this root. `allow_outside` follows a link out of the root (reads
     /// the user consented to only); everything else refuses it with `OutsideRoot`.
     pub fn resolve(
