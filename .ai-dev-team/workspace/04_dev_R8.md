@@ -90,3 +90,46 @@ The red runs from before the ENOSPC stop were lost along with the agent's contex
 n-a: BASE-8 (no dependency added or changed) · BASE-9 (no network entry point, query or secret; the boundary check this task adds is the fence, under SEC-R8) · BASE-12, BASE-40 (nothing written outside this repo) · BASE-20 (nothing removed) · BASE-21 (no secret in any output) · BASE-22 (no new env var, key, table or route name) · BASE-23 (each function has one entry path; LocalFs and the free functions are both tested) · BASE-26 (not a rewrite) · BASE-27, BASE-30, BASE-39, BASE-41, BASE-43 (no shared database, demo, schema, login or access rule) · BASE-28 (no third-party code changed) · BASE-29 (no signed-in browser) · BASE-31 (no container) · BASE-33 (relies on no other system's state) · BASE-34 (no blocked step) · BASE-35 (no `USER-n` applies to vr-fs or vr-search internals) · BASE-36 (library crates inside the app scope) · BASE-37 (not a runtime defect fix) · BASE-42 (no test parallelism, timeout or runner setting changed) · BASE-44 (no fake data adapter flow) · BASE-47 (no computed or shown value fixed) · BASE-48 (no machine or account state reported)
 n-a: COST-5 (no browser, dev server or emulator) · COST-6 (no UI sweep or audit) · COST-7 (no API or DOM reading) · COST-11 (no e2e) · COST-12 (leader rule) · COST-14 (no CI or deploy wait) · COST-15, COST-17 (no goldens or snapshots) · COST-18 (no full-suite run) · COST-19, COST-20, COST-21 (qc measurement, re-check and failure-classification rules; no UI checks)
 n-a: UI packs (REAL, EASE, SWEEP): no screen changed
+
+## Round 1
+- 2026-11-28T13:42:05+07:00 start: fix round 1 (QC 1-3, review 4-7) read.
+- 2026-11-28T13:44:22+07:00 red tests written: vr-core tests/fence.rs (safe_replace and document through a folder link, dangling link, resolved checks inside allowed); Cwd guard in the three fence fixtures.
+- 2026-11-28T13:47:54+07:00 red→green: vr-search plan-through-link 1 fail → wired; vr-fs local_fs_through_a_folder_link + check_doc assert 2 fail → wired. Helpers fence::check_resolved / check_resolved_parent used in document, watch, safe_replace, tree (+root), file_index, ops, place::is_dir, project, replace (fence before canonicalize); local copies deleted. Conformance cases added (watch_dirs/unwatch_dirs/unwatch, move folder, copy link, rename onto itself). Note: ran cargo fmt --all once by mistake (BASE-38); status shows only task files changed.
+- 2026-11-28T13:51 related runs and guard green (below).
+
+### Round 1 changes (findings → fix)
+| # | Finding | Fix | Red → green |
+|---|---|---|---|
+| QC1 | safe_replace wrote through `allowed/link` | `fence_both` → `fence::check_resolved_parent` on both names (`crates/vr-core/src/safe_replace.rs`) | `safe_replace_through_a_folder_link_is_refused` FAILED → ok |
+| QC2 | Document open / Save As through a folder link | every `fence::check` in `crates/vr-core/src/document.rs` (DiskStamp::of, save_as, save_as_seen, write_to ×2, load, create_temp, DiskVersion::of_path) → `check_resolved` | vr-core `document_through_a_folder_link_is_refused`, `a_dangling_link_in_an_allowed_dir_is_refused` FAILED → ok; vr-fs `local_fs_through_a_folder_link_is_refused` FAILED (is_dir followed the link; the doc calls were already refused by the vr-core fix) → ok after `place.rs` is_dir → `check_resolved` |
+| QC3 | plan_replace / plan_replace_roots read through a link root | roots and files fenced with `check_resolved` before canonicalize / read (`crates/vr-search/src/replace.rs`); `open_regular` → `check_resolved` (`project.rs`) | `replace_preview_through_a_folder_link_is_refused_before_reading` FAILED → ok |
+| R4 | copied fence-plus-resolved logic | one pair in `crates/vr-core/src/fence.rs`: `check_resolved`, `check_resolved_parent` (shared `resolve_from`: nearest existing ancestor, a dangling or unreadable one refused); used in watch.rs (watch, watch_dir, watch_dirs), tree.rs, file_index.rs, project.rs, replace.rs, ops.rs, safe_replace.rs, document.rs, place.rs; deleted `watch::fence_resolved`, `tree::fenced_dir`, `project::fenced_dir`, the inline watch checks, and the ops parent loop (`ops::fenced` is now a one-line map to `FsOpError`) | covered by the rows above + `resolved_checks_pass_inside_allowed_dirs` (passed at red time: the helpers existed but nothing called them yet) |
+| R5 | tree root not fenced; replace canonicalize before fence | `Tree::children` also `check_resolved(&self.root)`; replace fences first | no red possible for the root check: `dir` must lie under `root`, so a root that resolves outside always makes `dir` refused first (defense in depth, noted) |
+| R6 | relative-path tests could write into the crate | `Cwd` guard in all three fence fixtures (first field: set_current_dir to the tempdir under LOCK, restored on drop) | the existing `rel.txt` / `relative.txt` asserts now look in the tempdir |
+| R7 | conformance gaps; check_doc unasserted | new cases `copy_keeps_a_link_a_link`, `watch_dirs_and_unwatch_follow_the_set` (watch_dirs, unwatch_dirs, unwatch); rename onto itself in `rename_never_replaces`; moving a folder in `move_to_moves_into_a_folder`; vr-fs fence: `check_doc` with state ChangedOnDisk must stay ChangedOnDisk (not read → never InSync) | check_doc assert FAILED (kept InSync from the document's earlier state) → set ChangedOnDisk first, asserted kept. The conformance additions cover behaviour that already worked, so they passed on their first run (a coverage gap, not a defect) |
+
+Reuse note: the `Cwd` guard is a 12-line struct in each of the three fence test binaries. vr-core's own integration tests cannot see `vr_core::testutil` without a Cargo.toml change, which is outside this round.
+
+### Round 1 commands (real output, trimmed; logs in `qa-artifacts/R8/`)
+- red: `cargo test -p vr-core --test fence` → FAILED, 14 passed / 3 failed (safe_replace_through_a_folder_link_is_refused, document_through_a_folder_link_is_refused, a_dangling_link_in_an_allowed_dir_is_refused)
+- red: `cargo test -p vr-search --test fence` → FAILED, 6 passed / 1 failed (replace_preview_through_a_folder_link_is_refused_before_reading)
+- red: `cargo test -p vr-fs --features test-util --test fence` → FAILED, 6 passed / 2 failed (local_fs_through_a_folder_link_is_refused at `!place.is_dir(&link)`, local_fs_refuses_decoy_paths at check_doc left: InSync)
+- green: `run-heavy.sh cargo test -p vr-core` → lib 170 passed / 2 ignored, fence 17 passed (exit 0, `r1-core.log`)
+- green: `cargo test -p vr-fs --features test-util` → lib 72 passed / 1 ignored (2 new conformance cases), fence 8, place 5, racing_writer 2
+- green: `run-heavy.sh cargo test -p vr-search` → lib 43 / 1 ignored, fence 7, racing_writer 2 (exit 0, `r1-search.log`)
+- guard (BASE-25), as written, whole workspace: `run-heavy.sh bash -c 'cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings'` (2026-11-28T13:51:26+07:00, `guard-r1.log`) → `Finished dev profile [unoptimized + debuginfo] target(s) in 46.72s`, `exit=0` (same out-of-scope R1 manifest `unused dependency` warnings as before)
+
+### Round 1 rule compliance (changes from the table above; other rows unchanged)
+| Rule | Status | Evidence |
+|---|---|---|
+| AC-R17 | pass | QC1–QC3 link escapes refused: the red → green rows above |
+| SEC-R8 | pass | every local fs entry point in vr-core / vr-fs / vr-search goes through `check_resolved` or `check_resolved_parent` (R4 row) |
+| D46 | pass | safe_replace write functions resolve the folder of both names (QC1 row) |
+| D47 | pass | `watch_dirs` → `fence::check_resolved`; `watch_dirs_refuses_a_symlink_in_an_allowed_dir_that_leads_out` ok |
+| BASE-3 | pass | red runs listed above; R5 root check and the R7 coverage cases explained |
+| BASE-16 | pass | one helper pair in vr-core fence.rs, local copies deleted; capabilities entry updated |
+| BASE-19 | pass (this round) | progress lines with `date` after each step of Round 1 |
+| BASE-25 | pass | guard line above, exit=0 |
+| BASE-38 | fail | I ran `cargo fmt --all` once (meant to run rustfmt on the changed files). The status shows no file outside the task changed, because the tree was already formatted. Reported, not hidden |
+| BASE-51 | pass | each finding got a test seen failing before its fix (or a stated reason why none can fail), then the related set of the changed files was rerun: vr-core, vr-fs --features test-util, vr-search |
+| COST-9 | pass | nothing left running: both background runs finished; no server, watcher or browser started |
