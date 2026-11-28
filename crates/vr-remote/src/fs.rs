@@ -1,1 +1,1294 @@
-//! Remote file system adapter.
+//! Remote file system adapter: [`RemoteFs`], the [`WorkspaceFs`] of a remote window.
+//!
+//! Every method is a request to the helper; nothing here reads or writes a local file, so a
+//! remote path that also exists on this machine is never touched (SEC-R8). An absolute path is
+//! mapped to `(root, rel)` by the open roots only to pick the root id: whether the file really
+//! lies inside the root is decided by the helper after resolution (SEC-R11, SEC-R12).
+//!
+//! - Open keeps the helper's version token per path; a save sends it as the expected version with
+//!   a fresh 128-bit `save_id`, the size and the sha256 of the bytes (SEC-R14). A save whose
+//!   answer was lost after all bytes were sent is kept and can be re-sent with the same id and
+//!   bytes ([`RemoteFs::resend_lost_saves`], SEC-R15).
+//! - `children` answers within [`fs_cache::LIST_WAIT`] or from the last listing, else
+//!   `WouldBlock`, and announces the late answer as a synthetic `FsEvent::Modified(dir)`.
+//! - A read through a link that leaves the root needs the user's yes for that link path in this
+//!   session ([`RemoteFs::allow_outside`]); the target the helper names is consent text for that
+//!   prompt only and never reaches a log (SEC-R26).
+
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
+use std::fmt;
+use std::io;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::time::{Duration, Instant};
+
+use sha2::{Digest, Sha256};
+use vr_core::{Change, DiskState, DocError, Document, FsEvent, Saved, Transaction, WatchError};
+use vr_fs::ops::{BatchResult, FsOpError};
+use vr_fs::place::{PlaceKind, SaveHow, Seen, WatchSet, WorkspaceFs};
+use vr_fs::tree::{Node, NodeKind, SymlinkTarget};
+use vr_proto::limits::{DELETE_MAX, MAX_DATA, MAX_FILE};
+use vr_proto::msg::{
+    DirEntry, EntryKind, Expect, FileStat, LinkTo, Request, Response, RpcError, Stamp, Token,
+};
+
+use crate::error::RemoteError;
+use crate::fs_cache::{self, Answer, Cache, Key};
+use crate::remote::Remote;
+use crate::session::Item;
+use crate::watch::{self, Hub, OwnSaves};
+
+/// Deadline of a call that moves no file content (stat, hash, create, rename, …).
+pub const CALL_DEADLINE: Duration = Duration::from_secs(10);
+/// Added to [`CALL_DEADLINE`] per started MiB of file content a call moves.
+pub const PER_MIB: Duration = Duration::from_secs(1);
+const MIB: u64 = 1024 * 1024;
+
+/// Why a remote file call failed, carried inside the `io::Error` of a `DocError::Io` or
+/// `FsOpError::Io` so the caller can tell the cases apart ([`failure`]).
+#[derive(Clone, PartialEq, Eq, thiserror::Error)]
+pub enum FsFailure {
+    /// The path lies under no open workspace folder; nothing was sent.
+    #[error("{} is not inside an open remote folder", path.display())]
+    NotInRoot { path: PathBuf },
+    /// The helper refused to follow a link at `path` out of the workspace folder. `target` is
+    /// the link text the helper reported, for the "open it anyway?" prompt only (sanitize it
+    /// before showing it; never log it).
+    #[error("{} is a link that leaves the remote folder", path.display())]
+    OutsideRoot { path: PathBuf, target: Vec<u8> },
+    #[error("{0}")]
+    Remote(RemoteError),
+}
+
+/// Debug shows no link target (SEC-R26): errors end up in logs through `{:?}`.
+impl fmt::Debug for FsFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotInRoot { path } => f.debug_struct("NotInRoot").field("path", path).finish(),
+            Self::OutsideRoot { path, target } => f
+                .debug_struct("OutsideRoot")
+                .field("path", path)
+                .field("target_len", &target.len())
+                .finish(),
+            Self::Remote(RemoteError::Rpc(RpcError::OutsideRoot { target })) => f
+                .debug_struct("Remote(OutsideRoot)")
+                .field("target_len", &target.len())
+                .finish(),
+            Self::Remote(e) => f.debug_tuple("Remote").field(e).finish(),
+        }
+    }
+}
+
+/// The [`FsFailure`] inside an error a [`RemoteFs`] method returned, if any.
+pub fn failure(e: &io::Error) -> Option<&FsFailure> {
+    e.get_ref()?.downcast_ref::<FsFailure>()
+}
+
+/// [`failure`] of a `DocError`.
+pub fn doc_failure(e: &DocError) -> Option<&FsFailure> {
+    match e {
+        DocError::Io(e) => failure(e),
+        _ => None,
+    }
+}
+
+fn kind_of(e: &RemoteError) -> io::ErrorKind {
+    use io::ErrorKind as K;
+    match e {
+        RemoteError::Disconnected => K::NotConnected,
+        RemoteError::Timeout => K::TimedOut,
+        RemoteError::Cancelled => K::Interrupted,
+        RemoteError::Busy => K::ResourceBusy,
+        RemoteError::Overflow => K::OutOfMemory,
+        RemoteError::Invalid(_) => K::InvalidInput,
+        RemoteError::Rpc(r) => match r {
+            RpcError::NotFound => K::NotFound,
+            RpcError::Denied | RpcError::OutsideRoot { .. } => K::PermissionDenied,
+            RpcError::NotDir => K::NotADirectory,
+            RpcError::IsDir => K::IsADirectory,
+            RpcError::Exists => K::AlreadyExists,
+            RpcError::TooLarge { .. } => K::FileTooLarge,
+            RpcError::BadPath | RpcError::NotRegular | RpcError::BadRequest(_) => K::InvalidInput,
+            RpcError::Busy(_) => K::ResourceBusy,
+            RpcError::Unsupported => K::Unsupported,
+            RpcError::Cancelled => K::Interrupted,
+            RpcError::Timeout => K::TimedOut,
+            RpcError::Conflict { .. } | RpcError::ChangedWhileReading => K::Other,
+            RpcError::NoGit
+            | RpcError::GitRefused
+            | RpcError::NoTool
+            | RpcError::Proto { .. }
+            | RpcError::Io { .. } => K::Other,
+        },
+    }
+}
+
+/// `e` as an `io::Error` about `path`. An `OutsideRoot` answer keeps its link target for the
+/// prompt; every other answer keeps its kind.
+pub(crate) fn io_of(e: RemoteError, path: &Path) -> io::Error {
+    let kind = kind_of(&e);
+    let f = match e {
+        RemoteError::Rpc(RpcError::OutsideRoot { target }) => FsFailure::OutsideRoot {
+            path: path.to_path_buf(),
+            target,
+        },
+        e => FsFailure::Remote(e),
+    };
+    io::Error::new(kind, f)
+}
+
+fn doc_err(e: RemoteError, path: &Path) -> DocError {
+    match e {
+        RemoteError::Rpc(RpcError::Denied) => DocError::PermissionDenied(path.to_path_buf()),
+        e => DocError::Io(io_of(e, path)),
+    }
+}
+
+/// `e` of an operation from `from` to `to` (both the same path for a one-path operation).
+fn op_err(e: RemoteError, from: &Path, to: &Path) -> FsOpError {
+    match e {
+        RemoteError::Rpc(RpcError::Exists) => FsOpError::AlreadyExists(to.to_path_buf()),
+        RemoteError::Rpc(RpcError::NotFound) => FsOpError::NotFound(from.to_path_buf()),
+        RemoteError::Rpc(RpcError::OutsideRoot { .. }) => {
+            FsOpError::OutsideRoot(from.to_path_buf())
+        }
+        e => FsOpError::Io {
+            path: from.to_path_buf(),
+            source: io_of(e, from),
+        },
+    }
+}
+
+/// Why a path cannot be named on the wire; nothing was sent.
+#[derive(Debug)]
+pub(crate) enum Unplaced {
+    NotInRoot,
+    BadPath,
+}
+
+impl Unplaced {
+    pub(crate) fn io(&self, p: &Path) -> io::Error {
+        match self {
+            Unplaced::NotInRoot => io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                FsFailure::NotInRoot {
+                    path: p.to_path_buf(),
+                },
+            ),
+            Unplaced::BadPath => io::Error::new(
+                io::ErrorKind::InvalidInput,
+                FsFailure::Remote(RemoteError::Rpc(RpcError::BadPath)),
+            ),
+        }
+    }
+
+    fn doc(&self, p: &Path) -> DocError {
+        DocError::Io(self.io(p))
+    }
+
+    fn op(&self, p: &Path) -> FsOpError {
+        match self {
+            Unplaced::NotInRoot => FsOpError::OutsideRoot(p.to_path_buf()),
+            Unplaced::BadPath => FsOpError::Io {
+                path: p.to_path_buf(),
+                source: self.io(p),
+            },
+        }
+    }
+}
+
+/// One workspace folder opened on the helper. `dev`/`ino` are the helper's first answer, for the
+/// reconnect fence (SEC-R16, R21).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RootInfo {
+    pub id: u32,
+    /// The helper's resolved path; paths below it name files of this root.
+    pub path: PathBuf,
+    pub dev: u64,
+    pub ino: u64,
+}
+
+/// What this place knows about a file it opened or saved.
+#[derive(Debug, Clone)]
+struct DocMeta {
+    token: Option<Token>,
+    max_highlight: u64,
+}
+
+/// A save whose bytes all went out but whose answer never came (link down, deadline).
+#[derive(Clone)]
+struct LostSave {
+    path: PathBuf,
+    expect: Expect,
+    save_id: [u8; 16],
+    bytes: Arc<Vec<u8>>,
+    new_mode: Option<u32>,
+}
+
+/// How a write ended other than with `Written`.
+#[derive(Debug)]
+enum WriteFail {
+    /// The file is not the expected version (`Conflict`, or `Exists` for an `Absent` save).
+    Conflict,
+    Other(DocError),
+}
+
+pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+pub(crate) struct Shared {
+    pub(crate) remote: Remote,
+    roots: Mutex<Vec<RootInfo>>,
+    docs: Mutex<HashMap<PathBuf, DocMeta>>,
+    outside_ok: Mutex<HashSet<PathBuf>>,
+    lost: Mutex<Vec<LostSave>>,
+    cache: Cache,
+    pub(crate) hub: Hub,
+    pub(crate) own: OwnSaves,
+    base: Duration,
+}
+
+impl Shared {
+    /// The deadline of a call that moves `bytes` of file content.
+    fn deadline(&self, bytes: u64) -> Duration {
+        let mib = u32::try_from(bytes.div_ceil(MIB)).unwrap_or(u32::MAX);
+        self.base.saturating_add(PER_MIB.saturating_mul(mib))
+    }
+
+    /// Deadline of a call without file content.
+    pub(crate) fn call_deadline(&self) -> Duration {
+        self.base
+    }
+
+    /// `(root id, rel)` of `p`: the open root with the longest path that `p` lies below.
+    pub(crate) fn locate(&self, p: &Path) -> Result<(u32, Vec<u8>), Unplaced> {
+        if !p.is_absolute() {
+            return Err(Unplaced::NotInRoot);
+        }
+        let roots = lock(&self.roots);
+        let best = roots
+            .iter()
+            .filter(|r| p.starts_with(&r.path))
+            .max_by_key(|r| r.path.components().count())
+            .ok_or(Unplaced::NotInRoot)?;
+        let rest = p
+            .strip_prefix(&best.path)
+            .map_err(|_| Unplaced::NotInRoot)?;
+        Ok((best.id, rel_bytes(rest)?))
+    }
+
+    /// The path a wire `(root, rel)` names, or `None` for an unknown root or a `rel` that breaks
+    /// the wire rule (the server is untrusted, SEC-R7).
+    pub(crate) fn path_of(&self, root: u32, rel: &[u8]) -> Option<PathBuf> {
+        let base = lock(&self.roots)
+            .iter()
+            .find(|r| r.id == root)
+            .map(|r| r.path.clone())?;
+        if rel.is_empty() {
+            return Some(base);
+        }
+        let rel = Path::new(std::ffi::OsStr::from_bytes(rel));
+        let plain = !rel.as_os_str().as_bytes().contains(&0)
+            && rel.components().all(|c| matches!(c, Component::Normal(_)));
+        plain.then(|| base.join(rel))
+    }
+
+    fn meta(&self, p: &Path) -> Option<DocMeta> {
+        lock(&self.docs).get(p).cloned()
+    }
+
+    fn set_token(&self, p: &Path, token: Option<Token>, max_highlight: Option<u64>) {
+        let mut docs = lock(&self.docs);
+        let e = docs.entry(p.to_path_buf()).or_insert(DocMeta {
+            token: None,
+            max_highlight: max_highlight.unwrap_or(u64::MAX),
+        });
+        e.token = token;
+        if let Some(m) = max_highlight {
+            e.max_highlight = m;
+        }
+    }
+
+    fn outside_allowed(&self, p: &Path) -> bool {
+        lock(&self.outside_ok).contains(p)
+    }
+
+    /// `Stat` of `p`.
+    pub(crate) fn stat(&self, p: &Path) -> Result<FileStat, RemoteError> {
+        let (root, rel) = self
+            .locate(p)
+            .map_err(|_| RemoteError::Rpc(RpcError::BadPath))?;
+        match self
+            .remote
+            .call(Request::Stat { root, rel }, self.call_deadline())?
+        {
+            Response::Stat(s) => Ok(s),
+            _ => Err(RemoteError::Disconnected),
+        }
+    }
+}
+
+/// Wire form of a path below a root: components joined by `/`, each a plain name.
+fn rel_bytes(rest: &Path) -> Result<Vec<u8>, Unplaced> {
+    let mut out = Vec::new();
+    for c in rest.components() {
+        let Component::Normal(name) = c else {
+            return Err(Unplaced::BadPath);
+        };
+        if !out.is_empty() {
+            out.push(b'/');
+        }
+        out.extend_from_slice(name.as_bytes());
+    }
+    if out.contains(&0) {
+        return Err(Unplaced::BadPath);
+    }
+    Ok(out)
+}
+
+fn sha256(bytes: &[u8]) -> [u8; 32] {
+    Sha256::digest(bytes).into()
+}
+
+fn fresh_save_id() -> io::Result<[u8; 16]> {
+    let mut b = [0u8; 16];
+    let mut got = 0;
+    while let Some(rest) = b.get_mut(got..) {
+        if rest.is_empty() {
+            break;
+        }
+        got += rustix::rand::getrandom(rest, rustix::rand::GetRandomFlags::empty())?;
+    }
+    Ok(b)
+}
+
+// --- Seen: a token (or "absent") in a fixed byte layout ------------------------------------------
+
+const SEEN_ABSENT: u8 = 0;
+const SEEN_TOKEN: u8 = 1;
+const SEEN_LEN: usize = 1 + 8 + 8 + 8 + 16 + 16 + 4 + 32;
+
+fn seen_of(token: Option<&Token>) -> Seen {
+    let Some(t) = token else {
+        return Seen::remote(vec![SEEN_ABSENT]);
+    };
+    let s = &t.stamp;
+    let mut b = Vec::with_capacity(SEEN_LEN);
+    b.push(SEEN_TOKEN);
+    b.extend_from_slice(&s.dev.to_le_bytes());
+    b.extend_from_slice(&s.ino.to_le_bytes());
+    b.extend_from_slice(&s.size.to_le_bytes());
+    b.extend_from_slice(&s.mtime_ns.to_le_bytes());
+    b.extend_from_slice(&s.ctime_ns.to_le_bytes());
+    b.extend_from_slice(&s.mode.to_le_bytes());
+    b.extend_from_slice(&t.sha256);
+    Seen::remote(b)
+}
+
+fn take<const N: usize>(b: &[u8], at: &mut usize) -> Option<[u8; N]> {
+    let out = b.get(*at..*at + N)?.try_into().ok()?;
+    *at += N;
+    Some(out)
+}
+
+/// The expected version a `Seen` names; a local version or a malformed one is refused.
+fn expect_of(seen: &Seen) -> Result<Expect, DocError> {
+    let bad = || {
+        DocError::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a version of a remote file",
+        ))
+    };
+    let b = seen.as_remote().ok_or_else(bad)?;
+    match b {
+        [SEEN_ABSENT] => Ok(Expect::Absent),
+        [SEEN_TOKEN, ..] if b.len() == SEEN_LEN => {
+            let mut at = 1;
+            let t = (|| {
+                Some(Token {
+                    stamp: Stamp {
+                        dev: u64::from_le_bytes(take(b, &mut at)?),
+                        ino: u64::from_le_bytes(take(b, &mut at)?),
+                        size: u64::from_le_bytes(take(b, &mut at)?),
+                        mtime_ns: i128::from_le_bytes(take(b, &mut at)?),
+                        ctime_ns: i128::from_le_bytes(take(b, &mut at)?),
+                        mode: u32::from_le_bytes(take(b, &mut at)?),
+                    },
+                    sha256: take(b, &mut at)?,
+                })
+            })();
+            t.map(Expect::Token).ok_or_else(bad)
+        }
+        _ => Err(bad()),
+    }
+}
+
+/// A path's index in the caller's list and its name below the root.
+type Indexed = (usize, Vec<u8>);
+
+fn expect_of_token(t: Option<Token>) -> Expect {
+    t.map_or(Expect::Absent, Expect::Token)
+}
+
+// --- the place -------------------------------------------------------------------------------------
+
+/// The workspace file system of one remote window; cheap to clone, shared across threads.
+#[derive(Clone)]
+pub struct RemoteFs {
+    sh: Arc<Shared>,
+}
+
+impl fmt::Debug for RemoteFs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RemoteFs")
+            .field("roots", &lock(&self.sh.roots).len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl RemoteFs {
+    pub fn new(remote: Remote) -> RemoteFs {
+        Self::with_deadline(remote, CALL_DEADLINE)
+    }
+
+    /// Like [`new`](Self::new) with another base deadline (tests shorten it).
+    pub fn with_deadline(remote: Remote, base: Duration) -> RemoteFs {
+        RemoteFs {
+            sh: Arc::new(Shared {
+                remote,
+                roots: Mutex::new(Vec::new()),
+                docs: Mutex::new(HashMap::new()),
+                outside_ok: Mutex::new(HashSet::new()),
+                lost: Mutex::new(Vec::new()),
+                cache: Cache::default(),
+                hub: Hub::default(),
+                own: OwnSaves::default(),
+                base,
+            }),
+        }
+    }
+
+    pub fn remote(&self) -> &Remote {
+        &self.sh.remote
+    }
+
+    /// Opens `path` as a workspace folder on the helper and returns the helper's resolved path
+    /// of it; files of the folder are then named below that path. Opening a folder that is
+    /// already open returns it again.
+    pub fn open_root(&self, path: &Path) -> Result<PathBuf, RemoteError> {
+        let req = Request::OpenRoot {
+            path: path.as_os_str().as_bytes().to_vec(),
+        };
+        let Response::Root {
+            root,
+            real,
+            dev,
+            ino,
+        } = self.sh.remote.call(req, self.sh.call_deadline())?
+        else {
+            return Err(RemoteError::Disconnected);
+        };
+        let real = PathBuf::from(OsString::from_vec(real));
+        let mut roots = lock(&self.sh.roots);
+        if roots.iter().any(|r| r.path == real) {
+            drop(roots);
+            self.close_id(root);
+            return Ok(real);
+        }
+        roots.push(RootInfo {
+            id: root,
+            path: real.clone(),
+            dev,
+            ino,
+        });
+        Ok(real)
+    }
+
+    /// Closes the workspace folder opened as `path` (the path [`open_root`](Self::open_root)
+    /// returned).
+    pub fn close_root(&self, path: &Path) {
+        let id = {
+            let mut roots = lock(&self.sh.roots);
+            let Some(at) = roots.iter().position(|r| r.path == path) else {
+                return;
+            };
+            roots.remove(at).id
+        };
+        self.close_id(id);
+    }
+
+    fn close_id(&self, id: u32) {
+        if let Err(e) = self
+            .sh
+            .remote
+            .call(Request::CloseRoot { root: id }, self.sh.call_deadline())
+        {
+            tracing::debug!(root = id, error = %e, "close root failed");
+        }
+    }
+
+    /// The open workspace folders.
+    pub fn roots(&self) -> Vec<RootInfo> {
+        lock(&self.sh.roots).clone()
+    }
+
+    /// Names and "is a folder" of the entries of the absolute server folder `dir`, for the
+    /// remote folder picker.
+    pub fn browse(&self, dir: &Path, hidden: bool) -> Result<Vec<(OsString, bool)>, RemoteError> {
+        self.sh.remote.browse(dir, hidden)
+    }
+
+    /// Records the user's yes to reading through the link at `path`, which leads out of the
+    /// workspace folder. Asked once per link path: later reads of `path` in this session follow
+    /// the link without asking again. Writes through it stay refused by the helper (SEC-R12).
+    pub fn allow_outside(&self, path: &Path) {
+        lock(&self.sh.outside_ok).insert(path.to_path_buf());
+    }
+
+    pub fn is_outside_allowed(&self, path: &Path) -> bool {
+        self.sh.outside_allowed(path)
+    }
+
+    /// Saves whose answer was lost after all their bytes were sent.
+    pub fn lost_saves(&self) -> usize {
+        lock(&self.sh.lost).len()
+    }
+
+    /// Re-sends every lost save with its own `save_id` and bytes (after a reconnect, SEC-R15):
+    /// the helper applies a save id once, so a save that did land is answered without a second
+    /// write. Every save is reported; one that failed for a passing reason (the link is down
+    /// again, the deadline passed, or the helper is still running that same save: `Busy`)
+    /// stays in the list for the next call, any other outcome removes it.
+    pub fn resend_lost_saves(&self) -> Vec<(PathBuf, Result<(), DocError>)> {
+        let lost = std::mem::take(&mut *lock(&self.sh.lost));
+        lost.into_iter()
+            .map(|l| {
+                let r = self
+                    .send_write(
+                        &l.path,
+                        l.bytes.clone(),
+                        l.expect.clone(),
+                        l.new_mode,
+                        Some(l.save_id),
+                    )
+                    .map(|t| self.sh.set_token(&l.path, Some(t), None))
+                    .map_err(|e| match e {
+                        WriteFail::Conflict => DocError::ChangedOnDisk,
+                        WriteFail::Other(e) => e,
+                    });
+                if let Err(DocError::Io(e)) = &r
+                    && matches!(
+                        e.kind(),
+                        io::ErrorKind::NotConnected
+                            | io::ErrorKind::TimedOut
+                            | io::ErrorKind::ResourceBusy
+                    )
+                {
+                    let mut kept = lock(&self.sh.lost);
+                    // `send_write` already kept it when all bytes went out again.
+                    if !kept.iter().any(|k| k.save_id == l.save_id) {
+                        kept.push(l.clone());
+                    }
+                }
+                (l.path, r)
+            })
+            .collect()
+    }
+
+    /// Opens the watch stream again and re-sends every watched path (after a reconnect).
+    pub fn rearm_watches(&self) -> Result<(), RemoteError> {
+        watch::rearm(&self.sh)
+    }
+
+    // --- reading -----------------------------------------------------------------------------
+
+    /// Reads `p` whole: its bytes and token. `allow` sets `allow_outside` on the request.
+    fn read(&self, p: &Path, allow: bool) -> Result<(Vec<u8>, Token), DocError> {
+        let (root, rel) = self.sh.locate(p).map_err(|u| u.doc(p))?;
+        let mut st = self
+            .sh
+            .remote
+            .open(Request::Read {
+                root,
+                rel,
+                allow_outside: allow,
+                max: MAX_FILE,
+            })
+            .map_err(|e| doc_err(e, p))?;
+        st.set_deadline(Instant::now() + self.sh.deadline(MAX_FILE));
+        let mut bytes = Vec::new();
+        loop {
+            match st.recv().map_err(|e| doc_err(e, p))? {
+                Item::Data(d) => bytes.extend_from_slice(&d),
+                Item::End | Item::Event(_) => {}
+                Item::Done(Response::ReadDone { token, outside }) => {
+                    // A server that followed a link out without being asked, or whose token does
+                    // not cover the bytes it sent, is not believed.
+                    if outside && !allow {
+                        return Err(doc_err(
+                            RemoteError::Rpc(RpcError::OutsideRoot { target: Vec::new() }),
+                            p,
+                        ));
+                    }
+                    if token.sha256 != sha256(&bytes) || token.stamp.size != bytes.len() as u64 {
+                        return Err(doc_err(RemoteError::Rpc(RpcError::ChangedWhileReading), p));
+                    }
+                    return Ok((bytes, token));
+                }
+                Item::Done(_) => return Err(doc_err(RemoteError::Disconnected, p)),
+            }
+        }
+    }
+
+    /// `Hash` of `p`: its token now, `None` when it does not exist.
+    fn hash(&self, p: &Path) -> Result<Option<Token>, DocError> {
+        let (root, rel) = self.sh.locate(p).map_err(|u| u.doc(p))?;
+        match self
+            .sh
+            .remote
+            .call(Request::Hash { root, rel }, self.sh.deadline(MAX_FILE))
+        {
+            Ok(Response::Token(t)) => Ok(Some(t)),
+            Ok(_) => Err(doc_err(RemoteError::Disconnected, p)),
+            Err(RemoteError::Rpc(RpcError::NotFound)) => Ok(None),
+            Err(e) => Err(doc_err(e, p)),
+        }
+    }
+
+    // --- writing -----------------------------------------------------------------------------
+
+    /// One `Write`: the request, the bytes in frames of at most 64 KiB, `End`, the answer. A
+    /// file over the helper's cap is refused here, before anything is sent. An answer that
+    /// comes before all bytes are out (refused at open: `Busy`, `TooLarge`, a conflict) stops
+    /// the sending.
+    fn send_write(
+        &self,
+        p: &Path,
+        bytes: Arc<Vec<u8>>,
+        expect: Expect,
+        new_mode: Option<u32>,
+        save_id: Option<[u8; 16]>,
+    ) -> Result<Token, WriteFail> {
+        let size = bytes.len() as u64;
+        if size > MAX_FILE {
+            return Err(WriteFail::Other(doc_err(
+                RemoteError::Rpc(RpcError::TooLarge {
+                    size,
+                    max: MAX_FILE,
+                }),
+                p,
+            )));
+        }
+        let (root, rel) = self.sh.locate(p).map_err(|u| WriteFail::Other(u.doc(p)))?;
+        let save_id = match save_id {
+            Some(id) => id,
+            None => fresh_save_id().map_err(|e| WriteFail::Other(DocError::Io(e)))?,
+        };
+        let req = Request::Write {
+            root,
+            rel,
+            expect: expect.clone(),
+            save_id,
+            size,
+            sha256: sha256(&bytes),
+            new_mode,
+        };
+        self.sh.own.begin(p);
+        let r = self.write_stream(p, req, &bytes);
+        let stamp = r.as_ref().ok().map(|t| t.stamp);
+        self.sh.own.finish(p, stamp);
+        match r {
+            Ok(t) => Ok(t),
+            Err((fail, all_sent)) => {
+                if all_sent
+                    && let WriteFail::Other(DocError::Io(e)) = &fail
+                    && matches!(
+                        e.kind(),
+                        io::ErrorKind::NotConnected | io::ErrorKind::TimedOut
+                    )
+                {
+                    lock(&self.sh.lost).push(LostSave {
+                        path: p.to_path_buf(),
+                        expect,
+                        save_id,
+                        bytes,
+                        new_mode,
+                    });
+                }
+                Err(fail)
+            }
+        }
+    }
+
+    /// The stream part of [`send_write`]; the flag tells whether all bytes and `End` went out.
+    fn write_stream(
+        &self,
+        p: &Path,
+        req: Request,
+        bytes: &[u8],
+    ) -> Result<Token, (WriteFail, bool)> {
+        let fail = |e: RemoteError, sent: bool| {
+            let f = match e {
+                RemoteError::Rpc(RpcError::Conflict { .. }) => WriteFail::Conflict,
+                RemoteError::Rpc(RpcError::Exists) => WriteFail::Conflict,
+                e => WriteFail::Other(doc_err(e, p)),
+            };
+            (f, sent)
+        };
+        let mut st = self.sh.remote.open(req).map_err(|e| fail(e, false))?;
+        st.set_deadline(Instant::now() + self.sh.deadline(bytes.len() as u64));
+        let early = |item: Item| match item {
+            Item::Done(Response::Written { token }) => Ok(token),
+            _ => Err(fail(RemoteError::Disconnected, false)),
+        };
+        for chunk in bytes.chunks(MAX_DATA) {
+            match st.recv_within(Duration::ZERO) {
+                Ok(None) => {}
+                Ok(Some(item @ Item::Done(_))) => return early(item),
+                Ok(Some(_)) => {}
+                Err(e) => return Err(fail(e, false)),
+            }
+            st.send_data(chunk).map_err(|e| fail(e, false))?;
+        }
+        st.send_end().map_err(|e| fail(e, false))?;
+        loop {
+            match st.recv().map_err(|e| fail(e, true))? {
+                Item::Done(Response::Written { token }) => return Ok(token),
+                Item::Done(_) => return Err(fail(RemoteError::Disconnected, true)),
+                Item::Data(_) | Item::End | Item::Event(_) => {}
+            }
+        }
+    }
+
+    /// Saves `doc`'s bytes to `p` expecting `expect` there; on success the document is saved
+    /// at the revision that was sent and `p` is its path.
+    fn commit(
+        &self,
+        doc: &mut Document,
+        p: &Path,
+        bytes: Arc<Vec<u8>>,
+        rev: u64,
+        expect: Expect,
+    ) -> Result<Saved, WriteFail> {
+        let token = self.send_write(p, bytes, expect, None, None)?;
+        let old = doc.path.clone();
+        let max = old
+            .as_deref()
+            .and_then(|o| self.sh.meta(o))
+            .map(|m| m.max_highlight);
+        if old.as_deref() != Some(p)
+            && let Some(o) = &old
+        {
+            lock(&self.sh.docs).remove(o);
+        }
+        self.sh.set_token(p, Some(token), max);
+        doc.path = Some(p.to_path_buf());
+        doc.mark_saved_at(rev);
+        Ok(Saved::default())
+    }
+
+    /// A save to the document's own path expecting the version it last loaded or saved.
+    /// Like a local save, a file that is gone is recreated, and a file whose bytes are still
+    /// the ones loaded (only touched) is replaced.
+    fn save_own(
+        &self,
+        doc: &mut Document,
+        p: &Path,
+        bytes: Arc<Vec<u8>>,
+        rev: u64,
+    ) -> Result<Saved, DocError> {
+        let mine = self.sh.meta(p).and_then(|m| m.token);
+        let mut expect = expect_of_token(mine);
+        for _ in 0..2 {
+            match self.commit(doc, p, bytes.clone(), rev, expect.clone()) {
+                Ok(s) => return Ok(s),
+                Err(WriteFail::Other(e)) => return Err(e),
+                Err(WriteFail::Conflict) => {}
+            }
+            let now = self.hash(p)?;
+            expect = match (&mine, now) {
+                (Some(_), None) => Expect::Absent,
+                (Some(m), Some(n)) if m.sha256 == n.sha256 => Expect::Token(n),
+                _ => break,
+            };
+        }
+        doc.set_disk_state(DiskState::ChangedOnDisk);
+        Err(DocError::ChangedOnDisk)
+    }
+
+    /// A save expecting exactly `expect` at `p`; a conflict changes nothing.
+    fn save_expecting(
+        &self,
+        doc: &mut Document,
+        p: &Path,
+        bytes: Arc<Vec<u8>>,
+        rev: u64,
+        expect: Expect,
+        own: bool,
+    ) -> Result<Saved, DocError> {
+        match self.commit(doc, p, bytes, rev, expect) {
+            Ok(s) => Ok(s),
+            Err(WriteFail::Other(e)) => Err(e),
+            Err(WriteFail::Conflict) => {
+                if own {
+                    doc.set_disk_state(DiskState::ChangedOnDisk);
+                }
+                Err(DocError::ChangedOnDisk)
+            }
+        }
+    }
+
+    /// Replaces `doc`'s text with `bytes` read from its file, as one undo step (vr-core's
+    /// `reload` for a document whose bytes live on the helper).
+    fn apply_reload(
+        doc: &mut Document,
+        path: &Path,
+        bytes: Vec<u8>,
+        max: u64,
+    ) -> Result<(), DocError> {
+        let fresh = Document::from_bytes(path, bytes, max)?;
+        let text = fresh.buffer.text().to_string();
+        if doc.buffer.text() != text.as_str() {
+            let sel = doc.buffer.selection().clone();
+            let len = doc.buffer.text().len_chars();
+            doc.buffer.break_undo_group();
+            doc.buffer
+                .apply(Transaction::new(vec![Change::new(0, len, text)]).with_selection(sel));
+            doc.buffer.break_undo_group();
+        }
+        doc.line_ending = fresh.line_ending;
+        doc.encoding = fresh.encoding;
+        doc.read_only = fresh.read_only;
+        doc.highlight = fresh.highlight;
+        let rev = doc.buffer.revision();
+        doc.mark_saved_at(rev);
+        Ok(())
+    }
+
+    // --- file operations ---------------------------------------------------------------------
+
+    fn place(&self, p: &Path) -> Result<(u32, Vec<u8>), FsOpError> {
+        self.sh.locate(p).map_err(|u| u.op(p))
+    }
+
+    fn op_call(&self, req: Request, from: &Path, to: &Path) -> Result<(), FsOpError> {
+        match self.sh.remote.call(req, self.sh.call_deadline()) {
+            Ok(_) => Ok(()),
+            Err(e) => Err(op_err(e, from, to)),
+        }
+    }
+
+    fn create(&self, p: &Path, dir: bool) -> Result<(), FsOpError> {
+        let (root, rel) = self.place(p)?;
+        self.op_call(Request::Create { root, rel, dir }, p, p)
+    }
+}
+
+/// `to` is `from` or lies below it, so a copy or move would put a folder into itself.
+fn into_itself(from: &Path, to: &Path) -> bool {
+    to != from && to.starts_with(from)
+}
+
+impl WorkspaceFs for RemoteFs {
+    fn kind(&self) -> PlaceKind {
+        PlaceKind::Remote
+    }
+
+    fn open_doc(
+        &self,
+        path: &Path,
+        max_highlight: u64,
+        allow_outside: bool,
+    ) -> Result<Document, DocError> {
+        if allow_outside {
+            self.allow_outside(path);
+        }
+        let allow = allow_outside || self.sh.outside_allowed(path);
+        let (bytes, token) = self.read(path, allow)?;
+        let doc = Document::from_bytes(path, bytes, max_highlight)?;
+        self.sh.set_token(path, Some(token), Some(max_highlight));
+        Ok(doc)
+    }
+
+    fn save_doc(&self, doc: &mut Document, how: SaveHow<'_>) -> Result<Saved, DocError> {
+        // Read-only documents (non-UTF-8 display decodings) are refused before anything is sent.
+        let bytes = Arc::new(doc.to_bytes()?);
+        let rev = doc.buffer.revision();
+        let own = doc.path.clone().ok_or(DocError::NoPath)?;
+        match how {
+            SaveHow::Checked => self.save_own(doc, &own, bytes, rev),
+            SaveHow::OverwriteSeen(seen) => {
+                let expect = expect_of(seen)?;
+                self.save_expecting(doc, &own, bytes, rev, expect, true)
+            }
+            SaveHow::As(p) if p == own => self.save_own(doc, &own, bytes, rev),
+            SaveHow::As(p) => {
+                let expect = expect_of_token(self.hash(p)?);
+                self.save_expecting(doc, p, bytes, rev, expect, false)
+            }
+            SaveHow::AsSeen(p, seen) if p == own => {
+                let expect = expect_of(seen)?;
+                let mine = expect_of_token(self.sh.meta(&own).and_then(|m| m.token));
+                if expect != mine {
+                    // The user was shown another version than the one this document holds: the
+                    // external-change prompt applies, as for a local own-path Save As.
+                    doc.set_disk_state(DiskState::ChangedOnDisk);
+                    return Err(DocError::ChangedOnDisk);
+                }
+                self.save_expecting(doc, &own, bytes, rev, expect, true)
+            }
+            SaveHow::AsSeen(p, seen) => {
+                let expect = expect_of(seen)?;
+                self.save_expecting(doc, p, bytes, rev, expect, false)
+            }
+        }
+    }
+
+    fn seen(&self, path: &Path) -> Result<Seen, DocError> {
+        Ok(seen_of(self.hash(path)?.as_ref()))
+    }
+
+    fn reload_doc(&self, doc: &mut Document) -> Result<(), DocError> {
+        let path = doc.path.clone().ok_or(DocError::NoPath)?;
+        let max = self.sh.meta(&path).map_or(u64::MAX, |m| m.max_highlight);
+        let (bytes, token) = match self.read(&path, self.sh.outside_allowed(&path)) {
+            Err(DocError::Io(e)) if e.kind() == io::ErrorKind::NotFound => {
+                doc.set_disk_state(DiskState::DeletedOnDisk);
+                return Err(DocError::Io(e));
+            }
+            r => r?,
+        };
+        Self::apply_reload(doc, &path, bytes, max)?;
+        self.sh.set_token(&path, Some(token), Some(max));
+        Ok(())
+    }
+
+    fn check_doc(&self, doc: &mut Document) -> DiskState {
+        let Some(path) = doc.path.clone() else {
+            return doc.disk_state;
+        };
+        let mine = self.sh.meta(&path).and_then(|m| m.token);
+        let state = match (self.hash(&path), mine) {
+            (Ok(None), Some(_)) => DiskState::DeletedOnDisk,
+            (Ok(None), None) => DiskState::InSync,
+            (Ok(Some(now)), Some(m)) if now == m => DiskState::InSync,
+            (Ok(Some(now)), Some(m)) if now.sha256 == m.sha256 => {
+                // Touched, same bytes: the new stamp is the version a save now expects.
+                self.sh.set_token(&path, Some(now), None);
+                DiskState::InSync
+            }
+            (Ok(Some(_)), _) => DiskState::ChangedOnDisk,
+            (Err(_), _) => return doc.disk_state,
+        };
+        doc.set_disk_state(state);
+        state
+    }
+
+    fn children(
+        &self,
+        root: &Path,
+        dir: &Path,
+        hidden: bool,
+        ignored: bool,
+    ) -> io::Result<Vec<Node>> {
+        if dir.components().any(|c| matches!(c, Component::ParentDir)) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{} contains `..`", dir.display()),
+            ));
+        }
+        let below = dir.strip_prefix(root).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{} is outside the project root", dir.display()),
+            )
+        })?;
+        let depth = below.components().count();
+        let (rid, rel) = self.sh.locate(dir).map_err(|u| u.io(dir))?;
+        let key = Key {
+            root: rid,
+            rel,
+            hidden,
+            ignored,
+        };
+        let weak: Weak<Shared> = Arc::downgrade(&self.sh);
+        let announce = dir.to_path_buf();
+        let notify = Box::new(move || {
+            if let Some(sh) = weak.upgrade() {
+                sh.hub.broadcast(FsEvent::Modified(announce));
+            }
+        });
+        let listing = match self
+            .sh
+            .cache
+            .list(&self.sh.remote, key, fs_cache::LIST_WAIT, notify)
+        {
+            Ok(Answer::Fresh(l) | Answer::Stale(l)) => l,
+            Ok(Answer::Pending) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "reading the remote folder",
+                ));
+            }
+            Err(e) => return Err(io_of(e, dir)),
+        };
+        Ok(listing
+            .entries
+            .iter()
+            .map(|e| Node {
+                path: dir.join(std::ffi::OsStr::from_bytes(&e.name)),
+                kind: node_kind(e.kind),
+                ignored: e.ignored,
+                depth,
+            })
+            .collect())
+    }
+
+    fn is_dir(&self, p: &Path) -> bool {
+        matches!(
+            self.sh.stat(p),
+            Ok(FileStat {
+                kind: EntryKind::Dir | EntryKind::Link(LinkTo::Dir),
+                ..
+            })
+        )
+    }
+
+    fn create_file(&self, p: &Path) -> Result<(), FsOpError> {
+        self.create(p, false)
+    }
+
+    fn create_dir(&self, p: &Path) -> Result<(), FsOpError> {
+        self.create(p, true)
+    }
+
+    fn rename(&self, from: &Path, to: &Path) -> Result<(), FsOpError> {
+        if into_itself(from, to) {
+            return Err(FsOpError::IntoItself {
+                from: from.to_path_buf(),
+                to: to.to_path_buf(),
+            });
+        }
+        let (root, f) = self.place(from)?;
+        let (to_root, t) = self.place(to)?;
+        self.op_call(
+            Request::Rename {
+                root,
+                from: f,
+                to_root,
+                to: t,
+            },
+            from,
+            to,
+        )
+    }
+
+    fn copy(&self, from: &Path, to: &Path) -> Result<(), FsOpError> {
+        if into_itself(from, to) {
+            return Err(FsOpError::IntoItself {
+                from: from.to_path_buf(),
+                to: to.to_path_buf(),
+            });
+        }
+        let (root, f) = self.place(from)?;
+        let (to_root, t) = self.place(to)?;
+        self.op_call(
+            Request::Copy {
+                root,
+                from: f,
+                to_root,
+                to: t,
+            },
+            from,
+            to,
+        )
+    }
+
+    fn move_to(&self, from: &Path, dest_dir: &Path) -> Result<PathBuf, FsOpError> {
+        let name = from
+            .file_name()
+            .ok_or_else(|| FsOpError::NoFileName(from.to_path_buf()))?;
+        match self.sh.stat(dest_dir) {
+            Ok(FileStat {
+                kind: EntryKind::Dir | EntryKind::Link(LinkTo::Dir),
+                ..
+            }) => {}
+            Ok(_) | Err(RemoteError::Rpc(RpcError::NotFound | RpcError::BadPath)) => {
+                return Err(FsOpError::NotFound(dest_dir.to_path_buf()));
+            }
+            Err(e) => return Err(op_err(e, dest_dir, dest_dir)),
+        }
+        let to = dest_dir.join(name);
+        self.rename(from, &to)?;
+        Ok(to)
+    }
+
+    fn delete(&self, paths: &[PathBuf]) -> BatchResult {
+        let mut out: Vec<Option<Result<(), FsOpError>>> = paths.iter().map(|_| None).collect();
+        // Index of each path in `paths`, grouped by root in first-seen order.
+        let mut groups: Vec<(u32, Vec<Indexed>)> = Vec::new();
+        for (i, p) in paths.iter().enumerate() {
+            match self.place(p) {
+                Ok((root, rel)) => match groups.iter_mut().find(|g| g.0 == root) {
+                    Some(g) => g.1.push((i, rel)),
+                    None => groups.push((root, vec![(i, rel)])),
+                },
+                Err(e) => {
+                    if let Some(slot) = out.get_mut(i) {
+                        *slot = Some(Err(e));
+                    }
+                }
+            }
+        }
+        for (root, items) in groups {
+            for chunk in items.chunks(DELETE_MAX) {
+                let rels = chunk.iter().map(|(_, r)| r.clone()).collect();
+                let answer = self.sh.remote.call(
+                    Request::Delete { root, rels },
+                    self.sh.deadline(0).saturating_mul(2),
+                );
+                for (n, (i, _)) in chunk.iter().enumerate() {
+                    let p = paths.get(*i).map_or(Path::new(""), PathBuf::as_path);
+                    let r = match &answer {
+                        Ok(Response::Deleted(rs)) => match rs.get(n) {
+                            Some(Ok(())) => Ok(()),
+                            Some(Err(e)) => Err(op_err(RemoteError::Rpc(e.clone()), p, p)),
+                            None => Err(op_err(RemoteError::Disconnected, p, p)),
+                        },
+                        Ok(_) => Err(op_err(RemoteError::Disconnected, p, p)),
+                        Err(e) => Err(op_err(e.clone(), p, p)),
+                    };
+                    if let Some(slot) = out.get_mut(*i) {
+                        *slot = Some(r);
+                    }
+                }
+            }
+        }
+        paths
+            .iter()
+            .zip(out)
+            .map(|(p, r)| {
+                let r = r.unwrap_or_else(|| Err(op_err(RemoteError::Disconnected, p, p)));
+                (p.clone(), r)
+            })
+            .collect()
+    }
+
+    fn watcher(
+        &self,
+        tx: std::sync::mpsc::Sender<FsEvent>,
+    ) -> Result<Box<dyn WatchSet>, WatchError> {
+        Ok(Box::new(watch::new_set(&self.sh, tx)))
+    }
+}
+
+fn node_kind(k: EntryKind) -> NodeKind {
+    match k {
+        EntryKind::Dir => NodeKind::Dir,
+        // FIFOs, sockets and devices are listed as files, as the local tree shows them.
+        EntryKind::File | EntryKind::Other => NodeKind::File,
+        EntryKind::Link(t) => NodeKind::Symlink(match t {
+            LinkTo::File => SymlinkTarget::File,
+            LinkTo::Dir => SymlinkTarget::Dir,
+            LinkTo::Loop => SymlinkTarget::Loop,
+            LinkTo::Broken => SymlinkTarget::Broken,
+        }),
+    }
+}
+
+impl Remote {
+    /// Names and "is a folder" of the entries of the absolute server folder `dir` (links to
+    /// folders count as folders), for the remote folder picker. Mirrors the listing caps.
+    pub fn browse(&self, dir: &Path, hidden: bool) -> Result<Vec<(OsString, bool)>, RemoteError> {
+        let req = Request::Browse {
+            dir: dir.as_os_str().as_bytes().to_vec(),
+            hidden,
+        };
+        let listing = fs_cache::fetch(self, req)?;
+        Ok(listing
+            .entries
+            .into_iter()
+            .map(|e: DirEntry| {
+                let is_dir = matches!(e.kind, EntryKind::Dir | EntryKind::Link(LinkTo::Dir));
+                (OsString::from_vec(e.name), is_dir)
+            })
+            .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn token(n: u8) -> Token {
+        Token {
+            stamp: Stamp {
+                dev: 1,
+                ino: u64::from(n),
+                size: 3,
+                mtime_ns: -5,
+                ctime_ns: i128::MAX,
+                mode: 0o100644,
+            },
+            sha256: [n; 32],
+        }
+    }
+
+    #[test]
+    fn fs_seen_round_trips_a_token_and_absent() {
+        let t = token(9);
+        assert_eq!(expect_of(&seen_of(Some(&t))).unwrap(), Expect::Token(t));
+        assert_eq!(expect_of(&seen_of(None)).unwrap(), Expect::Absent);
+    }
+
+    #[test]
+    fn fs_seen_refuses_local_and_malformed_versions() {
+        for s in [
+            Seen::remote(vec![]),
+            Seen::remote(vec![SEEN_TOKEN; SEEN_LEN - 1]),
+            Seen::remote(vec![7]),
+        ] {
+            assert!(expect_of(&s).is_err(), "{s:?}");
+        }
+    }
+
+    #[test]
+    fn fs_rel_bytes_takes_only_plain_names() {
+        assert_eq!(rel_bytes(Path::new("a/b.txt")).unwrap(), b"a/b.txt");
+        assert_eq!(rel_bytes(Path::new("")).unwrap(), b"");
+        assert!(rel_bytes(Path::new("a/../b")).is_err());
+        assert!(rel_bytes(Path::new("/a")).is_err());
+    }
+
+    #[test]
+    fn fs_failure_debug_hides_the_link_target() {
+        let f = FsFailure::OutsideRoot {
+            path: PathBuf::from("/w/k"),
+            target: b"/home/u/.ssh/id_x".to_vec(),
+        };
+        let d = format!("{f:?} {f}");
+        assert!(!d.contains("id_x"), "{d}");
+        let e = io_of(
+            RemoteError::Rpc(RpcError::OutsideRoot {
+                target: b"/home/u/.ssh/id_x".to_vec(),
+            }),
+            Path::new("/w/k"),
+        );
+        let d = format!("{e:?} {e}");
+        assert!(!d.contains("id_x"), "{d}");
+        assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
+        assert!(
+            matches!(failure(&e), Some(FsFailure::OutsideRoot { target, .. }) if target.ends_with(b"id_x"))
+        );
+    }
+
+    #[test]
+    fn fs_into_itself_is_lexical_and_excludes_the_same_path() {
+        assert!(into_itself(Path::new("/w/d"), Path::new("/w/d/sub/d")));
+        assert!(!into_itself(Path::new("/w/d"), Path::new("/w/d")));
+        assert!(!into_itself(Path::new("/w/d"), Path::new("/w/dd")));
+    }
+}
