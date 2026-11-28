@@ -637,7 +637,7 @@ fn render_picker(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) {
     let empty = app.ai.sessions.is_empty();
     // The folder is asked after the tool (AC-5) when the workspace has several or none, so
     // the title names none before that step.
-    let (lead, folder) = if pk.folders.is_some() {
+    let (lead, folder) = if pk.folders.is_some() && pk.second.is_none() {
         ("Choose a folder", String::new())
     } else if picker::asks_folder(app) && pk.second.is_none() {
         let lead = if empty && pk.back.is_none() {
@@ -689,6 +689,10 @@ fn render_picker(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) {
     };
     if let Some(sec) = &pk.second {
         put(buf, y, area.x + 1, &sec.tool, header);
+        if let Some(a) = &sec.account {
+            let x = area.x + 1 + width_of(&sec.tool) as u16;
+            put(buf, y, x, &format!("@{a}"), account_style(theme));
+        }
         y += 1;
         let tool = app.settings.ai_tools.iter().find(|t| t.name == sec.tool);
         for (i, mode) in sec.modes.iter().enumerate() {

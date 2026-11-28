@@ -6,7 +6,7 @@ expression: t.backend()
 "                                        "
 " New session in /home/user/DEV/vr-ide   "
 "                                        "
-" claude                                 "
+" claude@work                            "
 "   New                                  "
 "   Continue last             --continue "
 "   Choose earlier              --resume "

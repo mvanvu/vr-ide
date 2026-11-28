@@ -1172,6 +1172,7 @@ pub(crate) fn add_folder_picked(
 /// folder is a root. Any other change drops the wait, so a later, unrelated add never starts
 /// a session.
 pub(crate) fn roots_changed(app: &mut App) {
+    refresh_folder_step(app);
     let Some(wait) = app.ai.pending_add.take() else {
         return;
     };
@@ -1187,6 +1188,35 @@ pub(crate) fn roots_changed(app: &mut App) {
     if let Some(root) = root {
         start_new_in(app, &wait.tool, wait.account, &root);
     }
+}
+
+/// An open folder step lists the workspace folders as they are now, keeping the selected
+/// folder (or `+ Add folder…`) when it is still there; a second step on a folder that left
+/// the workspace goes back to the folder step. A session only starts in a workspace folder
+/// (D3: only those are restored).
+fn refresh_folder_step(app: &mut App) {
+    let Some(old) = app.ai.picker.as_ref().and_then(|p| p.folders.clone()) else {
+        return;
+    };
+    let keep = old.folder().cloned();
+    let mut step = picker::FolderStep::build(
+        app,
+        &old.tool,
+        old.account.as_deref(),
+        keep.as_deref().unwrap_or(Path::new("")),
+    );
+    step.new_only = old.new_only;
+    if keep.is_none() {
+        step.selected = step.roots.len();
+    }
+    let roots: Vec<PathBuf> = step.roots.iter().map(|(_, p)| p.clone()).collect();
+    if let Some(p) = &mut app.ai.picker {
+        if p.second.is_some() && !roots.contains(&p.folder) {
+            p.second = None;
+        }
+        p.folders = Some(step);
+    }
+    app.dirty = true;
 }
 
 /// A New session of `tool` on `account` in `root`, in place of the picker.

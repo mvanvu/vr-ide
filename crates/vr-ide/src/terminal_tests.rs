@@ -1189,8 +1189,9 @@ fn a_program_drag_released_outside_the_panel_still_gets_the_release() {
         area.x + 2,
         area.y + 2,
     ));
-    let drag = mouse(MouseEventKind::Drag(MouseButton::Left), 4, 3);
-    app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 2, 3));
+    let drag = mouse(MouseEventKind::Drag(MouseButton::Left), 32, 3);
+    // Right of the welcome AI button (D77), which a click at the left edge would reach.
+    app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 30, 3));
     assert_eq!(app.focus, Focus::Editor);
     assert!(!crate::commands::terminal::handle_mouse(&mut app, &drag));
 }
@@ -1267,8 +1268,8 @@ fn mouse_selection_copies_and_a_click_focuses() {
         y + 1,
     ));
     assert_eq!(clip.contents().as_deref(), Some("ls --color\ndocs"));
-    // A click in the editor area gives it the keys back.
-    app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 5, 3));
+    // A click in the editor area (right of the welcome AI button, D77) gives it the keys back.
+    app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 30, 3));
     assert_eq!(app.focus, Focus::Editor);
 }
 

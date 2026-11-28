@@ -121,6 +121,20 @@ pub enum DialogAction {
 
 pub fn answer(app: &mut App, dialog: Dialog, outcome: Outcome) {
     let Dialog { widget, action } = dialog;
+    // The nested-folder question answered with no replace: a session waiting for that folder
+    // (AI `+ Add folder…`) is not started by a later add.
+    let refused = match (&action, &outcome) {
+        (DialogAction::ReplaceNested(_), Outcome::Chosen(b)) => *b != 0,
+        (DialogAction::ReplaceNestedUnsaved(_), Outcome::Chosen(b)) => *b == 2,
+        (
+            DialogAction::ReplaceNested(_) | DialogAction::ReplaceNestedUnsaved(_),
+            Outcome::Cancelled,
+        ) => true,
+        _ => false,
+    };
+    if refused {
+        app.ai.pending_add = None;
+    }
     match (action, outcome) {
         (_, Outcome::Pending) => {}
         // Every answer, Esc included, gives the replace row its edit mode back.

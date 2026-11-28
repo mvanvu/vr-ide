@@ -225,6 +225,12 @@ fn two_folders_ask_the_folder_after_the_tool() {
     let p = app.ai.picker.as_ref().unwrap();
     assert!(p.second.is_some(), "second step after the folder");
     assert_eq!(p.folder, base.join("api"));
+    // The second step names the folder chosen, not "Choose a folder".
+    let s = lines(&mut app, 120, 40).join("\n");
+    assert!(
+        s.contains("New session in") && s.contains("/api") && !s.contains("Choose a folder"),
+        "{s}"
+    );
     key(&mut app, KeyCode::Esc);
     assert!(step_names(&app).is_some(), "back to the folder step");
     key(&mut app, KeyCode::Down);
@@ -481,4 +487,98 @@ fn the_welcome_ai_button_without_tools_says_what_the_key_says() {
     assert!(clicked.contains("No AI tool found on PATH"), "{clicked}");
     assert_eq!(clicked, keyed);
     assert_eq!(n1, n2);
+}
+
+/// AC-9 (D77): with one or several folders open the welcome START list is headed by the AI
+/// button with its key; a click opens the AI picker (not the panel toggle), at every size.
+#[test]
+fn the_welcome_ai_button_shows_with_folders_too() {
+    for roots in [&["api"][..], &["api", "web"][..]] {
+        for (w, h) in SIZES {
+            let (_d, _base, mut app) = app_with(roots);
+            let s = lines(&mut app, w, h).join("\n");
+            assert!(s.contains("+ AI session"), "{roots:?} {w}x{h}:\n{s}");
+            if w >= 80 {
+                assert!(s.contains("ctrl+f12"), "{roots:?} {w}x{h}:\n{s}");
+            }
+            let (r, _) = *app
+                .welcome_hits
+                .iter()
+                .find(|(_, hit)| *hit == WelcomeHit::AiSession)
+                .unwrap_or_else(|| panic!("{roots:?} {w}x{h}: no AI button"));
+            click(&mut app, r.x + 1, r.y);
+            assert!(
+                app.ai.visible && app.ai.picker.is_some(),
+                "{roots:?} {w}x{h}"
+            );
+            assert_eq!(app.focus, Focus::Ai);
+            close(app);
+        }
+    }
+}
+
+/// Review finding: a folder removed while the folder step is open leaves the step; a second
+/// step on that folder goes back to the folder step. Nothing starts outside the workspace.
+#[test]
+fn the_folder_step_follows_removed_folders() {
+    let (_d, base, mut app) = app_with(&["api", "web"]);
+    new_session(&mut app);
+    select(&mut app, "gemini");
+    key(&mut app, KeyCode::Enter);
+    key(&mut app, KeyCode::Down);
+    let web = app.workspace.roots()[1].id;
+    app.remove_root(web).unwrap();
+    assert_eq!(step_names(&app), Some(vec!["api".into()]));
+    key(&mut app, KeyCode::Enter);
+    assert_eq!(app.ai.sessions.len(), 1, "{:?}", notices(&app));
+    assert_eq!(app.ai.sessions[0].root, base.join("api"));
+
+    let (_d, base, mut app) = app_with(&["api", "web"]);
+    new_session(&mut app);
+    select(&mut app, "claude");
+    key(&mut app, KeyCode::Enter);
+    key(&mut app, KeyCode::Down);
+    key(&mut app, KeyCode::Enter);
+    assert!(app.ai.picker.as_ref().unwrap().second.is_some());
+    let web = app.workspace.roots()[1].id;
+    app.remove_root(web).unwrap();
+    let p = app.ai.picker.as_ref().unwrap();
+    assert!(p.second.is_none(), "back to the folder step");
+    assert_eq!(step_names(&app), Some(vec!["api".into()]));
+    // `+ Add folder…` stays selected across a change.
+    key(&mut app, KeyCode::Down);
+    app.add_root(&base.join("docs")).unwrap();
+    let f = app.ai.picker.as_ref().unwrap().folders.as_ref().unwrap();
+    assert_eq!(f.selected, f.roots.len());
+    close(app);
+}
+
+/// Review finding: a cancelled Replace question drops the wait, so adding that folder later
+/// (and replacing) starts no session nobody asked for.
+#[test]
+fn a_cancelled_replace_drops_the_waiting_session() {
+    let (_d, base, mut app) = app_with(&["api", "web"]);
+    let inner = base.join("api").join("inner");
+    std::fs::create_dir(&inner).unwrap();
+    crate::ai::add_folder_picked(&mut app, "gemini".into(), None, inner.clone());
+    assert!(app.dialog.is_some() && app.ai.pending_add.is_some());
+    key(&mut app, KeyCode::Esc);
+    assert!(app.ai.pending_add.is_none(), "Esc drops the wait");
+    // The Cancel button too.
+    crate::ai::add_folder_picked(&mut app, "gemini".into(), None, inner.clone());
+    key(&mut app, KeyCode::Enter);
+    assert!(app.dialog.is_none());
+    assert!(app.ai.pending_add.is_none(), "Cancel drops the wait");
+    app.run_command("app.palette", CmdArgs::None);
+    typ(&mut app, &format!("/ws add {}", inner.display()));
+    key(&mut app, KeyCode::Enter);
+    key(&mut app, KeyCode::Left);
+    key(&mut app, KeyCode::Enter);
+    assert!(
+        app.workspace.paths().contains(&inner),
+        "{:?}",
+        notices(&app)
+    );
+    assert!(app.ai.sessions.is_empty(), "no session nobody asked for");
+    close(app);
 }
