@@ -1,1 +1,1326 @@
-//! Helper build lookup and hash/size checks.
+//! Helper build lookup and hash/size checks (SEC-R2, local side).
+//!
+//! The sha256 and size of each helper are compiled in by `build.rs` and are the only trust anchor:
+//! a helper file is accepted only when its bytes match them, wherever it was found. Nothing here
+//! reads a hash from a file beside the app, from the server or from the network.
+
+use std::fs::{self, OpenOptions};
+use std::io::Read;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use sha2::{Digest, Sha256};
+
+/// The helper triples a build can carry (`scripts/build-server.sh` builds both).
+pub const TRIPLES: [&str; 2] = ["x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl"];
+
+const HELPER: &str = "vr-server";
+
+/// Where the compiled hashes came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManifestKind {
+    /// No manifest at build time: every connect fails with `NoHelperBuild`.
+    Missing,
+    /// `dist/server/manifest.toml` or `$VR_SERVER_MANIFEST`: local files only, never a download.
+    Dev,
+    /// The committed `server-release.toml` of this crate version: a download is allowed (D34).
+    Release,
+}
+
+/// One helper build as compiled into the app.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompiledBuild {
+    pub triple: &'static str,
+    pub sha256: [u8; 32],
+    pub size: u64,
+}
+
+// Defines MANIFEST_KIND, MANIFEST_ORIGIN and COMPILED.
+include!(concat!(env!("OUT_DIR"), "/helper_builds.rs"));
+
+/// Why a connection could not start. R4 and R33 produce the variants below; the ssh bootstrap
+/// tasks add theirs.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ConnectError {
+    #[error(
+        "this vr-ide build carries no remote helper: build it with scripts/build-server.sh \
+         (needs zig and cargo-zigbuild) and rebuild vr-ide, or install a release build"
+    )]
+    NoHelperBuild,
+    /// Only for a file packaged beside the app; cache and dev `dist/` copies are skipped instead.
+    #[error(
+        "the remote helper packaged with vr-ide (share/vr-ide/server or server/ beside the \
+         binary) does not match this build (packaging error): reinstall with scripts/install.sh"
+    )]
+    HelperFileMismatch,
+    /// `HelperFile::read_verified` found other bytes than the lookup checked.
+    #[error(
+        "the remote helper file {} changed after vr-ide checked it: connect again",
+        path.display()
+    )]
+    HelperFileChanged { path: PathBuf },
+    #[error(
+        "the remote helper is not installed and remote.helper_download is off: turn it on, or \
+         build the helper with scripts/build-server.sh"
+    )]
+    DownloadOff,
+    #[error(
+        "could not download the remote helper ({why}): try again, or build it with \
+         scripts/build-server.sh"
+    )]
+    DownloadFailed { why: String },
+    #[error(
+        "the downloaded remote helper does not match the hash built into vr-ide and was deleted"
+    )]
+    DownloadMismatch,
+    #[error(
+        "downloading the remote helper needs curl: install curl, or build the helper with \
+         scripts/build-server.sh"
+    )]
+    NoCurl,
+    #[error("cancelled")]
+    Cancelled,
+}
+
+pub struct HelperOptions {
+    /// Folder of the running vr-ide binary.
+    pub exe_dir: PathBuf,
+    /// The user's cache folder (`$XDG_CACHE_HOME` or `~/.cache`); downloads go beneath it.
+    pub cache_dir: PathBuf,
+    /// `remote.helper_download`.
+    pub download: bool,
+}
+
+/// A local helper file whose bytes matched the compiled sha256 and size when it was found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HelperFile {
+    pub path: PathBuf,
+    pub sha256: [u8; 32],
+    pub size: u64,
+}
+
+impl HelperFile {
+    /// Reads the file again and checks it against the compiled values. Upload these bytes, never
+    /// the path: the file could have changed since the lookup.
+    pub fn read_verified(&self) -> Result<Vec<u8>, ConnectError> {
+        load(&self.path, &self.sha256, self.size).map_err(|_| ConnectError::HelperFileChanged {
+            path: self.path.clone(),
+        })
+    }
+}
+
+pub fn compiled_builds() -> &'static [CompiledBuild] {
+    COMPILED
+}
+
+pub fn manifest_kind() -> ManifestKind {
+    MANIFEST_KIND
+}
+
+/// `"VR_SERVER_MANIFEST"`, `"dist/server/manifest.toml"`, `"server-release.toml"` or `"none"`.
+pub fn manifest_origin() -> &'static str {
+    MANIFEST_ORIGIN
+}
+
+/// `<crate version>-<first 12 hex of the helper's sha256>`: two helper builds never share a
+/// folder, even while the crate version stays the same.
+pub fn version_id(sha256: &[u8; 32]) -> String {
+    let short: String = sha256[..6].iter().map(|b| format!("{b:02x}")).collect();
+    format!("{}-{short}", env!("CARGO_PKG_VERSION"))
+}
+
+/// `<cache dir>/vr-ide/server/<version id>/<triple>/vr-server`.
+pub fn cache_path(cache_dir: &Path, build: &CompiledBuild) -> PathBuf {
+    cache_dir
+        .join("vr-ide/server")
+        .join(version_id(&build.sha256))
+        .join(build.triple)
+        .join(HELPER)
+}
+
+/// Finds a verified helper for `triple`, in order: `<exe dir>/../share/vr-ide/server/<triple>/`,
+/// `<exe dir>/server/<triple>/`, in debug builds the workspace `dist/server/<triple>/`, then the
+/// download cache, then a download (release hashes only). A packaged file (the first two) that
+/// does not match refuses with `HelperFileMismatch`; a dev `dist/` or cached copy that does not
+/// match is skipped. A path that is not there (or runs through a non-folder) is no candidate.
+pub fn helper_for(
+    triple: &str,
+    opts: &HelperOptions,
+    progress: &dyn Fn(u64, u64),
+    cancel: &AtomicBool,
+) -> Result<HelperFile, ConnectError> {
+    let dev_dist = cfg!(debug_assertions)
+        .then(|| Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../dist/server")));
+    let table = Table {
+        kind: MANIFEST_KIND,
+        builds: COMPILED,
+        dev_dist,
+    };
+    // The download itself (crate::fetch) is wired in by its own task; until then a release build
+    // without a local helper has none to offer.
+    lookup(
+        &table,
+        triple,
+        opts,
+        &|_, _, _, _| Err(ConnectError::NoHelperBuild),
+        progress,
+        cancel,
+    )
+}
+
+/// Fetches `build` to the given path; the caller verifies the result before using it.
+type Downloader<'a> =
+    &'a dyn Fn(&CompiledBuild, &Path, &dyn Fn(u64, u64), &AtomicBool) -> Result<(), ConnectError>;
+
+struct Table<'a> {
+    kind: ManifestKind,
+    builds: &'a [CompiledBuild],
+    dev_dist: Option<&'a Path>,
+}
+
+fn lookup(
+    table: &Table<'_>,
+    triple: &str,
+    opts: &HelperOptions,
+    download: Downloader<'_>,
+    progress: &dyn Fn(u64, u64),
+    cancel: &AtomicBool,
+) -> Result<HelperFile, ConnectError> {
+    let stop = || cancel.load(Ordering::SeqCst);
+    if stop() {
+        return Err(ConnectError::Cancelled);
+    }
+    let build = table
+        .builds
+        .iter()
+        .find(|b| b.triple == triple)
+        .ok_or(ConnectError::NoHelperBuild)?;
+    let found = |path: PathBuf| HelperFile {
+        path,
+        sha256: build.sha256,
+        size: build.size,
+    };
+
+    // (path, packaged): a packaged file that does not match is a broken install and refuses; any
+    // other copy (dev dist/, cache) may simply be stale and is skipped.
+    let mut candidates = Vec::with_capacity(4);
+    if let Some(prefix) = opts.exe_dir.parent() {
+        candidates.push((
+            prefix.join("share/vr-ide/server").join(triple).join(HELPER),
+            true,
+        ));
+    }
+    candidates.push((opts.exe_dir.join("server").join(triple).join(HELPER), true));
+    if let Some(dist) = table.dev_dist {
+        candidates.push((dist.join(triple).join(HELPER), false));
+    }
+    let cached = cache_path(&opts.cache_dir, build);
+    candidates.push((cached.clone(), false));
+    for (path, packaged) in candidates {
+        if stop() {
+            return Err(ConnectError::Cancelled);
+        }
+        match load(&path, &build.sha256, build.size) {
+            Ok(_) => return Ok(found(path)),
+            Err(Bad::Mismatch) if packaged => return Err(ConnectError::HelperFileMismatch),
+            Err(_) => {}
+        }
+    }
+    if table.kind != ManifestKind::Release {
+        return Err(ConnectError::NoHelperBuild);
+    }
+    if !opts.download {
+        return Err(ConnectError::DownloadOff);
+    }
+    if stop() {
+        return Err(ConnectError::Cancelled);
+    }
+    download(build, &cached, progress, cancel)?;
+    match load(&cached, &build.sha256, build.size) {
+        Ok(_) => Ok(found(cached)),
+        Err(_) => {
+            let _ = fs::remove_file(&cached);
+            Err(ConnectError::DownloadMismatch)
+        }
+    }
+}
+
+enum Bad {
+    Absent,
+    Mismatch,
+}
+
+/// Reads a candidate and returns its bytes only when it is a regular file of exactly `size` bytes
+/// whose sha256 is `sha256`. Symlinks are followed (packagers use them); the content decides.
+fn load(path: &Path, sha256: &[u8; 32], size: u64) -> Result<Vec<u8>, Bad> {
+    if let Err(e) = fs::symlink_metadata(path) {
+        // ENOTDIR: a plain file sits where a folder of the path would be (`<bin>/server` being
+        // some other program), so this candidate simply does not exist.
+        return Err(match e.kind() {
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory => Bad::Absent,
+            _ => Bad::Mismatch,
+        });
+    }
+    // O_NONBLOCK: a FIFO planted at the path must not hang the connect.
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32)
+        .open(path)
+        .map_err(|_| Bad::Mismatch)?;
+    let meta = file.metadata().map_err(|_| Bad::Mismatch)?;
+    if !meta.is_file() || meta.len() != size {
+        return Err(Bad::Mismatch);
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(size.min(64 << 20)).unwrap_or(0));
+    file.take(size.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|_| Bad::Mismatch)?;
+    if bytes.len() as u64 != size || <[u8; 32]>::from(Sha256::digest(&bytes)) != *sha256 {
+        return Err(Bad::Mismatch);
+    }
+    Ok(bytes)
+}
+
+// The build script's selection logic, compiled again here so its rules are unit tested.
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "../build.rs"]
+mod build_script;
+
+#[cfg(test)]
+mod tests {
+    use super::build_script as bs;
+    use super::*;
+    use std::cell::Cell;
+    use std::process::Command;
+
+    const X86: &str = "x86_64-unknown-linux-musl";
+    const ARM: &str = "aarch64-unknown-linux-musl";
+
+    fn sha(bytes: &[u8]) -> [u8; 32] {
+        Sha256::digest(bytes).into()
+    }
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    // ---- build script rules ----
+
+    fn raw(triple: &str, sha256: &str, size: i64) -> bs::RawBuild {
+        bs::RawBuild {
+            triple: triple.into(),
+            sha256: sha256.into(),
+            size,
+        }
+    }
+
+    fn manifest(version: Option<&str>, builds: Vec<bs::RawBuild>) -> bs::RawManifest {
+        bs::RawManifest {
+            version: version.map(Into::into),
+            builds,
+        }
+    }
+
+    fn good(version: Option<&str>, fill: char) -> bs::RawManifest {
+        let h: String = std::iter::repeat_n(fill, 64).collect();
+        manifest(version, vec![raw(X86, &h, 10), raw(ARM, &h, 20)])
+    }
+
+    fn ok_files(_: &bs::Build) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn inputs<'a>(
+        env: Option<Result<bs::RawManifest, String>>,
+        dist: Option<Result<bs::RawManifest, String>>,
+        dist_file_ok: &'a dyn Fn(&bs::Build) -> Result<(), String>,
+        release: Option<Result<bs::RawManifest, String>>,
+    ) -> bs::Inputs<'a> {
+        bs::Inputs {
+            env,
+            dist,
+            dist_file_ok,
+            release,
+            pkg_version: "0.1.0",
+        }
+    }
+
+    #[test]
+    fn validate_accepts_both_triples_and_decodes_hex() {
+        let h = format!("ab{}", "0".repeat(62));
+        let builds = bs::validate(&manifest(None, vec![raw(X86, &h, 7), raw(ARM, &h, 8)])).unwrap();
+        assert_eq!(builds.len(), 2);
+        assert_eq!(builds[0].triple, X86);
+        assert_eq!(builds[0].sha256[0], 0xab);
+        assert_eq!(builds[1].size, 8);
+    }
+
+    #[test]
+    fn validate_rejects_bad_entries() {
+        let h = "a".repeat(64);
+        let cases = [
+            manifest(None, vec![raw("x86_64-unknown-linux-gnu", &h, 1)]),
+            manifest(None, vec![raw(X86, &"A".repeat(64), 1)]),
+            manifest(None, vec![raw(X86, &"a".repeat(63), 1)]),
+            manifest(None, vec![raw(X86, &"g".repeat(64), 1)]),
+            manifest(None, vec![raw(X86, &h, 0)]),
+            manifest(None, vec![raw(X86, &h, -5)]),
+            manifest(None, vec![raw(X86, &h, 1), raw(X86, &h, 1)]),
+        ];
+        for m in cases {
+            assert!(bs::validate(&m).is_err(), "accepted {m:?}");
+        }
+    }
+
+    #[test]
+    fn env_manifest_wins_and_never_allows_download() {
+        let c = bs::decide(inputs(
+            Some(Ok(good(None, 'e'))),
+            Some(Ok(good(None, 'd'))),
+            &ok_files,
+            Some(Ok(good(Some("0.1.0"), 'r'))),
+        ))
+        .unwrap();
+        assert_eq!(c.kind, bs::Kind::Dev);
+        assert_eq!(c.origin, "VR_SERVER_MANIFEST");
+        assert_eq!(c.builds[0].sha256, [0xee; 32]);
+    }
+
+    #[test]
+    fn broken_env_or_dist_manifest_fails_the_build() {
+        assert!(bs::decide(inputs(Some(Err("bad".into())), None, &ok_files, None)).is_err());
+        let bad_hash = manifest(None, vec![raw(X86, "zz", 1)]);
+        assert!(bs::decide(inputs(Some(Ok(bad_hash.clone())), None, &ok_files, None)).is_err());
+        assert!(bs::decide(inputs(None, Some(Err("bad".into())), &ok_files, None)).is_err());
+        assert!(bs::decide(inputs(None, Some(Ok(bad_hash)), &ok_files, None)).is_err());
+    }
+
+    #[test]
+    fn dist_manifest_comes_before_the_release_manifest() {
+        let c = bs::decide(inputs(
+            None,
+            Some(Ok(good(None, 'd'))),
+            &ok_files,
+            Some(Ok(good(Some("0.1.0"), 'r'))),
+        ))
+        .unwrap();
+        assert_eq!(c.kind, bs::Kind::Dev);
+        assert_eq!(c.origin, "dist/server/manifest.toml");
+        assert_eq!(c.builds[1].sha256, [0xdd; 32]);
+    }
+
+    #[test]
+    fn stale_dist_files_fall_through_to_the_release_manifest_with_a_warning() {
+        let stale = |_: &bs::Build| Err("size differs".to_string());
+        let c = bs::decide(inputs(
+            None,
+            Some(Ok(good(None, 'd'))),
+            &stale,
+            Some(Ok(good(Some("0.1.0"), 'c'))),
+        ))
+        .unwrap();
+        assert_eq!(c.kind, bs::Kind::Release);
+        assert_eq!(c.builds[0].sha256, [0xcc; 32]);
+        assert!(
+            c.warnings.iter().any(|w| w.contains("size differs")),
+            "{:?}",
+            c.warnings
+        );
+    }
+
+    #[test]
+    fn release_manifest_counts_only_for_the_same_version() {
+        let c = bs::decide(inputs(
+            None,
+            None,
+            &ok_files,
+            Some(Ok(good(Some("0.1.0"), 'a'))),
+        ))
+        .unwrap();
+        assert_eq!(c.kind, bs::Kind::Release);
+        assert_eq!(c.origin, "server-release.toml");
+
+        let other = bs::decide(inputs(
+            None,
+            None,
+            &ok_files,
+            Some(Ok(good(Some("0.0.9"), 'a'))),
+        ))
+        .unwrap();
+        assert_eq!(other.kind, bs::Kind::Missing);
+        assert!(other.builds.is_empty());
+        assert!(
+            other.warnings.iter().any(|w| w.contains("0.0.9")),
+            "{:?}",
+            other.warnings
+        );
+
+        let unversioned =
+            bs::decide(inputs(None, None, &ok_files, Some(Ok(good(None, 'a'))))).unwrap();
+        assert_eq!(unversioned.kind, bs::Kind::Missing);
+        assert!(unversioned.builds.is_empty());
+    }
+
+    #[test]
+    fn broken_release_manifest_of_this_version_fails_the_build() {
+        let bad = manifest(Some("0.1.0"), vec![raw(X86, "00", 1)]);
+        assert!(bs::decide(inputs(None, None, &ok_files, Some(Ok(bad)))).is_err());
+        assert!(bs::decide(inputs(None, None, &ok_files, Some(Err("syntax".into())))).is_err());
+    }
+
+    #[test]
+    fn no_manifest_gives_an_empty_table() {
+        let c = bs::decide(inputs(None, None, &ok_files, None)).unwrap();
+        assert_eq!(c.kind, bs::Kind::Missing);
+        assert!(c.builds.is_empty());
+    }
+
+    #[test]
+    fn dist_equal_to_this_versions_release_counts_as_release() {
+        // An app built in the checkout right after `--release` must be able to download.
+        let c = bs::decide(inputs(
+            None,
+            Some(Ok(good(None, 'b'))),
+            &ok_files,
+            Some(Ok(good(Some("0.1.0"), 'b'))),
+        ))
+        .unwrap();
+        assert_eq!(c.kind, bs::Kind::Release);
+        assert_eq!(c.origin, "server-release.toml");
+        // Same hashes but listed for another version: still a dev build.
+        let c = bs::decide(inputs(
+            None,
+            Some(Ok(good(None, 'b'))),
+            &ok_files,
+            Some(Ok(good(Some("0.0.9"), 'b'))),
+        ))
+        .unwrap();
+        assert_eq!(c.kind, bs::Kind::Dev);
+        // Only one of the two triples released: not equal, still a dev build.
+        let mut partial = good(Some("0.1.0"), 'b');
+        partial.builds.pop();
+        let c = bs::decide(inputs(
+            None,
+            Some(Ok(good(None, 'b'))),
+            &ok_files,
+            Some(Ok(partial)),
+        ))
+        .unwrap();
+        assert_eq!(c.kind, bs::Kind::Dev);
+    }
+
+    #[test]
+    fn dist_can_be_switched_off_for_an_install_without_zig() {
+        use std::ffi::OsStr;
+        assert!(bs::use_dist(true, None));
+        assert!(bs::use_dist(true, Some(OsStr::new(""))));
+        assert!(!bs::use_dist(true, Some(OsStr::new("1"))));
+        assert!(!bs::use_dist(false, None));
+    }
+
+    #[test]
+    fn dist_counts_only_inside_the_git_checkout() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join("Cargo.toml"), "[workspace]\nmembers = []\n").unwrap();
+        assert!(!bs::in_checkout(root), "no .git yet");
+        fs::write(root.join(".git"), "gitdir: /elsewhere\n").unwrap();
+        assert!(bs::in_checkout(root), ".git file of a worktree");
+        fs::remove_file(root.join(".git")).unwrap();
+        fs::create_dir(root.join(".git")).unwrap();
+        assert!(bs::in_checkout(root));
+        fs::write(root.join("Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
+        assert!(!bs::in_checkout(root), "not a workspace manifest");
+    }
+
+    #[test]
+    fn render_writes_kind_origin_and_every_byte() {
+        let mut h = [0u8; 32];
+        h[0] = 0xab;
+        h[31] = 0x01;
+        let c = bs::Chosen {
+            kind: bs::Kind::Release,
+            origin: "server-release.toml",
+            builds: vec![bs::Build {
+                triple: X86.into(),
+                sha256: h,
+                size: 42,
+            }],
+            warnings: vec![],
+        };
+        let code = bs::render(&c);
+        assert!(code.contains("ManifestKind::Release"), "{code}");
+        assert!(code.contains("\"server-release.toml\""), "{code}");
+        assert!(code.contains(X86), "{code}");
+        assert!(code.contains("size: 42"), "{code}");
+        assert!(code.contains("0xab, 0x00"), "{code}");
+        assert!(code.contains("0x01]"), "{code}");
+    }
+
+    // ---- compiled table ----
+
+    #[test]
+    fn compiled_table_is_well_formed() {
+        let builds = compiled_builds();
+        for b in builds {
+            assert!(TRIPLES.contains(&b.triple), "{}", b.triple);
+            assert!(b.size > 0);
+        }
+        if manifest_kind() == ManifestKind::Missing {
+            assert!(builds.is_empty());
+        }
+    }
+
+    #[test]
+    fn compiled_dev_hashes_match_the_dist_files() {
+        if manifest_origin() != "dist/server/manifest.toml" {
+            eprintln!("skip: compiled from {}", manifest_origin());
+            return;
+        }
+        let dist = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../dist/server");
+        for b in compiled_builds() {
+            let bytes = fs::read(dist.join(b.triple).join("vr-server")).unwrap();
+            assert_eq!(bytes.len() as u64, b.size, "{}", b.triple);
+            assert_eq!(sha(&bytes), b.sha256, "{}", b.triple);
+        }
+    }
+
+    // ---- lookup ----
+
+    struct Fixture {
+        _dir: tempfile::TempDir,
+        root: PathBuf,
+        opts: HelperOptions,
+        build: CompiledBuild,
+        bytes: Vec<u8>,
+    }
+
+    impl Fixture {
+        fn new(download: bool) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().to_path_buf();
+            let bytes = b"\x7fELF pretend helper".to_vec();
+            let build = CompiledBuild {
+                triple: X86,
+                sha256: sha(&bytes),
+                size: bytes.len() as u64,
+            };
+            fs::create_dir_all(root.join("bin")).unwrap();
+            let opts = HelperOptions {
+                exe_dir: root.join("bin"),
+                cache_dir: root.join("cache"),
+                download,
+            };
+            Fixture {
+                _dir: dir,
+                root,
+                opts,
+                build,
+                bytes,
+            }
+        }
+
+        fn share(&self) -> PathBuf {
+            self.root
+                .join("share/vr-ide/server")
+                .join(X86)
+                .join("vr-server")
+        }
+
+        fn beside(&self) -> PathBuf {
+            self.root.join("bin/server").join(X86).join("vr-server")
+        }
+
+        fn cache(&self) -> PathBuf {
+            cache_path(&self.opts.cache_dir, &self.build)
+        }
+
+        fn put(&self, path: &Path, bytes: &[u8]) {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, bytes).unwrap();
+        }
+
+        fn run(
+            &self,
+            kind: ManifestKind,
+            dev_dist: Option<&Path>,
+        ) -> Result<HelperFile, ConnectError> {
+            self.run_with(kind, dev_dist, &|_, _, _, _| {
+                panic!("download not expected")
+            })
+        }
+
+        fn run_with(
+            &self,
+            kind: ManifestKind,
+            dev_dist: Option<&Path>,
+            download: Downloader<'_>,
+        ) -> Result<HelperFile, ConnectError> {
+            let builds = [self.build];
+            let table = Table {
+                kind,
+                builds: &builds,
+                dev_dist,
+            };
+            lookup(
+                &table,
+                X86,
+                &self.opts,
+                download,
+                &|_, _| {},
+                &AtomicBool::new(false),
+            )
+        }
+    }
+
+    #[test]
+    fn version_id_is_crate_version_and_twelve_hex() {
+        let mut h = [0u8; 32];
+        h[0] = 0xde;
+        h[5] = 0xff;
+        assert_eq!(
+            version_id(&h),
+            format!("{}-de00000000ff", env!("CARGO_PKG_VERSION"))
+        );
+    }
+
+    #[test]
+    fn cache_path_follows_the_data_model() {
+        let b = CompiledBuild {
+            triple: ARM,
+            sha256: [0x11; 32],
+            size: 3,
+        };
+        let p = cache_path(Path::new("/c"), &b);
+        let want = format!("/c/vr-ide/server/{}/{ARM}/vr-server", version_id(&b.sha256));
+        assert_eq!(p, PathBuf::from(want));
+    }
+
+    #[test]
+    fn share_dir_beside_the_bin_dir_comes_first() {
+        let f = Fixture::new(false);
+        f.put(&f.share(), &f.bytes);
+        f.put(&f.beside(), &f.bytes);
+        let got = f.run(ManifestKind::Dev, None).unwrap();
+        assert_eq!(got.path, f.share());
+        assert_eq!(got.sha256, f.build.sha256);
+        assert_eq!(got.size, f.build.size);
+    }
+
+    #[test]
+    fn server_dir_beside_the_exe_is_second() {
+        let f = Fixture::new(false);
+        f.put(&f.beside(), &f.bytes);
+        assert_eq!(f.run(ManifestKind::Dev, None).unwrap().path, f.beside());
+    }
+
+    #[test]
+    fn dev_dist_is_third() {
+        let f = Fixture::new(false);
+        let dist = f.root.join("dist/server");
+        f.put(&dist.join(X86).join("vr-server"), &f.bytes);
+        let got = f.run(ManifestKind::Dev, Some(&dist)).unwrap();
+        assert_eq!(got.path, dist.join(X86).join("vr-server"));
+    }
+
+    #[test]
+    fn a_plain_file_named_server_beside_the_exe_is_no_candidate() {
+        let f = Fixture::new(false);
+        // e.g. ~/.local/bin holds vr-ide and an unrelated program called `server`.
+        fs::write(f.root.join("bin/server"), b"#!/bin/sh\n").unwrap();
+        fs::write(f.root.join("share"), b"not a folder").unwrap();
+        assert_eq!(
+            f.run(ManifestKind::Release, None),
+            Err(ConnectError::DownloadOff)
+        );
+        f.put(&f.cache(), &f.bytes);
+        assert_eq!(f.run(ManifestKind::Release, None).unwrap().path, f.cache());
+    }
+
+    #[test]
+    fn a_stale_dev_dist_is_skipped_like_the_cache() {
+        let f = Fixture::new(false);
+        let dist = f.root.join("dist/server");
+        f.put(&dist.join(X86).join("vr-server"), b"an older helper build");
+        assert_eq!(
+            f.run(ManifestKind::Release, Some(&dist)),
+            Err(ConnectError::DownloadOff)
+        );
+        f.put(&f.cache(), &f.bytes);
+        assert_eq!(
+            f.run(ManifestKind::Release, Some(&dist)).unwrap().path,
+            f.cache()
+        );
+        let file_dist = f.root.join("dist-file");
+        fs::write(&file_dist, b"x").unwrap();
+        assert_eq!(
+            f.run(ManifestKind::Release, Some(&file_dist)).unwrap().path,
+            f.cache()
+        );
+    }
+
+    #[test]
+    fn tampered_or_truncated_file_beside_the_app_refuses() {
+        let f = Fixture::new(true);
+        // A good copy further down the list must not rescue a bad packaged file.
+        f.put(&f.beside(), &f.bytes);
+        let mut tampered = f.bytes.clone();
+        tampered[5] ^= 1;
+        f.put(&f.share(), &tampered);
+        assert_eq!(
+            f.run(ManifestKind::Release, None),
+            Err(ConnectError::HelperFileMismatch)
+        );
+        f.put(&f.share(), &f.bytes[..f.bytes.len() - 1]);
+        assert_eq!(
+            f.run(ManifestKind::Release, None),
+            Err(ConnectError::HelperFileMismatch)
+        );
+        let mut longer = f.bytes.clone();
+        longer.push(0);
+        f.put(&f.share(), &longer);
+        assert_eq!(
+            f.run(ManifestKind::Release, None),
+            Err(ConnectError::HelperFileMismatch)
+        );
+    }
+
+    #[test]
+    fn non_regular_candidate_refuses_without_blocking() {
+        let f = Fixture::new(false);
+        fs::create_dir_all(f.share().parent().unwrap()).unwrap();
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            f.share(),
+            rustix::fs::FileType::Fifo,
+            rustix::fs::Mode::from_raw_mode(0o600),
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            f.run(ManifestKind::Dev, None),
+            Err(ConnectError::HelperFileMismatch)
+        );
+        fs::remove_file(f.share()).unwrap();
+        fs::create_dir_all(f.share()).unwrap();
+        assert_eq!(
+            f.run(ManifestKind::Dev, None),
+            Err(ConnectError::HelperFileMismatch)
+        );
+    }
+
+    #[test]
+    fn symlinked_candidate_is_judged_by_its_content() {
+        let f = Fixture::new(false);
+        let real = f.root.join("real-helper");
+        fs::write(&real, &f.bytes).unwrap();
+        fs::create_dir_all(f.share().parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&real, f.share()).unwrap();
+        assert_eq!(f.run(ManifestKind::Dev, None).unwrap().path, f.share());
+        fs::write(&real, b"other bytes!!!!!!!!!!").unwrap();
+        assert_eq!(
+            f.run(ManifestKind::Dev, None),
+            Err(ConnectError::HelperFileMismatch)
+        );
+    }
+
+    #[test]
+    fn verified_cache_copy_is_used_and_a_bad_one_is_skipped() {
+        let f = Fixture::new(false);
+        f.put(&f.cache(), &f.bytes);
+        assert_eq!(f.run(ManifestKind::Release, None).unwrap().path, f.cache());
+        f.put(&f.cache(), b"corrupt");
+        assert_eq!(
+            f.run(ManifestKind::Release, None),
+            Err(ConnectError::DownloadOff)
+        );
+    }
+
+    #[test]
+    fn dev_hashes_never_download() {
+        let f = Fixture::new(true);
+        assert_eq!(
+            f.run(ManifestKind::Dev, None),
+            Err(ConnectError::NoHelperBuild)
+        );
+        assert_eq!(
+            f.run(ManifestKind::Missing, None),
+            Err(ConnectError::NoHelperBuild)
+        );
+    }
+
+    #[test]
+    fn release_hash_without_a_file_and_download_off_says_so() {
+        let f = Fixture::new(false);
+        assert_eq!(
+            f.run(ManifestKind::Release, None),
+            Err(ConnectError::DownloadOff)
+        );
+    }
+
+    #[test]
+    fn release_download_lands_in_the_cache_and_is_verified_again() {
+        let f = Fixture::new(true);
+        let calls = Cell::new(0);
+        let good = |b: &CompiledBuild, dest: &Path, _: &dyn Fn(u64, u64), _: &AtomicBool| {
+            calls.set(calls.get() + 1);
+            assert_eq!(b.sha256, f.build.sha256);
+            assert_eq!(dest, f.cache());
+            f.put(dest, &f.bytes);
+            Ok(())
+        };
+        let got = f.run_with(ManifestKind::Release, None, &good).unwrap();
+        assert_eq!((got.path, calls.get()), (f.cache(), 1));
+
+        let f = Fixture::new(true);
+        let liar = |_: &CompiledBuild, dest: &Path, _: &dyn Fn(u64, u64), _: &AtomicBool| {
+            f.put(dest, b"not the helper");
+            Ok(())
+        };
+        assert_eq!(
+            f.run_with(ManifestKind::Release, None, &liar),
+            Err(ConnectError::DownloadMismatch)
+        );
+        assert!(!f.cache().exists(), "an unverified download is never kept");
+
+        let failing = |_: &CompiledBuild, _: &Path, _: &dyn Fn(u64, u64), _: &AtomicBool| {
+            Err(ConnectError::DownloadFailed {
+                why: "offline".into(),
+            })
+        };
+        assert_eq!(
+            f.run_with(ManifestKind::Release, None, &failing),
+            Err(ConnectError::DownloadFailed {
+                why: "offline".into()
+            })
+        );
+    }
+
+    #[test]
+    fn unknown_triple_or_empty_table_has_no_build() {
+        let f = Fixture::new(true);
+        let builds = [f.build];
+        let table = Table {
+            kind: ManifestKind::Release,
+            builds: &builds,
+            dev_dist: None,
+        };
+        let no_dl: Downloader<'_> = &|_, _, _, _| panic!("download not expected");
+        let r = lookup(
+            &table,
+            ARM,
+            &f.opts,
+            no_dl,
+            &|_, _| {},
+            &AtomicBool::new(false),
+        );
+        assert_eq!(r, Err(ConnectError::NoHelperBuild));
+        let empty = Table {
+            kind: ManifestKind::Missing,
+            builds: &[],
+            dev_dist: None,
+        };
+        let r = lookup(
+            &empty,
+            X86,
+            &f.opts,
+            no_dl,
+            &|_, _| {},
+            &AtomicBool::new(false),
+        );
+        assert_eq!(r, Err(ConnectError::NoHelperBuild));
+    }
+
+    #[test]
+    fn cancel_stops_the_lookup() {
+        let f = Fixture::new(true);
+        f.put(&f.share(), &f.bytes);
+        let builds = [f.build];
+        let table = Table {
+            kind: ManifestKind::Release,
+            builds: &builds,
+            dev_dist: None,
+        };
+        let cancel = AtomicBool::new(false);
+        cancel.store(true, Ordering::SeqCst);
+        let r = lookup(
+            &table,
+            X86,
+            &f.opts,
+            &|_, _, _, _| unreachable!(),
+            &|_, _| {},
+            &cancel,
+        );
+        assert_eq!(r, Err(ConnectError::Cancelled));
+    }
+
+    #[test]
+    fn read_verified_returns_the_checked_bytes_and_refuses_a_swap() {
+        let f = Fixture::new(false);
+        f.put(&f.share(), &f.bytes);
+        let file = f.run(ManifestKind::Dev, None).unwrap();
+        assert_eq!(file.read_verified().unwrap(), f.bytes);
+        let mut swapped = f.bytes.clone();
+        swapped[0] = b'#';
+        f.put(&f.share(), &swapped);
+        assert_eq!(
+            file.read_verified(),
+            Err(ConnectError::HelperFileChanged { path: f.share() })
+        );
+        let text = file.read_verified().unwrap_err().to_string();
+        assert!(text.contains(&*f.share().to_string_lossy()), "{text}");
+        assert!(!text.contains("reinstall"), "{text}");
+    }
+
+    #[test]
+    fn messages_say_how_to_get_the_helper() {
+        let no_build = ConnectError::NoHelperBuild.to_string();
+        assert!(no_build.contains("scripts/build-server.sh"), "{no_build}");
+        let off = ConnectError::DownloadOff.to_string();
+        assert!(off.contains("remote.helper_download"), "{off}");
+        assert!(off.contains("scripts/build-server.sh"), "{off}");
+        let failed = ConnectError::DownloadFailed {
+            why: "timeout".into(),
+        }
+        .to_string();
+        assert!(
+            failed.contains("timeout") && failed.contains("scripts/build-server.sh"),
+            "{failed}"
+        );
+    }
+
+    // ---- scripts/build-server.sh --check ----
+
+    fn script() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/build-server.sh")
+    }
+
+    struct Dist {
+        _dir: tempfile::TempDir,
+        dist: PathBuf,
+        release_manifest: PathBuf,
+    }
+
+    fn dist_with_both() -> Dist {
+        let dir = tempfile::tempdir().unwrap();
+        let dist = dir.path().join("dist");
+        let mut manifest = String::from("# test\n");
+        let mut release = String::from("version = \"0.1.0\"\n");
+        let mut sums = String::new();
+        fs::create_dir_all(dist.join("release")).unwrap();
+        for (t, body) in [(X86, &b"x86 helper"[..]), (ARM, &b"arm helper!"[..])] {
+            fs::create_dir_all(dist.join("server").join(t)).unwrap();
+            fs::write(dist.join("server").join(t).join("vr-server"), body).unwrap();
+            fs::write(dist.join("release").join(format!("vr-server-{t}")), body).unwrap();
+            let entry = format!(
+                "\n[[build]]\ntriple = \"{t}\"\nsha256 = \"{}\"\nsize = {}\n",
+                hex(&sha(body)),
+                body.len()
+            );
+            manifest.push_str(&entry);
+            release.push_str(&entry);
+            sums.push_str(&format!("{}  vr-server-{t}\n", hex(&sha(body))));
+        }
+        fs::write(dist.join("server/manifest.toml"), manifest).unwrap();
+        fs::write(dist.join("release/SHA256SUMS"), sums).unwrap();
+        let release_manifest = dir.path().join("server-release.toml");
+        fs::write(&release_manifest, release).unwrap();
+        Dist {
+            _dir: dir,
+            dist,
+            release_manifest,
+        }
+    }
+
+    fn check(d: &Dist) -> (bool, String) {
+        let out = Command::new("bash")
+            .arg(script())
+            .arg("--check")
+            .env("VR_SERVER_DIST", &d.dist)
+            .env("VR_SERVER_RELEASE_MANIFEST", &d.release_manifest)
+            .output()
+            .unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        (out.status.success(), text)
+    }
+
+    #[test]
+    fn build_server_check_passes_on_a_matching_dist() {
+        let d = dist_with_both();
+        let (ok, text) = check(&d);
+        assert!(ok, "{text}");
+    }
+
+    #[test]
+    fn build_server_check_fails_on_a_tampered_dev_helper() {
+        let d = dist_with_both();
+        fs::write(
+            d.dist.join("server").join(ARM).join("vr-server"),
+            b"arm helpeR!",
+        )
+        .unwrap();
+        let (ok, text) = check(&d);
+        assert!(!ok, "{text}");
+        assert!(text.contains(ARM), "{text}");
+    }
+
+    #[test]
+    fn build_server_check_fails_on_a_missing_triple() {
+        let d = dist_with_both();
+        let m = fs::read_to_string(d.dist.join("server/manifest.toml")).unwrap();
+        let cut = m.find("\n[[build]]\ntriple = \"aarch64").unwrap();
+        fs::write(d.dist.join("server/manifest.toml"), &m[..cut]).unwrap();
+        let (ok, text) = check(&d);
+        assert!(!ok, "{text}");
+    }
+
+    #[test]
+    fn build_server_check_fails_when_release_files_drift() {
+        let d = dist_with_both();
+        fs::write(
+            d.dist.join("release").join(format!("vr-server-{X86}")),
+            b"x86 helpeR",
+        )
+        .unwrap();
+        let (ok, text) = check(&d);
+        assert!(!ok, "{text}");
+
+        let d = dist_with_both();
+        let r = fs::read_to_string(&d.release_manifest).unwrap();
+        fs::write(&d.release_manifest, r.replace("size = 10", "size = 11")).unwrap();
+        let (ok, text) = check(&d);
+        assert!(!ok, "{text}");
+    }
+
+    #[test]
+    fn build_server_rejects_an_unknown_option() {
+        let out = Command::new("bash")
+            .arg(script())
+            .arg("--bogus")
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2));
+    }
+
+    // ---- scripts/build-server.sh --check-binary ----
+
+    /// A PATH folder holding only the named system tools.
+    fn tools(names: &[&str]) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        for n in names {
+            let real = ["/usr/bin", "/bin"]
+                .iter()
+                .map(|d| Path::new(d).join(n))
+                .find(|p| p.exists())
+                .unwrap_or_else(|| panic!("{n} not installed"));
+            std::os::unix::fs::symlink(real, dir.path().join(n)).unwrap();
+        }
+        dir
+    }
+
+    fn check_binary(bin: &Path, path_env: Option<&Path>) -> (bool, String) {
+        let mut cmd = Command::new("/bin/bash");
+        cmd.arg(script()).arg("--check-binary").arg(bin);
+        if let Some(p) = path_env {
+            cmd.env("PATH", p);
+        }
+        let out = cmd.output().unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        (out.status.success(), text)
+    }
+
+    fn static_helper() -> Option<PathBuf> {
+        let p = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../dist/server")
+            .join(X86)
+            .join("vr-server");
+        p.exists().then_some(p)
+    }
+
+    #[test]
+    fn check_binary_refuses_a_dynamic_or_unstripped_binary() {
+        let own = std::env::current_exe().unwrap();
+        for bin in [Path::new("/bin/sh"), own.as_path()] {
+            // Both are dynamic executables (a symlink is judged by its target).
+            let (ok, text) = check_binary(bin, None);
+            assert!(!ok, "{}: {text}", bin.display());
+            assert!(text.contains("not statically linked"), "{text}");
+            let only_readelf = tools(&["dirname", "grep", "readelf"]);
+            let (ok, text) = check_binary(bin, Some(only_readelf.path()));
+            assert!(!ok, "readelf fallback, {}: {text}", bin.display());
+            assert!(text.contains("not statically linked"), "{text}");
+        }
+    }
+
+    #[test]
+    fn check_binary_accepts_the_static_helper_with_file_or_readelf() {
+        let Some(helper) = static_helper() else {
+            eprintln!("skip: no dist/ helper built");
+            return;
+        };
+        let (ok, text) = check_binary(&helper, None);
+        assert!(ok, "{text}");
+        let only_readelf = tools(&["dirname", "grep", "readelf"]);
+        let (ok, text) = check_binary(&helper, Some(only_readelf.path()));
+        assert!(ok, "readelf fallback: {text}");
+    }
+
+    #[test]
+    fn check_binary_never_skips_when_no_inspection_tool_exists() {
+        let bin = static_helper().unwrap_or_else(|| PathBuf::from("/bin/sh"));
+        let bare = tools(&["dirname", "grep"]);
+        let (ok, text) = check_binary(&bin, Some(bare.path()));
+        assert!(!ok, "{text}");
+        assert!(text.contains("file") && text.contains("readelf"), "{text}");
+    }
+
+    // ---- scripts/install.sh without zig, in a throwaway copy of the repo layout ----
+
+    struct FakeRepo {
+        dir: tempfile::TempDir,
+    }
+
+    impl FakeRepo {
+        /// `dist`: None = no dist/, Some(true) = matching dist/, Some(false) = tampered dist/.
+        fn new(dist: Option<bool>, release_version: Option<&str>) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let scripts = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts");
+            fs::create_dir_all(root.join("scripts")).unwrap();
+            for s in ["install.sh", "build-server.sh"] {
+                fs::copy(scripts.join(s), root.join("scripts").join(s)).unwrap();
+            }
+            fs::write(
+                root.join("Cargo.toml"),
+                "[workspace]\n\n[workspace.package]\nversion = \"0.1.0\"\n",
+            )
+            .unwrap();
+            fs::create_dir_all(root.join("crates/vr-remote")).unwrap();
+            let release = release_version.map_or(String::new(), |v| format!("version = \"{v}\"\n"));
+            fs::write(root.join("crates/vr-remote/server-release.toml"), release).unwrap();
+            if let Some(matching) = dist {
+                let d = dist_with_both();
+                copy_tree(&d.dist.join("server"), &root.join("dist/server"));
+                if !matching {
+                    fs::write(
+                        root.join("dist/server").join(X86).join("vr-server"),
+                        b"x86 helpeR",
+                    )
+                    .unwrap();
+                }
+            }
+            let bin = root.join("fakebin");
+            fs::create_dir_all(&bin).unwrap();
+            let cargo = "#!/bin/sh\nprintf 'args:%s\\nignore:%s\\nmanifest:%s\\n' \"$*\" \
+                         \"${VR_SERVER_IGNORE_DIST:-}\" \"${VR_SERVER_MANIFEST:-}\" >>\"$LOG\"\n";
+            for (name, body) in [("cargo", cargo), ("pkg-config", "#!/bin/sh\nexit 0\n")] {
+                fs::write(bin.join(name), body).unwrap();
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(bin.join(name), fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            // An earlier install's helper that the new app may not match.
+            let share = root.join("prefix/share/vr-ide/server").join(X86);
+            fs::create_dir_all(&share).unwrap();
+            fs::write(share.join("vr-server"), b"old helper").unwrap();
+            FakeRepo { dir }
+        }
+
+        fn root(&self) -> &Path {
+            self.dir.path()
+        }
+
+        fn install(&self) -> (bool, String, String) {
+            let root = self.root();
+            let out = Command::new("/bin/bash")
+                .arg(root.join("scripts/install.sh"))
+                .arg("--root")
+                .arg(root.join("prefix"))
+                .env_clear()
+                .env("HOME", root)
+                .env(
+                    "PATH",
+                    format!("{}:/usr/bin:/bin", root.join("fakebin").display()),
+                )
+                .env("LOG", root.join("cargo.log"))
+                .env("VR_SERVER_MANIFEST", "/elsewhere/manifest.toml")
+                .env("VR_SERVER_DIST", "/elsewhere/dist")
+                .output()
+                .unwrap();
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let log = fs::read_to_string(root.join("cargo.log")).unwrap_or_default();
+            (out.status.success(), text, log)
+        }
+
+        fn share(&self, t: &str) -> PathBuf {
+            self.root()
+                .join("prefix/share/vr-ide/server")
+                .join(t)
+                .join("vr-server")
+        }
+    }
+
+    fn copy_tree(from: &Path, to: &Path) {
+        fs::create_dir_all(to).unwrap();
+        for e in fs::read_dir(from).unwrap() {
+            let e = e.unwrap();
+            if e.file_type().unwrap().is_dir() {
+                copy_tree(&e.path(), &to.join(e.file_name()));
+            } else {
+                fs::copy(e.path(), to.join(e.file_name())).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn install_without_zig_uses_a_matching_dist() {
+        let r = FakeRepo::new(Some(true), None);
+        let (ok, text, log) = r.install();
+        assert!(ok, "{text}");
+        assert!(log.contains("args:install --locked --path"), "{log}");
+        assert!(log.contains("ignore:\n"), "dist must stay in use: {log}");
+        assert!(
+            log.contains("manifest:\n"),
+            "VR_SERVER_MANIFEST must be unset: {log}"
+        );
+        for t in [X86, ARM] {
+            let want = fs::read(r.root().join("dist/server").join(t).join("vr-server")).unwrap();
+            assert_eq!(fs::read(r.share(t)).unwrap(), want, "{t}");
+        }
+        assert!(text.contains("dist/"), "{text}");
+    }
+
+    #[test]
+    fn install_without_zig_ignores_a_stale_dist_and_says_a_download_follows() {
+        let r = FakeRepo::new(Some(false), Some("0.1.0"));
+        let (ok, text, log) = r.install();
+        assert!(ok, "{text}");
+        assert!(log.contains("ignore:1\n"), "{log}");
+        assert!(log.contains("manifest:\n"), "{log}");
+        assert!(!r.share(X86).exists(), "stale helper must go");
+        assert!(text.contains("download"), "{text}");
+    }
+
+    #[test]
+    fn install_without_zig_or_dist_or_release_says_no_helper() {
+        let r = FakeRepo::new(None, None);
+        let (ok, text, log) = r.install();
+        assert!(ok, "{text}");
+        assert!(log.contains("ignore:1\n"), "{log}");
+        assert!(!r.share(X86).exists());
+        assert!(text.contains("no published helper"), "{text}");
+    }
+}
