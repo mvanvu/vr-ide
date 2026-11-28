@@ -644,10 +644,14 @@ mod pty {
                 signal: None,
             }),
         );
-        f.hang_up();
+        // Only the server's sending side closes, as after a normal exit: closing the receiving side
+        // too would make the client's next credit write fail and end the session before its
+        // reader reached the answer, which is a lost link, not an exit that came first.
+        let _ = f.w.shutdown(std::net::Shutdown::Write);
         let mut out = Out::new(link.output);
         assert!(out.until_eof(T));
         assert_eq!(link.control.wait(T), Some(TermStatus::Exited(0)));
+        drop(f);
     }
 
     #[test]
