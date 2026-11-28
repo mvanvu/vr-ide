@@ -207,3 +207,50 @@ fn the_placed_preedit_carries_the_caret_column() {
     assert_eq!(p(Some((0, 6))).at(3, 7).caret, Some(4));
     assert_eq!(p(None).at(3, 7).caret, None);
 }
+
+#[test]
+fn a_stale_preedit_after_a_commit_does_not_swallow_the_next_key() {
+    // mutter's order for fast Telex ("thieeus "): the done that commits "thiếu" re-sends the
+    // old preedit, then the space arrives a few ms later.
+    let mut ime = ImeInput::new();
+    ime.ime(&Ime::Enabled);
+    ime.ime(&preedit("thiếu"));
+    ime.ime(&Ime::Preedit(String::new(), None));
+    assert_eq!(
+        codes(&ime.ime(&Ime::Commit("thiếu".into()))),
+        presses("thiếu")
+    );
+    assert!(ime.ime(&preedit("thiếu")).is_empty());
+    assert!(ime.preedit().is_none(), "no stale preedit after a commit");
+    assert!(!ime.is_composing());
+    assert_eq!(
+        codes(&ime.key(&ch(" ", Code::Space), NONE)),
+        [(KeyCode::Char(' '), KeyModifiers::NONE, KeyEventKind::Press)],
+        "the key in the gap is not lost"
+    );
+}
+
+#[test]
+fn a_new_composition_after_the_window_or_a_key_is_kept() {
+    let mut ime = ImeInput::new();
+    let t0 = Instant::now();
+    ime.ime_at(&Ime::Commit("lỗi".into()), t0);
+    ime.ime_at(&preedit("t"), t0 + Duration::from_millis(200));
+    assert_eq!(ime.preedit().map(|p| p.text.as_str()), Some("t"));
+
+    let mut ime = ImeInput::new();
+    ime.ime_at(&Ime::Commit("lỗi".into()), t0);
+    ime.key(&ch("a", Code::KeyA), NONE);
+    ime.ime_at(&preedit("a"), t0 + Duration::from_millis(1));
+    assert!(ime.is_composing(), "a key since the commit ends the guard");
+}
+
+#[test]
+fn esc_still_drops_a_composition_after_a_commit() {
+    let mut ime = ImeInput::new();
+    let t0 = Instant::now();
+    ime.ime_at(&Ime::Commit("lỗi".into()), t0);
+    ime.ime_at(&preedit("x"), t0 + Duration::from_millis(100));
+    assert!(ime.key(&esc(ElementState::Pressed), NONE).is_empty());
+    assert!(ime.take_cancel_request());
+}
