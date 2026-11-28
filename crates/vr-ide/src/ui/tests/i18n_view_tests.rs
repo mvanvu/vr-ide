@@ -158,7 +158,7 @@ fn lang_without_a_writable_settings_file_switches_for_the_session_and_warns() {
     run(&mut bare, "/lang vi");
     assert_eq!(bare.lang(), UiLanguage::Vi);
     assert!(
-        notices(&bare).contains("chưa biết thư mục cấu hình"),
+        notices(&bare).contains("không xác định được thư mục cấu hình"),
         "{}",
         notices(&bare)
     );

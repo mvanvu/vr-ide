@@ -9,8 +9,8 @@ use crate::i18n::{self, Lang};
 
 /// `src` with every `//` comment removed (not one inside a string literal); a line carrying the
 /// `i18n-scan: forwards` marker is blanked whole: a forwarding helper's key comes from its
-/// caller.
-fn strip_comments(src: &str) -> String {
+/// caller (a marked line holding a string literal is an error).
+fn strip_comments(src: &str) -> Result<String, String> {
     let mut out = String::with_capacity(src.len());
     for line in src.split_inclusive('\n') {
         let (body, eol) = match line.strip_suffix('\n') {
@@ -18,6 +18,12 @@ fn strip_comments(src: &str) -> String {
             None => (line, ""),
         };
         if body.contains("// i18n-scan: forwards") {
+            if body.contains('"') {
+                return Err(format!(
+                    "the forwards marker on a line with a literal: {}",
+                    body.trim()
+                ));
+            }
             out.push_str(eol);
             continue;
         }
@@ -39,20 +45,40 @@ fn strip_comments(src: &str) -> String {
         out.push_str(&body[..end]);
         out.push_str(eol);
     }
-    out
+    Ok(out)
 }
 
 /// Whether a `use` statement of `text` brings `t` or `tf` out of the `i18n` module, so a bare
-/// `t(lang, "key")` is a catalog call.
-fn imports_bare_t(text: &str) -> bool {
-    text.split(';').any(|stmt| {
-        let stmt = stmt.trim_start();
-        stmt.contains("i18n::")
-            && (stmt.starts_with("use ") || stmt.starts_with("pub use "))
-            && stmt
-                .split(|c: char| !(c.is_alphanumeric() || c == '_'))
-                .any(|w| w == "t" || w == "tf")
-    })
+/// `t(lang, "key")` is a catalog call. Every `use` is looked at, wherever it stands (after an
+/// attribute, inside a block); a rename of `t` / `tf` hides the calls, so it is an error.
+fn imports_bare_t(text: &str) -> Result<bool, String> {
+    let is_ident = |c: char| c.is_alphanumeric() || c == '_';
+    let mut found = false;
+    let mut from = 0;
+    while let Some(rel) = text[from..].find("use ") {
+        let at = from + rel;
+        from = at + 4;
+        if text[..at].chars().next_back().is_some_and(is_ident) {
+            continue;
+        }
+        let stmt = text[from..].split(';').next().unwrap_or("");
+        if !stmt.contains("i18n::") {
+            continue;
+        }
+        let words: Vec<&str> = stmt
+            .split(|c: char| !is_ident(c))
+            .filter(|w| !w.is_empty())
+            .collect();
+        for (i, w) in words.iter().enumerate() {
+            if *w == "t" || *w == "tf" {
+                if words.get(i + 1) == Some(&"as") {
+                    return Err(format!("`use` renames {w}: {}", stmt.trim()));
+                }
+                found = true;
+            }
+        }
+    }
+    Ok(found)
 }
 
 /// The catalog keys named in Rust source `src`: the first argument of `.t(` / `.tf(` (an
@@ -60,10 +86,10 @@ fn imports_bare_t(text: &str) -> bool {
 /// `use` of the function). Calls may be wrapped over lines. A key that is not a string literal
 /// is an error: the test could not see it.
 fn call_site_keys(src: &str) -> Result<Vec<String>, String> {
-    let text = strip_comments(src);
+    let text = strip_comments(src)?;
     let line_of = |at: usize| text[..at].matches('\n').count() + 1;
     let is_ident = |c: char| c.is_alphanumeric() || c == '_';
-    let bare_imported = imports_bare_t(&text);
+    let bare_imported = imports_bare_t(&text)?;
     let mut keys = Vec::new();
     for (pattern, skip_args, bare) in [
         (".t(", 0, false),
@@ -316,4 +342,58 @@ fn both_languages_load_and_differ() {
         "Command Palette"
     );
     assert_eq!(i18n::t(Lang::Vi, "palette.title_commands"), "Bảng lệnh");
+}
+
+#[test]
+fn the_scanner_sees_every_import_of_the_bare_functions() {
+    let bare = "let a = t(lang, \"bare.key\");\n";
+    for import in [
+        "use crate::i18n::t;",
+        "#[cfg(test)]\nuse crate::i18n::t;",
+        "fn f() { use crate::i18n::tf; }",
+        "mod m {\n    use crate::i18n::{\n        self,\n        t,\n    };\n}",
+        "pub use crate::i18n::{tf, Lang};",
+    ] {
+        let src = format!("{import}\n{bare}");
+        assert_eq!(call_site_keys(&src).unwrap(), ["bare.key"], "{import}");
+    }
+    assert!(call_site_keys("use crate::i18n::t as tr;\n").is_err());
+    assert!(call_site_keys("use crate::i18n::{self, tf as tr};\n").is_err());
+    // `t` named in another module's import is not the catalog function.
+    assert!(
+        call_site_keys(&format!("use crate::other::t;\n{bare}"))
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn the_forwards_marker_never_hides_a_literal_key() {
+    assert!(call_site_keys("app.t(\"area.typo\") // i18n-scan: forwards\n").is_err());
+    assert!(
+        call_site_keys("i18n::t(lang, key) // i18n-scan: forwards\n")
+            .unwrap()
+            .is_empty()
+    );
+}
+
+/// The marker is for the forwarding helpers only: it may stand in these files, this often.
+#[test]
+fn the_forwards_marker_stands_only_on_the_forwarding_helpers() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    rust_files(&src, &mut files);
+    for f in files {
+        if f.ends_with("i18n_tests.rs") {
+            continue;
+        }
+        let name = f.strip_prefix(&src).unwrap().display().to_string();
+        let n = std::fs::read_to_string(&f)
+            .unwrap()
+            .lines()
+            .filter(|l| l.contains("// i18n-scan: forwards"))
+            .count();
+        let allowed = if name == "app.rs" { 2 } else { 0 };
+        assert_eq!(n, allowed, "{name}: the i18n-scan marker count");
+    }
 }
