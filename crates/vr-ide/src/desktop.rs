@@ -218,6 +218,11 @@ fn same_file(a: &Path, b: &Path) -> bool {
     }
 }
 
+/// The text of the notice for a rewritten entry (`window_frontend` words it in the language in use).
+pub const MENU_UPDATED: &str = "updated the vr-ide menu entry to open its own window";
+/// What starts the warning for a failed rewrite; the error follows.
+pub const MENU_UPDATE_FAILED: &str = "could not update the vr-ide menu entry: ";
+
 /// What [`migrate_on_window_start`] tells the user, by notice level.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MenuNotice {
@@ -261,12 +266,8 @@ pub fn migrate_on_window_start(data_home: &Path, exe: &Path) -> Option<MenuNotic
     });
     match res {
         // No database refresh: the entry has no `MimeType`, so the MIME cache is unchanged.
-        Ok(()) => Some(MenuNotice::Info(
-            "updated the vr-ide menu entry to open its own window".into(),
-        )),
-        Err(e) => Some(MenuNotice::Warning(format!(
-            "could not update the vr-ide menu entry: {e:#}"
-        ))),
+        Ok(()) => Some(MenuNotice::Info(MENU_UPDATED.into())),
+        Err(e) => Some(MenuNotice::Warning(format!("{MENU_UPDATE_FAILED}{e:#}"))),
     }
 }
 

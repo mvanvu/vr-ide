@@ -232,9 +232,19 @@ fn every_key_a_call_site_names_has_an_english_entry() {
 #[test]
 fn every_english_entry_is_used() {
     let used: BTreeSet<String> = crate_keys().into_iter().map(|(_, k)| k).collect();
+    // `cmd.*` titles and `slash.<name>` descriptions are looked up by command name (see
+    // `command_titles_match_the_registry`, `slash_descriptions_match_the_command_table`).
     let unused: Vec<&str> = i18n::keys(Lang::En)
         .into_iter()
-        .filter(|k| !used.contains(*k))
+        .filter(|k| {
+            let by_name = k.starts_with("cmd.")
+                || k.strip_prefix("slash.").is_some_and(|n| {
+                    crate::commands::slash::SLASH_COMMANDS
+                        .iter()
+                        .any(|c| c.name == n)
+                });
+            !by_name && !used.contains(*k)
+        })
         .collect();
     assert!(unused.is_empty(), "unused catalog keys: {unused:?}");
 }
@@ -395,5 +405,73 @@ fn the_forwards_marker_stands_only_on_the_forwarding_helpers() {
             .count();
         let allowed = if name == "app.rs" { 2 } else { 0 };
         assert_eq!(n, allowed, "{name}: the i18n-scan marker count");
+    }
+}
+
+/// AC-19: the Vietnamese catalog is complete (a gap would show English text in a Vietnamese UI).
+#[test]
+fn the_vietnamese_catalog_is_complete() {
+    let missing = i18n::missing(Lang::Vi);
+    assert!(missing.is_empty(), "keys without a vi entry: {missing:?}");
+}
+
+/// Palette titles are catalog entries by command name: one per registered command, equal to the
+/// title in the command table in English, and none for a command that does not exist.
+#[test]
+fn command_titles_match_the_registry() {
+    let commands = crate::commands::registry::all_commands();
+    for c in commands {
+        let key = format!("cmd.{}", c.name);
+        assert!(
+            i18n::keys(Lang::En).contains(&key.as_str()),
+            "{}: no English title entry",
+            c.name
+        );
+        assert_eq!(i18n::command_title(Lang::En, c.name, c.title), c.title);
+        assert_ne!(
+            i18n::command_title(Lang::Vi, c.name, c.title),
+            c.title,
+            "{}: the vi title is missing or equals English",
+            c.name
+        );
+    }
+    for key in i18n::keys(Lang::En)
+        .into_iter()
+        .filter(|k| k.starts_with("cmd."))
+    {
+        let name = &key["cmd.".len()..];
+        let c = commands.iter().find(|c| c.name == name);
+        assert!(c.is_some(), "{key}: no such command");
+        assert_eq!(i18n::t(Lang::En, key), c.unwrap().title, "{key}");
+    }
+}
+
+/// The constants other tests compare notices against are the English catalog text.
+#[test]
+fn test_reference_constants_equal_their_catalog_entries() {
+    assert_eq!(i18n::t(Lang::En, "app.no_folder"), crate::app::NO_FOLDER);
+    assert_eq!(i18n::t(Lang::En, "app.space_hint"), crate::app::SPACE_HINT);
+}
+
+/// Slash command descriptions are catalog entries by command name, like the palette titles.
+#[test]
+fn slash_descriptions_match_the_command_table() {
+    for c in crate::commands::slash::SLASH_COMMANDS {
+        let key = format!("slash.{}", c.name);
+        assert_eq!(
+            i18n::slash_description(Lang::En, c.name, c.description),
+            c.description
+        );
+        assert!(
+            i18n::keys(Lang::En).contains(&key.as_str()),
+            "{}: no English description entry",
+            c.name
+        );
+        assert_ne!(
+            i18n::slash_description(Lang::Vi, c.name, c.description),
+            c.description,
+            "{}: the vi description is missing or equals English",
+            c.name
+        );
     }
 }

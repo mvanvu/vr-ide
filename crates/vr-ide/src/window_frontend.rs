@@ -128,22 +128,38 @@ pub fn apply_fonts(backend: &mut PixelBackend, settings: &Settings) -> Option<St
                 ..config
             };
             let _ = backend.set_font_config(&default);
-            Some(font_notice(&e, backend.fonts().config()))
+            Some(font_notice_in(
+                settings.language,
+                &e,
+                backend.fonts().config(),
+            ))
         }
-        Err(e) => Some(font_notice(&e, backend.fonts().config())),
+        Err(e) => Some(font_notice_in(
+            settings.language,
+            &e,
+            backend.fonts().config(),
+        )),
     }
 }
 
 /// The notice for a font setting the window could not use, worded as the other settings
 /// notices; `applied` is the font the window uses instead (its size is named).
 pub fn font_notice(error: &FontError, applied: &FontConfig) -> String {
+    font_notice_in(crate::i18n::Lang::En, error, applied)
+}
+
+/// [`font_notice`] in `lang`; an error the font library words itself follows the text.
+pub fn font_notice_in(lang: crate::i18n::Lang, error: &FontError, applied: &FontConfig) -> String {
     match error {
-        FontError::FamilyNotFound(family) => format!(
-            "settings: font_family {family:?} is not installed; using the system monospace font \
-             at {} pt",
-            applied.size_pt
+        FontError::FamilyNotFound(family) => crate::i18n::tf(
+            lang,
+            "window.font_missing",
+            &[
+                ("family", &format!("{family:?}")),
+                ("size", &applied.size_pt),
+            ],
         ),
-        other => format!("settings: {other}"),
+        other => crate::i18n::tf(lang, "window.font_error", &[("error", other)]),
     }
 }
 
@@ -190,7 +206,17 @@ pub fn migrate_menu_entry(app: &mut App, data_home: Option<&Path>, exe: Option<&
         return;
     };
     match crate::desktop::migrate_on_window_start(data_home, exe) {
-        Some(MenuNotice::Warning(text)) => app.warn(text),
+        Some(MenuNotice::Warning(text)) => {
+            // The notice text is built without a language (desktop.rs); worded here.
+            let shown = match text.strip_prefix(crate::desktop::MENU_UPDATE_FAILED) {
+                Some(why) => app.tf("window.menu_update_failed", &[("error", &why)]),
+                None => text,
+            };
+            app.warn(shown)
+        }
+        Some(MenuNotice::Info(text)) if text == crate::desktop::MENU_UPDATED => {
+            app.info(app.t("window.menu_updated"))
+        }
         Some(MenuNotice::Info(text)) => app.info(text),
         None => {}
     }
@@ -472,9 +498,10 @@ pub fn run(app: &mut App, recovery_dir: &Path) -> Result<WindowRun, StartError> 
     handler.menu = crate::desktop::data_home()
         .ok()
         .zip(std::env::current_exe().ok());
+    let lang = handler.app.settings.language;
     handler
         .start_warnings
-        .extend(font_warning.map(|w| font_notice(&w, options.fonts.config())));
+        .extend(font_warning.map(|w| font_notice_in(lang, &w, options.fonts.config())));
     vr_window::app::run(options, &mut handler)?;
     Ok(WindowRun {
         result: handler.take_result(),

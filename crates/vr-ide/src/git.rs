@@ -157,7 +157,6 @@ const BLAME_COMPACT: u16 = 18;
 /// hides (AC-B4).
 const BLAME_FULL_MIN_TEXT: u16 = 48;
 const BLAME_COMPACT_MIN_TEXT: u16 = 32;
-const BLAME_ON: &str = "Blame annotations on";
 /// The other lines of a run from the same commit.
 pub const BLAME_CONTINUATION: &str = "┊";
 /// Changed lines around an edit are matched one by one up to this many lines; a larger edit
@@ -228,6 +227,8 @@ pub struct GitState {
     asked_file_blame: HashMap<PathBuf, (u64, Option<DiskStamp>, u64)>,
     /// Notices already given since the column was turned on (path, reason): once each.
     blame_noticed: HashSet<(PathBuf, &'static str)>,
+    /// Language of the notices this state words itself; set by [`tick`] and the toggle.
+    lang: crate::i18n::Lang,
     file_blame_sent: u64,
     /// Info notices for the notice line, taken by tick.
     infos: Vec<String>,
@@ -266,6 +267,7 @@ impl Default for GitState {
             file_blames: HashMap::new(),
             asked_file_blame: HashMap::new(),
             blame_noticed: HashSet::new(),
+            lang: crate::i18n::Lang::default(),
             file_blame_sent: 0,
             infos: Vec::new(),
             warnings: Vec::new(),
@@ -732,8 +734,10 @@ fn git_watcher(git: &mut GitState) -> Option<&mut Watcher> {
                 git.fs_rx = Some(rx);
             }
             Err(err) => {
-                git.warnings.push(format!(
-                    "git: cannot watch .git ({err}); branch and marks refresh after edits only"
+                git.warnings.push(crate::i18n::tf(
+                    git.lang,
+                    "git.cannot_watch",
+                    &[("error", &err)],
                 ));
                 return None;
             }
@@ -785,9 +789,10 @@ fn watch_repo(git: &mut GitState, e: &mut RepoEntry) {
         Err(err) => failed.push(err.to_string()),
     }
     for f in failed {
-        git.warnings.push(format!(
-            "git: {}; branch and marks refresh after edits only",
-            sanitize(&f)
+        git.warnings.push(crate::i18n::tf(
+            git.lang,
+            "git.watch_failed",
+            &[("error", &sanitize(&f))],
         ));
     }
 }
@@ -1043,6 +1048,7 @@ fn drain_responses(app: &mut App) {
 /// Called from [`App::tick`]: takes discoveries, `.git` events and answers, then asks for what
 /// the active document needs and updates the inline blame.
 pub fn tick(app: &mut App, now: Instant) {
+    app.git.lang = app.lang();
     if !app.git.started {
         return;
     }
@@ -1065,7 +1071,8 @@ fn blame_infos(app: &mut App) {
     if infos.is_empty() {
         return;
     }
-    app.notices.retain(|n| n.text != BLAME_ON);
+    let blame_on = app.t("git.blame_on");
+    app.notices.retain(|n| n.text != blame_on);
     for i in infos {
         app.info(i);
     }
@@ -1185,7 +1192,7 @@ fn schedule(app: &mut App, now: Instant) {
         Some(b) if blame_on && rested => b
             .blame
             .as_ref()
-            .and_then(|bl| annotation(bl, line, git.now_secs)),
+            .and_then(|bl| annotation(git.lang, bl, line, git.now_secs)),
         _ => None,
     };
     let inline = text.map(|text| Inline {
@@ -1198,10 +1205,15 @@ fn schedule(app: &mut App, now: Instant) {
 }
 
 /// "Author, 3 days ago • subject" for 0-based `line`, or "You, uncommitted".
-fn annotation(blame: &Blame, line: usize, now_secs: Option<i64>) -> Option<String> {
+fn annotation(
+    lang: crate::i18n::Lang,
+    blame: &Blame,
+    line: usize,
+    now_secs: Option<i64>,
+) -> Option<String> {
     let c = blame.commit_of(line)?;
     if c.uncommitted {
-        return Some("You, uncommitted".to_string());
+        return Some(crate::i18n::t(lang, "git.you_uncommitted").to_string());
     }
     let now = now_secs.unwrap_or_else(|| {
         std::time::SystemTime::now()
@@ -1211,26 +1223,62 @@ fn annotation(blame: &Blame, line: usize, now_secs: Option<i64>) -> Option<Strin
     Some(format!(
         "{}, {} • {}",
         sanitize(&c.author.name),
-        relative_age(now - c.author.time),
+        relative_age(lang, now - c.author.time),
         sanitize(&c.summary)
     ))
 }
 
 /// GitLens-style age: "just now", "5 minutes ago", "3 days ago", "2 years ago".
-pub fn relative_age(secs: i64) -> String {
+pub fn relative_age(lang: crate::i18n::Lang, secs: i64) -> String {
     const MIN: i64 = 60;
     const HOUR: i64 = 60 * MIN;
     const DAY: i64 = 24 * HOUR;
-    let (n, unit) = match secs {
-        s if s < MIN => return "just now".to_string(),
-        s if s < HOUR => (s / MIN, "minute"),
-        s if s < DAY => (s / HOUR, "hour"),
-        s if s < 30 * DAY => (s / DAY, "day"),
-        s if s < 365 * DAY => (s / (30 * DAY), "month"),
-        s => (s / (365 * DAY), "year"),
-    };
-    let plural = if n == 1 { "" } else { "s" };
-    format!("{n} {unit}{plural} ago")
+    use crate::i18n::{pick, t, tf};
+    let ago =
+        |n: i64, one: String, other: String| pick(usize::try_from(n).unwrap_or(0), one, other);
+    match secs {
+        s if s < MIN => t(lang, "git.age_now").to_string(),
+        s if s < HOUR => {
+            let n = s / MIN;
+            ago(
+                n,
+                tf(lang, "git.age_minute", &[("n", &n)]),
+                tf(lang, "git.age_minutes", &[("n", &n)]),
+            )
+        }
+        s if s < DAY => {
+            let n = s / HOUR;
+            ago(
+                n,
+                tf(lang, "git.age_hour", &[("n", &n)]),
+                tf(lang, "git.age_hours", &[("n", &n)]),
+            )
+        }
+        s if s < 30 * DAY => {
+            let n = s / DAY;
+            ago(
+                n,
+                tf(lang, "git.age_day", &[("n", &n)]),
+                tf(lang, "git.age_days", &[("n", &n)]),
+            )
+        }
+        s if s < 365 * DAY => {
+            let n = s / (30 * DAY);
+            ago(
+                n,
+                tf(lang, "git.age_month", &[("n", &n)]),
+                tf(lang, "git.age_months", &[("n", &n)]),
+            )
+        }
+        s => {
+            let n = s / (365 * DAY);
+            ago(
+                n,
+                tf(lang, "git.age_year", &[("n", &n)]),
+                tf(lang, "git.age_years", &[("n", &n)]),
+            )
+        }
+    }
 }
 
 // ---- what the UI draws ----------------------------------------------------------------------
@@ -1264,7 +1312,7 @@ pub fn status_label(app: &App) -> Option<StatusLabel> {
         }
         Head::Detached { short, .. } => {
             let short = sanitize(short);
-            (format!("detached {short}"), short)
+            (app.tf("git.detached", &[("short", &short)]), short)
         }
     };
     let sync = e.ahead.as_ref().map_or_else(String::new, |a| {
@@ -1315,10 +1363,12 @@ pub fn toggle_annotations(app: &mut App) {
     git.annotations = !git.annotations;
     git.blame_noticed.clear();
     let on = git.annotations;
+    let lang = app.lang();
+    app.git.lang = lang;
     app.info(if on {
-        BLAME_ON
+        app.t("git.blame_on")
     } else {
-        "Blame annotations off"
+        app.t("git.blame_off")
     });
     if on {
         schedule_annotations(app);
@@ -1373,7 +1423,7 @@ fn schedule_annotations(app: &mut App) {
     let name = app.display_path(&path);
     let doc = &app.docs[app.active];
     if doc.read_only || !matches!(doc.encoding, Encoding::Utf8 | Encoding::Utf8Bom) {
-        let text = format!("Blame annotations: {name} is not UTF-8 text");
+        let text = app.tf("git.blame_not_utf8", &[("name", &name)]);
         notice_once(&mut app.git, &path, "encoding", text);
         return;
     }
@@ -1381,7 +1431,7 @@ fn schedule_annotations(app: &mut App) {
         Some(RootState::Repo { serial, .. }) => *serial,
         Some(RootState::Discovering(_)) => return,
         Some(RootState::NoRepo) | None => {
-            let text = format!("Blame annotations: {name} is not in a git repository");
+            let text = app.tf("git.blame_no_repo", &[("name", &name)]);
             notice_once(&mut app.git, &path, "no-repo", text);
             return;
         }
@@ -1403,11 +1453,11 @@ fn schedule_annotations(app: &mut App) {
     let rope = doc.buffer.text().clone();
     if rope.len_bytes() > git.options.max_file {
         // vr-git would refuse it (TooLarge): said once, nothing asked.
+        let text = app.tf("git.blame_too_large", &[("name", &name)]);
         let git = &mut app.git;
         git.asked_file_blame
             .insert(path.clone(), (serial, stamp, 0));
         git.file_blames.remove(&path);
-        let text = format!("Blame annotations: {name} is too large to blame");
         notice_once(git, &path, "too-large", text);
         return;
     }
@@ -1462,13 +1512,13 @@ fn file_blame_arrived(
         Ok(Reply::Blame(Some(b))) => b,
         Ok(Reply::Blame(None)) => {
             git.file_blames.remove(&path);
-            let text = format!("Blame annotations: {name} is not tracked by git");
+            let text = crate::i18n::tf(git.lang, "git.blame_untracked", &[("name", &name)]);
             notice_once(git, &path, "untracked", text);
             return;
         }
         Err(GitError::TooLarge { .. }) => {
             git.file_blames.remove(&path);
-            let text = format!("Blame annotations: {name} is too large to blame");
+            let text = crate::i18n::tf(git.lang, "git.blame_too_large", &[("name", &name)]);
             notice_once(git, &path, "too-large", text);
             return;
         }
@@ -1476,8 +1526,11 @@ fn file_blame_arrived(
             git.file_blames.remove(&path);
             if git.blame_noticed.insert((path.clone(), "failed")) {
                 // git's own words come from the repo (SEC-15).
-                git.warnings
-                    .push(format!("Blame annotations: {}", sanitize(&e.to_string())));
+                git.warnings.push(crate::i18n::tf(
+                    git.lang,
+                    "git.blame_failed",
+                    &[("error", &sanitize(&e.to_string()))],
+                ));
             }
             return;
         }
@@ -1667,9 +1720,9 @@ pub fn blame_labels(app: &App, top: usize, rows: usize, width: u16) -> Vec<Strin
                 Ann::Blank => pad(String::new()),
                 _ if !starts => pad(BLAME_CONTINUATION.to_string()),
                 Ann::Uncommitted => pad(if compact {
-                    "Uncommitted"
+                    app.t("git.uncommitted_short")
                 } else {
-                    "Not committed yet"
+                    app.t("git.uncommitted")
                 }
                 .to_string()),
                 Ann::Commit(i) => {

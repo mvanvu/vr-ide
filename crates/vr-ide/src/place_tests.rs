@@ -101,7 +101,7 @@ fn remote_app(root: &Path) -> (App, Server) {
 }
 
 fn refused(feature: &str) -> String {
-    place::not_available(feature)
+    place::not_available(crate::i18n::Lang::En, feature)
 }
 
 // ---- the table ------------------------------------------------------------------------------

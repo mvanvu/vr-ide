@@ -56,6 +56,23 @@ pub enum LineError {
 }
 
 impl LineError {
+    /// [`LineError::notice`] in `lang`.
+    pub fn message(self, lang: crate::i18n::Lang) -> String {
+        use crate::i18n::t;
+        match self {
+            LineError::UnclosedSingle => t(lang, "ssh.err_unclosed_single"),
+            LineError::UnclosedDouble => t(lang, "ssh.err_unclosed_double"),
+            LineError::TrailingBackslash => t(lang, "ssh.err_trailing_backslash"),
+            LineError::Control => t(lang, "ssh.err_control"),
+            LineError::TooLong => t(lang, "ssh.err_too_long"),
+            LineError::TooManyWords => t(lang, "ssh.err_too_many_words"),
+            LineError::Empty => t(lang, "ssh.err_empty"),
+            LineError::BadOption => t(lang, "ssh.err_bad_option"),
+            LineError::NoDestination => t(lang, "ssh.err_not_valid"),
+        }
+        .to_string()
+    }
+
     pub fn notice(self) -> &'static str {
         match self {
             LineError::UnclosedSingle => "/ssh: unclosed ' (quote paths with spaces, or use \\ )",

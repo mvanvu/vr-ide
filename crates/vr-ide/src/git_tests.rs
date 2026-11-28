@@ -926,15 +926,16 @@ fn inline_blame_is_switched_by_the_setting_and_there_is_no_git_slash_command() {
 #[test]
 fn relative_ages_read_like_gitlens() {
     use crate::git::relative_age;
-    assert_eq!(relative_age(5), "just now");
-    assert_eq!(relative_age(60), "1 minute ago");
-    assert_eq!(relative_age(3 * 3600 + 5), "3 hours ago");
-    assert_eq!(relative_age(DAY), "1 day ago");
-    assert_eq!(relative_age(3 * DAY + 3600), "3 days ago");
-    assert_eq!(relative_age(45 * DAY), "1 month ago");
-    assert_eq!(relative_age(800 * DAY), "2 years ago");
+    use crate::i18n::Lang;
+    assert_eq!(relative_age(Lang::En, 5), "just now");
+    assert_eq!(relative_age(Lang::En, 60), "1 minute ago");
+    assert_eq!(relative_age(Lang::En, 3 * 3600 + 5), "3 hours ago");
+    assert_eq!(relative_age(Lang::En, DAY), "1 day ago");
+    assert_eq!(relative_age(Lang::En, 3 * DAY + 3600), "3 days ago");
+    assert_eq!(relative_age(Lang::En, 45 * DAY), "1 month ago");
+    assert_eq!(relative_age(Lang::En, 800 * DAY), "2 years ago");
     // A commit dated in the future (clock skew).
-    assert_eq!(relative_age(-100), "just now");
+    assert_eq!(relative_age(Lang::En, -100), "just now");
 }
 
 // ---- SEC-15 ------------------------------------------------------------------------------------

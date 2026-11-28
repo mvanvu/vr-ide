@@ -473,7 +473,10 @@ fn load_root(app: &mut App, root: &Path) {
                 missing_root_notice(app, root);
             }
         } else {
-            app.warn(format!("explorer: cannot read {}: {e}", root.display()));
+            app.warn(app.tf(
+                "explorer.cannot_read",
+                &[("path", &root.display()), ("error", &e)],
+            ));
         }
         return;
     }
@@ -593,9 +596,9 @@ fn activate(app: &mut App, to_editor: bool) {
                 Err(e) => super::search::report_open_error(app, &e),
             }
         }
-        _ => app.warn(format!(
-            "{} is a broken or looping link; it cannot be opened",
-            app.display_path(&row.path)
+        _ => app.warn(app.tf(
+            "explorer.broken_link",
+            &[("path", &app.display_path(&row.path))],
         )),
     }
 }
@@ -603,7 +606,10 @@ fn activate(app: &mut App, to_editor: bool) {
 /// Expands `dir`, reporting a folder that cannot be read.
 fn expand_dir(app: &mut App, dir: &Path) {
     if let Err(e) = app.explorer.expand(dir) {
-        let msg = format!("cannot open folder {}: {e}", app.display_path(dir));
+        let msg = app.tf(
+            "explorer.cannot_open_folder",
+            &[("path", &app.display_path(dir)), ("error", &e)],
+        );
         app.warn(msg);
     } else {
         report_leftovers(app, dir);
@@ -901,18 +907,14 @@ fn root_for(app: &App, p: &Path) -> PathBuf {
 fn within(app: &App, p: &Path) -> Result<PathBuf, String> {
     // No folder: nothing to confine to, so nothing is touched (the tree root is empty).
     if app.explorer.roots.is_empty() {
-        return Err(crate::app::NO_FOLDER.to_string());
+        return Err(app.t("app.no_folder").to_string());
     }
     vr_fs::ensure_within(&root_for(app, p), p).map_err(|e| describe(app, &e))
 }
 
 /// Explorer moves never cross workspace roots (spec W); a copy does.
 fn cross_root(app: &App, from: &Path) -> String {
-    format!(
-        "{} was not moved: moving between workspace folders is refused; copy and paste it \
-         instead",
-        app.display_path(from)
-    )
+    app.tf("explorer.cross_root", &[("path", &app.display_path(from))])
 }
 
 /// `dest` (lexically in `root`) resolves into another workspace root, e.g. through a
@@ -946,9 +948,9 @@ fn target_dir(app: &App) -> PathBuf {
 fn place(app: &App, dir: &Path) -> String {
     let rel = app.display_path(dir);
     if rel.is_empty() {
-        "in the project folder".to_string()
+        app.t("explorer.in_project").to_string()
     } else {
-        format!("in {rel}")
+        app.tf("explorer.in_dir", &[("dir", &rel)])
     }
 }
 
@@ -965,7 +967,7 @@ fn select_path(app: &mut App, path: &Path) {
 /// New File (global ctrl+n, D22): in the explorer its selection's folder; elsewhere the active
 /// file's folder, else the explorer's selected folder, else the active root.
 fn new_file(app: &mut App, _: CmdArgs) -> CmdResult {
-    if app.needs_folder("New File") {
+    if app.needs_folder(app.t("explorer.what_new_file")) {
         return Ok(());
     }
     ensure_loaded(app);
@@ -993,21 +995,32 @@ fn new_folder(app: &mut App, _: CmdArgs) -> CmdResult {
 
 /// ctrl+n in the explorer: File / Folder (File first), then the name prompt.
 fn new_entry(app: &mut App, _: CmdArgs) -> CmdResult {
-    if app.needs_folder("New") {
+    if app.needs_folder(app.t("explorer.what_new")) {
         return Ok(());
     }
     ensure_loaded(app);
     let dir = target_dir(app);
-    let message = format!("Create a file or a folder {}?", place(app, &dir));
+    let message = app.tf("explorer.create_what", &[("place", &place(app, &dir))]);
     app.open_dialog(
-        DialogWidget::Confirm(ConfirmDialog::new("New", message, &["File", "Folder"])),
+        DialogWidget::Confirm(ConfirmDialog::new(
+            app.t("explorer.new_title"),
+            message,
+            &[
+                app.t("explorer.button_file"),
+                app.t("explorer.button_folder"),
+            ],
+        )),
         DialogAction::NewKind { dir },
     );
     Ok(())
 }
 
 fn prompt_new(app: &mut App, folder: bool) {
-    if app.needs_folder(if folder { "New Folder" } else { "New File" }) {
+    if app.needs_folder(if folder {
+        app.t("explorer.what_new_folder")
+    } else {
+        app.t("explorer.what_new_file")
+    }) {
         return;
     }
     ensure_loaded(app);
@@ -1018,11 +1031,20 @@ fn prompt_new(app: &mut App, folder: bool) {
 /// The name prompt for a new file or folder in `dir`.
 pub fn prompt_new_in(app: &mut App, dir: PathBuf, folder: bool) {
     let (title, what) = if folder {
-        ("New Folder", "Folder name")
+        (
+            app.t("explorer.new_folder_title"),
+            app.t("explorer.folder_name"),
+        )
     } else {
-        ("New File", "File name")
+        (
+            app.t("explorer.new_file_title"),
+            app.t("explorer.file_name"),
+        )
     };
-    let label = format!("{what} ({})", place(app, &dir));
+    let label = app.tf(
+        "explorer.name_label",
+        &[("what", &what), ("place", &place(app, &dir))],
+    );
     app.open_dialog(
         DialogWidget::Prompt(PromptDialog::new(title, label, "")),
         DialogAction::NewEntry { dir, folder },
@@ -1067,9 +1089,6 @@ pub fn answer_new(app: &mut App, widget: DialogWidget, dir: PathBuf, folder: boo
     }
 }
 
-const ROOT_REFUSED: &str =
-    "the project folder itself cannot be renamed, moved or deleted from the explorer";
-
 /// `path` confined to the project and strictly below its root: what rename, move and trash
 /// act on. `ensure_within` is lexical, so a path inside a linked folder that leads outside
 /// the project passes it; those are refused here (D109), the link itself is not (its folder
@@ -1082,24 +1101,25 @@ fn below_root(app: &App, path: &Path) -> Result<PathBuf, String> {
 fn below_root_of(app: &App, root: &Path, path: &Path) -> Result<PathBuf, String> {
     // No folder: nothing may be renamed, moved or trashed, whatever root the caller names.
     if app.explorer.roots.is_empty() {
-        return Err(crate::app::NO_FOLDER.to_string());
+        return Err(app.t("app.no_folder").to_string());
     }
     let within = |p: &Path| vr_fs::ensure_within(root, p).map_err(|e| describe(app, &e));
     let p = within(path)?;
     let root = within(Path::new(""))?;
     if p == root {
-        return Err(ROOT_REFUSED.to_string());
+        return Err(app.t("explorer.root_refused").to_string());
     }
     if let Some(parent) = p.parent()
         && let (Ok(real_root), Ok(real_parent)) =
             (std::fs::canonicalize(&root), std::fs::canonicalize(parent))
         && !real_parent.starts_with(&real_root)
     {
-        return Err(format!(
-            "{} is in a linked folder outside the project ({}); rename, move and delete are \
-             refused there",
-            app.display_path(&p),
-            real_parent.display()
+        return Err(app.tf(
+            "explorer.linked_outside",
+            &[
+                ("path", &app.display_path(&p)),
+                ("real", &real_parent.display()),
+            ],
         ));
     }
     Ok(p)
@@ -1111,12 +1131,19 @@ fn rename(app: &mut App, _: CmdArgs) -> CmdResult {
         return Ok(());
     };
     if row.depth == 0 {
-        app.warn(ROOT_REFUSED);
+        app.warn(app.t("explorer.root_refused"));
         return Ok(());
     }
-    let label = format!("New name for {}", app.display_path(&row.path));
+    let label = app.tf(
+        "explorer.rename_label",
+        &[("path", &app.display_path(&row.path))],
+    );
     app.open_dialog(
-        DialogWidget::Prompt(PromptDialog::new("Rename", label, &row.name())),
+        DialogWidget::Prompt(PromptDialog::new(
+            app.t("explorer.rename_title"),
+            label,
+            &row.name(),
+        )),
         DialogAction::Rename(row.path),
     );
     Ok(())
@@ -1215,10 +1242,7 @@ fn check_tab_free(app: &App, from: &Path, to: &Path) -> Result<(), String> {
         .filter_map(|d| d.path.as_deref())
         .find(|p| p.starts_with(to) && !p.starts_with(from));
     match held {
-        Some(p) => Err(format!(
-            "{} is open in a tab (its file is not on disk); close that tab first",
-            app.display_path(p)
-        )),
+        Some(p) => Err(app.tf("explorer.open_in_tab", &[("path", &app.display_path(p))])),
         None => Ok(()),
     }
 }
@@ -1252,19 +1276,22 @@ fn remember(app: &mut App, cut: bool) {
     if paths.is_empty() {
         if had_root {
             app.warn(if cut {
-                ROOT_REFUSED
+                app.t("explorer.root_refused")
             } else {
-                "the project folder itself cannot be copied"
+                app.t("explorer.root_no_copy")
             });
         }
         return;
     }
-    let msg = format!(
-        "{} {}; paste into a folder with {}",
-        if cut { "cut" } else { "copied" },
-        list(app, &paths),
-        app.key_hint("explorer.paste")
-    );
+    let args: [(&str, &dyn std::fmt::Display); 2] = [
+        ("list", &list(app, &paths)),
+        ("key", &app.key_hint("explorer.paste")),
+    ];
+    let msg = if cut {
+        app.tf("explorer.cut_notice", &args)
+    } else {
+        app.tf("explorer.copied_notice", &args)
+    };
     app.explorer.copied = paths;
     app.explorer.cut = cut;
     app.info(msg);
@@ -1294,7 +1321,12 @@ fn copy_into(app: &App, src: &Path, dest: &Path) -> Result<PathBuf, String> {
     let name = from
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
-        .ok_or_else(|| format!("{} has no file name", app.display_path(&from)))?;
+        .ok_or_else(|| {
+            app.tf(
+                "explorer.no_file_name",
+                &[("path", &app.display_path(&from))],
+            )
+        })?;
     for n in 0..1000 {
         let to = within(app, &dest.join(copy_name(&name, n)))?;
         // Pasting into the source's own folder: its own name is taken by itself, and vr-fs
@@ -1308,16 +1340,16 @@ fn copy_into(app: &App, src: &Path, dest: &Path) -> Result<PathBuf, String> {
             Err(e) => return Err(describe(app, &e)),
         }
     }
-    Err(format!("no free name for a copy of {name}"))
+    Err(app.tf("explorer.no_free_name", &[("name", &name)]))
 }
 
 /// Copies the remembered paths into the folder under the cursor.
 fn paste(app: &mut App, _: CmdArgs) -> CmdResult {
     ensure_loaded(app);
     if app.explorer.copied.is_empty() {
-        let msg = format!(
-            "nothing to paste; copy files in the explorer first ({})",
-            app.key_hint("explorer.copy")
+        let msg = app.tf(
+            "explorer.nothing_to_paste",
+            &[("key", &app.key_hint("explorer.copy"))],
         );
         app.info(msg);
         return Ok(());
@@ -1331,7 +1363,7 @@ fn paste(app: &mut App, _: CmdArgs) -> CmdResult {
         let paths = std::mem::take(&mut app.explorer.copied);
         app.explorer.cut = false;
         let (moved, errors) = move_paths(app, paths, &dest);
-        finish_batch(app, &dest, &moved, &errors, "moved", "not moved");
+        finish_batch(app, &dest, &moved, &errors, true);
         return Ok(());
     }
     let mut made = Vec::new();
@@ -1342,29 +1374,32 @@ fn paste(app: &mut App, _: CmdArgs) -> CmdResult {
             Err(e) => errors.push(e),
         }
     }
-    finish_batch(app, &dest, &made, &errors, "pasted", "not pasted");
+    finish_batch(app, &dest, &made, &errors, false);
     Ok(())
 }
 
 /// After a paste or move: re-read `dest`, show it open with the first new item selected,
 /// and report what worked and each failure.
-fn finish_batch(
-    app: &mut App,
-    dest: &Path,
-    made: &[PathBuf],
-    errors: &[String],
-    done: &str,
-    failed: &str,
-) {
+fn finish_batch(app: &mut App, dest: &Path, made: &[PathBuf], errors: &[String], moved: bool) {
     app.explorer.reload_all();
     if !made.is_empty() {
         expand_dir(app, dest);
         select_path(app, &made[0]);
-        let msg = format!("{done} {}", list(app, made));
+        let args: [(&str, &dyn std::fmt::Display); 1] = [("list", &list(app, made))];
+        let msg = if moved {
+            app.tf("explorer.moved", &args)
+        } else {
+            app.tf("explorer.pasted", &args)
+        };
         app.info(msg);
     }
     if !errors.is_empty() {
-        app.error(format!("{failed}: {}", errors.join("; ")));
+        let args: [(&str, &dyn std::fmt::Display); 1] = [("errors", &errors.join("; "))];
+        app.error(if moved {
+            app.tf("explorer.not_moved", &args)
+        } else {
+            app.tf("explorer.not_pasted", &args)
+        });
     }
 }
 
@@ -1374,25 +1409,23 @@ fn move_selection(app: &mut App, _: CmdArgs) -> CmdResult {
     let (paths, had_root) = targets(app);
     if paths.is_empty() {
         if had_root {
-            app.warn(ROOT_REFUSED);
+            app.warn(app.t("explorer.root_refused"));
         }
         return Ok(());
     }
     let from_dir = paths[0].parent().map(Path::to_path_buf).unwrap_or_default();
     let label = if app.explorer.is_multi() {
-        format!(
-            "Folder to move {} into (as shown: folder name/path, the same workspace folder)",
-            list(app, &paths)
-        )
+        app.tf("explorer.move_label_multi", &[("list", &list(app, &paths))])
     } else {
-        format!(
-            "Folder to move {} into (relative to the project folder)",
-            list(app, &paths)
-        )
+        app.tf("explorer.move_label", &[("list", &list(app, &paths))])
     };
     let initial = app.display_path(&from_dir);
     app.open_dialog(
-        DialogWidget::Prompt(PromptDialog::new("Move", label, &initial)),
+        DialogWidget::Prompt(PromptDialog::new(
+            app.t("explorer.move_title"),
+            label,
+            &initial,
+        )),
         DialogAction::MoveTo(paths),
     );
     Ok(())
@@ -1412,13 +1445,13 @@ pub fn answer_move(app: &mut App, widget: DialogWidget, paths: Vec<PathBuf>, tex
         }
         Ok(d) if d.is_dir() => d,
         Ok(d) => {
-            let msg = format!("{} is not a folder", app.display_path(&d));
+            let msg = app.tf("explorer.not_a_folder", &[("path", &app.display_path(&d))]);
             return reopen_with_error(app, widget, action, msg);
         }
         Err(e) => return reopen_with_error(app, widget, action, e),
     };
     let (moved, errors) = move_paths(app, paths, &dest);
-    finish_batch(app, &dest, &moved, &errors, "moved", "not moved");
+    finish_batch(app, &dest, &moved, &errors, true);
 }
 
 /// A folder typed in the Move prompt as the explorer shows paths: relative to the project
@@ -1491,9 +1524,6 @@ fn move_paths(app: &mut App, paths: Vec<PathBuf>, dest: &Path) -> (Vec<PathBuf>,
     (moved, errors)
 }
 
-pub const MOVE_TO_TRASH: &str = "Move to Trash";
-pub const CANCEL: &str = "Cancel";
-
 /// Paths shown in a confirmation before "and N more".
 const LIST_MAX: usize = 5;
 
@@ -1545,7 +1575,7 @@ fn list(app: &App, paths: &[PathBuf]) -> String {
         .map(|p| app.display_path(p))
         .collect();
     if paths.len() > LIST_MAX {
-        names.push(format!("and {} more", paths.len() - LIST_MAX));
+        names.push(app.tf("explorer.and_more", &[("n", &(paths.len() - LIST_MAX))]));
     }
     names.join(", ")
 }
@@ -1568,31 +1598,35 @@ fn delete(app: &mut App, _: CmdArgs) -> CmdResult {
     let (paths, had_root) = targets(app);
     if paths.is_empty() {
         if had_root {
-            app.warn(ROOT_REFUSED);
+            app.warn(app.t("explorer.root_refused"));
         }
         return Ok(());
     }
     let what = if paths.len() == 1 {
         app.display_path(&paths[0])
     } else {
-        format!("{} items ({})", paths.len(), list(app, &paths))
+        app.tf(
+            "explorer.n_items",
+            &[("n", &paths.len()), ("list", &list(app, &paths))],
+        )
     };
-    let mut msg = format!("Move {what} to the trash?");
+    let mut msg = app.tf("explorer.trash_ask", &[("what", &what)]);
     let unsaved: Vec<PathBuf> = tabs_under(app, &paths)
         .into_iter()
         .filter(|&i| app.docs[i].is_modified())
         .filter_map(|i| app.docs[i].path.clone())
         .collect();
     if !unsaved.is_empty() {
-        msg.push_str(&format!(
-            " Unsaved changes in {} go to the recovery folder first.",
-            list(app, &unsaved)
-        ));
+        msg.push_str(&app.tf("explorer.trash_unsaved", &[("list", &list(app, &unsaved))]));
     }
     if had_root {
-        msg.push_str(" (The project folder itself is not trashed.)");
+        msg.push_str(app.t("explorer.trash_root_note"));
     }
-    let mut dialog = ConfirmDialog::new("Delete", msg, &[MOVE_TO_TRASH, CANCEL]);
+    let mut dialog = ConfirmDialog::new(
+        app.t("explorer.delete_title"),
+        msg,
+        &[app.t("explorer.move_to_trash"), app.t("dialog.cancel")],
+    );
     dialog.selected = 1;
     app.open_dialog(DialogWidget::Confirm(dialog), DialogAction::Trash(paths));
     Ok(())
@@ -1634,15 +1668,15 @@ pub fn answer_trash(app: &mut App, paths: &[PathBuf]) {
     let refs: Vec<&Path> = done.iter().map(PathBuf::as_path).collect();
     refresh_after(app, &refs);
     if !done.is_empty() {
-        let mut msg = format!("moved {} to the trash", list(app, &done));
+        let mut msg = app.tf("explorer.trashed", &[("list", &list(app, &done))]);
         if !kept.is_empty() {
             let files: Vec<String> = kept.iter().map(|f| f.display().to_string()).collect();
-            msg.push_str(&format!("; unsaved changes kept in {}", files.join(", ")));
+            msg.push_str(&app.tf("explorer.trashed_kept", &[("files", &files.join(", "))]));
         }
         app.info(msg);
     }
     if !errors.is_empty() {
-        app.error(format!("not moved to the trash: {}", errors.join("; ")));
+        app.error(app.tf("explorer.not_trashed", &[("errors", &errors.join("; "))]));
     }
 }
 
@@ -1652,47 +1686,48 @@ pub fn describe(app: &App, e: &vr_fs::FsOpError) -> String {
     use vr_fs::FsOpError as E;
     let p = |path: &Path| app.display_path(path);
     match e {
-        E::AlreadyExists(path) => format!("{} already exists; nothing was replaced", p(path)),
-        E::NotFound(path) => format!("{} does not exist (any more)", p(path)),
-        E::IntoItself { from, to } => {
-            format!("cannot move or copy {} into itself ({})", p(from), p(to))
-        }
-        E::NoFileName(path) => format!("{} has no file name", p(path)),
-        E::CrossDevice { from, to } => format!(
-            "{} and {} are on different file systems, so nothing was moved; copy it instead",
-            p(from),
-            p(to)
+        E::AlreadyExists(path) => app.tf("explorer.err_exists", &[("path", &p(path))]),
+        E::NotFound(path) => app.tf("explorer.err_not_found", &[("path", &p(path))]),
+        E::IntoItself { from, to } => app.tf(
+            "explorer.err_into_itself",
+            &[("from", &p(from)), ("to", &p(to))],
         ),
-        E::PartialCopy { to, source } => format!(
-            "copy stopped partway: {} is incomplete ({}); the original is untouched",
-            p(to),
-            describe(app, source)
+        E::NoFileName(path) => app.tf("explorer.no_file_name", &[("path", &p(path))]),
+        E::CrossDevice { from, to } => app.tf(
+            "explorer.err_cross_device",
+            &[("from", &p(from)), ("to", &p(to))],
         ),
-        E::InvalidName(name) => {
-            format!("invalid name {name:?}: use one name without '/' (not '.' or '..')")
-        }
-        E::OutsideRoot(path) => format!("{} is outside the project", path.display()),
-        E::TrashRefused { path, reason } => {
-            format!("{} was not moved to the trash: {reason}", p(path))
-        }
+        E::PartialCopy { to, source } => app.tf(
+            "explorer.err_partial_copy",
+            &[("to", &p(to)), ("error", &describe(app, source))],
+        ),
+        E::InvalidName(name) => app.tf(
+            "explorer.err_invalid_name",
+            &[("name", &format!("{name:?}"))],
+        ),
+        E::OutsideRoot(path) => app.tf("explorer.outside_project", &[("path", &path.display())]),
+        E::TrashRefused { path, reason } => app.tf(
+            "explorer.err_trash_refused",
+            &[("path", &p(path)), ("reason", &reason)],
+        ),
         E::LeftAt {
             path,
             intended,
             source,
-        } => format!(
-            "the file is safe but was left at {}; renaming it to {} failed: {}",
-            p(path),
-            p(intended),
-            describe(app, source)
+        } => app.tf(
+            "explorer.err_left_at",
+            &[
+                ("path", &p(path)),
+                ("intended", &p(intended)),
+                ("error", &describe(app, source)),
+            ],
         ),
-        E::BothNamesLeft { from, to, source } => format!(
-            "the file now has both names, {} and {}; nothing was deleted (removing {} failed: {source})",
-            p(from),
-            p(to),
-            p(from)
+        E::BothNamesLeft { from, to, source } => app.tf(
+            "explorer.err_both_names",
+            &[("from", &p(from)), ("to", &p(to)), ("error", &source)],
         ),
         E::Io { path, source } => format!("{}: {source}", p(path)),
-        E::Trash(msg) => format!("trash failed: {msg}"),
+        E::Trash(msg) => app.tf("explorer.err_trash", &[("error", &msg)]),
     }
 }
 
@@ -1710,7 +1745,7 @@ fn reveal(app: &mut App, _: CmdArgs) -> CmdResult {
 pub fn reveal_path(app: &mut App, path: &Path) {
     let root = root_for(app, path);
     if !path.starts_with(&root) {
-        let msg = format!("{} is outside the project", path.display());
+        let msg = app.tf("explorer.outside_project", &[("path", &path.display())]);
         app.info(msg);
         return;
     }
@@ -1765,24 +1800,24 @@ fn not_shown_reason(app: &App, path: &Path) -> String {
         .collect();
     let how = |cmd: &str| {
         if app.display_key(cmd).is_none() {
-            format!("the command {cmd}")
+            app.tf("explorer.the_command", &[("cmd", &cmd)])
         } else {
             app.key_hint(cmd)
         }
     };
     if names.iter().any(|n| n == ".git") {
-        format!("{rel} is inside .git, which the explorer never lists")
+        app.tf("explorer.nr_git", &[("path", &rel)])
     } else if path.symlink_metadata().is_err() {
-        format!("{rel} is not on disk, so the explorer has no row for it")
+        app.tf("explorer.nr_missing", &[("path", &rel)])
     } else if !app.explorer.tree.show_hidden() && names.iter().any(|n| n.starts_with('.')) {
-        format!(
-            "{rel} is hidden in the explorer (hidden files are off); show them with {}",
-            how("explorer.toggle_hidden")
+        app.tf(
+            "explorer.nr_hidden",
+            &[("path", &rel), ("how", &how("explorer.toggle_hidden"))],
         )
     } else {
-        format!(
-            "{rel} is hidden in the explorer (ignored by .gitignore); show ignored files with {}",
-            how("explorer.toggle_ignored")
+        app.tf(
+            "explorer.nr_ignored",
+            &[("path", &rel), ("how", &how("explorer.toggle_ignored"))],
         )
     }
 }
@@ -1794,9 +1829,9 @@ fn toggle_ignored(app: &mut App, _: CmdArgs) -> CmdResult {
     app.explorer.tree.set_show_ignored(on);
     app.explorer.reload_all();
     app.info(if on {
-        "explorer: ignored files shown (marked ·)"
+        app.t("explorer.ignored_shown")
     } else {
-        "explorer: ignored files hidden"
+        app.t("explorer.ignored_hidden")
     });
     Ok(())
 }
@@ -1817,7 +1852,7 @@ fn folder_search(app: &mut App, replace: bool) -> CmdResult {
     ensure_loaded(app);
     match folder_under_cursor(app) {
         Some(f) => super::search::open_folder(app, &f, replace),
-        None => app.info("Select a folder in the explorer first"),
+        None => app.info(app.t("explorer.select_folder")),
     }
     Ok(())
 }
@@ -1839,9 +1874,9 @@ fn toggle_hidden(app: &mut App, _: CmdArgs) -> CmdResult {
     app.explorer.tree.set_show_hidden(on);
     app.explorer.reload_all();
     app.info(if on {
-        "explorer: hidden files shown"
+        app.t("explorer.hidden_shown")
     } else {
-        "explorer: hidden files hidden"
+        app.t("explorer.hidden_hidden")
     });
     Ok(())
 }

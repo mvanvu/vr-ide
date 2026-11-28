@@ -9,6 +9,7 @@ use ratatui::text::Span;
 use ratatui::widgets::{Block, Clear, Widget};
 
 use crate::folder_picker::{FolderPicker, Geometry, NoticeKind, Row};
+use crate::i18n::{Lang, t};
 use crate::theme::{ExplorerKind, Theme};
 
 /// Widest the popup gets.
@@ -17,32 +18,34 @@ const MAX_WIDTH: u16 = 72;
 const MAX_ROWS: u16 = 12;
 /// Fewest list rows worth giving up the key hints for.
 const MIN_ROWS: u16 = 3;
-pub const OPEN_LABEL: &str = "[Open this folder]";
-pub const CANCEL_LABEL: &str = "[Cancel]";
-/// Shown in the empty input.
-pub const PLACEHOLDER: &str = "filter or path (~/…)";
-/// The keys listed in the footer (USER-5), whole pairs per row.
-pub const KEYS: [(&str, &str); 5] = [
-    ("enter", "in"),
-    ("bksp", "up"),
-    ("ctrl+o", "open"),
-    ("ctrl+t", "hidden"),
-    ("esc", "cancel"),
-];
+/// The keys listed in the footer (USER-5), whole pairs per row: the key name, what it does.
+pub fn keys(lang: Lang) -> [(&'static str, &'static str); 5] {
+    [
+        ("enter", t(lang, "picker.key_in")),
+        ("bksp", t(lang, "picker.key_up")),
+        ("ctrl+o", t(lang, "picker.key_open")),
+        ("ctrl+t", t(lang, "picker.key_hidden")),
+        ("esc", t(lang, "picker.key_cancel")),
+    ]
+}
 
 fn width_of(s: &str) -> usize {
     Span::raw(s).width()
 }
 
-fn toggle_label(on: bool) -> &'static str {
-    if on { "[x] hidden" } else { "[ ] hidden" }
+fn toggle_label(lang: Lang, on: bool) -> &'static str {
+    if on {
+        t(lang, "picker.hidden_on")
+    } else {
+        t(lang, "picker.hidden_off")
+    }
 }
 
 /// Key pairs packed into rows of `room` cells, two spaces between pairs.
-fn key_rows(room: usize) -> Vec<Vec<(&'static str, &'static str)>> {
+fn key_rows(lang: Lang, room: usize) -> Vec<Vec<(&'static str, &'static str)>> {
     let mut rows: Vec<Vec<(&str, &str)>> = Vec::new();
     let mut used = 0;
-    for (k, w) in KEYS {
+    for (k, w) in keys(lang) {
         let pw = width_of(k) + 1 + width_of(w);
         match rows.last_mut() {
             Some(row) if used + 2 + pw <= room => {
@@ -61,7 +64,9 @@ fn key_rows(room: usize) -> Vec<Vec<(&'static str, &'static str)>> {
 
 /// Draws the picker over `area` and records its geometry for the mouse. Picks up a listing
 /// that came in since the last frame.
-pub fn render(frame: &mut Frame, area: Rect, p: &mut FolderPicker, theme: &Theme) {
+pub fn render(frame: &mut Frame, area: Rect, p: &mut FolderPicker, theme: &Theme, lang: Lang) {
+    let (open_label, cancel_label) = (t(lang, "picker.open"), t(lang, "picker.cancel"));
+    p.lang = lang;
     p.poll();
     p.geometry = Geometry::default();
     // Borders, the path, the input, one list row and the buttons, above the status row.
@@ -76,9 +81,9 @@ pub fn render(frame: &mut Frame, area: Rect, p: &mut FolderPicker, theme: &Theme
     let inner_w = w - 2;
     // One cell of padding each side.
     let text_w = usize::from(inner_w - 2);
-    let buttons_w = width_of(OPEN_LABEL) + 1 + width_of(CANCEL_LABEL);
+    let buttons_w = width_of(open_label) + 1 + width_of(cancel_label);
     let button_rows: u16 = if buttons_w <= text_w { 1 } else { 2 };
-    let mut keys = key_rows(text_w);
+    let mut keys = key_rows(lang, text_w);
     // Fixed rows: borders, path, input, buttons, keys; the list takes the rest. Key rows give
     // way (the last first) while the list would get fewer than [`MIN_ROWS`].
     let fixed = |keys: usize| 2 + 1 + 1 + button_rows + keys as u16;
@@ -143,7 +148,7 @@ pub fn render(frame: &mut Frame, area: Rect, p: &mut FolderPicker, theme: &Theme
     let y = y + 1;
     let ix = rect.x + 1;
     buf.set_style(Rect::new(ix, y, inner_w, 1), theme.input);
-    let toggle = toggle_label(p.show_hidden());
+    let toggle = toggle_label(lang, p.show_hidden());
     let tw = width_of(toggle) as u16;
     let prompt = "> ";
     let pw = prompt.len() as u16;
@@ -167,7 +172,7 @@ pub fn render(frame: &mut Frame, area: Rect, p: &mut FolderPicker, theme: &Theme
         buf.set_stringn(
             ix + pw,
             y,
-            PLACEHOLDER,
+            t(lang, "picker.placeholder"),
             usize::from(field_w),
             theme.input.patch(theme.dim),
         );
@@ -227,7 +232,7 @@ pub fn render(frame: &mut Frame, area: Rect, p: &mut FolderPicker, theme: &Theme
             }
             Row::GoTo(path) => {
                 // The path keeps its end (the folder Enter goes to): shortened from the left.
-                let lead = "enter: go to ";
+                let lead = t(lang, "picker.go_to");
                 let room = text_w.saturating_sub(2 + width_of(lead));
                 let shown = crate::ui::status_bar::shorten_left(&p.tilde(path), room);
                 put(buf, x0 + 2, ry, lead, text_w.saturating_sub(2), theme.note);
@@ -246,10 +251,10 @@ pub fn render(frame: &mut Frame, area: Rect, p: &mut FolderPicker, theme: &Theme
 
     // Buttons: Open is the primary one.
     let by = ly + list_rows;
-    let open_w = width_of(OPEN_LABEL) as u16;
-    let cancel_w = width_of(CANCEL_LABEL) as u16;
+    let open_w = width_of(open_label) as u16;
+    let cancel_w = width_of(cancel_label) as u16;
     let open_button = Rect::new(x0, by, open_w.min(inner_w - 2), 1);
-    buf.set_stringn(x0, by, OPEN_LABEL, text_w, theme.button_selected);
+    buf.set_stringn(x0, by, open_label, text_w, theme.button_selected);
     let cancel_button = if button_rows == 1 {
         Rect::new(x0 + open_w + 1, by, cancel_w, 1)
     } else {
@@ -258,7 +263,7 @@ pub fn render(frame: &mut Frame, area: Rect, p: &mut FolderPicker, theme: &Theme
     buf.set_stringn(
         cancel_button.x,
         cancel_button.y,
-        CANCEL_LABEL,
+        cancel_label,
         text_w,
         theme.button,
     );
@@ -345,7 +350,7 @@ mod tests {
 
     fn draw(p: &mut FolderPicker, w: u16, h: u16, theme: &Theme) -> Terminal<TestBackend> {
         let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
-        t.draw(|f| render(f, f.area(), p, theme)).unwrap();
+        t.draw(|f| render(f, f.area(), p, theme, Lang::En)).unwrap();
         t
     }
 
@@ -511,7 +516,7 @@ mod tests {
         let mut p = picker("/home/user/DEV");
         let t = draw(&mut p, 120, 40, &Theme::dark());
         let s = screen(&t);
-        for (k, w) in KEYS {
+        for (k, w) in keys(Lang::En) {
             assert!(s.contains(&format!("{k} {w}")), "{k} {w}\n{s}");
         }
     }

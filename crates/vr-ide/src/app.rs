@@ -104,13 +104,17 @@ pub const RECENT_MAX: usize = 8;
 /// of the keymap); see decisions.md.
 pub const DISMISS_KEY: KeyCode = KeyCode::Esc;
 
-/// Shown for `space` + a key that is not a read-mode sequence.
+/// Shown for `space` + a key that is not a read-mode sequence. The English text of the catalog
+/// entry `app.space_hint` (`i18n_tests` checks they agree); tests compare against it.
+#[cfg(test)]
 pub const SPACE_HINT: &str = "space space: go to file";
 
 /// Lines one wheel notch scrolls.
 pub const WHEEL_LINES: usize = 3;
 
-/// What a feature that needs a project folder says while the workspace has none (AC-3).
+/// What a feature that needs a project folder says while the workspace has none (AC-3): the
+/// English text of the catalog entry `app.no_folder` (`i18n_tests` checks they agree).
+#[cfg(test)]
 pub const NO_FOLDER: &str = "add a workspace folder first (/ws open or /ws add)";
 
 /// Per-tab scroll state.
@@ -487,7 +491,10 @@ impl App {
     pub fn needs_folder(&mut self, what: &str) -> bool {
         let none = self.workspace.is_empty();
         if none {
-            self.warn(format!("{what}: {NO_FOLDER}"));
+            self.warn(self.tf(
+                "app.needs_folder",
+                &[("what", &what), ("hint", &self.t("app.no_folder"))],
+            ));
         }
         none
     }
@@ -504,16 +511,18 @@ impl App {
         let names = commands::command_names();
         let unknown = self.keymap.validate(&names);
         for w in warnings.iter().chain(&unknown) {
-            self.warn(w.to_string());
+            self.warn(crate::i18n::config_warning(self.lang(), w));
         }
         for w in self.syntax.take_startup_notices() {
             self.warn(w);
         }
         if crate::theme::Theme::named(&self.settings.theme).is_none() {
-            let msg = format!(
-                "settings: unknown theme {:?}; using {}",
-                self.settings.theme,
-                crate::theme::DEFAULT_THEME
+            let msg = self.tf(
+                "app.unknown_theme",
+                &[
+                    ("theme", &format!("{:?}", self.settings.theme)),
+                    ("default", &crate::theme::DEFAULT_THEME),
+                ],
             );
             self.warn(msg);
         }
@@ -562,15 +571,15 @@ impl App {
             .display_key("app.palette")
             .filter(|s| s.parse().is_ok_and(|k| !legacy_unreachable(&k)));
         let remedy = match palette {
-            Some(key) => format!("use the command palette ({key})"),
-            None => "run them from the command palette".to_string(),
+            Some(key) => self.tf("app.kb_remedy_key", &[("key", &key)]),
+            None => self.t("app.kb_remedy").to_string(),
         };
         Some(Notice {
             level: NoticeLevel::Warning,
-            text: format!("Keyboard: this terminal cannot send some keys; {remedy}."),
+            text: self.tf("app.kb_notice", &[("remedy", &remedy)]),
             expires: Some(Instant::now() + KEYBOARD_NOTICE_TTL),
             until_next: true,
-            detail: Some(format!("Unavailable: {}", lost.join(", "))),
+            detail: Some(self.tf("app.kb_detail", &[("keys", &lost.join(", "))])),
         })
     }
 
@@ -593,12 +602,10 @@ impl App {
                 self.fs_rx = Some(rx);
                 self.watch_config_files();
                 for e in failed {
-                    self.warn(format!("file watching: {e}"));
+                    self.warn(self.tf("app.watch_failed", &[("error", &e)]));
                 }
             }
-            Err(e) => self.warn(format!(
-                "file watching is off ({e}); external changes are not detected"
-            )),
+            Err(e) => self.warn(self.tf("app.watch_off", &[("error", &e)])),
         }
     }
 
@@ -689,9 +696,7 @@ impl App {
         }
         self.explorer.watched.extend(new);
         for e in failed {
-            self.warn(format!(
-                "explorer: {e}; that folder refreshes only after your own actions"
-            ));
+            self.warn(self.tf("app.explorer_watch", &[("error", &e)]));
         }
     }
 
@@ -714,7 +719,7 @@ impl App {
             .get_or_insert_with(|| crate::recent_files::RecentWriter::start(file));
         writer.record(path.to_path_buf());
         if let Some(e) = writer.take_error() {
-            self.warn(format!("recent files: {e}"));
+            self.warn(self.tf("app.recent_files_error", &[("error", &e)]));
         }
     }
 
@@ -754,7 +759,7 @@ impl App {
             .get_or_insert_with(|| crate::recent_files::RecentWriter::start(file));
         writer.renamed(from.to_path_buf(), to.to_path_buf());
         if let Some(e) = writer.take_error() {
-            self.warn(format!("recent files: {e}"));
+            self.warn(self.tf("app.recent_files_error", &[("error", &e)]));
         }
     }
 
@@ -780,22 +785,26 @@ impl App {
                 if let Some((gate, c)) = claim {
                     gate.open_failed(&c);
                 }
-                anyhow::bail!("{}: {e}", path.display());
+                anyhow::bail!(
+                    "{}: {}",
+                    path.display(),
+                    crate::i18n::doc_error(self.lang(), &e)
+                );
             }
         };
         doc.buffer.set_options(self.buffer_options());
         if let Some(w) = &mut self.watcher {
             doc.set_own_writes(w.own_writes());
             if let Err(e) = w.watch(&path) {
-                let msg = format!("file watching: {e}");
+                let msg = self.tf("app.watch_failed", &[("error", &e)]);
                 self.warn(msg);
             }
         }
         if doc.read_only {
             let what = not_utf8_reason(&doc);
-            self.warn(format!(
-                "{} is {what}; opened read-only",
-                self.display_path(&path)
+            self.warn(self.tf(
+                "app.opened_read_only",
+                &[("path", &self.display_path(&path)), ("why", &what)],
             ));
         }
         self.remember_recent(&path);
@@ -843,7 +852,7 @@ impl App {
             w.unwatch(&p);
         }
         if let Err(e) = w.watch(new) {
-            let msg = format!("file watching: {e}");
+            let msg = self.tf("app.watch_failed", &[("error", &e)]);
             self.warn(msg);
         }
     }
@@ -1009,7 +1018,7 @@ impl App {
             return;
         };
         if let Some(title) = self.views.get(self.active).and_then(|v| v.title) {
-            self.warn(format!("{title}: read-only (generated by vr-ide)"));
+            self.warn(self.tf("app.read_only_generated", &[("title", &title)]));
             return;
         }
         let what = not_utf8_reason(doc);
@@ -1017,8 +1026,8 @@ impl App {
             .path
             .clone()
             .map(|p| self.display_path(&p))
-            .unwrap_or_else(|| "file".to_string());
-        self.warn(format!("{name}: read-only ({what})"));
+            .unwrap_or_else(|| self.t("app.file_word").to_string());
+        self.warn(self.tf("app.read_only_why", &[("name", &name), ("why", &what)]));
     }
 
     /// Edit mode on the active tab (ctrl+i in read mode, D30); a read-only document stays in read mode.
@@ -1050,7 +1059,10 @@ impl App {
     /// The short non-modal hint for an edit attempt in read mode: one notice per burst of
     /// attempts (a repeat only extends its time).
     fn read_mode_hint(&mut self) {
-        let text = format!("Read mode: {} to edit", self.key_hint("editor.edit_mode"));
+        let text = self.tf(
+            "app.read_mode_hint",
+            &[("key", &self.key_hint("editor.edit_mode"))],
+        );
         let expires = Some(Instant::now() + INFO_NOTICE_TTL);
         if let Some(n) = self.notices.iter_mut().find(|n| n.text == text) {
             n.expires = expires;
@@ -1084,7 +1096,7 @@ impl App {
                 KeyCode::Char(' ') if key.modifiers.is_empty() => {
                     self.run_command("file.goto", CmdArgs::None);
                 }
-                _ => self.info(SPACE_HINT),
+                _ => self.info(self.t("app.space_hint")),
             }
             return true;
         }
@@ -1209,6 +1221,11 @@ impl App {
         crate::i18n::t(self.lang(), key) // i18n-scan: forwards
     }
 
+    /// The title of command `spec` in the language in use.
+    pub fn cmd_title(&self, spec: &commands::registry::CommandSpec) -> &'static str {
+        crate::i18n::command_title(self.lang(), spec.name, spec.title)
+    }
+
     /// [`App::t`] with its `{name}` placeholders filled from `args`.
     pub fn tf(&self, key: &'static str, args: &[(&str, &dyn std::fmt::Display)]) -> String {
         crate::i18n::tf(self.lang(), key, args) // i18n-scan: forwards
@@ -1324,7 +1341,7 @@ impl App {
             .display_key("app.palette")
             .filter(|p| p.parse::<KeyChord>().is_ok_and(|k| !legacy_unreachable(&k)));
         match (unsendable, palette, commands::find(cmd)) {
-            (true, Some(p), Some(spec)) => format!("{p} → {}", spec.title),
+            (true, Some(p), Some(spec)) => format!("{p} → {}", self.cmd_title(spec)),
             _ => key,
         }
     }
@@ -1381,7 +1398,7 @@ impl App {
     /// Runs a command by name; errors become notices. Returns false for unknown names.
     pub fn run_command(&mut self, name: &str, args: CmdArgs) -> bool {
         let Some(spec) = commands::find(name) else {
-            self.warn(format!("unknown command {name:?}"));
+            self.warn(self.tf("app.unknown_command", &[("name", &format!("{name:?}"))]));
             return false;
         };
         // The command guard (SEC-R8): one table decides what a remote window may run.
@@ -1392,7 +1409,7 @@ impl App {
         #[cfg(test)]
         self.ran.push(name.to_owned());
         if let Err(e) = (spec.run)(self, args) {
-            self.error(format!("{}: {e}", spec.title));
+            self.error(format!("{}: {e}", self.cmd_title(spec)));
         }
         self.sync_mode();
         self.sync_explorer_watches();
@@ -1708,7 +1725,7 @@ impl App {
                             if let Some(entry) = self.recent_workspaces.entries.get(i).cloned()
                                 && let Err(e) = commands::slash::open_recent_workspace(self, &entry)
                             {
-                                self.warn(format!("workspace: {e}"));
+                                self.warn(self.tf("ws.recent_open_failed", &[("error", &e)]));
                             }
                         }
                         None => {}
@@ -1817,9 +1834,7 @@ impl App {
                     self.recheck(&p);
                 }
             }
-            FsEvent::Error(msg) => self.warn(format!(
-                "file watching: {msg}; external changes may be missed"
-            )),
+            FsEvent::Error(msg) => self.warn(self.tf("app.watch_error", &[("error", &msg)])),
         }
     }
 
@@ -1904,7 +1919,7 @@ impl App {
             }
             // A failure without a reason says nothing the user can act on.
             Err(e) if e.is_empty() => {}
-            Err(e) => self.warn(format!("go to file: {e}")),
+            Err(e) => self.warn(self.tf("app.goto_file_error", &[("error", &e)])),
         }
         commands::palette::refresh_keeping_selection(self);
     }
@@ -1914,9 +1929,7 @@ impl App {
     pub(crate) fn note_index_cap(&mut self, listed: usize) {
         if !self.index_cap_noticed {
             self.index_cap_noticed = true;
-            self.info(format!(
-                "go to file lists the first {listed} files of this project"
-            ));
+            self.info(self.tf("app.index_cap", &[("n", &listed)]));
         }
     }
 

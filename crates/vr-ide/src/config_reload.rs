@@ -32,13 +32,15 @@ fn identity(p: &Path) -> PathBuf {
 }
 
 /// What a reloaded file had wrong, as shown in the notice.
-fn problem_text(w: &ConfigWarning) -> String {
+fn problem_text(lang: crate::i18n::Lang, w: &ConfigWarning) -> String {
     match w {
         // Its own text says "built-in defaults kept", which is not what a reload does.
-        ConfigWarning::Malformed { file, message } => {
-            format!("{}: invalid TOML: {message}", file.display())
-        }
-        other => other.to_string(),
+        ConfigWarning::Malformed { file, message } => crate::i18n::tf(
+            lang,
+            "cfgw.malformed_reload",
+            &[("file", &file.display()), ("message", message)],
+        ),
+        other => crate::i18n::config_warning(lang, other),
     }
 }
 
@@ -105,19 +107,24 @@ impl App {
 
     fn reload_settings(&mut self, path: &Path, saved: bool) {
         let (file, warnings) = Settings::load(Some(path));
-        let mut problems: Vec<String> = warnings.iter().map(problem_text).collect();
+        let mut problems: Vec<String> = warnings
+            .iter()
+            .map(|w| problem_text(self.lang(), w))
+            .collect();
         if crate::theme::Theme::named(&file.theme).is_none() {
-            problems.push(format!(
-                "{}: theme {:?} is not one of {}",
-                path.display(),
-                file.theme,
-                crate::commands::slash::THEMES.join(", ")
+            problems.push(self.tf(
+                "config.bad_theme",
+                &[
+                    ("path", &path.display()),
+                    ("theme", &format!("{:?}", file.theme)),
+                    ("themes", &crate::commands::slash::THEMES.join(", ")),
+                ],
             ));
         }
         if !problems.is_empty() {
-            self.error(format!(
-                "{SETTINGS_FILE} not applied, old values kept: {}",
-                problems.join("; ")
+            self.error(self.tf(
+                "config.settings_not_applied",
+                &[("file", &SETTINGS_FILE), ("problems", &problems.join("; "))],
             ));
             return;
         }
@@ -143,29 +150,40 @@ impl App {
         }
         if changed.is_empty() {
             if saved {
-                self.info(format!("{SETTINGS_FILE}: no setting changed"));
+                self.info(self.tf("config.settings_unchanged", &[("file", &SETTINGS_FILE)]));
             }
             return;
         }
         crate::commands::slash::apply_settings(self, next);
-        self.info(format!("{SETTINGS_FILE} applied: {}", changed.join(", ")));
+        self.info(self.tf(
+            "config.settings_applied",
+            &[("file", &SETTINGS_FILE), ("changed", &changed.join(", "))],
+        ));
     }
 
     fn reload_keymap(&mut self, path: &Path, saved: bool) {
         let (keymap, warnings) = Keymap::load(Some(path));
         let names = crate::commands::command_names();
-        let mut problems: Vec<String> = warnings.iter().map(problem_text).collect();
-        problems.extend(keymap.validate(&names).iter().map(problem_text));
+        let mut problems: Vec<String> = warnings
+            .iter()
+            .map(|w| problem_text(self.lang(), w))
+            .collect();
+        problems.extend(
+            keymap
+                .validate(&names)
+                .iter()
+                .map(|w| problem_text(self.lang(), w)),
+        );
         if !problems.is_empty() {
-            self.error(format!(
-                "{KEYMAP_FILE} not applied, old values kept: {}",
-                problems.join("; ")
+            self.error(self.tf(
+                "config.settings_not_applied",
+                &[("file", &KEYMAP_FILE), ("problems", &problems.join("; "))],
             ));
             return;
         }
         if keymap == self.keymap {
             if saved {
-                self.info(format!("{KEYMAP_FILE}: no key changed"));
+                self.info(self.tf("config.keymap_unchanged", &[("file", &KEYMAP_FILE)]));
             }
             return;
         }
@@ -175,10 +193,13 @@ impl App {
         // is named rather than silently applied.
         match self.unreachable_keys_notice() {
             Some(mut n) => {
-                n.text = format!("{KEYMAP_FILE} applied. {}", n.text);
+                n.text = self.tf(
+                    "config.keymap_applied_note",
+                    &[("file", &KEYMAP_FILE), ("note", &n.text)],
+                );
                 self.push_notice(n);
             }
-            None => self.info(format!("{KEYMAP_FILE} applied")),
+            None => self.info(self.tf("config.keymap_applied", &[("file", &KEYMAP_FILE)])),
         }
     }
 }

@@ -24,6 +24,7 @@ use crossterm::event::{
 };
 use ratatui::layout::Rect;
 
+use crate::i18n::{t, tf};
 use crate::ui::dialog::LineInput;
 
 /// How long a key waits on the UI thread for a folder's listing before showing "reading…".
@@ -165,6 +166,8 @@ pub struct FolderPicker {
     pub top: usize,
     /// Set by the renderer.
     pub geometry: Geometry,
+    /// Language of the notices; set by the renderer each frame.
+    pub lang: crate::i18n::Lang,
     reader: Reader,
     wait: Duration,
     /// Bumped per read: an answer for an older read is dropped.
@@ -283,6 +286,7 @@ impl FolderPicker {
             selected: 0,
             top: 0,
             geometry: Geometry::default(),
+            lang: crate::i18n::Lang::default(),
             reader,
             wait,
             generation: 0,
@@ -350,6 +354,28 @@ impl FolderPicker {
         }
     }
 
+    /// A read error as shown: the reader's English text (a log-safe string) mapped to its entry.
+    fn error_text(&self, e: &str) -> String {
+        let lang = self.lang;
+        match e {
+            "private folder: not listed" => t(lang, "picker.err_private").into(),
+            "cannot read: permission denied" => t(lang, "picker.err_denied").into(),
+            "no such folder" => t(lang, "picker.err_not_found").into(),
+            "not a folder" => t(lang, "picker.err_not_dir").into(),
+            "too many folder reads are stuck; wait or go elsewhere" => {
+                t(lang, "picker.err_stuck").into()
+            }
+            "the folder read stopped" => t(lang, "picker.err_stopped").into(),
+            _ => match e.strip_prefix("cannot read: ") {
+                Some(rest) => tf(lang, "picker.err_read", &[("error", &rest)]),
+                None => match e.strip_prefix("cannot start a thread: ") {
+                    Some(rest) => tf(lang, "picker.err_thread", &[("error", &rest)]),
+                    None => e.to_string(),
+                },
+            },
+        }
+    }
+
     /// The rows as drawn: `..`, the matching sub-folders, or a notice.
     pub fn rows(&self) -> Vec<Row> {
         let mut rows = Vec::new();
@@ -362,8 +388,11 @@ impl FolderPicker {
             rows.push(Row::Up);
         }
         match &self.listing {
-            Listing::Loading => rows.push(Row::Notice("reading…".into(), NoticeKind::Dim)),
-            Listing::Failed(e) => rows.push(Row::Notice(e.clone(), NoticeKind::Error)),
+            Listing::Loading => rows.push(Row::Notice(
+                t(self.lang, "picker.reading").into(),
+                NoticeKind::Dim,
+            )),
+            Listing::Failed(e) => rows.push(Row::Notice(self.error_text(e), NoticeKind::Error)),
             Listing::Ready { entries, capped } => {
                 // A typed dot asks for hidden folders, as in a shell.
                 let hidden = self.show_hidden || filter.starts_with('.');
@@ -380,17 +409,21 @@ impl FolderPicker {
                 );
                 if rows.len() == before {
                     let text = if !filter.is_empty() {
-                        format!("no folder matches “{}”", self.input.text())
+                        tf(
+                            self.lang,
+                            "picker.no_match",
+                            &[("text", &self.input.text())],
+                        )
                     } else if entries.is_empty() {
-                        "no sub-folders".to_string()
+                        t(self.lang, "picker.no_subfolders").to_string()
                     } else {
-                        "only hidden folders (ctrl+t)".to_string()
+                        t(self.lang, "picker.only_hidden").to_string()
                     };
                     rows.push(Row::Notice(text, NoticeKind::Dim));
                 }
                 if *capped {
                     rows.push(Row::Notice(
-                        format!("first {READ_LIMIT} entries only"),
+                        tf(self.lang, "picker.first_n", &[("n", &READ_LIMIT)]),
                         NoticeKind::Dim,
                     ));
                 }
