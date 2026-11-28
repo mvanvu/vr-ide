@@ -82,3 +82,60 @@ Same worktree (base b90dac5 + uncommitted T3 diff).
 | env -u BROWSER vr-ide lib ai_tests:: ssh_tests:: terminal_tests:: | 157 passed (qc/ide4.txt; first invocation errored on cargo's single-filter syntax, rerun with filters after `--`) | pass |
 | after-round3/exited.txt (developer's real-claude --tui replay, read only) | content kept above `[exited 0]`, not blank; driver garbles some columns | developer evidence, not reproduced |
 Window: unverified (manual).
+
+## QC T8 (keys, AC-14 / AC-15)
+Tree: worktree /home/rainy/DEV/vr-ide/.claude/worktrees/agent-a5678d1a256a68ae2 (HEAD 7e0f00a + uncommitted T8 changes), own target dir, `cargo build -p vr-ide` ok. Temp HOME/XDG, project = 2 folders p1 (a.txt, sub/b.rs) and p2 (c.txt). Engine: PTY driver (copy of T1's with an added kitty answer: replies `ESC[?0u ESC[?62;c` to the query, so the app enabled kitty flags: marker `kitty_query_answered` in qa-artifacts/T8/qc/s*/out). No project file touched.
+
+| Criterion | Evidence | Result |
+|---|---|---|
+| AC-14 ctrl+shift+s (ESC[115;6u), no active folder | s1: "Project" content-search box over both folders | pass |
+| AC-14 ctrl+shift+s scoped to active folder | s2/out/search_p1.txt: header "Project: p1" after opening p1/a.txt | pass |
+| AC-14 ctrl+shift+r (ESC[114;6u) same scope | s2/out/replace_p1.txt: "Project: p1" + Replace row "enter preview" | pass |
+| AC-14 space space = go to file | s3/out/spacespace.txt: Go to File list (a.txt, b.rs, c.txt) | pass |
+| AC-14 ctrl+n by focus | editor focus: s4 ctrl_n_editor "New File - File name (in p1)"; terminal focus (ESC[110;5u): tabs "1 bash" -> "1 bash, 2 bash" (term_ctrl_n) | pass |
+| AC-14 ctrl+w by focus | terminal focus: tab 2 closed (term_ctrl_w), last one closes the panel (term_ctrl_w2); editor focus: file tab closed (s5 ctrl_w_editor) | pass |
+| AC-14 zero folders notices | TUI cannot start with zero folders (cwd becomes the folder; s6 shows the cwd as folder, search opened over it, as expected). Covered by test `without_a_folder_search_replace_and_new_file_ask_for_one` (asserts notice "<what>: NO_FOLDER", no find box/dialog) | pass (cargo), unverified in the live TUI |
+| AC-15 space space only go to file; space i no edit | s3/out/space_i.txt: stays READ, hint "space space: go to file" | pass |
+| AC-15 ctrl+i (ESC[105;5u) edits | s3/out/ctrl_i.txt status EDIT; typed x edits buffer | pass |
+| AC-15 read-mode notice names new key | s4/out/readnotice.txt: "Read mode: ctrl+i to edit" | pass |
+| Window (vr-window) | no key injector: covered by `window_only_chords_stay_distinct`; live window keys unverified(manual) | unverified(manual) |
+
+Cargo: `context_keys_tests::` 15/15 pass; `vr-window input` 17/17 pass; `vr-config` 29+8 pass, 0 failed. No flaky tests.
+Non-kitty fallback (legacy tab != ctrl+i, hint pointing to palette) covered by tests `a_legacy_tab_is_not_ctrl_i`, `the_read_mode_hint_names_ctrl_i_or_the_palette_in_a_legacy_terminal`.
+
+## Rule check T8
+| Rule | Result |
+|---|---|
+| BASE-50 no project-tree edits; harness in qa-artifacts/T8/qc | ok |
+| BASE-14 / BASE-15 no polling, no kill of others | ok |
+| COST heavy commands via run-heavy.sh | ok |
+| BASE-17 no data committed to a shared DB/app | n/a |
+
+## QC T8 re-check (D44)
+Same worktree (rebuilt, ok), kitty-replying PTY driver, scenario qa-artifacts/T8/qc/r1/out.
+- ctrl+shift+f (ESC[102;6u) with a.txt open: "Project: p1  needle" (f_p1; the result rows were not yet drawn in that dump, but the scope label is right and ctrl+shift+r shows the p1 result list); pass.
+- Query "needle" kept, active file closed (ctrl+w), ctrl+shift+f: "Project  needle  2 results in 2 files" (p1/a.txt, p2/c.txt) = searched again over all folders (f_all); pass.
+- ctrl+shift+s (ESC[115;6u): Save As dialog, name "p1/a.txt" (saveas); pass.
+- ctrl+shift+r: Replace, scope "Project: p1", 1 result (ctrl_shift_r); pass.
+- ctrl+f: "File  needle" in-file find (ctrl_f); ctrl+r: "File" + Replace row (ctrl_r); pass.
+Cargo: `context_keys_tests:: search_tests::` 52/52; `vr-window input` 17/17; `vr-config` 29+8, all pass.
+Rule check T8 re-check: BASE-50, BASE-14/15, heavy via run-heavy.sh: ok.
+
+## QC R3
+Engine: cargo test + strace -f harness (no browser). Tree: worktree agent-aef0b65f7465c7fdd (uncommitted R3 diff). Artifacts: $TEAM_WS/qa-artifacts/R3/qc/ (run.sh, run.log, strace_fenced.txt, strace_external.txt, scratch crate src/main.rs).
+- Flakiness: `cargo test -p vr-core` x2: lib 169 pass / 2 ignored both runs; tests/fence.rs 8/8 both runs. `--test fence -- --test-threads=8`: 8/8. No flaky test.
+- AC-R17 (fence refuses decoy, relative, `..`): harness armed with an allowed temp dir; Document::open(decoy), save_as(decoy), save_as("rel.txt"), save_as(allowed/../x.txt), Watcher::watch(decoy file), watch(decoy dir), watch("rel"), watch(allowed/..) all refused. Control: save_as inside the allowed dir succeeds. strace -f (openat/rename/unlink/mkdir/statx/inotify_add_watch...): 0 syscalls mention the decoy dir; 0 mention rel.txt/x.txt (refused before any syscall). Decoy file unchanged (content "orig", no new files).
+- AC-R7 (remote document never touches local disk): External document (from_bytes) save, save_overwrite, reload, save_as all return NotLocal ("the document is not a local file"); to_bytes returns the buffer. strace: 9 lines total, 0 reference the decoy path or file; decoy unchanged.
+- Note: save/reload on the External doc were not given a refused-path check beyond NotLocal (it short-circuits first), which is what AC-R7 asks for.
+
+## Rule check R3
+| Rule | Result | Evidence |
+|---|---|---|
+| AC-R7 | PASS | NotLocal x4 + strace 0 decoy syscalls |
+| AC-R17 | PASS | 8 refusal cases + strace 0 decoy syscalls; fence.rs 8/8 |
+| BASE-50 | PASS | no file added/edited in project or worktree; harness only under $TEAM_WS/qa-artifacts/R3/qc/ (scratch crate has its own target dir there) |
+| BASE-14/15 | PASS | one background heavy run via run-heavy.sh, no polling |
+| BASE-17 | N/A | no database/app data committed; temp decoy dir removed |
+
+QC_PASS R3
+- T8 post-merge (HEAD 890b8d0): `ai_tests:: context_keys_tests:: search_tests:: terminal_tests::` 156 passed, 0 failed; `cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings` exit 0 (only 2 vr-term manifest unused-dependency warnings, not errors).
