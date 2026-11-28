@@ -410,15 +410,25 @@ fn forward_batches(
     sent
 }
 
+/// Caps of the prefilter regex (see [`prefilter`]).
+const PREFILTER_SIZE_LIMIT: usize = 10 << 20;
+const PREFILTER_DFA_LIMIT: usize = 2 << 20;
+
 /// A grep-regex matcher that finds candidate lines fast. It is only a filter: every
 /// candidate line is re-checked by the exact line matcher. `None` when its line model could
 /// differ from ours: `\A`/`\z` (buffer vs line anchors) or a pattern it rejects.
+///
+/// Its compiled size and lazy-DFA cache are capped like the exact matcher's `regex` defaults
+/// (10 MiB / 2 MiB) instead of ripgrep's (100 MiB / 1000 MiB per thread): the pattern can come
+/// from a remote client (SEC-R23), and a pattern over the caps just runs without a prefilter.
 fn prefilter(q: &Query) -> Option<RegexMatcher> {
     if q.regex && !prefilter_safe(&q.pattern) {
         return None;
     }
     RegexMatcherBuilder::new()
         .case_insensitive(!q.case_sensitive)
+        .size_limit(PREFILTER_SIZE_LIMIT)
+        .dfa_size_limit(PREFILTER_DFA_LIMIT)
         .multi_line(true)
         .line_terminator(Some(b'\n'))
         .crlf(true)
@@ -544,6 +554,30 @@ mod tests {
     use super::*;
     use std::fs;
     use std::sync::mpsc;
+
+    /// A regex within ripgrep's default limits (100 MiB NFA) but over the prefilter's caps.
+    const BIG_REGEX: &str = r"(?:\w{50}){8}";
+
+    #[test]
+    fn prefilter_refuses_a_regex_over_its_size_caps() {
+        assert!(
+            RegexMatcherBuilder::new().build(BIG_REGEX).is_ok(),
+            "ripgrep defaults accept it"
+        );
+        let big = Query {
+            pattern: BIG_REGEX.into(),
+            regex: true,
+            ..Query::default()
+        };
+        assert!(prefilter(&big).is_none());
+        assert!(prefilter(&q("needle")).is_some());
+    }
+
+    #[test]
+    fn engine_match_cap_is_the_one_vr_server_mirrors() {
+        // vr-server `search.rs` `ENGINE_MAX_MATCHES` repeats this value.
+        assert_eq!(MAX_MATCHES, 100_000);
+    }
 
     fn q(pattern: &str) -> Query {
         Query {

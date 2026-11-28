@@ -44,6 +44,9 @@ pub const DEADLINE: Duration = Duration::from_secs(30);
 /// Paths one file list may return, all roots together (the vr-fs index cap).
 pub const MAX_FILES: usize = vr_fs::file_index::MAX_FILES;
 
+/// vr-search's own match cap (`project.rs` `MAX_MATCHES`, crate-private there; its unit test
+/// `engine_match_cap_is_the_one_vr_server_mirrors` pins the value).
+const ENGINE_MAX_MATCHES: usize = 100_000;
 /// How often a waiting handler looks at the cancel flag and the deadline.
 const TICK: Duration = Duration::from_millis(50);
 /// After a stop, how long the handler waits for the engine's threads to wind down.
@@ -334,8 +337,16 @@ pub fn search(
                 }
             }
             Ok(SearchMsg::Error(e)) => run.error(e),
-            Ok(SearchMsg::Done { files: f, .. }) => {
+            Ok(SearchMsg::Done {
+                files: f, matches, ..
+            }) => {
                 files = f as u64;
+                if matches >= ENGINE_MAX_MATCHES {
+                    // The engine stopped early even when the helper dropped those matches.
+                    run.stop(format!(
+                        "more than {ENGINE_MAX_MATCHES} matches found; search stopped"
+                    ));
+                }
                 break;
             }
             Err(RecvTimeoutError::Timeout) => {}

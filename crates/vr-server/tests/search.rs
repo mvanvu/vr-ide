@@ -149,6 +149,20 @@ fn search_stops_at_the_hit_cap() {
 }
 
 #[test]
+fn search_is_truncated_when_the_engine_cap_hits_on_dropped_matches() {
+    // More than the engine's 100,000 matches, all in a file reached through a link out of
+    // the root: every one is dropped, yet the search did stop early.
+    let outside = tempfile::tempdir().expect("tmp");
+    fs::write(outside.path().join("big"), "x\n".repeat(100_010)).expect("write");
+    let t = tempfile::tempdir().expect("tmp");
+    symlink(outside.path().join("big"), t.path().join("k")).expect("link");
+    let (res, out) = run(&[root(0, t.path())], "x", &Caps::DEFAULT);
+    let (n, truncated, errors) = done(res);
+    assert_eq!((n, out.matches.len()), (0, 0));
+    assert!(truncated, "{errors:?}");
+}
+
+#[test]
 fn search_stops_at_the_result_byte_cap() {
     let t = tempfile::tempdir().expect("tmp");
     let line = format!("{}needle\n", "y".repeat(900));
