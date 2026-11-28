@@ -825,7 +825,8 @@ fn file_blame_runs_under_the_user_timeout() {
 fn blame_ignore_revs_file_of_the_repo_is_never_read() {
     // QC R13: `blame.ignoreRevsFile` names any file the user can read; git reads it and echoes
     // its first line in an error. An empty forced value cannot reset it: git keeps the values
-    // in a sorted list, so the empty entry is applied before the repo's path.
+    // in a sorted list, so the empty entry is applied before the repo's path. The runner adds
+    // `--no-ignore-revs-file` to every `blame` when git is 2.23 or newer, which clears it.
     let f = Fixture::new();
     f.write("a.txt", "one\n");
     f.commit_all("first");
@@ -853,5 +854,33 @@ fn blame_ignore_revs_file_of_the_repo_is_never_read() {
     // A repo without the key still blames (no extra option needed there).
     f.git(&["config", "--unset", "blame.ignoreRevsFile"]);
     let out = runner.run(&f.dir, &args, Some(b"one\n"), &lim).unwrap();
+    assert_eq!(out.code, 0, "{}", out.stderr);
+}
+
+#[test]
+fn blame_ignore_revs_file_added_through_an_include_after_the_cache_loaded_is_never_read() {
+    // The driver cache does not track included config files: a key that appears in one after
+    // the cache was filled must still not be read, so blame never depends on the probe.
+    let f = Fixture::new();
+    f.write("a.txt", "one\n");
+    f.commit_all("first");
+    let secret = f.home.join("secret.txt");
+    std::fs::write(&secret, "SECRET-LINE\n").unwrap();
+    let inc = f.dir.join("inc.cfg");
+    std::fs::write(&inc, "").unwrap();
+    f.git(&["config", "include.path", inc.to_str().unwrap()]);
+    let runner = LocalRunner::new(f.options()).unwrap();
+    runner.watch_config(&f.dir.join(".git"), &f.dir.join(".git"));
+    let lim = Limits::new(Duration::from_secs(10), 1 << 20);
+    let args = ["blame", "--porcelain", "--contents", "-", "--", "a.txt"].map(std::ffi::OsStr::new);
+    let out = runner.run(&f.dir, &args, Some(b"one\n"), &lim).unwrap();
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    std::fs::write(
+        &inc,
+        format!("[blame]\n\tignoreRevsFile = {}\n", secret.display()),
+    )
+    .unwrap();
+    let out = runner.run(&f.dir, &args, Some(b"one\n"), &lim).unwrap();
+    assert!(!out.stderr.contains("SECRET-LINE"), "{}", out.stderr);
     assert_eq!(out.code, 0, "{}", out.stderr);
 }

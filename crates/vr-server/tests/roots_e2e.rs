@@ -371,6 +371,21 @@ fn roots_a_root_folder_replaced_by_another_is_not_searched() {
     c.shutdown();
 }
 
+#[test]
+fn roots_a_root_folder_replaced_by_another_is_not_a_git_cwd() {
+    // SEC-R16: GitRun must not run in a newcomer folder at the path of a replaced root.
+    let p = project();
+    let mut c = Client::launch(ServeOptions::default());
+    let _root = c.open_root(&p.root);
+    fs::rename(&p.root, p.outer.join("moved")).expect("rename");
+    fs::create_dir_all(&p.root).expect("mkdir");
+    git_init(&p.root);
+    let (got, res) = c.git(&bytes(&p.root), &["rev-parse", "--show-toplevel"]);
+    assert!(got.data.is_empty());
+    assert!(matches!(res, Err(RpcError::OutsideRoot { .. })), "{res:?}");
+    c.shutdown();
+}
+
 #[cfg(feature = "testkit")]
 #[test]
 fn roots_testkit_prefix_search_and_git_use_the_server_paths() {

@@ -131,13 +131,8 @@ pub fn handle(ctx: &Arc<Ctx>, stream: Stream, req: Request) {
 /// replaced since by another one answers `NotFound` instead of searching the newcomer. An
 /// unknown or closed id is a bad request, as for every root-relative request.
 pub(crate) fn root_dir(ctx: &Ctx, root: u32) -> Result<PathBuf, RpcError> {
-    use std::os::unix::fs::MetadataExt;
     let r = ctx.fs_read.root(root)?;
-    let meta = fs::metadata(r.server_path()).map_err(|e| rpc_io(&e))?;
-    if (meta.dev(), meta.ino()) != r.dev_ino() {
-        return Err(RpcError::NotFound);
-    }
-    Ok(r.server_path().to_path_buf())
+    Ok(r.server_path_if_unchanged()?.to_path_buf())
 }
 
 fn resolve_roots(ctx: &Ctx, ids: &[u32]) -> Result<Vec<Root>, RpcError> {

@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use rustix::process::Pid;
@@ -144,8 +144,10 @@ const DRIVER_KEYS: &str =
 /// `blame.ignoreRevsFile` names a file git reads (and echoes a line of in an error), so a
 /// hostile repo could point it at any file the user can read. The forced empty value does not
 /// undo it: git keeps the values in a sorted list and applies the empty "reset" before the path.
-/// When the key is set, `blame` gets `--no-ignore-revs-file`, which clears the list (git 2.23,
-/// the first git that reads the key at all).
+/// Every `blame` therefore gets `--no-ignore-revs-file`, which clears the list, on any git that
+/// has the option (2.23, the first git that reads the key at all); it never depends on the
+/// cached driver probe, which does not track included config files. Older git rejects the
+/// option and does not read the key, so it is left out there.
 const IGNORE_REVS_KEY: &[u8] = b"blame.ignorerevsfile";
 const NO_IGNORE_REVS: &str = "--no-ignore-revs-file";
 
@@ -199,12 +201,10 @@ struct Drivers {
     forced: Forced,
 }
 
-/// What the driver-list read found: the extra config to force, and whether `blame` needs
-/// [`NO_IGNORE_REVS`].
+/// What the driver-list read found: the extra config to force.
 #[derive(Clone, Default)]
 struct Forced {
     config: Vec<(OsString, OsString)>,
-    no_ignore_revs: bool,
 }
 
 struct Inner {
@@ -215,6 +215,8 @@ struct Inner {
     /// Process groups of the running gits, killed by [`LocalRunner::shutdown`].
     live: Mutex<Live>,
     drivers: Mutex<Option<Drivers>>,
+    /// Whether this git has `blame --no-ignore-revs-file` (read once, from `git --version`).
+    has_no_ignore_revs: OnceLock<bool>,
     /// Config files watched for driver changes (filled once the repo is known).
     config_files: Mutex<Vec<PathBuf>>,
 }
@@ -253,6 +255,7 @@ impl LocalRunner {
                 live: Mutex::new(Live::default()),
                 drivers: Mutex::new(None),
                 config_files: Mutex::new(Vec::new()),
+                has_no_ignore_revs: OnceLock::new(),
             }),
         })
     }
@@ -324,12 +327,11 @@ impl LocalRunner {
             });
         }
         let mut config = Vec::new();
-        let mut no_ignore_revs = false;
         let mut seen: Vec<Vec<u8>> = Vec::new();
         for rec in out.stdout.split(|&b| b == 0).filter(|r| !r.is_empty()) {
             let key = rec.split(|&b| b == b'\n').next().unwrap_or_default();
             if key.eq_ignore_ascii_case(IGNORE_REVS_KEY) {
-                no_ignore_revs = true;
+                // Cleared on every blame by [`NO_IGNORE_REVS`], not by the probe.
                 continue;
             }
             let Some(first) = key.iter().position(|&b| b == b'.') else {
@@ -361,15 +363,48 @@ impl LocalRunner {
             }
             seen.push(section_and_name);
         }
-        let forced = Forced {
-            config,
-            no_ignore_revs,
-        };
+        let forced = Forced { config };
         *self.inner.drivers.lock().unwrap() = Some(Drivers {
             stamp,
             forced: forced.clone(),
         });
         Ok(forced)
+    }
+
+    /// Whether this git knows `blame --no-ignore-revs-file` (2.23+), read once. An unreadable
+    /// version counts as supported: a blame that fails is safer than one that reads the file.
+    fn supports_no_ignore_revs(&self, cwd: &Path, call: &Limits) -> bool {
+        if let Some(v) = self.inner.has_no_ignore_revs.get() {
+            return *v;
+        }
+        let lim = Limits {
+            cancel: call.cancel.clone(),
+            ..Limits::new(
+                self.inner.opts.timeout.min(call.timeout),
+                self.inner.opts.max_output,
+            )
+        };
+        let args: [&OsStr; 1] = ["--version".as_ref()];
+        let Ok(out) = self.spawn(cwd, &args, None, lim, &[]) else {
+            return true;
+        };
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut nums = text
+            .trim()
+            .strip_prefix("git version ")
+            .unwrap_or_default()
+            .split('.')
+            .map(|p| {
+                p.chars()
+                    .take_while(char::is_ascii_digit)
+                    .collect::<String>()
+            })
+            .map(|p| p.parse::<u32>().ok());
+        let ok = match (nums.next().flatten(), nums.next().flatten()) {
+            (Some(major), Some(minor)) => (major, minor) >= (2, 23),
+            _ => true,
+        };
+        *self.inner.has_no_ignore_revs.get_or_init(|| ok)
     }
 
     fn config_stamp(&self) -> ConfigStamp {
@@ -593,7 +628,9 @@ impl GitExec for LocalRunner {
         };
         let with_flag: Vec<&OsStr>;
         let args = match args.split_first() {
-            Some((&sub, rest)) if forced.no_ignore_revs && sub == OsStr::new("blame") => {
+            Some((&sub, rest))
+                if sub == OsStr::new("blame") && self.supports_no_ignore_revs(cwd, &lim) =>
+            {
                 with_flag = [sub, OsStr::new(NO_IGNORE_REVS)]
                     .into_iter()
                     .chain(rest.iter().copied())
