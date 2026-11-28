@@ -25,7 +25,7 @@ use vr_search::{ProjectMatch, Query, SearchMsg};
 
 use crate::error::{RemoteError, server_text};
 use crate::remote::Remote;
-use crate::session::Item;
+use crate::session::{Item, Session};
 
 /// Matches one search may return (SEC-R23, D41); the helper's cap mirrored on the client.
 pub const MAX_HITS: usize = 10_000;
@@ -171,7 +171,8 @@ fn run_search(
             whole_word: q.whole_word,
         },
     };
-    let out = match remote.open(req) {
+    lease.seam(LeaseStep::Run);
+    let out = match lease.open_stream(req) {
         Ok(stream) => pump_search(stream, &lease, cancel, tx, caps, started),
         Err(e) => {
             let _ = tx.send(SearchMsg::Error(e.to_string()));
@@ -331,7 +332,8 @@ fn run_file_list(remote: &Remote, roots: Vec<(PathBuf, String)>, tx: &Sender<Ind
         let _ = tx.send(IndexMsg::Error(why.join("; ")));
         return;
     }
-    let listed = match remote.open(Request::FileList { roots: lease.ids() }) {
+    lease.seam(LeaseStep::Run);
+    let listed = match lease.open_stream(Request::FileList { roots: lease.ids() }) {
         Ok(stream) => pump_files(stream, &lease, roots.len(), tx),
         Err(e) => Err(Some(e.to_string())),
     };
@@ -425,8 +427,13 @@ fn pump_files(
 
 /// Roots one run opened on the server: `(id, the caller's folder, index in the caller's list)`.
 /// Dropping it closes them.
+///
+/// Root ids are numbers of one helper process (SEC-R16), so the lease keeps the session that
+/// was live when it opened its first root and sends every `OpenRoot`, the run's request and
+/// the `CloseRoot`s on that session only. Across a reconnect the old session refuses them
+/// (`Disconnected`) instead of the ids reaching a helper where they name other folders.
 pub(crate) struct RootLease {
-    remote: Remote,
+    session: Result<Session, RemoteError>,
     roots: Vec<(u32, PathBuf, usize)>,
 }
 
@@ -437,17 +444,29 @@ impl RootLease {
         folders: &[PathBuf],
     ) -> (RootLease, Vec<(PathBuf, RemoteError)>) {
         let mut lease = RootLease {
-            remote: remote.clone(),
+            session: remote.session(),
             roots: Vec::new(),
         };
         let mut failed = Vec::new();
         for (slot, folder) in folders.iter().enumerate() {
-            match open_root(remote, folder) {
+            let opened = match &lease.session {
+                Ok(session) => open_root(session, folder),
+                Err(e) => Err(e.clone()),
+            };
+            match opened {
                 Ok((id, _real)) => lease.roots.push((id, folder.clone(), slot)),
                 Err(e) => failed.push((folder.clone(), e)),
             }
         }
         (lease, failed)
+    }
+
+    /// Opens the run's stream on the lease's session.
+    fn open_stream(&self, req: Request) -> Result<crate::session::Stream, RemoteError> {
+        match &self.session {
+            Ok(session) => session.open(req),
+            Err(e) => Err(e.clone()),
+        }
     }
 
     fn is_empty(&self) -> bool {
@@ -465,22 +484,62 @@ impl RootLease {
     fn slot_of(&self, id: u32) -> Option<usize> {
         self.roots.iter().find(|r| r.0 == id).map(|r| r.2)
     }
+
+    #[cfg(feature = "testkit")]
+    fn seam(&self, step: LeaseStep) {
+        let hooks = crate::fs::lock(&LEASE_HOOKS).clone();
+        let folders: Vec<PathBuf> = self.roots.iter().map(|r| r.1.clone()).collect();
+        for hook in hooks {
+            hook(step, &folders);
+        }
+    }
+
+    #[cfg(not(feature = "testkit"))]
+    fn seam(&self, _step: LeaseStep) {}
+}
+
+/// Where a run stands when the test seam ([`add_lease_hook`]) is called.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeaseStep {
+    /// The roots are open; the `Search` / `FileList` is about to go out.
+    Run,
+    /// The run ended; the `CloseRoot`s are about to go out.
+    Close,
+}
+
+#[cfg(feature = "testkit")]
+type LeaseHook = Arc<dyn Fn(LeaseStep, &[PathBuf]) + Send + Sync>;
+
+#[cfg(feature = "testkit")]
+static LEASE_HOOKS: std::sync::Mutex<Vec<LeaseHook>> = std::sync::Mutex::new(Vec::new());
+
+/// Test seam: `f` is called with the lease's folders at each [`LeaseStep`] of every search and
+/// file list of this process (tests hold a run there across a reconnect). Hooks stay for the
+/// process, so each one filters on folders of its own test.
+#[cfg(feature = "testkit")]
+#[doc(hidden)]
+pub fn add_lease_hook(f: impl Fn(LeaseStep, &[PathBuf]) + Send + Sync + 'static) {
+    crate::fs::lock(&LEASE_HOOKS).push(Arc::new(f));
 }
 
 impl Drop for RootLease {
     fn drop(&mut self) {
+        self.seam(LeaseStep::Close);
         for (id, _, _) in &self.roots {
-            close_root(&self.remote, *id);
+            if let Ok(session) = &self.session {
+                close_root(session, *id);
+            }
         }
     }
 }
 
 /// `OpenRoot` of `folder`: the root id and the server's resolved path of it.
-pub(crate) fn open_root(remote: &Remote, folder: &Path) -> Result<(u32, PathBuf), RemoteError> {
+pub(crate) fn open_root(session: &Session, folder: &Path) -> Result<(u32, PathBuf), RemoteError> {
     let req = Request::OpenRoot {
         path: folder.as_os_str().as_bytes().to_vec(),
     };
-    match remote.call(req, CALL_DEADLINE)? {
+    match session.call(req, CALL_DEADLINE)? {
         Response::Root { root, real, .. } => {
             Ok((root, PathBuf::from(std::ffi::OsString::from_vec(real))))
         }
@@ -491,8 +550,8 @@ pub(crate) fn open_root(remote: &Remote, folder: &Path) -> Result<(u32, PathBuf)
 
 /// `CloseRoot`; a failure leaves a root open on the server until the connection ends, which
 /// costs one of its root slots and nothing else.
-pub(crate) fn close_root(remote: &Remote, id: u32) {
-    if let Err(e) = remote.call(Request::CloseRoot { root: id }, CALL_DEADLINE) {
+pub(crate) fn close_root(session: &Session, id: u32) {
+    if let Err(e) = session.call(Request::CloseRoot { root: id }, CALL_DEADLINE) {
         tracing::debug!(root = id, error = %e, "close root failed");
     }
 }

@@ -23,6 +23,11 @@ const MONOSPACE_CANDIDATES: [&str; 9] = [
     "Courier New",
 ];
 
+/// Fallback families drawn before the other candidates: their stroke weight sits closest to the
+/// usual DejaVu-like primary, so a fallback letter does not look heavier than its neighbours
+/// (Noto Sans Mono strokes are heavier).
+const FALLBACK_FIRST: [&str; 1] = ["Liberation Mono"];
+
 /// Longest grapheme cluster shaped as is; longer ones (runs of combining marks) are cut, so
 /// one cell can never cost unbounded shaping time or cache memory.
 const MAX_CLUSTER_BYTES: usize = 64;
@@ -774,12 +779,12 @@ fn order_fallbacks(
 ) -> Vec<String> {
     let mut others: Vec<String> = monospaced.collect();
     others.sort_unstable();
-    let mut families: Vec<String> = Vec::new();
-    for name in candidates
+    let (preferred, rest): (Vec<String>, Vec<String>) = candidates
         .iter()
         .map(|name| (*name).to_owned())
-        .chain(others)
-    {
+        .partition(|name| FALLBACK_FIRST.iter().any(|f| f.eq_ignore_ascii_case(name)));
+    let mut families: Vec<String> = Vec::new();
+    for name in preferred.into_iter().chain(rest).chain(others) {
         if families.len() == MAX_FALLBACKS {
             break;
         }
@@ -1242,6 +1247,15 @@ mod tests {
         );
         assert!(squashed.iter().all(|i| i.data.len() == 3 * 4));
         assert!(squashed.iter().all(|i| i.data.iter().all(|&a| a == 255)));
+    }
+
+    /// A letter several fallback families can draw comes from the one closest in weight to the
+    /// primary: Liberation Mono before Noto Sans Mono, whatever the candidate list order.
+    #[test]
+    fn fallback_order_prefers_liberation_mono_over_noto() {
+        let installed = ["DejaVu Sans Mono", "Noto Sans Mono", "Liberation Mono"];
+        let order = order_fallbacks("DejaVu Sans Mono", &installed, std::iter::empty());
+        assert_eq!(order, vec!["Liberation Mono", "Noto Sans Mono"]);
     }
 
     /// Fallbacks come in a fixed order: the known monospace candidates first, then the other
