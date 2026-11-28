@@ -184,9 +184,9 @@ fn submit(app: &mut App, s: &str) {
 /// Puts the explorer cursor on the row at `rel` (expanding its folders) with focus.
 fn select(app: &mut App, rel: &str) {
     app.run_command("explorer.focus", crate::commands::CmdArgs::None);
-    let target = app.root().join(rel);
+    let target = app.root().unwrap().join(rel);
     for a in target.ancestors().collect::<Vec<_>>().into_iter().rev() {
-        if a.starts_with(app.root()) && a != target && !app.explorer.expanded.contains(a) {
+        if a.starts_with(app.root().unwrap()) && a != target && !app.explorer.expanded.contains(a) {
             app.explorer.expand(a).unwrap();
         }
     }
@@ -266,7 +266,7 @@ fn explorer_rename_open_file_updates_tab() {
     let (d, mut app) = project();
     let r = d.path().to_path_buf();
     app.open_path(Path::new("src/main.rs")).unwrap();
-    crate::app_tests::space_i(&mut app);
+    crate::app_tests::ctrl_i(&mut app);
     typ(&mut app, "x");
     app.open_path(Path::new("README.md")).unwrap();
     select(&mut app, "src/main.rs");
@@ -358,7 +358,7 @@ fn explorer_delete_confirms_then_trashes() {
     let trash = fake_trash(&mut app, &side.path().join("trash"));
     app.recovery_dir = Some(side.path().join("recovery"));
     app.open_path(Path::new("README.md")).unwrap();
-    crate::app_tests::space_i(&mut app);
+    crate::app_tests::ctrl_i(&mut app);
     typ(&mut app, "unsaved ");
     app.open_path(Path::new("composer.json")).unwrap();
     app.open_path(Path::new("src/main.rs")).unwrap();
@@ -740,7 +740,7 @@ fn startup_lists_leftover_temp_files_and_keeps_them() {
     assert!(!n.contains("vr-tmp"), "src is not expanded yet: {n}");
     app.notices.clear();
     select(&mut app, "src/.main.rs.vr-tmp-4242-99-0");
-    let src = app.root().join("src");
+    let src = app.root().unwrap().join("src");
     app.explorer.collapse(&src);
     app.run_command("explorer.focus", crate::commands::CmdArgs::None);
     let i = app
@@ -845,7 +845,7 @@ fn trash_of_unsaved_file_stops_when_recovery_fails() {
     fs::write(side.path().join("blocked"), "").unwrap();
     app.recovery_dir = Some(side.path().join("blocked/recovery"));
     app.open_path(Path::new("README.md")).unwrap();
-    crate::app_tests::space_i(&mut app);
+    crate::app_tests::ctrl_i(&mut app);
     typ(&mut app, "mine ");
     select(&mut app, "README.md");
     app.handle_key(key(KeyCode::Delete));
@@ -1755,7 +1755,7 @@ fn ctrl_e_hides_the_explorer_and_returns_focus_to_the_editor() {
         assert!(app.palette.is_none());
     }
     // Keys typed now go to the file, not the hidden tree: ctrl+i edits it (D145).
-    crate::app_tests::space_i(&mut app);
+    crate::app_tests::ctrl_i(&mut app);
     app.handle_key(key(KeyCode::Char('x')));
     assert_eq!(
         app.active_doc().unwrap().buffer.text().to_string(),

@@ -54,6 +54,13 @@ impl WsJob {
 }
 
 impl App {
+    /// What the welcome screen's Add workspace button and its key do (AC-2, D2): the one
+    /// entry point both reach. For now the command line with `/ws open ` typed, the cursor at
+    /// its end (path completion follows).
+    pub fn add_workspace_action(&mut self) {
+        commands::workspace::open_slash(self, "/ws open ");
+    }
+
     /// Runs `work` on its own thread and waits [`App::ws_job_wait`] for it: `Some` with the
     /// result when it came in time, else `None` (a notice says it is still waiting, and
     /// [`App::drain_ws_job`] applies the result when it arrives).
@@ -161,6 +168,7 @@ impl App {
     ) -> Result<RootId, WorkspaceError> {
         let id = self.workspace.add_checked(checked?)?;
         self.roots_changed();
+        self.remember_first_folder();
         if let Some(r) = self.workspace.get(id) {
             let msg = format!("workspace: added {}", r.name);
             self.info(msg);
@@ -268,7 +276,16 @@ impl App {
     pub fn add_root(&mut self, path: &Path) -> Result<RootId, WorkspaceError> {
         let id = self.workspace.add(path)?;
         self.roots_changed();
+        self.remember_first_folder();
         Ok(id)
+    }
+
+    /// The first folder of a window that had none (AC-3): that workspace goes in front of the
+    /// recent list, as an opened one does.
+    fn remember_first_folder(&mut self) {
+        if self.workspace.len() == 1 {
+            self.remember_workspace();
+        }
     }
 
     /// Removes a root from the workspace. Nothing on disk is touched and nothing is closed:
@@ -449,6 +466,10 @@ impl App {
     /// Puts the current workspace in front of the recent list and writes the list. The file
     /// is read again first, so workspaces another vr-ide recorded meanwhile are kept.
     pub fn remember_workspace(&mut self) {
+        // No folder: nothing to come back to.
+        if self.workspace.is_empty() {
+            return;
+        }
         // TOML cannot hold such a path: the entry would fail the whole list's write (or
         // come back as another, missing folder), so this workspace is not listed.
         if let Some(p) = self.workspace.non_utf8_root() {
@@ -481,7 +502,7 @@ impl App {
         // Folders of removed roots leave `expanded`, so their watches end here too.
         commands::explorer::sync_roots(self);
         self.sync_explorer_watches();
-        if self.file_index.is_some() || self.index_rx.is_some() {
+        if self.index_wanted || self.file_index.is_some() || self.index_rx.is_some() {
             // Dropping the receiver stops a build of the old roots.
             self.file_index = None;
             self.index_rx = None;

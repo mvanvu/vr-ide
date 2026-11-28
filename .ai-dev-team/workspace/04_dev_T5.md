@@ -1,133 +1,224 @@
-# T5 Desktop entry new form + migration
-Task: `| T5 | Desktop entry new form + migration | fe | T1 | crates/vr-ide/src/desktop.rs, desktop_tests.rs | security | BASE, COST, AC-W7 | cargo test -p vr-ide desktop |`
+# T5 In-IDE folder picker popup (+ wire welcome Add workspace)
+- Worktree: /home/rainy/DEV/vr-ide/.claude/worktrees/agent-a18713423da9c9482 (branch worktree-agent-a18713423da9c9482)
+- Skills called: ai-dev-team:implementation, ai-dev-team:ui-ux-design (TUI rules only)
+- Tools available: Bash, Read, Edit, Write, Skill, ToolSearch, SubagentHandback (+ deferred TaskStop etc.)
 
 ## Progress
-- read desktop.rs, desktop_tests.rs, spec "Launch", D3
-- red: new tests fail to compile (EntryForm, migrate_on_window_start missing)
-- green: cargo test -p vr-ide desktop 21 passed
-- code: EntryForm, launches_in_window, migrate_on_window_start; dropped db refresh in migration (wrote mimeinfo.cache into the test dir)
-- related tests, clippy, fmt, guard: green (output below)
+- read: spec AC-2/AC-8, decisions D3/D5, capabilities.md, ui/dialog.rs, ui/palette.rs, ai picker render (ui/ai_view.rs), slash::DirListing, app_workspace JOB_WAIT pattern
+- red: wrote the state and render tests together with the code. The first run had 6 real failures (initial highlight on `..`, `~user` taken as a path, hidden toggle losing the highlight, PageUp before the first frame, a test deadlock in an edition-2024 if-let, missing snapshots). All fixed in code, not in tests.
+- red-proof (BASE-51): `go_to` mutated to a blocking `recv()` → `folder_picker_slow_folder_does_not_block_the_ui` hung (killed by `timeout 100`, exit 143). File restored from `qa-artifacts/T5/folder_picker.rs.orig`, `cmp` = identical.
+- code: done. Snapshots accepted once, after the code was final (15 files).
+- related tests, clippy (default + --no-default-features), guard: green (output below)
+- PHASE-A DONE. Phase B (wiring welcome Add workspace) waits for "T1 committed".
 
-- Files changed: `crates/vr-ide/src/desktop.rs`, `crates/vr-ide/src/desktop_tests.rs`
-- Tests added (desktop_tests.rs): `install_window_form_writes_a_direct_launch_entry`, `migration_rewrites_an_old_entry_of_ours_once`, `migration_leaves_new_absent_and_terminal_form_entries_alone`, `migration_never_touches_a_foreign_entry`, `migration_never_follows_or_replaces_a_symlinked_entry`, `migration_skips_an_entry_that_starts_another_binary`, `migration_write_failure_returns_a_warning_and_keeps_the_entry`, `uninstall_removes_both_forms`; `exec_round_trips_hostile_path` extended to all three forms. All use a tempdir as data home; none touches `~/.local/share`. `desktop-file-validate` (/usr/bin) validates the window-form and migrated entries.
+## Files (phase A)
+- new `crates/vr-ide/src/folder_picker.rs`: picker state + 11 tests
+- new `crates/vr-ide/src/ui/folder_picker.rs`: render + 9 tests (5 snapshot sets × 80x24 / 120x40 / 40x12)
+- new `crates/vr-ide/src/ui/snapshots/vr_ide__ui__folder_picker__tests__folder_picker_{listing,filtered,unreadable,scrolled,typed_path}_{80x24,120x40,40x12}.snap`
+- `crates/vr-ide/src/lib.rs` (+`pub mod folder_picker;`), `crates/vr-ide/src/ui/mod.rs` (+`pub mod folder_picker;`)
+- `$TEAM_STATE/capabilities.md` (+1 line)
 
-## API for T4
-- `pub enum EntryForm { Window, GnomeTerminal, Terminal }` (desktop.rs:62)
-- `pub fn launches_in_window() -> bool` (desktop.rs:75) — returns `true` today. **T4 gates it** on the `window` feature (and the display check if wanted). `run_install` picks `Window` when it is true, else `GnomeTerminal` when `gnome-terminal` is on PATH, else `Terminal`.
-- `pub fn build_entry(exe: &str, form: EntryForm) -> String`, `pub fn install(data_home, exe, form: EntryForm)` — signature changed from `bool` to `EntryForm`; only callers are `run_install` and the tests.
-- `pub fn migrate_on_window_start(data_home: &Path, exe: &Path) -> Option<String>` (desktop.rs:217). T4 calls it once at window start with `desktop::data_home()?` and `std::env::current_exe()?` (skip silently if either errors) and shows the returned text as a notice:
-  - `Some("Updated the vr-ide menu entry to open its own window.")` — rewritten.
-  - `Some("warning: could not update the vr-ide menu entry: …")` — write failed; entry unchanged.
-  - `None` — absent, not a regular file (symlink), no exact marker line, not the GNOME Terminal form (already new, or the `Terminal=true` form), or `TryExec` names a different binary than `exe`.
-  - Never panics; idempotent (second call `None`, file not rewritten).
-
-## Deviations / decisions (for review)
-- **Different binary → no rewrite.** The migration only rewrites when the entry's `TryExec` is the same file as the running exe (canonicalized). Reason: a dev build (`target/debug/vr-ide`) opening a window must not repoint the user's menu entry at itself, and an entry naming another (possibly TUI-only) binary must not be switched to `Terminal=false`. That binary updates its own entry on its own first window start, or the user runs `--install-desktop`.
-- **`Terminal=true` form (non-GNOME desktops) is not migrated** — AC-W7 names only the gnome-terminal form. With the window binary it still works (a terminal opens beside the window). Leader/user may want it migrated too; it is a one-line change (`exec.starts_with(GNOME_EXEC_PREFIX)` → also `Terminal=true`).
-- **No `update-desktop-database` after migration**: the entry has no `MimeType`, so the MIME cache does not change; it also keeps the function free of child processes on window start.
-- Safe write: re-runs `check_target` (marker, no symlink) right before `write_atomic` (O_NOFOLLOW temp file + rename, which replaces a symlink rather than following it); `validate_exe` runs on the exe before the Exec line is built.
-- Brief said BASE-1..51; rule-packs.md §3 in plugin 1.0.45 lists BASE-1..49, so the table covers 1..49.
-
-## Commands run
+## API for callers (welcome = phase B; AI picker "+ Add folder…" = T2)
+```rust
+use crate::folder_picker::{FolderPicker, PickOutcome, start_dir};
+let home = crate::session::home_dir().unwrap_or_else(|| "/".into());
+let start = start_dir(&home, active_root_path);          // Option<&Path>: parent of the active root, else home
+let private = vec![crate::ai::accounts::accounts_dir(&state)];   // SEC-16: never listed
+let mut picker = FolderPicker::new(&start, &home, private).titled("Add Folder");
+// keys / paste / mouse, routed first while open (modal):
+match picker.handle_key(&key) /* handle_paste(&text) -> (); handle_mouse(&ev) -> PickOutcome */ {
+    PickOutcome::Pending => {}
+    PickOutcome::Picked(dir) => { /* close, then apply caller rules: /ws open (welcome) or /ws add (AI) */ }
+    PickOutcome::Cancelled => { /* close */ }
+}
+// draw (overlay, after the palette): crate::ui::folder_picker::render(frame, area, &mut picker, theme)
+// event loop background pass: if picker.poll() { app.dirty = true }   // a slow folder answered
 ```
-$ cargo test -p vr-ide desktop     # red first
-error[E0432]: unresolved imports `crate::desktop::EntryForm`, `crate::desktop::migrate_on_window_start`
-$ cargo test -p vr-ide desktop     # after code (1st run)
-test desktop_tests::migration_rewrites_an_old_entry_of_ours_once ... FAILED   (left: 2 right: 1 — mimeinfo.cache from the db refresh; refresh removed)
-$ cargo test -p vr-ide desktop
-test result: ok. 21 passed; 0 failed; 0 ignored; 0 measured; 1123 filtered out; finished in 0.10s
-test result: ok. 2 passed; 0 failed; ... (other targets: 0 run)
-$ cargo clippy -p vr-ide --all-targets -- -D warnings
-    Finished `dev` profile [unoptimized + debuginfo] target(s) in 31.31s
-$ rustfmt --edition 2024 crates/vr-ide/src/desktop.rs crates/vr-ide/src/desktop_tests.rs   (ok)
-$ cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings      # guard, exact
-warning: unused workspace dependency `vr-window`   (Cargo.toml, T2's in-progress change, not mine)
-    Checking vr-ide v0.1.0
-    Checking vr-window v0.1.0
-    Finished `dev` profile [unoptimized + debuginfo] target(s) in 30.48s   (exit 0)
-```
+- The picker does NOT validate `Picked(path)` (exists / UTF-8 / nested root). The caller's `/ws open` / `/ws add` code reports refusals as it does today.
+- Phase B plan: `App.folder_picker: Option<(FolderPicker, PickFor)>` with `enum PickFor { OpenWorkspace }`. T2 adds `PickFor::AiAddFolder { tool, account, … }` and its match arm. Key/mouse/paste routing, render and `poll` are shared, so T2 only adds the variant and its arm.
 
-## Out-of-scope noticed
-- Workspace manifest warning `unused workspace dependency vr-window` (T2 / T4 territory).
-- AC-W7 text lives in 02_tasks.md; spec 01_spec.md "Launch" has the same behaviour without the `AC-W7` label.
+## Keys (popup only, listed in its footer; USER-5: ctrl / plain keys, no alt, no ctrl+shift)
+| Key | Action |
+|---|---|
+| Up / Down / PageUp / PageDown | move the highlight (wheel: 3 rows) |
+| Enter | go into the highlighted folder; the `..` row goes up; with a typed path: go there (auto-repeat ignored) |
+| Backspace (empty input) | go up, highlighting the folder just left |
+| typing | filter (case-insensitive substring). A leading `.` also shows hidden folders. Text with `/`, or `~` alone, is a path (`~` and `~/x` expanded; relative paths are under the folder shown) |
+| paste | into the input (a path) |
+| ctrl+o / [Open this folder] | pick the folder shown (or the typed path) |
+| ctrl+t / [ ] hidden | show / hide hidden folders |
+| Esc / [Cancel] | cancel |
+| click / double click (400 ms) | select / go in |
+
+## Design (USER-3: built directly, design QA reviews the render)
+A palette-like popup under the tab bar, at most 72 cells wide, with a stable height (list up to 12 rows); the status row stays visible. From top to bottom:
+- path row: bold info colour, shortened from the left, with `i/n` when the list overflows
+- input: `> ` with a dim placeholder "filter or path (~/…)" and the hidden toggle on the right
+- list: `▸ name/` in the explorer's Folder colour, `..` dim, highlight in `list_selected`, notices dim or in the error colour, and an "enter: go to …/path" note
+- buttons: `[Open this folder]` (button_selected) and `[Cancel]`
+- key footer: keys in the warning colour, words dim. It wraps to 2 rows at 40 columns, and key rows give way when the list would get fewer than 3 rows.
+
+Snapshots are listed above (default synthwave theme). `folder_picker_render_is_themed` checks the popup, highlight and button colours in dark, light, dracula and synthwave.
+
+## Commands + output (trimmed)
+```
+$ cargo test -p vr-ide folder_picker
+test folder_picker::tests::folder_picker_starts_in_home_or_the_parent_of_the_active_root ... ok
+test folder_picker::tests::folder_picker_lists_sorted_sub_folders_hidden_behind_a_toggle ... ok
+test folder_picker::tests::folder_picker_enter_goes_in_and_backspace_or_dotdot_goes_up ... ok
+test folder_picker::tests::folder_picker_typing_filters_and_enter_takes_the_top_match ... ok
+test folder_picker::tests::folder_picker_typed_or_pasted_path_with_tilde ... ok
+test folder_picker::tests::folder_picker_ctrl_o_picks_the_folder_shown_and_esc_cancels ... ok
+test folder_picker::tests::folder_picker_unreadable_or_missing_folder_shows_a_notice_row ... ok
+test folder_picker::tests::folder_picker_lists_links_to_folders_and_hides_private_folders ... ok
+test folder_picker::tests::folder_picker_huge_folder_is_capped_with_a_notice ... ok
+test folder_picker::tests::folder_picker_slow_folder_does_not_block_the_ui ... ok
+test folder_picker::tests::folder_picker_mouse_click_double_click_and_wheel ... ok
+test ui::folder_picker::tests::folder_picker_render_listing ... ok
+test ui::folder_picker::tests::folder_picker_render_filter_and_error_rows ... ok
+test ui::folder_picker::tests::folder_picker_render_long_list_scrolls_and_counts ... ok
+test ui::folder_picker::tests::folder_picker_long_path_is_shortened_from_the_left ... ok
+test ui::folder_picker::tests::folder_picker_render_is_themed ... ok
+test ui::folder_picker::tests::folder_picker_mouse_hits_what_was_drawn ... ok
+test ui::folder_picker::tests::folder_picker_tiny_screen_draws_nothing ... ok
+test ui::folder_picker::tests::folder_picker_render_typed_path ... ok
+test ui::folder_picker::tests::folder_picker_footer_lists_the_keys ... ok
+test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 1171 filtered out
+$ cargo clippy -p vr-ide --all-targets -- -D warnings      → Finished, no warnings
+$ run-heavy.sh cargo clippy -p vr-ide --all-targets --no-default-features -- -D warnings  → nodef exit=0
+$ run-heavy.sh bash -c 'cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings'  → guard exit=0
+```
+Full log: `qa-artifacts/T5/guard.log`. Window + --tui run: phase B (the popup cannot be reached before the wiring).
 
 ## Reuse
 | Needed | Looked in | Result |
 |---|---|---|
-| safe write / ours-check / exe validation | desktop.rs | reused `write_atomic`, `check_target`, `read_regular_nofollow`, `validate_exe` |
-| Exec parsing in tests | desktop_tests.rs | reused `parse_exec`, `exec_of`, `fake_exe`, `validate` |
-| capability index | `.ai-dev-team/capabilities.md` (no desktop entry) | nothing new to add beyond desktop.rs API above |
+| one-line input | capabilities.md | reused `ui::dialog::LineInput` |
+| folder listing | `vr_fs::Tree::children`, `slash::DirListing` | not reused. Tree lists files too and needs a root and ignore rules. DirListing is private, swallows errors (so no notice row) and caps at 1000 entries including files. The new `read_folders` keeps DirListing's link rule (stat only links). |
+| off-UI-thread read | `app_workspace::run_ws_job` / `JOB_WAIT` | same pattern (thread + `recv_timeout` + later drain), kept inside the picker because `run_ws_job` is bound to App and has a single slot |
+| left path shortening | `ui::status_bar::shorten_left` | reused |
+| right cut with … | `ui::explorer::fit` | reused |
+| safe labels | `ui::safe_text::sanitize` | reused |
+| lexical normalisation | `workspace::normalize` | reused |
+| folder colour, popup colours | `Theme::explorer(Folder)`, `popup`, `popup_border`, `input`, `list_selected`, `button[_selected]` | reused |
+| SEC-16 private folders | `slash::in_accounts` | same rule, as a `private` list (the caller passes the accounts dir) |
 
-## Rule compliance
+## Rule compliance (phase A)
 | Rule | Status | Evidence |
 |---|---|---|
-| AC-W7 | pass | `install_window_form_writes_a_direct_launch_entry`, `migration_rewrites_an_old_entry_of_ours_once`, `migration_never_touches_a_foreign_entry`, `migration_never_follows_or_replaces_a_symlinked_entry`; run_install picks `EntryForm::Window` via `launches_in_window()` |
-| BASE-1 | pass | `git diff --stat` touches only crates/vr-ide/src/desktop.rs, desktop_tests.rs |
-| BASE-2 | pass | `migrate_on_window_start(&Path,&Path)->Option<String>` as briefed; deviations (same-binary rule) listed above |
-| BASE-3 | pass | red run E0432 before code; failing migration test before refresh removal |
-| BASE-4 | pass | Commands run section |
-| BASE-5 | pass | related run is one test module (light, direct); guard run unwrapped exactly as the brief wrote it (BASE-25), 30 s; nothing left running |
-| BASE-6 | pass | comments English, "why" only (desktop.rs migrate doc, refresh comment) |
-| BASE-9 | pass | exe validated (`validate_exe`), entry read with O_NOFOLLOW, marker + regular-file check re-run before write; symlink/foreign tests |
-| BASE-10 | pass | only `cargo test -p vr-ide desktop` + mapped guard |
-| BASE-11 | pass | no stash/checkout/restore run |
-| BASE-13 | pass | migration rewrites only marker-carrying regular files vr-ide wrote; foreign/symlink tests byte-for-byte |
-| BASE-14 | pass | all commands finished in foreground < 1 min |
-| BASE-15 | pass | no background tasks started |
-| BASE-16 | pass | Reuse table |
-| BASE-17 | pass | nothing installed |
-| BASE-18 | pass | no agents started |
-| BASE-19 | pass | Progress section from start |
-| BASE-22 | pass | new names follow module style (`EntryForm`, `migrate_on_window_start`, test names `migration_*`) |
-| BASE-23 | pass | both entry paths tested: `--install-desktop` (install tests) and window start (migration tests) |
-| BASE-24 | pass | no git index/history command |
-| BASE-25 | pass | guard exact, exit 0 |
-| BASE-32 | pass | D3 kept: no window code in vr-ide; only a switch fn for T4 |
-| BASE-38 | pass | rustfmt only on the two changed files |
-| BASE-45 | pass | AC-W7 behaviour matches spec "Launch" text (label only in 02_tasks.md, noted) |
-| BASE-48 | pass | no claim about real machine state; tests use tempdirs |
-| COST-3 | pass | no sleep/pgrep |
-| COST-8 | pass | edits batched per file; tests after the group |
-| COST-9 | pass | nothing left running |
-| COST-10 | pass | `grep -rl desktop crates/vr-ide/src --include=*tests*.rs` → desktop_tests.rs (run) and app_tests.rs:624 (a comment about desktop key grabs, not this module) |
-| COST-13 | pass | no scripts written; nothing in $TEAM_TOOLS |
-| COST-16 | pass | outputs filtered to summary lines |
+| BASE-1 | pass | `git status`: 2 new modules + 15 snapshots + 2 `mod` lines only; no forbidden file touched |
+| BASE-2 | pass | API as briefed: result enum `PickOutcome` for two callers, start dir as a parameter (`start_dir`); documented above |
+| BASE-3 | pass | first run: 6 real failures (Progress); the red-proof mutation of the non-blocking read hung the test |
+| BASE-4 | pass | output above + `qa-artifacts/T5/guard.log` |
+| BASE-5 | pass | clippy and guard through run-heavy.sh; nothing left running |
+| BASE-6 | pass | English, comments explain why |
+| BASE-9 | pass | typed path normalised lexically; private dirs refused after canonicalize (`folder_picker_lists_links_to_folders_and_hides_private_folders`); labels sanitised; reads capped at READ_LIMIT |
+| BASE-10 | pass | only `cargo test -p vr-ide folder_picker` + guard |
+| BASE-11 | pass | no stash/checkout/restore |
+| BASE-14 | pass | long runs as background tasks with the turn ended; no polling loop |
+| BASE-16 | pass | `## Reuse` table; capabilities.md line added |
+| BASE-19 | pass | notes created before the code; progress lines |
+| BASE-24 | pass | no git add/commit |
+| BASE-25 | pass | guard run exactly as written, exit 0 |
+| BASE-32 | pass | D5 (in-IDE popup; window and --tui share the ratatui frame); D3 hook exposed, not built |
+| BASE-35 | pass | USER-5: ctrl+o / ctrl+t / plain keys, no alt, footer lists them (`folder_picker_footer_lists_the_keys`); USER-3: no mockup round; USER-4: nothing outside the repo |
+| BASE-38 | pass | `rustfmt` run only on the 2 new files |
+| BASE-51 | pass | mutation copy at `qa-artifacts/T5/folder_picker.rs.orig`, restored with cp, `cmp` identical |
+| COST-1 | pass | heavy runs through run-heavy.sh |
+| COST-8 | pass | files written whole, edits batched |
+| COST-9 | pass | no background task left running |
+| COST-10 | pass | related set = the two new modules' tests (no other test mentions them) |
+| COST-13 | pass | scratch files only in `qa-artifacts/T5/` |
+| COST-15 | pass | snapshots generated once, after the code was final |
+| COST-16 | pass | full guard output in `qa-artifacts/T5/guard.log`, trimmed here |
+| AC-8 | pass (component) | tests above cover: start in home or the active root's parent, sorted folders, hidden toggle, enter/backspace/`..`, filter, typed or pasted path with `~`, ctrl+o and the button, esc, click/double click/wheel, unreadable/missing/not-a-folder notice rows, left-shortened path, 80x24/120x40/40x12 snapshots, non-blocking read. Reaching it in the window and --tui: phase B |
+| AC-2 | n-a (phase A) | wiring waits for "T1 committed" |
 
-n-a: BASE-7 (no commit in this task) · BASE-8 (no dependency change) · BASE-12 (no other repo) · BASE-20 (nothing removed; `bool` param replaced, all callers updated) · BASE-21 (no secrets) · BASE-26 (no rewrite in another stack) · BASE-27, BASE-30 (no shared data) · BASE-28 (own code) · BASE-29, BASE-40, BASE-41, BASE-43 (no outward systems, credentials, access rules) · BASE-31 (no containers) · BASE-33 (no external state) · BASE-34 (no blocked step) · BASE-35 (no USER rules for this area) · BASE-36 (single app) · BASE-37, BASE-47 (not a defect fix) · BASE-39 (no schema) · BASE-42 (no test settings) · BASE-44 (no fake adapter) · BASE-46 (no runtime qc evidence claimed) · BASE-49 (no program usage probed) · COST-1 (no browser/heavy suite) · COST-2 (dev tests only) · COST-4, COST-11 (no full suite / e2e) · COST-5 (nothing started) · COST-6, COST-7 (no UI) · COST-12 (leader) · COST-14 (no CI) · COST-15, COST-17, COST-19, COST-20 (no goldens / UI) · COST-18 (no full run) · COST-21 (qc)
+n-a: BASE-7 (no commit) · BASE-8 (no new dependency) · BASE-12, BASE-13, BASE-17, BASE-18 (nothing written outside the repo, nothing deleted, no installs, no sub-agents) · BASE-15 (no process stopped) · BASE-20 (nothing removed) · BASE-21, BASE-40, BASE-41 (no secrets, no outward writes) · BASE-22 (module names follow `ui/palette.rs`; no config keys) · BASE-23 (one entry path until phase B) · BASE-26, BASE-28, BASE-39, BASE-44 (no rewrite, third-party code, schema or fake adapter) · BASE-27, BASE-29, BASE-30, BASE-31, BASE-33, BASE-37, BASE-42, BASE-43, BASE-46, BASE-47, BASE-48, BASE-49, BASE-50 (no shared data, browser, container, target system, runtime defect, test settings, access rules, fixed values, machine state or verifier role) · BASE-34 (nothing blocked) · BASE-36 (inside the IDE's app scope) · BASE-45 (AC-8 is in 01_spec.md) · COST-2, COST-3, COST-4, COST-5, COST-6, COST-7, COST-11, COST-12, COST-14, COST-17, COST-18, COST-19, COST-20, COST-21 (no browser, no e2e, no audit, no CI, no images; not the qc or leader role)
 
-## Fix round 1
-- read findings 1-3
-- red: a_build_without_the_window_picks_a_terminal_form (E0432 entry_form), migration_rewrites_our_terminal_form_entry_but_not_a_changed_exec (panicked: expect a notice). cfg!(feature="window") gave 'unexpected cfg condition value: window' -> kept false + doc naming T4
-- code: `launches_in_window()` -> `false` (+ doc naming T4), new `entry_form(window, gnome_on_path)`, terminal-form migration; green; guard green
+## Phase B (wiring, after "T1 committed"; base = merge f9ca20d)
+### Progress
+- read: `App::add_workspace_action` (T1 interim body), `route_key` / `handle_paste` / `route_mouse`, `ws_open` → `App::open_folder_or_workspace`, `drain_ws_job`, `background_pass`, T1's `empty_workspace_tests.rs`
+- red: replaced T1's `the_add_workspace_button_and_its_key_open_the_command_line` with 6 new tests in `empty_workspace_tests.rs`. They failed first: compile errors, because `App.folder_picker` and `PickFor` did not exist yet.
+- code: the edits listed below
+- red-proof (BASE-51): the `PickFor::OpenWorkspace` arm was mutated to skip `open_folder_or_workspace` → `a_folder_picked_in_the_popup_opens_as_the_workspace` and `a_pick_with_unsaved_work_asks_first` FAILED. File restored from `qa-artifacts/T5/app_workspace.rs.orig`, `cmp` identical.
+- related tests, both clippy runs and the guard: green. Real `--tui` and window runs: green (below).
 
-### Findings
-1. [major] fixed — `launches_in_window()` (desktop.rs:76-78) now returns `false`. I tried `cfg!(feature = "window")` first; it gives `warning: unexpected cfg condition value: window` (`unexpected_cfgs`, on by default), so clippy `-D warnings` would fail. I kept `false`, and the doc comment says T4 replaces the body with `cfg!(feature = "window")` when it declares the feature. Form selection is now `pub fn entry_form(window: bool, gnome_terminal_on_path: bool) -> EntryForm` (desktop.rs:82), and `run_install` calls `entry_form(launches_in_window(), find_in_path("gnome-terminal").is_some())`. Today this build writes GnomeTerminal or Terminal. `migrate_on_window_start` is unchanged and callable regardless of the feature. Test: `a_build_without_the_window_picks_a_terminal_form`.
-2. [minor] fixed — the migration also rewrites an entry of ours with `Terminal=true` and `Exec=` exactly `quote_exec_arg(<TryExec>) + " --session"`, under the same `TryExec` same-file check as the GNOME case (desktop.rs:239-250). An entry whose Exec was edited is kept. Test: `migration_rewrites_our_terminal_form_entry_but_not_a_changed_exec`. `migration_leaves_new_absent_and_terminal_form_entries_alone` was renamed to `migration_leaves_new_and_absent_entries_alone` and no longer expects the Terminal form to be left alone.
-3. [low] no change, as instructed.
+### Files changed (phase B)
+- `crates/vr-ide/src/app_workspace.rs`
+  - `add_workspace_action` now calls `open_folder_picker("Add Workspace", PickFor::OpenWorkspace)`.
+  - new `open_folder_picker(title, why)`: closes the palette and the explorer menu; starts in `start_dir(home, active_root)`; private = `ai::accounts::accounts_dir(state)`; sets `modal_since`.
+  - new `answer_folder_picker(outcome)`: a pick closes the popup and calls `open_folder_or_workspace(path)`, the same call `ws_open` makes, so the switch question, unsaved question, recent list and index start all come from it; an error becomes the notice `Add workspace: …`.
+  - `drain_ws_job` also holds a late answer while the picker is open.
+- `crates/vr-ide/src/app.rs`
+  - field `folder_picker: Option<(FolderPicker, PickFor)>`
+  - the picker counts as modal for the Enter guard
+  - keys, paste and mouse go to the picker right after the dialog (modal: a click outside it does nothing)
+- `crates/vr-ide/src/ui/mod.rs`: drawn after the palette, before the dialog, in both the normal and the full-screen SSH branches.
+- `crates/vr-ide/src/event_loop.rs`: `background_pass` polls the picker and sets `dirty` when a slow folder answers.
+- `crates/vr-ide/src/folder_picker.rs`: `pub enum PickFor { OpenWorkspace }`; T2 adds its variant and its arm in `App::answer_folder_picker`.
+- `crates/vr-ide/src/empty_workspace_tests.rs`: T1's AC-2 command-line test and its now unused `palette_input` helper removed (BASE-20: the only users were in that test); 6 tests added:
+  - `the_add_workspace_button_and_its_key_open_the_folder_picker`: click at 3 sizes, shift+f1, Esc, the Cancel button, a click outside the button, start in home
+  - `a_folder_picked_in_the_popup_opens_as_the_workspace`: paste + Enter + Enter, then ctrl+o or the Open button at 40x12; no question; the second open starts in the parent; picking the same folder again gives the `/ws open` notice
+  - `a_refused_pick_is_reported_and_changes_nothing`
+  - `a_pick_with_unsaved_work_asks_first`: the `/ws open` question
+  - `the_folder_picker_is_modal`: F1, typing, paste and welcome clicks stay in the popup; run from the palette, the popup replaces it
+  - `the_background_pass_picks_up_a_slow_folder`
+- I did not touch keymap.toml (T8), README/docs (T4), or ai/* and ui/ai_view.rs (T3/T2).
 
-This supersedes two items in the sections above. **Deviations**: the `Terminal=true` form is now migrated. **API**: `launches_in_window()` returns `false` until T4.
+### API for T2 ("+ Add folder…")
+`app.open_folder_picker("Add Folder", PickFor::AiAddFolder { .. })`. Add the variant to `folder_picker::PickFor` and the arm to `App::answer_folder_picker`. That arm runs the `/ws add` rules (`App::add_root_checked`) and then starts the session. Routing, drawing, polling and modality are already shared.
 
-### Commands (round 1)
+### Real runs (final build, `target/debug/vr-ide` built after the last code change; temp HOME / XDG / VR_IDE_CONFIG_DIR / VR_IDE_STATE_DIR under `qa-artifacts/T5/{t,w}`)
+- `--tui --session` in a pty at each size (`qa-artifacts/T5/tui.py` → `tui.result`):
+  ```
+  A-keys-pick 80x24: opened=True listed=True exit=0 ['roots = [".../T5/t/base/proj"]']
+  B-click-cancel 80x24: click_opened=True exit=0 ['roots = []']
+  A-keys-pick 120x40: opened=True listed=True exit=0 ['roots = [".../T5/t/base/proj"]']
+  B-click-cancel 120x40: click_opened=True exit=0 ['roots = []']
+  A-keys-pick 40x12: opened=True listed=True exit=0 ['roots = [".../T5/t/base/proj"]']
+  B-click-cancel 40x12: click_opened=True exit=0 ['roots = []']
+  ```
+  - Run A: shift+f1 (`ESC[1;2P`) → popup; bracketed paste of `<base>` + Enter → `proj/` listed; Enter into proj; ctrl+o picks it; ctrl+q → session.toml names proj.
+  - Run B: an SGR mouse click on the welcome's `+ Add workspace` (its cell is read from the welcome snapshot of that size) → popup; Esc; ctrl+q → session.toml has no roots.
+- Window `--session` on Xwayland :0, resized to each cell size, input sent only to our own pid's window (`qa-artifacts/T5/window_run.sh`, `wdrive.py`, `xin.py` reused from T1) → `window.result`:
+  ```
+  80x24: cell=9x18 button=(5,4) exit=0 roots = [".../T5/w/base/proj"]
+  120x40: cell=9x18 button=(5,4) exit=0 roots = [".../T5/w/base/proj"]
+  40x12: cell=9x18 button=(4,3) exit=0 roots = [".../T5/w/base/proj"]
+  ```
+  - Screenshots per size `qa-artifacts/T5/<size>_{1_welcome,2_picker_key,3_cancelled,4_picker_click,5_in_proj,6_workspace}.png`: shift+f1 opens the popup, Esc closes it, a click on the button reopens it, the typed path is followed, ctrl+o opens the workspace.
+  - The first window run (`window.result.run1`) lost XTest keystrokes at 40x12: the input showed `/home/` and ctrl+o picked `/home`. The rerun at all three sizes was correct. I take it as a flake of the input injection: the `--tui` run and the unit tests type the same path at 40x12 without loss.
+- Nothing left running: every window and pty child exited (exit=0); each watchdog subshell was killed by the script that started it.
+
+### Commands + output (phase B, final code)
 ```
-$ cargo test -p vr-ide desktop    # red
-error[E0432]: unresolved import `crate::desktop::entry_form`
-$ cargo test -p vr-ide desktop    # entry_form added, migration not yet
-warning: unexpected `cfg` condition value: `window`     (-> kept `false`)
-test desktop_tests::migration_rewrites_our_terminal_form_entry_but_not_a_changed_exec ... FAILED  (expect "a notice")
-$ cargo test -p vr-ide desktop
-test result: ok. 23 passed; 0 failed; 0 ignored; 0 measured; 1123 filtered out
-$ cargo clippy -p vr-ide --all-targets -- -D warnings
-    Finished `dev` profile [unoptimized + debuginfo] target(s) in 16.52s
-$ rustfmt --edition 2024 crates/vr-ide/src/desktop.rs crates/vr-ide/src/desktop_tests.rs
-$ cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings
-guard exit=0
+$ run-heavy.sh env -u BROWSER cargo test -p vr-ide --lib -- folder_picker:: empty_workspace_tests:: welcome_tests:: workspace_ui_tests::
+test result: ok. 101 passed; 0 failed; 0 ignored; 0 measured; 1116 filtered out; finished in 0.68s
+$ run-heavy.sh cargo clippy -p vr-ide --all-targets -- -D warnings                      → clippy exit=0
+$ run-heavy.sh cargo clippy -p vr-ide --all-targets --no-default-features -- -D warnings → nodef exit=0
+$ run-heavy.sh bash -c 'cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings' → guard exit=0
 ```
-BASE-51: before the red tests I copied desktop.rs and desktop_tests.rs to `qa-artifacts/T5/`. When a `perl -0pi` edit misplaced a block (its `|` delimiter clashed with the closure bars), I fixed it with the Edit tool and checked the result with `diff` against that copy; the diff shows only the intended changes. I deleted the two copies afterwards. They were created by this task.
+Logs: `qa-artifacts/T5/{related,clippy,guard,build}.log`. (The brief's command form `cargo test … folder_picker:: empty_workspace_tests:: …` is refused by cargo, which takes only one filter before `--`, so the filters went after `--`.)
 
-### Rule compliance (round 1 rows changed)
+### Rule compliance: phase B updates (other rows as in phase A)
 | Rule | Status | Evidence |
 |---|---|---|
-| AC-W7 | pass | with T4's feature: window form plus migration of both old forms (tests above); without it: terminal form (`a_build_without_the_window_picks_a_terminal_form`) |
-| BASE-3 | pass | both new tests were seen red before the code (Commands round 1) |
-| BASE-25 | pass | guard exit=0 |
-| BASE-51 | pass | copy-and-diff check described above; copies removed |
+| AC-2 | pass | `empty_workspace_tests::the_add_workspace_button_and_its_key_open_the_folder_picker` (click at 120x40 / 80x24 / 40x12, shift+f1), `a_folder_picked_in_the_popup_opens_as_the_workspace`, `a_pick_with_unsaved_work_asks_first` (same `/ws open` question), `a_refused_pick_is_reported_and_changes_nothing`; real runs `tui.result`, `window.result` + screenshots. Red by mutation. |
+| AC-8 | pass | component tests (phase A) + wiring tests above; window and `--tui` real runs at 80x24, 120x40, 40x12: open by key and by click, list, path, pick, cancel |
+| BASE-1 | pass | phase B diff: app.rs, app_workspace.rs, event_loop.rs, ui/mod.rs, folder_picker.rs, empty_workspace_tests.rs only |
+| BASE-3 | pass | new tests failed first (compile: missing field and enum); a behaviour mutation failed 2 tests |
+| BASE-4 | pass | output above + logs |
+| BASE-5 / COST-1 / COST-9 | pass | runs through run-heavy.sh; all windows and pty children exited; nothing left running |
+| BASE-14 | pass | long runs as background tasks with the turn ended |
+| BASE-20 | pass | removed `palette_input` and T1's AC-2 test after a grep: no other user |
+| BASE-23 | pass | every entry path tested: button click, shift+f1, palette command `workspace.add_workspace` (`the_folder_picker_is_modal`); window and `--tui` |
+| BASE-25 | pass | guard exactly as written, exit 0 |
+| BASE-32 | pass | D5: the popup replaces D2's command line; pick → `/ws open` path; D3 hook `PickFor` for T2 |
+| BASE-35 | pass | USER-4: temp HOME/XDG only, input only to our own window; USER-5: keymap untouched, popup keys ctrl/plain |
+| BASE-46 | pass | real runs on the build made after the last code change (`build.log`); no code edit after them |
+| BASE-51 | pass | `qa-artifacts/T5/app_workspace.rs.orig`, restored with cp, `cmp` identical |
+| COST-3 | pass | scripts use fixed settle sleeps for GUI/pty input only, no polling loop |
+| COST-13 | pass | scripts in `qa-artifacts/T5/` |
+
+DONE T5.
