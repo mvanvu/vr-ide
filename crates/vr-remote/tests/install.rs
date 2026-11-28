@@ -91,8 +91,9 @@ impl Host {
             fs::create_dir(d).expect("mkdir");
             set_mode(d, 0o700);
         }
-        fs::copy(FAKE_SSH, bin.join("ssh")).expect("copy fake ssh");
-        set_mode(&bin.join("ssh"), 0o755);
+        // A link, not a copy: writing an executable while sibling test threads fork leaks the write
+        // handle into a child, and exec then fails with ETXTBSY (reported as NoSsh).
+        symlink(FAKE_SSH, bin.join("ssh")).expect("link fake ssh");
         fs::write(bin.join("home"), home.as_os_str().as_encoded_bytes()).expect("home");
         let exe = std::env::current_exe().expect("test binary");
         let mut script = format!(
@@ -690,11 +691,22 @@ fn install_cancel_during_upload_stops_ssh() {
     let h = Host::with_padding(1024 * 1024);
     h.mode("stall");
     let cancel = Arc::new(AtomicBool::new(false));
-    let out = h.connect_cancel(&h.options(InstallDir::default()), cancel, |s, cancel| {
-        if matches!(s, Step::Uploading { sent, .. } if *sent > 0) {
-            cancel.store(true, Ordering::SeqCst);
-        }
-    });
+    let pid_file = h.bin.join("upload.pid");
+    let out = h.connect_cancel(
+        &h.options(InstallDir::default()),
+        cancel,
+        move |s, cancel| {
+            if matches!(s, Step::Uploading { sent, .. } if *sent > 0) {
+                // The first bytes can reach the pipe before the fake ssh has recorded its pid; cancel
+                // only once it has, or there is no process to prove gone.
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while !pid_file.exists() && Instant::now() < deadline {
+                    std::thread::yield_now();
+                }
+                cancel.store(true, Ordering::SeqCst);
+            }
+        },
+    );
     assert!(out.took < Duration::from_secs(10));
     assert_eq!(out.err(), ConnectError::Cancelled);
     let pid: i32 = fs::read_to_string(h.bin.join("upload.pid"))
