@@ -15,6 +15,7 @@ use crate::app::{App, Focus, NO_FOLDER};
 use crate::clipboard::MemoryClipboard;
 use crate::commands::CmdArgs;
 use crate::commands::slash::{ArgKind, SLASH_COMMANDS};
+use crate::folder_picker::PickFor;
 use crate::ui::welcome::WelcomeHit;
 use crate::workspace::Workspace;
 
@@ -78,11 +79,6 @@ fn click(app: &mut App, column: u16, row: u16) {
 
 fn notices(app: &App) -> Vec<String> {
     app.notices.iter().map(|n| n.text.clone()).collect()
-}
-
-fn palette_input(app: &App) -> (String, usize) {
-    let p = app.palette.as_ref().expect("the command line is open");
-    (p.input.text().to_string(), p.input.cursor())
 }
 
 /// Ends what a test started: terminals and agents.
@@ -216,10 +212,11 @@ fn every_slash_command_runs_without_a_folder() {
     }
 }
 
-/// AC-2: a click on the button and its key both open the command line with `/ws open ` and
-/// the cursor at its end; both go through `App::add_workspace_action`.
+/// AC-2 (D5): a click on the button and its key both open the folder picker popup titled
+/// "Add Workspace"; both go through `App::add_workspace_action`. Esc closes it and changes
+/// nothing.
 #[test]
-fn the_add_workspace_button_and_its_key_open_the_command_line() {
+fn the_add_workspace_button_and_its_key_open_the_folder_picker() {
     for (w, h) in SIZES {
         let mut app = empty_app();
         draw(&mut app, w, h);
@@ -229,19 +226,209 @@ fn the_add_workspace_button_and_its_key_open_the_command_line() {
             .find(|(_, hit)| *hit == WelcomeHit::AddWorkspace)
             .unwrap_or_else(|| panic!("{w}x{h}: no button"));
         click(&mut app, r.x + r.width - 1, r.y);
-        assert_eq!(app.focus, Focus::Palette, "{w}x{h}");
-        assert_eq!(palette_input(&app), ("/ws open ".to_string(), 9), "{w}x{h}");
+        let (p, why) = app.folder_picker.as_ref().expect("the picker is open");
+        assert_eq!((p.title(), why), ("Add Workspace", &PickFor::OpenWorkspace));
+        assert!(app.palette.is_none(), "{w}x{h}: no command line");
+        let s = screen(&mut app, w, h);
+        assert!(
+            s.contains("Add Workspace") && s.contains("Open this folder"),
+            "{w}x{h}:\n{s}"
+        );
+        key(&mut app, KeyCode::Esc);
+        assert!(app.folder_picker.is_none(), "{w}x{h}");
+        assert!(app.workspace.is_empty());
+        assert!(!screen(&mut app, w, h).contains("Open this folder"));
         // Outside the button: nothing.
         let mut app = empty_app();
         draw(&mut app, w, h);
         click(&mut app, r.x + r.width, r.y);
-        assert!(app.palette.is_none(), "{w}x{h}");
+        assert!(
+            app.folder_picker.is_none() && app.palette.is_none(),
+            "{w}x{h}"
+        );
     }
     let mut app = empty_app();
     press(&mut app, KeyCode::F(1), KeyModifiers::SHIFT);
-    assert_eq!(palette_input(&app), ("/ws open ".to_string(), 9));
-    let s = screen(&mut app, 80, 24);
-    assert!(s.contains("/ws open"), "{s}");
+    let (p, _) = app
+        .folder_picker
+        .as_ref()
+        .expect("the key opens the picker");
+    // No folder yet: the home folder.
+    let home = crate::session::home_dir().unwrap_or_else(|| PathBuf::from("/"));
+    assert_eq!(p.dir(), crate::workspace::normalize(&home));
+    // Its Cancel button closes it too.
+    draw(&mut app, 80, 24);
+    let b = app.folder_picker.as_ref().unwrap().0.geometry.cancel_button;
+    click(&mut app, b.x, b.y);
+    assert!(app.folder_picker.is_none());
+}
+
+/// AC-2 / AC-8: the picked folder becomes the workspace through the `/ws open` code path, by
+/// ctrl+o and by the Open button.
+#[test]
+fn a_folder_picked_in_the_popup_opens_as_the_workspace() {
+    let d = tempfile::tempdir().unwrap();
+    let base = d.path().canonicalize().unwrap();
+    let api = folder(&base, "api");
+    folder(&base, "web");
+    for by_button in [false, true] {
+        let mut app = empty_app();
+        press(&mut app, KeyCode::F(1), KeyModifiers::SHIFT);
+        // A pasted path, Enter to go there: the list shows its sub-folders.
+        app.handle_paste(&base.display().to_string());
+        key(&mut app, KeyCode::Enter);
+        let s = screen(&mut app, 80, 24);
+        assert!(s.contains("api/") && s.contains("web/"), "{s}");
+        // Enter on the highlighted `api`, then pick it.
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(app.folder_picker.as_ref().unwrap().0.dir(), api);
+        if by_button {
+            draw(&mut app, 40, 12);
+            let b = app.folder_picker.as_ref().unwrap().0.geometry.open_button;
+            click(&mut app, b.x + 1, b.y);
+        } else {
+            press(&mut app, KeyCode::Char('o'), KeyModifiers::CONTROL);
+        }
+        assert!(app.folder_picker.is_none(), "closed after the pick");
+        assert!(app.dialog.is_none(), "nothing runs: no question");
+        assert_eq!(
+            app.workspace.paths(),
+            vec![api.clone()],
+            "{:?}",
+            notices(&app)
+        );
+        assert_eq!(app.explorer.roots.len(), 1);
+        // With a folder, the picker starts in its parent; the same folder again gives the
+        // `/ws open` notice.
+        press(&mut app, KeyCode::F(1), KeyModifiers::SHIFT);
+        assert_eq!(app.folder_picker.as_ref().unwrap().0.dir(), base);
+        app.handle_paste(&api.display().to_string());
+        press(&mut app, KeyCode::Char('o'), KeyModifiers::CONTROL);
+        assert!(
+            notices(&app)
+                .iter()
+                .any(|n| n.contains("already the open workspace")),
+            "{:?}",
+            notices(&app)
+        );
+        close(app);
+    }
+}
+
+/// A pick that `/ws open` refuses is reported, and the workspace stays as it was.
+#[test]
+fn a_refused_pick_is_reported_and_changes_nothing() {
+    let d = tempfile::tempdir().unwrap();
+    let file = d.path().join("notes.txt");
+    std::fs::write(&file, "x").unwrap();
+    let mut app = empty_app();
+    press(&mut app, KeyCode::F(1), KeyModifiers::SHIFT);
+    app.handle_paste(&file.display().to_string());
+    press(&mut app, KeyCode::Char('o'), KeyModifiers::CONTROL);
+    assert!(app.folder_picker.is_none());
+    assert!(app.workspace.is_empty());
+    let n = notices(&app);
+    assert!(n.iter().any(|t| t.starts_with("Add workspace:")), "{n:?}");
+}
+
+/// The AI accounts folder (and anything under it) is never opened as a workspace, even when
+/// its path is typed and picked: the picker refuses to list it, the pick is refused too.
+#[test]
+fn a_pick_at_or_under_the_accounts_folder_is_refused() {
+    let d = tempfile::tempdir().unwrap();
+    let state = d.path().join("state");
+    let accounts = crate::ai::accounts::accounts_dir(&state);
+    std::fs::create_dir_all(accounts.join("work")).unwrap();
+    for target in [accounts.clone(), accounts.join("work")] {
+        let mut app = empty_app();
+        app.ai.state_dir = Some(state.clone());
+        press(&mut app, KeyCode::F(1), KeyModifiers::SHIFT);
+        app.handle_paste(&target.display().to_string());
+        press(&mut app, KeyCode::Char('o'), KeyModifiers::CONTROL);
+        assert!(app.folder_picker.is_none());
+        assert!(app.workspace.is_empty(), "{target:?} was opened");
+        let n = notices(&app);
+        assert!(n.iter().any(|t| t.contains("private folder")), "{n:?}");
+    }
+}
+
+/// Unsaved work: the pick asks first, as `/ws open` does.
+#[test]
+fn a_pick_with_unsaved_work_asks_first() {
+    let (_d, _p, mut app, _) = crate::app_tests::app_with_file("a\n");
+    typ(&mut app, "x");
+    let other = tempfile::tempdir().unwrap();
+    press(&mut app, KeyCode::F(1), KeyModifiers::SHIFT);
+    assert!(app.folder_picker.is_some());
+    app.handle_paste(&other.path().display().to_string());
+    press(&mut app, KeyCode::Char('o'), KeyModifiers::CONTROL);
+    assert!(app.folder_picker.is_none());
+    assert!(app.dialog.is_some(), "{:?}", notices(&app));
+    close(app);
+}
+
+/// While open the popup takes every key, paste and click: nothing reaches the command line
+/// or the welcome screen behind it.
+#[test]
+fn the_folder_picker_is_modal() {
+    let mut app = empty_app();
+    draw(&mut app, 80, 24);
+    press(&mut app, KeyCode::F(1), KeyModifiers::SHIFT);
+    key(&mut app, KeyCode::F(1));
+    assert!(app.palette.is_none(), "F1 does not open the command line");
+    typ(&mut app, "zz");
+    assert_eq!(app.folder_picker.as_ref().unwrap().0.input.text(), "zz");
+    app.handle_paste("/q");
+    assert_eq!(app.folder_picker.as_ref().unwrap().0.input.text(), "zz/q");
+    // A click on the welcome screen's rows behind the popup does nothing.
+    draw(&mut app, 80, 24);
+    let hits = app.welcome_hits.clone();
+    for (r, _) in hits {
+        click(&mut app, r.x, r.y);
+    }
+    assert!(app.folder_picker.is_some() && app.palette.is_none());
+    assert!(app.docs.is_empty());
+    // Run from the command line, the popup replaces it.
+    key(&mut app, KeyCode::Esc);
+    crate::commands::palette::open(&mut app);
+    assert!(app.palette.is_some());
+    app.run_command(crate::ui::welcome::ADD_WORKSPACE_COMMAND, CmdArgs::None);
+    assert!(app.palette.is_none());
+    assert!(app.folder_picker.is_some());
+}
+
+/// A slow folder is picked up by the event loop's background pass, which asks for a redraw.
+#[test]
+fn the_background_pass_picks_up_a_slow_folder() {
+    use std::sync::{Arc, Mutex, mpsc};
+    let (tx, rx) = mpsc::channel::<()>();
+    let gate = Arc::new(Mutex::new(Some(rx)));
+    let reader: crate::folder_picker::Reader = Arc::new(move |_: &Path| {
+        let rx = gate.lock().unwrap().take();
+        if let Some(rx) = rx {
+            let _ = rx.recv();
+        }
+        Ok((vec![crate::folder_picker::Entry::new("late")], false))
+    });
+    let mut app = empty_app();
+    let p = crate::folder_picker::FolderPicker::with_reader(
+        Path::new("/slow"),
+        Path::new("/home/u"),
+        reader,
+        Duration::from_millis(10),
+    );
+    app.folder_picker = Some((p, PickFor::OpenWorkspace));
+    assert!(screen(&mut app, 80, 24).contains("reading…"));
+    tx.send(()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while app.folder_picker.as_ref().unwrap().0.loading() {
+        app.dirty = false;
+        crate::event_loop::background_pass(&mut app, Instant::now());
+        assert!(Instant::now() < deadline, "no answer");
+        std::thread::yield_now();
+    }
+    assert!(app.dirty, "the answer asks for a redraw");
+    assert!(screen(&mut app, 80, 24).contains("late/"));
 }
 
 /// AC-3: `/ws open <dir>`, `/ws open <x>.vr-workspace`, `/ws add <dir>` and a recent workspace

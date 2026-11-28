@@ -1,0 +1,1 @@
+- BASE-19 R8 — progress lines lost in the 13:2x disk-full stop (process gap, not code).

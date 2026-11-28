@@ -2,14 +2,14 @@
 
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::os::unix::fs::MetadataExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex};
 
 use crate::blame::Blame;
 use crate::diff::LineChange;
+use crate::exec::PathProbe;
 use crate::repo::{AheadBehind, Head, Repo};
 use crate::{GitError, Result};
 
@@ -201,8 +201,8 @@ impl Drop for GitWorker {
 /// What a cached result depended on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Stamp {
-    repo: Vec<Option<(i64, i64, u64, u64)>>,
-    file: Option<(i64, i64, u64, u64)>,
+    repo: Vec<Option<PathProbe>>,
+    file: Option<PathProbe>,
     text: u64,
 }
 
@@ -212,52 +212,55 @@ struct Cache {
     map: HashMap<Key, (Option<Stamp>, Arc<Reply>)>,
 }
 
-fn stat(p: &Path) -> Option<(i64, i64, u64, u64)> {
-    let m = std::fs::metadata(p).ok()?;
-    Some((m.mtime(), m.mtime_nsec(), m.size(), m.ino()))
-}
-
-/// Files whose change means HEAD, the index or refs moved.
-fn repo_stamp(repo: &Repo) -> Vec<Option<(i64, i64, u64, u64)>> {
+/// The stamp of `req`: the file it names and the files whose change means HEAD, the index or
+/// refs moved, probed through the repo's exec (one call, plus one for the branch's ref files).
+fn stamp_of(repo: &Repo, req: &Request) -> Option<Stamp> {
+    let file = req.path().map(|p| {
+        if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            repo.workdir().join(p)
+        }
+    });
     let (g, c) = (repo.git_dir(), repo.common_dir());
-    let mut files = vec![
+    let mut paths: Vec<PathBuf> = vec![
         g.join("HEAD"),
         g.join("index"),
         g.join("logs/HEAD"),
         c.join("packed-refs"),
         c.join("FETCH_HEAD"),
     ];
-    if let Ok(head) = std::fs::read_to_string(g.join("HEAD"))
-        && let Some(r) = head.trim().strip_prefix("ref: ")
-    {
-        files.push(c.join(r));
-        files.push(c.join("logs").join(r));
+    paths.extend(file);
+    let refs: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();
+    let mut probes = repo.probe(&refs);
+    let file = if paths.len() > REPO_FILES {
+        probes.pop().flatten()
+    } else {
+        None
+    };
+    let head = probes[0].as_ref().and_then(|p| p.head.clone());
+    if let Some(r) = head.as_deref().and_then(|h| h.trim().strip_prefix("ref: ")) {
+        let r = Path::new(r);
+        // A ref name never leaves the refs: a hostile HEAD cannot make the stamp probe elsewhere.
+        if r.components().all(|c| matches!(c, Component::Normal(_))) {
+            let (a, b) = (c.join(r), c.join("logs").join(r));
+            probes.extend(repo.probe(&[&a, &b]));
+        }
     }
-    files.iter().map(|f| stat(f)).collect()
-}
-
-fn stamp_of(repo: &Repo, req: &Request) -> Option<Stamp> {
-    let file = req
-        .path()
-        .map(|p| {
-            if p.is_absolute() {
-                p.to_path_buf()
-            } else {
-                repo.workdir().join(p)
-            }
-        })
-        .and_then(|p| stat(&p));
     let text = req.text().map_or(0, |t| {
         let mut h = DefaultHasher::new();
         t.hash(&mut h);
         h.finish()
     });
     Some(Stamp {
-        repo: repo_stamp(repo),
+        repo: probes,
         file,
         text,
     })
 }
+
+/// HEAD, index, logs/HEAD, packed-refs, FETCH_HEAD.
+const REPO_FILES: usize = 5;
 
 fn execute(repo: &Repo, req: &Request) -> Result<Reply> {
     Ok(match req {
