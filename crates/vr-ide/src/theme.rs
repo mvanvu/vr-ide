@@ -73,11 +73,11 @@ pub struct Theme {
     explorer_kinds: explorer::Table,
     /// Colours of programs in the integrated terminal; read through [`Theme::ansi_palette`].
     ansi: Option<AnsiPalette>,
-    /// Default colours of the terminal panel (FR-32): black background, Homebrew-green text, in
-    /// every theme.
+    /// Default colours of the terminal and AI panels (AC-10): the theme's own background, text and
+    /// selection (`dark` / `light` use fixed surfaces of their own, see their builders).
     pub terminal_fg: Color,
     pub terminal_bg: Color,
-    /// Background of selected terminal text: dark green, visible on the black panel.
+    /// Background of selected terminal text.
     pub terminal_selection: Color,
     /// Status bar badge while the AI panel has the keys (`AI`, D7), apart from READ / EDIT / TERM.
     pub mode_ai: Style,
@@ -109,6 +109,12 @@ impl Theme {
             .unwrap_or_else(Self::dark)
     }
 
+    /// Accent of the AI panel's tab bar and left border: the colour of its status badge, so the
+    /// AI panel differs from the terminal panel by this and nothing else (AC-10).
+    pub fn ai_accent(&self) -> Color {
+        self.mode_ai.bg.unwrap_or(Color::Reset)
+    }
+
     /// Style of a syntax class (M4). Foreground and modifiers only: it is drawn over the text
     /// background, the selection and find matches, which keep their own background.
     pub fn syntax(&self, capture: Capture) -> Style {
@@ -121,7 +127,10 @@ impl Theme {
     }
 
     pub fn dark() -> Theme {
-        let (tfg, tbg, tsel) = ansi::panel_colors(ColorDepth::Indexed256);
+        // Like the editor, the panels keep the terminal's own colours (`Reset`): the native window
+        // maps them to `window_frontend::palette_for`, a terminal to the user's theme, so panel
+        // and editor never show a seam. The ANSI table is fixed and checked against that palette.
+        let (tfg, tbg, tsel) = (Color::Reset, Color::Reset, Color::Indexed(239));
         Theme {
             text: Style::default(),
             gutter: Style::default().fg(Color::DarkGray),
@@ -193,7 +202,7 @@ impl Theme {
                 ],
                 true,
             ),
-            ansi: Some(neutral_terminal_palette(tfg, tbg)),
+            ansi: Some(neutral_terminal_palette(tfg, tbg, &ansi::NEUTRAL_ANSI)),
             terminal_fg: tfg,
             terminal_bg: tbg,
             terminal_selection: tsel,
@@ -211,7 +220,7 @@ impl Theme {
     }
 
     pub fn light() -> Theme {
-        let (tfg, tbg, tsel) = ansi::panel_colors(ColorDepth::Indexed256);
+        let (tfg, tbg, tsel) = (Color::Reset, Color::Reset, Color::Indexed(153));
         Theme {
             text: Style::default(),
             gutter: Style::default().fg(Color::Gray),
@@ -283,7 +292,7 @@ impl Theme {
                 ],
                 true,
             ),
-            ansi: Some(neutral_terminal_palette(tfg, tbg)),
+            ansi: Some(neutral_terminal_palette(tfg, tbg, &ansi::LIGHT_ANSI)),
             terminal_fg: tfg,
             terminal_bg: tbg,
             terminal_selection: tsel,
@@ -538,7 +547,8 @@ impl Theme {
             &[bg, bar, raised, line, input, picked, found],
             4.5,
         );
-        let (tfg, tbg, tsel) = ansi::panel_colors(depth);
+        // Both panels paint the editor's own surface, text and selection (AC-10).
+        let (tfg, tbg, tsel) = (fg, bg, line);
         let comment = fit(0x6272a4, &[bg], 3.0);
         // Lighter tone of the comment colour so it reads on every surface.
         let dim = fit(0x9aa8d4, &[bg, bar, raised, line, picked], 3.0);
@@ -660,8 +670,8 @@ impl Theme {
 
 /// Terminal palette of `dark` and `light`, which know no colour depth: 256-colour values draw the
 /// same on a true-colour terminal.
-fn neutral_terminal_palette(fg: Color, bg: Color) -> AnsiPalette {
-    ansi::palette(ColorDepth::Indexed256, fg, bg, &ansi::NEUTRAL_ANSI)
+fn neutral_terminal_palette(fg: Color, bg: Color, table: &[u32; 16]) -> AnsiPalette {
+    ansi::palette(ColorDepth::Indexed256, fg, bg, table)
 }
 
 /// `rgb` as a colour that reads at `min` contrast on every surface in `on`: the palette value in
@@ -1068,31 +1078,45 @@ mod tests {
         }
     }
 
-    /// FR-32 (AC-H1): in every theme and depth the panel is pure black with Homebrew-green text,
-    /// the text reads on it and a selection stays visible.
+    /// AC-10 (D21): in every theme and depth both panels take the theme's own background, text and
+    /// selection; the text reads on the background, the 16 ANSI colours read on it, and the AI
+    /// accent is told apart from the terminal's active tab. `dark` and `light` leave the editor
+    /// on the terminal's own colours (`Reset`), so their panels do the same; their contrast is
+    /// checked against the native window's palette in `window_frontend_tests`.
     #[test]
-    fn terminal_panel_is_black_with_homebrew_green_text() {
+    fn terminal_and_ai_panels_follow_the_theme() {
         let themes = [Theme::dark(), Theme::light()]
             .into_iter()
             .chain(BOTH.map(Theme::dracula_with))
             .chain(BOTH.map(Theme::synthwave_with));
         for t in themes {
-            let (fg, bg) = (xterm_rgb(t.terminal_fg), xterm_rgb(t.terminal_bg));
-            assert_eq!(bg, (0, 0, 0), "{:?}", t.terminal_bg);
-            assert!(contrast(fg, bg) >= 7.0, "{fg:?}: {}", contrast(fg, bg));
-            // Green dominates: (r, b) stay far below g.
-            assert!(fg.1 >= 200 && fg.0 <= 100 && fg.2 <= 100, "{fg:?}");
-            if let Color::Rgb(r, g, b) = t.terminal_fg {
-                assert_eq!((r, g, b), (0x28, 0xfe, 0x14));
-            }
-            let sel = xterm_rgb(t.terminal_selection);
-            assert!(contrast(sel, bg) >= 1.3, "selection {sel:?}");
-            assert!(contrast(fg, sel) >= 4.5, "text on selection");
             let p = t.ansi_palette().expect("terminal palette");
             assert_eq!((p.bg, p.fg), (t.terminal_bg, t.terminal_fg));
-            // ANSI black and bright black stay distinguishable from the black panel.
-            assert!(contrast(xterm_rgb(p.colors[0]), bg) >= 1.3, "ANSI black");
-            assert!(contrast(xterm_rgb(p.colors[8]), bg) >= 3.0, "bright black");
+            assert_eq!(Some(t.terminal_selection), t.selection.bg);
+            for i in 0..8 {
+                assert_ne!(p.colors[i], p.colors[i + 8], "ANSI {i} and its bright one");
+            }
+            let accent = t.ai_accent();
+            assert_ne!(Some(accent), t.tab_active.fg, "AI accent vs terminal tab");
+            let Some(editor_bg) = t.text.bg else {
+                // Same colours as the editor: the terminal's own.
+                assert_eq!((t.terminal_bg, t.terminal_fg), (Color::Reset, Color::Reset));
+                continue;
+            };
+            assert_eq!(t.terminal_bg, editor_bg);
+            assert_eq!(Some(t.terminal_fg), t.text.fg);
+            let (fg, bg) = (xterm_rgb(t.terminal_fg), xterm_rgb(t.terminal_bg));
+            assert!(contrast(fg, bg) >= 4.5, "{fg:?} on {bg:?}");
+            let sel = xterm_rgb(t.terminal_selection);
+            assert!(contrast(sel, bg) >= 1.1, "selection {sel:?} on {bg:?}");
+            assert!(contrast(fg, sel) >= 3.0, "text on selection");
+            for (i, c) in p.colors.iter().enumerate() {
+                assert!(ratio(*c, p.bg) >= 3.0, "ANSI {i} {c:?} on {:?}", p.bg);
+            }
+            if let Some(bar) = t.tab_bar.bg {
+                assert!(ratio(accent, bar) >= 3.0, "accent {accent:?} on {bar:?}");
+            }
+            assert!(ratio(accent, t.terminal_bg) >= 3.0, "accent on the panel");
         }
     }
 
@@ -1206,8 +1230,11 @@ mod tests {
             let p = t.ansi_palette().expect("own terminal palette");
             assert_eq!((p.bg, p.fg), (t.terminal_bg, t.terminal_fg));
             // Normal colours 1..=6 (red..cyan) read on the background.
-            for c in &p.colors[1..7] {
-                assert!(ratio(*c, p.bg) >= 3.0, "{c:?} on {:?}", p.bg);
+            // (`Reset` panels are checked against the window palette in window_frontend_tests.)
+            if p.bg != Color::Reset {
+                for c in &p.colors[1..7] {
+                    assert!(ratio(*c, p.bg) >= 3.0, "{c:?} on {:?}", p.bg);
+                }
             }
             // True colour keeps all 16 apart; the 256-colour cube may merge a bright tone
             // with its normal one.
