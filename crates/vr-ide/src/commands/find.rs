@@ -370,6 +370,9 @@ fn open_bar(app: &mut App, replace: bool) {
 /// Opens the box in Project scope (the project replace when `replace`) and gives it the
 /// keys. The open file keeps showing the query's matches.
 pub fn open_project(app: &mut App, replace: bool) {
+    if app.needs_folder("Search in Project") {
+        return;
+    }
     super::search::show(app, replace);
     app.find.open = true;
     app.find.scope = Scope::Project;
@@ -396,6 +399,9 @@ pub(crate) fn mirror_project_fields(app: &mut App) {
 fn switch_scope(app: &mut App) {
     match app.find.scope {
         Scope::File => {
+            if app.needs_folder("Search in Project") {
+                return;
+            }
             let s = &mut app.search;
             let changed = s.input.text() != app.find.input.text()
                 || s.replace.text() != app.find.replace.text();

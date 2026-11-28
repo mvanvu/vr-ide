@@ -5,8 +5,8 @@
 //! `vr-ide file` opens the file and adds its project (git work tree, else its folder) as a
 //! root unless a folder argument already holds it; `vr-ide x.vr-workspace` opens the roots
 //! listed in that file (alone: a workspace file is not mixed with other arguments);
-//! `vr-ide --session` (alone; the desktop launcher) opens the home folder, which the saved
-//! session then replaces (`crate::session`).
+//! `vr-ide --session` (alone; the desktop launcher) starts without a folder, which the saved
+//! session then replaces (`crate::session`, D1).
 //! `vr-ide --install-desktop` / `--uninstall-desktop` (alone) add or remove the app-menu entry.
 //! `--tui` (with any of the editor forms above) runs the editor in the terminal; without it the
 //! editor opens its own window when this build has one and a display is reachable.
@@ -221,9 +221,8 @@ pub fn resolve(args: &[OsString], cwd: &Path) -> Result<Launch, CliError> {
         if args.len() > 1 {
             return Err(CliError::TooManyArgs);
         }
-        let home = crate::session::home_dir().unwrap_or_else(|| cwd.to_path_buf());
         return Ok(Launch {
-            workspace: Workspace::single(canonical(&home)?),
+            workspace: Workspace::empty(),
             open_files: Vec::new(),
             notices: Vec::new(),
             session: true,
@@ -436,13 +435,13 @@ mod tests {
     }
 
     #[test]
-    fn cli_session_flag_opens_home_alone() {
+    fn cli_session_flag_starts_without_a_folder() {
         let tmp = tempfile::tempdir().unwrap();
         let base = tmp.path().canonicalize().unwrap();
         let l = resolve(&[os("--session")], &base).unwrap();
         assert!(l.session);
-        let home = crate::session::home_dir().unwrap_or(base.clone());
-        assert_eq!(roots(&l), [home.canonicalize().unwrap()]);
+        // D1: the saved session names the roots; without one there is no folder.
+        assert!(roots(&l).is_empty());
         assert!(l.open_files.is_empty());
         assert!(matches!(
             resolve(&[os("--session"), os(".")], &base),

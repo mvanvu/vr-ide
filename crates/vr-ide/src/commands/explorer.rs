@@ -410,7 +410,7 @@ impl Explorer {
         self.rows = rows;
         self.cursor = keep
             .and_then(|p| self.rows.iter().position(|r| r.path == p))
-            .unwrap_or(old.min(self.rows.len() - 1));
+            .unwrap_or(old.min(self.rows.len().saturating_sub(1)));
         let shown: HashSet<&PathBuf> = self.rows.iter().map(|r| &r.path).collect();
         self.selected.retain(|p| shown.contains(p));
     }
@@ -899,6 +899,10 @@ fn root_for(app: &App, p: &Path) -> PathBuf {
 
 /// `p` confined to its workspace root, as the path to act on.
 fn within(app: &App, p: &Path) -> Result<PathBuf, String> {
+    // No folder: nothing to confine to, so nothing is touched (the tree root is empty).
+    if app.explorer.roots.is_empty() {
+        return Err(crate::app::NO_FOLDER.to_string());
+    }
     vr_fs::ensure_within(&root_for(app, p), p).map_err(|e| describe(app, &e))
 }
 
@@ -958,8 +962,27 @@ fn select_path(app: &mut App, path: &Path) {
     }
 }
 
+/// New File (global ctrl+n, D22): in the explorer its selection's folder; elsewhere the active
+/// file's folder, else the explorer's selected folder, else the active root.
 fn new_file(app: &mut App, _: CmdArgs) -> CmdResult {
-    prompt_new(app, false);
+    if app.needs_folder("New File") {
+        return Ok(());
+    }
+    ensure_loaded(app);
+    let file_dir = app
+        .active_doc()
+        .and_then(|d| d.path.as_deref())
+        .filter(|p| app.workspace.root_of(p).is_some())
+        .and_then(Path::parent)
+        .map(Path::to_path_buf);
+    let dir = match file_dir {
+        Some(dir) if app.focus != Focus::Explorer => dir,
+        _ if app.explorer.current().is_some() => target_dir(app),
+        _ => app
+            .active_root()
+            .map_or_else(|| app.explorer.root().to_path_buf(), |r| r.path.clone()),
+    };
+    prompt_new_in(app, dir, false);
     Ok(())
 }
 
@@ -970,6 +993,9 @@ fn new_folder(app: &mut App, _: CmdArgs) -> CmdResult {
 
 /// ctrl+n in the explorer: File / Folder (File first), then the name prompt.
 fn new_entry(app: &mut App, _: CmdArgs) -> CmdResult {
+    if app.needs_folder("New") {
+        return Ok(());
+    }
     ensure_loaded(app);
     let dir = target_dir(app);
     let message = format!("Create a file or a folder {}?", place(app, &dir));
@@ -981,6 +1007,9 @@ fn new_entry(app: &mut App, _: CmdArgs) -> CmdResult {
 }
 
 fn prompt_new(app: &mut App, folder: bool) {
+    if app.needs_folder(if folder { "New Folder" } else { "New File" }) {
+        return;
+    }
     ensure_loaded(app);
     let dir = target_dir(app);
     prompt_new_in(app, dir, folder);
@@ -1051,6 +1080,10 @@ fn below_root(app: &App, path: &Path) -> Result<PathBuf, String> {
 
 /// [`below_root`] for the workspace root `root` (`/rename` of a file in any root).
 fn below_root_of(app: &App, root: &Path, path: &Path) -> Result<PathBuf, String> {
+    // No folder: nothing may be renamed, moved or trashed, whatever root the caller names.
+    if app.explorer.roots.is_empty() {
+        return Err(crate::app::NO_FOLDER.to_string());
+    }
     let within = |p: &Path| vr_fs::ensure_within(root, p).map_err(|e| describe(app, &e));
     let p = within(path)?;
     let root = within(Path::new(""))?;

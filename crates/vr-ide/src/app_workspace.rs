@@ -13,6 +13,7 @@ use crate::commands;
 use crate::commands::app::{DISCARD, SAVE_ALL};
 use crate::commands::dialog::DialogAction;
 use crate::commands::file::{CANCEL, SaveOutcome, save_doc};
+use crate::folder_picker::{FolderPicker, PickFor, PickOutcome, start_dir};
 use crate::ui::dialog::{ConfirmDialog, DialogWidget};
 use crate::workspace::{Root, RootId, Workspace, WorkspaceError};
 
@@ -54,6 +55,60 @@ impl WsJob {
 }
 
 impl App {
+    /// What the welcome screen's Add workspace button and its key do (AC-2, D5): the one
+    /// entry point both reach. Opens the folder picker popup; the folder picked opens as the
+    /// workspace with the `/ws open` rules ([`App::answer_folder_picker`]).
+    pub fn add_workspace_action(&mut self) {
+        self.open_folder_picker("Add Workspace", PickFor::OpenWorkspace);
+    }
+
+    /// Opens the folder picker popup (AC-8) in the parent of the active workspace folder,
+    /// else the home folder; `why` says what the pick does. Run from the command line, the
+    /// popup replaces it.
+    pub fn open_folder_picker(&mut self, title: &str, why: PickFor) {
+        commands::palette::close(self);
+        self.explorer.menu = None;
+        let home = crate::session::home_dir().unwrap_or_else(|| PathBuf::from("/"));
+        let start = start_dir(&home, self.active_root().map(|r| r.path.as_path()));
+        // Nothing in the AI accounts folder is listed, not even names (SEC-16).
+        let state = self
+            .ai
+            .state_dir
+            .clone()
+            .unwrap_or_else(vr_config::state_dir);
+        let private = vec![crate::ai::accounts::accounts_dir(&state)];
+        let picker = FolderPicker::new(&start, &home, private).titled(title);
+        self.folder_picker = Some((picker, why));
+        self.modal_since = Some(self.now());
+        self.dirty = true;
+    }
+
+    /// Applies what a key, click or paste did to the folder picker: a pick closes it and goes
+    /// through the rules of what it was opened for; Esc closes it.
+    pub(crate) fn answer_folder_picker(&mut self, outcome: PickOutcome) {
+        let picked = match outcome {
+            PickOutcome::Pending => return,
+            PickOutcome::Cancelled => None,
+            PickOutcome::Picked(path) => Some(path),
+        };
+        let Some((_, why)) = self.folder_picker.take() else {
+            return;
+        };
+        self.dirty = true;
+        let Some(path) = picked else {
+            return;
+        };
+        match why {
+            // The `/ws open` code path: the open-sessions and unsaved-files questions, the
+            // recent list and the index start are all its own.
+            PickFor::OpenWorkspace => {
+                if let Err(e) = self.open_folder_or_workspace(path) {
+                    self.error(format!("Add workspace: {e}"));
+                }
+            }
+        }
+    }
+
     /// Runs `work` on its own thread and waits [`App::ws_job_wait`] for it: `Some` with the
     /// result when it came in time, else `None` (a notice says it is still waiting, and
     /// [`App::drain_ws_job`] applies the result when it arrives).
@@ -99,11 +154,11 @@ impl App {
 
     /// Applies the result of a workspace job that outlasted [`App::ws_job_wait`] (event
     /// loop; never blocks).
-    /// While a dialog or the palette is open the answer is held and applied on the first
+    /// While a dialog, the palette or the folder picker is open the answer is held and applied on the first
     /// pass after both are closed (D292): an Open would otherwise replace a typed Rename or
     /// a pending Save/Discard question.
     pub fn drain_ws_job(&mut self) {
-        let busy = self.dialog.is_some() || self.palette.is_some();
+        let busy = self.dialog.is_some() || self.palette.is_some() || self.folder_picker.is_some();
         let Some(job) = &mut self.ws_job else {
             return;
         };
@@ -161,6 +216,7 @@ impl App {
     ) -> Result<RootId, WorkspaceError> {
         let id = self.workspace.add_checked(checked?)?;
         self.roots_changed();
+        self.remember_first_folder();
         if let Some(r) = self.workspace.get(id) {
             let msg = format!("workspace: added {}", r.name);
             self.info(msg);
@@ -198,6 +254,10 @@ impl App {
     /// roots; anything else is refused. Checked off the UI thread like
     /// [`App::open_workspace_from`].
     pub fn open_folder_or_workspace(&mut self, path: PathBuf) -> Result<(), WorkspaceError> {
+        // The picker does not list the accounts folder; typing its path must not open it (SEC-16).
+        if crate::commands::slash::in_accounts(self, &path) {
+            return Err(WorkspaceError::Private(path));
+        }
         let what = format!("Open Workspace {}", path.display());
         let Some(done) = self.run_ws_job(what, move || {
             JobDone::Open(Workspace::from_folder_or_file(&path))
@@ -268,7 +328,16 @@ impl App {
     pub fn add_root(&mut self, path: &Path) -> Result<RootId, WorkspaceError> {
         let id = self.workspace.add(path)?;
         self.roots_changed();
+        self.remember_first_folder();
         Ok(id)
+    }
+
+    /// The first folder of a window that had none (AC-3): that workspace goes in front of the
+    /// recent list, as an opened one does.
+    fn remember_first_folder(&mut self) {
+        if self.workspace.len() == 1 {
+            self.remember_workspace();
+        }
     }
 
     /// Removes a root from the workspace. Nothing on disk is touched and nothing is closed:
@@ -449,6 +518,10 @@ impl App {
     /// Puts the current workspace in front of the recent list and writes the list. The file
     /// is read again first, so workspaces another vr-ide recorded meanwhile are kept.
     pub fn remember_workspace(&mut self) {
+        // No folder: nothing to come back to.
+        if self.workspace.is_empty() {
+            return;
+        }
         // TOML cannot hold such a path: the entry would fail the whole list's write (or
         // come back as another, missing folder), so this workspace is not listed.
         if let Some(p) = self.workspace.non_utf8_root() {
@@ -481,7 +554,7 @@ impl App {
         // Folders of removed roots leave `expanded`, so their watches end here too.
         commands::explorer::sync_roots(self);
         self.sync_explorer_watches();
-        if self.file_index.is_some() || self.index_rx.is_some() {
+        if self.index_wanted || self.file_index.is_some() || self.index_rx.is_some() {
             // Dropping the receiver stops a build of the old roots.
             self.file_index = None;
             self.index_rx = None;
