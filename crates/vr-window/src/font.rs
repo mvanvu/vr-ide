@@ -42,7 +42,7 @@ const MAX_FALLBACKS: usize = 12;
 /// it (the half blocks end a pixel inside the full block in some fonts).
 const EDGE_SLACK: i32 = 2;
 
-/// Letters whose ink sets the cell height: the Viet    for name in preferred.into_iter().chain(rest).chain(others)se letters with marks above (stacked ones
+/// Letters whose ink sets the cell height: the Vietnamese letters with marks above (stacked ones
 /// are the tallest) or below, and descenders.
 const PROBE: &str = "ấầẩẫậắằẳẵặếềểễệốồổỗộớờởỡợứừửữựỳýỷỹỵẠẸỊỌỤ\
                      ẤẦẨẪẬẮẰẲẴẶẾỀỂỄỆỐỒỔỖỘỚỜỞỠỢỨỪỬỮỰẢẺỈỎỦỶÃĨŨỸÕỴgjpqy";
