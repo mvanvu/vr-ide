@@ -3,7 +3,8 @@
 use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
 
-use crate::cmd::{Git, Options};
+use crate::cmd::Options;
+use crate::exec::{Git, PathProbe, canonicalize_with, probe_with};
 use crate::parse::{as_bytes, fields, is_oid, lossy, os, parse_err, path_from};
 use crate::{GitError, Result};
 
@@ -60,12 +61,16 @@ impl Repo {
     }
 
     pub fn discover_with(path: &Path, opts: Options) -> Result<Option<Repo>> {
-        let start = if path.is_dir() {
+        // Through the exec (the repo may be on another machine) and behind the fence locally.
+        let is_dir = probe_with(&opts, &[path])
+            .first()
+            .is_some_and(|p| p.as_ref().is_some_and(|p| p.is_dir));
+        let start = if is_dir {
             path.to_path_buf()
         } else {
             path.parent().unwrap_or(path).to_path_buf()
         };
-        let Ok(start) = start.canonicalize() else {
+        let Some(start) = canonicalize_with(&opts, &start) else {
             return Ok(None);
         };
         let git = Git::new(opts)?;
@@ -97,7 +102,7 @@ impl Repo {
             path_from(lines[3]),
             path_from(lines[4]),
         );
-        let Ok(top) = top.canonicalize() else {
+        let Some(top) = git.canonicalize(&top) else {
             return Ok(None);
         };
         if !start.starts_with(&top) {
@@ -135,14 +140,17 @@ impl Repo {
     /// True when this repo was found above `root` (e.g. a dotfiles repo at `$HOME` for a
     /// workspace root without its own `.git`); the UI labels it "parent repo".
     pub fn is_parent_repo_of(&self, root: &Path) -> bool {
-        let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        let root = self
+            .git
+            .canonicalize(root)
+            .unwrap_or_else(|| root.to_path_buf());
         root != self.workdir && root.starts_with(&self.workdir)
     }
 
     /// The repo-relative form of `path` (absolute, or relative to the work tree).
     pub fn relative(&self, path: &Path) -> Result<PathBuf> {
         let rel = if path.is_absolute() {
-            let abs = canonical_lenient(path);
+            let abs = canonical_lenient(&self.git, path);
             abs.strip_prefix(&self.workdir)
                 .map(Path::to_path_buf)
                 .map_err(|_| GitError::OutsideRepo(path.into()))?
@@ -154,6 +162,11 @@ impl Repo {
             return Err(GitError::OutsideRepo(path.into()));
         }
         Ok(rel)
+    }
+
+    /// Metadata of `paths` through the exec (the cache stamps of [`crate::GitWorker`]).
+    pub(crate) fn probe(&self, paths: &[&Path]) -> Vec<Option<PathProbe>> {
+        self.git.probe(paths)
     }
 
     pub(crate) fn run(&self, args: &[&OsStr]) -> Result<Vec<u8>> {
@@ -281,13 +294,13 @@ impl Repo {
 }
 
 /// Canonicalize what exists of `path`: a deleted file keeps its name under the canonical parent.
-fn canonical_lenient(path: &Path) -> PathBuf {
+fn canonical_lenient(git: &Git, path: &Path) -> PathBuf {
     // The last component is kept as is: a tracked symlink names itself, not its target.
     match (path.parent(), path.file_name()) {
-        (Some(parent), Some(name)) => parent
-            .canonicalize()
-            .unwrap_or_else(|_| canonical_lenient(parent))
+        (Some(parent), Some(name)) => git
+            .canonicalize(parent)
+            .unwrap_or_else(|| canonical_lenient(git, parent))
             .join(name),
-        _ => path.canonicalize().unwrap_or_else(|_| path.to_path_buf()),
+        _ => git.canonicalize(path).unwrap_or_else(|| path.to_path_buf()),
     }
 }
