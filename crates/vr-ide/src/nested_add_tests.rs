@@ -472,3 +472,25 @@ fn a_replace_the_roots_no_longer_allow_closes_nothing() {
     let shown = notices(&app);
     assert!(shown.contains("Add Folder: "), "{shown}");
 }
+
+/// Discard on the unsaved question after the roots changed: the refusal is what the user
+/// sees, not a recovery notice.
+#[test]
+fn a_refused_discard_shows_the_refusal_not_the_recovery_notice() {
+    let (d, roots) = folders(&[("api", &[("sub/in.txt", "1\n"), ("out.txt", "2\n")])]);
+    let mut app = ws_app(&roots);
+    app.recovery_dir = Some(d.path().join("state").join("recovery"));
+    let sub = roots[0].join("sub");
+    two_edited(&mut app, &roots[0]);
+
+    ws_add(&mut app, &sub);
+    choose(&mut app, "Replace");
+    assert_eq!(confirm(&app).buttons, ["Save all", "Discard", "Cancel"]);
+    let (changed, _) = Workspace::from_paths(std::slice::from_ref(&sub)).unwrap();
+    app.workspace = changed;
+    choose(&mut app, "Discard");
+
+    let shown = notices(&app);
+    assert!(shown.contains("Add Folder: "), "{shown}");
+    assert!(!shown.contains("recovery folder"), "{shown}");
+}

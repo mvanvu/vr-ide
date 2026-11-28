@@ -392,8 +392,7 @@ impl App {
             }
             1 => match self.keep_discarded(&closing) {
                 Ok(files) => {
-                    self.replace_nested_now(new);
-                    if !files.is_empty() {
+                    if self.replace_nested_now(new) && !files.is_empty() {
                         let list: Vec<String> =
                             files.iter().map(|f| f.display().to_string()).collect();
                         self.info(format!(
@@ -411,7 +410,7 @@ impl App {
     /// Closes what runs or is open in the replaced roots outside `new`, then puts `new` in
     /// their place. Files, terminals and sessions inside `new` stay; an AI picker that would
     /// start in a replaced root is rebuilt for the new roots.
-    fn replace_nested_now(&mut self, new: PathBuf) {
+    fn replace_nested_now(&mut self, new: PathBuf) -> bool {
         // The swap is tried on a copy first: when it is refused (the roots changed since the
         // question), nothing has been closed yet.
         let mut next = self.workspace.clone();
@@ -419,7 +418,7 @@ impl App {
             Ok(id) => id,
             Err(e) => {
                 self.warn(format!("Add Folder: {e}"));
-                return;
+                return false;
             }
         };
         let gone_paths = self.replaced_paths(&new);
@@ -448,14 +447,14 @@ impl App {
             && leaves_with(&p.folder, &gone_paths, &new)
         {
             let back = p.back;
-            let dir = commands::terminal::new_tab_dir(self);
-            let folder = dir.canonicalize().unwrap_or(dir);
+            let folder = crate::ai::start_folder(self);
             self.ai.picker = Some(crate::ai::picker::Picker::build(self, folder, None, back));
         }
         if let Some(r) = self.workspace.get(id) {
             let msg = format!("workspace: replaced {} with {}", gone.join(", "), r.name);
             self.info(msg);
         }
+        true
     }
 
     /// Reads the workspace of a `.vr-workspace` file (`Some(file)`) or a folder list off the
