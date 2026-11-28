@@ -845,13 +845,14 @@ fn left_column(pen: &mut Pen, app: &App, p: &Palette, mode: Mode) -> Vec<(Rect, 
     key_rows(pen, start, &keys, p);
     row = start + n + 1;
     let workspaces = other_workspaces(app);
-    if !app.recent.is_empty() {
+    let cap = if full { 5 } else { 3 };
+    // Rows the workspaces block below needs (rule, one entry, blank) stay free.
+    let keep = if workspaces > 0 { 3 } else { 0 };
+    let room = usize::from(pen.rows().saturating_sub(row + 1 + keep));
+    let shown = cap.min(room).min(app.recent.len());
+    // No rule over an empty block.
+    if shown > 0 {
         pen.rule(row, "RECENT", p.head, p.line);
-        let cap = if full { 5 } else { 3 };
-        // Rows the workspaces block below needs (rule, one entry, blank) stay free.
-        let keep = if workspaces > 0 { 3 } else { 0 };
-        let room = usize::from(pen.rows().saturating_sub(row + 1 + keep));
-        let shown = cap.min(room).min(app.recent.len());
         recent_rows(pen, row + 1, app, shown, p);
         row += 1 + shown as u16 + 1;
     }

@@ -744,3 +744,20 @@ fn welcome_without_a_folder_shows_the_add_workspace_button_and_its_key() {
             .all(|(_, h)| *h != crate::ui::welcome::WelcomeHit::AddWorkspace)
     );
 }
+
+#[test]
+fn welcome_has_no_recent_rule_without_a_recent_row() {
+    let mut app = multi_root_app();
+    let rows = lines(&mut app, 80, 24);
+    for (i, line) in rows.iter().enumerate() {
+        if line.contains("RECENT") {
+            let next = rows.get(i + 1).map_or("", String::as_str);
+            let left: String = next.chars().take(40).collect();
+            assert!(
+                !left.trim().is_empty(),
+                "RECENT rule with nothing under it:\n{}",
+                rows.join("\n")
+            );
+        }
+    }
+}
