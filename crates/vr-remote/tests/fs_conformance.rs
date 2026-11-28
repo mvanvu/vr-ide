@@ -473,6 +473,11 @@ mod fs_conformance {
 
     /// A place on a fake helper with the root `/w` (id 0) open.
     fn fake() -> (RemoteFs, Fake) {
+        fake_with(None)
+    }
+
+    /// [`fake`] whose place has the base deadline `base` (the default without one).
+    fn fake_with(base: Option<Duration>) -> (RemoteFs, Fake) {
         let mut o = SessionOptions::new(SERVER);
         o.start_timeout = T;
         o.ping_every = Duration::from_secs(3600);
@@ -490,7 +495,11 @@ mod fs_conformance {
         std::io::Write::write_all(&mut f.w, &marker::start_marker(&n)).unwrap();
         let (id, _) = f.req();
         f.res(id, Ok(welcome()));
-        let place = RemoteFs::new(h.join().unwrap().unwrap());
+        let remote = h.join().unwrap().unwrap();
+        let place = match base {
+            Some(b) => RemoteFs::with_deadline(remote, b),
+            None => RemoteFs::new(remote),
+        };
         let p2 = place.clone();
         let opened = thread::spawn(move || p2.open_root(Path::new("/w")));
         let (id, req) = f.req();
@@ -1189,5 +1198,245 @@ mod fs_conformance {
         assert!(r[0].1.is_ok());
         assert!(matches!(r[1].1, Err(FsOpError::OutsideRoot(_))));
         assert!(matches!(r[2].1, Err(FsOpError::NotFound(_))));
+    }
+
+    // ------------------------------------------------------------ fix round 1
+
+    impl Fake {
+        /// The next request, skipping the `Cancel`s of streams the client gave up on.
+        fn req_past_cancels(&mut self) -> (u32, Request) {
+            loop {
+                match self.recv() {
+                    Some(ClientMsg::Cancel { .. }) => {}
+                    Some(ClientMsg::Req { stream, req }) => return (stream, req),
+                    other => panic!("expected a request, got {other:?}"),
+                }
+            }
+        }
+
+        /// [`take_write`] past the `Cancel`s of earlier streams.
+        fn write_past_cancels(&mut self) -> (u32, Request, Vec<u8>) {
+            let (id, req) = self.req_past_cancels();
+            let mut body = Vec::new();
+            loop {
+                match self.recv() {
+                    Some(ClientMsg::Data { stream, data }) if stream == id => body.extend(data),
+                    Some(ClientMsg::End { stream }) if stream == id => return (id, req, body),
+                    Some(ClientMsg::Cancel { .. }) => {}
+                    other => panic!("expected Data or End, got {other:?}"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn read_that_goes_past_max_file_ends_the_session_at_the_cap() {
+        let (place, mut f) = fake();
+        let pl = place.clone();
+        let t = thread::spawn(move || pl.open_doc(Path::new("/w/big"), 1 << 20, false));
+        let (id, req) = f.req();
+        assert!(matches!(req, Request::Read { .. }), "{req:?}");
+        // Data past the cap and never a `ReadDone`: the session holds a Read to `max` (at most
+        // MAX_FILE) and treats one byte more as a protocol violation, so client memory stays
+        // bounded without waiting for the deadline. On a loaded machine the reader may fall
+        // 4 MiB behind first: the stream queue cap then cancels the read (`Overflow`), which
+        // bounds memory just as well.
+        let frame = vec![b'a'; MAX_DATA];
+        let mut sent = 0u64;
+        while sent <= MAX_FILE {
+            let n = (MAX_FILE + 1 - sent).min(MAX_DATA as u64) as usize;
+            f.send(ServerMsg::Data {
+                stream: id,
+                data: frame[..n].to_vec(),
+            });
+            sent += n as u64;
+        }
+        let r = t.join().unwrap();
+        let kind = match &r {
+            Err(DocError::Io(e)) => e.kind(),
+            other => panic!("{other:?}"),
+        };
+        match kind {
+            io::ErrorKind::NotConnected => assert_eq!(
+                place.remote().state(),
+                vr_remote::remote::LinkState::Failed(vr_remote::remote::FailReason::Protocol(
+                    vr_remote::error::Violation::OverDataLimit { stream: id }
+                ))
+            ),
+            io::ErrorKind::OutOfMemory => {}
+            _ => panic!("{r:?}"),
+        }
+    }
+
+    #[test]
+    fn watch_dirs_is_flat_on_the_wire() {
+        let (place, mut f) = fake();
+        let (tx, _rx) = mpsc::channel();
+        let mut w = place.watcher(tx).unwrap();
+        let t = thread::spawn(move || {
+            let r = w.watch_dirs(&[PathBuf::from("/w/d")]);
+            (w, r)
+        });
+        let (_, req) = f.req();
+        assert_eq!(req, Request::Watch);
+        let (id, req) = f.req();
+        let item = WatchItem {
+            root: 0,
+            rel: b"d".to_vec(),
+            mode: WatchMode::Dir,
+        };
+        assert_eq!(
+            req,
+            Request::WatchSet {
+                add: vec![item.clone()],
+                remove: vec![]
+            }
+        );
+        f.res(id, Ok(Response::Ok));
+        let (mut w, r) = t.join().unwrap();
+        assert!(r.is_empty(), "{r:?}");
+        let t = thread::spawn(move || {
+            w.unwatch_dirs(&[PathBuf::from("/w/d")]);
+            w
+        });
+        let (id, req) = f.req();
+        assert_eq!(
+            req,
+            Request::WatchSet {
+                add: vec![],
+                remove: vec![item]
+            }
+        );
+        f.res(id, Ok(Response::Ok));
+        drop(t.join().unwrap());
+    }
+
+    #[test]
+    fn ended_watch_stream_rescans_each_root_and_reopens_past_busy() {
+        let (place, mut f) = fake();
+        let (_w, rx, ws) = watch_on_fake(&place, &mut f, true, "/w/d");
+        // The helper ends the stream (or the client cancelled it on overflow).
+        f.res(ws.unwrap(), Err(RpcError::Cancelled));
+        assert_eq!(rx.recv_timeout(T).unwrap(), FsEvent::Rescan("/w".into()));
+        // The helper still counts the old stream for a moment: Busy, then the reopen works.
+        let (id, req) = f.req_past_cancels();
+        assert_eq!(req, Request::Watch);
+        f.res(
+            id,
+            Err(RpcError::Busy("a watch stream is already open".into())),
+        );
+        let (id, req) = f.req_past_cancels();
+        assert_eq!(req, Request::Watch);
+        f.evt(id, Event::Fs(FsWire::Created(rr("d/x"))));
+        let mut got = Vec::new();
+        loop {
+            let ev = rx.recv_timeout(T).expect("the event after the reopen");
+            let done = ev == FsEvent::Created("/w/d/x".into());
+            got.push(ev);
+            if done {
+                break;
+            }
+        }
+        assert!(
+            !got.iter().any(|e| matches!(e, FsEvent::Rescan(_))),
+            "one rescan per outage: {got:?}"
+        );
+    }
+
+    /// A save on `place` whose answer never comes: the request and body, then the timeout.
+    fn lose_a_save(place: &RemoteFs, f: &mut Fake, doc: Document) -> (Document, Request, Vec<u8>) {
+        let pl = place.clone();
+        let mut doc = doc;
+        let saver = thread::spawn(move || {
+            let r = pl.save_doc(&mut doc, SaveHow::Checked).map(|_| ());
+            (doc, r)
+        });
+        let (_, req, body) = f.write_past_cancels();
+        let (doc, r) = saver.join().unwrap();
+        assert!(
+            matches!(&r, Err(DocError::Io(e)) if e.kind() == io::ErrorKind::TimedOut),
+            "{r:?}"
+        );
+        (doc, req, body)
+    }
+
+    #[test]
+    fn lost_save_is_resent_with_the_same_id_expect_hash_and_bytes() {
+        let (place, mut f) = fake_with(Some(Duration::from_millis(200)));
+        let (mut doc, _) = open_fake_doc(&place, &mut f, "/w/a.txt", b"one\n");
+        type_at_end(&mut doc, "two\n");
+        let (_doc, first, body) = lose_a_save(&place, &mut f, doc);
+        assert_eq!(place.lost_saves(), 1);
+        let pl = place.clone();
+        let t = thread::spawn(move || pl.resend_lost_saves());
+        let (id, again, body2) = f.write_past_cancels();
+        assert_eq!(again, first, "same save id, expect, size, sha and mode");
+        assert_eq!(body2, body);
+        f.res(
+            id,
+            Ok(Response::Written {
+                token: token_of(&body, 9),
+            }),
+        );
+        let r = t.join().unwrap();
+        assert_eq!(r.len(), 1);
+        assert!(r[0].1.is_ok(), "{r:?}");
+        assert_eq!(place.lost_saves(), 0);
+    }
+
+    #[test]
+    fn lost_saves_keep_one_per_path_and_a_newer_save_drops_it() {
+        let (place, mut f) = fake_with(Some(Duration::from_millis(200)));
+        let (mut doc, _) = open_fake_doc(&place, &mut f, "/w/a.txt", b"one\n");
+        type_at_end(&mut doc, "two\n");
+        let (mut doc, _, _) = lose_a_save(&place, &mut f, doc);
+        type_at_end(&mut doc, "three\n");
+        let (mut doc, newest, _) = lose_a_save(&place, &mut f, doc);
+        assert_eq!(
+            place.lost_saves(),
+            1,
+            "only the newest lost save of a path is kept"
+        );
+        // A later save of the path lands: the lost one is out of date and dropped.
+        type_at_end(&mut doc, "four\n");
+        let pl = place.clone();
+        let saver = thread::spawn(move || pl.save_doc(&mut doc, SaveHow::Checked).map(|_| ()));
+        let (id, req, body) = f.write_past_cancels();
+        assert_ne!(req, newest);
+        f.res(
+            id,
+            Ok(Response::Written {
+                token: token_of(&body, 11),
+            }),
+        );
+        saver.join().unwrap().unwrap();
+        assert_eq!(place.lost_saves(), 0);
+    }
+
+    #[test]
+    fn open_root_refuses_a_helper_path_that_is_not_absolute_and_normal() {
+        let (place, mut f) = fake();
+        // Empty and relative paths never pass the wire bounds (vr-proto Rule::Path).
+        for real in [&b"/a/../b"[..], b"/a/./b", b"/a//b", b"/a/"] {
+            let pl = place.clone();
+            let t = thread::spawn(move || pl.open_root(Path::new("/x")));
+            let (id, _) = f.req();
+            f.res(
+                id,
+                Ok(Response::Root {
+                    root: 5,
+                    real: real.to_vec(),
+                    dev: 1,
+                    ino: 9,
+                }),
+            );
+            // The id the helper opened is closed again.
+            let (cid, req) = f.req();
+            assert_eq!(req, Request::CloseRoot { root: 5 }, "{real:?}");
+            f.res(cid, Ok(Response::Ok));
+            let r = t.join().unwrap();
+            assert!(r.is_err(), "{real:?} accepted as {r:?}");
+        }
+        assert_eq!(place.roots().len(), 1, "only /w");
     }
 }

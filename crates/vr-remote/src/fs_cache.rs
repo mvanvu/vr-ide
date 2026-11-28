@@ -29,6 +29,8 @@ pub const LIST_WAIT: Duration = Duration::from_millis(300);
 pub const BATCH_MAX: usize = 10_000;
 /// Entries of one listing (the helper's listing cap).
 pub const ENTRIES_MAX: usize = 100_000;
+/// Folders whose last listing is kept.
+pub const LAST_MAX: usize = 256;
 /// Deadline of one listing stream.
 pub const LIST_DEADLINE: Duration = Duration::from_secs(30);
 
@@ -73,8 +75,37 @@ struct Fetch {
 
 #[derive(Default)]
 struct State {
-    last: HashMap<Key, Arc<Listing>>,
+    /// The last listing per folder and flags, with the tick it was last used at.
+    last: HashMap<Key, (u64, Arc<Listing>)>,
+    tick: u64,
     inflight: HashMap<Key, Arc<Fetch>>,
+}
+
+impl State {
+    /// Keeps `l` as the last listing of `k`; past [`LAST_MAX`] folders the least recently
+    /// used one is dropped, so the cache does not grow with every folder ever opened.
+    fn remember(&mut self, k: Key, l: Arc<Listing>) {
+        self.tick += 1;
+        self.last.insert(k, (self.tick, l));
+        if self.last.len() > LAST_MAX
+            && let Some(old) = self
+                .last
+                .iter()
+                .min_by_key(|(_, (t, _))| *t)
+                .map(|(k, _)| k.clone())
+        {
+            self.last.remove(&old);
+        }
+    }
+
+    fn recall(&mut self, k: &Key) -> Option<Arc<Listing>> {
+        self.tick += 1;
+        let tick = self.tick;
+        self.last.get_mut(k).map(|(t, l)| {
+            *t = tick;
+            l.clone()
+        })
+    }
 }
 
 #[derive(Default)]
@@ -127,10 +158,16 @@ impl Cache {
             fs.notice = Some(notice);
         }
         drop(fs);
-        Ok(match lock(&self.st).last.get(&key) {
-            Some(l) => Answer::Stale(l.clone()),
+        Ok(match lock(&self.st).recall(&key) {
+            Some(l) => Answer::Stale(l),
             None => Answer::Pending,
         })
+    }
+
+    /// Drops the last listings of the workspace folder `root` (it was closed; its id may be
+    /// handed out again).
+    pub(crate) fn forget_root(&self, root: u32) {
+        lock(&self.st).last.retain(|k, _| k.root != root);
     }
 
     fn spawn(&self, remote: Remote, key: Key, job: Arc<Fetch>) -> Result<(), RemoteError> {
@@ -151,7 +188,7 @@ impl Cache {
                     let mut st = lock(&state);
                     match &r {
                         Ok(l) => {
-                            st.last.insert(k.clone(), l.clone());
+                            st.remember(k.clone(), l.clone());
                         }
                         // A folder that is gone or no longer a folder has no last listing.
                         Err(RemoteError::Rpc(_)) => {
@@ -235,5 +272,46 @@ mod tests {
         for bad in [&b""[..], b".", b"..", b"a/b", b"a\0"] {
             assert!(!plain_name(bad), "{bad:?}");
         }
+    }
+
+    fn key(root: u32, rel: &str) -> Key {
+        Key {
+            root,
+            rel: rel.as_bytes().to_vec(),
+            hidden: false,
+            ignored: false,
+        }
+    }
+
+    #[test]
+    fn fs_cache_last_listings_are_capped_dropping_the_least_recently_used() {
+        let mut st = State::default();
+        for i in 0..LAST_MAX {
+            st.remember(key(0, &format!("d{i}")), Arc::new(Listing::default()));
+        }
+        // Asked again: now the most recently used.
+        assert!(st.recall(&key(0, "d0")).is_some());
+        st.remember(key(0, "new"), Arc::new(Listing::default()));
+        assert_eq!(st.last.len(), LAST_MAX);
+        assert!(st.recall(&key(0, "d0")).is_some(), "recently used is kept");
+        assert!(
+            st.recall(&key(0, "d1")).is_none(),
+            "least recently used is dropped"
+        );
+        assert!(st.recall(&key(0, "new")).is_some());
+    }
+
+    #[test]
+    fn fs_cache_forget_root_drops_only_that_roots_listings() {
+        let cache = Cache::default();
+        {
+            let mut st = lock(&cache.st);
+            st.remember(key(0, "a"), Arc::new(Listing::default()));
+            st.remember(key(1, "a"), Arc::new(Listing::default()));
+        }
+        cache.forget_root(0);
+        let mut st = lock(&cache.st);
+        assert!(st.recall(&key(0, "a")).is_none());
+        assert!(st.recall(&key(1, "a")).is_some());
     }
 }

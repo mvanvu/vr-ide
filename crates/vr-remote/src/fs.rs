@@ -29,6 +29,7 @@ use vr_core::{Change, DiskState, DocError, Document, FsEvent, Saved, Transaction
 use vr_fs::ops::{BatchResult, FsOpError};
 use vr_fs::place::{PlaceKind, SaveHow, Seen, WatchSet, WorkspaceFs};
 use vr_fs::tree::{Node, NodeKind, SymlinkTarget};
+use vr_proto::ProtoError;
 use vr_proto::limits::{DELETE_MAX, MAX_DATA, MAX_FILE};
 use vr_proto::msg::{
     DirEntry, EntryKind, Expect, FileStat, LinkTo, Request, Response, RpcError, Stamp, Token,
@@ -282,6 +283,11 @@ impl Shared {
 
     /// The path a wire `(root, rel)` names, or `None` for an unknown root or a `rel` that breaks
     /// the wire rule (the server is untrusted, SEC-R7).
+    /// The paths of the open workspace folders.
+    pub(crate) fn root_paths(&self) -> Vec<PathBuf> {
+        lock(&self.roots).iter().map(|r| r.path.clone()).collect()
+    }
+
     pub(crate) fn path_of(&self, root: u32, rel: &[u8]) -> Option<PathBuf> {
         let base = lock(&self.roots)
             .iter()
@@ -429,6 +435,16 @@ fn expect_of(seen: &Seen) -> Result<Expect, DocError> {
 /// A path's index in the caller's list and its name below the root.
 type Indexed = (usize, Vec<u8>);
 
+/// `p` is absolute and written in normal form: `/` then plain components, one slash apart.
+fn normal_absolute(p: &Path) -> bool {
+    let mut c = p.components();
+    // `components` hides an inner `.`, a doubled or a trailing slash: the rebuilt path must
+    // be the same bytes.
+    c.next() == Some(Component::RootDir)
+        && c.all(|x| matches!(x, Component::Normal(_)))
+        && p.components().collect::<PathBuf>().as_os_str() == p.as_os_str()
+}
+
 fn expect_of_token(t: Option<Token>) -> Expect {
     t.map_or(Expect::Absent, Expect::Token)
 }
@@ -492,6 +508,14 @@ impl RemoteFs {
             return Err(RemoteError::Disconnected);
         };
         let real = PathBuf::from(OsString::from_vec(real));
+        if !normal_absolute(&real) {
+            // Every file of the root is named below this path: a `..`, `.` or doubled slash
+            // would let paths match it that the helper never meant (SEC-R7).
+            self.close_id(root);
+            return Err(RemoteError::Invalid(ProtoError::Bound(
+                "Response::Root.real",
+            )));
+        }
         let mut roots = lock(&self.sh.roots);
         if roots.iter().any(|r| r.path == real) {
             drop(roots);
@@ -521,6 +545,7 @@ impl RemoteFs {
     }
 
     fn close_id(&self, id: u32) {
+        self.sh.cache.forget_root(id);
         if let Err(e) = self
             .sh
             .remote
@@ -588,8 +613,9 @@ impl RemoteFs {
                     )
                 {
                     let mut kept = lock(&self.sh.lost);
-                    // `send_write` already kept it when all bytes went out again.
-                    if !kept.iter().any(|k| k.save_id == l.save_id) {
+                    // `send_write` already kept it (or a newer save of the path) when all bytes went
+                    // out again.
+                    if !kept.iter().any(|k| k.path == l.path) {
                         kept.push(l.clone());
                     }
                 }
@@ -701,7 +727,11 @@ impl RemoteFs {
         let stamp = r.as_ref().ok().map(|t| t.stamp);
         self.sh.own.finish(p, stamp);
         match r {
-            Ok(t) => Ok(t),
+            Ok(t) => {
+                // A lost save of this path is older than the version now on the host.
+                lock(&self.sh.lost).retain(|l| l.path != p);
+                Ok(t)
+            }
             Err((fail, all_sent)) => {
                 if all_sent
                     && let WriteFail::Other(DocError::Io(e)) = &fail
@@ -710,7 +740,10 @@ impl RemoteFs {
                         io::ErrorKind::NotConnected | io::ErrorKind::TimedOut
                     )
                 {
-                    lock(&self.sh.lost).push(LostSave {
+                    // One lost save per path, the newest: it holds every older one's edits.
+                    let mut lost = lock(&self.sh.lost);
+                    lost.retain(|l| l.path != p);
+                    lost.push(LostSave {
                         path: p.to_path_buf(),
                         expect,
                         save_id,
