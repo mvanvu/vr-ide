@@ -190,3 +190,62 @@ Cleanup: all PTY children exited (driver kills them); the 25k test folder remove
 | BASE-50 | pass | no project file edited |
 
 QC T5 post-merge (41901e2): related tests incl. slash_tests/context_keys_tests/workspace_ui_tests 174 passed, 0 failed, 1 ignored; fmt+clippy guard exit 0; --tui 80x24 replay: shift+f1 picker, ctrl+o picks proj, ctrl+shift+f opens Project search (qa-artifacts/T5/qc/p1). PASS.
+
+## QC R2
+Engines: cargo test (via run-heavy.sh), scratch crate `qa-artifacts/R2/qc/` (path dep on vr-proto, outside the project tree, own target dir; logs `run-main.log`, `run-fuzz.log`, `build.log`). No project file touched (BASE-50). No browser: not a UI task.
+
+| Criterion | Evidence | Result |
+|---|---|---|
+| `cargo test -p vr-proto` | codec 33 passed, golden 4 passed, exit 0 (41.7 s) | PASS |
+| AC-R22 oversized frame | 262145-byte Req/Res/Data header (300 KB of body available) -> `Oversized{262145}`, reader consumed exactly 9 bytes; same for u32::MAX; incremental decoder errors on the 9 header bytes alone | PASS |
+| AC-R22 / SEC-R6 Data cap | 65537-byte Data (both sides) -> `BadBody(Data)`, 9 bytes consumed; 65536 Data and 262144 Req accepted | PASS |
+| AC-R22 unknown kind | unknown kinds refused (dev test `unknown_kinds_are_refused` green; fuzz exercised random kind bytes) | PASS |
+| AC-R22 / SEC-R5 pre-marker cap | right marker after 65536 noise bytes accepted; after 65537 and 70536 -> `StartGarbage`, at chunk sizes 1, 4096, 1 MiB; endless noise errors at 66000 B fed; tail held = 4096 | PASS |
+| SEC-R5 nonce | login banner + MOTD + fake valid frames + marker with WRONG nonce + fake frames + right marker: only the right marker accepted, bytes after it returned exactly, dropped = 185 = pre-marker length, at 8 chunk sizes (1..whole); wrong-only marker and mangled-prefix marker never accepted | PASS |
+| SEC-R6 no panic, bounded memory | 10 MB random bytes x2 sides, 10 MB with spliced valid-looking headers x2 sides, 10 MB to MarkerScanner, random chunk sizes 1..70000: no panic, exit 0; harness max RSS 2480 KB for the fuzz run (5256 KB for the functional run incl. 1 MiB buffers); worst decode allocation in dev tests 606212 B | PASS |
+| Round trip all variants | 33 client + 53 server sample messages (every ClientMsg/ServerMsg/Request/Response/RpcError/Event variant, from the golden set) encode -> decode -> equal | PASS |
+| Field limits | at limit round-trips and one past gives `Bound(field)` with 0 bytes written: Hello.client 256, OpenRoot.path 4096, Stat.rel 4096 (+NUL, `..`, leading `/`), Delete.rels 1024, Which names 8 / name 64, GitRun args 64 / arg 4096, WatchSet 1024, DirBatch 16384, Data 65536; dev test covers all 66 table rows | PASS |
+
+Observation (not a defect against the criteria): `GitRun.stdin` documents a 1 MiB cap but the 262144 frame cap refuses it first (`Oversized{1052684}`); 200000 B round-trips. The effective limit is the frame cap; R-later tasks (git) must chunk stdin or lower the documented cap.
+Observation: fuzz decode errors are counted, not logged; errors carry kinds/field names only (no peer bytes), consistent with AC-R22's no-content-in-notices.
+Not verifiable in R2: "one notice", "no local file written", "path not beneath a workspace folder" are connection/session behaviour (R5/R6, vr-core fence).
+Also noted from dev notes (not re-verified): rand 0.10.4 in Cargo.lock is under 14 days old (dev-dependency via proptest), leader to decide on `cargo update -p rand --precise 0.10.3`.
+
+## Rule check R2
+| Rule | Check | Result |
+|---|---|---|
+| SEC-R5 | nonce marker, 64 KiB pre-marker cap, 4 KiB raw tail | PASS |
+| SEC-R6 | bounded header/body/list decode, any decode error -> `ProtoError`, 40 MB hostile input, no panic | PASS |
+| SEC-R7 | server cannot send request kinds (direction checks, dev exhaustive test) | PASS (dev test) |
+| BASE-50 | no project-tree file added/edited by QC | PASS |
+| BASE-17 | no database or app state touched | n/a |
+| BASE-8 | rand 0.10.4 under 14 days (dev-dep only), reported by dev | FLAG for leader |
+
+QC_PASS R2
+
+## QC R4
+Engines: shell + cargo only (no UI). Artifacts: $TEAM_WS/qa-artifacts/R4/qc/ (build.txt, tamper-test.txt, release.txt, harness/, harness-run.txt).
+| Check | Result | Evidence |
+|---|---|---|
+| `scripts/build-server.sh` (run-heavy) | pass | exit 0, `build-server: check passed`; hashes equal the dev hashes (dev-before.txt) |
+| `file`: static + stripped, both triples | pass | x86-64 and aarch64 "statically linked, stripped" |
+| `--check` clean | pass | rc 0 |
+| Tamper 1 byte of x86_64 vr-server | pass | `--check` rc 1 `FAIL ... sha256 differs`; fresh `cargo test -p vr-remote builds::` 34 passed with `cargo:warning: dist/server/manifest.toml ignored: ... sha256 differs`; restored by rebuild, hashes identical to before |
+| `--release` with VR_SERVER_DIST / VR_SERVER_RELEASE_MANIFEST in qc/ | pass | `sha256sum -c SHA256SUMS` both OK; hashes = dev hashes; override manifest has the same hashes + sizes |
+| Committed server-release.toml unchanged | pass | `cmp` identical; `git status` shows only build.rs, builds.rs, 2 scripts, notes |
+| FIFO at first lookup location | pass | scratch harness (own crate, path dep, 5 s watchdog) against the real compiled table: FIFO, directory, tampered file at first location each -> `HelperFileMismatch`, no hang; good copy at 2nd location does not rescue a bad 1st; good at 1st -> Ok |
+| install.sh | skipped | `--root` exists but it builds all of vr-ide in release, runs `cargo install` (uses ~/.cargo registry/cache), needs GTK; not run, as allowed |
+
+Observation (not a defect): the brief expected a fresh `builds::` run on a tampered dist file to report `HelperFileMismatch`. Actual design: build.rs refuses the stale dev manifest at compile time (warning, table falls back to empty/Missing -> runtime `NoHelperBuild`), so it fails closed earlier. `HelperFileMismatch` for a file that disagrees with the compiled table is proven by the harness and the unit tests (tampered_or_truncated_file_beside_the_app_refuses, non_regular_candidate_refuses_without_blocking). One wrinkle: the dev-hash test skips (prints "skip") rather than fails in that state; `--check` is the tamper detector.
+
+## Rule check R4
+| Rule | Status | Evidence |
+|---|---|---|
+| BASE-5/10 | pass | heavy commands via run-heavy.sh, builds:: tests only |
+| BASE-14 | pass | background tasks, turn ended, no polling |
+| BASE-15 | pass | stopped nothing |
+| BASE-17 | pass | no data committed to a DB or app; FIFO/layout files only under qc/layouts |
+| BASE-18 | pass | no agents |
+| BASE-19 | pass | results recorded as checked |
+| BASE-50 | pass | no tracked file added/edited (git status unchanged); only dist/ (ignored) rebuilt, scratch crate under $TEAM_WS |
+| SEC-R2 (local side) | pass | compiled hash/size is the anchor; tampered, FIFO, dir at first location refused; no fallback past a bad packaged file |

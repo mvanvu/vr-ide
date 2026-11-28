@@ -12,13 +12,18 @@
 | T9 | Nested folder add asks Replace instead of refusing | fe | T1 (workspace.rs, commands/workspace.rs), T5 (picker add path) | crates/vr-ide/src/{workspace.rs,app_workspace.rs,commands/workspace.rs} + tests | ui | BASE, COST, AC-16 | cargo test -p vr-ide workspace; guard | in progress | 0 |
 | FR-2 | ai_tests BROWSER env tests independent of the caller's BROWSER | fe | T3 merged | crates/vr-ide/src/ai_tests.rs (main tree) | test | BASE, COST | env BROWSER=x cargo test -p vr-ide --lib ai_tests:: | done | 0 |
 | R* | Remote workspace phase 1: 34 tasks on the board 02_tasks-remote.md (R1–R35, R16 dropped) | be/fe | see that board | see that board | security, ui | see that board | see that board | in progress (R1, R3) | — |
+| T10 | Welcome resource monitor shows disk usage | fe | — (welcome.rs vs T2 later) | crates/vr-ide/src/monitor.rs, crates/vr-ide/src/ui/welcome.rs + tests | ui | BASE, COST, AC-17 | related tests; guard | waiting (dev slots) | 0 |
+| C1 | Almanac engine: lunar calendar, can chi, tiết khí, hoàng đạo, giờ hoàng đạo, xung, nên/kiêng, sayings | fe | — | crates/vr-almanac/** (new crate) + Cargo.toml + tests | — | BASE, COST, AC-18 (engine) | cargo test -p vr-almanac; guard | waiting (dev slots) | 0 |
+| C2 | Welcome calendar block | fe | C1, T10, T2 (welcome.rs) | crates/vr-ide/src/ui/welcome.rs + tests | ui | BASE, COST, AC-18 | related tests; snapshots | waiting (C1, welcome chain) | 0 |
+| I1 | i18n: string catalog, language setting, /lang, fallback, missing-string test | fe | — (touches many vr-ide files: run after T9, T2, T10 merge) | crates/vr-i18n or vr-ide/src/i18n/**, vr-config settings + tests | ui | BASE, COST, AC-19 | related tests; guard | waiting (vr-ide UI tasks first) | 0 |
+| I2 | Vietnamese translation of every UI string (+ migrate strings to the catalog by area) | fe | I1 | catalog files + call sites | ui | BASE, COST, AC-19 | missing-string test; snapshots vi | waiting (I1) | 0 |
 | T4 | Docs: empty start, Add workspace, folder picker, folder step, welcome AI | fe | T1, T2, T3, T5 | README.md, docs/*.md | docs | BASE, AC-7 | sonnet reviewer | waiting (T1, T2, T3, T5) | 0 |
 
 ## Notes
 - TEAM_BIN → /home/rainy/.local/state/vr-ide/accounts/fixecom_1/plugins/cache/mvanvu/ai-dev-team/1.0.45/skills/project-profiling/references
 - archive: workspace → workspace_20261128-1133 (uncommitted; first commit of the run is the archive alone)
 - pre-run changes: .ai-dev-team/specs/2026-11-28-native-window-design.md (untracked, run 6 team file)
-- presence: away (user, 12:41)
+- presence: away (user, 13:30)
 - fable-policy: auto (user, 11:33)
 - phase0: paths ✓ · profile ✓ (2026-11-24, stack unchanged) · local fields ✓ · upstream ✓ (0/0) · commit identity ✓ (mvanvu <mvanvu@gmail.com>, as runs 5–6) · temporary values ✓ (none) · plugin ✓ (1.0.45 loaded, up to date) · monitor on
 - parallel: T1 ∥ T3 — same crate vr-ide (one compile unit) → T3 in its own worktree; T3's files (AI panel/terminal render) disjoint from T1's list; T2 waits for T1 (touches the zero-folder model).
@@ -42,7 +47,7 @@
 - 11:57 verdict gate T3 review ✓ CHANGES_REQUESTED (rule table ✓, files read ✓; 1 major: key during exit drops the copy → blank again; 1 minor: absolute line position with full history). Fix round 1 sent to the T3 developer (both).
 - 11:58 T1 DONE gate ✓ (37 rows, guard-line ok; also touched ai/mod.rs (8-line guard), ai_tests.rs helper hunk, vr-config keymap shift+f1 → overlap with T3's ai_tests.rs: resolved at T3's merge in its worktree). Review (opus — reason: explorer file operations confinement to the root = user-file safety) + QC (sonnet, temp HOME) started.
 - 11:58 user: terminal + AI follow the IDE theme (D21 → T6 reshaped); keys D22/D23 → new T8 after T1 commit, worktree; USER-5 note added. eta: ~15:45 (set 11:58, was ~15:15: T8 added)
-- hand-off: ready (12:41) — nothing open for the user
+- hand-off: ready (13:30) — no open questions
 - 11:59 E1 done (musl x86_64+aarch64 static hello builds; vr-term compiles on musl x86_64); tools line in local.md.
 - 12:02 verdict gate T1 review ✓ APPROVED (rule table ✓; 2 minor: dead root_or_notice + 3 duplicated no-folder checks; rename/move/trash lack the explicit no-root guard → quick pass after QC). Waiting for QC T1.
 - 12:02 threat model remote done: 29 SEC-R (21 blockers), gaps: no terminal reattach after drop (UI text), no hash tool → fail closed, remote AI change capture refused in phase 1 unless moved to the helper.
@@ -111,3 +116,12 @@
 - 13:03 R2 DONE gate ✓ (guard-line ok; 37 tests, 100k proptest cases/decoder). BASE-8: rand 0.10.4 (dev-only via proptest) 13 days old → pin 0.10.3 in R2's quick pass. Review (opus) + QC (sonnet) started. R7 started (opus, worktree; slot freed).
 - 13:04 R4 DONE gate ✓ (34 tests, both musl helpers static+stripped, reproducible, shellcheck clean; notes copied from the worktree). Review (opus, SEC-R2 trust chain) started; QC (sonnet) started.
 - 13:04 T5 post-merge check ✓ (174 tests, guard 0, --tui replay with T8 keys). T5 done: merged into master. T9 starts (opus, worktree).
+- 13:06 verdict gate R2 QC ✓ QC_PASS (10 MB fuzz ×4 no panic, RSS 2.5 MB; marker 64 KiB bound; oversize refused after 9 bytes; all variants round-trip). Waiting for the opus review.
+- 13:06 monitor scan 3 started (sonnet).
+- 13:06 verdict gate R2 review ✓ APPROVED (SECURE; notes for R5/R6/R11/R12 → D50). Quick pass 1 (rand → 0.10.3, BASE-8) on the main tree (sonnet); then R2 is committed.
+- 13:07 monitor-last: 13:07 (7 findings: 1 plugin → apply (opus) started; 6 notes, 0 run-fix).
+- 13:07 verdict gate R4 QC ✓ QC_PASS (static+stripped, tamper → --check fails, SHA256SUMS ok, FIFO/dir/tampered → HelperFileMismatch without hang; install.sh not run). Waiting for the opus review.
+- 13:07 verdict gate R4 review ✓ CHANGES_REQUESTED (3 major: ENOTDIR → permanent mismatch, install.sh no-zig path leaves no helper, static check skippable without file; 3 minor). Fix round 1 sent to the R4 developer.
+- 13:26 disk full → all agents stopped; user asked to clean up: freed to 59 GB (D51). Resumed: R4 (fix 1), T7, R8, R9, R2 quick pass. Queued: R7, T9, T10 (new, D52).
+- 13:30 user: almanac calendar on welcome + Vietnamese UI (D53–D56) → C1, C2, I1, I2. DONE gates: T7, R8, R9 sent back (incomplete rule tables; R8/R9 guard narrowed). R2 quick pass re-check sent. User away again. eta: T-tasks ~17:00, calendar/Vietnamese ~19:30, remote ~06:00 2026-11-29 (set 13:30; disk stop + new scope)
+- 13:31 R2 quick pass re-check ✓ APPROVED (lock change limited, all ≥ 14 days). R2 done, committed.
