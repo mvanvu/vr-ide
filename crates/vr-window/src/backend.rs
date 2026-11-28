@@ -499,7 +499,7 @@ impl PixelBackend {
                 italic: modifier.contains(Modifier::ITALIC),
             };
             let (ox, oy) = (rect.x as i32, rect.y as i32);
-            for image in self.fonts.glyph(symbol, style) {
+            for image in self.fonts.glyph_in(symbol, style, width) {
                 self.canvas.draw_glyph(image, ox, oy, rect, fg);
             }
         }
