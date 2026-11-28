@@ -11,6 +11,7 @@
 pub mod args;
 pub mod config;
 pub mod recent;
+pub mod remote_recent;
 
 use std::ffi::{OsStr, OsString};
 use std::io::Read;
