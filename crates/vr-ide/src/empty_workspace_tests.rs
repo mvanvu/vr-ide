@@ -117,6 +117,21 @@ fn an_empty_window_draws_the_welcome_screen_and_an_empty_explorer() {
     close(app);
 }
 
+/// AC-17: without a folder the disk row is the filesystem of the home folder.
+#[test]
+fn the_disk_row_follows_the_home_folder_without_a_folder() {
+    let Some(home) = crate::session::home_dir() else {
+        return;
+    };
+    let mut app = empty_app();
+    app.tick(std::time::Instant::now());
+    assert_eq!(app.monitor.disk_path(), home);
+    if cfg!(target_os = "linux") {
+        assert!(app.monitor.reading.disk.is_some() || !app.monitor.running());
+    }
+    close(app);
+}
+
 /// AC-1: every key the explorer handles, and clicks on it, with no row at all.
 #[test]
 fn explorer_keys_and_clicks_without_a_folder_do_nothing() {

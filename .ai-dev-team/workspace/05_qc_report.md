@@ -377,3 +377,29 @@ Rule check R8 (re-check): AC-R17 pass, D46 pass, AC-R6/AC-R7 pass (conformance i
 QC_PASS R8
 
 R8 post-merge (842717c + master merged): PASS. build --workspace ok; vr-core 170+17; vr-fs 72+8+5+2; vr-search 43+7+2; vr-git 28+5+5+14+27+9 (1 ignored); guard (fmt + clippy -D warnings) exit 0. Log qa-artifacts/R8/qc/postmerge.log.
+
+## QC C1
+Engines: cargo test (via run-heavy.sh), scratch harness `qa-artifacts/C1/qc/` (path dependency on vr-almanac, own target dir, deleted afterwards), WebFetch/WebSearch for published sources (default client, no custom User-Agent). No browser needed (pure library).
+- `cargo test -p vr-almanac`: 14 (almanac.rs) + 10 (lunar.rs) passed, 0 failed.
+- Harness: 15 independently chosen dates, output in `qa-artifacts/C1/qc/out.txt`.
+- Source A, xemlicham.com day page 2026-11-28 (read): lunar 20/10/2026, day Bính Ngọ, month Kỷ Hợi, year Bính Ngọ, Thanh Long Hoàng Đạo, trực Nguy, Tiểu tuyết, giờ hoàng đạo Tý Sửu Mão Ngọ Thân Dậu. Engine: identical on every field.
+- Source A, xemlicham.com 2028-06-25 (leap month): 3/5 nhuận 2028, day Tân Tỵ, month Mậu Ngọ, year Mậu Thân, trực Bế, Hạ chí. Engine: identical. (Site gives hours Sửu Thìn Ngọ Mùi Tuất Hợi; engine hour output for this day not printed by harness, covered by dev test auspicious_hours_for_each_day_branch.)
+- Source B, vi.wikipedia "Tết Nguyên Đán": Tết 2026-02-17, 2027-02-06, 2028-01-26, 2033-01-31. Engine: lunar 1/1 on exactly these dates, year can chi Bính Ngọ, Đinh Mùi, Mậu Thân, Quý Sửu.
+- 2033 problem: 2033-01-31 = 1/1; 2033-08-25 = 1/8; 2033-11-22 = 1/11; 2033-12-22 = 1/11 nhuận (the known leap 11th month, Đông chí falling in the first month 11). Consistent with known Vietnamese 2033 calendar; not verified against a page for the 08 and leap rows (source limit).
+- Known-fact checks (not fetched): 2000-01-01 = 25/11/1999, Mậu Ngọ day (matches well-known value); 1945-09-02 Giáp Tuất day 26/7 Ất Dậu; 1975-04-30 Bính Ngọ day 20/3 Ất Mão; 2100-12-31 = 1/12/2100 (agrees with dev HKO row table).
+- Sayings: 20 pseudo-random dates 1900–2199 gave 20 distinct sayings; all 567 sayings scanned: no dashes/quotes/parentheses/names, no U+FFFD, no control chars, no combining marks (all precomposed), no leading/trailing space; deterministic per date.
+- Limitation: pre-1968 dates in Vietnamese prints may differ by one day (UTC+8 era), as the dev notes state; not testable against fetchable sources. Trực rule is the solar-term one, baohatinh.vn differs (documented by dev); xemlicham agrees.
+- Cleanup: scratch target dir removed; no project-tree file changed by QC.
+
+## Rule check C1
+| Rule | Result | Evidence |
+|---|---|---|
+| BASE-50 no project-tree edits | pass | only files under $TEAM_WS/qa-artifacts/C1/qc |
+| BASE-14 no polling | pass | background task, ended turn |
+| BASE-15 stop only own tasks | pass | none stopped |
+| BASE-17 no data commits | n/a | pure library |
+| BASE-18 no agents started | pass | none |
+| BASE-19 incremental report | pass | written at end after evidence collected in out.txt |
+| Honest sourcing / no UA spoofing | pass | WebFetch default client |
+
+QC_PASS C1
