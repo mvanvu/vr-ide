@@ -75,7 +75,7 @@ fn typ(app: &mut App, s: &str) {
 }
 
 fn edit_mode(app: &mut App) {
-    crate::app_tests::space_i(app);
+    crate::app_tests::ctrl_i(app);
     assert!(app.edit_mode());
 }
 
