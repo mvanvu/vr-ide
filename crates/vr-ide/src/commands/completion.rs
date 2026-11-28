@@ -415,8 +415,8 @@ fn find(app: &mut App, input: &str) -> Option<Found> {
                 return Some(found(cands, word, Note::Keys));
             }
             if let Some((tool, rest)) = arg.split_once(' ') {
-                // `/ai <tool> @…`: the accounts added under that tool (D11), `@default` first;
-                // names come from the validated listing only.
+                // `/ai <tool> @…`: the accounts added under that tool (D11); never `@default`, which
+                // `/ai` refuses (D63). Names come from the validated listing only.
                 let word = rest.trim_start();
                 let plain = word.is_empty() || word.starts_with('@');
                 if word.contains(char::is_whitespace)
@@ -429,8 +429,8 @@ fn find(app: &mut App, input: &str) -> Option<Found> {
                 let state = app.ai.state_dir.clone()?;
                 let lead = &input[..input.len() - word.len()];
                 let typed = word.strip_prefix('@').unwrap_or("");
-                let cands = std::iter::once(crate::ai::accounts::DEFAULT.to_string())
-                    .chain(crate::ai::accounts::for_tool(&state, tool))
+                let cands = crate::ai::accounts::for_tool(&state, tool)
+                    .into_iter()
                     .filter(|n| n.starts_with(typed))
                     .map(|n| Cand {
                         fill: format!("{lead}@{n}"),

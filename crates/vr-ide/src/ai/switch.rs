@@ -100,9 +100,12 @@ struct Pending {
     from: Option<String>,
     /// Until when that account is limited, when known.
     until: Option<i64>,
-    /// The conversation, a canonical UUID; `None` only for a switch chosen by hand of a session
-    /// whose id is not known, which starts as a restart would ([`spawn::again`]).
+    /// The conversation, a canonical UUID; `None` only for a switch chosen by hand that cannot
+    /// take its conversation along (D65): the id is not known, or one of the two histories is
+    /// not the shared one. The new run then starts a new conversation.
     id: Option<String>,
+    /// The target's history is the shared one.
+    shared: bool,
     /// Chosen by hand in the tab menu (D14): no other account is tried, nothing is typed into
     /// the new run and the start does not count towards [`SWITCH_MAX`].
     manual: bool,
@@ -166,8 +169,8 @@ enum Phase {
     },
 }
 
-/// The account to try after `current`: the default one (`None`) then `all` in their order,
-/// starting after `current` and wrapping; never `current`, one in `tried`, one not known to
+/// The account to try after `current`: the named accounts `all` in their order, starting after
+/// `current` and wrapping; never the default one, `current`, one in `tried`, one not known to
 /// work, or one limited beyond `now` (unix seconds). Whether its history is shared is checked
 /// when it is taken ([`on_limit`]), with its hold.
 pub fn next_account(
@@ -184,15 +187,18 @@ pub fn next_account(
         .find(|cand| known_usable(state, tool, cand.as_deref(), now).is_ok())
 }
 
-/// Every account but `current`, in the picker's order (the default one, then `all`) starting
-/// after `current` and wrapping.
+/// Every named account but `current`, in the picker's order, starting after `current` and
+/// wrapping.
 fn order_after(current: Option<&str>, all: &[String]) -> Vec<Option<String>> {
-    let order: Vec<Option<&str>> = std::iter::once(None)
-        .chain(all.iter().map(|a| Some(a.as_str())))
-        .collect();
-    let at = order.iter().position(|a| *a == current).unwrap_or(0);
-    (1..=order.len())
-        .map(|k| order[(at + k) % order.len()])
+    // The tool's own config is never a target (D63, A1): it is the account first signed in
+    // to, not one the user picked. A `current` not among them starts the order at the top.
+    let order: Vec<Option<&str>> = all.iter().map(|a| Some(a.as_str())).collect();
+    let start = order
+        .iter()
+        .position(|a| *a == current)
+        .map_or(0, |at| at + 1);
+    (0..order.len())
+        .map(|k| order[(start + k) % order.len()])
         .filter(|cand| *cand != current)
         .map(|cand| cand.map(str::to_string))
         .collect()
@@ -377,6 +383,7 @@ pub fn on_limit(app: &mut App, i: usize, now: Instant) {
         from,
         until,
         id: Some(id),
+        shared: true,
         manual: false,
         tried,
         skipped,
@@ -461,12 +468,15 @@ fn take(
     Ok(Some(lock))
 }
 
-/// AC-12, D14: session `i` moves to account `to`, chosen in its tab menu, through the steps of
-/// an automatic switch: the target is checked and held before the old run is touched, the old
-/// run is hung up and must have ended (killed after [`END_WAIT`]) before the new one starts in
-/// the same tab on the same conversation (by id; without a known id as a restart starts). No
-/// other account is tried, nothing is typed into the new run, and auto-switch's own count is
-/// left alone. An exited session starts on `to` at once.
+/// AC-12, D65: session `i` moves to account `to`, chosen in its tab menu, at once (busy or
+/// not, nothing is asked), through the steps of an automatic switch: the target is checked and
+/// held before the old run is touched, the old run is hung up and must have ended (killed after
+/// [`END_WAIT`]) before the new one starts in the same tab. The conversation goes along (by id)
+/// when the tool resumes by id, the id is known and both histories are the shared one; else
+/// the new run starts a new conversation (never the continue arguments, which would pick the
+/// folder's latest conversation of any tab and account) and a notice says the old one stays
+/// on the account left. No other account is tried, nothing is typed into the new run, and
+/// auto-switch's own count is left alone. An exited session starts on `to` at once.
 pub fn to_account(app: &mut App, i: usize, to: Option<String>, now: Instant) -> Result<(), String> {
     let s = app.ai.sessions.get(i).ok_or("the session is gone")?;
     let (tool, from) = (s.tool.clone(), s.account.clone());
@@ -481,22 +491,32 @@ pub fn to_account(app: &mut App, i: usize, to: Option<String>, now: Instant) -> 
     if accounts::var_for(&tool).is_none() {
         return Err(format!("{tool} has no accounts"));
     }
-    // Another account reads the shared history only: an unshared one's conversation is not
-    // there to resume.
-    if !s.shared {
-        return Err(format!(
-            "{who}: history not shared; its conversation cannot move"
-        ));
-    }
-    let id = s.session_id().map(str::to_string);
+    let id = s
+        .session_id()
+        .filter(|_| s.shared && spawn::resume_words(&tool).is_some())
+        .map(str::to_string);
     let state = app.ai.state_dir.clone().ok_or("account folder missing")?;
     if let Some(name) = &to
         && !accounts::for_tool(&state, &tool).contains(name)
     {
         return Err(format!("{target}: no such account"));
     }
-    let lock = take(app, &state, &tool, to.as_deref())
-        .map_err(|why| format!("{target}: {}", why.text(usage::now_secs())))?;
+    // The link first: making it needs the account to itself (as a session start does). An
+    // unshared target still runs, on a new conversation (D65).
+    let shared = super::share_history(app, &tool, to.as_deref());
+    let id = id.filter(|_| shared);
+    let lock = match &to {
+        None => None,
+        Some(name) => {
+            let held = accounts::hold(&state, name).map_err(|_| Skip::Busy);
+            let lock = held.and_then(|lock| {
+                accounts::ready(Some(&state), &tool, name)
+                    .map(|_| lock)
+                    .map_err(|_| Skip::NotReady)
+            });
+            Some(lock.map_err(|why| format!("{target}: {}", why.text(usage::now_secs())))?)
+        }
+    };
     let s = &mut app.ai.sessions[i];
     if s.running() {
         s.tab.hang_up();
@@ -505,6 +525,7 @@ pub fn to_account(app: &mut App, i: usize, to: Option<String>, now: Instant) -> 
         from: from.clone(),
         until: None,
         id,
+        shared,
         manual: true,
         tried: vec![from, to.clone()],
         skipped: Vec::new(),
@@ -579,11 +600,11 @@ fn start(app: &mut App, i: usize, now: Instant) {
     }
     let id = p.id.clone();
     let started = super::find_tool(app, &tool_name).and_then(|tool| {
-        // The automatic switch always has the id; one chosen by hand without it starts as a
-        // restart does (SEC-31: never codex's `resume --last`).
+        // The automatic switch always has the id; one chosen by hand without it starts a new
+        // conversation (D65; SEC-31: never the continue arguments).
         let start = match id.as_deref() {
             Some(id) => spawn::Start::Id(id),
-            None => spawn::again(&tool, None),
+            None => spawn::Start::Mode(StartMode::New),
         };
         super::start_program(app, &tool, to.as_deref(), start, &root).map(|r| (r, start.mode()))
     });
@@ -601,7 +622,7 @@ fn start(app: &mut App, i: usize, now: Instant) {
             s.tab.replace(t, program, output);
             s.account = to.clone();
             s.account_lock = lock;
-            s.shared = true;
+            s.shared = p.shared;
             s.mode = mode;
             // The windows and the warnings shown belong to the account left (D36).
             s.usage = None;
@@ -620,12 +641,13 @@ fn start(app: &mut App, i: usize, now: Instant) {
             let from = usage::account_name(&tool_name, p.from.as_deref());
             if p.manual {
                 // The user chose it and is there: no screen to watch, nothing to type.
-                let fresh = if mode == StartMode::New {
-                    " (conversation id not known; started a new conversation)"
+                if mode == StartMode::New {
+                    app.info(format!(
+                        "{target}: new conversation; the old one stays on {from}"
+                    ));
                 } else {
-                    ""
-                };
-                app.info(format!("switched from {from} to {target}{fresh}"));
+                    app.info(format!("switched from {from} to {target}"));
+                }
                 app.dirty = true;
                 return;
             }
@@ -906,8 +928,9 @@ mod tests {
             .collect()
     }
 
-    /// Default then the accounts in order, after the current one, wrapping; an account that is
-    /// tried, not known to work, or limited now is left out.
+    /// The named accounts in order, after the current one, wrapping; never the tool's own config
+    /// (D63, A1: it is the account first signed in to, not one the user picked); an account that
+    /// is tried, not known to work, or limited now is left out.
     #[test]
     fn next_account_order_and_skips() {
         let all: Vec<String> = ["a", "b", "c"].map(String::from).to_vec();
@@ -929,13 +952,10 @@ mod tests {
             };
         assert_eq!(next(None, &state, &[]).as_deref(), Some("a"));
         assert_eq!(next(Some("a"), &state, &[]).as_deref(), Some("b"));
-        assert_eq!(next(Some("c"), &state, &[]).as_deref(), Some("default"));
-        assert_eq!(next(Some("b"), &state, &["c"]).as_deref(), Some("default"));
-        assert_eq!(
-            next(Some("b"), &state, &["c", "default"]).as_deref(),
-            Some("a")
-        );
-        assert_eq!(next(Some("b"), &state, &["c", "default", "a"]), None);
+        // The default config works and is never a target: the order wraps to the first account.
+        assert_eq!(next(Some("c"), &state, &[]).as_deref(), Some("a"));
+        assert_eq!(next(Some("b"), &state, &["c"]).as_deref(), Some("a"));
+        assert_eq!(next(Some("b"), &state, &["c", "a"]), None);
         // An account removed meanwhile is not in the list: the order starts at the top.
         assert_eq!(next(Some("gone"), &state, &[]).as_deref(), Some("a"));
         let state = known(&[

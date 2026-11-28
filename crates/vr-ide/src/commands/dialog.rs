@@ -96,13 +96,6 @@ pub enum DialogAction {
     /// An AI session's close while its program runs (D7): Close / Cancel; the session (serial)
     /// and its run (pid) asked about.
     CloseAiSession { serial: u64, pid: Option<u32> },
-    /// The AI tab menu's account while its agent is busy (D14): Switch / Cancel, Cancel first.
-    /// The session (serial) and its run (pid) asked about, and the account chosen.
-    SwitchAiAccount {
-        serial: u64,
-        pid: Option<u32>,
-        account: Option<String>,
-    },
     /// AI changes: Revert / Cancel, Cancel first. `seen` is the version of the file the user
     /// was shown; Revert replaces only that one (SEC-12).
     AiRevert {
@@ -119,6 +112,11 @@ pub enum DialogAction {
     /// Terminals and AI sessions are open before the roots are replaced: Continue (closes
     /// them with the switch) / Cancel, Cancel first. Asked before [`DialogAction::OpenWorkspace`].
     OpenWorkspaceSessions(Box<crate::workspace::Workspace>),
+    /// Add Folder of a folder nested in (or holding) roots (D31): Replace / Cancel, Cancel
+    /// first. The folder, links resolved.
+    ReplaceNested(std::path::PathBuf),
+    /// Unsaved files that close with that replace: Save all / Discard / Cancel.
+    ReplaceNestedUnsaved(std::path::PathBuf),
 }
 
 pub fn answer(app: &mut App, dialog: Dialog, outcome: Outcome) {
@@ -182,14 +180,6 @@ pub fn answer(app: &mut App, dialog: Dialog, outcome: Outcome) {
         (DialogAction::CloseAiSession { serial, pid }, Outcome::Chosen(0)) => {
             crate::ai::answer_close(app, serial, pid)
         }
-        (
-            DialogAction::SwitchAiAccount {
-                serial,
-                pid,
-                account,
-            },
-            Outcome::Chosen(0),
-        ) => crate::ai::tab_menu::answer_switch(app, serial, pid, account),
         (DialogAction::AiRevert { session, rel, seen }, Outcome::Chosen(0)) => {
             crate::ai::review::answer_revert(app, session, &rel, &seen);
         }
@@ -207,6 +197,10 @@ pub fn answer(app: &mut App, dialog: Dialog, outcome: Outcome) {
         (DialogAction::OpenWorkspace(ws), Outcome::Chosen(b)) => app.answer_open_workspace(*ws, b),
         (DialogAction::OpenWorkspaceSessions(ws), Outcome::Chosen(0)) => {
             app.open_workspace_closing_sessions(*ws)
+        }
+        (DialogAction::ReplaceNested(new), Outcome::Chosen(0)) => app.answer_replace_nested(new),
+        (DialogAction::ReplaceNestedUnsaved(new), Outcome::Chosen(b)) => {
+            app.answer_replace_nested_unsaved(new, b)
         }
         _ => {}
     }

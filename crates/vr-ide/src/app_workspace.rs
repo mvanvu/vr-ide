@@ -25,6 +25,14 @@ pub const JOB_WAIT: Duration = Duration::from_millis(300);
 /// The open-sessions question's button that goes on with the switch.
 pub const CONTINUE: &str = "Continue";
 
+/// The D31 question's button that puts a nested (or holding) folder in place of roots.
+pub const REPLACE: &str = "Replace";
+
+/// `p` lies in one of the replaced roots `gone` and not in the folder `new` replacing them.
+fn leaves_with(p: &Path, gone: &[PathBuf], new: &Path) -> bool {
+    gone.iter().any(|g| p.starts_with(g)) && !p.starts_with(new)
+}
+
 /// What a workspace job found.
 #[derive(Debug)]
 pub enum JobDone {
@@ -191,7 +199,8 @@ impl App {
     }
 
     /// Add Folder as the user asks for it: the checks that stat run off the UI thread.
-    /// `None` while they still run (the result comes as a notice).
+    /// `None` while they still run (the result comes as a notice) or while the Replace
+    /// question for a nested folder is open (D31).
     pub fn add_root_checked(&mut self, path: &Path) -> Option<Result<RootId, WorkspaceError>> {
         let roots = self.workspace.named_paths();
         let target = path.to_path_buf();
@@ -205,23 +214,247 @@ impl App {
             JobDone::Add(Workspace::check_folder(&target, &roots))
         })?;
         match done {
-            JobDone::Add(r) => Some(self.finish_add(r)),
+            JobDone::Add(r) => self.finish_add(r).transpose(),
             JobDone::Open(_) => None,
         }
     }
 
+    /// Adds the checked folder. One nested in (or holding) roots is not refused: the Replace
+    /// question opens instead (D31) and `Ok(None)` says nothing was added yet.
     fn finish_add(
         &mut self,
         checked: Result<PathBuf, WorkspaceError>,
-    ) -> Result<RootId, WorkspaceError> {
-        let id = self.workspace.add_checked(checked?)?;
+    ) -> Result<Option<RootId>, WorkspaceError> {
+        // The roots may have changed since the check ran off the UI thread, so the stored
+        // ones are asked again (add_checked) before anything is added.
+        let added = checked.and_then(|canon| self.workspace.add_checked(canon));
+        let id = match added {
+            Ok(id) => id,
+            Err(WorkspaceError::Nested { path, .. } | WorkspaceError::Contains { path, .. }) => {
+                self.ask_replace_nested(path);
+                return Ok(None);
+            }
+            Err(e) => return Err(e),
+        };
         self.roots_changed();
         self.remember_first_folder();
         if let Some(r) = self.workspace.get(id) {
             let msg = format!("workspace: added {}", r.name);
             self.info(msg);
         }
-        Ok(id)
+        Ok(Some(id))
+    }
+
+    /// The Replace / Cancel question for a folder nested in (or holding) roots (D31), Cancel
+    /// selected. Terminals and AI sessions that would close are named in its note.
+    fn ask_replace_nested(&mut self, new: PathBuf) {
+        let gone: Vec<(String, PathBuf)> = self
+            .workspace
+            .overlapping(&new)
+            .iter()
+            .map(|r| (r.name.clone(), r.path.clone()))
+            .collect();
+        let shown = new.display();
+        let message = match gone.as_slice() {
+            [(root, path)] if new.starts_with(path) => {
+                format!("{shown} is inside workspace folder {root}. Replace {root} with {shown}?")
+            }
+            roots => {
+                let names: Vec<&str> = roots.iter().map(|(n, _)| n.as_str()).collect();
+                format!("Replace {} with {shown}?", names.join(", "))
+            }
+        };
+        let mut dialog = ConfirmDialog::new("Add Folder", message, &[REPLACE, CANCEL]);
+        dialog.selected = 1;
+        dialog.note = self.nested_sessions_note(&new);
+        self.open_dialog(
+            DialogWidget::Confirm(dialog),
+            DialogAction::ReplaceNested(new),
+        );
+    }
+
+    /// The folders of the roots `new` replaces; what lies in one of them and not in `new`
+    /// closes with the replace.
+    fn replaced_paths(&self, new: &Path) -> Vec<PathBuf> {
+        self.workspace
+            .overlapping(new)
+            .iter()
+            .map(|r| r.path.clone())
+            .collect()
+    }
+
+    /// Terminal tabs and AI sessions running in a replaced root outside `new`, by index.
+    fn nested_sessions(&self, new: &Path) -> (Vec<usize>, Vec<usize>) {
+        let gone = self.replaced_paths(new);
+        let terminals = (0..self.terminal.tabs.len())
+            .filter(|&i| {
+                let t = &self.terminal.tabs[i];
+                t.ssh.is_none() && t.cwd.as_deref().is_some_and(|c| leaves_with(c, &gone, new))
+            })
+            .collect();
+        let sessions = (0..self.ai.sessions.len())
+            .filter(|&i| leaves_with(&self.ai.sessions[i].root, &gone, new))
+            .collect();
+        (terminals, sessions)
+    }
+
+    /// "Replacing closes terminal sh and AI session gemini." or `None` when nothing closes.
+    fn nested_sessions_note(&self, new: &Path) -> Option<String> {
+        let (terminals, sessions) = self.nested_sessions(new);
+        let named = |n: usize, one: &str, many: &str, names: Vec<String>| match n {
+            0 => None,
+            1 => Some(format!("{one} {}", names.join(", "))),
+            _ => Some(format!("{many} {}", names.join(", "))),
+        };
+        let parts: Vec<String> = [
+            named(
+                terminals.len(),
+                "terminal",
+                "terminals",
+                terminals
+                    .iter()
+                    .map(|&i| self.terminal.tabs[i].title())
+                    .collect(),
+            ),
+            named(
+                sessions.len(),
+                "AI session",
+                "AI sessions",
+                sessions.iter().map(|&i| self.ai.label(i)).collect(),
+            ),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        (!parts.is_empty()).then(|| format!("Replacing closes {}.", parts.join(" and ")))
+    }
+
+    /// Open files in a replaced root outside `new`, by index (they close with the replace).
+    fn nested_docs(&self, new: &Path) -> Vec<usize> {
+        let gone = self.replaced_paths(new);
+        (0..self.docs.len())
+            .filter(|&i| {
+                self.docs[i]
+                    .path
+                    .as_deref()
+                    .is_some_and(|p| leaves_with(p, &gone, new))
+            })
+            .collect()
+    }
+
+    /// Replace in the D31 question: the unsaved files that would close are asked about (Save
+    /// all / Discard / Cancel, as a switch asks), then the roots are replaced.
+    pub(crate) fn answer_replace_nested(&mut self, new: PathBuf) {
+        if !self.replace_allows_switch("Add Folder") {
+            return;
+        }
+        let unsaved: Vec<String> = self
+            .nested_docs(&new)
+            .into_iter()
+            .filter(|&i| self.docs[i].is_modified())
+            .filter_map(|i| self.docs[i].path.as_deref().map(|p| self.display_path(p)))
+            .collect();
+        if unsaved.is_empty() {
+            self.replace_nested_now(new);
+            return;
+        }
+        let message = format!(
+            "{} unsaved file(s) close with the replace: {}. Discard keeps a copy in the recovery folder.",
+            unsaved.len(),
+            unsaved.join(", ")
+        );
+        self.open_dialog(
+            DialogWidget::Confirm(ConfirmDialog::new(
+                "Add Folder",
+                message,
+                &[SAVE_ALL, DISCARD, CANCEL],
+            )),
+            DialogAction::ReplaceNestedUnsaved(new),
+        );
+    }
+
+    /// The unsaved-files answer of [`App::answer_replace_nested`]: Save all saves the files
+    /// that close (stops at a failure or a prompt); Discard keeps them in the recovery folder
+    /// first (nothing is discarded when that write fails).
+    pub(crate) fn answer_replace_nested_unsaved(&mut self, new: PathBuf, button: usize) {
+        if !self.replace_allows_switch("Add Folder") {
+            return;
+        }
+        let closing = self.nested_docs(&new);
+        match button {
+            0 => {
+                for i in closing {
+                    if self.docs[i].is_modified() && save_doc(self, i) != SaveOutcome::Saved {
+                        return;
+                    }
+                }
+                self.replace_nested_now(new);
+            }
+            1 => match self.keep_discarded(&closing) {
+                Ok(files) => {
+                    if self.replace_nested_now(new) && !files.is_empty() {
+                        let list: Vec<String> =
+                            files.iter().map(|f| f.display().to_string()).collect();
+                        self.info(format!(
+                            "unsaved changes were kept in the recovery folder: {}",
+                            list.join(", ")
+                        ));
+                    }
+                }
+                Err(e) => self.error(e),
+            },
+            _ => {}
+        }
+    }
+
+    /// Closes what runs or is open in the replaced roots outside `new`, then puts `new` in
+    /// their place. Files, terminals and sessions inside `new` stay; an AI picker that would
+    /// start in a replaced root is rebuilt for the new roots.
+    fn replace_nested_now(&mut self, new: PathBuf) -> bool {
+        // The swap is tried on a copy first: when it is refused (the roots changed since the
+        // question), nothing has been closed yet.
+        let mut next = self.workspace.clone();
+        let id = match next.replace_nested(new.clone()) {
+            Ok(id) => id,
+            Err(e) => {
+                self.warn(format!("Add Folder: {e}"));
+                return false;
+            }
+        };
+        let gone_paths = self.replaced_paths(&new);
+        let gone: Vec<String> = self
+            .workspace
+            .overlapping(&new)
+            .iter()
+            .map(|r| r.name.clone())
+            .collect();
+        let (terminals, sessions) = self.nested_sessions(&new);
+        for i in sessions.into_iter().rev() {
+            crate::ai::close(self, i);
+        }
+        for i in terminals.into_iter().rev() {
+            commands::terminal::close_tab(self, i);
+        }
+        for i in self.nested_docs(&new).into_iter().rev() {
+            self.close_doc(i);
+        }
+        self.workspace = next;
+        self.roots_changed();
+        self.sync_mode();
+        self.remember_workspace();
+        // Built (or rebuilt by the last session's close) while the old roots were in place.
+        if let Some(p) = &self.ai.picker
+            && leaves_with(&p.folder, &gone_paths, &new)
+        {
+            let back = p.back;
+            let folder = crate::ai::start_folder(self);
+            self.ai.picker = Some(crate::ai::picker::Picker::build(self, folder, None, back));
+        }
+        if let Some(r) = self.workspace.get(id) {
+            let msg = format!("workspace: replaced {} with {}", gone.join(", "), r.name);
+            self.info(msg);
+        }
+        true
     }
 
     /// Reads the workspace of a `.vr-workspace` file (`Some(file)`) or a folder list off the
@@ -355,7 +588,7 @@ impl App {
     /// either step leaves everything as it was. Every tab, terminal and AI session is closed.
     /// Refused while a project replace writes files.
     pub fn open_workspace(&mut self, ws: Workspace) {
-        if !self.replace_allows_switch() {
+        if !self.replace_allows_switch("Open Workspace") {
             return;
         }
         if let Some(message) = self.sessions_closing_message() {
@@ -394,7 +627,7 @@ impl App {
     /// [`App::open_workspace`] once the terminals and AI sessions may close (Continue, or none
     /// open): the unsaved-files question, then the switch.
     pub(crate) fn open_workspace_closing_sessions(&mut self, ws: Workspace) {
-        if !self.replace_allows_switch() {
+        if !self.replace_allows_switch("Open Workspace") {
             return;
         }
         let unsaved: Vec<String> = self
@@ -430,7 +663,7 @@ impl App {
     /// modified file is saved (stops at a failure or a prompt). Discard: switches once the
     /// buffers are in the recovery folder; when that write fails nothing is discarded.
     pub(crate) fn answer_open_workspace(&mut self, ws: Workspace, button: usize) {
-        if !self.replace_allows_switch() {
+        if !self.replace_allows_switch("Open Workspace") {
             return;
         }
         match button {
@@ -607,11 +840,13 @@ impl App {
 
     /// Roots are not replaced while a project replace writes files: the tabs it hands
     /// buffers to would close under it.
-    fn replace_allows_switch(&mut self) -> bool {
+    fn replace_allows_switch(&mut self, action: &str) -> bool {
         if commands::search::quit_block(self).is_none() {
             return true;
         }
-        self.warn("Open Workspace: a replace is running; Esc in the find box cancels it");
+        self.warn(format!(
+            "{action}: a replace is running; Esc in the find box cancels it"
+        ));
         false
     }
 }

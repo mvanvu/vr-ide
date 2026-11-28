@@ -71,15 +71,29 @@ pub fn report(app: &mut App) {
 /// with its tool's continue arguments (D7), and without sending
 /// it any input. A session whose tool is no longer in `ai_tools` (by name) or not on `PATH`,
 /// whose folder is not an existing workspace folder, or whose account cannot be used now is not
-/// reopened — never on another account (SEC-8, SEC-18) — and gets one error notice. The keys
-/// stay where they are.
+/// reopened — never on another account (SEC-8, SEC-18) — and gets one error notice. Once a tool
+/// has named accounts, its tabs saved on the tool's own config are not reopened either; one
+/// warning names them and the accounts to pick from (D71). The keys stay where they are.
 pub fn restore(app: &mut App, state: &AiSection) {
     if let Some(w) = state.width {
         app.ai.width_percent = w.clamp(super::WIDTH_MIN, super::WIDTH_MAX);
         app.ai.width_cols = None;
     }
     let path = std::env::var_os("PATH");
+    // D71: tabs saved on a tool's own config while that tool now has accounts; one notice.
+    let mut own_config: Vec<(String, Vec<String>)> = Vec::new();
     for s in state.sessions.iter().take(session::MAX_AI_SESSIONS) {
+        if s.account.is_empty() && vr_config::valid_tool_name(&s.tool) {
+            let named = super::named_accounts(app, &s.tool);
+            if !named.is_empty() {
+                let shown = crate::git::home_relative(&s.folder);
+                match own_config.iter_mut().find(|(t, _)| *t == s.tool) {
+                    Some((_, folders)) => folders.push(shown),
+                    None => own_config.push((s.tool.clone(), vec![shown])),
+                }
+                continue;
+            }
+        }
         match check(app, s, path.as_deref()) {
             Err(why) => app.error(format!("Not reopened: {why}")),
             Ok((root, account)) => {
@@ -96,10 +110,11 @@ pub fn restore(app: &mut App, state: &AiSection) {
                 // SEC-31: the tab's own conversation when its id was kept (checked again where
                 // the arguments are built), else the continue arguments as before.
                 let id = Some(s.session_id.as_str()).filter(|id| !id.is_empty());
-                let start = spawn::again(&tool, id);
+                let with_accounts = !super::named_accounts(app, &tool.name).is_empty();
+                let start = spawn::again(&tool, id, with_accounts);
                 let who = super::usage::account_name(&tool.name, account.as_deref());
                 let unknown = start == spawn::Start::Mode(spawn::StartMode::New)
-                    && spawn::new_without_id(&tool);
+                    && spawn::new_without_id(&tool, with_accounts);
                 match super::spawn_started(app, &tool, account, start, &root, name) {
                     Err(e) => app.error(format!("Not reopened: {} ({e})", s.tool)),
                     Ok(()) if unknown => app.info(format!(
@@ -109,6 +124,23 @@ pub fn restore(app: &mut App, state: &AiSection) {
                 }
             }
         }
+    }
+    if !own_config.is_empty() {
+        let parts: Vec<String> = own_config
+            .iter()
+            .map(|(tool, folders)| {
+                let pick: Vec<String> = super::named_accounts(app, tool)
+                    .iter()
+                    .map(|n| format!("@{n}"))
+                    .collect();
+                format!(
+                    "{tool} in {} ran on {tool}'s own config; pick an account: {}",
+                    folders.join(", "),
+                    pick.join(", ")
+                )
+            })
+            .collect();
+        app.warn(format!("Not reopened: {}", parts.join("; ")));
     }
     let p = &mut app.ai;
     p.picker = None;

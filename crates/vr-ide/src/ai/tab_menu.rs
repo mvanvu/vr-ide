@@ -1,8 +1,10 @@
-//! The AI tab's right-click menu (AC-12, AC-13, D14, D15): the tab's usage on top (what
-//! `/ai usage` says), its tool's accounts with the current one marked and each one's last known
-//! usage, then Rename / Close. Choosing another account moves the tab there through the
-//! automatic switch's steps ([`super::switch::to_account`]), after asking while the agent is
-//! busy. Drawn by `ui::ai_view::render_menu`; its keys work only while it is open.
+//! The AI tab's right-click menu (AC-12, AC-13, D14, D15, D63, D65): the tab's usage on top
+//! (what `/ai usage` says), its tool's named accounts (never the tool's own config) with the
+//! current one marked and each one's last known usage, Remove account…, then Rename / Close.
+//! Choosing another account moves the tab there at once, busy or not, through the automatic
+//! switch's steps ([`super::switch::to_account`]). Remove account… lists the named accounts;
+//! choosing one asks the remove question ([`super::ask_remove_account`]). Drawn by
+//! `ui::ai_view::render_menu`; its keys work only while it is open.
 
 use std::time::Instant;
 
@@ -13,12 +15,6 @@ use ratatui::text::Span;
 use super::limits::{self, Zone};
 use super::{accounts, switch, usage};
 use crate::app::{App, Focus};
-use crate::commands::dialog::DialogAction;
-use crate::commands::file::CANCEL;
-use crate::ui::dialog::{ConfirmDialog, DialogWidget};
-
-/// The dialog's button that goes on with the switch.
-const SWITCH: &str = "Switch";
 /// Cells between an account's name and its usage.
 const GAP: usize = 3;
 /// The current account's mark.
@@ -30,12 +26,17 @@ pub enum Row {
     Info(String),
     /// A rule between the parts.
     Rule,
-    /// One account of the tab's tool (`None`: the default one) and its last known usage.
+    /// One named account of the tab's tool and its last known usage (the tool's own config is
+    /// never listed: D63).
     Account {
-        name: Option<String>,
+        name: String,
         current: bool,
         usage: String,
     },
+    /// Opens the list of the accounts to remove.
+    Remove,
+    /// One account of that list.
+    RemoveAccount(String),
     Rename,
     Close,
 }
@@ -45,7 +46,7 @@ impl Row {
     pub fn enabled(&self) -> bool {
         match self {
             Row::Account { current, .. } => !current,
-            Row::Rename | Row::Close => true,
+            Row::Remove | Row::RemoveAccount(_) | Row::Rename | Row::Close => true,
             Row::Info(_) | Row::Rule => false,
         }
     }
@@ -80,7 +81,7 @@ impl Menu {
         self.rows
             .iter()
             .filter_map(|r| match r {
-                Row::Account { name, .. } => Some(width_of(CURRENT) + width_of(label(name))),
+                Row::Account { name, .. } => Some(width_of(CURRENT) + width_of(name)),
                 _ => None,
             })
             .max()
@@ -98,6 +99,8 @@ impl Menu {
                 Row::Rule => 0,
                 Row::Account { usage, .. } if usage.is_empty() => names,
                 Row::Account { usage, .. } => names + GAP + width_of(usage),
+                Row::Remove => width_of(CURRENT) + width_of(REMOVE),
+                Row::RemoveAccount(name) => width_of(CURRENT) + width_of(name),
                 Row::Rename => width_of(CURRENT) + width_of(RENAME),
                 Row::Close => width_of(CURRENT) + width_of(CLOSE),
             })
@@ -171,13 +174,9 @@ impl Menu {
     }
 }
 
+pub const REMOVE: &str = "Remove account…";
 pub const RENAME: &str = "Rename…";
 pub const CLOSE: &str = "Close";
-
-/// An account's name in the menu.
-pub fn label(name: &Option<String>) -> &str {
-    name.as_deref().unwrap_or(accounts::DEFAULT)
-}
 
 /// `5h 63% · wk 41%`: an account row's usage; the windows not reported are left out.
 pub fn short_usage(u: &usage::Usage) -> Option<String> {
@@ -211,19 +210,21 @@ pub fn open(app: &mut App, i: usize, at: (u16, u16)) {
             None => rows.push(Row::Info("no usage reported yet".into())),
         }
     }
-    // The tool's accounts, in the picker's order (the default one, then the named ones).
+    // The tool's named accounts, in the picker's order; never its own config (D63): picking an
+    // account runs exactly that account.
     let state = app.ai.state_dir.clone();
     if let Some(state) = state
         .as_deref()
         .filter(|_| accounts::var_for(&tool).is_some())
     {
         let known = app.ai.state_writes.load(state);
-        let names: Vec<Option<String>> = std::iter::once(None)
-            .chain(accounts::for_tool(state, &tool).into_iter().map(Some))
-            .collect();
-        rows.push(Row::Rule);
+        let names = accounts::for_tool(state, &tool);
+        if !names.is_empty() {
+            rows.push(Row::Rule);
+        }
+        let any = !names.is_empty();
         for name in names {
-            let current = name == s.account;
+            let current = s.account.as_deref() == Some(name.as_str());
             let usage = if !reports {
                 String::new()
             } else {
@@ -234,6 +235,9 @@ pub fn open(app: &mut App, i: usize, at: (u16, u16)) {
                 current,
                 usage,
             });
+        }
+        if any {
+            rows.push(Row::Remove);
         }
     }
     rows.push(Row::Rule);
@@ -268,16 +272,16 @@ pub fn open(app: &mut App, i: usize, at: (u16, u16)) {
 fn account_usage(
     app: &App,
     s: &super::AiSession,
-    name: &Option<String>,
+    name: &str,
     known: &std::collections::BTreeMap<String, limits::AccountState>,
     now: i64,
     zone: &Zone,
 ) -> String {
-    let key = limits::state_key(&s.tool, name.as_deref());
+    let key = limits::state_key(&s.tool, Some(name));
     let own = s
         .usage
         .as_ref()
-        .filter(|u| *name == s.account && has_windows(u));
+        .filter(|u| s.account.as_deref() == Some(name) && has_windows(u));
     let last = own.or_else(|| key.as_ref().and_then(|k| app.ai.account_usage.get(k)));
     if let Some(text) = last.and_then(short_usage) {
         return text;
@@ -297,7 +301,8 @@ pub fn close(app: &mut App) {
     }
 }
 
-/// Runs row `i` when it is enabled: the menu closes first.
+/// Runs row `i` when it is enabled: the menu closes first (Remove account… replaces it with the
+/// list of accounts to remove).
 fn choose(app: &mut App, i: usize) {
     let Some(menu) = app.ai.menu.as_ref() else {
         return;
@@ -305,13 +310,22 @@ fn choose(app: &mut App, i: usize) {
     let Some(row) = menu.rows.get(i).filter(|r| r.enabled()).cloned() else {
         return;
     };
-    let serial = menu.serial;
+    let (serial, pointer) = (menu.serial, menu.at);
     close(app);
     let Some(at) = app.ai.sessions.iter().position(|s| s.serial == serial) else {
         return;
     };
     match row {
-        Row::Account { name, .. } => ask_switch(app, at, name),
+        // D65: at once, busy or not; nothing is asked.
+        Row::Account { name, .. } => {
+            let now = app.now();
+            switch_now(app, at, Some(name), now);
+        }
+        Row::Remove => open_remove(app, at, pointer),
+        Row::RemoveAccount(name) => {
+            let tool = app.ai.sessions[at].tool.clone();
+            super::ask_remove_account(app, &tool, &name);
+        }
         Row::Rename => {
             app.ai.active = at;
             app.run_command("ai.rename", crate::commands::registry::CmdArgs::None);
@@ -321,46 +335,40 @@ fn choose(app: &mut App, i: usize) {
     }
 }
 
-/// D14: switches session `i` to `to` at once while its agent is quiet; while it printed within
-/// the last second, "Switch account?" asks first, Cancel selected.
-fn ask_switch(app: &mut App, i: usize, to: Option<String>) {
-    let now = app.now();
-    let s = &app.ai.sessions[i];
-    let busy = s.running() && !s.limit_watch.quiet(now);
-    if !busy {
-        switch_now(app, i, to, now);
-        return;
-    }
-    let target = usage::account_name(&s.tool, to.as_deref());
-    let message = format!(
-        "{} is working; switching ends its run and resumes it on {target}.",
-        app.ai.label(i)
-    );
-    let mut dialog = ConfirmDialog::new("Switch account?", message, &[SWITCH, CANCEL]);
-    dialog.selected = 1;
-    let action = DialogAction::SwitchAiAccount {
-        serial: s.serial,
-        pid: s.tab.pid(),
-        account: to,
-    };
-    app.open_dialog(DialogWidget::Confirm(dialog), action);
-}
+/// The title of the list of accounts to remove.
+pub const REMOVE_TITLE: &str = "Remove account";
 
-/// Switch was chosen: the session asked about moves when it is still on the run it was asked
-/// about, or that run simply ended (an exited tab needs no asking); a run that replaced it is
-/// left alone with a notice. A closed session is nothing to do.
-pub fn answer_switch(app: &mut App, serial: u64, pid: Option<u32>, to: Option<String>) {
-    let Some(i) = app.ai.sessions.iter().position(|s| s.serial == serial) else {
-        return;
-    };
+/// The menu of session `i` becomes the list of its tool's named accounts to remove, in the
+/// picker's order, where the menu was.
+fn open_remove(app: &mut App, i: usize, at: (u16, u16)) {
     let s = &app.ai.sessions[i];
-    if s.running() && s.tab.pid() != pid {
-        let label = app.ai.label(i);
-        app.warn(format!("{label}: its run changed; not switched"));
+    let names = app
+        .ai
+        .state_dir
+        .as_deref()
+        .map(|state| accounts::for_tool(state, &s.tool))
+        .unwrap_or_default();
+    if names.is_empty() {
         return;
     }
-    let now = app.now();
-    switch_now(app, i, to, now);
+    let mut menu = Menu {
+        serial: s.serial,
+        title: REMOVE_TITLE.to_string(),
+        rows: names.into_iter().map(Row::RemoveAccount).collect(),
+        selected: 0,
+        top: 0,
+        at,
+        area: Rect::default(),
+    };
+    let l = app.layout;
+    menu.place(Rect::new(
+        0,
+        0,
+        l.status.x + l.status.width,
+        l.ai.y + l.ai.height,
+    ));
+    app.ai.menu = Some(menu);
+    app.dirty = true;
 }
 
 fn switch_now(app: &mut App, i: usize, to: Option<String>, now: Instant) {

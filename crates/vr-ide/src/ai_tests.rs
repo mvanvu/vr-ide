@@ -107,11 +107,11 @@ fn f12_opens_the_empty_picker_with_installed_tools_and_hides_again() {
     let p = app.ai.picker.as_ref().expect("empty state");
     assert_eq!(p.back, None);
     assert_eq!(p.missing, ["aider"]);
-    assert_eq!(p.choice(), Some(("claude", None)), "the first default");
+    assert_eq!(p.choice(), Some(("claude", None)), "the first tool");
     assert_eq!(
         p.rows.len(),
-        4,
-        "claude header + default + add account, gemini row"
+        3,
+        "claude (no accounts yet) + add account, gemini row"
     );
     // Esc in the empty state hides the panel; f12 hides it too once shown and focused.
     press(&mut app, KeyCode::Esc);
@@ -1714,19 +1714,10 @@ fn ai_usage_without_data() {
     );
 }
 
-// ---- login window (AC-9, SEC-33, SEC-38) ------------------------------------------------------
+// ---- no login window (A1, D63, D64, SEC-38) ---------------------------------------------------
 
 /// Prints the `BROWSER` it was started with, as claude would read it.
 const BROWSER_AGENT: &str = "#!/bin/sh\nprintf 'BROWSER=[%s]\\n' \"${BROWSER-unset}\"\nexec cat\n";
-
-fn login_app() -> (tempfile::TempDir, App, PathBuf) {
-    let (d, mut app, helper) = usage_app();
-    let fake = script(&d.path().join(".bin"), "browser-agent", BROWSER_AGENT);
-    app.settings.ai_tools[0] = tool("claude", &fake, true);
-    app.settings.ai_tools[1] = tool("gemini", &fake, false);
-    app.ai.login_display = Some(true);
-    (d, app, helper)
-}
 
 /// What session `i` got as `BROWSER` (the screen wraps a long path).
 fn browser_of(app: &App, i: usize) -> String {
@@ -1736,32 +1727,19 @@ fn browser_of(app: &App, i: usize) -> String {
     rest.split_once(']').unwrap().0.to_string()
 }
 
-/// The `BROWSER` a child without a launcher of its own sees: the caller's, except that an
-/// account's login launcher is dropped for it (SEC-38), as it is when the suite runs inside vr-ide.
-fn child_browser() -> String {
-    match std::env::var_os("BROWSER") {
+/// D64 (A1): vr-ide no longer points claude's `BROWSER` anywhere: every session sees the
+/// caller's value (minus a launcher left by an earlier version, SEC-38), so the tool's own login
+/// opens the system browser; no login data is made.
+#[test]
+fn claude_gets_no_browser_from_vr_ide() {
+    let (d, mut app, _) = usage_app();
+    let fake = script(&d.path().join(".bin"), "browser-agent", BROWSER_AGENT);
+    app.settings.ai_tools[0] = tool("claude", &fake, true);
+    let state = app.ai.state_dir.clone().unwrap();
+    let inherited = match std::env::var_os("BROWSER") {
         Some(v) if !crate::ai::login::is_helper_browser(&v) => v.to_string_lossy().into_owned(),
         _ => "unset".into(),
-    }
-}
-
-fn login_notices(app: &App) -> Vec<&str> {
-    app.notices
-        .iter()
-        .map(|n| n.text.as_str())
-        .filter(|t| t.contains("login window"))
-        .collect()
-}
-
-/// SEC-33 (D63): a claude session gets `BROWSER` = its account's launcher, a link to vr-ide by
-/// absolute path; no other tool does, and vr-ide's own environment is never changed.
-#[test]
-fn claude_gets_browser_env() {
-    use crate::ai::login;
-    let (d, mut app, helper) = login_app();
-    let state = app.ai.state_dir.clone().unwrap();
-    let own = std::env::var_os("BROWSER");
-    let inherited = child_browser();
+    };
     crate::ai::accounts::create(&state, "claude", "work").unwrap();
     let claude = app.settings.ai_tools[0].clone();
     let root = canonical(&d);
@@ -1774,65 +1752,8 @@ fn claude_gets_browser_env() {
         None,
     )
     .unwrap();
-    start(&mut app, &d, 0);
-    start(&mut app, &d, 1);
-    let (work, default, gemini) = (
-        browser_of(&app, 0),
-        browser_of(&app, 1),
-        browser_of(&app, 2),
-    );
-    assert_eq!(gemini, inherited, "only claude gets the launcher");
-    assert_eq!(
-        std::env::var_os("BROWSER"),
-        own,
-        "never set in vr-ide's own environment"
-    );
-    if !login::ENABLED {
-        assert_eq!((work, default), (inherited.clone(), inherited));
-        return;
-    }
-    let bin = state.join("ai-login/bin");
-    assert_eq!(PathBuf::from(&work), bin.join("vr-ide-login.claude.work"));
-    assert_eq!(
-        PathBuf::from(&default),
-        bin.join("vr-ide-login.claude.default")
-    );
-    assert!(Path::new(&work).is_absolute());
-    for link in [&work, &default] {
-        assert_eq!(std::fs::read_link(link).unwrap(), helper, "{link}");
-    }
-    use std::os::unix::fs::MetadataExt;
-    assert_eq!(std::fs::metadata(&bin).unwrap().mode() & 0o777, 0o700);
-    assert!(login_notices(&app).is_empty(), "{:?}", login_notices(&app));
-
-    // Without a display claude keeps its own way of showing the URL: no launcher, no notice.
-    app.ai.login_display = Some(false);
-    start(&mut app, &d, 0);
-    assert_eq!(browser_of(&app, 3), inherited);
-    assert!(login_notices(&app).is_empty());
-}
-
-/// SEC-33: a vr-ide path that programs reading `BROWSER` could split (`a b`, `a:b`) is never
-/// put there; one notice per run says why.
-#[test]
-fn an_unusable_vr_ide_path_gives_no_browser_and_one_notice() {
-    if !crate::ai::login::ENABLED {
-        return;
-    }
-    let (d, mut app, _) = login_app();
-    let inherited = child_browser();
-    for (i, odd) in ["a b", "a:b"].into_iter().enumerate() {
-        let dir = d.path().join(odd);
-        std::fs::create_dir(&dir).unwrap();
-        app.ai.usage_exe = Some(script(&dir, "vr-ide", STAND_IN_HELPER));
-        start(&mut app, &d, 0);
-        assert_eq!(browser_of(&app, i), inherited, "{odd}");
-    }
-    assert_eq!(
-        login_notices(&app),
-        ["claude login window not available (vr-ide path unusable)"]
-    );
-    assert!(!app.ai.state_dir.clone().unwrap().join("ai-login").exists());
+    assert_eq!(browser_of(&app, 0), inherited);
+    assert!(!state.join("ai-login").exists(), "no launcher, no web data");
 }
 
 /// A new attention mark during a loop step asks the frontend for attention (the window's
