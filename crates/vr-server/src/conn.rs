@@ -753,8 +753,11 @@ impl Conn {
             };
             let step = match input {
                 Input::Msg(m) => {
+                    let step = self.on_msg(m);
+                    // Counted from the end of the handling: time the loop spends on a frame (Hello
+                    // fsyncs the install id) is not time the client was silent.
                     deadline = Instant::now() + silence;
-                    self.on_msg(m)
+                    step
                 }
                 Input::Eof => Err(Exit::Drop(DropReason::Eof)),
                 Input::Bad(e) => Err(Exit::Drop(DropReason::Protocol(e))),
@@ -1774,6 +1777,66 @@ mod tests {
         assert!(
             t.elapsed() < Duration::from_secs(5),
             "children gone: grace ends early"
+        );
+    }
+
+    /// A frame whose handling takes longer than `silence` (Hello creates and fsyncs the install id
+    /// on the loop thread; on a host flushing gigabytes of dirty pages that took 1.5 s) must not
+    /// count as client silence: the client can only answer once it has the reply.
+    #[test]
+    fn conn_slow_frame_handling_is_not_client_silence() {
+        let silence = Duration::from_millis(500);
+        let out = Out::new(Caps::default(), None);
+        let log = Log::default();
+        let mut conn = Conn {
+            ctx: Arc::new(Ctx::new(out.clone(), log.clone(), None)),
+            out: out.clone(),
+            log,
+            handler: Arc::new(|_, _, _| {}),
+            streams: HashMap::new(),
+            max_seen: 0,
+            gaps: Gaps::default(),
+            input_used: Arc::new(AtomicUsize::new(0)),
+            input_cap: Caps::default().input,
+            hello_done: false,
+            install_dir: None,
+        };
+        let (tx, rx) = mpsc::sync_channel::<Input>(READER_QUEUE);
+        let (done_tx, done) = mpsc::channel();
+        thread::spawn(move || {
+            let why = match conn.run(&rx, silence) {
+                Exit::Drop(why) => Some(why),
+                Exit::Shutdown(_) => None,
+            };
+            let _ = done_tx.send(why);
+        });
+        // Let the loop answer Ping(0) and go back to waiting, so it takes Ping(1) only after the
+        // lock below is held.
+        tx.send(Input::Msg(ClientMsg::Ping(0))).expect("ping");
+        let t = Instant::now();
+        while out.lock().inter.is_empty() {
+            assert!(t.elapsed() < WAIT, "no Pong(0)");
+            thread::sleep(Duration::from_millis(5));
+        }
+        thread::sleep(Duration::from_millis(50));
+        // Holding the writer state blocks the Pong inside `on_msg`: the loop stays busy with
+        // Ping(1) for two silence windows.
+        let held = out.lock();
+        tx.send(Input::Msg(ClientMsg::Ping(1))).expect("ping");
+        thread::sleep(2 * silence);
+        drop(held);
+        // Hang up as soon as Pong(1) is queued: the fresh window is far from over, so only a
+        // loop that already counted the slow frame as silence drops for `Silence`.
+        let t = Instant::now();
+        while out.lock().inter.len() < 2 {
+            assert!(t.elapsed() < WAIT, "no Pong(1)");
+            thread::sleep(Duration::from_millis(5));
+        }
+        let _ = tx.send(Input::Eof);
+        assert_eq!(
+            done.recv_timeout(WAIT).expect("loop ended"),
+            Some(DropReason::Eof),
+            "the loop waits for the client after a slow frame instead of dropping for silence"
         );
     }
 }
