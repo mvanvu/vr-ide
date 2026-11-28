@@ -629,6 +629,56 @@ impl RemoteFs {
         watch::rearm(&self.sh)
     }
 
+    /// Deadline of a call without file content (supervisor use).
+    pub(crate) fn call_deadline(&self) -> Duration {
+        self.sh.call_deadline()
+    }
+
+    /// Moves each open root named in `ids` to the id a new helper gave it, once the reconnect
+    /// fence passed (R21). Listings cached under the old ids are dropped.
+    pub(crate) fn adopt_root_ids(&self, ids: &[(PathBuf, u32)]) {
+        let old: Vec<u32> = {
+            let mut roots = lock(&self.sh.roots);
+            let old = roots.iter().map(|r| r.id).collect();
+            for r in roots.iter_mut() {
+                if let Some((_, id)) = ids.iter().find(|(p, _)| *p == r.path) {
+                    r.id = *id;
+                }
+            }
+            old
+        };
+        for id in old {
+            self.sh.cache.forget_root(id);
+        }
+    }
+
+    /// Files this place knows a token of whose token on the helper is another one now (or that
+    /// are gone): checked after a reconnect, before any held save is sent (SEC-R15). A file with
+    /// a held save is left to that save's resend, which reports its own conflict.
+    pub(crate) fn changed_docs(&self) -> Vec<PathBuf> {
+        let held: HashSet<PathBuf> = lock(&self.sh.lost).iter().map(|l| l.path.clone()).collect();
+        let known: Vec<(PathBuf, Token)> = lock(&self.sh.docs)
+            .iter()
+            .filter(|(p, _)| !held.contains(*p))
+            .filter_map(|(p, m)| m.token.map(|t| (p.clone(), t)))
+            .collect();
+        let mut changed: Vec<PathBuf> = known
+            .into_iter()
+            .filter_map(|(p, seen)| match self.hash(&p) {
+                Ok(Some(now)) if now == seen => None,
+                Ok(_) => Some(p),
+                Err(e) => {
+                    // Not answerable now (link down again, root closed): the next check or
+                    // save finds out.
+                    tracing::debug!(error = %e, "token re-check failed");
+                    None
+                }
+            })
+            .collect();
+        changed.sort();
+        changed
+    }
+
     // --- reading -----------------------------------------------------------------------------
 
     /// Reads `p` whole: its bytes and token. `allow` sets `allow_outside` on the request.
