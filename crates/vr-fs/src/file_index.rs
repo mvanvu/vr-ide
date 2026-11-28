@@ -132,7 +132,13 @@ impl FileIndex {
     /// in the query makes it case-sensitive. An empty query lists files in
     /// path order with score 0.
     pub fn query(&self, q: &str, limit: usize) -> Vec<(PathBuf, u32, Vec<u32>)> {
-        let needle: String = q.chars().filter(|c| !c.is_whitespace()).collect();
+        // nucleo folds diacritics in the haystack only, so fold the needle the same way (and
+        // drop the combining marks of decomposed input).
+        let needle: String = q
+            .chars()
+            .filter(|c| !c.is_whitespace() && !('\u{300}'..='\u{36f}').contains(c))
+            .map(nucleo_matcher::chars::normalize)
+            .collect();
         if limit == 0 {
             return Vec::new();
         }
@@ -416,6 +422,32 @@ mod tests {
                 .all(|h| h.0 != Path::new("src/Controller/OrderService.php"))
         );
         assert_eq!(index.query("ordctl", 1).len(), 1);
+    }
+
+    #[test]
+    fn file_index_query_matches_accented_names_with_accented_or_plain_needles() {
+        let index = FileIndex::from_paths(
+            "/p",
+            ["Không gian.md", "Làm việc.md", "Lưu tệp.md", "save.rs"]
+                .iter()
+                .map(PathBuf::from)
+                .collect(),
+        );
+        for (q, want) in [
+            ("không", "Không gian.md"),
+            ("khong", "Không gian.md"),
+            ("làm", "Làm việc.md"),
+            ("lam", "Làm việc.md"),
+            ("lưu", "Lưu tệp.md"),
+            ("luu", "Lưu tệp.md"),
+            ("Lưu tệp", "Lưu tệp.md"),
+            ("lu\u{31b}u", "Lưu tệp.md"),
+            ("kho\u{302}ng", "Không gian.md"),
+            ("la\u{300}m", "Làm việc.md"),
+        ] {
+            assert_eq!(top(&index, q, 1), [want], "needle {q:?}");
+        }
+        assert_eq!(top(&index, "sav", 5), ["save.rs"]);
     }
 
     #[test]
