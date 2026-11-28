@@ -479,6 +479,15 @@ struct Entry {
     input: InputRule,
 }
 
+impl Entry {
+    /// A Write whose upload ended. Past End its save answers for itself: a cut connection lets it
+    /// complete, and a client Cancel stops it only before the rename (SEC-R14), so the client is
+    /// never told `Cancelled` for a save that then lands.
+    fn write_ended(&self) -> bool {
+        matches!(self.input, InputRule::Write { ended: true, .. })
+    }
+}
+
 /// What the client may send on a stream after its `Req`. A `None` sender means the handler no
 /// longer reads input (it answered, the stream was cancelled, or its queue overflowed): frames the
 /// client sent before it saw the answer are then dropped without closing the connection.
@@ -720,7 +729,7 @@ struct Conn {
     streams: HashMap<u32, Entry>,
     max_seen: u32,
     gaps: Gaps,
-    /// Declared Write bytes reserved by Write streams whose handler still runs.
+    /// Declared Write bytes reserved by Write streams whose input is still alive.
     input_used: Arc<AtomicUsize>,
     input_cap: usize,
     hello_done: bool,
@@ -766,9 +775,11 @@ impl Conn {
         self.streams.retain(|_, e| Arc::strong_count(&e.shared) > 1);
     }
 
+    /// Flags the streams to stop. A drop (`including_pty` false) spares PTYs, which outlive it until
+    /// the grace ends, and Writes past End, which complete; a Shutdown stops every stream.
     fn cancel_streams(&mut self, including_pty: bool) {
         for e in self.streams.values() {
-            if including_pty || !e.shared.pty {
+            if including_pty || !(e.shared.pty || e.write_ended()) {
                 e.shared.cancel.store(true, Ordering::Release);
             }
         }
@@ -796,7 +807,7 @@ impl Conn {
             ClientMsg::Cancel { stream } => match self.streams.get(&stream) {
                 Some(e) => {
                     e.shared.cancel.store(true, Ordering::Release);
-                    if self.out.finish(stream, Err(RpcError::Cancelled)) {
+                    if !e.write_ended() && self.out.finish(stream, Err(RpcError::Cancelled)) {
                         self.log.event("cancel", stream, 0);
                     }
                     Ok(())
@@ -1483,6 +1494,52 @@ mod tests {
                 res: Err(RpcError::Cancelled)
             },
             "budget freed by the finished handlers"
+        );
+    }
+
+    #[test]
+    fn conn_input_kept_after_the_answer_still_holds_its_budget() {
+        // A handler may answer and go on reading its upload elsewhere; the loop keeps queueing
+        // that upload, so its share of the budget must stay taken while the input lives.
+        let parked = Arc::new(Mutex::new(Vec::new()));
+        let keep = Arc::clone(&parked);
+        let h: Handler = Arc::new(move |_ctx, mut s: Stream, _req| {
+            if let Some(input) = s.take_input() {
+                keep.lock().expect("lock").push(input);
+            }
+            s.finish(Ok(Response::Ok));
+        });
+        let caps = Caps {
+            input: 2048,
+            ..Caps::default()
+        };
+        let mut t = T::launch(opts(), h, caps);
+        let a = t.req(write_of(1024));
+        assert_eq!(
+            t.recv(),
+            ServerMsg::Res {
+                stream: a,
+                res: Ok(Response::Ok)
+            }
+        );
+        let b = t.req(write_of(2048));
+        assert_eq!(
+            t.recv(),
+            ServerMsg::Res {
+                stream: b,
+                res: Err(RpcError::Busy("input budget in use".into()))
+            },
+            "the kept input of `a` still holds 1024 bytes"
+        );
+        parked.lock().expect("lock").clear();
+        let c = t.req(write_of(2048));
+        assert_eq!(
+            t.recv(),
+            ServerMsg::Res {
+                stream: c,
+                res: Ok(Response::Ok)
+            },
+            "dropping the input gave the budget back"
         );
     }
 

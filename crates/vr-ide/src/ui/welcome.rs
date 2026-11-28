@@ -30,6 +30,11 @@ pub const ADD_WORKSPACE: &str = " + Add workspace ";
 /// Shown above the buttons while the workspace has no folder.
 pub const NO_FOLDER_LINE: &str = "No folder open";
 
+/// The command the welcome screen's AI button runs (AC-9, D6): the AI picker, as `ctrl+f12`.
+pub const AI_SESSION_COMMAND: &str = "ai.new";
+/// The AI button's face.
+pub const AI_SESSION: &str = " + AI session ";
+
 /// One button of the welcome screen's action list: its face, the command whose key is shown
 /// beside it, and what a click on it reaches.
 pub struct Action {
@@ -40,10 +45,25 @@ pub struct Action {
 
 /// The action list shown without a folder, one button per row in this order. Rows suit any
 /// width (40 columns too); the layout below keeps room for three of them at 80x24 and 40x12.
-pub const ACTIONS: &[Action] = &[Action {
-    face: ADD_WORKSPACE,
-    command: ADD_WORKSPACE_COMMAND,
-    hit: WelcomeHit::AddWorkspace,
+pub const ACTIONS: &[Action] = &[
+    Action {
+        face: ADD_WORKSPACE,
+        command: ADD_WORKSPACE_COMMAND,
+        hit: WelcomeHit::AddWorkspace,
+    },
+    Action {
+        face: AI_SESSION,
+        command: AI_SESSION_COMMAND,
+        hit: WelcomeHit::AiSession,
+    },
+];
+
+/// The buttons shown while the workspace has folders (AC-9, D77): the AI button, at the head
+/// of the START list (in the compact layout, above the meters).
+pub const FOLDER_ACTIONS: &[Action] = &[Action {
+    face: AI_SESSION,
+    command: AI_SESSION_COMMAND,
+    hit: WelcomeHit::AiSession,
 }];
 
 /// What a click on the welcome screen reaches.
@@ -53,6 +73,8 @@ pub enum WelcomeHit {
     Recent(usize),
     /// The Add workspace button.
     AddWorkspace,
+    /// The AI button: the AI picker (AC-9).
+    AiSession,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -540,14 +562,20 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) -> Vec<(Re
 /// The action list from `row` (AC-2): each button in the theme's button colours, padded to
 /// the widest face so they line up, then the key that does the same when the keymap has one.
 /// Returns the buttons' screen areas (rows drawn only) and the rows the list takes.
-fn action_rows(pen: &mut Pen, row: u16, app: &App, p: &Palette) -> (Vec<(Rect, WelcomeHit)>, u16) {
-    let face_w = ACTIONS
+fn action_rows(
+    pen: &mut Pen,
+    row: u16,
+    app: &App,
+    p: &Palette,
+    actions: &[Action],
+) -> (Vec<(Rect, WelcomeHit)>, u16) {
+    let face_w = actions
         .iter()
         .map(|a| text_width(a.face))
         .max()
         .unwrap_or(0);
     let mut hits = Vec::new();
-    for (i, a) in ACTIONS.iter().enumerate() {
+    for (i, a) in actions.iter().enumerate() {
         let y = row + i as u16;
         if pen.top + y >= pen.bottom || pen.width == 0 {
             break;
@@ -559,7 +587,7 @@ fn action_rows(pen: &mut Pen, row: u16, app: &App, p: &Palette) -> (Vec<(Rect, W
         }
         hits.push((Rect::new(pen.left, pen.top + y, end, 1), a.hit));
     }
-    (hits, ACTIONS.len() as u16)
+    (hits, actions.len() as u16)
 }
 
 /// `name  branch · N files` per root (several roots, W-2), at most `cap` of them; the rest
@@ -707,15 +735,16 @@ fn compact(buf: &mut Buffer, area: Rect, app: &App, p: &Palette) -> Vec<(Rect, W
             p.ok,
         );
     }
-    // The root is in the status bar; its row goes to the hints. Without a folder the action
-    // list comes first (AC-2).
-    let mut row = 2;
-    let mut hits = Vec::new();
-    if app.workspace.is_empty() {
-        let (buttons, rows) = action_rows(&mut pen, row, app, p);
-        hits = buttons;
-        row += rows + 1;
-    }
+    // The root is in the status bar; its row goes to the hints. The action list comes first:
+    // every action without a folder (AC-2), the AI button with folders (AC-9, D77).
+    let actions = if app.workspace.is_empty() {
+        ACTIONS
+    } else {
+        FOLDER_ACTIONS
+    };
+    let (hits, rows) = action_rows(&mut pen, 2, app, p, actions);
+    // The one AI row sits on the meters (no blank row): the hints keep their room at 40x12.
+    let mut row = 2 + rows + u16::from(app.workspace.is_empty());
     if m.supported() {
         cpu_trace_row(&mut pen, row, m, p);
         let (used, total) = (m.reading.mem.used(), m.reading.mem.total);
@@ -787,7 +816,7 @@ fn left_column(pen: &mut Pen, app: &App, p: &Palette, mode: Mode) -> Vec<(Rect, 
         // No folder (AC-1, AC-2): the action list in place of the root path and its branch
         // line.
         pen.put(0, 1, NO_FOLDER_LINE, p.dim);
-        let (buttons, rows) = action_rows(pen, 2, app, p);
+        let (buttons, rows) = action_rows(pen, 2, app, p, ACTIONS);
         hits = buttons;
         2 + rows + 1
     } else if app.workspace.is_multi() {
@@ -805,16 +834,25 @@ fn left_column(pen: &mut Pen, app: &App, p: &Palette, mode: Mode) -> Vec<(Rect, 
     let keys = hints(app);
     let n = keys.len() as u16;
     pen.rule(row, "START", p.head, p.line);
-    key_rows(pen, row + 1, &keys, p);
-    row += 1 + n + 1;
+    let mut start = row + 1;
+    // With folders the AI button heads the START list (AC-9, D77); without, it is in the action
+    // list above.
+    if !app.workspace.is_empty() {
+        let (buttons, rows) = action_rows(pen, start, app, p, FOLDER_ACTIONS);
+        hits.extend(buttons);
+        start += rows;
+    }
+    key_rows(pen, start, &keys, p);
+    row = start + n + 1;
     let workspaces = other_workspaces(app);
-    if !app.recent.is_empty() {
+    let cap = if full { 5 } else { 3 };
+    // Rows the workspaces block below needs (rule, one entry, blank) stay free.
+    let keep = if workspaces > 0 { 3 } else { 0 };
+    let room = usize::from(pen.rows().saturating_sub(row + 1 + keep));
+    let shown = cap.min(room).min(app.recent.len());
+    // No rule over an empty block.
+    if shown > 0 {
         pen.rule(row, "RECENT", p.head, p.line);
-        let cap = if full { 5 } else { 3 };
-        // Rows the workspaces block below needs (rule, one entry, blank) stay free.
-        let keep = if workspaces > 0 { 3 } else { 0 };
-        let room = usize::from(pen.rows().saturating_sub(row + 1 + keep));
-        let shown = cap.min(room).min(app.recent.len());
         recent_rows(pen, row + 1, app, shown, p);
         row += 1 + shown as u16 + 1;
     }
