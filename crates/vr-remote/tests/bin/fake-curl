@@ -1,0 +1,35 @@
+#!/bin/sh
+# Stand-in for curl in the helper download tests: it never touches the network. Each test copies
+# it into its own folder as `curl`; the files beside it pick the behaviour (`mode`) and hold the
+# bytes to serve (`src`). It records its argv, working folder and pid for the assertions.
+here=$(dirname "$0")
+mode=$(cat "$here/mode" 2>/dev/null || echo good)
+src="$here/src"
+printf '%s\n' "$@" > "$here/argv"
+pwd > "$here/cwd"
+echo $$ > "$here/pid"
+
+out=
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --output) out=$2; shift ;;
+    esac
+    shift
+done
+[ -n "$out" ] || { echo "fake-curl: no --output" >&2; exit 2; }
+
+case "$mode" in
+    good) cat "$src" > "$out" ;;
+    truncated) head -c 10 "$src" > "$out" ;;
+    tampered)
+        cat "$src" > "$out"
+        printf 'X' | dd of="$out" bs=1 count=1 conv=notrunc 2>/dev/null
+        ;;
+    oversized) cat "$src" "$src" > "$out" ;;
+    capped) exit 63 ;;
+    redirect-http) echo 'curl: (1) Protocol "http" disabled' >&2; exit 1 ;;
+    http-error) echo 'curl: (22) The requested URL returned error: 404' >&2; exit 22 ;;
+    slow) head -c 10 "$src" > "$out"; exec sleep 30 ;;
+    hang) exec sleep 30 ;;
+    *) echo "fake-curl: unknown mode $mode" >&2; exit 2 ;;
+esac
