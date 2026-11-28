@@ -61,3 +61,24 @@ Rebuilt target/debug/vr-ide (cargo build -p vr-ide via run-heavy.sh, ok). `env -
 
 ## QC T1 re-check round 2
 Rebuilt (ok). PTY 120x40, temp HOME/XDG, no session.toml (qc/r2, qc/r2n): empty start has no `go to file:` warning (count 0); `/ws open <dir with a.txt f1..f3>` -> dashboard shows "master · 4 files" with no ctrl+p (qc/r2/out/opened.txt), identical to a plain `vr-ide <dir>` start (qc/r2n/out/plain.txt "master · 4 files"); ctrl+p then lists a.txt, f1, f2, f3 at once (qc/r2/out/ctrlp.txt). `env -u BROWSER cargo test -p vr-ide --lib empty_workspace_tests::` 16 passed (qc/related3.txt). Result: QC_PASS T1.
+
+## QC T3 re-check round 2
+Same worktree (base b90dac5 + uncommitted T3 diff).
+| Check | Evidence | Result |
+|---|---|---|
+| alt_exit 9 tests (incl. shell going on / exiting after child left, width change, slow exit after keys) | 9 passed (qa-artifacts/T3/qc/alt_exit3.txt) | pass |
+| vr-term lib | 31 passed (qc/lib3.txt) | pass |
+| env -u BROWSER ai_tests:: | 47 passed (qc/ai3.txt) | pass |
+| after-round2/exited.txt (developer's real-claude --tui replay, read only) | content kept above `[exited 0] enter: start again`, extra `^C` visible, not blank; driver screen model garbles some columns | developer evidence, not reproduced by qc |
+Window: unverified (manual).
+
+## QC T3 re-check round 3
+Same worktree (base b90dac5 + uncommitted T3 diff).
+| Check | Evidence | Result |
+|---|---|---|
+| alt_exit | 10 passed (qa-artifacts/T3/qc/alt_exit4.txt) | pass |
+| marker | 6 passed (qc/marker4.txt) | pass |
+| vr-term lib | 31 passed (qc/lib4.txt) | pass |
+| env -u BROWSER vr-ide lib ai_tests:: ssh_tests:: terminal_tests:: | 157 passed (qc/ide4.txt; first invocation errored on cargo's single-filter syntax, rerun with filters after `--`) | pass |
+| after-round3/exited.txt (developer's real-claude --tui replay, read only) | content kept above `[exited 0]`, not blank; driver garbles some columns | developer evidence, not reproduced |
+Window: unverified (manual).
