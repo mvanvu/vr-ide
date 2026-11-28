@@ -7,12 +7,11 @@
 //! relative path would land on the local disk, and `..` would walk out of the lexical prefix
 //! test. Unarmed, `check` is one atomic load.
 //!
-//! The check is lexical. Writes and watches check the resolved path too (`Document` saves
-//! the symlink target, `Watcher` its canonical path), so a symlink beneath an allowed
-//! directory cannot carry them out of it. Reads (`Document::open` / `reload`, `DiskStamp::of`,
-//! the own-path test of Save As) check only the path given: a symlink that the user put in
-//! vr-ide's own config or state directory is followed for reading. The allowed directories
-//! are vr-ide's local state, not server paths, so no remote input can place such a link.
+//! `check` is lexical. Entry points that reach the disk use `check_resolved` (the path as it
+//! resolves, for opens, listings, walks, watches and writes through a link) or
+//! `check_resolved_parent` (the folder resolved, for operations on an entry itself), so a
+//! symlinked folder or file beneath an allowed directory cannot carry reads or writes out
+//! of it.
 //!
 //! Arming policy: the fence is process-global and a crate's unit tests run as threads of one
 //! process, so it is armed only in production and in dedicated integration-test binaries
@@ -77,6 +76,59 @@ pub fn check(path: &Path) -> io::Result<()> {
         return Ok(());
     }
     refuse(path)
+}
+
+/// `check` on `path` and, while the fence is armed, on where it leads on disk: the canonical
+/// path, or for a path that does not exist yet, its nearest existing ancestor resolved and
+/// joined with the rest. For entry points that follow the path (open, list, walk, watch,
+/// write through a link), so a symlink anywhere beneath an allowed directory cannot carry
+/// them out of it. Unarmed, this is one atomic load.
+pub fn check_resolved(path: &Path) -> io::Result<()> {
+    check(path)?;
+    if armed() {
+        check(&resolve_from(path, path)?)?;
+    }
+    Ok(())
+}
+
+/// `check` on `path` and, while the fence is armed, on its folder resolved as in
+/// `check_resolved` joined with the entry's own name. For operations on the entry itself
+/// (rename, exchange, copy, trash, create), which act on a link as a link but reach it
+/// through its folders.
+pub fn check_resolved_parent(path: &Path) -> io::Result<()> {
+    check(path)?;
+    if armed() {
+        let real = match (path.parent(), path.file_name()) {
+            (Some(dir), Some(name)) if !dir.as_os_str().is_empty() => {
+                resolve_from(path, dir)?.join(name)
+            }
+            _ => resolve_from(path, path)?,
+        };
+        check(&real)?;
+    }
+    Ok(())
+}
+
+/// `start` resolved through its nearest existing ancestor; `path` names the refusal. An
+/// ancestor that exists but cannot be resolved (a dangling link, no permission) is refused:
+/// where it leads is unknown, so it is not taken to be inside.
+fn resolve_from(path: &Path, start: &Path) -> io::Result<PathBuf> {
+    let mut rest = Vec::new();
+    for dir in start.ancestors() {
+        match std::fs::canonicalize(dir) {
+            Ok(real) => return Ok(rest.iter().rev().fold(real, |p, n| p.join(n))),
+            Err(e)
+                if e.kind() == io::ErrorKind::NotFound
+                    && std::fs::symlink_metadata(dir).is_err() =>
+            {
+                if let Some(name) = dir.file_name() {
+                    rest.push(name.to_os_string());
+                }
+            }
+            Err(_) => return refuse(path).map(|()| PathBuf::new()),
+        }
+    }
+    refuse(path).map(|()| PathBuf::new())
 }
 
 fn refuse(path: &Path) -> io::Result<()> {

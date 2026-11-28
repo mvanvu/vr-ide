@@ -644,7 +644,7 @@ impl DirListing {
 pub const READ_LIMIT: usize = 1000;
 
 /// `dir` is, or is under, the accounts folder: nothing in it is listed, not even names (SEC-16).
-fn in_accounts(app: &App, dir: &Path) -> bool {
+pub(crate) fn in_accounts(app: &App, dir: &Path) -> bool {
     let state = app
         .ai
         .state_dir

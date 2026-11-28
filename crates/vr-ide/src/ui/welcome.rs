@@ -289,10 +289,22 @@ fn spark(pen: &mut Pen, x: u16, row: u16, w: u16, ring: &Ring, scale: f32, p: &P
 
 /// A true percentage: filled cells in the level colour, the rest as a track.
 fn bar(pen: &mut Pen, x: u16, row: u16, w: u16, pct: Option<f32>, p: &Palette) {
+    let style = pct.map_or(p.dim, |v| p.level(v));
+    bar_styled(pen, x, row, w, pct, style, p);
+}
+
+fn bar_styled(
+    pen: &mut Pen,
+    x: u16,
+    row: u16,
+    w: u16,
+    pct: Option<f32>,
+    style: Style,
+    p: &Palette,
+) {
     let filled = pct.map_or(0, |v| {
         ((v.clamp(0.0, 100.0) / 100.0 * f32::from(w)).round() as u16).min(w)
     });
-    let style = pct.map_or(p.dim, |v| p.level(v));
     pen.put(x, row, &"█".repeat(usize::from(filled)), style);
     pen.put(
         x + filled,
@@ -333,6 +345,78 @@ fn mem_row(
     let tx = 4 + bar_w + 1 + mem_w.saturating_sub(text_width(&text));
     pen.put(tx, row, &text, p.text);
     pct_value(pen, pen.width.saturating_sub(4), row, pct, p);
+}
+
+/// Bytes as GiB, or TiB from one TiB up.
+fn size_text(bytes: u64, tib: bool) -> String {
+    if tib {
+        format!("{:.1}", bytes as f64 / (1u64 << 40) as f64)
+    } else {
+        format!("{:.1}", bytes as f64 / (1u64 << 30) as f64)
+    }
+}
+
+fn disk_unit(d: &crate::monitor::DiskUsage) -> &'static str {
+    if d.total >= 1 << 40 { "TiB" } else { "GiB" }
+}
+
+/// `used/total GiB`.
+fn disk_text(d: Option<&crate::monitor::DiskUsage>) -> String {
+    match d {
+        Some(d) => {
+            let tib = d.total >= 1 << 40;
+            format!(
+                "{}/{} {}",
+                size_text(d.used, tib),
+                size_text(d.total, tib),
+                disk_unit(d)
+            )
+        }
+        None => "—".to_string(),
+    }
+}
+
+/// `12.3 GiB free`.
+fn free_text(d: Option<&crate::monitor::DiskUsage>) -> String {
+    match d {
+        Some(d) => format!(
+            "{} {} free",
+            size_text(d.free, d.total >= 1 << 40),
+            disk_unit(d)
+        ),
+        None => "—".to_string(),
+    }
+}
+
+/// Colour of the disk row: it warns on low free space, not on high use (D52).
+fn disk_style(d: Option<&crate::monitor::DiskUsage>, p: &Palette) -> Style {
+    use crate::monitor::DiskLevel;
+    match d.map(|d| d.level()) {
+        None => p.dim,
+        Some(DiskLevel::Ok) => p.ok,
+        Some(DiskLevel::Warning) => p.warn,
+        Some(DiskLevel::Error) => p.crit,
+    }
+}
+
+/// `DSK bar figures  pct`, the bar and percentage coloured by free space. `figures` is the
+/// text and `fig_w` its column width.
+fn disk_row(
+    pen: &mut Pen,
+    row: u16,
+    d: Option<&crate::monitor::DiskUsage>,
+    figures: &str,
+    fig_w: u16,
+    p: &Palette,
+) {
+    let pct = d.and_then(|d| d.used_pct());
+    let style = disk_style(d, p);
+    pen.put(0, row, "DSK ", p.dim);
+    let bar_w = pen.width.saturating_sub(4 + 1 + fig_w + 1 + 4);
+    bar_styled(pen, 4, row, bar_w, pct, style, p);
+    let tx = 4 + bar_w + 1 + fig_w.saturating_sub(text_width(figures));
+    pen.put(tx, row, figures, p.text);
+    pen.put(pen.width.saturating_sub(4), row, &pct_cell(pct), style);
 }
 
 fn mem_widths(mem: &MemInfo) -> u16 {
@@ -644,9 +728,13 @@ fn compact(buf: &mut Buffer, area: Rect, app: &App, p: &Palette) -> Vec<(Rect, W
             text_width(&mem_text(used, total)),
             p,
         );
+        let d = m.reading.disk.as_ref();
+        let free = free_text(d);
+        disk_row(&mut pen, row + 2, d, &free, text_width(&free), p);
         row += 3;
     } else {
         pen.put(0, row, "monitor: Linux only", p.dim);
+        pen.put(0, row + 1, "disk: n/a", p.dim);
         row += 2;
     }
     let free = usize::from(pen.rows().saturating_sub(row));
@@ -745,6 +833,7 @@ fn right_column(pen: &mut Pen, app: &App, p: &Palette, mode: Mode) {
     let m = &app.monitor;
     if !m.supported() {
         pen.put(0, 1, "monitor: Linux only", p.dim);
+        pen.put(0, 2, "disk: n/a", p.dim);
         return;
     }
     let r = &m.reading;
@@ -781,7 +870,20 @@ fn right_column(pen: &mut Pen, app: &App, p: &Palette, mode: Mode) {
         mem_w,
         p,
     );
-    row += 2;
+    let d = r.disk.as_ref();
+    let figures = disk_text(d);
+    disk_row(
+        pen,
+        row + 2,
+        d,
+        &figures,
+        mem_w.max(text_width(&figures)),
+        p,
+    );
+    if d.is_some() {
+        pen.put_right(row + 3, &free_text(d), disk_style(d, p));
+    }
+    row += 4;
     let load = match r.load {
         Some([a, b, c]) => format!("{a:.2} {b:.2} {c:.2}"),
         None => "—".to_string(),

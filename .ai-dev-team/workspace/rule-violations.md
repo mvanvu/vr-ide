@@ -1,0 +1,2 @@
+- BASE-19 R8 — progress lines lost in the 13:2x disk-full stop (process gap, not code).
+- BASE-38 R8 — ran cargo fmt --all once (no files beyond the task changed).

@@ -171,6 +171,11 @@ pub struct App {
     pub dialog: Option<Dialog>,
     /// The command palette while open (`Focus::Palette`).
     pub palette: Option<Palette>,
+    /// The folder picker popup while open (AC-8; takes all input) and what its pick is for.
+    pub folder_picker: Option<(
+        crate::folder_picker::FolderPicker,
+        crate::folder_picker::PickFor,
+    )>,
     /// Printed to stderr after the terminal is restored (e.g. where discarded buffers went).
     pub exit_messages: Vec<String>,
     /// [`ENTER_SETTLE`] and [`ENTER_REPEAT_GAP`]; tests that do not exercise timing set zero.
@@ -322,6 +327,7 @@ impl App {
             recovery_dir: None,
             dialog: None,
             palette: None,
+            folder_picker: None,
             exit_messages: Vec::new(),
             enter_settle: ENTER_SETTLE,
             enter_repeat_gap: ENTER_REPEAT_GAP,
@@ -1196,6 +1202,22 @@ impl App {
         // Before the first frame nothing is known: sample as usual.
         let covered = self.layout.status.height > 0 && self.layout.editor.height == 0;
         let welcome_drawn = self.docs.is_empty() && !covered;
+        // No folder open (empty workspace): the home folder's filesystem.
+        // Only while the welcome is drawn: nothing reads the figure otherwise.
+        if welcome_drawn {
+            let root = self.active_root().map(|r| r.path.as_path());
+            if let Some(dir) = root
+                && self.monitor.disk_path() != dir
+            {
+                let dir = dir.to_path_buf();
+                self.monitor.set_disk_path(&dir);
+            } else if root.is_none()
+                && let Some(home) = crate::session::home_dir()
+                && self.monitor.disk_path() != home
+            {
+                self.monitor.set_disk_path(&home);
+            }
+        }
         if self.monitor.tick(now, welcome_drawn) {
             let branch = self
                 .active_root()
@@ -1379,14 +1401,21 @@ impl App {
         if key.code == KeyCode::Enter {
             self.last_enter = Some(now);
         }
-        let modal =
-            self.dialog.is_some() || self.focus == Focus::Palette || self.explorer.menu.is_some();
+        let modal = self.dialog.is_some()
+            || self.folder_picker.is_some()
+            || self.focus == Focus::Palette
+            || self.explorer.menu.is_some();
         if modal && enter_ignored {
             return;
         }
         if let Some(d) = &mut self.dialog {
             let outcome = d.widget.handle_key(&key);
             self.answer_dialog(outcome);
+            return;
+        }
+        if let Some((p, _)) = &mut self.folder_picker {
+            let outcome = p.handle_key(&key);
+            self.answer_folder_picker(outcome);
             return;
         }
         // The explorer's right-click menu takes the keys it uses (T23).
@@ -1490,6 +1519,10 @@ impl App {
             d.widget.handle_paste(text);
             return;
         }
+        if let Some((p, _)) = &mut self.folder_picker {
+            p.handle_paste(text);
+            return;
+        }
         match self.focus {
             Focus::Palette => commands::palette::paste(self, text),
             Focus::FindBar => commands::find::paste(self, text),
@@ -1538,6 +1571,13 @@ impl App {
         if let Some(d) = &mut self.dialog {
             let outcome = d.widget.handle_mouse(&ev);
             self.answer_dialog(outcome);
+            return;
+        }
+        // The picker is modal: a click outside it does nothing.
+        let now = self.now();
+        if let Some((p, _)) = &mut self.folder_picker {
+            let outcome = p.handle_mouse_at(&ev, now);
+            self.answer_folder_picker(outcome);
             return;
         }
         // An open explorer menu sees every mouse event first (T23).

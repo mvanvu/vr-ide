@@ -255,6 +255,10 @@ pub(crate) fn background_pass(app: &mut App, now: Instant) {
     app.drain_search();
     app.drain_ws_job();
     app.tick(now);
+    // A slow folder in the folder picker answered.
+    if app.folder_picker.as_mut().is_some_and(|(p, _)| p.poll()) {
+        app.dirty = true;
+    }
     // A highlighter's worker published spans (or gave up) since the last pass.
     if app.syntax.take_wake() {
         app.dirty = true;

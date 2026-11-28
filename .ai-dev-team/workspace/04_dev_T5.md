@@ -222,3 +222,8 @@ Logs: `qa-artifacts/T5/{related,clippy,guard,build}.log`. (The brief's command f
 | COST-13 | pass | scripts in `qa-artifacts/T5/` |
 
 DONE T5.
+
+## Quick pass 1
+1. Private pick: `App::open_folder_or_workspace` (crates/vr-ide/src/app_workspace.rs) now refuses a path at or under the accounts folder with `WorkspaceError::Private` ("private folder: ... cannot be opened", crates/vr-ide/src/workspace.rs), reusing `slash::in_accounts` (now `pub(crate)`). Covers ctrl+o, the Open button and `/ws open`. Tests: `empty_workspace_tests::a_pick_at_or_under_the_accounts_folder_is_refused`, `slash_tests::ws_open_refuses_the_accounts_folder_and_what_is_under_it`.
+2. Reads: `FolderPicker::go_to` (crates/vr-ide/src/folder_picker.rs) reuses the running read when the dir is already loading, and refuses a new read with a Failed notice when `MAX_READS` (4) reader threads are running (`InFlight` guard counter). Test: `folder_picker_reads_in_flight_are_bounded_and_not_repeated` (fake spinning reader).
+Red first: 3 tests failed (`qa-artifacts/T5/q1_red.log`). Green: 96 passed, 0 failed (`q1_green.log`); clippy -p vr-ide exit 0; guard (fmt + workspace clippy) exit 0 after rustfmt of folder_picker.rs (`q1_guard.log`). No red-proof mutation file copies were needed (red was by test-before-code). Nothing left running; nothing staged or committed.

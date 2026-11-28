@@ -120,7 +120,7 @@ pub struct DiskStamp {
 impl DiskStamp {
     /// Stamp of the file `path` points to (links followed); `None` when it does not exist.
     pub fn of(path: &Path) -> io::Result<Option<Self>> {
-        fence::check(path)?;
+        fence::check_resolved(path)?;
         match fs::metadata(path) {
             Ok(m) => Ok(Some(Self::from_meta(&m))),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -557,7 +557,7 @@ impl Document {
             return Err(DocError::NotUtf8ReadOnly);
         }
         // Before `is_own_path`, which resolves both paths on disk.
-        fence::check(p)?;
+        fence::check_resolved(p)?;
         if self.is_own_path(p) {
             return self.save();
         }
@@ -584,7 +584,7 @@ impl Document {
         if self.read_only {
             return Err(DocError::NotUtf8ReadOnly);
         }
-        fence::check(p)?;
+        fence::check_resolved(p)?;
         let own = self.is_own_path(p);
         // Refuse before the temp file is written; the commit checks again.
         if !still_fresh(p, &seen.0).map_err(|e| io_error(e, p))? {
@@ -731,10 +731,10 @@ impl Document {
     }
 
     fn write_to(&mut self, path: &Path, expect: Option<Expected>) -> Result<Saved, DocError> {
-        fence::check(path)?;
+        fence::check_resolved(path)?;
         let target = resolve_links(path).map_err(|e| io_error(e, path))?;
         // A symlink beneath an allowed directory must not carry the write out of it.
-        fence::check(&target)?;
+        fence::check_resolved(&target)?;
         let bom = self.encoding == Encoding::Utf8Bom;
         let written = write_atomic(&target, bom, self.buffer.text(), expect)
             .map_err(|e| io_error(e, path))?;
@@ -793,7 +793,7 @@ struct Loaded {
 }
 
 fn load(path: &Path) -> Result<Loaded, DocError> {
-    fence::check(path)?;
+    fence::check_resolved(path)?;
     let mut file = File::open(path).map_err(|e| io_error(e, path))?;
     // Stamp before reading: a write racing the read then shows up as a changed stamp and hash.
     let meta = file.metadata().map_err(|e| io_error(e, path))?;
@@ -942,7 +942,7 @@ impl Drop for TempGuard {
 /// A new file in `dir`, created exclusively with `mode`, under a name `is_save_temp` knows (the
 /// watcher never reports it): the temp file of an atomic replace next to its target.
 pub fn create_temp(dir: &Path, mode: u32) -> io::Result<(PathBuf, File)> {
-    fence::check(dir)?;
+    fence::check_resolved(dir)?;
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     for _ in 0..100 {
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -986,7 +986,7 @@ impl DiskVersion {
     /// As, or at submit for a name that does not exist, and pass it to
     /// `Document::save_as_seen`.
     pub fn of_path(path: &Path) -> Result<DiskVersion, DocError> {
-        fence::check(path)?;
+        fence::check_resolved(path)?;
         // A stamp and a hash taken around a write would describe two different versions, and
         // the save would then accept the later one as "seen": read until the file held still.
         for _ in 0..DISK_VERSION_TRIES {
