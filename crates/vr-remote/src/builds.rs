@@ -116,13 +116,11 @@ pub fn helper_for(
         builds: COMPILED,
         dev_dist,
     };
-    // The download itself (crate::fetch) is wired in by its own task; until then a release build
-    // without a local helper has none to offer.
     lookup(
         &table,
         triple,
         opts,
-        &|_, _, _, _| Err(ConnectError::NoHelperBuild),
+        &crate::fetch::fetch_helper,
         progress,
         cancel,
     )
