@@ -9,9 +9,8 @@
 #     for them. Without zig the app alone is installed and downloads the helper of its own
 #     version on first connect (when this checkout carries a release manifest for it).
 #
-# Usage: scripts/install.sh [--root <dir>] [--no-login-window]
+# Usage: scripts/install.sh [--root <dir>]
 #   --root <dir>        install prefix (default: $CARGO_INSTALL_ROOT, else $CARGO_HOME, else ~/.cargo)
-#   --no-login-window   build without the AI login window (no WebKitGTK / GTK needed)
 set -euo pipefail
 export LC_ALL=C
 
@@ -20,7 +19,7 @@ triples=(x86_64-unknown-linux-musl aarch64-unknown-linux-musl)
 
 usage() {
   cat <<'EOF'
-usage: scripts/install.sh [--root <dir>] [--no-login-window]
+usage: scripts/install.sh [--root <dir>]
 EOF
 }
 
@@ -30,7 +29,6 @@ die() {
 }
 
 root="${CARGO_INSTALL_ROOT:-${CARGO_HOME:-$HOME/.cargo}}"
-login_window=1
 while [ $# -gt 0 ]; do
   case "$1" in
     --root)
@@ -40,10 +38,6 @@ while [ $# -gt 0 ]; do
       }
       root="$2"
       shift 2
-      ;;
-    --no-login-window)
-      login_window=0
-      shift
       ;;
     -h | --help)
       usage
@@ -71,30 +65,6 @@ unset VR_SERVER_MANIFEST VR_SERVER_IGNORE_DIST VR_SERVER_DIST VR_SERVER_RELEASE_
 command -v cargo >/dev/null 2>&1 ||
   die "cargo not found: install Rust with rustup (https://rustup.rs), open a new terminal, run this again"
 
-features=()
-if [ "$login_window" = 1 ]; then
-  missing=()
-  if command -v pkg-config >/dev/null 2>&1; then
-    pkg-config --exists webkit2gtk-4.1 || missing+=(libwebkit2gtk-4.1-dev)
-    pkg-config --exists gtk+-3.0 || missing+=(libgtk-3-dev)
-  else
-    missing+=(pkg-config libwebkit2gtk-4.1-dev libgtk-3-dev)
-  fi
-  if [ ${#missing[@]} -gt 0 ]; then
-    cat >&2 <<EOF
-install: the AI login window needs system libraries that are not installed.
-Install them yourself (Debian / Ubuntu), then run scripts/install.sh again:
-
-  sudo apt install ${missing[*]}
-
-Or install without the login window: scripts/install.sh --no-login-window
-EOF
-    exit 1
-  fi
-else
-  features=(--no-default-features --features window)
-fi
-
 # The installed app must be able to get a helper: either it carries the hashes of the helpers
 # copied beside it (dist/), or the release hashes of its version (VR_SERVER_IGNORE_DIST=1 makes
 # crates/vr-remote/build.rs skip dist/). Dev hashes without their files would never download.
@@ -113,7 +83,7 @@ else
   export VR_SERVER_IGNORE_DIST=1
 fi
 
-cargo install --locked --path "$repo/crates/vr-ide" --root "$root" "${features[@]}"
+cargo install --locked --path "$repo/crates/vr-ide" --root "$root"
 
 share="$root/share/vr-ide/server"
 if [ "$helpers" = 1 ]; then

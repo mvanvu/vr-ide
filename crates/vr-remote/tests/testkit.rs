@@ -3,7 +3,6 @@
 //! The helper's file operations are still stubs at this point of the build, so a round trip is
 //! proven by the helper answering `Unsupported` (an `Rpc` error), which only the real server
 //! thread can produce; the tests move to real operations as the server grows.
-#![cfg(feature = "testkit")]
 
 mod testkit {
     use std::path::{Path, PathBuf};
@@ -104,7 +103,7 @@ mod testkit {
     }
 
     #[test]
-    fn remote_at_shows_server_paths_beneath_the_prefix() {
+    fn remote_at_falls_back_to_root_when_helper_home_is_outside_the_prefix() {
         let server = tempfile::tempdir().unwrap();
         let tree = server.path().join("tree");
         let install = server.path().join("install");

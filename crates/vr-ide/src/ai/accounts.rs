@@ -38,6 +38,24 @@ pub fn var_for(tool: &str) -> Option<&'static str> {
     }
 }
 
+/// How `tool` signs in to a new account (D64): the words its program runs with in the login
+/// terminal tab, and what the user does there. A fixed map like [`var_for`]: claude takes
+/// `/login` inside its own screen, codex has the `login` subcommand. claude's and codex's logins
+/// open the system browser, which signs in the provider account it is logged in to.
+pub fn login(tool: &str) -> Option<(&'static [&'static str], &'static str)> {
+    match tool {
+        "claude" => Some((
+            &[],
+            "type /login in its terminal tab (the browser signs in the account it is logged in to)",
+        )),
+        "codex" => Some((
+            &["login"],
+            "sign in in its terminal tab (the browser signs in the account it is logged in to)",
+        )),
+        _ => None,
+    }
+}
+
 /// Why a name is refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NameError {
@@ -953,10 +971,24 @@ mod fix_tests {
 #[cfg(test)]
 mod login_tests {
     use super::*;
-    use crate::ai::login;
+    /// `<state>/ai-login/claude-<slot>`, as an earlier version's login window left it.
+    fn data_dir(state: &Path, slot: &str) -> PathBuf {
+        let dir = state.join("ai-login").join(format!("claude-{slot}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// The exclusive lock an earlier version's open login window held on the account.
+    fn window_lock(state: &Path, name: &str) -> std::fs::File {
+        std::fs::create_dir_all(state.join("ai-login")).unwrap();
+        let file =
+            std::fs::File::create(state.join(format!("ai-login/claude-{name}.lock"))).unwrap();
+        rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive).unwrap();
+        file
+    }
 
     fn web_data(state: &Path, name: &str) -> PathBuf {
-        let dir = login::data_dir(state, "claude", Some(name)).unwrap();
+        let dir = data_dir(state, name);
         std::fs::create_dir(dir.join("cookies")).unwrap();
         std::fs::write(dir.join("cookies/Cookies"), "session").unwrap();
         dir
@@ -979,9 +1011,9 @@ mod login_tests {
         create(state, "claude", "work").unwrap();
         create(state, "claude", "alt").unwrap();
         let (work, alt) = (web_data(state, "work"), web_data(state, "alt"));
-        let default = login::data_dir(state, "claude", None).unwrap();
+        let default = data_dir(state, "default");
         let (work_link, alt_link) = (launcher(state, "work"), launcher(state, "alt"));
-        drop(login::lock(state, "claude", "work").unwrap());
+        drop(window_lock(state, "work"));
         assert!(state.join("ai-login/claude-work.lock").exists());
         remove(state, "work").unwrap();
         assert!(!work.exists(), "web data gone");
@@ -1029,7 +1061,8 @@ mod login_tests {
         assert!(for_tool(state, "claude").is_empty() && !data.exists());
     }
 
-    /// SEC-37: while the account's login window is open nothing at all is removed.
+    /// SEC-37: while an earlier version's login window of the account is open nothing at all is
+    /// removed.
     #[test]
     fn remove_is_refused_while_the_login_window_is_open() {
         let d = tempfile::tempdir().unwrap();
@@ -1037,7 +1070,7 @@ mod login_tests {
         let folder = create(state, "claude", "work").unwrap();
         std::fs::write(folder.join(".credentials.json"), "t").unwrap();
         let data = web_data(state, "work");
-        let window = login::lock(state, "claude", "work").unwrap();
+        let window = window_lock(state, "work");
         assert_eq!(
             remove(state, "work").unwrap_err(),
             "its login window is open"
@@ -1055,11 +1088,6 @@ mod login_tests {
         drop(window);
         remove(state, "work").unwrap();
         assert!(!folder.exists() && !data.exists());
-        // A window that starts after the removal holds a lock that exists.
-        create(state, "claude", "work").unwrap();
-        let again = login::lock(state, "claude", "work").unwrap();
-        assert!(state.join("ai-login/claude-work.lock").exists());
-        drop(again);
     }
 
     /// SEC-37, T-47: links in the web data's place are unlinked, never entered; a swapped

@@ -22,6 +22,9 @@ vr-core.workspace = true
 vr-fs.workspace = true
 vr-search.workspace = true
 vr-git.workspace = true
+# R10: sha256 tokens (plan toolchain) and gitignore flags read through root fds.
+sha2.workspace = true
+ignore.workspace = true
 # No `net` feature: the helper never gets socket APIs (SEC-R4).
 rustix = { workspace = true, features = ["fs", "pty", "termios", "process"] }
 thiserror.workspace = true

@@ -31,3 +31,5 @@ vr-fs = { workspace = true, features = ["test-util"] }
 vr-core = { workspace = true, features = ["test-util"] }
 vr-server = { workspace = true, features = ["testkit"] }
 tempfile.workspace = true
+# Turns the testkit feature on for this package's own tests, so `cargo test -p vr-remote` runs them.
+vr-remote = { path = ".", features = ["testkit"] }

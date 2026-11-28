@@ -406,8 +406,8 @@ fn ai_completes_the_names_of_the_ai_tools_setting() {
     assert_eq!(input(app), "/ai cursor-agent ");
 }
 
-/// `/ai <tool> @` completes that tool's accounts (and `@default`); a tool without accounts and a
-/// third word complete nothing (D11).
+/// `/ai <tool> @` completes that tool's accounts, never `@default` (D63: `/ai` refuses it); a
+/// tool without accounts and a third word complete nothing (D11).
 #[test]
 fn ai_completes_the_accounts_of_the_tool() {
     let mut f = Fx::new("vr-ide");
@@ -423,11 +423,16 @@ fn ai_completes_the_accounts_of_the_tool() {
     crate::slash_tests::set(app, "/ai claude ");
     key(app, KeyCode::Tab);
     key(app, KeyCode::Tab);
-    assert_eq!(titles(app), ["@default", "@alt", "@work"]);
+    assert_eq!(titles(app), ["@alt", "@work"]);
     crate::slash_tests::set(app, "/ai codex @");
     key(app, KeyCode::Tab);
-    assert_eq!(titles(app), ["@default", "@cx"]);
-    for none in ["/ai gemini @", "/ai claude @work x", "/ai claude w"] {
+    assert_eq!(input(app), "/ai codex @cx", "the one account, no default");
+    for none in [
+        "/ai claude @d",
+        "/ai gemini @",
+        "/ai claude @work x",
+        "/ai claude w",
+    ] {
         crate::slash_tests::set(app, none);
         key(app, KeyCode::Tab);
         assert_eq!(input(app), none, "{none}");
