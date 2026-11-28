@@ -912,6 +912,7 @@ fn start_program(
         marker: None,
         env_remove,
         attention: true,
+        hosts_programs: false,
     };
     let output = Arc::new(AtomicBool::new(false));
     let size = grid_size(app);
