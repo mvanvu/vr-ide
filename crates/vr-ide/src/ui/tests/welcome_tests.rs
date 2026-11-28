@@ -113,7 +113,7 @@ fn history(offset: usize) -> Vec<f32> {
         .collect()
 }
 
-fn welcome_app() -> App {
+pub(super) fn welcome_app() -> App {
     let (mut app, _) = test_app(Path::new(ROOT));
     app.keyboard_enhanced = true;
     app.monitor = Monitor::fixed(
@@ -670,7 +670,7 @@ fn a_click_on_a_recent_workspace_opens_it() {
 // ---- no folder (run 7 T1: AC-1, AC-2) ----------------------------------------------------------
 
 /// `welcome_app` on a workspace without a folder (a `--session` start without a saved session).
-fn empty_welcome_app() -> App {
+pub(super) fn empty_welcome_app() -> App {
     let mut app = App::with_workspace(
         crate::workspace::Workspace::empty(),
         vr_config::Keymap::load(None).0,
@@ -716,13 +716,13 @@ fn welcome_without_a_folder_shows_the_add_workspace_button_and_its_key() {
         let r = buttons[0].0;
         assert_eq!(
             usize::from(r.width),
-            crate::ui::welcome::ADD_WORKSPACE.chars().count()
+            crate::ui::welcome::add_workspace_face(&app).chars().count()
         );
         let t = draw(&mut app, w, h);
         let row: String = (r.x..r.x + r.width)
             .map(|x| t.backend().buffer()[(x, r.y)].symbol().to_string())
             .collect();
-        assert_eq!(row, crate::ui::welcome::ADD_WORKSPACE, "{w}x{h}");
+        assert_eq!(row, crate::ui::welcome::add_workspace_face(&app), "{w}x{h}");
         // The button wears the theme's button colours.
         let cell = &t.backend().buffer()[(r.x + 1, r.y)];
         assert_eq!(

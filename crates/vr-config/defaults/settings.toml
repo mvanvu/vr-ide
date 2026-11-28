@@ -62,6 +62,11 @@ font_family = ""
 font_size = 11.0
 line_height = 1.2
 
+# Language of the interface: "en" (English) or "vi" (Tiếng Việt). Text without a Vietnamese
+# translation yet is shown in English; key names, file paths and program output stay as they are.
+# /lang en|vi switches it at once and writes this line.
+language = "en"
+
 # AI agent CLIs of the AI panel (f12, ctrl+f12, /ai <tool>); only the ones found on PATH are
 # offered. A user file that sets ai_tools replaces this whole list.
 #   command        a bare name looked up in the absolute PATH entries, or an absolute path;

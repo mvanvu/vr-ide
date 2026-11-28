@@ -135,6 +135,7 @@ mod tests {
 
     mod ai_changes_view_tests;
     mod ai_view_tests;
+    mod i18n_view_tests;
     mod palette_detail;
     mod preview;
     mod welcome_tests;

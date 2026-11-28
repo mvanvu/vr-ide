@@ -30,16 +30,18 @@ pub fn notice_text(app: &App) -> Option<String> {
     let esc = esc_dismisses(app);
     // A focused terminal gives Esc to its program; a click on the notice dismisses it there.
     let click = crate::commands::terminal::has_keys(app) || crate::ai::has_keys(app);
+    // Esc is a key name and stays as it is in every language.
     let key = if esc {
         Some("Esc")
     } else if click {
-        Some("click")
+        Some(app.t("status.click"))
     } else {
         None
     };
     let suffix = if more > 0 {
         let key = key.map_or_else(String::new, |k| format!(" · {k}"));
-        format!("  (+{more} more{key})")
+        let more = app.tf("status.more_notices", &[("n", &more)]);
+        format!("  ({more}{key})")
     } else if let Some(k) = key.filter(|_| n.level != NoticeLevel::Info) {
         format!("  ({k})")
     } else {
@@ -171,7 +173,7 @@ fn render_bar(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) {
     let git = crate::git::status_label(app);
     let Some(doc) = app.active_doc() else {
         let mut root = if app.workspace.is_empty() {
-            format!(" {}", crate::ui::welcome::NO_FOLDER_LINE)
+            format!(" {}", app.t("welcome.no_folder"))
         } else {
             format!(" {}", app.workspace.label())
         };
@@ -205,10 +207,12 @@ fn render_bar(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) {
         LineEnding::Cr => "CR",
     };
     let (ln, col) = (pos.line + 1, pos.col + 1);
+    let at = app.tf("status.position", &[("line", &ln), ("col", &col)]);
+    let at_short = app.tf("status.position_short", &[("line", &ln), ("col", &col)]);
     let plain = [
-        format!(" · Ln {ln}, Col {col} · {eol} · {} ", encoding_name(doc)),
-        format!(" · Ln {ln}, Col {col} "),
-        format!(" Ln {ln}:{col} "),
+        format!(" · {at} · {eol} · {} ", encoding_name(doc)),
+        format!(" · {at} "),
+        format!(" {at_short} "),
     ];
     // With git, each position tier comes first with the full, then the short branch text; the
     // branch is given up before the file name, and only after every shorter form failed.
@@ -226,19 +230,18 @@ fn render_bar(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) {
     }
     rights.extend(plain.iter().cloned());
     let (mut long, mut short) = (String::new(), String::new());
+    let mut flag = |l: &str, s: &str| {
+        long.push(' ');
+        long.push_str(l);
+        short.push(' ');
+        short.push_str(s);
+    };
     if doc.read_only {
-        long.push_str(" [read-only]");
-        short.push_str(" [RO]");
+        flag(app.t("status.read_only"), app.t("status.read_only_short"));
     }
     match doc.disk_state {
-        DiskState::ChangedOnDisk => {
-            long.push_str(" [changed on disk]");
-            short.push_str(" [changed]");
-        }
-        DiskState::DeletedOnDisk => {
-            long.push_str(" [deleted on disk]");
-            short.push_str(" [deleted]");
-        }
+        DiskState::ChangedOnDisk => flag(app.t("status.changed"), app.t("status.changed_short")),
+        DiskState::DeletedOnDisk => flag(app.t("status.deleted"), app.t("status.deleted_short")),
         DiskState::InSync => {}
     }
     let path = app.active_name();
@@ -252,20 +255,30 @@ fn render_bar(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) {
     // The mode badge (D145) comes first and also separates the path from the bar's edge; it
     // shrinks to its initial when the full word would leave no room for the file name with
     // the shortest position.
-    let (badges, badge_style) = if app.edit_mode() {
-        ([" EDIT ", " E ", "E "], theme.mode_edit)
+    let ((word, initial), badge_style) = if app.edit_mode() {
+        (
+            (app.t("status.mode_edit"), app.t("status.mode_edit_initial")),
+            theme.mode_edit,
+        )
     } else {
-        ([" READ ", " R ", "R "], theme.mode_read)
+        (
+            (app.t("status.mode_read"), app.t("status.mode_read_initial")),
+            theme.mode_read,
+        )
     };
+    let badges = [
+        format!(" {word} "),
+        format!(" {initial} "),
+        format!("{initial} "),
+    ];
     // The badge shrinks to its initial before EOL and encoding are dropped (D156); the last
     // tier still keeps a space before the path.
-    let fits = |b: &&str, r: &str| width_of(b) + width_of(r) + width_of(&short) + need <= width;
+    let fits = |b: &String, r: &str| width_of(b) + width_of(r) + width_of(&short) + need <= width;
     let badge = badges[..2]
         .iter()
         .find(|b| fits(b, &plain[0]))
         .or_else(|| badges.iter().find(|b| fits(b, &plain[2])))
-        .copied()
-        .unwrap_or(badges[2]);
+        .unwrap_or(&badges[2]);
     let bw = width_of(badge).min(width);
     buf.set_stringn(area.x, area.y, badge, width, badge_style);
     let (x0, width) = (area.x + bw as u16, width - bw);

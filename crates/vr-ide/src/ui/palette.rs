@@ -9,6 +9,7 @@ use ratatui::widgets::{Block, Clear, Widget};
 use crate::app::App;
 use crate::commands::completion;
 use crate::commands::palette::{PaletteItem, PaletteMode};
+use crate::i18n;
 use crate::theme::Theme;
 
 /// Widest the palette gets.
@@ -46,6 +47,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App, theme: &Theme) {
         ),
         Some(false) => (None, Vec::new()),
     };
+    let lang = app.lang();
     let Some(p) = &mut app.palette else {
         return;
     };
@@ -125,10 +127,13 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App, theme: &Theme) {
     let buf = frame.buffer_mut();
     Clear.render(rect, buf);
     Block::bordered()
-        .title(match p.mode {
-            PaletteMode::Commands => " Command Palette ",
-            PaletteMode::Files => " Go to File ",
-        })
+        .title(format!(
+            " {} ",
+            match p.mode {
+                PaletteMode::Commands => i18n::t(lang, "palette.title_commands"),
+                PaletteMode::Files => i18n::t(lang, "palette.title_files"),
+            }
+        ))
         .style(theme.popup)
         .border_style(theme.popup_border)
         .render(rect, buf);
@@ -216,7 +221,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App, theme: &Theme) {
         buf.set_stringn(
             x0 + 1,
             list.y,
-            p.empty_text(),
+            p.empty_text(lang),
             width,
             theme.popup.patch(theme.dim),
         );

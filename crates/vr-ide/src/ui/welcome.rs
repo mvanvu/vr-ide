@@ -18,6 +18,7 @@ use vr_almanac::{Almanac, Day, LunarDate, Weekday};
 use crate::ai::limits::Zone;
 use crate::ai::usage::civil_from_days;
 use crate::app::App;
+use crate::i18n::{self, Lang};
 use crate::monitor::{HISTORY, MemInfo, Monitor, Ring};
 use crate::theme::Theme;
 
@@ -29,46 +30,49 @@ const CRIT_AT: f32 = 85.0;
 
 /// The command the welcome screen's Add workspace button runs (AC-2, D2).
 pub const ADD_WORKSPACE_COMMAND: &str = "workspace.add_workspace";
-/// The button's face.
-pub const ADD_WORKSPACE: &str = " + Add workspace ";
-/// Shown above the buttons while the workspace has no folder.
-pub const NO_FOLDER_LINE: &str = "No folder open";
 
 /// The command the welcome screen's AI button runs (AC-9, D6): the AI picker, as `ctrl+f12`.
 pub const AI_SESSION_COMMAND: &str = "ai.new";
-/// The AI button's face.
-pub const AI_SESSION: &str = " + AI session ";
 
 /// One button of the welcome screen's action list: its face, the command whose key is shown
 /// beside it, and what a click on it reaches.
 pub struct Action {
-    pub face: &'static str,
+    pub face: String,
     pub command: &'static str,
     pub hit: WelcomeHit,
 }
 
-/// The action list shown without a folder, one button per row in this order. Rows suit any
-/// width (40 columns too); the layout below keeps room for three of them at 80x24 and 40x12.
-pub const ACTIONS: &[Action] = &[
+/// The Add workspace button's face in the language in use.
+pub fn add_workspace_face(app: &App) -> String {
+    format!(" {} ", app.t("welcome.add_workspace"))
+}
+
+fn ai_session_action(app: &App) -> Action {
     Action {
-        face: ADD_WORKSPACE,
-        command: ADD_WORKSPACE_COMMAND,
-        hit: WelcomeHit::AddWorkspace,
-    },
-    Action {
-        face: AI_SESSION,
+        face: format!(" {} ", app.t("welcome.ai_session")),
         command: AI_SESSION_COMMAND,
         hit: WelcomeHit::AiSession,
-    },
-];
+    }
+}
+
+/// The action list shown without a folder, one button per row in this order. Rows suit any
+/// width (40 columns too); the layout below keeps room for three of them at 80x24 and 40x12.
+fn actions(app: &App) -> Vec<Action> {
+    vec![
+        Action {
+            face: add_workspace_face(app),
+            command: ADD_WORKSPACE_COMMAND,
+            hit: WelcomeHit::AddWorkspace,
+        },
+        ai_session_action(app),
+    ]
+}
 
 /// The buttons shown while the workspace has folders (AC-9, D77): the AI button, at the head
 /// of the START list (in the compact layout, above the meters).
-pub const FOLDER_ACTIONS: &[Action] = &[Action {
-    face: AI_SESSION,
-    command: AI_SESSION_COMMAND,
-    hit: WelcomeHit::AiSession,
-}];
+fn folder_actions(app: &App) -> Vec<Action> {
+    vec![ai_session_action(app)]
+}
 
 /// What a click on the welcome screen reaches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -288,10 +292,14 @@ fn thousands(n: usize) -> String {
 }
 
 /// "1 file", "1,284 files"; `more` (the index stopped at its cap) adds a "+" and is plural.
-fn files_text(n: usize, more: bool) -> String {
+fn files_text(lang: Lang, n: usize, more: bool) -> String {
     let plus = if more { "+" } else { "" };
-    let noun = if n == 1 && !more { "file" } else { "files" };
-    format!("{}{plus} {noun}", thousands(n))
+    let n_text = format!("{}{plus}", thousands(n));
+    if n == 1 && !more {
+        i18n::tf(lang, "welcome.files_one", &[("n", &n_text)])
+    } else {
+        i18n::tf(lang, "welcome.files_other", &[("n", &n_text)])
+    }
 }
 
 fn block_for(pct: f32) -> char {
@@ -403,13 +411,12 @@ fn disk_text(d: Option<&crate::monitor::DiskUsage>) -> String {
 }
 
 /// `12.3 GiB free`.
-fn free_text(d: Option<&crate::monitor::DiskUsage>) -> String {
+fn free_text(lang: Lang, d: Option<&crate::monitor::DiskUsage>) -> String {
     match d {
-        Some(d) => format!(
-            "{} {} free",
-            size_text(d.free, d.total >= 1 << 40),
-            disk_unit(d)
-        ),
+        Some(d) => {
+            let size = format!("{} {}", size_text(d.free, d.total >= 1 << 40), disk_unit(d));
+            i18n::tf(lang, "welcome.free", &[("size", &size)])
+        }
         None => "—".to_string(),
     }
 }
@@ -459,16 +466,16 @@ struct Hint {
 
 /// The keys that start things, from the keymap (USER-5); a command without a key is left out.
 fn hints(app: &App) -> Vec<Hint> {
-    const ALL: [(&str, &str, u8); 7] = [
-        ("file.goto", "Go to file", 0),
-        ("app.palette", "Command palette", 1),
-        ("explorer.toggle_focus", "Explorer", 2),
-        ("file.open", "Open file", 4),
-        ("terminal.toggle", "Terminal", 5),
-        ("ai.toggle", "AI panel", 6),
-        ("app.quit", "Quit", 3),
+    let all: [(&str, &'static str, u8); 7] = [
+        ("file.goto", app.t("welcome.hint_goto"), 0),
+        ("app.palette", app.t("welcome.hint_palette"), 1),
+        ("explorer.toggle_focus", app.t("welcome.hint_explorer"), 2),
+        ("file.open", app.t("welcome.hint_open"), 4),
+        ("terminal.toggle", app.t("welcome.hint_terminal"), 5),
+        ("ai.toggle", app.t("welcome.hint_ai"), 6),
+        ("app.quit", app.t("welcome.hint_quit"), 3),
     ];
-    ALL.iter()
+    all.iter()
         .filter_map(|&(cmd, title, priority)| {
             // The display key (D261); without the kitty protocol a key the terminal cannot send
             // is not recommended, so a command with only such keys is left out (D223).
@@ -525,8 +532,8 @@ fn root_line(pen: &mut Pen, row: u16, root: &Path, p: &Palette) {
 /// `branch · N files` (either part may be missing).
 fn project_line(pen: &mut Pen, row: u16, app: &App, p: &Palette) {
     let files = match &app.file_index {
-        Some(i) => Some(files_text(i.len(), i.truncated())),
-        None if app.index_rx.is_some() => Some("indexing…".to_string()),
+        Some(i) => Some(files_text(app.lang(), i.len(), i.truncated())),
+        None if app.index_rx.is_some() => Some(app.t("welcome.indexing").to_string()),
         None => None,
     };
     let mut x = 0;
@@ -575,7 +582,7 @@ fn action_rows(
 ) -> (Vec<(Rect, WelcomeHit)>, u16) {
     let face_w = actions
         .iter()
-        .map(|a| text_width(a.face))
+        .map(|a| text_width(&a.face))
         .max()
         .unwrap_or(0);
     let mut hits = Vec::new();
@@ -584,7 +591,7 @@ fn action_rows(
         if pen.top + y >= pen.bottom || pen.width == 0 {
             break;
         }
-        let pad = usize::from(face_w - text_width(a.face));
+        let pad = usize::from(face_w - text_width(&a.face));
         let end = pen.put(0, y, &format!("{}{}", a.face, " ".repeat(pad)), p.button);
         if let Some(key) = app.display_key(a.command) {
             pen.put(end + 2, y, &key, p.head);
@@ -617,12 +624,12 @@ fn root_rows(pen: &mut Pen, row: u16, app: &App, cap: usize, p: &Palette) -> u16
         let mut x = name_w + 2;
         let info = app.root_info.iter().find(|i| i.path == r.path);
         if info.is_some_and(|i| i.missing) {
-            pen.put(x, y, "missing", p.warn);
+            pen.put(x, y, app.t("welcome.missing"), p.warn);
             continue;
         }
         let files = match app.root_files.get(&r.name) {
-            Some(n) => Some(files_text(*n, false)),
-            None if app.index_rx.is_some() => Some("indexing…".to_string()),
+            Some(n) => Some(files_text(app.lang(), *n, false)),
+            None if app.index_rx.is_some() => Some(app.t("welcome.indexing").to_string()),
             None => None,
         };
         if let Some(b) = info.and_then(|i| i.branch.as_deref()) {
@@ -640,7 +647,7 @@ fn root_rows(pen: &mut Pen, row: u16, app: &App, cap: usize, p: &Palette) -> u16
         pen.put(
             0,
             row + used,
-            &format!("+{} more", roots.len() - shown),
+            &app.tf("welcome.more", &[("n", &(roots.len() - shown))]),
             p.dim,
         );
         used += 1;
@@ -728,7 +735,7 @@ fn compact(buf: &mut Buffer, area: Rect, app: &App, p: &Palette) -> Vec<(Rect, W
         pen.put(
             text_width(concat!("vr-ide v", env!("CARGO_PKG_VERSION"))) + 2,
             0,
-            &format!("{} folders", app.workspace.len()),
+            &app.tf("welcome.folders", &[("n", &app.workspace.len())]),
             p.dim,
         );
     } else if let Some(b) = &m.branch {
@@ -748,11 +755,11 @@ fn compact(buf: &mut Buffer, area: Rect, app: &App, p: &Palette) -> Vec<(Rect, W
     // The root is in the status bar; its row goes to the hints. The action list comes first:
     // every action without a folder (AC-2), the AI button with folders (AC-9, D77).
     let actions = if app.workspace.is_empty() {
-        ACTIONS
+        actions(app)
     } else {
-        FOLDER_ACTIONS
+        folder_actions(app)
     };
-    let (hits, rows) = action_rows(&mut pen, 2, app, p, actions);
+    let (hits, rows) = action_rows(&mut pen, 2, app, p, &actions);
     // The one AI row sits on the meters (no blank row): the hints keep their room at 40x12.
     let mut row = 2 + rows + u16::from(app.workspace.is_empty());
     if m.supported() {
@@ -768,12 +775,12 @@ fn compact(buf: &mut Buffer, area: Rect, app: &App, p: &Palette) -> Vec<(Rect, W
             p,
         );
         let d = m.reading.disk.as_ref();
-        let free = free_text(d);
+        let free = free_text(app.lang(), d);
         disk_row(&mut pen, row + 2, d, &free, text_width(&free), p);
         row += 3;
     } else {
-        pen.put(0, row, "monitor: Linux only", p.dim);
-        pen.put(0, row + 1, "disk: n/a", p.dim);
+        pen.put(0, row, app.t("welcome.monitor_linux_only"), p.dim);
+        pen.put(0, row + 1, app.t("welcome.disk_na"), p.dim);
         row += 2;
     }
     let free = usize::from(pen.rows().saturating_sub(row));
@@ -825,13 +832,13 @@ fn left_column(pen: &mut Pen, app: &App, p: &Palette, mode: Mode) -> Vec<(Rect, 
     let mut row = if app.workspace.is_empty() {
         // No folder (AC-1, AC-2): the action list in place of the root path and its branch
         // line.
-        pen.put(0, 1, NO_FOLDER_LINE, p.dim);
-        let (buttons, rows) = action_rows(pen, 2, app, p, ACTIONS);
+        pen.put(0, 1, app.t("welcome.no_folder"), p.dim);
+        let (buttons, rows) = action_rows(pen, 2, app, p, &actions(app));
         hits = buttons;
         2 + rows + 1
     } else if app.workspace.is_multi() {
         // Several roots (W-2): one row each instead of the root path and its branch line.
-        pen.rule(2, "PROJECT", p.head, p.line);
+        pen.rule(2, app.t("welcome.section_project"), p.head, p.line);
         let cap = if full { 6 } else { 3 };
         3 + root_rows(pen, 3, app, cap, p) + 1
     } else {
@@ -843,12 +850,12 @@ fn left_column(pen: &mut Pen, app: &App, p: &Palette, mode: Mode) -> Vec<(Rect, 
     };
     let keys = hints(app);
     let n = keys.len() as u16;
-    pen.rule(row, "START", p.head, p.line);
+    pen.rule(row, app.t("welcome.section_start"), p.head, p.line);
     let mut start = row + 1;
     // With folders the AI button heads the START list (AC-9, D77); without, it is in the action
     // list above.
     if !app.workspace.is_empty() {
-        let (buttons, rows) = action_rows(pen, start, app, p, FOLDER_ACTIONS);
+        let (buttons, rows) = action_rows(pen, start, app, p, &folder_actions(app));
         hits.extend(buttons);
         start += rows;
     }
@@ -862,14 +869,14 @@ fn left_column(pen: &mut Pen, app: &App, p: &Palette, mode: Mode) -> Vec<(Rect, 
     let shown = cap.min(room).min(app.recent.len());
     // No rule over an empty block.
     if shown > 0 {
-        pen.rule(row, "RECENT", p.head, p.line);
+        pen.rule(row, app.t("welcome.section_recent"), p.head, p.line);
         recent_rows(pen, row + 1, app, shown, p);
         row += 1 + shown as u16 + 1;
     }
     if workspaces == 0 || row + 1 >= pen.rows() {
         return hits;
     }
-    pen.rule(row, "WORKSPACES", p.head, p.line);
+    pen.rule(row, app.t("welcome.section_workspaces"), p.head, p.line);
     let cap = if full { 5 } else { 3 };
     let room = usize::from(pen.rows().saturating_sub(row + 1));
     hits.extend(workspace_rows(pen, row + 1, app, cap.min(room), p));
@@ -877,11 +884,11 @@ fn left_column(pen: &mut Pen, app: &App, p: &Palette, mode: Mode) -> Vec<(Rect, 
 }
 
 fn right_column(pen: &mut Pen, app: &App, p: &Palette, mode: Mode) {
-    pen.rule(0, "SYSTEM", p.head, p.line);
+    pen.rule(0, app.t("welcome.section_system"), p.head, p.line);
     let m = &app.monitor;
     if !m.supported() {
-        pen.put(0, 1, "monitor: Linux only", p.dim);
-        pen.put(0, 2, "disk: n/a", p.dim);
+        pen.put(0, 1, app.t("welcome.monitor_linux_only"), p.dim);
+        pen.put(0, 2, app.t("welcome.disk_na"), p.dim);
         calendar_block(pen, 3, p);
         return;
     }
@@ -930,7 +937,7 @@ fn right_column(pen: &mut Pen, app: &App, p: &Palette, mode: Mode) {
         p,
     );
     if d.is_some() {
-        pen.put_right(row + 3, &free_text(d), disk_style(d, p));
+        pen.put_right(row + 3, &free_text(app.lang(), d), disk_style(d, p));
     }
     row += 4;
     let load = match r.load {
@@ -975,8 +982,9 @@ fn right_column(pen: &mut Pen, app: &App, p: &Palette, mode: Mode) {
     pen.put(0, row + 1, "RSS", p.dim);
     let rss = rss_text(r.own_rss);
     if mode == Mode::Full {
-        let share =
-            mem_pct(r.own_rss, r.mem.total).map_or(String::new(), |v| format!("{v:.1}% of RAM"));
+        let share = mem_pct(r.own_rss, r.mem.total).map_or(String::new(), |v| {
+            app.tf("welcome.of_ram", &[("pct", &format!("{v:.1}"))])
+        });
         let sw = text_width(&share);
         pen.put_right(row + 1, &share, p.dim);
         let gap = if sw > 0 { sw + 2 } else { 0 };
