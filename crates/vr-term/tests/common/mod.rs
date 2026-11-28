@@ -46,17 +46,17 @@ pub fn spawn_opts(opts: SpawnOptions) -> (Terminal, Arc<Wake>) {
 
 pub fn spawn_extras(opts: SpawnOptions, extras: vr_term::SpawnExtras) -> (Terminal, Arc<Wake>) {
     let wake = Arc::new(Wake::default());
-    let w = wake.clone();
-    let term = Terminal::spawn_with(
-        opts,
-        extras,
-        Arc::new(move || {
-            *w.count.lock().unwrap() += 1;
-            w.cv.notify_all();
-        }),
-    )
-    .expect("spawn /bin/sh");
+    let term = Terminal::spawn_with(opts, extras, notify(&wake)).expect("spawn /bin/sh");
     (term, wake)
+}
+
+/// A `Notify` that counts into `wake`.
+pub fn notify(wake: &Arc<Wake>) -> vr_term::Notify {
+    let w = wake.clone();
+    Arc::new(move || {
+        *w.count.lock().unwrap() += 1;
+        w.cv.notify_all();
+    })
 }
 
 pub fn spawn(script: &str) -> (Terminal, Arc<Wake>) {

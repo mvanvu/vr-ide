@@ -403,3 +403,139 @@ Engines: cargo test (via run-heavy.sh), scratch harness `qa-artifacts/C1/qc/` (p
 | Honest sourcing / no UA spoofing | pass | WebFetch default client |
 
 QC_PASS C1
+
+## QC T7 post-merge
+Build: worktree agent-aba021e741a8ed6f1, HEAD e4f01c3, status clean.
+- master (a9ee530) is NOT an ancestor: worktree lacks the T10 merge (a9ee530, e1197a2, 5f72cf0, 7b6c577, da60ee4, 4c0ab54). Not merged by QC.
+- `cargo test -p vr-ide ai`: 370 passed, 0 failed (incl. ai_switch_tests, ai_changes_tests, ai::accounts) -> AC-12, AC-13 hold.
+- `cargo test -p vr-ide ui::`: 117 passed, 0 failed, 2 ignored.
+- Guard as written: `cargo fmt --all --check` exit 0; clippy --workspace --all-targets -D warnings (run-heavy.sh) exit 0 (only 2 manifest warnings in vr-term, pre-existing, not failures) -> BASE-25 green.
+Verdict: QC_PASS (for the e4f01c3 tree; T10 interplay with ui/mod.rs untested until master is merged in).
+
+## QC R5 — QC_PASS (build: master a9ee530 + uncommitted vr-server, debug)
+Engines: no browser (terminal helper). Harness: qa-artifacts/R5/qc/h.py (results.txt, strace.log).
+| AC / SEC | Status | Evidence |
+|---|---|---|
+| AC-R3 | n-o (partial) | upload/checksum flow belongs to the client tasks; the helper side (install layout, install-id beside version dir, binary runs from `<inst>/v1/`) ran OK in harness |
+| AC-R22 | pass (helper side) | unknown kind, 0x7fffffff len, client-sent s2c kind, Data 70000 all close with exit 0, no panic, stdout holds only marker; log holds no content |
+| SEC-R4 | pass | strace -f: no socket/connect/bind/mknod; only a self-pipe (pipe2) |
+| SEC-R5 | pass | 5 bad start lines (garbage, bad hex, upper, VRC2, no newline) exit 5, stdout empty; valid line -> first 39 bytes = `\0VRS1 <nonce>\n` |
+| SEC-R6 | pass | hostile frames above close; cap 64 -> crate test conn_stream_cap_answers_busy (not driven by me) |
+| SEC-R20 | pass | EOF 0.00s, SIGHUP exit 0, 30.0s silence after start and before start line both drop |
+| SEC-R26 | pass | log 0600 opt-in only, 1100 KiB log rotated to log.1, symlink log refused (victim intact), Umask 0077, core 0/0, /proc/pid/status owned by root (dumpable 0) |
+| SEC-R28 | pass | args exit 2 empty stdout; euid/root refusal via check_ids seam (crate test, not runnable as non-root) |
+| SEC-R29 | pass (crate tests) | conn_stream_cap_answers_busy, conn_input_..._overflow green |
+## Rule check R5
+| Rule | Result | Evidence |
+|---|---|---|
+| AC-R3 | n-o | helper-side only, see above |
+| AC-R22 | pass | harness |
+| SEC-R4 | pass | strace.log |
+| SEC-R5 | pass | results.txt |
+| SEC-R6 | pass | results.txt + crate tests |
+| SEC-R20 | pass | results.txt |
+| SEC-R26 | pass | results.txt |
+| SEC-R28 | pass | args run + check_ids test |
+| SEC-R29 | pass | crate tests |
+Commands: cargo test -p vr-server -> 22 + 28 passed; clippy -p vr-server --all-targets -D warnings clean (3 manifest unused-dep notes).
+Notes: dev test conn_binary_is_hardened_and_holds_no_socket skips its fd check silently (/proc fd unreadable once non-dumpable), so SEC-R4 was proven by strace instead; minor, not a defect. Untrusted install dir (0777): no install-id written (checked). Root/elevated exit codes 3/4 not run live.
+
+### Re-run on 152d99c (master a9ee530 merged in, ancestor confirmed, tree clean before run)
+- `cargo test -p vr-ide ai`: 362 passed, 9 failed (insta snapshots, ui::tests::ai_view_tests: ai_empty_state, ai_account_screens, ai_exited_session, ai_hidden_notify, ai_panel_sessions, ai_panel_six_sessions_fit, ai_picker, ai_tab_menu_lists_usage_and_accounts, ai_usage_label_sizes).
+- `cargo test -p vr-ide ui::`: 110 passed, 10 failed (the 9 above + ui::tests::render_empty_project).
+- `cargo test -p vr-ide welcome`: 31 passed, 0 failed.
+- Guard: fmt exit 0, clippy exit 0.
+- Cause (one probe, ai_picker): the welcome screen now has T10's "DSK" disk row, which shifts the monitor panel lines the ai snapshots render in 80x24/120x40. Snapshots from T7 and the pre-T10 render_empty_project are stale on the merged tree. Product logic not implicated; snapshots need regenerating once by the developer/leader (COST-15), then re-check. QC deleted the .snap.new files its run generated (git status clean).
+Verdict: QC_FAIL (stale snapshots after merge).
+
+## QC T9 — QC_FAIL (build: worktree agent-a935f976bb854678e HEAD 3034f2c + uncommitted T9, binary /tmp/t9-target/debug/vr-ide 14:07, newer than every source)
+Engine: `vr-ide --tui --session` in a PTY (qa-artifacts/T9/qc/{d,e,f,g}.sh, run.sh; dumps in qc/<scenario>/out/). Tests: 73 passed (qc/tests.log).
+| AC-16 / D31 case | Status | Evidence |
+|---|---|---|
+| child of open folder asks Replace/Cancel, Cancel default | pass | a/out/ask.txt "…/sub is inside workspace folder p. Replace p with …?" [Replace] [Cancel] |
+| Cancel changes nothing | pass | a/out/cancelled.txt, tree.txt (still p) |
+| Replace child | pass | b/out/replaced.txt "workspace: replaced p with sub"; in.txt stays open, out.txt closed |
+| parent of open folder asks "Replace sub with p?" and Replace swaps | pass | d1/out/ask.txt, after.txt "replaced sub with p"; out.txt opens from p |
+| unsaved file that closes: Save all / Discard / Cancel | pass | e1 dialog; e2 Save all (disk "Zx", replaced); e3 Discard (disk "x", recovery copy "Zx" in e3/state/recovery); e4 Cancel (tab stays dirty, no replace) |
+| running terminal named, closed on Replace, kept on Cancel | pass | f1 ask "Replacing closes terminal bash."; f1 after Cancel TERM tab still there; f2 Replace: no process with cwd in f2 left |
+| AI session in replaced folder | not-run | claude/codex present but no session started; static: dialog lists AI sessions |
+| AI picker after Replace | FAIL | g1: f12 panel "Start in p"; after Replace title is p/sub, panel still "Start in p" |
+| Save all failure / project-replace refusal paths | not-tested | no test or run (review's second major stands); code guard `replace_allows_switch` read only |
+### Rule check
+| Rule | Result | Evidence |
+|---|---|---|
+| AC-16 | fail | all above pass except the AI picker left on the replaced folder (g1/out/after.txt) |
+| D31 | pass | texts, Replace/Cancel with Cancel default, files inside new root stay open (b, d1) |
+| no unsaved-text loss on Replace | pass | e2 saved, e3 recovery copy, e4 cancel keeps the buffer; refusal path not exercised |
+### Defects
+1. AC-16 — AI picker keeps the replaced folder. Repro: g.sh g1 (workspace p, f12, `/ws add p/sub`, Replace). Expected: picker dropped or rebuilt for the new roots (as the workspace switch does at app_workspace.rs:817 `self.ai.picker = None`). Actual: still "Start in p". replace_nested_now never touches `app.ai.picker`.
+2. Missing tests: Save all path and project-replace refusal (review major).
+
+## QC R7 — QC_PASS (commit fdc5ccf, f7f63f7 + master merge)
+| AC | Status | Evidence |
+|---|---|---|
+| AC-R9 (vr-term part) | pass | attach 13/13; harness qa-artifacts/R7/qc: output shown with colour, input "ls\r" reaches program pipe, resize forwarded to control (60,10,0,0) and grid resized |
+| AC-R15 (vr-term part) | pass | harness: control wait -> ConnectionLost, screen kept, write after cut -> Err(Closed), 0 bytes leaked to program |
+| SEC-R8 | pass | fence 5/5 (dev red-proof 3 fail without the check) |
+### Commands
+- cargo test -p vr-term: all binaries ok (31,10,13,3,1,5,1,1,6,22)
+- cargo test -p vr-ide terminal: 117 passed, 6 FAILED (snapshots render_* in terminal_tests / terminal_right_tests): diff is the welcome panel gaining a "DSK" row (T10 from master merge), snapshots stale; not R7 (no R7 change to welcome or snapshots). The 3 ConnectionLost arms compile and no test of them fails. Dev's "123 passed" was before master merge. Leader: refresh snapshots in a T10 follow-up.
+- insta wrote .snap.new files into the worktree; I removed them (git status clean apart from 04_dev_R7.md).
+- Note: resize after ConnectionLost returns Ok (forwarded to control, harmless); kill after cut is a no-op call.
+
+## QC R6 — QC_PASS
+Build: worktree agent-afc21ee6dc15573ca, HEAD 5528056 (R6 07efd46 + master). Engine: cargo test + own harness `qa-artifacts/R6/qc/` (crate outside the tree, path dep on vr-remote, `transport::pipe()` + hand-written fake helper; log `qa-artifacts/R6/qc/run.log`). Real helper not used: R5 is in a fix round and not needed for these cases.
+- `cargo test -p vr-remote session` (run-heavy): 38 passed, 0 failed.
+- Harness, all PASS: ANSI/control banner before marker then connect; 70 KB garbage -> `StartGarbage`, details 4104 bytes, ESC/BEL/U+202E/U+2028 rendered visible, Display has no remote text, transport closed; EOF before marker -> `Ssh` with sanitized tail; no marker -> `Timeout(Starting)` at 15.00 s, transport killed; Welcome wrong proto / wrong server string / trailing space -> `Proto`, exact -> ok; 100 MB frame header -> `Violated(Frame(Oversized))`, later calls fail at once; Ping every 5.0 s, Pong echo keeps it Connected; silence after the last frame -> `Stalled` after 15.0 s, calls fail in 10 us.
+- Review minors at runtime: (1) CONFIRMED: `cancel()` then server `Res(Err(Cancelled))` then `recv()` returns `Disconnected` ("not connected") while state is still Connected. (2) CONFIRMED: marker then immediate EOF, and marker then bad bytes, both give `Timeout(Starting)` in 0.00 s (wrong cause and wrong text). Both are cosmetic (error cause), not blocking for R6; fix before R14/R17 adapters rely on them. Also seen: `{:?}` of `StartGarbage` prints the details (review low, CWE-532).
+## Rule check R6
+| Rule | Result | Evidence |
+|---|---|---|
+| AC-R13 (session part) | pass | harness: Ping 5 s/Pong echo, Stalled at 15.0 s, fail-fast calls; test `silence_stalls…` |
+| AC-R22 (client part) | pass | oversize frame -> Violated, no panic; test `fuzzed_server_bytes_never_panic_and_never_spawn` |
+| SEC-R5 | pass | 15.00 s cap + kill; 70 KB garbage -> StartGarbage, memory bounded (details 4 KiB) |
+| SEC-R6 | pass | tests `events_data_and_answers_must_fit_the_request`, `a_flood_on_one_stream_is_bounded…` |
+| SEC-R7 | pass | wrong proto/server/trailing-space -> Proto; exact ok |
+| SEC-R10 | pass | tails show ESC/BEL/NUL/U+202E/U+2028 as visible text, none raw |
+| SEC-R26 | pass | Display holds no remote text (harness); Debug leak noted as low |
+| SEC-R29 | pass | client caps tested by the crate suite (16 PTY/64 streams/queue caps) |
+QC_PASS
+
+## QC R33 (helper download)
+Engine: cargo tests (no browser, terminal-only). Worktree agent-a6849dc3114282dc1 (22aea52 + master), no project file changed.
+- `cargo test -p vr-remote fetch`: 2 unit + 18 integration pass (2.0 s).
+- Independent harness `$TEAM_WS/qa-artifacts/R33/qc/` (own crate, path dep on vr-remote, own fake/real-local curl, 9 tests, all pass):
+  - relative / "./" / empty / "." PATH entries never yield curl; mixed PATH takes only the absolute one; release() with relative-only PATH -> NoCurl, fake never ran; non-executable curl not taken.
+  - symlink at each of 4 cache levels (vr-ide, server, version id, triple) refused, curl never started, nothing written through the link.
+  - base mode 0770/0707/0777/0720 refused with nothing created; 0755/0700 accepted; a 0777 own subfolder is tightened to 0700 and the kept file is 0500.
+  - base owned by another uid (/usr, /, /etc as non-root) refused before curl; /usr/vr-ide not created.
+  - ~/.curlrc with `insecure` + `proto = "=ftp"`: control run of real curl without --disable exits 1 (rc read); through fetch_with (argv starts with --disable) real curl against closed 127.0.0.1:9 gets to connect, error text fixed ("could not reach the release server"), no URL/curl text.
+  - cancel at 600 ms mid-download: Cancelled, triple folder empty, curl pid gone. Hang/timeout, tampered, truncated, oversized: error and folder empty.
+  - dev/unlisted hash: fetch_helper and helper_for -> NoHelperBuild, fake curl never ran, no cache folder created.
+  - argv: `--disable` first, `--proto =https --proto-redir =https`, no -k/--insecure/sh -c; cwd inside the private folder.
+- Notes: the cache base itself may be a symlink by design (accepted, documented); server-release.toml is empty so no real release download exists yet (D39 held), the download path is verified only against fake curl and closed-port real curl.
+
+## Rule check R33
+| Rule | Status | Evidence |
+|---|---|---|
+| AC-R21 | pass | pinned https URL test, size+sha256 before keep, nothing left on bad bytes (suite + harness) |
+| SEC-R2 | pass | only table builds; dev hash -> NoHelperBuild, no curl; mismatch/cancel/timeout leave empty folder; symlink/loose/foreign-owner folders refused |
+| SEC-R25 | pass | absolute PATH only, argv only, --disable first, https-only incl. redirects (flags + http-redirect test), no shell |
+| SEC-R26 | pass | real curl failure yields fixed sentence with no curl/URL text; stderr is null; log has triple/kind only (read from code) |
+QC_PASS
+
+## QC R7 post-merge — QC_PASS (master b5b051c, main tree)
+- cargo test -p vr-term: all binaries ok (31, 10, 13, 3, 1, 6, 1(+1 ignored), 1, 6, 22), 0 failed
+- cargo test -p vr-ide --lib ai: 371 passed, 0 failed
+- cargo test -p vr-ide --lib terminal: 117 passed, 6 failed = exactly the 6 known snapshot reds (FR-3); no other failure
+- guard: cargo fmt --all --check clean; clippy --workspace --all-targets -D warnings Finished, only unused-dependency manifest warnings (vr-ide, vr-remote, vr-server)
+- insta left 6 untracked .snap.new files in the main tree; I removed them (no tracked file changed)
+
+## QC R5 re-check — QC_PASS (fix round 1, fresh debug build)
+- `cargo test -p vr-server`: 30 unit + 29 conn passed.
+- Harness h.py: 25 PASS; the single FAIL ("dumpable 0 /proc owner") is my harness checking the /proc/<pid> dir instead of /proc/<pid>/status (status is owned by root, verified in d.py in the first round); not a product defect.
+- Major 1 (qa-artifacts/R5/qc/w.py, real binary, Write answered early by the stub): after the early `Err(Unsupported)`, Data x3 + End + Ping gives Pong and the helper stays alive.
+- Major 2: Write of 16 MiB + 256 x 64 KiB Data frames after the early answer: connection stays, Pong returned. Write size 16 MiB+1 -> `TooLarge{size:16777217,max:16777216}` answered before any Data, connection stays.
+- Not drivable from the binary: a slow handler completing a 16 MiB Write (handlers are stubs until R15); covered only by in-process test `conn_large_write_to_a_slow_handler_completes` (green).
+- SEC-R4 now also by the new strace test (green) and my own strace run in round 1.
+QC_PASS

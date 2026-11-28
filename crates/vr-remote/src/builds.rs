@@ -39,49 +39,8 @@ pub struct CompiledBuild {
 // Defines MANIFEST_KIND, MANIFEST_ORIGIN and COMPILED.
 include!(concat!(env!("OUT_DIR"), "/helper_builds.rs"));
 
-/// Why a connection could not start. R4 and R33 produce the variants below; the ssh bootstrap
-/// tasks add theirs.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum ConnectError {
-    #[error(
-        "this vr-ide build carries no remote helper: build it with scripts/build-server.sh \
-         (needs zig and cargo-zigbuild) and rebuild vr-ide, or install a release build"
-    )]
-    NoHelperBuild,
-    /// Only for a file packaged beside the app; cache and dev `dist/` copies are skipped instead.
-    #[error(
-        "the remote helper packaged with vr-ide (share/vr-ide/server or server/ beside the \
-         binary) does not match this build (packaging error): reinstall with scripts/install.sh"
-    )]
-    HelperFileMismatch,
-    /// `HelperFile::read_verified` found other bytes than the lookup checked.
-    #[error(
-        "the remote helper file {} changed after vr-ide checked it: connect again",
-        path.display()
-    )]
-    HelperFileChanged { path: PathBuf },
-    #[error(
-        "the remote helper is not installed and remote.helper_download is off: turn it on, or \
-         build the helper with scripts/build-server.sh"
-    )]
-    DownloadOff,
-    #[error(
-        "could not download the remote helper ({why}): try again, or build it with \
-         scripts/build-server.sh"
-    )]
-    DownloadFailed { why: String },
-    #[error(
-        "the downloaded remote helper does not match the hash built into vr-ide and was deleted"
-    )]
-    DownloadMismatch,
-    #[error(
-        "downloading the remote helper needs curl: install curl, or build the helper with \
-         scripts/build-server.sh"
-    )]
-    NoCurl,
-    #[error("cancelled")]
-    Cancelled,
-}
+/// Why a connection could not start; defined in `error.rs` with the session errors.
+pub use crate::error::ConnectError;
 
 pub struct HelperOptions {
     /// Folder of the running vr-ide binary.
