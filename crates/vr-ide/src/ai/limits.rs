@@ -30,9 +30,16 @@
 //!   switch models.`; and `You're out of usage credits` with ` · ` parts. These, and a model's
 //!   own limit, are **sticky**: a usage report's 5-hour/weekly windows do not show them, so a
 //!   report under 100 % does not end them.
-//!   Unverified: the layout of claude's limit screen (which row the message lands on, the marker
-//!   before it) could not be captured without a real limit; the rules here assume the message
-//!   is a transcript row (`⎿` result elbow or plain) above the input box.
+//!   The limit screen (from the same binary's UI code, USER-7): the message is a transcript row
+//!   (`⎿` result elbow) with dim rows of its own under it (`/upgrade …`, `Opening your
+//!   options…`), and at a subscription limit claude opens `/rate-limit-options` by itself
+//!   (`openRateLimitOptions`): a dialog drawn in place of the input box with a top-only border (a
+//!   plain rule), the title `What do you want to do?` and numbered choices (`Stop and wait for
+//!   limit to reset`, `Wait here, then continue automatically at …`, `Upgrade your plan`, …).
+//!   That dialog counts as the input box ([`limit_dialog`]); the window is counted in rows
+//!   outside it. A limit met only by background agents shows as their result rows (`⎿  Error:
+//!   API Error: 429 You've hit your …`) and counts only with the session's own report at 100 %
+//!   ([`agents_limit`], AC-20).
 //! - codex 0.144.1 (`@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex`):
 //!   `You've hit your usage limit.` followed by `Upgrade to Plus …`, `Upgrade to Pro …`, `Visit
 //!   … to purchase more credits`, `To get more access now, send a request to your admin`, and
@@ -312,6 +319,38 @@ pub(super) fn is_prompt(text: &str) -> bool {
         .is_some_and(|r| r.is_empty() || r.starts_with(' '))
 }
 
+/// The title of the dialog claude 2.1.332 opens by itself at a subscription limit
+/// (`/rate-limit-options`, auto-opened while the limit holds): it replaces the input box under
+/// the limit line.
+const CLAUDE_LIMIT_DIALOG: &str = "What do you want to do?";
+
+/// The top row of claude's limit dialog, the lowest one on screen: its top-only border (a plain
+/// rule), the title on the next non-blank row (one blank row allowed), and a selected numbered
+/// choice (`❯ 1. Stop and wait for limit to reset`) somewhere below. The dialog alone proves no
+/// limit: [`find_limit`] still needs the limit line right above it.
+fn limit_dialog(rows: &[&str]) -> Option<usize> {
+    let choice = |row: &str| {
+        let text = strip(row).1;
+        is_prompt(text)
+            && text[text.char_indices().nth(1).map_or(text.len(), |(i, _)| i)..]
+                .trim_start()
+                .split_once('.')
+                .is_some_and(|(n, _)| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+    };
+    (0..rows.len()).rev().find(|&top| {
+        if !is_rule(rows[top]) {
+            return false;
+        }
+        let mut below = (top + 1..rows.len())
+            .take(2)
+            .filter(|&r| !rows[r].trim().is_empty());
+        let titled = below
+            .next()
+            .is_some_and(|r| rows[r].trim() == CLAUDE_LIMIT_DIALOG);
+        titled && rows[top + 1..].iter().any(|row| choice(row))
+    })
+}
+
 /// The rows of one screen and which of them are the input box.
 pub(super) struct Screen<'a> {
     pub(super) rows: &'a [&'a str],
@@ -322,7 +361,14 @@ pub(super) struct Screen<'a> {
 impl<'a> Screen<'a> {
     pub(super) fn new(rows: &'a [&'a str], cols: usize) -> Screen<'a> {
         let mut input = vec![false; rows.len()];
-        let rules: Vec<usize> = (0..rows.len()).filter(|&r| is_rule(rows[r])).collect();
+        // claude's limit dialog stands in for the input box down to the bottom; an input box
+        // still drawn is above it.
+        let dialog = limit_dialog(rows);
+        let end = dialog.unwrap_or(rows.len());
+        if let Some(top) = dialog {
+            input[top..].iter_mut().for_each(|x| *x = true);
+        }
+        let rules: Vec<usize> = (0..end).filter(|&r| is_rule(rows[r])).collect();
         if let [.., top, bottom] = rules[..] {
             input[top..=bottom].iter_mut().for_each(|x| *x = true);
         }
@@ -353,6 +399,21 @@ impl<'a> Screen<'a> {
         let mut seen = 0;
         for r in (0..self.rows.len()).rev() {
             if !self.blank(r) {
+                seen += 1;
+                if seen == n {
+                    return r;
+                }
+            }
+        }
+        0
+    }
+
+    /// The first row of the last `n` non-empty rows outside the input box (or the dialog in its
+    /// place, which may be taller than the box).
+    fn output_window_start(&self, n: usize) -> usize {
+        let mut seen = 0;
+        for r in (0..self.rows.len()).rev() {
+            if !self.blank(r) && !self.input[r] {
                 seen += 1;
                 if seen == n {
                     return r;
@@ -431,7 +492,7 @@ fn find_limit(
     now: i64,
     zone: &Zone,
 ) -> Option<(LimitHit, String)> {
-    let first = screen.window_start(WINDOW);
+    let first = screen.output_window_start(WINDOW);
     for r in (first..screen.rows.len()).rev() {
         if screen.blank(r) || screen.input[r] {
             continue;
@@ -450,6 +511,40 @@ fn find_limit(
         return Some((hit, text));
     }
     None
+}
+
+/// The limit met only by the session's background agents (AC-20): claude shows each failed
+/// agent's 429 as a result row (`⎿  Error: API Error: 429 You've hit your 5-hour limit · resets
+/// 7:10pm (…)`) and its main session may go back to its input box without a limit line of its
+/// own. Such a row is the agent's text, so it counts only together with the session's own
+/// validated report saying a window is used up ([`report_reset`]): the limit then lasts until
+/// that report's reset. A row ending in one of claude's limit messages after a `⎿` elbow, among
+/// the last [`WINDOW`] rows of output; codex has no such report and never hits here.
+fn agents_limit(
+    kind: Tool,
+    screen: &Screen<'_>,
+    report: Option<&Usage>,
+    now: i64,
+) -> Option<(LimitHit, String)> {
+    if !matches!(kind, Tool::Claude) {
+        return None;
+    }
+    let until = report_reset(report, now)?;
+    let first = screen.output_window_start(WINDOW);
+    (first..screen.rows.len())
+        .rev()
+        .filter(|&r| !screen.blank(r) && !screen.input[r])
+        .filter(|&r| screen.rows[r].trim_start().starts_with('⎿'))
+        .find_map(|r| {
+            let (_, text, _) = screen.message(r);
+            let at = text.find(CLAUDE_HEAD)?;
+            claude_limit(&text[at..])?;
+            let hit = LimitHit {
+                resets_at: Some(until),
+                sticky: false,
+            };
+            Some((hit, text[at..].to_string()))
+        })
 }
 
 /// A login screen instead of the tool's prompt, under the limit line's rules (SEC-26).
@@ -1238,8 +1333,13 @@ pub(crate) fn check(app: &mut App, now: Instant) -> bool {
         let screen = Screen::new(&rows, grid.cols);
         let typed = &s.limit_watch.typed_text;
         // What the user typed, echoed back, is never the tool's message (QC F1).
-        let hit = find_limit(kind, &screen, usage::now_secs(), Zone::local())
+        let secs = usage::now_secs();
+        let hit = find_limit(kind, &screen, secs, Zone::local())
             .filter(|(_, text)| !typed_has(typed, text))
+            .or_else(|| {
+                agents_limit(kind, &screen, s.usage.as_ref(), secs)
+                    .filter(|(_, text)| !typed_has(typed, text))
+            })
             .map(|(hit, _)| hit);
         let login = login_in(kind, &screen, typed);
         seen.push((i, Seen { hit, login }));

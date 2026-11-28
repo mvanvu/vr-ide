@@ -320,18 +320,17 @@ pub(crate) fn tick(app: &mut App, now: Instant) -> bool {
     changed
 }
 
-/// Session `i` hit its limit (a new event): with auto-switch on, a known id and a usable next
-/// account, its run is hung up and the switch begins; else a notice says why not, where the
-/// limit notice does not already.
+/// Session `i` hit its limit (a new event): with auto-switch on and a usable next account, its
+/// run is hung up and the switch begins, on the same conversation by id when the id is known and
+/// the history shared, else on a new conversation (AC-20; never the continue arguments, SEC-31);
+/// else a notice says why not, where the limit notice does not already.
 pub fn on_limit(app: &mut App, i: usize, now: Instant) {
     let Some(s) = app.ai.sessions.get_mut(i) else {
         return;
     };
-    // A session without the shared history has nothing to resume elsewhere (its start said so).
     if !s.auto_switch
         || s.switch.pending.is_some()
         || !s.running()
-        || !s.shared
         || spawn::resume_words(&s.tool).is_none()
     {
         return;
@@ -350,13 +349,9 @@ pub fn on_limit(app: &mut App, i: usize, now: Instant) {
         ));
         return;
     }
-    let Some(id) = s.session_id().map(str::to_string) else {
-        // A warning, so it stays after the limit warning it follows from.
-        app.warn(format!(
-            "{who}: session id not known; not switching accounts"
-        ));
-        return;
-    };
+    // Without the id, or without the shared history (its start said so), the conversation
+    // cannot go along: the next account still takes over, on a new one (AC-20).
+    let id = s.session_id().filter(|_| s.shared).map(str::to_string);
     if !room(s, now) {
         turn_off(app, i);
         return;
@@ -382,7 +377,7 @@ pub fn on_limit(app: &mut App, i: usize, now: Instant) {
     s.switch.pending = Some(Pending {
         from,
         until,
-        id: Some(id),
+        id,
         shared: true,
         manual: false,
         tried,
@@ -600,8 +595,8 @@ fn start(app: &mut App, i: usize, now: Instant) {
     }
     let id = p.id.clone();
     let started = super::find_tool(app, &tool_name).and_then(|tool| {
-        // The automatic switch always has the id; one chosen by hand without it starts a new
-        // conversation (D65; SEC-31: never the continue arguments).
+        // Without the id (or the shared history) a new conversation starts, chosen by hand (D65)
+        // or not (AC-20); SEC-31: never the continue arguments.
         let start = match id.as_deref() {
             Some(id) => spawn::Start::Id(id),
             None => spawn::Start::Mode(StartMode::New),
@@ -653,13 +648,17 @@ fn start(app: &mut App, i: usize, now: Instant) {
             }
             s.switch.times.push(now);
             let pid = s.tab.pid();
-            let text = match p.until {
+            let mut text = match p.until {
                 Some(t) => format!(
                     "switched from {from} to {target} ({from} limited until {})",
                     usage::reset_clock(t, usage::now_secs(), Zone::local()),
                 ),
                 None => format!("switched from {from} to {target}"),
             };
+            if id.is_none() {
+                // AC-20: the conversation could not go along (no id, or no shared history).
+                text.push_str(&format!("; new conversation, the old one stays on {from}"));
+            }
             p.phase = Phase::Starting {
                 pid,
                 since: now,
@@ -728,8 +727,10 @@ fn watch(app: &mut App, i: usize, now: Instant) -> bool {
         }
         Shown::Ready => {
             let typed = s.switch.typed;
+            // A new conversation has nothing to continue: nothing is typed into it.
+            let fresh = p.id.is_none();
             s.switch.pending = None;
-            if typed {
+            if typed || fresh {
                 return false;
             }
             let text = app.settings.ai_auto_switch_prompt.clone();

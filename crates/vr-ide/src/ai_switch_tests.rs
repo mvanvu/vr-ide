@@ -25,7 +25,9 @@ const PROMPT: &str = "Continue where you left off.";
 /// start, its end and every line it is sent in `log`, shows the idle input box (or a login
 /// screen for the accounts listed in `login`; for those in `trust` the text of the file
 /// `dialog.txt` above the input box), prints the limit line
-/// on `limit` (for the accounts in `limited`: after the continue prompt too). Accounts in `slow` end
+/// on `limit` (for the accounts in `limited`: after the continue prompt too). On `dialog` the
+/// limit line comes with claude 2.1.332's limit dialog under it (USER-7); on `agents` only a
+/// background agent's 429 row, then the input box again (AC-20). Accounts in `slow` end
 /// a second after the hang-up; those in `deaf` ignore it; those in `long` print 60 lines first
 /// (something to scroll back to).
 const AGENT: &str = r#"#!/bin/sh
@@ -47,6 +49,10 @@ while read cmd; do
   echo "got $acct $cmd" >> "$dir/log"
   case $cmd in
     limit) limit;;
+    dialog) limit; printf "     /upgrade to increase your usage limit.\n\n"; rule; printf " What do you want to do?\n\n"
+      printf " \342\235\257 1. Stop and wait for limit to reset\n   2. Upgrade your plan\n\n Enter to confirm\n";;
+    agents) printf "  \342\216\277  Error: API Error: 429 You've hit your 5-hour limit \302\267 resets 3pm\n"
+      printf "\342\217\272 Both review agents failed.\n"; rule; printf "\342\235\257 \n"; rule;;
     Continue*) printf 'GOT:%s\n' "$cmd"; if has limited; then limit; fi;;
     *) printf 'GOT:%s\n' "$cmd";;
   esac
@@ -324,6 +330,87 @@ fn switches_to_next_working_account_and_resumes() {
     );
 }
 
+/// The switch from session `i` on `work` to `personal` happened by itself: the same
+/// conversation resumed by id, and the continue prompt typed once with no key from the user.
+fn resumed_and_continued(e: &mut Env, i: usize, first: &str) {
+    let text = e.switched(i, Some("personal"));
+    assert!(text.contains(&format!("--base|--resume|{ID}|")), "{text}");
+    assert!(!text.contains("--continue"), "{text}");
+    wait_for(&e.app, i, |s| s.contains('❯'));
+    e.step(0);
+    e.step(1100);
+    wait_for(&e.app, i, |s| s.contains(&format!("GOT:{PROMPT}")));
+    for _ in 0..3 {
+        e.step(1100);
+    }
+    assert_eq!(
+        e.log(),
+        [
+            "start work".to_string(),
+            format!("got work {first}"),
+            "start personal".into(),
+            format!("got personal {PROMPT}"),
+        ]
+    );
+}
+
+/// USER-7, D79: claude 2.1.332 at a subscription limit puts its limit dialog (`What do you want
+/// to do?`, numbered choices) under the limit line in place of the input box; that screen is
+/// the limit event and the session moves on by itself.
+#[test]
+fn the_limit_dialog_switches_and_continues() {
+    let mut e = setup(&["work", "personal"]);
+    let i = e.open(Some("work"), Some(ID));
+    say(&e.app, i, "dialog");
+    wait_for(&e.app, i, |s| s.contains("Enter to confirm"));
+    e.step(0);
+    e.step(1100);
+    resumed_and_continued(&mut e, i, "dialog");
+    let until = e.known()["claude/work"].limited_until;
+    assert!(until.is_some_and(|t| t > usage::now_secs()), "{until:?}");
+}
+
+/// AC-20: only a background agent met the limit and the main session is back at its input box;
+/// with its own report at 100 % that is the limit event, until the report's reset.
+#[test]
+fn background_agents_at_the_limit_switch_and_continue() {
+    let mut e = setup(&["work", "personal"]);
+    let i = e.open(Some("work"), Some(ID));
+    let reset = usage::now_secs() + 3600;
+    e.app.ai.sessions[i].usage = Some(usage::Usage {
+        session_id: Some(ID.into()),
+        five_hour: Some(usage::Window {
+            used_percentage: 100.0,
+            resets_at: Some(reset),
+        }),
+        ..Default::default()
+    });
+    say(&e.app, i, "agents");
+    wait_for(&e.app, i, |s| s.contains("agents failed"));
+    e.step(0);
+    e.step(1100);
+    resumed_and_continued(&mut e, i, "agents");
+    assert_eq!(e.known()["claude/work"].limited_until, Some(reset));
+}
+
+/// AC-20 without the report at 100 %: a background agent's 429 row is the agent's text and
+/// switches nothing.
+#[test]
+fn background_agents_rows_alone_switch_nothing() {
+    let mut e = setup(&["work", "personal"]);
+    let i = e.open(Some("work"), Some(ID));
+    let pid = e.app.ai.sessions[i].tab.pid();
+    say(&e.app, i, "agents");
+    wait_for(&e.app, i, |s| s.contains("agents failed"));
+    e.step(0);
+    for _ in 0..4 {
+        e.step(1100);
+    }
+    assert_eq!(e.app.ai.sessions[i].tab.pid(), pid);
+    assert_eq!(e.account(i), Some("work"));
+    assert_eq!(e.log(), ["start work", "got work agents"]);
+}
+
 /// Review focus 2 (SEC-31): two tabs of one account in one folder; the limited one resumes its
 /// own id, the other one is not touched.
 #[test]
@@ -590,10 +677,12 @@ fn no_usable_account_names_each_reason() {
     drop(other_window);
 }
 
-/// AC-7, SEC-24: without an id, or with one that is not a canonical UUID, the limit is only
-/// noticed.
+/// AC-20 (revises AC-7), SEC-24: without an id, or with one that is not a canonical UUID, the
+/// next account still takes over, on a new conversation: the id is never passed on, neither are
+/// the continue arguments, a warning after the limit warning says the old conversation stays
+/// on the account left, and nothing is typed into the new run.
 #[test]
-fn no_session_id_notifies_only() {
+fn no_session_id_switches_to_a_new_conversation() {
     for id in [
         None,
         Some("--dangerously-skip-permissions"),
@@ -604,27 +693,36 @@ fn no_session_id_notifies_only() {
     ] {
         let mut e = setup(&["work", "personal"]);
         let i = e.open(Some("work"), id);
-        let pid = e.app.ai.sessions[i].tab.pid();
         e.limit(i);
-        for _ in 0..3 {
-            e.step(1100);
+        let text = e.switched(i, Some("personal"));
+        assert!(!text.contains("--resume"), "{id:?}: {text}");
+        assert!(!text.contains("--continue"), "{id:?}: {text}");
+        if let Some(id) = id {
+            assert!(!text.contains(id.trim()), "{text}");
         }
-        assert_eq!(e.app.ai.sessions[i].tab.pid(), pid, "{id:?}");
-        assert_eq!(e.account(i), Some("work"));
-        // FR-1 QP1: a warning after the limit warning it follows from, not an info notice put
-        // in front of it.
+        // FR-1 QP1: a warning after the limit warning it follows from.
         let notices = e.notices();
         let limit = notices
             .iter()
             .position(|n| n.contains("hit its usage limit"));
-        let unknown = "claude@work: session id not known; not switching accounts";
-        let at = notices.iter().position(|n| n == unknown);
+        let at = notices.iter().position(|n| {
+            n.starts_with("switched from claude@work to claude@personal")
+                && n.ends_with("; new conversation, the old one stays on claude@work")
+        });
         assert!(limit.is_some() && at.is_some() && limit < at, "{notices:?}");
         assert_eq!(
             e.app.notices[at.unwrap()].level,
             crate::app::NoticeLevel::Warning
         );
-        assert_eq!(e.log(), ["start work", "got work limit"]);
+        wait_for(&e.app, i, |s| s.contains('❯'));
+        for _ in 0..4 {
+            e.step(1100);
+        }
+        assert_eq!(
+            e.log(),
+            ["start work", "got work limit", "start personal"],
+            "nothing typed into the new conversation"
+        );
     }
 }
 
@@ -1245,29 +1343,34 @@ fn codex_switch_resumes_by_id() {
 }
 
 /// SEC-24, SEC-32: a thread id that is no canonical UUID (here an option codex would obey) is
-/// never kept, so the limit is a notice only.
+/// never kept nor passed on: the next account takes over on a new conversation (AC-20), without
+/// `resume` and its continue arguments.
 #[test]
 fn codex_forged_thread_id_is_not_resumed() {
     const FORGED: &str = "--dangerously-bypass-approvals-and-sandbox";
     let mut e = setup_codex(&["work", "personal"]);
     let i = e.open(Some("work"), None);
-    let pid = e.app.ai.sessions[i].tab.pid();
     e.codex_turn(i, FORGED);
     assert_eq!(e.app.ai.sessions[i].session_id(), None);
     e.limit(i);
-    // An info notice: read before the loop's clock runs past its 5 s.
+    e.until("switch", |app| {
+        app.ai.sessions[i].account.as_deref() == Some("personal")
+    });
+    let text = wait_for(&e.app, i, |s| s.contains("ACCT:personal"));
+    let argv = text
+        .lines()
+        .rfind(|l| l.starts_with("ARGV:"))
+        .unwrap_or_default();
+    assert!(!argv.contains(FORGED), "{argv}");
+    assert!(!argv.contains("resume"), "{argv}");
     assert!(
         e.notices()
-            .contains(&"codex@work: session id not known; not switching accounts".into()),
+            .iter()
+            .any(|n| n.ends_with("; new conversation, the old one stays on codex@work")),
         "{:?}",
         e.notices()
     );
-    for _ in 0..3 {
-        e.step(1100);
-    }
-    assert_eq!(e.app.ai.sessions[i].tab.pid(), pid);
-    assert_eq!(e.account(i), Some("work"));
-    assert_eq!(e.log().len(), 3, "{:?}", e.log());
+    assert_eq!(e.log().last().map(String::as_str), Some("start personal"));
 }
 
 /// A codex target showing its sign-in screen is not working: the next account is taken.

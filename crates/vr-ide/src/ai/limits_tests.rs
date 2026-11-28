@@ -413,6 +413,150 @@ fn the_input_box_is_ignored() {
     assert_eq!(hit("codex", &codex), None);
 }
 
+/// claude 2.1.332 at a subscription limit (USER-7): the limit line under a `⎿` elbow, its own
+/// dim rows under it, then the `/rate-limit-options` dialog it opens by itself in place of the
+/// input box: a top-only border (a plain rule), the title `What do you want to do?`, numbered
+/// choices (`Stop and wait for limit to reset`, `Wait here, then continue automatically at …`,
+/// `Upgrade your plan`, …) and its input guide. Layout from the binary: the dialog is the
+/// `borderStyle:"round"` box with only `borderTop`, titled by `Ye({title})`.
+fn claude_limit_dialog(transcript: &[&str], choices: &[&str]) -> Vec<String> {
+    let rule = "─".repeat(80);
+    let mut rows: Vec<String> = transcript.iter().map(|s| s.to_string()).collect();
+    rows.extend([
+        "".to_string(),
+        rule,
+        " What do you want to do?".into(),
+        "".into(),
+    ]);
+    for (n, c) in choices.iter().enumerate() {
+        let mark = if n == 0 { '❯' } else { ' ' };
+        rows.push(format!(" {mark} {}. {c}", n + 1));
+    }
+    rows.extend(["".to_string(), " Enter to confirm · Esc to cancel".into()]);
+    rows
+}
+
+const LIMIT_TAIL: &[&str] = &[
+    "⏺ Starting 3 background agents.",
+    "⏺ Agent(review A)",
+    "  ⎿  Error: API Error: 429 You've hit your 5-hour limit · resets 3pm (UTC)",
+    "  ⎿  You've hit your 5-hour limit · resets 3pm (UTC)",
+    "     /upgrade to increase your usage limit.",
+];
+
+/// USER-7, D79: the limit line followed by claude's own limit dialog is the limit event, with
+/// the dialog's choices few or many, and with an earlier rule higher up in the transcript.
+#[test]
+fn the_limit_dialog_under_the_line_is_a_hit() {
+    let three = [
+        "Stop and wait for limit to reset",
+        "Upgrade your plan",
+        "Wait here, then continue automatically at 3pm",
+    ];
+    let rows = claude_limit_dialog(LIMIT_TAIL, &three);
+    assert_eq!(hit("claude", &rows), reset(Some(at(27, 15, 0))));
+    let many = [
+        "Switch to Sonnet for this session",
+        "Continue now at lower priority",
+        "Add funds to continue with usage credits",
+        "Upgrade your plan",
+        "Wait here, then continue automatically at 3pm",
+        "Stop and wait for limit to reset",
+    ];
+    let rows = claude_limit_dialog(LIMIT_TAIL, &many);
+    assert_eq!(hit("claude", &rows), reset(Some(at(27, 15, 0))));
+    // A rule the agent drew earlier (a markdown `---`) is not the input box.
+    let mut earlier = vec!["● Plan:", "────────────────────", "● Step one."];
+    earlier.extend(LIMIT_TAIL);
+    let rows = claude_limit_dialog(&earlier, &three);
+    assert_eq!(hit("claude", &rows), reset(Some(at(27, 15, 0))));
+    // The input box drawn above the dialog.
+    let mut boxed = LIMIT_TAIL.to_vec();
+    boxed.extend(["", "────────────────────", "> ", "────────────────────"]);
+    let rows = claude_limit_dialog(&boxed, &three);
+    assert_eq!(hit("claude", &rows), reset(Some(at(27, 15, 0))));
+}
+
+/// SEC-26 still holds around the dialog: output after the line, a dialog without the line, or a
+/// title the agent printed without the dialog's rule is no hit.
+#[test]
+fn the_limit_dialog_alone_proves_nothing() {
+    let choices = ["Stop and wait for limit to reset", "Upgrade your plan"];
+    let went_on = claude_limit_dialog(
+        &[
+            "  ⎿  You've hit your 5-hour limit · resets 3pm (UTC)",
+            "",
+            "● Done. The tests pass.",
+        ],
+        &choices,
+    );
+    assert_eq!(hit("claude", &went_on), None);
+    let no_line = claude_limit_dialog(&["● Done. The tests pass."], &choices);
+    assert_eq!(hit("claude", &no_line), None);
+    let printed = [
+        "  ⎿  You've hit your 5-hour limit · resets 3pm (UTC)",
+        "",
+        "What do you want to do?",
+        " ❯ 1. Stop and wait for limit to reset",
+    ]
+    .map(String::from)
+    .to_vec();
+    assert_eq!(hit("claude", &printed), None);
+}
+
+fn report(used: f64, resets_at: Option<i64>) -> Usage {
+    Usage {
+        session_id: None,
+        five_hour: Some(usage::Window {
+            used_percentage: used,
+            resets_at,
+        }),
+        seven_day: None,
+        model: None,
+    }
+}
+
+fn agents_hit(rows: &[String], u: Option<&Usage>, cols: usize) -> Option<LimitHit> {
+    let refs: Vec<&str> = rows.iter().map(String::as_str).collect();
+    agents_limit(Tool::Claude, &Screen::new(&refs, cols), u, now()).map(|(hit, _)| hit)
+}
+
+/// AC-20: only the background agents met the limit and the main session is back at its input
+/// box: their 429 rows count together with the session's report saying the window is used up,
+/// and the limit lasts until that report's reset.
+#[test]
+fn background_agents_at_the_limit_with_a_full_report_hit() {
+    let rows = claude_screen(&[
+        "⏺ Agent(review A)",
+        "  ⎿  Error: API Error: 429 You've hit your 5-hour limit · resets",
+        "     3pm (UTC)",
+        "⏺ Both review agents failed; waiting for you.",
+    ]);
+    let until = at(27, 15, 0);
+    let full = report(100.0, Some(until));
+    assert_eq!(hit("claude", &rows), None, "no limit line of its own");
+    assert_eq!(agents_hit(&rows, Some(&full), 70), reset(Some(until)));
+    // Without the report the rows are only the agent's text (SEC-26).
+    assert_eq!(agents_hit(&rows, None, 70), None);
+    assert_eq!(
+        agents_hit(&rows, Some(&report(99.0, Some(until))), 70),
+        None
+    );
+    assert_eq!(agents_hit(&rows, Some(&report(100.0, None)), 70), None);
+    // A full report without any limit row on screen is not one either: the request that
+    // filled the window may have been answered.
+    let quiet = claude_screen(&["● Done. The tests pass."]);
+    assert_eq!(agents_hit(&quiet, Some(&full), 80), None);
+    // The text must be one of claude's messages after a result elbow.
+    let echoed = claude_screen(&["● You've hit your 5-hour limit · resets 3pm (UTC)"]);
+    assert_eq!(agents_hit(&echoed, Some(&full), 80), None);
+    let other = claude_screen(&["  ⎿  Error: You've hit your fast limit · resets in 5m"]);
+    assert_eq!(agents_hit(&other, Some(&full), 80), None);
+    let codex = [String::from("  ⎿  You've hit your 5-hour limit")];
+    let refs: Vec<&str> = codex.iter().map(String::as_str).collect();
+    assert!(agents_limit(Tool::Codex, &Screen::new(&refs, 80), Some(&full), now()).is_none());
+}
+
 /// Text the agent shows is matched by the same whole-line rule: only a line that is exactly the
 /// tool's message, after the tool's own markers, counts.
 #[test]
