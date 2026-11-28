@@ -1736,6 +1736,15 @@ fn browser_of(app: &App, i: usize) -> String {
     rest.split_once(']').unwrap().0.to_string()
 }
 
+/// The `BROWSER` a child without a launcher of its own sees: the caller's, except that an
+/// account's login launcher is dropped for it (SEC-38), as it is when the suite runs inside vr-ide.
+fn child_browser() -> String {
+    match std::env::var_os("BROWSER") {
+        Some(v) if !crate::ai::login::is_helper_browser(&v) => v.to_string_lossy().into_owned(),
+        _ => "unset".into(),
+    }
+}
+
 fn login_notices(app: &App) -> Vec<&str> {
     app.notices
         .iter()
@@ -1751,7 +1760,8 @@ fn claude_gets_browser_env() {
     use crate::ai::login;
     let (d, mut app, helper) = login_app();
     let state = app.ai.state_dir.clone().unwrap();
-    let inherited = std::env::var("BROWSER").unwrap_or_else(|_| "unset".into());
+    let own = std::env::var_os("BROWSER");
+    let inherited = child_browser();
     crate::ai::accounts::create(&state, "claude", "work").unwrap();
     let claude = app.settings.ai_tools[0].clone();
     let root = canonical(&d);
@@ -1773,8 +1783,8 @@ fn claude_gets_browser_env() {
     );
     assert_eq!(gemini, inherited, "only claude gets the launcher");
     assert_eq!(
-        std::env::var("BROWSER").unwrap_or_else(|_| "unset".into()),
-        inherited,
+        std::env::var_os("BROWSER"),
+        own,
         "never set in vr-ide's own environment"
     );
     if !login::ENABLED {
@@ -1810,7 +1820,7 @@ fn an_unusable_vr_ide_path_gives_no_browser_and_one_notice() {
         return;
     }
     let (d, mut app, _) = login_app();
-    let inherited = std::env::var("BROWSER").unwrap_or_else(|_| "unset".into());
+    let inherited = child_browser();
     for (i, odd) in ["a b", "a:b"].into_iter().enumerate() {
         let dir = d.path().join(odd);
         std::fs::create_dir(&dir).unwrap();

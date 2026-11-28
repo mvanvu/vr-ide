@@ -10,6 +10,7 @@
 | T7 | AI tab right-click: switch account + full usage | fe | T6 (shares ui/ai_view.rs) | crates/vr-ide/src/ui/ai_view.rs (tab bar menu), crates/vr-ide/src/ai/*.rs (switch reuse) + tests | ui | BASE, COST, AC-12, AC-13 | cargo test -p vr-ide ai; guard | waiting (T6: same file ai_view.rs) | 0 |
 | T8 | Keys: ctrl+shift+s/r scoped search/replace, space space go-to-file (no f1 alias), ctrl+i edit mode, context ctrl+w / ctrl+n | fe | T1 (app/commands files), T5 phase B (app key routing) | crates/vr-config/defaults/keymap.toml, crates/vr-ide/src/commands/{find.rs,search*,explorer.rs,terminal.rs}, read-mode space handling + tests (worktree) | ui | BASE, COST, AC-14, AC-15 | cargo test -p vr-ide -p vr-config related; guard | in progress | 0 |
 | T9 | Nested folder add asks Replace instead of refusing | fe | T1 (workspace.rs, commands/workspace.rs), T5 (picker add path) | crates/vr-ide/src/{workspace.rs,app_workspace.rs,commands/workspace.rs} + tests | ui | BASE, COST, AC-16 | cargo test -p vr-ide workspace; guard | waiting (T1 commit, T5) | 0 |
+| FR-2 | ai_tests BROWSER env tests independent of the caller's BROWSER | fe | T3 merged | crates/vr-ide/src/ai_tests.rs (main tree) | test | BASE, COST | env BROWSER=x cargo test -p vr-ide --lib ai_tests:: | done | 0 |
 | T4 | Docs: empty start, Add workspace, folder picker, folder step, welcome AI | fe | T1, T2, T3, T5 | README.md, docs/*.md | docs | BASE, AC-7 | sonnet reviewer | waiting (T1, T2, T3, T5) | 0 |
 
 ## Notes
@@ -34,7 +35,6 @@
 - 11:51 user: right-click AI tab → switch account (D14), new T7 after T6 (ai_view.rs chain T3 → T6 → T7 → T2). eta: ~15:15 (set 11:51, was ~14:45: T7 on the ai_view.rs chain)
 - 11:51 user: right-click also shows full usage (D15), folded into T7.
 - 11:54 T3 DONE gate ✓ (root cause in vr-term: alternate screen not kept on exit; 42 table rows, guard-line ok). Review (opus — reason: reader-thread lock/race in vr-term) + QC (sonnet, worktree) started. Window replay with real keys not possible (no key injector) → manual check for the user.
-- env-red: crates/vr-ide/src/ai_tests.rs claude_gets_browser_env, an_unusable_vr_ide_path_gives_no_browser_and_one_notice — fail when the shell inherits BROWSER from a running vr-ide (agents' shells do); owner: quick pass (sonnet) after T3 merges.
 - research: technical + risk lenses done; synthesis (opus) running.
 - 11:56 remote: user picked option 2 phased (D16–D19). Started: E1 env task (sonnet: cross toolchain), threat model R-TM (reviewer opus), remote plan R-P (planner on fable, case 4). Plan gate with the user before any R build task (> 8 tasks).
 - 11:57 verdict gate T3 QC ✓ QC_PASS (rule table ✓; real-claude replay by qc missed claude's double-press window — relies on dev's before/after files; window unverified (manual)).
@@ -70,3 +70,6 @@
 - 12:24 verdict gate T3 QC re-check 3 ✓ QC_PASS (alt_exit 10, marker 6, lib 31, ide 157). Waiting for the review re-check 3.
 - 12:25 verdict gate T3 review re-check 3 ✓ APPROVED (stated gap — local tab whose program is ssh directly — accepted as minor, in report). T3 done: committed cf04e0c on its branch, master merged in clean, merged into master 5af724a (--no-ff).
 - 12:25 T6 started (developer sonnet — theme/colours, worktree from 5af724a).
+- 12:26 monitor-last: 12:26 (5 notes, 0 run-fix, 0 plugin). Acting on note 5: FR-2 (sonnet, main tree, ai_tests.rs only) clears the env-red. Note 3: untracked team files go into the next team commit.
+- 12:30 FR-2 DONE (tests mirror the SEC-38 launcher rule; red with the real launcher value; guard ok). Review (sonnet) started. T8 at 199 turns → COST-8 reminder sent.
+- 12:30 verdict gate FR-2 review ✓ APPROVED (no findings; light tier, no qc). FR-2 done, committed; env-red cleared.
