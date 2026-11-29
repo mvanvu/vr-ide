@@ -894,7 +894,12 @@ vr-ide includes a dev team: Claude Code agents (leader, developer, reviewer, QC,
 plan, build, review and test a feature in your project. Start it with **AI: Start Team** in the
 command palette, or with `/team` (`/team @account` to pick the account). It needs the `claude`
 tool. No Claude plugin is installed or needed: the team ships inside vr-ide and works on every
-vr-ide AI account. Local windows only. Details: [docs/team.md](docs/team.md).
+vr-ide AI account. Local windows only; the native part is Linux only. In a project with a `.vr-team/` folder vr-ide also runs
+the team natively: the task board (JSON, rendered to markdown), scheduling, task worktrees and
+gated fast-forward merges, heavy-command slots shared with `run-heavy.sh`, headless workers, a
+team-wide account switch on a usage limit, and a Board tab and Agent tab (`Team: Show Board`,
+`Team: Show Agent`). Without it, or in a second vr-ide on the same repo, the team works as
+before. Details: [docs/team.md](docs/team.md).
 
 ## Window and terminal
 
