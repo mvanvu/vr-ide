@@ -448,6 +448,30 @@ fn detach(git: &TaskGit, oid: &Oid) -> Result<()> {
     Ok(())
 }
 
+/// `None` when the integration worktree is still on the gated merge `merged` with a clean
+/// tree, else what changed (a gate that commits, checks out or writes files there).
+fn integration_moved(git: &TaskGit, merged: &Oid) -> Result<Option<String>> {
+    let w = git.writer();
+    let mut what = Vec::new();
+    match w.integration_head()? {
+        Some(head) if head == *merged => {}
+        Some(head) => what.push(format!(
+            "the integration worktree HEAD moved from the gated merge {merged} to {head}"
+        )),
+        None => what.push(format!(
+            "the integration worktree HEAD is no longer on the gated merge {merged}"
+        )),
+    }
+    let changed = w.integration_status()?;
+    if !changed.is_empty() {
+        what.push(format!(
+            "the gates changed the integration worktree (tracked or untracked files): {}",
+            lifecycle::listed(&changed)
+        ));
+    }
+    Ok((!what.is_empty()).then(|| what.join("\n")))
+}
+
 /// [`detach`] after a failed build; its failure is reported with the result, not dropped.
 fn reset_note(git: &TaskGit, oid: &Oid) -> String {
     match detach(git, oid) {
@@ -656,23 +680,24 @@ fn run_steps(
             .into());
         }
         if let Err(e) = main_ready(git, &base, &merged) {
-            let _ = reset_note(git, &base);
-            return Err(e.into());
+            let note = reset_note(git, &base);
+            if note.is_empty() {
+                return Err(e.into());
+            }
+            return Err(LifecycleError::Refused(format!("{e}{note}")).into());
         }
         persist(boards, id, |m| {
             m.phase = PHASE_GATING.to_owned();
             m.gated = Some(merged.as_str().to_owned());
         })?;
         let gate = gates.run(&w.integration_path());
-        // A gate that changed the tree did not test the commit that would be fast-forwarded.
-        let changed = w.integration_status()?;
-        if !gate.passed || !changed.is_empty() {
+        // A gate that changed the tree or moved HEAD did not test the commit that would be
+        // fast-forwarded.
+        let moved = integration_moved(git, &merged)?;
+        if !gate.passed || moved.is_some() {
             let mut tail = gate.tail.clone();
-            if !changed.is_empty() {
-                tail.push_str(&format!(
-                    "\nthe gates changed the integration worktree (tracked or untracked files): {}",
-                    lifecycle::listed(&changed)
-                ));
+            if let Some(what) = &moved {
+                tail.push_str(&format!("\n{what}"));
             }
             // The merge is committed (detached) in the integration worktree; going back to
             // master drops it. Master never saw it.
@@ -694,6 +719,25 @@ fn run_steps(
         persist(boards, id, |m| m.phase = PHASE_GATED.to_owned())?;
         if w.branch_oid(git.main())? != base {
             continue;
+        }
+        // Last look right before master moves: the integration worktree must still hold the
+        // gated merge, clean, or the gate result does not prove the commit being landed.
+        if let Some(what) = integration_moved(git, &merged)? {
+            let tail = format!("{what}{}", reset_note(git, &base));
+            let hint = format!(
+                "something moved the integration worktree after the gates passed; nothing was \
+                 merged, master is unchanged; find what touched {} and call merge_task {id} again",
+                w.integration_path().display()
+            );
+            return fix(
+                boards,
+                id,
+                "integration worktree changed before the fast-forward",
+                &tail,
+                gate.log,
+                gate.ran,
+                hint,
+            );
         }
         match w.ff_only(git.main(), &merged) {
             Ok(()) => {
@@ -1599,6 +1643,138 @@ mod tests {
         };
         let out = merge_task(&git, &boards, "T1", &clean_gate).unwrap();
         assert!(matches!(out, MergeResult::Merged { .. }), "{out:?}");
+    }
+
+    #[test]
+    fn a_gate_that_moves_the_integration_head_fails_and_master_stays() {
+        let r = Repo::new();
+        let (git, boards) = open(&r);
+        let (s, _) = committed(&r, &git, &boards);
+        approve(&boards);
+        let before = master(&r);
+        // The gate passes and leaves a clean tree, but on a commit of its own.
+        let committing = |cwd: &Path| {
+            r.git(
+                cwd,
+                &[
+                    "-c",
+                    "user.name=gate",
+                    "-c",
+                    "user.email=gate@example.invalid",
+                    "commit",
+                    "--allow-empty",
+                    "-m",
+                    "made by the gate",
+                ],
+            );
+            assert_eq!(r.git(cwd, &["status", "--porcelain"]), "");
+            GateOutcome {
+                passed: true,
+                tail: "ok\n".into(),
+                log: None,
+                ran: vec!["guard".into()],
+            }
+        };
+        let out = merge_task(&git, &boards, "T1", &committing).unwrap();
+        let MergeResult::Fix { reason, tail, .. } = out else {
+            panic!("{out:?}");
+        };
+        assert_eq!(reason, "merge gate failed");
+        assert!(tail.contains("HEAD moved from the gated merge"), "{tail}");
+        assert_eq!(master(&r), before);
+        assert_eq!(row(&boards, "T1").status, "fix (merge gate failed)");
+        let integration = r.root.join(".claude/worktrees/_integration");
+        assert_eq!(r.git(&integration, &["status", "--porcelain"]), "");
+        assert_eq!(integration_head(&r), before);
+        // The row merges once the gate behaves.
+        r.write(&s.worktree, "src/a.rs", "a2\n\n");
+        git.commit_task(&boards, "T1", None).unwrap();
+        approve(&boards);
+        let ok = |_: &Path| GateOutcome {
+            passed: true,
+            tail: String::new(),
+            log: None,
+            ran: vec!["guard".into()],
+        };
+        let out = merge_task(&git, &boards, "T1", &ok).unwrap();
+        assert!(matches!(out, MergeResult::Merged { .. }), "{out:?}");
+    }
+
+    /// Board access that runs `touch` once, right after the row is saved as gated (the window
+    /// between the gates and the fast-forward).
+    struct TouchOnGated<F: Fn()> {
+        inner: Mutex<BoardStore>,
+        touch: F,
+        done: AtomicUsize,
+    }
+
+    impl<F: Fn()> Boards for TouchOnGated<F> {
+        fn with_board<T>(&self, f: impl FnOnce(&mut BoardStore) -> Result<T>) -> Result<T> {
+            let out = self.inner.with_board(f)?;
+            let gated = read_row(&self.inner, "T1")
+                .ok()
+                .and_then(|r| r.runtime.merge)
+                .is_some_and(|m| m.phase == PHASE_GATED);
+            if gated && self.done.fetch_add(1, Ordering::SeqCst) == 0 {
+                (self.touch)();
+            }
+            Ok(out)
+        }
+    }
+
+    #[test]
+    fn an_integration_worktree_changed_after_the_gates_refuses_the_fast_forward() {
+        fn integration_of(r: &Repo) -> PathBuf {
+            r.root.join(".claude/worktrees/_integration")
+        }
+        // A file changes, or HEAD moves to another commit with a clean tree.
+        fn file(r: &Repo) {
+            std::fs::write(integration_of(r).join("b.txt"), "late write\n").unwrap();
+        }
+        fn head(r: &Repo) {
+            r.git(&integration_of(r), &["checkout", "--detach", "HEAD^"]);
+        }
+        type Touch = fn(&Repo);
+        let cases: [(Touch, &str); 2] =
+            [(file, "b.txt"), (head, "HEAD moved from the gated merge")];
+        for (touch, expected) in cases {
+            let r = Repo::new();
+            let (git, inner) = open(&r);
+            committed(&r, &git, &inner);
+            approve(&inner);
+            let before = master(&r);
+            let boards = TouchOnGated {
+                inner,
+                touch: || touch(&r),
+                done: AtomicUsize::new(0),
+            };
+            let calls = AtomicUsize::new(0);
+            let out = merge_task(&git, &boards, "T1", &passing(&r, &calls)).unwrap();
+            let MergeResult::Fix {
+                reason, tail, hint, ..
+            } = out
+            else {
+                panic!("{out:?}");
+            };
+            assert!(boards.done.load(Ordering::SeqCst) > 0);
+            assert_eq!(
+                reason,
+                "integration worktree changed before the fast-forward"
+            );
+            assert!(tail.contains(expected), "{tail}");
+            assert!(hint.contains("master is unchanged"), "{hint}");
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            assert_eq!(master(&r), before);
+            let t1 = row(&boards.inner, "T1");
+            assert_eq!(
+                t1.status,
+                "fix (integration worktree changed before the fast-forward)"
+            );
+            assert_eq!(t1.runtime.merge.unwrap().phase, PHASE_FAILED);
+            // Restored: clean, on master.
+            assert_eq!(r.git(&integration_of(&r), &["status", "--porcelain"]), "");
+            assert_eq!(integration_head(&r), before);
+        }
     }
 
     #[test]
