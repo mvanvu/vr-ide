@@ -3134,3 +3134,154 @@ fn an_account_whose_limit_reset_is_switched_to() {
         );
     }
 }
+
+// ---- the team kind across a switch (T4b, AC-T3, SEC-T8, SEC-T11) -------------------------------
+
+impl Env {
+    /// A team session ("AI: Start Team") on `account` whose conversation id is `id`. The state
+    /// folder is made 0700 first, as vr-ide makes it (the team's copy refuses a looser one).
+    fn open_team(&mut self, account: Option<&str>, id: Option<&str>) -> usize {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&self.state, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let t = self.app.settings.ai_tools[0].clone();
+        let root = canonical(&self.d);
+        let (dir, lock) = crate::ai::team::ensure_locked(&self.state).unwrap();
+        crate::ai::spawn_kind(
+            &mut self.app,
+            &t,
+            account.map(str::to_string),
+            crate::ai::spawn::Start::Mode(StartMode::New),
+            &root,
+            Some("team".into()),
+            crate::ai::spawn::Kind::Team { plugin_dir: &dir },
+        )
+        .unwrap();
+        drop(lock);
+        let i = self.app.ai.sessions.len() - 1;
+        self.app.ai.sessions[i].usage = id.map(|id| usage::Usage {
+            session_id: Some(id.to_string()),
+            ..Default::default()
+        });
+        wait_for(&self.app, i, |s| s.contains("ACCT:"));
+        i
+    }
+
+    fn team_pair(&self) -> String {
+        let dir = self
+            .state
+            .join("team")
+            .join(crate::ai::team::hash_name())
+            .join("vr-team");
+        format!("--plugin-dir|{}|", dir.display())
+    }
+}
+
+/// AC-T3, SEC-T8, SEC-T11 (USER-7 A2 flow): a team tab at its limit moves to the next account
+/// as a team tab: the copy is checked off the UI thread, the run resumes the conversation by id
+/// with `--plugin-dir` and without the first prompt; the continue prompt is typed once as for
+/// any switch.
+#[test]
+fn a_team_tab_switches_with_the_plugin_dir_and_resumes_without_the_first_prompt() {
+    let mut e = setup(&["work", "personal"]);
+    let i = e.open_team(Some("work"), Some(ID));
+    let first = wait_for(&e.app, i, |s| s.contains("ACCT:work")).replace('\n', "");
+    assert!(first.contains(&e.team_pair()), "{first}");
+    assert!(
+        first.contains(&format!("|--|{}|", crate::ai::spawn::TEAM_PROMPT)),
+        "{first}"
+    );
+
+    e.limit(i);
+    let text = e.switched(i, Some("personal")).replace('\n', "");
+    let line = &text[text.rfind("ARGV:").unwrap()..];
+    assert!(
+        line.contains(&format!("{}--base|--resume|{ID}|", e.team_pair())),
+        "{line}"
+    );
+    assert!(!line.contains(crate::ai::spawn::TEAM_PROMPT), "{line}");
+    assert_eq!(line.matches("--plugin-dir").count(), 1, "{line}");
+    let s = &e.app.ai.sessions[i];
+    assert!(s.team, "still a team tab");
+    assert_eq!(e.app.ai.label(i), "team@personal");
+    assert!(e.app.ai.team_start.is_empty());
+    assert_eq!(crate::ai::restore::capture(&e.app).sessions[i].kind, "team");
+
+    wait_for(&e.app, i, |s| s.contains('❯'));
+    e.step(0);
+    e.step(1100);
+    wait_for(&e.app, i, |s| s.contains(&format!("GOT:{PROMPT}")));
+    for _ in 0..3 {
+        e.step(1100);
+    }
+    assert_eq!(
+        e.log(),
+        [
+            "start work".to_string(),
+            "got work limit".into(),
+            "start personal".into(),
+            format!("got personal {PROMPT}"),
+        ],
+        "the first prompt is never typed; the continue prompt once"
+    );
+}
+
+/// SEC-T11: a team tab whose conversation cannot go along (no id) falls back to a new team
+/// conversation on the next account: `--plugin-dir` and the first prompt again, nothing typed.
+#[test]
+fn a_team_tab_switching_without_an_id_starts_a_new_team_conversation_with_the_prompt() {
+    let mut e = setup(&["work", "personal"]);
+    let i = e.open_team(Some("work"), None);
+    e.limit(i);
+    let text = e.switched(i, Some("personal")).replace('\n', "");
+    let line = &text[text.rfind("ARGV:").unwrap()..];
+    let line = &line[..line.find("ACCT:").unwrap_or(line.len())];
+    assert!(line.contains(&e.team_pair()), "{line}");
+    assert!(
+        line.ends_with(&format!("|--|{}|", crate::ai::spawn::TEAM_PROMPT)),
+        "{line}"
+    );
+    assert!(
+        !line.contains("--resume") && !line.contains("--continue"),
+        "{line}"
+    );
+    assert!(e.app.ai.sessions[i].team);
+    wait_for(&e.app, i, |s| s.contains('❯'));
+    for _ in 0..4 {
+        e.step(1100);
+    }
+    assert_eq!(e.log(), ["start work", "got work limit", "start personal"]);
+}
+
+/// A team tab whose copy check fails at the switch: one notice, no run on the next account,
+/// and both holds go as for any failed switch start.
+#[test]
+fn a_team_tab_switch_with_an_unsafe_copy_fails_with_one_notice() {
+    let mut e = setup(&["work", "personal"]);
+    let i = e.open_team(Some("work"), Some(ID));
+    let real = e.d.path().join("team-real");
+    std::fs::rename(e.state.join("team"), &real).unwrap();
+    std::os::unix::fs::symlink(&real, e.state.join("team")).unwrap();
+    e.app.notices.clear();
+    e.limit(i);
+    e.until("the switch ends", |app| {
+        !app.ai.sessions[i].switch.busy() && app.ai.team_start.is_empty()
+    });
+    let failed: Vec<String> = e
+        .notices()
+        .into_iter()
+        .filter(|n| n.starts_with("AI: switch to"))
+        .collect();
+    assert_eq!(failed.len(), 1, "{:?}", e.notices());
+    assert!(
+        failed[0].starts_with("AI: switch to claude@personal failed: ")
+            && failed[0].contains("symbolic link"),
+        "{failed:?}"
+    );
+    assert!(
+        !e.log().contains(&"start personal".to_string()),
+        "{:?}",
+        e.log()
+    );
+    assert!(accounts::hold_exclusive(&e.state, "work").is_ok());
+    assert!(accounts::hold_exclusive(&e.state, "personal").is_ok());
+}

@@ -36,7 +36,7 @@ fn team_argv_new_conversation_has_the_plugin_dir_pair_first_and_the_prompt_last(
     );
     assert_eq!(
         args,
-        os(&["--plugin-dir", DIR, "--base", spawn::TEAM_PROMPT])
+        os(&["--plugin-dir", DIR, "--base", "--", spawn::TEAM_PROMPT])
     );
     assert_eq!(spawn::TEAM_PROMPT, "/vr-team:dev-team");
 }
@@ -109,7 +109,7 @@ fn notices(app: &App) -> Vec<String> {
 /// Loop passes until the copy check answered.
 fn settle(app: &mut App) {
     let deadline = Instant::now() + WAIT;
-    while app.ai.team_start.is_some() {
+    while !app.ai.team_start.is_empty() {
         assert!(Instant::now() < deadline, "the team start never answered");
         pass(app, Instant::now());
         std::thread::sleep(std::time::Duration::from_millis(10));
@@ -151,7 +151,7 @@ fn slash_team_starts_claude_with_the_plugin_dir_and_the_prompt_once() {
     let (_d, mut app, state) = team_app();
     typed(&mut app, "/team");
     assert!(
-        app.ai.team_start.is_some(),
+        !app.ai.team_start.is_empty(),
         "the check runs off the UI thread"
     );
     settle(&mut app);
@@ -161,7 +161,7 @@ fn slash_team_starts_claude_with_the_plugin_dir_and_the_prompt_once() {
     let pair = format!("--plugin-dir|{}|--base|", dir.display());
     assert!(argv.contains(&pair), "{argv}");
     assert!(
-        argv.ends_with(&format!("|{}|", spawn::TEAM_PROMPT)),
+        argv.ends_with(&format!("|--|{}|", spawn::TEAM_PROMPT)),
         "{argv}"
     );
     assert_eq!(argv.matches("--plugin-dir").count(), 1, "{argv}");
@@ -200,7 +200,7 @@ fn start_team_without_claude_gives_one_notice() {
         notices(&app),
         ["AI: Start Team needs a claude entry in ai_tools (settings.toml); nothing was started"]
     );
-    assert!(app.ai.sessions.is_empty() && app.ai.team_start.is_none());
+    assert!(app.ai.sessions.is_empty() && app.ai.team_start.is_empty());
     assert!(app.terminal.tabs.is_empty());
     assert!(!state.join("team").exists(), "no copy is written");
     assert!(crate::ai::team_start::start(&mut app, "").is_err());
@@ -221,7 +221,7 @@ fn start_team_with_claude_not_on_path_gives_one_notice() {
             missing.display()
         )]
     );
-    assert!(app.ai.sessions.is_empty() && app.ai.team_start.is_none());
+    assert!(app.ai.sessions.is_empty() && app.ai.team_start.is_empty());
 }
 
 /// T3 contract: another vr-ide's cleanup holds the lock → after at most 2 s one Busy notice and
@@ -253,6 +253,7 @@ fn start_team_while_cleanup_holds_the_lock_gives_one_busy_notice() {
         said,
         [
             "AI: Start Team: the team is already starting",
+            "AI: Start Team: checking the team copy…",
             "AI: Start Team: another vr-ide is removing old team copies; try again in a moment",
         ]
     );
@@ -281,7 +282,7 @@ fn slash_team_refuses_extra_words_and_unknown_accounts() {
             .unwrap_err()
             .starts_with("/team: account name: ")
     );
-    assert!(app.ai.sessions.is_empty() && app.ai.team_start.is_none());
+    assert!(app.ai.sessions.is_empty() && app.ai.team_start.is_empty());
     assert!(!state.join("team").exists());
 }
 
@@ -376,4 +377,362 @@ fn two_folders_ask_the_folder_then_start_the_team_there() {
     assert!(text.contains(&format!("CWD:{}", want.display())), "{text}");
     assert_ne!(want, canonical(&d));
     assert!(argv_of(&app, 0).contains(&format!("--plugin-dir|{}|", copy_dir(&state).display())));
+}
+
+// ---- T4b: the team kind across restart, restore and the pickers (AC-T3, SEC-T8, SEC-T9, SEC-T11)
+
+const ID: &str = "0b0c3a52-6f0e-4a8e-9f61-2d7e2f6c1a11";
+
+/// Rider of the T4a review: an option of the user's `args` that takes several values
+/// (claude's `--add-dir <directories...>`) must not take the first prompt as one more value:
+/// `--` ends the options right before it.
+#[test]
+fn team_argv_puts_the_prompt_after_a_double_dash_so_a_variadic_option_cannot_take_it() {
+    let mut args = os(&["--add-dir", "/data", "--allowedTools", "Bash"]);
+    spawn::kind_args(
+        "claude",
+        team_kind(Path::new(DIR)),
+        Start::Mode(StartMode::New),
+        &mut args,
+    );
+    assert_eq!(
+        args,
+        os(&[
+            "--plugin-dir",
+            DIR,
+            "--add-dir",
+            "/data",
+            "--allowedTools",
+            "Bash",
+            "--",
+            spawn::TEAM_PROMPT
+        ])
+    );
+    // A start by id has no prompt, so no `--` either.
+    let mut args = os(&["--add-dir", "/data", "--resume", ID]);
+    spawn::kind_args(
+        "claude",
+        team_kind(Path::new(DIR)),
+        Start::Id(ID),
+        &mut args,
+    );
+    assert!(!args.contains(&OsString::from("--")), "{args:?}");
+}
+
+/// A claude that prints its arguments (`RAN:a|b|`) and exits at once; with a statusLine helper
+/// so that a run by id that ends without a report counts as refused (the fresh restart).
+fn quick_team_app() -> (tempfile::TempDir, App, PathBuf) {
+    let (d, mut app, state) = team_app();
+    let quick = crate::ai_tests::script(
+        d.path(),
+        "quick",
+        "#!/bin/sh\nprintf RAN:; printf '%s|' \"$@\"; echo\n",
+    );
+    app.settings.ai_tools[0] = tool("claude", &quick, true);
+    app.ai.usage_exe = Some(crate::ai_tests::script(
+        d.path(),
+        "helper",
+        "#!/bin/sh\nexit 0\n",
+    ));
+    (d, app, state)
+}
+
+/// The `RAN:` line of session `i` once its run has exited, joined across the wrapping.
+fn ran(app: &App, i: usize) -> String {
+    crate::ai_tests::wait_exit(app, i);
+    let text = wait_for(app, i, |s| s.contains("RAN:")).replace('\n', "");
+    let at = text.find("RAN:").unwrap();
+    text[at..].trim_end().to_string()
+}
+
+/// AC-T3, SEC-T8, SEC-T11: Enter on an exited team tab checks the copy off the UI thread and
+/// starts again with `--plugin-dir`: on the known conversation by id without the prompt; after
+/// that resume was refused (fresh restart) on a new conversation with the prompt again.
+#[test]
+fn enter_restart_of_a_team_tab_keeps_the_plugin_dir_and_sends_the_prompt_only_when_fresh() {
+    let (_d, mut app, state) = quick_team_app();
+    let dir = copy_dir(&state);
+    let pair = format!("--plugin-dir|{}|", dir.display());
+    let prompt = format!("|--|{}|", spawn::TEAM_PROMPT);
+    typed(&mut app, "/team");
+    settle(&mut app);
+    let first = ran(&app, 0);
+    assert!(first.contains(&pair) && first.ends_with(&prompt), "{first}");
+    assert!(app.ai.sessions[0].team);
+
+    // Its conversation id is known: Enter resumes it by id, the prompt is not sent again.
+    app.ai.sessions[0].usage = Some(crate::ai::usage::Usage {
+        session_id: Some(ID.into()),
+        ..Default::default()
+    });
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.ai.team_start.len(), 1, "checked off the UI thread");
+    // A second Enter while the check waits starts nothing more.
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.ai.team_start.len(), 1);
+    settle(&mut app);
+    let resumed = ran(&app, 0);
+    assert!(resumed.contains(&pair), "{resumed}");
+    assert!(resumed.ends_with(&format!("|--resume|{ID}|")), "{resumed}");
+    assert!(!resumed.contains(spawn::TEAM_PROMPT), "{resumed}");
+    assert_eq!(resumed.matches("--plugin-dir").count(), 1, "{resumed}");
+    assert!(lock_free(&state));
+
+    // That run ended without a report: the resume was refused, the next start is fresh.
+    press(&mut app, KeyCode::Enter);
+    settle(&mut app);
+    let fresh = ran(&app, 0);
+    assert!(fresh.contains(&pair) && fresh.ends_with(&prompt), "{fresh}");
+    assert!(!fresh.contains("--resume") && !fresh.contains("--continue"));
+    let s = &app.ai.sessions[0];
+    assert!(s.team && s.mode == StartMode::New);
+    assert_eq!(app.ai.sessions.len(), 1, "the same tab");
+    assert!(lock_free(&state));
+}
+
+/// AC-T7, SEC-T10: Enter on an ordinary tab with the same state folder gets neither, and no
+/// copy check runs for it.
+#[test]
+fn enter_restart_of_an_ordinary_tab_gets_no_plugin_dir() {
+    let (_d, mut app, _state) = quick_team_app();
+    crate::ai::open_tool(&mut app, "claude").unwrap();
+    ran(&app, 0);
+    press(&mut app, KeyCode::Enter);
+    assert!(app.ai.team_start.is_empty());
+    let again = ran(&app, 0);
+    assert!(
+        !again.contains("--plugin-dir") && !again.contains("vr-team"),
+        "{again}"
+    );
+    assert!(!app.ai.sessions[0].team);
+}
+
+/// One copy check failing on Enter-restart gives its one notice; the tab stays exited.
+#[test]
+fn enter_restart_of_a_team_tab_with_an_unsafe_copy_gives_one_notice() {
+    let (d, mut app, state) = quick_team_app();
+    typed(&mut app, "/team");
+    settle(&mut app);
+    ran(&app, 0);
+    // The team folder is now a symbolic link (SEC-T1): the check refuses it.
+    let real = d.path().join("team-real");
+    std::fs::rename(state.join("team"), &real).unwrap();
+    std::os::unix::fs::symlink(&real, state.join("team")).unwrap();
+    app.notices.clear();
+    press(&mut app, KeyCode::Enter);
+    settle(&mut app);
+    let said = notices(&app);
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains("symbolic link"), "{said:?}");
+    assert!(!app.ai.sessions[0].running());
+}
+
+/// A saved tab.
+fn saved(
+    root: &Path,
+    kind: &str,
+    id: &str,
+    tool: &str,
+    account: &str,
+) -> crate::session::AiSession {
+    crate::session::AiSession {
+        tool: tool.into(),
+        account: account.into(),
+        folder: root.to_path_buf(),
+        label: if kind == "team" {
+            "team".into()
+        } else {
+            String::new()
+        },
+        session_id: id.into(),
+        kind: kind.into(),
+    }
+}
+
+/// AC-T3, SEC-T8, SEC-T9, SEC-T11: a saved team tab reopens as a team tab at its place, after
+/// a copy check off the UI thread (meanwhile the session file still holds it): by id without
+/// the prompt. Ordinary tabs and a tab whose kind is not "team" get no `--plugin-dir`.
+#[test]
+fn restore_reopens_a_team_tab_with_the_plugin_dir_and_by_id_without_the_prompt() {
+    let (d, mut app, state) = team_app();
+    let root = canonical(&d);
+    let section = crate::session::AiSection {
+        shown: true,
+        width: None,
+        sessions: vec![
+            saved(&root, "", "", "claude", ""),
+            saved(&root, "team", ID, "claude", ""),
+            saved(&root, "x", "", "claude", ""),
+            // Only claude runs as the team (SEC-T12).
+            saved(&root, "team", "", "gemini", ""),
+        ],
+    };
+    crate::ai::restore::restore(&mut app, &section);
+    assert_eq!(app.ai.sessions.len(), 3, "{:?}", notices(&app));
+    assert_eq!(app.ai.team_start.len(), 1, "checked off the UI thread");
+    assert!(app.ai.visible);
+    // While it waits, the session file keeps it at its place, as read.
+    let now = crate::ai::restore::capture(&app);
+    assert_eq!(now.sessions.len(), 4);
+    assert_eq!(now.sessions[1], section.sessions[1]);
+    settle(&mut app);
+    assert_eq!(app.ai.sessions.len(), 4, "{:?}", notices(&app));
+    let dir = copy_dir(&state);
+    for i in [0, 2, 3] {
+        let argv = argv_of(&app, i);
+        assert!(
+            !argv.contains("--plugin-dir") && !argv.contains("vr-team"),
+            "{i}: {argv}"
+        );
+        assert!(!app.ai.sessions[i].team);
+    }
+    let argv = argv_of(&app, 1);
+    assert!(app.ai.sessions[1].team);
+    assert!(
+        argv.contains(&format!(
+            "--plugin-dir|{}|--base|--resume|{ID}|",
+            dir.display()
+        )),
+        "{argv}"
+    );
+    assert!(!argv.contains(spawn::TEAM_PROMPT), "{argv}");
+    assert_eq!(app.ai.label(1), "team");
+    assert!(lock_free(&state));
+    // Written back: the team tab as a team tab, the others ordinary.
+    let kinds: Vec<String> = crate::ai::restore::capture(&app)
+        .sessions
+        .iter()
+        .map(|s| s.kind.clone())
+        .collect();
+    assert_eq!(kinds, ["", "team", "", ""]);
+}
+
+/// SEC-T11: a saved team tab whose conversation cannot be resumed (no id, and claude has named
+/// accounts, so `--continue` could open another account's) starts a new team conversation with
+/// the first prompt again.
+#[test]
+fn restore_of_a_team_tab_without_an_id_falls_back_to_new_with_the_prompt() {
+    let (d, mut app, state) = team_app();
+    crate::ai::accounts::create(&state, "claude", "work").unwrap();
+    let root = canonical(&d);
+    let section = crate::session::AiSection {
+        shown: true,
+        width: None,
+        sessions: vec![saved(&root, "team", "", "claude", "work")],
+    };
+    crate::ai::restore::restore(&mut app, &section);
+    assert!(app.ai.sessions.is_empty() && app.ai.visible);
+    settle(&mut app);
+    assert_eq!(app.ai.sessions.len(), 1, "{:?}", notices(&app));
+    let argv = argv_of(&app, 0);
+    assert!(
+        argv.contains(&format!("--plugin-dir|{}|", copy_dir(&state).display())),
+        "{argv}"
+    );
+    assert!(
+        argv.ends_with(&format!("|--|{}|", spawn::TEAM_PROMPT)),
+        "{argv}"
+    );
+    assert!(!argv.contains("--continue"), "{argv}");
+    assert_eq!(app.ai.label(0), "team@work");
+    assert!(
+        notices(&app).contains(
+            &"claude@work: conversation id not known; started a new conversation".to_string()
+        ),
+        "{:?}",
+        notices(&app)
+    );
+}
+
+/// A saved team tab whose copy check fails is not reopened (one notice) and not written back.
+#[test]
+fn restore_of_a_team_tab_with_an_unsafe_copy_gives_one_notice() {
+    let (d, mut app, state) = team_app();
+    let elsewhere = d.path().join("elsewhere");
+    std::fs::create_dir(&elsewhere).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, state.join("team")).unwrap();
+    let root = canonical(&d);
+    let section = crate::session::AiSection {
+        shown: true,
+        width: None,
+        sessions: vec![saved(&root, "team", ID, "claude", "")],
+    };
+    app.notices.clear();
+    crate::ai::restore::restore(&mut app, &section);
+    settle(&mut app);
+    let said = notices(&app);
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(
+        said[0].starts_with("Not reopened: claude (") && said[0].contains("symbolic link"),
+        "{said:?}"
+    );
+    assert!(app.ai.sessions.is_empty());
+    assert!(crate::ai::restore::capture(&app).sessions.is_empty());
+    assert_eq!(
+        std::fs::read_dir(&elsewhere).unwrap().count(),
+        0,
+        "nothing written there"
+    );
+}
+
+/// Rider of the T4a review: a workspace replace that removes the team picker's folder rebuilds
+/// it as a team picker (Enter there still starts the team).
+#[test]
+fn a_rebuilt_team_picker_stays_a_team_picker() {
+    let (d, mut app, state) = team_app();
+    crate::ai::accounts::create(&state, "claude", "work").unwrap();
+    let root = canonical(&d);
+    let sub = root.join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    app.run_command("ai.start_team", CmdArgs::None);
+    assert_eq!(
+        app.ai.picker.as_ref().expect("the team picker").folder,
+        root
+    );
+    // Its folder `sub` replaces the root (D31): the picker's folder leaves the workspace.
+    app.answer_replace_nested(sub.clone());
+    assert_eq!(app.workspace.paths(), std::slice::from_ref(&sub));
+    let p = app.ai.picker.as_ref().expect("rebuilt");
+    assert_eq!(p.folder, sub, "rebuilt for the new roots");
+    assert!(p.team, "still the team picker");
+    assert!(p.rows.iter().all(|r| match r {
+        crate::ai::picker::Row::Header { tool }
+        | crate::ai::picker::Row::Add { tool }
+        | crate::ai::picker::Row::Choice { tool, .. } => tool == "claude",
+    }));
+}
+
+/// Rider of the T4a review: `+ Add account…` in the team picker makes the account and opens
+/// its sign-in; the notice says to start the team on it by name.
+#[test]
+fn add_account_from_the_team_picker_says_how_to_start_the_team_on_it() {
+    let (d, mut app, state) = team_app();
+    crate::ai::accounts::create(&state, "claude", "work").unwrap();
+    // The login runs claude's own sign-in: the quick agent stands in for it.
+    let quick = crate::ai_tests::script(d.path(), "quick", "#!/bin/sh\nexit 0\n");
+    app.settings.ai_tools[0] = tool("claude", &quick, true);
+    app.run_command("ai.start_team", CmdArgs::None);
+    let p = app.ai.picker.as_ref().expect("the team picker");
+    let add = p
+        .rows
+        .iter()
+        .position(|r| matches!(r, crate::ai::picker::Row::Add { .. }))
+        .expect("+ Add account…");
+    while app.ai.picker.as_ref().unwrap().selected != add {
+        press(&mut app, KeyCode::Down);
+    }
+    press(&mut app, KeyCode::Enter);
+    for c in "home".chars() {
+        press(&mut app, KeyCode::Char(c));
+    }
+    app.notices.clear();
+    press(&mut app, KeyCode::Enter);
+    let said = notices(&app);
+    assert!(
+        said.iter()
+            .any(|n| n.starts_with("Account home created: ")
+                && n.ends_with(", then run /team @home")),
+        "{said:?}"
+    );
+    assert!(app.ai.sessions.is_empty() && app.ai.team_start.is_empty());
 }

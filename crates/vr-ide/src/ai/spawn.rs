@@ -104,8 +104,10 @@ pub enum Kind<'a> {
 
 /// `args` (the tool's words for `start`) for a session of `kind`. A team session of claude
 /// gets `--plugin-dir <dir>` as two elements in front (SEC-T8). It gets [`TEAM_PROMPT`] as the
-/// last word only on a new conversation, never on a start by id or a continue (SEC-T11). An
-/// ordinary session (SEC-T10), or any tool not named claude (SEC-T12), keeps `args` as they are.
+/// last word only on a new conversation, never on a start by id or a continue (SEC-T11), after
+/// `--`: an option of the user's `args` that takes several values (claude's `--add-dir <dirs...>`)
+/// would otherwise read the prompt as one more value. An ordinary session (SEC-T10), or any tool
+/// not named claude (SEC-T12), keeps `args` as they are.
 pub fn kind_args(tool: &str, kind: Kind<'_>, start: Start<'_>, args: &mut Vec<OsString>) {
     let Kind::Team { plugin_dir } = kind else {
         return;
@@ -121,6 +123,7 @@ pub fn kind_args(tool: &str, kind: Kind<'_>, start: Start<'_>, args: &mut Vec<Os
         ],
     );
     if start == Start::Mode(StartMode::New) {
+        args.push(OsString::from("--"));
         args.push(OsString::from(TEAM_PROMPT));
     }
 }

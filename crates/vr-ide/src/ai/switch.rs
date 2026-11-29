@@ -39,6 +39,7 @@
 //! read for its sign-in screen and never gets the continue prompt: the notice says to type.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use super::accounts::AccountLock;
@@ -150,7 +151,7 @@ impl State {
         matches!(
             self.pending,
             Some(Pending {
-                phase: Phase::Ending { .. },
+                phase: Phase::Ending { .. } | Phase::Ensuring { .. },
                 ..
             })
         )
@@ -182,6 +183,19 @@ struct Pending {
     /// left.
     skipped: Vec<(Option<String>, Skip)>,
     phase: Phase,
+}
+
+impl Pending {
+    /// Its phase, moved out to be acted on; the switch sets the next one (or ends).
+    fn take_phase(&mut self) -> Phase {
+        std::mem::replace(
+            &mut self.phase,
+            Phase::Ensuring {
+                to: None,
+                lock: None,
+            },
+        )
+    }
 }
 
 /// Why an account was not switched to.
@@ -227,6 +241,12 @@ enum Phase {
         lock: Option<AccountLock>,
         since: Instant,
         killed: Option<Instant>,
+    },
+    /// The old run of a team tab has exited; `to` (held by `lock`) starts once the team's copy
+    /// is checked, off the UI thread ([`super::team_start::check`], [`ensured`]).
+    Ensuring {
+        to: Option<String>,
+        lock: Option<AccountLock>,
     },
     /// The new run (`pid`) is starting; `read`: the output its screen was last read after.
     Starting {
@@ -890,9 +910,72 @@ fn start(app: &mut App, i: usize, now: Instant) {
     let Some(mut p) = s.switch.pending.take() else {
         return;
     };
-    let Phase::Ending { to, lock, .. } = p.phase else {
+    let Phase::Ending { to, lock, .. } = p.take_phase() else {
         return;
     };
+    if !s.team {
+        run(app, i, now, p, to, lock, spawn::Kind::Ordinary);
+        return;
+    }
+    // A team tab stays one on the next account (AC-T3): its copy is checked first.
+    let serial = s.serial;
+    p.phase = Phase::Ensuring { to, lock };
+    s.switch.pending = Some(p);
+    if let Err(e) = super::team_start::check(app, super::team_start::Then::Switch { serial }) {
+        ensured(app, serial, now, Err(e));
+    }
+}
+
+/// The copy check for the switch of team tab `serial` answered: the run on the next account
+/// starts on that copy, or the switch fails with the check's notice and both holds go, as for
+/// any start that fails. A tab closed meanwhile, or whose switch was dropped, is left alone.
+pub(crate) fn ensured(app: &mut App, serial: u64, now: Instant, dir: Result<&Path, String>) {
+    let Some(i) = app.ai.sessions.iter().position(|s| s.serial == serial) else {
+        return;
+    };
+    let s = &mut app.ai.sessions[i];
+    let Some(mut p) = s.switch.pending.take() else {
+        return;
+    };
+    if !matches!(p.phase, Phase::Ensuring { .. }) {
+        // Another phase is not this check's: it stays as it was.
+        s.switch.pending = Some(p);
+        return;
+    }
+    let Phase::Ensuring { to, lock } = p.take_phase() else {
+        return;
+    };
+    match dir {
+        Ok(dir) => run(
+            app,
+            i,
+            now,
+            p,
+            to,
+            lock,
+            spawn::Kind::Team { plugin_dir: dir },
+        ),
+        Err(e) => {
+            s.account_lock = None;
+            drop(lock);
+            let target = usage::account_name(&s.tool, to.as_deref());
+            app.error(format!("AI: switch to {target} failed: {e}"));
+            app.dirty = true;
+        }
+    }
+}
+
+/// The run on `to` goes into the tab of session `i` as `kind`, on the conversation of `p`.
+fn run(
+    app: &mut App,
+    i: usize,
+    now: Instant,
+    mut p: Pending,
+    to: Option<String>,
+    lock: Option<AccountLock>,
+    kind: spawn::Kind<'_>,
+) {
+    let s = &mut app.ai.sessions[i];
     let (tool_name, root) = (s.tool.clone(), s.root.clone());
     // The tracker goes on with the new run (the old one's exit paused it).
     if let Some(c) = &s.changes {
@@ -906,17 +989,10 @@ fn start(app: &mut App, i: usize, now: Instant) {
             Some(id) => spawn::Start::Id(id),
             None => spawn::Start::Mode(StartMode::New),
         };
-        // TODO(T4b): a team tab keeps its kind here (the resume on the next account keeps
-        // --plugin-dir and does not send the prompt again); T4a starts every switch as ordinary.
-        super::start_program(
-            app,
-            &tool,
-            to.as_deref(),
-            start,
-            &root,
-            spawn::Kind::Ordinary,
-        )
-        .map(|r| (r, start.mode()))
+        // A team tab keeps `--plugin-dir`; the first prompt goes again only when a new
+        // conversation starts (SEC-T8, SEC-T11).
+        super::start_program(app, &tool, to.as_deref(), start, &root, kind)
+            .map(|r| (r, start.mode()))
     });
     let s = &mut app.ai.sessions[i];
     let target = usage::account_name(&tool_name, to.as_deref());

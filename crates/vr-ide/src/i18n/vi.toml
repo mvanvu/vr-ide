@@ -834,3 +834,5 @@ err_busy = "AI: Khởi động nhóm: một vr-ide khác đang xóa các bản s
 err_failed = "AI: Khởi động nhóm: việc kiểm tra bản sao nhóm dừng mà không có kết quả; chưa chạy gì"
 err_thread = "AI: Khởi động nhóm: không tạo được luồng: {error}"
 start_failed = "AI: Khởi động nhóm: {error}"
+starting = "AI: Khởi động nhóm: đang kiểm tra bản sao nhóm…"
+account_added = "Đã tạo tài khoản {name}: {hint}, sau đó chạy /team @{name}"

@@ -838,3 +838,5 @@ err_busy = "AI: Start Team: another vr-ide is removing old team copies; try agai
 err_failed = "AI: Start Team: the team copy check stopped without an answer; nothing was started"
 err_thread = "AI: Start Team: cannot start a thread: {error}"
 start_failed = "AI: Start Team: {error}"
+starting = "AI: Start Team: checking the team copy…"
+account_added = "Account {name} created: {hint}, then run /team @{name}"
