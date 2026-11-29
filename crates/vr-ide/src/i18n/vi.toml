@@ -720,3 +720,16 @@ short_tag = "tab ({n})"
 common = "Đã điền phần chung: {names}"
 keys = "tab kế tiếp  shift+tab trước  enter chọn  esc quay lại {back}"
 files_in = "tệp trong {dir} (thư mục không gian làm việc của tệp đang mở)"
+
+# Terminals of an SSH workspace (R24).
+[remote_term]
+lost_long = " [đã kết thúc: mất kết nối] — Enter để chạy lại, {close_key} để đóng"
+lost_mid = " mất kết nối · Enter chạy lại · {close_key} đóng"
+lost_short = " mất kết nối · Enter · {close_key}"
+tab_lost = " [mất kết nối]"
+not_connected = "chưa kết nối tới {host}: nhấn Enter lại khi đã có kết nối"
+start_failed = "vr-ide: không khởi động được shell trên máy chủ: {reason}"
+local_refused = "không chạy chương trình trên máy này trong không gian làm việc SSH"
+paste_too_big = "không gửi đoạn dán lớn hơn {kib} KiB tới cửa sổ dòng lệnh trên máy chủ; hãy dán từng phần"
+quit_one = "1 cửa sổ dòng lệnh trên máy chủ vẫn đang chạy; thoát sẽ kết thúc nó."
+quit_many = "{n} cửa sổ dòng lệnh trên máy chủ vẫn đang chạy; thoát sẽ kết thúc chúng."
