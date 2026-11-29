@@ -346,6 +346,10 @@ pub struct AiPanel {
     /// Saved team tabs whose copy check stayed busy at reopen (another vr-ide's cleanup):
     /// kept in the session file at their place for the next start ([`restore::capture`]).
     pub(crate) restore_kept: Vec<team_start::Reopen>,
+    /// The team view of the session file while saved team tabs wait for their copy check
+    /// (AC-O9): reopened once none waits, so the tab they add does not move the panel off it,
+    /// and kept in the session file meanwhile ([`restore::capture_view`]).
+    pub(crate) restore_view: Option<crate::session::TeamView>,
     /// The server's AI tools as last asked (an SSH workspace, R25).
     pub(crate) remote_tools: remote::Lookup,
 }
@@ -399,6 +403,7 @@ impl AiPanel {
             pending_add: None,
             team_start: Vec::new(),
             restore_kept: Vec::new(),
+            restore_view: None,
             remote_tools: Default::default(),
         }
     }

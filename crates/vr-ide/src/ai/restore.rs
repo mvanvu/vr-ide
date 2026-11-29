@@ -68,7 +68,14 @@ pub fn capture(app: &App) -> AiSection {
 /// The team view the panel shows, as the session keeps it: kind and task ID only (P2-15).
 /// A remote window keeps none.
 pub fn capture_view(app: &App) -> Option<session::TeamView> {
-    if app.is_remote() || !super::board_tab::shown(app) {
+    if app.is_remote() {
+        return None;
+    }
+    // Still waiting for the saved team tabs: kept as it was read (AC-O9).
+    if let Some(view) = &app.ai.restore_view {
+        return Some(view.clone());
+    }
+    if !super::board_tab::shown(app) {
         return None;
     }
     let tab = app.ai.board.as_ref()?;
@@ -125,7 +132,13 @@ pub fn from_session(app: &mut App) {
         restore(app, &state);
     }
     if let Some(view) = session::take_restored_view(app) {
-        restore_view(app, &view);
+        // A saved team tab reopens later, after its copy check; the tab it then adds would move
+        // the panel off a view opened now, which would be dropped (QC D3). The view waits.
+        if waiting(app) > 0 {
+            app.ai.restore_view = Some(view);
+        } else {
+            restore_view(app, &view);
+        }
     }
     // What could not be reopened is not written back.
     let now = capture(app);
@@ -302,6 +315,28 @@ pub(crate) const BUSY_TRIES: u8 = 2;
 /// A busy answer is passing (another vr-ide's cleanup, or this one's at start, holds the lock):
 /// the check runs once more, then the tab stays in the session file for the next start.
 pub(crate) fn reopened(
+    app: &mut App,
+    job: team_start::Reopen,
+    dir: Result<&Path, String>,
+    busy: bool,
+) {
+    reopen_saved(app, job, dir, busy);
+    view_after_wait(app);
+}
+
+/// The saved team view, once no saved team tab waits for its check any more (each one reopened,
+/// was refused or was kept for the next start): it opens over the panel as it is now.
+fn view_after_wait(app: &mut App) {
+    if waiting(app) > 0 {
+        return;
+    }
+    if let Some(view) = app.ai.restore_view.take() {
+        restore_view(app, &view);
+    }
+}
+
+/// [`reopened`] for the tab itself.
+fn reopen_saved(
     app: &mut App,
     mut job: team_start::Reopen,
     dir: Result<&Path, String>,
