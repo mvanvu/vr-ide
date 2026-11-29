@@ -160,7 +160,9 @@ const INSTALL_DIR_MAX: usize = 200;
 /// Whether `dir` may be `remote.install_dir` (SEC-R1): `~/<rel>` or `/<abs>` of
 /// `[A-Za-z0-9._/-]`, every part non-empty and neither `.` nor `..` (trailing `/` ignored), not
 /// `/tmp`, `/var/tmp`, `/dev/shm`, `/run/user` or below them, at most [`INSTALL_DIR_MAX`] bytes.
-/// vr-remote's `InstallDir::parse` applies the same rules again before any spawn.
+/// vr-remote's `InstallDir::parse` (crates/vr-remote/src/ssh/scripts.rs) is the other copy of this
+/// rule and applies it again before any spawn; the vr-ide test `remote_setting_tests` keeps both in
+/// step (D98). The length cap here is the stricter one.
 pub fn valid_install_dir(dir: &str) -> bool {
     let rest = if let Some(rel) = dir.strip_prefix("~/") {
         rel
@@ -222,6 +224,27 @@ impl Settings {
                                 file: path.to_owned(),
                                 key,
                             });
+                            continue;
+                        }
+                        // The [remote] table is applied key by key: a bad or unknown sub-key
+                        // warns and only that key keeps its default.
+                        if key == "remote" {
+                            match value {
+                                toml::Value::Table(sub) => {
+                                    apply_remote(&mut merged, sub, path, &mut warnings)
+                                }
+                                other => {
+                                    let mut candidate = merged.clone();
+                                    candidate.insert(key.clone(), other);
+                                    if let Err(message) = parse(candidate) {
+                                        warnings.push(ConfigWarning::InvalidValue {
+                                            file: path.to_owned(),
+                                            key,
+                                            message,
+                                        });
+                                    }
+                                }
+                            }
                             continue;
                         }
                         // Try each key alone so one bad value does not discard the others.
@@ -458,6 +481,37 @@ fn trailing_comment(line: &str) -> &str {
             &rest[..blanks + rest[at..].len()]
         }
         _ => "",
+    }
+}
+
+/// Applies the keys of a user `[remote]` table one at a time onto `merged`.
+fn apply_remote(
+    merged: &mut toml::Table,
+    sub: toml::Table,
+    file: &Path,
+    warnings: &mut Vec<ConfigWarning>,
+) {
+    for (k, v) in sub {
+        let full = format!("remote.{k}");
+        if !matches!(k.as_str(), "install_dir" | "helper_download") {
+            warnings.push(ConfigWarning::UnknownSetting {
+                file: file.to_owned(),
+                key: full,
+            });
+            continue;
+        }
+        let mut candidate = merged.clone();
+        if let Some(toml::Value::Table(t)) = candidate.get_mut("remote") {
+            t.insert(k, v);
+        }
+        match parse(candidate.clone()) {
+            Ok(_) => *merged = candidate,
+            Err(message) => warnings.push(ConfigWarning::InvalidValue {
+                file: file.to_owned(),
+                key: full,
+                message,
+            }),
+        }
     }
 }
 
@@ -792,6 +846,13 @@ mod remote_tests {
             "~/./x",
             "~/a//b",
             "~/$HOME",
+            "~/$(id)",
+            "~/`id`",
+            "~/a\nb",
+            "~/a\0b",
+            "~root/x",
+            "~/\u{ff0f}x",
+            "/run/user/",
             "~/ä",
             "",
         ] {
@@ -802,7 +863,7 @@ mod remote_tests {
             assert_eq!(s.remote.install_dir, DEFAULT_INSTALL_DIR, "{bad:?}");
             match w.as_slice() {
                 [ConfigWarning::InvalidValue { key, message, .. }] => {
-                    assert_eq!(key, "remote");
+                    assert_eq!(key, "remote.install_dir");
                     assert_eq!(message, INSTALL_DIR_RULE);
                 }
                 other => panic!("{bad:?}: {other:?}"),
@@ -835,6 +896,53 @@ mod remote_tests {
     fn remote_unknown_key_in_the_table_is_refused() {
         let (_d, p) = user("[remote]\ninstal_dir = \"~/x\"\n");
         let (s, w) = Settings::load(Some(&p));
+        assert_eq!(s.remote, RemoteSettings::default());
+        assert_eq!(w.len(), 1, "{w:?}");
+    }
+}
+
+#[cfg(test)]
+mod remote_keys_tests {
+    use super::*;
+
+    fn load(text: &str) -> (Settings, Vec<ConfigWarning>) {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("settings.toml");
+        std::fs::write(&p, text).unwrap();
+        Settings::load(Some(&p))
+    }
+
+    #[test]
+    fn bad_install_dir_does_not_undo_a_valid_helper_download() {
+        let (s, w) = load("[remote]\ninstall_dir = \"/tmp/x\"\nhelper_download = false\n");
+        assert!(!s.remote.helper_download);
+        assert_eq!(s.remote.install_dir, DEFAULT_INSTALL_DIR);
+        assert_eq!(w.len(), 1, "{w:?}");
+    }
+
+    #[test]
+    fn unknown_sibling_key_does_not_lose_a_valid_install_dir() {
+        let (s, w) =
+            load("[remote]\ninstal = 1\ninstall_dir = \"/srv/me/vr\"\nhelper_download = false\n");
+        assert_eq!(s.remote.install_dir, "/srv/me/vr");
+        assert!(!s.remote.helper_download);
+        assert!(
+            matches!(&w[..], [ConfigWarning::UnknownSetting { key, .. }] if key == "remote.instal"),
+            "{w:?}"
+        );
+    }
+
+    #[test]
+    fn wrong_type_in_one_key_keeps_the_other() {
+        let (s, w) = load("[remote]\nhelper_download = \"no\"\ninstall_dir = \"/srv/me/vr\"\n");
+        assert!(s.remote.helper_download);
+        assert_eq!(s.remote.install_dir, "/srv/me/vr");
+        assert_eq!(w.len(), 1, "{w:?}");
+    }
+
+    #[test]
+    fn remote_that_is_not_a_table_warns_and_keeps_defaults() {
+        let (s, w) = load("remote = 3\n");
         assert_eq!(s.remote, RemoteSettings::default());
         assert_eq!(w.len(), 1, "{w:?}");
     }
