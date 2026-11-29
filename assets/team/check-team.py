@@ -256,6 +256,7 @@ NOTE_CASES = [
     ("cat >> /x/.ai-dev-team/workspace/02_tasks.md <<'EOF'\n- 19:07 T1 DONE\n- 18:40 user said go\nEOF", False),
     ("perl -pi -e 's/^- 19:05 T1/- 19:30 T1/' /x/.ai-dev-team/workspace/02_tasks.md", True),
     ("printf -- '- 19:20 D1 kept\\n' >> /x/.ai-dev-team/workspace/decisions.md", True),
+    ("printf -- '- %s %s\\n' \"$(date +%H:%M)\" 'T1 `x` $(y) DONE' >> /x/.ai-dev-team/workspace/02_tasks.md", False),
     ("echo '- 18:58 late' >> /x/.ai-dev-team/workspace/02_tasks.md", False),
     ("grep -n '^- 19:30' /x/.ai-dev-team/workspace/02_tasks.md", False),
 ]
@@ -647,6 +648,7 @@ with tempfile.TemporaryDirectory() as tmp:
         f"bash $TEAM_BIN/monitor-integrate.sh drop {wt}",
         "python3 $TEAM_BIN/monitor-scan.py --peek 3",
         "grep -n 'git merge' notes.md",
+        f"grep -rn \"git add -A\" {repo}/.ai-dev-team",
         "rg -n \"git (merge|push)\" x.jsonl",
         f"find {repo} -name '*.md' -exec grep -l 'git merge' {{}} +",
         f"cat >> {repo}/.ai-dev-team/workspace/m.md <<'EOF'\n- the leader ran git merge in the repo\nEOF",
@@ -669,7 +671,8 @@ with tempfile.TemporaryDirectory() as tmp:
     # the leader, developer, qc and reviewer keep their own rules: nothing here applies to them
     for agent_type in ("vr-team:developer", "vr-team:qc", "vr-team:reviewer", None):
         for command in (f"git -C {repo} merge x", f"git -C {repo} log --oneline -3", "git status --short",
-                        f"GIT_DIR={repo}/.git git log", f"g\\it -C {repo} log -1", "git -c core.pager=cat log"):
+                        f"GIT_DIR={repo}/.git git log", f"g\\it -C {repo} log -1", "git -c core.pager=cat log",
+                        f"grep -rn \"git add -A\" {repo}/.ai-dev-team"):
             if monitor_git_denied and monitor_git_denied({"agent_id": "a1" if agent_type else None,
                                                           "agent_type": agent_type, "cwd": repo,
                                                           "tool_input": {"command": command}}):

@@ -1272,7 +1272,8 @@ NOTE_SLACK = 2  # minutes a literal note time may run ahead of the clock
 TIME_REASON = (
     "vr-team guard (dev-team SKILL, Progress to the user): a board note or decision line starts with a "
     "time later than the clock now ({now}). Note times come from `date +%H:%M` run at that moment, never estimated: "
-    "write `- $(date +%H:%M) …` in an unquoted heredoc or echo, or run `date +%H:%M` first and use what it prints.")
+    "write the line with `printf -- '- %s %s\\n' \"$(date +%H:%M)\" '<note text>' >> <file>` (text in single quotes), "
+    "or run `date +%H:%M` first and use what it prints.")
 
 
 def future_note_time(data, now=None):
