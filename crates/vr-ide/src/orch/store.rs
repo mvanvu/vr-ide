@@ -1223,6 +1223,29 @@ pub fn read_team_file(repo: &Path, in_workspace: bool, name: &str) -> Result<Opt
     }
 }
 
+/// Appends `text` to `.vr-team/workspace/<name>` (created 0644 when missing) without following a
+/// link at any step: the old content plus `text` go to a temp file that is renamed into place,
+/// so a reader never sees half of it. The whole file stays under the board file cap. For the
+/// notes a worker hands over with report_done (P2-12b); the owner of the orchestrator lock only.
+pub fn append_team_file(repo: &Path, name: &str, text: &str) -> Result<()> {
+    if name.is_empty() || name.contains('/') || name.starts_with('.') {
+        return Err(StoreError::NotARegularFile(name.to_owned()));
+    }
+    let team = open_team_dir(repo)?;
+    let ws = open_workspace(&team, repo, TEAM_DIR, true)?;
+    let mut body = read_no_follow(&ws, name)?.unwrap_or_default();
+    if body.len() as u64 + text.len() as u64 > MAX_FILE {
+        return Err(StoreError::TooLarge(name.to_owned()));
+    }
+    body.extend_from_slice(text.as_bytes());
+    let tmp = write_temp(&ws, name, &body, Mode::from_raw_mode(0o644))?;
+    if let Err(e) = rustix::fs::renameat(&ws, tmp.as_str(), &ws, name) {
+        let _ = rustix::fs::unlinkat(&ws, tmp.as_str(), AtFlags::empty());
+        return Err(e.into());
+    }
+    Ok(())
+}
+
 /// Writes `body` to a fresh temp file beside `name` (O_EXCL, no-follow, fsynced) and returns
 /// the temp name; the caller renames it into place or unlinks it.
 fn write_temp(dir: &OwnedFd, name: &str, body: &[u8], mode: Mode) -> Result<String> {
