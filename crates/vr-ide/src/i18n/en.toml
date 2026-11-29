@@ -664,6 +664,8 @@ age_years = "{n} years ago"
 detached = "detached {short}"
 uncommitted_short = "Uncommitted"
 uncommitted = "Not committed yet"
+# R27: SSH workspace
+no_git_host = "git was not found on {host}: branch, changes and blame are not shown; everything else works"
 
 [place]
 not_available = "{feature} is not available in an SSH workspace yet"

@@ -660,6 +660,8 @@ age_years = "{n} năm trước"
 detached = "HEAD tách rời {short}"
 uncommitted_short = "Chưa commit"
 uncommitted = "Chưa commit"
+# R27: SSH workspace
+no_git_host = "Không tìm thấy git trên {host}: không hiện nhánh, thay đổi và blame; mọi thứ khác vẫn dùng được"
 
 [place]
 not_available = "{feature} chưa dùng được trong không gian làm việc SSH"
