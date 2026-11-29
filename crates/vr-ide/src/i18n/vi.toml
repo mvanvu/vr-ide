@@ -768,3 +768,7 @@ changed_while_saving = "Đã lưu {name}, nhưng bạn gõ thêm trong lúc lưu
 kept_changed = "{list}: đã sửa trong lúc lưu nên thẻ vẫn mở dưới tên mới; khi lưu sẽ ghi tệp mới đó và không đụng tới tệp vừa lưu"
 kept_deleted = "{list}: đã sửa trong lúc xoá nên thẻ vẫn mở cùng chữ của bạn; khi lưu sẽ ghi lại tệp"
 queued = "{what}: chờ lệnh trước đó trên tệp này xong"
+
+[ai_switch]
+wait_all_limited = "mọi tài khoản {tool} đều đã chạm giới hạn — tiếp tục lúc {when} trên {account}"
+wait_none_free = "không còn tài khoản {tool} nào dùng được — tiếp tục lúc {when} trên {account}"
