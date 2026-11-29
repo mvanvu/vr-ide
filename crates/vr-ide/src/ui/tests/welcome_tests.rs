@@ -1478,7 +1478,7 @@ mod accounts_block {
         let codex = row("codex", false);
         let mut login = row("codex@team", false);
         login.login = Login::Needed;
-        vec![active, limited, login, codex]
+        vec![active, login, limited, codex]
     }
 
     fn with_rows(rows: Vec<Row>) {
@@ -1533,7 +1533,8 @@ mod accounts_block {
         }
         // Active first, then limited / login needed, then the rest.
         let at = |s: &str| screen.find(s).unwrap();
-        assert!(at("▶ claude") < at("limited until"));
+        assert!(at("▶ claude") < at("login needed"));
+        assert!(at("login needed") < at("limited until"));
         assert!(at("login needed") < at("signed in"));
         // 4 accounts, none hidden: no problem count.
         assert!(!screen.contains("! 2"), "{screen}");
@@ -1551,7 +1552,7 @@ mod accounts_block {
         let mut app = on(welcome_app(), NOV_2026, Lang::En);
         let screen = lines(&mut app, 120, 36).join("\n");
         done();
-        assert!(screen.contains("5h 0% reset"), "{screen}");
+        assert!(screen.contains("5h reset"), "{screen}");
         assert!(!screen.contains("100%"), "{screen}");
         // The weekly window has not reset; the report is two hours old.
         assert!(screen.contains("wk 88% →"), "{screen}");
@@ -1674,5 +1675,119 @@ mod accounts_block {
                 .any(|l| l.contains("· claude  ") || l.contains("· codex  ")),
             "{screen}"
         );
+    }
+
+    fn screen_of(rows: Vec<Row>, lang: Lang, w: u16, h: u16) -> String {
+        with_rows(rows);
+        let mut app = on(welcome_app(), NOV_2026, lang);
+        let screen = lines(&mut app, w, h).join("\n");
+        done();
+        screen
+    }
+
+    #[test]
+    fn names_sharing_a_long_prefix_are_told_apart() {
+        let mk = || {
+            vec![
+                row("claude@work-2025-q1", true),
+                row("claude@work-2025-q2", false),
+            ]
+        };
+        // 58 wide: both names whole.
+        let wide = screen_of(mk(), Lang::En, 120, 36);
+        assert!(wide.contains("claude@work-2025-q1"), "{wide}");
+        assert!(wide.contains("claude@work-2025-q2"), "{wide}");
+        // 36 wide: cut in the middle, the end that differs stays.
+        let narrow = screen_of(
+            vec![
+                row("claude@work-2025-q1", false),
+                row("claude@work-2025-q2", false),
+            ],
+            Lang::En,
+            80,
+            30,
+        );
+        let cut: Vec<&str> = narrow
+            .lines()
+            .filter(|l| l.contains("claude@") && l.contains('…'))
+            .collect();
+        assert_eq!(cut.len(), 2, "{narrow}");
+        assert!(cut[0].contains("q1") && cut[1].contains("q2"), "{narrow}");
+    }
+
+    #[test]
+    fn a_signed_in_codex_never_reads_not_used_yet() {
+        let long = "codex@a-very-long-team-name";
+        let mut r = row(long, false);
+        r.reports_usage = false;
+        let screen = screen_of(vec![r], Lang::En, 80, 24);
+        assert!(screen.contains("signed in"), "{screen}");
+        assert!(!screen.contains("not used yet"), "{screen}");
+        assert!(!screen.contains("usage not reported"), "{screen}");
+    }
+
+    #[test]
+    fn a_reset_window_says_reset_beside_a_stale_as_of() {
+        let mut r = row("claude", true);
+        r.usage = Some(LastUsage {
+            five_hour: Some(window(100.0, Some(-60))),
+            seven_day: Some(window(30.0, Some(86_400))),
+            as_of: now() - 3 * 3600,
+        });
+        let screen = screen_of(vec![r], Lang::En, 120, 36);
+        assert!(screen.contains("5h reset"), "{screen}");
+        assert!(screen.contains("as of"), "{screen}");
+    }
+
+    #[test]
+    fn login_needed_sorts_before_limited_and_the_active_stays_first() {
+        let entries = [
+            ("claude", None),
+            ("claude", Some("lim".to_string())),
+            ("codex", Some("login".to_string())),
+            ("codex", Some("plain".to_string())),
+        ];
+        let mut known = std::collections::BTreeMap::new();
+        known.insert(
+            "claude/lim".to_string(),
+            AccountState {
+                works: true,
+                limited_until: Some(now() + 3600),
+                ..AccountState::default()
+            },
+        );
+        known.insert(
+            "codex/login".to_string(),
+            AccountState {
+                login_needed: true,
+                ..AccountState::default()
+            },
+        );
+        known.insert("claude/default".to_string(), AccountState::default());
+        let rows = crate::ui::welcome::accounts::rows_from(
+            &entries,
+            &known,
+            Some(("codex", Some("plain"))),
+            now(),
+        );
+        let names: Vec<&str> = rows.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["codex@plain", "codex@login", "claude@lim", "claude"]
+        );
+    }
+
+    #[test]
+    fn the_vietnamese_limit_keeps_its_time_at_80x24() {
+        let mut r = row("claude@alpha", false);
+        r.limit = Some(Some(now() + 3 * 3600 + 10 * 60));
+        let screen = screen_of(vec![row("claude", true), r], Lang::Vi, 120, 40);
+        assert!(screen.contains("17:20"), "{screen}");
+        let mut r = row("claude@alpha", false);
+        r.limit = Some(Some(now() + 3 * 3600 + 10 * 60));
+        r.login = Login::Working;
+        // The single narrow row: the limited account is first once nothing is active.
+        let narrow = screen_of(vec![r], Lang::Vi, 80, 24);
+        assert!(narrow.contains("17:20"), "{narrow}");
     }
 }

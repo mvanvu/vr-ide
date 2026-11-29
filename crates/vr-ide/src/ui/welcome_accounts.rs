@@ -14,8 +14,6 @@ use crate::i18n::{self, Lang};
 
 /// Rows of accounts the block draws at most (the rule is one more).
 const MAX_ROWS: u16 = 7;
-/// Longest name column; a longer name is cut with `…`.
-const NAME_MAX: u16 = 16;
 /// Usage older than this shows "as of HH:MM" (seconds).
 const OLD_AFTER: i64 = 600;
 /// Cells of the marker column (`▶ `, `· `).
@@ -50,8 +48,8 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-/// Every saved account in the order the block shows them: the active one, then the limited or
-/// login-needed ones, then the rest; plus the clock they are read at.
+/// Every saved account in the order the block shows them: the active one, then login needed,
+/// then limited, then the rest; plus the clock they are read at.
 pub(super) fn rows(app: &App) -> (Vec<Row>, i64) {
     #[cfg(test)]
     if let Some(t) = TEST_ROWS.with(|t| t.borrow().clone()) {
@@ -61,8 +59,47 @@ pub(super) fn rows(app: &App) -> (Vec<Row>, i64) {
     let Some(state) = app.ai.state_dir.as_deref() else {
         return (Vec::new(), now);
     };
+    let (known, entries) = scan(app, state);
+    let session = app.ai.sessions.get(app.ai.active);
+    let active = session.map(|s| (s.tool.as_str(), s.account.as_deref()));
+    (rows_from(&entries, &known, active, now), now)
+}
+
+type Entries = Vec<(&'static str, Option<String>)>;
+
+/// How long the state file and the account folders are not read again.
+const SCAN_TTL: std::time::Duration = std::time::Duration::from_secs(1);
+
+struct Scan {
+    at: std::time::Instant,
+    state: std::path::PathBuf,
+    known: BTreeMap<String, AccountState>,
+    entries: Entries,
+}
+
+thread_local! {
+    /// The last scan: the welcome draws many times a second, the files change rarely.
+    static SCAN: std::cell::RefCell<Option<Scan>> = const { std::cell::RefCell::new(None) };
+}
+
+/// What is known of the accounts and the (tool, account) pairs on disk, read at most once per
+/// [`SCAN_TTL`]. The clock-dependent parts (resets, "as of") are worked out at each draw from
+/// the cached records, so they stay live; a state write by another window shows within the TTL.
+fn scan(app: &App, state: &std::path::Path) -> (BTreeMap<String, AccountState>, Entries) {
+    let fresh = |s: &Scan| s.state == state && s.at.elapsed() < SCAN_TTL;
+    // Tests change the state between draws: no cache there.
+    if !cfg!(test)
+        && let Some(s) = SCAN.with(|c| {
+            c.borrow()
+                .as_ref()
+                .filter(|s| fresh(s))
+                .map(|s| (s.known.clone(), s.entries.clone()))
+        })
+    {
+        return s;
+    }
     let known = limits::known(app);
-    let mut entries: Vec<(&'static str, Option<String>)> = Vec::new();
+    let mut entries: Entries = Vec::new();
     for tool in ["claude", "codex"] {
         let named = crate::ai::accounts::for_tool(state, tool);
         // The tool's own config is no account to pick once it has named ones (D63); before that
@@ -72,14 +109,20 @@ pub(super) fn rows(app: &App) -> (Vec<Row>, i64) {
         }
         entries.extend(named.into_iter().map(|n| (tool, Some(n))));
     }
-    let session = app.ai.sessions.get(app.ai.active);
-    let active = session.map(|s| (s.tool.as_str(), s.account.as_deref()));
-    (rows_from(&entries, &known, active, now), now)
+    SCAN.with(|c| {
+        *c.borrow_mut() = Some(Scan {
+            at: std::time::Instant::now(),
+            state: state.to_path_buf(),
+            known: known.clone(),
+            entries: entries.clone(),
+        });
+    });
+    (known, entries)
 }
 
 /// The rows for `entries` (tool, account) from what is `known`; an own-config entry that was
 /// never seen nor active is left out.
-fn rows_from(
+pub(crate) fn rows_from(
     entries: &[(&str, Option<String>)],
     known: &BTreeMap<String, AccountState>,
     active: Option<(&str, Option<&str>)>,
@@ -109,7 +152,8 @@ fn rows_from(
             })
         })
         .collect();
-    out.sort_by_key(|r| (!r.active, !r.problem()));
+    // D99: the active one, then login needed (the one to act on), then limited, then the rest.
+    out.sort_by_key(|r| (!r.active, r.login != Login::Needed, r.limit.is_none()));
     out
 }
 
@@ -138,21 +182,24 @@ fn window(
     zone: &Zone,
     p: &Palette,
 ) -> Vec<Seg> {
-    let past = w.resets_at.is_some_and(|t| t <= now);
-    let shown = w.at(now);
+    // A window past its reset reads `5h reset` in every form (BASE-53): the 0 % that `Window::at`
+    // gives is only "started again", another machine may have used it since, and `5h 0%` alone
+    // would not say it was a reset.
+    if w.resets_at.is_some_and(|t| t <= now) {
+        return vec![
+            (format!("{name} "), p.dim),
+            (i18n::t(lang, "welcome.acct_reset").to_string(), p.text),
+        ];
+    }
     let mut cell = vec![
         (format!("{name} "), p.dim),
         (
-            format!("{}%", pct(shown.used_percentage)),
-            p.level(shown.used_percentage as f32),
+            format!("{}%", pct(w.used_percentage)),
+            p.level(w.used_percentage as f32),
         ),
     ];
-    if resets {
-        if past {
-            cell.push((format!(" {}", i18n::t(lang, "welcome.acct_reset")), p.dim));
-        } else if let Some(t) = shown.resets_at {
-            cell.push((format!(" →{}", usage::reset_clock(t, now, zone)), p.text));
-        }
+    if let (true, Some(t)) = (resets, w.resets_at) {
+        cell.push((format!(" →{}", usage::reset_clock(t, now, zone)), p.text));
     }
     cell
 }
@@ -166,34 +213,41 @@ fn candidates(r: &Row, lang: Lang, now: i64, zone: &Zone, p: &Palette) -> Vec<Ve
         )]];
     }
     if let Some(until) = r.limit {
-        let full = match until {
-            Some(u) => i18n::tf(
-                lang,
-                "welcome.acct_limited_until",
-                &[("when", &usage::reset_clock(u, now, zone))],
-            ),
-            None => i18n::t(lang, "welcome.acct_limited").to_string(),
-        };
-        return vec![
-            vec![(full, p.warn)],
-            vec![(i18n::t(lang, "welcome.acct_limited").to_string(), p.warn)],
-        ];
+        let plain = i18n::t(lang, "welcome.acct_limited").to_string();
+        // The time stays as long as it can: the long form, then `limited →17:20`, then the word.
+        let mut cells = Vec::new();
+        if let Some(u) = until {
+            let when = usage::reset_clock(u, now, zone);
+            cells.push(vec![(
+                i18n::tf(lang, "welcome.acct_limited_until", &[("when", &when)]),
+                p.warn,
+            )]);
+            cells.push(vec![(
+                i18n::tf(lang, "welcome.acct_limited_to", &[("when", &when)]),
+                p.warn,
+            )]);
+        }
+        cells.push(vec![(plain, p.warn)]);
+        return cells;
     }
     let working = r.login == Login::Working;
     if !r.reports_usage {
         let words = if working {
             vec![
                 (i18n::t(lang, "welcome.acct_signed_in").to_string(), p.ok),
-                (" · ".to_string(), p.dim),
-                (i18n::t(lang, "welcome.acct_no_usage").to_string(), p.dim),
+                (" · ".to_string(), p.text),
+                (i18n::t(lang, "welcome.acct_no_usage").to_string(), p.text),
             ]
         } else {
-            vec![(i18n::t(lang, "welcome.acct_unused").to_string(), p.dim)]
+            vec![(i18n::t(lang, "welcome.acct_unused").to_string(), p.text)]
         };
-        return vec![
-            words,
-            vec![(i18n::t(lang, "welcome.acct_unused").to_string(), p.dim)],
-        ];
+        // A signed-in account never falls back to "not used yet".
+        let short = if working {
+            (i18n::t(lang, "welcome.acct_signed_in").to_string(), p.ok)
+        } else {
+            (i18n::t(lang, "welcome.acct_unused").to_string(), p.text)
+        };
+        return vec![words, vec![short]];
     }
     let Some(last) = r
         .usage
@@ -205,7 +259,7 @@ fn candidates(r: &Row, lang: Lang, now: i64, zone: &Zone, p: &Palette) -> Vec<Ve
         } else {
             i18n::t(lang, "welcome.acct_unused").to_string()
         };
-        return vec![vec![(words, if working { p.ok } else { p.dim })]];
+        return vec![vec![(words, if working { p.ok } else { p.text })]];
     };
     let raw = r.usage.unwrap_or(last);
     let names = [
@@ -236,7 +290,7 @@ fn candidates(r: &Row, lang: Lang, now: i64, zone: &Zone, p: &Palette) -> Vec<Ve
             cell.extend(window(n, *w, resets, lang, now, zone, p));
         }
         if let (true, Some(a)) = (tail, &as_of) {
-            cell.push((format!("  {a}"), p.dim));
+            cell.push((format!("  {a}"), p.text));
         }
         cell
     };
@@ -267,19 +321,19 @@ fn candidates(r: &Row, lang: Lang, now: i64, zone: &Zone, p: &Palette) -> Vec<Ve
     out
 }
 
-/// `name` cut to `w` cells with a trailing `…`.
+/// `name` cut to `w` cells in the middle (`claude@wo…25-q1`): accounts named alike differ at the
+/// end, so the end stays. Account names are ASCII (`accounts::validate`).
 fn clip_name(name: &str, w: u16) -> String {
-    if text_width(name) <= w {
+    let chars: Vec<char> = name.chars().collect();
+    if chars.len() <= usize::from(w) {
         return name.to_string();
     }
-    let mut out = String::new();
-    for c in name.chars() {
-        if text_width(&out) + text_width(c.encode_utf8(&mut [0; 4])) + 1 > w {
-            break;
-        }
-        out.push(c);
-    }
+    let keep = usize::from(w).saturating_sub(1);
+    let head = keep.div_ceil(2);
+    let tail = keep - head;
+    let mut out: String = chars[..head].iter().collect();
     out.push('…');
+    out.extend(&chars[chars.len() - tail..]);
     out
 }
 
@@ -312,13 +366,12 @@ pub(super) fn draw(
         p.head,
         p.line,
     );
-    pen.put_right(row, &format!(" {tail}"), p.dim);
+    pen.put_right(row, &format!(" {tail}"), p.text);
     let name_w = rows[..shown]
         .iter()
         .map(|r| text_width(&r.name))
         .max()
         .unwrap_or(0)
-        .min(NAME_MAX)
         .min(pen.width.saturating_sub(MARKER) / 2);
     for (i, r) in rows[..shown].iter().enumerate() {
         let y = row + 1 + i as u16;
