@@ -8,17 +8,18 @@
 //! a drop lets it complete).
 
 use std::io;
-use std::ops::Deref;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::time::Duration;
 
 use rustix::io::Errno;
 use vr_proto::ProtoError;
 use vr_proto::msg::{Event, Request, Response, RpcError, ServerMsg};
 
 use crate::conn::{Out, Reservation};
+use crate::inbox;
 use crate::limits::MAX_DATA;
 use crate::log::Log;
 use crate::{fs_read, fs_write, git, procs, pty, search, watch};
@@ -107,15 +108,24 @@ pub(crate) struct StreamShared {
 /// lives, so the share is given back only when the input is dropped, however long a handler keeps
 /// it after its answer.
 pub struct Input {
-    rx: Receiver<Inbound>,
+    rx: InputRx,
     _reservation: Option<Reservation>,
 }
 
-impl Deref for Input {
-    type Target = Receiver<Inbound>;
+/// Where a stream's client frames queue: a Write upload on a channel (its bytes are reserved in
+/// the input budget), PTY input in an inbox bounded by bytes.
+pub(crate) enum InputRx {
+    Channel(Receiver<Inbound>),
+    Pty(inbox::Receiver),
+}
 
-    fn deref(&self) -> &Receiver<Inbound> {
-        &self.rx
+impl Input {
+    /// The next client frame, as `mpsc::Receiver::recv_timeout`.
+    pub fn recv_timeout(&self, timeout: Duration) -> Result<Inbound, RecvTimeoutError> {
+        match &self.rx {
+            InputRx::Channel(rx) => rx.recv_timeout(timeout),
+            InputRx::Pty(rx) => rx.recv_timeout(timeout),
+        }
     }
 }
 
@@ -133,7 +143,7 @@ impl Stream {
         id: u32,
         shared: Arc<StreamShared>,
         out: Out,
-        input: Option<Receiver<Inbound>>,
+        input: Option<InputRx>,
         reservation: Option<Reservation>,
     ) -> Stream {
         Stream {

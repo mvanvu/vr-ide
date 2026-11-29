@@ -18,6 +18,7 @@ pub mod fs_read;
 pub mod fs_write;
 pub mod git;
 pub mod hello;
+mod inbox;
 pub mod limits;
 pub mod log;
 pub mod procs;
