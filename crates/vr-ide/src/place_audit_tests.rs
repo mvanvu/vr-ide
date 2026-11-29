@@ -53,6 +53,10 @@ const LOCAL_STATE: &[&str] = &[
     "ai/usage.rs",
     "ai/limits.rs",
     "ai/history.rs",
+    // The team copy under `<state>/team` (fd-based, its own root checks, SEC-T1/T2) and the
+    // build-time walk of `assets/team` (compiled into build.rs and tests only).
+    "ai/team.rs",
+    "ai/team_manifest.rs",
     "ssh/",
     "monitor.rs",
     "place.rs",
