@@ -15,3 +15,4 @@ The team content (`assets/team/vr-team/`) ships inside vr-ide. A session runs a 
 
 | Date | Change | Target | Reason |
 | --- | --- | --- | --- |
+| 2026-11-29 | Progress notes are written with `printf` and the text in single quotes instead of an unquoted heredoc (which expanded backticks and `$(...)` in note text); verdict gate item 35: a second `CHANGES_REQUESTED` on the same bypass class means redesign (deny list to allowlist) before another patch round; check-team covers a read-only `grep` naming a forbidden git verb for every agent type | `vr-team/skills/dev-team/SKILL.md`, `references/rule-packs.md` §8, `check-team.py` | A monitor finding garbled a decisions line, and patch rounds on one hole class kept finding new shapes of it |
