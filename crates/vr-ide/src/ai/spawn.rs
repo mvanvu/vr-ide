@@ -137,6 +137,32 @@ pub fn kind_args(tool: &str, kind: Kind<'_>, start: Start<'_>, args: &mut Vec<Os
     }
 }
 
+/// The team MCP server's name in a leader's `--mcp-config` (P2-9).
+pub const TEAM_SERVER: &str = "vr-ide-team";
+
+/// The only permission a native leader gains (SEC-O9): the team server's tools.
+pub const TEAM_ALLOW: &str = "mcp__vr-ide-team__*";
+
+/// Set to `1` in a native leader's environment (the team's skill and guard read it); removed
+/// from every other agent's environment, so an inherited value never reaches a prose leader.
+pub const NATIVE_ENV: &str = "AI_DEV_TEAM_NATIVE";
+
+/// A native team leader (P2-9): `--mcp-config <config>` as two elements in front of `args`,
+/// called after [`kind_args`], so `--plugin-dir` always follows and closes claude's variadic
+/// `--mcp-config <configs...>`. Only claude, only a team session; anything else is unchanged.
+pub fn native_args(tool: &str, kind: Kind<'_>, config: &Path, args: &mut Vec<OsString>) {
+    if tool != TEAM_TOOL || !matches!(kind, Kind::Team { .. }) {
+        return;
+    }
+    args.splice(
+        0..0,
+        [
+            OsString::from("--mcp-config"),
+            config.as_os_str().to_owned(),
+        ],
+    );
+}
+
 /// The words `tool` resumes one conversation by its id with (the id follows as its own
 /// argument). Fixed per tool like the account variables, never from settings: claude
 /// `--resume <id>`, codex `resume <id>` (its subcommand, codex 0.144.1; SEC-32).

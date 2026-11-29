@@ -937,20 +937,31 @@ enum Channel {
 /// in it naming `exe` as the statusLine helper. `exe` must be an absolute, existing regular
 /// file, not one replaced since start (` (deleted)`).
 pub fn prepare(state: &Path, exe: &Path) -> Result<SessionFiles, &'static str> {
-    prepare_channel(state, exe, Channel::StatusLine)
+    prepare_channel(state, exe, Channel::StatusLine, &[])
+}
+
+/// [`prepare`] for a team leader with the native tools (P2-9, SEC-O9): the same settings file
+/// also allows exactly `allow` (`permissions.allow`), written by code, never from settings.
+pub fn prepare_leader(
+    state: &Path,
+    exe: &Path,
+    allow: &[&str],
+) -> Result<SessionFiles, &'static str> {
+    prepare_channel(state, exe, Channel::StatusLine, allow)
 }
 
 /// SEC-32: the files of a codex session and `-c notify=["<exe>","--ai-codex-notify","<report>"]`,
 /// the TOML array written by the serializer; the paths follow the rules of [`prepare`]. This
 /// replaces the user's own `notify` setting for that run.
 pub fn prepare_codex(state: &Path, exe: &Path) -> Result<SessionFiles, &'static str> {
-    prepare_channel(state, exe, Channel::Notify)
+    prepare_channel(state, exe, Channel::Notify, &[])
 }
 
 fn prepare_channel(
     state: &Path,
     exe: &Path,
     channel: Channel,
+    allow: &[&str],
 ) -> Result<SessionFiles, &'static str> {
     let exe_text = command_path(exe)?;
     if exe_text.ends_with(" (deleted)") || !std::fs::metadata(exe).is_ok_and(|m| m.is_file()) {
@@ -981,7 +992,10 @@ fn prepare_channel(
                 shell_quote(exe_text),
                 shell_quote(report_text)
             );
-            let body = json!({ "statusLine": { "type": "command", "command": command } });
+            let mut body = json!({ "statusLine": { "type": "command", "command": command } });
+            if !allow.is_empty() {
+                body["permissions"] = json!({ "allow": allow });
+            }
             let args = vec![OsString::from("--settings"), settings.clone().into()];
             (body, args)
         }

@@ -1035,3 +1035,9 @@ k_other = "sự kiện"
 no_events = "Chưa có sự kiện nào"
 footer = "chi phí ${cost} · vào {input} ra {output} · {turns} lượt"
 no_usage = "Chưa có thông tin sử dụng"
+
+# P2-9: a team leader without the native team tools (own section; keep other tasks' keys out).
+[team_native]
+viewer = "Nhóm AI: một vr-ide khác đang chạy nhóm của repo này; trưởng nhóm này làm việc không có công cụ của nhóm"
+off = "Nhóm AI: công cụ của nhóm không chạy cho thư mục này; trưởng nhóm này làm việc không có chúng"
+failed = "Nhóm AI: không thiết lập được công cụ của nhóm ({error}); trưởng nhóm này làm việc không có chúng"

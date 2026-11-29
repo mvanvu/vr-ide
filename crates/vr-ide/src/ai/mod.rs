@@ -170,6 +170,9 @@ pub struct AiSession {
     /// Its place in the session file it was reopened from: a saved team tab that reopens later
     /// (its copy check answered) goes in before the first tab saved after it.
     pub(crate) restore_pos: Option<usize>,
+    /// The native leader grant of the current team run (P2-9): its token and config file, in
+    /// memory only (never in the session file); replaced and revoked on every new run.
+    pub(crate) team_grant: Option<team_start::Grant>,
 }
 
 impl AiSession {
@@ -210,6 +213,7 @@ impl AiSession {
             switch: Default::default(),
             team: false,
             restore_pos: None,
+            team_grant: None,
         }
     }
 
@@ -943,7 +947,7 @@ pub(crate) fn spawn_kind(
     };
     // The tracker's start time must precede the program's first write (SEC-9).
     let tracker = review::start(app, root);
-    let (tab_term, program, output, usage_files) =
+    let (tab_term, program, output, usage_files, grant) =
         start_program(app, tool, account.as_deref(), start, root, kind)?;
     let mut session = AiSession::new(
         TermTab::new(tab_term, program, output),
@@ -958,6 +962,7 @@ pub(crate) fn spawn_kind(
     session.changes = tracker;
     session.usage_file = usage_files.as_ref().map(|f| f.report.clone());
     session.usage_files = usage_files;
+    session.team_grant = grant;
     session.auto_switch = app.settings.ai_auto_switch;
     // Only claude ever runs as the team (SEC-T12), so no other tool keeps the kind.
     session.team = matches!(kind, spawn::Kind::Team { .. }) && tool.name == spawn::TEAM_TOOL;
@@ -998,12 +1003,14 @@ fn share_history(app: &mut App, tool: &str, account: Option<&str>) -> bool {
     }
 }
 
-/// The program, its tab output flag, and the usage files of a claude session (AC-3).
-type Started = (
+/// The program, its tab output flag, the usage files of a claude session (AC-3), and the
+/// native leader grant of a team run (P2-9).
+pub(crate) type Started = (
     vr_term::Terminal,
     PathBuf,
     Arc<AtomicBool>,
     Option<usage::SessionFiles>,
+    Option<team_start::Grant>,
 );
 
 fn start_program(
@@ -1013,6 +1020,20 @@ fn start_program(
     start: spawn::Start<'_>,
     root: &Path,
     kind: spawn::Kind<'_>,
+) -> Result<Started, String> {
+    start_run(app, tool, account, start, root, kind, true)
+}
+
+/// [`start_program`]; `native`: a claude team run may ask for the native tools (false: the
+/// prose path, after a native start whose process could not be bound).
+fn start_run(
+    app: &mut App,
+    tool: &AiTool,
+    account: Option<&str>,
+    start: spawn::Start<'_>,
+    root: &Path,
+    kind: spawn::Kind<'_>,
+    native: bool,
 ) -> Result<Started, String> {
     let path = agent_path(app);
     let program = spawn::resolve(&tool.command, path.as_deref())
@@ -1027,8 +1048,26 @@ fn start_program(
     let mut args: Vec<OsString> = words.into_iter().map(OsString::from).collect();
     // SEC-T8, SEC-T10..12: `--plugin-dir <dir>` and the first prompt of a team session only.
     spawn::kind_args(&tool.name, kind, start, &mut args);
+    // P2-9: a team leader gets the native tools only from the orchestrator of its repo (a new
+    // token for every run); else it runs the prose path, with one notice.
+    let mut grant = None;
+    if native && matches!(kind, spawn::Kind::Team { .. }) && tool.name == spawn::TEAM_TOOL {
+        match team_start::leader_grant(app, root) {
+            Ok(g) => grant = Some(g),
+            Err(why) => team_start::prose_notice(app, &why),
+        }
+    }
     // SEC-22, SEC-32: two argv elements, before the tool's own arguments.
-    let usage_files = usage_files(app, tool);
+    let usage_files = usage_files(app, tool, grant.is_some());
+    if grant.is_some() && usage_files.is_none() {
+        // Without the settings file the allow-list is missing: all three or none.
+        team_start::retire(app, grant.take());
+        let why = team_start::Prose::Failed("no settings file".into());
+        team_start::prose_notice(app, &why);
+    }
+    if let Some(g) = &grant {
+        spawn::native_args(&tool.name, kind, g.config(), &mut args);
+    }
     if let Some(f) = &usage_files {
         args.splice(0..0, f.args.iter().cloned());
     }
@@ -1047,6 +1086,11 @@ fn start_program(
     if let Some(state) = app.ai.state_dir.as_deref() {
         env_remove.extend(history::stray_vars(state, std::env::vars_os()));
     }
+    if grant.is_some() {
+        env.push((OsString::from(spawn::NATIVE_ENV), OsString::from("1")));
+    } else {
+        env_remove.push(OsString::from(spawn::NATIVE_ENV));
+    }
     let extras = SpawnExtras {
         marker: None,
         env_remove,
@@ -1055,17 +1099,42 @@ fn start_program(
     };
     let output = Arc::new(AtomicBool::new(false));
     let size = grid_size(app);
-    let t = term::spawn_sized(app, &output, &program, args, root, extras, env, size)
-        .map_err(|e| e.to_string())?;
-    Ok((t, program, output, usage_files))
+    let t = match term::spawn_sized(app, &output, &program, args, root, extras, env, size) {
+        Ok(t) => t,
+        Err(e) => {
+            team_start::retire(app, grant);
+            return Err(e.to_string());
+        }
+    };
+    if let Some(g) = &mut grant {
+        // SEC-O5: right after the spawn, the leader's tree becomes the token's root.
+        team_start::bind(app, g, t.pid());
+        if !g.bound {
+            // An unbound grant must not outlive this start, and the run must not keep the
+            // native env and config: it ends now and starts again on the prose path.
+            t.force_kill();
+            drop(t);
+            drop(usage_files);
+            team_start::retire(app, grant.take());
+            let why = team_start::Prose::Failed("the leader process could not be bound".into());
+            team_start::prose_notice(app, &why);
+            return start_run(app, tool, account, start, root, kind, false);
+        }
+    }
+    Ok((t, program, output, usage_files, grant))
 }
 
 /// AC-3, SEC-22: claude with a state folder reports through the statusLine helper, codex
 /// (AC-8, SEC-32) its conversation id through the notify helper; the first one of a run sweeps
 /// what ended windows left. A path the helper cannot be named by gives one notice per run and a
 /// start without it.
-fn usage_files(app: &mut App, tool: &AiTool) -> Option<usage::SessionFiles> {
-    let prepare = match tool.name.as_str() {
+fn usage_files(app: &mut App, tool: &AiTool, leader: bool) -> Option<usage::SessionFiles> {
+    type Prepare = fn(&Path, &Path) -> Result<usage::SessionFiles, &'static str>;
+    let prepare: Prepare = match tool.name.as_str() {
+        // P2-9, SEC-O9: a native leader's settings allow only the team server's tools.
+        "claude" if leader => {
+            |s: &Path, e: &Path| usage::prepare_leader(s, e, &[spawn::TEAM_ALLOW])
+        }
         "claude" => usage::prepare,
         "codex" => usage::prepare_codex,
         _ => return None,
@@ -1496,7 +1565,7 @@ fn restart_in(app: &mut App, i: usize, kind: spawn::Kind<'_>) {
         })
     });
     match result {
-        Ok(((t, program, output, usage_files), mode, by_id, unknown)) => {
+        Ok(((t, program, output, usage_files, grant), mode, by_id, unknown)) => {
             if unknown {
                 app.info(format!(
                     "{}: conversation id not known; started a new conversation",
@@ -1526,6 +1595,11 @@ fn restart_in(app: &mut App, i: usize, kind: spawn::Kind<'_>) {
                     Some(id) if by_id => spawn::Start::Id(id),
                     _ => spawn::Start::Mode(mode),
                 });
+                // P2-9: the last run's token is revoked, the new run's kept.
+                let old = std::mem::replace(&mut s.team_grant, grant);
+                team_start::retire(app, old);
+            } else {
+                team_start::retire(app, grant);
             }
             app.dirty = true;
         }
@@ -1581,8 +1655,9 @@ pub fn close(app: &mut App, i: usize) {
     review::session_closing(app, serial);
     let p = &mut app.ai;
     // Dropping the session ends its tracker and deletes its store (SEC-10).
-    let s = p.sessions.remove(i);
+    let mut s = p.sessions.remove(i);
     s.tab.close_later();
+    let grant = s.team_grant.take();
     p.selection = None;
     p.captured = false;
     if let Some(picker) = &mut p.picker
@@ -1598,6 +1673,7 @@ pub fn close(app: &mut App, i: usize) {
     } else if i < p.active || p.active >= p.tab_count() {
         p.active = p.active.saturating_sub(1);
     }
+    team_start::retire(app, grant);
     app.dirty = true;
 }
 
