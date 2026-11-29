@@ -4,7 +4,9 @@
 //! - Roles: the leader gets `board_list`, `board_add_task`, `board_update_task`,
 //!   `board_set_status`, `next_ready`, `run_heavy`, `heavy_status` and `ask_user`; a worker gets
 //!   `run_heavy` (cwd forced to its worktree, named commands only), `heavy_status` (its own runs)
-//!   and `ask_leader`. The git and agent tools are added by later rows.
+//!   and `ask_leader`. The leader also gets `start_task` and `commit_task` (task worktree and
+//!   scoped commit, `orch/lifecycle.rs`, SEC-O1, SEC-O3). The merge and agent tools are added by
+//!   later rows.
 //! - Input is data: every argument is checked against the tool's schema plus the ID patterns
 //!   before the call; board text goes into the store as cell text and comes back out of the
 //!   markdown escaped (`board_md::escape_cell`); results are JSON, so no control byte reaches
@@ -31,6 +33,7 @@ use serde_json::{Map, Value, json};
 use super::board::{Board, Row, Status, valid_id};
 use super::board_md;
 use super::heavy::{Heavy, HeavyCommand, HeavyHandle, HeavyStatus, WallLimit};
+use super::lifecycle::{self, Boards, LifecycleError, TaskGit};
 use super::mcp::{CALL_LIMIT, CallCtx, Registry, Role, Tool, ToolResult};
 use super::mcp_proto::{self, ToolSpec};
 use super::sched::{self, Caps, Context, Running};
@@ -52,6 +55,9 @@ const MAX_RESULT: usize = 256 * 1024;
 const MAX_TASK: u64 = 2000;
 const MAX_CELL: u64 = 1000;
 const MAX_QUESTION: u64 = 2000;
+const MAX_MESSAGE: u64 = 2000;
+/// One git write of a lifecycle tool (hooks included), so its reply beats [`CALL_LIMIT`].
+const GIT_LIMIT: Duration = Duration::from_secs(40);
 const MAX_ANSWER: usize = 8000;
 const MAX_ARGV: u64 = 64;
 const MAX_ARG: u64 = 4096;
@@ -74,6 +80,11 @@ pub struct ToolConfig {
     pub external_done: HashSet<String>,
     /// Upper bound of every wait inside a call (`wait_ms` is clamped to it).
     pub wait: Duration,
+    /// The branch task worktrees start from.
+    pub main_branch: String,
+    /// The git write runner of start_task and commit_task (its timeout is capped below
+    /// [`CALL_LIMIT`]).
+    pub git: vr_git_write::Options,
 }
 
 impl ToolConfig {
@@ -87,6 +98,11 @@ impl ToolConfig {
             },
             external_done: HashSet::new(),
             wait: DEFAULT_WAIT,
+            main_branch: lifecycle::MAIN_BRANCH.to_owned(),
+            git: vr_git_write::Options {
+                timeout: GIT_LIMIT,
+                ..vr_git_write::Options::default()
+            },
         }
     }
 }
@@ -100,6 +116,8 @@ pub struct ToolEnv {
     heavy: Heavy,
     runs: Mutex<Runs>,
     asks: AskBook,
+    /// Opened on the first lifecycle call (the repo may not be a git repo at all).
+    task_git: Mutex<Option<Arc<TaskGit>>>,
 }
 
 impl std::fmt::Debug for ToolEnv {
@@ -120,6 +138,7 @@ impl ToolEnv {
         cfg.wait = cfg
             .wait
             .min(CALL_LIMIT.saturating_sub(Duration::from_secs(5)));
+        cfg.git.timeout = cfg.git.timeout.min(GIT_LIMIT);
         Arc::new(ToolEnv {
             cfg,
             access,
@@ -128,6 +147,7 @@ impl ToolEnv {
             heavy,
             runs: Mutex::new(Runs::default()),
             asks: AskBook::default(),
+            task_git: Mutex::new(None),
         })
     }
 
@@ -212,6 +232,14 @@ impl Failure {
         }
     }
 
+    fn lifecycle(e: LifecycleError) -> Failure {
+        match e {
+            LifecycleError::Store(e) => Failure::store(e),
+            LifecycleError::Board { text, revision } => Failure { text, revision },
+            other => Failure::text(other.to_string()),
+        }
+    }
+
     fn result(self) -> ToolResult {
         ToolResult {
             text: self.text,
@@ -261,12 +289,13 @@ fn plain_abs(cwd: &str) -> Option<PathBuf> {
     ok.then(|| lexical(p))
 }
 
-/// The key of the ask and heavy budgets. P2-12: a developer and a verifier on one task share
-/// `worker:<task id>` until `Role::Worker` names the agent; add the agent role to the key then.
-fn session_of(role: &Role) -> String {
+/// The key of the ask and heavy budgets of a session: `leader`, or `worker:<task id>:<agent>`,
+/// so a developer and a verifier on one task never share a budget (review_P2-7 F4). The worker
+/// supervisor uses the same key to drop a session's questions when its worker ends.
+pub fn session_key(role: &Role) -> String {
     match role {
         Role::Leader => "leader".to_owned(),
-        Role::Worker { task_id, .. } => format!("worker:{task_id}"),
+        Role::Worker { task_id, agent, .. } => format!("worker:{task_id}:{}", agent.name()),
     }
 }
 
@@ -915,7 +944,7 @@ impl ToolEnv {
     }
 
     fn run_heavy(&self, ctx: &CallCtx, args: &Value) -> Result<Value, String> {
-        let session = session_of(&ctx.role);
+        let session = session_key(&ctx.role);
         let steps: Vec<Vec<String>> = match (args.get("command"), args.get("argv")) {
             (Some(name), None) => {
                 let empty = Map::new();
@@ -1013,7 +1042,7 @@ impl ToolEnv {
             .and_then(Value::as_str)
             .and_then(|h| numbered(h, "heavy-"))
             .ok_or("bad handle")?;
-        let session = session_of(&ctx.role);
+        let session = session_key(&ctx.role);
         let run = lock(&self.runs).map.get(&id).cloned();
         // A worker sees only its own runs; another session's handle reads as unknown.
         let run = run
@@ -1205,7 +1234,7 @@ impl AskBook {
 
 impl ToolEnv {
     fn ask_tool(&self, ctx: &CallCtx, args: &Value, to: AskTarget) -> Result<Value, String> {
-        let session = session_of(&ctx.role);
+        let session = session_key(&ctx.role);
         let n = match (args.get("question"), args.get("check")) {
             (Some(q), None) => self.asks.ask(&session, to, q.as_str().unwrap_or(""))?,
             (None, Some(c)) => numbered(c.as_str().unwrap_or(""), "ask-").ok_or("bad check")?,
@@ -1426,6 +1455,85 @@ impl ToolEnv {
     }
 }
 
+// ---------------------------------------------------------------- task git lifecycle
+
+/// One feature's store through [`ToolEnv::with_store`], for `orch/lifecycle.rs`.
+struct EnvBoards<'a> {
+    env: &'a ToolEnv,
+    feature: &'a str,
+}
+
+impl Boards for EnvBoards<'_> {
+    fn with_board<T>(
+        &self,
+        f: impl FnOnce(&mut BoardStore) -> lifecycle::Result<T>,
+    ) -> lifecycle::Result<T> {
+        let mut inner = None;
+        let out = self.env.with_store(self.feature, |s| {
+            f(s).map_err(|e| {
+                inner = Some(e);
+                Failure::text("")
+            })
+        });
+        match out {
+            Ok((v, _)) => Ok(v),
+            Err(fail) => Err(inner.unwrap_or(LifecycleError::Board {
+                text: fail.text,
+                revision: fail.revision,
+            })),
+        }
+    }
+}
+
+impl ToolEnv {
+    fn task_git(&self) -> Result<Arc<TaskGit>, Failure> {
+        let mut slot = lock(&self.task_git);
+        if let Some(g) = slot.as_ref() {
+            return Ok(Arc::clone(g));
+        }
+        let g = TaskGit::open(&self.cfg.repo, &self.cfg.main_branch, self.cfg.git.clone())
+            .map(Arc::new)
+            .map_err(Failure::lifecycle)?;
+        *slot = Some(Arc::clone(&g));
+        Ok(g)
+    }
+
+    fn start_task(&self, args: &Value) -> Result<Value, Failure> {
+        let feature = self.feature_of(args);
+        let id = args["id"].as_str().unwrap_or("");
+        let git = self.task_git()?;
+        let boards = EnvBoards {
+            env: self,
+            feature: &feature,
+        };
+        let s = git.start_task(&boards, id).map_err(Failure::lifecycle)?;
+        Ok(json!({
+            "board": feature, "revision": s.revision, "id": s.id, "status": "in progress",
+            "worktree": s.worktree.to_string_lossy(), "branch": s.branch, "base": s.base,
+            "adopted": s.adopted,
+        }))
+    }
+
+    fn commit_task(&self, args: &Value) -> Result<Value, Failure> {
+        let feature = self.feature_of(args);
+        let id = args["id"].as_str().unwrap_or("");
+        let message = args.get("message").and_then(Value::as_str);
+        let git = self.task_git()?;
+        let boards = EnvBoards {
+            env: self,
+            feature: &feature,
+        };
+        let c = git
+            .commit_task(&boards, id, message)
+            .map_err(Failure::lifecycle)?;
+        Ok(json!({
+            "board": feature, "revision": c.revision, "id": c.id, "commit": c.commit,
+            "committed": c.files, "left_out": lifecycle::listed(&c.left_out),
+            "left_out_count": c.left_out.len(), "refused": c.refused,
+        }))
+    }
+}
+
 // ---------------------------------------------------------------- the tool table
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1439,6 +1547,8 @@ enum Kind {
     HeavyStatus,
     AskUser,
     AskLeader,
+    StartTask,
+    CommitTask,
 }
 
 const KINDS: &[Kind] = &[
@@ -1451,6 +1561,8 @@ const KINDS: &[Kind] = &[
     Kind::HeavyStatus,
     Kind::AskUser,
     Kind::AskLeader,
+    Kind::StartTask,
+    Kind::CommitTask,
 ];
 
 fn id_schema() -> Value {
@@ -1497,6 +1609,8 @@ impl Kind {
             Kind::HeavyStatus => "heavy_status",
             Kind::AskUser => "ask_user",
             Kind::AskLeader => "ask_leader",
+            Kind::StartTask => "start_task",
+            Kind::CommitTask => "commit_task",
         }
     }
 
@@ -1580,6 +1694,19 @@ impl Kind {
                     "wait_ms": wait_schema(),
                 }}),
             ),
+            Kind::StartTask => (
+                "Creates the task's worktree .claude/worktrees/<id> on a new branch team/<id> from the main branch and marks the row in progress with them. Refused for a row with problems (an unparseable Files cell included), one already started, or one not waiting to start.",
+                json!({"type": "object", "additionalProperties": false, "required": ["id"], "properties": {
+                    "board": board_schema(), "id": id_schema(),
+                }}),
+            ),
+            Kind::CommitTask => (
+                "Commits, in the task's worktree, the changed files its Files globs name; other changed files are listed in left_out and never added. Refused when the Files cell cannot be parsed or no changed file is in scope. message defaults to '<id>: <task>'.",
+                json!({"type": "object", "additionalProperties": false, "required": ["id"], "properties": {
+                    "board": board_schema(), "id": id_schema(),
+                    "message": {"type": "string", "minLength": 1, "maxLength": MAX_MESSAGE},
+                }}),
+            ),
         };
         ToolSpec {
             name: self.name().into(),
@@ -1657,6 +1784,8 @@ impl Tool for TeamTool {
             },
             Kind::AskUser => plain_result(env.ask_tool(ctx, &args, AskTarget::User)),
             Kind::AskLeader => plain_result(env.ask_tool(ctx, &args, AskTarget::Leader)),
+            Kind::StartTask => board(env.start_task(&args)),
+            Kind::CommitTask => board(env.commit_task(&args)),
         }
     }
 }
@@ -1676,7 +1805,7 @@ pub fn register(reg: &mut Registry, env: &Arc<ToolEnv>) -> Result<(), String> {
 mod tests {
     use super::*;
     use crate::orch::heavy::HeavyConfig;
-    use crate::orch::mcp::{McpServer, ServerConfig};
+    use crate::orch::mcp::{Agent, McpServer, ServerConfig};
     use crate::orch::store::OrchestratorLock;
     use crate::orch::watchdog::Watchdog;
     use std::fs;
@@ -1749,6 +1878,7 @@ mod tests {
         Role::Worker {
             task_id: "W1".into(),
             worktree: fx.repo.join(".claude/worktrees/W1"),
+            agent: Agent::Developer,
         }
     }
 
@@ -2355,6 +2485,51 @@ mod tests {
     }
 
     #[test]
+    fn a_developer_and_a_verifier_on_one_task_have_budgets_of_their_own() {
+        let fx = fixture();
+        let dev = &worker(&fx);
+        let verifier = &Role::Worker {
+            task_id: "W1".into(),
+            worktree: fx.repo.join(".claude/worktrees/W1"),
+            agent: Agent::Qc,
+        };
+        assert_eq!(session_key(dev), "worker:W1:developer");
+        assert_eq!(session_key(verifier), "worker:W1:qc");
+        assert_eq!(session_key(&Role::Leader), "leader");
+        let v = ok(call(
+            &fx.env,
+            Kind::AskLeader,
+            dev,
+            json!({"question": "dev?", "wait_ms": 0}),
+        ));
+        assert_eq!(v["state"], "open");
+        // The developer's open question does not block the verifier of the same task.
+        let v = ok(call(
+            &fx.env,
+            Kind::AskLeader,
+            verifier,
+            json!({"question": "qc?", "wait_ms": 0}),
+        ));
+        assert_eq!(v["state"], "open");
+        let from: Vec<String> = fx
+            .env
+            .asks()
+            .open_for(AskTarget::Leader)
+            .into_iter()
+            .map(|(_, s, _)| s)
+            .collect();
+        assert_eq!(from, ["worker:W1:developer", "worker:W1:qc"]);
+        // Each still has only one open question.
+        let r = call(
+            &fx.env,
+            Kind::AskLeader,
+            verifier,
+            json!({"question": "again?", "wait_ms": 0}),
+        );
+        assert!(refused(r).contains("already has an open question"));
+    }
+
+    #[test]
     fn questions_are_limited_and_answered_only_to_the_asking_session() {
         let fx = fixture();
         let (tx, rx) = std::sync::mpsc::channel();
@@ -2363,6 +2538,7 @@ mod tests {
         let other = &Role::Worker {
             task_id: "W2".into(),
             worktree: fx.repo.join(".claude/worktrees/W2"),
+            agent: Agent::Developer,
         };
         let v = ok(call(
             &fx.env,
@@ -2375,7 +2551,7 @@ mod tests {
         let ev = rx.try_recv().unwrap();
         assert_eq!(
             (ev.from.as_str(), ev.to, ev.question.as_str()),
-            ("worker:W1", AskTarget::Leader, "which crate?[2J")
+            ("worker:W1:developer", AskTarget::Leader, "which crate?[2J")
         );
         assert_eq!(fx.env.asks().open_for(AskTarget::Leader).len(), 1);
         assert!(fx.env.asks().open_for(AskTarget::User).is_empty());
@@ -2553,9 +2729,11 @@ mod tests {
                 "board_list",
                 "board_set_status",
                 "board_update_task",
+                "commit_task",
                 "heavy_status",
                 "next_ready",
-                "run_heavy"
+                "run_heavy",
+                "start_task"
             ]
         );
         let v = rpc(
@@ -2586,7 +2764,13 @@ mod tests {
             tool_names(&list),
             ["ask_leader", "heavy_status", "run_heavy"]
         );
-        for name in ["merge_task", "board_set_status", "spawn_agent"] {
+        for name in [
+            "merge_task",
+            "board_set_status",
+            "spawn_agent",
+            "start_task",
+            "commit_task",
+        ] {
             let v = rpc(
                 &mut r,
                 &mut w,
@@ -2626,5 +2810,72 @@ mod tests {
                 .unwrap()
                 .contains(".claude/worktrees/W1")
         );
+    }
+    /// start_task and commit_task through the tool layer on a temp git repo (P2-8a).
+    #[test]
+    fn start_and_commit_task_tools_scope_the_commit_and_stay_leader_only() {
+        use crate::orch::lifecycle::testkit;
+        let r = testkit::Repo::new();
+        let heavy = Heavy::new(
+            HeavyConfig {
+                lock: r.dir.path().join("heavy.lock"),
+                slots: 1,
+                wait: Duration::from_secs(10),
+                wall: None,
+                poll: Duration::from_millis(50),
+                grace: Duration::from_millis(200),
+                stall_after: None,
+                disk_min_gb: 5,
+                disk_free_gb_for_test: Some("100".into()),
+            },
+            r.dir.path().join("logs"),
+            Watchdog::new(),
+        );
+        let mut tc = ToolConfig::new(&r.root, "x");
+        tc.git = r.opts();
+        let env = ToolEnv::new(tc, Access::Owner(r.lock.clone()), heavy);
+        let l = &Role::Leader;
+        let wt = r.root.join(".claude/worktrees/T1");
+        let w = Role::Worker {
+            task_id: "T1".into(),
+            worktree: wt.clone(),
+            agent: Agent::Developer,
+        };
+
+        // A worker never gets the lifecycle tools, even called directly.
+        for kind in [Kind::StartTask, Kind::CommitTask] {
+            assert!(!kind.allowed(&w));
+            assert!(refused(call(&env, kind, &w, json!({"id": "T1"}))).contains("not available"));
+        }
+        assert!(refused(call(&env, Kind::StartTask, l, json!({"id": "T 1"}))).contains("invalid"));
+        assert!(refused(call(&env, Kind::StartTask, l, json!({"id": "T2"}))).contains("Files"));
+        assert!(
+            refused(call(&env, Kind::CommitTask, l, json!({"id": "T1"})))
+                .contains("start_task first")
+        );
+
+        let v = ok(call(&env, Kind::StartTask, l, json!({"id": "T1"})));
+        assert_eq!(v["worktree"], wt.to_str().unwrap());
+        assert_eq!(v["branch"], "team/T1");
+        assert_eq!(v["status"], "in progress");
+        let listed = ok(call(&env, Kind::BoardList, l, json!({"ids": ["T1"]})));
+        assert_eq!(listed["rows"][0]["status"], "in progress");
+        assert_eq!(listed["rows"][0]["runtime"]["branch"], "team/T1");
+        assert_eq!(listed["revision"], v["revision"]);
+
+        r.write(&wt, "src/a.rs", "a2\n");
+        r.write(&wt, "extra.txt", "x\n");
+        let c = ok(call(
+            &env,
+            Kind::CommitTask,
+            l,
+            json!({"id": "T1", "message": "T1: scoped"}),
+        ));
+        assert_eq!(c["committed"], json!(["src/a.rs"]));
+        assert_eq!(c["left_out"], "extra.txt");
+        assert_eq!(c["left_out_count"], 1);
+        assert_eq!(c["commit"], r.git(&wt, &["rev-parse", "HEAD"]));
+        assert_eq!(r.git(&wt, &["log", "-1", "--format=%s"]), "T1: scoped");
+        assert_eq!(r.git(&wt, &["status", "--porcelain"]), "?? extra.txt");
     }
 }

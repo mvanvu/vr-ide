@@ -599,6 +599,7 @@ impl App {
         }
         self.workspace = next;
         self.roots_changed();
+        crate::remote::lifecycle::release_roots(self, gone_paths.clone());
         self.sync_mode();
         self.remember_workspace();
         // Built (or rebuilt by the last session's close) while the old roots were in place.
@@ -773,6 +774,7 @@ impl App {
     pub fn remove_root(&mut self, id: RootId) -> Result<Root, WorkspaceError> {
         let root = self.workspace.remove(id)?;
         self.roots_changed();
+        crate::remote::lifecycle::release_roots(self, vec![root.path.clone()]);
         Ok(root)
     }
 
@@ -784,6 +786,7 @@ impl App {
     /// Refused while a project replace writes files.
     pub fn open_workspace(&mut self, ws: Workspace) {
         if !self.replace_allows_switch(self.t("ws.open_title")) {
+            crate::remote::lifecycle::release_roots(self, ws.paths());
             return;
         }
         if let Some(message) = self.sessions_closing_message() {
@@ -839,6 +842,7 @@ impl App {
     /// open): the unsaved-files question, then the switch.
     pub(crate) fn open_workspace_closing_sessions(&mut self, ws: Workspace) {
         if !self.replace_allows_switch(self.t("ws.open_title")) {
+            crate::remote::lifecycle::release_roots(self, ws.paths());
             return;
         }
         let unsaved: Vec<String> = self
@@ -879,12 +883,15 @@ impl App {
     /// buffers are in the recovery folder; when that write fails nothing is discarded.
     pub(crate) fn answer_open_workspace(&mut self, ws: Workspace, button: usize) {
         if !self.replace_allows_switch(self.t("ws.open_title")) {
+            // A `/ws open` of server folders that does not switch: the helper closes them.
+            crate::remote::lifecycle::release_roots(self, ws.paths());
             return;
         }
         match button {
             0 => {
                 for i in 0..self.docs.len() {
                     if self.docs[i].is_modified() && save_doc(self, i) != SaveOutcome::Saved {
+                        crate::remote::lifecycle::release_roots(self, ws.paths());
                         return;
                     }
                 }
@@ -901,7 +908,10 @@ impl App {
                             self.info(self.tf("quit.kept", &[("files", &list.join(", "))]));
                         }
                     }
-                    Err(e) => self.error(e),
+                    Err(e) => {
+                        crate::remote::lifecycle::release_roots(self, ws.paths());
+                        self.error(e)
+                    }
                 }
             }
             _ => {}
@@ -1050,8 +1060,11 @@ impl App {
         if !crate::remote::take_place(self, &ws) {
             return;
         }
+        let old = self.workspace.paths();
         self.workspace = ws;
         self.roots_changed();
+        // `/ws open` in a remote window: the server folders left are closed on the helper.
+        crate::remote::lifecycle::release_roots(self, old);
         // Results of the old workspace that were not searched again over the new one.
         commands::search::clear_stale(self);
         self.sync_mode();
@@ -1062,7 +1075,7 @@ impl App {
     /// hung up off the UI thread; a session's account hold, change tracker and store go with
     /// it) and hides both panels. The AI picker is dropped too: it names a folder of the old
     /// workspace. The session store's next save holds none of them.
-    fn close_sessions(&mut self) {
+    pub(crate) fn close_sessions(&mut self) {
         // Hidden first: closing the last session of a shown panel would build the empty
         // state on the old folder.
         crate::ai::hide(self);
@@ -1075,6 +1088,24 @@ impl App {
         for i in (0..self.terminal.tabs.len()).rev() {
             commands::terminal::close_tab(self, i);
         }
+    }
+
+    /// `remote.disconnect` after its question (R29): every terminal, AI session and tab closes
+    /// (unsaved text was saved or kept in the recovery folder by the question), late answers
+    /// and a pending folder check are dropped, and the window has no folder. The caller then
+    /// ends the link and turns the window local.
+    pub(crate) fn empty_for_disconnect(&mut self) {
+        self.close_sessions();
+        for i in (0..self.docs.len()).rev() {
+            self.close_doc(i);
+        }
+        self.place_jobs.clear();
+        // A late Add Folder answer would name a server folder in a window turning local.
+        self.ws_job = None;
+        self.workspace = Workspace::empty();
+        self.roots_changed();
+        commands::search::clear_stale(self);
+        self.sync_mode();
     }
 
     /// Roots are not replaced while a project replace writes files: the tabs it hands

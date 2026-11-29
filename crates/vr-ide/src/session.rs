@@ -2,6 +2,11 @@
 //! `state_dir()/session.toml` and restored by the next `--session` launch (the desktop
 //! launcher). Every other launch never reads or writes it.
 //!
+//! - A remote window (R29, SEC-R9, AC-R20) is kept as its `[remote]` section only (the
+//!   validated target and the server folders); roots, tabs, expanded folders, terminal folders
+//!   and AI sessions are written empty, so no server path ever lands in a field a later local
+//!   start would open on the local disk. Its restore connects to nothing (D36 Q3): the
+//!   workspace goes first in the recent remote list and the window starts on the welcome screen.
 //! - Kept: workspace roots, file tabs (cursor, scroll, read/edit mode), the active tab, the
 //!   explorer's expanded folders, the terminal panel's layout and each terminal's folder, and
 //!   the AI panel's own section ([`AiSection`]). Never kept: buffer text, terminal input,
@@ -80,6 +85,18 @@ pub struct Session {
     pub tabs: Vec<TabState>,
     pub terminal: TerminalLayout,
     pub ai: AiSection,
+    /// The SSH workspace the window had; when present every local path field above is empty.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote: Option<RemoteSection>,
+}
+
+/// `[remote]`: the validated ssh target and the server folders of a remote window. Never read
+/// as local paths; restored only as a recent remote row.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RemoteSection {
+    pub host: String,
+    pub folders: Vec<PathBuf>,
 }
 
 /// A file tab. Lines and columns count from 0, columns in characters.
@@ -267,12 +284,23 @@ pub fn restore(app: &mut App, r: Restore) {
     let Some(s) = session else {
         return;
     };
+    // A remote window's session: a recent remote row, nothing opened, nothing connected.
+    if let Some(r) = &s.remote {
+        if keeper_saves(app) {
+            app.remote_ui.record_recent(&r.host, r.folders.clone());
+        }
+        return;
+    }
     restore_explorer(app, &s.expanded);
     let skipped = restore_tabs(app, &s);
     restore_terminal(app, &s.terminal);
     if !skipped.is_empty() {
         app.warn(skipped_notice(app.lang(), &skipped));
     }
+}
+
+fn keeper_saves(app: &App) -> bool {
+    app.session.as_ref().is_some_and(Keeper::saves)
 }
 
 /// The AI section read at start, once, in the window that saves (see the module docs).
@@ -772,6 +800,9 @@ pub fn flush(app: &mut App) {
 
 /// What the window has open now, as it would be saved.
 pub fn snapshot(app: &App) -> Session {
+    if app.is_remote() {
+        return remote_snapshot(app);
+    }
     let roots = app
         .workspace
         .paths()
@@ -864,12 +895,66 @@ pub fn snapshot(app: &App) -> Session {
             .as_ref()
             .map(|k| k.ai.clone())
             .unwrap_or_default(),
+        remote: None,
+    }
+}
+
+/// A remote window as saved (SEC-R9): the `[remote]` section and the panel layout; every
+/// field that holds a path is empty. A window without a validated target (tests) keeps no
+/// section either.
+fn remote_snapshot(app: &App) -> Session {
+    let p = &app.terminal;
+    let ai = app.session.as_ref().map(|k| &k.ai);
+    let remote = app.remote_target().and_then(|host| {
+        let folders: Vec<PathBuf> = (app.workspace.paths().into_iter())
+            .filter(|f| utf8(f))
+            .take(MAX_ROOTS)
+            .collect();
+        crate::ssh::remote_recent::Entry::new(host, folders.clone()).map(|_| RemoteSection {
+            host: host.to_string(),
+            folders,
+        })
+    });
+    Session {
+        terminal: TerminalLayout {
+            shown: false,
+            position: Some(p.position),
+            height_percent: Some(p.height_percent),
+            width_percent: Some(p.width_percent),
+            folders: Vec::new(),
+            active: 0,
+        },
+        ai: AiSection {
+            shown: false,
+            width: ai.and_then(|a| a.width),
+            sessions: Vec::new(),
+        },
+        remote,
+        ..Session::default()
     }
 }
 
 /// Caps counts and clamps numbers of a session read from the file (SEC-6). Paths are checked
 /// where they are used.
 pub fn sanitize(mut s: Session) -> Session {
+    // `[remote]` present: the local path fields are empty, whatever the file says (SEC-R9);
+    // a section the recent remote list would refuse (bad target or folders) is dropped.
+    if let Some(r) = s.remote.take() {
+        s.roots.clear();
+        s.tabs.clear();
+        s.active_tab = 0;
+        s.expanded.clear();
+        s.terminal.folders.clear();
+        s.terminal.active = 0;
+        s.terminal.shown = false;
+        s.ai.sessions.clear();
+        s.remote = crate::ssh::remote_recent::Entry::new(&r.host, r.folders.clone()).map(|e| {
+            RemoteSection {
+                host: e.host,
+                folders: e.folders,
+            }
+        });
+    }
     s.roots.retain(|p| plain_absolute(p));
     s.roots.truncate(MAX_ROOTS);
     s.tabs.truncate(MAX_TABS);

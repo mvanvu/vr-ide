@@ -1126,6 +1126,38 @@ pub(crate) fn spawn_sized(
             reason: app.t("remote_term.local_refused").into(),
         });
     }
+    spawn_here(app, output, program, args, cwd, extras, env, (cols, rows))
+}
+
+/// The ssh login of the window's own link (R28 connect, R29 login again after a drop): a
+/// vr-ide program on this machine in vr-ide's state folder, so it also starts in an SSH
+/// workspace. Never a workspace program: `program` is the ssh the connect found and `cwd` the
+/// state folder (both from the link, never from the server).
+pub(crate) fn spawn_link_login(
+    app: &App,
+    output: &Arc<AtomicBool>,
+    program: &Path,
+    args: Vec<OsString>,
+    cwd: &Path,
+    extras: SpawnExtras,
+    env: Vec<(OsString, OsString)>,
+) -> Result<Terminal, TermError> {
+    let size = spawn_size(app);
+    spawn_here(app, output, program, args, cwd, extras, env, size)
+}
+
+/// Starts `program` on this machine, without the place switch (callers decide).
+#[allow(clippy::too_many_arguments)]
+fn spawn_here(
+    app: &App,
+    output: &Arc<AtomicBool>,
+    program: &Path,
+    args: Vec<OsString>,
+    cwd: &Path,
+    extras: SpawnExtras,
+    env: Vec<(OsString, OsString)>,
+    (cols, rows): (u16, u16),
+) -> Result<Terminal, TermError> {
     let p = &app.terminal;
     let mut child = child_env(&p.env, crate::theme::ColorDepth::detect());
     child.extend(env);

@@ -130,7 +130,8 @@ impl Place {
 }
 
 /// The place as `App` holds it: anyone reads it, only [`App::become_remote`] changes it (arming
-/// the fence first), and nothing sets it back to local.
+/// the fence first), and only [`App::become_local`] sets it back, after `remote.disconnect`
+/// emptied the window.
 #[derive(Default)]
 pub struct PlaceSlot(Place);
 
@@ -191,8 +192,8 @@ impl App {
         }
     }
 
-    /// Turns this window into an SSH workspace, once. Arms the process fence when
-    /// [`FENCE_ENABLED`]; nothing turns it back (a remote window stays remote until it closes).
+    /// Turns this window into an SSH workspace. Arms the process fence when [`FENCE_ENABLED`];
+    /// only `remote.disconnect` turns it back ([`App::become_local`]).
     pub fn become_remote(&mut self, place: RemotePlace) -> Result<(), BecomeRemoteError> {
         if self.is_remote() {
             return Err(BecomeRemoteError::AlreadyRemote);
@@ -218,6 +219,64 @@ impl App {
         self.monitor.branch = None;
         self.dirty = true;
         Ok(())
+    }
+
+    /// `remote.disconnect` (R29): the window becomes a fresh, empty local window. Refused with
+    /// one notice (the window stays fenced) while anything of the SSH workspace is still open:
+    /// a folder, a tab, a terminal, an AI session or a pending server job. Otherwise every modal
+    /// closes (dialog, palette, folder pickers, explorer menu) and every place-bound part is
+    /// dropped and made new: git and its server binding, the server watch set, the explorer's
+    /// file system and listings, the place jobs and the remote side (its recent list read
+    /// again); only then is the fence taken down. Returns whether the window is local now.
+    pub(crate) fn become_local(&mut self) -> bool {
+        if !self.is_remote() {
+            return true;
+        }
+        let left = self.place_leftovers();
+        if !left.is_empty() {
+            let text = self.tf("rleave.not_empty", &[("what", &left.join(", "))]);
+            self.error(text);
+            return false;
+        }
+        self.dialog = None;
+        crate::commands::palette::close(self);
+        self.folder_picker = None;
+        self.explorer.menu = None;
+        self.modal_since = None;
+        self.place.0 = Place::default();
+        if FENCE_ENABLED {
+            vr_core::fence::disarm();
+        }
+        crate::git::reset_place(self);
+        self.place_watcher = None;
+        self.explorer.watched.clear();
+        crate::commands::explorer::attach(self);
+        self.place_jobs = Default::default();
+        crate::remote::reset(self);
+        self.monitor.branch = None;
+        self.dirty = true;
+        true
+    }
+
+    /// What of the SSH workspace is still open, named for the refusal of [`App::become_local`].
+    fn place_leftovers(&self) -> Vec<String> {
+        let mut out: Vec<&str> = Vec::new();
+        if !self.workspace.is_empty() {
+            out.push(self.t("rleave.left_folders"));
+        }
+        if !self.docs.is_empty() {
+            out.push(self.t("rleave.left_tabs"));
+        }
+        if !self.terminal.tabs.is_empty() {
+            out.push(self.t("rleave.left_terminals"));
+        }
+        if !self.ai.sessions.is_empty() {
+            out.push(self.t("rleave.left_agents"));
+        }
+        if crate::place_jobs::pending(self) > 0 || self.ws_job.is_some() {
+            out.push(self.t("rleave.left_jobs"));
+        }
+        out.into_iter().map(str::to_string).collect()
     }
 
     /// The command guard: `true` when `rule` lets the command run in this window, else the

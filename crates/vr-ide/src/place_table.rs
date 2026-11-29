@@ -112,6 +112,9 @@ pub const COMMANDS: &[(&str, Where)] = &[
     ("ssh.connect", PLAIN_SSH),
     // Refused by the command itself in a remote window ("already connected"), with the target.
     ("remote.connect", Any),
+    // Act on the window's own link; a local window gets "not connected".
+    ("remote.disconnect", Any),
+    ("remote.retry", Any),
     ("ai.toggle", RemoteOk),
     ("ai.new", RemoteOk),
     ("ai.next", Any),
