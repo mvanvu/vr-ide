@@ -8,7 +8,7 @@ Usage (from the project root):
 Without paths, every changed *.png between <rev> and the working tree is compared. For each image it
 prints the share of changed pixels, whether the size changed, and the bounding box of the change. Images
 are grouped by screen (the file name without its size / theme / scale suffixes); each group gets one
-contact sheet in <out> (default .ai-dev-team/workspace/qa-artifacts/golden-diff/) with one row per image:
+contact sheet in <out> (default .vr-team/workspace/qa-artifacts/golden-diff/) with one row per image:
 old | new | changed pixels in red. The reviewer opens every sheet and the full-size pair of each image
 the summary flags.
 
@@ -26,7 +26,7 @@ Pair mode (--pair): compares built screenshots (<build_dir>) with reference imag
 approved mockup or design-source screenshots). Files are matched by file-name stem, or by a --pair-map file
 with one `build_stem reference_stem` per line (blank lines and # comments ignored; unmapped stems still match
 by name). Each pair gets one row on its screen's contact sheet in <out> (default
-.ai-dev-team/workspace/qa-artifacts/golden-pair/): reference left, build right, both scaled to the same
+.vr-team/workspace/qa-artifacts/golden-pair/): reference left, build right, both scaled to the same
 height. For each pair it prints both names, both sizes and a coarse difference score (mean absolute
 difference in percent after scaling both to 64 px high, greyscale; 0 = same, a high score means look first),
 then the unmatched files of both sides. Pair mode never decides pass or fail: the reviewer opens the sheets.
@@ -369,18 +369,18 @@ def main():
     ap.add_argument('paths', nargs='*')
     args = ap.parse_args()
     if args.pair:
-        args.out = args.out or '.ai-dev-team/workspace/qa-artifacts/golden-pair'
+        args.out = args.out or '.vr-team/workspace/qa-artifacts/golden-pair'
         return pair_mode(args)
     if not args.base:
         print('golden-diff: --base <rev> or --pair <reference_dir> is required', file=sys.stderr)
         return 64
-    args.out = args.out or '.ai-dev-team/workspace/qa-artifacts/golden-diff'
+    args.out = args.out or '.vr-team/workspace/qa-artifacts/golden-diff'
     if git('rev-parse', '--verify', '--quiet', args.base).returncode:
         print(f'golden-diff: unknown base {args.base}', file=sys.stderr)
         return 64
     listed = git('diff', '--name-only', args.base, '--', *(args.paths or ['.'])).stdout.decode().split()
     untracked = git('ls-files', '--others', '--exclude-standard', '--', *(args.paths or ['.'])).stdout.decode().split()
-    files = sorted({f for f in listed + untracked if f.lower().endswith('.png') and not f.startswith('.ai-dev-team/')})
+    files = sorted({f for f in listed + untracked if f.lower().endswith('.png') and not f.startswith('.vr-team/')})
     os.makedirs(args.out, exist_ok=True)
     results, flagged = {}, 0
     for f in files:

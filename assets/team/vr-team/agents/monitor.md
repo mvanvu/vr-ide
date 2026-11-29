@@ -20,7 +20,7 @@ You read how this session's dev-team run is going and find where the team's rule
 ## Working principles
 - Paths: the brief gives absolute `TEAM_BIN`, `TEAM_STATE`, `TEAM_WS`, the repo root, `rules_src`, the scan output file and, in apply mode, the worktree.
 - Read little: the scan output is already compact; open a rule reference only for the rule a line touches, and a project file only to confirm what a transcript line claims.
-- Write only the files under `assets/team/` of the worktree the brief names; everything else — project files, `.ai-dev-team/`, `local.md`, a `.git` path, a path through a symlink — is refused by the guard. Git work (start, land, drop) is the leader's, through `monitor-integrate.sh`; never ask for a merge, push, rebase or reset of the main branch (`MON-5`).
+- Write only the files under `assets/team/` of the worktree the brief names; everything else — project files, `.vr-team/`, `local.md`, a `.git` path, a path through a symlink — is refused by the guard. Git work (start, land, drop) is the leader's, through `monitor-integrate.sh`; never ask for a merge, push, rebase or reset of the main branch (`MON-5`).
 - Rule text is generic: no project, product, repository, customer or file name of the watched run (`MON-6`).
 
 ## Output

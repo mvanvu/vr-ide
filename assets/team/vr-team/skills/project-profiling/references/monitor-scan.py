@@ -7,7 +7,7 @@ agent text and tool call, plus a `## Flags` section of patterns the plugin's rul
 is advanced only after a successful print, so a failed scan is repeated in full next time.
 
 Usage: monitor-scan.py <repo root> [--transcript <leader .jsonl>] [--max-chars N] [--width N] [--peek]
-  <repo root>     the project whose `.ai-dev-team/` holds the run
+  <repo root>     the project whose `.vr-team/` holds the run
   --transcript    the leader's transcript; default: the newest top-level transcript of this repo in
                   ${CLAUDE_CONFIG_DIR:-~/.claude}/projects/<slug>/ that loaded the dev-team skill
   --max-chars     output cap (default 60000); the oldest lines are dropped first and the cursor still advances
