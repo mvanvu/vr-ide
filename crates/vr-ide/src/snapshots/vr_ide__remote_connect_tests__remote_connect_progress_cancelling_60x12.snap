@@ -4,11 +4,11 @@ expression: "popup(&app, 60, 12)"
 ---
 
 
-            ┌ SSH: bob@h ─────────────────────┐
-            │ ✓ Checking the server           │
-            │ ✓ Downloading the helper (50 %) │
-            │ › Copying the helper (30 %)     │
-            │   Starting                      │
-            │                                 │
-            │ cancelling…                     │
-            └─────────────────────────────────┘
+            ┌ SSH: bob@h ──────────────────────┐
+            │ ✓ Checking the server            │
+            │ ✓ Downloading the helper (50 %)  │
+            │ › Copying the helper (30 %)      │
+            │   Starting                       │
+            │                                  │
+            │ cancelling…                      │
+            └──────────────────────────────────┘

@@ -98,6 +98,8 @@
 "f3" = "focus.editor"
 # The welcome screen's Add workspace button: choose a folder to work in.
 "shift+f1" = "workspace.add_workspace"
+# Open a folder of an SSH host as this window's workspace (the host list in the command window).
+"ctrl+f1" = "remote.connect"
 
 [editor]
 # Read mode / edit mode (D145): a file opens in read mode; ctrl+i edits, escape goes back to

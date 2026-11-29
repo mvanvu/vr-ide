@@ -160,6 +160,8 @@ pub fn exit_with(
     crate::session::save_on_quit(app);
     // Terminals get SIGHUP (SIGKILL after a grace period) and are reaped before vr-ide exits
     // (AC-14d); each wait is bounded by vr-term.
+    // A connect in progress ends with the window; its login goes to the panel to be reaped.
+    crate::remote::shutdown(app);
     crate::commands::terminal::shutdown(app);
     crate::ai::shutdown(app);
     // A git read stuck on a slow disk must not outlive vr-ide (SEC-1).

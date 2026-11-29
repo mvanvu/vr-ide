@@ -703,7 +703,7 @@ fn welcome_without_a_folder_shows_the_add_workspace_button_and_its_key() {
         let mut app = empty_welcome_app();
         let screen = lines(&mut app, w, h).join("\n");
         assert!(
-            screen.contains("+ Add workspace   shift+f1"),
+            screen.contains("+ Add workspace") && screen.contains("shift+f1"),
             "{w}x{h}:\n{screen}"
         );
         assert!(!screen.contains("files"), "{w}x{h}:\n{screen}");
@@ -714,15 +714,21 @@ fn welcome_without_a_folder_shows_the_add_workspace_button_and_its_key() {
             .collect();
         assert_eq!(buttons.len(), 1, "{w}x{h}");
         let r = buttons[0].0;
-        assert_eq!(
-            usize::from(r.width),
-            crate::ui::welcome::add_workspace_face(&app).chars().count()
-        );
+        // The buttons line up: each is padded to the widest face (the SSH entry).
+        let widest = crate::ui::welcome::add_workspace_face(&app)
+            .chars()
+            .count()
+            .max(" SSH: Connect to Host… ".chars().count());
+        assert_eq!(usize::from(r.width), widest);
         let t = draw(&mut app, w, h);
         let row: String = (r.x..r.x + r.width)
             .map(|x| t.backend().buffer()[(x, r.y)].symbol().to_string())
             .collect();
-        assert_eq!(row, crate::ui::welcome::add_workspace_face(&app), "{w}x{h}");
+        assert_eq!(
+            row.trim_end(),
+            crate::ui::welcome::add_workspace_face(&app).trim_end(),
+            "{w}x{h}"
+        );
         // The button wears the theme's button colours.
         let cell = &t.backend().buffer()[(r.x + 1, r.y)];
         assert_eq!(
@@ -743,6 +749,105 @@ fn welcome_without_a_folder_shows_the_add_workspace_button_and_its_key() {
             .iter()
             .all(|(_, h)| *h != crate::ui::welcome::WelcomeHit::AddWorkspace)
     );
+}
+
+fn click_at(app: &mut App, column: u16, row: u16) {
+    app.handle_mouse(crossterm::event::MouseEvent {
+        kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+        column,
+        row,
+        modifiers: crossterm::event::KeyModifiers::NONE,
+    });
+}
+
+/// AC-R1: the SSH entry sits in the action list with its key, at every size, and a click on
+/// it runs `remote.connect` (the host list of `/remote`).
+#[test]
+fn welcome_remote_connect_entry_shows_its_key_and_a_click_opens_the_host_list() {
+    for (w, h) in [(120, 40), (80, 24), (40, 12)] {
+        let mut app = empty_welcome_app();
+        let screen = lines(&mut app, w, h).join("\n");
+        assert!(
+            screen.contains("SSH: Connect to Host…   ctrl+f1"),
+            "{w}x{h}:\n{screen}"
+        );
+        let hit = app
+            .welcome_hits
+            .iter()
+            .find(|(_, h)| *h == crate::ui::welcome::WelcomeHit::RemoteConnect)
+            .unwrap_or_else(|| panic!("no SSH entry at {w}x{h}"))
+            .0;
+        click_at(&mut app, hit.x + 2, hit.y);
+        assert_eq!(
+            app.palette.as_ref().map(|p| p.input.text().to_string()),
+            Some("/remote ".to_string()),
+            "{w}x{h}"
+        );
+    }
+    // Vietnamese text, same entry.
+    let mut app = empty_welcome_app();
+    app.settings.language = vr_config::UiLanguage::Vi;
+    let screen = lines(&mut app, 120, 40).join("\n");
+    assert!(screen.contains("SSH: Kết nối tới máy chủ…"), "{screen}");
+}
+
+/// SEC-R8: a remote window has no Add workspace button (it would raise the local picker) and
+/// no SSH entry; a click where the button was opens nothing.
+#[test]
+fn welcome_in_a_remote_window_draws_no_local_picker_button() {
+    let install = tempfile::tempdir().unwrap();
+    let (remote, _handle) = vr_remote::testkit::remote(install.path());
+    let fs: std::sync::Arc<dyn vr_fs::WorkspaceFs> =
+        std::sync::Arc::new(crate::place_tests::ServerFs(vr_fs::LocalFs::new()));
+    let mut app = empty_welcome_app();
+    app.become_remote(crate::place::RemotePlace::new(remote, fs))
+        .expect("a local window turns remote");
+    for (w, h) in [(120, 40), (80, 24), (40, 12)] {
+        let screen = lines(&mut app, w, h).join("\n");
+        assert!(!screen.contains("Add workspace"), "{w}x{h}:\n{screen}");
+        assert!(!screen.contains("SSH: Connect"), "{w}x{h}:\n{screen}");
+        assert!(
+            app.welcome_hits.iter().all(|(_, h)| !matches!(
+                h,
+                crate::ui::welcome::WelcomeHit::AddWorkspace
+                    | crate::ui::welcome::WelcomeHit::RemoteConnect
+            )),
+            "{w}x{h}"
+        );
+        click_at(&mut app, 2, 2);
+        assert!(app.folder_picker.is_none(), "{w}x{h}");
+    }
+}
+
+/// SEC-R8: a remote window never opens the local folder picker, by the key (shift+f1), the
+/// palette command or the welcome click arm; each shows the one refusal notice.
+#[test]
+fn remote_window_add_workspace_never_opens_the_local_picker() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    let install = tempfile::tempdir().unwrap();
+    let (remote, _handle) = vr_remote::testkit::remote(install.path());
+    let fs: std::sync::Arc<dyn vr_fs::WorkspaceFs> =
+        std::sync::Arc::new(crate::place_tests::ServerFs(vr_fs::LocalFs::new()));
+    let mut app = empty_welcome_app();
+    app.become_remote(crate::place::RemotePlace::new(remote, fs))
+        .expect("a local window turns remote");
+    let want = crate::place::not_available(crate::i18n::Lang::En, "Opening a local folder");
+    assert!(want.contains("SSH workspace"), "{want}");
+    let seen = |app: &App| app.notices.iter().any(|n| n.text == want);
+
+    app.handle_key(KeyEvent::new(KeyCode::F(1), KeyModifiers::SHIFT));
+    assert!(app.folder_picker.is_none(), "key");
+    assert!(seen(&app), "key: no notice");
+
+    app.notices.clear();
+    app.run_command("workspace.add_workspace", crate::commands::CmdArgs::None);
+    assert!(app.folder_picker.is_none(), "palette");
+    assert!(seen(&app), "palette: no notice");
+
+    app.notices.clear();
+    app.add_workspace_action();
+    assert!(app.folder_picker.is_none(), "click arm");
+    assert!(seen(&app), "click arm: no notice");
 }
 
 #[test]
