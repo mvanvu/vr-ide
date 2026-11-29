@@ -124,6 +124,52 @@ pub struct Runtime {
     pub session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at: Option<u64>,
+    /// The last review verdict (APPROVED / CHANGES_REQUESTED) and the commit it was given for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review: Option<Verdict>,
+    /// The last QC verdict (QC_PASS / QC_FAIL) and the commit it was given for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qc: Option<Verdict>,
+    /// Where a gated merge stands (kept across a restart so merge_task can finish or redo it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge: Option<MergeState>,
+}
+
+/// A verdict as reported (text is data, never acted on).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Verdict {
+    pub verdict: String,
+    pub commit: String,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub at: u64,
+}
+
+/// The persisted state of a gated merge (orch/merge.rs).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergeState {
+    /// `building`, `gating`, `gated`, `merged` or `failed`.
+    pub phase: String,
+    /// The main branch commit the integration build started from.
+    #[serde(default)]
+    pub base: String,
+    /// The task commit being merged.
+    #[serde(default)]
+    pub tip: String,
+    /// The merge commit built in the integration worktree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gated: Option<String>,
+    /// The status the row had before the merge started (restored on a refusal).
+    #[serde(default)]
+    pub prior: String,
+    #[serde(default)]
+    pub attempt: u32,
+    /// The gate output tail of a failed gate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tail: Option<String>,
+    #[serde(default)]
+    pub at: u64,
 }
 
 impl Runtime {
