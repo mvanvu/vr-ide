@@ -214,14 +214,17 @@ pub fn start_dir(home: &Path, active_root: Option<&Path>) -> PathBuf {
 /// ignoring case. Nothing under one of `private` is listed, not even names (SEC-16).
 pub fn read_folders(dir: &Path, private: &[PathBuf]) -> ReadResult {
     if !private.is_empty()
+        // place: guarded (the local picker opens in a local window only)
         && let Ok(real) = dir.canonicalize()
         && private.iter().any(|p| {
+            // place: guarded (the local picker opens in a local window only)
             p.canonicalize()
                 .is_ok_and(|p| real == p || real.starts_with(&p))
         })
     {
         return Err("private folder: not listed".into());
     }
+    // place: guarded (the local picker opens in a local window only)
     let rd = std::fs::read_dir(dir).map_err(|e| describe(&e))?;
     let mut entries = Vec::new();
     let mut capped = false;
@@ -234,8 +237,10 @@ pub fn read_folders(dir: &Path, private: &[PathBuf]) -> ReadResult {
         let Ok(kind) = e.file_type() else { continue };
         // Only a link costs a stat: it lists like what it points to.
         let is_dir = if kind.is_symlink() {
+            // place: guarded (the local picker opens in a local window only)
             std::fs::metadata(e.path()).is_ok_and(|m| m.is_dir())
         } else {
+            // place: guarded (the local picker opens in a local window only)
             kind.is_dir()
         };
         if is_dir {

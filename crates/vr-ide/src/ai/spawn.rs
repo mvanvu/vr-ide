@@ -286,7 +286,9 @@ pub fn resolve(command: &str, path: Option<&OsStr>) -> Option<PathBuf> {
     if command.contains('/') {
         let p = Path::new(command);
         let executable = p
+            // place: guarded (resolve: the AI tool's own program, local starts only)
             .metadata()
+            // place: guarded (resolve: the AI tool's own program, local starts only)
             .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0);
         return (p.is_absolute() && executable).then(|| p.to_path_buf());
     }

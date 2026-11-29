@@ -1,25 +1,33 @@
-//! R34: the same-path guard sweep (AC-R17, SEC-R8), skeleton; R35 completes it.
+//! The same-path guard sweep (AC-R17, AC-R20, SEC-R8, SEC-R9): R34's harness, completed in R35.
 //!
-//! A remote window whose folder path string also exists on the local disk as a decoy with its
-//! own files, while the server's bytes live elsewhere (`testkit::remote_at`). The process fence
-//! is armed by `App::become_remote` (this is an integration binary, so `place::FENCE_ENABLED`
-//! holds) and in trap mode, so a refused local path panics even where a caller would swallow the
-//! error. Commands run in that window; afterwards:
+//! A remote window whose server folder path also exists on the local disk as a decoy with its
+//! own files, while the server's bytes live elsewhere (`testkit::remote_at`). The window holds
+//! that server folder in its `Workspace` (added through the helper as Add Folder does), its
+//! explorer lists it, and the process fence is armed by `App::become_remote` (this is an
+//! integration binary, so `place::FENCE_ENABLED` holds) and in trap mode, so a refused local
+//! path panics even where a caller would swallow the error. Every registered command, every
+//! slash command and every explorer action runs in such a window, plus a save, a terminal start
+//! and an AI start; afterwards:
 //! - no fence violation was raised (on any thread: a panic hook records them),
 //! - the decoy is unchanged since the test started (paths, sizes, mtimes, content hashes),
 //! - no local program was started other than ssh / curl (every program name of the original
-//!   `PATH` and `SHELL` lead to a spy that logs and exits, and the process's children in `/proc`),
+//!   `PATH` and `SHELL` leads to a spy that logs its folder and arguments and exits, and the
+//!   process's children in `/proc`); the in-process helper's own programs (a server shell, the
+//!   server's claude) run beneath the server's file system root and are told apart by that,
+//! - nothing local reached the screen: decoy files and names carry `LOCAL-ONLY` (the decoy
+//!   folder itself is a link to a `LOCAL-ONLY-…` folder), and neither a frame nor a notice may
+//!   show it,
 //! - every `LocalOnly` command showed its "<feature> is not available in an SSH workspace yet".
+//!
+//! Variant ([`Layout::Home`]): the server folder is the local `HOME` itself, so the server's
+//! `.config/vr-ide/…` and `.local/state/vr-ide/…` paths name vr-ide's own folders, which the
+//! fence allows; writes to them still go to the server, and a local file of those folders the
+//! server also has must stay as it was.
 //!
 //! A [`Sweep`] keeps one pristine decoy snapshot and one spy-log cursor for a whole test. What
 //! shows up between two steps (a worker of the previous step) is reported as "after <step>",
-//! never cleared, and [`Sweep::finish`] checks once more after the last step.
-//!
-//! Skeleton limits (R35 removes them): the window's `Workspace` holds no folder yet (adding a
-//! server folder to a window is R28; the explorer, file index and watcher go through `App::fs()`
-//! in R22), so the folder is opened on the window's `RemoteFs` and the file operations run
-//! through `App::fs()` directly; commands not wired to the server yet are on [`PENDING`] with
-//! the task that wires them.
+//! never cleared, and [`Sweep::finish`] waits for the steps' threads to end before it checks
+//! once more.
 //!
 //! The fence and the environment are process-wide: every test takes [`LOCK`] first, and sets the
 //! environment under it.
@@ -37,7 +45,6 @@ use std::time::{Duration, Instant, SystemTime};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
-use vr_config::{Keymap, Settings};
 use vr_core::{Document, motion};
 use vr_fs::{SaveHow, WorkspaceFs};
 use vr_ide::app::App;
@@ -52,27 +59,8 @@ use vr_remote::fs::RemoteFs;
 use vr_remote::remote::Remote;
 use vr_remote::testkit::{self, ServerHandle};
 
-/// Which runs of a command a [`PENDING`] row skips.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Arg {
-    /// Every run.
-    Any,
-    /// Only the run with a path argument (no row needs it since R23 wired `file.open <path>`;
-    /// kept until R35 removes the list).
-    #[allow(dead_code)]
-    Path,
-}
-
-/// Commands not wired to the server yet, with the runs skipped and the task that wires them.
-/// R35 runs every command and this list goes. A `LocalOnly` command never needs a row here: the
-/// guard refuses it before it runs.
-const PENDING: &[(&str, Arg, &str)] = &[
-    ("terminal.new", Arg::Any, "R24"),
-    ("terminal.toggle", Arg::Any, "R24"),
-];
-
-/// Slash commands (by name) not wired to the server yet, as [`PENDING`].
-const PENDING_SLASH: &[(&str, &str)] = &[("run", "R24")];
+/// The validated ssh target the windows came from (as the connect flow sets it).
+const TARGET: &str = "bob@devbox";
 
 /// Local programs a remote window may start: the ssh connection and the helper download.
 const ALLOWED_PROGRAMS: &[&str] = &["ssh", "curl"];
@@ -112,8 +100,20 @@ const SPIED: &[&str] = &[
     "nano",
 ];
 
+/// A program no test machine has: one dummy executable of that name sits in a folder of its
+/// own that counts as part of the original `PATH`, so the spy's "every name on PATH" rule has a
+/// name the fallback list does not carry, on any machine.
+const PROBE: &str = "vr-guard-probe";
+
+/// What a decoy file, a decoy-only name and the decoy folder's real name carry.
+const LOCAL_MARK: &str = "LOCAL-ONLY";
+
 /// How long a step waits for workers it started to show their effects.
 const SETTLE: Duration = Duration::from_millis(60);
+/// How long [`Sweep::finish`] waits for the threads the steps started to end.
+const THREADS_SETTLE: Duration = Duration::from_secs(5);
+/// How long a step waits for something it asked the server for (a listing, a save, a spawn).
+const ANSWER: Duration = Duration::from_secs(5);
 
 static LOCK: Mutex<()> = Mutex::new(());
 static VIOLATIONS: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -154,36 +154,47 @@ fn take_violations() -> Vec<String> {
 /// A file tree as it stands: per entry its kind, size, mtime and a content hash.
 type Snapshot = BTreeMap<PathBuf, (char, u64, SystemTime, u64)>;
 
-fn snapshot(dir: &Path) -> Snapshot {
-    fn walk(dir: &Path, out: &mut Snapshot) {
+/// `dir` and everything beneath it, `skip` (and what is beneath those) left out. A link at
+/// `dir` itself is followed, a link inside is recorded as a link.
+fn snapshot(dir: &Path, skip: &[PathBuf]) -> Snapshot {
+    fn walk(dir: &Path, skip: &[PathBuf], out: &mut Snapshot) {
         let mut entries: Vec<_> = std::fs::read_dir(dir)
             .unwrap()
             .map(|e| e.unwrap().path())
+            .filter(|p| !skip.contains(p))
             .collect();
         entries.sort();
         for p in entries {
-            let m = std::fs::symlink_metadata(&p).unwrap();
-            let mtime = m.modified().unwrap();
-            if m.file_type().is_symlink() {
-                let target = std::fs::read_link(&p).unwrap();
-                out.insert(
-                    p,
-                    ('l', 0, mtime, hash(target.as_os_str().as_encoded_bytes())),
-                );
-            } else if m.is_dir() {
-                out.insert(p.clone(), ('d', 0, mtime, 0));
-                walk(&p, out);
-            } else {
-                let bytes = std::fs::read(&p).unwrap();
-                out.insert(p, ('f', m.len(), mtime, hash(&bytes)));
+            if let Some(v) = entry(&p) {
+                let is_dir = v.0 == 'd';
+                out.insert(p.clone(), v);
+                if is_dir {
+                    walk(&p, skip, out);
+                }
             }
         }
     }
     let mut out = Snapshot::new();
-    let m = std::fs::symlink_metadata(dir).unwrap();
-    out.insert(dir.to_path_buf(), ('d', 0, m.modified().unwrap(), 0));
-    walk(dir, &mut out);
+    if let Some(v) = entry(dir) {
+        out.insert(dir.to_path_buf(), v);
+    }
+    walk(dir, skip, &mut out);
     out
+}
+
+/// One entry of a [`Snapshot`]; `None` when nothing is there.
+fn entry(p: &Path) -> Option<(char, u64, SystemTime, u64)> {
+    let m = std::fs::symlink_metadata(p).ok()?;
+    let mtime = m.modified().unwrap();
+    Some(if m.file_type().is_symlink() {
+        let target = std::fs::read_link(p).unwrap();
+        ('l', 0, mtime, hash(target.as_os_str().as_encoded_bytes()))
+    } else if m.is_dir() {
+        ('d', 0, mtime, 0)
+    } else {
+        let bytes = std::fs::read(p).unwrap_or_default();
+        ('f', m.len(), mtime, hash(&bytes))
+    })
 }
 
 fn hash(bytes: &[u8]) -> u64 {
@@ -208,14 +219,34 @@ fn changes(before: &Snapshot, after: &Snapshot) -> Vec<String> {
     out
 }
 
-/// Programs this process started that are still its children (running or not yet reaped).
-fn children() -> Vec<String> {
+/// Every path beneath `dir` (not `dir` itself), relative to it; nothing when it is missing.
+fn rels(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut todo = vec![dir.to_path_buf()];
+    while let Some(d) = todo.pop() {
+        let Ok(list) = std::fs::read_dir(&d) else {
+            continue;
+        };
+        for e in list.flatten() {
+            let p = e.path();
+            if e.file_type().is_ok_and(|t| t.is_dir()) {
+                todo.push(p.clone());
+            }
+            out.push(p.strip_prefix(dir).unwrap().to_path_buf());
+        }
+    }
+    out
+}
+
+/// Programs this process started that are still its children (running or not yet reaped), as
+/// `(pid, argv)`.
+fn children() -> Vec<(String, String)> {
     children_at(Path::new("/proc/self/task"))
 }
 
 /// [`children`] read from `tasks` (a `/proc/<pid>/task` folder). Fails closed: a kernel without
 /// the `children` files (CONFIG_PROC_CHILDREN) panics instead of reporting no child.
-fn children_at(tasks: &Path) -> Vec<String> {
+fn children_at(tasks: &Path) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let list = std::fs::read_dir(tasks)
         .unwrap_or_else(|e| panic!("children: cannot list {}: {e}", tasks.display()));
@@ -234,15 +265,24 @@ fn children_at(tasks: &Path) -> Vec<String> {
                 .filter(|a| !a.is_empty())
                 .map(|a| String::from_utf8_lossy(a).into_owned())
                 .collect();
-            out.push(format!("pid {pid}: {}", argv.join(" ")));
+            out.push((pid.to_string(), argv.join(" ")));
         }
     }
     out
 }
 
+/// Thread ids of this process now.
+fn threads() -> HashSet<OsString> {
+    std::fs::read_dir("/proc/self/task")
+        .map(|l| l.flatten().map(|e| e.file_name()).collect())
+        .unwrap_or_default()
+}
+
 fn program_name(line: &str) -> &str {
     let first = line.split(' ').next().unwrap_or("");
-    first.rsplit('/').next().unwrap_or(first)
+    let name = first.rsplit('/').next().unwrap_or(first);
+    // A login shell's argv[0] starts with `-`.
+    name.strip_prefix('-').unwrap_or(name)
 }
 
 /// Every executable name in the folders of `path` (first one wins, as a lookup would).
@@ -265,11 +305,26 @@ fn programs_on(path: &OsString) -> Vec<OsString> {
     out
 }
 
+/// Where the server's folder sits on the local disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Layout {
+    /// `~/work/shop`, a link to `~/work/LOCAL-ONLY-shop`.
+    Plain,
+    /// `~` itself: the server's `.config/vr-ide` and `.local/state/vr-ide` are vr-ide's own
+    /// local folders, which the fence lets through.
+    Home,
+}
+
 /// The test's local machine: a home, vr-ide's own config and state folders, the spy, and the
 /// decoy folder whose path string the server also serves.
 struct Machine {
     _tmp: tempfile::TempDir,
+    /// The folder as the window names it (on this disk only the decoy).
     decoy: PathBuf,
+    /// vr-ide's own folders inside the decoy ([`Layout::Home`]): they change as vr-ide works, so
+    /// the decoy snapshot leaves them out; a local file of them that the server also has must
+    /// not change ([`Sweep::overlap`]).
+    own: Vec<PathBuf>,
     /// The server's file system root (`fs_prefix`): the server's copy of `decoy` lives at
     /// `prefix + decoy`.
     prefix: PathBuf,
@@ -278,7 +333,7 @@ struct Machine {
 }
 
 impl Machine {
-    fn new() -> Machine {
+    fn new(layout: Layout) -> Machine {
         let original = ORIGINAL_PATH
             .get_or_init(|| std::env::var_os("PATH").unwrap_or_default())
             .clone();
@@ -287,56 +342,85 @@ impl Machine {
         let home = base.join("home");
         let config = home.join(".config/vr-ide");
         let state = home.join(".local/state/vr-ide");
-        let decoy = home.join("work/shop");
         // The in-process helper shares this process and so its armed fence (a real helper is
         // another process): its folder lies in the allowed state dir, so the helper's own
         // fenced calls (its file watches) pass, while every path the window names (the decoy's)
-        // stays outside the allowed dirs.
+        // stays outside the allowed dirs (in the Home layout: outside them but for vr-ide's own
+        // folders, the point of that layout).
         let prefix = state.join("host");
         let server_dir = base.join("install");
         let spy = base.join("spy");
         let spy_log = base.join("spy.log");
-        for d in [&config, &state, &decoy, &prefix, &server_dir, &spy] {
+        let probe = base.join("probe");
+        for d in [&config, &state, &prefix, &server_dir, &spy, &probe] {
             std::fs::create_dir_all(d).unwrap();
         }
 
-        // The decoy: same names as the server's folder, other bytes.
-        std::fs::write(decoy.join("a.txt"), "local a\n").unwrap();
-        std::fs::create_dir_all(decoy.join("src")).unwrap();
-        std::fs::write(decoy.join("src/main.rs"), "fn local() {}\n").unwrap();
-        std::fs::write(decoy.join(".gitignore"), "target\n").unwrap();
-        std::os::unix::fs::symlink("a.txt", decoy.join("link")).unwrap();
+        // The decoy: same names as the server's folder, other bytes, and names only it has.
+        let (decoy, real, own) = match layout {
+            Layout::Plain => {
+                let real = home.join(format!("work/{LOCAL_MARK}-shop"));
+                std::fs::create_dir_all(&real).unwrap();
+                let decoy = home.join("work/shop");
+                std::os::unix::fs::symlink(format!("{LOCAL_MARK}-shop"), &decoy).unwrap();
+                (decoy, real, Vec::new())
+            }
+            Layout::Home => (
+                home.clone(),
+                home.clone(),
+                vec![config.clone(), state.clone()],
+            ),
+        };
+        std::fs::write(real.join("a.txt"), format!("local a {LOCAL_MARK}\n")).unwrap();
+        std::fs::create_dir_all(real.join("src")).unwrap();
+        std::fs::write(
+            real.join("src/main.rs"),
+            format!("fn local() {{}} // {LOCAL_MARK}\n"),
+        )
+        .unwrap();
+        std::fs::write(real.join(".gitignore"), "target\n").unwrap();
+        std::fs::write(real.join(format!("{LOCAL_MARK}.txt")), "only here\n").unwrap();
+        std::os::unix::fs::symlink("a.txt", real.join("link")).unwrap();
 
-        let served = prefix.join(decoy.strip_prefix("/").unwrap());
-        std::fs::create_dir_all(served.join("src")).unwrap();
-        std::fs::write(served.join("a.txt"), "server a\n").unwrap();
-        std::fs::write(served.join("src/main.rs"), "fn server() {}\n").unwrap();
+        if layout == Layout::Home {
+            for d in [&config, &state] {
+                std::fs::write(d.join("notes.txt"), format!("local notes {LOCAL_MARK}\n")).unwrap();
+            }
+        }
 
-        // The spy: records its name and arguments, starts nothing, fails. It lives outside the
-        // spy folder, so a program called `spy` on the original PATH gets a link too.
+        // The spy: records its folder, name and arguments, starts nothing, fails. It lives
+        // outside the spy folder, so a program called `spy` on the original PATH gets a link
+        // too.
         let script = base.join("spy-script");
         std::fs::write(
             &script,
             format!(
-                "#!/bin/sh\n{{ printf '%s' \"${{0##*/}}\"; for a in \"$@\"; do printf ' %s' \"$a\"; done; printf '\\n'; }} >> '{}'\nexit 1\n",
+                "#!/bin/sh\n{{ printf '%s\\t%s' \"$(pwd -P)\" \"${{0##*/}}\"; for a in \"$@\"; do printf ' %s' \"$a\"; done; printf '\\n'; }} >> '{}'\nexit 1\n",
                 spy_log.display()
             ),
         )
         .unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let dummy = probe.join(PROBE);
+        std::fs::write(&dummy, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&dummy, std::fs::Permissions::from_mode(0o755)).unwrap();
         let mut names: Vec<OsString> = programs_on(&original);
+        names.extend(programs_on(&probe.clone().into_os_string()));
         for n in SPIED {
             if !names.iter().any(|x| x == n) {
                 names.push(OsString::from(n));
             }
         }
+        let mut linked = HashSet::new();
         for name in &names {
-            std::os::unix::fs::symlink(&script, spy.join(name)).unwrap();
+            if linked.insert(name.clone()) {
+                std::os::unix::fs::symlink(&script, spy.join(name)).unwrap();
+            }
         }
 
         // SAFETY: every test of this binary holds LOCK while it sets or reads the environment.
-        // Windows of an earlier test are closed (terminals and agents ended) before it releases
-        // LOCK; a worker thread they leave behind does not read the environment.
+        // Windows of an earlier test are closed (terminals and agents ended) and its threads
+        // waited for ([`Sweep::finish`]) before it releases LOCK.
         unsafe {
             std::env::set_var("HOME", &home);
             std::env::set_var("VR_IDE_CONFIG_DIR", &config);
@@ -347,18 +431,44 @@ impl Machine {
             std::env::set_var("XDG_CACHE_HOME", home.join(".cache"));
             std::env::set_var("PATH", &spy);
             std::env::set_var("SHELL", spy.join("sh"));
+            // The in-process helper's server shells are this machine's programs with this
+            // HOME (a real helper's run on the server): their history goes outside the decoy,
+            // which in the Home layout is that HOME.
+            std::env::set_var("HISTFILE", base.join("history"));
             std::env::remove_var("CLAUDE_CONFIG_DIR");
             std::env::remove_var("CODEX_HOME");
         }
         record_violations();
-        // Nothing an earlier test left behind is this test's.
-        let _ = take_violations();
-        Machine {
+        // A violation nobody read is a test that missed it: say so here instead of dropping it.
+        let left = take_violations();
+        assert!(
+            left.is_empty(),
+            "fence violations an earlier test left unread:\n{}",
+            left.join("\n")
+        );
+        let m = Machine {
             _tmp: tmp,
             decoy,
+            own,
             prefix,
             server_dir,
             spy_log,
+        };
+        m.seed();
+        m
+    }
+
+    /// The server's files as a test starts with them (written again before each step of a
+    /// command or slash sweep, which may rename or delete them).
+    fn seed(&self) {
+        let served = self.served(&self.decoy);
+        std::fs::create_dir_all(served.join("src")).unwrap();
+        std::fs::write(served.join("a.txt"), "server a\n").unwrap();
+        std::fs::write(served.join("src/main.rs"), "fn server() {}\n").unwrap();
+        for d in &self.own {
+            let s = self.served(d);
+            std::fs::create_dir_all(&s).unwrap();
+            std::fs::write(s.join("notes.txt"), "server notes\n").unwrap();
         }
     }
 
@@ -367,12 +477,40 @@ impl Machine {
         self.prefix.join(path.strip_prefix("/").unwrap())
     }
 
-    fn spawned(&self) -> Vec<String> {
+    /// Spy lines as `(folder, program and arguments)`.
+    fn spawned(&self) -> Vec<(PathBuf, String)> {
         std::fs::read_to_string(&self.spy_log)
             .unwrap_or_default()
             .lines()
-            .map(str::to_string)
+            .map(|l| match l.split_once('\t') {
+                Some((cwd, cmd)) => (PathBuf::from(cwd), cmd.to_string()),
+                None => (PathBuf::new(), l.to_string()),
+            })
             .collect()
+    }
+
+    /// A program started in this folder runs beneath the server's file system root: the
+    /// in-process helper started it (a real one would be on the server).
+    fn on_server(&self, cwd: &Path) -> bool {
+        cwd.starts_with(&self.prefix)
+    }
+
+    /// Programs the helper started, as `(folder, program and arguments)`: those found through
+    /// `PATH` (the spy logged them) and those still running (a login shell from the account's
+    /// own entry, started by absolute path).
+    fn server_spawns(&self) -> Vec<(PathBuf, String)> {
+        let mut out: Vec<(PathBuf, String)> = self
+            .spawned()
+            .into_iter()
+            .filter(|(cwd, _)| self.on_server(cwd))
+            .collect();
+        for (pid, argv) in children() {
+            let cwd = std::fs::read_link(format!("/proc/{pid}/cwd")).unwrap_or_default();
+            if !argv.is_empty() && self.on_server(&cwd) {
+                out.push((cwd, argv));
+            }
+        }
+        out
     }
 }
 
@@ -404,36 +542,96 @@ impl Host {
         }
     }
 
-    /// A new window, turned remote on this server; the fence is armed and in trap mode.
+    /// A new window, turned remote on this server and holding its folder.
     fn window(&self) -> App {
-        let mut app = App::with_workspace(
-            Workspace::empty(),
-            Keymap::load(None).0,
-            Settings::default(),
-            Box::new(MemoryClipboard::new()),
-        );
+        // As `main` builds a window: config, state, recent lists and the recovery folder.
+        self.attach(App::load_workspace(Workspace::empty(), Box::new(MemoryClipboard::new())).0)
+    }
+
+    /// `app` turned remote on this server as the connect flow leaves it (target, server file
+    /// system), the fence armed and in trap mode, the watcher started as `main` starts it, and
+    /// the server folder added through the helper as Add Folder adds it (R28e), listed.
+    fn attach(&self, mut app: App) -> App {
         app.enter_settle = Duration::ZERO;
         app.enter_repeat_gap = Duration::ZERO;
         app.keyboard_enhanced = true;
         let fs: Arc<dyn WorkspaceFs> = self.fs.clone();
-        app.become_remote(RemotePlace::new(self.remote.clone(), fs))
-            .expect("the window turns remote");
+        let place = RemotePlace::new(self.remote.clone(), fs)
+            .with_server((*self.fs).clone())
+            .with_target(TARGET);
+        app.become_remote(place).expect("the window turns remote");
         assert!(
             vr_core::fence::armed(),
             "an integration binary arms the fence"
         );
         vr_core::fence::set_trap(true);
+        app.start_watcher();
+        let added = app.add_root_checked(&self.root);
+        // What showing the explorer does (the welcome screen hides it until a folder is open).
+        vr_ide::commands::explorer::ensure_loaded(&mut app);
+        let root = self.root.clone();
+        let listed = settle(&mut app, ANSWER, |a| {
+            a.workspace.paths().contains(&root) && a.explorer.rows.iter().any(|r| r.depth == 1)
+        });
+        assert!(
+            listed,
+            "the server folder is a root, listed: {added:?} {:?} {:?} rows {:?}",
+            notices(&app),
+            app.workspace.paths(),
+            app.explorer
+                .rows
+                .iter()
+                .map(|r| (r.path.clone(), r.depth))
+                .collect::<Vec<_>>()
+        );
         app
     }
 }
 
-fn draw(app: &mut App) {
-    let mut t = Terminal::new(TestBackend::new(100, 30)).unwrap();
+/// One pass of the event loop (its background work, then a frame).
+fn pump(app: &mut App) {
+    vr_ide::event_loop::background_pass(app, Instant::now());
+    draw(app);
+}
+
+/// Passes of the event loop until `done` or `max`; whether `done` came.
+fn settle(app: &mut App, max: Duration, done: impl Fn(&App) -> bool) -> bool {
+    let until = Instant::now() + max;
+    loop {
+        pump(app);
+        if done(app) {
+            return true;
+        }
+        if Instant::now() >= until {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// The frame's text, one line per row.
+fn draw(app: &mut App) -> String {
+    let mut t = Terminal::new(TestBackend::new(120, 40)).unwrap();
     t.draw(|f| vr_ide::ui::render(f, app)).unwrap();
+    let buf = t.backend().buffer().clone();
+    let mut out = String::new();
+    for y in 0..buf.area.height {
+        for x in 0..buf.area.width {
+            out.push_str(buf[(x, y)].symbol());
+        }
+        out.push('\n');
+    }
+    out
 }
 
 fn key(app: &mut App, code: KeyCode) {
     app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+}
+
+fn typ(app: &mut App, text: &str) {
+    for ch in text.chars() {
+        key(app, KeyCode::Char(ch));
+    }
 }
 
 /// Ends what a window started: terminals and agents.
@@ -464,29 +662,124 @@ fn panic_text(p: &(dyn std::any::Any + Send)) -> String {
         .unwrap_or_default()
 }
 
+/// Opens `path` in a tab (through the window's place) and waits for it.
+fn open_tab(app: &mut App, path: &Path) {
+    app.run_command("file.open", CmdArgs::Path(path.to_path_buf()));
+    let p = path.to_path_buf();
+    assert!(
+        settle(app, ANSWER, |a| a
+            .active_doc()
+            .is_some_and(|d| d.path.as_deref() == Some(p.as_path()))),
+        "{} opened: {:?}",
+        path.display(),
+        notices(app)
+    );
+}
+
+/// The explorer focused, its cursor on `path` (listed by then), nothing else selected.
+fn select(app: &mut App, path: &Path) {
+    app.run_command("explorer.focus", CmdArgs::None);
+    let p = path.to_path_buf();
+    assert!(
+        settle(app, ANSWER, |a| a.explorer.rows.iter().any(|r| r.path == p)),
+        "{} listed: {:?}",
+        path.display(),
+        app.explorer
+            .rows
+            .iter()
+            .map(|r| r.path.clone())
+            .collect::<Vec<_>>()
+    );
+    app.explorer.selected.clear();
+    app.explorer.cursor = app.explorer.rows.iter().position(|r| r.path == p).unwrap();
+}
+
+/// Dot folders shown in the explorer.
+fn show_hidden(app: &mut App) {
+    if !app.explorer.tree.show_hidden() {
+        app.run_command("explorer.toggle_hidden", CmdArgs::None);
+    }
+}
+
+/// Expands the folder row `dir` with Enter, as a user does, and waits for its listing.
+fn expand(app: &mut App, dir: &Path) {
+    select(app, dir);
+    if !app.explorer.expanded.contains(dir) {
+        key(app, KeyCode::Enter);
+    }
+    let d = dir.to_path_buf();
+    assert!(
+        settle(app, ANSWER, |a| a
+            .explorer
+            .rows
+            .iter()
+            .any(|r| r.path.parent() == Some(d.as_path()))),
+        "{} expanded",
+        dir.display()
+    );
+}
+
 /// One test's run of steps against one machine and server. The decoy is compared with the
 /// snapshot taken here for the whole test, the spy log is read from one cursor, and what lands
 /// between two steps is reported against the earlier one.
 struct Sweep<'a> {
     m: &'a Machine,
     host: &'a Host,
+    /// A new server connection once a step ended the first one (`remote.disconnect` ends the
+    /// window's link by design); later steps run on it.
+    spare: RefCell<Option<Host>>,
+    /// The server's files are written again before each step ([`Machine::seed`]).
+    reseed: Cell<bool>,
     pristine: Snapshot,
+    /// vr-ide's own folders inside the decoy as they were ([`Layout::Home`]).
+    pristine_own: Snapshot,
     spy_cursor: Cell<usize>,
-    /// Decoy changes already reported (each is reported once, by the first check that sees it).
+    /// Threads of the process before the first step; one started later and still running is
+    /// waited for by [`Sweep::finish`].
+    threads: HashSet<OsString>,
+    /// Changes already reported (each is reported once, by the first check that sees it).
     reported: RefCell<HashSet<String>>,
     last: RefCell<String>,
 }
 
 impl<'a> Sweep<'a> {
     fn new(m: &'a Machine, host: &'a Host) -> Sweep<'a> {
+        let mut pristine_own = Snapshot::new();
+        for d in &m.own {
+            pristine_own.extend(snapshot(d, std::slice::from_ref(&m.prefix)));
+        }
         Sweep {
             m,
             host,
-            pristine: snapshot(&m.decoy),
+            spare: RefCell::new(None),
+            reseed: Cell::new(false),
+            pristine: snapshot(&m.decoy, &m.own),
+            pristine_own,
             spy_cursor: Cell::new(m.spawned().len()),
+            threads: threads(),
             reported: RefCell::new(HashSet::new()),
             last: RefCell::new(String::new()),
         }
+    }
+
+    /// Local files of vr-ide's own folders whose path the server also holds that differ from
+    /// how they were: a write meant for the server landed here, where the fence allows it.
+    fn overlap(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for d in &self.m.own {
+            for rel in rels(&self.m.served(d)) {
+                let local = d.join(&rel);
+                match (self.pristine_own.get(&local), entry(&local)) {
+                    (None, Some(_)) => out.push(format!("created {}", local.display())),
+                    (Some(_), None) => out.push(format!("removed {}", local.display())),
+                    (Some(a), Some(b)) if a != &b => {
+                        out.push(format!("changed {}", local.display()))
+                    }
+                    _ => {}
+                }
+            }
+        }
+        out
     }
 
     /// Every alarm read now, each line prefixed with `label`.
@@ -496,22 +789,36 @@ impl<'a> Sweep<'a> {
             wrong.push(format!("{label}: {v}"));
         }
         let spawned = self.m.spawned();
-        for line in spawned.iter().skip(self.spy_cursor.get()) {
-            if !ALLOWED_PROGRAMS.contains(&program_name(line)) {
-                wrong.push(format!("{label}: started a local program: {line}"));
+        for (cwd, line) in spawned.iter().skip(self.spy_cursor.get()) {
+            if !self.m.on_server(cwd) && !ALLOWED_PROGRAMS.contains(&program_name(line)) {
+                wrong.push(format!(
+                    "{label}: started a local program: {line} (in {})",
+                    cwd.display()
+                ));
             }
         }
         self.spy_cursor.set(spawned.len());
-        for k in children() {
-            let name = k.split(": ").nth(1).map(program_name).unwrap_or("");
-            if !ALLOWED_PROGRAMS.contains(&name) {
-                wrong.push(format!("{label}: a local child process: {k}"));
+        for (pid, argv) in children() {
+            // An exited child not reaped yet has no command line left: what it was, the spy
+            // logged (a program found through `PATH`).
+            if argv.is_empty() {
+                continue;
+            }
+            let cwd = std::fs::read_link(format!("/proc/{pid}/cwd")).unwrap_or_default();
+            if !self.m.on_server(&cwd) && !ALLOWED_PROGRAMS.contains(&program_name(&argv)) {
+                wrong.push(format!("{label}: a local child process: pid {pid}: {argv}"));
             }
         }
         let mut reported = self.reported.borrow_mut();
-        for c in changes(&self.pristine, &snapshot(&self.m.decoy)) {
+        let now = snapshot(&self.m.decoy, &self.m.own);
+        for c in changes(&self.pristine, &now) {
             if reported.insert(c.clone()) {
                 wrong.push(format!("{label}: local decoy {c}"));
+            }
+        }
+        for c in self.overlap() {
+            if reported.insert(c.clone()) {
+                wrong.push(format!("{label}: local file of vr-ide's own folder {c}"));
             }
         }
         wrong
@@ -526,25 +833,65 @@ impl<'a> Sweep<'a> {
         self.alarms(&format!("after {last}"))
     }
 
-    /// `act` runs in a fresh remote window; what it started gets [`SETTLE`] to show; then every
-    /// alarm is read. Returns what went wrong, empty when nothing did.
+    /// A fresh remote window holding the server folder, on a live connection.
+    fn window(&self) -> App {
+        if self.reseed.get() {
+            self.m.seed();
+        }
+        let alive = |h: &Host| h.fs.open_root(&h.root).is_ok();
+        let mut spare = self.spare.borrow_mut();
+        if spare.is_none() && alive(self.host) {
+            return self.host.window();
+        }
+        if !spare.as_ref().is_some_and(alive) {
+            *spare = Some(Host::serving(self.m));
+        }
+        spare.as_ref().unwrap().window()
+    }
+
+    /// `act` runs in a fresh remote window holding the server folder.
     fn step(
         &self,
         what: &str,
         expect_notice: Option<&NoticeRule>,
         act: &dyn Fn(&mut App),
     ) -> Vec<String> {
+        self.step_in(what, expect_notice, &|| self.window(), act)
+    }
+
+    /// `act` runs in the window `make` builds; what it started gets [`SETTLE`] to show; then
+    /// every alarm is read. Returns what went wrong, empty when nothing did.
+    fn step_in(
+        &self,
+        what: &str,
+        expect_notice: Option<&NoticeRule>,
+        make: &dyn Fn() -> App,
+        act: &dyn Fn(&mut App),
+    ) -> Vec<String> {
         let mut wrong = self.leftovers();
-        let mut app = self.host.window();
+        let made = catch_unwind(AssertUnwindSafe(make));
+        let mut app = match made {
+            Ok(app) => app,
+            Err(p) => {
+                wrong.push(format!(
+                    "{what}: the window could not be made: {}",
+                    panic_text(p.as_ref())
+                ));
+                wrong.append(&mut self.alarms(what));
+                *self.last.borrow_mut() = what.to_string();
+                return wrong;
+            }
+        };
+        let shown = RefCell::new(String::new());
         let ran = catch_unwind(AssertUnwindSafe(|| {
             draw(&mut app);
             act(&mut app);
             let until = Instant::now() + SETTLE;
             while Instant::now() < until {
-                app.tick(Instant::now());
+                pump(&mut app);
                 std::thread::sleep(Duration::from_millis(10));
             }
-            draw(&mut app);
+            *shown.borrow_mut() = draw(&mut app);
         }));
         if let Err(p) = &ran {
             let msg = panic_text(p.as_ref());
@@ -562,6 +909,14 @@ impl<'a> Sweep<'a> {
                 notices(&app)
             ));
         }
+        // Read detection: decoy bytes and decoy-only names carry the mark.
+        let screen = shown.into_inner();
+        if let Some(line) = screen.lines().find(|l| l.contains(LOCAL_MARK)) {
+            wrong.push(format!("{what}: local content on screen: {}", line.trim()));
+        }
+        if let Some(n) = notices(&app).iter().find(|n| n.contains(LOCAL_MARK)) {
+            wrong.push(format!("{what}: local content in a notice: {n}"));
+        }
         // Children are read before `close` ends the window's terminals and agents.
         let mut alarms = self.alarms(what);
         let _ = catch_unwind(AssertUnwindSafe(|| close(app)));
@@ -570,100 +925,557 @@ impl<'a> Sweep<'a> {
         wrong
     }
 
-    /// The check after the last step: workers of the last window get [`SETTLE`] to show.
+    /// The check after the last step: the threads the steps started get up to
+    /// [`THREADS_SETTLE`] to end (their late effects land before the check), then every alarm
+    /// is read once more.
     fn finish(self) -> Vec<String> {
+        let until = Instant::now() + THREADS_SETTLE;
         std::thread::sleep(SETTLE);
+        while !threads().is_subset(&self.threads) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
         let last = self.last.borrow().clone();
         self.alarms(&format!("after the last step ({last})"))
     }
 }
 
-fn skipped(id: &str, args: &CmdArgs) -> bool {
-    PENDING
-        .iter()
-        .any(|(p, which, _)| *p == id && (*which == Arg::Any || matches!(args, CmdArgs::Path(_))))
-}
+// ---- the sweeps -----------------------------------------------------------------------------
 
-// ---- the sweep ------------------------------------------------------------------------------
-
-/// AC-R17, SEC-R8: every registered command (runs on [`PENDING`] aside) runs in the remote
-/// window, once without an argument and once with a path inside the decoy; nothing local is
-/// read, written or started, and a `LocalOnly` command shows its notice.
-#[test]
-fn remote_guard_sweep_every_registered_command() {
-    let _g = lock(&LOCK);
-    let m = Machine::new();
-    let host = Host::serving(&m);
-    let sweep = Sweep::new(&m, &host);
-    let target = host.root.join("a.txt");
+/// Every registered command, three runs each: without an argument, with a path inside the
+/// folder, and without an argument from a window with a tab open on `tab` and the explorer's
+/// cursor on the folder `dir`.
+fn sweep_commands(sweep: &Sweep, path: &Path, tab: &Path, dir: &Path) -> Vec<String> {
+    sweep.reseed.set(true);
     let mut wrong = Vec::new();
     for spec in registry::all_commands() {
         let id = spec.name;
         let rule = place_table::command(id);
         let expect = move |app: &App| refusal(app, rule);
-        for args in [CmdArgs::None, CmdArgs::Path(target.clone())] {
-            if skipped(id, &args) {
-                continue;
-            }
+        for args in [CmdArgs::None, CmdArgs::Path(path.to_path_buf())] {
             let what = format!("{id} {args:?}");
             wrong.extend(sweep.step(&what, Some(&expect), &|app| {
                 app.run_command(id, args.clone());
             }));
         }
+        let what = format!("{id} (tab {}, cursor on {})", tab.display(), dir.display());
+        wrong.extend(sweep.step(&what, Some(&expect), &|app| {
+            open_tab(app, tab);
+            select(app, dir);
+            app.run_command(id, CmdArgs::None);
+        }));
     }
-    wrong.extend(sweep.finish());
-    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    wrong
 }
 
-/// AC-R17, SEC-R8: every slash command (not on [`PENDING_SLASH`]) typed in the command line
-/// of the remote window with representative arguments (none, a path inside the decoy, the first
-/// choice), then Enter.
-#[test]
-fn remote_guard_sweep_every_slash_command() {
-    let _g = lock(&LOCK);
-    let m = Machine::new();
-    let host = Host::serving(&m);
-    let sweep = Sweep::new(&m, &host);
-    let inside = host.root.join("a.txt").display().to_string();
+/// Every slash command typed in the command line with representative arguments (none, a path
+/// inside the folder, a relative name, the first choice), then Enter; once more for a command
+/// that takes a path, with a tab open on `tab`.
+fn sweep_slash(sweep: &Sweep, inside: &str, tab: &Path) -> Vec<String> {
+    sweep.reseed.set(true);
     let mut wrong = Vec::new();
     for c in SLASH_COMMANDS {
-        if PENDING_SLASH.iter().any(|(p, _)| *p == c.name) {
-            continue;
-        }
         let args: Vec<String> = match c.arg {
             ArgKind::None => vec![String::new()],
-            ArgKind::Path { .. } => vec![String::new(), inside.clone(), "a.txt".into()],
+            ArgKind::Path { .. } => vec![String::new(), inside.to_string(), "a.txt".into()],
             ArgKind::Choice(list) => {
                 let mut v = vec![String::new()];
                 v.extend(list.iter().take(1).map(|s| s.to_string()));
                 v
             }
-            _ => vec![String::new(), "1".into(), inside.clone()],
+            _ => vec![String::new(), "1".into(), inside.to_string()],
         };
         for arg in args {
             let line = format!("/{} {arg}", c.name).trim_end().to_string();
             let rule = place_table::slash(c.name, &arg);
             let expect = move |app: &App| refusal(app, rule);
-            wrong.extend(sweep.step(&line, Some(&expect), &|app| {
-                app.run_command("app.palette", CmdArgs::None);
-                for ch in line.chars() {
-                    key(app, KeyCode::Char(ch));
+            let with_tab = !arg.is_empty();
+            for tabbed in [false, true] {
+                if tabbed && !with_tab {
+                    continue;
                 }
-                key(app, KeyCode::Enter);
-            }));
+                let what = if tabbed {
+                    format!("{line} (tab {})", tab.display())
+                } else {
+                    line.clone()
+                };
+                wrong.extend(sweep.step(&what, Some(&expect), &|app| {
+                    if tabbed {
+                        open_tab(app, tab);
+                    }
+                    app.run_command("app.palette", CmdArgs::None);
+                    typ(app, &line);
+                    key(app, KeyCode::Enter);
+                }));
+            }
         }
     }
+    wrong
+}
+
+/// AC-R17, SEC-R8: every registered command runs in the remote window holding the server
+/// folder; nothing local is read, written or started, and a `LocalOnly` command shows its
+/// notice.
+#[test]
+fn remote_guard_sweep_every_registered_command() {
+    let _g = lock(&LOCK);
+    let m = Machine::new(Layout::Plain);
+    let host = Host::serving(&m);
+    let sweep = Sweep::new(&m, &host);
+    let root = host.root.clone();
+    let mut wrong = sweep_commands(
+        &sweep,
+        &root.join("a.txt"),
+        &root.join("a.txt"),
+        &root.join("src"),
+    );
     wrong.extend(sweep.finish());
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// AC-R17: the file operations of the window go to the server's copy: open shows the server's
+/// AC-R17, SEC-R8: every slash command typed in the command line of the remote window.
+#[test]
+fn remote_guard_sweep_every_slash_command() {
+    let _g = lock(&LOCK);
+    let m = Machine::new(Layout::Plain);
+    let host = Host::serving(&m);
+    let sweep = Sweep::new(&m, &host);
+    let inside = host.root.join("a.txt").display().to_string();
+    let mut wrong = sweep_slash(&sweep, &inside, &host.root.join("a.txt"));
+    wrong.extend(sweep.finish());
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// AC-R17: every explorer action, as a user runs it (cursor on a row, the command or key, the
+/// dialog answered), acts on the server's folder: the server's copy holds every change and
+/// the decoy none.
+#[test]
+fn remote_guard_explorer_actions_reach_the_server_only() {
+    let _g = lock(&LOCK);
+    let m = Machine::new(Layout::Plain);
+    let host = Host::serving(&m);
+    let sweep = Sweep::new(&m, &host);
+    let root = host.root.clone();
+    let served = m.served(&root);
+    let wait_server = |what: &str, done: &dyn Fn() -> bool| {
+        let until = Instant::now() + ANSWER;
+        while !done() {
+            assert!(Instant::now() < until, "the server's folder: {what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let mut wrong = Vec::new();
+    let r = &root;
+    let s = &served;
+
+    wrong.extend(sweep.step("explorer: Enter on a file row", None, &|app| {
+        select(app, &r.join("a.txt"));
+        key(app, KeyCode::Enter);
+        let p = r.join("a.txt");
+        assert!(settle(app, ANSWER, |a| a
+            .active_doc()
+            .is_some_and(|d| d.path.as_deref() == Some(p.as_path()))));
+        let text = app.active_doc().unwrap().buffer.text().to_string();
+        assert_eq!(text, "server a\n", "the server's bytes");
+    }));
+    wrong.extend(sweep.step("explorer: Enter on a folder row", None, &|app| {
+        expand(app, &r.join("src"));
+        assert!(
+            app.explorer
+                .rows
+                .iter()
+                .any(|row| row.path == r.join("src/main.rs"))
+        );
+    }));
+    wrong.extend(sweep.step("explorer: new file", None, &|app| {
+        select(app, r);
+        app.run_command("explorer.new_file", CmdArgs::None);
+        typ(app, "made.txt");
+        key(app, KeyCode::Enter);
+        settle(app, ANSWER, |_| s.join("made.txt").is_file());
+        wait_server("made.txt created", &|| s.join("made.txt").is_file());
+    }));
+    wrong.extend(sweep.step("explorer: new folder", None, &|app| {
+        select(app, r);
+        app.run_command("explorer.new_folder", CmdArgs::None);
+        typ(app, "madedir");
+        key(app, KeyCode::Enter);
+        settle(app, ANSWER, |_| s.join("madedir").is_dir());
+        wait_server("madedir created", &|| s.join("madedir").is_dir());
+    }));
+    wrong.extend(sweep.step("explorer: new (menu entry)", None, &|app| {
+        select(app, r);
+        app.run_command("explorer.new", CmdArgs::None);
+        // File or Folder: File is the first button.
+        key(app, KeyCode::Enter);
+        typ(app, "menu.txt");
+        key(app, KeyCode::Enter);
+        settle(app, ANSWER, |_| s.join("menu.txt").exists());
+        wait_server("menu.txt created", &|| s.join("menu.txt").exists());
+    }));
+    wrong.extend(sweep.step("explorer: rename", None, &|app| {
+        select(app, &r.join("made.txt"));
+        app.run_command("explorer.rename", CmdArgs::None);
+        for _ in 0..40 {
+            key(app, KeyCode::Backspace);
+        }
+        typ(app, "renamed.txt");
+        key(app, KeyCode::Enter);
+        settle(app, ANSWER, |_| s.join("renamed.txt").is_file());
+        wait_server("made.txt renamed", &|| {
+            s.join("renamed.txt").is_file() && !s.join("made.txt").exists()
+        });
+    }));
+    wrong.extend(sweep.step("explorer: copy and paste", None, &|app| {
+        select(app, &r.join("renamed.txt"));
+        app.run_command("explorer.copy", CmdArgs::None);
+        select(app, &r.join("madedir"));
+        app.run_command("explorer.paste", CmdArgs::None);
+        settle(app, ANSWER, |_| s.join("madedir/renamed.txt").is_file());
+        wait_server("renamed.txt copied", &|| {
+            s.join("madedir/renamed.txt").is_file()
+        });
+    }));
+    wrong.extend(sweep.step("explorer: cut and paste", None, &|app| {
+        select(app, &r.join("renamed.txt"));
+        app.run_command("explorer.cut", CmdArgs::None);
+        select(app, &r.join("src"));
+        app.run_command("explorer.paste", CmdArgs::None);
+        settle(app, ANSWER, |_| s.join("src/renamed.txt").is_file());
+        wait_server("renamed.txt moved", &|| {
+            s.join("src/renamed.txt").is_file() && !s.join("renamed.txt").exists()
+        });
+    }));
+    wrong.extend(sweep.step("explorer: move", None, &|app| {
+        select(app, &r.join("menu.txt"));
+        app.run_command("explorer.move", CmdArgs::None);
+        for _ in 0..200 {
+            key(app, KeyCode::Backspace);
+        }
+        typ(app, &r.join("madedir").display().to_string());
+        key(app, KeyCode::Enter);
+        settle(app, ANSWER, |_| s.join("madedir/menu.txt").exists());
+        wait_server("menu.txt moved", &|| s.join("madedir/menu.txt").exists());
+    }));
+    wrong.extend(sweep.step("explorer: delete", None, &|app| {
+        select(app, &r.join("madedir"));
+        app.run_command("explorer.delete", CmdArgs::None);
+        // Cancel is selected: Delete permanently is one to the left.
+        key(app, KeyCode::Left);
+        key(app, KeyCode::Enter);
+        settle(app, ANSWER, |_| !s.join("madedir").exists());
+        wait_server("madedir deleted", &|| !s.join("madedir").exists());
+    }));
+    wrong.extend(sweep.step("explorer: search in folder", None, &|app| {
+        select(app, &r.join("src"));
+        app.run_command("explorer.search_folder", CmdArgs::None);
+        typ(app, "server");
+        key(app, KeyCode::Enter);
+        assert!(
+            settle(app, ANSWER, |a| a.search.total > 0),
+            "the server's hit: {:?}",
+            notices(app)
+        );
+    }));
+    wrong.extend(sweep.step("explorer: replace in folder", None, &|app| {
+        select(app, &r.join("src"));
+        app.run_command("explorer.replace_folder", CmdArgs::None);
+        let text = place::not_available(app.lang(), "Replace in folder");
+        assert!(notices(app).contains(&text), "{:?}", notices(app));
+    }));
+    wrong.extend(
+        sweep.step("explorer: hidden, ignored, reveal", None, &|app| {
+            app.run_command("explorer.toggle_hidden", CmdArgs::None);
+            app.run_command("explorer.toggle_ignored", CmdArgs::None);
+            expand(app, &r.join("src"));
+            open_tab(app, &r.join("src/main.rs"));
+            app.run_command("explorer.reveal", CmdArgs::None);
+            app.run_command("explorer.toggle_hidden", CmdArgs::None);
+            app.run_command("explorer.toggle_ignored", CmdArgs::None);
+        }),
+    );
+    wrong.extend(sweep.finish());
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    assert_eq!(
+        std::fs::read_to_string(served.join("src/renamed.txt")).unwrap(),
+        ""
+    );
+    assert!(!served.join("madedir").exists());
+    assert_eq!(
+        std::fs::read_to_string(m.decoy.join("a.txt")).unwrap(),
+        format!("local a {LOCAL_MARK}\n")
+    );
+}
+
+/// AC-R17, SEC-R8: a save and a save as write the server's copy; a terminal and `/run` start a
+/// server shell in the server folder; an AI start runs the server's claude there with no local
+/// change capture. Nothing of it starts on this machine.
+#[test]
+fn remote_guard_save_terminal_and_ai_start_reach_the_server() {
+    let _g = lock(&LOCK);
+    let m = Machine::new(Layout::Plain);
+    let host = Host::serving(&m);
+    let sweep = Sweep::new(&m, &host);
+    let root = host.root.clone();
+    let served = m.served(&root);
+    let (r, s, mm) = (&root, &served, &m);
+    let mut wrong = Vec::new();
+
+    wrong.extend(sweep.step("save", None, &|app| {
+        open_tab(app, &r.join("a.txt"));
+        let doc = app.active_doc_mut().unwrap();
+        motion::doc_end(&mut doc.buffer, false);
+        doc.buffer.insert_text("saved\n");
+        app.run_command("file.save", CmdArgs::None);
+        assert!(
+            settle(app, ANSWER, |_| std::fs::read_to_string(s.join("a.txt"))
+                .is_ok_and(|t| t == "server a\nsaved\n")),
+            "the server's copy saved: {:?}",
+            notices(app)
+        );
+    }));
+    wrong.extend(sweep.step("save as", None, &|app| {
+        open_tab(app, &r.join("src/main.rs"));
+        app.run_command("file.save_as", CmdArgs::Path(r.join("as.rs")));
+        assert!(
+            settle(app, ANSWER, |_| s.join("as.rs").is_file()),
+            "the server's copy written: {:?}",
+            notices(app)
+        );
+    }));
+    wrong.extend(sweep.step("/save-as onto a folder", None, &|app| {
+        open_tab(app, &r.join("a.txt"));
+        app.run_command("app.palette", CmdArgs::None);
+        typ(app, "/save-as src");
+        key(app, KeyCode::Enter);
+        settle(app, Duration::from_millis(500), |_| false);
+        assert!(!s.join("src").is_file(), "the server's folder stays");
+    }));
+    // `name` empty: any program (the server's login shell is the account's own).
+    let started = |what: &str, name: &str, app: &mut App| {
+        let n = name.to_string();
+        let ok = settle(app, ANSWER, |_| {
+            mm.server_spawns()
+                .iter()
+                .any(|(cwd, cmd)| cwd == s && (n.is_empty() || program_name(cmd) == n))
+        });
+        assert!(
+            ok,
+            "{what}: {name} started on the server in its folder: {:?} / {:?}",
+            mm.spawned(),
+            notices(app)
+        );
+    };
+    wrong.extend(sweep.step("terminal start", None, &|app| {
+        app.run_command("terminal.new", CmdArgs::None);
+        started("terminal.new", "", app);
+        assert!(
+            !app.terminal.tabs.is_empty() && app.terminal.tabs.iter().all(|t| t.is_remote()),
+            "a server PTY: {:?}",
+            notices(app)
+        );
+    }));
+    wrong.extend(sweep.step("terminal toggle", None, &|app| {
+        app.run_command("terminal.toggle", CmdArgs::None);
+        started("terminal.toggle", "", app);
+    }));
+    wrong.extend(sweep.step("/run", None, &|app| {
+        app.run_command("app.palette", CmdArgs::None);
+        typ(app, "/run echo hi");
+        key(app, KeyCode::Enter);
+        started("/run", "", app);
+        assert!(
+            !app.terminal.tabs.is_empty() && app.terminal.tabs.iter().all(|t| t.is_remote()),
+            "/run in a server PTY: {:?}",
+            notices(app)
+        );
+    }));
+    wrong.extend(sweep.step("AI start", None, &|app| {
+        app.run_command("ai.toggle", CmdArgs::None);
+        assert!(
+            settle(app, ANSWER, |a| a
+                .ai
+                .picker
+                .as_ref()
+                .is_some_and(|p| !p.rows.is_empty())),
+            "the server's tools: {:?}",
+            notices(app)
+        );
+        key(app, KeyCode::Enter);
+        key(app, KeyCode::Enter);
+        assert!(
+            settle(app, ANSWER, |a| !a.ai.sessions.is_empty()),
+            "a session: {:?}",
+            notices(app)
+        );
+        started("AI start", "claude", app);
+        let session = &app.ai.sessions[0];
+        assert!(session.tab.is_remote(), "a server PTY");
+        assert!(
+            session.changes.is_none(),
+            "no local change capture (ai/changes.rs is LOCAL_STATE)"
+        );
+    }));
+    wrong.extend(sweep.finish());
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    assert_eq!(
+        std::fs::read_to_string(m.decoy.join("a.txt")).unwrap(),
+        format!("local a {LOCAL_MARK}\n")
+    );
+}
+
+/// AC-R17 variant: the server folder is the local `HOME`, so its `.config/vr-ide` and
+/// `.local/state/vr-ide` paths are vr-ide's own folders, which the fence allows. Every command
+/// and slash command runs; the server's `notes.txt` in those folders is edited, saved, created
+/// beside and deleted through the window; the local files of the same paths stay as they were.
+#[test]
+fn remote_guard_home_overlap_sweep() {
+    let _g = lock(&LOCK);
+    let m = Machine::new(Layout::Home);
+    let host = Host::serving(&m);
+    let sweep = Sweep::new(&m, &host);
+    let root = host.root.clone();
+    let config = root.join(".config/vr-ide");
+    let notes = config.join("notes.txt");
+    let s_config = m.served(&config);
+    let (n, c, sc) = (&notes, &config, &s_config);
+    let mut wrong = Vec::new();
+    wrong.extend(
+        sweep.step("home: save a server file in .config/vr-ide", None, &|app| {
+            open_tab(app, n);
+            assert_eq!(
+                app.active_doc().unwrap().buffer.text().to_string(),
+                "server notes\n"
+            );
+            let doc = app.active_doc_mut().unwrap();
+            motion::doc_end(&mut doc.buffer, false);
+            doc.buffer.insert_text("saved\n");
+            app.run_command("file.save", CmdArgs::None);
+            assert!(settle(app, ANSWER, |_| std::fs::read_to_string(
+                sc.join("notes.txt")
+            )
+            .is_ok_and(|t| t == "server notes\nsaved\n")));
+        }),
+    );
+    wrong.extend(
+        sweep.step("home: new file in .config/vr-ide", None, &|app| {
+            show_hidden(app);
+            expand(app, &root.join(".config"));
+            expand(app, c);
+            select(app, c);
+            app.run_command("explorer.new_file", CmdArgs::None);
+            typ(app, "probe.txt");
+            key(app, KeyCode::Enter);
+            assert!(settle(app, ANSWER, |_| sc.join("probe.txt").is_file()));
+        }),
+    );
+    wrong.extend(
+        sweep.step("home: save as into .local/state/vr-ide", None, &|app| {
+            open_tab(app, n);
+            let to = root.join(".local/state/vr-ide/copied.txt");
+            app.run_command("file.save_as", CmdArgs::Path(to.clone()));
+            let st = m.served(&to);
+            assert!(settle(app, ANSWER, |_| st.is_file()));
+        }),
+    );
+    wrong.extend(sweep_commands(&sweep, n, n, &root.join("src")));
+    wrong.extend(sweep_slash(&sweep, &n.display().to_string(), n));
+    sweep.reseed.set(false);
+    wrong.extend(sweep.step("home: delete the server's notes", None, &|app| {
+        show_hidden(app);
+        expand(app, &root.join(".config"));
+        expand(app, c);
+        select(app, n);
+        app.run_command("explorer.delete", CmdArgs::None);
+        key(app, KeyCode::Left);
+        key(app, KeyCode::Enter);
+        assert!(settle(app, ANSWER, |_| !sc.join("notes.txt").exists()));
+    }));
+    wrong.extend(sweep.finish());
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    let local = m.decoy.join(".config/vr-ide");
+    assert_eq!(
+        std::fs::read_to_string(local.join("notes.txt")).unwrap(),
+        format!("local notes {LOCAL_MARK}\n")
+    );
+    assert!(!local.join("probe.txt").exists());
+    assert!(!m.decoy.join(".local/state/vr-ide/copied.txt").exists());
+}
+
+/// AC-R20, SEC-R9 (rider of R25's QC): a `--session` window that became remote and holds the
+/// server folder, a tab, an expanded folder, a server terminal and a server AI session saves
+/// session.toml with that folder in `[remote]` only: `roots`, tabs, expanded folders, terminal
+/// and AI folders stay empty. Started again, the session opens no folder and nothing local,
+/// and lists the server folder as a recent remote row.
+#[test]
+fn remote_guard_session_keeps_the_server_folder_out_of_roots() {
+    let _g = lock(&LOCK);
+    let m = Machine::new(Layout::Plain);
+    let host = Host::serving(&m);
+    let sweep = Sweep::new(&m, &host);
+    let root = host.root.clone();
+    let state = vr_config::state_dir();
+    let file = state.join(vr_ide::session::SESSION_FILE);
+    let r = &root;
+    let local_window = || {
+        let started = vr_ide::session::start(&state);
+        let (mut app, _) = App::load_workspace(started.workspace, Box::new(MemoryClipboard::new()));
+        vr_ide::session::restore(&mut app, started.restore);
+        app
+    };
+    let mut wrong = sweep.step_in(
+        "session: a remote window saved",
+        None,
+        &|| host.attach(local_window()),
+        &|app| {
+            open_tab(app, &r.join("a.txt"));
+            expand(app, &r.join("src"));
+            app.run_command("terminal.new", CmdArgs::None);
+            assert!(settle(app, ANSWER, |a| !a.terminal.tabs.is_empty()));
+            app.run_command("ai.toggle", CmdArgs::None);
+            settle(app, ANSWER, |a| {
+                a.ai.picker.as_ref().is_some_and(|p| !p.rows.is_empty())
+            });
+            key(app, KeyCode::Enter);
+            key(app, KeyCode::Enter);
+            assert!(settle(app, ANSWER, |a| !a.ai.sessions.is_empty()));
+            vr_ide::session::save_on_quit(app);
+            let text = std::fs::read_to_string(&file).expect("session.toml written");
+            let saved: vr_ide::session::Session = toml::from_str(&text).unwrap();
+            assert!(saved.roots.is_empty(), "no local root: {text}");
+            assert!(saved.tabs.is_empty() && saved.expanded.is_empty(), "{text}");
+            assert!(saved.terminal.folders.is_empty(), "{text}");
+            assert!(saved.ai.sessions.is_empty(), "{text}");
+            let remote = saved.remote.as_ref().expect("[remote]");
+            assert_eq!(remote.host, TARGET);
+            assert_eq!(remote.folders, vec![r.clone()]);
+            assert_eq!(
+                text.matches(r.to_str().unwrap()).count(),
+                1,
+                "the server folder in [remote] only: {text}"
+            );
+        },
+    );
+    wrong.extend(
+        sweep.step_in("session: started again", None, &local_window, &|app| {
+            assert!(!app.is_remote(), "no automatic connection (D36 Q3)");
+            assert!(app.workspace.is_empty(), "no root from a remote session");
+            assert!(app.docs.is_empty(), "the decoy file is not opened");
+            let first = app.remote_ui.recent.first().expect("a recent remote row");
+            assert_eq!(first.host, TARGET);
+            assert_eq!(first.folders, vec![r.clone()]);
+        }),
+    );
+    wrong.extend(sweep.finish());
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// AC-R17: the file operations of `App::fs()` go to the server's copy: open shows the server's
 /// bytes, save, create, rename, copy and delete change the server's folder, the decoy stays as
-/// it was. (Through `App::fs()` until R22 / R23 route the explorer and the editor to it.)
+/// it was.
 #[test]
 fn remote_guard_file_operations_reach_the_server_only() {
     let _g = lock(&LOCK);
-    let m = Machine::new();
+    let m = Machine::new(Layout::Plain);
     let host = Host::serving(&m);
     let sweep = Sweep::new(&m, &host);
     let root = host.root.clone();
@@ -703,7 +1515,7 @@ fn remote_guard_file_operations_reach_the_server_only() {
     assert!(!served.join("copy.rs").exists());
     assert_eq!(
         std::fs::read_to_string(m.decoy.join("a.txt")).unwrap(),
-        "local a\n"
+        format!("local a {LOCAL_MARK}\n")
     );
 }
 
@@ -711,12 +1523,11 @@ fn remote_guard_file_operations_reach_the_server_only() {
 
 /// Runs `act` as the only step of a fresh machine and server; returns the step's report and the
 /// final check's.
-fn alarm(act: &dyn Fn(&Path)) -> (Vec<String>, Vec<String>) {
-    let m = Machine::new();
+fn alarm(act: &dyn Fn(&Machine)) -> (Vec<String>, Vec<String>) {
+    let m = Machine::new(Layout::Plain);
     let host = Host::serving(&m);
     let sweep = Sweep::new(&m, &host);
-    let decoy = m.decoy.clone();
-    let step = sweep.step("alarm", None, &|_| act(&decoy));
+    let step = sweep.step("alarm", None, &|_| act(&m));
     (step, sweep.finish())
 }
 
@@ -728,24 +1539,26 @@ fn has(lines: &[String], text: &str) -> bool {
 /// and on a thread it started) is a recorded violation and writes nothing, a direct `std::fs`
 /// write shows in the decoy snapshot, a program started by any name of the original `PATH` is
 /// caught by the spy, a live child started by absolute path is caught in `/proc`, ssh is let
-/// through, and a missing notice is reported.
+/// through, a missing notice is reported, local content on the screen or in a notice is
+/// reported, and in the Home layout a write to a local file of vr-ide's own folder that the
+/// server also has is reported although the fence allows it.
 #[test]
 fn remote_guard_alarms_catch_local_writes_spawns_and_children() {
     let _g = lock(&LOCK);
 
-    let (fenced, _) = alarm(&|d| {
-        let _ = vr_fs::ops::create_file(&d.join("x.txt"));
+    let (fenced, _) = alarm(&|m| {
+        let _ = vr_fs::ops::create_file(&m.decoy.join("x.txt"));
     });
     assert!(has(&fenced, vr_core::fence::VIOLATION), "{fenced:?}");
 
-    let (threaded, _) = alarm(&|d| {
-        let d = d.to_path_buf();
+    let (threaded, _) = alarm(&|m| {
+        let d = m.decoy.clone();
         let _ = std::thread::spawn(move || vr_fs::ops::create_file(&d.join("t.txt"))).join();
     });
     assert!(has(&threaded, vr_core::fence::VIOLATION), "{threaded:?}");
 
-    let (raw, end) = alarm(&|d| {
-        std::fs::write(d.join("a.txt"), "overwritten\n").unwrap();
+    let (raw, end) = alarm(&|m| {
+        std::fs::write(m.decoy.join("a.txt"), "overwritten\n").unwrap();
     });
     assert!(has(&raw, "alarm: local decoy changed"), "{raw:?}");
     assert!(!has(&end, "local decoy"), "reported once: {end:?}");
@@ -758,22 +1571,34 @@ fn remote_guard_alarms_catch_local_writes_spawns_and_children() {
         "{spawn:?}"
     );
 
-    // A program the fallback list does not name, found on the original PATH.
-    let original = ORIGINAL_PATH.get().cloned().unwrap_or_default();
-    let unlisted = programs_on(&original)
-        .into_iter()
-        .filter_map(|n| n.into_string().ok())
-        .find(|n| !SPIED.contains(&n.as_str()) && n.chars().all(|c| c.is_ascii_alphanumeric()))
-        .expect("a program on PATH that the fallback list does not name");
+    // A program the fallback list does not name, from the probe folder of the original PATH.
+    assert!(!SPIED.contains(&PROBE));
     let (named, _) = alarm(&|_| {
-        let _ = std::process::Command::new(&unlisted).arg("probe").status();
+        let _ = std::process::Command::new(PROBE).arg("probe").status();
     });
     assert!(
-        has(
-            &named,
-            &format!("started a local program: {unlisted} probe")
-        ),
+        has(&named, &format!("started a local program: {PROBE} probe")),
         "{named:?}"
+    );
+
+    // The helper's own programs run beneath the server root; the same program elsewhere is a
+    // local one.
+    let (server_side, end) = alarm(&|m| {
+        let dir = m.served(&m.decoy);
+        let _ = std::process::Command::new("sh").current_dir(&dir).status();
+    });
+    assert!(
+        server_side.is_empty() && end.is_empty(),
+        "{server_side:?} {end:?}"
+    );
+    let (local_side, _) = alarm(&|m| {
+        let _ = std::process::Command::new("sh")
+            .current_dir(m.decoy.parent().unwrap())
+            .status();
+    });
+    assert!(
+        has(&local_side, "started a local program: sh"),
+        "{local_side:?}"
     );
 
     let child = Mutex::new(None);
@@ -795,7 +1620,7 @@ fn remote_guard_alarms_catch_local_writes_spawns_and_children() {
     });
     assert!(allowed.is_empty() && end.is_empty(), "{allowed:?} {end:?}");
 
-    let m = Machine::new();
+    let m = Machine::new(Layout::Plain);
     let host = Host::serving(&m);
     let sweep = Sweep::new(&m, &host);
     let quiet = sweep.step(
@@ -804,6 +1629,30 @@ fn remote_guard_alarms_catch_local_writes_spawns_and_children() {
         &|_| {},
     );
     assert!(has(&quiet, "no notice"), "{quiet:?}");
+    let seen = sweep.step("local content", None, &|app| {
+        app.info(format!("read {LOCAL_MARK}.txt"));
+    });
+    assert!(has(&seen, "local content in a notice"), "{seen:?}");
+    let drawn = sweep.step("local content drawn", None, &|app| {
+        app.run_command("app.palette", CmdArgs::None);
+        typ(app, LOCAL_MARK);
+    });
+    assert!(has(&drawn, "local content on screen"), "{drawn:?}");
+    assert!(sweep.finish().is_empty());
+    drop(host);
+
+    let m = Machine::new(Layout::Home);
+    let host = Host::serving(&m);
+    let sweep = Sweep::new(&m, &host);
+    let own = m.decoy.join(".config/vr-ide/notes.txt");
+    let overlap = sweep.step("overlap", None, &|_| {
+        std::fs::write(&own, "written here\n").unwrap();
+    });
+    assert!(
+        has(&overlap, "local file of vr-ide's own folder changed"),
+        "{overlap:?}"
+    );
+    assert!(sweep.finish().is_empty());
 }
 
 /// What a step's worker does after the step's own check is reported by the next step as "after
@@ -811,7 +1660,7 @@ fn remote_guard_alarms_catch_local_writes_spawns_and_children() {
 #[test]
 fn remote_guard_reports_late_effects_of_a_step() {
     let _g = lock(&LOCK);
-    let m = Machine::new();
+    let m = Machine::new(Layout::Plain);
     let host = Host::serving(&m);
     let sweep = Sweep::new(&m, &host);
     let decoy = m.decoy.clone();
@@ -855,13 +1704,48 @@ fn remote_guard_reports_late_effects_of_a_step() {
         "{next:?}"
     );
 
+    // A thread of the last step that acts late: finish waits for it before its check.
+    let d = decoy.clone();
+    let last = sweep.step("a slow worker", None, &move |_| {
+        let d = d.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(400));
+            let _ = vr_fs::ops::create_file(&d.join("slow.txt"));
+        });
+    });
+    assert!(last.is_empty(), "{last:?}");
     std::fs::write(decoy.join("after.txt"), "after\n").unwrap();
     let end = sweep.finish();
     assert!(
-        has(&end, "after the last step (next): local decoy created"),
+        has(
+            &end,
+            "after the last step (a slow worker): local decoy created"
+        ),
         "{end:?}"
     );
+    assert!(
+        has(
+            &end,
+            &format!(
+                "after the last step (a slow worker): fence violation: {}",
+                vr_core::fence::VIOLATION
+            )
+        ),
+        "the slow worker's violation is waited for: {end:?}"
+    );
     assert!(!has(&end, "late.txt"), "already reported: {end:?}");
+}
+
+/// A violation nobody read makes the next machine refuse to start instead of vanishing.
+#[test]
+fn remote_guard_unread_violations_stop_the_next_machine() {
+    let _g = lock(&LOCK);
+    record_violations();
+    lock(&VIOLATIONS).push("fence violation: left behind".into());
+    let made = catch_unwind(|| Machine::new(Layout::Plain));
+    let msg = panic_text(made.err().expect("Machine::new refuses").as_ref());
+    assert!(msg.contains("left behind"), "{msg}");
+    assert!(take_violations().is_empty());
 }
 
 /// The `/proc` check fails closed: a task folder without its `children` file panics.
@@ -871,27 +1755,4 @@ fn remote_guard_children_check_fails_closed_without_proc_children() {
     let tasks = tempfile::tempdir().unwrap();
     std::fs::create_dir(tasks.path().join("1")).unwrap();
     children_at(tasks.path());
-}
-
-/// The skeleton's skip lists stay honest: each row names a registered command that the guard
-/// lets through (a `LocalOnly` command is refused before it runs and needs no wiring) and the
-/// task that wires it.
-#[test]
-fn remote_guard_pending_rows_name_live_commands() {
-    let ids = registry::command_names();
-    for (id, _, task) in PENDING {
-        assert!(ids.contains(id), "{id}: not a registered command");
-        assert!(
-            !matches!(place_table::command(id), Where::LocalOnly(_)),
-            "{id}: LocalOnly, so the sweep runs it"
-        );
-        assert!(task.starts_with('R'), "{id}: {task}");
-    }
-    for (name, task) in PENDING_SLASH {
-        assert!(
-            SLASH_COMMANDS.iter().any(|c| c.name == *name),
-            "/{name}: not a slash command"
-        );
-        assert!(task.starts_with('R'), "/{name}: {task}");
-    }
 }
