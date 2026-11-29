@@ -239,7 +239,7 @@ fn reopen(
 }
 
 /// Busy answers a saved team tab's check gets before it is kept for the next start instead.
-const BUSY_TRIES: u8 = 2;
+pub(crate) const BUSY_TRIES: u8 = 2;
 
 /// The copy check of a saved team tab answered: the tab reopens as a team tab at its saved
 /// place (answers come in any order), or one notice says why not (it is then not written back).
