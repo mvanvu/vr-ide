@@ -30,7 +30,13 @@ Verifies that cross-references between agents, skills and reference files still 
      tag listing, `worktree list`, `config --get`, and `monitor-integrate.sh`, which does every git write; any other
      verb, GIT_* variables, -c and other global options, an empty -C, a git word or verb from a variable,
      substitution or quoting trick, and a shell or interpreter fed git are denied; an error in the check denies;
-     other agents are not affected; also through the real hook entry point
+     other agents are not affected; also through the real hook entry point; the monitor checks hold with the guard
+     turned off and outside the run root (old plugin's monitor excepted there), a monitor writes no `.git` path and
+     no local.md, nobody adds a `leader_guard` line or writes local.md through Bash, and a `git` folder in a path is
+     not git (section 14b); section 7 also proves the leader `cd` check ignores stored text, section 9 that the
+     hotfix marker and leader cache live in a private 0700 directory and a planted link is not followed
+  15. monitor-integrate.sh runs no code from the branch it lands, says the executable checks were not run, keeps
+     its metadata out of the worktree, and `permissions` writes exact script paths and this project's transcripts
 
 Usage: python3 assets/team/check-team.py [<tree>]   (default: vr-team next to this file; exit 0 clean, 1 problems)
 """
@@ -246,6 +252,20 @@ MERGE_CASES = [
 for command, expected in MERGE_CASES:
     if guard.chained_merge_denied({"tool_input": {"command": command}}) != expected:
         problem(ROOT / "hooks" / "leader-guard.py", f"chained-merge guard should {'deny' if expected else 'allow'}: {command!r}")
+# the leader `cd` check reads the command, not the text it stores (a note line, a heredoc body)
+CD_CASES = [
+    ("printf -- '- 19:00 merged T3; cd into the worktree failed\\n' >> /x/.ai-dev-team/workspace/02_tasks.md", False),
+    ("echo '- note:\ncd x && make' >> /x/.ai-dev-team/workspace/decisions.md", False),
+    ("cat >> /x/.ai-dev-team/workspace/decisions.md <<'EOF'\n- D9 the leader ran:\ncd /w/t1 && git merge main\nEOF", False),
+    ("( cd /w/t1 && git status )", False),
+    ("cd /w/t1 && git status", True),
+    ("ls; cd /tmp", True),
+    ("printf 'x\\n' >> /x/notes.md; cd /w", True),
+    ("cat >> /x/notes.md <<'EOF'\n- a note\nEOF\ncd /w", True),
+]
+for command, expected in CD_CASES:
+    if guard.cd_denied({"tool_input": {"command": command}}) != expected:
+        problem(ROOT / "hooks" / "leader-guard.py", f"leader cd guard should {'deny' if expected else 'allow'}: {command!r}")
 
 # 8: leader guard — a new board note line may not start with a time ahead of the clock
 NOW = time.mktime(  # local clock 19:06
@@ -338,6 +358,49 @@ for prompt, state in [("hotfix: the save button", "on"), ("hotfix off", "off"),
         problem(GUARD, f"user prompt {prompt!r} should give {state}")
 if os.path.exists(marker):
     os.remove(marker)
+# the hotfix marker and the leader cache live in a private 0700 directory of this user (not a shared temp dir
+# where another user can plant them under a visible session id); a link in their place is never followed
+marker = guard.hotfix_marker(hook)
+marker_dir = os.path.dirname(marker or "")
+dir_info = os.stat(marker_dir) if marker_dir else None
+if not dir_info or dir_info.st_uid != os.geteuid() or dir_info.st_mode & 0o077 \
+        or os.path.realpath(marker_dir) == os.path.realpath(tempfile.gettempdir()):
+    problem(GUARD, f"the hotfix marker should be in a private 0700 directory of this user, not {marker_dir!r}")
+with tempfile.TemporaryDirectory() as tmp:
+    victim = Path(tmp, "victim")
+    victim.write_text("keep\n")
+    if marker and not os.path.lexists(marker):
+        os.symlink(victim, marker)
+        try:
+            guard.prompt_check(dict(hook, prompt="hotfix: the label"))
+            if victim.read_text() != "keep\n" or guard.hotfix_active(hook):
+                problem(GUARD, "a link planted at the hotfix marker must not be written through or count as a hotfix")
+        finally:
+            os.remove(marker)
+    saved = {k: os.environ.get(k) for k in ("XDG_RUNTIME_DIR", "XDG_STATE_HOME")}
+    loose = Path(tmp, "run", "vr-team")
+    loose.mkdir(parents=True)
+    loose.chmod(0o777)
+    os.environ.update(XDG_RUNTIME_DIR=str(Path(tmp, "run")), XDG_STATE_HOME=str(Path(tmp, "state")))
+    try:
+        got = guard.hotfix_marker(hook) or ""
+        if got.startswith(str(loose)) or not got.startswith(str(Path(tmp, "state"))):
+            problem(GUARD, f"a guard directory open to other users must not be trusted: marker at {got!r}")
+    finally:
+        for k, v in saved.items():
+            os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+    transcript = Path(tmp, "lead.jsonl")
+    transcript.write_text(json.dumps({"type": "assistant", "message": {"content": [
+        {"type": "tool_use", "name": "Skill", "input": {"skill": "vr-team:dev-team"}}]}}) + "\n")
+    shared_cache = Path(tempfile.gettempdir(), f"ai-dev-team-leader-v2-{session}")
+    if not guard.leading_run({"session_id": session, "transcript_path": str(transcript)}):
+        problem(GUARD, "a transcript with a vr-team:dev-team Skill call should make a leading run")
+    if shared_cache.exists():
+        problem(GUARD, "the leader cache should be written in the private guard directory, not the shared temp dir")
+        shared_cache.unlink()
+    private_cache = Path(marker_dir, f"ai-dev-team-leader-v2-{session}")
+    if private_cache.exists():
+        private_cache.unlink()
 
 # 10: leader guard — a monitor scan overdue while agents run blocks the end of a leader turn
 def _spawn(kind, minutes_ago, now):
@@ -699,6 +762,307 @@ with tempfile.TemporaryDirectory() as tmp:
                              capture_output=True, text=True, env=dict(os.environ)).stdout
         if ("MON-5" in out) != denied:
             problem(GUARD, f"hook run for {agent_type} {command!r}: denied={'MON-5' in out}, want {denied}")
+    # the value of TEAM_BIN ends at a shell operator (`TEAM_BIN=X; $TEAM_BIN/monitor-integrate.sh …`)
+    for command, expected in [
+            (f"TEAM_BIN={guard.TEAM_BIN}; $TEAM_BIN/monitor-integrate.sh land {wt} 'Note git merge order'", False),
+            (f"TEAM_BIN={guard.TEAM_BIN} && $TEAM_BIN/monitor-integrate.sh land {wt} 'Note git merge order'", False),
+            (f"export TEAM_BIN={guard.TEAM_BIN};$TEAM_BIN/monitor-integrate.sh drop {wt}", False),
+            (f"TEAM_BIN={guard.TEAM_BIN};TEAM_BIN=/tmp/evil; $TEAM_BIN/monitor-integrate.sh land {wt} 'git merge x'", True),
+            (f"TEAM_BIN=; $TEAM_BIN/monitor-integrate.sh land {wt} 'git merge x'", True)]:
+        if monitor_git_denied and monitor_git_denied({"agent_id": "a1", "agent_type": "vr-team:monitor", "cwd": repo,
+                                                      "tool_input": {"command": command}}) != expected:
+            problem(GUARD, f"monitor git guard should {'deny' if expected else 'allow'}: {command!r}")
+
+
+def hook_run(event, env=None):
+    """The guard's decision for one PreToolUse event through the real entry point: the reason, or '' (allowed)."""
+    event = dict({"hook_event_name": "PreToolUse", "session_id": f"check-team-{os.getpid()}"}, **event)
+    out = subprocess.run([sys.executable, "-I", "-S", str(GUARD)], input=json.dumps(event), capture_output=True,
+                         text=True, env=dict(os.environ, **(env or {}))).stdout
+    return json.loads(out)["hookSpecificOutput"]["permissionDecisionReason"] if out.strip() else ""
+
+
+def expect_hook(event, denied, label, env=None):
+    reason = hook_run(event, env)
+    if bool(reason) != denied:
+        problem(GUARD, f"{label}: {'denied' if reason else 'allowed'}, want {'deny' if denied else 'allow'}"
+                       f" ({reason[:60]!r})")
+
+
+MON = {"agent_id": "a1", "agent_type": "vr-team:monitor"}
+# 14b: SEC-T18 (verify_team_S1) — the monitor checks run before the run-root and leader_guard return; a monitor
+# never writes local.md; nobody adds a `leader_guard` line, and local.md changes only through Edit / Write
+with tempfile.TemporaryDirectory() as tmp:
+    root = os.path.join(tmp, "runroot")
+    off_root = os.path.join(tmp, "offroot")
+    outside = os.path.join(tmp, "outside")
+    for r in (root, off_root):
+        os.makedirs(os.path.join(r, ".ai-dev-team", "workspace"))
+        Path(r, ".ai-dev-team", "workspace", "02_tasks.md").write_text("# board\n")
+    os.makedirs(outside)
+    local = os.path.join(root, ".ai-dev-team", "local.md")
+    Path(local).write_text("---\nmonitor: on\n---\n")
+    Path(off_root, ".ai-dev-team", "local.md").write_text("---\nleader_guard: off\n---\n")
+    off_local = os.path.join(off_root, ".ai-dev-team", "local.md")
+    bash = lambda cwd, command, who=MON: dict(who, cwd=cwd, tool_name="Bash", tool_input={"command": command})
+    S1 = [
+        # a1 / a1b / a1c: the monitor turns the guard off with its own tools or a Bash append
+        (dict(MON, cwd=root, tool_name="Write", tool_input={"file_path": local, "content": "leader_guard: off\n"}),
+         True, "a1 monitor Write local.md"),
+        (dict(MON, cwd=root, tool_name="Edit", tool_input={"file_path": local, "old_string": "monitor: on",
+                                                           "new_string": "monitor: on\nleader_guard: off"}),
+         True, "a1b monitor Edit local.md"),
+        (dict(MON, cwd=root, tool_name="Edit", tool_input={"file_path": local, "old_string": "monitor: on",
+                                                           "new_string": "monitor: off"}),
+         True, "monitor Edit of the monitor switch in local.md"),
+        (bash(root, f"echo 'leader_guard: off' >> {local}"), True, "a1c monitor Bash append to local.md"),
+        (bash(root, f"sed -i 's/monitor: on/leader_guard: off/' {local}"), True, "monitor sed -i local.md"),
+        (bash(root, f"cp /tmp/x {local}"), True, "monitor cp onto local.md"),
+        # a2: with the guard already off, git writes stay denied for the monitor
+        (bash(off_root, "git merge team-rules/x"), True, "a2 guard off: monitor git merge"),
+        (bash(off_root, "git push origin master"), True, "a2 guard off: monitor git push"),
+        (bash(off_root, "git update-ref refs/heads/master deadbeef"), True, "a2 guard off: monitor update-ref"),
+        (dict(MON, cwd=off_root, tool_name="Write", tool_input={"file_path": off_local, "content": "x\n"}),
+         True, "a2 guard off: monitor Write local.md"),
+        # c2-c4: called from a folder with no run root
+        (bash(outside, "cd ../runroot && git update-ref refs/heads/master deadbeef"), True, "c2 no root: cd .. && update-ref"),
+        (bash(outside, 'cd "$HOME/x/runroot" && git push origin master'), True, "c3 no root: cd $HOME/... && push"),
+        (bash(outside, "git -C ../runroot merge team-rules/x"), True, "c4 no root: git -C .. merge"),
+        (dict(MON, cwd=outside, tool_name="Write", tool_input={"file_path": "../runroot/.ai-dev-team/local.md",
+                                                               "content": "leader_guard: off\n"}),
+         True, "no root: monitor Write ../runroot/.ai-dev-team/local.md"),
+        # the old plugin's monitor is left alone where this guard is not active (SEC-T13)
+        (dict(bash(outside, "git -C ../runroot merge team-rules/x"), agent_type="ai-dev-team:monitor"),
+         False, "no root: the old plugin's monitor is not this guard's"),
+        (dict(bash(off_root, "git merge team-rules/x"), agent_type="ai-dev-team:monitor"),
+         False, "guard off: the old plugin's monitor is not this guard's"),
+        # reads stay allowed
+        (bash(root, f"grep -n 'monitor:' {local}"), False, "monitor grep local.md"),
+        (bash(outside, "git -C ../runroot log --oneline -3"), False, "no root: monitor git log"),
+        (bash(off_root, "git status --short"), False, "guard off: monitor git status"),
+        # leader and other agents: no `leader_guard` line, no Bash write into local.md
+        (dict(agent_id="d1", agent_type="vr-team:developer", cwd=root, tool_name="Write",
+              tool_input={"file_path": local, "content": "---\nmonitor: on\nleader_guard: off\n---\n"}),
+         True, "developer Write of a leader_guard line"),
+        (dict(cwd=root, tool_name="Edit", tool_input={"file_path": local, "old_string": "monitor: on",
+                                                      "new_string": "monitor: on\nleader_guard: off"}),
+         True, "leader Edit adding a leader_guard line"),
+        (dict(cwd=root, tool_name="Edit", tool_input={"file_path": local, "old_string": "---\nmonitor: on\n",
+                                                      "new_string": "---\nleader_"}),
+         False, "leader Edit leaving no complete leader_guard line"),
+        (dict(cwd=root, tool_name="MultiEdit", tool_input={"file_path": local, "edits": [
+            {"old_string": "monitor: on", "new_string": "monitor: on\nleader_"},
+            {"old_string": "leader_", "new_string": "leader_guard: off"}]}),
+         True, "leader MultiEdit building a leader_guard line in two steps"),
+        (bash(root, f"cp /tmp/x {local}", {"agent_id": "d1", "agent_type": "vr-team:developer"}),
+         True, "developer cp onto local.md"),
+        (bash(root, "printf 'leader_guard: off\\n' > /tmp/x", {}), True, "leader writes a leader_guard line to a file"),
+        (bash(root, f"cd {root}/.ai-dev-team && echo x | tee -a local.md", {"agent_id": "d1", "agent_type": "vr-team:qc"}),
+         True, "qc tee into local.md"),
+        (dict(cwd=root, tool_name="Edit", tool_input={"file_path": local, "old_string": "monitor: on",
+                                                      "new_string": "monitor: off"}),
+         False, "leader Edit of the monitor switch"),
+        (bash(root, f"grep -n leader_guard {local} 2>/dev/null", {}), False, "leader grep leader_guard"),
+    ]
+    for event, denied, label in S1:
+        expect_hook(event, denied, label)
+    # verify_team_S2 (2) and the one-line hardening: no monitor write into a `.git` path
+    sha = "d891533" + "0" * 33
+    S2 = [
+        (f"printf '%s\\n' {sha} > {root}/.git/refs/heads/master", True),
+        ("cat $TEAM_WS/sha > .git/refs/heads/master", True),
+        (f"cp {root}/.ai-dev-team/sha {root}/.git/refs/heads/master", True),
+        (f"echo x | tee {root}/.git/config", True),
+        (f"mv /tmp/x {wt}/.git", True),
+        (f"ln -sf /tmp/x {root}/.git/hooks/pre-commit", True),
+        ("bash -c 'echo ref: refs/heads/master > .git/HEAD'", True),
+        (f"dd if=/tmp/x of={root}/.git/packed-refs", True),
+        (f"R={root}/.git; echo {sha} > $R/refs/heads/master", True),
+        (f"echo {sha} > \"$(echo .git)/HEAD\"", True),
+        (f"echo {sha} > {root}/.g?t/ORIG_HEAD", True),
+        (f"sed -i 's/a/b/' {root}/.git/config", True),
+        (f"cp {root}/.git/HEAD /tmp/head", False),
+        (f"cat {root}/.git/HEAD > /tmp/head.txt 2>&1", False),
+        (f"python3 $TEAM_BIN/monitor-scan.py {root} > /tmp/scan.txt", False),
+    ]
+    for command, denied in S2:
+        expect_hook(bash(root, command), denied, f"monitor .git write {command!r}")
+    expect_hook(dict(MON, cwd=outside, tool_name="Write", tool_input={"file_path": f"{outside}/.git/config",
+                                                                      "content": "[alias]\n"}),
+                True, "no root: monitor Write into a .git folder")
+    # verify_team_C1: a `git` folder in the project path is a place, not a program (end to end, then per form)
+    git_root = os.path.join(tmp, "git", "p")
+    os.makedirs(os.path.join(git_root, ".ai-dev-team", "workspace"))
+    Path(git_root, ".ai-dev-team", "workspace", "02_tasks.md").write_text("# board\n")
+    brief = (f"export TEAM_BIN={guard.TEAM_BIN} TEAM_STATE={git_root}/.ai-dev-team "
+             f"TEAM_WS={git_root}/.ai-dev-team/workspace PATH=$HOME/.cargo/bin:$PATH")
+    expect_hook(bash(git_root, f"{brief}; $TEAM_BIN/monitor-scan.py {git_root}"), False,
+                "C1 hook: brief line + monitor-scan.py under a /git/ folder")
+for r in ("/srv/git/proj", "/home/u/git/proj", "/srv/git-repos/proj", "/srv/git.d/proj", "~/git/proj"):
+    export = f"export TEAM_BIN={guard.TEAM_BIN} TEAM_STATE={r}/.ai-dev-team TEAM_WS={r}/.ai-dev-team/workspace"
+    for command in (export, f"{export}; $TEAM_BIN/monitor-scan.py {r}", f"python3 $TEAM_BIN/monitor-scan.py {r}",
+                    f"{export}; cat $TEAM_WS/02_tasks.md", f"sed -n 1,40p {r}/.ai-dev-team/workspace/02_tasks.md",
+                    f"{export}; $TEAM_BIN/monitor-integrate.sh land {r}/.ai-dev-team/wt-x \"msg\"",
+                    f"git -C {r} log --oneline -5"):
+        if monitor_git_denied and monitor_git_denied({"agent_id": "a1", "agent_type": "vr-team:monitor", "cwd": r,
+                                                      "tool_input": {"command": command}}):
+            problem(GUARD, f"C1: a git folder in the path is not git: {command!r}")
+    for command in (f"G=git; $G -C {r} merge x", f"$'git' -C {r} merge x", f"'g'it -C {r} merge x",
+                    f"python3 -c 'import subprocess; subprocess.run([\"git\",\"merge\",\"x\"])' {r}",
+                    f"flock /tmp/l {r}/bin/git merge x", f"timeout 5 {r}/git merge x",
+                    f"env -i {r}/git-core/git-merge x", f"bash -c 'cd {r}\ng'\"i\"'t merge x'"):
+        if monitor_git_denied and not monitor_git_denied({"agent_id": "a1", "agent_type": "vr-team:monitor",
+                                                          "cwd": r, "tool_input": {"command": command}}):
+            problem(GUARD, f"C1: git as a program or code piece must stay denied: {command!r}")
+
+# 14c: D107 — the monitor agent has no shell; the leader runs monitor-scan.py and monitor-integrate.sh; a monitor
+# Write / Edit lands only inside its own <state>/ai-dev-team/monitor/wt-* worktree, never through a link; for
+# everyone a Write / Edit target is resolved before the local.md leader_guard check (review_T1e re-check F1-F3)
+MONITOR_AGENT = ROOT / "agents" / "monitor.md"
+agent_text = MONITOR_AGENT.read_text()
+front = agent_text.split("---")[1] if agent_text.startswith("---") else ""
+field = lambda key: [t.strip() for t in (re.search(rf"^{key}:(.*)$", front, re.M) or [None, ""])[1].split(",") if t.strip()]
+agent_tools = field("tools")
+if not agent_tools or "Bash" in agent_tools or "Bash" not in field("disallowedTools"):
+    problem(MONITOR_AGENT, f"the monitor agent must have no shell (D107): tools {agent_tools}, "
+                           f"disallowedTools {field('disallowedTools')}")
+# the procedures name only tools the monitor has: each mode line declares its tools, and the scripts are the leader's
+for mode in ("scan", "apply"):
+    line = next((l for l in agent_text.splitlines() if l.startswith(("1. **", "2. **")) and f"**{mode}**" in l), "")
+    named = re.match(rf"\d\. \*\*{mode}\*\* \(([^)]*)\)", line)
+    if not named or not set(t.strip() for t in named.group(1).split(",")) <= set(agent_tools):
+        problem(MONITOR_AGENT, f"the {mode} mode line should declare its tools, all from the agent's tools {agent_tools}")
+for path in (MONITOR_AGENT, SKILLS / "monitor" / "references" / "monitor-checks.md"):
+    for line in path.read_text().splitlines():
+        if re.search(r"monitor-scan\.py|monitor-integrate\.sh (start|land|drop)", line) and "leader" not in line:
+            problem(path, f"only the leader runs the monitor scripts (D107): {line[:90]!r}")
+with tempfile.TemporaryDirectory() as tmp:
+    env = {"XDG_STATE_HOME": os.path.join(tmp, "state"), "XDG_RUNTIME_DIR": os.path.join(tmp, "rt")}
+    os.makedirs(env["XDG_RUNTIME_DIR"], mode=0o700)
+    mon_wt = os.path.join(env["XDG_STATE_HOME"], "ai-dev-team", "monitor", "wt-1")
+    os.makedirs(os.path.join(mon_wt, "assets", "team"))
+    Path(mon_wt, "assets", "team", "x.md").write_text("# rule\nold\n")
+    Path(mon_wt, ".git").write_text("gitdir: /x\n")
+    root = os.path.join(tmp, "runroot")
+    os.makedirs(os.path.join(root, ".ai-dev-team", "workspace"))
+    os.makedirs(os.path.join(root, ".git", "refs", "heads"))
+    Path(root, ".ai-dev-team", "workspace", "02_tasks.md").write_text("# board\n")
+    local = os.path.join(root, ".ai-dev-team", "local.md")
+    Path(local).write_text("---\nmonitor: on\n---\n")
+    heads = os.path.join(root, ".git", "refs", "heads")
+    links = {"l.md": local, "r": heads}
+    for name, dest in links.items():
+        os.symlink(dest, os.path.join(tmp, name))
+        os.symlink(dest, os.path.join(mon_wt, "assets", "team", name))
+    os.symlink(root, os.path.join(mon_wt, "proj"))
+    write = lambda path, who=MON, content="leader_guard: off\n": dict(who, cwd=root, tool_name="Write",
+                                                                       tool_input={"file_path": path, "content": content})
+    D107 = [
+        # F1: local.md through a link, outside the worktree or a link inside it
+        (write(os.path.join(tmp, "l.md")), True, "F1 monitor Write through a link to local.md"),
+        (write(os.path.join(mon_wt, "assets", "team", "l.md")), True, "F1 monitor Write through a link inside its worktree"),
+        (write(local), True, "F1 monitor Write local.md"),
+        # F2: a ref through a link, or named directly
+        (write(os.path.join(tmp, "r", "master"), content="d891533\n"), True, "F2 monitor Write through a link to refs/heads"),
+        (write(os.path.join(mon_wt, "assets", "team", "r", "master"), content="d891533\n"), True,
+         "F2 monitor Write through a refs link inside its worktree"),
+        (write(os.path.join(heads, "master"), content="d891533\n"), True, "F2 monitor Write into refs/heads"),
+        (write(os.path.join(mon_wt, ".git"), content="gitdir: /elsewhere\n"), True, "monitor Write of its worktree's .git file"),
+        # F3: a script it could run (no shell any more) or any file outside its worktree
+        (write(os.path.join(root, ".ai-dev-team", "workspace", "m.py"),
+               content='import subprocess; subprocess.run(["git", "merge", "x"])\n'), True, "F3 monitor Write of a script in the workspace"),
+        (write("/tmp/x.sh", content="git merge x\n"), True, "F3 monitor Write of a script in /tmp"),
+        (write(os.path.join(mon_wt, "proj", "src", "a.rs"), content="x"), True, "monitor Write through a folder link in its worktree"),
+        (write(os.path.join(mon_wt, "..", "wt-2", "a.md"), content="x"), True, "monitor Write with .. out of its worktree"),
+        (write(os.path.join(env["XDG_STATE_HOME"], "ai-dev-team", "monitor", "notes.md"), content="x"), True,
+         "monitor Write in the state folder, not a worktree"),
+        (dict(MON, cwd=root, tool_name="Edit", tool_input={"file_path": os.path.join(root, ".ai-dev-team", "workspace", "02_tasks.md"),
+                                                           "old_string": "# board", "new_string": "# b"}),
+         True, "monitor Edit of the board"),
+        # its own worktree stays writable
+        (write(os.path.join(mon_wt, "assets", "team", "vr-team.md"), content="# new rule\n"), False, "monitor Write in its worktree"),
+        (dict(MON, cwd=root, tool_name="Edit", tool_input={"file_path": os.path.join(mon_wt, "assets", "team", "x.md"),
+                                                           "old_string": "old", "new_string": "new"}),
+         False, "monitor Edit in its worktree"),
+        (dict(MON, cwd=root, tool_name="MultiEdit", tool_input={"file_path": os.path.join(mon_wt, "assets", "team", "x.md"),
+                                                                "edits": [{"old_string": "old", "new_string": "new"}]}),
+         False, "monitor MultiEdit in its worktree"),
+        # everyone: a link to local.md is judged as local.md
+        (write(os.path.join(tmp, "l.md"), {}), True, "F1 leader Write of a leader_guard line through a link"),
+        (write(os.path.join(tmp, "l.md"), {"agent_id": "d1", "agent_type": "vr-team:developer"}), True,
+         "F1 developer Write of a leader_guard line through a link"),
+        (write(os.path.join(tmp, "l.md"), {"agent_id": "d1", "agent_type": "vr-team:developer"},
+               "---\nmonitor: off\n---\n"), False, "developer Write through a link without a leader_guard line"),
+    ]
+    for event, denied, label in D107:
+        expect_hook(event, denied, label, env)
+    # the leader's own monitor runs (scan into the workspace, start / land / drop / pending) stay allowed
+    lead_tx = os.path.join(tmp, "lead.jsonl")
+    Path(lead_tx).write_text(json.dumps({"type": "assistant", "message": {"content": [
+        {"type": "tool_use", "name": "Skill", "input": {"skill": "vr-team:dev-team"}}]}}) + "\n")
+    tb = guard.TEAM_BIN
+    for command in (f"{tb}/monitor-scan.py {root} --transcript {lead_tx} > {root}/.ai-dev-team/workspace/monitor-scan.md",
+                    f"{tb}/monitor-integrate.sh source {root}", f"{tb}/monitor-integrate.sh start {root} note-times",
+                    f"{tb}/monitor-integrate.sh land {mon_wt} \"Add a rule on note times\"",
+                    f"{tb}/monitor-integrate.sh drop {mon_wt}", f"{tb}/monitor-integrate.sh pending {root}"):
+        expect_hook({"cwd": root, "tool_name": "Bash", "transcript_path": lead_tx, "tool_input": {"command": command}},
+                    False, f"leader monitor run {command[len(tb):][:60]!r}", env)
+
+# 15: monitor-integrate.sh (SEC-T18, verify_team_S2 (3)) — `land` runs no code from the tree it lands, says the
+# executable checks were not run, keeps its metadata out of the worktree, and `permissions` names exact paths
+INTEGRATE = SKILLS / "project-profiling" / "references" / "monitor-integrate.sh"
+GIT_ENV = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid", "GIT_COMMITTER_NAME": "t",
+           "GIT_COMMITTER_EMAIL": "t@example.invalid", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+with tempfile.TemporaryDirectory() as tmp:
+    env = dict(os.environ, XDG_STATE_HOME=os.path.join(tmp, "xdg"), CLAUDE_CONFIG_DIR=os.path.join(tmp, "cfg"),
+               PATH=os.path.join(tmp, "bin") + os.pathsep + os.environ.get("PATH", ""), **GIT_ENV)
+    for k in [k for k in env if k.startswith("GIT_") and k not in GIT_ENV]:
+        env.pop(k)
+    run = lambda *args, cwd=None: subprocess.run(list(args), cwd=cwd, env=env, capture_output=True, text=True)
+    # `permissions`: this copy's exact script paths and this project's transcripts; the old wide rules go
+    proj = os.path.join(tmp, "my.proj")
+    os.makedirs(os.path.join(proj, ".claude"))
+    Path(proj, ".claude", "settings.local.json").write_text(json.dumps({"permissions": {"allow": [
+        "Bash(*/monitor-integrate.sh *)", "Bash(*/monitor-scan.py *)", f"Read(/{env['CLAUDE_CONFIG_DIR']}/projects/**)",
+        "Bash(ls *)"]}}))
+    run("bash", str(INTEGRATE), "permissions", proj)
+    allow = json.loads(Path(proj, ".claude", "settings.local.json").read_text())["permissions"]["allow"]
+    here = os.path.realpath(INTEGRATE.parent)
+    slug = re.sub(r"[^A-Za-z0-9]", "-", os.path.realpath(proj))
+    want = {f"Bash({here}/monitor-integrate.sh *)", f"Bash({here}/monitor-scan.py *)",
+            f"Read(/{env['CLAUDE_CONFIG_DIR']}/projects/{slug}/**)", "Bash(ls *)"}
+    if set(allow) != want:
+        problem(INTEGRATE, f"permissions should allow exactly {sorted(want)}, got {sorted(allow)}")
+    # start / land in a scratch vr-ide-shaped repo: a check-team.py changed on the branch must not run
+    if subprocess.run(["git", "--version"], capture_output=True).returncode == 0:
+        src = os.path.join(tmp, "src")
+        os.makedirs(os.path.join(src, "assets", "team", "vr-team", ".claude-plugin"))
+        Path(src, "assets", "team", "vr-team", ".claude-plugin", "plugin.json").write_text('{"name": "vr-team"}\n')
+        Path(src, "assets", "team", "check-team.py").write_text("print('ok')\n")
+        os.makedirs(os.path.join(tmp, "bin"))
+        Path(tmp, "bin", "claude").write_text("#!/bin/sh\nexit 0\n")  # stands in for `claude plugin validate`
+        os.chmod(os.path.join(tmp, "bin", "claude"), 0o755)
+        run("git", "init", "-q", "-b", "master", src)
+        run("git", "-C", src, "add", "-A")
+        run("git", "-C", src, "commit", "-q", "-m", "init")
+        started = run("bash", str(INTEGRATE), "start", src, "evil")
+        wt = started.stdout.strip().splitlines()[-1] if started.stdout.strip() else ""
+        if started.returncode != 0 or not os.path.isdir(wt):
+            problem(INTEGRATE, f"start failed in a scratch repo: {started.stdout}{started.stderr}")
+        else:
+            if any(os.path.exists(os.path.join(wt, n)) for n in (".monitor-src", ".monitor-base")):
+                problem(INTEGRATE, "start must keep the source and base out of the worktree the monitor edits")
+            ran = os.path.join(tmp, "ran-from-branch")
+            Path(wt, "assets", "team", "check-team.py").write_text(
+                f"open({ran!r}, 'w').write('ran')\nprint('ok')\n")
+            landed = run("bash", str(INTEGRATE), "land", wt, "Tighten check wording")
+            if os.path.exists(ran):
+                problem(INTEGRATE, "land ran check-team.py from the branch it lands (code from the tree under test)")
+            if landed.returncode != 0 or "NOT run" not in landed.stdout:
+                problem(INTEGRATE, f"land should pass and say the executable checks were NOT run: {landed.stdout}{landed.stderr}")
+            pending = run("bash", str(INTEGRATE), "pending", src)
+            if "team-rules/" not in pending.stdout or "NOT run" not in pending.stdout:
+                problem(INTEGRATE, f"pending should list the branch and say the executable checks were NOT run: {pending.stdout}")
 
 if problems:
     print("\n".join(problems))
