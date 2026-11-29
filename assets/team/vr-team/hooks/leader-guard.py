@@ -17,9 +17,11 @@ project files directly and the Stop watchdog check is skipped. Only the user's p
 marker); `hotfix off` / `hotfix done` / `end hotfix`, a typed `/vr-team:dev-team`, or 6 hours without a hotfix prompt end it.
 The marker and the leader cache live in this user's private 0700 directory (XDG_RUNTIME_DIR, else the state dir).
 
-Native mode (`AI_DEV_TEAM_NATIVE=1`, vr-ide's own team tools): an Edit / Write, or a Bash write of a known form, of a
-rendered board file (`.vr-team/workspace/02_tasks*.md`, `board-*.json`) is denied for every session, before the
-run-root return; without that env nothing of it applies.
+Native mode (`AI_DEV_TEAM_NATIVE=1`, which vr-ide sets for its team leader session only): a leader Edit / Write, or a
+Bash write of a known form, of a rendered board file (`.vr-team/workspace/02_tasks*.md`, `board-*.json`) is denied,
+before the run-root return and whatever `leader_guard` says; a Write that creates the first board markdown (no file,
+no `board-<feature>.json` yet) passes, and `notes-<feature>.md` is never judged. Agents are not judged by it; an
+error inside it denies. Without that env nothing of it applies.
 
 Turned off for one machine by the user with `leader_guard: off` in `.vr-team/local.md`. No tool call may add or change
 a `leader_guard` line, and local.md is changed only with Edit / Write, whose result the guard reads. The monitor checks
@@ -431,38 +433,75 @@ NATIVE_ENV = 'AI_DEV_TEAM_NATIVE'
 NATIVE_BOARD_NAMES = ('02_tasks*.md', 'board-*.json')
 NATIVE_BOARD_REASON = (
     "vr-team guard (native mode, AI_DEV_TEAM_NATIVE=1): the task board belongs to vr-ide - `.vr-team/workspace/"
-    "board-*.json` is its store and `02_tasks*.md` its rendering, so neither is edited by hand. Change the board "
+    "board-*.json` is its store and `02_tasks*.md` its rendering, so neither is edited by hand (only the Write that "
+    "creates the first board markdown passes; run-level note lines go in `notes-<feature>.md`). Change the board "
     "with the mcp__vr-ide-team__ tools (board_list, board_add_task, board_update_task, board_set_status; a row "
     "reaches done only through merge_task); a refused call is read again with board_list and redone.")
 
 
+NATIVE_WS_VARS = ('$TEAM_WS', '${TEAM_WS}', '$TEAM_STATE/workspace', '${TEAM_STATE}/workspace')
+LEADING_CD = re.compile(r"^\s*cd\s+(?P<dir>[^\s;&|]+)\s*(?:&&|;)")
+
+
 def _native_board_path(path):
     """True for a rendered board file: `<...>/.vr-team/workspace/02_tasks*.md` or `board-*.json`, by the given
-    path or the file it resolves to; `$TEAM_WS/<name>` counts too (a shell target not yet expanded)."""
+    path or the file it resolves to; `$TEAM_WS/<name>` / `$TEAM_STATE/workspace/<name>` count too (a shell target
+    not yet expanded)."""
     for p in {path, os.path.realpath(path)} if os.path.isabs(path) else {path}:
         parent, name = os.path.split(p.rstrip('/'))
         if not any(fnmatch.fnmatchcase(name, pat) for pat in NATIVE_BOARD_NAMES):
             continue
-        if parent.endswith('.vr-team/workspace') or parent in ('$TEAM_WS', '${TEAM_WS}'):
+        if parent.endswith('.vr-team/workspace') or parent in NATIVE_WS_VARS:
             return True
     return False
 
 
-def native_board_denied(data):
-    """Native mode only (AI_DEV_TEAM_NATIVE=1): an Edit / Write (or a Bash write by a known form) of a rendered
-    board file, by anyone. Without the env nothing changes."""
-    if os.environ.get(NATIVE_ENV) != '1':
+def _native_board_create(data, target):
+    """A Write that creates the first board markdown: the `02_tasks*.md` does not exist yet (not even as a link)
+    and vr-ide holds no `board-<feature>.json` for it, so the store will import it on the first tool call."""
+    if data.get('tool_name') != 'Write':
         return False
-    tool = data.get('tool_name')
-    if tool in EDIT_TOOLS:
-        target = _tool_target(data)
-        return bool(target) and _native_board_path(target)
-    if tool == 'Bash':
-        cwd = data.get('cwd') or os.getcwd()
-        targets, _ = bash_write_targets((data.get('tool_input') or {}).get('command') or '')
-        return any(_native_board_path(t if t.startswith('$') else os.path.abspath(os.path.join(cwd, t)))
-                   for t in targets)
-    return False
+    parent, name = os.path.split(target)
+    m = re.fullmatch(r"02_tasks(?:-([A-Za-z0-9-]+))?\.md", name)
+    if not m or os.path.lexists(target):
+        return False
+    return not os.path.lexists(os.path.join(parent, f"board-{m.group(1) or 'main'}.json"))
+
+
+def native_board_denied(data):
+    """Native mode only (AI_DEV_TEAM_NATIVE=1, set by vr-ide for the team leader session alone): a leader Edit /
+    Write (or a Bash write by a known form) of a rendered board file. A Write that creates the first board
+    markdown is allowed. Agents are not judged here (the env is the leader's). Without the env nothing changes;
+    an error inside denies (it runs ahead of the leader allowlist)."""
+    if os.environ.get(NATIVE_ENV) != '1' or data.get('agent_id'):
+        return False
+    try:
+        tool = data.get('tool_name')
+        if tool in EDIT_TOOLS:
+            target = _tool_target(data)
+            if not target or not _native_board_path(target):
+                return False
+            return not _native_board_create(data, target)
+        if tool == 'Bash':
+            command = (data.get('tool_input') or {}).get('command') or ''
+            cwd = data.get('cwd') or os.getcwd()
+            cd = LEADING_CD.match(command)
+            if cd:
+                where = cd.group('dir')
+                cwd = where if where.startswith('$') else os.path.abspath(os.path.join(cwd, os.path.expanduser(where)))
+            targets, _ = bash_write_targets(command)
+            for t in targets:
+                if t.startswith('$'):
+                    path = t
+                elif cwd.startswith('$'):
+                    path = t if os.path.isabs(t) else cwd.rstrip('/') + '/' + t
+                else:
+                    path = os.path.abspath(os.path.join(cwd, t))
+                if _native_board_path(path):
+                    return True
+        return False
+    except (ValueError, OSError, TypeError):
+        return True
 
 
 # Bash write targets: a redirect, tee, cp / mv / ln / install / rsync (destination), dd of=, truncate, and the

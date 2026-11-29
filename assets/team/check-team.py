@@ -38,8 +38,9 @@ Verifies that cross-references between agents, skills and reference files still 
      hotfix marker and leader cache live in a private 0700 directory and a planted link is not followed
   15. monitor-integrate.sh runs no code from the branch it lands, says the executable checks were not run, keeps
      its metadata out of the worktree, and `permissions` writes exact script paths and this project's transcripts
-  18. native tools (P2-10, AC-O10): with AI_DEV_TEAM_NATIVE=1 the leader guard denies Edit / Write (and known Bash
-     writes) of the rendered board (`.vr-team/workspace/02_tasks*.md`, `board-*.json`), without it nothing changes;
+  18. native tools (P2-10, AC-O10): with AI_DEV_TEAM_NATIVE=1 the leader guard denies leader Edit / Write (and known
+     Bash writes) of the rendered board (`.vr-team/workspace/02_tasks*.md`, `board-*.json`) except the Write that
+     creates the first board markdown, never judges `notes-<feature>.md` or agents; without the env nothing changes;
      the dev-team SKILL names every `mcp__vr-ide-team__` tool and keeps the prose path text
 
 Usage: python3 assets/team/check-team.py [<tree>]   (default: vr-team next to this file; exit 0 clean, 1 problems)
@@ -1555,8 +1556,9 @@ with tempfile.TemporaryDirectory() as tmp:
             or f"{OLD_DIR}/workspace/left.md" not in out.stdout):
         problem(RULE_CHECKS, f"worktree-team-files should list old-name team files on the branch: {out.returncode} {out.stdout}{out.stderr}")
 
-# 18: P2-10 native tools (AC-O10) — with AI_DEV_TEAM_NATIVE=1 the guard denies hand edits of the rendered board
-# (`.vr-team/workspace/02_tasks*.md`, `board-*.json`) for everyone; without the env nothing changes. The SKILL names
+# 18: P2-10 native tools (AC-O10) — with AI_DEV_TEAM_NATIVE=1 the guard denies leader hand edits of the rendered
+# board (`.vr-team/workspace/02_tasks*.md`, `board-*.json`) but the Write creating the first board; the run notes
+# and agents are not judged; without the env nothing changes. The SKILL names
 # every vr-ide team tool and keeps the prose path.
 NATIVE = {"AI_DEV_TEAM_NATIVE": "1"}
 with tempfile.TemporaryDirectory() as tmp:
@@ -1566,6 +1568,7 @@ with tempfile.TemporaryDirectory() as tmp:
     os.makedirs(os.path.join(root, "src"))
     Path(ws, "02_tasks.md").write_text("# board\n")
     Path(ws, "board-x.json").write_text("{}\n")
+    os.symlink(os.path.join(tmp, "nowhere.md"), os.path.join(ws, "02_tasks-ln.md"))
     os.symlink(os.path.join(ws, "02_tasks.md"), os.path.join(ws, "alias.md"))
     feat = os.path.join(tmp, "feat")  # a native board with only a feature board (no 02_tasks.md for find_root)
     os.makedirs(os.path.join(feat, ".vr-team", "workspace"))
@@ -1586,17 +1589,31 @@ with tempfile.TemporaryDirectory() as tmp:
         (dict(lead, **write(board_json)), None, False, "no env: leader Write of board-x.json"),
         (dict(lead, **edit(".vr-team/workspace/02_tasks.md")), NATIVE, True, "native: relative board path"),
         (dict(lead, **edit(os.path.join(ws, "alias.md"))), NATIVE, True, "native: a link to the board"),
-        (dict(dev, **edit(board_md)), NATIVE, True, "native: agent Edit of the board markdown"),
+        (dict(dev, **edit(board_md)), NATIVE, False, "native: agent Edit (the env and the rule are the leader's)"),
+        (dict(lead, **write(board_md)), NATIVE, True, "native: leader Write over an existing board markdown"),
+        (dict(lead, **write(os.path.join(ws, "02_tasks-new.md"))), NATIVE, False,
+         "native: Write that creates a new board (no markdown, no json yet)"),
+        (dict(lead, **edit(os.path.join(ws, "02_tasks-new.md"))), NATIVE, True, "native: Edit of a board path is no create"),
+        (dict(lead, **write(os.path.join(ws, "02_tasks-x.md"))), NATIVE, True,
+         "native: Write of a missing markdown whose board-x.json exists (vr-ide re-renders it)"),
+        (dict(lead, **write(os.path.join(ws, "02_tasks-ln.md"))), NATIVE, True, "native: Write through a dangling link"),
+        (dict(lead, **write(os.path.join(ws, "notes-main.md"))), NATIVE, False, "native: Write of the run notes"),
+        (dict(lead, **edit(os.path.join(ws, "notes-main.md"))), NATIVE, False, "native: Edit of the run notes"),
+        (dict(lead, **write(os.path.join(ws, "02_tasks\0.md"))), NATIVE, True, "native: a NUL in the path denies"),
         (dict(lead, cwd=feat, **edit(os.path.join(feat, ".vr-team", "workspace", "02_tasks-p2.md"))), NATIVE, True,
          "native: feature board in a repo without 02_tasks.md"),
         (dict(lead, **edit(os.path.join(ws, "04_dev_T1.md"))), NATIVE, False, "native: other team notes stay writable"),
         (dict(lead, **write(os.path.join(root, "src", "a.rs"))), None, True, "no env: leader project Write still denied"),
-        (dict(dev, tool_name="Bash", tool_input={"command": f"cp /tmp/x {board_md}"}), NATIVE, True,
-         "native: agent cp onto the board"),
-        (dict(dev, tool_name="Bash", tool_input={"command": "cat x > $TEAM_WS/board-x.json"}), NATIVE, True,
-         "native: agent redirect onto $TEAM_WS/board-x.json"),
-        (dict(dev, tool_name="Bash", tool_input={"command": f"cp /tmp/x {board_md}"}), None, False,
-         "no env: agent cp onto the board"),
+        (dict(lead, tool_name="Bash", tool_input={"command": f"cp /tmp/x {board_md}"}), NATIVE, True,
+         "native: leader cp onto the board"),
+        (dict(lead, tool_name="Bash", tool_input={"command": "cat x > $TEAM_WS/board-x.json"}), NATIVE, True,
+         "native: leader redirect onto $TEAM_WS/board-x.json"),
+        (dict(lead, tool_name="Bash", tool_input={"command": "cat x > $TEAM_STATE/workspace/02_tasks.md"}), NATIVE,
+         True, "native: leader redirect onto $TEAM_STATE/workspace/02_tasks.md"),
+        (dict(lead, tool_name="Bash", tool_input={"command": f"cd {ws} && echo x > 02_tasks.md"}), NATIVE, True,
+         "native: leader cd then redirect onto the board"),
+        (dict(dev, tool_name="Bash", tool_input={"command": f"cp /tmp/x {board_md}"}), NATIVE, False,
+         "native: agent cp onto the board (not judged by the native rule)"),
     ]:
         expect_hook(event, denied, label, env)
         if denied and env and "native mode" not in hook_run(event, env):
@@ -1609,13 +1626,17 @@ NATIVE_TOOLS = ["board_list", "board_add_task", "board_update_task", "board_set_
 TOOLS_RS = TEAM.parent.parent / "crates" / "vr-ide" / "src" / "orch" / "tools.rs"
 if TOOLS_RS.is_file():  # the source tree is there (not a copied tree): the list follows the registered tools
     names = re.findall(r'Kind::\w+ => "([a-z_]+)",', TOOLS_RS.read_text(encoding="utf-8"))
-    if names and sorted(set(names)) != sorted(NATIVE_TOOLS):
+    if not names:
+        problem(SKILL_MD, f"no `Kind::… => \"name\",` line found in {TOOLS_RS} (reformatted?): update section 18")
+    elif sorted(set(names)) != sorted(NATIVE_TOOLS):
         problem(SKILL_MD, f"check-team's tool list differs from tools.rs: {sorted(set(names) ^ set(NATIVE_TOOLS))}")
 for name in NATIVE_TOOLS:
     if f"`{name}`" not in skill_text:
         problem(SKILL_MD, f"native tools: `{name}` is not named")
 for needle in ["mcp__vr-ide-team__", "AI_DEV_TEAM_NATIVE=1", "## Native tools (vr-ide)", "never edits the board markdown",
                "only way a row becomes `done`", "calls `agent_status` and `next_ready`",
+               "the leader stops at once and tells the user", "**The first board**", "BoardStore::open",
+               "$TEAM_WS/notes-<feature>.md", "only the leader", "`ask-<n>`",
                # the prose path stays (AC-O10)
                "prose path of this skill", "AC-O10", "ScheduleWakeup", "AskUserQuestion", "$TEAM_BIN/run-heavy.sh"]:
     if needle not in skill_text:
