@@ -101,8 +101,9 @@ What vr-ide does:
 - **Board.** The source of truth is `.vr-team/workspace/board-<feature>.json`; `02_tasks*.md` is
   rendered from it after every change, with a header line holding the revision and a hash. If
   the markdown was edited by hand after the last render, the markdown wins: vr-ide imports it
-  again (runtime fields are kept by task ID) and never overwrites it. A markdown that does not
-  parse is refused with one notice and left alone.
+  again (runtime fields are kept by task ID) and never overwrites it. While tasks are in progress
+  the import is refused with a notice and the markdown is left as it is (a command for it comes
+  later). A markdown that does not parse is refused with one notice and left alone.
 - **Ready set.** `next_ready` returns only tasks whose dependencies are done, whose files do not
   overlap a running task, within the agent limits, and security tasks only once the threat model
   exists.
@@ -117,25 +118,27 @@ What vr-ide does:
   vr-ide never run too many at once. A run returns a handle at once and the agent polls it.
   Exit 75 means no slot or too little disk, 124 means the wall limit.
 - **Watchdog.** Every child runs in its own process group and dies with vr-ide; a child that
-  stays silent too long is stopped and its task marked stalled.
+  stays silent too long is stopped and shown as stalled (in the Agent tab and the heavy status).
 - **Workers.** A task's developer, reviewer or QC runs as a headless `claude -p` worker in the
   task worktree. Each worker gets a fixed list of tools from vr-ide: report and heavy-run tools,
   `ask_leader`, `cargo check` / `cargo fmt` on the task's crates and a few read-only `git`
   forms. Nothing from your own settings, hooks or plugins is loaded into a worker.
 - **Account switch.** When any worker hits a usage limit, scheduling pauses, every worker on
-  that account is stopped and resumed by its session id on the next account with room (never
-  two workers' runs on one account lock). With no account free, workers wait paused for the
-  earliest reset. The leader tab is not touched: its own switch handles its limit.
+  that account is stopped and resumed by its session id on the next account with room (one lock
+  is held per account in use, shared by the workers on it, never a second one). With no account
+  free, workers wait paused for the earliest reset. A worker that keeps hitting limits is stopped
+  after a few switches in a short time and stays paused with a notice. The leader tab is not touched: its own switch handles its limit.
 - **After a restart.** Tasks left running by a closed or crashed vr-ide are set to paused; the
   Board and Agent tabs come back (only the tab kind and the task ID are saved).
 
 ### When it is on
 
-Native mode needs a local window whose first folder has a `.vr-team/` folder. vr-ide then holds
+Native mode is Linux only (it uses `/proc` and socket peer credentials); elsewhere the team runs
+the prose path. It needs a local window whose first folder has a `.vr-team/` folder. vr-ide then holds
 `.vr-team/orchestrator.lock` for as long as it runs, starts its control socket, and gives each
 new team leader session the tools (`AI_DEV_TEAM_NATIVE=1` and an MCP config for that session).
-In this mode the team guard refuses the leader's Edit/Write on the board files, because vr-ide
-owns them.
+In this mode the team guard refuses the leader's Edit/Write on the board files vr-ide owns (a board
+markdown with no board JSON beside it yet stays writable).
 
 Otherwise the team runs the prose path described above, unchanged:
 
@@ -150,7 +153,7 @@ Otherwise the team runs the prose path described above, unchanged:
 
 - **Board tab.** `Team: Show Board` (palette, `team.board`) shows the board of the first folder
   in the AI panel: ID, task, owner, status and rounds, coloured by status, a one-line summary
-  and a line for the leader's pending question. It is read-only and refreshes by itself.
+  and a question line that is a placeholder for now (pending questions are not shown yet). It is read-only and refreshes by itself.
   `up`/`down`, `pageup`/`pagedown`, `home`/`end` scroll; `esc` closes it; a click on the tab bar
   goes back to the sessions.
 - **Agent tab.** `Team: Show Agent` (palette, `team.agent`), or `enter` on the Board, opens a
@@ -170,9 +173,8 @@ it is shown.
   refused.
 - Workers cannot merge, commit for others, change the board or start workers. `merge_task`,
   `commit_task`, `start_task` and the other lifecycle tools belong to the leader role only.
-- Agents never write settings files. A worker runs in its worktree, loads no settings file
-  (`--setting-sources=` is empty) and gets its permissions only from the JSON vr-ide writes. The
-  team guard denies Edit/Write to `.claude/settings*.json`.
+- The guard denies Edit/Write to `.claude/settings*.json`, and workers have no way to write one. A worker runs in its worktree, loads no settings file
+  (`--setting-sources=` is empty) and gets its permissions only from the JSON vr-ide writes.
 - The guard's Bash checks are lexical and best-effort for interactive sessions and subagents: a
   crafted glob or expansion may slip past them. The enforced boundary for workers is the fixed
   allowlist and the worktree as working folder. Workers may run `cargo check`, which runs build
