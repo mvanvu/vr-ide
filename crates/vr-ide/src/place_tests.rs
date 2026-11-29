@@ -190,6 +190,124 @@ fn place_table_ai_account_words_are_local_only() {
     assert!(!local("usagex"));
 }
 
+/// R31 (review R25 note): every refused feature is named in Vietnamese too ("The team board"
+/// was shown in English in a vi window).
+#[test]
+fn place_every_local_only_feature_is_translated() {
+    let mut features: Vec<&str> = place_table::COMMANDS
+        .iter()
+        .chain(place_table::SLASH)
+        .map(|(_, w)| *w)
+        .chain([
+            place_table::slash("ai", "usage"),
+            place_table::command("no.such"),
+            place_table::slash("nope", ""),
+        ])
+        .filter_map(|w| match w {
+            Where::LocalOnly(f) => Some(f),
+            _ => None,
+        })
+        .collect();
+    features.sort_unstable();
+    features.dedup();
+    assert!(features.contains(&"The team board"), "{features:?}");
+    for f in features {
+        let vi = place::not_available(crate::i18n::Lang::Vi, f);
+        assert!(!vi.contains(f), "{f}: no vi name ({vi})");
+    }
+}
+
+/// Review R35 F3 (R31): the functions whose `place: guarded` lines relied on a far-away caller
+/// check the place themselves, so a new caller in a remote window reads and writes nothing
+/// local through them.
+#[test]
+fn place_far_caller_guards_hold_in_a_remote_window() {
+    use crate::commands::file::{SaveAsError, save_as_doc};
+    use crate::folder_picker::PickFor;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("p");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("a.txt"), "local\n").unwrap();
+    let (mut app, _server) = remote_app(&root);
+
+    app.open_folder_picker("Add Folder", PickFor::OpenWorkspace);
+    assert!(app.folder_picker.is_none());
+    assert!(notices(&app).contains(&refused("Opening a local folder")));
+
+    let other = dir.path().join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    let before = app.workspace.paths();
+    let entry = vr_config::RecentWorkspace {
+        file: None,
+        roots: vec![other.clone()],
+    };
+    assert_eq!(
+        crate::commands::slash::open_recent_workspace(&mut app, &entry),
+        Ok(())
+    );
+    assert_eq!(app.open_workspace_from(None, vec![other.clone()]), Ok(()));
+    assert_eq!(app.workspace.paths(), before);
+    assert!(notices(&app).contains(&refused("Opening a recent workspace")));
+
+    let state = app
+        .ai
+        .state_dir
+        .clone()
+        .unwrap_or_else(vr_config::state_dir);
+    let accounts = crate::ai::accounts::accounts_dir(&state);
+    std::fs::create_dir_all(&accounts).unwrap();
+    assert!(!crate::commands::slash::in_accounts(&app, &accounts));
+
+    let ws = dir.path().join("w.vr-workspace");
+    assert!(app.save_workspace(&ws, None).is_err());
+    assert!(!ws.exists());
+
+    let target = dir.path().join("copy.txt");
+    assert!(matches!(
+        save_as_doc(&mut app, 0, &target, None),
+        Err(SaveAsError::Failed(_))
+    ));
+    assert!(!target.exists());
+
+    crate::commands::search::apply(&mut app);
+    assert!(notices(&app).contains(&refused("Replace in files")));
+
+    crate::ai::board_tab::show(&mut app);
+    assert!(app.ai.board.is_none());
+}
+
+/// QC R28e: a picker that adds its pick says so on its button; one that opens keeps "Open".
+#[test]
+fn place_add_folder_picker_uses_the_add_wording() {
+    use crate::folder_picker::{FolderPicker, PickFor};
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, _) = test_app(dir.path());
+    for (why, adds) in [
+        (PickFor::AddFolder, true),
+        (
+            PickFor::AiAddFolder {
+                tool: "claude".into(),
+                account: None,
+            },
+            true,
+        ),
+        (PickFor::OpenWorkspace, false),
+        (PickFor::RemoteConnect, false),
+    ] {
+        let reader: crate::folder_picker::Reader = Arc::new(|_: &Path| Ok(Default::default()));
+        let picker = FolderPicker::with_reader(
+            dir.path(),
+            dir.path(),
+            reader,
+            std::time::Duration::from_millis(1),
+        );
+        app.show_folder_picker(picker, why.clone());
+        let shown = app.folder_picker.as_ref().map(|(p, _)| p.adds());
+        assert_eq!(shown, Some(adds), "{why:?}");
+        app.folder_picker = None;
+    }
+}
+
 // ---- becoming remote ------------------------------------------------------------------------
 
 #[test]

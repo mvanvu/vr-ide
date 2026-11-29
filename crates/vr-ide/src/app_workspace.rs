@@ -97,6 +97,10 @@ impl App {
     /// else the home folder; `why` says what the pick does. Run from the command line, the
     /// popup replaces it.
     pub fn open_folder_picker(&mut self, title: &str, why: PickFor) {
+        // The picker lists this disk (SEC-R8): a remote window never opens it, whoever asks.
+        if !self.place_allows(crate::place_table::LOCAL_FOLDER) {
+            return;
+        }
         commands::palette::close(self);
         self.explorer.menu = None;
         let home = crate::session::home_dir().unwrap_or_else(|| PathBuf::from("/"));
@@ -115,6 +119,8 @@ impl App {
     /// Shows `picker` as the modal folder picker popup (the palette and the explorer menu
     /// close); `why` says what the pick does.
     pub(crate) fn show_folder_picker(&mut self, picker: FolderPicker, why: PickFor) {
+        let adds = matches!(why, PickFor::AddFolder | PickFor::AiAddFolder { .. });
+        let picker = picker.adding(adds);
         commands::palette::close(self);
         self.explorer.menu = None;
         self.folder_picker = Some((picker, why));
@@ -631,6 +637,11 @@ impl App {
         file: Option<PathBuf>,
         roots: Vec<PathBuf>,
     ) -> Result<(), WorkspaceError> {
+        // The file and folders are read on this disk (SEC-R8): refused in a remote window here,
+        // not only by the callers.
+        if !self.place_allows(crate::place_table::RECENT_WORKSPACES) {
+            return Ok(());
+        }
         let what = match &file {
             Some(f) => self.tf("ws.job_open_file", &[("path", &f.display())]),
             None => self.t("ws.job_open").to_string(),
@@ -927,6 +938,14 @@ impl App {
         path: &Path,
         seen: Option<&DiskVersion>,
     ) -> Result<(), String> {
+        // The file is written on this disk (SEC-R8): refused in a remote window here, not only
+        // by the command guard.
+        if self.is_remote() {
+            return Err(crate::place::not_available(
+                self.lang(),
+                "Saving a workspace file",
+            ));
+        }
         let shown = path.display();
         if let Some(p) = self.workspace.non_utf8_root() {
             return Err(self.tf(
@@ -944,7 +963,7 @@ impl App {
         let seen = match seen {
             Some(v) => v,
             None => {
-                // place: guarded (/ws save is LocalOnly)
+                // place: guarded (a remote window returned at the top)
                 if path.symlink_metadata().is_ok() {
                     return Err(format!(
                         "{shown} exists; /ws save does not replace another file"
@@ -960,15 +979,16 @@ impl App {
         let base = path
             .parent()
             .filter(|d| !d.as_os_str().is_empty())
-            // place: guarded (/ws save is LocalOnly)
+            // place: guarded (a remote window returned at the top)
             .and_then(|d| d.canonicalize().ok())
             .zip(path.file_name())
             .map_or_else(|| path.to_path_buf(), |(d, n)| d.join(n));
         let mut doc = Document::untitled();
         doc.buffer.insert_text(&self.workspace.to_toml(&base));
+        // place: guarded (a remote window returned at the top)
         doc.save_as_seen(path, seen)
             .map_err(|e| format!("{shown}: {e}"))?;
-        // place: guarded (/ws save is LocalOnly)
+        // place: guarded (a remote window returned at the top)
         let file = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
         // What was just written is the version the next save onto this file may replace.
         // (A write landing between the save and this read would be taken as ours.)

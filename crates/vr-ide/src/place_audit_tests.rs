@@ -8,6 +8,10 @@
 //! comment carries one of the [`MARKERS`]; every marked line is a reviewed exception, counted
 //! exactly per file in [`MARKED`]. An import that hides a call from the scanner (a single
 //! `std::fs` function, a renamed `std::process` item) is refused even when marked.
+//!
+//! Not patterns: `FileType::is_symlink` (on metadata already read, whose call is the audited
+//! line) and the fenced lower-crate internals (vr-core watch/document, vr-fs file_index/tree,
+//! vr-search) below the entry points listed in [`PATTERNS`]; the run-time fence covers those.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -32,7 +36,37 @@ const PATTERNS: &[&str] = &[
     "search_roots",
     "Repo::discover",
     "vr_fs::ops::",
+    // R31 (review R35 M1): the other local-disk entry points of the lower crates.
+    "FileIndex::build",
+    "plan_replace",
+    "apply_replace",
+    "LocalFs::new",
+    // `Document::reload` / `save_as` / `save_as_seen` (vr-core) write or read the local file.
+    ".reload()",
+    ".save_as",
+    // A watcher's `watch` / `watch_dir`: the local `Watcher` starts inotify on this disk.
+    ".watch(",
+    ".watch_dir(",
+    // Path methods that stat.
+    ".read_link()",
+    ".try_exists()",
 ];
+
+/// A pattern that means another, local-only call in the files beneath a prefix: `(pattern,
+/// prefix, why)`. Kept narrow: the pattern still counts everywhere else.
+const OTHER_MEANING: &[(&str, &str, &str)] = &[(
+    ".reload()",
+    "orch/",
+    "`BoardStore::reload` of the team board in the repo's state folder (orch/store.rs, on \
+     LOCAL_STATE); the orchestrator never runs for a remote window (SEC-O13), not \
+     `Document::reload`",
+)];
+
+fn other_meaning(rel: &str, pattern: &str) -> bool {
+    OTHER_MEANING
+        .iter()
+        .any(|(p, prefix, _)| *p == pattern && rel.starts_with(prefix))
+}
 
 /// Files (or folders, ending in `/`) beneath `src/` that keep vr-ide's own local state; they
 /// are exempt from the audit (plan: cli, main, desktop, detach (W1), config_reload, recovery,
@@ -78,6 +112,8 @@ const LOCAL_STATE: &[&str] = &[
     // vr-ide that supervises those local children (SEC-O8, SEC-O13).
     "orch/runtime.rs",
     "orch/shim.rs",
+    // The team account switch reads the local AI accounts folder (local-only, SEC-O13).
+    "orch/accounts.rs",
 ];
 
 /// A line whose `//` comment (never a string literal), or the comment block right above it,
@@ -93,22 +129,23 @@ const MARKERS: &[&str] = &[
 /// Marked lines per file (path beneath `src/`), exactly. A marker is a reviewed exception, so a
 /// new one needs a row change here too, and a removed one lowers its row.
 const MARKED: &[(&str, usize)] = &[
+    ("ai/board_tab.rs", 1),
     ("ai/mod.rs", 4),
     ("ai/picker.rs", 1),
     ("ai/restore.rs", 2),
     ("ai/review.rs", 1),
     ("ai/spawn.rs", 2),
-    ("app.rs", 2),
-    ("app_workspace.rs", 3),
+    ("app.rs", 9),
+    ("app_workspace.rs", 4),
     ("commands/completion.rs", 1),
-    ("commands/explorer.rs", 9),
-    ("commands/file.rs", 4),
-    ("commands/search.rs", 5),
+    ("commands/explorer.rs", 10),
+    ("commands/file.rs", 7),
+    ("commands/search.rs", 7),
     ("commands/slash.rs", 10),
     ("commands/ssh.rs", 1),
     ("commands/terminal.rs", 4),
     ("folder_picker.rs", 5),
-    ("git.rs", 5),
+    ("git.rs", 8),
     // local-only (SEC-O13)
     ("orch/mcp.rs", 1),
     // local-only (SEC-O13)
@@ -289,6 +326,11 @@ fn has(code: &str, pattern: &str) -> bool {
 /// a line whose `//` comment, or the comment block right above it, carries one of the
 /// [`MARKERS`] comes back with `marked` set.
 fn scan(src: &str) -> Vec<Hit> {
+    scan_in("", src)
+}
+
+/// [`scan`] of the file `rel` (beneath `src/`), whose [`OTHER_MEANING`] patterns do not count.
+fn scan_in(rel: &str, src: &str) -> Vec<Hit> {
     let mut hits = Vec::new();
     let mut carry = Carry::Code;
     // Brace depth of the `#[cfg(test)]` item being skipped, once its first `{` is seen.
@@ -344,7 +386,10 @@ fn scan(src: &str) -> Vec<Hit> {
             }
             continue;
         }
-        if let Some(pattern) = PATTERNS.iter().find(|p| has(&code, p)) {
+        if let Some(pattern) = PATTERNS
+            .iter()
+            .find(|p| !other_meaning(rel, p) && has(&code, p))
+        {
             hits.push(Hit {
                 line: n + 1,
                 pattern,
@@ -410,7 +455,8 @@ fn audit() -> BTreeMap<String, Vec<Hit>> {
         .filter(|(rel, _)| !is_test_file(rel) && !is_local_state(rel))
         .map(|(rel, p)| {
             let src = std::fs::read_to_string(&p).unwrap();
-            (rel, scan(&src))
+            let hits = scan_in(&rel, &src);
+            (rel, hits)
         })
         .filter(|(_, hits)| !hits.is_empty())
         .collect()
@@ -621,6 +667,175 @@ fn place_audit_local_state_entries_exist() {
     }
 }
 
+/// The folder the child modules of the module file `rel` live in (beneath `src/`).
+fn module_dir(rel: &str) -> String {
+    let (dir, name) = rel.rsplit_once('/').unwrap_or(("", rel));
+    let stem = name.trim_end_matches(".rs");
+    let join = |a: &str, b: &str| {
+        if a.is_empty() {
+            b.to_string()
+        } else {
+            format!("{a}/{b}")
+        }
+    };
+    match stem {
+        "lib" | "main" | "mod" => dir.to_string(),
+        _ => join(dir, stem),
+    }
+}
+
+/// Every `mod name;` reached from `lib.rs` and `main.rs`, as `(file beneath src/, compiled
+/// only under #[cfg(test)])`: the declaration, or an inline module around it, carries
+/// `#[cfg(test)]`.
+fn module_files() -> Vec<(String, bool)> {
+    fn walk(rel: &str, test: bool, out: &mut Vec<(String, bool)>) {
+        let Ok(src) = std::fs::read_to_string(src_dir().join(rel)) else {
+            return;
+        };
+        let dir = module_dir(rel);
+        let mut carry = Carry::Code;
+        let mut depth: i64 = 0;
+        // Inline modules open around the line: (name, cfg(test), depth before its `{`).
+        let mut stack: Vec<(String, bool, i64)> = Vec::new();
+        let mut pending_test = false;
+        // `#[path = "x.rs"]`: beside the declaring file (at file level).
+        let mut pending_path: Option<String> = None;
+        let here = rel.rsplit_once('/').map_or("", |(d, _)| d);
+        for line in src.lines() {
+            let (code, _) = code_of(line, &mut carry);
+            let mut t = code.trim();
+            if t.is_empty() {
+                continue;
+            }
+            if t.starts_with("#[path") {
+                // The literal is blanked in `code`: read it from the line itself.
+                let lit = line.split('"').nth(1).unwrap_or_default();
+                pending_path = Some(if here.is_empty() {
+                    lit.to_string()
+                } else {
+                    format!("{here}/{lit}")
+                });
+                continue;
+            }
+            for attr in ["#[cfg(test)]", "#[cfg(all(test"] {
+                if t.starts_with(attr) {
+                    pending_test = true;
+                }
+            }
+            if t.starts_with("#[") {
+                match t.find(']') {
+                    Some(end) if t[end + 1..].trim().is_empty() => continue,
+                    // `#[cfg(test)] mod x;` on one line: the item after the attribute.
+                    Some(end) if !t.starts_with("#[cfg(all") => t = t[end + 1..].trim(),
+                    _ => continue,
+                }
+            }
+            let item = ["pub(crate) ", "pub(super) ", "pub "]
+                .iter()
+                .find_map(|v| t.strip_prefix(v))
+                .unwrap_or(t);
+            let under = test || pending_test || stack.iter().any(|(_, t, _)| *t);
+            pending_test = false;
+            let path_attr = pending_path.take();
+            if let Some(rest) = item.strip_prefix("mod ") {
+                let name: String = rest
+                    .chars()
+                    .take_while(|c| c.is_alphanumeric() || *c == '_')
+                    .collect();
+                let after = rest[name.len()..].trim();
+                let mut base = dir.clone();
+                for (m, _, _) in &stack {
+                    base = if base.is_empty() {
+                        m.clone()
+                    } else {
+                        format!("{base}/{m}")
+                    };
+                }
+                let prefix = if base.is_empty() {
+                    String::new()
+                } else {
+                    format!("{base}/")
+                };
+                if after.starts_with(';') {
+                    assert!(
+                        path_attr.is_none() || stack.is_empty(),
+                        "{rel}: `#[path]` inside an inline module; teach module_files to follow it"
+                    );
+                    let flat = format!("{prefix}{name}.rs");
+                    let child = if let Some(p) = path_attr {
+                        p
+                    } else if src_dir().join(&flat).exists() {
+                        flat
+                    } else {
+                        format!("{prefix}{name}/mod.rs")
+                    };
+                    out.push((child.clone(), under));
+                    walk(&child, under, out);
+                    continue;
+                }
+                if after.starts_with('{') {
+                    stack.push((name, under, depth));
+                }
+            }
+            depth += code.matches('{').count() as i64 - code.matches('}').count() as i64;
+            while stack.last().is_some_and(|(_, _, d)| *d >= depth) {
+                stack.pop();
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for root in ["lib.rs", "main.rs"] {
+        walk(root, false, &mut out);
+    }
+    out
+}
+
+/// Review R35 F4: a file the audit skips as test code is compiled only under `#[cfg(test)]`,
+/// so a production module given a test name cannot escape the audit.
+#[test]
+fn place_audit_skipped_test_files_are_cfg_test_modules() {
+    let declared = module_files();
+    let mut seen = 0;
+    for (rel, _) in sources() {
+        if !is_test_file(&rel) {
+            continue;
+        }
+        let decls: Vec<bool> = declared
+            .iter()
+            .filter(|(f, _)| *f == rel)
+            .map(|(_, t)| *t)
+            .collect();
+        assert!(
+            decls.iter().all(|t| *t),
+            "{rel}: skipped by the audit as test code, but declared without #[cfg(test)]"
+        );
+        seen += usize::from(!decls.is_empty());
+    }
+    // The walk does reach the test modules (lib.rs's, ssh/tests.rs, ui/tests/*).
+    assert!(seen > 40, "only {seen} test modules found");
+    for want in [
+        "ssh/tests.rs",
+        "ui/tests/preview.rs",
+        "place_audit_tests.rs",
+    ] {
+        assert!(
+            declared.iter().any(|(f, t)| f == want && *t),
+            "{want}: not found as a #[cfg(test)] module"
+        );
+    }
+    assert!(
+        declared.iter().any(|(f, t)| f == "app.rs" && !*t),
+        "app.rs: not found as a module"
+    );
+}
+
+#[test]
+fn place_audit_module_walk_sees_cfg_test_on_inline_modules() {
+    assert_eq!(module_dir("lib.rs"), "");
+    assert_eq!(module_dir("ui/mod.rs"), "ui");
+    assert_eq!(module_dir("commands/file.rs"), "commands/file");
+}
+
 // ---- the scanner ----------------------------------------------------------------------------
 
 fn patterns_of(src: &str) -> Vec<&'static str> {
@@ -651,10 +866,45 @@ fn place_audit_scanner_finds_every_pattern() {
         ("use std::os::unix::fs::{MetadataExt, symlink};", "fs::"),
         ("let r = Repo::discover(p)?;", "Repo::discover"),
         ("x = vr_fs::ops::trash(&ps);", "vr_fs::ops::"),
+        (
+            "drop(vr_fs::FileIndex::build_roots(r, tx));",
+            "FileIndex::build",
+        ),
+        (
+            "let p = vr_search::plan_replace_roots(&r, q, w, d);",
+            "plan_replace",
+        ),
+        (
+            "let r = vr_search::apply_replace(&fp, &p);",
+            "apply_replace",
+        ),
+        ("fs: Arc::new(LocalFs::new()),", "LocalFs::new"),
+        ("match doc.reload() {", ".reload()"),
+        ("doc.save_as(target)", ".save_as"),
+        ("doc.save_as_seen(target, seen)", ".save_as"),
+        ("if let Err(e) = w.watch(p) {}", ".watch("),
+        ("let _ = w.watch_dir(d);", ".watch_dir("),
+        ("let t = p.read_link()?;", ".read_link()"),
+        ("if p.try_exists()? {}", ".try_exists()"),
     ];
     for (line, want) in samples {
         assert_eq!(patterns_of(line), vec![want], "{line}");
     }
+}
+
+#[test]
+fn place_audit_other_meaning_is_scoped_to_its_prefix() {
+    let src = "if let Err(e) = s.reload() {}\n";
+    assert!(scan_in("orch/merge.rs", src).is_empty());
+    assert_eq!(scan_in("ai/board_tab.rs", src).len(), 1);
+    assert_eq!(scan_in("app.rs", src).len(), 1);
+    // Only the named pattern: a real call in an orch file still counts.
+    assert_eq!(
+        scan_in("orch/merge.rs", "std::fs::write(p, b)?;\n").len(),
+        1
+    );
+    // The explorer's `reload(dir)` takes a folder and lists it through the window's fs.
+    assert!(scan_in("commands/explorer.rs", "ex.reload(&d);\n").is_empty());
 }
 
 #[test]

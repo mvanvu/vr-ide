@@ -692,15 +692,19 @@ pub const READ_LIMIT: usize = 1000;
 
 /// `dir` is, or is under, the accounts folder: nothing in it is listed, not even names (SEC-16).
 pub(crate) fn in_accounts(app: &App, dir: &Path) -> bool {
+    // A server path is never in this disk's accounts folder; it is not resolved here (SEC-R8).
+    if app.is_remote() {
+        return false;
+    }
     let state = app
         .ai
         .state_dir
         .clone()
         .unwrap_or_else(vr_config::state_dir);
     let (Ok(accounts), Ok(dir)) = (
-        // place: guarded (callers check is_remote first)
+        // place: guarded (a remote window returned above)
         crate::ai::accounts::accounts_dir(&state).canonicalize(),
-        // place: guarded (callers check is_remote first)
+        // place: guarded (a remote window returned above)
         dir.canonicalize(),
     ) else {
         return false;
@@ -1213,6 +1217,10 @@ pub fn open_recent_workspace(
     app: &mut App,
     entry: &vr_config::RecentWorkspace,
 ) -> Result<(), String> {
+    // Recent workspaces are folders of this disk (SEC-R8): refused in a remote window here too.
+    if !app.place_allows(crate::place_table::RECENT_WORKSPACES) {
+        return Ok(());
+    }
     let lang = app.lang();
     app.open_workspace_from(entry.file.clone(), entry.roots.clone())
         .map_err(|e| e.message(lang))
