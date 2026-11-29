@@ -653,14 +653,18 @@ impl McpServer {
     /// Removes the grants `which` selects, closes their connections and reports the leader
     /// sessions among them to [`ServerConfig::on_end`].
     fn end_where(&self, which: impl Fn(&Grant) -> bool) -> usize {
+        // One test per grant: a leader whose process dies between two tests could otherwise be
+        // removed without being reported (review_P2-final re-check N1).
         let mut grants = lock(&self.shared.grants);
-        let ended: Vec<(usize, bool)> = grants
+        let (gone, kept): (Vec<Grant>, Vec<Grant>) = std::mem::take(&mut *grants)
+            .into_iter()
+            .partition(|g| which(g));
+        *grants = kept;
+        drop(grants);
+        let ended: Vec<(usize, bool)> = gone
             .iter()
-            .filter(|g| which(g))
             .map(|g| (g.key, g.role == Role::Leader))
             .collect();
-        grants.retain(|g| !which(g));
-        drop(grants);
         self.shared.bound.notify_all();
         for l in lock(&self.shared.live).iter() {
             if l.grant.is_some_and(|k| ended.iter().any(|(e, _)| *e == k)) {
@@ -1801,6 +1805,36 @@ mod tests {
         drop(idle);
         assert_eq!(tree_slot(&Tree::Leader(vec![9, 4])), 4);
         assert_eq!(tree_slot(&Tree::Worker(3)), 3);
+    }
+
+    #[test]
+    fn every_removed_leader_grant_is_reported_once_whatever_the_test_says_later() {
+        // Re-check N1: the predicate is asked once per grant. One that answers "no" first and
+        // "yes" later (a leader dying in between) neither loses its grant unreported nor is
+        // reported without losing it.
+        let tmp = tempfile::tempdir().unwrap();
+        let ended = Arc::new(Mutex::new(Vec::<String>::new()));
+        let mut cfg = ServerConfig::new(tmp.path().join("run"), registry());
+        let seen = ended.clone();
+        cfg.on_end = Some(Arc::new(move |k: &str| {
+            seen.lock().unwrap().push(k.to_owned())
+        }));
+        let server = McpServer::start(cfg).unwrap();
+        let a = server.issue(Role::Leader).unwrap();
+        let b = server.issue(Role::Leader).unwrap();
+        let asked = AtomicUsize::new(0);
+        // First answer per grant flips: no for the first grant asked, yes for the second; any
+        // later question about the same grant gets the opposite answer.
+        let n = server.end_where(|_| asked.fetch_add(1, Ordering::SeqCst) % 2 == 1);
+        assert_eq!(asked.load(Ordering::SeqCst), 2, "one question per grant");
+        assert_eq!(n, 1);
+        let left = lock(&server.shared.grants).len();
+        assert_eq!(left, 1);
+        // Grants are keyed 0 (a) and 1 (b) in issue order; the reported one is the removed one.
+        let (a_kept, b_kept) = (server.bind_root(&a, me()), server.bind_root(&b, me()));
+        assert!(a_kept ^ b_kept);
+        let gone = if a_kept { 1 } else { 0 };
+        assert_eq!(*ended.lock().unwrap(), [leader_key(gone)]);
     }
 
     #[test]

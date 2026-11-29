@@ -2495,13 +2495,25 @@ impl ToolEnv {
 
     /// Records the worker's pid (reconcile pauses the row when it dies with vr-ide) and its
     /// session id (resume after a stop or a limit).
-    fn record_worker(&self, feature: &str, id: &str, pid: u32, session: &SessionId) {
+    ///
+    /// A `stalled` row a new worker starts on goes back to the status that worker runs under
+    /// (developer `in progress`, reviewer `review`, qc `qc`), so its files are reserved again
+    /// and report_done / the verdicts move it as usual (review_P2-final re-check N2).
+    fn record_worker(&self, feature: &str, id: &str, agent: Agent, pid: u32, session: &SessionId) {
         let stamp = ProcStamp::of(pid);
         let r = self.with_store(feature, |s| {
             s.reload().map_err(Failure::store)?;
             s.update_with(|b, pids| {
                 if let Some(row) = b.rows.iter_mut().find(|r| r.id == id) {
                     row.runtime.session_id = Some(session.as_str().to_owned());
+                    if row.status_kind() == Some(Status::Stalled) {
+                        row.status = match agent {
+                            Agent::Developer => "in progress",
+                            Agent::Reviewer => "review",
+                            Agent::Qc => "qc",
+                        }
+                        .to_owned();
+                    }
                 }
                 if let Some(stamp) = stamp.clone() {
                     pids.insert(id.to_owned(), stamp);
@@ -2754,7 +2766,7 @@ impl ToolEnv {
         // The reader owns the stream: it never holds the worker while it waits for a line.
         let lines = worker.take_lines();
         let (id, agent, session) = (spec.task_id.clone(), spec.agent, spec.session.clone());
-        this.record_worker(feature, &id, pid, &session);
+        this.record_worker(feature, &id, agent, pid, &session);
         let entry = this.agents.insert(|handle| AgentEntry {
             handle,
             board: feature.to_owned(),
@@ -5410,8 +5422,25 @@ exit 0
                 1,
                 "{notes:?}"
             );
-            // A stalled row can be started again.
+            // A stalled row can be started again: back to in progress (files reserved), and
+            // the new developer's report_done moves it to review.
+            fs::write(fx.fake.join("T1.jsonl"), format!("{first}\n")).unwrap();
             let again = spawn(&fx, "T1", "developer");
+            assert_eq!(row(&fx, "T1")["status"], "in progress");
+            let v = ok(call(&fx.env, Kind::NextReady, &Role::Leader, json!({})));
+            assert!(
+                !v["ready"].to_string().contains("\"T1\""),
+                "a running row is not offered: {v}"
+            );
+            let dev = worker_role(&fx, "T1", Agent::Developer);
+            let v = ok(call(
+                &fx.env,
+                Kind::ReportDone,
+                &dev,
+                json!({"summary": "done after the restart"}),
+            ));
+            assert_eq!(v["status"], "review", "{v}");
+            assert_eq!(row(&fx, "T1")["status"], "review");
             kill(&fx, &again);
         }
 
