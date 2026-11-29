@@ -1,0 +1,723 @@
+//! R22: in a remote window the explorer, its watches and go to file work on the server's files
+//! through `App::fs()`, never on the local disk (AC-R6, AC-R11, AC-R17, SEC-R8, SEC-R10,
+//! SEC-R12, D35). Every test name starts with `remote_explorer_`.
+//!
+//! The window's folder `W` is a real folder on this disk (the decoy, with its own files) and
+//! the server serves the same path string from another folder (the testkit prefix), so only an
+//! explorer that really asks the server shows the server's files, and a snapshot of the decoy
+//! proves nothing local was touched.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::buffer::Buffer;
+use ratatui::layout::Rect;
+use vr_remote::fs::RemoteFs;
+
+use crate::app::App;
+use crate::app_tests::test_app;
+use crate::commands::CmdArgs;
+use crate::place::RemotePlace;
+use crate::ui::dialog::DialogWidget;
+
+struct Fixture {
+    _tmp: tempfile::TempDir,
+    _install: tempfile::TempDir,
+    handle: vr_remote::testkit::ServerHandle,
+    /// The workspace folder as the window names it; on this disk it is the decoy.
+    local: PathBuf,
+    /// The same folder on the "server": the path under the testkit prefix.
+    remote: PathBuf,
+}
+
+fn key(code: KeyCode) -> KeyEvent {
+    KeyEvent::new(code, KeyModifiers::NONE)
+}
+
+fn write_all(dir: &Path, files: &[(&str, &[u8])]) {
+    for (name, body) in files {
+        let p = dir.join(name);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, body).unwrap();
+    }
+}
+
+/// A remote window on `W` whose decoy holds `local_files` and whose server folder holds
+/// `remote_files`; the watcher runs (as `main` starts it).
+fn window(local_files: &[(&str, &[u8])], remote_files: &[(&str, &[u8])]) -> (App, Fixture) {
+    window_with(local_files, remote_files, true)
+}
+
+/// [`window`], with or without the local watcher (`main` may fail to start one).
+fn window_with(
+    local_files: &[(&str, &[u8])],
+    remote_files: &[(&str, &[u8])],
+    watcher: bool,
+) -> (App, Fixture) {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let local = base.join("ws");
+    let prefix = base.join("srv");
+    let remote = prefix.join(local.strip_prefix("/").unwrap());
+    for dir in [&local, &remote] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    write_all(&local, local_files);
+    write_all(&remote, remote_files);
+    let install = tempfile::tempdir().unwrap();
+    let (r, handle) = vr_remote::testkit::remote_at(install.path(), &prefix);
+    let rfs = RemoteFs::new(r.clone());
+    assert_eq!(rfs.open_root(&local).unwrap(), local);
+    let (mut app, _) = test_app(&local);
+    app.recovery_dir = Some(base.join("recovery"));
+    app.become_remote(RemotePlace::new(r, Arc::new(rfs)))
+        .expect("remote");
+    if watcher {
+        app.start_watcher();
+    }
+    (
+        app,
+        Fixture {
+            _tmp: tmp,
+            _install: install,
+            handle,
+            local,
+            remote,
+        },
+    )
+}
+
+/// Every file under `dir` with its bytes (folders as empty entries).
+fn snapshot(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    let mut out = BTreeMap::new();
+    let mut todo = vec![dir.to_path_buf()];
+    while let Some(d) = todo.pop() {
+        for e in fs::read_dir(&d).unwrap() {
+            let p = e.unwrap().path();
+            let meta = fs::symlink_metadata(&p).unwrap();
+            if meta.is_dir() {
+                todo.push(p.clone());
+                out.insert(p, Vec::new());
+            } else if meta.is_file() {
+                out.insert(p.clone(), fs::read(&p).unwrap());
+            } else {
+                out.insert(p, b"<other>".to_vec());
+            }
+        }
+    }
+    out
+}
+
+/// The explorer rows as shown: indent, then the name (`reading…` for a listing on its way).
+fn rows(app: &App) -> Vec<String> {
+    app.explorer
+        .rows
+        .iter()
+        .map(|r| {
+            let name = if r.reading {
+                "reading…".to_string()
+            } else {
+                r.name()
+            };
+            format!("{}{}", "  ".repeat(r.depth), name)
+        })
+        .collect()
+}
+
+/// Lets watcher events (and late listings) in until `done` holds; false after `secs`.
+fn wait_for(app: &mut App, secs: u64, done: impl Fn(&App) -> bool) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    loop {
+        app.drain_fs_events();
+        if done(app) {
+            return true;
+        }
+        if Instant::now() > deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn show(app: &mut App) {
+    app.run_command("explorer.focus", CmdArgs::None);
+}
+
+fn has_row(app: &App, row: &str) -> bool {
+    rows(app).iter().any(|r| r == row)
+}
+
+/// Shows the explorer and waits until `row` is listed.
+fn show_until(app: &mut App, row: &str) {
+    show(app);
+    let row = row.to_string();
+    assert!(
+        wait_for(app, 10, |a| has_row(a, &row)),
+        "no row {row:?}: {:?}",
+        rows(app)
+    );
+}
+
+fn select(app: &mut App, path: &Path) {
+    let i = app
+        .explorer
+        .rows
+        .iter()
+        .position(|r| r.path == path)
+        .unwrap_or_else(|| panic!("no row {}: {:?}", path.display(), rows(app)));
+    app.explorer.cursor = i;
+    app.explorer.selected.clear();
+}
+
+fn typ(app: &mut App, s: &str) {
+    for c in s.chars() {
+        app.handle_key(key(KeyCode::Char(c)));
+    }
+}
+
+/// Replaces the open prompt's text with `s` and presses Enter.
+fn submit(app: &mut App, s: &str) {
+    let Some(DialogWidget::Prompt(p)) = app.dialog.as_ref().map(|d| &d.widget) else {
+        panic!("a prompt");
+    };
+    let n = p.input.text().chars().count();
+    app.handle_key(key(KeyCode::End));
+    for _ in 0..n {
+        app.handle_key(key(KeyCode::Backspace));
+    }
+    typ(app, s);
+    app.handle_key(key(KeyCode::Enter));
+}
+
+fn confirm(app: &App) -> crate::ui::dialog::ConfirmDialog {
+    match app.dialog.as_ref().map(|d| &d.widget) {
+        Some(DialogWidget::Confirm(c)) => c.clone(),
+        _ => panic!("a confirmation"),
+    }
+}
+
+fn notices(app: &App) -> String {
+    app.notices
+        .iter()
+        .map(|n| n.text.clone())
+        .collect::<Vec<_>>()
+        .join(" | ")
+}
+
+/// The explorer panel alone, as text.
+fn panel(app: &mut App, w: u16, h: u16) -> String {
+    let area = Rect::new(0, 0, w, h);
+    let mut buf = Buffer::empty(area);
+    app.explorer.visible = true;
+    crate::ui::explorer::render(&mut buf, area, app, &crate::theme::Theme::dark());
+    (0..h)
+        .map(|y| {
+            (0..w)
+                .map(|x| buf[(x, y)].symbol().to_string())
+                .collect::<String>()
+                .trim_end()
+                .to_string()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+// ---- listing ------------------------------------------------------------------------------
+
+#[test]
+fn remote_explorer_lists_the_servers_folder_not_the_local_decoy() {
+    let (mut app, fx) = window(
+        &[("local_only.txt", b"decoy"), ("decoy_dir/x.txt", b"x")],
+        &[("src/main.rs", b"fn main() {}\n"), ("server.txt", b"s")],
+    );
+    let before = snapshot(&fx.local);
+    show_until(&mut app, "  server.txt");
+    assert_eq!(rows(&app), ["ws", "  src", "  server.txt"]);
+    // Expanding a folder lists it on the server too.
+    select(&mut app, &fx.local.join("src"));
+    app.handle_key(key(KeyCode::Right));
+    assert!(
+        wait_for(&mut app, 10, |a| has_row(a, "    main.rs")),
+        "{:?}",
+        rows(&app)
+    );
+    assert_eq!(snapshot(&fx.local), before, "the decoy is untouched");
+}
+
+#[test]
+fn remote_explorer_shows_reading_until_the_listing_arrives() {
+    let (mut app, fx) = window(&[], &[("src/main.rs", b"fn main() {}\n"), ("a.txt", b"a")]);
+    show_until(&mut app, "  src");
+    // The link holds every answer: the listing cannot arrive within the UI budget.
+    fx.handle.cut();
+    select(&mut app, &fx.local.join("src"));
+    let asked = Instant::now();
+    app.handle_key(key(KeyCode::Right));
+    assert!(
+        asked.elapsed() < Duration::from_secs(2),
+        "the UI waited {:?} for the server",
+        asked.elapsed()
+    );
+    assert_eq!(rows(&app), ["ws", "  src", "    reading…", "  a.txt"]);
+    assert!(
+        notices(&app).is_empty(),
+        "no error for a listing on its way: {}",
+        notices(&app)
+    );
+    insta::assert_snapshot!("remote_explorer_reading_30x6", panel(&mut app, 30, 6));
+    // The late listing replaces the placeholder by itself (announced through the watcher).
+    fx.handle.heal();
+    assert!(
+        wait_for(&mut app, 10, |a| has_row(a, "    main.rs")),
+        "{:?}",
+        rows(&app)
+    );
+    assert_eq!(rows(&app), ["ws", "  src", "    main.rs", "  a.txt"]);
+}
+
+#[test]
+fn remote_explorer_reading_row_is_never_acted_on() {
+    let (mut app, fx) = window(&[], &[("src/main.rs", b"x")]);
+    show_until(&mut app, "  src");
+    fx.handle.cut();
+    select(&mut app, &fx.local.join("src"));
+    app.handle_key(key(KeyCode::Right));
+    let i = app
+        .explorer
+        .rows
+        .iter()
+        .position(|r| r.reading)
+        .expect("a reading row");
+    app.explorer.cursor = i;
+    let (paths, _) = crate::commands::explorer::targets(&app);
+    assert!(paths.is_empty(), "{paths:?}");
+    app.run_command("explorer.rename", CmdArgs::None);
+    app.run_command("explorer.delete", CmdArgs::None);
+    assert!(app.dialog.is_none());
+    fx.handle.heal();
+}
+
+// ---- operations -----------------------------------------------------------------------------
+
+#[test]
+fn remote_explorer_operations_change_the_server_and_never_the_decoy() {
+    let (mut app, fx) = window(
+        &[("a.txt", b"decoy a"), ("dir/keep.txt", b"k")],
+        &[("a.txt", b"server a"), ("dir/keep.txt", b"k")],
+    );
+    let before = snapshot(&fx.local);
+    show_until(&mut app, "  a.txt");
+    let (w, s) = (fx.local.clone(), fx.remote.clone());
+
+    // New folder at the root.
+    select(&mut app, &w);
+    app.run_command("explorer.new_folder", CmdArgs::None);
+    submit(&mut app, "made");
+    assert!(s.join("made").is_dir(), "{}", notices(&app));
+
+    // Rename a file.
+    show(&mut app);
+    select(&mut app, &w.join("a.txt"));
+    app.run_command("explorer.rename", CmdArgs::None);
+    submit(&mut app, "b.txt");
+    assert!(app.dialog.is_none(), "{}", notices(&app));
+    assert!(!s.join("a.txt").exists());
+    assert_eq!(fs::read(s.join("b.txt")).unwrap(), b"server a");
+
+    // Copy and paste into the new folder.
+    select(&mut app, &w.join("b.txt"));
+    app.run_command("explorer.copy", CmdArgs::None);
+    select(&mut app, &w.join("made"));
+    app.run_command("explorer.paste", CmdArgs::None);
+    assert_eq!(
+        fs::read(s.join("made/b.txt")).unwrap(),
+        b"server a",
+        "{}",
+        notices(&app)
+    );
+
+    // Cut and paste (a move) of a folder.
+    show(&mut app);
+    select(&mut app, &w.join("dir"));
+    app.run_command("explorer.cut", CmdArgs::None);
+    select(&mut app, &w.join("made"));
+    app.run_command("explorer.paste", CmdArgs::None);
+    assert!(s.join("made/dir/keep.txt").is_file(), "{}", notices(&app));
+    assert!(!s.join("dir").exists());
+
+    // Move to a typed folder.
+    show(&mut app);
+    select(&mut app, &w.join("b.txt"));
+    app.run_command("explorer.move", CmdArgs::None);
+    submit(&mut app, "made/dir");
+    assert!(s.join("made/dir/b.txt").is_file(), "{}", notices(&app));
+    assert!(!s.join("b.txt").exists());
+
+    assert_eq!(snapshot(&fx.local), before, "the decoy is untouched");
+    assert!(
+        has_row(&app, "  made"),
+        "the explorer shows the server's state: {:?}",
+        rows(&app)
+    );
+}
+
+#[test]
+fn remote_explorer_delete_asks_delete_permanently_on_host_and_deletes_on_the_server() {
+    let (mut app, fx) = window(
+        &[("gone.txt", b"decoy"), ("d/x.txt", b"x")],
+        &[
+            ("gone.txt", b"server"),
+            ("d/x.txt", b"x"),
+            ("stay.txt", b"s"),
+        ],
+    );
+    let before = snapshot(&fx.local);
+    show_until(&mut app, "  gone.txt");
+    let host = app.remote().unwrap().info().host.clone();
+    select(&mut app, &fx.local.join("d"));
+    app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT));
+    app.handle_key(key(KeyCode::Delete));
+    let c = confirm(&app);
+    assert_eq!(c.title, format!("Delete permanently on {host}?"));
+    assert_eq!(c.buttons, ["Delete Permanently", "Cancel"]);
+    assert_eq!(
+        c.buttons[c.selected], "Cancel",
+        "the default button is Cancel"
+    );
+    assert!(c.message.contains("cannot be undone"), "{}", c.message);
+    assert!(
+        !c.message.contains("trash"),
+        "no trash on the server (D35): {}",
+        c.message
+    );
+    // Cancel deletes nothing.
+    app.handle_key(key(KeyCode::Enter));
+    assert!(fx.remote.join("gone.txt").exists() && fx.remote.join("d").exists());
+
+    app.handle_key(key(KeyCode::Delete));
+    app.handle_key(key(KeyCode::Left));
+    app.handle_key(key(KeyCode::Enter));
+    assert!(!fx.remote.join("gone.txt").exists(), "{}", notices(&app));
+    assert!(!fx.remote.join("d").exists());
+    assert!(fx.remote.join("stay.txt").exists());
+    let n = notices(&app);
+    assert!(n.contains("deleted") && n.contains(&host), "{n}");
+    assert_eq!(rows(&app), ["ws", "  stay.txt"]);
+    assert_eq!(snapshot(&fx.local), before, "the decoy is untouched");
+}
+
+#[test]
+fn remote_explorer_delete_in_a_local_window_still_moves_to_the_trash() {
+    // The local dialog keeps its words: only a remote window deletes permanently.
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("a.txt"), "a").unwrap();
+    let (mut app, _) = test_app(dir.path());
+    show(&mut app);
+    select(&mut app, &dir.path().join("a.txt"));
+    app.handle_key(key(KeyCode::Delete));
+    let c = confirm(&app);
+    assert_eq!(c.buttons, ["Move to Trash", "Cancel"]);
+}
+
+// ---- live updates ---------------------------------------------------------------------------
+
+#[test]
+fn remote_explorer_change_on_the_server_shows_within_two_seconds() {
+    let (mut app, fx) = window(&[], &[("src/main.rs", b"x"), ("a.txt", b"a")]);
+    show_until(&mut app, "  a.txt");
+    app.watch_root();
+    select(&mut app, &fx.local.join("src"));
+    app.handle_key(key(KeyCode::Right));
+    assert!(wait_for(&mut app, 10, |a| has_row(a, "    main.rs")));
+    // Let the watch requests reach the helper before the other program writes.
+    assert!(wait_for(&mut app, 2, |a| a.explorer.watched.len() >= 2));
+    std::thread::sleep(Duration::from_millis(300));
+    let started = Instant::now();
+    fs::write(fx.remote.join("new.txt"), "n").unwrap();
+    fs::write(fx.remote.join("src/lib.rs"), "l").unwrap();
+    assert!(
+        wait_for(&mut app, 2, |a| has_row(a, "  new.txt")
+            && has_row(a, "    lib.rs")),
+        "not shown within 2 s ({:?}): {:?}",
+        started.elapsed(),
+        rows(&app)
+    );
+    fs::remove_file(fx.remote.join("a.txt")).unwrap();
+    assert!(
+        wait_for(&mut app, 2, |a| !has_row(a, "  a.txt")),
+        "{:?}",
+        rows(&app)
+    );
+}
+
+// ---- missing roots, links and names -----------------------------------------------------------
+
+#[test]
+fn remote_explorer_marks_a_missing_root_from_the_server_answer() {
+    let (mut app, fx) = window(&[("here.txt", b"decoy")], &[("a.txt", b"a")]);
+    // The folder goes away on the server; the decoy of the same path stays on this disk.
+    fs::remove_dir_all(&fx.remote).unwrap();
+    show(&mut app);
+    assert!(
+        wait_for(&mut app, 10, |a| a.explorer.roots[0].missing),
+        "{:?} / {}",
+        rows(&app),
+        notices(&app)
+    );
+    assert_eq!(rows(&app), ["ws"]);
+    assert!(fx.local.join("here.txt").exists());
+    // The active-root rule asks the explorer's answer, not the local disk.
+    assert_eq!(
+        app.active_root().map(|r| r.path.clone()),
+        Some(fx.local.clone())
+    );
+    assert!(panel(&mut app, 30, 3).contains("(missing)"));
+}
+
+#[test]
+fn remote_explorer_shows_links_and_does_not_expand_them() {
+    let (mut app, fx) = window(&[], &[("inner/x.txt", b"x"), ("secret/key", b"k")]);
+    std::os::unix::fs::symlink("/", fx.remote.join("d")).unwrap();
+    std::os::unix::fs::symlink(fx.remote.join("secret/key"), fx.remote.join("k")).unwrap();
+    show_until(&mut app, "  k");
+    let d = fx.local.join("d");
+    let row = app
+        .explorer
+        .rows
+        .iter()
+        .find(|r| r.path == d)
+        .unwrap()
+        .clone();
+    assert!(row.link && !row.expandable(), "{row:?}");
+    select(&mut app, &d);
+    app.handle_key(key(KeyCode::Right));
+    app.handle_key(key(KeyCode::Enter));
+    assert!(!app.explorer.expanded.contains(&d));
+    assert!(
+        rows(&app).iter().all(|r| !r.starts_with("    ")),
+        "nothing under the link: {:?}",
+        rows(&app)
+    );
+    assert!(notices(&app).contains("link"), "{}", notices(&app));
+    let shown = panel(&mut app, 30, 8);
+    assert!(shown.contains("↗ d") && shown.contains("↗ k"), "{shown}");
+}
+
+#[test]
+fn remote_explorer_sanitizes_server_names() {
+    let (mut app, fx) = window(&[], &[]);
+    fs::write(fx.remote.join("evil\u{1b}[2Jx"), "e").unwrap();
+    fs::write(fx.remote.join("rtl\u{202e}txt.exe"), "r").unwrap();
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let raw = std::ffi::OsStr::from_bytes(b"bad\xffname");
+        fs::write(fx.remote.join(raw), "b").unwrap();
+    }
+    show(&mut app);
+    assert!(
+        wait_for(&mut app, 10, |a| a.explorer.rows.len() == 4),
+        "{:?}",
+        rows(&app)
+    );
+    let shown = panel(&mut app, 30, 5);
+    assert!(
+        !shown.contains('\u{1b}') && !shown.contains('\u{202e}'),
+        "{shown:?}"
+    );
+    insta::assert_snapshot!("remote_explorer_names_30x5", shown);
+    // A notice naming such a path is sanitized too.
+    select(&mut app, &fx.local.join("evil\u{1b}[2Jx"));
+    app.run_command("explorer.copy", CmdArgs::None);
+    let n = notices(&app);
+    assert!(n.contains("evil^[[2Jx") && !n.contains('\u{1b}'), "{n:?}");
+}
+
+// ---- go to file -----------------------------------------------------------------------------
+
+#[test]
+fn remote_explorer_goto_file_lists_the_servers_files() {
+    let (mut app, fx) = window(
+        &[("decoy_only.rs", b"x")],
+        &[
+            ("src/server_only.rs", b"x"),
+            ("evil\u{1b}]52;c;x\u{7}.rs", b"e"),
+        ],
+    );
+    let before = snapshot(&fx.local);
+    app.run_command("file.goto", CmdArgs::None);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while app.file_index.is_none() {
+        assert!(
+            Instant::now() < deadline,
+            "the server's file list never came"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+        app.drain_index();
+    }
+    let files: Vec<String> = app
+        .file_index
+        .as_ref()
+        .unwrap()
+        .files()
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        files.contains(&"src/server_only.rs".to_string()),
+        "{files:?}"
+    );
+    assert!(!files.iter().any(|f| f.contains("decoy_only")), "{files:?}");
+    typ(&mut app, "server_only");
+    let titles: Vec<String> = app
+        .palette
+        .as_ref()
+        .unwrap()
+        .items
+        .iter()
+        .map(|i| i.title.clone())
+        .collect();
+    assert_eq!(titles, ["server_only.rs"]);
+    // A server name with control characters is shown sanitized.
+    for _ in 0.."server_only".len() {
+        app.handle_key(key(KeyCode::Backspace));
+    }
+    typ(&mut app, "evil");
+    let item = app.palette.as_ref().unwrap().items[0].clone();
+    assert_eq!(item.title, "evil^[]52;c;x^G.rs");
+    assert_eq!(
+        item.path.as_deref(),
+        Some(Path::new("evil\u{1b}]52;c;x\u{7}.rs"))
+    );
+    assert_eq!(snapshot(&fx.local), before);
+}
+
+// ---- fix round 1 ------------------------------------------------------------------------------
+
+/// Lets events in for `ms` milliseconds.
+fn drain_for(app: &mut App, ms: u64) {
+    let until = Instant::now() + Duration::from_millis(ms);
+    while Instant::now() < until {
+        app.drain_fs_events();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn remote_explorer_rereads_a_late_listing_once_per_announcement() {
+    let (mut app, fx) = window(&[], &[("src/main.rs", b"x"), ("a.txt", b"a")]);
+    show_until(&mut app, "  src");
+    fx.handle.cut();
+    select(&mut app, &fx.local.join("src"));
+    app.handle_key(key(KeyCode::Right));
+    assert!(has_row(&app, "    reading…"), "{:?}", rows(&app));
+    // The answer comes; its announcement waits in the channel while the link is held again,
+    // so the re-read it starts is late as well (a slow link: every listing takes > 300 ms).
+    fx.handle.heal();
+    std::thread::sleep(Duration::from_millis(500));
+    fx.handle.cut();
+    let before = crate::commands::explorer::reload_count();
+    assert!(
+        wait_for(&mut app, 10, |a| has_row(a, "    main.rs")),
+        "{:?}",
+        rows(&app)
+    );
+    // The late re-read's own answer is announced too: it must not start another re-read.
+    fx.handle.heal();
+    drain_for(&mut app, 1000);
+    assert_eq!(
+        crate::commands::explorer::reload_count() - before,
+        1,
+        "one re-read per announcement"
+    );
+}
+
+#[test]
+fn remote_explorer_empty_root_check_never_waits_on_a_hung_link() {
+    let (mut app, fx) = window(&[("decoy.txt", b"d")], &[]);
+    show(&mut app);
+    let root = fx.local.clone();
+    assert!(wait_for(&mut app, 10, |a| a.explorer.is_loaded()
+        && !a.explorer.is_pending(&root)));
+    fx.handle.cut();
+    let asked = Instant::now();
+    app.explorer.reload_all();
+    assert!(
+        asked.elapsed() < Duration::from_secs(2),
+        "the UI waited {:?} for the server",
+        asked.elapsed()
+    );
+    assert!(!app.explorer.roots[0].missing);
+    fx.handle.heal();
+}
+
+#[test]
+fn remote_explorer_late_listing_resolves_without_a_local_watcher() {
+    let (mut app, fx) = window_with(&[], &[("src/main.rs", b"x")], false);
+    show_until(&mut app, "  src");
+    fx.handle.cut();
+    select(&mut app, &fx.local.join("src"));
+    app.handle_key(key(KeyCode::Right));
+    fx.handle.heal();
+    assert!(
+        wait_for(&mut app, 10, |a| has_row(a, "    main.rs")),
+        "{:?}",
+        rows(&app)
+    );
+}
+
+#[test]
+fn remote_explorer_unresolvable_links_keep_the_link_mark_and_stay_dimmed() {
+    let (mut app, fx) = window(&[], &[("a.txt", b"a")]);
+    std::os::unix::fs::symlink(fx.remote.join("nowhere"), fx.remote.join("broken")).unwrap();
+    std::os::unix::fs::symlink(fx.remote.join("loop"), fx.remote.join("loop")).unwrap();
+    show_until(&mut app, "  loop");
+    // The helper says `Loop` also for a folder link leaving the root and `Broken` for one it
+    // cannot resolve there: on a server those kinds keep the link mark, never "loop"/"broken".
+    let shown = panel(&mut app, 30, 6);
+    assert!(
+        shown.contains("↗ broken") && shown.contains("↗ loop"),
+        "{shown}"
+    );
+    for name in ["broken", "loop"] {
+        let p = fx.local.join(name);
+        let row = app.explorer.rows.iter().find(|r| r.path == p).unwrap();
+        assert!(row.link && !row.expandable(), "{row:?}");
+        assert!(
+            matches!(
+                row.kind,
+                vr_fs::NodeKind::Symlink(vr_fs::SymlinkTarget::Broken | vr_fs::SymlinkTarget::Loop)
+            ),
+            "drawn dimmed: {row:?}"
+        );
+    }
+}
+
+#[test]
+fn remote_explorer_host_in_the_delete_dialog_is_capped_and_sanitized() {
+    let long = format!("{}\u{1b}x", "h".repeat(200));
+    let shown = crate::commands::explorer::host_label(&long);
+    assert_eq!(shown.chars().count(), 64, "{shown}");
+    assert!(shown.ends_with('…') && !shown.contains('\u{1b}'), "{shown}");
+    assert_eq!(crate::commands::explorer::host_label("box1"), "box1");
+}
+
+#[test]
+fn remote_explorer_rename_prompt_shows_a_server_name_made_visible() {
+    let (mut app, fx) = window(&[], &[("rtl\u{202e}txt.exe", b"r")]);
+    show_until(&mut app, "  rtl\u{202e}txt.exe");
+    select(&mut app, &fx.local.join("rtl\u{202e}txt.exe"));
+    app.run_command("explorer.rename", CmdArgs::None);
+    let Some(DialogWidget::Prompt(p)) = app.dialog.as_ref().map(|d| &d.widget) else {
+        panic!("a prompt");
+    };
+    assert_eq!(p.input.text(), "rtl<U+202E>txt.exe");
+    // Enter on the name as shown keeps the file as it is.
+    app.handle_key(key(KeyCode::Enter));
+    assert!(app.dialog.is_none(), "{}", notices(&app));
+    assert!(fx.remote.join("rtl\u{202e}txt.exe").exists());
+    assert!(!fx.remote.join("rtl<U+202E>txt.exe").exists());
+}

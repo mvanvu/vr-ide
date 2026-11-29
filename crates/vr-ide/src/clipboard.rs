@@ -144,12 +144,24 @@ impl Default for WindowClipboard {
     }
 }
 
+/// The error of a clipboard that cannot reach the system (the window without one).
+pub const UNAVAILABLE: &str = "the system clipboard is not available; copied inside vr-ide only";
+
+/// A clipboard error as shown in `lang`; an error the system words itself is shown as it is.
+pub fn error_text(lang: crate::i18n::Lang, error: &str) -> String {
+    if error == UNAVAILABLE {
+        crate::i18n::t(lang, "app.clipboard_unavailable").to_string()
+    } else {
+        error.to_string()
+    }
+}
+
 impl Clipboard for WindowClipboard {
     fn set(&mut self, text: &str) -> Result<(), String> {
         self.last = Some(text.to_owned());
         match &mut self.inner {
             Some(c) => c.set_text(text.to_owned()).map_err(|e| e.to_string()),
-            None => Err("the system clipboard is not available; copied inside vr-ide only".into()),
+            None => Err(UNAVAILABLE.into()),
         }
     }
 

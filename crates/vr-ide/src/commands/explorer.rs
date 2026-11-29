@@ -4,12 +4,14 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use ratatui::layout::Rect;
-use vr_fs::{Node, NodeKind, Tree};
+use vr_fs::{LocalFs, Node, NodeKind, PlaceKind, Tree, WorkspaceFs};
 
 use super::dialog::{DialogAction, reopen_with_error};
 use super::registry::{CmdArgs, CmdResult, CommandSpec};
@@ -126,6 +128,12 @@ pub struct Row {
     pub label: Option<String>,
     /// A root row whose folder is gone (listed so it can be removed).
     pub missing: bool,
+    /// The placeholder under a folder whose listing is on its way (remote window): drawn as
+    /// "reading…" and never acted on.
+    pub reading: bool,
+    /// A link on the server (remote window): shown with its own mark and never expanded,
+    /// whatever it points at (SEC-R12: the helper decides what lies inside the root).
+    pub link: bool,
 }
 
 /// A workspace root as the explorer shows it.
@@ -138,6 +146,11 @@ pub struct ExplorerRoot {
 }
 
 impl Row {
+    /// A folder the user can open in place (a server link never is).
+    pub fn expandable(&self) -> bool {
+        self.kind.is_expandable() && !self.link && !self.reading
+    }
+
     pub fn name(&self) -> String {
         if let Some(l) = &self.label {
             return l.clone();
@@ -149,10 +162,46 @@ impl Row {
     }
 }
 
+/// The file system the explorer lists: the window's [`App::fs`], kept in step by [`attach`].
+#[derive(Clone)]
+pub struct ExplorerFs(
+    pub Arc<dyn WorkspaceFs>,
+    pub Option<vr_remote::remote::Remote>,
+);
+
+impl std::fmt::Debug for ExplorerFs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ExplorerFs({:?})", self.0.kind())
+    }
+}
+
+/// A listing that took this long may be the last one kept while a fresher one is on its way:
+/// RemoteFs answers from its cache after waiting `LIST_WAIT` and announces the late answer.
+/// Derived from that wait, a little below it so the timer's jitter does not hide a late one.
+const LATE_LISTING: Duration =
+    vr_remote::fs_cache::LIST_WAIT.saturating_sub(Duration::from_millis(50));
+const _: () = assert!(
+    LATE_LISTING.as_millis() > 0,
+    "LIST_WAIT is too short to tell"
+);
+
+/// How long the by-name check of an empty server root may hold the UI.
+const ROOT_CHECK_WAIT: Duration = vr_remote::fs_cache::LIST_WAIT;
+
 /// The project tree as shown: which folders are expanded, the listing of each, the cursor and
 /// the selection. Folders are read only when expanded (huge trees cost nothing until then).
 #[derive(Debug, Clone)]
 pub struct Explorer {
+    /// Where folders are listed: the local disk or the server (remote window).
+    pub fs: ExplorerFs,
+    /// Folders whose (fresher) listing is on its way from the server; the late answer is
+    /// announced as `Modified(dir)` and re-read then. One without any listing yet shows a
+    /// "reading…" row.
+    pending: HashSet<PathBuf>,
+    /// Folders whose late answer was just announced: the next listing of each is that answer
+    /// (now in the cache) and is taken as final, even when it comes after the wait again, so a
+    /// slow link gets one re-read per announcement, never an endless chain of them.
+    announced: HashSet<PathBuf>,
     /// The hidden / ignored toggles (one pair for every root) and the first root; each
     /// root's folders are listed with that root's own ignore files ([`Explorer::tree_for`]).
     pub tree: Tree,
@@ -205,6 +254,9 @@ impl Explorer {
             |n| n.to_string_lossy().into_owned(),
         );
         Explorer {
+            fs: ExplorerFs(Arc::new(LocalFs::new()), None),
+            pending: HashSet::new(),
+            announced: HashSet::new(),
             tree: Tree::new(root, show_hidden, show_ignored),
             roots: vec![ExplorerRoot {
                 path: root.to_path_buf(),
@@ -273,6 +325,8 @@ impl Explorer {
         }
         self.filtered.retain(|p| kept(p));
         self.dirty.retain(|p| kept(p));
+        self.pending.retain(|p| kept(p));
+        self.announced.retain(|p| kept(p));
         if self.loaded {
             self.rebuild();
         }
@@ -303,18 +357,87 @@ impl Explorer {
 
     /// Lists `dir` with its root's tree; reading a root's own folder also updates its
     /// missing mark (the only place the explorer learns it, so no frame stats a root).
+    ///
+    /// Through the window's file system: in a remote window the server answers, within its
+    /// UI budget or with `WouldBlock` while the listing is on its way ([`Explorer::pending`]).
     fn list(&mut self, dir: &Path) -> io::Result<Vec<Node>> {
-        let listed = match self.tree_for(dir) {
-            Some(t) => t.children(dir),
+        let started = Instant::now();
+        let listed = match self.root_of(dir) {
+            Some(r) => self.fs.0.children(
+                &r.path,
+                dir,
+                self.tree.show_hidden(),
+                self.tree.show_ignored(),
+            ),
             None => Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("{} is outside every workspace folder", dir.display()),
             )),
         };
-        if let Some(r) = self.roots.iter_mut().find(|r| r.path == dir) {
-            r.missing = matches!(&listed, Err(e) if e.kind() == io::ErrorKind::NotFound);
+        let late = started.elapsed() >= LATE_LISTING;
+        let announced = self.announced.remove(dir);
+        let listed = match listed {
+            // Only an answer that came in time: a late one is the cache's last listing, and a
+            // link that slow would only hold the UI longer.
+            Ok(nodes) if nodes.is_empty() && self.is_root(dir) && !late => self.empty_root(dir),
+            other => other,
+        };
+        let waiting = match &listed {
+            Err(e) => e.kind() == io::ErrorKind::WouldBlock,
+            Ok(_) => self.is_remote() && late && !announced,
+        };
+        if waiting {
+            self.pending.insert(dir.to_path_buf());
+        } else {
+            self.pending.remove(dir);
+        }
+        let blocked = matches!(&listed, Err(e) if e.kind() == io::ErrorKind::WouldBlock);
+        if !blocked && let Some(r) = self.roots.iter_mut().find(|r| r.path == dir) {
+            r.missing = matches!(&listed, Err(e) if is_gone(e));
         }
         listed
+    }
+
+    /// An empty listing of the root `dir`. A server folder that was removed still lists as
+    /// empty through the helper's open handle, so in a remote window the path is asked once
+    /// more by name (only for an empty root): not found there means missing.
+    fn empty_root(&self, dir: &Path) -> io::Result<Vec<Node>> {
+        use vr_proto::msg::RpcError;
+        use vr_remote::error::RemoteError;
+        let Some(remote) = self.fs.1.clone() else {
+            return Ok(Vec::new());
+        };
+        // `browse` may take its full listing deadline (30 s) on a stalled link: it runs on a
+        // thread of its own and the UI waits at most ROOT_CHECK_WAIT for it; no answer in
+        // time counts as "still there" (the next re-read asks again).
+        let (tx, rx) = std::sync::mpsc::channel();
+        let path = dir.to_path_buf();
+        let spawned = std::thread::Builder::new()
+            .name("vr-ide-root-check".into())
+            .spawn(move || {
+                let gone = matches!(
+                    remote.browse(&path, false),
+                    Err(RemoteError::Rpc(RpcError::NotFound | RpcError::NotDir))
+                );
+                let _ = tx.send(gone);
+            });
+        if spawned.is_ok() && rx.recv_timeout(ROOT_CHECK_WAIT) == Ok(true) {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("{} is gone on the server", dir.display()),
+            ));
+        }
+        Ok(Vec::new())
+    }
+
+    /// The explorer lists a server's files (a remote window).
+    pub fn is_remote(&self) -> bool {
+        self.fs.0.kind() == PlaceKind::Remote
+    }
+
+    /// `dir`'s listing is on its way from the server.
+    pub fn is_pending(&self, dir: &Path) -> bool {
+        self.pending.contains(dir)
     }
 
     pub fn is_loaded(&self) -> bool {
@@ -327,9 +450,16 @@ impl Explorer {
     }
 
     /// Reads `dir` (again) and shows it expanded. On an error it stays as it was.
+    /// A listing still on its way shows the folder open with a "reading…" row (no error):
+    /// the late answer replaces it through the watcher ([`on_fs_event`]).
     pub fn expand(&mut self, dir: &Path) -> io::Result<()> {
         let nodes = match self.list(dir) {
             Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                self.expanded.insert(dir.to_path_buf());
+                self.rebuild();
+                return Ok(());
+            }
             Err(e) => {
                 // A root found missing shows its mark at once.
                 if self.loaded {
@@ -351,6 +481,8 @@ impl Explorer {
         }
         self.expanded.retain(|p| !p.starts_with(dir));
         self.children.retain(|p, _| !p.starts_with(dir));
+        self.pending.retain(|p| !p.starts_with(dir));
+        self.announced.retain(|p| !p.starts_with(dir));
         self.rebuild();
     }
 
@@ -367,12 +499,15 @@ impl Explorer {
             Ok(nodes) => {
                 self.children.insert(dir.to_path_buf(), nodes);
             }
+            // On its way: the shown listing stays until the late answer is announced.
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
             Err(_) if self.is_root(dir) => {
                 self.children.insert(dir.to_path_buf(), Vec::new());
             }
             Err(_) => {
                 self.expanded.retain(|p| !p.starts_with(dir));
                 self.children.retain(|p, _| !p.starts_with(dir));
+                self.pending.retain(|p| !p.starts_with(dir));
             }
         }
     }
@@ -401,25 +536,43 @@ impl Explorer {
                 depth: 0,
                 label: Some(root.name.clone()),
                 missing: root.missing,
+                reading: false,
+                link: false,
             });
             if self.expanded.contains(&root.path) {
-                self.push_children(&root.path, &mut rows);
+                self.push_children(&root.path, 1, &mut rows);
             }
         }
         let old = self.cursor;
         self.rows = rows;
         self.cursor = keep
             .and_then(|p| self.rows.iter().position(|r| r.path == p))
-            .unwrap_or(old.min(self.rows.len() - 1));
+            .unwrap_or(old.min(self.rows.len().saturating_sub(1)));
         let shown: HashSet<&PathBuf> = self.rows.iter().map(|r| &r.path).collect();
         self.selected.retain(|p| shown.contains(p));
     }
 
-    fn push_children(&self, dir: &Path, rows: &mut Vec<Row>) {
+    /// The rows under the expanded folder `dir`, whose children are at `depth`.
+    fn push_children(&self, dir: &Path, depth: usize, rows: &mut Vec<Row>) {
         let Some(nodes) = self.children.get(dir) else {
+            if self.pending.contains(dir) {
+                rows.push(Row {
+                    // No real entry has a NUL in its name, so this path never names a file.
+                    path: dir.join("\u{0}reading"),
+                    kind: NodeKind::File,
+                    ignored: false,
+                    depth,
+                    label: None,
+                    missing: false,
+                    reading: true,
+                    link: false,
+                });
+            }
             return;
         };
+        let remote = self.is_remote();
         for n in nodes {
+            let link = remote && matches!(n.kind, NodeKind::Symlink(_));
             rows.push(Row {
                 path: n.path.clone(),
                 kind: n.kind,
@@ -427,16 +580,67 @@ impl Explorer {
                 depth: n.depth + 1,
                 label: None,
                 missing: false,
+                reading: false,
+                link,
             });
-            if n.kind.is_expandable() && self.expanded.contains(&n.path) {
-                self.push_children(&n.path, rows);
+            if n.kind.is_expandable() && !link && self.expanded.contains(&n.path) {
+                self.push_children(&n.path, n.depth + 2, rows);
             }
         }
     }
 }
 
+/// A listing error that means the folder is not there: not found locally, or on the server
+/// (or no longer under an open remote folder).
+fn is_gone(e: &io::Error) -> bool {
+    e.kind() == io::ErrorKind::NotFound
+        || matches!(
+            vr_remote::fs::failure(e),
+            Some(vr_remote::fs::FsFailure::NotInRoot { .. })
+        )
+}
+
+/// The explorer lists through the window's file system: when the window became remote, what
+/// was read from the local disk is dropped and read again from the server (SEC-R8).
+pub(crate) fn attach(app: &mut App) {
+    let fs = app.fs();
+    if fs.kind() == app.explorer.fs.0.kind() {
+        return;
+    }
+    let remote = app.remote().cloned();
+    let ex = &mut app.explorer;
+    ex.fs = ExplorerFs(fs, remote);
+    ex.children.clear();
+    ex.expanded.clear();
+    ex.pending.clear();
+    ex.announced.clear();
+    ex.filtered.clear();
+    ex.dirty.clear();
+    ex.selected.clear();
+    ex.copied.clear();
+    ex.cut = false;
+    for r in &mut ex.roots {
+        r.missing = false;
+    }
+    // The server's watches announce late listings: they start with the remote explorer,
+    // whether or not a local watcher runs.
+    app.ensure_place_watcher();
+    let ex = &mut app.explorer;
+    if ex.loaded {
+        ex.loaded = false;
+        ensure_loaded(app);
+    }
+}
+
+/// `p` as the user sees it, safe to draw: a server path may hold control or direction
+/// characters (SEC-R10).
+fn shown(app: &App, p: &Path) -> String {
+    crate::ui::safe_text::sanitize(&app.display_path(p))
+}
+
 /// Reads the root listing the first time the explorer is needed.
 pub fn ensure_loaded(app: &mut App) {
+    attach(app);
     if app.explorer.loaded {
         return;
     }
@@ -473,7 +677,12 @@ fn load_root(app: &mut App, root: &Path) {
                 missing_root_notice(app, root);
             }
         } else {
-            app.warn(format!("explorer: cannot read {}: {e}", root.display()));
+            let path = crate::ui::safe_text::sanitize(&root.display().to_string());
+            let error = crate::ui::safe_text::sanitize(&e.to_string());
+            app.warn(app.tf(
+                "explorer.cannot_read",
+                &[("path", &path), ("error", &error)],
+            ));
         }
         return;
     }
@@ -482,16 +691,14 @@ fn load_root(app: &mut App, root: &Path) {
 
 /// The one notice for a workspace folder that is gone (D292: no watch error besides it).
 pub(crate) fn missing_root_notice(app: &mut App, root: &Path) {
-    app.warn(format!(
-        "explorer: the workspace folder {} is missing; Remove Folder takes it out of the \
-         workspace",
-        root.display()
-    ));
+    let path = crate::ui::safe_text::sanitize(&root.display().to_string());
+    app.warn(app.tf("rexplorer.missing_root", &[("path", &path)]));
 }
 
 /// The workspace roots changed (W-2): the explorer takes the new list and, when loaded,
 /// reads the roots that are new; the cursor stays on its row when that row is still shown.
 pub fn sync_roots(app: &mut App) {
+    attach(app);
     let roots: Vec<(PathBuf, String)> = app
         .workspace
         .roots()
@@ -574,7 +781,19 @@ fn activate(app: &mut App, to_editor: bool) {
     let Some(row) = app.explorer.current().cloned() else {
         return;
     };
-    if row.kind.is_expandable() {
+    if row.reading {
+        return;
+    }
+    if row.link {
+        // What a server link leads to is the helper's call (SEC-R12): it is never followed
+        // from the tree.
+        app.info(app.tf(
+            "rexplorer.link_not_opened",
+            &[("path", &shown(app, &row.path))],
+        ));
+        return;
+    }
+    if row.expandable() {
         if app.explorer.expanded.contains(&row.path) {
             app.explorer.collapse(&row.path);
         } else {
@@ -593,17 +812,19 @@ fn activate(app: &mut App, to_editor: bool) {
                 Err(e) => super::search::report_open_error(app, &e),
             }
         }
-        _ => app.warn(format!(
-            "{} is a broken or looping link; it cannot be opened",
-            app.display_path(&row.path)
-        )),
+        _ => app.warn(app.tf("explorer.broken_link", &[("path", &shown(app, &row.path))])),
     }
 }
 
 /// Expands `dir`, reporting a folder that cannot be read.
 fn expand_dir(app: &mut App, dir: &Path) {
+    attach(app);
     if let Err(e) = app.explorer.expand(dir) {
-        let msg = format!("cannot open folder {}: {e}", app.display_path(dir));
+        let error = crate::ui::safe_text::sanitize(&e.to_string());
+        let msg = app.tf(
+            "explorer.cannot_open_folder",
+            &[("path", &shown(app, dir)), ("error", &error)],
+        );
         app.warn(msg);
     } else {
         report_leftovers(app, dir);
@@ -632,7 +853,7 @@ pub fn handle_builtin_key(app: &mut App, key: &KeyEvent) -> bool {
             let Some(row) = app.explorer.current().cloned() else {
                 return true;
             };
-            if row.kind.is_expandable() {
+            if row.expandable() {
                 if app.explorer.expanded.contains(&row.path) {
                     // Already open: step onto its first child, if any.
                     let next = app.explorer.rows.get(app.explorer.cursor + 1);
@@ -649,7 +870,7 @@ pub fn handle_builtin_key(app: &mut App, key: &KeyEvent) -> bool {
                 return true;
             };
             if (row.depth > 0 || app.explorer.is_multi())
-                && row.kind.is_expandable()
+                && row.expandable()
                 && app.explorer.expanded.contains(&row.path)
             {
                 app.explorer.collapse(&row.path);
@@ -800,6 +1021,14 @@ pub fn on_fs_event(app: &mut App, ev: &vr_core::FsEvent) {
             touch(a, ex);
             touch(b, ex);
         }
+        // The late answer of a listing on its way (RemoteFs announces it so).
+        FsEvent::Modified(p) if ex.pending.contains(p) => {
+            ex.pending.remove(p);
+            if ex.expanded.contains(p) {
+                ex.announced.insert(p.clone());
+                ex.dirty.insert(p.clone());
+            }
+        }
         // A path the listing does not know yet (a create reported as a change).
         FsEvent::Modified(p) => {
             let known = p
@@ -825,6 +1054,7 @@ pub fn on_fs_event(app: &mut App, ev: &vr_core::FsEvent) {
 
 /// Re-reads the folders noted by [`on_fs_event`], keeping expansion, cursor and selection.
 pub fn flush(app: &mut App) {
+    attach(app);
     let ex = &mut app.explorer;
     if ex.dirty.is_empty() {
         return;
@@ -854,6 +1084,7 @@ pub fn reload_count() -> usize {
 /// deleted on disk) would never get its row: the shown folder holding it is re-read when
 /// its listing lacks the file. Content saves of listed files cost nothing.
 pub fn note_written(app: &mut App, path: &Path) {
+    attach(app);
     let ex = &mut app.explorer;
     if is_ignore_file_name(path) {
         ex.filtered.clear();
@@ -899,22 +1130,26 @@ fn root_for(app: &App, p: &Path) -> PathBuf {
 
 /// `p` confined to its workspace root, as the path to act on.
 fn within(app: &App, p: &Path) -> Result<PathBuf, String> {
+    // No folder: nothing to confine to, so nothing is touched (the tree root is empty).
+    if app.explorer.roots.is_empty() {
+        return Err(app.t("app.no_folder").to_string());
+    }
     vr_fs::ensure_within(&root_for(app, p), p).map_err(|e| describe(app, &e))
 }
 
 /// Explorer moves never cross workspace roots (spec W); a copy does.
 fn cross_root(app: &App, from: &Path) -> String {
-    format!(
-        "{} was not moved: moving between workspace folders is refused; copy and paste it \
-         instead",
-        app.display_path(from)
-    )
+    app.tf("explorer.cross_root", &[("path", &shown(app, from))])
 }
 
 /// `dest` (lexically in `root`) resolves into another workspace root, e.g. through a
 /// folder link `api/link -> ../web/sub`. A path that cannot be resolved, or that leads
 /// outside every root, is left to the existing checks (D109).
 fn really_in_another_root(app: &App, dest: &Path, root: &Path) -> bool {
+    // A server path is resolved by the helper inside its own root (SEC-R12); nothing local.
+    if app.is_remote() {
+        return false;
+    }
     let Ok(real) = std::fs::canonicalize(dest) else {
         return false;
     };
@@ -929,7 +1164,7 @@ fn really_in_another_root(app: &App, dest: &Path, root: &Path) -> bool {
 /// parent.
 fn target_dir(app: &App) -> PathBuf {
     match app.explorer.current() {
-        Some(r) if r.kind.is_expandable() => r.path.clone(),
+        Some(r) if r.expandable() => r.path.clone(),
         Some(r) => r
             .path
             .parent()
@@ -940,11 +1175,11 @@ fn target_dir(app: &App) -> PathBuf {
 
 /// "in src/Controller" / "in the project folder", for prompt labels.
 fn place(app: &App, dir: &Path) -> String {
-    let rel = app.display_path(dir);
+    let rel = shown(app, dir);
     if rel.is_empty() {
-        "in the project folder".to_string()
+        app.t("explorer.in_project").to_string()
     } else {
-        format!("in {rel}")
+        app.tf("explorer.in_dir", &[("dir", &rel)])
     }
 }
 
@@ -958,8 +1193,27 @@ fn select_path(app: &mut App, path: &Path) {
     }
 }
 
+/// New File (global ctrl+n, D22): in the explorer its selection's folder; elsewhere the active
+/// file's folder, else the explorer's selected folder, else the active root.
 fn new_file(app: &mut App, _: CmdArgs) -> CmdResult {
-    prompt_new(app, false);
+    if app.needs_folder(app.t("explorer.what_new_file")) {
+        return Ok(());
+    }
+    ensure_loaded(app);
+    let file_dir = app
+        .active_doc()
+        .and_then(|d| d.path.as_deref())
+        .filter(|p| app.workspace.root_of(p).is_some())
+        .and_then(Path::parent)
+        .map(Path::to_path_buf);
+    let dir = match file_dir {
+        Some(dir) if app.focus != Focus::Explorer => dir,
+        _ if app.explorer.current().is_some() => target_dir(app),
+        _ => app
+            .active_root()
+            .map_or_else(|| app.explorer.root().to_path_buf(), |r| r.path.clone()),
+    };
+    prompt_new_in(app, dir, false);
     Ok(())
 }
 
@@ -970,17 +1224,34 @@ fn new_folder(app: &mut App, _: CmdArgs) -> CmdResult {
 
 /// ctrl+n in the explorer: File / Folder (File first), then the name prompt.
 fn new_entry(app: &mut App, _: CmdArgs) -> CmdResult {
+    if app.needs_folder(app.t("explorer.what_new")) {
+        return Ok(());
+    }
     ensure_loaded(app);
     let dir = target_dir(app);
-    let message = format!("Create a file or a folder {}?", place(app, &dir));
+    let message = app.tf("explorer.create_what", &[("place", &place(app, &dir))]);
     app.open_dialog(
-        DialogWidget::Confirm(ConfirmDialog::new("New", message, &["File", "Folder"])),
+        DialogWidget::Confirm(ConfirmDialog::new(
+            app.t("explorer.new_title"),
+            message,
+            &[
+                app.t("explorer.button_file"),
+                app.t("explorer.button_folder"),
+            ],
+        )),
         DialogAction::NewKind { dir },
     );
     Ok(())
 }
 
 fn prompt_new(app: &mut App, folder: bool) {
+    if app.needs_folder(if folder {
+        app.t("explorer.what_new_folder")
+    } else {
+        app.t("explorer.what_new_file")
+    }) {
+        return;
+    }
     ensure_loaded(app);
     let dir = target_dir(app);
     prompt_new_in(app, dir, folder);
@@ -989,11 +1260,20 @@ fn prompt_new(app: &mut App, folder: bool) {
 /// The name prompt for a new file or folder in `dir`.
 pub fn prompt_new_in(app: &mut App, dir: PathBuf, folder: bool) {
     let (title, what) = if folder {
-        ("New Folder", "Folder name")
+        (
+            app.t("explorer.new_folder_title"),
+            app.t("explorer.folder_name"),
+        )
     } else {
-        ("New File", "File name")
+        (
+            app.t("explorer.new_file_title"),
+            app.t("explorer.file_name"),
+        )
     };
-    let label = format!("{what} ({})", place(app, &dir));
+    let label = app.tf(
+        "explorer.name_label",
+        &[("what", &what), ("place", &place(app, &dir))],
+    );
     app.open_dialog(
         DialogWidget::Prompt(PromptDialog::new(title, label, "")),
         DialogAction::NewEntry { dir, folder },
@@ -1013,15 +1293,42 @@ pub fn answer_new(app: &mut App, widget: DialogWidget, dir: PathBuf, folder: boo
         Ok(p) => p,
         Err(e) => return reopen_with_error(app, widget, action, e),
     };
-    let made = if folder {
-        vr_fs::ops::create_dir(&path)
-    } else {
-        vr_fs::ops::create_file(&path)
-    };
-    if let Err(e) = made {
-        let msg = describe(app, &e);
-        return reopen_with_error(app, widget, action, msg);
-    }
+    // On a place job: a server call never holds the UI (D93).
+    let fs = app.fs();
+    let p = path.clone();
+    let what = op_job(app);
+    crate::place_jobs::run_paths(
+        app,
+        vec![path.clone()],
+        what,
+        move || {
+            if folder {
+                fs.create_dir(&p)
+            } else {
+                fs.create_file(&p)
+            }
+        },
+        move |app, made, _| match made {
+            Err(e) => {
+                let msg = describe(app, &e);
+                reopen_with_error(app, widget, action, msg);
+            }
+            Ok(()) => created(app, &dir, &path, folder),
+        },
+    );
+}
+
+/// The name of a place job of the explorer.
+fn op_job(app: &App) -> String {
+    app.tf(
+        "rfile.job_op",
+        &[("host", &host(app).unwrap_or_else(|| "localhost".into()))],
+    )
+}
+
+/// After a new entry was made: shown and selected; a new file opens in edit mode.
+fn created(app: &mut App, dir: &Path, path: &Path, folder: bool) {
+    let (dir, path) = (dir.to_path_buf(), path.to_path_buf());
     expand_dir(app, &dir);
     select_path(app, &path);
     if folder {
@@ -1038,9 +1345,6 @@ pub fn answer_new(app: &mut App, widget: DialogWidget, dir: PathBuf, folder: boo
     }
 }
 
-const ROOT_REFUSED: &str =
-    "the project folder itself cannot be renamed, moved or deleted from the explorer";
-
 /// `path` confined to the project and strictly below its root: what rename, move and trash
 /// act on. `ensure_within` is lexical, so a path inside a linked folder that leads outside
 /// the project passes it; those are refused here (D109), the link itself is not (its folder
@@ -1051,22 +1355,32 @@ fn below_root(app: &App, path: &Path) -> Result<PathBuf, String> {
 
 /// [`below_root`] for the workspace root `root` (`/rename` of a file in any root).
 fn below_root_of(app: &App, root: &Path, path: &Path) -> Result<PathBuf, String> {
+    // No folder: nothing may be renamed, moved or trashed, whatever root the caller names.
+    if app.explorer.roots.is_empty() {
+        return Err(app.t("app.no_folder").to_string());
+    }
     let within = |p: &Path| vr_fs::ensure_within(root, p).map_err(|e| describe(app, &e));
     let p = within(path)?;
     let root = within(Path::new(""))?;
     if p == root {
-        return Err(ROOT_REFUSED.to_string());
+        return Err(app.t("explorer.root_refused").to_string());
+    }
+    // A remote window: whether the path really lies inside the root is the helper's check
+    // after resolution (SEC-R12); a local canonicalize would read this disk.
+    if app.is_remote() {
+        return Ok(p);
     }
     if let Some(parent) = p.parent()
         && let (Ok(real_root), Ok(real_parent)) =
             (std::fs::canonicalize(&root), std::fs::canonicalize(parent))
         && !real_parent.starts_with(&real_root)
     {
-        return Err(format!(
-            "{} is in a linked folder outside the project ({}); rename, move and delete are \
-             refused there",
-            app.display_path(&p),
-            real_parent.display()
+        return Err(app.tf(
+            "explorer.linked_outside",
+            &[
+                ("path", &app.display_path(&p)),
+                ("real", &real_parent.display()),
+            ],
         ));
     }
     Ok(p)
@@ -1077,13 +1391,22 @@ fn rename(app: &mut App, _: CmdArgs) -> CmdResult {
     let Some(row) = app.explorer.current().cloned() else {
         return Ok(());
     };
-    if row.depth == 0 {
-        app.warn(ROOT_REFUSED);
+    if row.reading {
         return Ok(());
     }
-    let label = format!("New name for {}", app.display_path(&row.path));
+    if row.depth == 0 {
+        app.warn(app.t("explorer.root_refused"));
+        return Ok(());
+    }
+    let label = app.tf("explorer.rename_label", &[("path", &shown(app, &row.path))]);
     app.open_dialog(
-        DialogWidget::Prompt(PromptDialog::new("Rename", label, &row.name())),
+        DialogWidget::Prompt(PromptDialog::new(
+            app.t("explorer.rename_title"),
+            label,
+            // Made visible: a server name may hold direction characters (SEC-R10); Enter on it
+            // unchanged keeps the real name ([`answer_rename`]).
+            &crate::ui::safe_text::sanitize(&row.name()),
+        )),
         DialogAction::Rename(row.path),
     );
     Ok(())
@@ -1091,13 +1414,68 @@ fn rename(app: &mut App, _: CmdArgs) -> CmdResult {
 
 /// Renames `path` to the typed name in the same folder; open tabs follow.
 pub fn answer_rename(app: &mut App, widget: DialogWidget, path: PathBuf, text: &str) {
+    // The name as the prompt showed it, unchanged: nothing to do (the real name may differ).
+    let as_shown = path
+        .file_name()
+        .map(|n| crate::ui::safe_text::sanitize(&n.to_string_lossy()));
+    if as_shown.as_deref() == Some(text) {
+        return;
+    }
     let action = DialogAction::Rename(path.clone());
     let root = root_for(app, &path);
-    match rename_in(app, &root, &path, text) {
+    rename_then(app, &root, &path, text, move |app, r, _| match r {
         Ok(Some(to)) => select_path(app, &to),
         Ok(None) => {}
         Err(e) => reopen_with_error(app, widget, action, e),
+    });
+}
+
+/// [`rename_in`] whose answer goes to `then` (with [`crate::place_jobs::When`]): in a remote
+/// window the server's rename runs on a place job (D93).
+pub fn rename_then<R: 'static>(
+    app: &mut App,
+    root: &Path,
+    path: &Path,
+    text: &str,
+    then: impl FnOnce(&mut App, Result<Option<PathBuf>, String>, crate::place_jobs::When) -> R + 'static,
+) -> Option<R> {
+    let checked = (|| {
+        vr_fs::validate_name(text).map_err(|e| describe(app, &e))?;
+        let from = below_root_of(app, root, path)?;
+        let parent = from.parent().map(Path::to_path_buf).unwrap_or_default();
+        let to = vr_fs::ensure_within(root, &parent.join(text)).map_err(|e| describe(app, &e))?;
+        if from != to {
+            check_tab_free(app, &from, &to)?;
+        }
+        Ok((from, to))
+    })();
+    let (from, to) = match checked {
+        Ok(ft) => ft,
+        Err(e) => return Some(then(app, Err(e), crate::place_jobs::When::Now)),
+    };
+    if from == to {
+        return Some(then(app, Ok(None), crate::place_jobs::When::Now));
     }
+    let fs = app.fs();
+    let (f, t) = (from.clone(), to.clone());
+    let what = op_job(app);
+    crate::place_jobs::run_paths(
+        app,
+        vec![from.clone(), to.clone()],
+        what,
+        move || fs.rename(&f, &t),
+        move |app, r, when| {
+            let r = match r {
+                Err(e) => Err(describe(app, &e)),
+                Ok(()) => {
+                    retarget(app, &from, &to);
+                    refresh_after(app, &[&from, &to]);
+                    Ok(Some(to))
+                }
+            };
+            then(app, r, when)
+        },
+    )
 }
 
 /// Renames `path` (strictly below the workspace root `root`) to the name `text` in the same
@@ -1109,18 +1487,17 @@ pub fn rename_in(
     path: &Path,
     text: &str,
 ) -> Result<Option<PathBuf>, String> {
-    vr_fs::validate_name(text).map_err(|e| describe(app, &e))?;
-    let from = below_root_of(app, root, path)?;
-    let parent = from.parent().map(Path::to_path_buf).unwrap_or_default();
-    let to = vr_fs::ensure_within(root, &parent.join(text)).map_err(|e| describe(app, &e))?;
-    if from == to {
-        return Ok(None);
-    }
-    check_tab_free(app, &from, &to)?;
-    vr_fs::ops::rename(&from, &to).map_err(|e| describe(app, &e))?;
-    retarget(app, &from, &to);
-    refresh_after(app, &[&from, &to]);
-    Ok(Some(to))
+    // A server answer later than the UI budget is applied when it comes, its error as a
+    // notice; until then this says nothing was renamed yet.
+    rename_then(app, root, path, text, |app, r, when| {
+        if when == crate::place_jobs::When::Late
+            && let Err(e) = &r
+        {
+            app.error(e.clone());
+        }
+        r
+    })
+    .unwrap_or(Ok(None))
 }
 
 /// Tabs of `from` (a file, or every file under a folder) now point at `to`, unsaved edits
@@ -1173,7 +1550,8 @@ fn retarget(app: &mut App, from: &Path, to: &Path) {
 fn check_tab_free(app: &App, from: &Path, to: &Path) -> Result<(), String> {
     // An existing `to` is refused by vr-fs as taken; only a name free on disk can still be
     // held by a tab.
-    if to.symlink_metadata().is_ok() {
+    // (A remote window has no local stat: the tabs are checked in every case.)
+    if !app.is_remote() && to.symlink_metadata().is_ok() {
         return Ok(());
     }
     let held = app
@@ -1182,16 +1560,14 @@ fn check_tab_free(app: &App, from: &Path, to: &Path) -> Result<(), String> {
         .filter_map(|d| d.path.as_deref())
         .find(|p| p.starts_with(to) && !p.starts_with(from));
     match held {
-        Some(p) => Err(format!(
-            "{} is open in a tab (its file is not on disk); close that tab first",
-            app.display_path(p)
-        )),
+        Some(p) => Err(app.tf("explorer.open_in_tab", &[("path", &shown(app, p))])),
         None => Ok(()),
     }
 }
 
 /// Re-reads the shown folders holding `paths` after an operation of ours.
 fn refresh_after(app: &mut App, paths: &[&Path]) {
+    attach(app);
     for p in paths {
         if let Some(parent) = p.parent() {
             app.explorer.reload(parent);
@@ -1219,19 +1595,22 @@ fn remember(app: &mut App, cut: bool) {
     if paths.is_empty() {
         if had_root {
             app.warn(if cut {
-                ROOT_REFUSED
+                app.t("explorer.root_refused")
             } else {
-                "the project folder itself cannot be copied"
+                app.t("explorer.root_no_copy")
             });
         }
         return;
     }
-    let msg = format!(
-        "{} {}; paste into a folder with {}",
-        if cut { "cut" } else { "copied" },
-        list(app, &paths),
-        app.key_hint("explorer.paste")
-    );
+    let args: [(&str, &dyn std::fmt::Display); 2] = [
+        ("list", &list(app, &paths)),
+        ("key", &app.key_hint("explorer.paste")),
+    ];
+    let msg = if cut {
+        app.tf("explorer.cut_notice", &args)
+    } else {
+        app.tf("explorer.copied_notice", &args)
+    };
     app.explorer.copied = paths;
     app.explorer.cut = cut;
     app.info(msg);
@@ -1254,37 +1633,46 @@ fn copy_name(name: &str, n: usize) -> String {
     }
 }
 
-/// Copies under a free name in `dest`: an existing name is never replaced (vr-fs refuses it
-/// atomically), the next "copy" name is tried instead.
-fn copy_into(app: &App, src: &Path, dest: &Path) -> Result<PathBuf, String> {
-    let from = within(app, src)?;
-    let name = from
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .ok_or_else(|| format!("{} has no file name", app.display_path(&from)))?;
+/// Why [`copy_free`] copied nothing.
+enum CopyFail {
+    Op(vr_fs::FsOpError),
+    NoFreeName(String),
+}
+
+/// Copies `from` under a free name in `dest` (below the workspace root `root`): an existing
+/// name is never replaced (vr-fs refuses it atomically), the next "copy" name is tried instead.
+/// Runs on a place job in a remote window (D93), so it touches nothing of the `App`.
+fn copy_free(
+    fs: &dyn vr_fs::WorkspaceFs,
+    root: &Path,
+    from: &Path,
+    name: &str,
+    dest: &Path,
+) -> Result<PathBuf, CopyFail> {
     for n in 0..1000 {
-        let to = within(app, &dest.join(copy_name(&name, n)))?;
+        let to =
+            vr_fs::ensure_within(root, &dest.join(copy_name(name, n))).map_err(CopyFail::Op)?;
         // Pasting into the source's own folder: its own name is taken by itself, and vr-fs
         // would refuse a folder as "into itself" before reporting the name as taken.
         if to == from {
             continue;
         }
-        match vr_fs::ops::copy(&from, &to) {
+        match fs.copy(from, &to) {
             Ok(()) => return Ok(to),
             Err(vr_fs::FsOpError::AlreadyExists(p)) if p == to => continue,
-            Err(e) => return Err(describe(app, &e)),
+            Err(e) => return Err(CopyFail::Op(e)),
         }
     }
-    Err(format!("no free name for a copy of {name}"))
+    Err(CopyFail::NoFreeName(name.to_string()))
 }
 
 /// Copies the remembered paths into the folder under the cursor.
 fn paste(app: &mut App, _: CmdArgs) -> CmdResult {
     ensure_loaded(app);
     if app.explorer.copied.is_empty() {
-        let msg = format!(
-            "nothing to paste; copy files in the explorer first ({})",
-            app.key_hint("explorer.copy")
+        let msg = app.tf(
+            "explorer.nothing_to_paste",
+            &[("key", &app.key_hint("explorer.copy"))],
         );
         app.info(msg);
         return Ok(());
@@ -1297,41 +1685,81 @@ fn paste(app: &mut App, _: CmdArgs) -> CmdResult {
         // A cut is pasted once; whatever did not move stays where it was.
         let paths = std::mem::take(&mut app.explorer.copied);
         app.explorer.cut = false;
-        let (moved, errors) = move_paths(app, paths, &dest);
-        finish_batch(app, &dest, &moved, &errors, "moved", "not moved");
+        move_and_finish(app, paths, dest, None);
         return Ok(());
     }
-    let mut made = Vec::new();
+    let mut items = Vec::new();
     let mut errors = Vec::new();
     for src in app.explorer.copied.clone() {
-        match copy_into(app, &src, &dest) {
-            Ok(to) => made.push(to),
+        let named = within(app, &src).and_then(|from| {
+            let name = from
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .ok_or_else(|| app.tf("explorer.no_file_name", &[("path", &shown(app, &from))]))?;
+            Ok((from, name))
+        });
+        match named {
+            Ok(item) => items.push(item),
             Err(e) => errors.push(e),
         }
     }
-    finish_batch(app, &dest, &made, &errors, "pasted", "not pasted");
+    let root = root_for(app, &dest);
+    let fs = app.fs();
+    let d = dest.clone();
+    let what = op_job(app);
+    // The copies read their sources and land in `dest`.
+    let mut keys: Vec<PathBuf> = items.iter().map(|(from, _)| from.clone()).collect();
+    keys.push(dest.clone());
+    crate::place_jobs::run_paths(
+        app,
+        keys,
+        what,
+        move || {
+            items
+                .into_iter()
+                .map(|(from, name)| copy_free(&*fs, &root, &from, &name, &d))
+                .collect::<Vec<_>>()
+        },
+        move |app, results, _| {
+            let mut made = Vec::new();
+            for r in results {
+                match r {
+                    Ok(to) => made.push(to),
+                    Err(CopyFail::Op(e)) => errors.push(describe(app, &e)),
+                    Err(CopyFail::NoFreeName(name)) => {
+                        errors.push(app.tf("explorer.no_free_name", &[("name", &name)]))
+                    }
+                }
+            }
+            finish_batch(app, &dest, &made, &errors, false);
+        },
+    );
     Ok(())
 }
 
 /// After a paste or move: re-read `dest`, show it open with the first new item selected,
 /// and report what worked and each failure.
-fn finish_batch(
-    app: &mut App,
-    dest: &Path,
-    made: &[PathBuf],
-    errors: &[String],
-    done: &str,
-    failed: &str,
-) {
+fn finish_batch(app: &mut App, dest: &Path, made: &[PathBuf], errors: &[String], moved: bool) {
+    attach(app);
     app.explorer.reload_all();
     if !made.is_empty() {
         expand_dir(app, dest);
         select_path(app, &made[0]);
-        let msg = format!("{done} {}", list(app, made));
+        let args: [(&str, &dyn std::fmt::Display); 1] = [("list", &list(app, made))];
+        let msg = if moved {
+            app.tf("explorer.moved", &args)
+        } else {
+            app.tf("explorer.pasted", &args)
+        };
         app.info(msg);
     }
     if !errors.is_empty() {
-        app.error(format!("{failed}: {}", errors.join("; ")));
+        let args: [(&str, &dyn std::fmt::Display); 1] = [("errors", &errors.join("; "))];
+        app.error(if moved {
+            app.tf("explorer.not_moved", &args)
+        } else {
+            app.tf("explorer.not_pasted", &args)
+        });
     }
 }
 
@@ -1341,25 +1769,23 @@ fn move_selection(app: &mut App, _: CmdArgs) -> CmdResult {
     let (paths, had_root) = targets(app);
     if paths.is_empty() {
         if had_root {
-            app.warn(ROOT_REFUSED);
+            app.warn(app.t("explorer.root_refused"));
         }
         return Ok(());
     }
     let from_dir = paths[0].parent().map(Path::to_path_buf).unwrap_or_default();
     let label = if app.explorer.is_multi() {
-        format!(
-            "Folder to move {} into (as shown: folder name/path, the same workspace folder)",
-            list(app, &paths)
-        )
+        app.tf("explorer.move_label_multi", &[("list", &list(app, &paths))])
     } else {
-        format!(
-            "Folder to move {} into (relative to the project folder)",
-            list(app, &paths)
-        )
+        app.tf("explorer.move_label", &[("list", &list(app, &paths))])
     };
     let initial = app.display_path(&from_dir);
     app.open_dialog(
-        DialogWidget::Prompt(PromptDialog::new("Move", label, &initial)),
+        DialogWidget::Prompt(PromptDialog::new(
+            app.t("explorer.move_title"),
+            label,
+            &initial,
+        )),
         DialogAction::MoveTo(paths),
     );
     Ok(())
@@ -1377,15 +1803,11 @@ pub fn answer_move(app: &mut App, widget: DialogWidget, paths: Vec<PathBuf>, tex
             let msg = cross_root(app, &paths[0]);
             return reopen_with_error(app, widget, action, msg);
         }
-        Ok(d) if d.is_dir() => d,
-        Ok(d) => {
-            let msg = format!("{} is not a folder", app.display_path(&d));
-            return reopen_with_error(app, widget, action, msg);
-        }
+        Ok(d) => d,
         Err(e) => return reopen_with_error(app, widget, action, e),
     };
-    let (moved, errors) = move_paths(app, paths, &dest);
-    finish_batch(app, &dest, &moved, &errors, "moved", "not moved");
+    // Whether it is a folder is asked in the same place job as the moves.
+    move_and_finish(app, paths, dest, Some((widget, action)));
 }
 
 /// A folder typed in the Move prompt as the explorer shows paths: relative to the project
@@ -1414,7 +1836,72 @@ fn typed_folder(app: &App, text: &str, from_root: &Path) -> PathBuf {
 /// Moves each path into `dest` (never over an existing name; one already in `dest` stays);
 /// tabs follow. `paths` come from `targets` (nested paths dropped). Returns the new paths and
 /// one message per failure. A path of another workspace root than `dest` is not moved.
-fn move_paths(app: &mut App, paths: Vec<PathBuf>, dest: &Path) -> (Vec<PathBuf>, Vec<String>) {
+/// `reopen`: the Move prompt, put back with "not a folder" when `dest` is none (asked in the
+/// same place job as the moves, D93).
+fn move_and_finish(
+    app: &mut App,
+    paths: Vec<PathBuf>,
+    dest: PathBuf,
+    reopen: Option<(DialogWidget, DialogAction)>,
+) {
+    let (todo, mut errors) = plan_moves(app, paths, &dest);
+    let fs = app.fs();
+    let d = dest.clone();
+    let check = reopen.is_some();
+    let what = op_job(app);
+    // Each moved path and the name it takes in `dest`.
+    let keys = todo
+        .iter()
+        .flat_map(|from| {
+            [
+                from.clone(),
+                dest.join(from.file_name().unwrap_or_default()),
+            ]
+        })
+        .collect();
+    crate::place_jobs::run_paths(
+        app,
+        keys,
+        what,
+        move || {
+            if check && !fs.is_dir(&d) {
+                return None;
+            }
+            Some(
+                todo.into_iter()
+                    .map(|from| {
+                        let r = fs.move_to(&from, &d);
+                        (from, r)
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        },
+        move |app, done, _| {
+            let Some(done) = done else {
+                let msg = app.tf("explorer.not_a_folder", &[("path", &shown(app, &dest))]);
+                if let Some((widget, action)) = reopen {
+                    reopen_with_error(app, widget, action, msg);
+                }
+                return;
+            };
+            let mut moved = Vec::new();
+            for (from, r) in done {
+                match r {
+                    Ok(to) => {
+                        retarget(app, &from, &to);
+                        moved.push(to);
+                    }
+                    Err(e) => errors.push(describe(app, &e)),
+                }
+            }
+            finish_batch(app, &dest, &moved, &errors, true);
+        },
+    );
+}
+
+/// The checks of a move into `dest`, before any file call: the paths to move and one message
+/// per path refused.
+fn plan_moves(app: &App, paths: Vec<PathBuf>, dest: &Path) -> (Vec<PathBuf>, Vec<String>) {
     let mut moved = Vec::new();
     let mut errors = Vec::new();
     let dest_root = root_for(app, dest);
@@ -1447,19 +1934,10 @@ fn move_paths(app: &mut App, paths: Vec<PathBuf>, dest: &Path) -> (Vec<PathBuf>,
             errors.push(e);
             continue;
         }
-        match vr_fs::ops::move_to(&from, dest) {
-            Ok(to) => {
-                retarget(app, &from, &to);
-                moved.push(to);
-            }
-            Err(e) => errors.push(describe(app, &e)),
-        }
+        moved.push(from);
     }
     (moved, errors)
 }
-
-pub const MOVE_TO_TRASH: &str = "Move to Trash";
-pub const CANCEL: &str = "Cancel";
 
 /// Paths shown in a confirmation before "and N more".
 const LIST_MAX: usize = 5;
@@ -1498,7 +1976,7 @@ pub(crate) fn targets(app: &App) -> (Vec<PathBuf>, bool) {
     let had_root = rows.iter().any(|r| r.depth == 0);
     let paths = rows
         .into_iter()
-        .filter(|r| r.depth > 0)
+        .filter(|r| r.depth > 0 && !r.reading)
         .map(|r| r.path.clone())
         .collect();
     (drop_nested(paths), had_root)
@@ -1506,13 +1984,9 @@ pub(crate) fn targets(app: &App) -> (Vec<PathBuf>, bool) {
 
 /// "a.txt, src/b.rs and 3 more".
 fn list(app: &App, paths: &[PathBuf]) -> String {
-    let mut names: Vec<String> = paths
-        .iter()
-        .take(LIST_MAX)
-        .map(|p| app.display_path(p))
-        .collect();
+    let mut names: Vec<String> = paths.iter().take(LIST_MAX).map(|p| shown(app, p)).collect();
     if paths.len() > LIST_MAX {
-        names.push(format!("and {} more", paths.len() - LIST_MAX));
+        names.push(app.tf("explorer.and_more", &[("n", &(paths.len() - LIST_MAX))]));
     }
     names.join(", ")
 }
@@ -1529,43 +2003,86 @@ fn tabs_under(app: &App, paths: &[PathBuf]) -> Vec<usize> {
         .collect()
 }
 
-/// Asks before moving the selection to the trash (D9); Cancel is the default button.
+/// The server's host as a notice may show it, in a remote window.
+pub(crate) fn host(app: &App) -> Option<String> {
+    app.remote().map(|r| host_label(&r.info().host))
+}
+
+/// Characters of a host name the delete dialog and its notices show.
+const HOST_MAX: usize = 64;
+
+/// A server-reported host as the delete dialog and its notices show it: made visible and cut
+/// to [`HOST_MAX`] characters, so a long name cannot push the meaning out of the title
+/// (CWE-451). The place keeps no validated ssh target yet (the connect flow, R28, adds it);
+/// until then this is the server's own word.
+pub(crate) fn host_label(raw: &str) -> String {
+    let shown = crate::ui::safe_text::sanitize(raw);
+    if shown.chars().count() <= HOST_MAX {
+        return shown;
+    }
+    let mut cut: String = shown.chars().take(HOST_MAX - 1).collect();
+    cut.push('…');
+    cut
+}
+
+/// Asks before moving the selection to the trash (D9), or in a remote window before deleting it
+/// permanently on the server (D35: no trash there); Cancel is the default button.
 fn delete(app: &mut App, _: CmdArgs) -> CmdResult {
     ensure_loaded(app);
     let (paths, had_root) = targets(app);
     if paths.is_empty() {
         if had_root {
-            app.warn(ROOT_REFUSED);
+            app.warn(app.t("explorer.root_refused"));
         }
         return Ok(());
     }
     let what = if paths.len() == 1 {
-        app.display_path(&paths[0])
+        shown(app, &paths[0])
     } else {
-        format!("{} items ({})", paths.len(), list(app, &paths))
+        app.tf(
+            "explorer.n_items",
+            &[("n", &paths.len()), ("list", &list(app, &paths))],
+        )
     };
-    let mut msg = format!("Move {what} to the trash?");
+    let host = host(app);
+    let mut msg = match &host {
+        // No trash on the server (D35): the words say it is gone for good.
+        Some(_) => app.tf("rexplorer.delete_ask", &[("what", &what)]),
+        None => app.tf("explorer.trash_ask", &[("what", &what)]),
+    };
     let unsaved: Vec<PathBuf> = tabs_under(app, &paths)
         .into_iter()
         .filter(|&i| app.docs[i].is_modified())
         .filter_map(|i| app.docs[i].path.clone())
         .collect();
     if !unsaved.is_empty() {
-        msg.push_str(&format!(
-            " Unsaved changes in {} go to the recovery folder first.",
-            list(app, &unsaved)
-        ));
+        msg.push_str(&app.tf("explorer.trash_unsaved", &[("list", &list(app, &unsaved))]));
     }
     if had_root {
-        msg.push_str(" (The project folder itself is not trashed.)");
+        msg.push_str(if host.is_some() {
+            app.t("rexplorer.delete_root_note")
+        } else {
+            app.t("explorer.trash_root_note")
+        });
     }
-    let mut dialog = ConfirmDialog::new("Delete", msg, &[MOVE_TO_TRASH, CANCEL]);
+    let mut dialog = match &host {
+        Some(h) => ConfirmDialog::new(
+            app.tf("rexplorer.delete_title", &[("host", h)]),
+            msg,
+            &[app.t("rexplorer.delete_button"), app.t("dialog.cancel")],
+        ),
+        None => ConfirmDialog::new(
+            app.t("explorer.delete_title"),
+            msg,
+            &[app.t("explorer.move_to_trash"), app.t("dialog.cancel")],
+        ),
+    };
     dialog.selected = 1;
     app.open_dialog(DialogWidget::Confirm(dialog), DialogAction::Trash(paths));
     Ok(())
 }
 
-/// Move to Trash: unsaved buffers of the paths go to recovery first (nothing is trashed
+/// Move to Trash (Delete Permanently in a remote window): unsaved buffers of the paths go to recovery first (nothing is trashed
 /// when that fails); then each path is trashed and reported on its own. `paths` come from
 /// `targets`, nested paths already dropped.
 pub fn answer_trash(app: &mut App, paths: &[PathBuf]) {
@@ -1585,7 +2102,41 @@ pub fn answer_trash(app: &mut App, paths: &[PathBuf]) {
             return;
         }
     };
-    let results = app.trash.trash(&checked);
+    // The tabs as they were when their edits went to recovery: one typed into after that is
+    // not closed by the answer (its newer text is in no file).
+    let snap: Vec<(u64, u64)> = open
+        .iter()
+        .filter_map(|&i| app.docs.get(i))
+        .map(|d| (d.id(), d.buffer.revision()))
+        .collect();
+    let host = host(app);
+    if host.is_some() {
+        // Permanent, after "Delete permanently on {host}?" (D35), on a place job (D93).
+        let fs = app.fs();
+        let what = op_job(app);
+        crate::place_jobs::run_paths(
+            app,
+            checked.clone(),
+            what,
+            move || fs.delete(&checked),
+            move |app, results, _| finish_trash(app, results, errors, kept, host, &snap),
+        );
+    } else {
+        let results = app.trash.trash(&checked);
+        finish_trash(app, results, errors, kept, host, &snap);
+    }
+}
+
+/// What a trash or delete did: tabs of what is gone close, the tree follows, one notice says
+/// what went and one names each failure.
+fn finish_trash(
+    app: &mut App,
+    results: vr_fs::BatchResult,
+    mut errors: Vec<String>,
+    kept: Vec<PathBuf>,
+    host: Option<String>,
+    snap: &[(u64, u64)],
+) {
     let mut done: Vec<PathBuf> = Vec::new();
     for (p, res) in results {
         match res {
@@ -1593,73 +2144,101 @@ pub fn answer_trash(app: &mut App, paths: &[PathBuf]) {
             Err(e) => errors.push(describe(app, &e)),
         }
     }
+    let mut edited = Vec::new();
     let mut close = tabs_under(app, &done);
     close.sort_unstable();
     for i in close.into_iter().rev() {
-        app.close_doc(i);
+        let d = &app.docs[i];
+        if d.is_modified() && !snap.contains(&(d.id(), d.buffer.revision())) {
+            let name = shown(app, d.path.as_deref().unwrap_or(Path::new("")));
+            app.docs[i].set_disk_state(vr_core::DiskState::DeletedOnDisk);
+            edited.push(name);
+        } else {
+            app.close_doc(i);
+        }
+    }
+    if !edited.is_empty() {
+        edited.reverse();
+        app.warn(app.tf("rfile.kept_deleted", &[("list", &edited.join(", "))]));
     }
     let refs: Vec<&Path> = done.iter().map(PathBuf::as_path).collect();
     refresh_after(app, &refs);
     if !done.is_empty() {
-        let mut msg = format!("moved {} to the trash", list(app, &done));
+        let mut msg = match &host {
+            Some(h) => app.tf(
+                "rexplorer.deleted",
+                &[("list", &list(app, &done)), ("host", h)],
+            ),
+            None => app.tf("explorer.trashed", &[("list", &list(app, &done))]),
+        };
         if !kept.is_empty() {
             let files: Vec<String> = kept.iter().map(|f| f.display().to_string()).collect();
-            msg.push_str(&format!("; unsaved changes kept in {}", files.join(", ")));
+            msg.push_str(&app.tf("explorer.trashed_kept", &[("files", &files.join(", "))]));
         }
         app.info(msg);
     }
     if !errors.is_empty() {
-        app.error(format!("not moved to the trash: {}", errors.join("; ")));
+        let errors = errors.join("; ");
+        app.error(match &host {
+            Some(h) => app.tf("rexplorer.not_deleted", &[("errors", &errors), ("host", h)]),
+            None => app.tf("explorer.not_trashed", &[("errors", &errors)]),
+        });
     }
 }
 
 /// A message for an operation error that names the paths (project-relative) and says what
 /// state things were left in.
 pub fn describe(app: &App, e: &vr_fs::FsOpError) -> String {
+    // Names and errors may come from a server (SEC-R10).
+    crate::ui::safe_text::sanitize(&describe_raw(app, e))
+}
+
+fn describe_raw(app: &App, e: &vr_fs::FsOpError) -> String {
     use vr_fs::FsOpError as E;
-    let p = |path: &Path| app.display_path(path);
+    let p = |path: &Path| shown(app, path);
     match e {
-        E::AlreadyExists(path) => format!("{} already exists; nothing was replaced", p(path)),
-        E::NotFound(path) => format!("{} does not exist (any more)", p(path)),
-        E::IntoItself { from, to } => {
-            format!("cannot move or copy {} into itself ({})", p(from), p(to))
-        }
-        E::NoFileName(path) => format!("{} has no file name", p(path)),
-        E::CrossDevice { from, to } => format!(
-            "{} and {} are on different file systems, so nothing was moved; copy it instead",
-            p(from),
-            p(to)
+        E::AlreadyExists(path) => app.tf("explorer.err_exists", &[("path", &p(path))]),
+        E::NotFound(path) => app.tf("explorer.err_not_found", &[("path", &p(path))]),
+        E::IntoItself { from, to } => app.tf(
+            "explorer.err_into_itself",
+            &[("from", &p(from)), ("to", &p(to))],
         ),
-        E::PartialCopy { to, source } => format!(
-            "copy stopped partway: {} is incomplete ({}); the original is untouched",
-            p(to),
-            describe(app, source)
+        E::NoFileName(path) => app.tf("explorer.no_file_name", &[("path", &p(path))]),
+        E::CrossDevice { from, to } => app.tf(
+            "explorer.err_cross_device",
+            &[("from", &p(from)), ("to", &p(to))],
         ),
-        E::InvalidName(name) => {
-            format!("invalid name {name:?}: use one name without '/' (not '.' or '..')")
-        }
-        E::OutsideRoot(path) => format!("{} is outside the project", path.display()),
-        E::TrashRefused { path, reason } => {
-            format!("{} was not moved to the trash: {reason}", p(path))
-        }
+        E::PartialCopy { to, source } => app.tf(
+            "explorer.err_partial_copy",
+            &[("to", &p(to)), ("error", &describe(app, source))],
+        ),
+        E::InvalidName(name) => app.tf(
+            "explorer.err_invalid_name",
+            &[("name", &format!("{name:?}"))],
+        ),
+        E::OutsideRoot(path) => app.tf("explorer.outside_project", &[("path", &path.display())]),
+        E::TrashRefused { path, reason } => app.tf(
+            "explorer.err_trash_refused",
+            &[("path", &p(path)), ("reason", &reason)],
+        ),
         E::LeftAt {
             path,
             intended,
             source,
-        } => format!(
-            "the file is safe but was left at {}; renaming it to {} failed: {}",
-            p(path),
-            p(intended),
-            describe(app, source)
+        } => app.tf(
+            "explorer.err_left_at",
+            &[
+                ("path", &p(path)),
+                ("intended", &p(intended)),
+                ("error", &describe(app, source)),
+            ],
         ),
-        E::BothNamesLeft { from, to, source } => format!(
-            "the file now has both names, {} and {}; nothing was deleted (removing {} failed: {source})",
-            p(from),
-            p(to),
-            p(from)
+        E::BothNamesLeft { from, to, source } => app.tf(
+            "explorer.err_both_names",
+            &[("from", &p(from)), ("to", &p(to)), ("error", &source)],
         ),
         E::Io { path, source } => format!("{}: {source}", p(path)),
-        E::Trash(msg) => format!("trash failed: {msg}"),
+        E::Trash(msg) => app.tf("explorer.err_trash", &[("error", &msg)]),
     }
 }
 
@@ -1677,7 +2256,7 @@ fn reveal(app: &mut App, _: CmdArgs) -> CmdResult {
 pub fn reveal_path(app: &mut App, path: &Path) {
     let root = root_for(app, path);
     if !path.starts_with(&root) {
-        let msg = format!("{} is outside the project", path.display());
+        let msg = app.tf("explorer.outside_project", &[("path", &path.display())]);
         app.info(msg);
         return;
     }
@@ -1723,7 +2302,7 @@ fn listed(app: &App, dir: &Path, child: &Path) -> bool {
 
 /// Why `path` has no row, and how to show it (reveal never turns a filter off itself).
 fn not_shown_reason(app: &App, path: &Path) -> String {
-    let rel = app.display_path(path);
+    let rel = shown(app, path);
     let names: Vec<String> = path
         .strip_prefix(root_for(app, path))
         .unwrap_or(path)
@@ -1732,24 +2311,24 @@ fn not_shown_reason(app: &App, path: &Path) -> String {
         .collect();
     let how = |cmd: &str| {
         if app.display_key(cmd).is_none() {
-            format!("the command {cmd}")
+            app.tf("explorer.the_command", &[("cmd", &cmd)])
         } else {
             app.key_hint(cmd)
         }
     };
     if names.iter().any(|n| n == ".git") {
-        format!("{rel} is inside .git, which the explorer never lists")
-    } else if path.symlink_metadata().is_err() {
-        format!("{rel} is not on disk, so the explorer has no row for it")
+        app.tf("explorer.nr_git", &[("path", &rel)])
+    } else if !app.is_remote() && path.symlink_metadata().is_err() {
+        app.tf("explorer.nr_missing", &[("path", &rel)])
     } else if !app.explorer.tree.show_hidden() && names.iter().any(|n| n.starts_with('.')) {
-        format!(
-            "{rel} is hidden in the explorer (hidden files are off); show them with {}",
-            how("explorer.toggle_hidden")
+        app.tf(
+            "explorer.nr_hidden",
+            &[("path", &rel), ("how", &how("explorer.toggle_hidden"))],
         )
     } else {
-        format!(
-            "{rel} is hidden in the explorer (ignored by .gitignore); show ignored files with {}",
-            how("explorer.toggle_ignored")
+        app.tf(
+            "explorer.nr_ignored",
+            &[("path", &rel), ("how", &how("explorer.toggle_ignored"))],
         )
     }
 }
@@ -1761,9 +2340,9 @@ fn toggle_ignored(app: &mut App, _: CmdArgs) -> CmdResult {
     app.explorer.tree.set_show_ignored(on);
     app.explorer.reload_all();
     app.info(if on {
-        "explorer: ignored files shown (marked ·)"
+        app.t("explorer.ignored_shown")
     } else {
-        "explorer: ignored files hidden"
+        app.t("explorer.ignored_hidden")
     });
     Ok(())
 }
@@ -1775,6 +2354,10 @@ pub fn folder_under_cursor(app: &App) -> Option<PathBuf> {
     if row.kind != NodeKind::Dir || row.missing {
         return None;
     }
+    if app.is_remote() {
+        // No local canonicalize: the server path as listed (its helper confines the search).
+        return super::search::in_workspace(app, &row.path).then(|| row.path.clone());
+    }
     let canon = row.path.canonicalize().ok()?;
     // A child of an expanded link can resolve outside the workspace.
     super::search::in_workspace(app, &canon).then_some(canon)
@@ -1784,7 +2367,7 @@ fn folder_search(app: &mut App, replace: bool) -> CmdResult {
     ensure_loaded(app);
     match folder_under_cursor(app) {
         Some(f) => super::search::open_folder(app, &f, replace),
-        None => app.info("Select a folder in the explorer first"),
+        None => app.info(app.t("explorer.select_folder")),
     }
     Ok(())
 }
@@ -1806,9 +2389,9 @@ fn toggle_hidden(app: &mut App, _: CmdArgs) -> CmdResult {
     app.explorer.tree.set_show_hidden(on);
     app.explorer.reload_all();
     app.info(if on {
-        "explorer: hidden files shown"
+        app.t("explorer.hidden_shown")
     } else {
-        "explorer: hidden files hidden"
+        app.t("explorer.hidden_hidden")
     });
     Ok(())
 }
@@ -1863,12 +2446,21 @@ pub fn is_leftover(path: &Path) -> bool {
 /// Names leftover files in `dir` that no notice named yet (D76.4). They may hold the only
 /// copy of someone's data, so they are never deleted automatically.
 fn report_leftovers(app: &mut App, dir: &Path) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
+    let entries: Vec<PathBuf> = if app.explorer.is_remote() {
+        // The listing just read from the server; never this disk (SEC-R8).
+        app.explorer
+            .children
+            .get(dir)
+            .map(|nodes| nodes.iter().map(|n| n.path.clone()).collect())
+            .unwrap_or_default()
+    } else {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        entries.filter_map(Result::ok).map(|e| e.path()).collect()
     };
     let mut found: Vec<PathBuf> = entries
-        .filter_map(Result::ok)
-        .map(|e| e.path())
+        .into_iter()
         .filter(|p| is_leftover(p) && !app.explorer.reported_leftovers.contains(p))
         .collect();
     if found.is_empty() {

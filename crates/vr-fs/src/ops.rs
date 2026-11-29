@@ -12,6 +12,8 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use vr_core::fence;
+
 #[derive(Debug, thiserror::Error)]
 pub enum FsOpError {
     #[error("{0} already exists")]
@@ -97,6 +99,14 @@ fn exists(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok()
 }
 
+/// The remote fence (SEC-R8) for an entry an operation acts on: the path as given and, while
+/// armed, its folder resolved (`fence::check_resolved_parent`), so a symlinked folder beneath
+/// an allowed directory cannot carry the operation out of it while links themselves are
+/// still renamed, moved, copied and trashed as links. Runs first, so a refusal touches nothing.
+fn fenced(path: &Path) -> Result<(), FsOpError> {
+    fence::check_resolved_parent(path).map_err(io_err(path))
+}
+
 fn ensure_present(path: &Path) -> Result<(), FsOpError> {
     if !exists(path) {
         return Err(FsOpError::NotFound(path.to_path_buf()));
@@ -160,6 +170,7 @@ fn normalize(p: &Path) -> PathBuf {
 /// Overwrite: never — `O_CREAT|O_EXCL` fails atomically if `path` exists,
 /// including a dangling symlink.
 pub fn create_file(path: &Path) -> Result<(), FsOpError> {
+    fenced(path)?;
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent).map_err(io_err(parent))?;
     }
@@ -170,6 +181,7 @@ pub fn create_file(path: &Path) -> Result<(), FsOpError> {
 /// Creates a directory (and missing parents).
 /// Overwrite: never — the last `mkdir` fails atomically if `path` exists.
 pub fn create_dir(path: &Path) -> Result<(), FsOpError> {
+    fenced(path)?;
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent).map_err(io_err(parent))?;
     }
@@ -183,6 +195,8 @@ pub fn create_dir(path: &Path) -> Result<(), FsOpError> {
 /// filesystems without `RENAME_NOREPLACE`, where only an empty directory
 /// created in a microsecond window could be replaced.
 pub fn rename(from: &Path, to: &Path) -> Result<(), FsOpError> {
+    fenced(from)?;
+    fenced(to)?;
     ensure_present(from)?;
     if from == to {
         return Ok(());
@@ -202,6 +216,8 @@ pub fn rename(from: &Path, to: &Path) -> Result<(), FsOpError> {
 /// existing directory is refused before anything is written.
 /// A failure after `to` was created returns `PartialCopy { to }`.
 pub fn copy(from: &Path, to: &Path) -> Result<(), FsOpError> {
+    fenced(from)?;
+    fenced(to)?;
     ensure_present(from)?;
     refuse_into_itself(from, to)?;
     match copy_entry(from, to) {
@@ -219,6 +235,11 @@ pub fn copy(from: &Path, to: &Path) -> Result<(), FsOpError> {
 /// Overwrite: never — same guarantee as `rename`. Across filesystems it
 /// returns `CrossDevice` and leaves everything as it was (D24).
 pub fn move_to(from: &Path, dest_dir: &Path) -> Result<PathBuf, FsOpError> {
+    fenced(from)?;
+    // The destination entry, so a `dest_dir` that is itself a link is resolved too.
+    if let Some(name) = from.file_name() {
+        fenced(&dest_dir.join(name))?;
+    }
     ensure_present(from)?;
     let name = from
         .file_name()
@@ -256,6 +277,7 @@ impl Trash for SystemTrash {
 }
 
 fn trash_one(path: &Path) -> Result<(), FsOpError> {
+    fenced(path)?;
     ensure_present(path)?;
     #[cfg(all(unix, not(target_os = "macos")))]
     if let Some(dir) = home_trash_dir() {
@@ -326,6 +348,7 @@ impl FakeTrash {
     }
 
     fn trash_one(&self, path: &Path) -> Result<(), FsOpError> {
+        fenced(path)?;
         ensure_present(path)?;
         fs::create_dir_all(&self.holding_dir).map_err(io_err(&self.holding_dir))?;
         let mut trashed = self

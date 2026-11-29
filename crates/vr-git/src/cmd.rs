@@ -9,15 +9,17 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use rustix::process::Pid;
 
+use crate::exec::{GitExec, PathProbe, canonicalize_local, probe_local};
+use crate::read_commands::check_os_args;
 use crate::{GitError, Result};
 
 /// Limits and environment of the git runner.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Options {
     /// Wall-clock limit of an automatic read (gutter, inline blame, branch).
     pub timeout: Duration,
@@ -31,6 +33,24 @@ pub struct Options {
     pub max_concurrent: usize,
     /// Environment git starts from (filtered, see [`child_env`]); `None` = this process's.
     pub env: Option<Vec<(OsString, OsString)>>,
+    /// Where git runs and paths are probed; `None` = a [`LocalRunner`] built from these
+    /// options (today's behaviour). One exec per [`crate::Repo`]: [`crate::Repo::shutdown`] (and
+    /// dropping its [`crate::GitWorker`]) calls [`GitExec::shutdown`] on it.
+    pub exec: Option<Arc<dyn GitExec>>,
+}
+
+impl std::fmt::Debug for Options {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Options")
+            .field("timeout", &self.timeout)
+            .field("user_timeout", &self.user_timeout)
+            .field("max_output", &self.max_output)
+            .field("max_file", &self.max_file)
+            .field("max_concurrent", &self.max_concurrent)
+            .field("env", &self.env.as_ref().map(Vec::len))
+            .field("exec", &self.exec.is_some())
+            .finish()
+    }
 }
 
 impl Default for Options {
@@ -42,6 +62,7 @@ impl Default for Options {
             max_file: 8 << 20,
             max_concurrent: 2,
             env: None,
+            exec: None,
         }
     }
 }
@@ -85,7 +106,7 @@ const TTY_HINT_ENV: &[&str] = &["GPG_AGENT_INFO", "PINENTRY_USER_DATA"];
 
 /// Config forced on every command: nothing config-driven runs (SEC-3) and output keeps the
 /// machine shape the parsers expect whatever the user's config says (SEC-4).
-const FIXED_CONFIG: &[(&str, &str)] = &[
+pub const FIXED_CONFIG: &[(&str, &str)] = &[
     ("core.fsmonitor", "false"),
     ("core.hooksPath", "/dev/null"),
     ("core.pager", "cat"),
@@ -115,14 +136,26 @@ const FIXED_CONFIG: &[(&str, &str)] = &[
     ("log.showRoot", "true"),
 ];
 
-/// Drivers (`filter.<d>.*`, `diff.<d>.*`) whose program keys are blanked on every command.
-const DRIVER_KEYS: &str = r"^(filter|diff)\..+\.(clean|smudge|process|textconv|command)$";
+/// Drivers (`filter.<d>.*`, `diff.<d>.*`) whose program keys are blanked on every command, and
+/// `blame.ignoreRevsFile` (see [`IGNORE_REVS_KEY`]).
+const DRIVER_KEYS: &str =
+    r"^((filter|diff)\..+\.(clean|smudge|process|textconv|command)|blame\.ignorerevsfile)$";
+
+/// `blame.ignoreRevsFile` names a file git reads (and echoes a line of in an error), so a
+/// hostile repo could point it at any file the user can read. The forced empty value does not
+/// undo it: git keeps the values in a sorted list and applies the empty "reset" before the path.
+/// Every `blame` therefore gets `--no-ignore-revs-file`, which clears the list, on any git that
+/// has the option (2.23, the first git that reads the key at all); it never depends on the
+/// cached driver probe, which does not track included config files. Older git rejects the
+/// option and does not read the key, so it is left out there.
+const IGNORE_REVS_KEY: &[u8] = b"blame.ignorerevsfile";
+const NO_IGNORE_REVS: &str = "--no-ignore-revs-file";
 
 const STDERR_CAP: usize = 64 << 10;
 
 /// Output of one git command.
-#[derive(Debug)]
-pub(crate) struct Output {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Output {
     pub code: i32,
     pub stdout: Vec<u8>,
     pub stderr: String,
@@ -130,7 +163,7 @@ pub(crate) struct Output {
 
 /// How long and how much one call may take.
 #[derive(Debug, Clone)]
-pub(crate) struct Limits {
+pub struct Limits {
     pub timeout: Duration,
     pub max_output: usize,
     /// Once set, the running git is killed (with its group) and the call ends with
@@ -165,6 +198,12 @@ struct Live {
 
 struct Drivers {
     stamp: ConfigStamp,
+    forced: Forced,
+}
+
+/// What the driver-list read found: the extra config to force.
+#[derive(Clone, Default)]
+struct Forced {
     config: Vec<(OsString, OsString)>,
 }
 
@@ -173,71 +212,61 @@ struct Inner {
     env: Vec<(OsString, OsString)>,
     opts: Options,
     slots: Slots,
-    /// Process groups of the running gits, killed by [`Git::shutdown`].
+    /// Process groups of the running gits, killed by [`LocalRunner::shutdown`].
     live: Mutex<Live>,
     drivers: Mutex<Option<Drivers>>,
+    /// Whether this git has `blame --no-ignore-revs-file` (read once, from `git --version`).
+    has_no_ignore_revs: OnceLock<bool>,
     /// Config files watched for driver changes (filled once the repo is known).
     config_files: Mutex<Vec<PathBuf>>,
 }
 
-/// The git runner of one repo (cheap to clone).
+/// The hardened local git runner (cheap to clone): every vr-git read on this machine goes
+/// through it, and the remote helper runs forwarded reads through the same code (SEC-R22).
 #[derive(Clone)]
-pub(crate) struct Git {
+pub struct LocalRunner {
     inner: Arc<Inner>,
 }
 
-impl Git {
-    pub fn new(opts: Options) -> Result<Git> {
+impl std::fmt::Debug for LocalRunner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LocalRunner")
+            .field("exe", &self.inner.exe)
+            .finish()
+    }
+}
+
+impl LocalRunner {
+    /// Find `git` (absolute `PATH` entries only) in `opts.env` (or this process's environment)
+    /// and keep the filtered child environment. `opts.exec` is ignored: this is the runner.
+    pub fn new(opts: Options) -> Result<LocalRunner> {
         let base: Vec<(OsString, OsString)> = match &opts.env {
             Some(env) => env.clone(),
             None => std::env::vars_os().collect(),
         };
         let exe = find_git(&base).ok_or(GitError::GitNotFound)?;
         let env = child_env(&base);
-        Ok(Git {
+        Ok(LocalRunner {
             inner: Arc::new(Inner {
                 exe,
                 env,
-                opts,
+                opts: Options { exec: None, ..opts },
                 slots: Slots::default(),
                 live: Mutex::new(Live::default()),
                 drivers: Mutex::new(None),
                 config_files: Mutex::new(Vec::new()),
+                has_no_ignore_revs: OnceLock::new(),
             }),
         })
     }
 
-    pub fn opts(&self) -> &Options {
+    pub fn options(&self) -> &Options {
         &self.inner.opts
     }
 
-    pub fn auto(&self) -> Limits {
-        Limits::new(self.inner.opts.timeout, self.inner.opts.max_output)
-    }
-
-    pub fn user(&self) -> Limits {
-        Limits::new(self.inner.opts.user_timeout, self.inner.opts.max_output)
-    }
-
-    /// [`Git::user`] limits, stopped once `cancel` is set.
-    pub fn user_cancellable(&self, cancel: Arc<AtomicBool>) -> Limits {
-        Limits {
-            cancel: Some(cancel),
-            ..self.user()
-        }
-    }
-
-    /// Kill every running git of this repo (all clones of the handle) with its process group,
-    /// and refuse later runs with [`GitError::ShutDown`].
-    pub fn shutdown(&self) {
-        let mut live = self.inner.live.lock().unwrap();
-        live.closed = true;
-        for &pid in &live.groups {
-            kill_group(pid);
-        }
-    }
-
-    /// Remember which config files may define drivers, once the repo's git dirs are known.
+    /// Remember which config files may define drivers, once the repo's git dirs are known, so
+    /// the driver list is read again only when one of them changes. Without it the list is
+    /// read before every command (safe, one extra `git config` per call).
     pub fn watch_config(&self, git_dir: &Path, common_dir: &Path) {
         let mut files = vec![common_dir.join("config"), git_dir.join("config.worktree")];
         let get = |k: &str| {
@@ -262,48 +291,18 @@ impl Git {
         *self.inner.drivers.lock().unwrap() = None;
     }
 
-    /// Run git in `cwd`; a non-zero exit is returned in [`Output::code`], not as an error.
-    pub fn run(
-        &self,
-        cwd: &Path,
-        args: &[&OsStr],
-        stdin: Option<&[u8]>,
-        lim: Limits,
-    ) -> Result<Output> {
-        // Only reads run, so the driver programs are always blanked.
-        let drivers = self.driver_config(cwd)?;
-        self.spawn(cwd, args, stdin, lim, &drivers)
-    }
-
-    /// Like [`Git::run`] but a non-zero exit becomes [`GitError::Failed`].
-    pub fn run_ok(
-        &self,
-        cwd: &Path,
-        args: &[&OsStr],
-        stdin: Option<&[u8]>,
-        lim: Limits,
-    ) -> Result<Vec<u8>> {
-        let out = self.run(cwd, args, stdin, lim)?;
-        if out.code != 0 {
-            return Err(GitError::Failed {
-                cmd: cmd_name(args),
-                code: out.code,
-                stderr: out.stderr,
-            });
-        }
-        Ok(out.stdout)
-    }
-
     /// Blank the program keys of every configured filter/diff driver. An empty
     /// `filter.<d>.process` / `clean` / `smudge` makes git skip the driver, and `required=false`
-    /// keeps a required one from failing the read (proved by the hostile-config tests).
-    fn driver_config(&self, cwd: &Path) -> Result<Vec<(OsString, OsString)>> {
+    /// keeps a required one from failing the read (proved by the hostile-config tests). The read
+    /// runs under the caller's limits (its timeout, at most the runner's, and its cancel flag),
+    /// so a hung git cannot hold a call longer than the caller asked for.
+    fn driver_config(&self, cwd: &Path, call: &Limits) -> Result<Forced> {
         let stamp = self.config_stamp();
         if let Some(d) = self.inner.drivers.lock().unwrap().as_ref()
             && !stamp.is_empty()
             && d.stamp == stamp
         {
-            return Ok(d.config.clone());
+            return Ok(d.forced.clone());
         }
         let args: [&OsStr; 4] = [
             "config".as_ref(),
@@ -311,7 +310,14 @@ impl Git {
             "--get-regexp".as_ref(),
             DRIVER_KEYS.as_ref(),
         ];
-        let out = self.spawn(cwd, &args, None, self.auto(), &[])?;
+        let lim = Limits {
+            cancel: call.cancel.clone(),
+            ..Limits::new(
+                self.inner.opts.timeout.min(call.timeout),
+                self.inner.opts.max_output,
+            )
+        };
+        let out = self.spawn(cwd, &args, None, lim, &[])?;
         // Exit 1 = no such key; anything else unexpected is an error rather than an unprotected run.
         if out.code != 0 && out.code != 1 {
             return Err(GitError::Failed {
@@ -324,6 +330,10 @@ impl Git {
         let mut seen: Vec<Vec<u8>> = Vec::new();
         for rec in out.stdout.split(|&b| b == 0).filter(|r| !r.is_empty()) {
             let key = rec.split(|&b| b == b'\n').next().unwrap_or_default();
+            if key.eq_ignore_ascii_case(IGNORE_REVS_KEY) {
+                // Cleared on every blame by [`NO_IGNORE_REVS`], not by the probe.
+                continue;
+            }
             let Some(first) = key.iter().position(|&b| b == b'.') else {
                 continue;
             };
@@ -353,11 +363,48 @@ impl Git {
             }
             seen.push(section_and_name);
         }
+        let forced = Forced { config };
         *self.inner.drivers.lock().unwrap() = Some(Drivers {
             stamp,
-            config: config.clone(),
+            forced: forced.clone(),
         });
-        Ok(config)
+        Ok(forced)
+    }
+
+    /// Whether this git knows `blame --no-ignore-revs-file` (2.23+), read once. An unreadable
+    /// version counts as supported: a blame that fails is safer than one that reads the file.
+    fn supports_no_ignore_revs(&self, cwd: &Path, call: &Limits) -> bool {
+        if let Some(v) = self.inner.has_no_ignore_revs.get() {
+            return *v;
+        }
+        let lim = Limits {
+            cancel: call.cancel.clone(),
+            ..Limits::new(
+                self.inner.opts.timeout.min(call.timeout),
+                self.inner.opts.max_output,
+            )
+        };
+        let args: [&OsStr; 1] = ["--version".as_ref()];
+        let Ok(out) = self.spawn(cwd, &args, None, lim, &[]) else {
+            return true;
+        };
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut nums = text
+            .trim()
+            .strip_prefix("git version ")
+            .unwrap_or_default()
+            .split('.')
+            .map(|p| {
+                p.chars()
+                    .take_while(char::is_ascii_digit)
+                    .collect::<String>()
+            })
+            .map(|p| p.parse::<u32>().ok());
+        let ok = match (nums.next().flatten(), nums.next().flatten()) {
+            (Some(major), Some(minor)) => (major, minor) >= (2, 23),
+            _ => true,
+        };
+        *self.inner.has_no_ignore_revs.get_or_init(|| ok)
     }
 
     fn config_stamp(&self) -> ConfigStamp {
@@ -380,6 +427,8 @@ impl Git {
         lim: Limits,
         drivers: &[(OsString, OsString)],
     ) -> Result<Output> {
+        // The one local spawn: a remote window's path never becomes a local git's cwd (SEC-R8).
+        vr_core::fence::check(cwd)?;
         let _slot = self.acquire();
         if cancelled(&lim) {
             return Err(GitError::Superseded);
@@ -549,6 +598,69 @@ impl Git {
     }
 }
 
+impl GitExec for LocalRunner {
+    /// Run git in `cwd`; a non-zero exit is returned in [`Output::code`], not as an error.
+    /// `args` must pass [`crate::check_args`] (refused with [`GitError::Refused`]), and `cwd` must pass
+    /// the fence (SEC-R8) before anything on disk is read.
+    fn run(
+        &self,
+        cwd: &Path,
+        args: &[&OsStr],
+        stdin: Option<&[u8]>,
+        lim: &Limits,
+    ) -> Result<Output> {
+        check_os_args(args)?;
+        vr_core::fence::check(cwd)?;
+        let started = Instant::now();
+        // Only reads run, so the driver programs are always blanked.
+        let forced = self.driver_config(cwd, lim).map_err(|e| match e {
+            GitError::Timeout(_) => GitError::Timeout(cmd_name(args)),
+            e => e,
+        })?;
+        // One deadline for both: the driver-list read used part of the caller's time.
+        let left = lim.timeout.saturating_sub(started.elapsed());
+        if left.is_zero() {
+            return Err(GitError::Timeout(cmd_name(args)));
+        }
+        let lim = Limits {
+            timeout: left,
+            ..lim.clone()
+        };
+        let with_flag: Vec<&OsStr>;
+        let args = match args.split_first() {
+            Some((&sub, rest))
+                if sub == OsStr::new("blame") && self.supports_no_ignore_revs(cwd, &lim) =>
+            {
+                with_flag = [sub, OsStr::new(NO_IGNORE_REVS)]
+                    .into_iter()
+                    .chain(rest.iter().copied())
+                    .collect();
+                &with_flag[..]
+            }
+            _ => args,
+        };
+        self.spawn(cwd, args, stdin, lim, &forced.config)
+    }
+
+    fn probe(&self, paths: &[&Path]) -> Vec<Option<PathProbe>> {
+        paths.iter().map(|p| probe_local(p)).collect()
+    }
+
+    fn canonicalize(&self, p: &Path) -> Option<PathBuf> {
+        canonicalize_local(p)
+    }
+
+    /// Kill every running git of this runner (all clones of the handle) with its process
+    /// group, and refuse later runs with [`GitError::ShutDown`].
+    fn shutdown(&self) {
+        let mut live = self.inner.live.lock().unwrap();
+        live.closed = true;
+        for &pid in &live.groups {
+            kill_group(pid);
+        }
+    }
+}
+
 struct SlotGuard<'a>(&'a Slots);
 
 impl Drop for SlotGuard<'_> {
@@ -575,7 +687,7 @@ fn join_key(section_and_name: &[u8], key: &str) -> OsString {
     OsString::from_vec(v)
 }
 
-fn cmd_name(args: &[&OsStr]) -> String {
+pub(crate) fn cmd_name(args: &[&OsStr]) -> String {
     args.first()
         .map(|a| a.to_string_lossy().into_owned())
         .unwrap_or_default()

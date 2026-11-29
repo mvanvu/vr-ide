@@ -137,6 +137,9 @@ pub enum TermStatus {
     Running,
     /// The child was reaped. A signal death reports `128 + signal`, as shells do.
     Exited(i32),
+    /// The link to a PTY elsewhere (`Terminal::attach`) dropped: the program's end is unknown and
+    /// nothing more reaches it. The screen keeps what it last showed.
+    ConnectionLost,
 }
 
 /// What to run and how big the terminal starts.
@@ -161,6 +164,10 @@ pub struct SpawnOptions {
 pub enum TermError {
     #[error("working directory {0} is not a directory")]
     BadCwd(PathBuf),
+    /// The working directory is refused by the remote fence (`vr_core::fence`); the path is not
+    /// shown, it may come from the server.
+    #[error("working directory refused: {0}")]
+    Fenced(std::io::Error),
     #[error("could not open a pty: {0}")]
     Pty(String),
     #[error("could not start {shell}: {reason}")]
@@ -186,6 +193,10 @@ pub struct SpawnExtras {
     pub attention: bool,
     /// Inherited variables the child must not get.
     pub env_remove: Vec<OsString>,
+    /// The program hosts programs of its own that share its process group here (ssh, `docker
+    /// exec -it`): one of those leaving the alternate screen is not the program quitting, so the
+    /// first key after it drops the kept screen, as for vim in a local shell.
+    pub hosts_programs: bool,
 }
 
 /// The marker is a secret of the session (whoever knows it can fake the event), so debug
@@ -195,6 +206,7 @@ impl std::fmt::Debug for SpawnExtras {
         f.debug_struct("SpawnExtras")
             .field("marker", &self.marker.as_ref().map(|_| ".."))
             .field("env_remove", &self.env_remove)
+            .field("hosts_programs", &self.hosts_programs)
             .finish()
     }
 }

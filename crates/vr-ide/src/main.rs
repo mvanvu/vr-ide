@@ -6,14 +6,14 @@ use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use vr_ide::app::App;
 use vr_ide::frontend::{self, Crossterm, Frontend, restore_terminal};
-use vr_ide::{cli, clipboard, event_loop, recovery, session, ui};
+use vr_ide::{cli, clipboard, detach, event_loop, recovery, session, ui};
 
 fn main() -> Result<()> {
     let mut argv = std::env::args_os();
     let argv0 = argv.next().unwrap_or_default();
     let mut args: Vec<_> = argv.collect();
-    // An account's login launcher (claude's `$BROWSER`, SEC-34): known by its own name, before
-    // everything else; under that name the editor never starts.
+    // A login launcher left by an earlier version (a claude it started runs `$BROWSER <url>`):
+    // known by its own name, before everything else; under that name the editor never starts.
     match cli::login_launcher(&argv0, &args) {
         cli::LauncherCall::No => {}
         cli::LauncherCall::Refused => {
@@ -24,14 +24,6 @@ fn main() -> Result<()> {
             let code = vr_ide::ai::login::run_launcher(&l.state, &l.tool, &l.account, &l.target);
             std::process::exit(code);
         }
-    }
-    // The login window process the launcher starts: the same place, before any terminal setup.
-    if let Some((tool, account, url)) = cli::login_window(&args) {
-        std::process::exit(vr_ide::ai::login::run_helper(&tool, &account, &url));
-    }
-    if args.first().is_some_and(|a| a == cli::LOGIN_WINDOW_FLAG) {
-        eprintln!("usage: vr-ide --login-window <tool> <account> <url>");
-        std::process::exit(2);
     }
     // claude's statusLine helper (SEC-23): before the panic hook, session, config and terminal.
     if let Some(report) = cli::ai_statusline(&args) {
@@ -62,14 +54,24 @@ fn main() -> Result<()> {
             std::process::exit(2);
         }
     }
-    // Every editor form takes `--tui`; the helper forms above never open a window.
+    // The window process a launcher started (D95): it reports to the launcher until it shows.
+    let detached = detach::take_child_flag(&mut args);
+    if detached {
+        detach::become_child(vr_config::state_dir().join(detach::LOG_NAME));
+    }
+    // Every editor form takes `--tui` and `--foreground`; the helper forms above never open a
+    // window.
     let tui_flag = cli::take_tui_flag(&mut args);
+    let foreground = detach::take_foreground_flag(&mut args);
     let ui = cli::choose_ui(
         tui_flag,
         cfg!(feature = "window"),
         cli::display_available(|k| std::env::var_os(k)),
     );
-    let window = ui == cli::Ui::Window;
+    let mut window = ui == cli::Ui::Window;
+    if detached && !window {
+        detach::start_error("no display to open the window on");
+    }
     let launch = match cli::resolve(&args, &std::env::current_dir()?) {
         Ok(l) => l,
         Err(e) => {
@@ -77,12 +79,51 @@ fn main() -> Result<()> {
             std::process::exit(2);
         }
     };
+    // Bad arguments are reported above, in the terminal; from here the window runs in a
+    // process of its own and this one returns the prompt once the window shows (D95).
+    let smoke = std::env::var_os("VR_IDE_EXIT_AFTER_FIRST_FRAME").is_some();
+    if !detached && detach::wanted(window, foreground, smoke, detach::on_terminal()) {
+        match leave_terminal(&args) {
+            Ok(()) => {}
+            Err(e) => {
+                eprintln!("vr-ide: {e}; running in the terminal instead");
+                window = false;
+            }
+        }
+    }
+    // The display connection comes before the session lock and restore: a display that does
+    // not answer (a stale DISPLAY under ssh or tmux) is a start error before any terminal or
+    // saved AI conversation is resumed, so the terminal UI that takes over resumes them once.
+    #[cfg(feature = "window")]
+    let mut display = None;
+    #[cfg(feature = "window")]
+    if window {
+        match vr_window::app::connect() {
+            Ok(d) => display = Some(d),
+            Err(e) if detached => detach::start_error(&e.to_string()),
+            Err(e) => {
+                eprintln!("vr-ide: {e}; running in the terminal instead");
+                window = false;
+            }
+        }
+    }
 
     if window {
         // The window draws any colour, whatever COLORTERM the launcher had.
         vr_ide::theme::ColorDepth::use_true_color();
     }
     recovery::install_panic_hook(vr_config::state_dir().join("recovery"), restore_if_entered);
+    // SEC-T7: old team copies go only at start, on a detached thread (start never waits on
+    // its /proc scan); a copy named in a running process's `--plugin-dir` stays.
+    drop(vr_ide::ai::team::cleanup_at_start(&vr_config::state_dir()));
+    // A5: a launch without a terminal (the desktop icon) has the session's PATH; the login
+    // shell's is read meanwhile, for the agents. A terminal launch, the window process it
+    // detached included (W1 detaches only from a terminal), keeps the terminal's PATH.
+    let login_path = vr_ide::ai::spawn::LoginPath::for_launch(
+        detach::is_child() || detach::on_terminal(),
+        std::env::var_os("SHELL"),
+        session::home_dir(),
+    );
 
     let cli::Launch {
         workspace,
@@ -92,7 +133,7 @@ fn main() -> Result<()> {
     } = launch;
     // `--session` only (D2): lock and read the saved session, which names the roots.
     let (workspace, restore) = if keep_session {
-        let started = session::start(&vr_config::state_dir(), &workspace.primary().path);
+        let started = session::start(&vr_config::state_dir());
         (started.workspace, Some(started.restore))
     } else {
         (workspace, None)
@@ -104,12 +145,13 @@ fn main() -> Result<()> {
         clipboard::system()
     };
     let (mut app, warnings) = App::load_workspace(workspace, clipboard);
+    app.ai.login_path = login_path;
     if !window {
         enter_terminal(&app)?;
     }
     app.report_config(warnings);
     for n in notices {
-        app.warn(n);
+        app.warn(n.message(app.lang()));
     }
     app.start_watcher();
     if let Some(restore) = restore {
@@ -124,9 +166,9 @@ fn main() -> Result<()> {
     }
 
     #[cfg(feature = "window")]
-    if window {
+    if let Some(display) = display {
         let recovery_dir = vr_config::state_dir().join("recovery");
-        match vr_ide::window_frontend::run(&mut app, &recovery_dir) {
+        match vr_ide::window_frontend::run(display, &mut app, &recovery_dir) {
             Ok(run) => {
                 return event_loop::exit_with(
                     run.result,
@@ -137,6 +179,8 @@ fn main() -> Result<()> {
                     vr_ide::commands::search::EXIT_WAIT,
                 );
             }
+            // The launcher, still in the terminal, runs the terminal UI instead.
+            Err(e) if detach::is_child() => detach::start_error(&e.to_string()),
             Err(e) => {
                 eprintln!("vr-ide: {e}; running in the terminal instead");
                 app.clipboard = clipboard::system();
@@ -156,6 +200,27 @@ fn main() -> Result<()> {
         &mut restore_if_entered,
         vr_ide::commands::search::EXIT_WAIT,
     )
+}
+
+/// Starts the window in a process of its own session and waits until it shows: then this
+/// process exits 0 (the prompt is back). `Err`: the window could not start (the caller runs
+/// the terminal UI). A window process that ends before showing ends this one with its status.
+fn leave_terminal(args: &[std::ffi::OsString]) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| format!("cannot find vr-ide's own path: {e}"))?;
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg(detach::CHILD_FLAG).args(args);
+    match detach::launch(cmd) {
+        Ok(detach::Started::Shown(_)) => std::process::exit(0),
+        Ok(detach::Started::StartError(e)) => Err(e),
+        Ok(detach::Started::Ended(status)) => {
+            // Its own messages (a panic, recovery) already went to this terminal.
+            if !status.success() {
+                eprintln!("vr-ide: the window ended before it showed ({status})");
+            }
+            std::process::exit(status.code().unwrap_or(1))
+        }
+        Err(e) => Err(format!("cannot start the window process: {e}")),
+    }
 }
 
 /// Set once the terminal UI took the terminal: a window run never touches the terminal it was

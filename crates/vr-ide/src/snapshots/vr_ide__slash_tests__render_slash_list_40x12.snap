@@ -1,17 +1,16 @@
 ---
 source: crates/vr-ide/src/slash_tests.rs
-assertion_line: 907
 expression: t.backend()
 ---
 " /home/user/DEV/shop                    "
 " v┌ Command Palette ─────────────────┐  "
-"  │> /                               │  "
-" C│ /save-as [path]  Save under ano… │— "
-" R│ /reload  Reload the file from d… │— "
-"  │ /rename <name>  Rename the file… │  "
-" c│ ──────────────────────────────── │  "
-" f│ /save-as [path]  Save under      │  "
-" c│ another name (no path: the Save  │  "
+" T│> /                               │  "
+"  │ /save-as [path]  Save under ano… │  "
+" C│ /reload  Reload the file from d… │— "
+" R│ /rename <name>  Rename the file… │— "
+" D│ ──────────────────────────────── │— "
+" c│ /save-as [path]  Save under      │  "
+" f│ another name (no path: the Save  │  "
 " c│ As prompt)                       │  "
 " c└──────────────────────────────────┘  "
 " /home/user/DEV/shop                    "

@@ -11,6 +11,7 @@ use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::text::Span;
 
+use crate::i18n::{Lang, t};
 use crate::theme::Theme;
 
 /// What a key, click or paste did to a dialog.
@@ -356,7 +357,7 @@ impl DialogWidget {
     }
 
     /// Draws the dialog centred in `area`.
-    pub fn render(&mut self, frame: &mut Frame, area: Rect, theme: &Theme) {
+    pub fn render(&mut self, frame: &mut Frame, area: Rect, theme: &Theme, lang: Lang) {
         if area.width < 8 || area.height < 3 {
             return;
         }
@@ -417,7 +418,7 @@ impl DialogWidget {
                         rows.push(Row::Text(l, theme.error));
                     }
                 }
-                for l in wrap("Enter: OK · Esc: Cancel", inner_w) {
+                for l in wrap(t(lang, "dialog.prompt_keys"), inner_w) {
                     rows.push(Row::Text(l, theme.dim));
                 }
             }
@@ -527,7 +528,8 @@ mod tests {
         rows: u16,
     ) -> ratatui::Terminal<ratatui::backend::TestBackend> {
         let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(cols, rows)).unwrap();
-        t.draw(|f| w.render(f, f.area(), &Theme::dark())).unwrap();
+        t.draw(|f| w.render(f, f.area(), &Theme::dark(), Lang::En))
+            .unwrap();
         t
     }
 

@@ -1,8 +1,10 @@
 //! The session picker (ui-spec S2, D14): the installed tools of `ai_tools`, grouped by tool,
-//! then — for a tool that can pick up an earlier conversation — New / Continue last / Choose
-//! earlier. It only looks for the programs on `PATH`; it never reads the tools' history.
+//! then the folder when the workspace has several or none (AC-5), then — for a tool that can
+//! pick up an earlier conversation — New / Continue last / Choose earlier. It only
+//! looks for the programs on `PATH`; it never reads the tools' history.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use super::spawn::{self, StartMode};
 use crate::app::App;
@@ -12,16 +14,67 @@ use crate::app::App;
 pub enum Row {
     /// A tool's name above its account rows (not selectable).
     Header { tool: String },
-    /// `+ Add account…` under a tool with accounts.
+    /// `+ Add account…` under a tool that can take accounts.
     Add { tool: String },
-    /// A start: `tool` on `account` (`None`: the tool's own config, shown `default`). `single`:
-    /// a tool without accounts, drawn as one row with its name. `open`: its sessions now.
+    /// A start: `tool` on `account` (`None`: the tool's own config, offered only while the tool
+    /// has no accounts, D63). `single`: drawn as one row with the tool's name. `open`: its
+    /// sessions now.
     Choice {
         tool: String,
         account: Option<String>,
         open: usize,
         single: bool,
     },
+}
+
+/// The folder step (AC-5, D3) after the tool: the workspace folders, then `+ Add folder…`.
+/// Shown with two or more workspace folders, or with none (then only `+ Add folder…`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FolderStep {
+    pub tool: String,
+    pub account: Option<String>,
+    /// Each workspace folder: its name and path.
+    pub roots: Vec<(String, PathBuf)>,
+    /// A root, or `roots.len()` for `+ Add folder…`.
+    pub selected: usize,
+    /// Opened by `/ai <tool>`: the folder starts a New session, with no second step.
+    pub new_only: bool,
+}
+
+impl FolderStep {
+    /// The step for `tool` on `account` over the workspace's folders now; the folder `prefer`
+    /// (where the session would start) is preselected when it is one of them.
+    pub fn build(app: &App, tool: &str, account: Option<&str>, prefer: &Path) -> Self {
+        let roots: Vec<(String, PathBuf)> = app
+            .workspace
+            .roots()
+            .iter()
+            .map(|r| (r.name.clone(), r.path.clone()))
+            .collect();
+        let selected = roots.iter().position(|(_, p)| p == prefer).unwrap_or(0);
+        FolderStep {
+            tool: tool.to_string(),
+            account: account.map(str::to_string),
+            roots,
+            selected,
+            new_only: false,
+        }
+    }
+
+    /// The selected folder; `None` on `+ Add folder…`.
+    pub fn folder(&self) -> Option<&PathBuf> {
+        self.roots.get(self.selected).map(|(_, p)| p)
+    }
+
+    /// Rows: the folders, then `+ Add folder…`.
+    pub fn rows(&self) -> usize {
+        self.roots.len() + 1
+    }
+}
+
+/// The folder step is asked when the workspace does not have exactly one folder (AC-5).
+pub fn asks_folder(app: &App) -> bool {
+    app.workspace.len() != 1
 }
 
 /// The second step for the chosen tool and account.
@@ -44,10 +97,22 @@ pub struct Picker {
     pub configured: Vec<String>,
     pub selected: usize,
     pub second: Option<Second>,
+    /// The folder step while it is open; it stays under an open second step, so Esc there
+    /// comes back to it.
+    pub folders: Option<FolderStep>,
     /// The name field of `+ Add account…` while it is open.
     pub adding: Option<AddField>,
     /// The tab to go back to on Esc; `None`: the picker is the empty state (Esc hides).
     pub back: Option<usize>,
+    /// The account store as it was when the rows were read ([`sync`]).
+    pub stamp: StoreStamp,
+    /// When [`sync`] last looked at the store; `None`: not yet.
+    pub checked: Option<Instant>,
+    /// The rows were read while the login shell's `PATH` was not known yet (A5).
+    pub path_pending: bool,
+    /// Opened by "AI: Start Team": only claude is listed, and the choice starts the team
+    /// (a new conversation, no second step).
+    pub team: bool,
 }
 
 /// The name field of `+ Add account…`: what is typed and why Enter refused it.
@@ -76,10 +141,28 @@ impl Picker {
         prefer: Option<(&str, Option<&str>)>,
         back: Option<usize>,
     ) -> Picker {
-        let path = std::env::var_os("PATH");
+        Picker::build_for(app, folder, prefer, back, false)
+    }
+
+    /// [`Picker::build`]; `team`: the team picker, which lists only claude.
+    pub fn build_for(
+        app: &App,
+        folder: PathBuf,
+        prefer: Option<(&str, Option<&str>)>,
+        back: Option<usize>,
+        team: bool,
+    ) -> Picker {
+        // Taken before the rows are read: a change made meanwhile is seen by the next [`sync`].
+        let stamp = store_stamp(app.ai.state_dir.as_deref());
+        // Never waits for the login shell: while it is read the rows come from vr-ide's own
+        // PATH and [`sync`] reads them again once it is known.
+        let (path, path_pending) = super::agent_path_now(app);
         let mut rows = Vec::new();
         let mut missing = Vec::new();
         for tool in &app.settings.ai_tools {
+            if team && tool.name != spawn::TEAM_TOOL {
+                continue;
+            }
             if spawn::resolve(&tool.command, path.as_deref()).is_none() {
                 missing.push(tool.name.clone());
                 continue;
@@ -91,27 +174,34 @@ impl Picker {
                     .filter(|s| s.tool == tool.name && s.account.as_deref() == account)
                     .count()
             };
-            let single = !supports_accounts(&tool.name);
-            if !single {
-                rows.push(Row::Header {
+            let named = if supports_accounts(&tool.name) {
+                app.ai
+                    .state_dir
+                    .as_deref()
+                    .map(|s| super::accounts::for_tool(s, &tool.name))
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            // The tool's own config only while it has no accounts (D63): with accounts, each
+            // row runs exactly the account it names.
+            if named.is_empty() {
+                rows.push(Row::Choice {
                     tool: tool.name.clone(),
+                    account: None,
+                    open: open(None),
+                    single: true,
                 });
-            }
-            rows.push(Row::Choice {
-                tool: tool.name.clone(),
-                account: None,
-                open: open(None),
-                single,
-            });
-            if single {
+                if supports_accounts(&tool.name) {
+                    rows.push(Row::Add {
+                        tool: tool.name.clone(),
+                    });
+                }
                 continue;
             }
-            let named = app
-                .ai
-                .state_dir
-                .as_deref()
-                .map(|s| super::accounts::for_tool(s, &tool.name))
-                .unwrap_or_default();
+            rows.push(Row::Header {
+                tool: tool.name.clone(),
+            });
             for name in named {
                 rows.push(Row::Choice {
                     tool: tool.name.clone(),
@@ -148,8 +238,13 @@ impl Picker {
                 .collect(),
             selected,
             second: None,
+            folders: None,
             adding: None,
             back,
+            stamp,
+            checked: None,
+            path_pending,
+            team,
         }
     }
 
@@ -179,6 +274,14 @@ impl Picker {
             };
             return;
         }
+        if let Some(f) = &mut self.folders {
+            f.selected = if down {
+                (f.selected + 1).min(f.rows() - 1)
+            } else {
+                f.selected.saturating_sub(1)
+            };
+            return;
+        }
         let mut i = self.selected;
         loop {
             let next = if down {
@@ -196,4 +299,101 @@ impl Picker {
             }
         }
     }
+}
+
+/// How often an open picker looks at the account store again. Accounts are global: another
+/// window can add or remove one at any time, and the store is the only thing they share.
+pub const STORE_CHECK: Duration = Duration::from_secs(1);
+
+/// The file and folder of the account store as they are on disk (inode, size, change times):
+/// any account added, removed or re-recorded changes one of them (the record is replaced by a
+/// rename, a folder made or removed changes `accounts/`). Nothing inside the folders is looked at
+/// (SEC-16).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StoreStamp(Vec<Option<[i64; 7]>>);
+
+/// The [`StoreStamp`] of the store under `state` now; empty without a state folder.
+pub fn store_stamp(state: Option<&Path>) -> StoreStamp {
+    use std::os::unix::fs::MetadataExt;
+    let Some(state) = state else {
+        return StoreStamp::default();
+    };
+    let of = |p: PathBuf| {
+        std::fs::symlink_metadata(p).ok().map(|m| {
+            [
+                m.dev() as i64,
+                m.ino() as i64,
+                m.size() as i64,
+                m.mtime(),
+                m.mtime_nsec(),
+                m.ctime(),
+                m.ctime_nsec(),
+            ]
+        })
+    };
+    StoreStamp(vec![
+        of(state.join(super::accounts::INDEX_FILE)),
+        of(super::accounts::accounts_dir(state)),
+    ])
+}
+
+/// The open picker, at most every [`STORE_CHECK`], takes in accounts other windows added or
+/// removed since its rows were read (run each pass of the loop). The rows are read again; the
+/// selected row, an open name field, folder step or second step and the tab to go back to stay.
+/// Rows read before the login shell's `PATH` was known are read again once it is (A5).
+/// True when the rows changed.
+pub fn sync(app: &mut App, now: Instant) -> bool {
+    let Some(p) = app.ai.picker.as_mut() else {
+        return false;
+    };
+    if p.checked
+        .is_some_and(|t| now.saturating_duration_since(t) < STORE_CHECK)
+    {
+        return false;
+    }
+    p.checked = Some(now);
+    let path_known = p.path_pending && app.ai.login_path.try_get().is_some();
+    if !path_known && store_stamp(app.ai.state_dir.as_deref()) == p.stamp {
+        return false;
+    }
+    let Some(old) = app.ai.picker.take() else {
+        return false;
+    };
+    let mut new = Picker::build_for(app, old.folder.clone(), None, old.back, old.team);
+    let same = |r: &Row| match (r, old.rows.get(old.selected)) {
+        (
+            Row::Choice { tool, account, .. },
+            Some(Row::Choice {
+                tool: t,
+                account: a,
+                ..
+            }),
+        ) => tool == t && account == a,
+        (Row::Add { tool }, Some(Row::Add { tool: t })) => tool == t,
+        _ => false,
+    };
+    // The selected account may be gone: then the first start of the same tool.
+    let tool = old.rows.get(old.selected).and_then(|r| match r {
+        Row::Choice { tool, .. } | Row::Add { tool } => Some(tool.as_str()),
+        Row::Header { .. } => None,
+    });
+    let same_tool = |r: &Row| match r {
+        Row::Choice { tool: t, .. } => Some(t.as_str()) == tool,
+        _ => false,
+    };
+    if let Some(i) = new
+        .rows
+        .iter()
+        .position(same)
+        .or_else(|| new.rows.iter().position(same_tool))
+    {
+        new.selected = i;
+    }
+    new.second = old.second;
+    new.folders = old.folders;
+    new.adding = old.adding;
+    new.checked = Some(now);
+    let changed = new.rows != old.rows;
+    app.ai.picker = Some(new);
+    changed
 }

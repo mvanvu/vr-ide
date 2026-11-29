@@ -3,8 +3,9 @@
 //! Roots are kept in the order they were added; the first one is the primary root (the
 //! explorer tree until it shows every root, the fallback of the active-root rule). Each
 //! root has a display name, its folder name, disambiguated with the parent folder when two
-//! roots share it. Roots are never nested: a folder inside (or around) a root is refused,
-//! the same folder twice (also through a link) is a duplicate.
+//! roots share it. Roots are never nested: a folder inside (or around) a root is refused by
+//! `add`, or replaces those roots when the user agrees (`replace_nested`, D31); the same
+//! folder twice (also through a link) is a duplicate.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -57,6 +58,8 @@ pub enum WorkspaceError {
     /// A workspace keeps at least one root.
     LastRoot,
     UnknownRoot,
+    /// Nothing was given to open: no path, or none that could be taken.
+    NoFolder,
     /// A workspace file could not be read or written.
     File(String),
     /// The folder's path is not valid UTF-8: workspace files and the recent list (TOML)
@@ -64,6 +67,8 @@ pub enum WorkspaceError {
     NotUtf8(PathBuf),
     /// `/ws open` was given something that is neither a folder nor a `.vr-workspace` file.
     NotAWorkspace(PathBuf),
+    /// The path is, or is under, a private folder (the AI accounts folder): never opened.
+    Private(PathBuf),
 }
 
 impl fmt::Display for WorkspaceError {
@@ -87,15 +92,51 @@ impl fmt::Display for WorkspaceError {
             ),
             Self::LastRoot => write!(f, "the last folder of the workspace cannot be removed"),
             Self::UnknownRoot => write!(f, "that folder is no longer in the workspace"),
+            Self::NoFolder => write!(f, "no folder to open"),
             Self::File(m) => f.write_str(m),
             Self::NotUtf8(p) => write!(
                 f,
                 "{} has a name that is not UTF-8; vr-ide cannot keep it in a workspace",
                 p.display()
             ),
+            Self::Private(p) => write!(f, "private folder: {} cannot be opened", p.display()),
             Self::NotAWorkspace(p) => {
                 write!(f, "{} is not a folder or a .vr-workspace file", p.display())
             }
+        }
+    }
+}
+
+impl WorkspaceError {
+    /// The text shown in the UI, in `lang`; `Display` stays English for logs.
+    pub fn message(&self, lang: crate::i18n::Lang) -> String {
+        use crate::i18n::tf;
+        match self {
+            Self::NotFound(p) => tf(lang, "wserr.not_found", &[("path", &p.display())]),
+            Self::NotADirectory(p) => tf(lang, "wserr.not_dir", &[("path", &p.display())]),
+            Self::Io(p, e) => tf(lang, "wserr.io", &[("path", &p.display()), ("error", e)]),
+            Self::Duplicate { path, root } => tf(
+                lang,
+                "wserr.duplicate",
+                &[("path", &path.display()), ("root", root)],
+            ),
+            Self::Nested { path, root } => tf(
+                lang,
+                "wserr.nested",
+                &[("path", &path.display()), ("root", root)],
+            ),
+            Self::Contains { path, root } => tf(
+                lang,
+                "wserr.contains",
+                &[("path", &path.display()), ("root", root)],
+            ),
+            Self::LastRoot => tf(lang, "wserr.last_root", &[]),
+            Self::UnknownRoot => tf(lang, "wserr.unknown_root", &[]),
+            Self::NoFolder => tf(lang, "wserr.no_folder", &[]),
+            Self::File(m) => m.clone(),
+            Self::NotUtf8(p) => tf(lang, "wserr.not_utf8", &[("path", &p.display())]),
+            Self::Private(p) => tf(lang, "wserr.private", &[("path", &p.display())]),
+            Self::NotAWorkspace(p) => tf(lang, "wserr.not_workspace", &[("path", &p.display())]),
         }
     }
 }
@@ -114,14 +155,20 @@ pub struct Workspace {
 }
 
 impl Workspace {
-    /// One root, taken as given (today's single project root).
-    pub fn single(path: PathBuf) -> Workspace {
-        let mut ws = Workspace {
+    /// No folder at all (D1: a `--session` start without a saved session): the welcome
+    /// screen until a folder is added or a workspace opened.
+    pub fn empty() -> Workspace {
+        Workspace {
             roots: Vec::new(),
             next_id: 0,
             file: None,
             file_version: None,
-        };
+        }
+    }
+
+    /// One root, taken as given (today's single project root).
+    pub fn single(path: PathBuf) -> Workspace {
+        let mut ws = Workspace::empty();
         ws.push(path);
         ws
     }
@@ -147,7 +194,7 @@ impl Workspace {
                 }
             }
         }
-        let ws = ws.ok_or_else(|| WorkspaceError::File("no folder to open".to_string()))?;
+        let ws = ws.ok_or(WorkspaceError::NoFolder)?;
         Ok((ws, refused))
     }
 
@@ -188,9 +235,9 @@ impl Workspace {
         &self.roots
     }
 
-    /// The first root.
-    pub fn primary(&self) -> &Root {
-        &self.roots[0]
+    /// The first root; `None` while the workspace has no folder.
+    pub fn primary(&self) -> Option<&Root> {
+        self.roots.first()
     }
 
     pub fn len(&self) -> usize {
@@ -291,6 +338,47 @@ impl Workspace {
         Ok(self.push(canon))
     }
 
+    /// The roots `canon` sits in or holds (compared as stored, like [`Workspace::add_checked`]):
+    /// what [`Workspace::replace_nested`] would replace. Empty for a repeat or an unrelated
+    /// folder.
+    pub fn overlapping(&self, canon: &Path) -> Vec<&Root> {
+        self.roots
+            .iter()
+            .filter(|r| {
+                r.path != canon && (canon.starts_with(&r.path) || r.path.starts_with(canon))
+            })
+            .collect()
+    }
+
+    /// Puts `canon` (from [`Workspace::check_folder`]) in place of the roots it sits in or
+    /// holds (D31), at the position of the first of them; the other roots keep their order.
+    /// A repeat is still refused, and a folder that overlaps no root is simply added.
+    pub fn replace_nested(&mut self, canon: PathBuf) -> Result<RootId, WorkspaceError> {
+        if let Some(r) = self.roots.iter().find(|r| r.path == canon) {
+            return Err(WorkspaceError::Duplicate {
+                path: canon,
+                root: r.name.clone(),
+            });
+        }
+        let gone: Vec<RootId> = self.overlapping(&canon).iter().map(|r| r.id).collect();
+        let Some(at) = self.roots.iter().position(|r| gone.contains(&r.id)) else {
+            return Ok(self.push(canon));
+        };
+        self.roots.retain(|r| !gone.contains(&r.id));
+        let id = RootId(self.next_id);
+        self.next_id += 1;
+        self.roots.insert(
+            at,
+            Root {
+                id,
+                path: canon,
+                name: String::new(),
+            },
+        );
+        self.rename();
+        Ok(id)
+    }
+
     /// The first root whose path is not valid UTF-8: a workspace file or the recent list
     /// cannot hold it (TOML strings are UTF-8).
     pub fn non_utf8_root(&self) -> Option<&Path> {
@@ -323,20 +411,30 @@ impl Workspace {
     /// The active-root rule: the root of the active file, else the first root whose folder
     /// exists (the first root when all are gone). Stats roots only without an active file in
     /// a root, and only up to the first one found; callers act on it (a terminal spawn, a
-    /// typed path), never a frame.
-    pub fn active_root(&self, active_file: Option<&Path>) -> &Root {
+    /// typed path), never a frame. `None` only while the workspace has no folder.
+    pub fn active_root(&self, active_file: Option<&Path>) -> Option<&Root> {
+        self.active_root_by(active_file, Root::missing)
+    }
+
+    /// [`Workspace::active_root`] with `missing` telling which roots are gone (a remote window
+    /// asks the server's last answer instead of this disk).
+    pub fn active_root_by(
+        &self,
+        active_file: Option<&Path>,
+        missing: impl Fn(&Root) -> bool,
+    ) -> Option<&Root> {
         active_file
             .and_then(|p| self.root_of(p))
-            .or_else(|| self.roots.iter().find(|r| !r.missing()))
-            .unwrap_or_else(|| self.primary())
+            .or_else(|| self.roots.iter().find(|r| !missing(r)))
+            .or_else(|| self.primary())
     }
 
     /// `p` for display: relative to the root (one root, as before), `root-name/relative`
     /// with several roots, the full path outside every root.
     pub fn display_path(&self, p: &Path) -> String {
-        if !self.is_multi() {
+        if let (false, Some(root)) = (self.is_multi(), self.primary()) {
             return p
-                .strip_prefix(&self.primary().path)
+                .strip_prefix(&root.path)
                 .unwrap_or(p)
                 .display()
                 .to_string();
@@ -355,13 +453,13 @@ impl Workspace {
     }
 
     /// What the window is called: the root's path (one root), the workspace file's name, or
-    /// the root names.
+    /// the root names; empty without a folder.
     pub fn label(&self) -> String {
         if let Some(stem) = self.file.as_deref().and_then(Path::file_stem) {
             return stem.to_string_lossy().into_owned();
         }
-        if !self.is_multi() {
-            return self.primary().path.display().to_string();
+        if let (false, Some(root)) = (self.is_multi(), self.primary()) {
+            return root.path.display().to_string();
         }
         let names: Vec<&str> = self.roots.iter().map(|r| r.name.as_str()).collect();
         names.join(", ")
@@ -587,9 +685,32 @@ mod tests {
         assert_eq!(ws.display_path(&b), "b");
         assert_eq!(ws.display_path(Path::new("/etc/hosts")), "/etc/hosts");
         assert_eq!(ws.label(), "a, b");
-        assert_eq!(ws.active_root(Some(&b.join("y.rs"))).path, b);
-        assert_eq!(ws.active_root(Some(Path::new("/etc/hosts"))).path, a);
-        assert_eq!(ws.active_root(None).path, a);
+        assert_eq!(ws.active_root(Some(&b.join("y.rs"))).unwrap().path, b);
+        assert_eq!(
+            ws.active_root(Some(Path::new("/etc/hosts"))).unwrap().path,
+            a
+        );
+        assert_eq!(ws.active_root(None).unwrap().path, a);
+    }
+
+    /// AC-1: a workspace with no folder answers every question without a root.
+    #[test]
+    fn an_empty_workspace_has_no_primary_or_active_root() {
+        let (_d, base) = tmp();
+        let mut ws = Workspace::empty();
+        assert!(ws.is_empty() && !ws.is_multi());
+        assert!(ws.primary().is_none());
+        assert!(ws.active_root(None).is_none());
+        assert!(ws.active_root(Some(Path::new("/etc/hosts"))).is_none());
+        assert_eq!(ws.display_path(Path::new("/etc/hosts")), "/etc/hosts");
+        assert_eq!(ws.label(), "");
+        assert!(ws.paths().is_empty());
+        assert!(ws.recent_entry().roots.is_empty());
+        // The first folder added becomes the primary root.
+        let a = mkdir(&base.join("a"));
+        ws.add(&a).unwrap();
+        assert_eq!(ws.primary().map(|r| r.path.clone()), Some(a.clone()));
+        assert_eq!(ws.active_root(None).map(|r| r.path.clone()), Some(a));
     }
 
     #[test]
@@ -625,5 +746,37 @@ mod tests {
             }
         );
         assert!(Workspace::from_file(&base.join("none.vr-workspace")).is_err());
+    }
+
+    /// D31: a nested folder takes its root's place, a holding one replaces every root in it
+    /// at the first one's place; a repeat is refused and an unrelated folder is appended.
+    #[test]
+    fn replace_nested_swaps_overlapping_roots_in_place() {
+        let (_d, base) = tmp();
+        let a = mkdir(&base.join("x/a"));
+        let o = mkdir(&base.join("o"));
+        let b = mkdir(&base.join("x/b"));
+        let sub = mkdir(&base.join("x/a/sub"));
+        let (mut ws, _) = Workspace::from_paths(&[a.clone(), o.clone(), b.clone()]).unwrap();
+
+        assert_eq!(ws.overlapping(&sub).len(), 1);
+        let id = ws.replace_nested(sub.clone()).unwrap();
+        assert_eq!(ws.paths(), [sub.clone(), o.clone(), b.clone()]);
+        assert_eq!(ws.get(id).unwrap().name, "sub");
+
+        let x = base.join("x");
+        let names: Vec<&str> = ws.overlapping(&x).iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, ["sub", "b"]);
+        ws.replace_nested(x.clone()).unwrap();
+        assert_eq!(ws.paths(), [x.clone(), o.clone()]);
+
+        assert!(matches!(
+            ws.replace_nested(o.clone()),
+            Err(WorkspaceError::Duplicate { .. })
+        ));
+        let lone = mkdir(&base.join("lone"));
+        assert!(ws.overlapping(&lone).is_empty());
+        ws.replace_nested(lone.clone()).unwrap();
+        assert_eq!(ws.paths(), [x, o, lone]);
     }
 }

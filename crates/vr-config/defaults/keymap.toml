@@ -22,19 +22,21 @@
 # Built in, not listed here:
 #   - cursor movement and typing (arrows, home/end, pageup/pagedown, shift+ to extend,
 #     ctrl+left/right, backspace/delete/enter in the editor);
-#   - read (normal) mode in the editor: space then i enters edit mode, space then space opens
-#     the command palette (like f1), space then another key only shows a hint; tab moves the
-#     focus to the next part (editor, explorer, terminal; ctrl+f reaches the find box);
+#   - read (normal) mode in the editor: space then space opens Go to File, space then another
+#     key only shows a hint; tab moves the focus to the next part (editor, explorer, terminal;
+#     ctrl+f reaches the find box). Edit mode is ctrl+i (see [editor]);
 #   - edit mode: tab indents (shift+tab outdents, below), escape goes back to read mode.
 # Unknown command names are reported in a startup notice; the rest of the file still applies.
 #
-# Every default key reaches vr-ide from a terminal without the kitty protocol and none is taken by
-# GNOME Terminal or the GNOME desktop: ctrl+letter or an F key (alone, with ctrl or with shift);
-# no alt, no ctrl+shift+letter, no ctrl+PageUp/PageDown, no F10/F11 (USER-5). The user approved
-# one exception: ctrl+h (byte 0x08; GNOME Terminal's Backspace sends 0x7f, so they differ).
-# Commands without a key run from the command palette (f1): project search (also ctrl+f twice)
-# and its result stepping, replace one / all, new folder, save as, reload from disk, indent,
-# focus cycle, and others.
+# vr-ide's own window is the key reference (USER-5): one key per command, no fallback keys, and
+# no key the desktop takes before the app sees it (super chords, alt+tab, alt+f4,
+# ctrl+alt+arrows, ...; see docs/keymap.md). ctrl+shift+letter and ctrl+i are fine there.
+# In --tui a terminal without the kitty protocol cannot send ctrl+shift+f, ctrl+shift+r,
+# ctrl+shift+s or ctrl+i (it sends ctrl+i as tab): run those commands from the command palette
+# (f1) instead.
+# Commands without a key run from the command palette (f1): project search over every folder
+# (also ctrl+f twice) and its result stepping, replace one / all, new folder, reload from disk,
+# indent, focus cycle, and others.
 
 # ---- global ----------------------------------------------------------------
 "f1" = "app.palette"
@@ -42,9 +44,12 @@
 "ctrl+p" = "file.goto"
 "ctrl+o" = "file.open"
 "ctrl+s" = "file.save"
+"ctrl+shift+s" = "file.save_as"
+# Closes the active file tab; a focused terminal closes itself instead (see [terminal]).
 "ctrl+w" = "file.close"
-# There are no untitled buffers: this creates the file on disk. In the explorer ctrl+n asks
-# File / Folder first (see [explorer]).
+# There are no untitled buffers: this creates the file on disk, in the active file's folder (else
+# the explorer's selected folder, else the active workspace folder). In the explorer ctrl+n asks
+# File / Folder first (see [explorer]); a focused terminal opens a new terminal (see [terminal]).
 "ctrl+n" = "explorer.new_file"
 "f9" = "tab.next"
 "shift+f9" = "tab.prev"
@@ -54,9 +59,11 @@
 "ctrl+k" = "explorer.reveal"
 "ctrl+h" = "explorer.toggle_hidden"
 "ctrl+f6" = "explorer.toggle_ignored"
-# Replace is contextual: in the editor (and the find box on the file) it opens the in-file
-# replace, see [editor]; in the find box on the project (and elsewhere) the project replace.
-"ctrl+r" = "search.replace_project"
+# Search / replace in the active workspace folder (the folder of the active file, else of the
+# explorer's selection; every folder when none is active): the workspace pair of the editor's
+# ctrl+f / ctrl+r (find / replace in the open file, see [editor]).
+"ctrl+shift+f" = "search.workspace_folder"
+"ctrl+shift+r" = "search.replace_workspace_folder"
 # Integrated terminal (M5). Hidden: show and focus it (a terminal starts if there is none);
 # shown: hide it, whatever has the keys (D280). The "+" and "x" of the panel's tab bar open and
 # close terminals; from a focused terminal ctrl+n and ctrl+w do the same (see [terminal], D330).
@@ -89,10 +96,13 @@
 "shift+f5" = "ai.revert"
 # The editor gets the keys; the panels stay shown.
 "f3" = "focus.editor"
+# The welcome screen's Add workspace button: choose a folder to work in.
+"shift+f1" = "workspace.add_workspace"
 
 [editor]
-# Read mode / edit mode (D145): a file opens in read mode; space i edits (built in), escape
-# goes back to reading. Edit keys in read mode show the hint "Read mode: space i to edit".
+# Read mode / edit mode (D145): a file opens in read mode; ctrl+i edits, escape goes back to
+# reading. Edit keys in read mode show the hint "Read mode: ctrl+i to edit".
+"ctrl+i" = "editor.edit_mode"
 "escape" = "editor.read_mode"
 "ctrl+z" = "edit.undo"
 "ctrl+y" = "edit.redo"

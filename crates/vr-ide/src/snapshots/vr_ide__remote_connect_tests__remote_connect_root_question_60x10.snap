@@ -1,0 +1,12 @@
+---
+source: crates/vr-ide/src/remote_connect_tests.rs
+expression: "popup(&app, 60, 10)"
+---
+
+
+┌ Connect as root? ────────────────────────────────────────┐
+│ root@h logs in as root. The remote helper would run with │
+│ full rights on that server.                              │
+│                                                          │
+│ [Connect as root] [Cancel]                               │
+└──────────────────────────────────────────────────────────┘

@@ -67,6 +67,14 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App, theme: &Theme) {
         height: grid.height - reserved,
         ..grid
     };
+    let bar = bar_rect(s, grid, reserved);
+    let cells = Rect {
+        width: cells.width - u16::from(bar.is_some()),
+        ..cells
+    };
+    if let Some(bar) = bar {
+        crate::ui::scrollbar::render(buf, bar, s.tab.grid.scrollback_len, s.tab.scroll, theme);
+    }
     let cursor =
         crate::ui::terminal_view::render_cells(buf, cells, Some(&s.tab), app.ai.selection, theme);
     let exited = exited_lines(app, s, grid.width);
@@ -86,13 +94,118 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App, theme: &Theme) {
     }
 }
 
-/// The column left of the panel, dim, in the focus colour while the panel has the keys. With
-/// the panel over the whole area the explorer's edge shows the focus instead.
+/// The tab menu (AC-12, AC-13): a box under the right-clicked tab, its border and title in the
+/// AI accent; the usage lines, a rule, the accounts (the current one marked, each one's usage
+/// on the right, dim), a rule, Rename / Close. Rows that cannot be chosen are never highlighted.
+/// Drawn with the overlays, over the panel's separator and whatever lies left of the panel,
+/// never over the notice and status rows below it.
+pub fn render_menu(buf: &mut Buffer, app: &mut App, theme: &Theme) {
+    let l = app.layout;
+    let screen = Rect::new(0, 0, l.status.x + l.status.width, l.ai.y + l.ai.height);
+    let p = &mut app.ai;
+    let gone = p
+        .menu
+        .as_ref()
+        .is_some_and(|m| !p.sessions.iter().any(|s| s.serial == m.serial));
+    if !p.visible || gone || screen.height < 2 {
+        p.menu = None;
+    }
+    let Some(menu) = &mut p.menu else {
+        return;
+    };
+    menu.place(screen);
+    let rect = menu.area;
+    if rect.width < 4 || rect.height < 3 {
+        return;
+    }
+    use ratatui::widgets::{Block, Clear, Widget};
+    let accent = Style::default().fg(theme.ai_accent());
+    Clear.render(rect, buf);
+    Block::bordered()
+        .title(Span::styled(format!(" {} ", menu.title), accent))
+        .style(theme.popup)
+        .border_style(theme.popup_border.patch(accent))
+        .render(rect, buf);
+    let x0 = rect.x + 1;
+    let inner = rect.width - 2;
+    let end = x0 + inner;
+    let names = menu.name_width() as u16;
+    let mark_w = width_of(ai::tab_menu::CURRENT) as u16;
+    // Scrolled by `place` so the selected row is among the drawn ones (D58).
+    for (i, row) in menu
+        .rows
+        .iter()
+        .enumerate()
+        .skip(menu.top)
+        .take(menu.visible())
+    {
+        let y = rect.y + 1 + (i - menu.top) as u16;
+        let sel = i == menu.selected && row.enabled();
+        let base = if sel {
+            theme.list_selected
+        } else {
+            theme.popup
+        };
+        let dim = if sel { base } else { base.patch(theme.dim) };
+        buf.set_style(Rect::new(x0, y, inner, 1), base);
+        let room = |x: u16| usize::from(end.saturating_sub(x + 1));
+        let text_x = x0 + 1;
+        match row {
+            ai::tab_menu::Row::Info(t) => {
+                buf.set_stringn(text_x, y, t, room(text_x), base);
+            }
+            ai::tab_menu::Row::Rule => {
+                buf.set_string(x0, y, "─".repeat(usize::from(inner)), theme.popup_border);
+            }
+            ai::tab_menu::Row::Account {
+                name,
+                current,
+                usage,
+            } => {
+                if *current {
+                    buf.set_stringn(text_x, y, ai::tab_menu::CURRENT, room(text_x), accent);
+                }
+                let name_x = text_x + mark_w;
+                buf.set_stringn(name_x, y, name, room(name_x), base);
+                let uw = width_of(usage) as u16;
+                let ux = end.saturating_sub(uw + 1);
+                if uw > 0 && ux > text_x + names {
+                    let style = if usage.starts_with("limited") && !sel {
+                        base.patch(theme.warning)
+                    } else {
+                        dim
+                    };
+                    buf.set_string(ux, y, usage, style);
+                }
+            }
+            ai::tab_menu::Row::RemoveAccount(name) => {
+                let x = text_x + mark_w;
+                buf.set_stringn(x, y, name, room(x), base);
+            }
+            ai::tab_menu::Row::Remove | ai::tab_menu::Row::Rename | ai::tab_menu::Row::Close => {
+                let word = match row {
+                    ai::tab_menu::Row::Remove => ai::tab_menu::REMOVE,
+                    ai::tab_menu::Row::Rename => ai::tab_menu::RENAME,
+                    _ => ai::tab_menu::CLOSE,
+                };
+                let x = text_x + mark_w;
+                buf.set_stringn(x, y, word, room(x), base);
+            }
+        }
+    }
+}
+
+/// The column left of the panel, in the AI accent, in the focus colour while the panel has the
+/// keys. With the panel over the whole area the explorer's edge shows the focus instead.
 pub fn render_separator(buf: &mut Buffer, app: &App, theme: &Theme) {
     let l = app.layout;
     let focus = ai::has_keys(app);
     if l.ai_sep.width > 0 {
-        let style = if focus { theme.focus } else { theme.dim };
+        let style = if focus {
+            theme.focus
+        } else {
+            Style::default().fg(theme.ai_accent())
+        };
         for y in l.ai_sep.y..l.ai_sep.y + l.ai_sep.height {
             buf.set_string(l.ai_sep.x, y, "│", style);
         }
@@ -126,6 +239,19 @@ pub(crate) fn exited_lines(app: &App, s: &ai::AiSession, width: u16) -> Vec<Stri
         &format!("[exited {code}] enter: start again{again}"),
         usize::from(width),
     )
+}
+
+/// The scroll bar's column at the right edge of the session's grid when there is history to
+/// scroll through (none on the alternate screen, which has no scrollback of its own). The
+/// program's PTY is one column narrower while it shows (`ai::fit`), so nothing wraps wrongly.
+pub(crate) fn bar_rect(s: &ai::AiSession, grid: Rect, reserved: u16) -> Option<Rect> {
+    let height = grid.height.saturating_sub(reserved);
+    if s.tab.grid.scrollback_len > 0 && !s.tab.grid.modes.alt_screen {
+        s.bar_latched.set(true);
+    }
+    let on = s.bar_latched.get() && !s.tab.grid.modes.alt_screen;
+    (on && grid.width >= 3 && height >= 2)
+        .then(|| Rect::new(grid.x + grid.width - 1, grid.y, 1, height))
 }
 
 /// Rows kept below an exited session's grid for its exited line (D15), so the line covers
@@ -214,18 +340,23 @@ struct Item {
     folder: Option<String>,
     mark: bool,
     active: bool,
-    /// The usage suffix (` 63%`) and whether it warns (AC-4).
-    usage: Option<(String, bool)>,
+    /// The usage suffix labelled, as the compact pair and with the window nearer its limit only
+    /// (` 5h 63% wk 41%`, ` 63/41%`, ` 63%` or ` 91%w`), each with its part that warns (AC-4).
+    usage: Option<[ai::usage::Suffix; 3]>,
+    /// A window is at the warning percent: without a suffix that warns, a `!` tells it (D39).
+    warns: bool,
     /// Auto-switch is off for a session that could switch (AC-7): the label is followed by
     /// [`ai::switch::OFF_MARK`], which gives way together with the usage suffix.
     off: bool,
 }
 
 /// The text of one tab at fit level `level` (ui-spec S1): 0 full; 1 inactive tabs drop the
-/// folder; 2 the active tab drops its 'x' and folder, inactive tabs show what tells them apart;
-/// 3 inactive tabs show their number only. `with_usage` false: no usage suffix (the last resort
-/// before the active tab would push the `+` out).
-fn tab_text(it: &Item, level: u8, with_usage: bool) -> TabText {
+/// folder; 2 the active tab drops its folder, inactive tabs show what tells them apart; 3 inactive
+/// tabs show their number only. `form`: the usage suffix labelled (0), as the compact pair (1),
+/// the window nearer its limit only (2) or none (3). `close`: past level 1, an active tab with usage still
+/// shows its `x`.
+fn tab_text(it: &Item, level: u8, form: usize, close: bool) -> TabText {
+    let with_usage = form < 3;
     let label = match (it.active, level) {
         (false, 3) => String::new(),
         (false, 2) => it.short.clone(),
@@ -235,17 +366,17 @@ fn tab_text(it: &Item, level: u8, with_usage: bool) -> TabText {
         .folder
         .as_ref()
         .filter(|_| level == 0 || (it.active && level < 2));
-    let warns = it.usage.as_ref().is_some_and(|(_, w)| *w);
     // The suffix follows any label that is shown, the short one included (it tells an account
     // near its limit apart); its leading space is not painted. Without it, a `!` after the
     // number carries the warning, so it is never told by colour alone (D39).
     let suffix = it
         .usage
         .as_ref()
-        .filter(|_| with_usage && !label.is_empty());
+        .and_then(|u| u.get(form))
+        .filter(|_| !label.is_empty());
     let mut s = format!(" {}", it.num);
     let mut warn = None;
-    if suffix.is_none() && warns {
+    if it.warns && suffix.is_none_or(|s| s.warn.is_none()) {
         warn = Some((width_of(&s) as u16, 1));
         s.push_str(WARN_MARK);
     }
@@ -254,12 +385,13 @@ fn tab_text(it: &Item, level: u8, with_usage: bool) -> TabText {
     if it.off && with_usage && !label.is_empty() {
         s.push_str(ai::switch::OFF_MARK);
     }
-    if let Some((suffix, _)) = suffix {
-        if warns {
-            let pct = suffix.trim_start();
-            warn = Some((width_of(&s) as u16 + 1, width_of(pct) as u16));
+    if let Some(suffix) = suffix {
+        if let Some((at, n)) = suffix.warn {
+            let cols = |k: usize| width_of(&suffix.text.chars().take(k).collect::<String>());
+            let x = width_of(&s) + cols(at);
+            warn = Some((x as u16, (cols(at + n) - cols(at)) as u16));
         }
-        s.push_str(suffix);
+        s.push_str(&suffix.text);
     }
     let mut folder_at = None;
     if let Some(f) = folder {
@@ -275,16 +407,17 @@ fn tab_text(it: &Item, level: u8, with_usage: bool) -> TabText {
         mark_at = Some(width_of(&s) as u16);
         s.push_str(MARK);
     }
-    let mut close = None;
-    if it.active && level < 2 {
-        close = Some(width_of(&s) as u16);
+    // Past level 1 only a tab with usage keeps its `x` (D97: the usage gives way first).
+    let keeps_x = level < 2 || (close && it.usage.is_some());
+    let close_at = (it.active && keeps_x).then(|| width_of(&s) as u16);
+    if close_at.is_some() {
         s.push_str(CLOSE);
     }
     TabText {
         text: s,
         folder: folder_at,
         mark: mark_at,
-        close,
+        close: close_at,
         warn,
     }
 }
@@ -312,19 +445,28 @@ pub fn tab_bar(app: &App, width: u16) -> TabBar {
             changes: None,
         };
     }
+    let names = [app.t("tabs.usage_5h"), app.t("tabs.usage_week")];
+    let week_mark = app.t("tabs.usage_week_mark");
     let mut items: Vec<Item> = (0..p.sessions.len())
         .map(|i| Item {
             index: i,
             num: i + 1,
             full: p.label(i),
             short: p.short_label(i),
-            folder: p.folder(i),
+            folder: p.folder(i, app.workspace.is_multi()),
             mark: p.sessions[i].attention.is_some(),
             active: i == p.active && !p.picker_active(),
-            usage: p.sessions[i]
+            usage: p.sessions[i].usage.as_ref().and_then(|u| {
+                Some([
+                    ai::usage::usage_suffix(u, names)?,
+                    ai::usage::compact_suffix(u, names)?,
+                    ai::usage::one_window_suffix(u, week_mark)?,
+                ])
+            }),
+            warns: p.sessions[i]
                 .usage
                 .as_ref()
-                .and_then(ai::usage::usage_suffix),
+                .is_some_and(ai::usage::any_warns),
             off: !ai::switch::off_mark(&p.sessions[i]).is_empty(),
         })
         .collect();
@@ -339,6 +481,7 @@ pub fn tab_bar(app: &App, width: u16) -> TabBar {
             mark: false,
             active: p.picker_active(),
             usage: None,
+            warns: false,
             off: false,
         });
     }
@@ -353,34 +496,45 @@ pub fn tab_bar(app: &App, width: u16) -> TabBar {
     // The change count keeps its place only while the labels are whole (fit steps 0 and 1).
     let badge = changes_badge(app);
     let badge_w = badge.as_deref().map_or(0, |b| width_of(b) + 1);
-    // The fit steps with or without the usage suffixes: the tabs, `+N`, whether the badge
-    // shows, and whether it all fits.
-    let fit = |with_usage: bool| {
-        let texts = |level: u8, keep: &[bool]| {
-            items
-                .iter()
-                .zip(keep)
-                .filter(|(_, k)| **k)
-                .map(|(it, _)| (it.index, tab_text(it, level, with_usage)))
-                .collect::<Vec<_>>()
+    // The fit steps (D97), one fixed order at every width so a wider bar never shows less than
+    // a narrower one: (level, usage form, the active tab's `x`). The inactive folders go, the
+    // usage turns into the compact pair, the inactive labels shrink, the usage shrinks to the
+    // window nearer its limit and then goes; only then the active tab drops its `x`. The first that fits
+    // gives the tabs and whether the badge shows (levels 0 and 1 only).
+    const STEPS: [(u8, usize, bool); 8] = [
+        (0, 0, true),
+        (1, 0, true),
+        (1, 1, true),
+        (2, 1, true),
+        (3, 1, true),
+        (3, 2, true),
+        (3, 3, true),
+        (3, 3, false),
+    ];
+    let texts = |(level, form, close): (u8, usize, bool), keep: &[bool]| {
+        items
+            .iter()
+            .zip(keep)
+            .filter(|(_, k)| **k)
+            .map(|(it, _)| (it.index, tab_text(it, level, form, close)))
+            .collect::<Vec<_>>()
+    };
+    let fitted = STEPS.iter().find_map(|&step| {
+        let room = if step.0 < 2 {
+            avail.saturating_sub(badge_w)
+        } else {
+            avail
         };
-        for level in 0..=3u8 {
-            let t = texts(level, &all);
-            let room = if level < 2 {
-                avail.saturating_sub(badge_w)
-            } else {
-                avail
-            };
-            if total(&t) <= room {
-                return (t, None, level < 2, true);
-            }
-        }
+        let t = texts(step, &all);
+        (total(&t) <= room).then_some((t, None, step.0 < 2))
+    });
+    let (tabs, more, show_badge) = fitted.unwrap_or_else(|| {
         // Level 4: the last inactive, unmarked tabs go into `+N`; the active and marked tabs
         // stay.
         let mut keep = all.clone();
         let mut hidden = 0usize;
         loop {
-            let t = texts(3, &keep);
+            let t = texts((3, 3, false), &keep);
             let more = (hidden > 0).then(|| format!("+{hidden} "));
             let w = total(&t) + more.as_deref().map_or(0, width_of);
             let next = items
@@ -392,19 +546,10 @@ pub fn tab_bar(app: &App, width: u16) -> TabBar {
                     keep[j] = false;
                     hidden += 1;
                 }
-                _ => return (t, more, false, w <= avail),
+                _ => return (t, more, false),
             }
         }
-    };
-    // The suffixes give way before a tab goes into `+N` or the `+` is pushed out.
-    let mut fitted = fit(true);
-    if fitted.1.is_some() || !fitted.3 {
-        let plain = fit(false);
-        if plain.0.len() > fitted.0.len() || !fitted.3 {
-            fitted = plain;
-        }
-    }
-    let (tabs, more, show_badge, _) = fitted;
+    });
     let mut x = 0u16;
     let tabs: Vec<BarTab> = tabs
         .into_iter()
@@ -457,7 +602,7 @@ fn render_tab_bar(buf: &mut Buffer, row: Rect, p: &AiPanel, bar: &TabBar, theme:
             break;
         }
         let mut style = if t.index == active {
-            theme.tab_active
+            theme.tab_active.fg(theme.ai_accent())
         } else {
             theme.tab_inactive
         };
@@ -503,7 +648,13 @@ fn render_tab_bar(buf: &mut Buffer, row: Rect, p: &AiPanel, bar: &TabBar, theme:
     if let Some(at) = bar.plus {
         let x = row.x + at;
         if x < right {
-            buf.set_stringn(x, row.y, PLUS, usize::from(right - x), theme.tab_inactive);
+            buf.set_stringn(
+                x,
+                row.y,
+                PLUS,
+                usize::from(right - x),
+                theme.tab_inactive.fg(theme.ai_accent()),
+            );
         }
     }
 }
@@ -524,7 +675,30 @@ fn render_picker(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) {
         }
     };
     let empty = app.ai.sessions.is_empty();
-    let (lead, folder) = if empty && pk.back.is_none() {
+    // The folder is asked after the tool (AC-5) when the workspace has several or none, so
+    // the title names none before that step.
+    let (lead, folder) = if pk.team {
+        // The team picker says what Enter starts (T4a): only claude is listed.
+        if pk.folders.is_some() {
+            (app.t("team.picker_folder"), String::new())
+        } else if picker::asks_folder(app) {
+            (app.t("team.picker_title"), String::new())
+        } else {
+            (
+                app.t("team.picker_in"),
+                crate::git::home_relative(&pk.folder),
+            )
+        }
+    } else if pk.folders.is_some() && pk.second.is_none() {
+        ("Choose a folder", String::new())
+    } else if picker::asks_folder(app) && pk.second.is_none() {
+        let lead = if empty && pk.back.is_none() {
+            "Start an AI session"
+        } else {
+            "New session"
+        };
+        (lead, String::new())
+    } else if empty && pk.back.is_none() {
         let name = pk.folder.file_name().map_or_else(
             || pk.folder.display().to_string(),
             |n| n.to_string_lossy().into_owned(),
@@ -567,6 +741,10 @@ fn render_picker(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) {
     };
     if let Some(sec) = &pk.second {
         put(buf, y, area.x + 1, &sec.tool, header);
+        if let Some(a) = &sec.account {
+            let x = area.x + 1 + width_of(&sec.tool) as u16;
+            put(buf, y, x, &format!("@{a}"), account_style(theme));
+        }
         y += 1;
         let tool = app.settings.ai_tools.iter().find(|t| t.name == sec.tool);
         for (i, mode) in sec.modes.iter().enumerate() {
@@ -581,6 +759,31 @@ fn render_picker(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) {
             row_line(buf, y, &left, &extra, Style::default(), i == sec.selected);
             y += 1;
         }
+    } else if let Some(step) = &pk.folders {
+        // The tool (and its account) heads the step; each folder by name with its path on
+        // the right, then `+ Add folder…`.
+        put(buf, y, area.x + 1, &step.tool, header);
+        if let Some(a) = &step.account {
+            let x = area.x + 1 + width_of(&step.tool) as u16;
+            put(buf, y, x, &format!("@{a}"), account_style(theme));
+        }
+        y += 1;
+        for (i, (name, path)) in step.roots.iter().enumerate() {
+            let left = format!("   {}", crate::ui::safe_text::sanitize(name));
+            // The path gives way first; what is left of it keeps its tail.
+            let room = w.saturating_sub(width_of(&left) + 3);
+            let right = crate::ui::status_bar::shorten_left(&crate::git::home_relative(path), room);
+            row_line(buf, y, &left, &right, Style::default(), i == step.selected);
+            y += 1;
+        }
+        row_line(
+            buf,
+            y,
+            "   + Add folder…",
+            "",
+            theme.note,
+            step.selected == step.roots.len(),
+        );
     } else {
         for (i, row) in pk.rows.iter().enumerate() {
             match row {
@@ -656,13 +859,14 @@ fn render_picker(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) {
     let fy = bottom - 1;
     // A list longer than the grid reaches this row: the footer replaces what was drawn there.
     buf.set_string(area.x, fy, " ".repeat(w), theme.text);
-    let esc = if empty && pk.back.is_none() && pk.second.is_none() {
+    let esc = if empty && pk.back.is_none() && pk.second.is_none() && pk.folders.is_none() {
         "hide"
     } else {
         "back"
     };
     // `del remove` only when there is a named account to remove.
     let accounts = pk.second.is_none()
+        && pk.folders.is_none()
         && pk.rows.iter().any(|r| {
             matches!(
                 r,
@@ -673,7 +877,7 @@ fn render_picker(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) {
             )
         });
     let mut keys: Vec<(&str, &str)> = if pk.adding.is_some() {
-        vec![("enter", "create + start"), ("esc", "cancel")]
+        vec![("enter", "create + sign in"), ("esc", "cancel")]
     } else if accounts {
         vec![("enter", "start"), ("del", "remove"), ("esc", esc)]
     } else {
@@ -720,10 +924,15 @@ pub fn render_status(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) {
             )
         }
         None => {
+            // Before the folder step (AC-5) no folder is known; in it, the selected one.
             let folder = p
                 .picker
                 .as_ref()
-                .map(|k| crate::git::home_relative(&k.folder))
+                .and_then(|k| match &k.folders {
+                    Some(f) => f.folder().map(|r| crate::git::home_relative(r)),
+                    None if k.second.is_none() && picker::asks_folder(app) => None,
+                    None => Some(crate::git::home_relative(&k.folder)),
+                })
                 .unwrap_or_default();
             let adding = p.picker.as_ref().is_some_and(|k| k.adding.is_some());
             let what = if adding {
@@ -759,7 +968,11 @@ pub fn render_status(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) {
         }
     };
     let room = width - bw;
-    let lefts = [format!(" {what} · {folder}"), format!(" {what}")];
+    let lefts = if folder.is_empty() {
+        [format!(" {what}"), format!(" {what}")]
+    } else {
+        [format!(" {what} · {folder}"), format!(" {what}")]
+    };
     let rights = [tail(true), tail(false)];
     let mut chosen = None;
     'fit: for r in &rights {

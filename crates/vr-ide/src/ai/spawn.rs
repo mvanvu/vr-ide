@@ -83,6 +83,51 @@ impl Start<'_> {
     }
 }
 
+/// The only `ai_tools` entry a team session runs on (SEC-T12).
+pub const TEAM_TOOL: &str = "claude";
+
+/// The first prompt of a new team conversation: claude's positional prompt, never typed into
+/// the terminal (SEC-T11).
+pub const TEAM_PROMPT: &str = "/vr-team:dev-team";
+
+/// What a session is started as: an ordinary agent, or the team ("AI: Start Team") on the
+/// copy that `team::ensure_locked` has just verified. The caller holds that lock until the
+/// start returns. The path lives only for this start: it is never stored (SEC-T8).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Kind<'a> {
+    #[default]
+    Ordinary,
+    Team {
+        plugin_dir: &'a Path,
+    },
+}
+
+/// `args` (the tool's words for `start`) for a session of `kind`. A team session of claude
+/// gets `--plugin-dir <dir>` as two elements in front (SEC-T8). It gets [`TEAM_PROMPT`] as the
+/// last word only on a new conversation, never on a start by id or a continue (SEC-T11), after
+/// `--`: an option of the user's `args` that takes several values (claude's `--add-dir <dirs...>`)
+/// would otherwise read the prompt as one more value. An ordinary session (SEC-T10), or any tool
+/// not named claude (SEC-T12), keeps `args` as they are.
+pub fn kind_args(tool: &str, kind: Kind<'_>, start: Start<'_>, args: &mut Vec<OsString>) {
+    let Kind::Team { plugin_dir } = kind else {
+        return;
+    };
+    if tool != TEAM_TOOL {
+        return;
+    }
+    args.splice(
+        0..0,
+        [
+            OsString::from("--plugin-dir"),
+            plugin_dir.as_os_str().to_owned(),
+        ],
+    );
+    if start == Start::Mode(StartMode::New) {
+        args.push(OsString::from("--"));
+        args.push(OsString::from(TEAM_PROMPT));
+    }
+}
+
 /// The words `tool` resumes one conversation by its id with (the id follows as its own
 /// argument). Fixed per tool like the account variables, never from settings: claude
 /// `--resume <id>`, codex `resume <id>` (its subcommand, codex 0.144.1; SEC-32).
@@ -160,22 +205,24 @@ pub fn args_by_id(tool: &AiTool, id: &str) -> Option<Vec<String>> {
 
 /// How a restored or exited session starts again (SEC-31): by its id when one is known and
 /// usable, in place of the continue arguments, which with a shared history would pick the
-/// folder's latest conversation of any tab and account; else [`again_mode`].
-pub fn again<'a>(tool: &AiTool, id: Option<&'a str>) -> Start<'a> {
+/// folder's latest conversation of any tab and account; else [`again_mode`]. `with_accounts`:
+/// the tool has named accounts ([`new_without_id`]).
+pub fn again<'a>(tool: &AiTool, id: Option<&'a str>, with_accounts: bool) -> Start<'a> {
     let mode = again_mode(tool);
     match id {
         Some(id) if mode == StartMode::Continue && args_by_id(tool, id).is_some() => Start::Id(id),
-        _ if new_without_id(tool) => Start::Mode(StartMode::New),
+        _ if new_without_id(tool, with_accounts) => Start::Mode(StartMode::New),
         _ => Start::Mode(mode),
     }
 }
 
 /// A restart or restore of `tool` with no usable id starts a new conversation instead of the
 /// continue arguments: codex's `resume --last` takes the newest conversation of the shared
-/// sessions folder, which may be another tab's (FR-1). claude keeps `--continue` for a session
-/// from before ids were kept (D5).
-pub fn new_without_id(tool: &AiTool) -> bool {
-    tool.name == "codex" && again_mode(tool) == StartMode::Continue
+/// sessions folder, which may be another tab's (FR-1). Likewise for any tool once it has named
+/// accounts (D72): `--continue` may open a conversation of another account. claude without
+/// accounts keeps `--continue` for a session from before ids were kept (D5).
+pub fn new_without_id(tool: &AiTool, with_accounts: bool) -> bool {
+    again_mode(tool) == StartMode::Continue && (tool.name == "codex" || with_accounts)
 }
 
 /// The start as a line for the screen (`claude --continue`); a word with a space or a quote is
@@ -219,6 +266,121 @@ pub fn absolute_path(path: &OsStr) -> OsString {
         .filter(|d| d.first() == Some(&b'/'))
         .collect();
     OsString::from(OsStr::from_bytes(&kept.join(&b':')))
+}
+
+/// The `PATH` agents are looked up on and run with: the login shell's entries first (what the
+/// user's terminal finds), then vr-ide's own entries it lacks; relative and empty entries never
+/// (SEC-8), no folder twice. `None` when neither has an absolute entry.
+pub fn tool_path(login: Option<&OsStr>, own: Option<&OsStr>) -> Option<OsString> {
+    let mut kept: Vec<&[u8]> = Vec::new();
+    for p in [login, own].into_iter().flatten() {
+        for d in p.as_bytes().split(|&b| b == b':') {
+            if d.first() == Some(&b'/') && !kept.contains(&d) {
+                kept.push(d);
+            }
+        }
+    }
+    (!kept.is_empty()).then(|| OsString::from(OsStr::from_bytes(&kept.join(&b':'))))
+}
+
+/// The login shell's `PATH` (A5): read once, in the background from startup, for a launch that
+/// did not come from a terminal (the desktop icon). Such a launch gets the session's `PATH`,
+/// which lacks the folders the user's shell adds (`~/.local/bin`, nvm, pnpm); a terminal launch
+/// already has them (and its `nvm use`, venv or direnv choices), so it probes nothing.
+#[derive(Clone, Default)]
+pub struct LoginPath(std::sync::Arc<LoginPathInner>);
+
+#[derive(Default)]
+struct LoginPathInner {
+    probe: std::sync::Mutex<Option<std::thread::JoinHandle<Result<OsString, String>>>>,
+    value: std::sync::OnceLock<Result<OsString, String>>,
+}
+
+impl LoginPath {
+    /// A known value (tests, or nothing to add); never reported as failed.
+    pub fn ready(path: Option<OsString>) -> LoginPath {
+        let inner = LoginPathInner::default();
+        let _ = inner.value.set(path.ok_or_else(String::new));
+        LoginPath(std::sync::Arc::new(inner))
+    }
+
+    /// Starts reading `shell`'s `PATH` in the background.
+    pub(crate) fn probe(shell: PathBuf, home: Option<PathBuf>) -> LoginPath {
+        let handle = std::thread::Builder::new()
+            .name("vr-login-path".into())
+            .spawn(move || {
+                super::login::login_shell_path(
+                    &shell,
+                    home.as_deref(),
+                    super::login::LOGIN_PATH_TIMEOUT,
+                )
+            })
+            .ok();
+        let inner = LoginPathInner {
+            probe: std::sync::Mutex::new(handle),
+            value: std::sync::OnceLock::new(),
+        };
+        LoginPath(std::sync::Arc::new(inner))
+    }
+
+    /// For this launch: nothing when it came from a terminal (`from_terminal`: a terminal on any
+    /// standard stream, or the window process a terminal launch detached), else a probe of
+    /// `shell` (`$SHELL`, absolute only).
+    pub fn for_launch(
+        from_terminal: bool,
+        shell: Option<OsString>,
+        home: Option<PathBuf>,
+    ) -> LoginPath {
+        match shell.map(PathBuf::from) {
+            Some(shell) if !from_terminal && shell.is_absolute() => LoginPath::probe(shell, home),
+            _ => LoginPath::ready(None),
+        }
+    }
+
+    /// The login shell's `PATH`; waits for the probe the first time (at most its timeout).
+    pub fn get(&self) -> Option<&OsStr> {
+        // Joined under the lock: a second caller waits there, then finds the value. Without a
+        // probe (the default) the value is "nothing", at once.
+        if self.0.value.get().is_none()
+            && let Ok(mut slot) = self.0.probe.lock()
+            && self.0.value.get().is_none()
+        {
+            let found = match slot.take() {
+                Some(h) => h.join().unwrap_or_else(|_| Err("the probe failed".into())),
+                None => Err(String::new()),
+            };
+            let _ = self.0.value.set(found);
+        }
+        self.0.value.get()?.as_ref().ok().map(OsString::as_os_str)
+    }
+
+    /// Without waiting: `Some` with the `PATH` (or `None` for none) once the probe has ended,
+    /// `None` while it still runs.
+    pub fn try_get(&self) -> Option<Option<&OsStr>> {
+        if self.0.value.get().is_none() {
+            let finished = self
+                .0
+                .probe
+                .try_lock()
+                .ok()
+                .is_some_and(|h| h.as_ref().is_none_or(|h| h.is_finished()));
+            if !finished {
+                return None;
+            }
+            return Some(self.get());
+        }
+        Some(self.0.value.get()?.as_ref().ok().map(OsString::as_os_str))
+    }
+
+    /// Why a started probe gave no `PATH`, once it has ended; `None` while it runs, after a
+    /// `PATH` was read, or without a probe.
+    pub fn failure(&self) -> Option<&str> {
+        self.try_get()?;
+        match self.0.value.get()? {
+            Err(e) if !e.is_empty() => Some(e),
+            _ => None,
+        }
+    }
 }
 
 /// vr-ide's own variables in `vars`: an agent never gets them.
@@ -340,8 +502,14 @@ mod tests {
             args_by_id(&claude, ID).unwrap(),
             ["--model", "o4 mini", "--resume", ID]
         );
-        assert_eq!(again(&claude, Some(ID)), Start::Id(ID));
-        assert_eq!(again(&claude, None), Start::Mode(StartMode::Continue));
+        assert_eq!(again(&claude, Some(ID), true), Start::Id(ID));
+        assert_eq!(
+            again(&claude, None, false),
+            Start::Mode(StartMode::Continue)
+        );
+        // D72: with named accounts no id never means the folder's latest conversation.
+        assert_eq!(again(&claude, None, true), Start::Mode(StartMode::New));
+        assert!(new_without_id(&claude, true) && !new_without_id(&claude, false));
         for bad in [
             "--dangerously-skip-permissions",
             "-x",
@@ -353,7 +521,7 @@ mod tests {
         ] {
             assert_eq!(args_by_id(&claude, bad), None, "{bad:?}");
             assert_eq!(
-                again(&claude, Some(bad)),
+                again(&claude, Some(bad), false),
                 Start::Mode(StartMode::Continue),
                 "{bad:?}"
             );
@@ -363,7 +531,7 @@ mod tests {
             args_by_id(&tool(), ID).unwrap(),
             ["--model", "o4 mini", "resume", ID]
         );
-        assert_eq!(again(&tool(), Some(ID)), Start::Id(ID));
+        assert_eq!(again(&tool(), Some(ID), false), Start::Id(ID));
         assert_eq!(
             args_by_id(&tool(), "--dangerously-bypass-approvals-and-sandbox"),
             None
@@ -372,9 +540,16 @@ mod tests {
         let mut gemini = tool();
         gemini.name = "gemini".into();
         assert_eq!(args_by_id(&gemini, ID), None);
-        assert_eq!(again(&gemini, Some(ID)), Start::Mode(StartMode::Continue));
+        assert_eq!(
+            again(&gemini, Some(ID), false),
+            Start::Mode(StartMode::Continue)
+        );
         claude.continue_args.clear();
-        assert_eq!(again(&claude, Some(ID)), Start::Mode(StartMode::New));
+        assert_eq!(again(&claude, Some(ID), false), Start::Mode(StartMode::New));
+        assert!(
+            !new_without_id(&claude, true),
+            "nothing to continue: its own mode"
+        );
     }
 
     /// `line` the way a terminal `width` wide shows it: cut into rows, each without its trailing

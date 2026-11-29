@@ -783,3 +783,4 @@
 - 20:04 D109: remote work resumes in parallel with team P2; P3 after P2. Started: R28d (opus, worktree r28d from master) and the P2 survey/plan draft (Plan agent, opus).
 - 20:06 user bug B1: missing scroll bar on the AI tool → light tier (sonnet developer + design QA), worktree b1, files disjoint from R28d. User away again.
 - 20:21 watchdog: running R28d (dev opus, test build), B1b (dev sonnet), P2-1 (dev sonnet), P2-4 (dev opus); B1 post-merge test + reinstall in a slot. monitor: plugin removed (D101), scans run by the leader per P1 rule set when due.
+- 20:32 watchdog: B1 post-merge test ok (181 passed); install.sh running in a slot. Running: R28d, B1b, P2-1, P2-4 (P2-4 guard in a slot; others queued for slots).

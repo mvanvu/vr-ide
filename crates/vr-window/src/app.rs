@@ -100,6 +100,18 @@ pub trait WindowHandler {
 /// Opens the window and runs until a step quits (or presenting or the display fails). Returns
 /// `Err` only when the window never started, before the handler saw anything.
 pub fn run(options: WindowOptions, handler: &mut impl WindowHandler) -> Result<(), StartError> {
+    connect()?.run(options, handler)
+}
+
+/// The connection to the display server, made before the window opens: a caller learns that
+/// no display answers before it sets anything up for the window (see [`connect`]).
+pub struct Display {
+    event_loop: EventLoop<()>,
+}
+
+/// Connects to the display server (once per process). `Err` when none answers; nothing else
+/// happened yet.
+pub fn connect() -> Result<Display, StartError> {
     let event_loop = EventLoop::new()?;
     #[cfg(all(
         unix,
@@ -111,6 +123,25 @@ pub fn run(options: WindowOptions, handler: &mut impl WindowHandler) -> Result<(
             x11::install();
         }
     }
+    Ok(Display { event_loop })
+}
+
+impl Display {
+    /// As [`run`], on this connection.
+    pub fn run(
+        self,
+        options: WindowOptions,
+        handler: &mut impl WindowHandler,
+    ) -> Result<(), StartError> {
+        run_on(self.event_loop, options, handler)
+    }
+}
+
+fn run_on(
+    event_loop: EventLoop<()>,
+    options: WindowOptions,
+    handler: &mut impl WindowHandler,
+) -> Result<(), StartError> {
     let mut runner = Runner {
         handler,
         options: Some(options),

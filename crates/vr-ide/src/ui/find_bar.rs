@@ -20,11 +20,6 @@ use crate::ui::search_panel;
 /// Below this width the labels shrink to one letter.
 const NARROW: u16 = 36;
 
-/// Shown at the end of the replace row: Enter asks whether to replace this match or all of them.
-const REPLACE_HELP: &str = "enter replace";
-/// Project scope: Enter in the replace field shows the preview.
-const PREVIEW_HELP: &str = "enter preview";
-
 /// Fewest list rows the box shows (when the editor has room for them and one row).
 const LIST_MIN_ROWS: u16 = 3;
 
@@ -85,7 +80,10 @@ fn content_rows(app: &App, width: u16) -> (usize, usize) {
             )
         }
     };
-    let notes: usize = errors.iter().map(|e| wrapped(e)).sum();
+    let notes: usize = errors
+        .iter()
+        .map(|e| wrapped(&crate::commands::search::worker_text(app.lang(), e)))
+        .sum();
     let status = match app.find.scope {
         Scope::Project => {
             let s = search_status(app);
@@ -107,15 +105,15 @@ fn content_rows(app: &App, width: u16) -> (usize, usize) {
 fn scope_label(app: &App, project: bool, width: u16) -> String {
     let narrow = width < NARROW;
     match (project, narrow) {
-        (false, false) => " File ".into(),
-        (false, true) => " F ".into(),
+        (false, false) => app.t("find.label_file").into(),
+        (false, true) => app.t("find.label_file_short").into(),
         (true, true) => match search::folder_label(app, usize::from(width / 3).max(4)) {
-            Some(f) => format!(" P: {f} "),
-            None => " P ".into(),
+            Some(f) => app.tf("find.label_project_short_in", &[("folder", &f)]),
+            None => app.t("find.label_project_short").into(),
         },
         (true, false) => match search::folder_label(app, usize::from(width / 3).max(8)) {
-            Some(f) => format!(" Project: {f} "),
-            None => " Project ".into(),
+            Some(f) => app.tf("find.label_project_in", &[("folder", &f)]),
+            None => app.t("find.label_project").into(),
         },
     }
 }
@@ -209,13 +207,19 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App, theme: &Theme) {
     // Row 1: the replacement.
     if fields > 1 {
         let y = area.y + 1;
-        let label = if narrow { "R " } else { "Replace " };
-        let label_w = label.len() as u16;
+        let label = if narrow {
+            app.t("find.replace_label_short")
+        } else {
+            app.t("find.replace_label")
+        };
+        let label_w = Span::raw(label).width() as u16;
         buf.set_string(area.x, y, label, theme.status);
         let help = match (narrow, project) {
             (true, _) => "",
-            (false, false) => REPLACE_HELP,
-            (false, true) => PREVIEW_HELP,
+            // Enter asks whether to replace this match or all of them; in project scope it shows
+            // the preview.
+            (false, false) => app.t("find.help_replace"),
+            (false, true) => app.t("find.help_preview"),
         };
         let help_w = Span::raw(help).width() as u16;
         let show_help = !help.is_empty() && area.width >= label_w + help_w + 2 + 10;
@@ -258,24 +262,27 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App, theme: &Theme) {
 /// Project scope, row 0: the search status, or what the preview / replace is doing.
 fn search_status(app: &App) -> String {
     match &app.search.preview {
-        Some(p) if p.job.is_some() => p.progress_text().unwrap_or_default(),
-        Some(p) if p.applied => "Replaced; Esc searches again".to_string(),
-        Some(_) => "Space toggles, Enter replaces".to_string(),
-        None => app.search.status_text(),
+        Some(p) if p.job.is_some() => p.progress_text(app.lang()).unwrap_or_default(),
+        Some(p) if p.applied => app.t("find.replaced").to_string(),
+        Some(_) => app.t("find.preview_help").to_string(),
+        None => app.search.status_text(app.lang()),
     }
 }
 
 /// Lines shown in an empty list: how to search, and the key that switches the scope (not
 /// with no file open: the project box cannot switch to a file then).
 fn hint(app: &App) -> String {
-    const SYNTAX: &str = "/re/ regex · …/i ignore case · \\/ a slash";
+    let syntax = app.t("find.syntax");
     let other = match app.find.scope {
-        Scope::File => "project",
-        Scope::Project if app.active_doc().is_some() => "file",
-        Scope::Project => return SYNTAX.to_string(),
+        Scope::File => app.t("find.scope_project"),
+        Scope::Project if app.active_doc().is_some() => app.t("find.scope_file"),
+        Scope::Project => return syntax.to_string(),
     };
     let key = app.key_hint("find.open");
-    format!("{key}: search the {other} · {SYNTAX}")
+    app.tf(
+        "find.hint",
+        &[("key", &key), ("other", &other), ("syntax", &syntax)],
+    )
 }
 
 /// Notes above the list (a status, errors, the hint of an empty box), each wrapped: they
@@ -307,7 +314,13 @@ fn render_project_list(
     let dim = theme.popup.patch(theme.dim);
     let warn = theme.popup.patch(theme.warning);
     let mut lines: Vec<(String, Style)> = status.into_iter().map(|s| (s, dim)).collect();
-    lines.extend(app.search.errors.iter().map(|e| (e.clone(), warn)));
+    let lang = app.lang();
+    lines.extend(
+        app.search
+            .errors
+            .iter()
+            .map(|e| (crate::commands::search::worker_text(lang, e), warn)),
+    );
     if app.search.input.text().is_empty() && app.search.preview.is_none() {
         lines.push((hint(app), dim));
     }

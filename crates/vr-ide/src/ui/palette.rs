@@ -9,6 +9,7 @@ use ratatui::widgets::{Block, Clear, Widget};
 use crate::app::App;
 use crate::commands::completion;
 use crate::commands::palette::{PaletteItem, PaletteMode};
+use crate::i18n;
 use crate::theme::Theme;
 
 /// Widest the palette gets.
@@ -46,6 +47,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App, theme: &Theme) {
         ),
         Some(false) => (None, Vec::new()),
     };
+    let lang = app.lang();
     let Some(p) = &mut app.palette else {
         return;
     };
@@ -95,7 +97,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App, theme: &Theme) {
     // Tab completion (D6) owns the area under the list while it is open.
     let comp = p.completion.clone();
     if let Some(c) = &comp {
-        detail_lines = completion_detail(c, text_w);
+        detail_lines = completion_detail(c, text_w, lang);
         need = detail_lines.len();
     }
     // `/ssh`: as many rows as the longest row's detail needs (D323).
@@ -125,10 +127,13 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App, theme: &Theme) {
     let buf = frame.buffer_mut();
     Clear.render(rect, buf);
     Block::bordered()
-        .title(match p.mode {
-            PaletteMode::Commands => " Command Palette ",
-            PaletteMode::Files => " Go to File ",
-        })
+        .title(format!(
+            " {} ",
+            match p.mode {
+                PaletteMode::Commands => i18n::t(lang, "palette.title_commands"),
+                PaletteMode::Files => i18n::t(lang, "palette.title_files"),
+            }
+        ))
         .style(theme.popup)
         .border_style(theme.popup_border)
         .render(rect, buf);
@@ -151,10 +156,10 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App, theme: &Theme) {
     let tag = match &comp {
         None => String::new(),
         Some(c) => {
-            let full = c.tag();
+            let full = c.tag(lang);
             if fits(&full) {
                 full
-            } else if let Some(s) = c.short_tag().filter(|s| fits(s)) {
+            } else if let Some(s) = c.short_tag(lang).filter(|s| fits(s)) {
                 s
             } else if matches!(c.phase, completion::Phase::List(_)) {
                 full
@@ -216,7 +221,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App, theme: &Theme) {
         buf.set_stringn(
             x0 + 1,
             list.y,
-            p.empty_text(),
+            p.empty_text(lang),
             width,
             theme.popup.patch(theme.dim),
         );
@@ -539,10 +544,14 @@ fn ellipsize(text: &str, cells: usize) -> String {
 /// The lines under the list while a completion is open: the common part's candidates on one
 /// line, the folder paths come from, or the key hint. `/ssh` destinations show the window's
 /// own `runs:` detail instead (none here).
-fn completion_detail(c: &completion::Completion, width: u16) -> Vec<String> {
+fn completion_detail(
+    c: &completion::Completion,
+    width: u16,
+    lang: crate::i18n::Lang,
+) -> Vec<String> {
     match (c.phase, &c.note) {
-        (completion::Phase::Common, _) => vec![ellipsize(&c.detail(), usize::from(width))],
+        (completion::Phase::Common, _) => vec![ellipsize(&c.detail(lang), usize::from(width))],
         (completion::Phase::List(_), completion::Note::SshRuns) => Vec::new(),
-        _ => wrap_cut(&c.detail(), width, MAX_DETAIL_ROWS),
+        _ => wrap_cut(&c.detail(lang), width, MAX_DETAIL_ROWS),
     }
 }

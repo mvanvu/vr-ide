@@ -162,7 +162,8 @@ pub fn open(app: &mut App, column: u16, row: u16) {
                 label,
                 command,
                 key: app.display_key(command).unwrap_or_default(),
-                enabled: true,
+                // Replace in Folder is local only for now (place table): dimmed on a server.
+                enabled: !(app.is_remote() && command == "explorer.replace_folder"),
             });
         }
     }

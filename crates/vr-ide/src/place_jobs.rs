@@ -1,0 +1,1254 @@
+//! Place jobs (R23): the file calls of a remote window off the UI thread.
+//!
+//! [`run`] is `App::run_place_job` of the plan, the general form of `run_ws_job`: in a remote
+//! window the work runs on a thread of its own and the UI waits at most [`JOB_WAIT`]; an answer
+//! that comes in time is applied at once, a later one by [`drain`] from `App::tick`, never while
+//! a dialog, the palette or the folder picker is open (applying it then would replace what the
+//! user is doing). A local window runs the work and its answer in place, as it always did.
+//!
+//! On top of it, the editor's file flows of a remote window (SEC-R8, AC-R7, AC-R8, AC-R13):
+//! - open: `WorkspaceFs::open_doc`; a link that leads out of the workspace folder asks once per
+//!   link (SEC-R12); a file over 16 MiB, a FIFO or a device is refused with a message (SEC-R13);
+//! - save, save as, replace and keep mine: the bytes are taken on the UI thread and a shadow
+//!   document over them is saved by the server; the real document is marked saved at the
+//!   revision that was sent, so typing during a save stays unsaved. A server version other
+//!   than the one the user was shown is never replaced without the question (SEC-R14);
+//! - reload and the disk check, and the re-check of files that changed during a drop (AC-R14).
+
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
+use std::time::Duration;
+
+use remote_file::{FsFailure, doc_failure};
+use vr_core::{Change, DiskState, DocError, Document, Transaction};
+use vr_fs::{SaveHow, Seen};
+use vr_remote::error::RemoteError;
+use vr_remote::fs as remote_file;
+use vr_remote::remote::LinkState;
+
+use crate::app::App;
+use crate::commands::dialog::{DialogAction, DocRef, reopen_with_error};
+use crate::ui::dialog::{ConfirmDialog, DialogWidget};
+use crate::ui::safe_text::sanitize;
+
+/// How long the UI thread waits for a place job before it goes on and the answer is applied
+/// when it comes (the 300 ms budget of the spec).
+pub const JOB_WAIT: Duration = Duration::from_millis(300);
+
+/// Whether a job's answer is applied right away (the caller still waits for it) or later from
+/// [`drain`] (nobody waits: errors become notices).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum When {
+    Now,
+    Late,
+}
+
+/// What a job that is still running holds: its answer once in, and what to do with it.
+trait Pending {
+    /// Takes the answer if it came; `Err(())` when the worker ended without one.
+    fn poll(&mut self) -> Result<bool, ()>;
+    fn apply(self: Box<Self>, app: &mut App);
+}
+
+struct Typed<T, F> {
+    rx: Receiver<T>,
+    held: Option<T>,
+    then: F,
+}
+
+impl<T, R, F> Pending for Typed<T, F>
+where
+    F: FnOnce(&mut App, T, When) -> R,
+{
+    fn poll(&mut self) -> Result<bool, ()> {
+        if self.held.is_some() {
+            return Ok(true);
+        }
+        match self.rx.try_recv() {
+            Ok(t) => {
+                self.held = Some(t);
+                Ok(true)
+            }
+            Err(TryRecvError::Empty) => Ok(false),
+            Err(TryRecvError::Disconnected) => Err(()),
+        }
+    }
+
+    fn apply(self: Box<Self>, app: &mut App) {
+        let me = *self;
+        if let Some(t) = me.held {
+            (me.then)(app, t, When::Late);
+        }
+    }
+}
+
+/// Where a job stands.
+enum Step {
+    /// Its worker runs (or its answer waits to be applied).
+    Running(Box<dyn Pending>),
+    /// Not started: it waits for the earlier jobs on its paths ([`defer`]).
+    Queued(Box<dyn FnOnce(&mut App)>),
+}
+
+/// A place job whose answer has not been applied yet.
+pub struct PlaceJob {
+    /// For the notices ("Open a.txt").
+    what: String,
+    /// The server files it reads or writes. A later job on one of them starts only after this
+    /// one's answer was applied: the reads, checks and saves of one file run one at a time, in
+    /// the order they were asked, so a read never moves the version a save expects under it
+    /// (SEC-R14) and two saves of one file never race.
+    keys: Vec<PathBuf>,
+    step: Step,
+}
+
+impl std::fmt::Debug for PlaceJob {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PlaceJob")
+            .field("what", &self.what)
+            .field("keys", &self.keys)
+            .finish()
+    }
+}
+
+impl PlaceJob {
+    /// A key is a file or a folder: a job on a folder (an explorer rename, move, copy or
+    /// delete) shares every path below it, so it is ordered against the jobs on its files and on
+    /// the open tabs under it.
+    fn shares(&self, keys: &[PathBuf]) -> bool {
+        self.keys
+            .iter()
+            .any(|k| keys.iter().any(|o| k.starts_with(o) || o.starts_with(k)))
+    }
+}
+
+/// The jobs of a window not applied yet, oldest first.
+#[derive(Debug, Default)]
+pub struct PlaceJobs {
+    list: Vec<PlaceJob>,
+    /// While [`drain`] applies the job that stood at `.0`, with the list `.1` long once it was
+    /// taken out: the jobs that answer starts take its place, so only the jobs before `.0` and
+    /// those it started already come first.
+    applying: Option<(usize, usize)>,
+}
+
+impl PlaceJobs {
+    /// Drops every job not applied yet (the workspace changed: their answers are about files
+    /// of the folder left). Workers still running end on their own; nobody takes their answer.
+    pub fn clear(&mut self) {
+        self.list.clear();
+        self.applying = None;
+    }
+}
+
+/// Whether a job on one of `keys` that comes before a new one has not been applied yet.
+fn blocked(app: &App, keys: &[PathBuf]) -> bool {
+    let jobs = &app.place_jobs;
+    match jobs.applying {
+        Some((at, len)) => {
+            let at = at.min(jobs.list.len());
+            let len = len.clamp(at, jobs.list.len());
+            jobs.list[..at]
+                .iter()
+                .chain(&jobs.list[len..])
+                .any(|j| j.shares(keys))
+        }
+        None => jobs.list.iter().any(|j| j.shares(keys)),
+    }
+}
+
+/// Queues `start` behind the jobs on `keys`; [`drain`] calls it once their answers are applied.
+fn defer(app: &mut App, what: String, keys: Vec<PathBuf>, start: impl FnOnce(&mut App) + 'static) {
+    app.info(app.tf("rfile.queued", &[("what", &what)]));
+    app.place_jobs.list.push(PlaceJob {
+        what,
+        keys,
+        step: Step::Queued(Box::new(start)),
+    });
+    app.dirty = true;
+}
+
+/// Runs `work` and gives its result to `then`. Local window: both at once. Remote window: `work`
+/// on a thread; `Some(then's answer)` when it finished within [`JOB_WAIT`], else `None` and
+/// `then` runs later from [`drain`] (with [`When::Late`]).
+pub fn run<T, R>(
+    app: &mut App,
+    what: String,
+    work: impl FnOnce() -> T + Send + 'static,
+    then: impl FnOnce(&mut App, T, When) -> R + 'static,
+) -> Option<R>
+where
+    T: Send + 'static,
+    R: 'static,
+{
+    run_on(app, Vec::new(), what, work, then)
+}
+
+/// [`run`] for an explorer operation on the server paths `keys` (files or folders, with the
+/// paths it creates): it starts only after the earlier jobs on those paths and below them were
+/// applied, and a later file job there waits for it. So a late save never recreates a file the
+/// explorer deleted or renamed meanwhile, and a save asked after the operation goes to the
+/// path the tab has by then. A queued operation's answer always comes with [`When::Late`].
+pub fn run_paths<T, R>(
+    app: &mut App,
+    keys: Vec<PathBuf>,
+    what: String,
+    work: impl FnOnce() -> T + Send + 'static,
+    then: impl FnOnce(&mut App, T, When) -> R + 'static,
+) -> Option<R>
+where
+    T: Send + 'static,
+    R: 'static,
+{
+    if !blocked(app, &keys) {
+        return run_on(app, keys, what, work, then);
+    }
+    // `drain` starts it only when no earlier job shares one of its paths.
+    defer(app, what.clone(), keys.clone(), move |app| {
+        run_on(app, keys, what, work, move |app, t, _| {
+            then(app, t, When::Late);
+        });
+    });
+    None
+}
+
+/// [`run`] for a job on the server files `keys`. The caller checked [`blocked`] first (and
+/// queued itself with [`defer`] when it was), so this job is the next one on those files.
+fn run_on<T, R>(
+    app: &mut App,
+    keys: Vec<PathBuf>,
+    what: String,
+    work: impl FnOnce() -> T + Send + 'static,
+    then: impl FnOnce(&mut App, T, When) -> R + 'static,
+) -> Option<R>
+where
+    T: Send + 'static,
+    R: 'static,
+{
+    if !app.is_remote() {
+        let t = work();
+        return Some(then(app, t, When::Now));
+    }
+    let (tx, rx) = mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .name("vr-place-job".into())
+        .spawn(move || {
+            let _ = tx.send(work());
+        });
+    if let Err(e) = spawned {
+        let e = e.to_string();
+        app.error(app.tf("rfile.no_thread", &[("what", &what), ("error", &e)]));
+        return None;
+    }
+    match rx.recv_timeout(JOB_WAIT) {
+        Ok(t) => Some(then(app, t, When::Now)),
+        Err(RecvTimeoutError::Disconnected) => {
+            app.error(app.tf("rfile.stopped", &[("what", &what)]));
+            None
+        }
+        Err(RecvTimeoutError::Timeout) => {
+            app.info(app.tf("rfile.waiting", &[("what", &what)]));
+            app.place_jobs.list.push(PlaceJob {
+                what,
+                keys,
+                step: Step::Running(Box::new(Typed {
+                    rx,
+                    held: None,
+                    then,
+                })),
+            });
+            app.dirty = true;
+            None
+        }
+    }
+}
+
+/// Applies the answers of jobs that came in and starts the queued jobs whose turn it is (event
+/// loop, through `App::tick`; never waits for a worker). Held while a dialog, the palette or the
+/// folder picker is open. A job waits for every earlier job that shares one of its files.
+pub fn drain(app: &mut App) {
+    let mut at = 0;
+    while at < app.place_jobs.list.len() {
+        let busy = app.dialog.is_some() || app.palette.is_some() || app.folder_picker.is_some();
+        let jobs = &mut app.place_jobs.list;
+        let (earlier, rest) = jobs.split_at_mut(at);
+        let job = &mut rest[0];
+        let ready = if earlier.iter().any(|e| e.shares(&job.keys)) {
+            Ok(false)
+        } else {
+            match &mut job.step {
+                Step::Running(p) => p.poll(),
+                Step::Queued(_) => Ok(true),
+            }
+        };
+        match ready {
+            Ok(true) if !busy => {
+                let job = app.place_jobs.list.remove(at);
+                let len = app.place_jobs.list.len();
+                app.place_jobs.applying = Some((at, len));
+                match job.step {
+                    Step::Running(p) => p.apply(app),
+                    Step::Queued(start) => start(app),
+                }
+                app.place_jobs.applying = None;
+                app.dirty = true;
+                let jobs = &mut app.place_jobs.list;
+                if jobs.len() < len {
+                    // Cleared by the answer (workspace switch): nothing older is left.
+                    return;
+                }
+                // What the answer started takes its place, before the later jobs on its files.
+                let added: Vec<PlaceJob> = jobs.drain(len..).collect();
+                let n = added.len();
+                jobs.splice(at..at, added);
+                at += n;
+            }
+            Ok(_) => at += 1,
+            Err(()) => {
+                let job = app.place_jobs.list.remove(at);
+                app.error(app.tf("rfile.stopped", &[("what", &job.what)]));
+            }
+        }
+    }
+}
+
+/// Place jobs whose answer has not been applied yet (queued ones included).
+pub fn pending(app: &App) -> usize {
+    app.place_jobs.list.len()
+}
+
+/// Running jobs whose worker answered (the answer not applied yet): lets a test act between a
+/// worker's end and its answer being applied.
+#[cfg(test)]
+pub fn answered(app: &mut App) -> usize {
+    app.place_jobs
+        .list
+        .iter_mut()
+        .map(|j| match &mut j.step {
+            Step::Running(p) => p.poll() == Ok(true),
+            Step::Queued(_) => false,
+        })
+        .filter(|&ready| ready)
+        .count()
+}
+
+// ---- helpers --------------------------------------------------------------------------------------
+
+/// A server path as notices show it (SEC-R10).
+fn shown(app: &App, p: &Path) -> String {
+    sanitize(&app.display_path(p))
+}
+
+fn connected(app: &App) -> bool {
+    app.remote()
+        .is_none_or(|r| matches!(r.state(), LinkState::Connected))
+}
+
+/// The link was down when the call was made.
+fn is_disconnected(e: &DocError) -> bool {
+    matches!(e, DocError::Io(io) if io.kind() == std::io::ErrorKind::NotConnected)
+}
+
+/// `RemoteFs` encodes an absent file as this one-byte version.
+fn is_absent(seen: &Seen) -> bool {
+    seen.as_remote() == Some(&[0u8][..])
+}
+
+/// An error of a remote call as a notice text.
+fn error_text(app: &App, e: &DocError) -> String {
+    sanitize(&crate::i18n::doc_error(app.lang(), e))
+}
+
+/// `stem (conflict).ext` next to `target`, numbered from 2 while an open tab holds the name.
+/// Whether the server has such a file is found out by the first save, which expects none.
+fn conflict_path(app: &App, target: &Path) -> PathBuf {
+    (1..)
+        .map(|n| {
+            // OsString pieces: a name that is not UTF-8 keeps its bytes.
+            let mut name = target.file_stem().unwrap_or_default().to_os_string();
+            name.push(if n == 1 {
+                " (conflict)".to_string()
+            } else {
+                format!(" (conflict {n})")
+            });
+            if let Some(ext) = target.extension() {
+                name.push(".");
+                name.push(ext);
+            }
+            target.with_file_name(name)
+        })
+        .find(|p| find(app, p).is_none())
+        .expect("a free name")
+}
+
+fn find(app: &App, path: &Path) -> Option<usize> {
+    app.docs
+        .iter()
+        .position(|d| d.path.as_deref() == Some(path))
+}
+
+/// `fresh` (just read from the server) in place of document `doc`'s text, as one undo step;
+/// the document is then saved at that text.
+fn apply_fresh(doc: &mut Document, fresh: Document) {
+    let text = fresh.buffer.text().to_string();
+    if doc.buffer.text() != text.as_str() {
+        let sel = doc.buffer.selection().clone();
+        let len = doc.buffer.text().len_chars();
+        doc.buffer.break_undo_group();
+        doc.buffer
+            .apply(Transaction::new(vec![Change::new(0, len, text)]).with_selection(sel));
+        doc.buffer.break_undo_group();
+    }
+    doc.line_ending = fresh.line_ending;
+    doc.encoding = fresh.encoding;
+    doc.read_only = fresh.read_only;
+    doc.highlight = fresh.highlight;
+    let rev = doc.buffer.revision();
+    doc.mark_saved_at(rev);
+}
+
+// ---- open -----------------------------------------------------------------------------------------
+
+/// Opens the server file `path` in a new tab. `allow_outside`: the user said yes to reading
+/// through this link out of the workspace folder (recorded for the link by `RemoteFs`).
+/// `Some(Err(text))` when the answer came in time and the file could not be opened (the caller
+/// shows it), `Some(Ok)` when it opened or a question opened instead, `None` while it runs.
+pub fn open_remote(
+    app: &mut App,
+    path: PathBuf,
+    allow_outside: bool,
+) -> Option<Result<(), String>> {
+    // Already open: a second read would move the version the open tab's saves expect.
+    if let Some(i) = find(app, &path) {
+        app.set_active(i);
+        return Some(Ok(()));
+    }
+    let what = app.tf("rfile.job_open", &[("name", &shown(app, &path))]);
+    let keys = vec![path.clone()];
+    if blocked(app, &keys) {
+        defer(app, what, keys, move |app| {
+            if let Some(Err(msg)) = open_remote(app, path, allow_outside) {
+                app.error(msg);
+            }
+        });
+        return None;
+    }
+    let fs = app.fs();
+    let max = app.settings.max_highlight_bytes;
+    let p = path.clone();
+    run_on(
+        app,
+        keys,
+        what,
+        move || fs.open_doc(&p, max, allow_outside),
+        move |app, r, when| finish_open(app, &path, r, when),
+    )
+}
+
+fn finish_open(
+    app: &mut App,
+    path: &Path,
+    r: Result<Document, DocError>,
+    when: When,
+) -> Result<(), String> {
+    // A tab on the path appeared meanwhile. This read set the version its saves expect, so a
+    // tab that does not hold exactly these bytes asks before its next save.
+    if let Some(i) = find(app, path) {
+        let tab = &app.docs[i];
+        let moved = r
+            .as_ref()
+            .is_ok_and(|d| tab.is_modified() || d.buffer.text() != tab.buffer.text());
+        if moved {
+            app.docs[i].set_disk_state(DiskState::ChangedOnDisk);
+        }
+        app.set_active(i);
+        return Ok(());
+    }
+    let e = match r {
+        Ok(doc) => {
+            app.add_doc(doc, path);
+            return Ok(());
+        }
+        Err(e) => e,
+    };
+    let name = shown(app, path);
+    if let Some(FsFailure::OutsideRoot { target, .. }) = doc_failure(&e) {
+        ask_outside(app, path, target);
+        return Ok(());
+    }
+    let msg = match &e {
+        DocError::Io(io) if io.kind() == std::io::ErrorKind::FileTooLarge => {
+            app.tf("rfile.too_large", &[("name", &name)])
+        }
+        _ if matches!(
+            doc_failure(&e),
+            Some(FsFailure::Remote(RemoteError::Rpc(
+                vr_proto::msg::RpcError::NotRegular
+            )))
+        ) =>
+        {
+            app.tf("rfile.not_regular", &[("name", &name)])
+        }
+        _ if is_disconnected(&e) => app.tf("rfile.not_opened_disconnected", &[("name", &name)]),
+        _ => format!("{name}: {}", error_text(app, &e)),
+    };
+    match when {
+        When::Now => Err(msg),
+        When::Late => {
+            app.error(msg);
+            Ok(())
+        }
+    }
+}
+
+/// Characters of a link target the question shows.
+const TARGET_MAX: usize = 120;
+
+/// "This link leads out of the workspace folder: open it?" (SEC-R12). `target` is the link
+/// text the server reported: shown made visible and cut, never logged (SEC-R26).
+fn ask_outside(app: &mut App, path: &Path, target: &[u8]) {
+    let mut target = sanitize(&String::from_utf8_lossy(target));
+    if target.chars().count() > TARGET_MAX {
+        target = target.chars().take(TARGET_MAX - 1).collect();
+        target.push('…');
+    }
+    if target.is_empty() {
+        target = "?".to_string();
+    }
+    let host = crate::commands::explorer::host(app).unwrap_or_default();
+    let message = app.tf(
+        "rfile.outside_ask",
+        &[
+            ("name", &shown(app, path)),
+            ("target", &target),
+            ("host", &host),
+        ],
+    );
+    let mut dialog = ConfirmDialog::new(
+        app.t("rfile.outside_title"),
+        message,
+        &[app.t("rfile.outside_open"), app.t("dialog.cancel")],
+    );
+    dialog.selected = 1;
+    app.open_dialog(
+        DialogWidget::Confirm(dialog),
+        DialogAction::OpenOutside(path.to_path_buf()),
+    );
+}
+
+// ---- save -----------------------------------------------------------------------------------------
+
+/// What follows a successful save.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AfterSave {
+    Nothing,
+    /// Close the tab (Save on the close question).
+    Close,
+}
+
+/// How a save job writes.
+enum How {
+    Checked,
+    OverwriteSeen(Seen),
+    /// To another path: replacing only `Seen` there, or whatever is there (`None`: the caller
+    /// confirmed it).
+    As(PathBuf, Option<Seen>),
+}
+
+/// The answer of a save job: the write's result and, after a refused write, the server's
+/// version now (for the question).
+struct Wrote {
+    result: Result<(), DocError>,
+    seen: Option<Result<Seen, DocError>>,
+}
+
+/// What [`start_save`] needs from the UI thread.
+struct SaveJob {
+    doc: DocRef,
+    /// The document's own path (where the version it holds lives).
+    own: PathBuf,
+    target: PathBuf,
+    how: How,
+    after: AfterSave,
+}
+
+/// Saves document `i` to its own server file (ctrl+s, Save on close, recreate).
+pub fn save_remote(
+    app: &mut App,
+    i: usize,
+    after: AfterSave,
+) -> crate::commands::file::SaveOutcome {
+    use crate::commands::file::SaveOutcome;
+    let Some(doc) = app.docs.get(i) else {
+        return SaveOutcome::Failed;
+    };
+    let Some(path) = doc.path.clone() else {
+        app.error(app.tf("file.no_name", &[("name", &app.t("file.untitled"))]));
+        return SaveOutcome::Failed;
+    };
+    start_save(
+        app,
+        SaveJob {
+            doc: DocRef::of(app, i),
+            own: path.clone(),
+            target: path,
+            how: How::Checked,
+            after,
+        },
+    )
+    .unwrap_or(SaveOutcome::Pending)
+}
+
+/// Runs a save job; `None` while it runs or waits for an earlier job on its files (it then
+/// starts from [`drain`], deciding again with the tab as it is by then).
+fn start_save(app: &mut App, mut job: SaveJob) -> Option<crate::commands::file::SaveOutcome> {
+    use crate::commands::file::SaveOutcome;
+    let i = job.doc.find(app)?;
+    // A plain save goes to the path the tab has when it starts: an explorer rename or move
+    // applied while it waited moved the tab, and the old path must not be written again.
+    if matches!(job.how, How::Checked)
+        && job.own == job.target
+        && let Some(now) = app.docs[i].path.clone()
+    {
+        job.own = now.clone();
+        job.target = now;
+    }
+    let name = shown(app, &job.target);
+    let mut keys = vec![job.own.clone()];
+    if job.target != job.own {
+        keys.push(job.target.clone());
+    }
+    if blocked(app, &keys) {
+        let what = app.tf("rfile.job_save", &[("name", &name)]);
+        defer(app, what, keys, move |app| {
+            start_save(app, job);
+        });
+        return None;
+    }
+    // A version the user has not seen is never replaced by a plain save: the question first.
+    if matches!(job.how, How::Checked) && app.docs[i].disk_state == DiskState::ChangedOnDisk {
+        ask_change(app, i, true, None);
+        return Some(SaveOutcome::Prompted);
+    }
+    // AC-R13: nothing is sent while the link is down; the tab stays modified.
+    if !connected(app) {
+        app.warn(app.tf("rfile.not_saved_disconnected", &[("name", &name)]));
+        return Some(SaveOutcome::Failed);
+    }
+    let doc = &mut app.docs[i];
+    // Read-only documents (a display decoding) are refused before anything is sent.
+    let bytes = match doc.to_bytes() {
+        Ok(b) => b,
+        Err(e) => {
+            let error = error_text(app, &e);
+            app.error(app.tf("file.save_failed", &[("name", &name), ("error", &error)]));
+            return Some(SaveOutcome::Failed);
+        }
+    };
+    doc.buffer.break_undo_group();
+    let rev = doc.buffer.revision();
+    let fs = app.fs();
+    let max = app.settings.max_highlight_bytes;
+    let own = job.own.clone();
+    let target = job.target.clone();
+    let how = job.how;
+    let what = app.tf("rfile.job_save", &[("name", &name)]);
+    let (doc_ref, after) = (job.doc, job.after);
+    run_on(
+        app,
+        keys,
+        what,
+        move || {
+            // The shadow is the document as sent; the real one stays with the UI thread.
+            let result = Document::from_bytes(&own, bytes, max).and_then(|mut shadow| {
+                match &how {
+                    How::Checked => fs.save_doc(&mut shadow, SaveHow::Checked),
+                    How::OverwriteSeen(seen) => {
+                        fs.save_doc(&mut shadow, SaveHow::OverwriteSeen(seen))
+                    }
+                    How::As(p, Some(seen)) => fs.save_doc(&mut shadow, SaveHow::AsSeen(p, seen)),
+                    How::As(p, None) => fs.save_doc(&mut shadow, SaveHow::As(p)),
+                }
+                .map(|_| ())
+            });
+            let seen = matches!(result, Err(DocError::ChangedOnDisk)).then(|| fs.seen(&target));
+            (Wrote { result, seen }, how, target)
+        },
+        move |app, (wrote, how, target), when| {
+            finish_save(app, &doc_ref, rev, &target, how, wrote, after, when)
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_save(
+    app: &mut App,
+    doc_ref: &DocRef,
+    rev: u64,
+    target: &Path,
+    how: How,
+    wrote: Wrote,
+    after: AfterSave,
+    when: When,
+) -> crate::commands::file::SaveOutcome {
+    use crate::commands::file::SaveOutcome;
+    let name = shown(app, target);
+    let Some(i) = doc_ref.find(app) else {
+        // The tab closed meanwhile; the write itself is done (or reported nowhere to keep).
+        return SaveOutcome::Failed;
+    };
+    match wrote.result {
+        Ok(()) => {
+            let old = app.docs[i].path.clone();
+            if old.as_deref() != Some(target) {
+                // Save As: the tab takes the new path. Another tab on it closes, unless it was
+                // edited while the save ran: then it stays under a free "(conflict)" name, so
+                // one path never has two tabs (the server version, the watch and the checks of
+                // a path reach one tab only), and saving it writes a new file, never over this
+                // save (no server version is known for that name, so the file must be absent).
+                app.docs[i].path = Some(target.to_path_buf());
+                let mut kept = Vec::new();
+                for j in crate::commands::file::other_tabs_on(app, i, target)
+                    .into_iter()
+                    .rev()
+                {
+                    if app.docs[j].is_modified() {
+                        let free = conflict_path(app, target);
+                        app.docs[j].path = Some(free.clone());
+                        app.docs[j].set_disk_state(DiskState::InSync);
+                        kept.push(format!("{name} → {}", shown(app, &free)));
+                        app.rewatch(Some(target), &free);
+                    } else {
+                        app.close_doc(j);
+                    }
+                }
+                if !kept.is_empty() {
+                    app.warn(app.tf("rfile.kept_changed", &[("list", &kept.join(", "))]));
+                }
+                app.rewatch(old.as_deref(), target);
+            }
+            let Some(i) = doc_ref.find(app) else {
+                return SaveOutcome::Saved;
+            };
+            app.docs[i].mark_saved_at(rev);
+            crate::commands::explorer::note_written(app, target);
+            app.dirty = true;
+            if after == AfterSave::Close {
+                // Text typed after the bytes went out is in no file yet: the tab stays.
+                if app.docs[i].is_modified() {
+                    app.warn(app.tf("rfile.changed_while_saving", &[("name", &name)]));
+                } else {
+                    app.close_doc(i);
+                }
+            }
+            SaveOutcome::Saved
+        }
+        Err(DocError::ChangedOnDisk) => {
+            let seen = wrote.seen.and_then(Result::ok);
+            match how {
+                How::As(..) => {
+                    let msg = app.tf("file.changed_nothing_replaced", &[("name", &name)]);
+                    app.warn(msg.clone());
+                    open_replace(app, i, target.to_path_buf(), seen, Some(msg));
+                }
+                How::OverwriteSeen(_) => {
+                    let msg = app.tf("file.changed_again", &[("name", &name)]);
+                    app.warn(msg.clone());
+                    app.docs[i].set_disk_state(DiskState::ChangedOnDisk);
+                    open_change(app, i, true, seen, Some(msg));
+                }
+                How::Checked => {
+                    app.docs[i].set_disk_state(DiskState::ChangedOnDisk);
+                    open_change(app, i, true, seen, None);
+                }
+            }
+            SaveOutcome::Prompted
+        }
+        Err(e) if is_disconnected(&e) => {
+            app.warn(app.tf("rfile.not_saved_disconnected", &[("name", &name)]));
+            SaveOutcome::Failed
+        }
+        Err(e) => {
+            let error = error_text(app, &e);
+            let msg = app.tf("file.save_failed", &[("name", &name), ("error", &error)]);
+            match how {
+                // The question comes back with the reason in it (as locally).
+                How::OverwriteSeen(seen) if when == When::Now || app.dialog.is_none() => {
+                    open_change(app, i, true, Some(seen), Some(msg))
+                }
+                _ => app.error(msg),
+            }
+            SaveOutcome::Failed
+        }
+    }
+}
+
+// ---- the questions --------------------------------------------------------------------------------
+
+/// The external-change question of document `i` about the server version now: the version is
+/// asked for first (a job), then the question opens with it (`error` shown first).
+fn ask_change(app: &mut App, i: usize, on_save: bool, error: Option<String>) {
+    let Some(path) = app.docs.get(i).and_then(|d| d.path.clone()) else {
+        return;
+    };
+    let doc_ref = DocRef::of(app, i);
+    let what = app.tf("rfile.job_check", &[("name", &shown(app, &path))]);
+    let keys = vec![path.clone()];
+    if blocked(app, &keys) {
+        defer(app, what, keys, move |app| {
+            // Still about the same file and still not settled by an answer before this one.
+            if let Some(i) = doc_ref.find(app)
+                && app.docs[i].path.as_deref() == Some(path.as_path())
+                && (on_save || app.docs[i].disk_state == DiskState::ChangedOnDisk)
+            {
+                ask_change(app, i, on_save, error);
+            }
+        });
+        return;
+    }
+    let fs = app.fs();
+    let p = path.clone();
+    run_on(
+        app,
+        keys,
+        what,
+        move || fs.seen(&p),
+        move |app, seen, _| {
+            if let Some(i) = doc_ref.find(app) {
+                let (seen, unread) = match seen {
+                    Ok(s) => (Some(s), None),
+                    Err(e) => (None, Some(error_text(app, &e))),
+                };
+                let error = match (error, unread) {
+                    (Some(a), Some(b)) => Some(format!("{a}\n{b}")),
+                    (a, b) => a.or(b),
+                };
+                open_change(app, i, on_save, seen, error);
+            }
+        },
+    );
+}
+
+/// Opens the external-change question of remote document `i` (same text and buttons as a
+/// local file's). `seen`: the server version it is about; `None` when it could not be read
+/// (Keep mine then writes nothing and reads again).
+fn open_change(app: &mut App, i: usize, on_save: bool, seen: Option<Seen>, error: Option<String>) {
+    let Some(path) = app.docs.get(i).and_then(|d| d.path.clone()) else {
+        return;
+    };
+    let name = shown(app, &path);
+    app.docs[i].set_disk_state(DiskState::ChangedOnDisk);
+    let unread = seen
+        .is_none()
+        .then(|| app.tf("file.read_again", &[("name", &name)]));
+    let (message, buttons, default): (String, &[&str], usize) = if on_save {
+        (
+            app.tf("file.changed_on_save", &[("name", &name)]),
+            &[
+                app.t("dialog.keep_mine"),
+                app.t("dialog.reload"),
+                app.t("dialog.cancel"),
+            ],
+            2,
+        )
+    } else {
+        (
+            app.tf("file.changed_unsaved", &[("name", &name)]),
+            &[app.t("dialog.reload"), app.t("dialog.keep_mine")],
+            1,
+        )
+    };
+    let message = crate::commands::file::with_errors(message, [error, unread]);
+    let mut dialog = ConfirmDialog::new(app.t("file.changed_title"), message, buttons);
+    dialog.selected = default;
+    app.open_dialog(
+        DialogWidget::Confirm(dialog),
+        DialogAction::RemoteChange {
+            doc: DocRef::of(app, i),
+            seen,
+            on_save,
+        },
+    );
+}
+
+/// Answer of [`DialogAction::RemoteChange`]: Reload, or (on save) Keep mine over only the
+/// version shown.
+pub fn answer_change(app: &mut App, doc: &DocRef, seen: Option<Seen>, on_save: bool, b: usize) {
+    let Some(i) = doc.find(app) else {
+        return;
+    };
+    let (reload, keep) = if on_save { (1, 0) } else { (0, 1) };
+    if b == reload {
+        crate::commands::file::reload_doc(app, i);
+    } else if b == keep && on_save {
+        let Some(seen) = seen else {
+            return ask_change(app, i, true, None);
+        };
+        let own = app.docs[i].path.clone().unwrap_or_default();
+        start_save(
+            app,
+            SaveJob {
+                doc: doc.clone(),
+                own: own.clone(),
+                target: own,
+                how: How::OverwriteSeen(seen),
+                after: AfterSave::Nothing,
+            },
+        );
+    }
+}
+
+/// Replace / Cancel for an existing server Save As target (Cancel first).
+fn open_replace(
+    app: &mut App,
+    i: usize,
+    target: PathBuf,
+    seen: Option<Seen>,
+    error: Option<String>,
+) {
+    let name = shown(app, &target);
+    let message = match seen {
+        Some(_) => app.tf("file.exists_replace", &[("name", &name)]),
+        None => app.tf("file.exists_unreadable", &[("name", &name)]),
+    };
+    let mut confirm = ConfirmDialog::new(
+        app.t("file.replace_title"),
+        crate::commands::file::with_errors(message, [error]),
+        &[app.t("dialog.replace"), app.t("dialog.cancel")],
+    );
+    confirm.selected = 1;
+    app.open_dialog(
+        DialogWidget::Confirm(confirm),
+        DialogAction::RemoteReplace {
+            doc: DocRef::of(app, i),
+            target,
+            seen,
+        },
+    );
+}
+
+/// Replace chosen: writes only over the version the question was about; no version read →
+/// read again and ask again.
+pub fn answer_replace(app: &mut App, doc: &DocRef, target: PathBuf, seen: Option<Seen>) {
+    let Some(i) = doc.find(app) else {
+        return;
+    };
+    let Some(seen) = seen else {
+        let what = app.tf("rfile.job_check", &[("name", &shown(app, &target))]);
+        let keys = vec![target.clone()];
+        if blocked(app, &keys) {
+            let doc = doc.clone();
+            defer(app, what, keys, move |app| {
+                answer_replace(app, &doc, target, None)
+            });
+            return;
+        }
+        let fs = app.fs();
+        let t = target.clone();
+        let doc = doc.clone();
+        run_on(
+            app,
+            keys,
+            what,
+            move || fs.seen(&t),
+            move |app, seen, _| {
+                if let Some(i) = doc.find(app) {
+                    let msg = app.tf("file.read_again", &[("name", &shown(app, &target))]);
+                    open_replace(app, i, target, seen.ok(), Some(msg));
+                }
+            },
+        );
+        return;
+    };
+    let own = app.docs[i]
+        .path
+        .clone()
+        .unwrap_or_else(|| untitled_shadow(&target));
+    start_save(
+        app,
+        SaveJob {
+            doc: doc.clone(),
+            own,
+            target: target.clone(),
+            how: How::As(target, Some(seen)),
+            after: AfterSave::Nothing,
+        },
+    );
+}
+
+/// The path a shadow of an untitled document carries: never `target` itself, so the server
+/// side treats the save as one to another path. Its name holds a NUL byte, so it can name no
+/// file: `RemoteFs` drops what it knows of the shadow's own path after the write, and a real
+/// file's knowledge must not go with it.
+fn untitled_shadow(target: &Path) -> PathBuf {
+    use std::os::unix::ffi::OsStrExt;
+    target.with_file_name(std::ffi::OsStr::from_bytes(b"\0untitled"))
+}
+
+// ---- save as ----------------------------------------------------------------------------------------
+
+/// The Save As name typed in a remote window: a server folder is refused by name, an existing
+/// server file needs Replace first (with the version seen), a new name is written expecting
+/// no file there.
+pub fn save_as_remote(app: &mut App, widget: DialogWidget, doc: DocRef, i: usize, target: PathBuf) {
+    if app.docs[i].path.as_deref() == Some(target.as_path()) {
+        save_remote(app, i, AfterSave::Nothing);
+        return;
+    }
+    if let Err(e) = crate::commands::file::check_other_tabs(app, i, &target) {
+        return reopen_with_error(app, widget, DialogAction::SaveAs(doc), e);
+    }
+    let what = app.tf("rfile.job_check", &[("name", &shown(app, &target))]);
+    let keys = vec![target.clone()];
+    if blocked(app, &keys) {
+        defer(app, what, keys, move |app| {
+            if let Some(i) = doc.find(app) {
+                save_as_remote(app, widget, doc, i, target);
+            }
+        });
+        return;
+    }
+    let fs = app.fs();
+    let t = target.clone();
+    run_on(
+        app,
+        keys,
+        what,
+        move || {
+            if fs.is_dir(&t) {
+                return Err(None);
+            }
+            fs.seen(&t).map_err(Some)
+        },
+        move |app, r, _| {
+            let Some(i) = doc.find(app) else {
+                return;
+            };
+            let name = shown(app, &target);
+            match r {
+                Err(None) => {
+                    let e = app.tf("file.is_folder", &[("name", &name)]);
+                    reopen_with_error(app, widget, DialogAction::SaveAs(doc), e);
+                }
+                Err(Some(e)) => {
+                    let e = format!("{name}: {}", error_text(app, &e));
+                    reopen_with_error(app, widget, DialogAction::SaveAs(doc), e);
+                }
+                Ok(seen) if !is_absent(&seen) => open_replace(app, i, target, Some(seen), None),
+                Ok(seen) => {
+                    let own = app.docs[i]
+                        .path
+                        .clone()
+                        .unwrap_or_else(|| untitled_shadow(&target));
+                    start_save(
+                        app,
+                        SaveJob {
+                            doc,
+                            own,
+                            target: target.clone(),
+                            how: How::As(target, Some(seen)),
+                            after: AfterSave::Nothing,
+                        },
+                    );
+                }
+            }
+        },
+    );
+}
+
+/// `file.save_as` with a path: the caller confirmed replacing what is there.
+pub fn save_as_confirmed(app: &mut App, i: usize, target: PathBuf) {
+    if app.docs.get(i).is_none() {
+        return;
+    }
+    if let Err(e) = crate::commands::file::check_other_tabs(app, i, &target) {
+        return app.error(e);
+    }
+    let own = app.docs[i]
+        .path
+        .clone()
+        .unwrap_or_else(|| untitled_shadow(&target));
+    start_save(
+        app,
+        SaveJob {
+            doc: DocRef::of(app, i),
+            own,
+            target: target.clone(),
+            how: How::As(target, None),
+            after: AfterSave::Nothing,
+        },
+    );
+}
+
+// ---- reload and the disk check ---------------------------------------------------------------------
+
+/// Reloads document `i` from the server (its unsaved edits were kept in recovery by the
+/// caller). Text typed while the read runs is kept in recovery too before it is replaced: the
+/// bytes read are always taken, as the read made them the version the tab's saves expect.
+pub fn reload_remote(app: &mut App, i: usize) {
+    let Some(path) = app.docs.get(i).and_then(|d| d.path.clone()) else {
+        return;
+    };
+    let doc_ref = DocRef::of(app, i);
+    let what = app.tf("rfile.job_reload", &[("name", &shown(app, &path))]);
+    let keys = vec![path.clone()];
+    if blocked(app, &keys) {
+        defer(app, what, keys, move |app| {
+            if let Some(i) = doc_ref.find(app)
+                && app.docs[i].path.as_deref() == Some(path.as_path())
+            {
+                reload_remote(app, i);
+            }
+        });
+        return;
+    }
+    let rev = app.docs[i].buffer.revision();
+    let fs = app.fs();
+    let max = app.settings.max_highlight_bytes;
+    let p = path.clone();
+    run_on(
+        app,
+        keys,
+        what,
+        move || fs.open_doc(&p, max, false),
+        move |app, r, _| {
+            let Some(i) = doc_ref.find(app) else {
+                return;
+            };
+            if app.docs[i].path.as_deref() != Some(path.as_path()) {
+                return;
+            }
+            match r {
+                Ok(fresh) => {
+                    if app.docs[i].buffer.revision() != rev
+                        && let Err(e) = app.keep_discarded(&[i])
+                    {
+                        // Not replaced: the tab no longer holds the version the read set.
+                        app.docs[i].set_disk_state(DiskState::ChangedOnDisk);
+                        return app.error(e);
+                    }
+                    apply_fresh(&mut app.docs[i], fresh);
+                    app.syntax.reset(i);
+                    app.cursor_moved();
+                }
+                Err(e) => {
+                    if matches!(&e, DocError::Io(io) if io.kind() == std::io::ErrorKind::NotFound) {
+                        app.docs[i].set_disk_state(DiskState::DeletedOnDisk);
+                    }
+                    let error = error_text(app, &e);
+                    app.error(app.tf("file.reload_failed", &[("error", &error)]));
+                }
+            }
+        },
+    );
+}
+
+/// The disk check of the open server file `path` (a watcher event, or a re-check after a
+/// reconnect): an unmodified tab takes the new version, a modified one is marked and asks
+/// (`quiet`: only marked; the caller names the files in one notice).
+///
+/// The mark of a modified tab is cleared only by taking the server's bytes (reload) or by a
+/// save the user confirmed, never by a later check: a read the tab did not take (typed into
+/// while it ran) leaves `RemoteFs` expecting a version the tab never held, and a check then
+/// finds the file "in sync" with that.
+pub fn recheck_remote(app: &mut App, path: &Path, quiet: bool) {
+    let Some(i) = find(app, path) else {
+        return;
+    };
+    let what = app.tf("rfile.job_check", &[("name", &shown(app, path))]);
+    let keys = vec![path.to_path_buf()];
+    if blocked(app, &keys) {
+        let p = path.to_path_buf();
+        defer(app, what, keys, move |app| recheck_remote(app, &p, quiet));
+        return;
+    }
+    let doc = &app.docs[i];
+    let before = doc.disk_state;
+    let modified = doc.is_modified();
+    let rev = doc.buffer.revision();
+    let fs = app.fs();
+    let max = app.settings.max_highlight_bytes;
+    let p = path.to_path_buf();
+    let doc_ref = DocRef::of(app, i);
+    run_on(
+        app,
+        keys,
+        what,
+        move || {
+            // Only the path and the state are read from it.
+            let mut shadow = Document::from_bytes(&p, Vec::new(), 0).ok()?;
+            shadow.set_disk_state(before);
+            let state = fs.check_doc(&mut shadow);
+            // An unmodified tab takes the new version at once. A modified one is never read
+            // here: reading would make the new version the one a save expects.
+            let fresh = (state == DiskState::ChangedOnDisk && !modified)
+                .then(|| fs.open_doc(&p, max, false));
+            Some((state, fresh, p))
+        },
+        move |app, r, _| {
+            let Some((state, fresh, p)) = r else {
+                return;
+            };
+            let Some(i) = doc_ref.find(app) else {
+                return;
+            };
+            if app.docs[i].path.as_deref() != Some(p.as_path()) {
+                return;
+            }
+            let taken_back = fresh.is_some();
+            match fresh {
+                Some(Ok(fresh)) if app.docs[i].buffer.revision() == rev => {
+                    apply_fresh(&mut app.docs[i], fresh);
+                    app.syntax.reset(i);
+                    app.dirty = true;
+                    return;
+                }
+                Some(Err(e)) => {
+                    let name = shown(app, &p);
+                    let error = error_text(app, &e);
+                    app.error(app.tf("rfile.reload_failed", &[("name", &name), ("error", &error)]));
+                    return;
+                }
+                // Typed into while the read ran: never applied (below, it is marked changed).
+                _ => {}
+            }
+            let now = app.docs[i].disk_state;
+            let state =
+                if state == DiskState::InSync && (taken_back || now == DiskState::ChangedOnDisk) {
+                    DiskState::ChangedOnDisk
+                } else {
+                    state
+                };
+            if quiet {
+                return app.docs[i].set_disk_state(state);
+            }
+            if state == DiskState::ChangedOnDisk && !app.docs[i].is_modified() {
+                // Unmodified again: take the server's bytes (and the version they are).
+                return reload_remote(app, i);
+            }
+            if state == DiskState::ChangedOnDisk && now != state && app.dialog.is_none() {
+                // The remote question, about the server version now (never the local one).
+                app.docs[i].set_disk_state(state);
+                return ask_change(app, i, false, None);
+            }
+            app.after_disk_check(i, now, state);
+        },
+    );
+}
+
+/// Files that changed on the server while the link was down (the supervisor's list after a
+/// reconnect, AC-R14): each open one is re-checked, and one notice names them.
+pub fn files_changed(app: &mut App, paths: Vec<PathBuf>) {
+    let open: Vec<PathBuf> = paths
+        .into_iter()
+        .filter(|p| find(app, p).is_some())
+        .collect();
+    if open.is_empty() {
+        return;
+    }
+    let list: Vec<String> = open.iter().map(|p| shown(app, p)).collect();
+    app.info(app.tf("rfile.changed_list", &[("list", &list.join(", "))]));
+    for p in open {
+        recheck_remote(app, &p, true);
+    }
+}

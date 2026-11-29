@@ -289,7 +289,7 @@ fn scenes() -> Vec<Scene> {
             "Confirm dialog",
             Box::new(|| {
                 let (d, _p, mut app, _) = app_with_file("one\n");
-                crate::app_tests::space_i(&mut app);
+                crate::app_tests::ctrl_i(&mut app);
                 key(&mut app, KeyCode::Char('x'), KeyModifiers::NONE);
                 std::fs::write(d.path().join("second.rs"), "fn a() {}\n").unwrap();
                 app.open_path(std::path::Path::new("second.rs")).unwrap();

@@ -107,11 +107,11 @@ fn f12_opens_the_empty_picker_with_installed_tools_and_hides_again() {
     let p = app.ai.picker.as_ref().expect("empty state");
     assert_eq!(p.back, None);
     assert_eq!(p.missing, ["aider"]);
-    assert_eq!(p.choice(), Some(("claude", None)), "the first default");
+    assert_eq!(p.choice(), Some(("claude", None)), "the first tool");
     assert_eq!(
         p.rows.len(),
-        4,
-        "claude header + default + add account, gemini row"
+        3,
+        "claude (no accounts yet) + add account, gemini row"
     );
     // Esc in the empty state hides the panel; f12 hides it too once shown and focused.
     press(&mut app, KeyCode::Esc);
@@ -264,6 +264,49 @@ fn close_asks_while_running_and_the_last_leaves_the_empty_state() {
     assert!(app.ai.sessions.is_empty());
     assert!(app.ai.visible);
     assert!(app.ai.picker_active(), "empty state");
+}
+
+/// Draws on the alternate screen and, on ctrl+c (SIGINT), leaves it and exits without printing
+/// on the main screen, as claude does on its second ctrl+c.
+const ALT_AGENT: &str = "#!/bin/sh\ntrap 'printf \"\\033[?1049l\"; exit 0' INT\n\
+                         printf '\\033[?1049h\\033[2J\\033[HAGENT SCREEN\\r\\n> prompt line'\n\
+                         stty -echo\nwhile :; do read x; done\n";
+
+/// AC-6: ending an agent with ctrl+c keeps its last screen above the exited line (never a blank
+/// tab), at every panel size; Enter then restarts it.
+#[test]
+fn ctrl_c_ending_an_alternate_screen_agent_keeps_its_screen() {
+    let (d, mut app) = ai_app();
+    let agent = script(d.path(), "alt", ALT_AGENT);
+    app.settings.ai_tools.push(tool("codex", &agent, true));
+    for (w, h) in [(80, 24), (120, 40), (40, 12)] {
+        crate::terminal_tests::draw(&mut app, w, h);
+        crate::ai::open_tool(&mut app, "codex").unwrap();
+        let i = app.ai.sessions.len() - 1;
+        crate::terminal_tests::draw(&mut app, w, h);
+        wait_for(&app, i, |s| s.contains("> prompt line"));
+        key(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL);
+        wait_exit(&app, i);
+        wait_for(&app, i, |s| s.contains("> prompt line"));
+        crate::terminal_tests::draw(&mut app, w, h);
+        let t = crate::terminal_tests::draw(&mut app, w, h);
+        let rows: Vec<String> = (0..h)
+            .map(|y| crate::terminal_tests::row_text(&t, y))
+            .collect();
+        let screen = rows.join("\n");
+        let agent_row = rows.iter().position(|r| r.contains("AGENT SCREEN"));
+        let prompt = rows.iter().position(|r| r.contains("> prompt line"));
+        let exited = rows.iter().position(|r| r.contains("[exited 0]"));
+        assert!(
+            matches!((agent_row, prompt, exited), (Some(a), Some(p), Some(e)) if a < p && p < e),
+            "{w}x{h}:\n{screen}"
+        );
+    }
+    press(&mut app, KeyCode::Enter);
+    let last = app.ai.sessions.len() - 1;
+    wait_for(&app, last, |s| s.contains("> prompt line"));
+    assert!(app.ai.sessions[last].running(), "restarted");
+    crate::ai::shutdown(&mut app);
 }
 
 /// An exited session keeps its screen; Enter starts it again with the continue arguments.
@@ -444,7 +487,11 @@ fn restore_reopens_with_continue_args_and_refuses_the_rest() {
 /// A `--session` window as `main` starts it (lock, workspace, session restore, then the AI
 /// panel's restore), with the test agents in `ai_tools`.
 fn session_window(state: &Path, home: &Path, tools: &[AiTool]) -> App {
-    let started = crate::session::start(state, home);
+    // Without a saved folder the window gets `home`, as if the user added it at once.
+    let mut started = crate::session::start(state);
+    if started.workspace.is_empty() {
+        started.workspace = crate::workspace::Workspace::single(home.to_path_buf());
+    }
     let mut app = App::with_workspace(
         started.workspace,
         vr_config::Keymap::load(None).0,
@@ -967,7 +1014,7 @@ fn the_sessions_question_comes_before_the_unsaved_files_one() {
     std::fs::write(d.path().join("a.txt"), "a\n").unwrap();
     app.open_path(&d.path().join("a.txt")).unwrap();
     app.focus = Focus::Editor;
-    crate::app_tests::space_i(&mut app);
+    crate::app_tests::ctrl_i(&mut app);
     press(&mut app, KeyCode::Char('x'));
     press(&mut app, KeyCode::Esc);
     assert!(app.docs[0].is_modified());
@@ -1413,6 +1460,7 @@ fn ai_limit_state_follows_usage_reports() {
                 limited_until: Some(now + 3600),
                 sticky,
                 guessed: false,
+                ..Default::default()
             },
         );
         crate::ai::limits::save_state(&state, &seeded).unwrap();
@@ -1444,6 +1492,51 @@ fn ai_limit_state_follows_usage_reports() {
             assert_eq!(got.limited_until, None);
         }
     }
+}
+
+/// D92: a validated report with usage windows keeps the account's last-known usage with the
+/// time it was read, beside the rest of its state; the account is working.
+#[test]
+fn ai_usage_report_keeps_the_accounts_last_usage() {
+    let (d, mut app, _) = usage_app();
+    let state = app.ai.state_dir.clone().unwrap();
+    let before = crate::ai::usage::now_secs();
+    start(&mut app, &d, 0);
+    wait_for(&app, 0, |s| s.contains("ARGV:"));
+    let t0 = Instant::now();
+    pass(&mut app, t0);
+    pass(&mut app, t0 + Duration::from_secs(2));
+    let after = crate::ai::usage::now_secs();
+    let got = crate::ai::limits::load_state(&state)["claude/default"];
+    assert_eq!(got.login(), crate::ai::limits::Login::Working);
+    let u = got.usage.expect("last usage kept");
+    let five = u.five_hour.unwrap();
+    assert_eq!(five.used_percentage, 63.0);
+    assert!(
+        five.resets_at
+            .is_some_and(|t| t >= before + 3600 && t <= after + 3600)
+    );
+    assert_eq!(u.seven_day, None);
+    assert!((before..=after).contains(&u.as_of), "{}", u.as_of);
+    // The read API: what this window knows, the records not written yet included.
+    assert_eq!(crate::ai::limits::known(&app)["claude/default"], got);
+
+    // A6 review: a report that moves a window by a fraction of a percent (the shown 63% stays)
+    // is not written again; one that changes the shown percent is.
+    let mut report = |pct: f64| {
+        let u = app.ai.sessions[0].usage.as_mut().unwrap();
+        u.five_hour.as_mut().unwrap().used_percentage = pct;
+        crate::ai::limits::on_report(&mut app, 0);
+        crate::ai::limits::load_state(&state)["claude/default"]
+            .usage
+            .unwrap()
+            .five_hour
+            .unwrap()
+            .used_percentage
+    };
+    assert_eq!(report(63.4), 63.0, "same shown percent: no write");
+    assert_eq!(report(63.9), 63.0, "same shown percent: no write");
+    assert_eq!(report(64.2), 64.2, "a new shown percent is written");
 }
 
 /// QC F1: a program with no input box echoes what the user typed at column 0; that text is
@@ -1487,6 +1580,7 @@ fn ai_limit_login_screen_marks_the_account_not_working() {
             limited_until: None,
             sticky: false,
             guessed: false,
+            ..Default::default()
         },
     );
     crate::ai::limits::save_state(&state, &seeded).unwrap();
@@ -1495,7 +1589,10 @@ fn ai_limit_login_screen_marks_the_account_not_working() {
     pass(&mut app, t0 + Duration::from_millis(500));
     assert!(crate::ai::limits::load_state(&state)["claude/default"].works);
     pass(&mut app, t0 + Duration::from_millis(1000));
-    assert!(!crate::ai::limits::load_state(&state).contains_key("claude/default"));
+    // D92: kept as "login needed", not dropped as an empty entry.
+    let got = crate::ai::limits::load_state(&state)["claude/default"];
+    assert!(!got.works);
+    assert_eq!(got.login(), crate::ai::limits::Login::Needed);
     assert!(limit_notices(&app).is_empty());
 }
 
@@ -1600,6 +1697,25 @@ fn notice_once_at_90_percent() {
             ),
         ]
     );
+    // A4a QC: once a window's reset passed its warning is untrue and goes, also after the
+    // session moved to another account; the others stay.
+    app.ai.sessions[0].high_warned.new_account();
+    assert!(!crate::ai::usage::roll_over(&mut app, reset - 1));
+    assert_eq!(usage_notices(&app).len(), 3);
+    assert!(crate::ai::usage::roll_over(&mut app, reset));
+    assert_eq!(
+        usage_notices(&app),
+        [
+            format!(
+                "claude used 90% of its 5-hour limit (resets {})",
+                clock(reset + 5 * 3600)
+            ),
+            format!(
+                "claude used 93% of its weekly limit (resets {})",
+                clock(week)
+            ),
+        ]
+    );
 }
 
 #[test]
@@ -1667,19 +1783,10 @@ fn ai_usage_without_data() {
     );
 }
 
-// ---- login window (AC-9, SEC-33, SEC-38) ------------------------------------------------------
+// ---- no login window (A1, D63, D64, SEC-38) ---------------------------------------------------
 
 /// Prints the `BROWSER` it was started with, as claude would read it.
 const BROWSER_AGENT: &str = "#!/bin/sh\nprintf 'BROWSER=[%s]\\n' \"${BROWSER-unset}\"\nexec cat\n";
-
-fn login_app() -> (tempfile::TempDir, App, PathBuf) {
-    let (d, mut app, helper) = usage_app();
-    let fake = script(&d.path().join(".bin"), "browser-agent", BROWSER_AGENT);
-    app.settings.ai_tools[0] = tool("claude", &fake, true);
-    app.settings.ai_tools[1] = tool("gemini", &fake, false);
-    app.ai.login_display = Some(true);
-    (d, app, helper)
-}
 
 /// What session `i` got as `BROWSER` (the screen wraps a long path).
 fn browser_of(app: &App, i: usize) -> String {
@@ -1689,22 +1796,19 @@ fn browser_of(app: &App, i: usize) -> String {
     rest.split_once(']').unwrap().0.to_string()
 }
 
-fn login_notices(app: &App) -> Vec<&str> {
-    app.notices
-        .iter()
-        .map(|n| n.text.as_str())
-        .filter(|t| t.contains("login window"))
-        .collect()
-}
-
-/// SEC-33 (D63): a claude session gets `BROWSER` = its account's launcher, a link to vr-ide by
-/// absolute path; no other tool does, and vr-ide's own environment is never changed.
+/// D64 (A1): vr-ide no longer points claude's `BROWSER` anywhere: every session sees the
+/// caller's value (minus a launcher left by an earlier version, SEC-38), so the tool's own login
+/// opens the system browser; no login data is made.
 #[test]
-fn claude_gets_browser_env() {
-    use crate::ai::login;
-    let (d, mut app, helper) = login_app();
+fn claude_gets_no_browser_from_vr_ide() {
+    let (d, mut app, _) = usage_app();
+    let fake = script(&d.path().join(".bin"), "browser-agent", BROWSER_AGENT);
+    app.settings.ai_tools[0] = tool("claude", &fake, true);
     let state = app.ai.state_dir.clone().unwrap();
-    let inherited = std::env::var("BROWSER").unwrap_or_else(|_| "unset".into());
+    let inherited = match std::env::var_os("BROWSER") {
+        Some(v) if !crate::ai::login::is_helper_browser(&v) => v.to_string_lossy().into_owned(),
+        _ => "unset".into(),
+    };
     crate::ai::accounts::create(&state, "claude", "work").unwrap();
     let claude = app.settings.ai_tools[0].clone();
     let root = canonical(&d);
@@ -1717,65 +1821,8 @@ fn claude_gets_browser_env() {
         None,
     )
     .unwrap();
-    start(&mut app, &d, 0);
-    start(&mut app, &d, 1);
-    let (work, default, gemini) = (
-        browser_of(&app, 0),
-        browser_of(&app, 1),
-        browser_of(&app, 2),
-    );
-    assert_eq!(gemini, inherited, "only claude gets the launcher");
-    assert_eq!(
-        std::env::var("BROWSER").unwrap_or_else(|_| "unset".into()),
-        inherited,
-        "never set in vr-ide's own environment"
-    );
-    if !login::ENABLED {
-        assert_eq!((work, default), (inherited.clone(), inherited));
-        return;
-    }
-    let bin = state.join("ai-login/bin");
-    assert_eq!(PathBuf::from(&work), bin.join("vr-ide-login.claude.work"));
-    assert_eq!(
-        PathBuf::from(&default),
-        bin.join("vr-ide-login.claude.default")
-    );
-    assert!(Path::new(&work).is_absolute());
-    for link in [&work, &default] {
-        assert_eq!(std::fs::read_link(link).unwrap(), helper, "{link}");
-    }
-    use std::os::unix::fs::MetadataExt;
-    assert_eq!(std::fs::metadata(&bin).unwrap().mode() & 0o777, 0o700);
-    assert!(login_notices(&app).is_empty(), "{:?}", login_notices(&app));
-
-    // Without a display claude keeps its own way of showing the URL: no launcher, no notice.
-    app.ai.login_display = Some(false);
-    start(&mut app, &d, 0);
-    assert_eq!(browser_of(&app, 3), inherited);
-    assert!(login_notices(&app).is_empty());
-}
-
-/// SEC-33: a vr-ide path that programs reading `BROWSER` could split (`a b`, `a:b`) is never
-/// put there; one notice per run says why.
-#[test]
-fn an_unusable_vr_ide_path_gives_no_browser_and_one_notice() {
-    if !crate::ai::login::ENABLED {
-        return;
-    }
-    let (d, mut app, _) = login_app();
-    let inherited = std::env::var("BROWSER").unwrap_or_else(|_| "unset".into());
-    for (i, odd) in ["a b", "a:b"].into_iter().enumerate() {
-        let dir = d.path().join(odd);
-        std::fs::create_dir(&dir).unwrap();
-        app.ai.usage_exe = Some(script(&dir, "vr-ide", STAND_IN_HELPER));
-        start(&mut app, &d, 0);
-        assert_eq!(browser_of(&app, i), inherited, "{odd}");
-    }
-    assert_eq!(
-        login_notices(&app),
-        ["claude login window not available (vr-ide path unusable)"]
-    );
-    assert!(!app.ai.state_dir.clone().unwrap().join("ai-login").exists());
+    assert_eq!(browser_of(&app, 0), inherited);
+    assert!(!state.join("ai-login").exists(), "no launcher, no web data");
 }
 
 /// A new attention mark during a loop step asks the frontend for attention (the window's
