@@ -535,6 +535,16 @@ fn find_limit(
     now: i64,
     zone: &Zone,
 ) -> Option<(LimitHit, String)> {
+    find_limit_at(kind, screen, now, zone).map(|(hit, text, _)| (hit, text))
+}
+
+/// [`find_limit`] with the row the message starts on.
+fn find_limit_at(
+    kind: Tool,
+    screen: &Screen<'_>,
+    now: i64,
+    zone: &Zone,
+) -> Option<(LimitHit, String, usize)> {
     let first = screen.output_window_start(WINDOW);
     for r in (first..screen.rows.len()).rev() {
         if screen.blank(r) || screen.input[r] {
@@ -553,9 +563,26 @@ fn find_limit(
             resets_at: found.reset.and_then(|t| parse_when(t, now, zone)),
             sticky: found.sticky,
         };
-        return Some((hit, text));
+        return Some((hit, text, r));
     }
     None
+}
+
+/// How much of the continue prompt is looked for on the screen: a narrow panel wraps the rest.
+const PROMPT_MARK: usize = 16;
+
+/// The limit message starting at `row` (`None`: found in the rows of background agents) came
+/// after the continue prompt beginning with `mark`: the tool shows a line it was sent under
+/// what it had printed before (in its input box, as a queued line, as a request in the
+/// transcript), so a message with the prompt under it is the old one. With the prompt nowhere
+/// on the screen the message counts as new: saying nothing is the worse mistake (USER-7).
+fn after_prompt(screen: &Screen<'_>, mark: &str, row: Option<usize>) -> bool {
+    let lowest = screen.rows.iter().rposition(|r| r.contains(mark));
+    match (lowest, row) {
+        (None, _) => true,
+        (Some(prompt), Some(row)) => prompt < row,
+        (Some(_), None) => false,
+    }
 }
 
 /// The limit met only by the session's background agents (AC-20): claude shows each failed
@@ -1200,6 +1227,10 @@ pub struct Watch {
     /// The run resumed an earlier conversation and shows its tail again: a limit line there is
     /// the earlier run's, not an event, until a line was sent to this run.
     pub(crate) resumed: bool,
+    /// The start of the continue prompt typed into this run when the limit it waited out had
+    /// reset (D90), while that limit is still the current event: a limit line the tool shows
+    /// after this prompt is the run's next limit, a new event (see [`after_prompt`]).
+    after_prompt: Option<String>,
     /// When the output not yet read began: a tool that keeps drawing is read after
     /// [`BUSY_READ`] of it.
     pending_since: Option<Instant>,
@@ -1224,6 +1255,7 @@ impl std::fmt::Debug for Watch {
             .field("clear_checked", &self.clear_checked)
             .field("login_marked", &self.login_marked)
             .field("resumed", &self.resumed)
+            .field("after_prompt", &self.after_prompt.is_some())
             .field("picking", &self.picking)
             .field("pending_since", &self.pending_since)
             .field("busy_hit", &self.busy_hit.is_some())
@@ -1308,6 +1340,14 @@ impl Watch {
         }
     }
 
+    /// The continue prompt `text` was typed into the run at the reset of the limit it waited
+    /// out (D90): a limit line shown after it is the run's next limit.
+    pub(crate) fn continued_with(&mut self, text: &str) {
+        let mark: String = text.trim().chars().take(PROMPT_MARK).collect();
+        // Without a mark nothing tells the next limit from the old line: left as before.
+        self.after_prompt = Some(mark.trim_end().to_string()).filter(|m| !m.is_empty());
+    }
+
     /// A new run in the tab: a new event can come; the notice rate stays.
     pub(crate) fn restarted(&mut self) {
         *self = Watch {
@@ -1343,6 +1383,9 @@ fn below_full(u: &Usage) -> bool {
 struct Seen {
     hit: Option<LimitHit>,
     login: bool,
+    /// The limit message stands after the continue prompt typed at a reset: the run's next
+    /// limit, not the one it waited out.
+    again: bool,
 }
 
 /// Reads the screen of each session that has been quiet for [`QUIET`] since its last output (once
@@ -1399,12 +1442,18 @@ pub(crate) fn check(app: &mut App, now: Instant) -> bool {
         let typed = &s.limit_watch.typed_text;
         // What the user typed, echoed back, is never the tool's message (QC F1).
         let secs = usage::now_secs();
-        let found = find_limit(kind, &screen, secs, Zone::local())
-            .filter(|(_, text)| !typed_has(typed, text))
-            .or_else(|| {
-                agents_limit(kind, &screen, s.usage.as_ref(), secs)
-                    .filter(|(_, text)| !typed_has(typed, text))
-            });
+        let own = find_limit_at(kind, &screen, secs, Zone::local())
+            .filter(|(_, text, _)| !typed_has(typed, text));
+        let row = own.as_ref().map(|(_, _, row)| *row);
+        let found = own.map(|(hit, text, _)| (hit, text)).or_else(|| {
+            agents_limit(kind, &screen, s.usage.as_ref(), secs)
+                .filter(|(_, text)| !typed_has(typed, text))
+        });
+        let after = found.is_some()
+            && s.limit_watch
+                .after_prompt
+                .as_deref()
+                .is_some_and(|mark| after_prompt(&screen, mark, row));
         if busy {
             // Only a limit seen on two reads in a row; nothing else is acted on mid-drawing.
             let text = found.as_ref().map(|(_, text)| text.clone());
@@ -1416,14 +1465,16 @@ pub(crate) fn check(app: &mut App, now: Instant) -> bool {
             s.limit_watch.pending_since = Some(now);
             if again {
                 let hit = found.map(|(hit, _)| hit);
-                seen.push((i, Seen { hit, login: false }));
+                let (login, again) = (false, after);
+                seen.push((i, Seen { hit, login, again }));
             }
             continue;
         }
         let login = login_in(kind, &screen, typed);
         s.limit_watch.busy_hit = None;
         let hit = found.map(|(hit, _)| hit);
-        seen.push((i, Seen { hit, login }));
+        let again = after;
+        seen.push((i, Seen { hit, login, again }));
     }
     let mut noticed = false;
     for (i, found) in seen {
@@ -1449,12 +1500,19 @@ fn act(app: &mut App, i: usize, found: Seen, now: Instant) -> bool {
         if s.limit_seen && s.limit_watch.typed {
             s.limit_seen = false;
             s.limit_watch.typed = false;
+            s.limit_watch.after_prompt = None;
         }
         return false;
     };
     if s.limit_seen {
-        return false;
+        if !found.again {
+            return false;
+        }
+        // The run was continued at its reset and is limited again: an event of its own, acted
+        // on like the first (a new wait, the next account or a notice), never passed over.
+        s.switch.new_event();
     }
+    s.limit_watch.after_prompt = None;
     s.limit_seen = true;
     s.limit_watch.typed = false;
     s.limit_watch.clear_checked = false;

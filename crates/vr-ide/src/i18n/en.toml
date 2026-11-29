@@ -772,3 +772,7 @@ changed_while_saving = "{name} saved, but you typed while it was being saved: th
 kept_changed = "{list}: edited while the save ran, so the tab stays open; it now differs from the server file, and saving asks first"
 kept_deleted = "{list}: edited while the delete ran, so the tab stays open with your text; saving writes the file again"
 queued = "{what}: waits for the earlier server call on this file"
+
+[ai_switch]
+wait_all_limited = "all {tool} accounts are limited — continuing at {when} on {account}"
+wait_none_free = "no other {tool} account is free — continuing at {when} on {account}"

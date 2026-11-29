@@ -88,8 +88,11 @@ pub(crate) struct State {
     /// A key, paste or mouse report reached the session since its limit event.
     pub(crate) typed: bool,
     pending: Option<Pending>,
-    /// When a switch started a run in this tab (SEC-29).
+    /// When a switch started a run in this tab, or typed the continue prompt into the live
+    /// run at its reset (D90): both count towards the cap (SEC-29).
     times: Vec<Instant>,
+    /// The latest of `times` is such a continue prompt: no account was changed for it.
+    continued: bool,
     /// The run in the tab was started by id and has not reported yet: whether the tool found
     /// that conversation is not known.
     pub(crate) unconfirmed: bool,
@@ -113,6 +116,12 @@ struct Wait {
 }
 
 impl State {
+    /// The run met a limit again after the continue prompt typed at its reset (D90): the
+    /// event is new and has not been acted on.
+    pub(crate) fn new_event(&mut self) {
+        self.handled = false;
+    }
+
     /// A switch is under way: the tab's run is being replaced.
     pub(crate) fn busy(&self) -> bool {
         self.pending.is_some()
@@ -400,11 +409,12 @@ pub fn on_limit(app: &mut App, i: usize, now: Instant) {
         return;
     }
     let who = usage::account_name(&s.tool, s.account.as_deref());
-    let recent = s
-        .switch
-        .times
-        .last()
-        .is_some_and(|t| now.saturating_duration_since(*t) < SETTLE);
+    // A run continued on its own account was not switched: its next limit moves on as usual.
+    let recent = !s.switch.continued
+        && s.switch
+            .times
+            .last()
+            .is_some_and(|t| now.saturating_duration_since(*t) < SETTLE);
     if recent && !s.limit_watch.works_marked {
         app.warn(format!(
             "{who} hit its limit right after the switch; not switching again"
@@ -467,7 +477,9 @@ fn move_on(app: &mut App, i: usize, now: Instant, secs: i64) {
 /// No account to switch to (D90): when every other account was passed over for its limit, or
 /// as busy (D94), and a reset ahead is known, of the session's own account (`until`, to the
 /// second when its report has it) or of another one, the session waits for the earliest one
-/// and the notice says when and where it goes on; else the notice of [`none_left`]. A guessed
+/// and the notice says when and where it goes on (in the language in use; with an account
+/// passed over as busy it does not call every account limited); else the notice of
+/// [`none_left`]. A guessed
 /// reset is never waited for; an account passed over for another reason (never used, not
 /// shared, not ready, not logged in) leaves the session to the user.
 fn wait_or_notice(
@@ -510,11 +522,18 @@ fn wait_or_notice(
         pid: s.tab.pid(),
         reset: t,
     });
-    app.warn(format!(
-        "all {tool} accounts are limited — continuing at {} on {}",
-        usage::reset_clock(t, secs, Zone::local()),
-        usage::account_name(&tool, to.as_deref())
-    ));
+    let when = usage::reset_clock(t, secs, Zone::local());
+    let account = usage::account_name(&tool, to.as_deref());
+    let args: [(&str, &dyn std::fmt::Display); 3] =
+        [("tool", &tool), ("when", &when), ("account", &account)];
+    // An account passed over as busy is not limited: the notice must not say all of them are.
+    let busy = skipped.iter().any(|(_, why)| matches!(why, Skip::Busy));
+    let text = if busy {
+        app.tf("ai_switch.wait_none_free", &args)
+    } else {
+        app.tf("ai_switch.wait_all_limited", &args)
+    };
+    app.warn(text);
 }
 
 /// The reset `shown` on the tool's screen, to the second: the report of the same run has the
@@ -851,6 +870,7 @@ fn start(app: &mut App, i: usize, now: Instant) {
                 return;
             }
             s.switch.times.push(now);
+            s.switch.continued = false;
             let pid = s.tab.pid();
             let mut text = match p.until {
                 Some(t) => format!(
@@ -933,7 +953,8 @@ fn watch(app: &mut App, i: usize, now: Instant) -> bool {
             let typed = s.switch.typed;
             // A new conversation has nothing to continue: nothing is typed into it. The live run
             // after a wait for its reset goes on with its own conversation.
-            let fresh = p.id.is_none() && !p.here;
+            let here = p.here;
+            let fresh = p.id.is_none() && !here;
             s.switch.pending = None;
             if typed || fresh {
                 return false;
@@ -949,6 +970,16 @@ fn watch(app: &mut App, i: usize, now: Instant) -> bool {
             bytes.push(b'\r');
             // What follows on the screen is this run's answer, not the conversation's tail.
             s.limit_watch.typed_input(&bytes);
+            if here {
+                // The limit waited out lies behind this prompt. Should the run meet a limit
+                // again (the wall clock ran ahead, a longer window is full too), its line
+                // under the prompt is a new event with its own wait or notice, even when the
+                // tool shows it before any read could find the old line gone. The prompt
+                // counts as a start, so waits cannot follow one another without end (SEC-29).
+                s.limit_watch.continued_with(&text);
+                s.switch.times.push(now);
+                s.switch.continued = true;
+            }
             if s.tab.write(&bytes).is_err() {
                 app.warn(waiting(&who));
             }

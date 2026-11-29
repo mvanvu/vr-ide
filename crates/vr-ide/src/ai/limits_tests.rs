@@ -1382,3 +1382,39 @@ fn state_file_in_a_private_folder_keeps_0600() {
         before
     );
 }
+
+/// D90: where a limit line stands against the continue prompt typed at a reset tells the run's
+/// next limit from the one it waited out.
+#[test]
+fn a_limit_line_is_new_when_no_continue_prompt_lies_under_it() {
+    const LINE: &str = "  ⎿  You've hit your 5-hour limit · resets 3pm";
+    const PROMPT: &str = "Continue where you left off.";
+    // (a limit line is found, it counts as new) with `typed` in the input box.
+    let new = |transcript: &[&str], typed: &str| {
+        let mut rows = claude_screen(transcript);
+        let input = rows.len() - 3;
+        rows[input].push_str(typed);
+        let refs: Vec<&str> = rows.iter().map(String::as_str).collect();
+        let screen = Screen::new(&refs, 80);
+        let row = find_limit_at(Tool::Claude, &screen, now(), &Zone::fixed("UTC", 0)).map(|f| f.2);
+        (
+            row.is_some(),
+            after_prompt(&screen, "Continue where y", row),
+        )
+    };
+    let request = format!("> {PROMPT}");
+    // The run answered the prompt with its limit: the request, then the new line.
+    assert_eq!(new(&[LINE, "", &request, LINE], ""), (true, true));
+    // The prompt is in the input box, not sent yet: the line above it is the old one.
+    assert_eq!(new(&["> do the task", LINE], PROMPT), (true, false));
+    // A second round: the first round's request above the line does not make it new.
+    assert_eq!(new(&[&request, LINE], PROMPT), (true, false));
+    // The screen was drawn anew without the prompt: counted as new rather than passed over.
+    assert_eq!(new(&["> do the task", LINE], ""), (true, true));
+    // A limit only in the rows of background agents has no row of its own.
+    let rows = claude_screen(&[LINE, "", &request, LINE]);
+    let refs: Vec<&str> = rows.iter().map(String::as_str).collect();
+    let screen = Screen::new(&refs, 80);
+    assert!(!after_prompt(&screen, "Continue where y", None));
+    assert!(after_prompt(&screen, "no such prompt", None));
+}
