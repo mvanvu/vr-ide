@@ -122,7 +122,7 @@ fn check(
         Some(Status::Review | Status::Qc) => Role::Verifier,
         _ => Role::Developer,
     };
-    if row.files.is_empty() {
+    if role == Role::Developer && row.files.is_empty() {
         return Err("Files cell names no usable file".to_owned());
     }
     if status == Some(Status::Queued) {
@@ -135,7 +135,7 @@ fn check(
         && let Some(other) = held
             .iter()
             .filter(|t| t.role == Role::Developer)
-            .find(|t| files_overlap(&row.files, &t.files))
+            .find(|t| t.files.is_empty() || files_overlap(&row.files, &t.files))
     {
         return Err(format!("files overlap running task {}", other.id));
     }
@@ -176,7 +176,18 @@ fn deps_met(board: &Board, row: &Row, ctx: &Context) -> Result<(), String> {
             }
         };
         if !done {
-            unmet.push(id);
+            let state = board.row(&id).and_then(Row::status_kind);
+            unmet.push(match state {
+                Some(s @ (Status::Dropped | Status::Split)) => format!(
+                    "{id} ({})",
+                    if s == Status::Dropped {
+                        "dropped"
+                    } else {
+                        "split"
+                    }
+                ),
+                _ => id,
+            });
         }
     }
     if unmet.is_empty() {
@@ -196,7 +207,11 @@ fn parse_deps(cell: &str) -> Result<Vec<(String, Option<&'static str>)>, String>
     ) {
         return Ok(Vec::new());
     }
-    let unparseable = || format!("unparseable Depends cell {trimmed:?}");
+    let unparseable = || {
+        format!(
+            "unparseable Depends cell {trimmed:?}; name rows as `A, B merged` and move notes to the Task cell"
+        )
+    };
     let mut out = Vec::new();
     for part in trimmed.split([',', '+', '&']) {
         let words: Vec<&str> = part.split_whitespace().collect();
@@ -455,6 +470,9 @@ mod tests {
         let s = next_ready(&b, &[], CAPS, &Context::default());
         assert!(s.ready.is_empty());
         assert_eq!(s.blocked.len(), 3);
+        assert_eq!(reason(&s, "X"), "waiting for A (dropped)");
+        assert_eq!(reason(&s, "Y"), "waiting for S (split)");
+        assert_eq!(reason(&s, "Z"), "waiting for P");
     }
 
     #[test]
@@ -568,10 +586,9 @@ mod tests {
             row("V", "review", "", &[]),
         ]);
         let s = next_ready(&b, &[], CAPS, &Context::default());
-        assert!(s.ready.is_empty());
+        assert_eq!(ids(&s), ["V"]);
         assert_eq!(reason(&s, "A"), "Files cell names no usable file");
         assert!(reason(&s, "B").starts_with("row has problems"));
-        assert_eq!(reason(&s, "V"), "Files cell names no usable file");
     }
 
     #[test]
@@ -587,6 +604,64 @@ mod tests {
         let s = next_ready(&b, &[dev("F", &["f"])], CAPS, &Context::default());
         assert_eq!(ids(&s), ["E"]);
         assert!(s.blocked.is_empty());
+    }
+
+    #[test]
+    fn running_developer_with_unknown_files_overlaps_everything() {
+        let b = board(vec![
+            row("A", "queued", "", &["a"]),
+            row("F", "fix", "", &["f"]),
+        ]);
+        let s = next_ready(&b, &[dev("R", &[])], CAPS, &Context::default());
+        assert!(s.ready.is_empty());
+        assert_eq!(reason(&s, "A"), "files overlap running task R");
+        assert_eq!(reason(&s, "F"), "files overlap running task R");
+    }
+
+    #[test]
+    fn running_developers_use_agent_slots_but_not_verifier_slots() {
+        let b = board(vec![
+            row("A", "queued", "", &["a"]),
+            row("V", "qc", "", &["a"]),
+        ]);
+        let caps = Caps {
+            max_agents: 2,
+            max_verifiers: 1,
+        };
+        let s = next_ready(
+            &b,
+            &[dev("R1", &["x"]), dev("R2", &["y"])],
+            caps,
+            &Context::default(),
+        );
+        assert_eq!(ids(&s), ["V"]);
+        assert_eq!(reason(&s, "A"), "cap reached: max_agents 2");
+    }
+
+    #[test]
+    fn external_dependency_named_all_and_fix_rows_skip_deps_and_security_gate() {
+        let mut fix = row("F", "fix", "NOPE", &["f"]);
+        fix.tags = "security".into();
+        let b = board(vec![fix, row("Q", "queued", "all", &["q"])]);
+        let mut ctx = Context::default();
+        let s = next_ready(&b, &[], CAPS, &ctx);
+        assert_eq!(ids(&s), ["F"]);
+        assert_eq!(reason(&s, "Q"), "waiting for all");
+        ctx.external_done.insert("ALL".into());
+        assert_eq!(ids(&next_ready(&b, &[], CAPS, &ctx)), ["F", "Q"]);
+    }
+
+    #[test]
+    fn prose_dependency_reason_tells_how_to_fix_it() {
+        let b = board(vec![row(
+            "Q",
+            "queued",
+            "none (worktree from master)",
+            &["q"],
+        )]);
+        let s = next_ready(&b, &[], CAPS, &Context::default());
+        assert!(reason(&s, "Q").contains("unparseable Depends cell"));
+        assert!(reason(&s, "Q").contains("A, B merged"));
     }
 
     #[test]
