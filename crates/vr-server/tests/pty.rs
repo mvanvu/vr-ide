@@ -32,6 +32,7 @@ hold) trap '' HUP TERM; printf 'READY\n'; while :; do sleep 1; done;;
 escape) setsid sleep 991 & (setsid sleep 992 &); printf 'READY\n'; exec sleep 1000;;
 flood) head -c 600000 /dev/zero | tr '\0' x; printf '\nDONE\n'; exec sleep 1000;;
 noread) printf 'READY\n'; exec sleep 1000;;
+slowcat) stty raw -echo; printf 'READY\n'; sleep 1; exec cat;;
 drain) stty -echo; printf 'READY\n'; exec wc -c;;
 code) exit "$2";;
 orphan) (sleep 0.2 &); printf 'READY\n'; exec sleep 1000;;
@@ -974,6 +975,49 @@ fn pty_input_past_the_credit_ends_the_stream_busy_and_closes_the_session() {
         Err(RpcError::Busy(msg)) => assert!(msg.contains("input"), "{msg}"),
         other => panic!("{other:?}"),
     }
+    wait_none(&m, Duration::from_secs(8));
+    h.shutdown();
+}
+
+/// The input credit counts bytes, so a client may split them into as many frames as it likes.
+#[test]
+fn pty_a_burst_of_tiny_input_frames_within_the_credit_reaches_a_slow_reader_in_order() {
+    let place = Place::new();
+    let mut h = Helper::start(&place, &path_with_bin(&place), place.tmp.path(), &[]);
+    let m = marker("tiny-frames");
+    let (id, _) = h.agent(&["slowcat"], &m);
+    h.output_until(id, "READY", WAIT);
+    // One write holding every frame: the helper decodes them as fast as it can, while the
+    // program does not read for a second.
+    let sent: Vec<u8> = (0..4096u32).map(|i| b'a' + (i % 26) as u8).collect();
+    let mut burst = Vec::new();
+    for b in &sent {
+        ClientMsg::Data {
+            stream: id,
+            data: vec![*b],
+        }
+        .encode(&mut burst)
+        .expect("encode");
+    }
+    if let Some(w) = h.stdin.as_mut() {
+        w.write_all(&burst).expect("burst");
+    }
+    let mut out = Vec::new();
+    let until = Instant::now() + WAIT;
+    while out.len() < sent.len() {
+        match h.next_msg(until) {
+            Some(ServerMsg::Data { stream, data }) if stream == id => out.extend(data),
+            Some(ServerMsg::Res { stream, res }) if stream == id => {
+                panic!("the program was ended after {} bytes: {res:?}", out.len())
+            }
+            Some(msg) => h.backlog.push(msg),
+            None => panic!("{} of {} bytes came back", out.len(), sent.len()),
+        }
+    }
+    assert!(out == sent, "bytes changed or out of order");
+    h.ping(1);
+    h.send(ClientMsg::Cancel { stream: id });
+    assert_eq!(h.res(id, WAIT), Err(RpcError::Cancelled));
     wait_none(&m, Duration::from_secs(8));
     h.shutdown();
 }

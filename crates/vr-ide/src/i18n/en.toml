@@ -769,7 +769,7 @@ not_saved_disconnected = "{name} not saved: disconnected"
 changed_list = "changed on the server: {list}"
 reload_failed = "{name}: reload failed: {error}"
 changed_while_saving = "{name} saved, but you typed while it was being saved: the tab stays open with the newer text unsaved"
-kept_changed = "{list}: edited while the save ran, so the tab stays open; it now differs from the server file, and saving asks first"
+kept_changed = "{list}: edited while the save ran, so the tab stays open under the new name; saving it writes that new file and leaves the saved one alone"
 kept_deleted = "{list}: edited while the delete ran, so the tab stays open with your text; saving writes the file again"
 queued = "{what}: waits for the earlier server call on this file"
 
