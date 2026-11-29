@@ -83,6 +83,10 @@ impl App {
     /// entry point both reach. Opens the folder picker popup; the folder picked opens as the
     /// workspace with the `/ws open` rules ([`App::answer_folder_picker`]).
     pub fn add_workspace_action(&mut self) {
+        // The key, the palette and the welcome click share this guard (SEC-R8).
+        if !self.place_allows(crate::place_table::LOCAL_FOLDER) {
+            return;
+        }
         self.open_folder_picker(self.t("ws.add_workspace_title"), PickFor::OpenWorkspace);
     }
 
