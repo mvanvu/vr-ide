@@ -471,6 +471,12 @@ fn shift_pageup_scrolls_back_and_a_key_returns_to_the_bottom() {
     draw(&mut app, 80, 24);
     typ(&mut app, "seq 1 300\n");
     wait_screen(&app, "300 then a prompt", |s| s.contains("300\n$"));
+    // ... and the emulator holds the lines that scrolled out of the view.
+    let deadline = Instant::now() + WAIT;
+    while tab(&app).grid_now().scrollback_len == 0 {
+        assert!(Instant::now() < deadline, "no history after seq 1 300");
+        std::thread::sleep(Duration::from_millis(10));
+    }
     key(&mut app, KeyCode::PageUp, KeyModifiers::SHIFT);
     assert!(tab(&app).scroll > 0);
     let t = draw(&mut app, 80, 24);
@@ -844,6 +850,12 @@ fn start_cat(app: &mut App) {
     typ(app, "set -m; cat\n");
     let deadline = Instant::now() + WAIT;
     while tab(app).shell_in_foreground() {
+        assert!(Instant::now() < deadline, "cat never took the terminal");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // The foreground group is cat's from the fork on, but the child is still named "sh" until
+    // its exec: wait for the name too.
+    while tab(app).foreground_name().as_deref() != Some("cat") {
         assert!(Instant::now() < deadline, "cat never took the terminal");
         std::thread::sleep(Duration::from_millis(10));
     }

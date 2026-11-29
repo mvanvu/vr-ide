@@ -935,6 +935,20 @@ mod tests {
     use crate::orch::watchdog::tests::{gone_within, proc_stat};
     use std::ffi::OsString;
 
+    /// The orchestrator lock of `repo`, retried: a child that another test thread forked holds
+    /// a copy of a lock fd until its exec closes it, so a lock dropped just before can still
+    /// look taken for a moment.
+    fn acquired(repo: &Path) -> Arc<OrchestratorLock> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(l) = OrchestratorLock::try_acquire(repo).unwrap() {
+                return Arc::new(l);
+            }
+            assert!(Instant::now() < deadline, "the lock was never free");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     struct Env {
         _tmp: tempfile::TempDir,
         repo: PathBuf,
@@ -1371,7 +1385,7 @@ mod tests {
         let e = env();
         fs::write(e.repo.join(".vr-team/workspace/02_tasks.md"), BOARD_MD).unwrap();
         {
-            let lock = Arc::new(OrchestratorLock::try_acquire(&e.repo).unwrap().unwrap());
+            let lock = acquired(&e.repo);
             let mut s = BoardStore::open(&e.repo, "main", Access::Owner(lock)).unwrap();
             s.update(|b| b.rows[0].status = "running".into()).unwrap();
         }
@@ -1392,7 +1406,7 @@ mod tests {
     fn a_viewer_opens_boards_read_only_and_never_reconciles() {
         let e = env();
         fs::write(e.repo.join(".vr-team/workspace/02_tasks.md"), BOARD_MD).unwrap();
-        let lock = Arc::new(OrchestratorLock::try_acquire(&e.repo).unwrap().unwrap());
+        let lock = acquired(&e.repo);
         let mut s = BoardStore::open(&e.repo, "main", Access::Owner(Arc::clone(&lock))).unwrap();
         s.update(|b| b.rows[0].status = "running".into()).unwrap();
         let v = Orchestrator::start(&e.repo, &e.paths, Instant::now()).unwrap();
@@ -1513,7 +1527,7 @@ mod tests {
         let e = env();
         fs::write(e.repo.join(".vr-team/workspace/02_tasks.md"), BOARD_MD).unwrap();
         {
-            let lock = Arc::new(OrchestratorLock::try_acquire(&e.repo).unwrap().unwrap());
+            let lock = acquired(&e.repo);
             BoardStore::open(&e.repo, "main", Access::Owner(lock)).unwrap();
         }
         let t0 = Instant::now();
@@ -1532,11 +1546,22 @@ mod tests {
         assert!(begun.elapsed() < Duration::from_secs(1), "the tick waited");
         let rev = o.boards()[0].revision();
         drop(ws);
-        o.tick(t0 + BOARDS_EVERY * 2);
-        assert_ne!(o.boards()[0].revision(), rev, "picked up on the next pass");
+        // The next pass picks it up. (Passes repeated: a child that another test thread forked
+        // holds a copy of the `ws` fd, and so the lock, until its exec closes it.)
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut pass = 2;
+        loop {
+            o.tick(t0 + BOARDS_EVERY * pass);
+            if o.boards()[0].revision() != rev {
+                break;
+            }
+            assert!(Instant::now() < deadline, "picked up on the next pass");
+            pass += 1;
+            std::thread::sleep(Duration::from_millis(20));
+        }
         // Unchanged files: no reload at all.
         let rev = o.boards()[0].revision();
-        o.tick(t0 + BOARDS_EVERY * 3);
+        o.tick(t0 + BOARDS_EVERY * (pass + 1));
         assert_eq!(o.boards()[0].revision(), rev);
     }
 
@@ -1547,7 +1572,7 @@ mod tests {
         let md = e.repo.join(".vr-team/workspace/02_tasks.md");
         fs::write(&md, BOARD_MD).unwrap();
         {
-            let lock = Arc::new(OrchestratorLock::try_acquire(&e.repo).unwrap().unwrap());
+            let lock = acquired(&e.repo);
             BoardStore::open(&e.repo, "main", Access::Owner(lock)).unwrap();
         }
         let t0 = Instant::now();
@@ -1555,12 +1580,36 @@ mod tests {
         // First pass: a reload, and in the gap after it a prose edit lands.
         let edited = BOARD_MD.replace("| T2 | two", "| T2 | two (edited)");
         let target = md.clone();
-        o.after_reload = Some(Box::new(move || fs::write(&target, &edited).unwrap()));
-        o.tick(t0 + BOARDS_EVERY);
+        let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = fired.clone();
+        o.after_reload = Some(Box::new(move || {
+            fs::write(&target, &edited).unwrap();
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        }));
+        // Passes repeated until the reload happened: a child that another test thread forked
+        // can hold a copy of a lock fd (and so the workspace lock) until its exec, which skips
+        // a pass.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut pass = 1;
+        while !fired.load(std::sync::atomic::Ordering::SeqCst) {
+            assert!(Instant::now() < deadline, "the first reload never happened");
+            o.tick(t0 + BOARDS_EVERY * pass);
+            pass += 1;
+            std::thread::sleep(Duration::from_millis(20));
+        }
         o.after_reload = None;
         let rev = o.boards()[0].revision();
-        o.tick(t0 + BOARDS_EVERY * 2);
-        assert_ne!(o.boards()[0].revision(), rev, "the edit was picked up");
+        // The next pass that can take the lock sees the edit.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            o.tick(t0 + BOARDS_EVERY * pass);
+            pass += 1;
+            if o.boards()[0].revision() != rev {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the edit was picked up");
+            std::thread::sleep(Duration::from_millis(20));
+        }
         assert!(
             o.boards()[0].board().unwrap().rows[1]
                 .task

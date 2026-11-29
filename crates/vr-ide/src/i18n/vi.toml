@@ -640,6 +640,7 @@ unknown_command = "keymap: {key} được gán cho lệnh không rõ {command} (
 another_window = "Cửa sổ vr-ide --session khác đang giữ phiên; cửa sổ này không được lưu"
 ai_elsewhere = "Phiên AI không được mở lại: chúng chạy ở cửa sổ vr-ide --session khác"
 ai_not_kept = "Phiên AI không được mở lại: cửa sổ này không giữ phiên"
+view_missing = "Không khôi phục được khung nhìn team đã lưu: bảng hoặc tác vụ không còn; hiển thị Bảng"
 lock_failed = "Không lưu phiên: không khóa được {path}: {error}"
 ignored = "Bỏ qua tệp phiên ({why}); khởi động không có thư mục"
 why_unreadable = "không đọc được"

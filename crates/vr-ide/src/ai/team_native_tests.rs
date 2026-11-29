@@ -515,15 +515,16 @@ fn team_start_unbound_leader_restarts_on_the_prose_path_with_one_notice() {
     let deadline = Instant::now() + WAIT;
     let last = loop {
         let text = std::fs::read_to_string(&e.log).unwrap_or_default();
-        let got = parse(&text);
         // The killed run may have stopped before its `END`; the kept run ends the log with one.
-        let complete = text.ends_with("END\n");
-        if complete
-            && got
+        // Parsed only then: a half-written line is not JSON yet.
+        if text.ends_with("END\n") {
+            let got = parse(&text);
+            if got
                 .last()
                 .is_some_and(|l| l.cfg.is_none() && l.settings.is_some())
-        {
-            break got.into_iter().last().unwrap();
+            {
+                break got.into_iter().last().unwrap();
+            }
         }
         assert!(Instant::now() < deadline, "no prose start logged:\n{text}");
         std::thread::sleep(Duration::from_millis(10));

@@ -346,7 +346,7 @@ fn switches_to_next_working_account_and_resumes() {
     assert!(accounts::hold_exclusive(&e.state, "personal").is_err());
 
     // Not before the input box has been there for a quiet second.
-    wait_for(&e.app, i, |s| s.contains('❯'));
+    wait_for(&e.app, i, boxed);
     e.step(0);
     e.step(900);
     assert_eq!(count(&e.log().join("\n"), "got personal"), 0);
@@ -374,7 +374,7 @@ fn resumed_and_continued(e: &mut Env, i: usize, first: &str) {
     let text = e.switched(i, Some("personal"));
     assert!(text.contains(&format!("--base|--resume|{ID}|")), "{text}");
     assert!(!text.contains("--continue"), "{text}");
-    wait_for(&e.app, i, |s| s.contains('❯'));
+    wait_for(&e.app, i, boxed);
     e.step(0);
     e.step(1100);
     wait_for(&e.app, i, |s| s.contains(&format!("GOT:{PROMPT}")));
@@ -449,6 +449,19 @@ fn background_agents_rows_alone_switch_nothing() {
     assert_eq!(e.log(), ["start work", "got work agents"]);
 }
 
+/// The screen ends with the empty input box (rule, `❯`, rule): the program has drawn all of it.
+/// The continue prompt is typed after a quiet second of a finished screen; a test that steps
+/// the clock while the box is half drawn (under load the reader can lag between its lines)
+/// would see that second restart.
+fn boxed(s: &str) -> bool {
+    let rows: Vec<&str> = s
+        .lines()
+        .map(str::trim_end)
+        .filter(|r| !r.is_empty())
+        .collect();
+    matches!(rows[..], [.., prompt, rule] if prompt == "❯" && rule.starts_with('─'))
+}
+
 /// A `stale` account's whole screen is drawn (the redraw is several writes): the old limit line
 /// and, last, the empty input box.
 fn redrawn(s: &str) -> bool {
@@ -518,6 +531,9 @@ fn a_later_limit_of_the_new_account_still_switches() {
     e.step(0);
     e.step(1100);
     wait_for(&e.app, i, |s| s.contains(&format!("GOT:{PROMPT}")));
+    // The answer's redraw ends with the input box; the next line is typed only once it is
+    // there (the program reads it after drawing), not while the draw is half on the screen.
+    wait_for(&e.app, i, redrawn);
     e.step(1100);
     e.step(1100);
     assert_eq!(e.account(i), Some("personal"));
@@ -655,7 +671,7 @@ fn all_limited_waits_for_the_earliest_reset() {
     e.step(60_000);
     let text = e.switched(i, Some("third"));
     assert!(text.contains(&format!("--resume|{ID}|")), "{text}");
-    wait_for(&e.app, i, |s| s.contains('❯'));
+    wait_for(&e.app, i, boxed);
     e.step(0);
     e.step(1100);
     wait_for(&e.app, i, |s| s.contains(&format!("GOT:{PROMPT}")));
@@ -787,7 +803,7 @@ fn a_limit_screen_that_goes_still_after_a_busy_spell_still_switches() {
     );
     let text = e.switched(i, Some("personal"));
     assert!(text.contains(&format!("--resume|{ID}|")), "{text}");
-    wait_for(&e.app, i, |s| s.contains('❯'));
+    wait_for(&e.app, i, boxed);
     e.step(0);
     e.step(1100);
     wait_for(&e.app, i, |s| s.contains(&format!("GOT:{PROMPT}")));
@@ -1046,7 +1062,7 @@ fn a_resume_at_another_accounts_reset_counts_towards_the_cap() {
     assert!(e.app.ai.sessions[i].switch.waiting());
     e.asleep(151);
     e.switched(i, Some("third"));
-    wait_for(&e.app, i, |s| s.contains('❯'));
+    wait_for(&e.app, i, boxed);
     e.step(0);
     e.step(1100);
     wait_for(&e.app, i, |s| s.contains(&format!("GOT:{PROMPT}")));
@@ -1692,7 +1708,7 @@ fn no_session_id_switches_to_a_new_conversation() {
             e.app.notices[at.unwrap()].level,
             crate::app::NoticeLevel::Warning
         );
-        wait_for(&e.app, i, |s| s.contains('❯'));
+        wait_for(&e.app, i, boxed);
         for _ in 0..4 {
             e.step(1100);
         }
@@ -2027,6 +2043,10 @@ fn no_prompt_under(dialog: &str, seen: &str) {
     let i = e.open(Some("work"), Some(ID));
     e.limit(i);
     e.switched(i, Some("personal"));
+    // The whole screen first: the dialog, then the input box under it (the program prints
+    // them one after the other, and under load the reader can lag between the two). Only
+    // then is the quiet second a quiet second of a finished screen.
+    wait_for(&e.app, i, |s| boxed(s) && s.contains(seen));
     e.settle(i, seen);
     e.step(1100);
     e.step(30_000);
@@ -2880,7 +2900,7 @@ fn menu_switch_restarts_the_tab_on_the_chosen_account() {
     // `personal` is held by the tab now, `work` still by the other tab.
     assert!(accounts::hold_exclusive(&e.state, "personal").is_err());
     assert!(accounts::hold_exclusive(&e.state, "work").is_err());
-    wait_for(&e.app, a, |s| s.contains('❯'));
+    wait_for(&e.app, a, boxed);
     for _ in 0..5 {
         e.step(1100);
     }
@@ -3211,7 +3231,7 @@ fn a_team_tab_switches_with_the_plugin_dir_and_resumes_without_the_first_prompt(
     assert!(e.app.ai.team_start.is_empty());
     assert_eq!(crate::ai::restore::capture(&e.app).sessions[i].kind, "team");
 
-    wait_for(&e.app, i, |s| s.contains('❯'));
+    wait_for(&e.app, i, boxed);
     e.step(0);
     e.step(1100);
     wait_for(&e.app, i, |s| s.contains(&format!("GOT:{PROMPT}")));
@@ -3250,7 +3270,7 @@ fn a_team_tab_switching_without_an_id_starts_a_new_team_conversation_with_the_pr
         "{line}"
     );
     assert!(e.app.ai.sessions[i].team);
-    wait_for(&e.app, i, |s| s.contains('❯'));
+    wait_for(&e.app, i, boxed);
     for _ in 0..4 {
         e.step(1100);
     }
@@ -3339,7 +3359,7 @@ fn a_late_switch_answer_leaves_a_switch_in_another_phase_alone() {
         .join("vr-team");
     switch::ensured(&mut e.app, serial, e.t, Ok(&dir), false);
     assert!(e.app.ai.sessions[i].switch.busy(), "the watch goes on");
-    wait_for(&e.app, i, |s| s.contains('❯'));
+    wait_for(&e.app, i, boxed);
     e.step(0);
     e.step(1100);
     wait_for(&e.app, i, |s| s.contains(&format!("GOT:{PROMPT}")));

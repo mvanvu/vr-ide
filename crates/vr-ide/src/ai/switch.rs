@@ -227,7 +227,8 @@ pub enum Skip {
 }
 
 impl Skip {
-    fn text(self, now: i64) -> String {
+    /// What a notice says of an account passed over for this reason.
+    pub fn text(self, now: i64) -> String {
         match self {
             Skip::Limited(Some(t)) => {
                 format!(
@@ -281,10 +282,71 @@ pub fn next_account(
     now: i64,
     tried: &[Option<String>],
 ) -> Option<Option<String>> {
-    order_after(current, all)
+    candidates(current, all, state, tool, now, tried)
+        .0
         .into_iter()
-        .filter(|cand| !tried.contains(cand))
-        .find(|cand| known_usable(state, tool, cand.as_deref(), now).is_ok())
+        .next()
+}
+
+/// An account passed over, with why (`None`: the tool's own config).
+pub type Skipped = (Option<String>, Skip);
+
+/// Every account [`next_account`] may take after `current`, in order, and every other one not
+/// in `tried` with why it is passed over (pure: the shared state only; the history link, the
+/// hold and the folder are checked when one is taken). The team switch (orch::accounts) walks
+/// the first list and waits on [`earliest_reset`] of the second.
+pub fn candidates(
+    current: Option<&str>,
+    all: &[String],
+    state: &BTreeMap<String, AccountState>,
+    tool: &str,
+    now: i64,
+    tried: &[Option<String>],
+) -> (Vec<Option<String>>, Vec<Skipped>) {
+    let mut usable = Vec::new();
+    let mut skipped = Vec::new();
+    for cand in order_after(current, all) {
+        if tried.contains(&cand) {
+            continue;
+        }
+        match known_usable(state, tool, cand.as_deref(), now) {
+            Ok(()) => usable.push(cand),
+            Err(why) => skipped.push((cand, why)),
+        }
+    }
+    (usable, skipped)
+}
+
+/// What the shared state says of `account` now ([`known_usable`]): usable, or why not.
+pub fn usable(
+    state: &BTreeMap<String, AccountState>,
+    tool: &str,
+    account: Option<&str>,
+    now: i64,
+) -> Result<(), Skip> {
+    known_usable(state, tool, account, now)
+}
+
+/// The earliest known reset after `now` among the accounts passed over, with its account; none
+/// unless every one was passed over for a limit or as busy (another reason leaves it to the
+/// user), and never a guessed reset (no time to wait for).
+pub fn earliest_reset(
+    skipped: &[(Option<String>, Skip)],
+    now: i64,
+) -> Option<(i64, Option<String>)> {
+    let all = skipped
+        .iter()
+        .all(|(_, why)| matches!(why, Skip::Limited(_) | Skip::Busy));
+    if !all {
+        return None;
+    }
+    skipped
+        .iter()
+        .filter_map(|(a, why)| match why {
+            Skip::Limited(Some(t)) if *t > now => Some((*t, a.clone())),
+            _ => None,
+        })
+        .min_by_key(|(t, _)| *t)
 }
 
 /// Every named account but `current`, in the picker's order, starting after `current` and
@@ -1532,5 +1594,112 @@ mod tests {
         let sign_in = ["  Sign in with ChatGPT to use Codex as part of your paid plan"];
         assert_eq!(start_screen("codex", &sign_in, 80), Shown::Login);
         assert_eq!(start_screen("gemini", &sign_in, 80), Shown::Busy);
+    }
+
+    /// P2-14: the pure walk the team switch uses: the usable accounts in order and the others
+    /// with their reasons; the earliest known reset only when every other one is limited (or
+    /// busy), never a guessed one.
+    #[test]
+    fn candidates_and_the_earliest_reset() {
+        let all: Vec<String> = ["a", "b", "c", "d"].map(String::from).to_vec();
+        let now = 1_000;
+        let mut state = known(&[
+            ("a", true, Some(now + 50)),
+            ("b", true, None),
+            ("c", false, None),
+            ("d", true, None),
+        ]);
+        let (ok, skipped) = candidates(Some("a"), &all, &state, "claude", now, &[]);
+        assert_eq!(ok, [Some("b".to_string()), Some("d".to_string())]);
+        assert_eq!(skipped, [(Some("c".to_string()), Skip::NotUsed)]);
+        assert_eq!(earliest_reset(&skipped, now), None, "c is not limited");
+        let tried = [Some("b".to_string())];
+        let (ok, _) = candidates(Some("a"), &all, &state, "claude", now, &tried);
+        assert_eq!(ok, [Some("d".to_string())]);
+        assert_eq!(
+            usable(&state, "claude", Some("a"), now),
+            Err(Skip::Limited(Some(now + 50)))
+        );
+        // Every other account limited: the earliest real reset, with its account.
+        for (name, until) in [("b", now + 300), ("c", now + 100), ("d", now + 200)] {
+            let e = state.get_mut(&format!("claude/{name}")).unwrap();
+            e.works = true;
+            e.limited_until = Some(until);
+        }
+        state.get_mut("claude/c").unwrap().guessed = true;
+        let (ok, skipped) = candidates(Some("a"), &all, &state, "claude", now, &[]);
+        assert!(ok.is_empty());
+        assert_eq!(
+            earliest_reset(&skipped, now),
+            Some((now + 200, Some("d".into())))
+        );
+        assert_eq!(earliest_reset(&[(Some("b".into()), Skip::Busy)], now), None);
+        assert_eq!(earliest_reset(&[], now), None);
+    }
+
+    /// review_P2-9 rider: a switch of a team tab whose new run cannot start revokes the old
+    /// run's leader token (no token outlives the run it was issued for) and drops both holds.
+    #[test]
+    fn a_failed_switch_of_a_team_tab_revokes_the_old_token() {
+        use crate::ai_tests::{WAIT, ai_app, pass, script, tool};
+        use crate::orch::runtime::{Paths, Runtime};
+        let (d, mut app) = ai_app();
+        let state = d.path().join(".state");
+        std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700)
+            .create(&state)
+            .unwrap();
+        app.ai.state_dir = Some(state.clone());
+        let leader = script(d.path(), "leader", "#!/bin/sh\necho READY\nexec cat\n");
+        app.settings.ai_tools[0] = tool("claude", &leader, true);
+        app.ai.usage_exe = Some(script(d.path(), "helper", "#!/bin/sh\nexit 0\n"));
+        std::fs::create_dir(d.path().join(".vr-team")).unwrap();
+        app.orch = Runtime::for_test(Paths {
+            run_dir: d.path().join("run"),
+            log_dir: d.path().join("logs"),
+        });
+        pass(&mut app, Instant::now());
+        crate::ai::team_start::start(&mut app, "").unwrap();
+        let deadline = Instant::now() + WAIT;
+        while !app.ai.team_start.is_empty()
+            || !app.ai.sessions[0]
+                .team_grant
+                .as_ref()
+                .is_some_and(|g| g.bound)
+        {
+            assert!(Instant::now() < deadline, "the team start never answered");
+            pass(&mut app, Instant::now());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let old = app.ai.sessions[0]
+            .team_grant
+            .as_ref()
+            .unwrap()
+            .token()
+            .clone();
+        accounts::create(&state, "claude", "b").unwrap();
+        // The new run cannot start: claude is gone by the time it would.
+        std::fs::remove_file(&leader).unwrap();
+        to_account(&mut app, 0, Some("b".into()), Instant::now()).unwrap();
+        let deadline = Instant::now() + WAIT;
+        while app.ai.sessions[0].switch.busy() || app.ai.sessions[0].team_grant.is_some() {
+            assert!(Instant::now() < deadline, "the switch never ended");
+            pass(&mut app, Instant::now());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let s = &app.ai.sessions[0];
+        assert!(s.account_lock.is_none(), "no hold left");
+        assert_ne!(s.account.as_deref(), Some("b"));
+        assert!(
+            app.notices
+                .iter()
+                .any(|n| n.text.contains("switch to claude@b failed")),
+            "{:?}",
+            app.notices.iter().map(|n| &n.text).collect::<Vec<_>>()
+        );
+        // Revoked: the server no longer knows the token, so it cannot be bound to any pid.
+        let server = app.orch.get().unwrap().server().unwrap();
+        assert!(!server.bind_root(&old, std::process::id()));
+        // Both holds dropped: b can be taken exclusively again.
+        assert!(accounts::hold_exclusive(&state, "b").is_ok());
     }
 }

@@ -31,6 +31,8 @@ pub struct AgentPane {
     pub handle: String,
     /// Lines scrolled up from the tail (0 follows the newest event).
     pub back: usize,
+    /// The task the pane was restored on (P2-15) while no agent is listed yet.
+    pub task: String,
     pub(crate) page: std::cell::Cell<usize>,
 }
 
