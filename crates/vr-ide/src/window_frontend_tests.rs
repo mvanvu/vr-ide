@@ -484,7 +484,10 @@ fn sigterm_ends_the_process_once_recovery_is_written_after_the_window() {
     );
 }
 
-/// FR-1 C1: ctrl+c in the launching shell (SIGINT) takes the same quit path as SIGTERM.
+/// SIGINT (`kill -INT`, or ctrl+c under `--foreground`) takes the same quit path as SIGTERM.
+/// D95 replaced FR-1 C1: a window started from a shell has left that terminal, so the shell's
+/// ctrl+c never reaches it
+/// (`detach_tests::the_shown_window_runs_on_in_its_own_session_off_the_terminal`).
 #[cfg(unix)]
 #[test]
 fn sigint_takes_the_quit_path_and_ends_only_after_recovery() {
@@ -495,7 +498,7 @@ fn sigint_takes_the_quit_path_and_ends_only_after_recovery() {
     );
 }
 
-/// FR-1 C1: closing the launching terminal (SIGHUP) leaves the window as it is (no question, no
+/// SIGHUP (a `--foreground` launching terminal closed) leaves the window as it is (no question, no
 /// quit); after the window it ends the process only once recovery is written.
 #[cfg(unix)]
 #[test]
