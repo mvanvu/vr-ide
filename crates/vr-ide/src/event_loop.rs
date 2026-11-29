@@ -251,8 +251,9 @@ fn set_title(frontend: &mut impl Frontend, last: &mut Option<String>, app: &App)
 
 /// What one pass of the loop does before it draws: watcher, index, search and workspace jobs,
 /// timers, highlighters, terminal output, AI usage reports. Sets `app.dirty` when something must
-/// be redrawn.
-pub(crate) fn background_pass(app: &mut App, now: Instant) {
+/// be redrawn. Public for the same-path guard sweep (tests/remote_guard.rs), which runs exactly
+/// this pass while its steps settle.
+pub fn background_pass(app: &mut App, now: Instant) {
     app.drain_fs_events();
     app.drain_index();
     app.drain_search();

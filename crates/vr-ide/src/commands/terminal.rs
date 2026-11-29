@@ -183,6 +183,7 @@ impl TermTab {
             return None;
         }
         let pgid = self.term.as_ref()?.foreground_pgid()?;
+        // place: guarded (a server PTY returned above)
         let name = std::fs::read_to_string(format!("/proc/{pgid}/comm")).ok()?;
         let name = name.trim();
         (!name.is_empty()).then(|| name.to_string())
@@ -557,6 +558,7 @@ pub(crate) fn new_tab_dir(app: &App) -> PathBuf {
     let Some(active) = app.active_root().map(|r| r.path.clone()) else {
         return app.work_dir();
     };
+    // place: guarded (callers check is_remote first)
     if active.is_dir() {
         return active;
     }
@@ -564,6 +566,7 @@ pub(crate) fn new_tab_dir(app: &App) -> PathBuf {
         .roots()
         .iter()
         .map(|r| r.path.clone())
+        // place: guarded (callers check is_remote first)
         .find(|p| p.is_dir())
         .unwrap_or(active)
 }
@@ -1164,6 +1167,7 @@ fn spawn_here(
     // SEC-38: every terminal child (shell, ssh, `/run`, agent) passes here.
     let extras = without_stray_vars(app.ai.state_dir.as_deref(), std::env::vars_os(), extras);
     let notify = notify_for(app, output);
+    // place: guarded (place switch above; the link login runs in the state folder)
     Terminal::spawn_with(
         SpawnOptions {
             shell: program.to_path_buf(),

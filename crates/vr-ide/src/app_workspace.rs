@@ -944,6 +944,7 @@ impl App {
         let seen = match seen {
             Some(v) => v,
             None => {
+                // place: guarded (/ws save is LocalOnly)
                 if path.symlink_metadata().is_ok() {
                     return Err(format!(
                         "{shown} exists; /ws save does not replace another file"
@@ -959,6 +960,7 @@ impl App {
         let base = path
             .parent()
             .filter(|d| !d.as_os_str().is_empty())
+            // place: guarded (/ws save is LocalOnly)
             .and_then(|d| d.canonicalize().ok())
             .zip(path.file_name())
             .map_or_else(|| path.to_path_buf(), |(d, n)| d.join(n));
@@ -966,6 +968,7 @@ impl App {
         doc.buffer.insert_text(&self.workspace.to_toml(&base));
         doc.save_as_seen(path, seen)
             .map_err(|e| format!("{shown}: {e}"))?;
+        // place: guarded (/ws save is LocalOnly)
         let file = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
         // What was just written is the version the next save onto this file may replace.
         // (A write landing between the save and this read would be taken as ours.)
