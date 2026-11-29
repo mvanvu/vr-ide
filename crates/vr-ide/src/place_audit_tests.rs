@@ -60,6 +60,11 @@ const LOCAL_STATE: &[&str] = &[
     "ssh/",
     "monitor.rs",
     "place.rs",
+    // The orchestrator is local-only by design (SEC-O13): its board store in the repo's team
+    // state folder, the heavy-command slots and the worker watchdog never run for a remote window.
+    "orch/store.rs",
+    "orch/heavy.rs",
+    "orch/watchdog.rs",
 ];
 
 /// A line whose `//` comment (never a string literal) carries one of these says why its local
