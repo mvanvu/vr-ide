@@ -1,4 +1,4 @@
-"""Leader guard for the ai-dev-team plugin (PreToolUse).
+"""Leader guard of the vr-team content (PreToolUse, UserPromptSubmit, Stop).
 
 During a dev-team run the main session is the leader: it plans, briefs and talks to the user, while agents
 change the project's files. This hook denies a leader tool call that would change a project file (or a file in another git repository) outside
@@ -107,7 +107,7 @@ REASON = (
     "on a .md file. Files under .ai-dev-team/ and .claude/ stay writable. Only the user turns this off "
     "(`leader_guard: off` in .ai-dev-team/local.md), or allows direct edits for this session by asking for a "
     "hotfix (a prompt with the word `hotfix`; `hotfix off` ends it) - tell the user, never write the marker yourself. "
-    f"Installed plugin: TEAM_BIN={TEAM_BIN} - use it in every brief; if the board notes hold another TEAM_BIN, "
+    f"Loaded vr-team copy: TEAM_BIN={TEAM_BIN} - use it in every brief; if the board notes hold another TEAM_BIN, "
     "load /vr-team:dev-team again (Phase 0 step 4) instead of searching the disk."
 )
 
@@ -247,12 +247,20 @@ def hotfix_active(data, now=None):
         return False
 
 
+# The harness also delivers agent hand-backs, task notifications and messages from other sessions as prompts;
+# their text is never the user's request, so it may neither start nor end a hotfix.
+HARNESS_PROMPT = re.compile(
+    r"\AAnother Claude session sent a message|<agent-message\b|<task-notification>|\[SYSTEM NOTIFICATION"
+    r"|\[Subagent hand-back\]")
+
+
 def prompt_check(data):
-    """UserPromptSubmit: a prompt naming a hotfix sets (or refreshes) the session's marker; ending words or a typed
-    dev-team command clear it. Returns 'on', 'off' or None."""
+    """UserPromptSubmit: a prompt the user typed that names a hotfix sets (or refreshes) the session's marker; ending
+    words or a typed dev-team command clear it; harness-delivered prompts change nothing. Returns 'on', 'off' or
+    None."""
     marker = hotfix_marker(data)
     prompt = str(data.get('prompt') or '')
-    if not marker:
+    if not marker or HARNESS_PROMPT.search(prompt.lstrip()):
         return None
     if HOTFIX_OFF.search(prompt) or DEV_TEAM_PROMPT.search(prompt):
         if os.path.exists(marker):
@@ -595,10 +603,35 @@ SED_FANOUT = re.compile(
     r"|\bfor\s+\w+\s+in\b[^\n]*?;?\s*do\b[^\n]*?\bsed\s[^|;&\n]*(-[A-Za-z]*i|--in-place)", re.S)
 WRITE_REASON = (
     "vr-team guard (COST-8): an inline node or python script that writes project files, or `sed -i` over several "
-    "files, is not allowed. Use the Edit tool (all changes to one file in one pass), `perl -pi -e` for one substitution "
-    "across many files, or `git apply` with a unified diff; `sed -i` on one file stays allowed; a script only for real "
-    "logic, saved as a file under $TEAM_WS. Inline scripts may write only under .ai-dev-team/, $TEAM_WS, $TEAM_STATE "
-    "or /tmp/.")
+    "project files, is not allowed. Use the Edit tool (all changes to one file in one pass), `perl -pi -e` for one "
+    "substitution across many files, or `git apply` with a unified diff; `sed -i` on one file, or on files under /tmp/ "
+    "(the session scratchpad) or a qa-artifacts/ folder, stays allowed; a script only for real logic, saved as a file "
+    "under $TEAM_WS. Inline scripts may write only under .ai-dev-team/, $TEAM_WS, $TEAM_STATE or /tmp/.")
+# Where a fanned-out `sed -i` may write: scratch, not project files (the scratchpad lives under /tmp).
+SED_SCRATCH = re.compile(r"\A(?:/tmp/|\$\{?TMPDIR\}?/)|(?:\A|/)qa-artifacts(?:/|\Z)")
+
+
+def _sed_scratch(path):
+    return bool(SED_SCRATCH.search(path))
+
+
+def _line_tokens(line):
+    try:
+        lexer = shlex.shlex(line, posix=True, punctuation_chars=';&|()<>')
+        lexer.whitespace_split = True
+        return list(lexer)
+    except ValueError:
+        return None
+
+
+def _fanout_scratch_only(line):
+    """A find / xargs / loop `sed -i` line whose every path word is scratch (and that names at least one)."""
+    tokens = _line_tokens(line)
+    if tokens is None:
+        return False
+    paths = [t for t in tokens if t.startswith(('/', '~', '$', '.')) or '/qa-artifacts' in t or t.startswith('qa-artifacts')]
+    paths = [t for t in paths if t not in ('.', '..') and not re.fullmatch(r"\$\{?\w+\}?", t)]
+    return bool(paths) and all(_sed_scratch(t) for t in paths)
 
 
 def _resolve(expr, script):
@@ -662,18 +695,18 @@ def _sed_files(tokens):
 
 
 def sed_fanout_denied(command):
-    """`sed -i` over two or more files, a glob, a command substitution, xargs, find -exec or a loop."""
+    """`sed -i` over two or more project files, a glob, a command substitution, xargs, find -exec or a loop. Files
+    under /tmp/ (the scratchpad) or a qa-artifacts/ folder are scratch, not project files, and stay allowed."""
     if SED_FANOUT.search(command):
-        return True
+        lines = [l for l in command.split('\n') if SED_FANOUT.search(l)]
+        if not lines or not all(_fanout_scratch_only(l) for l in lines):
+            return True  # also a loop spread over several lines, whose targets cannot be read per line
     for line in command.split('\n'):
-        if not re.search(r"\bsed\b", line):
+        if not re.search(r"\bsed\b", line) or SED_FANOUT.search(line):
             continue
         line = re.sub(r"\$\([^()]*\)|`[^`]*`", ' __SUBST__ ', line)
-        try:
-            lexer = shlex.shlex(line, posix=True, punctuation_chars=';&|()<>')
-            lexer.whitespace_split = True
-            tokens = list(lexer)
-        except ValueError:
+        tokens = _line_tokens(line)
+        if tokens is None:
             continue
         segment = []
         for tok in tokens + [';']:
@@ -683,7 +716,8 @@ def sed_fanout_denied(command):
                 if segment and os.path.basename(segment[0]) == 'sed':
                     files = _sed_files(segment[1:])
                     if files is not None and (len(files) >= 2 or any(
-                            '__SUBST__' in f or re.search(r"[*?\[]", f) for f in files)):
+                            '__SUBST__' in f or re.search(r"[*?\[]", f) for f in files)) and not all(
+                            '__SUBST__' not in f and _sed_scratch(f) for f in files):
                         return True
                 segment = []
             else:
@@ -743,7 +777,7 @@ def extra_script_denied(data):
 
 MONITOR_REASON = (
     "vr-team guard (MON-1): the monitor never changes the watched project. Report the finding to the leader as a "
-    "`run-fix`; plugin changes go only into the worktree from `$TEAM_BIN/monitor-integrate.sh start`.")
+    "`run-fix`; rule changes go only into the team-rules worktree from `$TEAM_BIN/monitor-integrate.sh start`.")
 
 
 def monitor_write_denied(data, root):
@@ -839,7 +873,7 @@ MODEL_REASON = (
 
 
 def spawn_denied(data):
-    """A leader Agent call for an ai-dev-team agent without an explicit model."""
+    """A leader Agent call for a vr-team agent without an explicit model."""
     tool_input = data.get('tool_input') or {}
     kind = str(tool_input.get('subagent_type') or '')
     return kind.startswith('vr-team:') and not tool_input.get('model')
@@ -919,7 +953,7 @@ MONITOR_SCAN_REASON = (
     "vr-team guard (vr-team:monitor skill, Leader procedure, Cadence): `monitor: on` in "
     ".ai-dev-team/local.md, agents are running and no monitor scan has started for over 40 minutes. Before ending "
     "the turn spawn `vr-team:monitor` with model `sonnet`, mode `scan`, in the background (brief: the four team "
-    "paths, repo root, plugin_src, this transcript path, \"report findings per references/monitor-checks.md §2\"), "
+    "paths, repo root, rules_src, this transcript path, \"report findings per references/monitor-checks.md §2\"), "
     "and write `monitor-last: <HH:MM> (<n> findings)` in the board notes when it reports.")
 
 
