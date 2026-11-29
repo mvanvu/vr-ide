@@ -501,31 +501,43 @@ def _home_word(word):
     return word
 
 
-TEAM_ASSIGN = re.compile(r"(?<![\w])(?P<name>TEAM_\w+|CLAUDE_CONFIG_DIR)\+?=(?P<value>[^\s;&|]*)")
-TEAM_UNSET = re.compile(r"\b(?:unset|read)\b[^;&|\n]*\b(?:TEAM_\w+|CLAUDE_CONFIG_DIR)\b")
+TEAM_NAME = re.compile(r"(?:TEAM_\w+|CLAUDE_CONFIG_DIR)")
+EXPORT_STMT = re.compile(r"(?<![\w$])export\s+((?:(?:TEAM_\w+|PATH)=[^\s;&|]*\s*)+)(?=$|[;&|\n])")
+
+
+def _protected_literal(word):
+    """A literal absolute path that is, holds or sits in a protected folder (resolved through links and `..`)."""
+    word = _home_word(word.strip('"\''))
+    if not os.path.isabs(word) or re.search(r"[$`\\*?\[()]", word):
+        return True
+    real = os.path.realpath(word)
+    for home in _claude_homes():
+        home = os.path.realpath(home)
+        rel = os.path.relpath(real, home)
+        if rel == '.' or inside(home, real) or (not rel.startswith('..') and (
+                rel.split('/')[0] == 'hooks' or re.fullmatch(r"settings[^/]*\.json", os.path.basename(rel)))):
+            return True
+    return '.claude' in real.split('/') and not ALLOWED_CLAUDE.search(real + '/')
 
 
 def _team_var_tampered(command):
-    """An assignment, export, declare / typeset / local / readonly / `env X=`, `read` or `unset` of a TEAM_* variable
-    or CLAUDE_CONFIG_DIR that could move what `$TEAM_*` words mean: any of CLAUDE_CONFIG_DIR, a `read` / `unset`, a
-    value that is not a plain literal (`$`, backtick, backslash, glob), or a literal inside a protected folder. A plain
-    literal path (the leader's brief line `export TEAM_BIN=<abs> ...`) stays allowed."""
-    if TEAM_UNSET.search(command):
+    """Fail closed: TEAM_* and CLAUDE_CONFIG_DIR may appear only as a `$NAME` / `${NAME}` read, or in the literal
+    brief line `export TEAM_BIN=<abs path> TEAM_WS=<abs path> PATH=...` whose paths are not in a protected folder.
+    Any other form (assignment, printf -v, mapfile, read, unset, declare -n, eval ...) is denied."""
+    allowed = []
+    for m in EXPORT_STMT.finditer(command):
+        for a in re.finditer(r"(TEAM_\w+|PATH)=([^\s;&|]*)", m.group(1)):
+            if a.group(1).startswith('TEAM_') and not _protected_literal(a.group(2)):
+                allowed.append((m.start(1) + a.start(1), m.start(1) + a.end(1)))
+    for m in TEAM_NAME.finditer(command):
+        before = command[:m.start()]
+        if before.endswith('$') or (before.endswith('${') and command[m.end():m.end() + 1] == '}'):
+            continue
+        if m.start() > 0 and (command[m.start() - 1].isalnum() or command[m.start() - 1] == '_'):
+            continue  # inside a longer name, e.g. MY_TEAM_X
+        if any(a <= m.start() < b for a, b in allowed):
+            continue
         return True
-    for m in TEAM_ASSIGN.finditer(command):
-        value = m.group('value').strip('"\'')
-        if m.group('name') == 'CLAUDE_CONFIG_DIR' or re.search(r"[$`\\*?\[()]", m.group('value')):
-            return True
-        word = _home_word(value)
-        if os.path.isabs(word):
-            norm = os.path.normpath(word)
-            for home in _claude_homes():
-                rel = os.path.relpath(norm, home)
-                if rel == '.' or inside(home, norm) or (not rel.startswith('..') and (
-                        rel.split('/')[0] == 'hooks' or re.fullmatch(r"settings[^/]*\.json", os.path.basename(rel)))):
-                    return True
-            if '.claude' in norm.split('/') and not ALLOWED_CLAUDE.search(norm + '/'):
-                return True
     return False
 
 
@@ -540,9 +552,11 @@ def _bash_names_claude(command, cwd):
         return ' ' if '..' not in m.group(0).split('/') else m.group(0)
     def home_word(m):
         word = _home_word(m.group(0))
-        if not os.path.isabs(word) or '..' in word.split('/') or re.search(r"[$`*?\[]", word):
+        if not os.path.isabs(word) or re.search(r"[$`*?\[]", word):
             return m.group(0)
+        word = os.path.realpath(word)
         for home in homes:
+            home = os.path.realpath(home)
             if word == home or word.startswith(home + '/'):
                 rel = os.path.relpath(word, home)
                 if rel == '.' or rel.split('/')[0] == 'hooks' or re.fullmatch(r"settings[^/]*\.json", os.path.basename(rel)):
@@ -590,6 +604,19 @@ class _Protected(Exception):
     pass
 
 
+def _hooks_path(path):
+    """`.claude/hooks/**` anywhere, `~/.claude/hooks/**` and the config folder's `hooks/**`, through links and `..`."""
+    for p in {os.path.abspath(path), os.path.realpath(path)}:
+        parts = p.split('/')
+        if any(a == '.claude' and b == 'hooks' for a, b in zip(parts, parts[1:])):
+            return True
+        for home in _claude_homes():
+            for h in {os.path.join(home, 'hooks'), os.path.join(os.path.realpath(home), 'hooks')}:
+                if inside(p, h):
+                    return True
+    return False
+
+
 def settings_write_denied(data):
     """Every session of a run (or a worker / native session): an Edit / Write onto a Claude settings file, and any
     Bash command that names a `.claude` folder, a settings file or the config folder, or runs from one (reads too:
@@ -597,7 +624,7 @@ def settings_write_denied(data):
     try:
         if data.get('tool_name') in EDIT_TOOLS:
             target = _tool_target(data)
-            return bool(target) and (_settings_file(target) or (_claude_dir(target) and bool(
+            return bool(target) and (_settings_file(target) or _hooks_path(target) or (_claude_dir(target) and bool(
                 re.fullmatch(r"settings[^/]*\.json", os.path.basename(target)))))
         if data.get('tool_name') == 'Bash':
             command = (data.get('tool_input') or {}).get('command') or ''

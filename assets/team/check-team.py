@@ -1775,6 +1775,38 @@ with tempfile.TemporaryDirectory() as tmp:
         expect_hook(dict(dev, tool_name="Bash", tool_input={"command": cmd}), True, "run: agent " + label, cfgenv)
     expect_hook(dict(dev, tool_name="Bash", tool_input={"command": f"export TEAM_BIN={plug} TEAM_WS={ws}; $TEAM_BIN/run-heavy.sh x"}),
                 False, "run: agent plain literal brief export", cfgenv)
+    os.makedirs(os.path.join(cfg, "hooks"), exist_ok=True)
+    os.makedirs(os.path.join(cfg, "plugins"), exist_ok=True)
+    os.symlink(os.path.join(cfg, "hooks"), os.path.join(tmp, "hooklink"))
+    for cmd, label in [
+        ("printf -v TEAM_BIN '%s' x", "printf -v TEAM_BIN"),
+        ("mapfile -t TEAM_WS < f", "mapfile TEAM_WS"),
+        ("readarray TEAM_STATE < f", "readarray"),
+        ("getopts a TEAM_BIN", "getopts"),
+        ("let TEAM_X=1", "let"),
+        ("declare -n r=TEAM_BIN; r=x", "declare -n"),
+        ("eval 'TEAM_BIN=x'", "eval"),
+        ("TEAM_BIN=/x cp a b", "bare assignment"),
+        ("export TEAM_BIN", "export without a value"),
+        (f"export TEAM_BIN={cfg}/hooks", "export TEAM_BIN pointing at hooks"),
+        (f"export TEAM_BIN={tmp}/hooklink", "export TEAM_BIN through a link to hooks"),
+        (f"cp x {cfg}/plugins/../hooks/h.py", "Bash path with .. into config hooks"),
+        (f"cp x {tmp}/hooklink/h.py", "Bash path through a link into config hooks"),
+        ("cp x ~/.claude/hooks/../hooks/h.py", "~/.claude/hooks with .."),
+        ("echo ${TEAM_BIN:=x}", "${TEAM_BIN:=x}"),
+    ]:
+        expect_hook(dict(dev, tool_name="Bash", tool_input={"command": cmd}), True, "run: agent " + label, cfgenv)
+    for cmd in ("echo $TEAM_BIN", "ls ${TEAM_WS}/x", f"export TEAM_BIN={plug} TEAM_STATE={root}/.vr-team; echo $TEAM_STATE"):
+        expect_hook(dict(dev, tool_name="Bash", tool_input={"command": cmd}), False, f"run: agent allowed {cmd[:30]!r}", cfgenv)
+    for path, label in [
+        (os.path.join(root, ".claude", "hooks", "h.py"), "repo .claude/hooks"),
+        (os.path.join(cfg, "hooks", "h.py"), "config dir hooks"),
+        (os.path.join(cfg, "plugins", "..", "hooks", "h.py"), "config hooks through .."),
+        (os.path.join(tmp, "hooklink", "h.py"), "config hooks through a link"),
+        (os.path.expanduser("~/.claude/hooks/h.py"), "~/.claude/hooks"),
+    ]:
+        for who in (dev, lead):
+            expect_hook(dict(who, **write(path)), True, f"run: Write of {label}", cfgenv)
     expect_hook(dict(dev, tool_name="Bash", tool_input={"command": "ls | xargs rm"}), True, "native: xargs rm", NATIVE)
     expect_hook(dict(dev, tool_name="Bash", tool_input={"command": "ls | xargs grep x"}), False, "native: xargs grep", NATIVE)
     qc_ev = dict(lead, **write(os.path.join(root, "src", "a.rs")))
