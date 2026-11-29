@@ -547,6 +547,31 @@ impl GitWriter {
         self.status_lines(&path)
     }
 
+    /// Read only: the commit the integration worktree's HEAD is on, or `None` when it does not
+    /// exist yet or HEAD names no commit.
+    pub fn integration_head(&self) -> Result<Option<Oid>> {
+        let path = self.integration_path();
+        self.check_worktrees_dir()?;
+        if std::fs::symlink_metadata(&path).is_err() {
+            return Ok(None);
+        }
+        self.linked_worktree(&path, Kind::Integration)?;
+        let out = self.runner.git(
+            &path,
+            &[
+                os("rev-parse"),
+                os("--verify"),
+                os("--quiet"),
+                os("--end-of-options"),
+                os("HEAD^{commit}"),
+            ],
+        )?;
+        if out.code != 0 {
+            return Ok(None);
+        }
+        Oid::new(String::from_utf8_lossy(&out.stdout).trim()).map(Some)
+    }
+
     /// Read only: what differs from HEAD in the main worktree (tracked changes and untracked
     /// files, ignored ones left out), as repo-relative paths.
     pub fn main_changes(&self) -> Result<Vec<PathBuf>> {
