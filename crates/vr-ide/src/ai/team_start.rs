@@ -325,3 +325,138 @@ pub(crate) fn finish_first(app: &mut App) {
     let got = p.rx.recv_timeout(Duration::from_secs(10)).ok();
     finish(app, got, p.then);
 }
+
+// ---------------------------------------------------------------- native leader (P2-9)
+
+/// One native leader run's grant (P2-9, SEC-O4, SEC-O5): the leader token the team server
+/// issued for this run and the `--mcp-config` file that hands it to the bridge. Held by the
+/// session in memory only, never in the session file; a new run gets a new grant and the old
+/// token is revoked ([`retire`]). Dropping it removes the config file.
+pub(crate) struct Grant {
+    token: crate::orch::mcp::Token,
+    config: PathBuf,
+    /// The leader's process was bound as the token's root (its tree gets the leader role).
+    pub(crate) bound: bool,
+}
+
+impl std::fmt::Debug for Grant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Grant")
+            .field("config", &self.config)
+            .field("bound", &self.bound)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Grant {
+    /// The `--mcp-config` file of this run.
+    pub(crate) fn config(&self) -> &Path {
+        &self.config
+    }
+
+    #[cfg(test)]
+    pub(crate) fn token(&self) -> &crate::orch::mcp::Token {
+        &self.token
+    }
+}
+
+impl Drop for Grant {
+    fn drop(&mut self) {
+        crate::orch::runtime::remove_leader_config(&self.config);
+    }
+}
+
+/// Why a team leader starts on the prose path (AC-O10, AC-O12).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Prose {
+    /// Another vr-ide holds this repo's orchestrator lock.
+    Viewer,
+    /// No team runtime with tools for this folder here (no `.vr-team/` yet, another folder,
+    /// the control socket did not start, or an SSH window).
+    Off,
+    /// The grant could not be set up.
+    Failed(String),
+}
+
+/// A grant for a team leader starting in `root` (canonical): only when this window is local and
+/// this process holds the orchestrator lock of that repo with its server running (AC-O10..12,
+/// SEC-O13). A fresh leader token on every call (start, restart, switch, restore).
+// place: local-only (SEC-O13): an SSH window never reaches the runtime.
+pub(crate) fn leader_grant(app: &App, root: &Path) -> Result<Grant, Prose> {
+    if app.is_remote() {
+        return Err(Prose::Off);
+    }
+    let Some(o) = app.orch.get() else {
+        return Err(Prose::Off);
+    };
+    if !o.serves(root) {
+        return Err(Prose::Off);
+    }
+    if o.role() == crate::orch::runtime::Role::Viewer {
+        return Err(Prose::Viewer);
+    }
+    let Some(server) = o.server() else {
+        return Err(Prose::Off);
+    };
+    let exe = match app.ai.usage_exe.clone() {
+        Some(e) => e,
+        None => std::env::current_exe().map_err(|e| Prose::Failed(e.to_string()))?,
+    };
+    let token = server
+        .issue(crate::orch::mcp::Role::Leader)
+        .map_err(|e| Prose::Failed(e.to_string()))?;
+    match crate::orch::runtime::write_leader_config(server.socket_path(), &exe, &token) {
+        Ok(config) => Ok(Grant {
+            token,
+            config,
+            bound: false,
+        }),
+        Err(e) => {
+            server.revoke(&token);
+            Err(Prose::Failed(e))
+        }
+    }
+}
+
+/// The one notice of a leader that starts on the prose path.
+pub(crate) fn prose_notice(app: &mut App, why: &Prose) {
+    let text = match why {
+        Prose::Viewer => app.t("team_native.viewer").to_string(),
+        Prose::Off => app.t("team_native.off").to_string(),
+        Prose::Failed(e) => app.tf("team_native.failed", &[("error", &sanitize(e))]),
+    };
+    app.info(text);
+}
+
+/// Binds the grant's token to the leader's PTY child `pid` right after the spawn (SEC-O5):
+/// its process tree, and only it, gets the leader role.
+pub(crate) fn bind(app: &App, grant: &mut Grant, pid: Option<u32>) {
+    #[cfg(test)]
+    let pid = pid.filter(|_| !FAIL_BIND.with(std::cell::Cell::get));
+    let server = app.orch.get().and_then(|o| o.server());
+    grant.bound = match (server, pid) {
+        (Some(s), Some(pid)) => s.bind_root(&grant.token, pid),
+        _ => false,
+    };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test seam: [`bind`] fails as for a leader process already gone.
+    pub(crate) static FAIL_BIND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Ends a grant: its token is revoked (open bridge connections close) and its config file goes.
+pub(crate) fn retire(app: &App, grant: Option<Grant>) {
+    let Some(grant) = grant else {
+        return;
+    };
+    if let Some(server) = app.orch.get().and_then(|o| o.server()) {
+        server.revoke(&grant.token);
+    }
+    drop(grant);
+}
+
+#[cfg(test)]
+#[path = "team_native_tests.rs"]
+mod native_tests;
