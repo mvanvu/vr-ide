@@ -13,6 +13,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use vr_fs::{LocalFs, PlaceKind, WorkspaceFs};
+use vr_remote::fs::RemoteFs;
 use vr_remote::remote::Remote;
 
 use crate::app::App;
@@ -50,6 +51,9 @@ pub struct RemotePlace {
     /// The ssh target the user connected to, as the one target validator accepted it (R28);
     /// `None` for a place made without the connect flow (tests).
     target: Option<String>,
+    /// The same file system as `fs`, typed: opening another server folder as a root (add
+    /// folder, `/ws open`) and the server folder picker need its helper calls (R28e).
+    server: Option<RemoteFs>,
 }
 
 impl RemotePlace {
@@ -60,12 +64,19 @@ impl RemotePlace {
             remote,
             fs,
             target: None,
+            server: None,
         }
     }
 
     /// The place with the validated ssh target the connect used.
     pub fn with_target(mut self, target: impl Into<String>) -> RemotePlace {
         self.target = Some(target.into());
+        self
+    }
+
+    /// The place with the typed server file system (the one `fs` wraps).
+    pub fn with_server(mut self, fs: RemoteFs) -> RemotePlace {
+        self.server = Some(fs);
         self
     }
 
@@ -165,6 +176,15 @@ impl App {
     pub fn remote_target(&self) -> Option<&str> {
         match &self.place.0 {
             Place::Remote(r) => r.target(),
+            Place::Local(_) => None,
+        }
+    }
+
+    /// The server file system of a remote window that came from the connect flow: its helper
+    /// opens and lists server folders (never a local path).
+    pub fn server_fs(&self) -> Option<RemoteFs> {
+        match &self.place.0 {
+            Place::Remote(r) => r.server.clone(),
             Place::Local(_) => None,
         }
     }

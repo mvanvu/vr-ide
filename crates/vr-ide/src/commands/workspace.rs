@@ -1,9 +1,15 @@
 //! Workspace commands of the palette (W-2, spec W): each opens the matching `/ws` slash
 //! command in the F1 window, which holds the path completion, the root and recent-workspace
 //! lists and the checks. Only Add Workspace (the welcome screen's button) has a default key.
+//! In a remote window Add Folder and Open open the server's folder picker instead (R28e,
+//! AC-R5): the folders are the server's, listed and opened by its helper.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use super::registry::{CmdArgs, CmdResult, CommandSpec};
 use crate::app::{App, Focus};
+use crate::folder_picker::{FolderPicker, LOAD_WAIT, PickFor, Reader, start_dir};
 
 pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
@@ -51,6 +57,9 @@ fn add_workspace(app: &mut App, _: CmdArgs) -> CmdResult {
 }
 
 fn add_folder(app: &mut App, _: CmdArgs) -> CmdResult {
+    if server_picker(app, PickFor::AddFolder) {
+        return Ok(());
+    }
     open_slash(app, "/ws add ");
     Ok(())
 }
@@ -90,6 +99,9 @@ fn save_as(app: &mut App, _: CmdArgs) -> CmdResult {
 }
 
 fn open(app: &mut App, _: CmdArgs) -> CmdResult {
+    if server_picker(app, PickFor::OpenWorkspace) {
+        return Ok(());
+    }
     open_slash(app, "/ws open ");
     Ok(())
 }
@@ -97,4 +109,41 @@ fn open(app: &mut App, _: CmdArgs) -> CmdResult {
 fn open_recent(app: &mut App, _: CmdArgs) -> CmdResult {
     open_slash(app, "/ws recent ");
     Ok(())
+}
+
+/// In a remote window that came from the connect flow: the folder picker over the server (its
+/// helper lists the folders, nothing local is read), in the parent of the active folder, else
+/// the server home. `why`: [`PickFor::AddFolder`] adds the pick (`/ws add` rules, D31),
+/// [`PickFor::OpenWorkspace`] opens it as the only folder (`/ws open` rules). `false` in a
+/// local window, which keeps its own path.
+pub(crate) fn server_picker(app: &mut App, why: PickFor) -> bool {
+    let Some(fs) = app.server_fs() else {
+        return false;
+    };
+    let home = app
+        .remote()
+        .map(|r| r.info().home.clone())
+        .unwrap_or_else(|| PathBuf::from("/"));
+    let start = start_dir(&home, app.active_root().map(|r| r.path.as_path()));
+    let target = server_name(app);
+    let title = match why {
+        PickFor::AddFolder => app.tf("rconnect.add_picker_title", &[("target", &target)]),
+        _ => app.tf("rconnect.picker_title", &[("target", &target)]),
+    };
+    let reader: Reader = Arc::new(move |dir: &Path| crate::remote::browse(&fs, dir));
+    let picker = FolderPicker::with_reader(&start, &home, reader, LOAD_WAIT).titled(title);
+    app.show_folder_picker(picker, why);
+    true
+}
+
+/// The server as the title names it: the validated ssh target, else the host the server
+/// reported, made safe to show (SEC-R10).
+fn server_name(app: &App) -> String {
+    match app.remote_target() {
+        Some(t) => t.to_string(),
+        None => app
+            .remote()
+            .map(|r| crate::ui::safe_text::sanitize(&r.info().host))
+            .unwrap_or_default(),
+    }
 }

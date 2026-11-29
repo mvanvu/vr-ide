@@ -52,6 +52,9 @@ pub enum PickFor {
         tool: String,
         account: Option<String>,
     },
+    /// Add Folder in a remote window (R28e): the server folder picked is added with the
+    /// `/ws add` rules, the D31 question included.
+    AddFolder,
     /// The SSH connect (R28, AC-R5): a folder of the server, read through the helper; picking
     /// opens it as the window's remote workspace, Esc ends the connect.
     RemoteConnect,

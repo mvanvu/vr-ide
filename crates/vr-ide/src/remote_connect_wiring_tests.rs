@@ -27,14 +27,14 @@ use crate::ssh::remote_recent;
 
 /// A fake whose server keeps `/home/bob/proj` (with `main.rs`) and `/home/bob/other` beneath a
 /// temp folder, and an app with its state folder loaded. The temp dirs live in the result.
-struct World {
-    fake: Arc<Fake>,
-    app: App,
+pub(crate) struct World {
+    pub(crate) fake: Arc<Fake>,
+    pub(crate) app: App,
     _dir: tempfile::TempDir,
     srv: tempfile::TempDir,
 }
 
-fn world(alive: bool, scripts: Vec<Script>) -> World {
+pub(crate) fn world(alive: bool, scripts: Vec<Script>) -> World {
     let fake = Fake::new(alive, scripts);
     let srv = tempfile::tempdir().unwrap();
     let home = srv.path().join("home/bob");
@@ -54,7 +54,7 @@ fn world(alive: bool, scripts: Vec<Script>) -> World {
 
 /// Runs the window's loop parts the connect uses (tick with the drain, the picker's reads)
 /// until `done` holds, at most 10 s.
-fn run_until(app: &mut App, what: &str, done: impl Fn(&App) -> bool) {
+pub(crate) fn run_until(app: &mut App, what: &str, done: impl Fn(&App) -> bool) {
     let end = Instant::now() + Duration::from_secs(10);
     loop {
         app.tick(Instant::now());
@@ -73,7 +73,7 @@ fn run_until(app: &mut App, what: &str, done: impl Fn(&App) -> bool) {
     }
 }
 
-fn picker_ready(app: &App) -> bool {
+pub(crate) fn picker_ready(app: &App) -> bool {
     app.folder_picker
         .as_ref()
         .is_some_and(|(p, _)| matches!(p.listing(), crate::folder_picker::Listing::Ready { .. }))
@@ -168,7 +168,7 @@ fn remote_connect_wiring_palette_picker_and_switch_make_the_window_remote() {
 
 /// The "Open this folder" of the picker on `path` (the key path is covered by the picker's own
 /// tests; this is the same outcome the key gives).
-fn pick(app: &mut App, path: &str) {
+pub(crate) fn pick(app: &mut App, path: &str) {
     app.answer_folder_picker(crate::folder_picker::PickOutcome::Picked(PathBuf::from(
         path,
     )));
