@@ -38,6 +38,9 @@ Verifies that cross-references between agents, skills and reference files still 
      hotfix marker and leader cache live in a private 0700 directory and a planted link is not followed
   15. monitor-integrate.sh runs no code from the branch it lands, says the executable checks were not run, keeps
      its metadata out of the worktree, and `permissions` writes exact script paths and this project's transcripts
+  18. native tools (P2-10, AC-O10): with AI_DEV_TEAM_NATIVE=1 the leader guard denies Edit / Write (and known Bash
+     writes) of the rendered board (`.vr-team/workspace/02_tasks*.md`, `board-*.json`), without it nothing changes;
+     the dev-team SKILL names every `mcp__vr-ide-team__` tool and keeps the prose path text
 
 Usage: python3 assets/team/check-team.py [<tree>]   (default: vr-team next to this file; exit 0 clean, 1 problems)
 """
@@ -1020,7 +1023,8 @@ def hook_run(event, env=None):
     """The guard's decision for one PreToolUse event through the real entry point: the reason, or '' (allowed)."""
     event = dict({"hook_event_name": "PreToolUse", "session_id": f"check-team-{os.getpid()}"}, **event)
     out = subprocess.run([sys.executable, "-I", "-S", str(GUARD)], input=json.dumps(event), capture_output=True,
-                         text=True, env=dict(os.environ, **(env or {}))).stdout
+                         text=True, env=dict({k: v for k, v in os.environ.items() if k != "AI_DEV_TEAM_NATIVE"},
+                                             **(env or {}))).stdout
     return json.loads(out)["hookSpecificOutput"]["permissionDecisionReason"] if out.strip() else ""
 
 
@@ -1550,6 +1554,75 @@ with tempfile.TemporaryDirectory() as tmp:
     if (out.returncode != 1 or f"committed  {OLD_DIR}/workspace/04_dev_T1.md" not in out.stdout
             or f"{OLD_DIR}/workspace/left.md" not in out.stdout):
         problem(RULE_CHECKS, f"worktree-team-files should list old-name team files on the branch: {out.returncode} {out.stdout}{out.stderr}")
+
+# 18: P2-10 native tools (AC-O10) — with AI_DEV_TEAM_NATIVE=1 the guard denies hand edits of the rendered board
+# (`.vr-team/workspace/02_tasks*.md`, `board-*.json`) for everyone; without the env nothing changes. The SKILL names
+# every vr-ide team tool and keeps the prose path.
+NATIVE = {"AI_DEV_TEAM_NATIVE": "1"}
+with tempfile.TemporaryDirectory() as tmp:
+    root = os.path.join(tmp, "repo")
+    ws = os.path.join(root, ".vr-team", "workspace")
+    os.makedirs(ws)
+    os.makedirs(os.path.join(root, "src"))
+    Path(ws, "02_tasks.md").write_text("# board\n")
+    Path(ws, "board-x.json").write_text("{}\n")
+    os.symlink(os.path.join(ws, "02_tasks.md"), os.path.join(ws, "alias.md"))
+    feat = os.path.join(tmp, "feat")  # a native board with only a feature board (no 02_tasks.md for find_root)
+    os.makedirs(os.path.join(feat, ".vr-team", "workspace"))
+    Path(feat, ".vr-team", "workspace", "02_tasks-p2.md").write_text("# board\n")
+    lead_tx = os.path.join(tmp, "lead.jsonl")
+    Path(lead_tx).write_text(json.dumps({"type": "assistant", "message": {"content": [
+        {"type": "tool_use", "name": "Skill", "input": {"skill": "vr-team:dev-team"}}]}}) + "\n")
+    lead = {"cwd": root, "transcript_path": lead_tx, "session_id": f"check-team-p210-{os.getpid()}"}
+    dev = {"cwd": root, "agent_id": "a1", "agent_type": "vr-team:developer"}
+    edit = lambda path: {"tool_name": "Edit", "tool_input": {"file_path": path, "old_string": "board", "new_string": "b"}}
+    write = lambda path: {"tool_name": "Write", "tool_input": {"file_path": path, "content": "{}"}}
+    board_md, board_json = os.path.join(ws, "02_tasks.md"), os.path.join(ws, "board-x.json")
+    for event, env, denied, label in [
+        (dict(lead, **edit(board_md)), NATIVE, True, "native: leader Edit of the board markdown"),
+        (dict(lead, **edit(board_md)), None, False, "no env: leader Edit of the board markdown"),
+        (dict(lead, **edit(board_md)), {"AI_DEV_TEAM_NATIVE": "0"}, False, "env 0: leader Edit of the board markdown"),
+        (dict(lead, **write(board_json)), NATIVE, True, "native: leader Write of board-x.json"),
+        (dict(lead, **write(board_json)), None, False, "no env: leader Write of board-x.json"),
+        (dict(lead, **edit(".vr-team/workspace/02_tasks.md")), NATIVE, True, "native: relative board path"),
+        (dict(lead, **edit(os.path.join(ws, "alias.md"))), NATIVE, True, "native: a link to the board"),
+        (dict(dev, **edit(board_md)), NATIVE, True, "native: agent Edit of the board markdown"),
+        (dict(lead, cwd=feat, **edit(os.path.join(feat, ".vr-team", "workspace", "02_tasks-p2.md"))), NATIVE, True,
+         "native: feature board in a repo without 02_tasks.md"),
+        (dict(lead, **edit(os.path.join(ws, "04_dev_T1.md"))), NATIVE, False, "native: other team notes stay writable"),
+        (dict(lead, **write(os.path.join(root, "src", "a.rs"))), None, True, "no env: leader project Write still denied"),
+        (dict(dev, tool_name="Bash", tool_input={"command": f"cp /tmp/x {board_md}"}), NATIVE, True,
+         "native: agent cp onto the board"),
+        (dict(dev, tool_name="Bash", tool_input={"command": "cat x > $TEAM_WS/board-x.json"}), NATIVE, True,
+         "native: agent redirect onto $TEAM_WS/board-x.json"),
+        (dict(dev, tool_name="Bash", tool_input={"command": f"cp /tmp/x {board_md}"}), None, False,
+         "no env: agent cp onto the board"),
+    ]:
+        expect_hook(event, denied, label, env)
+        if denied and env and "native mode" not in hook_run(event, env):
+            problem(GUARD, f"{label}: the denial should be the native-board reason")
+SKILL_MD = SKILLS / "dev-team" / "SKILL.md"
+skill_text = SKILL_MD.read_text(encoding="utf-8")
+NATIVE_TOOLS = ["board_list", "board_add_task", "board_update_task", "board_set_status", "next_ready", "run_heavy",
+                "heavy_status", "ask_user", "ask_leader", "start_task", "commit_task", "report_verdict", "merge_task",
+                "spawn_agent", "agent_status", "agent_send", "wait_agents", "report_done"]
+TOOLS_RS = TEAM.parent.parent / "crates" / "vr-ide" / "src" / "orch" / "tools.rs"
+if TOOLS_RS.is_file():  # the source tree is there (not a copied tree): the list follows the registered tools
+    names = re.findall(r'Kind::\w+ => "([a-z_]+)",', TOOLS_RS.read_text(encoding="utf-8"))
+    if names and sorted(set(names)) != sorted(NATIVE_TOOLS):
+        problem(SKILL_MD, f"check-team's tool list differs from tools.rs: {sorted(set(names) ^ set(NATIVE_TOOLS))}")
+for name in NATIVE_TOOLS:
+    if f"`{name}`" not in skill_text:
+        problem(SKILL_MD, f"native tools: `{name}` is not named")
+for needle in ["mcp__vr-ide-team__", "AI_DEV_TEAM_NATIVE=1", "## Native tools (vr-ide)", "never edits the board markdown",
+               "only way a row becomes `done`", "calls `agent_status` and `next_ready`",
+               # the prose path stays (AC-O10)
+               "prose path of this skill", "AC-O10", "ScheduleWakeup", "AskUserQuestion", "$TEAM_BIN/run-heavy.sh"]:
+    if needle not in skill_text:
+        problem(SKILL_MD, f"native tools / prose path text missing: {needle!r}")
+for rel in ("skills/dev-team/references/rule-packs.md", "skills/dev-team/references/team-paths.md"):
+    if "AI_DEV_TEAM_NATIVE=1" not in (ROOT / rel).read_text(encoding="utf-8"):
+        problem(ROOT / rel, "should state the native-mode board rule (AI_DEV_TEAM_NATIVE=1)")
 
 if problems:
     print("\n".join(problems))

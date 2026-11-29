@@ -17,6 +17,10 @@ project files directly and the Stop watchdog check is skipped. Only the user's p
 marker); `hotfix off` / `hotfix done` / `end hotfix`, a typed `/vr-team:dev-team`, or 6 hours without a hotfix prompt end it.
 The marker and the leader cache live in this user's private 0700 directory (XDG_RUNTIME_DIR, else the state dir).
 
+Native mode (`AI_DEV_TEAM_NATIVE=1`, vr-ide's own team tools): an Edit / Write, or a Bash write of a known form, of a
+rendered board file (`.vr-team/workspace/02_tasks*.md`, `board-*.json`) is denied for every session, before the
+run-root return; without that env nothing of it applies.
+
 Turned off for one machine by the user with `leader_guard: off` in `.vr-team/local.md`. No tool call may add or change
 a `leader_guard` line, and local.md is changed only with Edit / Write, whose result the guard reads. The monitor checks
 (git only to read, no write into a `.git` path or local.md) run before that switch and before the run root is known, so
@@ -420,6 +424,44 @@ def guard_line_denied(data):
     if 'leader_guard' in command:
         writes = [t for t in targets if t not in ('/dev/null', '/dev/stdout', '/dev/stderr')]
         return bool(writes or unread or re.search(r"\b(python3?|perl|node|ruby|sh|bash|zsh|eval)\b", command))
+    return False
+
+
+NATIVE_ENV = 'AI_DEV_TEAM_NATIVE'
+NATIVE_BOARD_NAMES = ('02_tasks*.md', 'board-*.json')
+NATIVE_BOARD_REASON = (
+    "vr-team guard (native mode, AI_DEV_TEAM_NATIVE=1): the task board belongs to vr-ide - `.vr-team/workspace/"
+    "board-*.json` is its store and `02_tasks*.md` its rendering, so neither is edited by hand. Change the board "
+    "with the mcp__vr-ide-team__ tools (board_list, board_add_task, board_update_task, board_set_status; a row "
+    "reaches done only through merge_task); a refused call is read again with board_list and redone.")
+
+
+def _native_board_path(path):
+    """True for a rendered board file: `<...>/.vr-team/workspace/02_tasks*.md` or `board-*.json`, by the given
+    path or the file it resolves to; `$TEAM_WS/<name>` counts too (a shell target not yet expanded)."""
+    for p in {path, os.path.realpath(path)} if os.path.isabs(path) else {path}:
+        parent, name = os.path.split(p.rstrip('/'))
+        if not any(fnmatch.fnmatchcase(name, pat) for pat in NATIVE_BOARD_NAMES):
+            continue
+        if parent.endswith('.vr-team/workspace') or parent in ('$TEAM_WS', '${TEAM_WS}'):
+            return True
+    return False
+
+
+def native_board_denied(data):
+    """Native mode only (AI_DEV_TEAM_NATIVE=1): an Edit / Write (or a Bash write by a known form) of a rendered
+    board file, by anyone. Without the env nothing changes."""
+    if os.environ.get(NATIVE_ENV) != '1':
+        return False
+    tool = data.get('tool_name')
+    if tool in EDIT_TOOLS:
+        target = _tool_target(data)
+        return bool(target) and _native_board_path(target)
+    if tool == 'Bash':
+        cwd = data.get('cwd') or os.getcwd()
+        targets, _ = bash_write_targets((data.get('tool_input') or {}).get('command') or '')
+        return any(_native_board_path(t if t.startswith('$') else os.path.abspath(os.path.join(cwd, t)))
+                   for t in targets)
     return False
 
 
@@ -2633,6 +2675,11 @@ def main():
         if reason:
             deny(reason)
             return
+    # Native mode: before the run-root return, since a native board may be only `02_tasks-<feature>.md` (no
+    # `02_tasks.md` for find_root); the path test itself names the board files.
+    if native_board_denied(data):
+        deny(NATIVE_BOARD_REASON)
+        return
     if not active:
         return
     if marker_touched(data):

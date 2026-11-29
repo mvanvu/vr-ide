@@ -52,6 +52,7 @@ Before anything else, when team files of an older version exist:
 
 ## 5. Rules for every agent
 - Team files (notes, reports, screenshots, mockups, throwaway scripts and specs, files of third-party skills run by the team such as `.superpowers/`) are written only under `TEAM_STATE` / `TEAM_WS`, and downloaded tools only under `TEAM_TOOLS` — never anywhere else in the repo. The rest of the repo receives only the code and tests the task asks for, and the approved mockup in the profile's `mockup_dir` (`vr-team:ui-ux-design` → `references/design-gate.md` §5).
+- **Native mode** (`AI_DEV_TEAM_NATIVE=1` and `mcp__vr-ide-team__*` tools listed; dev-team SKILL → Native tools (vr-ide)): the task board is `$TEAM_WS/board-<feature>.json`, owned by vr-ide, and `$TEAM_WS/02_tasks*.md` is its rendering; nobody edits either by hand — board changes go through the board tools, and the guard denies Edit / Write on them. Without the env both stay as above: the board markdown is the board.
 - Commands run with the project root as the working directory; the scripts find the project from there.
 - Files the agent writes under `TEAM_STATE` / `TEAM_WS` name other files by repo-relative path (§3).
 - A tool that can only write to its own output directory (some browser MCP servers) saves there, and the agent moves the file to `$TEAM_WS/qa-artifacts/` right away.
