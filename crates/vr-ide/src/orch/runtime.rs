@@ -87,6 +87,9 @@ pub struct Orchestrator {
     boards_at: Instant,
     /// Board file stamps at the last reload, by feature.
     seen: std::collections::HashMap<String, (FileStamp, FileStamp)>,
+    /// Test hook: runs right after a successful reload, before the stamp is recorded.
+    #[cfg(test)]
+    after_reload: Option<Box<dyn FnMut()>>,
     lock: Option<Arc<OrchestratorLock>>,
 }
 
@@ -134,6 +137,8 @@ impl Orchestrator {
             connections: 0,
             boards_at: now,
             seen: Default::default(),
+            #[cfg(test)]
+            after_reload: None,
             lock,
         };
         if o.lock.is_none() {
@@ -282,20 +287,24 @@ impl Orchestrator {
             self.boards_at = now;
             let before = self.notices.len();
             self.open_boards();
-            let ws = self.repo.join(store::TEAM_DIR).join(store::WORKSPACE_DIR);
             for b in &mut self.boards {
                 // Only boards whose files changed, and never waiting for a writer's lock: the
                 // UI thread must not stall behind a long tool write (skipped, tried next pass).
-                let stamp = board_stamp(&ws, b);
+                let stamp = board_stamp(&self.repo, b);
                 if self.seen.get(b.feature()) == Some(&stamp) {
                     continue;
                 }
                 let rev = b.revision();
                 match b.try_reload() {
                     Ok(true) => {
-                        // Read again: the reload may have rendered the markdown.
-                        self.seen
-                            .insert(b.feature().to_owned(), board_stamp(&ws, b));
+                        #[cfg(test)]
+                        if let Some(hook) = &mut self.after_reload {
+                            hook();
+                        }
+                        // The stamp from before the reload: a write after the lock was let go
+                        // still differs on the next pass (a markdown this reload rendered only
+                        // costs one more reload that finds nothing new).
+                        self.seen.insert(b.feature().to_owned(), stamp);
                     }
                     Ok(false) => {}
                     Err(e) => self.notices.push(format!("board {}: {e}", b.feature())),
@@ -317,12 +326,12 @@ fn file_stamp(p: &Path) -> FileStamp {
     Some((m.modified().ok()?, m.len()))
 }
 
-/// The JSON and markdown stamps of a board.
-fn board_stamp(ws: &Path, b: &BoardStore) -> (FileStamp, FileStamp) {
-    (
-        file_stamp(&ws.join(format!("board-{}.json", b.feature()))),
-        file_stamp(&b.markdown_path()),
-    )
+/// The JSON and markdown stamps of a board (both in the folder of its markdown, which
+/// `markdown_path` names relative to the repo).
+fn board_stamp(repo: &Path, b: &BoardStore) -> (FileStamp, FileStamp) {
+    let md = repo.join(b.markdown_path());
+    let json = md.with_file_name(format!("board-{}.json", b.feature()));
+    (file_stamp(&json), file_stamp(&md))
 }
 
 impl Drop for Orchestrator {
@@ -928,6 +937,34 @@ mod tests {
         let rev = o.boards()[0].revision();
         o.tick(t0 + BOARDS_EVERY * 3);
         assert_eq!(o.boards()[0].revision(), rev);
+    }
+
+    #[test]
+    fn a_write_right_after_a_reload_is_seen_on_the_next_pass() {
+        // Review P2-0 R1-1: the stamp used to be read after the reload let the lock go.
+        let e = env();
+        let md = e.repo.join(".vr-team/workspace/02_tasks.md");
+        fs::write(&md, BOARD_MD).unwrap();
+        {
+            let lock = Arc::new(OrchestratorLock::try_acquire(&e.repo).unwrap().unwrap());
+            BoardStore::open(&e.repo, "main", Access::Owner(lock)).unwrap();
+        }
+        let t0 = Instant::now();
+        let mut o = owner(&e, t0);
+        // First pass: a reload, and in the gap after it a prose edit lands.
+        let edited = BOARD_MD.replace("| T2 | two", "| T2 | two (edited)");
+        let target = md.clone();
+        o.after_reload = Some(Box::new(move || fs::write(&target, &edited).unwrap()));
+        o.tick(t0 + BOARDS_EVERY);
+        o.after_reload = None;
+        let rev = o.boards()[0].revision();
+        o.tick(t0 + BOARDS_EVERY * 2);
+        assert_ne!(o.boards()[0].revision(), rev, "the edit was picked up");
+        assert!(
+            o.boards()[0].board().unwrap().rows[1]
+                .task
+                .contains("(edited)")
+        );
     }
 
     #[test]
