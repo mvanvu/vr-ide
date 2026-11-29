@@ -102,7 +102,7 @@ pub fn draw_frame<B: Backend>(
 where
     B::Error: Send + Sync + 'static,
 {
-    state.publish_in(&app.docs, &app.workspace);
+    state.publish_at(&app.docs, &app.workspace, app.recovery_place().as_deref());
     terminal.draw(|f| render(f, app))?;
     app.dirty = false;
     Ok(())
@@ -116,7 +116,8 @@ pub fn finish(result: anyhow::Result<()>, app: &App, dir: &std::path::Path) -> a
         return Ok(());
     };
     let docs: Vec<&vr_core::Document> = app.docs.iter().filter(|d| d.is_modified()).collect();
-    let written = recovery::write_docs_in(&docs, &app.workspace, dir);
+    let written =
+        recovery::write_docs_at(&docs, &app.workspace, app.recovery_place().as_deref(), dir);
     if written.is_empty() {
         return Err(e);
     }

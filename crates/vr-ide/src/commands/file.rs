@@ -57,11 +57,17 @@ pub enum SaveOutcome {
     Prompted,
     /// An error notice was shown.
     Failed,
+    /// A remote save still runs on a place job; its answer comes later (R23).
+    Pending,
 }
 
 /// Saves document `i` through `Document::save`. A file changed on disk is never replaced
 /// here: the external-change prompt opens and the user decides (D64).
 pub fn save_doc(app: &mut App, i: usize) -> SaveOutcome {
+    // A remote window saves on a place job, through the server (R23).
+    if app.is_remote() {
+        return crate::place_jobs::save_remote(app, i, crate::place_jobs::AfterSave::Nothing);
+    }
     let Some(doc) = app.docs.get(i) else {
         return SaveOutcome::Failed;
     };
@@ -217,6 +223,10 @@ fn save_as(app: &mut App, args: CmdArgs) -> CmdResult {
         save_doc(app, app.active);
         return Ok(());
     }
+    if app.is_remote() {
+        crate::place_jobs::save_as_confirmed(app, app.active, target);
+        return Ok(());
+    }
     match save_as_doc(app, app.active, &target, None) {
         Ok(()) => Ok(()),
         Err(SaveAsError::Changed) => Err(anyhow::anyhow!(
@@ -243,6 +253,9 @@ pub fn answer_save_as(app: &mut App, widget: DialogWidget, doc: DocRef, text: &s
         return retry(app, widget, app.t("file.type_name").to_string());
     }
     let target = app.resolve(std::path::Path::new(text.trim()));
+    if app.is_remote() {
+        return crate::place_jobs::save_as_remote(app, widget, doc, i, target);
+    }
     if target.is_dir() {
         return retry(
             app,
@@ -355,7 +368,7 @@ pub fn answer_replace(app: &mut App, doc: &DocRef, target: PathBuf, seen: Option
 }
 
 /// `message` with the non-empty `errors` in front (each on its own line).
-fn with_errors<const N: usize>(message: String, errors: [Option<String>; N]) -> String {
+pub(crate) fn with_errors<const N: usize>(message: String, errors: [Option<String>; N]) -> String {
     let mut lines: Vec<String> = errors.into_iter().flatten().collect();
     if lines.is_empty() {
         return message;
@@ -414,18 +427,22 @@ fn is_own_path(app: &App, i: usize, target: &Path) -> bool {
     let Some(own) = app.docs.get(i).and_then(|d| d.path.as_deref()) else {
         return false;
     };
+    // A server path is compared as written: canonicalize would ask this disk (SEC-R8).
+    if app.is_remote() {
+        return own == target;
+    }
     own == target || location(own).is_some_and(|l| location(target) == Some(l))
 }
 
 /// Other tabs open on `target` (the same location).
-fn other_tabs_on(app: &App, i: usize, target: &Path) -> Vec<usize> {
+pub(crate) fn other_tabs_on(app: &App, i: usize, target: &Path) -> Vec<usize> {
     (0..app.docs.len())
         .filter(|&j| j != i && is_own_path(app, j, target))
         .collect()
 }
 
 /// Save As must not replace a file whose other tab holds unsaved changes.
-fn check_other_tabs(app: &App, i: usize, target: &Path) -> Result<(), String> {
+pub(crate) fn check_other_tabs(app: &App, i: usize, target: &Path) -> Result<(), String> {
     match other_tabs_on(app, i, target)
         .into_iter()
         .find(|&j| app.docs[j].is_modified())
@@ -538,6 +555,10 @@ pub fn answer_close(app: &mut App, doc: &DocRef, button: usize) {
         return;
     };
     match button {
+        // The tab closes once the server confirmed the write.
+        0 if app.is_remote() => {
+            crate::place_jobs::save_remote(app, i, crate::place_jobs::AfterSave::Close);
+        }
         0 => {
             if save_doc(app, i) == SaveOutcome::Saved {
                 app.close_doc(i);
@@ -690,6 +711,9 @@ pub fn reload_doc(app: &mut App, i: usize) {
             }
         }
         Err(e) => return app.error(e),
+    }
+    if app.is_remote() {
+        return crate::place_jobs::reload_remote(app, i);
     }
     if let Some(doc) = app.docs.get_mut(i) {
         match doc.reload() {

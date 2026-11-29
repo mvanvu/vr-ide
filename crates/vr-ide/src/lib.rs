@@ -18,6 +18,7 @@ pub mod git;
 pub mod i18n;
 pub mod monitor;
 pub mod place;
+pub mod place_jobs;
 pub mod place_table;
 mod recent_files;
 pub mod recovery;
@@ -79,6 +80,8 @@ mod place_audit_tests;
 mod place_tests;
 #[cfg(test)]
 mod remote_explorer_tests;
+#[cfg(test)]
+mod remote_file_tests;
 #[cfg(test)]
 mod remote_git_tests;
 #[cfg(test)]

@@ -69,6 +69,23 @@ pub enum DialogAction {
     },
     /// The file was deleted on disk while the buffer has unsaved changes.
     Deleted(DocRef),
+    /// A remote file is a link that leads out of the workspace folder (SEC-R12): Open / Cancel,
+    /// Cancel first. Open reads it through the link and the answer counts for that link for the
+    /// rest of the session.
+    OpenOutside(PathBuf),
+    /// [`DialogAction::ExternalChange`] of a remote file: `seen` is the server version the
+    /// prompt is about (a token); Keep mine replaces only that one, a newer one asks again.
+    RemoteChange {
+        doc: DocRef,
+        seen: Option<vr_fs::Seen>,
+        on_save: bool,
+    },
+    /// [`DialogAction::ReplaceFile`] of a remote Save As target, with the server version seen.
+    RemoteReplace {
+        doc: DocRef,
+        target: PathBuf,
+        seen: Option<vr_fs::Seen>,
+    },
     /// Explorer: name of a new file or folder in `dir`.
     NewEntry { dir: PathBuf, folder: bool },
     /// Explorer: File / Folder for a new entry in `dir` (ctrl+n in the explorer).
@@ -169,6 +186,15 @@ pub fn answer(app: &mut App, dialog: Dialog, outcome: Outcome) {
         }
         (DialogAction::Deleted(doc), Outcome::Chosen(b)) => {
             super::file::answer_deleted(app, &doc, b)
+        }
+        (DialogAction::OpenOutside(path), Outcome::Chosen(0)) => {
+            crate::place_jobs::open_remote(app, path, true);
+        }
+        (DialogAction::RemoteChange { doc, seen, on_save }, Outcome::Chosen(b)) => {
+            crate::place_jobs::answer_change(app, &doc, seen, on_save, b)
+        }
+        (DialogAction::RemoteReplace { doc, target, seen }, Outcome::Chosen(0)) => {
+            crate::place_jobs::answer_replace(app, &doc, target, seen)
         }
         (DialogAction::NewKind { dir }, Outcome::Chosen(b)) => {
             super::explorer::prompt_new_in(app, dir, b == 1);
