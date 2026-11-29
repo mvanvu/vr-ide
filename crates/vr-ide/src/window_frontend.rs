@@ -347,11 +347,13 @@ impl<'a> WindowApp<'a> {
             // signal-hook cannot take its handler back off a signal: an unregistered signal
             // would stay ignored. The conditional default ends the process once the exit wrote
             // recovery (`SigtermDefault`); until then a signal only sets its flag.
-            // SIGTERM and ctrl+c in the launching shell (SIGINT) ask the window to quit, with
-            // the quit guard. SIGHUP (the launching terminal closed, or the empty terminal an
-            // old menu entry left) is not about the window, which never needed that terminal:
-            // its flag is never read. A handler rather than SIG_IGN, so the shells of embedded
-            // terminals do not inherit an ignored SIGHUP and still end on the shutdown's hangup.
+            // SIGTERM and SIGINT (`kill -INT`, or ctrl+c under `--foreground`; a window started
+            // from a shell has left that terminal, D95, so its ctrl+c never gets here) ask the
+            // window to quit, with the quit guard. SIGHUP (a `--foreground` launching terminal
+            // closed, or the empty terminal an old menu entry left) is not about the window,
+            // which never needed that terminal: its flag is never read. A handler rather than
+            // SIG_IGN, so the shells of embedded terminals do not inherit an ignored SIGHUP and
+            // still end on the shutdown's hangup.
             let hangup = Arc::new(AtomicBool::new(false));
             for (sig, flag_of) in [
                 (SIGTERM, &self.sigterm),
@@ -435,6 +437,9 @@ impl WindowHandler for WindowApp<'_> {
         };
         if !self.started {
             self.started = true;
+            // The first frame is up: a window process started by a launcher leaves the
+            // terminal now and lets the launcher return the prompt (D95).
+            crate::detach::window_shown();
             if self.exit_after_first_frame {
                 return Step {
                     quit: true,
@@ -476,8 +481,13 @@ pub struct WindowRun {
 
 /// Runs the app in its own window until it quits. `Err` when the window could not be shown
 /// (the caller falls back to the terminal; nothing of the window touched the app).
+/// `display` is the connection made before the app was set up (`vr_window::app::connect`);
 /// `recovery_dir` is where a lost X11 server still gets the unsaved buffers written.
-pub fn run(app: &mut App, recovery_dir: &Path) -> Result<WindowRun, StartError> {
+pub fn run(
+    display: vr_window::app::Display,
+    app: &mut App,
+    recovery_dir: &Path,
+) -> Result<WindowRun, StartError> {
     let _ = RECOVERY_DIR.set(recovery_dir.to_path_buf());
     vr_window::app::on_x11_connection_lost(x11_connection_lost);
     let (fonts, font_warning) = FontSet::new(&font_config(&app.settings, 1.0));
@@ -502,7 +512,7 @@ pub fn run(app: &mut App, recovery_dir: &Path) -> Result<WindowRun, StartError> 
     handler
         .start_warnings
         .extend(font_warning.map(|w| font_notice_in(lang, &w, options.fonts.config())));
-    vr_window::app::run(options, &mut handler)?;
+    display.run(options, &mut handler)?;
     Ok(WindowRun {
         result: handler.take_result(),
         sigterm: handler.sigterm_default(),

@@ -34,12 +34,15 @@ const PATTERNS: &[&str] = &[
 ];
 
 /// Files (or folders, ending in `/`) beneath `src/` that keep vr-ide's own local state; they
-/// are exempt from the audit (plan: cli, main, desktop, config_reload, recovery, session, theme,
-/// ai/accounts, ai/login, ai/usage, ai/limits, ai/history, ssh/*, monitor, place.rs).
+/// are exempt from the audit (plan: cli, main, desktop, detach (W1), config_reload, recovery,
+/// session, theme, ai/accounts, ai/login, ai/usage, ai/limits, ai/history, ssh/*, monitor,
+/// place.rs).
 const LOCAL_STATE: &[&str] = &[
     "cli.rs",
     "main.rs",
     "desktop.rs",
+    // The window process's own stdio and log in the state dir (D95).
+    "detach.rs",
     "config_reload.rs",
     "recovery.rs",
     "session.rs",
