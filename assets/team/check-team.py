@@ -1064,6 +1064,76 @@ with tempfile.TemporaryDirectory() as tmp:
             if "team-rules/" not in pending.stdout or "NOT run" not in pending.stdout:
                 problem(INTEGRATE, f"pending should list the branch and say the executable checks were NOT run: {pending.stdout}")
 
+# 12: rule-checks.sh disk — what it lists (merged clean / unmerged / dirty merged / detached worktrees) and the run-heavy floor
+RUN_HEAVY = SKILLS / "project-profiling" / "references" / "run-heavy.sh"
+with tempfile.TemporaryDirectory() as tmp:
+    def sh(*cmd, cwd=None, env=None):
+        return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, env=env)
+    repo = os.path.join(tmp, "repo")
+    scratch = os.path.join(tmp, "scratch")
+    os.makedirs(os.path.join(scratch, "t", "target-x", "debug"))
+    Path(scratch, "t", "target-x", "debug", "f").write_text("x" * 4096)
+    old = time.time() - 3600
+    for d in (os.path.join(scratch, "t", "target-x", "debug", "f"), os.path.join(scratch, "t", "target-x", "debug"),
+              os.path.join(scratch, "t", "target-x")):
+        os.utime(d, (old, old))
+    g = ("git", "-c", "user.name=t", "-c", "user.email=t@t", "-C", repo)
+    sh("git", "init", "-q", "-b", "master", repo)
+    Path(repo, "a.txt").write_text("a\n")
+    sh(*g, "add", "-A")
+    sh(*g, "commit", "-q", "-m", "init")
+    wts = os.path.join(repo, ".claude", "worktrees")
+    for name in ("merged", "unmerged", "dirty"):
+        sh(*g, "worktree", "add", "-q", "-b", "team/" + name, os.path.join(wts, name))
+        Path(wts, name, "n.txt").write_text(name + "\n")
+        sh(*g[:-1], os.path.join(wts, name), "add", "-A")
+        sh(*g[:-1], os.path.join(wts, name), "commit", "-q", "-m", name)
+    sh(*g, "worktree", "add", "-q", "--detach", os.path.join(wts, "scratch"), "master")
+    sh(*g, "worktree", "add", "-q", "--detach", os.path.join(scratch, "pm"), "master")
+    sh(*g, "merge", "-q", "--no-edit", "team/merged")
+    sh(*g, "merge", "-q", "--no-edit", "team/dirty")
+    Path(wts, "dirty", "n.txt").write_text("changed\n")
+    out = sh("bash", str(RULE_CHECKS), "disk", repo, "0", scratch)
+    text = out.stdout
+    for need, label in ((f"merged worktree: {wts}/merged", "a merged clean worktree"),
+                        (f"detached worktree: {wts}/scratch", "a detached worktree under .claude/worktrees"),
+                        (f"detached worktree: {scratch}/pm", "a detached worktree in the scratchpad"),
+                        (f"scratchpad build output: {scratch}/t/target-x", "a target-* dir in the scratchpad"),
+                        ("worktree remove", "its removal command")):
+        if need not in text:
+            problem(RULE_CHECKS, f"disk should list {label}: {text}{out.stderr}")
+    if f"{wts}/unmerged" in text.replace("skipped", "") or f"{wts}/dirty " in text and "skipped" not in text:
+        problem(RULE_CHECKS, f"disk must not list an unmerged or dirty worktree: {text}")
+    if f"merged worktree: {wts}/unmerged" in text or f"merged worktree: {wts}/dirty" in text:
+        problem(RULE_CHECKS, f"disk must not list an unmerged or dirty worktree: {text}")
+    if out.returncode != 1:
+        problem(RULE_CHECKS, f"disk should exit 1 when it lists something, got {out.returncode}")
+    # a worktree locked by a live pid is never listed
+    sh(*g, "worktree", "lock", "--reason", f"claude agent (pid {os.getpid()})", os.path.join(wts, "scratch"))
+    live = sh("bash", str(RULE_CHECKS), "disk", repo, "0").stdout
+    if f"detached worktree: {wts}/scratch" in live:
+        problem(RULE_CHECKS, f"disk listed a worktree locked by a live pid: {live}")
+    # nothing outside the repo's worktrees and the scratchpad
+    none = sh("bash", str(RULE_CHECKS), "disk", repo, "0").stdout
+    if scratch in none:
+        problem(RULE_CHECKS, "disk listed the scratchpad without being given it")
+    # run-heavy floor
+    env = dict(os.environ, AI_DEV_TEAM_DISK_FREE_GB_FOR_TEST="1", AI_DEV_TEAM_LOCK=os.path.join(tmp, "lock"))
+    low = sh("bash", str(RUN_HEAVY), "true", cwd=tmp, env=env)
+    if low.returncode != 75 or "rule-checks.sh disk" not in low.stderr or "1G free" not in low.stderr:
+        problem(RUN_HEAVY, f"run-heavy should exit 75 naming the free space and rule-checks.sh disk below the floor: {low.returncode} {low.stderr}")
+    env["AI_DEV_TEAM_DISK_FREE_GB_FOR_TEST"] = "50"
+    ok = sh("bash", str(RUN_HEAVY), "true", cwd=tmp, env=env)
+    if ok.returncode != 0:
+        problem(RUN_HEAVY, f"run-heavy should run a command with enough free space: {ok.returncode} {ok.stderr}")
+
+# 13: presence stays away until the user says otherwise (USER-9)
+_skill_text = (SKILLS / "dev-team" / "SKILL.md").read_text()
+if "USER-9" not in _skill_text or "typing again is not a return" not in _skill_text:
+    problem(SKILLS / "dev-team" / "SKILL.md", "away presence must stay until the user ends it; the return must not trigger on any message (USER-9)")
+if "the first message after the user types again" in _skill_text:
+    problem(SKILLS / "dev-team" / "SKILL.md", "the return hand-off must not trigger merely because the user typed again (USER-9)")
+
 if problems:
     print("\n".join(problems))
     print(f"\n{len(problems)} problem(s)")
