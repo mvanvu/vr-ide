@@ -78,6 +78,8 @@ pub enum TeamError {
     Write(String),
     /// SEC-T5: the copy still fails the check after one rewrite.
     Unverified(String),
+    /// SEC-T7: another vr-ide holds the team lock to remove old copies.
+    Busy,
 }
 
 impl std::fmt::Display for TeamError {
@@ -92,6 +94,10 @@ impl std::fmt::Display for TeamError {
             TeamError::Unverified(m) => {
                 write!(f, "the team cannot start: its copy does not match: {m}")
             }
+            TeamError::Busy => write!(
+                f,
+                "the team cannot start: another vr-ide is removing old team copies; try again"
+            ),
         }
     }
 }
@@ -100,7 +106,19 @@ impl std::error::Error for TeamError {}
 
 /// Returns the verified copy `<state_dir>/team/<hex16>/vr-team`, writing it first when it is
 /// missing or does not match the embedded content.
+///
+/// The team lock is released on return; a launch keeps it with [`ensure_locked`] instead.
 pub fn ensure(state_dir: &Path) -> Result<PathBuf, TeamError> {
+    ensure_locked(state_dir).map(|(path, _lock)| path)
+}
+
+/// [`ensure`], returning the team lock held shared. Contract for the launch (T4a): keep the
+/// [`TeamLock`] until the `claude --plugin-dir <path>` child has been spawned (its exec done),
+/// then drop it. While it is held, [`cleanup`] of another vr-ide skips its pass, so the copy
+/// cannot vanish between this check and claude's start; once the child runs, its cmdline
+/// names the copy and protects it (SEC-T7). The lock fd is close-on-exec: the child never
+/// holds it.
+pub fn ensure_locked(state_dir: &Path) -> Result<(PathBuf, TeamLock), TeamError> {
     ensure_with(state_dir, content(), &hash_name())
 }
 
@@ -108,29 +126,125 @@ pub(crate) fn ensure_with(
     state_dir: &Path,
     content: &[Entry],
     name: &str,
-) -> Result<PathBuf, TeamError> {
+) -> Result<(PathBuf, TeamLock), TeamError> {
     let tree = Node::of(content);
     let state = open_state(state_dir, true)?;
-    let team = open_team(&state, true)?.ok_or_else(|| TeamError::TeamDir("is missing".into()))?;
-    let path = state_dir.join(TEAM_DIR).join(name).join(PLUGIN);
+    let team = open_team(&state, state_dir, true)?
+        .ok_or_else(|| TeamError::TeamDir("is missing".into()))?;
+    let team_path = state_dir.join(TEAM_DIR);
+    let lock = TeamLock::shared(team.as_fd(), &team_path)?;
+    let path = team_path.join(name).join(PLUGIN);
     // A second round only after another process's copy won the rename (SEC-T5): its copy is
     // checked, and moved aside once when it does not match.
     for _ in 0..2 {
-        match existing(team.as_fd(), name, &tree)? {
-            Verdict::Good => return Ok(path),
+        match existing(team.as_fd(), &team_path, name, &tree)? {
+            Verdict::Good => return Ok((path, lock)),
             Verdict::Bad(reason) => {
                 tracing::warn!("team copy {name} does not match ({reason}); moving it aside");
                 move_aside(team.as_fd(), name)?;
             }
             Verdict::Absent => {}
         }
-        if install(team.as_fd(), name, &tree)? {
-            return Ok(path);
+        if install(team.as_fd(), &team_path, name, &tree)? {
+            return Ok((path, lock));
         }
     }
     Err(TeamError::Unverified(
         "another process keeps writing a copy that does not match".into(),
     ))
+}
+
+/// The name of the lock file in `<state>/team` (cleanup leaves it alone: not a copy's name).
+pub const LOCK_NAME: &str = ".lock";
+/// How long a launch waits for a running cleanup before it gives up with [`TeamError::Busy`].
+const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// `flock` on `<state>/team/.lock`: shared while a copy is checked and launched, exclusive
+/// while cleanup scans `/proc` and removes old copies. Released on drop.
+#[must_use = "the lock protects the copy only while it is held"]
+#[derive(Debug)]
+pub struct TeamLock {
+    fd: OwnedFd,
+}
+
+impl TeamLock {
+    fn open(team: BorrowedFd, team_path: &Path) -> Result<OwnedFd, TeamError> {
+        let flags =
+            OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::NOCTTY | OFlags::CLOEXEC;
+        let fd = rustix::fs::openat(team, LOCK_NAME, flags, Mode::from_raw_mode(0o600))
+            .or_else(|e| match e {
+                // A read-only disk: an existing lock file still locks through a read-only fd.
+                Errno::ROFS | Errno::ACCESS => rustix::fs::openat(
+                    team,
+                    LOCK_NAME,
+                    OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NOCTTY | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .map_err(|_| e),
+                e => Err(e),
+            })
+            .map_err(|e| match e {
+                Errno::LOOP => TeamError::Symlink(shown_path(team_path, LOCK_NAME)),
+                Errno::ROFS | Errno::ACCESS | Errno::NOSPC | Errno::DQUOT => {
+                    TeamError::Write(format!("{}: {e}", shown_path(team_path, LOCK_NAME)))
+                }
+                e => TeamError::TeamDir(format!("{LOCK_NAME}: {e}")),
+            })?;
+        let st = rustix::fs::fstat(&fd).map_err(|e| TeamError::TeamDir(e.to_string()))?;
+        if FileType::from_raw_mode(mode_of(&st)) != FileType::RegularFile || uid_of(&st) != euid() {
+            return Err(TeamError::TeamDir(format!(
+                "{} is not a file of this user",
+                shown_path(team_path, LOCK_NAME)
+            )));
+        }
+        Ok(fd)
+    }
+
+    /// Shared, waiting up to [`LOCK_WAIT`] for a cleanup that holds it exclusive.
+    fn shared(team: BorrowedFd, team_path: &Path) -> Result<TeamLock, TeamError> {
+        let fd = Self::open(team, team_path)?;
+        let started = std::time::Instant::now();
+        loop {
+            match rustix::fs::flock(&fd, rustix::fs::FlockOperation::NonBlockingLockShared) {
+                Ok(()) => return Ok(TeamLock { fd }),
+                Err(Errno::WOULDBLOCK | Errno::INTR) if started.elapsed() < lock_wait() => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(Errno::WOULDBLOCK) => return Err(TeamError::Busy),
+                Err(e) => return Err(TeamError::TeamDir(format!("{LOCK_NAME}: {e}"))),
+            }
+        }
+    }
+
+    /// Exclusive without waiting; `None` while a launch (or another cleanup) holds it.
+    fn exclusive(team: BorrowedFd, team_path: &Path) -> Option<TeamLock> {
+        let fd = Self::open(team, team_path).ok()?;
+        rustix::fs::flock(&fd, rustix::fs::FlockOperation::NonBlockingLockExclusive).ok()?;
+        Some(TeamLock { fd })
+    }
+}
+
+impl AsFd for TeamLock {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.fd.as_fd()
+    }
+}
+
+fn lock_wait() -> std::time::Duration {
+    #[cfg(test)]
+    if let Some(w) = tests::seam::lock_wait() {
+        return w;
+    }
+    LOCK_WAIT
+}
+
+/// The real path of `<team_path>/<rel>` for a notice the user can act on.
+fn shown_path(team_path: &Path, rel: &str) -> String {
+    if rel.is_empty() {
+        team_path.display().to_string()
+    } else {
+        team_path.join(rel).display().to_string()
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -176,7 +290,12 @@ fn exists_nofollow(p: &Path) -> bool {
 }
 
 /// `<state>/team`, created 0700 when `create`; `None` when it is missing and not created.
-fn open_team(state: &OwnedFd, create: bool) -> Result<Option<OwnedFd>, TeamError> {
+fn open_team(
+    state: &OwnedFd,
+    state_dir: &Path,
+    create: bool,
+) -> Result<Option<OwnedFd>, TeamError> {
+    let team_path = state_dir.join(TEAM_DIR);
     if create {
         match rustix::fs::mkdirat(state, TEAM_DIR, Mode::from_raw_mode(0o700)) {
             Ok(()) | Err(Errno::EXIST) => {}
@@ -189,13 +308,13 @@ fn open_team(state: &OwnedFd, create: bool) -> Result<Option<OwnedFd>, TeamError
         Err(e) => return Err(TeamError::TeamDir(e.to_string())),
     };
     match FileType::from_raw_mode(mode_of(&st)) {
-        FileType::Symlink => return Err(TeamError::Symlink(format!("<state>/{TEAM_DIR}"))),
+        FileType::Symlink => return Err(TeamError::Symlink(shown_path(&team_path, ""))),
         FileType::Directory => {}
         _ => return Err(TeamError::TeamDir("is not a folder".into())),
     }
     let fd =
         rustix::fs::openat(state, TEAM_DIR, dir_flags(), Mode::empty()).map_err(|e| match e {
-            Errno::LOOP | Errno::NOTDIR => TeamError::Symlink(format!("<state>/{TEAM_DIR}")),
+            Errno::LOOP | Errno::NOTDIR => TeamError::Symlink(shown_path(&team_path, "")),
             e => TeamError::TeamDir(e.to_string()),
         })?;
     let st = rustix::fs::fstat(&fd).map_err(|e| TeamError::TeamDir(e.to_string()))?;
@@ -239,24 +358,29 @@ enum Verdict {
 
 /// The state of `<team>/<name>`: missing, matching, or not matching (with the first reason).
 /// A symlink anywhere in it is an error: it is neither used nor moved (SEC-T1).
-fn existing(team: BorrowedFd, name: &str, tree: &Node) -> Result<Verdict, TeamError> {
+fn existing(
+    team: BorrowedFd,
+    team_path: &Path,
+    name: &str,
+    tree: &Node,
+) -> Result<Verdict, TeamError> {
     let st = match rustix::fs::statat(team, name, AtFlags::SYMLINK_NOFOLLOW) {
         Ok(st) => st,
         Err(Errno::NOENT) => return Ok(Verdict::Absent),
         Err(e) => return Err(TeamError::TeamDir(format!("{name}: {e}"))),
     };
     match FileType::from_raw_mode(mode_of(&st)) {
-        FileType::Symlink => Err(TeamError::Symlink(format!("<state>/{TEAM_DIR}/{name}"))),
+        FileType::Symlink => Err(TeamError::Symlink(shown_path(team_path, name))),
         FileType::Directory => {
             let fd = match rustix::fs::openat(team, name, dir_flags(), Mode::empty()) {
                 Ok(fd) => fd,
                 Err(Errno::LOOP | Errno::NOTDIR) => {
-                    return Err(TeamError::Symlink(format!("<state>/{TEAM_DIR}/{name}")));
+                    return Err(TeamError::Symlink(shown_path(team_path, name)));
                 }
                 Err(Errno::NOENT) => return Ok(Verdict::Absent),
                 Err(e) => return Ok(Verdict::Bad(format!("{name}: {e}"))),
             };
-            verify(fd.as_fd(), name, tree)
+            verify(fd.as_fd(), team_path, name, tree)
         }
         _ => Ok(Verdict::Bad(format!("{name} is not a folder"))),
     }
@@ -264,13 +388,13 @@ fn existing(team: BorrowedFd, name: &str, tree: &Node) -> Result<Verdict, TeamEr
 
 /// Checks the hash dir behind `fd` against `tree`. The walk goes on after the first mismatch
 /// so that a symlink further down still refuses instead of being moved aside.
-fn verify(fd: BorrowedFd, name: &str, tree: &Node) -> Result<Verdict, TeamError> {
+fn verify(fd: BorrowedFd, team_path: &Path, name: &str, tree: &Node) -> Result<Verdict, TeamError> {
     let mut bad = None;
     match rustix::fs::fstat(fd) {
         Ok(st) => check_entry_meta(&st, DIR_MODE, name, &mut bad),
         Err(e) => note(&mut bad, format!("{name}: {e}")),
     }
-    verify_dir(fd, name, tree, true, &mut bad, 0)?;
+    verify_dir(fd, team_path, name, tree, true, &mut bad, 0)?;
     Ok(match bad {
         Some(reason) => Verdict::Bad(reason),
         None => Verdict::Good,
@@ -296,6 +420,7 @@ fn check_entry_meta(st: &Stat, mode: u32, rel: &str, bad: &mut Option<String>) {
 
 fn verify_dir(
     fd: BorrowedFd,
+    team_path: &Path,
     rel: &str,
     node: &Node,
     hash_root: bool,
@@ -331,7 +456,7 @@ fn verify_dir(
         let key = std::str::from_utf8(raw).ok();
         match FileType::from_raw_mode(mode_of(&st)) {
             FileType::Symlink => {
-                return Err(TeamError::Symlink(format!("<state>/{TEAM_DIR}/{sub_rel}")));
+                return Err(TeamError::Symlink(shown_path(team_path, &sub_rel)));
             }
             FileType::Directory => {
                 let sub = key.and_then(|k| node.dirs.get(k));
@@ -346,7 +471,7 @@ fn verify_dir(
                 {
                     Ok(c) => c,
                     Err(Errno::LOOP | Errno::NOTDIR) => {
-                        return Err(TeamError::Symlink(format!("<state>/{TEAM_DIR}/{sub_rel}")));
+                        return Err(TeamError::Symlink(shown_path(team_path, &sub_rel)));
                     }
                     Err(e) => {
                         note(bad, format!("{sub_rel}: {e}"));
@@ -356,6 +481,7 @@ fn verify_dir(
                 let empty = Node::default();
                 verify_dir(
                     child.as_fd(),
+                    team_path,
                     &sub_rel,
                     sub.unwrap_or(&empty),
                     false,
@@ -448,7 +574,7 @@ fn list(fd: BorrowedFd) -> rustix::io::Result<Vec<Vec<u8>>> {
 
 /// Writes a fresh copy into `<team>/.tmp-<pid>-<rand>` and renames it to `<team>/<name>`.
 /// `Ok(false)`: another process renamed its copy there first (ours is removed).
-fn install(team: BorrowedFd, name: &str, tree: &Node) -> Result<bool, TeamError> {
+fn install(team: BorrowedFd, team_path: &Path, name: &str, tree: &Node) -> Result<bool, TeamError> {
     let tmp = format!(".tmp-{}-{:016x}", std::process::id(), random_u64());
     rustix::fs::mkdirat(team, tmp.as_str(), Mode::from_raw_mode(0o700))
         .map_err(|e| TeamError::Write(e.to_string()))?;
@@ -473,7 +599,7 @@ fn install(team: BorrowedFd, name: &str, tree: &Node) -> Result<bool, TeamError>
             return Err(TeamError::Write(e.to_string()));
         }
     };
-    match verify(fd.as_fd(), &tmp, tree) {
+    match verify(fd.as_fd(), team_path, &tmp, tree) {
         Ok(Verdict::Good) => {}
         Ok(Verdict::Bad(reason)) => {
             let _ = remove_tree(team, tmp.as_bytes(), 0);
@@ -661,38 +787,57 @@ pub struct Cleaned {
     pub kept: Vec<String>,
 }
 
-/// vr-ide start only: removes old copies that no running process uses. Leaves the state
-/// alone when the team dir is missing (no `/proc` scan then) or fails the root checks.
-pub fn cleanup_at_start(state_dir: &Path) {
-    let team_exists = open_state(state_dir, false)
+/// vr-ide start only: removes old copies that no running process uses, on a detached thread
+/// so that start never waits on the `/proc` scan (a process stuck in D state can block a
+/// cmdline read). It never removes the current hash, so this process's own team sessions are
+/// safe however late it runs. Leaves the state alone when the team dir is missing or fails the
+/// root checks. The handle is only for tests; vr-ide drops it.
+pub fn cleanup_at_start(state_dir: &Path) -> Option<std::thread::JoinHandle<Cleaned>> {
+    let dir = state_dir.to_path_buf();
+    std::thread::Builder::new()
+        .name("team-cleanup".into())
+        .spawn(move || {
+            let done = cleanup_with(
+                &dir,
+                &running_plugin_dirs,
+                &hash_name(),
+                now_secs(),
+                &pid_alive,
+            );
+            if !done.removed.is_empty() {
+                tracing::info!("team: removed old copies {:?}", done.removed);
+            }
+            done
+        })
         .ok()
-        .and_then(|s| open_team(&s, false).ok().flatten())
-        .is_some();
-    if !team_exists {
-        return;
-    }
-    let done = cleanup(state_dir, &running_plugin_dirs());
-    if !done.removed.is_empty() {
-        tracing::info!("team: removed old copies {:?}", done.removed);
-    }
 }
 
 /// Removes, under `<state_dir>/team`: hash dirs other than the current one, `<hash>.bad-*`
 /// dirs older than 7 days and `.tmp-<pid>-*` dirs whose process is gone, each only when no
-/// value in `running` names it and `running` is complete. Other names are left alone.
+/// value in `running` names it and `running` is complete. Other names are left alone. The
+/// whole pass is skipped while a launch holds the team lock. [`cleanup_at_start`] is the
+/// stronger form: it reads `/proc` only after taking the lock.
 pub fn cleanup(state_dir: &Path, running: &RunningDirs) -> Cleaned {
-    cleanup_with(state_dir, running, &hash_name(), now_secs(), &pid_alive)
+    cleanup_with(
+        state_dir,
+        &|| running.clone(),
+        &hash_name(),
+        now_secs(),
+        &pid_alive,
+    )
 }
 
+/// `running` is called once the team lock is held exclusive: every launch that held it shared
+/// has spawned its claude by then, so its `--plugin-dir` is in `/proc`.
 pub(crate) fn cleanup_with(
     state_dir: &Path,
-    running: &RunningDirs,
+    running: &dyn Fn() -> RunningDirs,
     current: &str,
     now: u64,
     alive: &dyn Fn(i32) -> bool,
 ) -> Cleaned {
     let mut done = Cleaned::default();
-    let team = match open_state(state_dir, false).and_then(|s| open_team(&s, false)) {
+    let team = match open_state(state_dir, false).and_then(|s| open_team(&s, state_dir, false)) {
         Ok(Some(t)) => t,
         Ok(None) => return done,
         Err(e) => {
@@ -700,6 +845,11 @@ pub(crate) fn cleanup_with(
             return done;
         }
     };
+    let Some(_lock) = TeamLock::exclusive(team.as_fd(), &state_dir.join(TEAM_DIR)) else {
+        tracing::info!("team cleanup skipped: a team launch holds the lock");
+        return done;
+    };
+    let running = running();
     let Ok(names) = list(team.as_fd()) else {
         return done;
     };

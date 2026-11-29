@@ -19,6 +19,7 @@ pub(crate) mod seam {
         static CRASH_AFTER: Cell<Option<usize>> = const { Cell::new(None) };
         static CRASHED: Cell<bool> = const { Cell::new(false) };
         static FAIL_AFTER: Cell<Option<usize>> = const { Cell::new(None) };
+        static LOCK_WAIT: Cell<Option<std::time::Duration>> = const { Cell::new(None) };
         static BEFORE_RENAME: RefCell<Option<Hook>> = RefCell::new(None);
     }
 
@@ -34,6 +35,12 @@ pub(crate) mod seam {
     }
     pub fn crashed() -> bool {
         CRASHED.with(|c| c.get())
+    }
+    pub fn lock_wait() -> Option<std::time::Duration> {
+        LOCK_WAIT.with(|c| c.get())
+    }
+    pub fn set_lock_wait(w: Option<std::time::Duration>) {
+        LOCK_WAIT.with(|c| c.set(w));
     }
     pub fn fail_after(files: Option<usize>) {
         FAIL_AFTER.with(|c| c.set(files));
@@ -77,10 +84,12 @@ fn team_dir(state: &Path) -> PathBuf {
 }
 
 fn names(dir: &Path) -> Vec<String> {
+    // The team lock file is not a copy; the lock tests check it on their own.
     let mut v: Vec<String> = std::fs::read_dir(dir)
         .map(|rd| {
             rd.flatten()
                 .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|n| n != LOCK_NAME)
                 .collect()
         })
         .unwrap_or_default();
@@ -128,7 +137,7 @@ fn modes(root: &Path) -> BTreeMap<String, u32> {
 fn verifies(state: &Path, content: &[Entry], name: &str) -> bool {
     let team = rustix::fs::open(team_dir(state), dir_flags(), Mode::empty()).unwrap();
     matches!(
-        existing(team.as_fd(), name, &Node::of(content)),
+        existing(team.as_fd(), &team_dir(state), name, &Node::of(content)),
         Ok(Verdict::Good)
     )
 }
@@ -178,25 +187,23 @@ fn team_content_hash_matches_the_manifest_of_the_embedded_table() {
 #[test]
 fn team_content_equals_the_tree_with_git_modes() {
     let tree = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/team/vr-team");
-    let out = std::process::Command::new("git")
-        .arg("-C")
-        .arg(&tree)
-        .args(["ls-files", "-s", "-z", "--", "."])
-        .output()
-        .unwrap();
-    let git = manifest::parse_ls_files(&out.stdout).unwrap();
+    let git = manifest::git_index(&tree)
+        .unwrap()
+        .expect("the repo tracks the team tree");
     let walked = manifest::walk(&tree, Some(&git)).unwrap();
     let embedded: Vec<(String, u32, Vec<u8>)> = content()
         .iter()
         .map(|(p, m, b)| (p.to_string(), *m, b.to_vec()))
         .collect();
     let on_disk: Vec<(String, u32, Vec<u8>)> = walked
+        .files
         .into_iter()
         .map(|w| (w.path, w.mode, w.bytes))
         .collect();
     assert_eq!(embedded, on_disk);
-    // The exec set comes from git's 100755 entries.
-    for (path, exec) in &git {
+    // Exactly the tracked set, with the exec set from git's 100755 entries.
+    assert_eq!(content().len(), git.tracked.len());
+    for (path, exec) in &git.tracked {
         let mode = content().iter().find(|e| e.0 == path).unwrap().1;
         assert_eq!(mode, if *exec { 0o500 } else { 0o400 }, "{path}");
     }
@@ -204,6 +211,9 @@ fn team_content_equals_the_tree_with_git_modes() {
     assert_eq!(mode_of("references/run-heavy.sh"), Some(0o500));
     assert_eq!(mode_of("references/rule-checks.sh"), Some(0o500));
     assert_eq!(mode_of("hooks/hooks.json"), Some(0o400));
+    // The build re-runs on the index (an exec-bit change touches only the index).
+    let index = manifest::git_index_file(&tree).unwrap();
+    assert!(index.is_file(), "{}", index.display());
 }
 
 #[test]
@@ -226,29 +236,49 @@ fn team_hash_changes_with_one_byte_or_one_mode() {
     assert_eq!(base, manifest::hash(rev.iter().copied()));
 }
 
-#[test]
-fn team_build_walk_refuses_symlinks_special_files_and_untracked_files() {
+fn index(tracked: &[(&str, bool)], ignored: &[&str]) -> manifest::GitIndex {
+    manifest::GitIndex {
+        tracked: tracked.iter().map(|(p, e)| (p.to_string(), *e)).collect(),
+        ignored: ignored.iter().map(|p| p.to_string()).collect(),
+    }
+}
+
+fn seeded_tree() -> (tempfile::TempDir, PathBuf) {
     let d = tempfile::tempdir().unwrap();
     let root = d.path().join("vr-team");
     std::fs::create_dir_all(root.join("hooks")).unwrap();
     std::fs::write(root.join("hooks/g.py"), b"x").unwrap();
     std::fs::write(root.join("run.sh"), b"y").unwrap();
     std::fs::set_permissions(root.join("run.sh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    (d, root)
+}
+
+fn walked_modes(w: &manifest::Walk) -> Vec<(&str, u32)> {
+    w.files.iter().map(|w| (w.path.as_str(), w.mode)).collect()
+}
+
+#[test]
+fn team_build_walk_takes_modes_from_git_and_fails_on_untracked_files() {
+    let (_d, root) = seeded_tree();
     // Without git: the disk exec bit.
     let w = manifest::walk(&root, None).unwrap();
     assert_eq!(
-        w.iter()
-            .map(|w| (w.path.as_str(), w.mode))
-            .collect::<Vec<_>>(),
+        walked_modes(&w),
         vec![("hooks/g.py", 0o400), ("run.sh", 0o500)]
     );
     // With git: git's bit wins over the disk.
     let git =
         manifest::parse_ls_files(b"100755 abc 0\thooks/g.py\x00100644 abc 0\trun.sh\0").unwrap();
+    let git = manifest::GitIndex {
+        tracked: git,
+        ignored: Default::default(),
+    };
     let w = manifest::walk(&root, Some(&git)).unwrap();
-    assert_eq!(w[0].mode, 0o500);
-    assert_eq!(w[1].mode, 0o400);
-    // An untracked file fails the build; so does a tracked one missing on disk.
+    assert_eq!(
+        walked_modes(&w),
+        vec![("hooks/g.py", 0o500), ("run.sh", 0o400)]
+    );
+    // An untracked file git does not ignore fails the build (a forgotten `git add`).
     std::fs::write(root.join("hooks/extra.py"), b"z").unwrap();
     assert!(
         manifest::walk(&root, Some(&git))
@@ -256,10 +286,11 @@ fn team_build_walk_refuses_symlinks_special_files_and_untracked_files() {
             .contains("not tracked")
     );
     std::fs::remove_file(root.join("hooks/extra.py")).unwrap();
-    let more = manifest::parse_ls_files(
-        b"100644 a 0\thooks/g.py\x00100644 a 0\trun.sh\x00100644 a 0\tgone\0",
-    )
-    .unwrap();
+    // A tracked file missing on disk fails too.
+    let more = index(
+        &[("hooks/g.py", false), ("run.sh", false), ("gone", false)],
+        &[],
+    );
     assert!(
         manifest::walk(&root, Some(&more))
             .unwrap_err()
@@ -268,6 +299,112 @@ fn team_build_walk_refuses_symlinks_special_files_and_untracked_files() {
     // A git symlink or submodule entry fails.
     assert!(manifest::parse_ls_files(b"120000 abc 0\tlink\0").is_err());
     assert!(manifest::parse_ls_files(b"160000 abc 0\tsub\0").is_err());
+}
+
+#[test]
+fn team_build_walk_leaves_out_ignored_untracked_files() {
+    let (_d, root) = seeded_tree();
+    std::fs::create_dir_all(root.join("hooks/__pycache__")).unwrap();
+    std::fs::write(root.join("hooks/__pycache__/g.cpython-312.pyc"), b"pyc").unwrap();
+    std::fs::write(root.join("hooks/.g.py.swp"), b"swap").unwrap();
+    std::os::unix::fs::symlink("/etc", root.join("hooks/venv")).unwrap();
+    let git = index(
+        &[("hooks/g.py", false), ("run.sh", true)],
+        &[
+            "hooks/__pycache__/g.cpython-312.pyc",
+            "hooks/.g.py.swp",
+            "hooks/venv",
+        ],
+    );
+    let w = manifest::walk(&root, Some(&git)).unwrap();
+    assert_eq!(
+        walked_modes(&w),
+        vec![("hooks/g.py", 0o400), ("run.sh", 0o500)]
+    );
+    assert_eq!(
+        w.skipped,
+        vec![
+            "hooks/.g.py.swp",
+            "hooks/__pycache__/g.cpython-312.pyc",
+            "hooks/venv"
+        ]
+    );
+    // The same files, not ignored: the build fails.
+    let not_ignored = index(&[("hooks/g.py", false), ("run.sh", true)], &["hooks/venv"]);
+    assert!(
+        manifest::walk(&root, Some(&not_ignored))
+            .unwrap_err()
+            .contains("not tracked")
+    );
+}
+
+#[test]
+fn team_build_walk_without_git_leaves_out_python_caches_only() {
+    let (_d, root) = seeded_tree();
+    std::fs::create_dir_all(root.join("hooks/__pycache__")).unwrap();
+    std::fs::write(root.join("hooks/__pycache__/g.cpython-312.pyc"), b"pyc").unwrap();
+    std::fs::write(root.join("hooks/old.pyc"), b"pyc").unwrap();
+    let w = manifest::walk(&root, None).unwrap();
+    assert_eq!(
+        walked_modes(&w),
+        vec![("hooks/g.py", 0o400), ("run.sh", 0o500)]
+    );
+    assert_eq!(w.skipped, vec!["hooks/__pycache__", "hooks/old.pyc"]);
+    // Anything else is embedded: a swap file is a file of the tree without git.
+    std::fs::write(root.join("hooks/.g.py.swp"), b"swap").unwrap();
+    assert_eq!(manifest::walk(&root, None).unwrap().files.len(), 3);
+}
+
+#[test]
+fn team_build_git_index_reads_tracked_and_ignored_files_of_a_real_repo() {
+    let (d, root) = seeded_tree();
+    let git = |args: &[&str]| {
+        let o = std::process::Command::new("git")
+            .arg("-C")
+            .arg(d.path())
+            .args(args)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_INDEX_FILE")
+            .env_remove("GIT_WORK_TREE")
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    };
+    git(&["init", "-q"]);
+    std::fs::write(d.path().join(".gitignore"), "__pycache__/\n*.pyc\n").unwrap();
+    git(&["add", "vr-team/hooks/g.py", "vr-team/run.sh"]);
+    std::fs::create_dir_all(root.join("hooks/__pycache__")).unwrap();
+    std::fs::write(root.join("hooks/__pycache__/g.cpython-312.pyc"), b"pyc").unwrap();
+    let g = manifest::git_index(&root).unwrap().unwrap();
+    assert_eq!(
+        g,
+        index(
+            &[("hooks/g.py", false), ("run.sh", true)],
+            &["hooks/__pycache__/g.cpython-312.pyc"]
+        )
+    );
+    let w = manifest::walk(&root, Some(&g)).unwrap();
+    assert_eq!(
+        walked_modes(&w),
+        vec![("hooks/g.py", 0o400), ("run.sh", 0o500)]
+    );
+    // A new file without `git add` and not ignored still fails.
+    std::fs::write(root.join("hooks/new.py"), b"n").unwrap();
+    let g = manifest::git_index(&root).unwrap().unwrap();
+    assert!(
+        manifest::walk(&root, Some(&g))
+            .unwrap_err()
+            .contains("not tracked")
+    );
+    assert!(manifest::git_index_file(&root).unwrap().is_file());
+    // A folder git does not know: no index, the disk is used.
+    let bare = tempfile::tempdir().unwrap();
+    assert_eq!(manifest::git_index(bare.path()).unwrap(), None);
+}
+
+#[test]
+fn team_build_walk_refuses_symlinks_and_special_files() {
+    let (d, root) = seeded_tree();
     // A symlink at a file, at a dir, and as the root itself.
     std::os::unix::fs::symlink("/etc/hostname", root.join("hooks/l")).unwrap();
     assert!(
@@ -395,7 +532,15 @@ fn team_symlink_as_team_dir_is_refused_and_target_untouched() {
     let target = marker_dir();
     std::os::unix::fs::symlink(target.path(), team_dir(s.path())).unwrap();
     let err = ensure(s.path()).unwrap_err();
-    assert!(matches!(err, TeamError::Symlink(_)), "{err:?}");
+    // The notice names the real path, so the user can remove the link.
+    assert_eq!(
+        err,
+        TeamError::Symlink(team_dir(s.path()).display().to_string())
+    );
+    assert!(
+        err.to_string()
+            .contains(&team_dir(s.path()).display().to_string())
+    );
     assert_marker(&target);
 }
 
@@ -407,7 +552,8 @@ fn team_symlink_as_hash_dir_is_refused_and_target_untouched() {
     std::fs::set_permissions(team_dir(s.path()), std::fs::Permissions::from_mode(0o700)).unwrap();
     std::os::unix::fs::symlink(target.path(), team_dir(s.path()).join(hash_name())).unwrap();
     let err = ensure(s.path()).unwrap_err();
-    assert!(matches!(err, TeamError::Symlink(_)), "{err:?}");
+    let want = team_dir(s.path()).join(hash_name()).display().to_string();
+    assert_eq!(err, TeamError::Symlink(want));
     assert_marker(&target);
     // Not moved aside either.
     assert!(bad_dirs(s.path()).is_empty());
@@ -417,14 +563,14 @@ fn team_symlink_as_hash_dir_is_refused_and_target_untouched() {
 fn team_symlink_as_plugin_dir_is_refused_and_target_untouched() {
     let s = state();
     let target = marker_dir();
-    let path = ensure_with(s.path(), SMALL, SMALL_NAME).unwrap();
+    let path = ensure_with(s.path(), SMALL, SMALL_NAME).unwrap().0;
     let hash_dir = path.parent().unwrap().to_path_buf();
     unlock(&hash_dir);
     std::fs::remove_dir_all(&path).unwrap();
     std::os::unix::fs::symlink(target.path(), &path).unwrap();
     std::fs::set_permissions(&hash_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
     let err = ensure_with(s.path(), SMALL, SMALL_NAME).unwrap_err();
-    assert!(matches!(err, TeamError::Symlink(_)), "{err:?}");
+    assert_eq!(err, TeamError::Symlink(path.display().to_string()));
     assert_marker(&target);
     assert!(bad_dirs(s.path()).is_empty());
 }
@@ -433,14 +579,14 @@ fn team_symlink_as_plugin_dir_is_refused_and_target_untouched() {
 fn team_symlink_in_place_of_a_file_is_refused_and_target_untouched() {
     let s = state();
     let target = marker_dir();
-    let path = ensure_with(s.path(), SMALL, SMALL_NAME).unwrap();
+    let path = ensure_with(s.path(), SMALL, SMALL_NAME).unwrap().0;
     unlock(&path);
     std::fs::remove_file(path.join("hooks/hooks.json")).unwrap();
     std::os::unix::fs::symlink(target.path().join("marker"), path.join("hooks/hooks.json"))
         .unwrap();
     let err = ensure_with(s.path(), SMALL, SMALL_NAME).unwrap_err();
     assert!(
-        matches!(err, TeamError::Symlink(ref p) if p.ends_with("hooks/hooks.json")),
+        err == TeamError::Symlink(path.join("hooks/hooks.json").display().to_string()),
         "{err:?}"
     );
     assert_marker(&target);
@@ -544,9 +690,9 @@ fn team_root_owned_by_another_user_is_refused() {
 #[test]
 fn team_different_content_gets_a_different_dir() {
     let s = state();
-    let a = ensure_with(s.path(), SMALL, SMALL_NAME).unwrap();
+    let a = ensure_with(s.path(), SMALL, SMALL_NAME).unwrap().0;
     let other: Vec<Entry> = vec![("README.md", 0o400, b"other\n")];
-    let b = ensure_with(s.path(), &other, "00000000000000bb").unwrap();
+    let b = ensure_with(s.path(), &other, "00000000000000bb").unwrap().0;
     assert_ne!(a, b);
     assert!(verifies(s.path(), SMALL, SMALL_NAME));
     assert!(verifies(s.path(), &other, "00000000000000bb"));
@@ -555,7 +701,7 @@ fn team_different_content_gets_a_different_dir() {
 #[test]
 fn team_tampered_copy_is_moved_aside_and_the_old_inode_kept() {
     let s = state();
-    let path = ensure_with(s.path(), SMALL, SMALL_NAME).unwrap();
+    let path = ensure_with(s.path(), SMALL, SMALL_NAME).unwrap().0;
     let file = path.join("agents/qc.md");
     std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
     let mut held = std::fs::OpenOptions::new().write(true).open(&file).unwrap();
@@ -563,7 +709,7 @@ fn team_tampered_copy_is_moved_aside_and_the_old_inode_kept() {
     std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o400)).unwrap();
     let held_ino = held.metadata().unwrap().ino();
 
-    assert_eq!(ensure_with(s.path(), SMALL, SMALL_NAME).unwrap(), path);
+    assert_eq!(ensure_with(s.path(), SMALL, SMALL_NAME).unwrap().0, path);
     let bad = bad_dirs(s.path());
     assert_eq!(bad.len(), 1, "{bad:?}");
     assert!(bad[0].starts_with(&format!("{SMALL_NAME}.bad-")));
@@ -583,7 +729,7 @@ fn team_tampered_copy_is_moved_aside_and_the_old_inode_kept() {
 /// then checks the copy is moved aside and replaced by one that verifies.
 fn aside_and_rewrite(tamper: impl FnOnce(&Path)) {
     let s = state();
-    let path = ensure_with(s.path(), SMALL, SMALL_NAME).unwrap();
+    let path = ensure_with(s.path(), SMALL, SMALL_NAME).unwrap().0;
     let hash_dir = path.parent().unwrap().to_path_buf();
     let before = modes(&hash_dir);
     unlock(&hash_dir);
@@ -598,7 +744,7 @@ fn aside_and_rewrite(tamper: impl FnOnce(&Path)) {
     }
     std::fs::set_permissions(&hash_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
     assert!(!verifies(s.path(), SMALL, SMALL_NAME), "tamper not seen");
-    assert_eq!(ensure_with(s.path(), SMALL, SMALL_NAME).unwrap(), path);
+    assert_eq!(ensure_with(s.path(), SMALL, SMALL_NAME).unwrap().0, path);
     assert_eq!(bad_dirs(s.path()).len(), 1);
     assert!(verifies(s.path(), SMALL, SMALL_NAME));
     assert!(tmp_dirs(s.path()).is_empty());
@@ -658,10 +804,15 @@ fn team_entry_of_another_owner_is_moved_aside() {
     // Owner of entries inside the copy: the seam swaps the uid only for the check of the
     // existing copy; the rewrite then runs under the real uid.
     let s = state();
-    ensure_with(s.path(), SMALL, SMALL_NAME).unwrap();
+    let _ = ensure_with(s.path(), SMALL, SMALL_NAME).unwrap();
     let team = rustix::fs::open(team_dir(s.path()), dir_flags(), Mode::empty()).unwrap();
     seam::set_euid(Some(rustix::process::geteuid().as_raw() + 1));
-    let v = existing(team.as_fd(), SMALL_NAME, &Node::of(SMALL));
+    let v = existing(
+        team.as_fd(),
+        &team_dir(s.path()),
+        SMALL_NAME,
+        &Node::of(SMALL),
+    );
     seam::set_euid(None);
     assert!(matches!(v, Ok(Verdict::Bad(ref r)) if r.contains("not owned")));
 }
@@ -703,9 +854,9 @@ fn team_lost_rename_uses_the_winners_copy() {
     let s = state();
     let dir = s.path().to_path_buf();
     seam::on_before_rename(move || {
-        ensure_with(&dir, SMALL, SMALL_NAME).unwrap();
+        let _ = ensure_with(&dir, SMALL, SMALL_NAME).unwrap();
     });
-    let path = ensure_with(s.path(), SMALL, SMALL_NAME).unwrap();
+    let path = ensure_with(s.path(), SMALL, SMALL_NAME).unwrap().0;
     assert!(verifies(s.path(), SMALL, SMALL_NAME));
     assert!(tmp_dirs(s.path()).is_empty());
     assert!(bad_dirs(s.path()).is_empty());
@@ -721,7 +872,7 @@ fn team_lost_rename_to_a_bad_copy_moves_it_aside_and_retries_once() {
         std::fs::create_dir_all(&bad).unwrap();
         std::fs::write(bad.join("README.md"), b"planted").unwrap();
     });
-    ensure_with(s.path(), SMALL, SMALL_NAME).unwrap();
+    let _ = ensure_with(s.path(), SMALL, SMALL_NAME).unwrap();
     assert!(verifies(s.path(), SMALL, SMALL_NAME));
     assert_eq!(bad_dirs(s.path()).len(), 1);
     assert!(tmp_dirs(s.path()).is_empty());
@@ -751,7 +902,7 @@ fn team_interrupted_write_leaves_only_a_temp_dir() {
     assert_eq!(left.len(), 1, "{left:?}");
     assert!(left[0].starts_with(&format!(".tmp-{}-", std::process::id())));
     // The next start writes its own copy beside it.
-    ensure_with(s.path(), SMALL, SMALL_NAME).unwrap();
+    let _ = ensure_with(s.path(), SMALL, SMALL_NAME).unwrap();
     assert!(verifies(s.path(), SMALL, SMALL_NAME));
     // Cleanup removes the stale temp once its process is gone.
     let stale = team_dir(s.path()).join(&left[0]);
@@ -761,7 +912,13 @@ fn team_interrupted_write_leaves_only_a_temp_dir() {
         values: vec![],
         complete: true,
     };
-    let done = cleanup_with(s.path(), &running, SMALL_NAME, now_secs(), &|_| false);
+    let done = cleanup_with(
+        s.path(),
+        &|| running.clone(),
+        SMALL_NAME,
+        now_secs(),
+        &|_| false,
+    );
     assert_eq!(done.removed, vec![".tmp-999999999-dead".to_string()]);
     assert_eq!(names(&team_dir(s.path())), vec![SMALL_NAME.to_string()]);
 }
@@ -774,9 +931,9 @@ const OTHER: &str = "fedcba9876543210";
 
 fn seeded() -> tempfile::TempDir {
     let s = state();
-    ensure_with(s.path(), SMALL, SMALL_NAME).unwrap();
+    let _ = ensure_with(s.path(), SMALL, SMALL_NAME).unwrap();
     for n in [OLD, OTHER] {
-        ensure_with(s.path(), SMALL, n).unwrap();
+        let _ = ensure_with(s.path(), SMALL, n).unwrap();
     }
     let t = team_dir(s.path());
     let now = now_secs();
@@ -796,9 +953,13 @@ fn team_cleanup_removes_unused_old_dirs_and_keeps_used_and_current() {
         values: vec![used.into_os_string()],
         complete: true,
     };
-    let done = cleanup_with(s.path(), &running, SMALL_NAME, now_secs(), &|p| {
-        p == std::process::id() as i32
-    });
+    let done = cleanup_with(
+        s.path(),
+        &|| running.clone(),
+        SMALL_NAME,
+        now_secs(),
+        &|p| p == std::process::id() as i32,
+    );
     let mut removed = done.removed.clone();
     removed.sort();
     assert_eq!(removed.len(), 3, "{done:?}");
@@ -825,7 +986,13 @@ fn team_cleanup_with_an_unreadable_process_keeps_everything() {
         values: vec![],
         complete: false,
     };
-    let done = cleanup_with(s.path(), &running, SMALL_NAME, now_secs(), &|_| false);
+    let done = cleanup_with(
+        s.path(),
+        &|| running.clone(),
+        SMALL_NAME,
+        now_secs(),
+        &|_| false,
+    );
     assert!(done.removed.is_empty());
     assert_eq!(names(&team_dir(s.path())), before);
 }
@@ -833,14 +1000,20 @@ fn team_cleanup_with_an_unreadable_process_keeps_everything() {
 #[test]
 fn team_cleanup_unlinks_a_symlink_and_leaves_its_target() {
     let s = state();
-    ensure_with(s.path(), SMALL, SMALL_NAME).unwrap();
+    let _ = ensure_with(s.path(), SMALL, SMALL_NAME).unwrap();
     let target = marker_dir();
     std::os::unix::fs::symlink(target.path(), team_dir(s.path()).join(OLD)).unwrap();
     let running = RunningDirs {
         values: vec![],
         complete: true,
     };
-    let done = cleanup_with(s.path(), &running, SMALL_NAME, now_secs(), &|_| true);
+    let done = cleanup_with(
+        s.path(),
+        &|| running.clone(),
+        SMALL_NAME,
+        now_secs(),
+        &|_| true,
+    );
     assert_eq!(done.removed, vec![OLD.to_string()]);
     assert_marker(&target);
     assert_eq!(names(&team_dir(s.path())), vec![SMALL_NAME.to_string()]);
@@ -860,7 +1033,8 @@ fn team_cleanup_refuses_a_bad_team_dir_and_a_missing_one() {
     std::os::unix::fs::symlink(target.path(), team_dir(s.path())).unwrap();
     assert_eq!(cleanup(s.path(), &running), Cleaned::default());
     assert!(target.path().join(OLD).exists());
-    cleanup_at_start(s.path());
+    let done = cleanup_at_start(s.path()).unwrap().join().unwrap();
+    assert_eq!(done, Cleaned::default());
     assert!(target.path().join(OLD).exists());
 }
 
@@ -945,4 +1119,128 @@ fn team_write_error_midway_removes_the_temp() {
         "{err:?}"
     );
     assert!(names(&team_dir(s.path())).is_empty());
+}
+
+// ---------------------------------------------------------------------------------------------
+// SEC-T7 team lock (review T3 finding 4) and the start thread (finding 2)
+
+fn lock_fd(state: &Path) -> OwnedFd {
+    rustix::fs::open(
+        team_dir(state).join(LOCK_NAME),
+        OFlags::RDWR | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn team_cleanup_skips_while_a_launch_holds_the_lock() {
+    let s = state();
+    let _ = ensure_with(s.path(), SMALL, OLD).unwrap();
+    // A launch of another build: its copy checked, its claude not yet started.
+    let (_path, lock) = ensure_with(s.path(), SMALL, SMALL_NAME).unwrap();
+    let running = RunningDirs {
+        values: vec![],
+        complete: true,
+    };
+    let done = cleanup_with(
+        s.path(),
+        &|| running.clone(),
+        "fedcba9876543210",
+        now_secs(),
+        &|_| false,
+    );
+    assert!(done.removed.is_empty(), "{done:?}");
+    assert!(team_dir(s.path()).join(OLD).exists());
+    assert!(team_dir(s.path()).join(SMALL_NAME).exists());
+    drop(lock);
+    let done = cleanup_with(
+        s.path(),
+        &|| running.clone(),
+        SMALL_NAME,
+        now_secs(),
+        &|_| false,
+    );
+    assert_eq!(done.removed, vec![OLD.to_string()]);
+    assert!(
+        team_dir(s.path()).join(LOCK_NAME).exists(),
+        "the lock file stays"
+    );
+}
+
+#[test]
+fn team_cleanup_reads_processes_only_under_the_exclusive_lock() {
+    let s = state();
+    let _ = ensure_with(s.path(), SMALL, SMALL_NAME).unwrap();
+    let probe = lock_fd(s.path());
+    let called = std::cell::Cell::new(false);
+    let running = || {
+        called.set(true);
+        // A launch trying to start now must wait: the lock is held exclusive.
+        let r = rustix::fs::flock(&probe, rustix::fs::FlockOperation::NonBlockingLockShared);
+        assert_eq!(r, Err(Errno::WOULDBLOCK));
+        RunningDirs {
+            values: vec![],
+            complete: true,
+        }
+    };
+    cleanup_with(s.path(), &running, SMALL_NAME, now_secs(), &|_| false);
+    assert!(called.get());
+}
+
+#[test]
+fn team_ensure_reports_busy_while_cleanup_holds_the_lock() {
+    let s = state();
+    let _ = ensure_with(s.path(), SMALL, SMALL_NAME).unwrap();
+    let held = lock_fd(s.path());
+    rustix::fs::flock(&held, rustix::fs::FlockOperation::LockExclusive).unwrap();
+    seam::set_lock_wait(Some(std::time::Duration::from_millis(30)));
+    let err = ensure_with(s.path(), SMALL, SMALL_NAME).unwrap_err();
+    seam::set_lock_wait(None);
+    assert_eq!(err, TeamError::Busy);
+    assert!(!err.to_string().is_empty());
+    drop(held);
+    assert!(ensure_with(s.path(), SMALL, SMALL_NAME).is_ok());
+}
+
+#[test]
+fn team_lock_is_shared_between_launches_and_not_inherited() {
+    let s = state();
+    let (_a, la) = ensure_with(s.path(), SMALL, SMALL_NAME).unwrap();
+    let (_b, lb) = ensure_with(s.path(), SMALL, SMALL_NAME).unwrap();
+    for l in [&la, &lb] {
+        let flags = rustix::io::fcntl_getfd(l).unwrap();
+        assert!(flags.contains(rustix::io::FdFlags::CLOEXEC));
+    }
+    let meta = std::fs::symlink_metadata(team_dir(s.path()).join(LOCK_NAME)).unwrap();
+    assert!(meta.is_file());
+    assert_eq!(meta.mode() & 0o777, 0o600);
+}
+
+#[test]
+fn team_symlink_as_lock_file_is_refused_with_its_path() {
+    let s = state();
+    let target = marker_dir();
+    std::fs::create_dir(team_dir(s.path())).unwrap();
+    std::fs::set_permissions(team_dir(s.path()), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let link = team_dir(s.path()).join(LOCK_NAME);
+    std::os::unix::fs::symlink(target.path().join("marker"), &link).unwrap();
+    let err = ensure(s.path()).unwrap_err();
+    assert_eq!(err, TeamError::Symlink(link.display().to_string()));
+    assert_marker(&target);
+}
+
+#[test]
+fn team_cleanup_at_start_runs_on_its_own_thread() {
+    let s = state();
+    let _ = ensure_with(s.path(), SMALL, OLD).unwrap();
+    let handle = cleanup_at_start(s.path()).expect("thread started");
+    assert_eq!(handle.thread().name(), Some("team-cleanup"));
+    let done = handle.join().unwrap();
+    // OLD is not this build's hash and no process names it (unless some own process
+    // cannot be read, when everything stays).
+    if running_plugin_dirs().complete {
+        assert!(done.removed.contains(&OLD.to_string()), "{done:?}");
+    }
+    assert!(!done.removed.contains(&hash_name()));
 }

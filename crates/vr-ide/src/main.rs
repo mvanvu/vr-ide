@@ -113,9 +113,9 @@ fn main() -> Result<()> {
         vr_ide::theme::ColorDepth::use_true_color();
     }
     recovery::install_panic_hook(vr_config::state_dir().join("recovery"), restore_if_entered);
-    // SEC-T7: old team copies go only here, at start, before this process runs any session;
-    // a copy named in a running process's `--plugin-dir` stays.
-    vr_ide::ai::team::cleanup_at_start(&vr_config::state_dir());
+    // SEC-T7: old team copies go only at start, on a detached thread (start never waits on
+    // its /proc scan); a copy named in a running process's `--plugin-dir` stays.
+    drop(vr_ide::ai::team::cleanup_at_start(&vr_config::state_dir()));
     // A5: a launch without a terminal (the desktop icon) has the session's PATH; the login
     // shell's is read meanwhile, for the agents. A terminal launch, the window process it
     // detached included (W1 detaches only from a terminal), keeps the terminal's PATH.
