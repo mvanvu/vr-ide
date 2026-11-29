@@ -117,7 +117,76 @@ pub struct Settings {
     pub line_height: f32,
     /// Language of the interface text: "en" or "vi" (AC-19).
     pub language: UiLanguage,
+    /// SSH workspaces: the helper's folder on the server and the helper download.
+    pub remote: RemoteSettings,
     pub ai_tools: Vec<AiTool>,
+}
+
+/// The `[remote]` table (02_plan-remote.md, R28). Missing keys take their defaults.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct RemoteSettings {
+    /// The helper's install folder on the server: `~/<folder>` or an absolute path, checked by
+    /// [`valid_install_dir`] when the file is read (SEC-R1). vr-ide checks it again before it
+    /// starts anything and never falls back to another folder.
+    pub install_dir: String,
+    /// An app without a local helper file may download the helper of its own version (D34).
+    pub helper_download: bool,
+}
+
+impl Default for RemoteSettings {
+    fn default() -> Self {
+        RemoteSettings {
+            install_dir: DEFAULT_INSTALL_DIR.to_string(),
+            helper_download: true,
+        }
+    }
+}
+
+/// `remote.install_dir` when the user sets none.
+pub const DEFAULT_INSTALL_DIR: &str = "~/.vr-ide-server";
+
+/// The message of a refused `remote.install_dir`: fixed, the value is never echoed.
+pub const INSTALL_DIR_RULE: &str = "remote.install_dir must be ~/<folder> or an absolute path \
+     made of letters, digits and . _ / - without an empty, . or .. part, outside /tmp, /var/tmp, \
+     /dev/shm and /run/user";
+
+/// Folders an install dir must not be in, nor be (D19).
+const REFUSED_INSTALL_ROOTS: [&str; 4] = ["/tmp", "/var/tmp", "/dev/shm", "/run/user"];
+
+/// Longest `remote.install_dir` accepted (the remote script arguments stop at 256 bytes).
+const INSTALL_DIR_MAX: usize = 200;
+
+/// Whether `dir` may be `remote.install_dir` (SEC-R1): `~/<rel>` or `/<abs>` of
+/// `[A-Za-z0-9._/-]`, every part non-empty and neither `.` nor `..` (trailing `/` ignored), not
+/// `/tmp`, `/var/tmp`, `/dev/shm`, `/run/user` or below them, at most [`INSTALL_DIR_MAX`] bytes.
+/// vr-remote's `InstallDir::parse` (crates/vr-remote/src/ssh/scripts.rs) is the other copy of this
+/// rule and applies it again before any spawn; the vr-ide test `remote_setting_tests` keeps both in
+/// step (D98). The length cap here is the stricter one.
+pub fn valid_install_dir(dir: &str) -> bool {
+    let rest = if let Some(rel) = dir.strip_prefix("~/") {
+        rel
+    } else if let Some(abs) = dir.strip_prefix('/') {
+        let full = format!("/{}", abs.trim_end_matches('/'));
+        if REFUSED_INSTALL_ROOTS
+            .iter()
+            .any(|r| full == *r || full.starts_with(&format!("{r}/")))
+        {
+            return false;
+        }
+        abs
+    } else {
+        return false;
+    };
+    let rest = rest.trim_end_matches('/');
+    dir.len() <= INSTALL_DIR_MAX
+        && !rest.is_empty()
+        && rest
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._/-".contains(&b))
+        && rest
+            .split('/')
+            .all(|p| !p.is_empty() && p != "." && p != "..")
 }
 
 impl Default for Settings {
@@ -155,6 +224,27 @@ impl Settings {
                                 file: path.to_owned(),
                                 key,
                             });
+                            continue;
+                        }
+                        // The [remote] table is applied key by key: a bad or unknown sub-key
+                        // warns and only that key keeps its default.
+                        if key == "remote" {
+                            match value {
+                                toml::Value::Table(sub) => {
+                                    apply_remote(&mut merged, sub, path, &mut warnings)
+                                }
+                                other => {
+                                    let mut candidate = merged.clone();
+                                    candidate.insert(key.clone(), other);
+                                    if let Err(message) = parse(candidate) {
+                                        warnings.push(ConfigWarning::InvalidValue {
+                                            file: path.to_owned(),
+                                            key,
+                                            message,
+                                        });
+                                    }
+                                }
+                            }
                             continue;
                         }
                         // Try each key alone so one bad value does not discard the others.
@@ -394,6 +484,37 @@ fn trailing_comment(line: &str) -> &str {
     }
 }
 
+/// Applies the keys of a user `[remote]` table one at a time onto `merged`.
+fn apply_remote(
+    merged: &mut toml::Table,
+    sub: toml::Table,
+    file: &Path,
+    warnings: &mut Vec<ConfigWarning>,
+) {
+    for (k, v) in sub {
+        let full = format!("remote.{k}");
+        if !matches!(k.as_str(), "install_dir" | "helper_download") {
+            warnings.push(ConfigWarning::UnknownSetting {
+                file: file.to_owned(),
+                key: full,
+            });
+            continue;
+        }
+        let mut candidate = merged.clone();
+        if let Some(toml::Value::Table(t)) = candidate.get_mut("remote") {
+            t.insert(k, v);
+        }
+        match parse(candidate.clone()) {
+            Ok(_) => *merged = candidate,
+            Err(message) => warnings.push(ConfigWarning::InvalidValue {
+                file: file.to_owned(),
+                key: full,
+                message,
+            }),
+        }
+    }
+}
+
 fn parse(table: toml::Table) -> Result<Settings, String> {
     let s: Settings = toml::Value::Table(table)
         .try_into()
@@ -423,6 +544,9 @@ fn parse(table: toml::Table) -> Result<Settings, String> {
     }
     if !(1.0..=2.0).contains(&s.line_height) {
         return Err("line_height must be between 1.0 and 2.0".into());
+    }
+    if !valid_install_dir(&s.remote.install_dir) {
+        return Err(INSTALL_DIR_RULE.into());
     }
     for (i, t) in s.ai_tools.iter().enumerate() {
         if !valid_tool_name(&t.name) {
@@ -661,5 +785,165 @@ mod language_tests {
             std::fs::read_to_string(&real).unwrap(),
             "tab_width = 2\nlanguage = \"vi\"\n"
         );
+    }
+}
+
+#[cfg(test)]
+mod remote_tests {
+    use super::*;
+
+    fn user(text: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("settings.toml");
+        std::fs::write(&p, text).unwrap();
+        (d, p)
+    }
+
+    #[test]
+    fn remote_defaults_are_the_home_folder_and_download_on() {
+        let s = Settings::default();
+        assert_eq!(s.remote.install_dir, "~/.vr-ide-server");
+        assert_eq!(s.remote.install_dir, DEFAULT_INSTALL_DIR);
+        assert!(s.remote.helper_download);
+        // A table, not a `/set` name: `/set` changes single top-level values only.
+        assert!(!Settings::names().iter().any(|n| n.starts_with("remote")));
+    }
+
+    #[test]
+    fn remote_user_table_sets_one_key_and_keeps_the_other() {
+        let (_d, p) = user("[remote]\nhelper_download = false\n");
+        let (s, w) = Settings::load(Some(&p));
+        assert!(w.is_empty(), "{w:?}");
+        assert!(!s.remote.helper_download);
+        assert_eq!(s.remote.install_dir, DEFAULT_INSTALL_DIR);
+        let (_d, p) = user("[remote]\ninstall_dir = \"/srv/me/vr\"\n");
+        let (s, w) = Settings::load(Some(&p));
+        assert!(w.is_empty(), "{w:?}");
+        assert_eq!(s.remote.install_dir, "/srv/me/vr");
+        assert!(s.remote.helper_download);
+    }
+
+    /// SEC-R1 (setting): a refused folder is a warning with the fixed rule (the value is not
+    /// echoed) and the default stays; nothing under /tmp is ever taken.
+    #[test]
+    fn remote_install_dir_refused_values_keep_the_default() {
+        for bad in [
+            "/tmp/x",
+            "/tmp",
+            "/var/tmp/v",
+            "/dev/shm/v",
+            "/run/user/1/x",
+            "/run/user",
+            "/tmp/",
+            "//tmp/x",
+            "/opt/../tmp/x",
+            "~/a/../b",
+            "~/a;b",
+            "~/a b",
+            "~/",
+            "~",
+            "relative/dir",
+            "~/./x",
+            "~/a//b",
+            "~/$HOME",
+            "~/$(id)",
+            "~/`id`",
+            "~/a\nb",
+            "~/a\0b",
+            "~root/x",
+            "~/\u{ff0f}x",
+            "/run/user/",
+            "~/ä",
+            "",
+        ] {
+            assert!(!valid_install_dir(bad), "{bad:?} must be refused");
+            let text = format!("[remote]\ninstall_dir = {}\n", toml::Value::from(bad));
+            let (_d, p) = user(&text);
+            let (s, w) = Settings::load(Some(&p));
+            assert_eq!(s.remote.install_dir, DEFAULT_INSTALL_DIR, "{bad:?}");
+            match w.as_slice() {
+                [ConfigWarning::InvalidValue { key, message, .. }] => {
+                    assert_eq!(key, "remote.install_dir");
+                    assert_eq!(message, INSTALL_DIR_RULE);
+                }
+                other => panic!("{bad:?}: {other:?}"),
+            }
+        }
+        let long = format!("~/{}", "a".repeat(INSTALL_DIR_MAX));
+        assert!(!valid_install_dir(&long));
+        assert!(valid_install_dir(&format!(
+            "~/{}",
+            "a".repeat(INSTALL_DIR_MAX - 2)
+        )));
+    }
+
+    #[test]
+    fn remote_install_dir_accepted_values() {
+        for good in [
+            "~/.vr-ide-server",
+            "~/tools/vr",
+            "~/tools/vr/",
+            "/opt/vr-ide",
+            "/srv/u_1/vr.d",
+            "/tmpx/vr",
+            "/run/users/vr",
+        ] {
+            assert!(valid_install_dir(good), "{good:?} must be accepted");
+        }
+    }
+
+    #[test]
+    fn remote_unknown_key_in_the_table_is_refused() {
+        let (_d, p) = user("[remote]\ninstal_dir = \"~/x\"\n");
+        let (s, w) = Settings::load(Some(&p));
+        assert_eq!(s.remote, RemoteSettings::default());
+        assert_eq!(w.len(), 1, "{w:?}");
+    }
+}
+
+#[cfg(test)]
+mod remote_keys_tests {
+    use super::*;
+
+    fn load(text: &str) -> (Settings, Vec<ConfigWarning>) {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("settings.toml");
+        std::fs::write(&p, text).unwrap();
+        Settings::load(Some(&p))
+    }
+
+    #[test]
+    fn bad_install_dir_does_not_undo_a_valid_helper_download() {
+        let (s, w) = load("[remote]\ninstall_dir = \"/tmp/x\"\nhelper_download = false\n");
+        assert!(!s.remote.helper_download);
+        assert_eq!(s.remote.install_dir, DEFAULT_INSTALL_DIR);
+        assert_eq!(w.len(), 1, "{w:?}");
+    }
+
+    #[test]
+    fn unknown_sibling_key_does_not_lose_a_valid_install_dir() {
+        let (s, w) =
+            load("[remote]\ninstal = 1\ninstall_dir = \"/srv/me/vr\"\nhelper_download = false\n");
+        assert_eq!(s.remote.install_dir, "/srv/me/vr");
+        assert!(!s.remote.helper_download);
+        assert!(
+            matches!(&w[..], [ConfigWarning::UnknownSetting { key, .. }] if key == "remote.instal"),
+            "{w:?}"
+        );
+    }
+
+    #[test]
+    fn wrong_type_in_one_key_keeps_the_other() {
+        let (s, w) = load("[remote]\nhelper_download = \"no\"\ninstall_dir = \"/srv/me/vr\"\n");
+        assert!(s.remote.helper_download);
+        assert_eq!(s.remote.install_dir, "/srv/me/vr");
+        assert_eq!(w.len(), 1, "{w:?}");
+    }
+
+    #[test]
+    fn remote_that_is_not_a_table_warns_and_keeps_defaults() {
+        let (s, w) = load("remote = 3\n");
+        assert_eq!(s.remote, RemoteSettings::default());
+        assert_eq!(w.len(), 1, "{w:?}");
     }
 }
