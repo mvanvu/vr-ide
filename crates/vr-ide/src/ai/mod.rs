@@ -348,8 +348,9 @@ pub struct AiPanel {
     pub(crate) restore_kept: Vec<team_start::Reopen>,
     /// The team view of the session file while saved team tabs wait for their copy check
     /// (AC-O9): reopened once none waits, so the tab they add does not move the panel off it,
-    /// and kept in the session file meanwhile ([`restore::capture_view`]).
-    pub(crate) restore_view: Option<crate::session::TeamView>,
+    /// and kept in the session file meanwhile ([`restore::capture_view`]). Dropped when the
+    /// user moves the panel or the focus first.
+    pub(crate) restore_view: Option<restore::HeldView>,
     /// The server's AI tools as last asked (an SSH workspace, R25).
     pub(crate) remote_tools: remote::Lookup,
 }

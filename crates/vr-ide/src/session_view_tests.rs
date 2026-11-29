@@ -210,6 +210,8 @@ fn launch_with_team(t: &Tree) -> App {
     let team_state = base.join("team-state");
     if !bin.exists() {
         std::fs::create_dir(&bin).unwrap();
+    }
+    if !team_state.exists() {
         // vr-ide makes its state folder 0700; a group-writable one is refused (SEC-T2).
         std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700)
             .create(&team_state)
@@ -334,4 +336,82 @@ fn session_view_agent_round_trips_without_a_team_tab() {
     );
     quit(app);
     assert!(saved(&t).contains(&format!("task = \"{id}\"")));
+}
+
+/// A session file with a team tab and the Agent view on `P2-1` (the fixture's first task).
+fn team_session_with_agent_view(t: &Tree) {
+    write_session(
+        t,
+        &format!(
+            "roots = [\"{0}\"]\n[ai]\nshown = true\n[[ai.sessions]]\ntool = \"claude\"\n\
+             folder = \"{0}\"\nlabel = \"team\"\nkind = \"team\"\n[view]\nkind = \"agent\"\n\
+             task = \"P2-1\"\n",
+            t.repo.display()
+        ),
+    );
+}
+
+/// QC D3 review: a team tab whose copy check is refused is not reopened, and the held view is
+/// released then (shown on the panel as it is), never held for ever.
+#[test]
+fn session_view_held_for_a_refused_team_tab_is_released() {
+    let t = tree(true);
+    team_session_with_agent_view(&t);
+    let base = t.state.parent().unwrap();
+    let elsewhere = base.join("elsewhere");
+    std::fs::create_dir(&elsewhere).unwrap();
+    std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700)
+        .create(base.join("team-state"))
+        .unwrap();
+    // An unsafe copy folder: the check refuses it.
+    std::os::unix::fs::symlink(&elsewhere, base.join("team-state/team")).unwrap();
+    let mut app = launch_with_team(&t);
+    assert!(app.ai.restore_view.is_some(), "held while the check runs");
+    settle(&mut app);
+    assert!(app.ai.sessions.is_empty(), "{:?}", texts(&app));
+    assert!(app.ai.restore_view.is_none());
+    assert!(board_tab::shown(&app), "{:?}", texts(&app));
+    let pane = app.ai.board.as_ref().unwrap().agent.as_ref().unwrap();
+    assert_eq!(pane.task, "P2-1");
+    quit(app);
+    let body = saved(&t);
+    assert!(body.contains("task = \"P2-1\""), "{body}");
+    assert!(!body.contains("kind = \"team\""), "{body}");
+}
+
+/// QC D3 review: the user moves the focus during the wait: their pick stands, the held view is
+/// dropped (not saved, not opened over the panel later).
+#[test]
+fn session_view_held_is_dropped_when_the_user_moves_on_during_the_wait() {
+    let t = tree(true);
+    team_session_with_agent_view(&t);
+    let mut app = launch_with_team(&t);
+    assert!(app.ai.restore_view.is_some());
+    assert_ne!(app.focus, crate::app::Focus::Explorer);
+    app.focus = crate::app::Focus::Explorer;
+    assert_eq!(crate::ai::restore::capture_view(&app), None);
+    settle(&mut app);
+    assert_eq!(app.ai.sessions.len(), 1, "{:?}", texts(&app));
+    assert!(app.ai.restore_view.is_none());
+    assert!(app.ai.board.is_none());
+    assert_eq!(app.focus, crate::app::Focus::Explorer);
+    quit(app);
+    let body = saved(&t);
+    assert!(!body.contains("[view]"), "{body}");
+}
+
+/// QC D3 review: a view the user opens during the wait stays theirs: the saved Agent pane is
+/// not put over it.
+#[test]
+fn session_view_held_never_overrides_a_view_the_user_opened() {
+    let t = tree(true);
+    team_session_with_agent_view(&t);
+    let mut app = launch_with_team(&t);
+    board_tab::show(&mut app);
+    settle(&mut app);
+    assert!(app.ai.restore_view.is_none());
+    assert!(
+        app.ai.board.as_ref().is_none_or(|b| b.agent.is_none()),
+        "the saved Agent pane was put over the user's view"
+    );
 }
