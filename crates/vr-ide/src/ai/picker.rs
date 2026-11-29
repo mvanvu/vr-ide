@@ -110,6 +110,9 @@ pub struct Picker {
     pub checked: Option<Instant>,
     /// The rows were read while the login shell's `PATH` was not known yet (A5).
     pub path_pending: bool,
+    /// Opened by "AI: Start Team": only claude is listed, and the choice starts the team
+    /// (a new conversation, no second step).
+    pub team: bool,
 }
 
 /// The name field of `+ Add account…`: what is typed and why Enter refused it.
@@ -138,6 +141,17 @@ impl Picker {
         prefer: Option<(&str, Option<&str>)>,
         back: Option<usize>,
     ) -> Picker {
+        Picker::build_for(app, folder, prefer, back, false)
+    }
+
+    /// [`Picker::build`]; `team`: the team picker, which lists only claude.
+    pub fn build_for(
+        app: &App,
+        folder: PathBuf,
+        prefer: Option<(&str, Option<&str>)>,
+        back: Option<usize>,
+        team: bool,
+    ) -> Picker {
         // Taken before the rows are read: a change made meanwhile is seen by the next [`sync`].
         let stamp = store_stamp(app.ai.state_dir.as_deref());
         // Never waits for the login shell: while it is read the rows come from vr-ide's own
@@ -146,6 +160,9 @@ impl Picker {
         let mut rows = Vec::new();
         let mut missing = Vec::new();
         for tool in &app.settings.ai_tools {
+            if team && tool.name != spawn::TEAM_TOOL {
+                continue;
+            }
             if spawn::resolve(&tool.command, path.as_deref()).is_none() {
                 missing.push(tool.name.clone());
                 continue;
@@ -227,6 +244,7 @@ impl Picker {
             stamp,
             checked: None,
             path_pending,
+            team,
         }
     }
 
@@ -341,7 +359,7 @@ pub fn sync(app: &mut App, now: Instant) -> bool {
     let Some(old) = app.ai.picker.take() else {
         return false;
     };
-    let mut new = Picker::build(app, old.folder.clone(), None, old.back);
+    let mut new = Picker::build_for(app, old.folder.clone(), None, old.back, old.team);
     let same = |r: &Row| match (r, old.rows.get(old.selected)) {
         (
             Row::Choice { tool, account, .. },

@@ -96,6 +96,8 @@ fn registry_has_the_phase_1_commands_once() {
         "keymap",
         "keys",
         "ssh",
+        // T4a.
+        "team",
     ];
     let names: Vec<&str> = SLASH_COMMANDS.iter().map(|c| c.name).collect();
     for w in want {
@@ -164,7 +166,10 @@ fn slash_lists_matching_commands_with_arguments_and_descriptions() {
     assert_eq!(p.items[0].detail, SLASH_COMMANDS[0].description);
     assert!(p.items.iter().all(|i| i.keys.is_empty()));
     typ(&mut app, "te");
-    assert_eq!(titles(&app), ["/term right", "/term bottom",]);
+    assert_eq!(
+        titles(&app),
+        ["/term right", "/term bottom", "/team [@account]"]
+    );
     typ(&mut app, "rm b");
     assert_eq!(titles(&app), ["/term bottom"]);
 }

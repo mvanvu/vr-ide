@@ -19,6 +19,7 @@ pub mod spawn;
 pub mod switch;
 pub mod tab_menu;
 pub mod team;
+pub mod team_start;
 pub mod usage;
 
 use std::ffi::OsString;
@@ -83,6 +84,11 @@ pub const COMMANDS: &[CommandSpec] = &[
         name: "ai.close",
         title: "AI: Close Session",
         run: close_cmd,
+    },
+    CommandSpec {
+        name: "ai.start_team",
+        title: "AI: Start Team",
+        run: team_start::command,
     },
 ];
 
@@ -311,6 +317,8 @@ pub struct AiPanel {
     /// off the UI thread or the nested-folder question is open (AC-8); started by
     /// [`roots_changed`] once that folder is a root.
     pub(crate) pending_add: Option<PendingAdd>,
+    /// An "AI: Start Team" waiting for its copy check ([`team_start::poll`]).
+    pub(crate) team_start: Option<team_start::Pending>,
 }
 
 /// What `+ Add folder…` starts once its folder is added.
@@ -320,6 +328,8 @@ pub(crate) struct PendingAdd {
     pub account: Option<String>,
     /// The folder picked, as the picker gave it (links not resolved).
     pub picked: PathBuf,
+    /// Started from the team picker: a team start.
+    pub team: bool,
 }
 
 impl AiPanel {
@@ -356,6 +366,7 @@ impl AiPanel {
             menu: None,
             account_usage: Default::default(),
             pending_add: None,
+            team_start: None,
         }
     }
 
@@ -835,6 +846,19 @@ pub(crate) fn spawn_started(
     root: &Path,
     name: Option<String>,
 ) -> Result<(), String> {
+    spawn_kind(app, tool, account, start, root, name, spawn::Kind::Ordinary)
+}
+
+/// [`spawn_started`] for a session of `kind` (a team session: "AI: Start Team").
+pub(crate) fn spawn_kind(
+    app: &mut App,
+    tool: &AiTool,
+    account: Option<String>,
+    start: spawn::Start<'_>,
+    root: &Path,
+    name: Option<String>,
+    kind: spawn::Kind<'_>,
+) -> Result<(), String> {
     let mode = start.mode();
     // Before the hold: a first migration needs the account to itself (SEC-20).
     let shared = share_history(app, &tool.name, account.as_deref());
@@ -849,7 +873,7 @@ pub(crate) fn spawn_started(
     // The tracker's start time must precede the program's first write (SEC-9).
     let tracker = review::start(app, root);
     let (tab_term, program, output, usage_files) =
-        start_program(app, tool, account.as_deref(), start, root)?;
+        start_program(app, tool, account.as_deref(), start, root, kind)?;
     let mut session = AiSession::new(
         TermTab::new(tab_term, program, output),
         &tool.name,
@@ -915,6 +939,7 @@ fn start_program(
     account: Option<&str>,
     start: spawn::Start<'_>,
     root: &Path,
+    kind: spawn::Kind<'_>,
 ) -> Result<Started, String> {
     let path = agent_path(app);
     let program = spawn::resolve(&tool.command, path.as_deref())
@@ -927,6 +952,8 @@ fn start_program(
         }
     };
     let mut args: Vec<OsString> = words.into_iter().map(OsString::from).collect();
+    // SEC-T8, SEC-T10..12: `--plugin-dir <dir>` and the first prompt of a team session only.
+    spawn::kind_args(&tool.name, kind, start, &mut args);
     // SEC-22, SEC-32: two argv elements, before the tool's own arguments.
     let usage_files = usage_files(app, tool);
     if let Some(f) = &usage_files {
@@ -1070,6 +1097,8 @@ fn picker_enter(app: &mut App) {
         app.dirty = true;
         return;
     }
+    // The team picker lists only claude and always starts a new conversation (SEC-T11).
+    let team = p.team;
     let (tool, account, mode) = if let Some(s) = &p.second {
         (s.tool.clone(), s.account.clone(), s.modes[s.selected])
     } else if let Some(f) = &p.folders {
@@ -1079,7 +1108,7 @@ fn picker_enter(app: &mut App) {
             return;
         };
         p.folder = folder;
-        if !new_only && open_second(app, &tool, &account) {
+        if !new_only && !team && open_second(app, &tool, &account) {
             return;
         }
         (tool, account, StartMode::New)
@@ -1091,14 +1120,15 @@ fn picker_enter(app: &mut App) {
         // Two or more workspace folders, or none: the folder comes next (AC-5, D3).
         if picker::asks_folder(app) {
             let start = start_folder(app);
-            let step = picker::FolderStep::build(app, &tool, account.as_deref(), &start);
+            let mut step = picker::FolderStep::build(app, &tool, account.as_deref(), &start);
+            step.new_only = team;
             if let Some(p) = &mut app.ai.picker {
                 p.folders = Some(step);
             }
             app.dirty = true;
             return;
         }
-        if open_second(app, &tool, &account) {
+        if !team && open_second(app, &tool, &account) {
             return;
         }
         (tool, account, StartMode::New)
@@ -1106,6 +1136,10 @@ fn picker_enter(app: &mut App) {
     let Some(folder) = app.ai.picker.as_ref().map(|p| p.folder.clone()) else {
         return;
     };
+    if team {
+        team_start::launch(app, account, folder);
+        return;
+    }
     let started =
         find_tool(app, &tool).and_then(|t| spawn_session(app, &t, account, mode, &folder, None));
     match started {
@@ -1159,12 +1193,14 @@ pub(crate) fn add_folder_picked(
     account: Option<String>,
     picked: PathBuf,
 ) {
+    // The picker stays open under the folder popup: a team picker adds a team start.
+    let team = app.ai.picker.as_ref().is_some_and(|p| p.team);
     match app.add_root_checked(&picked) {
         Some(Ok(id)) => {
             let Some(root) = app.workspace.get(id).map(|r| r.path.clone()) else {
                 return;
             };
-            start_new_in(app, &tool, account, &root);
+            start_new_in(app, &tool, account, &root, team);
         }
         Some(Err(e)) => app.error(format!("AI: Add Folder: {e}")),
         None => {
@@ -1172,6 +1208,7 @@ pub(crate) fn add_folder_picked(
                 tool,
                 account,
                 picked,
+                team,
             })
         }
     }
@@ -1195,7 +1232,7 @@ pub(crate) fn roots_changed(app: &mut App) {
         .find(|r| r.path == wait.picked || canon.as_ref() == Some(&r.path))
         .map(|r| r.path.clone());
     if let Some(root) = root {
-        start_new_in(app, &wait.tool, wait.account, &root);
+        start_new_in(app, &wait.tool, wait.account, &root, wait.team);
     }
 }
 
@@ -1228,8 +1265,13 @@ fn refresh_folder_step(app: &mut App) {
     app.dirty = true;
 }
 
-/// A New session of `tool` on `account` in `root`, in place of the picker.
-fn start_new_in(app: &mut App, tool: &str, account: Option<String>, root: &Path) {
+/// A New session of `tool` on `account` in `root`, in place of the picker; `team`: a team
+/// start (its copy is checked first, [`team_start::launch`]).
+fn start_new_in(app: &mut App, tool: &str, account: Option<String>, root: &Path, team: bool) {
+    if team {
+        team_start::launch(app, account, root.to_path_buf());
+        return;
+    }
     let started = find_tool(app, tool)
         .and_then(|t| spawn_session(app, &t, account, StartMode::New, root, None));
     match started {
@@ -1290,7 +1332,16 @@ fn restart(app: &mut App) {
         };
         let unknown = start == spawn::Start::Mode(StartMode::New)
             && (fresh || spawn::new_without_id(&tool, with_accounts));
-        start_program(app, &tool, account.as_deref(), start, &root).map(|r| {
+        // TODO(T4b): a team tab restarts as a team session (Enter-restart, fresh restart).
+        start_program(
+            app,
+            &tool,
+            account.as_deref(),
+            start,
+            &root,
+            spawn::Kind::Ordinary,
+        )
+        .map(|r| {
             let by_id = matches!(start, spawn::Start::Id(_));
             (r, start.mode(), by_id, unknown)
         })
@@ -1667,7 +1718,7 @@ fn rebuild_picker(app: &mut App) {
         picker::Row::Header { .. } => None,
     });
     let prefer = tool.as_deref().map(|t| (t, None));
-    let picker = Picker::build(app, old.folder, prefer, old.back);
+    let picker = Picker::build_for(app, old.folder, prefer, old.back, old.team);
     app.ai.picker = Some(picker);
     app.dirty = true;
 }

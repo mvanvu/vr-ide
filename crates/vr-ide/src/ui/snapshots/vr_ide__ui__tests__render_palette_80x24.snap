@@ -16,7 +16,7 @@ expression: t.backend()
 "    │ Search in Workspace Folder  search.workspace_folder     ctrl+shift+f │    "
 "    │ Search: Next Result  search.next_result                              │    "
 "    │ Search: Previous Result  search.prev_result                          │    "
-"    │ Explorer: Search in Folder  explorer.search_folder                   │    "
+"    │ AI: Start Team  ai.start_team                                        │    "
 "    └──────────────────────────────────────────────────────────────────────┘    "
 "                                                                                "
 "                                                                                "

@@ -83,6 +83,48 @@ impl Start<'_> {
     }
 }
 
+/// The only `ai_tools` entry a team session runs on (SEC-T12).
+pub const TEAM_TOOL: &str = "claude";
+
+/// The first prompt of a new team conversation: claude's positional prompt, never typed into
+/// the terminal (SEC-T11).
+pub const TEAM_PROMPT: &str = "/vr-team:dev-team";
+
+/// What a session is started as: an ordinary agent, or the team ("AI: Start Team") on the
+/// copy that `team::ensure_locked` has just verified. The caller holds that lock until the
+/// start returns. The path lives only for this start: it is never stored (SEC-T8).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Kind<'a> {
+    #[default]
+    Ordinary,
+    Team {
+        plugin_dir: &'a Path,
+    },
+}
+
+/// `args` (the tool's words for `start`) for a session of `kind`. A team session of claude
+/// gets `--plugin-dir <dir>` as two elements in front (SEC-T8). It gets [`TEAM_PROMPT`] as the
+/// last word only on a new conversation, never on a start by id or a continue (SEC-T11). An
+/// ordinary session (SEC-T10), or any tool not named claude (SEC-T12), keeps `args` as they are.
+pub fn kind_args(tool: &str, kind: Kind<'_>, start: Start<'_>, args: &mut Vec<OsString>) {
+    let Kind::Team { plugin_dir } = kind else {
+        return;
+    };
+    if tool != TEAM_TOOL {
+        return;
+    }
+    args.splice(
+        0..0,
+        [
+            OsString::from("--plugin-dir"),
+            plugin_dir.as_os_str().to_owned(),
+        ],
+    );
+    if start == Start::Mode(StartMode::New) {
+        args.push(OsString::from(TEAM_PROMPT));
+    }
+}
+
 /// The words `tool` resumes one conversation by its id with (the id follows as its own
 /// argument). Fixed per tool like the account variables, never from settings: claude
 /// `--resume <id>`, codex `resume <id>` (its subcommand, codex 0.144.1; SEC-32).

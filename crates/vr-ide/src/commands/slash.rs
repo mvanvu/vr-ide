@@ -245,6 +245,13 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         ai,
     ),
     cmd(
+        "team",
+        "[@account]",
+        ArgKind::OptionalText,
+        "Start the AI team: claude with the team built into vr-ide, in the workspace folder",
+        team,
+    ),
+    cmd(
         "ssh",
         "[ssh args]",
         ArgKind::Ssh,
@@ -1015,6 +1022,12 @@ fn ai(app: &mut App, arg: &str) -> Result<(), String> {
         return crate::ai::usage::show(app, rest);
     }
     crate::ai::open_tool(app, arg)
+}
+
+/// `/team [@account]` is "AI: Start Team" (T4a): the account as for `/ai claude`.
+fn team(app: &mut App, arg: &str) -> Result<(), String> {
+    one_line(app, "team", arg)?;
+    crate::ai::team_start::start(app, arg)
 }
 
 /// The W-1 checks apply: a missing folder, a file or a repeat is refused; a folder nested in

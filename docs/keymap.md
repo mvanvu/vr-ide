@@ -82,6 +82,7 @@ keys back with the panel shown).
 | `ai.revert` | AI: Revert Change | `shift+f5` (same places: asks, then writes the earlier version back; a created file goes to the trash) |
 | `ai.rename` | AI: Rename Session… | (palette; opens `/ai rename `) |
 | `ai.close` | AI: Close Session | (palette, or the tab's `x`; asks "Close session?" first while the agent runs) |
+| `ai.start_team` | AI: Start Team | (palette, or `/team [@account]`; claude with the team built into vr-ide, `--plugin-dir` on a verified copy and `/vr-team:dev-team` as the first prompt of a new conversation) |
 
 On the right the panel takes the editor's full height under the tab bar and
 `terminal_width_percent` (40 % by default, at least 20 columns) of the editor column; drag the

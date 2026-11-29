@@ -906,7 +906,17 @@ fn start(app: &mut App, i: usize, now: Instant) {
             Some(id) => spawn::Start::Id(id),
             None => spawn::Start::Mode(StartMode::New),
         };
-        super::start_program(app, &tool, to.as_deref(), start, &root).map(|r| (r, start.mode()))
+        // TODO(T4b): a team tab keeps its kind here (the resume on the next account keeps
+        // --plugin-dir and does not send the prompt again); T4a starts every switch as ordinary.
+        super::start_program(
+            app,
+            &tool,
+            to.as_deref(),
+            start,
+            &root,
+            spawn::Kind::Ordinary,
+        )
+        .map(|r| (r, start.mode()))
     });
     let s = &mut app.ai.sessions[i];
     let target = usage::account_name(&tool_name, to.as_deref());
