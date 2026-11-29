@@ -739,6 +739,122 @@ mod fs_conformance {
         );
     }
 
+    /// Renames `from` to `to` on the fake helper, which accepts it.
+    fn fake_rename(place: &RemoteFs, f: &mut Fake, from: &str, to: &str) {
+        let (pl, from, to) = (place.clone(), PathBuf::from(from), PathBuf::from(to));
+        let t = thread::spawn(move || pl.rename(&from, &to));
+        let (id, req) = f.req();
+        assert!(matches!(req, Request::Rename { .. }), "{req:?}");
+        f.res(id, Ok(Response::Ok));
+        t.join().unwrap().unwrap();
+    }
+
+    /// Types into `doc` and saves it: the write must expect exactly `token`. With
+    /// `server_changed` the helper reports other bytes there and the save must stop at
+    /// "changed on disk" (SEC-R14); without, the helper accepts and the save must succeed.
+    fn assert_saves_expecting(
+        place: &RemoteFs,
+        f: &mut Fake,
+        mut doc: Document,
+        token: Token,
+        server_changed: bool,
+    ) {
+        type_at_end(&mut doc, "more\n");
+        let pl = place.clone();
+        let saver = thread::spawn(move || pl.save_doc(&mut doc, SaveHow::Checked).map(|_| ()));
+        let (id, req, frames) = take_write(f);
+        assert!(
+            matches!(req, Request::Write { expect: Expect::Token(ref t), .. } if *t == token),
+            "{req:?}"
+        );
+        if server_changed {
+            f.res(id, Err(RpcError::Conflict { current: None }));
+            let (id, req) = f.req();
+            assert!(matches!(req, Request::Hash { .. }), "{req:?}");
+            f.res(id, Ok(Response::Token(token_of(b"changed after\n", 99))));
+            let r = saver.join().unwrap();
+            assert!(matches!(r, Err(DocError::ChangedOnDisk)), "{r:?}");
+        } else {
+            let written = token_of(&frames.concat(), 98);
+            f.res(id, Ok(Response::Written { token: written }));
+            saver.join().unwrap().unwrap();
+        }
+    }
+
+    #[test]
+    fn save_after_a_rename_expects_the_version_known_for_the_old_path() {
+        let (place, mut f) = fake();
+        let (mut doc, token) = open_fake_doc(&place, &mut f, "/w/a.txt", b"v1\n");
+        fake_rename(&place, &mut f, "/w/a.txt", "/w/b.txt");
+        doc.path = Some(PathBuf::from("/w/b.txt"));
+        assert_saves_expecting(&place, &mut f, doc, token, false);
+    }
+
+    #[test]
+    fn save_after_a_rename_still_asks_when_the_server_file_changed_since() {
+        let (place, mut f) = fake();
+        let (mut doc, token) = open_fake_doc(&place, &mut f, "/w/a.txt", b"v1\n");
+        fake_rename(&place, &mut f, "/w/a.txt", "/w/b.txt");
+        doc.path = Some(PathBuf::from("/w/b.txt"));
+        assert_saves_expecting(&place, &mut f, doc, token, true);
+    }
+
+    #[test]
+    fn save_after_a_folder_move_expects_the_version_of_the_file_inside() {
+        let (place, mut f) = fake();
+        let (mut inside, t1) = open_fake_doc(&place, &mut f, "/w/d/a.txt", b"v1\n");
+        // A sibling whose name only starts like the folder's keeps its own entry.
+        let (sibling, t2) = open_fake_doc(&place, &mut f, "/w/dd/c.txt", b"other\n");
+        fake_rename(&place, &mut f, "/w/d", "/w/e");
+        inside.path = Some(PathBuf::from("/w/e/a.txt"));
+        assert_saves_expecting(&place, &mut f, inside, t1, false);
+        assert_saves_expecting(&place, &mut f, sibling, t2, false);
+    }
+
+    #[test]
+    fn save_after_move_to_expects_the_version_known_for_the_old_path() {
+        let (place, mut f) = fake();
+        let (mut doc, token) = open_fake_doc(&place, &mut f, "/w/a.txt", b"v1\n");
+        let pl = place.clone();
+        let t = thread::spawn(move || pl.move_to(Path::new("/w/a.txt"), Path::new("/w/d")));
+        let (id, req) = f.req();
+        assert!(matches!(req, Request::Stat { .. }), "{req:?}");
+        f.res(
+            id,
+            Ok(Response::Stat(FileStat {
+                kind: EntryKind::Dir,
+                stamp: stamp(1, 1),
+            })),
+        );
+        let (id, req) = f.req();
+        assert!(matches!(req, Request::Rename { .. }), "{req:?}");
+        f.res(id, Ok(Response::Ok));
+        let to = t.join().unwrap().unwrap();
+        assert_eq!(to, Path::new("/w/d/a.txt"));
+        doc.path = Some(to);
+        assert_saves_expecting(&place, &mut f, doc, token, false);
+    }
+
+    #[test]
+    fn rename_onto_its_own_path_keeps_the_version() {
+        let (place, mut f) = fake();
+        let (doc, token) = open_fake_doc(&place, &mut f, "/w/a.txt", b"v1\n");
+        fake_rename(&place, &mut f, "/w/a.txt", "/w/a.txt");
+        assert_saves_expecting(&place, &mut f, doc, token, false);
+    }
+
+    #[test]
+    fn failed_rename_keeps_the_version_of_the_old_path() {
+        let (place, mut f) = fake();
+        let (doc, token) = open_fake_doc(&place, &mut f, "/w/a.txt", b"v1\n");
+        let pl = place.clone();
+        let t = thread::spawn(move || pl.rename(Path::new("/w/a.txt"), Path::new("/w/b.txt")));
+        let (id, _) = f.req();
+        f.res(id, Err(RpcError::Exists));
+        assert!(t.join().unwrap().is_err());
+        assert_saves_expecting(&place, &mut f, doc, token, false);
+    }
+
     #[test]
     fn read_through_an_outside_link_needs_consent_and_the_target_never_reaches_debug() {
         let (place, mut f) = fake();
