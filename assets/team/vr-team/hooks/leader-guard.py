@@ -803,13 +803,287 @@ def cd_denied(data):
     return bool(LEADER_CD.search(strip_data(command)))
 
 
-def bash_denied(data):
-    command = (data.get('tool_input') or {}).get('command') or ''
-    if '.vr-team' in command:
+# Leader Bash writes (SEC-T13): the files a command writes must all sit under ALLOWED_DIRS (or outside any work
+# tree, like edit_denied); a write whose target cannot be read counts as a project write. Naming `.vr-team`
+# somewhere in the command proves nothing about where it writes.
+GIT_TREE_WRITES = re.compile(r"\bgit\s+(checkout\s+--|restore\s+(?!--staged)|stash\b|apply\b)")
+SHELL_PROGRAMS = ('sh', 'bash', 'zsh', 'dash', 'ksh')
+INTERPRETER = re.compile(r"(python[\d.]*|perl|node|nodejs|ruby|php|deno|bun)\Z")
+# Inline interpreter code that may write, delete or run other programs; reads (`open(p)`, `json.load`) pass.
+INLINE_WRITES = re.compile(
+    r"\.write\(|\bopen\([^)]*['\"][wax]\+?b?['\"]|\bmode\s*=\s*['\"][wax]"
+    r"|\.(?:write_text|write_bytes|unlink|rmdir|mkdir|touch|rename|symlink_to|hardlink_to|chmod)\("
+    r"|\bos\.(?:remove|unlink|rename|replace|renames|rmdir|removedirs|mkdir|makedirs|symlink|link|truncate|chmod"
+    r"|chown|system|popen|exec\w*|spawn\w*|fork|open|write)\b|\bshutil\.(?!which\b|disk_usage\b|get_terminal_size\b)\w"
+    r"|\bsubprocess\b|\bchild_process\b|\b(?:execSync|spawnSync|execFileSync)\b"
+    r"|\bfs\w*\.(?:write|append|rm|unlink|rename|mkdir|copy|cp|createWriteStream|symlink|truncate|chmod)"
+    r"|\b(?:File|FileUtils|Dir|IO)\.(?:write|open|delete|unlink|rename|mkdir|rm|cp|mv|touch|binwrite|symlink)")
+# perl / ruby builtins and command quotes, read only in perl or ruby code (`system` is a plain word in python).
+SCRIPT_WRITES = re.compile(
+    r"\bopen\s*\(?\s*(?:my\s+)?[\w$]*\s*,?\s*['\"]\s*\+?[>|]|\b(?:unlink|rename|mkdir|rmdir|system|exec|symlink"
+    r"|link|truncate|chmod|chown|utime)\b|`|\bqx\b|\bsyswrite\b")
+
+
+def _code_writes(program, code):
+    program = os.path.basename(program)
+    return bool(INLINE_WRITES.search(code) or (re.match(r"perl|ruby", program) and SCRIPT_WRITES.search(code)))
+
+
+WRITE_PROGRAMS = ('tee', 'cp', 'mv', 'ln', 'install', 'rsync', 'dd', 'truncate', 'touch', 'mkdir', 'rm', 'rmdir',
+                  'unlink', 'shred', 'chmod', 'chown', 'chgrp', 'patch', 'unzip', 'tar', 'sed', 'perl', 'curl',
+                  'wget') + SHELL_PROGRAMS
+# A line the lexer cannot read is a write when it shows any write shape.
+WRITE_SHAPE = re.compile(r">|\b(?:" + '|'.join(WRITE_PROGRAMS) + r"|python[\d.]*|node|ruby|php|eval|xargs|find)\b")
+OPTION_VALUES = {'truncate': ('-s', '-r', '--size', '--reference'), 'touch': ('-d', '-t', '-r', '--date', '--reference'),
+                 'mkdir': ('-m', '--mode'), 'install': ('-m', '-o', '-g', '-S', '--mode', '--owner', '--group'),
+                 'rm': (), 'rmdir': (), 'unlink': (), 'shred': ('-n', '-s', '--iterations', '--size'),
+                 'chmod': ('--reference',), 'chown': ('--reference', '--from'), 'chgrp': ('--reference',)}
+DEVICE_TARGET = re.compile(r"/dev/(?:null|stdout|stderr|tty|fd/\d+)\Z")
+TEAM_VAR_TARGET = re.compile(r"[\"']?\$(?:\{(TEAM_WS|TEAM_STATE)\}|(TEAM_WS|TEAM_STATE)\b)")
+
+
+def _plain_args(base, args):
+    """Operands of a file program, its options (and the values they take) left out."""
+    takes, out, i = OPTION_VALUES.get(base, ()), [], 0
+    while i < len(args):
+        tok = args[i]
+        if tok == '--':
+            return out + args[i + 1:]
+        if tok.startswith('-') and tok != '-':
+            i += 2 if tok in takes else 1
+            continue
+        out.append(tok)
+        i += 1
+    return out
+
+
+def _logical_lines(text):
+    """`text` split at the newlines outside quotes and comments (a quoted note may span lines)."""
+    lines, cur, quote, i, n = [], [], None, 0, len(text)
+    while i < n:
+        ch = text[i]
+        if quote:
+            if ch == '\\' and quote == '"' and i + 1 < n:
+                cur.append(text[i:i + 2])
+                i += 2
+                continue
+            if ch == quote:
+                quote = None
+        elif ch == '\\' and i + 1 < n:
+            cur.append(text[i:i + 2])
+            i += 2
+            continue
+        elif ch in '\'"':
+            quote = ch
+        elif ch == '#' and (not cur or cur[-1][-1:] in (' ', '\t', ';', '&', '|', '(')):
+            end = text.find('\n', i)
+            i = n if end < 0 else end
+            continue
+        elif ch == '\n':
+            lines.append(''.join(cur))
+            cur = []
+            i += 1
+            continue
+        cur.append(ch)
+        i += 1
+    lines.append(''.join(cur))
+    return lines
+
+
+def _strip_heredocs(command):
+    """(command, unknown): heredoc bodies that are data dropped (a `$(...)` an unquoted body runs kept), bodies a
+    shell runs kept as lines, bodies an interpreter runs dropped and `unknown` set when that code may write."""
+    unknown = []
+
+    def body(match):
+        line_head = command[command.rfind('\n', 0, match.start()) + 1:match.start()]
+        word = _command_word(line_head)
+        runs = RUNS_TEXT.search(line_head + match.group(4))
+        runner = os.path.basename(runs.group(0).split()[-1].lstrip('|$(;&')) if runs else ''
+        if word in SHELL_PROGRAMS + ('eval', 'source', 'xargs', 'ssh') or (runs and not INTERPRETER.match(runner)):
+            return match.group(0)  # the shell runs the body: its lines are read as commands
+        text = match.group(5)
+        if INTERPRETER.match(word) or runs:
+            if _code_writes(runner or word, text):
+                unknown.append(word)
+            return match.group(1) + match.group(4) + '\n' + match.group(6)
+        kept = ''
+        if not match.group(2) and ('$(' in text or '`' in text):
+            kept = '\n'.join('$(' + b + ')' for b in _split_substitutions(text)[1]) + '\n'
+        return match.group(1) + match.group(4) + '\n' + kept + match.group(6)
+    return SUBST_HEREDOC.sub(body, command), bool(unknown)
+
+
+def _inline_code(words):
+    """The code strings an interpreter call runs (`-c`, `-e`, `--eval`, `-p`, `-r`), else []."""
+    code = []
+    for j, tok in enumerate(words[1:-1], 1):
+        if re.fullmatch(r"-[A-Za-z]*[ceEpr]|--eval|--print|--command", tok):
+            code.append(words[j + 1])
+    return code
+
+
+def _segment_writes(words):
+    """(targets, unknown) of one simple command (program word first)."""
+    base, args = os.path.basename(words[0]), words[1:]
+    plain = [a for a in args if not a.startswith('-')]
+    if base == 'tee':
+        return plain, False
+    if base in COPY_PROGRAMS:
+        if base == 'install' and any(a in ('-d', '--directory') for a in args):
+            return _plain_args(base, args), False
+        named = [args[j + 1] for j, a in enumerate(args[:-1]) if a in ('-t', '--target-directory')]
+        named += [a.split('=', 1)[1] for a in args if a.startswith('--target-directory=')]
+        return named or _plain_args(base, args)[-1:], False
+    if base == 'dd':
+        return [a[3:] for a in args if a.startswith('of=')], False
+    if base in ('truncate', 'touch', 'mkdir', 'rm', 'rmdir', 'unlink', 'shred'):
+        return _plain_args(base, args), False
+    if base in ('chmod', 'chown', 'chgrp'):
+        return _plain_args(base, args)[1:], False
+    if base in ('patch', 'unzip'):
+        return [], True
+    if base == 'tar':
+        first = args[0] if args else ''
+        return [], bool(re.match(r"-?[A-Za-z]*[xcru]", first) or any(
+            a.startswith(('--extract', '--create', '--append', '--update', '--get')) for a in args))
+    if base == 'curl':
+        out = [args[j + 1] for j, a in enumerate(args[:-1]) if a in ('-o', '--output')]
+        out += [a.split('=', 1)[1] for a in args if a.startswith('--output=')]
+        remote = any(a in ('-O', '--remote-name', '--remote-name-all') or re.fullmatch(r"-[A-Za-z]*O", a) for a in args)
+        return [t for t in out if t != '-'], remote
+    if base == 'wget':
+        out = [args[j + 1] for j, a in enumerate(args[:-1]) if a in ('-O', '-P', '--directory-prefix')]
+        out += [a.split('=', 1)[1] for a in args if a.startswith(('--output-document=', '--directory-prefix='))]
+        stdout = any(re.fullmatch(r"-[A-Za-z]*O-", a) for a in args) or '-' in out
+        return [t for t in out if t != '-'], not out and not stdout
+    if base in ('sed', 'perl') and _in_place_files(words):
+        return _in_place_files(words), False
+    if base in SHELL_PROGRAMS:
+        targets, unknown = [], False
+        for j, tok in enumerate(args[:-1]):
+            if re.fullmatch(r"-[A-Za-z]*c", tok):
+                (more, moved), bad = _leader_writes(args[j + 1], 1)
+                targets, unknown = targets + more, unknown or bad or moved
+        # `bash script.sh` runs a file the guard cannot read, like any other program; `bash -s` reads stdin
+        return targets, unknown
+    if base == 'eval':
+        (more, moved), bad = _leader_writes(' '.join(args), 1)
+        return more, bad or moved
+    if INTERPRETER.match(base):
+        return [], any(_code_writes(base, c) for c in _inline_code(words))
+    if base == 'xargs' or base == 'find':
+        if base == 'find' and any(a in ('-delete', '-fprint', '-fprintf', '-fls') for a in args):
+            return [], True
+        starts = range(len(args)) if base == 'xargs' else [j + 1 for j, a in enumerate(args) if a in ('-exec', '-execdir', '-ok', '-okdir')]
+        for j in starts:
+            if j < len(args) and not args[j].startswith('-'):
+                prog = os.path.basename(args[j])
+                return [], prog in WRITE_PROGRAMS or prog == 'eval' or bool(INTERPRETER.match(prog))
+        return [], False
+    return [], False
+
+
+def _leader_writes(command, depth=0):
+    """((targets, cd), unknown): the files a leader Bash command writes, also inside `$(...)`, backticks and
+    `bash -c` code; `cd` is True when the command changes directory (relative targets then cannot be placed);
+    `unknown` is True for a write whose target cannot be read."""
+    if depth > 6:
+        return ([], False), True
+    command = re.sub(r"\\\r?\n", '', command)
+    command, unknown = _strip_heredocs(command)
+    flat, bodies = _split_substitutions(command)
+    targets, cd = [], False
+    for body in bodies:
+        (more, moved), bad = _leader_writes(body, depth + 1)
+        targets, cd, unknown = targets + more, cd or moved, unknown or bad
+    for line in _logical_lines(flat):
+        if not line.strip():
+            continue
+        tokens = _line_tokens(line)
+        if tokens is None:
+            unknown = unknown or bool(WRITE_SHAPE.search(line))
+            continue
+        for i, tok in enumerate(tokens):
+            if tok and set(tok) <= PUNCT and '>' in tok:
+                nxt = tokens[i + 1] if i + 1 < len(tokens) else ''
+                if nxt and set(nxt) <= PUNCT:
+                    continue  # `>(...)` process substitution: its command is read below
+                if tok.endswith('&') and re.fullmatch(r"\d+-?|-", nxt):
+                    continue  # `2>&1`, `>&-`: a descriptor, not a file
+                if not nxt:
+                    unknown = True
+                else:
+                    targets.append(nxt)
+        for seg in _segments(tokens):
+            at = _command_at(seg)
+            if at < 0:
+                unknown = True
+                continue
+            if at >= len(seg):
+                continue
+            words = seg[at:]
+            if os.path.basename(words[0]) in ('cd', 'pushd', 'popd'):
+                cd = True
+                continue
+            more, bad = _segment_writes(words)
+            targets, unknown = targets + more, unknown or bad
+    return (targets, cd), unknown
+
+
+def _work_tree_ok(path, root):
+    """True when a resolved path may be written by the leader: under ALLOWED_DIRS of the run root or of the work
+    tree holding it, or outside every work tree (scratch, `~/.claude`)."""
+    real_root = os.path.realpath(root)
+    if not inside(path, real_root):
+        real_root = git_toplevel(path)
+        if not real_root or inside(path, os.path.realpath(os.path.expanduser('~/.claude'))):
+            return True
+    rel = os.path.relpath(path, real_root)
+    return rel != '.' and rel.split(os.sep, 1)[0] in ALLOWED_DIRS
+
+
+def _leader_target_ok(target, cwd, root, command, cd):
+    if not target:
         return False
-    if BASH_WRITES.search(command):
+    if DEVICE_TARGET.match(target):
         return True
-    return bool(PY_HEREDOC.search(command) and PY_WRITES.search(command))
+    team = TEAM_VAR_TARGET.match(target)
+    if team:
+        name = team.group(1) or team.group(2)
+        rest = target[team.end():].strip("'\"")
+        if re.search(r"(?<![\w$])" + name + r"=", command) or _unread(rest):
+            return False
+        rest = os.path.normpath('.' + rest if rest.startswith('/') else './' + rest) if rest else '.'
+        return rest == '.' or not (rest == '..' or rest.startswith('../'))
+    if TMPDIR_REF.match(target):
+        if TMPDIR_SET.search(command) or not os.environ.get('TMPDIR'):
+            return False
+        target = TMPDIR_REF.sub(lambda _: os.environ['TMPDIR'], target, count=1)
+    if _unread(target):
+        return False
+    target = os.path.expanduser(target)
+    if cd and not os.path.isabs(target):
+        return False
+    words = _brace_words(target)
+    if len(words) > 64:
+        return False
+    return all(_work_tree_ok(os.path.realpath(os.path.join(cwd, w)), root) for w in words)
+
+
+def bash_denied(data, root=None):
+    """A leader Bash command that changes project files: a git verb that rewrites the tree, or any write target
+    (redirect, tee, cp / mv / ln / install destination, in-place sed / perl, touch, mkdir, rm, truncate, dd of=,
+    curl -o, …) outside ALLOWED_DIRS, or a write whose target cannot be read (inline interpreter writes)."""
+    command = (data.get('tool_input') or {}).get('command') or ''
+    if GIT_TREE_WRITES.search(command):
+        return True
+    root = root or find_root(data.get('cwd')) or os.path.abspath(data.get('cwd') or os.getcwd())
+    (targets, cd), unknown = _leader_writes(command)
+    if unknown:
+        return True
+    cwd = os.path.abspath(data.get('cwd') or root)
+    return not all(_leader_target_ok(t, cwd, root, command, cd) for t in targets)
 
 
 def retype_denied(data):
@@ -1897,7 +2171,7 @@ def main():
         return
     if hotfix_active(data):
         return  # the user asked for a hotfix: direct project edits are allowed
-    denied = bash_denied(data) if tool == 'Bash' else edit_denied(data, root)
+    denied = bash_denied(data, root) if tool == 'Bash' else edit_denied(data, root)
     if denied:
         deny(REASON)
 

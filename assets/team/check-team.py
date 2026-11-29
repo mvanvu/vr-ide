@@ -266,6 +266,53 @@ CD_CASES = [
 for command, expected in CD_CASES:
     if guard.cd_denied({"tool_input": {"command": command}}) != expected:
         problem(ROOT / "hooks" / "leader-guard.py", f"leader cd guard should {'deny' if expected else 'allow'}: {command!r}")
+# the leader Bash write check judges each write target, not whether the command names .vr-team (SEC-T13)
+with tempfile.TemporaryDirectory() as write_root:
+    write_root = os.path.realpath(write_root)
+    os.makedirs(os.path.join(write_root, ".vr-team", "workspace"))
+    Path(write_root, ".vr-team", "workspace", "02_tasks.md").write_text("")
+    os.symlink("../src", os.path.join(write_root, ".vr-team", "lnk"))
+    LEADER_WRITE_CASES = [
+        ("cat x .vr-team/a > src/y", True),
+        ("echo hi > .vr-team/workspace/n.md", False),
+        ("printf -- '- 19:00 T1 DONE\\n' >> .vr-team/workspace/02_tasks.md", False),
+        ("cp .vr-team/a src/b", True),
+        ("sed -i s/a/b/ src/x .vr-team/y", True),
+        ("tee .vr-team/a src/b", True),
+        ("cat > .vr-team/workspace/n.md <<'EOF'\n- line > src/x\nrm -rf src\nEOF", False),
+        ("cat >> .vr-team/workspace/n.md <<EOF\n- $(touch src/x) a\nEOF", True),
+        ("grep foo .vr-team/x", False),
+        ("grep foo src/x; git status; cargo test 2>&1 | tail -5", False),
+        ("echo '- note:\ncd x && make' >> .vr-team/workspace/decisions.md", False),
+        ("echo hi > src/y", True),
+        ("echo hi > /dev/null; ls 2>/dev/null", False),
+        ("mv .vr-team/a src/", True),
+        ("touch src/x .vr-team/x", True),
+        ("mkdir -p .vr-team/workspace/qa && truncate -s 0 .vr-team/x", False),
+        ("rm -rf .vr-team/workspace/tmp .vr-team/../src", True),
+        ("dd if=/dev/zero of=src/x", True),
+        ("echo x > .vr-team/lnk/x", True),
+        ("echo x > .vr-team/{a,../src/b}", True),
+        ("echo x > \"$OUT\"", True),
+        ("printf 'a\\n' >> \"$TEAM_WS/02_tasks.md\"", False),
+        ("TEAM_WS=src; echo x > $TEAM_WS/y", True),
+        ("python3 -c \"open('src/x', 'w').write('')\" .vr-team/a", True),
+        ("python3 -c 'import json; print(json.load(open(\".vr-team/x\")))'", False),
+        ("python3 - <<'EOF'\nimport json\nprint(1 > 0)\nEOF", False),
+        ("perl -e 'open(F, \">src/x\")' .vr-team/a", True),
+        ("bash -c 'echo x > src/y' .vr-team/a", True),
+        ("echo x > $(echo src/y)", True),
+        ("( cd .vr-team && echo x > ../src/y )", True),
+        ("ls .vr-team | xargs rm", True),
+        ("git apply .vr-team/workspace/fix.patch", True),
+        ("echo \"a > b\" >> .vr-team/workspace/n.md", False),
+        ("echo 'unclosed > src/x", True),
+    ]
+    for command, expected in LEADER_WRITE_CASES:
+        call = {"tool_input": {"command": command}, "cwd": write_root}
+        if guard.bash_denied(call, write_root) != expected:
+            problem(ROOT / "hooks" / "leader-guard.py",
+                    f"leader Bash write check should {'deny' if expected else 'allow'}: {command!r}")
 
 # 8: leader guard — a new board note line may not start with a time ahead of the clock
 NOW = time.mktime(  # local clock 19:06
