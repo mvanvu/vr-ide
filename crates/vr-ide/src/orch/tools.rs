@@ -5,8 +5,15 @@
 //!   `board_set_status`, `next_ready`, `run_heavy`, `heavy_status` and `ask_user`; a worker gets
 //!   `run_heavy` (cwd forced to its worktree, named commands only), `heavy_status` (its own runs)
 //!   and `ask_leader`. The leader also gets `start_task` and `commit_task` (task worktree and
-//!   scoped commit, `orch/lifecycle.rs`, SEC-O1, SEC-O3). The merge and agent tools are added by
-//!   later rows.
+//!   scoped commit, `orch/lifecycle.rs`, SEC-O1, SEC-O3) and the agent tools `spawn_agent`,
+//!   `agent_status`, `agent_send` and `wait_agents`; a worker also gets `report_done`. The merge
+//!   tools are added by a later row.
+//! - Agents (AC-O6): spawn_agent starts a headless worker (`orch/worker.rs`) and a reader
+//!   thread that folds its stream-json lines (`orch/stream.rs`) into a bounded status: the last
+//!   event summaries (display-safe), the turn result, the exit. A worker whose init event shows
+//!   claude did not load the requested agent is killed and its row blocked; a usage limit is
+//!   sent to the app as an [`AgentEvent`] for the account switch. wait_agents waits at most
+//!   50 s. report_done appends the worker's notes to its file in `$TEAM_WS`.
 //! - Input is data: every argument is checked against the tool's schema plus the ID patterns
 //!   before the call; board text goes into the store as cell text and comes back out of the
 //!   markdown escaped (`board_md::escape_cell`); results are JSON, so no control byte reaches
@@ -37,7 +44,11 @@ use super::lifecycle::{self, Boards, LifecycleError, TaskGit};
 use super::mcp::{CALL_LIMIT, CallCtx, Registry, Role, Tool, ToolResult};
 use super::mcp_proto::{self, ToolSpec};
 use super::sched::{self, Caps, Context, Running};
-use super::store::{self, Access, BoardStore, MAIN_FEATURE, StoreError};
+use super::store::{self, Access, BoardStore, MAIN_FEATURE, ProcStamp, StoreError};
+use super::stream::{self, LimitSignal, Signal};
+use super::worker::{
+    self, Agent, CrateName, Model, SessionId, Start, Worker, WorkerEnv, WorkerExit, WorkerSpec,
+};
 
 /// The longest a call waits for a run or an answer before it returns a handle; below the
 /// server's [`CALL_LIMIT`] so the reply always beats the time-out.
@@ -118,6 +129,10 @@ pub struct ToolEnv {
     asks: AskBook,
     /// Opened on the first lifecycle call (the repo may not be a git repo at all).
     task_git: Mutex<Option<Arc<TaskGit>>>,
+    /// How workers are spawned; set by the runtime once the MCP server runs (spawn_agent is
+    /// refused until then).
+    workers: Mutex<Option<WorkerEnv>>,
+    agents: AgentBook,
 }
 
 impl std::fmt::Debug for ToolEnv {
@@ -148,6 +163,8 @@ impl ToolEnv {
             runs: Mutex::new(Runs::default()),
             asks: AskBook::default(),
             task_git: Mutex::new(None),
+            workers: Mutex::new(None),
+            agents: AgentBook::default(),
         })
     }
 
@@ -261,14 +278,14 @@ fn json_result(v: &Value) -> ToolResult {
 /// Plain text for a question or answer: control, bidi and zero-width characters dropped,
 /// newlines kept.
 fn plain(text: &str, max: usize) -> String {
-    text.chars()
-        .filter(|&c| {
-            c == '\n'
-                || !(c.is_control()
-                    || matches!(c, '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}'))
-        })
-        .take(max)
-        .collect()
+    text.chars().filter(|&c| shown(c)).take(max).collect()
+}
+
+/// A newline, or a character that is neither a control nor bidi / zero-width.
+fn shown(c: char) -> bool {
+    c == '\n'
+        || !(c.is_control()
+            || matches!(c, '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}'))
 }
 
 /// The path with `.` and trailing slashes removed (no file system access).
@@ -345,8 +362,18 @@ fn check_patterns(args: &Value) -> Result<(), String> {
     }
     if let Some(h) = args.get("handle").and_then(Value::as_str)
         && numbered(h, "heavy-").is_none()
+        && numbered(h, AGENT_PREFIX).is_none()
     {
-        return Err("$.handle: expected heavy-<number>".into());
+        return Err("$.handle: expected heavy-<number> or agent-<number>".into());
+    }
+    if let Some(hs) = args.get("handles").and_then(Value::as_array)
+        && (hs.is_empty()
+            || hs.iter().any(|h| {
+                !h.as_str()
+                    .is_some_and(|h| numbered(h, AGENT_PREFIX).is_some())
+            }))
+    {
+        return Err("$.handles: expected agent-<number> each".into());
     }
     if let Some(q) = args.get("check").and_then(Value::as_str)
         && numbered(q, "ask-").is_none()
@@ -1534,6 +1561,643 @@ impl ToolEnv {
     }
 }
 
+// ---------------------------------------------------------------- agents (P2-12b, AC-O6)
+
+/// Handles of spawned workers are `agent-<n>`.
+const AGENT_PREFIX: &str = "agent-";
+/// The longest wait_agents may wait (below the server's [`CALL_LIMIT`]).
+pub const MAX_AGENT_WAIT: Duration = Duration::from_secs(50);
+const MAX_SEND: u64 = 16 * 1024;
+const MAX_SUMMARY: u64 = 2000;
+/// Notes a worker hands over in one report_done (a frame is 1 MiB with JSON escaping).
+const MAX_NOTES: u64 = 256 * 1024;
+const MAX_HANDLES: u64 = 16;
+/// Bytes of a turn's result text agent_status returns (its tail).
+const RESULT_TAIL: usize = 16 * 1024;
+const STDERR_SHOWN: usize = 2 * 1024;
+/// Finished agents whose status stays readable.
+const KEEP_FINISHED_AGENTS: usize = 64;
+/// How long the reader holds the worker between two lines, so agent_send never waits long.
+const PUMP_POLL: Duration = Duration::from_millis(50);
+
+/// Something about a worker the app acts on (P2-14 consumes [`AgentEventKind::Limit`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentEvent {
+    pub handle: String,
+    pub board: String,
+    pub task_id: String,
+    pub agent: Agent,
+    pub session: SessionId,
+    pub kind: AgentEventKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgentEventKind {
+    /// Its account hit a usage limit; resume it by session id on the next account.
+    Limit(LimitSignal),
+    /// claude did not run the requested agent; the worker was killed and its row blocked.
+    AgentMismatch(String),
+    /// The process ended (after any of the above).
+    Ended,
+}
+
+/// What one run reported, folded by the reader thread.
+struct AgentRun {
+    tracker: stream::Tracker,
+    /// User messages written whose turn has not ended yet (the brief counts); input is closed
+    /// when it drops to zero, so claude ends after its last turn.
+    outstanding: u32,
+    exit: Option<WorkerExit>,
+    report: Option<Value>,
+}
+
+/// One spawned worker.
+struct AgentEntry {
+    handle: String,
+    board: String,
+    task_id: String,
+    agent: Agent,
+    session: SessionId,
+    key: String,
+    pid: u32,
+    worker: Mutex<Worker>,
+    run: Mutex<AgentRun>,
+}
+
+impl AgentEntry {
+    fn finished(&self) -> bool {
+        lock(&self.run).exit.is_some()
+    }
+
+    fn state(run: &AgentRun) -> &'static str {
+        let t = &run.tracker;
+        match &run.exit {
+            None if t.mismatch.is_some() => "stopping",
+            None if t.limit.is_some() => "limited",
+            None if t.init.is_none() => "starting",
+            None => "running",
+            Some(_) if t.mismatch.is_some() => "stopped",
+            Some(_) if t.limit.is_some() => "limited",
+            Some(e) if e.code == 0 && t.outcome.as_ref().is_some_and(|o| !o.is_error) => "done",
+            Some(_) => "failed",
+        }
+    }
+
+    /// The short form wait_agents and the agent list use.
+    fn brief(&self) -> Value {
+        let run = lock(&self.run);
+        let mut v = json!({
+            "handle": self.handle, "board": self.board, "task": self.task_id,
+            "role": self.agent.name(), "state": Self::state(&run),
+            "finished": run.exit.is_some(),
+        });
+        if let Some(o) = &run.tracker.outcome {
+            v["is_error"] = json!(o.is_error);
+        }
+        if let Some(r) = &run.tracker.mismatch {
+            v["reason"] = json!(stream::display_line(r, 300));
+        }
+        v
+    }
+
+    /// The full, bounded status for agent_status.
+    fn status(&self, asks: &AskBook) -> Value {
+        let mut v = self.brief();
+        let run = lock(&self.run);
+        let t = &run.tracker;
+        v["agent"] = json!(self.agent.agent_id());
+        v["session_id"] = json!(self.session.as_str());
+        v["pid"] = json!(self.pid);
+        v["events"] = json!(t.recent());
+        v["counts"] =
+            json!({"events": t.events, "tool_uses": t.tool_uses, "unreadable": t.invalid});
+        if let Some(l) = &t.limit {
+            v["limit"] = json!({
+                "source": l.source.name(), "resets_at": l.resets_at, "sticky": l.sticky,
+                "kind": l.kind.as_deref().map(|k| stream::display_line(k, 64)),
+            });
+        }
+        if let Some(o) = &t.outcome {
+            v["result"] = json!({
+                "subtype": stream::display_line(&o.subtype, 64), "is_error": o.is_error,
+                "text": stream::display_text(&o.result, RESULT_TAIL),
+                "num_turns": o.num_turns, "duration_ms": o.duration_ms,
+                "cost_usd": o.total_cost_usd,
+                "usage": {
+                    "input_tokens": o.usage.input_tokens, "output_tokens": o.usage.output_tokens,
+                    "cache_creation_input_tokens": o.usage.cache_creation_input_tokens,
+                    "cache_read_input_tokens": o.usage.cache_read_input_tokens,
+                },
+            });
+        }
+        if let Some(e) = &run.exit {
+            v["exit"] = json!({
+                "code": e.code, "stalled": e.stalled, "killed": e.killed,
+                "stderr_tail": stream::display_text(&e.stderr_tail, STDERR_SHOWN),
+            });
+        }
+        if let Some(r) = &run.report {
+            v["report"] = r.clone();
+        }
+        drop(run);
+        if let Some((id, _, q)) = asks
+            .open_for(AskTarget::Leader)
+            .into_iter()
+            .find(|(_, s, _)| *s == self.key)
+        {
+            v["question"] = json!({"id": id, "text": q});
+        }
+        v
+    }
+}
+
+/// The spawned workers of one server.
+#[derive(Default)]
+struct AgentBook {
+    state: Mutex<AgentBookState>,
+    /// Bumped and notified whenever an agent's state changes (wait_agents).
+    generation: Mutex<u64>,
+    changed: Condvar,
+    events: Mutex<Option<Sender<AgentEvent>>>,
+}
+
+#[derive(Default)]
+struct AgentBookState {
+    next: u64,
+    entries: Vec<Arc<AgentEntry>>,
+}
+
+impl AgentBook {
+    fn get(&self, handle: &str) -> Option<Arc<AgentEntry>> {
+        lock(&self.state)
+            .entries
+            .iter()
+            .find(|e| e.handle == handle)
+            .cloned()
+    }
+
+    fn all(&self) -> Vec<Arc<AgentEntry>> {
+        lock(&self.state).entries.clone()
+    }
+
+    fn bump(&self) {
+        *lock(&self.generation) += 1;
+        self.changed.notify_all();
+    }
+
+    fn emit(&self, e: &AgentEntry, kind: AgentEventKind) {
+        if let Some(tx) = lock(&self.events).as_ref() {
+            let _ = tx.send(AgentEvent {
+                handle: e.handle.clone(),
+                board: e.board.clone(),
+                task_id: e.task_id.clone(),
+                agent: e.agent,
+                session: e.session.clone(),
+                kind,
+            });
+        }
+    }
+
+    /// Adds an entry under the next handle, forgetting the oldest finished ones past the cap.
+    fn insert(&self, make: impl FnOnce(String) -> AgentEntry) -> Arc<AgentEntry> {
+        let mut st = lock(&self.state);
+        st.next += 1;
+        let entry = Arc::new(make(format!("{AGENT_PREFIX}{}", st.next)));
+        st.entries.push(entry.clone());
+        let finished = st.entries.iter().filter(|e| e.finished()).count();
+        if finished > KEEP_FINISHED_AGENTS {
+            let mut drop_n = finished - KEEP_FINISHED_AGENTS;
+            st.entries.retain(|e| {
+                if drop_n > 0 && e.finished() {
+                    drop_n -= 1;
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        entry
+    }
+}
+
+/// The notes file report_done appends to, by agent (the team's names in `$TEAM_WS`).
+fn notes_name(agent: Agent, task: &str) -> String {
+    match agent {
+        Agent::Developer => format!("04_dev_{task}.md"),
+        Agent::Reviewer => format!("review_{task}.md"),
+        Agent::Qc => format!("05_qc_{task}.md"),
+    }
+}
+
+impl ToolEnv {
+    /// Lets spawn_agent start workers (the runtime calls it once the MCP server runs).
+    pub fn set_workers(&self, env: WorkerEnv) {
+        *lock(&self.workers) = Some(env);
+    }
+
+    /// Where worker events go (usage limits for the account switch, P2-14).
+    pub fn set_agent_events(&self, tx: Sender<AgentEvent>) {
+        *lock(&self.agents.events) = Some(tx);
+    }
+
+    /// The session ids of the workers still running (the account switch resumes them).
+    pub fn live_agents(&self) -> Vec<(String, String, SessionId)> {
+        self.agents
+            .all()
+            .into_iter()
+            .filter(|e| !e.finished())
+            .map(|e| (e.handle.clone(), e.task_id.clone(), e.session.clone()))
+            .collect()
+    }
+
+    /// Changes one row by vr-ide itself (no caller revision), retrying a moved board.
+    fn mark_row(&self, feature: &str, id: &str, edit: impl Fn(&mut Row)) -> bool {
+        let r = self.with_store(feature, |s| {
+            s.reload().map_err(Failure::store)?;
+            for _ in 0..3 {
+                match s.update(|b| {
+                    if let Some(row) = b.rows.iter_mut().find(|r| r.id == id) {
+                        edit(row);
+                    }
+                }) {
+                    Ok(_) => return Ok(()),
+                    Err(StoreError::Stale { .. } | StoreError::Diverged { .. }) => continue,
+                    Err(e) => return Err(Failure::store(e)),
+                }
+            }
+            Err(Failure::text("the board kept moving"))
+        });
+        if let Err(f) = &r {
+            lock(&self.notices).push(format!("{feature}: row {id} not updated: {}", f.text));
+        }
+        r.is_ok()
+    }
+
+    /// Records the worker's pid (reconcile pauses the row when it dies with vr-ide) and its
+    /// session id (resume after a stop or a limit).
+    fn record_worker(&self, feature: &str, id: &str, pid: u32, session: &SessionId) {
+        let stamp = ProcStamp::of(pid);
+        let r = self.with_store(feature, |s| {
+            s.reload().map_err(Failure::store)?;
+            s.update_with(|b, pids| {
+                if let Some(row) = b.rows.iter_mut().find(|r| r.id == id) {
+                    row.runtime.session_id = Some(session.as_str().to_owned());
+                }
+                if let Some(stamp) = stamp.clone() {
+                    pids.insert(id.to_owned(), stamp);
+                }
+            })
+            .map_err(Failure::store)
+        });
+        if let Err(f) = r {
+            lock(&self.notices).push(format!(
+                "{feature}: worker of {id} not recorded: {}",
+                f.text
+            ));
+        }
+    }
+
+    /// Forgets the worker's pid once it ended, unless another worker of the row took over.
+    fn forget_worker(&self, feature: &str, id: &str, pid: u32) {
+        let _ = self.with_store(feature, |s| {
+            s.reload().map_err(Failure::store)?;
+            s.update_with(|_, pids| {
+                if pids.get(id).is_some_and(|p| p.pid == pid) {
+                    pids.remove(id);
+                }
+            })
+            .map_err(Failure::store)
+        });
+    }
+
+    fn spawn_agent(this: &Arc<ToolEnv>, args: &Value) -> Result<Value, Failure> {
+        let Some(wenv) = lock(&this.workers).clone() else {
+            return Err(Failure::text(
+                "workers cannot be started in this session (no orchestrator runtime)",
+            ));
+        };
+        let feature = this.feature_of(args);
+        let id = args["id"].as_str().unwrap_or("").to_owned();
+        let role = args["role"].as_str().unwrap_or("");
+        let agent =
+            Agent::parse(role).ok_or_else(|| Failure::text(format!("unknown role {role:?}")))?;
+        let brief = args["brief"].as_str().unwrap_or("").to_owned();
+        if this
+            .agents
+            .all()
+            .iter()
+            .any(|e| e.task_id == id && e.agent == agent && !e.finished())
+        {
+            return Err(Failure::text(format!(
+                "a {} of {id} is still running; wait for it or stop it first",
+                agent.name()
+            )));
+        }
+        let (row, _) = this.with_store(&feature, |s| {
+            s.reload().map_err(Failure::store)?;
+            let b = s
+                .board()
+                .ok_or_else(|| Failure::store(StoreError::NoBoard))?;
+            b.row(&id)
+                .cloned()
+                .ok_or_else(|| Failure::text(format!("no row {id}")))
+        })?;
+        let crates = CrateName::of_files(&row.files);
+        if crates.is_empty() {
+            return Err(Failure::text(format!(
+                "row {id} names no crates/<name>/ file, so its worker would have no light command"
+            )));
+        }
+        let model = Model::parse(row.model.trim()).ok_or_else(|| {
+            Failure::text(format!("row {id} has no usable model; set its Model cell"))
+        })?;
+        let worktree = match &row.runtime.worktree {
+            Some(w) => PathBuf::from(w),
+            None if agent == Agent::Developer => {
+                let git = this.task_git()?;
+                let boards = EnvBoards {
+                    env: this,
+                    feature: &feature,
+                };
+                git.start_task(&boards, &id)
+                    .map_err(Failure::lifecycle)?
+                    .worktree
+            }
+            None => {
+                return Err(Failure::text(format!(
+                    "row {id} has no worktree yet; start it first (start_task or a developer)"
+                )));
+            }
+        };
+        let session =
+            SessionId::generate().map_err(|e| Failure::text(format!("no session id: {e}")))?;
+        let spec = WorkerSpec {
+            task_id: id.clone(),
+            agent,
+            worktree: worktree.clone(),
+            crates,
+            model,
+            session: session.clone(),
+        };
+        let worker = Worker::spawn(&wenv, &spec, Start::New { brief })
+            .map_err(|e| Failure::text(e.to_string()))?;
+        let pid = worker.pid();
+        this.record_worker(&feature, &id, pid, &session);
+        let entry = this.agents.insert(|handle| AgentEntry {
+            handle,
+            board: feature.clone(),
+            task_id: id.clone(),
+            agent,
+            session: session.clone(),
+            key: worker.session_key().to_owned(),
+            pid,
+            worker: Mutex::new(worker),
+            run: Mutex::new(AgentRun {
+                tracker: stream::Tracker::new(&agent.agent_id()),
+                outstanding: 1,
+                exit: None,
+                report: None,
+            }),
+        });
+        let env = Arc::clone(this);
+        let e = entry.clone();
+        std::thread::Builder::new()
+            .name(format!("agent-{id}"))
+            .spawn(move || env.pump(&e))
+            .map_err(|err| {
+                lock(&entry.worker).kill();
+                Failure::text(format!("no reader thread: {err}"))
+            })?;
+        this.agents.bump();
+        Ok(json!({
+            "handle": entry.handle, "board": feature, "task": id, "role": agent.name(),
+            "agent": agent.agent_id(), "session_id": session.as_str(), "pid": pid,
+            "worktree": worktree.to_string_lossy(), "state": "starting",
+        }))
+    }
+
+    /// Reads one worker's stream until it ends, then records its exit.
+    fn pump(&self, e: &AgentEntry) {
+        loop {
+            let line = {
+                let w = lock(&e.worker);
+                match w.lines().recv_timeout(PUMP_POLL) {
+                    Ok(l) => Some(l),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            };
+            let Some(line) = line else { continue };
+            let signals = lock(&e.run).tracker.push_line(&line);
+            for s in signals {
+                self.on_signal(e, s);
+            }
+            self.agents.bump();
+        }
+        let exit = loop {
+            if let Some(x) = lock(&e.worker).wait(PUMP_POLL) {
+                break x;
+            }
+        };
+        lock(&e.run).exit = Some(exit);
+        self.asks.drop_session(&e.key);
+        self.forget_worker(&e.board, &e.task_id, e.pid);
+        self.agents.emit(e, AgentEventKind::Ended);
+        self.agents.bump();
+    }
+
+    fn on_signal(&self, e: &AgentEntry, s: Signal) {
+        match s {
+            Signal::AgentMismatch(why) => {
+                // A wrong agent may already edit with acceptEdits: no grace.
+                lock(&e.worker).kill();
+                let agent = e.agent.agent_id();
+                self.mark_row(&e.board, &e.task_id, |row| {
+                    row.status =
+                        format!("blocked (worker refused: claude did not run agent {agent})");
+                });
+                self.agents.emit(e, AgentEventKind::AgentMismatch(why));
+            }
+            Signal::Limit(l) => self.agents.emit(e, AgentEventKind::Limit(l)),
+            Signal::Result(_) => {
+                let close = {
+                    let mut run = lock(&e.run);
+                    run.outstanding = run.outstanding.saturating_sub(1);
+                    run.outstanding == 0
+                };
+                if close {
+                    lock(&e.worker).close_input();
+                }
+            }
+        }
+    }
+
+    fn agent_status(&self, args: &Value) -> Result<Value, String> {
+        match args.get("handle").and_then(Value::as_str) {
+            Some(h) => {
+                let e = self
+                    .agents
+                    .get(h)
+                    .ok_or_else(|| format!("unknown handle {h}"))?;
+                Ok(e.status(&self.asks))
+            }
+            None => Ok(json!({
+                "agents": self.agents.all().iter().map(|e| e.brief()).collect::<Vec<_>>(),
+            })),
+        }
+    }
+
+    /// A message for a worker: the answer to its open ask_leader question when it has one
+    /// (it is waiting in that call), otherwise a new user turn on its stdin.
+    fn agent_send(&self, args: &Value) -> Result<Value, String> {
+        let h = args["handle"].as_str().unwrap_or("");
+        let text = args["text"].as_str().unwrap_or("");
+        let e = self
+            .agents
+            .get(h)
+            .ok_or_else(|| format!("unknown handle {h}"))?;
+        if e.finished() {
+            return Err(format!("{h} has ended; spawn a new agent to go on"));
+        }
+        if let Some((id, _, _)) = self
+            .asks
+            .open_for(AskTarget::Leader)
+            .into_iter()
+            .find(|(_, s, _)| *s == e.key)
+            && self.asks.answer(&id, AskTarget::Leader, text)
+        {
+            return Ok(json!({"handle": h, "answered": id}));
+        }
+        lock(&e.run).outstanding += 1;
+        let sent = lock(&e.worker).send(text);
+        if let Err(err) = sent {
+            let mut run = lock(&e.run);
+            run.outstanding = run.outstanding.saturating_sub(1);
+            return Err(format!("not sent: {err}"));
+        }
+        Ok(json!({"handle": h, "sent": true}))
+    }
+
+    /// Waits until every named worker ended or the wait is over; returns which ended.
+    fn wait_agents(&self, args: &Value) -> Result<Value, String> {
+        let handles: Vec<String> = args["handles"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let entries = handles
+            .iter()
+            .map(|h| {
+                self.agents
+                    .get(h)
+                    .ok_or_else(|| format!("unknown handle {h}"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let limit = self.cfg.wait.min(MAX_AGENT_WAIT);
+        let wait = args
+            .get("timeout_ms")
+            .and_then(Value::as_u64)
+            .map_or(limit, |ms| Duration::from_millis(ms).min(limit));
+        let start = Instant::now();
+        let deadline = start + wait;
+        let mut generation = lock(&self.agents.generation);
+        loop {
+            if entries.iter().all(|e| e.finished()) {
+                break;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            generation = self
+                .agents
+                .changed
+                .wait_timeout(generation, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        drop(generation);
+        let (done, running): (Vec<_>, Vec<_>) = entries.iter().partition(|e| e.finished());
+        Ok(json!({
+            "finished": done.iter().map(|e| e.brief()).collect::<Vec<_>>(),
+            "running": running.iter().map(|e| e.handle.clone()).collect::<Vec<_>>(),
+            "waited_ms": start.elapsed().as_millis() as u64,
+        }))
+    }
+
+    /// A worker's hand-over: its notes go to `$TEAM_WS` (appended), the summary to its agent
+    /// status; a developer's report moves its row from in progress / fix to review.
+    fn report_done(&self, ctx: &CallCtx, args: &Value) -> Result<Value, String> {
+        let Role::Worker { task_id, agent, .. } = &ctx.role else {
+            return Err("report_done is for workers".into());
+        };
+        let summary = plain(args["summary"].as_str().unwrap_or(""), MAX_SUMMARY as usize);
+        if summary.trim().is_empty() {
+            return Err("the summary is empty".into());
+        }
+        let notes = args
+            .get("notes")
+            .and_then(Value::as_str)
+            .map(|n| plain_notes(n, MAX_NOTES as usize));
+        let key = session_key(&ctx.role);
+        let entry = self
+            .agents
+            .all()
+            .into_iter()
+            .rev()
+            .find(|e| e.key == key && !e.finished());
+        let feature = entry
+            .as_ref()
+            .map_or_else(|| self.cfg.feature.clone(), |e| e.board.clone());
+        let mut out = json!({"recorded": true, "task": task_id, "role": agent.name()});
+        if let Some(n) = notes.as_deref().filter(|n| !n.trim().is_empty()) {
+            let name = notes_name(*agent, task_id);
+            let block = format!(
+                "\n<!-- report_done: {} {} -->\n{}\n",
+                agent.name(),
+                crate::ai::usage::now_secs(),
+                n.trim_end()
+            );
+            store::append_team_file(&self.cfg.repo, &name, &block)
+                .map_err(|e| format!("notes not written: {e}"))?;
+            out["notes"] = json!(format!("{}/workspace/{name}", super::STATE_DIR));
+        }
+        if *agent == Agent::Developer {
+            let moved = std::cell::Cell::new(false);
+            let ok = self.mark_row(&feature, task_id, |row| {
+                if matches!(row.status_kind(), Some(Status::InProgress | Status::Fix)) {
+                    row.status = "review".into();
+                    moved.set(true);
+                }
+            });
+            if ok && moved.get() {
+                out["status"] = json!("review");
+            }
+        }
+        if let Some(e) = entry {
+            lock(&e.run).report = Some(json!({"summary": summary, "notes": out.get("notes")}));
+            self.agents.bump();
+        }
+        Ok(out)
+    }
+}
+
+/// Notes text: as [`plain`], tabs kept too, at most `max` bytes.
+fn plain_notes(text: &str, max: usize) -> String {
+    let mut out = String::new();
+    for c in text.chars().filter(|&c| c == '\t' || shown(c)) {
+        if out.len() + c.len_utf8() > max {
+            break;
+        }
+        out.push(c);
+    }
+    out
+}
+
 // ---------------------------------------------------------------- the tool table
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1549,6 +2213,11 @@ enum Kind {
     AskLeader,
     StartTask,
     CommitTask,
+    SpawnAgent,
+    AgentStatus,
+    AgentSend,
+    WaitAgents,
+    ReportDone,
 }
 
 const KINDS: &[Kind] = &[
@@ -1563,6 +2232,11 @@ const KINDS: &[Kind] = &[
     Kind::AskLeader,
     Kind::StartTask,
     Kind::CommitTask,
+    Kind::SpawnAgent,
+    Kind::AgentStatus,
+    Kind::AgentSend,
+    Kind::WaitAgents,
+    Kind::ReportDone,
 ];
 
 fn id_schema() -> Value {
@@ -1611,13 +2285,18 @@ impl Kind {
             Kind::AskLeader => "ask_leader",
             Kind::StartTask => "start_task",
             Kind::CommitTask => "commit_task",
+            Kind::SpawnAgent => "spawn_agent",
+            Kind::AgentStatus => "agent_status",
+            Kind::AgentSend => "agent_send",
+            Kind::WaitAgents => "wait_agents",
+            Kind::ReportDone => "report_done",
         }
     }
 
     fn allowed(self, role: &Role) -> bool {
         match self {
             Kind::RunHeavy | Kind::HeavyStatus => true,
-            Kind::AskLeader => matches!(role, Role::Worker { .. }),
+            Kind::AskLeader | Kind::ReportDone => matches!(role, Role::Worker { .. }),
             _ => *role == Role::Leader,
         }
     }
@@ -1707,6 +2386,41 @@ impl Kind {
                     "message": {"type": "string", "minLength": 1, "maxLength": MAX_MESSAGE},
                 }}),
             ),
+            Kind::SpawnAgent => (
+                "Starts a headless worker (claude -p as vr-team:<role>) for a task row in its worktree .claude/worktrees/<id>, with the brief as its first message. A developer on a row without a worktree runs start_task first; a reviewer or qc needs the worktree already. Returns a handle for agent_status, agent_send and wait_agents.",
+                json!({"type": "object", "additionalProperties": false, "required": ["id", "role", "brief"], "properties": {
+                    "board": board_schema(), "id": id_schema(),
+                    "role": {"type": "string", "enum": ["developer", "reviewer", "qc"]},
+                    "brief": {"type": "string", "minLength": 1, "maxLength": worker::MAX_MESSAGE},
+                }}),
+            ),
+            Kind::AgentStatus => (
+                "State of a worker (starting, running, limited, stopping, done, failed, stopped), its last events, its open question, its report_done summary and, once a turn ended, the result (16 KiB tail, cost, usage). Without handle: every worker in short form.",
+                json!({"type": "object", "additionalProperties": false, "properties": {
+                    "handle": {"type": "string", "maxLength": 32},
+                }}),
+            ),
+            Kind::AgentSend => (
+                "Sends a worker a plain-text message: the answer to its open ask_leader question when it has one, otherwise a new user turn after its current one.",
+                json!({"type": "object", "additionalProperties": false, "required": ["handle", "text"], "properties": {
+                    "handle": {"type": "string", "maxLength": 32},
+                    "text": {"type": "string", "minLength": 1, "maxLength": MAX_SEND},
+                }}),
+            ),
+            Kind::WaitAgents => (
+                "Waits until all the named workers ended, at most timeout_ms (50 s at most), and returns those that ended and those still running.",
+                json!({"type": "object", "additionalProperties": false, "required": ["handles"], "properties": {
+                    "handles": {"type": "array", "minItems": 1, "maxItems": MAX_HANDLES, "items": {"type": "string", "maxLength": 32}},
+                    "timeout_ms": {"type": "integer", "minimum": 0, "maximum": 50000},
+                }}),
+            ),
+            Kind::ReportDone => (
+                "Hands your work over: summary (plain text) for the leader, notes (markdown) appended by vr-ide to your notes file in the team workspace. A developer's row moves to review. Never edit the board yourself.",
+                json!({"type": "object", "additionalProperties": false, "required": ["summary"], "properties": {
+                    "summary": {"type": "string", "minLength": 1, "maxLength": MAX_SUMMARY},
+                    "notes": {"type": "string", "maxLength": MAX_NOTES},
+                }}),
+            ),
         };
         ToolSpec {
             name: self.name().into(),
@@ -1786,6 +2500,11 @@ impl Tool for TeamTool {
             Kind::AskLeader => plain_result(env.ask_tool(ctx, &args, AskTarget::Leader)),
             Kind::StartTask => board(env.start_task(&args)),
             Kind::CommitTask => board(env.commit_task(&args)),
+            Kind::SpawnAgent => board(ToolEnv::spawn_agent(env, &args)),
+            Kind::AgentStatus => plain_result(env.agent_status(&args)),
+            Kind::AgentSend => plain_result(env.agent_send(&args)),
+            Kind::WaitAgents => plain_result(env.wait_agents(&args)),
+            Kind::ReportDone => plain_result(env.report_done(ctx, &args)),
         }
     }
 }
@@ -2724,6 +3443,8 @@ mod tests {
         assert_eq!(
             tool_names(&list),
             [
+                "agent_send",
+                "agent_status",
                 "ask_user",
                 "board_add_task",
                 "board_list",
@@ -2733,7 +3454,9 @@ mod tests {
                 "heavy_status",
                 "next_ready",
                 "run_heavy",
-                "start_task"
+                "spawn_agent",
+                "start_task",
+                "wait_agents"
             ]
         );
         let v = rpc(
@@ -2762,12 +3485,15 @@ mod tests {
         let list = rpc(&mut r, &mut w, 1, "tools/list", json!({}));
         assert_eq!(
             tool_names(&list),
-            ["ask_leader", "heavy_status", "run_heavy"]
+            ["ask_leader", "heavy_status", "report_done", "run_heavy"]
         );
         for name in [
             "merge_task",
             "board_set_status",
             "spawn_agent",
+            "agent_status",
+            "agent_send",
+            "wait_agents",
             "start_task",
             "commit_task",
         ] {
@@ -2877,5 +3603,682 @@ mod tests {
         assert_eq!(c["commit"], r.git(&wt, &["rev-parse", "HEAD"]));
         assert_eq!(r.git(&wt, &["log", "-1", "--format=%s"]), "T1: scoped");
         assert_eq!(r.git(&wt, &["status", "--porcelain"]), "?? extra.txt");
+    }
+
+    // ------------------------------------------------------------ agent tools (P2-12b)
+
+    mod agents {
+        use super::*;
+        use crate::orch::lifecycle::testkit;
+        use crate::orch::mcp::Token;
+        use crate::orch::stream::LimitSource;
+        use crate::orch::worker::{Limits, Sessions};
+        use std::collections::BTreeMap;
+        use std::ffi::OsString;
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+        use std::sync::mpsc::{self, Receiver};
+
+        /// Replays `<task>.jsonl` from `$FAKE_DIR` (the task is the worktree's name), then acts
+        /// on `<task>.mode`: `echo` answers every later stdin line with a result, `wait` (the
+        /// default) reads stdin until vr-ide closes it.
+        const FAKE_CLAUDE: &str = r#"#!/bin/sh
+[ "$1" = --probe ] && exit 0
+task=$(basename "$PWD")
+d="$FAKE_DIR"
+printf '%s\n' "$@" > "$d/argv.$task"
+IFS= read -r first
+printf '%s\n' "$first" > "$d/stdin.$task"
+cat "$d/$task.jsonl"
+case "$(cat "$d/$task.mode" 2>/dev/null)" in
+  echo)
+    while IFS= read -r l; do
+      printf '%s\n' "$l" >> "$d/sent.$task"
+      echo '{"type":"result","subtype":"success","is_error":false,"result":"echoed","num_turns":1}'
+    done ;;
+  *) while IFS= read -r l; do :; done ;;
+esac
+echo done > "$d/exited.$task"
+exit 0
+"#;
+
+        struct Rec(PathBuf);
+
+        impl Sessions for Rec {
+            fn socket_path(&self) -> PathBuf {
+                self.0.clone()
+            }
+            fn issue(&self, _role: Role) -> std::io::Result<Token> {
+                Token::generate()
+            }
+            fn bind_root(&self, _token: &Token, _pid: u32) -> bool {
+                true
+            }
+            fn revoke(&self, _token: &Token) {}
+        }
+
+        struct AFx {
+            env: Arc<ToolEnv>,
+            repo: testkit::Repo,
+            fake: PathBuf,
+            events: Receiver<AgentEvent>,
+        }
+
+        fn script(path: &Path, body: &str) {
+            fs::write(path, body).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+            // A child forked by another test thread may still hold the write fd: wait for ETXTBSY
+            // to pass before the real exec.
+            for _ in 0..200 {
+                match Command::new(path).arg("--probe").status() {
+                    Ok(_) => return,
+                    Err(e)
+                        if e.raw_os_error() == Some(rustix::io::Errno::TXTBSY.raw_os_error()) =>
+                    {
+                        std::thread::sleep(Duration::from_millis(10))
+                    }
+                    Err(e) => panic!("{e}"),
+                }
+            }
+            panic!("{} stays busy", path.display());
+        }
+
+        /// Rows `(id, status, stream)`: each row's worker replays that stream (a fixture name, or
+        /// literal lines when it does not end in `.jsonl`).
+        fn afx(rows: &[(&str, &str, &str)], workers: bool) -> AFx {
+            let repo = testkit::Repo::new();
+            let mut board = String::from(
+                "# Board\n\n| ID | Task | Owner | Depends on | Tags | Rules | Files | Verify with | Size | Model | Status | Rounds |\n|---|---|---|---|---|---|---|---|---|---|---|---|\n",
+            );
+            for (id, status, _) in rows {
+                board.push_str(&format!(
+                    "| {id} | task {id} | fe | — | | BASE | `crates/demo/src/{id}.rs` | test | S | opus | {status} | 0 |\n"
+                ));
+            }
+            board.push_str("| N1 | no crate | fe | — | | BASE | `docs/x.md` | test | S | opus | queued | 0 |\n");
+            fs::write(repo.root.join(".vr-team/workspace/02_tasks-x.md"), board).unwrap();
+            let base = repo.dir.path().canonicalize().unwrap();
+            let fake = base.join("fake");
+            let run = base.join("run");
+            let bin = base.join("bin");
+            for d in [&fake, &run, &bin] {
+                fs::create_dir_all(d).unwrap();
+            }
+            fs::set_permissions(&run, fs::Permissions::from_mode(0o700)).unwrap();
+            script(&bin.join("claude"), FAKE_CLAUDE);
+            for (id, _, stream) in rows {
+                let text = if *stream == "oversized" {
+                    crate::orch::stream::tests::oversized_stream()
+                } else if stream.ends_with(".jsonl") {
+                    fs::read_to_string(crate::orch::stream::tests::fixture_dir().join(stream))
+                        .unwrap()
+                } else {
+                    format!("{stream}\n")
+                };
+                fs::write(fake.join(format!("{id}.jsonl")), text).unwrap();
+            }
+            let heavy = Heavy::new(
+                HeavyConfig {
+                    lock: base.join("heavy.lock"),
+                    slots: 1,
+                    wait: Duration::from_secs(10),
+                    wall: None,
+                    poll: Duration::from_millis(50),
+                    grace: Duration::from_millis(200),
+                    stall_after: None,
+                    disk_min_gb: 5,
+                    disk_free_gb_for_test: Some("100".into()),
+                },
+                base.join("logs"),
+                Watchdog::new(),
+            );
+            let mut tc = ToolConfig::new(&repo.root, "x");
+            tc.git = repo.opts();
+            tc.wait = Duration::from_secs(20);
+            let env = ToolEnv::new(tc, Access::Owner(repo.lock.clone()), heavy);
+            let (tx, events) = mpsc::channel();
+            env.set_agent_events(tx);
+            if workers {
+                let base_env: Vec<(OsString, OsString)> = [
+                    ("PATH", "/usr/bin:/bin"),
+                    ("HOME", repo.home.to_str().unwrap()),
+                    ("FAKE_DIR", fake.to_str().unwrap()),
+                    ("LANG", "C"),
+                ]
+                .into_iter()
+                .map(|(k, v)| (k.into(), v.into()))
+                .collect();
+                env.set_workers(WorkerEnv {
+                    repo: repo.root.clone(),
+                    claude: bin.join("claude"),
+                    vr_ide: PathBuf::from("/opt/vr-ide/bin/vr-ide"),
+                    state_dir: base.join("state"),
+                    run_dir: run.clone(),
+                    base_env,
+                    sessions: Arc::new(Rec(run.join("1.sock"))),
+                    dog: Watchdog::new(),
+                    limits: Limits {
+                        stall: Duration::from_secs(60),
+                        wall: Duration::from_secs(600),
+                        grace: Duration::from_millis(300),
+                    },
+                    live: Arc::default(),
+                });
+            }
+            AFx {
+                env,
+                repo,
+                fake,
+                events,
+            }
+        }
+
+        fn spawn(fx: &AFx, id: &str, role: &str) -> String {
+            let v = ok(call(
+                &fx.env,
+                Kind::SpawnAgent,
+                &Role::Leader,
+                json!({"id": id, "role": role, "brief": format!("Brief for {id}: build it.")}),
+            ));
+            assert_eq!(v["state"], "starting");
+            v["handle"].as_str().unwrap().to_owned()
+        }
+
+        fn status(fx: &AFx, h: &str) -> Value {
+            ok(call(
+                &fx.env,
+                Kind::AgentStatus,
+                &Role::Leader,
+                json!({"handle": h}),
+            ))
+        }
+
+        fn row(fx: &AFx, id: &str) -> Value {
+            let v = ok(call(
+                &fx.env,
+                Kind::BoardList,
+                &Role::Leader,
+                json!({"ids": [id]}),
+            ));
+            v["rows"][0].clone()
+        }
+
+        fn kill(fx: &AFx, h: &str) {
+            let e = fx.env.agents.get(h).unwrap();
+            lock(&e.worker).kill();
+            let end = Instant::now() + Duration::from_secs(10);
+            while !e.finished() {
+                assert!(Instant::now() < end, "{h} never ended");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+
+        fn worker_role(fx: &AFx, id: &str, agent: Agent) -> Role {
+            Role::Worker {
+                task_id: id.into(),
+                worktree: fx.repo.root.join(".claude/worktrees").join(id),
+                agent,
+            }
+        }
+
+        #[test]
+        fn recorded_streams_replayed_through_the_supervisor_end_in_the_right_state() {
+            let cases = [
+                ("T1", "normal.jsonl", "done"),
+                ("T2", "tool_use.jsonl", "done"),
+                ("T3", "error_result.jsonl", "failed"),
+                ("T4", "unknown_event.jsonl", "done"),
+                ("T5", "hostile.jsonl", "done"),
+                ("T6", "oversized", "done"),
+                ("T7", "usage_limit.jsonl", "limited"),
+                ("T8", "agent_fallback.jsonl", "stopped"),
+            ];
+            let rows: Vec<_> = cases.iter().map(|(id, f, _)| (*id, "queued", *f)).collect();
+            let fx = afx(&rows, true);
+            let handles: Vec<String> = cases
+                .iter()
+                .map(|(id, ..)| spawn(&fx, id, "developer"))
+                .collect();
+            let v = ok(call(
+                &fx.env,
+                Kind::WaitAgents,
+                &Role::Leader,
+                json!({"handles": handles, "timeout_ms": 20000}),
+            ));
+            assert_eq!(v["running"], json!([]), "{v}");
+            assert_eq!(v["finished"].as_array().unwrap().len(), cases.len());
+            let mut states = BTreeMap::new();
+            for (h, (id, _, want)) in handles.iter().zip(cases) {
+                let s = status(&fx, h);
+                assert_eq!(s["task"], id);
+                assert_eq!(s["state"], want, "{id}: {s:#}");
+                states.insert(id, s);
+            }
+
+            // A normal run: started by start_task in its worktree, the brief as its first
+            // message, its session on the board, its pid gone with it.
+            let t1 = &states["T1"];
+            let wt = fx.repo.root.join(".claude/worktrees/T1");
+            assert_eq!(
+                fs::read_to_string(fx.fake.join("stdin.T1")).unwrap().trim(),
+                crate::orch::worker::user_message("Brief for T1: build it.")
+            );
+            let argv = fs::read_to_string(fx.fake.join("argv.T1")).unwrap();
+            assert!(argv.contains("vr-team:developer\n") && argv.contains("--model\nopus\n"));
+            let r = row(&fx, "T1");
+            assert_eq!(r["status"], "in progress");
+            assert_eq!(r["runtime"]["worktree"], wt.to_str().unwrap());
+            assert_eq!(r["runtime"]["session_id"], t1["session_id"]);
+            assert_eq!(t1["agent"], "vr-team:developer");
+            assert_eq!(t1["result"]["is_error"], false);
+            assert_eq!(t1["result"]["num_turns"], 3);
+            assert_eq!(t1["result"]["usage"]["output_tokens"], 950);
+            assert!(
+                t1["result"]["text"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("Done: stream.rs")
+            );
+            assert_eq!(t1["exit"]["code"], 0);
+            assert_eq!(t1["counts"]["events"], 3);
+            assert!(
+                fx.fake.join("exited.T1").exists(),
+                "input closed after the result"
+            );
+            assert_eq!(states["T2"]["counts"]["tool_uses"], 2);
+            assert_eq!(states["T3"]["result"]["subtype"], "error_during_execution");
+            assert_eq!(states["T4"]["counts"]["unreadable"], 3);
+
+            // Hostile text reaches the leader display-safe; the raw ESC never does.
+            let t5 = states["T5"].to_string();
+            let t5v: Value = serde_json::from_str(&t5).unwrap();
+            for e in t5v["events"].as_array().unwrap() {
+                let e = e.as_str().unwrap();
+                assert!(
+                    !e.chars().any(crate::ui::safe_text::is_unsafe_char),
+                    "{e:?}"
+                );
+            }
+            let text = t5v["result"]["text"].as_str().unwrap();
+            assert!(
+                !text.contains('\u{1b}') && text.contains("^[]52;"),
+                "{text:?}"
+            );
+            assert!(!t5.contains('\u{1b}'));
+
+            // The oversized line is dropped by the supervisor; the rest is read.
+            let t6 = &states["T6"];
+            assert!(t6["events"].to_string().contains("after the big line"));
+            assert_eq!(t6["counts"]["events"], 3);
+
+            // A usage limit: from the structured event, sent once to the app.
+            let t7 = &states["T7"];
+            assert_eq!(t7["limit"]["source"], "rate_limit_event");
+            assert_eq!(t7["limit"]["resets_at"], 1764514800);
+            assert_eq!(t7["limit"]["kind"], "five_hour");
+
+            // The agent check: killed, its row blocked with the reason.
+            let t8 = &states["T8"];
+            assert!(
+                t8["reason"]
+                    .as_str()
+                    .unwrap()
+                    .contains("did not load agent vr-team:developer")
+            );
+            assert_eq!(t8["exit"]["killed"], true);
+            let r8 = row(&fx, "T8");
+            assert_eq!(
+                r8["status"],
+                "blocked (worker refused: claude did not run agent vr-team:developer)"
+            );
+
+            let events: Vec<AgentEvent> = fx.events.try_iter().collect();
+            let limits: Vec<_> = events
+                .iter()
+                .filter_map(|e| match &e.kind {
+                    AgentEventKind::Limit(l) => Some((e.task_id.clone(), l.source)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(limits, [("T7".to_owned(), LimitSource::RateLimitEvent)]);
+            let mismatches: Vec<_> = events
+                .iter()
+                .filter(|e| matches!(e.kind, AgentEventKind::AgentMismatch(_)))
+                .map(|e| e.task_id.clone())
+                .collect();
+            assert_eq!(mismatches, ["T8"]);
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|e| e.kind == AgentEventKind::Ended)
+                    .count(),
+                cases.len()
+            );
+            let limited = events.iter().find(|e| e.task_id == "T7").unwrap();
+            assert_eq!(limited.session.as_str(), t7["session_id"].as_str().unwrap());
+            assert!(fx.env.live_agents().is_empty());
+
+            // The short list without a handle.
+            let all = ok(call(&fx.env, Kind::AgentStatus, &Role::Leader, json!({})));
+            assert_eq!(all["agents"].as_array().unwrap().len(), cases.len());
+        }
+
+        #[test]
+        fn agent_send_answers_an_open_question_or_starts_a_turn() {
+            let init =
+                fs::read_to_string(crate::orch::stream::tests::fixture_dir().join("normal.jsonl"))
+                    .unwrap();
+            let first = init.lines().next().unwrap().to_owned();
+            let fx = afx(&[("T1", "queued", &first)], true);
+            fs::write(fx.fake.join("T1.mode"), "echo").unwrap();
+            let h = spawn(&fx, "T1", "developer");
+            let end = Instant::now() + Duration::from_secs(10);
+            while status(&fx, &h)["state"] != "running" {
+                assert!(Instant::now() < end);
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            // A new turn on its stdin.
+            let v = ok(call(
+                &fx.env,
+                Kind::AgentSend,
+                &Role::Leader,
+                json!({"handle": h, "text": "Also cover \u{1b}[2J text."}),
+            ));
+            assert_eq!(v["sent"], true);
+            let end = Instant::now() + Duration::from_secs(10);
+            while status(&fx, &h).get("result").is_none() {
+                assert!(Instant::now() < end);
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let sent = fs::read_to_string(fx.fake.join("sent.T1")).unwrap();
+            assert_eq!(
+                sent.trim(),
+                crate::orch::worker::user_message("Also cover \u{1b}[2J text.")
+            );
+            assert_eq!(
+                status(&fx, &h)["state"],
+                "running",
+                "the brief's turn is still open"
+            );
+
+            // The worker asks the leader: agent_status shows it, agent_send answers it.
+            let w = worker_role(&fx, "T1", Agent::Developer);
+            let q = ok(call(
+                &fx.env,
+                Kind::AskLeader,
+                &w,
+                json!({"question": "Which file?", "wait_ms": 0}),
+            ));
+            assert_eq!(q["state"], "open");
+            let s = status(&fx, &h);
+            assert_eq!(s["question"]["text"], "Which file?");
+            let v = ok(call(
+                &fx.env,
+                Kind::AgentSend,
+                &Role::Leader,
+                json!({"handle": h, "text": "stream.rs"}),
+            ));
+            assert_eq!(v["answered"], q["id"]);
+            let a = ok(call(
+                &fx.env,
+                Kind::AskLeader,
+                &w,
+                json!({"check": q["id"], "wait_ms": 0}),
+            ));
+            assert_eq!(a["answer"], "stream.rs");
+            assert_eq!(
+                fs::read_to_string(fx.fake.join("sent.T1"))
+                    .unwrap()
+                    .lines()
+                    .count(),
+                1,
+                "an answer is not a turn"
+            );
+
+            // Unknown handles and ended agents are refused.
+            assert!(
+                refused(call(
+                    &fx.env,
+                    Kind::AgentSend,
+                    &Role::Leader,
+                    json!({"handle": "agent-99", "text": "x"})
+                ))
+                .contains("unknown")
+            );
+            kill(&fx, &h);
+            assert!(
+                refused(call(
+                    &fx.env,
+                    Kind::AgentSend,
+                    &Role::Leader,
+                    json!({"handle": h, "text": "x"})
+                ))
+                .contains("ended")
+            );
+        }
+
+        #[test]
+        fn wait_agents_is_bounded_and_returns_what_finished() {
+            let init =
+                fs::read_to_string(crate::orch::stream::tests::fixture_dir().join("normal.jsonl"))
+                    .unwrap();
+            let first = init.lines().next().unwrap().to_owned();
+            let fx = afx(
+                &[("T1", "queued", &first), ("T2", "queued", "normal.jsonl")],
+                true,
+            );
+            let slow = spawn(&fx, "T1", "developer");
+            let quick = spawn(&fx, "T2", "developer");
+            let t = Instant::now();
+            let v = ok(call(
+                &fx.env,
+                Kind::WaitAgents,
+                &Role::Leader,
+                json!({"handles": [slow, quick], "timeout_ms": 1500}),
+            ));
+            let took = t.elapsed();
+            assert!(
+                took >= Duration::from_millis(1400) && took < Duration::from_secs(5),
+                "{took:?}"
+            );
+            assert_eq!(v["running"], json!([slow]));
+            assert_eq!(v["finished"][0]["handle"], quick);
+            assert_eq!(v["finished"][0]["state"], "done");
+            // The schema caps the wait at 50 s and the handles at 16; others are refused.
+            for args in [
+                json!({"handles": [slow], "timeout_ms": 50001}),
+                json!({"handles": []}),
+                json!({"handles": ["heavy-1"]}),
+                json!({"handles": vec!["agent-1"; 17]}),
+            ] {
+                assert!(
+                    refused(call(&fx.env, Kind::WaitAgents, &Role::Leader, args))
+                        .contains("invalid")
+                );
+            }
+            assert!(
+                refused(call(
+                    &fx.env,
+                    Kind::WaitAgents,
+                    &Role::Leader,
+                    json!({"handles": ["agent-77"]})
+                ))
+                .contains("unknown")
+            );
+            // A second developer of a running task is refused; ending it lets wait return.
+            assert!(
+                refused(call(
+                    &fx.env,
+                    Kind::SpawnAgent,
+                    &Role::Leader,
+                    json!({"id": "T1", "role": "developer", "brief": "again"})
+                ))
+                .contains("still running")
+            );
+            kill(&fx, &slow);
+            let v = ok(call(
+                &fx.env,
+                Kind::WaitAgents,
+                &Role::Leader,
+                json!({"handles": [slow]}),
+            ));
+            assert_eq!(v["finished"][0]["state"], "failed");
+        }
+
+        #[test]
+        fn spawn_agent_refusals_and_roles() {
+            let fx = afx(&[("T1", "queued", "normal.jsonl")], false);
+            let l = &Role::Leader;
+            let brief = |id: &str, role: &str| json!({"id": id, "role": role, "brief": "go"});
+            assert!(
+                refused(call(&fx.env, Kind::SpawnAgent, l, brief("T1", "developer")))
+                    .contains("cannot be started")
+            );
+            let fx = afx(&[("T1", "queued", "normal.jsonl")], true);
+            assert!(
+                refused(call(&fx.env, Kind::SpawnAgent, l, brief("T1", "reviewer")))
+                    .contains("no worktree yet")
+            );
+            assert!(
+                refused(call(&fx.env, Kind::SpawnAgent, l, brief("N1", "developer")))
+                    .contains("names no crates/")
+            );
+            assert!(
+                refused(call(&fx.env, Kind::SpawnAgent, l, brief("T9", "developer")))
+                    .contains("no row T9")
+            );
+            for bad in [
+                brief("T1", "leader"),
+                json!({"id": "T1", "role": "developer", "brief": ""}),
+                json!({"id": "T 1", "role": "developer", "brief": "x"}),
+                json!({"id": "T1", "role": "developer"}),
+            ] {
+                assert!(refused(call(&fx.env, Kind::SpawnAgent, l, bad)).contains("invalid"));
+            }
+            // No worker gets the leader's agent tools, even called directly; the leader gets no
+            // report_done.
+            let w = worker_role(&fx, "T1", Agent::Developer);
+            for (kind, args) in [
+                (Kind::SpawnAgent, brief("T1", "developer")),
+                (Kind::AgentStatus, json!({})),
+                (Kind::AgentSend, json!({"handle": "agent-1", "text": "x"})),
+                (Kind::WaitAgents, json!({"handles": ["agent-1"]})),
+            ] {
+                assert!(!kind.allowed(&w));
+                assert!(refused(call(&fx.env, kind, &w, args)).contains("not available"));
+            }
+            assert!(!Kind::ReportDone.allowed(l));
+            assert!(
+                refused(call(&fx.env, Kind::ReportDone, l, json!({"summary": "x"})))
+                    .contains("not available")
+            );
+            // A finished developer's row can get a reviewer in the same worktree.
+            let h = spawn(&fx, "T1", "developer");
+            ok(call(&fx.env, Kind::WaitAgents, l, json!({"handles": [h]})));
+            let r = spawn(&fx, "T1", "reviewer");
+            let v = ok(call(&fx.env, Kind::WaitAgents, l, json!({"handles": [r]})));
+            assert_eq!(v["finished"][0]["role"], "reviewer");
+            // The fixture's init lists every team agent, so the reviewer passes the check too.
+            assert_eq!(v["finished"][0]["state"], "done", "{v}");
+            let argv = fs::read_to_string(fx.fake.join("argv.T1")).unwrap();
+            assert!(argv.contains("vr-team:reviewer\n"));
+        }
+
+        #[test]
+        fn report_done_appends_notes_and_moves_a_developer_row_to_review() {
+            let first =
+                fs::read_to_string(crate::orch::stream::tests::fixture_dir().join("normal.jsonl"))
+                    .unwrap()
+                    .lines()
+                    .next()
+                    .unwrap()
+                    .to_owned();
+            let fx = afx(
+                &[
+                    ("T1", "queued", "normal.jsonl"),
+                    ("T2", "queued", "normal.jsonl"),
+                    ("T3", "queued", &first),
+                ],
+                true,
+            );
+            assert_eq!(row(&fx, "T1")["status"], "queued");
+            ok(call(
+                &fx.env,
+                Kind::BoardSetStatus,
+                &Role::Leader,
+                json!({"id": "T1", "status": "in progress"}),
+            ));
+            ok(call(
+                &fx.env,
+                Kind::BoardSetStatus,
+                &Role::Leader,
+                json!({"id": "T2", "status": "review"}),
+            ));
+            let dev = worker_role(&fx, "T1", Agent::Developer);
+            let v = ok(call(
+                &fx.env,
+                Kind::ReportDone,
+                &dev,
+                json!({"summary": "built \u{1b}[2Jit", "notes": "# Notes\n\tline \u{1b}]52;c;x\u{7}one\n"}),
+            ));
+            assert_eq!(v["notes"], ".vr-team/workspace/04_dev_T1.md");
+            assert_eq!(v["status"], "review");
+            assert_eq!(row(&fx, "T1")["status"], "review");
+            ok(call(
+                &fx.env,
+                Kind::ReportDone,
+                &dev,
+                json!({"summary": "round 1", "notes": "## Round 1\nfixed"}),
+            ));
+            let notes =
+                fs::read_to_string(fx.repo.root.join(".vr-team/workspace/04_dev_T1.md")).unwrap();
+            assert!(notes.contains("# Notes\n\tline ]52;c;xone"), "{notes:?}");
+            assert!(notes.contains("## Round 1\nfixed"));
+            assert!(!notes.contains('\u{1b}') && !notes.contains('\u{7}'));
+            assert_eq!(notes.matches("<!-- report_done: developer ").count(), 2);
+            // A reviewer's notes go to its own file; the row stays as it is.
+            let rev = worker_role(&fx, "T2", Agent::Reviewer);
+            let v = ok(call(
+                &fx.env,
+                Kind::ReportDone,
+                &rev,
+                json!({"summary": "APPROVED", "notes": "verdict text"}),
+            ));
+            assert_eq!(v["notes"], ".vr-team/workspace/review_T2.md");
+            assert!(v.get("status").is_none());
+            assert_eq!(row(&fx, "T2")["status"], "review");
+            // A link planted as the notes file is never followed.
+            let qc = worker_role(&fx, "T2", Agent::Qc);
+            let target = fx.repo.dir.path().join("outside.md");
+            fs::write(&target, "keep").unwrap();
+            std::os::unix::fs::symlink(
+                &target,
+                fx.repo.root.join(".vr-team/workspace/05_qc_T2.md"),
+            )
+            .unwrap();
+            assert!(
+                refused(call(
+                    &fx.env,
+                    Kind::ReportDone,
+                    &qc,
+                    json!({"summary": "x", "notes": "y"})
+                ))
+                .contains("notes not written")
+            );
+            assert_eq!(fs::read_to_string(&target).unwrap(), "keep");
+            // A running worker's report shows in its status.
+            let h = spawn(&fx, "T3", "developer");
+            let dev3 = worker_role(&fx, "T3", Agent::Developer);
+            let v = ok(call(
+                &fx.env,
+                Kind::ReportDone,
+                &dev3,
+                json!({"summary": "all green"}),
+            ));
+            assert_eq!(v["status"], "review");
+            assert!(v.get("notes").is_none());
+            assert_eq!(status(&fx, &h)["report"]["summary"], "all green");
+            kill(&fx, &h);
+        }
     }
 }
