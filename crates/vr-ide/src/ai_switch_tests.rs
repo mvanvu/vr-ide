@@ -239,7 +239,12 @@ impl Env {
 /// account itself was never used: the order after the last named one wraps to it), and a
 /// state folder.
 fn setup(named: &[&str]) -> Env {
-    setup_tool("claude", &crate::ai_tests::with_screen_reset(AGENT), named)
+    let reset = crate::ai_tests::screen_reset().0;
+    setup_tool(
+        "claude",
+        &crate::ai_tests::with_screen_reset(AGENT, &reset),
+        named,
+    )
 }
 
 /// [`setup`] for `tool` (claude or codex) played by the script `agent`.

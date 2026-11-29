@@ -1318,12 +1318,18 @@ pub(crate) fn screen_reset() -> (String, String) {
     (format!("{h12}:{m:02}{half}"), format!("{h:02}:{m:02}"))
 }
 
-/// `script` with each `resets 3pm` of its limit lines put at [`screen_reset`].
-pub(crate) fn with_screen_reset(script: &str) -> String {
-    script.replace("resets 3pm", &format!("resets {}", screen_reset().0))
+/// `script` with each `resets 3pm` of its limit lines put at `on_screen` (a [`screen_reset`]).
+pub(crate) fn with_screen_reset(script: &str, on_screen: &str) -> String {
+    script.replace("resets 3pm", &format!("resets {on_screen}"))
 }
 
 fn limit_app() -> (tempfile::TempDir, App, PathBuf) {
+    limit_app_at(&screen_reset())
+}
+
+/// [`limit_app`] whose limit line shows `reset` (one [`screen_reset`], so a test asserting its
+/// clock reads the same minute the script prints).
+fn limit_app_at(reset: &(String, String)) -> (tempfile::TempDir, App, PathBuf) {
     let (d, mut app) = ai_app();
     let state = d.path().join(".state");
     std::fs::create_dir(&state).unwrap();
@@ -1331,7 +1337,7 @@ fn limit_app() -> (tempfile::TempDir, App, PathBuf) {
     let agent = script(
         &d.path().join(".bin"),
         "limits",
-        &with_screen_reset(LIMIT_AGENT),
+        &with_screen_reset(LIMIT_AGENT, &reset.0),
     );
     app.settings.ai_tools = vec![tool("claude", &agent, true)];
     start(&mut app, &d, 0);
@@ -1357,7 +1363,8 @@ fn agent_says(app: &mut App, cmd: &str, want: &str, at: Instant) {
 
 #[test]
 fn ai_limit_counts_after_a_quiet_second_with_one_notice_per_event() {
-    let (_d, mut app, state) = limit_app();
+    let reset = screen_reset();
+    let (_d, mut app, state) = limit_app_at(&reset);
     let t0 = Instant::now();
     let s = |ms: u64| t0 + Duration::from_millis(ms);
     agent_says(&mut app, "limit", "hit your", s(0));
@@ -1367,10 +1374,7 @@ fn ai_limit_counts_after_a_quiet_second_with_one_notice_per_event() {
     pass(&mut app, s(1000));
     assert_eq!(
         limit_notices(&app),
-        [format!(
-            "claude hit its usage limit (resets {})",
-            screen_reset().1
-        )]
+        [format!("claude hit its usage limit (resets {})", reset.1)]
     );
     assert!(app.ai.sessions[0].limit_seen);
     assert!(
