@@ -618,13 +618,25 @@ fn action_rows(
         .map(|a| text_width(&a.face))
         .max()
         .unwrap_or(0);
+    // Faces line up only while every key still fits beside the widest one.
+    let key_w = actions
+        .iter()
+        .filter_map(|a| app.display_key(a.command))
+        .map(|k| text_width(&k))
+        .max()
+        .unwrap_or(0);
+    let aligned = usize::from(face_w) + 2 + usize::from(key_w) <= usize::from(pen.width);
     let mut hits = Vec::new();
     for (i, a) in actions.iter().enumerate() {
         let y = row + i as u16;
         if pen.top + y >= pen.bottom || pen.width == 0 {
             break;
         }
-        let pad = usize::from(face_w - text_width(&a.face));
+        let pad = if aligned {
+            usize::from(face_w - text_width(&a.face))
+        } else {
+            0
+        };
         let end = pen.put(0, y, &format!("{}{}", a.face, " ".repeat(pad)), p.button);
         if let Some(key) = app.display_key(a.command) {
             pen.put(end + 2, y, &key, p.head);
