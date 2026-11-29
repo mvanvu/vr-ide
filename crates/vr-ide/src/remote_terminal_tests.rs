@@ -39,7 +39,14 @@ struct Server {
 
 /// A remote window whose workspace folder is `root` on the server.
 fn remote_app(root: &Path) -> (App, Server) {
+    remote_app_after(root, |_| {})
+}
+
+/// [`remote_app`] whose local window is set up by `before` (the tabs it had) before it turns
+/// remote.
+fn remote_app_after(root: &Path, before: impl FnOnce(&mut App)) -> (App, Server) {
     let (mut app, clip) = test_app(root);
+    before(&mut app);
     let install = tempfile::tempdir().unwrap();
     let (remote, handle) = testkit::remote(install.path());
     let fs = RemoteFs::new(remote.clone());
@@ -89,6 +96,23 @@ fn wait_status(app: &App, want: TermStatus) {
 
 fn proc_alive(pid: u32) -> bool {
     Path::new(&format!("/proc/{pid}")).exists()
+}
+
+/// The processes whose working folder is `dir` (the testkit "server" runs on this machine).
+fn procs_in(dir: &Path) -> Vec<u32> {
+    let mut pids: Vec<u32> = std::fs::read_dir("/proc")
+        .unwrap()
+        .filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok())
+        .filter(|pid| std::fs::read_link(format!("/proc/{pid}/cwd")).is_ok_and(|c| c == dir))
+        .collect();
+    pids.sort_unstable();
+    pids
+}
+
+/// The terminal panel shown with the keys (Enter on an ended tab reaches it).
+fn focus_terminal(app: &mut App) {
+    app.terminal.visible = true;
+    app.focus = crate::app::Focus::Terminal;
 }
 
 /// A new terminal from the panel's '+' path, focused.
@@ -223,8 +247,27 @@ fn remote_terminal_typing_paste_resize_and_colours_reach_the_server_shell() {
     key(&mut app, KeyCode::Enter);
     wait_text(&app, "pasted-7");
     tab(&app).resize(101, 33, (0, 0));
-    line(&mut app, "stty size");
-    wait_text(&app, "33 101");
+    // The resize travels on the link's control channel and typing through the input pipe, so
+    // a line typed at once may reach the shell first: ask again until the size is there.
+    let deadline = Instant::now() + WAIT;
+    loop {
+        line(&mut app, "stty size");
+        let asked = Instant::now();
+        while asked.elapsed() < Duration::from_millis(500) {
+            if tab(&app).screen_text().contains("33 101") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let screen = tab(&app).screen_text();
+        if screen.contains("33 101") {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the resize never reached the server:\n{screen}"
+        );
+    }
     line(&mut app, "printf 'R24\\033[31mRED\\033[0m\\n'");
     let screen = wait_text(&app, "R24RED");
     let g = tab(&app).grid_now();
@@ -312,7 +355,76 @@ fn remote_terminal_quit_question_counts_remote_terminals() {
     );
 }
 
+#[test]
+fn remote_terminal_quit_question_counts_only_running_remote_tabs_as_remote() {
+    let (_d, root) = project();
+    let (mut app, _s) = remote_app_after(&root, |app| {
+        // A local terminal left running from before the window turned remote.
+        let t = TermTab::fake(Grid::default(), "bash", TermStatus::Running);
+        app.terminal.tabs.push(t);
+    });
+    app.run_command("terminal.new", CmdArgs::None);
+    assert_eq!(app.terminal.tabs.len(), 2, "{}", notices(&app));
+    assert!(!term::quit_allowed(&mut app));
+    let d = app.dialog.as_ref().expect("the quit question");
+    let crate::ui::dialog::DialogWidget::Confirm(c) = &d.widget else {
+        panic!("a confirm dialog");
+    };
+    assert_eq!(
+        c.message,
+        "1 remote terminal still running; quitting ends it. \
+         1 terminal still running; quitting ends it."
+    );
+}
+
+#[test]
+fn remote_terminal_a_tab_closed_while_starting_leaves_no_shell_on_the_server() {
+    let (_d, root) = project();
+    let (mut app, s) = remote_app(&root);
+    // The start waits on the held link; the tab closes before the server answers.
+    s.handle.cut();
+    new_terminal(&mut app);
+    assert!(tab(&app).running(), "starting");
+    term::close_tab(&mut app, 0);
+    assert!(app.terminal.tabs.is_empty());
+    s.handle.heal();
+    // A second start on the same link is answered after the first one, so once its shell
+    // runs the first start has reached the server too.
+    new_terminal(&mut app);
+    line(&mut app, "echo second-$((6+6))");
+    wait_text(&app, "second-12");
+    let pid = tab(&app).pid().expect("the second shell's pid");
+    wait_until("only the second shell left in the folder", || {
+        procs_in(&root) == vec![pid]
+    });
+}
+
 // ---- AC-R15 (D32): a drop ends the tab, Enter restarts after the reconnect ------------------
+
+#[test]
+fn remote_terminal_restart_of_a_local_tab_sends_no_local_folder_to_the_server() {
+    let (_d, root) = project();
+    let (_l, local) = project();
+    let local_dir = local.join("only-here");
+    let (mut app, _s) = remote_app_after(&root, |app| {
+        // An exited local shell left from before the window turned remote.
+        let mut t = TermTab::fake(Grid::default(), "bash", TermStatus::Exited(0));
+        t.cwd = Some(local_dir.clone());
+        app.terminal.tabs.push(t);
+    });
+    focus_terminal(&mut app);
+    key(&mut app, KeyCode::Enter);
+    let t = tab(&app);
+    assert!(t.is_remote(), "{}", notices(&app));
+    assert_eq!(
+        t.cwd.as_deref(),
+        Some(root.as_path()),
+        "the server workspace folder, never the local {}",
+        local_dir.display()
+    );
+    line(&mut app, "echo qp:$PWD:$((2*21))");
+    wait_text(&app, &format!("qp:{}:42", root.display()));
+}
 
 #[test]
 fn remote_terminal_drop_shows_connection_lost_enter_says_not_connected_and_restarts_after_reconnect()
@@ -342,7 +454,15 @@ fn remote_terminal_drop_shows_connection_lost_enter_says_not_connected_and_resta
 
     // Enter while the link is down: one notice, nothing started, the tab kept as it is.
     key(&mut app, KeyCode::Enter);
-    assert!(notices(&app).contains("not connected"), "{}", notices(&app));
+    // Nothing is queued: the notice asks for Enter again rather than promising a start.
+    assert!(
+        notices(&app).contains(&format!(
+            "not connected to {}: press Enter again",
+            crate::ui::safe_text::sanitize(&s.remote.info().host)
+        )),
+        "{}",
+        notices(&app)
+    );
     assert_eq!(tab(&app).status(), TermStatus::ConnectionLost);
 
     let sup = Supervisor::start(
@@ -422,6 +542,62 @@ fn remote_terminal_while_disconnected_no_tab_is_started() {
     assert!(notices(&app).contains("not connected"), "{}", notices(&app));
     assert!(term::type_line(&mut app, "echo x", LineTarget::Active).is_err());
     assert!(app.terminal.tabs.is_empty());
+}
+
+// ---- AC-R19: no plain ssh from a remote window ----------------------------------------------
+
+/// An `ssh` stand-in that logs each session start and fails its login.
+const FAILING_SSH: &str = r#"#!/bin/sh
+dir=$(dirname "$0")
+if [ "$1" = "-G" ]; then echo "permitlocalcommand no"; exit 0; fi
+printf 'S %s\n' "$*" >> "$dir/log"
+echo "Permission denied (publickey)."
+exit 255
+"#;
+
+#[test]
+fn remote_terminal_enter_on_an_ended_plain_ssh_tab_shows_the_guard_and_runs_no_ssh() {
+    let (_d, root) = project();
+    let fx = tempfile::tempdir().unwrap();
+    let shim = fx.path().join("ssh");
+    crate::ssh_tests::write_executable(&shim, FAILING_SSH);
+    let home = fx.path().join("home");
+    std::fs::create_dir_all(home.join(".ssh")).unwrap();
+    std::fs::write(home.join(".ssh/config"), "").unwrap();
+    let log = fx.path().join("log");
+    let starts = || {
+        std::fs::read_to_string(&log)
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
+    let (mut app, _s) = remote_app_after(&root, |app| {
+        app.ssh.bin = Some(shim.clone());
+        app.ssh.home = Some(home.clone());
+        app.ssh.recent_file = Some(fx.path().join("ssh-recent"));
+        crate::commands::ssh::connect(app, "web1").expect("a local plain ssh tab");
+        let deadline = Instant::now() + WAIT;
+        while !app
+            .terminal
+            .tabs
+            .first()
+            .is_some_and(|t| t.ssh.is_some() && t.status() == TermStatus::Exited(255))
+        {
+            assert!(Instant::now() < deadline, "the ssh tab ends");
+            term::refresh(app);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    });
+    assert_eq!(starts(), 1);
+    focus_terminal(&mut app);
+    key(&mut app, KeyCode::Enter);
+    let refused = crate::place::not_available(Lang::En, "A plain SSH tab");
+    assert!(notices(&app).contains(&refused), "{}", notices(&app));
+    assert_eq!(app.terminal.tabs.len(), 1);
+    assert!(tab(&app).ssh.is_some() && !tab(&app).is_remote());
+    assert_eq!(tab(&app).status(), TermStatus::Exited(255));
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(starts(), 1, "no local ssh ran again");
 }
 
 // ---- SEC-R8: no local program, no local path ------------------------------------------------

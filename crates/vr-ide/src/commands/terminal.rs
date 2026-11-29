@@ -983,12 +983,19 @@ fn restart(app: &mut App) {
     let i = app.terminal.active;
     let output = Arc::new(AtomicBool::new(false));
     if app.is_remote() {
-        // The tab's own start folder on the server (AC-R15); never a local path.
-        let dir = app.terminal.tabs.get(i).and_then(|t| t.cwd.clone());
-        match spawn_remote(app, &output, dir) {
+        // A server tab restarts in its own start folder there (AC-R15). A local tab left from
+        // before the window turned remote holds a local path, which is never sent: it starts
+        // where a new server tab would.
+        let dir = match app.terminal.tabs.get(i) {
+            Some(t) if t.remote => t.cwd.clone(),
+            _ => remote_tab_dir(app),
+        };
+        match spawn_remote(app, &output, dir.clone()) {
             Ok((term, shell)) => {
                 replace_term(app, i, term, shell, output);
-                app.terminal.tabs[i].remote = true;
+                let tab = &mut app.terminal.tabs[i];
+                tab.remote = true;
+                tab.cwd = dir;
             }
             Err(text) => app.warn(text),
         }
@@ -2021,14 +2028,20 @@ pub fn quit_allowed_for(app: &mut App, action: DialogAction) -> bool {
     if std::mem::take(&mut app.terminal.quit_confirmed) {
         return true;
     }
-    let n = app.terminal.running();
+    // Local tabs left from before the window turned remote are named as local terminals.
+    let remote = (app.terminal.tabs.iter())
+        .filter(|t| t.is_remote() && t.running())
+        .count();
+    let local = app.terminal.running() - remote;
     let mut parts = Vec::new();
-    let remote = app.is_remote();
-    match n {
+    match remote {
         0 => {}
-        1 if remote => parts.push(app.t("remote_term.quit_one").to_string()),
+        1 => parts.push(app.t("remote_term.quit_one").to_string()),
+        n => parts.push(app.tf("remote_term.quit_many", &[("n", &n)])),
+    }
+    match local {
+        0 => {}
         1 => parts.push(app.t("terminal.quit_one").to_string()),
-        n if remote => parts.push(app.tf("remote_term.quit_many", &[("n", &n)])),
         n => parts.push(app.tf("terminal.quit_many", &[("n", &n)])),
     }
     match app.ai.running() {

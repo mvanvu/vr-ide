@@ -182,15 +182,16 @@ impl Deferred {
         if st.end.is_some() {
             return false;
         }
-        let size = st.size.take();
-        st.inner = Some(inner.clone());
-        drop(st);
-        self.cv.notify_all();
-        if let Some((c, r, w, h)) = size
+        // Replayed under the lock: a resize asked meanwhile waits and reaches the link after
+        // it, so the last size asked wins. The link's resize only queues a message.
+        if let Some((c, r, w, h)) = st.size.take()
             && (c, r) != started
         {
             let _ = inner.resize(c, r, w, h);
         }
+        st.inner = Some(inner);
+        drop(st);
+        self.cv.notify_all();
         true
     }
 
@@ -338,6 +339,66 @@ mod tests {
         assert_eq!(
             d.wait(Duration::from_millis(1)),
             Some(TermStatus::Exited(3))
+        );
+    }
+
+    /// Logs when each resize enters and leaves; the replayed size (100x30) takes a while.
+    struct Slow {
+        log: Mutex<Vec<String>>,
+        entered: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    }
+
+    impl PtyControl for Slow {
+        fn resize(&self, c: u16, r: u16, _: u16, _: u16) -> Result<(), TermError> {
+            self.log.lock().unwrap().push(format!("in {c}x{r}"));
+            if (c, r) == (100, 30) {
+                if let Some(tx) = self.entered.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                std::thread::sleep(Duration::from_millis(300));
+            }
+            self.log.lock().unwrap().push(format!("out {c}x{r}"));
+            Ok(())
+        }
+        fn signal(&self, _: PtySignal) -> bool {
+            true
+        }
+        fn foreground(&self) -> Option<Foreground> {
+            None
+        }
+        fn pid(&self) -> Option<u32> {
+            None
+        }
+        fn wait(&self, _: Duration) -> Option<TermStatus> {
+            None
+        }
+    }
+
+    #[test]
+    fn remote_terminal_deferred_a_resize_during_the_hand_over_lands_after_the_replay() {
+        let d = Arc::new(Deferred::default());
+        d.resize(100, 30, 0, 0).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let slow = Arc::new(Slow {
+            log: Mutex::default(),
+            entered: Mutex::new(Some(tx)),
+        });
+        let handing = {
+            let (d, slow) = (d.clone(), slow.clone());
+            std::thread::spawn(move || d.hand_over(slow, (80, 24)))
+        };
+        rx.recv().unwrap();
+        // The window resizes while the size asked during the start is being replayed: the
+        // newer size must reach the server last, never in between.
+        let resizing = {
+            let d = d.clone();
+            std::thread::spawn(move || d.resize(120, 40, 0, 0).unwrap())
+        };
+        assert!(handing.join().unwrap());
+        resizing.join().unwrap();
+        assert_eq!(
+            *slow.log.lock().unwrap(),
+            vec!["in 100x30", "out 100x30", "in 120x40", "out 120x40"]
         );
     }
 
