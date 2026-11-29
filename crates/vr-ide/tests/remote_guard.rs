@@ -57,7 +57,9 @@ use vr_remote::testkit::{self, ServerHandle};
 enum Arg {
     /// Every run.
     Any,
-    /// Only the run with a path argument.
+    /// Only the run with a path argument (no row needs it since R23 wired `file.open <path>`;
+    /// kept until R35 removes the list).
+    #[allow(dead_code)]
     Path,
 }
 
@@ -65,7 +67,6 @@ enum Arg {
 /// R35 runs every command and this list goes. A `LocalOnly` command never needs a row here: the
 /// guard refuses it before it runs.
 const PENDING: &[(&str, Arg, &str)] = &[
-    ("file.open", Arg::Path, "R23"),
     ("terminal.new", Arg::Any, "R24"),
     ("terminal.toggle", Arg::Any, "R24"),
 ];
@@ -287,7 +288,11 @@ impl Machine {
         let config = home.join(".config/vr-ide");
         let state = home.join(".local/state/vr-ide");
         let decoy = home.join("work/shop");
-        let prefix = base.join("host");
+        // The in-process helper shares this process and so its armed fence (a real helper is
+        // another process): its folder lies in the allowed state dir, so the helper's own
+        // fenced calls (its file watches) pass, while every path the window names (the decoy's)
+        // stays outside the allowed dirs.
+        let prefix = state.join("host");
         let server_dir = base.join("install");
         let spy = base.join("spy");
         let spy_log = base.join("spy.log");

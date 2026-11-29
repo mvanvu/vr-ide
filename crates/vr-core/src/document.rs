@@ -390,6 +390,15 @@ pub struct Document {
     disk: Option<Snapshot>,
     own_writes: Option<OwnWrites>,
     backing: Backing,
+    /// Unique for the process: late answers (a remote save, a reload) find their tab by it, as
+    /// indexes, paths and revisions repeat across tabs.
+    id: u64,
+}
+
+/// The next document id (never reused while the process runs).
+fn next_id() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 impl Document {
@@ -408,6 +417,7 @@ impl Document {
             disk: None,
             own_writes: None,
             backing: Backing::LocalDisk,
+            id: next_id(),
         }
     }
 
@@ -427,6 +437,7 @@ impl Document {
             disk: Some(loaded.snapshot),
             own_writes: None,
             backing: Backing::LocalDisk,
+            id: next_id(),
         })
     }
 
@@ -450,6 +461,7 @@ impl Document {
             disk: None,
             own_writes: None,
             backing: Backing::External,
+            id: next_id(),
         })
     }
 
@@ -485,6 +497,11 @@ impl Document {
     /// For a remote workspace that tracks the file itself.
     pub fn set_disk_state(&mut self, s: DiskState) {
         self.disk_state = s;
+    }
+
+    /// This document's id, unique for the process.
+    pub fn id(&self) -> u64 {
+        self.id
     }
 
     pub fn backing(&self) -> Backing {
