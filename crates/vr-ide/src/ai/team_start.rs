@@ -431,11 +431,19 @@ pub(crate) fn prose_notice(app: &mut App, why: &Prose) {
 /// Binds the grant's token to the leader's PTY child `pid` right after the spawn (SEC-O5):
 /// its process tree, and only it, gets the leader role.
 pub(crate) fn bind(app: &App, grant: &mut Grant, pid: Option<u32>) {
+    #[cfg(test)]
+    let pid = pid.filter(|_| !FAIL_BIND.with(std::cell::Cell::get));
     let server = app.orch.get().and_then(|o| o.server());
     grant.bound = match (server, pid) {
         (Some(s), Some(pid)) => s.bind_root(&grant.token, pid),
         _ => false,
     };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test seam: [`bind`] fails as for a leader process already gone.
+    pub(crate) static FAIL_BIND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Ends a grant: its token is revoked (open bridge connections close) and its config file goes.

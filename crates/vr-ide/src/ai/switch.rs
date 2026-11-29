@@ -1044,6 +1044,9 @@ fn run(
             // Both holds go: the old run has ended, the new one never ran. No further attempt.
             s.account_lock = None;
             drop(lock);
+            // P2-9: the ended run's leader token goes too.
+            let old = s.team_grant.take();
+            super::team_start::retire(app, old);
             app.error(format!("AI: switch to {target} failed: {e}"));
         }
         Ok(((t, program, output, usage_files, grant), mode)) => {

@@ -1020,6 +1020,20 @@ fn start_program(
     root: &Path,
     kind: spawn::Kind<'_>,
 ) -> Result<Started, String> {
+    start_run(app, tool, account, start, root, kind, true)
+}
+
+/// [`start_program`]; `native`: a claude team run may ask for the native tools (false: the
+/// prose path, after a native start whose process could not be bound).
+fn start_run(
+    app: &mut App,
+    tool: &AiTool,
+    account: Option<&str>,
+    start: spawn::Start<'_>,
+    root: &Path,
+    kind: spawn::Kind<'_>,
+    native: bool,
+) -> Result<Started, String> {
     let path = agent_path(app);
     let program = spawn::resolve(&tool.command, path.as_deref())
         .ok_or_else(|| format!("{} not on PATH (ai_tools in settings)", tool.name))?;
@@ -1036,7 +1050,7 @@ fn start_program(
     // P2-9: a team leader gets the native tools only from the orchestrator of its repo (a new
     // token for every run); else it runs the prose path, with one notice.
     let mut grant = None;
-    if matches!(kind, spawn::Kind::Team { .. }) && tool.name == spawn::TEAM_TOOL {
+    if native && matches!(kind, spawn::Kind::Team { .. }) && tool.name == spawn::TEAM_TOOL {
         match team_start::leader_grant(app, root) {
             Ok(g) => grant = Some(g),
             Err(why) => team_start::prose_notice(app, &why),
@@ -1095,8 +1109,15 @@ fn start_program(
         // SEC-O5: right after the spawn, the leader's tree becomes the token's root.
         team_start::bind(app, g, t.pid());
         if !g.bound {
+            // An unbound grant must not outlive this start, and the run must not keep the
+            // native env and config: it ends now and starts again on the prose path.
+            t.force_kill();
+            drop(t);
+            drop(usage_files);
+            team_start::retire(app, grant.take());
             let why = team_start::Prose::Failed("the leader process could not be bound".into());
             team_start::prose_notice(app, &why);
+            return start_run(app, tool, account, start, root, kind, false);
         }
     }
     Ok((t, program, output, usage_files, grant))

@@ -496,3 +496,98 @@ fn team_start_config_body_keeps_the_token_out_of_argv() {
     assert_eq!(s["env"][TOKEN_ENV], token.hex());
     assert_eq!(s["timeout"], 120_000);
 }
+
+/// Quick pass Low 1: the leader's process cannot be bound: that run ends at once, its token is
+/// revoked and its config removed, and the leader starts again on the prose path (no env, no
+/// `--mcp-config`, no allow-list) with one notice.
+#[test]
+fn team_start_unbound_leader_restarts_on_the_prose_path_with_one_notice() {
+    let mut e = Env::new(true);
+    super::FAIL_BIND.with(|f| f.set(true));
+    super::start(&mut e.app, "").unwrap();
+    e.settle();
+    super::FAIL_BIND.with(|f| f.set(false));
+    assert_eq!(e.app.ai.sessions.len(), 1);
+    assert!(e.app.ai.sessions[0].team_grant.is_none());
+    // The native run may or may not have logged before it was killed; the run kept is prose.
+    let deadline = Instant::now() + WAIT;
+    let last = loop {
+        let text = std::fs::read_to_string(&e.log).unwrap_or_default();
+        let got = parse(&text);
+        // The killed run may have stopped before its `END`; the kept run ends the log with one.
+        let complete = text.ends_with("END\n");
+        if complete
+            && got
+                .last()
+                .is_some_and(|l| l.cfg.is_none() && l.settings.is_some())
+        {
+            break got.into_iter().last().unwrap();
+        }
+        assert!(Instant::now() < deadline, "no prose start logged:\n{text}");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert_prose(&last);
+    assert!(
+        e.app.ai.sessions[0].running(),
+        "the prose run is the one kept"
+    );
+    assert!(e.configs().is_empty(), "the unbound config is gone");
+    let said = e.team_notices();
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains("could not be bound"), "{said:?}");
+}
+
+/// Quick pass Low 3 (USER-7): the automatic switch at a limit (not the manual one) gives the
+/// team leader's run on the next account a new token and revokes the old one.
+#[test]
+fn team_start_automatic_switch_at_a_limit_reissues_the_token() {
+    use crate::ai::limits::{self, AccountState};
+    let mut e = Env::new(true);
+    super::start(&mut e.app, "").unwrap();
+    e.settle();
+    e.starts(1);
+    let old = e.grant(0).token().clone();
+    crate::ai::accounts::create(&e.state, "claude", "b").unwrap();
+    // An automatic switch goes only to an account sharing the history (as in the switch tests).
+    let shared = e.d.path().join(".home/.claude/projects");
+    std::fs::create_dir_all(&shared).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o700)).unwrap();
+    e.app
+        .ai
+        .history_dirs
+        .insert("claude".into(), shared.canonicalize().unwrap());
+    let known = [("claude/b", true), ("claude/default", true)]
+        .into_iter()
+        .map(|(k, works)| {
+            (
+                k.to_string(),
+                AccountState {
+                    works,
+                    ..Default::default()
+                },
+            )
+        })
+        .collect();
+    limits::save_state(&e.state, &known).unwrap();
+    assert!(e.app.ai.sessions[0].auto_switch);
+    // What the limit check sets on a new limit screen; the switch tick then acts on it.
+    e.app.ai.sessions[0].limit_seen = true;
+    let deadline = Instant::now() + WAIT;
+    while e.app.ai.sessions[0].account.as_deref() != Some("b") {
+        assert!(
+            Instant::now() < deadline,
+            "never switched: {:?}",
+            e.app.notices
+        );
+        e.step();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let l = e.starts(2);
+    let g = e.grant(0);
+    assert!(g.bound);
+    assert_ne!(g.token(), &old);
+    assert_native(&e, &l[1], g.token(), g.config());
+    assert!(e.revoked(&old));
+    assert_eq!(e.configs(), [e.grant(0).config().to_path_buf()]);
+}
