@@ -9,3 +9,5 @@
 **/*.webm
 /local.md
 **/.task-base/
+workspace/board-*.json
+/orchestrator.lock

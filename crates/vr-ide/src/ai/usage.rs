@@ -307,6 +307,10 @@ pub(crate) fn civil_from_days(days: i64) -> (i64, i64, i64) {
 /// From this percent a window is nearly used up: warning colour in the tab, one notice.
 pub const WARN_PERCENT: f64 = 90.0;
 
+/// How long the notice of a window at [`WARN_PERCENT`] stays (B2): the tab keeps showing the
+/// live percent in the warning colour, so the notice is news, not a standing message.
+pub const USAGE_WARN_TTL: Duration = Duration::from_secs(15);
+
 const MONTH_NAMES: [&str; 12] = [
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
 ];
@@ -593,8 +597,16 @@ pub(crate) fn warn_high(app: &mut crate::app::App, i: usize, now: i64) {
         }
         texts.push(text);
     }
-    for t in texts {
-        app.warn(t);
+    // Timed (B2): a warning without one stayed until Escape, which the AI pane hands to the
+    // tool, so it outlived the window it spoke of (a weekly one for days).
+    for text in texts {
+        app.push_notice(crate::app::Notice {
+            level: crate::app::NoticeLevel::Warning,
+            text,
+            expires: Some(Instant::now() + USAGE_WARN_TTL),
+            until_next: false,
+            detail: None,
+        });
     }
 }
 
