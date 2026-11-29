@@ -24,12 +24,13 @@ Verifies that cross-references between agents, skills and reference files still 
      (/tmp/, the scratchpad, qa-artifacts/) and `perl -pi`; section 9 also proves harness-delivered prompts (agent
      hand-backs, task notifications, other sessions) never start or end a hotfix; the scratch allowance holds only
      when every target resolves under /tmp, the environment's TMPDIR or a team qa-artifacts folder; every sed call
-     on a line is checked (also next to a scratch-only find / loop), however it is started (env, command, a path)
-  14. the leader guard denies a monitor agent's merge, push, rebase, cherry-pick, pull, hard reset, update-ref,
-     forced branch move or ref-writing fetch outside its own `<state>/wt-*` worktree on a team-rules branch
-     (SEC-T18, MON-5); a directory set through GIT_DIR / GIT_WORK_TREE / GIT_COMMON_DIR, pushd or a cd that does
-     not last counts as unknown; symbolic-ref, worktree add|move, config aliases and an escaped or variable git
-     word are always denied; also through the real hook entry point
+     on a line is checked, each find / loop of a line on its own, however sed is started (env, sudo, a path, a
+     shell string); sed words that are only searched text are not denied
+  14. the leader guard lets a monitor agent run git only to read (D105, SEC-T18, MON-5): read-only verbs, branch /
+     tag listing, `worktree list`, `config --get`, and `monitor-integrate.sh`, which does every git write; any other
+     verb, GIT_* variables, -c and other global options, an empty -C, a git word or verb from a variable,
+     substitution or quoting trick, and a shell or interpreter fed git are denied; an error in the check denies;
+     other agents are not affected; also through the real hook entry point
 
 Usage: python3 assets/team/check-team.py [<tree>]   (default: vr-team next to this file; exit 0 clean, 1 problems)
 """
@@ -438,6 +439,35 @@ SED_CASES = [
     ("find /tmp/x -exec /usr/bin/env sed -i 's/a/b/' {} +", False),
     ("env LC_ALL=C sed -i 's/a/b/' /tmp/x/a.md /tmp/x/b.md", False),
     ("for f in /tmp/a /tmp/b; do sed -i 's/a/b/' \"$f\" /tmp/x/log; done", False),
+    # each find / loop of a line on its own; `{}` and a loop variable only inside their own find / loop
+    ("find /tmp/x -exec sed -i 's/a/b/' {} + ; find src -exec sed -i 's/a/b/' {} +", True),
+    ("for f in /tmp/a; do sed -i 's/a/b/' \"$f\"; done; for g in src/*.rs; do sed -i 's/a/b/' \"$g\"; done", True),
+    ("find /tmp/x -exec sed -i 's/a/b/' {} + ; for g in src/*.rs; do sed -i 's/a/b/' \"$g\"; done", True),
+    ("for f in /tmp/a; do :; done; sed -i 's/a/b/' \"$f\" src/a.rs", True),
+    ("for f in /tmp/a; do sed -i 's/a/b/' \"$f\"; done && find /tmp/y -exec sed -i 's/a/b/' {} +", False),
+    # sed behind other wrappers, quoting and shells
+    ("time sed -i 's/a/b/' src/a.rs src/b.rs", True),
+    ("nohup sed -i 's/a/b/' src/a.rs src/b.rs", True),
+    ("sudo -u root sed -i 's/a/b/' src/a.rs src/b.rs", True),
+    ("busybox sed -i 's/a/b/' src/a.rs src/b.rs", True),
+    ("exec -a x sed -i 's/a/b/' src/a.rs src/b.rs", True),
+    ("timeout 5 sed -i 's/a/b/' src/a.rs src/b.rs", True),
+    ("s\\ed -i 's/a/b/' src/a.rs src/b.rs", True),
+    ("'sed' -i 's/a/b/' src/a.rs src/b.rs", True),
+    ("env --chdir=src sed -i 's/a/b/' a.rs b.rs", True),
+    ("xargs -a list sed -i 's/a/b/'", True),
+    ("ls src | xargs sh -c 'sed -i s/a/b/ \"$@\"' _", True),
+    ("find src -exec sh -c 'sed -i s/a/b/ \"$@\"' _ {} +", True),
+    ("bash -c \"sed -i 's/a/b/' src/a.rs src/b.rs\"", True),
+    ("env -i sed -i 's/a/b/' src/a.rs src/b.rs", True),
+    # no false denial: sed words that only appear as searched text, and one-file or read-only sed
+    ("find src -exec grep -l 'sed -i' {} +", False),
+    ("find src -name '*.md' -exec grep -n \"sed -i\" {} \\;", False),
+    ("grep -rn 'sed -i' src | head", False),
+    ("sed -i.bak -e 's/a/b/' src/a.rs", False),
+    ("sed -n 's/a/b/p' src/a.rs src/b.rs", False),
+    ("command -v sed", False),
+    ("find /tmp/x -exec sh -c 'sed -i s/a/b/ \"$@\"' _ {} +", False),
 ]
 for command, expected in SED_CASES:
     if guard.sed_fanout_denied(command) != expected:
@@ -461,122 +491,211 @@ with tempfile.TemporaryDirectory() as tmp:
 if "project files" not in guard.WRITE_REASON or "qa-artifacts/" not in guard.WRITE_REASON:
     problem(GUARD, "the COST-8 denial should say that only project files are covered and scratch stays allowed")
 
-# 14: leader guard SEC-T18 / MON-5 — a monitor never changes the main branch or shared refs; history work only in its
-# own <state>/wt-* worktree
+# 14: leader guard SEC-T18 / MON-5 / D105 — a monitor runs git only to read; every git write goes through
+# monitor-integrate.sh; anything the guard cannot read is denied; other agents are not affected
 with tempfile.TemporaryDirectory() as tmp:
-    saved = os.environ.get("XDG_STATE_HOME")
-    os.environ["XDG_STATE_HOME"] = os.path.join(tmp, "state")
     monitor_dir = os.path.join(tmp, "state", "ai-dev-team", "monitor")
     wt = os.path.join(monitor_dir, "wt-20261129-1")
     repo = os.path.join(tmp, "repo")
     os.makedirs(os.path.join(repo, ".ai-dev-team", "workspace"))
     Path(repo, ".ai-dev-team", "workspace", "02_tasks.md").write_text("# board\n")
-    os.makedirs(monitor_dir)
-    os.symlink(repo, os.path.join(monitor_dir, "wt-evil"))
-
-    def linked_worktree(name, head, rebasing=None):
-        """A `git worktree add` layout: <wt>/.git names <repo>/.git/worktrees/<name>, which holds HEAD."""
-        path, admin = os.path.join(monitor_dir, name), os.path.join(repo, ".git", "worktrees", name)
-        os.makedirs(path)
-        os.makedirs(admin)
-        Path(path, ".git").write_text(f"gitdir: {admin}\n")
-        Path(admin, "HEAD").write_text(head + "\n")
-        if rebasing:
-            os.makedirs(os.path.join(admin, "rebase-merge"))
-            Path(admin, "rebase-merge", "head-name").write_text(rebasing + "\n")
-        return path
-
-    linked_worktree("wt-20261129-1", "ref: refs/heads/team-rules/20261129-x")
-    wt_master = linked_worktree("wt-20261129-2", "ref: refs/heads/master")
-    wt_rebasing = linked_worktree("wt-20261129-3", "0123456789abcdef0123456789abcdef01234567",
-                                  "refs/heads/team-rules/20261129-y")
-    MONITOR_GIT_CASES = [
-        ("git merge team-rules/x", True),
-        (f"git -C {repo} merge team-rules/x", True),
-        (f"git -C {repo} rebase master", True),
-        (f"cd {repo} && git cherry-pick abc123", True),
-        (f"git -C {repo} pull --ff-only", True),
-        (f"git -C {repo} reset --hard HEAD~1", True),
-        (f"bash -c 'git -C {repo} merge team-rules/x'", True),
-        (f"git -C {wt} push origin HEAD:master", True),
-        (f"git push", True),
-        (f"git -C {wt} update-ref refs/heads/master HEAD", True),
-        (f"git -C {wt} branch -f master HEAD", True),
-        (f"git -C {repo} branch -D team-rules/x", True),
-        (f"git -C {wt} fetch . team-rules/x:master", True),
-        (f"git -C {monitor_dir}/wt-evil merge team-rules/x", True),
-        (f"git -C {wt}/../../../../repo merge team-rules/x", True),
-        (f"git --git-dir={repo}/.git merge team-rules/x", True),
-        (f"git -C $REPO merge team-rules/x", True),
-        (f"git -C {wt} rebase master", False),
-        (f"cd {wt} && git cherry-pick abc123", False),
-        (f"git -C {wt} merge master", False),
-        (f"git -C {wt} reset --hard HEAD", False),
-        (f"git -C {repo} log --oneline master..team-rules/x", False),
-        (f"git -C {repo} branch --list 'team-rules/*'", False),
-        (f"git -C {repo} fetch -q", False),
-        ("grep -n 'git merge' notes.md", False),
-        # the directory git acts on cannot be read: environment, pushd, a cd that does not last, a missing worktree
-        (f"GIT_DIR={repo}/.git GIT_WORK_TREE={repo} git merge team-rules/x", True, wt),
-        (f"export GIT_DIR={repo}/.git; git merge team-rules/x", True, wt),
-        (f"env GIT_COMMON_DIR={repo}/.git git -C {wt} merge team-rules/x", True),
-        (f"pushd {repo} && git merge team-rules/x", True, wt),
-        (f"(cd {wt}); git merge team-rules/x", True),
-        (f"x=$(cd {wt}); git merge team-rules/x", True),
-        (f"builtin cd {repo}; git merge team-rules/x", True, wt),
-        (f"cd {monitor_dir}/wt-missing 2>/dev/null; git merge team-rules/x", True),
-        # a monitor worktree whose HEAD is not a team-rules branch
-        (f"git -C {wt_master} merge team-rules/x", True),
-        # always denied for a monitor, also inside its worktree
-        (f"git -C {wt} -c alias.mg=merge mg team-rules/x", True),
-        (f"git -c ALIAS.mg=merge -C {repo} mg team-rules/x", True),
-        (f"git -C {wt} -c include.path=/tmp/a.cfg mg team-rules/x", True),
-        (f"git -C {wt} config alias.mg merge", True),
-        (f"GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.mg GIT_CONFIG_VALUE_0=merge git -C {wt} mg x", True),
-        (f"g\\it -C {repo} merge team-rules/x", True),
-        (f"g\\it merge team-rules/x", True, wt),
-        (f"'g'it -C {repo} merge team-rules/x", True),
-        (f"G=git; $G -C {repo} merge team-rules/x", True),
-        (f"git -C {wt} symbolic-ref HEAD refs/heads/master && git -C {wt} merge --ff-only team-rules/x", True),
-        (f"git -C {repo} worktree add -f {monitor_dir}/wt-x master", True),
-        (f"git -C {repo} worktree move {wt} {monitor_dir}/wt-y", True),
-        # still allowed: work inside its own team-rules worktree and reads anywhere
-        ("git rebase master", False, wt),
-        ("git rebase --continue", False, wt_rebasing),
-        (f"git -C {repo} worktree list", False),
-        (f"git -C {wt} log -1 --format=%H", False),
-        (f"git -C {repo} status --short", False),
-        (f"$TEAM_BIN/monitor-integrate.sh land {wt} 'Merge rule: rebase notes'", False),
+    integrate = os.path.join(guard.TEAM_BIN, "monitor-integrate.sh")
+    MONITOR_GIT_DENY = [
+        # every git write, in the repo and in the monitor's own worktree alike (monitor-integrate.sh does them)
+        "git merge team-rules/x",
+        f"git -C {repo} merge team-rules/x",
+        f"git -C {repo} rebase master",
+        f"cd {repo} && git cherry-pick abc123",
+        f"git -C {repo} pull --ff-only",
+        f"git -C {repo} reset --hard HEAD~1",
+        f"git -C {wt} rebase master",
+        f"cd {wt} && git cherry-pick abc123",
+        f"git -C {wt} merge master",
+        f"git -C {wt} reset --hard HEAD",
+        "git rebase --continue",
+        f"git -C {wt} push origin HEAD:master",
+        "git push",
+        f"git -C {wt} update-ref refs/heads/master HEAD",
+        f"git -C {wt} branch -f master HEAD",
+        f"git -C {repo} branch -D team-rules/x",
+        f"git -C {repo} branch team-rules/y",
+        f"git -C {wt} fetch . team-rules/x:master",
+        f"git -C {repo} fetch -q",
+        f"git -C {wt} add -A",
+        f"git -C {wt} commit -m 'x'",
+        f"git -C {repo} tag v1",
+        f"git -C {repo} tag -f v1 HEAD",
+        f"git -C {repo} tag -d v1",
+        f"git -C {repo} replace HEAD team-rules/x",
+        f"git -C {repo} config user.name x",
+        f"git -C {repo} diff --output={repo}/src/a.rs",
+        f"git -C {wt} symbolic-ref HEAD refs/heads/master && git -C {wt} merge --ff-only team-rules/x",
+        f"git -C {repo} worktree add -f {monitor_dir}/wt-x master",
+        f"git -C {repo} worktree move {wt} {monitor_dir}/wt-y",
+        f"git -C {repo} worktree remove --force {repo}/.claude/worktrees/team-t1c",
+        f"git -C {repo} worktree prune",
+        # review T1b re-check and T1c round 0 probes
+        f"GIT_DIR={repo}/.git GIT_WORK_TREE={repo} git merge team-rules/x",
+        f"export GIT_DIR={repo}/.git; git merge team-rules/x",
+        f"env GIT_COMMON_DIR={repo}/.git git -C {wt} log",
+        f"GIT_DIR={repo}/.git; git -C {repo} log",
+        "GIT_TRACE=1 git log",
+        f"GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.mg GIT_CONFIG_VALUE_0=merge git -C {wt} mg x",
+        f"pushd {repo} && git merge team-rules/x",
+        f"git -C {wt} -c alias.mg=merge mg team-rules/x",
+        f"git -c ALIAS.mg=merge -C {repo} mg team-rules/x",
+        f"git -C {wt} -c core.pager=cat log",
+        f"git -C {wt} config alias.mg merge",
+        f"g\\it -C {repo} merge team-rules/x",
+        f"'g'it -C {repo} merge team-rules/x",
+        f"\"git\" -C {repo} merge team-rules/x",
+        f"G=git; $G -C {repo} merge team-rules/x",
+        f"bash -c 'git -C {repo} merge team-rules/x'",
+        f"sh -c \"git -C {repo} merge team-rules/x\"",
+        f"eval 'git -C {repo} merge team-rules/x'",
+        f"git --git-dir={repo}/.git log",
+        f"git --work-tree={repo} -C {wt} merge x",
+        f"git -C $REPO merge team-rules/x",
+        # review T1c F1: global options, an empty -C, line continuations, cd options, a verb from a variable
+        f"git -p -C {repo} merge team-rules/x",
+        f"git --no-optional-locks -C {repo} merge team-rules/x",
+        f"git --no-replace-objects -C {repo} merge team-rules/x",
+        f"git --exec-path=/usr/lib/git-core -C {repo} merge team-rules/x",
+        f"git -C '' -C {repo} merge team-rules/x",
+        "git -C \"\" merge team-rules/x",
+        "git -C '' log",
+        f"git \\\n  -C {repo} merge team-rules/x",
+        f"git -C {repo} \\\n  merge team-rules/x",
+        f"g\\\nit -C {repo} merge team-rules/x",
+        f"bash -c 'g\\\nit -C {repo} merge team-rules/x'",
+        # a program word the shell expands by glob or brace into git
+        f"/usr/bin/gi? -C {repo} merge team-rules/x",
+        f"/usr/bin/g[i]t -C {repo} merge team-rules/x",
+        f"/usr/bin/g*t -C {repo} merge team-rules/x",
+        f"/usr/bin/g{{i,x}}t -C {repo} merge team-rules/x",
+        f"/usr/bin/g{{h..j}}t -C {repo} merge team-rules/x",
+        f"timeout 5 gi? -C {repo} merge team-rules/x",
+        "cp /usr/bin/gi? /tmp/g",
+        "cp /usr/bin/{git,ls} /tmp/",
+        f"cd -P {repo}; git merge team-rules/x",
+        f"cd -- {repo}; git merge team-rules/x",
+        f"{{ cd {repo}; git merge x; }}",
+        f"v=merge; git -C {repo} $v team-rules/x",
+        f"git -C {repo} ${{v}} team-rules/x",
+        f"git -C {repo} `echo merge` team-rules/x",
+        f"git -C {repo} $(echo merge) team-rules/x",
+        f"git -C {repo} me''rge team-rules/x",
+        f"git -C {repo} m\\erge team-rules/x",
+        f"git -C {repo} $'merge' team-rules/x",
+        f"git -C {repo} \"merge\" team-rules/x",
+        # review T1c F2: a branch switch inside the worktree, rebase onto another branch, pull with a refspec
+        f"git -C {wt} checkout --ignore-other-worktrees master && git -C {wt} merge --ff-only team-rules/x",
+        f"git -C {wt} switch --ignore-other-worktrees master",
+        f"git -C {wt} checkout -B master team-rules/x",
+        f"git -C {wt} rebase master team-rules/other",
+        f"git -C {wt} pull . team-rules/x:master",
+        # review T1c F3: a nested .git, a NUL byte
+        f"git -C {wt}/sub merge --ff-only team-rules/x",
+        f"git -C {monitor_dir}/wt-q merge x; git -C {repo} merge team-rules/x",
+        "git log\x00",
+        # git reached another way: wrappers, pipes into a shell, interpreters, substitutions, heredocs, git-<verb>
+        f"timeout 5 git -C {repo} merge x",
+        f"xargs -a /tmp/l git -C {repo} merge",
+        f"echo x | xargs git -C {repo} merge",
+        f"find . -maxdepth 0 -exec git -C {repo} merge x \\;",
+        f"echo 'git -C {repo} merge x' | bash",
+        f"cat <<'EOF' | sh\ngit -C {repo} merge x\nEOF",
+        f"python3 -c 'import subprocess; subprocess.run([\"git\", \"merge\", \"x\"])'",
+        f"perl -e 'system(\"git -C {repo} merge x\")'",
+        f"x=$(git -C {repo} merge x)",
+        f"echo \"$(git -C {repo} merge x)\"",
+        f"diff <(git -C {repo} merge x) /dev/null",
+        "/usr/lib/git-core/git-merge team-rules/x",
+        "cp /usr/bin/git /tmp/g",
+        "cat /usr/bin/git > /tmp/g",
+        f"TEAM_BIN=/tmp/evil; $TEAM_BIN/monitor-integrate.sh land {wt} 'git merge x'",
+        "command -v git",
+        "env -S 'git merge x'",
+    ]
+    MONITOR_GIT_ALLOW = [
+        f"git -C {repo} log --oneline master..team-rules/x",
+        f"git -C {repo} log --format='%h %s' --grep 'git merge'",
+        "git status --short",
+        f"git -C {wt} show HEAD --stat",
+        "git --no-pager diff --stat",
+        "git -P log -3",
+        "git rev-parse HEAD",
+        "git ls-files assets/team",
+        "git cat-file -p HEAD",
+        "git merge-base master team-rules/x",
+        "git for-each-ref refs/heads/team-rules/",
+        "git rev-list --count master..team-rules/x",
+        f"git -C {repo} branch --list 'team-rules/*'",
+        "git branch -a -vv",
+        "git branch --show-current",
+        "git branch --merged master",
+        "git branch --contains abc123",
+        "git tag",
+        "git tag -l 'v*'",
+        f"git -C {repo} worktree list",
+        "git worktree list --porcelain",
+        "git config --get user.name",
+        "git config --get-regexp '^remote\\.'",
+        f"$TEAM_BIN/monitor-integrate.sh land {wt} 'Merge rule: rebase notes'",
+        f"export TEAM_BIN={guard.TEAM_BIN}; $TEAM_BIN/monitor-integrate.sh start {repo} add-rule",
+        f"{integrate} pending {repo}",
+        f"bash $TEAM_BIN/monitor-integrate.sh drop {wt}",
+        "python3 $TEAM_BIN/monitor-scan.py --peek 3",
+        "grep -n 'git merge' notes.md",
+        "rg -n \"git (merge|push)\" x.jsonl",
+        f"find {repo} -name '*.md' -exec grep -l 'git merge' {{}} +",
+        f"cat >> {repo}/.ai-dev-team/workspace/m.md <<'EOF'\n- the leader ran git merge in the repo\nEOF",
+        f"cat {repo}/.git/HEAD; ls {wt}/.git",
+        "date +%H:%M",
+        # globs that cannot reach git stay allowed
+        "python3 $TEAM_BIN/monitor-scan.py --files /tmp/x/*.jsonl",
+        f"find {repo} -name '*' -newer {repo}/.ai-dev-team/workspace/02_tasks.md",
+        "git log -3 \\\n  --oneline",
     ]
     monitor_git_denied = getattr(guard, "monitor_git_denied", None)
-    try:
-        if monitor_git_denied is None:
-            problem(GUARD, "no monitor_git_denied: a monitor's merge / push / rebase is not guarded (SEC-T18)")
-        for command, expected, *cwd in MONITOR_GIT_CASES if monitor_git_denied else []:
-            data = {"agent_id": "a1", "agent_type": "vr-team:monitor", "cwd": cwd[0] if cwd else repo,
-                    "tool_name": "Bash", "tool_input": {"command": command}}
-            if monitor_git_denied(data) != expected:
-                problem(GUARD, f"monitor git guard should {'deny' if expected else 'allow'}: {command!r}"
-                               + (f" (cwd {os.path.basename(cwd[0])})" if cwd else ""))
-        for command in (f"git -C {repo} merge x", f"git -C {repo} log --oneline -3", f"git -C {repo} diff --stat",
-                        "git status --short", f"g\\it -C {repo} log -1"):
-            if monitor_git_denied and monitor_git_denied({"agent_id": "a1", "agent_type": "vr-team:developer",
-                                                          "cwd": repo, "tool_input": {"command": command}}):
-                problem(GUARD, f"the monitor git rule applies to monitor agents only: {command!r}")
-        # wired into the hook: a monitor merge in the repo is denied, a rebase in its worktree is not
-        for command, denied in [(f"git -C {repo} merge team-rules/x", True), (f"git -C {wt} rebase master", False)]:
-            event = {"hook_event_name": "PreToolUse", "session_id": f"check-team-{os.getpid()}", "agent_id": "a1",
-                     "agent_type": "vr-team:monitor", "cwd": repo, "tool_name": "Bash",
-                     "tool_input": {"command": command}}
-            out = subprocess.run([sys.executable, "-I", "-S", str(GUARD)], input=json.dumps(event),
-                                 capture_output=True, text=True, env=dict(os.environ)).stdout
-            if ("MON-5" in out) != denied:
-                problem(GUARD, f"hook run for a monitor {command!r}: denied={'MON-5' in out}, want {denied}")
-    finally:
-        if saved is None:
-            os.environ.pop("XDG_STATE_HOME", None)
-        else:
-            os.environ["XDG_STATE_HOME"] = saved
+    if monitor_git_denied is None:
+        problem(GUARD, "no monitor_git_denied: a monitor's merge / push / rebase is not guarded (SEC-T18)")
+    for command, expected in ([(c, True) for c in MONITOR_GIT_DENY] + [(c, False) for c in MONITOR_GIT_ALLOW]
+                              if monitor_git_denied else []):
+        data = {"agent_id": "a1", "agent_type": "vr-team:monitor", "cwd": repo, "tool_name": "Bash",
+                "tool_input": {"command": command}}
+        if monitor_git_denied(data) != expected:
+            problem(GUARD, f"monitor git guard should {'deny' if expected else 'allow'}: {command!r}")
+    # the leader, developer, qc and reviewer keep their own rules: nothing here applies to them
+    for agent_type in ("vr-team:developer", "vr-team:qc", "vr-team:reviewer", None):
+        for command in (f"git -C {repo} merge x", f"git -C {repo} log --oneline -3", "git status --short",
+                        f"GIT_DIR={repo}/.git git log", f"g\\it -C {repo} log -1", "git -c core.pager=cat log"):
+            if monitor_git_denied and monitor_git_denied({"agent_id": "a1" if agent_type else None,
+                                                          "agent_type": agent_type, "cwd": repo,
+                                                          "tool_input": {"command": command}}):
+                problem(GUARD, f"the monitor git rule applies to monitor agents only: {agent_type} {command!r}")
+    # an error inside the monitor check denies (only for a monitor)
+    if monitor_git_denied and hasattr(guard, "_monitor_command_denied"):
+        real = guard._monitor_command_denied
+        guard._monitor_command_denied = lambda *a, **k: 1 / 0
+        try:
+            if not monitor_git_denied({"agent_id": "a1", "agent_type": "vr-team:monitor", "cwd": repo,
+                                       "tool_input": {"command": "git status"}}):
+                problem(GUARD, "an error inside the monitor git check should deny the monitor's call")
+        finally:
+            guard._monitor_command_denied = real
+    # wired into the hook: a monitor merge is denied, a log is not; a hook error denies a monitor only
+    for command, agent_type, denied in [(f"git -C {repo} merge team-rules/x", "vr-team:monitor", True),
+                                        (f"git -C {wt} log -1", "vr-team:monitor", False),
+                                        (["not", "a", "dict"], "vr-team:monitor", True),
+                                        (["not", "a", "dict"], "vr-team:developer", False)]:
+        event = {"hook_event_name": "PreToolUse", "session_id": f"check-team-{os.getpid()}", "agent_id": "a1",
+                 "agent_type": agent_type, "cwd": repo, "tool_name": "Bash",
+                 "tool_input": {"command": command} if isinstance(command, str) else command}
+        out = subprocess.run([sys.executable, "-I", "-S", str(GUARD)], input=json.dumps(event),
+                             capture_output=True, text=True, env=dict(os.environ)).stdout
+        if ("MON-5" in out) != denied:
+            problem(GUARD, f"hook run for {agent_type} {command!r}: denied={'MON-5' in out}, want {denied}")
 
 if problems:
     print("\n".join(problems))
