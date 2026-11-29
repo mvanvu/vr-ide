@@ -28,6 +28,9 @@ pub struct Entry {
     pub text: Rope,
     /// Name of the workspace root the file belongs to (spec W), recorded in the file name.
     pub root: Option<String>,
+    /// The SSH workspace the buffer came from ([`place_prefix`]), in front of the file name, so
+    /// a copy of a server file is never taken for the local file of the same path (SEC-R9).
+    pub place: Option<String>,
 }
 
 impl Entry {
@@ -36,11 +39,13 @@ impl Entry {
             path: d.path.clone(),
             text: d.buffer.text().clone(),
             root: None,
+            place: None,
         }
     }
 
-    fn in_workspace(d: &Document, ws: &Workspace) -> Entry {
+    fn in_workspace(d: &Document, ws: &Workspace, place: Option<&str>) -> Entry {
         Entry {
+            place: place.map(str::to_string),
             root: d
                 .path
                 .as_deref()
@@ -110,10 +115,16 @@ impl RecoveryState {
 
     /// [`RecoveryState::publish`] recording each file's workspace root.
     pub fn publish_in(&self, docs: &[Document], ws: &Workspace) {
+        self.publish_at(docs, ws, None);
+    }
+
+    /// [`RecoveryState::publish_in`] for the SSH workspace `place` ([`place_prefix`]; `None`
+    /// in a local window).
+    pub fn publish_at(&self, docs: &[Document], ws: &Workspace, place: Option<&str>) {
         let entries = docs
             .iter()
             .filter(|d| d.is_modified())
-            .map(|d| Entry::in_workspace(d, ws))
+            .map(|d| Entry::in_workspace(d, ws, place))
             .collect();
         *self.entries.lock().unwrap_or_else(|p| p.into_inner()) = entries;
     }
@@ -178,10 +189,36 @@ fn sanitize(path: Option<&Path>, budget: usize) -> String {
 /// Bytes of the root name kept in a recovery file name.
 const ROOT_BUDGET: usize = 40;
 
+/// Bytes of the SSH workspace prefix kept in a recovery file name.
+const PLACE_BUDGET: usize = 60;
+
+/// The recovery-name prefix of buffers of an SSH workspace (SEC-R27): `ssh-<host>-<hash>`, the
+/// host as the sanitizer leaves it (cut to 32 bytes) and a 64-bit FNV-1a hash of the helper's
+/// install id, so two servers that report the same host name still get different names.
+pub fn place_prefix(host: &str, install_id: &[u8; 16]) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in install_id {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("ssh-{}-{h:016x}", clean(host, 32))
+}
+
 /// The file-name base of an entry: `<root name>+<sanitized path>` when the file is in a
 /// workspace root ('+' never comes out of the sanitizer, so the root part is unambiguous),
 /// else the sanitized path, within `budget` bytes.
 fn entry_name(e: &Entry, budget: usize) -> String {
+    // A server buffer: `<place>@<name>` ('@' never comes out of the sanitizer either). The
+    // prefix is made of `clean` output, so no part of a server path can name another folder.
+    if let Some(place) = &e.place {
+        let place = clean(place, PLACE_BUDGET.min(budget / 2));
+        let rest = budget.saturating_sub(place.len() + 1);
+        let local = Entry {
+            place: None,
+            ..e.clone()
+        };
+        return format!("{place}@{}", entry_name(&local, rest));
+    }
     match (&e.root, &e.path) {
         (Some(root), Some(_)) => {
             let root = clean(root, ROOT_BUDGET.min(budget / 2));
@@ -225,7 +262,20 @@ pub fn write_docs(docs: &[&Document], dir: &Path) -> Vec<PathBuf> {
 
 /// [`write_docs`] recording each file's workspace root in its recovery file name.
 pub fn write_docs_in(docs: &[&Document], ws: &Workspace, dir: &Path) -> Vec<PathBuf> {
-    let entries: Vec<Entry> = docs.iter().map(|d| Entry::in_workspace(d, ws)).collect();
+    write_docs_at(docs, ws, None, dir)
+}
+
+/// [`write_docs_in`] for the SSH workspace `place` ([`place_prefix`]; `None` in a local window).
+pub fn write_docs_at(
+    docs: &[&Document],
+    ws: &Workspace,
+    place: Option<&str>,
+    dir: &Path,
+) -> Vec<PathBuf> {
+    let entries: Vec<Entry> = docs
+        .iter()
+        .map(|d| Entry::in_workspace(d, ws, place))
+        .collect();
     write_entries(&entries, dir, NAME_BUDGET)
 }
 

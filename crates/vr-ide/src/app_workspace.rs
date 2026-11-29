@@ -885,6 +885,8 @@ impl App {
         for i in (0..self.docs.len()).rev() {
             self.close_doc(i);
         }
+        // Late answers are about files of the folder left: none lands in the new workspace.
+        self.place_jobs.clear();
         self.workspace = ws;
         self.roots_changed();
         // Results of the old workspace that were not searched again over the new one.

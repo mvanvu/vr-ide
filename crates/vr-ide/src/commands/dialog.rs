@@ -6,34 +6,33 @@ use std::path::PathBuf;
 use crate::app::{App, Dialog};
 use crate::ui::dialog::{DialogWidget, Outcome};
 
-/// A document a dialog is about. Tabs can close or move while the dialog is open, so it is
-/// found again by path (index first, as a fast path).
+/// A document a dialog or a late job answer is about. Tabs can close or move meanwhile, so it
+/// is found again by the document's id (index first, as a fast path): a path or an index alone
+/// can name another tab by then (a new untitled tab at the same index).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DocRef {
     pub index: usize,
     pub path: Option<PathBuf>,
+    pub id: u64,
 }
 
 impl DocRef {
     pub fn of(app: &App, index: usize) -> DocRef {
+        let doc = app.docs.get(index);
         DocRef {
             index,
-            path: app.docs.get(index).and_then(|d| d.path.clone()),
+            path: doc.and_then(|d| d.path.clone()),
+            // 0 is never a document's id: a ref to no tab finds none.
+            id: doc.map_or(0, vr_core::Document::id),
         }
     }
 
     /// Current index of the document, if it is still open.
     pub fn find(&self, app: &App) -> Option<usize> {
-        if app
-            .docs
-            .get(self.index)
-            .is_some_and(|d| d.path == self.path)
-        {
+        if app.docs.get(self.index).is_some_and(|d| d.id() == self.id) {
             return Some(self.index);
         }
-        self.path
-            .as_ref()
-            .and_then(|p| app.docs.iter().position(|d| d.path.as_ref() == Some(p)))
+        app.docs.iter().position(|d| d.id() == self.id)
     }
 }
 
@@ -69,6 +68,23 @@ pub enum DialogAction {
     },
     /// The file was deleted on disk while the buffer has unsaved changes.
     Deleted(DocRef),
+    /// A remote file is a link that leads out of the workspace folder (SEC-R12): Open / Cancel,
+    /// Cancel first. Open reads it through the link and the answer counts for that link for the
+    /// rest of the session.
+    OpenOutside(PathBuf),
+    /// [`DialogAction::ExternalChange`] of a remote file: `seen` is the server version the
+    /// prompt is about (a token); Keep mine replaces only that one, a newer one asks again.
+    RemoteChange {
+        doc: DocRef,
+        seen: Option<vr_fs::Seen>,
+        on_save: bool,
+    },
+    /// [`DialogAction::ReplaceFile`] of a remote Save As target, with the server version seen.
+    RemoteReplace {
+        doc: DocRef,
+        target: PathBuf,
+        seen: Option<vr_fs::Seen>,
+    },
     /// Explorer: name of a new file or folder in `dir`.
     NewEntry { dir: PathBuf, folder: bool },
     /// Explorer: File / Folder for a new entry in `dir` (ctrl+n in the explorer).
@@ -169,6 +185,15 @@ pub fn answer(app: &mut App, dialog: Dialog, outcome: Outcome) {
         }
         (DialogAction::Deleted(doc), Outcome::Chosen(b)) => {
             super::file::answer_deleted(app, &doc, b)
+        }
+        (DialogAction::OpenOutside(path), Outcome::Chosen(0)) => {
+            crate::place_jobs::open_remote(app, path, true);
+        }
+        (DialogAction::RemoteChange { doc, seen, on_save }, Outcome::Chosen(b)) => {
+            crate::place_jobs::answer_change(app, &doc, seen, on_save, b)
+        }
+        (DialogAction::RemoteReplace { doc, target, seen }, Outcome::Chosen(0)) => {
+            crate::place_jobs::answer_replace(app, &doc, target, seen)
         }
         (DialogAction::NewKind { dir }, Outcome::Chosen(b)) => {
             super::explorer::prompt_new_in(app, dir, b == 1);
