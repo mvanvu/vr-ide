@@ -30,6 +30,7 @@ import os
 import re
 import shlex
 import stat
+import subprocess
 import sys
 import tempfile
 import time
@@ -545,7 +546,9 @@ def edit_denied(data, root):
         if not root or inside(target, os.path.expanduser('~/.claude')):
             return False
     rel = os.path.relpath(target, root)
-    if rel.split(os.sep, 1)[0] in ALLOWED_DIRS:
+    # Team files only: `.vr-team/**` and a worktree's `.vr-team/**`, reached through no link.
+    # Other `.claude/` paths (worktree sources, settings that hold this hook) are project files (SEC-T13).
+    if TEAM_FILE.fullmatch(rel) and _no_link(root, rel):
         return False
     if data.get('tool_name') == 'Edit' and target.endswith('.md'):
         size = len(tool_input.get('old_string', '')) + len(tool_input.get('new_string', ''))
@@ -805,64 +808,180 @@ def cd_denied(data):
 
 # Leader Bash allowlist (SEC-T13, verdict gate item 35): a list of write shapes is never complete, so every
 # simple command of a leader Bash call must name a program from these lists, and every file it writes must be a
-# literal path under LEADER_WRITE_DIRS (rm / rmdir / mkdir also under the scratch roots). Anything else is denied.
-LEADER_WRITE_DIRS = ('.vr-team', os.path.join('.claude', 'worktrees'))
+# literal team file (`.vr-team/**`, or a worktree's `.vr-team/**`). rm / rmdir / mkdir may also
+# act in the scratch dirs, rm also on a git-ignored build folder of a worktree. Anything else is denied.
 READ_PROGRAMS = frozenset((
     'cat', 'head', 'tail', 'grep', 'egrep', 'fgrep', 'rg', 'ls', 'wc', 'sort', 'uniq', 'diff', 'cmp', 'comm', 'stat',
     'find', 'date', 'df', 'du', 'echo', 'printf', 'test', '[', 'true', 'false', ':', 'sed', 'awk', 'jq', 'tr', 'cut',
     'basename', 'dirname', 'realpath', 'readlink', 'pwd', 'which', 'type', 'tree', 'nl', 'tac', 'column', 'paste',
     'join', 'seq', 'expr', 'md5sum', 'sha1sum', 'sha256sum', 'od', 'ps', 'pgrep', 'id', 'whoami', 'hostname', 'uname',
     'nproc', 'free', 'uptime', 'printenv', 'set'))
-TARGET_PROGRAMS = {'tee': 'aip', 'cp': 'fvnpL', 'mv': 'fvn', 'rm': 'rfRvd', 'rmdir': 'pv', 'mkdir': 'pv', 'touch': 'c'}
-SCRATCH_PROGRAMS = ('rm', 'rmdir', 'mkdir')
+# program -> (allowed short option letters, target kind of its operands)
+TARGET_PROGRAMS = {'tee': ('aip', 'write'), 'cp': ('fvnpL', 'write'), 'mv': ('fvn', 'write'), 'touch': ('c', 'write'),
+                   'rm': ('rfRvd', 'rm'), 'rmdir': ('pv', 'rm'), 'mkdir': ('pv', 'mkdir')}
 GIT_READ_VERBS = frozenset((
     'status', 'log', 'show', 'diff', 'rev-parse', 'rev-list', 'ls-files', 'ls-tree', 'cat-file', 'merge-base',
     'describe', 'shortlog', 'blame', 'grep', 'name-rev', 'for-each-ref', 'show-ref', 'diff-tree', 'diff-index',
     'diff-files', 'merge-tree', 'check-ignore', 'count-objects', 'var', 'version', 'help', 'cherry', 'range-diff'))
-GIT_C_VERBS = ('add', 'commit', 'merge', 'worktree', 'branch', 'log', 'show')
+GIT_C_VERBS = ('add', 'commit', 'merge', 'worktree', 'branch', 'config', 'push', 'fetch', 'submodule', 'restore')
 GIT_GLOBAL_FLAGS = ('--no-pager', '-P', '--no-optional-locks', '--literal-pathspecs')
 GIT_RUN_OPTIONS = re.compile(r"--output\b|--ext-diff\b|--open-files-in-pager\b|-O\b|--exec\b|--upload-pack\b|--receive-pack\b")
-BUILD_RUNNERS = ('cargo', 'npm', 'pnpm', 'yarn', 'flutter', 'dart', 'go', 'gradle', './gradlew', 'make',
-                 'pytest', 'python', 'python3', 'node', 'swift', 'xcodebuild', 'mvn', 'bun', 'deno')
+GIT_CONFIG_SET = re.compile(r"user\.(?:name|email)|credential\.\S+\.username")
+CARGO_SUBCOMMANDS = ('build', 'test', 'check', 'clippy', 'bench', 'doc', 'fmt', 'metadata', 'tree', 'nextest')
+CARGO_DENIED = re.compile(r"--fix\b|--allow-dirty\b|--allow-staged\b|--manifest-path\b|--config\b|-Z|--target-dir\b"
+                          r"|--out-dir\b|--artifact-dir\b|--root\b")
 SCRIPT_RUNNERS = ('python', 'python3', 'node', 'bash', 'sh')
 LEADER_KEYWORDS = ('do', 'then', 'else', 'elif', 'if', 'while', 'until', '!', '{', 'time')
 LEADER_ENDS = ('}', 'fi', 'done')
 ASSIGN_OK = re.compile(
     r"(?:[a-z_][a-z0-9_]*|TEAM_(?:BIN|STATE|WS|TOOLS)|CARGO_TARGET_DIR|CARGO_TERM_COLOR|RUST_LOG|RUST_BACKTRACE"
-    r"|AI_DEV_TEAM_[A-Z0-9_]+|TZ|LC_ALL|LANG|NO_COLOR|CI|COLUMNS)=")
-SED_RUNS = re.compile(r"(?:^|[;{}\n\d$/!,])\s*[wWe](?:\s|$)|/[gpIiMme\d]*[wWe](?:\s|$)")
+    r"|AI_DEV_TEAM_(?:SLOTS|LOCK_WAIT|TIMEOUT|DISK_MIN_GB)|TZ|LC_ALL|LANG|NO_COLOR|CI|COLUMNS)=")
 REDIR_PIECES = re.compile(r"&>>|&>|>>|>\||>&|<>|<<<|<<-|<<|<&|\|\||&&|\|&|;;|[;|&()<>]")
 LITERAL_BAD = re.compile(r"[$`*?\[~]|__SUBST__|\{[^}]*(?:,|\.\.)[^}]*\}")
+TEAM_FILE = re.compile(r"\.vr-team/.+|\.claude/worktrees/[^/]+/\.vr-team/.+")
+WORKTREE_PATH = re.compile(r"\.claude/worktrees/[^/]+")
+BUILD_DIR = re.compile(r"(?P<wt>\.claude/worktrees/[^/]+)/(?:.+/)?(?:target|target-[^/]+|dist|build)")
 BASH_REASON = REASON + (
     " Leader Bash runs only allowlisted programs: reads (cat, grep, ls, git status/log/diff/show, …), "
-    "`git -C <dir>` add / commit / merge / worktree / branch, $TEAM_BIN scripts and builds through "
-    "$TEAM_BIN/run-heavy.sh; it writes (redirect, tee, cp, mv, mkdir, rm, sed -i) only literal paths under .vr-team/ "
-    "or .claude/worktrees/ (no glob, variable, `..` or link). Write team files with the Edit / Write tool, never "
-    "inline python, a shell fed on stdin, eval, env / command / builtin prefixes or cd before a write.")
+    "`git -C <dir>` add / commit / merge / worktree / branch / push / fetch / submodule update / restore --staged / "
+    "config user.*, $TEAM_BIN scripts, `$TEAM_BIN/run-heavy.sh cargo <build|test|check|clippy|…>` or a command of the "
+    "profile's Commands table; it writes (redirect, tee, cp, mv, mkdir, sed -i) only literal team files under .vr-team/ "
+    "or a worktree's .vr-team/ (no glob, variable, `..` or link), and removes only those, scratch dirs or a "
+    "git-ignored worktree build folder. Write team files with the Edit / Write tool, never inline python, a shell "
+    "fed on stdin, eval, env / command / builtin prefixes or cd before a write.")
+
+
+def _shell_scan(text):
+    """(text, heredocs): the command with comments, line continuations and heredoc bodies (with their terminator)
+    removed, read the way the shell reads quotes, `$(...)` and backticks; heredocs are (body, quoted) pairs. None
+    when the scan cannot be sure (arithmetic `((`, an odd heredoc word, a quote left open)."""
+    out, heredocs, stack, pending, i, n = [], [], [], [], 0, len(text)
+
+    def word_start():
+        prev = out[-1][-1:] if out else ''
+        return prev in ('', ' ', '\t', '\n', ';', '&', '|', '(', ')')
+    while i < n:
+        ch, top = text[i], (stack[-1] if stack else None)
+        if top == "'":
+            out.append(ch)
+            i += 1
+            if ch == "'":
+                stack.pop()
+            continue
+        if top == '"':
+            if ch == '\\' and text[i + 1:i + 2] == '\n':
+                i += 2
+            elif ch == '\\':
+                out.append(text[i:i + 2])
+                i += 2
+            elif ch == '"':
+                stack.pop()
+                out.append(ch)
+                i += 1
+            elif text.startswith('$(', i):
+                if text.startswith('$((', i):
+                    return None
+                stack.append(')')
+                out.append('$(')
+                i += 2
+            elif ch == '`':
+                stack.append('`')
+                out.append(ch)
+                i += 1
+            else:
+                out.append(ch)
+                i += 1
+            continue
+        if ch == '\\':
+            if text[i + 1:i + 2] != '\n':
+                out.append(text[i:i + 2])
+            i += 2
+        elif ch in '\'"':
+            stack.append(ch)
+            out.append(ch)
+            i += 1
+        elif ch == '#' and word_start():
+            end = text.find('\n', i)
+            i = n if end < 0 else end
+        elif text.startswith('((', i) or text.startswith('$((', i):
+            return None
+        elif text.startswith('$(', i):
+            stack.append(')')
+            out.append('$(')
+            i += 2
+        elif ch == '(':
+            stack.append(')')
+            out.append(ch)
+            i += 1
+        elif ch == ')' or ch == '`':
+            if top == ch:
+                stack.pop()
+            elif ch == '`':
+                stack.append('`')
+            out.append(ch)
+            i += 1
+        elif text.startswith('<<<', i):
+            out.append('<<<')
+            i += 3
+        elif text.startswith('<<', i):
+            j = i + 2 + (text[i + 2:i + 3] == '-')
+            while j < n and text[j] in ' \t':
+                j += 1
+            word, quoted = '', False
+            while j < n and text[j] not in ' \t\n;&|()<>':
+                if text[j] in '\'"':
+                    end = text.find(text[j], j + 1)
+                    if end < 0:
+                        return None
+                    word, quoted, j = word + text[j + 1:end], True, end + 1
+                elif text[j] == '\\':
+                    word, quoted, j = word + text[j + 1:j + 2], True, j + 2
+                else:
+                    word, j = word + text[j], j + 1
+            if not word or '$' in word or '`' in word or top == '`':
+                return None
+            pending.append((word, text[i + 2:i + 3] == '-', quoted))
+            out.append(text[i:j])
+            i = j
+        elif ch == '\n':
+            out.append('\n')
+            i += 1
+            for word, strip_tabs, quoted in pending:
+                body = []
+                while i < n:
+                    end = text.find('\n', i)
+                    line = text[i:n if end < 0 else end]
+                    i = n if end < 0 else end + 1
+                    if (line.lstrip('\t') if strip_tabs else line) == word:
+                        break
+                    if not quoted and line.endswith('\\'):
+                        return None  # a continued line in an unquoted body: the terminator may hide in it
+                    body.append(line)
+                heredocs.append(('\n'.join(body), quoted))
+            pending = []
+        else:
+            out.append(ch)
+            i += 1
+    if any(t in ("'", '"') for t in stack):
+        return None
+    return ''.join(out), heredocs
 
 
 def _logical_lines(text):
-    """`text` split at the newlines outside quotes and comments (a quoted note may span lines)."""
+    """`text` (already scanned: no comments, heredoc bodies or substitutions) split at the newlines outside quotes,
+    so a quoted note may span lines."""
     lines, cur, quote, i, n = [], [], None, 0, len(text)
     while i < n:
         ch = text[i]
-        if quote:
-            if ch == '\\' and quote == '"' and i + 1 < n:
-                cur.append(text[i:i + 2])
-                i += 2
-                continue
-            if ch == quote:
-                quote = None
-        elif ch == '\\' and i + 1 < n:
+        if ch == '\\' and quote != "'" and i + 1 < n:
             cur.append(text[i:i + 2])
             i += 2
             continue
+        if quote:
+            if ch == quote:
+                quote = None
         elif ch in '\'"':
             quote = ch
-        elif ch == '#' and (not cur or cur[-1][-1:] in (' ', '\t', ';', '&', '|', '(')):
-            end = text.find('\n', i)
-            i = n if end < 0 else end
-            continue
         elif ch == '\n':
             lines.append(''.join(cur))
             cur = []
@@ -874,16 +993,15 @@ def _logical_lines(text):
     return lines
 
 
-def _strip_heredocs(command):
-    """(command, bodies): every heredoc body dropped with its terminator line (the program it feeds is judged on its
-    own), plus the `$(...)` and backtick parts an unquoted body still runs."""
-    runs = []
-
-    def body(match):
-        if not match.group(2) and ('$(' in match.group(5) or '`' in match.group(5)):
-            runs.extend(_split_substitutions(match.group(5))[1])
-        return match.group(1) + match.group(4) + '\n'
-    return SUBST_HEREDOC.sub(body, command), runs
+def _leader_tokens(line):
+    """Words and operators of one line; `#` is never a comment here (the scan already removed real comments)."""
+    try:
+        lexer = shlex.shlex(line, posix=True, punctuation_chars=';&|()<>')
+        lexer.whitespace_split = True
+        lexer.commenters = ''
+        return list(lexer)
+    except ValueError:
+        return None
 
 
 def _parse_leader_line(tokens):
@@ -966,6 +1084,103 @@ def _operands(args):
     return out
 
 
+def _sed_script_ok(script):
+    """A sed script that only prints, deletes or substitutes: addresses (line, `$`, /re/ or \\cREc, a range, `!`)
+    and the commands p d q Q = n N P D g G h H x l { } and s / y with any delimiter and flags from gpiIM0-9."""
+    s, i, n = script, 0, len(script)
+
+    def regex_end(j, delim):
+        while j < n and s[j] != delim:
+            if s[j] == '\n':
+                return -1
+            j += 2 if s[j] == '\\' else 1
+        return j if j < n else -1
+    while True:
+        while i < n and s[i] in ' \t\n;':
+            i += 1
+        if i >= n:
+            return True
+        for part in range(2):
+            if s[i:i + 1].isdigit():
+                while i < n and (s[i].isdigit() or s[i] == '~'):
+                    i += 1
+            elif s[i:i + 1] == '$':
+                i += 1
+            elif s[i:i + 1] in ('/', '\\'):
+                delim = '/' if s[i] == '/' else s[i + 1:i + 2]
+                start = i + 1 if s[i] == '/' else i + 2
+                if not delim or delim in '\n\\':
+                    return False
+                end = regex_end(start, delim)
+                if end < 0:
+                    return False
+                i = end + 1
+                while i < n and s[i] in 'IM':
+                    i += 1
+            else:
+                break
+            if part == 0 and s[i:i + 1] == ',':
+                i += 1
+                continue
+            break
+        while i < n and s[i] in ' \t!':
+            i += 1
+        if i >= n:
+            return False
+        cmd = s[i]
+        if cmd in 'pdqQ=nNPDgGhHxl{}':
+            i += 1
+            while cmd in 'qQ' and i < n and s[i].isdigit():
+                i += 1
+        elif cmd in 'sy':
+            delim = s[i + 1:i + 2]
+            if not delim or delim in '\n\\ \t':
+                return False
+            j = i + 2
+            for _ in range(2):
+                j = regex_end(j, delim)
+                if j < 0:
+                    return False
+                j += 1
+            while cmd == 's' and j < n and s[j] in 'gpiIM0123456789':
+                j += 1
+            i = j
+        else:
+            return False
+        while i < n and s[i] in ' \t':
+            i += 1
+        if i < n and s[i] not in ';\n}':
+            return False
+
+
+def _awk_ok(args):
+    """awk with only -F / -v options and a script that neither redirects, pipes, runs nor loads anything."""
+    scripts, i = [], 0
+    while i < len(args):
+        a = args[i]
+        if a in ('-F', '-v', '-e', '--source'):
+            if i + 1 >= len(args):
+                return False
+            if a in ('-e', '--source'):
+                scripts.append(args[i + 1])
+            i += 2
+            continue
+        if a.startswith('--source='):
+            scripts.append(a.split('=', 1)[1])
+        elif a.startswith(('-F', '-v')) and len(a) > 2:
+            pass
+        elif a == '--':
+            if not scripts and i + 1 < len(args):
+                scripts.append(args[i + 1])
+            break
+        elif a.startswith('-'):
+            return False
+        elif not scripts:
+            scripts.append(a)
+        i += 1
+    return bool(scripts) and not any(re.search(r"[>|]|\bsystem\b|\bgetline\b|\bclose\b|\bfflush\b|@", s) for s in scripts)
+
+
 def _read_ok(base, args):
     """A read program used without its options that write files or run programs."""
     if any(a.startswith('--output') for a in args):
@@ -978,17 +1193,10 @@ def _read_ok(base, args):
         return not any(a in ('-exec', '-execdir', '-ok', '-okdir', '-delete', '-fprint', '-fprint0', '-fprintf', '-fls')
                        for a in args)
     if base == 'sed':
-        return _sed_ok(args, in_place=False)
+        parsed = _sed_scripts(args)
+        return bool(parsed) and not parsed[2] and all(_sed_script_ok(s) for s in parsed[0])
     if base == 'awk':
-        script, j = [], 0
-        while j < len(args) and not script:
-            if args[j] in ('-v', '-F'):
-                j += 1
-            elif not args[j].startswith('-'):
-                script.append(args[j])
-            j += 1
-        return not any(a.startswith(('-i', '-f', '--include', '--file', '-E', '--exec')) for a in args) and not any(
-            re.search(r"[>|]|\bsystem\b|\bgetline\b", s) for s in script)
+        return _awk_ok(args)
     if base == 'rg':
         return not any(a.startswith('--pre') and not a.startswith('--pre-glob') for a in args)
     if base == 'printf':
@@ -1038,11 +1246,6 @@ def _sed_scripts(args):
     return scripts, files, in_place
 
 
-def _sed_ok(args, in_place):
-    parsed = _sed_scripts(args)
-    return bool(parsed) and parsed[2] == in_place and not any(SED_RUNS.search(s) for s in parsed[0])
-
-
 def _git_ok(words, ctx):
     """Git with a read verb, or with an explicit `-C <dir>` one of the verbs the leader needs."""
     i, cdir = 1, None
@@ -1058,7 +1261,6 @@ def _git_ok(words, ctx):
     verb, rest = words[i], words[i + 1:]
     if any(GIT_RUN_OPTIONS.match(a) for a in rest):
         return False
-    plain = _operands(rest)
     if verb in GIT_READ_VERBS:
         return True
     if verb == 'branch' and all(a in ('-a', '-r', '-v', '-vv', '--list', '--show-current', '--all', '--remotes')
@@ -1069,16 +1271,33 @@ def _git_ok(words, ctx):
             verb == 'stash' and rest[:1] in (['list'], ['show'])) or (
             verb == 'worktree' and rest[:1] == ['list']) or (
             verb == 'remote' and (not rest or rest[0] in ('-v', 'get-url', 'show'))) or (
-            verb == 'config' and rest[:1] and rest[0] in ('--get', '--get-all', '--get-regexp', '--list', '-l')) or (
+            verb == 'config' and (rest[:1] and rest[0] in ('--get', '--get-all', '--get-regexp', '--list', '-l')
+                                  or (len(rest) == 1 and not rest[0].startswith('-')))) or (
             verb == 'reflog' and (not rest or rest[0] == 'show')):
         return True
     if cdir is None or verb not in GIT_C_VERBS:
         return False
+    base = cdir if os.path.isabs(cdir) else os.path.join(ctx['cwd'], cdir)
+    if verb == 'branch':
+        return not any(a in ('-D', '-f', '--force', '-M', '-C') or re.fullmatch(r"-[a-zA-Z]*[DfMC][a-zA-Z]*", a)
+                       for a in rest)
+    if verb == 'config':
+        args = rest[1:] if rest[:1] == ['--local'] else rest
+        return len(args) == 2 and bool(GIT_CONFIG_SET.fullmatch(args[0]))
+    if verb == 'submodule':
+        return rest[:1] == ['update'] and '--init' in rest and all(
+            a in ('--init', '--recursive', '--') or not a.startswith('-') for a in rest[1:])
+    if verb == 'restore':
+        return ('--staged' in rest or '-S' in rest) and all(
+            a in ('--staged', '-S', '--pathspec-file-nul', '--') or a.startswith('--pathspec-from-file=')
+            or not a.startswith('-') for a in rest)
     if verb == 'worktree':
         if not rest or rest[0] not in ('add', 'remove', 'prune', 'list'):
             return False
         args, paths, j = rest[1:], [], 0
         while j < len(args):
+            if args[j] in ('-f', '--force') or re.fullmatch(r"-[a-zA-Z]*f[a-zA-Z]*", args[j]):
+                return False
             if args[j] in ('-b', '-B', '--reason'):
                 j += 2
                 continue
@@ -1088,8 +1307,7 @@ def _git_ok(words, ctx):
         if rest[0] in ('add', 'remove'):
             if not paths:
                 return False
-            base = cdir if os.path.isabs(cdir) else os.path.join(ctx['cwd'], cdir)
-            ctx['targets'].append((paths[0], base, ('.claude/worktrees',), True))
+            ctx['targets'].append((paths[0], base, 'worktree'))
     return True
 
 
@@ -1109,11 +1327,51 @@ def _gh_ok(args):
     return False
 
 
+def _assign_ok(word, ctx):
+    """A `NAME=value` the leader may set: listed names; a cargo target dir only as a target* folder of the run root,
+    of a worktree or of a scratch dir; run-heavy settings only as numbers."""
+    if not ASSIGN_OK.match(word):
+        return False
+    name, value = word.split('=', 1)
+    if name.startswith('AI_DEV_TEAM_'):
+        return value.isdigit()
+    if name == 'CARGO_TARGET_DIR':
+        if not value or LITERAL_BAD.search(value) or '..' in value.split('/'):
+            return False
+        path = os.path.normpath(value if os.path.isabs(value) else os.path.join(ctx['cwd'], value))
+        if not os.path.basename(path).startswith('target'):
+            return False
+        rel = _root_rel(path, ctx['root'])
+        if rel is not None:
+            return '/' not in rel or bool(re.fullmatch(r"\.claude/worktrees/[^/]+/target[^/]*", rel))
+        return _scratch_rel(path) is not None
+    return True
+
+
+def _ln_ok(args, ctx):
+    """`ln -s <root>/<path> <worktree>/<path>`: the read-only link of a submodule checkout into a worktree."""
+    if not _short_flags(args, 'snvfT') or 's' not in ''.join(a[1:] for a in args if a.startswith('-') and a != '--'):
+        return False
+    ops = _operands(args)
+    if len(ops) != 2 or any(LITERAL_BAD.search(o) or '..' in o.split('/') for o in ops):
+        return False
+    target, link = ops[0], os.path.normpath(os.path.join(ctx['cwd'], ops[1]))
+    target_rel, link_rel = _root_rel(target, ctx['root']) if os.path.isabs(target) else None, _root_rel(link, ctx['root'])
+    if not target_rel or not link_rel or target_rel.split('/')[0] in ('.claude', '.vr-team', '.git'):
+        return False
+    match = re.fullmatch(r"(\.claude/worktrees/[^/]+)/(.+)", link_rel)
+    if not match or match.group(2) != target_rel or os.path.lexists(link):
+        return False
+    if not os.path.isdir(target) or not os.path.exists(os.path.join(target, '.git')):
+        return False
+    return _no_link(ctx['root'], os.path.dirname(link_rel)) if '/' in link_rel else False
+
+
 def _leader_cmd_ok(words, ctx, nested=False):
     """One simple command: allowed program and options; its write targets go to ctx['targets']."""
     i = 0
     while i < len(words) and (words[i] in LEADER_KEYWORDS or re.match(r"[A-Za-z_]\w*=", words[i])):
-        if words[i] not in LEADER_KEYWORDS and not ASSIGN_OK.match(words[i]):
+        if words[i] not in LEADER_KEYWORDS and not _assign_ok(words[i], ctx):
             return False
         i += 1
     words = words[i:]
@@ -1130,9 +1388,7 @@ def _leader_cmd_ok(words, ctx, nested=False):
         return True
     if prog in READ_PROGRAMS and not (prog == 'sed' and not nested and (_sed_scripts(args) or (0, 0, 0))[2]):
         return _read_ok(prog, args)
-    if LITERAL_BAD.search(prog) or '/' in prog or '=' in prog:
-        return False
-    if nested:
+    if LITERAL_BAD.search(prog) or '/' in prog or '=' in prog or nested:
         return False
     if prog == 'git':
         return _git_ok(words, ctx)
@@ -1142,9 +1398,11 @@ def _leader_cmd_ok(words, ctx, nested=False):
         ctx['cd'] = True
         return len(args) <= 1
     if prog == 'export':
-        return all(ASSIGN_OK.match(a) for a in args)
+        return all(_assign_ok(a, ctx) for a in args)
     if prog == 'command':
         return bool(args) and args[0] in ('-v', '-V')
+    if prog == 'ln':
+        return _ln_ok(args, ctx)
     if prog == 'xargs':
         j = 0
         while j < len(args) and args[j].startswith('-'):
@@ -1152,12 +1410,13 @@ def _leader_cmd_ok(words, ctx, nested=False):
         return j < len(args) and _leader_cmd_ok(args[j:], ctx, nested=True)
     if prog == 'sed':
         parsed = _sed_scripts(args)
-        if not parsed or not parsed[2] or not parsed[1] or any(SED_RUNS.search(s) for s in parsed[0]):
+        if not parsed or not parsed[2] or not parsed[1] or not all(_sed_script_ok(s) for s in parsed[0]):
             return False
-        ctx['targets'] += [(f, ctx['cwd'], LEADER_WRITE_DIRS, False) for f in parsed[1]]
+        ctx['targets'] += [(f, ctx['cwd'], 'write') for f in parsed[1]]
         return True
     if prog in TARGET_PROGRAMS:
-        if not _short_flags(args, TARGET_PROGRAMS[prog]):
+        flags, kind = TARGET_PROGRAMS[prog]
+        if not _short_flags(args, flags):
             return False
         ops = _operands(args)
         if prog == 'cp':
@@ -1166,30 +1425,100 @@ def _leader_cmd_ok(words, ctx, nested=False):
             ops = ops[-1:]
         if not ops and prog != 'tee':
             return False
-        ctx['targets'] += [(t, ctx['cwd'], LEADER_WRITE_DIRS, prog in SCRATCH_PROGRAMS) for t in ops]
+        ctx['targets'] += [(t, ctx['cwd'], kind) for t in ops]
         return True
     return False
 
 
-def _runner_ok(args, ctx):
-    """The command run-heavy.sh runs: a build or test runner, never a shell or inline interpreter code."""
-    i = 0
-    while i < len(args) and re.match(r"[A-Za-z_]\w*=", args[i]):
-        if not ASSIGN_OK.match(args[i]):
-            return False
-        i += 1
-    if i >= len(args) or args[i] not in BUILD_RUNNERS:
+def _profile_commands(root):
+    """The commands of the project profile's Commands table, without a leading `$TEAM_BIN/run-heavy.sh`."""
+    try:
+        with open(os.path.join(root, '.vr-team', 'project-profile.md'), encoding='utf-8') as fh:
+            text = fh.read()
+    except OSError:
+        return []
+    section = re.search(r"^## Commands\s*$(.*?)(?=^## |\Z)", text, re.S | re.M)
+    out = []
+    for span in re.findall(r"`([^`\n]+)`", section.group(1) if section else ''):
+        span = re.sub(r"^\$\{?TEAM_BIN\}?/run-heavy\.sh\s+", '', span.strip())
+        try:
+            tokens = shlex.split(span, comments=False)
+        except ValueError:
+            continue
+        if tokens and not any(re.search(r"[;&|]", t) for t in tokens):
+            out.append(tokens)
+    return out
+
+
+def _profile_match(pattern, words):
+    if len(pattern) != len(words):
         return False
-    if args[i] in ('python', 'python3', 'node', 'bun', 'deno'):
-        rest = args[i + 1:]
-        return bool(rest) and not rest[0].startswith('-') and not LITERAL_BAD.search(rest[0])
+    for want, got in zip(pattern, words):
+        regex = ''.join('[^/\\s]+' if re.fullmatch(r"<[^<>]+>", part) else re.escape(part)
+                        for part in re.split(r"(<[^<>]+>)", want) if part)
+        if not re.fullmatch(regex, got):
+            return False
     return True
 
 
-def _write_target_ok(target, base, dirs, scratch, root):
-    """A literal path (no variable, glob, brace list, `~` or `..`) under one of `dirs` of the run root, or under a
-    scratch root when `scratch`, with no link in any part below that folder. /dev/null and friends always pass."""
-    if target in ('/dev/null', '/dev/stdout', '/dev/stderr'):
+def _runner_ok(args, ctx):
+    """What run-heavy.sh runs: `cargo <build|test|check|clippy|…>` (no --fix, fmt only with --check, no paths), or a
+    command of the profile's Commands table that names no team, worktree-config or scratch path and runs no inline
+    code. A script the leader could have written (anything under .vr-team/, .claude/ or scratch) never runs."""
+    i = 0
+    while i < len(args) and re.match(r"[A-Za-z_]\w*=", args[i]):
+        if not _assign_ok(args[i], ctx):
+            return False
+        i += 1
+    rest = args[i:]
+    if not rest or any(LITERAL_BAD.search(a) for a in rest):
+        return False
+    if rest[0] == 'cargo':
+        sub = [a for a in rest[1:] if not a.startswith('+')][:1]
+        if not sub or sub[0] not in CARGO_SUBCOMMANDS or (sub[0] == 'fmt' and '--check' not in rest):
+            return False
+        return not any(CARGO_DENIED.match(a) or '/' in a for a in rest[1:])
+    if rest[0] in ('sh', 'bash', 'zsh', 'dash', 'eval', 'env', 'exec', 'npx', 'bunx') or (
+            rest[0] in SCRIPT_RUNNERS and (len(rest) < 2 or rest[1].startswith('-'))):
+        return False
+    for a in rest:
+        path = os.path.normpath(os.path.join(ctx['cwd'], a.split('=', 1)[-1]))
+        if '..' in a.split('/') or '.vr-team' in a or '.claude' in a or (
+                _root_rel(path, ctx['root']) is None and _scratch_rel(path) is not None):
+            return False
+    return any(_profile_match(p, rest) for p in _profile_commands(ctx['root']))
+
+
+def _root_rel(path, root):
+    """`path` relative to the run root (either spelling of the root), else None."""
+    for top in (root, os.path.realpath(root)):
+        if inside(path, top):
+            return os.path.relpath(path, top)
+    return None
+
+
+def _scratch_rel(path):
+    """(scratch root, relative path) for a path strictly inside a scratch dir, else None."""
+    for top in _scratch_roots() | {'/tmp'}:
+        if inside(path, top) and path != top:
+            return top, os.path.relpath(path, top)
+    return None
+
+
+def _git_ignored(worktree, path):
+    try:
+        return subprocess.run(['git', '-C', worktree, 'check-ignore', '-q', path], stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL, timeout=10).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _target_ok(target, base, kind, root):
+    """A literal path (no variable, glob, brace list, `~` or `..`) with no link in any part, by kind:
+    write / mkdir / rm: a team file (`.vr-team/**`, a worktree's `.vr-team/**`);
+    mkdir / rm: also inside a scratch dir; rm: also a git-ignored target / target-* / dist / build folder of a
+    worktree; worktree: `.claude/worktrees/<name>` or inside a scratch dir. /dev/null and friends pass a write."""
+    if kind == 'write' and target in ('/dev/null', '/dev/stdout', '/dev/stderr'):
         return True
     if not target or LITERAL_BAD.search(target):
         return False
@@ -1197,18 +1526,19 @@ def _write_target_ok(target, base, dirs, scratch, root):
     if '..' in path.split('/'):
         return False
     path = os.path.normpath(path)
-    for top in {root, os.path.realpath(root)}:
-        if inside(path, top):
-            rel = os.path.relpath(path, top)
-            for d in dirs:
-                if rel.startswith(d + os.sep):
-                    return _no_link(top, rel)
+    rel = _root_rel(path, root)
+    if rel is not None:
+        top = root if inside(path, root) else os.path.realpath(root)
+        if not _no_link(top, rel):
             return False
-    if scratch:
-        for top in _scratch_roots() | {'/tmp'}:
-            if inside(path, top) and path != top:
-                return _no_link(top, os.path.relpath(path, top))
-    return False
+        if kind == 'worktree':
+            return bool(WORKTREE_PATH.fullmatch(rel))
+        if TEAM_FILE.fullmatch(rel):
+            return True
+        build = BUILD_DIR.fullmatch(rel) if kind == 'rm' else None
+        return bool(build) and _git_ignored(os.path.join(top, build.group('wt')), path)
+    scratch = _scratch_rel(path)
+    return kind in ('rm', 'mkdir', 'worktree') and scratch is not None and _no_link(*scratch)
 
 
 def _no_link(top, rel):
@@ -1223,9 +1553,14 @@ def _no_link(top, rel):
 def _leader_ok(command, ctx, depth=0):
     if depth > 6:
         return False
-    text, runs = _strip_heredocs(re.sub(r"\\\r?\n", '', command))
+    scanned = _shell_scan(command)
+    if scanned is None:
+        return False
+    text, heredocs = scanned
     flat, bodies = _split_substitutions(text)
-    bodies += runs
+    for body, quoted in heredocs:
+        if not quoted:
+            bodies += _split_substitutions(body)[1]  # an unquoted heredoc body still runs its substitutions
     # `x=$(…)` stays one assignment word; `x= $(…)` (a blank in the source) is an empty x before a command
     flat = re.sub(r"(?<=\S) __SUBST__ ", '__SUBST__', flat)
     if not all(_leader_ok(b, ctx, depth + 1) for b in bodies):
@@ -1234,28 +1569,29 @@ def _leader_ok(command, ctx, depth=0):
         if not line.strip():
             continue
         # a file descriptor number before a redirect (`2>/dev/null`) is not an argument
-        tokens = _line_tokens(re.sub(r"(?:(?<=[\s;&|(])|^)\d+(?=[<>])", '', line))
+        tokens = _leader_tokens(re.sub(r"(?:(?<=[\s;&|(])|^)\d+(?=[<>])", '', line))
         parsed = _parse_leader_line(tokens) if tokens is not None else None
         if parsed is None:
             return False
         cmds, targets = parsed
-        ctx['targets'] += [(t, ctx['cwd'], LEADER_WRITE_DIRS, False) for t in targets]
+        ctx['targets'] += [(t, ctx['cwd'], 'write') for t in targets]
         if not all(_leader_cmd_ok(words, ctx) for words in cmds):
             return False
     return True
 
 
 def bash_denied(data, root=None):
-    """A leader Bash command outside the allowlist above, or one that writes anywhere but a literal path under
-    LEADER_WRITE_DIRS (rm / rmdir / mkdir also in scratch); a `cd` anywhere in a command that writes."""
+    """A leader Bash command outside the allowlist above, or one that writes anywhere but a literal team file
+    (see _target_ok); a `cd` anywhere in a command that writes."""
     command = (data.get('tool_input') or {}).get('command') or ''
     root = os.path.abspath(root or find_root(data.get('cwd')) or data.get('cwd') or os.getcwd())
-    ctx = {'command': command, 'cwd': os.path.abspath(data.get('cwd') or root), 'targets': [], 'cd': False}
+    ctx = {'command': command, 'cwd': os.path.abspath(data.get('cwd') or root), 'root': root, 'targets': [],
+           'cd': False}
     if not _leader_ok(command, ctx):
         return True
     if ctx['cd'] and ctx['targets']:
         return True
-    return not all(_write_target_ok(t, base, dirs, scratch, root) for t, base, dirs, scratch in ctx['targets'])
+    return not all(_target_ok(t, base, kind, root) for t, base, kind in ctx['targets'])
 
 
 def retype_denied(data):
