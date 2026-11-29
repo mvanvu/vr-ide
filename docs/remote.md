@@ -81,8 +81,8 @@ or a local workspace file is refused in a remote window.
 - **Explorer.** List, expand, new file/folder, rename, copy/cut/paste/move and delete all happen
   on the server. Delete is permanent and asks "Delete permanently on host?" first (there is no
   trash on the server). A change made on the server by another program shows in the tree within
-  a couple of seconds. A symlink is shown as a link; the tree does not follow it. A folder with
-  more than 20,000 entries shows the first 20,000 and a "more not shown" row.
+  a couple of seconds. A symlink is shown as a link; the tree does not follow it. One folder listing
+  holds at most 100,000 entries.
 - **Files.** Open, edit, save, save as and reload work with the usual changed-on-disk rules. A
   save is a compare-and-swap on the server: it writes a temporary file and renames it, keeps the
   file's mode (setuid/setgid dropped) and, if another program changed the file, asks before
@@ -179,7 +179,7 @@ helper_download = true              # may an app without a local helper download
 vr-ide talks to the server through one small static program, `vr-server` (the helper), started
 over your ssh connection. It is the only thing installed on the server:
 
-- `~/.vr-ide-server/<version id>/vr-server` (folders mode 0700, file 0500) and a small
+- `~/.vr-ide-server/<version id>/vr-server` and a small
   `install-id` file there. The folder is `remote.install_dir`.
 - Nothing else: no service, no cron entry, no shell profile edit, no listening socket, nothing in
   `/tmp`, no sudo.
