@@ -29,7 +29,7 @@ use super::accounts::{self, Outcome, TeamAccounts};
 use super::heavy::{Heavy, HeavyConfig};
 use super::mcp::{self, McpServer, Registry, ServerConfig, ServerEvent};
 use super::store::{self, Access, BoardStore, OrchestratorLock};
-use super::tools::{self, AgentEvent, AgentEventKind, ToolConfig, ToolEnv};
+use super::tools::{self, AgentEvent, AgentEventKind, AskEvent, AskTarget, ToolConfig, ToolEnv};
 use super::watchdog::Watchdog;
 use super::worker::{self, Sessions, WorkerEnv};
 
@@ -144,6 +144,15 @@ fn worker_env(
     })
 }
 
+/// An open `ask_user` question as the UI shows it: its id, the asking session (`leader`) and
+/// the question (plain text from the tools, cut there; filtered by `ui::safe_text` when drawn).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingAsk {
+    pub id: String,
+    pub from: String,
+    pub question: String,
+}
+
 /// How this process takes part in the repo's team.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
@@ -163,6 +172,10 @@ pub struct Orchestrator {
     tools: Option<Arc<ToolEnv>>,
     /// The account switch (P2-14b): its own thread consumes the worker events.
     accounts: Option<AccountsLoop>,
+    /// The questions the sessions ask (`ask_user` / `ask_leader`), drained on the UI tick.
+    ask_events: Option<Receiver<AskEvent>>,
+    /// The oldest open `ask_user` question, as the UI shows it (AC-O8, SEC-O12).
+    ask: Option<PendingAsk>,
     /// Watchdog passes that marked a child stalled (a stall changes an Agent view).
     stalls: u64,
     /// What the last Agent views were built from ([`Orchestrator::agent_views_changed`]).
@@ -223,6 +236,8 @@ impl Orchestrator {
             events: None,
             tools: None,
             accounts: None,
+            ask_events: None,
+            ask: None,
             stalls: 0,
             views_stamp: None,
             heavy: None,
@@ -281,6 +296,10 @@ impl Orchestrator {
         };
         let (atx, arx) = mpsc::channel();
         env.set_agent_events(atx);
+        // ask_user reaches the Board tab's ask notice through the UI tick (AC-O8).
+        let (qtx, qrx) = mpsc::channel();
+        env.asks().set_events(qtx);
+        o.ask_events = Some(qrx);
         match worker_env(repo, paths, &server, &dog) {
             Ok(w) => env.set_workers(w),
             // spawn_agent refuses; every other tool works.
@@ -393,6 +412,133 @@ impl Orchestrator {
         self.connections
     }
 
+    /// The oldest open `ask_user` question (None for a viewer, or when none is open).
+    pub fn pending_ask(&self) -> Option<&PendingAsk> {
+        self.ask.as_ref()
+    }
+
+    /// Answers the user's question `id` (SEC-O12): the text is stored for the session that
+    /// asked it and only that session's `ask_user` call collects it; it never becomes a tool
+    /// call. False when the question is no longer open (answered, its session ended, viewer).
+    pub fn answer_ask(&mut self, id: &str, text: &str) -> bool {
+        let Some(env) = &self.tools else {
+            return false;
+        };
+        let sent = env.asks().answer(id, AskTarget::User, text);
+        self.refresh_ask();
+        sent
+    }
+
+    /// Takes the open `ask_user` question from the tools' book: the oldest one, so one notice
+    /// at a time. Also clears a question whose session ended (no event for that). True when it
+    /// changed.
+    fn refresh_ask(&mut self) -> bool {
+        let next = self.tools.as_ref().and_then(|env| {
+            env.asks()
+                .open_for(AskTarget::User)
+                .into_iter()
+                .next()
+                .map(|(id, from, question)| PendingAsk { id, from, question })
+        });
+        if next == self.ask {
+            return false;
+        }
+        self.ask = next;
+        true
+    }
+
+    /// "Team: Import Board" (AC-O1): imports every markdown board of `.vr-team/workspace/`,
+    /// rows in progress or not. A board already open is re-imported in place (its runtime
+    /// fields kept by row ID, new revision); a new one is opened, kept open and reconciled
+    /// (rows running with no live pid become paused). `None` for a viewer: only the lock
+    /// holder writes boards (AC-O12). Each entry: (feature, revision or why not).
+    ///
+    /// Runs on the UI thread and takes the workspace flock blocking (unlike the periodic
+    /// `try_reload`): the command is user-initiated and rare, and every holder of that flock
+    /// keeps it for one board commit only (read, write and rename of files capped at the
+    /// store's MAX_FILE), never across git, a heavy command or an agent wait, so the wait is
+    /// short; the same trade-off `open_boards` makes for a new board.
+    pub fn import_boards(&mut self) -> Option<Vec<(String, Result<u64, store::StoreError>)>> {
+        // place: local-only (SEC-O13): the runtime never runs for a remote window.
+        let lock = self.lock.clone()?;
+        let ws = self.repo.join(store::TEAM_DIR).join(store::WORKSPACE_DIR);
+        let mut features: Vec<String> = fs::read_dir(&ws)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().into_string().ok()?;
+                let feature = if name == "02_tasks.md" {
+                    store::MAIN_FEATURE.to_owned()
+                } else {
+                    name.strip_prefix("02_tasks-")?
+                        .strip_suffix(".md")?
+                        .to_owned()
+                };
+                store::board_names(&feature)
+                    .is_ok_and(|(_, md)| md == name)
+                    .then_some(feature)
+            })
+            .collect();
+        features.sort();
+        let mut out = Vec::new();
+        for feature in features {
+            let r = match self.boards.iter_mut().find(|b| b.feature() == feature) {
+                Some(b) => {
+                    let r = b.import_markdown();
+                    self.notices.extend(b.take_notices());
+                    r
+                }
+                None => {
+                    match BoardStore::open(&self.repo, &feature, Access::Owner(Arc::clone(&lock))) {
+                        Ok(mut b) => {
+                            // The open's own refusal ("rows in progress; run Team: Import Board")
+                            // is what this command answers; its other notices (a JSON set aside)
+                            // still reach the user.
+                            let refusal = store::StoreError::ImportRefused {
+                                in_progress: Vec::new(),
+                            }
+                            .to_string();
+                            let hint = refusal.rsplit("; ").next().unwrap_or(&refusal).to_owned();
+                            self.notices.extend(
+                                b.take_notices().into_iter().filter(|n| !n.ends_with(&hint)),
+                            );
+                            let r = b.import_markdown();
+                            self.notices.extend(b.take_notices());
+                            match r {
+                                Ok(rev) => {
+                                    // Like `open_boards`: once per lock, rows left `running`
+                                    // with no live agent are paused (AC-O12); `in progress`
+                                    // rows stay.
+                                    match b.reconcile() {
+                                        Ok(paused) if !paused.is_empty() => {
+                                            self.notices.push(format!(
+                                                "board {feature}: paused after a restart: {}",
+                                                paused.join(", ")
+                                            ))
+                                        }
+                                        Ok(_) => {}
+                                        Err(e) => {
+                                            self.notices.push(format!("board {feature}: {e}"))
+                                        }
+                                    }
+                                    self.notices.extend(b.take_notices());
+                                    let rev = b.revision().unwrap_or(rev);
+                                    self.boards.push(b);
+                                    Ok(rev)
+                                }
+                                Err(e) => Err(e),
+                            }
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+            };
+            out.push((feature, r));
+        }
+        Some(out)
+    }
+
     /// Messages for the user since the last call (reconciled rows, store notices, server).
     pub fn take_notices(&mut self) -> Vec<String> {
         std::mem::take(&mut self.notices)
@@ -471,6 +617,14 @@ impl Orchestrator {
             changed |= !n.is_empty();
             self.notices.extend(n);
         }
+        // Questions: the events say one was asked; the book says which are still open (a
+        // question also goes when its session ends, with no event).
+        if let Some(rx) = &self.ask_events {
+            while rx.try_recv().is_ok() {
+                changed = true;
+            }
+        }
+        changed |= self.refresh_ask();
         let stalled = self.dog.tick(now);
         changed |= !stalled.is_empty();
         self.stalls += u64::from(!stalled.is_empty());
@@ -690,6 +844,8 @@ pub struct Runtime {
     orch: Option<Orchestrator>,
     /// The root of the last look for `.vr-team/` and when it was.
     probed: Option<(PathBuf, Instant)>,
+    /// The `ask_user` question last announced in the notice row ([`ask_notice`]).
+    ask_seen: Option<String>,
 }
 
 // Derivable only in test builds, where `enabled` is false.
@@ -701,6 +857,7 @@ impl Default for Runtime {
             paths: None,
             orch: None,
             probed: None,
+            ask_seen: None,
         }
     }
 }
@@ -714,6 +871,7 @@ impl Runtime {
             paths: Some(paths),
             orch: None,
             probed: None,
+            ask_seen: None,
         }
     }
 
@@ -819,6 +977,8 @@ pub fn tick(app: &mut crate::app::App, now: Instant) {
     if app.orch.step(remote, root.as_deref(), now) {
         app.dirty = true;
     }
+    ask_notice(app);
+    orch_notices(app);
     // The Agent pane (P2-13) shows this orchestrator's workers: bounded, display-safe copies,
     // made only while the Board view is open. No orchestrator (viewer, remote, stopped): none.
     // Rebuilt only when an agent changed, or while the view shows none (it was just opened).
@@ -831,6 +991,46 @@ pub fn tick(app: &mut crate::app::App, now: Instant) {
         if let Some(views) = views {
             crate::ai::agent_tab::set_views(app, views);
         }
+    }
+}
+
+/// The runtime's messages for the user (P2-17 rider): store notices (re-imported, refused,
+/// "rows in progress; run Team: Import Board", corrupt files set aside), reconciled rows, server
+/// start failures and the account switch's notices (which reach it through the tools), one info
+/// notice each, filtered by `ui::safe_text`; and workers the watchdog stopped as stalled.
+fn orch_notices(app: &mut crate::app::App) {
+    let Some(o) = app.orch.get_mut() else {
+        return;
+    };
+    let notes = o.take_notices();
+    let stalled = o.take_stalled();
+    for n in notes {
+        app.info(crate::ui::safe_text::sanitize(&n));
+    }
+    for pid in stalled {
+        let note = app.tf("team.stalled", &[("pid", &pid)]);
+        app.info(note);
+    }
+}
+
+/// The `ask_user` notice (AC-O8): a newly open question is announced once in the notice row
+/// (who asks and how to answer; the question itself only in the Board tab), and the Board tab's
+/// ask line follows the open question. No orchestrator (viewer, remote, stopped): none.
+pub(crate) fn ask_notice(app: &mut crate::app::App) {
+    let ask = app.orch.get().and_then(|o| o.pending_ask().cloned());
+    let id = ask.as_ref().map(|a| a.id.clone());
+    if id != app.orch.ask_seen {
+        if let Some(a) = &ask {
+            let from = crate::ui::safe_text::sanitize(&a.from);
+            let note = app.tf("orch_board.asked", &[("from", &from)]);
+            app.info(note);
+        }
+        app.orch.ask_seen = id;
+        app.dirty = true;
+    }
+    let text = ask.map(|a| format!("{}: {}", a.from, a.question));
+    if app.ai.board.as_ref().is_some_and(|t| t.ask != text) {
+        crate::ai::board_tab::set_ask(app, text.as_deref());
     }
 }
 
@@ -1914,6 +2114,158 @@ while IFS= read -r l; do :; done
         assert!(exit.killed);
         assert!(gone_within(sleeper, sleeper_start, Duration::from_secs(5)));
         assert!(gone_within(shim, shim_start, Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn ask_user_events_are_drained_on_tick_into_one_pending_ask() {
+        // P2-17 (AC-O8, SEC-O12): the runtime receives the questions on the UI tick; only the
+        // user's show; an answer goes to the asking session's question and closes the notice.
+        let e = env();
+        let t0 = Instant::now();
+        let mut o = owner(&e, t0);
+        let env = o.tools().expect("tools").clone();
+        assert!(o.pending_ask().is_none());
+        let worker = "worker:T1:developer";
+        let to_leader = env
+            .asks()
+            .ask(worker, AskTarget::Leader, "which crate?")
+            .unwrap();
+        o.tick(t0);
+        assert!(
+            o.pending_ask().is_none(),
+            "a question for the leader is not the user's"
+        );
+        let n = env
+            .asks()
+            .ask("leader", AskTarget::User, "ship it?")
+            .unwrap();
+        assert!(o.tick(t0), "the event redraws");
+        let ask = o.pending_ask().cloned().expect("the user's question");
+        assert_eq!(
+            (ask.id.as_str(), ask.from.as_str(), ask.question.as_str()),
+            (format!("ask-{n}").as_str(), "leader", "ship it?")
+        );
+        // The leader's own question to the leader-side tools cannot be answered from the UI.
+        assert!(!o.answer_ask(&format!("ask-{to_leader}"), "no"));
+        assert!(o.answer_ask(&ask.id, "yes"));
+        assert!(o.pending_ask().is_none());
+        assert!(!o.answer_ask(&ask.id, "twice"));
+        assert_eq!(
+            env.asks().collect("leader", n, Duration::ZERO).unwrap(),
+            Some("yes".into())
+        );
+        assert_eq!(
+            env.asks()
+                .collect(worker, to_leader, Duration::ZERO)
+                .unwrap(),
+            None
+        );
+        // A question whose session ended goes without an event.
+        env.asks().ask("leader", AskTarget::User, "again?").unwrap();
+        o.tick(t0);
+        assert!(o.pending_ask().is_some());
+        env.asks().drop_session("leader");
+        assert!(o.tick(t0));
+        assert!(o.pending_ask().is_none());
+        // A viewer has no questions and answers none.
+        let v = Orchestrator::start(&e.repo, &e.paths, t0).unwrap();
+        assert_eq!(v.role(), Role::Viewer);
+        assert!(v.pending_ask().is_none());
+    }
+
+    #[test]
+    fn import_boards_takes_rows_in_progress_and_needs_the_lock() {
+        // P2-17 (AC-O1): Team: Import Board imports each markdown board the open refused. A new
+        // board gets the once-per-lock reconcile: `running` with no agent → paused, `in
+        // progress` stays (AC-O12, review M1). The open's other notices reach the user, its
+        // refusal does not (L1). A viewer imports nothing.
+        let e = env();
+        let ws = e.repo.join(".vr-team/workspace");
+        let busy = BOARD_MD.replacen("| queued |", "| in progress |", 1);
+        fs::write(ws.join("02_tasks.md"), &busy).unwrap();
+        let running = BOARD_MD.replacen("| queued |", "| running |", 1);
+        fs::write(ws.join("02_tasks-p2.md"), &running).unwrap();
+        // Not a board name: `main` is 02_tasks.md.
+        fs::write(ws.join("02_tasks-main.md"), BOARD_MD).unwrap();
+        let t0 = Instant::now();
+        let viewer_lock_free = {
+            let mut o = owner(&e, t0);
+            assert!(!ws.join("board-main.json").exists());
+            // A corrupt JSON written after the start pass: the import is its first opener.
+            fs::write(ws.join("02_tasks-p3.md"), &busy).unwrap();
+            fs::write(ws.join("board-p3.json"), "junk").unwrap();
+            o.take_notices();
+            let done = o.import_boards().expect("the orchestrator imports");
+            let names: Vec<(&str, bool)> =
+                done.iter().map(|(f, r)| (f.as_str(), r.is_ok())).collect();
+            assert_eq!(
+                names,
+                [("main", true), ("p2", true), ("p3", true)],
+                "{done:?}"
+            );
+            assert!(ws.join("board-main.json").exists());
+            let notes = o.take_notices();
+            assert!(
+                notes
+                    .iter()
+                    .any(|n| n.starts_with("board-p3.json: not JSON")),
+                "{notes:?}"
+            );
+            assert!(
+                !notes.iter().any(|n| n.contains("run Team: Import Board")),
+                "{notes:?}"
+            );
+            assert!(
+                notes
+                    .iter()
+                    .any(|n| n == "board p2: paused after a restart: T1"),
+                "{notes:?}"
+            );
+            let p2 = o.boards().iter().find(|b| b.feature() == "p2").unwrap();
+            assert_eq!(p2.board().unwrap().row("T1").unwrap().status, "paused");
+            assert!(matches!(done[1], (_, Ok(2))), "{done:?}");
+            // A later pass neither reopens nor reconciles it: T1 stays in progress.
+            o.tick(t0 + BOARDS_EVERY * 2);
+            let main = o.boards().iter().find(|b| b.feature() == "main").unwrap();
+            assert_eq!(
+                main.board().unwrap().row("T1").unwrap().status,
+                "in progress"
+            );
+            // Importing again is a no-op at the same revision.
+            let again = o.import_boards().unwrap();
+            assert!(matches!(again[0], (_, Ok(1))), "{again:?}");
+            // A second instance is a viewer and refuses.
+            let mut v = Orchestrator::start(&e.repo, &e.paths, t0).unwrap();
+            assert_eq!(v.role(), Role::Viewer);
+            v.import_boards().is_none()
+        };
+        assert!(viewer_lock_free);
+    }
+
+    #[test]
+    fn stalled_workers_reach_the_notice_row() {
+        // P2-17 review L4: the watchdog's stalled pids are drained on the UI tick into one
+        // notice each.
+        let e = env();
+        let (mut app, _) = crate::app_tests::test_app(&e.repo);
+        app.orch = Runtime::for_test(e.paths.clone());
+        let end = Instant::now() + Duration::from_secs(20);
+        while !app
+            .orch
+            .get()
+            .is_some_and(|o| o.role() == Role::Orchestrator)
+        {
+            assert!(Instant::now() < end, "never orchestrated");
+            tick(&mut app, Instant::now());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        app.orch.get_mut().unwrap().stalled.push(424242);
+        tick(&mut app, Instant::now());
+        let n = crate::slash_tests::notices(&app);
+        assert_eq!(n.matches("stopped (pid 424242)").count(), 1, "{n}");
+        tick(&mut app, Instant::now());
+        let n = crate::slash_tests::notices(&app);
+        assert_eq!(n.matches("pid 424242").count(), 1, "drained once: {n}");
     }
 
     #[test]

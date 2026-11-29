@@ -51,3 +51,11 @@ The brief says which side the task is (`Owner` on the board): **server** (`be`: 
 ## Error handling
 - Environment failure (no DB, no SDK, no device): finish what can run, mark the rest `not-run` with the reason, report `BLOCKED` if the task's criteria cannot be proven; never disable tests to get green.
 - Still failing after 3 fix rounds: `BLOCKED T{id}` with a root-cause analysis (the leader then escalates once).
+
+## Headless worker (vr-ide)
+Applies only when the tools `mcp__vr-ide-team__report_done`, `mcp__vr-ide-team__ask_leader`, `mcp__vr-ide-team__run_heavy` and `mcp__vr-ide-team__heavy_status` are in your tool list (a vr-ide worker); without them nothing in this section applies and everything above stays as written.
+- Report: you cannot write `$TEAM_WS`, so your result goes through `report_done` with the full notes text in it (`DONE T{id}` / `BLOCKED T{id}` with the file list, trimmed test output and the `## Rule compliance` table); it replaces the final-message report and the notes file. Call it once, last.
+- Questions: ask the leader with `ask_leader`, never the user and never `SendMessage`; one open question at a time.
+- Heavy commands only through `run_heavy` (poll with `heavy_status`, no `sleep` loop); never run `run-heavy.sh` or a build, test or lint command that may be heavy directly.
+- Never edit the board (`02_tasks*.md`, `board-*.json`) or any notes file (`notes-*.md`, `04_dev_*`, `05_qc_*`, `review_*`); vr-ide and the leader own them.
+- Work only inside your worktree (your start directory); never read or write another worktree or the main checkout.

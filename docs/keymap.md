@@ -86,6 +86,7 @@ keys back with the panel shown).
 | `ai.start_team` | AI: Start Team | (palette, or `/team [@account]`; claude with the team built into vr-ide, `--plugin-dir` on a verified copy and `/vr-team:dev-team` as the first prompt of a new conversation) |
 | `team.board` | Team: Show Board | (palette; the read-only task board in the AI panel, local windows only; `esc` closes it) |
 | `team.agent` | Team: Show Agent | (palette; a worker's stream in the AI panel, local windows only; `esc` closes it) |
+| `team.import_board` | Team: Import Board | `ctrl+f11` (imports the markdown boards of `.vr-team/workspace/` into their JSON even while rows are in progress; only the vr-ide that runs the repo's team, a second one on the repo refuses; refused in an SSH workspace; works from the Team board view too, not from a focused AI session) |
 
 On the right the panel takes the editor's full height under the tab bar and
 `terminal_width_percent` (40 % by default, at least 20 columns) of the editor column; drag the
@@ -209,6 +210,7 @@ A `ctrl+space` binding you add to `[terminal]` wins over the NUL rule.
 | `workspace.save_as` | Workspace: Save As… (opens `/ws save `) |
 | `workspace.open` | Workspace: Open… (opens `/ws open `: a folder or a `.vr-workspace` file) |
 | `workspace.open_recent` | Workspace: Open Recent (opens `/ws recent `; the welcome screen lists them too, a click opens one) |
+| `team.answer` | Team: Answer Question (the open `ask_user` question of the AI team; `a` in the Team board does the same; the answer goes only to the session that asked) |
 
 Match case and regex are part of the query (see [The find box](#the-find-box)); there are no
 option commands. A new terminal starts in the active file's workspace folder (the first one still on disk

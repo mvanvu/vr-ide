@@ -683,6 +683,50 @@ fn place_remote_window_refuses_the_team_board() {
     );
 }
 
+/// P2-17 (SEC-O13): `team.import_board` writes the local board store and `team.answer` reaches
+/// the local orchestrator's questions: a remote window refuses each with the one notice, and its
+/// key does the same.
+#[test]
+fn place_remote_window_refuses_team_import_board_and_team_answer() {
+    for id in ["team.import_board", "team.answer"] {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(".vr-team/workspace")).unwrap();
+        std::fs::write(
+            dir.path().join(".vr-team/workspace/02_tasks.md"),
+            "# Tasks\n",
+        )
+        .unwrap();
+        let (mut app, _server) = remote_app(dir.path());
+        assert!(app.run_command(id, CmdArgs::None));
+        assert!(!app.ran.iter().any(|n| n == id), "{id}");
+        assert!(app.dialog.is_none(), "{id}");
+        assert_eq!(
+            notices(&app).matches(&refused("The team board")).count(),
+            1,
+            "{id}: {}",
+            notices(&app)
+        );
+        assert!(
+            !dir.path()
+                .join(".vr-team/workspace/board-main.json")
+                .exists()
+        );
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, _server) = remote_app(dir.path());
+    app.handle_key(crossterm::event::KeyEvent::new(
+        KeyCode::F(11),
+        crossterm::event::KeyModifiers::CONTROL,
+    ));
+    assert!(!app.ran.iter().any(|n| n == "team.import_board"));
+    assert_eq!(
+        notices(&app).matches(&refused("The team board")).count(),
+        1,
+        "{}",
+        notices(&app)
+    );
+}
+
 /// P2-13 (SEC-O13): `team.agent` reads local runs only, so a remote window refuses it too.
 #[test]
 fn place_remote_window_refuses_the_team_agent_view() {

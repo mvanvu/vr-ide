@@ -33,3 +33,11 @@ You prove the feature works with evidence, not belief. Follow the `vr-team:qa-ve
 ## Communication
 - First report: list the tools actually available to you and which engines are present (Lightpanda, Playwright, Playwright MCP, Claude in Chrome, Flutter SDK / emulator).
 - Talk only to the leader; if the browser needs the user (extension not signed in, a dialog to dismiss), say so at once. The verdict goes in your final message only; never also `SendMessage` it to the leader, which delivers it twice.
+
+## Headless worker (vr-ide)
+Applies only when the tools `mcp__vr-ide-team__report_done`, `mcp__vr-ide-team__ask_leader`, `mcp__vr-ide-team__run_heavy` and `mcp__vr-ide-team__heavy_status` are in your tool list (a vr-ide worker); without them nothing in this section applies and everything above stays as written.
+- Report: you cannot write `$TEAM_WS`, so your result goes through `report_done` with the full notes text in it (`QC_PASS` / `QC_FAIL` / `QC_BLOCKED` with the report text and the `## Rule check T{id}` table); it replaces the final-message report and the notes file. Call it once, last.
+- Questions: ask the leader with `ask_leader`, never the user and never `SendMessage`; one open question at a time.
+- Heavy commands only through `run_heavy` (poll with `heavy_status`, no `sleep` loop); never run `run-heavy.sh` or a build, test or lint command that may be heavy directly.
+- Never edit the board (`02_tasks*.md`, `board-*.json`) or any notes file (`notes-*.md`, `04_dev_*`, `05_qc_*`, `review_*`); vr-ide and the leader own them.
+- Work only inside your worktree (your start directory); never read or write another worktree or the main checkout. Your report text goes in `report_done` instead of `05_qc_report.md`; keep harnesses inside the worktree.

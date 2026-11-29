@@ -130,6 +130,10 @@ pub const COMMANDS: &[(&str, Where)] = &[
     ("ai.revert", AI_CHANGES),
     ("team.board", TEAM_BOARD),
     ("team.agent", TEAM_AGENT),
+    // P2-17: the import writes the local board store; the questions live in the local
+    // orchestrator. Both are the team board's (`// place: local-only`, SEC-O13).
+    ("team.import_board", TEAM_BOARD),
+    ("team.answer", TEAM_BOARD),
 ];
 
 /// Every slash command name (without the slash).
