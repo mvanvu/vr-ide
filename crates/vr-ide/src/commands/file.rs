@@ -731,10 +731,17 @@ pub fn prompt_deleted(app: &mut App, i: usize) {
         .as_deref()
         .map(|p| app.display_path(p))
         .unwrap_or_default();
-    let message = app.tf("file.deleted", &[("name", &name)]);
+    // A remote window's file was deleted on the server, which the question names.
+    let (title, message) =
+        crate::remote::lifecycle::deleted_wording(app, &name).unwrap_or_else(|| {
+            (
+                app.t("file.deleted_title").to_string(),
+                app.tf("file.deleted", &[("name", &name)]),
+            )
+        });
     // The prompt opens by itself, so its default writes nothing (D80).
     let mut dialog = ConfirmDialog::new(
-        app.t("file.deleted_title"),
+        title,
         message,
         &[
             app.t("file.recreate"),

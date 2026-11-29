@@ -8,6 +8,7 @@ use ratatui::text::Span;
 use vr_core::{DiskState, LineEnding};
 
 use crate::app::{App, Focus, NoticeLevel, encoding_name};
+use crate::remote::lifecycle::Tone;
 use crate::theme::Theme;
 
 const MAX_NOTICE_ROWS: u16 = 3;
@@ -152,11 +153,41 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) {
     crate::ai::attention::render_badge(buf, area, theme, &parts);
 }
 
+/// The remote segment drawn at the bar's left edge: the longest text of the link state that
+/// takes at most half the bar (the shortest one otherwise). Returns the cells it took.
+fn render_remote(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) -> u16 {
+    let Some(seg) = crate::remote::lifecycle::segment(app) else {
+        return 0;
+    };
+    let width = usize::from(area.width);
+    let budget = width / 2;
+    let text = seg
+        .tiers
+        .iter()
+        .map(|t| format!(" {t} "))
+        .find(|t| width_of(t) <= budget)
+        .unwrap_or_else(|| format!(" {} ", seg.tiers[2]));
+    let style = match seg.tone {
+        Tone::Normal => theme.status,
+        Tone::Warning => theme.status.patch(theme.warning),
+        Tone::Error => theme.status.patch(theme.error),
+    };
+    let used = width_of(&text).min(width);
+    buf.set_stringn(area.x, area.y, &text, width, style);
+    used as u16
+}
+
 fn render_bar(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) {
     if area.height == 0 {
         return;
     }
     buf.set_style(area, theme.status);
+    // A remote window names its server and link state first, whatever has the focus.
+    let used = render_remote(buf, area, app, theme);
+    let area = Rect::new(area.x + used, area.y, area.width - used, area.height);
+    if area.width == 0 {
+        return;
+    }
     if crate::ui::ai_changes::render_status(buf, area, app, theme) {
         return;
     }
@@ -239,7 +270,15 @@ fn render_bar(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) {
     if doc.read_only {
         flag(app.t("status.read_only"), app.t("status.read_only_short"));
     }
+    // In a remote window the file lives on the server, not on this disk.
+    let remote = app.is_remote();
     match doc.disk_state {
+        DiskState::ChangedOnDisk if remote => {
+            flag(app.t("rlife.flag_changed"), app.t("status.changed_short"))
+        }
+        DiskState::DeletedOnDisk if remote => {
+            flag(app.t("rlife.flag_deleted"), app.t("status.deleted_short"))
+        }
         DiskState::ChangedOnDisk => flag(app.t("status.changed"), app.t("status.changed_short")),
         DiskState::DeletedOnDisk => flag(app.t("status.deleted"), app.t("status.deleted_short")),
         DiskState::InSync => {}

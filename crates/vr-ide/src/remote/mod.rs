@@ -55,6 +55,8 @@ pub struct RemoteUi {
     login_tab: Option<TermTab>,
     /// The ssh link of the remote window this connect made.
     pub link: Option<Link>,
+    /// The remote window's link after the switch: its events and its reconnect supervisor.
+    pub life: Option<lifecycle::Life>,
 }
 
 impl Default for RemoteUi {
@@ -69,6 +71,7 @@ impl Default for RemoteUi {
             handover: None,
             login_tab: None,
             link: None,
+            life: None,
         }
     }
 }
@@ -145,6 +148,7 @@ pub fn start(app: &mut App, req: Request) -> bool {
 
 /// One pass of the remote side, from `App::tick`: connection progress, link events.
 pub fn tick(app: &mut App, _now: Instant) {
+    lifecycle::tick(app);
     let Some(c) = app.remote_ui.connect.as_mut() else {
         return;
     };
@@ -200,9 +204,12 @@ pub fn abort(app: &mut App) {
 }
 
 /// Whether the remote side waits for something the loop should look at soon (a connect in
-/// progress); the event loop then polls at the terminal rate.
+/// progress, or a server file call whose answer is still to be applied); the event loop then
+/// polls at the terminal rate.
 pub fn busy(app: &App) -> bool {
-    app.remote_ui.connect.is_some() || app.remote_ui.handover.is_some()
+    app.remote_ui.connect.is_some()
+        || app.remote_ui.handover.is_some()
+        || crate::place_jobs::pending(app) > 0
 }
 
 /// Whether the connect popup takes the input (every stage but the login, whose tab does).
@@ -376,6 +383,8 @@ pub struct Handover {
     remote: Remote,
     /// The server's file system the window will use; the folders are opened in it.
     fs: RemoteFs,
+    /// The connect's options, for the reconnect supervisor of the window.
+    reconnect: vr_remote::ssh::install::ConnectOptions,
     pub phase: Phase,
 }
 
@@ -518,6 +527,7 @@ fn start_handover(app: &mut App, c: Connected) {
         link,
         remote,
         folders,
+        reconnect,
         ..
     } = c;
     let fs = RemoteFs::new(remote.clone());
@@ -527,6 +537,7 @@ fn start_handover(app: &mut App, c: Connected) {
         link,
         remote,
         fs: fs.clone(),
+        reconnect,
         phase: Phase::Picking,
     });
     if !folders.is_empty() {
@@ -682,11 +693,13 @@ pub(crate) fn take_place(app: &mut App, ws: &Workspace) -> bool {
     };
     let place = RemotePlace::new(h.remote, Arc::new(h.fs.clone()))
         .with_target(h.target.clone())
-        .with_server(h.fs);
+        .with_server(h.fs.clone());
     match app.become_remote(place) {
         Ok(()) => {
             app.remote_ui.record_recent(&h.target, ws.paths());
+            let connector = app.remote_ui.backend.connector(&h.link, h.reconnect);
             app.remote_ui.link = Some(h.link);
+            lifecycle::attach(app, h.fs, connector);
             true
         }
         Err(_) => {
@@ -725,6 +738,8 @@ fn close_now(backend: &Arc<dyn Backend>, link: Link) {
 /// each bounded by [`CLOSE_WAIT`]); every login tab, shown or kept out of view, is put in the
 /// panel so the terminal shutdown hangs it up and reaps it.
 pub fn shutdown(app: &mut App) {
+    // No reconnect may start while the master closes.
+    drop(app.remote_ui.life.take());
     let backend = Arc::clone(&app.remote_ui.backend);
     let mut links = Vec::new();
     if let Some(mut c) = app.remote_ui.connect.take() {
