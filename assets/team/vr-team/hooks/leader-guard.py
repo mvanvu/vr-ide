@@ -396,6 +396,8 @@ def guard_line_denied(data):
     tool = data.get('tool_name')
     if tool in EDIT_TOOLS:
         target = _tool_target(data)
+        # D107: resolved first, so a link elsewhere that points at local.md is judged as local.md
+        target = os.path.realpath(target) if target else None
         if not target or os.path.basename(target) != 'local.md':
             return False
         if tool == 'NotebookEdit':
@@ -1201,6 +1203,36 @@ def _git_state_path(target):
     return bool(parts) and parts[-1] in GIT_REF_NAMES
 
 
+def _monitor_state():
+    """The folder monitor-integrate.sh keeps its worktrees in (same default as the script)."""
+    state = os.environ.get('XDG_STATE_HOME') or os.path.join(os.path.expanduser('~'), '.local', 'state')
+    return os.path.join(state, 'ai-dev-team', 'monitor')
+
+
+def _in_own_worktree(target):
+    """D107: a monitor writes only inside a `<state>/ai-dev-team/monitor/wt-*` worktree, named directly. The path
+    must resolve there, and no part of it below the state folder may be a link: a link planted inside the worktree
+    (or anywhere the path passes) could point at local.md or a ref."""
+    state = os.path.normpath(_monitor_state())
+    real_state = os.path.realpath(state)
+    path = os.path.normpath(target)
+    for base in (state, real_state):
+        if path.startswith(base + os.sep):
+            rest = path[len(base) + 1:].split(os.sep)
+            break
+    else:
+        return False
+    if not rest[0].startswith('wt-') or len(rest) < 2:
+        return False
+    current = real_state
+    for part in rest:
+        current = os.path.join(current, part)
+        if os.path.islink(current):
+            return False
+    real = os.path.realpath(path)
+    return real.startswith(os.path.join(real_state, rest[0]) + os.sep)
+
+
 def _monitor_agent(data, active):
     """A monitor agent the monitor checks cover. Where the guard is not active (no run root found, or the user
     turned it off) only this plugin's own monitor counts, so the old plugin's monitor is left alone (SEC-T13)."""
@@ -1224,7 +1256,12 @@ def monitor_denied(data):
                 return MONITOR_WRITE_REASON
         elif tool in EDIT_TOOLS:
             target = _tool_target(data)
-            if target and (_git_state_path(target) or os.path.basename(target) == 'local.md'):
+            raw = (data.get('tool_input') or {}).get('file_path') or (data.get('tool_input') or {}).get('notebook_path')
+            # a `..` after a link resolves differently for the kernel than for a lexical join: never read
+            if '..' in str(raw or '').split('/'):
+                return MONITOR_WRITE_REASON
+            if not target or not _in_own_worktree(target) or _git_state_path(target) \
+                    or os.path.basename(os.path.realpath(target)) == 'local.md':
                 return MONITOR_WRITE_REASON
     except Exception:
         return MONITOR_GIT_REASON if tool == 'Bash' else MONITOR_WRITE_REASON
