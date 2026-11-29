@@ -813,9 +813,10 @@ pub fn snapshot(app: &App) -> Session {
     let p = &app.terminal;
     let mut folders = Vec::new();
     let mut active = 0;
-    // SSH sessions are not reopened (nothing is replayed).
+    // SSH sessions are not reopened (nothing is replayed). A server PTY's folder is a server
+    // path and its pid a server pid: neither is read here nor kept (R24, SEC-R9).
     for (i, tab) in p.tabs.iter().enumerate() {
-        if tab.ssh.is_some() || folders.len() == MAX_TERMINALS {
+        if tab.ssh.is_some() || tab.is_remote() || folders.len() == MAX_TERMINALS {
             continue;
         }
         if i == p.active {
