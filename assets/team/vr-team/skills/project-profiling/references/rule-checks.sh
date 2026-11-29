@@ -821,6 +821,10 @@ resolve() {
   common=$(git -C "$dir" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)
   if [ -n "$common" ]; then root=$(dirname "$common"); else root=$(cd "$dir" && pwd -P); fi
   bin=$(cd "$(dirname "$0")" && pwd -P)
+  if [ -L "$root/.vr-team" ] || [ -L "$root/.vr-team/.gitignore" ]; then
+    echo "STOP: $root/.vr-team or its .gitignore is a link; resolve writes through no link — ask the user" >&2
+    return 1
+  fi
   migrate_state "$root" || {
     rc=$?
     echo "STOP: migrate-state above says why; ask the user before going on (never merge two state folders)" >&2
@@ -854,12 +858,29 @@ restore_team_file() {
     .vr-team/*|.ai-dev-team/*) ;;
     *) echo "usage: $0 restore-team-file <worktree> <path under .vr-team/>" >&2; return 64 ;;
   esac
-  case "/$path/" in */../*|*/./*) echo "restore-team-file: no .. or . in the path" >&2; return 64 ;; esac
+  case "/$path/" in */../*|*/./*|*//*) echo "restore-team-file: no .., . or empty part in the path" >&2; return 64 ;; esac
   [ -n "$wt" ] && git -C "$wt" rev-parse --git-dir >/dev/null 2>&1 ||
     { echo "usage: $0 restore-team-file <worktree> <path>" >&2; return 64; }
+  wt=$(cd "$wt" && pwd -P) || return 64
+  [ "$(git -C "$wt" rev-parse --show-toplevel 2>/dev/null)" = "$wt" ] ||
+    { echo "restore-team-file: $wt is not the top folder of a worktree" >&2; return 64; }
   main=$(git -C "$wt" worktree list --porcelain | awk 'NR == 1 { sub(/^worktree /, ""); print; exit }')
-  [ "$main" != "$(cd "$wt" && pwd -P)" ] || { echo "restore-team-file: $wt is the main tree, not a task worktree" >&2; return 64; }
-  [ ! -L "$wt/$path" ] || { echo "restore-team-file: $path is a link" >&2; return 64; }
+  main=$(cd "$main" && pwd -P) || return 64
+  [ "$main" != "$wt" ] || { echo "restore-team-file: $wt is the main tree, not a task worktree" >&2; return 64; }
+  # no link in any part of the path, parents included, and the result stays inside the worktree's team folder
+  local cur="$wt" part rest="$path"
+  while [ -n "$rest" ]; do
+    part=${rest%%/*}
+    if [ "$part" = "$rest" ]; then rest=""; else rest=${rest#*/}; fi
+    cur="$cur/$part"
+    [ ! -L "$cur" ] || { echo "restore-team-file: $cur is a link; refused" >&2; return 64; }
+  done
+  if [ -d "$(dirname "$wt/$path")" ]; then
+    case "$(cd "$(dirname "$wt/$path")" && pwd -P)/" in
+      "$wt/.vr-team/"*|"$wt/.ai-dev-team/"*) ;;
+      *) echo "restore-team-file: $path does not resolve inside the worktree's team folder" >&2; return 64 ;;
+    esac
+  fi
   if git -C "$main" cat-file -e "HEAD:$path" 2>/dev/null; then
     mkdir -p "$(dirname "$wt/$path")" || return 2
     git -C "$main" show "HEAD:$path" > "$wt/$path" || return 2

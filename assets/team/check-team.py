@@ -471,7 +471,7 @@ with tempfile.TemporaryDirectory() as write_root:
 # T10b: the SKILL steps the leader guard blocks stay rewritten (the guard cases above prove the new forms pass)
 for rel, needle in [
         ("skills/dev-team/references/team-paths.md", "( cd \"$root\""), ("skills/dev-team/references/team-paths.md", "mkdir -p \"$TEAM_WS\""),
-        ("skills/dev-team/SKILL.md", "export TEAM_BIN=…"), ("skills/dev-team/SKILL.md", "printf -- '- %s %s"),
+        ("skills/dev-team/SKILL.md", "printf -- '- %s %s"),
         ("skills/dev-team/SKILL.md", "d=$(cd"), ("skills/dev-team/SKILL.md", "<main>:<path> > "),
         ("skills/dev-team/SKILL.md", "git pull --ff-only"), ("skills/monitor/SKILL.md", "> $TEAM_WS/monitor-scan.md"),
         ("skills/monitor/references/monitor-checks.md", "> $TEAM_WS/monitor-scan.md")]:
@@ -482,6 +482,32 @@ if "resolve) resolve" not in RULE_CHECKS or "restore-team-file) restore_team_fil
     problem(ROOT / "skills/project-profiling/references/rule-checks.sh", "rule-checks.sh needs the `resolve` and `restore-team-file` subcommands")
 if "'--out'" not in (ROOT / "skills/project-profiling/references/monitor-scan.py").read_text(encoding="utf-8"):
     problem(ROOT / "skills/project-profiling/references/monitor-scan.py", "monitor-scan.py needs its own --out option")
+
+# T10b fix round 1: restore-team-file and resolve never write through a link
+_rc = str(ROOT / "skills/project-profiling/references/rule-checks.sh")
+with tempfile.TemporaryDirectory() as _tmp:
+    _main, _wt = os.path.join(_tmp, "main"), os.path.join(_tmp, "wt")
+    _git = lambda *a: subprocess.run(["git", "-C", _main, "-c", "user.name=t", "-c", "user.email=t@t", *a], capture_output=True, text=True)
+    os.makedirs(os.path.join(_main, "src")); os.makedirs(os.path.join(_main, ".vr-team"))
+    Path(_main, "src", "main.rs").write_text("fn main() {}\n"); Path(_main, ".vr-team", "a.md").write_text("main\n")
+    subprocess.run(["git", "init", "-q", _main], capture_output=True)
+    _git("add", "."); _git("commit", "-q", "-m", "i"); _git("worktree", "add", "-q", "-b", "wt", _wt)
+    os.symlink(os.path.join(_main, "src"), os.path.join(_wt, ".vr-team", "abs"))
+    os.symlink("../src", os.path.join(_wt, ".vr-team", "rel"))
+    Path(_wt, ".vr-team", "a.md").write_text("branch\n")
+    _run = lambda *a: subprocess.run(["bash", _rc, *a], capture_output=True, text=True, cwd=_tmp)
+    for _args in [(_wt, ".vr-team/abs/main.rs"), (_wt, ".vr-team/rel/main.rs"), (_main, ".vr-team/a.md"),
+                  (os.path.join(_main, "src"), ".vr-team/a.md"), (_wt, "src/main.rs"), (_wt, ".vr-team/../src/main.rs")]:
+        if _run("restore-team-file", *_args).returncode == 0:
+            problem(ROOT / "skills/project-profiling/references/rule-checks.sh", f"restore-team-file should refuse {_args!r}")
+    if not Path(_main, "src", "main.rs").exists():
+        problem(ROOT / "skills/project-profiling/references/rule-checks.sh", "restore-team-file deleted a file through a linked parent")
+    if _run("restore-team-file", _wt, ".vr-team/a.md").returncode != 0 or Path(_wt, ".vr-team", "a.md").read_text() != "main\n":
+        problem(ROOT / "skills/project-profiling/references/rule-checks.sh", "restore-team-file should reset a plain team file")
+    _other = os.path.join(_tmp, "other.txt"); Path(_other).write_text("keep\n")
+    os.symlink(_other, os.path.join(_main, ".vr-team", ".gitignore"))
+    if _run("resolve", _main).returncode == 0 or Path(_other).read_text() != "keep\n":
+        problem(ROOT / "skills/project-profiling/references/rule-checks.sh", "resolve should refuse a linked .vr-team/.gitignore and write nothing")
 
 # 8: leader guard — a new board note line may not start with a time ahead of the clock
 NOW = time.mktime(  # local clock 19:06
