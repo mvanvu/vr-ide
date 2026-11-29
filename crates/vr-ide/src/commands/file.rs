@@ -476,6 +476,14 @@ pub fn save_as_doc(
     target: &Path,
     seen: Option<&DiskVersion>,
 ) -> Result<(), SaveAsError> {
+    if app.is_remote() {
+        // A remote window saves through `place_jobs` (the server's file): this local write is
+        // never reached for a server path (SEC-R8), whoever calls it.
+        return Err(SaveAsError::Failed(crate::place::not_available(
+            app.lang(),
+            "This command",
+        )));
+    }
     let name = app.display_path(target);
     check_other_tabs(app, i, target).map_err(SaveAsError::Failed)?;
     if i >= app.docs.len() {
@@ -489,7 +497,9 @@ pub fn save_as_doc(
     doc.buffer.break_undo_group();
     let result = match (seen, injected_commit_error()) {
         (Some(_), Some(e)) => Err(e),
+        // place: guarded (a remote window returned at the top)
         (Some(seen), None) => doc.save_as_seen(target, seen),
+        // place: guarded (a remote window returned at the top)
         (None, _) => doc.save_as(target),
     };
     if matches!(result, Err(DocError::ChangedOnDisk)) {
@@ -720,6 +730,7 @@ pub fn reload_doc(app: &mut App, i: usize) {
         return crate::place_jobs::reload_remote(app, i);
     }
     if let Some(doc) = app.docs.get_mut(i) {
+        // place: guarded (a remote window returned above)
         match doc.reload() {
             Ok(()) => app.syntax.reset(i),
             Err(e) => app.error(app.tf("file.reload_failed", &[("error", &e)])),

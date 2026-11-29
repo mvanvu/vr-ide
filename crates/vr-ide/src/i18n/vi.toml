@@ -579,6 +579,7 @@ usage_week_mark = "t"
 
 [picker]
 open = "[Mở thư mục này]"
+add = "[Thêm thư mục này]"
 cancel = "[Hủy]"
 placeholder = "lọc hoặc đường dẫn (~/…)"
 key_in = "vào"
@@ -701,6 +702,8 @@ f_keys = "Bảng phím"
 f_ai_accounts = "Tài khoản, mức dùng và chuyển đổi AI"
 f_ai_team = "Nhóm AI"
 f_command = "Lệnh này"
+f_team_board = "Bảng công việc của nhóm"
+f_team_agent = "Khung xem agent của nhóm"
 
 [window]
 font_missing = "cài đặt: font_family {family} chưa được cài; dùng phông đơn cách của hệ thống ở cỡ {size} pt"

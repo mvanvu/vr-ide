@@ -158,6 +158,8 @@ pub struct Geometry {
 
 pub struct FolderPicker {
     title: String,
+    /// The pick is added to the workspace (Add Folder): the confirm button says so (QC R28e).
+    adds: bool,
     /// The folder shown (absolute, lexically normalised).
     dir: PathBuf,
     /// Where `~` points.
@@ -303,6 +305,7 @@ impl FolderPicker {
         };
         let mut p = FolderPicker {
             title: DEFAULT_TITLE.to_string(),
+            adds: false,
             dir: start.clone(),
             home,
             show_hidden: false,
@@ -333,6 +336,17 @@ impl FolderPicker {
 
     pub fn title(&self) -> &str {
         &self.title
+    }
+
+    /// `adds`: the pick is added to the workspace, so the confirm button reads "Add this
+    /// folder" instead of "Open this folder".
+    pub fn adding(mut self, adds: bool) -> FolderPicker {
+        self.adds = adds;
+        self
+    }
+
+    pub fn adds(&self) -> bool {
+        self.adds
     }
 
     pub fn dir(&self) -> &Path {
