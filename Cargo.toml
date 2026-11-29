@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/vr-core", "crates/vr-config", "crates/vr-fs", "crates/vr-search", "crates/vr-syntax", "crates/vr-ide", "crates/vr-term", "crates/vr-git", "crates/vr-window", "crates/vr-almanac", "crates/vr-proto", "crates/vr-server", "crates/vr-remote"]
+members = ["crates/vr-core", "crates/vr-config", "crates/vr-fs", "crates/vr-search", "crates/vr-syntax", "crates/vr-ide", "crates/vr-term", "crates/vr-git", "crates/vr-git-write", "crates/vr-window", "crates/vr-almanac", "crates/vr-proto", "crates/vr-server", "crates/vr-remote"]
 
 [workspace.package]
 version = "0.1.0"
@@ -69,6 +69,7 @@ vr-search = { path = "crates/vr-search" }
 vr-syntax = { path = "crates/vr-syntax" }
 vr-term = { path = "crates/vr-term" }
 vr-git = { path = "crates/vr-git" }
+vr-git-write = { path = "crates/vr-git-write" }
 vr-window = { path = "crates/vr-window" }
 vr-almanac = { path = "crates/vr-almanac" }
 vr-proto = { path = "crates/vr-proto" }
