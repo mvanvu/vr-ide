@@ -420,10 +420,12 @@ impl LoginPath {
     }
 }
 
-/// vr-ide's own variables in `vars`: an agent never gets them.
+/// vr-ide's own variables in `vars`: an agent never gets them. The team's worker marker is one
+/// (`orch::worker::WORKER_ENV`): only a worker's own settings set it, so the leader and every
+/// other session never carry an inherited one (review_P2-10 F1).
 pub fn internal_vars(vars: impl Iterator<Item = (OsString, OsString)>) -> Vec<OsString> {
     vars.map(|(k, _)| k)
-        .filter(|k| k.as_bytes().starts_with(b"VR_IDE_"))
+        .filter(|k| k.as_bytes().starts_with(b"VR_IDE_") || k == crate::orch::worker::WORKER_ENV)
         .collect()
 }
 
@@ -520,11 +522,45 @@ mod tests {
             ("HOME", "/home/u"),
             ("VR_IDEX", "kept"),
             ("VR_IDE_", "x"),
+            ("AI_DEV_TEAM_WORKER", "1"),
+            ("AI_DEV_TEAM_WORKERS", "kept"),
         ]
         .map(|(k, v)| (OsString::from(k), OsString::from(v)));
         assert_eq!(
             internal_vars(vars.into_iter()),
-            [OsString::from("VR_IDE_LOG"), OsString::from("VR_IDE_")]
+            [
+                OsString::from("VR_IDE_LOG"),
+                OsString::from("VR_IDE_"),
+                OsString::from("AI_DEV_TEAM_WORKER")
+            ]
+        );
+    }
+
+    /// review_P2-10 F1: the leader's launch never carries the worker marker: its argv (native
+    /// tools included) names none, and an inherited one is removed from its environment.
+    #[test]
+    fn the_leader_launch_never_carries_the_worker_marker() {
+        let mut args = Vec::new();
+        let kind = Kind::Team {
+            plugin_dir: Path::new("/state/team/vr-team"),
+        };
+        kind_args("claude", kind, Start::Mode(StartMode::New), &mut args);
+        native_args(
+            "claude",
+            kind,
+            Path::new("/run/vr-ide/leader.json"),
+            &mut args,
+        );
+        assert_eq!(args[0], OsString::from("--mcp-config"));
+        assert!(
+            !args
+                .iter()
+                .any(|a| a.to_string_lossy().contains("AI_DEV_TEAM_WORKER"))
+        );
+        let inherited = [("AI_DEV_TEAM_WORKER", "1"), ("HOME", "/home/u")]
+            .map(|(k, v)| (OsString::from(k), OsString::from(v)));
+        assert!(
+            internal_vars(inherited.into_iter()).contains(&OsString::from("AI_DEV_TEAM_WORKER"))
         );
     }
 

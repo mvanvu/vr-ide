@@ -235,6 +235,22 @@ impl Env {
     }
 }
 
+/// Nobody holds account `name` (an exclusive hold can be taken now). Retried until [`WAIT`]: a
+/// child that another test thread forks keeps a copy of a just-dropped hold's fd until its
+/// exec, so a released account can look held for a moment under the parallel suite.
+fn freed(state: &std::path::Path, name: &str) -> bool {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        if accounts::hold_exclusive(state, name).is_ok() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// claude with the accounts `named` (known to work, sharing the default history; the default
 /// account itself was never used: the order after the last named one wraps to it), and a
 /// state folder.
@@ -342,7 +358,7 @@ fn switches_to_next_working_account_and_resumes() {
     assert!(u.five_hour.is_none(), "work's usage is not personal's");
     assert!(!s.limit_seen);
     // The locks follow the account: `work` is free, `personal` is held.
-    assert!(accounts::hold_exclusive(&e.state, "work").is_ok());
+    assert!(freed(&e.state, "work"));
     assert!(accounts::hold_exclusive(&e.state, "personal").is_err());
 
     // Not before the input box has been there for a quiet second.
@@ -1606,10 +1622,7 @@ fn all_limited_notifies_and_keeps_session() {
     assert!(e.app.ai.sessions[i].running());
     assert_eq!(e.account(i), Some("work"));
     assert_eq!(e.log(), ["start work", "got work limit"]);
-    assert!(
-        accounts::hold_exclusive(&e.state, "personal").is_ok(),
-        "no hold left"
-    );
+    assert!(freed(&e.state, "personal"), "no hold left");
 }
 
 /// FR-1 F2, D90: with every account limited the notice names the earliest known reset and the
@@ -1808,7 +1821,7 @@ fn login_screen_target_is_skipped() {
         notices.contains(&"switched from claude@personal to claude@third".into()),
         "{notices:?}"
     );
-    assert!(accounts::hold_exclusive(&e.state, "personal").is_ok());
+    assert!(freed(&e.state, "personal"));
     assert!(accounts::hold_exclusive(&e.state, "third").is_err());
 }
 
@@ -1875,10 +1888,7 @@ fn a_run_that_outlives_the_kill_is_not_switched() {
     assert_eq!(e.account(i), Some("work"));
     let gone = "claude@work did not end; not switched";
     assert_eq!(count(&e.notices().join("\n"), gone), 1, "{:?}", e.notices());
-    assert!(
-        accounts::hold_exclusive(&e.state, "personal").is_ok(),
-        "the target's hold is dropped"
-    );
+    assert!(freed(&e.state, "personal"), "the target's hold is dropped");
     e.step(60_000);
     assert_eq!(e.account(i), Some("work"), "no second attempt");
     assert!(
@@ -1918,11 +1928,8 @@ fn a_target_that_cannot_be_held_is_skipped_and_a_failed_start_leaves_no_lock() {
             .any(|n| n.starts_with("AI: switch to claude@personal failed: ")),
         "{notices:?}"
     );
-    assert!(accounts::hold_exclusive(&e.state, "personal").is_ok());
-    assert!(
-        accounts::hold_exclusive(&e.state, "work").is_ok(),
-        "no hold left"
-    );
+    assert!(freed(&e.state, "personal"));
+    assert!(freed(&e.state, "work"), "no hold left");
     assert_eq!(e.log().iter().filter(|l| l.starts_with("start")).count(), 1);
     // Enter starts it again by hand, on its account and conversation, with the hold back.
     script(&e.bin, "claude", AGENT);
@@ -2920,7 +2927,7 @@ fn menu_switch_restarts_the_tab_on_the_chosen_account() {
     let text = e.switched(a, Some("work"));
     assert!(text.contains(&format!("--base|--resume|{ID}|")), "{text}");
     assert_eq!(e.app.ai.label(a), "claude@work");
-    assert!(accounts::hold_exclusive(&e.state, "personal").is_ok());
+    assert!(freed(&e.state, "personal"));
 }
 
 /// D65 (A1): a busy agent (it printed within the last second) is switched at once, like an idle
@@ -3044,10 +3051,7 @@ fn menu_switch_of_an_exited_tab_and_a_refused_target() {
     let text = e.switched(a, Some("personal"));
     assert!(text.contains(&format!("--base|--resume|{ID}|")), "{text}");
     assert!(e.app.ai.sessions[a].running());
-    assert!(
-        accounts::hold_exclusive(&e.state, "work").is_ok(),
-        "work is let go"
-    );
+    assert!(freed(&e.state, "work"), "work is let go");
 }
 
 /// Ends session `i`'s run and starts it again with Enter (a new run, a new pid).
@@ -3307,8 +3311,8 @@ fn a_team_tab_switch_with_an_unsafe_copy_fails_with_one_notice() {
         "{:?}",
         e.log()
     );
-    assert!(accounts::hold_exclusive(&e.state, "work").is_ok());
-    assert!(accounts::hold_exclusive(&e.state, "personal").is_ok());
+    assert!(freed(&e.state, "work"));
+    assert!(freed(&e.state, "personal"));
 }
 
 /// Review T4b (major): the team tab is closed while its switch check waits. The answer finds
@@ -3335,8 +3339,8 @@ fn closing_a_team_tab_while_its_switch_check_waits_starts_nothing() {
     std::thread::sleep(Duration::from_millis(200));
     assert_eq!(e.log(), ["start work", "got work limit"]);
     assert!(e.app.ai.sessions.is_empty());
-    assert!(accounts::hold_exclusive(&e.state, "work").is_ok());
-    assert!(accounts::hold_exclusive(&e.state, "personal").is_ok());
+    assert!(freed(&e.state, "work"));
+    assert!(freed(&e.state, "personal"));
     rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive)
         .expect("the team lock is free");
 }
@@ -3489,8 +3493,8 @@ fn a_second_busy_answer_fails_the_team_switch_with_a_switch_notice_and_frees_bot
         }
         assert!(!e.app.ai.sessions[i].switch.busy());
         assert!(e.app.ai.team_start.is_empty());
-        assert!(accounts::hold_exclusive(&e.state, "work").is_ok());
-        assert!(accounts::hold_exclusive(&e.state, "personal").is_ok());
+        assert!(freed(&e.state, "work"));
+        assert!(freed(&e.state, "personal"));
         unlock(&lock);
         std::thread::sleep(Duration::from_millis(200));
         e.step(0);
@@ -3518,8 +3522,8 @@ fn closing_a_team_tab_during_its_busy_retry_starts_nothing() {
     e.step(0);
     assert_eq!(e.log(), ["start work", "got work limit"]);
     assert!(e.app.ai.sessions.is_empty());
-    assert!(accounts::hold_exclusive(&e.state, "work").is_ok());
-    assert!(accounts::hold_exclusive(&e.state, "personal").is_ok());
+    assert!(freed(&e.state, "work"));
+    assert!(freed(&e.state, "personal"));
     rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive)
         .expect("the team lock is free");
     crate::ai::team::seam_set_lock_wait(None);

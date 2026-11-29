@@ -176,9 +176,13 @@ impl Env {
     }
 }
 
+/// A run killed while it wrote (team_start_unbound) leaves a partial `CFG|` / `SET|` line, and
+/// the next run's `START|` may follow it on the same line: a line is read from its last
+/// `START|`, and a record whose JSON is cut off is left out (that run was killed anyway).
 fn parse(text: &str) -> Vec<Logged> {
     let mut out: Vec<Logged> = Vec::new();
     for line in text.lines() {
+        let line = line.rfind("START|").map_or(line, |at| &line[at..]);
         if let Some(rest) = line.strip_prefix("START|") {
             let (argv, tail) = rest.rsplit_once("|native=").unwrap();
             let (native, token) = tail.split_once("|token=").unwrap();
@@ -190,10 +194,15 @@ fn parse(text: &str) -> Vec<Logged> {
                 settings: None,
             });
         } else if let Some(rest) = line.strip_prefix("CFG|") {
-            let (mode, json) = rest.split_once('|').unwrap();
-            out.last_mut().unwrap().cfg = Some((mode.into(), serde_json::from_str(json).unwrap()));
-        } else if let Some(rest) = line.strip_prefix("SET|") {
-            out.last_mut().unwrap().settings = Some(serde_json::from_str(rest).unwrap());
+            if let (Some((mode, json)), Some(last)) = (rest.split_once('|'), out.last_mut())
+                && let Ok(v) = serde_json::from_str(json)
+            {
+                last.cfg = Some((mode.into(), v));
+            }
+        } else if let Some(rest) = line.strip_prefix("SET|")
+            && let (Ok(v), Some(last)) = (serde_json::from_str(rest), out.last_mut())
+        {
+            last.settings = Some(v);
         }
     }
     out
