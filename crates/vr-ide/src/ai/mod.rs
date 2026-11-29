@@ -284,6 +284,8 @@ pub struct AiPanel {
     /// are looked up on it before vr-ide's own `PATH` ([`agent_path`]). Empty in tests that do
     /// not set one.
     pub login_path: spawn::LoginPath,
+    /// The notice of a login shell `PATH` that could not be read was shown (once per run).
+    pub(crate) login_path_noticed: bool,
     /// The program claude's statusLine runs (`vr-ide --ai-statusline`); `None`: this executable.
     /// Tests point it at a stand-in, the unit-test binary not being vr-ide.
     pub usage_exe: Option<PathBuf>,
@@ -343,6 +345,7 @@ impl AiPanel {
             state_dir: None,
             history_dirs: Default::default(),
             login_path: Default::default(),
+            login_path_noticed: false,
             usage_exe: None,
             usage_swept: false,
             usage_warned: false,
@@ -1443,6 +1446,33 @@ fn add_account(app: &mut App) {
 /// vr-ide's own, so the tools and their accounts are the same whatever launched vr-ide.
 pub(crate) fn agent_path(app: &App) -> Option<OsString> {
     spawn::tool_path(app.ai.login_path.get(), std::env::var_os("PATH").as_deref())
+}
+
+/// [`agent_path`] without waiting for the login shell: `None` while it is still read (then
+/// vr-ide's own `PATH` alone, and `pending` true).
+pub(crate) fn agent_path_now(app: &App) -> (Option<OsString>, bool) {
+    let own = std::env::var_os("PATH");
+    match app.ai.login_path.try_get() {
+        Some(login) => (spawn::tool_path(login, own.as_deref()), false),
+        None => (spawn::tool_path(None, own.as_deref()), true),
+    }
+}
+
+/// One warning when the login shell's `PATH` could not be read (A5): agents are then looked up
+/// on vr-ide's own `PATH` only, which from the desktop icon may not find them. Run each pass
+/// of the loop; true when it warned.
+pub fn login_path_notice(app: &mut App) -> bool {
+    if app.ai.login_path_noticed {
+        return false;
+    }
+    let Some(why) = app.ai.login_path.failure().map(str::to_string) else {
+        return false;
+    };
+    app.ai.login_path_noticed = true;
+    app.warn(format!(
+        "AI: the login shell's PATH was not read ({why}); agents are looked up on vr-ide's own PATH"
+    ));
+    true
 }
 
 /// The named accounts of `tool` (D63): once there is one, the tool's own config is offered nowhere.

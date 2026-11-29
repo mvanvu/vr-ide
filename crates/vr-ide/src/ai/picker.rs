@@ -108,6 +108,8 @@ pub struct Picker {
     pub stamp: StoreStamp,
     /// When [`sync`] last looked at the store; `None`: not yet.
     pub checked: Option<Instant>,
+    /// The rows were read while the login shell's `PATH` was not known yet (A5).
+    pub path_pending: bool,
 }
 
 /// The name field of `+ Add account…`: what is typed and why Enter refused it.
@@ -138,7 +140,9 @@ impl Picker {
     ) -> Picker {
         // Taken before the rows are read: a change made meanwhile is seen by the next [`sync`].
         let stamp = store_stamp(app.ai.state_dir.as_deref());
-        let path = super::agent_path(app);
+        // Never waits for the login shell: while it is read the rows come from vr-ide's own
+        // PATH and [`sync`] reads them again once it is known.
+        let (path, path_pending) = super::agent_path_now(app);
         let mut rows = Vec::new();
         let mut missing = Vec::new();
         for tool in &app.settings.ai_tools {
@@ -222,6 +226,7 @@ impl Picker {
             back,
             stamp,
             checked: None,
+            path_pending,
         }
     }
 
@@ -317,6 +322,7 @@ pub fn store_stamp(state: Option<&Path>) -> StoreStamp {
 /// The open picker, at most every [`STORE_CHECK`], takes in accounts other windows added or
 /// removed since its rows were read (run each pass of the loop). The rows are read again; the
 /// selected row, an open name field, folder step or second step and the tab to go back to stay.
+/// Rows read before the login shell's `PATH` was known are read again once it is (A5).
 /// True when the rows changed.
 pub fn sync(app: &mut App, now: Instant) -> bool {
     let Some(p) = app.ai.picker.as_mut() else {
@@ -328,7 +334,8 @@ pub fn sync(app: &mut App, now: Instant) -> bool {
         return false;
     }
     p.checked = Some(now);
-    if store_stamp(app.ai.state_dir.as_deref()) == p.stamp {
+    let path_known = p.path_pending && app.ai.login_path.try_get().is_some();
+    if !path_known && store_stamp(app.ai.state_dir.as_deref()) == p.stamp {
         return false;
     }
     let Some(old) = app.ai.picker.take() else {

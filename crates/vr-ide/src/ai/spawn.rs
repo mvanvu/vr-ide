@@ -238,123 +238,38 @@ pub fn tool_path(login: Option<&OsStr>, own: Option<&OsStr>) -> Option<OsString>
     (!kept.is_empty()).then(|| OsString::from(OsStr::from_bytes(&kept.join(&b':'))))
 }
 
-/// How long the login shell may take to print its `PATH` before it is given up on.
-pub const LOGIN_PATH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
-
-/// The lines the probe prints around the `PATH`, so what the rc files print is ignored.
-const PATH_START: &str = "__VR_IDE_PATH_START__";
-const PATH_END: &str = "__VR_IDE_PATH_END__";
-
-/// Most output the probe reads from the shell.
-const PROBE_OUTPUT_MAX: u64 = 256 * 1024;
-
-/// The `PATH` the user's login shell sets up: `shell -l -i -c` (interactive, because the usual
-/// `~/.bashrc` returns early otherwise and that is where folders such as nvm's are added), run in
-/// `home` with no input and without vr-ide's own variables. Nothing is changed; the rc files only
-/// run as they do in a new terminal. `None` when the shell cannot start, prints no markers or
-/// does not answer within `timeout`; then its whole process group is killed.
-pub fn login_shell_path(
-    shell: &Path,
-    home: Option<&Path>,
-    timeout: std::time::Duration,
-) -> Option<OsString> {
-    use std::io::Read;
-    use std::os::unix::process::CommandExt;
-    use std::process::{Command, Stdio};
-
-    let script = format!("echo {PATH_START}; printenv PATH; echo {PATH_END}");
-    // Started once by `main` for a local launch, before any window can turn remote.
-    let mut cmd = Command::new(shell); // place: guarded
-    cmd.args(["-l", "-i", "-c", &script])
-        .current_dir(home.unwrap_or(Path::new("/")))
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    // Its own session, so no controlling terminal: an interactive bash opens `/dev/tty` for job
-    // control and, outside the foreground group, stops itself waiting for it (or takes the
-    // terminal from vr-ide). Being a group leader, its whole group is killed on a timeout.
-    // SAFETY: setsid is async-signal-safe and touches no memory of the parent.
-    unsafe {
-        cmd.pre_exec(|| {
-            rustix::process::setsid()
-                .map(|_| ())
-                .map_err(std::io::Error::from)
-        });
-    }
-    for k in internal_vars(std::env::vars_os()) {
-        cmd.env_remove(k);
-    }
-    let mut child = cmd.spawn().ok()?;
-    let group = rustix::process::Pid::from_child(&child);
-    let mut out = child.stdout.take()?.take(PROBE_OUTPUT_MAX);
-    let (tx, rx) = std::sync::mpsc::channel();
-    // Reads until the end marker, not to EOF: a background job the rc files start may keep the
-    // pipe open long after the shell has exited.
-    std::thread::Builder::new()
-        .name("vr-login-path".into())
-        .spawn(move || {
-            let mut buf = Vec::new();
-            let mut chunk = [0u8; 4096];
-            let found = loop {
-                match out.read(&mut chunk) {
-                    Ok(0) | Err(_) => break parse_probe(&buf),
-                    Ok(n) => {
-                        buf.extend_from_slice(&chunk[..n]);
-                        if let Some(p) = parse_probe(&buf) {
-                            break Some(p);
-                        }
-                    }
-                }
-            };
-            let _ = tx.send(found);
-        })
-        .ok()?;
-    let found = rx.recv_timeout(timeout).ok().flatten();
-    if found.is_none() {
-        let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
-    }
-    // Reaped off this thread: an rc file may leave the shell waiting on a job of its own.
-    let _ = std::thread::Builder::new()
-        .name("vr-login-reap".into())
-        .spawn(move || child.wait());
-    found
-}
-
-/// The `PATH` line between the probe's markers, once both were printed.
-fn parse_probe(out: &[u8]) -> Option<OsString> {
-    let text = String::from_utf8_lossy(out);
-    let mut lines = text.lines().skip_while(|l| l.trim_end() != PATH_START);
-    lines.next()?;
-    let path = lines.next()?.trim_end();
-    (lines.next()?.trim_end() == PATH_END && path != PATH_END).then(|| OsString::from(path))
-}
-
-/// The login shell's `PATH` (A5): read once, in the background from startup, and waited for
-/// (at most [`LOGIN_PATH_TIMEOUT`]) only when an agent is first looked up. A desktop launcher
-/// gives vr-ide the session's `PATH`, which lacks the folders the user's shell adds
-/// (`~/.local/bin`, nvm, pnpm); a terminal launch already has them and probes nothing.
+/// The login shell's `PATH` (A5): read once, in the background from startup, for a launch that
+/// did not come from a terminal (the desktop icon). Such a launch gets the session's `PATH`,
+/// which lacks the folders the user's shell adds (`~/.local/bin`, nvm, pnpm); a terminal launch
+/// already has them (and its `nvm use`, venv or direnv choices), so it probes nothing.
 #[derive(Clone, Default)]
 pub struct LoginPath(std::sync::Arc<LoginPathInner>);
 
 #[derive(Default)]
 struct LoginPathInner {
-    probe: std::sync::Mutex<Option<std::thread::JoinHandle<Option<OsString>>>>,
-    value: std::sync::OnceLock<Option<OsString>>,
+    probe: std::sync::Mutex<Option<std::thread::JoinHandle<Result<OsString, String>>>>,
+    value: std::sync::OnceLock<Result<OsString, String>>,
 }
 
 impl LoginPath {
-    /// A known value (tests, or nothing to add).
+    /// A known value (tests, or nothing to add); never reported as failed.
     pub fn ready(path: Option<OsString>) -> LoginPath {
         let inner = LoginPathInner::default();
-        let _ = inner.value.set(path);
+        let _ = inner.value.set(path.ok_or_else(String::new));
         LoginPath(std::sync::Arc::new(inner))
     }
 
     /// Starts reading `shell`'s `PATH` in the background.
-    pub fn probe(shell: PathBuf, home: Option<PathBuf>) -> LoginPath {
+    pub(crate) fn probe(shell: PathBuf, home: Option<PathBuf>) -> LoginPath {
         let handle = std::thread::Builder::new()
             .name("vr-login-path".into())
-            .spawn(move || login_shell_path(&shell, home.as_deref(), LOGIN_PATH_TIMEOUT))
+            .spawn(move || {
+                super::login::login_shell_path(
+                    &shell,
+                    home.as_deref(),
+                    super::login::LOGIN_PATH_TIMEOUT,
+                )
+            })
             .ok();
         let inner = LoginPathInner {
             probe: std::sync::Mutex::new(handle),
@@ -363,30 +278,63 @@ impl LoginPath {
         LoginPath(std::sync::Arc::new(inner))
     }
 
-    /// For this launch: probes `$SHELL` (an absolute path) unless vr-ide was started from a
-    /// terminal, whose `PATH` already is the shell's.
-    pub fn for_launch() -> LoginPath {
-        use std::io::IsTerminal;
-        if std::io::stdin().is_terminal() {
-            return LoginPath::ready(None);
-        }
-        match std::env::var_os("SHELL").map(PathBuf::from) {
-            Some(shell) if shell.is_absolute() => {
-                LoginPath::probe(shell, crate::session::home_dir())
-            }
+    /// For this launch: nothing when it came from a terminal (`from_terminal`: a terminal on any
+    /// standard stream, or the window process a terminal launch detached), else a probe of
+    /// `shell` (`$SHELL`, absolute only).
+    pub fn for_launch(
+        from_terminal: bool,
+        shell: Option<OsString>,
+        home: Option<PathBuf>,
+    ) -> LoginPath {
+        match shell.map(PathBuf::from) {
+            Some(shell) if !from_terminal && shell.is_absolute() => LoginPath::probe(shell, home),
             _ => LoginPath::ready(None),
         }
     }
 
-    /// The login shell's `PATH`; waits for the probe the first time.
+    /// The login shell's `PATH`; waits for the probe the first time (at most its timeout).
     pub fn get(&self) -> Option<&OsStr> {
-        self.0
-            .value
-            .get_or_init(|| {
-                let handle = self.0.probe.lock().ok()?.take()?;
-                handle.join().ok().flatten()
-            })
-            .as_deref()
+        // Joined under the lock: a second caller waits there, then finds the value. Without a
+        // probe (the default) the value is "nothing", at once.
+        if self.0.value.get().is_none()
+            && let Ok(mut slot) = self.0.probe.lock()
+            && self.0.value.get().is_none()
+        {
+            let found = match slot.take() {
+                Some(h) => h.join().unwrap_or_else(|_| Err("the probe failed".into())),
+                None => Err(String::new()),
+            };
+            let _ = self.0.value.set(found);
+        }
+        self.0.value.get()?.as_ref().ok().map(OsString::as_os_str)
+    }
+
+    /// Without waiting: `Some` with the `PATH` (or `None` for none) once the probe has ended,
+    /// `None` while it still runs.
+    pub fn try_get(&self) -> Option<Option<&OsStr>> {
+        if self.0.value.get().is_none() {
+            let finished = self
+                .0
+                .probe
+                .try_lock()
+                .ok()
+                .is_some_and(|h| h.as_ref().is_none_or(|h| h.is_finished()));
+            if !finished {
+                return None;
+            }
+            return Some(self.get());
+        }
+        Some(self.0.value.get()?.as_ref().ok().map(OsString::as_os_str))
+    }
+
+    /// Why a started probe gave no `PATH`, once it has ended; `None` while it runs, after a
+    /// `PATH` was read, or without a probe.
+    pub fn failure(&self) -> Option<&str> {
+        self.try_get()?;
+        match self.0.value.get()? {
+            Err(e) if !e.is_empty() => Some(e),
+            _ => None,
+        }
     }
 }
 

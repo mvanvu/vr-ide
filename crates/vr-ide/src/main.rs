@@ -114,8 +114,13 @@ fn main() -> Result<()> {
     }
     recovery::install_panic_hook(vr_config::state_dir().join("recovery"), restore_if_entered);
     // A5: a launch without a terminal (the desktop icon) has the session's PATH; the login
-    // shell's is read meanwhile, for the agents.
-    let login_path = vr_ide::ai::spawn::LoginPath::for_launch();
+    // shell's is read meanwhile, for the agents. A terminal launch, the window process it
+    // detached included (W1 detaches only from a terminal), keeps the terminal's PATH.
+    let login_path = vr_ide::ai::spawn::LoginPath::for_launch(
+        detach::is_child() || detach::on_terminal(),
+        std::env::var_os("SHELL"),
+        session::home_dir(),
+    );
 
     let cli::Launch {
         workspace,
