@@ -295,7 +295,7 @@ fn plain_abs(cwd: &str) -> Option<PathBuf> {
 pub fn session_key(role: &Role) -> String {
     match role {
         Role::Leader => "leader".to_owned(),
-        Role::Worker { task_id, agent, .. } => format!("worker:{task_id}:{agent}"),
+        Role::Worker { task_id, agent, .. } => format!("worker:{task_id}:{}", agent.name()),
     }
 }
 
@@ -1805,7 +1805,7 @@ pub fn register(reg: &mut Registry, env: &Arc<ToolEnv>) -> Result<(), String> {
 mod tests {
     use super::*;
     use crate::orch::heavy::HeavyConfig;
-    use crate::orch::mcp::{McpServer, ServerConfig};
+    use crate::orch::mcp::{Agent, McpServer, ServerConfig};
     use crate::orch::store::OrchestratorLock;
     use crate::orch::watchdog::Watchdog;
     use std::fs;
@@ -1878,7 +1878,7 @@ mod tests {
         Role::Worker {
             task_id: "W1".into(),
             worktree: fx.repo.join(".claude/worktrees/W1"),
-            agent: "developer".into(),
+            agent: Agent::Developer,
         }
     }
 
@@ -2491,7 +2491,7 @@ mod tests {
         let verifier = &Role::Worker {
             task_id: "W1".into(),
             worktree: fx.repo.join(".claude/worktrees/W1"),
-            agent: "qc".into(),
+            agent: Agent::Qc,
         };
         assert_eq!(session_key(dev), "worker:W1:developer");
         assert_eq!(session_key(verifier), "worker:W1:qc");
@@ -2538,7 +2538,7 @@ mod tests {
         let other = &Role::Worker {
             task_id: "W2".into(),
             worktree: fx.repo.join(".claude/worktrees/W2"),
-            agent: "developer".into(),
+            agent: Agent::Developer,
         };
         let v = ok(call(
             &fx.env,
@@ -2839,7 +2839,7 @@ mod tests {
         let w = Role::Worker {
             task_id: "T1".into(),
             worktree: wt.clone(),
-            agent: "developer".into(),
+            agent: Agent::Developer,
         };
 
         // A worker never gets the lifecycle tools, even called directly.

@@ -28,6 +28,7 @@
 //! - Resume after a stop or a limit uses `--resume <id>` and sends [`RESUME_PROMPT`], never the
 //!   brief again (SEC-T11).
 
+use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -77,34 +78,13 @@ pub const STDERR_TAIL: usize = 16 * 1024;
 
 // ---------------------------------------------------------------- typed inputs
 
-/// The plugin agent a worker runs as.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Agent {
-    Developer,
-    Reviewer,
-    Qc,
-}
+pub use super::mcp::Agent;
 
 impl Agent {
-    /// The agent's name in the plugin (`agents/<name>.md`, frontmatter `name`).
-    pub fn name(self) -> &'static str {
-        match self {
-            Agent::Developer => "developer",
-            Agent::Reviewer => "reviewer",
-            Agent::Qc => "qc",
-        }
-    }
-
     /// The `--agent` value: claude names a plugin agent `<plugin>:<name>` and matches it exactly
     /// first (a bare name would also match any other plugin's `*:<name>`).
     pub fn agent_id(self) -> String {
         format!("{}:{}", team::PLUGIN, self.name())
-    }
-
-    pub fn parse(s: &str) -> Option<Agent> {
-        [Agent::Developer, Agent::Reviewer, Agent::Qc]
-            .into_iter()
-            .find(|a| a.name() == s)
     }
 }
 
@@ -251,7 +231,7 @@ impl WorkerSpec {
         Role::Worker {
             task_id: self.task_id.clone(),
             worktree: self.worktree.clone(),
-            agent: self.agent.name().to_owned(),
+            agent: self.agent,
         }
     }
 
@@ -273,15 +253,32 @@ pub fn bash_rules(crates: &[CrateName]) -> Vec<String> {
         v.push(format!("Bash(cargo fmt -p {c})"));
         v.push(format!("Bash(cargo fmt -p {c} -- --check)"));
     }
-    for g in ["status", "diff", "log"] {
-        v.push(format!("Bash(git {g})"));
-        v.push(format!("Bash(git {g} *)"));
+    // `git diff <path> <path>` with a path outside the worktree turns into `--no-index` on its
+    // own and reads any file (review_P2-12a F2): diff takes paths only after a revision (`HEAD`)
+    // or `--cached`, where git refuses paths outside the repository.
+    for r in [
+        "git status",
+        "git status *",
+        "git diff",
+        "git diff --stat",
+        "git diff --cached",
+        "git diff --cached *",
+        "git diff HEAD",
+        "git diff HEAD *",
+        "git log",
+        "git log *",
+    ] {
+        v.push(format!("Bash({r})"));
     }
     v
 }
 
+/// Bash forms denied even when an allow rule matches: `--output` writes a file anywhere,
+/// `--no-index` reads one.
+pub const DENY: [&str; 2] = ["Bash(git *--output*)", "Bash(git *--no-index*)"];
+
 /// The worker's `--settings` json, from code only (SEC-O9): `permissions.allow` = its MCP tools
-/// and [`bash_rules`]; `git … --output` (writes a file anywhere) denied; bypass mode disabled.
+/// and [`bash_rules`]; [`DENY`] denied; bypass mode disabled.
 pub fn settings_json(crates: &[CrateName]) -> Value {
     let mut allow: Vec<String> = WORKER_TOOLS
         .iter()
@@ -291,7 +288,7 @@ pub fn settings_json(crates: &[CrateName]) -> Value {
     json!({
         "permissions": {
             "allow": allow,
-            "deny": ["Bash(git *--output*)"],
+            "deny": DENY,
             "disableBypassPermissionsMode": "disable",
         }
     })
@@ -392,6 +389,18 @@ pub fn worker_command(
     cmd
 }
 
+/// Whether an agent file's frontmatter (between the first two `---` lines) says `name: <name>`.
+pub fn declares_agent(text: &str, name: &str) -> bool {
+    let mut lines = text.lines();
+    if lines.next().map(str::trim_end) != Some("---") {
+        return false;
+    }
+    lines
+        .take_while(|l| l.trim_end() != "---")
+        .filter_map(|l| l.split_once(':'))
+        .any(|(k, v)| k.trim() == "name" && v.trim().trim_matches(['"', '\'']) == name)
+}
+
 /// One stream-json user message line (no trailing newline).
 pub fn user_message(text: &str) -> String {
     json!({"type": "user", "message": {"role": "user", "content": text}}).to_string()
@@ -476,6 +485,9 @@ pub struct WorkerEnv {
     pub sessions: Arc<dyn Sessions>,
     pub dog: Arc<Watchdog>,
     pub limits: Limits,
+    /// The sessions with a run alive: a second run of one session (a resume while the old run
+    /// still goes) is refused, it would share its conversation and its run files (F6).
+    pub live: Arc<Mutex<HashSet<SessionId>>>,
 }
 
 /// claude on `path` (absolute entries only, SEC-8).
@@ -659,6 +671,7 @@ impl Worker {
     /// The process is spawned and waited on by one supervisor thread (PDEATHSIG is per thread).
     pub fn spawn(env: &WorkerEnv, spec: &WorkerSpec, start: Start) -> Result<Worker, WorkerError> {
         validate(env, spec, &start)?;
+        let live = LiveGuard::take(&env.live, &spec.session)?;
         let (tx_started, rx_started) = mpsc::sync_channel::<Result<Spawned, WorkerError>>(1);
         let (tx_lines, lines) = mpsc::channel::<String>();
         let exit = Arc::new(ExitSlot::default());
@@ -668,7 +681,7 @@ impl Worker {
             let exit = exit.clone();
             std::thread::Builder::new()
                 .name(format!("worker-{}", spec.task_id))
-                .spawn(move || supervise(env, spec, start, tx_started, tx_lines, exit))
+                .spawn(move || supervise(env, spec, start, tx_started, tx_lines, exit, live))
                 .map_err(io_err("supervisor thread"))?
         };
         let started = match rx_started.recv() {
@@ -809,6 +822,7 @@ fn supervise(
     tx_started: mpsc::SyncSender<Result<Spawned, WorkerError>>,
     tx_lines: Sender<String>,
     exit: Arc<ExitSlot>,
+    live: LiveGuard,
 ) {
     let mut cleanup = Cleanup {
         env: &env,
@@ -884,8 +898,40 @@ fn supervise(
             stderr_tail: format!("{tail}\nwait failed: {e}"),
         },
     };
+    // The session is free again before anyone learns of the exit, so a resume right after works.
+    drop(live);
     *lock(&exit.exit) = Some(done);
     exit.done.notify_all();
+}
+
+/// A session marked alive in [`WorkerEnv::live`] until dropped.
+struct LiveGuard {
+    set: Arc<Mutex<HashSet<SessionId>>>,
+    id: SessionId,
+}
+
+impl LiveGuard {
+    fn take(
+        set: &Arc<Mutex<HashSet<SessionId>>>,
+        id: &SessionId,
+    ) -> Result<LiveGuard, WorkerError> {
+        if !lock(set).insert(id.clone()) {
+            return Err(WorkerError::Invalid(format!(
+                "session {} is still running; stop it before resuming",
+                id.as_str()
+            )));
+        }
+        Ok(LiveGuard {
+            set: set.clone(),
+            id: id.clone(),
+        })
+    }
+}
+
+impl Drop for LiveGuard {
+    fn drop(&mut self) {
+        lock(&self.set).remove(&self.id);
+    }
 }
 
 /// Token, run files, plugin copy, spawn, bind. Returns the child and its first message.
@@ -910,6 +956,20 @@ fn launch(
         .map_err(io_err("writing the settings"))?;
     // The copy is verified now and the team lock held until claude has been spawned (SEC-T8).
     let (plugin_dir, team_lock) = team::ensure_locked(&env.state_dir).map_err(WorkerError::Team)?;
+    // claude falls back to its default agent, silently in stream-json mode, when `--agent`
+    // names no agent: the verified copy must declare it (review_P2-12a F1a).
+    let declared = std::fs::read_to_string(
+        plugin_dir
+            .join("agents")
+            .join(format!("{}.md", spec.agent.name())),
+    )
+    .is_ok_and(|text| declares_agent(&text, spec.agent.name()));
+    if !declared {
+        return Err(WorkerError::Invalid(format!(
+            "the team copy declares no agent {}",
+            spec.agent.agent_id()
+        )));
+    }
     let files = RunFiles {
         plugin_dir,
         mcp_config,
@@ -1017,7 +1077,14 @@ env > "$d/env.$n"
 pwd -P > "$d/cwd.$n"
 echo "$$" > "$d/pid.$n"
 echo "$PPID" > "$d/ppid.$n"
-tr '\0' '\n' < /proc/$PPID/environ | grep '^VR_IDE_ORCH_SHIM_TEST_ARGV=' | cut -d= -f2- > "$d/shimargs.$n"
+envf=/proc/$PPID/environ
+cnt=$(tr '\0' '\n' < "$envf" | sed -n 's/^VR_IDE_ORCH_SHIM_TEST_ARGV=//p')
+: > "$d/shimargs.$n"
+i=0
+while [ "$i" -lt "${cnt:-0}" ]; do
+  tr '\0' '\n' < "$envf" | sed -n "s/^VR_IDE_ORCH_SHIM_TEST_ARGV_$i=//p" >> "$d/shimargs.$n"
+  i=$((i + 1))
+done
 prev=
 for a in "$@"; do
   case "$prev" in
@@ -1159,6 +1226,7 @@ esac
                 wall: Duration::from_secs(3600),
                 grace: Duration::from_millis(300),
             },
+            live: Arc::default(),
         };
         let spec = WorkerSpec {
             task_id: "T1".into(),
@@ -1277,11 +1345,15 @@ esac
                     "Bash(git status)",
                     "Bash(git status *)",
                     "Bash(git diff)",
-                    "Bash(git diff *)",
+                    "Bash(git diff --stat)",
+                    "Bash(git diff --cached)",
+                    "Bash(git diff --cached *)",
+                    "Bash(git diff HEAD)",
+                    "Bash(git diff HEAD *)",
                     "Bash(git log)",
                     "Bash(git log *)",
                 ],
-                "deny": ["Bash(git *--output*)"],
+                "deny": ["Bash(git *--output*)", "Bash(git *--no-index*)"],
                 "disableBypassPermissionsMode": "disable",
             }
         })
@@ -1319,7 +1391,7 @@ esac
             fx.env.claude.to_str().unwrap().to_owned(),
         ];
         shim.extend(claude_args.iter().cloned());
-        let got: Vec<String> = serde_json::from_str(read(&fx, "shimargs.1").trim()).unwrap();
+        let got = lines(&read(&fx, "shimargs.1"));
         assert_eq!(got, shim);
         assert_eq!(lines(&read(&fx, "argv.1")), claude_args);
         for never in [
@@ -1389,7 +1461,7 @@ esac
                     Role::Worker {
                         task_id: "T1".into(),
                         worktree: fx.spec.worktree.clone(),
-                        agent: "developer".into(),
+                        agent: Agent::Developer,
                     }
                 ),
                 format!("bind {pid} alive=true fed=false token=true"),
@@ -1474,6 +1546,121 @@ esac
         assert!(gone(sleeper), "the forked sleeper died with the group");
         assert!(run_files_left(&fx).is_empty());
         assert_eq!(lock(&fx.rec.log).last().unwrap(), "revoke token=true");
+    }
+
+    #[test]
+    fn a_running_session_is_never_resumed_twice() {
+        let fx = fixture("hang");
+        let w = Worker::spawn(&fx.env, &fx.spec, brief()).unwrap();
+        wait_for(&fx.fake.join("sleeper.1"));
+        let err = Worker::spawn(&fx.env, &fx.spec, Start::Resume).unwrap_err();
+        assert!(
+            matches!(&err, WorkerError::Invalid(m) if m.contains("still running")),
+            "{err:?}"
+        );
+        // Nothing of the running worker was touched: its files are still there.
+        assert_eq!(run_files_left(&fx).len(), 2);
+        assert_eq!(read(&fx, "count").trim(), "1");
+        w.kill();
+        w.wait(Duration::from_secs(20)).expect("killed");
+        // Once it ended, the resume goes ahead.
+        let again = Worker::spawn(&fx.env, &fx.spec, Start::Resume).unwrap();
+        wait_for(&fx.fake.join("stdin.2"));
+        again.kill();
+        again.wait(Duration::from_secs(20)).expect("killed");
+        assert!(run_files_left(&fx).is_empty());
+    }
+
+    #[test]
+    fn every_agent_is_declared_by_the_embedded_team_and_others_are_refused() {
+        for a in [Agent::Developer, Agent::Reviewer, Agent::Qc] {
+            let path = format!("agents/{}.md", a.name());
+            let (_, _, bytes) = team::content()
+                .iter()
+                .find(|(p, _, _)| *p == path)
+                .unwrap_or_else(|| panic!("{path} is embedded"));
+            assert!(
+                declares_agent(std::str::from_utf8(bytes).unwrap(), a.name()),
+                "{path}"
+            );
+        }
+        assert!(declares_agent("---\nname: qc\nmodel: x\n---\nbody", "qc"));
+        assert!(!declares_agent("---\nname: reviewer\n---\n", "qc"));
+        assert!(!declares_agent("name: qc\n", "qc"), "no frontmatter");
+        assert!(
+            !declares_agent("---\nmodel: x\n---\nname: qc\n", "qc"),
+            "outside it"
+        );
+    }
+
+    /// F2: no allowed git form reads a file outside the worktree (real git: two paths after a
+    /// bare `git diff` imply `--no-index`).
+    #[test]
+    fn no_allowed_git_form_reads_a_file_outside_the_worktree() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let secret = tmp.path().join("secret.txt");
+        fs::create_dir_all(&repo).unwrap();
+        fs::write(&secret, "TOP-SECRET-MARKER\n").unwrap();
+        fs::write(repo.join("a.txt"), "a\n").unwrap();
+        let git = |args: &[&str]| {
+            Command::new("git")
+                .args([
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@t",
+                    "-c",
+                    "commit.gpgSign=false",
+                ])
+                .args(args)
+                .current_dir(&repo)
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .output()
+                .unwrap()
+        };
+        git(&["init", "-q"]);
+        git(&["add", "a.txt"]);
+        git(&["commit", "-qm", "a"]);
+        let s = secret.to_str().unwrap();
+        // The attack works on a bare `git diff`, which is why only fixed forms are allowed.
+        let leak = git(&["diff", "--stat", s, "/dev/null"]);
+        assert!(String::from_utf8_lossy(&leak.stdout).contains("secret.txt"));
+        for r in bash_rules(&[CrateName::parse("x").unwrap()]) {
+            let Some(form) = r
+                .strip_prefix("Bash(git ")
+                .and_then(|f| f.strip_suffix(" *)"))
+            else {
+                continue;
+            };
+            for tail in [
+                vec![s, "/dev/null"],
+                vec!["--", s, "/dev/null"],
+                vec!["-p", "--", s],
+            ] {
+                let mut args: Vec<&str> = form.split(' ').collect();
+                args.extend(tail.iter().copied());
+                let out = git(&args);
+                let all = format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                assert!(
+                    !all.contains("TOP-SECRET-MARKER"),
+                    "git {args:?} leaks: {all}"
+                );
+                assert!(!all.contains("secret.txt =>"), "git {args:?} leaks: {all}");
+            }
+        }
+        let settings = settings_json(&[CrateName::parse("x").unwrap()]);
+        assert_eq!(
+            settings["permissions"]["deny"],
+            json!(["Bash(git *--output*)", "Bash(git *--no-index*)"])
+        );
+        let allow = settings["permissions"]["allow"].as_array().unwrap();
+        assert!(!allow.contains(&json!("Bash(git diff *)")));
     }
 
     #[test]
@@ -1662,7 +1849,7 @@ esac
             Model::parse("sonnet").unwrap(),
             SessionId::generate().unwrap(),
         );
-        assert_eq!(spec.role(), started.worker_role("qc"));
+        assert_eq!(spec.role(), started.worker_role(Agent::Qc));
         assert_eq!(spec.session_key(), "worker:T9:qc");
     }
 }

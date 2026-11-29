@@ -32,7 +32,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use vr_git_write::{Branch, GitWriter, MainBranch, Oid, Options, WriteError};
 
 use super::board::{Board, Row, Status, valid_id};
-use super::mcp::{McpServer, Role, Token};
+use super::mcp::{Agent, McpServer, Role, Token};
 use super::store::{BoardStore, StoreError};
 
 /// The branch new task worktrees start from.
@@ -148,11 +148,11 @@ impl Started {
     /// The role the session token of the worker running as plugin agent `agent` (`developer`,
     /// `reviewer`, `qc`) is issued for: bound to this task and worktree, with budgets of its own
     /// (review_P2-7 F4).
-    pub fn worker_role(&self, agent: &str) -> Role {
+    pub fn worker_role(&self, agent: Agent) -> Role {
         Role::Worker {
             task_id: self.id.clone(),
             worktree: self.worktree.clone(),
-            agent: agent.to_owned(),
+            agent,
         }
     }
 }
@@ -1012,11 +1012,11 @@ mod tests {
         assert_eq!(t1.runtime.branch.as_deref(), Some("team/T1"));
         assert!(t1.runtime.started_at.is_some());
         assert_eq!(
-            started.worker_role("developer"),
+            started.worker_role(Agent::Developer),
             Role::Worker {
                 task_id: "T1".into(),
                 worktree: wt.clone(),
-                agent: "developer".into(),
+                agent: Agent::Developer,
             }
         );
         // The rendered markdown shows the new status too.
@@ -1164,7 +1164,7 @@ mod tests {
         let started = git.start_task(&boards, "T1").unwrap();
         let run = r.dir.path().join("run");
         let server = McpServer::start(ServerConfig::new(run, Registry::default())).unwrap();
-        let token = server.issue(started.worker_role("developer")).unwrap();
+        let token = server.issue(started.worker_role(Agent::Developer)).unwrap();
         bind_worker(&server, &token, std::process::id()).unwrap();
         let stranger = Token::generate().unwrap();
         assert!(refused(bind_worker(&server, &stranger, std::process::id())).contains("unknown"));
