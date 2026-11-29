@@ -33,7 +33,7 @@ use std::fmt;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::fd::OwnedFd;
 use std::path::{Component, Path, PathBuf};
-use std::process::{ChildStdin, Command, Stdio};
+use std::process::{ChildStdin, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
@@ -43,9 +43,10 @@ use rustix::fs::{AtFlags, Mode, OFlags};
 use serde_json::{Value, json};
 
 use super::board::valid_id;
+use super::lifecycle::{self, Started};
 use super::mcp::{self, McpServer, Role, Token};
 use super::tools::session_key;
-use super::watchdog::{SpawnOpts, Tracker, Watchdog};
+use super::watchdog::{Shimmed, SpawnOpts, Tracker, Watchdog};
 use crate::ai::{spawn, team};
 
 /// The MCP server name of the team channel; its tools are `mcp__vr-ide-team__<tool>` to claude.
@@ -73,9 +74,6 @@ pub const MAX_MESSAGE: usize = 256 * 1024;
 pub const MAX_LINE: usize = 1024 * 1024;
 /// The stderr tail kept for the exit report.
 pub const STDERR_TAIL: usize = 16 * 1024;
-
-/// The shim subcommand (P2-0 `orch::shim::SHIM_CMD`; flags in the order `ShimArgs::parse` takes).
-const SHIM_CMD: &str = "orch-shim";
 
 // ---------------------------------------------------------------- typed inputs
 
@@ -229,7 +227,26 @@ pub struct WorkerSpec {
 }
 
 impl WorkerSpec {
-    /// The MCP role the worker's token is issued for.
+    /// The worker of a task `start_task` has just started (its worktree from the board).
+    pub fn for_started(
+        started: &Started,
+        agent: Agent,
+        crates: Vec<CrateName>,
+        model: Model,
+        session: SessionId,
+    ) -> WorkerSpec {
+        WorkerSpec {
+            task_id: started.id.clone(),
+            agent,
+            worktree: started.worktree.clone(),
+            crates,
+            model,
+            session,
+        }
+    }
+
+    /// The MCP role the worker's token is issued for: [`Started::worker_role`] of its task with
+    /// its agent (also for a resume, which has no `Started`, only the stored row).
     pub fn role(&self) -> Role {
         Role::Worker {
             task_id: self.task_id.clone(),
@@ -350,40 +367,29 @@ pub fn claude_args(spec: &WorkerSpec, start: &Start, files: &RunFiles) -> Vec<Os
     v
 }
 
-/// How a command is put below the supervision shim (P2-0 `vr-ide orch-shim`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ShimPrefix {
-    /// vr-ide itself (`/proc/self/exe`, which survives an upgrade of the file).
-    pub program: PathBuf,
-    /// The vr-ide process whose death ends the run.
-    pub parent: u32,
-}
-
-impl ShimPrefix {
-    pub fn current() -> ShimPrefix {
-        ShimPrefix {
-            program: PathBuf::from("/proc/self/exe"),
-            parent: std::process::id(),
-        }
+/// The worker's command: claude with [`claude_args`] below the supervision shim
+/// ([`Watchdog::command`], P2-0: the shim watches this process, keeps the wall limit and takes
+/// the group down with it), in the task worktree, with [`child_env`] only (no inherited
+/// variable survives), all three stdio piped. Start it with [`Watchdog::spawn_shimmed`].
+pub fn worker_command(
+    env: &WorkerEnv,
+    spec: &WorkerSpec,
+    start: &Start,
+    files: &RunFiles,
+) -> Shimmed {
+    let mut argv: Vec<OsString> = vec![env.claude.clone().into_os_string()];
+    argv.extend(claude_args(spec, start, files));
+    let mut cmd = Watchdog::command(&argv, Some(env.limits.wall), env.limits.grace);
+    // Not env_clear: that would also drop what the shim command itself carries.
+    for (k, _) in std::env::vars_os() {
+        cmd.env_remove(k);
     }
-
-    /// `<program> orch-shim --parent <pid> --wall-ms <ms> --grace-ms <ms> -- <argv...>`.
-    pub fn argv(&self, wall: Duration, grace: Duration, argv: &[OsString]) -> Vec<OsString> {
-        let ms = |d: Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
-        let mut v: Vec<OsString> = vec![
-            self.program.clone().into_os_string(),
-            SHIM_CMD.into(),
-            "--parent".into(),
-            self.parent.to_string().into(),
-            "--wall-ms".into(),
-            ms(wall).max(1).to_string().into(),
-            "--grace-ms".into(),
-            ms(grace).to_string().into(),
-            "--".into(),
-        ];
-        v.extend(argv.iter().cloned());
-        v
-    }
+    cmd.envs(child_env(&env.base_env))
+        .current_dir(&spec.worktree)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    cmd
 }
 
 /// One stream-json user message line (no trailing newline).
@@ -426,7 +432,7 @@ impl Sessions for McpServer {
         McpServer::issue(self, role)
     }
     fn bind_root(&self, token: &Token, pid: u32) -> bool {
-        McpServer::bind_root(self, token, pid)
+        lifecycle::bind_worker(self, token, pid).is_ok()
     }
     fn revoke(&self, token: &Token) {
         McpServer::revoke(self, token)
@@ -465,7 +471,6 @@ pub struct WorkerEnv {
     pub state_dir: PathBuf,
     /// The MCP run dir (0700, owner-checked); the run files live here.
     pub run_dir: PathBuf,
-    pub shim: ShimPrefix,
     /// The environment the child starts from (vr-ide's own, filtered by [`child_env`]).
     pub base_env: Vec<(OsString, OsString)>,
     pub sessions: Arc<dyn Sessions>,
@@ -642,7 +647,7 @@ impl fmt::Debug for Worker {
     }
 }
 
-struct Started {
+struct Spawned {
     pid: u32,
     tracker: Tracker,
     input: ChildStdin,
@@ -654,7 +659,7 @@ impl Worker {
     /// The process is spawned and waited on by one supervisor thread (PDEATHSIG is per thread).
     pub fn spawn(env: &WorkerEnv, spec: &WorkerSpec, start: Start) -> Result<Worker, WorkerError> {
         validate(env, spec, &start)?;
-        let (tx_started, rx_started) = mpsc::sync_channel::<Result<Started, WorkerError>>(1);
+        let (tx_started, rx_started) = mpsc::sync_channel::<Result<Spawned, WorkerError>>(1);
         let (tx_lines, lines) = mpsc::channel::<String>();
         let exit = Arc::new(ExitSlot::default());
         let thread = {
@@ -801,7 +806,7 @@ fn supervise(
     env: WorkerEnv,
     spec: WorkerSpec,
     start: Start,
-    tx_started: mpsc::SyncSender<Result<Started, WorkerError>>,
+    tx_started: mpsc::SyncSender<Result<Spawned, WorkerError>>,
     tx_lines: Sender<String>,
     exit: Arc<ExitSlot>,
 ) {
@@ -842,7 +847,7 @@ fn supervise(
         .map(|w| w.write_all(line.as_bytes()).and_then(|()| w.flush()));
     match (stdin, written) {
         (Some(input), Some(Ok(()))) => {
-            let _ = tx_started.send(Ok(Started {
+            let _ = tx_started.send(Ok(Spawned {
                 pid,
                 tracker: tracker.clone(),
                 input,
@@ -910,26 +915,16 @@ fn launch(
         mcp_config,
         settings,
     };
-    let mut argv: Vec<OsString> = vec![env.claude.clone().into_os_string()];
-    argv.extend(claude_args(spec, start, &files));
-    let full = env.shim.argv(env.limits.wall, env.limits.grace, &argv);
-    let mut cmd = Command::new(&full[0]);
-    cmd.args(&full[1..])
-        .current_dir(&spec.worktree)
-        .env_clear()
-        .envs(child_env(&env.base_env))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    let mut cmd = worker_command(env, spec, start, &files);
     let opts = SpawnOpts {
         stall_after: Some(env.limits.stall),
         grace: env.limits.grace,
     };
     let child = env
         .dog
-        .spawn(&mut cmd, opts)
+        .spawn_shimmed(&mut cmd, opts)
         .map_err(io_err("spawning claude"))?;
-    // Contract of bind_root: right after the spawn returns, before anything else.
+    // Contract of bind_root (lifecycle::bind_worker): right after the spawn returns.
     let bound = env.sessions.bind_root(&token, child.pid());
     drop(team_lock);
     if !bound {
@@ -1010,15 +1005,7 @@ mod tests {
     use std::collections::BTreeMap;
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
-
-    const FAKE_SHIM: &str = r#"#!/bin/sh
-[ "$1" = --probe ] && exit 0
-n=$(ls "$FAKE_DIR" | grep -c '^shim\.')
-printf '%s\n' "$@" > "$FAKE_DIR/shim.$((n + 1))"
-while [ $# -gt 0 ] && [ "$1" != -- ]; do shift; done
-shift
-exec "$@"
-"#;
+    use std::process::Command;
 
     const FAKE_CLAUDE: &str = r#"#!/bin/sh
 [ "$1" = --probe ] && exit 0
@@ -1029,6 +1016,8 @@ printf '%s\n' "$@" > "$d/argv.$n"
 env > "$d/env.$n"
 pwd -P > "$d/cwd.$n"
 echo "$$" > "$d/pid.$n"
+echo "$PPID" > "$d/ppid.$n"
+tr '\0' '\n' < /proc/$PPID/environ | grep '^VR_IDE_ORCH_SHIM_TEST_ARGV=' | cut -d= -f2- > "$d/shimargs.$n"
 prev=
 for a in "$@"; do
   case "$prev" in
@@ -1136,7 +1125,6 @@ esac
             r#"{"permissions":{"allow":["Bash(*)","mcp__*"]},"hooks":{"PreToolUse":[]}}"#,
         )
         .unwrap();
-        script(&bin.join("shim"), FAKE_SHIM);
         script(&bin.join("claude"), FAKE_CLAUDE);
         let rec = Arc::new(Rec {
             sock: run.join("1.sock"),
@@ -1163,10 +1151,6 @@ esac
             vr_ide: PathBuf::from("/opt/vr-ide/bin/vr-ide"),
             state_dir: root.join("state"),
             run_dir: run,
-            shim: ShimPrefix {
-                program: bin.join("shim"),
-                parent: std::process::id(),
-            },
             base_env,
             sessions: rec.clone(),
             dog: Watchdog::new(),
@@ -1319,10 +1303,13 @@ esac
         let plugin_dir = team::ensure(&fx.env.state_dir).unwrap();
         let plugin = plugin_dir.to_str().unwrap();
         let claude_args = expected_claude_args(&fx, "--session-id", plugin);
-        // Shim first: vr-ide's orch-shim with this process as the parent and the wall limit.
+        // Below P2-0's shim: claude's parent is the supervised pid (the group leader), which runs
+        // `orch-shim --parent <this process> --wall-ms --grace-ms -- <claude> <args>` (test builds
+        // pass the shim arguments in the re-exec's environment).
+        assert_eq!(read(&fx, "ppid.1").trim(), w.pid().to_string());
+        assert_ne!(read(&fx, "pid.1").trim(), w.pid().to_string());
         let mut shim = vec![
-            "orch-shim".to_owned(),
-            "--parent".into(),
+            "--parent".to_owned(),
             std::process::id().to_string(),
             "--wall-ms".into(),
             "3600000".into(),
@@ -1332,7 +1319,8 @@ esac
             fx.env.claude.to_str().unwrap().to_owned(),
         ];
         shim.extend(claude_args.iter().cloned());
-        assert_eq!(lines(&read(&fx, "shim.1")), shim);
+        let got: Vec<String> = serde_json::from_str(read(&fx, "shimargs.1").trim()).unwrap();
+        assert_eq!(got, shim);
         assert_eq!(lines(&read(&fx, "argv.1")), claude_args);
         for never in [
             "--bare",
@@ -1408,14 +1396,23 @@ esac
                 "revoke token=true".to_owned(),
             ]
         );
-        assert_eq!(
-            read(&fx, "pid.1").trim(),
-            pid.to_string(),
-            "shim execs claude"
-        );
         assert!(run_files_left(&fx).is_empty());
         assert_eq!(w.session_key(), "worker:T1:developer");
         assert!(fx.env.dog.tracked().is_empty());
+        // The command is vr-ide itself (the shim) in the worktree; no inherited variable is kept.
+        let files = RunFiles {
+            plugin_dir: plugin_dir.clone(),
+            mcp_config: fx.env.run_dir.join("m.json"),
+            settings: fx.env.run_dir.join("s.json"),
+        };
+        let cmd = worker_command(&fx.env, &fx.spec, &brief(), &files);
+        assert_eq!(cmd.get_program(), "/proc/self/exe");
+        assert_eq!(cmd.get_current_dir(), Some(fx.spec.worktree.as_path()));
+        for (k, _) in std::env::vars_os() {
+            let set = cmd.get_envs().find(|(n, _)| *n == k).map(|(_, v)| v);
+            let ours = child_env(&fx.env.base_env).into_iter().any(|(n, _)| n == k);
+            assert!(ours || set == Some(None), "{k:?} is inherited");
+        }
     }
 
     #[test]
@@ -1438,7 +1435,7 @@ esac
         assert!(!argv.iter().any(|a| a == "--session-id"));
         let first: Value = serde_json::from_str(&read(&fx, "stdin.2")).unwrap();
         assert_eq!(first["message"]["content"], RESUME_PROMPT);
-        for f in ["argv.2", "stdin.2", "shim.2", "settings.2", "mcp.2"] {
+        for f in ["argv.2", "stdin.2", "shimargs.2", "settings.2", "mcp.2"] {
             assert!(!read(&fx, f).contains("SECRET-BRIEF-TEXT"), "{f}");
         }
         // A fresh token per run; the settings stay the same fixed list.
@@ -1649,9 +1646,23 @@ esac
         let msg: Value = serde_json::from_str(&user_message("a\"b\nc")).unwrap();
         assert_eq!(msg["message"]["content"], "a\"b\nc");
         assert!(!user_message("a\nb").contains('\n'));
-        let shim = ShimPrefix::current();
-        assert_eq!(shim.program, Path::new("/proc/self/exe"));
-        let argv = shim.argv(Duration::ZERO, Duration::from_secs(2), &["claude".into()]);
-        assert_eq!(argv[5], "1", "a zero wall never means no limit");
+        // The role is the lifecycle's worker_role of the started task with the agent.
+        let started = Started {
+            id: "T9".into(),
+            worktree: PathBuf::from("/r/.claude/worktrees/T9"),
+            branch: "team/T9".into(),
+            base: "0".repeat(40),
+            revision: 1,
+            adopted: false,
+        };
+        let spec = WorkerSpec::for_started(
+            &started,
+            Agent::Qc,
+            vec![CrateName::parse("vr-ide").unwrap()],
+            Model::parse("sonnet").unwrap(),
+            SessionId::generate().unwrap(),
+        );
+        assert_eq!(spec.role(), started.worker_role("qc"));
+        assert_eq!(spec.session_key(), "worker:T9:qc");
     }
 }

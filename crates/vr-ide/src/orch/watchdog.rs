@@ -5,9 +5,11 @@
 //! ever go to the group of a pid this watchdog spawned and still tracks: there is no API that takes
 //! a raw pid or a process name. A tracked child stays a zombie (it is observed with `WNOWAIT`)
 //! until it has been untracked, so its group id cannot be reused by another process while a signal
-//! may still be sent to it.
+//! may still be sent to it. PDEATHSIG reaches the leader only, so heavy and worker commands are
+//! built with [`Watchdog::command`], which puts the supervision shim ([`super::shim`]) in front.
 
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::io;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{Child, Command, ExitStatus};
@@ -15,6 +17,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use rustix::process::{Pid, Signal, WaitId, WaitIdOptions};
+
+use super::shim::Shim;
 
 /// Time between SIGTERM and SIGKILL when nothing else is configured (run-heavy.sh: `timeout -k 30`).
 pub const DEFAULT_GRACE: Duration = Duration::from_secs(30);
@@ -84,6 +88,24 @@ pub fn exit_code(status: ExitStatus) -> i32 {
         .unwrap_or(1)
 }
 
+/// A command built by [`Watchdog::command`] (the shim in front); set its cwd and stdio through
+/// `Deref`, start it with [`Watchdog::spawn_shimmed`].
+#[derive(Debug)]
+pub struct Shimmed(Command);
+
+impl std::ops::Deref for Shimmed {
+    type Target = Command;
+    fn deref(&self) -> &Command {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Shimmed {
+    fn deref_mut(&mut self) -> &mut Command {
+        &mut self.0
+    }
+}
+
 /// Shared handle on one supervised child: feed output activity, ask for its group to stop.
 #[derive(Debug, Clone)]
 pub struct Tracker {
@@ -113,13 +135,33 @@ impl Watchdog {
     /// from a thread that lives until [`Supervised::wait`] returns (for example the one that waits).
     /// PDEATHSIG reaches the leader only; the rest of the group is stopped by group signals.
     pub fn spawn(self: &Arc<Self>, cmd: &mut Command, opts: SpawnOpts) -> io::Result<Supervised> {
+        self.spawn_as(cmd, opts, Some(Signal::KILL))
+    }
+
+    /// Spawns a command from [`Watchdog::command`]: the shim leads the group and gets no
+    /// parent-death signal. It watches vr-ide through a pidfd and must outlive it long enough to
+    /// kill its group; a SIGKILL death signal would end it first.
+    pub fn spawn_shimmed(
+        self: &Arc<Self>,
+        cmd: &mut Shimmed,
+        opts: SpawnOpts,
+    ) -> io::Result<Supervised> {
+        self.spawn_as(&mut cmd.0, opts, None)
+    }
+
+    fn spawn_as(
+        self: &Arc<Self>,
+        cmd: &mut Command,
+        opts: SpawnOpts,
+        death_signal: Option<Signal>,
+    ) -> io::Result<Supervised> {
         cmd.process_group(0);
         let parent = rustix::process::getpid();
         // SAFETY: prctl and getppid are plain syscalls (async-signal-safe); nothing allocates,
         // and the error is built from a raw errno.
         unsafe {
             cmd.pre_exec(move || {
-                rustix::process::set_parent_process_death_signal(Some(Signal::KILL))?;
+                rustix::process::set_parent_process_death_signal(death_signal)?;
                 // The parent may have died before the prctl: then the signal never comes.
                 if rustix::process::getppid() != Some(parent) {
                     return Err(rustix::io::Errno::SRCH.into());
@@ -147,6 +189,14 @@ impl Watchdog {
                 pid,
             },
         })
+    }
+
+    /// A command that runs `argv` below the supervision shim. Spawned with
+    /// [`Watchdog::spawn_shimmed`], the shim leads the group and the command runs inside it, so
+    /// the whole group dies with vr-ide even when vr-ide is SIGKILLed, and the shim enforces
+    /// `wall` on its own (SEC-O8). Every heavy or worker child is started this way.
+    pub fn command(argv: &[OsString], wall: Option<Duration>, grace: Duration) -> Shimmed {
+        Shimmed(Shim::current().command(argv, wall, grace))
     }
 
     /// The pids (= group ids) currently tracked.
@@ -290,9 +340,9 @@ impl Supervised {
             .expect("the child is present until wait or drop")
     }
 
-    /// Waits for the leader to exit, then untracks and reaps it. When vr-ide asked the group to
-    /// stop, the rest of the group gets a SIGKILL first, while the zombie leader still holds the
-    /// group id.
+    /// Waits for the leader to exit, then untracks and reaps it. The rest of the group gets a
+    /// SIGKILL first, however the leader ended, while the zombie leader still holds the group
+    /// id: nothing a run left behind (a `cmd &`) outlives it unsupervised (SEC-O8).
     pub fn wait(mut self) -> io::Result<Exit> {
         let child = self
             .child
@@ -321,9 +371,8 @@ impl Supervised {
         let entry = {
             let mut map = self.tracker.dog.lock();
             let entry = map.remove(&self.tracker.pid);
-            if entry.as_ref().is_some_and(Entry::kill_requested) {
-                signal_group(self.tracker.pid, Signal::KILL);
-            }
+            // The zombie leader keeps the group id from being reused until `child.wait` below.
+            signal_group(self.tracker.pid, Signal::KILL);
             entry
         };
         let status = child.wait()?;
