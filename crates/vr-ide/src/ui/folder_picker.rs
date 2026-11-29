@@ -65,7 +65,12 @@ fn key_rows(lang: Lang, room: usize) -> Vec<Vec<(&'static str, &'static str)>> {
 /// Draws the picker over `area` and records its geometry for the mouse. Picks up a listing
 /// that came in since the last frame.
 pub fn render(frame: &mut Frame, area: Rect, p: &mut FolderPicker, theme: &Theme, lang: Lang) {
-    let (open_label, cancel_label) = (t(lang, "picker.open"), t(lang, "picker.cancel"));
+    let open_label = if p.adds() {
+        t(lang, "picker.add")
+    } else {
+        t(lang, "picker.open")
+    };
+    let cancel_label = t(lang, "picker.cancel");
     p.lang = lang;
     p.poll();
     p.geometry = Geometry::default();
@@ -482,6 +487,26 @@ mod tests {
                 p.handle_mouse(&click(g.open_button.x, g.open_button.y)),
                 PickOutcome::Picked(PathBuf::from("/home/user/DEV"))
             );
+        }
+    }
+
+    /// QC R28e: a picker that adds its pick (Add Folder) says "Add this folder", in en and vi;
+    /// the click on it still picks.
+    #[test]
+    fn folder_picker_add_button_uses_the_add_wording() {
+        for (lang, want, not) in [
+            (Lang::En, "[Add this folder]", "Open this folder"),
+            (Lang::Vi, "[Thêm thư mục này]", "Mở thư mục này"),
+        ] {
+            let mut p = picker("/home/user/DEV").adding(true);
+            let mut t = Terminal::new(TestBackend::new(80, 24)).unwrap();
+            t.draw(|f| render(f, f.area(), &mut p, &Theme::dark(), lang))
+                .unwrap();
+            let s = screen(&t);
+            let g = p.geometry;
+            let row: String = s.lines().nth(usize::from(g.open_button.y)).unwrap().into();
+            assert!(row.contains(want) && !row.contains(not), "{lang:?}\n{s}");
+            assert_eq!(usize::from(g.open_button.width), want.chars().count());
         }
     }
 

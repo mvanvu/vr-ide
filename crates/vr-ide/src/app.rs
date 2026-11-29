@@ -642,9 +642,11 @@ impl App {
                 };
                 for doc in local_docs {
                     doc.set_own_writes(own.clone());
-                    if let Some(p) = &doc.path
-                        && let Err(e) = w.watch(p)
-                    {
+                    let Some(p) = &doc.path else {
+                        continue;
+                    };
+                    // place: guarded (`local_docs` is empty in a remote window, above)
+                    if let Err(e) = w.watch(p) {
                         failed.push(e.to_string());
                     }
                 }
@@ -695,6 +697,7 @@ impl App {
                 let mut w = w;
                 let mut failed = Vec::new();
                 for p in self.docs.iter().filter_map(|d| d.path.as_deref()) {
+                    // place: fenced (the server's watcher, from `self.fs()`)
                     if let Err(e) = w.watch(p) {
                         failed.push(e.to_string());
                     }
@@ -804,6 +807,7 @@ impl App {
                 w.unwatch_dir(p);
             }
             for p in &new {
+                // place: fenced (`ws_watcher` is the server's watcher in a remote window)
                 if let Err(e) = w.watch_dir(p) {
                     failed.push(e.to_string());
                 }
@@ -934,6 +938,7 @@ impl App {
         let mut failed = None;
         if let Some(w) = self.ws_watcher() {
             doc.set_own_writes(w.own_writes());
+            // place: fenced (`ws_watcher` is the server's watcher in a remote window)
             if let Err(e) = w.watch(&path) {
                 failed = Some(crate::ui::safe_text::sanitize(&e.to_string()));
             }
@@ -992,6 +997,7 @@ impl App {
         if let Some(p) = drop_old {
             w.unwatch(&p);
         }
+        // place: fenced (`ws_watcher` is the server's watcher in a remote window)
         if let Err(e) = w.watch(new) {
             let e = crate::ui::safe_text::sanitize(&e.to_string());
             let msg = self.tf("app.watch_failed", &[("error", &e)]);
@@ -2059,8 +2065,14 @@ impl App {
                 DiskState::InSync => {}
             }
         }
+        if state == DiskState::ChangedOnDisk && !modified && self.is_remote() {
+            // The server's bytes, never the local file of the same path (SEC-R8). The remote
+            // re-check reloads before it gets here; this keeps any other caller safe.
+            return crate::place_jobs::reload_remote(self, i);
+        }
         let doc = &mut self.docs[i];
         let msg = match state {
+            // place: guarded (a remote window returned above)
             DiskState::ChangedOnDisk if !modified => match doc.reload() {
                 Ok(()) => {
                     self.syntax.reset(i);
@@ -2151,6 +2163,7 @@ impl App {
             remote.file_list(roots, tx);
         } else {
             // Detached: the walk ends when it is done or when `index_rx` is dropped.
+            // place: guarded (a remote window took the branch above)
             drop(vr_fs::FileIndex::build_roots(roots, tx));
         }
         self.index_rx = Some(rx);

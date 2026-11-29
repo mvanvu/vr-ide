@@ -558,7 +558,11 @@ pub(crate) fn new_tab_dir(app: &App) -> PathBuf {
     let Some(active) = app.active_root().map(|r| r.path.clone()) else {
         return app.work_dir();
     };
-    // place: guarded (callers check is_remote first)
+    // A server folder is not checked on this disk (SEC-R8); the server shell starts there.
+    if app.is_remote() {
+        return active;
+    }
+    // place: guarded (a remote window returned above)
     if active.is_dir() {
         return active;
     }
@@ -566,7 +570,7 @@ pub(crate) fn new_tab_dir(app: &App) -> PathBuf {
         .roots()
         .iter()
         .map(|r| r.path.clone())
-        // place: guarded (callers check is_remote first)
+        // place: guarded (a remote window returned above)
         .find(|p| p.is_dir())
         .unwrap_or(active)
 }
