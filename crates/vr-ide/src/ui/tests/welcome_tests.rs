@@ -819,6 +819,37 @@ fn welcome_in_a_remote_window_draws_no_local_picker_button() {
     }
 }
 
+/// SEC-R8: a remote window never opens the local folder picker, by the key (shift+f1), the
+/// palette command or the welcome click arm; each shows the one refusal notice.
+#[test]
+fn remote_window_add_workspace_never_opens_the_local_picker() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    let install = tempfile::tempdir().unwrap();
+    let (remote, _handle) = vr_remote::testkit::remote(install.path());
+    let fs: std::sync::Arc<dyn vr_fs::WorkspaceFs> =
+        std::sync::Arc::new(crate::place_tests::ServerFs(vr_fs::LocalFs::new()));
+    let mut app = empty_welcome_app();
+    app.become_remote(crate::place::RemotePlace::new(remote, fs))
+        .expect("a local window turns remote");
+    let want = crate::place::not_available(crate::i18n::Lang::En, "Opening a local folder");
+    assert!(want.contains("SSH workspace"), "{want}");
+    let seen = |app: &App| app.notices.iter().any(|n| n.text == want);
+
+    app.handle_key(KeyEvent::new(KeyCode::F(1), KeyModifiers::SHIFT));
+    assert!(app.folder_picker.is_none(), "key");
+    assert!(seen(&app), "key: no notice");
+
+    app.notices.clear();
+    app.run_command("workspace.add_workspace", crate::commands::CmdArgs::None);
+    assert!(app.folder_picker.is_none(), "palette");
+    assert!(seen(&app), "palette: no notice");
+
+    app.notices.clear();
+    app.add_workspace_action();
+    assert!(app.folder_picker.is_none(), "click arm");
+    assert!(seen(&app), "click arm: no notice");
+}
+
 #[test]
 fn welcome_has_no_recent_rule_without_a_recent_row() {
     let mut app = multi_root_app();
