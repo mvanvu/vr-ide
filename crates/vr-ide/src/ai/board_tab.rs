@@ -6,9 +6,9 @@
 //! click on it (or Esc) goes back. It is local-only: the place table refuses `team.board` in a
 //! remote window before this code runs (SEC-O13).
 //!
-//! Which board: the store reads `.ai-dev-team/workspace/` (its `TEAM_DIR`; the store has no
-//! `.vr-team/` fallback yet, so a repo with only `.vr-team/` shows "no board"), feature `main`
-//! (`02_tasks.md`).
+//! Which board: the store reads `.vr-team/workspace/` when `.vr-team/` exists, else (viewer only)
+//! the legacy `.ai-dev-team/workspace/` (`orch::LEGACY_STATE_DIR`, chosen by
+//! `store::team_name_for`); feature `main` (`02_tasks.md`).
 //!
 //! Refresh: [`poll`] runs on the UI tick, at most once per [`POLL`], only while the view is
 //! shown. It reloads the viewer's store and redraws when the board changed. The revision alone

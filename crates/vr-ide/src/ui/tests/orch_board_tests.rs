@@ -160,8 +160,12 @@ fn orch_board_scroll_keys_and_esc() {
 }
 
 fn repo_with_board(md: &str) -> tempfile::TempDir {
+    repo_with_board_in(crate::orch::LEGACY_STATE_DIR, md)
+}
+
+fn repo_with_board_in(state: &str, md: &str) -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
-    let ws = dir.path().join(".ai-dev-team/workspace");
+    let ws = dir.path().join(state).join("workspace");
     std::fs::create_dir_all(&ws).unwrap();
     std::fs::write(ws.join("02_tasks.md"), md).unwrap();
     dir
@@ -235,4 +239,46 @@ fn orch_board_columns_drop_the_owner_when_narrow() {
     let narrow = crate::ui::orch_board::columns(&rows, 40);
     assert_eq!(narrow.owner, 0);
     assert!(narrow.task >= 12);
+}
+
+fn first_task(app: &App) -> String {
+    app.ai.board.as_ref().unwrap().board.as_ref().unwrap().rows[0]
+        .task
+        .clone()
+}
+
+#[test]
+fn orch_board_reads_vr_team_when_it_exists() {
+    let dir = repo_with_board_in(crate::orch::STATE_DIR, SMALL);
+    let (mut app, _) = test_app(dir.path());
+    app.ai.visible = true;
+    board_tab::show(&mut app);
+    assert_eq!(first_task(&app), "first");
+}
+
+#[test]
+fn orch_board_falls_back_to_the_legacy_folder_without_vr_team() {
+    let dir = repo_with_board_in(crate::orch::LEGACY_STATE_DIR, SMALL);
+    assert!(!dir.path().join(crate::orch::STATE_DIR).exists());
+    let (mut app, _) = test_app(dir.path());
+    app.ai.visible = true;
+    board_tab::show(&mut app);
+    assert_eq!(first_task(&app), "first");
+    // Still read only: no `.vr-team/` appeared.
+    assert!(!dir.path().join(crate::orch::STATE_DIR).exists());
+}
+
+#[test]
+fn orch_board_vr_team_wins_over_the_legacy_folder() {
+    let dir = repo_with_board_in(crate::orch::STATE_DIR, SMALL);
+    let legacy = dir
+        .path()
+        .join(crate::orch::LEGACY_STATE_DIR)
+        .join("workspace");
+    std::fs::create_dir_all(&legacy).unwrap();
+    std::fs::write(legacy.join("02_tasks.md"), SMALL.replace("first", "old")).unwrap();
+    let (mut app, _) = test_app(dir.path());
+    app.ai.visible = true;
+    board_tab::show(&mut app);
+    assert_eq!(first_task(&app), "first");
 }
