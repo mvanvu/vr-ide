@@ -5,6 +5,7 @@
 no_folder = "Chưa mở thư mục nào"
 add_workspace = "+ Không gian làm việc"
 ai_session = "+ Phiên AI"
+remote_connect = "SSH: Kết nối tới máy chủ…"
 section_project = "DỰ ÁN"
 section_start = "BẮT ĐẦU"
 section_recent = "GẦN ĐÂY"

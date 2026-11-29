@@ -7,6 +7,7 @@
 no_folder = "No folder open"
 add_workspace = "+ Add workspace"
 ai_session = "+ AI session"
+remote_connect = "SSH: Connect to Host…"
 section_project = "PROJECT"
 section_start = "START"
 section_recent = "RECENT"

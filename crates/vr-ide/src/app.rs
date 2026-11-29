@@ -1875,6 +1875,12 @@ impl App {
                         Some(WelcomeHit::AiSession) => {
                             self.run_command(crate::ui::welcome::AI_SESSION_COMMAND, CmdArgs::None);
                         }
+                        Some(WelcomeHit::RemoteConnect) => {
+                            self.run_command(
+                                crate::ui::welcome::REMOTE_CONNECT_COMMAND,
+                                CmdArgs::None,
+                            );
+                        }
                         // A remote window opens no local workspace (SEC-R8): the same guard as
                         // `/ws recent`, with its notice.
                         Some(WelcomeHit::Recent(_))
