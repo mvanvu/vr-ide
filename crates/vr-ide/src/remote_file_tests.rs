@@ -705,23 +705,81 @@ fn remote_file_late_save_as_keeps_another_tab_on_the_target_typed_into_meanwhile
     fx.handle.heal();
     assert!(settle(&mut app, 10, |a| crate::place_jobs::pending(a) == 0));
     assert_eq!(fs::read(fx.remote.join("x.txt")).unwrap(), b"a\nb\n");
-    let kept: Vec<_> = app
+    // One tab per path: the saved tab holds x.txt, the edited one moves to a new name.
+    let on_x: Vec<_> = app
         .docs
         .iter()
         .filter(|d| d.path.as_deref() == Some(x.as_path()))
         .collect();
-    assert_eq!(kept.len(), 2, "{}", notices(&app));
-    let edited = kept
-        .iter()
-        .find(|d| d.is_modified())
-        .expect("the edited tab");
+    assert_eq!(on_x.len(), 1, "{}", notices(&app));
+    assert!(!on_x[0].is_modified());
+    let conflict = fx.local.join("x (conflict).txt");
+    let ci = index_of(&app, &conflict);
+    let edited = &app.docs[ci];
     assert_eq!(edited.buffer.text().to_string(), "x\nmine\n");
-    assert_eq!(edited.disk_state, DiskState::ChangedOnDisk);
+    assert!(edited.is_modified());
     assert!(
         notices(&app).contains("edited while the save ran"),
         "{}",
         notices(&app)
     );
+    assert!(
+        notices(&app).contains("x (conflict).txt"),
+        "{}",
+        notices(&app)
+    );
+    assert!(
+        !notices(&app).contains("file watching"),
+        "{}",
+        notices(&app)
+    );
+    // Saving it writes the new file only; x.txt keeps the Save As bytes.
+    app.set_active(ci);
+    app.run_command("file.save", CmdArgs::None);
+    assert!(settle(&mut app, 10, |a| crate::place_jobs::pending(a) == 0));
+    assert!(app.dialog.is_none(), "{}", notices(&app));
+    assert_eq!(
+        fs::read(fx.remote.join("x (conflict).txt")).unwrap(),
+        b"x\nmine\n"
+    );
+    assert_eq!(fs::read(fx.remote.join("x.txt")).unwrap(), b"a\nb\n");
+    assert!(!app.docs[ci].is_modified());
+}
+
+/// A free name for the kept tab: a tab already on "x (conflict).txt" is never joined.
+#[test]
+fn remote_file_late_save_as_kept_tab_takes_a_free_conflict_name() {
+    let (mut app, fx) = window(
+        &[],
+        &[
+            ("a.txt", b"a\n"),
+            ("x.txt", b"x\n"),
+            ("x (conflict).txt", b"old\n"),
+        ],
+    );
+    let x = fx.local.join("x.txt");
+    open(&mut app, &fx.local.join("x (conflict).txt"));
+    open(&mut app, &x);
+    open(&mut app, &fx.local.join("a.txt"));
+    app.run_command("file.save_as", CmdArgs::None);
+    answer(&mut app, Outcome::Submitted("x.txt".into()));
+    fx.handle.cut();
+    answer(&mut app, Outcome::Chosen(0));
+    let xi = index_of(&app, &x);
+    app.set_active(xi);
+    append(&mut app, "mine\n");
+    fx.handle.heal();
+    assert!(settle(&mut app, 10, |a| crate::place_jobs::pending(a) == 0));
+    let ci = index_of(&app, &fx.local.join("x (conflict 2).txt"));
+    assert_eq!(app.docs[ci].buffer.text().to_string(), "x\nmine\n");
+    for p in app.docs.iter().filter_map(|d| d.path.as_ref()) {
+        let n = app
+            .docs
+            .iter()
+            .filter(|d| d.path.as_ref() == Some(p))
+            .count();
+        assert_eq!(n, 1, "two tabs on {}", p.display());
+    }
 }
 
 #[test]
@@ -867,6 +925,179 @@ fn remote_file_server_change_under_a_modified_tab_asks_the_remote_question() {
         }
     ));
     assert_eq!(text(&app), "one\nmine\n");
+}
+
+// ---- FR-17: explorer jobs wait for the file jobs on their paths --------------------------------
+
+/// ctrl+s on a slow link, then delete in the explorer: the delete waits for the save, so the
+/// late save never recreates the deleted file.
+#[test]
+fn remote_file_save_then_delete_on_a_slow_link_keeps_the_delete() {
+    let (mut app, fx) = window(&[], &[("a.txt", b"a\n")]);
+    let a = fx.local.join("a.txt");
+    open(&mut app, &a);
+    crate::commands::explorer::ensure_loaded(&mut app);
+    append(&mut app, "b\n");
+    fx.handle.cut();
+    app.run_command("file.save", CmdArgs::None);
+    crate::commands::explorer::answer_trash(&mut app, std::slice::from_ref(&a));
+    assert_eq!(crate::place_jobs::pending(&app), 2);
+    assert!(
+        notices(&app).contains("waits for the earlier server call"),
+        "{}",
+        notices(&app)
+    );
+    fx.handle.heal();
+    assert!(settle(&mut app, 10, |a| crate::place_jobs::pending(a) == 0));
+    settle(&mut app, 1, |_| false);
+    assert!(!fx.remote.join("a.txt").exists(), "{}", notices(&app));
+    assert!(app.docs.is_empty(), "{}", notices(&app));
+}
+
+/// A delete of the folder holding the saved file waits for the save too.
+#[test]
+fn remote_file_save_then_folder_delete_on_a_slow_link_keeps_the_delete() {
+    let (mut app, fx) = window(&[], &[("d/a.txt", b"a\n")]);
+    let d = fx.local.join("d");
+    open(&mut app, &d.join("a.txt"));
+    crate::commands::explorer::ensure_loaded(&mut app);
+    append(&mut app, "b\n");
+    fx.handle.cut();
+    app.run_command("file.save", CmdArgs::None);
+    crate::commands::explorer::answer_trash(&mut app, std::slice::from_ref(&d));
+    assert_eq!(crate::place_jobs::pending(&app), 2);
+    assert!(
+        notices(&app).contains("waits for the earlier server call"),
+        "{}",
+        notices(&app)
+    );
+    fx.handle.heal();
+    assert!(settle(&mut app, 10, |a| crate::place_jobs::pending(a) == 0));
+    settle(&mut app, 1, |_| false);
+    assert!(!fx.remote.join("d").exists(), "{}", notices(&app));
+    assert!(app.docs.is_empty(), "{}", notices(&app));
+}
+
+/// ctrl+s on a slow link, then rename: only the new name is left, with the saved text.
+#[test]
+fn remote_file_save_then_rename_on_a_slow_link_leaves_only_the_new_name() {
+    let (mut app, fx) = window(&[], &[("a.txt", b"a\n")]);
+    let a = fx.local.join("a.txt");
+    let b = fx.local.join("b.txt");
+    open(&mut app, &a);
+    append(&mut app, "b\n");
+    fx.handle.cut();
+    app.run_command("file.save", CmdArgs::None);
+    let r = crate::commands::explorer::rename_in(&mut app, &fx.local.clone(), &a, "b.txt");
+    assert_eq!(r, Ok(None), "nothing renamed yet");
+    assert_eq!(crate::place_jobs::pending(&app), 2);
+    assert!(
+        notices(&app).contains("waits for the earlier server call"),
+        "{}",
+        notices(&app)
+    );
+    fx.handle.heal();
+    assert!(settle(&mut app, 10, |a| crate::place_jobs::pending(a) == 0));
+    settle(&mut app, 1, |_| false);
+    assert!(!fx.remote.join("a.txt").exists(), "{}", notices(&app));
+    assert_eq!(fs::read(fx.remote.join("b.txt")).unwrap(), b"a\nb\n");
+    assert_eq!(app.docs.len(), 1);
+    assert_eq!(app.docs[0].path.as_deref(), Some(b.as_path()));
+    assert!(!app.docs[0].is_modified());
+}
+
+/// Rename on a slow link, then ctrl+s: the save waits and goes to the new name, never back
+/// to the old one.
+#[test]
+fn remote_file_rename_then_save_on_a_slow_link_saves_the_new_name() {
+    let (mut app, fx) = window(&[], &[("a.txt", b"a\n")]);
+    let a = fx.local.join("a.txt");
+    let b = fx.local.join("b.txt");
+    open(&mut app, &a);
+    append(&mut app, "b\n");
+    fx.handle.cut();
+    let r = crate::commands::explorer::rename_in(&mut app, &fx.local.clone(), &a, "b.txt");
+    assert_eq!(r, Ok(None));
+    app.run_command("file.save", CmdArgs::None);
+    assert_eq!(crate::place_jobs::pending(&app), 2);
+    fx.handle.heal();
+    assert!(settle(&mut app, 10, |a| crate::place_jobs::pending(a) == 0));
+    settle(&mut app, 1, |_| false);
+    assert!(!fx.remote.join("a.txt").exists(), "{}", notices(&app));
+    assert_eq!(app.docs.len(), 1);
+    assert_eq!(app.docs[0].path.as_deref(), Some(b.as_path()));
+    // RemoteFs knows no version of b.txt yet (its rename does not carry the old name's), so
+    // the save asks before it writes over the server's b.txt; Keep mine then writes it.
+    assert!(
+        matches!(
+            app.dialog.as_ref().map(|d| &d.action),
+            Some(DialogAction::RemoteChange { on_save: true, .. })
+        ),
+        "{}",
+        notices(&app)
+    );
+    assert_eq!(fs::read(fx.remote.join("b.txt")).unwrap(), b"a\n");
+    answer(&mut app, Outcome::Chosen(0));
+    assert!(settle(&mut app, 10, |a| crate::place_jobs::pending(a) == 0));
+    assert!(app.dialog.is_none(), "{}", notices(&app));
+    assert!(!fx.remote.join("a.txt").exists(), "{}", notices(&app));
+    assert_eq!(fs::read(fx.remote.join("b.txt")).unwrap(), b"a\nb\n");
+    assert!(!app.docs[0].is_modified());
+}
+
+/// Move and copy wait for a save of the moved or copied file: the moved file and the copy hold
+/// the saved text.
+#[test]
+fn remote_file_save_then_move_or_copy_on_a_slow_link_carries_the_saved_text() {
+    let (mut app, fx) = window(&[], &[("a.txt", b"a\n"), ("c.txt", b"c\n"), ("d/k", b"")]);
+    let a = fx.local.join("a.txt");
+    let c = fx.local.join("c.txt");
+    let d = fx.local.join("d");
+    crate::commands::explorer::ensure_loaded(&mut app);
+    assert!(settle(&mut app, 5, |a| a
+        .explorer
+        .rows
+        .iter()
+        .any(|r| r.path == fx.local.join("d"))));
+    open(&mut app, &a);
+    append(&mut app, "b\n");
+    open(&mut app, &c);
+    append(&mut app, "d\n");
+    fx.handle.cut();
+    let ci = index_of(&app, &c);
+    app.set_active(ci);
+    app.run_command("file.save", CmdArgs::None);
+    let ai = index_of(&app, &a);
+    app.set_active(ai);
+    app.run_command("file.save", CmdArgs::None);
+    crate::commands::explorer::answer_move(
+        &mut app,
+        DialogWidget::Prompt(crate::ui::dialog::PromptDialog::new("Move", "to", "")),
+        vec![a.clone()],
+        "d",
+    );
+    app.explorer.copied = vec![c.clone()];
+    app.explorer.cut = false;
+    app.explorer.cursor = app
+        .explorer
+        .rows
+        .iter()
+        .position(|r| r.path == d)
+        .expect("d shown");
+    app.run_command("explorer.paste", CmdArgs::None);
+    assert_eq!(crate::place_jobs::pending(&app), 4, "{}", notices(&app));
+    fx.handle.heal();
+    assert!(settle(&mut app, 10, |a| crate::place_jobs::pending(a) == 0));
+    settle(&mut app, 1, |_| false);
+    assert!(!fx.remote.join("a.txt").exists(), "{}", notices(&app));
+    assert_eq!(fs::read(fx.remote.join("d/a.txt")).unwrap(), b"a\nb\n");
+    assert_eq!(fs::read(fx.remote.join("d/c.txt")).unwrap(), b"c\nd\n");
+    assert_eq!(fs::read(fx.remote.join("c.txt")).unwrap(), b"c\nd\n");
+    assert!(
+        app.docs.iter().all(|d| !d.is_modified()),
+        "{}",
+        notices(&app)
+    );
 }
 
 #[test]

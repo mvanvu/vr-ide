@@ -112,8 +112,13 @@ impl std::fmt::Debug for PlaceJob {
 }
 
 impl PlaceJob {
+    /// A key is a file or a folder: a job on a folder (an explorer rename, move, copy or
+    /// delete) shares every path below it, so it is ordered against the jobs on its files and on
+    /// the open tabs under it.
     fn shares(&self, keys: &[PathBuf]) -> bool {
-        self.keys.iter().any(|k| keys.contains(k))
+        self.keys
+            .iter()
+            .any(|k| keys.iter().any(|o| k.starts_with(o) || o.starts_with(k)))
     }
 }
 
@@ -177,6 +182,34 @@ where
     R: 'static,
 {
     run_on(app, Vec::new(), what, work, then)
+}
+
+/// [`run`] for an explorer operation on the server paths `keys` (files or folders, with the
+/// paths it creates): it starts only after the earlier jobs on those paths and below them were
+/// applied, and a later file job there waits for it. So a late save never recreates a file the
+/// explorer deleted or renamed meanwhile, and a save asked after the operation goes to the
+/// path the tab has by then. A queued operation's answer always comes with [`When::Late`].
+pub fn run_paths<T, R>(
+    app: &mut App,
+    keys: Vec<PathBuf>,
+    what: String,
+    work: impl FnOnce() -> T + Send + 'static,
+    then: impl FnOnce(&mut App, T, When) -> R + 'static,
+) -> Option<R>
+where
+    T: Send + 'static,
+    R: 'static,
+{
+    if !blocked(app, &keys) {
+        return run_on(app, keys, what, work, then);
+    }
+    // `drain` starts it only when no earlier job shares one of its paths.
+    defer(app, what.clone(), keys.clone(), move |app| {
+        run_on(app, keys, what, work, move |app, t, _| {
+            then(app, t, When::Late);
+        });
+    });
+    None
 }
 
 /// [`run`] for a job on the server files `keys`. The caller checked [`blocked`] first (and
@@ -324,6 +357,28 @@ fn is_absent(seen: &Seen) -> bool {
 /// An error of a remote call as a notice text.
 fn error_text(app: &App, e: &DocError) -> String {
     sanitize(&crate::i18n::doc_error(app.lang(), e))
+}
+
+/// `stem (conflict).ext` next to `target`, numbered from 2 while an open tab holds the name.
+/// Whether the server has such a file is found out by the first save, which expects none.
+fn conflict_path(app: &App, target: &Path) -> PathBuf {
+    (1..)
+        .map(|n| {
+            // OsString pieces: a name that is not UTF-8 keeps its bytes.
+            let mut name = target.file_stem().unwrap_or_default().to_os_string();
+            name.push(if n == 1 {
+                " (conflict)".to_string()
+            } else {
+                format!(" (conflict {n})")
+            });
+            if let Some(ext) = target.extension() {
+                name.push(".");
+                name.push(ext);
+            }
+            target.with_file_name(name)
+        })
+        .find(|p| find(app, p).is_none())
+        .expect("a free name")
 }
 
 fn find(app: &App, path: &Path) -> Option<usize> {
@@ -546,9 +601,18 @@ pub fn save_remote(
 
 /// Runs a save job; `None` while it runs or waits for an earlier job on its files (it then
 /// starts from [`drain`], deciding again with the tab as it is by then).
-fn start_save(app: &mut App, job: SaveJob) -> Option<crate::commands::file::SaveOutcome> {
+fn start_save(app: &mut App, mut job: SaveJob) -> Option<crate::commands::file::SaveOutcome> {
     use crate::commands::file::SaveOutcome;
     let i = job.doc.find(app)?;
+    // A plain save goes to the path the tab has when it starts: an explorer rename or move
+    // applied while it waited moved the tab, and the old path must not be written again.
+    if matches!(job.how, How::Checked)
+        && job.own == job.target
+        && let Some(now) = app.docs[i].path.clone()
+    {
+        job.own = now.clone();
+        job.target = now;
+    }
     let name = shown(app, &job.target);
     let mut keys = vec![job.own.clone()];
     if job.target != job.own {
@@ -638,7 +702,10 @@ fn finish_save(
             let old = app.docs[i].path.clone();
             if old.as_deref() != Some(target) {
                 // Save As: the tab takes the new path. Another tab on it closes, unless it was
-                // edited while the save ran: then it stays, marked, and saving it asks first.
+                // edited while the save ran: then it stays under a free "(conflict)" name, so
+                // one path never has two tabs (the server version, the watch and the checks of
+                // a path reach one tab only), and saving it writes a new file, never over this
+                // save (no server version is known for that name, so the file must be absent).
                 app.docs[i].path = Some(target.to_path_buf());
                 let mut kept = Vec::new();
                 for j in crate::commands::file::other_tabs_on(app, i, target)
@@ -646,8 +713,11 @@ fn finish_save(
                     .rev()
                 {
                     if app.docs[j].is_modified() {
-                        app.docs[j].set_disk_state(DiskState::ChangedOnDisk);
-                        kept.push(name.clone());
+                        let free = conflict_path(app, target);
+                        app.docs[j].path = Some(free.clone());
+                        app.docs[j].set_disk_state(DiskState::InSync);
+                        kept.push(format!("{name} → {}", shown(app, &free)));
+                        app.rewatch(Some(target), &free);
                     } else {
                         app.close_doc(j);
                     }
