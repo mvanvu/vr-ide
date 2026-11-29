@@ -478,24 +478,84 @@ def _claude_dir(path):
     return False
 
 
+TEAM_VAR_WORD = re.compile(r"\$\{?TEAM_(?:WS|STATE|BIN|TOOLS)\}?(?:/[^\s$`*?\[]*)?")
+WORD = re.compile(r"[^\s;&|()<>]+")
+DEST_PROGRAMS = ('cd', 'cp', 'mv', 'rm', 'tee', 'ln', 'install', 'rsync', 'unlink', 'shred', 'rmdir')
+
+
+def _claude_homes():
+    """The folders whose settings and hooks stay protected: ~/.claude and the account config folder."""
+    homes = [os.path.expanduser('~/.claude')]
+    config = os.environ.get('CLAUDE_CONFIG_DIR')
+    if config:
+        homes.append(os.path.abspath(config))
+    return homes
+
+
+def _home_word(word):
+    """`~/x`, `$HOME/x`, `${HOME}/x` expanded; other words as given."""
+    home = os.path.expanduser('~')
+    for lead in ('~', '$HOME', '${HOME}'):
+        if word == lead or word.startswith(lead + '/'):
+            return home + word[len(lead):]
+    return word
+
+
 def _bash_names_claude(command, cwd):
-    """Fail closed: the command text names a `.claude` folder (other than `.claude/worktrees/<id>/...`), a settings
-    file name, the config folder, or runs from / writes into such a folder."""
+    """Fail closed: the command text names a repo `.claude` folder (other than `.claude/worktrees/<id>/...`), a
+    settings file name, or runs from or writes into such a folder; under ~/.claude and the config folder only
+    `settings*.json`, `hooks/` and the folder itself are protected (the plugin cache scripts run by path); a word
+    that cannot be read (`$`, a backtick, an unquoted glob) and may build such a name, or is the destination of
+    cd / cp / mv / rm / tee / ln / install / sed -i or a redirect, is denied (a documented residual beyond this)."""
+    homes = _claude_homes()
     def keep(m):
         return ' ' if '..' not in m.group(0).split('/') else m.group(0)
-    text = ALLOWED_CLAUDE.sub(keep, command)
-    if CLAUDE_SEGMENT.search(text) or SETTINGS_NAME.search(text) or 'CLAUDE_CONFIG_DIR' in text:
+    def home_word(m):
+        word = _home_word(m.group(0))
+        if not os.path.isabs(word) or '..' in word.split('/') or re.search(r"[$`*?\[]", word):
+            return m.group(0)
+        for home in homes:
+            if word == home or word.startswith(home + '/'):
+                rel = os.path.relpath(word, home)
+                if rel == '.' or rel.split('/')[0] == 'hooks' or re.fullmatch(r"settings[^/]*\.json", os.path.basename(rel)):
+                    raise _Protected()
+                return ' '
+        return m.group(0)
+    try:
+        text = ALLOWED_CLAUDE.sub(keep, command)
+        text = re.sub(r"[^\s'\"`;&|()<>]+", home_word, text)
+    except _Protected:
         return True
-    config = os.environ.get('CLAUDE_CONFIG_DIR')
-    if config and os.path.abspath(config) in command:
+    plain = text.replace('"', '').replace("'", "")
+    if any(CLAUDE_SEGMENT.search(t) or SETTINGS_NAME.search(t) or 'CLAUDE_CONFIG_DIR' in t for t in (text, plain)):
         return True
     if _claude_dir(cwd):
         return True
-    targets, unread = bash_write_targets(command)
+    targets, _ = bash_write_targets(command)
     for t in targets:
         if not t.startswith('$') and _claude_dir(os.path.abspath(os.path.join(cwd, os.path.expanduser(t)))):
             return True
-    return False
+    # unreadable words
+    def dynamic(word):
+        quoted_out = re.sub(r"\"[^\"]*\"|'[^']*'", '', word)
+        return '$' in word or '`' in word or bool(re.search(r"[*?\[]", quoted_out))
+    def exempt(word):
+        return bool(TEAM_VAR_WORD.fullmatch(word.strip('"\'')))
+    for w in WORD.findall(text):
+        if dynamic(w) and not exempt(w) and re.search(r"cl|\.c|sett|CLAUDE", w.replace('"', '').replace("'", "").replace('.cargo/', '/')):
+            return True
+    dests = list(targets) + _removed_or_moved(command)
+    for line in command.replace('\n', ';').split(';'):
+        toks = _line_tokens(line) or line.split()
+        for seg in _segments(toks):
+            k = _command_at(seg)
+            if 0 <= k < len(seg) and os.path.basename(seg[k]) in DEST_PROGRAMS:
+                dests += [t for t in seg[k + 1:] if not t.startswith('-')]
+    return any(dynamic(d) and not exempt(d) for d in dests)
+
+
+class _Protected(Exception):
+    pass
 
 
 def settings_write_denied(data):
@@ -519,9 +579,15 @@ def _native_find_denied(command):
     """Native mode: `find` with -delete, -ok / -okdir, or -exec / -execdir of a removing program, whatever its path."""
     for seg in _segments(_line_tokens(command.replace('\n', ' ')) or command.split()):
         i = _command_at(seg)
-        if i < 0 or i >= len(seg) or os.path.basename(seg[i]) != 'find':
+        if i < 0 or i >= len(seg):
             continue
         rest = seg[i + 1:]
+        if os.path.basename(seg[i]) == 'xargs':
+            if any(os.path.basename(t) in ('rm', 'unlink', 'shred', 'mv', 'rmdir', 'sh', 'bash') for t in rest):
+                return True
+            continue
+        if os.path.basename(seg[i]) != 'find':
+            continue
         if any(t in ('-delete', '-ok', '-okdir') for t in rest):
             return True
         for k, t in enumerate(rest[:-1]):

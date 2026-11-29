@@ -1727,6 +1727,38 @@ with tempfile.TemporaryDirectory() as tmp:
                 "run: agent cp into the current dir when it is .claude", None)
     expect_hook(dict(dev, cwd=os.path.join(claude_dir, "worktrees", "w1"), tool_name="Bash", tool_input={"command": "ls"}),
                 False, "run: agent in a worktree directory", None)
+    cfg = os.path.join(tmp, "cfg")
+    cfgenv = {"CLAUDE_CONFIG_DIR": cfg}
+    plug = f"{cfg}/plugins/cache/m/ai-dev-team/1/skills/project-profiling/references"
+    for cmd, denied, label in [
+        (f"{plug}/run-heavy.sh cargo test", False, "plugin cache run-heavy.sh by absolute path"),
+        (f"{plug}/rule-checks.sh task-diff T1 --name-only", False, "plugin cache rule-checks.sh by absolute path"),
+        (f"{plug}/monitor-scan.py {root}", False, "plugin cache monitor-scan.py by absolute path"),
+        ("$TEAM_BIN/run-heavy.sh cargo test", False, "$TEAM_BIN/run-heavy.sh"),
+        ("$TEAM_BIN/rule-checks.sh notes-table n T1", False, "$TEAM_BIN/rule-checks.sh"),
+        ("$TEAM_BIN/monitor-scan.py x", False, "$TEAM_BIN/monitor-scan.py"),
+        ("~/.claude/plugins/cache/m/x/run-heavy.sh a", False, "~/.claude plugin cache script"),
+        (f"cat {cfg}/settings.json", True, "config dir settings.json"),
+        (f"cat {cfg}/hooks/h.py", True, "config dir hooks/"),
+        (f"cd {cfg}", True, "cd into the config dir"),
+        (f"rm -rf {cfg}", True, "rm the config dir"),
+        (f"cp x {cfg}/", True, "cp into the config dir"),
+        ("cp x ~/.claude/hooks/h.py", True, "~/.claude/hooks"),
+        ("cat .cl*/x", True, "glob built name .cl*"),
+        ("cat ~/.c*/settings.json", True, "glob ~/.c*"),
+        ("cat .claud?/x", True, "glob ?"),
+        ("cd $X", True, "cd with a variable"),
+        ("cd $(pwd)/..", True, "cd with a substitution"),
+        ("cp x $D", True, "cp to a variable destination"),
+        ("echo x > $F", True, "redirect to a variable"),
+        ("cat .cl\"\"aude/x", True, "quote-split .claude"),
+        ("echo $(echo .claude)", True, "substitution naming .claude"),
+        ("echo `echo sett`ings.json", True, "backtick building settings"),
+        ("cd $TEAM_WS && ls", False, "cd $TEAM_WS"),
+    ]:
+        expect_hook(dict(dev, tool_name="Bash", tool_input={"command": cmd}), denied, "run: agent " + label, cfgenv)
+    expect_hook(dict(dev, tool_name="Bash", tool_input={"command": "ls | xargs rm"}), True, "native: xargs rm", NATIVE)
+    expect_hook(dict(dev, tool_name="Bash", tool_input={"command": "ls | xargs grep x"}), False, "native: xargs grep", NATIVE)
     qc_ev = dict(lead, **write(os.path.join(root, "src", "a.rs")))
     # a headless qc without agent_type: AI_DEV_TEAM_WORKER=qc yields agent_type vr-team:qc (no leader rule applies)
     if hook_run(dict(qc_ev), {"AI_DEV_TEAM_WORKER": "qc"}) != hook_run(dict(qc_ev, agent_id="x", agent_type="vr-team:qc"), None):
