@@ -3325,6 +3325,7 @@ mod tests {
         let w = Role::Worker {
             task_id: "T1".into(),
             worktree: wt.clone(),
+            agent: Agent::Developer,
         };
         let master = || r.git(&r.root, &["rev-parse", "master"]);
         let merge = |id: &str| -> ToolResult {
