@@ -77,6 +77,8 @@ const KEYSET_V2: &[(&str, &str, &str)] = &[
     ("global", "f6", "ai.changes"),
     ("global", "f5", "ai.keep"),
     ("global", "shift+f5", "ai.revert"),
+    ("global", "ctrl+f11", "team.import_board"),
+    ("global", "ctrl+f1", "remote.connect"),
     ("ai", "ctrl+f8", "ai.grow"),
     ("ai", "ctrl+f9", "ai.shrink"),
     // Explorer focus. ctrl+n there asks File / Folder first (user change to the spec).
@@ -90,9 +92,10 @@ const KEYSET_V2: &[(&str, &str, &str)] = &[
 
 /// Keys the spec removed (T21 "Removed"; ctrl+f2 by the user's later change; f3 / shift+f3,
 /// ctrl+f4 and ctrl+f12 by D279 / D280): bound nowhere. ctrl+f7, kept free for T19, is the
-/// panel position key now. ctrl+i came back as the edit key (D30).
+/// panel position key now. ctrl+i came back as the edit key (D30); ctrl+f1 came back as SSH:
+/// Connect to Host (R28d).
 const REMOVED_V2: &[&str] = &[
-    "ctrl+]", "ctrl+u", "ctrl+t", "shift+f3", "ctrl+f1", "ctrl+f2", "ctrl+f3", "ctrl+f5", "ctrl+f4",
+    "ctrl+]", "ctrl+u", "ctrl+t", "shift+f3", "ctrl+f2", "ctrl+f3", "ctrl+f5", "ctrl+f4",
 ];
 
 /// Every command name the plan's registry lists, plus the M5 reserved one.
@@ -172,6 +175,8 @@ const KNOWN: &[&str] = &[
     "ai.changes",
     "ai.keep",
     "ai.revert",
+    "team.import_board",
+    "remote.connect",
 ];
 
 #[test]

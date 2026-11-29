@@ -121,6 +121,21 @@ pub fn columns(rows: &[Row], width: u16, status: usize) -> Cols {
 
 /// The status as shown: the state word in the interface language (the free note after it, such
 /// as `(round 2)`, is the rounds column's business); text no state matches is shown as written.
+/// The ask notice line: the open question (filtered by `sanitize`, one line) in the attention
+/// colour, or the dim placeholder.
+fn ask_line(app: &App, ask: Option<&str>, theme: &Theme) -> (String, Style) {
+    match ask {
+        Some(q) => (
+            app.tf(
+                "orch_board.ask",
+                &[("text", &sanitize(q).replace(['\n', '\r'], " "))],
+            ),
+            theme.attention,
+        ),
+        None => (app.t("orch_board.no_ask").to_string(), theme.dim),
+    }
+}
+
 fn status_text(app: &App, row: &Row) -> String {
     match row.status_kind() {
         Some(s) => status_label(app, s).to_string(),
@@ -191,10 +206,16 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &mut App, theme: &Theme) {
         super::orch_agent::render(buf, area, app, theme);
         return;
     }
-    let (title, hint) = (app.t("orch_board.title"), app.t("orch_board.hint"));
     let Some(tab) = &app.ai.board else {
         return;
     };
+    // With a question open the keys line names `a` (answer).
+    let hint = if tab.ask.is_some() {
+        app.t("orch_board.hint_ask")
+    } else {
+        app.t("orch_board.hint")
+    };
+    let title = app.t("orch_board.title");
     let w = usize::from(area.width);
     let mut y = area.y;
     let line = |buf: &mut Buffer, y: u16, x: u16, text: &str, max: usize, style: Style| {
@@ -238,6 +259,18 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &mut App, theme: &Theme) {
                 theme.dim,
             );
         }
+        // A question is shown even without a board (the asking session needs its answer).
+        if tab.ask.is_some() && y + 1 < area.y + area.height {
+            let (text, style) = ask_line(app, tab.ask.as_deref(), theme);
+            line(
+                buf,
+                y + 1,
+                area.x + 1,
+                &truncate(&text, w.saturating_sub(2)),
+                w,
+                style,
+            );
+        }
         return;
     };
 
@@ -269,16 +302,7 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &mut App, theme: &Theme) {
 
     // The ask notice (AC-O11): the pending question, or the placeholder the tools fill.
     if y < area.y + area.height {
-        let (text, style) = match &tab.ask {
-            Some(q) => (
-                app.tf(
-                    "orch_board.ask",
-                    &[("text", &sanitize(q).replace(['\n', '\r'], " "))],
-                ),
-                theme.attention,
-            ),
-            None => (app.t("orch_board.no_ask").to_string(), theme.dim),
-        };
+        let (text, style) = ask_line(app, tab.ask.as_deref(), theme);
         line(
             buf,
             y,

@@ -1,8 +1,12 @@
 //! Team orchestration commands (P2-11). Every command added here needs a row in
 //! [`crate::place_table`].
 
+use super::dialog::DialogAction;
 use super::registry::{CmdArgs, CmdResult, CommandSpec};
 use crate::app::App;
+use crate::orch::runtime::Role;
+use crate::ui::dialog::{DialogWidget, PromptDialog};
+use crate::ui::safe_text::sanitize;
 
 pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
@@ -15,7 +19,20 @@ pub const COMMANDS: &[CommandSpec] = &[
         title: "Team: Show Agent",
         run: agent,
     },
+    CommandSpec {
+        name: "team.import_board",
+        title: "Team: Import Board",
+        run: import_board,
+    },
+    CommandSpec {
+        name: "team.answer",
+        title: "Team: Answer Question",
+        run: answer,
+    },
 ];
+
+/// Longest question text shown in the answer prompt (the Board tab shows it whole).
+const PROMPT_QUESTION: usize = 300;
 
 /// `Team: Show Board`: the read-only task board in the AI panel. Local-only: the place table
 /// (`team.board`) refuses it in a remote window with the one "not available in an SSH
@@ -29,4 +46,411 @@ fn board(app: &mut App, _: CmdArgs) -> CmdResult {
 fn agent(app: &mut App, _: CmdArgs) -> CmdResult {
     crate::ai::agent_tab::show(app);
     Ok(())
+}
+
+/// `Team: Import Board` (AC-O1): imports the markdown boards of `.vr-team/workspace/` into
+/// their JSON even while rows are in progress (the open refuses that and names this command).
+/// Only the orchestrating vr-ide writes boards: a second instance on the repo (read-only
+/// viewer, AC-O12) refuses with one notice and writes nothing.
+fn import_board(app: &mut App, _: CmdArgs) -> CmdResult {
+    // place: local-only (SEC-O13): the place table refuses `team.import_board` in a remote
+    // window with its one notice before this runs; a window that turned remote has no runtime.
+    if app.is_remote() {
+        return Ok(());
+    }
+    let done = match app.orch.get_mut() {
+        None => None,
+        Some(o) if o.role() == Role::Viewer => Some(None),
+        Some(o) => Some(o.import_boards()),
+    };
+    let note = match done {
+        None => app.t("team.import_none").to_string(),
+        Some(None) => app.t("team.import_viewer").to_string(),
+        Some(Some(list)) if list.is_empty() => app.t("team.import_nothing").to_string(),
+        Some(Some(list)) => {
+            let parts: Vec<String> = list
+                .iter()
+                .map(|(feature, r)| match r {
+                    Ok(rev) => app.tf("team.import_ok", &[("board", feature), ("revision", rev)]),
+                    Err(e) => app.tf(
+                        "team.import_failed",
+                        &[("board", feature), ("error", &sanitize(&e.to_string()))],
+                    ),
+                })
+                .collect();
+            app.tf("team.import_done", &[("list", &parts.join("; "))])
+        }
+    };
+    app.info(note);
+    app.dirty = true;
+    Ok(())
+}
+
+/// `Team: Answer Question` (AC-O8, SEC-O12): asks for the answer to the open `ask_user`
+/// question (also `a` in the Board tab). The prompt is bound to that question's id, so the
+/// answer goes only to the session that asked it.
+fn answer(app: &mut App, _: CmdArgs) -> CmdResult {
+    // place: local-only (SEC-O13): the questions live in the local orchestrator; the place
+    // table refuses `team.answer` in a remote window.
+    let ask = app.orch.get().and_then(|o| o.pending_ask().cloned());
+    let Some(ask) = ask else {
+        app.info(app.t("orch_board.no_question"));
+        return Ok(());
+    };
+    let question: String = ask.question.chars().take(PROMPT_QUESTION).collect();
+    let label = app.tf(
+        "orch_board.answer_label",
+        &[
+            ("from", &sanitize(&ask.from)),
+            ("text", &sanitize(&question).replace(['\n', '\r'], " ")),
+        ],
+    );
+    app.open_dialog(
+        DialogWidget::Prompt(PromptDialog::new(
+            app.t("orch_board.answer_title"),
+            label,
+            "",
+        )),
+        DialogAction::TeamAnswer { id: ask.id },
+    );
+    Ok(())
+}
+
+/// The answer prompt was submitted with a non-empty text: it goes to question `id` only.
+pub fn submit_answer(app: &mut App, id: &str, text: &str) {
+    let sent = app.orch.get_mut().is_some_and(|o| o.answer_ask(id, text));
+    let note = if sent {
+        app.t("orch_board.answered")
+    } else {
+        app.t("orch_board.answer_gone")
+    };
+    app.info(note);
+    // The Board tab's ask line moves on to the next open question (or the placeholder) now.
+    crate::orch::runtime::ask_notice(app);
+    app.dirty = true;
+}
+
+#[cfg(test)]
+mod tests {
+    //! P2-17: Team: Import Board (registered, one key, orchestrator only) and the ask_user
+    //! notice of the Board tab (event → notice, answer → asking session only, escaped text).
+    //! Every test name holds `team`.
+
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    use super::*;
+    use crate::app_tests::test_app;
+    use crate::commands::dialog::{self, DialogAction};
+    use crate::orch::runtime::{self, Paths, Runtime};
+    use crate::orch::store::OrchestratorLock;
+    use crate::orch::tools::AskTarget;
+    use crate::ui::dialog::Outcome;
+
+    /// T1 is in progress: an open refuses the import and names the command.
+    const BOARD_MD: &str = "# Tasks\n\n\
+| ID | Task | Owner | Depends on | Tags | Rules | Files | Verify | Size | Model | Status | Rounds |\n\
+|---|---|---|---|---|---|---|---|---|---|---|---|\n\
+| T1 | one | be | — | — | BASE | `src/a.rs` | `cargo test` | S | sonnet | in progress | 0 |\n\
+| T2 | two | be | — | — | BASE | `src/b.rs` | `cargo test` | S | sonnet | queued | 0 |\n";
+
+    struct Team {
+        _dir: tempfile::TempDir,
+        root: PathBuf,
+        app: App,
+    }
+
+    impl Team {
+        fn json(&self) -> PathBuf {
+            self.root.join(".vr-team/workspace/board-main.json")
+        }
+    }
+
+    /// A window on a repo with `.vr-team/workspace/02_tasks.md` and a runtime that starts in
+    /// tests (short paths under /tmp: the control socket lives there).
+    fn team() -> Team {
+        let dir = tempfile::Builder::new()
+            .prefix("p217")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let root = dir.path().canonicalize().unwrap().join("repo");
+        let ws = root.join(".vr-team/workspace");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("02_tasks.md"), BOARD_MD).unwrap();
+        let (mut app, _) = test_app(&root);
+        let base = dir.path().canonicalize().unwrap();
+        app.orch = Runtime::for_test(Paths {
+            run_dir: base.join("run"),
+            log_dir: base.join("logs"),
+            state_dir: base.join("state"),
+        });
+        Team {
+            _dir: dir,
+            root,
+            app,
+        }
+    }
+
+    /// Runs the event loop's runtime hook until this window has `role`.
+    fn started(app: &mut App, role: Role) {
+        let end = Instant::now() + Duration::from_secs(20);
+        loop {
+            runtime::tick(app, Instant::now());
+            if app.orch.get().is_some_and(|o| o.role() == role) {
+                return;
+            }
+            assert!(Instant::now() < end, "the runtime never became {role:?}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn notices(app: &App) -> String {
+        crate::slash_tests::notices(app)
+    }
+
+    fn screen(app: &mut App) -> String {
+        let mut t = Terminal::new(TestBackend::new(200, 40)).unwrap();
+        t.draw(|f| crate::ui::render(f, app)).unwrap();
+        let buf = t.backend().buffer();
+        (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol().to_string())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn team_import_board_is_registered_with_one_key_and_both_titles() {
+        let spec = crate::commands::find("team.import_board").expect("registered");
+        assert_eq!(spec.title, "Team: Import Board");
+        assert!(crate::commands::find("team.answer").is_some());
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _) = test_app(dir.path());
+        // USER-5: one key, free everywhere else.
+        let key: vr_config::KeyChord = "ctrl+f11".parse().unwrap();
+        assert_eq!(
+            app.keymap.keys_for("team.import_board"),
+            std::slice::from_ref(&key)
+        );
+        let users: Vec<_> = app
+            .keymap
+            .bindings()
+            .filter(|(_, k, _)| **k == key)
+            .map(|(_, _, c)| c.to_string())
+            .collect();
+        assert_eq!(users, ["team.import_board"]);
+        assert!(app.keymap.keys_for("team.answer").is_empty());
+        // Palette title in both languages.
+        assert_eq!(app.cmd_title(spec), "Team: Import Board");
+        app.settings.language = crate::i18n::Lang::Vi;
+        assert_eq!(app.cmd_title(spec), "Nhóm: Nhập bảng công việc");
+        // Both are local-only (SEC-O13).
+        for id in ["team.import_board", "team.answer"] {
+            assert!(matches!(
+                crate::place_table::command(id),
+                crate::place_table::Where::LocalOnly(_)
+            ));
+        }
+    }
+
+    #[test]
+    fn team_import_board_imports_rows_in_progress_in_the_orchestrating_window() {
+        let mut t = team();
+        started(&mut t.app, Role::Orchestrator);
+        // The open refused it: rows in progress.
+        assert!(!t.json().exists());
+        assert!(t.app.run_command("team.import_board", CmdArgs::None));
+        assert!(t.json().exists(), "{}", notices(&t.app));
+        let n = notices(&t.app);
+        assert!(
+            n.contains("Team: Import Board: main imported (revision 1)"),
+            "{n}"
+        );
+        let rows = t.app.orch.get().unwrap().boards()[0]
+            .board()
+            .unwrap()
+            .rows
+            .len();
+        assert_eq!(rows, 2);
+        // Through its key too, from the editor: the same board, imported again.
+        t.app.notices.clear();
+        t.app
+            .handle_key(KeyEvent::new(KeyCode::F(11), KeyModifiers::CONTROL));
+        assert!(t.app.ran.iter().any(|c| c == "team.import_board"));
+        assert!(
+            notices(&t.app).contains("main imported"),
+            "{}",
+            notices(&t.app)
+        );
+    }
+
+    #[test]
+    fn team_store_notices_reach_the_user_escaped() {
+        // P2-17 rider: a board JSON that does not parse is set aside by the orchestrator's open,
+        // and the markdown with a row in progress is then refused with the notice that names
+        // Team: Import Board; both reach the notice row on the UI tick.
+        let mut t = team();
+        std::fs::write(t.json(), "not json").unwrap();
+        started(&mut t.app, Role::Orchestrator);
+        runtime::tick(&mut t.app, Instant::now());
+        let n = notices(&t.app);
+        assert_eq!(n.matches("run Team: Import Board").count(), 1, "{n}");
+        assert!(n.contains("board-main.json: not JSON"), "{n}");
+        // Drained once.
+        runtime::tick(&mut t.app, Instant::now());
+        assert_eq!(notices(&t.app).matches("run Team: Import Board").count(), 1);
+        // Any notice text is data: filtered before it is shown.
+        let env = t.app.orch.get().unwrap().tools().unwrap().clone();
+        env.notice("evil \x1b[2J\u{202e}done".into());
+        runtime::tick(&mut t.app, Instant::now());
+        let n = notices(&t.app);
+        assert!(n.contains("evil ^[[2J<U+202E>done"), "{n}");
+        assert!(!n.contains('\x1b'));
+    }
+
+    #[test]
+    fn team_import_board_is_refused_by_a_second_instance() {
+        let mut t = team();
+        // Another vr-ide holds the lock: this window is the read-only viewer (AC-O12).
+        let end = Instant::now() + Duration::from_secs(10);
+        let _lock = loop {
+            if let Some(l) = OrchestratorLock::try_acquire(&t.root).unwrap() {
+                break Arc::new(l);
+            }
+            assert!(Instant::now() < end, "the lock was never free");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        started(&mut t.app, Role::Viewer);
+        assert!(t.app.run_command("team.import_board", CmdArgs::None));
+        let n = notices(&t.app);
+        assert_eq!(
+            n.matches("another vr-ide runs this repo's team").count(),
+            1,
+            "{n}"
+        );
+        assert!(!t.json().exists());
+    }
+
+    #[test]
+    fn team_import_board_without_a_team_folder_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _) = test_app(dir.path());
+        assert!(app.run_command("team.import_board", CmdArgs::None));
+        assert!(
+            notices(&app).contains("no .vr-team folder"),
+            "{}",
+            notices(&app)
+        );
+    }
+
+    #[test]
+    fn team_ask_user_event_reaches_the_board_tab_notice_escaped() {
+        let mut t = team();
+        started(&mut t.app, Role::Orchestrator);
+        t.app.ai.visible = true;
+        crate::ai::board_tab::show(&mut t.app);
+        let env = t.app.orch.get().unwrap().tools().unwrap().clone();
+        env.asks()
+            .ask(
+                "leader",
+                AskTarget::User,
+                "ship \x1b[2J now?\u{202e}evil\u{9b}31m\x07",
+            )
+            .unwrap();
+        runtime::tick(&mut t.app, Instant::now());
+        // One notice says who asks; the Board tab's ask line shows the question.
+        let n = notices(&t.app);
+        assert_eq!(n.matches("leader asks you a question").count(), 1, "{n}");
+        let ask = t.app.ai.board.as_ref().unwrap().ask.clone().unwrap();
+        assert!(ask.starts_with("leader: ship"), "{ask}");
+        // Not announced twice.
+        runtime::tick(&mut t.app, Instant::now());
+        assert_eq!(notices(&t.app).matches("asks you a question").count(), 1);
+        let shown = screen(&mut t.app);
+        assert!(shown.contains("? leader: ship"), "{shown}");
+        assert!(shown.contains("a answers"), "{shown}");
+        assert!(
+            !shown
+                .lines()
+                .any(|l| l.chars().any(crate::ui::safe_text::is_unsafe_char)),
+            "{shown}"
+        );
+    }
+
+    #[test]
+    fn team_answer_goes_only_to_the_asking_session() {
+        let mut t = team();
+        started(&mut t.app, Role::Orchestrator);
+        t.app.ai.visible = true;
+        crate::ai::board_tab::show(&mut t.app);
+        let env = t.app.orch.get().unwrap().tools().unwrap().clone();
+        let books = env.asks();
+        let mine = books
+            .ask("leader", AskTarget::User, "which account?")
+            .unwrap();
+        // A worker's question to the leader is not the user's to answer.
+        let worker = "worker:T1:developer";
+        let other = books
+            .ask(worker, AskTarget::Leader, "which crate?")
+            .unwrap();
+        runtime::tick(&mut t.app, Instant::now());
+
+        // `a` in the Board tab opens the answer prompt, bound to the leader's question.
+        let a = KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE);
+        assert!(crate::ai::board_tab::handle_key(&mut t.app, &a));
+        let d = t.app.dialog.take().expect("the answer prompt");
+        match &d.action {
+            DialogAction::TeamAnswer { id } => assert_eq!(id, &format!("ask-{mine}")),
+            other => panic!("{other:?}"),
+        }
+        // An empty answer keeps the prompt open and sends nothing.
+        dialog::answer(&mut t.app, d.clone(), Outcome::Submitted("  ".into()));
+        assert!(t.app.dialog.take().is_some());
+        assert_eq!(books.open_for(AskTarget::User).len(), 1);
+        dialog::answer(&mut t.app, d, Outcome::Submitted("b\x1b[2J".into()));
+        assert!(notices(&t.app).contains("Team: answer sent"));
+
+        // Only the asking session collects it, once; no other session sees it.
+        assert!(books.collect(worker, mine, Duration::ZERO).is_err());
+        assert_eq!(
+            books.collect("leader", mine, Duration::ZERO).unwrap(),
+            Some("b[2J".into())
+        );
+        assert!(books.collect("leader", mine, Duration::ZERO).is_err());
+        // The worker's question to the leader is still open and unanswered.
+        assert_eq!(books.collect(worker, other, Duration::ZERO).unwrap(), None);
+        assert_eq!(books.open_for(AskTarget::Leader).len(), 1);
+        // The ask line went back to the placeholder; the command has nothing to answer.
+        assert_eq!(t.app.ai.board.as_ref().unwrap().ask, None);
+        assert!(t.app.run_command("team.answer", CmdArgs::None));
+        assert!(t.app.dialog.is_none());
+        assert!(notices(&t.app).contains("no question is waiting"));
+    }
+
+    #[test]
+    fn team_answer_to_a_question_that_closed_meanwhile_is_not_sent() {
+        let mut t = team();
+        started(&mut t.app, Role::Orchestrator);
+        let env = t.app.orch.get().unwrap().tools().unwrap().clone();
+        env.asks().ask("leader", AskTarget::User, "go?").unwrap();
+        runtime::tick(&mut t.app, Instant::now());
+        assert!(t.app.run_command("team.answer", CmdArgs::None));
+        let d = t.app.dialog.take().expect("the answer prompt");
+        // The session ended while the prompt was open.
+        env.asks().drop_session("leader");
+        dialog::answer(&mut t.app, d, Outcome::Submitted("yes".into()));
+        assert!(
+            notices(&t.app).contains("no longer open"),
+            "{}",
+            notices(&t.app)
+        );
+    }
 }
