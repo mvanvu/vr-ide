@@ -256,6 +256,7 @@ pub fn answer_save_as(app: &mut App, widget: DialogWidget, doc: DocRef, text: &s
     if app.is_remote() {
         return crate::place_jobs::save_as_remote(app, widget, doc, i, target);
     }
+    // place: guarded (a remote window returned above)
     if target.is_dir() {
         return retry(
             app,
@@ -278,6 +279,7 @@ pub fn answer_save_as(app: &mut App, widget: DialogWidget, doc: DocRef, text: &s
         Ok(v) => v,
         Err(e) => return retry(app, widget, format!("{}: {e}", app.display_path(&target))),
     };
+    // place: guarded (a remote window returned above)
     if target.symlink_metadata().is_ok() {
         return open_replace(app, i, target, Some(seen), None);
     }
@@ -457,8 +459,10 @@ pub(crate) fn check_other_tabs(app: &App, i: usize, target: &Path) -> Result<(),
 
 /// Canonical location of a path whose file may not exist (its folder must).
 fn location(p: &Path) -> Option<PathBuf> {
+    // place: guarded (is_own_path, local window only)
     p.canonicalize()
         .ok()
+        // place: guarded (is_own_path, local window only)
         .or_else(|| Some(p.parent()?.canonicalize().ok()?.join(p.file_name()?)))
 }
 

@@ -398,10 +398,12 @@ fn check(
 
 /// `root` when it is one of the workspace's folders and exists, canonical.
 fn workspace_root(app: &App, root: &Path) -> Option<PathBuf> {
+    // place: guarded (start-up restore, local window)
     let canonical = root.canonicalize().ok().filter(|p| p.is_dir())?;
     app.workspace
         .roots()
         .iter()
+        // place: guarded (start-up restore, local window)
         .any(|r| r.path == root || r.path.canonicalize().is_ok_and(|p| p == canonical))
         .then_some(canonical)
 }

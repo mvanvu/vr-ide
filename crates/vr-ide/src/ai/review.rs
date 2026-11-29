@@ -546,6 +546,7 @@ fn keep_cmd(app: &mut App, _: CmdArgs) -> CmdResult {
 /// The open documents on the file `abs` (found by the real folder, whatever the spelling).
 fn docs_on(app: &App, abs: &Path) -> Vec<usize> {
     let real = |p: &Path| {
+        // place: guarded (AI change review is LocalOnly)
         let dir = p.parent()?.canonicalize().ok()?;
         Some(dir.join(p.file_name()?))
     };

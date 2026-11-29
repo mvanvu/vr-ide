@@ -506,6 +506,7 @@ fn start(app: &mut App, line: Line, base: PathBuf, replace: Option<u64>) -> Resu
     if live_sessions(app) >= MAX_SESSIONS {
         return Err(app.tf("ssh.too_many", &[("max", &MAX_SESSIONS)]));
     }
+    // place: guarded (plain /ssh is LocalOnly)
     if !base.is_dir() {
         return Err(app.t("ssh.base_gone").to_string());
     }

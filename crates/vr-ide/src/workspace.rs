@@ -31,6 +31,7 @@ impl Root {
     /// The folder is gone (deleted or unmounted since it was added); it stays listed and
     /// removable.
     pub fn missing(&self) -> bool {
+        // place: guarded (refresh_root_info asks the server in a remote window)
         !self.path.is_dir()
     }
 }
@@ -216,7 +217,9 @@ impl Workspace {
     pub fn from_folder_or_file(
         path: &Path,
     ) -> Result<(Workspace, Vec<WorkspaceError>), WorkspaceError> {
+        // place: guarded (/ws open goes to the helper in a remote window)
         match std::fs::metadata(path) {
+            // place: guarded (/ws open goes to the helper in a remote window)
             Ok(m) if m.is_dir() => {
                 let canon = Workspace::check_folder(path, &[])?;
                 Ok((Workspace::single(canon), Vec::new()))
@@ -308,6 +311,7 @@ impl Workspace {
         if path.to_str().is_none() {
             return Err(WorkspaceError::NotUtf8(path.to_path_buf()));
         }
+        // place: guarded (remote adds go to the helper)
         let meta = match std::fs::metadata(path) {
             Ok(m) => m,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -315,10 +319,12 @@ impl Workspace {
             }
             Err(e) => return Err(WorkspaceError::Io(path.to_path_buf(), e.to_string())),
         };
+        // place: guarded (remote adds go to the helper)
         if !meta.is_dir() {
             return Err(WorkspaceError::NotADirectory(path.to_path_buf()));
         }
         let canon = path
+            // place: guarded (remote adds go to the helper)
             .canonicalize()
             .map_err(|e| WorkspaceError::Io(path.to_path_buf(), e.to_string()))?;
         if canon.to_str().is_none() {
@@ -584,6 +590,7 @@ fn check_against<'a>(
 
 /// `p` with links resolved when it exists, else as given.
 fn real(p: &Path) -> PathBuf {
+    // place: guarded (local workspaces only)
     p.canonicalize().unwrap_or_else(|_| p.to_path_buf())
 }
 

@@ -381,6 +381,7 @@ pub fn store_stamp(state: Option<&Path>) -> StoreStamp {
         return StoreStamp::default();
     };
     let of = |p: PathBuf| {
+        // place: local-state (account store)
         std::fs::symlink_metadata(p).ok().map(|m| {
             [
                 m.dev() as i64,

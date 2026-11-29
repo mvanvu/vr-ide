@@ -686,6 +686,7 @@ fn spawn_discovery(git: &mut GitState, root: &Path, generation: u64) -> bool {
             }
             let remote = opts.exec.clone().filter(|_| home.is_some());
             // Other errors (a refused repo, a timeout) mean "no repo": nothing is shown.
+            // place: fenced (a remote window runs git on the server via opts.exec)
             let (repo, no_git) = match Repo::discover_with(&root, opts) {
                 Ok(repo) => (repo, false),
                 Err(GitError::GitNotFound) => (None, true),
@@ -728,6 +729,7 @@ fn spawn_discovery(git: &mut GitState, root: &Path, generation: u64) -> bool {
 
 /// The calling thread's kernel id (Linux); 0 elsewhere.
 fn current_tid() -> i32 {
+    // place: local-state (this process's /proc)
     std::fs::read_link("/proc/thread-self")
         .ok()
         .and_then(|l| l.file_name()?.to_str()?.parse().ok())
@@ -764,6 +766,7 @@ fn kill_discoveries(mut running: Vec<Discovery>) {
 
 fn kill_children_of_thread(tid: i32) {
     use rustix::process::{Pid, Signal, getpgid, kill_process, kill_process_group};
+    // place: local-state (this process's /proc)
     let Ok(list) = std::fs::read_to_string(format!("/proc/self/task/{tid}/children")) else {
         return;
     };
