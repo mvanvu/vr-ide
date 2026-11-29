@@ -31,6 +31,7 @@ neither a guard turned off nor a call made outside the run root lets a monitor p
 """
 import calendar
 import fnmatch
+import glob
 import json
 import mmap
 import os
@@ -130,7 +131,9 @@ REASON = (
 def find_root(start):
     path = os.path.abspath(start or os.getcwd())
     while True:
-        if os.path.isfile(os.path.join(path, '.vr-team', 'workspace', '02_tasks.md')):
+        ws = os.path.join(path, '.vr-team', 'workspace')
+        # a native run may have only a feature board `02_tasks-<feature>.md`
+        if os.path.isfile(os.path.join(ws, '02_tasks.md')) or glob.glob(os.path.join(glob.escape(ws), '02_tasks-*.md')):
             return path
         parent = os.path.dirname(path)
         if parent == path:
@@ -431,6 +434,16 @@ def guard_line_denied(data):
 
 
 NATIVE_ENV = 'AI_DEV_TEAM_NATIVE'
+# vr-ide's headless worker (`claude -p --agent ...`) has no `agent_id` on its main thread. It is told apart by
+# AI_DEV_TEAM_WORKER=1 in the worker settings' `env` (orch/worker.rs `settings_json`); the guard then treats every
+# call of the process as an agent's and never as the leader's.
+WORKER_ENV = 'AI_DEV_TEAM_WORKER'
+
+
+def worker_session():
+    return os.environ.get(WORKER_ENV) == '1'
+
+
 NATIVE_BOARD_NAMES = ('02_tasks*.md', 'board-*.json')
 NATIVE_BOARD_REASON = (
     "vr-team guard (native mode, AI_DEV_TEAM_NATIVE=1): the task board belongs to vr-ide - `.vr-team/workspace/"
@@ -459,6 +472,52 @@ def _native_board_path(path):
     return False
 
 
+def _native_resolve(cwd, t):
+    if t.startswith('$'):
+        return t
+    if cwd.startswith('$'):
+        return t if os.path.isabs(t) else cwd.rstrip('/') + '/' + t
+    return os.path.abspath(os.path.join(cwd, t))
+
+
+SOURCE_PROGRAMS = ('rm', 'mv', 'unlink', 'shred', 'rmdir')
+GLOB_CHARS = re.compile(r"[*?\[]")
+
+
+def _removed_or_moved(command, depth=0):
+    """The operands of rm / mv / unlink / shred / rmdir in a command (any option dropped): their source side."""
+    if depth > 6:
+        return []
+    out = []
+    flat, bodies = _split_substitutions(_drop_note_heredocs(re.sub(r"\\\r?\n", '', command)))
+    for body in bodies:
+        out += _removed_or_moved(body, depth + 1)
+    for line in flat.split('\n'):
+        tokens = _line_tokens(line) if line.strip() else []
+        if tokens is None:
+            tokens = line.split()  # unreadable: judge the words as they are
+        for tok in tokens:
+            if re.search(r"\s", tok):
+                out += _removed_or_moved(tok, depth + 1)
+        for seg in _segments(tokens):
+            i = _command_at(seg)
+            if i >= 0 and i < len(seg) and os.path.basename(seg[i]) in SOURCE_PROGRAMS:
+                out += [t for t in seg[i + 1:] if t == '--' or not t.startswith('-')]
+    return [t for t in out if t != '--']
+
+
+def _native_board_source(path):
+    """A removed / moved operand that is a board file, a glob in the workspace folder, or the workspace itself
+    (or its `.vr-team` parent)."""
+    if _native_board_path(path):
+        return True
+    parent, name = os.path.split(path.rstrip('/'))
+    in_ws = parent.endswith('.vr-team/workspace') or parent in NATIVE_WS_VARS
+    if in_ws and GLOB_CHARS.search(name):
+        return True
+    return path.rstrip('/').endswith(('.vr-team/workspace', '.vr-team')) or path.rstrip('/') in NATIVE_WS_VARS
+
+
 def _native_board_unowned(data, target):
     """A leader Write / Edit of a board markdown vr-ide does not own yet: no `board-<feature>.json` beside it (the
     first board before its import, or one whose first import was refused as unparseable, so the leader can fix it;
@@ -466,9 +525,12 @@ def _native_board_unowned(data, target):
     the markdown is vr-ide's rendering and stays denied (a later refused re-import is the user's to clear)."""
     if data.get('agent_id') or data.get('tool_name') not in ('Write', 'Edit', 'MultiEdit'):
         return False
-    if os.path.realpath(target) != os.path.normpath(target):
-        return False
     parent, name = os.path.split(target)
+    # no link from the run root down (a linked ancestor above the repo, e.g. a linked home or macOS /tmp, is fine)
+    run_root = os.path.dirname(os.path.dirname(os.path.normpath(parent)))
+    rel = os.path.relpath(os.path.normpath(target), run_root)
+    if rel.startswith('..') or os.path.realpath(target) != os.path.join(os.path.realpath(run_root), rel):
+        return False
     m = re.fullmatch(r"02_tasks(?:-([a-z0-9-]+))?\.md", name, flags=re.I)
     if not m:
         return False
@@ -486,7 +548,7 @@ def native_board_denied(data):
     Bash write by a known form) of a rendered board file, by the leader or any agent of its process (they share its
     env). The leader alone may write a board markdown vr-ide does not own yet (`_native_board_unowned`). Without
     the env nothing changes; an error inside denies (it runs ahead of the leader allowlist)."""
-    if os.environ.get(NATIVE_ENV) != '1':
+    if os.environ.get(NATIVE_ENV) != '1' and not worker_session():
         return False
     try:
         tool = data.get('tool_name')
@@ -506,13 +568,10 @@ def native_board_denied(data):
                 cwd = where if where.startswith('$') else os.path.abspath(os.path.join(cwd, os.path.expanduser(where)))
             targets, _ = bash_write_targets(command)
             for t in targets:
-                if t.startswith('$'):
-                    path = t
-                elif cwd.startswith('$'):
-                    path = t if os.path.isabs(t) else cwd.rstrip('/') + '/' + t
-                else:
-                    path = os.path.abspath(os.path.join(cwd, t))
-                if _native_board_path(path):
+                if _native_board_path(_native_resolve(cwd, t)):
+                    return True
+            for t in _removed_or_moved(command):
+                if _native_board_source(_native_resolve(cwd, t)):
                     return True
         return False
     except (ValueError, OSError, TypeError):
@@ -2707,6 +2766,10 @@ def _monitor_bash(data):
 
 def main():
     data = json.load(sys.stdin)
+    if worker_session() and isinstance(data, dict):
+        if data.get('hook_event_name') in ('Stop', 'UserPromptSubmit'):
+            return  # a worker is not the leader: no leader turn checks
+        data['agent_id'] = data.get('agent_id') or 'headless-worker'
     EVENT.update(data if isinstance(data, dict) else {})
     if data.get('hook_event_name') == 'Stop':
         stop_check(data)

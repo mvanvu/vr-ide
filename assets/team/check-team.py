@@ -1645,6 +1645,48 @@ with tempfile.TemporaryDirectory() as tmp:
         expect_hook(event, denied, label, env)
         if denied and env and "native mode" not in hook_run(event, env):
             problem(GUARD, f"{label}: the denial should be the native-board reason")
+    # P2-10b: a headless worker's main thread has no agent_id; AI_DEV_TEAM_WORKER=1 (worker settings env) marks it
+    WORKER = {"AI_DEV_TEAM_WORKER": "1"}
+    bash = lambda cmd, **kw: dict(lead, tool_name="Bash", tool_input={"command": cmd}, **kw)
+    for event, env, denied, label in [
+        (dict(lead, **edit(board_md)), WORKER, True, "worker env: Edit of the board markdown (no native env)"),
+        (dict(lead, **write(os.path.join(ws, "02_tasks-new3.md"))), dict(NATIVE, **WORKER), True,
+         "worker env: Write that creates a board (the create allowance is the leader's)"),
+        (dict(lead, **edit(os.path.join(ws, "02_tasks-fix.md"))), dict(NATIVE, **WORKER), True,
+         "worker env: Edit of a json-less board"),
+        (bash(f"cp /tmp/x {board_md}"), WORKER, True, "worker env: cp onto the board"),
+        (dict(lead, **write(os.path.join(ws, "notes-main.md"))), WORKER, False, "worker env: the notes file is not a board"),
+        (dict(lead, hook_event_name="Stop"), WORKER, False, "worker env: no Stop check"),
+        (dict(lead, **edit(board_md)), {"AI_DEV_TEAM_WORKER": "0"}, False, "worker env 0: nothing changes"),
+        # R2-1: rm / mv of a board file as the source, native mode (any session)
+        (bash(f"rm {os.path.join(ws, 'board-main.json')}"), NATIVE, True, "native: rm of board-main.json"),
+        (dict(dev, tool_name="Bash", tool_input={"command": f"mv {os.path.join(ws, 'board-main.json')} /tmp/z"}), NATIVE, True,
+         "native: agent mv of the board json out"),
+        (bash("rm -f $TEAM_WS/board-x.json"), NATIVE, True, "native: rm -f $TEAM_WS/board-x.json"),
+        (bash(f"cd {ws} && rm -- 02_tasks.md"), NATIVE, True, "native: cd then rm of the board markdown"),
+        (bash(f"unlink {os.path.join(ws, '02_tasks-fix.md')}"), NATIVE, True, "native: unlink of a board markdown"),
+        (bash(f"rm {ws}/*.json"), NATIVE, True, "native: rm of a glob in the workspace"),
+        (bash(f"rm -rf {os.path.join(root, '.vr-team')}"), NATIVE, True, "native: rm -rf of .vr-team"),
+        (bash(f"bash -c 'rm {os.path.join(ws, 'board-x.json')}'"), NATIVE, True, "native: rm inside bash -c"),
+        (dict(dev, tool_name="Bash", tool_input={"command": f"rm {os.path.join(ws, 'board-main.json')}"}), None, False,
+         "no env: agent rm of the board json"),
+        (dict(dev, tool_name="Bash", tool_input={"command": f"rm {os.path.join(ws, 'notes-main.md')}"}), NATIVE, False,
+         "native: rm of a notes file is not judged"),
+        (dict(dev, tool_name="Bash", tool_input={"command": f"cp {os.path.join(ws, 'board-main.json')} /tmp/z"}), NATIVE, False,
+         "native: copying a board file out is a read"),
+    ]:
+        expect_hook(event, denied, label, env)
+    # R2-1: find_root also recognises a feature board `02_tasks-<feature>.md`
+    if guard.find_root(feat) != feat:
+        problem(GUARD, "find_root should recognise a repo with only 02_tasks-<feature>.md")
+    # R2-2: a link above the repo root does not hide the first-board allowance; one below it still does
+    viahome = os.path.join(tmp, "viahome")
+    os.symlink(tmp, viahome)
+    new_board = os.path.join(viahome, "repo", ".vr-team", "workspace", "02_tasks-new4.md")
+    expect_hook(dict(lead, cwd=os.path.join(viahome, "repo"), **write(new_board)), False,
+                "native: first-board Write through a linked ancestor above the repo", NATIVE)
+    expect_hook(dict(lead, **write(os.path.join(tmp, "wslink", "02_tasks-new5.md"))), True,
+                "native: first-board Write through a linked workspace folder", NATIVE)
 SKILL_MD = SKILLS / "dev-team" / "SKILL.md"
 skill_text = SKILL_MD.read_text(encoding="utf-8")
 NATIVE_TOOLS = ["board_list", "board_add_task", "board_update_task", "board_set_status", "next_ready", "run_heavy",
