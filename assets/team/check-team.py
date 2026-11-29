@@ -33,7 +33,8 @@ Verifies that cross-references between agents, skills and reference files still 
      other agents are not affected; also through the real hook entry point; the monitor checks hold with the guard
      turned off and outside the run root (old plugin's monitor excepted there), a monitor writes no `.git` path and
      no local.md, nobody adds a `leader_guard` line or writes local.md through Bash, and a `git` folder in a path is
-     not git (section 14b); section 7 also proves the leader `cd` check ignores stored text, section 9 that the
+     not git (section 14b); section 7 also proves the leader `cd` check ignores stored text and the leader Bash
+     allowlist (listed programs, writes only to literal .vr-team/ or .claude/worktrees/ paths), section 9 that the
      hotfix marker and leader cache live in a private 0700 directory and a planted link is not followed
   15. monitor-integrate.sh runs no code from the branch it lands, says the executable checks were not run, keeps
      its metadata out of the worktree, and `permissions` writes exact script paths and this project's transcripts
@@ -266,53 +267,85 @@ CD_CASES = [
 for command, expected in CD_CASES:
     if guard.cd_denied({"tool_input": {"command": command}}) != expected:
         problem(ROOT / "hooks" / "leader-guard.py", f"leader cd guard should {'deny' if expected else 'allow'}: {command!r}")
-# the leader Bash write check judges each write target, not whether the command names .vr-team (SEC-T13)
+# the leader Bash allowlist (SEC-T13, verdict gate item 35): only listed programs, and writes only to literal paths
+# under .vr-team/ or .claude/worktrees/ (review_T10 payloads denied; the leader's normal commands allowed)
 with tempfile.TemporaryDirectory() as write_root:
     write_root = os.path.realpath(write_root)
-    os.makedirs(os.path.join(write_root, ".vr-team", "workspace"))
+    for sub in (".vr-team/workspace", ".claude/worktrees/t10", "src"):
+        os.makedirs(os.path.join(write_root, sub))
     Path(write_root, ".vr-team", "workspace", "02_tasks.md").write_text("")
     os.symlink("../src", os.path.join(write_root, ".vr-team", "lnk"))
-    LEADER_WRITE_CASES = [
-        ("cat x .vr-team/a > src/y", True),
-        ("echo hi > .vr-team/workspace/n.md", False),
-        ("printf -- '- 19:00 T1 DONE\\n' >> .vr-team/workspace/02_tasks.md", False),
-        ("cp .vr-team/a src/b", True),
-        ("sed -i s/a/b/ src/x .vr-team/y", True),
-        ("tee .vr-team/a src/b", True),
-        ("cat > .vr-team/workspace/n.md <<'EOF'\n- line > src/x\nrm -rf src\nEOF", False),
-        ("cat >> .vr-team/workspace/n.md <<EOF\n- $(touch src/x) a\nEOF", True),
-        ("grep foo .vr-team/x", False),
-        ("grep foo src/x; git status; cargo test 2>&1 | tail -5", False),
-        ("echo '- note:\ncd x && make' >> .vr-team/workspace/decisions.md", False),
-        ("echo hi > src/y", True),
-        ("echo hi > /dev/null; ls 2>/dev/null", False),
-        ("mv .vr-team/a src/", True),
-        ("touch src/x .vr-team/x", True),
-        ("mkdir -p .vr-team/workspace/qa && truncate -s 0 .vr-team/x", False),
-        ("rm -rf .vr-team/workspace/tmp .vr-team/../src", True),
-        ("dd if=/dev/zero of=src/x", True),
-        ("echo x > .vr-team/lnk/x", True),
-        ("echo x > .vr-team/{a,../src/b}", True),
-        ("echo x > \"$OUT\"", True),
-        ("printf 'a\\n' >> \"$TEAM_WS/02_tasks.md\"", False),
-        ("TEAM_WS=src; echo x > $TEAM_WS/y", True),
-        ("python3 -c \"open('src/x', 'w').write('')\" .vr-team/a", True),
-        ("python3 -c 'import json; print(json.load(open(\".vr-team/x\")))'", False),
-        ("python3 - <<'EOF'\nimport json\nprint(1 > 0)\nEOF", False),
-        ("perl -e 'open(F, \">src/x\")' .vr-team/a", True),
-        ("bash -c 'echo x > src/y' .vr-team/a", True),
-        ("echo x > $(echo src/y)", True),
-        ("( cd .vr-team && echo x > ../src/y )", True),
-        ("ls .vr-team | xargs rm", True),
-        ("git apply .vr-team/workspace/fix.patch", True),
-        ("echo \"a > b\" >> .vr-team/workspace/n.md", False),
-        ("echo 'unclosed > src/x", True),
+    WT = f"{write_root}/.claude/worktrees/t10"
+    LEADER_DENY = [
+        # round 0: naming .vr-team proves nothing
+        "cat x .vr-team/a > src/y", "cp .vr-team/a src/b", "sed -i s/a/b/ src/x .vr-team/y", "tee .vr-team/a src/b",
+        "cat >> .vr-team/workspace/n.md <<EOF\n- $(touch src/x) a\nEOF", "echo hi > src/y", "echo x > .vr-team/lnk/x",
+        "echo x > .vr-team/{a,../src/b}", "echo x > \"$OUT\"", "( cd .vr-team && echo x > ../src/y )",
+        "git apply .vr-team/workspace/fix.patch", "echo 'unclosed > src/x", "rm -rf .vr-team",
+        # F1 code fed to a shell or interpreter on stdin
+        "printf 'cp .vr-team/a src/b\\n' | bash", "bash <<< 'cp .vr-team/a src/b'", "sh -s < .vr-team/x.sh",
+        "echo \"open('src/a','w').write('1')\" | python3", "python3 <<< \"open('src/a','w').write('1')\"",
+        "python3 - <<EOF\nprint(\"$(cp .vr-team/a src/b)\")\nEOF", "python3 - <<EOF\nprint(\"`cp .vr-team/a src/b`\")\nEOF",
+        # F2 a program word the guard cannot read
+        "T=tee; $T src/a < .vr-team/x", "$(echo tee) src/a", "\"$PROG\" src/a",
+        # F3 links and globs
+        "ln -s ../src .vr-team/l2 && cp .vr-team/a .vr-team/l2/b", "ln -sfn ../src .vr-team/l3; echo x > .vr-team/l3/a",
+        "echo x > .vr-team/ln?/a", "cp .vr-team/a .vr-team/l*/", "echo x > $TEAM_STATE/lnk/a",
+        # F4 directory changes
+        "builtin cd .vr-team; cp ../.vr-team/a ../src/main.rs", "if builtin cd .vr-team; then rm -rf ../src; fi",
+        "$'cd' .vr-team && echo x > ../src/a", "env -C .vr-team cp a ../src/b", "env --chdir=.vr-team tee ../src/b",
+        "sudo -D .vr-team tee ../src/b",
+        # F5 option clusters and values
+        "cp -at src .vr-team/a", "cp -vt src .vr-team/a", "mv -ft src .vr-team/a", "curl -sSLo src/a https://x",
+        "curl -fsSo src/a https://x", "tar -C src -xf a.tar", "tar --directory=src -x -f a.tar",
+        "xargs -I {} cp {} src < .vr-team/l", "xargs -n 1 cp -t src < .vr-team/l", "xargs -0 -a f cp -t src",
+        # F6 sources of a move
+        "mv src/a .vr-team/a", "rsync --remove-source-files src/a .vr-team/",
+        # F7 git global options
+        "git -C . apply .vr-team/p", "git -c k=v apply .vr-team/p", "git am .vr-team/a.patch",
+        # F8 TEAM_WS rebound
+        "read TEAM_WS <<< src; echo x > $TEAM_WS/a", "printf -v TEAM_WS src; echo x > \"$TEAM_WS/a\"",
+        "for TEAM_WS in src; do echo x > $TEAM_WS/a; done",
+        # F9 write programs no list names
+        "awk -i inplace '{print}' src/x", "sort -o src/a .vr-team/a", "sponge src/x < .vr-team/a",
+        "sed 's/a/b/w src/a' .vr-team/x", "ex -sc '%s/a/b/|x' src/a", "flock /tmp/l cp .vr-team/a src/a",
+        f"git -C {write_root} worktree add ../outside",
+        # F10 inline python into .vr-team stays denied by design (Edit / Write instead)
+        "python3 -c \"open('.vr-team/workspace/x.json','w').write('{}')\"",
+        "python3 - <<'EOF'\nopen('.vr-team/workspace/x.md','w').write('1')\nEOF",
+        # other shapes: writes from read tools, git without -C, variables in targets
+        "diff .vr-team/a src/a --output=src/b", "git merge --no-ff team/t10", "git commit -m x", "cargo test",
+        "printf 'a\\n' >> \"$TEAM_WS/02_tasks.md\"", "echo x > /tmp/scratch.txt", "{ echo x; } > src/a",
+        "exec > src/a", "find src -delete", "rg --pre sh foo", "git log --output=src/a", "eval 'echo x > src/y'",
     ]
-    for command, expected in LEADER_WRITE_CASES:
+    LEADER_ALLOW = [
+        "printf -- '- %s %s\\n' \"$(date +%H:%M)\" 'T10 started' >> .vr-team/workspace/02_tasks.md",
+        "cat >> .vr-team/workspace/decisions.md <<'EOF'\n- D1 use x > y; rm -rf src\nEOF",
+        "cat > .vr-team/workspace/n.md <<EOF\n- $(date +%H:%M) body\nEOF", "echo '- note' | tee -a .vr-team/workspace/n.md",
+        "sed -i 's/in progress/done/' .vr-team/workspace/02_tasks.md", "mv .vr-team/workspace/a.md .vr-team/workspace/b.md",
+        "mkdir -p .vr-team/workspace/qa-artifacts/T1 && cp src/a .vr-team/workspace/qa-artifacts/T1/",
+        f"git -C {WT} merge master", f"git -C {write_root} merge --no-ff team/t10 -m 'Merge T10: a > b'",
+        f"git -C {write_root} add assets/a.py && git -C {write_root} commit -m \"$(cat <<'EOF'\nFix a > b\nEOF\n)\"",
+        f"git -C {write_root} worktree add .claude/worktrees/t11 -b team/t11",
+        f"git -C {write_root} worktree remove .claude/worktrees/t9 && git -C {write_root} branch -d team/t9",
+        f"git -C {write_root} worktree add --detach /tmp/vr-post-merge abc123",
+        f"git -C {WT} show master:.vr-team/workspace/02_tasks.md > {WT}/.vr-team/workspace/02_tasks.md",
+        "git status --short", "git log --format='%h > %s' -3", "git diff --stat master...team/t10", "git worktree list",
+        "grep -rn foo src | head", "cat .vr-team/workspace/02_tasks.md | grep T10", "ls -la .vr-team > /dev/null 2>&1",
+        "find src -name '*.rs' | xargs grep -l foo", "date +%H:%M",
+        f"CARGO_TARGET_DIR={WT}/target-t10 $TEAM_BIN/run-heavy.sh cargo test -p vr-ide --test team_content",
+        "$TEAM_BIN/run-heavy.sh --status", "$TEAM_BIN/rule-checks.sh task-diff T10 --name-only",
+        "rm -rf -- /tmp/vr-scratch/target-t9", f"rm -rf -- {WT}/target-t10",
+        "d=$(cd \"$TEAM_BIN/../../..\" && pwd); echo \"$d\"", "( cd /w/t1 && git status )", "gh auth status",
+        "for f in a b; do grep -c x .vr-team/$f; done",
+    ]
+    for command, expected in [(c, True) for c in LEADER_DENY] + [(c, False) for c in LEADER_ALLOW]:
         call = {"tool_input": {"command": command}, "cwd": write_root}
         if guard.bash_denied(call, write_root) != expected:
             problem(ROOT / "hooks" / "leader-guard.py",
-                    f"leader Bash write check should {'deny' if expected else 'allow'}: {command!r}")
+                    f"leader Bash allowlist should {'deny' if expected else 'allow'}: {command!r}")
+    if "Edit / Write" not in guard.BASH_REASON or guard.REASON not in guard.BASH_REASON:
+        problem(ROOT / "hooks" / "leader-guard.py", "the leader Bash denial should keep REASON and name the Edit / Write tool")
 
 # 8: leader guard — a new board note line may not start with a time ahead of the clock
 NOW = time.mktime(  # local clock 19:06
