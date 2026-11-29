@@ -34,7 +34,7 @@ Verifies that cross-references between agents, skills and reference files still 
      turned off and outside the run root (old plugin's monitor excepted there), a monitor writes no `.git` path and
      no local.md, nobody adds a `leader_guard` line or writes local.md through Bash, and a `git` folder in a path is
      not git (section 14b); section 7 also proves the leader `cd` check ignores stored text and the leader Bash
-     allowlist (listed programs, writes only to literal .vr-team/ or .claude/worktrees/ paths), section 9 that the
+     allowlist (literal simple commands of listed programs; team files only through Edit / Write), section 9 that the
      hotfix marker and leader cache live in a private 0700 directory and a planted link is not followed
   15. monitor-integrate.sh runs no code from the branch it lands, says the executable checks were not run, keeps
      its metadata out of the worktree, and `permissions` writes exact script paths and this project's transcripts
@@ -267,8 +267,9 @@ CD_CASES = [
 for command, expected in CD_CASES:
     if guard.cd_denied({"tool_input": {"command": command}}) != expected:
         problem(ROOT / "hooks" / "leader-guard.py", f"leader cd guard should {'deny' if expected else 'allow'}: {command!r}")
-# the leader Bash allowlist (SEC-T13, verdict gate item 35): only listed programs, and writes only to literal team
-# files (.vr-team/**, a worktree's .vr-team/**); review_T10 payloads denied, the leader's SKILL steps allowed
+# the leader Bash allowlist (SEC-T13, verdict gate item 35): literal simple commands joined by && ; | of listed
+# programs, no expansion / redirect / heredoc / comment / newline / group; team files only through Edit / Write.
+# Every review_T10 payload (rounds 0-3) is denied; the simple forms the leader uses are allowed.
 with tempfile.TemporaryDirectory() as write_root:
     write_root = os.path.realpath(write_root)
     for sub in (".vr-team/workspace", ".claude/worktrees/t10/.vr-team/workspace", ".claude/worktrees/t10/src",
@@ -277,119 +278,105 @@ with tempfile.TemporaryDirectory() as write_root:
         os.makedirs(os.path.join(write_root, sub))
     Path(write_root, ".vr-team", "workspace", "02_tasks.md").write_text("")
     Path(write_root, ".vr-team", "project-profile.md").write_text(
-        "## Commands\n| Purpose | Command |\n|---|---|\n| e2e | `$TEAM_BIN/run-heavy.sh npm run e2e -- e2e/<spec>` |\n")
+        "## Commands\n| Purpose | Command |\n|---|---|\n"
+        "| test (e2e) | `$TEAM_BIN/run-heavy.sh npm run e2e` |\n| guard | `perl -e 'unlink q(src/a)'` |\n"
+        "| test (one) | `tee src/main.rs` |\n| test (x) | `npm test > src/a` |\n| build | `make all` |\n")
     Path(write_root, "vendor", "sub", ".git").write_text("gitdir: ../../.git/modules/sub\n")
     os.symlink("../src", os.path.join(write_root, ".vr-team", "lnk"))
     WT = f"{write_root}/.claude/worktrees/t10"
     subprocess.run(["git", "init", "-q", WT], capture_output=True)
     Path(WT, ".gitignore").write_text("/target*/\n")
+    TB = guard.TEAM_BIN
+    HEAVY = f"{TB}/run-heavy.sh"
     LEADER_DENY = [
         # round 0: naming .vr-team proves nothing
         "cat x .vr-team/a > src/y", "cp .vr-team/a src/b", "sed -i s/a/b/ src/x .vr-team/y", "tee .vr-team/a src/b",
         "cat >> .vr-team/workspace/n.md <<EOF\n- $(touch src/x) a\nEOF", "echo hi > src/y", "echo x > .vr-team/lnk/x",
         "echo x > .vr-team/{a,../src/b}", "echo x > \"$OUT\"", "( cd .vr-team && echo x > ../src/y )",
         "git apply .vr-team/workspace/fix.patch", "echo 'unclosed > src/x", "rm -rf .vr-team",
-        # F1 code fed to a shell or interpreter on stdin
+        # round 0 F1-F10
         "printf 'cp .vr-team/a src/b\\n' | bash", "bash <<< 'cp .vr-team/a src/b'", "sh -s < .vr-team/x.sh",
         "echo \"open('src/a','w').write('1')\" | python3", "python3 <<< \"open('src/a','w').write('1')\"",
         "python3 - <<EOF\nprint(\"$(cp .vr-team/a src/b)\")\nEOF", "python3 - <<EOF\nprint(\"`cp .vr-team/a src/b`\")\nEOF",
-        # F2 a program word the guard cannot read
         "T=tee; $T src/a < .vr-team/x", "$(echo tee) src/a", "\"$PROG\" src/a",
-        # F3 links and globs
         "ln -s ../src .vr-team/l2 && cp .vr-team/a .vr-team/l2/b", "ln -sfn ../src .vr-team/l3; echo x > .vr-team/l3/a",
         "echo x > .vr-team/ln?/a", "cp .vr-team/a .vr-team/l*/", "echo x > $TEAM_STATE/lnk/a",
-        # F4 directory changes
         "builtin cd .vr-team; cp ../.vr-team/a ../src/main.rs", "if builtin cd .vr-team; then rm -rf ../src; fi",
         "$'cd' .vr-team && echo x > ../src/a", "env -C .vr-team cp a ../src/b", "env --chdir=.vr-team tee ../src/b",
-        "sudo -D .vr-team tee ../src/b",
-        # F5 option clusters and values
-        "cp -at src .vr-team/a", "cp -vt src .vr-team/a", "mv -ft src .vr-team/a", "curl -sSLo src/a https://x",
-        "curl -fsSo src/a https://x", "tar -C src -xf a.tar", "tar --directory=src -x -f a.tar",
+        "sudo -D .vr-team tee ../src/b", "cp -at src .vr-team/a", "cp -vt src .vr-team/a", "mv -ft src .vr-team/a",
+        "curl -sSLo src/a https://x", "curl -fsSo src/a https://x", "tar -C src -xf a.tar", "tar --directory=src -x -f a.tar",
         "xargs -I {} cp {} src < .vr-team/l", "xargs -n 1 cp -t src < .vr-team/l", "xargs -0 -a f cp -t src",
-        # F6 sources of a move
-        "mv src/a .vr-team/a", "rsync --remove-source-files src/a .vr-team/",
-        # F7 git global options
-        "git -C . apply .vr-team/p", "git -c k=v apply .vr-team/p", "git am .vr-team/a.patch",
-        # F8 TEAM_WS rebound
-        "read TEAM_WS <<< src; echo x > $TEAM_WS/a", "printf -v TEAM_WS src; echo x > \"$TEAM_WS/a\"",
-        "for TEAM_WS in src; do echo x > $TEAM_WS/a; done",
-        # F9 write programs no list names
+        "mv src/a .vr-team/a", "rsync --remove-source-files src/a .vr-team/", "git -C . apply .vr-team/p",
+        "git -c k=v apply .vr-team/p", "git am .vr-team/a.patch", "read TEAM_WS <<< src; echo x > $TEAM_WS/a",
+        "printf -v TEAM_WS src; echo x > \"$TEAM_WS/a\"", "for TEAM_WS in src; do echo x > $TEAM_WS/a; done",
         "awk -i inplace '{print}' src/x", "sort -o src/a .vr-team/a", "sponge src/x < .vr-team/a",
         "sed 's/a/b/w src/a' .vr-team/x", "ex -sc '%s/a/b/|x' src/a", "flock /tmp/l cp .vr-team/a src/a",
-        f"git -C {write_root} worktree add ../outside",
-        # F10 inline python into .vr-team stays denied by design (Edit / Write instead)
-        "python3 -c \"open('.vr-team/workspace/x.json','w').write('{}')\"",
+        f"git -C {write_root} worktree add ../outside", "python3 -c \"open('.vr-team/workspace/x.json','w').write('{}')\"",
         "python3 - <<'EOF'\nopen('.vr-team/workspace/x.md','w').write('1')\nEOF",
-        # round 1 R1: worktree sources are project code
+        # round 1 R1-R7
         "printf 'fn main() {}\\n' > .claude/worktrees/x/src/main.rs", "sed -i 's/a/b/' .claude/worktrees/x/src/main.rs",
         "cp .vr-team/a .claude/worktrees/x/src/main.rs", "rm -rf .claude/worktrees/x/src",
         "tee .claude/worktrees/x/Cargo.toml < .vr-team/a", "rm -rf .claude/worktrees/t10/build",
-        "rm -rf .claude/worktrees/t10", "mkdir .claude/worktrees/t10/src/new",
-        # R3 `#` inside a word, R4 heredoc openers in quotes or comments
-        "echo a#;cp .vr-team/a src/b", "echo a#; rm -rf src", "echo '<<true'\ncp .vr-team/a src/b\ntrue",
-        "echo \"<<EOF\"\nrm -rf src\nEOF", "true # <<EOF\nrm -rf src\nEOF",
-        "cat <<'EOF' > .vr-team/a\nx\\\nEOF\nrm -rf src\nEOF", "echo $((1<<2))\nrm -rf src\n2))",
-        # R5 sed with any delimiter, R6 awk script options
+        "rm -rf .claude/worktrees/t10", "echo a#;cp .vr-team/a src/b", "echo a#; rm -rf src",
+        "echo '<<true'\ncp .vr-team/a src/b\ntrue", "echo \"<<EOF\"\nrm -rf src\nEOF", "true # <<EOF\nrm -rf src\nEOF",
         "sed 's|a|b|w src/a' .vr-team/x", "sed -n '\\%x%w src/a' .vr-team/x", "sed 's|a|b|e' .vr-team/x",
         "sed '1r /etc/passwd' .vr-team/x", "awk --source='BEGIN{system(\"cp .vr-team/a src/b\")}'",
-        "awk -f .vr-team/x.awk .vr-team/y", "awk 'BEGIN{print 1 > \"src/a\"}'", "awk -e '@load \"x\"'",
-        # R2 run-heavy runs only cargo builds and tests or a profile command
-        "printf 'x\\n' > .vr-team/w.py; $TEAM_BIN/run-heavy.sh python3 .vr-team/w.py",
-        "$TEAM_BIN/run-heavy.sh python3 .vr-team/w.py", "$TEAM_BIN/run-heavy.sh node .vr-team/w.js",
-        "$TEAM_BIN/run-heavy.sh cargo fmt", "$TEAM_BIN/run-heavy.sh cargo clippy --fix --allow-dirty",
-        "$TEAM_BIN/run-heavy.sh make install", "$TEAM_BIN/run-heavy.sh npm exec -- some-tool",
-        "$TEAM_BIN/run-heavy.sh go run ./x", "$TEAM_BIN/run-heavy.sh cargo run -- --write src/a",
-        "$TEAM_BIN/run-heavy.sh bun x prettier --write src", "$TEAM_BIN/run-heavy.sh CARGO_TARGET_DIR=src cargo build",
-        "CARGO_TARGET_DIR=src $TEAM_BIN/run-heavy.sh cargo build", "$TEAM_BIN/run-heavy.sh npm run e2e -- .vr-team/x",
-        "$TEAM_BIN/run-heavy.sh cargo test --manifest-path .vr-team/Cargo.toml",
-        "AI_DEV_TEAM_LOCK=src/main.rs $TEAM_BIN/run-heavy.sh cargo test",
-        # R7 thrown-away work
+        "awk -f .vr-team/x.awk .vr-team/y", "awk 'BEGIN{print 1 > \"src/a\"}'",
+        f"{HEAVY} python3 .vr-team/w.py", f"{HEAVY} node .vr-team/w.js", f"{HEAVY} cargo fmt",
+        f"{HEAVY} cargo clippy --fix --allow-dirty", f"{HEAVY} make install", f"{HEAVY} npm exec -- some-tool",
+        f"{HEAVY} go run ./x", f"{HEAVY} cargo run -- --write src/a", f"{HEAVY} bun x prettier --write src",
+        f"{HEAVY} CARGO_TARGET_DIR=src cargo build", f"CARGO_TARGET_DIR=src {HEAVY} cargo build",
+        f"{HEAVY} cargo test --manifest-path .vr-team/Cargo.toml", f"AI_DEV_TEAM_LOCK=src/main.rs {HEAVY} cargo test",
         "git -C .claude/worktrees/x worktree remove --force .claude/worktrees/t3", "git -C . branch -D team/t3",
-        # round 1 extras and SKILL steps the guard still wants written with -C
         "cat <(cp .vr-team/a src/b)", "x=$(cp .vr-team/a src/b)", "echo x > .vr-team/a; cat .vr-team/a | xargs cp",
-        "git config user.name 'Some Name'", "git push --dry-run", "git -C . config core.hooksPath .vr-team",
-        "git -C . config --global user.name x", "git -C . restore --worktree src/a", "git -C . restore src/a",
-        "git -C . submodule foreach 'rm -rf src'", "ln -s ../src .claude/worktrees/t10/vendor/sub",
+        # round 2 S1-S8 (cases7-9)
+        "echo $'\\'' ; cp .vr-team/a src/b ; echo $'\\'' #'", "echo $(true)#; cp .vr-team/a src/b",
+        "echo $(true)# ; rm -rf src", "echo ${x#<<EOF}\ncp .vr-team/a src/b\nEOF}", "echo $[1<<2]\ncp .vr-team/a src/b\n2]",
+        "git grep -O'cp .vr-team/a src/b #' -e x", "git grep -Ovim -e x", "git grep -iOvim -e x", "tree -ao src/a",
+        "printf 'leader_guard: off\\n' >> .vr-team/local.md", "sed -i 's/on/off/' .vr-team/local.md",
+        "cp .vr-team/w/local.md .vr-team/", f"node {TB}/qr.mjs hello --svg src/main.rs",
+        f"python3 {TB}/golden-diff.py --base HEAD --out src", f"node {TB}/device-preview.mjs web dist --svg=src/a.svg",
+        f"{HEAVY} perl -e 'chdir\"src\";open(F,\">main.rs\");print(F\"x\")'", f"printf 'x' | {HEAVY} tee src/main.rs",
+        f"{HEAVY} ruby -e 'File.write(\"src\"+47.chr+\"a\",\"x\")'", "git -C . config credential.helper '!sh -c x'",
+        "git -C . config core.pager less", "git -C . config core.sshCommand ssh", "git -C . push --force origin master",
+        "git -C . push origin +master", "git -C . push -f origin master", "git log --output-indicator-new=+ -1",
+        "git --exec-path=/tmp log", "git -C . fetch --upload-pack=x origin",
+        # round 3: profile rows that are not literal build / test commands, and rows that are not guard / test
+        f"{HEAVY} perl -e 'unlink q(src/a)'", f"{HEAVY} tee src/main.rs", f"{HEAVY} npm test", f"{HEAVY} make all",
+        # every expansion, redirect, comment, newline, group and glob shape, even around allowed programs
+        "echo $HOME", "echo ${HOME}", "echo `date`", "git log > /dev/null", "cat < .vr-team/a", "grep x <<< y",
+        "ls # note", "ls\nls", "ls \\\n -la", "( ls )", "{ ls; }", "ls *.md", "ls ~", "echo \"$x\"", "ls || true",
+        "ls & ls", "eval ls", "exec ls", "source x", ". x", "cd src && ls", f"$TEAM_BIN/rule-checks.sh disk . 20 /tmp/x",
+        "git config user.name 'Some Name'", "git push --dry-run", "git merge --no-ff team/t10", "git commit -m x",
+        "cargo test", "rm -rf src", "rm -f .vr-team/workspace/tmp.md", "mkdir -p .vr-team/workspace/qa",
+        "mv .vr-team/a .vr-team/b", "git -C . rm .vr-team/x.png", "git -C . restore src/a",
         f"ln -s {write_root}/src .claude/worktrees/t10/src2",
-        "diff .vr-team/a src/a --output=src/b", "git merge --no-ff team/t10", "git commit -m x", "cargo test",
-        "printf 'a\\n' >> \"$TEAM_WS/02_tasks.md\"", "echo x > /tmp/scratch.txt", "{ echo x; } > src/a",
-        "exec > src/a", "find src -delete", "rg --pre sh foo", "git log --output=src/a", "eval 'echo x > src/y'",
     ]
     LEADER_ALLOW = [
-        "printf -- '- %s %s\\n' \"$(date +%H:%M)\" 'T10 started' >> .vr-team/workspace/02_tasks.md",
-        "cat >> .vr-team/workspace/decisions.md <<'EOF'\n- D1 use x > y; rm -rf src\nEOF",
-        "cat > .vr-team/workspace/n.md <<EOF\n- $(date +%H:%M) body\nEOF", "echo '- note' | tee -a .vr-team/workspace/n.md",
-        "echo '- a#b note' >> .vr-team/workspace/n.md # trailing comment",
-        "sed -i 's/in progress/done/' .vr-team/workspace/02_tasks.md", "sed -n '1,20p;/T10/p' .vr-team/workspace/02_tasks.md",
-        "sed 's|a|b|g' .vr-team/workspace/02_tasks.md", "mv .vr-team/workspace/a.md .vr-team/workspace/b.md",
-        "mkdir -p .vr-team/workspace/qa-artifacts/T1 && cp src/a .vr-team/workspace/qa-artifacts/T1/",
-        f"git -C {WT} merge master", f"git -C {write_root} merge --no-ff team/t10 -m 'Merge T10: a > b'",
-        f"git -C {write_root} add assets/a.py && git -C {write_root} commit -m \"$(cat <<'EOF'\nFix a > b\nEOF\n)\"",
-        f"git -C {write_root} worktree add .claude/worktrees/t11 -b team/t11",
-        f"git -C {write_root} worktree remove .claude/worktrees/t9 && git -C {write_root} branch -d team/t9",
-        f"git -C {write_root} worktree add --detach /tmp/vr-post-merge abc123", "git -C . merge --abort",
-        f"git -C {WT} show master:.vr-team/workspace/02_tasks.md > {WT}/.vr-team/workspace/02_tasks.md",
-        "mv .claude/worktrees/t10/.vr-team/workspace/04_dev_T1.md .vr-team/workspace/04_dev_T1.md",
-        "git -C .claude/worktrees/t10 commit --no-edit", "git -C . config user.name 'Some Name'",
-        "git -C . config credential.https://github.com.username someone", "git config user.name",
-        "git -C . push --dry-run", "git -C . push origin master", "git -C . fetch",
+        "git log --oneline -3", "git status --short", "git diff --stat master...team/t10", "git worktree list",
+        "git log --format='%h %s' -3 | head -3", "ls .vr-team/workspace | wc -l", "grep -c '#' .vr-team/workspace/02_tasks.md",
+        "cat .vr-team/workspace/02_tasks.md | grep T10", "grep -rn foo src | head", "date +%H:%M",
+        "sed -n '1,5p' .vr-team/workspace/02_tasks.md", "sed 's|a|b|g' .vr-team/workspace/02_tasks.md",
+        "awk -F'|' '{print $2}' .vr-team/workspace/02_tasks.md", "find src -name '*.rs' | xargs grep -l foo",
+        f"git -C {WT} merge master", "git -C . merge --no-ff team/t1 -m 'Merge T1 # done'", "git -C . merge --abort",
+        f"git -C {WT} add src/a src/b && git -C {WT} commit -m 'T1: fix a > b'", "git -C .claude/worktrees/t10 commit --no-edit",
+        "git -C . worktree add .claude/worktrees/t11 -b team/t11", "git -C . worktree remove .claude/worktrees/t9",
+        "git -C . branch -d team/t9", "git -C . worktree add --detach /tmp/vr-post-merge abc123",
+        "git -C . config user.name 'Some Name'", "git -C . config credential.https://github.com.username someone",
+        "git config user.name", "git -C . push --dry-run", "git -C . push origin master", "git -C . fetch",
         "git -C .claude/worktrees/t10 submodule update --init",
         "git -C . restore --staged --pathspec-from-file=.vr-team/workspace/pre-run-staged.txt",
-        "git -C . restore --staged src/a src/b", "git -C . rev-parse HEAD", "git -C . merge-base master team/t10",
-        "git -C . ls-files -m", "git -C . cat-file -t HEAD", "git -C . for-each-ref refs/heads",
-        "git -C . diff --name-only master", "git -C . show HEAD:src/a", "git diff --name-only --diff-filter=U",
+        "git -C . rm --cached .vr-team/x.png", "git -C . revert abc123", "git -C . rev-parse HEAD",
+        "git -C . diff --name-only master", "git diff --name-only --diff-filter=U", "git grep -n foo",
         f"ln -s {write_root}/vendor/sub .claude/worktrees/t10/vendor/sub",
-        "git status --short", "git log --format='%h > %s' -3", "git worktree list", "ls -la .claude/worktrees/",
-        "grep -rn foo src | head", "cat .vr-team/workspace/02_tasks.md | grep T10", "ls -la .vr-team > /dev/null 2>&1",
-        "find src -name '*.rs' | xargs grep -l foo", "date +%H:%M", "awk -F'|' '{print $2}' .vr-team/workspace/02_tasks.md",
-        f"CARGO_TARGET_DIR={WT}/target-t10 $TEAM_BIN/run-heavy.sh cargo test -p vr-ide --test team_content",
-        "$TEAM_BIN/run-heavy.sh cargo fmt --all --check", "$TEAM_BIN/run-heavy.sh cargo clippy --workspace -- -D warnings",
-        "$TEAM_BIN/run-heavy.sh npm run e2e -- e2e/login.spec.ts",
-        "$TEAM_BIN/run-heavy.sh --status", "$TEAM_BIN/rule-checks.sh task-diff T10 --name-only",
-        "$TEAM_BIN/rule-checks.sh worktree-team-files .claude/worktrees/t10", "$TEAM_BIN/rule-checks.sh disk . 20 /tmp/x",
+        f"{HEAVY} cargo test -p vr-ide --test team_content", f"{HEAVY} cargo fmt --all --check",
+        f"{HEAVY} cargo clippy --workspace -- -D warnings", f"{HEAVY} cargo run --example demo", f"{HEAVY} --status",
+        f"CARGO_TARGET_DIR={WT}/target-t10 {HEAVY} cargo test -p vr-ide", f"{HEAVY} npm run e2e",
+        f"{TB}/rule-checks.sh task-diff T10 --name-only", f"{TB}/rule-checks.sh disk . 20 /tmp/x",
+        f"{TB}/rule-checks.sh worktree-team-files .claude/worktrees/t10", f"python3 {TB}/monitor-scan.py . --peek",
+        f"node {TB}/qr.mjs hello --svg .vr-team/workspace/qr.svg", f"node {TB}/qr.mjs hello",
         "rm -rf -- /tmp/vr-scratch/target-t9", f"rm -rf -- {WT}/target-t10", "rm -rf -- .claude/worktrees/t10/target",
-        "d=$(cd \"$TEAM_BIN/../../..\" && pwd); echo \"$d\"", "( cd /w/t1 && git status )", "gh auth status",
-        "gh api user", "command -v pnpm", "for f in a b; do grep -c x .vr-team/$f; done",
+        "gh auth status", "gh api user", "command -v pnpm", "ls -la .claude/worktrees/",
     ]
     for command, expected in [(c, True) for c in LEADER_DENY] + [(c, False) for c in LEADER_ALLOW]:
         call = {"tool_input": {"command": command}, "cwd": write_root}
@@ -398,9 +385,10 @@ with tempfile.TemporaryDirectory() as write_root:
                     f"leader Bash allowlist should {'deny' if expected else 'allow'}: {command!r}")
     if "Edit / Write" not in guard.BASH_REASON or guard.REASON not in guard.BASH_REASON:
         problem(ROOT / "hooks" / "leader-guard.py", "the leader Bash denial should keep REASON and name the Edit / Write tool")
-    # Write / Edit: only team files; a worktree's sources and other .claude/ paths are project files
+    # Write / Edit: team files and the project's .claude/settings*.json; worktree sources and links stay denied
     for rel, expected in [(".vr-team/workspace/n.md", False), (".claude/worktrees/t10/.vr-team/workspace/n.md", False),
-                          (".claude/worktrees/x/src/main.rs", True), (".claude/settings.json", True),
+                          (".claude/settings.json", False), (".claude/settings.local.json", False),
+                          (".claude/worktrees/x/src/main.rs", True), (".claude/agents/x.md.json", True),
                           (".vr-team/lnk/main.rs", True), ("src/main.rs", True)]:
         call = {"tool_name": "Write", "tool_input": {"file_path": os.path.join(write_root, rel), "content": "x"},
                 "cwd": write_root}
@@ -1141,7 +1129,7 @@ with tempfile.TemporaryDirectory() as tmp:
     Path(lead_tx).write_text(json.dumps({"type": "assistant", "message": {"content": [
         {"type": "tool_use", "name": "Skill", "input": {"skill": "vr-team:dev-team"}}]}}) + "\n")
     tb = guard.TEAM_BIN
-    for command in (f"{tb}/monitor-scan.py {root} --transcript {lead_tx} > {root}/.vr-team/workspace/monitor-scan.md",
+    for command in (f"{tb}/monitor-scan.py {root} --transcript {lead_tx}",
                     f"{tb}/monitor-integrate.sh source {root}", f"{tb}/monitor-integrate.sh start {root} note-times",
                     f"{tb}/monitor-integrate.sh land {mon_wt} \"Add a rule on note times\"",
                     f"{tb}/monitor-integrate.sh drop {mon_wt}", f"{tb}/monitor-integrate.sh pending {root}"):
@@ -1332,7 +1320,7 @@ with tempfile.TemporaryDirectory() as tmp:
         (dict(lead, tool_name="Write", tool_input={"file_path": os.path.join(root, OLD_DIR, "workspace", "n.md"),
                                                    "content": big}), True, "leader Write under the old state folder"),
         (dict(lead, tool_name="Bash", tool_input={"command": f"sed -i 's/a/b/' {root}/.vr-team/workspace/n.md"}),
-         False, "leader sed -i under .vr-team/"),
+         True, "leader sed -i under .vr-team/ (team files change only through Edit / Write)"),
         (dict(lead, tool_name="Bash", tool_input={"command": f"sed -i 's/a/b/' {root}/src/a.rs {root}/{OLD_DIR}/x"}),
          True, "leader sed -i naming the old state folder"),
     ]:
