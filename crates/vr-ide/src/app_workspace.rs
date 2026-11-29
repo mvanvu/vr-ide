@@ -289,6 +289,26 @@ impl App {
         }
     }
 
+    /// `text` as a notice may show it: in a remote window it holds server-named paths and names,
+    /// made safe to show (SEC-R10); a local window shows it as it is.
+    fn server_safe(&self, text: String) -> String {
+        if self.is_remote() {
+            crate::ui::safe_text::sanitize(&text)
+        } else {
+            text
+        }
+    }
+
+    /// An add or open refusal whose text names server paths: in a remote window its message,
+    /// made safe to show, replaces it (its `Display` and `message` then agree).
+    fn server_safe_err(&self, e: WorkspaceError) -> WorkspaceError {
+        if self.is_remote() {
+            WorkspaceError::File(crate::ui::safe_text::sanitize(&e.message(self.lang())))
+        } else {
+            e
+        }
+    }
+
     /// Adds the checked folder. One nested in (or holding) roots is not refused: the Replace
     /// question opens instead (D31) and `Ok(None)` says nothing was added yet.
     fn finish_add(
@@ -304,12 +324,12 @@ impl App {
                 self.ask_replace_nested(path);
                 return Ok(None);
             }
-            Err(e) => return Err(e),
+            Err(e) => return Err(self.server_safe_err(e)),
         };
         self.roots_changed();
         self.remember_first_folder();
         if let Some(r) = self.workspace.get(id) {
-            let msg = self.tf("ws.added", &[("name", &r.name)]);
+            let msg = self.server_safe(self.tf("ws.added", &[("name", &r.name)]));
             self.info(msg);
         }
         Ok(Some(id))
@@ -339,11 +359,7 @@ impl App {
         };
         // Server paths and root names in a remote window were named by the server: made safe to
         // show (SEC-R10). A local window shows them as they are.
-        let message = if self.is_remote() {
-            crate::ui::safe_text::sanitize(&message)
-        } else {
-            message
-        };
+        let message = self.server_safe(message);
         let mut dialog = ConfirmDialog::new(
             self.t("ws.add_folder_title"),
             message,
@@ -572,10 +588,10 @@ impl App {
             ));
         }
         if let Some(r) = self.workspace.get(id) {
-            let msg = self.tf(
+            let msg = self.server_safe(self.tf(
                 "ws.replaced",
                 &[("gone", &gone.join(", ")), ("name", &r.name)],
-            );
+            ));
             self.info(msg);
         }
         true
@@ -656,14 +672,14 @@ impl App {
         &mut self,
         read: Result<(Workspace, Vec<WorkspaceError>), WorkspaceError>,
     ) -> Result<(), WorkspaceError> {
-        let (ws, refused) = read?;
+        let (ws, refused) = read.map_err(|e| self.server_safe_err(e))?;
         for e in refused {
-            self.warn(self.tf("ws.error", &[("error", &e)]));
+            self.warn(self.server_safe(self.tf("ws.error", &[("error", &e)])));
         }
         // The same folders and no file to read again: switching would only close the tabs.
         // A workspace file is still reopened, which takes its current version for /ws save.
         if ws.file().is_none() && ws.paths() == self.workspace.paths() {
-            let msg = self.tf("ws.already_open", &[("label", &ws.label())]);
+            let msg = self.server_safe(self.tf("ws.already_open", &[("label", &ws.label())]));
             self.info(msg);
             return Ok(());
         }
@@ -928,9 +944,18 @@ impl App {
     /// Puts the current workspace in front of the recent list and writes the list. The file
     /// is read again first, so workspaces another vr-ide recorded meanwhile are kept.
     pub fn remember_workspace(&mut self) {
-        // No folder: nothing to come back to. A remote window's roots are server folders: they
-        // never go to the local list (AC-R20, SEC-R27; the remote recent list is R28's).
-        if self.workspace.is_empty() || self.is_remote() {
+        // No folder: nothing to come back to.
+        if self.workspace.is_empty() {
+            return;
+        }
+        // A remote window's roots are server folders: they never go to the local list (AC-R20,
+        // SEC-R27). They go first in the recent remote list instead, as a local `/ws open` goes
+        // first in the local one (R28e: `/ws open`, a D31 replace).
+        if self.is_remote() {
+            if let Some(target) = self.remote_target().map(str::to_string) {
+                self.remote_ui
+                    .record_recent(&target, self.workspace.paths());
+            }
             return;
         }
         // TOML cannot hold such a path: the entry would fail the whole list's write (or

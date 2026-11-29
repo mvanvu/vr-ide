@@ -820,6 +820,7 @@ already = "SSH: cửa sổ này đã kết nối tới {target}; mở một cử
 no_recent = "SSH: không có không gian làm việc từ xa gần đây với số đó"
 picker_title = "Mở thư mục trên {target}"
 add_picker_title = "Thêm thư mục trên {target}"
+tilde_user = "~{user} là thư mục nhà của tài khoản khác, thư mục trên máy chủ không hỗ trợ cách này; hãy gõ đường dẫn đầy đủ"
 open_failed = "SSH {target}: không mở được thư mục ({error}); cửa sổ không thay đổi"
 step_locating = "tìm trình trợ giúp"
 step_downloading = "tải trình trợ giúp"

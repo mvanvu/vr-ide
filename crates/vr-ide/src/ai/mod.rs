@@ -1198,12 +1198,16 @@ fn open_second(app: &mut App, tool: &str, account: &Option<String>) -> bool {
 
 /// `+ Add folder…` (AC-8, D5): the folder picker popup over the AI picker, which stays open
 /// under it (Esc in the popup comes back to the folder step).
-fn add_folder(app: &mut App, tool: String, account: Option<String>) {
+pub(crate) fn add_folder(app: &mut App, tool: String, account: Option<String>) {
     app.ai.pending_add = None;
-    app.open_folder_picker(
-        "Add Folder",
-        crate::folder_picker::PickFor::AiAddFolder { tool, account },
-    );
+    let why = crate::folder_picker::PickFor::AiAddFolder { tool, account };
+    // A remote window adds a server folder: the picker lists the server, never this disk
+    // (AC-R5, SEC-R8).
+    if app.server_fs().is_some() {
+        crate::commands::workspace::server_picker(app, why);
+        return;
+    }
+    app.open_folder_picker("Add Folder", why);
 }
 
 /// The folder picked from `+ Add folder…`: added with the `/ws add` rules, then a New session
@@ -1246,7 +1250,12 @@ pub(crate) fn roots_changed(app: &mut App) {
     };
     // The picked folder passed the add check a moment ago, so resolving its links answers at
     // once; roots are stored resolved.
-    let canon = wait.picked.canonicalize().ok();
+    // A server folder (remote window) is never resolved on this disk (SEC-R8).
+    let canon = if app.is_remote() {
+        None
+    } else {
+        wait.picked.canonicalize().ok()
+    };
     let root = app
         .workspace
         .roots()

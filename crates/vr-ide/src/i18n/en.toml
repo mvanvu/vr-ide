@@ -824,6 +824,7 @@ already = "SSH: this window is already connected to {target}; open a new vr-ide 
 no_recent = "SSH: no recent remote workspace with that number"
 picker_title = "Open Folder on {target}"
 add_picker_title = "Add Folder on {target}"
+tilde_user = "~{user} names another account's home, which server folders do not support; type the full path"
 open_failed = "SSH {target}: the folder could not be opened ({error}); the window is unchanged"
 step_locating = "looking for the helper"
 step_downloading = "downloading the helper"

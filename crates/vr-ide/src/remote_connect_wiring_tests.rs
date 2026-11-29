@@ -31,7 +31,7 @@ pub(crate) struct World {
     pub(crate) fake: Arc<Fake>,
     pub(crate) app: App,
     _dir: tempfile::TempDir,
-    srv: tempfile::TempDir,
+    pub(crate) srv: tempfile::TempDir,
 }
 
 pub(crate) fn world(alive: bool, scripts: Vec<Script>) -> World {

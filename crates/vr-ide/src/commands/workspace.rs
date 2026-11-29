@@ -113,7 +113,8 @@ fn open_recent(app: &mut App, _: CmdArgs) -> CmdResult {
 
 /// In a remote window that came from the connect flow: the folder picker over the server (its
 /// helper lists the folders, nothing local is read), in the parent of the active folder, else
-/// the server home. `why`: [`PickFor::AddFolder`] adds the pick (`/ws add` rules, D31),
+/// the server home. `why`: [`PickFor::AddFolder`] adds the pick (`/ws add` rules, D31; the AI
+/// picker's [`PickFor::AiAddFolder`] then starts its session there),
 /// [`PickFor::OpenWorkspace`] opens it as the only folder (`/ws open` rules). `false` in a
 /// local window, which keeps its own path.
 pub(crate) fn server_picker(app: &mut App, why: PickFor) -> bool {
@@ -127,7 +128,9 @@ pub(crate) fn server_picker(app: &mut App, why: PickFor) -> bool {
     let start = start_dir(&home, app.active_root().map(|r| r.path.as_path()));
     let target = server_name(app);
     let title = match why {
-        PickFor::AddFolder => app.tf("rconnect.add_picker_title", &[("target", &target)]),
+        PickFor::AddFolder | PickFor::AiAddFolder { .. } => {
+            app.tf("rconnect.add_picker_title", &[("target", &target)])
+        }
         _ => app.tf("rconnect.picker_title", &[("target", &target)]),
     };
     let reader: Reader = Arc::new(move |dir: &Path| crate::remote::browse(&fs, dir));

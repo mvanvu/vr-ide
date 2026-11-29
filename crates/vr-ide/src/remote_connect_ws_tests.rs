@@ -284,3 +284,97 @@ fn remote_connect_ws_local_window_keeps_the_slash_path() {
         Some("/ws open ".to_string())
     );
 }
+
+// ---- round 1 ----------------------------------------------------------------------------------
+
+/// AC-R5: the AI picker's `+ Add folder…` in a remote window lists the server, never this disk,
+/// and its pick is added as a server folder.
+#[test]
+fn remote_connect_ws_ai_add_folder_opens_the_server_picker() {
+    let mut w = remote_world();
+    crate::ai::add_folder(&mut w.app, "gemini".into(), None);
+    let (picker, why) = w.app.folder_picker.as_ref().expect("the server picker");
+    assert_eq!(
+        *why,
+        PickFor::AiAddFolder {
+            tool: "gemini".into(),
+            account: None
+        }
+    );
+    assert_eq!(picker.title(), "Add Folder on bob@h");
+    assert_eq!(picker.dir(), Path::new("/home/bob"));
+    settle(&mut w.app, "the server listing", picker_ready);
+    assert_eq!(picker_names(&w.app), ["other", "proj"]);
+    w.app
+        .answer_folder_picker(PickOutcome::Picked(PathBuf::from("/home/bob/other")));
+    settle(&mut w.app, "the added folder", |a| a.workspace.len() == 2);
+    assert_eq!(
+        roots(&w.app),
+        [
+            PathBuf::from("/home/bob/proj"),
+            PathBuf::from("/home/bob/other")
+        ]
+    );
+    assert!(w.app.is_remote());
+}
+
+/// SEC-R10: a server folder whose name holds a bidi control shows it escaped in the notice.
+#[test]
+fn remote_connect_ws_added_notice_shows_server_names_safely() {
+    let mut w = remote_world();
+    let evil = "ev\u{202e}il";
+    std::fs::create_dir(w.srv.path().join("home/bob").join(evil)).unwrap();
+    run_slash(&mut w.app, &format!("/ws add ~/{evil}"));
+    settle(&mut w.app, "the added folder", |a| a.workspace.len() == 2);
+    let shown = notices(&w.app).join(" | ");
+    assert!(!shown.contains('\u{202e}'), "{shown:?}");
+    assert!(shown.contains("U+202E"), "{shown:?}");
+    // A refusal naming it is safe too (already a root).
+    w.app.notices.clear();
+    run_slash(&mut w.app, &format!("/ws add ~/{evil}"));
+    settle(&mut w.app, "the refusal", |a| a.ws_job.is_none());
+    let refused = palette_error(&w.app).unwrap_or_default() + &notices(&w.app).join(" | ");
+    assert!(!refused.contains('\u{202e}'), "{refused:?}");
+    assert!(refused.contains("U+202E"), "{refused:?}");
+}
+
+/// `/ws open` of another server folder goes first in the recent remote list (never the local one).
+#[test]
+fn remote_connect_ws_slash_open_records_the_recent_remote_row() {
+    let mut w = remote_world();
+    let local_recent = w.app.recent_workspaces.clone();
+    run_slash(&mut w.app, "/ws open /home/bob/other");
+    settle(&mut w.app, "the opened folder", |a| {
+        a.workspace.paths() == [PathBuf::from("/home/bob/other")]
+    });
+    let first = w.app.remote_ui.recent.first().cloned();
+    assert_eq!(
+        first,
+        crate::ssh::remote_recent::Entry::new("bob@h", vec![PathBuf::from("/home/bob/other")])
+    );
+    let file = w.fake.state.path().join(crate::ssh::remote_recent::FILE);
+    assert_eq!(
+        crate::ssh::remote_recent::load(&file),
+        w.app.remote_ui.recent
+    );
+    assert_eq!(w.app.recent_workspaces, local_recent);
+}
+
+/// `~user` is another account's home: refused with a clear message, nothing is opened.
+#[test]
+fn remote_connect_ws_tilde_user_is_refused() {
+    let mut w = remote_world();
+    run_slash(&mut w.app, "/ws add ~alice/src");
+    assert_eq!(
+        palette_error(&w.app).as_deref(),
+        Some(
+            "~alice names another account's home, which server folders do not support; type the full path"
+        )
+    );
+    assert!(w.app.ws_job.is_none(), "nothing sent to the helper");
+    assert_eq!(roots(&w.app), [PathBuf::from("/home/bob/proj")]);
+    w.app.palette = None;
+    run_slash(&mut w.app, "/ws open ~alice");
+    assert!(palette_error(&w.app).is_some_and(|e| e.starts_with("~alice ")));
+    assert_eq!(roots(&w.app), [PathBuf::from("/home/bob/proj")]);
+}
