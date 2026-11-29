@@ -1297,8 +1297,9 @@ pub fn answer_new(app: &mut App, widget: DialogWidget, dir: PathBuf, folder: boo
     let fs = app.fs();
     let p = path.clone();
     let what = op_job(app);
-    crate::place_jobs::run(
+    crate::place_jobs::run_paths(
         app,
+        vec![path.clone()],
         what,
         move || {
             if folder {
@@ -1458,8 +1459,9 @@ pub fn rename_then<R: 'static>(
     let fs = app.fs();
     let (f, t) = (from.clone(), to.clone());
     let what = op_job(app);
-    crate::place_jobs::run(
+    crate::place_jobs::run_paths(
         app,
+        vec![from.clone(), to.clone()],
         what,
         move || fs.rename(&f, &t),
         move |app, r, when| {
@@ -1705,8 +1707,12 @@ fn paste(app: &mut App, _: CmdArgs) -> CmdResult {
     let fs = app.fs();
     let d = dest.clone();
     let what = op_job(app);
-    crate::place_jobs::run(
+    // The copies read their sources and land in `dest`.
+    let mut keys: Vec<PathBuf> = items.iter().map(|(from, _)| from.clone()).collect();
+    keys.push(dest.clone());
+    crate::place_jobs::run_paths(
         app,
+        keys,
         what,
         move || {
             items
@@ -1843,8 +1849,19 @@ fn move_and_finish(
     let d = dest.clone();
     let check = reopen.is_some();
     let what = op_job(app);
-    crate::place_jobs::run(
+    // Each moved path and the name it takes in `dest`.
+    let keys = todo
+        .iter()
+        .flat_map(|from| {
+            [
+                from.clone(),
+                dest.join(from.file_name().unwrap_or_default()),
+            ]
+        })
+        .collect();
+    crate::place_jobs::run_paths(
         app,
+        keys,
         what,
         move || {
             if check && !fs.is_dir(&d) {
@@ -2097,8 +2114,9 @@ pub fn answer_trash(app: &mut App, paths: &[PathBuf]) {
         // Permanent, after "Delete permanently on {host}?" (D35), on a place job (D93).
         let fs = app.fs();
         let what = op_job(app);
-        crate::place_jobs::run(
+        crate::place_jobs::run_paths(
             app,
+            checked.clone(),
             what,
             move || fs.delete(&checked),
             move |app, results, _| finish_trash(app, results, errors, kept, host, &snap),
