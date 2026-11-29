@@ -4,8 +4,10 @@
 //! Threads: one reader (decodes client frames, bounded queue to the loop), one writer (drains the
 //! interactive queue before the bulk queue), the loop on the caller's thread, and one thread per
 //! request. A drop — stdin EOF, hangup, `silence` without a client frame, a protocol error, or a
-//! client that stopped reading — cancels every non-PTY stream, hands the children to `procs`
-//! (stop reading, wait `grace` while any live, clean up) and returns (D32, SEC-R20).
+//! client that stopped reading — cancels every non-PTY stream, waits (at most `write_wait`) for
+//! the running saves, hands the children to `procs` (stop reading, wait `grace` while any live,
+//! clean up) and returns (D32, SEC-R20). `main` exits the process when `serve` returns, which
+//! kills every handler thread: a save must have removed its temp or done its rename by then.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{Read, Write};
@@ -24,7 +26,7 @@ use vr_proto::msg::{ClientMsg, Request, Response, RpcError, ServerMsg};
 use crate::dispatch::{self, Ctx, Inbound, Lane, SendError, Stream, StreamShared};
 use crate::limits::{
     BULK_QUEUE_MAX, FLUSH_WAIT, GRACE, INBOX_FRAMES, INPUT_BUDGET, INTERACTIVE_QUEUE_MAX, MAX_FILE,
-    MAX_GAPS, MAX_STREAMS, READER_QUEUE, SILENCE, WRITE_MIN_CHUNK,
+    MAX_GAPS, MAX_STREAMS, READER_QUEUE, SILENCE, WRITE_MIN_CHUNK, WRITE_WAIT,
 };
 use crate::log::{Log, proto_kind};
 use crate::{hello, procs};
@@ -41,6 +43,8 @@ pub struct ServeOptions {
     pub log: Log,
     /// A message here (SIGHUP in `main`) is a drop.
     pub hangup: Option<Receiver<()>>,
+    /// Longest wait at the end of the connection for running saves (10 s).
+    pub write_wait: Duration,
     /// Testkit only: absolute server paths resolve beneath this directory.
     #[cfg(feature = "testkit")]
     pub fs_prefix: Option<PathBuf>,
@@ -54,6 +58,7 @@ impl Default for ServeOptions {
             install_dir: None,
             log: Log::off(),
             hangup: None,
+            write_wait: WRITE_WAIT,
             #[cfg(feature = "testkit")]
             fs_prefix: None,
         }
@@ -65,6 +70,7 @@ impl std::fmt::Debug for ServeOptions {
         f.debug_struct("ServeOptions")
             .field("grace", &self.grace)
             .field("silence", &self.silence)
+            .field("write_wait", &self.write_wait)
             .field("install_dir", &self.install_dir.is_some())
             .field("log", &self.log)
             .finish_non_exhaustive()
@@ -679,6 +685,7 @@ where
         input_cap: caps.input,
         hello_done: false,
         install_dir: opts.install_dir.clone(),
+        saves: Arc::new(Saves::default()),
     };
     let exit = conn.run(&rx, opts.silence);
     match exit {
@@ -688,6 +695,9 @@ where
             procs::cleanup(&ctx);
             out.finish(id, Ok(Response::Ok));
             out.flush_and_close(FLUSH_WAIT);
+            // After the answer: a save stuck on a hung disk must not hold it past the client's
+            // Shutdown deadline. The cancelled saves only remove their temp files.
+            conn.saves.wait_idle(opts.write_wait, &log);
             End::Shutdown
         }
         Exit::Drop(why) => {
@@ -702,11 +712,31 @@ where
                 out.close();
             }
             procs::stop_reading(&ctx);
-            wait_grace(|| procs::live(&ctx), opts.grace);
+            wait_saves_then_grace(
+                &conn.saves,
+                opts.write_wait,
+                || procs::live(&ctx),
+                opts.grace,
+                &log,
+            );
             procs::cleanup(&ctx);
             End::Dropped(why)
         }
     }
+}
+
+/// The end of a dropped connection: running saves get up to `write_wait`, live children up to
+/// `grace`, both counted from the same instant, so the exit takes at most the longer of the two.
+fn wait_saves_then_grace(
+    saves: &Saves,
+    write_wait: Duration,
+    live: impl Fn() -> usize,
+    grace: Duration,
+    log: &Log,
+) {
+    let start = Instant::now();
+    saves.wait_idle(write_wait, log);
+    wait_grace(live, grace.saturating_sub(start.elapsed()));
 }
 
 /// Waits up to `grace` while `live()` reports children, checking at least once a second.
@@ -718,6 +748,50 @@ pub(crate) fn wait_grace(live: impl Fn() -> usize, grace: Duration) {
             return;
         }
         thread::sleep(left.min(Duration::from_secs(1)));
+    }
+}
+
+/// Count of Write handlers still running, for the end of the connection to wait on (R30-F1).
+#[derive(Default)]
+struct Saves {
+    running: Mutex<usize>,
+    idle: Condvar,
+}
+
+impl Saves {
+    fn lock(&self) -> MutexGuard<'_, usize> {
+        self.running.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Counts one save until the returned guard drops, which happens when its handler thread is
+    /// done (or never started), so after its temp file is gone or renamed.
+    fn begin(self: &Arc<Self>) -> SaveRunning {
+        *self.lock() += 1;
+        SaveRunning(Arc::clone(self))
+    }
+
+    /// Waits at most `bound` for every running save to end; returns at once when none runs.
+    fn wait_idle(&self, bound: Duration, log: &Log) {
+        let n = self.lock();
+        let (n, _) = self
+            .idle
+            .wait_timeout_while(n, bound, |n| *n > 0)
+            .unwrap_or_else(|e| e.into_inner());
+        if *n > 0 {
+            log.event("saves_left", 0, *n as u64);
+        }
+    }
+}
+
+struct SaveRunning(Arc<Saves>);
+
+impl Drop for SaveRunning {
+    fn drop(&mut self) {
+        let mut n = self.0.lock();
+        *n = n.saturating_sub(1);
+        if *n == 0 {
+            self.0.idle.notify_all();
+        }
     }
 }
 
@@ -734,6 +808,8 @@ struct Conn {
     input_cap: usize,
     hello_done: bool,
     install_dir: Option<PathBuf>,
+    /// Write handlers still running; the end of the connection waits for them.
+    saves: Arc<Saves>,
 }
 
 type Step = Result<(), Exit>;
@@ -778,9 +854,14 @@ impl Conn {
     /// Flags the streams to stop. A drop (`including_pty` false) spares PTYs, which outlive it until
     /// the grace ends, and Writes past End, which complete; a Shutdown stops every stream.
     fn cancel_streams(&mut self, including_pty: bool) {
-        for e in self.streams.values() {
+        for e in self.streams.values_mut() {
             if including_pty || !(e.shared.pty || e.write_ended()) {
                 e.shared.cancel.store(true, Ordering::Release);
+                // A save waiting for upload data sees the closed queue at once instead of at its
+                // next look at the flag; frames already queued (an End among them) still arrive.
+                if let InputRule::Write { tx, .. } = &mut e.input {
+                    *tx = None;
+                }
             }
         }
     }
@@ -1034,11 +1115,16 @@ impl Conn {
         );
         let ctx = Arc::clone(&self.ctx);
         let handler = Arc::clone(&self.handler);
+        let save = matches!(req, Request::Write { .. }).then(|| self.saves.begin());
         // If the thread cannot start, the closure (and the Stream in it) is dropped here, which
         // answers the stream with an error.
         let _ = thread::Builder::new()
             .name("vr-server-req".into())
-            .spawn(move || handler(&ctx, s, req));
+            .spawn(move || {
+                // Dropped after the handler returned, so after its temp file is gone or renamed.
+                let _save = save;
+                handler(&ctx, s, req)
+            });
     }
 }
 
@@ -1780,6 +1866,53 @@ mod tests {
         );
     }
 
+    #[test]
+    fn conn_saves_wait_idle_returns_when_the_last_save_ends_or_at_the_bound() {
+        let saves = Arc::new(Saves::default());
+        let log = Log::default();
+        let t0 = Instant::now();
+        saves.wait_idle(WAIT, &log);
+        assert!(
+            t0.elapsed() < Duration::from_millis(100),
+            "no save: no wait"
+        );
+
+        let (a, b) = (saves.begin(), saves.begin());
+        let t0 = Instant::now();
+        saves.wait_idle(Duration::from_millis(200), &log);
+        assert!(t0.elapsed() >= Duration::from_millis(200), "bounded wait");
+        drop(a);
+        let ender = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(100));
+            drop(b);
+        });
+        let t0 = Instant::now();
+        saves.wait_idle(WAIT, &log);
+        assert!(
+            t0.elapsed() < Duration::from_secs(5),
+            "woken by the last save"
+        );
+        assert_eq!(*saves.lock(), 0);
+        ender.join().expect("ender");
+    }
+
+    /// A stuck save and a child that never exits share one deadline: the drop ends at the longer
+    /// of `write_wait` and `grace`, not at their sum.
+    #[test]
+    fn conn_save_wait_and_grace_share_one_deadline() {
+        let log = Log::default();
+        let ms = Duration::from_millis;
+        for (write_wait, grace) in [(ms(600), ms(400)), (ms(400), ms(600))] {
+            let saves = Arc::new(Saves::default());
+            let _stuck = saves.begin();
+            let t0 = Instant::now();
+            wait_saves_then_grace(&saves, write_wait, || 1, grace, &log);
+            let took = t0.elapsed();
+            assert!(took >= ms(600), "returned early: {took:?}");
+            assert!(took < ms(900), "waits added up: {took:?}");
+        }
+    }
+
     /// A frame whose handling takes longer than `silence` (Hello creates and fsyncs the install id
     /// on the loop thread; on a host flushing gigabytes of dirty pages that took 1.5 s) must not
     /// count as client silence: the client can only answer once it has the reply.
@@ -1800,6 +1933,7 @@ mod tests {
             input_cap: Caps::default().input,
             hello_done: false,
             install_dir: None,
+            saves: Arc::new(Saves::default()),
         };
         let (tx, rx) = mpsc::sync_channel::<Input>(READER_QUEUE);
         let (done_tx, done) = mpsc::channel();
