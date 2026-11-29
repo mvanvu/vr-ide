@@ -8,7 +8,9 @@
 //!
 //! Which board: the store reads `.vr-team/workspace/` when `.vr-team/` exists, else (viewer only)
 //! the legacy `.ai-dev-team/workspace/` (`orch::LEGACY_STATE_DIR`, chosen by
-//! `store::team_name_for`); feature `main` (`02_tasks.md`).
+//! `store::team_name_for`). The boards there are listed on every read (`store::board_features`):
+//! the view opens `main` (`02_tasks.md`) when it exists, else the first board, and ←/→ step
+//! through the others when there are several (QC D2: a project with only `02_tasks-<f>.md`).
 //!
 //! Refresh: [`poll`] runs on the UI tick, at most once per [`POLL`], only while the view is
 //! shown. It reloads the viewer's store and redraws when the board changed. The revision alone
@@ -26,7 +28,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKi
 
 use crate::app::{App, Focus};
 use crate::orch::board::Board;
-use crate::orch::store::{Access, BoardStore, MAIN_FEATURE};
+use crate::orch::store::{self, Access, BoardStore, MAIN_FEATURE};
 
 /// Least time between two reads of the board files.
 pub const POLL: Duration = Duration::from_secs(1);
@@ -36,6 +38,9 @@ const ASK_MAX: usize = 2000;
 pub struct BoardTab {
     pub(crate) repo: PathBuf,
     store: Option<BoardStore>,
+    /// The board shown (its feature) and every board of the workspace, sorted.
+    pub feature: String,
+    pub features: Vec<String>,
     /// The last board read; `None` while there is none.
     pub board: Option<Board>,
     /// Why there is no board (the store's message), for the empty state.
@@ -84,6 +89,8 @@ impl BoardTab {
         let mut tab = BoardTab {
             repo,
             store: None,
+            feature: MAIN_FEATURE.to_owned(),
+            features: Vec::new(),
             board: None,
             error: None,
             scroll: 0,
@@ -105,6 +112,8 @@ impl BoardTab {
         BoardTab {
             repo,
             store: None,
+            feature: MAIN_FEATURE.to_owned(),
+            features: vec![MAIN_FEATURE.to_owned()],
             board: Some(board),
             error: None,
             scroll: 0,
@@ -121,8 +130,25 @@ impl BoardTab {
     /// Opens the store when there is none, else reloads it; true when what the view shows changed.
     fn read(&mut self, force: bool) -> bool {
         // place: local-only (the place table refuses `team.board` in a remote window)
+        let features = store::board_features(&self.repo);
+        if features != self.features {
+            self.features = features;
+            if !self.features.contains(&self.feature) {
+                // The board shown went away (or none was there): main, else the first one.
+                self.feature = if self.features.iter().any(|f| f == MAIN_FEATURE) {
+                    MAIN_FEATURE.to_owned()
+                } else {
+                    self.features
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| MAIN_FEATURE.to_owned())
+                };
+                self.store = None;
+                self.scroll = 0;
+            }
+        }
         if self.store.is_none() {
-            match BoardStore::open(&self.repo, MAIN_FEATURE, Access::ReadOnly) {
+            match BoardStore::open(&self.repo, &self.feature, Access::ReadOnly) {
                 Ok(s) => self.store = Some(s),
                 Err(e) => return self.set(None, Some(unread(&e))),
             }
@@ -153,6 +179,27 @@ impl BoardTab {
         self.error = error;
         let rows = self.board.as_ref().map_or(0, |b| b.rows.len());
         self.scroll = self.scroll.min(rows.saturating_sub(1));
+        true
+    }
+
+    /// Shows the next (`delta` 1) or previous (-1) board of the workspace; false when there is
+    /// only one.
+    pub(crate) fn step_board(&mut self, delta: isize) -> bool {
+        let n = self.features.len();
+        if n < 2 {
+            return false;
+        }
+        let at = self
+            .features
+            .iter()
+            .position(|f| *f == self.feature)
+            .unwrap_or(0);
+        let next = (at as isize + delta).rem_euclid(n as isize) as usize;
+        self.feature = self.features[next].clone();
+        self.store = None;
+        self.scroll = 0;
+        self.stamp = Default::default();
+        self.read(true);
         true
     }
 
@@ -294,6 +341,12 @@ pub fn handle_key(app: &mut App, key: &KeyEvent) -> bool {
             KeyCode::PageDown => tab.scroll_by(page),
             KeyCode::Home => tab.scroll_by(isize::MIN / 2),
             KeyCode::End => tab.scroll_by(isize::MAX / 2),
+            KeyCode::Left => {
+                tab.step_board(-1);
+            }
+            KeyCode::Right => {
+                tab.step_board(1);
+            }
             _ => {}
         }
     }

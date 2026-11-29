@@ -289,6 +289,15 @@ pub enum Role {
 pub struct CallCtx {
     pub role: Role,
     pub peer_pid: u32,
+    /// The grant (session) the connection authenticated as: every leader run has its own, so
+    /// two leaders, or a leader and the run that replaced it, never share a key (SEC-O12).
+    pub session: usize,
+}
+
+/// The ask and heavy budget key of the leader session `grant`: `leader:<grant>`. The server
+/// hands it to [`ServerConfig::on_end`] when that session ends.
+pub fn leader_key(grant: usize) -> String {
+    format!("leader:{grant}")
 }
 
 /// One team tool. `orch/tools.rs` implements and registers them.
@@ -358,7 +367,14 @@ pub struct ServerConfig {
     pub auth_timeout: Duration,
     pub events: Option<Sender<ServerEvent>>,
     pub procs: Arc<dyn ProcTable>,
+    /// Called with [`leader_key`] of a leader session that ended (its token revoked, or its
+    /// process found dead by [`McpServer::reap_dead_leaders`]), so its open question and
+    /// budgets go with it (SEC-O12). Called with no lock of the server held.
+    pub on_end: Option<SessionEnd>,
 }
+
+/// See [`ServerConfig::on_end`].
+pub type SessionEnd = Arc<dyn Fn(&str) + Send + Sync>;
 
 impl ServerConfig {
     pub fn new(dir: PathBuf, registry: Registry) -> ServerConfig {
@@ -369,6 +385,7 @@ impl ServerConfig {
             auth_timeout: AUTH_TIMEOUT,
             events: None,
             procs: Arc::new(LiveProcs),
+            on_end: None,
         }
     }
 }
@@ -390,8 +407,16 @@ struct Live {
     grant: Option<usize>,
 }
 
-/// The tree id of the leader's tree in [`Live::tree`] (worker trees use their session key).
-const LEADER_TREE: usize = usize::MAX;
+/// The slot of a process tree in [`Live::tree`]: a worker tree counts against its session
+/// key, a leader tree against its leader session's key (grant keys are unique across roles),
+/// so every leader has a budget of its own (review_P2-final L3). Leader roots are siblings
+/// (each the PTY child of its tab); in the nested case the oldest grant is counted.
+fn tree_slot(tree: &Tree) -> usize {
+    match tree {
+        Tree::Worker(k) => *k,
+        Tree::Leader(keys) => keys.iter().copied().min().unwrap_or(usize::MAX),
+    }
+}
 
 struct Shared {
     grants: Mutex<Vec<Grant>>,
@@ -409,6 +434,7 @@ struct Shared {
     next_conn: AtomicU64,
     live: Mutex<Vec<Live>>,
     overdue: Overdue,
+    on_end: Option<SessionEnd>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -548,6 +574,7 @@ impl McpServer {
             next_conn: AtomicU64::new(0),
             live: Mutex::new(Vec::new()),
             overdue: Arc::new(Mutex::new(HashMap::new())),
+            on_end: cfg.on_end,
         });
         let io_err = |e: io::Error| McpError::Io(path.clone(), e);
         listener.set_nonblocking(true).map_err(io_err)?;
@@ -608,20 +635,48 @@ impl McpServer {
     /// Ends the session: new connections with `token` are refused and its open connections are
     /// closed now.
     pub fn revoke(&self, token: &Token) {
+        self.end_where(|g| g.token.same(token));
+    }
+
+    /// Ends every bound leader session whose root process is gone (crashed, killed, or exited
+    /// while its tab stays open), as [`McpServer::revoke`] would: its open question must not
+    /// outlive it (review_P2-final M1). Returns how many ended.
+    pub fn reap_dead_leaders(&self) -> usize {
+        let procs = self.shared.procs.as_ref();
+        self.end_where(|g| {
+            g.role == Role::Leader
+                && g.root
+                    .is_some_and(|r| procs.stat(r.pid).is_none_or(|s| s.start != r.start))
+        })
+    }
+
+    /// Removes the grants `which` selects, closes their connections and reports the leader
+    /// sessions among them to [`ServerConfig::on_end`].
+    fn end_where(&self, which: impl Fn(&Grant) -> bool) -> usize {
+        // One test per grant: a leader whose process dies between two tests could otherwise be
+        // removed without being reported (review_P2-final re-check N1).
         let mut grants = lock(&self.shared.grants);
-        let keys: Vec<usize> = grants
-            .iter()
-            .filter(|g| g.token.same(token))
-            .map(|g| g.key)
-            .collect();
-        grants.retain(|g| !g.token.same(token));
+        let (gone, kept): (Vec<Grant>, Vec<Grant>) = std::mem::take(&mut *grants)
+            .into_iter()
+            .partition(|g| which(g));
+        *grants = kept;
         drop(grants);
+        let ended: Vec<(usize, bool)> = gone
+            .iter()
+            .map(|g| (g.key, g.role == Role::Leader))
+            .collect();
         self.shared.bound.notify_all();
         for l in lock(&self.shared.live).iter() {
-            if l.grant.is_some_and(|k| keys.contains(&k)) {
+            if l.grant.is_some_and(|k| ended.iter().any(|(e, _)| *e == k)) {
                 let _ = l.stream.shutdown(std::net::Shutdown::Both);
             }
         }
+        if let Some(f) = &self.shared.on_end {
+            for (k, _) in ended.iter().filter(|(_, leader)| *leader) {
+                f(&leader_key(*k));
+            }
+        }
+        ended.len()
     }
 }
 
@@ -748,11 +803,7 @@ fn admit(
 ) -> Result<(usize, Role), String> {
     let deadline = Instant::now() + shared.auth_timeout;
     let tree = shared.classify(p, deadline)?;
-    let tree_id = match &tree {
-        Tree::Worker(k) => *k,
-        Tree::Leader(_) => LEADER_TREE,
-    };
-    if !shared.take_tree_slot(id, tree_id) {
+    if !shared.take_tree_slot(id, tree_slot(&tree)) {
         return Err(LIMIT.into());
     }
     let line = read_auth_line(reader, deadline)?;
@@ -823,6 +874,7 @@ fn session_loop(
         ctx: CallCtx {
             role,
             peer_pid: pid,
+            session: key,
         },
     };
     let mut session = mcp_proto::Session::default();
@@ -1701,6 +1753,140 @@ mod tests {
         assert_eq!(reply, json!({ AUTH_KEY: "refused" }));
         assert_eq!(refused_reason(&f.events), LIMIT);
         drop(idle);
+    }
+
+    /// The test process as a child of fake root `parent` (FA or FB); everything else live.
+    struct Reparent(Mutex<u32>);
+    const FA: u32 = 4_194_301;
+    const FB: u32 = 4_194_302;
+
+    impl ProcTable for Reparent {
+        fn stat(&self, pid: u32) -> Option<peer::ProcStat> {
+            match pid {
+                FA | FB => Some(peer::ProcStat { ppid: 1, start: 7 }),
+                p if p == me() => LiveProcs.stat(p).map(|s| peer::ProcStat {
+                    ppid: *self.0.lock().unwrap(),
+                    ..s
+                }),
+                p => LiveProcs.stat(p),
+            }
+        }
+    }
+
+    #[test]
+    fn every_leader_has_a_connection_budget_of_its_own() {
+        // review_P2-final L3: leader A holding all its slots does not refuse leader B.
+        let procs = Arc::new(Reparent(Mutex::new(FA)));
+        let f = start_with(AUTH_TIMEOUT, procs.clone());
+        let a = f.server.issue(Role::Leader).unwrap();
+        let b = f.server.issue(Role::Leader).unwrap();
+        assert!(f.server.bind_root(&a, FA));
+        assert!(f.server.bind_root(&b, FB));
+        let idle: Vec<_> = (0..MAX_PER_TREE)
+            .map(|_| raw(f.server.socket_path()))
+            .collect();
+        let t0 = Instant::now();
+        while lock(&f.server.shared.live)
+            .iter()
+            .filter(|l| l.tree.is_some())
+            .count()
+            < MAX_PER_TREE
+        {
+            assert!(t0.elapsed() < Duration::from_secs(5));
+            thread::sleep(Duration::from_millis(5));
+        }
+        let (_, _, reply) = connect(f.server.socket_path(), &a.hex());
+        assert_eq!(reply, json!({ AUTH_KEY: "refused" }), "A is full");
+        assert_eq!(refused_reason(&f.events), LIMIT);
+        // The same process now inside B's tree only: B's budget is untouched.
+        *procs.0.lock().unwrap() = FB;
+        let (_, _, reply) = connect(f.server.socket_path(), &b.hex());
+        assert_eq!(reply, json!({ AUTH_KEY: "ok" }));
+        drop(idle);
+        assert_eq!(tree_slot(&Tree::Leader(vec![9, 4])), 4);
+        assert_eq!(tree_slot(&Tree::Worker(3)), 3);
+    }
+
+    #[test]
+    fn every_removed_leader_grant_is_reported_once_whatever_the_test_says_later() {
+        // Re-check N1: the predicate is asked once per grant. One that answers "no" first and
+        // "yes" later (a leader dying in between) neither loses its grant unreported nor is
+        // reported without losing it.
+        let tmp = tempfile::tempdir().unwrap();
+        let ended = Arc::new(Mutex::new(Vec::<String>::new()));
+        let mut cfg = ServerConfig::new(tmp.path().join("run"), registry());
+        let seen = ended.clone();
+        cfg.on_end = Some(Arc::new(move |k: &str| {
+            seen.lock().unwrap().push(k.to_owned())
+        }));
+        let server = McpServer::start(cfg).unwrap();
+        let a = server.issue(Role::Leader).unwrap();
+        let b = server.issue(Role::Leader).unwrap();
+        let asked = AtomicUsize::new(0);
+        // First answer per grant flips: no for the first grant asked, yes for the second; any
+        // later question about the same grant gets the opposite answer.
+        let n = server.end_where(|_| asked.fetch_add(1, Ordering::SeqCst) % 2 == 1);
+        assert_eq!(asked.load(Ordering::SeqCst), 2, "one question per grant");
+        assert_eq!(n, 1);
+        let left = lock(&server.shared.grants).len();
+        assert_eq!(left, 1);
+        // Grants are keyed 0 (a) and 1 (b) in issue order; the reported one is the removed one.
+        let (a_kept, b_kept) = (server.bind_root(&a, me()), server.bind_root(&b, me()));
+        assert!(a_kept ^ b_kept);
+        let gone = if a_kept { 1 } else { 0 };
+        assert_eq!(*ended.lock().unwrap(), [leader_key(gone)]);
+    }
+
+    #[test]
+    fn an_ended_leader_session_is_reported_on_revoke_and_when_its_process_dies() {
+        // review_P2-final M1: the tools drop that leader's question through `on_end`.
+        let tmp = tempfile::tempdir().unwrap();
+        let ended = Arc::new(Mutex::new(Vec::<String>::new()));
+        let mut cfg = ServerConfig::new(tmp.path().join("run"), registry());
+        let seen = ended.clone();
+        cfg.on_end = Some(Arc::new(move |k: &str| {
+            seen.lock().unwrap().push(k.to_owned())
+        }));
+        let server = McpServer::start(cfg).unwrap();
+        let key_of = |t: &Token| {
+            lock(&server.shared.grants)
+                .iter()
+                .find(|g| g.token.same(t))
+                .map(|g| g.key)
+                .unwrap()
+        };
+        let live = server.issue(Role::Leader).unwrap();
+        assert!(server.bind_root(&live, me()));
+        let worker = server
+            .issue(Role::Worker {
+                task_id: "T1".into(),
+                worktree: tmp.path().into(),
+                agent: Agent::Developer,
+            })
+            .unwrap();
+        let gone = server.issue(Role::Leader).unwrap();
+        let (k_live, k_gone) = (key_of(&live), key_of(&gone));
+        server.revoke(&worker);
+        assert!(
+            ended.lock().unwrap().is_empty(),
+            "workers end through their supervisor"
+        );
+        // An unbound grant and a live leader are not reaped.
+        assert_eq!(server.reap_dead_leaders(), 0);
+        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+        assert!(server.bind_root(&gone, child.id()));
+        assert_eq!(server.reap_dead_leaders(), 0);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(server.reap_dead_leaders(), 1);
+        assert_eq!(*ended.lock().unwrap(), [leader_key(k_gone)]);
+        assert!(!server.bind_root(&gone, me()), "its token is gone");
+        server.revoke(&live);
+        assert_eq!(
+            *ended.lock().unwrap(),
+            [leader_key(k_gone), leader_key(k_live)]
+        );
+        assert_ne!(k_gone, k_live);
     }
 
     #[test]

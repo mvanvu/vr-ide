@@ -46,7 +46,7 @@ use serde_json::{Value, json};
 use super::board::valid_id;
 use super::lifecycle::{self, Started};
 use super::mcp::{self, McpServer, Role, Token};
-use super::tools::session_key;
+use super::tools::worker_key;
 use super::watchdog::{Shimmed, SpawnOpts, Tracker, Watchdog};
 use crate::ai::{spawn, team};
 
@@ -237,7 +237,7 @@ impl WorkerSpec {
 
     /// The key of its ask and heavy budgets (`worker:<task>:<agent>`), the same the tools use.
     pub fn session_key(&self) -> String {
-        session_key(&self.role())
+        worker_key(&self.task_id, self.agent)
     }
 }
 
@@ -615,10 +615,13 @@ fn remove_run_file(dir: &Path, name: &str) {
     }
 }
 
+/// `worker-<vr-ide pid>-<session>.{mcp,settings}.json`: the pid lets a later start remove the
+/// files of a vr-ide that died before its supervisors could (QC D4, `runtime::sweep_run_dir`).
 fn run_file_names(session: &SessionId) -> [String; 2] {
+    let pid = std::process::id();
     [
-        format!("worker-{}.mcp.json", session.as_str()),
-        format!("worker-{}.settings.json", session.as_str()),
+        format!("worker-{pid}-{}.mcp.json", session.as_str()),
+        format!("worker-{pid}-{}.settings.json", session.as_str()),
     ]
 }
 
@@ -1362,10 +1365,10 @@ esac
             "--agent",
             "vr-team:developer",
             "--mcp-config",
-            &format!("{run}/worker-{id}.mcp.json"),
+            &format!("{run}/worker-{}-{id}.mcp.json", std::process::id()),
             "--strict-mcp-config",
             "--settings",
-            &format!("{run}/worker-{id}.settings.json"),
+            &format!("{run}/worker-{}-{id}.settings.json", std::process::id()),
             "--setting-sources=",
             "--permission-prompts",
             "none",

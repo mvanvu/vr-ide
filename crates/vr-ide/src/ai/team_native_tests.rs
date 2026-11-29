@@ -603,3 +603,56 @@ fn team_start_automatic_switch_at_a_limit_reissues_the_token() {
     assert!(e.revoked(&old));
     assert_eq!(e.configs(), [e.grant(0).config().to_path_buf()]);
 }
+
+/// review_P2-final M3: the runtime that issued a running native leader's grant stops (the first
+/// root changed and changed back, the window turned remote): the leader's token died with that
+/// server. Its grant is retired (config gone, token unknown to the new server), one notice
+/// tells the user to restart the leader, and that restart gets a fresh grant from the runtime
+/// running now.
+#[test]
+fn team_start_runtime_restart_retires_native_grants_with_one_notice() {
+    let mut e = Env::new(true);
+    super::start(&mut e.app, "").unwrap();
+    e.settle();
+    e.starts(1);
+    let (old, old_cfg) = (
+        e.grant(0).token().clone(),
+        e.grant(0).config().to_path_buf(),
+    );
+    let first = e.app.orch.get().unwrap().serial();
+    // The runtime stops (what a root change does) and the next passes start a new one.
+    e.app.orch.stop();
+    e.step();
+    let deadline = Instant::now() + WAIT;
+    while !e.app.orch.orchestrates(e.d.path()) {
+        assert!(Instant::now() < deadline, "the runtime never started again");
+        e.step();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_ne!(e.app.orch.get().unwrap().serial(), first);
+    assert!(e.app.ai.sessions[0].team_grant.is_none(), "grant retired");
+    assert!(!old_cfg.exists(), "its config is gone");
+    assert!(
+        e.revoked(&old),
+        "the new server does not know the old token"
+    );
+    let restarted = |e: &Env| {
+        e.team_notices()
+            .iter()
+            .filter(|n| n.contains("team tools restarted"))
+            .count()
+    };
+    assert_eq!(restarted(&e), 1, "{:?}", e.team_notices());
+    e.step();
+    e.step();
+    assert_eq!(restarted(&e), 1, "one notice only");
+    // The user ends the leader and restarts it: native again, on the new runtime.
+    e.end(0);
+    press(&mut e.app, KeyCode::Enter);
+    e.settle();
+    let l = e.starts(2);
+    let g = e.grant(0);
+    assert!(g.bound);
+    assert_native(&e, &l[1], g.token(), g.config());
+    assert_eq!(restarted(&e), 1);
+}

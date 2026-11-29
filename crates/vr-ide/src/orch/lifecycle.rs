@@ -599,9 +599,14 @@ fn startable(board: &Board, id: &str) -> Result<usize> {
         return refuse(format!("{id} already has its worktree {wt}"));
     }
     match row.status_kind() {
-        Some(Status::Queued | Status::Waiting | Status::Paused | Status::Blocked | Status::Fix) => {
-            Ok(index)
-        }
+        Some(
+            Status::Queued
+            | Status::Waiting
+            | Status::Paused
+            | Status::Blocked
+            | Status::Stalled
+            | Status::Fix,
+        ) => Ok(index),
         _ => refuse(format!("{id} is {:?}, not a row to start", row.status)),
     }
 }
