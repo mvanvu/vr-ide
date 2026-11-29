@@ -33,6 +33,10 @@ fn main() -> Result<()> {
     if let Some((report, payload)) = cli::ai_codex_notify(&args) {
         std::process::exit(vr_ide::ai::usage::run_codex_notify(&report, &payload));
     }
+    // The supervision shim vr-ide puts in front of heavy and worker children (SEC-O8).
+    if let Some(rest) = cli::orch_shim(&args) {
+        std::process::exit(vr_ide::orch::shim::main(rest));
+    }
     // The team MCP bridge claude runs as its `vr-ide-team` server: stdio relayed to the socket.
     if let Some(socket) = cli::mcp_bridge(&args) {
         std::process::exit(vr_ide::orch::mcp::bridge_main(&socket));

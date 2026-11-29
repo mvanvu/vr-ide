@@ -8,7 +8,7 @@ license.workspace = true
 default = ["window"]
 # The native window (vr-window: winit + softbuffer, no GTK); without it, or without a display, or
 # with `--tui`, vr-ide runs in the terminal.
-window = ["dep:vr-window", "dep:signal-hook"]
+window = ["dep:vr-window"]
 
 [dependencies]
 vr-core.workspace = true
@@ -38,7 +38,8 @@ tracing.workspace = true
 vr-window = { workspace = true, optional = true }
 
 [target.'cfg(unix)'.dependencies]
-signal-hook = { workspace = true, optional = true }
+# The window's signal flags, and the orchestrator shim's SIGTERM handler (orch/shim.rs).
+signal-hook = { workspace = true }
 
 [build-dependencies]
 # The team tree's manifest hash (plan team §2); already in the lock for vr-server and vr-remote.

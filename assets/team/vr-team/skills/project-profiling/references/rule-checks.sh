@@ -30,6 +30,12 @@
 #   task-base <id>          not a check: records the tree as it is now (tracked + untracked, ignored files and
 #                           .vr-team/ left out) as the start of task <id>, in .vr-team/workspace/.task-base/;
 #                           uses a copy of the index, so the real index and the working tree are untouched
+#   resolve [dir]           not a check: Phase 0 in one call: migrate-state, creates .vr-team/workspace, completes
+#                           .vr-team/.gitignore, tracked-media --fix, env-drift, stray-team-files, then prints
+#                           TEAM_BIN= / TEAM_STATE= / TEAM_WS= / TEAM_TOOLS= / REPO= (absolute) and a `plugin` line
+#   restore-team-file <worktree> <path>
+#                           not a check: resets a team file of a task worktree to the main tree's HEAD content (deletes
+#                           it when the main HEAD lacks it); verdict gate 28
 #   task-diff <id> [git diff options] [-- paths]
 #   agent-context [project dir] [minutes]
 #                           COST-16   context size (input + cache tokens of the last turn) and turn count of every
@@ -806,6 +812,85 @@ notes_table() {
     }' "$notes"
 }
 
+resolve() {
+  # Phase 0 path resolution in one call (the leader runs no shell snippet): migrates the old state folder, creates
+  # the workspace, completes .vr-team/.gitignore, untracks tracked media, then prints the absolute values every later
+  # command and brief uses. [dir] is any folder of the project (default: the current directory).
+  local dir="${1:-.}" common root bin plugin ver hash line rc p
+  [ -d "$dir" ] || { echo "usage: $0 resolve [dir]: no such directory $dir" >&2; return 64; }
+  common=$(git -C "$dir" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)
+  if [ -n "$common" ]; then root=$(dirname "$common"); else root=$(cd "$dir" && pwd -P); fi
+  bin=$(cd "$(dirname "$0")" && pwd -P)
+  if [ -L "$root/.vr-team" ] || [ -L "$root/.vr-team/.gitignore" ]; then
+    echo "STOP: $root/.vr-team or its .gitignore is a link; resolve writes through no link — ask the user" >&2
+    return 1
+  fi
+  migrate_state "$root" || {
+    rc=$?
+    echo "STOP: migrate-state above says why; ask the user before going on (never merge two state folders)" >&2
+    return "$rc"
+  }
+  mkdir -p "$root/.vr-team/workspace" || return 2
+  for p in '**/qa-artifacts/' '**/sheets/' '**/*.png' '**/*.jpg' '**/*.jpeg' '**/*.webp' '**/*.gif' '**/*.mp4' '**/*.webm' '/local.md' '**/.task-base/'; do
+    grep -qxF "$p" "$root/.vr-team/.gitignore" 2>/dev/null || printf '%s\n' "$p" >> "$root/.vr-team/.gitignore"
+  done
+  ( cd "$root" && check_tracked_media --fix )
+  ( cd "$root" && env_drift )
+  ( cd "$root" && stray_team_files )
+  plugin=$(cd "$bin/../../.." && pwd -P)
+  ver=$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$plugin/.claude-plugin/plugin.json" 2>/dev/null | head -n 1)
+  hash=$(basename "$(dirname "$plugin")")
+  case "$plugin" in */team/*/vr-team) line="plugin vr-team ${ver:-?} hash $hash" ;; *) line="plugin vr-team ${ver:-?} checkout $plugin" ;; esac
+  echo "TEAM_BIN=$bin"
+  echo "TEAM_STATE=$root/.vr-team"
+  echo "TEAM_WS=$root/.vr-team/workspace"
+  echo "TEAM_TOOLS=${XDG_STATE_HOME:-$HOME/.local/state}/ai-dev-team/qa-tools"
+  echo "REPO=$root"
+  echo "$line"
+  return 0
+}
+
+restore_team_file() {
+  # Verdict gate 28: resets one team file of a task worktree to the main tree's HEAD content (a file the main HEAD
+  # lacks is deleted); the leader has moved its content into the main tree first. Replaces a shell redirect.
+  local wt="${1:-}" path="${2:-}" main
+  case "$path" in
+    .vr-team/*|.ai-dev-team/*) ;;
+    *) echo "usage: $0 restore-team-file <worktree> <path under .vr-team/>" >&2; return 64 ;;
+  esac
+  case "/$path/" in */../*|*/./*|*//*) echo "restore-team-file: no .., . or empty part in the path" >&2; return 64 ;; esac
+  [ -n "$wt" ] && git -C "$wt" rev-parse --git-dir >/dev/null 2>&1 ||
+    { echo "usage: $0 restore-team-file <worktree> <path>" >&2; return 64; }
+  wt=$(cd "$wt" && pwd -P) || return 64
+  [ "$(git -C "$wt" rev-parse --show-toplevel 2>/dev/null)" = "$wt" ] ||
+    { echo "restore-team-file: $wt is not the top folder of a worktree" >&2; return 64; }
+  main=$(git -C "$wt" worktree list --porcelain | awk 'NR == 1 { sub(/^worktree /, ""); print; exit }')
+  main=$(cd "$main" && pwd -P) || return 64
+  [ "$main" != "$wt" ] || { echo "restore-team-file: $wt is the main tree, not a task worktree" >&2; return 64; }
+  # no link in any part of the path, parents included, and the result stays inside the worktree's team folder
+  local cur="$wt" part rest="$path"
+  while [ -n "$rest" ]; do
+    part=${rest%%/*}
+    if [ "$part" = "$rest" ]; then rest=""; else rest=${rest#*/}; fi
+    cur="$cur/$part"
+    [ ! -L "$cur" ] || { echo "restore-team-file: $cur is a link; refused" >&2; return 64; }
+  done
+  if [ -d "$(dirname "$wt/$path")" ]; then
+    case "$(cd "$(dirname "$wt/$path")" && pwd -P)/" in
+      "$wt/.vr-team/"*|"$wt/.ai-dev-team/"*) ;;
+      *) echo "restore-team-file: $path does not resolve inside the worktree's team folder" >&2; return 64 ;;
+    esac
+  fi
+  if git -C "$main" cat-file -e "HEAD:$path" 2>/dev/null; then
+    mkdir -p "$(dirname "$wt/$path")" || return 2
+    git -C "$main" show "HEAD:$path" > "$wt/$path" || return 2
+    echo "restore-team-file: $path reset to the main tree's HEAD content"
+  else
+    rm -f -- "$wt/$path" || return 2
+    echo "restore-team-file: $path removed (the main tree's HEAD has none)"
+  fi
+}
+
 case "$check" in
   arch) check_arch ${@+"$@"} ;;
   notes-table) notes_table ${@+"$@"} ;;
@@ -830,6 +915,8 @@ case "$check" in
   worktree-base) worktree_base ${@+"$@"} ;;
   worktree-team-files) worktree_team_files ${@+"$@"} ;;
   migrate-state) migrate_state ${@+"$@"} ;;
+  resolve) resolve ${@+"$@"} ;;
+  restore-team-file) restore_team_file ${@+"$@"} ;;
   all)
     status=0
     check_arch || status=1
