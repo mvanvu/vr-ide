@@ -1,12 +1,13 @@
-//! R34: source audit of local disk and process calls in vr-ide (SEC-R8, AC-R17, plan "Missed
+//! R34/R35: source audit of local disk and process calls in vr-ide (SEC-R8, AC-R17, plan "Missed
 //! local path" layer 4). A remote window must reach the disk only through `App::fs()` and the
 //! fenced entry points of the lower crates; a direct `std::fs` call in vr-ide is caught here, not
 //! at run time. Every test name starts with `place_audit`.
 //!
-//! Ratchet: each non-test source file may hold at most its [`BASELINE`] count of audited lines
-//! (a file without a row: none). Counts may only go down; R35 switches the audit to strict (every
-//! count zero). A line is exempt when the file is on [`LOCAL_STATE`] (vr-ide's own state, each
-//! with a runtime check of its own) or when it carries one of the [`MARKERS`].
+//! Strict (R35): no audited line may stand unmarked. A line is allowed only when its file is on
+//! [`LOCAL_STATE`] (vr-ide's own state, each with a runtime check of its own) or when its `//`
+//! comment carries one of the [`MARKERS`]; every marked line is a reviewed exception, counted
+//! exactly per file in [`MARKED`]. An import that hides a call from the scanner (a single
+//! `std::fs` function, a renamed `std::process` item) is refused even when marked.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -53,6 +54,11 @@ const LOCAL_STATE: &[&str] = &[
     "ai/usage.rs",
     "ai/limits.rs",
     "ai/history.rs",
+    // Local AI change capture (D8): its store under `state_dir()/ai/` and the walk of a local
+    // session's folder. Started only after `spawn`'s remote branch returned (R25: a server
+    // session has no capture), refused as `ai.changes` / `ai.keep` / `ai.revert` (LocalOnly);
+    // runtime check: the remote AI start in tests/remote_guard.rs leaves `changes` empty.
+    "ai/changes.rs",
     // The team copy under `<state>/team` (fd-based, its own root checks, SEC-T1/T2) and the
     // build-time walk of `assets/team` (compiled into build.rs and tests only).
     "ai/team.rs",
@@ -74,28 +80,28 @@ const LOCAL_STATE: &[&str] = &[
     "orch/shim.rs",
 ];
 
-/// A line whose `//` comment (never a string literal) carries one of these says why its local
-/// call is safe in a remote window: it touches vr-ide's own state, it goes through a fenced
-/// entry point, or the command guard keeps a remote window from reaching it.
+/// A line whose `//` comment (never a string literal), or the comment block right above it,
+/// carries one of these says why its local call is safe in a remote window: it touches
+/// vr-ide's own state, it goes through a fenced entry point, or the command guard keeps a
+/// remote window from reaching it.
 const MARKERS: &[&str] = &[
     "// place: local-state",
     "// place: fenced",
     "// place: guarded",
 ];
 
-/// Audited lines per file (path beneath `src/`) when the audit was added (R34). A count may only
-/// go down: lower it in the same change that removes or marks a line.
-const BASELINE: &[(&str, usize)] = &[
-    ("ai/changes.rs", 105),
+/// Marked lines per file (path beneath `src/`), exactly. A marker is a reviewed exception, so a
+/// new one needs a row change here too, and a removed one lowers its row.
+const MARKED: &[(&str, usize)] = &[
     ("ai/mod.rs", 4),
-    ("ai/picker.rs", 2),
+    ("ai/picker.rs", 1),
     ("ai/restore.rs", 2),
     ("ai/review.rs", 1),
-    ("ai/spawn.rs", 3),
+    ("ai/spawn.rs", 2),
     ("app.rs", 2),
     ("app_workspace.rs", 3),
     ("commands/completion.rs", 1),
-    ("commands/explorer.rs", 11),
+    ("commands/explorer.rs", 9),
     ("commands/file.rs", 4),
     ("commands/search.rs", 5),
     ("commands/slash.rs", 10),
@@ -103,21 +109,26 @@ const BASELINE: &[(&str, usize)] = &[
     ("commands/terminal.rs", 4),
     ("folder_picker.rs", 5),
     ("git.rs", 5),
-    ("ui/ai_changes.rs", 1),
-    ("workspace.rs", 7),
-];
-
-/// Marked lines per file (path beneath `src/`). A marker is a reviewed exception, so a new one
-/// needs a row change here too; counts may only go down, like [`BASELINE`].
-const MARKED: &[(&str, usize)] = &[
-    ("git.rs", 2),
     // local-only (SEC-O13)
     ("orch/mcp.rs", 1),
     // local-only (SEC-O13)
     ("orch/peer.rs", 1),
     // local-only (SEC-O13)
     ("orch/tools.rs", 1),
+    ("ui/ai_changes.rs", 1),
+    ("workspace.rs", 7),
 ];
+
+/// Unmarked lines in a file another running task owns, reviewed as safe and waiting for their
+/// marker: `(file, the line's trimmed text, owner, why it is safe)`. Each row must match exactly
+/// one unmarked line, so it goes in the change that marks the line.
+const DEFERRED: &[(&str, &str, &str, &str)] = &[];
+
+fn deferred(rel: &str, h: &Hit) -> bool {
+    DEFERRED
+        .iter()
+        .any(|(f, text, _, _)| *f == rel && h.text == *text)
+}
 
 /// One audited line.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -249,27 +260,53 @@ fn code_of(line: &str, carry: &mut Carry) -> (String, String) {
 
 /// `pattern` in `code` where it starts a path segment: `fs::` in `vr_fs::` or `self.fs::` is
 /// another name, so the character before must not continue an identifier. `vr_remote::fs::` is
-/// the server's file system (every call goes through the helper), never the local disk.
+/// the server's file system (every call goes through the helper), never the local disk. A
+/// trait of `std::os::unix::fs` (`MetadataExt`, `PermissionsExt`) calls nothing; its functions
+/// (`symlink`) do.
 fn has(code: &str, pattern: &str) -> bool {
     let ident = |c: char| c.is_alphanumeric() || c == '_';
     code.match_indices(pattern).any(|(at, _)| {
+        let rest = &code[at + pattern.len()..];
+        let traits = match rest.strip_prefix('{') {
+            Some(list) => list
+                .split('}')
+                .next()
+                .unwrap_or("")
+                .split(',')
+                .map(str::trim)
+                .all(|w| w.chars().next().is_some_and(char::is_uppercase)),
+            None => rest.chars().next().is_some_and(char::is_uppercase),
+        };
+        let unix_trait = pattern == "fs::" && code[..at].ends_with("unix::") && traits;
         !matches!(pattern, "fs::" | "File::")
             || (code[..at].chars().next_back().is_none_or(|c| !ident(c))
-                && !(pattern == "fs::" && code[..at].ends_with("vr_remote::")))
+                && !(pattern == "fs::" && code[..at].ends_with("vr_remote::"))
+                && !unix_trait)
     })
 }
 
 /// The audited lines of one source file (comments, literals and `#[cfg(test)]` items skipped);
-/// a line whose `//` comment carries one of the [`MARKERS`] comes back with `marked` set.
+/// a line whose `//` comment, or the comment block right above it, carries one of the
+/// [`MARKERS`] comes back with `marked` set.
 fn scan(src: &str) -> Vec<Hit> {
     let mut hits = Vec::new();
     let mut carry = Carry::Code;
     // Brace depth of the `#[cfg(test)]` item being skipped, once its first `{` is seen.
     let mut test_item: Option<i64> = None;
     let mut pending_test = false;
+    // A marker in the comment block right above a line covers that line (rustfmt moves a
+    // trailing comment off a line that ends in `{`).
+    let mut above = false;
     for (n, line) in src.lines().enumerate() {
         let (code, comment) = code_of(line, &mut carry);
         let trimmed = code.trim();
+        let marker_here = MARKERS.iter().any(|m| comment.contains(m));
+        if trimmed.is_empty() {
+            // A blank line ends the block; a comment line keeps it going.
+            above = !comment.is_empty() && (above || marker_here);
+            continue;
+        }
+        let marked = marker_here || std::mem::take(&mut above);
         if test_item.is_none() && !pending_test && trimmed.starts_with("#[cfg(test)]") {
             pending_test = true;
             let rest = trimmed.trim_start_matches("#[cfg(test)]").trim();
@@ -312,7 +349,7 @@ fn scan(src: &str) -> Vec<Hit> {
                 line: n + 1,
                 pattern,
                 text: line.trim().to_string(),
-                marked: MARKERS.iter().any(|m| comment.contains(m)),
+                marked,
             });
         }
     }
@@ -379,72 +416,174 @@ fn audit() -> BTreeMap<String, Vec<Hit>> {
         .collect()
 }
 
-/// The table as it would be pasted into [`BASELINE`] (`marked` false) or [`MARKED`].
-fn table(found: &BTreeMap<String, Vec<Hit>>, marked: bool) -> String {
+/// The table as it would be pasted into [`MARKED`].
+fn table(found: &BTreeMap<String, Vec<Hit>>) -> String {
     found
         .iter()
-        .map(|(rel, hits)| (rel, hits.iter().filter(|h| h.marked == marked).count()))
+        .map(|(rel, hits)| (rel, hits.iter().filter(|h| h.marked).count()))
         .filter(|(_, n)| *n > 0)
         .map(|(rel, n)| format!("    (\"{rel}\", {n}),\n"))
         .collect()
 }
 
-/// Files whose `marked` (or unmarked) lines exceed their row in `rows`, with those lines.
-fn above(found: &BTreeMap<String, Vec<Hit>>, rows: &[(&str, usize)], marked: bool) -> Vec<String> {
-    let mut over = Vec::new();
-    for (rel, hits) in found {
-        let hits: Vec<&Hit> = hits.iter().filter(|h| h.marked == marked).collect();
-        let allowed = rows.iter().find(|(f, _)| f == rel).map_or(0, |(_, n)| *n);
-        if hits.len() > allowed {
+/// Every audited line without a marker (and not on [`DEFERRED`]), as `file:line [pattern] text`.
+fn unmarked(found: &BTreeMap<String, Vec<Hit>>) -> Vec<String> {
+    found
+        .iter()
+        .flat_map(|(rel, hits)| {
+            hits.iter()
+                .filter(move |h| !h.marked && !deferred(rel, h))
+                .map(move |h| format!("    {rel}:{} [{}] {}", h.line, h.pattern, h.text))
+        })
+        .collect()
+}
+
+/// Files whose marked-line count differs from their [`MARKED`] row (no row: zero), with those
+/// lines.
+fn marked_off(found: &BTreeMap<String, Vec<Hit>>) -> Vec<String> {
+    let mut files: Vec<&str> = found.keys().map(String::as_str).collect();
+    files.extend(MARKED.iter().map(|(f, _)| *f));
+    files.sort();
+    files.dedup();
+    let mut off = Vec::new();
+    for rel in files {
+        let hits: Vec<&Hit> = found
+            .get(rel)
+            .map(|h| h.iter().filter(|h| h.marked).collect())
+            .unwrap_or_default();
+        let row = MARKED
+            .iter()
+            .find(|(f, _)| *f == rel)
+            .map_or(0, |(_, n)| *n);
+        if hits.len() != row {
             let lines: Vec<String> = hits
                 .iter()
                 .map(|h| format!("    {rel}:{} [{}] {}", h.line, h.pattern, h.text))
                 .collect();
-            over.push(format!(
-                "{rel}: {} lines, row {allowed}\n{}",
+            off.push(format!(
+                "{rel}: {} marked lines, row {row}\n{}",
                 hits.len(),
                 lines.join("\n")
             ));
         }
     }
-    over
+    off
+}
+
+/// An import that lets a later call slip past the scanner: a single function (or a renamed
+/// item) of `std::fs`, or a renamed `std::process` item (`Command as C`, then `C::new`).
+fn hiding_import(code: &str) -> bool {
+    let code = code.trim();
+    let Some(rest) = code
+        .strip_prefix("pub use ")
+        .or_else(|| code.strip_prefix("pub(crate) use "))
+        .or_else(|| code.strip_prefix("use "))
+    else {
+        return false;
+    };
+    let words = |s: &str| -> Vec<String> {
+        s.split(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .filter(|w| !w.is_empty())
+            .map(str::to_string)
+            .collect()
+    };
+    let fs_at = rest
+        .find("std::fs")
+        .map(|at| at + "std::fs".len())
+        .or_else(|| rest.find("unix::fs").map(|at| at + "unix::fs".len()));
+    if let Some(at) = fs_at {
+        let tail = &rest[at..];
+        let w = words(tail);
+        // `use std::fs;` and `use std::fs::{self, File};` keep every call spelled out.
+        return w.iter().any(|w| w == "as")
+            || w.iter()
+                .any(|w| w != "self" && w.chars().next().is_some_and(char::is_lowercase));
+    }
+    if let Some(at) = rest.find("std::process") {
+        return words(&rest[at..]).iter().any(|w| w == "as");
+    }
+    false
+}
+
+/// Hiding imports of every audited file (markers do not exempt them).
+fn hiding_imports() -> Vec<String> {
+    let mut out = Vec::new();
+    for (rel, p) in sources() {
+        if is_test_file(&rel) || is_local_state(&rel) {
+            continue;
+        }
+        let src = std::fs::read_to_string(&p).unwrap();
+        let mut carry = Carry::Code;
+        for (n, line) in src.lines().enumerate() {
+            let (code, _) = code_of(line, &mut carry);
+            if hiding_import(&code) {
+                out.push(format!("    {rel}:{} {}", n + 1, line.trim()));
+            }
+        }
+    }
+    out
 }
 
 // ---- the audit ------------------------------------------------------------------------------
 
 #[test]
-fn place_audit_no_file_rises_above_its_baseline() {
+fn place_audit_every_audited_line_is_marked() {
     let found = audit();
-    let over = above(&found, BASELINE, false);
+    let lines = unmarked(&found);
     assert!(
-        over.is_empty(),
-        "local disk or process calls above the baseline. Reach the disk through `App::fs()` or a \
+        lines.is_empty(),
+        "local disk or process calls without a marker. Reach the disk through `App::fs()` or a \
          fenced entry point, or mark a line that is safe in a remote window with \
-         `// place: local-state | fenced | guarded` (and add it to MARKED).\n{}\n\n\
-         current unmarked counts:\n{}\ncurrent marked counts:\n{}",
-        over.join("\n"),
-        table(&found, false),
-        table(&found, true)
-    );
-}
-
-#[test]
-fn place_audit_no_file_has_more_marked_lines_than_its_row() {
-    let found = audit();
-    let over = above(&found, MARKED, true);
-    assert!(
-        over.is_empty(),
-        "new `// place:` markers: each is a reviewed exception; list the file in MARKED.\n{}\n\n\
+         `// place: local-state | fenced | guarded` (and count it in MARKED).\n{}\n\n\
          current marked counts:\n{}",
-        over.join("\n"),
-        table(&found, true)
+        lines.join("\n"),
+        table(&found)
     );
 }
 
 #[test]
-fn place_audit_baseline_rows_name_live_audited_files_once() {
+fn place_audit_marked_rows_match_the_marked_lines() {
+    let found = audit();
+    let off = marked_off(&found);
+    assert!(
+        off.is_empty(),
+        "`// place:` markers and MARKED disagree: each marker is a reviewed exception, counted \
+         exactly.\n{}\n\ncurrent marked counts:\n{}",
+        off.join("\n"),
+        table(&found)
+    );
+}
+
+#[test]
+fn place_audit_no_import_hides_a_local_call() {
+    let found = hiding_imports();
+    assert!(
+        found.is_empty(),
+        "imports that hide later calls from the audit; spell the calls out \
+         (`std::fs::write`, `Command::new`):\n{}",
+        found.join("\n")
+    );
+}
+
+#[test]
+fn place_audit_deferred_rows_each_match_one_unmarked_line() {
+    let found = audit();
+    for (rel, text, owner, why) in DEFERRED {
+        let n = found.get(*rel).map_or(0, |hits| {
+            hits.iter().filter(|h| !h.marked && h.text == *text).count()
+        });
+        assert_eq!(
+            n, 1,
+            "DEFERRED {rel} `{text}` ({owner}): matches {n} unmarked lines; once the line is \
+             marked (or gone) the row goes. Why safe: {why}"
+        );
+    }
+}
+
+#[test]
+fn place_audit_marked_rows_name_live_audited_files_once() {
     let files: Vec<String> = sources().into_iter().map(|(rel, _)| rel).collect();
-    for (name, rows) in [("BASELINE", BASELINE), ("MARKED", MARKED)] {
+    for (name, rows) in [("MARKED", MARKED)] {
         let mut seen = std::collections::HashSet::new();
         for (rel, n) in rows {
             assert!(seen.insert(*rel), "{name} {rel}: two rows");
@@ -508,6 +647,8 @@ fn place_audit_scanner_finds_every_pattern() {
         ("let w = Watcher::new(tx)?;", "Watcher::new"),
         ("let t = Terminal::spawn(o, n)?;", "Terminal::spawn"),
         ("let rx = vr_search::search_roots(&r, q);", "search_roots"),
+        ("std::os::unix::fs::symlink(a, b)?;", "fs::"),
+        ("use std::os::unix::fs::{MetadataExt, symlink};", "fs::"),
         ("let r = Repo::discover(p)?;", "Repo::discover"),
         ("x = vr_fs::ops::trash(&ps);", "vr_fs::ops::"),
     ];
@@ -531,6 +672,8 @@ use vr_fs::LocalFs;
 let node_fs::x = 1;
 let f = self.fs.children();
 use vr_remote::fs::RemoteFs;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 "##;
     assert_eq!(scan(src), vec![], "{src}");
 }
@@ -582,6 +725,34 @@ fn place_audit_classifies_test_and_local_state_files() {
 }
 
 #[test]
+fn place_audit_hiding_imports_are_found() {
+    for line in [
+        "use std::fs::write;",
+        "use std::fs::{self, read_to_string};",
+        "use std::fs::{File, remove_file as rm};",
+        "use std::fs as f;",
+        "pub(crate) use std::fs::read;",
+        "use std::process::Command as C;",
+        "use std::process::{Command as Cmd, Stdio};",
+        "use std::os::unix::fs::symlink;",
+    ] {
+        assert!(hiding_import(line), "{line}");
+    }
+    for line in [
+        "use std::fs;",
+        "use std::fs::{self, File, OpenOptions};",
+        "use std::process::{Command, Stdio};",
+        "use std::process::Command;",
+        "use std::os::unix::fs::{MetadataExt, PermissionsExt};",
+        "use vr_fs::ops::trash as t;",
+        "let x = 1; // use std::fs::write;",
+    ] {
+        let (code, _) = code_of(line, &mut Carry::Code);
+        assert!(!hiding_import(&code), "{line}");
+    }
+}
+
+#[test]
 fn place_audit_marker_inside_a_string_exempts_nothing() {
     let src = "notice(\"done // place: fenced\"); std::fs::write(p, b);\n";
     let hits = scan(src);
@@ -595,6 +766,28 @@ fn place_audit_marked_lines_are_reported_as_marked() {
     let hits = scan(src);
     assert_eq!(hits.len(), 2, "{hits:?}");
     assert!(hits[0].marked && !hits[1].marked, "{hits:?}");
+}
+
+#[test]
+fn place_audit_marker_block_above_covers_only_the_next_line() {
+    let src = "\
+// place: guarded (why)
+// more words
+let Ok(a) = std::fs::canonicalize(p) else {
+let b = File::open(p);
+// place: guarded (why)
+
+let c = File::open(p);
+let d = \"// place: guarded\";
+let e = File::open(p);
+";
+    let hits = scan(src);
+    let marked: Vec<(usize, bool)> = hits.iter().map(|h| (h.line, h.marked)).collect();
+    assert_eq!(
+        marked,
+        vec![(3, true), (4, false), (7, false), (9, false)],
+        "{hits:?}"
+    );
 }
 
 #[test]

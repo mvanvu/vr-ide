@@ -257,6 +257,7 @@ impl Explorer {
             fs: ExplorerFs(Arc::new(LocalFs::new()), None),
             pending: HashSet::new(),
             announced: HashSet::new(),
+            // place: fenced (Tree names the root; listings go through the window's fs)
             tree: Tree::new(root, show_hidden, show_ignored),
             roots: vec![ExplorerRoot {
                 path: root.to_path_buf(),
@@ -352,6 +353,7 @@ impl Explorer {
     /// shared hidden / ignored toggles.
     pub fn tree_for(&self, p: &Path) -> Option<Tree> {
         self.root_of(p)
+            // place: fenced (Tree names the root; listings go through the window's fs)
             .map(|r| Tree::new(&r.path, self.tree.show_hidden(), self.tree.show_ignored()))
     }
 
@@ -1150,12 +1152,14 @@ fn really_in_another_root(app: &App, dest: &Path, root: &Path) -> bool {
     if app.is_remote() {
         return false;
     }
+    // place: guarded (local window only)
     let Ok(real) = std::fs::canonicalize(dest) else {
         return false;
     };
     app.explorer.roots.iter().any(|r| {
         r.path != root
             && !r.missing
+            // place: guarded (local window only)
             && std::fs::canonicalize(&r.path).is_ok_and(|rp| real.starts_with(rp))
     })
 }
@@ -1372,6 +1376,7 @@ fn below_root_of(app: &App, root: &Path, path: &Path) -> Result<PathBuf, String>
     }
     if let Some(parent) = p.parent()
         && let (Ok(real_root), Ok(real_parent)) =
+            // place: guarded (a remote window returned above)
             (std::fs::canonicalize(&root), std::fs::canonicalize(parent))
         && !real_parent.starts_with(&real_root)
     {
@@ -1551,6 +1556,7 @@ fn check_tab_free(app: &App, from: &Path, to: &Path) -> Result<(), String> {
     // An existing `to` is refused by vr-fs as taken; only a name free on disk can still be
     // held by a tab.
     // (A remote window has no local stat: the tabs are checked in every case.)
+    // place: guarded (local window only)
     if !app.is_remote() && to.symlink_metadata().is_ok() {
         return Ok(());
     }
@@ -2322,6 +2328,7 @@ fn not_shown_reason(app: &App, path: &Path) -> String {
     };
     if names.iter().any(|n| n == ".git") {
         app.tf("explorer.nr_git", &[("path", &rel)])
+    // place: guarded (local window only)
     } else if !app.is_remote() && path.symlink_metadata().is_err() {
         app.tf("explorer.nr_missing", &[("path", &rel)])
     } else if !app.explorer.tree.show_hidden() && names.iter().any(|n| n.starts_with('.')) {
@@ -2362,6 +2369,7 @@ pub fn folder_under_cursor(app: &App) -> Option<PathBuf> {
         // No local canonicalize: the server path as listed (its helper confines the search).
         return super::search::in_workspace(app, &row.path).then(|| row.path.clone());
     }
+    // place: guarded (a remote window returned above)
     let canon = row.path.canonicalize().ok()?;
     // A child of an expanded link can resolve outside the workspace.
     super::search::in_workspace(app, &canon).then_some(canon)
@@ -2458,6 +2466,7 @@ fn report_leftovers(app: &mut App, dir: &Path) {
             .map(|nodes| nodes.iter().map(|n| n.path.clone()).collect())
             .unwrap_or_default()
     } else {
+        // place: guarded (a remote listing is used above)
         let Ok(entries) = std::fs::read_dir(dir) else {
             return;
         };

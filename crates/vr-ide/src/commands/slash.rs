@@ -646,6 +646,7 @@ impl DirListing {
     fn read(base: &Path) -> DirListing {
         #[cfg(test)]
         LISTINGS.with(|c| c.set(c.get() + 1));
+        // place: guarded (read_listing, local window only)
         let mut entries: Vec<(String, bool)> = std::fs::read_dir(base)
             .map(|rd| {
                 // Bounded (SEC-4): a huge folder is read only up to the cap.
@@ -656,8 +657,10 @@ impl DirListing {
                         let kind = e.file_type().ok()?;
                         // Only a link costs a stat: it completes like what it points to.
                         let is_dir = if kind.is_symlink() {
+                            // place: guarded (read_listing, local window only)
                             std::fs::metadata(e.path()).is_ok_and(|m| m.is_dir())
                         } else {
+                            // place: guarded (read_listing, local window only)
                             kind.is_dir()
                         };
                         Some((name, is_dir))
@@ -695,7 +698,9 @@ pub(crate) fn in_accounts(app: &App, dir: &Path) -> bool {
         .clone()
         .unwrap_or_else(vr_config::state_dir);
     let (Ok(accounts), Ok(dir)) = (
+        // place: guarded (callers check is_remote first)
         crate::ai::accounts::accounts_dir(&state).canonicalize(),
+        // place: guarded (callers check is_remote first)
         dir.canonicalize(),
     ) else {
         return false;
@@ -1006,7 +1011,9 @@ fn save_as(app: &mut App, arg: &str) -> Result<(), String> {
         return Ok(());
     }
     let target = resolve_arg(app, arg);
-    if target.is_dir() {
+    // A server path is never looked up on this disk: the remote Save As checks it (SEC-R8).
+    // place: guarded (local window only)
+    if !app.is_remote() && target.is_dir() {
         return Err(app.tf("file.is_folder", &[("name", &app.display_path(&target))]));
     }
     // The Save As prompt's own path: an existing file asks before it is replaced, and a
@@ -1145,6 +1152,7 @@ fn ws_save(app: &mut App, arg: &str) -> Result<(), String> {
             PathBuf::from(s)
         }
     };
+    // place: guarded (/ws save is LocalOnly)
     let is_own = own.is_some_and(|f| f == path || path.canonicalize().is_ok_and(|p| p == f));
     // Its own file: only the version read or written last is replaced (D244); a hand edit or
     // another window's save since then is refused, never overwritten.
@@ -1640,10 +1648,13 @@ fn open_user_file(app: &mut App, name: &str, defaults: &str) -> Result<(), Strin
         .clone()
         .ok_or(app.t("lang.err_no_config_dir"))?;
     let path = dir.join(name);
+    // place: local-state (config folder)
     if path.symlink_metadata().is_err() {
+        // place: local-state (config folder)
         std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         // A folder made just now was not there to watch at start (T24 live reload).
         app.watch_config_files();
+        // place: local-state (config folder)
         let made = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
