@@ -219,6 +219,9 @@ impl FileIndex {
 /// Folds one char the way the needle and the haystack are compared. nucleo's own table lacks
 /// the capital Đ, Ă, Ơ and Ư, so a capital falls back to its lowercase fold.
 fn fold(c: char) -> char {
+    if let Some(base) = vietnamese_base(c) {
+        return base;
+    }
     let n = nucleo_matcher::chars::normalize(c);
     if n != c || c.is_ascii() {
         return n;
@@ -344,6 +347,26 @@ fn walk_one(
         });
     }
     Walked::Done
+}
+
+/// Base letter of the stacked-mark Vietnamese letters (U+1EA0..=U+1EF9: ế, ộ, ử, ...) that
+/// nucleo's table lacks. The block pairs a capital with its lowercase, capital first.
+fn vietnamese_base(c: char) -> Option<char> {
+    let cp = c as u32;
+    let base = match cp {
+        0x1EA0..=0x1EB7 => 'a',
+        0x1EB8..=0x1EC7 => 'e',
+        0x1EC8..=0x1ECB => 'i',
+        0x1ECC..=0x1EE3 => 'o',
+        0x1EE4..=0x1EF1 => 'u',
+        0x1EF2..=0x1EF9 => 'y',
+        _ => return None,
+    };
+    Some(if cp.is_multiple_of(2) {
+        base.to_ascii_uppercase()
+    } else {
+        base
+    })
 }
 
 #[cfg(test)]
@@ -488,6 +511,32 @@ mod tests {
             assert_eq!(top(&index, q, 1), [want], "needle {q:?}");
         }
         assert_eq!(top(&index, "sav", 5), ["save.rs"]);
+    }
+
+    #[test]
+    fn file_index_query_matches_vietnamese_double_diacritics_and_multi_word_needles() {
+        let index = FileIndex::from_paths(
+            "",
+            [
+                "Vào chế độ sửa",
+                "Vào chế độ đọc",
+                "Chuyển tiêu điểm vào trình soạn thảo",
+            ]
+            .iter()
+            .map(PathBuf::from)
+            .collect(),
+        );
+        for (q, want) in [
+            ("vao che do sua", "Vào chế độ sửa"),
+            ("vào chế độ sửa", "Vào chế độ sửa"),
+            ("vao che do doc", "Vào chế độ đọc"),
+        ] {
+            assert_eq!(top(&index, q, 1), [want], "needle {q:?}");
+        }
+        assert_eq!(
+            top(&index, "che do", 2),
+            ["Vào chế độ sửa", "Vào chế độ đọc"]
+        );
     }
 
     #[test]
