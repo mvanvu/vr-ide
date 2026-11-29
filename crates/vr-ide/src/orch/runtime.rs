@@ -125,8 +125,15 @@ fn worker_env(
         vr_ide,
         state_dir: paths.state_dir.clone(),
         run_dir: paths.run_dir.clone(),
-        // Filtered by `worker::child_env` at every spawn.
-        base_env: std::env::vars_os().collect(),
+        // Filtered by `worker::child_env` at every spawn; an inherited account variable never
+        // reaches a worker started without that account (SEC-38, as ai/mod.rs does for
+        // sessions; `accounts::worker_env_on` checks again).
+        base_env: {
+            let stray = crate::ai::history::stray_vars(&paths.state_dir, std::env::vars_os());
+            std::env::vars_os()
+                .filter(|(k, _)| !stray.contains(k))
+                .collect()
+        },
         sessions: Arc::new(ServerSessions {
             socket: server.socket_path().to_path_buf(),
             server: Arc::downgrade(server),
@@ -296,7 +303,9 @@ impl Orchestrator {
         o
     }
 
-    /// Puts the team on `cfg` and `current` (tests: a state dir of their own, a named account).
+    /// Puts the team on `cfg` and `current` (tests only: a state dir of their own, a named
+    /// account; replacing the accounts drops their holds while runs may still be live).
+    #[cfg(test)]
     pub fn set_team_accounts(
         &mut self,
         cfg: accounts::Config,
@@ -305,7 +314,8 @@ impl Orchestrator {
         let (Some(env), Some(l)) = (&self.tools, &self.accounts) else {
             return Err("no team tools".into());
         };
-        let a = TeamAccounts::new(cfg, current)?;
+        let mut a = TeamAccounts::new(cfg, current)?;
+        a.share_pause_flag(Arc::clone(&l.flag));
         *accounts_lock(&l.accounts) = a;
         env.set_accounts(Arc::clone(&l.accounts));
         Ok(())
@@ -551,6 +561,10 @@ fn accounts_lock(m: &Mutex<TeamAccounts>) -> std::sync::MutexGuard<'_, TeamAccou
 /// the rows of workers it leaves paused are put back to `paused`.
 struct AccountsLoop {
     accounts: Arc<Mutex<TeamAccounts>>,
+    /// The accounts' pause flag, handed on when a test replaces the accounts (the thread sets it
+    /// before it takes the lock for a limit, review_P2-14b N3).
+    #[cfg(test)]
+    flag: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
@@ -576,22 +590,26 @@ impl accounts::Team for ToolTeam {
 
 impl AccountsLoop {
     fn start(env: &Arc<ToolEnv>, events: Receiver<AgentEvent>, a: TeamAccounts) -> AccountsLoop {
+        let pause = a.pause_flag();
         let accounts = Arc::new(Mutex::new(a));
         env.set_accounts(Arc::clone(&accounts));
         let stop = Arc::new(AtomicBool::new(false));
         // Weak: the tools hold the events' sender, so a strong ref would keep both alive.
-        let (weak, acc, flag) = (
+        let (weak, acc, flag, paused) = (
             Arc::downgrade(env),
             Arc::clone(&accounts),
             Arc::clone(&stop),
+            Arc::clone(&pause),
         );
         let thread = std::thread::Builder::new()
             .name("team-accounts".into())
-            .spawn(move || accounts_loop(&events, &weak, &acc, &flag))
+            .spawn(move || accounts_loop(&events, &weak, &acc, &paused, &flag))
             .map_err(|e| tracing::warn!(error = %e, "team account switch not started"))
             .ok();
         AccountsLoop {
             accounts,
+            #[cfg(test)]
+            flag: pause,
             stop,
             thread,
         }
@@ -611,6 +629,7 @@ fn accounts_loop(
     events: &Receiver<AgentEvent>,
     env: &Weak<ToolEnv>,
     accounts: &Mutex<TeamAccounts>,
+    paused: &AtomicBool,
     stop: &AtomicBool,
 ) {
     while !stop.load(Ordering::SeqCst) {
@@ -629,6 +648,11 @@ fn accounts_loop(
         };
         let team = ToolTeam(Arc::clone(&env));
         let now = crate::ai::usage::now_secs();
+        // Scheduling pauses before the lock: a spawn_agent then is refused at once instead of
+        // waiting on the lock for the whole switch; handle_limit clears it when none follows.
+        if ev.is_some() {
+            paused.store(true, Ordering::SeqCst);
+        }
         let mut a = accounts_lock(accounts);
         let out = match &ev {
             Some(ev) => Some(a.handle_limit(&team, ev, now)),
@@ -637,7 +661,11 @@ fn accounts_loop(
         let notices = a.take_notices();
         drop(a);
         let kept = match &out {
-            Some(Outcome::Switched { kept, .. } | Outcome::Paused { kept }) => kept.as_slice(),
+            Some(
+                Outcome::Switched { kept, .. }
+                | Outcome::Paused { kept }
+                | Outcome::Waiting { kept, .. },
+            ) => kept.as_slice(),
             _ => &[],
         };
         for k in kept {
@@ -1702,11 +1730,19 @@ while IFS= read -r l; do :; done
             );
             std::thread::sleep(Duration::from_millis(10));
         }
+        // Refused at once, never after waiting for the switch (review_P2-14b N3: the run on a
+        // ignores SIGTERM, so the switch lasts at least the 2 s grace).
+        let asked = Instant::now();
         let (err, text) = c.call(
             "spawn_agent",
             serde_json::json!({"id": "T2", "role": "developer", "brief": "Task T2"}),
         );
         assert!(err && text.contains("paused"), "{text}");
+        assert!(
+            asked.elapsed() < Duration::from_millis(1500),
+            "spawn_agent waited for the switch: {:?}",
+            asked.elapsed()
+        );
 
         // The run goes on on b, resumed by its stored id with the resume prompt only.
         let end = Instant::now() + Duration::from_secs(30);
@@ -1757,10 +1793,13 @@ while IFS= read -r l; do :; done
             "the leader's hold on a is untouched"
         );
         drop(leader_hold);
-        assert!(
-            acc::hold_exclusive(&state, "a").is_ok(),
-            "no worker holds a"
-        );
+        // Retried: a child another test thread forks keeps a copy of a dropped hold's fd
+        // until its exec.
+        let end = Instant::now() + Duration::from_secs(10);
+        while acc::hold_exclusive(&state, "a").is_err() {
+            assert!(Instant::now() < end, "a worker still holds a");
+            std::thread::sleep(Duration::from_millis(10));
+        }
         assert!(
             limits::load_state(&state)["claude/a"]
                 .limited_until

@@ -79,10 +79,14 @@ pub trait Team {
 }
 
 /// `env` for a run on the account whose variables are `account_env`
-/// ([`Spawn::env`]): the account's `CLAUDE_CONFIG_DIR` replaces an inherited one;
-/// nothing (the tool's own config) leaves vr-ide's own environment as it is.
+/// ([`Spawn::env`]): an inherited variable pointing into vr-ide's account folders is removed
+/// first (SEC-38, `history::stray_vars`: a run on claude's own config must not run on an
+/// account nobody holds), then the account's `CLAUDE_CONFIG_DIR` replaces an inherited one;
+/// nothing (the tool's own config) leaves the rest of vr-ide's environment as it is.
 pub fn worker_env_on(env: &WorkerEnv, account_env: &[(OsString, OsString)]) -> WorkerEnv {
     let mut env = env.clone();
+    let stray = history::stray_vars(&env.state_dir, env.base_env.iter().cloned());
+    env.base_env.retain(|(k, _)| !stray.contains(k));
     if !account_env.is_empty() {
         env.base_env
             .retain(|(k, _)| !account_env.iter().any(|(a, _)| a == k));
@@ -140,7 +144,12 @@ pub enum Outcome {
     /// No account has room: the workers stay paused and scheduling stays paused until `until`
     /// (unix seconds); `known`: a reset an account reported, else a retry after
     /// [`limits::GUESSED_LIMIT`].
-    Waiting { until: i64, known: bool },
+    /// `kept`: workers that cannot go along even then (as in `Switched`).
+    Waiting {
+        until: i64,
+        known: bool,
+        kept: Vec<Kept>,
+    },
     /// A run whose account is not known reported a limit: only that run was paused (nothing
     /// is resolved to the team's current account).
     Paused { kept: Vec<Kept> },
@@ -246,7 +255,25 @@ impl TeamAccounts {
         self.paused.load(Ordering::SeqCst)
     }
 
-    /// The flag behind [`Self::scheduling_paused`], for a scheduler on another thread.
+    /// Uses `flag` as the pause flag from now on (its value set to this one's), so a consumer
+    /// that set it before taking the lock keeps one flag across replacements.
+    pub fn share_pause_flag(&mut self, flag: Arc<AtomicBool>) {
+        flag.store(self.scheduling_paused(), Ordering::SeqCst);
+        self.paused = flag;
+    }
+
+    /// Clears a pause the caller set before a call that turned out to need none (no switch
+    /// and no wait under way).
+    fn settle_pause(&self) {
+        if self.wait.is_none() {
+            self.paused.store(false, Ordering::SeqCst);
+        }
+    }
+
+    /// The flag behind [`Self::scheduling_paused`], for a scheduler on another thread. A
+    /// consumer may set it before it takes the lock for a limit event, so a spawn is refused
+    /// rather than waiting for the switch; [`Self::handle_limit`] clears it when no switch or
+    /// wait follows.
     pub fn pause_flag(&self) -> Arc<AtomicBool> {
         self.paused.clone()
     }
@@ -346,9 +373,11 @@ impl TeamAccounts {
     /// they wait for the earliest known reset. `now`: unix seconds.
     pub fn handle_limit(&mut self, team: &dyn Team, ev: &AgentEvent, now: i64) -> Outcome {
         let AgentEventKind::Limit(sig) = &ev.kind else {
+            self.settle_pause();
             return Outcome::Ignored;
         };
         if self.retired.iter().any(|h| *h == ev.handle) {
+            self.settle_pause();
             return Outcome::Ignored;
         }
         let first = Live {
@@ -370,6 +399,7 @@ impl TeamAccounts {
                 "AI team: the worker of {} hit a limit; {reason}",
                 ev.task_id
             ));
+            self.settle_pause();
             return Outcome::Paused {
                 kept: vec![kept(&first, reason)],
             };
@@ -511,7 +541,7 @@ impl TeamAccounts {
                         // Checked when it was taken; changed since: nobody is resumed there.
                         self.notices.push(format!("AI team: {e}"));
                         self.release(team);
-                        return self.wait_for(Vec::new(), ended, from, now);
+                        return self.wait_for(Vec::new(), ended, kept_out, from, now);
                     }
                 };
                 let to_shared = to.is_none() || self.cfg.shared_history.is_some();
@@ -567,7 +597,7 @@ impl TeamAccounts {
                         all.push(m);
                     }
                 }
-                self.wait_for(skipped, all, from, now)
+                self.wait_for(skipped, all, Vec::new(), from, now)
             }
         }
     }
@@ -578,6 +608,7 @@ impl TeamAccounts {
         &mut self,
         skipped: Vec<Skipped>,
         workers: Vec<Moving>,
+        kept: Vec<Kept>,
         from: Option<String>,
         now: i64,
     ) -> Outcome {
@@ -621,7 +652,7 @@ impl TeamAccounts {
             workers,
             from,
         });
-        Outcome::Waiting { until, known }
+        Outcome::Waiting { until, known, kept }
     }
 
     /// Another switch of `session` stays within the cap.
@@ -833,9 +864,24 @@ mod tests {
                 .and_then(|e| e.limited_until)
         }
 
-        /// Nobody holds the account: a removal could take it now.
+        /// Nobody holds the account: a removal could take it now. Retried for a while: a child
+        /// another test thread forks keeps a copy of a just-dropped hold's fd until its exec.
         fn free(&self, name: &str) -> bool {
-            acc::hold_exclusive(&self.state, name).is_ok()
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                if acc::hold_exclusive(&self.state, name).is_ok() {
+                    return true;
+                }
+                if Instant::now() >= deadline {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        /// Someone holds the account (an exclusive hold is refused now).
+        fn held(&self, name: &str) -> bool {
+            acc::hold_exclusive(&self.state, name).is_err()
         }
     }
 
@@ -897,6 +943,8 @@ mod tests {
         stuck: Mutex<Vec<String>>,
         next: Mutex<u32>,
         flag: Arc<AtomicBool>,
+        /// Runs at every pause (after the target was chosen).
+        on_pause: Mutex<Option<Box<dyn Fn() + Send>>>,
     }
 
     impl FakeTeam {
@@ -907,6 +955,7 @@ mod tests {
                 stuck: Mutex::new(Vec::new()),
                 next: Mutex::new(100),
                 flag: acc.pause_flag(),
+                on_pause: Mutex::new(None),
             }
         }
 
@@ -941,6 +990,9 @@ mod tests {
                 .find(|w| w.handle == handle)
                 .map_or_else(|| "(ended)".to_string(), |w| w.task_id.clone());
             lock(&self.log).push(format!("pause {task} sched={}", self.sched()));
+            if let Some(f) = lock(&self.on_pause).as_ref() {
+                f();
+            }
             if lock(&self.stuck).iter().any(|h| h == handle) {
                 return false;
             }
@@ -1011,7 +1063,7 @@ mod tests {
         assert_eq!(account_in(&accts.spawn_env().unwrap().env), "b");
         assert_eq!(accts.held(), ["b"]);
         assert!(f.free("a"), "the hold of the account left is dropped");
-        assert!(!f.free("b"));
+        assert!(f.held("b"));
         // The resumed runs keep their sessions.
         let sessions: Vec<SessionId> = team.live().into_iter().map(|w| w.session).collect();
         assert_eq!(sessions, [t1.session.clone(), t2.session.clone()]);
@@ -1042,7 +1094,7 @@ mod tests {
             "{out:?}"
         );
         assert_eq!(accts.held(), ["c"]);
-        assert!(f.free("a") && f.free("b") && !f.free("c"));
+        assert!(f.free("a") && f.free("b") && f.held("c"));
         let notes = accts.take_notices();
         assert!(
             notes.iter().any(|n| n.contains("resumed on claude@c")),
@@ -1065,7 +1117,7 @@ mod tests {
         let team = FakeTeam::new(&accts, vec![t1.clone()]);
         let out = accts.handle_limit(&team, &limit_event(&t1, None), now);
         assert!(
-            matches!(out, Outcome::Waiting { known: false, until } if until == now + limits::GUESSED_LIMIT),
+            matches!(out, Outcome::Waiting { known: false, until, .. } if until == now + limits::GUESSED_LIMIT),
             "{out:?}"
         );
         assert_eq!(team.log(), ["pause T1 sched=paused"], "never resumed on b");
@@ -1119,7 +1171,8 @@ mod tests {
             out,
             Outcome::Waiting {
                 until: now + 300,
-                known: true
+                known: true,
+                kept: vec![],
             }
         );
         assert_eq!(
@@ -1313,7 +1366,7 @@ mod tests {
         lock(&team.live).push(t9.clone());
         accts.started(&t9.handle, &sp);
         assert_eq!(accts.held(), ["a", "b"]);
-        assert!(!f.free("a"));
+        assert!(f.held("a"));
         // Its limit is a's: b is not recorded limited, T9 joins b, a is let go.
         let out = accts.handle_limit(&team, &limit_event(&t9, Some(now + 900)), now);
         assert!(
@@ -1395,7 +1448,8 @@ mod tests {
             out,
             Outcome::Waiting {
                 until: now + 300,
-                known: true
+                known: true,
+                kept: vec![],
             }
         );
         let out = accts.handle_limit(&team, &limit_event(&t2, Some(now + 600)), now);
@@ -1403,7 +1457,8 @@ mod tests {
             out,
             Outcome::Waiting {
                 until: now + 300,
-                known: true
+                known: true,
+                kept: vec![],
             },
             "a's reset still comes first"
         );
@@ -1446,6 +1501,100 @@ mod tests {
         assert_eq!(account_in(&on.base_env), "b");
         assert_eq!(on.base_env.len(), 2);
         assert_eq!(worker_env_on(&env, &[]).base_env, base);
+    }
+
+    /// review_P2-14b N1 (SEC-38): vr-ide started from one of its own account sessions inherits
+    /// `CLAUDE_CONFIG_DIR=<state>/accounts/<name>`; a worker on claude's own config (a new run
+    /// or a resume, both built here) must not run on that unheld account.
+    #[test]
+    fn an_inherited_account_variable_never_reaches_a_worker() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let stray = root.join("vrstate/accounts/x");
+        fs::create_dir_all(&stray).unwrap();
+        let base: Vec<(OsString, OsString)> = [
+            ("PATH", "/usr/bin".to_string()),
+            ("CLAUDE_CONFIG_DIR", stray.display().to_string()),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.into(), v.into()))
+        .collect();
+        let env = test_env(base, root.clone());
+        let own = worker_env_on(&env, &[]);
+        assert_eq!(account_in(&own.base_env), "default");
+        assert_eq!(own.base_env.len(), 1);
+        let on_b = worker_env_on(
+            &env,
+            &[(
+                "CLAUDE_CONFIG_DIR".into(),
+                root.join("vrstate/accounts/b").into_os_string(),
+            )],
+        );
+        assert_eq!(account_in(&on_b.base_env), "b");
+        assert_eq!(on_b.base_env.len(), 2);
+    }
+
+    /// review_P2-14b N2: the target's folder goes away after the pause loop: the workers that
+    /// stopped wait, and the one that did not stop comes back in `kept` (its row is parked).
+    #[test]
+    fn a_target_lost_after_the_pause_still_returns_the_kept_workers() {
+        let f = fx(&["a", "b"]);
+        let now = usage::now_secs();
+        let mut accts = TeamAccounts::new(f.cfg(), Some("a".into())).unwrap();
+        let (t1, t2) = (worker("T1", "agent-1"), worker("T2", "agent-2"));
+        start(&mut accts, &t1.handle);
+        start(&mut accts, &t2.handle);
+        let team = FakeTeam::new(&accts, vec![t1.clone(), t2.clone()]);
+        lock(&team.stuck).push(t2.handle.clone());
+        let b = f.state.join("accounts/b");
+        *lock(&team.on_pause) = Some(Box::new(move || {
+            let _ = fs::remove_dir_all(&b);
+        }));
+        let out = accts.handle_limit(&team, &limit_event(&t1, None), now);
+        assert!(
+            matches!(&out, Outcome::Waiting { kept, .. }
+            if kept == &[Kept {
+                board: "p2".into(),
+                task_id: "T2".into(),
+                reason: "its run did not stop".into(),
+            }]),
+            "{out:?}"
+        );
+        assert!(accts.scheduling_paused());
+        let waiting: Vec<String> = accts
+            .wait
+            .as_ref()
+            .unwrap()
+            .workers
+            .iter()
+            .map(|m| m.live.task_id.clone())
+            .collect();
+        assert_eq!(waiting, ["T1"]);
+        assert!(!team.log().iter().any(|l| l.starts_with("resume")));
+    }
+
+    /// review_P2-14b N3: a consumer sets the pause flag before it takes the lock; a call that
+    /// needs no switch (a late event, an unknown run) clears it again unless a wait runs.
+    #[test]
+    fn a_pause_set_before_the_lock_is_cleared_when_no_switch_follows() {
+        let f = fx(&["a", "b"]);
+        let now = usage::now_secs();
+        let mut accts = TeamAccounts::new(f.cfg(), Some("a".into())).unwrap();
+        let shared = Arc::new(AtomicBool::new(false));
+        accts.share_pause_flag(shared.clone());
+        let stray = worker("T7", "agent-7");
+        let team = FakeTeam::new(&accts, vec![stray.clone()]);
+        shared.store(true, Ordering::SeqCst);
+        let out = accts.handle_limit(&team, &limit_event(&stray, None), now);
+        assert!(matches!(out, Outcome::Paused { .. }), "{out:?}");
+        assert!(!shared.load(Ordering::SeqCst));
+        // A late event of that run: ignored, the pause cleared again.
+        shared.store(true, Ordering::SeqCst);
+        assert_eq!(
+            accts.handle_limit(&team, &limit_event(&stray, None), now),
+            Outcome::Ignored
+        );
+        assert!(!shared.load(Ordering::SeqCst));
     }
 
     // ------------------------------------------------ real workers on a fake claude
