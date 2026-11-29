@@ -362,8 +362,11 @@ fn cut_before_end(b: &common::Built, check_temp: bool) {
     let r0 = common::read_bytes(up);
     let place = w.place.clone();
     let saver = thread::spawn(move || place.save_doc(&mut doc, SaveHow::Checked));
+    // The relay can take in only what fits in the 64 KiB pipe to the stopped helper (less any
+    // bytes the helper had not read yet), plus one pending read; it was seen stopping 132 bytes
+    // past 64 KiB. Half the pipe means the save's `Write` and its first Data are past the relay.
     assert!(
-        common::wait_for(T, || common::read_bytes(up) >= r0 + 64 * 1024),
+        common::wait_for(T, || common::read_bytes(up) >= r0 + 32 * 1024),
         "the save's first bytes left the client"
     );
     // The relay stops too, so the helper gets only what is already in the pipe to it: far less
