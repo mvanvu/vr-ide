@@ -108,6 +108,8 @@ const MARKED: &[(&str, usize)] = &[
     ("orch/mcp.rs", 1),
     // local-only (SEC-O13)
     ("orch/peer.rs", 1),
+    // local-only (SEC-O13)
+    ("orch/tools.rs", 1),
 ];
 
 /// One audited line.
