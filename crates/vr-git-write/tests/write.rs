@@ -1204,3 +1204,22 @@ fn task_head_and_changed_between_read_the_branch() {
     assert_eq!(w.task_head(&wt).unwrap().0, "refs/heads/team/other");
     refused(w.task_head(&fx.repo));
 }
+
+#[test]
+fn parents_names_both_sides_of_a_merge() {
+    let fx = Fx::new();
+    let w = fx.writer();
+    let base = fx.oid(&fx.repo, "master");
+    assert!(w.parents(&base).unwrap().is_empty());
+    let wt = fx.add_task(&w, "p");
+    fx.write_in(&wt, "a.txt", "a2\n");
+    fx.git(&wt, &["add", "a.txt"]);
+    fx.git(&wt, &["commit", "-q", "-m", "c1"]);
+    let tip = fx.oid(&wt, "HEAD");
+    assert_eq!(w.parents(&tip).unwrap(), vec![base.clone()]);
+    w.checkout_detach(&base).unwrap();
+    let merged = w.merge_no_ff(&branch("p"), "merge p").unwrap();
+    assert_eq!(w.parents(&merged).unwrap(), vec![base, tip]);
+    let missing = Oid::new(&"0".repeat(40)).unwrap();
+    assert!(refused(w.parents(&missing)).contains("not a commit"));
+}

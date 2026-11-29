@@ -498,6 +498,30 @@ impl GitWriter {
         Ok((tip, files))
     }
 
+    /// Read only: the parents of commit `oid`, in order (a merge commit's second parent is the
+    /// branch it merged).
+    pub fn parents(&self, oid: &Oid) -> Result<Vec<Oid>> {
+        self.commit_exists(oid)?;
+        let out = ok(
+            self.runner.git(
+                &self.root,
+                &[
+                    os("rev-list"),
+                    os("--parents"),
+                    os("--max-count=1"),
+                    os("--end-of-options"),
+                    os(oid.as_str()),
+                ],
+            )?,
+            "rev-list",
+        )?;
+        String::from_utf8_lossy(&out)
+            .split_whitespace()
+            .skip(1)
+            .map(Oid::new)
+            .collect()
+    }
+
     /// `None` when the main worktree's HEAD is `expected`, else what it is.
     fn main_head_other_than(&self, expected: &str) -> Result<Option<String>> {
         let out = self
