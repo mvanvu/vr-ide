@@ -317,6 +317,26 @@ mod tests {
     }
 
     #[test]
+    fn team_import_board_key_works_from_the_board_view() {
+        // Review L3: the Board view takes every key; the team commands' global keys still run.
+        let mut t = team();
+        started(&mut t.app, Role::Orchestrator);
+        t.app.ai.visible = true;
+        t.app.focus = crate::app::Focus::Ai;
+        crate::ai::board_tab::show(&mut t.app);
+        assert!(crate::ai::board_tab::shown(&t.app));
+        let k = KeyEvent::new(KeyCode::F(11), KeyModifiers::CONTROL);
+        assert!(crate::ai::board_tab::handle_key(&mut t.app, &k));
+        assert!(t.app.ran.iter().any(|c| c == "team.import_board"));
+        assert!(t.json().exists(), "{}", notices(&t.app));
+        // Another global key is still swallowed here (ctrl+p is Go to File).
+        t.app.ran.clear();
+        let k = KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL);
+        assert!(crate::ai::board_tab::handle_key(&mut t.app, &k));
+        assert!(t.app.ran.is_empty(), "{:?}", t.app.ran);
+    }
+
+    #[test]
     fn team_import_board_is_refused_by_a_second_instance() {
         let mut t = team();
         // Another vr-ide holds the lock: this window is the read-only viewer (AC-O12).

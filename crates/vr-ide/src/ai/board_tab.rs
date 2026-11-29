@@ -238,7 +238,8 @@ pub fn poll(app: &mut App, now: Instant) -> bool {
     tab.read(false)
 }
 
-/// Keys while the view is shown: Esc closes it, `a` answers the open question, the arrows,
+/// Keys while the view is shown: Esc closes it, `a` answers the open question, the global keys
+/// of `team.*` commands run them, the arrows,
 /// page keys and home / end scroll; every other key is taken (the session behind it is not typed into).
 pub fn handle_key(app: &mut App, key: &KeyEvent) -> bool {
     sync(app);
@@ -247,6 +248,20 @@ pub fn handle_key(app: &mut App, key: &KeyEvent) -> bool {
     }
     // The Agent pane (P2-13) takes the keys while it is open; Esc there goes back to the board.
     if super::agent_tab::handle_key(app, key) {
+        return true;
+    }
+    // The team commands' global keys work here too (ctrl+f11, Team: Import Board, is what the
+    // board's refusal notice asks for); other global keys stay swallowed, as before.
+    if let Some(cmd) = crate::event_loop::chord_from_key(key, app.keyboard_enhanced)
+        .and_then(|c| {
+            app.keymap
+                .command_for_in(vr_config::Context::Global, &c)
+                .map(str::to_owned)
+        })
+        .filter(|c| c.starts_with("team."))
+    {
+        app.run_command(&cmd, crate::commands::CmdArgs::None);
+        app.dirty = true;
         return true;
     }
     if key.code == KeyCode::Esc {

@@ -452,6 +452,12 @@ impl Orchestrator {
     /// fields kept by row ID, new revision); a new one is opened and kept open, not reconciled
     /// (its rows keep the states the markdown gives them). `None` for a viewer: only the lock
     /// holder writes boards (AC-O12). Each entry: (feature, revision or why not).
+    ///
+    /// Runs on the UI thread and takes the workspace flock blocking (unlike the periodic
+    /// `try_reload`): the command is user-initiated and rare, and every holder of that flock
+    /// keeps it for one board commit only (read, write and rename of files capped at the
+    /// store's MAX_FILE), never across git, a heavy command or an agent wait, so the wait is
+    /// short; the same trade-off `open_boards` makes for a new board.
     pub fn import_boards(&mut self) -> Option<Vec<(String, Result<u64, store::StoreError>)>> {
         // place: local-only (SEC-O13): the runtime never runs for a remote window.
         let lock = self.lock.clone()?;
@@ -487,14 +493,42 @@ impl Orchestrator {
                     match BoardStore::open(&self.repo, &feature, Access::Owner(Arc::clone(&lock))) {
                         Ok(mut b) => {
                             // The open's own refusal ("rows in progress; run Team: Import Board")
-                            // is what this command answers.
-                            b.take_notices();
+                            // is what this command answers; its other notices (a JSON set aside)
+                            // still reach the user.
+                            let refusal = store::StoreError::ImportRefused {
+                                in_progress: Vec::new(),
+                            }
+                            .to_string();
+                            let hint = refusal.rsplit("; ").next().unwrap_or(&refusal).to_owned();
+                            self.notices.extend(
+                                b.take_notices().into_iter().filter(|n| !n.ends_with(&hint)),
+                            );
                             let r = b.import_markdown();
                             self.notices.extend(b.take_notices());
-                            if r.is_ok() {
-                                self.boards.push(b);
+                            match r {
+                                Ok(rev) => {
+                                    // Like `open_boards`: once per lock, rows left `running`
+                                    // with no live agent are paused (AC-O12); `in progress`
+                                    // rows stay.
+                                    match b.reconcile() {
+                                        Ok(paused) if !paused.is_empty() => {
+                                            self.notices.push(format!(
+                                                "board {feature}: paused after a restart: {}",
+                                                paused.join(", ")
+                                            ))
+                                        }
+                                        Ok(_) => {}
+                                        Err(e) => {
+                                            self.notices.push(format!("board {feature}: {e}"))
+                                        }
+                                    }
+                                    self.notices.extend(b.take_notices());
+                                    let rev = b.revision().unwrap_or(rev);
+                                    self.boards.push(b);
+                                    Ok(rev)
+                                }
+                                Err(e) => Err(e),
                             }
-                            r
                         }
                         Err(e) => Err(e),
                     }
@@ -2141,24 +2175,55 @@ while IFS= read -r l; do :; done
 
     #[test]
     fn import_boards_takes_rows_in_progress_and_needs_the_lock() {
-        // P2-17 (AC-O1): Team: Import Board imports each markdown board the open refused; the
-        // rows keep their states (no reconcile); a viewer imports nothing (AC-O12).
+        // P2-17 (AC-O1): Team: Import Board imports each markdown board the open refused. A new
+        // board gets the once-per-lock reconcile: `running` with no agent → paused, `in
+        // progress` stays (AC-O12, review M1). The open's other notices reach the user, its
+        // refusal does not (L1). A viewer imports nothing.
         let e = env();
         let ws = e.repo.join(".vr-team/workspace");
         let busy = BOARD_MD.replacen("| queued |", "| in progress |", 1);
         fs::write(ws.join("02_tasks.md"), &busy).unwrap();
-        fs::write(ws.join("02_tasks-p2.md"), BOARD_MD).unwrap();
+        let running = BOARD_MD.replacen("| queued |", "| running |", 1);
+        fs::write(ws.join("02_tasks-p2.md"), &running).unwrap();
         // Not a board name: `main` is 02_tasks.md.
         fs::write(ws.join("02_tasks-main.md"), BOARD_MD).unwrap();
         let t0 = Instant::now();
         let viewer_lock_free = {
             let mut o = owner(&e, t0);
             assert!(!ws.join("board-main.json").exists());
+            // A corrupt JSON written after the start pass: the import is its first opener.
+            fs::write(ws.join("02_tasks-p3.md"), &busy).unwrap();
+            fs::write(ws.join("board-p3.json"), "junk").unwrap();
+            o.take_notices();
             let done = o.import_boards().expect("the orchestrator imports");
             let names: Vec<(&str, bool)> =
                 done.iter().map(|(f, r)| (f.as_str(), r.is_ok())).collect();
-            assert_eq!(names, [("main", true), ("p2", true)], "{done:?}");
+            assert_eq!(
+                names,
+                [("main", true), ("p2", true), ("p3", true)],
+                "{done:?}"
+            );
             assert!(ws.join("board-main.json").exists());
+            let notes = o.take_notices();
+            assert!(
+                notes
+                    .iter()
+                    .any(|n| n.starts_with("board-p3.json: not JSON")),
+                "{notes:?}"
+            );
+            assert!(
+                !notes.iter().any(|n| n.contains("run Team: Import Board")),
+                "{notes:?}"
+            );
+            assert!(
+                notes
+                    .iter()
+                    .any(|n| n == "board p2: paused after a restart: T1"),
+                "{notes:?}"
+            );
+            let p2 = o.boards().iter().find(|b| b.feature() == "p2").unwrap();
+            assert_eq!(p2.board().unwrap().row("T1").unwrap().status, "paused");
+            assert!(matches!(done[1], (_, Ok(2))), "{done:?}");
             // A later pass neither reopens nor reconciles it: T1 stays in progress.
             o.tick(t0 + BOARDS_EVERY * 2);
             let main = o.boards().iter().find(|b| b.feature() == "main").unwrap();
@@ -2175,6 +2240,32 @@ while IFS= read -r l; do :; done
             v.import_boards().is_none()
         };
         assert!(viewer_lock_free);
+    }
+
+    #[test]
+    fn stalled_workers_reach_the_notice_row() {
+        // P2-17 review L4: the watchdog's stalled pids are drained on the UI tick into one
+        // notice each.
+        let e = env();
+        let (mut app, _) = crate::app_tests::test_app(&e.repo);
+        app.orch = Runtime::for_test(e.paths.clone());
+        let end = Instant::now() + Duration::from_secs(20);
+        while !app
+            .orch
+            .get()
+            .is_some_and(|o| o.role() == Role::Orchestrator)
+        {
+            assert!(Instant::now() < end, "never orchestrated");
+            tick(&mut app, Instant::now());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        app.orch.get_mut().unwrap().stalled.push(424242);
+        tick(&mut app, Instant::now());
+        let n = crate::slash_tests::notices(&app);
+        assert_eq!(n.matches("stopped (pid 424242)").count(), 1, "{n}");
+        tick(&mut app, Instant::now());
+        let n = crate::slash_tests::notices(&app);
+        assert_eq!(n.matches("pid 424242").count(), 1, "drained once: {n}");
     }
 
     #[test]
