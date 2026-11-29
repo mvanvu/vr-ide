@@ -43,12 +43,20 @@ struct Win {
 }
 
 fn window(b: &common::Built, extra: &[&str]) -> Win {
+    window_with(b, extra, b"")
+}
+
+/// As [`window`], with `noise` printed by the host before every helper start.
+fn window_with(b: &common::Built, extra: &[&str], noise: &[u8]) -> Win {
     let h = Host::new(b);
+    if !noise.is_empty() {
+        h.noise(noise);
+    }
     let mut env = vec![format!("VR_SERVER_GRACE_MS={GRACE_MS}")];
     env.extend(extra.iter().map(|s| s.to_string()));
     h.helper_env(&env.iter().map(String::as_str).collect::<Vec<_>>());
-    // Always through the relay: a panicking test then ends the link, never the helper itself,
-    // so the helper still runs its drop ladder and leaves nothing behind.
+    // Always through the relay, so killing the local ssh ends the link, not the helper, as with
+    // a real sshd. Whatever a failing test leaves running, `Host`'s drop ends.
     h.relay();
     let w = h.home.join("w");
     fs::create_dir(&w).unwrap();
@@ -245,13 +253,19 @@ fn e2e_drop_helper_holds_no_socket_while_busy() {
         let still: Vec<u64> = listening(&net_dir()).into_iter().map(|l| l.1).collect();
         suspects.retain(|(_, ino, _)| still.contains(ino) && !owned.contains(ino));
     }
-    assert!(
-        suspects.is_empty(),
-        "unattributed listening sockets: {suspects:?}"
-    );
     drop(watch);
     w.remote.shutdown(true);
     w.assert_all_gone(helper, T);
+    // `/proc/net/unix` names no owner, and other programs of this user hide their fd tables on
+    // purpose (ssh-agent, gpg-agent). A socket of the helper closes when the helper exits (its
+    // children's fds are readable, so they were never suspects); one that is still listening
+    // now belonged to someone else.
+    let after: Vec<u64> = listening(&net_dir()).into_iter().map(|l| l.1).collect();
+    suspects.retain(|(_, ino, _)| !after.contains(ino));
+    assert!(
+        suspects.is_empty(),
+        "unattributed listening sockets that closed with the helper: {suspects:?}"
+    );
 }
 
 /// The network tables of this test's namespace, which the helper shares (the fake ssh starts
@@ -342,7 +356,8 @@ fn cut_before_end(b: &common::Built, check_temp: bool) {
     let helper = w.h.helper_pid();
     let up = w.h.ssh_pid();
 
-    // The helper stops reading; the save's first bytes reach the channel, the rest waits.
+    // `up` is the host side of the channel's upstream (the fake ssh became the relay's `cat`).
+    // The helper stops reading; the save's first bytes reach the relay, the rest waits.
     common::signal(helper, Signal::STOP);
     let r0 = common::read_bytes(up);
     let place = w.place.clone();
@@ -351,9 +366,16 @@ fn cut_before_end(b: &common::Built, check_temp: bool) {
         common::wait_for(T, || common::read_bytes(up) >= r0 + 64 * 1024),
         "the save's first bytes left the client"
     );
-    // The channel dies mid-transfer; the helper then reads what was in flight and sees the end.
-    w.h.kill_ssh();
+    // The relay stops too, so the helper gets only what is already in the pipe to it: far less
+    // than the 6 MiB, never the `End`. It starts the write; the temp file proves it did.
+    common::signal(up, Signal::STOP);
     common::signal(helper, Signal::CONT);
+    assert!(
+        common::wait_for(T, || !w.temps().is_empty()),
+        "the helper started writing (temp file present) before the cut"
+    );
+    // The channel dies mid-transfer; the helper sees the end of its input without an `End`.
+    w.h.kill_ssh();
     assert!(saver.join().unwrap().is_err(), "not saved");
     w.assert_all_gone(helper, AFTER_DROP);
     assert_eq!(
@@ -376,7 +398,10 @@ fn e2e_drop_cut_before_end_keeps_the_old_file() {
 
 /// Finding R30-F1: the helper can exit at the end of its grace (at once when no terminal is
 /// left) before the write worker of a cut upload has seen the end of its input and dropped its
-/// temp file, so `.a.txt.vr-tmp.<hex>` stays behind (2 of 3 runs). Un-ignore with the fix.
+/// temp file, so `.a.txt.vr-tmp.<hex>` stays behind (2 of 3 runs). Code: the grace wait
+/// `wait_grace(|| procs::live(&ctx), …)` in `crates/vr-server/src/conn.rs` against the write
+/// worker `receive` in `crates/vr-server/src/fs_write.rs` (polls its input every 100 ms).
+/// Tracked as FR-15; un-ignore with the fix.
 #[test]
 #[ignore = "R30-F1: helper exits before a cut upload's temp file is removed"]
 fn e2e_drop_cut_before_end_leaves_no_temp() {
@@ -439,17 +464,33 @@ fn e2e_drop_logs_hold_no_file_text_query_env_or_input() {
     let Some(b) = need!("e2e_drop_logs_hold_no_file_text_query_env_or_input") else {
         return;
     };
-    let client = common::client_log();
+    let (client, installed) = common::client_log();
+    // Positive control, part 1: the capture is this process's subscriber, or every "absent from
+    // the client log" check below would pass on an empty log.
+    assert!(installed, "the client log capture is the global subscriber");
     const TEXT: &str = "zqcanaryfiletext";
     const EDIT: &str = "zqcanaryedit";
     const QUERY: &str = "zqcanaryquery";
     const ENV_OK: &str = "zqcanaryenvok";
     const ENV_BAD: &str = "zqcanaryenvbad";
     const TYPED: &str = "zqcanarytyped";
-    let w = window(&b, &["VR_SERVER_LOG=1"]);
-    fs::write(w.root.join("c.txt"), format!("{TEXT}\n{QUERY}\n")).unwrap();
+    // A server path beyond the root index (the folder of the saved file) and text the host
+    // prints before the start marker (SEC-R26 names both).
+    const PATH: &str = "zqcanarypath";
+    const BANNER: &str = "zqcanarybanner";
+    let w = window_with(
+        &b,
+        &["VR_SERVER_LOG=1"],
+        format!("{BANNER} welcome text before the helper\n").as_bytes(),
+    );
+    fs::create_dir(w.root.join(PATH)).unwrap();
+    fs::write(
+        w.root.join(PATH).join("c.txt"),
+        format!("{TEXT}\n{QUERY}\n"),
+    )
+    .unwrap();
 
-    let mut doc = w.open("c.txt");
+    let mut doc = w.open(&format!("{PATH}/c.txt"));
     motion::doc_end(&mut doc.buffer, false);
     doc.buffer.insert_text(&format!("{EDIT}\n"));
     w.place.save_doc(&mut doc, SaveHow::Checked).unwrap();
@@ -493,7 +534,7 @@ fn e2e_drop_logs_hold_no_file_text_query_env_or_input() {
     w.remote.shutdown(true);
     w.assert_all_gone(helper, T);
 
-    let canaries = [TEXT, EDIT, QUERY, ENV_OK, ENV_BAD, TYPED];
+    let canaries = [TEXT, EDIT, QUERY, ENV_OK, ENV_BAD, TYPED, PATH, BANNER];
     let dir = w.h.version_dir();
     let log = dir.join("log");
     assert_eq!(common::mode_of(&log), 0o600, "helper log 0600");
@@ -504,7 +545,17 @@ fn e2e_drop_logs_hold_no_file_text_query_env_or_input() {
         }
     }
     assert!(helper_text.contains(" req "), "the helper log was on");
-    let client_text = client.lock().unwrap().join("\n");
+    // Positive control, part 2: events of this very session reached the capture, fields
+    // included (the request events carry `op=`), up to the end of the session.
+    let text = || client.lock().unwrap().join("\n");
+    assert!(
+        common::wait_for(T, || text().contains("remote session ended")),
+        "the client log recorded the session's end"
+    );
+    let client_text = text();
+    for event in ["start marker seen", "remote session connected", "op="] {
+        assert!(client_text.contains(event), "client log records {event:?}");
+    }
     for c in canaries {
         assert!(!helper_text.contains(c), "helper log holds {c}");
         assert!(!client_text.contains(c), "client log holds {c}");
@@ -514,4 +565,106 @@ fn e2e_drop_logs_hold_no_file_text_query_env_or_input() {
         helper_text.len(),
         client.lock().unwrap().len()
     );
+}
+
+/// The cleanup guard: a case that panics while the helper is stopped (as `cut_before_end` does
+/// between its STOP and CONT) and its agent's escaped children run still leaves no process.
+#[test]
+fn e2e_drop_a_panicking_case_leaves_no_process() {
+    let Some(b) = need!("e2e_drop_a_panicking_case_leaves_no_process") else {
+        return;
+    };
+    let seen: Mutex<Vec<(i32, String)>> = Mutex::new(Vec::new());
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let w = window(&b, &[]);
+        let _agent = w.agent();
+        w.wait_running(&["sleep 991", "sleep 992", "sleep 1000"]);
+        let helper = w.h.helper_pid();
+        common::signal(helper, Signal::STOP);
+        let ps = common::procs_under(&w.h.root);
+        assert!(
+            ps.iter().any(|(n, _)| *n == helper),
+            "the stopped helper is one of the host's processes: {ps:?}"
+        );
+        *seen.lock().unwrap() = ps;
+        panic!("deliberate failure while the helper is stopped");
+    }));
+    assert!(r.is_err(), "the inner case panicked");
+    let seen = seen.into_inner().unwrap();
+    assert!(
+        seen.len() >= 5,
+        "helper, relay and agent processes: {seen:?}"
+    );
+    // Same pid and same command line: still that process, not a reused pid.
+    let left: Vec<&(i32, String)> = seen
+        .iter()
+        .filter(|(n, c)| common::alive(*n) && common::cmdline(*n) == *c)
+        .collect();
+    // Never leave them behind, even when the guard is broken.
+    for (n, _) in &left {
+        common::signal(*n, Signal::CONT);
+        common::signal(*n, Signal::KILL);
+    }
+    assert!(left.is_empty(), "left after the panic: {left:?}");
+}
+
+/// `reap` signals only processes of the test folder, and only the very process it saw: a
+/// bystander that names the folder in its arguments (a `tail -f` on a log while debugging) is
+/// spared, a process working beneath the folder is ended, and a pid whose start time no longer
+/// matches (a reused pid) never gets a signal.
+#[test]
+fn e2e_drop_reap_spares_bystanders_and_reused_pids() {
+    let Some(b) = need!("e2e_drop_reap_spares_bystanders_and_reused_pids") else {
+        return;
+    };
+    let h = Host::new(&b);
+    let watched = h.bin.join("home");
+    let spawn = |cmd: &str, args: &[&std::ffi::OsStr], cwd: &Path| {
+        std::process::Command::new(cmd)
+            .args(args)
+            .current_dir(cwd)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn")
+    };
+    let mut bystander = spawn(
+        "tail",
+        &["-f".as_ref(), watched.as_os_str()],
+        Path::new("/"),
+    );
+    let mut inside = spawn("sleep", &["1000".as_ref()], &h.root);
+    let by = bystander.id() as i32;
+    assert!(
+        common::wait_for(T, || common::cmdline(by)
+            .contains(&*watched.to_string_lossy())),
+        "the bystander runs and names the folder"
+    );
+    let by_proc = common::proc_of(by).expect("bystander identity");
+
+    common::reap(&h.root, None, None);
+    let inside_gone = common::wait_for(T, || inside.try_wait().unwrap().is_some());
+    let spared = bystander.try_wait().unwrap().is_none();
+    let stale = common::Proc {
+        start: by_proc.start + 1,
+        ..by_proc
+    };
+    let stale_sent = common::signal_same(stale, Signal::KILL);
+    let still_there = bystander.try_wait().unwrap().is_none();
+    // Positive control, which also ends the bystander: the right identity does get the signal.
+    let sent = common::signal_same(by_proc, Signal::KILL);
+    let _ = bystander.kill();
+    let _ = bystander.wait();
+    let _ = inside.kill();
+    let _ = inside.wait();
+    assert!(inside_gone, "a process working beneath the folder is ended");
+    assert!(
+        spared,
+        "a process that only names the folder is not signalled"
+    );
+    assert!(
+        !stale_sent && still_there,
+        "a stale identity is never signalled"
+    );
+    assert!(sent, "the current identity is signalled");
 }

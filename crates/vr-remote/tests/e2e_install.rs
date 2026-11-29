@@ -87,10 +87,16 @@ fn e2e_install_app_carries_the_dist_hashes_and_the_helper_is_static() {
             .expect("local triple compiled in");
         assert_eq!((c.sha256, c.size), (b.sha256, b.size));
     } else {
-        eprintln!(
-            "NOTE: compiled table comes from {}, not dist/; hash check skipped",
-            manifest_origin()
+        // Without the dist manifest the hashes the app carries were not checked against this
+        // build: the case fails like a missing build.
+        common::cannot_run(
+            "e2e_install_app_carries_the_dist_hashes_and_the_helper_is_static",
+            &format!(
+                "compiled table comes from {}, not dist/server/manifest.toml",
+                manifest_origin()
+            ),
         );
+        return;
     }
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/build-server.sh");
     let out = Command::new("bash")
@@ -263,10 +269,8 @@ fn e2e_install_unsafe_folders_and_parents_refuse_and_run_nothing() {
         let (res, _) = h.connect_with(&h.options(InstallDir::parse(setting).unwrap()));
         match res {
             Err(ConnectError::BadDir { dir, .. }) => {
-                assert!(
-                    dir.starts_with(&setting[..3]),
-                    "{what}: names the folder: {dir}"
-                )
+                // The message names the configured folder itself, not a prefix of it.
+                assert_eq!(dir, setting, "{what}: names the folder")
             }
             Err(e) => panic!("{what}: expected BadDir, got {e:?}"),
             Ok(_) => panic!("{what}: connected"),

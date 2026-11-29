@@ -5,9 +5,10 @@
 //! it is left), and a second login reuses the installed helper (AC-R3, AC-R13, AC-R15, AC-R16,
 //! SEC-R2, SEC-R20, SEC-R25).
 //!
-//! Without `/usr/sbin/sshd` the test prints a visible `SKIP` line. The session's `HOME` is set to
-//! a temp folder by the sshd config (`SetEnv`), and the test checks that before anything is
-//! installed, so the user's real home is never written.
+//! Without `/usr/sbin/sshd` the test fails like a missing build (`common::cannot_run`), unless
+//! `VR_REMOTE_E2E_SKIP=1` is set. The session's `HOME` is set to a temp folder by the sshd config
+//! (`SetEnv`), and the test checks that before anything is installed, so the user's real home is
+//! never written; `PermitUserRC no` keeps sshd from running the user's own `~/.ssh/rc`.
 
 mod common;
 
@@ -45,10 +46,19 @@ struct Sshd {
     child: Child,
 }
 
+/// On success and on panic: the server, its per-login processes (taken before the server goes,
+/// while they are still its descendants, each with its start time) and anything left beneath the
+/// temp folder (the master, the helper by its installed path). Each login is signalled through
+/// `common::signal_same`, which re-checks that the pid still names the process taken earlier.
 impl Drop for Sshd {
     fn drop(&mut self) {
+        let logins = common::descendants(self.child.id() as i32);
         let _ = self.child.kill();
         let _ = self.child.wait();
+        for p in logins {
+            common::signal_same(p, rustix::process::Signal::KILL);
+        }
+        common::reap(&self.dir, None, None);
     }
 }
 
@@ -96,7 +106,7 @@ impl Sshd {
                  AllowUsers {u}\nStrictModes no\nUsePAM no\nPubkeyAuthentication yes\n\
                  PasswordAuthentication no\nKbdInteractiveAuthentication no\n\
                  AllowTcpForwarding no\nAllowAgentForwarding no\nX11Forwarding no\n\
-                 PrintMotd no\nSetEnv HOME={h} VR_SERVER_GRACE_MS={GRACE_MS}\nLogLevel ERROR\n",
+                 PrintMotd no\nPermitUserRC no\nSetEnv HOME={h} VR_SERVER_GRACE_MS={GRACE_MS}\nLogLevel ERROR\n",
                 u = user(),
                 h = home.display(),
             ),
@@ -252,8 +262,9 @@ fn connect(s: &Sshd, cm: &ControlMaster, b: &common::Built) -> (Remote, Vec<Step
 #[test]
 fn e2e_sshd_login_install_kill_of_the_master_and_relogin() {
     if !Path::new(SSHD).exists() {
-        eprintln!(
-            "SKIP e2e_sshd_login_install_kill_of_the_master_and_relogin: {SSHD} not found (D33)"
+        common::cannot_run(
+            "e2e_sshd_login_install_kill_of_the_master_and_relogin",
+            &format!("{SSHD} not found (D33)"),
         );
         return;
     }

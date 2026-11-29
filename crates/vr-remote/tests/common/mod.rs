@@ -5,8 +5,10 @@
 //! when the local ssh dies, as sshd does), `/proc` scans and a log capture.
 //!
 //! The helper is located by a small lookup here, never rebuilt: the leader runs the musl build
-//! once before these tests. Without `dist/server` every case prints a visible `SKIP` line and
-//! passes, unless `VR_REMOTE_E2E_REQUIRE=1` turns the missing build into a failure.
+//! once before these tests. A case that cannot exercise the real helper (no `dist/server`, no
+//! `sshd`, a compiled table not taken from `dist/`) fails, so a run without the build is never
+//! green by accident. `VR_REMOTE_E2E_SKIP=1` turns that into a `SKIP` line and a pass, for a
+//! contributor without the musl build; sign-off runs never set it.
 
 #![allow(dead_code)]
 
@@ -65,7 +67,21 @@ pub fn sha(b: &[u8]) -> [u8; 32] {
     Sha256::digest(b).into()
 }
 
-/// The built helper, or `None` after a visible skip line when there is no build.
+/// The variable that lets a case without the build (or without `sshd`) pass as a skip.
+pub const SKIP_VAR: &str = "VR_REMOTE_E2E_SKIP";
+
+/// A case cannot exercise what it is meant to prove. It fails, naming the cause, unless
+/// `VR_REMOTE_E2E_SKIP=1` is set; then it prints a `SKIP` line (shown only with
+/// `--nocapture`, which is why skipping is opt-in) and the caller returns early.
+pub fn cannot_run(test: &str, why: &str) {
+    if std::env::var_os(SKIP_VAR).is_some_and(|v| v == "1") {
+        eprintln!("SKIP {test}: {why} ({SKIP_VAR}=1)");
+        return;
+    }
+    panic!("{test}: {why}; set {SKIP_VAR}=1 to skip the end-to-end cases on purpose");
+}
+
+/// The built helper; `None` only when [`cannot_run`] allowed a skip.
 pub fn built(test: &str) -> Option<Built> {
     let triple = local_triple();
     let path = dist_dir().join(triple).join("vr-server");
@@ -77,14 +93,13 @@ pub fn built(test: &str) -> Option<Built> {
             path,
         }),
         Err(e) => {
-            let msg = format!(
-                "SKIP {test}: no built helper at {} ({e}); run scripts/build-server.sh first",
-                path.display()
+            cannot_run(
+                test,
+                &format!(
+                    "no built helper at {} ({e}); run scripts/build-server.sh first",
+                    path.display()
+                ),
             );
-            if std::env::var_os("VR_REMOTE_E2E_REQUIRE").is_some_and(|v| v == "1") {
-                panic!("{msg} (VR_REMOTE_E2E_REQUIRE=1)");
-            }
-            eprintln!("{msg}");
             None
         }
     }
@@ -396,6 +411,22 @@ impl Host {
         fs::write(&p, body).expect("write");
         p
     }
+
+    /// A pid file of this host, `None` when it was never written.
+    fn recorded(&self, p: &Path) -> Option<i32> {
+        fs::read_to_string(p).ok()?.trim().parse().ok()
+    }
+}
+
+/// On success and on panic alike: no process of the host outlives its test. The helper runs in
+/// its own session behind the relay, so killing the local ssh does not reach it, and a test
+/// that fails while the helper is stopped would otherwise leave it stopped forever.
+impl Drop for Host {
+    fn drop(&mut self) {
+        let helper = self.recorded(&self.shim.join("helper.pid"));
+        let ssh = self.recorded(&self.bin.join("launch.pid"));
+        reap(&self.root, helper, ssh);
+    }
 }
 
 pub fn walk(dir: &Path, f: &mut dyn FnMut(&Path)) {
@@ -462,6 +493,15 @@ pub fn wait_for(limit: Duration, mut f: impl FnMut() -> bool) -> bool {
 /// finds processes that left the session and process group too. The helper (not dumpable,
 /// cwd hidden) is found by its command line, the installed path beneath `dir`.
 pub fn procs_under(dir: &Path) -> Vec<(i32, String)> {
+    scan_under(dir)
+        .into_iter()
+        .map(|(p, cmd)| (p.pid, cmd))
+        .collect()
+}
+
+/// The scan behind [`procs_under`]: each start time is read before and after the folder check,
+/// so a pid that changed hands during the check is left out.
+fn scan_under(dir: &Path) -> Vec<(Proc, String)> {
     let me = std::process::id() as i32;
     let mut out = Vec::new();
     let Ok(rd) = fs::read_dir("/proc") else {
@@ -474,13 +514,108 @@ pub fn procs_under(dir: &Path) -> Vec<(i32, String)> {
         if n == me || !alive(n) {
             continue;
         }
+        let Some(before) = proc_of(n) else {
+            continue;
+        };
         let cmd = cmdline(n);
-        // A helper is not dumpable: its cwd link is hidden, its command line (the installed path
-        // beneath the test folder) is not.
+        // A helper is not dumpable: its cwd link is hidden, its program (argv[0], the installed
+        // path beneath the test folder) is not. Only argv[0] counts: a `tail -f` or `ls` that
+        // merely names the folder in its arguments is someone else's (and `reap` kills these).
         let here = fs::read_link(format!("/proc/{n}/cwd")).is_ok_and(|c| c.starts_with(dir))
-            || cmd.contains(&*dir.to_string_lossy());
-        if here {
-            out.push((n, cmd));
+            || cmd.starts_with(&format!("{}/", dir.display()));
+        if here && proc_of(n) == Some(before) {
+            out.push((before, cmd));
+        }
+    }
+    out
+}
+
+/// A process for good: its pid and its start time (a pid alone can be given to another program
+/// once the process ends).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Proc {
+    pub pid: i32,
+    pub start: u64,
+}
+
+/// Parent pid and start time (`/proc/<pid>/stat` fields 4 and 22); `None` when gone.
+fn stat_ppid_start(n: i32) -> Option<(i32, u64)> {
+    let s = fs::read_to_string(format!("/proc/{n}/stat")).ok()?;
+    // The fields follow the last `)`: the name may hold spaces or parentheses.
+    let (_, rest) = s.rsplit_once(')')?;
+    let f: Vec<&str> = rest.split_whitespace().collect();
+    Some((f.get(1)?.parse().ok()?, f.get(19)?.parse().ok()?))
+}
+
+/// The process `n` as it is now (`None` when gone).
+pub fn proc_of(n: i32) -> Option<Proc> {
+    stat_ppid_start(n).map(|(_, start)| Proc { pid: n, start })
+}
+
+/// Sends `s` to `p` only if it is still that process: the pidfd pins whatever process holds the
+/// pid now, the start time read after opening it says whether that is `p`, and the signal goes
+/// through the pidfd, so a pid reused at any point is never signalled. `false` when not sent.
+pub fn signal_same(p: Proc, s: rustix::process::Signal) -> bool {
+    let Some(raw) = rustix::process::Pid::from_raw(p.pid) else {
+        return false;
+    };
+    let Ok(fd) = rustix::process::pidfd_open(raw, rustix::process::PidfdFlags::empty()) else {
+        return false;
+    };
+    proc_of(p.pid) == Some(p) && rustix::process::pidfd_send_signal(&fd, s).is_ok()
+}
+
+/// The processes of [`procs_under`] with their identity (see [`scan_under`]).
+pub fn procs_under_ids(dir: &Path) -> Vec<Proc> {
+    scan_under(dir).into_iter().map(|(p, _)| p).collect()
+}
+
+/// Ends every process of a test folder: the stopped-or-running helper first (CONT, then KILL),
+/// then the local ssh, then whatever still runs beneath `root` (the ssh's group members among
+/// them). A recorded pid is signalled only while it is still one of the folder's processes, and
+/// every signal goes through [`signal_same`], so a pid the system gave to another program is
+/// never touched. Never panics: it also runs while unwinding.
+pub fn reap(root: &Path, helper: Option<i32>, ssh: Option<i32>) {
+    use rustix::process::Signal;
+    let mine = |n: i32| procs_under_ids(root).into_iter().find(|p| p.pid == n);
+    if let Some(h) = helper.and_then(mine) {
+        signal_same(h, Signal::CONT);
+        signal_same(h, Signal::KILL);
+    }
+    if let Some(s) = ssh.and_then(mine) {
+        signal_same(s, Signal::KILL);
+    }
+    // Children may still be forking when the first pass runs; a few passes settle it.
+    wait_for(Duration::from_secs(5), || {
+        let left = procs_under_ids(root);
+        for p in &left {
+            signal_same(*p, Signal::CONT);
+            signal_same(*p, Signal::KILL);
+        }
+        left.is_empty()
+    });
+}
+
+/// Live descendants of `root` (children, their children…), by walking parent pids, each with
+/// its start time so a later signal can check it is still the same process.
+pub fn descendants(root: i32) -> Vec<Proc> {
+    let mut all: Vec<(Proc, i32)> = Vec::new();
+    if let Ok(rd) = fs::read_dir("/proc") {
+        for e in rd.flatten() {
+            if let Some(n) = e.file_name().to_str().and_then(|s| s.parse::<i32>().ok())
+                && let Some((parent, start)) = stat_ppid_start(n)
+                && alive(n)
+            {
+                all.push((Proc { pid: n, start }, parent));
+            }
+        }
+    }
+    let mut out: Vec<Proc> = Vec::new();
+    let mut parents = vec![root];
+    while let Some(parent) = parents.pop() {
+        for (p, _) in all.iter().filter(|(_, pp)| *pp == parent) {
+            out.push(*p);
+            parents.push(p.pid);
         }
     }
     out
@@ -534,14 +669,17 @@ pub fn until(
 
 // --------------------------------------------------------------------------- client log capture
 
-/// Every `tracing` event of this test process at every level, fields included, as text.
-pub fn client_log() -> &'static Mutex<Vec<String>> {
-    static LOG: OnceLock<&'static Mutex<Vec<String>>> = OnceLock::new();
-    LOG.get_or_init(|| {
+/// Every `tracing` event of this test process at every level, fields included, as text, and
+/// whether this capture became the process's subscriber. When it did not (another one came
+/// first), the log stays empty and any "absent from the client log" check would prove nothing,
+/// so callers assert the flag.
+pub fn client_log() -> (&'static Mutex<Vec<String>>, bool) {
+    static LOG: OnceLock<(&'static Mutex<Vec<String>>, bool)> = OnceLock::new();
+    *LOG.get_or_init(|| {
         let log: &'static Mutex<Vec<String>> = Box::leak(Box::new(Mutex::new(Vec::new())));
         // A test binary sets it once; every thread of the client writes into it.
-        let _ = tracing::subscriber::set_global_default(Capture(log));
-        log
+        let installed = tracing::subscriber::set_global_default(Capture(log)).is_ok();
+        (log, installed)
     })
 }
 
