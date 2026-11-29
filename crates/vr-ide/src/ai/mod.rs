@@ -18,6 +18,7 @@ pub mod review;
 pub mod spawn;
 pub mod switch;
 pub mod tab_menu;
+pub mod team;
 pub mod usage;
 
 use std::ffi::OsString;
