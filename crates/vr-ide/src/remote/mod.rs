@@ -57,6 +57,8 @@ pub struct RemoteUi {
     pub link: Option<Link>,
     /// The remote window's link after the switch: its events and its reconnect supervisor.
     pub life: Option<lifecycle::Life>,
+    /// A close or disconnect whose Save all still waits for server saves (R29).
+    pub leaving: Option<lifecycle::Leave>,
 }
 
 impl Default for RemoteUi {
@@ -72,6 +74,7 @@ impl Default for RemoteUi {
             login_tab: None,
             link: None,
             life: None,
+            leaving: None,
         }
     }
 }
@@ -88,6 +91,11 @@ impl std::fmt::Debug for RemoteUi {
 }
 
 impl RemoteUi {
+    /// Whether a login tab of the link runs out of view (it holds the master).
+    pub fn login_hidden(&self) -> bool {
+        self.login_tab.is_some()
+    }
+
     /// What the window keeps for SSH workspaces in `state_dir`: the recent remote list (read
     /// only, SEC-R17) and the folder ssh runs in.
     pub fn load(&mut self, state_dir: &Path) {
@@ -494,7 +502,7 @@ fn open_login(
         ..Default::default()
     };
     let env = vec![(std::ffi::OsString::from("PATH"), path_env)];
-    match terminal::spawn_program_env(app, &output, &program, args, cwd, extras, env) {
+    match terminal::spawn_link_login(app, &output, &program, args, cwd, extras, env) {
         Ok(term) => {
             terminal::push_tab(app, term, program, output, None, true);
             if let Some(tab) = app.terminal.tabs.last_mut() {
@@ -507,6 +515,62 @@ fn open_login(
             let text = app.tf("ssh.error", &[("error", &e)]);
             app.error(text);
         }
+    }
+}
+
+/// The link of the remote window needs a new login (LoginNeeded, once per reconnect cycle):
+/// the login tab of the connect opens again with the same ssh, master and options, and the
+/// user answers ssh there (AC-R13). `false`: nothing opened (no link, a login tab already
+/// shown, or ssh could not start, which one notice says).
+pub(crate) fn reopen_login(app: &mut App) -> bool {
+    if app.remote_ui.connect.is_some() || login_index(app).is_some() {
+        return false;
+    }
+    let Some(link) = app.remote_ui.link.clone() else {
+        return false;
+    };
+    let (program, args) = app.remote_ui.backend.login(&link);
+    let target = app.remote_target().unwrap_or_default().to_string();
+    let label = app.tf("rconnect.login_label", &[("target", &target)]);
+    open_login(
+        app,
+        label,
+        program,
+        args,
+        &link.ep.cwd,
+        link.ep.path_env.clone(),
+        link.ep.env_remove.clone(),
+    );
+    login_index(app).is_some()
+}
+
+/// The master answers again: a login tab opened for the reconnect leaves the panel and keeps
+/// running out of view (`ControlPersist=no` ties the master to it), as after the connect.
+pub(crate) fn hide_login(app: &mut App) {
+    if app.remote_ui.connect.is_some() {
+        return;
+    }
+    if let Some(i) = login_index(app)
+        && app.terminal.tabs[i].running()
+        && let Some(tab) = terminal::take_tab(app, i)
+        && let Some(old) = app.remote_ui.login_tab.replace(tab)
+    {
+        old.close_later();
+    }
+}
+
+/// A login tab opened for the reconnect whose ssh ended before the master answered (the user
+/// cancelled it, or the login failed): it closes. `true` when one did.
+pub(crate) fn drop_ended_login(app: &mut App) -> bool {
+    if app.remote_ui.connect.is_some() {
+        return false;
+    }
+    match login_index(app) {
+        Some(i) if !app.terminal.tabs[i].running() => {
+            terminal::close_tab(app, i);
+            true
+        }
+        _ => false,
     }
 }
 
@@ -722,15 +786,63 @@ pub(crate) fn take_place(app: &mut App, ws: &Workspace) -> bool {
 /// one must not hold the exit).
 pub const CLOSE_WAIT: Duration = Duration::from_secs(2);
 
-/// Runs `backend.close(link)` and waits for it at most [`CLOSE_WAIT`].
-fn close_now(backend: &Arc<dyn Backend>, link: Link) {
+/// Runs `f` on a thread and waits for it at most [`CLOSE_WAIT`] (a hung ssh or helper must
+/// not hold the window).
+fn bounded(f: impl FnOnce() + Send + 'static) {
     let (tx, rx) = mpsc::channel();
-    let backend = Arc::clone(backend);
     std::thread::spawn(move || {
-        backend.close(&link);
+        f();
         let _ = tx.send(());
     });
     let _ = rx.recv_timeout(CLOSE_WAIT);
+}
+
+/// Runs `backend.close(link)` and waits for it at most [`CLOSE_WAIT`].
+fn close_now(backend: &Arc<dyn Backend>, link: Link) {
+    let backend = Arc::clone(backend);
+    bounded(move || backend.close(&link));
+}
+
+/// Ends the remote window's server side: the supervisor stops and its thread is waited for
+/// (a reconnect launch in progress is cancelled and its ssh reaped), then the helper is told to
+/// end every process of the window at once and exits (AC-R16). Each step is bounded by
+/// [`CLOSE_WAIT`].
+fn end_server(app: &mut App) {
+    if let Some(mut life) = app.remote_ui.life.take()
+        && let Some(sup) = life.take_supervisor()
+    {
+        bounded(move || sup.stop());
+    }
+    app.remote_ui.leaving = None;
+    if let Some(remote) = app.remote().cloned() {
+        bounded(move || remote.shutdown(true));
+    }
+}
+
+/// `remote.disconnect` after its question (the window already emptied): the server side
+/// ends, the master closes (`ssh -O exit`, the control folder goes) and every login tab of
+/// the link closes. The caller turns the window local.
+pub(crate) fn disconnect(app: &mut App) {
+    end_server(app);
+    let backend = Arc::clone(&app.remote_ui.backend);
+    if let Some(link) = app.remote_ui.link.take() {
+        close_now(&backend, link);
+    }
+    close_login(app);
+}
+
+/// The remote side of a window that just went local (`App::become_local`): made new, with the
+/// same backend and state folder; the recent remote list is read again from its file.
+pub(crate) fn reset(app: &mut App) {
+    let backend = Arc::clone(&app.remote_ui.backend);
+    let state = app.remote_ui.state_dir.clone();
+    app.remote_ui = RemoteUi {
+        backend,
+        ..RemoteUi::default()
+    };
+    if let Some(dir) = state {
+        app.remote_ui.load(&dir);
+    }
 }
 
 /// The window closes: the master of a connect in progress, of a handover or of the remote
@@ -738,8 +850,8 @@ fn close_now(backend: &Arc<dyn Backend>, link: Link) {
 /// each bounded by [`CLOSE_WAIT`]); every login tab, shown or kept out of view, is put in the
 /// panel so the terminal shutdown hangs it up and reaps it.
 pub fn shutdown(app: &mut App) {
-    // No reconnect may start while the master closes.
-    drop(app.remote_ui.life.take());
+    // No reconnect may start while the master closes, and none may outlive the window.
+    end_server(app);
     let backend = Arc::clone(&app.remote_ui.backend);
     let mut links = Vec::new();
     if let Some(mut c) = app.remote_ui.connect.take() {

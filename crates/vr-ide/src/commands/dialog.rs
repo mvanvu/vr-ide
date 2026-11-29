@@ -133,6 +133,12 @@ pub enum DialogAction {
     ReplaceNested(std::path::PathBuf),
     /// Unsaved files that close with that replace: Save all / Discard / Cancel.
     ReplaceNestedUnsaved(std::path::PathBuf),
+    /// The one question before a remote window closes or disconnects (AC-R16): Save all /
+    /// Discard / Cancel with unsaved files, else Close (Disconnect) / Cancel; Cancel first.
+    RemoteLeave(crate::remote::lifecycle::Leave),
+    /// The reconnect reached another server or folder (AC-R18): Disconnect / Keep open, Keep
+    /// open first.
+    RemoteNotSame,
 }
 
 pub fn answer(app: &mut App, dialog: Dialog, outcome: Outcome) {
@@ -150,6 +156,22 @@ pub fn answer(app: &mut App, dialog: Dialog, outcome: Outcome) {
     };
     if refused {
         app.ai.pending_add = None;
+        // The folder the helper opened for the question is not a root: it is closed there.
+        if let DialogAction::ReplaceNested(p) | DialogAction::ReplaceNestedUnsaved(p) = &action {
+            crate::remote::lifecycle::release_roots(app, vec![p.clone()]);
+        }
+    }
+    // `/ws open` of a server folder cancelled at a switch question: the same for its folders.
+    let switch_refused = match (&action, &outcome) {
+        (DialogAction::OpenWorkspace(ws), Outcome::Chosen(2) | Outcome::Cancelled)
+        | (DialogAction::OpenWorkspaceSessions(ws), Outcome::Cancelled) => Some(ws.paths()),
+        (DialogAction::OpenWorkspaceSessions(ws), Outcome::Chosen(b)) if *b != 0 => {
+            Some(ws.paths())
+        }
+        _ => None,
+    };
+    if let Some(paths) = switch_refused {
+        crate::remote::lifecycle::release_roots(app, paths);
     }
     match (action, outcome) {
         (_, Outcome::Pending) => {}
@@ -240,6 +262,12 @@ pub fn answer(app: &mut App, dialog: Dialog, outcome: Outcome) {
         (DialogAction::ReplaceNested(new), Outcome::Chosen(0)) => app.answer_replace_nested(new),
         (DialogAction::ReplaceNestedUnsaved(new), Outcome::Chosen(b)) => {
             app.answer_replace_nested_unsaved(new, b)
+        }
+        (DialogAction::RemoteLeave(leave), Outcome::Chosen(b)) => {
+            crate::remote::lifecycle::answer_leave(app, leave, b)
+        }
+        (DialogAction::RemoteNotSame, Outcome::Chosen(0)) => {
+            crate::remote::lifecycle::disconnect(app)
         }
         _ => {}
     }
