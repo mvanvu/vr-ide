@@ -29,6 +29,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::{Mode, OFlags, ResolveFlags};
 use rustix::io::{Errno, FdFlags};
 use rustix::process::{Pid, Signal, WaitId, WaitIdOptions};
@@ -374,6 +375,10 @@ fn spawn(l: &Launch, size: Winsize) -> std::io::Result<(Child, OwnedFd)> {
         Mode::empty(),
     )?;
     rustix::termios::tcsetwinsize(&master, size)?;
+    // Only the helper uses the master: non-blocking, so its reader and writer can stop while
+    // the PTY is full or empty instead of holding the fd in a blocked call.
+    let flags = rustix::fs::fcntl_getfl(&master)?;
+    rustix::fs::fcntl_setfl(&master, flags | OFlags::NONBLOCK)?;
 
     let mut cmd = Command::new(&l.program);
     if let Some(a0) = &l.arg0 {
@@ -447,6 +452,9 @@ struct Shared {
     lost: AtomicBool,
     /// The reader saw the end of the PTY (every slave descriptor closed).
     eof: AtomicBool,
+    /// The session is closing (tab closed, Shutdown, input past its credit): queued input is
+    /// dropped and the writer stops, even while the PTY is full.
+    input_stop: AtomicBool,
     status: Mutex<Option<ExitStatus>>,
 }
 
@@ -523,6 +531,7 @@ fn open(
         done: AtomicBool::new(false),
         lost: AtomicBool::new(false),
         eof: AtomicBool::new(false),
+        input_stop: AtomicBool::new(false),
         status: Mutex::new(None),
     });
 
@@ -660,6 +669,7 @@ fn run(
             closing = true;
             input = None;
             writer = None;
+            shared.input_stop.store(true, Ordering::Release);
             shared.wake();
             procs::close(ctx, pid);
         }
@@ -716,7 +726,13 @@ fn read_loop(ctx: &Ctx, shared: &Shared, master: &OwnedFd) {
                 return;
             }
             Ok(n) => n,
-            Err(Errno::INTR) | Err(Errno::AGAIN) => continue,
+            Err(Errno::INTR) => continue,
+            Err(Errno::AGAIN) => {
+                if !ready(master, PollFlags::IN, &stop) {
+                    return;
+                }
+                continue;
+            }
             // EIO: every slave descriptor is closed.
             Err(_) => {
                 shared.eof.store(true, Ordering::Release);
@@ -747,15 +763,25 @@ fn read_loop(ctx: &Ctx, shared: &Shared, master: &OwnedFd) {
 
 /// Queued client input → the PTY; written bytes go back to the client as input credit in
 /// batches. A program that reads nothing blocks this write, so nothing more is granted and the
-/// client waits with what it has not sent.
+/// client waits with what it has not sent. The master is non-blocking, so a closing session
+/// stops this thread even while the PTY is full: it never holds the master past its stream.
 fn write_loop(master: &OwnedFd, rx: &Receiver<Vec<u8>>, owed: &AtomicUsize, shared: &Shared) {
+    let stop = || shared.input_stop.load(Ordering::Acquire) || shared.done.load(Ordering::Acquire);
     let mut written = 0usize;
     while let Ok(bytes) = rx.recv() {
         let mut rest = bytes.as_slice();
         while !rest.is_empty() {
+            if stop() {
+                return;
+            }
             match rustix::io::write(master, rest) {
                 Ok(n) => rest = &rest[n..],
-                Err(Errno::INTR) | Err(Errno::AGAIN) => {}
+                Err(Errno::INTR) => {}
+                Err(Errno::AGAIN) => {
+                    if !ready(master, PollFlags::OUT, &stop) {
+                        return;
+                    }
+                }
                 Err(_) => return,
             }
         }
@@ -763,6 +789,29 @@ fn write_loop(master: &OwnedFd, rx: &Receiver<Vec<u8>>, owed: &AtomicUsize, shar
         if written >= INPUT_GRANT_BATCH {
             grant(owed, shared, written);
             written = 0;
+        }
+    }
+}
+
+/// How long a reader or writer waiting on the master sleeps before it looks at its stop
+/// condition again.
+const MASTER_WAIT: Timespec = Timespec {
+    tv_sec: 0,
+    tv_nsec: 100_000_000,
+};
+
+/// Waits until the non-blocking master is ready for `events` (or hung up); false once `stop`
+/// holds or poll fails.
+fn ready(master: &OwnedFd, events: PollFlags, stop: &impl Fn() -> bool) -> bool {
+    loop {
+        if stop() {
+            return false;
+        }
+        match poll(&mut [PollFd::new(master, events)], Some(&MASTER_WAIT)) {
+            Ok(0) | Err(Errno::INTR) => {}
+            // Ready, hung up or in error: the next read or write tells which.
+            Ok(_) => return true,
+            Err(_) => return false,
         }
     }
 }

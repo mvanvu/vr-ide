@@ -503,6 +503,8 @@ impl Shared {
             slot.overflowed.store(true, Ordering::Relaxed);
             slot.cancelled = true;
             let _ = self.send_control(&ClientMsg::Cancel { stream: id });
+            // A PTY sender waiting for input credit sees the cancel at once.
+            self.input_cv.notify_all();
             return;
         }
         slot.queued.fetch_add(n, Ordering::Relaxed);

@@ -759,6 +759,59 @@ mod pty {
         assert_eq!(s.state(), SessionState::Connected);
     }
 
+    /// The terminal's write of `writer` ends within `T`; its result.
+    fn joined_within(writer: thread::JoinHandle<std::io::Result<()>>) -> std::io::Result<()> {
+        let end = Instant::now() + T;
+        while !writer.is_finished() {
+            assert!(Instant::now() < end, "the terminal's write still hangs");
+            thread::sleep(Duration::from_millis(20));
+        }
+        writer.join().unwrap()
+    }
+
+    #[test]
+    fn a_program_that_exits_while_its_input_waits_for_credit_ends_the_wait() {
+        let (remote, mut f) = connect();
+        let h = spawn_async(&remote, req(Program::Shell));
+        let (pty, _) = f.start_pty(44);
+        let l = split(h.join().unwrap().unwrap());
+        let mut input = l.input;
+        let writer = thread::spawn(move || input.write_all(&vec![b'e'; 400 * 1024]));
+        assert_eq!(
+            input_bytes(&mut f, pty, Duration::from_millis(500)),
+            INITIAL_PTY_INPUT_CREDIT as usize
+        );
+        // The program exits while the pump waits: the answer ends the wait.
+        f.res(
+            pty,
+            Ok(Response::PtyExit {
+                code: Some(0),
+                signal: None,
+            }),
+        );
+        assert!(joined_within(writer).is_err(), "the write went through");
+        assert_eq!(l.control.wait(T), Some(TermStatus::Exited(0)));
+        assert_eq!(remote.session().unwrap().state(), SessionState::Connected);
+    }
+
+    #[test]
+    fn a_link_drop_while_input_waits_for_credit_ends_the_wait() {
+        let (remote, mut f) = connect();
+        let h = spawn_async(&remote, req(Program::Shell));
+        let (pty, _) = f.start_pty(45);
+        let l = split(h.join().unwrap().unwrap());
+        let mut input = l.input;
+        let writer = thread::spawn(move || input.write_all(&vec![b'd'; 400 * 1024]));
+        assert_eq!(
+            input_bytes(&mut f, pty, Duration::from_millis(500)),
+            INITIAL_PTY_INPUT_CREDIT as usize
+        );
+        f.hang_up();
+        assert!(joined_within(writer).is_err(), "the write went through");
+        assert_eq!(l.control.wait(T), Some(TermStatus::ConnectionLost));
+        drop(remote);
+    }
+
     #[test]
     fn input_credit_past_what_was_sent_or_on_a_stream_without_input_closes_the_session() {
         // Nothing sent yet: any grant would pass the starting credit.

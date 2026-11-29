@@ -891,6 +891,44 @@ fn pty_repeated_large_pastes_into_a_program_that_reads_nothing_wait_and_it_lives
     h.shutdown();
 }
 
+/// Threads of the helper process.
+fn threads_of(pid: u32) -> usize {
+    fs::read_dir(format!("/proc/{pid}/task"))
+        .map(|d| d.count())
+        .unwrap_or(0)
+}
+
+#[test]
+fn pty_closing_a_tab_whose_input_waits_ends_every_thread_of_that_pty() {
+    let place = Place::new();
+    let mut h = Helper::start(&place, &path_with_bin(&place), place.tmp.path(), &[]);
+    let helper = h.child.as_ref().expect("helper").id();
+    h.ping(1);
+    let base = threads_of(helper);
+    let m = marker("noread-close");
+    let (id, _) = h.agent(&["noread"], &m);
+    h.output_until(id, "READY", WAIT);
+    // The helper's PTY writer is now blocked on a full PTY.
+    let p = h.paced_pastes(id, 5, Duration::from_secs(1));
+    assert!(p.sent < 5 * PASTE, "the program took every paste");
+    h.send(ClientMsg::Cancel { stream: id });
+    assert_eq!(h.res(id, WAIT), Err(RpcError::Cancelled));
+    wait_none(&m, Duration::from_secs(8));
+    // The writer, the reader, the waiter and the stream's own thread all end with the tab, so
+    // no thread keeps the PTY master open until the helper exits.
+    let until = Instant::now() + Duration::from_secs(5);
+    while threads_of(helper) > base {
+        assert!(
+            Instant::now() < until,
+            "threads {base} -> {} after the tab closed",
+            threads_of(helper)
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+    h.ping(2);
+    h.shutdown();
+}
+
 #[test]
 fn pty_input_credit_comes_back_as_the_program_reads_it() {
     let place = Place::new();
