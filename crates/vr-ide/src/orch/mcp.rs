@@ -69,9 +69,10 @@ const MAX_PER_TREE: usize = 4;
 /// Connections from no known tree waiting for a session to be bound.
 const MAX_WAITING: usize = 4;
 
-/// Calls still running (timed-out ones included) per tool, and for all tools together.
-const MAX_RUNNING_PER_TOOL: usize = 2;
-const MAX_RUNNING: usize = 16;
+/// Call threads still running after their call timed out: per session and tool, and for all
+/// sessions together. Calls within their time limit are never counted or refused.
+const MAX_OVERDUE_PER_TOOL: usize = 2;
+const MAX_OVERDUE: usize = 16;
 
 /// Refusal reasons of the endpoint itself (the process-tree ones are [`Refusal`]).
 const LIMIT: &str = "connection limit";
@@ -378,8 +379,7 @@ struct Shared {
     waiting: AtomicUsize,
     next_conn: AtomicU64,
     live: Mutex<Vec<Live>>,
-    /// Calls still running per tool, the timed-out ones included.
-    running: Arc<Mutex<HashMap<String, usize>>>,
+    overdue: Overdue,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -518,7 +518,7 @@ impl McpServer {
             waiting: AtomicUsize::new(0),
             next_conn: AtomicU64::new(0),
             live: Mutex::new(Vec::new()),
-            running: Arc::new(Mutex::new(HashMap::new())),
+            overdue: Arc::new(Mutex::new(HashMap::new())),
         });
         let io_err = |e: io::Error| McpError::Io(path.clone(), e);
         listener.set_nonblocking(true).map_err(io_err)?;
@@ -557,6 +557,12 @@ impl McpServer {
 
     /// Binds `token` to the live process `pid` vr-ide spawned for it (the leader's PTY child,
     /// a worker); false when the token or the process is unknown.
+    ///
+    /// Contract for the spawner (P2-8 / P2-12a): call this right after the spawn returns,
+    /// before doing anything else for that process. Until it is bound, a connection from no
+    /// known tree may wait for it (≤ 4 such connections, within the 5 s auth deadline), and a
+    /// child of the new process is not yet counted against that session's tree. Prompt
+    /// binding keeps both windows to the time between `spawn` and this call.
     pub fn bind_root(&self, token: &Token, pid: u32) -> bool {
         let Some(root) = Root::of(pid, self.shared.procs.as_ref()) else {
             return false;
@@ -784,6 +790,7 @@ fn session_loop(
 ) {
     let handler = ConnHandler {
         shared,
+        key,
         ctx: CallCtx {
             role,
             peer_pid: pid,
@@ -821,6 +828,8 @@ fn session_loop(
 
 struct ConnHandler<'a> {
     shared: &'a Shared,
+    /// The session (grant key) the connection authenticated as.
+    key: usize,
     ctx: CallCtx,
 }
 
@@ -852,75 +861,82 @@ impl Handler for ConnHandler<'_> {
             self.ctx.clone(),
             args,
             self.shared.call_limit,
-            &self.shared.running,
+            self.key,
+            &self.shared.overdue,
         ))
     }
 }
 
-/// Takes one running-call slot of `name` until dropped.
-struct CallSlot {
-    running: Arc<Mutex<HashMap<String, usize>>>,
-    name: String,
+/// Call threads still running after their call timed out, per (session key, tool).
+type Overdue = Arc<Mutex<HashMap<(usize, String), usize>>>;
+
+/// Whether `session` may start another call of `name`: refused only while that session already
+/// has [`MAX_OVERDUE_PER_TOOL`] timed-out threads of the tool, or all sessions together
+/// [`MAX_OVERDUE`]. In-flight calls that have not timed out never count.
+fn overdue_allows(overdue: &Overdue, session: usize, name: &str) -> bool {
+    let o = lock(overdue);
+    let total: usize = o.values().sum();
+    let mine = o.get(&(session, name.to_string())).copied().unwrap_or(0);
+    mine < MAX_OVERDUE_PER_TOOL && total < MAX_OVERDUE
 }
 
-impl CallSlot {
-    /// `None` when the tool already has [`MAX_RUNNING_PER_TOOL`] calls running or all tools
-    /// together [`MAX_RUNNING`].
-    fn take(running: &Arc<Mutex<HashMap<String, usize>>>, name: &str) -> Option<CallSlot> {
-        let mut r = lock(running);
-        let total: usize = r.values().sum();
-        let mine = r.entry(name.to_string()).or_default();
-        if *mine >= MAX_RUNNING_PER_TOOL || total >= MAX_RUNNING {
-            return None;
-        }
-        *mine += 1;
-        Some(CallSlot {
-            running: running.clone(),
-            name: name.to_string(),
-        })
-    }
-}
-
-impl Drop for CallSlot {
-    fn drop(&mut self) {
-        if let Some(n) = lock(&self.running).get_mut(&self.name) {
-            *n = n.saturating_sub(1);
-        }
-    }
+/// One call's handover between the caller and its thread: whoever comes second settles the
+/// overdue count (the caller marks a time-out only while the thread still runs; the thread
+/// unmarks it when it ends).
+#[derive(Default)]
+struct CallState {
+    done: bool,
+    overdue: bool,
 }
 
 /// Runs one call on its own thread; the result comes back over a channel, or a time-out result
-/// after `limit`. A timed-out thread keeps its slot until it ends, so a tool that hangs gets no
-/// new threads past [`MAX_RUNNING_PER_TOOL`].
+/// after `limit`. A timed-out thread counts against its session and tool until it ends, so a
+/// tool that hangs gets no new threads from that session past [`MAX_OVERDUE_PER_TOOL`].
 fn run_bounded(
     tool: Arc<dyn Tool>,
     ctx: CallCtx,
     args: Value,
     limit: Duration,
-    running: &Arc<Mutex<HashMap<String, usize>>>,
+    session: usize,
+    overdue: &Overdue,
 ) -> ToolResult {
     let name = tool.spec().name;
-    let Some(slot) = CallSlot::take(running, &name) else {
+    if !overdue_allows(overdue, session, &name) {
         return ToolResult::err(format!(
-            "{name}: earlier calls are still running; try again later"
+            "{name}: earlier calls are still running after their time limit; try again later"
         ));
-    };
+    }
+    let state = Arc::new(Mutex::new(CallState::default()));
     let (tx, rx) = mpsc::channel();
+    let (st, od, key) = (state.clone(), overdue.clone(), (session, name.clone()));
     let spawned = thread::Builder::new()
         .name("vr-mcp-call".into())
         .spawn(move || {
-            let _slot = slot;
             let _ = tx.send(tool.call(&ctx, args));
+            let mut s = lock(&st);
+            s.done = true;
+            if s.overdue
+                && let Some(n) = lock(&od).get_mut(&key)
+            {
+                *n = n.saturating_sub(1);
+            }
         });
     if spawned.is_err() {
         return ToolResult::err(format!("{name}: cannot start the call"));
     }
     match rx.recv_timeout(limit) {
         Ok(r) => r,
-        Err(RecvTimeoutError::Timeout) => ToolResult::err(format!(
-            "{name} did not finish within {} ms; long work must return a handle",
-            limit.as_millis()
-        )),
+        Err(RecvTimeoutError::Timeout) => {
+            let mut s = lock(&state);
+            if !s.done {
+                s.overdue = true;
+                *lock(overdue).entry((session, name.clone())).or_default() += 1;
+            }
+            ToolResult::err(format!(
+                "{name} did not finish within {} ms; long work must return a handle",
+                limit.as_millis()
+            ))
+        }
         Err(RecvTimeoutError::Disconnected) => ToolResult::err(format!("{name} failed")),
     }
 }
@@ -1073,6 +1089,25 @@ mod tests {
         }
     }
 
+    /// Works for 50 ms, well inside the 300 ms test call limit.
+    struct Hold;
+    impl Tool for Hold {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "hold".into(),
+                description: "works briefly".into(),
+                input_schema: json!({"type": "object"}),
+            }
+        }
+        fn allowed(&self, _: &Role) -> bool {
+            true
+        }
+        fn call(&self, _: &CallCtx, _: Value) -> ToolResult {
+            thread::sleep(Duration::from_millis(50));
+            ToolResult::ok("held")
+        }
+    }
+
     struct Slow;
     impl Tool for Slow {
         fn spec(&self) -> ToolSpec {
@@ -1096,6 +1131,7 @@ mod tests {
         r.register(Echo).unwrap();
         r.register(LeaderOnly).unwrap();
         r.register(Slow).unwrap();
+        r.register(Hold).unwrap();
         r
     }
 
@@ -1323,7 +1359,7 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert_eq!(names, ["echo", "merge_task", "slow"]);
+        assert_eq!(names, ["echo", "merge_task", "slow", "hold"]);
         let v = rpc(
             &mut r,
             &mut w,
@@ -1678,7 +1714,7 @@ mod tests {
         let (mut r, mut w, _) = connect(f.server.socket_path(), &token.hex());
         init(&mut r, &mut w);
         // Each call times out after 300 ms while its thread sleeps on for 2 s.
-        for id in 0..MAX_RUNNING_PER_TOOL as i64 {
+        for id in 0..MAX_OVERDUE_PER_TOOL as i64 {
             let v = rpc(&mut r, &mut w, id, "tools/call", json!({"name": "slow"}));
             let text = v["result"]["content"][0]["text"]
                 .as_str()
@@ -1699,6 +1735,39 @@ mod tests {
             json!({"name": "echo", "arguments": {"text": "x"}}),
         );
         assert_eq!(v["result"]["isError"], false);
+        // Another session is not held back by this session's timed-out threads.
+        let other = f.server.issue(Role::Leader).unwrap();
+        assert!(f.server.bind_root(&other, me()));
+        let (mut r2, mut w2, _) = connect(f.server.socket_path(), &other.hex());
+        init(&mut r2, &mut w2);
+        let v = rpc(&mut r2, &mut w2, 1, "tools/call", json!({"name": "slow"}));
+        let text = v["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("did not finish"), "{text}");
+    }
+
+    #[test]
+    fn three_sessions_calling_one_tool_at_once_are_all_served() {
+        let f = start();
+        let barrier = Arc::new(std::sync::Barrier::new(3));
+        let clients: Vec<_> = (0..3)
+            .map(|_| {
+                let token = f.server.issue(Role::Leader).unwrap();
+                assert!(f.server.bind_root(&token, me()));
+                let (mut r, mut w, reply) = connect(f.server.socket_path(), &token.hex());
+                assert_eq!(reply, json!({ AUTH_KEY: "ok" }));
+                init(&mut r, &mut w);
+                let b = barrier.clone();
+                thread::spawn(move || {
+                    b.wait();
+                    rpc(&mut r, &mut w, 1, "tools/call", json!({"name": "hold"}))
+                })
+            })
+            .collect();
+        for c in clients {
+            let v = c.join().unwrap();
+            assert_eq!(v["result"]["isError"], false, "{v}");
+            assert_eq!(v["result"]["content"][0]["text"], "held");
+        }
     }
 
     #[test]
