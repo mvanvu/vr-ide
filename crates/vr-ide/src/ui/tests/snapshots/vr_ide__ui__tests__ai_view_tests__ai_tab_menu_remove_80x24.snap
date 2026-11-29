@@ -2,7 +2,7 @@
 source: crates/vr-ide/src/ui/tests/ai_view_tests.rs
 expression: t.backend()
 ---
-" /home/user/DEV/vr-ide                          │ 1  2 claude@work 63/41%  3  + "
+" /home/user/DEV/vr-ide                          │ 1  2 claude@work 63% x  3   + "
 " vr-ide v0.1.0                                  │> re┌ Remove account ──┐bs whos"
 " Thứ tư 01/01/2025  ÂL 2/12/2024                │  fi│   personal       │ notice"
 "  + AI session   ctrl+f12                       │    │   work           │       "

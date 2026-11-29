@@ -419,9 +419,54 @@ pub fn on_limit(app: &mut App, i: usize, now: Instant) {
         app.warn(format!(
             "{who} hit its limit right after the switch; not switching again"
         ));
+        // No second switch at once (SEC-29), but the session is not left stuck either: it
+        // waits for the earliest known reset (D90, D94), which cannot loop faster than the
+        // resets do. The account may have been limited outside vr-ide (A4a review).
+        wait_after_settle(app, i, now, wall());
         return;
     }
     move_on(app, i, now, wall());
+}
+
+/// The limit of `account` as recorded (written or not yet), unless it is a guess, which is not
+/// named as the time the account is limited until.
+fn known_until(app: &App, tool: &str, account: Option<&str>) -> Option<i64> {
+    app.ai
+        .state_dir
+        .as_deref()
+        .zip(limits::state_key(tool, account))
+        .and_then(|(state, key)| {
+            let a = *app.ai.state_writes.load(state).get(&key)?;
+            a.limited_until.filter(|_| !a.guessed)
+        })
+}
+
+/// Session `i` hit its limit within [`SETTLE`] of a switch: nothing is switched to now, but
+/// with a reset ahead known for its own account or for another one passed over for its limit,
+/// it waits for the earliest one as [`wait_or_notice`] does, then goes on there. Without one
+/// the warning already given stays the only notice.
+fn wait_after_settle(app: &mut App, i: usize, now: Instant, secs: i64) {
+    let Some(state) = app.ai.state_dir.clone() else {
+        return;
+    };
+    let s = &app.ai.sessions[i];
+    let (tool, here) = (s.tool.clone(), s.account.clone());
+    let until = known_until(app, &tool, here.as_deref());
+    let known = app.ai.state_writes.load(&state);
+    // Only read, never held: no switch starts here.
+    let skipped: Vec<(Option<String>, Skip)> =
+        order_after(here.as_deref(), &accounts::for_tool(&state, &tool))
+            .into_iter()
+            .filter_map(|a| {
+                known_usable(&known, &tool, a.as_deref(), secs)
+                    .err()
+                    .map(|why| (a, why))
+            })
+            .collect();
+    if let Some((t, to)) = soonest_reset(app, i, until, &skipped, secs) {
+        // An account not passed over may be free: the notice does not say none is.
+        start_wait(app, i, t, to, now, secs, WaitNotice::AfterSwitch);
+    }
 }
 
 /// Session `i` leaves its account: the next usable one takes over (its run hung up first), or,
@@ -437,16 +482,7 @@ fn move_on(app: &mut App, i: usize, now: Instant, secs: i64) {
         turn_off(app, i);
         return;
     }
-    // A guessed reset is not named as the time the account is limited until.
-    let until = app
-        .ai
-        .state_dir
-        .as_deref()
-        .zip(limits::state_key(&tool, from.as_deref()))
-        .and_then(|(state, key)| {
-            let a = *app.ai.state_writes.load(state).get(&key)?;
-            a.limited_until.filter(|_| !a.guessed)
-        });
+    let until = known_until(app, &tool, from.as_deref());
     let mut tried = vec![from.clone()];
     let mut skipped = Vec::new();
     let Some((to, lock)) = choose(app, &tool, from.as_deref(), &mut tried, &mut skipped, secs)
@@ -490,31 +526,68 @@ fn wait_or_notice(
     now: Instant,
     secs: i64,
 ) {
+    let Some((t, to)) = soonest_reset(app, i, until, skipped, secs) else {
+        let tool = app.ai.sessions[i].tool.clone();
+        none_left(app, &tool, skipped);
+        return;
+    };
+    // An account passed over as busy is not limited: the notice must not say all of them are.
+    let busy = skipped.iter().any(|(_, why)| matches!(why, Skip::Busy));
+    let key = if busy {
+        WaitNotice::NoneFree
+    } else {
+        WaitNotice::AllLimited
+    };
+    start_wait(app, i, t, to, now, secs, key);
+}
+
+/// The reset [`wait_or_notice`] waits for, with the account it goes on with: the earliest one
+/// ahead of `secs` among the session's own (`until`) and the accounts passed over for a known
+/// limit; none when another account was passed over for a reason other than a limit or busy,
+/// or the tool has no named accounts.
+fn soonest_reset(
+    app: &App,
+    i: usize,
+    until: Option<i64>,
+    skipped: &[(Option<String>, Skip)],
+    secs: i64,
+) -> Option<(i64, Option<String>)> {
     let s = &app.ai.sessions[i];
-    let tool = s.tool.clone();
-    let here = s.account.clone();
-    let soonest = until
-        .map(|t| (exact(t, s.usage.as_ref()), here))
+    let named = app
+        .ai
+        .state_dir
+        .as_deref()
+        .is_some_and(|state| !accounts::for_tool(state, &s.tool).is_empty());
+    let all = skipped
+        .iter()
+        .all(|(_, why)| matches!(why, Skip::Limited(_) | Skip::Busy));
+    if !(named && all) {
+        return None;
+    }
+    until
+        .map(|t| (exact(t, s.usage.as_ref()), s.account.clone()))
         .into_iter()
         .chain(skipped.iter().filter_map(|(a, why)| match why {
             Skip::Limited(Some(t)) => Some((*t, a.clone())),
             _ => None,
         }))
         .filter(|(t, _)| *t > secs)
-        .min_by_key(|(t, _)| *t);
-    let named = app
-        .ai
-        .state_dir
-        .as_deref()
-        .is_some_and(|state| !accounts::for_tool(state, &tool).is_empty());
-    let all = skipped
-        .iter()
-        .all(|(_, why)| matches!(why, Skip::Limited(_) | Skip::Busy));
-    let Some((t, to)) = soonest.filter(|_| named && all) else {
-        none_left(app, &tool, skipped);
-        return;
-    };
+        .min_by_key(|(t, _)| *t)
+}
+
+/// Session `i` waits until `t` (unix seconds), then goes on with account `to`; the notice
+/// `notice` (with the tool, the time and the account) says so.
+fn start_wait(
+    app: &mut App,
+    i: usize,
+    t: i64,
+    to: Option<String>,
+    now: Instant,
+    secs: i64,
+    notice: WaitNotice,
+) {
     let s = &mut app.ai.sessions[i];
+    let tool = s.tool.clone();
     let left = Duration::from_secs(u64::try_from(t - secs).unwrap_or(0));
     s.switch.wait = Some(Wait {
         at: now + left + RESET_MARGIN,
@@ -526,14 +599,23 @@ fn wait_or_notice(
     let account = usage::account_name(&tool, to.as_deref());
     let args: [(&str, &dyn std::fmt::Display); 3] =
         [("tool", &tool), ("when", &when), ("account", &account)];
-    // An account passed over as busy is not limited: the notice must not say all of them are.
-    let busy = skipped.iter().any(|(_, why)| matches!(why, Skip::Busy));
-    let text = if busy {
-        app.tf("ai_switch.wait_none_free", &args)
-    } else {
-        app.tf("ai_switch.wait_all_limited", &args)
+    let text = match notice {
+        WaitNotice::AllLimited => app.tf("ai_switch.wait_all_limited", &args),
+        WaitNotice::NoneFree => app.tf("ai_switch.wait_none_free", &args),
+        WaitNotice::AfterSwitch => app.tf("ai_switch.wait_after_switch", &args),
     };
     app.warn(text);
+}
+
+/// What the notice of a wait for a reset says besides when and where it goes on.
+#[derive(Clone, Copy)]
+enum WaitNotice {
+    /// Every other account was passed over for its limit.
+    AllLimited,
+    /// Another account was passed over as busy (D94): not all of them are limited.
+    NoneFree,
+    /// A limit right after a switch (SEC-29): accounts not looked at may be free.
+    AfterSwitch,
 }
 
 /// The reset `shown` on the tool's screen, to the second: the report of the same run has the
@@ -844,7 +926,7 @@ fn start(app: &mut App, i: usize, now: Instant) {
             s.mode = mode;
             // The windows and the warnings shown belong to the account left (D36).
             s.usage = None;
-            s.high_warned = Default::default();
+            s.high_warned.new_account();
             s.usage_file = usage_files.as_ref().map(|f| f.report.clone());
             s.usage_files = usage_files;
             s.usage_poll = Default::default();

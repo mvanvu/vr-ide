@@ -1334,6 +1334,9 @@ impl Writes {
 // ---- sessions -----------------------------------------------------------------------------------
 
 /// What a session's limit watch remembers between loop passes.
+/// A usage window as the tab shows it: whole percent and reset.
+type ShownWindow = Option<(u32, Option<i64>)>;
+
 #[derive(Default)]
 pub struct Watch {
     /// The program printed since the last pass.
@@ -1353,9 +1356,10 @@ pub struct Watch {
     works_saved: bool,
     /// This run already cleared (or found no) `limited_until` from a report under 100 %.
     clear_checked: bool,
-    /// The usage windows this run last recorded as its account's last usage (D92): a report
-    /// that changed only its model or id is not written again.
-    usage_recorded: Option<(Option<Window>, Option<Window>)>,
+    /// The usage this run last recorded as its account's last usage (D92), as shown (whole
+    /// percent and reset per window): a report that changed only its model, its id or a
+    /// fraction of a percent is not written again (no locked write on the UI thread for it).
+    usage_recorded: Option<[ShownWindow; 2]>,
     /// This run's login screen was recorded.
     login_marked: bool,
     /// The latest of what the user typed this run (at most [`TYPED_MAX`] characters, lines split
@@ -1751,9 +1755,12 @@ pub(crate) fn on_report(app: &mut App, i: usize) {
     let works = u.session_id.is_some() && !s.limit_watch.works_saved;
     let clear =
         !s.limit_seen && !s.limit_watch.clear_checked && below_full(&u.at(usage::now_secs()));
-    let windows = Some((u.five_hour, u.seven_day));
-    let last =
-        LastUsage::of(u, usage::now_secs()).filter(|_| s.limit_watch.usage_recorded != windows);
+    let last = LastUsage::of(u, usage::now_secs());
+    let windows = last.map(|l| {
+        [l.five_hour, l.seven_day]
+            .map(|w| w.map(|w| (usage::shown(w.used_percentage), w.resets_at)))
+    });
+    let last = last.filter(|_| s.limit_watch.usage_recorded != windows);
     if let Some(last) = last {
         s.limit_watch.usage_recorded = windows;
         app.ai.state_writes.keep(&key, Record::Usage(last));

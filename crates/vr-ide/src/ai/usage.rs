@@ -64,8 +64,8 @@ pub const STAT_GAP: Duration = Duration::from_millis(250);
 
 const MODEL_MAX: usize = 64;
 const LINE_MAX: usize = 120;
-/// `resets_at` is kept only within [now − 1 day, now + 35 days] (SEC-25).
-const RESET_PAST: i64 = 86_400;
+/// A `resets_at` later than now + 35 days is dropped (SEC-25); one in the past, however long
+/// ago, means the window has started again ([`Window::at`], BASE-53).
 const RESET_FUTURE: i64 = 35 * 86_400;
 const SETTINGS_EXT: &str = ".json";
 const REPORT_EXT: &str = ".report";
@@ -190,11 +190,15 @@ pub(super) fn parse_window(w: &Value, now: i64) -> Option<Window> {
     let resets_at = w
         .get("resets_at")
         .and_then(reset_time)
-        .filter(|t| (now - RESET_PAST..=now + RESET_FUTURE).contains(t));
-    Some(Window {
-        used_percentage,
-        resets_at,
-    })
+        .filter(|t| *t <= now + RESET_FUTURE);
+    // A reset in the past, however long ago, has happened (BASE-53).
+    Some(
+        Window {
+            used_percentage,
+            resets_at,
+        }
+        .at(now),
+    )
 }
 
 /// Unix seconds (an integer or a fraction) or an RFC 3339 time.
@@ -308,7 +312,7 @@ const MONTH_NAMES: [&str; 12] = [
 ];
 
 /// The whole-number part, so a shown `90%` always comes with the warning.
-fn shown(pct: f64) -> u32 {
+pub(super) fn shown(pct: f64) -> u32 {
     // Finite and within 0..=1000 by `parse_window`.
     pct.floor() as u32
 }
@@ -354,6 +358,29 @@ pub fn compact_suffix(u: &Usage, names: [&str; 2]) -> Option<Suffix> {
     Some(Suffix { text, warn })
 }
 
+/// The narrowest suffix (D97 as amended): the window nearer its limit alone, the 5-hour one on
+/// a tie: bare as ` 63%`, the weekly one with its one-letter `mark` as ` 91%w`. It warns only
+/// for the window it shows; the tab carries a warning of the other one with its `!` (D39).
+pub fn one_window_suffix(u: &Usage, mark: &str) -> Option<Suffix> {
+    let (w, mark) = match (u.five_hour, u.seven_day) {
+        (Some(f), Some(w)) if shown(w.used_percentage) > shown(f.used_percentage) => (w, mark),
+        (Some(f), _) => (f, ""),
+        (None, Some(w)) => (w, mark),
+        (None, None) => return None,
+    };
+    let text = format!(" {}%{mark}", shown(w.used_percentage));
+    let warn = (w.used_percentage >= WARN_PERCENT).then(|| (1, text.chars().count() - 1));
+    Some(Suffix { text, warn })
+}
+
+/// True when any known window is at [`WARN_PERCENT`] or more.
+pub fn any_warns(u: &Usage) -> bool {
+    [u.five_hour, u.seven_day]
+        .into_iter()
+        .flatten()
+        .any(|w| w.used_percentage >= WARN_PERCENT)
+}
+
 fn suffix_of(u: &Usage, names: [&str; 2]) -> Option<Suffix> {
     let mut text = String::new();
     let mut warn: Option<(usize, usize)> = None;
@@ -386,13 +413,27 @@ pub(crate) fn roll_over(app: &mut crate::app::App, now: i64) -> bool {
             changed = true;
         }
     };
+    // A "used 9x% of its limit" warning is untrue once that window's reset passed (A4a QC).
+    let mut untrue = Vec::new();
     for s in &mut app.ai.sessions {
         if let Some(u) = &mut s.usage {
             roll(u);
         }
+        s.high_warned.shown.retain(|(t, text)| {
+            let keep = *t > now;
+            if !keep {
+                untrue.push(text.clone());
+            }
+            keep
+        });
     }
     for u in app.ai.account_usage.values_mut() {
         roll(u);
+    }
+    if !untrue.is_empty() {
+        let before = app.notices.len();
+        app.notices.retain(|n| !untrue.contains(&n.text));
+        changed |= app.notices.len() != before;
     }
     changed
 }
@@ -475,26 +516,41 @@ pub fn show(app: &mut crate::app::App, rest: &str) -> Result<(), String> {
 }
 
 /// The windows a session already warned about (AC-4): per window, the reset time of the one
-/// warned last (`Some(None)`: warned, its reset not known).
-#[derive(Debug, Default, Clone, Copy, PartialEq)]
-pub struct Warned([Option<Option<i64>>; 2]);
+/// warned last (`Some(None)`: warned, its reset not known); and the warnings still on screen
+/// with the reset that makes them untrue, cleared by [`roll_over`] once it passes.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct Warned {
+    seen: [Option<Option<i64>>; 2],
+    shown: Vec<(i64, String)>,
+}
 
 impl Warned {
     /// True when window `k` ending at `resets_at` was not warned about yet; records it. A
     /// report without a reset time is taken as the window already seen.
     fn first(&mut self, k: usize, resets_at: Option<i64>) -> bool {
-        match self.0[k] {
+        match self.seen[k] {
             Some(seen) if seen.is_none() || resets_at.is_none() || seen == resets_at => {
                 if seen.is_none() {
-                    self.0[k] = Some(resets_at);
+                    self.seen[k] = Some(resets_at);
                 }
                 false
             }
             _ => {
-                self.0[k] = Some(resets_at);
+                self.seen[k] = Some(resets_at);
                 true
             }
         }
+    }
+
+    /// Nothing warned about yet (a new run's account, D36).
+    pub fn none(&self) -> bool {
+        self.seen == [None, None]
+    }
+
+    /// The session moved to another account (D36): its windows start unwarned, while the
+    /// warnings shown for the account left still go once their reset passes.
+    pub fn new_account(&mut self) {
+        self.seen = [None, None];
     }
 }
 
@@ -528,10 +584,14 @@ pub(crate) fn warn_high(app: &mut crate::app::App, i: usize, now: i64) {
                 )
             })
             .unwrap_or_default();
-        texts.push(format!(
+        let text = format!(
             "{who} used {}% of its {name} limit{reset}",
             shown(w.used_percentage)
-        ));
+        );
+        if let Some(t) = w.resets_at {
+            s.high_warned.shown.push((t, text.clone()));
+        }
+        texts.push(text);
     }
     for t in texts {
         app.warn(t);

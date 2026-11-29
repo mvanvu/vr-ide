@@ -1520,6 +1520,23 @@ fn ai_usage_report_keeps_the_accounts_last_usage() {
     assert!((before..=after).contains(&u.as_of), "{}", u.as_of);
     // The read API: what this window knows, the records not written yet included.
     assert_eq!(crate::ai::limits::known(&app)["claude/default"], got);
+
+    // A6 review: a report that moves a window by a fraction of a percent (the shown 63% stays)
+    // is not written again; one that changes the shown percent is.
+    let mut report = |pct: f64| {
+        let u = app.ai.sessions[0].usage.as_mut().unwrap();
+        u.five_hour.as_mut().unwrap().used_percentage = pct;
+        crate::ai::limits::on_report(&mut app, 0);
+        crate::ai::limits::load_state(&state)["claude/default"]
+            .usage
+            .unwrap()
+            .five_hour
+            .unwrap()
+            .used_percentage
+    };
+    assert_eq!(report(63.4), 63.0, "same shown percent: no write");
+    assert_eq!(report(63.9), 63.0, "same shown percent: no write");
+    assert_eq!(report(64.2), 64.2, "a new shown percent is written");
 }
 
 /// QC F1: a program with no input box echoes what the user typed at column 0; that text is
@@ -1670,6 +1687,25 @@ fn notice_once_at_90_percent() {
         usage_notices(&app),
         [
             first,
+            format!(
+                "claude used 90% of its 5-hour limit (resets {})",
+                clock(reset + 5 * 3600)
+            ),
+            format!(
+                "claude used 93% of its weekly limit (resets {})",
+                clock(week)
+            ),
+        ]
+    );
+    // A4a QC: once a window's reset passed its warning is untrue and goes, also after the
+    // session moved to another account; the others stay.
+    app.ai.sessions[0].high_warned.new_account();
+    assert!(!crate::ai::usage::roll_over(&mut app, reset - 1));
+    assert_eq!(usage_notices(&app).len(), 3);
+    assert!(crate::ai::usage::roll_over(&mut app, reset));
+    assert_eq!(
+        usage_notices(&app),
+        [
             format!(
                 "claude used 90% of its 5-hour limit (resets {})",
                 clock(reset + 5 * 3600)

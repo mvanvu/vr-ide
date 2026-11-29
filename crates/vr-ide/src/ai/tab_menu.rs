@@ -178,10 +178,12 @@ pub const REMOVE: &str = "Remove account…";
 pub const RENAME: &str = "Rename…";
 pub const CLOSE: &str = "Close";
 
-/// `5h 63% · wk 41%`: an account row's usage; the windows not reported are left out.
-pub fn short_usage(u: &usage::Usage) -> Option<String> {
-    let parts: Vec<String> = [("5h", u.five_hour), ("wk", u.seven_day)]
+/// `5h 63% · wk 41%`: an account row's usage, its windows named `names` (the tab's words, in
+/// the language in use); the windows not reported are left out.
+pub fn short_usage(u: &usage::Usage, names: [&str; 2]) -> Option<String> {
+    let parts: Vec<String> = names
         .into_iter()
+        .zip([u.five_hour, u.seven_day])
         .filter_map(|(name, w)| w.map(|w| format!("{name} {}%", w.used_percentage.floor() as u32)))
         .collect();
     (!parts.is_empty()).then(|| parts.join(" · "))
@@ -298,7 +300,8 @@ fn account_usage(
         .cloned()
         .or_else(kept)
         .map(|u| u.at(now));
-    if let Some(text) = last.as_ref().and_then(short_usage) {
+    let names = [app.t("tabs.usage_5h"), app.t("tabs.usage_week")];
+    if let Some(text) = last.as_ref().and_then(|u| short_usage(u, names)) {
         return text;
     }
     match key.and_then(|k| known.get(&k).copied()) {

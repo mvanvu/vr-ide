@@ -652,6 +652,52 @@ fn bar_fits(app: &mut App, width: u16) {
     );
 }
 
+/// D97: the active tab keeps its close `x` while any usage shows; the usage gives way in one
+/// order (labelled → compact pair → the window nearer its limit → hidden) at every width, so a wider bar never
+/// shows less of it than a narrower one.
+#[test]
+fn the_usage_gives_way_before_the_close_x_in_one_order() {
+    let mut app = panel_app(3);
+    for s in &mut app.ai.sessions {
+        s.attention = None;
+    }
+    app.ai.sessions[0].usage = usage(63.0, Some(20.0));
+    app.ai.sessions[1].usage = usage(63.0, Some(41.0));
+    app.ai.sessions[2].usage = usage(12.0, Some(30.0));
+    app.ai.active = 1;
+    let rank = |label: &str| {
+        if label.contains("5h 63% wk 41%") {
+            3
+        } else if label.contains("63/41%") {
+            2
+        } else if label.contains(" 63% ") {
+            1
+        } else {
+            0
+        }
+    };
+    let mut last = 0;
+    let mut seen = Vec::new();
+    for w in 12..=140u16 {
+        let bar = crate::ui::ai_view::tab_bar(&app, w);
+        let tab = bar.tabs.iter().find(|t| t.index == 1).unwrap();
+        let r = rank(&tab.label);
+        assert!(
+            r >= last,
+            "{w}: {:?} shows less than a narrower bar",
+            tab.label
+        );
+        if r > 0 {
+            assert!(tab.close.is_some(), "{w}: {:?} lost its x first", tab.label);
+        }
+        if !seen.contains(&r) {
+            seen.push(r);
+        }
+        last = r;
+    }
+    assert_eq!(seen, [0, 1, 2, 3], "every form is used at some width");
+}
+
 #[test]
 fn label_shows_usage_suffix() {
     let mut app = usage_app();
@@ -938,6 +984,23 @@ fn ai_tab_menu_lists_usage_and_accounts() {
         assert!(!rows.iter().any(|r| r.contains("default")), "{rows:?}");
         assert_eq!(app.ai.sessions.len(), 3);
     }
+}
+
+/// A4a review: the account rows name the windows as the tab does, in the language in use.
+#[test]
+fn ai_tab_menu_account_usage_reads_the_language_in_use() {
+    let state = tempfile::tempdir().unwrap();
+    let mut app = menu_app(state.path());
+    app.settings.language = crate::i18n::Lang::Vi;
+    app.ai.active = 0;
+    draw(&mut app, 120, 40);
+    right_click_tab(&mut app, 1);
+    let t = draw(&mut app, 120, 40);
+    let rows = squeezed(&menu_rows(&app, &t));
+    assert!(
+        rows.iter().any(|r| r == "● work 5h 63% · tuần 41%"),
+        "{rows:?}"
+    );
 }
 
 /// AC-13: the reset times are those `/ai usage` shows.

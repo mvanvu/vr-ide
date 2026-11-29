@@ -122,11 +122,15 @@ fn parse_status_rejects_bad_id_and_oversize() {
     assert_eq!(window("-5", "null").unwrap().used_percentage, 0.0);
     assert_eq!(window("\"NaN\"", "null"), None);
     assert_eq!(window("63", "253402300799").unwrap().resets_at, None);
+    // A reset in the past, however long ago, has happened: the window started again (BASE-53).
+    let reset = Window {
+        used_percentage: 0.0,
+        resets_at: None,
+    };
+    assert_eq!(window("63", &(NOW - 2 * 86_400).to_string()), Some(reset));
     assert_eq!(
-        window("63", &(NOW - 2 * 86_400).to_string())
-            .unwrap()
-            .resets_at,
-        None
+        window("100", &(NOW - 400 * 86_400).to_string()),
+        Some(reset)
     );
     assert_eq!(
         window("63", &(NOW + 36 * 86_400).to_string())
@@ -157,7 +161,8 @@ fn resets_at_rfc3339_and_seconds() {
         let json = format!(
             r#"{{"rate_limits":{{"seven_day":{{"used_percentage":1,"resets_at":{resets}}}}}}}"#
         );
-        parse_status_at(json.as_bytes(), NOW)
+        // Read a second before NOW: a reset at or before the read means the window started again.
+        parse_status_at(json.as_bytes(), NOW - 1)
             .unwrap()
             .seven_day
             .unwrap()
@@ -807,6 +812,7 @@ fn a_report_read_after_its_reset_reads_as_reset() {
     assert_eq!(u.five_hour, window(0.0, None));
     assert_eq!(u.seven_day, window(100.0, Some(NOW + 86_400)));
     let late = read_report_at(&path, NOW + 86_400).unwrap();
+    assert_eq!(late.five_hour, window(0.0, None), "a reset a day past");
     assert_eq!(late.seven_day, window(0.0, None), "weekly reset");
 }
 
@@ -862,4 +868,49 @@ fn compact_suffix_pairs_the_windows() {
     assert_eq!(c(&u), Some((" 10/41%".into(), None)));
     u.five_hour = None;
     assert_eq!(c(&u), Some((" wk 41%".into(), None)));
+}
+
+/// D97 (amended): the narrowest form shows the window nearer its limit, the 5-hour one on a
+/// tie: bare for the 5-hour window, with the one-letter mark for the weekly one; it warns only
+/// for the window it shows (the tab's `!` tells a warning of the hidden one).
+#[test]
+fn one_window_suffix_shows_the_window_nearer_its_limit() {
+    let c = |u: &Usage, mark: &str| one_window_suffix(u, mark).map(|s| (s.text, s.warn));
+    let mut u = Usage::default();
+    assert_eq!(c(&u, "w"), None);
+    u.five_hour = window(95.0, None);
+    assert_eq!(c(&u, "w"), Some((" 95%".into(), Some((1, 3)))));
+    u.seven_day = window(41.0, None);
+    assert_eq!(
+        c(&u, "w"),
+        Some((" 95%".into(), Some((1, 3)))),
+        "5-hour higher"
+    );
+    u.five_hour = window(63.0, None);
+    u.seven_day = window(91.0, None);
+    assert_eq!(
+        c(&u, "w"),
+        Some((" 91%w".into(), Some((1, 4)))),
+        "weekly higher"
+    );
+    assert_eq!(c(&u, "t"), Some((" 91%t".into(), Some((1, 4)))), "vi mark");
+    u.seven_day = window(63.4, None);
+    assert_eq!(
+        c(&u, "w"),
+        Some((" 63%".into(), None)),
+        "a tie shows the 5-hour one"
+    );
+    u.five_hour = window(20.0, None);
+    u.seven_day = window(41.0, None);
+    assert_eq!(c(&u, "w"), Some((" 41%w".into(), None)));
+    u.five_hour = window(95.0, None);
+    u.seven_day = window(96.0, None);
+    assert_eq!(c(&u, "w"), Some((" 96%w".into(), Some((1, 4)))));
+    assert!(any_warns(&u));
+    u.five_hour = None;
+    assert_eq!(
+        c(&u, "w"),
+        Some((" 96%w".into(), Some((1, 4)))),
+        "weekly alone"
+    );
 }
