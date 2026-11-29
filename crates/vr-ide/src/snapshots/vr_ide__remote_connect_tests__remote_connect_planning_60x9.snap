@@ -1,0 +1,12 @@
+---
+source: crates/vr-ide/src/remote_connect_tests.rs
+expression: "popup(&app, 60, 9)"
+---
+
+            ┌ SSH: bob@h ─────────────────────┐
+            │ › Reading the ssh configuration │
+            │   Checking the server           │
+            │   Starting                      │
+            │                                 │
+            │ esc cancel                      │
+            └─────────────────────────────────┘
