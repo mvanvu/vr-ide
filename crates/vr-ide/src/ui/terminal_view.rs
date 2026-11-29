@@ -167,7 +167,7 @@ pub fn tab_bar(app: &App, width: u16) -> TabBar {
         .map(|t| {
             let exit = match t.status() {
                 TermStatus::Exited(code) => format!(" [{code}]"),
-                TermStatus::ConnectionLost => " [connection lost]".to_string(),
+                TermStatus::ConnectionLost => app.t("remote_term.tab_lost").to_string(),
                 TermStatus::Running => String::new(),
             };
             (t.title(), exit)
@@ -319,18 +319,33 @@ pub(crate) fn render_grid(
     };
     let cursor = render_cells(buf, area, Some(tab), panel.selection, theme);
     let w = usize::from(area.width);
-    if let TermStatus::Exited(code) = tab.status() {
+    let status = tab.status();
+    if status != TermStatus::Running {
         let y = area.y + area.height - 1;
         let row = Rect::new(area.x, y, area.width, 1);
         buf.set_style(row, theme.popup);
         // Both actions stay visible: the wording shortens before anything is cut.
+        let code = match status {
+            TermStatus::Exited(code) => code,
+            _ => 0,
+        };
         let args: [(&str, &dyn std::fmt::Display); 2] =
             [("code", &code), ("close_key", &close_key)];
-        let forms = [
-            crate::i18n::tf(lang, "terminal.exit_long", &args),
-            crate::i18n::tf(lang, "terminal.exit_mid", &args),
-            crate::i18n::tf(lang, "terminal.exit_short", &args),
-        ];
+        use crate::i18n::tf;
+        let forms = if status == TermStatus::ConnectionLost {
+            // A server PTY whose link dropped (AC-R15, D32).
+            [
+                tf(lang, "remote_term.lost_long", &args),
+                tf(lang, "remote_term.lost_mid", &args),
+                tf(lang, "remote_term.lost_short", &args),
+            ]
+        } else {
+            [
+                tf(lang, "terminal.exit_long", &args),
+                tf(lang, "terminal.exit_mid", &args),
+                tf(lang, "terminal.exit_short", &args),
+            ]
+        };
         let text = forms.iter().find(|t| width_of(t) <= w).unwrap_or(&forms[2]);
         buf.set_stringn(area.x, y, text, w, theme.popup);
         return None;
