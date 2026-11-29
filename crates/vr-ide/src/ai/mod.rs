@@ -158,6 +158,9 @@ pub struct AiSession {
     pub auto_switch: bool,
     /// The switch in progress and what bounds the next one (SEC-28, SEC-29, SEC-30).
     pub(crate) switch: switch::State,
+    /// The scroll bar showed once: its column stays reserved, so a program that clears its
+    /// scrollback cannot flip the bar and the PTY width back and forth.
+    pub(crate) bar_latched: std::cell::Cell<bool>,
     /// Started by "AI: Start Team" (T4b): every later run of this tab is a team run on the copy
     /// checked for that run (SEC-T8); the session file keeps only this kind (SEC-T9).
     pub team: bool,
@@ -200,6 +203,7 @@ impl AiSession {
             limit_watch: Default::default(),
             high_warned: Default::default(),
             auto_switch: true,
+            bar_latched: std::cell::Cell::new(false),
             switch: Default::default(),
             team: false,
             restore_pos: None,
@@ -270,9 +274,11 @@ pub struct AiPanel {
     /// What the session store last got from [`restore::report`]; `None` until
     /// [`restore::from_session`] ran (no `--session`, or not restored yet).
     pub(crate) reported: Option<crate::session::AiSection>,
-    selecting: bool,
+    pub(crate) selecting: bool,
     /// The program got a mouse press; drags and the release go to it until that release.
     captured: bool,
+    /// The scroll bar is being dragged.
+    pub(crate) bar_drag: bool,
     /// The separator is being dragged.
     resizing: bool,
     /// `state_dir()/ai`, where sessions keep earlier versions (D8); `None`: changes are not
@@ -357,6 +363,7 @@ impl AiPanel {
             reported: None,
             selecting: false,
             captured: false,
+            bar_drag: false,
             resizing: false,
             changes_dir: None,
             changes_total: Arc::default(),
@@ -1814,8 +1821,9 @@ pub fn fit(app: &mut App, grid: Rect) {
     }
     for s in &app.ai.sessions {
         let reserved = crate::ui::ai_view::reserved_rows(app, s, grid);
-        s.tab
-            .resize(grid.width, grid.height - reserved, app.cell_px);
+        let width =
+            grid.width - u16::from(crate::ui::ai_view::bar_rect(s, grid, reserved).is_some());
+        s.tab.resize(width, grid.height - reserved, app.cell_px);
     }
 }
 
@@ -2085,11 +2093,24 @@ pub fn handle_mouse(app: &mut App, ev: &MouseEvent) -> bool {
         area.width,
         area.height.saturating_sub(1 + list_rows),
     );
+    if app.ai.bar_drag {
+        let bar = app.ai.active_session().and_then(|s| {
+            let reserved = crate::ui::ai_view::reserved_rows(app, s, grid_area);
+            crate::ui::ai_view::bar_rect(s, grid_area, reserved)
+        });
+        match (ev.kind, bar) {
+            (MK::Drag(MB::Left), Some(bar)) => bar_scroll_to(app, bar, ev.row),
+            // Anything else means the left button is up (a missed release included).
+            _ => app.ai.bar_drag = false,
+        }
+        app.dirty = true;
+        return true;
+    }
     if matches!(ev.kind, MK::Down(_)) {
         app.ai.captured = false;
     }
     if app.ai.captured && matches!(ev.kind, MK::Drag(_) | MK::Up(_)) {
-        let (row, col) = term::clamp_cell(grid_area, ev.column, ev.row);
+        let (row, col) = term::clamp_cell(cell_area(app, grid_area), ev.column, ev.row);
         if matches!(ev.kind, MK::Up(_)) {
             app.ai.captured = false;
         }
@@ -2097,7 +2118,7 @@ pub fn handle_mouse(app: &mut App, ev: &MouseEvent) -> bool {
         return true;
     }
     if app.ai.selecting && matches!(ev.kind, MK::Drag(MB::Left) | MK::Up(MB::Left)) {
-        let cell = term::clamp_cell(grid_area, ev.column, ev.row);
+        let cell = term::clamp_cell(cell_area(app, grid_area), ev.column, ev.row);
         if let Some(sel) = &mut app.ai.selection {
             sel.head = cell;
         }
@@ -2166,6 +2187,37 @@ pub fn handle_mouse(app: &mut App, ev: &MouseEvent) -> bool {
         }
         return true;
     }
+    let bar = app.ai.active_session().and_then(|s| {
+        let reserved = crate::ui::ai_view::reserved_rows(app, s, grid_area);
+        crate::ui::ai_view::bar_rect(s, grid_area, reserved)
+    });
+    if let Some(bar) = bar
+        && ev.column == bar.x
+        && ev.row >= bar.y
+        && ev.row < bar.y + bar.height
+    {
+        match ev.kind {
+            MK::Down(MB::Left) => {
+                app.ai.bar_drag = true;
+                bar_scroll_to(app, bar, ev.row);
+            }
+            MK::ScrollUp | MK::ScrollDown => {
+                let lines = WHEEL_LINES as isize;
+                if let Some(s) = app.ai.active_session_mut() {
+                    s.tab.scroll_by(if ev.kind == MK::ScrollUp {
+                        lines
+                    } else {
+                        -lines
+                    });
+                }
+            }
+            _ => {}
+        }
+        if matches!(ev.kind, MK::Down(MB::Left) | MK::ScrollUp | MK::ScrollDown) {
+            app.ai.selection = None;
+        }
+        return true;
+    }
     let Some(s) = app.ai.active_session_mut() else {
         return true;
     };
@@ -2210,6 +2262,30 @@ pub fn handle_mouse(app: &mut App, ev: &MouseEvent) -> bool {
         _ => {}
     }
     true
+}
+
+/// `grid_area` without the scroll bar's column: the cells the program can be told about.
+fn cell_area(app: &App, grid_area: Rect) -> Rect {
+    let bar = app.ai.active_session().and_then(|s| {
+        let reserved = crate::ui::ai_view::reserved_rows(app, s, grid_area);
+        crate::ui::ai_view::bar_rect(s, grid_area, reserved)
+    });
+    Rect::new(
+        grid_area.x,
+        grid_area.y,
+        grid_area.width - u16::from(bar.is_some()),
+        grid_area.height,
+    )
+}
+
+/// Scrolls the active session so the scroll bar's thumb sits at screen row `row`.
+fn bar_scroll_to(app: &mut App, bar: Rect, row: u16) {
+    let Some(s) = app.ai.active_session_mut() else {
+        return;
+    };
+    let rel = row.clamp(bar.y, bar.y + bar.height - 1) - bar.y;
+    let want = crate::ui::scrollbar::scroll_at(bar.height, s.tab.grid.scrollback_len, rel);
+    s.tab.scroll_by(want as isize - s.tab.scroll as isize);
 }
 
 fn bar_hit(app: &App, x: u16) -> Option<BarHit> {

@@ -1428,3 +1428,130 @@ fn a_narrow_tab_bar_keeps_both_windows_compact() {
         bar_fits(&mut app, w);
     }
 }
+
+/// B1: a session with more output than its view shows a scroll bar in the grid's last column,
+/// the thumb at the bottom while following; with no history there is none.
+fn scrolled_app(history: usize, scroll: usize) -> App {
+    let mut app = panel_app(1);
+    let tab = &mut app.ai.sessions[0].tab;
+    tab.grid.scrollback_len = history;
+    tab.scroll = scroll;
+    app
+}
+
+#[test]
+fn ai_scroll_bar_snapshots() {
+    snap(
+        "ai_scroll_bar",
+        &mut scrolled_app(200, 0),
+        &[(120, 40), (80, 24)],
+    );
+    snap(
+        "ai_scroll_bar_back",
+        &mut scrolled_app(200, 100),
+        &[(120, 40), (80, 24)],
+    );
+}
+
+#[test]
+fn ai_scroll_bar_hides_without_history_and_follows_the_scroll() {
+    let mut app = scrolled_app(0, 0);
+    let t = draw(&mut app, 120, 40);
+    let last = app.layout.ai.x + app.layout.ai.width - 1;
+    assert!(!(1..40).any(|y| t.backend().buffer()[(last, y)].symbol() == "█"));
+    let mut app = scrolled_app(200, 0);
+    let t = draw(&mut app, 120, 40);
+    let buf = t.backend().buffer();
+    assert_eq!(buf[(last, 39 - 1)].symbol(), "█", "thumb at the bottom");
+    assert_eq!(buf[(last, 2)].symbol(), "│", "track above it");
+}
+
+#[test]
+fn ai_scroll_bar_click_and_drag_scroll_the_session() {
+    use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+    let mut app = scrolled_app(200, 0);
+    draw(&mut app, 120, 40);
+    let x = app.layout.ai.x + app.layout.ai.width - 1;
+    let mouse = |app: &mut App, kind, row| {
+        app.handle_mouse(MouseEvent {
+            kind,
+            column: x,
+            row,
+            modifiers: KeyModifiers::NONE,
+        });
+        draw(app, 120, 40);
+    };
+    // Top of the bar: the oldest lines.
+    mouse(&mut app, MouseEventKind::Down(MouseButton::Left), 1);
+    assert_eq!(app.ai.sessions[0].tab.scroll, 200);
+    // Dragging down moves back toward the live bottom; the release ends the drag.
+    mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), 38);
+    assert_eq!(app.ai.sessions[0].tab.scroll, 0);
+    mouse(&mut app, MouseEventKind::Up(MouseButton::Left), 38);
+    mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), 1);
+    assert_eq!(app.ai.sessions[0].tab.scroll, 0, "no drag after release");
+}
+
+fn bar_mouse(app: &mut App, kind: crossterm::event::MouseEventKind, column: u16, row: u16) {
+    app.handle_mouse(crossterm::event::MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers: crossterm::event::KeyModifiers::NONE,
+    });
+}
+
+#[test]
+fn ai_scroll_bar_stays_once_shown_when_the_scrollback_is_cleared() {
+    let mut app = scrolled_app(200, 0);
+    draw(&mut app, 120, 40);
+    app.ai.sessions[0].tab.grid.scrollback_len = 0;
+    let t = draw(&mut app, 120, 40);
+    let last = app.layout.ai.x + app.layout.ai.width - 1;
+    // With no history the thumb fills the whole track.
+    assert_eq!(t.backend().buffer()[(last, 2)].symbol(), "█", "bar stays");
+}
+
+#[test]
+fn ai_selection_drag_never_reports_the_bar_column() {
+    use crossterm::event::{MouseButton, MouseEventKind};
+    let mut app = scrolled_app(200, 0);
+    draw(&mut app, 120, 40);
+    let x = app.layout.ai.x + app.layout.ai.width - 1;
+    app.ai.selection = Some(crate::commands::terminal::Selection {
+        anchor: (0, 0),
+        head: (0, 0),
+    });
+    app.ai.selecting = true;
+    bar_mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), x + 5, 5);
+    let head = app.ai.selection.as_ref().unwrap().head;
+    assert_eq!(
+        head.1,
+        usize::from(x - app.layout.ai.x) - 1,
+        "last grid column"
+    );
+}
+
+#[test]
+fn ai_scroll_bar_ignores_other_buttons_and_never_sticks_on_a_missed_up() {
+    use crossterm::event::{MouseButton, MouseEventKind};
+    let mut app = scrolled_app(200, 0);
+    draw(&mut app, 120, 40);
+    let x = app.layout.ai.x + app.layout.ai.width - 1;
+    app.ai.selection = Some(crate::commands::terminal::Selection {
+        anchor: (0, 0),
+        head: (0, 3),
+    });
+    bar_mouse(&mut app, MouseEventKind::Down(MouseButton::Right), x, 5);
+    assert!(
+        app.ai.selection.is_some(),
+        "right click keeps the selection"
+    );
+    bar_mouse(&mut app, MouseEventKind::Down(MouseButton::Left), x, 5);
+    assert!(app.ai.bar_drag);
+    bar_mouse(&mut app, MouseEventKind::Moved, x, 5);
+    assert!(
+        !app.ai.bar_drag,
+        "an event without the button ends the drag"
+    );
+}

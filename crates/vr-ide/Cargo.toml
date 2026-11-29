@@ -21,13 +21,14 @@ vr-git.workspace = true
 vr-remote.workspace = true
 vr-proto.workspace = true
 vr-almanac.workspace = true
-rustix = { workspace = true, features = ["event", "process", "rand", "stdio"] }
+rustix = { workspace = true, features = ["event", "fs", "net", "process", "rand", "stdio", "thread"] }
 ratatui.workspace = true
 crossterm.workspace = true
 arboard.workspace = true
 ropey.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 similar.workspace = true
 ignore.workspace = true
 toml.workspace = true
