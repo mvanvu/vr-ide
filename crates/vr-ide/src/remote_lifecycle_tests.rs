@@ -109,6 +109,8 @@ fn settle(app: &mut App, what: &str, done: impl Fn(&App) -> bool) {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         app.tick(Instant::now());
+        // A workspace job's late answer, applied as the event loop does.
+        app.drain_ws_job();
         if done(app) {
             return;
         }
@@ -259,6 +261,9 @@ fn drive(app: &mut App, fx: &Fixture, state: &LinkState) {
         LinkState::Closed => fx.remote.shutdown(false),
     }
     settle(app, &format!("{state:?}"), state_is(state.clone()));
+    // The state is set before its event is sent: one more tick after it applies the event.
+    std::thread::sleep(Duration::from_millis(30));
+    app.tick(Instant::now());
 }
 
 /// Every state the status row shows, with the full text expected at 120 columns.
@@ -484,11 +489,10 @@ fn remote_lifecycle_drop_and_reconnect_tell_once_and_recheck_changed_files() {
 fn remote_lifecycle_login_needed_and_failures_give_one_notice_each() {
     let (mut app, fx) = window(&[]);
     drive(&mut app, &fx, &LinkState::LoginNeeded);
-    assert!(
-        notices(&app).contains("bob@h: ssh needs a new login"),
-        "{}",
-        notices(&app)
-    );
+    // The state is set before its event reaches the window: the notice follows on a tick.
+    settle(&mut app, "the login notice", |a| {
+        notices(a).contains("bob@h: ssh needs a new login")
+    });
 
     let (mut app, fx) = window(&[]);
     drive(&mut app, &fx, &LinkState::Failed(FailReason::GaveUp));
@@ -637,4 +641,927 @@ fn remote_lifecycle_connect_attaches_the_link_and_the_window_close_stops_it() {
     assert!(status_row(&mut w.app, 120).starts_with(" SSH: bob@h "));
     crate::remote::shutdown(&mut w.app);
     assert!(w.app.remote_ui.life.is_none());
+}
+
+// ---- R29b: login again, fence question, retry, close question, disconnect, session -----------
+
+fn confirm(app: &App) -> crate::ui::dialog::ConfirmDialog {
+    match app.dialog.as_ref().map(|d| &d.widget) {
+        Some(DialogWidget::Confirm(c)) => c.clone(),
+        _ => panic!("no confirm dialog: {}", notices(app)),
+    }
+}
+
+/// Answers the open confirm dialog with the button `label` (Right moves, Enter answers).
+fn choose(app: &mut App, label: &str) {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    let c = confirm(app);
+    let i = c.buttons.iter().position(|b| b == label).unwrap();
+    let n = c.buttons.len();
+    for _ in 0..(i + n - c.selected) % n {
+        app.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+    }
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+}
+
+fn dialog_action(app: &App) -> Option<String> {
+    app.dialog.as_ref().map(|d| format!("{:?}", d.action))
+}
+
+/// A connect-flow window (fake ssh backend, testkit helper) on /home/bob/proj whose login
+/// program is `login` (a stand-in for ssh's login).
+fn connected(login: &str) -> crate::remote_connect_wiring_tests::World {
+    use crate::remote_connect_tests::Script;
+    use crate::remote_connect_wiring_tests::{pick, picker_ready, run_until, world};
+    let w = world(true, vec![Script::Ok]);
+    *w.fake.login_cmd.lock().unwrap() =
+        Some((PathBuf::from("/bin/sh"), vec!["-c".into(), login.into()]));
+    let mut w = w;
+    crate::commands::remote::slash(&mut w.app, TARGET).unwrap();
+    run_until(&mut w.app, "the picker", picker_ready);
+    pick(&mut w.app, "/home/bob/proj");
+    run_until(&mut w.app, "the remote window", |a| a.is_remote());
+    w.app.notices.clear();
+    w
+}
+
+fn login_tabs(app: &App) -> usize {
+    (app.terminal.tabs.iter())
+        .filter(|t| t.connect_login.is_some())
+        .count()
+}
+
+/// Counts launches; every launch fails (a dead helper file, say).
+struct CountFails(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Connector for CountFails {
+    fn master_alive(&mut self) -> bool {
+        true
+    }
+    fn launch(&mut self, _: bool, _: &Stop) -> Attempt {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Attempt {
+            result: Err(ConnectError::HashMismatch),
+            installed: false,
+        }
+    }
+}
+
+/// The master is gone until `back` is set; then launches use `Again`.
+struct LoginThenAgain {
+    back: Arc<std::sync::atomic::AtomicBool>,
+    again: Again,
+}
+
+impl Connector for LoginThenAgain {
+    fn master_alive(&mut self) -> bool {
+        self.back.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    fn launch(&mut self, may_install: bool, stop: &Stop) -> Attempt {
+        self.again.launch(may_install, stop)
+    }
+}
+
+/// The first wait holds until `open` is set (or the supervisor stops); later ones pass.
+struct Gate {
+    open: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Clock for Gate {
+    fn wait(&mut self, _: Duration, stop: &Stop) {
+        while !self.open.load(std::sync::atomic::Ordering::SeqCst) && !stop.is_set() {
+            stop.wait(Duration::from_millis(5));
+        }
+    }
+}
+
+/// A launch that waits for the stop; `ended` is set when the supervisor's thread drops it.
+struct Waits {
+    ended: Arc<std::sync::atomic::AtomicBool>,
+    hang: bool,
+}
+
+impl Connector for Waits {
+    fn master_alive(&mut self) -> bool {
+        true
+    }
+    fn launch(&mut self, _: bool, stop: &Stop) -> Attempt {
+        if self.hang {
+            // Ignores the stop: the window's close must not wait for it past its bound.
+            std::thread::sleep(Duration::from_secs(8));
+        } else {
+            stop.wait(Duration::from_secs(600));
+            // The cancel path takes a moment (killing and reaping the launch's ssh): the
+            // close must wait for it, not just set the stop.
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        Attempt {
+            result: Err(ConnectError::Cancelled),
+            installed: false,
+        }
+    }
+}
+
+impl Drop for Waits {
+    fn drop(&mut self) {
+        self.ended.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+// -- m3: one Life, distinct notices across a drop and a reconnect --
+
+#[test]
+fn remote_lifecycle_one_supervisor_drop_then_reconnect_leaves_one_current_notice() {
+    let (mut app, fx) = window(&[("a.txt", "a\n")]);
+    let open_gate = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let conn = Again {
+        dir: fx.install.path().to_path_buf(),
+        prefix: fx.prefix.clone(),
+        kept: Vec::new(),
+    };
+    supervise(
+        &mut app,
+        &fx,
+        Box::new(conn),
+        Box::new(Gate {
+            open: open_gate.clone(),
+        }),
+    );
+    fx.handle.kill();
+    settle(
+        &mut app,
+        "reconnecting",
+        state_is(LinkState::Reconnecting { n: 1 }),
+    );
+    let lost: Vec<String> = (app.notices.iter())
+        .map(|n| n.text.clone())
+        .filter(|t| t.contains("connection to bob@h lost"))
+        .collect();
+    assert_eq!(lost.len(), 1, "exactly one drop notice: {}", notices(&app));
+    open_gate.store(true, std::sync::atomic::Ordering::SeqCst);
+    settle(&mut app, "the reconnect", |a| {
+        notices(a).contains("reconnected to bob@h")
+    });
+    let texts: Vec<String> = app.notices.iter().map(|n| n.text.clone()).collect();
+    assert_eq!(
+        texts
+            .iter()
+            .filter(|t| t.contains("connection to bob@h lost"))
+            .count(),
+        0,
+        "the same Life replaced its drop notice: {texts:?}"
+    );
+    assert_eq!(
+        texts.iter().filter(|t| t.contains("reconnected")).count(),
+        1,
+        "{texts:?}"
+    );
+}
+
+// -- login needed: the login tab opens again once per cycle (AC-R13) --
+
+#[test]
+fn remote_lifecycle_login_needed_opens_the_login_tab_once_then_hides_it() {
+    let mut w = connected("sleep 30");
+    // The master answered at once: the connect needed no login tab.
+    assert!(!w.app.remote_ui.login_hidden());
+    assert_eq!(login_tabs(&w.app), 0);
+    let fs = w.app.server_fs().unwrap();
+    let back = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let conn = LoginThenAgain {
+        back: back.clone(),
+        again: Again {
+            dir: w.fake.install.path().to_path_buf(),
+            prefix: w.fake.prefix.lock().unwrap().clone().unwrap(),
+            kept: Vec::new(),
+        },
+    };
+    // Each wait passes after a pause, so the cycle runs its tries for real (10 tries take
+    // about 3 s: the login below lands well inside the cycle).
+    struct Short;
+    impl Clock for Short {
+        fn wait(&mut self, _: Duration, stop: &Stop) {
+            stop.wait(Duration::from_millis(300));
+        }
+    }
+    lifecycle::attach_with(&mut w.app, move || {
+        Some(Supervisor::start(fs, Box::new(conn), Box::new(Short)))
+    });
+    w.fake.handles.lock().unwrap()[0].kill();
+    settle(&mut w.app, "the login tab", |a| login_tabs(a) == 1);
+    let tab = w
+        .app
+        .terminal
+        .tabs
+        .iter()
+        .find(|t| t.connect_login.is_some())
+        .unwrap();
+    assert_eq!(tab.title(), "SSH login: bob@h");
+    assert!(tab.running(), "the login program runs on this machine");
+    assert!(w.app.terminal.visible, "shown, so ssh's questions are seen");
+    assert!(
+        notices(&w.app).contains("bob@h: ssh needs a new login; answer it in the SSH login tab"),
+        "{}",
+        notices(&w.app)
+    );
+    // More tries of the same cycle: no second tab.
+    let t0 = Instant::now();
+    while t0.elapsed() < Duration::from_millis(700) {
+        w.app.tick(Instant::now());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(login_tabs(&w.app), 1, "once per cycle, not in a loop");
+    // The user logged in: the master answers, the tab leaves the panel, the link is back.
+    back.store(true, std::sync::atomic::Ordering::SeqCst);
+    settle(&mut w.app, "the reconnect", |a| {
+        notices(a).contains("reconnected to bob@h")
+    });
+    assert_eq!(login_tabs(&w.app), 0, "kept out of view");
+    assert!(w.app.remote_ui.login_hidden());
+    crate::remote::shutdown(&mut w.app);
+    crate::commands::terminal::shutdown(&mut w.app);
+}
+
+#[test]
+fn remote_lifecycle_a_login_tab_that_ends_closes_with_one_notice() {
+    let mut w = connected("exit 1");
+    lifecycle::attach_with(&mut w.app, || None);
+    lifecycle::apply(
+        &mut w.app,
+        RemoteEvent::StateChanged(LinkState::LoginNeeded),
+    );
+    assert_eq!(login_tabs(&w.app), 1);
+    settle(&mut w.app, "the ended login closes", |a| login_tabs(a) == 0);
+    let n = notices(&w.app);
+    assert_eq!(n.matches("the SSH login to bob@h ended").count(), 1, "{n}");
+    crate::remote::shutdown(&mut w.app);
+    crate::commands::terminal::shutdown(&mut w.app);
+}
+
+// -- the fence refusal asks (AC-R18, SEC-R16) --
+
+#[test]
+fn remote_lifecycle_not_the_same_server_or_folder_asks_keep_open_first() {
+    for (why, title) in [
+        (FailReason::DifferentServer, "Not the Same Server"),
+        (FailReason::DifferentFolder, "Not the Same Folder"),
+    ] {
+        let (mut app, _fx) = window(&[]);
+        lifecycle::attach_with(&mut app, || None);
+        lifecycle::apply(&mut app, RemoteEvent::StateChanged(LinkState::Failed(why)));
+        let c = confirm(&app);
+        assert_eq!(c.title, title);
+        assert!(c.message.contains("bob@h"), "{}", c.message);
+        assert!(c.message.contains("nothing was sent"), "{}", c.message);
+        assert!(!c.message.contains(SERVER_HOST), "{}", c.message);
+        assert_eq!(c.buttons, ["Disconnect", "Keep open"]);
+        assert_eq!(c.selected, 1, "Keep open: nothing is closed by default");
+        choose(&mut app, "Keep open");
+        assert!(app.is_remote(), "kept");
+        lifecycle::apply(
+            &mut app,
+            RemoteEvent::StateChanged(LinkState::Failed(FailReason::DifferentServer)),
+        );
+        choose(&mut app, "Disconnect");
+        assert!(!app.is_remote(), "nothing to ask: disconnected at once");
+    }
+}
+
+// -- remote.retry --
+
+#[test]
+fn remote_lifecycle_retry_after_the_tries_ran_out_runs_one_more_cycle() {
+    let (mut app, fx) = window(&[]);
+    let launches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    supervise(
+        &mut app,
+        &fx,
+        Box::new(CountFails(launches.clone())),
+        Box::new(Hold { free: 99 }),
+    );
+    fx.handle.kill();
+    settle(
+        &mut app,
+        "gave up",
+        state_is(LinkState::Failed(FailReason::GaveUp)),
+    );
+    assert_eq!(launches.load(std::sync::atomic::Ordering::SeqCst), 10);
+    assert!(
+        notices(&app).contains(
+            "bob@h: could not reconnect after 10 tries; run SSH: Retry Connection to try again"
+        ),
+        "{}",
+        notices(&app)
+    );
+    app.run_command("remote.retry", CmdArgs::None);
+    assert!(notices(&app).contains("trying to reconnect to bob@h"));
+    settle(&mut app, "the second cycle", |_| {
+        launches.load(std::sync::atomic::Ordering::SeqCst) == 20
+    });
+    settle(
+        &mut app,
+        "gave up again",
+        state_is(LinkState::Failed(FailReason::GaveUp)),
+    );
+}
+
+#[test]
+fn remote_lifecycle_retry_in_other_states_says_why_nothing_happens() {
+    let (mut app, _fx) = window(&[]);
+    lifecycle::attach_with(&mut app, || None);
+    app.run_command("remote.retry", CmdArgs::None);
+    assert!(notices(&app).contains("already connected to bob@h"));
+
+    let (mut app, fx) = window(&[]);
+    drive(&mut app, &fx, &LinkState::Reconnecting { n: 1 });
+    app.run_command("remote.retry", CmdArgs::None);
+    assert!(notices(&app).contains("already reconnecting to bob@h"));
+
+    let (mut app, _fx) = window(&[]);
+    lifecycle::attach_with(&mut app, || None);
+    let dir = tempfile::tempdir().unwrap();
+    let (mut local, _) = test_app(dir.path());
+    local.run_command("remote.retry", CmdArgs::None);
+    assert!(notices(&local).contains("this window is not connected to an SSH host"));
+    local.run_command("remote.disconnect", CmdArgs::None);
+    assert!(
+        notices(&local)
+            .matches("not connected to an SSH host")
+            .count()
+            == 2
+    );
+    drop(app);
+}
+
+// -- the close question with counts (AC-R16, SEC-R20) --
+
+#[test]
+fn remote_lifecycle_counts_text_names_files_terminals_and_agents() {
+    let (app, _fx) = window(&[]);
+    let c = lifecycle::Counts {
+        unsaved: vec!["a.txt".into()],
+        remote_terminals: 2,
+        local_terminals: 0,
+        agents: 1,
+    };
+    assert_eq!(
+        lifecycle::counts_text(&app, &c),
+        "1 unsaved file (a.txt), 2 remote terminals, 1 agent"
+    );
+    let c = lifecycle::Counts {
+        unsaved: vec!["a.txt".into(), "b.txt".into()],
+        remote_terminals: 1,
+        local_terminals: 3,
+        agents: 2,
+    };
+    assert_eq!(
+        lifecycle::counts_text(&app, &c),
+        "2 unsaved files (a.txt, b.txt), 1 remote terminal, 3 local terminals, 2 agents"
+    );
+}
+
+#[test]
+fn remote_lifecycle_quit_asks_once_and_save_all_waits_for_the_server_save() {
+    let (mut app, fx) = window(&[("a.txt", "a\n")]);
+    open(&mut app, &fx.local.join("a.txt"));
+    append(&mut app, "mine\n");
+    app.run_command("app.quit", CmdArgs::None);
+    let c = confirm(&app);
+    assert_eq!(c.title, "Close SSH Workspace");
+    assert_eq!(
+        c.message,
+        "Closing the window ends the SSH workspace on bob@h: 1 unsaved file (a.txt). \
+         Discard keeps a copy in the recovery folder."
+    );
+    assert_eq!(c.buttons, ["Save all", "Discard", "Cancel"]);
+    assert_eq!(c.selected, 2, "Cancel selected");
+    assert_eq!(
+        dialog_action(&app).as_deref(),
+        Some("RemoteLeave(Quit)"),
+        "one question, not the terminal question then the files question"
+    );
+    choose(&mut app, "Cancel");
+    assert!(!app.quit);
+    app.run_command("app.quit", CmdArgs::None);
+    choose(&mut app, "Save all");
+    settle(&mut app, "the quit after the save", |a| a.quit);
+    assert_eq!(
+        fs::read_to_string(fx.server.join("a.txt")).unwrap(),
+        "a\nmine\n",
+        "written on the server first"
+    );
+    assert!(
+        fs::metadata(fx.local.join("a.txt")).is_err(),
+        "nothing local"
+    );
+}
+
+#[test]
+fn remote_lifecycle_quit_with_nothing_open_quits_at_once() {
+    let (mut app, _fx) = window(&[]);
+    app.run_command("app.quit", CmdArgs::None);
+    assert!(app.quit);
+    assert!(app.dialog.is_none());
+}
+
+#[test]
+fn remote_lifecycle_save_all_that_is_refused_does_not_close() {
+    let (mut app, fx) = window(&[("a.txt", "a\n")]);
+    open(&mut app, &fx.local.join("a.txt"));
+    append(&mut app, "mine\n");
+    app.run_command("app.quit", CmdArgs::None);
+    // The link goes down before the save: it is not written, the window stays.
+    fx.handle.kill();
+    settle(&mut app, "the drop", |a| {
+        a.remote()
+            .is_some_and(|r| r.state() != LinkState::Connected)
+    });
+    choose(&mut app, "Save all");
+    settle(&mut app, "the refused save", |a| {
+        crate::place_jobs::pending(a) == 0 && a.remote_ui.leaving.is_none()
+    });
+    assert!(!app.quit, "{}", notices(&app));
+    assert!(app.docs[0].is_modified());
+}
+
+// -- disconnect (AC-R16): one question, then everything ends and the window is local --
+
+#[test]
+fn remote_lifecycle_disconnect_ends_terminals_helper_and_master_and_goes_local() {
+    let mut w = connected("sleep 30");
+    let server_proj = w.srv.path().canonicalize().unwrap().join("home/bob/proj");
+    w.app.run_command("terminal.new", CmdArgs::None);
+    settle(&mut w.app, "the remote shell", |a| {
+        lifecycle::counts(a).remote_terminals == 1
+    });
+    w.app.run_command("remote.disconnect", CmdArgs::None);
+    let c = confirm(&w.app);
+    assert_eq!(c.title, "Disconnect from bob@h");
+    assert_eq!(
+        c.message,
+        "Disconnecting ends the SSH workspace on bob@h: 1 remote terminal."
+    );
+    assert_eq!(c.buttons, ["Disconnect", "Cancel"]);
+    assert_eq!(c.selected, 1);
+    choose(&mut w.app, "Cancel");
+    assert!(w.app.is_remote(), "Cancel keeps everything");
+    assert_eq!(lifecycle::counts(&w.app).remote_terminals, 1);
+    let remote = w.app.remote().unwrap().clone();
+    w.app.run_command("remote.disconnect", CmdArgs::None);
+    choose(&mut w.app, "Disconnect");
+    assert!(!w.app.is_remote(), "local again");
+    assert_eq!(w.app.fs().kind(), vr_fs::PlaceKind::Local);
+    assert!(w.app.workspace.is_empty(), "the empty welcome state");
+    assert!(w.app.docs.is_empty() && w.app.terminal.tabs.is_empty());
+    assert_eq!(
+        remote.state(),
+        LinkState::Closed,
+        "the helper was told to end"
+    );
+    assert_eq!(
+        w.fake.closes.load(std::sync::atomic::Ordering::Relaxed),
+        1,
+        "ssh -O exit on the master"
+    );
+    assert!(w.app.remote_ui.life.is_none() && !w.app.remote_ui.login_hidden());
+    assert!(w.app.remote_ui.link.is_none());
+    assert!(notices(&w.app).contains("disconnected from bob@h"));
+    assert_eq!(w.app.title(), "vr-ide");
+    // The server's shell is gone (the testkit "server" runs on this machine).
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let alive: Vec<u32> = fs::read_dir("/proc")
+            .unwrap()
+            .filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok())
+            .filter(|pid: &u32| {
+                fs::read_link(format!("/proc/{pid}/cwd")).is_ok_and(|c| c == server_proj)
+            })
+            .collect();
+        if alive.is_empty() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "left on the server: {alive:?}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // A second connect is possible from the welcome state.
+    assert!(
+        w.app
+            .remote_ui
+            .recent
+            .first()
+            .is_some_and(|e| e.host == TARGET)
+    );
+}
+
+#[test]
+fn remote_lifecycle_disconnect_with_unsaved_text_keeps_a_recovery_copy_on_discard() {
+    let (mut app, fx) = window(&[("a.txt", "a\n")]);
+    open(&mut app, &fx.local.join("a.txt"));
+    append(&mut app, "mine\n");
+    app.run_command("remote.disconnect", CmdArgs::None);
+    let c = confirm(&app);
+    assert_eq!(c.buttons, ["Save all", "Discard", "Cancel"]);
+    choose(&mut app, "Discard");
+    assert!(!app.is_remote());
+    assert!(app.docs.is_empty());
+    let n = notices(&app);
+    assert!(n.contains("recovery folder"), "{n}");
+    assert_eq!(
+        fs::read_to_string(fx.server.join("a.txt")).unwrap(),
+        "a\n",
+        "nothing written on the server"
+    );
+    assert!(
+        fs::metadata(fx.local.join("a.txt")).is_err(),
+        "nothing local"
+    );
+}
+
+// -- m2: the window's close stops the supervisor within a bound --
+
+#[test]
+fn remote_lifecycle_window_close_waits_for_the_supervisor_within_a_bound() {
+    for hang in [false, true] {
+        let (mut app, fx) = window(&[]);
+        let ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        supervise(
+            &mut app,
+            &fx,
+            Box::new(Waits {
+                ended: ended.clone(),
+                hang,
+            }),
+            Box::new(Hold { free: 99 }),
+        );
+        fx.handle.kill();
+        settle(
+            &mut app,
+            "a launch is out",
+            state_is(LinkState::Reconnecting { n: 1 }),
+        );
+        std::thread::sleep(Duration::from_millis(50));
+        let t0 = Instant::now();
+        crate::remote::shutdown(&mut app);
+        let took = t0.elapsed();
+        assert!(
+            took < crate::remote::CLOSE_WAIT * 3,
+            "hang={hang}: the close took {took:?}"
+        );
+        assert!(app.remote_ui.life.is_none());
+        if !hang {
+            assert!(
+                ended.load(std::sync::atomic::Ordering::SeqCst),
+                "the supervisor's thread was joined (its launch cancelled)"
+            );
+        }
+    }
+}
+
+// -- the session's [remote] section (AC-R20, SEC-R9) --
+
+#[test]
+fn remote_lifecycle_session_keeps_only_the_remote_section() {
+    let (mut app, fx) = window(&[("a.txt", "a\n")]);
+    open(&mut app, &fx.local.join("a.txt"));
+    app.explorer.expanded.insert(fx.local.join("sub"));
+    let s = crate::session::snapshot(&app);
+    assert!(s.roots.is_empty(), "{s:?}");
+    assert!(s.tabs.is_empty() && s.expanded.is_empty(), "{s:?}");
+    assert!(s.terminal.folders.is_empty() && s.ai.sessions.is_empty());
+    assert_eq!(
+        s.remote,
+        Some(crate::session::RemoteSection {
+            host: TARGET.into(),
+            folders: vec![fx.local.clone()],
+        })
+    );
+    let text = toml::to_string(&s).unwrap();
+    assert!(text.contains("[remote]"), "{text}");
+    assert_eq!(
+        text.matches(fx.local.to_str().unwrap()).count(),
+        1,
+        "the server folder only in [remote]: {text}"
+    );
+    // A window without a validated target keeps nothing at all.
+    let (app, _fx) = window_as(None, 1000, &[]);
+    let s = crate::session::snapshot(&app);
+    assert!(s.remote.is_none() && s.roots.is_empty());
+}
+
+#[test]
+fn remote_lifecycle_session_remote_section_clears_local_fields_on_load() {
+    let s = crate::session::Session {
+        roots: vec![PathBuf::from("/home/bob/proj")],
+        tabs: vec![crate::session::TabState {
+            path: PathBuf::from("/home/bob/proj/a.txt"),
+            ..Default::default()
+        }],
+        expanded: vec![PathBuf::from("/home/bob/proj/src")],
+        remote: Some(crate::session::RemoteSection {
+            host: TARGET.into(),
+            folders: vec![PathBuf::from("/home/bob/proj")],
+        }),
+        ..Default::default()
+    };
+    let s = crate::session::sanitize(s);
+    assert!(s.roots.is_empty() && s.tabs.is_empty() && s.expanded.is_empty());
+    assert_eq!(s.remote.as_ref().unwrap().host, TARGET);
+    let bad = crate::session::Session {
+        roots: vec![PathBuf::from("/home/bob/proj")],
+        remote: Some(crate::session::RemoteSection {
+            host: "-oProxyCommand=x".into(),
+            folders: vec![PathBuf::from("/home/bob/proj")],
+        }),
+        ..Default::default()
+    };
+    let bad = crate::session::sanitize(bad);
+    assert!(bad.remote.is_none(), "a bad target is dropped");
+    assert!(bad.roots.is_empty(), "and the local fields stay empty");
+}
+
+#[test]
+fn remote_lifecycle_session_restore_of_a_remote_window_opens_nothing_and_lists_the_row() {
+    let state = tempfile::tempdir().unwrap();
+    let local = tempfile::tempdir().unwrap();
+    // The same path string exists on this disk: it must not be opened.
+    let decoy = local.path().canonicalize().unwrap();
+    fs::write(decoy.join("a.txt"), "local\n").unwrap();
+    let text = format!(
+        "roots = [{p:?}]\n[[tabs]]\npath = {f:?}\n[remote]\nhost = \"bob@h\"\nfolders = [{p:?}]\n",
+        p = decoy.to_str().unwrap(),
+        f = decoy.join("a.txt").to_str().unwrap()
+    );
+    let file = state.path().join(crate::session::SESSION_FILE);
+    fs::write(&file, text).unwrap();
+    fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+    let started = crate::session::start(state.path());
+    assert!(
+        started.workspace.is_empty(),
+        "no root from a remote session"
+    );
+    let (mut app, _) = test_app(state.path());
+    app.workspace = started.workspace;
+    app.remote_ui.load(state.path());
+    crate::session::restore(&mut app, started.restore);
+    assert!(!app.is_remote());
+    assert!(
+        app.remote_ui.connect.is_none(),
+        "no automatic connection (D36 Q3)"
+    );
+    assert!(app.docs.is_empty(), "the decoy file is not opened");
+    let first = app.remote_ui.recent.first().expect("a recent remote row");
+    assert_eq!(first.host, TARGET);
+    assert_eq!(first.folders, vec![decoy.clone()]);
+    assert_eq!(fs::read_to_string(decoy.join("a.txt")).unwrap(), "local\n");
+}
+
+// -- rider R28e: server folders let go are closed on the helper --
+
+#[test]
+fn remote_lifecycle_server_folders_let_go_are_closed_on_the_helper() {
+    let (mut app, fx) = window(&[]);
+    fs::create_dir_all(fx.server.join("sub")).unwrap();
+    fs::create_dir_all(
+        fx.prefix
+            .join(fx.local.parent().unwrap().strip_prefix("/").unwrap())
+            .join("other"),
+    )
+    .unwrap();
+    let helper_roots =
+        |fx: &Fixture| -> Vec<PathBuf> { fx.fs.roots().into_iter().map(|r| r.path).collect() };
+    let sub = fx.local.join("sub");
+    // D31 cancelled: the folder the helper opened for the question is closed again.
+    let _ = app.add_root_checked(&sub);
+    settle(&mut app, "the D31 question", |a| a.dialog.is_some());
+    assert!(helper_roots(&fx).contains(&sub), "opened for the question");
+    choose(&mut app, "Cancel");
+    settle(&mut app, "the close on the helper", |_| {
+        !helper_roots(&fx).contains(&sub)
+    });
+    // Removed: closed.
+    let other = fx.local.parent().unwrap().join("other");
+    let _ = app.add_root_checked(&other);
+    settle(&mut app, "the added folder", |a| {
+        a.workspace.paths().contains(&other)
+    });
+    assert!(helper_roots(&fx).contains(&other));
+    let id = (app.workspace.roots().iter())
+        .find(|r| r.path == other)
+        .unwrap()
+        .id;
+    app.remove_root(id).unwrap();
+    settle(&mut app, "the removed folder closed", |_| {
+        !helper_roots(&fx).contains(&other)
+    });
+    // D31 Replace: the replaced root is closed, the new one stays.
+    let _ = app.add_root_checked(&sub);
+    settle(&mut app, "the D31 question", |a| a.dialog.is_some());
+    choose(&mut app, "Replace");
+    settle(&mut app, "the replaced folder closed", |_| {
+        let r = helper_roots(&fx);
+        !r.contains(&fx.local) && r.contains(&sub)
+    });
+    assert_eq!(app.workspace.paths(), vec![sub.clone()]);
+}
+
+// -- snapshots: the close question and the fence question --
+
+#[test]
+fn remote_lifecycle_snapshots_of_the_leave_and_not_same_questions() {
+    for name in ["leave", "not_same"] {
+        let (mut app, fx) = window_as(Some("h"), 1000, &[("main.rs", "fn main() {}\n")]);
+        open(&mut app, &fx.local.join("main.rs"));
+        lifecycle::attach_with(&mut app, || None);
+        if name == "leave" {
+            append(&mut app, "// mine\n");
+        }
+        for lang in [Lang::En, Lang::Vi] {
+            app.settings.language = lang;
+            app.dialog = None;
+            app.notices.clear();
+            if name == "leave" {
+                app.run_command("remote.disconnect", CmdArgs::None);
+            } else {
+                lifecycle::apply(
+                    &mut app,
+                    RemoteEvent::StateChanged(LinkState::Failed(FailReason::DifferentFolder)),
+                );
+            }
+            assert!(app.dialog.is_some(), "{}", notices(&app));
+            for (w, h) in [(120, 40), (80, 24)] {
+                let s = screen(&mut app, &fx, w, h);
+                assert!(!s.contains(SERVER_HOST), "{s}");
+                let l = if lang == Lang::En { "en" } else { "vi" };
+                insta::assert_snapshot!(format!("remote_lifecycle_q_{name}_{l}_{w}x{h}"), s);
+            }
+        }
+    }
+}
+
+// ---- R29b round 1: going local is a reset to a fresh empty local window -----------------------
+
+#[test]
+fn remote_lifecycle_not_same_over_a_server_picker_closes_it_and_nothing_local_follows() {
+    let (mut app, fx) = window(&[]);
+    lifecycle::attach_with(&mut app, || None);
+    app.run_command("workspace.add_folder", CmdArgs::None);
+    assert!(
+        app.folder_picker.is_some(),
+        "the server folder picker is open"
+    );
+    lifecycle::apply(
+        &mut app,
+        RemoteEvent::StateChanged(LinkState::Failed(FailReason::DifferentFolder)),
+    );
+    assert!(
+        app.folder_picker.is_none(),
+        "it listed a server that is not the same"
+    );
+    choose(&mut app, "Disconnect");
+    assert!(!app.is_remote());
+    assert!(app.folder_picker.is_none() && app.dialog.is_none() && app.palette.is_none());
+    // A pick that would still come in (the same path exists on this disk as a decoy) does
+    // nothing: there is no picker to answer.
+    app.answer_folder_picker(crate::folder_picker::PickOutcome::Picked(fx.local.clone()));
+    settle(&mut app, "nothing pending", |a| a.ws_job.is_none());
+    assert!(app.workspace.is_empty(), "no local folder was opened");
+    assert!(app.docs.is_empty());
+}
+
+#[test]
+fn remote_lifecycle_going_local_is_refused_while_anything_is_open() {
+    let (mut app, fx) = window(&[("a.txt", "a\n")]);
+    open(&mut app, &fx.local.join("a.txt"));
+    assert!(!app.become_local());
+    assert!(app.is_remote(), "still fenced");
+    let n = notices(&app);
+    assert!(
+        n.contains("still an SSH workspace: server folders, tabs still open"),
+        "{n}"
+    );
+}
+
+#[test]
+fn remote_lifecycle_disconnect_resets_git_watcher_explorer_and_jobs_for_the_next_connect() {
+    use crate::remote_connect_wiring_tests::{pick, picker_ready, run_until};
+    let mut w = connected("sleep 30");
+    crate::git::start(&mut w.app);
+    assert_eq!(crate::git::server_binding(&w.app), Some(true));
+    assert!(w.app.place_watcher.is_some());
+    w.app.run_command("remote.disconnect", CmdArgs::None);
+    assert!(!w.app.is_remote());
+    assert_eq!(
+        crate::git::server_binding(&w.app),
+        None,
+        "git is local again"
+    );
+    assert!(w.app.place_watcher.is_none(), "the server watch set went");
+    assert_eq!(w.app.explorer.fs.0.kind(), vr_fs::PlaceKind::Local);
+    assert!(w.app.explorer.fs.1.is_none());
+    assert_eq!(crate::place_jobs::pending(&w.app), 0);
+    assert!(w.app.remote_ui.connect.is_none() && w.app.remote_ui.leaving.is_none());
+
+    // A local repo is read on this disk again.
+    let repo = tempfile::tempdir().unwrap();
+    let repo_path = repo.path().canonicalize().unwrap();
+    let ok = std::process::Command::new("git")
+        .args(["init", "-q", "-b", "trunk"])
+        .current_dir(&repo_path)
+        .status()
+        .is_ok_and(|s| s.success());
+    assert!(ok, "git init");
+    w.app.add_root(&repo_path).unwrap();
+    settle(&mut w.app, "the local branch", |a| {
+        a.git.branch_of_root(&repo_path).as_deref() == Some("trunk")
+    });
+    let id = w.app.workspace.roots()[0].id;
+    let _ = w.app.workspace.remove(id);
+    w.app.roots_changed();
+
+    // A second connect binds everything to the new link.
+    crate::commands::remote::slash(&mut w.app, TARGET).unwrap();
+    run_until(&mut w.app, "the picker", picker_ready);
+    pick(&mut w.app, "/home/bob/proj");
+    run_until(&mut w.app, "the second remote window", |a| a.is_remote());
+    assert_eq!(
+        crate::git::server_binding(&w.app),
+        Some(true),
+        "git runs on the new link"
+    );
+    assert!(
+        Arc::ptr_eq(&w.app.explorer.fs.0, &w.app.fs()),
+        "the explorer lists through the new link"
+    );
+    assert!(w.app.place_watcher.is_some(), "a new server watch set");
+    // A change on the server is announced in the second window (its watch set is live).
+    let main = PathBuf::from("/home/bob/proj/main.rs");
+    open(&mut w.app, &main);
+    let srv = w
+        .srv
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("home/bob/proj/main.rs");
+    fs::write(&srv, "fn main() { changed() }\n").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !w
+        .app
+        .docs
+        .iter()
+        .any(|d| d.buffer.text() == "fn main() { changed() }\n")
+    {
+        assert!(
+            Instant::now() < deadline,
+            "no reload from the new watch set: {}",
+            notices(&w.app)
+        );
+        // The event loop's two steps: the watch events, then the tick.
+        w.app.drain_fs_events();
+        w.app.tick(Instant::now());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    crate::remote::shutdown(&mut w.app);
+    crate::commands::terminal::shutdown(&mut w.app);
+}
+
+// ---- QC R29b: a remote tab's path is never resolved on this disk (SEC-R8, AC-R17) ------------
+
+#[test]
+fn remote_lifecycle_closing_a_remote_tab_never_resolves_its_server_path_locally() {
+    let (mut app, fx) = window(&[("a.txt", "a\n")]);
+    let cfg = tempfile::tempdir().unwrap();
+    let cfg_dir = cfg.path().canonicalize().unwrap();
+    let settings = cfg_dir.join("settings.toml");
+    fs::write(&settings, "").unwrap();
+    app.config_dir = Some(cfg_dir.clone());
+    // The server path also exists on this disk, as a link to settings.toml: resolving it here
+    // (a local readlink of the server path) would call it the settings file.
+    let p = fx.local.join("a.txt");
+    std::os::unix::fs::symlink(&settings, &p).unwrap();
+    assert!(
+        !app.is_config_file(&p),
+        "a server path is not resolved locally"
+    );
+    assert!(
+        app.is_config_file(&settings),
+        "the config file's own path still is one"
+    );
+    open(&mut app, &p);
+    let before = app.settings.language;
+    app.close_doc(0);
+    assert!(app.docs.is_empty());
+    // A server watch event on that path does not read the settings either.
+    fs::write(&settings, "language = \"vi\"\n").unwrap();
+    app.handle_fs_event(vr_core::FsEvent::Modified(p.clone()));
+    assert_eq!(
+        app.settings.language, before,
+        "nothing was read through the link"
+    );
+    // A local window still resolves links to its configuration files (T24 unchanged).
+    let dir = tempfile::tempdir().unwrap();
+    let (mut local, _) = test_app(dir.path());
+    local.config_dir = Some(cfg_dir.clone());
+    let link = dir.path().canonicalize().unwrap().join("link.toml");
+    std::os::unix::fs::symlink(&settings, &link).unwrap();
+    assert!(local.is_config_file(&link));
 }
