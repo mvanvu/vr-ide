@@ -1,0 +1,28 @@
+---
+source: crates/vr-ide/src/ui/tests/ai_view_tests.rs
+expression: t.backend()
+---
+" /home/user/DEV/vr-ide                          │ 1 claude x                  + "
+" vr-ide v0.1.0                                  │> restore has to sk ↑ 100/200 │"
+" Thứ tư 01/01/2025  ÂL 2/12/2024                │  file is gone, with one notic│"
+"  + AI session   ctrl+f12                       │                              │"
+" CPU                                          — │● Read(src/session.rs)        │"
+" RAM ░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░ —    — │  └ 64 lines                  │"
+" DSK ░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░ —    — │● Update(src/session.rs)      │"
+" ctrl+p  Go to file                             │  └ +12 -3                    │"
+" f1      Command palette                        │                              │"
+" ctrl+e  Explorer                               │                              │"
+" ctrl+o  Open file                              │                              │"
+" ctrl+`  Terminal                               │                              █"
+" f12     AI panel                               │                              █"
+" ctrl+q  Quit                                   │                              │"
+"                                                │                              │"
+"                                                │                              │"
+"                                                │                              │"
+"                                                │                              │"
+"                                                │                              │"
+"                                                │                              │"
+"                                                │                              │"
+"                                                │                              │"
+"                                                │                              │"
+" AI  claude · /home/user/DEV/vr-ide                              1/1 · f12 hide "
