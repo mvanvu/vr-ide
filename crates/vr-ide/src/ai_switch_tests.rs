@@ -239,7 +239,7 @@ impl Env {
 /// account itself was never used: the order after the last named one wraps to it), and a
 /// state folder.
 fn setup(named: &[&str]) -> Env {
-    setup_tool("claude", AGENT, named)
+    setup_tool("claude", &crate::ai_tests::with_screen_reset(AGENT), named)
 }
 
 /// [`setup`] for `tool` (claude or codex) played by the script `agent`.
@@ -677,7 +677,7 @@ fn a_limit_right_after_the_switch_waits_for_the_left_accounts_reset() {
     limit_until(&mut e, i, Some(reset));
     e.switched(i, Some("personal"));
     // Limited outside vr-ide until well after work's reset: whatever the time of day makes of
-    // its screen's "resets 3pm", the later reset is kept, so work's reset is the earliest.
+    // its screen's reset, the later reset is kept, so work's reset is the earliest.
     let theirs = usage::now_secs() + 7200;
     limits::update_state(&e.state, |m| {
         m.get_mut("claude/personal").unwrap().limited_until = Some(theirs);
@@ -885,7 +885,7 @@ fn the_exact_reset_of_the_report_is_preferred() {
     assert_eq!(switch::exact(600_000, None), 600_000);
 }
 
-/// D90: the reset shown on the screen (`resets 3pm`) is waited for; with the run's report
+/// D90: the reset shown on the screen (40 minutes away) is waited for; with the run's report
 /// naming the same window's reset 45 s later, that second is.
 #[test]
 fn the_wait_uses_the_reports_second_of_the_shown_reset() {
@@ -1592,7 +1592,7 @@ fn all_limited_notifies_and_keeps_session() {
 }
 
 /// FR-1 F2, D90: with every account limited the notice names the earliest known reset and the
-/// account it is on; the session's own reset counts (work: 3pm, within a day; personal: two
+/// account it is on; the session's own reset counts (work: 40 minutes away; personal: two
 /// days away).
 #[test]
 fn all_limited_names_the_earliest_reset() {

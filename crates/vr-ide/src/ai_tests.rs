@@ -1307,12 +1307,32 @@ while read cmd; do
 done
 "#;
 
+/// A reset as claude prints it, 40 minutes from now (`3:40pm`), and as the notices show it
+/// (`15:40`; tests run in UTC). A fixed `3pm` reads as a reset that just passed during the hour
+/// after 15:00 UTC, and the tests that wait for it failed then.
+pub(crate) fn screen_reset() -> (String, String) {
+    let at = (crate::ai::usage::now_secs() + 40 * 60).rem_euclid(86_400);
+    let (h, m) = (at / 3600, at % 3600 / 60);
+    let half = if h < 12 { "am" } else { "pm" };
+    let h12 = if h % 12 == 0 { 12 } else { h % 12 };
+    (format!("{h12}:{m:02}{half}"), format!("{h:02}:{m:02}"))
+}
+
+/// `script` with each `resets 3pm` of its limit lines put at [`screen_reset`].
+pub(crate) fn with_screen_reset(script: &str) -> String {
+    script.replace("resets 3pm", &format!("resets {}", screen_reset().0))
+}
+
 fn limit_app() -> (tempfile::TempDir, App, PathBuf) {
     let (d, mut app) = ai_app();
     let state = d.path().join(".state");
     std::fs::create_dir(&state).unwrap();
     app.ai.state_dir = Some(state.clone());
-    let agent = script(&d.path().join(".bin"), "limits", LIMIT_AGENT);
+    let agent = script(
+        &d.path().join(".bin"),
+        "limits",
+        &with_screen_reset(LIMIT_AGENT),
+    );
     app.settings.ai_tools = vec![tool("claude", &agent, true)];
     start(&mut app, &d, 0);
     wait_for(&app, 0, |s| s.contains("ready"));
@@ -1347,7 +1367,10 @@ fn ai_limit_counts_after_a_quiet_second_with_one_notice_per_event() {
     pass(&mut app, s(1000));
     assert_eq!(
         limit_notices(&app),
-        ["claude hit its usage limit (resets 15:00)"]
+        [format!(
+            "claude hit its usage limit (resets {})",
+            screen_reset().1
+        )]
     );
     assert!(app.ai.sessions[0].limit_seen);
     assert!(
@@ -1405,7 +1428,7 @@ fn ai_limit_without_a_reset_is_recorded_for_an_hour() {
         "{until} vs {now}"
     );
     assert!(got.guessed && !got.sticky, "{got:?}");
-    // The next event shows its reset (3pm): it replaces the guess, even when it is earlier.
+    // The next event shows its reset (40 minutes away): it replaces the guess, though earlier.
     app.ai.sessions[0].limit_watch.typed = true;
     agent_says(&mut app, "reply", "Done.", t0 + Duration::from_secs(5));
     pass(&mut app, t0 + Duration::from_secs(6));
