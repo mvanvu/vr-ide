@@ -660,6 +660,8 @@ age_years = "{n} năm trước"
 detached = "HEAD tách rời {short}"
 uncommitted_short = "Chưa commit"
 uncommitted = "Chưa commit"
+# R27: SSH workspace
+no_git_host = "Không tìm thấy git trên {host}: không hiện nhánh, thay đổi và blame; mọi thứ khác vẫn dùng được"
 
 [place]
 not_available = "{feature} chưa dùng được trong không gian làm việc SSH"
@@ -729,3 +731,16 @@ delete_button = "Xóa vĩnh viễn"
 deleted = "đã xóa {list} trên {host}"
 not_deleted = "chưa xóa trên {host}: {errors}"
 missing_root = "cây thư mục: thư mục không gian làm việc {path} không còn; Gỡ thư mục sẽ bỏ nó khỏi không gian làm việc"
+
+# Terminals of an SSH workspace (R24).
+[remote_term]
+lost_long = " [đã kết thúc: mất kết nối] — Enter để chạy lại, {close_key} để đóng"
+lost_mid = " mất kết nối · Enter chạy lại · {close_key} đóng"
+lost_short = " mất kết nối · Enter · {close_key}"
+tab_lost = " [mất kết nối]"
+not_connected = "chưa kết nối tới {host}: nhấn Enter lại khi đã có kết nối"
+start_failed = "vr-ide: không khởi động được shell trên máy chủ: {reason}"
+local_refused = "không chạy chương trình trên máy này trong không gian làm việc SSH"
+paste_too_big = "không gửi đoạn dán lớn hơn {kib} KiB tới cửa sổ dòng lệnh trên máy chủ; hãy dán từng phần"
+quit_one = "1 cửa sổ dòng lệnh trên máy chủ vẫn đang chạy; thoát sẽ kết thúc nó."
+quit_many = "{n} cửa sổ dòng lệnh trên máy chủ vẫn đang chạy; thoát sẽ kết thúc chúng."
