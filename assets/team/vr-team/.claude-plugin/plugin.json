@@ -1,0 +1,22 @@
+{
+  "name": "vr-team",
+  "version": "1.0.46",
+  "description": "AI software development team for Claude Code: a leader skill that profiles and plans (with superpowers when installed) and three agents — developer, reviewer (code, security, design QA), qc — through build, review, QC and a verified final review, plus an optional in-session monitor that improves the plugin from what it sees.",
+  "author": {
+    "name": "mvanvu"
+  },
+  "license": "MIT",
+  "keywords": [
+    "agents",
+    "team",
+    "orchestration",
+    "code-review",
+    "security",
+    "qa",
+    "pwa",
+    "capacitor",
+    "flutter",
+    "vue",
+    "react"
+  ]
+}
