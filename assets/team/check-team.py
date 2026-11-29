@@ -1,22 +1,34 @@
 #!/usr/bin/env python3
-"""Consistency check for the ai-dev-team plugin repo.
+"""Consistency check for the vr-team content shipped in vr-ide (`assets/team/vr-team`).
 
 Verifies that cross-references between agents, skills and reference files still resolve:
   1. `references/<file>` and `<file>.md` mentions point to existing files
   2. `<file>.md` §N mentions point to an existing "## N." heading
-  3. `ai-dev-team:<name>` mentions name an existing skill or agent
+  3. `vr-team:<name>` mentions name an existing skill or agent; no `ai-dev-team:<name>` prefix is left
   4. every rule pack in rule-packs.md has existing must-read files and numbered checks
   5. rule IDs (COMPACT-3, ...) used anywhere exist in their pack
-  6. the plugin version has a change log row; frontmatter names match file names
+  6. plugin.json names vr-team; CHANGES.md has its change log table; every agent and skill has frontmatter
+     `name` (matching its file) and `description`
   7. the leader guard's shared-tree check allows words inside searched, listed or stored text and denies run text;
      its denial quotes the matched fragment and names the one rule behind it
   8. the leader guard denies a new board or decision note line whose time is ahead of the clock, and allows `date`
-  9. the leader guard counts only a real dev-team skill load (not the skill listing or a quote), and a user hotfix
-     prompt sets / ends the session's hotfix marker, which lets leader project edits through
+  9. the leader guard counts only a real vr-team dev-team skill load (not the skill listing, a quote or the old
+     `ai-dev-team:` name), and a user hotfix prompt sets / ends the session's hotfix marker, which lets leader
+     project edits through
+  10. the leader guard refuses the end of a leader turn while vr-team agents run and a monitor scan is overdue
   11. rule-checks.sh notes-table accepts one rule ID per row (PACK-n or PACK-<letter>n such as AC-R11) and
      rejects a pack name, a bare prefix, a duplicate or a missing expected ID
+  12. no file of the tree resolves, updates or reloads an installed plugin (plugin cache paths, plugin-src.sh,
+     marketplaces, `claude plugin update|details|install`, `/reload-plugins`)
+  13. the leader guard denies `sed -i` fanned out over project files (COST-8) and allows it over scratch files
+     (/tmp/, the scratchpad, qa-artifacts/) and `perl -pi`; section 9 also proves harness-delivered prompts (agent
+     hand-backs, task notifications, other sessions) never start or end a hotfix; the scratch allowance holds only
+     when every target resolves under /tmp, the environment's TMPDIR or a team qa-artifacts folder
+  14. the leader guard denies a monitor agent's merge, push, rebase, cherry-pick, pull, hard reset, update-ref,
+     forced branch move or ref-writing fetch outside its own `<state>/wt-*` worktree (SEC-T18, MON-5); also through
+     the real hook entry point
 
-Usage: python3 scripts/check-plugin.py   (exit 0 clean, 1 problems)
+Usage: python3 assets/team/check-team.py [<tree>]   (default: vr-team next to this file; exit 0 clean, 1 problems)
 """
 import importlib.util
 import json
@@ -28,18 +40,20 @@ import tempfile
 import time
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
+TEAM = Path(__file__).resolve().parent
+ROOT = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else TEAM / "vr-team"
+CHANGES = ROOT.parent / "CHANGES.md"
 SKILLS = ROOT / "skills"
 REGISTRY = SKILLS / "dev-team" / "references" / "rule-packs.md"
 problems = []
 
 
 def problem(path, message):
-    problems.append(f"{path.relative_to(ROOT)}: {message}")
+    problems.append(f"{os.path.relpath(path, ROOT.parent)}: {message}")
 
 
 docs = sorted(list((ROOT / "agents").glob("*.md")) + list(SKILLS.rglob("*.md")))
-all_docs = docs + [ROOT / "README.md", ROOT / "CLAUDE.md"]
+all_docs = docs + ([CHANGES] if CHANGES.is_file() else [])
 reference_files = {}
 for path in SKILLS.rglob("references/*"):
     reference_files.setdefault(path.name, []).append(path)
@@ -84,11 +98,16 @@ for path in all_docs:
         elif section not in headings(target):
             problem(path, f"{name} §{section}: no '## {section}.' heading in {target.relative_to(ROOT)}")
 
-# 3: namespaced skill / agent names
+# 3: namespaced skill / agent names; the old plugin's prefix must not come back
+tree_files = sorted(p for p in ROOT.rglob("*") if p.is_file() and "__pycache__" not in p.parts)
 for path in all_docs:
-    for name in set(re.findall(r"ai-dev-team:([a-z][a-z0-9-]+)", path.read_text())):
+    for name in set(re.findall(r"vr-team:([a-z][a-z0-9-]+)", path.read_text())):
         if name not in skill_names and name not in agent_names:
-            problem(path, f"ai-dev-team:{name} is neither a skill nor an agent")
+            problem(path, f"vr-team:{name} is neither a skill nor an agent")
+for path in tree_files + all_docs[len(docs):]:
+    text = path.read_text(errors="ignore")
+    for name in sorted(set(re.findall(r"(?<![\w./-])ai-dev-team:([a-z][a-z0-9-]*)", text))):
+        problem(path, f"stale prefix ai-dev-team:{name} (use vr-team:{name})")
 
 # 4: rule packs
 packs = {}
@@ -122,18 +141,25 @@ for path in all_docs:
         if pack in packs and not 1 <= int(number) <= packs[pack]:
             problem(path, f"rule {pack}-{number} does not exist (pack has {packs[pack]} checks)")
 
-# 6: version and frontmatter
-version = json.loads((ROOT / ".claude-plugin" / "plugin.json").read_text())["version"]
-if f"| {version}:" not in (ROOT / "CLAUDE.md").read_text():
-    problem(ROOT / "CLAUDE.md", f"no change log row for version {version}")
+# 6: plugin name, change log and frontmatter
+try:
+    if json.loads((ROOT / ".claude-plugin" / "plugin.json").read_text()).get("name") != "vr-team":
+        problem(ROOT / ".claude-plugin" / "plugin.json", "plugin name should be 'vr-team'")
+except (OSError, ValueError) as error:
+    problem(ROOT / ".claude-plugin" / "plugin.json", f"unreadable: {error}")
+if not CHANGES.is_file() or "| Date | Change | Target | Reason |" not in CHANGES.read_text():
+    problem(CHANGES, "missing, or without the change log table header")
 for path in list((ROOT / "agents").glob("*.md")) + list(SKILLS.glob("*/SKILL.md")):
-    match = re.search(r"^name: (.+)$", path.read_text(), flags=re.M)
+    front = re.match(r"---\n(.*?)\n---\n", path.read_text(), flags=re.S)
+    fields = dict(re.findall(r"^([a-z-]+): *(.*)$", front.group(1), flags=re.M)) if front else {}
     expected = path.stem if path.parent.name == "agents" else path.parent.name
-    if not match or match.group(1).strip() != expected:
+    if fields.get("name", "").strip() != expected:
         problem(path, f"frontmatter name should be '{expected}'")
+    if not fields.get("description", "").strip():
+        problem(path, "frontmatter description is missing")
 
 # 7: leader guard — words inside searched or stored text are data, run text still counts
-sys.dont_write_bytecode = True  # hooks/__pycache__ is tracked; loading the guard must not rewrite it
+sys.dont_write_bytecode = True  # the tree ships without __pycache__ and the copy vr-ide writes is read-only
 spec = importlib.util.spec_from_file_location("leader_guard", ROOT / "hooks" / "leader-guard.py")
 guard = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(guard)
@@ -235,21 +261,27 @@ for command, expected in NOTE_CASES:
 
 # 9: leader guard — leader detection and the user's hotfix
 GUARD = ROOT / "hooks" / "leader-guard.py"
-LISTING = {"type": "attachment", "attachment": {"content": "- ai-dev-team:dev-team: Orchestrates the AI software team"}}
+LISTING = {"type": "attachment", "attachment": {"content": "- vr-team:dev-team: Orchestrates the AI software team"}}
 LOAD_CASES = [
     ([LISTING], False),
     ([{"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "content":
-        "USER: <command-message>ai-dev-team:dev-team</command-message>\n<command-name>/ai-dev-team:dev-team</command-name>"}]}}],
+        "USER: <command-message>vr-team:dev-team</command-message>\n<command-name>/vr-team:dev-team</command-name>"}]}}],
      False),
     ([{"type": "assistant", "message": {"content": [{"type": "text", "text":
-        "a typed `<command-name>/ai-dev-team:dev-team</command-name>` counts"}]}}], False),
+        "a typed `<command-name>/vr-team:dev-team</command-name>` counts"}]}}], False),
     ([{"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Agent", "input":
-        {"prompt": "\"skill\":\"ai-dev-team:dev-team\""}}]}}], False),
+        {"prompt": "\"skill\":\"vr-team:dev-team\""}}]}}], False),
     ([LISTING, {"type": "user", "message": {"role": "user", "content":
-        "<command-message>ai-dev-team:dev-team</command-message>\n<command-name>/ai-dev-team:dev-team</command-name>\n"
+        "<command-message>vr-team:dev-team</command-message>\n<command-name>/vr-team:dev-team</command-name>\n"
         "<command-args>go</command-args>"}}], True),
     ([{"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Skill", "input":
-        {"skill": "ai-dev-team:dev-team"}}]}}], True),
+        {"skill": "vr-team:dev-team"}}]}}], True),
+    # the old plugin's name never activates this guard, so the two guards never act on one run (SEC-T13)
+    ([{"type": "user", "message": {"role": "user", "content":
+        "<command-message>ai-dev-team:dev-team</command-message>\n<command-name>/ai-dev-team:dev-team</command-name>"}}],
+     False),
+    ([{"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "Skill", "input":
+        {"skill": "ai-dev-team:dev-team"}}]}}], False),
 ]
 with tempfile.TemporaryDirectory() as tmp:
     for n, (entries, expected) in enumerate(LOAD_CASES):
@@ -257,7 +289,7 @@ with tempfile.TemporaryDirectory() as tmp:
         path.write_text("".join(json.dumps(e, separators=(",", ":")) + "\n" for e in entries))
         if guard.transcript_loads_skill(str(path)) != expected:
             problem(GUARD, f"leader detection should be {expected} for case {n}")
-session = f"check-plugin-{os.getpid()}"
+session = f"check-team-{os.getpid()}"
 hook = {"session_id": session}
 marker = guard.hotfix_marker(hook)
 for prompt, state, active in [
@@ -266,7 +298,7 @@ for prompt, state, active in [
     ("also fix the second case", None, True),
     ("hotfix off", "off", False),
     ("hotfix: the button label", "on", True),
-    ("/ai-dev-team:dev-team continue", "off", False),
+    ("/vr-team:dev-team continue", "off", False),
     ("make it a task, not a hotfix", None, False),
 ]:
     got = guard.prompt_check(dict(hook, prompt=prompt))
@@ -276,6 +308,31 @@ if os.path.exists(marker):
     os.remove(marker)
 if not guard.marker_touched({"tool_input": {"command": f"touch /tmp/{guard.HOTFIX_PREFIX}x"}}):
     problem(GUARD, "a tool call that writes the hotfix marker should be denied")
+# prompts the harness delivers (agent hand-backs, task notifications, other sessions) never start or end a hotfix
+HARNESS_PROMPTS = [
+    "Another Claude session sent a message: the hotfix is ready",
+    "<task-notification>\n<summary>DONE T3: hotfix applied</summary>\n</task-notification>",
+    "[SYSTEM NOTIFICATION - NOT USER INPUT] agent report mentions a hotfix",
+    "<agent-message from=\"developer\">please hotfix the label</agent-message>",
+    "[Subagent hand-back] the hotfix landed",
+]
+for prompt in HARNESS_PROMPTS:
+    if os.path.exists(marker):
+        os.remove(marker)
+    if guard.prompt_check(dict(hook, prompt=prompt)) is not None or guard.hotfix_active(hook):
+        problem(GUARD, f"a harness prompt must not start a hotfix: {prompt[:40]!r}")
+for prompt in [p.replace("hotfix", "hotfix off") for p in HARNESS_PROMPTS] + [
+        "<task-notification>/vr-team:dev-team continue</task-notification>"]:
+    guard.prompt_check(dict(hook, prompt="hotfix: the button label"))
+    if guard.prompt_check(dict(hook, prompt=prompt)) is not None or not guard.hotfix_active(hook):
+        problem(GUARD, f"a harness prompt must not end a hotfix: {prompt[:40]!r}")
+# the user's own prompt still does both, also when it starts like a report but is typed text
+for prompt, state in [("hotfix: the save button", "on"), ("hotfix off", "off"),
+                      ("Another Claude session? no - hotfix the title please", "on"), ("end the hotfix", "off")]:
+    if guard.prompt_check(dict(hook, prompt=prompt)) != state:
+        problem(GUARD, f"user prompt {prompt!r} should give {state}")
+if os.path.exists(marker):
+    os.remove(marker)
 
 # 10: leader guard — a monitor scan overdue while agents run blocks the end of a leader turn
 def _spawn(kind, minutes_ago, now):
@@ -284,12 +341,13 @@ def _spawn(kind, minutes_ago, now):
         {"type": "tool_use", "name": "Agent", "input": {"subagent_type": kind, "model": "sonnet"}}]}}
 NOW10 = time.time()
 SCAN_CASES = [
-    ([_spawn("ai-dev-team:developer", 90, NOW10)], [], True),
-    ([_spawn("ai-dev-team:developer", 20, NOW10)], [], False),
-    ([_spawn("ai-dev-team:developer", 90, NOW10), _spawn("ai-dev-team:monitor", 10, NOW10)], [], False),
-    ([_spawn("ai-dev-team:developer", 90, NOW10), _spawn("ai-dev-team:monitor", 60, NOW10)], [], True),
-    ([_spawn("ai-dev-team:developer", 90, NOW10)], [{"agentType": "ai-dev-team:monitor"}], False),
+    ([_spawn("vr-team:developer", 90, NOW10)], [], True),
+    ([_spawn("vr-team:developer", 20, NOW10)], [], False),
+    ([_spawn("vr-team:developer", 90, NOW10), _spawn("vr-team:monitor", 10, NOW10)], [], False),
+    ([_spawn("vr-team:developer", 90, NOW10), _spawn("vr-team:monitor", 60, NOW10)], [], True),
+    ([_spawn("vr-team:developer", 90, NOW10)], [{"agentType": "vr-team:monitor"}], False),
     ([_spawn("general-purpose", 90, NOW10)], [], False),
+    ([_spawn("ai-dev-team:developer", 90, NOW10)], [], False),
 ]
 with tempfile.TemporaryDirectory() as tmp:
     for n, (entries, metas, expected) in enumerate(SCAN_CASES):
@@ -319,6 +377,136 @@ with tempfile.TemporaryDirectory() as tmp:
                               capture_output=True).returncode
         if code != expected:
             problem(RULE_CHECKS, f"notes-table case {n} should exit {expected}, got {code}")
+
+# 12: no installed-plugin logic — the copy is written by vr-ide and never resolved, updated or reloaded in a session
+PLUGIN_ONLY = re.compile(
+    r"plugins/cache|plugin-src|marketplace|reload-plugins|known_marketplaces|installed_plugins\.json"
+    r"|claude\s+(?:--plugin-dir\s+\S+\s+)?plugin\s+(?:update|details|install|uninstall|enable|disable)\b")
+for path in tree_files:
+    for number, line in enumerate(path.read_text(errors="ignore").splitlines(), 1):
+        found = PLUGIN_ONLY.search(line)
+        if found:
+            problem(path, f"line {number}: installed-plugin logic `{found.group(0)}`")
+
+# 13: leader guard COST-8 — `sed -i` fanned out over project files is denied; scratch files and `perl -pi` are not
+SED_CASES = [
+    ("sed -i 's/a/b/' src/a.rs src/b.rs", True),
+    ("sed -i 's/a/b/' src/*.rs", True),
+    ("find src -name '*.rs' -exec sed -i 's/a/b/' {} +", True),
+    ("find . -name '*.md' -exec sed -i 's/a/b/' {} \\;", True),
+    ("ls src/*.rs | xargs sed -i 's/a/b/'", True),
+    ("for f in src/a.rs src/b.rs; do sed -i 's/a/b/' \"$f\"; done", True),
+    ("sed -i 's/a/b/' /tmp/x/a.md src/b.rs", True),
+    ("sed -i 's/a/b/' $(git ls-files '*.rs')", True),
+    ("sed -i 's/a/b/' src/a.rs", False),
+    ("sed -i 's/a/b/' /tmp/claude-1000/p/scratchpad/a.md /tmp/claude-1000/p/scratchpad/b.md", False),
+    ("sed -i 's/a/b/' /tmp/x/*.md", False),
+    ("sed -i 's/a/b/' /r/.ai-dev-team/workspace/qa-artifacts/T1/a.md /r/.ai-dev-team/workspace/qa-artifacts/T1/b.md", False),
+    ("find /r/.ai-dev-team/workspace/qa-artifacts/T1 -name '*.md' -exec sed -i 's/a/b/' {} +", False),
+    ("for f in /tmp/x/a.md /tmp/x/b.md; do sed -i 's/a/b/' \"$f\"; done", False),
+    ("perl -pi -e 's/a/b/' src/a.rs src/b.rs", False),
+    # the scratch allowance cannot be steered onto project files
+    ("sed -i 's/a/b/' /tmp/../r/src/a.rs /tmp/../r/src/b.rs", True),
+    ("sed -i 's/a/b/' src/qa-artifacts/../a.rs src/qa-artifacts/../b.rs", True),
+    ("sed -i 's/a/b/' /r/.ai-dev-team/workspace/qa-artifacts/../../../src/a.rs /tmp/x/b.md", True),
+    ("TMPDIR=/r/src sed -i 's/a/b/' $TMPDIR/a $TMPDIR/b", True),
+    ("export TMPDIR=/r/src; sed -i 's/a/b/' ${TMPDIR}/a ${TMPDIR}/b", True),
+    ("find /tmp/x src -exec sed -i 's/a/b/' {} +", True),
+    ("find -name '*.md' -exec sed -i 's/a/b/' {} +", True),
+    ("find /tmp/x -name '*.md' -exec sed -i 's/a/b/' {} src/c.rs +", True),
+    ("for f in /tmp/a src/*.rs; do sed -i 's/a/b/' \"$f\"; done", True),
+    ("for f in /tmp/a /tmp/b; do sed -i 's/a/b/' \"$f\" src/c.rs; done", True),
+    ("git ls-files | xargs sed -i 's/a/b/' /tmp/x", True),
+    ("find /tmp/x -name '*.md' | xargs sed -i 's/a/b/'", True),
+    ("sed -i 's/a/b/' $HOME/a $HOME/b", True),
+]
+for command, expected in SED_CASES:
+    if guard.sed_fanout_denied(command) != expected:
+        problem(GUARD, f"sed fan-out guard should {'deny' if expected else 'allow'}: {command!r}")
+with tempfile.TemporaryDirectory() as tmp:
+    # $TMPDIR from the environment counts; a link under /tmp that leads into the project does not
+    link = os.path.join(tmp, "into-tree")
+    os.symlink("/usr", link)  # any folder outside the scratch roots (the tree itself may sit in a qa-artifacts copy)
+    saved = os.environ.get("TMPDIR")
+    os.environ["TMPDIR"] = tmp
+    try:
+        for command, expected in [(f"sed -i 's/a/b/' $TMPDIR/a $TMPDIR/b", False),
+                                  (f"sed -i 's/a/b/' {link}/a.md {link}/b.md", True)]:
+            if guard.sed_fanout_denied(command) != expected:
+                problem(GUARD, f"sed fan-out guard should {'deny' if expected else 'allow'}: {command!r}")
+    finally:
+        if saved is None:
+            os.environ.pop("TMPDIR", None)
+        else:
+            os.environ["TMPDIR"] = saved
+if "project files" not in guard.WRITE_REASON or "qa-artifacts/" not in guard.WRITE_REASON:
+    problem(GUARD, "the COST-8 denial should say that only project files are covered and scratch stays allowed")
+
+# 14: leader guard SEC-T18 / MON-5 — a monitor never changes the main branch or shared refs; history work only in its
+# own <state>/wt-* worktree
+with tempfile.TemporaryDirectory() as tmp:
+    saved = os.environ.get("XDG_STATE_HOME")
+    os.environ["XDG_STATE_HOME"] = os.path.join(tmp, "state")
+    monitor_dir = os.path.join(tmp, "state", "ai-dev-team", "monitor")
+    wt = os.path.join(monitor_dir, "wt-20261129-1")
+    repo = os.path.join(tmp, "repo")
+    os.makedirs(wt)
+    os.makedirs(os.path.join(repo, ".ai-dev-team", "workspace"))
+    Path(repo, ".ai-dev-team", "workspace", "02_tasks.md").write_text("# board\n")
+    os.symlink(repo, os.path.join(monitor_dir, "wt-evil"))
+    MONITOR_GIT_CASES = [
+        ("git merge team-rules/x", True),
+        (f"git -C {repo} merge team-rules/x", True),
+        (f"git -C {repo} rebase master", True),
+        (f"cd {repo} && git cherry-pick abc123", True),
+        (f"git -C {repo} pull --ff-only", True),
+        (f"git -C {repo} reset --hard HEAD~1", True),
+        (f"bash -c 'git -C {repo} merge team-rules/x'", True),
+        (f"git -C {wt} push origin HEAD:master", True),
+        (f"git push", True),
+        (f"git -C {wt} update-ref refs/heads/master HEAD", True),
+        (f"git -C {wt} branch -f master HEAD", True),
+        (f"git -C {repo} branch -D team-rules/x", True),
+        (f"git -C {wt} fetch . team-rules/x:master", True),
+        (f"git -C {monitor_dir}/wt-evil merge team-rules/x", True),
+        (f"git -C {wt}/../../../../repo merge team-rules/x", True),
+        (f"git --git-dir={repo}/.git merge team-rules/x", True),
+        (f"git -C $REPO merge team-rules/x", True),
+        (f"git -C {wt} rebase master", False),
+        (f"cd {wt} && git cherry-pick abc123", False),
+        (f"git -C {wt} merge master", False),
+        (f"git -C {wt} reset --hard HEAD", False),
+        (f"git -C {repo} log --oneline master..team-rules/x", False),
+        (f"git -C {repo} branch --list 'team-rules/*'", False),
+        (f"git -C {repo} fetch -q", False),
+        ("grep -n 'git merge' notes.md", False),
+    ]
+    monitor_git_denied = getattr(guard, "monitor_git_denied", None)
+    try:
+        if monitor_git_denied is None:
+            problem(GUARD, "no monitor_git_denied: a monitor's merge / push / rebase is not guarded (SEC-T18)")
+        for command, expected in MONITOR_GIT_CASES if monitor_git_denied else []:
+            data = {"agent_id": "a1", "agent_type": "vr-team:monitor", "cwd": repo, "tool_name": "Bash",
+                    "tool_input": {"command": command}}
+            if monitor_git_denied(data) != expected:
+                problem(GUARD, f"monitor git guard should {'deny' if expected else 'allow'}: {command!r}")
+        if monitor_git_denied and monitor_git_denied({"agent_id": "a1", "agent_type": "vr-team:developer",
+                                                      "cwd": repo, "tool_input": {"command": f"git -C {repo} merge x"}}):
+            problem(GUARD, "the monitor git rule applies to monitor agents only")
+        # wired into the hook: a monitor merge in the repo is denied, a rebase in its worktree is not
+        for command, denied in [(f"git -C {repo} merge team-rules/x", True), (f"git -C {wt} rebase master", False)]:
+            event = {"hook_event_name": "PreToolUse", "session_id": f"check-team-{os.getpid()}", "agent_id": "a1",
+                     "agent_type": "vr-team:monitor", "cwd": repo, "tool_name": "Bash",
+                     "tool_input": {"command": command}}
+            out = subprocess.run([sys.executable, "-I", "-S", str(GUARD)], input=json.dumps(event),
+                                 capture_output=True, text=True, env=dict(os.environ)).stdout
+            if ("MON-5" in out) != denied:
+                problem(GUARD, f"hook run for a monitor {command!r}: denied={'MON-5' in out}, want {denied}")
+    finally:
+        if saved is None:
+            os.environ.pop("XDG_STATE_HOME", None)
+        else:
+            os.environ["XDG_STATE_HOME"] = saved
 
 if problems:
     print("\n".join(problems))

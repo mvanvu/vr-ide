@@ -1,105 +1,142 @@
 #!/usr/bin/env bash
-# Lands a monitor agent's plugin change in the local plugin source checkout (`plugin_src` in
-# .ai-dev-team/local.md) without touching anyone else's work: the change is made in a private worktree,
-# then rebased, checked and fast-forwarded into the checkout's branch under one machine-wide lock, so
-# monitors of several sessions never interleave. `land` never pushes and never bumps the version; `push`
-# is run by the leader only, at a stop point with `monitor_push: auto` in local.md (vr-team:monitor skill).
+# Lands a monitor agent's rule change as a commit on its own `team-rules/<date>-<slug>` branch of the vr-ide
+# repository (the team content lives in its `assets/team/`). The change is made in a private worktree, checked
+# under one machine-wide lock and left on that branch. This script never merges, pushes, resets or rebases the
+# main branch and never writes the copy a session runs: the user reviews the branch, merges it and rebuilds
+# vr-ide, which is the approval. Projects other than vr-ide have no rules source; the monitor writes proposals.
 #
-# Usage: $TEAM_BIN/monitor-integrate.sh start <plugin_src>            create a worktree, print its path
-#        $TEAM_BIN/monitor-integrate.sh land <worktree> "<message>"   commit, rebase, check, fast-forward, clean up
-#        $TEAM_BIN/monitor-integrate.sh drop <worktree>               discard an unfinished worktree
-#        $TEAM_BIN/monitor-integrate.sh pending <plugin_src>          list unpushed commits (the proposal summary)
-#        $TEAM_BIN/monitor-integrate.sh push <plugin_src>             rebase unpushed commits on the upstream, bump
-#                                                                     the patch version once (upstream + 1), run the
-#                                                                     checks, commit the bump, push; prints the summary
-# Exit:  0 landed / pushed / nothing to push; 2 usage, not on a branch or no upstream; 3 checks failed (worktree
-#        kept, fix and run `land` again; for `push`: nothing pushed, bump left uncommitted); 4 the checkout has
-#        local changes in the same files or is not on its branch (commit kept on branch monitor/<id>, reported;
-#        for `push`: uncommitted changes in plugin_src); 5 rebase conflict (rebase aborted, worktree kept);
-#        6 push refused (account, network or permission; nothing retried); 75 lock wait timed out.
+# Usage: $TEAM_BIN/monitor-integrate.sh source <repo root>          print the rules source (the repo root when it
+#                                                                   holds assets/team/vr-team) or `none`
+#        $TEAM_BIN/monitor-integrate.sh start <repo root> <slug>     create a worktree on a new team-rules/ branch
+#                                                                   from the main branch, print its path
+#        $TEAM_BIN/monitor-integrate.sh land <worktree> "<message>"  commit, rebase the branch on the main branch,
+#                                                                   check, remove the worktree, keep the branch
+#        $TEAM_BIN/monitor-integrate.sh drop <worktree>              discard an unfinished worktree and its branch
+#        $TEAM_BIN/monitor-integrate.sh pending <repo root>          list team-rules/ branches whose land passed and
+#                                                                   that are not merged yet, with their commits
+#                                                                   (the proposal summary)
+#        $TEAM_BIN/monitor-integrate.sh permissions <repo root>      let the monitor work unattended: merge into
+#                                                                   <repo root>/.claude/settings.local.json the
+#                                                                   monitor state folder as an additional directory,
+#                                                                   read access to this config dir's transcripts,
+#                                                                   and allow rules for the monitor scripts
+# Exit:  0 done; 2 usage, not a vr-ide checkout, not a monitor worktree on a team-rules/ branch, or nothing to
+#        land; 3 checks failed (worktree kept, fix and run `land` again); 4 a commit on the branch touches files
+#        outside assets/team/ (worktree kept; `drop` it and start again); 5 rebase conflict (rebase aborted,
+#        worktree kept); 75 lock wait timed out.
 set -u
 
-state="$HOME/.local/state/ai-dev-team/monitor"
-lock="$state/plugin-src.lock"
-mkdir -p "$state"
+state="${XDG_STATE_HOME:-$HOME/.local/state}/ai-dev-team/monitor"
+lock="$state/team-rules.lock"
+cfg="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
+
+is_source() {  # a git checkout whose assets/team/vr-team is the vr-team plugin tree
+  [ -n "${1:-}" ] && [ -f "$1/assets/team/vr-team/.claude-plugin/plugin.json" ] \
+    && [ -f "$1/assets/team/check-team.py" ] \
+    && git -C "$1" rev-parse --show-toplevel >/dev/null 2>&1 \
+    && grep -q '"name": *"vr-team"' "$1/assets/team/vr-team/.claude-plugin/plugin.json"
+}
+
+main_branch() {  # the branch the user merges into; never checked out, moved or written here
+  b="$(git -C "$1" symbolic-ref -q --short refs/remotes/origin/HEAD 2>/dev/null)"
+  b="${b#origin/}"
+  [ -n "$b" ] && git -C "$1" rev-parse -q --verify "refs/heads/$b" >/dev/null && { echo "$b"; return 0; }
+  for b in master main; do
+    git -C "$1" rev-parse -q --verify "refs/heads/$b" >/dev/null && { echo "$b"; return 0; }
+  done
+  return 1
+}
+
+worktree() {  # $1 = a worktree made by `start`: under the state folder, on a team-rules/ branch
+  wt="$(cd "${1:?worktree}" 2>/dev/null && pwd)" || { echo "no such worktree: $1" >&2; exit 2; }
+  case "$wt" in "$state"/wt-*) ;; *) echo "not a monitor worktree: $wt" >&2; exit 2 ;; esac
+  [ -f "$wt/.monitor-src" ] && [ -f "$wt/.monitor-base" ] || { echo "not a monitor worktree: $wt" >&2; exit 2; }
+  src="$(cat "$wt/.monitor-src")"; base="$(cat "$wt/.monitor-base")"
+  branch="$(git -C "$wt" symbolic-ref -q --short HEAD)" || { echo "worktree not on a branch: $wt" >&2; exit 2; }
+  case "$branch" in team-rules/*) ;; *) echo "worktree branch is not team-rules/*: $branch" >&2; exit 2 ;; esac
+}
 
 case "${1:-}" in
+source)
+  root="$(cd "${2:?repo root}" 2>/dev/null && git rev-parse --show-toplevel 2>/dev/null)" || { echo none; exit 0; }
+  if is_source "$root"; then echo "$root"; else echo none; fi
+  ;;
 start)
-  src="$(cd "${2:?plugin_src}" && git rev-parse --show-toplevel)" || exit 2
-  "$(dirname "$0")/plugin-src.sh" sync "$src"   # a clean checkout is fast-forwarded to its upstream first
-  base="$(git -C "$src" symbolic-ref --short HEAD)" || exit 2
-  id="$(date +%Y%m%d-%H%M%S)-$$"
-  wt="$state/wt-$id"
-  git -C "$src" worktree add -q -b "monitor/$id" "$wt" "$base" || exit 2
+  src="$(cd "${2:?repo root}" 2>/dev/null && git rev-parse --show-toplevel)" || exit 2
+  is_source "$src" || { echo "not a vr-ide checkout (no assets/team/vr-team): $src; write a proposal instead"; exit 2; }
+  base="$(main_branch "$src")" || { echo "no main branch (master/main) in $src"; exit 2; }
+  slug="$(printf '%s' "${3:?slug}" | tr 'A-Z' 'a-z' | tr -cs 'a-z0-9' '-' | sed 's/^-*//; s/-*$//' | cut -c1-40)"
+  slug="${slug%-}"; [ -n "$slug" ] || slug=change
+  branch="team-rules/$(date +%Y%m%d)-$slug"
+  git -C "$src" rev-parse -q --verify "refs/heads/$branch" >/dev/null && branch="$branch-$(date +%H%M%S)"
+  mkdir -p "$state"
+  wt="$state/wt-$(date +%Y%m%d-%H%M%S)-$$"
+  git -C "$src" worktree add -q -b "$branch" "$wt" "$base" || exit 2
   printf '%s\n' "$src" > "$wt/.monitor-src"
   printf '%s\n' "$base" > "$wt/.monitor-base"
   echo "$wt"
   ;;
 land)
-  wt="${2:?worktree}"; msg="${3:?message}"
-  src="$(cat "$wt/.monitor-src")"; base="$(cat "$wt/.monitor-base")"
-  branch="$(git -C "$wt" symbolic-ref --short HEAD)"
+  worktree "${2:-}"; msg="${3:?message}"
   git -C "$wt" add -A -- . ':!.monitor-src' ':!.monitor-base'
+  # Refused before it becomes a commit, so removing the stray file and running `land` again is enough.
+  outside="$(git -C "$wt" diff --cached --name-only | grep -v '^assets/team/')"
+  [ -z "$outside" ] || { echo "not landed: the change touches files outside assets/team/: $outside; worktree kept: $wt"; exit 4; }
   git -C "$wt" diff --cached --quiet || git -C "$wt" commit -q -m "$msg" || exit 2
+  mkdir -p "$state"
   exec 9>"$lock"
   flock -w 900 9 || exit 75
+  # Only the team-rules branch moves: it is replayed on the main branch's tip so the user's merge is clean.
   git -C "$wt" rebase -q "$base" || { git -C "$wt" rebase --abort; echo "rebase conflict on $base; worktree kept: $wt"; exit 5; }
-  ( cd "$wt" && python3 scripts/check-plugin.py && claude plugin validate . >/dev/null \
-      && claude --plugin-dir . plugin details ai-dev-team >/dev/null ) \
+  # Every commit on the branch counts, however it was made (commit, cherry-pick, an earlier failed land).
+  outside="$(git -C "$wt" log --format= --name-only "$base..HEAD" | sort -u | grep -v -e '^assets/team/' -e '^$')"
+  [ -z "$outside" ] || { echo "not landed: the branch touches files outside assets/team/: $outside; worktree kept: $wt"; exit 4; }
+  [ -n "$(git -C "$wt" rev-list "$base..HEAD")" ] || { echo "nothing to land; worktree kept: $wt"; exit 2; }
+  ( cd "$wt" && python3 assets/team/check-team.py >/dev/null && claude plugin validate assets/team/vr-team >/dev/null ) \
     || { echo "checks failed; worktree kept: $wt"; exit 3; }
-  if [ "$(git -C "$src" symbolic-ref --short HEAD)" != "$base" ] \
-     || ! git -C "$src" merge -q --ff-only "$branch" 2>/dev/null; then
-    git -C "$src" worktree remove --force "$wt"
-    echo "not landed: $src has local changes in these files or left $base; commit kept on branch $branch"
-    exit 4
-  fi
+  # The mark says this exact tip passed `land`; `pending` lists a branch only while its tip carries it.
+  git -C "$src" update-ref "refs/team-rules-landed/${branch#team-rules/}" "$(git -C "$wt" rev-parse HEAD)"
   git -C "$src" worktree remove --force "$wt"
-  git -C "$src" branch -q -d "$branch"
-  git -C "$src" log --oneline -1
+  echo "landed on $branch (not merged; the user reviews and merges): $(git -C "$src" log --oneline -1 "$branch")"
   ;;
 drop)
-  wt="${2:?worktree}"; src="$(cat "$wt/.monitor-src")"
-  branch="$(git -C "$wt" symbolic-ref --short HEAD)"
+  worktree "${2:-}"
   git -C "$src" worktree remove --force "$wt" && git -C "$src" branch -q -D "$branch"
+  git -C "$src" update-ref -d "refs/team-rules-landed/${branch#team-rules/}" 2>/dev/null
   ;;
 pending)
-  src="$(cd "${2:?plugin_src}" && git rev-parse --show-toplevel)" || exit 2
-  git -C "$src" fetch -q 2>/dev/null
-  git -C "$src" log --format='%h %s' '@{u}..HEAD' 2>/dev/null || { echo "no upstream for $src"; exit 2; }
+  src="$(cd "${2:?repo root}" 2>/dev/null && git rev-parse --show-toplevel)" || exit 2
+  base="$(main_branch "$src")" || { echo "no main branch (master/main) in $src"; exit 2; }
+  found=0
+  for b in $(git -C "$src" for-each-ref --format='%(refname:short)' 'refs/heads/team-rules/*'); do
+    log="$(git -C "$src" log --format='  %h %s' "$base..$b")"
+    [ -n "$log" ] || continue
+    mark="$(git -C "$src" rev-parse -q --verify "refs/team-rules-landed/${b#team-rules/}" 2>/dev/null)"
+    [ "$mark" = "$(git -C "$src" rev-parse "$b")" ] || continue  # not landed, or changed after its land
+    found=1; echo "$b"; echo "$log"
+  done
+  [ "$found" = 1 ] || echo "none"
   ;;
-push)
-  src="$(cd "${2:?plugin_src}" && git rev-parse --show-toplevel)" || exit 2
-  git -C "$src" symbolic-ref -q HEAD >/dev/null || { echo "$src is not on a branch"; exit 2; }
-  git -C "$src" rev-parse -q --verify '@{u}' >/dev/null || { echo "$src has no upstream"; exit 2; }
-  exec 9>"$lock"
-  flock -w 900 9 || exit 75
-  [ -z "$(git -C "$src" status --porcelain)" ] || { echo "not pushed: $src has uncommitted changes"; exit 4; }
-  git -C "$src" fetch -q || { echo "not pushed: fetch failed (offline?)"; exit 6; }
-  [ "$(git -C "$src" rev-list --count '@{u}..HEAD')" -gt 0 ] || { echo "nothing to push"; exit 0; }
-  if [ "$(git -C "$src" rev-list --count 'HEAD..@{u}')" -gt 0 ]; then
-    git -C "$src" rebase -q '@{u}' || { git -C "$src" rebase --abort; echo "not pushed: rebase conflict on the upstream"; exit 5; }
-  fi
-  pj="$src/.claude-plugin/plugin.json"
-  ver() { sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' | head -1; }
-  up="$(git -C "$src" show '@{u}:.claude-plugin/plugin.json' | ver)"
-  cur="$(ver < "$pj")"
-  next="${up%.*}.$(( ${up##*.} + 1 ))"
-  [ "$(printf '%s\n%s\n' "$cur" "$next" | sort -V | tail -1)" = "$cur" ] && next="$cur"  # already ahead: keep it
-  summary="$(git -C "$src" log --format='- %h %s' '@{u}..HEAD')"
-  if [ "$cur" != "$next" ]; then
-    sed -i "s/\"version\": *\"$cur\"/\"version\": \"$next\"/" "$pj"
-  fi
-  ( cd "$src" && python3 scripts/check-plugin.py && claude plugin validate . >/dev/null \
-      && claude --plugin-dir . plugin details ai-dev-team >/dev/null ) \
-    || { echo "not pushed: checks failed at $next (a change log row must start with | $next:); bump left uncommitted"; exit 3; }
-  if [ "$cur" != "$next" ]; then
-    git -C "$src" add .claude-plugin/plugin.json && git -C "$src" commit -q -m "Bump version to $next" || exit 2
-  fi
-  git -C "$src" push -q || { echo "not pushed: git push refused (account, network or permission)"; exit 6; }
-  echo "pushed $next:"
-  echo "$summary"
+permissions)
+  root="${2:?repo root}"
+  python3 - "$root/.claude/settings.local.json" "$state" "$cfg" <<'PY'
+import json, os, sys
+path, state, cfg = sys.argv[1:]
+d = json.load(open(path)) if os.path.exists(path) else {}
+p = d.setdefault("permissions", {})
+dirs = p.setdefault("additionalDirectories", [])
+allow = p.setdefault("allow", [])
+added = []
+for x in [os.path.dirname(state)]:
+    if x not in dirs: dirs.append(x); added.append(x)
+for r in [f"Read(/{cfg}/projects/**)", "Bash(*/monitor-integrate.sh *)", "Bash(*/monitor-scan.py *)"]:
+    if r not in allow: allow.append(r); added.append(r)
+os.makedirs(os.path.dirname(path), exist_ok=True)
+json.dump(d, open(path, "w"), indent=2); open(path, "a").write("\n")
+print("permissions: " + (", ".join(added) if added else "already set") + f" ({path})")
+PY
   ;;
 *)
-  sed -n 2,22p "$0"; exit 2
+  sed -n 2,26p "$0"; exit 2
   ;;
 esac
