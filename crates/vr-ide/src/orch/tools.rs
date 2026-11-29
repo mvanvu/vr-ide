@@ -56,6 +56,8 @@ const MAX_ANSWER: usize = 8000;
 const MAX_ARGV: u64 = 64;
 const MAX_ARG: u64 = 4096;
 const MAX_PARAMS: usize = 8;
+/// Characters of the command line a run result repeats.
+const MAX_DISPLAY: usize = 512;
 
 // ---------------------------------------------------------------- configuration
 
@@ -259,6 +261,8 @@ fn plain_abs(cwd: &str) -> Option<PathBuf> {
     ok.then(|| lexical(p))
 }
 
+/// The key of the ask and heavy budgets. P2-12: a developer and a verifier on one task share
+/// `worker:<task id>` until `Role::Worker` names the agent; add the agent role to the key then.
 fn session_of(role: &Role) -> String {
     match role {
         Role::Leader => "leader".to_owned(),
@@ -356,6 +360,8 @@ const ROW_TEXT_FIELDS: &[(&str, u64)] = &[
 ];
 
 /// Statuses a leader may set; `running` and `merging` belong to vr-ide's own lifecycle.
+// TODO(P2-8b): decide whether `done` stays settable here or only comes from the gated
+// merge_task (or is allowed with a notice), and whether a running/merging row may be moved.
 const SETTABLE: &[&str] = &[
     "queued",
     "waiting",
@@ -468,8 +474,11 @@ pub struct CommandBook {
     skipped: Vec<(String, String)>,
 }
 
+/// A command name as matched: lower case, `_` read as a space, single spaces. So local.md's
+/// `cmd_lint_changed_crate` is the profile's `lint changed crate`, and callers may write either.
 fn norm_key(k: &str) -> String {
-    k.split_whitespace()
+    k.replace('_', " ")
+        .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
         .to_lowercase()
@@ -621,8 +630,9 @@ impl CommandBook {
             }
             let v = v.split(" #").next().unwrap_or("").trim();
             let v = code_span(v).unwrap_or(v);
-            found.retain(|(key, _)| key != name);
-            found.push((name.to_owned(), v.to_owned()));
+            let name = norm_key(name);
+            found.retain(|(key, _)| *key != name);
+            found.push((name, v.to_owned()));
         }
         for (key, line) in found {
             match split_command(&line) {
@@ -941,11 +951,15 @@ impl ToolEnv {
             .iter()
             .map(|argv| HeavyCommand::new(argv.clone(), cwd.clone())) // place: local-state
             .collect::<Result<Vec<_>, _>>()?;
-        let display = steps
-            .iter()
-            .map(|s| s.join(" "))
-            .collect::<Vec<_>>()
-            .join(" && ");
+        // Clipped and plain: every result repeats it, and a result keeps its exit and log.
+        let display = plain(
+            &steps
+                .iter()
+                .map(|s| s.join(" "))
+                .collect::<Vec<_>>()
+                .join(" && "),
+            MAX_DISPLAY,
+        );
         let cap = if ctx.role == Role::Leader {
             LEADER_ACTIVE_RUNS
         } else {
@@ -1071,13 +1085,15 @@ impl AskBook {
 
     /// Answers an open question (plain text, cut at 8000 characters); false when it is unknown
     /// or already answered.
-    pub fn answer(&self, id: &str, text: &str) -> bool {
+    /// `to` is who answers: the UI passes `User`, the leader's agent tools `Leader`; a question
+    /// meant for the other party is refused.
+    pub fn answer(&self, id: &str, to: AskTarget, text: &str) -> bool {
         let Some(n) = numbered(id, "ask-") else {
             return false;
         };
         let mut st = lock(&self.state);
         match st.open.get_mut(&n) {
-            Some(a) if a.answer.is_none() => {
+            Some(a) if a.answer.is_none() && a.to == to => {
                 a.answer = Some(plain(text, MAX_ANSWER));
                 drop(st);
                 self.changed.notify_all();
@@ -1630,9 +1646,15 @@ impl Tool for TeamTool {
                     r.structured = Some(json!({"handle": handle, "state": v["state"]}));
                     r
                 }
-                other => plain_result(other),
+                Ok(v) => ToolResult::ok(v.to_string()),
+                Err(e) => ToolResult::err(e),
             },
-            Kind::HeavyStatus => plain_result(env.heavy_status(ctx, &args)),
+            // Never refused for size: the tail is capped and the command clipped, so the exit
+            // code and log path always arrive.
+            Kind::HeavyStatus => match env.heavy_status(ctx, &args) {
+                Ok(v) => ToolResult::ok(v.to_string()),
+                Err(e) => ToolResult::err(e),
+            },
             Kind::AskUser => plain_result(env.ask_tool(ctx, &args, AskTarget::User)),
             Kind::AskLeader => plain_result(env.ask_tool(ctx, &args, AskTarget::Leader)),
         }
@@ -2065,6 +2087,39 @@ mod tests {
         assert!(valid_param("vr-ide") && valid_param("orch::tools") && valid_param("src/a.rs"));
     }
 
+    #[test]
+    fn a_local_md_command_overrides_the_profile_purpose_it_names_with_underscores() {
+        let local = "cmd_print_dir: echo local\ncmd_lint: echo lint\n";
+        let book = CommandBook::parse(PROFILE, local);
+        let none = Map::new();
+        let local_argv = vec![vec!["echo".to_string(), "local".into()]];
+        assert_eq!(book.resolve("print dir", &none).unwrap(), local_argv);
+        assert_eq!(book.resolve("print_dir", &none).unwrap(), local_argv);
+        assert_eq!(book.keys().iter().filter(|k| **k == "print dir").count(), 1);
+        assert!(book.resolve("lint", &none).is_ok());
+    }
+
+    #[test]
+    fn a_huge_command_line_never_costs_a_run_its_exit_or_log() {
+        let fx = fixture();
+        let l = &Role::Leader;
+        let mut argv = vec![json!("true")];
+        argv.extend((0..63).map(|_| json!("\u{1}".repeat(4000))));
+        let r = call(&fx.env, Kind::RunHeavy, l, json!({"argv": argv}));
+        let v = done(&fx, l, ok(r));
+        assert_eq!(v["exit"], 0);
+        assert!(v["log"].as_str().is_some_and(|p| p.contains("heavy-")));
+        assert!(v["command"].as_str().unwrap().chars().count() <= MAX_DISPLAY);
+        assert!(!v["command"].as_str().unwrap().contains('\u{1}'));
+        let again = call(
+            &fx.env,
+            Kind::HeavyStatus,
+            l,
+            json!({"handle": v["handle"], "wait_ms": 0}),
+        );
+        assert_eq!(ok(again)["exit"], 0);
+    }
+
     fn done(fx: &Fx, role: &Role, v: Value) -> Value {
         let mut v = v;
         for _ in 0..20 {
@@ -2342,8 +2397,10 @@ mod tests {
         );
         assert!(refused(r).contains("unknown question"));
 
-        assert!(fx.env.asks().answer(&id, "vr-ide\u{7}"));
-        assert!(!fx.env.asks().answer(&id, "twice"));
+        // A question for the leader is not answered by the user's notice, and the reverse.
+        assert!(!fx.env.asks().answer(&id, AskTarget::User, "from the UI"));
+        assert!(fx.env.asks().answer(&id, AskTarget::Leader, "vr-ide\u{7}"));
+        assert!(!fx.env.asks().answer(&id, AskTarget::Leader, "twice"));
         let v = ok(call(
             &fx.env,
             Kind::AskLeader,
@@ -2382,7 +2439,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(open[0].1, "leader");
-        assert!(fx.env.asks().answer(&open[0].0, "yes"));
+        assert!(fx.env.asks().answer(&open[0].0, AskTarget::User, "yes"));
         assert_eq!(asker.join().unwrap()["answer"], "yes");
 
         // Ten per hour: the worker asked once already.
@@ -2394,7 +2451,7 @@ mod tests {
                 json!({"question": format!("q{i}"), "wait_ms": 0}),
             ));
             let id = v["id"].as_str().unwrap().to_owned();
-            assert!(fx.env.asks().answer(&id, "a"));
+            assert!(fx.env.asks().answer(&id, AskTarget::Leader, "a"));
             ok(call(
                 &fx.env,
                 Kind::AskLeader,

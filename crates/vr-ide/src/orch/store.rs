@@ -1197,7 +1197,7 @@ pub fn read_team_file(repo: &Path, in_workspace: bool, name: &str) -> Result<Opt
     if !in_workspace {
         return read_no_follow(&team, name);
     }
-    match open_workspace(&team, repo, false) {
+    match open_workspace(&team, repo, TEAM_DIR, false) {
         Ok(ws) => read_no_follow(&ws, name),
         Err(StoreError::NotADirectory(_)) => Ok(None),
         Err(e) => Err(e),
@@ -2267,6 +2267,52 @@ mod tests {
         assert!(!ws.join(&tmp).exists());
         for d in &decoys {
             assert_eq!(read(d), "decoy");
+        }
+    }
+
+    #[test]
+    fn read_team_file_never_follows_a_link_and_takes_plain_names_only() {
+        let dir = repo();
+        let root = dir.path();
+        let outside = tempfile::tempdir().unwrap();
+        fs::write(outside.path().join("local.md"), "secret").unwrap();
+        fs::write(root.join(".vr-team/project-profile.md"), "profile").unwrap();
+        fs::write(root.join(".vr-team/workspace/02_threat-model-x.md"), "tm").unwrap();
+        assert_eq!(
+            read_team_file(root, false, "project-profile.md").unwrap(),
+            Some(b"profile".to_vec())
+        );
+        assert_eq!(
+            read_team_file(root, true, "02_threat-model-x.md").unwrap(),
+            Some(b"tm".to_vec())
+        );
+        assert_eq!(read_team_file(root, false, "missing.md").unwrap(), None);
+
+        // A linked file.
+        symlink(
+            outside.path().join("local.md"),
+            root.join(".vr-team/local.md"),
+        )
+        .unwrap();
+        assert!(matches!(
+            read_team_file(root, false, "local.md"),
+            Err(StoreError::NotARegularFile(_))
+        ));
+        // A linked workspace/.
+        fs::remove_dir_all(root.join(".vr-team/workspace")).unwrap();
+        symlink(outside.path(), root.join(".vr-team/workspace")).unwrap();
+        assert_eq!(read_team_file(root, true, "local.md").unwrap(), None);
+        // A linked .vr-team/.
+        let other = repo();
+        fs::remove_dir_all(other.path().join(".vr-team")).unwrap();
+        symlink(outside.path(), other.path().join(".vr-team")).unwrap();
+        assert_eq!(
+            read_team_file(other.path(), false, "local.md").unwrap(),
+            None
+        );
+        // Names, not paths.
+        for bad in ["", "../local.md", "workspace/x.md", ".hidden", "a/b"] {
+            assert!(read_team_file(root, false, bad).is_err(), "{bad:?}");
         }
     }
 }
