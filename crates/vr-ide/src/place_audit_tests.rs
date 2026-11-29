@@ -65,6 +65,9 @@ const LOCAL_STATE: &[&str] = &[
     "orch/store.rs",
     "orch/heavy.rs",
     "orch/watchdog.rs",
+    // Worker spawn (local-only, SEC-O13): its run files in the 0700 MCP run dir and the
+    // worktree check before claude starts there.
+    "orch/worker.rs",
 ];
 
 /// A line whose `//` comment (never a string literal) carries one of these says why its local
