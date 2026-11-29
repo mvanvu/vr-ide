@@ -238,6 +238,18 @@ fn lock_wait() -> std::time::Duration {
     LOCK_WAIT
 }
 
+/// How long cleanup holds the exclusive lock waiting for the `/proc` scan. Shorter than
+/// [`LOCK_WAIT`], so a launch that arrives during a hung scan still gets the lock.
+const SCAN_DEADLINE: std::time::Duration = std::time::Duration::from_millis(1500);
+
+fn scan_deadline() -> std::time::Duration {
+    #[cfg(test)]
+    if let Some(d) = tests::seam::scan_deadline() {
+        return d;
+    }
+    SCAN_DEADLINE
+}
+
 /// The real path of `<team_path>/<rel>` for a notice the user can act on.
 fn shown_path(team_path: &Path, rel: &str) -> String {
     if rel.is_empty() {
@@ -799,7 +811,7 @@ pub fn cleanup_at_start(state_dir: &Path) -> Option<std::thread::JoinHandle<Clea
         .spawn(move || {
             let done = cleanup_with(
                 &dir,
-                &running_plugin_dirs,
+                Box::new(running_plugin_dirs),
                 &hash_name(),
                 now_secs(),
                 &pid_alive,
@@ -818,20 +830,41 @@ pub fn cleanup_at_start(state_dir: &Path) -> Option<std::thread::JoinHandle<Clea
 /// whole pass is skipped while a launch holds the team lock. [`cleanup_at_start`] is the
 /// stronger form: it reads `/proc` only after taking the lock.
 pub fn cleanup(state_dir: &Path, running: &RunningDirs) -> Cleaned {
+    let running = running.clone();
     cleanup_with(
         state_dir,
-        &|| running.clone(),
+        Box::new(move || running),
         &hash_name(),
         now_secs(),
         &pid_alive,
     )
 }
 
+/// A source of the running `--plugin-dir` values, run on its own thread (see [`scan`]).
+pub(crate) type Scan = Box<dyn FnOnce() -> RunningDirs + Send>;
+
+/// Runs `running` on a detached thread and waits up to [`SCAN_DEADLINE`] for it. A cmdline read
+/// of a process in D state can block for as long as that process stays stuck; the caller holds
+/// the exclusive team lock meanwhile, so it must not wait without bound. `None` (timed out, or
+/// the thread could not start or panicked) means the scan is unknown: nothing may be removed.
+/// A thread still stuck after the deadline holds no lock and its late result is dropped.
+fn scan(running: Scan) -> Option<RunningDirs> {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("team-scan".into())
+        .spawn(move || {
+            let _ = tx.send(running());
+        })
+        .ok()?;
+    rx.recv_timeout(scan_deadline()).ok()
+}
+
 /// `running` is called once the team lock is held exclusive: every launch that held it shared
-/// has spawned its claude by then, so its `--plugin-dir` is in `/proc`.
+/// has spawned its claude by then, so its `--plugin-dir` is in `/proc`. A scan that misses
+/// [`SCAN_DEADLINE`] releases the lock and skips the pass.
 pub(crate) fn cleanup_with(
     state_dir: &Path,
-    running: &dyn Fn() -> RunningDirs,
+    running: Scan,
     current: &str,
     now: u64,
     alive: &dyn Fn(i32) -> bool,
@@ -849,7 +882,10 @@ pub(crate) fn cleanup_with(
         tracing::info!("team cleanup skipped: a team launch holds the lock");
         return done;
     };
-    let running = running();
+    let Some(running) = scan(running) else {
+        tracing::warn!("team cleanup skipped: the process scan did not finish in time");
+        return done;
+    };
     let Ok(names) = list(team.as_fd()) else {
         return done;
     };

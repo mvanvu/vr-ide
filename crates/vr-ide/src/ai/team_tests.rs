@@ -20,6 +20,7 @@ pub(crate) mod seam {
         static CRASHED: Cell<bool> = const { Cell::new(false) };
         static FAIL_AFTER: Cell<Option<usize>> = const { Cell::new(None) };
         static LOCK_WAIT: Cell<Option<std::time::Duration>> = const { Cell::new(None) };
+        static SCAN_DEADLINE: Cell<Option<std::time::Duration>> = const { Cell::new(None) };
         static BEFORE_RENAME: RefCell<Option<Hook>> = RefCell::new(None);
     }
 
@@ -41,6 +42,12 @@ pub(crate) mod seam {
     }
     pub fn set_lock_wait(w: Option<std::time::Duration>) {
         LOCK_WAIT.with(|c| c.set(w));
+    }
+    pub fn scan_deadline() -> Option<std::time::Duration> {
+        SCAN_DEADLINE.with(|c| c.get())
+    }
+    pub fn set_scan_deadline(d: Option<std::time::Duration>) {
+        SCAN_DEADLINE.with(|c| c.set(d));
     }
     pub fn fail_after(files: Option<usize>) {
         FAIL_AFTER.with(|c| c.set(files));
@@ -912,19 +919,21 @@ fn team_interrupted_write_leaves_only_a_temp_dir() {
         values: vec![],
         complete: true,
     };
-    let done = cleanup_with(
-        s.path(),
-        &|| running.clone(),
-        SMALL_NAME,
-        now_secs(),
-        &|_| false,
-    );
+    let done = cleanup_with(s.path(), given(&running), SMALL_NAME, now_secs(), &|_| {
+        false
+    });
     assert_eq!(done.removed, vec![".tmp-999999999-dead".to_string()]);
     assert_eq!(names(&team_dir(s.path())), vec![SMALL_NAME.to_string()]);
 }
 
 // ---------------------------------------------------------------------------------------------
 // SEC-T7 cleanup
+
+/// A scan that returns `running` as it is now.
+fn given(running: &RunningDirs) -> Scan {
+    let running = running.clone();
+    Box::new(move || running)
+}
 
 const OLD: &str = "0123456789abcdef";
 const OTHER: &str = "fedcba9876543210";
@@ -953,13 +962,9 @@ fn team_cleanup_removes_unused_old_dirs_and_keeps_used_and_current() {
         values: vec![used.into_os_string()],
         complete: true,
     };
-    let done = cleanup_with(
-        s.path(),
-        &|| running.clone(),
-        SMALL_NAME,
-        now_secs(),
-        &|p| p == std::process::id() as i32,
-    );
+    let done = cleanup_with(s.path(), given(&running), SMALL_NAME, now_secs(), &|p| {
+        p == std::process::id() as i32
+    });
     let mut removed = done.removed.clone();
     removed.sort();
     assert_eq!(removed.len(), 3, "{done:?}");
@@ -986,13 +991,9 @@ fn team_cleanup_with_an_unreadable_process_keeps_everything() {
         values: vec![],
         complete: false,
     };
-    let done = cleanup_with(
-        s.path(),
-        &|| running.clone(),
-        SMALL_NAME,
-        now_secs(),
-        &|_| false,
-    );
+    let done = cleanup_with(s.path(), given(&running), SMALL_NAME, now_secs(), &|_| {
+        false
+    });
     assert!(done.removed.is_empty());
     assert_eq!(names(&team_dir(s.path())), before);
 }
@@ -1007,13 +1008,7 @@ fn team_cleanup_unlinks_a_symlink_and_leaves_its_target() {
         values: vec![],
         complete: true,
     };
-    let done = cleanup_with(
-        s.path(),
-        &|| running.clone(),
-        SMALL_NAME,
-        now_secs(),
-        &|_| true,
-    );
+    let done = cleanup_with(s.path(), given(&running), SMALL_NAME, now_secs(), &|_| true);
     assert_eq!(done.removed, vec![OLD.to_string()]);
     assert_marker(&target);
     assert_eq!(names(&team_dir(s.path())), vec![SMALL_NAME.to_string()]);
@@ -1145,7 +1140,7 @@ fn team_cleanup_skips_while_a_launch_holds_the_lock() {
     };
     let done = cleanup_with(
         s.path(),
-        &|| running.clone(),
+        given(&running),
         "fedcba9876543210",
         now_secs(),
         &|_| false,
@@ -1154,13 +1149,9 @@ fn team_cleanup_skips_while_a_launch_holds_the_lock() {
     assert!(team_dir(s.path()).join(OLD).exists());
     assert!(team_dir(s.path()).join(SMALL_NAME).exists());
     drop(lock);
-    let done = cleanup_with(
-        s.path(),
-        &|| running.clone(),
-        SMALL_NAME,
-        now_secs(),
-        &|_| false,
-    );
+    let done = cleanup_with(s.path(), given(&running), SMALL_NAME, now_secs(), &|_| {
+        false
+    });
     assert_eq!(done.removed, vec![OLD.to_string()]);
     assert!(
         team_dir(s.path()).join(LOCK_NAME).exists(),
@@ -1173,19 +1164,62 @@ fn team_cleanup_reads_processes_only_under_the_exclusive_lock() {
     let s = state();
     let _ = ensure_with(s.path(), SMALL, SMALL_NAME).unwrap();
     let probe = lock_fd(s.path());
-    let called = std::cell::Cell::new(false);
-    let running = || {
-        called.set(true);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let running: Scan = Box::new(move || {
         // A launch trying to start now must wait: the lock is held exclusive.
         let r = rustix::fs::flock(&probe, rustix::fs::FlockOperation::NonBlockingLockShared);
-        assert_eq!(r, Err(Errno::WOULDBLOCK));
+        tx.send(r).unwrap();
         RunningDirs {
             values: vec![],
             complete: true,
         }
-    };
-    cleanup_with(s.path(), &running, SMALL_NAME, now_secs(), &|_| false);
-    assert!(called.get());
+    });
+    cleanup_with(s.path(), running, SMALL_NAME, now_secs(), &|_| false);
+    assert_eq!(rx.try_recv(), Ok(Err(Errno::WOULDBLOCK)));
+}
+
+#[test]
+fn team_cleanup_gives_up_a_hung_scan_and_frees_the_lock() {
+    let s = state();
+    let _ = ensure_with(s.path(), SMALL, OLD).unwrap();
+    let _ = ensure_with(s.path(), SMALL, SMALL_NAME).unwrap();
+    // A cmdline read stuck on a process in D state: the scan returns only when released,
+    // and then claims nothing runs, which would remove OLD if the pass still used it.
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let (finished, ended) = std::sync::mpsc::channel::<()>();
+    let running: Scan = Box::new(move || {
+        let _ = held.recv_timeout(std::time::Duration::from_secs(10));
+        let _ = finished.send(());
+        RunningDirs {
+            values: vec![],
+            complete: true,
+        }
+    });
+    seam::set_scan_deadline(Some(std::time::Duration::from_millis(100)));
+    let started = std::time::Instant::now();
+    let done = cleanup_with(s.path(), running, SMALL_NAME, now_secs(), &|_| false);
+    seam::set_scan_deadline(None);
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    assert_eq!(done, Cleaned::default(), "a partial scan removes nothing");
+    assert!(team_dir(s.path()).join(OLD).exists());
+    // The scan still hangs, yet the lock is free: a cleanup-style exclusive lock and a launch
+    // both get it at once.
+    assert!(ended.try_recv().is_err(), "the scan is still stuck");
+    let probe = lock_fd(s.path());
+    rustix::fs::flock(&probe, rustix::fs::FlockOperation::NonBlockingLockExclusive).unwrap();
+    drop(probe);
+    seam::set_lock_wait(Some(std::time::Duration::from_millis(30)));
+    let launched = ensure_with(s.path(), SMALL, SMALL_NAME);
+    seam::set_lock_wait(None);
+    let (path, lock) = launched.expect("launch is not Busy");
+    assert_eq!(path, team_dir(s.path()).join(SMALL_NAME).join(PLUGIN));
+    drop(lock);
+    // Its late answer changes nothing.
+    release.send(()).unwrap();
+    ended
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    assert!(team_dir(s.path()).join(OLD).exists());
 }
 
 #[test]

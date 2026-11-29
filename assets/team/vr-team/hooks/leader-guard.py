@@ -19,6 +19,7 @@ marker); `hotfix off` / `hotfix done` / `end hotfix`, a typed `/vr-team:dev-team
 Turned off for one machine by the user with `leader_guard: off` in `.ai-dev-team/local.md`.
 """
 import calendar
+import fnmatch
 import json
 import mmap
 import os
@@ -597,10 +598,6 @@ PY_METHOD_WRITE = re.compile(PY_RECEIVER + r"\.(?:write_text|write_bytes)\(")
 PY_METHOD_OPEN = re.compile(PY_RECEIVER + r"\.open\(\s*(?:mode\s*=\s*)?['\"](?P<mode>[rwaxbt+]+)['\"]")
 PY_ANY_METHOD_WRITE = re.compile(r"\.(write_text|write_bytes)\(")
 SCRATCH_PATH = re.compile(r"\.ai-dev-team/|\.ai-dev-team['\"]|TEAM_WS|TEAM_STATE|['\"/]tmp/|^['\"]?/tmp/")
-SED_FANOUT = re.compile(
-    r"\bxargs\b[^|;&\n]*\bsed\s[^|;&\n]*(-[A-Za-z]*i|--in-place)"
-    r"|-exec(dir)?\s+sed\s[^;\n]*(-[A-Za-z]*i|--in-place)"
-    r"|\bfor\s+\w+\s+in\b[^\n]*?;?\s*do\b[^\n]*?\bsed\s[^|;&\n]*(-[A-Za-z]*i|--in-place)", re.S)
 WRITE_REASON = (
     "vr-team guard (COST-8): an inline node or python script that writes project files, or `sed -i` over several "
     "project files, is not allowed. Use the Edit tool (all changes to one file in one pass), `perl -pi -e` for one "
@@ -650,6 +647,34 @@ def _line_tokens(line):
 
 
 PUNCT = set(';&|()<>')
+SHELL_LEAD = ('do', 'then', 'else', 'elif', 'if', 'while', 'until', '!', '{', 'time', 'nohup')
+# Programs that run the next word as the command, with their options that take a value.
+WRAPPERS = {'env': ('-u', '-C', '--unset', '--chdir'), 'command': (), 'exec': ('-a',), 'busybox': (), 'setsid': (),
+            'sudo': ('-u', '-g', '-C', '-D', '-h', '-p', '-r', '-t', '-U', '--user', '--group'), 'doas': ('-u', '-C'),
+            'nice': ('-n', '--adjustment'), 'timeout': ('-s', '-k', '--signal', '--kill-after'),
+            'ionice': ('-c', '-n', '-p'), 'stdbuf': ('-i', '-o', '-e')}
+
+
+def _command_at(tokens):
+    """Index of the program word of one simple command, past `VAR=x`, shell keywords and wrappers such as `env`,
+    `sudo`, `nice`, `timeout <time>` (any path) with their options; -1 when it cannot be read (`env -S`, whose
+    program sits inside one string)."""
+    i = 0
+    while i < len(tokens):
+        tok, base = tokens[i], os.path.basename(tokens[i])
+        if tok in SHELL_LEAD or re.fullmatch(r"[A-Za-z_]\w*=\S*", tok):
+            i += 1
+        elif base in WRAPPERS:
+            i += 1
+            while i < len(tokens) and tokens[i].startswith('-') and tokens[i] != '-':
+                if base == 'env' and (tokens[i] in ('-S', '--split-string') or tokens[i].startswith(('-S', '--split-string='))):
+                    return -1
+                i += 2 if tokens[i] in WRAPPERS[base] else 1
+            if base == 'timeout' and i < len(tokens):
+                i += 1  # the duration
+        else:
+            return i
+    return i
 
 
 def _upto_end(tokens, start, ends):
@@ -661,39 +686,124 @@ def _upto_end(tokens, start, ends):
     return out
 
 
-def _fanout_scratch_only(line):
-    """A find -exec or `for` loop `sed -i` line whose every target is scratch: the find roots (find without a root
-    searches `.`), the loop list, and every sed file word other than `{}` and the loop variable. xargs reads its
-    files from a pipe or the terminal, which cannot be checked, so it never counts as scratch."""
-    tokens = _line_tokens(line)
-    if tokens is None or 'xargs' in (os.path.basename(t) for t in tokens):
-        return False
-    allowed, roots, sed_at = {'{}'}, [], None
-    if any(os.path.basename(t) == 'find' for t in tokens):
-        at = next(i for i, t in enumerate(tokens) if os.path.basename(t) == 'find')
-        for tok in tokens[at + 1:]:
-            if tok.startswith(('-', '(', '!')) or set(tok) <= PUNCT:
+def _is_sep(tok):
+    """A token that ends one item of a command list: `;`, `&&`, `||`, `&` (a pipe or a redirect does not)."""
+    return bool(tok) and set(tok) <= PUNCT and ('||' in tok or (bool(set(tok) & set(';&')) and not set(tok) & set('<>')))
+
+
+def _units(tokens):
+    """The items of one line's command list; a for / while / until loop up to its `done` stays one item."""
+    units, cur, depth, prev = [], [], 0, None
+    for tok in tokens:
+        at_cmd = prev is None or _is_sep(prev) or prev in ('|', '(', ')', '{', 'do', 'then', 'else', '!')
+        if at_cmd and tok in ('for', 'while', 'until', 'select'):
+            depth += 1
+        elif at_cmd and tok == 'done' and depth:
+            depth -= 1
+        if depth == 0 and _is_sep(tok):
+            if cur:
+                units.append(cur)
+            cur = []
+        else:
+            cur.append(tok)
+        prev = tok
+    if cur:
+        units.append(cur)
+    return units
+
+
+def _segments(tokens):
+    """The simple commands of a token list, split at every operator; a redirect's file descriptor is dropped."""
+    out, seg = [], []
+    for tok in tokens + [';']:
+        if tok and set(tok) <= PUNCT:
+            if seg and seg[-1].isdigit() and set(tok) & set('<>'):
+                seg.pop()  # the file descriptor of a redirect such as 2>/dev/null
+            if seg:
+                out.append(seg)
+            seg = []
+        else:
+            seg.append(tok)
+    return out
+
+
+def _sed_call(seg):
+    """('sed', files, at) for an in-place sed (behind any wrapper), ('unknown', None, -1) when the program cannot be
+    read and the words name sed, else ('none', None, at)."""
+    at = _command_at(seg)
+    if at < 0:
+        return ('unknown' if any(re.search(r"\bsed\b", t) for t in seg) else 'none'), None, at
+    if at < len(seg) and os.path.basename(seg[at]) == 'sed':
+        files = _sed_files(seg[at + 1:])
+        if files is not None:
+            return 'sed', files, at
+    return 'none', None, at
+
+
+def _fans_out(files):
+    return len(files) >= 2 or any('__SUBST__' in f or re.search(r"[*?\[]", f) for f in files)
+
+
+def _find_sed_denied(words, line):
+    """A find whose -exec runs an in-place sed (or a shell holding one) outside scratch: every find root (none means
+    `.`) and every sed file word other than `{}` must be scratch."""
+    roots = []
+    for tok in words[1:]:
+        if tok.startswith(('-', '(', '!')):
+            break
+        roots.append(tok)
+    scratch_roots = bool(roots) and all(_sed_scratch(r, line) for r in roots)
+    for i, tok in enumerate(words):
+        if tok not in ('-exec', '-execdir', '-ok', '-okdir'):
+            continue
+        sub = []
+        for t in words[i + 1:]:
+            if t in ('+', ';', '\\;'):
                 break
-            roots.append(tok)
-        if not roots:
-            return False
-        sed_at = next((i + 1 for i, t in enumerate(tokens) if t in ('-exec', '-execdir')), None)
-    elif 'for' in tokens and 'in' in tokens:
-        at = tokens.index('for')
-        if at + 2 >= len(tokens) or tokens[at + 2] != 'in':
-            return False
-        var = tokens[at + 1]
-        allowed |= {'$' + var, '${' + var + '}'}
-        roots = _upto_end(tokens, at + 3, ('do',))
-        if not roots:
-            return False
-        sed_at = next((i for i, t in enumerate(tokens) if os.path.basename(t) == 'sed' and i > at), None)
-    if sed_at is None or sed_at >= len(tokens) or os.path.basename(tokens[sed_at]) != 'sed':
-        return False
-    files = _sed_files(_upto_end(tokens, sed_at + 1, ('+',)))
-    if files is None:
-        return False
-    return all(_sed_scratch(r, line) for r in roots) and all(f in allowed or _sed_scratch(f, line) for f in files)
+            sub.append(t)
+        kind, files, at = _sed_call(sub)
+        shell = 0 <= at < len(sub) and os.path.basename(sub[at]) in ('sh', 'bash', 'dash', 'zsh', 'ksh') and any(
+            re.search(r"\bsed\b", t) for t in sub[at + 1:])
+        if kind == 'unknown' or ((kind == 'sed' or shell) and not scratch_roots):
+            return True
+        if kind == 'sed' and not all(f == '{}' or _sed_scratch(f, line) for f in files):
+            return True
+        if shell and any(sed_fanout_denied(t) for t in sub[at + 1:] if re.search(r"\s", t)):
+            return True
+    return False
+
+
+def _unit_sed_denied(unit, line):
+    """One command-list item: a `for` loop's variable is scratch only when its whole list is; `{}` only inside its
+    own find -exec; xargs feeding an in-place sed never counts as scratch (its files cannot be read)."""
+    loop_var, loop_scratch = None, False
+    if len(unit) > 1 and unit[0] == 'for':
+        loop_var = unit[1]
+        roots = _upto_end(unit, 3, ('do',)) if len(unit) > 2 and unit[2] == 'in' else []
+        loop_scratch = bool(roots) and all(_sed_scratch(r, line) for r in roots)
+    for seg in _segments(unit):
+        kind, files, at = _sed_call(seg)
+        if kind == 'unknown':
+            return True
+        if kind == 'sed':
+            from_loop = [f for f in files if loop_var and re.search(r"\$\{?%s\b" % re.escape(loop_var), f)]
+            if from_loop and not loop_scratch:
+                return True
+            if _fans_out(files) and not all(f in from_loop or _sed_scratch(f, line) for f in files):
+                return True
+        base = os.path.basename(seg[at]) if 0 <= at < len(seg) else ''
+        if base == 'find' and _find_sed_denied(seg[at:], line):
+            return True
+        if base == 'xargs':
+            rest = seg[at + 1:]
+            if any(os.path.basename(t) == 'sed' and _sed_files(rest[j + 1:]) is not None for j, t in enumerate(rest)):
+                return True
+            if any(re.search(r"\bsed\b.*\s(-[A-Za-z]*i|--in-place)", t) for t in rest if re.search(r"\s", t)):
+                return True  # xargs sh -c 'sed -i …'
+        if base in ('sh', 'bash', 'dash', 'zsh', 'ksh', 'eval') and any(
+                sed_fanout_denied(t) for t in seg[at + 1:] if re.search(r"\s", t)):
+            return True
+    return False
 
 
 def _resolve(expr, script):
@@ -758,34 +868,19 @@ def _sed_files(tokens):
 
 def sed_fanout_denied(command):
     """`sed -i` over two or more project files, a glob, a command substitution, xargs, find -exec or a loop. Files
-    under /tmp/ (the scratchpad) or a qa-artifacts/ folder are scratch, not project files, and stay allowed."""
-    if SED_FANOUT.search(command):
-        lines = [l for l in command.split('\n') if SED_FANOUT.search(l)]
-        if not lines or not all(_fanout_scratch_only(l) for l in lines):
-            return True  # also a loop spread over several lines, whose targets cannot be read per line
+    under /tmp/ (the scratchpad) or a qa-artifacts/ folder are scratch, not project files, and stay allowed. Every
+    item of a command list is checked on its own (a loop or find next to another one included)."""
     for line in command.split('\n'):
-        if not re.search(r"\bsed\b", line) or SED_FANOUT.search(line):
+        if not re.search(r"\bsed\b", re.sub(r"[\\'\"]", '', line)):  # `s\ed` and `'s'ed` still name sed
             continue
         line = re.sub(r"\$\([^()]*\)|`[^`]*`", ' __SUBST__ ', line)
         tokens = _line_tokens(line)
         if tokens is None:
+            if re.search(r"\bsed\b[^\n]*\s(-[A-Za-z]*i|--in-place)", line):
+                return True  # an in-place sed on a line that cannot be read
             continue
-        segment = []
-        for tok in tokens + [';']:
-            if tok and set(tok) <= set(';&|()<>'):
-                if segment and segment[-1].isdigit() and set(tok) & set('<>'):
-                    segment.pop()  # the file descriptor of a redirect such as 2>/dev/null
-                while segment and (re.fullmatch(r"[A-Za-z_]\w*=\S*", segment[0]) or segment[0] in ('env', 'command')):
-                    segment = segment[1:]  # `VAR=x sed …`, `env sed …` still run sed
-                if segment and os.path.basename(segment[0]) == 'sed':
-                    files = _sed_files(segment[1:])
-                    if files is not None and (len(files) >= 2 or any(
-                            '__SUBST__' in f or re.search(r"[*?\[]", f) for f in files)) and not all(
-                            _sed_scratch(f, line) for f in files):
-                        return True
-                segment = []
-            else:
-                segment.append(tok)
+        if any(_unit_sed_denied(unit, line) for unit in _units(tokens)):
+            return True
     return False
 
 
@@ -856,66 +951,288 @@ def monitor_write_denied(data, root):
 
 
 MONITOR_GIT_REASON = (
-    "vr-team guard (MON-5, SEC-T18): a monitor never merges, pushes, rebases, cherry-picks or moves refs of the "
-    "watched repository; history changes happen only inside its own worktree (`$TEAM_BIN/monitor-integrate.sh start`, "
-    "under ~/.local/state/ai-dev-team/monitor/wt-*), and `land` leaves the team-rules branch unmerged for the user. "
-    "Report a failed landing (exit 3/4/5) to the leader instead of finishing it by hand.")
-GIT_HISTORY = re.compile(
-    r"\bgit((?:\s+(?:-C\s+\S+|-c\s+\S+|--git-dir(?:=|\s+)\S+|--work-tree(?:=|\s+)\S+|--no-pager|-P"
-    r"|--literal-pathspecs))*)\s+(merge|push|rebase|cherry-pick|pull|am|revert|reset|update-ref|branch|fetch)\b"
-    r"([^;&|\n]*)")
-CD_STEP = re.compile(r"(?:^|[;&|(\n])\s*cd\s+([^\s;&|)]+)")
-# History commands that only move the worktree's own checked-out branch; everything else writes shared refs.
-WORKTREE_LOCAL = ('merge', 'rebase', 'cherry-pick', 'pull', 'am', 'revert', 'reset')
+    "vr-team guard (MON-5, SEC-T18, D105): a monitor runs git only to read — status, log, show, diff, rev-parse, "
+    "ls-files, cat-file, merge-base, for-each-ref, rev-list, ls-tree, show-ref, blame, describe, shortlog, `branch` / "
+    "`tag` in listing form, `worktree list`, `config --get` — as a plain `git` with at most `-C <dir>`, `--no-pager` "
+    "or `-P`. Every git write (start, land, drop) goes through `$TEAM_BIN/monitor-integrate.sh`, which owns the "
+    "team-rules worktree and its checks. GIT_* variables, -c and other global options, a git word or verb taken from "
+    "a variable, a substitution or a quoting trick, and a shell or interpreter fed a git command are refused. Report "
+    "a failed landing (exit 3/4/5) to the leader instead of finishing it by hand.")
+# D105: an allowlist, because every deny list of git writes had another spelling that moved the main branch.
+GIT_READS = frozenset(('status', 'log', 'show', 'diff', 'rev-parse', 'ls-files', 'cat-file', 'merge-base',
+                       'for-each-ref', 'rev-list', 'ls-tree', 'show-ref', 'blame', 'describe', 'shortlog'))
+BRANCH_LIST = frozenset(('--list', '--all', '--remotes', '--verbose', '--show-current', '--merged', '--no-merged',
+                         '--contains', '--no-contains', '--points-at', '--format', '--sort', '--color', '--no-color',
+                         '--column', '--no-column', '--ignore-case', '--omit-empty', '--abbrev', '--no-abbrev'))
+TAG_LIST = frozenset(('--list', '--contains', '--no-contains', '--points-at', '--merged', '--no-merged', '--sort',
+                      '--format', '--column', '--no-column', '--ignore-case', '--color', '--omit-empty'))
+LIST_VALUE = frozenset(('--merged', '--no-merged', '--contains', '--no-contains', '--points-at', '--format', '--sort'))
+CONFIG_GET = frozenset(('--get', '--get-all', '--get-regexp', '--get-urlmatch', '-l', '--list'))
+CONFIG_WRITE = frozenset(('--add', '--unset', '--unset-all', '--replace-all', '--rename-section', '--remove-section',
+                          '-e', '--edit'))
+# A git word: `git`, any path to it, or a `git-<verb>` program; `.git` and `--git-dir` are not.
+GIT_NAME = re.compile(r"(?<![\w.-])git(?![\w])")
+# Programs whose arguments are only data for the monitor (unless the line pipes into a shell or interpreter).
+MONITOR_DATA = DATA_COMMANDS + ('jq', 'head', 'tail', 'wc', 'sort', 'uniq', 'cut', 'tr', 'ls', 'stat', 'date',
+                                'basename', 'dirname', 'realpath', 'test', '[', 'true', 'false', ':')
+# Programs that run a command or code given as an argument: an argument from a variable cannot be read.
+RUNNERS = ('sh', 'bash', 'dash', 'zsh', 'ksh', 'eval', 'source', '.', 'python', 'python3', 'perl', 'node', 'ruby',
+           'timeout', 'nice', 'nohup', 'stdbuf', 'ionice', 'setsid', 'sudo', 'doas', 'exec', 'watch', 'flock',
+           'chrt', 'taskset', 'parallel', 'ssh', 'su', 'script', 'busybox', 'env', 'command')
+VAR_WORD = re.compile(r"\$\{?[\w@*#?!-]+\}?|__SUBST__")
+SUBST_HEREDOC = re.compile(r"(?<!<)(<<-?[ \t]*(['\"]?)(\w+)\2)([^\n]*)\n(.*?)^([ \t]*\3[ \t]*)$", re.S | re.M)
 
 
-def monitor_state_dir():
-    base = os.environ.get('XDG_STATE_HOME') or os.path.join(os.path.expanduser('~'), '.local', 'state')
-    return os.path.realpath(os.path.join(base, 'ai-dev-team', 'monitor'))
+def _split_substitutions(text):
+    """`text` with each `$(...)` and backtick part replaced by __SUBST__, plus the bodies (the shell runs them).
+    Single-quoted text holds no substitution; inside double quotes a `'` is a plain character."""
+    bodies, out, j, n, in_dq = [], [], 0, len(text), False
+    while j < n:
+        ch = text[j]
+        if ch == '\\':
+            out.append(text[j:j + 2])
+            j += 2
+        elif ch == '"':
+            in_dq = not in_dq
+            out.append(ch)
+            j += 1
+        elif ch == "'" and not in_dq:
+            end = text.find("'", j + 1)
+            end = n - 1 if end < 0 else end
+            out.append(text[j:end + 1])
+            j = end + 1
+        elif text.startswith('$(', j):
+            end = _subst_end(text, j)
+            bodies.append(text[j + 2:end])
+            out.append(' __SUBST__ ')
+            j = end + 1
+        elif ch == '`':
+            end = text.find('`', j + 1)
+            end = n - 1 if end < 0 else end
+            bodies.append(text[j + 1:end])
+            out.append(' __SUBST__ ')
+            j = end + 1
+        else:
+            out.append(ch)
+            j += 1
+    return ''.join(out), bodies
 
 
-def _in_monitor_worktree(path):
-    """True when `path` (resolved, links followed) lies inside a `<state>/wt-*` monitor worktree."""
-    rel = os.path.relpath(os.path.realpath(path), monitor_state_dir())
-    return not rel.startswith('..') and rel.split(os.sep, 1)[0].startswith('wt-')
+def _drop_note_heredocs(command):
+    """Drop the body of a heredoc that only `cat` / `tee` store (a note the monitor appends). A body the line runs
+    (piped into a shell or interpreter) or an unquoted one holding a substitution stays and is checked."""
+    def body(match):
+        head = command[command.rfind('\n', 0, match.start()) + 1:match.start()]
+        runs = RUNS_TEXT.search(head + match.group(4))
+        live = not match.group(2) and ('$(' in match.group(5) or '`' in match.group(5))
+        if _command_word(head) not in DATA_SINKS or runs or live:
+            return match.group(0)
+        return match.group(1) + match.group(4) + '\n' + match.group(6)
+    return SUBST_HEREDOC.sub(body, command)
 
 
-def _git_dir_of(command, match, cwd):
-    """The directory one git call acts on: the last `cd` before it, then its `-C` options; None when unknown."""
-    here = cwd or os.getcwd()
-    for step in CD_STEP.finditer(command[:match.start()]):
-        here = os.path.join(here, os.path.expanduser(step.group(1).strip("'\"")))
-    globals_ = match.group(1) or ''
-    if '--git-dir' in globals_ or '--work-tree' in globals_:
-        return None
-    for found in re.findall(r"-C\s+(\S+)", globals_):
-        here = os.path.join(here, os.path.expanduser(found.strip("'\"")))
-    return None if '$' in here or '`' in here else os.path.normpath(here)
+def _unread(tok):
+    return '$' in tok or '`' in tok or '__SUBST__' in tok
+
+
+def _is_integrate(word, command):
+    """`$TEAM_BIN/monitor-integrate.sh` (with TEAM_BIN unset on the line or set to this copy) or its real path."""
+    if os.path.basename(word) != 'monitor-integrate.sh':
+        return False
+    real = os.path.realpath(os.path.join(TEAM_BIN, 'monitor-integrate.sh'))
+    if re.fullmatch(r"\$\{?TEAM_BIN\}?/monitor-integrate\.sh", word):
+        values = re.findall(r"(?<![\w$])TEAM_BIN=(\S+)", command)
+        return all(os.path.realpath(v.strip("'\"") + '/monitor-integrate.sh') == real for v in values)
+    return not _unread(word) and os.path.realpath(word) == real
+
+
+def _listing(rest, allowed, short):
+    """`branch` / `tag` arguments that only list: known options, short flags from `short`, and a name pattern only
+    with --list / -l or as the value of an option such as --contains."""
+    listing = any(t == '--list' or (t.startswith('-') and not t.startswith('--') and 'l' in t) for t in rest)
+    i = 0
+    while i < len(rest):
+        tok = rest[i]
+        if tok.startswith('--'):
+            name = tok.split('=', 1)[0]
+            if name not in allowed:
+                return False
+            if name in LIST_VALUE and '=' not in tok:
+                i += 1
+        elif tok.startswith('-') and len(tok) > 1:
+            if not (set(tok[1:]) <= set(short) or re.fullmatch(r"-n\d*", tok)):
+                return False
+        elif not listing:
+            return False
+        i += 1
+    return True
+
+
+def _git_read_only(args):
+    """True when the words after `git` are one read-only call (D105)."""
+    i = 0
+    while i < len(args) and args[i].startswith('-'):
+        if args[i] == '-C' and i + 1 < len(args) and args[i + 1] and not _unread(args[i + 1]):
+            i += 2
+        elif args[i] in ('--no-pager', '-P'):
+            i += 1
+        else:
+            return False  # -c, --exec-path, --git-dir, --work-tree, -p, an empty -C and every other global option
+    if i >= len(args) or _unread(args[i]):
+        return False
+    verb, rest = args[i], args[i + 1:]
+    if any(t.startswith('--output') for t in rest):
+        return False  # diff / log / show --output writes a file
+    if verb in GIT_READS:
+        return True
+    if verb == 'branch':
+        return _listing(rest, BRANCH_LIST, 'avrli')
+    if verb == 'tag':
+        return _listing(rest, TAG_LIST, 'li')
+    if verb == 'worktree':
+        return rest[:1] == ['list'] and set(rest[1:]) <= {'--porcelain', '-v', '--verbose', '-z'}
+    if verb == 'config':
+        positional = [t for t in rest if not t.startswith('-')]
+        return not (set(rest) & CONFIG_WRITE) and (bool(set(rest) & CONFIG_GET) or positional[:1] in (['get'], ['list']))
+    return False
+
+
+def _subcommands(words):
+    """The commands a `find -exec` / `xargs` runs, so each is checked as a command of its own."""
+    base = os.path.basename(words[0])
+    if base == 'find':
+        parts, cur, inside = [words[:1]], None, False
+        for tok in words[1:]:
+            if tok in ('-exec', '-execdir', '-ok', '-okdir'):
+                cur, inside = [], True
+                parts.append(cur)
+            elif inside and tok in ('+', ';', '\\;'):
+                inside = False
+            elif inside:
+                cur.append(tok)
+            else:
+                parts[0].append(tok)
+        return parts
+    if base == 'xargs':
+        i = 1
+        while i < len(words) and words[i].startswith('-'):
+            i += 2 if words[i] in ('-I', '-n', '-P', '-L', '-d', '-E', '-s', '-a') else 1
+        return [words[:i], words[i:]]
+    return None
+
+
+def _monitor_segment_denied(seg, command, runs, depth):
+    """One simple command of a monitor's Bash call."""
+    if any(re.match(r"GIT_\w*(=|$)", t) for t in seg):
+        return True  # GIT_DIR, GIT_CONFIG_*, GIT_EXEC_PATH … point git elsewhere or change what a verb does
+    at = _command_at(seg)
+    if at < 0:
+        return True  # env -S: the program sits inside one string
+    if at >= len(seg):
+        return False
+    words, base = seg[at:], os.path.basename(seg[at])
+    if _is_integrate(words[0], command):
+        return False  # its arguments are data (a commit message may name git verbs)
+    if base in ('sh', 'bash') and len(words) > 1 and _is_integrate(words[1], command):
+        return False
+    if '$' in base or '`' in base or '__SUBST__' in base:
+        return True  # the program comes from a variable or substitution
+    if base in MONITOR_DATA and not runs and not (base == 'rg' and any(t.startswith('--pre') for t in words)):
+        # stored or searched text; only a copy of the git program itself counts
+        return base in DATA_SINKS and any(GIT_NAME.fullmatch(os.path.basename(t)) for t in words[1:])
+    parts = _subcommands(words)
+    if parts:
+        return any(_monitor_segment_denied(p, command, runs, depth) for p in parts[1:] if p) or \
+            _monitor_words_denied(parts[0], command, runs, depth)
+    return _monitor_words_denied(words, command, runs, depth)
+
+
+BRACE = re.compile(r"\{([^{}]*)\}")
+
+
+def _brace_words(word, limit=64):
+    """The words a shell brace expansion makes of `word` (`{a,b}` lists and single-character `{a..c}` ranges)."""
+    for match in BRACE.finditer(word):
+        body = match.group(1)
+        if ',' in body:
+            alts = body.split(',')
+        elif re.fullmatch(r"(.)\.\.(.)", body) and ord(body[3]) - ord(body[0]) < limit:
+            alts = [chr(c) for c in range(ord(body[0]), ord(body[3]) + 1)]
+        else:
+            continue
+        out = []
+        for alt in alts:
+            out += _brace_words(word[:match.start()] + alt + word[match.end():], limit)
+            if len(out) > limit:
+                break
+        return out[:limit + 1]
+    return [word]
+
+
+def _expanded_git(name, program):
+    """True when the shell can turn this word into the git program by brace or glob expansion. A program word
+    holding glob or brace syntax is never read (it names whatever file matches); an argument counts only when an
+    expansion matches `git` or `git-<verb>` and holds more than wildcards (so `find -name '*'` passes)."""
+    words = _brace_words(name)
+    globbed = [w for w in words if re.search(r"[*?\[]", w)]
+    if program and (len(words) > 1 or globbed):
+        return True
+    if len(words) > 1 and any(w == 'git' or re.fullmatch(r"git-[a-z-]+", w) for w in words):
+        return True
+    return any(w.strip('*?') and (fnmatch.fnmatchcase('git', w) or fnmatch.fnmatchcase('git-merge', w)) for w in globbed)
+
+
+def _monitor_words_denied(words, command, runs, depth):
+    base = os.path.basename(words[0])
+    if base in RUNNERS and any(VAR_WORD.fullmatch(t) for t in words[1:]):
+        return True  # `eval "$x"`, `xargs $g merge`, `bash -c "$x"`: what runs cannot be read
+    for i, tok in enumerate(words):
+        name = os.path.basename(tok)
+        if name == 'git':
+            return not _git_read_only(words[i + 1:])
+        if _expanded_git(name, program=i == 0):
+            return True  # `/usr/bin/gi?`, `g[i]t`, `g{i,x}t`: the shell turns the word into git
+        if re.fullmatch(r"git-[a-z-]+", name):
+            return True  # a git-<verb> program such as git-merge
+        if re.search(r"\s", tok):
+            if _monitor_command_denied(tok, depth + 1):
+                return True  # code given as an argument: `bash -c '…'`, `perl -e '…'`, `ssh host '…'`
+        elif GIT_NAME.search(tok):
+            return True  # git hidden in a word: `G=git`, `$'git'`, `["git","merge"]`
+    return False
+
+
+def _monitor_command_denied(command, depth=0):
+    if depth > 6 or '\x00' in command:
+        return True
+    command = re.sub(r"\\\r?\n", '', command)  # the shell drops a backslash-newline: `g\<newline>it` is `git`
+    command = _drop_note_heredocs(command)
+    flat, bodies = _split_substitutions(command)
+    if any(_monitor_command_denied(b, depth + 1) for b in bodies):
+        return True
+    for line in flat.split('\n'):
+        if not line.strip():
+            continue
+        tokens = _line_tokens(line)
+        if tokens is None:
+            if GIT_NAME.search(line) or 'GIT_' in line:
+                return True
+            continue
+        runs = bool(RUNS_TEXT.search(line))
+        if any(_monitor_segment_denied(seg, command, runs, depth) for seg in _segments(tokens)):
+            return True
+    return False
 
 
 def monitor_git_denied(data):
-    """A monitor agent's git call that could change the main branch or any shared ref (SEC-T18)."""
+    """A monitor agent's Bash call that runs git other than a read-only call, or runs it in a way the guard cannot
+    read (D105, SEC-T18). Only monitor agents are checked; an error inside the check denies their call."""
     if not str(data.get('agent_type') or '').endswith('monitor'):
         return False
-    command = strip_data((data.get('tool_input') or {}).get('command') or '')
-    for match in GIT_HISTORY.finditer(command):
-        verb, args = match.group(2), match.group(3)
-        if verb == 'push' or verb == 'update-ref':
-            return True
-        if verb == 'branch':
-            if re.search(r"(^|\s)(-[a-zA-Z]*[fdDmMcC]|--(force|delete|move|copy|set-upstream-to|unset-upstream))\b", args):
-                return True
-            continue
-        if verb == 'fetch':
-            if any(re.fullmatch(r"\+?[^\s:@]*:[^\s:]+", t) for t in args.split()):
-                return True  # a refspec that writes a local ref
-            continue
-        if verb == 'reset' and not re.search(r"--(hard|merge|keep)\b", args):
-            continue
-        where = _git_dir_of(command, match, data.get('cwd'))
-        if verb in WORKTREE_LOCAL and (where is None or not _in_monitor_worktree(where)):
-            return True
-    return False
+    try:
+        return _monitor_command_denied((data.get('tool_input') or {}).get('command') or '')
+    except Exception:
+        return True
 
 
 QC_WRITE_REASON = (
@@ -1149,8 +1466,17 @@ def deny(reason):
         'hookEventName': 'PreToolUse', 'permissionDecision': 'deny', 'permissionDecisionReason': reason}}))
 
 
+EVENT = {}
+
+
+def _monitor_bash(data):
+    return (data.get('hook_event_name') == 'PreToolUse' and data.get('tool_name') == 'Bash' and data.get('agent_id')
+            and str(data.get('agent_type') or '').endswith('monitor'))
+
+
 def main():
     data = json.load(sys.stdin)
+    EVENT.update(data if isinstance(data, dict) else {})
     if data.get('hook_event_name') == 'Stop':
         stop_check(data)
         return
@@ -1233,5 +1559,6 @@ def main():
 if __name__ == '__main__':
     try:
         main()
-    except Exception:  # never block on a guard failure
-        pass
+    except Exception:  # never block on a guard failure, except a monitor's Bash call (D105: that check fails closed)
+        if _monitor_bash(EVENT):
+            deny(MONITOR_GIT_REASON)
