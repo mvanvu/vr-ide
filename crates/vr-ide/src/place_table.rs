@@ -25,6 +25,9 @@ const WORKSPACE_FILE: Where = LocalOnly("Saving a workspace file");
 pub const RECENT_WORKSPACES: Where = LocalOnly("Opening a recent workspace");
 /// AC-R19: a remote window opens no plain `ssh` tab.
 const PLAIN_SSH: Where = LocalOnly("A plain SSH tab");
+/// T4a: the team copy and its `--plugin-dir` path are on the local disk; a server claude
+/// could not load them.
+const AI_TEAM: Where = LocalOnly("The AI team");
 
 /// Every registered command id.
 pub const COMMANDS: &[(&str, Where)] = &[
@@ -111,6 +114,7 @@ pub const COMMANDS: &[(&str, Where)] = &[
     ("ai.shrink", Any),
     ("ai.rename", Any),
     ("ai.close", Any),
+    ("ai.start_team", AI_TEAM),
     ("ai.changes", AI_CHANGES),
     ("ai.keep", AI_CHANGES),
     ("ai.revert", AI_CHANGES),
@@ -136,6 +140,7 @@ pub const SLASH: &[(&str, Where)] = &[
     ("term bottom", Any),
     ("run", RemoteOk),
     ("ai", RemoteOk),
+    ("team", AI_TEAM),
     ("ssh", PLAIN_SSH),
     ("ws add", RemoteOk),
     ("ws remove", RemoteOk),

@@ -656,7 +656,19 @@ fn render_picker(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) {
     let empty = app.ai.sessions.is_empty();
     // The folder is asked after the tool (AC-5) when the workspace has several or none, so
     // the title names none before that step.
-    let (lead, folder) = if pk.folders.is_some() && pk.second.is_none() {
+    let (lead, folder) = if pk.team {
+        // The team picker says what Enter starts (T4a): only claude is listed.
+        if pk.folders.is_some() {
+            (app.t("team.picker_folder"), String::new())
+        } else if picker::asks_folder(app) {
+            (app.t("team.picker_title"), String::new())
+        } else {
+            (
+                app.t("team.picker_in"),
+                crate::git::home_relative(&pk.folder),
+            )
+        }
+    } else if pk.folders.is_some() && pk.second.is_none() {
         ("Choose a folder", String::new())
     } else if picker::asks_folder(app) && pk.second.is_none() {
         let lead = if empty && pk.back.is_none() {

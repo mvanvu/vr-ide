@@ -288,6 +288,10 @@ pub(crate) fn background_pass(app: &mut App, now: Instant) {
     if crate::ai::picker::sync(app, now) {
         app.dirty = true;
     }
+    // An "AI: Start Team" whose copy check answered starts its session.
+    if crate::ai::team_start::poll(app) {
+        app.dirty = true;
+    }
     // A login shell PATH that could not be read is said once (A5).
     if crate::ai::login_path_notice(app) {
         app.dirty = true;

@@ -44,6 +44,8 @@ mod ai_path_tests;
 #[cfg(test)]
 mod ai_switch_tests;
 #[cfg(test)]
+mod ai_team_tests;
+#[cfg(test)]
 mod ai_tests;
 #[cfg(test)]
 mod app_tests;
