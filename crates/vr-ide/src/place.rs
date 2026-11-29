@@ -33,6 +33,7 @@ pub fn not_available(lang: crate::i18n::Lang, feature: &str) -> String {
         "A plain SSH tab" => t(lang, "place.f_plain_ssh"),
         "Replace in folder" => t(lang, "place.f_replace_folder"),
         "Opening a recent file" => t(lang, "place.f_recent_file"),
+        "Opening a local folder" => t(lang, "place.f_local_folder"),
         "Editing settings.toml" => t(lang, "place.f_settings"),
         "Editing keymap.toml" => t(lang, "place.f_keymap"),
         "The key table" => t(lang, "place.f_keys"),

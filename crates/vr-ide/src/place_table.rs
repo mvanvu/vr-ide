@@ -23,6 +23,8 @@ pub const REPLACE_FILES: Where = LocalOnly("Replace in files");
 const AI_CHANGES: Where = LocalOnly("AI change review");
 const WORKSPACE_FILE: Where = LocalOnly("Saving a workspace file");
 pub const RECENT_WORKSPACES: Where = LocalOnly("Opening a recent workspace");
+/// SEC-R8: the folder picker lists the local disk, so a remote window never opens it.
+pub const LOCAL_FOLDER: Where = LocalOnly("Opening a local folder");
 /// AC-R19: a remote window opens no plain `ssh` tab.
 const PLAIN_SSH: Where = LocalOnly("A plain SSH tab");
 /// T4a: the team copy and its `--plugin-dir` path are on the local disk; a server claude
@@ -99,7 +101,7 @@ pub const COMMANDS: &[(&str, Where)] = &[
     ("terminal.grow", Any),
     ("terminal.shrink", Any),
     ("terminal.toggle_position", Any),
-    ("workspace.add_workspace", RemoteOk),
+    ("workspace.add_workspace", LOCAL_FOLDER),
     ("workspace.add_folder", RemoteOk),
     ("workspace.remove_folder", RemoteOk),
     ("workspace.open", RemoteOk),
