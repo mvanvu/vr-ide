@@ -599,7 +599,7 @@ PY_ANY_METHOD_WRITE = re.compile(r"\.(write_text|write_bytes)\(")
 SCRATCH_PATH = re.compile(r"\.ai-dev-team/|\.ai-dev-team['\"]|TEAM_WS|TEAM_STATE|['\"/]tmp/|^['\"]?/tmp/")
 SED_FANOUT = re.compile(
     r"\bxargs\b[^|;&\n]*\bsed\s[^|;&\n]*(-[A-Za-z]*i|--in-place)"
-    r"|-exec(dir)?\s+sed\s[^;\n]*(-[A-Za-z]*i|--in-place)"
+    r"|-exec(dir)?\s+[^;\n]*?\bsed\s[^;\n]*(-[A-Za-z]*i|--in-place)"
     r"|\bfor\s+\w+\s+in\b[^\n]*?;?\s*do\b[^\n]*?\bsed\s[^|;&\n]*(-[A-Za-z]*i|--in-place)", re.S)
 WRITE_REASON = (
     "vr-team guard (COST-8): an inline node or python script that writes project files, or `sed -i` over several "
@@ -650,6 +650,26 @@ def _line_tokens(line):
 
 
 PUNCT = set(';&|()<>')
+SHELL_LEAD = ('do', 'then', 'else', 'elif', 'if', 'while', 'until', '!', '{', 'time', 'nohup', 'exec')
+
+
+def _command_at(tokens):
+    """Index of the program word of one simple command, past `VAR=x`, shell keywords and `env` / `command` (any
+    path) with their options; -1 when it cannot be read (`env -S`, whose program sits inside one string)."""
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok in SHELL_LEAD or re.fullmatch(r"[A-Za-z_]\w*=\S*", tok):
+            i += 1
+        elif os.path.basename(tok) in ('env', 'command'):
+            i += 1
+            while i < len(tokens) and tokens[i].startswith('-'):
+                if tokens[i] in ('-S', '--split-string') or tokens[i].startswith(('-S', '--split-string=')):
+                    return -1
+                i += 2 if tokens[i] in ('-u', '-C', '--unset', '--chdir') else 1
+        else:
+            return i
+    return i
 
 
 def _upto_end(tokens, start, ends):
@@ -678,6 +698,9 @@ def _fanout_scratch_only(line):
         if not roots:
             return False
         sed_at = next((i + 1 for i, t in enumerate(tokens) if t in ('-exec', '-execdir')), None)
+        if sed_at is not None:
+            skip = _command_at(_upto_end(tokens, sed_at, ('+',)))
+            sed_at = None if skip < 0 else sed_at + skip
     elif 'for' in tokens and 'in' in tokens:
         at = tokens.index('for')
         if at + 2 >= len(tokens) or tokens[at + 2] != 'in':
@@ -764,8 +787,14 @@ def sed_fanout_denied(command):
         if not lines or not all(_fanout_scratch_only(l) for l in lines):
             return True  # also a loop spread over several lines, whose targets cannot be read per line
     for line in command.split('\n'):
-        if not re.search(r"\bsed\b", line) or SED_FANOUT.search(line):
+        if not re.search(r"\bsed\b", line):
             continue
+        # Every sed call on the line counts, also beside a find / loop already proven scratch-only above, whose
+        # `{}` and loop variable name only those scratch files.
+        allowed = set()
+        if SED_FANOUT.search(line):
+            allowed = {'{}'} | {form % v for v in re.findall(r"\bfor\s+(\w+)\s+in\b", line)
+                                for form in ('$%s', '${%s}')}
         line = re.sub(r"\$\([^()]*\)|`[^`]*`", ' __SUBST__ ', line)
         tokens = _line_tokens(line)
         if tokens is None:
@@ -775,13 +804,14 @@ def sed_fanout_denied(command):
             if tok and set(tok) <= set(';&|()<>'):
                 if segment and segment[-1].isdigit() and set(tok) & set('<>'):
                     segment.pop()  # the file descriptor of a redirect such as 2>/dev/null
-                while segment and (re.fullmatch(r"[A-Za-z_]\w*=\S*", segment[0]) or segment[0] in ('env', 'command')):
-                    segment = segment[1:]  # `VAR=x sed …`, `env sed …` still run sed
-                if segment and os.path.basename(segment[0]) == 'sed':
-                    files = _sed_files(segment[1:])
+                at = _command_at(segment)  # `VAR=x sed …`, `/usr/bin/env sed …`, `then sed …` still run sed
+                if at < 0 and any(re.search(r"\bsed\b", t) for t in segment):
+                    return True
+                if 0 <= at < len(segment) and os.path.basename(segment[at]) == 'sed':
+                    files = _sed_files(segment[at + 1:])
                     if files is not None and (len(files) >= 2 or any(
                             '__SUBST__' in f or re.search(r"[*?\[]", f) for f in files)) and not all(
-                            _sed_scratch(f, line) for f in files):
+                            f in allowed or _sed_scratch(f, line) for f in files):
                         return True
                 segment = []
             else:
@@ -859,14 +889,33 @@ MONITOR_GIT_REASON = (
     "vr-team guard (MON-5, SEC-T18): a monitor never merges, pushes, rebases, cherry-picks or moves refs of the "
     "watched repository; history changes happen only inside its own worktree (`$TEAM_BIN/monitor-integrate.sh start`, "
     "under ~/.local/state/ai-dev-team/monitor/wt-*), and `land` leaves the team-rules branch unmerged for the user. "
-    "Report a failed landing (exit 3/4/5) to the leader instead of finishing it by hand.")
+    "Report a failed landing (exit 3/4/5) to the leader instead of finishing it by hand. Write a plain `git` with "
+    "`-C <worktree>`; GIT_DIR-style variables, pushd, git aliases, symbolic-ref and worktree add / move are refused.")
 GIT_HISTORY = re.compile(
     r"\bgit((?:\s+(?:-C\s+\S+|-c\s+\S+|--git-dir(?:=|\s+)\S+|--work-tree(?:=|\s+)\S+|--no-pager|-P"
     r"|--literal-pathspecs))*)\s+(merge|push|rebase|cherry-pick|pull|am|revert|reset|update-ref|branch|fetch)\b"
     r"([^;&|\n]*)")
 CD_STEP = re.compile(r"(?:^|[;&|(\n])\s*cd\s+([^\s;&|)]+)")
+CD_WORD = re.compile(r"(?<![\w./-])(?:cd|chdir)(?![\w.-])")
 # History commands that only move the worktree's own checked-out branch; everything else writes shared refs.
 WORKTREE_LOCAL = ('merge', 'rebase', 'cherry-pick', 'pull', 'am', 'revert', 'reset')
+# Ways to point git at another repository than the one the cd / -C steps name: the directory becomes unknown.
+GIT_ENV_DIR = re.compile(r"(?<!\w)(?:GIT_DIR|GIT_WORK_TREE|GIT_COMMON_DIR|GIT_INDEX_FILE|GIT_NAMESPACE)(?!\w)"
+                         r"|(?<![\w-])(?:pushd|popd)(?![\w-])")
+# Always denied for a monitor: they rename what a later git verb does or which branch it moves.
+GIT_GLOBALS = r"(?:\s+(?:-C\s+\S+|-c\s*\S+|--config-env(?:=|\s+)\S+|--git-dir(?:=|\s+)\S+|--work-tree(?:=|\s+)\S+" \
+              r"|--no-pager|-P|--literal-pathspecs))*"
+MONITOR_GIT_ALWAYS = re.compile(
+    r"\bgit\b[^;&|\n]*?\s(?:-c\s*|--config-env(?:=|\s+))(?:alias|include|includeif)\."
+    r"|\bgit" + GIT_GLOBALS + r"\s+(?:symbolic-ref\b|worktree\s+(?:add|move)\b"
+    r"|config\b[^;&|\n]*?\s(?:alias|include|includeif)\.)"
+    r"|(?<!\w)GIT_CONFIG(?:_\w+)?\s*=", re.I)
+GIT_WORD = re.compile(r"(?<![\w-])git(?![\w-])")
+# A command word held in a variable or substitution followed by a git verb: what runs cannot be read.
+VAR_GIT_VERB = re.compile(
+    r"(?:^|[;&|({\n]|\b(?:then|do|else)\s)\s*(?:\w+=\S*\s+)*[\"']?(?:\$\{?\w+\}?|\$\([^()]*\)|`[^`]*`)[\"']?"
+    r"(?:\s+-\S+(?:\s+[^\s;&|-]\S*)?)*\s+(?:merge|push|rebase|cherry-pick|pull|am|revert|reset|update-ref|branch"
+    r"|fetch|symbolic-ref|worktree|config)\b")
 
 
 def monitor_state_dir():
@@ -874,16 +923,52 @@ def monitor_state_dir():
     return os.path.realpath(os.path.join(base, 'ai-dev-team', 'monitor'))
 
 
+def _read_first_line(path):
+    try:
+        with open(path, encoding='utf-8', errors='ignore') as fh:
+            return fh.readline().strip()
+    except OSError:
+        return ''
+
+
 def _in_monitor_worktree(path):
-    """True when `path` (resolved, links followed) lies inside a `<state>/wt-*` monitor worktree."""
+    """True when `path` (resolved, links followed) lies inside a `<state>/wt-*` monitor worktree whose checked-out
+    branch is a team-rules branch: HEAD reads `ref: refs/heads/team-rules/…`, or, while a rebase stops with HEAD
+    detached, the rebase's head-name does. A missing folder, a plain directory or any other branch is not one, so a
+    `cd` that failed or a worktree switched to the main branch cannot move shared refs."""
     rel = os.path.relpath(os.path.realpath(path), monitor_state_dir())
-    return not rel.startswith('..') and rel.split(os.sep, 1)[0].startswith('wt-')
+    first = rel.split(os.sep, 1)[0]
+    if rel.startswith('..') or not first.startswith('wt-'):
+        return False
+    root = os.path.join(monitor_state_dir(), first)
+    dotgit = os.path.join(root, '.git')
+    if os.path.isfile(dotgit):
+        line = _read_first_line(dotgit)
+        if not line.startswith('gitdir:'):
+            return False
+        admin = os.path.join(root, line[len('gitdir:'):].strip())
+    elif os.path.isdir(dotgit):
+        admin = dotgit
+    else:
+        return False
+    branch = 'refs/heads/team-rules/'
+    head = _read_first_line(os.path.join(admin, 'HEAD'))
+    if head.startswith('ref:'):
+        return head[len('ref:'):].strip().startswith(branch)
+    return any(_read_first_line(os.path.join(admin, step, 'head-name')).startswith(branch)
+               for step in ('rebase-merge', 'rebase-apply'))
 
 
 def _git_dir_of(command, match, cwd):
-    """The directory one git call acts on: the last `cd` before it, then its `-C` options; None when unknown."""
+    """The directory one git call acts on: the last `cd` before it, then its `-C` options; None when unknown — a
+    cd the steps cannot read (`builtin cd`, a bare `cd`), or one inside a subshell or substitution that has ended
+    before the git call."""
     here = cwd or os.getcwd()
-    for step in CD_STEP.finditer(command[:match.start()]):
+    before = command[:match.start()]
+    steps = list(CD_STEP.finditer(before))
+    if len(steps) != len(CD_WORD.findall(before)) or (steps and re.search(r"[()`]", before[steps[0].end():])):
+        return None
+    for step in steps:
         here = os.path.join(here, os.path.expanduser(step.group(1).strip("'\"")))
     globals_ = match.group(1) or ''
     if '--git-dir' in globals_ or '--work-tree' in globals_:
@@ -893,11 +978,25 @@ def _git_dir_of(command, match, cwd):
     return None if '$' in here or '`' in here else os.path.normpath(here)
 
 
+def _plain_words(command):
+    """The command with shell quoting and escapes taken out of words, so `g\\it`, `'g'it` and `$'git'` read `git`."""
+    command = re.sub(r"\$(['\"])", r"\1", command)
+    command = re.sub(r"\\(?=[\w-])", '', command)
+    command = re.sub(r"''|\"\"", '', command)
+    return re.sub(r"(['\"])([\w-]+)\1", r"\2", command)
+
+
 def monitor_git_denied(data):
     """A monitor agent's git call that could change the main branch or any shared ref (SEC-T18)."""
     if not str(data.get('agent_type') or '').endswith('monitor'):
         return False
-    command = strip_data((data.get('tool_input') or {}).get('command') or '')
+    raw = strip_data((data.get('tool_input') or {}).get('command') or '')
+    command = _plain_words(raw)
+    if len(GIT_WORD.findall(command)) > len(GIT_WORD.findall(raw)) or VAR_GIT_VERB.search(raw):
+        return True  # an escaped, quoted or variable git word: only a plain `git` is read
+    if MONITOR_GIT_ALWAYS.search(command):
+        return True
+    unknown_dir = bool(GIT_ENV_DIR.search(command))
     for match in GIT_HISTORY.finditer(command):
         verb, args = match.group(2), match.group(3)
         if verb == 'push' or verb == 'update-ref':
@@ -912,7 +1011,7 @@ def monitor_git_denied(data):
             continue
         if verb == 'reset' and not re.search(r"--(hard|merge|keep)\b", args):
             continue
-        where = _git_dir_of(command, match, data.get('cwd'))
+        where = None if unknown_dir else _git_dir_of(command, match, data.get('cwd'))
         if verb in WORKTREE_LOCAL and (where is None or not _in_monitor_worktree(where)):
             return True
     return False

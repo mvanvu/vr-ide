@@ -23,10 +23,13 @@ Verifies that cross-references between agents, skills and reference files still 
   13. the leader guard denies `sed -i` fanned out over project files (COST-8) and allows it over scratch files
      (/tmp/, the scratchpad, qa-artifacts/) and `perl -pi`; section 9 also proves harness-delivered prompts (agent
      hand-backs, task notifications, other sessions) never start or end a hotfix; the scratch allowance holds only
-     when every target resolves under /tmp, the environment's TMPDIR or a team qa-artifacts folder
+     when every target resolves under /tmp, the environment's TMPDIR or a team qa-artifacts folder; every sed call
+     on a line is checked (also next to a scratch-only find / loop), however it is started (env, command, a path)
   14. the leader guard denies a monitor agent's merge, push, rebase, cherry-pick, pull, hard reset, update-ref,
-     forced branch move or ref-writing fetch outside its own `<state>/wt-*` worktree (SEC-T18, MON-5); also through
-     the real hook entry point
+     forced branch move or ref-writing fetch outside its own `<state>/wt-*` worktree on a team-rules branch
+     (SEC-T18, MON-5); a directory set through GIT_DIR / GIT_WORK_TREE / GIT_COMMON_DIR, pushd or a cd that does
+     not last counts as unknown; symbolic-ref, worktree add|move, config aliases and an escaped or variable git
+     word are always denied; also through the real hook entry point
 
 Usage: python3 assets/team/check-team.py [<tree>]   (default: vr-team next to this file; exit 0 clean, 1 problems)
 """
@@ -419,6 +422,22 @@ SED_CASES = [
     ("git ls-files | xargs sed -i 's/a/b/' /tmp/x", True),
     ("find /tmp/x -name '*.md' | xargs sed -i 's/a/b/'", True),
     ("sed -i 's/a/b/' $HOME/a $HOME/b", True),
+    # every sed call on a line counts, also next to a scratch-only find / loop, and however sed is started
+    ("find /tmp/x -exec sed -i 's/a/b/' {} + ; sed -i 's/a/b/' src/a.rs src/b.rs", True),
+    ("for f in /tmp/a /tmp/b; do sed -i 's/a/b/' \"$f\"; done; sed -i 's/a/b/' src/a.rs src/b.rs", True),
+    ("/usr/bin/env sed -i 's/a/b/' src/a.rs src/b.rs", True),
+    ("command sed -i 's/a/b/' src/a.rs src/b.rs", True),
+    ("/usr/bin/sed -i 's/a/b/' src/a.rs src/b.rs", True),
+    ("env -u LANG sed -i 's/a/b/' src/a.rs src/b.rs", True),
+    ("env -S \"sed -i s/a/b/ src/a.rs src/b.rs\"", True),
+    ("if true; then sed -i 's/a/b/' src/a.rs src/b.rs; fi", True),
+    ("find src -exec /usr/bin/env sed -i 's/a/b/' {} +", True),
+    ("find src -exec /bin/sed -i 's/a/b/' {} +", True),
+    ("find /tmp/x -exec sed -i 's/a/b/' {} + ; sed -i 's/a/b/' src/a.rs", False),
+    ("/usr/bin/sed -i 's/a/b/' src/a.rs", False),
+    ("find /tmp/x -exec /usr/bin/env sed -i 's/a/b/' {} +", False),
+    ("env LC_ALL=C sed -i 's/a/b/' /tmp/x/a.md /tmp/x/b.md", False),
+    ("for f in /tmp/a /tmp/b; do sed -i 's/a/b/' \"$f\" /tmp/x/log; done", False),
 ]
 for command, expected in SED_CASES:
     if guard.sed_fanout_denied(command) != expected:
@@ -450,10 +469,27 @@ with tempfile.TemporaryDirectory() as tmp:
     monitor_dir = os.path.join(tmp, "state", "ai-dev-team", "monitor")
     wt = os.path.join(monitor_dir, "wt-20261129-1")
     repo = os.path.join(tmp, "repo")
-    os.makedirs(wt)
     os.makedirs(os.path.join(repo, ".ai-dev-team", "workspace"))
     Path(repo, ".ai-dev-team", "workspace", "02_tasks.md").write_text("# board\n")
+    os.makedirs(monitor_dir)
     os.symlink(repo, os.path.join(monitor_dir, "wt-evil"))
+
+    def linked_worktree(name, head, rebasing=None):
+        """A `git worktree add` layout: <wt>/.git names <repo>/.git/worktrees/<name>, which holds HEAD."""
+        path, admin = os.path.join(monitor_dir, name), os.path.join(repo, ".git", "worktrees", name)
+        os.makedirs(path)
+        os.makedirs(admin)
+        Path(path, ".git").write_text(f"gitdir: {admin}\n")
+        Path(admin, "HEAD").write_text(head + "\n")
+        if rebasing:
+            os.makedirs(os.path.join(admin, "rebase-merge"))
+            Path(admin, "rebase-merge", "head-name").write_text(rebasing + "\n")
+        return path
+
+    linked_worktree("wt-20261129-1", "ref: refs/heads/team-rules/20261129-x")
+    wt_master = linked_worktree("wt-20261129-2", "ref: refs/heads/master")
+    wt_rebasing = linked_worktree("wt-20261129-3", "0123456789abcdef0123456789abcdef01234567",
+                                  "refs/heads/team-rules/20261129-y")
     MONITOR_GIT_CASES = [
         ("git merge team-rules/x", True),
         (f"git -C {repo} merge team-rules/x", True),
@@ -480,19 +516,53 @@ with tempfile.TemporaryDirectory() as tmp:
         (f"git -C {repo} branch --list 'team-rules/*'", False),
         (f"git -C {repo} fetch -q", False),
         ("grep -n 'git merge' notes.md", False),
+        # the directory git acts on cannot be read: environment, pushd, a cd that does not last, a missing worktree
+        (f"GIT_DIR={repo}/.git GIT_WORK_TREE={repo} git merge team-rules/x", True, wt),
+        (f"export GIT_DIR={repo}/.git; git merge team-rules/x", True, wt),
+        (f"env GIT_COMMON_DIR={repo}/.git git -C {wt} merge team-rules/x", True),
+        (f"pushd {repo} && git merge team-rules/x", True, wt),
+        (f"(cd {wt}); git merge team-rules/x", True),
+        (f"x=$(cd {wt}); git merge team-rules/x", True),
+        (f"builtin cd {repo}; git merge team-rules/x", True, wt),
+        (f"cd {monitor_dir}/wt-missing 2>/dev/null; git merge team-rules/x", True),
+        # a monitor worktree whose HEAD is not a team-rules branch
+        (f"git -C {wt_master} merge team-rules/x", True),
+        # always denied for a monitor, also inside its worktree
+        (f"git -C {wt} -c alias.mg=merge mg team-rules/x", True),
+        (f"git -c ALIAS.mg=merge -C {repo} mg team-rules/x", True),
+        (f"git -C {wt} -c include.path=/tmp/a.cfg mg team-rules/x", True),
+        (f"git -C {wt} config alias.mg merge", True),
+        (f"GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.mg GIT_CONFIG_VALUE_0=merge git -C {wt} mg x", True),
+        (f"g\\it -C {repo} merge team-rules/x", True),
+        (f"g\\it merge team-rules/x", True, wt),
+        (f"'g'it -C {repo} merge team-rules/x", True),
+        (f"G=git; $G -C {repo} merge team-rules/x", True),
+        (f"git -C {wt} symbolic-ref HEAD refs/heads/master && git -C {wt} merge --ff-only team-rules/x", True),
+        (f"git -C {repo} worktree add -f {monitor_dir}/wt-x master", True),
+        (f"git -C {repo} worktree move {wt} {monitor_dir}/wt-y", True),
+        # still allowed: work inside its own team-rules worktree and reads anywhere
+        ("git rebase master", False, wt),
+        ("git rebase --continue", False, wt_rebasing),
+        (f"git -C {repo} worktree list", False),
+        (f"git -C {wt} log -1 --format=%H", False),
+        (f"git -C {repo} status --short", False),
+        (f"$TEAM_BIN/monitor-integrate.sh land {wt} 'Merge rule: rebase notes'", False),
     ]
     monitor_git_denied = getattr(guard, "monitor_git_denied", None)
     try:
         if monitor_git_denied is None:
             problem(GUARD, "no monitor_git_denied: a monitor's merge / push / rebase is not guarded (SEC-T18)")
-        for command, expected in MONITOR_GIT_CASES if monitor_git_denied else []:
-            data = {"agent_id": "a1", "agent_type": "vr-team:monitor", "cwd": repo, "tool_name": "Bash",
-                    "tool_input": {"command": command}}
+        for command, expected, *cwd in MONITOR_GIT_CASES if monitor_git_denied else []:
+            data = {"agent_id": "a1", "agent_type": "vr-team:monitor", "cwd": cwd[0] if cwd else repo,
+                    "tool_name": "Bash", "tool_input": {"command": command}}
             if monitor_git_denied(data) != expected:
-                problem(GUARD, f"monitor git guard should {'deny' if expected else 'allow'}: {command!r}")
-        if monitor_git_denied and monitor_git_denied({"agent_id": "a1", "agent_type": "vr-team:developer",
-                                                      "cwd": repo, "tool_input": {"command": f"git -C {repo} merge x"}}):
-            problem(GUARD, "the monitor git rule applies to monitor agents only")
+                problem(GUARD, f"monitor git guard should {'deny' if expected else 'allow'}: {command!r}"
+                               + (f" (cwd {os.path.basename(cwd[0])})" if cwd else ""))
+        for command in (f"git -C {repo} merge x", f"git -C {repo} log --oneline -3", f"git -C {repo} diff --stat",
+                        "git status --short", f"g\\it -C {repo} log -1"):
+            if monitor_git_denied and monitor_git_denied({"agent_id": "a1", "agent_type": "vr-team:developer",
+                                                          "cwd": repo, "tool_input": {"command": command}}):
+                problem(GUARD, f"the monitor git rule applies to monitor agents only: {command!r}")
         # wired into the hook: a monitor merge in the repo is denied, a rebase in its worktree is not
         for command, denied in [(f"git -C {repo} merge team-rules/x", True), (f"git -C {wt} rebase master", False)]:
             event = {"hook_event_name": "PreToolUse", "session_id": f"check-team-{os.getpid()}", "agent_id": "a1",
