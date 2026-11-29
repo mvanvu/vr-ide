@@ -253,18 +253,19 @@ pub fn bash_rules(crates: &[CrateName]) -> Vec<String> {
         v.push(format!("Bash(cargo fmt -p {c})"));
         v.push(format!("Bash(cargo fmt -p {c} -- --check)"));
     }
-    // `git diff <path> <path>` with a path outside the worktree turns into `--no-index` on its
-    // own and reads any file (review_P2-12a F2): diff takes paths only after a revision (`HEAD`)
-    // or `--cached`, where git refuses paths outside the repository.
+    // `git diff <a> <b>` with a path outside the worktree turns into `--no-index` on its own and
+    // reads any file, even `git diff HEAD ../x` once the worktree holds a file named HEAD
+    // (review_P2-12a F2, R1-1): diff takes paths only after an explicit `--`, where every
+    // argument is a pathspec and git refuses paths outside the repository.
     for r in [
         "git status",
         "git status *",
         "git diff",
         "git diff --stat",
         "git diff --cached",
-        "git diff --cached *",
+        "git diff --cached -- *",
         "git diff HEAD",
-        "git diff HEAD *",
+        "git diff HEAD -- *",
         "git log",
         "git log *",
     ] {
@@ -1347,9 +1348,9 @@ esac
                     "Bash(git diff)",
                     "Bash(git diff --stat)",
                     "Bash(git diff --cached)",
-                    "Bash(git diff --cached *)",
+                    "Bash(git diff --cached -- *)",
                     "Bash(git diff HEAD)",
-                    "Bash(git diff HEAD *)",
+                    "Bash(git diff HEAD -- *)",
                     "Bash(git log)",
                     "Bash(git log *)",
                 ],
@@ -1603,6 +1604,10 @@ esac
         fs::create_dir_all(&repo).unwrap();
         fs::write(&secret, "TOP-SECRET-MARKER\n").unwrap();
         fs::write(repo.join("a.txt"), "a\n").unwrap();
+        // A worker can create these with its edit tools (R1-1): a file named HEAD makes
+        // `git diff HEAD ../x` a no-index diff; a folder named --cached for symmetry.
+        fs::write(repo.join("HEAD"), "x\n").unwrap();
+        fs::create_dir_all(repo.join("--cached")).unwrap();
         let git = |args: &[&str]| {
             Command::new("git")
                 .args([
@@ -1627,6 +1632,11 @@ esac
         // The attack works on a bare `git diff`, which is why only fixed forms are allowed.
         let leak = git(&["diff", "--stat", s, "/dev/null"]);
         assert!(String::from_utf8_lossy(&leak.stdout).contains("secret.txt"));
+        // The reviewer's payloads against the form allowed before: they leak.
+        for p in ["../secret.txt", s] {
+            let leak = git(&["diff", "HEAD", p]);
+            assert!(String::from_utf8_lossy(&leak.stdout).contains("TOP-SECRET-MARKER"));
+        }
         for r in bash_rules(&[CrateName::parse("x").unwrap()]) {
             let Some(form) = r
                 .strip_prefix("Bash(git ")
@@ -1635,7 +1645,10 @@ esac
                 continue;
             };
             for tail in [
+                vec![s],
+                vec!["../secret.txt"],
                 vec![s, "/dev/null"],
+                vec!["../secret.txt", "/dev/null"],
                 vec!["--", s, "/dev/null"],
                 vec!["-p", "--", s],
             ] {
@@ -1660,7 +1673,12 @@ esac
             json!(["Bash(git *--output*)", "Bash(git *--no-index*)"])
         );
         let allow = settings["permissions"]["allow"].as_array().unwrap();
-        assert!(!allow.contains(&json!("Bash(git diff *)")));
+        // Every diff rule that takes arguments takes them after `--` only.
+        for r in allow.iter().map(|r| r.as_str().unwrap()) {
+            if r.starts_with("Bash(git diff") && r.ends_with(" *)") {
+                assert!(r.ends_with(" -- *)"), "{r}");
+            }
+        }
     }
 
     #[test]
