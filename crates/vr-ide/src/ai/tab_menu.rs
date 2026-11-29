@@ -202,11 +202,17 @@ pub fn open(app: &mut App, i: usize, at: (u16, u16)) {
     let now = usage::now_secs();
     let zone = Zone::local();
     let mut rows = Vec::new();
+    // An SSH workspace runs the agent on the server's own login (D36 Q4): this machine's
+    // accounts, their usage and the switch are not listed, nor read (SEC-R19).
+    let remote = app.is_remote();
+    if remote {
+        rows.push(Row::Info(app.t("remote_ai.menu_not_available").to_string()));
+    }
     let reports = usage::reports_usage(&tool);
     // The tab's usage: what `/ai usage` says, one window a line.
-    if !reports {
+    if !reports && !remote {
         rows.push(Row::Info(format!("{tool} does not report usage")));
-    } else {
+    } else if !remote {
         match s.usage.as_ref().filter(|u| has_windows(u)) {
             Some(u) => rows.extend(
                 usage::window_texts(&u.at(now), now, zone)
@@ -221,7 +227,7 @@ pub fn open(app: &mut App, i: usize, at: (u16, u16)) {
     let state = app.ai.state_dir.clone();
     if let Some(state) = state
         .as_deref()
-        .filter(|_| accounts::var_for(&tool).is_some())
+        .filter(|_| !remote && accounts::var_for(&tool).is_some())
     {
         let known = limits::known(app);
         let names = accounts::for_tool(state, &tool);

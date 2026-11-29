@@ -1,0 +1,818 @@
+//! R25: AI sessions of an SSH workspace (AC-R5, AC-R10, AC-R15, SEC-R8, SEC-R18, SEC-R19,
+//! SEC-R21). The server is vr-remote's testkit helper running in this process, so the server's
+//! `PATH` is the test process's own: every test that starts an agent runs in a child process of
+//! this test binary whose `PATH` holds only a fake `claude` and the system folders (never a real
+//! claude). The tests of this process inject the server's tool lookup and start nothing.
+//! Every test name starts with `remote_ai_`.
+
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use vr_config::AiTool;
+use vr_remote::fs::RemoteFs;
+use vr_remote::remote::{LinkState, Remote};
+use vr_remote::supervisor::{Attempt, Clock, Connector, Stop, Supervisor};
+use vr_remote::testkit::{self, ServerHandle};
+use vr_term::{Grid, TermStatus};
+
+use crate::ai::picker::Row;
+use crate::ai::spawn::StartMode;
+use crate::ai::{AiSession, BarHit, remote as rai};
+use crate::app::{App, Focus};
+use crate::app_tests::test_app;
+use crate::commands::terminal::TermTab;
+use crate::folder_picker::PickFor;
+use crate::i18n::Lang;
+use crate::place::RemotePlace;
+use crate::slash_tests::notices;
+
+const WAIT: Duration = Duration::from_secs(10);
+/// The ssh target the test windows connected to (what notices name).
+const TARGET: &str = "devbox";
+/// Set in a child process: the folders the parent made.
+const ENV_STATE: &str = "VR_R25_STATE";
+const ENV_ROOT: &str = "VR_R25_ROOT";
+const ENV_BIN: &str = "VR_R25_BIN";
+
+/// A fake `claude` for the server: prints its arguments, folder and the account variables it
+/// got, then echoes lines until `bye` (exit 3).
+const FAKE_CLAUDE: &str = "#!/bin/sh\n\
+printf 'FAKE args:%s|\\n' \"$*\"\n\
+printf 'FAKE pwd:%s|\\n' \"$PWD\"\n\
+printf 'FAKE acct:%s%s|\\n' \"${CLAUDE_CONFIG_DIR:-}\" \"${CODEX_HOME:-}\"\n\
+echo 'FAKE ready'\n\
+while read -r l; do [ \"$l\" = bye ] && exit 3; echo \"got:$l\"; done\n";
+
+struct Server {
+    install: tempfile::TempDir,
+    handle: ServerHandle,
+    remote: Remote,
+    fs: RemoteFs,
+}
+
+fn tools() -> Vec<AiTool> {
+    vec![
+        AiTool {
+            name: "claude".into(),
+            command: "claude".into(),
+            args: vec!["--base".into()],
+            continue_args: vec!["--continue".into()],
+            resume_args: vec!["--resume".into()],
+        },
+        AiTool {
+            name: "codex".into(),
+            command: "codex".into(),
+            args: vec![],
+            continue_args: vec!["resume".into(), "--last".into()],
+            resume_args: vec!["resume".into()],
+        },
+        AiTool {
+            name: "gemini".into(),
+            command: "gemini".into(),
+            args: vec![],
+            continue_args: vec![],
+            resume_args: vec![],
+        },
+    ]
+}
+
+/// A remote window (target [`TARGET`]) whose workspace folder is `root` on the server, with
+/// `claude`, `codex` and `gemini` in `ai_tools`.
+fn remote_ai_app(root: &Path) -> (App, Server) {
+    remote_ai_app_after(root, |_| {})
+}
+
+fn remote_ai_app_after(root: &Path, before: impl FnOnce(&mut App)) -> (App, Server) {
+    let (mut app, _) = test_app(root);
+    app.settings.ai_tools = tools();
+    // Wide enough that the picker's notes and the exited line fit on one row each.
+    app.ai.width_percent = crate::ai::WIDTH_MAX;
+    before(&mut app);
+    let install = tempfile::tempdir().unwrap();
+    let (remote, handle) = testkit::remote(install.path());
+    let fs = RemoteFs::new(remote.clone());
+    let place = RemotePlace::new(remote.clone(), Arc::new(fs.clone()))
+        .with_target(TARGET)
+        .with_server(fs.clone());
+    app.become_remote(place)
+        .expect("a local window turns remote");
+    (
+        app,
+        Server {
+            install,
+            handle,
+            remote,
+            fs,
+        },
+    )
+}
+
+fn project() -> (tempfile::TempDir, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    (dir, root)
+}
+
+/// A local state folder holding claude accounts `work` and `alt` (what a remote window must
+/// never read).
+fn local_accounts() -> tempfile::TempDir {
+    let state = tempfile::tempdir().unwrap();
+    crate::ai::accounts::create(state.path(), "claude", "work").unwrap();
+    crate::ai::accounts::create(state.path(), "claude", "alt").unwrap();
+    state
+}
+
+fn press(app: &mut App, code: KeyCode) {
+    app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+}
+
+fn typ_line(app: &mut App, text: &str) {
+    for c in text.chars() {
+        press(app, KeyCode::Char(c));
+    }
+    press(app, KeyCode::Enter);
+}
+
+/// Runs the loop's background pass until `ok` (the lookup's answer, a started session).
+fn settle(app: &mut App, what: &str, ok: impl Fn(&App) -> bool) {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        crate::event_loop::background_pass(app, Instant::now());
+        if ok(app) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "waiting for {what}; notices:\n{}",
+            notices(app)
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn wait_screen(app: &App, i: usize, needle: &str) -> String {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let text = app.ai.sessions[i].tab.screen_text();
+        if text.contains(needle) {
+            return text;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "waiting for {needle:?}; screen:\n{text}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn wait_until(what: &str, ok: impl Fn() -> bool) {
+    let deadline = Instant::now() + WAIT;
+    while !ok() {
+        assert!(Instant::now() < deadline, "waiting for {what}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// A session tab without a process, as a remote window would hold one.
+fn fake_session(app: &mut App, root: &Path, status: TermStatus) {
+    let grid = Grid {
+        rows: 10,
+        cols: 80,
+        ..Grid::default()
+    };
+    let tab = TermTab::fake(grid, "claude", status);
+    let s = AiSession::new(tab, "claude", None, root.to_path_buf(), StartMode::New);
+    app.ai.sessions.push(s);
+    app.ai.active = app.ai.sessions.len() - 1;
+    app.ai.visible = true;
+    app.focus = Focus::Ai;
+}
+
+fn count(app: &App, text: &str) -> usize {
+    app.notices.iter().filter(|n| n.text.contains(text)).count()
+}
+
+// ---- AC-R10: the picker lists the server's tools --------------------------------------------
+
+/// The picker shows the tools the server has (one row each, the server's own login: no account
+/// rows even though this machine has claude accounts, no `+ Add account…`), names the missing
+/// one with the host once, and says accounts, usage, history and change review are not
+/// available.
+#[test]
+fn remote_ai_picker_lists_the_servers_tools_without_accounts() {
+    let (_d, root) = project();
+    let (mut app, _s) = remote_ai_app(&root);
+    let state = local_accounts();
+    app.ai.state_dir = Some(state.path().to_path_buf());
+    app.ai.remote_tools = rai::Lookup::fixed(true, false);
+    app.run_command("ai.toggle", crate::commands::CmdArgs::None);
+    let p = app.ai.picker.as_ref().expect("the picker");
+    assert_eq!(
+        p.rows,
+        [Row::Choice {
+            tool: "claude".into(),
+            account: None,
+            open: 0,
+            single: true
+        }],
+        "only the server's claude, never the local accounts"
+    );
+    assert_eq!(p.missing, ["codex", "gemini"]);
+    let t = crate::terminal_tests::draw(&mut app, 120, 40);
+    let text = crate::terminal_tests::frame_text(&t);
+    assert!(
+        text.contains("Not installed on devbox: codex"),
+        "the missing tool names the host:\n{text}"
+    );
+    assert!(
+        text.contains("not available in an SSH workspace"),
+        "accounts / usage / history / changes say so:\n{text}"
+    );
+    assert!(!text.contains("Add account"), "{text}");
+    assert_eq!(count(&app, "codex is not installed on devbox"), 1);
+    assert_eq!(count(&app, "gemini does not run in an SSH workspace"), 1);
+    // Opening the picker again says it no more.
+    press(&mut app, KeyCode::Esc);
+    app.run_command("ai.toggle", crate::commands::CmdArgs::None);
+    assert_eq!(count(&app, "codex is not installed on devbox"), 1);
+}
+
+/// While the server has not answered, the picker says it is looking; a lookup that failed
+/// says why.
+#[test]
+fn remote_ai_picker_waits_for_the_lookup_and_names_a_failure() {
+    let (_d, root) = project();
+    let (mut app, _s) = remote_ai_app(&root);
+    app.ai.remote_tools = rai::Lookup::fixed_pending();
+    app.run_command("ai.toggle", crate::commands::CmdArgs::None);
+    assert!(app.ai.picker.as_ref().unwrap().rows.is_empty());
+    let text = crate::terminal_tests::frame_text(&crate::terminal_tests::draw(&mut app, 120, 40));
+    assert!(text.contains("Looking up AI tools on devbox"), "{text}");
+    app.ai.remote_tools = rai::Lookup::fixed_failed("not connected");
+    app.ai.picker = None;
+    app.run_command("ai.toggle", crate::commands::CmdArgs::None);
+    app.run_command("ai.toggle", crate::commands::CmdArgs::None);
+    let text = crate::terminal_tests::frame_text(&crate::terminal_tests::draw(&mut app, 120, 40));
+    assert!(
+        text.contains("AI tools could not be looked up on devbox: not connected"),
+        "{text}"
+    );
+}
+
+/// The second step offers New and Continue last only.
+#[test]
+fn remote_ai_second_step_offers_new_and_continue() {
+    let (_d, root) = project();
+    let (mut app, _s) = remote_ai_app(&root);
+    app.ai.remote_tools = rai::Lookup::fixed(true, true);
+    app.run_command("ai.toggle", crate::commands::CmdArgs::None);
+    press(&mut app, KeyCode::Enter);
+    let second = app.ai.picker.as_ref().and_then(|p| p.second.clone());
+    assert_eq!(
+        second.map(|s| s.modes),
+        Some(vec![StartMode::New, StartMode::Continue])
+    );
+}
+
+/// `/ai <tool>` of a tool the server cannot run, or one the server lacks, is one notice naming
+/// it (and the host); with local claude accounts, `/ai claude` names no account.
+#[test]
+fn remote_ai_slash_ai_names_tools_the_server_cannot_run() {
+    let (_d, root) = project();
+    let (mut app, _s) = remote_ai_app(&root);
+    let state = local_accounts();
+    app.ai.state_dir = Some(state.path().to_path_buf());
+    app.ai.remote_tools = rai::Lookup::fixed(false, false);
+    let e = crate::ai::open_tool(&mut app, "gemini").unwrap_err();
+    assert!(e.contains("gemini does not run in an SSH workspace"), "{e}");
+    // A known answer is acted on at once.
+    let e = crate::ai::open_tool(&mut app, "claude").unwrap_err();
+    assert_eq!(e, "claude is not installed on devbox");
+    assert!(app.ai.sessions.is_empty());
+}
+
+/// The completion of `/ai claude @` lists no local account in a remote window.
+#[test]
+fn remote_ai_completion_offers_no_local_account() {
+    let (_d, root) = project();
+    let (mut app, _s) = remote_ai_app(&root);
+    let state = local_accounts();
+    app.ai.state_dir = Some(state.path().to_path_buf());
+    crate::slash_tests::slash(&mut app, "/ai claude @");
+    let text = crate::terminal_tests::frame_text(&crate::terminal_tests::draw(&mut app, 120, 40));
+    assert!(!text.contains("@work"), "{text}");
+    assert!(!text.contains("@alt"), "{text}");
+}
+
+// ---- SEC-R19: nothing local crosses the wire -------------------------------------------------
+
+/// The start request names a known agent with the tool's own words, and of a local environment
+/// full of account, key and path values only the plain locale goes.
+#[test]
+fn remote_ai_request_carries_no_local_env_account_or_path() {
+    let t = &tools()[0];
+    let program = rai::program(t, StartMode::Continue).expect("claude runs on the server");
+    assert_eq!(
+        program,
+        vr_remote::pty::Program::Agent {
+            tool: vr_remote::pty::AgentTool::Claude,
+            args: vec![b"--base".to_vec(), b"--continue".to_vec()],
+        }
+    );
+    assert_eq!(rai::program(&tools()[2], StartMode::New), None);
+    let local: Vec<(OsString, OsString)> = [
+        (
+            "CLAUDE_CONFIG_DIR",
+            "/home/u/.local/state/vr-ide/accounts/work",
+        ),
+        ("CODEX_HOME", "/home/u/.local/state/vr-ide/accounts/cx"),
+        ("BROWSER", "/usr/bin/firefox"),
+        ("SSH_AUTH_SOCK", "/run/user/1000/ssh"),
+        ("ANTHROPIC_API_KEY", "sk-canary"),
+        ("GH_TOKEN", "ghp-canary"),
+        ("VR_IDE", "1"),
+        ("VR_IDE_STATE", "/home/u/.local/state/vr-ide"),
+        ("HOME", "/home/u"),
+        ("LC_ALL", "/home/u/locale"),
+        ("LANG", "en_US.UTF-8"),
+    ]
+    .iter()
+    .map(|(k, v)| (OsString::from(k), OsString::from(v)))
+    .collect();
+    let sent = rai::wire_env(local.into_iter());
+    assert_eq!(
+        sent,
+        [(OsString::from("LANG"), OsString::from("en_US.UTF-8"))]
+    );
+}
+
+// ---- SEC-R8: entry points that reach local account and change data --------------------------
+
+/// The AI bar's `±N` click is the change review: refused in a remote window like `ai.changes`.
+#[test]
+fn remote_ai_changes_click_is_refused() {
+    let (_d, root) = project();
+    let (mut app, _s) = remote_ai_app(&root);
+    fake_session(&mut app, &root, TermStatus::Running);
+    crate::ai::bar_action(&mut app, BarHit::Changes);
+    assert!(app.ai.list.is_none(), "no change list opens");
+    assert!(
+        notices(&app).contains(&crate::place::not_available(Lang::En, "AI change review")),
+        "{}",
+        notices(&app)
+    );
+}
+
+/// The tab menu lists no account, no remove and no usage of this machine: one row says they
+/// are not available; Rename and Close stay.
+#[test]
+fn remote_ai_tab_menu_says_accounts_are_not_available() {
+    let (_d, root) = project();
+    let (mut app, _s) = remote_ai_app(&root);
+    let state = local_accounts();
+    app.ai.state_dir = Some(state.path().to_path_buf());
+    fake_session(&mut app, &root, TermStatus::Running);
+    crate::ai::tab_menu::open(&mut app, 0, (2, 1));
+    let menu = app.ai.menu.as_ref().expect("the menu");
+    use crate::ai::tab_menu::Row as M;
+    assert!(
+        !menu
+            .rows
+            .iter()
+            .any(|r| matches!(r, M::Account { .. } | M::Remove | M::RemoveAccount(_))),
+        "{:?}",
+        menu.rows
+    );
+    assert_eq!(
+        menu.rows.first(),
+        Some(&M::Info(
+            "Accounts and usage: not available in an SSH workspace".into()
+        ))
+    );
+    assert!(menu.rows.contains(&M::Rename) && menu.rows.contains(&M::Close));
+}
+
+// ---- AC-R15: a dropped session ------------------------------------------------------------------
+
+/// A session whose link dropped says so with the restart it will run; Enter while the link is
+/// down is one notice and starts nothing.
+#[test]
+fn remote_ai_lost_session_says_so_and_enter_waits_for_the_link() {
+    let (_d, root) = project();
+    let (mut app, s) = remote_ai_app(&root);
+    fake_session(&mut app, &root, TermStatus::ConnectionLost);
+    let lines = crate::ui::ai_view::exited_lines(&app, &app.ai.sessions[0], 200).join(" ");
+    assert!(
+        lines.contains("[ended: connection lost] — Enter to restart (claude --base --continue)"),
+        "{lines}"
+    );
+    s.handle.kill();
+    wait_until("the link down", || s.remote.state() != LinkState::Connected);
+    press(&mut app, KeyCode::Enter);
+    assert!(
+        notices(&app).contains("not connected to devbox: press Enter again"),
+        "{}",
+        notices(&app)
+    );
+    assert_eq!(app.ai.sessions.len(), 1);
+    assert_eq!(app.ai.sessions[0].tab.status(), TermStatus::ConnectionLost);
+}
+
+// ---- AC-R5: `+ Add folder…` ---------------------------------------------------------------------
+
+/// With two server folders the picker asks for the folder; `+ Add folder…` opens the server's
+/// folder picker, never this disk's.
+#[test]
+fn remote_ai_add_folder_opens_the_server_picker() {
+    let (_d, root) = project();
+    let (_o, other) = project();
+    let (mut app, _s) = remote_ai_app_after(&root, |app| {
+        app.workspace.add_checked(other.clone()).unwrap();
+    });
+    app.ai.remote_tools = rai::Lookup::fixed(true, false);
+    app.run_command("ai.toggle", crate::commands::CmdArgs::None);
+    press(&mut app, KeyCode::Enter);
+    let step = app.ai.picker.as_ref().and_then(|p| p.folders.clone());
+    assert_eq!(
+        step.as_ref().map(|f| f.roots.len()),
+        Some(2),
+        "the folder step"
+    );
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Enter);
+    let (picker, why) = app.folder_picker.as_ref().expect("the server picker");
+    assert_eq!(
+        *why,
+        PickFor::AiAddFolder {
+            tool: "claude".into(),
+            account: None
+        }
+    );
+    assert_eq!(picker.title(), "Add Folder on devbox");
+}
+
+// ---- agents on the server (child processes with a fake claude) ---------------------------------
+
+/// Where the child finds the folders the parent made.
+fn child_env(name: &str) -> PathBuf {
+    PathBuf::from(std::env::var_os(name).unwrap_or_else(|| panic!("{name} not set")))
+}
+
+/// Never a real claude: the child's `PATH` must find the fake one, and no codex.
+fn assert_fake_claude() {
+    let path = std::env::var_os("PATH").expect("PATH");
+    let found = crate::ssh::find_in_path(&path, "claude");
+    assert_eq!(
+        found,
+        Some(child_env(ENV_BIN).join("claude")),
+        "the child's PATH must hold only the fake claude"
+    );
+    assert_eq!(crate::ssh::find_in_path(&path, "codex"), None);
+}
+
+/// What the parent of a child run made: the fake `claude`, a project folder, a home with
+/// `.claude` / `.codex`, and a state folder with claude accounts.
+struct ChildDirs {
+    _tmp: tempfile::TempDir,
+    bin: PathBuf,
+    root: PathBuf,
+    home: PathBuf,
+    state: PathBuf,
+}
+
+fn child_dirs() -> ChildDirs {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let bin = base.join("fakebin");
+    let root = base.join("proj");
+    let home = base.join("home");
+    let state = base.join("state");
+    for d in [
+        &bin,
+        &root,
+        &home,
+        &home.join(".claude"),
+        &home.join(".codex"),
+    ] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    crate::ai_tests::script(&bin, "claude", FAKE_CLAUDE);
+    std::fs::create_dir(&state).unwrap();
+    crate::ai::accounts::create(&state, "claude", "work").unwrap();
+    std::fs::create_dir_all(state.join("ai-login")).unwrap();
+    ChildDirs {
+        _tmp: tmp,
+        bin,
+        root,
+        home,
+        state,
+    }
+}
+
+/// Runs ignored test `name` of this binary in a child process with the fake `PATH`, under
+/// `strace` writing to `trace` when given; returns its output. Fails when it fails.
+fn run_child(name: &str, dirs: &ChildDirs, trace: Option<&Path>) -> String {
+    let exe = std::env::current_exe().unwrap();
+    let test = format!("remote_ai_tests::{name}");
+    let mut cmd = match trace {
+        Some(log) => {
+            let strace =
+                crate::ssh::find_in_path(&std::env::var_os("PATH").unwrap_or_default(), "strace")
+                    .expect("strace is required for the local-fs spy (SEC-R19); install strace");
+            let mut c = Command::new(strace);
+            c.args(["-f", "-qq", "-s", "4096", "-e", "trace=%file", "-o"])
+                .arg(log)
+                .arg(&exe);
+            c
+        }
+        None => Command::new(&exe),
+    };
+    cmd.args([
+        "--exact",
+        &test,
+        "--ignored",
+        "--nocapture",
+        "--test-threads=1",
+    ])
+    .env_clear()
+    .env("PATH", format!("{}:/usr/bin:/bin", dirs.bin.display()))
+    .env("HOME", &dirs.home)
+    .env(ENV_STATE, &dirs.state)
+    .env(ENV_ROOT, &dirs.root)
+    .env(ENV_BIN, &dirs.bin);
+    let out = cmd.output().expect("the child test runs");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        out.status.success() && text.contains("test result: ok. 1 passed"),
+        "child {name} failed:\n{text}"
+    );
+    text
+}
+
+/// SEC-R19 / P-17 spy: a whole remote AI flow (picker, New, `/ai claude`, Enter-restart, the
+/// tab menu, the changes click, frames and the loop's background passes) reads and writes
+/// nothing under the local state folder (accounts, ai-login, usage files) or the home's
+/// `.claude` / `.codex`, seen by `strace` on every thread of the child process.
+#[test]
+fn remote_ai_server_session_reads_no_local_account_state() {
+    let dirs = child_dirs();
+    let log = dirs.home.parent().unwrap().join("trace.log");
+    let out = run_child("remote_ai_child_server_session_flow", &dirs, Some(&log));
+    assert!(out.contains("R25-CHILD-OK"), "{out}");
+    let trace = std::fs::read_to_string(&log).unwrap();
+    // The spy saw the flow: the fake claude was started by the server.
+    let fake = dirs.bin.join("claude");
+    assert!(
+        trace.contains(&format!("execve(\"{}\"", fake.display())),
+        "strace saw no agent start"
+    );
+    let state = dirs.state.display().to_string();
+    let claude_home = dirs.home.join(".claude").display().to_string();
+    let codex_home = dirs.home.join(".codex").display().to_string();
+    let hits: Vec<&str> = trace
+        .lines()
+        .filter(|l| l.contains(&state) || l.contains(&claude_home) || l.contains(&codex_home))
+        .collect();
+    assert!(
+        hits.is_empty(),
+        "local account state touched in a remote window:\n{}",
+        hits.join("\n")
+    );
+}
+
+/// AC-R10, AC-R15: the agent runs on the server and restarts with its continue arguments after
+/// the link dropped and came back.
+#[test]
+fn remote_ai_drop_then_enter_restarts_with_the_continue_arguments() {
+    let dirs = child_dirs();
+    let out = run_child("remote_ai_child_drop_and_restart", &dirs, None);
+    assert!(out.contains("R25-CHILD-OK"), "{out}");
+}
+
+#[test]
+#[ignore = "run in a child process by remote_ai_server_session_reads_no_local_account_state"]
+fn remote_ai_child_server_session_flow() {
+    assert_fake_claude();
+    let root = child_env(ENV_ROOT);
+    let state = child_env(ENV_STATE);
+    let (mut app, _s) = remote_ai_app(&root);
+    app.ai.state_dir = Some(state.clone());
+    // The server is asked which tools it has (claude yes, codex no).
+    app.run_command("ai.toggle", crate::commands::CmdArgs::None);
+    settle(&mut app, "the server's tools", |a| {
+        a.ai.picker.as_ref().is_some_and(|p| !p.rows.is_empty())
+    });
+    let p = app.ai.picker.as_ref().unwrap();
+    assert_eq!(p.choice(), Some(("claude", None)));
+    assert_eq!(p.missing, ["codex", "gemini"]);
+    assert_eq!(count(&app, "codex is not installed on devbox"), 1);
+    // New from the second step.
+    press(&mut app, KeyCode::Enter);
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.ai.sessions.len(), 1, "{}", notices(&app));
+    let screen = wait_screen(&app, 0, "FAKE ready");
+    assert!(screen.contains("FAKE args:--base|"), "{screen}");
+    assert!(
+        screen.contains(&format!("FAKE pwd:{}|", root.display())),
+        "{screen}"
+    );
+    assert!(
+        screen.contains("FAKE acct:|"),
+        "no account variable: {screen}"
+    );
+    let s = &app.ai.sessions[0];
+    assert!(s.tab.is_remote(), "a server PTY");
+    assert_eq!(s.account, None);
+    assert!(s.changes.is_none() && s.usage_file.is_none());
+    assert!(!s.auto_switch, "no account switch in an SSH workspace");
+    // `/ai claude` asks the server again, then starts.
+    crate::ai::open_tool(&mut app, "claude").unwrap();
+    settle(&mut app, "the second session", |a| a.ai.sessions.len() == 2);
+    wait_screen(&app, 1, "FAKE ready");
+    // `/ai codex`: the server has none: one notice naming it and the host.
+    crate::ai::open_tool(&mut app, "codex").unwrap();
+    settle(&mut app, "the codex answer", |a| {
+        count(a, "codex is not installed on devbox") == 2
+    });
+    assert_eq!(app.ai.sessions.len(), 2);
+    // The second ends; Enter starts it again with the continue arguments.
+    typ_line(&mut app, "bye");
+    wait_until("the agent's exit", || !app.ai.sessions[1].running());
+    press(&mut app, KeyCode::Enter);
+    let screen = wait_screen(&app, 1, "FAKE ready");
+    assert!(screen.contains("FAKE args:--base --continue|"), "{screen}");
+    // Everything else a window does with its AI panel, while the spy watches.
+    crate::ai::tab_menu::open(&mut app, 0, (2, 1));
+    crate::ai::tab_menu::close(&mut app);
+    crate::ai::bar_action(&mut app, BarHit::Changes);
+    for _ in 0..5 {
+        crate::event_loop::background_pass(&mut app, Instant::now());
+        crate::terminal_tests::draw(&mut app, 120, 40);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // The welcome screen (its accounts block) with the panel hidden.
+    crate::ai::hide(&mut app);
+    let text = crate::terminal_tests::frame_text(&crate::terminal_tests::draw(&mut app, 120, 40));
+    assert!(!text.contains("claude@work"), "{text}");
+    crate::ai::shutdown(&mut app);
+    println!("R25-CHILD-OK");
+}
+
+/// Reconnects by serving a fresh testkit helper on the same install folder (same install id).
+struct Again {
+    dir: PathBuf,
+    kept: Vec<(Remote, ServerHandle)>,
+}
+
+impl Connector for Again {
+    fn master_alive(&mut self) -> bool {
+        true
+    }
+    fn launch(&mut self, _may_install: bool, _stop: &Stop) -> Attempt {
+        let (remote, handle) = testkit::remote(&self.dir);
+        let result = remote
+            .session()
+            .map(|s| (s, remote.info().clone()))
+            .map_err(|_| vr_remote::error::ConnectError::MasterGone);
+        self.kept.push((remote, handle));
+        Attempt {
+            result,
+            installed: false,
+        }
+    }
+}
+
+struct NoWait;
+
+impl Clock for NoWait {
+    fn wait(&mut self, _: Duration, _: &Stop) {}
+}
+
+#[test]
+#[ignore = "run in a child process by remote_ai_drop_then_enter_restarts_with_the_continue_arguments"]
+fn remote_ai_child_drop_and_restart() {
+    assert_fake_claude();
+    let root = child_env(ENV_ROOT);
+    let (mut app, s) = remote_ai_app(&root);
+    crate::ai::open_tool(&mut app, "claude").unwrap();
+    settle(&mut app, "the session", |a| a.ai.sessions.len() == 1);
+    app.ai.visible = true;
+    app.focus = Focus::Ai;
+    let screen = wait_screen(&app, 0, "FAKE ready");
+    assert!(
+        screen.contains("FAKE args:--base|"),
+        "a New start: {screen}"
+    );
+
+    s.handle.kill();
+    wait_until("connection lost", || {
+        app.ai.sessions[0].tab.status() == TermStatus::ConnectionLost
+    });
+    let text = crate::terminal_tests::frame_text(&crate::terminal_tests::draw(&mut app, 120, 40));
+    assert!(
+        text.contains("[ended: connection lost] — Enter to restart"),
+        "{text}"
+    );
+    assert!(
+        text.contains("FAKE ready"),
+        "the last screen stays:\n{text}"
+    );
+    press(&mut app, KeyCode::Enter);
+    assert!(
+        notices(&app).contains("not connected to devbox: press Enter again"),
+        "{}",
+        notices(&app)
+    );
+    assert_eq!(app.ai.sessions[0].tab.status(), TermStatus::ConnectionLost);
+
+    let sup = Supervisor::start(
+        s.fs.clone(),
+        Box::new(Again {
+            dir: s.install.path().to_path_buf(),
+            kept: Vec::new(),
+        }),
+        Box::new(NoWait),
+    );
+    wait_until("reconnected", || s.remote.state() == LinkState::Connected);
+    press(&mut app, KeyCode::Enter);
+    assert!(app.ai.sessions[0].running(), "{}", notices(&app));
+    let screen = wait_screen(&app, 0, "FAKE args:--base --continue|");
+    assert!(
+        screen.contains(&format!("FAKE pwd:{}|", root.display())),
+        "{screen}"
+    );
+    crate::ai::shutdown(&mut app);
+    drop(sup);
+    println!("R25-CHILD-OK");
+}
+
+// ---- quick pass (review_R25) ---------------------------------------------------------------------
+
+/// SEC-R9: the session file keeps no remote AI session (its folder is a server path); a local
+/// one left from before the switch is still kept.
+#[test]
+fn remote_ai_session_file_keeps_no_server_session() {
+    let (_d, root) = project();
+    let (mut app, _s) = remote_ai_app(&root);
+    fake_session(&mut app, &root, TermStatus::Running);
+    fake_session(&mut app, Path::new("/srv/u/proj"), TermStatus::Running);
+    app.ai.sessions[1].tab.set_remote();
+    let section = crate::ai::restore::capture(&app);
+    let folders: Vec<PathBuf> = section.sessions.iter().map(|s| s.folder.clone()).collect();
+    assert_eq!(
+        folders,
+        std::slice::from_ref(&root),
+        "the server session is not written"
+    );
+}
+
+/// A server folder is shortened by the server's home, never this machine's; the restart line
+/// names the tool, never a local command path.
+#[test]
+fn remote_ai_status_uses_the_server_home_and_hides_local_paths() {
+    let (_d, root) = project();
+    let (mut app, _) = test_app(&root);
+    let mut t = tools();
+    t[0].command = "/opt/local-only/bin/claude".into();
+    app.settings.ai_tools = t;
+    app.ai.width_percent = crate::ai::WIDTH_MAX;
+    let install = tempfile::tempdir().unwrap();
+    let (remote, _handle) =
+        testkit::remote_with_info(install.path(), None, testkit::session_options(), |i| {
+            i.home = PathBuf::from("/srv/u")
+        });
+    let fs = RemoteFs::new(remote.clone());
+    app.become_remote(RemotePlace::new(remote, Arc::new(fs)).with_target(TARGET))
+        .unwrap();
+    fake_session(
+        &mut app,
+        Path::new("/srv/u/proj"),
+        TermStatus::ConnectionLost,
+    );
+    let text = crate::terminal_tests::frame_text(&crate::terminal_tests::draw(&mut app, 120, 40));
+    assert!(text.contains("~/proj"), "{text}");
+    assert!(!text.contains("/srv/u/proj"), "{text}");
+    let lines = crate::ui::ai_view::exited_lines(&app, &app.ai.sessions[0], 200).join(" ");
+    assert!(lines.contains("(claude --base --continue)"), "{lines}");
+    assert!(!lines.contains("/opt/local-only"), "{lines}");
+    // A local folder is not shortened by this machine's home in a remote window.
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap();
+    app.ai.sessions[0].root = home.join("r25-local-proj");
+    let text = crate::terminal_tests::frame_text(&crate::terminal_tests::draw(&mut app, 120, 40));
+    assert!(!text.contains("~/r25-local-proj"), "{text}");
+}
+
+#[test]
+fn remote_ai_team_refusal_is_translated() {
+    let vi = crate::place::not_available(Lang::Vi, "The AI team");
+    assert!(vi.contains("Nhóm AI"), "{vi}");
+}

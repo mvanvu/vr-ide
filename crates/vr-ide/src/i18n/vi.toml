@@ -698,6 +698,7 @@ f_settings = "Sửa settings.toml"
 f_keymap = "Sửa keymap.toml"
 f_keys = "Bảng phím"
 f_ai_accounts = "Tài khoản, mức dùng và chuyển đổi AI"
+f_ai_team = "Nhóm AI"
 f_command = "Lệnh này"
 
 [window]
@@ -753,6 +754,22 @@ delete_button = "Xóa vĩnh viễn"
 deleted = "đã xóa {list} trên {host}"
 not_deleted = "chưa xóa trên {host}: {errors}"
 missing_root = "cây thư mục: thư mục không gian làm việc {path} không còn; Gỡ thư mục sẽ bỏ nó khỏi không gian làm việc"
+
+# AI sessions of an SSH workspace (R25).
+[remote_ai]
+not_installed = "{tool} chưa được cài trên {host}"
+not_agent = "{tool} không chạy được trong không gian làm việc SSH: chỉ claude và codex chạy trên máy chủ"
+lookup_failed = "Không tra được các công cụ AI trên {host}: {reason}"
+looking = "Đang tìm các công cụ AI trên {host}…"
+none_found = "Không tìm thấy công cụ AI nào trên {host}"
+missing_line = "Chưa cài trên {host}: {tools}"
+others_line = "Không gian làm việc SSH chỉ chạy claude và codex, không chạy: {tools}"
+not_available_note = "Tài khoản, mức dùng, lịch sử và xem lại thay đổi chưa dùng được trong không gian làm việc SSH"
+menu_not_available = "Tài khoản và mức dùng: chưa dùng được trong không gian làm việc SSH"
+lost = "[đã kết thúc: mất kết nối] — Enter để chạy lại"
+lost_again = "[đã kết thúc: mất kết nối] — Enter để chạy lại ({command})"
+not_connected = "chưa kết nối tới {host}: nhấn Enter lại khi đã có kết nối"
+start_failed = "vr-ide: không khởi động được công cụ AI trên máy chủ: {reason}"
 
 # Terminals of an SSH workspace (R24).
 [remote_term]

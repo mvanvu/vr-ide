@@ -20,7 +20,7 @@ use vr_term::{
     TermError, TermStatus, Terminal, encode_key, encode_mouse, encode_paste,
 };
 
-mod remote;
+pub(crate) mod remote;
 
 use super::dialog::DialogAction;
 use super::registry::{CmdArgs, CmdResult, CommandSpec};
@@ -154,6 +154,12 @@ impl TermTab {
     /// The program runs on the server of this SSH workspace.
     pub fn is_remote(&self) -> bool {
         self.remote
+    }
+
+    /// Marks a tab whose program was started on the server (an AI session of an SSH
+    /// workspace, R25): its pid and folder are never looked up on this disk.
+    pub(crate) fn set_remote(&mut self) {
+        self.remote = true;
     }
 
     pub fn pid(&self) -> Option<u32> {
@@ -1174,7 +1180,7 @@ fn spawn_here(
 }
 
 /// The `Notify` of a terminal: sets `output` and the panel's wake flag.
-fn notify_for(app: &App, output: &Arc<AtomicBool>) -> vr_term::Notify {
+pub(crate) fn notify_for(app: &App, output: &Arc<AtomicBool>) -> vr_term::Notify {
     let (o, w) = (output.clone(), app.terminal.wake.clone());
     Arc::new(move || {
         o.store(true, Ordering::Release);
@@ -1210,6 +1216,7 @@ fn spawn_remote(
         extras: SpawnExtras::default(),
         notify: notify_for(app, output),
         lang: app.lang(),
+        agent: false,
     };
     match remote::start(r, start) {
         Ok(term) => Ok((term, r.info().shell.clone())),

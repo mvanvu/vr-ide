@@ -398,6 +398,10 @@ pub fn command(app: &mut App, rest: &str) -> Result<(), String> {
 /// Every loop pass, after the limit check: acts once on each new limit event and advances the
 /// switches under way. True when something to draw changed.
 pub(crate) fn tick(app: &mut App, now: Instant) -> bool {
+    // No account switch in an SSH workspace (R25, D36 Q4).
+    if app.is_remote() {
+        return false;
+    }
     let mut changed = false;
     for i in 0..app.ai.sessions.len() {
         let s = &mut app.ai.sessions[i];

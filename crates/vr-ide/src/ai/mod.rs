@@ -14,6 +14,7 @@ pub mod history;
 pub mod limits;
 pub mod login;
 pub mod picker;
+pub mod remote;
 pub mod restore;
 pub mod review;
 pub mod spawn;
@@ -340,6 +341,8 @@ pub struct AiPanel {
     /// Saved team tabs whose copy check stayed busy at reopen (another vr-ide's cleanup):
     /// kept in the session file at their place for the next start ([`restore::capture`]).
     pub(crate) restore_kept: Vec<team_start::Reopen>,
+    /// The server's AI tools as last asked (an SSH workspace, R25).
+    pub(crate) remote_tools: remote::Lookup,
 }
 
 /// What `+ Add folder…` starts once its folder is added.
@@ -391,6 +394,7 @@ impl AiPanel {
             pending_add: None,
             team_start: Vec::new(),
             restore_kept: Vec::new(),
+            remote_tools: Default::default(),
         }
     }
 
@@ -597,9 +601,15 @@ pub fn reveal(app: &mut App) {
         }
     }
     if app.ai.sessions.is_empty() && app.ai.picker.is_none() {
+        if app.is_remote() {
+            remote::ask(app);
+        }
         let folder = start_folder(app);
         app.ai.picker = Some(Picker::build(app, folder, None, None));
         app.ai.active = 0;
+        if app.is_remote() {
+            remote::notice_missing(app);
+        }
     }
     app.ai.active = app.ai.active.min(app.ai.tab_count().saturating_sub(1));
     app.ai.visible = true;
@@ -626,7 +636,16 @@ pub fn hide(app: &mut App) {
 }
 
 /// The folder a new session starts in: the active file's workspace folder (D7), canonical.
+/// In an SSH workspace a server folder, never looked up on this disk (SEC-R8): the active
+/// file's root, else the first root (empty without one: the picker then asks).
 pub(crate) fn start_folder(app: &App) -> PathBuf {
+    if app.is_remote() {
+        return app
+            .active_root()
+            .or_else(|| app.workspace.roots().first())
+            .map(|r| r.path.clone())
+            .unwrap_or_default();
+    }
     let dir = term::new_tab_dir(app);
     dir.canonicalize().unwrap_or(dir)
 }
@@ -643,6 +662,9 @@ pub fn open_picker(app: &mut App) {
         Some(p) => p.back,
         None => (!app.ai.sessions.is_empty()).then_some(app.ai.active),
     };
+    if app.is_remote() {
+        remote::ask(app);
+    }
     let folder = start_folder(app);
     let picker = Picker::build(
         app,
@@ -653,6 +675,9 @@ pub fn open_picker(app: &mut App) {
     app.ai.picker = Some(picker);
     app.ai.active = app.ai.sessions.len();
     reveal(app);
+    if app.is_remote() {
+        remote::notice_missing(app);
+    }
 }
 
 /// Esc in the picker: back to the session it was opened from; the empty state hides the panel.
@@ -750,6 +775,17 @@ pub fn open_tool(app: &mut App, arg: &str) -> Result<(), String> {
     let account = words.next();
     if words.next().is_some() {
         return Err("/ai takes <tool> [@account]".into());
+    }
+    // An SSH workspace runs the server's tool on the server's own login: no local account is
+    // named or read (D36 Q4, SEC-R19).
+    if app.is_remote() {
+        if account.is_some() {
+            return Err(crate::place::not_available(
+                app.lang(),
+                "AI accounts, usage and switching",
+            ));
+        }
+        return remote::open_tool(app, name);
     }
     let account = match account {
         None => None,
@@ -887,6 +923,12 @@ pub(crate) fn spawn_kind(
     name: Option<String>,
     kind: spawn::Kind<'_>,
 ) -> Result<(), String> {
+    // An SSH workspace starts the agent on the server and touches no local account, history,
+    // usage or change data (R25).
+    if app.is_remote() {
+        let team = matches!(kind, spawn::Kind::Team { .. });
+        return remote::spawn(app, tool, account.as_deref(), start, root, name, team);
+    }
     let mode = start.mode();
     // Before the hold: a first migration needs the account to itself (SEC-20).
     let shared = share_history(app, &tool.name, account.as_deref());
@@ -1188,7 +1230,12 @@ fn open_second(app: &mut App, tool: &str, account: &Option<String>) -> bool {
     let Ok(t) = find_tool(app, tool) else {
         return false;
     };
-    let modes = spawn::modes(&t);
+    // A server start offers New and Continue last only (R25).
+    let modes = if app.is_remote() {
+        spawn::remote_modes(&t)
+    } else {
+        spawn::modes(&t)
+    };
     if modes.len() < 2 {
         return false;
     }
@@ -1359,11 +1406,12 @@ fn restart(app: &mut App) {
     if s.switch.busy() {
         return;
     }
-    if !s.team {
+    let (team, serial) = (s.team, s.serial);
+    // An SSH workspace has no team copy: its tabs start again as plain sessions on the server.
+    if !team || app.is_remote() {
         restart_in(app, i, spawn::Kind::Ordinary);
         return;
     }
-    let serial = s.serial;
     if team_start::waits_for(app, serial) {
         app.info(app.t("team.already"));
         return;
@@ -1388,6 +1436,13 @@ pub(crate) fn restart_team(app: &mut App, serial: u64, dir: Result<&Path, String
 
 /// [`restart`] of session `i` as `kind`.
 fn restart_in(app: &mut App, i: usize, kind: spawn::Kind<'_>) {
+    // An SSH workspace starts it again on the server (AC-R15).
+    if app.is_remote() {
+        if app.ai.sessions.get(i).is_some_and(|s| !s.running()) {
+            remote::restart(app, i);
+        }
+        return;
+    }
     let Some(s) = app.ai.sessions.get_mut(i) else {
         return;
     };
@@ -1721,6 +1776,14 @@ fn account_busy(app: &App, name: &str) -> Option<String> {
 /// Delete on a picker row: a named account asks first ([`ask_remove_account`]); the tool's own
 /// config (the single row of a tool without accounts) stays.
 fn ask_remove_picked(app: &mut App) {
+    // The server's own login: no local account is listed or removed there (D36 Q4).
+    if app.is_remote() {
+        app.warn(crate::place::not_available(
+            app.lang(),
+            "AI accounts, usage and switching",
+        ));
+        return;
+    }
     let Some(p) = &app.ai.picker else {
         return;
     };
@@ -2097,6 +2160,26 @@ fn send(app: &mut App, bytes: &[u8]) {
 
 // ---- mouse ------------------------------------------------------------------------------------
 
+/// A left click on the tab bar's `hit`. The `±N` count opens the change review, which an SSH
+/// workspace refuses as it refuses `ai.changes` (SEC-R8: the review reads this disk).
+pub(crate) fn bar_action(app: &mut App, hit: BarHit) {
+    match hit {
+        BarHit::New => open_picker(app),
+        BarHit::Changes => {
+            if app.place_allows(crate::place_table::command("ai.changes")) {
+                review::open_list(app);
+            }
+        }
+        BarHit::Close(i) if i >= app.ai.sessions.len() => close_picker(app),
+        BarHit::Close(i) => close_asking(app, i),
+        BarHit::Tab(i) => {
+            app.ai.active = i;
+            app.ai.selection = None;
+            reveal(app);
+        }
+    }
+}
+
 /// What a click on the tab bar hits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BarHit {
@@ -2195,15 +2278,7 @@ pub fn handle_mouse(app: &mut App, ev: &MouseEvent) -> bool {
     if ev.row == area.y {
         if ev.kind == MK::Down(MB::Left) {
             match bar_hit(app, ev.column - area.x) {
-                Some(BarHit::New) => open_picker(app),
-                Some(BarHit::Changes) => review::open_list(app),
-                Some(BarHit::Close(i)) if i >= app.ai.sessions.len() => close_picker(app),
-                Some(BarHit::Close(i)) => close_asking(app, i),
-                Some(BarHit::Tab(i)) => {
-                    app.ai.active = i;
-                    app.ai.selection = None;
-                    reveal(app);
-                }
+                Some(hit) => bar_action(app, hit),
                 None => app.focus = Focus::Ai,
             }
         } else if ev.kind == MK::Down(MB::Right)
