@@ -18,6 +18,7 @@ pub mod frontend;
 pub mod git;
 pub mod i18n;
 pub mod monitor;
+pub mod orch;
 pub mod place;
 pub mod place_jobs;
 pub mod place_table;
