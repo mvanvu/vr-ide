@@ -721,6 +721,17 @@ common = "Đã điền phần chung: {names}"
 keys = "tab kế tiếp  shift+tab trước  enter chọn  esc quay lại {back}"
 files_in = "tệp trong {dir} (thư mục không gian làm việc của tệp đang mở)"
 
+[rexplorer]
+reading = "đang đọc…"
+link_not_opened = "{path} là liên kết trên máy chủ; cây thư mục không đi theo liên kết"
+delete_title = "Xóa vĩnh viễn trên {host}?"
+delete_ask = "Xóa {what} trên máy chủ? Không thể hoàn tác."
+delete_root_note = " (Chính thư mục không gian làm việc không bị xóa.)"
+delete_button = "Xóa vĩnh viễn"
+deleted = "đã xóa {list} trên {host}"
+not_deleted = "chưa xóa trên {host}: {errors}"
+missing_root = "cây thư mục: thư mục không gian làm việc {path} không còn; Gỡ thư mục sẽ bỏ nó khỏi không gian làm việc"
+
 # Terminals of an SSH workspace (R24).
 [remote_term]
 lost_long = " [đã kết thúc: mất kết nối] — Enter để chạy lại, {close_key} để đóng"
