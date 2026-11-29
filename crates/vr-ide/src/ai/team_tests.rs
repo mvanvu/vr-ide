@@ -935,6 +935,27 @@ fn given(running: &RunningDirs) -> Scan {
     Box::new(move || running)
 }
 
+/// [`cleanup_with`] repeated until a pass removed something (or 20 s went by). A pass that
+/// finds the team lock taken removes nothing, and a lock fd dropped just before can still be
+/// held for a moment by a child that another test thread forked and has not exec'd yet (its
+/// copy closes at the exec), so a test expecting a removal retries instead of assuming the
+/// lock is free the instant it was dropped.
+fn cleanup_until_removed(
+    state: &Path,
+    running: &RunningDirs,
+    current: &str,
+    alive: &dyn Fn(i32) -> bool,
+) -> Cleaned {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        let done = cleanup_with(state, given(running), current, now_secs(), alive);
+        if !done.removed.is_empty() || std::time::Instant::now() > deadline {
+            return done;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
 const OLD: &str = "0123456789abcdef";
 const OTHER: &str = "fedcba9876543210";
 
@@ -962,7 +983,7 @@ fn team_cleanup_removes_unused_old_dirs_and_keeps_used_and_current() {
         values: vec![used.into_os_string()],
         complete: true,
     };
-    let done = cleanup_with(s.path(), given(&running), SMALL_NAME, now_secs(), &|p| {
+    let done = cleanup_until_removed(s.path(), &running, SMALL_NAME, &|p| {
         p == std::process::id() as i32
     });
     let mut removed = done.removed.clone();
@@ -1149,9 +1170,7 @@ fn team_cleanup_skips_while_a_launch_holds_the_lock() {
     assert!(team_dir(s.path()).join(OLD).exists());
     assert!(team_dir(s.path()).join(SMALL_NAME).exists());
     drop(lock);
-    let done = cleanup_with(s.path(), given(&running), SMALL_NAME, now_secs(), &|_| {
-        false
-    });
+    let done = cleanup_until_removed(s.path(), &running, SMALL_NAME, &|_| false);
     assert_eq!(done.removed, vec![OLD.to_string()]);
     assert!(
         team_dir(s.path()).join(LOCK_NAME).exists(),
