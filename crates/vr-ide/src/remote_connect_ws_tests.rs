@@ -378,3 +378,51 @@ fn remote_connect_ws_tilde_user_is_refused() {
     assert!(palette_error(&w.app).is_some_and(|e| e.starts_with("~alice ")));
     assert_eq!(roots(&w.app), [PathBuf::from("/home/bob/proj")]);
 }
+
+// ---- quick pass: an AI add of a server link --------------------------------------------------
+
+/// The AI session's start was tried (the test world has no AI tool, so the start itself reports
+/// that); before this fix the wait never matched the resolved folder and nothing was said.
+fn ai_start_tried(app: &App) -> bool {
+    notices(app)
+        .iter()
+        .any(|n| n.starts_with("AI: ") && !n.starts_with("AI: Add Folder:"))
+}
+
+#[test]
+fn remote_connect_ws_ai_add_of_a_server_link_answered_late_starts_the_session() {
+    let mut w = remote_world();
+    std::os::unix::fs::symlink("other", w.srv.path().join("home/bob/link")).unwrap();
+    // The helper answers after the UI stopped waiting.
+    w.app.ws_job_wait = Duration::ZERO;
+    crate::ai::add_folder_picked(&mut w.app, "gemini".into(), None, "/home/bob/link".into());
+    settle(&mut w.app, "the added folder", |a| a.workspace.len() == 2);
+    assert_eq!(
+        roots(&w.app),
+        [
+            PathBuf::from("/home/bob/proj"),
+            PathBuf::from("/home/bob/other")
+        ],
+        "stored as the server resolved it"
+    );
+    assert!(ai_start_tried(&w.app), "{:?}", notices(&w.app));
+    assert!(w.app.ai.pending_add.is_none());
+}
+
+#[test]
+fn remote_connect_ws_ai_add_of_a_nested_server_link_starts_after_replace() {
+    let mut w = remote_world();
+    std::os::unix::fs::symlink("proj/src", w.srv.path().join("home/bob/srclink")).unwrap();
+    crate::ai::add_folder_picked(
+        &mut w.app,
+        "gemini".into(),
+        None,
+        "/home/bob/srclink".into(),
+    );
+    settle(&mut w.app, "the D31 question", |a| a.dialog.is_some());
+    assert!(!ai_start_tried(&w.app));
+    choose(&mut w.app, "Replace");
+    assert_eq!(roots(&w.app), [PathBuf::from("/home/bob/proj/src")]);
+    assert!(ai_start_tried(&w.app), "{:?}", notices(&w.app));
+    assert!(w.app.ai.pending_add.is_none());
+}

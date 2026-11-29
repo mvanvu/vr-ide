@@ -68,6 +68,9 @@ pub struct WsJob {
     /// The answer, kept while a dialog or the palette is open (applying it then would
     /// replace what the user is doing).
     held: Option<JobDone>,
+    /// A remote Add Folder: the server path asked for, so the path the helper resolved can be
+    /// matched to it when the answer comes late (an AI add waiting for its folder).
+    asked: Option<PathBuf>,
 }
 
 #[cfg(test)]
@@ -199,6 +202,7 @@ impl App {
                     what,
                     rx,
                     held: None,
+                    asked: None,
                 });
                 None
             }
@@ -230,11 +234,20 @@ impl App {
         if busy {
             return;
         }
-        let Some(done) = self.ws_job.take().and_then(|j| j.held) else {
+        let Some((done, asked)) = self
+            .ws_job
+            .take()
+            .and_then(|j| j.held.map(|d| (d, j.asked)))
+        else {
             return;
         };
         let result = match done {
-            JobDone::Add(r) => self.finish_add(r).map(|_| ()),
+            JobDone::Add(r) => {
+                if let (Some(asked), Ok(real)) = (&asked, &r) {
+                    crate::ai::folder_resolved(self, asked, real);
+                }
+                self.finish_add(r).map(|_| ())
+            }
             JobDone::Open(r) => self.finish_open(r),
         };
         if let Err(e) = result {
@@ -282,9 +295,21 @@ impl App {
         let done = self.run_ws_job(
             self.tf("ws.job_add_folder", &[("path", &path.display())]),
             move || JobDone::Add(open_server_root(&fs, &target)),
-        )?;
+        );
+        let Some(done) = done else {
+            // Still checked: the late answer is matched to this path (`drain_ws_job`).
+            if let Some(job) = &mut self.ws_job {
+                job.asked = Some(path.to_path_buf());
+            }
+            return None;
+        };
         match done {
-            JobDone::Add(r) => self.finish_add(r).transpose(),
+            JobDone::Add(r) => {
+                if let Ok(real) = &r {
+                    crate::ai::folder_resolved(self, path, real);
+                }
+                self.finish_add(r).transpose()
+            }
             JobDone::Open(_) => None,
         }
     }
