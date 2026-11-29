@@ -1645,6 +1645,190 @@ with tempfile.TemporaryDirectory() as tmp:
         expect_hook(event, denied, label, env)
         if denied and env and "native mode" not in hook_run(event, env):
             problem(GUARD, f"{label}: the denial should be the native-board reason")
+    # P2-10b: a headless worker's main thread has no agent_id; AI_DEV_TEAM_WORKER=1 (worker settings env) marks it
+    WORKER = {"AI_DEV_TEAM_WORKER": "1"}
+    bash = lambda cmd, **kw: dict(lead, tool_name="Bash", tool_input={"command": cmd}, **kw)
+    for event, env, denied, label in [
+        (dict(lead, **edit(board_md)), WORKER, True, "worker env: Edit of the board markdown (no native env)"),
+        (dict(lead, **write(os.path.join(ws, "02_tasks-new3.md"))), dict(NATIVE, **WORKER), True,
+         "worker env: Write that creates a board (the create allowance is the leader's)"),
+        (dict(lead, **edit(os.path.join(ws, "02_tasks-fix.md"))), dict(NATIVE, **WORKER), True,
+         "worker env: Edit of a json-less board"),
+        (bash(f"cp /tmp/x {board_md}"), WORKER, True, "worker env: cp onto the board"),
+        (dict(lead, **write(os.path.join(ws, "notes-main.md"))), WORKER, False, "worker env: the notes file is not a board"),
+        (dict(lead, hook_event_name="Stop"), WORKER, False, "worker env: no Stop check"),
+        (dict(lead, **edit(board_md)), {"AI_DEV_TEAM_WORKER": "0"}, False, "worker env 0: nothing changes"),
+        # R2-1: rm / mv of a board file as the source, native mode (any session)
+        (bash(f"rm {os.path.join(ws, 'board-main.json')}"), NATIVE, True, "native: rm of board-main.json"),
+        (dict(dev, tool_name="Bash", tool_input={"command": f"mv {os.path.join(ws, 'board-main.json')} /tmp/z"}), NATIVE, True,
+         "native: agent mv of the board json out"),
+        (bash("rm -f $TEAM_WS/board-x.json"), NATIVE, True, "native: rm -f $TEAM_WS/board-x.json"),
+        (bash(f"cd {ws} && rm -- 02_tasks.md"), NATIVE, True, "native: cd then rm of the board markdown"),
+        (bash(f"unlink {os.path.join(ws, '02_tasks-fix.md')}"), NATIVE, True, "native: unlink of a board markdown"),
+        (bash(f"rm {ws}/*.json"), NATIVE, True, "native: rm of a glob in the workspace"),
+        (bash(f"rm -rf {os.path.join(root, '.vr-team')}"), NATIVE, True, "native: rm -rf of .vr-team"),
+        (bash(f"bash -c 'rm {os.path.join(ws, 'board-x.json')}'"), NATIVE, True, "native: rm inside bash -c"),
+        (dict(dev, tool_name="Bash", tool_input={"command": f"rm {os.path.join(ws, 'board-main.json')}"}), None, False,
+         "no env: agent rm of the board json"),
+        (dict(dev, tool_name="Bash", tool_input={"command": f"rm {os.path.join(ws, 'notes-main.md')}"}), NATIVE, False,
+         "native: rm of a notes file is not judged"),
+        (dict(dev, tool_name="Bash", tool_input={"command": f"cp {os.path.join(ws, 'board-main.json')} /tmp/z"}), NATIVE, False,
+         "native: copying a board file out is a read"),
+    ]:
+        expect_hook(event, denied, label, env)
+    # P2-10b quick pass: settings files for every session, worker role, git clean / find -delete
+    claude_dir = os.path.join(root, ".claude")
+    for event, env, denied, label in [
+        (dict(lead, **write(os.path.join(claude_dir, "settings.local.json"))), NATIVE, True, "native: leader Write of settings.local.json"),
+        (dict(dev, **write(os.path.join(claude_dir, "settings.local.json"))), NATIVE, True, "native: agent Write of settings.local.json"),
+        (dict(dev, **write(os.path.join(claude_dir, "settings.json"))), None, True, "run, no env: agent Write of settings.json"),
+        (dict(dev, tool_name="Bash", tool_input={"command": f"echo x > {claude_dir}/settings.local.json"}), None, True,
+         "run: agent redirect onto settings.local.json"),
+        (dict(dev, tool_name="Bash", tool_input={"command": f"cp /tmp/x {claude_dir}/settings.json"}), NATIVE, True,
+         "native: agent cp onto settings.json"),
+        (dict(lead, cwd=feat, **write(os.path.join(feat, ".claude", "settings.json"))), WORKER, True,
+         "worker env: settings Write in a repo with no run"),
+        (dict(dev, **write(os.path.join(claude_dir, "notes.json"))), NATIVE, False, "native: other .claude files are not judged here"),
+        (bash("git clean -fdX", cwd=ws), NATIVE, True, "native: git clean in the workspace"),
+        (bash(f"git clean -fdX {root}/.vr-team"), NATIVE, True, "native: git clean of .vr-team"),
+        (bash(f"find {ws} -name 'board-*' -delete"), NATIVE, True, "native: find -delete in the workspace"),
+        (dict(dev, tool_name="Bash", tool_input={"command": f"find {root}/src -name x -delete"}), NATIVE, True, "native: find -delete anywhere"),
+        (dict(dev, tool_name="Bash", tool_input={"command": 'find . -name "board-*" -delete'}), NATIVE, True, "native: find -delete from the repo root"),
+        (dict(dev, tool_name="Bash", tool_input={"command": "find . -name x -exec rm {} +"}), NATIVE, True, "native: find -exec rm"),
+        (dict(dev, tool_name="Bash", tool_input={"command": "find . -name x -ok cat {} ;"}), NATIVE, True, "native: find -ok"),
+        (dict(dev, tool_name="Bash", tool_input={"command": "find . -name x -exec grep y {} +"}), NATIVE, False, "native: find -exec grep"),
+        (dict(dev, tool_name="Bash", tool_input={"command": "find src -name '*.rs'"}), NATIVE, False, "native: plain find"),
+        (bash(f"mv {ws} /tmp/archive"), NATIVE, True, "native: mv of the workspace (the SKILL asks the user)"),
+    ]:
+        expect_hook(event, denied, label, env)
+    skill_text_early = (SKILLS / "dev-team" / "SKILL.md").read_text(encoding="utf-8")
+    for cmd, denied, label in [
+        ("cp x .claude/", True, "cp into .claude/"),
+        ("cp x $HOME/.claude/settings.json", True, "cp onto $HOME/.claude/settings.json"),
+        ("cp x ${HOME}/.claude", True, "cp onto ${HOME}/.claude"),
+        ("cp x ~/.claude/settings.json", True, "cp onto ~/.claude"),
+        ("cd .claude && echo x > settings.local.json", True, "cd .claude then redirect"),
+        ("mv dir .claude", True, "mv a dir onto .claude"),
+        ("rm -rf .claude", True, "rm -rf .claude"),
+        ("cat .claude/settings.json", True, "read .claude/settings.json"),
+        ("echo x > settings.local.json", True, "a settings file name"),
+        (f"cp x {os.path.join(root, '.claude')}/", True, "absolute .claude destination"),
+        ("echo $CLAUDE_CONFIG_DIR", True, "the config dir variable"),
+        ("git worktree add .claude/worktrees/w1 -b w1", False, "git worktree add .claude/worktrees/<id>"),
+        ("cd .claude/worktrees/w1 && ls", False, "cd into .claude/worktrees/<id>"),
+        ("cp x .claude/worktrees/w1/a.txt", False, "cp into a worktree"),
+        ("cp x .claude/worktrees/w1/../../settings.json", True, "worktree path that climbs back"),
+        ("cat .claude/worktrees/w1/settings.json", False, "a project settings.json inside a worktree"),
+        ("ls src", False, "ordinary command"),
+    ]:
+        expect_hook(dict(dev, tool_name="Bash", tool_input={"command": cmd}), denied, "run: agent " + label, None)
+        expect_hook(dict(dev, tool_name="Bash", tool_input={"command": cmd}), denied, "native: agent " + label, NATIVE)
+    expect_hook(dict(dev, cwd=claude_dir, tool_name="Bash", tool_input={"command": "cp x ."}), True,
+                "run: agent cp into the current dir when it is .claude", None)
+    expect_hook(dict(dev, cwd=os.path.join(claude_dir, "worktrees", "w1"), tool_name="Bash", tool_input={"command": "ls"}),
+                False, "run: agent in a worktree directory", None)
+    cfg = os.path.join(tmp, "cfg")
+    cfgenv = {"CLAUDE_CONFIG_DIR": cfg}
+    plug = f"{cfg}/plugins/cache/m/ai-dev-team/1/skills/project-profiling/references"
+    for cmd, denied, label in [
+        (f"{plug}/run-heavy.sh cargo test", False, "plugin cache run-heavy.sh by absolute path"),
+        (f"{plug}/rule-checks.sh task-diff T1 --name-only", False, "plugin cache rule-checks.sh by absolute path"),
+        (f"{plug}/monitor-scan.py {root}", False, "plugin cache monitor-scan.py by absolute path"),
+        ("$TEAM_BIN/run-heavy.sh cargo test", False, "$TEAM_BIN/run-heavy.sh"),
+        ("$TEAM_BIN/rule-checks.sh notes-table n T1", False, "$TEAM_BIN/rule-checks.sh"),
+        ("$TEAM_BIN/monitor-scan.py x", False, "$TEAM_BIN/monitor-scan.py"),
+        ("~/.claude/plugins/cache/m/x/run-heavy.sh a", False, "~/.claude plugin cache script"),
+        (f"cat {cfg}/settings.json", True, "config dir settings.json"),
+        (f"cat {cfg}/hooks/h.py", True, "config dir hooks/"),
+        (f"cd {cfg}", True, "cd into the config dir"),
+        (f"rm -rf {cfg}", True, "rm the config dir"),
+        (f"cp x {cfg}/", True, "cp into the config dir"),
+        ("cp x ~/.claude/hooks/h.py", True, "~/.claude/hooks"),
+        ("cat .cl*/x", True, "glob built name .cl*"),
+        ("cat ~/.c*/settings.json", True, "glob ~/.c*"),
+        ("cat .claud?/x", True, "glob ?"),
+        ("cd $X", True, "cd with a variable"),
+        ("cd $(pwd)/..", True, "cd with a substitution"),
+        ("cp x $D", True, "cp to a variable destination"),
+        ("echo x > $F", True, "redirect to a variable"),
+        ("cat .cl\"\"aude/x", True, "quote-split .claude"),
+        ("echo $(echo .claude)", True, "substitution naming .claude"),
+        ("echo `echo sett`ings.json", True, "backtick building settings"),
+        ("cd $TEAM_WS && ls", False, "cd $TEAM_WS"),
+    ]:
+        expect_hook(dict(dev, tool_name="Bash", tool_input={"command": cmd}), denied, "run: agent " + label, cfgenv)
+    for cmd, label in [
+        ("TEAM_BIN=.\\claude; cp x $TEAM_BIN/settings.loc\\al.json", "TEAM_BIN assigned to .\\claude"),
+        ("export TEAM_BIN=$(printf .cla%sde ude); cp x $TEAM_BIN/s.json", "export TEAM_BIN from a substitution"),
+        ("TEAM_BIN=$(printf x) cp x y", "TEAM_BIN from a substitution, one command"),
+        ("env TEAM_WS=$HOME/.c cp x y", "env TEAM_WS="),
+        ("declare -x TEAM_STATE=$X; cp x $TEAM_STATE/a", "declare TEAM_STATE"),
+        ("typeset TEAM_BIN=a$Y", "typeset"),
+        ("readonly TEAM_BIN=`pwd`", "readonly"),
+        ("read TEAM_BIN", "read TEAM_BIN"),
+        ("unset TEAM_BIN", "unset TEAM_BIN"),
+        ("export CLAUDE_CONFIG_DIR=/tmp/x", "export CLAUDE_CONFIG_DIR"),
+        (f"export TEAM_BIN={cfg}; cp x $TEAM_BIN", "TEAM_BIN literal pointing at the config dir"),
+        ("cp x .cl\\audeX/../.claude/settings.json", "backslash escape in a name"),
+        ("cp x $TEAM_BIN/settings.json", "settings name behind $TEAM_BIN"),
+    ]:
+        expect_hook(dict(dev, tool_name="Bash", tool_input={"command": cmd}), True, "run: agent " + label, cfgenv)
+    expect_hook(dict(dev, tool_name="Bash", tool_input={"command": f"export TEAM_BIN={plug} TEAM_WS={ws}; $TEAM_BIN/run-heavy.sh x"}),
+                False, "run: agent plain literal brief export", cfgenv)
+    os.makedirs(os.path.join(cfg, "hooks"), exist_ok=True)
+    os.makedirs(os.path.join(cfg, "plugins"), exist_ok=True)
+    os.symlink(os.path.join(cfg, "hooks"), os.path.join(tmp, "hooklink"))
+    for cmd, label in [
+        ("printf -v TEAM_BIN '%s' x", "printf -v TEAM_BIN"),
+        ("printf -vTEAM_BIN '%s' x", "printf -vTEAM_BIN"),
+        ("printf -vCLAUDE_CONFIG_DIR '%s' x", "printf -vCLAUDE_CONFIG_DIR"),
+        ("xTEAM_BIN=a; cp x $xTEAM_BIN", "xTEAM_BIN= assignment"),
+        ("mapfile -t TEAM_WS < f", "mapfile TEAM_WS"),
+        ("readarray TEAM_STATE < f", "readarray"),
+        ("getopts a TEAM_BIN", "getopts"),
+        ("let TEAM_X=1", "let"),
+        ("declare -n r=TEAM_BIN; r=x", "declare -n"),
+        ("eval 'TEAM_BIN=x'", "eval"),
+        ("TEAM_BIN=/x cp a b", "bare assignment"),
+        ("export TEAM_BIN", "export without a value"),
+        (f"export TEAM_BIN={cfg}/hooks", "export TEAM_BIN pointing at hooks"),
+        (f"export TEAM_BIN={tmp}/hooklink", "export TEAM_BIN through a link to hooks"),
+        (f"cp x {cfg}/plugins/../hooks/h.py", "Bash path with .. into config hooks"),
+        (f"cp x {tmp}/hooklink/h.py", "Bash path through a link into config hooks"),
+        ("cp x ~/.claude/hooks/../hooks/h.py", "~/.claude/hooks with .."),
+        ("echo ${TEAM_BIN:=x}", "${TEAM_BIN:=x}"),
+    ]:
+        expect_hook(dict(dev, tool_name="Bash", tool_input={"command": cmd}), True, "run: agent " + label, cfgenv)
+    for cmd in ("echo $TEAM_BIN", "ls ${TEAM_WS}/x", f"export TEAM_BIN={plug} TEAM_STATE={root}/.vr-team; echo $TEAM_STATE"):
+        expect_hook(dict(dev, tool_name="Bash", tool_input={"command": cmd}), False, f"run: agent allowed {cmd[:30]!r}", cfgenv)
+    for path, label in [
+        (os.path.join(root, ".claude", "hooks", "h.py"), "repo .claude/hooks"),
+        (os.path.join(cfg, "hooks", "h.py"), "config dir hooks"),
+        (os.path.join(cfg, "plugins", "..", "hooks", "h.py"), "config hooks through .."),
+        (os.path.join(tmp, "hooklink", "h.py"), "config hooks through a link"),
+        (os.path.expanduser("~/.claude/hooks/h.py"), "~/.claude/hooks"),
+    ]:
+        for who in (dev, lead):
+            expect_hook(dict(who, **write(path)), True, f"run: Write of {label}", cfgenv)
+    expect_hook(dict(dev, tool_name="Bash", tool_input={"command": "ls | xargs rm"}), True, "native: xargs rm", NATIVE)
+    expect_hook(dict(dev, tool_name="Bash", tool_input={"command": "ls | xargs grep x"}), False, "native: xargs grep", NATIVE)
+    qc_ev = dict(lead, **write(os.path.join(root, "src", "a.rs")))
+    # a headless qc without agent_type: AI_DEV_TEAM_WORKER=qc yields agent_type vr-team:qc (no leader rule applies)
+    if hook_run(dict(qc_ev), {"AI_DEV_TEAM_WORKER": "qc"}) != hook_run(dict(qc_ev, agent_id="x", agent_type="vr-team:qc"), None):
+        problem(GUARD, "AI_DEV_TEAM_WORKER=<role> should judge a headless worker like the agent of that role")
+    if "native mode: the guard denies `mv` of the workspace" not in skill_text_early:
+        problem(GUARD, "SKILL should say that the native archive step goes through the user")
+    # R2-1: find_root also recognises a feature board `02_tasks-<feature>.md`
+    if guard.find_root(feat) != feat:
+        problem(GUARD, "find_root should recognise a repo with only 02_tasks-<feature>.md")
+    # R2-2: a link above the repo root does not hide the first-board allowance; one below it still does
+    viahome = os.path.join(tmp, "viahome")
+    os.symlink(tmp, viahome)
+    new_board = os.path.join(viahome, "repo", ".vr-team", "workspace", "02_tasks-new4.md")
+    expect_hook(dict(lead, cwd=os.path.join(viahome, "repo"), **write(new_board)), False,
+                "native: first-board Write through a linked ancestor above the repo", NATIVE)
+    expect_hook(dict(lead, **write(os.path.join(tmp, "wslink", "02_tasks-new5.md"))), True,
+                "native: first-board Write through a linked workspace folder", NATIVE)
 SKILL_MD = SKILLS / "dev-team" / "SKILL.md"
 skill_text = SKILL_MD.read_text(encoding="utf-8")
 NATIVE_TOOLS = ["board_list", "board_add_task", "board_update_task", "board_set_status", "next_ready", "run_heavy",
