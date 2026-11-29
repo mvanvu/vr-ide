@@ -273,6 +273,8 @@ pub struct AiPanel {
     selecting: bool,
     /// The program got a mouse press; drags and the release go to it until that release.
     captured: bool,
+    /// The scroll bar is being dragged.
+    bar_drag: bool,
     /// The separator is being dragged.
     resizing: bool,
     /// `state_dir()/ai`, where sessions keep earlier versions (D8); `None`: changes are not
@@ -357,6 +359,7 @@ impl AiPanel {
             reported: None,
             selecting: false,
             captured: false,
+            bar_drag: false,
             resizing: false,
             changes_dir: None,
             changes_total: Arc::default(),
@@ -1814,8 +1817,9 @@ pub fn fit(app: &mut App, grid: Rect) {
     }
     for s in &app.ai.sessions {
         let reserved = crate::ui::ai_view::reserved_rows(app, s, grid);
-        s.tab
-            .resize(grid.width, grid.height - reserved, app.cell_px);
+        let width =
+            grid.width - u16::from(crate::ui::ai_view::bar_rect(s, grid, reserved).is_some());
+        s.tab.resize(width, grid.height - reserved, app.cell_px);
     }
 }
 
@@ -2085,6 +2089,19 @@ pub fn handle_mouse(app: &mut App, ev: &MouseEvent) -> bool {
         area.width,
         area.height.saturating_sub(1 + list_rows),
     );
+    if app.ai.bar_drag {
+        let bar = app.ai.active_session().and_then(|s| {
+            let reserved = crate::ui::ai_view::reserved_rows(app, s, grid_area);
+            crate::ui::ai_view::bar_rect(s, grid_area, reserved)
+        });
+        match (ev.kind, bar) {
+            (MK::Drag(MB::Left), Some(bar)) => bar_scroll_to(app, bar, ev.row),
+            (MK::Up(MB::Left), _) | (_, None) => app.ai.bar_drag = false,
+            _ => {}
+        }
+        app.dirty = true;
+        return true;
+    }
     if matches!(ev.kind, MK::Down(_)) {
         app.ai.captured = false;
     }
@@ -2166,6 +2183,35 @@ pub fn handle_mouse(app: &mut App, ev: &MouseEvent) -> bool {
         }
         return true;
     }
+    let bar = app.ai.active_session().and_then(|s| {
+        let reserved = crate::ui::ai_view::reserved_rows(app, s, grid_area);
+        crate::ui::ai_view::bar_rect(s, grid_area, reserved)
+    });
+    if let Some(bar) = bar
+        && ev.column == bar.x
+        && ev.row >= bar.y
+        && ev.row < bar.y + bar.height
+    {
+        match ev.kind {
+            MK::Down(MB::Left) => {
+                app.ai.bar_drag = true;
+                bar_scroll_to(app, bar, ev.row);
+            }
+            MK::ScrollUp | MK::ScrollDown => {
+                let lines = WHEEL_LINES as isize;
+                if let Some(s) = app.ai.active_session_mut() {
+                    s.tab.scroll_by(if ev.kind == MK::ScrollUp {
+                        lines
+                    } else {
+                        -lines
+                    });
+                }
+            }
+            _ => {}
+        }
+        app.ai.selection = None;
+        return true;
+    }
     let Some(s) = app.ai.active_session_mut() else {
         return true;
     };
@@ -2210,6 +2256,16 @@ pub fn handle_mouse(app: &mut App, ev: &MouseEvent) -> bool {
         _ => {}
     }
     true
+}
+
+/// Scrolls the active session so the scroll bar's thumb sits at screen row `row`.
+fn bar_scroll_to(app: &mut App, bar: Rect, row: u16) {
+    let Some(s) = app.ai.active_session_mut() else {
+        return;
+    };
+    let rel = row.clamp(bar.y, bar.y + bar.height - 1) - bar.y;
+    let want = crate::ui::scrollbar::scroll_at(bar.height, s.tab.grid.scrollback_len, rel);
+    s.tab.scroll_by(want as isize - s.tab.scroll as isize);
 }
 
 fn bar_hit(app: &App, x: u16) -> Option<BarHit> {

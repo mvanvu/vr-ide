@@ -12,6 +12,7 @@ pub mod layout;
 pub mod palette;
 pub mod remote_view;
 pub mod safe_text;
+pub mod scrollbar;
 pub mod search_panel;
 pub mod ssh_view;
 pub mod status_bar;

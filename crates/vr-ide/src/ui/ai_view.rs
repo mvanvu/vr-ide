@@ -67,6 +67,14 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App, theme: &Theme) {
         height: grid.height - reserved,
         ..grid
     };
+    let bar = bar_rect(s, grid, reserved);
+    let cells = Rect {
+        width: cells.width - u16::from(bar.is_some()),
+        ..cells
+    };
+    if let Some(bar) = bar {
+        crate::ui::scrollbar::render(buf, bar, s.tab.grid.scrollback_len, s.tab.scroll, theme);
+    }
     let cursor =
         crate::ui::terminal_view::render_cells(buf, cells, Some(&s.tab), app.ai.selection, theme);
     let exited = exited_lines(app, s, grid.width);
@@ -231,6 +239,16 @@ pub(crate) fn exited_lines(app: &App, s: &ai::AiSession, width: u16) -> Vec<Stri
         &format!("[exited {code}] enter: start again{again}"),
         usize::from(width),
     )
+}
+
+/// The scroll bar's column at the right edge of the session's grid when there is history to
+/// scroll through (none on the alternate screen, which has no scrollback of its own). The
+/// program's PTY is one column narrower while it shows (`ai::fit`), so nothing wraps wrongly.
+pub(crate) fn bar_rect(s: &ai::AiSession, grid: Rect, reserved: u16) -> Option<Rect> {
+    let height = grid.height.saturating_sub(reserved);
+    let on = s.tab.grid.scrollback_len > 0 && !s.tab.grid.modes.alt_screen;
+    (on && grid.width >= 3 && height >= 2)
+        .then(|| Rect::new(grid.x + grid.width - 1, grid.y, 1, height))
 }
 
 /// Rows kept below an exited session's grid for its exited line (D15), so the line covers
