@@ -47,6 +47,28 @@ pub const SUMMARY_CHARS: usize = 200;
 /// Summaries a [`Tracker`] keeps.
 pub const RECENT: usize = 20;
 
+/// What one feed line of the Agent view shows (P2-13).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FeedKind {
+    /// Assistant text.
+    Text,
+    /// A tool call, as one line.
+    Tool,
+    /// A tool result.
+    Result,
+    /// An error: an API error, a failed tool result, a failed outcome, an unreadable line.
+    Error,
+    /// Anything else (init, thinking, rate limit, system, unknown).
+    Other,
+}
+
+/// One display-safe line of a worker's feed (every text field went through [`display_line`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Feed {
+    pub kind: FeedKind,
+    pub text: String,
+}
+
 /// One stream-json line.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
@@ -386,6 +408,64 @@ fn first_text(m: &Message) -> String {
 }
 
 impl Event {
+    /// The feed lines of this event, display-safe, at most [`SUMMARY_CHARS`] characters each.
+    pub fn feed(&self) -> Vec<Feed> {
+        let line = |kind, s: String| Feed {
+            kind,
+            text: display_line(&s, SUMMARY_CHARS),
+        };
+        let mut out = Vec::new();
+        match self {
+            Event::Init(i) => out.push(line(FeedKind::Other, format!("init {}", i.model))),
+            Event::Assistant(m) | Event::User(m) => {
+                if let Some(e) = &m.error {
+                    out.push(line(FeedKind::Error, format!("error {e}")));
+                }
+                for b in &m.blocks {
+                    match b {
+                        Block::Text(t) => out.push(line(FeedKind::Text, t.clone())),
+                        Block::Thinking(_) => out.push(line(FeedKind::Other, "(thinking)".into())),
+                        Block::ToolUse { name, input, .. } => {
+                            let input = clip(&input.to_string(), 256);
+                            out.push(line(FeedKind::Tool, format!("{name} {input}")));
+                        }
+                        Block::ToolResult { text, is_error, .. } => {
+                            let kind = if *is_error {
+                                FeedKind::Error
+                            } else {
+                                FeedKind::Result
+                            };
+                            out.push(line(kind, clip(text, 256)));
+                        }
+                        Block::Other(k) => out.push(line(FeedKind::Other, format!("({k})"))),
+                    }
+                }
+            }
+            Event::Result(o) => {
+                let kind = if o.is_error {
+                    FeedKind::Error
+                } else {
+                    FeedKind::Result
+                };
+                out.push(line(
+                    kind,
+                    format!("{}: {}", o.subtype, clip(&o.result, 256)),
+                ));
+            }
+            Event::RateLimit(r) => {
+                out.push(line(FeedKind::Other, format!("rate limit {}", r.status)))
+            }
+            Event::System { subtype, .. } => {
+                out.push(line(FeedKind::Other, format!("system {subtype}")))
+            }
+            Event::Unknown { kind, .. } => out.push(line(FeedKind::Other, format!("event {kind}"))),
+            Event::Invalid(why) => {
+                out.push(line(FeedKind::Error, format!("unreadable line: {why}")))
+            }
+        }
+        out
+    }
+
     /// One display-safe line of at most [`SUMMARY_CHARS`] characters.
     pub fn summary(&self) -> String {
         let s = match self {
@@ -573,6 +653,7 @@ pub struct Tracker {
     pub tool_uses: u64,
     pub invalid: u64,
     recent: VecDeque<String>,
+    feed: VecDeque<Feed>,
 }
 
 impl Tracker {
@@ -588,6 +669,7 @@ impl Tracker {
             tool_uses: 0,
             invalid: 0,
             recent: VecDeque::new(),
+            feed: VecDeque::new(),
         }
     }
 
@@ -602,6 +684,12 @@ impl Tracker {
             self.recent.pop_front();
         }
         self.recent.push_back(ev.summary());
+        for f in ev.feed() {
+            if self.feed.len() == RECENT {
+                self.feed.pop_front();
+            }
+            self.feed.push_back(f);
+        }
         match &ev {
             Event::Init(i) => {
                 if let Err(why) = check_agent(i, &self.want_agent)
@@ -640,6 +728,11 @@ impl Tracker {
             out.push(Signal::Result(o));
         }
         out
+    }
+
+    /// The last [`RECENT`] typed feed lines, oldest first (display-safe).
+    pub fn feed(&self) -> Vec<Feed> {
+        self.feed.iter().cloned().collect()
     }
 
     /// The last [`RECENT`] event summaries, oldest first (display-safe).

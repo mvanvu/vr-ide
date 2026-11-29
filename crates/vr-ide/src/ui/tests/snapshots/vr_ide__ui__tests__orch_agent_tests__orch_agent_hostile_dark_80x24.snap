@@ -1,0 +1,28 @@
+---
+source: crates/vr-ide/src/ui/tests/orch_agent_tests.rs
+expression: t.backend()
+---
+" /home/user/DEV/vr-ide                          │ AI                            "
+" vr-ide v0.1.0                                  │ Agent 1/1                     "
+" Thứ tư 01/01/2025  ÂL 2/12/2024                │ state running  role developer "
+"  + AI session   ctrl+f12                       │ model m^[[2J<U+202E>          "
+" CPU                                          — │ event  init claude-opus-4-1-2…"
+" RAM ░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░ —    — │ say    clear^[[2J^[[H then <U…"
+" DSK ░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░ —    — │ tool   Bash^[[31m {"command":…"
+" ctrl+p  Go to file                             │ result out^[[1A^[[2Kgone^@nul "
+" f1      Command palette                        │ event  system weird^[[5m      "
+" ctrl+e  Explorer                               │ event  event kind^[[2J        "
+" ctrl+o  Open file                              │ result success: You've hit yo…"
+" ctrl+`  Terminal                               │                               "
+" f12     AI panel                               │                               "
+" ctrl+q  Quit                                   │                               "
+"                                                │                               "
+"                                                │                               "
+"                                                │                               "
+"                                                │                               "
+"                                                │                               "
+"                                                │                               "
+"                                                │                               "
+"                                                │                               "
+"                                                │ cost $0.0421 · in 4200 out 95…"
+" AI  no session                                                        f12 hide "
