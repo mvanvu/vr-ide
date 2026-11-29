@@ -23,7 +23,7 @@ use crate::slash_tests::{input, key, notices, set_input_and_enter, slash, titles
 
 /// A file system that says it is the server's; the calls themselves are the local ones (the
 /// fence is never armed in unit tests, see `place::FENCE_ENABLED`).
-struct ServerFs(LocalFs);
+pub(crate) struct ServerFs(pub(crate) LocalFs);
 
 impl WorkspaceFs for ServerFs {
     fn kind(&self) -> PlaceKind {
@@ -101,7 +101,7 @@ fn remote_app(root: &Path) -> (App, Server) {
 }
 
 fn refused(feature: &str) -> String {
-    place::not_available(feature)
+    place::not_available(crate::i18n::Lang::En, feature)
 }
 
 // ---- the table ------------------------------------------------------------------------------

@@ -58,6 +58,8 @@ pub enum WorkspaceError {
     /// A workspace keeps at least one root.
     LastRoot,
     UnknownRoot,
+    /// Nothing was given to open: no path, or none that could be taken.
+    NoFolder,
     /// A workspace file could not be read or written.
     File(String),
     /// The folder's path is not valid UTF-8: workspace files and the recent list (TOML)
@@ -90,6 +92,7 @@ impl fmt::Display for WorkspaceError {
             ),
             Self::LastRoot => write!(f, "the last folder of the workspace cannot be removed"),
             Self::UnknownRoot => write!(f, "that folder is no longer in the workspace"),
+            Self::NoFolder => write!(f, "no folder to open"),
             Self::File(m) => f.write_str(m),
             Self::NotUtf8(p) => write!(
                 f,
@@ -100,6 +103,40 @@ impl fmt::Display for WorkspaceError {
             Self::NotAWorkspace(p) => {
                 write!(f, "{} is not a folder or a .vr-workspace file", p.display())
             }
+        }
+    }
+}
+
+impl WorkspaceError {
+    /// The text shown in the UI, in `lang`; `Display` stays English for logs.
+    pub fn message(&self, lang: crate::i18n::Lang) -> String {
+        use crate::i18n::tf;
+        match self {
+            Self::NotFound(p) => tf(lang, "wserr.not_found", &[("path", &p.display())]),
+            Self::NotADirectory(p) => tf(lang, "wserr.not_dir", &[("path", &p.display())]),
+            Self::Io(p, e) => tf(lang, "wserr.io", &[("path", &p.display()), ("error", e)]),
+            Self::Duplicate { path, root } => tf(
+                lang,
+                "wserr.duplicate",
+                &[("path", &path.display()), ("root", root)],
+            ),
+            Self::Nested { path, root } => tf(
+                lang,
+                "wserr.nested",
+                &[("path", &path.display()), ("root", root)],
+            ),
+            Self::Contains { path, root } => tf(
+                lang,
+                "wserr.contains",
+                &[("path", &path.display()), ("root", root)],
+            ),
+            Self::LastRoot => tf(lang, "wserr.last_root", &[]),
+            Self::UnknownRoot => tf(lang, "wserr.unknown_root", &[]),
+            Self::NoFolder => tf(lang, "wserr.no_folder", &[]),
+            Self::File(m) => m.clone(),
+            Self::NotUtf8(p) => tf(lang, "wserr.not_utf8", &[("path", &p.display())]),
+            Self::Private(p) => tf(lang, "wserr.private", &[("path", &p.display())]),
+            Self::NotAWorkspace(p) => tf(lang, "wserr.not_workspace", &[("path", &p.display())]),
         }
     }
 }
@@ -157,7 +194,7 @@ impl Workspace {
                 }
             }
         }
-        let ws = ws.ok_or_else(|| WorkspaceError::File("no folder to open".to_string()))?;
+        let ws = ws.ok_or(WorkspaceError::NoFolder)?;
         Ok((ws, refused))
     }
 
@@ -376,9 +413,19 @@ impl Workspace {
     /// a root, and only up to the first one found; callers act on it (a terminal spawn, a
     /// typed path), never a frame. `None` only while the workspace has no folder.
     pub fn active_root(&self, active_file: Option<&Path>) -> Option<&Root> {
+        self.active_root_by(active_file, Root::missing)
+    }
+
+    /// [`Workspace::active_root`] with `missing` telling which roots are gone (a remote window
+    /// asks the server's last answer instead of this disk).
+    pub fn active_root_by(
+        &self,
+        active_file: Option<&Path>,
+        missing: impl Fn(&Root) -> bool,
+    ) -> Option<&Root> {
         active_file
             .and_then(|p| self.root_of(p))
-            .or_else(|| self.roots.iter().find(|r| !r.missing()))
+            .or_else(|| self.roots.iter().find(|r| !missing(r)))
             .or_else(|| self.primary())
     }
 

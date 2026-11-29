@@ -110,7 +110,7 @@ fn an_empty_window_draws_the_welcome_screen_and_an_empty_explorer() {
     for (w, h) in SIZES {
         let s = screen(&mut app, w, h);
         assert!(
-            s.contains(crate::ui::explorer::NO_FOLDER_HINT),
+            s.contains(crate::i18n::t(crate::i18n::Lang::En, "welcome.no_folder")),
             "{w}x{h}:\n{s}"
         );
     }
@@ -599,7 +599,10 @@ fn the_first_folder_fills_the_explorer_and_the_recent_list() {
     );
     let s = screen(&mut app, 80, 24);
     assert!(s.contains("a.txt"), "{s}");
-    assert!(!s.contains(crate::ui::explorer::NO_FOLDER_HINT), "{s}");
+    assert!(
+        !s.contains(crate::i18n::t(crate::i18n::Lang::En, "welcome.no_folder")),
+        "{s}"
+    );
     close(app);
 }
 

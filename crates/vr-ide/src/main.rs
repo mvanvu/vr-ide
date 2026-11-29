@@ -101,7 +101,7 @@ fn main() -> Result<()> {
     }
     app.report_config(warnings);
     for n in notices {
-        app.warn(n);
+        app.warn(n.message(app.lang()));
     }
     app.start_watcher();
     if let Some(restore) = restore {

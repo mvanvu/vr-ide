@@ -15,8 +15,10 @@ pub mod event_loop;
 pub mod folder_picker;
 pub mod frontend;
 pub mod git;
+pub mod i18n;
 pub mod monitor;
 pub mod place;
+pub mod place_jobs;
 pub mod place_table;
 mod recent_files;
 pub mod recovery;
@@ -65,13 +67,27 @@ mod find_tests;
 #[cfg(test)]
 mod git_tests;
 #[cfg(test)]
+mod i18n_tests;
+#[cfg(test)]
 mod language_snapshot_tests;
 #[cfg(test)]
 mod mode_tests;
 #[cfg(test)]
 mod nested_add_tests;
 #[cfg(test)]
+mod place_audit_tests;
+#[cfg(test)]
 mod place_tests;
+#[cfg(test)]
+mod remote_explorer_tests;
+#[cfg(test)]
+mod remote_file_tests;
+#[cfg(test)]
+mod remote_git_tests;
+#[cfg(test)]
+mod remote_search_tests;
+#[cfg(test)]
+mod remote_terminal_tests;
 #[cfg(test)]
 mod search_tests;
 #[cfg(test)]

@@ -44,8 +44,9 @@ pub fn render_with(frame: &mut Frame, app: &mut App, theme: &Theme) {
         if app.palette.is_some() {
             palette::render(frame, area, app, theme);
         }
+        let lang = app.lang();
         if let Some((p, _)) = &mut app.folder_picker {
-            folder_picker::render(frame, area, p, theme);
+            folder_picker::render(frame, area, p, theme, lang);
         }
         remote_view::render(frame, area, app, theme);
         app.syntax.frame_drawn();
@@ -107,13 +108,14 @@ pub fn render_with(frame: &mut Frame, app: &mut App, theme: &Theme) {
     if app.palette.is_some() {
         palette::render(frame, area, app, theme);
     }
+    let lang = app.lang();
     if let Some((p, _)) = &mut app.folder_picker {
-        folder_picker::render(frame, area, p, theme);
+        folder_picker::render(frame, area, p, theme, lang);
     }
     // The connect progress sits under a dialog it asks (root confirmation).
     remote_view::render(frame, area, app, theme);
     if let Some(d) = &mut app.dialog {
-        d.widget.render(frame, area, theme);
+        d.widget.render(frame, area, theme, lang);
     }
     // A query cut by its budget drew partial colours: one more frame (D162).
     app.syntax.frame_drawn();
@@ -135,6 +137,7 @@ mod tests {
 
     mod ai_changes_view_tests;
     mod ai_view_tests;
+    mod i18n_view_tests;
     mod palette_detail;
     mod preview;
     mod welcome_tests;

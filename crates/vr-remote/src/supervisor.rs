@@ -1,1 +1,599 @@
-//! Connection supervisor (reconnect state table).
+//! Connection supervisor (R21): reconnect after a drop with a fresh helper, fenced to the same
+//! host and folders.
+//!
+//! States: `Connected → Stalled → Reconnecting { n }` with the waits of [`BACKOFF`] (10 tries,
+//! SEC-R17), then `Connected` or `Failed`. The supervisor never connects on its own: it starts
+//! only after a drop of a connection the user made in this run, and re-runs only that connect's
+//! endpoint and options (the [`Connector`] holds them). Each try:
+//!
+//! 1. the ssh master is checked; gone → `LoginNeeded`, once per cycle (vr-ide opens the login tab);
+//! 2. a fresh helper is launched (D32: never a reattach), with at most one reinstall per cycle;
+//! 3. the fence (SEC-R16): `Welcome.install_id` and `uid` must equal the first connection's, and
+//!    every open folder re-opened on the new helper must answer the same path and `(dev, ino)`.
+//!    A mismatch ends in `Failed(DifferentServer | DifferentFolder)`: the new session is closed
+//!    and nothing more is sent. Until the fence passed the new session is not installed in the
+//!    [`Remote`], so no save, watch or PTY start can reach it;
+//! 4. the session is installed; watches are re-armed, every known file's token is re-checked
+//!    (`FilesChanged`), saves whose answer was lost are re-sent with their own save id and bytes
+//!    (SEC-R15), and `Reconnected` is emitted.
+//!
+//! `PtysLost(n)` is emitted by the [`Remote`] itself at the drop, from the session's state report
+//! (the same moment every PTY link ends with `ConnectionLost`), so it always comes before
+//! `Reconnected`.
+
+use std::ffi::OsString;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use vr_core::DocError;
+use vr_proto::msg::{Request, Response};
+
+use crate::builds::{self, CompiledBuild, HelperFile};
+use crate::error::{ConnectError, RemoteError};
+use crate::fs::{RemoteFs, RootInfo};
+use crate::remote::{FailReason, HostInfo, LinkState, Remote, RemoteEvent};
+use crate::session::Session;
+use crate::ssh::argv::SshEndpoint;
+use crate::ssh::control::ControlMaster;
+use crate::ssh::install::{self, ConnectOptions};
+
+/// Wait before each reconnect try (SEC-R17); its length is the number of tries.
+pub const BACKOFF: [Duration; 10] = [
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+    Duration::from_secs(8),
+    Duration::from_secs(16),
+    Duration::from_secs(30),
+    Duration::from_secs(60),
+    Duration::from_secs(60),
+    Duration::from_secs(60),
+    Duration::from_secs(60),
+];
+/// Tries per reconnect cycle.
+pub const MAX_TRIES: usize = BACKOFF.len();
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// Tells the supervisor to end; waits end early once it is set.
+#[derive(Default)]
+pub struct Stop {
+    set: Mutex<bool>,
+    cv: Condvar,
+    flag: Arc<AtomicBool>,
+}
+
+impl Stop {
+    pub fn set(&self) {
+        *lock(&self.set) = true;
+        self.flag.store(true, Ordering::SeqCst);
+        self.cv.notify_all();
+    }
+
+    pub fn is_set(&self) -> bool {
+        *lock(&self.set)
+    }
+
+    /// Waits `d`, or less once [`set`](Self::set).
+    pub fn wait(&self, d: Duration) {
+        let end = Instant::now() + d;
+        let mut set = lock(&self.set);
+        while !*set {
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return;
+            }
+            set = self
+                .cv
+                .wait_timeout(set, left)
+                .unwrap_or_else(|p| p.into_inner())
+                .0;
+        }
+    }
+
+    /// A flag that turns true with [`set`](Self::set): the cancel of a launch in progress.
+    pub fn flag(&self) -> Arc<AtomicBool> {
+        self.flag.clone()
+    }
+}
+
+/// The waits between tries; tests inject one that records them.
+pub trait Clock: Send {
+    /// Waits `d`, or less once `stop` is set.
+    fn wait(&mut self, d: Duration, stop: &Stop);
+}
+
+/// Real time.
+pub struct SystemClock;
+
+impl Clock for SystemClock {
+    fn wait(&mut self, d: Duration, stop: &Stop) {
+        stop.wait(d);
+    }
+}
+
+/// One launch of a fresh helper.
+pub struct Attempt {
+    pub result: Result<(Session, HostInfo), ConnectError>,
+    /// A helper was uploaded during this launch (also when it then failed).
+    pub installed: bool,
+}
+
+/// Starts fresh helpers for the connection the user made; holds its endpoint and options.
+pub trait Connector: Send {
+    /// The ssh control master still answers (`ControlMaster::check`).
+    fn master_alive(&mut self) -> bool;
+    /// Launches a fresh helper; uploads one only with `may_install`. Gives up with `Cancelled`
+    /// soon after `stop` is set.
+    fn launch(&mut self, may_install: bool, stop: &Stop) -> Attempt;
+}
+
+/// A local helper lookup for [`SshConnector::with_builds`].
+pub type LocateFn =
+    dyn Fn(&str, &dyn Fn(u64, u64), &AtomicBool) -> Result<HelperFile, ConnectError> + Send;
+
+/// The production [`Connector`]: the same ssh endpoint, control master and options as the
+/// user's connect, through the same probe / upload / launch code (so the same argv rules,
+/// SEC-R25). The probe runs on the first try only; later tries launch at once.
+pub struct SshConnector {
+    ep: SshEndpoint,
+    cm: ControlMaster,
+    opts: ConnectOptions,
+    table: Vec<CompiledBuild>,
+    /// `None`: the helper builds compiled into this vr-ide.
+    locate: Option<Box<LocateFn>>,
+    build: Option<CompiledBuild>,
+}
+
+impl SshConnector {
+    pub fn new(ep: SshEndpoint, cm: ControlMaster, opts: ConnectOptions) -> SshConnector {
+        SshConnector {
+            ep,
+            cm,
+            opts,
+            table: builds::compiled_builds().to_vec(),
+            locate: None,
+            build: None,
+        }
+    }
+
+    /// With an explicit build table and helper lookup (tests, the e2e suite).
+    pub fn with_builds(
+        ep: SshEndpoint,
+        cm: ControlMaster,
+        opts: ConnectOptions,
+        table: Vec<CompiledBuild>,
+        locate: Box<LocateFn>,
+    ) -> SshConnector {
+        SshConnector {
+            ep,
+            cm,
+            opts,
+            table,
+            locate: Some(locate),
+            build: None,
+        }
+    }
+}
+
+impl Connector for SshConnector {
+    fn master_alive(&mut self) -> bool {
+        self.cm.check(&self.ep)
+    }
+
+    fn launch(&mut self, may_install: bool, stop: &Stop) -> Attempt {
+        let (progress, _steps) = mpsc::channel();
+        let cancel = stop.flag();
+        let helper = &self.opts.helper;
+        let compiled =
+            |t: &str, p: &dyn Fn(u64, u64), c: &AtomicBool| builds::helper_for(t, helper, p, c);
+        let locate: install::Locate<'_> = match &self.locate {
+            Some(f) => &**f,
+            None => &compiled,
+        };
+        let mut installed = false;
+        let result = install::start_helper(
+            &self.ep,
+            &self.cm,
+            &self.opts,
+            &self.table,
+            locate,
+            &progress,
+            &cancel,
+            &mut self.build,
+            may_install,
+            &mut installed,
+        )
+        .map(|s| (s.session, s.info));
+        Attempt { result, installed }
+    }
+}
+
+/// The host fence (SEC-R16): the new helper runs from the same install (install id) as the
+/// same user (uid) as the first one.
+pub fn check_host(first: &HostInfo, now: &HostInfo) -> Result<(), FailReason> {
+    if now.install_id != first.install_id || now.uid != first.uid {
+        return Err(FailReason::DifferentServer);
+    }
+    Ok(())
+}
+
+/// The folder fence (SEC-R16): a re-opened folder resolves to the same path and is the same
+/// directory (`dev`, `ino`) as at its first opening.
+pub fn check_root(first: &RootInfo, real: &Path, dev: u64, ino: u64) -> Result<(), FailReason> {
+    if real != first.path || dev != first.dev || ino != first.ino {
+        return Err(FailReason::DifferentFolder);
+    }
+    Ok(())
+}
+
+enum Msg {
+    Event(RemoteEvent),
+    Retry,
+    Stop,
+}
+
+/// What a try ended with.
+#[derive(Debug, PartialEq, Eq)]
+enum Next {
+    Done,
+    Retry,
+    Login,
+    Stop,
+    Fail(FailReason),
+}
+
+/// How a failed launch counts. Exhaustive on purpose: a new error must be placed.
+fn judge(e: ConnectError) -> Next {
+    match e {
+        ConnectError::Cancelled => Next::Stop,
+        ConnectError::AuthNeeded | ConnectError::MasterGone => Next::Login,
+        // Passing: the link, the host or the download may be back on a later try.
+        ConnectError::Timeout(_)
+        | ConnectError::Ssh { .. }
+        | ConnectError::HashMismatch
+        | ConnectError::HelperFileChanged { .. }
+        | ConnectError::DownloadFailed { .. }
+        | ConnectError::NoSpace { .. } => Next::Retry,
+        ConnectError::Proto { server } => Next::Fail(FailReason::Version { server }),
+        // Lasting: nothing changes without the user.
+        e @ (ConnectError::NoHelperBuild
+        | ConnectError::HelperFileMismatch
+        | ConnectError::DownloadOff
+        | ConnectError::DownloadMismatch
+        | ConnectError::NoCurl
+        | ConnectError::StartGarbage { .. }
+        | ConnectError::Protocol(_)
+        | ConnectError::BadInstallDir
+        | ConnectError::NoSsh
+        | ConnectError::LocalDir { .. }
+        | ConnectError::Unsupported { .. }
+        | ConnectError::NoExec { .. }
+        | ConnectError::BadDir { .. }
+        | ConnectError::NoParent { .. }
+        | ConnectError::InstallIdRefused { .. }
+        | ConnectError::NotWritable { .. }
+        | ConnectError::NoHasher
+        | ConnectError::RootRefused
+        | ConnectError::Elevated) => Next::Fail(FailReason::Connect(e)),
+    }
+}
+
+/// Reconnects one window's [`Remote`] after drops. Dropping it stops it without waiting.
+pub struct Supervisor {
+    stop: Arc<Stop>,
+    tx: Sender<Msg>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Supervisor {
+    /// Supervises `fs.remote()`; `fs` is the window's place, whose folders are re-opened and
+    /// fenced (the `Remote` facade has no place of its own yet).
+    pub fn start(fs: RemoteFs, connector: Box<dyn Connector>, clock: Box<dyn Clock>) -> Supervisor {
+        let stop = Arc::new(Stop::default());
+        let (tx, rx) = mpsc::channel();
+        let remote = fs.remote().clone();
+        {
+            let (tx, stop) = (tx.clone(), stop.clone());
+            remote.subscribe(move |e| {
+                if *e == RemoteEvent::StateChanged(LinkState::Closed) {
+                    stop.set();
+                }
+                tx.send(Msg::Event(e.clone())).is_ok()
+            });
+        }
+        let mut worker = Worker {
+            remote,
+            fs,
+            conn: connector,
+            clock,
+            stop: stop.clone(),
+        };
+        let thread = thread::Builder::new()
+            .name("vr-remote-supervisor".into())
+            .spawn(move || worker.run(&rx))
+            .map_err(|e| tracing::warn!(error = %e, "could not start the reconnect supervisor"))
+            .ok();
+        Supervisor { stop, tx, thread }
+    }
+
+    /// The user's Retry after `Failed(GaveUp)` or a failed launch: one more cycle. A fence
+    /// refusal is final for the window.
+    pub fn retry(&self) {
+        let _ = self.tx.send(Msg::Retry);
+    }
+
+    /// Stops the supervisor and waits for its thread (a launch in progress is cancelled).
+    pub fn stop(mut self) {
+        self.halt();
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+
+    fn halt(&self) {
+        self.stop.set();
+        let _ = self.tx.send(Msg::Stop);
+    }
+}
+
+impl Drop for Supervisor {
+    fn drop(&mut self) {
+        self.halt();
+    }
+}
+
+struct Worker {
+    remote: Remote,
+    fs: RemoteFs,
+    conn: Box<dyn Connector>,
+    clock: Box<dyn Clock>,
+    stop: Arc<Stop>,
+}
+
+impl Worker {
+    fn run(&mut self, rx: &Receiver<Msg>) {
+        if self.remote.state() == LinkState::Stalled {
+            self.cycle();
+        }
+        while !self.ended() {
+            match rx.recv() {
+                Err(_) | Ok(Msg::Stop) => return,
+                // Only a drop that is still the state now: a stale report starts nothing.
+                Ok(Msg::Event(RemoteEvent::StateChanged(LinkState::Stalled))) => {
+                    if self.remote.state() == LinkState::Stalled {
+                        self.cycle();
+                    }
+                }
+                Ok(Msg::Retry) => {
+                    if matches!(
+                        self.remote.state(),
+                        LinkState::Failed(FailReason::GaveUp | FailReason::Connect(_))
+                    ) {
+                        self.cycle();
+                    }
+                }
+                Ok(Msg::Event(_)) => {}
+            }
+        }
+    }
+
+    fn ended(&self) -> bool {
+        self.stop.is_set() || self.remote.state() == LinkState::Closed
+    }
+
+    fn cycle(&mut self) {
+        let mut installed = false;
+        let mut login_asked = false;
+        for (n, wait) in (1..).zip(BACKOFF) {
+            // While a login is asked for, the state stays `LoginNeeded` until the master is back.
+            if self.remote.state() != LinkState::LoginNeeded {
+                self.remote.set_state(LinkState::Reconnecting { n });
+            }
+            self.clock.wait(wait, &self.stop);
+            if self.ended() {
+                return;
+            }
+            let next = if self.conn.master_alive() {
+                if self.remote.state() == LinkState::LoginNeeded {
+                    self.remote.set_state(LinkState::Reconnecting { n });
+                }
+                let attempt = self.conn.launch(!installed, &self.stop);
+                installed |= attempt.installed;
+                match attempt.result {
+                    Ok((session, _)) if self.ended() => {
+                        session.close();
+                        Next::Stop
+                    }
+                    Ok((session, info)) => self.adopt(session, &info),
+                    Err(e) => judge(e),
+                }
+            } else {
+                Next::Login
+            };
+            match next {
+                Next::Done | Next::Stop => return,
+                Next::Retry => {}
+                Next::Login => {
+                    if !login_asked {
+                        login_asked = true;
+                        self.remote.set_state(LinkState::LoginNeeded);
+                    }
+                }
+                Next::Fail(reason) => {
+                    self.remote.set_state(LinkState::Failed(reason));
+                    return;
+                }
+            }
+        }
+        self.remote.set_state(LinkState::Failed(FailReason::GaveUp));
+    }
+
+    /// The fence, then the session goes live and the window's state is restored.
+    fn adopt(&mut self, session: Session, info: &HostInfo) -> Next {
+        if let Err(reason) = check_host(self.remote.info(), info) {
+            session.close();
+            return Next::Fail(reason);
+        }
+        let deadline = self.fs.call_deadline();
+        let mut ids = Vec::new();
+        for root in self.fs.roots() {
+            let req = Request::OpenRoot {
+                path: root.path.as_os_str().as_bytes().to_vec(),
+            };
+            match session.call(req, deadline) {
+                Ok(Response::Root {
+                    root: id,
+                    real,
+                    dev,
+                    ino,
+                }) => {
+                    let real = PathBuf::from(OsString::from_vec(real));
+                    if let Err(reason) = check_root(&root, &real, dev, ino) {
+                        session.close();
+                        return Next::Fail(reason);
+                    }
+                    ids.push((root.path.clone(), id));
+                }
+                // The folder is gone or refused: not the folder the window had open.
+                Ok(_) | Err(RemoteError::Rpc(_)) => {
+                    session.close();
+                    return Next::Fail(FailReason::DifferentFolder);
+                }
+                Err(e) => {
+                    tracing::debug!(error = %e, "re-opening a folder failed");
+                    session.close();
+                    return Next::Retry;
+                }
+            }
+        }
+        if self.ended() {
+            session.close();
+            return Next::Stop;
+        }
+
+        // Ids first, session second: a request reads its root ids after taking the live
+        // session (`fs::Live`), so new ids go out only on the new session and old ids only on
+        // the dropped one, which refuses them.
+        self.fs.adopt_root_ids(&ids);
+        self.remote.replace_session(session.clone());
+        match self.remote.state() {
+            LinkState::Connected => {}
+            LinkState::Closed => {
+                session.close();
+                return Next::Stop;
+            }
+            // Dropped again already: its own report starts the next cycle.
+            LinkState::Stalled
+            | LinkState::Reconnecting { .. }
+            | LinkState::LoginNeeded
+            | LinkState::Failed(_) => return Next::Done,
+        }
+        if let Err(e) = self.fs.rearm_watches() {
+            tracing::debug!(error = %e, "re-arming the watches failed");
+        }
+        let mut changed = self.fs.changed_docs();
+        for (path, r) in self.fs.resend_lost_saves() {
+            match r {
+                Ok(()) => {}
+                Err(DocError::ChangedOnDisk) => changed.push(path),
+                Err(e) => tracing::debug!(error = %e, "a lost save was not sent again"),
+            }
+        }
+        if !changed.is_empty() {
+            self.remote.emit(RemoteEvent::FilesChanged(changed));
+        }
+        self.remote.emit(RemoteEvent::Reconnected);
+        Next::Done
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::{Step, Violation};
+
+    fn info() -> HostInfo {
+        HostInfo {
+            server: "1".into(),
+            os: "linux".into(),
+            arch: "x86_64".into(),
+            user: "u".into(),
+            uid: 1000,
+            host: "h".into(),
+            home: "/home/u".into(),
+            shell: "/bin/sh".into(),
+            install_id: [7; 16],
+            git: None,
+        }
+    }
+
+    #[test]
+    fn supervisor_host_fence_compares_install_id_and_uid_only() {
+        let first = info();
+        assert_eq!(check_host(&first, &info()), Ok(()));
+        let mut other = info();
+        other.install_id[15] ^= 1;
+        assert_eq!(check_host(&first, &other), Err(FailReason::DifferentServer));
+        let mut other = info();
+        other.uid = 0;
+        assert_eq!(check_host(&first, &other), Err(FailReason::DifferentServer));
+        // Server text is not part of the identity (it is not trusted anyway).
+        let mut other = info();
+        other.host = "renamed".into();
+        other.user = "x".into();
+        assert_eq!(check_host(&first, &other), Ok(()));
+    }
+
+    #[test]
+    fn supervisor_root_fence_compares_path_dev_and_ino() {
+        let first = RootInfo {
+            id: 1,
+            path: "/w".into(),
+            dev: 5,
+            ino: 9,
+        };
+        assert_eq!(check_root(&first, Path::new("/w"), 5, 9), Ok(()));
+        for (p, d, i) in [("/w", 6, 9), ("/w", 5, 10), ("/v", 5, 9)] {
+            assert_eq!(
+                check_root(&first, Path::new(p), d, i),
+                Err(FailReason::DifferentFolder),
+                "{p} {d} {i}"
+            );
+        }
+    }
+
+    #[test]
+    fn supervisor_judges_launch_errors() {
+        assert_eq!(judge(ConnectError::Cancelled), Next::Stop);
+        assert_eq!(judge(ConnectError::AuthNeeded), Next::Login);
+        assert_eq!(judge(ConnectError::MasterGone), Next::Login);
+        assert_eq!(judge(ConnectError::Timeout(Step::Starting)), Next::Retry);
+        assert_eq!(judge(ConnectError::HashMismatch), Next::Retry);
+        assert_eq!(
+            judge(ConnectError::Proto { server: 3 }),
+            Next::Fail(FailReason::Version { server: 3 })
+        );
+        let e = ConnectError::Protocol(Violation::InstallIdRefused);
+        assert_eq!(judge(e.clone()), Next::Fail(FailReason::Connect(e)));
+        assert_eq!(
+            judge(ConnectError::NoHasher),
+            Next::Fail(FailReason::Connect(ConnectError::NoHasher))
+        );
+    }
+
+    #[test]
+    fn supervisor_backoff_is_ten_tries_up_to_a_minute() {
+        assert_eq!(MAX_TRIES, 10);
+        assert!(BACKOFF.windows(2).all(|w| w[0] <= w[1]));
+        assert_eq!(BACKOFF[0], Duration::from_secs(1));
+        assert_eq!(*BACKOFF.last().unwrap(), Duration::from_secs(60));
+    }
+}

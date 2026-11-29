@@ -4,7 +4,10 @@
 //! Per PTY there are three threads. The output pump owns the `PtyOpen` stream: it writes each
 //! Data frame into the output pipe and grants that many bytes of credit back only after the pipe
 //! took them, so a terminal that stops reading stops the server's reader and client memory stays
-//! at the starting credit (SEC-R29). The input pump moves the input pipe's bytes onto the stream.
+//! at the starting credit (SEC-R29). The input pump moves the input pipe's bytes onto the stream
+//! within the helper's input credit: for a program that reads nothing it waits, the pipe and then
+//! the terminal's input queue fill, and the terminal refuses more with its backlog error, as for
+//! a local program; the program and the session go on.
 //! The control worker sends `PtyResize` / `PtySignal`, so `PtyControl` calls never wait for the
 //! link on the caller's thread.
 //!
@@ -29,14 +32,14 @@ use vr_proto::msg::{Event, PtySig, Request, Response};
 use vr_term::{Foreground, PtyControl, PtyLink, PtySignal, TermError, TermStatus};
 
 use crate::error::RemoteError;
-use crate::remote::Remote;
+use crate::remote::{PtyTicket, Remote};
 use crate::search::{CALL_DEADLINE, close_root, open_root};
 use crate::session::{Canceller, Item, Session, SessionState, Stream, StreamSender};
 
 /// How long the helper may take to start the program (`PtyStarted`).
 pub const START_DEADLINE: Duration = Duration::from_secs(10);
 /// The status of a program whose stream ended without an exit answer that was not a link loss
-/// (the helper's input queue overflowed, the stream was cancelled).
+/// (the helper refused input past its credit, the stream was cancelled).
 pub const END_UNKNOWN: i32 = -1;
 /// Longest value of an allowed variable; locale and colour names are short.
 const ENV_VALUE_MAX: usize = 64;
@@ -126,6 +129,8 @@ struct St {
     status: TermStatus,
     pid: Option<u32>,
     fg: Option<Foreground>,
+    /// Counts this link for `PtysLost` while it runs.
+    live: Option<PtyTicket>,
 }
 
 /// What the pumps learn and the control reports.
@@ -140,7 +145,13 @@ impl PtyState {
         let mut st = lock(&self.st);
         if st.status == TermStatus::Running {
             st.status = status;
+            let live = st.live.take();
             drop(st);
+            if let Some(t) = live
+                && status == TermStatus::ConnectionLost
+            {
+                t.lost();
+            }
             self.cv.notify_all();
         }
     }
@@ -214,14 +225,15 @@ impl Drop for RemotePty {
 
 /// Closes the root opened for the start folder once the program started (or failed to).
 struct RootLease<'a> {
-    remote: &'a Remote,
+    /// The session the start runs on; the id is only a number of its helper (SEC-R16).
+    session: &'a Session,
     id: Option<u32>,
 }
 
 impl Drop for RootLease<'_> {
     fn drop(&mut self) {
         if let Some(id) = self.id.take() {
-            close_root(self.remote, id);
+            close_root(self.session, id);
         }
     }
 }
@@ -251,7 +263,7 @@ impl Remote {
     /// run it off the UI thread. `Disconnected` at once while the link is down (D32); `Busy`
     /// at 16 PTYs (SEC-R29) or when no pipe or thread can be made here.
     pub fn spawn_pty(&self, req: PtyRequest) -> Result<PtyLink, RemoteError> {
-        let session = self.session()?;
+        let (session, generation) = self.live_session()?;
         let env = filter_env(req.env.iter().map(|(k, v)| (k, v)));
         // Pipes first: a local failure must not start anything on the server.
         let pipes = std::io::pipe().and_then(|o| std::io::pipe().map(|i| (o, i)));
@@ -260,13 +272,13 @@ impl Remote {
             RemoteError::Busy
         })?;
         let mut lease = RootLease {
-            remote: self,
+            session: &session,
             id: None,
         };
         let root = match &req.dir {
             None => None,
             Some(dir) if dir.is_absolute() => {
-                let (id, _) = open_root(self, dir)?;
+                let (id, _) = open_root(&session, dir)?;
                 lease.id = Some(id);
                 Some(id)
             }
@@ -287,11 +299,13 @@ impl Remote {
                 status: TermStatus::Running,
                 pid: None,
                 fg: None,
+                live: None,
             }),
             cv: Condvar::new(),
         });
         let first = wait_started(&mut stream, &state)?;
         drop(lease);
+        lock(&state.st).live = Some(self.pty_ticket(generation));
         // Registered after the start: a drop during the start already failed it above.
         let weak = Arc::downgrade(&state);
         let answered = stream.answered();

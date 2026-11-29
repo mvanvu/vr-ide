@@ -16,13 +16,13 @@ pub const COMMANDS: &[CommandSpec] = &[CommandSpec {
 /// Asks for "line[:col]".
 fn goto_line(app: &mut App, _: CmdArgs) -> CmdResult {
     let Some(doc) = app.active_doc() else {
-        app.info("Go to Line: no file is open");
+        app.info(app.t("nav.no_file"));
         return Ok(());
     };
     let lines = doc.buffer.text().len_lines();
-    let label = format!("Line (1-{lines}), optionally :column");
+    let label = app.tf("nav.label", &[("lines", &lines)]);
     app.open_dialog(
-        DialogWidget::Prompt(PromptDialog::new("Go to Line", label, "")),
+        DialogWidget::Prompt(PromptDialog::new(app.t("nav.title"), label, "")),
         DialogAction::GotoLine,
     );
     Ok(())
@@ -31,15 +31,15 @@ fn goto_line(app: &mut App, _: CmdArgs) -> CmdResult {
 /// Moves the cursor to `input` ("line" or "line:col", 1-based, clamped to the document and
 /// to the line's text). `Err` holds the message for the prompt.
 pub fn goto(app: &mut App, input: &str) -> Result<(), String> {
-    const HINT: &str = "type a line number, e.g. 42 or 42:7";
+    let hint = app.t("nav.hint");
     let input = input.trim();
     let (line, col) = match input.split_once(':') {
         Some((l, c)) => (l.trim(), Some(c.trim())),
         None => (input, None),
     };
-    let line: usize = line.parse().map_err(|_| HINT.to_string())?;
+    let line: usize = line.parse().map_err(|_| hint.to_string())?;
     let col: usize = match col {
-        Some(c) => c.parse().map_err(|_| HINT.to_string())?,
+        Some(c) => c.parse().map_err(|_| hint.to_string())?,
         None => 1,
     };
     let Some(doc) = app.active_doc_mut() else {

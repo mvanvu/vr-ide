@@ -13,13 +13,14 @@ mod pty {
     use std::time::{Duration, Instant};
 
     use vr_proto::PROTO;
-    use vr_proto::limits::INITIAL_PTY_CREDIT;
+    use vr_proto::limits::{INITIAL_PTY_CREDIT, INITIAL_PTY_INPUT_CREDIT};
     use vr_proto::marker::{self, START_LINE_LEN};
     use vr_proto::msg::{ClientMsg, Event, PtySig, Request, Response, RpcError, ServerMsg};
     use vr_remote::error::RemoteError;
+    use vr_remote::error::Violation;
     use vr_remote::pty::{AgentTool, Program, PtyRequest, env_allowed, filter_env};
     use vr_remote::remote::Remote;
-    use vr_remote::session::SessionOptions;
+    use vr_remote::session::{SessionOptions, SessionState};
     use vr_remote::testkit::{self, ServerHandle};
     use vr_remote::transport::{self, PipePeer};
     use vr_term::{
@@ -682,6 +683,189 @@ mod pty {
         assert_eq!(link.control.wait(T), Some(TermStatus::Exited(0)));
     }
 
+    /// Input Data bytes of `pty` the fake gets within `quiet` of each other; any other frame
+    /// (a Cancel above all) fails the test.
+    fn input_bytes(f: &mut Fake, pty: u32, quiet: Duration) -> usize {
+        let mut got = 0;
+        while let Some(m) = f.recv_within(quiet) {
+            match m {
+                ClientMsg::Data { stream, data } if stream == pty => got += data.len(),
+                // The terminal closed its input after its last write.
+                ClientMsg::End { stream } if stream == pty => break,
+                other => panic!("expected input data, got {other:?}"),
+            }
+        }
+        got
+    }
+
+    #[test]
+    fn pty_input_waits_for_the_helpers_input_credit_instead_of_failing() {
+        let (remote, mut f) = connect();
+        let h = spawn_async(&remote, req(Program::Shell));
+        let (pty, _) = f.start_pty(41);
+        let l = split(h.join().unwrap().unwrap());
+        let start = INITIAL_PTY_INPUT_CREDIT as usize;
+        // Two pastes, more than the starting credit together.
+        let mut input = l.input;
+        let writer = thread::spawn(move || {
+            input.write_all(&vec![b'p'; 200 * 1024])?;
+            input.write_all(&vec![b'q'; 100 * 1024])
+        });
+        // Only the starting credit is sent; the rest waits on the client side, no Cancel.
+        assert_eq!(input_bytes(&mut f, pty, Duration::from_millis(500)), start);
+        assert_eq!(l.control.wait(Duration::ZERO), None);
+        assert_eq!(remote.session().unwrap().state(), SessionState::Connected);
+        // Each grant lets exactly that much more go.
+        f.send(ServerMsg::InputCredit {
+            stream: pty,
+            bytes: 10_000,
+        });
+        assert_eq!(input_bytes(&mut f, pty, Duration::from_millis(300)), 10_000);
+        f.send(ServerMsg::InputCredit {
+            stream: pty,
+            bytes: 65_536,
+        });
+        assert_eq!(
+            input_bytes(&mut f, pty, Duration::from_millis(300)),
+            300 * 1024 - start - 10_000
+        );
+        writer.join().unwrap().unwrap();
+        assert_eq!(l.control.wait(Duration::ZERO), None);
+    }
+
+    #[test]
+    fn closing_a_tab_whose_input_waits_for_credit_ends_the_wait() {
+        let (remote, mut f) = connect();
+        let h = spawn_async(&remote, req(Program::Shell));
+        let (pty, _) = f.start_pty(42);
+        let l = split(h.join().unwrap().unwrap());
+        let start = INITIAL_PTY_INPUT_CREDIT as usize;
+        let mut input = l.input;
+        let writer = thread::spawn(move || input.write_all(&vec![b'w'; 400 * 1024]));
+        assert_eq!(input_bytes(&mut f, pty, Duration::from_millis(500)), start);
+        // The tab closes: the stream is cancelled, the waiting pump gives up and closes its pipe,
+        // so the terminal's blocked write fails instead of hanging.
+        drop(l.control);
+        assert_eq!(f.recv(), Some(ClientMsg::Cancel { stream: pty }));
+        let res = writer.join().unwrap();
+        assert!(res.is_err(), "the write into a closed tab went through");
+        f.res(pty, Err(RpcError::Cancelled));
+        let s = remote.session().unwrap();
+        let end = Instant::now() + T;
+        while s.open_streams() > 0 {
+            assert!(Instant::now() < end, "{} streams open", s.open_streams());
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(s.state(), SessionState::Connected);
+    }
+
+    /// The terminal's write of `writer` ends within `T`; its result.
+    fn joined_within(writer: thread::JoinHandle<std::io::Result<()>>) -> std::io::Result<()> {
+        let end = Instant::now() + T;
+        while !writer.is_finished() {
+            assert!(Instant::now() < end, "the terminal's write still hangs");
+            thread::sleep(Duration::from_millis(20));
+        }
+        writer.join().unwrap()
+    }
+
+    #[test]
+    fn a_program_that_exits_while_its_input_waits_for_credit_ends_the_wait() {
+        let (remote, mut f) = connect();
+        let h = spawn_async(&remote, req(Program::Shell));
+        let (pty, _) = f.start_pty(44);
+        let l = split(h.join().unwrap().unwrap());
+        let mut input = l.input;
+        let writer = thread::spawn(move || input.write_all(&vec![b'e'; 400 * 1024]));
+        assert_eq!(
+            input_bytes(&mut f, pty, Duration::from_millis(500)),
+            INITIAL_PTY_INPUT_CREDIT as usize
+        );
+        // The program exits while the pump waits: the answer ends the wait.
+        f.res(
+            pty,
+            Ok(Response::PtyExit {
+                code: Some(0),
+                signal: None,
+            }),
+        );
+        assert!(joined_within(writer).is_err(), "the write went through");
+        assert_eq!(l.control.wait(T), Some(TermStatus::Exited(0)));
+        assert_eq!(remote.session().unwrap().state(), SessionState::Connected);
+    }
+
+    #[test]
+    fn a_link_drop_while_input_waits_for_credit_ends_the_wait() {
+        let (remote, mut f) = connect();
+        let h = spawn_async(&remote, req(Program::Shell));
+        let (pty, _) = f.start_pty(45);
+        let l = split(h.join().unwrap().unwrap());
+        let mut input = l.input;
+        let writer = thread::spawn(move || input.write_all(&vec![b'd'; 400 * 1024]));
+        assert_eq!(
+            input_bytes(&mut f, pty, Duration::from_millis(500)),
+            INITIAL_PTY_INPUT_CREDIT as usize
+        );
+        f.hang_up();
+        assert!(joined_within(writer).is_err(), "the write went through");
+        assert_eq!(l.control.wait(T), Some(TermStatus::ConnectionLost));
+        drop(remote);
+    }
+
+    #[test]
+    fn input_credit_past_what_was_sent_or_on_a_stream_without_input_closes_the_session() {
+        // Nothing sent yet: any grant would pass the starting credit.
+        let (remote, mut f) = connect();
+        let h = spawn_async(&remote, req(Program::Shell));
+        let (pty, _) = f.start_pty(43);
+        let _l = split(h.join().unwrap().unwrap());
+        let s = remote.session().unwrap();
+        f.send(ServerMsg::InputCredit {
+            stream: pty,
+            bytes: 1,
+        });
+        assert_eq!(
+            wait_violation(&s),
+            Violation::OverInputCredit { stream: pty }
+        );
+
+        // A grant on a stream that sends no input.
+        let (remote, mut f) = connect();
+        let s = remote.session().unwrap();
+        let call = {
+            let s = s.clone();
+            thread::spawn(move || {
+                s.call(
+                    Request::Which {
+                        names: vec!["x".into()],
+                    },
+                    T,
+                )
+            })
+        };
+        let (id, _) = f.req();
+        f.send(ServerMsg::InputCredit {
+            stream: id,
+            bytes: 1,
+        });
+        assert_eq!(
+            wait_violation(&s),
+            Violation::UnexpectedInputCredit { stream: id }
+        );
+        assert!(call.join().unwrap().is_err());
+    }
+
+    fn wait_violation(s: &vr_remote::session::Session) -> Violation {
+        let end = Instant::now() + T;
+        loop {
+            if let SessionState::Violated(v) = s.state() {
+                return v;
+            }
+            assert!(Instant::now() < end, "state {:?}", s.state());
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     #[test]
     fn the_seventeenth_pty_is_busy_before_anything_is_sent() {
         let (remote, mut f) = connect();
@@ -924,12 +1108,103 @@ mod pty {
         let (_d, remote, _h) = fixture();
         let mut l = split(remote.spawn_pty(req(Program::Shell)).unwrap());
         type_in(&mut l, "stty -echo; wc -c; echo WC$((1+1))\n");
-        // 900 KiB, under the helper's 1 MiB input queue (P-12), in one write.
+        // 900 KiB in one write: more than the input credit, so it goes through as the shell reads.
         let blob = ("y".repeat(1023) + "\n").repeat(900);
         l.input.write_all(blob.as_bytes()).unwrap();
         l.input.write_all(b"\x04").unwrap();
         let text = l.out.until("WC2", Duration::from_secs(30));
         assert!(text.contains("921600"), "{}", l.out.tail());
         assert_eq!(l.control.wait(Duration::ZERO), None);
+    }
+
+    /// Waits until the foreground group is no longer the shell (it ran a program); returns its
+    /// group id (the program's pid).
+    fn wait_program(l: &Link) -> u32 {
+        let end = Instant::now() + T;
+        loop {
+            match l.control.foreground() {
+                Some(g) if !g.shell => return g.pgid,
+                _ => {}
+            }
+            assert!(Instant::now() < end, "no program in the foreground");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn repeated_large_pastes_into_a_server_program_that_reads_nothing_wait_and_it_lives() {
+        let (_d, remote, _h) = fixture();
+        let mut l = split(remote.spawn_pty(req(Program::Shell)).unwrap());
+        type_in(&mut l, "stty raw -echo; sleep 1000\n");
+        let pid = wait_program(&l);
+        // Five pastes just under vr-ide's 256 KiB paste cap, as a terminal writes them: more than
+        // the helper held before input credit (1 MiB). Raw mode: a canonical tty would drop the
+        // unread line past 4 KiB instead of holding it.
+        let mut input = l.input;
+        let writer = thread::spawn(move || {
+            let paste = vec![b'v'; 255 * 1024];
+            for _ in 0..5 {
+                input.write_all(&paste)?;
+            }
+            Ok::<(), std::io::Error>(())
+        });
+        // The input waits; the program and the session stay.
+        assert_eq!(
+            l.control.wait(Duration::from_secs(2)),
+            None,
+            "the program was ended"
+        );
+        assert!(
+            !writer.is_finished(),
+            "1 MiB went into a program that reads nothing"
+        );
+        assert!(Path::new(&format!("/proc/{pid}")).exists());
+        let s = remote.session().unwrap();
+        assert_eq!(s.state(), SessionState::Connected);
+        assert!(
+            remote.try_which(&["sh"]).is_ok(),
+            "the session does not answer"
+        );
+        // Closing the tab ends the program and the wait.
+        drop(l.control);
+        assert!(
+            gone(pid, T),
+            "program {pid} still runs after the tab closed"
+        );
+        assert!(writer.join().unwrap().is_err());
+        let end = Instant::now() + T;
+        while s.open_streams() > 0 {
+            assert!(Instant::now() < end, "{} streams open", s.open_streams());
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(s.state(), SessionState::Connected);
+    }
+
+    #[test]
+    fn typing_into_a_server_program_that_reads_echoes_each_key_quickly() {
+        let (_d, remote, _h) = fixture();
+        let mut l = split(remote.spawn_pty(req(Program::Shell)).unwrap());
+        type_in(&mut l, "cat\n");
+        wait_program(&l);
+        let mut worst = Duration::ZERO;
+        let t = Instant::now();
+        for i in 1..=50 {
+            let at = Instant::now();
+            type_in(&mut l, "Z");
+            assert!(
+                l.out.has_within(&"Z".repeat(i), T),
+                "key {i} not echoed: {:?}",
+                l.out.tail()
+            );
+            worst = worst.max(at.elapsed());
+        }
+        // The input credit costs typing nothing: each key comes back at link speed.
+        assert!(worst < Duration::from_millis(500), "slowest key {worst:?}");
+        assert!(
+            t.elapsed() < Duration::from_secs(5),
+            "50 keys took {:?}",
+            t.elapsed()
+        );
+        drop(l.control);
     }
 }

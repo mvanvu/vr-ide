@@ -104,13 +104,17 @@ pub const RECENT_MAX: usize = 8;
 /// of the keymap); see decisions.md.
 pub const DISMISS_KEY: KeyCode = KeyCode::Esc;
 
-/// Shown for `space` + a key that is not a read-mode sequence.
+/// Shown for `space` + a key that is not a read-mode sequence. The English text of the catalog
+/// entry `app.space_hint` (`i18n_tests` checks they agree); tests compare against it.
+#[cfg(test)]
 pub const SPACE_HINT: &str = "space space: go to file";
 
 /// Lines one wheel notch scrolls.
 pub const WHEEL_LINES: usize = 3;
 
-/// What a feature that needs a project folder says while the workspace has none (AC-3).
+/// What a feature that needs a project folder says while the workspace has none (AC-3): the
+/// English text of the catalog entry `app.no_folder` (`i18n_tests` checks they agree).
+#[cfg(test)]
 pub const NO_FOLDER: &str = "add a workspace folder first (/ws open or /ws add)";
 
 /// Per-tab scroll state.
@@ -150,6 +154,11 @@ pub struct App {
     pub clipboard: Box<dyn Clipboard>,
     pub fs_rx: Option<Receiver<FsEvent>>,
     pub(crate) watcher: Option<Watcher>,
+    /// A remote window's watches on the server (the explorer's folders); the local `watcher`
+    /// keeps only vr-ide's own config files then (SEC-R8).
+    pub(crate) place_watcher: Option<Box<dyn vr_fs::WatchSet>>,
+    /// Where watcher events go, kept so a place watcher can join the same channel.
+    fs_tx: Option<mpsc::Sender<FsEvent>>,
     /// The terminal reports keys with the kitty protocol (all chords reachable).
     pub keyboard_enhanced: bool,
     /// A cell's size in device pixels in the window (0 x 0 in a terminal), which embedded
@@ -247,6 +256,9 @@ pub struct App {
     /// How long the UI thread waits for such a check before it goes on and the result comes
     /// in later ([`crate::app_workspace::JOB_WAIT`]; tests set zero).
     pub ws_job_wait: Duration,
+    /// Calls of a remote window that outlasted [`crate::place_jobs::JOB_WAIT`]: open, save,
+    /// reload, the disk check and the explorer operations, applied when they answer.
+    pub(crate) place_jobs: crate::place_jobs::PlaceJobs,
     /// Test hook: the next Add Folder check waits for this signal on its worker thread.
     #[cfg(test)]
     pub ws_check_gate: Option<std::sync::mpsc::Receiver<()>>,
@@ -320,6 +332,8 @@ impl App {
             clipboard,
             fs_rx: None,
             watcher: None,
+            place_watcher: None,
+            fs_tx: None,
             keyboard_enhanced: false,
             cell_px: (0, 0),
             #[cfg(test)]
@@ -365,6 +379,7 @@ impl App {
             welcome_hits: Vec::new(),
             ws_job: None,
             ws_job_wait: crate::app_workspace::JOB_WAIT,
+            place_jobs: Default::default(),
             #[cfg(test)]
             ws_check_gate: None,
             git: Default::default(),
@@ -470,7 +485,22 @@ impl App {
     /// [`App::work_dir`]).
     pub fn active_root(&self) -> Option<&Root> {
         let file = self.active_doc().and_then(|d| d.path.as_deref());
+        if self.is_remote() {
+            // Whether a server folder is gone is the explorer's last answer from the server,
+            // never a stat of this disk.
+            return self
+                .workspace
+                .active_root_by(file, |r| self.root_missing(&r.path));
+        }
         self.workspace.active_root(file)
+    }
+
+    /// The explorer's mark for the root `path`: its folder was not found when last read.
+    pub(crate) fn root_missing(&self, path: &Path) -> bool {
+        self.explorer
+            .roots
+            .iter()
+            .any(|r| r.path == path && r.missing)
     }
 
     /// Where something that needs a folder but not a project runs (a new terminal, a
@@ -487,7 +517,10 @@ impl App {
     pub fn needs_folder(&mut self, what: &str) -> bool {
         let none = self.workspace.is_empty();
         if none {
-            self.warn(format!("{what}: {NO_FOLDER}"));
+            self.warn(self.tf(
+                "app.needs_folder",
+                &[("what", &what), ("hint", &self.t("app.no_folder"))],
+            ));
         }
         none
     }
@@ -504,16 +537,18 @@ impl App {
         let names = commands::command_names();
         let unknown = self.keymap.validate(&names);
         for w in warnings.iter().chain(&unknown) {
-            self.warn(w.to_string());
+            self.warn(crate::i18n::config_warning(self.lang(), w));
         }
         for w in self.syntax.take_startup_notices() {
             self.warn(w);
         }
         if crate::theme::Theme::named(&self.settings.theme).is_none() {
-            let msg = format!(
-                "settings: unknown theme {:?}; using {}",
-                self.settings.theme,
-                crate::theme::DEFAULT_THEME
+            let msg = self.tf(
+                "app.unknown_theme",
+                &[
+                    ("theme", &format!("{:?}", self.settings.theme)),
+                    ("default", &crate::theme::DEFAULT_THEME),
+                ],
             );
             self.warn(msg);
         }
@@ -562,26 +597,39 @@ impl App {
             .display_key("app.palette")
             .filter(|s| s.parse().is_ok_and(|k| !legacy_unreachable(&k)));
         let remedy = match palette {
-            Some(key) => format!("use the command palette ({key})"),
-            None => "run them from the command palette".to_string(),
+            Some(key) => self.tf("app.kb_remedy_key", &[("key", &key)]),
+            None => self.t("app.kb_remedy").to_string(),
         };
         Some(Notice {
             level: NoticeLevel::Warning,
-            text: format!("Keyboard: this terminal cannot send some keys; {remedy}."),
+            text: self.tf("app.kb_notice", &[("remedy", &remedy)]),
             expires: Some(Instant::now() + KEYBOARD_NOTICE_TTL),
             until_next: true,
-            detail: Some(format!("Unavailable: {}", lost.join(", "))),
+            detail: Some(self.tf("app.kb_detail", &[("keys", &lost.join(", "))])),
         })
     }
 
     /// Starts the file watcher; open documents and later opens are watched.
     pub fn start_watcher(&mut self) {
-        let (tx, rx) = mpsc::channel();
-        match Watcher::new(tx) {
+        // A place watcher started first keeps its channel: both send into the same one.
+        let (tx, rx) = match &self.fs_tx {
+            Some(tx) if self.fs_rx.is_some() => (tx.clone(), None),
+            _ => {
+                let (tx, rx) = mpsc::channel();
+                (tx, Some(rx))
+            }
+        };
+        match Watcher::new(tx.clone()) {
             Ok(mut w) => {
                 let own = w.own_writes();
                 let mut failed = Vec::new();
-                for doc in &mut self.docs {
+                // A remote window's documents are server files: the place watcher has them.
+                let local_docs: &mut [Document] = if self.place.get().is_remote() {
+                    &mut []
+                } else {
+                    &mut self.docs
+                };
+                for doc in local_docs {
                     doc.set_own_writes(own.clone());
                     if let Some(p) = &doc.path
                         && let Err(e) = w.watch(p)
@@ -590,15 +638,78 @@ impl App {
                     }
                 }
                 self.watcher = Some(w);
-                self.fs_rx = Some(rx);
+                if let Some(rx) = rx {
+                    self.fs_rx = Some(rx);
+                    self.fs_tx = Some(tx);
+                }
                 self.watch_config_files();
                 for e in failed {
-                    self.warn(format!("file watching: {e}"));
+                    self.warn(self.tf("app.watch_failed", &[("error", &e)]));
+                }
+                self.ensure_place_watcher();
+            }
+            Err(e) => {
+                self.warn(self.tf("app.watch_off", &[("error", &e)]));
+                // The server's watches do not need the local watcher.
+                self.ensure_place_watcher();
+            }
+        }
+    }
+
+    /// A remote window watches the explorer's folders on the server, through the same channel
+    /// as the local watcher (late listings are announced there too). Folder watches the local
+    /// watcher held before the window became remote end; it keeps the config files.
+    pub(crate) fn ensure_place_watcher(&mut self) {
+        if !self.is_remote() || self.place_watcher.is_some() {
+            return;
+        }
+        // Without a local watcher (it failed, or was never started) the server's watches get a
+        // channel of their own: late listings are announced there.
+        let tx = match &self.fs_tx {
+            Some(tx) => tx.clone(),
+            None => {
+                let (tx, rx) = mpsc::channel();
+                self.fs_tx = Some(tx.clone());
+                self.fs_rx = Some(rx);
+                tx
+            }
+        };
+        match self.fs().watcher(tx) {
+            Ok(w) => {
+                let old: Vec<PathBuf> = self.explorer.watched.drain().collect();
+                if let Some(local) = &mut self.watcher {
+                    local.unwatch_dirs(&old); // place: local-state
+                }
+                // Documents opened before the watches started (R23).
+                let mut w = w;
+                let mut failed = Vec::new();
+                for p in self.docs.iter().filter_map(|d| d.path.as_deref()) {
+                    if let Err(e) = w.watch(p) {
+                        failed.push(e.to_string());
+                    }
+                }
+                self.place_watcher = Some(w);
+                for e in failed {
+                    let error = crate::ui::safe_text::sanitize(&e);
+                    self.warn(self.tf("app.watch_failed", &[("error", &error)]));
                 }
             }
-            Err(e) => self.warn(format!(
-                "file watching is off ({e}); external changes are not detected"
-            )),
+            Err(e) => {
+                let error = crate::ui::safe_text::sanitize(&e.to_string());
+                self.warn(self.tf("app.watch_off", &[("error", &error)]));
+            }
+        }
+    }
+
+    /// The watches of the workspace folders: the server's in a remote window, else the local
+    /// watcher.
+    pub(crate) fn ws_watcher(&mut self) -> Option<&mut (dyn vr_fs::WatchSet + 'static)> {
+        if self.is_remote() {
+            self.place_watcher.as_deref_mut()
+        } else {
+            self.watcher
+                .as_mut()
+                .map(|w| w as &mut (dyn vr_fs::WatchSet + 'static))
         }
     }
 
@@ -621,10 +732,11 @@ impl App {
     /// A folder that cannot be watched is named once and counted as done, so it is not
     /// retried on every event (it still refreshes after our own operations).
     pub(crate) fn sync_explorer_watches(&mut self) {
-        let ex = &self.explorer;
-        if !ex.watching {
+        if !self.explorer.watching {
             return;
         }
+        self.ensure_place_watcher();
+        let ex = &self.explorer;
         // Every root's own folder is watched (its top level is always listed), plus each
         // expanded folder.
         // A root marked missing already has its one notice; a watch would only fail and
@@ -654,7 +766,8 @@ impl App {
         // a root not found here is marked missing and named once, instead of a watch error.
         // One stat per root about to be watched, never per frame.
         let mut found_missing = Vec::new();
-        if self.workspace.is_multi() {
+        // (A remote window learns it from the server's listing instead, never this disk.)
+        if self.workspace.is_multi() && !self.is_remote() {
             new.retain(|p| {
                 let lost = roots.contains(p)
                     && matches!(std::fs::metadata(p), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
@@ -674,7 +787,7 @@ impl App {
             return;
         }
         let mut failed = Vec::new();
-        if let Some(w) = &mut self.watcher {
+        if let Some(w) = self.ws_watcher() {
             for p in &gone {
                 w.unwatch_dir(p);
             }
@@ -689,9 +802,8 @@ impl App {
         }
         self.explorer.watched.extend(new);
         for e in failed {
-            self.warn(format!(
-                "explorer: {e}; that folder refreshes only after your own actions"
-            ));
+            let e = crate::ui::safe_text::sanitize(&e);
+            self.warn(self.tf("app.explorer_watch", &[("error", &e)]));
         }
     }
 
@@ -714,7 +826,7 @@ impl App {
             .get_or_insert_with(|| crate::recent_files::RecentWriter::start(file));
         writer.record(path.to_path_buf());
         if let Some(e) = writer.take_error() {
-            self.warn(format!("recent files: {e}"));
+            self.warn(self.tf("app.recent_files_error", &[("error", &e)]));
         }
     }
 
@@ -754,7 +866,7 @@ impl App {
             .get_or_insert_with(|| crate::recent_files::RecentWriter::start(file));
         writer.renamed(from.to_path_buf(), to.to_path_buf());
         if let Some(e) = writer.take_error() {
-            self.warn(format!("recent files: {e}"));
+            self.warn(self.tf("app.recent_files_error", &[("error", &e)]));
         }
     }
 
@@ -771,31 +883,58 @@ impl App {
             self.remember_recent(&path);
             return Ok(());
         }
+        // The server answers on a place job (R23): the tab comes when the bytes are in.
+        if self.is_remote() {
+            return match crate::place_jobs::open_remote(self, path, false) {
+                Some(Err(msg)) => Err(anyhow::Error::msg(msg)),
+                _ => Ok(()),
+            };
+        }
         // A running project replace never writes a file a tab opens on.
         let claim = commands::search::before_tab_opens(self, &path)
             .map_err(|m| anyhow::Error::new(commands::search::BeingReplaced(m)))?;
-        let mut doc = match Document::open(&path, self.settings.max_highlight_bytes) {
+        let doc = match self
+            .fs()
+            .open_doc(&path, self.settings.max_highlight_bytes, false)
+        {
             Ok(d) => d,
             Err(e) => {
                 if let Some((gate, c)) = claim {
                     gate.open_failed(&c);
                 }
-                anyhow::bail!("{}: {e}", path.display());
+                anyhow::bail!(
+                    "{}: {}",
+                    path.display(),
+                    crate::i18n::doc_error(self.lang(), &e)
+                );
             }
         };
+        self.add_doc(doc, &path);
+        Ok(())
+    }
+
+    /// Shows the just opened `doc` of `path` in a new, active tab, watched where its file
+    /// lives (the local watcher, or the server's in a remote window).
+    pub(crate) fn add_doc(&mut self, mut doc: Document, path: &Path) {
+        let path = path.to_path_buf();
         doc.buffer.set_options(self.buffer_options());
-        if let Some(w) = &mut self.watcher {
+        self.ensure_place_watcher();
+        let mut failed = None;
+        if let Some(w) = self.ws_watcher() {
             doc.set_own_writes(w.own_writes());
             if let Err(e) = w.watch(&path) {
-                let msg = format!("file watching: {e}");
-                self.warn(msg);
+                failed = Some(crate::ui::safe_text::sanitize(&e.to_string()));
             }
+        }
+        if let Some(e) = failed {
+            let msg = self.tf("app.watch_failed", &[("error", &e)]);
+            self.warn(msg);
         }
         if doc.read_only {
             let what = not_utf8_reason(&doc);
-            self.warn(format!(
-                "{} is {what}; opened read-only",
-                self.display_path(&path)
+            self.warn(self.tf(
+                "app.opened_read_only",
+                &[("path", &self.display_path(&path)), ("why", &what)],
             ));
         }
         self.remember_recent(&path);
@@ -809,7 +948,6 @@ impl App {
         // The highlighter starts now (its parse runs on a worker), not at the first frame.
         self.sync_syntax();
         self.sync_mode();
-        Ok(())
     }
 
     /// `path` made absolute (relative to the active root) with `.` and `..` removed
@@ -836,14 +974,15 @@ impl App {
         let drop_old = old
             .filter(|p| still_open(p) == 0 && !self.is_config_file(p))
             .map(Path::to_path_buf);
-        let Some(w) = &mut self.watcher else {
+        let Some(w) = self.ws_watcher() else {
             return;
         };
         if let Some(p) = drop_old {
             w.unwatch(&p);
         }
         if let Err(e) = w.watch(new) {
-            let msg = format!("file watching: {e}");
+            let e = crate::ui::safe_text::sanitize(&e.to_string());
+            let msg = self.tf("app.watch_failed", &[("error", &e)]);
             self.warn(msg);
         }
     }
@@ -887,7 +1026,9 @@ impl App {
             .is_some_and(|p| self.docs.iter().any(|d| d.path.as_deref() == Some(p)))
             // settings.toml and keymap.toml stay watched for the live reload (T24).
             || doc.path.as_deref().is_some_and(|p| self.is_config_file(p));
-        if let (Some(w), Some(p), false) = (&mut self.watcher, &doc.path, shared) {
+        if let (Some(p), false) = (&doc.path, shared)
+            && let Some(w) = self.ws_watcher()
+        {
             w.unwatch(p);
         }
         if let Some(p) = doc
@@ -1009,7 +1150,7 @@ impl App {
             return;
         };
         if let Some(title) = self.views.get(self.active).and_then(|v| v.title) {
-            self.warn(format!("{title}: read-only (generated by vr-ide)"));
+            self.warn(self.tf("app.read_only_generated", &[("title", &title)]));
             return;
         }
         let what = not_utf8_reason(doc);
@@ -1017,8 +1158,8 @@ impl App {
             .path
             .clone()
             .map(|p| self.display_path(&p))
-            .unwrap_or_else(|| "file".to_string());
-        self.warn(format!("{name}: read-only ({what})"));
+            .unwrap_or_else(|| self.t("app.file_word").to_string());
+        self.warn(self.tf("app.read_only_why", &[("name", &name), ("why", &what)]));
     }
 
     /// Edit mode on the active tab (ctrl+i in read mode, D30); a read-only document stays in read mode.
@@ -1050,7 +1191,10 @@ impl App {
     /// The short non-modal hint for an edit attempt in read mode: one notice per burst of
     /// attempts (a repeat only extends its time).
     fn read_mode_hint(&mut self) {
-        let text = format!("Read mode: {} to edit", self.key_hint("editor.edit_mode"));
+        let text = self.tf(
+            "app.read_mode_hint",
+            &[("key", &self.key_hint("editor.edit_mode"))],
+        );
         let expires = Some(Instant::now() + INFO_NOTICE_TTL);
         if let Some(n) = self.notices.iter_mut().find(|n| n.text == text) {
             n.expires = expires;
@@ -1084,7 +1228,7 @@ impl App {
                 KeyCode::Char(' ') if key.modifiers.is_empty() => {
                     self.run_command("file.goto", CmdArgs::None);
                 }
-                _ => self.info(SPACE_HINT),
+                _ => self.info(self.t("app.space_hint")),
             }
             return true;
         }
@@ -1198,6 +1342,27 @@ impl App {
         self.notify(NoticeLevel::Info, text);
     }
 
+    /// The interface language in use (`settings.language`, AC-19); read on every frame, so a
+    /// change shows at once.
+    pub fn lang(&self) -> crate::i18n::Lang {
+        self.settings.language
+    }
+
+    /// Interface text `key` in the language in use (see [`crate::i18n`]).
+    pub fn t(&self, key: &'static str) -> &'static str {
+        crate::i18n::t(self.lang(), key) // i18n-scan: forwards
+    }
+
+    /// The title of command `spec` in the language in use.
+    pub fn cmd_title(&self, spec: &commands::registry::CommandSpec) -> &'static str {
+        crate::i18n::command_title(self.lang(), spec.name, spec.title)
+    }
+
+    /// [`App::t`] with its `{name}` placeholders filled from `args`.
+    pub fn tf(&self, key: &'static str, args: &[(&str, &dyn std::fmt::Display)]) -> String {
+        crate::i18n::tf(self.lang(), key, args) // i18n-scan: forwards
+    }
+
     pub fn warn(&mut self, text: impl Into<String>) {
         self.notify(NoticeLevel::Warning, text);
     }
@@ -1210,6 +1375,7 @@ impl App {
     pub fn tick(&mut self, now: Instant) {
         crate::session::tick(self, now);
         crate::remote::tick(self, now);
+        crate::place_jobs::drain(self);
         crate::git::tick(self, now);
         commands::find::poll(self, now);
         // The welcome screen is the only reader of the monitor: nothing is read behind a file or a panel that covers it.
@@ -1308,9 +1474,16 @@ impl App {
             .display_key("app.palette")
             .filter(|p| p.parse::<KeyChord>().is_ok_and(|k| !legacy_unreachable(&k)));
         match (unsendable, palette, commands::find(cmd)) {
-            (true, Some(p), Some(spec)) => format!("{p} → {}", spec.title),
+            (true, Some(p), Some(spec)) => format!("{p} → {}", self.cmd_title(spec)),
             _ => key,
         }
+    }
+
+    /// The recovery-name prefix of this window's buffers: the SSH workspace's
+    /// ([`crate::recovery::place_prefix`]), `None` in a local window.
+    pub fn recovery_place(&self) -> Option<String> {
+        self.remote()
+            .map(|r| crate::recovery::place_prefix(&r.info().host, &r.info().install_id))
     }
 
     /// Writes the unsaved buffers of `idxs` to the recovery directory before they are
@@ -1328,7 +1501,9 @@ impl App {
         if docs.is_empty() {
             return Ok(Vec::new());
         }
-        let written = crate::recovery::write_docs_in(&docs, &self.workspace, &dir);
+        let place = self.recovery_place();
+        let written =
+            crate::recovery::write_docs_at(&docs, &self.workspace, place.as_deref(), &dir);
         if written.len() == docs.len() {
             Ok(written)
         } else {
@@ -1365,7 +1540,7 @@ impl App {
     /// Runs a command by name; errors become notices. Returns false for unknown names.
     pub fn run_command(&mut self, name: &str, args: CmdArgs) -> bool {
         let Some(spec) = commands::find(name) else {
-            self.warn(format!("unknown command {name:?}"));
+            self.warn(self.tf("app.unknown_command", &[("name", &format!("{name:?}"))]));
             return false;
         };
         // The command guard (SEC-R8): one table decides what a remote window may run.
@@ -1376,7 +1551,7 @@ impl App {
         #[cfg(test)]
         self.ran.push(name.to_owned());
         if let Err(e) = (spec.run)(self, args) {
-            self.error(format!("{}: {e}", spec.title));
+            self.error(format!("{}: {e}", self.cmd_title(spec)));
         }
         self.sync_mode();
         self.sync_explorer_watches();
@@ -1692,7 +1867,7 @@ impl App {
                             if let Some(entry) = self.recent_workspaces.entries.get(i).cloned()
                                 && let Err(e) = commands::slash::open_recent_workspace(self, &entry)
                             {
-                                self.warn(format!("workspace: {e}"));
+                                self.warn(self.tf("ws.recent_open_failed", &[("error", &e)]));
                             }
                         }
                         None => {}
@@ -1801,15 +1976,18 @@ impl App {
                     self.recheck(&p);
                 }
             }
-            FsEvent::Error(msg) => self.warn(format!(
-                "file watching: {msg}; external changes may be missed"
-            )),
+            FsEvent::Error(msg) => self.warn(self.tf("app.watch_error", &[("error", &msg)])),
         }
     }
 
     /// Compares the open document at `path` with the disk: reload when unmodified, otherwise
     /// keep the buffer and mark the tab.
     fn recheck(&mut self, path: &Path) {
+        // The server's version is asked for on a place job (R23).
+        if self.is_remote() {
+            crate::place_jobs::recheck_remote(self, path, false);
+            return;
+        }
         let Some(i) = self
             .docs
             .iter()
@@ -1817,10 +1995,22 @@ impl App {
         else {
             return;
         };
-        let name = self.display_path(path);
         let doc = &mut self.docs[i];
         let before = doc.disk_state;
         let state = doc.check_disk();
+        self.after_disk_check(i, before, state);
+    }
+
+    /// What follows a disk check of document `i` that went from `before` to `state`: a
+    /// modified buffer asks (or its tab is marked), an unmodified one reloads. A remote window
+    /// reloads an unmodified buffer itself before it gets here.
+    pub(crate) fn after_disk_check(&mut self, i: usize, before: DiskState, state: DiskState) {
+        let Some(path) = self.docs.get(i).and_then(|d| d.path.clone()) else {
+            return;
+        };
+        let name = crate::ui::safe_text::sanitize(&self.display_path(&path));
+        let doc = &mut self.docs[i];
+        doc.set_disk_state(state);
         let modified = doc.is_modified();
         // A modified buffer asks (AC-7) unless another dialog is open; then the tab mark and
         // the notice tell, and saving asks.
@@ -1888,7 +2078,7 @@ impl App {
             }
             // A failure without a reason says nothing the user can act on.
             Err(e) if e.is_empty() => {}
-            Err(e) => self.warn(format!("go to file: {e}")),
+            Err(e) => self.warn(self.tf("app.goto_file_error", &[("error", &e)])),
         }
         commands::palette::refresh_keeping_selection(self);
     }
@@ -1898,9 +2088,7 @@ impl App {
     pub(crate) fn note_index_cap(&mut self, listed: usize) {
         if !self.index_cap_noticed {
             self.index_cap_noticed = true;
-            self.info(format!(
-                "go to file lists the first {listed} files of this project"
-            ));
+            self.info(self.tf("app.index_cap", &[("n", &listed)]));
         }
     }
 
@@ -1923,8 +2111,13 @@ impl App {
             .iter()
             .map(|r| (r.path.clone(), r.name.clone()))
             .collect();
-        // Detached: the walk ends when it is done or when `index_rx` is dropped.
-        drop(vr_fs::FileIndex::build_roots(roots, tx));
+        if let Some(remote) = self.remote() {
+            // The server lists its own files (SEC-R8): this disk is never walked.
+            remote.file_list(roots, tx);
+        } else {
+            // Detached: the walk ends when it is done or when `index_rx` is dropped.
+            drop(vr_fs::FileIndex::build_roots(roots, tx));
+        }
         self.index_rx = Some(rx);
     }
 

@@ -189,7 +189,16 @@ fn command_items(app: &App, query: &str) -> Vec<PaletteItem> {
             })
             .collect();
     }
-    let cmds = candidates();
+    let lang = app.lang();
+    // Titles are matched and listed in the language in use.
+    let localized: Vec<CommandSpec> = candidates()
+        .into_iter()
+        .map(|c| CommandSpec {
+            title: crate::i18n::command_title(lang, c.name, c.title),
+            ..*c
+        })
+        .collect();
+    let cmds: Vec<&CommandSpec> = localized.iter().collect();
     rank(query, &cmds)
         .into_iter()
         .map(|(i, hits)| {
@@ -362,7 +371,13 @@ type TextOf = fn(&CommandSpec) -> &'static str;
 pub fn rank(query: &str, cmds: &[&CommandSpec]) -> Vec<(usize, Vec<usize>)> {
     if query.trim().is_empty() {
         let mut all: Vec<usize> = (0..cmds.len()).collect();
-        all.sort_by_key(|&i| (cmds[i].title, cmds[i].name));
+        all.sort_by_cached_key(|&i| {
+            (
+                crate::i18n::sort_key(cmds[i].title),
+                cmds[i].title,
+                cmds[i].name,
+            )
+        });
         return all.into_iter().map(|i| (i, Vec::new())).collect();
     }
     let mut best: HashMap<usize, (u32, Vec<usize>)> = HashMap::new();
@@ -389,6 +404,9 @@ pub fn rank(query: &str, cmds: &[&CommandSpec]) -> Vec<(usize, Vec<usize>)> {
         best.into_iter().map(|(i, (s, h))| (i, s, h)).collect();
     out.sort_by(|a, b| {
         b.1.cmp(&a.1)
+            .then_with(|| {
+                crate::i18n::sort_key(cmds[a.0].title).cmp(&crate::i18n::sort_key(cmds[b.0].title))
+            })
             .then_with(|| cmds[a.0].title.cmp(cmds[b.0].title))
     });
     out.into_iter().map(|(i, _, h)| (i, h)).collect()
@@ -396,11 +414,12 @@ pub fn rank(query: &str, cmds: &[&CommandSpec]) -> Vec<(usize, Vec<usize>)> {
 
 impl Palette {
     /// Shown instead of an empty list.
-    pub fn empty_text(&self) -> &'static str {
+    pub fn empty_text(&self, lang: crate::i18n::Lang) -> &'static str {
+        use crate::i18n;
         match self.mode {
-            PaletteMode::Commands => "No matching commands",
-            PaletteMode::Files if self.indexing => "Indexing files…",
-            PaletteMode::Files => "No matching files",
+            PaletteMode::Commands => i18n::t(lang, "palette.no_commands"),
+            PaletteMode::Files if self.indexing => i18n::t(lang, "palette.indexing"),
+            PaletteMode::Files => i18n::t(lang, "palette.no_files"),
         }
     }
 }
@@ -432,14 +451,25 @@ fn file_items(app: &App, query: &str) -> Vec<PaletteItem> {
             let text = rel.to_string_lossy().into_owned();
             let base_start = text.rfind('/').map_or(0, |b| b + 1);
             let offset = text[..base_start].chars().count();
+            // A name from a server may hold control or direction characters (SEC-R10): shown
+            // made visible, without match marks (their offsets no longer fit).
+            let unsafe_name = text.chars().any(crate::ui::safe_text::is_unsafe_char);
+            let show = |s: &str| {
+                if unsafe_name {
+                    crate::ui::safe_text::sanitize(s)
+                } else {
+                    s.to_string()
+                }
+            };
             PaletteItem {
                 name: "",
-                title: text[base_start..].to_string(),
-                detail: text[..base_start].trim_end_matches('/').to_string(),
+                title: show(&text[base_start..]),
+                detail: show(text[..base_start].trim_end_matches('/')),
                 path: Some(rel),
                 keys: String::new(),
                 hits: hits
                     .into_iter()
+                    .filter(|_| !unsafe_name)
                     .map(|h| h as usize)
                     .filter(|&h| h >= offset)
                     .map(|h| h - offset)

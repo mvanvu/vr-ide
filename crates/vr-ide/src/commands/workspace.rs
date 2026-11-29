@@ -78,11 +78,8 @@ fn remove_folder(app: &mut App, _: CmdArgs) -> CmdResult {
         return Ok(());
     };
     match app.remove_root(id) {
-        Ok(root) => app.info(format!(
-            "workspace: removed {} (nothing on disk was changed)",
-            root.name
-        )),
-        Err(e) => app.warn(e.to_string()),
+        Ok(root) => app.info(app.tf("ws.removed", &[("name", &root.name)])),
+        Err(e) => app.warn(e.message(app.lang())),
     }
     Ok(())
 }

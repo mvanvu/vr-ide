@@ -2380,6 +2380,6 @@ fn menu_close_answered_after_the_run_changed() {
 
 /// Runs a slash command as the palette's Enter does.
 fn slash(app: &mut App, input: &str) -> Result<(), String> {
-    let (c, arg) = crate::commands::slash::parse(input)?;
+    let (c, arg) = crate::commands::slash::parse(crate::i18n::Lang::En, input)?;
     (c.run)(app, &arg)
 }

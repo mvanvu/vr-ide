@@ -28,7 +28,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App, theme: &Theme) {
         return;
     }
     let close = first_key(app, "file.close");
-    if let Some(pos) = render_grid(buf, grid_area, &app.terminal, &close, theme)
+    if let Some(pos) = render_grid(buf, grid_area, &app.terminal, &close, app.lang(), theme)
         && focused
     {
         frame.set_cursor_position(pos);
@@ -65,17 +65,24 @@ fn width_of(s: &str) -> usize {
 /// not passed to the program (D214); otherwise only a click on the editor does.
 fn leave_text(app: &App) -> String {
     if term::hide_key_works(app) {
-        format!("{} hide", first_key(app, "terminal.toggle"))
+        leave_hide(app)
     } else {
-        "click editor".to_string()
+        app.t("terminal.view_click_editor").to_string()
     }
+}
+
+fn leave_hide(app: &App) -> String {
+    app.tf(
+        "terminal.view_hide",
+        &[("key", &first_key(app, "terminal.toggle"))],
+    )
 }
 
 /// What the panel's key hint says, in the state the panel is in: ctrl+` hides a shown panel
 /// wherever the keys are (D280).
 fn hint(app: &App) -> String {
     if !term::has_keys(app) {
-        format!("{} hide ", first_key(app, "terminal.toggle"))
+        format!("{} ", leave_hide(app))
     } else {
         format!("{} ", leave_text(app))
     }
@@ -160,7 +167,7 @@ pub fn tab_bar(app: &App, width: u16) -> TabBar {
         .map(|t| {
             let exit = match t.status() {
                 TermStatus::Exited(code) => format!(" [{code}]"),
-                TermStatus::ConnectionLost => " [connection lost]".to_string(),
+                TermStatus::ConnectionLost => app.t("remote_term.tab_lost").to_string(),
                 TermStatus::Running => String::new(),
             };
             (t.title(), exit)
@@ -303,6 +310,7 @@ pub(crate) fn render_grid(
     area: Rect,
     panel: &TerminalPanel,
     close_key: &str,
+    lang: crate::i18n::Lang,
     theme: &Theme,
 ) -> Option<(u16, u16)> {
     let Some(tab) = panel.active_tab() else {
@@ -311,16 +319,33 @@ pub(crate) fn render_grid(
     };
     let cursor = render_cells(buf, area, Some(tab), panel.selection, theme);
     let w = usize::from(area.width);
-    if let TermStatus::Exited(code) = tab.status() {
+    let status = tab.status();
+    if status != TermStatus::Running {
         let y = area.y + area.height - 1;
         let row = Rect::new(area.x, y, area.width, 1);
         buf.set_style(row, theme.popup);
         // Both actions stay visible: the wording shortens before anything is cut.
-        let forms = [
-            format!(" [process exited {code}] — Enter to restart, {close_key} to close"),
-            format!(" exited {code} · Enter restart · {close_key} close"),
-            format!(" exited {code} · Enter · {close_key}"),
-        ];
+        let code = match status {
+            TermStatus::Exited(code) => code,
+            _ => 0,
+        };
+        let args: [(&str, &dyn std::fmt::Display); 2] =
+            [("code", &code), ("close_key", &close_key)];
+        use crate::i18n::tf;
+        let forms = if status == TermStatus::ConnectionLost {
+            // A server PTY whose link dropped (AC-R15, D32).
+            [
+                tf(lang, "remote_term.lost_long", &args),
+                tf(lang, "remote_term.lost_mid", &args),
+                tf(lang, "remote_term.lost_short", &args),
+            ]
+        } else {
+            [
+                tf(lang, "terminal.exit_long", &args),
+                tf(lang, "terminal.exit_mid", &args),
+                tf(lang, "terminal.exit_short", &args),
+            ]
+        };
         let text = forms.iter().find(|t| width_of(t) <= w).unwrap_or(&forms[2]);
         buf.set_stringn(area.x, y, text, w, theme.popup);
         return None;
@@ -395,8 +420,8 @@ pub fn render_status(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) {
     let (cols, rows) = tab.size();
     let state = match tab.status() {
         TermStatus::Running => String::new(),
-        TermStatus::Exited(code) => format!(" [exited {code}]"),
-        TermStatus::ConnectionLost => " [ended: connection lost]".to_string(),
+        TermStatus::Exited(code) => app.tf("terminal.view_exited", &[("code", &code)]),
+        TermStatus::ConnectionLost => app.t("terminal.view_lost").to_string(),
     };
     let (i, n) = (p.active + 1, p.tabs.len());
     // The way out of a focused terminal outranks its size: the size gives way first.

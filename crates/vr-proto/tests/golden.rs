@@ -569,6 +569,13 @@ fn server_lines() -> Vec<(String, ServerMsg)> {
     ));
     v.push(("End".into(), ServerMsg::End { stream: 4 }));
     v.push(("Pong".into(), ServerMsg::Pong(0x0102_0304_0506_0708)));
+    v.push((
+        "InputCredit".into(),
+        ServerMsg::InputCredit {
+            stream: 4,
+            bytes: 0x0001_0000,
+        },
+    ));
     v
 }
 

@@ -239,8 +239,10 @@ impl GitExec for RemoteGit {
         if let Some(hit) = lock(&self.canon).get(p) {
             return Some(hit.clone());
         }
-        let (id, real) = open_root(&self.remote, p).ok()?;
-        close_root(&self.remote, id);
+        // One session for both: the id is only a number of the helper that answered.
+        let session = self.remote.session().ok()?;
+        let (id, real) = open_root(&session, p).ok()?;
+        close_root(&session, id);
         let mut cache = lock(&self.canon);
         if cache.len() >= CANON_CACHE_MAX {
             cache.clear();

@@ -22,7 +22,7 @@ pub struct Launch {
     /// Files named on the command line, opened in this order.
     pub open_files: Vec<PathBuf>,
     /// Folders left out (nested in another root), for the startup notice.
-    pub notices: Vec<String>,
+    pub notices: Vec<WorkspaceError>,
     /// `--session`: restore the saved session and keep it (D2). Every other launch leaves
     /// the session file alone.
     pub session: bool,
@@ -269,11 +269,10 @@ pub fn resolve(args: &[OsString], cwd: &Path) -> Result<Launch, CliError> {
 }
 
 /// The same folder twice is ignored silently; nesting is said (spec W edge cases).
-fn notices(refused: Vec<WorkspaceError>) -> Vec<String> {
+fn notices(refused: Vec<WorkspaceError>) -> Vec<WorkspaceError> {
     refused
         .into_iter()
         .filter(|e| !matches!(e, WorkspaceError::Duplicate { .. }))
-        .map(|e| e.to_string())
         .collect()
 }
 
@@ -383,7 +382,11 @@ mod tests {
         let l = resolve(&[os("api"), os("api/src")], &base).unwrap();
         assert_eq!(roots(&l), [base.join("api")]);
         assert_eq!(l.notices.len(), 1);
-        assert!(l.notices[0].contains("nested"), "{:?}", l.notices);
+        assert!(
+            l.notices[0].to_string().contains("nested"),
+            "{:?}",
+            l.notices
+        );
         let l = resolve(&[os("api/src"), os("api")], &base).unwrap();
         assert_eq!(roots(&l), [base.join("api/src")]);
         assert_eq!(l.notices.len(), 1);
