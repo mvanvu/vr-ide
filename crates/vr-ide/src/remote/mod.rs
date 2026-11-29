@@ -541,7 +541,7 @@ fn start_handover(app: &mut App, c: Connected) {
 
 /// The sub-folders of a server folder, for the picker (runs on the picker's thread). The error
 /// text is the helper's, made safe to show.
-fn browse(fs: &RemoteFs, dir: &Path) -> ReadResult {
+pub(crate) fn browse(fs: &RemoteFs, dir: &Path) -> ReadResult {
     let list = fs.browse(dir, true).map_err(|e| {
         format!(
             "cannot read: {}",
@@ -680,7 +680,9 @@ pub(crate) fn take_place(app: &mut App, ws: &Workspace) -> bool {
     let Some(h) = app.remote_ui.handover.take() else {
         return true;
     };
-    let place = RemotePlace::new(h.remote, Arc::new(h.fs)).with_target(h.target.clone());
+    let place = RemotePlace::new(h.remote, Arc::new(h.fs.clone()))
+        .with_target(h.target.clone())
+        .with_server(h.fs);
     match app.become_remote(place) {
         Ok(()) => {
             app.remote_ui.record_recent(&h.target, ws.paths());

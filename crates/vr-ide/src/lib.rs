@@ -91,6 +91,8 @@ mod remote_connect_tests;
 #[cfg(test)]
 mod remote_connect_wiring_tests;
 #[cfg(test)]
+mod remote_connect_ws_tests;
+#[cfg(test)]
 mod remote_explorer_tests;
 #[cfg(test)]
 mod remote_file_tests;

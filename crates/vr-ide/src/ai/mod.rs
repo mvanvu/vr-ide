@@ -1198,12 +1198,16 @@ fn open_second(app: &mut App, tool: &str, account: &Option<String>) -> bool {
 
 /// `+ Add folder…` (AC-8, D5): the folder picker popup over the AI picker, which stays open
 /// under it (Esc in the popup comes back to the folder step).
-fn add_folder(app: &mut App, tool: String, account: Option<String>) {
+pub(crate) fn add_folder(app: &mut App, tool: String, account: Option<String>) {
     app.ai.pending_add = None;
-    app.open_folder_picker(
-        "Add Folder",
-        crate::folder_picker::PickFor::AiAddFolder { tool, account },
-    );
+    let why = crate::folder_picker::PickFor::AiAddFolder { tool, account };
+    // A remote window adds a server folder: the picker lists the server, never this disk
+    // (AC-R5, SEC-R8).
+    if app.server_fs().is_some() {
+        crate::commands::workspace::server_picker(app, why);
+        return;
+    }
+    app.open_folder_picker("Add Folder", why);
 }
 
 /// The folder picked from `+ Add folder…`: added with the `/ws add` rules, then a New session
@@ -1217,22 +1221,46 @@ pub(crate) fn add_folder_picked(
 ) {
     // The picker stays open under the folder popup: a team picker adds a team start.
     let team = app.ai.picker.as_ref().is_some_and(|p| p.team);
+    let wait = PendingAdd {
+        tool: tool.clone(),
+        account: account.clone(),
+        picked: picked.clone(),
+        team,
+    };
+    // A server folder (remote window) waits before the check: the path the helper resolves (a
+    // link's target) replaces `picked` in it ([`folder_resolved`]), and the session starts when
+    // that folder becomes a root, whether the answer comes at once, late or after D31.
+    let remote = app.is_remote();
+    if remote {
+        app.ai.pending_add = Some(wait.clone());
+    }
     match app.add_root_checked(&picked) {
+        // Remote: the roots change already started it in the resolved folder.
+        Some(Ok(_)) if remote => {}
         Some(Ok(id)) => {
             let Some(root) = app.workspace.get(id).map(|r| r.path.clone()) else {
                 return;
             };
             start_new_in(app, &tool, account, &root, team);
         }
-        Some(Err(e)) => app.error(format!("AI: Add Folder: {e}")),
-        None => {
-            app.ai.pending_add = Some(PendingAdd {
-                tool,
-                account,
-                picked,
-                team,
-            })
+        Some(Err(e)) => {
+            if remote {
+                app.ai.pending_add = None;
+            }
+            app.error(format!("AI: Add Folder: {e}"));
         }
+        None if remote => {}
+        None => app.ai.pending_add = Some(wait),
+    }
+}
+
+/// The helper resolved the server folder `asked` to `real` (R28e): an AI add waiting for `asked`
+/// now waits for `real`, the path the root is stored under.
+pub(crate) fn folder_resolved(app: &mut App, asked: &Path, real: &Path) {
+    if let Some(wait) = &mut app.ai.pending_add
+        && wait.picked == asked
+    {
+        wait.picked = real.to_path_buf();
     }
 }
 
@@ -1246,7 +1274,12 @@ pub(crate) fn roots_changed(app: &mut App) {
     };
     // The picked folder passed the add check a moment ago, so resolving its links answers at
     // once; roots are stored resolved.
-    let canon = wait.picked.canonicalize().ok();
+    // A server folder (remote window) is never resolved on this disk (SEC-R8).
+    let canon = if app.is_remote() {
+        None
+    } else {
+        wait.picked.canonicalize().ok()
+    };
     let root = app
         .workspace
         .roots()
