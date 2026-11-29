@@ -842,7 +842,7 @@ def _spec(short='', long=''):
 
 def _opts(args, spec, stop_at_operand=False):
     """The operands of `args` when every option is in `spec` (exact names, values consumed), else None. With
-    `stop_at_operand` the first operand and everything after it are returned untouched (xargs, cargo globals)."""
+    `stop_at_operand` the first operand and everything after it are returned untouched (cargo globals)."""
     if spec is None:
         return list(args)
     shorts, longs = spec
@@ -924,7 +924,6 @@ READ_SPECS = {
 }
 READ_PROGRAMS = frozenset(READ_SPECS) | {'sed', 'awk', 'find'}
 SED_SPEC = _spec('nErszue:', 'quiet silent regexp-extended separate null-data posix expression=')
-XARGS_SPEC = _spec('0rtxI:n:L:P:d:a:E:s:', 'null no-run-if-empty verbose max-args= max-procs= delimiter= arg-file=')
 GIT_GLOBAL_FLAGS = ('--no-pager', '-P', '--no-optional-locks', '--literal-pathspecs')
 _LOG = ('#pn:S:G:', 'oneline format= pretty? graph decorate? stat? shortstat name-only name-status since= until= '
         'author= grep= all merges no-merges first-parent reverse left-right cherry-pick abbrev-commit date= follow '
@@ -1303,24 +1302,31 @@ def _git_ok(words, ctx):
         return not ops  # no pathspec: `git commit <path>` stages it like -a would
     if verb == 'restore':
         return '--staged' in rest or any(re.fullmatch(r"-[a-zA-Z]*S[a-zA-Z]*", a) for a in rest)
+    if verb == 'add':
+        # named files only: never `.`, a folder or a glob (BASE-7: other tasks' changes would ride along)
+        return bool(ops) and all(o not in ('.', './') and not os.path.isdir(os.path.join(base, o)) for o in ops)
     if verb == 'rm':
-        return '--cached' in rest
+        # the staged-media step: images / videos or team files leave the index, never project sources
+        return '--cached' in rest and bool(ops) and all(
+            o.startswith('.vr-team/') or re.search(r"\.(?:png|jpe?g|webp|gif|mp4|webm)\Z", o, re.I) for o in ops)
     if verb in ('push', 'fetch'):
         return not any(o.startswith(('+', ':')) for o in ops)
     return True
+
+
+GH_READ = {('pr', 'view'), ('pr', 'list'), ('pr', 'checks'), ('run', 'view'), ('run', 'list'), ('issue', 'view'),
+           ('auth', 'status')}
+GH_READ_SPEC = _spec('q:R:L:s:A:B:H:t:', 'json= jq= repo= limit= state= author= base= head= template= comments')
+# `gh api` only as a GET: no -f / -F / --field / --raw-field / -X / --method / --input in any spelling (exact list)
+GH_API_SPEC = _spec('q:H:it:', 'jq= header= include paginate silent template= cache= hostname=')
+
+
 def _gh_ok(args):
-    if args[:2] == ['auth', 'status'] or (args[:1] in (['pr'], ['run']) and args[1:2] and args[1] in (
-            'view', 'list', 'checks', 'diff', 'status')) or args[:2] == ['repo', 'view']:
-        return True
+    """gh read forms only: pr view / list / checks, run view / list, issue view, auth status, and `api` GET."""
+    if tuple(args[:2]) in GH_READ:
+        return _opts(args[2:], GH_READ_SPEC) is not None
     if args[:1] == ['api']:
-        for j, a in enumerate(args):
-            if a in ('-f', '-F', '--field', '--raw-field', '--input') or a.startswith(('--field=', '--raw-field=', '--input=')):
-                return False
-            if a in ('-X', '--method') and (j + 1 >= len(args) or args[j + 1].upper() != 'GET'):
-                return False
-            if a.startswith(('--method=', '-X')) and a not in ('-X', '--method') and not a.upper().endswith('GET'):
-                return False
-        return True
+        return _opts(args[1:], GH_API_SPEC) is not None
     return False
 
 
@@ -1587,9 +1593,6 @@ def _leader_cmd_ok(words, ctx, piped_in=False, nested=False):
     if prog == 'rm':
         ops = _opts(args, _spec('rfRv', 'recursive force verbose'))
         return bool(ops) and all(_path_ok(t, ctx['cwd'], ctx, 'rm') for t in ops)
-    if prog == 'xargs':
-        rest = _opts(args, XARGS_SPEC, stop_at_operand=True)
-        return bool(rest) and _leader_cmd_ok(rest, ctx, nested=True)
     return False
 
 

@@ -371,6 +371,14 @@ with tempfile.TemporaryDirectory() as write_root:
         "git -C . push --no-verify origin master", "git -C . commit --no-verify -m x", "git -C . merge -s ours x",
         "cargo build", "cargo metadata --manifest-path .vr-team/Cargo.toml", f"{HEAVY} cargo test --target-dir src",
         f"{HEAVY} cargo test -- src/x", f"node {TB}/qr.mjs hello --sv src/main.rs",
+        # quick pass (cases11): no xargs at all, git add / rm --cached of named files only, gh api GET only
+        "xargs -a .vr-team/args sort .vr-team/a", "cat .vr-team/args | xargs sort .vr-team/a",
+        "cat .vr-team/sedargs | xargs sed", "xargs -a .vr-team/args -I X sort X src/main.rs .vr-team/a",
+        "xargs -a .vr-team/list grep -l foo", "find src -name x | xargs grep -l foo", "git -C . add -- .",
+        "git -C . add src", "git -C . add .", "gh api repos/o/r/issues -ftitle=x", "gh api repos/o/r/issues -Ftitle=x",
+        "gh api repos/o/r/issues --raw-field title=x", "gh api -XPOST repos/o/r/issues", "gh api --method=POST x",
+        "gh api --input .vr-team/a x", "gh api --fie title=x x", "gh pr create", "gh pr merge 3", "gh pr view --web",
+        "git -C . rm --cached -- src/a", "find . -name x -newer src -delete",
     ]
     LEADER_ALLOW = [
         # round 3 T6 false positives
@@ -380,7 +388,8 @@ with tempfile.TemporaryDirectory() as write_root:
         "git log --format='%h %s' -3 | head -3", "ls .vr-team/workspace | wc -l", "grep -c '#' .vr-team/workspace/02_tasks.md",
         "cat .vr-team/workspace/02_tasks.md | grep T10", "grep -rn foo src | head", "date +%H:%M",
         "sed -n '1,5p' .vr-team/workspace/02_tasks.md", "sed 's|a|b|g' .vr-team/workspace/02_tasks.md",
-        "awk -F'|' '{print $2}' .vr-team/workspace/02_tasks.md", "find src -name '*.rs' | xargs grep -l foo",
+        "awk -F'|' '{print $2}' .vr-team/workspace/02_tasks.md", "gh pr list", "gh pr view 12 --json title",
+        "gh run list -L 5", "gh issue view 3", "gh api repos/o/r/pulls -q '.[].title'", "git -C . add src/a src/b",
         f"git -C {WT} merge master", "git -C . merge --no-ff team/t1 -m 'Merge T1 # done'", "git -C . merge --abort",
         f"git -C {WT} add src/a src/b && git -C {WT} commit -m 'T1: fix a > b'", "git -C .claude/worktrees/t10 commit --no-edit",
         "git -C . worktree add .claude/worktrees/t11 -b team/t11", "git -C . worktree remove .claude/worktrees/t9",
