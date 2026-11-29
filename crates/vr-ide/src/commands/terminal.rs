@@ -86,7 +86,9 @@ pub const HEIGHT_STEP: u16 = 5;
 pub const HEIGHT_MIN: u16 = 10;
 pub const HEIGHT_MAX: u16 = 90;
 
-/// The largest paste sent to a server PTY at once; the helper's input queue holds 1 MiB.
+/// The largest paste sent to a server PTY at once. Input to a server PTY waits for the helper's
+/// input credit, so a larger paste would not end the program; it would sit in the terminal's
+/// input queue for as long as the program does not read.
 pub const REMOTE_PASTE_MAX: usize = 256 * 1024;
 
 /// The shell when `$SHELL` is unset or cannot be started.
@@ -1542,8 +1544,8 @@ pub fn paste(app: &mut App, text: &str) {
     tab.scroll_to_bottom();
     let bytes = encode_paste(text, tab.grid.modes);
     if remote && bytes.len() > REMOTE_PASTE_MAX {
-        // The helper ends a PTY whose input queue overflows (1 MiB): a paste that size into a
-        // program that is not reading would end the program, so it is not sent.
+        // One paste stays capped; what is sent waits on the link's input credit, so a program
+        // that is not reading holds it back instead of being ended.
         let kib = REMOTE_PASTE_MAX / 1024;
         app.warn(app.tf("remote_term.paste_too_big", &[("kib", &kib)]));
         return;

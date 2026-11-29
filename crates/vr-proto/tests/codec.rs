@@ -164,7 +164,7 @@ fn max_body_is_accepted() {
 
 #[test]
 fn unknown_kinds_are_refused() {
-    for k in [0u8, 10, 11, 0x7f, 0x80, 0xff] {
+    for k in [0u8, 11, 12, 0x7f, 0x80, 0xff] {
         assert_eq!(
             read_one(&raw_frame(1, k, &[]), Side::Client),
             Err(ProtoError::UnknownKind(k))
@@ -179,7 +179,7 @@ fn unknown_kinds_are_refused() {
 #[test]
 fn direction_rules_per_kind() {
     let client_only = [Kind::Req, Kind::Cancel, Kind::Credit, Kind::Ping];
-    let server_only = [Kind::Res, Kind::Evt, Kind::Pong];
+    let server_only = [Kind::Res, Kind::Evt, Kind::Pong, Kind::InputCredit];
     for k in client_only {
         assert!(k.sent_by(Side::Client) && !k.sent_by(Side::Server), "{k:?}");
         let body = valid_len_body(k);
@@ -207,7 +207,7 @@ fn direction_rules_per_kind() {
 
 fn valid_len_body(k: Kind) -> Vec<u8> {
     match k {
-        Kind::Credit => vec![0; 4],
+        Kind::Credit | Kind::InputCredit => vec![0; 4],
         Kind::Ping | Kind::Pong => vec![0; 8],
         Kind::End | Kind::Cancel => vec![],
         _ => vec![0],
@@ -242,7 +242,25 @@ fn body_size_rules_per_kind() {
             read_one(&raw_frame(1, Kind::Credit as u8, &vec![0; n]), Side::Client),
             Err(ProtoError::BadBody(Kind::Credit))
         );
+        assert_eq!(
+            read_one(
+                &raw_frame(1, Kind::InputCredit as u8, &vec![0; n]),
+                Side::Server
+            ),
+            Err(ProtoError::BadBody(Kind::InputCredit))
+        );
     }
+    // A grant belongs to a stream, never to the connection.
+    assert_eq!(
+        read_one(
+            &raw_frame(0, Kind::InputCredit as u8, &[0; 4]),
+            Side::Server
+        ),
+        Err(ProtoError::BadStream {
+            kind: Kind::InputCredit,
+            stream: 0
+        })
+    );
     for n in [0usize, 7, 9] {
         assert_eq!(
             read_one(&raw_frame(0, Kind::Ping as u8, &vec![0; n]), Side::Client),
@@ -406,6 +424,10 @@ fn every_simple_frame_round_trips() {
         },
         ServerMsg::End { stream: 5 },
         ServerMsg::Pong(3),
+        ServerMsg::InputCredit {
+            stream: 8,
+            bytes: limits::INITIAL_PTY_INPUT_CREDIT,
+        },
         ServerMsg::Res {
             stream: 2,
             res: Err(RpcError::Cancelled),
@@ -461,6 +483,16 @@ fn from_frame_rechecks_direction() {
     assert_eq!(
         ClientMsg::from_frame(f),
         Err(ProtoError::WrongDirection(Kind::Res))
+    );
+    // A client cannot grant itself input credit.
+    let f = frame::Frame {
+        stream: 1,
+        kind: Kind::InputCredit,
+        body: vec![0; 4],
+    };
+    assert_eq!(
+        ClientMsg::from_frame(f),
+        Err(ProtoError::WrongDirection(Kind::InputCredit))
     );
     let f = frame::Frame {
         stream: 1,
@@ -1622,6 +1654,7 @@ fn server_variant(m: &ServerMsg) -> &'static str {
         ServerMsg::Data { .. } => "Data",
         ServerMsg::End { .. } => "End",
         ServerMsg::Pong(_) => "Pong",
+        ServerMsg::InputCredit { .. } => "InputCredit",
     }
 }
 
@@ -1654,6 +1687,7 @@ fn server_to_client_messages_are_answers_and_stream_events_only() {
         "Data",
         "End",
         "Pong",
+        "InputCredit",
     ];
     for m in [
         ServerMsg::Res {
@@ -1668,6 +1702,10 @@ fn server_to_client_messages_are_answers_and_stream_events_only() {
             },
         },
         ServerMsg::Pong(0),
+        ServerMsg::InputCredit {
+            stream: 1,
+            bytes: 1,
+        },
     ] {
         assert!(allowed.contains(&server_variant(&m)));
     }

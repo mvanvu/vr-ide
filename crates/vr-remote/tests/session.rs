@@ -373,6 +373,17 @@ mod session {
                 },
                 PROTO + 1,
             ),
+            // A helper from before input credit (PROTO 1) would not pace PTY input.
+            (
+                {
+                    let mut w = welcome();
+                    if let Response::Welcome { proto, .. } = &mut w {
+                        *proto = 1;
+                    }
+                    w
+                },
+                1,
+            ),
             (
                 {
                     let mut w = welcome();

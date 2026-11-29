@@ -9,8 +9,11 @@
 //! A PTY stream: `Evt(PtyStarted)`, then Data both ways and `Evt(PtyFg)` on a foreground change,
 //! then `Res(PtyExit)`. Output is read only while the client has given credit (initial 256 KiB,
 //! plan P-12) and not after a drop (`procs::stop_reading`): the child then blocks on a full PTY.
-//! Input goes through a writer thread with a 1 MiB queue; more ends the stream with `Busy` and
-//! closes the session. A Cancel (tab closed) runs the kill ladder on the session.
+//! Input goes through a writer thread and is paced by input credit (PROTO 2): the client starts
+//! with 256 KiB and gets bytes back in `InputCredit` grants only once they were written to the
+//! PTY, so a program that reads nothing makes the client wait instead of filling the helper.
+//! Input past the credit ends the stream with `Busy` and closes the session (a client that breaks
+//! the contract). A Cancel (tab closed) runs the kill ladder on the session.
 
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
@@ -26,11 +29,13 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::{Mode, OFlags, ResolveFlags};
 use rustix::io::{Errno, FdFlags};
 use rustix::process::{Pid, Signal, WaitId, WaitIdOptions};
 use rustix::pty::OpenptFlags;
 use rustix::termios::Winsize;
+use vr_proto::limits::INITIAL_PTY_INPUT_CREDIT;
 use vr_proto::msg::{AgentTool, Event, Program, PtySig, Request, Response, RpcError};
 
 use crate::dispatch::{Ctx, Inbound, Input, Lane, Stream, rpc_io};
@@ -39,8 +44,13 @@ use crate::{hello, procs};
 
 /// Output bytes the server may send before the client's first Credit (plan P-12).
 pub const INITIAL_CREDIT: u64 = 262_144;
-/// Input bytes queued for one PTY's writer; more ends the stream with `Busy` (plan P-12).
-pub const INPUT_QUEUE_MAX: usize = 1024 * 1024;
+/// Input bytes a client may have sent and not yet got back as `InputCredit`: its starting input
+/// credit. More ends the stream with `Busy` (plan P-12); a client that keeps to the credit never
+/// gets there, whatever the program does with its input.
+pub const INPUT_CREDIT: usize = INITIAL_PTY_INPUT_CREDIT as usize;
+/// Written input is granted back once this much has collected, so typing costs no grant per key;
+/// the client keeps at least three quarters of its credit while the program reads.
+pub const INPUT_GRANT_BATCH: usize = INPUT_CREDIT / 4;
 /// The terminal type every child gets; the client's own `TERM` is never used (SEC-R19).
 pub const TERM: &str = "xterm-256color";
 /// How often the PTY loop looks at cancel, exit and the foreground group.
@@ -365,6 +375,10 @@ fn spawn(l: &Launch, size: Winsize) -> std::io::Result<(Child, OwnedFd)> {
         Mode::empty(),
     )?;
     rustix::termios::tcsetwinsize(&master, size)?;
+    // Only the helper uses the master: non-blocking, so its reader and writer can stop while
+    // the PTY is full or empty instead of holding the fd in a blocked call.
+    let flags = rustix::fs::fcntl_getfl(&master)?;
+    rustix::fs::fcntl_setfl(&master, flags | OFlags::NONBLOCK)?;
 
     let mut cmd = Command::new(&l.program);
     if let Some(a0) = &l.arg0 {
@@ -438,6 +452,9 @@ struct Shared {
     lost: AtomicBool,
     /// The reader saw the end of the PTY (every slave descriptor closed).
     eof: AtomicBool,
+    /// The session is closing (tab closed, Shutdown, input past its credit): queued input is
+    /// dropped and the writer stops, even while the PTY is full.
+    input_stop: AtomicBool,
     status: Mutex<Option<ExitStatus>>,
 }
 
@@ -514,6 +531,7 @@ fn open(
         done: AtomicBool::new(false),
         lost: AtomicBool::new(false),
         eof: AtomicBool::new(false),
+        input_stop: AtomicBool::new(false),
         status: Mutex::new(None),
     });
 
@@ -536,9 +554,9 @@ fn open(
             shared.eof.store(true, Ordering::Release);
         }
         let (tx, rx) = mpsc::channel::<Vec<u8>>();
-        let queued = Arc::new(AtomicUsize::new(0));
-        let (m, q) = (Arc::clone(&master), Arc::clone(&queued));
-        let writer = spawn_thread("vr-server-pty-write", move || write_loop(&m, &rx, &q));
+        let owed = Arc::new(AtomicUsize::new(0));
+        let (m, o, sh) = (Arc::clone(&master), Arc::clone(&owed), Arc::clone(&shared));
+        let writer = spawn_thread("vr-server-pty-write", move || write_loop(&m, &rx, &o, &sh));
         run(
             ctx,
             &shared,
@@ -546,7 +564,7 @@ fn open(
             &master,
             input,
             writer.then_some(tx),
-            &queued,
+            &owed,
         );
     } else if let Some(child) = lock(&held).take() {
         // No waiter: end the session here and reap the leader.
@@ -596,7 +614,7 @@ fn run(
     master: &OwnedFd,
     mut input: Option<Input>,
     mut writer: Option<Sender<Vec<u8>>>,
-    queued: &AtomicUsize,
+    owed: &AtomicUsize,
 ) {
     let mut fg = pid;
     let mut closing = false;
@@ -619,16 +637,19 @@ fn run(
         match got {
             Some(Inbound::Data(d)) if !closing => {
                 let n = d.len();
-                let over = queued.load(Ordering::Acquire) + n > INPUT_QUEUE_MAX;
-                let sent = !over && writer.as_ref().is_some_and(|w| w.send(d).is_ok());
-                if sent {
-                    queued.fetch_add(n, Ordering::AcqRel);
-                } else if over {
+                // Only this thread adds, so the check and the add cannot race; the writer only
+                // takes away what it wrote, after this add.
+                if owed.load(Ordering::Acquire) + n > INPUT_CREDIT {
                     if let Some(s) = lock(&shared.stream).take() {
                         ctx.log().event("pty_input_full", s.id(), n as u64);
-                        s.finish(Err(RpcError::Busy("input queue full".into())));
+                        s.finish(Err(RpcError::Busy("input past its credit".into())));
                     }
                     shared.wake();
+                } else {
+                    owed.fetch_add(n, Ordering::AcqRel);
+                    if !writer.as_ref().is_some_and(|w| w.send(d).is_ok()) {
+                        owed.fetch_sub(n, Ordering::AcqRel);
+                    }
                 }
             }
             Some(Inbound::Credit(n)) => {
@@ -648,6 +669,7 @@ fn run(
             closing = true;
             input = None;
             writer = None;
+            shared.input_stop.store(true, Ordering::Release);
             shared.wake();
             procs::close(ctx, pid);
         }
@@ -704,7 +726,13 @@ fn read_loop(ctx: &Ctx, shared: &Shared, master: &OwnedFd) {
                 return;
             }
             Ok(n) => n,
-            Err(Errno::INTR) | Err(Errno::AGAIN) => continue,
+            Err(Errno::INTR) => continue,
+            Err(Errno::AGAIN) => {
+                if !ready(master, PollFlags::IN, &stop) {
+                    return;
+                }
+                continue;
+            }
             // EIO: every slave descriptor is closed.
             Err(_) => {
                 shared.eof.store(true, Ordering::Release);
@@ -733,19 +761,68 @@ fn read_loop(ctx: &Ctx, shared: &Shared, master: &OwnedFd) {
     }
 }
 
-/// Queued client input → the PTY.
-fn write_loop(master: &OwnedFd, rx: &Receiver<Vec<u8>>, queued: &AtomicUsize) {
+/// Queued client input → the PTY; written bytes go back to the client as input credit in
+/// batches. A program that reads nothing blocks this write, so nothing more is granted and the
+/// client waits with what it has not sent. The master is non-blocking, so a closing session
+/// stops this thread even while the PTY is full: it never holds the master past its stream.
+fn write_loop(master: &OwnedFd, rx: &Receiver<Vec<u8>>, owed: &AtomicUsize, shared: &Shared) {
+    let stop = || shared.input_stop.load(Ordering::Acquire) || shared.done.load(Ordering::Acquire);
+    let mut written = 0usize;
     while let Ok(bytes) = rx.recv() {
         let mut rest = bytes.as_slice();
         while !rest.is_empty() {
+            if stop() {
+                return;
+            }
             match rustix::io::write(master, rest) {
                 Ok(n) => rest = &rest[n..],
-                Err(Errno::INTR) | Err(Errno::AGAIN) => {}
+                Err(Errno::INTR) => {}
+                Err(Errno::AGAIN) => {
+                    if !ready(master, PollFlags::OUT, &stop) {
+                        return;
+                    }
+                }
                 Err(_) => return,
             }
         }
-        queued.fetch_sub(bytes.len(), Ordering::AcqRel);
+        written += bytes.len();
+        if written >= INPUT_GRANT_BATCH {
+            grant(owed, shared, written);
+            written = 0;
+        }
     }
+}
+
+/// How long a reader or writer waiting on the master sleeps before it looks at its stop
+/// condition again.
+const MASTER_WAIT: Timespec = Timespec {
+    tv_sec: 0,
+    tv_nsec: 100_000_000,
+};
+
+/// Waits until the non-blocking master is ready for `events` (or hung up); false once `stop`
+/// holds or poll fails.
+fn ready(master: &OwnedFd, events: PollFlags, stop: &impl Fn() -> bool) -> bool {
+    loop {
+        if stop() {
+            return false;
+        }
+        match poll(&mut [PollFd::new(master, events)], Some(&MASTER_WAIT)) {
+            Ok(0) | Err(Errno::INTR) => {}
+            // Ready, hung up or in error: the next read or write tells which.
+            Ok(_) => return true,
+            Err(_) => return false,
+        }
+    }
+}
+
+/// Gives `n` written bytes back to the client. They leave the owed count before the grant is
+/// sent, so input that answers the grant never looks over credit. A grant that cannot be sent
+/// (answered stream, dropped link) ends with the stream.
+fn grant(owed: &AtomicUsize, shared: &Shared, n: usize) {
+    owed.fetch_sub(n, Ordering::AcqRel);
+    let bytes = u32::try_from(n).unwrap_or(u32::MAX);
+    let _ = shared.with_stream(|s| s.input_credit(bytes));
 }
 
 #[cfg(test)]
