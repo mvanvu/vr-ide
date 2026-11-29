@@ -228,12 +228,14 @@ fn code_of(line: &str, carry: &mut Carry) -> (String, String) {
 }
 
 /// `pattern` in `code` where it starts a path segment: `fs::` in `vr_fs::` or `self.fs::` is
-/// another name, so the character before must not continue an identifier.
+/// another name, so the character before must not continue an identifier. `vr_remote::fs::` is
+/// the server's file system (every call goes through the helper), never the local disk.
 fn has(code: &str, pattern: &str) -> bool {
     let ident = |c: char| c.is_alphanumeric() || c == '_';
     code.match_indices(pattern).any(|(at, _)| {
         !matches!(pattern, "fs::" | "File::")
-            || code[..at].chars().next_back().is_none_or(|c| !ident(c))
+            || (code[..at].chars().next_back().is_none_or(|c| !ident(c))
+                && !(pattern == "fs::" && code[..at].ends_with("vr_remote::")))
     })
 }
 
@@ -508,6 +510,7 @@ let c = '{';
 use vr_fs::LocalFs;
 let node_fs::x = 1;
 let f = self.fs.children();
+use vr_remote::fs::RemoteFs;
 "##;
     assert_eq!(scan(src), vec![], "{src}");
 }

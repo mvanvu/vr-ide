@@ -47,13 +47,31 @@ pub fn not_available(lang: crate::i18n::Lang, feature: &str) -> String {
 pub struct RemotePlace {
     remote: Remote,
     fs: Arc<dyn WorkspaceFs>,
+    /// The ssh target the user connected to, as the one target validator accepted it (R28);
+    /// `None` for a place made without the connect flow (tests).
+    target: Option<String>,
 }
 
 impl RemotePlace {
     /// `fs` is the server's file system over `remote` (vr-remote's `RemoteFs`, filled in by the
     /// connect flow); it must report [`PlaceKind::Remote`].
     pub fn new(remote: Remote, fs: Arc<dyn WorkspaceFs>) -> RemotePlace {
-        RemotePlace { remote, fs }
+        RemotePlace {
+            remote,
+            fs,
+            target: None,
+        }
+    }
+
+    /// The place with the validated ssh target the connect used.
+    pub fn with_target(mut self, target: impl Into<String>) -> RemotePlace {
+        self.target = Some(target.into());
+        self
+    }
+
+    /// The validated ssh target, when the window came from the connect flow.
+    pub fn target(&self) -> Option<&str> {
+        self.target.as_deref()
     }
 
     pub fn remote(&self) -> &Remote {
@@ -139,6 +157,16 @@ impl App {
 
     pub fn is_remote(&self) -> bool {
         self.place.0.is_remote()
+    }
+
+    /// The validated ssh target of a remote window that came from the connect flow (the delete
+    /// dialog, and later the title and status row, name the server by it, never by the
+    /// server's own word).
+    pub fn remote_target(&self) -> Option<&str> {
+        match &self.place.0 {
+            Place::Remote(r) => r.target(),
+            Place::Local(_) => None,
+        }
     }
 
     /// Turns this window into an SSH workspace, once. Arms the process fence when

@@ -79,6 +79,14 @@ impl App {
             .unwrap_or_else(vr_config::state_dir);
         let private = vec![crate::ai::accounts::accounts_dir(&state)];
         let picker = FolderPicker::new(&start, &home, private).titled(title);
+        self.show_folder_picker(picker, why);
+    }
+
+    /// Shows `picker` as the modal folder picker popup (the palette and the explorer menu
+    /// close); `why` says what the pick does.
+    pub(crate) fn show_folder_picker(&mut self, picker: FolderPicker, why: PickFor) {
+        commands::palette::close(self);
+        self.explorer.menu = None;
         self.folder_picker = Some((picker, why));
         self.modal_since = Some(self.now());
         self.dirty = true;
@@ -96,6 +104,14 @@ impl App {
             return;
         };
         self.dirty = true;
+        // The SSH connect's picker (R28): Esc ends the connect too, closing its master.
+        if why == PickFor::RemoteConnect {
+            match picked {
+                Some(path) => crate::remote::folder_picked(self, path),
+                None => crate::remote::picker_cancelled(self),
+            }
+            return;
+        }
         let Some(path) = picked else {
             return;
         };
@@ -110,6 +126,7 @@ impl App {
             PickFor::AiAddFolder { tool, account } => {
                 crate::ai::add_folder_picked(self, tool, account, path);
             }
+            PickFor::RemoteConnect => {}
         }
     }
 
@@ -890,6 +907,11 @@ impl App {
         }
         // Late answers are about files of the folder left: none lands in the new workspace.
         self.place_jobs.clear();
+        // The SSH connect's folders (R28): the window turns remote here, after every question
+        // was answered and before the roots change, so the explorer reads the server.
+        if !crate::remote::take_place(self, &ws) {
+            return;
+        }
         self.workspace = ws;
         self.roots_changed();
         // Results of the old workspace that were not searched again over the new one.

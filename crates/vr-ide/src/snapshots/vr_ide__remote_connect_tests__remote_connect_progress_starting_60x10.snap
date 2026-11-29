@@ -4,9 +4,9 @@ expression: shown
 ---
 
 
-                 ┌ SSH: bob@h ───────────┐
-                 │ ✓ Checking the server │
-                 │ › Starting            │
-                 │                       │
-                 │ esc cancel            │
-                 └───────────────────────┘
+            ┌ SSH: bob@h ──────────────────────┐
+            │ ✓ Checking the server            │
+            │ › Starting                       │
+            │                                  │
+            │ esc cancel                       │
+            └──────────────────────────────────┘

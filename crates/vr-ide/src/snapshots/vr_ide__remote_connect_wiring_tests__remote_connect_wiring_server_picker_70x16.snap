@@ -1,0 +1,19 @@
+---
+source: crates/vr-ide/src/remote_connect_wiring_tests.rs
+expression: "picker_screen(&mut w.app, 70, 16)"
+---
+
+  ┌ Open Folder on bob@h ──────────────────────────────────────────┐
+  │ ~                                                              │
+  │> filter or path (~/…)                               [ ] hidden │
+  │   ..                                                           │
+  │ ▸ other/                                                       │
+  │ ▸ proj/                                                        │
+  │                                                                │
+  │                                                                │
+  │                                                                │
+  │                                                                │
+  │                                                                │
+  │ [Open this folder] [Cancel]                                    │
+  │ enter in  bksp up  ctrl+o open  ctrl+t hidden  esc cancel      │
+  └────────────────────────────────────────────────────────────────┘

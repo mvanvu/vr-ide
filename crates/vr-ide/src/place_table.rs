@@ -106,6 +106,8 @@ pub const COMMANDS: &[(&str, Where)] = &[
     ("workspace.save_as", WORKSPACE_FILE),
     ("workspace.open_recent", RECENT_WORKSPACES),
     ("ssh.connect", PLAIN_SSH),
+    // Refused by the command itself in a remote window ("already connected"), with the target.
+    ("remote.connect", Any),
     ("ai.toggle", RemoteOk),
     ("ai.new", RemoteOk),
     ("ai.next", Any),
@@ -142,6 +144,7 @@ pub const SLASH: &[(&str, Where)] = &[
     ("ai", RemoteOk),
     ("team", AI_TEAM),
     ("ssh", PLAIN_SSH),
+    ("remote", Any),
     ("ws add", RemoteOk),
     ("ws remove", RemoteOk),
     ("ws save", WORKSPACE_FILE),
