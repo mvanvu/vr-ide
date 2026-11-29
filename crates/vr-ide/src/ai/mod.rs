@@ -280,6 +280,10 @@ pub struct AiPanel {
     /// The shared history folder of each tool that has one (AC-2, SEC-21), set at startup by
     /// [`history::configure`]; empty: no account shares history (tests that do not set it).
     pub history_dirs: std::collections::BTreeMap<String, PathBuf>,
+    /// The login shell's `PATH`, read at startup for a launch without a terminal (A5); agents
+    /// are looked up on it before vr-ide's own `PATH` ([`agent_path`]). Empty in tests that do
+    /// not set one.
+    pub login_path: spawn::LoginPath,
     /// The program claude's statusLine runs (`vr-ide --ai-statusline`); `None`: this executable.
     /// Tests point it at a stand-in, the unit-test binary not being vr-ide.
     pub usage_exe: Option<PathBuf>,
@@ -338,6 +342,7 @@ impl AiPanel {
             list_rows: 0,
             state_dir: None,
             history_dirs: Default::default(),
+            login_path: Default::default(),
             usage_exe: None,
             usage_swept: false,
             usage_warned: false,
@@ -907,7 +912,7 @@ fn start_program(
     start: spawn::Start<'_>,
     root: &Path,
 ) -> Result<Started, String> {
-    let path = std::env::var_os("PATH");
+    let path = agent_path(app);
     let program = spawn::resolve(&tool.command, path.as_deref())
         .ok_or_else(|| format!("{} not on PATH (ai_tools in settings)", tool.name))?;
     let words = match start {
@@ -1434,6 +1439,12 @@ fn add_account(app: &mut App) {
     }
 }
 
+/// The `PATH` every agent is looked up on and started with (A5): the login shell's, then
+/// vr-ide's own, so the tools and their accounts are the same whatever launched vr-ide.
+pub(crate) fn agent_path(app: &App) -> Option<OsString> {
+    spawn::tool_path(app.ai.login_path.get(), std::env::var_os("PATH").as_deref())
+}
+
 /// The named accounts of `tool` (D63): once there is one, the tool's own config is offered nowhere.
 pub(crate) fn named_accounts(app: &App, tool: &str) -> Vec<String> {
     match app.ai.state_dir.as_deref() {
@@ -1454,7 +1465,7 @@ fn login_tab(
     root: &Path,
 ) -> Result<&'static str, String> {
     let (words, hint) = accounts::login(&tool.name).ok_or("no login for this tool")?;
-    let path = std::env::var_os("PATH");
+    let path = agent_path(app);
     let program = spawn::resolve(&tool.command, path.as_deref())
         .ok_or_else(|| format!("{} not on PATH (ai_tools in settings)", tool.name))?;
     share_history(app, &tool.name, Some(name));

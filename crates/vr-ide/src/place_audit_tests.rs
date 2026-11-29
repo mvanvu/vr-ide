@@ -90,7 +90,7 @@ const BASELINE: &[(&str, usize)] = &[
 
 /// Marked lines per file (path beneath `src/`). A marker is a reviewed exception, so a new one
 /// needs a row change here too; counts may only go down, like [`BASELINE`].
-const MARKED: &[(&str, usize)] = &[("git.rs", 2)];
+const MARKED: &[(&str, usize)] = &[("ai/spawn.rs", 1), ("git.rs", 2)];
 
 /// One audited line.
 #[derive(Debug, Clone, PartialEq, Eq)]

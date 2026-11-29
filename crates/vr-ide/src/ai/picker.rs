@@ -138,7 +138,7 @@ impl Picker {
     ) -> Picker {
         // Taken before the rows are read: a change made meanwhile is seen by the next [`sync`].
         let stamp = store_stamp(app.ai.state_dir.as_deref());
-        let path = std::env::var_os("PATH");
+        let path = super::agent_path(app);
         let mut rows = Vec::new();
         let mut missing = Vec::new();
         for tool in &app.settings.ai_tools {
