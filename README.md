@@ -841,6 +841,29 @@ as you configured them. The session stays an ordinary panel tab (a notice says w
 The remote side can draw anything inside the session, including something that looks like
 vr-ide. The last row (`SSH <target>`) is drawn by vr-ide and cannot be written by the session.
 
+### Remote workspace over SSH
+
+A vr-ide window can open a folder of a remote Linux server (x86_64 or aarch64) and work on it like
+a local one: explorer, editing, terminals, AI sessions, search and git all run on the server. It
+uses your system `ssh`, so `~/.ssh/config`, keys and known hosts apply.
+
+Connect with `ctrl+f1` (**SSH: Connect to Host…**), `/remote host`, or the **SSH: Connect to
+Host…** entry on the welcome screen. Pick or type a host, answer ssh's questions once in the login
+tab, then pick a folder of the server. The window title shows `[SSH: host]` and the status row
+`SSH: host`. If the connection drops, tabs keep their text and vr-ide reconnects on its own;
+terminals and AI sessions on the server end and restart with Enter.
+
+What runs where: the editor and its screen run on your machine; files, terminals, AI tools
+(`claude`, `codex`, found on the server), search and git run on the server, with the server's own
+logins. Nothing local touches server paths.
+
+What is installed on the server: one static helper under `~/.vr-ide-server` (setting
+`remote.install_dir`) and nothing else. It runs only while you are connected. Delete that folder
+to remove it. The helper comes with vr-ide or is downloaded once over HTTPS and checked by sha256.
+
+Full description, settings, security notes and what is not available yet:
+[docs/remote.md](docs/remote.md).
+
 ### Git
 
 In a git repository the gutter marks changed lines and the status bar shows the branch with
