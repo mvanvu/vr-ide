@@ -380,6 +380,24 @@ with tempfile.TemporaryDirectory() as write_root:
         "gh api --input .vr-team/a x", "gh api --fie title=x x", "gh pr create", "gh pr merge 3", "gh pr view --web",
         "git -C . rm --cached -- src/a", "find . -name x -newer src -delete",
     ]
+    # T10b: the old SKILL forms the new guard blocks (each has a rewritten allowed form in LEADER_ALLOW below)
+    LEADER_DENY += [
+        "common=$(git rev-parse --path-format=absolute --git-common-dir); root=$(dirname \"$common\")",
+        "mkdir -p \"$TEAM_WS\"", "echo '**/qa-artifacts/' >> .vr-team/.gitignore",
+        "( cd /x && ./rule-checks.sh env-drift )", f"export TEAM_BIN={TB} TEAM_STATE=/x/.vr-team",
+        "$TEAM_BIN/rule-checks.sh resolve .", "printf -- '- %s %s\\n' \"$(date +%H:%M)\" 'note' >> .vr-team/workspace/02_tasks.md",
+        f"python3 {TB}/monitor-scan.py . > .vr-team/workspace/monitor-scan.md",
+        f"git -C {WT} show master:.vr-team/workspace/a.md > {WT}/.vr-team/workspace/a.md",
+        "git config user.name 'Some Name'", "git config credential.https://github.com.username someone",
+        "git push --dry-run", "git fetch", "git merge --no-ff team/t1", "git merge --abort", "git add src/a",
+        "git commit -m 'T1: fix a'", "git commit --no-edit", "git worktree add .claude/worktrees/t11 -b team/t11",
+        "git submodule update --init", "git restore --staged --pathspec-from-file=.vr-team/workspace/pre-run-staged.txt",
+        "git pull --ff-only", "git -C . pull --ff-only", "git -C . commit -a -m 'x'", "git -C . commit src/a -m 'x'",
+        "git -C . merge --no-f team/t1", "GIT_INDEX_FILE=/tmp/x git -C . read-tree HEAD",
+        "git -C . update-ref refs/heads/x HEAD", "cargo install --path .", "git config --global user.name x",
+        "git -C . config --global user.name x",
+        f"d=$(cd \"{TB}/../../..\" && pwd)",
+    ]
     LEADER_ALLOW = [
         # round 3 T6 false positives
         "cut -d'|' -f2 --output-delimiter=, .vr-team/workspace/02_tasks.md", "cargo metadata --no-deps --format-version 1",
@@ -411,6 +429,26 @@ with tempfile.TemporaryDirectory() as write_root:
         "rm -rf -- .claude/worktrees/t10/target", "gh auth status", "gh api user", "command -v pnpm",
         "ls -la .claude/worktrees/",
     ]
+    # T10b: the rewritten SKILL steps, each one passes the guard
+    LEADER_ALLOW += [
+        f"{TB}/rule-checks.sh resolve {write_root}", f"{TB}/rule-checks.sh resolve .",
+        f"{TB}/rule-checks.sh migrate-state {write_root}",
+        f"{TB}/rule-checks.sh restore-team-file {WT} .vr-team/workspace/04_dev_T1.md",
+        f"python3 {TB}/monitor-scan.py {write_root} --transcript /x/a.jsonl --out {write_root}/.vr-team/workspace/monitor-scan.md",
+        f"python3 {TB}/monitor-scan.py {write_root} --out={write_root}/.vr-team/workspace/monitor-scan.md",
+        "git -C . config user.name 'Some Name' && git -C . config user.email some@example.com",
+        "git -C . config credential.https://github.com.username someone", "git -C . push --dry-run",
+        "git -C . fetch", "git -C . rev-list --left-right --count 'HEAD...@{u}'", "git -C . merge --ff-only '@{u}'",
+        "git -C . diff --cached --name-only",
+        "git -C . restore --staged --pathspec-from-file=/x/.vr-team/workspace/pre-run-staged.txt",
+        "git -C . add -- src/a .vr-team/workspace/02_tasks.md && git -C . commit -m 'T1: fix a'",
+        f"git -C . commit -F /tmp/claude-1000/p/{SESSION}/scratchpad/msg.txt",
+        f"git -C {WT} add -- src/a && git -C {WT} commit --no-edit", f"git -C {WT} merge master",
+        "git -C . merge --no-ff team/t1", f"git -C {WT} submodule update --init", "git -C . worktree add .claude/worktrees/t11 -b team/t11",
+        "git -C . rev-parse --path-format=absolute --git-common-dir", "git -C . branch --show-current",
+        "git -C . add -- .vr-team/workspace/a.md .vr-team/workspace/b.md",
+        f"{TB}/rule-checks.sh task-diff T10 --name-only", "git -C . add -- src/a src/b",  # stage_denied suggestion
+    ]
     for command, expected in [(c, True) for c in LEADER_DENY] + [(c, False) for c in LEADER_ALLOW]:
         call = {"tool_input": {"command": command}, "cwd": write_root, "session_id": SESSION}
         if guard.bash_denied(call, write_root) != expected:
@@ -429,6 +467,21 @@ with tempfile.TemporaryDirectory() as write_root:
                 "cwd": write_root}
         if guard.edit_denied(call, write_root) != expected:
             problem(ROOT / "hooks" / "leader-guard.py", f"leader Write should be {'denied' if expected else 'allowed'}: {rel}")
+
+# T10b: the SKILL steps the leader guard blocks stay rewritten (the guard cases above prove the new forms pass)
+for rel, needle in [
+        ("skills/dev-team/references/team-paths.md", "( cd \"$root\""), ("skills/dev-team/references/team-paths.md", "mkdir -p \"$TEAM_WS\""),
+        ("skills/dev-team/SKILL.md", "export TEAM_BIN=…"), ("skills/dev-team/SKILL.md", "printf -- '- %s %s"),
+        ("skills/dev-team/SKILL.md", "d=$(cd"), ("skills/dev-team/SKILL.md", "<main>:<path> > "),
+        ("skills/dev-team/SKILL.md", "git pull --ff-only"), ("skills/monitor/SKILL.md", "> $TEAM_WS/monitor-scan.md"),
+        ("skills/monitor/references/monitor-checks.md", "> $TEAM_WS/monitor-scan.md")]:
+    if needle in (ROOT / rel).read_text(encoding="utf-8"):
+        problem(ROOT / rel, f"leader step the guard denies is back: {needle!r}")
+RULE_CHECKS = (ROOT / "skills/project-profiling/references/rule-checks.sh").read_text(encoding="utf-8")
+if "resolve) resolve" not in RULE_CHECKS or "restore-team-file) restore_team_file" not in RULE_CHECKS:
+    problem(ROOT / "skills/project-profiling/references/rule-checks.sh", "rule-checks.sh needs the `resolve` and `restore-team-file` subcommands")
+if "'--out'" not in (ROOT / "skills/project-profiling/references/monitor-scan.py").read_text(encoding="utf-8"):
+    problem(ROOT / "skills/project-profiling/references/monitor-scan.py", "monitor-scan.py needs its own --out option")
 
 # 8: leader guard — a new board note line may not start with a time ahead of the clock
 NOW = time.mktime(  # local clock 19:06

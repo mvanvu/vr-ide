@@ -807,8 +807,8 @@ def chained_merge_denied(data):
 LEADER_CD = re.compile(r'(?:^|&&|\|\||;|\n)\s*cd(?:\s|$)')
 CD_REASON = (
     "vr-team guard: the leader never `cd`s — its shell keeps the directory between calls and the "
-    "user's `!` commands run in it. Use absolute paths, `git -C <dir>`, a tool's own directory flag, or a "
-    "subshell `( cd <dir> && … )`.")
+    "user's `!` commands run in it, and a subshell `( cd <dir> && … )` is denied too. Use absolute paths, "
+    "`git -C <dir>`, or a tool's own directory flag.")
 
 
 def cd_denied(data):
@@ -2689,7 +2689,7 @@ def main():
         deny("vr-team guard: stage only the task's own files by name (BASE-7), never `git add -A`, "
              "`git add .`, `-u`, a whole folder, the whole `git status` list, a `--pathspec-from-file` list or `xargs git add` "
              "(also through `git -C <dir>` or a list built in an earlier call); other tasks' unreviewed changes would "
-             "ride along. Stage named files, or `git add -- $($TEAM_BIN/rule-checks.sh task-diff <id> --name-only)`. "
+             "ride along. Stage named files: list them with `<absolute TEAM_BIN>/rule-checks.sh task-diff <id> --name-only`, then run `git -C <dir> add -- <named files>`. "
              "Reaching a denied effect another way counts as resending the denied call (BASE-34).")
         return
     if hotfix_active(data):
