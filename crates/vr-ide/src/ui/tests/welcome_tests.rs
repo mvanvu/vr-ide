@@ -1073,19 +1073,8 @@ fn calendar_snapshots_multi_root_narrow_form() {
     set_today(TEST_TODAY);
 }
 
-/// The columns of `│` per row of the left column's calendar rows are one column.
-fn grid_rows(rows: &[String]) -> Vec<(usize, &String)> {
-    rows.iter()
-        .enumerate()
-        .filter(|(_, r)| {
-            let left: String = r.chars().take(58).collect();
-            left.contains('│') && left.chars().filter(|c| c.is_ascii_digit()).count() >= 1
-        })
-        .collect()
-}
-
 #[test]
-fn the_grid_starts_on_monday_ends_on_sunday_and_keeps_its_divider_in_one_column() {
+fn the_grid_starts_on_monday_ends_on_sunday_and_has_no_inner_divider() {
     let mut app = on(welcome_app(), NOV_2026, Lang::Vi);
     let rows = lines(&mut app, 120, 36);
     let head = rows
@@ -1096,12 +1085,12 @@ fn the_grid_starts_on_monday_ends_on_sunday_and_keeps_its_divider_in_one_column(
         head.find("T2").unwrap() < head.find("CN").unwrap(),
         "{head}"
     );
-    // Every grid row (heading, six weeks) has its divider in column 30 (2 margin + 28 grid).
-    let at = |r: &str| r.chars().take(58).position(|c| c == '│');
+    // The page sits beside the grid with air between them, not a rule: no `│` inside the block
+    // left of the screen's own column divider.
     let head_row = rows.iter().position(|r| r == head).unwrap();
-    let divider = at(head).unwrap();
     for r in &rows[head_row..head_row + 7] {
-        assert_eq!(at(r), Some(divider), "{}", rows.join("\n"));
+        let left: String = r.chars().take(58).collect();
+        assert!(!left.contains('│'), "{}", rows.join("\n"));
     }
     assert!(rows[head_row + 6].contains("30"), "{}", rows.join("\n"));
     // 1 Nov 2026 is a Sunday: the last column of the first week.
@@ -1110,7 +1099,6 @@ fn the_grid_starts_on_monday_ends_on_sunday_and_keeps_its_divider_in_one_column(
         "{}",
         rows.join("\n")
     );
-    assert!(grid_rows(&rows).len() >= 7);
     set_today(TEST_TODAY);
 }
 
@@ -1147,9 +1135,9 @@ fn a_four_week_month_leaves_no_dead_row_under_the_page() {
     let rows = lines(&mut app, 120, 36);
     let rule = rows.iter().position(|r| r.contains("LỊCH")).unwrap();
     let left = |r: &String| r.chars().take(57).collect::<String>();
-    // Rule, heading, four weeks, then the can chi rows of the page run on to the sixth block
+    // Rule, heading, four weeks, then the page (numeral, can chi, spirit) runs on to the seventh block
     // row; the almanac lines follow with no blank row between.
-    for r in &rows[rule..rule + 8] {
+    for r in &rows[rule..rule + 9] {
         assert!(
             !left(r).trim().is_empty(),
             "blank row inside the block:\n{}",
@@ -1157,7 +1145,7 @@ fn a_four_week_month_leaves_no_dead_row_under_the_page() {
         );
     }
     assert!(
-        left(&rows[rule + 7]).contains("Tiết"),
+        left(&rows[rule + 8]).contains("Tiết"),
         "{}",
         rows.join("\n")
     );
