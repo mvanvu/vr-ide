@@ -109,6 +109,8 @@ const MARKED: &[(&str, usize)] = &[
     ("commands/terminal.rs", 4),
     ("folder_picker.rs", 5),
     ("git.rs", 5),
+    // local-only (SEC-O13): an account folder under vr-ide's own state dir (team switch)
+    ("orch/accounts.rs", 1),
     // local-only (SEC-O13)
     ("orch/mcp.rs", 1),
     // local-only (SEC-O13)

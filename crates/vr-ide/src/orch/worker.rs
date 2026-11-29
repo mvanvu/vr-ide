@@ -278,9 +278,16 @@ pub fn bash_rules(crates: &[CrateName]) -> Vec<String> {
 /// `--no-index` reads one.
 pub const DENY: [&str; 2] = ["Bash(git *--output*)", "Bash(git *--no-index*)"];
 
+/// Set (to the worker's role: `developer`, `reviewer` or `qc`) in a worker session's settings
+/// `env` only, so the team guard tells a worker
+/// from the leader (P2-10b); every other spawn of vr-ide removes an inherited one
+/// (`ai::spawn::internal_vars`).
+pub const WORKER_ENV: &str = "AI_DEV_TEAM_WORKER";
+
 /// The worker's `--settings` json, from code only (SEC-O9): `permissions.allow` = its MCP tools
-/// and [`bash_rules`]; [`DENY`] denied; bypass mode disabled.
-pub fn settings_json(crates: &[CrateName]) -> Value {
+/// and [`bash_rules`]; [`DENY`] denied; bypass mode disabled; `env` marks the session (and its
+/// hook processes) as a worker of `agent`'s role ([`WORKER_ENV`]).
+pub fn settings_json(crates: &[CrateName], agent: Agent) -> Value {
     let mut allow: Vec<String> = WORKER_TOOLS
         .iter()
         .map(|t| format!("mcp__{SERVER}__{t}"))
@@ -291,7 +298,8 @@ pub fn settings_json(crates: &[CrateName]) -> Value {
             "allow": allow,
             "deny": DENY,
             "disableBypassPermissionsMode": "disable",
-        }
+        },
+        "env": { WORKER_ENV: agent.name() },
     })
 }
 
@@ -989,7 +997,7 @@ fn launch(
     let [mcp_name, settings_name] = run_file_names(&spec.session);
     let mcp_config = write_run_file(&env.run_dir, &mcp_name, cfg.to_string().as_bytes())
         .map_err(io_err("writing the MCP config"))?;
-    let settings = serde_json::to_vec_pretty(&settings_json(&spec.crates))
+    let settings = serde_json::to_vec_pretty(&settings_json(&spec.crates, spec.agent))
         .map_err(|e| WorkerError::Io(e.to_string()))?;
     let settings = write_run_file(&env.run_dir, &settings_name, &settings)
         .map_err(io_err("writing the settings"))?;
@@ -1246,6 +1254,8 @@ esac
             ("FAKE_MODE", mode),
             ("VR_IDE_TEAM_TOKEN", "leaked-leader-token"),
             ("VR_IDE_SOMETHING", "1"),
+            // A stale marker inherited by vr-ide: the worker's comes from its settings only.
+            ("AI_DEV_TEAM_WORKER", "stale"),
             ("LANG", "C"),
         ]
         .into_iter()
@@ -1394,7 +1404,8 @@ esac
                 ],
                 "deny": ["Bash(git *--output*)", "Bash(git *--no-index*)"],
                 "disableBypassPermissionsMode": "disable",
-            }
+            },
+            "env": {"AI_DEV_TEAM_WORKER": "developer"},
         })
     }
 
@@ -1524,6 +1535,16 @@ esac
             let ours = child_env(&fx.env.base_env).into_iter().any(|(n, _)| n == k);
             assert!(ours || set == Some(None), "{k:?} is inherited");
         }
+        // The worker marker reaches claude through its settings, never the inherited value.
+        assert!(
+            !cmd.get_envs().any(|(n, v)| n == WORKER_ENV && v.is_some()),
+            "an inherited worker marker is passed on"
+        );
+        assert!(
+            !child_env(&fx.env.base_env)
+                .iter()
+                .any(|(n, _)| n == WORKER_ENV)
+        );
     }
 
     #[test]
@@ -1705,7 +1726,15 @@ esac
                 assert!(!all.contains("secret.txt =>"), "git {args:?} leaks: {all}");
             }
         }
-        let settings = settings_json(&[CrateName::parse("x").unwrap()]);
+        let settings = settings_json(&[CrateName::parse("x").unwrap()], Agent::Developer);
+        for (agent, role) in [
+            (Agent::Developer, "developer"),
+            (Agent::Reviewer, "reviewer"),
+            (Agent::Qc, "qc"),
+        ] {
+            let s = settings_json(&[CrateName::parse("x").unwrap()], agent);
+            assert_eq!(s["env"], json!({"AI_DEV_TEAM_WORKER": role}));
+        }
         assert_eq!(
             settings["permissions"]["deny"],
             json!(["Bash(git *--output*)", "Bash(git *--no-index*)"])

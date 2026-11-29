@@ -49,13 +49,16 @@ use crate::ai::{history, usage};
 pub const TOOL: &str = "claude";
 /// Ended runs remembered so a late event of one is ignored.
 const RETIRED_MAX: usize = 256;
-/// Runs whose account is remembered.
-const RUNS_MAX: usize = 256;
+/// Ended runs whose account is remembered (a late limit event of one still finds it); live
+/// runs are never forgotten (review_P2-14 #3).
+const ENDED_RUNS_MAX: usize = 256;
 
 /// One worker run as the switch sees it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Live {
     pub handle: String,
+    /// The board feature of its row.
+    pub board: String,
     pub task_id: String,
     pub agent: Agent,
     pub session: SessionId,
@@ -76,7 +79,7 @@ pub trait Team {
 }
 
 /// `env` for a run on the account whose variables are `account_env`
-/// ([`TeamAccounts::spawn_env`]): the account's `CLAUDE_CONFIG_DIR` replaces an inherited one;
+/// ([`Spawn::env`]): the account's `CLAUDE_CONFIG_DIR` replaces an inherited one;
 /// nothing (the tool's own config) leaves vr-ide's own environment as it is.
 pub fn worker_env_on(env: &WorkerEnv, account_env: &[(OsString, OsString)]) -> WorkerEnv {
     let mut env = env.clone();
@@ -93,9 +96,31 @@ pub fn worker_env_on(env: &WorkerEnv, account_env: &[(OsString, OsString)]) -> W
 pub struct Config {
     /// vr-ide's state dir (`accounts/`, the shared account state).
     pub state: PathBuf,
-    /// claude's shared history folder (`ai::history::dirs`); `None`: no named account can take a
-    /// conversation along, so none is a target.
+    /// claude's shared history folder (`ai::history::dirs`); `None`: no account (claude's own
+    /// config included) is known to share it, so none is a target.
     pub shared_history: Option<PathBuf>,
+}
+
+/// The account a new worker starts on, from [`TeamAccounts::spawn_env`]; handed back to
+/// [`TeamAccounts::started`] so the run is recorded on the account it was really built for,
+/// even when the team's account changed in between (review_P2-14 #2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Spawn {
+    /// `None`: claude's own config.
+    pub account: Option<String>,
+    /// The account's history was the shared one when the run started (review_P2-14 #1).
+    pub shared: bool,
+    /// The variables of the account ([`worker_env_on`]).
+    pub env: Vec<(OsString, OsString)>,
+}
+
+/// A worker left paused by a call: the runtime puts its row back (review_P2-14 #4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Kept {
+    pub board: String,
+    pub task_id: String,
+    /// Why it was not resumed (no account names from outside the account list).
+    pub reason: String,
 }
 
 /// What one call did.
@@ -103,26 +128,49 @@ pub struct Config {
 pub enum Outcome {
     /// Not a limit, or a run the switch already ended.
     Ignored,
-    /// The workers on `from` were paused and `resumed` (task ids) run on `to` now; `kept`
-    /// (task ids) stay paused (their run did not end, their resume failed, or their cap is met).
+    /// The workers on `from` were paused and `resumed` (task ids) run on `to` now; `kept` stay
+    /// paused (their run did not end, their resume failed, their cap is met, or their history
+    /// was not shared and cannot move).
     Switched {
         from: Option<String>,
         to: Option<String>,
         resumed: Vec<String>,
-        kept: Vec<String>,
+        kept: Vec<Kept>,
     },
     /// No account has room: the workers stay paused and scheduling stays paused until `until`
     /// (unix seconds); `known`: a reset an account reported, else a retry after
     /// [`limits::GUESSED_LIMIT`].
     Waiting { until: i64, known: bool },
+    /// A run whose account is not known reported a limit: only that run was paused (nothing
+    /// is resolved to the team's current account).
+    Paused { kept: Vec<Kept> },
+}
+
+/// A worker being moved, with the account its run was on.
+#[derive(Debug, Clone)]
+struct Moving {
+    live: Live,
+    account: Option<String>,
+    /// That account's history was the shared one when the run started.
+    shared: bool,
 }
 
 /// Workers paused for want of an account.
 #[derive(Debug)]
 struct Wait {
     until: i64,
-    workers: Vec<Live>,
+    /// Each with its own account: a wait merged from events of several accounts keeps them all
+    /// (review_P2-14 #5).
+    workers: Vec<Moving>,
     from: Option<String>,
+}
+
+/// The account of one run started on this side.
+#[derive(Debug, Clone)]
+struct RunInfo {
+    handle: String,
+    account: Option<String>,
+    shared: bool,
 }
 
 /// The team's accounts: which one new workers start on, the holds, the pause of scheduling.
@@ -130,9 +178,11 @@ pub struct TeamAccounts {
     cfg: Config,
     /// The account new workers start on (`None`: claude's own config).
     current: Option<String>,
+    /// Its history is the shared one (checked when it became current).
+    current_shared: bool,
     holds: BTreeMap<String, AccountLock>,
-    /// The account of each run started on this side (oldest first, bounded).
-    runs: VecDeque<(String, Option<String>)>,
+    /// The account of each run started on this side (oldest first; ended ones bounded).
+    runs: VecDeque<RunInfo>,
     /// Runs the switch ended: their late events are ignored.
     retired: VecDeque<String>,
     paused: Arc<AtomicBool>,
@@ -146,20 +196,15 @@ pub struct TeamAccounts {
 
 impl TeamAccounts {
     /// The team starts on `current` (a name from `ai::accounts::for_tool`, held from now on, or
-    /// `None` for claude's own config).
+    /// `None` for claude's own config). Its history link is checked as a target's is
+    /// (SEC-28): when it is not shared, workers still start there, but none of them is ever
+    /// resumed on another account (its conversation would not be found there).
     pub fn new(cfg: Config, current: Option<String>) -> Result<TeamAccounts, String> {
-        let mut holds = BTreeMap::new();
-        if let Some(name) = current.as_deref() {
-            if !acc::for_tool(&cfg.state, TOOL).iter().any(|a| a == name) {
-                return Err(format!("{} is no {TOOL} account", acct_name(Some(name))));
-            }
-            acc::ready(Some(&cfg.state), TOOL, name)?;
-            holds.insert(name.to_owned(), acc::hold(&cfg.state, name)?);
-        }
-        Ok(TeamAccounts {
+        let mut t = TeamAccounts {
             cfg,
-            current,
-            holds,
+            current: None,
+            current_shared: false,
+            holds: BTreeMap::new(),
             runs: VecDeque::new(),
             retired: VecDeque::new(),
             paused: Arc::new(AtomicBool::new(false)),
@@ -167,7 +212,33 @@ impl TeamAccounts {
             starts: HashMap::new(),
             warned: BTreeSet::new(),
             notices: Vec::new(),
-        })
+        };
+        match current.as_deref() {
+            Some(name) => {
+                if !acc::for_tool(&t.cfg.state, TOOL).iter().any(|a| a == name) {
+                    return Err(format!("{} is no {TOOL} account", acct_name(Some(name))));
+                }
+                // The link check before the hold: a migration needs the exclusive one.
+                t.current_shared = match t.link(name) {
+                    Ok(()) => true,
+                    Err(Skip::NotShared) => false,
+                    Err(_) => return Err(format!("{} is not ready", acct_name(Some(name)))),
+                };
+                acc::ready(Some(&t.cfg.state), TOOL, name)?;
+                t.holds
+                    .insert(name.to_owned(), acc::hold(&t.cfg.state, name)?);
+            }
+            None => t.current_shared = t.cfg.shared_history.is_some(),
+        }
+        if !t.current_shared {
+            t.notices.push(format!(
+                "AI team: the history of {} is not shared; its workers are not moved to another \
+                 account on a limit",
+                acct_name(current.as_deref())
+            ));
+        }
+        t.current = current;
+        Ok(t)
     }
 
     /// Scheduling must start no worker while this is set (a switch or a wait is under way).
@@ -195,16 +266,33 @@ impl TeamAccounts {
         self.wait.as_ref().map(|w| w.until)
     }
 
-    /// The variables a new worker gets ([`worker_env_on`]): the current account's folder,
-    /// checked now.
-    pub fn spawn_env(&self) -> Result<Vec<(OsString, OsString)>, String> {
-        acc::env(Some(&self.cfg.state), TOOL, self.current.as_deref())
+    /// The account a new worker starts on: the current one, its folder checked now. Hand the
+    /// result to [`Self::started`] with the new run's handle.
+    pub fn spawn_env(&self) -> Result<Spawn, String> {
+        Ok(Spawn {
+            env: acc::env(Some(&self.cfg.state), TOOL, self.current.as_deref())?,
+            account: self.current.clone(),
+            shared: self.current_shared,
+        })
     }
 
-    /// A worker run `handle` was started with [`Self::spawn_env`]: it runs on the current account.
-    pub fn started(&mut self, handle: &str) {
-        let account = self.current.clone();
-        self.remember(handle, account);
+    /// Worker run `handle` was started with `spawn` ([`Self::spawn_env`]): it runs on
+    /// `spawn.account`, whatever the current account is now. An account whose hold was let go
+    /// in between is held again.
+    pub fn started(&mut self, handle: &str, spawn: &Spawn) {
+        if let Some(name) = spawn.account.as_deref()
+            && !self.holds.contains_key(name)
+        {
+            match acc::hold(&self.cfg.state, name) {
+                Ok(lock) => {
+                    self.holds.insert(name.to_owned(), lock);
+                }
+                Err(e) => self
+                    .notices
+                    .push(format!("AI team: {} not held ({e})", acct_name(Some(name)))),
+            }
+        }
+        self.remember(handle, spawn.account.clone(), spawn.shared);
     }
 
     /// Notices for the user since the last call (account names as `claude@<name>`).
@@ -212,12 +300,31 @@ impl TeamAccounts {
         std::mem::take(&mut self.notices)
     }
 
-    fn remember(&mut self, handle: &str, account: Option<String>) {
-        self.runs.retain(|(h, _)| h != handle);
-        self.runs.push_back((handle.to_owned(), account));
-        while self.runs.len() > RUNS_MAX {
-            self.runs.pop_front();
-        }
+    fn remember(&mut self, handle: &str, account: Option<String>, shared: bool) {
+        self.runs.retain(|r| r.handle != handle);
+        self.runs.push_back(RunInfo {
+            handle: handle.to_owned(),
+            account,
+            shared,
+        });
+    }
+
+    /// Forgets the oldest ended runs past [`ENDED_RUNS_MAX`]; a live run is never forgotten.
+    fn prune(&mut self, live: &BTreeSet<String>) {
+        let ended = self
+            .runs
+            .iter()
+            .filter(|r| !live.contains(&r.handle))
+            .count();
+        let mut drop_n = ended.saturating_sub(ENDED_RUNS_MAX);
+        self.runs.retain(|r| {
+            if drop_n > 0 && !live.contains(&r.handle) {
+                drop_n -= 1;
+                false
+            } else {
+                true
+            }
+        });
     }
 
     fn retire(&mut self, handle: &str) {
@@ -229,11 +336,9 @@ impl TeamAccounts {
         }
     }
 
-    fn account_of(&self, handle: &str) -> Option<String> {
-        self.runs
-            .iter()
-            .find(|(h, _)| h == handle)
-            .map_or_else(|| self.current.clone(), |(_, a)| a.clone())
+    /// The run's account and whether it was shared; `None`: not a run started here.
+    fn run_of(&self, handle: &str) -> Option<&RunInfo> {
+        self.runs.iter().find(|r| r.handle == handle)
     }
 
     /// A worker reported a usage limit: its account is recorded limited, scheduling pauses,
@@ -246,28 +351,60 @@ impl TeamAccounts {
         if self.retired.iter().any(|h| *h == ev.handle) {
             return Outcome::Ignored;
         }
-        let from = self.account_of(&ev.handle);
-        self.retire(&ev.handle);
-        self.record(from.as_deref(), sig, now);
-        self.paused.store(true, Ordering::SeqCst);
-        let mut workers = vec![Live {
+        let first = Live {
             handle: ev.handle.clone(),
+            board: ev.board.clone(),
             task_id: ev.task_id.clone(),
             agent: ev.agent,
             session: ev.session.clone(),
+        };
+        self.retire(&ev.handle);
+        let Some(run) = self.run_of(&ev.handle).cloned() else {
+            // Account unknown: never resolved to the current one; that run alone stops.
+            let reason = if team.pause(&ev.handle) {
+                "its account is not known, so it is not moved"
+            } else {
+                "its account is not known and it did not stop"
+            };
+            self.notices.push(format!(
+                "AI team: the worker of {} hit a limit; {reason}",
+                ev.task_id
+            ));
+            return Outcome::Paused {
+                kept: vec![kept(&first, reason)],
+            };
+        };
+        // Paused first: a spawn reads the flag without the lock, so it never waits for a switch.
+        self.paused.store(true, Ordering::SeqCst);
+        let from = run.account.clone();
+        self.record(from.as_deref(), sig, now);
+        let mut workers = vec![Moving {
+            live: first,
+            account: from.clone(),
+            shared: run.shared,
         }];
         for w in team.live() {
-            if self.account_of(&w.handle) == from && !workers.iter().any(|a| a.session == w.session)
-            {
-                workers.push(w);
+            let Some(r) = self.run_of(&w.handle) else {
+                continue;
+            };
+            if r.account == from && !workers.iter().any(|a| a.live.session == w.session) {
+                let shared = r.shared;
+                workers.push(Moving {
+                    live: w,
+                    account: from.clone(),
+                    shared,
+                });
             }
         }
         self.move_workers(team, workers, from, now, false)
     }
 
     /// Ends a wait once its reset (plus [`switch::RESET_MARGIN`]) has passed: the paused workers
-    /// are resumed on the account with room, the limited one included. `None`: nothing to do.
+    /// are resumed on the account with room, the limited ones included. Also forgets old ended
+    /// runs. `None`: nothing to do.
     pub fn tick(&mut self, team: &dyn Team, now: i64) -> Option<Outcome> {
+        let live: BTreeSet<String> = team.live().into_iter().map(|w| w.handle).collect();
+        self.prune(&live);
         let margin = i64::try_from(switch::RESET_MARGIN.as_secs()).unwrap_or(0);
         if now < self.wait.as_ref()?.until.saturating_add(margin) {
             return None;
@@ -300,51 +437,69 @@ impl TeamAccounts {
     }
 
     /// Pauses `workers` (on `from`) and resumes them on the account chosen, or makes them wait.
-    /// `again`: a wait ended, so `from` itself may have room now.
+    /// `again`: a wait ended, so the workers' own accounts may have room now.
     fn move_workers(
         &mut self,
         team: &dyn Team,
-        workers: Vec<Live>,
+        workers: Vec<Moving>,
         from: Option<String>,
         now: i64,
         again: bool,
     ) -> Outcome {
         self.paused.store(true, Ordering::SeqCst);
         let mut workers = workers;
-        let mut kept = Vec::new();
+        let mut kept_out = Vec::new();
         // Workers waiting from an earlier event go along once an account has room.
         let waiting = self.wait.take();
-        match self.choose(from.as_deref(), now, again) {
+        let mut own: Vec<Option<String>> = Vec::new();
+        if again {
+            for m in &workers {
+                if !own.contains(&m.account) {
+                    own.push(m.account.clone());
+                }
+            }
+        }
+        match self.choose(from.as_deref(), &own, now) {
             Ok((to, lock)) => {
                 if let Some(w) = waiting {
                     for x in w.workers {
-                        if !workers.iter().any(|a| a.session == x.session) {
+                        if !workers.iter().any(|a| a.live.session == x.live.session) {
                             workers.push(x);
                         }
                     }
                 }
                 // Every worker is paused before the first one is resumed (SEC-O10).
                 let mut ended = Vec::new();
-                for w in workers {
-                    let stopped = team.pause(&w.handle);
-                    self.retire(&w.handle);
+                for m in workers {
+                    let stopped = team.pause(&m.live.handle);
+                    self.retire(&m.live.handle);
                     if !stopped {
                         self.notices.push(format!(
                             "AI team: the worker of {} did not stop; it is not resumed",
-                            w.task_id
+                            m.live.task_id
                         ));
-                        kept.push(w.task_id.clone());
-                    } else if !self.room(&w.session, now) {
+                        kept_out.push(kept(&m.live, "its run did not stop"));
+                    } else if !m.shared && m.account != to {
+                        // Its transcript is in that account's own folder: --resume elsewhere
+                        // would not find it (review_P2-14 #1).
+                        self.notices.push(format!(
+                            "AI team: the worker of {} stays paused: the history of {} is not \
+                             shared",
+                            m.live.task_id,
+                            acct_name(m.account.as_deref())
+                        ));
+                        kept_out.push(kept(&m.live, "its account's history is not shared"));
+                    } else if !self.room(&m.live.session, now) {
                         self.notices.push(format!(
                             "AI team: the worker of {} switched accounts {} times in {} min; \
                              it stays paused",
-                            w.task_id,
+                            m.live.task_id,
                             switch::SWITCH_MAX,
                             switch::SWITCH_WINDOW.as_secs() / 60
                         ));
-                        kept.push(w.task_id.clone());
+                        kept_out.push(kept(&m.live, "it switched accounts too often"));
                     } else {
-                        ended.push(w);
+                        ended.push(m);
                     }
                 }
                 if let (Some(name), Some(lock)) = (to.clone(), lock) {
@@ -355,29 +510,33 @@ impl TeamAccounts {
                     Err(e) => {
                         // Checked when it was taken; changed since: nobody is resumed there.
                         self.notices.push(format!("AI team: {e}"));
-                        kept.extend(ended.iter().map(|w| w.task_id.clone()));
                         self.release(team);
                         return self.wait_for(Vec::new(), ended, from, now);
                     }
                 };
+                let to_shared = to.is_none() || self.cfg.shared_history.is_some();
                 let mut resumed = Vec::new();
-                for w in ended {
-                    match team.resume(&w, &env) {
+                for m in ended {
+                    match team.resume(&m.live, &env) {
                         Ok(handle) => {
-                            self.remember(&handle, to.clone());
-                            self.starts.entry(w.session.clone()).or_default().push(now);
-                            resumed.push(w.task_id.clone());
+                            self.remember(&handle, to.clone(), to_shared);
+                            self.starts
+                                .entry(m.live.session.clone())
+                                .or_default()
+                                .push(now);
+                            resumed.push(m.live.task_id.clone());
                         }
                         Err(e) => {
                             self.notices.push(format!(
                                 "AI team: the worker of {} was not resumed on {}: {e}",
-                                w.task_id,
+                                m.live.task_id,
                                 acct_name(to.as_deref())
                             ));
-                            kept.push(w.task_id.clone());
+                            kept_out.push(kept(&m.live, "its resume failed"));
                         }
                     }
                 }
+                self.current_shared = to_shared;
                 self.current = to.clone();
                 self.release(team);
                 self.paused.store(false, Ordering::SeqCst);
@@ -391,19 +550,21 @@ impl TeamAccounts {
                     from,
                     to,
                     resumed,
-                    kept,
+                    kept: kept_out,
                 }
             }
             Err(skipped) => {
                 let mut all = waiting.map(|w| w.workers).unwrap_or_default();
-                for w in workers {
-                    if !team.pause(&w.handle) {
-                        self.notices
-                            .push(format!("AI team: the worker of {} did not stop", w.task_id));
+                for m in workers {
+                    if !team.pause(&m.live.handle) {
+                        self.notices.push(format!(
+                            "AI team: the worker of {} did not stop",
+                            m.live.task_id
+                        ));
                     }
-                    self.retire(&w.handle);
-                    if !all.iter().any(|a| a.session == w.session) {
-                        all.push(w);
+                    self.retire(&m.live.handle);
+                    if !all.iter().any(|a| a.live.session == m.live.session) {
+                        all.push(m);
                     }
                 }
                 self.wait_for(skipped, all, from, now)
@@ -416,21 +577,31 @@ impl TeamAccounts {
     fn wait_for(
         &mut self,
         skipped: Vec<Skipped>,
-        workers: Vec<Live>,
+        workers: Vec<Moving>,
         from: Option<String>,
         now: i64,
     ) -> Outcome {
         self.paused.store(true, Ordering::SeqCst);
         let state = limits::load_state(&self.cfg.state);
         let mut with_own = skipped.clone();
-        if let Err(why) = switch::usable(&state, TOOL, from.as_deref(), now) {
-            with_own.push((from.clone(), why));
+        // Every account a waiting worker came from (a merged wait keeps each one).
+        let mut own: Vec<Option<String>> = vec![from.clone()];
+        for m in &workers {
+            if !own.contains(&m.account) {
+                own.push(m.account.clone());
+            }
+        }
+        for a in own {
+            if let Err(why) = switch::usable(&state, TOOL, a.as_deref(), now) {
+                with_own.push((a, why));
+            }
         }
         let (until, known) = match switch::earliest_reset(&with_own, now) {
             Some((t, _)) => (t, true),
             None => (now + limits::GUESSED_LIMIT, false),
         };
-        let when = usage::reset_clock(until, now, Zone::local());
+        let margin = i64::try_from(switch::RESET_MARGIN.as_secs()).unwrap_or(0);
+        let when = usage::reset_clock(until.saturating_add(margin), now, Zone::local());
         let reasons: Vec<String> = skipped
             .iter()
             .map(|(a, why)| format!("{}: {}", acct_name(a.as_deref()), why.text(now)))
@@ -461,15 +632,15 @@ impl TeamAccounts {
         times.len() < switch::SWITCH_MAX
     }
 
-    /// The account the workers of `from` go to, with a new hold when it was not held yet: the
-    /// team's current account when the limited one is an older one, else the next named one in
-    /// order; `again`: `from` itself first (its wait ended). Each passes the shared state, then
-    /// [`Self::take`]. Err: every one passed over, with why.
+    /// The account the workers of `from` go to, with a new hold when it was not held yet:
+    /// `own` first (the workers' own accounts, after their wait ended), then the team's current
+    /// account when the limited one is an older one, else the next named one in order. Each
+    /// passes the shared state, then [`Self::take`]. Err: every one passed over, with why.
     fn choose(
         &mut self,
         from: Option<&str>,
+        own: &[Option<String>],
         now: i64,
-        again: bool,
     ) -> Result<(Option<String>, Option<AccountLock>), Vec<Skipped>> {
         let state = limits::load_state(&self.cfg.state);
         let all = acc::for_tool(&self.cfg.state, TOOL);
@@ -482,10 +653,13 @@ impl TeamAccounts {
                 Ok(()) => order.push(cand),
                 Err(why) => skipped.push((cand, why)),
             };
-        if again {
-            consider(from.clone());
+        for a in own {
+            if !tried.contains(a) {
+                tried.push(a.clone());
+            }
+            consider(a.clone());
         }
-        if self.current != from {
+        if !tried.contains(&self.current) {
             tried.push(self.current.clone());
             consider(self.current.clone());
         }
@@ -505,16 +679,12 @@ impl TeamAccounts {
         Err(skipped)
     }
 
-    /// The checks every target passes before any worker is touched (switch.rs SEC-28): its
-    /// history entry is the link to the shared history, its hold is taken (once: an account
-    /// already held is not held again), its folder passes the account checks. claude's own
-    /// config needs neither link nor hold.
-    fn take(&mut self, account: Option<&str>) -> Result<Option<AccountLock>, Skip> {
-        let Some(name) = account else {
-            return Ok(None);
-        };
+    /// The account's history entry is the link to the shared history (SEC-28), made so when it
+    /// can be; its folder exists.
+    fn link(&mut self, name: &str) -> Result<(), Skip> {
         let shared = self.cfg.shared_history.clone().ok_or(Skip::NotShared)?;
         let dir = acc::path_of(&self.cfg.state, name).map_err(|_| Skip::NotReady)?;
+        // place: local-state — an account folder under vr-ide's own state dir.
         if dir.symlink_metadata().is_err() {
             return Err(Skip::NotReady);
         }
@@ -527,6 +697,22 @@ impl TeamAccounts {
             }
             return Err(Skip::NotShared);
         }
+        Ok(())
+    }
+
+    /// The checks every target passes before any worker is touched (switch.rs SEC-28): its
+    /// history entry is the link to the shared history, its hold is taken (once: an account
+    /// already held is not held again), its folder passes the account checks. claude's own
+    /// config needs no hold, but only takes a conversation along when the shared history is
+    /// its own one (a known shared folder).
+    fn take(&mut self, account: Option<&str>) -> Result<Option<AccountLock>, Skip> {
+        let Some(name) = account else {
+            return match self.cfg.shared_history {
+                Some(_) => Ok(None),
+                None => Err(Skip::NotShared),
+            };
+        };
+        self.link(name)?;
         let lock = if self.holds.contains_key(name) {
             None
         } else {
@@ -538,16 +724,25 @@ impl TeamAccounts {
 
     /// Drops the hold of every account neither current nor used by a live run started here.
     fn release(&mut self, team: &dyn Team) {
-        let live: Vec<String> = team.live().into_iter().map(|w| w.handle).collect();
+        let live: BTreeSet<String> = team.live().into_iter().map(|w| w.handle).collect();
         let mut used: BTreeSet<String> = self.current.iter().cloned().collect();
-        for (h, a) in &self.runs {
-            if let Some(a) = a
-                && live.contains(h)
+        for r in &self.runs {
+            if let Some(a) = &r.account
+                && live.contains(&r.handle)
             {
                 used.insert(a.clone());
             }
         }
         self.holds.retain(|name, _| used.contains(name));
+        self.prune(&live);
+    }
+}
+
+fn kept(w: &Live, reason: &str) -> Kept {
+    Kept {
+        board: w.board.clone(),
+        task_id: w.task_id.clone(),
+        reason: reason.to_owned(),
     }
 }
 
@@ -647,10 +842,21 @@ mod tests {
     fn worker(task: &str, handle: &str) -> Live {
         Live {
             handle: handle.into(),
+            board: "p2".into(),
             task_id: task.into(),
             agent: Agent::Developer,
             session: SessionId::generate().unwrap(),
         }
+    }
+
+    /// Records run `handle` as started on the team's current account.
+    fn start(a: &mut TeamAccounts, handle: &str) {
+        let sp = a.spawn_env().unwrap();
+        a.started(handle, &sp);
+    }
+
+    fn ids(k: &[Kept]) -> Vec<String> {
+        k.iter().map(|k| k.task_id.clone()).collect()
     }
 
     fn limit_event(w: &Live, resets_at: Option<i64>) -> AgentEvent {
@@ -769,14 +975,14 @@ mod tests {
         let now = usage::now_secs();
         let mut accts = TeamAccounts::new(f.cfg(), Some("a".into())).unwrap();
         assert_eq!(accts.held(), ["a"]);
-        assert_eq!(account_in(&accts.spawn_env().unwrap()), "a");
+        assert_eq!(account_in(&accts.spawn_env().unwrap().env), "a");
         let (t1, t2, t4) = (
             worker("T1", "agent-1"),
             worker("T2", "agent-2"),
             worker("T4", "agent-4"),
         );
         for w in [&t1, &t2, &t4] {
-            accts.started(&w.handle);
+            start(&mut accts, &w.handle);
         }
         // T4 already ended on its own (its limit event comes later).
         let team = FakeTeam::new(&accts, vec![t1.clone(), t2.clone()]);
@@ -802,7 +1008,7 @@ mod tests {
         assert!(!accts.scheduling_paused());
         assert_eq!(f.limited_until("a"), Some(now + 900));
         assert_eq!(accts.current(), Some("b"));
-        assert_eq!(account_in(&accts.spawn_env().unwrap()), "b");
+        assert_eq!(account_in(&accts.spawn_env().unwrap().env), "b");
         assert_eq!(accts.held(), ["b"]);
         assert!(f.free("a"), "the hold of the account left is dropped");
         assert!(!f.free("b"));
@@ -855,7 +1061,7 @@ mod tests {
         let now = usage::now_secs();
         let mut accts = TeamAccounts::new(f.cfg(), Some("a".into())).unwrap();
         let t1 = worker("T1", "agent-1");
-        accts.started(&t1.handle);
+        start(&mut accts, &t1.handle);
         let team = FakeTeam::new(&accts, vec![t1.clone()]);
         let out = accts.handle_limit(&team, &limit_event(&t1, None), now);
         assert!(
@@ -888,7 +1094,7 @@ mod tests {
             Some("a".into()),
         )
         .unwrap();
-        accts.started(&t1.handle);
+        start(&mut accts, &t1.handle);
         let team = FakeTeam::new(&accts, vec![t1.clone()]);
         let out = accts.handle_limit(&team, &limit_event(&t1, None), now);
         assert!(matches!(out, Outcome::Waiting { .. }), "{out:?}");
@@ -905,8 +1111,8 @@ mod tests {
         f.limit("c", now + 300);
         let mut accts = TeamAccounts::new(f.cfg(), Some("a".into())).unwrap();
         let (t1, t2) = (worker("T1", "agent-1"), worker("T2", "agent-2"));
-        accts.started(&t1.handle);
-        accts.started(&t2.handle);
+        start(&mut accts, &t1.handle);
+        start(&mut accts, &t2.handle);
         let team = FakeTeam::new(&accts, vec![t1.clone(), t2.clone()]);
         let out = accts.handle_limit(&team, &limit_event(&t2, Some(now + 900)), now);
         assert_eq!(
@@ -963,8 +1169,8 @@ mod tests {
         let now = usage::now_secs();
         let mut accts = TeamAccounts::new(f.cfg(), Some("a".into())).unwrap();
         let (t1, t2) = (worker("T1", "agent-1"), worker("T2", "agent-2"));
-        accts.started(&t1.handle);
-        accts.started(&t2.handle);
+        start(&mut accts, &t1.handle);
+        start(&mut accts, &t2.handle);
         let team = FakeTeam::new(&accts, vec![t1.clone(), t2.clone()]);
         lock(&team.stuck).push(t2.handle.clone());
         let out = accts.handle_limit(&team, &limit_event(&t1, None), now);
@@ -974,7 +1180,11 @@ mod tests {
                 from: Some("a".into()),
                 to: Some("b".into()),
                 resumed: vec!["T1".into()],
-                kept: vec!["T2".into()],
+                kept: vec![Kept {
+                    board: "p2".into(),
+                    task_id: "T2".into(),
+                    reason: "its run did not stop".into(),
+                }],
             }
         );
         assert!(!team.log().iter().any(|l| l.starts_with("resume T2")));
@@ -996,7 +1206,7 @@ mod tests {
         let now = usage::now_secs();
         let mut accts = TeamAccounts::new(f.cfg(), Some("n0".into())).unwrap();
         let t1 = worker("T1", "agent-1");
-        accts.started(&t1.handle);
+        start(&mut accts, &t1.handle);
         let team = FakeTeam::new(&accts, vec![t1.clone()]);
         for i in 0..switch::SWITCH_MAX {
             let w = team.handle_of("T1");
@@ -1009,10 +1219,214 @@ mod tests {
         let w = team.handle_of("T1");
         let out = accts.handle_limit(&team, &limit_event(&w, None), now);
         assert!(
-            matches!(&out, Outcome::Switched { resumed, kept, .. } if resumed.is_empty() && kept == &["T1".to_string()]),
+            matches!(&out, Outcome::Switched { resumed, kept, .. } if resumed.is_empty() && ids(kept) == ["T1"]),
             "{out:?}"
         );
         assert!(team.live().is_empty());
+    }
+
+    /// review_P2-14 #1: the team's account has a private history folder: its workers are
+    /// paused on a limit but never resumed on another account (`--resume` would not find the
+    /// conversation there); claude's own config is no target while no shared folder is known.
+    #[test]
+    fn a_worker_on_an_unshared_account_is_never_resumed_elsewhere() {
+        let f = fx(&["a", "b"]);
+        let elsewhere = f.root.join("elsewhere");
+        private_dir(&elsewhere);
+        std::os::unix::fs::symlink(&elsewhere, f.state.join("accounts/a/projects")).unwrap();
+        let now = usage::now_secs();
+        let mut accts = TeamAccounts::new(f.cfg(), Some("a".into())).unwrap();
+        let notes = accts.take_notices();
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.contains("claude@a: history not shared"))
+                && notes
+                    .iter()
+                    .any(|n| n.contains("not moved to another account")),
+            "{notes:?}"
+        );
+        assert!(!accts.spawn_env().unwrap().shared);
+        let t1 = worker("T1", "agent-1");
+        start(&mut accts, &t1.handle);
+        let team = FakeTeam::new(&accts, vec![t1.clone()]);
+        let out = accts.handle_limit(&team, &limit_event(&t1, None), now);
+        assert_eq!(
+            out,
+            Outcome::Switched {
+                from: Some("a".into()),
+                to: Some("b".into()),
+                resumed: vec![],
+                kept: vec![Kept {
+                    board: "p2".into(),
+                    task_id: "T1".into(),
+                    reason: "its account's history is not shared".into(),
+                }],
+            }
+        );
+        assert_eq!(team.log(), ["pause T1 sched=paused"]);
+        // New workers start on b, whose history is shared.
+        assert!(accts.spawn_env().unwrap().shared);
+        assert_eq!(accts.held(), ["b"]);
+
+        // No shared folder known: claude's own config is no target either.
+        let g = fx(&["a"]);
+        let cfg = Config {
+            shared_history: None,
+            ..g.cfg()
+        };
+        let mut accts = TeamAccounts::new(cfg, None).unwrap();
+        assert!(!accts.spawn_env().unwrap().shared);
+        start(&mut accts, &t1.handle);
+        let team = FakeTeam::new(&accts, vec![t1.clone()]);
+        // claude's own config limited: a (no shared folder) and nothing else can take it.
+        let out = accts.handle_limit(&team, &limit_event(&t1, None), now);
+        assert!(matches!(out, Outcome::Waiting { .. }), "{out:?}");
+        assert_eq!(team.log(), ["pause T1 sched=paused"]);
+        assert!(g.free("a"));
+        assert!(matches!(accts.take(None), Err(Skip::NotShared)));
+        assert!(matches!(accts.take(Some("a")), Err(Skip::NotShared)));
+    }
+
+    /// review_P2-14 #2: a worker built for account a while a switch moved the team to b is
+    /// recorded on a (held again while it runs), and its own limit is a's, not b's.
+    #[test]
+    fn a_run_started_across_a_switch_keeps_the_account_it_was_built_for() {
+        let f = fx(&["a", "b", "c"]);
+        let now = usage::now_secs();
+        let mut accts = TeamAccounts::new(f.cfg(), Some("a".into())).unwrap();
+        let t1 = worker("T1", "agent-1");
+        start(&mut accts, &t1.handle);
+        // The scheduler builds T9's environment on a ...
+        let sp = accts.spawn_env().unwrap();
+        assert_eq!(account_in(&sp.env), "a");
+        // ... a limit moves the team to b before T9 is recorded ...
+        let team = FakeTeam::new(&accts, vec![t1.clone()]);
+        let out = accts.handle_limit(&team, &limit_event(&t1, Some(now + 900)), now);
+        assert!(
+            matches!(&out, Outcome::Switched { to: Some(b), .. } if b == "b"),
+            "{out:?}"
+        );
+        assert_eq!(accts.held(), ["b"]);
+        // ... and T9 really runs on a: recorded there, a held again while it lives.
+        let t9 = worker("T9", "agent-9");
+        lock(&team.live).push(t9.clone());
+        accts.started(&t9.handle, &sp);
+        assert_eq!(accts.held(), ["a", "b"]);
+        assert!(!f.free("a"));
+        // Its limit is a's: b is not recorded limited, T9 joins b, a is let go.
+        let out = accts.handle_limit(&team, &limit_event(&t9, Some(now + 900)), now);
+        assert!(
+            matches!(&out, Outcome::Switched { from: Some(a), to: Some(b), resumed, .. }
+                if a == "a" && b == "b" && resumed == &["T9".to_string()]),
+            "{out:?}"
+        );
+        assert_eq!(f.limited_until("b"), None);
+        assert_eq!(accts.held(), ["b"]);
+        assert!(f.free("a"));
+    }
+
+    /// review_P2-14 #3: a long-lived run is never forgotten by newer starts, and a run that
+    /// was never recorded is paused alone, never resolved to the team's current account.
+    #[test]
+    fn an_unknown_run_is_paused_alone_and_a_long_lived_run_is_never_forgotten() {
+        let f = fx(&["a", "b"]);
+        let now = usage::now_secs();
+        let mut accts = TeamAccounts::new(f.cfg(), Some("a".into())).unwrap();
+        let t1 = worker("T1", "agent-1");
+        start(&mut accts, &t1.handle);
+        let team = FakeTeam::new(&accts, vec![t1.clone()]);
+        for i in 0..(ENDED_RUNS_MAX + 50) {
+            start(&mut accts, &format!("old-{i}"));
+        }
+        assert_eq!(accts.tick(&team, now), None);
+        assert_eq!(accts.runs.len(), ENDED_RUNS_MAX + 1);
+        assert!(
+            accts.run_of(&t1.handle).is_some(),
+            "the live run stays known"
+        );
+        // A run never recorded reports a limit: only it stops; nothing is recorded or moved.
+        let stray = worker("T7", "agent-7");
+        lock(&team.live).push(stray.clone());
+        let out = accts.handle_limit(&team, &limit_event(&stray, Some(now + 900)), now);
+        assert_eq!(
+            out,
+            Outcome::Paused {
+                kept: vec![Kept {
+                    board: "p2".into(),
+                    task_id: "T7".into(),
+                    reason: "its account is not known, so it is not moved".into(),
+                }],
+            }
+        );
+        assert_eq!(team.log(), ["pause T7 sched=RUNNING"]);
+        assert!(!accts.scheduling_paused());
+        assert_eq!(f.limited_until("a"), None);
+        assert_eq!(accts.current(), Some("a"));
+        // T1 (live, started long before) is still found on a.
+        let out = accts.handle_limit(&team, &limit_event(&t1, Some(now + 900)), now);
+        assert!(
+            matches!(&out, Outcome::Switched { from: Some(a), resumed, .. }
+                if a == "a" && resumed == &["T1".to_string()]),
+            "{out:?}"
+        );
+    }
+
+    /// review_P2-14 #5: a wait merged from limits of two accounts keeps both workers' accounts;
+    /// when it ends, either one may take them.
+    #[test]
+    fn a_merged_wait_keeps_every_account_it_came_from() {
+        let f = fx(&["a", "b"]);
+        let now = usage::now_secs();
+        let mut accts = TeamAccounts::new(f.cfg(), Some("a".into())).unwrap();
+        let (t1, t2) = (worker("T1", "agent-1"), worker("T2", "agent-2"));
+        start(&mut accts, &t1.handle);
+        // T2 runs on b (started there across an earlier switch).
+        let on_b = Spawn {
+            account: Some("b".into()),
+            shared: true,
+            env: Vec::new(),
+        };
+        accts.started(&t2.handle, &on_b);
+        f.limit("b", now + 600);
+        let team = FakeTeam::new(&accts, vec![t1.clone(), t2.clone()]);
+        let out = accts.handle_limit(&team, &limit_event(&t1, Some(now + 300)), now);
+        assert_eq!(
+            out,
+            Outcome::Waiting {
+                until: now + 300,
+                known: true
+            }
+        );
+        let out = accts.handle_limit(&team, &limit_event(&t2, Some(now + 600)), now);
+        assert_eq!(
+            out,
+            Outcome::Waiting {
+                until: now + 300,
+                known: true
+            },
+            "a's reset still comes first"
+        );
+        let froms: Vec<Option<String>> = accts
+            .wait
+            .as_ref()
+            .unwrap()
+            .workers
+            .iter()
+            .map(|m| m.account.clone())
+            .collect();
+        assert_eq!(froms, [Some("a".to_string()), Some("b".to_string())]);
+        // Both limits have passed: one of the accounts they came from takes both.
+        f.limit("b", now + 1);
+        let margin = switch::RESET_MARGIN.as_secs() as i64;
+        let out = accts
+            .tick(&team, now + 300 + margin)
+            .expect("the wait ended");
+        assert!(
+            matches!(&out, Outcome::Switched { to: Some(to), resumed, kept, .. }
+                if (to == "a" || to == "b") && resumed.len() == 2 && kept.is_empty()),
+            "{out:?}"
+        );
     }
 
     #[test]
@@ -1136,6 +1550,7 @@ exit 0
             lock(&self.runs).push(Run {
                 live: Live {
                     handle: handle.clone(),
+                    board: "p2".into(),
                     task_id: spec.task_id.clone(),
                     agent: spec.agent,
                     session: spec.session.clone(),
@@ -1283,10 +1698,9 @@ exit 0
             let brief = Start::New {
                 brief: format!("Task {task}: SECRET-BRIEF-TEXT"),
             };
-            let h = team
-                .spawn(&spec, brief, &accts.spawn_env().unwrap())
-                .unwrap();
-            accts.started(&h);
+            let sp = accts.spawn_env().unwrap();
+            let h = team.spawn(&spec, brief, &sp.env).unwrap();
+            accts.started(&h, &sp);
         }
         let mut outcomes = Vec::new();
         let deadline = Instant::now() + Duration::from_secs(30);

@@ -19,14 +19,17 @@ use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::mpsc::{self, Receiver};
-use std::sync::{Arc, Weak};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::{Arc, Mutex, Weak};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use super::accounts::{self, Outcome, TeamAccounts};
 use super::heavy::{Heavy, HeavyConfig};
 use super::mcp::{self, McpServer, Registry, ServerConfig, ServerEvent};
 use super::store::{self, Access, BoardStore, OrchestratorLock};
-use super::tools::{self, AgentEvent, ToolConfig, ToolEnv};
+use super::tools::{self, AgentEvent, AgentEventKind, ToolConfig, ToolEnv};
 use super::watchdog::Watchdog;
 use super::worker::{self, Sessions, WorkerEnv};
 
@@ -39,6 +42,8 @@ pub const PROBE_EVERY: Duration = Duration::from_secs(5);
 pub const BOARDS_EVERY: Duration = Duration::from_secs(2);
 /// Heavy run logs kept in the log directory.
 pub const KEEP_LOGS: usize = 50;
+/// How often the account switch looks whether a wait for a reset has ended.
+pub const ACCOUNTS_TICK: Duration = Duration::from_millis(500);
 
 /// Where the runtime keeps its sockets, logs and the workers' plugin copy.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -149,9 +154,8 @@ pub struct Orchestrator {
     events: Option<Receiver<ServerEvent>>,
     /// The state every tool of the server shares (None for a viewer).
     tools: Option<Arc<ToolEnv>>,
-    /// Worker events (usage limits, agent mismatches, ends); P2-14 consumes them, this runtime
-    /// never reads them.
-    agent_events: Option<Receiver<AgentEvent>>,
+    /// The account switch (P2-14b): its own thread consumes the worker events.
+    accounts: Option<AccountsLoop>,
     /// Watchdog passes that marked a child stalled (a stall changes an Agent view).
     stalls: u64,
     /// What the last Agent views were built from ([`Orchestrator::agent_views_changed`]).
@@ -211,7 +215,7 @@ impl Orchestrator {
             server: None,
             events: None,
             tools: None,
-            agent_events: None,
+            accounts: None,
             stalls: 0,
             views_stamp: None,
             heavy: None,
@@ -275,11 +279,41 @@ impl Orchestrator {
             // spawn_agent refuses; every other tool works.
             Err(why) => tracing::warn!(%why, "team workers are off"),
         }
+        // The team starts on claude's own config; a limit moves it to the named accounts.
+        let cfg = accounts::Config {
+            state: paths.state_dir.clone(),
+            shared_history: shared_history(&paths.state_dir),
+        };
+        match TeamAccounts::new(cfg, None) {
+            Ok(a) => o.accounts = Some(AccountsLoop::start(&env, arx, a)),
+            Err(e) => o
+                .notices
+                .push(format!("AI team: no account switch for workers ({e})")),
+        }
         o.server = Some(server);
         o.events = Some(rx);
         o.tools = Some(env);
-        o.agent_events = Some(arx);
         o
+    }
+
+    /// Puts the team on `cfg` and `current` (tests: a state dir of their own, a named account).
+    pub fn set_team_accounts(
+        &mut self,
+        cfg: accounts::Config,
+        current: Option<String>,
+    ) -> Result<(), String> {
+        let (Some(env), Some(l)) = (&self.tools, &self.accounts) else {
+            return Err("no team tools".into());
+        };
+        let a = TeamAccounts::new(cfg, current)?;
+        *accounts_lock(&l.accounts) = a;
+        env.set_accounts(Arc::clone(&l.accounts));
+        Ok(())
+    }
+
+    /// The team's accounts (P2-14b); None for a viewer or when the server did not start.
+    pub fn team_accounts(&self) -> Option<&Arc<Mutex<TeamAccounts>>> {
+        self.accounts.as_ref().map(|l| &l.accounts)
     }
 
     pub fn repo(&self) -> &Path {
@@ -327,12 +361,6 @@ impl Orchestrator {
         let views = env.agent_views();
         self.views_stamp = Some(stamp);
         Some(views)
-    }
-
-    /// Worker events for the app (P2-14: [`tools::AgentEventKind::Limit`] → account switch);
-    /// None for a viewer or when the server did not start. This runtime never drains it.
-    pub fn agent_events(&self) -> Option<&Receiver<AgentEvent>> {
-        self.agent_events.as_ref()
     }
 
     /// The heavy slots; None for a viewer.
@@ -495,6 +523,132 @@ impl Drop for Orchestrator {
         self.server = None;
         self.events = None;
         self.dog.shutdown(EXIT_GRACE);
+        // Its thread ends within a tick (a pause in progress ends with the children).
+        self.accounts = None;
+    }
+}
+
+/// claude's shared history folder from vr-ide's own environment (`ai::history::dirs`).
+fn shared_history(state: &Path) -> Option<PathBuf> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    crate::ai::history::dirs(
+        state,
+        home.as_deref(),
+        std::env::var_os("CLAUDE_CONFIG_DIR").as_deref(),
+        std::env::var_os("CODEX_HOME").as_deref(),
+    )
+    .remove(accounts::TOOL)
+}
+
+fn accounts_lock(m: &Mutex<TeamAccounts>) -> std::sync::MutexGuard<'_, TeamAccounts> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The account switch's side of the runtime (AC-O7, SEC-O10, USER-7): one thread owns the
+/// worker events, calls [`TeamAccounts::handle_limit`] for each limit and
+/// [`TeamAccounts::tick`] every [`ACCOUNTS_TICK`]. A switch blocks for the workers' stop grace,
+/// so it never runs on the UI thread; its notices reach the UI through the tools' notices, and
+/// the rows of workers it leaves paused are put back to `paused`.
+struct AccountsLoop {
+    accounts: Arc<Mutex<TeamAccounts>>,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+/// [`accounts::Team`] over the tools' workers.
+struct ToolTeam(Arc<ToolEnv>);
+
+impl accounts::Team for ToolTeam {
+    fn live(&self) -> Vec<accounts::Live> {
+        self.0.team_live()
+    }
+    fn pause(&self, handle: &str) -> bool {
+        self.0.pause_agent(handle)
+    }
+    fn resume(
+        &self,
+        worker: &accounts::Live,
+        account_env: &[(std::ffi::OsString, std::ffi::OsString)],
+    ) -> Result<String, String> {
+        ToolEnv::resume_agent(&self.0, worker, account_env)
+    }
+}
+
+impl AccountsLoop {
+    fn start(env: &Arc<ToolEnv>, events: Receiver<AgentEvent>, a: TeamAccounts) -> AccountsLoop {
+        let accounts = Arc::new(Mutex::new(a));
+        env.set_accounts(Arc::clone(&accounts));
+        let stop = Arc::new(AtomicBool::new(false));
+        // Weak: the tools hold the events' sender, so a strong ref would keep both alive.
+        let (weak, acc, flag) = (
+            Arc::downgrade(env),
+            Arc::clone(&accounts),
+            Arc::clone(&stop),
+        );
+        let thread = std::thread::Builder::new()
+            .name("team-accounts".into())
+            .spawn(move || accounts_loop(&events, &weak, &acc, &flag))
+            .map_err(|e| tracing::warn!(error = %e, "team account switch not started"))
+            .ok();
+        AccountsLoop {
+            accounts,
+            stop,
+            thread,
+        }
+    }
+}
+
+impl Drop for AccountsLoop {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+fn accounts_loop(
+    events: &Receiver<AgentEvent>,
+    env: &Weak<ToolEnv>,
+    accounts: &Mutex<TeamAccounts>,
+    stop: &AtomicBool,
+) {
+    while !stop.load(Ordering::SeqCst) {
+        let ev = match events.recv_timeout(ACCOUNTS_TICK) {
+            // Only limits matter here; other events never take the lock.
+            Ok(ev) if matches!(ev.kind, AgentEventKind::Limit(_)) => Some(ev),
+            Ok(_) => continue,
+            Err(RecvTimeoutError::Timeout) => None,
+            Err(RecvTimeoutError::Disconnected) => return,
+        };
+        if stop.load(Ordering::SeqCst) {
+            return;
+        }
+        let Some(env) = env.upgrade() else {
+            return;
+        };
+        let team = ToolTeam(Arc::clone(&env));
+        let now = crate::ai::usage::now_secs();
+        let mut a = accounts_lock(accounts);
+        let out = match &ev {
+            Some(ev) => Some(a.handle_limit(&team, ev, now)),
+            None => a.tick(&team, now),
+        };
+        let notices = a.take_notices();
+        drop(a);
+        let kept = match &out {
+            Some(Outcome::Switched { kept, .. } | Outcome::Paused { kept }) => kept.as_slice(),
+            _ => &[],
+        };
+        for k in kept {
+            env.park_row(&k.board, &k.task_id, &k.reason);
+        }
+        for n in notices {
+            env.notice(n);
+        }
+        if let Some(out) = out {
+            tracing::info!(?out, "team account switch");
+        }
     }
 }
 
@@ -1115,7 +1269,7 @@ mod tests {
         let now = Instant::now();
         let mut o = owner(&e, now);
         let env = o.tools().expect("the tools are built").clone();
-        assert!(o.agent_events().is_some_and(|rx| rx.try_recv().is_err()));
+        assert!(o.team_accounts().is_some());
         let claude_found = worker::resolve_claude(std::env::var_os("PATH").as_deref()).is_some();
         assert_eq!(env.has_workers(), claude_found);
         // A strong handle for the test only; dropped before the runtime below.
@@ -1378,6 +1532,278 @@ mod tests {
         app.orch.stop();
         tick(&mut app, Instant::now());
         assert!(app.ai.board.as_ref().unwrap().agents.is_empty());
+    }
+
+    /// Replays a recorded stream: on account `a` the usage limit (and then ignores SIGTERM, so
+    /// the switch is under way for the stop grace), elsewhere the normal run; logs its account,
+    /// argv and first input line per process.
+    const FAKE_LIMITED_WORKER: &str = r#"#!/bin/sh
+[ "$1" = --probe ] && exit 0
+d="$FAKE_DIR"
+acct=$(basename "${CLAUDE_CONFIG_DIR:-default}")
+{ echo "ACCT $acct"; for a in "$@"; do echo "ARG $a"; done; } > "$d/run.$$.tmp"
+IFS= read -r line
+printf 'STDIN %s\n' "$line" >> "$d/run.$$.tmp"
+mv "$d/run.$$.tmp" "$d/run.$$"
+if [ "$acct" = a ]; then
+  trap '' TERM
+  cat "$FAKE_STREAMS/usage_limit.jsonl"
+  while :; do sleep 0.1; done
+fi
+cat "$FAKE_STREAMS/normal.jsonl"
+while IFS= read -r l; do :; done
+"#;
+
+    fn run_logs(dir: &Path) -> Vec<Vec<String>> {
+        let mut v: Vec<Vec<String>> = fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                let n = e.file_name().to_string_lossy().into_owned();
+                n.starts_with("run.") && !n.ends_with(".tmp")
+            })
+            .map(|e| {
+                fs::read_to_string(e.path())
+                    .unwrap()
+                    .lines()
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn a_usage_limit_of_a_worker_moves_it_to_the_next_account_through_the_runtime() {
+        // P2-14b (AC-O7, SEC-O10, USER-7): the leader spawns a developer over the real bridge
+        // on account a; the fake claude replays the recorded usage-limit stream. The runtime's
+        // account thread pauses scheduling (spawn_agent refused), ends the run and resumes it by
+        // its session id on b; each account is held once; the leader's session and its own
+        // hold on a are untouched. Never a real claude.
+        use crate::ai::accounts as acc;
+        use crate::ai::limits;
+        use std::os::unix::fs::PermissionsExt;
+        let e = env();
+        let root = fs::canonicalize(e.repo.parent().unwrap()).unwrap();
+        let repo = fs::canonicalize(&e.repo).unwrap();
+        fs::write(
+            repo.join(".vr-team/workspace/02_tasks.md"),
+            "# Tasks\n\n\
+| ID | Task | Owner | Depends on | Tags | Rules | Files | Verify | Size | Model | Status | Rounds |\n\
+|---|---|---|---|---|---|---|---|---|---|---|---|\n\
+| T1 | do it | be | — | — | BASE | `crates/demo/src/x.rs` | `cargo test` | S | opus | queued | 0 |\n\
+| T2 | next | be | — | — | BASE | `crates/demo/src/y.rs` | `cargo test` | S | opus | queued | 0 |\n",
+        )
+        .unwrap();
+        let wt = repo.join(".claude/worktrees/T1");
+        fs::create_dir_all(&wt).unwrap();
+        let wt2 = repo.join(".claude/worktrees/T2");
+        fs::create_dir_all(&wt2).unwrap();
+        {
+            let lock = acquired(&repo);
+            let mut s = BoardStore::open(&repo, "main", Access::Owner(lock)).unwrap();
+            s.update(|b| {
+                b.rows[0].runtime.worktree = Some(wt.to_string_lossy().into_owned());
+                b.rows[0].status = "in progress".into();
+                b.rows[1].runtime.worktree = Some(wt2.to_string_lossy().into_owned());
+            })
+            .unwrap();
+        }
+        // vr-ide's state with claude accounts a and b (known to work), and the shared history.
+        let private = |p: &Path| {
+            fs::create_dir_all(p).unwrap();
+            fs::set_permissions(p, fs::Permissions::from_mode(0o700)).unwrap();
+        };
+        let state = e.paths.state_dir.clone();
+        private(&state);
+        let home = root.join("home");
+        private(&home);
+        private(&home.join(".claude"));
+        let shared = home.join(".claude/projects");
+        private(&shared);
+        for n in ["a", "b"] {
+            acc::create(&state, accounts::TOOL, n).unwrap();
+        }
+        limits::update_state(&state, |m| {
+            for n in ["a", "b"] {
+                m.entry(format!("claude/{n}")).or_default().works = true;
+            }
+        })
+        .unwrap();
+        // The leader runs on a too: its own hold stays whatever the workers do.
+        let leader_hold = acc::hold(&state, "a").unwrap();
+
+        let mut o = owner(&e, Instant::now());
+        o.set_team_accounts(
+            accounts::Config {
+                state: state.clone(),
+                shared_history: Some(shared.clone()),
+            },
+            Some("a".into()),
+        )
+        .unwrap();
+        let flag = accounts_lock(o.team_accounts().unwrap()).pause_flag();
+        let env = o.tools().unwrap().clone();
+        let server = o.server.clone().unwrap();
+        let fake = root.join("fake");
+        fs::create_dir_all(&fake).unwrap();
+        let bin = root.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let claude = crate::ai_tests::script(&bin, "claude", FAKE_LIMITED_WORKER);
+        let streams = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/orch/testdata/streams");
+        env.set_workers(WorkerEnv {
+            repo: repo.clone(),
+            claude,
+            vr_ide: std::env::current_exe().unwrap(),
+            state_dir: state.clone(),
+            run_dir: e.paths.run_dir.clone(),
+            base_env: [
+                ("PATH", "/usr/bin:/bin".to_owned()),
+                ("HOME", home.to_string_lossy().into_owned()),
+                ("FAKE_DIR", fake.to_string_lossy().into_owned()),
+                ("FAKE_STREAMS", streams.to_string_lossy().into_owned()),
+                ("LANG", "C".to_owned()),
+            ]
+            .into_iter()
+            .map(|(k, v)| (k.into(), v.into()))
+            .collect(),
+            sessions: Arc::new(ServerSessions {
+                socket: server.socket_path().to_path_buf(),
+                server: Arc::downgrade(&server),
+            }),
+            dog: Arc::clone(o.watchdog()),
+            limits: worker::Limits {
+                stall: Duration::from_secs(60),
+                wall: Duration::from_secs(600),
+                grace: Duration::from_secs(2),
+            },
+            live: Arc::default(),
+        });
+
+        let token = server.issue(mcp::Role::Leader).unwrap();
+        assert!(server.bind_root(&token, std::process::id()));
+        let mut c = Client::connect(server.socket_path(), &token);
+        let (err, text) = c.call(
+            "spawn_agent",
+            serde_json::json!({"id": "T1", "role": "developer", "brief": "Task T1: SECRET-BRIEF-TEXT"}),
+        );
+        assert!(!err, "{text}");
+        let spawned: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let session = spawned["session_id"].as_str().unwrap().to_owned();
+
+        // The limit pauses scheduling while the run on a is being ended: no worker starts.
+        let end = Instant::now() + Duration::from_secs(20);
+        while !flag.load(Ordering::SeqCst) {
+            assert!(
+                Instant::now() < end,
+                "scheduling never paused: {:?}",
+                run_logs(&fake)
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let (err, text) = c.call(
+            "spawn_agent",
+            serde_json::json!({"id": "T2", "role": "developer", "brief": "Task T2"}),
+        );
+        assert!(err && text.contains("paused"), "{text}");
+
+        // The run goes on on b, resumed by its stored id with the resume prompt only.
+        let end = Instant::now() + Duration::from_secs(30);
+        loop {
+            let on_b = run_logs(&fake)
+                .into_iter()
+                .filter(|l| l[0] == "ACCT b")
+                .count();
+            if on_b == 1 && !flag.load(Ordering::SeqCst) {
+                break;
+            }
+            assert!(
+                Instant::now() < end,
+                "never resumed on b: {:?} {:?}",
+                run_logs(&fake),
+                env.take_notices()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let logs = run_logs(&fake);
+        assert_eq!(logs.len(), 2, "{logs:?}");
+        let arg_after = |l: &[String], flag: &str| {
+            l.iter()
+                .position(|x| *x == format!("ARG {flag}"))
+                .map(|i| l[i + 1].trim_start_matches("ARG ").to_owned())
+        };
+        let a_run = logs.iter().find(|l| l[0] == "ACCT a").expect("a run on a");
+        assert_eq!(arg_after(a_run, "--session-id").as_deref(), Some(&*session));
+        assert!(a_run.last().unwrap().contains("SECRET-BRIEF-TEXT"));
+        let b_run = logs.iter().find(|l| l[0] == "ACCT b").unwrap();
+        assert_eq!(arg_after(b_run, "--resume").as_deref(), Some(&*session));
+        assert_eq!(arg_after(b_run, "--session-id"), None);
+        assert_eq!(
+            b_run.last().unwrap(),
+            &format!("STDIN {}", worker::user_message(worker::RESUME_PROMPT))
+        );
+        assert!(!b_run.iter().any(|l| l.contains("SECRET-BRIEF-TEXT")));
+
+        // One hold per account in use: b now; a only by the leader's own hold.
+        {
+            let a = accounts_lock(o.team_accounts().unwrap());
+            assert_eq!(a.current(), Some("b"));
+            assert_eq!(a.held(), ["b"]);
+        }
+        assert!(acc::hold_exclusive(&state, "b").is_err(), "b is held");
+        assert!(
+            acc::hold_exclusive(&state, "a").is_err(),
+            "the leader's hold on a is untouched"
+        );
+        drop(leader_hold);
+        assert!(
+            acc::hold_exclusive(&state, "a").is_ok(),
+            "no worker holds a"
+        );
+        assert!(
+            limits::load_state(&state)["claude/a"]
+                .limited_until
+                .is_some_and(|t| t > crate::ai::usage::now_secs())
+        );
+        // The row keeps its session and status; the tools' notices say what happened.
+        let (err, text) = c.call("board_list", serde_json::json!({}));
+        assert!(!err, "the leader's session still answers: {text}");
+        let list: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let t1 = list["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == "T1")
+            .unwrap()
+            .clone();
+        assert_eq!(t1["status"], "in progress", "{t1}");
+        let notes = env.take_notices();
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.contains("1 worker(s) resumed on claude@b (claude@a was limited)")),
+            "{notes:?}"
+        );
+        // Scheduling goes on: a new worker starts on b.
+        let (err, text) = c.call(
+            "spawn_agent",
+            serde_json::json!({"id": "T2", "role": "developer", "brief": "Task T2"}),
+        );
+        assert!(!err, "{text}");
+        let end = Instant::now() + Duration::from_secs(20);
+        while run_logs(&fake).len() < 3 {
+            assert!(Instant::now() < end, "T2 never started");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(
+            run_logs(&fake).iter().filter(|l| l[0] == "ACCT b").count(),
+            2
+        );
+        c.close();
+        server.revoke(&token);
+        drop((env, server));
+        drop(o);
     }
 
     #[test]

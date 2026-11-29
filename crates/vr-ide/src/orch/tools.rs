@@ -37,12 +37,14 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
 
+use super::accounts::{self, TeamAccounts};
 use super::board::{Board, Row, Status, valid_id};
 use super::board_md;
 use super::heavy::{Heavy, HeavyCommand, HeavyHandle, HeavyStatus, WallLimit};
@@ -126,6 +128,9 @@ impl ToolConfig {
     }
 }
 
+/// The team's accounts and their pause flag (read without the accounts lock).
+type AccountsGate = (Arc<Mutex<TeamAccounts>>, Arc<AtomicBool>);
+
 /// Shared state of all tools of one server.
 pub struct ToolEnv {
     cfg: ToolConfig,
@@ -140,6 +145,9 @@ pub struct ToolEnv {
     /// How workers are spawned; set by the runtime once the MCP server runs (spawn_agent is
     /// refused until then).
     workers: Mutex<Option<WorkerEnv>>,
+    /// The team's accounts (P2-14b): spawn_agent starts workers on its current account and
+    /// refuses while a switch or a wait pauses scheduling. None: claude's own config.
+    accounts: Mutex<Option<AccountsGate>>,
     agents: AgentBook,
     /// The merge job (one at a time: the integration worktree is shared).
     merge: Mutex<Option<Arc<MergeJob>>>,
@@ -170,6 +178,7 @@ impl ToolEnv {
             heavy,
             runs: Mutex::new(Runs::default()),
             workers: Mutex::new(None),
+            accounts: Mutex::new(None),
             agents: AgentBook::default(),
             asks: AskBook::default(),
             task_git: Mutex::new(None),
@@ -1982,6 +1991,8 @@ struct AgentEntry {
     task_id: String,
     agent: Agent,
     session: SessionId,
+    /// What it was started with (an account switch resumes it from this).
+    spec: WorkerSpec,
     key: String,
     pid: u32,
     /// Held only for short acts (kill, the exit wait); nothing waits for a line or writes stdin
@@ -2312,6 +2323,32 @@ impl AgentBook {
     }
 }
 
+/// Past the grace, how long an account switch waits for a stopped worker's exit.
+const PAUSE_SLACK: Duration = Duration::from_secs(5);
+
+fn switching() -> Failure {
+    Failure::text(
+        "scheduling is paused: the team is switching accounts after a usage limit; try again in a moment",
+    )
+}
+
+fn sched_paused(a: &TeamAccounts) -> Failure {
+    Failure::text(match a.waiting_until() {
+        Some(t) => format!(
+            "scheduling is paused: every account is limited; the paused workers go on by \
+             themselves after {}",
+            crate::ai::usage::reset_clock(
+                t,
+                crate::ai::usage::now_secs(),
+                crate::ai::limits::Zone::local()
+            )
+        ),
+        None => {
+            "scheduling is paused while the team switches accounts; try again in a moment".into()
+        }
+    })
+}
+
 /// The notes file report_done appends to, by agent (the team's names in `$TEAM_WS`).
 fn notes_name(agent: Agent, task: &str) -> String {
     match agent {
@@ -2407,6 +2444,111 @@ impl ToolEnv {
         });
     }
 
+    /// Lets the team's accounts choose where workers start and pause scheduling (P2-14b).
+    /// Call it again whenever the accounts behind the mutex are replaced (their pause flag).
+    pub fn set_accounts(&self, accounts: Arc<Mutex<TeamAccounts>>) {
+        let flag = lock(&accounts).pause_flag();
+        *lock(&self.accounts) = Some((accounts, flag));
+    }
+
+    /// The team's accounts, or a refusal while scheduling is paused (a switch or a wait is
+    /// under way: the flag is read without the lock, so a switch is never waited for).
+    fn accounts_gate(&self) -> Result<Option<Arc<Mutex<TeamAccounts>>>, Failure> {
+        let Some((g, flag)) = lock(&self.accounts).clone() else {
+            return Ok(None);
+        };
+        if flag.load(Ordering::SeqCst) {
+            return Err(match g.try_lock() {
+                Ok(a) => sched_paused(&a),
+                Err(_) => switching(),
+            });
+        }
+        Ok(Some(g))
+    }
+
+    /// A user notice from outside a tool call (the account switch).
+    pub fn notice(&self, text: String) {
+        lock(&self.notices).push(text);
+    }
+
+    /// The workers still running, as the account switch sees them.
+    pub fn team_live(&self) -> Vec<accounts::Live> {
+        self.agents
+            .all()
+            .into_iter()
+            .filter(|e| !e.finished())
+            .map(|e| accounts::Live {
+                handle: e.handle.clone(),
+                board: e.board.clone(),
+                task_id: e.task_id.clone(),
+                agent: e.agent,
+                session: e.session.clone(),
+            })
+            .collect()
+    }
+
+    /// Ends worker `handle` for an account switch: input closed, group stopped (killed after
+    /// the grace), and waits until its reader recorded the exit. True once it has ended (also
+    /// when it already had, or is unknown); false: it is still running.
+    pub fn pause_agent(&self, handle: &str) -> bool {
+        let Some(e) = self.agents.get(handle) else {
+            return true;
+        };
+        if e.finished() {
+            return true;
+        }
+        let grace = lock(&self.workers)
+            .as_ref()
+            .map_or(worker::DEFAULT_GRACE, |w| w.limits.grace);
+        e.input.close();
+        lock(&e.worker).stop();
+        let ended = |max: Duration| {
+            let deadline = Instant::now() + max;
+            while Instant::now() < deadline {
+                if e.finished() {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            e.finished()
+        };
+        if ended(grace + PAUSE_SLACK) {
+            return true;
+        }
+        lock(&e.worker).kill();
+        ended(PAUSE_SLACK)
+    }
+
+    /// Starts `w`'s conversation again by its session id (the resume prompt, never the brief)
+    /// with `account_env` in place of the inherited account variable; the new run's handle.
+    pub fn resume_agent(
+        this: &Arc<ToolEnv>,
+        w: &accounts::Live,
+        account_env: &[(std::ffi::OsString, std::ffi::OsString)],
+    ) -> Result<String, String> {
+        let Some(wenv) = lock(&this.workers).clone() else {
+            return Err("workers cannot be started in this session".into());
+        };
+        let spec = this
+            .agents
+            .all()
+            .into_iter()
+            .rev()
+            .find(|e| e.session == w.session && e.task_id == w.task_id)
+            .map(|e| e.spec.clone())
+            .ok_or("its run is no longer known")?;
+        let wenv = accounts::worker_env_on(&wenv, account_env);
+        Self::start_entry(this, &wenv, &w.board, spec, Start::Resume, None)
+            .map(|e| e.handle.clone())
+            .map_err(|f| f.text)
+    }
+
+    /// Puts the row of a worker the account switch left paused back to `paused`, with why.
+    pub fn park_row(&self, board: &str, task: &str, reason: &str) {
+        let status = format!("paused (account switch: {reason})");
+        self.mark_row(board, task, |row| row.status = status.clone());
+    }
+
     fn spawn_agent(this: &Arc<ToolEnv>, args: &Value) -> Result<Value, Failure> {
         let Some(wenv) = lock(&this.workers).clone() else {
             return Err(Failure::text(
@@ -2419,6 +2561,8 @@ impl ToolEnv {
         let agent =
             Agent::parse(role).ok_or_else(|| Failure::text(format!("unknown role {role:?}")))?;
         let brief = args["brief"].as_str().unwrap_or("").to_owned();
+        // Before any worktree is made; checked again under the lock at the spawn.
+        this.accounts_gate()?;
         // Held until the entry is in the book (or the spawn failed).
         let slot = this.agents.reserve(&id, agent).map_err(Failure::text)?;
         let (row, _) = this.with_store(&feature, |s| {
@@ -2467,18 +2611,71 @@ impl ToolEnv {
             model,
             session: session.clone(),
         };
-        let mut worker = Worker::spawn(&wenv, &spec, Start::New { brief })
-            .map_err(|e| Failure::text(e.to_string()))?;
+        // One step under the accounts lock: the pause check, the account's environment, the
+        // spawn and the record of the run on that account (review_P2-14 #2). A switch under way
+        // has set the pause flag first: refused, never waited for.
+        let gate = this.accounts_gate()?;
+        let mut accts = gate.as_ref().map(|g| lock(g));
+        let account = match accts.as_deref() {
+            Some(a) if a.scheduling_paused() => return Err(sched_paused(a)),
+            Some(a) => Some(a.spawn_env().map_err(Failure::text)?),
+            None => None,
+        };
+        let wenv = match &account {
+            Some(sp) => accounts::worker_env_on(&wenv, &sp.env),
+            None => wenv,
+        };
+        let entry = Self::start_entry(
+            this,
+            &wenv,
+            &feature,
+            spec,
+            Start::New { brief },
+            Some(slot),
+        )?;
+        if let (Some(a), Some(sp)) = (accts.as_deref_mut(), &account) {
+            a.started(&entry.handle, sp);
+        }
+        drop(accts);
+        Ok(json!({
+            "handle": entry.handle, "board": feature, "task": id, "role": agent.name(),
+            "agent": agent.agent_id(), "session_id": session.as_str(), "pid": entry.pid,
+            "worktree": worktree.to_string_lossy(), "state": "starting",
+        }))
+    }
+
+    /// Spawns `spec` with `start` on `wenv`, records it on its row and in the book, and starts
+    /// its reader. `slot` (spawn_agent's reservation) is let go once the entry is in the book;
+    /// None: one is taken here.
+    fn start_entry(
+        this: &Arc<ToolEnv>,
+        wenv: &WorkerEnv,
+        feature: &str,
+        spec: WorkerSpec,
+        start: Start,
+        slot: Option<Reservation<'_>>,
+    ) -> Result<Arc<AgentEntry>, Failure> {
+        let slot = match slot {
+            Some(s) => s,
+            None => this
+                .agents
+                .reserve(&spec.task_id, spec.agent)
+                .map_err(Failure::text)?,
+        };
+        let mut worker =
+            Worker::spawn(wenv, &spec, start).map_err(|e| Failure::text(e.to_string()))?;
         let pid = worker.pid();
         // The reader owns the stream: it never holds the worker while it waits for a line.
         let lines = worker.take_lines();
-        this.record_worker(&feature, &id, pid, &session);
+        let (id, agent, session) = (spec.task_id.clone(), spec.agent, spec.session.clone());
+        this.record_worker(feature, &id, pid, &session);
         let entry = this.agents.insert(|handle| AgentEntry {
             handle,
-            board: feature.clone(),
+            board: feature.to_owned(),
             task_id: id.clone(),
             agent,
             session: session.clone(),
+            spec,
             key: worker.session_key().to_owned(),
             pid,
             input: worker.input(),
@@ -2503,11 +2700,7 @@ impl ToolEnv {
                 Failure::text(format!("no reader thread: {err}"))
             })?;
         this.agents.bump();
-        Ok(json!({
-            "handle": entry.handle, "board": feature, "task": id, "role": agent.name(),
-            "agent": agent.agent_id(), "session_id": session.as_str(), "pid": pid,
-            "worktree": worktree.to_string_lossy(), "state": "starting",
-        }))
+        Ok(entry)
     }
 
     /// Reads one worker's stream until it ends, then records its exit. No lock is held while
