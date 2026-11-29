@@ -33,7 +33,7 @@ use crate::remote::{self, HostPick};
 use crate::ssh::remote_recent;
 
 /// What one `connect` call of the fake does.
-enum Script {
+pub(crate) enum Script {
     /// Sends the steps, then answers.
     Steps(Vec<Step>, Box<Script>),
     /// A started helper (uid 0 when `root`).
@@ -43,27 +43,38 @@ enum Script {
     RootUnlessAllowed,
     /// Waits for the cancel flag, then `Cancelled` (an install that is stopped).
     UntilCancelled,
+    /// Like `UntilCancelled`, but after seeing the flag waits for `Fake::release` before it
+    /// answers (an install that takes a while to stop).
+    UntilCancelledHeld,
 }
 
 /// A fake of the ssh bootstrap with spies on every call.
-struct Fake {
-    plan_err: Mutex<Option<ConnectError>>,
+pub(crate) struct Fake {
+    pub(crate) plan_err: Mutex<Option<ConnectError>>,
     /// Whether `ssh -O check` answers.
-    alive: AtomicBool,
-    scripts: Mutex<VecDeque<Script>>,
-    plans: AtomicUsize,
-    closes: AtomicUsize,
+    pub(crate) alive: AtomicBool,
+    pub(crate) scripts: Mutex<VecDeque<Script>>,
+    pub(crate) plans: AtomicUsize,
+    pub(crate) closes: AtomicUsize,
     /// `allow_root` and the install dir of each connect call.
-    connects: Mutex<Vec<(bool, String)>>,
+    pub(crate) connects: Mutex<Vec<(bool, String)>>,
     /// Set by a connect that saw its cancel flag.
-    cancelled_seen: AtomicBool,
-    install: tempfile::TempDir,
-    handles: Mutex<Vec<vr_remote::testkit::ServerHandle>>,
-    state: tempfile::TempDir,
+    pub(crate) cancelled_seen: AtomicBool,
+    /// `plan` waits while this is set (a slow `ssh -G`).
+    pub(crate) plan_hold: AtomicBool,
+    /// Lets an `UntilCancelledHeld` install answer.
+    pub(crate) release: AtomicBool,
+    /// Server paths resolve beneath this local folder (`None`: the real paths).
+    pub(crate) prefix: Mutex<Option<PathBuf>>,
+    /// The visible login's program and arguments instead of ssh.
+    pub(crate) login_cmd: Mutex<Option<(PathBuf, Vec<OsString>)>>,
+    pub(crate) install: tempfile::TempDir,
+    pub(crate) handles: Mutex<Vec<vr_remote::testkit::ServerHandle>>,
+    pub(crate) state: tempfile::TempDir,
 }
 
 impl Fake {
-    fn new(alive: bool, scripts: Vec<Script>) -> Arc<Fake> {
+    pub(crate) fn new(alive: bool, scripts: Vec<Script>) -> Arc<Fake> {
         Arc::new(Fake {
             plan_err: Mutex::new(None),
             alive: AtomicBool::new(alive),
@@ -72,16 +83,21 @@ impl Fake {
             closes: AtomicUsize::new(0),
             connects: Mutex::new(Vec::new()),
             cancelled_seen: AtomicBool::new(false),
+            plan_hold: AtomicBool::new(false),
+            release: AtomicBool::new(false),
+            prefix: Mutex::new(None),
+            login_cmd: Mutex::new(None),
             install: tempfile::tempdir().unwrap(),
             handles: Mutex::new(Vec::new()),
             state: tempfile::tempdir().unwrap(),
         })
     }
 
-    fn remote(&self, uid: u32) -> Remote {
+    pub(crate) fn remote(&self, uid: u32) -> Remote {
+        let prefix = self.prefix.lock().unwrap().clone();
         let (r, h) = vr_remote::testkit::remote_with_info(
             self.install.path(),
-            None,
+            prefix.as_deref(),
             vr_remote::testkit::session_options(),
             |info| {
                 info.uid = uid;
@@ -123,6 +139,17 @@ impl Fake {
                 self.cancelled_seen.store(true, Ordering::Relaxed);
                 Err(ConnectError::Cancelled)
             }
+            Script::UntilCancelledHeld => {
+                let end = Instant::now() + Duration::from_secs(10);
+                while !cancel.load(Ordering::Relaxed) && Instant::now() < end {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                self.cancelled_seen.store(true, Ordering::Relaxed);
+                while !self.release.load(Ordering::Relaxed) && Instant::now() < end {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(ConnectError::Cancelled)
+            }
         }
     }
 }
@@ -130,6 +157,10 @@ impl Fake {
 impl Backend for Fake {
     fn plan(&self, req: &PlanRequest) -> Result<Link, ConnectError> {
         self.plans.fetch_add(1, Ordering::Relaxed);
+        let end = Instant::now() + Duration::from_secs(10);
+        while self.plan_hold.load(Ordering::Relaxed) && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         if let Some(e) = self.plan_err.lock().unwrap().clone() {
             return Err(e);
         }
@@ -145,6 +176,13 @@ impl Backend for Fake {
             cm: ControlMaster::plan(&req.state_dir, None, true).unwrap(),
             forward_agent: false,
         })
+    }
+
+    fn login(&self, link: &Link) -> (PathBuf, Vec<OsString>) {
+        match self.login_cmd.lock().unwrap().clone() {
+            Some(cmd) => cmd,
+            None => (link.ep.ssh.clone(), link.cm.login_argv(&link.ep)),
+        }
     }
 
     fn master_alive(&self, _link: &Link) -> bool {
@@ -176,18 +214,18 @@ impl Backend for Fake {
     }
 }
 
-fn key(code: KeyCode) -> KeyEvent {
+pub(crate) fn key(code: KeyCode) -> KeyEvent {
     KeyEvent::new(code, KeyModifiers::NONE)
 }
 
-fn app_with(fake: &Arc<Fake>) -> (App, tempfile::TempDir) {
+pub(crate) fn app_with(fake: &Arc<Fake>) -> (App, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let (mut app, _) = test_app(dir.path());
     app.remote_ui.backend = fake.clone();
     (app, dir)
 }
 
-fn request(fake: &Fake, target: &str, install_dir: &str) -> Request {
+pub(crate) fn request(fake: &Fake, target: &str, install_dir: &str) -> Request {
     Request {
         target: target.to_string(),
         folders: Vec::new(),
@@ -219,7 +257,7 @@ fn pump(app: &mut App, done: impl Fn(&App, &[Event]) -> bool) -> Vec<Event> {
     }
 }
 
-fn wait_for(what: impl Fn() -> bool) {
+pub(crate) fn wait_for(what: impl Fn() -> bool) {
     let end = Instant::now() + Duration::from_secs(5);
     while !what() {
         assert!(Instant::now() < end, "timed out");
@@ -227,16 +265,16 @@ fn wait_for(what: impl Fn() -> bool) {
     }
 }
 
-fn stage_is(app: &App, f: impl Fn(&Stage) -> bool) -> bool {
+pub(crate) fn stage_is(app: &App, f: impl Fn(&Stage) -> bool) -> bool {
     app.remote_ui.connect.as_ref().is_some_and(|c| f(&c.stage))
 }
 
-fn notices(app: &App) -> Vec<String> {
+pub(crate) fn notices(app: &App) -> Vec<String> {
     app.notices.iter().map(|n| n.text.clone()).collect()
 }
 
 /// The popup drawn over a blank `w`×`h` screen, as text.
-fn popup(app: &App, w: u16, h: u16) -> String {
+pub(crate) fn popup(app: &App, w: u16, h: u16) -> String {
     let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
     let theme = crate::theme::Theme::dark();
     term.draw(|f| crate::ui::remote_view::render(f, f.area(), app, &theme))
@@ -459,7 +497,7 @@ fn remote_connect_progress_lists_each_step_and_esc_stops_the_install_before_the_
                     total: 100,
                 },
             ],
-            Box::new(Script::UntilCancelled),
+            Box::new(Script::UntilCancelledHeld),
         )],
     );
     let (mut app, _d) = app_with(&fake);
@@ -493,8 +531,20 @@ fn remote_connect_progress_lists_each_step_and_esc_stops_the_install_before_the_
         "remote_connect_progress_cancelling_60x12",
         popup(&app, 60, 12)
     );
+    // The install saw the flag but has not stopped yet: the master stays until it has.
+    wait_for(|| fake.cancelled_seen.load(Ordering::Relaxed));
+    for _ in 0..20 {
+        remote::tick(&mut app, Instant::now());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(stage_is(&app, |s| matches!(s, Stage::Cancelling(_))));
+    assert_eq!(
+        fake.closes.load(Ordering::Relaxed),
+        0,
+        "not closed while cancelling"
+    );
+    fake.release.store(true, Ordering::Relaxed);
     pump(&mut app, |a, _| a.remote_ui.connect.is_none());
-    assert!(fake.cancelled_seen.load(Ordering::Relaxed));
     wait_for(|| fake.closes.load(Ordering::Relaxed) == 1);
     assert_eq!(
         notices(&app),
@@ -873,4 +923,73 @@ fn remote_connect_recent_list_moves_a_reused_entry_first_and_keeps_twenty() {
     let list = remote_recent::record(&file, &again).unwrap();
     assert_eq!(list[0].host, "h10");
     assert_eq!(list.iter().filter(|e| e.host == "h10").count(), 1);
+}
+
+// ---- R28c review riders (R28d) ------------------------------------------------------------------
+
+/// Esc while `ssh -G` still runs: the plan that finishes later closes what it made (its control
+/// folder), since nobody is left to take it.
+#[test]
+fn remote_connect_esc_during_planning_closes_the_late_plan() {
+    let fake = Fake::new(true, vec![]);
+    fake.plan_hold.store(true, Ordering::Relaxed);
+    let (mut app, _d) = app_with(&fake);
+    assert!(remote::start(
+        &mut app,
+        request(&fake, "bob@h", "~/.vr-ide-server")
+    ));
+    wait_for(|| fake.plans.load(Ordering::Relaxed) == 1);
+    remote::handle_key(&mut app, &key(KeyCode::Esc));
+    assert!(app.remote_ui.connect.is_none());
+    assert_eq!(fake.closes.load(Ordering::Relaxed), 0, "no link yet");
+    fake.plan_hold.store(false, Ordering::Relaxed);
+    wait_for(|| fake.closes.load(Ordering::Relaxed) == 1);
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(fake.closes.load(Ordering::Relaxed), 1);
+    assert!(fake.connects.lock().unwrap().is_empty());
+}
+
+/// The popup keeps one width from planning to the last step at 100 % (its border never moves).
+#[test]
+fn remote_connect_progress_popup_keeps_one_width() {
+    let fake = Fake::new(
+        true,
+        vec![Script::Steps(
+            vec![
+                Step::Probing,
+                Step::Downloading { got: 5, total: 100 },
+                Step::Downloading {
+                    got: 100,
+                    total: 100,
+                },
+                Step::Uploading {
+                    sent: 100,
+                    total: 100,
+                },
+            ],
+            Box::new(Script::UntilCancelled),
+        )],
+    );
+    fake.plan_hold.store(true, Ordering::Relaxed);
+    let (mut app, _d) = app_with(&fake);
+    assert!(remote::start(
+        &mut app,
+        request(&fake, "bob@h", "~/.vr-ide-server")
+    ));
+    let corner = |s: &str| {
+        let top = s.lines().find(|l| l.contains('┌')).unwrap().to_string();
+        (top.find('┌').unwrap(), top.find('┐').unwrap())
+    };
+    let planning = corner(&popup(&app, 70, 12));
+    fake.plan_hold.store(false, Ordering::Relaxed);
+    pump(&mut app, |a, _| {
+        stage_is(
+            a,
+            |s| matches!(s, Stage::Progress(p) if p.upload == Some(100)),
+        )
+    });
+    assert_eq!(corner(&popup(&app, 70, 12)), planning);
+    remote::handle_key(&mut app, &key(KeyCode::Esc));
+    assert_eq!(corner(&popup(&app, 70, 12)), planning, "cancelling too");
+    pump(&mut app, |a, _| a.remote_ui.connect.is_none());
 }

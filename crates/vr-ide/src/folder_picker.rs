@@ -52,6 +52,9 @@ pub enum PickFor {
         tool: String,
         account: Option<String>,
     },
+    /// The SSH connect (R28, AC-R5): a folder of the server, read through the helper; picking
+    /// opens it as the window's remote workspace, Esc ends the connect.
+    RemoteConnect,
 }
 
 /// Counts a reader thread as running until it ends.
@@ -238,6 +241,20 @@ pub fn read_folders(dir: &Path, private: &[PathBuf]) -> ReadResult {
     }
     sort(&mut entries);
     Ok((entries, capped))
+}
+
+/// The folders of a listing another reader got as `(name, is a folder)` (the server's, R28),
+/// cut at [`READ_LIMIT`] and sorted like [`read_folders`].
+pub fn folders_of(list: Vec<(OsString, bool)>) -> (Vec<Entry>, bool) {
+    let mut entries: Vec<Entry> = list
+        .into_iter()
+        .filter(|(_, dir)| *dir)
+        .map(|(name, _)| Entry::new(name))
+        .collect();
+    let capped = entries.len() > READ_LIMIT;
+    entries.truncate(READ_LIMIT);
+    sort(&mut entries);
+    (entries, capped)
 }
 
 fn sort(entries: &mut [Entry]) {

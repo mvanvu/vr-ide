@@ -79,7 +79,33 @@ pub fn render(frame: &mut Frame, area: Rect, app: &App, theme: &Theme) {
             rows
         }
     };
-    draw(frame, area, &title, rows, theme);
+    // The step list keeps one width from the first step to the last (no border jumps while
+    // rows appear and percentages grow); a failure is as wide as its text.
+    let fixed = match &c.stage {
+        Stage::Planning | Stage::Progress(_) | Stage::Cancelling(_) => progress_width(lang),
+        _ => 0,
+    };
+    draw(frame, area, &title, rows, fixed, theme);
+}
+
+/// The widest row the step list can show: every step at 100 %, the keys and the cancel row.
+fn progress_width(lang: Lang) -> usize {
+    let full = Progress {
+        step: Step::Ready,
+        download: Some(100),
+        upload: Some(100),
+    };
+    let theme = Theme::dark();
+    step_rows(lang, None, &theme)
+        .iter()
+        .chain(step_rows(lang, Some(&full), &theme).iter())
+        .map(|r| width(&r.text))
+        .chain([
+            width(t(lang, "rconnect.keys_progress")),
+            width(t(lang, "rconnect.cancelling")),
+        ])
+        .max()
+        .unwrap_or(0)
 }
 
 /// One logical row: its text is wrapped to the popup width when drawn.
@@ -160,7 +186,14 @@ fn width(s: &str) -> usize {
     Span::raw(s).width()
 }
 
-fn draw(frame: &mut Frame, area: Rect, title: &str, rows: Vec<Row>, theme: &Theme) {
+fn draw(
+    frame: &mut Frame,
+    area: Rect,
+    title: &str,
+    rows: Vec<Row>,
+    min_inner: usize,
+    theme: &Theme,
+) {
     if area.width < 8 || area.height < 3 {
         return;
     }
@@ -171,7 +204,8 @@ fn draw(frame: &mut Frame, area: Rect, title: &str, rows: Vec<Row>, theme: &Them
         .map(width)
         .max()
         .unwrap_or(0)
-        .max(width(title) + 2);
+        .max(width(title) + 2)
+        .max(min_inner);
     let inner_w = (wanted.min(usize::from(MAX_INNER)) as u16).clamp(1, max_inner);
     let max_lines = usize::from(area.height.saturating_sub(2)).max(1);
 

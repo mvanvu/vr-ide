@@ -2003,8 +2003,13 @@ fn tabs_under(app: &App, paths: &[PathBuf]) -> Vec<usize> {
         .collect()
 }
 
-/// The server's host as a notice may show it, in a remote window.
+/// The server as the delete dialog and its notices name it, in a remote window: the ssh target
+/// the user connected to (checked by the one target validator); the server's own host word
+/// only for a place made without the connect flow.
 pub(crate) fn host(app: &App) -> Option<String> {
+    if let Some(target) = app.remote_target() {
+        return Some(host_label(target));
+    }
     app.remote().map(|r| host_label(&r.info().host))
 }
 
@@ -2013,8 +2018,7 @@ const HOST_MAX: usize = 64;
 
 /// A server-reported host as the delete dialog and its notices show it: made visible and cut
 /// to [`HOST_MAX`] characters, so a long name cannot push the meaning out of the title
-/// (CWE-451). The place keeps no validated ssh target yet (the connect flow, R28, adds it);
-/// until then this is the server's own word.
+/// (CWE-451). A validated target passes too (it is already plain and short).
 pub(crate) fn host_label(raw: &str) -> String {
     let shown = crate::ui::safe_text::sanitize(raw);
     if shown.chars().count() <= HOST_MAX {

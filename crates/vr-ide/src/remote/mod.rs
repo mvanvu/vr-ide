@@ -12,14 +12,26 @@ pub mod lifecycle;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::sync::atomic::AtomicBool;
+use std::sync::mpsc::{self, Receiver};
+use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, MouseEvent};
 
 use crate::app::{App, NoticeLevel};
 use crate::ssh::remote_recent;
 use crate::ui::dialog::Outcome as DialogOutcome;
-use connect::{Backend, Connect, Event, Notice, Outcome, Request, SshBackend, Stage, StartError};
+use connect::{
+    Backend, Connect, Connected, Event, Link, Notice, Outcome, Request, SshBackend, Stage,
+    StartError,
+};
+use vr_remote::fs::RemoteFs;
+use vr_remote::remote::Remote;
+
+use crate::commands::terminal::{self, TermTab};
+use crate::folder_picker::{FolderPicker, PickFor, ReadResult, Reader};
+use crate::place::RemotePlace;
+use crate::workspace::Workspace;
 
 /// What the remote side of the UI shows besides the workspace (progress popup, link state),
 /// kept on `App::remote_ui`.
@@ -34,6 +46,15 @@ pub struct RemoteUi {
     pub recent_file: Option<PathBuf>,
     /// The recent remote workspaces, most recent first.
     pub recent: Vec<remote_recent::Entry>,
+    /// vr-ide's state folder (`RemoteUi::load`): ssh's working folder and the control folder.
+    pub state_dir: Option<PathBuf>,
+    /// A started helper on its way into the window (folder picker, opening, switch).
+    pub handover: Option<Handover>,
+    /// The connect's login tab once the master answered: out of the panel, still running
+    /// (`ControlPersist=no` ties the master to it).
+    login_tab: Option<TermTab>,
+    /// The ssh link of the remote window this connect made.
+    pub link: Option<Link>,
 }
 
 impl Default for RemoteUi {
@@ -44,6 +65,10 @@ impl Default for RemoteUi {
             events: Vec::new(),
             recent_file: None,
             recent: Vec::new(),
+            state_dir: None,
+            handover: None,
+            login_tab: None,
+            link: None,
         }
     }
 }
@@ -53,11 +78,20 @@ impl std::fmt::Debug for RemoteUi {
         f.debug_struct("RemoteUi")
             .field("connecting", &self.connect.as_ref().map(|c| &c.target))
             .field("recent", &self.recent.len())
+            .field("handover", &self.handover.as_ref().map(|h| &h.target))
+            .field("login_hidden", &self.login_tab.is_some())
             .finish_non_exhaustive()
     }
 }
 
 impl RemoteUi {
+    /// What the window keeps for SSH workspaces in `state_dir`: the recent remote list (read
+    /// only, SEC-R17) and the folder ssh runs in.
+    pub fn load(&mut self, state_dir: &Path) {
+        self.state_dir = Some(state_dir.to_path_buf());
+        self.load_recent(state_dir);
+    }
+
     /// Reads the recent remote list of `state_dir`. Reading the list never connects
     /// (SEC-R17, D36 Q3): a row connects only when the user picks it.
     pub fn load_recent(&mut self, state_dir: &Path) {
@@ -87,7 +121,7 @@ impl RemoteUi {
 /// Starts a connect the user asked for. A bad target or install folder, or a connect already
 /// in progress, gives one notice and starts nothing.
 pub fn start(app: &mut App, req: Request) -> bool {
-    if app.remote_ui.connect.is_some() {
+    if app.remote_ui.connect.is_some() || app.remote_ui.handover.is_some() {
         let text = app.t("rconnect.busy");
         app.notify(NoticeLevel::Warning, text);
         return false;
@@ -168,7 +202,7 @@ pub fn abort(app: &mut App) {
 /// Whether the remote side waits for something the loop should look at soon (a connect in
 /// progress); the event loop then polls at the terminal rate.
 pub fn busy(app: &App) -> bool {
-    app.remote_ui.connect.is_some()
+    app.remote_ui.connect.is_some() || app.remote_ui.handover.is_some()
 }
 
 /// Whether the connect popup takes the input (every stage but the login, whose tab does).
@@ -330,4 +364,380 @@ pub fn host_rows(app: &App, config_hosts: &[String], typed: &str) -> Vec<HostRow
         });
     }
     rows
+}
+
+// ---- the window's side of the connect (R28d) ------------------------------------------------
+
+/// A started helper on its way into the window.
+pub struct Handover {
+    /// The validated target (title of the picker, the place, the recent list).
+    pub target: String,
+    link: Link,
+    remote: Remote,
+    /// The server's file system the window will use; the folders are opened in it.
+    fs: RemoteFs,
+    pub phase: Phase,
+}
+
+/// Where a [`Handover`] is.
+pub enum Phase {
+    /// The folder picker on the server is open.
+    Picking,
+    /// The folders are being opened on the helper (off the UI thread).
+    Opening(Receiver<Result<Vec<PathBuf>, String>>),
+    /// `App::open_workspace` asks its questions; the switch takes the place
+    /// ([`take_place`]). These are the opened folders.
+    Switching(Vec<PathBuf>),
+}
+
+/// `remote.connect` / `/remote`: the request for `target` (a recent row's `folders`, else the
+/// picker follows) with `remote.install_dir` and `remote.helper_download` of the settings.
+pub fn request_for(app: &App, target: &str, folders: Vec<PathBuf>) -> Request {
+    let state = app
+        .remote_ui
+        .state_dir
+        .clone()
+        .unwrap_or_else(vr_config::state_dir);
+    Request::from_env(
+        target,
+        folders,
+        &app.settings.remote.install_dir,
+        app.settings.remote.helper_download,
+        state,
+    )
+}
+
+/// What the window does for the connect, after each tick: the login tab, the picker, the
+/// opening of the folders and the switch.
+pub fn drain(app: &mut App) {
+    for ev in take_events(app) {
+        apply_event(app, ev);
+    }
+    // The login tab ended (ssh exited, or the user closed the tab) before the master answered.
+    if app
+        .remote_ui
+        .connect
+        .as_ref()
+        .is_some_and(|c| matches!(c.stage, Stage::Login))
+        && !app
+            .terminal
+            .tabs
+            .iter()
+            .any(|t| t.connect_login.is_some() && t.running())
+    {
+        login_exited(app);
+        // The ended tab goes too: Enter there would start a local shell in its place, and the
+        // notice already says the login ended (the window is as before the connect).
+        close_login(app);
+        for ev in take_events(app) {
+            apply_event(app, ev);
+        }
+    }
+    poll_handover(app);
+}
+
+fn apply_event(app: &mut App, ev: Event) {
+    match ev {
+        Event::OpenLogin {
+            label,
+            program,
+            args,
+            cwd,
+            path_env,
+            env_remove,
+        } => open_login(app, label, program, args, &cwd, path_env, env_remove),
+        Event::HideLogin => {
+            if let Some(i) = login_index(app)
+                && let Some(tab) = terminal::take_tab(app, i)
+                && let Some(old) = app.remote_ui.login_tab.replace(tab)
+            {
+                old.close_later();
+            }
+        }
+        Event::CloseLogin => close_login(app),
+        Event::Connected(c) => start_handover(app, *c),
+    }
+}
+
+fn login_index(app: &App) -> Option<usize> {
+    app.terminal
+        .tabs
+        .iter()
+        .position(|t| t.connect_login.is_some())
+}
+
+/// The visible login (AC-R2): ssh asks its own questions in a terminal tab that has the keys;
+/// nothing typed there is read by vr-ide.
+#[allow(clippy::too_many_arguments)]
+fn open_login(
+    app: &mut App,
+    label: String,
+    program: PathBuf,
+    args: Vec<std::ffi::OsString>,
+    cwd: &Path,
+    path_env: std::ffi::OsString,
+    env_remove: Vec<std::ffi::OsString>,
+) {
+    let output = Arc::new(AtomicBool::new(false));
+    let extras = vr_term::SpawnExtras {
+        env_remove,
+        hosts_programs: true,
+        ..Default::default()
+    };
+    let env = vec![(std::ffi::OsString::from("PATH"), path_env)];
+    match terminal::spawn_program_env(app, &output, &program, args, cwd, extras, env) {
+        Ok(term) => {
+            terminal::push_tab(app, term, program, output, None, true);
+            if let Some(tab) = app.terminal.tabs.last_mut() {
+                tab.connect_login = Some(label);
+            }
+            terminal::reveal_panel(app);
+        }
+        // No tab: the next drain sees the login gone and ends the connect with its notice.
+        Err(e) => {
+            let text = app.tf("ssh.error", &[("error", &e)]);
+            app.error(text);
+        }
+    }
+}
+
+/// Closes the connect's login tab, in the panel or kept out of view.
+fn close_login(app: &mut App) {
+    if let Some(i) = login_index(app) {
+        terminal::close_tab(app, i);
+    }
+    if let Some(tab) = app.remote_ui.login_tab.take() {
+        tab.close_later();
+    }
+}
+
+/// The helper runs: the folder picker on the server's home, or a recent row's folders.
+fn start_handover(app: &mut App, c: Connected) {
+    let Connected {
+        target,
+        link,
+        remote,
+        folders,
+        ..
+    } = c;
+    let fs = RemoteFs::new(remote.clone());
+    let home = remote.info().home.clone();
+    app.remote_ui.handover = Some(Handover {
+        target: target.clone(),
+        link,
+        remote,
+        fs: fs.clone(),
+        phase: Phase::Picking,
+    });
+    if !folders.is_empty() {
+        open_folders(app, folders);
+        return;
+    }
+    let reader: Reader = Arc::new(move |dir: &Path| browse(&fs, dir));
+    let picker = FolderPicker::with_reader(&home, &home, reader, crate::folder_picker::LOAD_WAIT)
+        .titled(app.tf("rconnect.picker_title", &[("target", &target)]));
+    app.show_folder_picker(picker, PickFor::RemoteConnect);
+}
+
+/// The sub-folders of a server folder, for the picker (runs on the picker's thread). The error
+/// text is the helper's, made safe to show.
+fn browse(fs: &RemoteFs, dir: &Path) -> ReadResult {
+    let list = fs.browse(dir, true).map_err(|e| {
+        format!(
+            "cannot read: {}",
+            crate::ui::safe_text::sanitize(&e.to_string())
+        )
+    })?;
+    Ok(crate::folder_picker::folders_of(list))
+}
+
+/// A folder of the server was picked: it is opened on the helper, then the window switches.
+pub fn folder_picked(app: &mut App, path: PathBuf) {
+    if app
+        .remote_ui
+        .handover
+        .as_ref()
+        .is_some_and(|h| matches!(h.phase, Phase::Picking))
+    {
+        open_folders(app, vec![path]);
+    }
+}
+
+/// Esc in the server's folder picker: the connect ends, the window is unchanged.
+pub fn picker_cancelled(app: &mut App) {
+    end_handover(app, true);
+}
+
+/// Opens `folders` on the helper off the UI thread (a slow link must not freeze the window).
+fn open_folders(app: &mut App, folders: Vec<PathBuf>) {
+    let Some(h) = app.remote_ui.handover.as_mut() else {
+        return;
+    };
+    let (tx, rx) = mpsc::channel();
+    let fs = h.fs.clone();
+    std::thread::spawn(move || {
+        let opened: Result<Vec<PathBuf>, String> = folders
+            .iter()
+            .map(|f| {
+                fs.open_root(f).map_err(|e| {
+                    format!(
+                        "{}: {}",
+                        crate::ui::safe_text::sanitize(&f.to_string_lossy()),
+                        crate::ui::safe_text::sanitize(&e.to_string())
+                    )
+                })
+            })
+            .collect();
+        let _ = tx.send(opened);
+    });
+    h.phase = Phase::Opening(rx);
+    app.dirty = true;
+}
+
+/// The opened folders go to `App::open_workspace` (its open-sessions and unsaved questions);
+/// a switch the user cancelled there ends the connect.
+fn poll_handover(app: &mut App) {
+    let lang = app.lang();
+    let Some(h) = app.remote_ui.handover.as_mut() else {
+        return;
+    };
+    match &h.phase {
+        Phase::Picking => {}
+        Phase::Opening(rx) => {
+            let opened = match rx.try_recv() {
+                Ok(r) => r,
+                Err(mpsc::TryRecvError::Empty) => return,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    Err(crate::i18n::t(lang, "rconnect.err_worker").to_string())
+                }
+            };
+            match opened.map(workspace_of) {
+                Ok(Some(ws)) => {
+                    h.phase = Phase::Switching(ws.paths());
+                    app.open_workspace(ws);
+                }
+                Ok(None) => end_handover(app, false),
+                Err(e) => {
+                    let target = h.target.clone();
+                    let text = app.tf(
+                        "rconnect.open_failed",
+                        &[("target", &target), ("error", &e)],
+                    );
+                    end_handover(app, false);
+                    app.error(text);
+                }
+            }
+        }
+        // The questions are answered in dialogs; with none open and the place still local,
+        // the switch did not happen (Cancel, or a refused switch).
+        Phase::Switching(_) if app.dialog.is_none() => end_handover(app, true),
+        Phase::Switching(_) => {}
+    }
+}
+
+/// The opened folders as a workspace, without the file system (they are server paths); a
+/// folder nested in an earlier one is left out.
+fn workspace_of(paths: Vec<PathBuf>) -> Option<Workspace> {
+    let mut it = paths.into_iter();
+    let mut ws = Workspace::single(it.next()?);
+    for p in it {
+        let _ = ws.add_checked(p);
+    }
+    Some(ws)
+}
+
+/// Ends a handover that did not reach the window: the master closes (on a worker), the login
+/// tab closes; `cancelled`: the user ended it, which one notice says.
+fn end_handover(app: &mut App, cancelled: bool) {
+    let Some(h) = app.remote_ui.handover.take() else {
+        return;
+    };
+    let backend = Arc::clone(&app.remote_ui.backend);
+    let link = h.link;
+    std::thread::spawn(move || backend.close(&link));
+    close_login(app);
+    if cancelled {
+        let text = app.tf("rconnect.cancelled", &[("target", &h.target)]);
+        app.notify(NoticeLevel::Info, text);
+    }
+    app.dirty = true;
+}
+
+/// The switch of the window (from `App::switch_workspace`, after every question): when `ws`
+/// holds the folders the connect opened, the window becomes the SSH workspace of the
+/// connect's target and the workspace goes first in the recent remote list (AC-R5, AC-R20).
+/// `false`: these are the connect's server folders but the window could not turn remote; the
+/// caller must not take them as local folders (one notice says so).
+pub(crate) fn take_place(app: &mut App, ws: &Workspace) -> bool {
+    let ours = app
+        .remote_ui
+        .handover
+        .as_ref()
+        .is_some_and(|h| matches!(&h.phase, Phase::Switching(p) if *p == ws.paths()));
+    if !ours {
+        return true;
+    }
+    let Some(h) = app.remote_ui.handover.take() else {
+        return true;
+    };
+    let place = RemotePlace::new(h.remote, Arc::new(h.fs)).with_target(h.target.clone());
+    match app.become_remote(place) {
+        Ok(()) => {
+            app.remote_ui.record_recent(&h.target, ws.paths());
+            app.remote_ui.link = Some(h.link);
+            true
+        }
+        Err(_) => {
+            let backend = Arc::clone(&app.remote_ui.backend);
+            let link = h.link;
+            std::thread::spawn(move || backend.close(&link));
+            close_login(app);
+            let error = app.t("rconnect.err_place").to_string();
+            let text = app.tf(
+                "rconnect.open_failed",
+                &[("target", &h.target), ("error", &error)],
+            );
+            app.error(text);
+            false
+        }
+    }
+}
+
+/// How long the window's close waits for each `ssh -O exit` (it stays on this machine; a hung
+/// one must not hold the exit).
+pub const CLOSE_WAIT: Duration = Duration::from_secs(2);
+
+/// Runs `backend.close(link)` and waits for it at most [`CLOSE_WAIT`].
+fn close_now(backend: &Arc<dyn Backend>, link: Link) {
+    let (tx, rx) = mpsc::channel();
+    let backend = Arc::clone(backend);
+    std::thread::spawn(move || {
+        backend.close(&link);
+        let _ = tx.send(());
+    });
+    let _ = rx.recv_timeout(CLOSE_WAIT);
+}
+
+/// The window closes: the master of a connect in progress, of a handover or of the remote
+/// window is closed before the process goes (`-O exit`, which also removes the control folder,
+/// each bounded by [`CLOSE_WAIT`]); every login tab, shown or kept out of view, is put in the
+/// panel so the terminal shutdown hangs it up and reaps it.
+pub fn shutdown(app: &mut App) {
+    let backend = Arc::clone(&app.remote_ui.backend);
+    let mut links = Vec::new();
+    if let Some(mut c) = app.remote_ui.connect.take() {
+        links.extend(c.take_link());
+        // Workers stop; CloseLogin is not acted on here: the tab stays for the reaping.
+        drop(c.abort());
+    }
+    if let Some(h) = app.remote_ui.handover.take() {
+        links.push(h.link);
+    }
+    links.extend(app.remote_ui.link.take());
+    if let Some(tab) = app.remote_ui.login_tab.take() {
+        app.terminal.tabs.push(tab);
+    }
+    for link in links {
+        close_now(&backend, link);
+    }
 }

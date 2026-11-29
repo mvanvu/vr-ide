@@ -76,6 +76,17 @@ resolve in the workspace folder of the active file; the window shows `runs: ssh 
 resolved. The session starts in a terminal tab and takes the whole window once the login
 succeeded; see "SSH sessions" in the README.
 
+`/remote` (also: `ctrl+f1`, SSH: Connect to Host… in the command list) opens a folder of an SSH
+host as this window's workspace. The list shows the recent remote workspaces (`#1`, `#2`, …)
+and the `Host` names of `~/.ssh/config`; a typed `user@host`, `host` or `user@host:port` is
+checked first ("SSH: not a valid target"). ssh logs in in a terminal tab that asks its own
+questions; a popup then shows the helper steps (`esc` cancels), and a folder picker lists the
+server's folders, starting in its home folder (`ctrl+o` opens the folder shown, `esc` cancels;
+a recent row opens its folders directly). Open tabs close after the usual unsaved question. The
+window then works on the server until it closes; `remote.install_dir` and
+`remote.helper_download` in settings.toml say where the helper goes and whether it may be
+downloaded.
+
 Git (read only): in a folder that is a git repository (or inside one) the gutter marks the lines
 of the active file that differ from the git index, unsaved changes included: a bar for added and
 changed lines, a low or high bar where lines were removed. The status bar shows the branch (or
@@ -154,6 +165,7 @@ protocol does not send are marked).
 | `/ai [<tool> [@account]]` | Start an AI tool of ai_tools in the AI panel (none: pick one); /ai rename <name>, usage, autoswitch on/off |
 | `/team [@account]` | Start the AI team: claude with the team built into vr-ide, in the workspace folder |
 | `/ssh [ssh args]` | Open an SSH session, args as after ssh (none: list hosts) |
+| `/remote [host\|#n]` | Open a folder of an SSH host as this window's workspace (none: list hosts) |
 | `/ws add <folder>` | Add a folder to the workspace |
 | `/ws remove [root]` | Remove a workspace folder (default: the active file's) |
 | `/ws save [file]` | Save the workspace folders to a .vr-workspace file |

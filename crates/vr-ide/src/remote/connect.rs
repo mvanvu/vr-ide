@@ -414,7 +414,13 @@ impl Connect {
                 let alive = worker_backend.master_alive(&link);
                 (link, alive)
             });
-            let _ = worker_tx.send(Msg::Planned(planned));
+            // Esc during planning drops the connect, and with it the receiver: the control
+            // folder this plan made would be left behind, so the worker closes it itself.
+            if let Err(mpsc::SendError(Msg::Planned(Ok((link, _))))) =
+                worker_tx.send(Msg::Planned(planned))
+            {
+                worker_backend.close(&link);
+            }
         });
         Ok(Connect {
             target: target.as_str().to_string(),
@@ -612,7 +618,7 @@ impl Connect {
             _ => None,
         };
         self.stage = Stage::Failed {
-            message: crate::ui::safe_text::sanitize(&e.to_string()),
+            message: crate::ui::safe_text::sanitize(&error_text(self.lang, e)),
             details: details.map(clean_details).filter(|d| !d.is_empty()),
             open: false,
         };
@@ -674,6 +680,12 @@ impl Connect {
         self.take_events()
     }
 
+    /// Takes the link out (the caller closes the master itself, e.g. synchronously when the
+    /// process exits); `finish` then closes nothing.
+    pub fn take_link(&mut self) -> Option<Link> {
+        self.link.take()
+    }
+
     /// Stops the workers, closes the login tab and the master (on a worker: `-O exit` may take
     /// seconds).
     fn finish(&mut self) {
@@ -703,4 +715,73 @@ pub fn clean_details(text: &str) -> String {
         out.pop();
     }
     out.join("\n")
+}
+
+/// A connect failure in the language in use (D102). Folder names in a message are the install
+/// folder as configured or vr-ide's own control folder, never a path the server sent; details
+/// that only vr-remote words (a download error, a protocol violation of stream ids) stay as
+/// that fixed English text inside the translated sentence. The caller sanitizes the result.
+pub fn error_text(lang: Lang, e: &ConnectError) -> String {
+    use ConnectError as E;
+    use i18n::{t, tf};
+    match e {
+        E::NoHelperBuild => t(lang, "rconnect.err_no_helper_build").into(),
+        E::HelperFileMismatch => t(lang, "rconnect.err_helper_mismatch").into(),
+        E::HelperFileChanged { path } => tf(
+            lang,
+            "rconnect.err_helper_changed",
+            &[("path", &path.display())],
+        ),
+        E::DownloadOff => t(lang, "rconnect.err_download_off").into(),
+        E::DownloadFailed { why } => tf(lang, "rconnect.err_download_failed", &[("why", why)]),
+        E::DownloadMismatch => t(lang, "rconnect.err_download_mismatch").into(),
+        E::NoCurl => t(lang, "rconnect.err_no_curl").into(),
+        E::StartGarbage { .. } => t(lang, "rconnect.err_start_garbage").into(),
+        E::Proto { server } => tf(lang, "rconnect.err_proto", &[("server", server)]),
+        E::Timeout(step) => tf(
+            lang,
+            "rconnect.err_timeout",
+            &[("step", &step_text(lang, step))],
+        ),
+        E::Ssh { code: Some(c), .. } => tf(lang, "rconnect.err_ssh_code", &[("code", c)]),
+        E::Ssh { code: None, .. } => t(lang, "rconnect.err_ssh").into(),
+        E::Protocol(v) => tf(lang, "rconnect.err_protocol", &[("detail", v)]),
+        E::Cancelled => t(lang, "rconnect.err_cancelled").into(),
+        E::BadInstallDir => t(lang, "rconnect.bad_install_dir").into(),
+        E::NoSsh => t(lang, "rconnect.err_no_ssh").into(),
+        E::LocalDir { dir, why } => tf(
+            lang,
+            "rconnect.err_local_dir",
+            &[("dir", &dir.display()), ("why", why)],
+        ),
+        E::Unsupported { os, arch } => tf(
+            lang,
+            "rconnect.err_unsupported",
+            &[("os", os), ("arch", arch)],
+        ),
+        E::NoExec { dir } => tf(lang, "rconnect.err_noexec", &[("dir", dir)]),
+        E::BadDir { dir, .. } => tf(lang, "rconnect.err_bad_dir", &[("dir", dir)]),
+        E::NoParent { dir } => tf(lang, "rconnect.err_no_parent", &[("dir", dir)]),
+        E::InstallIdRefused { dir } => tf(lang, "rconnect.err_install_id", &[("dir", dir)]),
+        E::NotWritable { dir } => tf(lang, "rconnect.err_not_writable", &[("dir", dir)]),
+        E::NoSpace { dir } => tf(lang, "rconnect.err_no_space", &[("dir", dir)]),
+        E::NoHasher => t(lang, "rconnect.err_no_hasher").into(),
+        E::HashMismatch => t(lang, "rconnect.err_hash_mismatch").into(),
+        E::AuthNeeded => t(lang, "rconnect.err_auth_needed").into(),
+        E::MasterGone => t(lang, "rconnect.err_master_gone").into(),
+        E::RootRefused => t(lang, "rconnect.err_root_refused").into(),
+        E::Elevated => t(lang, "rconnect.err_elevated").into(),
+    }
+}
+
+/// The step a timeout happened in, as the progress popup names it.
+fn step_text(lang: Lang, s: &Step) -> &'static str {
+    match s {
+        Step::Locating => i18n::t(lang, "rconnect.step_locating"),
+        Step::Downloading { .. } => i18n::t(lang, "rconnect.step_downloading"),
+        Step::Probing => i18n::t(lang, "rconnect.step_probing"),
+        Step::Uploading { .. } => i18n::t(lang, "rconnect.step_uploading"),
+        Step::Starting => i18n::t(lang, "rconnect.step_starting"),
+        Step::Ready => i18n::t(lang, "rconnect.step_ready"),
+    }
 }

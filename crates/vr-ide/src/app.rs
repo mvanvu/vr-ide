@@ -440,6 +440,8 @@ impl App {
         app.recent_files = list;
         app.recent_files_file = Some(files);
         app.ssh = commands::ssh::SshState::load(&state);
+        // Read only: a recent remote row connects when the user picks it (SEC-R17, D36 Q3).
+        app.remote_ui.load(&state);
         app.ai.state_dir = Some(state.clone());
         // AC-2, D1: each tool's shared history folder, from vr-ide's own environment.
         crate::ai::history::configure(
@@ -1375,6 +1377,7 @@ impl App {
     pub fn tick(&mut self, now: Instant) {
         crate::session::tick(self, now);
         crate::remote::tick(self, now);
+        crate::remote::drain(self);
         crate::place_jobs::drain(self);
         crate::git::tick(self, now);
         commands::find::poll(self, now);
@@ -1596,11 +1599,18 @@ impl App {
         if key.code == KeyCode::Enter {
             self.last_enter = Some(now);
         }
-        let modal = self.dialog.is_some()
+        let remote_modal = crate::remote::modal(self);
+        let modal = remote_modal
+            || self.dialog.is_some()
             || self.folder_picker.is_some()
             || self.focus == Focus::Palette
             || self.explorer.menu.is_some();
         if modal && enter_ignored {
+            return;
+        }
+        // The SSH connect popup (R28) is over everything while it shows: nothing behind it acts.
+        if remote_modal {
+            crate::remote::handle_key(self, &key);
             return;
         }
         if let Some(d) = &mut self.dialog {
@@ -1710,6 +1720,9 @@ impl App {
         self.dirty = true;
         // A paste is not the second key of a read-mode `space` sequence.
         self.space_pending = false;
+        if crate::remote::handle_paste(self, text) {
+            return;
+        }
         if let Some(d) = &mut self.dialog {
             d.widget.handle_paste(text);
             return;
@@ -1763,6 +1776,9 @@ impl App {
                 && ev.row < r.y + r.height
         };
         self.dirty = true;
+        if crate::remote::handle_mouse(self, &ev) {
+            return;
+        }
         if let Some(d) = &mut self.dialog {
             let outcome = d.widget.handle_mouse(&ev);
             self.answer_dialog(outcome);
