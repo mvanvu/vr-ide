@@ -17,7 +17,7 @@
 
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver};
@@ -85,6 +85,8 @@ pub struct Orchestrator {
     stalled: Vec<u32>,
     connections: usize,
     boards_at: Instant,
+    /// Board file stamps at the last reload, by feature.
+    seen: std::collections::HashMap<String, (FileStamp, FileStamp)>,
     lock: Option<Arc<OrchestratorLock>>,
 }
 
@@ -109,6 +111,16 @@ impl Orchestrator {
         now: Instant,
     ) -> Result<Orchestrator, store::StoreError> {
         let lock = OrchestratorLock::try_acquire(repo)?.map(Arc::new);
+        Ok(Orchestrator::start_with(repo, paths, now, lock))
+    }
+
+    /// `start` with the lock already tried (None: viewer).
+    fn start_with(
+        repo: &Path,
+        paths: &Paths,
+        now: Instant,
+        lock: Option<Arc<OrchestratorLock>>,
+    ) -> Orchestrator {
         let dog = Watchdog::new();
         let mut o = Orchestrator {
             repo: repo.to_path_buf(),
@@ -121,11 +133,12 @@ impl Orchestrator {
             stalled: Vec::new(),
             connections: 0,
             boards_at: now,
+            seen: Default::default(),
             lock,
         };
         if o.lock.is_none() {
             o.open_boards();
-            return Ok(o);
+            return o;
         }
         // Reconcile before anything can start a new run (AC-O12).
         o.open_boards();
@@ -144,7 +157,7 @@ impl Orchestrator {
                 "team tools are off: the control socket did not start ({e})"
             )),
         }
-        Ok(o)
+        o
     }
 
     pub fn repo(&self) -> &Path {
@@ -200,7 +213,8 @@ impl Orchestrator {
     }
 
     /// Opens boards not open yet; as orchestrator, reconciles each one once (rows left running
-    /// with no live agent → paused).
+    /// with no live agent → paused). Opening waits for the workspace lock: accepted once per
+    /// board (at start, or when a new board appears), unlike the periodic reload.
     fn open_boards(&mut self) {
         let ws = self.repo.join(store::TEAM_DIR).join(store::WORKSPACE_DIR);
         let Ok(dir) = fs::read_dir(&ws) else {
@@ -268,10 +282,23 @@ impl Orchestrator {
             self.boards_at = now;
             let before = self.notices.len();
             self.open_boards();
+            let ws = self.repo.join(store::TEAM_DIR).join(store::WORKSPACE_DIR);
             for b in &mut self.boards {
+                // Only boards whose files changed, and never waiting for a writer's lock: the
+                // UI thread must not stall behind a long tool write (skipped, tried next pass).
+                let stamp = board_stamp(&ws, b);
+                if self.seen.get(b.feature()) == Some(&stamp) {
+                    continue;
+                }
                 let rev = b.revision();
-                if let Err(e) = b.reload() {
-                    self.notices.push(format!("board {}: {e}", b.feature()));
+                match b.try_reload() {
+                    Ok(true) => {
+                        // Read again: the reload may have rendered the markdown.
+                        self.seen
+                            .insert(b.feature().to_owned(), board_stamp(&ws, b));
+                    }
+                    Ok(false) => {}
+                    Err(e) => self.notices.push(format!("board {}: {e}", b.feature())),
                 }
                 changed |= b.revision() != rev;
                 self.notices.extend(b.take_notices());
@@ -280,6 +307,22 @@ impl Orchestrator {
         }
         changed
     }
+}
+
+/// (modified time, size) of a file, None when missing.
+type FileStamp = Option<(std::time::SystemTime, u64)>;
+
+fn file_stamp(p: &Path) -> FileStamp {
+    let m = fs::symlink_metadata(p).ok()?;
+    Some((m.modified().ok()?, m.len()))
+}
+
+/// The JSON and markdown stamps of a board.
+fn board_stamp(ws: &Path, b: &BoardStore) -> (FileStamp, FileStamp) {
+    (
+        file_stamp(&ws.join(format!("board-{}.json", b.feature()))),
+        file_stamp(&b.markdown_path()),
+    )
 }
 
 impl Drop for Orchestrator {
@@ -395,6 +438,30 @@ impl Runtime {
                 }
             }
         }
+        // A viewer takes over once the other instance let the lock go (it exited).
+        if self.orch.as_ref().is_some_and(|o| o.role() == Role::Viewer)
+            && self
+                .probed
+                .as_ref()
+                .is_none_or(|(_, at)| now.saturating_duration_since(*at) >= PROBE_EVERY)
+        {
+            self.probed = Some((root.to_path_buf(), now));
+            if let Ok(Some(lock)) = OrchestratorLock::try_acquire(root) {
+                let paths = self
+                    .paths
+                    .clone()
+                    .unwrap_or_else(|| Paths::for_state(&vr_config::state_dir()));
+                // The viewer goes first: its read-only stores hold nothing the new one needs.
+                self.orch = None;
+                let mut o = Orchestrator::start_with(root, &paths, now, Some(Arc::new(lock)));
+                o.notices.push(
+                    "the other vr-ide on this repo closed: this window now runs the team".into(),
+                );
+                tracing::info!(repo = %root.display(), "team runtime took over the lock");
+                self.orch = Some(o);
+                return true;
+            }
+        }
         self.orch.as_mut().is_some_and(|o| o.tick(now))
     }
 }
@@ -461,20 +528,36 @@ pub struct Cleanup {
 /// USER-8: after the orchestrator merged a task, deletes the task worktree's build output — only
 /// top-level `target`, `target-*`, `dist` and `build` folders that are real directories (never a
 /// symlink) and that git ignores there. Anything else is left alone, and a path that is not a
-/// linked worktree (the main worktree included) or is the integration worktree is refused.
-pub fn cleanup_worktree(path: &Path) -> Result<Cleanup, CleanupError> {
+/// linked worktree of `repo` (the main worktree, a submodule, a plain folder, a symlink, a path
+/// with `.` or `..`) or is the integration worktree is refused.
+pub fn cleanup_worktree(repo: &Path, path: &Path) -> Result<Cleanup, CleanupError> {
     let io_err = |p: &Path| {
         let p = p.to_path_buf();
         move |e| CleanupError::Io(p, e)
     };
-    let meta = fs::symlink_metadata(path).map_err(io_err(path))?;
-    let dot_git = fs::symlink_metadata(path.join(".git"));
-    // A linked worktree has a `.git` file; the main worktree has a `.git` directory.
-    if !meta.is_dir() || !dot_git.is_ok_and(|m| m.is_file()) {
-        return Err(CleanupError::NotAWorktree(path.to_path_buf()));
+    let not_wt = || CleanupError::NotAWorktree(path.to_path_buf());
+    // Only plain absolute paths: `..` would hide the real last component from the checks below.
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|c| !matches!(c, Component::RootDir | Component::Normal(_)))
+    {
+        return Err(not_wt());
     }
+    let meta = fs::symlink_metadata(path).map_err(io_err(path))?;
+    if !meta.is_dir() {
+        return Err(not_wt());
+    }
+    let path = &fs::canonicalize(path).map_err(io_err(path))?;
     if path.file_name().is_some_and(|n| n == INTEGRATION_WORKTREE) {
         return Err(CleanupError::Integration(path.to_path_buf()));
+    }
+    // A linked worktree (or a submodule) has a `.git` file; the main worktree a directory.
+    if !fs::symlink_metadata(path.join(".git")).is_ok_and(|m| m.is_file()) {
+        return Err(not_wt());
+    }
+    if !is_linked_worktree_of(repo, path) {
+        return Err(not_wt());
     }
     let mut names: Vec<String> = fs::read_dir(path)
         .map_err(io_err(path))?
@@ -505,10 +588,9 @@ pub fn cleanup_worktree(path: &Path) -> Result<Cleanup, CleanupError> {
     Ok(out)
 }
 
-/// The `names` (top-level entries of `worktree`) that git ignores there; a tracked folder is
-/// not ignored. Nothing config-driven runs (no fsmonitor, no hooks), outer `GIT_*` variables
-/// cannot point git at another repository.
-fn git_ignored(worktree: &Path, names: &[String]) -> io::Result<Vec<String>> {
+/// git run in `dir`: nothing config-driven runs (no fsmonitor, no hooks), and outer `GIT_*`
+/// variables cannot point it at another repository.
+fn git_in(dir: &Path) -> Command {
     let mut cmd = Command::new("git");
     for (k, _) in std::env::vars_os() {
         if k.to_string_lossy().starts_with("GIT_") {
@@ -516,14 +598,58 @@ fn git_ignored(worktree: &Path, names: &[String]) -> io::Result<Vec<String>> {
         }
     }
     cmd.arg("-C")
-        .arg(worktree)
+        .arg(dir)
         .args([
             "-c",
             "core.fsmonitor=false",
             "-c",
             "core.hooksPath=/dev/null",
         ])
-        .args(["check-ignore", "--"])
+        .stdin(Stdio::null());
+    cmd
+}
+
+/// git itself confirms that `wt` (canonical) is the top of a linked worktree of `repo`: its git
+/// dir is `<common>/worktrees/<name>` and the common dir is `repo`'s own (a submodule's git dir
+/// lies under `modules/` and fails).
+fn is_linked_worktree_of(repo: &Path, wt: &Path) -> bool {
+    let Ok(out) = git_in(wt)
+        .args([
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-dir",
+            "--git-common-dir",
+            "--show-toplevel",
+        ])
+        .output()
+    else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let lines: Vec<&str> = text.lines().collect();
+    let [git_dir, common, top] = lines[..] else {
+        return false;
+    };
+    let canon = |p: &str| fs::canonicalize(p).ok();
+    let (Some(git_dir), Some(common), Some(top)) = (canon(git_dir), canon(common), canon(top))
+    else {
+        return false;
+    };
+    let main = repo.join(".git");
+    top == wt
+        && fs::canonicalize(&main).is_ok_and(|m| m == common)
+        && git_dir.parent() == Some(common.join("worktrees").as_path())
+}
+
+/// The `names` (top-level entries of `worktree`) that git ignores there; a tracked folder is
+/// not ignored. Nothing config-driven runs (no fsmonitor, no hooks), outer `GIT_*` variables
+/// cannot point git at another repository.
+fn git_ignored(worktree: &Path, names: &[String]) -> io::Result<Vec<String>> {
+    let mut cmd = git_in(worktree);
+    cmd.args(["check-ignore", "--"])
         .args(names)
         .stdin(Stdio::null());
     let out = cmd.output()?;
@@ -574,6 +700,21 @@ mod tests {
         }
     }
 
+    /// An orchestrating start. Retried: a child forked by another test thread holds a copy of a
+    /// lock fd dropped just before until its exec closes it.
+    fn owner(e: &Env, now: Instant) -> Orchestrator {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let o = Orchestrator::start(&e.repo, &e.paths, now).unwrap();
+            if o.role() == Role::Orchestrator {
+                return o;
+            }
+            assert!(Instant::now() < deadline, "the lock was never free");
+            drop(o);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     const BOARD_MD: &str = "# Tasks\n\n\
 | ID | Task | Owner | Depends on | Tags | Rules | Files | Verify | Size | Model | Status | Rounds |\n\
 |---|---|---|---|---|---|---|---|---|---|---|---|\n\
@@ -584,7 +725,7 @@ mod tests {
     fn the_lock_holder_runs_the_server_and_a_second_instance_is_a_viewer() {
         let e = env();
         let now = Instant::now();
-        let a = Orchestrator::start(&e.repo, &e.paths, now).unwrap();
+        let a = owner(&e, now);
         assert_eq!(a.role(), Role::Orchestrator);
         let sock = a
             .server()
@@ -624,7 +765,7 @@ mod tests {
             let mut s = BoardStore::open(&e.repo, "main", Access::Owner(lock)).unwrap();
             s.update(|b| b.rows[0].status = "running".into()).unwrap();
         }
-        let mut o = Orchestrator::start(&e.repo, &e.paths, Instant::now()).unwrap();
+        let mut o = owner(&e, Instant::now());
         let notices = o.take_notices();
         assert!(
             notices
@@ -653,7 +794,7 @@ mod tests {
     #[test]
     fn dropping_the_runtime_kills_its_children_and_their_groups() {
         let e = env();
-        let o = Orchestrator::start(&e.repo, &e.paths, Instant::now()).unwrap();
+        let o = owner(&e, Instant::now());
         let dog = Arc::clone(o.watchdog());
         let argv: Vec<OsString> = ["sh", "-c", "trap '' TERM; sleep 300 & echo $!; wait"]
             .iter()
@@ -664,7 +805,7 @@ mod tests {
         // The waiter thread owns the child like a heavy job does.
         let (tx, rx) = mpsc::channel();
         let waiter = std::thread::spawn(move || {
-            let mut sup = dog.spawn(&mut cmd, SpawnOpts::default()).unwrap();
+            let mut sup = dog.spawn_shimmed(&mut cmd, SpawnOpts::default()).unwrap();
             let mut line = String::new();
             use std::io::BufRead;
             std::io::BufReader::new(sup.child_mut().stdout.take().unwrap())
@@ -689,7 +830,7 @@ mod tests {
     #[test]
     fn server_events_are_drained_on_tick() {
         let e = env();
-        let mut o = Orchestrator::start(&e.repo, &e.paths, Instant::now()).unwrap();
+        let mut o = owner(&e, Instant::now());
         let sock = o.server().unwrap().socket_path().to_path_buf();
         // An unbound connection is refused: the event arrives through the channel.
         let mut c = std::os::unix::net::UnixStream::connect(&sock).unwrap();
@@ -722,6 +863,71 @@ mod tests {
         assert!(rt.step(true, Some(&e.repo), now), "turning remote stops it");
         assert!(rt.get().is_none());
         assert!(!sock.exists());
+    }
+
+    #[test]
+    fn a_viewer_takes_over_once_the_orchestrator_exits() {
+        let e = env();
+        let t0 = Instant::now();
+        let mut a = Runtime::for_test(e.paths.clone());
+        let mut b = Runtime::for_test(e.paths.clone());
+        assert!(a.step(false, Some(&e.repo), t0));
+        assert!(b.step(false, Some(&e.repo), t0));
+        assert_eq!(b.get().unwrap().role(), Role::Viewer);
+        // Still held: the viewer stays a viewer.
+        b.step(false, Some(&e.repo), t0 + PROBE_EVERY);
+        assert_eq!(b.get().unwrap().role(), Role::Viewer);
+        a.stop();
+        // (Retried: a child forked by another test thread may hold the fd until its exec.)
+        let mut t = t0 + PROBE_EVERY;
+        for _ in 0..250 {
+            t += PROBE_EVERY;
+            b.step(false, Some(&e.repo), t);
+            if b.orchestrates(&e.repo) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(b.orchestrates(&e.repo));
+        let o = b.get_mut().unwrap();
+        assert!(o.server().is_some());
+        assert!(
+            o.take_notices()
+                .iter()
+                .any(|n| n.contains("now runs the team"))
+        );
+    }
+
+    #[test]
+    fn the_periodic_reload_never_waits_for_a_writer() {
+        let e = env();
+        fs::write(e.repo.join(".vr-team/workspace/02_tasks.md"), BOARD_MD).unwrap();
+        {
+            let lock = Arc::new(OrchestratorLock::try_acquire(&e.repo).unwrap().unwrap());
+            BoardStore::open(&e.repo, "main", Access::Owner(lock)).unwrap();
+        }
+        let t0 = Instant::now();
+        let mut o = owner(&e, t0);
+        o.take_notices();
+        // A writer holds the workspace lock (as a long tool write would).
+        let ws = fs::File::open(e.repo.join(".vr-team/workspace")).unwrap();
+        rustix::fs::flock(&ws, rustix::fs::FlockOperation::LockExclusive).unwrap();
+        fs::write(
+            e.repo.join(".vr-team/workspace/02_tasks.md"),
+            BOARD_MD.replace("| T2 | two", "| T2 | two!"),
+        )
+        .unwrap();
+        let begun = Instant::now();
+        o.tick(t0 + BOARDS_EVERY);
+        assert!(begun.elapsed() < Duration::from_secs(1), "the tick waited");
+        let rev = o.boards()[0].revision();
+        drop(ws);
+        o.tick(t0 + BOARDS_EVERY * 2);
+        assert_ne!(o.boards()[0].revision(), rev, "picked up on the next pass");
+        // Unchanged files: no reload at all.
+        let rev = o.boards()[0].revision();
+        o.tick(t0 + BOARDS_EVERY * 3);
+        assert_eq!(o.boards()[0].revision(), rev);
     }
 
     #[test]
@@ -821,7 +1027,7 @@ mod tests {
 
     #[test]
     fn cleanup_removes_only_ignored_build_folders_of_a_linked_worktree() {
-        let (tmp, _main, wt) = repo_with_worktree("p2-x");
+        let (tmp, main_repo, wt) = repo_with_worktree("p2-x");
         for d in ["target/debug", "target-p20/debug", "dist", "src", "targets"] {
             fs::create_dir_all(wt.join(d)).unwrap();
         }
@@ -832,7 +1038,7 @@ mod tests {
         fs::create_dir_all(&outside).unwrap();
         fs::write(outside.join("precious"), "x").unwrap();
         std::os::unix::fs::symlink(&outside, wt.join("target-link")).unwrap();
-        let r = cleanup_worktree(&wt).unwrap();
+        let r = cleanup_worktree(&main_repo, &wt).unwrap();
         assert_eq!(
             r.removed,
             vec![wt.join("dist"), wt.join("target"), wt.join("target-p20")]
@@ -844,7 +1050,7 @@ mod tests {
         assert!(wt.join("target-link").exists());
         // Nothing left to do the second time.
         assert_eq!(
-            cleanup_worktree(&wt).unwrap().removed,
+            cleanup_worktree(&main_repo, &wt).unwrap().removed,
             Vec::<PathBuf>::new()
         );
     }
@@ -854,30 +1060,78 @@ mod tests {
         let (tmp, main, _wt) = repo_with_worktree("p2-y");
         fs::create_dir_all(main.join("target")).unwrap();
         assert!(matches!(
-            cleanup_worktree(&main),
+            cleanup_worktree(&main, &main),
             Err(CleanupError::NotAWorktree(_))
         ));
         assert!(main.join("target").exists());
         let (_t2, _m2, integ) = repo_with_worktree(INTEGRATION_WORKTREE);
         fs::create_dir_all(integ.join("target")).unwrap();
         assert!(matches!(
-            cleanup_worktree(&integ),
+            cleanup_worktree(&_m2, &integ),
             Err(CleanupError::Integration(_))
         ));
         assert!(integ.join("target").exists());
         let plain = tmp.path().join("plain");
         fs::create_dir_all(plain.join("target")).unwrap();
         assert!(matches!(
-            cleanup_worktree(&plain),
+            cleanup_worktree(&main, &plain),
             Err(CleanupError::NotAWorktree(_))
         ));
         let link = tmp.path().join("link");
         std::os::unix::fs::symlink(&_wt, &link).unwrap();
         assert!(matches!(
-            cleanup_worktree(&link),
+            cleanup_worktree(&main, &link),
             Err(CleanupError::NotAWorktree(_))
         ));
-        assert!(cleanup_worktree(&tmp.path().join("missing")).is_err());
+        assert!(cleanup_worktree(&main, &tmp.path().join("missing")).is_err());
+    }
+
+    #[test]
+    fn cleanup_refuses_dot_dot_paths_submodules_and_worktrees_of_another_repo() {
+        // `..` hid `_integration` from a file-name check.
+        let (_t, main, integ) = repo_with_worktree(INTEGRATION_WORKTREE);
+        fs::create_dir_all(integ.join("target")).unwrap();
+        fs::create_dir_all(integ.join("src")).unwrap();
+        let sneaky = integ.join("src").join("..");
+        assert!(matches!(
+            cleanup_worktree(&main, &sneaky),
+            Err(CleanupError::NotAWorktree(_))
+        ));
+        assert!(integ.join("target").exists());
+        // A submodule checkout also has a `.git` file.
+        let (_t2, other, other_wt) = repo_with_worktree("p2-other");
+        git(
+            &main,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "-q",
+                other.to_str().unwrap(),
+                "sub",
+            ],
+        );
+        let sub = main.join("sub");
+        assert!(sub.join(".git").is_file());
+        fs::create_dir_all(sub.join("target")).unwrap();
+        assert!(matches!(
+            cleanup_worktree(&main, &sub),
+            Err(CleanupError::NotAWorktree(_))
+        ));
+        assert!(sub.join("target").exists());
+        // A linked worktree, but of another repository.
+        fs::create_dir_all(other_wt.join("target")).unwrap();
+        assert!(matches!(
+            cleanup_worktree(&main, &other_wt),
+            Err(CleanupError::NotAWorktree(_))
+        ));
+        assert!(other_wt.join("target").exists());
+        assert!(
+            cleanup_worktree(&other, &other_wt).is_ok(),
+            "its own repo accepts it"
+        );
+        assert!(!other_wt.join("target").exists());
     }
 
     #[test]

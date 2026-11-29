@@ -140,11 +140,6 @@ impl Shim {
         }
     }
 
-    /// Whether `cmd` was built by [`Shim::command`] (it re-executes this program).
-    pub fn is_shim(cmd: &Command) -> bool {
-        cmd.get_program() == SELF_EXE
-    }
-
     /// A command that runs `argv` below the shim, with this process as the parent it watches.
     /// The caller sets cwd and stdio (inherited by the command) and spawns it through the
     /// watchdog, which makes the shim the group leader.
@@ -299,7 +294,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::orch::watchdog::tests::{gone_within, proc_stat};
     use crate::orch::watchdog::{SpawnOpts, Watchdog};
-    use std::os::fd::{AsFd, BorrowedFd, FromRawFd, OwnedFd};
+    use std::os::fd::{BorrowedFd, FromRawFd, OwnedFd};
     use std::process::Stdio;
 
     /// Test builds: run the test binary with only [`shim_entry`] selected. libtest prints its
@@ -319,19 +314,22 @@ pub(crate) mod tests {
             "--test-threads=1",
         ])
         .env(TEST_ARGV_ENV, serde_json::to_string(&argv).unwrap());
-        let null = std::fs::File::options()
-            .write(true)
-            .open("/dev/null")
-            .expect("/dev/null");
-        // SAFETY: dup2 is a plain syscall; the fds are borrowed or forgotten, nothing allocates.
+        // SAFETY: dup2 and open are plain syscalls; the fds are borrowed or forgotten, nothing
+        // allocates (the path is a static C string).
         unsafe {
             cmd.pre_exec(move || {
                 for (from, to) in [(1, 3), (2, 4)] {
                     let mut target = std::mem::ManuallyDrop::new(OwnedFd::from_raw_fd(to));
                     rustix::io::dup2(BorrowedFd::borrow_raw(from), &mut target)?;
                 }
-                rustix::stdio::dup2_stdout(null.as_fd())?;
-                rustix::stdio::dup2_stderr(null.as_fd())?;
+                // Opened only now: a /dev/null fd made earlier could itself be fd 3 or 4.
+                let null = rustix::fs::open(
+                    c"/dev/null",
+                    rustix::fs::OFlags::WRONLY | rustix::fs::OFlags::CLOEXEC,
+                    rustix::fs::Mode::empty(),
+                )?;
+                rustix::stdio::dup2_stdout(&null)?;
+                rustix::stdio::dup2_stderr(&null)?;
                 Ok(())
             });
         }
@@ -364,13 +362,13 @@ pub(crate) mod tests {
         grace: u64,
     ) -> (Arc<Watchdog>, crate::orch::watchdog::Supervised) {
         let dog = Watchdog::new();
-        let mut cmd = Shim::current().command(
+        let mut cmd = Watchdog::command(
             &os(argv),
             wall.map(Duration::from_millis),
             Duration::from_millis(grace),
         );
         cmd.stdin(Stdio::null()).stdout(Stdio::piped());
-        let sup = dog.spawn(&mut cmd, SpawnOpts::default()).unwrap();
+        let sup = dog.spawn_shimmed(&mut cmd, SpawnOpts::default()).unwrap();
         (dog, sup)
     }
 
@@ -506,6 +504,18 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_run_that_exits_normally_leaves_no_background_process() {
+        // Review P2-0 F1: a `cmd &` left behind used to keep running unsupervised.
+        let (_dog, mut sup) = spawn(&["sh", "-c", "sleep 300 & echo $!; exit 0"], None, 200);
+        let sleeper: u32 = first_line(&mut sup).parse().unwrap();
+        let (_, start) = proc_stat(sleeper).unwrap();
+        let exit = sup.wait().unwrap();
+        assert_eq!(exit.code(), 0);
+        assert!(!exit.killed, "a normal end is not reported as a kill");
+        assert!(gone_within(sleeper, start, Duration::from_secs(5)));
+    }
+
+    #[test]
     fn the_shims_wall_limit_is_124() {
         let begun = Instant::now();
         let (_dog, sup) = spawn(&["sleep", "30"], Some(200), 200);
@@ -555,10 +565,9 @@ pub(crate) mod tests {
             "sleep 300 & echo $! > '{}/gc.tmp'; mv '{0}/gc.tmp' '{0}/gc'; wait",
             dir.display()
         );
-        let mut cmd =
-            Shim::current().command(&os(&["sh", "-c", &script]), None, Duration::from_secs(30));
+        let mut cmd = Watchdog::command(&os(&["sh", "-c", &script]), None, Duration::from_secs(30));
         cmd.stdin(Stdio::null());
-        let sup = dog.spawn(&mut cmd, SpawnOpts::default()).unwrap();
+        let sup = dog.spawn_shimmed(&mut cmd, SpawnOpts::default()).unwrap();
         std::fs::write(dir.join("shim"), sup.pid().to_string()).unwrap();
         std::thread::sleep(Duration::from_secs(30));
         drop(sup);

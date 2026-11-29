@@ -708,7 +708,7 @@ impl Job {
             stall_after: self.cfg.stall_after,
             grace: self.cfg.grace,
         };
-        let sup = match self.dog.spawn(&mut cmd, opts) {
+        let sup = match self.dog.spawn_shimmed(&mut cmd, opts) {
             Ok(s) => s,
             Err(e) => {
                 self.note(&format!(

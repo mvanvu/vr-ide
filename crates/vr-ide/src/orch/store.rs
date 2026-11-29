@@ -507,6 +507,25 @@ impl BoardStore {
         }
     }
 
+    /// `reload` that never waits for the workspace lock (the UI thread's periodic pass): false
+    /// when another writer holds it, and nothing was read.
+    pub fn try_reload(&mut self) -> Result<bool> {
+        if !self.is_writable() {
+            self.load_read_only()?;
+            return Ok(true);
+        }
+        let team = open_team_dir(&self.repo)?;
+        let ws = open_workspace(&team, &self.repo, TEAM_DIR, false)?;
+        match rustix::fs::flock(&ws, FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => {}
+            Err(Errno::WOULDBLOCK) => return Ok(false),
+            Err(e) => return Err(e.into()),
+        }
+        self.sync_locked(false)?;
+        drop(ws);
+        Ok(true)
+    }
+
     /// "Team: Import Board": imports the markdown even while rows are in progress. An existing
     /// board keeps its runtime fields by row ID and gets a new revision.
     pub fn import_markdown(&mut self) -> Result<u64> {
@@ -1365,8 +1384,20 @@ mod tests {
         s
     }
 
+    /// Retried: a child forked by another test thread holds a copy of a lock fd dropped just
+    /// before until its exec closes it (the orch tests fork a lot).
     fn lock(repo: &Path) -> Arc<OrchestratorLock> {
-        Arc::new(OrchestratorLock::try_acquire(repo).unwrap().unwrap())
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if let Some(l) = OrchestratorLock::try_acquire(repo).unwrap() {
+                return Arc::new(l);
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the lock was never free"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
     }
 
     fn owner(repo: &Path, lock: &Arc<OrchestratorLock>) -> BoardStore {
@@ -1858,7 +1889,7 @@ mod tests {
 
         drop(s);
         drop(first);
-        assert!(OrchestratorLock::try_acquire(dir.path()).unwrap().is_some());
+        let _again = lock(dir.path());
     }
 
     #[test]
