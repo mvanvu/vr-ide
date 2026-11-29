@@ -451,3 +451,113 @@ fn remote_git_parent_repo_label_is_relative_to_the_server_home() {
         "/opt/x<U+202E>y"
     );
 }
+
+/// The label is relative to the server's home, not this machine's `HOME`: the test helper is
+/// given the fixture's parent folder as its home, so the repo reads `~/repo`; with the local
+/// `HOME` the path would be left whole.
+#[test]
+fn remote_git_parent_repo_label_uses_the_server_home_not_the_local_one() {
+    let f = Fixture::new();
+    f.commit("sub/a.txt", "1\n", "c1");
+    let root = f.dir.join("sub");
+    let (mut app, _) = test_app(&root);
+    app.workspace = Workspace::single(root.clone());
+    app.roots_changed();
+    app.git.debounce = Duration::ZERO;
+    app.git.rest = Duration::ZERO;
+    let install = tempfile::tempdir().unwrap();
+    let home = f.base.clone();
+    let (remote, _handle) = vr_remote::testkit::remote_with_info(
+        install.path(),
+        None,
+        vr_remote::testkit::session_options(),
+        move |info| info.home = home,
+    );
+    assert_ne!(
+        Some(remote.info().home.clone()),
+        std::env::var_os("HOME").map(PathBuf::from),
+        "the server home is not the local HOME"
+    );
+    let server = Server {
+        _install: install,
+        _handle,
+        remote,
+    };
+    let runs = Arc::new(AtomicUsize::new(0));
+    go_remote(&mut app, &server, server_exec(&server, &runs));
+    app.start_git();
+    app.open_path(&root.join("a.txt")).unwrap();
+    wait(&mut app, "parent label", |a| {
+        status_text(a).contains("parent repo")
+    });
+    let label = crate::git::status_label(&app).unwrap();
+    assert!(
+        label.full.ends_with("parent repo: ~/repo"),
+        "{}",
+        label.full
+    );
+}
+
+/// A helper that reports no git in its handshake gives the notice once, with no discovery
+/// that failed to find git behind it.
+#[test]
+fn remote_git_hello_without_git_gives_the_no_git_notice_once() {
+    let f = Fixture::new();
+    f.commit("a.txt", "a\n", "a1");
+    let (mut app, _) = test_app(&f.dir);
+    app.workspace = Workspace::single(f.dir.clone());
+    app.roots_changed();
+    let install = tempfile::tempdir().unwrap();
+    let (remote, _handle) = vr_remote::testkit::remote_with_info(
+        install.path(),
+        None,
+        vr_remote::testkit::session_options(),
+        |info| info.git = None,
+    );
+    let server = Server {
+        _install: install,
+        _handle,
+        remote,
+    };
+    let runs = Arc::new(AtomicUsize::new(0));
+    go_remote(&mut app, &server, server_exec(&server, &runs));
+    app.start_git();
+    wait(&mut app, "discovery", |x| !x.git.discovering());
+    let t = Instant::now();
+    for i in 0..5 {
+        app.tick(t + Duration::from_millis(400 * i));
+    }
+    let host = crate::ui::safe_text::sanitize(&server.remote.info().host);
+    assert_eq!(
+        warnings(&app),
+        vec![crate::git::no_git_notice(crate::i18n::Lang::En, &host)]
+    );
+}
+
+/// The author and the subject of a blamed commit come from the server's git history.
+#[test]
+fn remote_git_hostile_blame_author_and_summary_are_drawn_sanitized() {
+    let f = Fixture::new();
+    let p = f.write("a.txt", "alpha\n");
+    f.git(&["add", "--", "a.txt"]);
+    f.git_as(
+        &f.dir,
+        "A\u{202e}B",
+        &["commit", "-q", "--cleanup=verbatim", "-m", "Fix\x1b[2Jme"],
+    );
+    let when = f.last_time();
+    let (mut app, _server, _runs, _) = remote_single(&f.dir);
+    app.git.now_secs = Some(when + 2 * 86_400);
+    app.settings.git_inline_blame = true;
+    app.open_path(&p).unwrap();
+    wait(&mut app, "inline blame", |a| {
+        crate::git::inline_text(a).is_some()
+    });
+    let text = crate::git::inline_text(&app).unwrap();
+    assert!(
+        !text.chars().any(crate::ui::safe_text::is_unsafe_char),
+        "{text:?}"
+    );
+    assert!(text.contains("<U+202E>"), "{text}");
+    assert!(text.contains("^[[2J"), "{text}");
+}
