@@ -1006,3 +1006,115 @@ fn bare_signer_name_never_runs_from_the_worktree() {
     }
     assert!(!marker.exists());
 }
+
+// ---- Quick pass (review_P2-4.md Round 1, #9 and #10) ----
+
+/// #9: a clean merge a hook rejects is `Failed`, not `Conflict`, and the worktree is clean.
+#[test]
+fn merge_stopped_by_a_hook_is_failed_not_conflict() {
+    let fx = Fx::new();
+    let w = fx.writer();
+    let wt = fx.add_task(&w, "hk");
+    fx.write_in(&wt, "a.txt", "clean\n");
+    w.commit_files(&wt, &["a.txt"], "Clean").unwrap();
+    let master = fx.oid(&fx.repo, "master");
+    w.checkout_detach(&master).unwrap();
+    // The hook records that MERGE_HEAD is already written when it refuses: the state the
+    // round-1 code misread as a conflict.
+    let seen = fx.scratch.join("merge-head-seen");
+    hook(
+        &fx,
+        "commit-msg",
+        &format!(
+            "[ -e \"$(git rev-parse --git-dir)/MERGE_HEAD\" ] && touch '{}'\necho 'no merges today' >&2\nexit 1",
+            seen.display()
+        ),
+    );
+    let err = w.merge_no_ff(&branch("hk"), "Merge").unwrap_err();
+    assert!(
+        seen.exists(),
+        "MERGE_HEAD was present when the hook refused"
+    );
+    assert!(
+        matches!(err, WriteError::Failed { ref cmd, .. } if cmd == "merge"),
+        "{err:?}"
+    );
+    let integ = w.integration_path();
+    assert_eq!(fx.oid(&integ, "HEAD"), master);
+    assert_eq!(fx.git(&integ, &["status", "--porcelain"]), "");
+    assert!(
+        !fx.repo
+            .join(".git/worktrees/_integration/MERGE_HEAD")
+            .exists()
+    );
+    std::fs::remove_file(fx.repo.join(".git/hooks/commit-msg")).unwrap();
+    w.merge_no_ff(&branch("hk"), "Merge").unwrap();
+}
+
+/// #9: signing that fails on the merge commit after the probe passed is `Signing`.
+#[test]
+fn merge_signing_failure_after_the_probe_is_signing_not_conflict() {
+    // The probe (with --pinentry-mode) works; the real signing call fails, as when the agent
+    // cache expires in between.
+    let (fx, _) = signing_fx(
+        "case \"$*\" in *--pinentry-mode*) cat >/dev/null; exit 0;; esac\ncat >/dev/null\n[ -e \"$(git rev-parse --git-dir)/MERGE_HEAD\" ] && touch \"$(git rev-parse --git-common-dir)/merge-head-seen\"\necho 'gpg: signing failed: Timeout' >&2\nexit 2",
+    );
+    let seen = fx.repo.join(".git/merge-head-seen");
+    let w = fx.writer();
+    let master = fx.oid(&fx.repo, "master");
+    // The task commit is made by the test (unsigned) so only the merge signs.
+    let wt = fx.task("sg");
+    fx.git(
+        &fx.repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "team/sg",
+            wt.to_str().unwrap(),
+            "master",
+        ],
+    );
+    fx.write_in(&wt, "a.txt", "sg\n");
+    fx.git(
+        &wt,
+        &["-c", "commit.gpgSign=false", "commit", "-q", "-am", "Sg"],
+    );
+    w.checkout_detach(&master).unwrap();
+    let err = w.merge_no_ff(&branch("sg"), "Merge").unwrap_err();
+    assert!(matches!(err, WriteError::Signing(_)), "{err:?}");
+    assert!(seen.exists(), "MERGE_HEAD was present when signing failed");
+    let integ = w.integration_path();
+    assert_eq!(fx.oid(&integ, "HEAD"), master);
+    assert_eq!(fx.git(&integ, &["status", "--porcelain"]), "");
+    assert!(
+        !fx.repo
+            .join(".git/worktrees/_integration/MERGE_HEAD")
+            .exists()
+    );
+}
+
+/// #10: a deleted directory or an unknown path is refused; a tracked file's deletion is
+/// committed only by its own name.
+#[test]
+fn deleted_directory_and_unknown_paths_are_refused() {
+    let fx = Fx::new();
+    fx.write("old/x.txt", "x\n");
+    fx.write("old/y.txt", "y\n");
+    fx.git(&fx.repo, &["add", "old"]);
+    fx.git(&fx.repo, &["commit", "-q", "-m", "Old dir"]);
+    let w = fx.writer();
+    let wt = fx.add_task(&w, "del");
+    std::fs::remove_dir_all(wt.join("old")).unwrap();
+    refused(w.commit_files(&wt, &["old"], "Drop old"));
+    refused(w.commit_files(&wt, &["ghost.txt"], "Ghost"));
+    refused(w.commit_files(&wt, &["old/x.txt", "old"], "Mixed"));
+    assert_eq!(fx.git(&wt, &["diff", "--cached", "--name-only"]), "");
+    w.commit_files(&wt, &["old/x.txt"], "Drop x").unwrap();
+    assert_eq!(
+        fx.git(&wt, &["show", "--name-status", "--format=", "HEAD"]),
+        "D\told/x.txt"
+    );
+    assert_eq!(fx.git(&wt, &["status", "--porcelain"]), "D old/y.txt");
+}

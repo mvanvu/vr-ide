@@ -221,6 +221,7 @@ impl GitWriter {
             .map(|p| validate::rel_path(&wt, p.as_ref()))
             .collect::<Result<_>>()?;
         self.linked_worktree(&wt, Kind::Task)?;
+        self.check_missing_paths(&wt, &paths)?;
         let signing = sign::enabled(&self.runner, &wt)?;
         if signing {
             sign::probe(&self.runner, &wt)?;
@@ -245,9 +246,10 @@ impl GitWriter {
         self.head(&wt)
     }
 
-    /// `git merge --no-ff <branch>` in the integration worktree. A conflict (read from the
-    /// worktree's state: MERGE_HEAD or unmerged index entries) is [`WriteError::Conflict`];
-    /// call [`GitWriter::merge_abort`] next. Returns the merge commit.
+    /// `git merge --no-ff <branch>` in the integration worktree. A conflict (unmerged index
+    /// entries) is [`WriteError::Conflict`]; call [`GitWriter::merge_abort`] next. A merge a
+    /// hook or the signer stopped is [`WriteError::Failed`] / [`WriteError::Signing`], with the
+    /// worktree already cleaned up. Returns the merge commit.
     pub fn merge_no_ff(&self, branch: &Branch, message: &str) -> Result<Oid> {
         let path = self.integration_path();
         self.check_worktrees_dir()?;
@@ -271,9 +273,14 @@ impl GitWriter {
             ],
         )?;
         if out.code != 0 {
-            if self.mid_merge(&path)? {
+            if self.has_unmerged(&path)? {
                 let all = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), out.stderr);
                 return Err(WriteError::Conflict(all.trim().to_string()));
+            }
+            // Stopped without a conflict (a hook said no, or signing failed after the probe):
+            // git may have left MERGE_HEAD; clear it so the worktree is ready for the next run.
+            if self.merge_head_present(&path)? {
+                let _ = self.runner.git(&path, &[os("merge"), os("--abort")])?;
             }
             if signing && sign::is_sign_failure(&out.stderr) {
                 return Err(WriteError::Signing(out.stderr));
@@ -369,19 +376,56 @@ impl GitWriter {
         })
     }
 
-    /// Whether `path` is in the middle of a merge (MERGE_HEAD or unmerged entries).
-    fn mid_merge(&self, path: &Path) -> Result<bool> {
-        let merge_head = self.runner.git(
-            path,
-            &[os("rev-parse"), os("-q"), os("--verify"), os("MERGE_HEAD")],
-        )?;
-        if merge_head.code == 0 {
-            return Ok(true);
-        }
+    /// Whether the index of `path` has unmerged entries (a real conflict).
+    fn has_unmerged(&self, path: &Path) -> Result<bool> {
         let unmerged = self
             .runner
             .git(path, &[os("ls-files"), os("-u"), os("-z")])?;
         Ok(unmerged.code == 0 && !unmerged.stdout.is_empty())
+    }
+
+    fn merge_head_present(&self, path: &Path) -> Result<bool> {
+        let out = self.runner.git(
+            path,
+            &[os("rev-parse"), os("-q"), os("--verify"), os("MERGE_HEAD")],
+        )?;
+        Ok(out.code == 0)
+    }
+
+    /// Paths missing from the worktree may only be single files git tracks (a deletion is
+    /// committed by naming the file). A missing path that is a tracked directory, or that git
+    /// does not know, is refused: `git add -- <dir>` would stage every deletion under it.
+    fn check_missing_paths(&self, wt: &Path, paths: &[PathBuf]) -> Result<()> {
+        let missing: Vec<&PathBuf> = paths
+            .iter()
+            .filter(|p| std::fs::symlink_metadata(wt.join(p)).is_err())
+            .collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let mut args: Vec<&OsStr> = vec![os("ls-files"), os("-z"), os("--")];
+        args.extend(missing.iter().map(|p| p.as_os_str()));
+        let tracked = ok(self.runner.git(wt, &args)?, "ls-files")?;
+        let entries: Vec<&[u8]> = tracked
+            .split(|&b| b == 0)
+            .filter(|e| !e.is_empty())
+            .collect();
+        for p in missing {
+            let name = p.as_os_str().as_encoded_bytes();
+            let mut under = name.to_vec();
+            under.push(b'/');
+            if entries.iter().any(|e| e.starts_with(&under)) {
+                return Err(WriteError::Refused(format!(
+                    "path {p:?} is a deleted directory; name its files"
+                )));
+            }
+            if !entries.contains(&name) {
+                return Err(WriteError::Refused(format!(
+                    "path {p:?} is neither in the worktree nor a tracked file"
+                )));
+            }
+        }
+        Ok(())
     }
 
     fn head(&self, cwd: &Path) -> Result<Oid> {

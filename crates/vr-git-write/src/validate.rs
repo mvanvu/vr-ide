@@ -179,8 +179,13 @@ pub(crate) fn rel_path(root: &Path, path: &Path) -> Result<PathBuf> {
         }
     }
     // A directory would make `git add -- dir` stage every file below it.
-    if std::fs::symlink_metadata(root.join(path)).is_ok_and(|m| m.is_dir()) {
-        return refuse(format!("path {path:?} is a directory; name its files"));
+    if let Ok(m) = std::fs::symlink_metadata(root.join(path)) {
+        if m.is_dir() {
+            return refuse(format!("path {path:?} is a directory; name its files"));
+        }
+        if !m.is_file() && !m.file_type().is_symlink() {
+            return refuse(format!("path {path:?} is not a regular file or symlink"));
+        }
     }
     Ok(path.to_path_buf())
 }
