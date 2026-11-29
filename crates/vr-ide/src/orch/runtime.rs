@@ -449,8 +449,8 @@ impl Orchestrator {
 
     /// "Team: Import Board" (AC-O1): imports every markdown board of `.vr-team/workspace/`,
     /// rows in progress or not. A board already open is re-imported in place (its runtime
-    /// fields kept by row ID, new revision); a new one is opened and kept open, not reconciled
-    /// (its rows keep the states the markdown gives them). `None` for a viewer: only the lock
+    /// fields kept by row ID, new revision); a new one is opened, kept open and reconciled
+    /// (rows running with no live pid become paused). `None` for a viewer: only the lock
     /// holder writes boards (AC-O12). Each entry: (feature, revision or why not).
     ///
     /// Runs on the UI thread and takes the workspace flock blocking (unlike the periodic
