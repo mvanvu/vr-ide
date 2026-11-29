@@ -15,6 +15,7 @@ pub mod event_loop;
 pub mod frontend;
 pub mod git;
 pub mod monitor;
+pub mod orch;
 mod recent_files;
 pub mod recovery;
 pub mod session;
