@@ -564,3 +564,21 @@ fn place_remote_window_refuses_the_team_board() {
         notices(&app)
     );
 }
+
+/// P2-13 (SEC-O13): `team.agent` reads local runs only, so a remote window refuses it too.
+#[test]
+fn place_remote_window_refuses_the_team_agent_view() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, _server) = remote_app(dir.path());
+    assert!(app.run_command("team.agent", CmdArgs::None));
+    assert!(!app.ran.iter().any(|n| n == "team.agent"));
+    assert!(app.ai.board.is_none());
+    assert_eq!(
+        notices(&app)
+            .matches(&refused("The team agent view"))
+            .count(),
+        1,
+        "{}",
+        notices(&app)
+    );
+}

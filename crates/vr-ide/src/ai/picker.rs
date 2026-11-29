@@ -152,6 +152,9 @@ impl Picker {
         back: Option<usize>,
         team: bool,
     ) -> Picker {
+        if app.is_remote() {
+            return Picker::build_remote(app, folder, prefer, back);
+        }
         // Taken before the rows are read: a change made meanwhile is seen by the next [`sync`].
         let stamp = store_stamp(app.ai.state_dir.as_deref());
         // Never waits for the login shell: while it is read the rows come from vr-ide's own
@@ -245,6 +248,65 @@ impl Picker {
             checked: None,
             path_pending,
             team,
+        }
+    }
+
+    /// The rows of an SSH workspace (R25, AC-R10): one row per tool the server has, from the
+    /// last answer of the server's lookup ([`super::remote::Lookup`]), on the server's own login
+    /// (no account rows, no `+ Add account…`, D36 Q4). Nothing of this machine is looked up:
+    /// neither its `PATH` nor its account store.
+    fn build_remote(
+        app: &App,
+        folder: PathBuf,
+        prefer: Option<(&str, Option<&str>)>,
+        back: Option<usize>,
+    ) -> Picker {
+        let lookup = &app.ai.remote_tools;
+        let mut rows = Vec::new();
+        let mut missing = Vec::new();
+        for tool in &app.settings.ai_tools {
+            if lookup.found(tool) != super::remote::Found::Yes {
+                missing.push(tool.name.clone());
+                continue;
+            }
+            let open = app
+                .ai
+                .sessions
+                .iter()
+                .filter(|s| s.tool == tool.name)
+                .count();
+            rows.push(Row::Choice {
+                tool: tool.name.clone(),
+                account: None,
+                open,
+                single: true,
+            });
+        }
+        let selected = prefer
+            .and_then(|(t, _)| {
+                rows.iter()
+                    .position(|r| matches!(r, Row::Choice { tool, .. } if tool == t))
+            })
+            .unwrap_or(0);
+        Picker {
+            folder,
+            rows,
+            missing,
+            configured: app
+                .settings
+                .ai_tools
+                .iter()
+                .map(|t| t.name.clone())
+                .collect(),
+            selected,
+            second: None,
+            folders: None,
+            adding: None,
+            back,
+            stamp: StoreStamp::default(),
+            checked: None,
+            path_pending: lookup.pending(),
+            team: false,
         }
     }
 
@@ -343,6 +405,17 @@ pub fn store_stamp(state: Option<&Path>) -> StoreStamp {
 /// Rows read before the login shell's `PATH` was known are read again once it is (A5).
 /// True when the rows changed.
 pub fn sync(app: &mut App, now: Instant) -> bool {
+    // An SSH workspace has no local account store to watch: its rows change when the server's
+    // tool lookup answers (R25).
+    if app.is_remote() {
+        if !super::remote::poll(app) {
+            return false;
+        }
+        if app.ai.picker.is_some() {
+            rebuild(app, now);
+        }
+        return true;
+    }
     let Some(p) = app.ai.picker.as_mut() else {
         return false;
     };
@@ -356,6 +429,12 @@ pub fn sync(app: &mut App, now: Instant) -> bool {
     if !path_known && store_stamp(app.ai.state_dir.as_deref()) == p.stamp {
         return false;
     }
+    rebuild(app, now)
+}
+
+/// Reads the open picker's rows again, keeping its selection, open steps and the tab to go back
+/// to; true when the rows changed.
+fn rebuild(app: &mut App, now: Instant) -> bool {
     let Some(old) = app.ai.picker.take() else {
         return false;
     };

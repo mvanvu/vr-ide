@@ -428,8 +428,10 @@ fn find(app: &mut App, input: &str) -> Option<Found> {
                 // `/ai` refuses (D63). Names come from the validated listing only.
                 let word = rest.trim_start();
                 let plain = word.is_empty() || word.starts_with('@');
+                // An SSH workspace names no local account (D36 Q4): none is read.
                 if word.contains(char::is_whitespace)
                     || !plain
+                    || app.is_remote()
                     || !crate::ai::picker::supports_accounts(tool)
                     || !ai_tool_names(app).iter().any(|t| t == tool)
                 {

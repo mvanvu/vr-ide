@@ -1,5 +1,5 @@
-//! SSH workspace commands (R28: `remote.connect`, `/remote`). Every command added here needs a
-//! row in [`crate::place_table`].
+//! SSH workspace commands (R28: `remote.connect`, `/remote`; R29: `remote.disconnect`,
+//! `remote.retry`). Every command added here needs a row in [`crate::place_table`].
 
 use super::registry::{CmdArgs, CmdResult, CommandSpec};
 use crate::app::App;
@@ -8,11 +8,36 @@ use crate::remote::HostPick;
 /// What `remote.connect` puts in the command window.
 pub const SLASH: &str = "/remote ";
 
-pub const COMMANDS: &[CommandSpec] = &[CommandSpec {
-    name: "remote.connect",
-    title: "SSH: Connect to Host…",
-    run: connect,
-}];
+pub const COMMANDS: &[CommandSpec] = &[
+    CommandSpec {
+        name: "remote.connect",
+        title: "SSH: Connect to Host…",
+        run: connect,
+    },
+    CommandSpec {
+        name: "remote.disconnect",
+        title: "SSH: Disconnect",
+        run: disconnect,
+    },
+    CommandSpec {
+        name: "remote.retry",
+        title: "SSH: Retry Connection",
+        run: retry,
+    },
+];
+
+/// `SSH: Disconnect` (AC-R16): one question naming what ends, then the window is local and
+/// empty again.
+fn disconnect(app: &mut App, _: CmdArgs) -> CmdResult {
+    crate::remote::lifecycle::disconnect(app);
+    Ok(())
+}
+
+/// `SSH: Retry Connection`: the Retry of the "failed" state (AC-R13).
+fn retry(app: &mut App, _: CmdArgs) -> CmdResult {
+    crate::remote::lifecycle::retry(app);
+    Ok(())
+}
 
 /// `SSH: Connect to Host…` (AC-R1): the command window with the host list. A remote window
 /// says it is connected already (one window, one place, D11).

@@ -87,6 +87,8 @@ mod place_audit_tests;
 #[cfg(test)]
 mod place_tests;
 #[cfg(test)]
+mod remote_ai_tests;
+#[cfg(test)]
 mod remote_connect_tests;
 #[cfg(test)]
 mod remote_connect_wiring_tests;

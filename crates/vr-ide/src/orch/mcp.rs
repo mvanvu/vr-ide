@@ -244,14 +244,43 @@ impl Token {
     }
 }
 
+/// The plugin agent a worker runs as: a fixed set, never text from a board row, so the budget
+/// key `worker:<task>:<agent>` cannot be confused (review_P2-12a F5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Agent {
+    Developer,
+    Reviewer,
+    Qc,
+}
+
+impl Agent {
+    /// The agent's name in the plugin (`agents/<name>.md`, frontmatter `name`).
+    pub fn name(self) -> &'static str {
+        match self {
+            Agent::Developer => "developer",
+            Agent::Reviewer => "reviewer",
+            Agent::Qc => "qc",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Agent> {
+        [Agent::Developer, Agent::Reviewer, Agent::Qc]
+            .into_iter()
+            .find(|a| a.name() == s)
+    }
+}
+
 /// What a session may do (SEC-O5).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Role {
     Leader,
-    /// A worker, bound to one task and its worktree.
+    /// A worker, bound to one task and its worktree. `agent` names the plugin agent the worker
+    /// runs as (`developer`, `reviewer`, `qc`): a developer and a verifier on one task are two
+    /// sessions with budgets of their own (review_P2-7 F4).
     Worker {
         task_id: String,
         worktree: PathBuf,
+        agent: Agent,
     },
 }
 
@@ -1442,6 +1471,7 @@ mod tests {
         let role = Role::Worker {
             task_id: "P2-6".into(),
             worktree: PathBuf::from("/repo/.claude/worktrees/P2-6"),
+            agent: Agent::Developer,
         };
         let token = f.server.issue(role).unwrap();
         assert!(f.server.bind_root(&token, me()));
@@ -1475,6 +1505,7 @@ mod tests {
         let worker = f.server.issue(Role::Worker {
             task_id: "T1".into(),
             worktree: PathBuf::from("/w"),
+            agent: Agent::Developer,
         });
         let worker = worker.unwrap();
         // Both trees contain this process; the worker binding wins.
@@ -1578,6 +1609,7 @@ mod tests {
             .issue(Role::Worker {
                 task_id: "P2-6".into(),
                 worktree: PathBuf::from("/w"),
+                agent: Agent::Developer,
             })
             .unwrap();
         assert!(f.server.bind_root(&leader, leader_root.id()));

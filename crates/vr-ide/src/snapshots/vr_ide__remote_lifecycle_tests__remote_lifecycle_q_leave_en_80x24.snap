@@ -1,0 +1,28 @@
+---
+source: crates/vr-ide/src/remote_lifecycle_tests.rs
+expression: s
+---
+" main.rs ● x                                                                    "
+"  1 fn main() {}                                                                "
+"  2 // mine                                                                     "
+"  3                                                                             "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"        ┌ Disconnect from h ───────────────────────────────────────────┐        "
+"        │ Disconnecting ends the SSH workspace on h: 1 unsaved file    │        "
+"        │ (main.rs). Discard keeps a copy in the recovery folder.      │        "
+"        │                                                              │        "
+"        │ [Save all] [Discard] [Cancel]                                │        "
+"        └──────────────────────────────────────────────────────────────┘        "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+" SSH: h  READ main.rs · Ln 3, Col 1 · LF · UTF-8                                "

@@ -498,6 +498,201 @@ impl GitWriter {
         Ok((tip, files))
     }
 
+    /// Put the integration worktree on `oid`, discarding whatever is in it: `checkout --force
+    /// --detach <oid>` then `clean -f -d` (ignored files such as its reused `target/` stay).
+    /// Only the integration worktree, which vr-ide owns and where nobody works by hand; a
+    /// leftover merge is aborted first. Used when [`GitWriter::checkout_detach`] cannot run
+    /// because a gate left changes behind, so that one bad run never blocks later merges.
+    pub fn integration_restore(&self, oid: &Oid) -> Result<()> {
+        self.commit_exists(oid)?;
+        let path = self.integration_path();
+        self.check_worktrees_dir()?;
+        if std::fs::symlink_metadata(&path).is_err() {
+            return self.checkout_detach(oid);
+        }
+        self.linked_worktree(&path, Kind::Integration)?;
+        if self.merge_head_present(&path)? {
+            let _ = self.runner.git(&path, &[os("merge"), os("--abort")])?;
+        }
+        ok(
+            self.runner.git(
+                &path,
+                &[
+                    os("checkout"),
+                    os("--force"),
+                    os("--detach"),
+                    os(oid.as_str()),
+                ],
+            )?,
+            "checkout --force",
+        )?;
+        ok(
+            self.runner
+                .git(&path, &[os("clean"), os("-f"), os("-d"), os("--")])?,
+            "clean",
+        )
+        .map(drop)
+    }
+
+    /// Read only: what differs from HEAD in the integration worktree (tracked changes and
+    /// untracked files, ignored ones left out), as `XY path` lines. Empty when it is clean or
+    /// does not exist yet.
+    pub fn integration_status(&self) -> Result<Vec<String>> {
+        let path = self.integration_path();
+        self.check_worktrees_dir()?;
+        if std::fs::symlink_metadata(&path).is_err() {
+            return Ok(Vec::new());
+        }
+        self.linked_worktree(&path, Kind::Integration)?;
+        self.status_lines(&path)
+    }
+
+    /// Read only: the commit the integration worktree's HEAD is on, or `None` when it does not
+    /// exist yet or HEAD names no commit.
+    pub fn integration_head(&self) -> Result<Option<Oid>> {
+        let path = self.integration_path();
+        self.check_worktrees_dir()?;
+        if std::fs::symlink_metadata(&path).is_err() {
+            return Ok(None);
+        }
+        self.linked_worktree(&path, Kind::Integration)?;
+        let out = self.runner.git(
+            &path,
+            &[
+                os("rev-parse"),
+                os("--verify"),
+                os("--quiet"),
+                os("--end-of-options"),
+                os("HEAD^{commit}"),
+            ],
+        )?;
+        if out.code != 0 {
+            return Ok(None);
+        }
+        Oid::new(String::from_utf8_lossy(&out.stdout).trim()).map(Some)
+    }
+
+    /// Read only: what differs from HEAD in the main worktree (tracked changes and untracked
+    /// files, ignored ones left out), as repo-relative paths.
+    pub fn main_changes(&self) -> Result<Vec<PathBuf>> {
+        Ok(self
+            .status_lines(&self.root)?
+            .iter()
+            .filter_map(|l| l.get(3..))
+            // A nested repository or linked worktree inside it is listed as `dir/`; not a file.
+            .filter(|p| !p.is_empty() && !p.ends_with('/'))
+            .map(PathBuf::from)
+            .collect())
+    }
+
+    /// Read only: the main worktree's HEAD ref (`refs/heads/...`), or `None` when detached.
+    pub fn main_head(&self) -> Result<Option<String>> {
+        let out = self
+            .runner
+            .git(&self.root, &[os("symbolic-ref"), os("-q"), os("HEAD")])?;
+        Ok((out.code == 0).then(|| String::from_utf8_lossy(&out.stdout).trim().to_string()))
+    }
+
+    /// Read only: whether commit `ancestor` is `descendant` or one of its ancestors.
+    pub fn is_ancestor(&self, ancestor: &Oid, descendant: &Oid) -> Result<bool> {
+        self.commit_exists(ancestor)?;
+        self.commit_exists(descendant)?;
+        let out = self.runner.git(
+            &self.root,
+            &[
+                os("merge-base"),
+                os("--is-ancestor"),
+                os(ancestor.as_str()),
+                os(descendant.as_str()),
+            ],
+        )?;
+        match out.code {
+            0 => Ok(true),
+            1 => Ok(false),
+            _ => ok(out, "merge-base").map(|_| false),
+        }
+    }
+
+    /// Read only: the files that differ between commits `a` and `b` (trees only), sorted.
+    pub fn diff_files(&self, a: &Oid, b: &Oid) -> Result<Vec<PathBuf>> {
+        use std::os::unix::ffi::OsStrExt;
+        self.commit_exists(a)?;
+        self.commit_exists(b)?;
+        let out = ok(
+            self.runner.git(
+                &self.root,
+                &[
+                    os("diff"),
+                    os("--name-only"),
+                    os("-z"),
+                    os("--no-renames"),
+                    os("--no-ext-diff"),
+                    os("--no-textconv"),
+                    os(a.as_str()),
+                    os(b.as_str()),
+                    os("--"),
+                ],
+            )?,
+            "diff",
+        )?;
+        let mut files: Vec<PathBuf> = out
+            .split(|&b| b == 0)
+            .filter(|p| !p.is_empty())
+            .map(|p| PathBuf::from(OsStr::from_bytes(p)))
+            .collect();
+        files.sort();
+        files.dedup();
+        Ok(files)
+    }
+
+    /// `status --porcelain -z` lines of the worktree at `path` (no index refresh).
+    fn status_lines(&self, path: &Path) -> Result<Vec<String>> {
+        let out = ok(
+            self.runner.git(
+                path,
+                &[
+                    os("--no-optional-locks"),
+                    os("status"),
+                    os("--porcelain=v1"),
+                    os("-z"),
+                    os("--untracked-files=all"),
+                    os("--no-renames"),
+                    os("--ignore-submodules=all"),
+                ],
+            )?,
+            "status",
+        )?;
+        Ok(out
+            .split(|&b| b == 0)
+            .filter(|e| !e.is_empty())
+            .map(|e| String::from_utf8_lossy(e).into_owned())
+            .collect())
+    }
+
+    /// Read only: the parents of commit `oid`, in order (a merge commit's second parent is the
+    /// branch it merged).
+    pub fn parents(&self, oid: &Oid) -> Result<Vec<Oid>> {
+        self.commit_exists(oid)?;
+        let out = ok(
+            self.runner.git(
+                &self.root,
+                &[
+                    os("rev-list"),
+                    os("--parents"),
+                    os("--max-count=1"),
+                    os("--end-of-options"),
+                    os(oid.as_str()),
+                ],
+            )?,
+            "rev-list",
+        )?;
+        String::from_utf8_lossy(&out)
+            .split_whitespace()
+            .skip(1)
+            .map(Oid::new)
+            .collect()
+    }
+
     /// `None` when the main worktree's HEAD is `expected`, else what it is.
     fn main_head_other_than(&self, expected: &str) -> Result<Option<String>> {
         let out = self

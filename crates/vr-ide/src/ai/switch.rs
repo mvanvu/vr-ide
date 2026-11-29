@@ -398,6 +398,10 @@ pub fn command(app: &mut App, rest: &str) -> Result<(), String> {
 /// Every loop pass, after the limit check: acts once on each new limit event and advances the
 /// switches under way. True when something to draw changed.
 pub(crate) fn tick(app: &mut App, now: Instant) -> bool {
+    // No account switch in an SSH workspace (R25, D36 Q4).
+    if app.is_remote() {
+        return false;
+    }
     let mut changed = false;
     for i in 0..app.ai.sessions.len() {
         let s = &mut app.ai.sessions[i];
@@ -1040,11 +1044,17 @@ fn run(
             // Both holds go: the old run has ended, the new one never ran. No further attempt.
             s.account_lock = None;
             drop(lock);
+            // P2-9: the ended run's leader token goes too.
+            let old = s.team_grant.take();
+            super::team_start::retire(app, old);
             app.error(format!("AI: switch to {target} failed: {e}"));
         }
-        Ok(((t, program, output, usage_files), mode)) => {
+        Ok(((t, program, output, usage_files, grant), mode)) => {
             // The run it replaces has exited, so nothing of it is left to end.
             s.tab.replace(t, program, output);
+            // P2-9: a team leader's token is issued anew for the new account's run; the old
+            // run's token is revoked.
+            let old = std::mem::replace(&mut s.team_grant, grant);
             s.account = to.clone();
             s.account_lock = lock;
             s.shared = p.shared;
@@ -1065,6 +1075,7 @@ fn run(
             // The account names every other notice uses (`claude`, `claude@work`).
             let from = usage::account_name(&tool_name, p.from.as_deref());
             if p.manual {
+                super::team_start::retire(app, old);
                 // The user chose it and is there: no screen to watch, nothing to type.
                 if mode == StartMode::New {
                     app.info(format!(
@@ -1096,6 +1107,7 @@ fn run(
                 read: None,
             };
             s.switch.pending = Some(p);
+            super::team_start::retire(app, old);
             // Not an info notice: the user may be away, and it must still be there after.
             app.warn(text);
         }
