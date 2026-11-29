@@ -3134,3 +3134,220 @@ fn an_account_whose_limit_reset_is_switched_to() {
         );
     }
 }
+
+// ---- the team kind across a switch (T4b, AC-T3, SEC-T8, SEC-T11) -------------------------------
+
+impl Env {
+    /// A team session ("AI: Start Team") on `account` whose conversation id is `id`. The state
+    /// folder is made 0700 first, as vr-ide makes it (the team's copy refuses a looser one).
+    fn open_team(&mut self, account: Option<&str>, id: Option<&str>) -> usize {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&self.state, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let t = self.app.settings.ai_tools[0].clone();
+        let root = canonical(&self.d);
+        let (dir, lock) = crate::ai::team::ensure_locked(&self.state).unwrap();
+        crate::ai::spawn_kind(
+            &mut self.app,
+            &t,
+            account.map(str::to_string),
+            crate::ai::spawn::Start::Mode(StartMode::New),
+            &root,
+            Some("team".into()),
+            crate::ai::spawn::Kind::Team { plugin_dir: &dir },
+        )
+        .unwrap();
+        drop(lock);
+        let i = self.app.ai.sessions.len() - 1;
+        self.app.ai.sessions[i].usage = id.map(|id| usage::Usage {
+            session_id: Some(id.to_string()),
+            ..Default::default()
+        });
+        wait_for(&self.app, i, |s| s.contains("ACCT:"));
+        i
+    }
+
+    fn team_pair(&self) -> String {
+        let dir = self
+            .state
+            .join("team")
+            .join(crate::ai::team::hash_name())
+            .join("vr-team");
+        format!("--plugin-dir|{}|", dir.display())
+    }
+}
+
+/// AC-T3, SEC-T8, SEC-T11 (USER-7 A2 flow): a team tab at its limit moves to the next account
+/// as a team tab: the copy is checked off the UI thread, the run resumes the conversation by id
+/// with `--plugin-dir` and without the first prompt; the continue prompt is typed once as for
+/// any switch.
+#[test]
+fn a_team_tab_switches_with_the_plugin_dir_and_resumes_without_the_first_prompt() {
+    let mut e = setup(&["work", "personal"]);
+    let i = e.open_team(Some("work"), Some(ID));
+    let first = wait_for(&e.app, i, |s| s.contains("ACCT:work")).replace('\n', "");
+    assert!(first.contains(&e.team_pair()), "{first}");
+    assert!(
+        first.contains(&format!("|--|{}|", crate::ai::spawn::TEAM_PROMPT)),
+        "{first}"
+    );
+
+    e.limit(i);
+    let text = e.switched(i, Some("personal")).replace('\n', "");
+    let line = &text[text.rfind("ARGV:").unwrap()..];
+    assert!(
+        line.contains(&format!("{}--base|--resume|{ID}|", e.team_pair())),
+        "{line}"
+    );
+    assert!(!line.contains(crate::ai::spawn::TEAM_PROMPT), "{line}");
+    assert_eq!(line.matches("--plugin-dir").count(), 1, "{line}");
+    let s = &e.app.ai.sessions[i];
+    assert!(s.team, "still a team tab");
+    assert_eq!(e.app.ai.label(i), "team@personal");
+    assert!(e.app.ai.team_start.is_empty());
+    assert_eq!(crate::ai::restore::capture(&e.app).sessions[i].kind, "team");
+
+    wait_for(&e.app, i, |s| s.contains('❯'));
+    e.step(0);
+    e.step(1100);
+    wait_for(&e.app, i, |s| s.contains(&format!("GOT:{PROMPT}")));
+    for _ in 0..3 {
+        e.step(1100);
+    }
+    assert_eq!(
+        e.log(),
+        [
+            "start work".to_string(),
+            "got work limit".into(),
+            "start personal".into(),
+            format!("got personal {PROMPT}"),
+        ],
+        "the first prompt is never typed; the continue prompt once"
+    );
+}
+
+/// SEC-T11: a team tab whose conversation cannot go along (no id) falls back to a new team
+/// conversation on the next account: `--plugin-dir` and the first prompt again, nothing typed.
+#[test]
+fn a_team_tab_switching_without_an_id_starts_a_new_team_conversation_with_the_prompt() {
+    let mut e = setup(&["work", "personal"]);
+    let i = e.open_team(Some("work"), None);
+    e.limit(i);
+    let text = e.switched(i, Some("personal")).replace('\n', "");
+    let line = &text[text.rfind("ARGV:").unwrap()..];
+    let line = &line[..line.find("ACCT:").unwrap_or(line.len())];
+    assert!(line.contains(&e.team_pair()), "{line}");
+    assert!(
+        line.ends_with(&format!("|--|{}|", crate::ai::spawn::TEAM_PROMPT)),
+        "{line}"
+    );
+    assert!(
+        !line.contains("--resume") && !line.contains("--continue"),
+        "{line}"
+    );
+    assert!(e.app.ai.sessions[i].team);
+    wait_for(&e.app, i, |s| s.contains('❯'));
+    for _ in 0..4 {
+        e.step(1100);
+    }
+    assert_eq!(e.log(), ["start work", "got work limit", "start personal"]);
+}
+
+/// A team tab whose copy check fails at the switch: one notice, no run on the next account,
+/// and both holds go as for any failed switch start.
+#[test]
+fn a_team_tab_switch_with_an_unsafe_copy_fails_with_one_notice() {
+    let mut e = setup(&["work", "personal"]);
+    let i = e.open_team(Some("work"), Some(ID));
+    let real = e.d.path().join("team-real");
+    std::fs::rename(e.state.join("team"), &real).unwrap();
+    std::os::unix::fs::symlink(&real, e.state.join("team")).unwrap();
+    e.app.notices.clear();
+    e.limit(i);
+    e.until("the switch ends", |app| {
+        !app.ai.sessions[i].switch.busy() && app.ai.team_start.is_empty()
+    });
+    let failed: Vec<String> = e
+        .notices()
+        .into_iter()
+        .filter(|n| n.starts_with("AI: switch to"))
+        .collect();
+    assert_eq!(failed.len(), 1, "{:?}", e.notices());
+    assert!(
+        failed[0].starts_with("AI: switch to claude@personal failed: ")
+            && failed[0].contains("symbolic link"),
+        "{failed:?}"
+    );
+    assert!(
+        !e.log().contains(&"start personal".to_string()),
+        "{:?}",
+        e.log()
+    );
+    assert!(accounts::hold_exclusive(&e.state, "work").is_ok());
+    assert!(accounts::hold_exclusive(&e.state, "personal").is_ok());
+}
+
+/// Review T4b (major): the team tab is closed while its switch check waits. The answer finds
+/// no tab: nothing starts on the next account, both holds are free, the team lock too.
+#[test]
+fn closing_a_team_tab_while_its_switch_check_waits_starts_nothing() {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut e = setup(&["work", "personal"]);
+    let i = e.open_team(Some("work"), Some(ID));
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .open(e.state.join("team").join(".lock"))
+        .unwrap();
+    rustix::fs::flock(&lock, rustix::fs::FlockOperation::LockExclusive).unwrap();
+    e.limit(i);
+    e.until("the switch waits for its check", |app| {
+        !app.ai.team_start.is_empty()
+    });
+    crate::ai::close(&mut e.app, i);
+    rustix::fs::flock(&lock, rustix::fs::FlockOperation::Unlock).unwrap();
+    e.until("the check answered", |app| app.ai.team_start.is_empty());
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(e.log(), ["start work", "got work limit"]);
+    assert!(e.app.ai.sessions.is_empty());
+    assert!(accounts::hold_exclusive(&e.state, "work").is_ok());
+    assert!(accounts::hold_exclusive(&e.state, "personal").is_ok());
+    rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive)
+        .expect("the team lock is free");
+}
+
+/// Review T4b (major): a switch answer that arrives when the tab's switch is in another phase
+/// (here: its new run is starting and waits for the continue prompt) changes nothing: no
+/// second run, and the continue prompt is still typed once.
+#[test]
+fn a_late_switch_answer_leaves_a_switch_in_another_phase_alone() {
+    let mut e = setup(&["work", "personal"]);
+    let i = e.open_team(Some("work"), Some(ID));
+    let serial = e.app.ai.sessions[i].serial;
+    e.limit(i);
+    e.switched(i, Some("personal"));
+    assert!(e.app.ai.sessions[i].switch.busy(), "the new run is watched");
+    let dir = e
+        .state
+        .join("team")
+        .join(crate::ai::team::hash_name())
+        .join("vr-team");
+    switch::ensured(&mut e.app, serial, e.t, Ok(&dir));
+    assert!(e.app.ai.sessions[i].switch.busy(), "the watch goes on");
+    wait_for(&e.app, i, |s| s.contains('❯'));
+    e.step(0);
+    e.step(1100);
+    wait_for(&e.app, i, |s| s.contains(&format!("GOT:{PROMPT}")));
+    for _ in 0..3 {
+        e.step(1100);
+    }
+    assert_eq!(
+        e.log(),
+        [
+            "start work".to_string(),
+            "got work limit".into(),
+            "start personal".into(),
+            format!("got personal {PROMPT}"),
+        ]
+    );
+}

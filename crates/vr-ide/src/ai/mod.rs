@@ -158,6 +158,12 @@ pub struct AiSession {
     pub auto_switch: bool,
     /// The switch in progress and what bounds the next one (SEC-28, SEC-29, SEC-30).
     pub(crate) switch: switch::State,
+    /// Started by "AI: Start Team" (T4b): every later run of this tab is a team run on the copy
+    /// checked for that run (SEC-T8); the session file keeps only this kind (SEC-T9).
+    pub team: bool,
+    /// Its place in the session file it was reopened from: a saved team tab that reopens later
+    /// (its copy check answered) goes in before the first tab saved after it.
+    pub(crate) restore_pos: Option<usize>,
 }
 
 impl AiSession {
@@ -195,6 +201,8 @@ impl AiSession {
             high_warned: Default::default(),
             auto_switch: true,
             switch: Default::default(),
+            team: false,
+            restore_pos: None,
         }
     }
 
@@ -317,8 +325,12 @@ pub struct AiPanel {
     /// off the UI thread or the nested-folder question is open (AC-8); started by
     /// [`roots_changed`] once that folder is a root.
     pub(crate) pending_add: Option<PendingAdd>,
-    /// An "AI: Start Team" waiting for its copy check ([`team_start::poll`]).
-    pub(crate) team_start: Option<team_start::Pending>,
+    /// Team starts waiting for their copy check ([`team_start::poll`]): a new team tab, or the
+    /// next run of a team tab (Enter-restart, switch, reopen).
+    pub(crate) team_start: Vec<team_start::Pending>,
+    /// Saved team tabs whose copy check stayed busy at reopen (another vr-ide's cleanup):
+    /// kept in the session file at their place for the next start ([`restore::capture`]).
+    pub(crate) restore_kept: Vec<team_start::Reopen>,
 }
 
 /// What `+ Add folder…` starts once its folder is added.
@@ -366,7 +378,8 @@ impl AiPanel {
             menu: None,
             account_usage: Default::default(),
             pending_add: None,
-            team_start: None,
+            team_start: Vec::new(),
+            restore_kept: Vec::new(),
         }
     }
 
@@ -888,6 +901,8 @@ pub(crate) fn spawn_kind(
     session.usage_file = usage_files.as_ref().map(|f| f.report.clone());
     session.usage_files = usage_files;
     session.auto_switch = app.settings.ai_auto_switch;
+    // Only claude ever runs as the team (SEC-T12), so no other tool keeps the kind.
+    session.team = matches!(kind, spawn::Kind::Team { .. }) && tool.name == spawn::TEAM_TOOL;
     session.started(start);
     app.ai.sessions.push(session);
     app.dirty = true;
@@ -1285,13 +1300,50 @@ fn start_new_in(app: &mut App, tool: &str, account: Option<String>, root: &Path,
 }
 
 /// Enter on an exited session: its tool again in the same tab, with the continue arguments
-/// when the tool has them.
+/// when the tool has them. A team tab checks the team's copy first, off the UI thread
+/// ([`team_start::check`]), and starts as a team run once it is checked ([`restart_team`]).
 fn restart(app: &mut App) {
+    let i = app.ai.active;
     let Some(s) = app.ai.active_session_mut() else {
         return;
     };
     // A switch owns the tab until its new run is in it (SEC-28).
     if s.switch.busy() {
+        return;
+    }
+    if !s.team {
+        restart_in(app, i, spawn::Kind::Ordinary);
+        return;
+    }
+    let serial = s.serial;
+    if team_start::waits_for(app, serial) {
+        app.info(app.t("team.already"));
+        return;
+    }
+    if let Err(e) = team_start::check(app, team_start::Then::Restart { serial }) {
+        app.error(e);
+    }
+}
+
+/// The copy check for the Enter-restart of team tab `serial` answered: the tab starts again on
+/// that copy, or the check's one notice says why not. A tab that was closed, or got a run of
+/// its own meanwhile, is left as it is.
+pub(crate) fn restart_team(app: &mut App, serial: u64, dir: Result<&Path, String>) {
+    let Some(i) = app.ai.sessions.iter().position(|s| s.serial == serial) else {
+        return;
+    };
+    match dir {
+        Ok(dir) => restart_in(app, i, spawn::Kind::Team { plugin_dir: dir }),
+        Err(e) => app.error(e),
+    }
+}
+
+/// [`restart`] of session `i` as `kind`.
+fn restart_in(app: &mut App, i: usize, kind: spawn::Kind<'_>) {
+    let Some(s) = app.ai.sessions.get_mut(i) else {
+        return;
+    };
+    if s.switch.busy() || s.running() {
         return;
     }
     // A run started by id that did not find the conversation: the id is given up, so this
@@ -1332,16 +1384,9 @@ fn restart(app: &mut App) {
         };
         let unknown = start == spawn::Start::Mode(StartMode::New)
             && (fresh || spawn::new_without_id(&tool, with_accounts));
-        // TODO(T4b): a team tab restarts as a team session (Enter-restart, fresh restart).
-        start_program(
-            app,
-            &tool,
-            account.as_deref(),
-            start,
-            &root,
-            spawn::Kind::Ordinary,
-        )
-        .map(|r| {
+        // A team tab: `--plugin-dir` on every start, the first prompt only on a new
+        // conversation (fresh, or no usable id) (SEC-T8, SEC-T11).
+        start_program(app, &tool, account.as_deref(), start, &root, kind).map(|r| {
             let by_id = matches!(start, spawn::Start::Id(_));
             (r, start.mode(), by_id, unknown)
         })
@@ -1354,7 +1399,7 @@ fn restart(app: &mut App) {
                     usage::account_name(&name, account.as_deref())
                 ));
             }
-            if let Some(s) = app.ai.active_session_mut() {
+            if let Some(s) = app.ai.sessions.get_mut(i) {
                 // The run before has exited: nothing overlaps (SEC-28).
                 s.tab.replace(t, program, output);
                 s.mode = mode;
@@ -1465,6 +1510,7 @@ fn add_account(app: &mut App) {
         return;
     };
     let (tool, name, folder) = (field.tool.clone(), field.text.clone(), p.folder.clone());
+    let team = p.team;
     let made = match app.ai.state_dir.as_deref() {
         Some(state) => accounts::create(state, &tool, &name),
         None => Err("account folders are not available".to_string()),
@@ -1481,9 +1527,15 @@ fn add_account(app: &mut App) {
         Ok(hint) => {
             close_picker(app);
             let who = usage::account_name(&tool, Some(&name));
-            app.info(format!(
-                "Account {name} created: {hint}, then pick {who} in the AI panel"
-            ));
+            // The login tab now has the focus, so the team picker cannot wait for it: the
+            // team starts on the new account once it is signed in, by name.
+            if team {
+                app.info(app.tf("team.account_added", &[("name", &name), ("hint", &hint)]));
+            } else {
+                app.info(format!(
+                    "Account {name} created: {hint}, then pick {who} in the AI panel"
+                ));
+            }
         }
         Err(e) => {
             rebuild_picker(app);

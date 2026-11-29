@@ -8,9 +8,13 @@
 //! starts the session while the team lock is still held. The lock is dropped as soon as the
 //! child is spawned (T3 contract), and neither the lock nor the path is kept in the session
 //! (SEC-T8).
+//!
+//! A team tab stays a team tab (T4b, AC-T3): its Enter-restart, its account switch and its
+//! reopening from the session file check the copy the same way ([`Then`]) before the run starts.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::time::{Duration, Instant};
 
 use vr_config::AiTool;
 
@@ -19,16 +23,49 @@ use super::team::{self, TeamError, TeamLock};
 use super::{accounts, picker};
 use crate::app::App;
 use crate::commands::registry::{CmdArgs, CmdResult};
+use crate::session::AiSession;
 use crate::ui::safe_text::sanitize;
 
 /// What the worker thread answers: the verified copy and the shared team lock, or why not.
 type Checked = Result<(PathBuf, TeamLock), TeamError>;
 
+/// A copy check that takes longer than this says so once ("starting…").
+pub(crate) const STARTING_AFTER: Duration = Duration::from_millis(300);
+
+/// What starts once the copy is checked.
+pub(crate) enum Then {
+    /// "AI: Start Team": a new tab on `account` in `root`.
+    New {
+        account: Option<String>,
+        root: PathBuf,
+    },
+    /// Enter on the exited team tab `serial`: its run starts again ([`super::restart_team`]).
+    Restart { serial: u64 },
+    /// The switch of team tab `serial` starts its run on the next account
+    /// ([`super::switch::ensured`]).
+    Switch { serial: u64 },
+    /// A team tab of the session file reopens ([`super::restore::reopened`]).
+    Restore(Box<Reopen>),
+}
+
+/// A saved team tab waiting for its copy check, already checked for its tool, account and
+/// folder. While it waits, the session file keeps it as it was read.
+pub(crate) struct Reopen {
+    pub saved: AiSession,
+    /// Its place in the saved list ([`super::AiSession::restore_pos`]).
+    pub pos: usize,
+    pub root: PathBuf,
+    pub account: Option<String>,
+    /// Checks already answered busy (another vr-ide's cleanup held the lock).
+    pub tries: u8,
+}
+
 /// A team start waiting for its copy check.
 pub(crate) struct Pending {
     rx: Receiver<Checked>,
-    account: Option<String>,
-    root: PathBuf,
+    pub(crate) then: Then,
+    since: Instant,
+    told: bool,
 }
 
 /// The palette's "AI: Start Team": `/team` without an account.
@@ -67,7 +104,7 @@ pub fn start(app: &mut App, arg: &str) -> Result<(), String> {
             Some(a.to_string())
         }
     };
-    if app.ai.team_start.is_some() {
+    if starting_new(app) {
         app.info(app.t("team.already"));
         return Ok(());
     }
@@ -86,7 +123,7 @@ pub fn start(app: &mut App, arg: &str) -> Result<(), String> {
 }
 
 /// The `claude` entry of `ai_tools`, found on `PATH` (SEC-T12). No other entry is ever used.
-fn team_tool(app: &App) -> Result<AiTool, String> {
+pub(crate) fn team_tool(app: &App) -> Result<AiTool, String> {
     let Some(tool) = app
         .settings
         .ai_tools
@@ -125,15 +162,38 @@ fn open_picker(app: &mut App, account: Option<String>, folder_step: bool) {
     super::reveal(app);
 }
 
-/// Checks the copy on a thread of its own; [`poll`] starts the session with its answer.
+/// An "AI: Start Team" for a new tab is waiting for its check.
+fn starting_new(app: &App) -> bool {
+    app.ai
+        .team_start
+        .iter()
+        .any(|p| matches!(p.then, Then::New { .. }))
+}
+
+/// The run of team tab `serial` already waits for a check (an Enter-restart or its switch).
+pub(crate) fn waits_for(app: &App, serial: u64) -> bool {
+    app.ai.team_start.iter().any(|p| match p.then {
+        Then::Restart { serial: s } | Then::Switch { serial: s } => s == serial,
+        _ => false,
+    })
+}
+
+/// A new team tab: the copy is checked first, [`poll`] starts the session with its answer.
 pub(crate) fn launch(app: &mut App, account: Option<String>, root: PathBuf) {
-    if app.ai.team_start.is_some() {
+    if starting_new(app) {
         app.info(app.t("team.already"));
         return;
     }
+    if let Err(e) = check(app, Then::New { account, root }) {
+        app.error(e);
+    }
+}
+
+/// Checks the copy on a thread of its own for `then`; [`poll`] goes on with its answer. Err:
+/// the notice text (nothing waits).
+pub(crate) fn check(app: &mut App, then: Then) -> Result<(), String> {
     let Some(state) = app.ai.state_dir.clone() else {
-        app.error(app.t("team.no_state"));
-        return;
+        return Err(app.t("team.no_state").into());
     };
     let (tx, rx) = mpsc::channel();
     // When the window stops waiting (it quit), the send fails and the lock is dropped with it.
@@ -143,40 +203,78 @@ pub(crate) fn launch(app: &mut App, account: Option<String>, root: PathBuf) {
             let _ = tx.send(team::ensure_locked(&state));
         });
     if let Err(e) = spawned {
-        app.error(app.tf("team.err_thread", &[("error", &e)]));
-        return;
+        return Err(app.tf("team.err_thread", &[("error", &e)]));
     }
-    app.ai.team_start = Some(Pending { rx, account, root });
+    app.ai.team_start.push(Pending {
+        rx,
+        then,
+        since: Instant::now(),
+        told: false,
+    });
+    Ok(())
 }
 
-/// Run on each pass of the loop: a copy check that answered starts its session, or shows why
-/// it could not. True when something changed.
+/// Run on each pass of the loop: each copy check that answered goes on with what it was for,
+/// or shows why it could not; one that takes long says so once. True when something changed.
 pub fn poll(app: &mut App) -> bool {
-    let Some(p) = &app.ai.team_start else {
-        return false;
-    };
-    let got = match p.rx.try_recv() {
-        Ok(r) => Some(r),
-        Err(TryRecvError::Empty) => return false,
-        Err(TryRecvError::Disconnected) => None,
-    };
-    let Some(p) = app.ai.team_start.take() else {
-        return false;
-    };
-    finish(app, got, p.account, p.root);
-    true
+    let mut changed = false;
+    let mut i = 0;
+    while i < app.ai.team_start.len() {
+        let p = &mut app.ai.team_start[i];
+        let got = match p.rx.try_recv() {
+            Ok(r) => Some(r),
+            Err(TryRecvError::Empty) => {
+                if !p.told && p.since.elapsed() >= STARTING_AFTER {
+                    p.told = true;
+                    // One notice however many checks wait.
+                    let shown = app.ai.team_start.iter().filter(|p| p.told).count();
+                    if shown == 1 {
+                        app.info(app.t("team.starting"));
+                        changed = true;
+                    }
+                }
+                i += 1;
+                continue;
+            }
+            Err(TryRecvError::Disconnected) => None,
+        };
+        let p = app.ai.team_start.remove(i);
+        finish(app, got, p.then);
+        changed = true;
+    }
+    changed
 }
 
-/// Starts the team session on the checked copy. `None`: the worker ended without an answer.
-fn finish(app: &mut App, got: Option<Checked>, account: Option<String>, root: PathBuf) {
-    let (dir, lock) = match got {
-        Some(Ok(checked)) => checked,
-        Some(Err(e)) => {
-            app.error(error_text(app, &e));
-            return;
-        }
-        None => {
-            app.error(app.t("team.err_failed"));
+/// Goes on with `then` on the checked copy. `None`: the worker ended without an answer. The
+/// lock is held until the run has been spawned (or never will be), then dropped.
+fn finish(app: &mut App, got: Option<Checked>, then: Then) {
+    let busy = matches!(got, Some(Err(TeamError::Busy)));
+    let checked = match got {
+        Some(Ok(checked)) => Ok(checked),
+        Some(Err(e)) => Err(error_text(app, &e)),
+        None => Err(app.t("team.err_failed").to_string()),
+    };
+    let dir = checked
+        .as_ref()
+        .map(|(d, _)| d.as_path())
+        .map_err(Clone::clone);
+    match then {
+        Then::New { account, root } => start_new(app, dir, account, root),
+        Then::Restart { serial } => super::restart_team(app, serial, dir),
+        Then::Switch { serial } => super::switch::ensured(app, serial, Instant::now(), dir),
+        Then::Restore(job) => super::restore::reopened(app, *job, dir, busy),
+    }
+    // The child has been spawned, or never will be. Its cmdline now names the copy and keeps
+    // cleanup away from it (SEC-T7).
+    drop(checked);
+}
+
+/// Starts the new team tab on the checked copy.
+fn start_new(app: &mut App, dir: Result<&Path, String>, account: Option<String>, root: PathBuf) {
+    let dir = match dir {
+        Ok(dir) => dir,
+        Err(e) => {
+            app.error(e);
             return;
         }
     };
@@ -190,12 +288,9 @@ fn finish(app: &mut App, got: Option<Checked>, account: Option<String>, root: Pa
             spawn::Start::Mode(StartMode::New),
             &root,
             name,
-            spawn::Kind::Team { plugin_dir: &dir },
+            spawn::Kind::Team { plugin_dir: dir },
         )
     });
-    // The child has been spawned, or never will be. Its cmdline now names the copy and keeps
-    // cleanup away from it (SEC-T7).
-    drop(lock);
     match started {
         Ok(()) => {
             app.ai.picker = None;
@@ -216,4 +311,13 @@ fn error_text(app: &App, e: &TeamError) -> String {
         TeamError::Unverified(m) => app.tf("team.err_unverified", &[("detail", &sanitize(m))]),
         TeamError::Busy => app.t("team.err_busy").to_string(),
     }
+}
+
+/// Tests: waits for the answer of the first waiting check and goes on with it, whatever order
+/// the threads answer in (the loop takes them as they come).
+#[cfg(test)]
+pub(crate) fn finish_first(app: &mut App) {
+    let p = app.ai.team_start.remove(0);
+    let got = p.rx.recv_timeout(Duration::from_secs(10)).ok();
+    finish(app, got, p.then);
 }

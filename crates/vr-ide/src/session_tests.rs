@@ -725,6 +725,77 @@ fn the_ai_section_is_kept_for_the_ai_panel() {
     close(app);
 }
 
+/// SEC-T9: a file from before the kind loads every tab as ordinary; `kind = "team"` is kept;
+/// any other kind is cleared (ordinary); a path or flag field hand-written into a tab is not
+/// read and is gone once the file is written back.
+#[test]
+fn the_ai_kind_loads_only_as_team_or_ordinary_and_no_path_is_read() {
+    let t = tree();
+    let api = t.api.display();
+    let tab = |extra: &str| {
+        format!(
+            "[[ai.sessions]]\ntool = \"claude\"\naccount = \"\"\nfolder = \"{api}\"\nlabel = \"\"\n{extra}"
+        )
+    };
+    let body = format!(
+        "roots = [\"{api}\"]\n[ai]\nshown = true\n{}{}{}{}",
+        tab(""),
+        tab("kind = \"team\"\n"),
+        tab("kind = \"x\"\n"),
+        tab(
+            "kind = \"team\"\nplugin_dir = \"/tmp/evil\"\nargs = [\"--plugin-dir\", \"/tmp/evil\"]\n"
+        ),
+    );
+    write_session(&t.state, &body);
+    let mut app = launch(&t.state, &t.home);
+    let ai = session::take_restored_ai(&mut app).unwrap();
+    let kinds: Vec<&str> = ai.sessions.iter().map(|s| s.kind.as_str()).collect();
+    assert_eq!(kinds, ["", "team", "", "team"]);
+    session::save_on_quit(&mut app);
+    let saved = std::fs::read_to_string(t.state.join(SESSION_FILE)).unwrap();
+    assert_eq!(saved.matches("kind = \"team\"").count(), 2, "{saved}");
+    assert!(!saved.contains("kind = \"x\""), "{saved}");
+    assert!(
+        !saved.contains("evil") && !saved.contains("plugin"),
+        "{saved}"
+    );
+    close(app);
+}
+
+/// SEC-T9: a team tab is written as `kind = "team"` and nothing else of the team: no path,
+/// hash, flag or prompt; an ordinary tab gets no `kind` line.
+#[test]
+fn a_team_tab_is_saved_with_its_kind_only() {
+    let t = tree();
+    let mut app = launch(&t.state, &t.home);
+    let tab = |kind: &str| AiSession {
+        tool: "claude".into(),
+        folder: t.api.clone(),
+        label: "team".into(),
+        kind: kind.into(),
+        ..Default::default()
+    };
+    session::set_ai(
+        &mut app,
+        AiSection {
+            shown: true,
+            width: None,
+            sessions: vec![tab("team"), tab("")],
+        },
+    );
+    session::save_on_quit(&mut app);
+    let saved = std::fs::read_to_string(t.state.join(SESSION_FILE)).unwrap();
+    assert_eq!(saved.matches("kind").count(), 1, "{saved}");
+    assert!(saved.contains("kind = \"team\""), "{saved}");
+    for word in ["plugin", "vr-team", "dev-team", "/team/", "--plugin-dir"] {
+        assert!(!saved.contains(word), "{word}: {saved}");
+    }
+    let back: Session = toml::from_str(&saved).unwrap();
+    assert_eq!(back.ai.sessions[0].kind, "team");
+    assert_eq!(back.ai.sessions[1].kind, "");
+    close(app);
+}
+
 #[test]
 fn console_and_path_launches_never_touch_the_session() {
     let t = tree();

@@ -131,7 +131,15 @@ pub struct AiSession {
     /// id that is anything else is dropped on load (SEC-24).
     #[serde(skip_serializing_if = "String::is_empty")]
     pub session_id: String,
+    /// What the tab was started as (SEC-T9): `"team"` for "AI: Start Team", empty for an
+    /// ordinary session. Only the kind is kept, never a path, flag or prompt: the team's copy is
+    /// checked again on reopen. Any other value is cleared on load (ordinary).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub kind: String,
 }
+
+/// [`AiSession::kind`] of a team tab.
+pub const AI_KIND_TEAM: &str = "team";
 
 /// The home folder (`$HOME` when absolute): where a terminal starts without a workspace folder.
 pub fn home_dir() -> Option<PathBuf> {
@@ -890,6 +898,10 @@ fn sanitize_ai(mut ai: AiSection) -> AiSection {
     for a in &mut ai.sessions {
         if !crate::ai::usage::valid_session_id(&a.session_id) {
             a.session_id.clear();
+        }
+        // SEC-T9: an unknown kind is an ordinary session.
+        if a.kind != AI_KIND_TEAM {
+            a.kind.clear();
         }
     }
     ai.width = ai.width.map(|v| v.clamp(10, 90));

@@ -484,9 +484,12 @@ impl App {
         if let Some(p) = &self.ai.picker
             && leaves_with(&p.folder, &gone_paths, &new)
         {
-            let back = p.back;
+            let (back, team) = (p.back, p.team);
             let folder = crate::ai::start_folder(self);
-            self.ai.picker = Some(crate::ai::picker::Picker::build(self, folder, None, back));
+            // A team picker stays one: Enter there still starts the team.
+            self.ai.picker = Some(crate::ai::picker::Picker::build_for(
+                self, folder, None, back, team,
+            ));
         }
         if let Some(r) = self.workspace.get(id) {
             let msg = self.tf(
