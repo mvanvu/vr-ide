@@ -606,6 +606,70 @@ fn the_limit_line_right_under_the_request_is_a_hit() {
     }
 }
 
+/// USER-7 (QC A2 round 1): a resumed conversation draws its old limit line again; a request sent
+/// after it (claude's `❯` row in the transcript, above the input box) means the conversation went
+/// on, so that line is no longer the last thing on screen, whatever follows the request.
+#[test]
+fn a_limit_line_above_a_later_request_is_no_hit() {
+    let old = [
+        "❯ do the task",
+        "⏺ Working on it.",
+        "  ⎿  You've hit your 5-hour limit · resets 3pm (UTC)",
+        "",
+    ];
+    let afters: [&[&str]; 5] = [
+        &["❯ Continue where you left off."],
+        &["❯ Continue where you left off.", "", "✻ Thinking…"],
+        &[
+            "❯ Continue where you left off.",
+            "⏺ beta answers: Continue where you left off.",
+        ],
+        &["> Continue where you left off."],
+        // The request wrapped over two rows.
+        &[
+            "❯ Continue where you left off and finish the",
+            "  review of the parser.",
+        ],
+    ];
+    for after in afters {
+        let tail: Vec<&str> = old.iter().chain(after).copied().collect();
+        assert_eq!(hit("claude", &claude_screen(&tail)), None, "{after:?}");
+        for cols in [47, 60, 70, 100] {
+            let rows: Vec<String> = claude_screen(&tail)
+                .into_iter()
+                .flat_map(|r| {
+                    if is_rule(&r) {
+                        vec!["─".repeat(cols)]
+                    } else {
+                        wrap_rows("", &r, cols - 1)
+                    }
+                })
+                .collect();
+            assert_eq!(hit_cols("claude", &rows, cols), None, "{cols} {after:?}");
+        }
+    }
+    // A limit line of its own under the later request is a new limit, with the dialog too.
+    let fresh: Vec<&str> = old
+        .iter()
+        .copied()
+        .chain([
+            "❯ Continue where you left off.",
+            "⏺ Working on the next step.",
+            "  ⎿  You've hit your 5-hour limit · resets 3pm (UTC)",
+            "     /upgrade to increase your usage limit.",
+        ])
+        .collect();
+    assert_eq!(
+        hit("claude", &claude_screen(&fresh)),
+        reset(Some(at(27, 15, 0)))
+    );
+    let three = ["Stop and wait for limit to reset", "Upgrade your plan"];
+    assert_eq!(
+        hit("claude", &claude_limit_dialog(&fresh, &three)),
+        reset(Some(at(27, 15, 0)))
+    );
+}
+
 /// USER-7, review A2: the limit line is found at every panel width, whatever dim row claude
 /// puts under it at the same column, whatever is above it, and whether the limit dialog or the
 /// input box follows. The line is wrapped at the panel width and up to [`WRAP_SLACK`] cells

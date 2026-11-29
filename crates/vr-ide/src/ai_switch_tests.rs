@@ -29,7 +29,10 @@ const PROMPT: &str = "Continue where you left off.";
 /// limit line comes with claude 2.1.332's limit dialog under it (USER-7); on `agents` only a
 /// background agent's 429 row, then the input box again (AC-20). Accounts in `slow` end
 /// a second after the hang-up; those in `deaf` ignore it; those in `long` print 60 lines first
-/// (something to scroll back to).
+/// (something to scroll back to). Accounts in `stale` draw like claude does, the whole screen
+/// each time with the transcript above the input box: started with `--resume`, the transcript
+/// shows the earlier run's request and its limit line again; each line sent adds its request row
+/// and the answer (`limit`: a limit line of its own).
 const AGENT: &str = r#"#!/bin/sh
 dir=${0%/*}
 case $CLAUDE_CONFIG_DIR in */.state/accounts/*) acct=${CLAUDE_CONFIG_DIR##*/};; *) acct=default;; esac
@@ -39,6 +42,20 @@ rule() { printf '\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200\34
 echo "start $acct" >> "$dir/log"
 if has slow; then trap 'sleep 1; echo "end $acct" >> "$dir/log"; exit 0' HUP; fi
 if has deaf; then trap '' HUP; fi
+tr="$dir/tr.$acct"
+draw() { printf '\033[H\033[2J'; cat "$tr"; echo; rule; printf '\342\235\257 \n'; rule; }
+if has stale; then
+  { printf 'ARGV:'; printf '%s|' "$@"; echo; printf 'ACCT:%s\n' "$acct"; } > "$tr"
+  case " $* " in *" --resume "*) printf '\342\235\257 do the task\n' >> "$tr"; limit >> "$tr";; esac
+  draw
+  while read cmd; do
+    echo "got $acct $cmd" >> "$dir/log"
+    printf '\n\342\235\257 %s\n' "$cmd" >> "$tr"
+    case $cmd in limit) limit >> "$tr";; *) printf '\342\217\272 GOT:%s\n' "$cmd" >> "$tr";; esac
+    draw
+  done
+  exit 0
+fi
 printf 'ARGV:'; printf '%s|' "$@"; echo
 printf 'ACCT:%s\n' "$acct"
 if has long; then n=0; while [ $n -lt 60 ]; do n=$((n+1)); echo "line $n"; done; fi
@@ -49,6 +66,11 @@ while read cmd; do
   echo "got $acct $cmd" >> "$dir/log"
   case $cmd in
     limit) limit;;
+    busy) printf "  \342\216\277  You've hit your 5-hour limit \302\267 resets 9:30pm (Asia/Ho_Chi_Minh)\n"
+      printf "     /upgrade to increase your usage limit.\n\n"; rule; printf " What do you want to do?\n\n"
+      printf " \342\235\257 1. Stop and wait for limit to reset\n   2. Upgrade your plan\n\n Enter to confirm\n"
+      ( n=0; while :; do n=$((n+1)); printf '\r \342\234\273 2 background tasks %s' "$n"; sleep 0.1; done ) & ;;
+    bare) printf "  \342\216\277  You've hit your 5-hour limit\n"; rule; printf '\342\235\257 \n'; rule;;
     dialog) limit; printf "     /upgrade to increase your usage limit.\n\n"; rule; printf " What do you want to do?\n\n"
       printf " \342\235\257 1. Stop and wait for limit to reset\n   2. Upgrade your plan\n\n Enter to confirm\n";;
     agents) printf "  \342\216\277  Error: API Error: 429 You've hit your 5-hour limit \302\267 resets 3pm\n"
@@ -411,6 +433,261 @@ fn background_agents_rows_alone_switch_nothing() {
     assert_eq!(e.log(), ["start work", "got work agents"]);
 }
 
+/// A `stale` account's whole screen is drawn (the redraw is several writes): the old limit line
+/// and, last, the empty input box.
+fn redrawn(s: &str) -> bool {
+    let rows: Vec<&str> = s
+        .lines()
+        .map(str::trim_end)
+        .filter(|r| !r.is_empty())
+        .collect();
+    s.contains("hit your")
+        && matches!(rows[..], [.., prompt, rule] if prompt == "❯" && rule.starts_with('─'))
+}
+
+/// USER-7 (QC A2 round 1): the account switched to resumes the conversation and draws its old
+/// limit line again above the input box; after the continue prompt and its answer that line is
+/// still there, above the new request. It is the old account's limit, not the new one's: one
+/// switch, the new account keeps the session and is not recorded as limited.
+#[test]
+fn the_old_limit_line_redrawn_after_the_switch_is_no_new_limit() {
+    let mut e = setup(&["work", "personal", "third"]);
+    e.flag("stale", "personal");
+    let i = e.open(Some("work"), Some(ID));
+    e.limit(i);
+    e.switched(i, Some("personal"));
+    // The new run reports with the id: a limit of its own would count at once.
+    e.app.ai.sessions[i].limit_watch.works_marked = true;
+    // The whole redraw (it ends with the empty input box), then a quiet second.
+    wait_for(&e.app, i, redrawn);
+    e.step(0);
+    e.step(1100);
+    wait_for(&e.app, i, |s| s.contains(&format!("GOT:{PROMPT}")));
+    for _ in 0..4 {
+        e.step(1100);
+    }
+    assert_eq!(e.account(i), Some("personal"));
+    assert!(!e.app.ai.sessions[i].limit_seen);
+    assert_eq!(e.known()["claude/personal"].limited_until, None);
+    assert!(
+        !e.notices().iter().any(|n| n.starts_with("claude@personal")
+            || n.contains("from claude@personal")
+            || n.contains("accounts are limited")),
+        "{:?}",
+        e.notices()
+    );
+    assert_eq!(
+        e.log(),
+        [
+            "start work".to_string(),
+            "got work limit".into(),
+            "start personal".into(),
+            format!("got personal {PROMPT}"),
+        ]
+    );
+}
+
+/// USER-7: after the redrawn old limit line, a limit the new account meets later (its own line
+/// under a later request) is a new event: the session moves on to the next account.
+#[test]
+fn a_later_limit_of_the_new_account_still_switches() {
+    let mut e = setup(&["work", "personal", "third"]);
+    e.flag("stale", "personal");
+    let i = e.open(Some("work"), Some(ID));
+    e.limit(i);
+    e.switched(i, Some("personal"));
+    e.app.ai.sessions[i].limit_watch.works_marked = true;
+    // The whole redraw (it ends with the empty input box), then a quiet second.
+    wait_for(&e.app, i, redrawn);
+    e.step(0);
+    e.step(1100);
+    wait_for(&e.app, i, |s| s.contains(&format!("GOT:{PROMPT}")));
+    e.step(1100);
+    e.step(1100);
+    assert_eq!(e.account(i), Some("personal"));
+    e.limit(i);
+    let text = e.switched(i, Some("third"));
+    assert!(text.contains(&format!("--resume|{ID}|")), "{text}");
+    let until = e.known()["claude/personal"].limited_until;
+    assert!(until.is_some_and(|t| t > usage::now_secs()), "{until:?}");
+}
+
+/// USER-7 (live, 2026-11-28 20:20): claude at its limit (the exact live line) keeps drawing
+/// under its limit dialog (a running timer), so the session is never quiet for a second; the
+/// limit is still read (the same message on two reads while it draws) and the session moves on
+/// by itself.
+#[test]
+fn a_limit_screen_that_keeps_drawing_still_switches() {
+    let mut e = setup(&["work", "personal"]);
+    let i = e.open(Some("work"), Some(ID));
+    say(&e.app, i, "busy");
+    wait_for(&e.app, i, |s| s.contains("background tasks"));
+    // Every pass sees new output: never a quiet second.
+    for _ in 0..20 {
+        let before = e.app.ai.sessions[i].tab.screen_text();
+        wait_for(&e.app, i, |s| s != before);
+        e.step(700);
+        if e.app.ai.sessions[i].switch.busy() {
+            break;
+        }
+    }
+    assert!(
+        e.app.ai.sessions[i].switch.busy(),
+        "no switch; notices {:?}",
+        e.notices()
+    );
+    resumed_and_continued(&mut e, i, "busy");
+}
+
+/// D90: `account` is limited until `until` (a reset shown by the tool, or a guessed one).
+fn seed_limit(e: &Env, account: &str, until: i64, guessed: bool) {
+    let mut known = e.known();
+    known.insert(
+        format!("claude/{account}"),
+        AccountState {
+            works: true,
+            limited_until: Some(until),
+            sticky: false,
+            guessed,
+        },
+    );
+    limits::save_state(&e.state, &known).unwrap();
+}
+
+/// D90: session `i` on `work` meets its limit (a line with no reset; its own report says the
+/// window is full until `reset`, or nothing when `None`), read after a quiet second.
+fn limit_until(e: &mut Env, i: usize, reset: Option<i64>) {
+    if let Some(reset) = reset {
+        e.app.ai.sessions[i].usage = Some(usage::Usage {
+            session_id: Some(ID.into()),
+            five_hour: Some(usage::Window {
+                used_percentage: 100.0,
+                resets_at: Some(reset),
+            }),
+            ..Default::default()
+        });
+    }
+    say(&e.app, i, "bare");
+    wait_for(&e.app, i, |s| s.matches('❯').count() >= 2);
+    e.step(0);
+    e.step(1100);
+    assert!(e.app.ai.sessions[i].limit_seen);
+}
+
+/// D90: every other account is limited and the session's own reset is the earliest: the
+/// session waits for it on the loop's clock, then its live run gets the continue prompt once
+/// (no new run, no other account).
+#[test]
+fn all_limited_waits_for_the_reset_then_continues() {
+    let mut e = setup(&["work", "personal"]);
+    seed_limit(&e, "personal", usage::now_secs() + 3600, false);
+    let i = e.open(Some("work"), Some(ID));
+    let pid = e.app.ai.sessions[i].tab.pid();
+    let reset = usage::now_secs() + 120;
+    limit_until(&mut e, i, Some(reset));
+    assert!(e.app.ai.sessions[i].switch.waiting());
+    let want = format!(
+        "all claude accounts are limited — continuing at {} on claude@work",
+        clock(reset)
+    );
+    assert!(e.notices().contains(&want), "{:?}", e.notices());
+    // Hidden panel: the wait goes on.
+    e.app.ai.visible = false;
+    e.step(100_000);
+    assert_eq!(
+        e.log(),
+        ["start work", "got work bare"],
+        "not before the reset"
+    );
+    e.step(60_000);
+    e.step(1100);
+    wait_for(&e.app, i, |s| s.contains(&format!("GOT:{PROMPT}")));
+    for _ in 0..3 {
+        e.step(1100);
+    }
+    assert_eq!(e.app.ai.sessions[i].tab.pid(), pid, "the live run");
+    assert_eq!(e.account(i), Some("work"));
+    assert!(!e.app.ai.sessions[i].switch.waiting());
+    assert_eq!(
+        e.log(),
+        [
+            "start work".to_string(),
+            "got work bare".into(),
+            format!("got work {PROMPT}"),
+        ]
+    );
+}
+
+/// D90: the earliest known reset is waited for, here another account's (the session's own and
+/// a third one reset later); then the conversation is resumed there by id and continued.
+#[test]
+fn all_limited_waits_for_the_earliest_reset() {
+    let mut e = setup(&["work", "personal", "third"]);
+    seed_limit(&e, "personal", usage::now_secs() + 3600, false);
+    let soon = usage::now_secs() + 120;
+    seed_limit(&e, "third", soon, false);
+    let i = e.open(Some("work"), Some(ID));
+    limit_until(&mut e, i, Some(usage::now_secs() + 1800));
+    let want = format!(
+        "all claude accounts are limited — continuing at {} on claude@third",
+        clock(soon)
+    );
+    assert!(e.notices().contains(&want), "{:?}", e.notices());
+    e.step(100_000);
+    assert_eq!(e.account(i), Some("work"));
+    e.step(60_000);
+    let text = e.switched(i, Some("third"));
+    assert!(text.contains(&format!("--resume|{ID}|")), "{text}");
+    wait_for(&e.app, i, |s| s.contains('❯'));
+    e.step(0);
+    e.step(1100);
+    wait_for(&e.app, i, |s| s.contains(&format!("GOT:{PROMPT}")));
+    assert_eq!(
+        e.log(),
+        [
+            "start work".to_string(),
+            "got work bare".into(),
+            "start third".into(),
+            format!("got third {PROMPT}"),
+        ]
+    );
+}
+
+/// D90: the user typing into the waiting session ends the wait: nothing is typed or started
+/// at the reset.
+#[test]
+fn the_wait_for_a_reset_ends_when_the_user_types() {
+    let mut e = setup(&["work", "personal"]);
+    seed_limit(&e, "personal", usage::now_secs() + 3600, false);
+    let i = e.open(Some("work"), Some(ID));
+    limit_until(&mut e, i, Some(usage::now_secs() + 120));
+    assert!(e.app.ai.sessions[i].switch.waiting());
+    e.user_says(i, "hello");
+    assert!(!e.app.ai.sessions[i].switch.waiting());
+    e.step(200_000);
+    e.step(1100);
+    e.step(1100);
+    assert_eq!(e.log(), ["start work", "got work bare", "got work hello"]);
+    assert_eq!(e.account(i), Some("work"));
+}
+
+/// D90: no reset is known for any account (all guessed): the notice only, no wait.
+#[test]
+fn all_limited_without_a_known_reset_does_not_wait() {
+    let mut e = setup(&["work", "personal"]);
+    seed_limit(&e, "personal", usage::now_secs() + 3600, true);
+    let i = e.open(Some("work"), Some(ID));
+    limit_until(&mut e, i, None);
+    assert!(!e.app.ai.sessions[i].switch.waiting());
+    assert!(
+        e.notices()
+            .contains(&"all claude accounts are limited".to_string()),
+        "{:?}",
+        e.notices()
+    );
+    assert!(!e.notices().iter().any(|n| n.contains("continuing at")));
+}
+
 /// Review focus 2 (SEC-31): two tabs of one account in one folder; the limited one resumes its
 /// own id, the other one is not touched.
 #[test]
@@ -624,10 +901,11 @@ fn all_limited_notifies_and_keeps_session() {
     );
 }
 
-/// FR-1 F2: "all … limited until" names the earliest reset of the other accounts, not the one
-/// that just hit its limit (work: 3pm, within a day; personal: two days away).
+/// FR-1 F2, D90: with every account limited the notice names the earliest known reset and the
+/// account it is on; the session's own reset counts (work: 3pm, within a day; personal: two
+/// days away).
 #[test]
-fn all_limited_names_the_other_accounts_reset() {
+fn all_limited_names_the_earliest_reset() {
     let mut e = setup(&["work", "personal"]);
     let now = usage::now_secs();
     let later = now + 2 * 86_400;
@@ -641,7 +919,12 @@ fn all_limited_names_the_other_accounts_reset() {
     let i = e.open(Some("work"), Some(ID));
     e.limit(i);
     e.step(1100);
-    let want = format!("all claude accounts are limited until {}", clock(later));
+    let own = e.known()["claude/work"].limited_until.unwrap();
+    assert!(own < later);
+    let want = format!(
+        "all claude accounts are limited — continuing at {} on claude@work",
+        clock(own)
+    );
     assert!(e.notices().contains(&want), "{:?}", e.notices());
     assert_eq!(e.account(i), Some("work"));
 }

@@ -12,7 +12,8 @@
 //!   rows between the last two rules, a rounded box, or a prompt row and its continuation);
 //! - the last thing above the input box: rows after it may only belong to its own block
 //!   (indented under it); output after it means the tool went on;
-//! - the session quiet for [`QUIET`] when the screen is read ([`check`]).
+//! - read once the session has been quiet for [`QUIET`], or, while it keeps drawing (a spinner,
+//!   an agent's running timer), found on two reads [`BUSY_READ`] apart ([`check`]).
 //!
 //! The patterns come from the installed binaries' strings (never from running them):
 //! - claude 2.1.332 (`~/.local/share/claude/versions/2.1.332`): `function q(e,n,o,d){… return
@@ -86,6 +87,8 @@ pub const STATE_LOCK: &str = "ai-account-state.lock";
 pub const STATE_MAX: u64 = 64 * 1024;
 /// The session must have printed nothing for this long before its screen is read.
 pub const QUIET: Duration = Duration::from_secs(1);
+/// How long a tool may keep drawing before its screen is read all the same (USER-7).
+pub const BUSY_READ: Duration = Duration::from_secs(2);
 /// At most one limit notice per session per this time.
 pub const NOTICE_GAP: Duration = Duration::from_secs(60);
 /// A reset time further out than this (seconds) is not believed.
@@ -330,7 +333,7 @@ const CLAUDE_LIMIT_DIALOG: &str = "What do you want to do?";
 /// rule), the title on the next non-blank row (one blank row allowed), and a selected numbered
 /// choice (`❯ 1. Stop and wait for limit to reset`) somewhere below. The dialog alone proves no
 /// limit: [`find_limit`] still needs the limit line right above it.
-fn limit_dialog(rows: &[&str]) -> Option<usize> {
+pub(super) fn limit_dialog(rows: &[&str]) -> Option<usize> {
     (0..rows.len()).rev().find(|&top| {
         if !is_rule(rows[top]) {
             return false;
@@ -362,6 +365,9 @@ pub(super) struct Screen<'a> {
     pub(super) rows: &'a [&'a str],
     cols: usize,
     input: Vec<bool>,
+    /// The first row of the input box (or of the limit dialog in its place), when it has rules:
+    /// a prompt row above it is a request in the transcript, not what is being typed.
+    boxed: Option<usize>,
 }
 
 impl<'a> Screen<'a> {
@@ -375,8 +381,10 @@ impl<'a> Screen<'a> {
             input[top..].iter_mut().for_each(|x| *x = true);
         }
         let rules: Vec<usize> = (0..end).filter(|&r| is_rule(rows[r])).collect();
+        let mut boxed = dialog;
         if let [.., top, bottom] = rules[..] {
             input[top..=bottom].iter_mut().for_each(|x| *x = true);
+            boxed = Some(top);
         }
         let mut r = 0;
         while r < rows.len() {
@@ -399,7 +407,12 @@ impl<'a> Screen<'a> {
             }
             r += 1;
         }
-        Screen { rows, cols, input }
+        Screen {
+            rows,
+            cols,
+            input,
+            boxed,
+        }
     }
 
     pub(super) fn blank(&self, r: usize) -> bool {
@@ -484,11 +497,14 @@ impl<'a> Screen<'a> {
     }
 
     /// Nothing but blank rows or rows indented under column `col` from `after` down to the input
-    /// box (or the end of the screen).
+    /// box (or the end of the screen). A request row in the transcript above a ruled input box
+    /// (`❯ Continue where you left off.`) is a line sent after `after`: the conversation went on,
+    /// as when a resumed run shows its old limit line again above the new request.
     fn last_content(&self, after: usize, col: usize) -> bool {
-        (after + 1..self.rows.len())
-            .take_while(|&r| !self.input[r])
-            .all(|r| self.blank(r) || indent(self.rows[r]) >= col.max(1))
+        let boxed = self.boxed.filter(|&top| top > after);
+        (after + 1..boxed.unwrap_or(self.rows.len()))
+            .take_while(|&r| boxed.is_some() || !self.input[r])
+            .all(|r| !self.input[r] && (self.blank(r) || indent(self.rows[r]) >= col.max(1)))
     }
 }
 
@@ -1184,6 +1200,11 @@ pub struct Watch {
     /// The run resumed an earlier conversation and shows its tail again: a limit line there is
     /// the earlier run's, not an event, until a line was sent to this run.
     pub(crate) resumed: bool,
+    /// When the output not yet read began: a tool that keeps drawing is read after
+    /// [`BUSY_READ`] of it.
+    pending_since: Option<Instant>,
+    /// The limit message the last read mid-drawing found (see [`check`]).
+    busy_hit: Option<String>,
     /// The run opened on the tool's own list of conversations: the first line sent picks one
     /// (its tail is shown after it), so it does not yet end [`Watch::resumed`].
     pub(crate) picking: bool,
@@ -1204,6 +1225,8 @@ impl std::fmt::Debug for Watch {
             .field("login_marked", &self.login_marked)
             .field("resumed", &self.resumed)
             .field("picking", &self.picking)
+            .field("pending_since", &self.pending_since)
+            .field("busy_hit", &self.busy_hit.is_some())
             .field(
                 "typed_text",
                 &format_args!("<{} chars>", self.typed_text.chars().count()),
@@ -1322,9 +1345,10 @@ struct Seen {
     login: bool,
 }
 
-/// Reads the screen of each session that has been quiet for [`QUIET`] since its last output
-/// (once per quiet spell), and acts on a limit or login screen. Called on every loop pass with
-/// its time. True when a notice was shown.
+/// Reads the screen of each session that has been quiet for [`QUIET`] since its last output (once
+/// per quiet spell), or has kept drawing for [`BUSY_READ`] (a limit then counts only when found
+/// on two such reads in a row), and acts on a limit or login screen. Called on every loop pass
+/// with its time. True when a notice was shown.
 pub(crate) fn check(app: &mut App, now: Instant) -> bool {
     // Records kept while the lock was busy land once the back-off is over (D90).
     if let Some(state) = app.ai.state_dir.as_deref() {
@@ -1335,15 +1359,25 @@ pub(crate) fn check(app: &mut App, now: Instant) -> bool {
         let w = &mut s.limit_watch;
         if std::mem::take(&mut w.output) {
             w.output_at = Some(now);
+            if !w.pending {
+                w.pending_since = Some(now);
+            }
             w.pending = true;
         }
         let quiet = w
             .output_at
             .is_none_or(|t| now.saturating_duration_since(t) >= QUIET);
-        if !w.pending || !quiet {
+        // A tool that keeps drawing (a spinner, an agent's running timer) is never quiet: its
+        // screen is read every BUSY_READ all the same, and a limit found there counts only
+        // when the read before it found the same message (USER-7).
+        let busy = !quiet
+            && w.pending_since
+                .is_some_and(|t| now.saturating_duration_since(t) >= BUSY_READ);
+        if !w.pending || !(quiet || busy) {
             continue;
         }
         w.pending = false;
+        w.pending_since = None;
         if !s.running() || Tool::of(&s.tool).is_none() {
             continue;
         }
@@ -1352,6 +1386,7 @@ pub(crate) fn check(app: &mut App, now: Instant) -> bool {
             // Scrolled back: the rows are not the screen; look again a while later.
             s.limit_watch.output_at = Some(now);
             s.limit_watch.pending = true;
+            s.limit_watch.pending_since = Some(now);
             continue;
         }
         let Some(kind) = Tool::of(&s.tool) else {
@@ -1363,14 +1398,26 @@ pub(crate) fn check(app: &mut App, now: Instant) -> bool {
         let typed = &s.limit_watch.typed_text;
         // What the user typed, echoed back, is never the tool's message (QC F1).
         let secs = usage::now_secs();
-        let hit = find_limit(kind, &screen, secs, Zone::local())
+        let found = find_limit(kind, &screen, secs, Zone::local())
             .filter(|(_, text)| !typed_has(typed, text))
             .or_else(|| {
                 agents_limit(kind, &screen, s.usage.as_ref(), secs)
                     .filter(|(_, text)| !typed_has(typed, text))
-            })
-            .map(|(hit, _)| hit);
+            });
+        if busy {
+            // Only a limit seen on two reads in a row; nothing else is acted on mid-drawing.
+            let text = found.as_ref().map(|(_, text)| text.clone());
+            let again = text.is_some() && s.limit_watch.busy_hit == text;
+            s.limit_watch.busy_hit = text;
+            if again {
+                let hit = found.map(|(hit, _)| hit);
+                seen.push((i, Seen { hit, login: false }));
+            }
+            continue;
+        }
         let login = login_in(kind, &screen, typed);
+        s.limit_watch.busy_hit = None;
+        let hit = found.map(|(hit, _)| hit);
         seen.push((i, Seen { hit, login }));
     }
     let mut noticed = false;
