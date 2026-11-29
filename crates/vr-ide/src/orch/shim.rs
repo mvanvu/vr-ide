@@ -50,8 +50,9 @@ const STEP: Duration = Duration::from_millis(100);
 /// Program the shim is started with: vr-ide itself, also after an upgrade replaced the file.
 const SELF_EXE: &str = "/proc/self/exe";
 
-/// Environment of the test re-exec (the test binary has no `orch-shim` dispatch); removed from
-/// the command's environment.
+/// Environment of the test re-exec (the test binary has no `orch-shim` dispatch): this variable
+/// holds the argument count and `<name>_<i>` each argument as it is; every variable with this
+/// prefix is removed from the command's environment.
 const TEST_ARGV_ENV: &str = "VR_IDE_ORCH_SHIM_TEST_ARGV";
 
 /// What one shim run does.
@@ -198,7 +199,12 @@ pub fn run(a: &ShimArgs) -> i32 {
     }
     let me = rustix::process::getpid();
     let mut cmd = Command::new(&a.argv[0]);
-    cmd.args(&a.argv[1..]).env_remove(TEST_ARGV_ENV);
+    cmd.args(&a.argv[1..]);
+    for (key, _) in std::env::vars_os() {
+        if key.to_str().is_some_and(|k| k.starts_with(TEST_ARGV_ENV)) {
+            cmd.env_remove(key);
+        }
+    }
     // SAFETY: prctl and getppid are plain syscalls (async-signal-safe); nothing allocates.
     unsafe {
         cmd.pre_exec(move || {
@@ -300,12 +306,12 @@ pub(crate) mod tests {
     /// Test builds: run the test binary with only [`shim_entry`] selected. libtest prints its
     /// header on stdout before the entry runs, so the command's real stdout and stderr travel
     /// on fds 3 and 4 and the entry puts them back; the header goes to /dev/null.
+    ///
+    /// Each argument travels in its own variable, unencoded: one variable for all of them would
+    /// pass the kernel's 128 KiB limit per string (MAX_ARG_STRLEN) long before a real argv
+    /// reaches ARG_MAX, and the spawn would fail with E2BIG where production runs.
     pub(crate) fn wrap_test_entry(cmd: &mut Command, args: &ShimArgs) {
-        let argv: Vec<String> = args
-            .to_args()
-            .iter()
-            .map(|a| a.to_str().expect("test arguments are UTF-8").to_owned())
-            .collect();
+        let argv = args.to_args();
         cmd.args([
             "--exact",
             "orch::shim::tests::shim_entry",
@@ -313,7 +319,10 @@ pub(crate) mod tests {
             "--quiet",
             "--test-threads=1",
         ])
-        .env(TEST_ARGV_ENV, serde_json::to_string(&argv).unwrap());
+        .env(TEST_ARGV_ENV, argv.len().to_string());
+        for (i, a) in argv.iter().enumerate() {
+            cmd.env(format!("{TEST_ARGV_ENV}_{i}"), a);
+        }
         // SAFETY: dup2 and open are plain syscalls; the fds are borrowed or forgotten, nothing
         // allocates (the path is a static C string).
         unsafe {
@@ -339,16 +348,18 @@ pub(crate) mod tests {
     #[test]
     #[ignore = "re-executed shim of the orch tests"]
     fn shim_entry() {
-        let Some(json) = std::env::var_os(TEST_ARGV_ENV) else {
+        let Some(count) = std::env::var_os(TEST_ARGV_ENV) else {
             return;
         };
+        let count: usize = count.to_str().unwrap().parse().unwrap();
+        let argv: Vec<OsString> = (0..count)
+            .map(|i| std::env::var_os(format!("{TEST_ARGV_ENV}_{i}")).unwrap())
+            .collect();
         // SAFETY: fds 3 and 4 were set up by `wrap_test_entry` and nothing else owns them.
         let (out, err) = unsafe { (OwnedFd::from_raw_fd(3), OwnedFd::from_raw_fd(4)) };
         rustix::stdio::dup2_stdout(&out).unwrap();
         rustix::stdio::dup2_stderr(&err).unwrap();
         drop((out, err));
-        let argv: Vec<String> = serde_json::from_str(json.to_str().unwrap()).unwrap();
-        let argv: Vec<OsString> = argv.into_iter().map(OsString::from).collect();
         std::process::exit(main(&argv));
     }
 
@@ -378,6 +389,23 @@ pub(crate) mod tests {
         let mut line = String::new();
         std::io::BufReader::new(out).read_line(&mut line).unwrap();
         line.trim().to_string()
+    }
+
+    #[test]
+    fn large_arguments_pass_the_test_re_exec_and_its_variables_stay_out_of_the_command() {
+        // 63 arguments of 4000 control characters: one encoded variable would exceed the
+        // kernel's per-string limit.
+        let big = "\u{1}".repeat(4000);
+        let script = "n=0; for a in \"$@\"; do n=$((n+${#a})); done; \
+                      env | grep -c VR_IDE_ORCH_SHIM_TEST_ARGV; echo $# $n";
+        let mut argv = vec!["sh", "-c", script, "sh"];
+        argv.extend(std::iter::repeat_n(big.as_str(), 63));
+        let (_dog, mut sup) = spawn(&argv, None, 100);
+        let out = sup.child_mut().stdout.take().unwrap();
+        let mut text = String::new();
+        std::io::Read::read_to_string(&mut std::io::BufReader::new(out), &mut text).unwrap();
+        assert_eq!(text, "0\n63 252000\n");
+        assert_eq!(sup.wait().unwrap().code(), 0);
     }
 
     #[test]
