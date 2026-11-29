@@ -38,9 +38,10 @@ Verifies that cross-references between agents, skills and reference files still 
      hotfix marker and leader cache live in a private 0700 directory and a planted link is not followed
   15. monitor-integrate.sh runs no code from the branch it lands, says the executable checks were not run, keeps
      its metadata out of the worktree, and `permissions` writes exact script paths and this project's transcripts
-  18. native tools (P2-10, AC-O10): with AI_DEV_TEAM_NATIVE=1 the leader guard denies leader Edit / Write (and known
-     Bash writes) of the rendered board (`.vr-team/workspace/02_tasks*.md`, `board-*.json`) except the Write that
-     creates the first board markdown, never judges `notes-<feature>.md` or agents; without the env nothing changes;
+  18. native tools (P2-10, AC-O10): with AI_DEV_TEAM_NATIVE=1 the leader guard denies Edit / Write (and known Bash
+     writes) of the rendered board (`.vr-team/workspace/02_tasks*.md`, `board-*.json`) by the leader and its agents,
+     except a leader write of a board markdown with no `board-<feature>.json` yet and no link in its path; it never
+     judges `notes-<feature>.md`; names case folded; without the env nothing changes;
      the dev-team SKILL names every `mcp__vr-ide-team__` tool and keeps the prose path text
 
 Usage: python3 assets/team/check-team.py [<tree>]   (default: vr-team next to this file; exit 0 clean, 1 problems)
@@ -1557,8 +1558,9 @@ with tempfile.TemporaryDirectory() as tmp:
         problem(RULE_CHECKS, f"worktree-team-files should list old-name team files on the branch: {out.returncode} {out.stdout}{out.stderr}")
 
 # 18: P2-10 native tools (AC-O10) — with AI_DEV_TEAM_NATIVE=1 the guard denies leader hand edits of the rendered
-# board (`.vr-team/workspace/02_tasks*.md`, `board-*.json`) but the Write creating the first board; the run notes
-# and agents are not judged; without the env nothing changes. The SKILL names
+# board (`.vr-team/workspace/02_tasks*.md`, `board-*.json`) and agents' too, but a leader write of a board markdown
+# with no `board-<feature>.json` yet (first board, failed first import); the run notes are not judged; without the env
+# nothing changes. The SKILL names
 # every vr-ide team tool and keeps the prose path.
 NATIVE = {"AI_DEV_TEAM_NATIVE": "1"}
 with tempfile.TemporaryDirectory() as tmp:
@@ -1568,11 +1570,16 @@ with tempfile.TemporaryDirectory() as tmp:
     os.makedirs(os.path.join(root, "src"))
     Path(ws, "02_tasks.md").write_text("# board\n")
     Path(ws, "board-x.json").write_text("{}\n")
+    Path(ws, "board-main.json").write_text("{}\n")
+    Path(ws, "02_tasks-fix.md").write_text("# board that failed its first import\n")
+    os.symlink(ws, os.path.join(tmp, "wslink"))  # a directory link to the workspace
+    os.symlink(os.path.join(ws, "02_tasks-fix.md"), os.path.join(ws, "02_tasks-via.md"))
     os.symlink(os.path.join(tmp, "nowhere.md"), os.path.join(ws, "02_tasks-ln.md"))
     os.symlink(os.path.join(ws, "02_tasks.md"), os.path.join(ws, "alias.md"))
     feat = os.path.join(tmp, "feat")  # a native board with only a feature board (no 02_tasks.md for find_root)
     os.makedirs(os.path.join(feat, ".vr-team", "workspace"))
     Path(feat, ".vr-team", "workspace", "02_tasks-p2.md").write_text("# board\n")
+    Path(feat, ".vr-team", "workspace", "board-p2.json").write_text("{}\n")
     lead_tx = os.path.join(tmp, "lead.jsonl")
     Path(lead_tx).write_text(json.dumps({"type": "assistant", "message": {"content": [
         {"type": "tool_use", "name": "Skill", "input": {"skill": "vr-team:dev-team"}}]}}) + "\n")
@@ -1589,11 +1596,25 @@ with tempfile.TemporaryDirectory() as tmp:
         (dict(lead, **write(board_json)), None, False, "no env: leader Write of board-x.json"),
         (dict(lead, **edit(".vr-team/workspace/02_tasks.md")), NATIVE, True, "native: relative board path"),
         (dict(lead, **edit(os.path.join(ws, "alias.md"))), NATIVE, True, "native: a link to the board"),
-        (dict(dev, **edit(board_md)), NATIVE, False, "native: agent Edit (the env and the rule are the leader's)"),
+        (dict(dev, **edit(board_md)), NATIVE, True, "native: agent Edit of the board markdown (in-process agents share the env)"),
+        (dict(dev, **write(os.path.join(ws, "02_tasks-new2.md"))), NATIVE, True,
+         "native: agent Write that creates a board (the create allowance is the leader's)"),
+        (dict(lead, **edit(os.path.join(ws, "02_tasks-fix.md"))), NATIVE, False,
+         "native: leader Edit of a board whose first import failed (no json yet)"),
+        (dict(lead, **write(os.path.join(ws, "02_tasks-fix.md"))), NATIVE, False,
+         "native: leader Write over a board with no json yet"),
+        (dict(dev, **edit(os.path.join(ws, "02_tasks-fix.md"))), NATIVE, True, "native: agent Edit of a board with no json yet"),
+        (dict(lead, **edit(os.path.join(ws, "02_tasks-via.md"))), NATIVE, True, "native: leader Edit through a link named as a board"),
+        (dict(lead, **edit(os.path.join(tmp, "wslink", "02_tasks-fix.md"))), NATIVE, True,
+         "native: leader Edit of a json-less board through a directory link"),
+        (dict(lead, **edit(os.path.join(ws, "02_Tasks.md"))), NATIVE, True, "native: case-folded board name (02_Tasks.md)"),
+        (dict(lead, **write(os.path.join(ws, "BOARD-main.json"))), NATIVE, True, "native: case-folded board json name"),
+        (dict(lead, **write(os.path.join(ws, "02_TASKS-X.md"))), NATIVE, True,
+         "native: case-folded create whose board-x.json exists"),
         (dict(lead, **write(board_md)), NATIVE, True, "native: leader Write over an existing board markdown"),
         (dict(lead, **write(os.path.join(ws, "02_tasks-new.md"))), NATIVE, False,
          "native: Write that creates a new board (no markdown, no json yet)"),
-        (dict(lead, **edit(os.path.join(ws, "02_tasks-new.md"))), NATIVE, True, "native: Edit of a board path is no create"),
+        (dict(lead, **edit(os.path.join(ws, "02_tasks.md"))), NATIVE, True, "native: leader Edit of an owned board (board-main.json)"),
         (dict(lead, **write(os.path.join(ws, "02_tasks-x.md"))), NATIVE, True,
          "native: Write of a missing markdown whose board-x.json exists (vr-ide re-renders it)"),
         (dict(lead, **write(os.path.join(ws, "02_tasks-ln.md"))), NATIVE, True, "native: Write through a dangling link"),
@@ -1612,8 +1633,14 @@ with tempfile.TemporaryDirectory() as tmp:
          True, "native: leader redirect onto $TEAM_STATE/workspace/02_tasks.md"),
         (dict(lead, tool_name="Bash", tool_input={"command": f"cd {ws} && echo x > 02_tasks.md"}), NATIVE, True,
          "native: leader cd then redirect onto the board"),
-        (dict(dev, tool_name="Bash", tool_input={"command": f"cp /tmp/x {board_md}"}), NATIVE, False,
-         "native: agent cp onto the board (not judged by the native rule)"),
+        (dict(dev, tool_name="Bash", tool_input={"command": f"cp /tmp/x {board_md}"}), NATIVE, True,
+         "native: agent cp onto the board"),
+        (dict(dev, tool_name="Bash", tool_input={"command": f'cd "{ws}" && echo x > 02_tasks.md'}), NATIVE, True,
+         "native: agent quoted cd then redirect onto the board"),
+        (dict(dev, tool_name="Bash", tool_input={"command": "cd '$TEAM_WS'; echo x > board-x.json"}), NATIVE, True,
+         "native: agent single-quoted cd $TEAM_WS then redirect"),
+        (dict(dev, tool_name="Bash", tool_input={"command": f"cp /tmp/x {board_md}"}), None, False,
+         "no env: agent cp onto the board"),
     ]:
         expect_hook(event, denied, label, env)
         if denied and env and "native mode" not in hook_run(event, env):

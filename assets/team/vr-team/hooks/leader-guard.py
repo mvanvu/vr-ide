@@ -17,11 +17,12 @@ project files directly and the Stop watchdog check is skipped. Only the user's p
 marker); `hotfix off` / `hotfix done` / `end hotfix`, a typed `/vr-team:dev-team`, or 6 hours without a hotfix prompt end it.
 The marker and the leader cache live in this user's private 0700 directory (XDG_RUNTIME_DIR, else the state dir).
 
-Native mode (`AI_DEV_TEAM_NATIVE=1`, which vr-ide sets for its team leader session only): a leader Edit / Write, or a
+Native mode (`AI_DEV_TEAM_NATIVE=1`, which vr-ide sets for its team leader session only): an Edit / Write, or a
 Bash write of a known form, of a rendered board file (`.vr-team/workspace/02_tasks*.md`, `board-*.json`) is denied,
-before the run-root return and whatever `leader_guard` says; a Write that creates the first board markdown (no file,
-no `board-<feature>.json` yet) passes, and `notes-<feature>.md` is never judged. Agents are not judged by it; an
-error inside it denies. Without that env nothing of it applies.
+before the run-root return and whatever `leader_guard` says, for the leader and the agents of its process (they share
+its env); the leader alone may Write / Edit a board markdown vr-ide does not own yet (no `board-<feature>.json`
+beside it, no link in the path: the first board, or one whose first import failed), and `notes-<feature>.md` is never
+judged. Names are compared case folded; an error inside the rule denies. Without that env nothing of it applies.
 
 Turned off for one machine by the user with `leader_guard: off` in `.vr-team/local.md`. No tool call may add or change
 a `leader_guard` line, and local.md is changed only with Edit / Write, whose result the guard reads. The monitor checks
@@ -433,14 +434,15 @@ NATIVE_ENV = 'AI_DEV_TEAM_NATIVE'
 NATIVE_BOARD_NAMES = ('02_tasks*.md', 'board-*.json')
 NATIVE_BOARD_REASON = (
     "vr-team guard (native mode, AI_DEV_TEAM_NATIVE=1): the task board belongs to vr-ide - `.vr-team/workspace/"
-    "board-*.json` is its store and `02_tasks*.md` its rendering, so neither is edited by hand (only the Write that "
-    "creates the first board markdown passes; run-level note lines go in `notes-<feature>.md`). Change the board "
+    "board-*.json` is its store and `02_tasks*.md` its rendering, so neither is edited by hand (only the leader "
+    "writes a board markdown vr-ide does not own yet, with no board-<feature>.json beside it; run-level note lines go "
+    "in `notes-<feature>.md`). Change the board "
     "with the mcp__vr-ide-team__ tools (board_list, board_add_task, board_update_task, board_set_status; a row "
     "reaches done only through merge_task); a refused call is read again with board_list and redone.")
 
 
 NATIVE_WS_VARS = ('$TEAM_WS', '${TEAM_WS}', '$TEAM_STATE/workspace', '${TEAM_STATE}/workspace')
-LEADING_CD = re.compile(r"^\s*cd\s+(?P<dir>[^\s;&|]+)\s*(?:&&|;)")
+LEADING_CD = re.compile(r"""^\s*cd\s+(?P<dir>"[^"]*"|'[^']*'|[^\s;&|'"]+)\s*(?:&&|;)""")
 
 
 def _native_board_path(path):
@@ -449,31 +451,42 @@ def _native_board_path(path):
     not yet expanded)."""
     for p in {path, os.path.realpath(path)} if os.path.isabs(path) else {path}:
         parent, name = os.path.split(p.rstrip('/'))
-        if not any(fnmatch.fnmatchcase(name, pat) for pat in NATIVE_BOARD_NAMES):
+        # case folded: on a case-insensitive volume (macOS) `02_Tasks.md` is the board
+        if not any(fnmatch.fnmatchcase(name.lower(), pat) for pat in NATIVE_BOARD_NAMES):
             continue
         if parent.endswith('.vr-team/workspace') or parent in NATIVE_WS_VARS:
             return True
     return False
 
 
-def _native_board_create(data, target):
-    """A Write that creates the first board markdown: the `02_tasks*.md` does not exist yet (not even as a link)
-    and vr-ide holds no `board-<feature>.json` for it, so the store will import it on the first tool call."""
-    if data.get('tool_name') != 'Write':
+def _native_board_unowned(data, target):
+    """A leader Write / Edit of a board markdown vr-ide does not own yet: no `board-<feature>.json` beside it (the
+    first board before its import, or one whose first import was refused as unparseable, so the leader can fix it;
+    a fresh checkout too, the json is git-ignored). Never through a link anywhere in the path. Once the json exists
+    the markdown is vr-ide's rendering and stays denied (a later refused re-import is the user's to clear)."""
+    if data.get('agent_id') or data.get('tool_name') not in ('Write', 'Edit', 'MultiEdit'):
+        return False
+    if os.path.realpath(target) != os.path.normpath(target):
         return False
     parent, name = os.path.split(target)
-    m = re.fullmatch(r"02_tasks(?:-([A-Za-z0-9-]+))?\.md", name)
-    if not m or os.path.lexists(target):
+    m = re.fullmatch(r"02_tasks(?:-([a-z0-9-]+))?\.md", name, flags=re.I)
+    if not m:
         return False
-    return not os.path.lexists(os.path.join(parent, f"board-{m.group(1) or 'main'}.json"))
+    json_name = f"board-{m.group(1) or 'main'}.json".lower()
+    try:
+        entries = os.listdir(parent)
+    except FileNotFoundError:
+        entries = []
+    # case folded, so a case-insensitive volume cannot hide the json behind another spelling
+    return not any(e.lower() == json_name for e in entries)
 
 
 def native_board_denied(data):
-    """Native mode only (AI_DEV_TEAM_NATIVE=1, set by vr-ide for the team leader session alone): a leader Edit /
-    Write (or a Bash write by a known form) of a rendered board file. A Write that creates the first board
-    markdown is allowed. Agents are not judged here (the env is the leader's). Without the env nothing changes;
-    an error inside denies (it runs ahead of the leader allowlist)."""
-    if os.environ.get(NATIVE_ENV) != '1' or data.get('agent_id'):
+    """Native mode only (AI_DEV_TEAM_NATIVE=1, set by vr-ide for the team leader session): an Edit / Write (or a
+    Bash write by a known form) of a rendered board file, by the leader or any agent of its process (they share its
+    env). The leader alone may write a board markdown vr-ide does not own yet (`_native_board_unowned`). Without
+    the env nothing changes; an error inside denies (it runs ahead of the leader allowlist)."""
+    if os.environ.get(NATIVE_ENV) != '1':
         return False
     try:
         tool = data.get('tool_name')
@@ -481,13 +494,15 @@ def native_board_denied(data):
             target = _tool_target(data)
             if not target or not _native_board_path(target):
                 return False
-            return not _native_board_create(data, target)
+            return not _native_board_unowned(data, target)
         if tool == 'Bash':
             command = (data.get('tool_input') or {}).get('command') or ''
             cwd = data.get('cwd') or os.getcwd()
             cd = LEADING_CD.match(command)
             if cd:
                 where = cd.group('dir')
+                if where[:1] in '"\'' and where[-1:] == where[:1]:
+                    where = where[1:-1]
                 cwd = where if where.startswith('$') else os.path.abspath(os.path.join(cwd, os.path.expanduser(where)))
             targets, _ = bash_write_targets(command)
             for t in targets:
