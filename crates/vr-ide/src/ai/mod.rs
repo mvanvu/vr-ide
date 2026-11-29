@@ -535,16 +535,19 @@ fn toggle_cmd(app: &mut App, _: CmdArgs) -> CmdResult {
 
 /// ctrl+f12: the picker in a new tab of the panel, shown with the keys.
 fn new_cmd(app: &mut App, _: CmdArgs) -> CmdResult {
+    board_tab::close(app);
     open_picker(app);
     Ok(())
 }
 
 fn next_cmd(app: &mut App, _: CmdArgs) -> CmdResult {
+    board_tab::close(app);
     step(app, true);
     Ok(())
 }
 
 fn prev_cmd(app: &mut App, _: CmdArgs) -> CmdResult {
+    board_tab::close(app);
     step(app, false);
     Ok(())
 }
@@ -571,6 +574,7 @@ fn rename_cmd(app: &mut App, _: CmdArgs) -> CmdResult {
 
 /// The active session's 'x': asks first while its program runs; on the picker, closes it.
 fn close_cmd(app: &mut App, _: CmdArgs) -> CmdResult {
+    board_tab::close(app);
     if app.ai.picker_active() {
         close_picker(app);
         return Ok(());

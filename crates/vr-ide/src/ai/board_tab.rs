@@ -42,10 +42,36 @@ pub struct BoardTab {
     /// First row drawn.
     pub scroll: usize,
     /// Data rows the last frame had room for.
-    pub(crate) page: usize,
+    pub(crate) page: std::cell::Cell<usize>,
     /// The pending `ask_user` question, as the tools gave it.
     pub ask: Option<String>,
     pub(crate) polled: Option<Instant>,
+    /// Size and mtime of the board files at the last read.
+    stamp: [Option<(u64, i64, i64)>; 2],
+    /// What the panel showed when the view opened; any other state means a command or a click
+    /// moved the panel on, and the view steps aside. `None` (tests): not anchored.
+    anchor: Option<Anchor>,
+}
+
+/// The panel state the view sits on: the active tab and the tabs there are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Anchor {
+    active: usize,
+    sessions: usize,
+    picker: bool,
+    serial: Option<u64>,
+}
+
+impl Anchor {
+    fn of(app: &App) -> Anchor {
+        let p = &app.ai;
+        Anchor {
+            active: p.active,
+            sessions: p.sessions.len(),
+            picker: p.picker.is_some(),
+            serial: p.active_session().map(|s| s.serial),
+        }
+    }
 }
 
 impl BoardTab {
@@ -57,11 +83,13 @@ impl BoardTab {
             board: None,
             error: None,
             scroll: 0,
-            page: 0,
+            page: Default::default(),
             ask: None,
             polled: None,
+            stamp: Default::default(),
+            anchor: None,
         };
-        tab.read();
+        tab.read(true);
         tab
     }
 
@@ -74,25 +102,34 @@ impl BoardTab {
             board: Some(board),
             error: None,
             scroll: 0,
-            page: 0,
+            page: Default::default(),
             ask: None,
             polled: None,
+            stamp: Default::default(),
+            anchor: None,
         }
     }
 
     /// Opens the store when there is none, else reloads it; true when what the view shows changed.
-    fn read(&mut self) -> bool {
+    fn read(&mut self, force: bool) -> bool {
         // place: local-only (the place table refuses `team.board` in a remote window)
         if self.store.is_none() {
             match BoardStore::open(&self.repo, MAIN_FEATURE, Access::ReadOnly) {
                 Ok(s) => self.store = Some(s),
                 Err(e) => return self.set(None, Some(unread(&e))),
             }
-        } else if let Some(s) = &mut self.store
-            && let Err(e) = s.reload()
-        {
-            self.store = None;
-            return self.set(None, Some(unread(&e)));
+        } else if let Some(s) = &mut self.store {
+            // Nothing to read again while neither file changed (size, mtime).
+            if !force && s.files_stamp() == self.stamp {
+                return false;
+            }
+            if let Err(e) = s.reload() {
+                self.store = None;
+                return self.set(None, Some(unread(&e)));
+            }
+        }
+        if let Some(s) = &self.store {
+            self.stamp = s.files_stamp();
         }
         let board = self.store.as_ref().and_then(|s| s.board().cloned());
         let error = board.is_none().then(|| NO_BOARD.to_string());
@@ -110,10 +147,14 @@ impl BoardTab {
         true
     }
 
+    fn stale(&self, app: &App) -> bool {
+        self.anchor.is_some_and(|a| a != Anchor::of(app))
+    }
+
     /// Moves the first drawn row by `delta`, within the board.
     pub(crate) fn scroll_by(&mut self, delta: isize) {
         let rows = self.board.as_ref().map_or(0, |b| b.rows.len());
-        let max = rows.saturating_sub(self.page.max(1));
+        let max = rows.saturating_sub(self.page.get().max(1));
         self.scroll = self.scroll.saturating_add_signed(delta).min(max);
     }
 }
@@ -124,15 +165,28 @@ pub fn show(app: &mut App) {
     super::reveal(app);
     match &mut app.ai.board {
         Some(tab) if tab.repo == repo => {
-            tab.read();
+            tab.read(true);
         }
         slot => *slot = Some(BoardTab::new(repo)),
+    }
+    let anchor = Anchor::of(app);
+    if let Some(tab) = &mut app.ai.board {
+        tab.anchor = Some(anchor);
     }
     app.dirty = true;
 }
 
+/// The view is on screen: the panel shows and has not moved on since the view opened.
 pub fn shown(app: &App) -> bool {
-    app.ai.visible && app.ai.board.is_some()
+    app.ai.visible && app.ai.board.as_ref().is_some_and(|t| !t.stale(app))
+}
+
+/// Drops a view the panel moved on from (a new session, the picker, another tab, a close, a
+/// restore): it never stays under what the panel shows now, and never takes its keys.
+pub fn sync(app: &mut App) {
+    if app.ai.board.as_ref().is_some_and(|t| t.stale(app)) {
+        close(app);
+    }
 }
 
 pub fn close(app: &mut App) {
@@ -151,6 +205,7 @@ pub fn set_ask(app: &mut App, text: Option<&str>) {
 
 /// UI tick: re-reads the board while the view is shown. True when it must be redrawn.
 pub fn poll(app: &mut App, now: Instant) -> bool {
+    sync(app);
     if !app.ai.visible {
         return false;
     }
@@ -161,12 +216,13 @@ pub fn poll(app: &mut App, now: Instant) -> bool {
         return false;
     }
     tab.polled = Some(now);
-    tab.read()
+    tab.read(false)
 }
 
 /// Keys while the view is shown: Esc closes it, the arrows, page keys and home / end scroll;
 /// every other key is taken (the session behind it is not typed into).
 pub fn handle_key(app: &mut App, key: &KeyEvent) -> bool {
+    sync(app);
     if !shown(app) {
         return false;
     }
@@ -175,7 +231,7 @@ pub fn handle_key(app: &mut App, key: &KeyEvent) -> bool {
         return true;
     }
     if let Some(tab) = &mut app.ai.board {
-        let page = tab.page.max(1) as isize;
+        let page = tab.page.get().max(1) as isize;
         match key.code {
             KeyCode::Up => tab.scroll_by(-1),
             KeyCode::Down => tab.scroll_by(1),
@@ -193,6 +249,7 @@ pub fn handle_key(app: &mut App, key: &KeyEvent) -> bool {
 /// The mouse over the view: the wheel scrolls, a click on the tab bar closes the view and is
 /// then handled as a tab click (returns false), anything else is taken.
 pub fn handle_mouse(app: &mut App, ev: &MouseEvent) -> bool {
+    sync(app);
     if !shown(app) {
         return false;
     }

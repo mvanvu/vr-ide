@@ -19,7 +19,7 @@ use crate::ui::safe_text::sanitize;
 const OWNER_MIN_WIDTH: u16 = 60;
 /// Widest owner and status columns.
 const OWNER_MAX: usize = 10;
-const STATUS_MAX: usize = 12;
+const STATUS_MAX: usize = 16;
 /// Smallest task column; under it the layout drops the owner first.
 const TASK_MIN: usize = 12;
 /// Rows the summary line needs on the screen to be worth its space.
@@ -86,7 +86,8 @@ pub struct Cols {
     pub rounds: usize,
 }
 
-pub fn columns(rows: &[Row], width: u16) -> Cols {
+/// `status` is the width of the status column, fitted by the caller to its longest shown text.
+pub fn columns(rows: &[Row], width: u16, status: usize) -> Cols {
     let longest = |f: fn(&Row) -> &str, max: usize| {
         rows.iter()
             .map(|r| width_of(&sanitize(f(r))))
@@ -95,7 +96,7 @@ pub fn columns(rows: &[Row], width: u16) -> Cols {
             .min(max)
     };
     let id = longest(|r| &r.id, 16).max(2);
-    let status = longest(|r| &r.status, STATUS_MAX).max(6);
+    let status = status.clamp(6, STATUS_MAX);
     let rounds = 2;
     let mut owner = if width >= OWNER_MIN_WIDTH {
         longest(|r| &r.owner, OWNER_MAX).max(5)
@@ -115,6 +116,15 @@ pub fn columns(rows: &[Row], width: u16) -> Cols {
         owner,
         status,
         rounds,
+    }
+}
+
+/// The status as shown: the state word in the interface language (the free note after it, such
+/// as `(round 2)`, is the rounds column's business); text no state matches is shown as written.
+fn status_text(app: &App, row: &Row) -> String {
+    match row.status_kind() {
+        Some(s) => status_label(app, s).to_string(),
+        None => sanitize(&row.status),
     }
 }
 
@@ -275,7 +285,16 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &mut App, theme: &Theme) {
         y += 1;
     }
 
-    let cols = columns(&board.rows, area.width);
+    let status_w = board
+        .rows
+        .iter()
+        .map(|r| match r.status_kind() {
+            Some(s) => width_of(status_label(app, s)),
+            None => width_of(&sanitize(&r.status)),
+        })
+        .max()
+        .unwrap_or(0);
+    let cols = columns(&board.rows, area.width, status_w);
     if y >= area.y + area.height {
         return;
     }
@@ -304,12 +323,8 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &mut App, theme: &Theme) {
 
     let room = usize::from(area.y + area.height - y.min(area.y + area.height));
     let empty = board.rows.is_empty();
-    let rows = board.rows.clone();
-    if let Some(tab) = &mut app.ai.board {
-        tab.page = room;
-        tab.scroll = tab.scroll.min(rows.len().saturating_sub(room.max(1)));
-    }
-    let scroll = app.ai.board.as_ref().map_or(0, |t| t.scroll);
+    tab.page.set(room);
+    let scroll = tab.scroll.min(board.rows.len().saturating_sub(room.max(1)));
     if empty && room > 0 {
         line(
             buf,
@@ -321,8 +336,9 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &mut App, theme: &Theme) {
         );
         return;
     }
-    for row in rows.iter().skip(scroll).take(room) {
-        draw_row(buf, area.x, y, w, &cols, row, theme, base);
+    for row in board.rows.iter().skip(scroll).take(room) {
+        let status = status_text(app, row);
+        draw_row(buf, area.x, y, w, &cols, row, &status, theme, base);
         y += 1;
     }
 }
@@ -354,6 +370,7 @@ fn draw_row(
     w: usize,
     cols: &Cols,
     row: &Row,
+    status: &str,
     theme: &Theme,
     base: Style,
 ) {
@@ -379,7 +396,7 @@ fn draw_row(
     if cols.owner > 0 {
         put(sanitize(&row.owner), cols.owner, theme.dim);
     }
-    put(sanitize(&row.status), cols.status, status_style(row, theme));
+    put(status.to_string(), cols.status, status_style(row, theme));
     let rounds = if row.rounds == 0 {
         String::new()
     } else {

@@ -471,6 +471,20 @@ impl BoardStore {
         self.state.as_ref()?.pids.get(id)
     }
 
+    /// Size and modification time of the markdown and JSON board files (`None`: missing or not
+    /// readable), to tell cheaply whether a reload could find anything new.
+    pub fn files_stamp(&self) -> [Option<(u64, i64, i64)>; 2] {
+        let stat = |name: &str| {
+            let st = rustix::fs::statat(&self.ws, name, AtFlags::SYMLINK_NOFOLLOW).ok()?;
+            Some((
+                st.st_size as u64,
+                st.st_mtime as i64,
+                st.st_mtime_nsec as i64,
+            ))
+        };
+        [stat(&self.md_name), stat(&self.json_name)]
+    }
+
     /// Repo-relative path of the markdown board.
     pub fn markdown_path(&self) -> PathBuf {
         Path::new(self.team_name)

@@ -235,8 +235,8 @@ fn orch_board_command_opens_the_view_in_a_local_window() {
 #[test]
 fn orch_board_columns_drop_the_owner_when_narrow() {
     let rows = fixture().rows;
-    assert!(crate::ui::orch_board::columns(&rows, 120).owner > 0);
-    let narrow = crate::ui::orch_board::columns(&rows, 40);
+    assert!(crate::ui::orch_board::columns(&rows, 120, 11).owner > 0);
+    let narrow = crate::ui::orch_board::columns(&rows, 40, 11);
     assert_eq!(narrow.owner, 0);
     assert!(narrow.task >= 12);
 }
@@ -281,4 +281,99 @@ fn orch_board_vr_team_wins_over_the_legacy_folder() {
     app.ai.visible = true;
     board_tab::show(&mut app);
     assert_eq!(first_task(&app), "first");
+}
+
+fn fake_session(app: &mut App, tool: &str) {
+    use crate::ai::AiSession;
+    use crate::ai::spawn::StartMode;
+    use crate::commands::terminal::TermTab;
+    use vr_term::{Grid, TermStatus};
+    app.ai.sessions.push(AiSession::new(
+        TermTab::fake(Grid::default(), tool, TermStatus::Running),
+        tool,
+        None,
+        PathBuf::from(ROOT),
+        StartMode::New,
+    ));
+}
+
+fn open_board(app: &mut App, dir: &Path) {
+    let _ = dir;
+    app.ai.visible = true;
+    board_tab::show(app);
+    assert!(board_tab::shown(app));
+}
+
+#[test]
+fn orch_board_steps_aside_for_ai_new_and_the_picker_gets_its_keys() {
+    let dir = repo_with_board(SMALL);
+    let (mut app, _) = test_app(dir.path());
+    fake_session(&mut app, "claude");
+    open_board(&mut app, dir.path());
+    assert!(app.run_command("ai.new", crate::commands::CmdArgs::None));
+    assert!(app.ai.board.is_none());
+    assert!(app.ai.picker_active());
+    // The picker is drawn, not the board.
+    let shown = text(&screen(&mut app, 120, 40));
+    assert!(!shown.contains("Team board"), "{shown}");
+}
+
+#[test]
+fn orch_board_steps_aside_for_next_and_previous_tab() {
+    for cmd in ["ai.next", "ai.prev"] {
+        let dir = repo_with_board(SMALL);
+        let (mut app, _) = test_app(dir.path());
+        fake_session(&mut app, "claude");
+        fake_session(&mut app, "codex");
+        open_board(&mut app, dir.path());
+        assert!(app.run_command(cmd, crate::commands::CmdArgs::None));
+        assert!(app.ai.board.is_none(), "{cmd}");
+    }
+}
+
+#[test]
+fn orch_board_steps_aside_when_the_panel_moves_on_by_any_other_path() {
+    let dir = repo_with_board(SMALL);
+    let (mut app, _) = test_app(dir.path());
+    fake_session(&mut app, "claude");
+    fake_session(&mut app, "codex");
+    open_board(&mut app, dir.path());
+    // A tab-bar click, a switch or a restore changes the active tab without a command.
+    app.ai.active = 1;
+    assert!(!board_tab::shown(&app));
+    let t = screen(&mut app, 120, 40);
+    assert!(app.ai.board.is_none());
+    assert!(!text(&t).contains("Team board"));
+    // The next key is the session's, not swallowed.
+    open_board(&mut app, dir.path());
+    crate::ai::open_picker(&mut app);
+    assert!(!board_tab::shown(&app));
+    board_tab::sync(&mut app);
+    assert!(app.ai.board.is_none());
+    assert!(app.ai.picker_active());
+}
+
+#[test]
+fn orch_board_status_column_fits_the_state_word_not_the_note() {
+    let mut b = fixture();
+    b.rows.truncate(1);
+    b.rows[0].status = "in progress (R1, R3, round 2)".into();
+    let mut app = app_with(b, "dark");
+    let shown = text(&screen(&mut app, 120, 40));
+    assert!(shown.contains("in progress"), "{shown}");
+    assert!(!shown.contains("(R1"), "{shown}");
+}
+
+#[test]
+fn orch_board_poll_skips_the_read_while_the_files_are_unchanged() {
+    let dir = repo_with_board(SMALL);
+    let (mut app, _) = test_app(dir.path());
+    app.ai.visible = true;
+    board_tab::show(&mut app);
+    let t0 = Instant::now();
+    assert!(!board_tab::poll(&mut app, t0));
+    // A change in size is seen at the next due poll.
+    let md = dir.path().join(".ai-dev-team/workspace/02_tasks.md");
+    std::fs::write(&md, format!("{SMALL}| A2 | second | fe | done | 1 |\n")).unwrap();
+    assert!(board_tab::poll(&mut app, t0 + Duration::from_secs(2)));
 }
