@@ -39,6 +39,7 @@
 //! read for its sign-in screen and never gets the continue prompt: the notice says to type.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use super::accounts::AccountLock;
@@ -60,6 +61,25 @@ pub const SWITCH_WINDOW: Duration = Duration::from_secs(30 * 60);
 pub const SETTLE: Duration = Duration::from_secs(60);
 /// Follows the tab's label while auto-switch is off for a session that could switch.
 pub const OFF_MARK: &str = " ⊘";
+/// How long after a known reset a session waiting for it goes on (D90): claude shows the reset
+/// rounded to the minute.
+pub const RESET_MARGIN: Duration = Duration::from_secs(30);
+
+#[cfg(test)]
+thread_local! {
+    /// Seconds a test has moved the wall clock on (a machine that slept).
+    pub(crate) static WALL_SKEW: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
+}
+
+/// The wall clock (unix seconds). A wait for a reset is measured against it: it goes on while
+/// the machine sleeps, which the loop's clock does not.
+fn wall() -> i64 {
+    #[cfg(test)]
+    let skew = WALL_SKEW.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    let skew = 0;
+    usage::now_secs().saturating_add(skew)
+}
 
 /// What a session keeps for its switches.
 #[derive(Default)]
@@ -69,17 +89,71 @@ pub(crate) struct State {
     /// A key, paste or mouse report reached the session since its limit event.
     pub(crate) typed: bool,
     pending: Option<Pending>,
-    /// When a switch started a run in this tab (SEC-29).
+    /// When a switch started a run in this tab, or typed the continue prompt into the live
+    /// run at its reset (D90): both count towards the cap (SEC-29).
     times: Vec<Instant>,
+    /// The latest of `times` is such a continue prompt: no account was changed for it.
+    continued: bool,
     /// The run in the tab was started by id and has not reported yet: whether the tool found
     /// that conversation is not known.
     pub(crate) unconfirmed: bool,
+    /// Every account was limited at the last limit event: the session goes on by itself at
+    /// the earliest known reset (D90). Kept in memory only: an app restart forgets it.
+    wait: Option<Wait>,
+}
+
+/// A session waiting for the earliest known reset of its accounts (D90).
+struct Wait {
+    /// The reset plus [`RESET_MARGIN`], on the loop's clock: when the wait ends should the
+    /// wall clock, which it is measured against, have been set back meanwhile.
+    at: Instant,
+    /// The account whose reset it is: the session's own (the live run is continued) or another
+    /// one (the conversation is resumed there by id, as a switch does).
+    to: Option<String>,
+    /// The limited run: another run in the tab ends the wait.
+    pid: Option<u32>,
+    /// The reset waited for (unix seconds).
+    reset: i64,
 }
 
 impl State {
+    /// The run met a limit again after the continue prompt typed at its reset (D90): the
+    /// event is new and has not been acted on.
+    pub(crate) fn new_event(&mut self) {
+        self.handled = false;
+    }
+
     /// A switch is under way: the tab's run is being replaced.
     pub(crate) fn busy(&self) -> bool {
         self.pending.is_some()
+    }
+
+    /// Busy answers the copy check of a team tab's switch has had so far; `None` when the
+    /// switch does not wait for a check.
+    #[cfg(test)]
+    pub(crate) fn ensure_tries(&self) -> Option<u8> {
+        match self.pending.as_ref().map(|p| &p.phase) {
+            Some(Phase::Ensuring { tries, .. }) => Some(*tries),
+            _ => None,
+        }
+    }
+
+    /// The session waits for a reset to go on by itself (D90).
+    #[cfg(test)]
+    pub(crate) fn waiting(&self) -> bool {
+        self.wait.is_some()
+    }
+
+    /// The reset the session waits for (unix seconds).
+    #[cfg(test)]
+    pub(crate) fn waits_until(&self) -> Option<i64> {
+        self.wait.as_ref().map(|w| w.reset)
+    }
+
+    /// A switch started a run in this tab at `at` (SEC-29).
+    #[cfg(test)]
+    pub(crate) fn count_start(&mut self, at: Instant) {
+        self.times.push(at);
     }
 
     /// The old run is being ended (its limit event is the one being handled).
@@ -87,7 +161,7 @@ impl State {
         matches!(
             self.pending,
             Some(Pending {
-                phase: Phase::Ending { .. },
+                phase: Phase::Ending { .. } | Phase::Ensuring { .. },
                 ..
             })
         )
@@ -100,14 +174,39 @@ struct Pending {
     from: Option<String>,
     /// Until when that account is limited, when known.
     until: Option<i64>,
-    /// The conversation, a canonical UUID.
-    id: String,
+    /// The conversation, a canonical UUID; `None` when the switch cannot take its conversation
+    /// along, whether chosen by hand (D65) or made by itself at a limit (AC-20): the id is not
+    /// known, or one of the two histories is not the shared one. The new run then starts a new
+    /// conversation.
+    id: Option<String>,
+    /// The target's history is the shared one.
+    shared: bool,
+    /// Chosen by hand in the tab menu (D14): no other account is tried, nothing is typed into
+    /// the new run and the start does not count towards [`SWITCH_MAX`].
+    manual: bool,
+    /// The wait for the session's own reset ended (D90): nothing was started, the live run is
+    /// given the continue prompt.
+    here: bool,
     /// Accounts already used or refused for this limit event, the first one included.
     tried: Vec<Option<String>>,
     /// Why each account passed over for this event was not taken, for the notice when none is
     /// left.
     skipped: Vec<(Option<String>, Skip)>,
     phase: Phase,
+}
+
+impl Pending {
+    /// Its phase, moved out to be acted on; the switch sets the next one (or ends).
+    fn take_phase(&mut self) -> Phase {
+        std::mem::replace(
+            &mut self.phase,
+            Phase::Ensuring {
+                to: None,
+                lock: None,
+                tries: 0,
+            },
+        )
+    }
 }
 
 /// Why an account was not switched to.
@@ -154,6 +253,14 @@ enum Phase {
         since: Instant,
         killed: Option<Instant>,
     },
+    /// The old run of a team tab has exited; `to` (held by `lock`) starts once the team's copy
+    /// is checked, off the UI thread ([`super::team_start::check`], [`ensured`]). `tries`: the
+    /// busy answers it has had so far.
+    Ensuring {
+        to: Option<String>,
+        lock: Option<AccountLock>,
+        tries: u8,
+    },
     /// The new run (`pid`) is starting; `read`: the output its screen was last read after.
     Starting {
         pid: Option<u32>,
@@ -162,8 +269,8 @@ enum Phase {
     },
 }
 
-/// The account to try after `current`: the default one (`None`) then `all` in their order,
-/// starting after `current` and wrapping; never `current`, one in `tried`, one not known to
+/// The account to try after `current`: the named accounts `all` in their order, starting after
+/// `current` and wrapping; never the default one, `current`, one in `tried`, one not known to
 /// work, or one limited beyond `now` (unix seconds). Whether its history is shared is checked
 /// when it is taken ([`on_limit`]), with its hold.
 pub fn next_account(
@@ -180,15 +287,18 @@ pub fn next_account(
         .find(|cand| known_usable(state, tool, cand.as_deref(), now).is_ok())
 }
 
-/// Every account but `current`, in the picker's order (the default one, then `all`) starting
-/// after `current` and wrapping.
+/// Every named account but `current`, in the picker's order, starting after `current` and
+/// wrapping.
 fn order_after(current: Option<&str>, all: &[String]) -> Vec<Option<String>> {
-    let order: Vec<Option<&str>> = std::iter::once(None)
-        .chain(all.iter().map(|a| Some(a.as_str())))
-        .collect();
-    let at = order.iter().position(|a| *a == current).unwrap_or(0);
-    (1..=order.len())
-        .map(|k| order[(at + k) % order.len()])
+    // The tool's own config is never a target (D63, A1): it is the account first signed in
+    // to, not one the user picked. A `current` not among them starts the order at the top.
+    let order: Vec<Option<&str>> = all.iter().map(|a| Some(a.as_str())).collect();
+    let start = order
+        .iter()
+        .position(|a| *a == current)
+        .map_or(0, |at| at + 1);
+    (0..order.len())
+        .map(|k| order[(start + k) % order.len()])
         .filter(|cand| *cand != current)
         .map(|cand| cand.map(str::to_string))
         .collect()
@@ -303,6 +413,9 @@ pub(crate) fn tick(app: &mut App, now: Instant) -> bool {
             changed = true;
             continue;
         }
+        if app.ai.sessions[i].switch.wait.is_some() {
+            changed |= wait_over(app, i, now);
+        }
         if app.ai.sessions[i].switch.pending.is_some() {
             changed |= advance(app, i, now);
         }
@@ -310,61 +423,104 @@ pub(crate) fn tick(app: &mut App, now: Instant) -> bool {
     changed
 }
 
-/// Session `i` hit its limit (a new event): with auto-switch on, a known id and a usable next
-/// account, its run is hung up and the switch begins; else a notice says why not, where the
-/// limit notice does not already.
+/// Session `i` hit its limit (a new event): with auto-switch on and a usable next account, its
+/// run is hung up and the switch begins, on the same conversation by id when the id is known and
+/// the history shared, else on a new conversation (AC-20; never the continue arguments, SEC-31);
+/// with every account limited, the session waits for the earliest known reset (D90); else a
+/// notice says why not, where the limit notice does not already.
 pub fn on_limit(app: &mut App, i: usize, now: Instant) {
     let Some(s) = app.ai.sessions.get_mut(i) else {
         return;
     };
-    // A session without the shared history has nothing to resume elsewhere (its start said so).
+    // A new event replaces an earlier wait.
+    s.switch.wait = None;
     if !s.auto_switch
         || s.switch.pending.is_some()
         || !s.running()
-        || !s.shared
         || spawn::resume_words(&s.tool).is_none()
     {
         return;
     }
-    let tool = s.tool.clone();
-    let from = s.account.clone();
-    let who = usage::account_name(&tool, from.as_deref());
-    let recent = s
-        .switch
-        .times
-        .last()
-        .is_some_and(|t| now.saturating_duration_since(*t) < SETTLE);
+    let who = usage::account_name(&s.tool, s.account.as_deref());
+    // A run continued on its own account was not switched: its next limit moves on as usual.
+    let recent = !s.switch.continued
+        && s.switch
+            .times
+            .last()
+            .is_some_and(|t| now.saturating_duration_since(*t) < SETTLE);
     if recent && !s.limit_watch.works_marked {
         app.warn(format!(
             "{who} hit its limit right after the switch; not switching again"
         ));
+        // No second switch at once (SEC-29), but the session is not left stuck either: it
+        // waits for the earliest known reset (D90, D94), which cannot loop faster than the
+        // resets do. The account may have been limited outside vr-ide (A4a review).
+        wait_after_settle(app, i, now, wall());
         return;
     }
-    let Some(id) = s.session_id().map(str::to_string) else {
-        // A warning, so it stays after the limit warning it follows from.
-        app.warn(format!(
-            "{who}: session id not known; not switching accounts"
-        ));
+    move_on(app, i, now, wall());
+}
+
+/// The limit of `account` as recorded (written or not yet), unless it is a guess, which is not
+/// named as the time the account is limited until.
+fn known_until(app: &App, tool: &str, account: Option<&str>) -> Option<i64> {
+    app.ai
+        .state_dir
+        .as_deref()
+        .zip(limits::state_key(tool, account))
+        .and_then(|(state, key)| {
+            let a = *app.ai.state_writes.load(state).get(&key)?;
+            a.limited_until.filter(|_| !a.guessed)
+        })
+}
+
+/// Session `i` hit its limit within [`SETTLE`] of a switch: nothing is switched to now, but
+/// with a reset ahead known for its own account or for another one passed over for its limit,
+/// it waits for the earliest one as [`wait_or_notice`] does, then goes on there. Without one
+/// the warning already given stays the only notice.
+fn wait_after_settle(app: &mut App, i: usize, now: Instant, secs: i64) {
+    let Some(state) = app.ai.state_dir.clone() else {
         return;
     };
+    let s = &app.ai.sessions[i];
+    let (tool, here) = (s.tool.clone(), s.account.clone());
+    let until = known_until(app, &tool, here.as_deref());
+    let known = app.ai.state_writes.load(&state);
+    // Only read, never held: no switch starts here.
+    let skipped: Vec<(Option<String>, Skip)> =
+        order_after(here.as_deref(), &accounts::for_tool(&state, &tool))
+            .into_iter()
+            .filter_map(|a| {
+                known_usable(&known, &tool, a.as_deref(), secs)
+                    .err()
+                    .map(|why| (a, why))
+            })
+            .collect();
+    if let Some((t, to)) = soonest_reset(app, i, until, &skipped, secs) {
+        // An account not passed over may be free: the notice does not say none is.
+        start_wait(app, i, t, to, now, secs, WaitNotice::AfterSwitch);
+    }
+}
+
+/// Session `i` leaves its account: the next usable one takes over (its run hung up first), or,
+/// with none left, it waits for the earliest known reset (D90) or a notice says why not.
+fn move_on(app: &mut App, i: usize, now: Instant, secs: i64) {
+    let s = &mut app.ai.sessions[i];
+    let tool = s.tool.clone();
+    let from = s.account.clone();
+    // Without the id, or without the shared history (its start said so), the conversation
+    // cannot go along: the next account still takes over, on a new one (AC-20).
+    let id = s.session_id().filter(|_| s.shared).map(str::to_string);
     if !room(s, now) {
         turn_off(app, i);
         return;
     }
-    // A guessed reset is not named as the time the account is limited until.
-    let until = app
-        .ai
-        .state_dir
-        .as_deref()
-        .zip(limits::state_key(&tool, from.as_deref()))
-        .and_then(|(state, key)| {
-            let a = *app.ai.state_writes.load(state).get(&key)?;
-            a.limited_until.filter(|_| !a.guessed)
-        });
+    let until = known_until(app, &tool, from.as_deref());
     let mut tried = vec![from.clone()];
     let mut skipped = Vec::new();
-    let Some((to, lock)) = choose(app, &tool, from.as_deref(), &mut tried, &mut skipped) else {
-        none_left(app, &tool, &skipped);
+    let Some((to, lock)) = choose(app, &tool, from.as_deref(), &mut tried, &mut skipped, secs)
+    else {
+        wait_or_notice(app, i, until, &skipped, now, secs);
         return;
     };
     let s = &mut app.ai.sessions[i];
@@ -373,6 +529,9 @@ pub fn on_limit(app: &mut App, i: usize, now: Instant) {
         from,
         until,
         id,
+        shared: true,
+        manual: false,
+        here: false,
         tried,
         skipped,
         phase: Phase::Ending {
@@ -382,6 +541,191 @@ pub fn on_limit(app: &mut App, i: usize, now: Instant) {
             killed: None,
         },
     });
+}
+
+/// No account to switch to (D90): when every other account was passed over for its limit, or
+/// as busy (D94), and a reset ahead is known, of the session's own account (`until`, to the
+/// second when its report has it) or of another one, the session waits for the earliest one
+/// and the notice says when and where it goes on (in the language in use; with an account
+/// passed over as busy it does not call every account limited); else the notice of
+/// [`none_left`]. A guessed
+/// reset is never waited for; an account passed over for another reason (never used, not
+/// shared, not ready, not logged in) leaves the session to the user.
+fn wait_or_notice(
+    app: &mut App,
+    i: usize,
+    until: Option<i64>,
+    skipped: &[(Option<String>, Skip)],
+    now: Instant,
+    secs: i64,
+) {
+    let Some((t, to)) = soonest_reset(app, i, until, skipped, secs) else {
+        let tool = app.ai.sessions[i].tool.clone();
+        none_left(app, &tool, skipped);
+        return;
+    };
+    // An account passed over as busy is not limited: the notice must not say all of them are.
+    let busy = skipped.iter().any(|(_, why)| matches!(why, Skip::Busy));
+    let key = if busy {
+        WaitNotice::NoneFree
+    } else {
+        WaitNotice::AllLimited
+    };
+    start_wait(app, i, t, to, now, secs, key);
+}
+
+/// The reset [`wait_or_notice`] waits for, with the account it goes on with: the earliest one
+/// ahead of `secs` among the session's own (`until`) and the accounts passed over for a known
+/// limit; none when another account was passed over for a reason other than a limit or busy,
+/// or the tool has no named accounts.
+fn soonest_reset(
+    app: &App,
+    i: usize,
+    until: Option<i64>,
+    skipped: &[(Option<String>, Skip)],
+    secs: i64,
+) -> Option<(i64, Option<String>)> {
+    let s = &app.ai.sessions[i];
+    let named = app
+        .ai
+        .state_dir
+        .as_deref()
+        .is_some_and(|state| !accounts::for_tool(state, &s.tool).is_empty());
+    let all = skipped
+        .iter()
+        .all(|(_, why)| matches!(why, Skip::Limited(_) | Skip::Busy));
+    if !(named && all) {
+        return None;
+    }
+    until
+        .map(|t| (exact(t, s.usage.as_ref()), s.account.clone()))
+        .into_iter()
+        .chain(skipped.iter().filter_map(|(a, why)| match why {
+            Skip::Limited(Some(t)) => Some((*t, a.clone())),
+            _ => None,
+        }))
+        .filter(|(t, _)| *t > secs)
+        .min_by_key(|(t, _)| *t)
+}
+
+/// Session `i` waits until `t` (unix seconds), then goes on with account `to`; the notice
+/// `notice` (with the tool, the time and the account) says so.
+fn start_wait(
+    app: &mut App,
+    i: usize,
+    t: i64,
+    to: Option<String>,
+    now: Instant,
+    secs: i64,
+    notice: WaitNotice,
+) {
+    let s = &mut app.ai.sessions[i];
+    let tool = s.tool.clone();
+    let left = Duration::from_secs(u64::try_from(t - secs).unwrap_or(0));
+    s.switch.wait = Some(Wait {
+        at: now + left + RESET_MARGIN,
+        to: to.clone(),
+        pid: s.tab.pid(),
+        reset: t,
+    });
+    let when = usage::reset_clock(t, secs, Zone::local());
+    let account = usage::account_name(&tool, to.as_deref());
+    let args: [(&str, &dyn std::fmt::Display); 3] =
+        [("tool", &tool), ("when", &when), ("account", &account)];
+    let text = match notice {
+        WaitNotice::AllLimited => app.tf("ai_switch.wait_all_limited", &args),
+        WaitNotice::NoneFree => app.tf("ai_switch.wait_none_free", &args),
+        WaitNotice::AfterSwitch => app.tf("ai_switch.wait_after_switch", &args),
+    };
+    app.warn(text);
+}
+
+/// What the notice of a wait for a reset says besides when and where it goes on.
+#[derive(Clone, Copy)]
+enum WaitNotice {
+    /// Every other account was passed over for its limit.
+    AllLimited,
+    /// Another account was passed over as busy (D94): not all of them are limited.
+    NoneFree,
+    /// A limit right after a switch (SEC-29): accounts not looked at may be free.
+    AfterSwitch,
+}
+
+/// The reset `shown` on the tool's screen, to the second: the report of the same run has the
+/// window's reset exactly, where the screen rounds it to the minute. `shown` itself when no
+/// window of the report resets within a minute of it.
+pub(crate) fn exact(shown: i64, report: Option<&usage::Usage>) -> i64 {
+    report
+        .into_iter()
+        .flat_map(|u| [u.five_hour, u.seven_day])
+        .flatten()
+        .filter_map(|w| w.resets_at)
+        .filter(|t| (t - shown).abs() < 60)
+        .max()
+        .unwrap_or(shown)
+}
+
+/// The wait of session `i` (D90): ended by any input to the session, another run in the tab,
+/// a switch under way or auto-switch turned off; once the wall clock is past the reset by
+/// [`RESET_MARGIN`] (or the loop's clock has counted that long, should the wall clock have been
+/// set back) the session goes on, on its own
+/// account (the live run gets the continue prompt) or on another one (resumed by id, as a
+/// switch does). True when something changed on screen.
+fn wait_over(app: &mut App, i: usize, now: Instant) -> bool {
+    let s = &mut app.ai.sessions[i];
+    let Some(w) = &s.switch.wait else {
+        return false;
+    };
+    if s.switch.typed
+        || s.switch.pending.is_some()
+        || !s.auto_switch
+        || !s.running()
+        || s.tab.pid() != w.pid
+    {
+        s.switch.wait = None;
+        return false;
+    }
+    let margin = i64::try_from(RESET_MARGIN.as_secs()).unwrap_or(0);
+    if wall() < w.reset.saturating_add(margin) && now < w.at {
+        return false;
+    }
+    let Some(w) = s.switch.wait.take() else {
+        return false;
+    };
+    if w.to != s.account {
+        // Its reset has passed, by the loop's clock if not by the wall clock: a limit ending
+        // by then is over.
+        move_on(app, i, now, wall().max(w.reset));
+        return true;
+    }
+    // The session's own account has room again: the live run goes on. claude's limit dialog,
+    // still open, is closed first (`Esc to cancel`); the prompt is typed once the input box
+    // shows, as after a switch.
+    let grid = s.tab.grid_now();
+    let rows: Vec<String> = (0..grid.rows).map(|r| grid.row_text(r)).collect();
+    let rows: Vec<&str> = rows.iter().map(String::as_str).collect();
+    if limits::limit_dialog(&rows).is_some() {
+        // A write error shows as the run's exit; the wait for the box then ends.
+        let _ = s.tab.write(b"\x1b");
+    }
+    let who = usage::account_name(&s.tool, s.account.as_deref());
+    s.switch.pending = Some(Pending {
+        from: s.account.clone(),
+        until: None,
+        id: s.session_id().map(str::to_string),
+        shared: s.shared,
+        manual: false,
+        here: true,
+        tried: Vec::new(),
+        skipped: Vec::new(),
+        phase: Phase::Starting {
+            pid: w.pid,
+            since: now,
+            read: None,
+        },
+    });
+    app.warn(format!("{who}: its limit has reset; continuing"));
+    true
 }
 
 /// Another start by a switch fits the session's window (SEC-29).
@@ -412,12 +756,12 @@ fn choose(
     current: Option<&str>,
     tried: &mut Vec<Option<String>>,
     skipped: &mut Vec<(Option<String>, Skip)>,
+    now: i64,
 ) -> Option<(Option<String>, Option<AccountLock>)> {
     let state = app.ai.state_dir.clone()?;
     let all = accounts::for_tool(&state, tool);
     // With the records not written yet (D90): a limit seen while the lock was busy counts.
     let known = app.ai.state_writes.load(&state);
-    let now = usage::now_secs();
     for cand in order_after(current, &all) {
         if tried.contains(&cand) {
             continue;
@@ -427,24 +771,108 @@ fn choose(
             skipped.push((cand, why));
             continue;
         }
-        // The link first: making it needs the account to itself (as a session start does).
-        if !super::share_history(app, tool, cand.as_deref()) {
-            skipped.push((cand, Skip::NotShared));
-            continue;
+        match take(app, &state, tool, cand.as_deref()) {
+            Ok(lock) => return Some((cand, lock)),
+            Err(why) => skipped.push((cand, why)),
         }
-        let Some(name) = cand.as_deref() else {
-            return Some((None, None));
-        };
-        let Ok(lock) = accounts::hold(&state, name) else {
-            skipped.push((cand, Skip::Busy));
-            continue;
-        };
-        if accounts::ready(Some(&state), tool, name).is_ok() {
-            return Some((cand, Some(lock)));
-        }
-        skipped.push((cand, Skip::NotReady));
     }
     None
+}
+
+/// The checks every switch target passes before the run it replaces is touched (SEC-28): its
+/// history is the shared one, its hold is taken, its folder passes the account checks. The
+/// default account needs no hold.
+fn take(
+    app: &mut App,
+    state: &std::path::Path,
+    tool: &str,
+    account: Option<&str>,
+) -> Result<Option<AccountLock>, Skip> {
+    // The link first: making it needs the account to itself (as a session start does).
+    if !super::share_history(app, tool, account) {
+        return Err(Skip::NotShared);
+    }
+    let Some(name) = account else {
+        return Ok(None);
+    };
+    let lock = accounts::hold(state, name).map_err(|_| Skip::Busy)?;
+    accounts::ready(Some(state), tool, name).map_err(|_| Skip::NotReady)?;
+    Ok(Some(lock))
+}
+
+/// AC-12, D65: session `i` moves to account `to`, chosen in its tab menu, at once (busy or
+/// not, nothing is asked), through the steps of an automatic switch: the target is checked and
+/// held before the old run is touched, the old run is hung up and must have ended (killed after
+/// [`END_WAIT`]) before the new one starts in the same tab. The conversation goes along (by id)
+/// when the tool resumes by id, the id is known and both histories are the shared one; else
+/// the new run starts a new conversation (never the continue arguments, which would pick the
+/// folder's latest conversation of any tab and account) and a notice says the old one stays
+/// on the account left. No other account is tried, nothing is typed into the new run, and
+/// auto-switch's own count is left alone. An exited session starts on `to` at once.
+pub fn to_account(app: &mut App, i: usize, to: Option<String>, now: Instant) -> Result<(), String> {
+    let s = app.ai.sessions.get(i).ok_or("the session is gone")?;
+    let (tool, from) = (s.tool.clone(), s.account.clone());
+    let who = usage::account_name(&tool, from.as_deref());
+    let target = usage::account_name(&tool, to.as_deref());
+    if to == from {
+        return Ok(());
+    }
+    if s.switch.busy() {
+        return Err(format!("{who}: an account switch is under way"));
+    }
+    if accounts::var_for(&tool).is_none() {
+        return Err(format!("{tool} has no accounts"));
+    }
+    let id = s
+        .session_id()
+        .filter(|_| s.shared && spawn::resume_words(&tool).is_some())
+        .map(str::to_string);
+    let state = app.ai.state_dir.clone().ok_or("account folder missing")?;
+    if let Some(name) = &to
+        && !accounts::for_tool(&state, &tool).contains(name)
+    {
+        return Err(format!("{target}: no such account"));
+    }
+    // The link first: making it needs the account to itself (as a session start does). An
+    // unshared target still runs, on a new conversation (D65).
+    let shared = super::share_history(app, &tool, to.as_deref());
+    let id = id.filter(|_| shared);
+    let lock = match &to {
+        None => None,
+        Some(name) => {
+            let held = accounts::hold(&state, name).map_err(|_| Skip::Busy);
+            let lock = held.and_then(|lock| {
+                accounts::ready(Some(&state), &tool, name)
+                    .map(|_| lock)
+                    .map_err(|_| Skip::NotReady)
+            });
+            Some(lock.map_err(|why| format!("{target}: {}", why.text(usage::now_secs())))?)
+        }
+    };
+    let s = &mut app.ai.sessions[i];
+    if s.running() {
+        s.tab.hang_up();
+    }
+    s.switch.pending = Some(Pending {
+        from: from.clone(),
+        until: None,
+        id,
+        shared,
+        manual: true,
+        here: false,
+        tried: vec![from, to.clone()],
+        skipped: Vec::new(),
+        phase: Phase::Ending {
+            to,
+            lock,
+            since: now,
+            killed: None,
+        },
+    });
+    // An exited run has nothing to end: the new one starts now.
+    advance(app, i, now);
+    app.dirty = true;
+    Ok(())
 }
 
 /// No account to switch to: why, per account (see [`none_left_text`]). A tool with only its
@@ -495,16 +923,115 @@ fn start(app: &mut App, i: usize, now: Instant) {
     let Some(mut p) = s.switch.pending.take() else {
         return;
     };
-    let Phase::Ending { to, lock, .. } = p.phase else {
+    let Phase::Ending { to, lock, .. } = p.take_phase() else {
         return;
     };
+    if !s.team {
+        run(app, i, now, p, to, lock, spawn::Kind::Ordinary);
+        return;
+    }
+    // A team tab stays one on the next account (AC-T3): its copy is checked first.
+    let serial = s.serial;
+    p.phase = Phase::Ensuring { to, lock, tries: 0 };
+    s.switch.pending = Some(p);
+    if let Err(e) = super::team_start::check(app, super::team_start::Then::Switch { serial }) {
+        ensured(app, serial, now, Err(e), false);
+    }
+}
+
+/// The copy check for the switch of team tab `serial` answered: the run on the next account
+/// starts on that copy, or the switch fails with the check's notice and both holds go, as for
+/// any start that fails. A tab closed meanwhile, or whose switch was dropped, is left alone.
+/// A `busy` answer is passing (another vr-ide's cleanup holds the team lock) and the switch
+/// usually runs while the user is away: the check runs once more with both holds kept, as a
+/// restored team tab's does ([`super::restore::BUSY_TRIES`]); only the last busy answer fails.
+pub(crate) fn ensured(
+    app: &mut App,
+    serial: u64,
+    now: Instant,
+    dir: Result<&Path, String>,
+    busy: bool,
+) {
+    let Some(i) = app.ai.sessions.iter().position(|s| s.serial == serial) else {
+        return;
+    };
+    let s = &mut app.ai.sessions[i];
+    let Some(mut p) = s.switch.pending.take() else {
+        return;
+    };
+    if !matches!(p.phase, Phase::Ensuring { .. }) {
+        // Another phase is not this check's: it stays as it was.
+        s.switch.pending = Some(p);
+        return;
+    }
+    let Phase::Ensuring { to, lock, tries } = p.take_phase() else {
+        return;
+    };
+    match dir {
+        Ok(dir) => run(
+            app,
+            i,
+            now,
+            p,
+            to,
+            lock,
+            spawn::Kind::Team { plugin_dir: dir },
+        ),
+        Err(_) if busy && tries + 1 < super::restore::BUSY_TRIES => {
+            p.phase = Phase::Ensuring {
+                to,
+                lock,
+                tries: tries + 1,
+            };
+            s.switch.pending = Some(p);
+            let then = super::team_start::Then::Switch { serial };
+            if let Err(e) = super::team_start::check(app, then) {
+                ensured(app, serial, now, Err(e), false);
+            }
+        }
+        Err(e) => {
+            s.account_lock = None;
+            drop(lock);
+            let target = usage::account_name(&s.tool, to.as_deref());
+            let text = if busy {
+                app.tf("team.switch_busy", &[("target", &target)])
+            } else {
+                format!("AI: switch to {target} failed: {e}")
+            };
+            app.error(text);
+            app.dirty = true;
+        }
+    }
+}
+
+/// The run on `to` goes into the tab of session `i` as `kind`, on the conversation of `p`.
+fn run(
+    app: &mut App,
+    i: usize,
+    now: Instant,
+    mut p: Pending,
+    to: Option<String>,
+    lock: Option<AccountLock>,
+    kind: spawn::Kind<'_>,
+) {
+    let s = &mut app.ai.sessions[i];
     let (tool_name, root) = (s.tool.clone(), s.root.clone());
     // The tracker goes on with the new run (the old one's exit paused it).
     if let Some(c) = &s.changes {
         c.resume();
     }
+    let id = p.id.clone();
     let started = super::find_tool(app, &tool_name).and_then(|tool| {
-        super::start_program(app, &tool, to.as_deref(), spawn::Start::Id(&p.id), &root)
+        // Without the id (or the shared history) a new conversation starts, chosen by hand (D65)
+        // or not (AC-20); SEC-31: never the continue arguments.
+        let start = match id.as_deref() {
+            Some(id) => spawn::Start::Id(id),
+            None => spawn::Start::Mode(StartMode::New),
+        };
+        // A team tab keeps `--plugin-dir`; the first prompt goes again only when a new
+        // conversation starts (SEC-T8, SEC-T11).
+        super::start_program(app, &tool, to.as_deref(), start, &root, kind)
+            .map(|r| (r, start.mode()))
     });
     let s = &mut app.ai.sessions[i];
     let target = usage::account_name(&tool_name, to.as_deref());
@@ -515,34 +1042,54 @@ fn start(app: &mut App, i: usize, now: Instant) {
             drop(lock);
             app.error(format!("AI: switch to {target} failed: {e}"));
         }
-        Ok((t, program, output, usage_files)) => {
+        Ok(((t, program, output, usage_files), mode)) => {
             // The run it replaces has exited, so nothing of it is left to end.
             s.tab.replace(t, program, output);
             s.account = to.clone();
             s.account_lock = lock;
-            s.shared = true;
-            s.mode = StartMode::Continue;
+            s.shared = p.shared;
+            s.mode = mode;
             // The windows and the warnings shown belong to the account left (D36).
             s.usage = None;
-            s.high_warned = Default::default();
+            s.high_warned.new_account();
             s.usage_file = usage_files.as_ref().map(|f| f.report.clone());
             s.usage_files = usage_files;
             s.usage_poll = Default::default();
             s.limit_seen = false;
             s.limit_watch.restarted();
-            s.started(spawn::Start::Id(&p.id));
+            s.started(match id.as_deref() {
+                Some(id) => spawn::Start::Id(id),
+                None => spawn::Start::Mode(mode),
+            });
             s.switch.handled = false;
-            s.switch.times.push(now);
-            let pid = s.tab.pid();
             // The account names every other notice uses (`claude`, `claude@work`).
             let from = usage::account_name(&tool_name, p.from.as_deref());
-            let text = match p.until {
+            if p.manual {
+                // The user chose it and is there: no screen to watch, nothing to type.
+                if mode == StartMode::New {
+                    app.info(format!(
+                        "{target}: new conversation; the old one stays on {from}"
+                    ));
+                } else {
+                    app.info(format!("switched from {from} to {target}"));
+                }
+                app.dirty = true;
+                return;
+            }
+            s.switch.times.push(now);
+            s.switch.continued = false;
+            let pid = s.tab.pid();
+            let mut text = match p.until {
                 Some(t) => format!(
                     "switched from {from} to {target} ({from} limited until {})",
                     usage::reset_clock(t, usage::now_secs(), Zone::local()),
                 ),
                 None => format!("switched from {from} to {target}"),
             };
+            if id.is_none() {
+                // AC-20: the conversation could not go along (no id, or no shared history).
+                text.push_str(&format!("; new conversation, the old one stays on {from}"));
+            }
             p.phase = Phase::Starting {
                 pid,
                 since: now,
@@ -611,8 +1158,12 @@ fn watch(app: &mut App, i: usize, now: Instant) -> bool {
         }
         Shown::Ready => {
             let typed = s.switch.typed;
+            // A new conversation has nothing to continue: nothing is typed into it. The live run
+            // after a wait for its reset goes on with its own conversation.
+            let here = p.here;
+            let fresh = p.id.is_none() && !here;
             s.switch.pending = None;
-            if typed {
+            if typed || fresh {
                 return false;
             }
             let text = app.settings.ai_auto_switch_prompt.clone();
@@ -626,6 +1177,16 @@ fn watch(app: &mut App, i: usize, now: Instant) -> bool {
             bytes.push(b'\r');
             // What follows on the screen is this run's answer, not the conversation's tail.
             s.limit_watch.typed_input(&bytes);
+            if here {
+                // The limit waited out lies behind this prompt. Should the run meet a limit
+                // again (the wall clock ran ahead, a longer window is full too), its line
+                // under the prompt is a new event with its own wait or notice, even when the
+                // tool shows it before any read could find the old line gone. The prompt
+                // counts as a start, so waits cannot follow one another without end (SEC-29).
+                s.limit_watch.continued_with(&text);
+                s.switch.times.push(now);
+                s.switch.continued = true;
+            }
             if s.tab.write(&bytes).is_err() {
                 app.warn(waiting(&who));
             }
@@ -661,7 +1222,14 @@ fn next_after_login(app: &mut App, i: usize, now: Instant) {
     }
     app.warn(format!("{who} is not logged in; trying the next account"));
     p.skipped.push((at.clone(), Skip::NotLoggedIn));
-    let Some((to, lock)) = choose(app, &tool, at.as_deref(), &mut p.tried, &mut p.skipped) else {
+    let Some((to, lock)) = choose(
+        app,
+        &tool,
+        at.as_deref(),
+        &mut p.tried,
+        &mut p.skipped,
+        usage::now_secs(),
+    ) else {
         none_left(app, &tool, &p.skipped);
         return;
     };
@@ -726,18 +1294,6 @@ const CLAUDE_DIALOGS: &[&str] = &[
     "Paste code here",
 ];
 
-/// A selected choice of a list (`❯ 1. Yes`): the tool waits for an answer.
-fn is_choice(text: &str) -> bool {
-    limits::is_prompt(text)
-        && text
-            .chars()
-            .skip(1)
-            .collect::<String>()
-            .trim_start()
-            .split_once('.')
-            .is_some_and(|(n, _)| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
-}
-
 /// The words of a row a dialog line is matched on: without a box border or a title drawn into
 /// it (`╭─ Accessing workspace: ─╮`), a choice mark (lists may hide their numbers) and a leading
 /// count (`3 new MCP servers …`).
@@ -774,7 +1330,7 @@ pub fn start_screen(tool: &str, rows: &[&str], cols: usize) -> Shown {
     let dialog = last.iter().any(|&r| {
         let text = limits::strip(rows[r]).1;
         let words = dialog_text(rows[r]);
-        is_choice(text) || CLAUDE_DIALOGS.iter().any(|d| words.starts_with(d))
+        limits::is_choice(text) || CLAUDE_DIALOGS.iter().any(|d| words.starts_with(d))
     });
     if dialog {
         return Shown::Dialog;
@@ -805,14 +1361,16 @@ mod tests {
                         limited_until: *until,
                         sticky: false,
                         guessed: false,
+                        ..Default::default()
                     },
                 )
             })
             .collect()
     }
 
-    /// Default then the accounts in order, after the current one, wrapping; an account that is
-    /// tried, not known to work, or limited now is left out.
+    /// The named accounts in order, after the current one, wrapping; never the tool's own config
+    /// (D63, A1: it is the account first signed in to, not one the user picked); an account that
+    /// is tried, not known to work, or limited now is left out.
     #[test]
     fn next_account_order_and_skips() {
         let all: Vec<String> = ["a", "b", "c"].map(String::from).to_vec();
@@ -834,13 +1392,10 @@ mod tests {
             };
         assert_eq!(next(None, &state, &[]).as_deref(), Some("a"));
         assert_eq!(next(Some("a"), &state, &[]).as_deref(), Some("b"));
-        assert_eq!(next(Some("c"), &state, &[]).as_deref(), Some("default"));
-        assert_eq!(next(Some("b"), &state, &["c"]).as_deref(), Some("default"));
-        assert_eq!(
-            next(Some("b"), &state, &["c", "default"]).as_deref(),
-            Some("a")
-        );
-        assert_eq!(next(Some("b"), &state, &["c", "default", "a"]), None);
+        // The default config works and is never a target: the order wraps to the first account.
+        assert_eq!(next(Some("c"), &state, &[]).as_deref(), Some("a"));
+        assert_eq!(next(Some("b"), &state, &["c"]).as_deref(), Some("a"));
+        assert_eq!(next(Some("b"), &state, &["c", "a"]), None);
         // An account removed meanwhile is not in the list: the order starts at the top.
         assert_eq!(next(Some("gone"), &state, &[]).as_deref(), Some("a"));
         let state = known(&[

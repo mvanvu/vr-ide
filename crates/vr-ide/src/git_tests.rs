@@ -15,7 +15,7 @@ use ratatui::backend::TestBackend;
 use vr_git::{ChangeKind, LineChange};
 
 use crate::app::{App, NoticeLevel};
-use crate::app_tests::{space_i, test_app};
+use crate::app_tests::{ctrl_i, test_app};
 use crate::commands::CmdArgs;
 use crate::workspace::Workspace;
 
@@ -145,7 +145,7 @@ fn git_app(f: &Fixture, ws: Workspace) -> App {
 }
 
 fn git_app_with(ws: Workspace, options: vr_git::Options) -> App {
-    let (mut app, _) = test_app(&ws.primary().path.clone());
+    let (mut app, _) = test_app(&ws.primary().unwrap().path.clone());
     app.workspace = ws;
     app.roots_changed();
     app.git.options = options;
@@ -296,7 +296,7 @@ fn marks_match_git_diff_for_saved_and_unsaved_edits() {
     assert_eq!(saved.len(), 2, "{saved:?}");
 
     // Unsaved: type on line 1, delete line 5 (the worktree is not touched).
-    space_i(&mut app);
+    ctrl_i(&mut app);
     typ(&mut app, "X");
     for _ in 0..4 {
         key(&mut app, KeyCode::Down, KeyModifiers::NONE);
@@ -338,7 +338,7 @@ fn marks_follow_git_line_ending_conversion() {
         "a\r\nb\r\nc\r\n"
     );
     assert_eq!(wait_marks(&mut app), vec![]);
-    space_i(&mut app);
+    ctrl_i(&mut app);
     key(&mut app, KeyCode::Down, KeyModifiers::NONE);
     typ(&mut app, "X");
     let marks = wait_marks(&mut app);
@@ -427,7 +427,7 @@ fn edits_are_debounced_before_the_marks_are_asked_for() {
     app.open_path(&p).unwrap();
     // A newly shown file is asked for at once.
     assert_eq!(wait_marks(&mut app), vec![]);
-    space_i(&mut app);
+    ctrl_i(&mut app);
     typ(&mut app, "X");
     let t0 = Instant::now();
     app.tick(t0);
@@ -892,7 +892,7 @@ fn blame_line_shows_author_age_and_subject_after_a_rest() {
         Some("Bob Builder, 3 days ago • Add beta")
     );
     // Typing hides it; after the pause the line is the user's own.
-    space_i(&mut app);
+    ctrl_i(&mut app);
     typ(&mut app, "x");
     app.tick(t0 + Duration::from_millis(800));
     assert_eq!(crate::git::inline_text(&app), None, "shown while typing");
@@ -926,15 +926,16 @@ fn inline_blame_is_switched_by_the_setting_and_there_is_no_git_slash_command() {
 #[test]
 fn relative_ages_read_like_gitlens() {
     use crate::git::relative_age;
-    assert_eq!(relative_age(5), "just now");
-    assert_eq!(relative_age(60), "1 minute ago");
-    assert_eq!(relative_age(3 * 3600 + 5), "3 hours ago");
-    assert_eq!(relative_age(DAY), "1 day ago");
-    assert_eq!(relative_age(3 * DAY + 3600), "3 days ago");
-    assert_eq!(relative_age(45 * DAY), "1 month ago");
-    assert_eq!(relative_age(800 * DAY), "2 years ago");
+    use crate::i18n::Lang;
+    assert_eq!(relative_age(Lang::En, 5), "just now");
+    assert_eq!(relative_age(Lang::En, 60), "1 minute ago");
+    assert_eq!(relative_age(Lang::En, 3 * 3600 + 5), "3 hours ago");
+    assert_eq!(relative_age(Lang::En, DAY), "1 day ago");
+    assert_eq!(relative_age(Lang::En, 3 * DAY + 3600), "3 days ago");
+    assert_eq!(relative_age(Lang::En, 45 * DAY), "1 month ago");
+    assert_eq!(relative_age(Lang::En, 800 * DAY), "2 years ago");
     // A commit dated in the future (clock skew).
-    assert_eq!(relative_age(-100), "just now");
+    assert_eq!(relative_age(Lang::En, -100), "just now");
 }
 
 // ---- SEC-15 ------------------------------------------------------------------------------------

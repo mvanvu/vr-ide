@@ -57,9 +57,10 @@ pub(super) fn build(depth: ColorDepth) -> Theme {
     let (bg, bar, raised) = (surface(p.bg), surface(p.bar), surface(p.raised));
     let (line, input) = (surface(p.line), surface(p.input));
     let (picked, found) = (surface(p.picked), surface(p.found));
-    let (tfg, tbg, tsel) = super::ansi::panel_colors(depth);
     let fit = |rgb, on: &[Color], min| fit(depth, rgb, on, min);
     let fg = fit(p.fg, &[bg, bar, raised, line, input, picked, found], 4.5);
+    // Both panels paint the editor's own surface, text and selection (AC-10).
+    let (tfg, tbg, tsel) = (fg, bg, line);
     let comment = fit(p.comment, &[bg], 3.0);
     let dim = fit(p.dim, &[bg, bar, raised, line, picked], 3.0);
     let muted = fit(p.dim, &[bg, bar, raised], 4.5);

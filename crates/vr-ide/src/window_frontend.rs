@@ -128,22 +128,38 @@ pub fn apply_fonts(backend: &mut PixelBackend, settings: &Settings) -> Option<St
                 ..config
             };
             let _ = backend.set_font_config(&default);
-            Some(font_notice(&e, backend.fonts().config()))
+            Some(font_notice_in(
+                settings.language,
+                &e,
+                backend.fonts().config(),
+            ))
         }
-        Err(e) => Some(font_notice(&e, backend.fonts().config())),
+        Err(e) => Some(font_notice_in(
+            settings.language,
+            &e,
+            backend.fonts().config(),
+        )),
     }
 }
 
 /// The notice for a font setting the window could not use, worded as the other settings
 /// notices; `applied` is the font the window uses instead (its size is named).
 pub fn font_notice(error: &FontError, applied: &FontConfig) -> String {
+    font_notice_in(crate::i18n::Lang::En, error, applied)
+}
+
+/// [`font_notice`] in `lang`; an error the font library words itself follows the text.
+pub fn font_notice_in(lang: crate::i18n::Lang, error: &FontError, applied: &FontConfig) -> String {
     match error {
-        FontError::FamilyNotFound(family) => format!(
-            "settings: font_family {family:?} is not installed; using the system monospace font \
-             at {} pt",
-            applied.size_pt
+        FontError::FamilyNotFound(family) => crate::i18n::tf(
+            lang,
+            "window.font_missing",
+            &[
+                ("family", &format!("{family:?}")),
+                ("size", &applied.size_pt),
+            ],
         ),
-        other => format!("settings: {other}"),
+        other => crate::i18n::tf(lang, "window.font_error", &[("error", other)]),
     }
 }
 
@@ -190,7 +206,17 @@ pub fn migrate_menu_entry(app: &mut App, data_home: Option<&Path>, exe: Option<&
         return;
     };
     match crate::desktop::migrate_on_window_start(data_home, exe) {
-        Some(MenuNotice::Warning(text)) => app.warn(text),
+        Some(MenuNotice::Warning(text)) => {
+            // The notice text is built without a language (desktop.rs); worded here.
+            let shown = match text.strip_prefix(crate::desktop::MENU_UPDATE_FAILED) {
+                Some(why) => app.tf("window.menu_update_failed", &[("error", &why)]),
+                None => text,
+            };
+            app.warn(shown)
+        }
+        Some(MenuNotice::Info(text)) if text == crate::desktop::MENU_UPDATED => {
+            app.info(app.t("window.menu_updated"))
+        }
         Some(MenuNotice::Info(text)) => app.info(text),
         None => {}
     }
@@ -321,11 +347,13 @@ impl<'a> WindowApp<'a> {
             // signal-hook cannot take its handler back off a signal: an unregistered signal
             // would stay ignored. The conditional default ends the process once the exit wrote
             // recovery (`SigtermDefault`); until then a signal only sets its flag.
-            // SIGTERM and ctrl+c in the launching shell (SIGINT) ask the window to quit, with
-            // the quit guard. SIGHUP (the launching terminal closed, or the empty terminal an
-            // old menu entry left) is not about the window, which never needed that terminal:
-            // its flag is never read. A handler rather than SIG_IGN, so the shells of embedded
-            // terminals do not inherit an ignored SIGHUP and still end on the shutdown's hangup.
+            // SIGTERM and SIGINT (`kill -INT`, or ctrl+c under `--foreground`; a window started
+            // from a shell has left that terminal, D95, so its ctrl+c never gets here) ask the
+            // window to quit, with the quit guard. SIGHUP (a `--foreground` launching terminal
+            // closed, or the empty terminal an old menu entry left) is not about the window,
+            // which never needed that terminal: its flag is never read. A handler rather than
+            // SIG_IGN, so the shells of embedded terminals do not inherit an ignored SIGHUP and
+            // still end on the shutdown's hangup.
             let hangup = Arc::new(AtomicBool::new(false));
             for (sig, flag_of) in [
                 (SIGTERM, &self.sigterm),
@@ -409,6 +437,9 @@ impl WindowHandler for WindowApp<'_> {
         };
         if !self.started {
             self.started = true;
+            // The first frame is up: a window process started by a launcher leaves the
+            // terminal now and lets the launcher return the prompt (D95).
+            crate::detach::window_shown();
             if self.exit_after_first_frame {
                 return Step {
                     quit: true,
@@ -450,8 +481,13 @@ pub struct WindowRun {
 
 /// Runs the app in its own window until it quits. `Err` when the window could not be shown
 /// (the caller falls back to the terminal; nothing of the window touched the app).
+/// `display` is the connection made before the app was set up (`vr_window::app::connect`);
 /// `recovery_dir` is where a lost X11 server still gets the unsaved buffers written.
-pub fn run(app: &mut App, recovery_dir: &Path) -> Result<WindowRun, StartError> {
+pub fn run(
+    display: vr_window::app::Display,
+    app: &mut App,
+    recovery_dir: &Path,
+) -> Result<WindowRun, StartError> {
     let _ = RECOVERY_DIR.set(recovery_dir.to_path_buf());
     vr_window::app::on_x11_connection_lost(x11_connection_lost);
     let (fonts, font_warning) = FontSet::new(&font_config(&app.settings, 1.0));
@@ -472,10 +508,11 @@ pub fn run(app: &mut App, recovery_dir: &Path) -> Result<WindowRun, StartError> 
     handler.menu = crate::desktop::data_home()
         .ok()
         .zip(std::env::current_exe().ok());
+    let lang = handler.app.settings.language;
     handler
         .start_warnings
-        .extend(font_warning.map(|w| font_notice(&w, options.fonts.config())));
-    vr_window::app::run(options, &mut handler)?;
+        .extend(font_warning.map(|w| font_notice_in(lang, &w, options.fonts.config())));
+    display.run(options, &mut handler)?;
     Ok(WindowRun {
         result: handler.take_result(),
         sigterm: handler.sigterm_default(),

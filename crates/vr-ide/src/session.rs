@@ -14,7 +14,7 @@
 //!   quit and at most [`SAVE_DELAY`] + 2 × [`CHECK_EVERY`] after a change.
 //! - A file that is not a regular file of the user's, writable by others or over
 //!   [`MAX_BYTES`] is ignored; one that does not parse is kept as [`BAD_FILE`]. Both give one
-//!   notice and open the home folder. Counts are capped and numbers clamped on load; roots go
+//!   notice and start without a folder. Counts are capped and numbers clamped on load; roots go
 //!   through the workspace's folder rules and tabs open only regular files inside a root.
 //!
 //! # The AI panel's section
@@ -69,13 +69,6 @@ const QUIT_WAIT: Duration = Duration::from_secs(5);
 /// How long a dropped keeper waits for its writer to finish the queue and unlock: nothing is
 /// queued after a quit save that finished, so this is only reached on a hung state folder.
 const DROP_WAIT: Duration = Duration::from_secs(1);
-
-const ANOTHER_WINDOW: &str =
-    "Another vr-ide --session window keeps the session; this one is not saved";
-
-const AI_ELSEWHERE: &str =
-    "AI sessions not reopened: they run in the other vr-ide --session window";
-const AI_NOT_KEPT: &str = "AI sessions not reopened: this window does not keep the session";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -138,9 +131,17 @@ pub struct AiSession {
     /// id that is anything else is dropped on load (SEC-24).
     #[serde(skip_serializing_if = "String::is_empty")]
     pub session_id: String,
+    /// What the tab was started as (SEC-T9): `"team"` for "AI: Start Team", empty for an
+    /// ordinary session. Only the kind is kept, never a path, flag or prompt: the team's copy is
+    /// checked again on reopen. Any other value is cleared on load (ordinary).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub kind: String,
 }
 
-/// The home folder (`$HOME` when absolute), where `--session` opens without a session.
+/// [`AiSession::kind`] of a team tab.
+pub const AI_KIND_TEAM: &str = "team";
+
+/// The home folder (`$HOME` when absolute): where a terminal starts without a workspace folder.
 pub fn home_dir() -> Option<PathBuf> {
     std::env::var_os("HOME")
         .filter(|h| !h.is_empty())
@@ -159,14 +160,15 @@ pub struct Started {
 pub struct Restore {
     keeper: Keeper,
     session: Option<Session>,
-    notices: Vec<(NoticeLevel, String)>,
+    notices: Vec<(NoticeLevel, StartNotice)>,
     /// Another window holds the lock (not a lock error).
     other_window: bool,
 }
 
 /// Takes the lock and reads the session kept in `dir`; without one (or with a file that is
-/// ignored or unreadable) the workspace is `home` alone.
-pub fn start(dir: &Path, home: &Path) -> Started {
+/// ignored or unreadable) the workspace has no folder (D1); a session saved without a folder
+/// starts without one again (AC-4).
+pub fn start(dir: &Path) -> Started {
     let file = dir.join(SESSION_FILE);
     let mut notices = Vec::new();
     let mut other_window = false;
@@ -174,16 +176,16 @@ pub fn start(dir: &Path, home: &Path) -> Started {
         Ok(Some(f)) => Some(f),
         Ok(None) => {
             other_window = true;
-            notices.push((NoticeLevel::Warning, ANOTHER_WINDOW.to_string()));
+            notices.push((NoticeLevel::Warning, StartNotice::AnotherWindow));
             None
         }
         Err(e) => {
             notices.push((
                 NoticeLevel::Warning,
-                format!(
-                    "Session not saved: cannot lock {}: {e}",
-                    dir.join(LOCK_FILE).display()
-                ),
+                StartNotice::Lock {
+                    path: dir.join(LOCK_FILE).display().to_string(),
+                    error: e.to_string(),
+                },
             ));
             None
         }
@@ -195,39 +197,31 @@ pub fn start(dir: &Path, home: &Path) -> Started {
         Loaded::Missing => None,
         Loaded::Read(s) => Some(sanitize(*s)),
         Loaded::Ignored(reason) => {
-            notices.push((
-                NoticeLevel::Error,
-                format!("Session file ignored ({reason}); opened ~/"),
-            ));
+            notices.push((NoticeLevel::Error, StartNotice::Ignored(reason)));
             None
         }
         Loaded::Corrupt { line, handle } => {
-            let at = line.map(|l| format!(" (line {l})")).unwrap_or_default();
-            let text = if lock.is_none() {
-                format!("Session file unreadable{at}; opened ~/")
+            let kept = if lock.is_none() {
+                Kept::No
             } else {
                 match keep_bad(&file, &handle) {
-                    Ok(()) => {
-                        format!("Session file unreadable{at}; opened ~/, kept it as {BAD_FILE}")
-                    }
-                    Err(e) => format!(
-                        "Session file unreadable{at}; opened ~/ (cannot keep it as {BAD_FILE}: {e})"
-                    ),
+                    Ok(()) => Kept::As,
+                    Err(e) => Kept::Failed(e.to_string()),
                 }
             };
+            let text = StartNotice::Unreadable { line, kept };
             notices.push((NoticeLevel::Error, text));
             None
         }
     };
-    let home = home.canonicalize().unwrap_or_else(|_| home.to_path_buf());
-    let (workspace, refused) = match session.as_ref().filter(|s| !s.roots.is_empty()) {
-        Some(s) => Workspace::from_paths(&s.roots)
-            .unwrap_or_else(|_| (Workspace::single(home.clone()), Vec::new())),
-        None => (Workspace::single(home), Vec::new()),
-    };
+    // `from_paths` refuses only an empty list: no folder saved is no folder now.
+    let (workspace, refused) = session
+        .as_ref()
+        .and_then(|s| Workspace::from_paths(&s.roots).ok())
+        .unwrap_or_else(|| (Workspace::empty(), Vec::new()));
     for e in refused {
         if !matches!(e, WorkspaceError::Duplicate { .. }) {
-            notices.push((NoticeLevel::Warning, e.to_string()));
+            notices.push((NoticeLevel::Warning, StartNotice::Refused(e)));
         }
     }
     Started {
@@ -250,8 +244,8 @@ pub fn restore(app: &mut App, r: Restore) {
         notices,
         other_window,
     } = r;
-    for (level, text) in notices {
-        app.notify(level, text);
+    for (level, notice) in notices {
+        app.notify(level, notice.text(app.lang()));
     }
     if let Some(s) = &session {
         keeper.ai = s.ai.clone();
@@ -262,9 +256,9 @@ pub fn restore(app: &mut App, r: Restore) {
             keeper.restored_ai = Some(s.ai.clone());
         } else if !s.ai.sessions.is_empty() {
             let why = if other_window {
-                AI_ELSEWHERE
+                app.t("session.ai_elsewhere")
             } else {
-                AI_NOT_KEPT
+                app.t("session.ai_not_kept")
             };
             app.warn(why);
         }
@@ -277,7 +271,7 @@ pub fn restore(app: &mut App, r: Restore) {
     let skipped = restore_tabs(app, &s);
     restore_terminal(app, &s.terminal);
     if !skipped.is_empty() {
-        app.warn(skipped_notice(&skipped));
+        app.warn(skipped_notice(app.lang(), &skipped));
     }
 }
 
@@ -422,7 +416,8 @@ fn terminal_dir(app: &App, f: &Path) -> PathBuf {
         .iter()
         .map(|r| r.path.clone())
         .find(|p| p.is_dir())
-        .unwrap_or_else(|| app.workspace.primary().path.clone())
+        .or_else(|| app.workspace.primary().map(|r| r.path.clone()))
+        .unwrap_or_else(|| app.work_dir())
 }
 
 fn shown_name(app: &App, p: &Path) -> String {
@@ -434,7 +429,7 @@ fn shown_name(app: &App, p: &Path) -> String {
 
 /// UI spec S6: `Session restored; 2 tabs skipped, files not found: a, b` (names that do not
 /// fit end with `… +N`).
-fn skipped_notice(names: &[String]) -> String {
+fn skipped_notice(lang: crate::i18n::Lang, names: &[String]) -> String {
     const SHOWN: usize = 5;
     const WIDTH: usize = 100;
     let mut list = String::new();
@@ -451,15 +446,100 @@ fn skipped_notice(names: &[String]) -> String {
     }
     let rest = names.len() - shown;
     let more = if rest > 0 {
-        format!(" … +{rest}")
+        crate::i18n::tf(lang, "session.more", &[("n", &rest)])
     } else {
         String::new()
     };
-    let tabs = if names.len() == 1 { "tab" } else { "tabs" };
-    format!(
-        "Session restored; {} {tabs} skipped, files not found: {list}{more}",
-        names.len()
+    let n = names.len();
+    let args: [(&str, &dyn std::fmt::Display); 3] = [("n", &n), ("list", &list), ("more", &more)];
+    crate::i18n::pick(
+        n,
+        crate::i18n::tf(lang, "session.skipped_one", &args),
+        crate::i18n::tf(lang, "session.skipped_many", &args),
     )
+}
+
+/// A problem found while reading the session, before the window and its language exist.
+#[derive(Debug)]
+enum StartNotice {
+    AnotherWindow,
+    Lock { path: String, error: String },
+    Ignored(&'static str),
+    Unreadable { line: Option<usize>, kept: Kept },
+    Refused(WorkspaceError),
+}
+
+/// What became of an unreadable session file.
+#[derive(Debug)]
+enum Kept {
+    /// This window does not hold the lock, so it left the file alone.
+    No,
+    As,
+    Failed(String),
+}
+
+impl StartNotice {
+    fn text(&self, lang: crate::i18n::Lang) -> String {
+        use crate::i18n::{t, tf};
+        match self {
+            Self::AnotherWindow => t(lang, "session.another_window").into(),
+            Self::Lock { path, error } => tf(
+                lang,
+                "session.lock_failed",
+                &[("path", path), ("error", error)],
+            ),
+            Self::Ignored(reason) => {
+                let why = match *reason {
+                    "cannot read it" => t(lang, "session.why_unreadable"),
+                    "larger than 1 MiB" => t(lang, "session.why_large"),
+                    "not a regular file" => t(lang, "session.why_not_file"),
+                    "not owned by you" => t(lang, "session.why_not_owner"),
+                    "writable by others" => t(lang, "session.why_writable"),
+                    other => other,
+                };
+                tf(lang, "session.ignored", &[("why", &why)])
+            }
+            Self::Unreadable { line, kept } => {
+                let at = line
+                    .map(|n| tf(lang, "session.at_line", &[("n", &n)]))
+                    .unwrap_or_default();
+                match kept {
+                    Kept::No => tf(lang, "session.unreadable", &[("at", &at)]),
+                    Kept::As => tf(
+                        lang,
+                        "session.unreadable_kept",
+                        &[("at", &at), ("file", &BAD_FILE)],
+                    ),
+                    Kept::Failed(e) => tf(
+                        lang,
+                        "session.unreadable_keep_failed",
+                        &[("at", &at), ("file", &BAD_FILE), ("error", e)],
+                    ),
+                }
+            }
+            Self::Refused(e) => e.message(lang),
+        }
+    }
+}
+
+/// A failed session write, kept as data until the UI thread shows it in the language in use.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SaveError {
+    Encode(String),
+    Write { file: String, error: String },
+}
+
+impl SaveError {
+    fn text(&self, lang: crate::i18n::Lang) -> String {
+        match self {
+            Self::Encode(e) => crate::i18n::tf(lang, "session.encode_failed", &[("error", e)]),
+            Self::Write { file, error } => crate::i18n::tf(
+                lang,
+                "session.write_failed",
+                &[("file", file), ("error", error)],
+            ),
+        }
+    }
 }
 
 // ---- keeping it --------------------------------------------------------------------------
@@ -482,9 +562,9 @@ pub struct Keeper {
     /// the keys (read mode) before the quit save, which keeps the mode the user had.
     edit_seen: Option<(PathBuf, bool)>,
     /// The last write error, shared with the writer thread.
-    error: Arc<Mutex<Option<String>>>,
+    error: Arc<Mutex<Option<SaveError>>>,
     /// The error last shown, so a failing folder gives one notice, not one per change.
-    reported: Option<String>,
+    reported: Option<SaveError>,
 }
 
 impl Drop for Keeper {
@@ -542,7 +622,7 @@ impl Keeper {
         let body = match toml::to_string(&s) {
             Ok(b) => format!("# vr-ide session, kept by `vr-ide --session`\n{b}"),
             Err(e) => {
-                set(&self.error, format!("Session not saved: {e}"));
+                set(&self.error, SaveError::Encode(e.to_string()));
                 return;
             }
         };
@@ -576,7 +656,7 @@ impl Keeper {
 
     /// A write error since the last call, shown once per text. The failed session no longer
     /// counts as saved, so the next check writes it again.
-    fn new_error(&mut self) -> Option<String> {
+    fn new_error(&mut self) -> Option<SaveError> {
         let e = self
             .error
             .lock()
@@ -591,12 +671,15 @@ impl Keeper {
     }
 }
 
-fn set(slot: &Mutex<Option<String>>, text: String) {
-    *slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(text);
+fn set(slot: &Mutex<Option<SaveError>>, error: SaveError) {
+    *slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(error);
 }
 
-fn write_error(file: &Path, e: &io::Error) -> String {
-    format!("Session not saved: cannot write {}: {e}", file.display())
+fn write_error(file: &Path, e: &io::Error) -> SaveError {
+    SaveError::Write {
+        file: file.display().to_string(),
+        error: e.to_string(),
+    }
 }
 
 /// Called from [`App::tick`]: at most every [`CHECK_EVERY`], compares the window with the last
@@ -637,7 +720,7 @@ pub fn tick(app: &mut App, now: Instant) {
         }
     }
     if let Some(e) = error {
-        app.warn(e);
+        app.warn(e.text(app.lang()));
     }
 }
 
@@ -675,7 +758,7 @@ pub fn save_on_quit(app: &mut App) {
         // Tests read the file right after; a busy disk must not make them flaky.
         k.wait(if cfg!(test) { None } else { Some(QUIT_WAIT) });
         if let Some(e) = k.new_error() {
-            app.exit_messages.push(e);
+            app.exit_messages.push(e.text(app.lang()));
         }
     }
 }
@@ -738,9 +821,10 @@ pub fn snapshot(app: &App) -> Session {
     let p = &app.terminal;
     let mut folders = Vec::new();
     let mut active = 0;
-    // SSH sessions are not reopened (nothing is replayed).
+    // SSH sessions are not reopened (nothing is replayed). A server PTY's folder is a server
+    // path and its pid a server pid: neither is read here nor kept (R24, SEC-R9).
     for (i, tab) in p.tabs.iter().enumerate() {
-        if tab.ssh.is_some() || folders.len() == MAX_TERMINALS {
+        if tab.ssh.is_some() || tab.is_remote() || folders.len() == MAX_TERMINALS {
             continue;
         }
         if i == p.active {
@@ -754,7 +838,7 @@ pub fn snapshot(app: &App) -> Session {
             .and_then(|pid| std::fs::read_link(format!("/proc/{pid}/cwd")).ok())
             .or_else(|| tab.cwd.clone())
             .filter(|d| utf8(d))
-            .unwrap_or_else(|| app.workspace.primary().path.clone());
+            .unwrap_or_else(|| app.work_dir());
         folders.push(dir);
     }
     Session {
@@ -814,6 +898,10 @@ fn sanitize_ai(mut ai: AiSection) -> AiSection {
     for a in &mut ai.sessions {
         if !crate::ai::usage::valid_session_id(&a.session_id) {
             a.session_id.clear();
+        }
+        // SEC-T9: an unknown kind is an ordinary session.
+        if a.kind != AI_KIND_TEAM {
+            a.kind.clear();
         }
     }
     ai.width = ai.width.map(|v| v.clamp(10, 90));
@@ -1044,7 +1132,11 @@ struct Writer {
 
 impl Writer {
     /// `Err` gives the lock back when no thread could be started.
-    fn start(file: PathBuf, error: Arc<Mutex<Option<String>>>, lock: File) -> Result<Writer, File> {
+    fn start(
+        file: PathBuf,
+        error: Arc<Mutex<Option<SaveError>>>,
+        lock: File,
+    ) -> Result<Writer, File> {
         let (tx, rx) = mpsc::channel::<Msg>();
         let (end, ended) = mpsc::channel::<()>();
         let started = std::thread::Builder::new()

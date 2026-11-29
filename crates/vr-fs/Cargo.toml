@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+vr-core.workspace = true
 ignore.workspace = true
 trash.workspace = true
 nucleo-matcher.workspace = true
@@ -12,6 +13,10 @@ thiserror.workspace = true
 
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
 rustix.workspace = true
+
+[features]
+# Conformance suite shared by LocalFs and RemoteFs tests.
+test-util = []
 
 [dev-dependencies]
 vr-core = { workspace = true, features = ["test-util"] }

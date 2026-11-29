@@ -715,10 +715,13 @@ fn ac_s5_exit_ends_full_screen_and_enter_reconnects_with_a_new_nonce() {
     };
     assert!(!term::full_screen(&f.app) && !f.app.terminal.full);
     assert!(f.app.layout.editor.height > 0);
-    assert!(
-        screen.contains("[process exited 3] — Enter to restart"),
-        "{screen}"
+    let exited = crate::i18n::tf(
+        crate::i18n::Lang::En,
+        "terminal.exit_long",
+        &[("code", &3), ("close_key", &"")],
     );
+    let head = exited.split(", ").next().unwrap();
+    assert!(screen.contains(head.trim()), "{screen}");
     assert!(screen.contains(" 1 ssh bob@web1 [3] x "), "{screen}");
     // The first nonce printed into the new stream is no login.
     f.set("pre", &marker(&first));

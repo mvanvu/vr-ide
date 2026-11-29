@@ -1,6 +1,8 @@
 //! IME composition: the preedit is held for drawing and never sent; key events are held back
 //! while composing; committed text goes out once, one key press per character.
 
+use std::time::{Duration, Instant};
+
 use crossterm::event::{KeyEvent, KeyEventKind, KeyEventState};
 use unicode_width::UnicodeWidthStr;
 use winit::event::{ElementState, Ime};
@@ -54,7 +56,14 @@ pub struct ImeInput {
     enabled: bool,
     preedit: Option<PreeditText>,
     cancel_requested: bool,
+    /// When and what the last commit was; the same text as a preedit right after it is a stale re-send.
+    committed: Option<(Instant, String)>,
 }
+
+/// How long after a commit the same text as a preedit counts as the compositor re-sending the old one
+/// (mutter does it in the same `done` as the commit, 0.03 to 10 ms later). A real next
+/// composition needs a key press from a person, far longer than this.
+const STALE_PREEDIT_WINDOW: Duration = Duration::from_millis(20);
 
 impl ImeInput {
     #[must_use]
@@ -95,6 +104,11 @@ impl ImeInput {
     /// A `WindowEvent::Ime`. Returns the key events to send: one press per committed
     /// character, nothing for the other events.
     pub fn ime(&mut self, event: &Ime) -> Vec<KeyEvent> {
+        self.ime_at(event, Instant::now())
+    }
+
+    /// [`Self::ime`] with the arrival time given, so tests control the clock.
+    pub fn ime_at(&mut self, event: &Ime, now: Instant) -> Vec<KeyEvent> {
         match event {
             Ime::Enabled => {
                 self.enabled = true;
@@ -105,6 +119,12 @@ impl ImeInput {
                 Vec::new()
             }
             Ime::Preedit(text, cursor) => {
+                let stale = self.committed.as_ref().is_some_and(|(t, done)| {
+                    done == text && now.saturating_duration_since(*t) <= STALE_PREEDIT_WINDOW
+                });
+                if stale {
+                    return Vec::new();
+                }
                 self.preedit = Some(PreeditText {
                     text: text.clone(),
                     cursor: *cursor,
@@ -113,6 +133,7 @@ impl ImeInput {
             }
             Ime::Commit(text) => {
                 self.preedit = None;
+                self.committed = Some((now, text.clone()));
                 // Presses only: the app ignores releases, and an embedded terminal writes the
                 // bytes of each press.
                 text_events(text, KeyEventKind::Press, KeyEventState::NONE)
@@ -120,6 +141,7 @@ impl ImeInput {
             Ime::Disabled => {
                 self.enabled = false;
                 self.preedit = None;
+                self.committed = None;
                 Vec::new()
             }
         }
@@ -129,6 +151,7 @@ impl ImeInput {
     /// sent; Esc there also drops the composition (and asks for an IME reset). Otherwise the
     /// translated key events.
     pub fn key(&mut self, input: &KeyInput, mods: ModifiersState) -> Vec<KeyEvent> {
+        self.committed = None;
         if self.preedit.is_some() {
             if input.state == ElementState::Pressed && input.logical == Key::Named(NamedKey::Escape)
             {

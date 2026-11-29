@@ -81,6 +81,12 @@ pub struct SlashCommand {
 }
 
 impl SlashCommand {
+    /// The description in the language in use (the `slash.<name>` catalog entry; English when a
+    /// language has none).
+    pub fn describe(&self, lang: crate::i18n::Lang) -> &'static str {
+        crate::i18n::slash_description(lang, self.name, self.description)
+    }
+
     /// "/name args" as listed.
     pub fn usage(&self) -> String {
         if self.args.is_empty() {
@@ -205,9 +211,9 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
     ),
     cmd(
         "lang",
-        "<id>",
+        "en|vi|<id>",
         ArgKind::Language,
-        "Highlight the file as another language",
+        "Interface language (en, vi; kept in settings.toml), or highlight the file as language <id>",
         lang,
     ),
     cmd(
@@ -237,6 +243,13 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         ArgKind::OptionalText,
         "Start an AI tool of ai_tools in the AI panel (none: pick one); /ai rename <name>, usage, autoswitch on/off",
         ai,
+    ),
+    cmd(
+        "team",
+        "[@account]",
+        ArgKind::OptionalText,
+        "Start the AI team: claude with the team built into vr-ide, in the workspace folder",
+        team,
     ),
     cmd(
         "ssh",
@@ -349,10 +362,6 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
     ),
 ];
 
-const HELP_HINT: &str = "(/help lists them)";
-const NO_FILE: &str = "no file is open";
-const SAVE_AS_LABEL: &str = "File name (relative to the project folder)";
-
 /// The command `input` names (the longest name it starts with, followed by a space or the
 /// end) and its trimmed argument.
 pub fn lookup(input: &str) -> Option<(&'static SlashCommand, &str)> {
@@ -369,21 +378,31 @@ pub fn lookup(input: &str) -> Option<(&'static SlashCommand, &str)> {
 
 /// The command `input` names and its trimmed argument checked against the command's
 /// [`ArgKind`], or the message to show under the input.
-pub fn parse(input: &str) -> Result<(&'static SlashCommand, String), String> {
+pub fn parse(
+    lang: crate::i18n::Lang,
+    input: &str,
+) -> Result<(&'static SlashCommand, String), String> {
+    use crate::i18n::tf;
     let Some((c, arg)) = lookup(input) else {
         let typed = input.trim();
         if typed == "/" {
-            return Err(format!("type a command {HELP_HINT}"));
+            return Err(crate::i18n::t(lang, "slash.type_command").to_string());
         }
-        return Err(format!("unknown command {typed} {HELP_HINT}"));
+        return Err(tf(lang, "slash.unknown_command", &[("typed", &typed)]));
     };
     match c.arg {
-        ArgKind::None if !arg.is_empty() => Err(format!("/{} takes no argument", c.name)),
-        k if k.required() && arg.is_empty() => Err(format!("/{} needs {}", c.name, c.args)),
-        ArgKind::Choice(list) if !list.contains(&arg) => Err(format!(
-            "/{}: {arg} is not one of {}",
-            c.name,
-            list.join(", ")
+        ArgKind::None if !arg.is_empty() => {
+            Err(tf(lang, "slash.takes_no_arg", &[("name", &c.name)]))
+        }
+        k if k.required() && arg.is_empty() => Err(tf(
+            lang,
+            "slash.needs",
+            &[("name", &c.name), ("args", &c.args)],
+        )),
+        ArgKind::Choice(list) if !list.contains(&arg) => Err(tf(
+            lang,
+            "slash.not_one_of",
+            &[("name", &c.name), ("arg", &arg), ("list", &list.join(", "))],
         )),
         _ => Ok((c, arg.to_string())),
     }
@@ -407,11 +426,11 @@ pub(crate) fn in_argument(input: &str) -> Option<(&'static SlashCommand, &str)> 
     rest.starts_with(' ').then(|| (c, rest.trim_start()))
 }
 
-fn command_row(c: &SlashCommand) -> Row {
+fn command_row(lang: crate::i18n::Lang, c: &SlashCommand) -> Row {
     let space = if c.arg == ArgKind::None { "" } else { " " };
     Row {
         title: c.usage(),
-        detail: c.description.to_string(),
+        detail: c.describe(lang).to_string(),
         fill: format!("/{}{space}", c.name),
     }
 }
@@ -422,7 +441,7 @@ pub fn rows(app: &App, input: &str) -> Vec<Row> {
     if let Some((c, arg)) = in_argument(input) {
         let values = candidates(app, c, arg);
         if values.is_empty() {
-            return vec![command_row(c)];
+            return vec![command_row(app.lang(), c)];
         }
         return values
             .into_iter()
@@ -437,7 +456,7 @@ pub fn rows(app: &App, input: &str) -> Vec<Row> {
     SLASH_COMMANDS
         .iter()
         .filter(|c| c.name.starts_with(typed))
-        .map(command_row)
+        .map(|c| command_row(app.lang(), c))
         .collect()
 }
 
@@ -454,14 +473,14 @@ pub enum Submit {
 
 /// Enter: a complete command runs; a partial name takes the highlighted command (run when it
 /// needs no argument); an empty choice takes the highlighted value.
-pub fn submit(input: &str, rows: &[Row], selected: usize) -> Submit {
+pub fn submit(lang: crate::i18n::Lang, input: &str, rows: &[Row], selected: usize) -> Submit {
     // A listed choice with nothing typed yet ("/ws recent "): the highlighted value. The ssh
     // list always runs its highlighted row: what was typed is its first row when it is a target.
     if let Some((c, typed)) = in_argument(input)
         && (typed.is_empty() || c.arg == ArgKind::Ssh)
         && c.arg.picks_from_list()
         && let Some(row) = rows.get(selected)
-        && let Ok((c, arg)) = parse(&row.fill)
+        && let Ok((c, arg)) = parse(lang, &row.fill)
         && !arg.is_empty()
     {
         // A listed ssh line that makes ssh run a local program is put in the input to be
@@ -477,7 +496,7 @@ pub fn submit(input: &str, rows: &[Row], selected: usize) -> Submit {
         }
         return Submit::Run(c, arg);
     }
-    let err = match parse(input) {
+    let err = match parse(lang, input) {
         Ok((c, arg)) => return Submit::Run(c, arg),
         Err(e) => e,
     };
@@ -487,7 +506,7 @@ pub fn submit(input: &str, rows: &[Row], selected: usize) -> Submit {
         Some((c, arg)) => arg.is_empty() && c.arg.picks_from_list(),
     };
     match rows.get(selected) {
-        Some(row) if picks && row.fill != input => match parse(&row.fill) {
+        Some(row) if picks && row.fill != input => match parse(lang, &row.fill) {
             Ok((c, arg)) => Submit::Run(c, arg),
             Err(_) => Submit::Fill(row.fill.clone()),
         },
@@ -535,12 +554,21 @@ fn candidates(app: &App, c: &SlashCommand, arg: &str) -> Vec<(String, String)> {
                     .then(|| (n.clone(), format!("{n}  {shown}")))
             })
             .collect(),
-        ArgKind::Language => app
-            .syntax
-            .language_ids()
+        // The interface languages first (AC-19), then the grammars.
+        ArgKind::Language => vr_config::UiLanguage::ALL
             .into_iter()
-            .filter(|id| id.starts_with(arg))
-            .map(|id| (id.clone(), id))
+            .filter(|l| l.id().starts_with(arg))
+            .map(|l| {
+                let label = format!("{}  {} · {}", l.id(), l.native_name(), app.t("lang.row"));
+                (l.id().to_string(), label)
+            })
+            .chain(
+                app.syntax
+                    .language_ids()
+                    .into_iter()
+                    .filter(|id| id.starts_with(arg))
+                    .map(|id| (id.clone(), id)),
+            )
             .collect(),
         ArgKind::Setting => setting_candidates(app, arg),
         ArgKind::Ssh => {
@@ -567,6 +595,7 @@ fn setting_candidates(app: &App, arg: &str) -> Vec<(String, String)> {
     let choices: &[&str] = match app.settings.value_text(name).as_deref() {
         Some("true" | "false") => &["true", "false"],
         _ if name == "theme" => THEMES,
+        _ if name == "language" => &["en", "vi"],
         _ => &[],
     };
     choices
@@ -644,7 +673,7 @@ impl DirListing {
 pub const READ_LIMIT: usize = 1000;
 
 /// `dir` is, or is under, the accounts folder: nothing in it is listed, not even names (SEC-16).
-fn in_accounts(app: &App, dir: &Path) -> bool {
+pub(crate) fn in_accounts(app: &App, dir: &Path) -> bool {
     let state = app
         .ai
         .state_dir
@@ -659,9 +688,10 @@ fn in_accounts(app: &App, dir: &Path) -> bool {
     dir.starts_with(accounts)
 }
 
-/// The one way path completion reads a folder: an empty listing for the accounts folder.
+/// The one way path completion reads a folder: an empty listing for the accounts folder, and
+/// for every folder in a remote window (its paths name server folders, AC-R17).
 fn read_listing(app: &App, base: &Path) -> DirListing {
-    if in_accounts(app, base) {
+    if app.is_remote() || in_accounts(app, base) {
         return DirListing {
             base: base.to_path_buf(),
             entries: Vec::new(),
@@ -727,7 +757,7 @@ fn split_path_arg<'a>(app: &App, arg: &'a str) -> (&'a str, &'a str, PathBuf) {
         None => ("", arg),
     };
     let base = if dir_part.is_empty() {
-        app.active_root().path.clone()
+        app.work_dir()
     } else {
         resolve_arg(app, dir_part)
     };
@@ -854,9 +884,14 @@ pub fn enter(app: &mut App) {
     };
     prepare(app, &text);
     let picked = super::ssh::picked(app);
-    match submit(&text, &rows(app, &text), selected) {
+    match submit(app.lang(), &text, &rows(app, &text), selected) {
         Submit::Run(c, arg) => {
             palette::close(app);
+            // The command guard (SEC-R8, AC-R19): the notice replaces the window.
+            if !app.place_allows(crate::place_table::slash(c.name, &arg)) {
+                app.dirty = true;
+                return;
+            }
             app.ssh.picked = picked.clone().filter(|_| c.arg == ArgKind::Ssh);
             let ran = (c.run)(app, &arg);
             app.ssh.picked = None;
@@ -897,18 +932,16 @@ fn reopen(app: &mut App, text: &str, e: String) {
 
 /// Text for a terminal is one line: a line break or another control byte would run more than
 /// what the window showed.
-fn one_line(name: &str, text: &str) -> Result<(), String> {
+fn one_line(app: &App, name: &str, text: &str) -> Result<(), String> {
     if text.chars().any(char::is_control) {
-        return Err(format!(
-            "/{name}: the text must be one line without control characters"
-        ));
+        return Err(app.tf("slash.one_line", &[("name", &name)]));
     }
     Ok(())
 }
 
 fn save_as(app: &mut App, arg: &str) -> Result<(), String> {
     if app.docs.is_empty() {
-        return Err(NO_FILE.into());
+        return Err(app.t("slash.no_file").into());
     }
     if arg.is_empty() {
         app.run_command("file.save_as", CmdArgs::None);
@@ -916,11 +949,15 @@ fn save_as(app: &mut App, arg: &str) -> Result<(), String> {
     }
     let target = resolve_arg(app, arg);
     if target.is_dir() {
-        return Err(format!("{} is a folder", app.display_path(&target)));
+        return Err(app.tf("file.is_folder", &[("name", &app.display_path(&target))]));
     }
     // The Save As prompt's own path: an existing file asks before it is replaced, and a
     // refusal reopens that prompt with the message.
-    let widget = DialogWidget::Prompt(PromptDialog::new("Save As", SAVE_AS_LABEL, arg));
+    let widget = DialogWidget::Prompt(PromptDialog::new(
+        app.t("file.save_as_title"),
+        app.t("file.save_as_label"),
+        arg,
+    ));
     let doc = DocRef::of(app, app.active);
     super::file::answer_save_as(app, widget, doc, &target.to_string_lossy());
     Ok(())
@@ -928,7 +965,7 @@ fn save_as(app: &mut App, arg: &str) -> Result<(), String> {
 
 fn reload(app: &mut App, _: &str) -> Result<(), String> {
     if app.docs.is_empty() {
-        return Err(NO_FILE.into());
+        return Err(app.t("slash.no_file").into());
     }
     app.run_command("file.reload", CmdArgs::None);
     Ok(())
@@ -956,7 +993,7 @@ fn term_bottom(app: &mut App, _: &str) -> Result<(), String> {
 
 /// Only the user's Enter in the window gets here; the text is typed once, as written.
 fn run(app: &mut App, line: &str) -> Result<(), String> {
-    one_line("run", line)?;
+    one_line(app, "run", line)?;
     super::terminal::type_line(app, line, LineTarget::Active)
 }
 
@@ -968,7 +1005,7 @@ fn ai(app: &mut App, arg: &str) -> Result<(), String> {
         crate::ai::open_picker(app);
         return Ok(());
     }
-    one_line("ai", arg)?;
+    one_line(app, "ai", arg)?;
     if let Some(rest) = arg.strip_prefix("rename")
         && (rest.is_empty() || rest.starts_with(' '))
     {
@@ -987,12 +1024,19 @@ fn ai(app: &mut App, arg: &str) -> Result<(), String> {
     crate::ai::open_tool(app, arg)
 }
 
-/// The W-1 checks apply: a missing folder, a file, a repeat or a nested folder is refused.
+/// `/team [@account]` is "AI: Start Team" (T4a): the account as for `/ai claude`.
+fn team(app: &mut App, arg: &str) -> Result<(), String> {
+    one_line(app, "team", arg)?;
+    crate::ai::team_start::start(app, arg)
+}
+
+/// The W-1 checks apply: a missing folder, a file or a repeat is refused; a folder nested in
+/// (or holding) roots asks whether to replace them (D31).
 fn ws_add(app: &mut App, arg: &str) -> Result<(), String> {
     let path = resolve_arg(app, arg);
     // The checks run off the UI thread (W-2); a slow answer comes later as a notice.
     match app.add_root_checked(&path) {
-        Some(Err(e)) => Err(e.to_string()),
+        Some(Err(e)) => Err(e.message(app.lang())),
         Some(Ok(_)) | None => Ok(()),
     }
 }
@@ -1000,7 +1044,9 @@ fn ws_add(app: &mut App, arg: &str) -> Result<(), String> {
 /// Nothing on disk is touched and no tab is closed (W-1).
 fn ws_remove(app: &mut App, arg: &str) -> Result<(), String> {
     let id = if arg.is_empty() {
-        app.active_root().id
+        app.active_root()
+            .ok_or_else(|| app.t("slash.ws_no_folder").to_string())?
+            .id
     } else {
         let path = resolve_arg(app, arg);
         app.workspace
@@ -1008,10 +1054,10 @@ fn ws_remove(app: &mut App, arg: &str) -> Result<(), String> {
             .iter()
             .find(|r| r.name == arg || r.path == path)
             .map(|r| r.id)
-            .ok_or_else(|| format!("/ws remove: no workspace folder named {arg}"))?
+            .ok_or_else(|| app.tf("slash.ws_remove_none", &[("arg", &arg)]))?
     };
-    let root = app.remove_root(id).map_err(|e| e.to_string())?;
-    app.info(format!("workspace: removed {}", root.name));
+    let root = app.remove_root(id).map_err(|e| e.message(app.lang()))?;
+    app.info(app.tf("ws.removed_short", &[("name", &root.name)]));
     Ok(())
 }
 
@@ -1021,8 +1067,7 @@ fn ws_remove(app: &mut App, arg: &str) -> Result<(), String> {
 fn ws_save(app: &mut App, arg: &str) -> Result<(), String> {
     let own = app.workspace.file().map(Path::to_path_buf);
     let path = if arg.is_empty() {
-        own.clone()
-            .ok_or("the workspace has no file yet: /ws save <file>")?
+        own.clone().ok_or(app.t("slash.ws_no_file"))?
     } else {
         let p = resolve_arg(app, arg);
         if vr_config::is_workspace_file(&p) {
@@ -1036,31 +1081,29 @@ fn ws_save(app: &mut App, arg: &str) -> Result<(), String> {
     let is_own = own.is_some_and(|f| f == path || path.canonicalize().is_ok_and(|p| p == f));
     // Its own file: only the version read or written last is replaced (D244); a hand edit or
     // another window's save since then is refused, never overwritten.
+    let changed = changed_on_disk(app, &path);
     let seen = if is_own {
         Some(
             *app.workspace
                 .file_version()
-                .ok_or_else(|| changed_on_disk(&path))?,
+                .ok_or_else(|| changed.clone())?,
         )
     } else {
         None
     };
     app.save_workspace(&path, seen.as_ref()).map_err(|e| {
         if is_own && e.ends_with(&vr_core::DocError::ChangedOnDisk.to_string()) {
-            changed_on_disk(&path)
+            changed
         } else {
             e
         }
     })?;
-    app.info(format!("workspace saved to {}", path.display()));
+    app.info(app.tf("slash.ws_saved", &[("path", &path.display())]));
     Ok(())
 }
 
-fn changed_on_disk(path: &Path) -> String {
-    format!(
-        "/ws save: {} changed on disk since the workspace was opened or saved; /ws open it again or save under another name",
-        path.display()
-    )
+fn changed_on_disk(app: &App, path: &Path) -> String {
+    app.tf("slash.ws_changed_on_disk", &[("path", &path.display())])
 }
 
 /// A folder replaces the workspace as its only root, a `.vr-workspace` file opens its roots.
@@ -1068,8 +1111,9 @@ fn changed_on_disk(path: &Path) -> String {
 fn ws_open(app: &mut App, arg: &str) -> Result<(), String> {
     let path = resolve_arg(app, arg);
     // Checked and read off the UI thread (W-2): a FIFO or a dead mount never hangs the window.
+    let lang = app.lang();
     app.open_folder_or_workspace(path)
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.message(lang))
 }
 
 fn ws_recent(app: &mut App, arg: &str) -> Result<(), String> {
@@ -1084,7 +1128,7 @@ fn ws_recent(app: &mut App, arg: &str) -> Result<(), String> {
         .and_then(|n| n.checked_sub(1))
         .and_then(|i| app.recent_workspaces.entries.get(i))
         .cloned()
-        .ok_or_else(|| format!("/ws recent: no recent workspace {arg}"))?;
+        .ok_or_else(|| app.tf("slash.ws_recent_none", &[("arg", &arg)]))?;
     open_recent_workspace(app, &entry)
 }
 
@@ -1094,15 +1138,14 @@ pub fn open_recent_workspace(
     app: &mut App,
     entry: &vr_config::RecentWorkspace,
 ) -> Result<(), String> {
+    let lang = app.lang();
     app.open_workspace_from(entry.file.clone(), entry.roots.clone())
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.message(lang))
 }
 
 fn theme(app: &mut App, name: &str) -> Result<(), String> {
     app.settings.theme = name.to_string();
-    app.info(format!(
-        "theme {name} for this session (settings.toml `theme` keeps it)"
-    ));
+    app.info(app.tf("slash.theme_session", &[("name", &name)]));
     Ok(())
 }
 
@@ -1139,10 +1182,10 @@ fn quit_discard(app: &mut App, _: &str) -> Result<(), String> {
 
 /// The active tab's file, or why there is none.
 fn active_file(app: &App) -> Result<PathBuf, String> {
-    let doc = app.active_doc().ok_or(NO_FILE)?;
+    let doc = app.active_doc().ok_or(app.t("slash.no_file"))?;
     doc.path
         .clone()
-        .ok_or_else(|| "this tab has no file name yet: save it first".to_string())
+        .ok_or_else(|| app.t("slash.no_name_yet").to_string())
 }
 
 /// The explorer's rename (same checks, open tabs follow) for the active file, in the
@@ -1153,25 +1196,23 @@ fn rename(app: &mut App, name: &str) -> Result<(), String> {
         .workspace
         .root_of(&path)
         .map(|r| r.path.clone())
-        .ok_or_else(|| {
-            format!(
-                "{} is outside the workspace folders: /rename works inside them",
-                path.display()
-            )
-        })?;
+        .ok_or_else(|| app.tf("slash.rename_outside", &[("path", &path.display())]))?;
     // `rename_in` moves the recent-files entry too.
     if let Some(to) = super::explorer::rename_in(app, &root, &path, name)? {
         let shown = app.display_path(&to);
-        app.info(format!("renamed to {shown}"));
+        app.info(app.tf("slash.renamed", &[("name", &shown)]));
     }
     Ok(())
 }
 
 fn copy_text(app: &mut App, text: String) -> Result<(), String> {
-    app.clipboard
-        .set(&text)
-        .map_err(|e| format!("clipboard: {e}"))?;
-    app.info(format!("copied {text}"));
+    app.clipboard.set(&text).map_err(|e| {
+        app.tf(
+            "slash.clipboard",
+            &[("error", &crate::clipboard::error_text(app.lang(), &e))],
+        )
+    })?;
+    app.info(app.tf("slash.copied", &[("text", &text)]));
     Ok(())
 }
 
@@ -1188,7 +1229,7 @@ fn copy_relpath(app: &mut App, _: &str) -> Result<(), String> {
         .root_of(&path)
         .and_then(|r| path.strip_prefix(&r.path).ok())
         .map(|p| p.display().to_string())
-        .ok_or_else(|| format!("{} is not inside a workspace folder", path.display()))?;
+        .ok_or_else(|| app.tf("slash.not_in_root", &[("path", &path.display())]))?;
     copy_text(app, rel)
 }
 
@@ -1222,13 +1263,13 @@ fn edit_text(
     f: impl FnOnce(&mut vr_core::Document) -> bool,
 ) -> Result<(), String> {
     if app.docs.is_empty() {
-        return Err(NO_FILE.into());
+        return Err(app.t("slash.no_file").into());
     }
     let Some(doc) = app.editable_doc() else {
         return Ok(());
     };
     if !f(doc) {
-        app.info(format!("/{name}: nothing to change"));
+        app.info(app.tf("slash.nothing_to_change", &[("name", &name)]));
     }
     Ok(())
 }
@@ -1382,26 +1423,74 @@ fn eol(app: &mut App, arg: &str) -> Result<(), String> {
         true
     })?;
     if no_breaks {
-        app.info(format!(
-            "/eol: no line breaks yet; new lines use {name} (Enter, paste)"
-        ));
+        app.info(app.tf("slash.eol_none", &[("name", &name)]));
     } else if already {
-        app.info(format!("/eol: the line breaks are already {name}"));
+        app.info(app.tf("slash.eol_already", &[("name", &name)]));
     }
     Ok(())
 }
 
-/// Works in read mode too: the text does not change.
+/// `/lang en|vi`: the interface language; any other id: the active file's grammar. Works in
+/// read mode too: the text does not change.
 fn lang(app: &mut App, id: &str) -> Result<(), String> {
+    if let Some(to) = vr_config::UiLanguage::from_id(id) {
+        interface_language(app, to);
+        return Ok(());
+    }
     if app.docs.is_empty() {
-        return Err(NO_FILE.into());
+        return Err(app.t("slash.no_file").into());
     }
     if !app.syntax.set_language(app.active, id) {
-        return Err(format!("/lang: no language {id} (Tab lists them)"));
+        return Err(app.tf("lang.no_language", &[("id", &id)]));
     }
     app.sync_syntax();
-    app.info(format!("highlighted as {id} until the tab closes"));
+    app.info(app.tf("slash.highlighted", &[("id", &id)]));
     Ok(())
+}
+
+/// Switches the interface text to `to` at once (every frame reads `settings.language`) and
+/// writes `language` into settings.toml so the next start keeps it (AC-19). A file that cannot
+/// be written leaves the switch for this session and says why.
+fn interface_language(app: &mut App, to: vr_config::UiLanguage) {
+    let name = to.native_name();
+    if app.settings.language == to && app.settings_file.language == to {
+        app.info(app.tf("lang.already", &[("name", &name)]));
+        return;
+    }
+    let mut new = app.settings.clone();
+    new.language = to;
+    apply_settings(app, new);
+    app.dirty = true;
+    let saved = match &app.config_dir {
+        Some(dir) => app
+            .settings
+            .save_value(&dir.join(crate::config_reload::SETTINGS_FILE), "language")
+            .map_err(|e| save_error_text(app, &e)),
+        None => Err(app.t("lang.err_no_config_dir").to_string()),
+    };
+    match saved {
+        Ok(()) => {
+            // The file now says `to`: the watcher's event for this write applies nothing.
+            app.settings_file.language = to;
+            app.info(app.tf("lang.switched", &[("name", &name)]));
+        }
+        Err(e) => app.warn(app.tf("lang.session_only", &[("name", &name), ("error", &e)])),
+    }
+}
+
+/// The reason a settings write failed, in the interface language.
+fn save_error_text(app: &App, e: &vr_config::SaveError) -> String {
+    use vr_config::SaveError;
+    match e {
+        SaveError::UnknownSetting(key) => app.tf("lang.err_unknown", &[("key", key)]),
+        SaveError::Io { path, error } => app.tf("lang.err_io", &[("path", path), ("error", error)]),
+        SaveError::Broken { path, detail } => {
+            app.tf("lang.err_broken", &[("path", path), ("detail", detail)])
+        }
+        SaveError::CouldNotPlace { path, key } => {
+            app.tf("lang.err_place", &[("path", path), ("key", key)])
+        }
+    }
 }
 
 // ---- phase 2: settings ----------------------------------------------------------------------
@@ -1413,17 +1502,14 @@ fn set(app: &mut App, arg: &str) -> Result<(), String> {
         .map_or((arg, ""), |(n, v)| (n, v.trim()));
     let new = app.settings.with_value(name, value)?;
     if name == "theme" && !THEMES.contains(&new.theme.as_str()) {
-        return Err(format!(
-            "theme: {} is not one of {}",
-            new.theme,
-            THEMES.join(", ")
+        return Err(app.tf(
+            "slash.theme_not_one_of",
+            &[("theme", &new.theme), ("themes", &THEMES.join(", "))],
         ));
     }
     apply_settings(app, new);
     let now = app.settings.value_text(name).unwrap_or_default();
-    app.info(format!(
-        "{name} = {now} for this session (settings.toml keeps its value)"
-    ));
+    app.info(app.tf("slash.set_session", &[("name", &name), ("now", &now)]));
     Ok(())
 }
 
@@ -1468,6 +1554,9 @@ pub(crate) fn apply_settings(app: &mut App, new: vr_config::Settings) {
         app.terminal.position = new.terminal_position;
         app.dirty = true;
     }
+    if old.language != new.language {
+        refresh_keys_tab(app);
+    }
     if hidden {
         app.run_command("explorer.toggle_hidden", CmdArgs::None);
     }
@@ -1482,7 +1571,7 @@ fn open_user_file(app: &mut App, name: &str, defaults: &str) -> Result<(), Strin
     let dir = app
         .config_dir
         .clone()
-        .ok_or("no configuration folder is known")?;
+        .ok_or(app.t("lang.err_no_config_dir"))?;
     let path = dir.join(name);
     if path.symlink_metadata().is_err() {
         std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -1497,10 +1586,7 @@ fn open_user_file(app: &mut App, name: &str, defaults: &str) -> Result<(), Strin
                 f.write_all(vr_config::user_file_template(defaults).as_bytes())
             });
         match made {
-            Ok(()) => app.info(format!(
-                "{} made from the built-in defaults",
-                path.display()
-            )),
+            Ok(()) => app.info(app.tf("slash.made_default", &[("path", &path.display())])),
             // Made meanwhile (another vr-ide): open that one.
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(format!("{}: {e}", path.display())),
@@ -1508,7 +1594,7 @@ fn open_user_file(app: &mut App, name: &str, defaults: &str) -> Result<(), Strin
     }
     app.open_path(&path).map_err(|e| e.to_string())?;
     app.focus = crate::app::Focus::Editor;
-    app.info(format!("{name}: changes are applied when you save it"));
+    app.info(app.tf("slash.applied_on_save", &[("name", &name)]));
     Ok(())
 }
 
@@ -1529,9 +1615,9 @@ pub fn key_table(app: &App) -> String {
         .keymap
         .bindings()
         .map(|(ctx, k, cmd)| {
-            let title = super::registry::find(cmd).map_or("", |c| c.title);
+            let title = super::registry::find(cmd).map_or("", |c| app.cmd_title(c));
             let note = if crate::event_loop::legacy_unreachable(k) {
-                " (kitty keyboard only)"
+                app.t("slash.keys_kitty")
             } else {
                 ""
             };
@@ -1543,7 +1629,13 @@ pub fn key_table(app: &App) -> String {
             ]
         })
         .collect();
-    let head = ["context", "key", "command", "title"].map(String::from);
+    let head = [
+        app.t("slash.keys_context"),
+        app.t("slash.keys_key"),
+        app.t("slash.keys_command"),
+        app.t("slash.keys_title"),
+    ]
+    .map(String::from);
     let width = |i: usize| {
         rows.iter()
             .chain(std::iter::once(&head))
@@ -1552,15 +1644,22 @@ pub fn key_table(app: &App) -> String {
             .unwrap_or(0)
     };
     let (w0, w1, w2) = (width(0), width(1), width(2));
-    let mut out = String::from(
-        "Key table of the keymap in use (read-only; /keymap opens keymap.toml to change it)\n\n",
-    );
+    let mut out = app.t("slash.keys_heading").to_string();
+    out.push_str("\n\n");
     for r in std::iter::once(&head).chain(rows.iter()) {
         let line = format!("{:w0$}  {:w1$}  {:w2$}  {}", r[0], r[1], r[2], r[3]);
         out.push_str(line.trim_end());
         out.push('\n');
     }
     out
+}
+
+/// Writes the key table again into an open `/keys` tab, so a language change reaches it.
+fn refresh_keys_tab(app: &mut App) {
+    let table = key_table(app);
+    if let Some(i) = app.views.iter().position(|v| v.title == Some(KEYS_TITLE)) {
+        app.docs[i].buffer = vr_core::Buffer::from_str(&table);
+    }
 }
 
 /// A read-only tab without a file holding [`key_table`]; a second `/keys` shows it again.

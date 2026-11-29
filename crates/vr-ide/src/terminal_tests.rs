@@ -995,10 +995,25 @@ fn an_exited_terminal_shows_the_banner_and_enter_restarts_it() {
     wait_status(&app, TermStatus::Exited(3));
     let t = draw(&mut app, 80, 24);
     let text = frame_text(&t);
+    let exited = crate::i18n::tf(
+        crate::i18n::Lang::En,
+        "terminal.exit_long",
+        &[("code", &3), ("close_key", &"ctrl+w")],
+    );
+    assert!(text.contains(exited.trim()), "{text}");
+    // The Vietnamese screen holds no English.
+    app.settings.language = vr_config::UiLanguage::Vi;
+    let text = frame_text(&draw(&mut app, 80, 24));
     assert!(
-        text.contains("[process exited 3] — Enter to restart, ctrl+w to close"),
+        text.contains("[tiến trình đã thoát 3] — Enter để chạy lại, ctrl+w để đóng"),
         "{text}"
     );
+    assert!(
+        !text.contains("to restart") && !text.contains("process exited"),
+        "{text}"
+    );
+    app.settings.language = vr_config::UiLanguage::En;
+    let t = draw(&mut app, 80, 24);
     let bar = row_text(&t, app.layout.terminal.y);
     assert!(bar.contains("[3]"), "exit marker in the tab bar: {bar}");
     // Other keys do nothing; Enter restarts in the same tab.
@@ -1189,8 +1204,9 @@ fn a_program_drag_released_outside_the_panel_still_gets_the_release() {
         area.x + 2,
         area.y + 2,
     ));
-    let drag = mouse(MouseEventKind::Drag(MouseButton::Left), 4, 3);
-    app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 2, 3));
+    let drag = mouse(MouseEventKind::Drag(MouseButton::Left), 32, 3);
+    // Right of the welcome AI button (D77), which a click at the left edge would reach.
+    app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 30, 3));
     assert_eq!(app.focus, Focus::Editor);
     assert!(!crate::commands::terminal::handle_mouse(&mut app, &drag));
 }
@@ -1267,8 +1283,8 @@ fn mouse_selection_copies_and_a_click_focuses() {
         y + 1,
     ));
     assert_eq!(clip.contents().as_deref(), Some("ls --color\ndocs"));
-    // A click in the editor area gives it the keys back.
-    app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 5, 3));
+    // A click in the editor area (right of the welcome AI button, D77) gives it the keys back.
+    app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 30, 3));
     assert_eq!(app.focus, Focus::Editor);
 }
 
@@ -1782,7 +1798,7 @@ fn the_close_x_is_styled_apart_from_the_title() {
 }
 
 /// FR-26 (AC-T1): cells a program leaves at the default colour, the unused rows and the right
-/// margin all take the theme's terminal background, which differs from the editor's.
+/// margin all take the theme's terminal background (the editor's own surface in themes that paint one).
 #[test]
 fn panel_default_background_is_the_terminal_token_in_every_theme() {
     use crate::theme::Theme;
@@ -1813,7 +1829,10 @@ fn panel_default_background_is_the_terminal_token_in_every_theme() {
         ] {
             assert_eq!(cell(x, y).bg, theme.terminal_bg, "{name}: {what}");
         }
-        assert_ne!(theme.terminal_bg, editor_bg, "{name}");
+        // Both panels share the editor's own surface in themes that paint one (AC-10).
+        if theme.text.bg.is_some() {
+            assert_eq!(theme.terminal_bg, editor_bg, "{name}");
+        }
     }
 }
 

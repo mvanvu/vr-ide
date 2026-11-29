@@ -30,7 +30,10 @@ use std::time::{Duration, Instant};
 
 use vr_core::ropey::Rope;
 use vr_core::{DiskStamp, Encoding, FsEvent, Watcher};
-use vr_git::{AheadBehind, Blame, GitError, GitWorker, Head, LineChange, Reply, Repo, Request};
+use vr_fs::{WatchSet, WorkspaceFs};
+use vr_git::{
+    AheadBehind, Blame, GitError, GitExec, GitWorker, Head, LineChange, Reply, Repo, Request,
+};
 
 use crate::app::App;
 use crate::ui::safe_text::sanitize;
@@ -45,6 +48,26 @@ pub const REST: Duration = Duration::from_millis(300);
 const BRANCH_FULL: usize = 32;
 const BRANCH_SHORT: usize = 16;
 
+/// A server host name longer than this is cut in the "no git" notice (SEC-R10).
+const HOST_MAX: usize = 64;
+
+/// Makes the exec of one repo (vr-git shuts an exec down with its repo, so each discovery gets
+/// its own).
+pub(crate) type ExecFactory = Arc<dyn Fn() -> Arc<dyn GitExec> + Send + Sync>;
+
+/// Where git runs in an SSH workspace (AC-R12): every git command goes to the helper through
+/// the exec, `.git` is watched through the window's file system, and paths are the server's.
+struct ServerGit {
+    /// Sanitized and cut (server text, SEC-R10).
+    host: String,
+    /// The server's home, for the "parent repo" label.
+    home: PathBuf,
+    exec: ExecFactory,
+    fs: Arc<dyn WorkspaceFs>,
+    /// The helper said in its hello that the host has no git: nothing is asked.
+    no_git: bool,
+}
+
 /// A discovery result from its thread.
 struct Discovered {
     root: PathBuf,
@@ -52,6 +75,11 @@ struct Discovered {
     repo: Option<Repo>,
     /// `~`-relative work tree when the repo was found above the root (D298).
     parent: Option<String>,
+    /// git itself is missing on the machine that ran it.
+    no_git: bool,
+    /// Whether `<root>/.git` is a folder, as the server sees it (remote only; a local window
+    /// looks when the answer is taken).
+    dot_git_dir: Option<bool>,
 }
 
 /// A running discovery thread. Its git runner lives on that thread, out of reach of
@@ -60,6 +88,8 @@ struct Discovery {
     /// Linux thread id, set first thing on the thread (0 until then or when unknown).
     tid: Arc<AtomicI32>,
     handle: JoinHandle<()>,
+    /// The exec of a remote discovery: shutdown ends its call on the server (no local child).
+    exec: Option<Arc<dyn GitExec>>,
 }
 
 /// How long shutdown keeps killing the gits of discoveries that are still running.
@@ -157,7 +187,6 @@ const BLAME_COMPACT: u16 = 18;
 /// hides (AC-B4).
 const BLAME_FULL_MIN_TEXT: u16 = 48;
 const BLAME_COMPACT_MIN_TEXT: u16 = 32;
-const BLAME_ON: &str = "Blame annotations on";
 /// The other lines of a run from the same commit.
 pub const BLAME_CONTINUATION: &str = "┊";
 /// Changed lines around an edit are matched one by one up to this many lines; a larger edit
@@ -211,7 +240,7 @@ pub struct GitState {
     unborn_git: Vec<(PathBuf, PathBuf)>,
     /// Set by shutdown: a discovery thread that has not run git yet does not start it.
     closed: Arc<AtomicBool>,
-    watcher: Option<Watcher>,
+    watcher: Option<Box<dyn WatchSet>>,
     fs_rx: Option<Receiver<FsEvent>>,
     marks: HashMap<PathBuf, MarkSet>,
     asked_marks: HashMap<PathBuf, (u64, u64)>,
@@ -228,11 +257,20 @@ pub struct GitState {
     asked_file_blame: HashMap<PathBuf, (u64, Option<DiskStamp>, u64)>,
     /// Notices already given since the column was turned on (path, reason): once each.
     blame_noticed: HashSet<(PathBuf, &'static str)>,
+    /// Language of the notices this state words itself; set by [`tick`] and the toggle.
+    lang: crate::i18n::Lang,
     file_blame_sent: u64,
     /// Info notices for the notice line, taken by tick.
     infos: Vec<String>,
     /// Messages for the notice line (a `.git` folder that cannot be watched), taken by tick.
     warnings: Vec<String>,
+    /// Set once the window is an SSH workspace (never unset: one window, one place).
+    server: Option<ServerGit>,
+    /// The "git not found on the host" notice was given (once per window).
+    no_git_noticed: bool,
+    /// Tests: the exec a remote window uses instead of `Remote::git_exec`.
+    #[cfg(test)]
+    pub(crate) test_exec: Option<ExecFactory>,
 }
 
 impl Default for GitState {
@@ -266,9 +304,14 @@ impl Default for GitState {
             file_blames: HashMap::new(),
             asked_file_blame: HashMap::new(),
             blame_noticed: HashSet::new(),
+            lang: crate::i18n::Lang::default(),
             file_blame_sent: 0,
             infos: Vec::new(),
             warnings: Vec::new(),
+            server: None,
+            no_git_noticed: false,
+            #[cfg(test)]
+            test_exec: None,
         }
     }
 }
@@ -494,9 +537,64 @@ pub fn start(app: &mut App) {
     roots_changed(app);
 }
 
+/// Follows the window's place: once it is an SSH workspace, every local repo, watch and answer
+/// goes and the roots are found again on the server (their paths are the server's now).
+/// Returns whether that happened.
+fn sync_place(app: &mut App) -> bool {
+    if app.git.server.is_some() {
+        return false;
+    }
+    let Some(remote) = app.remote() else {
+        return false;
+    };
+    let info = remote.info();
+    let from = remote.clone();
+    #[allow(unused_mut)]
+    let mut exec: ExecFactory = Arc::new(move || from.git_exec());
+    #[cfg(test)]
+    if let Some(f) = app.git.test_exec.clone() {
+        exec = f;
+    }
+    let server = ServerGit {
+        host: cut(&sanitize(&info.host), HOST_MAX),
+        home: info.home.clone(),
+        exec,
+        fs: app.fs(),
+        no_git: info.git.is_none(),
+    };
+    let git = &mut app.git;
+    let started = git.started;
+    git.shutdown();
+    git.started = started;
+    git.server = Some(server);
+    if git.server.as_ref().is_some_and(|s| s.no_git) {
+        notice_no_git(git);
+    }
+    app.dirty = true;
+    true
+}
+
+/// The "git not found on the host" notice of a remote window, once per window.
+fn notice_no_git(git: &mut GitState) {
+    let Some(s) = &git.server else {
+        return;
+    };
+    if !git.no_git_noticed {
+        git.no_git_noticed = true;
+        git.warnings.push(no_git_notice(git.lang, &s.host));
+    }
+}
+
+/// "git was not found on <host>"; the host is server text, sanitized and cut here.
+pub fn no_git_notice(lang: crate::i18n::Lang, host: &str) -> String {
+    let host = cut(&sanitize(host), HOST_MAX);
+    crate::i18n::tf(lang, "git.no_git_host", &[("host", &host)])
+}
+
 /// Brings the per-root repos in step with the workspace: new roots are discovered off the UI
 /// thread, removed ones end their worker (when no other root uses the repo).
 pub fn roots_changed(app: &mut App) {
+    sync_place(app);
     let git = &mut app.git;
     if !git.started {
         return;
@@ -526,6 +624,9 @@ pub fn roots_changed(app: &mut App) {
 fn discover(git: &mut GitState, root: &Path) -> RootState {
     git.next_generation += 1;
     let generation = git.next_generation;
+    if git.server.as_ref().is_some_and(|s| s.no_git) {
+        return RootState::NoRepo;
+    }
     if spawn_discovery(git, root, generation) {
         RootState::Discovering(generation)
     } else {
@@ -535,7 +636,13 @@ fn discover(git: &mut GitState, root: &Path) -> RootState {
 
 fn spawn_discovery(git: &mut GitState, root: &Path, generation: u64) -> bool {
     git.discoveries.retain(|d| !d.handle.is_finished());
-    let (tx, opts, root) = (git.tx.clone(), git.options.clone(), root.to_path_buf());
+    let (tx, mut opts, root) = (git.tx.clone(), git.options.clone(), root.to_path_buf());
+    // A remote window runs every git and probe of this repo on the server.
+    let exec = git.server.as_ref().map(|s| (s.exec)());
+    let home = git.server.as_ref().map(|s| s.home.clone());
+    if exec.is_some() {
+        opts.exec = exec.clone();
+    }
     let tid = Arc::new(AtomicI32::new(0));
     let (my_tid, closed) = (tid.clone(), git.closed.clone());
     let spawned = std::thread::Builder::new()
@@ -545,22 +652,42 @@ fn spawn_discovery(git: &mut GitState, root: &Path, generation: u64) -> bool {
             if closed.load(Ordering::SeqCst) {
                 return;
             }
-            // Errors (no git binary, a refused repo) mean "no repo": nothing is shown.
-            let repo = Repo::discover_with(&root, opts).ok().flatten();
-            let parent = repo
-                .as_ref()
-                .filter(|r| r.is_parent_repo_of(&root))
-                .map(|r| home_relative(r.workdir()));
+            let remote = opts.exec.clone().filter(|_| home.is_some());
+            // Other errors (a refused repo, a timeout) mean "no repo": nothing is shown.
+            let (repo, no_git) = match Repo::discover_with(&root, opts) {
+                Ok(repo) => (repo, false),
+                Err(GitError::GitNotFound) => (None, true),
+                Err(_) => (None, false),
+            };
+            let parent =
+                repo.as_ref()
+                    .filter(|r| r.is_parent_repo_of(&root))
+                    .map(|r| match &home {
+                        Some(h) => home_relative_to(r.workdir(), Some(h)),
+                        None => home_relative(r.workdir()),
+                    });
+            // Asked here, off the UI thread: on the server it is a round trip.
+            let dot_git_dir = match (&remote, &repo) {
+                (Some(exec), None) if !no_git => Some(
+                    exec.probe(&[&root.join(".git")])
+                        .first()
+                        .is_some_and(|p| p.as_ref().is_some_and(|p| p.is_dir)),
+                ),
+                (Some(_), _) => Some(false),
+                (None, _) => None,
+            };
             let _ = tx.send(Discovered {
                 root,
                 generation,
                 repo,
                 parent,
+                no_git,
+                dot_git_dir,
             });
         });
     match spawned {
         Ok(handle) => {
-            git.discoveries.push(Discovery { tid, handle });
+            git.discoveries.push(Discovery { tid, handle, exec });
             true
         }
         Err(_) => false,
@@ -581,6 +708,12 @@ fn current_tid() -> i32 {
 /// (`/proc/self/task/<tid>/children`), so only gits of these threads are hit.
 fn kill_discoveries(mut running: Vec<Discovery>) {
     let end = Instant::now() + DISCOVERY_KILL_WAIT;
+    // A remote discovery's git runs on the server: its exec cancels the call.
+    for d in running.iter().filter(|d| !d.handle.is_finished()) {
+        if let Some(exec) = &d.exec {
+            exec.shutdown();
+        }
+    }
     loop {
         running.retain(|d| !d.handle.is_finished());
         if running.is_empty() || Instant::now() >= end {
@@ -618,7 +751,13 @@ fn kill_children_of_thread(tid: i32) {
 /// `path` with the home folder written `~`, sanitized for display.
 pub(crate) fn home_relative(path: &Path) -> String {
     let home = std::env::var_os("HOME").map(PathBuf::from);
-    let shown = match home.as_deref().and_then(|h| path.strip_prefix(h).ok()) {
+    home_relative_to(path, home.as_deref())
+}
+
+/// `path` with `home` written `~`, sanitized for display (a remote window passes the
+/// server's home).
+pub(crate) fn home_relative_to(path: &Path, home: Option<&Path>) -> String {
+    let shown = match home.and_then(|h| path.strip_prefix(h).ok()) {
         Some(rest) if rest.as_os_str().is_empty() => "~".to_string(),
         Some(rest) => format!("~/{}", rest.display()),
         None => path.display().to_string(),
@@ -667,13 +806,18 @@ fn drain_discovered(app: &mut App) {
             continue;
         };
         let look_again = std::mem::take(&mut git.roots[i].look_again);
+        if d.no_git && git.server.is_some() {
+            git.roots[i].state = RootState::NoRepo;
+            notice_no_git(git);
+            continue;
+        }
         let Some(repo) = d.repo else {
             git.roots[i].state = if look_again {
                 discover(git, &d.root)
             } else {
                 RootState::NoRepo
             };
-            watch_unborn(git, &d.root);
+            watch_unborn(git, &d.root, d.dot_git_dir);
             continue;
         };
         unwatch_unborn(git, &d.root);
@@ -723,17 +867,27 @@ fn add_repo(git: &mut GitState, repo: Repo) -> u64 {
 /// HEAD, the index, packed-refs and FETCH_HEAD are entries of the git dir (one flat watch);
 /// branch and remote refs live under `refs/` (one recursive watch, a small tree).
 /// The `.git` watcher, made on first use (a failure is a notice, once per try).
-fn git_watcher(git: &mut GitState) -> Option<&mut Watcher> {
+fn git_watcher(git: &mut GitState) -> Option<&mut Box<dyn WatchSet>> {
     if git.watcher.is_none() {
         let (tx, rx) = mpsc::channel();
-        match Watcher::new(tx) {
+        // A remote window watches through its file system (the helper's watches).
+        let made: Result<Box<dyn WatchSet>, String> = match &git.server {
+            Some(s) => s.fs.watcher(tx).map_err(|e| sanitize(&e.to_string())),
+            // Local window only: a remote one took the arm above.
+            None => Watcher::new(tx) // place: guarded
+                .map(|w| Box::new(w) as Box<dyn WatchSet>)
+                .map_err(|e| e.to_string()),
+        };
+        match made {
             Ok(w) => {
                 git.watcher = Some(w);
                 git.fs_rx = Some(rx);
             }
             Err(err) => {
-                git.warnings.push(format!(
-                    "git: cannot watch .git ({err}); branch and marks refresh after edits only"
+                git.warnings.push(crate::i18n::tf(
+                    git.lang,
+                    "git.cannot_watch",
+                    &[("error", &err)],
                 ));
                 return None;
             }
@@ -744,9 +898,14 @@ fn git_watcher(git: &mut GitState) -> Option<&mut Watcher> {
 
 /// `<root>/.git` is a folder but no repo was found: git is still making it (the root's
 /// own watch saw it appear before HEAD was written). Watching it finds the repo once done.
-fn watch_unborn(git: &mut GitState, root: &Path) {
+fn watch_unborn(git: &mut GitState, root: &Path, server_says: Option<bool>) {
     let dot_git = root.join(".git");
-    let is_dir = std::fs::symlink_metadata(&dot_git).is_ok_and(|m| m.is_dir());
+    // A remote root is never looked at on the local disk: the discovery asked the server.
+    let is_dir = match server_says {
+        Some(d) => d,
+        None if git.server.is_some() => false,
+        None => std::fs::symlink_metadata(&dot_git).is_ok_and(|m| m.is_dir()), // place: guarded
+    };
     if !is_dir || git.unborn_git.iter().any(|(r, _)| r == root) {
         return;
     }
@@ -785,9 +944,10 @@ fn watch_repo(git: &mut GitState, e: &mut RepoEntry) {
         Err(err) => failed.push(err.to_string()),
     }
     for f in failed {
-        git.warnings.push(format!(
-            "git: {}; branch and marks refresh after edits only",
-            sanitize(&f)
+        git.warnings.push(crate::i18n::tf(
+            git.lang,
+            "git.watch_failed",
+            &[("error", &sanitize(&f))],
         ));
     }
 }
@@ -1043,8 +1203,12 @@ fn drain_responses(app: &mut App) {
 /// Called from [`App::tick`]: takes discoveries, `.git` events and answers, then asks for what
 /// the active document needs and updates the inline blame.
 pub fn tick(app: &mut App, now: Instant) {
+    app.git.lang = app.lang();
     if !app.git.started {
         return;
+    }
+    if sync_place(app) {
+        roots_changed(app);
     }
     drain_discovered(app);
     drain_git_events(app);
@@ -1065,7 +1229,8 @@ fn blame_infos(app: &mut App) {
     if infos.is_empty() {
         return;
     }
-    app.notices.retain(|n| n.text != BLAME_ON);
+    let blame_on = app.t("git.blame_on");
+    app.notices.retain(|n| n.text != blame_on);
     for i in infos {
         app.info(i);
     }
@@ -1185,7 +1350,7 @@ fn schedule(app: &mut App, now: Instant) {
         Some(b) if blame_on && rested => b
             .blame
             .as_ref()
-            .and_then(|bl| annotation(bl, line, git.now_secs)),
+            .and_then(|bl| annotation(git.lang, bl, line, git.now_secs)),
         _ => None,
     };
     let inline = text.map(|text| Inline {
@@ -1198,10 +1363,15 @@ fn schedule(app: &mut App, now: Instant) {
 }
 
 /// "Author, 3 days ago • subject" for 0-based `line`, or "You, uncommitted".
-fn annotation(blame: &Blame, line: usize, now_secs: Option<i64>) -> Option<String> {
+fn annotation(
+    lang: crate::i18n::Lang,
+    blame: &Blame,
+    line: usize,
+    now_secs: Option<i64>,
+) -> Option<String> {
     let c = blame.commit_of(line)?;
     if c.uncommitted {
-        return Some("You, uncommitted".to_string());
+        return Some(crate::i18n::t(lang, "git.you_uncommitted").to_string());
     }
     let now = now_secs.unwrap_or_else(|| {
         std::time::SystemTime::now()
@@ -1211,26 +1381,62 @@ fn annotation(blame: &Blame, line: usize, now_secs: Option<i64>) -> Option<Strin
     Some(format!(
         "{}, {} • {}",
         sanitize(&c.author.name),
-        relative_age(now - c.author.time),
+        relative_age(lang, now - c.author.time),
         sanitize(&c.summary)
     ))
 }
 
 /// GitLens-style age: "just now", "5 minutes ago", "3 days ago", "2 years ago".
-pub fn relative_age(secs: i64) -> String {
+pub fn relative_age(lang: crate::i18n::Lang, secs: i64) -> String {
     const MIN: i64 = 60;
     const HOUR: i64 = 60 * MIN;
     const DAY: i64 = 24 * HOUR;
-    let (n, unit) = match secs {
-        s if s < MIN => return "just now".to_string(),
-        s if s < HOUR => (s / MIN, "minute"),
-        s if s < DAY => (s / HOUR, "hour"),
-        s if s < 30 * DAY => (s / DAY, "day"),
-        s if s < 365 * DAY => (s / (30 * DAY), "month"),
-        s => (s / (365 * DAY), "year"),
-    };
-    let plural = if n == 1 { "" } else { "s" };
-    format!("{n} {unit}{plural} ago")
+    use crate::i18n::{pick, t, tf};
+    let ago =
+        |n: i64, one: String, other: String| pick(usize::try_from(n).unwrap_or(0), one, other);
+    match secs {
+        s if s < MIN => t(lang, "git.age_now").to_string(),
+        s if s < HOUR => {
+            let n = s / MIN;
+            ago(
+                n,
+                tf(lang, "git.age_minute", &[("n", &n)]),
+                tf(lang, "git.age_minutes", &[("n", &n)]),
+            )
+        }
+        s if s < DAY => {
+            let n = s / HOUR;
+            ago(
+                n,
+                tf(lang, "git.age_hour", &[("n", &n)]),
+                tf(lang, "git.age_hours", &[("n", &n)]),
+            )
+        }
+        s if s < 30 * DAY => {
+            let n = s / DAY;
+            ago(
+                n,
+                tf(lang, "git.age_day", &[("n", &n)]),
+                tf(lang, "git.age_days", &[("n", &n)]),
+            )
+        }
+        s if s < 365 * DAY => {
+            let n = s / (30 * DAY);
+            ago(
+                n,
+                tf(lang, "git.age_month", &[("n", &n)]),
+                tf(lang, "git.age_months", &[("n", &n)]),
+            )
+        }
+        s => {
+            let n = s / (365 * DAY);
+            ago(
+                n,
+                tf(lang, "git.age_year", &[("n", &n)]),
+                tf(lang, "git.age_years", &[("n", &n)]),
+            )
+        }
+    }
 }
 
 // ---- what the UI draws ----------------------------------------------------------------------
@@ -1251,7 +1457,7 @@ pub fn inline_text(app: &App) -> Option<String> {
 pub fn status_label(app: &App) -> Option<StatusLabel> {
     let path = match app.active_doc() {
         Some(d) => d.path.clone()?,
-        None => app.active_root().path.clone(),
+        None => app.active_root()?.path.clone(),
     };
     let RootState::Repo { serial, parent } = app.git.root_state(&path)? else {
         return None;
@@ -1264,7 +1470,7 @@ pub fn status_label(app: &App) -> Option<StatusLabel> {
         }
         Head::Detached { short, .. } => {
             let short = sanitize(short);
-            (format!("detached {short}"), short)
+            (app.tf("git.detached", &[("short", &short)]), short)
         }
     };
     let sync = e.ahead.as_ref().map_or_else(String::new, |a| {
@@ -1315,10 +1521,12 @@ pub fn toggle_annotations(app: &mut App) {
     git.annotations = !git.annotations;
     git.blame_noticed.clear();
     let on = git.annotations;
+    let lang = app.lang();
+    app.git.lang = lang;
     app.info(if on {
-        BLAME_ON
+        app.t("git.blame_on")
     } else {
-        "Blame annotations off"
+        app.t("git.blame_off")
     });
     if on {
         schedule_annotations(app);
@@ -1373,7 +1581,7 @@ fn schedule_annotations(app: &mut App) {
     let name = app.display_path(&path);
     let doc = &app.docs[app.active];
     if doc.read_only || !matches!(doc.encoding, Encoding::Utf8 | Encoding::Utf8Bom) {
-        let text = format!("Blame annotations: {name} is not UTF-8 text");
+        let text = app.tf("git.blame_not_utf8", &[("name", &name)]);
         notice_once(&mut app.git, &path, "encoding", text);
         return;
     }
@@ -1381,7 +1589,7 @@ fn schedule_annotations(app: &mut App) {
         Some(RootState::Repo { serial, .. }) => *serial,
         Some(RootState::Discovering(_)) => return,
         Some(RootState::NoRepo) | None => {
-            let text = format!("Blame annotations: {name} is not in a git repository");
+            let text = app.tf("git.blame_no_repo", &[("name", &name)]);
             notice_once(&mut app.git, &path, "no-repo", text);
             return;
         }
@@ -1403,11 +1611,11 @@ fn schedule_annotations(app: &mut App) {
     let rope = doc.buffer.text().clone();
     if rope.len_bytes() > git.options.max_file {
         // vr-git would refuse it (TooLarge): said once, nothing asked.
+        let text = app.tf("git.blame_too_large", &[("name", &name)]);
         let git = &mut app.git;
         git.asked_file_blame
             .insert(path.clone(), (serial, stamp, 0));
         git.file_blames.remove(&path);
-        let text = format!("Blame annotations: {name} is too large to blame");
         notice_once(git, &path, "too-large", text);
         return;
     }
@@ -1462,13 +1670,13 @@ fn file_blame_arrived(
         Ok(Reply::Blame(Some(b))) => b,
         Ok(Reply::Blame(None)) => {
             git.file_blames.remove(&path);
-            let text = format!("Blame annotations: {name} is not tracked by git");
+            let text = crate::i18n::tf(git.lang, "git.blame_untracked", &[("name", &name)]);
             notice_once(git, &path, "untracked", text);
             return;
         }
         Err(GitError::TooLarge { .. }) => {
             git.file_blames.remove(&path);
-            let text = format!("Blame annotations: {name} is too large to blame");
+            let text = crate::i18n::tf(git.lang, "git.blame_too_large", &[("name", &name)]);
             notice_once(git, &path, "too-large", text);
             return;
         }
@@ -1476,8 +1684,11 @@ fn file_blame_arrived(
             git.file_blames.remove(&path);
             if git.blame_noticed.insert((path.clone(), "failed")) {
                 // git's own words come from the repo (SEC-15).
-                git.warnings
-                    .push(format!("Blame annotations: {}", sanitize(&e.to_string())));
+                git.warnings.push(crate::i18n::tf(
+                    git.lang,
+                    "git.blame_failed",
+                    &[("error", &sanitize(&e.to_string()))],
+                ));
             }
             return;
         }
@@ -1667,9 +1878,9 @@ pub fn blame_labels(app: &App, top: usize, rows: usize, width: u16) -> Vec<Strin
                 Ann::Blank => pad(String::new()),
                 _ if !starts => pad(BLAME_CONTINUATION.to_string()),
                 Ann::Uncommitted => pad(if compact {
-                    "Uncommitted"
+                    app.t("git.uncommitted_short")
                 } else {
-                    "Not committed yet"
+                    app.t("git.uncommitted")
                 }
                 .to_string()),
                 Ann::Commit(i) => {

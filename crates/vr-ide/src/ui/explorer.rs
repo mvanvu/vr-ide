@@ -26,6 +26,8 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &mut App, theme: &Theme) {
         return;
     }
     let focused = app.focus == Focus::Explorer;
+    // Fetched before the explorer is borrowed for the rows.
+    let reading = app.t("rexplorer.reading");
     let ex = &mut app.explorer;
     let height = usize::from(area.height);
     // Keep the cursor visible, unless the wheel moved the view away from it.
@@ -40,6 +42,32 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &mut App, theme: &Theme) {
     ex.drawn_top = ex.top;
     let inner = area.width - 1;
     buf.set_style(Rect::new(area.x, area.y, inner, area.height), theme.text);
+    if ex.roots.is_empty() {
+        // No folder (AC-1): a short hint and the key of the welcome screen's button.
+        let key = app
+            .display_key(crate::ui::welcome::ADD_WORKSPACE_COMMAND)
+            .map_or_else(
+                || "/ws open".to_string(),
+                |k| app.tf("explorer.add_one", &[("key", &k)]),
+            );
+        for (dy, (text, style)) in [
+            (app.t("welcome.no_folder"), theme.dim),
+            (key.as_str(), theme.dim),
+        ]
+        .into_iter()
+        .enumerate()
+        .take(height)
+        {
+            buf.set_stringn(
+                area.x + 1,
+                area.y + dy as u16,
+                text,
+                usize::from(inner.saturating_sub(1)),
+                style,
+            );
+        }
+        return;
+    }
     for (row_y, (i, row)) in ex
         .rows
         .iter()
@@ -60,7 +88,7 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &mut App, theme: &Theme) {
         // The focused row keeps the selected-row foreground: the kind colours are only checked
         // against the editor and selection backgrounds.
         if !(ex.cursor == i && focused) {
-            let kind = kind_of(&row.name(), row.kind.is_expandable());
+            let kind = kind_of(&row.name(), row.expandable());
             if let Some(fg) = theme.explorer(kind).fg {
                 style = style.fg(fg);
             }
@@ -78,11 +106,18 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &mut App, theme: &Theme) {
         if row.depth == 0 {
             style = style.add_modifier(Modifier::BOLD);
         }
+        if row.reading {
+            style = style.patch(theme.dim).add_modifier(Modifier::ITALIC);
+        }
         let text = format!(
             "{}{}{}",
             " ".repeat(INDENT * row.depth),
             icon(row, ex.expanded.contains(&row.path)),
-            row.name()
+            if row.reading {
+                reading.to_string()
+            } else {
+                display_name(row)
+            }
         );
         // Ignored rows and missing roots are also marked in text, so the flag shows without
         // colours; the marker is kept when a long name is cut.
@@ -103,15 +138,27 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &mut App, theme: &Theme) {
     }
 }
 
+/// A row's name as drawn: names may come from a server, so control and direction characters
+/// are made visible (SEC-R10) and bytes that are not UTF-8 show as `?`.
+fn display_name(row: &Row) -> String {
+    crate::ui::safe_text::sanitize(&row.name()).replace('\u{FFFD}', "?")
+}
+
 fn icon(row: &Row, expanded: bool) -> &'static str {
     if row.missing {
         return "✗ ";
     }
+    // Every server link gets the link mark: the helper reports a folder link that leaves the
+    // root as `Loop` and one it cannot resolve outside as `Broken`, so those kinds do not mean
+    // "loop" or "broken" there. Such rows stay dimmed (see `render`).
+    if row.link {
+        return "↗ ";
+    }
     match row.kind {
-        k if k.is_expandable() && expanded => "▾ ",
-        k if k.is_expandable() => "▸ ",
         NodeKind::Symlink(SymlinkTarget::Loop) => "↻ ",
         NodeKind::Symlink(SymlinkTarget::Broken) => "✗ ",
+        _ if row.expandable() && expanded => "▾ ",
+        _ if row.expandable() => "▸ ",
         _ => "  ",
     }
 }

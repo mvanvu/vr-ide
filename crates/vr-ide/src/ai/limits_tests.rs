@@ -413,6 +413,416 @@ fn the_input_box_is_ignored() {
     assert_eq!(hit("codex", &codex), None);
 }
 
+/// claude 2.1.332 at a subscription limit (USER-7): the limit line under a `⎿` elbow, its own
+/// dim rows under it, then the `/rate-limit-options` dialog it opens by itself in place of the
+/// input box: a top-only border (a plain rule), the title `What do you want to do?`, numbered
+/// choices (`Stop and wait for limit to reset`, `Wait here, then continue automatically at …`,
+/// `Upgrade your plan`, …) and its input guide. Layout from the binary: the dialog is the
+/// `borderStyle:"round"` box with only `borderTop`, titled by `Ye({title})`.
+fn claude_limit_dialog(transcript: &[&str], choices: &[&str]) -> Vec<String> {
+    let rule = "─".repeat(80);
+    let mut rows: Vec<String> = transcript.iter().map(|s| s.to_string()).collect();
+    rows.extend([
+        "".to_string(),
+        rule,
+        " What do you want to do?".into(),
+        "".into(),
+    ]);
+    for (n, c) in choices.iter().enumerate() {
+        let mark = if n == 0 { '❯' } else { ' ' };
+        rows.push(format!(" {mark} {}. {c}", n + 1));
+    }
+    rows.extend(["".to_string(), " Enter to confirm · Esc to cancel".into()]);
+    rows
+}
+
+const LIMIT_TAIL: &[&str] = &[
+    "⏺ Starting 3 background agents.",
+    "⏺ Agent(review A)",
+    "  ⎿  Error: API Error: 429 You've hit your 5-hour limit · resets 3pm (UTC)",
+    "  ⎿  You've hit your 5-hour limit · resets 3pm (UTC)",
+    "     /upgrade to increase your usage limit.",
+];
+
+/// USER-7, D79: the limit line followed by claude's own limit dialog is the limit event, with
+/// the dialog's choices few or many, and with an earlier rule higher up in the transcript.
+#[test]
+fn the_limit_dialog_under_the_line_is_a_hit() {
+    let three = [
+        "Stop and wait for limit to reset",
+        "Upgrade your plan",
+        "Wait here, then continue automatically at 3pm",
+    ];
+    let rows = claude_limit_dialog(LIMIT_TAIL, &three);
+    assert_eq!(hit("claude", &rows), reset(Some(at(27, 15, 0))));
+    // Review A2: at 60 columns the dim `/upgrade …` row under the line looks like its wrap.
+    assert_eq!(hit_cols("claude", &rows, 60), reset(Some(at(27, 15, 0))));
+    let many = [
+        "Switch to Sonnet for this session",
+        "Continue now at lower priority",
+        "Add funds to continue with usage credits",
+        "Upgrade your plan",
+        "Wait here, then continue automatically at 3pm",
+        "Stop and wait for limit to reset",
+    ];
+    let rows = claude_limit_dialog(LIMIT_TAIL, &many);
+    assert_eq!(hit("claude", &rows), reset(Some(at(27, 15, 0))));
+    // A rule the agent drew earlier (a markdown `---`) is not the input box.
+    let mut earlier = vec!["● Plan:", "────────────────────", "● Step one."];
+    earlier.extend(LIMIT_TAIL);
+    let rows = claude_limit_dialog(&earlier, &three);
+    assert_eq!(hit("claude", &rows), reset(Some(at(27, 15, 0))));
+    // The input box drawn above the dialog.
+    let mut boxed = LIMIT_TAIL.to_vec();
+    boxed.extend(["", "────────────────────", "> ", "────────────────────"]);
+    let rows = claude_limit_dialog(&boxed, &three);
+    assert_eq!(hit("claude", &rows), reset(Some(at(27, 15, 0))));
+}
+
+/// SEC-26 still holds around the dialog: output after the line, a dialog without the line, or a
+/// title the agent printed without the dialog's rule is no hit.
+#[test]
+fn the_limit_dialog_alone_proves_nothing() {
+    let choices = ["Stop and wait for limit to reset", "Upgrade your plan"];
+    let went_on = claude_limit_dialog(
+        &[
+            "  ⎿  You've hit your 5-hour limit · resets 3pm (UTC)",
+            "",
+            "● Done. The tests pass.",
+        ],
+        &choices,
+    );
+    assert_eq!(hit("claude", &went_on), None);
+    let no_line = claude_limit_dialog(&["● Done. The tests pass."], &choices);
+    assert_eq!(hit("claude", &no_line), None);
+    let printed = [
+        "  ⎿  You've hit your 5-hour limit · resets 3pm (UTC)",
+        "",
+        "What do you want to do?",
+        " ❯ 1. Stop and wait for limit to reset",
+    ]
+    .map(String::from)
+    .to_vec();
+    assert_eq!(hit("claude", &printed), None);
+}
+
+/// `text` after `lead` word-wrapped the way claude's transcript wraps it at `width` cells: the
+/// rows after the first indented to the text's column.
+fn wrap_rows(lead: &str, text: &str, width: usize) -> Vec<String> {
+    let pad = " ".repeat(lead.chars().count());
+    let room = width.saturating_sub(pad.len()).max(1);
+    let mut lines: Vec<String> = vec![String::new()];
+    for word in text.split(' ') {
+        let line = lines.last_mut().expect("one line");
+        if line.is_empty() {
+            line.push_str(word);
+        } else if line.chars().count() + 1 + word.chars().count() <= room {
+            line.push(' ');
+            line.push_str(word);
+        } else {
+            lines.push(word.to_string());
+        }
+    }
+    lines
+        .iter()
+        .enumerate()
+        .map(|(n, l)| format!("{}{l}", if n == 0 { lead } else { &pad }))
+        .collect()
+}
+
+/// The narrowest AI panel vr-ide draws beside the editor (its separator taken off).
+fn narrowest_panel() -> usize {
+    usize::from(crate::ui::layout::AI_MIN_COLS) - 1
+}
+
+/// claude's limit messages as 2.1.332 composes them, with a short and a long zone name, and
+/// where each one resets.
+fn limit_variants() -> Vec<(&'static str, Zone, Option<LimitHit>)> {
+    let hcm = || Zone::fixed("Asia/Ho_Chi_Minh", 7 * 3600);
+    let dec3 = |h: i64| days_from_civil(2026, 12, 3) * 86_400 + h * 3600;
+    let sticky = |at: i64| {
+        Some(LimitHit {
+            resets_at: Some(at),
+            sticky: true,
+        })
+    };
+    vec![
+        (
+            "You've hit your 5-hour limit · resets 3pm (UTC)",
+            utc(),
+            reset(Some(at(27, 15, 0))),
+        ),
+        (
+            "You've hit your weekly limit · resets Dec 3, 3pm (UTC)",
+            utc(),
+            reset(Some(dec3(15))),
+        ),
+        (
+            "You've hit your Opus limit · resets 3:30pm (UTC)",
+            utc(),
+            sticky(at(27, 15, 30)),
+        ),
+        (
+            "You've hit your 5-hour limit · resets 7:10pm (Asia/Ho_Chi_Minh)",
+            hcm(),
+            reset(Some(at(27, 12, 10))),
+        ),
+        (
+            "You've hit your weekly limit · resets Dec 3, 3pm (Asia/Ho_Chi_Minh)",
+            hcm(),
+            reset(Some(dec3(8))),
+        ),
+        (
+            "You've hit your Opus limit · resets 11:30pm (Asia/Ho_Chi_Minh)",
+            hcm(),
+            sticky(at(27, 16, 30)),
+        ),
+    ]
+}
+
+/// What claude shows right above the limit line: an agent's own row, or the user's request
+/// (the request itself met the limit) in either prompt mark.
+const ABOVE: [&str; 3] = [
+    "⏺ Starting 3 background agents.",
+    "❯ do the task",
+    "> do the task",
+];
+
+/// USER-7: the request the user typed met the limit, so the line comes right under the request
+/// in the transcript (the prompt row there is history, not the input box).
+#[test]
+fn the_limit_line_right_under_the_request_is_a_hit() {
+    let three = ["Stop and wait for limit to reset", "Upgrade your plan"];
+    for prompt in ["❯ do the task", "> do the task"] {
+        let tail = [
+            prompt,
+            "  ⎿  You've hit your 5-hour limit · resets 3pm (UTC)",
+            "     /upgrade to increase your usage limit.",
+        ];
+        let rows = claude_limit_dialog(&tail, &three);
+        assert_eq!(hit("claude", &rows), reset(Some(at(27, 15, 0))), "{prompt}");
+        let rows = claude_screen(&tail);
+        assert_eq!(hit("claude", &rows), reset(Some(at(27, 15, 0))), "{prompt}");
+    }
+}
+
+/// USER-7 (QC A2 round 1): a resumed conversation draws its old limit line again; a request sent
+/// after it (claude's `❯` row in the transcript, above the input box) means the conversation went
+/// on, so that line is no longer the last thing on screen, whatever follows the request.
+#[test]
+fn a_limit_line_above_a_later_request_is_no_hit() {
+    let old = [
+        "❯ do the task",
+        "⏺ Working on it.",
+        "  ⎿  You've hit your 5-hour limit · resets 3pm (UTC)",
+        "",
+    ];
+    let afters: [&[&str]; 5] = [
+        &["❯ Continue where you left off."],
+        &["❯ Continue where you left off.", "", "✻ Thinking…"],
+        &[
+            "❯ Continue where you left off.",
+            "⏺ beta answers: Continue where you left off.",
+        ],
+        &["> Continue where you left off."],
+        // The request wrapped over two rows.
+        &[
+            "❯ Continue where you left off and finish the",
+            "  review of the parser.",
+        ],
+    ];
+    for after in afters {
+        let tail: Vec<&str> = old.iter().chain(after).copied().collect();
+        assert_eq!(hit("claude", &claude_screen(&tail)), None, "{after:?}");
+        for cols in [47, 60, 70, 100] {
+            let rows: Vec<String> = claude_screen(&tail)
+                .into_iter()
+                .flat_map(|r| {
+                    if is_rule(&r) {
+                        vec!["─".repeat(cols)]
+                    } else {
+                        wrap_rows("", &r, cols - 1)
+                    }
+                })
+                .collect();
+            assert_eq!(hit_cols("claude", &rows, cols), None, "{cols} {after:?}");
+        }
+    }
+    // A limit line of its own under the later request is a new limit, with the dialog too.
+    let fresh: Vec<&str> = old
+        .iter()
+        .copied()
+        .chain([
+            "❯ Continue where you left off.",
+            "⏺ Working on the next step.",
+            "  ⎿  You've hit your 5-hour limit · resets 3pm (UTC)",
+            "     /upgrade to increase your usage limit.",
+        ])
+        .collect();
+    assert_eq!(
+        hit("claude", &claude_screen(&fresh)),
+        reset(Some(at(27, 15, 0)))
+    );
+    let three = ["Stop and wait for limit to reset", "Upgrade your plan"];
+    assert_eq!(
+        hit("claude", &claude_limit_dialog(&fresh, &three)),
+        reset(Some(at(27, 15, 0)))
+    );
+}
+
+/// USER-7, review A2: the limit line is found at every panel width, whatever dim row claude
+/// puts under it at the same column, whatever is above it, and whether the limit dialog or the
+/// input box follows. The line is wrapped at the panel width and up to [`WRAP_SLACK`] cells
+/// inside it.
+#[test]
+fn the_limit_line_is_found_at_every_panel_width() {
+    // Every dim row claude 2.1.332 draws under the line (its `s0` map), none, and two.
+    let hints: [&[&str]; 10] = [
+        &[],
+        &["Opening your options…"],
+        &["/usage-credits to adjust your monthly spend limit."],
+        &["/usage-credits to finish what you’re working on."],
+        &["/login to switch to an API usage-billed account."],
+        &["Your admin can enable extra usage at https://claude.ai/admin-settings/usage."],
+        &["/usage-credits to request more usage from your admin."],
+        &["/upgrade to increase your usage limit."],
+        &["/upgrade or /usage-credits to finish what you’re working on."],
+        &[
+            "/upgrade to increase your usage limit.",
+            "Opening your options…",
+        ],
+    ];
+    let choices = [
+        "Stop and wait for limit to reset",
+        "Upgrade your plan",
+        "Wait here, then continue automatically at 3pm",
+    ];
+    let mut misses = Vec::new();
+    for (message, zone, want) in limit_variants() {
+        for cols in narrowest_panel()..=200 {
+            for width in cols - WRAP_SLACK..=cols {
+                for (n, hint) in hints.into_iter().enumerate() {
+                    // Each row above in turn: every one meets every width and hint row.
+                    let above = ABOVE[(cols + width + n) % ABOVE.len()];
+                    let mut transcript = vec![above.to_string()];
+                    transcript.extend(wrap_rows("  ⎿  ", message, width));
+                    for h in hint {
+                        transcript.extend(wrap_rows("     ", h, width));
+                    }
+                    let lines: Vec<&str> = transcript.iter().map(String::as_str).collect();
+                    let mut dialog = claude_limit_dialog(&lines, &choices);
+                    let rule = lines.len() + 1;
+                    dialog[rule] = "─".repeat(cols);
+                    for (name, rows) in [("dialog", dialog), ("box", claude_screen(&lines))] {
+                        let refs: Vec<&str> = rows.iter().map(String::as_str).collect();
+                        let got = limit_hit_at("claude", &refs, cols, now(), &zone);
+                        if got != want {
+                            misses.push(format!(
+                                "{cols} cols (wrap {width}), {name}, above {above:?}, hint {hint:?}: {message:?} -> {got:?}"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        misses.is_empty(),
+        "{} misses, first: {:#?}",
+        misses.len(),
+        &misses[..misses.len().min(8)]
+    );
+}
+
+/// AC-20 at every panel width: a failed agent's 429 row wrapped at the panel width still counts
+/// with a full report.
+#[test]
+fn background_agents_rows_are_found_at_every_panel_width() {
+    let until = at(27, 15, 0);
+    let full = report(100.0, Some(until));
+    let mut misses = Vec::new();
+    // claude 2.1.332 gives a subscriber the limit message itself as the request's error (no
+    // `API Error:` prefix) and shows a failed tool's result as `Error: <message>`; the
+    // `API Error: 429` form is kept in case the row carries the status.
+    let forms = ["", "Error: ", "Error: API Error: 429 "];
+    let rows = limit_variants()
+        .into_iter()
+        .flat_map(|(message, _, _)| forms.map(|f| format!("{f}{message}")));
+    for row in rows {
+        for cols in narrowest_panel()..=200 {
+            for width in cols - WRAP_SLACK..=cols {
+                let mut transcript = vec!["⏺ Agent(review A)".to_string()];
+                transcript.extend(wrap_rows("  ⎿  ", &row, width));
+                transcript.push("⏺ Both review agents failed; waiting for you.".into());
+                let lines: Vec<&str> = transcript.iter().map(String::as_str).collect();
+                let got = agents_hit(&claude_screen(&lines), Some(&full), cols);
+                if got != reset(Some(until)) {
+                    misses.push(format!("{cols} cols (wrap {width}): {row:?} -> {got:?}"));
+                }
+            }
+        }
+    }
+    assert!(
+        misses.is_empty(),
+        "{} misses, first: {:#?}",
+        misses.len(),
+        &misses[..misses.len().min(8)]
+    );
+}
+
+fn report(used: f64, resets_at: Option<i64>) -> Usage {
+    Usage {
+        session_id: None,
+        five_hour: Some(usage::Window {
+            used_percentage: used,
+            resets_at,
+        }),
+        seven_day: None,
+        model: None,
+    }
+}
+
+fn agents_hit(rows: &[String], u: Option<&Usage>, cols: usize) -> Option<LimitHit> {
+    let refs: Vec<&str> = rows.iter().map(String::as_str).collect();
+    agents_limit(Tool::Claude, &Screen::new(&refs, cols), u, now()).map(|(hit, _)| hit)
+}
+
+/// AC-20: only the background agents met the limit and the main session is back at its input
+/// box: their 429 rows count together with the session's report saying the window is used up,
+/// and the limit lasts until that report's reset.
+#[test]
+fn background_agents_at_the_limit_with_a_full_report_hit() {
+    let rows = claude_screen(&[
+        "⏺ Agent(review A)",
+        "  ⎿  Error: API Error: 429 You've hit your 5-hour limit · resets",
+        "     3pm (UTC)",
+        "⏺ Both review agents failed; waiting for you.",
+    ]);
+    let until = at(27, 15, 0);
+    let full = report(100.0, Some(until));
+    assert_eq!(hit("claude", &rows), None, "no limit line of its own");
+    assert_eq!(agents_hit(&rows, Some(&full), 70), reset(Some(until)));
+    // Without the report the rows are only the agent's text (SEC-26).
+    assert_eq!(agents_hit(&rows, None, 70), None);
+    assert_eq!(
+        agents_hit(&rows, Some(&report(99.0, Some(until))), 70),
+        None
+    );
+    assert_eq!(agents_hit(&rows, Some(&report(100.0, None)), 70), None);
+    // A full report without any limit row on screen is not one either: the request that
+    // filled the window may have been answered.
+    let quiet = claude_screen(&["● Done. The tests pass."]);
+    assert_eq!(agents_hit(&quiet, Some(&full), 80), None);
+    // The text must be one of claude's messages after a result elbow.
+    let echoed = claude_screen(&["● You've hit your 5-hour limit · resets 3pm (UTC)"]);
+    assert_eq!(agents_hit(&echoed, Some(&full), 80), None);
+    let other = claude_screen(&["  ⎿  Error: You've hit your fast limit · resets in 5m"]);
+    assert_eq!(agents_hit(&other, Some(&full), 80), None);
+    let codex = [String::from("  ⎿  You've hit your 5-hour limit")];
+    let refs: Vec<&str> = codex.iter().map(String::as_str).collect();
+    assert!(agents_limit(Tool::Codex, &Screen::new(&refs, 80), Some(&full), now()).is_none());
+}
+
 /// Text the agent shows is matched by the same whole-line rule: only a line that is exactly the
 /// tool's message, after the tool's own markers, counts.
 #[test]
@@ -814,6 +1224,7 @@ fn entry(works: bool, limited_until: Option<i64>) -> AccountState {
         limited_until,
         sticky: false,
         guessed: false,
+        ..Default::default()
     }
 }
 
@@ -832,6 +1243,7 @@ fn state_roundtrip_and_mode_0600() {
             limited_until: Some(soon),
             sticky: true,
             guessed: false,
+            ..Default::default()
         },
     );
     save_state(d.path(), &map).unwrap();
@@ -971,4 +1383,269 @@ fn state_file_in_a_private_folder_keeps_0600() {
         std::fs::metadata(d.path().join(STATE_FILE)).unwrap().ino(),
         before
     );
+}
+
+/// D90: where a limit line stands against the continue prompt typed at a reset tells the run's
+/// next limit from the one it waited out.
+#[test]
+fn a_limit_line_is_new_when_no_continue_prompt_lies_under_it() {
+    const LINE: &str = "  ⎿  You've hit your 5-hour limit · resets 3pm";
+    const PROMPT: &str = "Continue where you left off.";
+    // (a limit line is found, it counts as new) with `typed` in the input box.
+    let new = |transcript: &[&str], typed: &str| {
+        let mut rows = claude_screen(transcript);
+        let input = rows.len() - 3;
+        rows[input].push_str(typed);
+        let refs: Vec<&str> = rows.iter().map(String::as_str).collect();
+        let screen = Screen::new(&refs, 80);
+        let row = find_limit_at(Tool::Claude, &screen, now(), &Zone::fixed("UTC", 0)).map(|f| f.2);
+        (
+            row.is_some(),
+            after_prompt(&screen, "Continue where y", row),
+        )
+    };
+    let request = format!("> {PROMPT}");
+    // The run answered the prompt with its limit: the request, then the new line.
+    assert_eq!(new(&[LINE, "", &request, LINE], ""), (true, true));
+    // The prompt is in the input box, not sent yet: the line above it is the old one.
+    assert_eq!(new(&["> do the task", LINE], PROMPT), (true, false));
+    // A second round: the first round's request above the line does not make it new.
+    assert_eq!(new(&[&request, LINE], PROMPT), (true, false));
+    // The screen was drawn anew without the prompt: counted as new rather than passed over.
+    assert_eq!(new(&["> do the task", LINE], ""), (true, true));
+    // A limit only in the rows of background agents has no row of its own.
+    let rows = claude_screen(&[LINE, "", &request, LINE]);
+    let refs: Vec<&str> = rows.iter().map(String::as_str).collect();
+    let screen = Screen::new(&refs, 80);
+    assert!(!after_prompt(&screen, "Continue where y", None));
+    assert!(after_prompt(&screen, "no such prompt", None));
+}
+
+// ---- last-known usage and the login state (D92) -------------------------------------------------
+
+fn window(percent: f64, resets_at: Option<i64>) -> Option<crate::ai::usage::Window> {
+    Some(crate::ai::usage::Window {
+        used_percentage: percent,
+        resets_at,
+    })
+}
+
+fn last_usage(as_of: i64) -> LastUsage {
+    LastUsage {
+        five_hour: window(63.0, Some(as_of + 3600)),
+        seven_day: window(41.0, Some(as_of + 3 * 86_400)),
+        as_of,
+    }
+}
+
+/// A file written before D92 (no `login_needed`, no `usage`) still loads: the login state is
+/// read from `works` and no usage is known.
+#[test]
+fn an_old_state_file_loads_with_its_login_state_and_no_usage() {
+    let d = state_dir();
+    let soon = crate::ai::usage::now_secs() + 3600;
+    let text = serde_json::json!({
+        "claude/work": {"works": true},
+        "codex/work": {"works": false, "limited_until": soon},
+    });
+    std::fs::write(d.path().join(STATE_FILE), text.to_string()).unwrap();
+    let map = load_state(d.path());
+    assert_eq!(map["claude/work"].login(), Login::Working);
+    assert_eq!(map["claude/work"].usage, None);
+    assert_eq!(map["codex/work"].login(), Login::Unknown);
+    assert_eq!(map["codex/work"].limited_until, Some(soon));
+}
+
+/// A login screen on an account never seen before is kept as "login needed", so it can be told
+/// from "never used" (`clean` keeps it); a later validated report makes it working again.
+#[test]
+fn login_needed_is_kept_and_a_report_ends_it() {
+    let d = state_dir();
+    let mut w = Writes::default();
+    w.record(d.path(), "claude/work", Record::NotWorking);
+    let map = load_state(d.path());
+    let e = map["claude/work"];
+    assert_eq!(e.login(), Login::Needed);
+    assert!(!e.works, "the switch still reads it as not working");
+    assert_eq!(AccountState::default().login(), Login::Unknown);
+    // A working account that shows its login screen: needed, no longer working.
+    update_state(d.path(), |m| {
+        m.insert("claude/home".into(), entry(true, None));
+    })
+    .unwrap();
+    w.record(d.path(), "claude/home", Record::NotWorking);
+    let e = load_state(d.path())["claude/home"];
+    assert_eq!((e.works, e.login()), (false, Login::Needed));
+    // A file saying both (another writer's mistake) reads as working: a report proves it.
+    let text = serde_json::json!({"claude/work": {"works": true, "login_needed": true}});
+    std::fs::write(d.path().join(STATE_FILE), text.to_string()).unwrap();
+    assert_eq!(load_state(d.path())["claude/work"].login(), Login::Working);
+}
+
+/// Last-known usage round-trips, keeps an entry that has nothing else (`clean` keeps it), and
+/// only a newer one replaces it (two windows on one account: the latest report wins).
+#[test]
+fn last_usage_roundtrips_and_the_newest_wins() {
+    let d = state_dir();
+    let now = crate::ai::usage::now_secs();
+    let mut w = Writes::default();
+    w.record(d.path(), "claude/work", Record::Usage(last_usage(now - 60)));
+    let map = load_state(d.path());
+    assert_eq!(map["claude/work"].usage, Some(last_usage(now - 60)));
+    assert_eq!(map["claude/work"].login(), Login::Unknown);
+    assert!(!map["claude/work"].works);
+    w.record(
+        d.path(),
+        "claude/work",
+        Record::Usage(last_usage(now - 600)),
+    );
+    assert_eq!(
+        load_state(d.path())["claude/work"].usage,
+        Some(last_usage(now - 60)),
+        "an older report does not replace a newer one"
+    );
+    w.record(d.path(), "claude/work", Record::Usage(last_usage(now)));
+    assert_eq!(
+        load_state(d.path())["claude/work"].usage,
+        Some(last_usage(now))
+    );
+    // A window the report left out stays out.
+    let half = LastUsage {
+        seven_day: None,
+        ..last_usage(now + 1)
+    };
+    w.record(d.path(), "claude/work", Record::Usage(half));
+    assert_eq!(load_state(d.path())["claude/work"].usage, Some(half));
+    // Forgetting the account drops it with the rest.
+    forget(d.path(), "work").unwrap();
+    assert!(load_state(d.path()).is_empty());
+}
+
+/// The usage read from the file is checked as a report is: a bad window is dropped, a bad or
+/// future `as_of` drops the usage, percentages are clamped, a reset far from `as_of` is dropped.
+#[test]
+fn last_usage_from_the_file_is_checked() {
+    let d = state_dir();
+    let now = crate::ai::usage::now_secs();
+    let text = serde_json::json!({
+        "claude/a": {"works": true, "usage": {
+            "five_hour": {"used_percentage": 5000, "resets_at": now + 3600},
+            "seven_day": {"used_percentage": "41"},
+            "as_of": now - 10}},
+        "claude/b": {"works": true, "usage": {
+            "five_hour": {"used_percentage": 10, "resets_at": now + 100 * 86_400},
+            "as_of": now - 10}},
+        "claude/c": {"works": true, "usage": {"five_hour": {"used_percentage": 10}, "as_of": now + 86_400}},
+        "claude/d": {"works": true, "usage": {"five_hour": {"used_percentage": 10}}},
+        "claude/e": {"usage": {"as_of": now}},
+        "claude/f": {"usage": "full"},
+    });
+    std::fs::write(d.path().join(STATE_FILE), text.to_string()).unwrap();
+    let map = load_state(d.path());
+    let a = map["claude/a"].usage.unwrap();
+    assert_eq!(a.five_hour, window(1000.0, Some(now + 3600)));
+    assert_eq!((a.seven_day, a.as_of), (None, now - 10));
+    assert_eq!(map["claude/b"].usage.unwrap().five_hour, window(10.0, None));
+    assert_eq!(map["claude/c"].usage, None, "from the future");
+    assert_eq!(map["claude/d"].usage, None, "no time");
+    assert!(!map.contains_key("claude/e"), "no window: nothing known");
+    assert!(!map.contains_key("claude/f"));
+}
+
+/// While the lock is busy the newest usage record per account is kept (not one per report) and
+/// shown by `Writes::load` until it lands.
+#[test]
+fn busy_lock_keeps_only_the_newest_usage_record() {
+    use rustix::fs::{FlockOperation, Mode, OFlags};
+    let d = state_dir();
+    let now = crate::ai::usage::now_secs();
+    let flags = OFlags::RDWR | OFlags::CREATE | OFlags::CLOEXEC;
+    let other =
+        rustix::fs::open(d.path().join(STATE_LOCK), flags, Mode::RUSR | Mode::WUSR).unwrap();
+    rustix::fs::flock(&other, FlockOperation::LockExclusive).unwrap();
+    let mut w = Writes::default();
+    for n in 0..3 {
+        w.record(d.path(), "claude/work", Record::Usage(last_usage(now + n)));
+    }
+    w.record(d.path(), "claude/home", Record::NotWorking);
+    assert_eq!(w.unsaved.len(), 2, "{:?}", w.unsaved);
+    let shown = w.load(d.path());
+    assert_eq!(shown["claude/work"].usage, Some(last_usage(now + 2)));
+    assert_eq!(shown["claude/home"].login(), Login::Needed);
+    drop(other);
+    w.busy_until = None;
+    w.flush(d.path());
+    assert_eq!(load_state(d.path()), shown);
+}
+
+/// A6: a record an earlier run stored, whose limit and used-up windows reset while vr-ide was
+/// closed (the 5-hour one, the weekly one): the account reads as free with room, the next
+/// account the switch takes, and its last usage reads as reset (0 %, next reset unknown).
+#[test]
+fn a_record_whose_reset_passed_while_closed_reads_as_reset() {
+    let d = state_dir();
+    let now = crate::ai::usage::now_secs();
+    let all = vec!["mvanvu".to_string(), "vufixecom".to_string()];
+    for (window, sticky, reset) in [("five_hour", false, now - 60), ("seven_day", true, now - 1)] {
+        let text = serde_json::json!({
+            "claude/mvanvu": {
+                "works": true,
+                "limited_until": reset,
+                "sticky": sticky,
+                "usage": {window: {"used_percentage": 100, "resets_at": reset}, "as_of": reset - 7200},
+            },
+            "claude/vufixecom": {"works": true, "limited_until": now + 5400},
+        });
+        std::fs::write(d.path().join(STATE_FILE), text.to_string()).unwrap();
+        for map in [load_state(d.path()), Writes::default().load(d.path())] {
+            let a = map["claude/mvanvu"];
+            assert_eq!((a.limited_until, a.sticky), (None, false), "{window}");
+            let stored = a.usage.unwrap();
+            let w = |u: &LastUsage| {
+                [u.five_hour, u.seven_day]
+                    .into_iter()
+                    .flatten()
+                    .next()
+                    .unwrap()
+            };
+            assert_eq!(w(&stored).used_percentage, 100.0, "{window}: kept as read");
+            assert_eq!(
+                w(&stored.at(now)),
+                crate::ai::usage::Window {
+                    used_percentage: 0.0,
+                    resets_at: None
+                },
+                "{window}: reads as reset"
+            );
+            let tried = [Some("vufixecom".to_string())];
+            assert_eq!(
+                crate::ai::switch::next_account(
+                    Some("vufixecom"),
+                    &all,
+                    &map,
+                    "claude",
+                    now,
+                    &tried
+                ),
+                Some(Some("mvanvu".to_string())),
+                "{window}"
+            );
+        }
+    }
+}
+
+/// A6: a report read when one of its windows has already reset is kept as reset: the stored
+/// last usage never carries a used-up window past its reset.
+#[test]
+fn last_usage_of_a_report_past_its_reset_is_reset() {
+    let now = crate::ai::usage::now_secs();
+    let u = crate::ai::usage::Usage {
+        five_hour: window(100.0, Some(now - 5)),
+        seven_day: window(80.0, Some(now + 86_400)),
+        ..Default::default()
+    };
+    let last = LastUsage::of(&u, now).unwrap();
+    assert_eq!(last.five_hour, window(0.0, None));
+    assert_eq!(last.seven_day, window(80.0, Some(now + 86_400)));
+    assert_eq!(last.at(now + 86_400).seven_day, window(0.0, None));
 }

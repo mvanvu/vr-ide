@@ -1,0 +1,2 @@
+#!/bin/sh
+case $1 in -s) echo FreeBSD ;; -m) echo amd64 ;; esac

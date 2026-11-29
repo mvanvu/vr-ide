@@ -1,0 +1,34 @@
+[package]
+name = "vr-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "vr_server"
+path = "src/lib.rs"
+
+[[bin]]
+name = "vr-server"
+path = "src/main.rs"
+
+[features]
+# Test-only options (`ServeOptions.fs_prefix`); never enabled in the musl release build.
+testkit = []
+
+[dependencies]
+vr-proto.workspace = true
+vr-core.workspace = true
+vr-fs.workspace = true
+vr-search.workspace = true
+vr-git.workspace = true
+# R10: sha256 tokens (plan toolchain) and gitignore flags read through root fds.
+sha2.workspace = true
+ignore.workspace = true
+# No `net` feature: the helper never gets socket APIs (SEC-R4).
+rustix = { workspace = true, features = ["fs", "pty", "termios", "process", "event"] }
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

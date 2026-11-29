@@ -17,9 +17,10 @@
 //! palette's): typing and line editing in the fields, Tab / shift+Tab move between the fields
 //! and the list, Up/Down/PageUp/PageDown/Home/End move in the list (Down leaves a field for
 //! the list), Enter searches / previews / opens the result, Space checks a preview file, Esc
-//! closes a preview first, then the box (read mode). A key the keymap binds globally (ctrl+r:
-//! project replace, ctrl+h, f1) runs its command first; so do the box's editor keys (ctrl+f
-//! switches the scope, f4 / shift+f4 step through the results).
+//! closes a preview first, then the box (read mode). A key the keymap binds globally (ctrl+h,
+//! ctrl+shift+f / ctrl+shift+r, f1) runs its command first; so do the box's editor keys
+//! (`BOX_COMMANDS`: ctrl+f switches the scope, f4 / shift+f4 step through the results, ctrl+r
+//! shows the replace row).
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -63,11 +64,17 @@ pub const COMMANDS: &[CommandSpec] = &[
         title: "Replace in Project",
         run: replace_project,
     },
+    CommandSpec {
+        name: "search.workspace_folder",
+        title: "Search in Workspace Folder",
+        run: search_workspace_folder,
+    },
+    CommandSpec {
+        name: "search.replace_workspace_folder",
+        title: "Replace in Workspace Folder",
+        run: replace_workspace_folder,
+    },
 ];
-
-/// The confirm dialog's buttons; Cancel is the default (a writing choice never is).
-pub const REPLACE: &str = "Replace";
-pub const CANCEL: &str = "Cancel";
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Field {
@@ -93,6 +100,9 @@ pub enum Status {
 pub struct FileGroup {
     pub path: PathBuf,
     pub matches: Vec<ProjectMatch>,
+    /// Chars each match spans in the real line, parallel to `matches`: a remote hit's
+    /// `match_range` is moved onto the sanitized text, but a selection needs the real width.
+    pub widths: Vec<usize>,
     /// The workspace root's name, when the workspace has several roots.
     pub root: Option<String>,
 }
@@ -278,10 +288,16 @@ impl std::error::Error for BeingReplaced {}
 /// Shows a failed open: the temporary replace refusal is a warning (it passes by itself),
 /// anything else an error.
 pub fn report_open_error(app: &mut App, e: &anyhow::Error) {
-    if e.is::<BeingReplaced>() {
-        app.warn(e.to_string());
+    // The text names a file of the server in a remote window (SEC-R10).
+    let text = if app.is_remote() {
+        crate::ui::safe_text::sanitize(&e.to_string())
     } else {
-        app.error(e.to_string());
+        e.to_string()
+    };
+    if e.is::<BeingReplaced>() {
+        app.warn(text);
+    } else {
+        app.error(text);
     }
 }
 
@@ -367,16 +383,14 @@ impl Preview {
     }
 
     /// "Preparing preview 12/80" / "Replacing 3/80": the worker's progress.
-    pub fn progress_text(&self) -> Option<String> {
+    pub fn progress_text(&self, lang: crate::i18n::Lang) -> Option<String> {
+        use crate::i18n::tf;
         let j = self.job.as_ref()?;
+        let args: [(&str, &dyn std::fmt::Display); 2] = [("done", &j.done), ("total", &j.total)];
         Some(match (j.kind, j.cancelled()) {
-            (JobKind::Apply, true) => format!("Cancelling… {}/{}", j.done, j.total),
-            (JobKind::Apply, false) => {
-                format!("Replacing {}/{} (Esc cancels)", j.done, j.total)
-            }
-            (JobKind::Preview, _) => {
-                format!("Preparing preview {}/{} (Esc cancels)", j.done, j.total)
-            }
+            (JobKind::Apply, true) => tf(lang, "search.cancelling", &args),
+            (JobKind::Apply, false) => tf(lang, "search.replacing", &args),
+            (JobKind::Preview, _) => tf(lang, "search.preparing", &args),
         })
     }
 
@@ -470,17 +484,39 @@ impl SearchPanel {
     }
 
     /// "3 results in 2 files" / "Searching… 12 results".
-    pub fn status_text(&self) -> String {
-        let plural =
-            |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+    pub fn status_text(&self, lang: crate::i18n::Lang) -> String {
+        use crate::i18n::tf;
+        let results = |n: usize| {
+            if n == 1 {
+                tf(lang, "search.results_one", &[("n", &n)])
+            } else {
+                tf(lang, "search.results_other", &[("n", &n)])
+            }
+        };
+        let files = |n: usize| {
+            if n == 1 {
+                tf(lang, "search.files_one", &[("n", &n)])
+            } else {
+                tf(lang, "search.files_other", &[("n", &n)])
+            }
+        };
         match self.status {
             Status::Idle => String::new(),
-            Status::Running => format!("Searching… {}", plural(self.total, "result", "results")),
-            Status::Done { .. } if self.total == 0 => "No results".to_string(),
-            Status::Done { .. } => format!(
-                "{} in {}",
-                plural(self.total, "result", "results"),
-                plural(self.groups.len(), "file", "files")
+            Status::Running => tf(
+                lang,
+                "search.searching",
+                &[("results", &results(self.total))],
+            ),
+            Status::Done { .. } if self.total == 0 => {
+                crate::i18n::t(lang, "search.no_results").to_string()
+            }
+            Status::Done { .. } => tf(
+                lang,
+                "search.results_in_files",
+                &[
+                    ("results", &results(self.total)),
+                    ("files", &files(self.groups.len())),
+                ],
             ),
         }
     }
@@ -516,7 +552,7 @@ pub fn start(app: &mut App) {
     // A preview asked for earlier is for another search; `request_preview` asks again.
     app.search.preview_pending = false;
     if app.search.preview.as_ref().is_some_and(Preview::applying) {
-        app.info("Replace in Project: the replace is running; Esc cancels it");
+        app.info(app.t("search.replace_running"));
         return;
     }
     if !scope_ok(app) {
@@ -553,12 +589,17 @@ pub fn start(app: &mut App) {
     let cancel = Arc::new(AtomicBool::new(false));
     // Detached: the walk ends when it is done, cancelled or its receiver is dropped.
     // Every root, one after the other: results come grouped by root, then by file.
-    drop(vr_search::search_roots(
-        &scope_roots(app),
-        &q,
-        cancel.clone(),
-        tx,
-    ));
+    // In a remote window the server walks (its own caps and hardening); the client mirrors them.
+    if let Some(remote) = app.remote() {
+        remote.search(&scope_roots(app), &q, cancel.clone(), tx);
+    } else {
+        drop(vr_search::search_roots(
+            &scope_roots(app),
+            &q,
+            cancel.clone(),
+            tx,
+        ));
+    }
     attach(app, rx, cancel);
     app.search.query = Some(q);
 }
@@ -612,6 +653,13 @@ fn clear_results(app: &mut App) {
 /// True when `folder` resolves (links followed) inside a current workspace root; the only
 /// folders a scope may name, so a replace can never write outside the workspace.
 pub(crate) fn in_workspace(app: &App, folder: &Path) -> bool {
+    // A server folder is not on this disk: only the lexical check applies (the server confines the walk).
+    if app.is_remote() {
+        return app.workspace.paths().iter().any(|r| folder.starts_with(r))
+            && !folder
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir));
+    }
     let Ok(canon) = folder.canonicalize() else {
         return false;
     };
@@ -635,7 +683,7 @@ fn scope_ok(app: &mut App) -> bool {
     if !replacing(app) {
         app.search.folder = None;
         clear_results(app);
-        app.warn("Search in Folder: the folder is outside the workspace now; the scope ended");
+        app.warn(app.t("search.folder_outside"));
     }
     false
 }
@@ -662,11 +710,17 @@ pub(crate) fn set_folder(app: &mut App, folder: Option<PathBuf>) {
 /// FR-31 (D328): opens the find box in Project scope limited to `folder`, with the keys in
 /// the query field; `replace` shows the replace row.
 pub fn open_folder(app: &mut App, folder: &Path, replace: bool) {
+    open_scope(app, Some(folder.to_path_buf()), replace);
+}
+
+/// The find box in Project scope over `folder` (every folder when `None`), with the keys in the
+/// query field; a kept query is searched again in that scope. Not while a replace writes.
+fn open_scope(app: &mut App, folder: Option<PathBuf>, replace: bool) {
     if replacing(app) {
-        app.info("Replace in Project: the replace is running; Esc cancels it");
+        app.info(app.t("search.replace_running"));
         return;
     }
-    set_folder(app, Some(folder.to_path_buf()));
+    set_folder(app, folder);
     super::find::open_project(app, replace);
     // The keys go to the search field even when an earlier query is kept (AC-R1).
     if !replacing(app) {
@@ -731,12 +785,18 @@ pub fn drain(app: &mut App) {
     }
     let mut done = false;
     let mut warnings = Vec::new();
+    let remote = app.is_remote();
+    let lang = app.lang();
     let ws = &app.workspace;
     let s = &mut app.search;
     for m in msgs {
         match m {
             SearchMsg::Batch(batch) => {
-                for pm in batch {
+                for mut pm in batch {
+                    let width = pm.match_range.1.saturating_sub(pm.match_range.0);
+                    if remote {
+                        sanitize_hit(&mut pm);
+                    }
                     let gi = match s.index.get(&pm.path) {
                         Some(&gi) => gi,
                         None => {
@@ -746,18 +806,25 @@ pub fn drain(app: &mut App) {
                             s.groups.push(FileGroup {
                                 path: pm.path.clone(),
                                 matches: Vec::new(),
+                                widths: Vec::new(),
                                 root,
                             });
                             s.index.insert(pm.path.clone(), s.groups.len() - 1);
                             s.groups.len() - 1
                         }
                     };
+                    s.groups[gi].widths.push(width);
                     s.groups[gi].matches.push(pm);
                     s.total += 1;
                 }
             }
             SearchMsg::Error(e) => {
-                warnings.push(format!("Search: {e}"));
+                let e = if remote {
+                    crate::ui::safe_text::sanitize(&e)
+                } else {
+                    e
+                };
+                warnings.push(crate::i18n::tf(lang, "search.error", &[("error", &e)]));
                 s.errors.push(e);
             }
             SearchMsg::Done { files, matches, .. } => {
@@ -786,6 +853,20 @@ pub fn drain(app: &mut App) {
     app.dirty = true;
 }
 
+/// Server text is drawn only after the display filter (SEC-R10); the match range counts chars
+/// of the line, so it is moved with the text (the filter widens tabs and control characters).
+fn sanitize_hit(m: &mut ProjectMatch) {
+    use crate::ui::safe_text::sanitize;
+    let chars: Vec<char> = m.line_text.chars().collect();
+    let at = |n: usize| {
+        sanitize(&chars[..n.min(chars.len())].iter().collect::<String>())
+            .chars()
+            .count()
+    };
+    m.match_range = (at(m.match_range.0), at(m.match_range.1));
+    m.line_text = sanitize(&m.line_text);
+}
+
 /// The selection of the editor as a one-line query, if it is one.
 fn selection_seed(app: &App) -> Option<String> {
     if app.focus != Focus::Editor {
@@ -810,6 +891,12 @@ fn selection_seed(app: &App) -> Option<String> {
 /// Shows the project scope of the find box (`find::open_project`) and gives it the keys. A
 /// selection in the editor becomes the query, typed so that it searches literally.
 pub(crate) fn show(app: &mut App, replace: bool) {
+    // A remote window replaces in no files yet (SEC-R8): the row is refused with its notice, and
+    // never left on from before.
+    let replace = replace && app.place_allows(crate::place_table::REPLACE_FILES);
+    if app.is_remote() {
+        app.search.replace_mode = false;
+    }
     // A running replace is shown as it is: its fields stay what it was confirmed with.
     if replacing(app) {
         app.search.visible = true;
@@ -844,16 +931,51 @@ fn replace_project(app: &mut App, _: CmdArgs) -> CmdResult {
     Ok(())
 }
 
+fn search_workspace_folder(app: &mut App, _: CmdArgs) -> CmdResult {
+    open_workspace_folder(app, false);
+    Ok(())
+}
+
+fn replace_workspace_folder(app: &mut App, _: CmdArgs) -> CmdResult {
+    open_workspace_folder(app, true);
+    Ok(())
+}
+
+/// The active workspace folder (D22): the root of the active file, else the root of the
+/// explorer's selected row; `None` when neither is in a root (the scope is then every folder).
+pub(crate) fn active_workspace_folder(app: &App) -> Option<PathBuf> {
+    let file = app.active_doc().and_then(|d| d.path.as_deref());
+    file.and_then(|p| app.workspace.root_of(p))
+        .or_else(|| {
+            let row = app.explorer.current()?;
+            app.workspace.root_of(&row.path)
+        })
+        .map(|r| r.path.clone())
+}
+
+/// ctrl+shift+f / ctrl+shift+r (AC-14, D44): the find box in Project scope limited to the active
+/// workspace folder, every folder when none is active; `replace` shows the replace row.
+fn open_workspace_folder(app: &mut App, replace: bool) {
+    let what = if replace {
+        app.t("what.replace_ws")
+    } else {
+        app.t("what.search_ws")
+    };
+    if app.needs_folder(what) {
+        return;
+    }
+    open_scope(app, active_workspace_folder(app), replace);
+}
+
 /// Opens the file of match `mi` of group `gi` and selects the match (file:line:col); false
 /// when nothing was opened.
 fn open_match(app: &mut App, gi: usize, mi: usize) -> bool {
-    let Some(m) = app
-        .search
-        .groups
-        .get(gi)
-        .and_then(|g| g.matches.get(mi))
-        .cloned()
-    else {
+    let Some((m, width)) = app.search.groups.get(gi).and_then(|g| {
+        let m = g.matches.get(mi)?;
+        let real = g.widths.get(mi).copied();
+        let width = real.unwrap_or(m.match_range.1.saturating_sub(m.match_range.0));
+        Some((m.clone(), width))
+    }) else {
         return false;
     };
     if let Err(e) = app.open_path(&m.path) {
@@ -868,7 +990,7 @@ fn open_match(app: &mut App, gi: usize, mi: usize) -> bool {
             .min(rope.len_lines().saturating_sub(1));
         let end = vr_core::text::line_content_end(rope, line);
         let from = (rope.line_to_char(line) + m.col.saturating_sub(1)).min(end);
-        let to = (from + m.match_range.1.saturating_sub(m.match_range.0)).min(end);
+        let to = (from + width).min(end);
         doc.buffer.set_selection(Selection::single(from, to));
         app.search.opened = doc.path.clone().map(|p| (p, from, to));
     }
@@ -906,7 +1028,7 @@ pub(crate) fn step_result(app: &mut App, forward: bool) {
         .filter(|&i| matches!(rows[i], Row::Match(..)))
         .collect();
     if matches.is_empty() {
-        app.info("Search: no results");
+        app.info(app.t("search.none_info"));
         return;
     }
     let cur = app.search.selected;
@@ -990,7 +1112,7 @@ fn buffer_hunks(text: &Rope, q: &Query, replacement: &str) -> Result<(Vec<Hunk>,
 fn request_preview(app: &mut App) {
     let q = app.search.query();
     if q.pattern.is_empty() {
-        app.info("Replace in Project: type what to search for first");
+        app.info(app.t("search.type_first"));
         return;
     }
     if let Err(e) = q.check() {
@@ -999,7 +1121,7 @@ fn request_preview(app: &mut App) {
         return;
     }
     if app.search.preview.as_ref().is_some_and(Preview::applying) {
-        app.info("Replace in Project: the replace is running; Esc cancels it");
+        app.info(app.t("search.replace_running"));
         return;
     }
     if app.search.query.as_ref() != Some(&q) {
@@ -1043,7 +1165,7 @@ fn build_preview(app: &mut App) {
         return;
     };
     if app.search.groups.is_empty() {
-        app.info("Replace in Project: no results to replace");
+        app.info(app.t("search.nothing_to_replace"));
         return;
     }
     drop_preview(app);
@@ -1274,6 +1396,44 @@ fn drop_preview(app: &mut App) {
 const MOVED_WHILE_SEARCHING: &str =
     "files were moved in the explorer while this search ran; search again for their new paths";
 
+/// A text a search or replace worker left for a row or the notes, in `lang`. The workers word
+/// these in English (they also reach logs); a text this does not know (a regex error, an OS
+/// error) is shown as it is.
+pub fn worker_text(lang: crate::i18n::Lang, text: &str) -> String {
+    use crate::i18n::t;
+    let key = match text {
+        "not previewed" => t(lang, "search.w_not_previewed"),
+        "the preview stopped before this file" => t(lang, "search.w_preview_stopped"),
+        "no match any more (changed since the search)" => t(lang, "search.w_no_match"),
+        "the replace stopped before this file" => t(lang, "search.w_replace_stopped"),
+        "closed during the preview; not replaced (search again)" => {
+            t(lang, "search.w_closed_during")
+        }
+        "open read-only (not UTF-8); not replaced" => t(lang, "search.w_read_only_utf8"),
+        "closed since the preview; not replaced (search again)" => t(lang, "search.w_closed_since"),
+        "edited since the preview; not replaced (search again)" => t(lang, "search.w_edited_since"),
+        "open read-only; not replaced" => t(lang, "search.w_read_only"),
+        "opened in a tab since the preview; not replaced (search again)" => {
+            t(lang, "search.w_opened_since")
+        }
+        "not previewed; not replaced" => t(lang, "search.w_not_previewed_not_replaced"),
+        "same file as another result; replaced once" => t(lang, "search.w_same_file"),
+        "no result" => t(lang, "search.w_no_result"),
+        "the search stopped unexpectedly" => t(lang, "search.w_stopped_unexpectedly"),
+        MOVED_WHILE_SEARCHING => t(lang, "search.w_moved"),
+        other => {
+            return match other
+                .strip_prefix("more than ")
+                .and_then(|r| r.strip_suffix("; search stopped"))
+            {
+                Some(n) => crate::i18n::tf(lang, "search.w_limit", &[("n", &n)]),
+                None => other.to_string(),
+            };
+        }
+    };
+    key.to_string()
+}
+
 /// `p` with its `from` prefix replaced by `to` (`from` itself becomes `to`), if under it.
 fn moved_path(p: &Path, from: &Path, to: &Path) -> Option<PathBuf> {
     let rest = p.strip_prefix(from).ok()?;
@@ -1323,10 +1483,7 @@ pub fn paths_moved(app: &mut App, from: &Path, to: &Path) {
     if stale {
         drop_preview(app);
         app.search.field = Field::Results;
-        app.info(
-            "Replace in Project: files moved since the preview; Enter in the replace field \
-             previews again",
-        );
+        app.info(app.t("search.moved_since_preview"));
     }
     app.dirty = true;
 }
@@ -1337,16 +1494,16 @@ fn ask_confirm(app: &mut App) {
         return;
     };
     if p.applied {
-        app.info("Replace in Project: done; Esc searches again");
+        app.info(app.t("search.done_again"));
         return;
     }
     if p.job.is_some() {
-        app.info("Replace in Project: the preview is not ready yet (Esc cancels it)");
+        app.info(app.t("search.preview_not_ready"));
         return;
     }
     if !is_current(&app.search, p) {
         drop_preview(app);
-        app.info("Replace in Project: the fields changed; Enter in the replace field previews");
+        app.info(app.t("search.fields_changed"));
         return;
     }
     let checked: Vec<&PreviewFile> = p
@@ -1355,7 +1512,7 @@ fn ask_confirm(app: &mut App) {
         .filter(|f| f.checked && f.error.is_none())
         .collect();
     if checked.is_empty() {
-        app.info("Replace in Project: no file is checked");
+        app.info(app.t("search.none_checked"));
         return;
     }
     let matches: usize = checked.iter().map(|f| f.count).sum();
@@ -1363,18 +1520,31 @@ fn ask_confirm(app: &mut App) {
         .iter()
         .filter(|f| matches!(f.target, Target::Buffer { .. }))
         .count();
-    let mut msg = format!(
-        "Replace {matches} match{} in {} file{}?",
-        if matches == 1 { "" } else { "es" },
-        checked.len(),
-        if checked.len() == 1 { "" } else { "s" }
+    let mut msg = app.tf(
+        "search.confirm",
+        &[
+            (
+                "matches",
+                &crate::i18n::pick(
+                    matches,
+                    app.tf("search.matches_one", &[("n", &matches)]),
+                    app.tf("search.matches_other", &[("n", &matches)]),
+                ),
+            ),
+            (
+                "files",
+                &crate::i18n::pick(
+                    checked.len(),
+                    app.tf("search.files_one", &[("n", &checked.len())]),
+                    app.tf("search.files_other", &[("n", &checked.len())]),
+                ),
+            ),
+        ],
     );
     if in_tabs > 0 {
-        msg.push_str(&format!(
-            " {in_tabs} open in tabs change in their buffers (undo there; not saved)."
-        ));
+        msg.push_str(&app.tf("search.confirm_tabs", &[("n", &in_tabs)]));
     }
-    msg.push_str(" A file changed since the preview is skipped.");
+    msg.push_str(app.t("search.confirm_skipped"));
     // vr-search reports the match limit only as text ("... search stopped").
     if app
         .search
@@ -1382,11 +1552,13 @@ fn ask_confirm(app: &mut App) {
         .iter()
         .any(|e| e.contains("search stopped"))
     {
-        msg.push_str(
-            " The search stopped at the match limit: this covers only part of the project.",
-        );
+        msg.push_str(app.t("search.confirm_limit"));
     }
-    let mut dialog = ConfirmDialog::new("Replace in Project", msg, &[REPLACE, CANCEL]);
+    let mut dialog = ConfirmDialog::new(
+        app.t("search.confirm_title"),
+        msg,
+        &[app.t("dialog.replace"), app.t("dialog.cancel")],
+    );
     dialog.selected = 1;
     app.open_dialog(DialogWidget::Confirm(dialog), DialogAction::ReplaceInFiles);
 }
@@ -1559,33 +1731,62 @@ fn apply_summary(app: &App) -> (Option<String>, Option<String>) {
             Some(Err(e)) => {
                 failed += 1;
                 if named.len() < NAMED_FAILURES {
-                    named.push(format!("{} ({e})", app.display_path(&f.path)));
+                    named.push(format!(
+                        "{} ({})",
+                        app.display_path(&f.path),
+                        worker_text(app.lang(), e)
+                    ));
                 }
             }
             None => {}
         }
     }
     let done = (files > 0).then(|| {
-        let mut msg = format!(
-            "Replaced {matches} match{} in {files} file{}",
-            if matches == 1 { "" } else { "es" },
-            if files == 1 { "" } else { "s" }
+        let mut msg = app.tf(
+            "search.applied",
+            &[
+                (
+                    "matches",
+                    &crate::i18n::pick(
+                        matches,
+                        app.tf("search.matches_one", &[("n", &matches)]),
+                        app.tf("search.matches_other", &[("n", &matches)]),
+                    ),
+                ),
+                (
+                    "files",
+                    &crate::i18n::pick(
+                        files,
+                        app.tf("search.files_one", &[("n", &files)]),
+                        app.tf("search.files_other", &[("n", &files)]),
+                    ),
+                ),
+            ],
         );
         if p.in_tabs > 0 {
-            msg.push_str(&format!(" ({} in open tabs, not saved yet)", p.in_tabs));
+            msg.push_str(&app.tf("search.applied_tabs", &[("n", &p.in_tabs)]));
         }
         msg
     });
     let not_done = (failed > 0).then(|| {
-        let mut msg = format!(
-            "Replace in Project: {failed} file{} not replaced: {}",
-            if failed == 1 { "" } else { "s" },
-            named.join("; ")
+        let mut msg = app.tf(
+            "search.not_replaced",
+            &[
+                (
+                    "n",
+                    &crate::i18n::pick(
+                        failed,
+                        app.tf("search.files_one", &[("n", &failed)]),
+                        app.tf("search.files_other", &[("n", &failed)]),
+                    ),
+                ),
+                ("names", &named.join("; ")),
+            ],
         );
         if failed > named.len() {
-            msg.push_str(&format!(
-                " and {} more (see the find box)",
-                failed - named.len()
+            msg.push_str(&app.tf(
+                "search.not_replaced_more",
+                &[("n", &(failed - named.len()))],
             ));
         }
         msg
@@ -1651,22 +1852,22 @@ pub fn ask_quit_stuck(app: &mut App, file: Option<&Path>) {
 /// [`ask_quit_stuck`] answered by `action` (`/q!` keeps its discard through the question).
 pub fn ask_quit_stuck_for(app: &mut App, file: Option<&Path>, action: DialogAction) {
     let on = file.map_or_else(
-        || "in a file operation".to_string(),
-        |f| format!("on {}", app.display_path(f)),
+        || app.t("search.stuck_op").to_string(),
+        |f| app.tf("search.stuck_on", &[("path", &app.display_path(f))]),
     );
-    let message = format!(
-        "The cancelled replace has not stopped after {} s; it is probably blocked {on} \
-         (a hung disk or network mount). Quit anyway leaves that file's state unknown; \
-         files not reached are not replaced.",
-        CANCEL_WAIT.as_secs()
+    let message = app.tf(
+        "search.stuck",
+        &[("secs", &CANCEL_WAIT.as_secs()), ("on", &on)],
     );
-    let mut confirm = ConfirmDialog::new("Quit", message, &[QUIT_ANYWAY, super::file::CANCEL]);
+    let mut confirm = ConfirmDialog::new(
+        app.t("quit.title"),
+        message,
+        &[app.t("quit.anyway"), app.t("dialog.cancel")],
+    );
     // Quitting is irreversible here: Enter alone must not do it.
     confirm.selected = 1;
     app.open_dialog(DialogWidget::Confirm(confirm), action);
 }
-
-pub const QUIT_ANYWAY: &str = "Quit anyway";
 
 /// "Quit anyway" chosen: quit no longer waits for this replace (exit still waits up to
 /// [`EXIT_WAIT`] and names the file).
@@ -1808,13 +2009,20 @@ fn escape(app: &mut App) {
             }
             app.search.field = Field::Results;
         }
-        None => super::find::close_box(app),
+        None => {
+            // AC-R11: Esc stops the server's walk; a closed box must not leave it running.
+            if app.is_remote() && app.search.running() {
+                clear_results(app);
+            }
+            super::find::close_box(app);
+        }
     }
 }
 
 /// The find box commands whose keys the editor table holds (ctrl+f switches the scope, f4 /
-/// shift+f4 step through the results): they work in the box on the project too.
-const BOX_COMMANDS: &[&str] = &["find.open", "find.next", "find.prev"];
+/// shift+f4 step through the results, ctrl+r shows the replace row): they work in the box on
+/// the project too.
+const BOX_COMMANDS: &[&str] = &["find.open", "find.next", "find.prev", "find.replace_open"];
 
 /// Keys while the box has the keys in Project scope; true when used.
 pub fn handle_key(app: &mut App, key: &KeyEvent) -> bool {
@@ -2303,6 +2511,7 @@ mod refused_open_tests {
                 line_text: "foo".into(),
                 match_range: (0, 3),
             }],
+            widths: vec![3],
             root: None,
         });
         app.search.visible = true;

@@ -193,8 +193,8 @@ fn ai_panel_short_labels() {
     assert_eq!(app.ai.short_label(4), "@work·2");
     assert_eq!(app.ai.short_label(2), "codex");
     assert_eq!(app.ai.label(4), "claude@work·2");
-    assert_eq!(app.ai.folder(2).as_deref(), Some("shop"));
-    assert_eq!(app.ai.folder(1), None);
+    assert_eq!(app.ai.folder(2, false).as_deref(), Some("shop"));
+    assert_eq!(app.ai.folder(1, false), None);
     app.ai.sessions[3].name = Some("review".into());
     assert_eq!(app.ai.label(3), "review");
     assert_eq!(app.ai.short_label(3), "review");
@@ -206,7 +206,12 @@ fn ai_picker() {
     let state = tempfile::tempdir().unwrap();
     crate::ai::accounts::create(state.path(), "claude", "work").unwrap();
     app.ai.state_dir = Some(state.path().to_path_buf());
-    let picker = Picker::build(&app, PathBuf::from(ROOT), Some(("claude", None)), Some(0));
+    let picker = Picker::build(
+        &app,
+        PathBuf::from(ROOT),
+        Some(("claude", Some("work"))),
+        Some(0),
+    );
     app.ai.picker = Some(picker);
     app.ai.active = 3;
     snap("ai_picker", &mut app, &[(120, 40)]);
@@ -214,7 +219,6 @@ fn ai_picker() {
     let text = format!("{:?}", t.backend());
     for want in [
         "New session in /home/user/DEV/vr-ide",
-        "   default",
         "   work",
         "   + Add account…",
         "1 open",
@@ -226,6 +230,8 @@ fn ai_picker() {
     ] {
         assert!(text.contains(want), "{want}:\n{text}");
     }
+    // D63 (A1): no `default` row while claude has accounts.
+    assert!(!text.contains("default"), "{text}");
     // The second step (D14) for claude.
     app.handle_key(crossterm::event::KeyEvent::new(
         crossterm::event::KeyCode::Enter,
@@ -270,7 +276,7 @@ fn ai_account_screens() {
     for want in [
         "   name personal▌",
         "   a-z 0-9 - _, for claude",
-        "enter create + start  esc cancel",
+        "enter create + sign in  esc cancel",
         "new account · /home/user/DEV/vr-ide",
     ] {
         assert!(text.contains(want), "{want}:\n{text}");
@@ -488,6 +494,69 @@ fn badge_reflows_the_status_text() {
     );
 }
 
+/// AC-5 (T2): the folder step after the tool — the tool and account head it, each workspace
+/// folder by name with its path (left-shortened) on the right, then `+ Add folder…`; the
+/// status bar names the selected folder. With no folder only `+ Add folder…`.
+#[test]
+fn ai_picker_folder_step() {
+    use crate::ai::picker::FolderStep;
+    let mut app = panel_app(3);
+    let mut picker = Picker::build(&app, PathBuf::from(ROOT), Some(("claude", None)), Some(0));
+    picker.folders = Some(FolderStep {
+        tool: "claude".into(),
+        account: Some("work".into()),
+        roots: vec![
+            ("vr-ide".into(), PathBuf::from(ROOT)),
+            ("shop".into(), PathBuf::from("/home/user/DEV/shop")),
+            (
+                "billing-service".into(),
+                PathBuf::from("/srv/projects/acme/backend/services/billing-service"),
+            ),
+        ],
+        selected: 1,
+        new_only: false,
+    });
+    app.ai.picker = Some(picker);
+    app.ai.active = 3;
+    snap(
+        "ai_picker_folder_step",
+        &mut app,
+        &[(120, 40), (80, 24), (40, 12)],
+    );
+    let t = draw(&mut app, 120, 40);
+    let text = format!("{:?}", t.backend());
+    for want in [
+        "Choose a folder",
+        "claude@work",
+        "   vr-ide",
+        "   shop",
+        "/home/user/DEV/shop",
+        "   + Add folder…",
+        "enter start  esc back",
+        "new session · /home/user/DEV/shop",
+    ] {
+        assert!(text.contains(want), "{want}:\n{text}");
+    }
+    assert!(
+        !text.contains("del remove"),
+        "no account removal in this step"
+    );
+    // A long path is shortened from the left inside the panel at 80 columns: its tail stays.
+    let t = draw(&mut app, 80, 24);
+    let line = (0..24)
+        .map(|y| row(&t, y))
+        .find(|l| l.contains("billing-service "))
+        .expect("billing row");
+    let tail = line.trim_end();
+    assert!(tail.ends_with("-service") && tail.contains('…'), "{line:?}");
+    // No workspace folder: only `+ Add folder…`, selected.
+    if let Some(f) = app.ai.picker.as_mut().and_then(|p| p.folders.as_mut()) {
+        f.roots.clear();
+        f.selected = 0;
+    }
+    snap("ai_picker_folder_step_none", &mut app, &[(80, 24)]);
+}
+
 /// The picker title is width-aware: the folder is left-shortened with an ellipsis so its
 /// name (the tail) stays; it is never cut at the right edge.
 #[test]
@@ -583,6 +652,52 @@ fn bar_fits(app: &mut App, width: u16) {
     );
 }
 
+/// D97: the active tab keeps its close `x` while any usage shows; the usage gives way in one
+/// order (labelled → compact pair → the window nearer its limit → hidden) at every width, so a wider bar never
+/// shows less of it than a narrower one.
+#[test]
+fn the_usage_gives_way_before_the_close_x_in_one_order() {
+    let mut app = panel_app(3);
+    for s in &mut app.ai.sessions {
+        s.attention = None;
+    }
+    app.ai.sessions[0].usage = usage(63.0, Some(20.0));
+    app.ai.sessions[1].usage = usage(63.0, Some(41.0));
+    app.ai.sessions[2].usage = usage(12.0, Some(30.0));
+    app.ai.active = 1;
+    let rank = |label: &str| {
+        if label.contains("5h 63% wk 41%") {
+            3
+        } else if label.contains("63/41%") {
+            2
+        } else if label.contains(" 63% ") {
+            1
+        } else {
+            0
+        }
+    };
+    let mut last = 0;
+    let mut seen = Vec::new();
+    for w in 12..=140u16 {
+        let bar = crate::ui::ai_view::tab_bar(&app, w);
+        let tab = bar.tabs.iter().find(|t| t.index == 1).unwrap();
+        let r = rank(&tab.label);
+        assert!(
+            r >= last,
+            "{w}: {:?} shows less than a narrower bar",
+            tab.label
+        );
+        if r > 0 {
+            assert!(tab.close.is_some(), "{w}: {:?} lost its x first", tab.label);
+        }
+        if !seen.contains(&r) {
+            seen.push(r);
+        }
+        last = r;
+    }
+    assert_eq!(seen, [0, 1, 2, 3], "every form is used at some width");
+}
+
 #[test]
 fn label_shows_usage_suffix() {
     let mut app = usage_app();
@@ -596,8 +711,8 @@ fn label_shows_usage_suffix() {
             .label
             .clone()
     };
-    assert_eq!(tab(1), " 2 claude@work 63% x ");
-    assert_eq!(tab(0), " 1 claude 63% ");
+    assert_eq!(tab(1), " 2 claude@work 5h 63% wk 41% x ");
+    assert_eq!(tab(0), " 1 claude 5h 63% wk 20% ");
     // The label itself (notices, the status bar, diff tab names) keeps its plain form.
     assert_eq!(app.ai.label(1), "claude@work");
     app.ai.sessions[0].usage = None;
@@ -608,8 +723,8 @@ fn label_shows_usage_suffix() {
     }
 }
 
-/// The weekly window when it is the higher one, in the warning colour of every theme (only the
-/// percent; the rest of the tab keeps its own style).
+/// Both windows on the tab; the weekly one at 91 % in the warning colour of every theme (only
+/// that window; the rest of the tab keeps its own style).
 #[test]
 fn label_weekly_when_higher() {
     let mut app = usage_app();
@@ -618,12 +733,15 @@ fn label_weekly_when_higher() {
         app.settings.theme = (*name).to_string();
         let theme = Theme::from_name(name);
         let warning = theme.warning.fg.expect("warning colour");
-        let t = draw(&mut app, 120, 40);
+        // Wide enough for the full form on both tabs.
+        let t = draw(&mut app, 240, 40);
         let bar = row(&t, 0);
-        let at = bar.find("91%w").unwrap_or_else(|| panic!("{name}: {bar}"));
+        let at = bar
+            .find("wk 91%")
+            .unwrap_or_else(|| panic!("{name}: {bar}"));
         let x0 = bar[..at].chars().count() as u16;
         let buf = t.backend().buffer();
-        for x in x0..x0 + 4 {
+        for x in x0..x0 + 6 {
             assert_eq!(buf[(x, 0)].fg, warning, "{name}: percent cell {x}");
             assert_eq!(
                 buf[(x, 0)].bg,
@@ -642,10 +760,12 @@ fn label_weekly_when_higher() {
             warning,
             "{name}: the name keeps its colour"
         );
-        // 63 % on the other tab: no warning.
-        let other = bar.find("63%").unwrap();
+        // The 5-hour window at 40 % on the same tab: no warning.
+        let other = bar.find("5h 40%").unwrap();
         let ox = bar[..other].chars().count() as u16;
-        assert_ne!(buf[(ox, 0)].fg, warning, "{name}: 63% is not a warning");
+        for x in ox..ox + 6 {
+            assert_ne!(buf[(x, 0)].fg, warning, "{name}: 40% is not a warning");
+        }
     }
 }
 
@@ -704,7 +824,7 @@ fn label_marks_auto_switch_off() {
             .label
             .clone()
     };
-    assert_eq!(tab(1), " 2 claude@work ⊘ 63% x ");
+    assert_eq!(tab(1), " 2 claude@work ⊘ 5h 63% x ");
     assert!(!tab(0).contains('⊘'), "on: no mark");
     // codex switches too (AC-8, T7).
     assert!(tab(2).contains('⊘'), "{}", tab(2));
@@ -716,4 +836,722 @@ fn label_marks_auto_switch_off() {
     for w in [120, 80, 40, 30, 25, 20, 16] {
         bar_fits(&mut app, w);
     }
+}
+
+/// AC-10: the AI panel paints the theme's panel surface, like the terminal panel; the accent
+/// shows on its left border and active tab, and switching theme repaints it.
+#[test]
+fn ai_panel_follows_the_theme_and_wears_the_accent() {
+    let mut app = panel_app(1);
+    // The border shows the accent while the keys are elsewhere (focus has its own colour).
+    app.focus = Focus::Editor;
+    for name in crate::commands::slash::THEMES {
+        app.settings.theme = name.to_string();
+        let t = draw(&mut app, 120, 40);
+        let theme = Theme::from_name(name);
+        let buf = t.backend().buffer();
+        let l = app.layout;
+        let (x, y) = (l.ai.x + l.ai.width - 1, l.ai.y + l.ai.height - 1);
+        assert_eq!(buf[(x, y)].bg, theme.terminal_bg, "{name}: panel surface");
+        if let Some(editor_bg) = theme.text.bg {
+            assert_eq!(
+                buf[(x, y)].bg,
+                editor_bg,
+                "{name}: same surface as the editor"
+            );
+        }
+        assert_eq!(buf[(x, y)].fg, theme.terminal_fg, "{name}: panel text");
+        assert_eq!(l.ai_sep.width, 1, "{name}");
+        let sep = &buf[(l.ai_sep.x, l.ai_sep.y)];
+        assert_eq!(sep.fg, theme.ai_accent(), "{name}: border");
+        let tab = &buf[(l.ai.x + 1, l.ai.y)];
+        assert_eq!(tab.fg, theme.ai_accent(), "{name}: active tab");
+    }
+}
+
+// ---- tab menu (AC-12, AC-13) ------------------------------------------------------------------
+
+/// Right-clicks tab `i` of the bar as last drawn.
+fn right_click_tab(app: &mut App, i: usize) {
+    use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+    let bar = crate::ui::ai_view::tab_bar(app, app.layout.ai.width);
+    let t = bar.tabs.iter().find(|t| t.index == i).expect("tab drawn");
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Right),
+        column: app.layout.ai.x + t.x + 1,
+        row: app.layout.ai.y,
+        modifiers: KeyModifiers::NONE,
+    });
+}
+
+/// The rows of the drawn menu box (its inner text, trimmed).
+fn menu_rows(app: &App, t: &Terminal<TestBackend>) -> Vec<String> {
+    let a = app.ai.menu.as_ref().expect("menu open").area;
+    let buf = t.backend().buffer();
+    (a.y + 1..a.y + a.height - 1)
+        .map(|y| {
+            (a.x + 1..a.x + a.width - 1)
+                .map(|x| buf[(x, y)].symbol().to_string())
+                .collect::<String>()
+                .trim()
+                .to_string()
+        })
+        .collect()
+}
+
+/// Rows with their runs of spaces squeezed to one.
+fn squeezed(rows: &[String]) -> Vec<String> {
+    rows.iter()
+        .map(|r| r.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect()
+}
+
+/// `1 claude`, `2 claude@work` (63 % / 41 %), `3 codex`; claude has the accounts `work` and
+/// `personal`, the default account's last report said 20 %, `personal` is limited.
+fn menu_app(state: &Path) -> App {
+    let mut app = panel_app(3);
+    app.ai.sessions[1].attention = None;
+    for (tool, name) in [
+        ("claude", "work"),
+        ("claude", "personal"),
+        ("codex", "team"),
+    ] {
+        if crate::ai::accounts::path_of(state, name)
+            .unwrap()
+            .symlink_metadata()
+            .is_err()
+        {
+            crate::ai::accounts::create(state, tool, name).unwrap();
+        }
+    }
+    app.ai.state_dir = Some(state.to_path_buf());
+    app.ai.sessions[1].usage = usage(63.0, Some(41.0));
+    app.ai
+        .account_usage
+        .insert("claude/default".into(), usage(20.0, Some(5.0)).unwrap());
+    let mut known = std::collections::BTreeMap::new();
+    known.insert(
+        "claude/personal".to_string(),
+        crate::ai::limits::AccountState {
+            works: true,
+            limited_until: Some(crate::ai::usage::now_secs() + 3600),
+            sticky: false,
+            guessed: true,
+            ..Default::default()
+        },
+    );
+    crate::ai::limits::save_state(state, &known).unwrap();
+    app
+}
+
+/// AC-12, AC-13: right-click on `2 claude@work` opens the menu under the pointer: the tab's
+/// usage at the top, the claude accounts with the current one marked and each one's last known
+/// usage, then Rename / Close. The tab becomes the active one; no session is touched.
+#[test]
+fn ai_tab_menu_lists_usage_and_accounts() {
+    let state = tempfile::tempdir().unwrap();
+    for (w, h) in [(120, 40), (80, 24), (40, 12)] {
+        let mut app = menu_app(state.path());
+        app.ai.active = 0;
+        draw(&mut app, w, h);
+        right_click_tab(&mut app, 1);
+        assert!(app.ai.menu.is_some(), "{w}x{h}: menu open");
+        assert_eq!(app.ai.active, 1, "the clicked tab is the active one");
+        let t = draw(&mut app, w, h);
+        insta::assert_snapshot!(format!("ai_tab_menu_{w}x{h}"), t.backend());
+        let m = app.ai.menu.as_ref().unwrap().area;
+        assert!(m.x + m.width <= w && m.y + m.height <= h, "{w}x{h}: {m:?}");
+        assert_eq!(m.y, app.layout.ai.y + 1, "{w}x{h}: under the tab bar");
+        if w < 80 {
+            continue;
+        }
+        let rows = squeezed(&menu_rows(&app, &t));
+        for want in [
+            "5-hour 63%",
+            "weekly 41%",
+            "● work 5h 63% · wk 41%",
+            "personal limited",
+            "Remove account…",
+            "Rename…",
+            "Close",
+        ] {
+            assert!(rows.iter().any(|r| r == want), "{want}: {rows:?}");
+        }
+        // The named accounts in the picker's order, never `default` (D63, A1).
+        let at = |name: &str| rows.iter().position(|r| r.contains(name)).unwrap();
+        assert!(at("personal") < at("work") && at("work") < at("Remove account"));
+        assert!(at("weekly") < at("personal"), "usage on top");
+        assert!(!rows.iter().any(|r| r.contains("default")), "{rows:?}");
+        assert_eq!(app.ai.sessions.len(), 3);
+    }
+}
+
+/// A4a review: the account rows name the windows as the tab does, in the language in use.
+#[test]
+fn ai_tab_menu_account_usage_reads_the_language_in_use() {
+    let state = tempfile::tempdir().unwrap();
+    let mut app = menu_app(state.path());
+    app.settings.language = crate::i18n::Lang::Vi;
+    app.ai.active = 0;
+    draw(&mut app, 120, 40);
+    right_click_tab(&mut app, 1);
+    let t = draw(&mut app, 120, 40);
+    let rows = squeezed(&menu_rows(&app, &t));
+    assert!(
+        rows.iter().any(|r| r == "● work 5h 63% · tuần 41%"),
+        "{rows:?}"
+    );
+}
+
+/// AC-13: the reset times are those `/ai usage` shows.
+#[test]
+fn ai_tab_menu_usage_has_reset_times() {
+    let state = tempfile::tempdir().unwrap();
+    let mut app = menu_app(state.path());
+    let now = crate::ai::usage::now_secs();
+    let (five, week) = (now + 2 * 3600, now + 3 * 86_400);
+    let u = app.ai.sessions[1].usage.as_mut().unwrap();
+    u.five_hour.as_mut().unwrap().resets_at = Some(five);
+    u.seven_day.as_mut().unwrap().resets_at = Some(week);
+    draw(&mut app, 120, 40);
+    right_click_tab(&mut app, 1);
+    let t = draw(&mut app, 120, 40);
+    let rows = menu_rows(&app, &t);
+    let zone = crate::ai::limits::Zone::local();
+    let clock = |at| crate::ai::usage::reset_clock(at, now, zone);
+    assert_eq!(rows[0], format!("5-hour 63% (resets {})", clock(five)));
+    assert_eq!(rows[1], format!("weekly 41% (resets {})", clock(week)));
+    let full = crate::ai::usage::usage_text(
+        "claude@work",
+        app.ai.sessions[1].usage.as_ref().unwrap(),
+        now,
+        zone,
+    );
+    assert_eq!(full, format!("claude@work: {} · {}", rows[0], rows[1]));
+}
+
+/// AC-13: codex reports no usage: one row says so, its account rows carry no usage; AC-12: a
+/// tool without accounts (gemini) has no account rows; a claude tab with no report yet says so.
+#[test]
+fn ai_tab_menu_tools_without_usage_or_accounts() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    let state = tempfile::tempdir().unwrap();
+    let mut app = menu_app(state.path());
+    app.ai
+        .sessions
+        .push(session("gemini", None, ROOT, TermStatus::Running));
+    draw(&mut app, 120, 40);
+    right_click_tab(&mut app, 2);
+    let t = draw(&mut app, 120, 40);
+    let rows = squeezed(&menu_rows(&app, &t));
+    assert_eq!(rows[0], "codex does not report usage");
+    assert!(!rows.iter().any(|r| r.contains("default")), "{rows:?}");
+    assert!(rows.iter().any(|r| r == "team"), "{rows:?}");
+    assert_eq!(rows.iter().filter(|r| r.contains('%')).count(), 0);
+    assert!(
+        rows.iter().all(|r| !r.contains("work")),
+        "only codex accounts"
+    );
+
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert!(app.ai.menu.is_none(), "esc closes the menu");
+    draw(&mut app, 120, 40);
+    right_click_tab(&mut app, 3);
+    let t = draw(&mut app, 120, 40);
+    let rows = squeezed(&menu_rows(&app, &t));
+    let rows: Vec<&str> = rows
+        .iter()
+        .map(String::as_str)
+        .filter(|r| !r.is_empty() && !r.starts_with('─'))
+        .collect();
+    assert_eq!(rows, ["gemini does not report usage", "Rename…", "Close"]);
+
+    app.ai.menu = None;
+    draw(&mut app, 120, 40);
+    right_click_tab(&mut app, 0);
+    let t = draw(&mut app, 120, 40);
+    let rows = squeezed(&menu_rows(&app, &t));
+    assert_eq!(rows[0], "no usage reported yet");
+    assert!(!rows.iter().any(|r| r.contains("default")), "{rows:?}");
+    assert!(rows.iter().any(|r| r == "personal limited"), "{rows:?}");
+}
+
+/// Keys inside the menu only: arrows skip the usage lines and the current account, Enter on
+/// Close asks as the tab's 'x' does, a key the menu does not use closes it and goes on.
+#[test]
+fn ai_tab_menu_keys_and_mouse() {
+    use crossterm::event::{
+        KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    };
+    let press = |app: &mut App, code: KeyCode| {
+        app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+    };
+    let state = tempfile::tempdir().unwrap();
+    let mut app = menu_app(state.path());
+    draw(&mut app, 120, 40);
+    right_click_tab(&mut app, 1);
+    let selected = |app: &App| {
+        let m = app.ai.menu.as_ref().unwrap();
+        format!("{:?}", m.rows[m.selected])
+    };
+    assert!(selected(&app).contains("personal"), "{}", selected(&app));
+    press(&mut app, KeyCode::Down);
+    assert_eq!(selected(&app), "Remove", "the current account is skipped");
+    press(&mut app, KeyCode::Down);
+    assert_eq!(selected(&app), "Rename");
+    press(&mut app, KeyCode::End);
+    assert_eq!(selected(&app), "Close");
+    press(&mut app, KeyCode::Down);
+    assert_eq!(selected(&app), "Close");
+    press(&mut app, KeyCode::Enter);
+    assert!(app.ai.menu.is_none());
+    assert!(
+        app.dialog.is_some(),
+        "a running session asks before closing"
+    );
+    assert_eq!(app.ai.sessions.len(), 3);
+    app.dialog = None;
+
+    // Rename: the palette with `/ai rename ` for the clicked tab.
+    draw(&mut app, 120, 40);
+    right_click_tab(&mut app, 2);
+    let m = app.ai.menu.as_ref().unwrap();
+    let rename = m
+        .rows
+        .iter()
+        .position(|r| format!("{r:?}") == "Rename")
+        .unwrap();
+    let a = m.area;
+    let at = (a.x + 2, a.y + 1 + rename as u16);
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Moved,
+        column: at.0,
+        row: at.1,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(selected(&app), "Rename", "the pointer highlights");
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: at.0,
+        row: at.1,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(app.ai.menu.is_none());
+    assert_eq!(app.ai.active, 2);
+    assert_eq!(app.focus, Focus::Palette);
+
+    // A press outside closes it and does nothing else.
+    app.focus = Focus::Ai;
+    app.palette = None;
+    draw(&mut app, 120, 40);
+    right_click_tab(&mut app, 1);
+    app.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: 0,
+        row: 5,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(app.ai.menu.is_none());
+    assert_eq!(app.ai.active, 1);
+    // Another key closes it and reaches the session as usual.
+    draw(&mut app, 120, 40);
+    right_click_tab(&mut app, 1);
+    press(&mut app, KeyCode::Char('x'));
+    assert!(app.ai.menu.is_none());
+}
+
+/// D58: on a short screen the box scrolls so the selected row is always drawn; no row can be
+/// selected while hidden, by keys or by the pointer. 40x12 with five claude accounts.
+#[test]
+fn ai_tab_menu_scrolls_to_the_selected_row_on_a_short_screen() {
+    use crate::ai::tab_menu::Row;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
+    let state = tempfile::tempdir().unwrap();
+    let mut app = menu_app(state.path());
+    for name in ["alpha", "beta"] {
+        crate::ai::accounts::create(state.path(), "claude", name).unwrap();
+    }
+    let (w, h) = (40, 12);
+    draw(&mut app, w, h);
+    right_click_tab(&mut app, 1);
+    let shown = |r: &Row| match r {
+        Row::Account { name, .. } => name.clone(),
+        Row::Remove => crate::ai::tab_menu::REMOVE.to_string(),
+        Row::Rename => crate::ai::tab_menu::RENAME.to_string(),
+        Row::Close => crate::ai::tab_menu::CLOSE.to_string(),
+        other => panic!("not selectable: {other:?}"),
+    };
+    let theme = Theme::from_name(&app.settings.theme);
+    let mut seen: Vec<String> = Vec::new();
+    for step in 0..12 {
+        let t = draw(&mut app, w, h);
+        let m = app.ai.menu.as_ref().unwrap();
+        assert!(
+            m.area.y + m.area.height <= h,
+            "inside the screen: {:?}",
+            m.area
+        );
+        let rows = menu_rows(&app, &t);
+        let want = shown(&m.rows[m.selected]);
+        let at = rows
+            .iter()
+            .position(|r| r.contains(&want))
+            .unwrap_or_else(|| panic!("step {step}: {want} not drawn: {rows:?}"));
+        let y = m.area.y + 1 + at as u16;
+        assert_eq!(
+            t.backend().buffer()[(m.area.x + 2, y)].bg,
+            theme.list_selected.bg.unwrap(),
+            "step {step}: the drawn {want} is the highlighted one"
+        );
+        if !seen.contains(&want) {
+            seen.push(want);
+        }
+        app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    }
+    for want in [
+        "alpha",
+        "beta",
+        "personal",
+        "Remove account…",
+        "Rename…",
+        "Close",
+    ] {
+        assert!(seen.iter().any(|s| s == want), "{want} reached: {seen:?}");
+    }
+
+    // The pointer picks the row drawn under it, never a hidden one.
+    let t = draw(&mut app, w, h);
+    let rows = menu_rows(&app, &t);
+    let area = app.ai.menu.as_ref().unwrap().area;
+    for (k, text) in rows.iter().enumerate() {
+        app.handle_mouse(MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: area.x + 2,
+            row: area.y + 1 + k as u16,
+            modifiers: KeyModifiers::NONE,
+        });
+        // Usage lines, rules and the current account cannot be chosen: the selection stays.
+        let fixed = ["5-hour", "weekly", "─", "● "];
+        if text.is_empty() || fixed.iter().any(|f| text.starts_with(f)) {
+            continue;
+        }
+        let m = app.ai.menu.as_ref().unwrap();
+        let row = &m.rows[m.selected];
+        assert!(
+            text.contains(&shown(row)),
+            "hover on {text:?} chose {row:?}"
+        );
+    }
+}
+
+/// D63 (A1): the menu's "Remove account…" lists the tool's named accounts; choosing one asks
+/// the remove question (SEC-17, Cancel selected), Remove deletes only that account; one with a
+/// session open on it is refused with the tabs to close first.
+#[test]
+fn ai_tab_menu_removes_an_account() {
+    use crate::ai::tab_menu::Row;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    let press = |app: &mut App, code: KeyCode| {
+        app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+    };
+    let state = tempfile::tempdir().unwrap();
+    let mut app = menu_app(state.path());
+    let choose = |app: &mut App, row: &dyn Fn(&Row) -> bool| {
+        let m = app.ai.menu.as_mut().expect("menu open");
+        m.selected = m.rows.iter().position(row).expect("row");
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    };
+    for (w, h) in [(120, 40), (80, 24), (40, 12)] {
+        draw(&mut app, w, h);
+        right_click_tab(&mut app, 1);
+        choose(&mut app, &|r| *r == Row::Remove);
+        let m = app.ai.menu.as_ref().expect("the menu lists the accounts");
+        assert_eq!(m.title, "Remove account");
+        let t = draw(&mut app, w, h);
+        insta::assert_snapshot!(format!("ai_tab_menu_remove_{w}x{h}"), t.backend());
+        let rows = squeezed(&menu_rows(&app, &t));
+        assert_eq!(rows, ["personal", "work"], "{w}x{h}");
+        press(&mut app, KeyCode::Esc);
+        assert!(app.ai.menu.is_none());
+    }
+    // In use by tab 2: refused, nothing asked.
+    draw(&mut app, 120, 40);
+    right_click_tab(&mut app, 1);
+    choose(&mut app, &|r| *r == Row::Remove);
+    choose(
+        &mut app,
+        &|r| matches!(r, Row::RemoveAccount(n) if n == "work"),
+    );
+    assert!(app.dialog.is_none());
+    assert!(
+        app.notices
+            .iter()
+            .any(|n| n.text == "Not removed: close the session on work first, tab 2"),
+        "{:?}",
+        app.notices
+    );
+    // Not in use: asked (Cancel first), then removed.
+    right_click_tab(&mut app, 1);
+    choose(&mut app, &|r| *r == Row::Remove);
+    choose(
+        &mut app,
+        &|r| matches!(r, Row::RemoveAccount(n) if n == "personal"),
+    );
+    let text = format!("{:?}", app.dialog.as_ref().expect("asks").widget);
+    assert!(text.contains("Remove account personal?"), "{text}");
+    press(&mut app, KeyCode::Enter);
+    assert!(
+        state.path().join("accounts/personal").is_dir(),
+        "Cancel keeps it"
+    );
+    right_click_tab(&mut app, 1);
+    choose(&mut app, &|r| *r == Row::Remove);
+    choose(
+        &mut app,
+        &|r| matches!(r, Row::RemoveAccount(n) if n == "personal"),
+    );
+    press(&mut app, KeyCode::Left);
+    press(&mut app, KeyCode::Enter);
+    assert!(!state.path().join("accounts/personal").exists());
+    assert!(state.path().join("accounts/work").is_dir());
+    assert!(
+        app.notices
+            .iter()
+            .any(|n| n.text == "Account personal removed"),
+        "{:?}",
+        app.notices
+    );
+    // The row stays while the tool has an account.
+    draw(&mut app, 120, 40);
+    right_click_tab(&mut app, 1);
+    assert!(app.ai.menu.as_ref().unwrap().rows.contains(&Row::Remove));
+}
+
+/// A6 (user, 13:50): a window whose reset has passed never shows its stale percent, the 5-hour
+/// and the weekly one alike: on the tab and in its menu (the tab's own report), for another
+/// account this run saw, and for one an earlier run kept in the shared state (D92) whose reset
+/// passed while vr-ide was closed. The loop's pass reads them again without a new report.
+#[test]
+fn a_reset_window_never_shows_its_stale_percent() {
+    use crate::ai::usage::{Usage, Window};
+    let state = tempfile::tempdir().unwrap();
+    let mut app = menu_app(state.path());
+    let now = crate::ai::usage::now_secs();
+    let used_up = |five: i64, week: i64| Usage {
+        five_hour: Some(Window {
+            used_percentage: 100.0,
+            resets_at: Some(five),
+        }),
+        seven_day: Some(Window {
+            used_percentage: 100.0,
+            resets_at: Some(week),
+        }),
+        ..Default::default()
+    };
+    // `work` (the tab's own account): its 5-hour window reset a minute ago, the weekly one is
+    // still used up.
+    app.ai.sessions[1].usage = Some(used_up(now - 60, now + 86_400));
+    // `personal`: an earlier run kept its usage and its weekly limit; both reset since.
+    let text = serde_json::json!({
+        "claude/personal": {
+            "works": true,
+            "limited_until": now - 60,
+            "sticky": true,
+            "usage": {
+                "five_hour": {"used_percentage": 100, "resets_at": now - 3 * 3600},
+                "seven_day": {"used_percentage": 100, "resets_at": now - 60},
+                "as_of": now - 4 * 3600,
+            },
+        },
+    });
+    std::fs::write(
+        state.path().join(crate::ai::limits::STATE_FILE),
+        text.to_string(),
+    )
+    .unwrap();
+    crate::event_loop::background_pass(&mut app, std::time::Instant::now());
+    let bar = crate::ui::ai_view::tab_bar(&app, 120);
+    let label = &bar.tabs.iter().find(|t| t.index == 1).unwrap().label;
+    assert!(label.contains(" claude@work 5h 0% wk 100% "), "{label}");
+    draw(&mut app, 120, 40);
+    right_click_tab(&mut app, 1);
+    let t = draw(&mut app, 120, 40);
+    let rows = squeezed(&menu_rows(&app, &t));
+    assert_eq!(rows[0], "5-hour 0%", "{rows:?}");
+    assert!(rows[1].starts_with("weekly 100% (resets "), "{rows:?}");
+    for want in ["● work 5h 0% · wk 100%", "personal 5h 0% · wk 0%"] {
+        assert!(rows.iter().any(|r| r == want), "{want}: {rows:?}");
+    }
+    crate::ai::tab_menu::close(&mut app);
+    // This run's last report on `personal`, both windows reset since: read again by the pass.
+    app.ai
+        .account_usage
+        .insert("claude/personal".into(), used_up(now - 1, now - 1));
+    crate::event_loop::background_pass(&mut app, std::time::Instant::now());
+    right_click_tab(&mut app, 1);
+    let t = draw(&mut app, 120, 40);
+    let rows = squeezed(&menu_rows(&app, &t));
+    assert!(
+        rows.iter().any(|r| r == "personal 5h 0% · wk 0%"),
+        "{rows:?}"
+    );
+    assert!(
+        !rows
+            .iter()
+            .any(|r| r.contains("100%") && r.contains("personal"))
+    );
+}
+
+/// Item 3 (user): at 80 columns the AI panel is about 31 cells wide; the active tab still shows
+/// both windows, in the compact form, where the full one does not fit; wide enough, the full
+/// form comes back.
+#[test]
+fn a_narrow_tab_bar_keeps_both_windows_compact() {
+    let mut app = usage_app();
+    app.ai.sessions[1].usage = usage(63.0, Some(41.0));
+    let active = |app: &App, w: u16| {
+        let bar = crate::ui::ai_view::tab_bar(app, w);
+        bar.tabs
+            .iter()
+            .find(|t| t.index == 1)
+            .unwrap()
+            .label
+            .clone()
+    };
+    assert!(
+        active(&app, 31).contains("claude@work 63/41%"),
+        "{}",
+        active(&app, 31)
+    );
+    assert!(active(&app, 120).contains("claude@work 5h 63% wk 41%"));
+    for w in [80, 40, 31, 25, 20, 16] {
+        bar_fits(&mut app, w);
+    }
+}
+
+/// B1: a session with more output than its view shows a scroll bar in the grid's last column,
+/// the thumb at the bottom while following; with no history there is none.
+fn scrolled_app(history: usize, scroll: usize) -> App {
+    let mut app = panel_app(1);
+    let tab = &mut app.ai.sessions[0].tab;
+    tab.grid.scrollback_len = history;
+    tab.scroll = scroll;
+    app
+}
+
+#[test]
+fn ai_scroll_bar_snapshots() {
+    snap(
+        "ai_scroll_bar",
+        &mut scrolled_app(200, 0),
+        &[(120, 40), (80, 24)],
+    );
+    snap(
+        "ai_scroll_bar_back",
+        &mut scrolled_app(200, 100),
+        &[(120, 40), (80, 24)],
+    );
+}
+
+#[test]
+fn ai_scroll_bar_hides_without_history_and_follows_the_scroll() {
+    let mut app = scrolled_app(0, 0);
+    let t = draw(&mut app, 120, 40);
+    let last = app.layout.ai.x + app.layout.ai.width - 1;
+    assert!(!(1..40).any(|y| t.backend().buffer()[(last, y)].symbol() == "█"));
+    let mut app = scrolled_app(200, 0);
+    let t = draw(&mut app, 120, 40);
+    let buf = t.backend().buffer();
+    assert_eq!(buf[(last, 39 - 1)].symbol(), "█", "thumb at the bottom");
+    assert_eq!(buf[(last, 2)].symbol(), "│", "track above it");
+}
+
+#[test]
+fn ai_scroll_bar_click_and_drag_scroll_the_session() {
+    use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+    let mut app = scrolled_app(200, 0);
+    draw(&mut app, 120, 40);
+    let x = app.layout.ai.x + app.layout.ai.width - 1;
+    let mouse = |app: &mut App, kind, row| {
+        app.handle_mouse(MouseEvent {
+            kind,
+            column: x,
+            row,
+            modifiers: KeyModifiers::NONE,
+        });
+        draw(app, 120, 40);
+    };
+    // Top of the bar: the oldest lines.
+    mouse(&mut app, MouseEventKind::Down(MouseButton::Left), 1);
+    assert_eq!(app.ai.sessions[0].tab.scroll, 200);
+    // Dragging down moves back toward the live bottom; the release ends the drag.
+    mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), 38);
+    assert_eq!(app.ai.sessions[0].tab.scroll, 0);
+    mouse(&mut app, MouseEventKind::Up(MouseButton::Left), 38);
+    mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), 1);
+    assert_eq!(app.ai.sessions[0].tab.scroll, 0, "no drag after release");
+}
+
+fn bar_mouse(app: &mut App, kind: crossterm::event::MouseEventKind, column: u16, row: u16) {
+    app.handle_mouse(crossterm::event::MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers: crossterm::event::KeyModifiers::NONE,
+    });
+}
+
+#[test]
+fn ai_scroll_bar_stays_once_shown_when_the_scrollback_is_cleared() {
+    let mut app = scrolled_app(200, 0);
+    draw(&mut app, 120, 40);
+    app.ai.sessions[0].tab.grid.scrollback_len = 0;
+    let t = draw(&mut app, 120, 40);
+    let last = app.layout.ai.x + app.layout.ai.width - 1;
+    // With no history the thumb fills the whole track.
+    assert_eq!(t.backend().buffer()[(last, 2)].symbol(), "█", "bar stays");
+}
+
+#[test]
+fn ai_selection_drag_never_reports_the_bar_column() {
+    use crossterm::event::{MouseButton, MouseEventKind};
+    let mut app = scrolled_app(200, 0);
+    draw(&mut app, 120, 40);
+    let x = app.layout.ai.x + app.layout.ai.width - 1;
+    app.ai.selection = Some(crate::commands::terminal::Selection {
+        anchor: (0, 0),
+        head: (0, 0),
+    });
+    app.ai.selecting = true;
+    bar_mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), x + 5, 5);
+    let head = app.ai.selection.as_ref().unwrap().head;
+    assert_eq!(
+        head.1,
+        usize::from(x - app.layout.ai.x) - 1,
+        "last grid column"
+    );
+}
+
+#[test]
+fn ai_scroll_bar_ignores_other_buttons_and_never_sticks_on_a_missed_up() {
+    use crossterm::event::{MouseButton, MouseEventKind};
+    let mut app = scrolled_app(200, 0);
+    draw(&mut app, 120, 40);
+    let x = app.layout.ai.x + app.layout.ai.width - 1;
+    app.ai.selection = Some(crate::commands::terminal::Selection {
+        anchor: (0, 0),
+        head: (0, 3),
+    });
+    bar_mouse(&mut app, MouseEventKind::Down(MouseButton::Right), x, 5);
+    assert!(
+        app.ai.selection.is_some(),
+        "right click keeps the selection"
+    );
+    bar_mouse(&mut app, MouseEventKind::Down(MouseButton::Left), x, 5);
+    assert!(app.ai.bar_drag);
+    bar_mouse(&mut app, MouseEventKind::Moved, x, 5);
+    assert!(
+        !app.ai.bar_drag,
+        "an event without the button ends the drag"
+    );
 }

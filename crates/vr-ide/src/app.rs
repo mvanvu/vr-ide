@@ -12,7 +12,7 @@ const TAB_DOUBLE_CLICK: Duration = Duration::from_millis(400);
 use crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
-use vr_config::{ConfigWarning, Context, Keymap, Settings};
+use vr_config::{ConfigWarning, Context, KeyChord, Keymap, Settings};
 use vr_core::{BufferOptions, DiskState, Document, FsEvent, Selection, Watcher};
 
 use crate::clipboard::Clipboard;
@@ -104,11 +104,18 @@ pub const RECENT_MAX: usize = 8;
 /// of the keymap); see decisions.md.
 pub const DISMISS_KEY: KeyCode = KeyCode::Esc;
 
-/// Shown for `space` + a key that is not a read-mode sequence.
-pub const SPACE_HINT: &str = "space i: edit · space space: commands";
+/// Shown for `space` + a key that is not a read-mode sequence. The English text of the catalog
+/// entry `app.space_hint` (`i18n_tests` checks they agree); tests compare against it.
+#[cfg(test)]
+pub const SPACE_HINT: &str = "space space: go to file";
 
 /// Lines one wheel notch scrolls.
 pub const WHEEL_LINES: usize = 3;
+
+/// What a feature that needs a project folder says while the workspace has none (AC-3): the
+/// English text of the catalog entry `app.no_folder` (`i18n_tests` checks they agree).
+#[cfg(test)]
+pub const NO_FOLDER: &str = "add a workspace folder first (/ws open or /ws add)";
 
 /// Per-tab scroll state.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -147,6 +154,11 @@ pub struct App {
     pub clipboard: Box<dyn Clipboard>,
     pub fs_rx: Option<Receiver<FsEvent>>,
     pub(crate) watcher: Option<Watcher>,
+    /// A remote window's watches on the server (the explorer's folders); the local `watcher`
+    /// keeps only vr-ide's own config files then (SEC-R8).
+    pub(crate) place_watcher: Option<Box<dyn vr_fs::WatchSet>>,
+    /// Where watcher events go, kept so a place watcher can join the same channel.
+    fs_tx: Option<mpsc::Sender<FsEvent>>,
     /// The terminal reports keys with the kitty protocol (all chords reachable).
     pub keyboard_enhanced: bool,
     /// A cell's size in device pixels in the window (0 x 0 in a terminal), which embedded
@@ -168,6 +180,11 @@ pub struct App {
     pub dialog: Option<Dialog>,
     /// The command palette while open (`Focus::Palette`).
     pub palette: Option<Palette>,
+    /// The folder picker popup while open (AC-8; takes all input) and what its pick is for.
+    pub folder_picker: Option<(
+        crate::folder_picker::FolderPicker,
+        crate::folder_picker::PickFor,
+    )>,
     /// Printed to stderr after the terminal is restored (e.g. where discarded buffers went).
     pub exit_messages: Vec<String>,
     /// [`ENTER_SETTLE`] and [`ENTER_REPEAT_GAP`]; tests that do not exercise timing set zero.
@@ -188,6 +205,9 @@ pub struct App {
     /// Go-to-file index (built in the background) and its build in progress.
     pub file_index: Option<vr_fs::FileIndex>,
     pub(crate) index_rx: Option<Receiver<vr_fs::IndexMsg>>,
+    /// An index was asked for (at startup or by go to file), even if there was no folder to
+    /// list yet: the first folder added then builds it.
+    pub(crate) index_wanted: bool,
     /// The "go to file lists the first N files" notice was shown (once per session: the
     /// index is rebuilt on every go-to-file open).
     index_cap_noticed: bool,
@@ -198,7 +218,7 @@ pub struct App {
     /// The tab that had the editor focus at the last [`App::sync_mode`] (None: the keys were
     /// elsewhere), to tell when the editor gains the keys on a tab.
     editor_seen: Option<usize>,
-    /// Read mode got a `space` and waits for the second key (T21: `space i`, `space space`).
+    /// Read mode got a `space` and waits for the second key (`space space`, D29).
     pub(crate) space_pending: bool,
     /// Keys, pastes and mouse presses handled so far: tells whether the user did anything
     /// between two moments (an SSH session whose probe answers late takes the keys only if not).
@@ -228,14 +248,17 @@ pub struct App {
     /// Files of each root in the go-to-file index, by root name (several roots), counted
     /// once when the index is ready.
     pub root_files: std::collections::HashMap<String, usize>,
-    /// Rows of the welcome screen that open a recent workspace when clicked (screen area,
-    /// index into `recent_workspaces.entries`), from the last frame.
-    pub welcome_hits: Vec<(ratatui::layout::Rect, usize)>,
+    /// What a click on the welcome screen reaches (a recent workspace row, the Add workspace
+    /// button), from the last frame.
+    pub welcome_hits: Vec<(ratatui::layout::Rect, crate::ui::welcome::WelcomeHit)>,
     /// Add Folder / Open Workspace checks running off the UI thread (W-2).
     pub(crate) ws_job: Option<crate::app_workspace::WsJob>,
     /// How long the UI thread waits for such a check before it goes on and the result comes
     /// in later ([`crate::app_workspace::JOB_WAIT`]; tests set zero).
     pub ws_job_wait: Duration,
+    /// Calls of a remote window that outlasted [`crate::place_jobs::JOB_WAIT`]: open, save,
+    /// reload, the disk check and the explorer operations, applied when they answer.
+    pub(crate) place_jobs: crate::place_jobs::PlaceJobs,
     /// Test hook: the next Add Folder check waits for this signal on its worker thread.
     #[cfg(test)]
     pub ws_check_gate: Option<std::sync::mpsc::Receiver<()>>,
@@ -244,6 +267,10 @@ pub struct App {
     /// The `--session` store (D2, D3); `None` for every other launch, which never reads or
     /// writes the session.
     pub session: Option<crate::session::Keeper>,
+    /// Where the workspace lives: the local disk, or a server after the connect (SEC-R8).
+    pub place: crate::place::PlaceSlot,
+    /// The remote overlays and connect state ([`crate::remote`]).
+    pub remote_ui: crate::remote::RemoteUi,
 }
 
 /// What the welcome screen shows of one root besides its name.
@@ -271,11 +298,12 @@ impl App {
         settings: Settings,
         clipboard: Box<dyn Clipboard>,
     ) -> App {
-        let mut explorer = Explorer::new(
-            &workspace.primary().path,
-            settings.show_hidden,
-            settings.show_ignored,
-        );
+        // Without a folder the tree has no root: `set_roots` below leaves the explorer empty.
+        let first = workspace
+            .primary()
+            .map(|r| r.path.clone())
+            .unwrap_or_default();
+        let mut explorer = Explorer::new(&first, settings.show_hidden, settings.show_ignored);
         let roots: Vec<(PathBuf, String)> = workspace
             .roots()
             .iter()
@@ -304,6 +332,8 @@ impl App {
             clipboard,
             fs_rx: None,
             watcher: None,
+            place_watcher: None,
+            fs_tx: None,
             keyboard_enhanced: false,
             cell_px: (0, 0),
             #[cfg(test)]
@@ -315,6 +345,7 @@ impl App {
             recovery_dir: None,
             dialog: None,
             palette: None,
+            folder_picker: None,
             exit_messages: Vec::new(),
             enter_settle: ENTER_SETTLE,
             enter_repeat_gap: ENTER_REPEAT_GAP,
@@ -326,6 +357,7 @@ impl App {
             trash: Box::new(vr_fs::SystemTrash),
             file_index: None,
             index_rx: None,
+            index_wanted: false,
             index_cap_noticed: false,
             find: Default::default(),
             search: Default::default(),
@@ -347,10 +379,13 @@ impl App {
             welcome_hits: Vec::new(),
             ws_job: None,
             ws_job_wait: crate::app_workspace::JOB_WAIT,
+            place_jobs: Default::default(),
             #[cfg(test)]
             ws_check_gate: None,
             git: Default::default(),
             session: None,
+            place: Default::default(),
+            remote_ui: Default::default(),
         }
     }
 
@@ -432,19 +467,62 @@ impl App {
             .chars()
             .map(|c| if c.is_control() { '?' } else { c })
             .collect();
+        if label.is_empty() {
+            // No folder (AC-1): the name alone.
+            return "vr-ide".to_string();
+        }
         format!("vr-ide — {label}")
     }
 
-    /// The first root: the explorer's tree (one root: the project root).
-    pub fn root(&self) -> &Path {
-        &self.workspace.primary().path
+    /// The first root: the explorer's tree (one root: the project root); `None` without a
+    /// folder.
+    pub fn root(&self) -> Option<&Path> {
+        self.workspace.primary().map(|r| r.path.as_path())
     }
 
     /// The root of the active file, else the first root (spec W): where a new terminal
-    /// starts and relative paths are taken from.
-    pub fn active_root(&self) -> &Root {
+    /// starts and relative paths are taken from. `None` without a folder (see
+    /// [`App::work_dir`]).
+    pub fn active_root(&self) -> Option<&Root> {
         let file = self.active_doc().and_then(|d| d.path.as_deref());
+        if self.is_remote() {
+            // Whether a server folder is gone is the explorer's last answer from the server,
+            // never a stat of this disk.
+            return self
+                .workspace
+                .active_root_by(file, |r| self.root_missing(&r.path));
+        }
         self.workspace.active_root(file)
+    }
+
+    /// The explorer's mark for the root `path`: its folder was not found when last read.
+    pub(crate) fn root_missing(&self, path: &Path) -> bool {
+        self.explorer
+            .roots
+            .iter()
+            .any(|r| r.path == path && r.missing)
+    }
+
+    /// Where something that needs a folder but not a project runs (a new terminal, a
+    /// relative path): the active root, else the home folder, else `/` (AC-3).
+    pub fn work_dir(&self) -> PathBuf {
+        self.active_root()
+            .map(|r| r.path.clone())
+            .or_else(crate::session::home_dir)
+            .unwrap_or_else(|| PathBuf::from("/"))
+    }
+
+    /// For a feature that only works on a project folder: without a workspace folder it says
+    /// once that one must be added first and gives `true`, so the caller stops (AC-3).
+    pub fn needs_folder(&mut self, what: &str) -> bool {
+        let none = self.workspace.is_empty();
+        if none {
+            self.warn(self.tf(
+                "app.needs_folder",
+                &[("what", &what), ("hint", &self.t("app.no_folder"))],
+            ));
+        }
+        none
     }
 
     /// Startup notice: config warnings, unknown command names in the keymap (AC-5) and,
@@ -459,16 +537,18 @@ impl App {
         let names = commands::command_names();
         let unknown = self.keymap.validate(&names);
         for w in warnings.iter().chain(&unknown) {
-            self.warn(w.to_string());
+            self.warn(crate::i18n::config_warning(self.lang(), w));
         }
         for w in self.syntax.take_startup_notices() {
             self.warn(w);
         }
         if crate::theme::Theme::named(&self.settings.theme).is_none() {
-            let msg = format!(
-                "settings: unknown theme {:?}; using {}",
-                self.settings.theme,
-                crate::theme::DEFAULT_THEME
+            let msg = self.tf(
+                "app.unknown_theme",
+                &[
+                    ("theme", &format!("{:?}", self.settings.theme)),
+                    ("default", &crate::theme::DEFAULT_THEME),
+                ],
             );
             self.warn(msg);
         }
@@ -491,8 +571,9 @@ impl App {
             return None;
         }
         let names = commands::command_names();
-        // The default keymap is deliverable everywhere (USER-5); this lists the keys a user
-        // keymap binds that this terminal cannot send, unless the command has another one.
+        // The keymap's keys this terminal cannot send (the window is the key reference,
+        // USER-5: ctrl+shift+f / ctrl+shift+r / ctrl+shift+s / ctrl+i by default), unless the
+        // command has another one; `--tui` reaches them through the palette.
         let mut lost: Vec<String> = Vec::new();
         for (_, k, c) in self.keymap.bindings() {
             let has_reachable = self
@@ -516,26 +597,39 @@ impl App {
             .display_key("app.palette")
             .filter(|s| s.parse().is_ok_and(|k| !legacy_unreachable(&k)));
         let remedy = match palette {
-            Some(key) => format!("use the command palette ({key})"),
-            None => "run them from the command palette".to_string(),
+            Some(key) => self.tf("app.kb_remedy_key", &[("key", &key)]),
+            None => self.t("app.kb_remedy").to_string(),
         };
         Some(Notice {
             level: NoticeLevel::Warning,
-            text: format!("Keyboard: this terminal cannot send some keys; {remedy}."),
+            text: self.tf("app.kb_notice", &[("remedy", &remedy)]),
             expires: Some(Instant::now() + KEYBOARD_NOTICE_TTL),
             until_next: true,
-            detail: Some(format!("Unavailable: {}", lost.join(", "))),
+            detail: Some(self.tf("app.kb_detail", &[("keys", &lost.join(", "))])),
         })
     }
 
     /// Starts the file watcher; open documents and later opens are watched.
     pub fn start_watcher(&mut self) {
-        let (tx, rx) = mpsc::channel();
-        match Watcher::new(tx) {
+        // A place watcher started first keeps its channel: both send into the same one.
+        let (tx, rx) = match &self.fs_tx {
+            Some(tx) if self.fs_rx.is_some() => (tx.clone(), None),
+            _ => {
+                let (tx, rx) = mpsc::channel();
+                (tx, Some(rx))
+            }
+        };
+        match Watcher::new(tx.clone()) {
             Ok(mut w) => {
                 let own = w.own_writes();
                 let mut failed = Vec::new();
-                for doc in &mut self.docs {
+                // A remote window's documents are server files: the place watcher has them.
+                let local_docs: &mut [Document] = if self.place.get().is_remote() {
+                    &mut []
+                } else {
+                    &mut self.docs
+                };
+                for doc in local_docs {
                     doc.set_own_writes(own.clone());
                     if let Some(p) = &doc.path
                         && let Err(e) = w.watch(p)
@@ -544,15 +638,78 @@ impl App {
                     }
                 }
                 self.watcher = Some(w);
-                self.fs_rx = Some(rx);
+                if let Some(rx) = rx {
+                    self.fs_rx = Some(rx);
+                    self.fs_tx = Some(tx);
+                }
                 self.watch_config_files();
                 for e in failed {
-                    self.warn(format!("file watching: {e}"));
+                    self.warn(self.tf("app.watch_failed", &[("error", &e)]));
+                }
+                self.ensure_place_watcher();
+            }
+            Err(e) => {
+                self.warn(self.tf("app.watch_off", &[("error", &e)]));
+                // The server's watches do not need the local watcher.
+                self.ensure_place_watcher();
+            }
+        }
+    }
+
+    /// A remote window watches the explorer's folders on the server, through the same channel
+    /// as the local watcher (late listings are announced there too). Folder watches the local
+    /// watcher held before the window became remote end; it keeps the config files.
+    pub(crate) fn ensure_place_watcher(&mut self) {
+        if !self.is_remote() || self.place_watcher.is_some() {
+            return;
+        }
+        // Without a local watcher (it failed, or was never started) the server's watches get a
+        // channel of their own: late listings are announced there.
+        let tx = match &self.fs_tx {
+            Some(tx) => tx.clone(),
+            None => {
+                let (tx, rx) = mpsc::channel();
+                self.fs_tx = Some(tx.clone());
+                self.fs_rx = Some(rx);
+                tx
+            }
+        };
+        match self.fs().watcher(tx) {
+            Ok(w) => {
+                let old: Vec<PathBuf> = self.explorer.watched.drain().collect();
+                if let Some(local) = &mut self.watcher {
+                    local.unwatch_dirs(&old); // place: local-state
+                }
+                // Documents opened before the watches started (R23).
+                let mut w = w;
+                let mut failed = Vec::new();
+                for p in self.docs.iter().filter_map(|d| d.path.as_deref()) {
+                    if let Err(e) = w.watch(p) {
+                        failed.push(e.to_string());
+                    }
+                }
+                self.place_watcher = Some(w);
+                for e in failed {
+                    let error = crate::ui::safe_text::sanitize(&e);
+                    self.warn(self.tf("app.watch_failed", &[("error", &error)]));
                 }
             }
-            Err(e) => self.warn(format!(
-                "file watching is off ({e}); external changes are not detected"
-            )),
+            Err(e) => {
+                let error = crate::ui::safe_text::sanitize(&e.to_string());
+                self.warn(self.tf("app.watch_off", &[("error", &error)]));
+            }
+        }
+    }
+
+    /// The watches of the workspace folders: the server's in a remote window, else the local
+    /// watcher.
+    pub(crate) fn ws_watcher(&mut self) -> Option<&mut (dyn vr_fs::WatchSet + 'static)> {
+        if self.is_remote() {
+            self.place_watcher.as_deref_mut()
+        } else {
+            self.watcher
+                .as_mut()
+                .map(|w| w as &mut (dyn vr_fs::WatchSet + 'static))
         }
     }
 
@@ -575,10 +732,11 @@ impl App {
     /// A folder that cannot be watched is named once and counted as done, so it is not
     /// retried on every event (it still refreshes after our own operations).
     pub(crate) fn sync_explorer_watches(&mut self) {
-        let ex = &self.explorer;
-        if !ex.watching {
+        if !self.explorer.watching {
             return;
         }
+        self.ensure_place_watcher();
+        let ex = &self.explorer;
         // Every root's own folder is watched (its top level is always listed), plus each
         // expanded folder.
         // A root marked missing already has its one notice; a watch would only fail and
@@ -608,7 +766,8 @@ impl App {
         // a root not found here is marked missing and named once, instead of a watch error.
         // One stat per root about to be watched, never per frame.
         let mut found_missing = Vec::new();
-        if self.workspace.is_multi() {
+        // (A remote window learns it from the server's listing instead, never this disk.)
+        if self.workspace.is_multi() && !self.is_remote() {
             new.retain(|p| {
                 let lost = roots.contains(p)
                     && matches!(std::fs::metadata(p), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
@@ -628,7 +787,7 @@ impl App {
             return;
         }
         let mut failed = Vec::new();
-        if let Some(w) = &mut self.watcher {
+        if let Some(w) = self.ws_watcher() {
             for p in &gone {
                 w.unwatch_dir(p);
             }
@@ -643,15 +802,18 @@ impl App {
         }
         self.explorer.watched.extend(new);
         for e in failed {
-            self.warn(format!(
-                "explorer: {e}; that folder refreshes only after your own actions"
-            ));
+            let e = crate::ui::safe_text::sanitize(&e);
+            self.warn(self.tf("app.explorer_watch", &[("error", &e)]));
         }
     }
 
     // ---- documents ---------------------------------------------------------------------
 
     fn remember_recent(&mut self, path: &Path) {
+        // A server path never goes to a local recent list (AC-R20, SEC-R27).
+        if self.is_remote() {
+            return;
+        }
         self.recent.retain(|p| p != path);
         self.recent.insert(0, path.to_path_buf());
         self.recent.truncate(RECENT_MAX);
@@ -664,7 +826,7 @@ impl App {
             .get_or_insert_with(|| crate::recent_files::RecentWriter::start(file));
         writer.record(path.to_path_buf());
         if let Some(e) = writer.take_error() {
-            self.warn(format!("recent files: {e}"));
+            self.warn(self.tf("app.recent_files_error", &[("error", &e)]));
         }
     }
 
@@ -684,6 +846,9 @@ impl App {
 
     /// The file `from` is now `to`: the recent-files list follows (in memory and on disk).
     pub fn recent_file_renamed(&mut self, from: &Path, to: &Path) {
+        if self.is_remote() {
+            return;
+        }
         if self.recent.iter().any(|p| p == from) {
             self.recent.retain(|p| p != to);
             for p in &mut self.recent {
@@ -701,7 +866,7 @@ impl App {
             .get_or_insert_with(|| crate::recent_files::RecentWriter::start(file));
         writer.renamed(from.to_path_buf(), to.to_path_buf());
         if let Some(e) = writer.take_error() {
-            self.warn(format!("recent files: {e}"));
+            self.warn(self.tf("app.recent_files_error", &[("error", &e)]));
         }
     }
 
@@ -718,31 +883,58 @@ impl App {
             self.remember_recent(&path);
             return Ok(());
         }
+        // The server answers on a place job (R23): the tab comes when the bytes are in.
+        if self.is_remote() {
+            return match crate::place_jobs::open_remote(self, path, false) {
+                Some(Err(msg)) => Err(anyhow::Error::msg(msg)),
+                _ => Ok(()),
+            };
+        }
         // A running project replace never writes a file a tab opens on.
         let claim = commands::search::before_tab_opens(self, &path)
             .map_err(|m| anyhow::Error::new(commands::search::BeingReplaced(m)))?;
-        let mut doc = match Document::open(&path, self.settings.max_highlight_bytes) {
+        let doc = match self
+            .fs()
+            .open_doc(&path, self.settings.max_highlight_bytes, false)
+        {
             Ok(d) => d,
             Err(e) => {
                 if let Some((gate, c)) = claim {
                     gate.open_failed(&c);
                 }
-                anyhow::bail!("{}: {e}", path.display());
+                anyhow::bail!(
+                    "{}: {}",
+                    path.display(),
+                    crate::i18n::doc_error(self.lang(), &e)
+                );
             }
         };
+        self.add_doc(doc, &path);
+        Ok(())
+    }
+
+    /// Shows the just opened `doc` of `path` in a new, active tab, watched where its file
+    /// lives (the local watcher, or the server's in a remote window).
+    pub(crate) fn add_doc(&mut self, mut doc: Document, path: &Path) {
+        let path = path.to_path_buf();
         doc.buffer.set_options(self.buffer_options());
-        if let Some(w) = &mut self.watcher {
+        self.ensure_place_watcher();
+        let mut failed = None;
+        if let Some(w) = self.ws_watcher() {
             doc.set_own_writes(w.own_writes());
             if let Err(e) = w.watch(&path) {
-                let msg = format!("file watching: {e}");
-                self.warn(msg);
+                failed = Some(crate::ui::safe_text::sanitize(&e.to_string()));
             }
+        }
+        if let Some(e) = failed {
+            let msg = self.tf("app.watch_failed", &[("error", &e)]);
+            self.warn(msg);
         }
         if doc.read_only {
             let what = not_utf8_reason(&doc);
-            self.warn(format!(
-                "{} is {what}; opened read-only",
-                self.display_path(&path)
+            self.warn(self.tf(
+                "app.opened_read_only",
+                &[("path", &self.display_path(&path)), ("why", &what)],
             ));
         }
         self.remember_recent(&path);
@@ -756,7 +948,6 @@ impl App {
         // The highlighter starts now (its parse runs on a worker), not at the first frame.
         self.sync_syntax();
         self.sync_mode();
-        Ok(())
     }
 
     /// `path` made absolute (relative to the active root) with `.` and `..` removed
@@ -765,7 +956,7 @@ impl App {
         if path.is_absolute() {
             crate::workspace::normalize(path)
         } else {
-            crate::workspace::normalize(&self.active_root().path.join(path))
+            crate::workspace::normalize(&self.work_dir().join(path))
         }
     }
 
@@ -783,14 +974,15 @@ impl App {
         let drop_old = old
             .filter(|p| still_open(p) == 0 && !self.is_config_file(p))
             .map(Path::to_path_buf);
-        let Some(w) = &mut self.watcher else {
+        let Some(w) = self.ws_watcher() else {
             return;
         };
         if let Some(p) = drop_old {
             w.unwatch(&p);
         }
         if let Err(e) = w.watch(new) {
-            let msg = format!("file watching: {e}");
+            let e = crate::ui::safe_text::sanitize(&e.to_string());
+            let msg = self.tf("app.watch_failed", &[("error", &e)]);
             self.warn(msg);
         }
     }
@@ -834,7 +1026,9 @@ impl App {
             .is_some_and(|p| self.docs.iter().any(|d| d.path.as_deref() == Some(p)))
             // settings.toml and keymap.toml stay watched for the live reload (T24).
             || doc.path.as_deref().is_some_and(|p| self.is_config_file(p));
-        if let (Some(w), Some(p), false) = (&mut self.watcher, &doc.path, shared) {
+        if let (Some(p), false) = (&doc.path, shared)
+            && let Some(w) = self.ws_watcher()
+        {
             w.unwatch(p);
         }
         if let Some(p) = doc
@@ -956,7 +1150,7 @@ impl App {
             return;
         };
         if let Some(title) = self.views.get(self.active).and_then(|v| v.title) {
-            self.warn(format!("{title}: read-only (generated by vr-ide)"));
+            self.warn(self.tf("app.read_only_generated", &[("title", &title)]));
             return;
         }
         let what = not_utf8_reason(doc);
@@ -964,11 +1158,11 @@ impl App {
             .path
             .clone()
             .map(|p| self.display_path(&p))
-            .unwrap_or_else(|| "file".to_string());
-        self.warn(format!("{name}: read-only ({what})"));
+            .unwrap_or_else(|| self.t("app.file_word").to_string());
+        self.warn(self.tf("app.read_only_why", &[("name", &name), ("why", &what)]));
     }
 
-    /// Edit mode on the active tab (space i in read mode, T21); a read-only document stays in read mode.
+    /// Edit mode on the active tab (ctrl+i in read mode, D30); a read-only document stays in read mode.
     pub fn enter_edit_mode(&mut self) {
         if self.active_doc().is_some_and(|d| d.read_only) {
             self.read_only_warning();
@@ -997,7 +1191,10 @@ impl App {
     /// The short non-modal hint for an edit attempt in read mode: one notice per burst of
     /// attempts (a repeat only extends its time).
     fn read_mode_hint(&mut self) {
-        let text = format!("Read mode: {} to edit", self.key_hint("editor.edit_mode"));
+        let text = self.tf(
+            "app.read_mode_hint",
+            &[("key", &self.key_hint("editor.edit_mode"))],
+        );
         let expires = Some(Instant::now() + INFO_NOTICE_TTL);
         if let Some(n) = self.notices.iter_mut().find(|n| n.text == text) {
             n.expires = expires;
@@ -1014,9 +1211,10 @@ impl App {
     }
 
     /// Built-in keys of the editor in read (normal) mode (T21, D261), also on the welcome
-    /// screen: `space i` edits, `space space` opens the palette, `space` + another key only
-    /// shows [`SPACE_HINT`]; Tab moves the focus to the next part. These are not keymap
-    /// sequences (a user keymap still has single keys only). True when the key was used.
+    /// screen: `space space` opens Go to File (D29), `space` + another key only shows
+    /// [`SPACE_HINT`]; Tab moves the focus to the next part. Edit mode is the keymap's ctrl+i
+    /// (D30). `space space` is not a keymap sequence (a user keymap still has single keys
+    /// only). True when the key was used.
     fn read_mode_key(&mut self, key: &KeyEvent) -> bool {
         if self.focus != Focus::Editor || self.edit_mode() {
             return false;
@@ -1027,13 +1225,10 @@ impl App {
                 return false;
             }
             match key.code {
-                KeyCode::Char('i') if key.modifiers.is_empty() => {
-                    self.run_command("editor.edit_mode", CmdArgs::None);
-                }
                 KeyCode::Char(' ') if key.modifiers.is_empty() => {
-                    self.run_command("app.palette", CmdArgs::None);
+                    self.run_command("file.goto", CmdArgs::None);
                 }
-                _ => self.info(SPACE_HINT),
+                _ => self.info(self.t("app.space_hint")),
             }
             return true;
         }
@@ -1147,6 +1342,27 @@ impl App {
         self.notify(NoticeLevel::Info, text);
     }
 
+    /// The interface language in use (`settings.language`, AC-19); read on every frame, so a
+    /// change shows at once.
+    pub fn lang(&self) -> crate::i18n::Lang {
+        self.settings.language
+    }
+
+    /// Interface text `key` in the language in use (see [`crate::i18n`]).
+    pub fn t(&self, key: &'static str) -> &'static str {
+        crate::i18n::t(self.lang(), key) // i18n-scan: forwards
+    }
+
+    /// The title of command `spec` in the language in use.
+    pub fn cmd_title(&self, spec: &commands::registry::CommandSpec) -> &'static str {
+        crate::i18n::command_title(self.lang(), spec.name, spec.title)
+    }
+
+    /// [`App::t`] with its `{name}` placeholders filled from `args`.
+    pub fn tf(&self, key: &'static str, args: &[(&str, &dyn std::fmt::Display)]) -> String {
+        crate::i18n::tf(self.lang(), key, args) // i18n-scan: forwards
+    }
+
     pub fn warn(&mut self, text: impl Into<String>) {
         self.notify(NoticeLevel::Warning, text);
     }
@@ -1158,14 +1374,36 @@ impl App {
     /// Drops expired info notices and runs a find rescan whose typing pause is over.
     pub fn tick(&mut self, now: Instant) {
         crate::session::tick(self, now);
+        crate::remote::tick(self, now);
+        crate::place_jobs::drain(self);
         crate::git::tick(self, now);
         commands::find::poll(self, now);
         // The welcome screen is the only reader of the monitor: nothing is read behind a file or a panel that covers it.
         // Before the first frame nothing is known: sample as usual.
         let covered = self.layout.status.height > 0 && self.layout.editor.height == 0;
-        let welcome_drawn = self.docs.is_empty() && !covered;
+        // A remote window samples nothing local: its root paths name server folders (AC-R17).
+        let welcome_drawn = self.docs.is_empty() && !covered && !self.is_remote();
+        // No folder open (empty workspace): the home folder's filesystem.
+        // Only while the welcome is drawn: nothing reads the figure otherwise.
+        if welcome_drawn {
+            let root = self.active_root().map(|r| r.path.as_path());
+            if let Some(dir) = root
+                && self.monitor.disk_path() != dir
+            {
+                let dir = dir.to_path_buf();
+                self.monitor.set_disk_path(&dir);
+            } else if root.is_none()
+                && let Some(home) = crate::session::home_dir()
+                && self.monitor.disk_path() != home
+            {
+                self.monitor.set_disk_path(&home);
+            }
+        }
         if self.monitor.tick(now, welcome_drawn) {
-            self.monitor.branch = self.git.branch_of_root(&self.active_root().path);
+            let branch = self
+                .active_root()
+                .and_then(|r| self.git.branch_of_root(&r.path));
+            self.monitor.branch = branch;
             if self.workspace.is_multi() {
                 self.refresh_root_info();
             }
@@ -1201,7 +1439,7 @@ impl App {
     /// The one key every place shows for `cmd` (USER-5, D261). The default keymap has one key
     /// per command; with a user keymap that adds more, the shortest key this terminal can send
     /// wins (a key it cannot send only when nothing else is bound). Without a keymap key, the
-    /// built-in key of the editor (T21: `space i`, `tab`); `None` when there is neither.
+    /// built-in key of the editor (`tab`); `None` when there is neither.
     pub fn display_key(&self, cmd: &str) -> Option<String> {
         // Each key with whether a legacy terminal sends it.
         let keys: Vec<(bool, String)> = self
@@ -1221,10 +1459,31 @@ impl App {
             .or_else(|| builtin_key(cmd).map(str::to_owned))
     }
 
-    /// The key to name in a notice or hint for `cmd` (never hard-coded, USER-1).
+    /// The key to name in a notice or hint for `cmd` (never hard-coded, USER-1). A key this
+    /// terminal cannot send (ctrl+i arrives as Tab without the kitty protocol) is named as the
+    /// way `--tui` reaches it: the palette key and the command's title (USER-5, D30).
     pub fn key_hint(&self, cmd: &str) -> String {
-        self.display_key(cmd)
-            .unwrap_or_else(|| format!("run {cmd}"))
+        let Some(key) = self.display_key(cmd) else {
+            return format!("run {cmd}");
+        };
+        let unsendable = !self.keyboard_enhanced
+            && key
+                .parse::<KeyChord>()
+                .is_ok_and(|k| legacy_unreachable(&k));
+        let palette = self
+            .display_key("app.palette")
+            .filter(|p| p.parse::<KeyChord>().is_ok_and(|k| !legacy_unreachable(&k)));
+        match (unsendable, palette, commands::find(cmd)) {
+            (true, Some(p), Some(spec)) => format!("{p} → {}", self.cmd_title(spec)),
+            _ => key,
+        }
+    }
+
+    /// The recovery-name prefix of this window's buffers: the SSH workspace's
+    /// ([`crate::recovery::place_prefix`]), `None` in a local window.
+    pub fn recovery_place(&self) -> Option<String> {
+        self.remote()
+            .map(|r| crate::recovery::place_prefix(&r.info().host, &r.info().install_id))
     }
 
     /// Writes the unsaved buffers of `idxs` to the recovery directory before they are
@@ -1242,7 +1501,9 @@ impl App {
         if docs.is_empty() {
             return Ok(Vec::new());
         }
-        let written = crate::recovery::write_docs_in(&docs, &self.workspace, &dir);
+        let place = self.recovery_place();
+        let written =
+            crate::recovery::write_docs_at(&docs, &self.workspace, place.as_deref(), &dir);
         if written.len() == docs.len() {
             Ok(written)
         } else {
@@ -1279,13 +1540,18 @@ impl App {
     /// Runs a command by name; errors become notices. Returns false for unknown names.
     pub fn run_command(&mut self, name: &str, args: CmdArgs) -> bool {
         let Some(spec) = commands::find(name) else {
-            self.warn(format!("unknown command {name:?}"));
+            self.warn(self.tf("app.unknown_command", &[("name", &format!("{name:?}"))]));
             return false;
         };
+        // The command guard (SEC-R8): one table decides what a remote window may run.
+        if !self.place_allows(crate::place_table::command(name)) {
+            self.dirty = true;
+            return true;
+        }
         #[cfg(test)]
         self.ran.push(name.to_owned());
         if let Err(e) = (spec.run)(self, args) {
-            self.error(format!("{}: {e}", spec.title));
+            self.error(format!("{}: {e}", self.cmd_title(spec)));
         }
         self.sync_mode();
         self.sync_explorer_watches();
@@ -1330,14 +1596,21 @@ impl App {
         if key.code == KeyCode::Enter {
             self.last_enter = Some(now);
         }
-        let modal =
-            self.dialog.is_some() || self.focus == Focus::Palette || self.explorer.menu.is_some();
+        let modal = self.dialog.is_some()
+            || self.folder_picker.is_some()
+            || self.focus == Focus::Palette
+            || self.explorer.menu.is_some();
         if modal && enter_ignored {
             return;
         }
         if let Some(d) = &mut self.dialog {
             let outcome = d.widget.handle_key(&key);
             self.answer_dialog(outcome);
+            return;
+        }
+        if let Some((p, _)) = &mut self.folder_picker {
+            let outcome = p.handle_key(&key);
+            self.answer_folder_picker(outcome);
             return;
         }
         // The explorer's right-click menu takes the keys it uses (T23).
@@ -1441,6 +1714,10 @@ impl App {
             d.widget.handle_paste(text);
             return;
         }
+        if let Some((p, _)) = &mut self.folder_picker {
+            p.handle_paste(text);
+            return;
+        }
         match self.focus {
             Focus::Palette => commands::palette::paste(self, text),
             Focus::FindBar => commands::find::paste(self, text),
@@ -1489,6 +1766,13 @@ impl App {
         if let Some(d) = &mut self.dialog {
             let outcome = d.widget.handle_mouse(&ev);
             self.answer_dialog(outcome);
+            return;
+        }
+        // The picker is modal: a click outside it does nothing.
+        let now = self.now();
+        if let Some((p, _)) = &mut self.folder_picker {
+            let outcome = p.handle_mouse_at(&ev, now);
+            self.answer_folder_picker(outcome);
             return;
         }
         // An open explorer menu sees every mouse event first (T23).
@@ -1556,19 +1840,37 @@ impl App {
                         }
                     }
                 } else if self.docs.is_empty() && inside(l.editor) {
-                    // The welcome screen: a recent workspace row opens it (W-2).
-                    let hit = self.welcome_hits.iter().find(|(r, _)| {
-                        ev.column >= r.x
-                            && ev.column < r.x + r.width
-                            && ev.row >= r.y
-                            && ev.row < r.y + r.height
-                    });
-                    if let Some(entry) = hit
-                        .and_then(|(_, i)| self.recent_workspaces.entries.get(*i))
-                        .cloned()
-                        && let Err(e) = commands::slash::open_recent_workspace(self, &entry)
-                    {
-                        self.warn(format!("workspace: {e}"));
+                    // The welcome screen: a recent workspace row opens it (W-2); the Add
+                    // workspace button runs its command (AC-2).
+                    use crate::ui::welcome::WelcomeHit;
+                    let hit = self
+                        .welcome_hits
+                        .iter()
+                        .find(|(r, _)| {
+                            ev.column >= r.x
+                                && ev.column < r.x + r.width
+                                && ev.row >= r.y
+                                && ev.row < r.y + r.height
+                        })
+                        .map(|(_, h)| *h);
+                    match hit {
+                        Some(WelcomeHit::AddWorkspace) => self.add_workspace_action(),
+                        // The same command as its key, so the no-tool notice matches (AC-9).
+                        Some(WelcomeHit::AiSession) => {
+                            self.run_command(crate::ui::welcome::AI_SESSION_COMMAND, CmdArgs::None);
+                        }
+                        // A remote window opens no local workspace (SEC-R8): the same guard as
+                        // `/ws recent`, with its notice.
+                        Some(WelcomeHit::Recent(_))
+                            if !self.place_allows(crate::place_table::RECENT_WORKSPACES) => {}
+                        Some(WelcomeHit::Recent(i)) => {
+                            if let Some(entry) = self.recent_workspaces.entries.get(i).cloned()
+                                && let Err(e) = commands::slash::open_recent_workspace(self, &entry)
+                            {
+                                self.warn(self.tf("ws.recent_open_failed", &[("error", &e)]));
+                            }
+                        }
+                        None => {}
                     }
                 } else if inside(l.editor)
                     && let Some(pos) = self.char_at_screen(ev.column, ev.row)
@@ -1674,15 +1976,18 @@ impl App {
                     self.recheck(&p);
                 }
             }
-            FsEvent::Error(msg) => self.warn(format!(
-                "file watching: {msg}; external changes may be missed"
-            )),
+            FsEvent::Error(msg) => self.warn(self.tf("app.watch_error", &[("error", &msg)])),
         }
     }
 
     /// Compares the open document at `path` with the disk: reload when unmodified, otherwise
     /// keep the buffer and mark the tab.
     fn recheck(&mut self, path: &Path) {
+        // The server's version is asked for on a place job (R23).
+        if self.is_remote() {
+            crate::place_jobs::recheck_remote(self, path, false);
+            return;
+        }
         let Some(i) = self
             .docs
             .iter()
@@ -1690,10 +1995,22 @@ impl App {
         else {
             return;
         };
-        let name = self.display_path(path);
         let doc = &mut self.docs[i];
         let before = doc.disk_state;
         let state = doc.check_disk();
+        self.after_disk_check(i, before, state);
+    }
+
+    /// What follows a disk check of document `i` that went from `before` to `state`: a
+    /// modified buffer asks (or its tab is marked), an unmodified one reloads. A remote window
+    /// reloads an unmodified buffer itself before it gets here.
+    pub(crate) fn after_disk_check(&mut self, i: usize, before: DiskState, state: DiskState) {
+        let Some(path) = self.docs.get(i).and_then(|d| d.path.clone()) else {
+            return;
+        };
+        let name = crate::ui::safe_text::sanitize(&self.display_path(&path));
+        let doc = &mut self.docs[i];
+        doc.set_disk_state(state);
         let modified = doc.is_modified();
         // A modified buffer asks (AC-7) unless another dialog is open; then the tab mark and
         // the notice tell, and saving asks.
@@ -1759,7 +2076,9 @@ impl App {
                 self.file_index = Some(index);
                 self.count_root_files();
             }
-            Err(e) => self.warn(format!("go to file: {e}")),
+            // A failure without a reason says nothing the user can act on.
+            Err(e) if e.is_empty() => {}
+            Err(e) => self.warn(self.tf("app.goto_file_error", &[("error", &e)])),
         }
         commands::palette::refresh_keeping_selection(self);
     }
@@ -1769,9 +2088,7 @@ impl App {
     pub(crate) fn note_index_cap(&mut self, listed: usize) {
         if !self.index_cap_noticed {
             self.index_cap_noticed = true;
-            self.info(format!(
-                "go to file lists the first {listed} files of this project"
-            ));
+            self.info(self.tf("app.index_cap", &[("n", &listed)]));
         }
     }
 
@@ -1781,9 +2098,10 @@ impl App {
     }
 
     /// Builds the go-to-file index on a background thread; [`App::drain_index`] takes it.
-    /// A build already running is kept.
+    /// A build already running is kept. Without a folder there is nothing to list.
     pub fn start_index(&mut self) {
-        if self.index_rx.is_some() {
+        self.index_wanted = true;
+        if self.index_rx.is_some() || self.workspace.is_empty() {
             return;
         }
         let (tx, rx) = mpsc::channel();
@@ -1793,8 +2111,13 @@ impl App {
             .iter()
             .map(|r| (r.path.clone(), r.name.clone()))
             .collect();
-        // Detached: the walk ends when it is done or when `index_rx` is dropped.
-        drop(vr_fs::FileIndex::build_roots(roots, tx));
+        if let Some(remote) = self.remote() {
+            // The server lists its own files (SEC-R8): this disk is never walked.
+            remote.file_list(roots, tx);
+        } else {
+            // Detached: the walk ends when it is done or when `index_rx` is dropped.
+            drop(vr_fs::FileIndex::build_roots(roots, tx));
+        }
         self.index_rx = Some(rx);
     }
 
@@ -1831,11 +2154,10 @@ pub fn encoding_name(doc: &Document) -> String {
     }
 }
 
-/// Keys built into the editor that run a command (T21): read mode's `space i` and Tab, edit
-/// mode's Tab. Shown where a command has no keymap key.
+/// Keys built into the editor that run a command (T21): read mode's Tab, edit mode's Tab.
+/// Shown where a command has no keymap key.
 fn builtin_key(cmd: &str) -> Option<&'static str> {
     match cmd {
-        "editor.edit_mode" => Some("space i"),
         "focus.cycle" | "edit.indent" => Some("tab"),
         _ => None,
     }

@@ -218,22 +218,28 @@ pub fn rows(app: &App, arg: &str, hosts: &[String]) -> Vec<(String, String)> {
             && tab.running()
         {
             let note = if s.logged_in {
-                "open session"
+                app.t("ssh.row_open")
             } else {
-                "open session, not logged in yet"
+                app.t("ssh.row_open_pending")
             };
             add(&mut out, s.line.text(), note);
         }
     }
     for e in &app.ssh.recent {
-        add(&mut out, &e.text, "recent");
+        add(&mut out, &e.text, app.t("ssh.row_recent"));
     }
     for h in hosts {
-        add(&mut out, h, "ssh config");
+        add(&mut out, h, app.t("ssh.row_config"));
     }
     if Line::parse(arg, app.ssh.home.as_deref()).is_ok() && !out.iter().any(|(v, _)| v == arg) {
         let shown = crate::ui::safe_text::sanitize(arg);
-        out.insert(0, (arg.to_string(), format!("{shown}  connect")));
+        out.insert(
+            0,
+            (
+                arg.to_string(),
+                format!("{shown}  {}", app.t("ssh.row_connect")),
+            ),
+        );
     }
     out
 }
@@ -323,10 +329,10 @@ fn stored_base(app: &App, text: &str) -> Option<PathBuf> {
 /// missing folder is shown and then refused, never swapped for another.
 fn active_base(app: &App) -> PathBuf {
     let file = app.active_doc().and_then(|d| d.path.as_deref());
+    // Without a folder: the home folder, like a new terminal (AC-3).
     file.and_then(|f| app.workspace.root_of(f))
-        .unwrap_or_else(|| app.workspace.primary())
-        .path
-        .clone()
+        .or_else(|| app.workspace.primary())
+        .map_or_else(|| app.work_dir(), |r| r.path.clone())
 }
 
 /// The detail of the `/ssh` window (UI spec S5): for the highlighted row (or what is typed),
@@ -412,8 +418,11 @@ pub fn shown_base(app: &App, text: &str) -> PathBuf {
 /// missing folder refuses the start.
 fn base_for(app: &App, picked: Option<PathBuf>) -> Result<PathBuf, String> {
     match picked {
-        Some(b) => args::canonical_base(&b).ok_or_else(|| RECENT_BASE_GONE.to_string()),
-        None => args::canonical_base(&active_base(app)).ok_or_else(|| BASE_GONE.to_string()),
+        Some(b) => {
+            args::canonical_base(&b).ok_or_else(|| app.t("ssh.recent_base_gone").to_string())
+        }
+        None => args::canonical_base(&active_base(app))
+            .ok_or_else(|| app.t("ssh.base_gone").to_string()),
     }
 }
 
@@ -422,7 +431,7 @@ fn base_for(app: &App, picked: Option<PathBuf>) -> Result<PathBuf, String> {
 /// started (the text for the command window).
 pub fn connect(app: &mut App, text: &str) -> Result<(), String> {
     // Refused input is never echoed: it may be a password typed into the wrong place.
-    let line = Line::parse(text, app.ssh.home.as_deref()).map_err(|e| e.notice().to_string())?;
+    let line = Line::parse(text, app.ssh.home.as_deref()).map_err(|e| e.message(app.lang()))?;
     // The folder the window handed over for exactly this line, if any; taken once.
     let picked = app
         .ssh
@@ -483,7 +492,7 @@ fn session_path(app: &App) -> OsString {
 fn start(app: &mut App, line: Line, base: PathBuf, replace: Option<u64>) -> Result<(), String> {
     if let Some(p) = &app.ssh.pending {
         if p.since.elapsed() < app.ssh.probe_timeout + PROBE_GRACE {
-            return Err("SSH: another session is still starting; try again in a moment".into());
+            return Err(app.t("ssh.still_starting").into());
         }
         let stuck = app
             .ssh
@@ -491,18 +500,14 @@ fn start(app: &mut App, line: Line, base: PathBuf, replace: Option<u64>) -> Resu
             .take()
             .map(|p| p.launch.line.target().clone());
         if let Some(target) = stuck {
-            app.warn(format!(
-                "SSH {target}: reading the ssh configuration did not finish; not started"
-            ));
+            app.warn(app.tf("ssh.probe_stuck", &[("target", &target)]));
         }
     }
     if live_sessions(app) >= MAX_SESSIONS {
-        return Err(format!(
-            "SSH: {MAX_SESSIONS} sessions are open; close one first"
-        ));
+        return Err(app.tf("ssh.too_many", &[("max", &MAX_SESSIONS)]));
     }
     if !base.is_dir() {
-        return Err(BASE_GONE.to_string());
+        return Err(app.t("ssh.base_gone").to_string());
     }
     let bin = app
         .ssh
@@ -600,10 +605,7 @@ pub fn poll(app: &mut App) -> bool {
         if i == app.terminal.active && terminal::has_focus(app) && app.dialog.is_none() {
             terminal::enter_full(app);
         } else if let Some(s) = &app.terminal.tabs[i].ssh {
-            app.info(format!(
-                "SSH {}: logged in; choose its tab for full screen",
-                s.target
-            ));
+            app.info(app.tf("ssh.logged_in", &[("target", &s.target)]));
         }
     }
     for (text, base) in used {
@@ -661,20 +663,14 @@ fn open(app: &mut App, launch: Launch, probe: Option<Probe>, keys: KeysAt) {
         _ => None,
     };
     let why_plain = match probe {
-        None if app.settings.ssh_fullscreen && line.keeps_own_options() => Some(
-            "your ssh options set LocalCommand or connection sharing (Control…, -M -S -O -G -V -Q -f), so vr-ide adds none of its own: the session stays a panel tab",
-        ),
-        Some(Probe::UserLocalCommand) => Some(
-            "your ssh config sets LocalCommand, so vr-ide adds none of its own: the session stays a panel tab",
-        ),
-        Some(Probe::Failed) => Some(
-            "the ssh configuration could not be read (ssh -G failed or took too long): the session stays a panel tab",
-        ),
-        Some(Probe::Clean { shared: true }) => Some(
-            "a shared connection (ControlPath) exists; a session that uses it stays a panel tab",
-        ),
+        None if app.settings.ssh_fullscreen && line.keeps_own_options() => {
+            Some(app.t("ssh.plain_options"))
+        }
+        Some(Probe::UserLocalCommand) => Some(app.t("ssh.plain_config_local")),
+        Some(Probe::Failed) => Some(app.t("ssh.plain_unreadable")),
+        Some(Probe::Clean { shared: true }) => Some(app.t("ssh.plain_shared")),
         Some(Probe::Clean { shared: false }) if nonce.is_none() => {
-            Some("no random bytes from the system: the session stays a panel tab")
+            Some(app.t("ssh.plain_no_random"))
         }
         _ => None,
     };
@@ -684,13 +680,14 @@ fn open(app: &mut App, launch: Launch, probe: Option<Probe>, keys: KeysAt) {
         marker: nonce.as_ref().map(Nonce::marker),
         env_remove: withheld_env(),
         attention: false,
+        hosts_programs: true,
     };
     let env = vec![(OsString::from("PATH"), session_path(app))];
     let output = Arc::new(AtomicBool::new(false));
     let term = match terminal::spawn_program_env(app, &output, &bin, argv, &base, extras, env) {
         Ok(term) => term,
         Err(e) => {
-            app.error(format!("SSH: {e}"));
+            app.error(app.tf("ssh.error", &[("error", &e)]));
             return;
         }
     };
@@ -730,11 +727,11 @@ fn open(app: &mut App, launch: Launch, probe: Option<Probe>, keys: KeysAt) {
             // The user went on elsewhere while the probe ran: the tab waits to be chosen.
             terminal::push_tab(app, term, bin, output, Some(session), false);
             terminal::show_panel(app);
-            app.info(format!("SSH {target} ready — click its tab"));
+            app.info(app.tf("ssh.ready", &[("target", &target)]));
         }
     }
     if let Some(why) = why_plain {
-        app.info(format!("SSH {target}: {why}"));
+        app.info(app.tf("ssh.plain_why", &[("target", &target), ("why", &why)]));
     }
     app.dirty = true;
 }

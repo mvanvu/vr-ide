@@ -22,7 +22,10 @@ pub use recent::{
     RECENT_FILE, RECENT_WORKSPACES_MAX, RecentWorkspace, RecentWorkspaces, write_atomic,
 };
 pub use recent_files::{RECENT_FILES_FILE, RECENT_FILES_MAX, RecentFiles};
-pub use settings::{AiTool, DEFAULT_SETTINGS, Settings, TerminalPosition, valid_tool_name};
+pub use settings::{
+    AiTool, DEFAULT_INSTALL_DIR, DEFAULT_SETTINGS, INSTALL_DIR_RULE, RemoteSettings, SaveError,
+    Settings, TerminalPosition, UiLanguage, valid_install_dir, valid_tool_name,
+};
 pub use workspace_file::{
     MAX_WORKSPACE_FILE, WORKSPACE_EXT, format_workspace, is_workspace_file, parse_workspace,
     read_workspace,

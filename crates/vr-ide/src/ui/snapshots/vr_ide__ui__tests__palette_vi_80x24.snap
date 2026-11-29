@@ -1,0 +1,28 @@
+---
+source: crates/vr-ide/src/ui/mod.rs
+expression: t.backend()
+---
+" /home/user/DEV/shop                                                            "
+"    ┌ Bảng lệnh ───────────────────────────────────────────────────────────┐    "
+"  vr│>                                                                     │──  "
+"  /h│ AI: Đổi tên phiên…  ai.rename                                        │7%  "
+"  ma│ AI: Đóng phiên  ai.close                                             │    "
+"    │ AI: Giảm chiều rộng khung  ai.shrink                         ctrl+f9 │1%  "
+"  BẮ│ AI: Giữ thay đổi  ai.keep                                         f5 │5%  "
+"   +│ AI: Hiện / ẩn khung  ai.toggle                                   f12 │6%  "
+"  ct│ AI: Hoàn tác thay đổi  ai.revert                            shift+f5 │iB  "
+"  f1│ AI: Khởi động nhóm  ai.start_team                                    │97  "
+"  ct│ AI: Phiên kế tiếp  ai.next                                        f7 │4h  "
+"  ct│ AI: Phiên mới…  ai.new                                      ctrl+f12 │    "
+"  ct│ AI: Phiên trước  ai.prev                                    shift+f7 │──  "
+"  f1│ AI: Tăng chiều rộng khung  ai.grow                           ctrl+f8 │2%  "
+"  ct│ AI: Xem thay đổi  ai.changes                                      f6 │iB  "
+"    └──────────────────────────────────────────────────────────────────────┘    "
+"  GẦN ĐÂY · +2 mục khác ──────────────  │ LỊCH · Thứ Tư 01/01/2025 ───────────  "
+"  src/main.rs                           │  T2   T3   T4   T5   T6   T7   CN     "
+"  src/app.rs                            │  30   31●   1    2    3    4    5     "
+"  Cargo.toml                            │ Âm lịch 2/12/2024 · Ngày Canh Ngọ     "
+"                                        │ Tháng Đinh Sửu · Tiết Đông chí        "
+"                                        │ Thiên Lao Hắc Đạo · Xung tuổi Tý      "
+"                                        │ Giờ tốt  Tý Sửu Mão Ngọ Thân Dậu      "
+" /home/user/DEV/shop                                                            "

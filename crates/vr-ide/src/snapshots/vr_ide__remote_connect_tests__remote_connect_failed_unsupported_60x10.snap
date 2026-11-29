@@ -1,0 +1,12 @@
+---
+source: crates/vr-ide/src/remote_connect_tests.rs
+expression: "popup(&app, 60, 10)"
+---
+
+
+┌ SSH: bob@h ──────────────────────────────────────────────┐
+│ the remote host runs FreeBSD on amd64; the remote helper │
+│ supports Linux on x86_64 and aarch64 only                │
+│                                                          │
+│ esc close                                                │
+└──────────────────────────────────────────────────────────┘

@@ -25,9 +25,17 @@ const PROMPT: &str = "Continue where you left off.";
 /// start, its end and every line it is sent in `log`, shows the idle input box (or a login
 /// screen for the accounts listed in `login`; for those in `trust` the text of the file
 /// `dialog.txt` above the input box), prints the limit line
-/// on `limit` (for the accounts in `limited`: after the continue prompt too). Accounts in `slow` end
+/// on `limit` (for the accounts in `limited`: after the continue prompt too). On `dialog` the
+/// limit line comes with claude 2.1.332's limit dialog under it (USER-7); on `agents` only a
+/// background agent's 429 row, then the input box again (AC-20). Accounts in `slow` end
 /// a second after the hang-up; those in `deaf` ignore it; those in `long` print 60 lines first
-/// (something to scroll back to).
+/// (something to scroll back to). Accounts in `stale` draw like claude does, the whole screen
+/// each time with the transcript above the input box: started with `--resume`, the transcript
+/// shows the earlier run's request and its limit line again; each line sent adds its request row
+/// and the answer (`limit`: a limit line of its own). On `esc` the limit dialog stays until one key is
+/// read (logged as `key`, in hex), then the input box shows. Accounts in `again` answer the
+/// continue prompt with a cleared screen: `AGAIN:<n>`, the request, a limit line with no reset and
+/// the input box (the run is limited again). On `relogin` the login screen shows mid-run.
 const AGENT: &str = r#"#!/bin/sh
 dir=${0%/*}
 case $CLAUDE_CONFIG_DIR in */.state/accounts/*) acct=${CLAUDE_CONFIG_DIR##*/};; *) acct=default;; esac
@@ -37,6 +45,20 @@ rule() { printf '\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200\34
 echo "start $acct" >> "$dir/log"
 if has slow; then trap 'sleep 1; echo "end $acct" >> "$dir/log"; exit 0' HUP; fi
 if has deaf; then trap '' HUP; fi
+tr="$dir/tr.$acct"
+draw() { printf '\033[H\033[2J'; cat "$tr"; echo; rule; printf '\342\235\257 \n'; rule; }
+if has stale; then
+  { printf 'ARGV:'; printf '%s|' "$@"; echo; printf 'ACCT:%s\n' "$acct"; } > "$tr"
+  case " $* " in *" --resume "*) printf '\342\235\257 do the task\n' >> "$tr"; limit >> "$tr";; esac
+  draw
+  while read cmd; do
+    echo "got $acct $cmd" >> "$dir/log"
+    printf '\n\342\235\257 %s\n' "$cmd" >> "$tr"
+    case $cmd in limit) limit >> "$tr";; *) printf '\342\217\272 GOT:%s\n' "$cmd" >> "$tr";; esac
+    draw
+  done
+  exit 0
+fi
 printf 'ARGV:'; printf '%s|' "$@"; echo
 printf 'ACCT:%s\n' "$acct"
 if has long; then n=0; while [ $n -lt 60 ]; do n=$((n+1)); echo "line $n"; done; fi
@@ -47,7 +69,23 @@ while read cmd; do
   echo "got $acct $cmd" >> "$dir/log"
   case $cmd in
     limit) limit;;
-    Continue*) printf 'GOT:%s\n' "$cmd"; if has limited; then limit; fi;;
+    busy) printf "  \342\216\277  You've hit your 5-hour limit \302\267 resets 9:30pm (Asia/Ho_Chi_Minh)\n"
+      printf "     /upgrade to increase your usage limit.\n\n"; rule; printf " What do you want to do?\n\n"
+      printf " \342\235\257 1. Stop and wait for limit to reset\n   2. Upgrade your plan\n\n Enter to confirm\n"
+      ( n=0; while :; do n=$((n+1)); printf '\r \342\234\273 2 background tasks %s' "$n"; sleep 0.1; done ) & ;;
+    bare) printf "  \342\216\277  You've hit your 5-hour limit\n"; rule; printf '\342\235\257 \n'; rule;;
+    esc) printf "  \342\216\277  You've hit your 5-hour limit\n     /upgrade to increase your usage limit.\n\n"; rule
+      printf " What do you want to do?\n\n \342\235\257 1. Stop and wait for limit to reset\n   2. Upgrade your plan\n\n Enter to confirm\n"
+      stty -icanon -echo min 1 time 0; k=$(dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d ' \n'); stty icanon echo
+      echo "key $acct $k" >> "$dir/log"; printf '\033[H\033[2J'; rule; printf '\342\235\257 \n'; rule;;
+    dialog) limit; printf "     /upgrade to increase your usage limit.\n\n"; rule; printf " What do you want to do?\n\n"
+      printf " \342\235\257 1. Stop and wait for limit to reset\n   2. Upgrade your plan\n\n Enter to confirm\n";;
+    agents) printf "  \342\216\277  Error: API Error: 429 You've hit your 5-hour limit \302\267 resets 3pm\n"
+      printf "\342\217\272 Both review agents failed.\n"; rule; printf "\342\235\257 \n"; rule;;
+    relogin) printf ' Select login method:\n';;
+    Continue*) printf 'GOT:%s\n' "$cmd"; if has limited; then limit; fi
+      if has again; then again=$((${again:-0}+1))
+        printf "\033[H\033[2JAGAIN:%s\n\342\235\257 %s\n  \342\216\277  You've hit your 5-hour limit\n\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200\n\342\235\257 \n\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200\n" "$again" "$cmd"; fi;;
     *) printf 'GOT:%s\n' "$cmd";;
   esac
 done
@@ -239,6 +277,7 @@ fn setup_tool(name: &str, agent: &str, named: &[&str]) -> Env {
         );
     }
     limits::save_state(&state, &known).unwrap();
+    switch::WALL_SKEW.with(|s| s.set(0));
     Env {
         d,
         app,
@@ -274,7 +313,7 @@ fn switches_to_next_working_account_and_resumes() {
         ..Default::default()
     });
     usage::warn_high(&mut e.app, i, usage::now_secs());
-    assert_ne!(e.app.ai.sessions[i].high_warned, Default::default());
+    assert!(!e.app.ai.sessions[i].high_warned.none());
 
     e.limit(i);
     let text = e.switched(i, Some("personal"));
@@ -292,7 +331,7 @@ fn switches_to_next_working_account_and_resumes() {
     assert!(e.notices().contains(&want), "{:?}", e.notices());
     // The new account's windows are not the old one's (D36).
     let s = &e.app.ai.sessions[i];
-    assert_eq!(s.high_warned, Default::default());
+    assert!(s.high_warned.none());
     let u = s.usage.as_ref().unwrap();
     assert_eq!(u.session_id.as_deref(), Some(ID));
     assert!(u.five_hour.is_none(), "work's usage is not personal's");
@@ -322,6 +361,1021 @@ fn switches_to_next_working_account_and_resumes() {
         ],
         "one run after the other, the prompt once"
     );
+}
+
+/// The switch from session `i` on `work` to `personal` happened by itself: the same
+/// conversation resumed by id, and the continue prompt typed once with no key from the user.
+fn resumed_and_continued(e: &mut Env, i: usize, first: &str) {
+    let text = e.switched(i, Some("personal"));
+    assert!(text.contains(&format!("--base|--resume|{ID}|")), "{text}");
+    assert!(!text.contains("--continue"), "{text}");
+    wait_for(&e.app, i, |s| s.contains('❯'));
+    e.step(0);
+    e.step(1100);
+    wait_for(&e.app, i, |s| s.contains(&format!("GOT:{PROMPT}")));
+    for _ in 0..3 {
+        e.step(1100);
+    }
+    assert_eq!(
+        e.log(),
+        [
+            "start work".to_string(),
+            format!("got work {first}"),
+            "start personal".into(),
+            format!("got personal {PROMPT}"),
+        ]
+    );
+}
+
+/// USER-7, D79: claude 2.1.332 at a subscription limit puts its limit dialog (`What do you want
+/// to do?`, numbered choices) under the limit line in place of the input box; that screen is
+/// the limit event and the session moves on by itself.
+#[test]
+fn the_limit_dialog_switches_and_continues() {
+    let mut e = setup(&["work", "personal"]);
+    let i = e.open(Some("work"), Some(ID));
+    say(&e.app, i, "dialog");
+    wait_for(&e.app, i, |s| s.contains("Enter to confirm"));
+    e.step(0);
+    e.step(1100);
+    resumed_and_continued(&mut e, i, "dialog");
+    let until = e.known()["claude/work"].limited_until;
+    assert!(until.is_some_and(|t| t > usage::now_secs()), "{until:?}");
+}
+
+/// AC-20: only a background agent met the limit and the main session is back at its input box;
+/// with its own report at 100 % that is the limit event, until the report's reset.
+#[test]
+fn background_agents_at_the_limit_switch_and_continue() {
+    let mut e = setup(&["work", "personal"]);
+    let i = e.open(Some("work"), Some(ID));
+    let reset = usage::now_secs() + 3600;
+    e.app.ai.sessions[i].usage = Some(usage::Usage {
+        session_id: Some(ID.into()),
+        five_hour: Some(usage::Window {
+            used_percentage: 100.0,
+            resets_at: Some(reset),
+        }),
+        ..Default::default()
+    });
+    say(&e.app, i, "agents");
+    wait_for(&e.app, i, |s| s.contains("agents failed"));
+    e.step(0);
+    e.step(1100);
+    resumed_and_continued(&mut e, i, "agents");
+    assert_eq!(e.known()["claude/work"].limited_until, Some(reset));
+}
+
+/// AC-20 without the report at 100 %: a background agent's 429 row is the agent's text and
+/// switches nothing.
+#[test]
+fn background_agents_rows_alone_switch_nothing() {
+    let mut e = setup(&["work", "personal"]);
+    let i = e.open(Some("work"), Some(ID));
+    let pid = e.app.ai.sessions[i].tab.pid();
+    say(&e.app, i, "agents");
+    wait_for(&e.app, i, |s| s.contains("agents failed"));
+    e.step(0);
+    for _ in 0..4 {
+        e.step(1100);
+    }
+    assert_eq!(e.app.ai.sessions[i].tab.pid(), pid);
+    assert_eq!(e.account(i), Some("work"));
+    assert_eq!(e.log(), ["start work", "got work agents"]);
+}
+
+/// A `stale` account's whole screen is drawn (the redraw is several writes): the old limit line
+/// and, last, the empty input box.
+fn redrawn(s: &str) -> bool {
+    let rows: Vec<&str> = s
+        .lines()
+        .map(str::trim_end)
+        .filter(|r| !r.is_empty())
+        .collect();
+    s.contains("hit your")
+        && matches!(rows[..], [.., prompt, rule] if prompt == "❯" && rule.starts_with('─'))
+}
+
+/// USER-7 (QC A2 round 1): the account switched to resumes the conversation and draws its old
+/// limit line again above the input box; after the continue prompt and its answer that line is
+/// still there, above the new request. It is the old account's limit, not the new one's: one
+/// switch, the new account keeps the session and is not recorded as limited.
+#[test]
+fn the_old_limit_line_redrawn_after_the_switch_is_no_new_limit() {
+    let mut e = setup(&["work", "personal", "third"]);
+    e.flag("stale", "personal");
+    let i = e.open(Some("work"), Some(ID));
+    e.limit(i);
+    e.switched(i, Some("personal"));
+    // The new run reports with the id: a limit of its own would count at once.
+    e.app.ai.sessions[i].limit_watch.works_marked = true;
+    // The whole redraw (it ends with the empty input box), then a quiet second.
+    wait_for(&e.app, i, redrawn);
+    e.step(0);
+    e.step(1100);
+    wait_for(&e.app, i, |s| s.contains(&format!("GOT:{PROMPT}")));
+    for _ in 0..4 {
+        e.step(1100);
+    }
+    assert_eq!(e.account(i), Some("personal"));
+    assert!(!e.app.ai.sessions[i].limit_seen);
+    assert_eq!(e.known()["claude/personal"].limited_until, None);
+    assert!(
+        !e.notices().iter().any(|n| n.starts_with("claude@personal")
+            || n.contains("from claude@personal")
+            || n.contains("accounts are limited")),
+        "{:?}",
+        e.notices()
+    );
+    assert_eq!(
+        e.log(),
+        [
+            "start work".to_string(),
+            "got work limit".into(),
+            "start personal".into(),
+            format!("got personal {PROMPT}"),
+        ]
+    );
+}
+
+/// USER-7: after the redrawn old limit line, a limit the new account meets later (its own line
+/// under a later request) is a new event: the session moves on to the next account.
+#[test]
+fn a_later_limit_of_the_new_account_still_switches() {
+    let mut e = setup(&["work", "personal", "third"]);
+    e.flag("stale", "personal");
+    let i = e.open(Some("work"), Some(ID));
+    e.limit(i);
+    e.switched(i, Some("personal"));
+    e.app.ai.sessions[i].limit_watch.works_marked = true;
+    // The whole redraw (it ends with the empty input box), then a quiet second.
+    wait_for(&e.app, i, redrawn);
+    e.step(0);
+    e.step(1100);
+    wait_for(&e.app, i, |s| s.contains(&format!("GOT:{PROMPT}")));
+    e.step(1100);
+    e.step(1100);
+    assert_eq!(e.account(i), Some("personal"));
+    e.limit(i);
+    let text = e.switched(i, Some("third"));
+    assert!(text.contains(&format!("--resume|{ID}|")), "{text}");
+    let until = e.known()["claude/personal"].limited_until;
+    assert!(until.is_some_and(|t| t > usage::now_secs()), "{until:?}");
+}
+
+/// USER-7 (live, 2026-11-28 20:20): claude at its limit (the exact live line) keeps drawing
+/// under its limit dialog (a running timer), so the session is never quiet for a second; the
+/// limit is still read (the same message on two reads while it draws) and the session moves on
+/// by itself.
+#[test]
+fn a_limit_screen_that_keeps_drawing_still_switches() {
+    let mut e = setup(&["work", "personal"]);
+    let i = e.open(Some("work"), Some(ID));
+    say(&e.app, i, "busy");
+    wait_for(&e.app, i, |s| s.contains("background tasks"));
+    // Every pass sees new output: never a quiet second.
+    for _ in 0..20 {
+        let before = e.app.ai.sessions[i].tab.screen_text();
+        wait_for(&e.app, i, |s| s != before);
+        e.step(700);
+        if e.app.ai.sessions[i].switch.busy() {
+            break;
+        }
+    }
+    assert!(
+        e.app.ai.sessions[i].switch.busy(),
+        "no switch; notices {:?}",
+        e.notices()
+    );
+    resumed_and_continued(&mut e, i, "busy");
+}
+
+/// D90: `account` is limited until `until` (a reset shown by the tool, or a guessed one).
+fn seed_limit(e: &Env, account: &str, until: i64, guessed: bool) {
+    let mut known = e.known();
+    known.insert(
+        format!("claude/{account}"),
+        AccountState {
+            works: true,
+            limited_until: Some(until),
+            sticky: false,
+            guessed,
+            ..Default::default()
+        },
+    );
+    limits::save_state(&e.state, &known).unwrap();
+}
+
+/// D90: session `i` on `work` meets its limit (a line with no reset; its own report says the
+/// window is full until `reset`, or nothing when `None`), read after a quiet second.
+fn limit_until(e: &mut Env, i: usize, reset: Option<i64>) {
+    if let Some(reset) = reset {
+        e.app.ai.sessions[i].usage = Some(usage::Usage {
+            session_id: Some(ID.into()),
+            five_hour: Some(usage::Window {
+                used_percentage: 100.0,
+                resets_at: Some(reset),
+            }),
+            ..Default::default()
+        });
+    }
+    say(&e.app, i, "bare");
+    wait_for(&e.app, i, |s| s.matches('❯').count() >= 2);
+    e.step(0);
+    e.step(1100);
+    assert!(e.app.ai.sessions[i].limit_seen);
+}
+
+/// D90: every other account is limited and the session's own reset is the earliest: the
+/// session waits for it on the loop's clock, then its live run gets the continue prompt once
+/// (no new run, no other account).
+#[test]
+fn all_limited_waits_for_the_reset_then_continues() {
+    let mut e = setup(&["work", "personal"]);
+    seed_limit(&e, "personal", usage::now_secs() + 3600, false);
+    let i = e.open(Some("work"), Some(ID));
+    let pid = e.app.ai.sessions[i].tab.pid();
+    let reset = usage::now_secs() + 120;
+    limit_until(&mut e, i, Some(reset));
+    assert!(e.app.ai.sessions[i].switch.waiting());
+    let want = format!(
+        "all claude accounts are limited — continuing at {} on claude@work",
+        clock(reset)
+    );
+    assert!(e.notices().contains(&want), "{:?}", e.notices());
+    // Hidden panel: the wait goes on.
+    e.app.ai.visible = false;
+    e.step(100_000);
+    assert_eq!(
+        e.log(),
+        ["start work", "got work bare"],
+        "not before the reset"
+    );
+    e.step(60_000);
+    e.step(1100);
+    wait_for(&e.app, i, |s| s.contains(&format!("GOT:{PROMPT}")));
+    for _ in 0..3 {
+        e.step(1100);
+    }
+    assert_eq!(e.app.ai.sessions[i].tab.pid(), pid, "the live run");
+    assert_eq!(e.account(i), Some("work"));
+    assert!(!e.app.ai.sessions[i].switch.waiting());
+    assert_eq!(
+        e.log(),
+        [
+            "start work".to_string(),
+            "got work bare".into(),
+            format!("got work {PROMPT}"),
+        ]
+    );
+}
+
+/// D90: the earliest known reset is waited for, here another account's (the session's own and
+/// a third one reset later); then the conversation is resumed there by id and continued.
+#[test]
+fn all_limited_waits_for_the_earliest_reset() {
+    let mut e = setup(&["work", "personal", "third"]);
+    seed_limit(&e, "personal", usage::now_secs() + 3600, false);
+    let soon = usage::now_secs() + 120;
+    seed_limit(&e, "third", soon, false);
+    let i = e.open(Some("work"), Some(ID));
+    limit_until(&mut e, i, Some(usage::now_secs() + 1800));
+    let want = format!(
+        "all claude accounts are limited — continuing at {} on claude@third",
+        clock(soon)
+    );
+    assert!(e.notices().contains(&want), "{:?}", e.notices());
+    e.step(100_000);
+    assert_eq!(e.account(i), Some("work"));
+    e.step(60_000);
+    let text = e.switched(i, Some("third"));
+    assert!(text.contains(&format!("--resume|{ID}|")), "{text}");
+    wait_for(&e.app, i, |s| s.contains('❯'));
+    e.step(0);
+    e.step(1100);
+    wait_for(&e.app, i, |s| s.contains(&format!("GOT:{PROMPT}")));
+    assert_eq!(
+        e.log(),
+        [
+            "start work".to_string(),
+            "got work bare".into(),
+            "start third".into(),
+            format!("got third {PROMPT}"),
+        ]
+    );
+}
+
+/// A4a review (D90 after SEC-29): the account switched to was limited outside vr-ide and shows
+/// its limit before its first report. No second switch at once, but the session waits for the
+/// earliest known reset, here of the account it left, and resumes there by id when it passes.
+#[test]
+fn a_limit_right_after_the_switch_waits_for_the_left_accounts_reset() {
+    let mut e = setup(&["work", "personal"]);
+    e.flag("limited", "personal");
+    let i = e.open(Some("work"), Some(ID));
+    let reset = usage::now_secs() + 60;
+    limit_until(&mut e, i, Some(reset));
+    e.switched(i, Some("personal"));
+    // Limited outside vr-ide until well after work's reset: whatever the time of day makes of
+    // its screen's "resets 3pm", the later reset is kept, so work's reset is the earliest.
+    let theirs = usage::now_secs() + 7200;
+    limits::update_state(&e.state, |m| {
+        m.get_mut("claude/personal").unwrap().limited_until = Some(theirs);
+    })
+    .unwrap();
+    e.settle(i, "❯");
+    wait_for(&e.app, i, |s| {
+        s.contains("GOT:Continue") && s.contains("hit your")
+    });
+    e.step(0);
+    e.step(1100);
+    e.step(1100);
+    assert_eq!(e.account(i), Some("personal"));
+    let notices = e.notices();
+    assert!(
+        notices.contains(
+            &"claude@personal hit its limit right after the switch; not switching again".into()
+        ),
+        "{notices:?}"
+    );
+    assert!(
+        e.app.ai.state_writes.load(&e.state)["claude/personal"]
+            .limited_until
+            .is_some_and(|t| t >= theirs)
+    );
+    assert_eq!(
+        e.app.ai.sessions[i].switch.waits_until(),
+        Some(reset),
+        "{notices:?}"
+    );
+    let want = format!("continuing at {} on claude@work", clock(reset));
+    assert!(notices.contains(&want), "{notices:?}");
+    // Not before the reset; then back on work, the conversation resumed by id.
+    e.step(30_000);
+    assert_eq!(e.account(i), Some("personal"));
+    e.asleep(60 + 31);
+    let text = e.switched(i, Some("work"));
+    assert!(text.contains(&format!("--resume|{ID}|")), "{text}");
+    assert!(!e.app.ai.sessions[i].switch.waiting());
+}
+
+/// D90: the user typing into the waiting session ends the wait: nothing is typed or started
+/// at the reset.
+#[test]
+fn the_wait_for_a_reset_ends_when_the_user_types() {
+    let mut e = setup(&["work", "personal"]);
+    seed_limit(&e, "personal", usage::now_secs() + 3600, false);
+    let i = e.open(Some("work"), Some(ID));
+    limit_until(&mut e, i, Some(usage::now_secs() + 120));
+    assert!(e.app.ai.sessions[i].switch.waiting());
+    e.user_says(i, "hello");
+    assert!(!e.app.ai.sessions[i].switch.waiting());
+    e.step(200_000);
+    e.step(1100);
+    e.step(1100);
+    assert_eq!(e.log(), ["start work", "got work bare", "got work hello"]);
+    assert_eq!(e.account(i), Some("work"));
+}
+
+/// D90: no reset is known for any account (all guessed): the notice only, no wait.
+#[test]
+fn all_limited_without_a_known_reset_does_not_wait() {
+    let mut e = setup(&["work", "personal"]);
+    seed_limit(&e, "personal", usage::now_secs() + 3600, true);
+    let i = e.open(Some("work"), Some(ID));
+    limit_until(&mut e, i, None);
+    assert!(!e.app.ai.sessions[i].switch.waiting());
+    assert!(
+        e.notices()
+            .contains(&"all claude accounts are limited".to_string()),
+        "{:?}",
+        e.notices()
+    );
+    assert!(!e.notices().iter().any(|n| n.contains("continuing at")));
+}
+
+/// USER-7 (review, round 2): claude draws for over two seconds without a quiet one, then shows
+/// its limit screen and goes still. The read that falls in the first second after the last
+/// frame sees the limit once only; the still screen is read again after its quiet second and
+/// the session moves on.
+#[test]
+fn a_limit_screen_that_goes_still_after_a_busy_spell_still_switches() {
+    let mut e = setup(&["work", "personal"]);
+    let i = e.open(Some("work"), Some(ID));
+    e.settle(i, "ACCT:work");
+    // Output on every pass, 0.7 s apart: 0, 0.7, 1.4 s.
+    for (n, word) in ["one", "two", "three"].into_iter().enumerate() {
+        say(&e.app, i, word);
+        wait_for(&e.app, i, |s| s.contains(&format!("GOT:{word}")));
+        e.step(if n == 0 { 0 } else { 700 });
+    }
+    // The limit screen, whole, then nothing more: the read at 2.1 s is 0 s after its frame.
+    say(&e.app, i, "dialog");
+    wait_for(&e.app, i, |s| s.contains("Enter to confirm"));
+    e.step(700);
+    assert!(!e.app.ai.sessions[i].limit_seen, "one read mid-drawing");
+    e.step(1100);
+    assert!(
+        e.app.ai.sessions[i].limit_seen,
+        "the still screen was not read again; notices {:?}",
+        e.notices()
+    );
+    let text = e.switched(i, Some("personal"));
+    assert!(text.contains(&format!("--resume|{ID}|")), "{text}");
+    wait_for(&e.app, i, |s| s.contains('❯'));
+    e.step(0);
+    e.step(1100);
+    wait_for(&e.app, i, |s| s.contains(&format!("GOT:{PROMPT}")));
+    assert_eq!(e.log().iter().filter(|l| l.starts_with("start")).count(), 2);
+}
+
+/// D90: session 0 on `work` waits for its own reset `reset` seconds ahead; `personal` is
+/// limited for an hour, `third` (when named) for two.
+fn waiting_here(named: &[&str], reset: i64) -> (Env, usize) {
+    let mut e = setup(named);
+    seed_limit(&e, "personal", usage::now_secs() + 3600, false);
+    if named.contains(&"third") {
+        seed_limit(&e, "third", usage::now_secs() + 7200, false);
+    }
+    let i = e.open(Some("work"), Some(ID));
+    limit_until(&mut e, i, Some(usage::now_secs() + reset));
+    assert!(e.app.ai.sessions[i].switch.waiting(), "{:?}", e.notices());
+    (e, i)
+}
+
+impl Env {
+    /// The machine sleeps for `secs`: the wall clock moves on, the loop's clock does not.
+    fn asleep(&mut self, secs: i64) {
+        switch::WALL_SKEW.with(|s| s.set(s.get() + secs));
+        self.step(0);
+    }
+}
+
+/// D90 (review, round 2): the wait is over when the wall clock passes the reset, however
+/// little the loop's clock moved (it stops while the machine sleeps): the live run goes on at
+/// the first pass after the sleep.
+#[test]
+fn the_wait_for_a_reset_follows_the_wall_clock() {
+    let (mut e, i) = waiting_here(&["work", "personal"], 1800);
+    // Asleep until just before the reset: not yet.
+    e.asleep(1800 - 5);
+    e.step(1100);
+    assert!(e.app.ai.sessions[i].switch.waiting());
+    assert_eq!(e.log(), ["start work", "got work bare"]);
+    // Asleep past it (and the margin): the loop's clock has moved 1.1 s in all.
+    e.asleep(5 + 31);
+    assert!(!e.app.ai.sessions[i].switch.waiting());
+    e.step(1100);
+    wait_for(&e.app, i, |s| s.contains(&format!("GOT:{PROMPT}")));
+    assert_eq!(e.account(i), Some("work"));
+    assert_eq!(
+        e.log(),
+        [
+            "start work".to_string(),
+            "got work bare".into(),
+            format!("got work {PROMPT}"),
+        ]
+    );
+}
+
+/// D90: the same for another account's reset: after the sleep its limit is over by the wall
+/// clock, and the conversation is resumed there.
+#[test]
+fn the_wait_for_another_accounts_reset_follows_the_wall_clock() {
+    let mut e = setup(&["work", "personal"]);
+    seed_limit(&e, "personal", usage::now_secs() + 3600, false);
+    let i = e.open(Some("work"), Some(ID));
+    limit_until(&mut e, i, Some(usage::now_secs() + 7200));
+    assert!(e.app.ai.sessions[i].switch.waiting());
+    e.asleep(3600 + 31);
+    let text = e.switched(i, Some("personal"));
+    assert!(text.contains(&format!("--resume|{ID}|")), "{text}");
+    assert_eq!(e.log(), ["start work", "got work bare", "start personal"]);
+}
+
+/// D90: claude shows the reset to the minute; the session's own report has it to the second
+/// and that one is waited for.
+#[test]
+fn the_exact_reset_of_the_report_is_preferred() {
+    let report = |at: Option<i64>| usage::Usage {
+        five_hour: Some(usage::Window {
+            used_percentage: 100.0,
+            resets_at: at,
+        }),
+        seven_day: Some(usage::Window {
+            used_percentage: 40.0,
+            resets_at: Some(900_000),
+        }),
+        ..Default::default()
+    };
+    assert_eq!(
+        switch::exact(600_000, Some(&report(Some(600_045)))),
+        600_045
+    );
+    assert_eq!(
+        switch::exact(600_000, Some(&report(Some(599_970)))),
+        599_970
+    );
+    // Another window's reset, or none: the shown one.
+    assert_eq!(
+        switch::exact(600_000, Some(&report(Some(600_060)))),
+        600_000
+    );
+    assert_eq!(switch::exact(600_000, Some(&report(None))), 600_000);
+    assert_eq!(switch::exact(600_000, None), 600_000);
+}
+
+/// D90: the reset shown on the screen (`resets 3pm`) is waited for; with the run's report
+/// naming the same window's reset 45 s later, that second is.
+#[test]
+fn the_wait_uses_the_reports_second_of_the_shown_reset() {
+    let mut e = setup(&["work", "personal"]);
+    seed_limit(&e, "personal", usage::now_secs() + 3 * 86_400, false);
+    let i = e.open(Some("work"), Some(ID));
+    e.limit(i);
+    let shown = e.app.ai.sessions[i].switch.waits_until().expect("waiting");
+    assert_eq!(shown % 60, 0, "to the minute");
+    e.user_says(i, "go");
+    assert!(!e.app.ai.sessions[i].switch.waiting());
+    e.app.ai.sessions[i].usage = Some(usage::Usage {
+        session_id: Some(ID.into()),
+        five_hour: Some(usage::Window {
+            used_percentage: 100.0,
+            resets_at: Some(shown + 45),
+        }),
+        ..Default::default()
+    });
+    e.limit(i);
+    assert_eq!(
+        e.app.ai.sessions[i].switch.waits_until(),
+        Some(shown + 45),
+        "{:?}",
+        e.notices()
+    );
+}
+
+/// D90: claude's limit dialog is still open at the session's own reset: Esc closes it first,
+/// then the input box gets the continue prompt.
+#[test]
+fn the_limit_dialog_is_closed_with_esc_at_the_reset() {
+    let mut e = setup(&["work", "personal"]);
+    seed_limit(&e, "personal", usage::now_secs() + 3600, false);
+    let i = e.open(Some("work"), Some(ID));
+    let reset = usage::now_secs() + 120;
+    e.app.ai.sessions[i].usage = Some(usage::Usage {
+        session_id: Some(ID.into()),
+        five_hour: Some(usage::Window {
+            used_percentage: 100.0,
+            resets_at: Some(reset),
+        }),
+        ..Default::default()
+    });
+    say(&e.app, i, "esc");
+    wait_for(&e.app, i, |s| s.contains("Enter to confirm"));
+    e.step(0);
+    e.step(1100);
+    assert!(e.app.ai.sessions[i].switch.waiting(), "{:?}", e.notices());
+    assert_eq!(e.log(), ["start work", "got work esc"], "no key yet");
+    e.asleep(151);
+    let bin = e.bin.clone();
+    e.until("Esc read", |_| e_log(&bin).contains("key work 1b"));
+    wait_for(&e.app, i, |s| {
+        !s.contains("Enter to confirm") && s.contains('❯')
+    });
+    e.step(0);
+    e.step(1100);
+    wait_for(&e.app, i, |s| s.contains(&format!("GOT:{PROMPT}")));
+    assert_eq!(
+        e.log(),
+        [
+            "start work".to_string(),
+            "got work esc".into(),
+            "key work 1b".into(),
+            format!("got work {PROMPT}"),
+        ]
+    );
+}
+
+fn e_log(bin: &std::path::Path) -> String {
+    std::fs::read_to_string(bin.join("log")).unwrap_or_default()
+}
+
+/// The wait of session `i` is over and nothing happens at the reset.
+fn no_wait_and_nothing_at_the_reset(e: &mut Env, i: usize) {
+    assert!(!e.app.ai.sessions[i].switch.waiting());
+    let before = e.log();
+    e.asleep(200);
+    e.step(200_000);
+    e.step(1100);
+    e.step(1100);
+    assert_eq!(e.log(), before, "nothing typed or started at the reset");
+    assert!(
+        !e.notices().iter().any(|n| n.contains("has reset")),
+        "{:?}",
+        e.notices()
+    );
+}
+
+/// D90: a switch chosen by hand ends the wait.
+#[test]
+fn the_wait_for_a_reset_ends_at_a_manual_switch() {
+    let (mut e, i) = waiting_here(&["work", "personal", "third"], 120);
+    menu_choose(&mut e, i, Some("third"));
+    e.switched(i, Some("third"));
+    e.step(0);
+    assert_eq!(e.log(), ["start work", "got work bare", "start third"]);
+    no_wait_and_nothing_at_the_reset(&mut e, i);
+    assert_eq!(e.account(i), Some("third"));
+}
+
+/// D90: turning auto-switch off for the session ends the wait.
+#[test]
+fn the_wait_for_a_reset_ends_when_auto_switch_is_turned_off() {
+    let (mut e, i) = waiting_here(&["work", "personal"], 120);
+    e.app.ai.active = i;
+    slash(&mut e.app, "/ai autoswitch off").unwrap();
+    e.step(0);
+    no_wait_and_nothing_at_the_reset(&mut e, i);
+    assert_eq!(e.log(), ["start work", "got work bare"]);
+}
+
+/// D90: the limited run ending ends the wait: an exited session is never started or typed to.
+#[test]
+fn the_wait_for_a_reset_ends_when_the_run_exits() {
+    let (mut e, i) = waiting_here(&["work", "personal"], 120);
+    e.app.ai.sessions[i].tab.hang_up();
+    wait_exit(&e.app, i);
+    e.step(0);
+    no_wait_and_nothing_at_the_reset(&mut e, i);
+    assert!(!e.app.ai.sessions[i].running());
+}
+
+/// D90: another run in the tab (started again by hand) ends the wait of the run before it.
+#[test]
+fn the_wait_for_a_reset_ends_when_the_run_is_replaced() {
+    let (mut e, i) = waiting_here(&["work", "personal"], 120);
+    rerun(&mut e, i);
+    e.step(0);
+    let bin = e.bin.clone();
+    e.until("started again", |_| {
+        e_log(&bin).matches("start work").count() == 2
+    });
+    no_wait_and_nothing_at_the_reset(&mut e, i);
+    assert_eq!(e.log(), ["start work", "got work bare", "start work"]);
+}
+
+/// D90, SEC-29: going on at another account's reset is a start by a switch: it counts towards
+/// the cap, and the limit after the third start in the window turns auto-switch off.
+#[test]
+fn a_resume_at_another_accounts_reset_counts_towards_the_cap() {
+    let mut e = setup(&["work", "personal", "third"]);
+    seed_limit(&e, "personal", usage::now_secs() + 3600, false);
+    seed_limit(&e, "third", usage::now_secs() + 120, false);
+    let i = e.open(Some("work"), Some(ID));
+    // Two starts by a switch already in this window.
+    let t = e.t;
+    e.app.ai.sessions[i].switch.count_start(t);
+    e.app.ai.sessions[i].switch.count_start(t);
+    e.step(61_000);
+    limit_until(&mut e, i, Some(usage::now_secs() + 1800));
+    assert!(e.app.ai.sessions[i].switch.waiting());
+    e.asleep(151);
+    e.switched(i, Some("third"));
+    wait_for(&e.app, i, |s| s.contains('❯'));
+    e.step(0);
+    e.step(1100);
+    wait_for(&e.app, i, |s| s.contains(&format!("GOT:{PROMPT}")));
+    // A later limit there: the cap, no fourth start and no new wait.
+    e.user_says(i, "go");
+    e.step(61_000);
+    e.limit(i);
+    for _ in 0..3 {
+        e.step(1100);
+    }
+    assert_eq!(e.account(i), Some("third"));
+    assert!(!e.app.ai.sessions[i].auto_switch);
+    assert!(!e.app.ai.sessions[i].switch.waiting());
+    let off = "claude@third: 3 account switches in 30 minutes; auto-switch is off for this session (/ai autoswitch on turns it back on)";
+    assert_eq!(count(&e.notices().join("\n"), off), 1, "{:?}", e.notices());
+    assert_eq!(e.log().iter().filter(|l| l.starts_with("start")).count(), 2);
+}
+
+/// D94: an account passed over as busy (held by a window removing or setting it up) does not
+/// stop the wait: the earliest known reset among the limited accounts, the session's own
+/// included, is waited for.
+#[test]
+fn all_limited_but_a_busy_account_still_waits_for_the_earliest_reset() {
+    let mut e = setup(&["work", "personal", "third"]);
+    seed_limit(&e, "personal", usage::now_secs() + 3600, false);
+    let other_window = accounts::hold_exclusive(&e.state, "third").unwrap();
+    let i = e.open(Some("work"), Some(ID));
+    let reset = usage::now_secs() + 120;
+    limit_until(&mut e, i, Some(reset));
+    assert!(e.app.ai.sessions[i].switch.waiting(), "{:?}", e.notices());
+    let want = format!(
+        "no other claude account is free — continuing at {} on claude@work",
+        clock(reset)
+    );
+    assert!(e.notices().contains(&want), "{:?}", e.notices());
+    e.asleep(151);
+    e.step(1100);
+    wait_for(&e.app, i, |s| s.contains(&format!("GOT:{PROMPT}")));
+    assert_eq!(e.account(i), Some("work"));
+    assert_eq!(
+        e.log(),
+        [
+            "start work".to_string(),
+            "got work bare".into(),
+            format!("got work {PROMPT}"),
+        ]
+    );
+    drop(other_window);
+}
+
+/// D94: an account passed over for another reason than its limit or a hold (never used here)
+/// leaves the session to the user, as before: the notice names each reason, no wait.
+#[test]
+fn an_unused_account_among_the_limited_ones_does_not_wait() {
+    let mut e = setup(&["work", "personal", "third"]);
+    seed_limit(&e, "personal", usage::now_secs() + 3600, false);
+    limits::update_state(&e.state, |m| {
+        m.remove("claude/third");
+    })
+    .unwrap();
+    let i = e.open(Some("work"), Some(ID));
+    limit_until(&mut e, i, Some(usage::now_secs() + 120));
+    assert!(!e.app.ai.sessions[i].switch.waiting());
+    assert!(
+        e.notices()
+            .iter()
+            .any(|n| n.starts_with("no other claude account can be used now")),
+        "{:?}",
+        e.notices()
+    );
+}
+
+/// D90: the live run of session `i`, continued on its own account, answers the prompt for the
+/// `n`th time with its limit screen; that screen is read after a quiet second.
+fn limited_again(e: &mut Env, i: usize, n: usize) {
+    e.step(1100);
+    wait_for(&e.app, i, |s| {
+        s.contains(&format!("AGAIN:{n}")) && s.contains('❯') && s.trim_end().ends_with('─')
+    });
+    e.step(0);
+    e.step(1100);
+}
+
+fn full_until(reset: i64) -> usage::Usage {
+    usage::Usage {
+        session_id: Some(ID.into()),
+        five_hour: Some(usage::Window {
+            used_percentage: 100.0,
+            resets_at: Some(reset),
+        }),
+        ..Default::default()
+    }
+}
+
+/// D90, USER-7 (review, round 3): the wall clock ran ahead, so the wait ended while the account
+/// was still limited, and the continued run shows its limit again. That is a new limit event,
+/// never a silent stop: with nothing left to wait for, the notice says every account is
+/// limited, and nothing more is typed.
+#[test]
+fn a_limit_after_the_continue_on_the_own_account_is_a_new_event() {
+    let mut e = setup(&["work", "personal"]);
+    // No reset is known for the other account: after the session's own there is none to wait for.
+    seed_limit(&e, "personal", usage::now_secs() + 3600, true);
+    e.flag("again", "work");
+    let i = e.open(Some("work"), Some(ID));
+    limit_until(&mut e, i, Some(usage::now_secs() + 1800));
+    assert!(e.app.ai.sessions[i].switch.waiting(), "{:?}", e.notices());
+    let all = "all claude accounts are limited".to_string();
+    assert!(!e.notices().contains(&all), "{:?}", e.notices());
+    // The wall clock jumps past the reset; the account's window has not reset.
+    e.asleep(1800 + 31);
+    limited_again(&mut e, i, 1);
+    assert!(
+        e.notices().contains(&all),
+        "the second limit went unsaid; notices {:?}",
+        e.notices()
+    );
+    assert!(e.app.ai.sessions[i].limit_seen);
+    assert!(!e.app.ai.sessions[i].switch.waiting());
+    // No loop: without a new wait nothing is typed again, whatever the clocks do.
+    e.asleep(86_400);
+    e.step(200_000);
+    for _ in 0..3 {
+        e.step(1100);
+    }
+    assert_eq!(e.account(i), Some("work"));
+    assert_eq!(
+        e.log(),
+        [
+            "start work".to_string(),
+            "got work bare".into(),
+            format!("got work {PROMPT}"),
+        ]
+    );
+}
+
+/// D90, USER-7 (review, round 3): the window shown has reset, but a longer one (seven days) is
+/// full: the continued run is limited again. The new event leads to a new wait, for the
+/// earliest reset now known (another account's), and the session goes on there.
+#[test]
+fn a_longer_window_still_blocking_after_the_reset_gives_a_new_wait() {
+    let mut e = setup(&["work", "personal"]);
+    let other = usage::now_secs() + 3600;
+    seed_limit(&e, "personal", other, false);
+    e.flag("again", "work");
+    let i = e.open(Some("work"), Some(ID));
+    limit_until(&mut e, i, Some(usage::now_secs() + 120));
+    assert!(e.app.ai.sessions[i].switch.waiting(), "{:?}", e.notices());
+    // The run's report by the reset: the five-hour window is new, the seven-day one is full.
+    let week = usage::now_secs() + 3 * 86_400;
+    e.app.ai.sessions[i].usage = Some(usage::Usage {
+        session_id: Some(ID.into()),
+        five_hour: Some(usage::Window {
+            used_percentage: 0.0,
+            resets_at: Some(usage::now_secs() + 5 * 3600),
+        }),
+        seven_day: Some(usage::Window {
+            used_percentage: 100.0,
+            resets_at: Some(week),
+        }),
+        ..Default::default()
+    });
+    e.asleep(151);
+    limited_again(&mut e, i, 1);
+    assert_eq!(
+        e.app.ai.sessions[i].switch.waits_until(),
+        Some(other),
+        "no new wait after the second limit; notices {:?}",
+        e.notices()
+    );
+    let waits: Vec<String> = e
+        .notices()
+        .into_iter()
+        .filter(|n| n.contains("continuing at"))
+        .collect();
+    assert_eq!(waits.len(), 2, "{waits:?}");
+    assert!(waits[1].ends_with("on claude@personal"), "{waits:?}");
+    assert_eq!(e.known()["claude/work"].limited_until, Some(week));
+    assert_eq!(e.log().len(), 3, "one prompt: {:?}", e.log());
+    // The other account's reset: the conversation is resumed there.
+    e.asleep(3600);
+    let text = e.switched(i, Some("personal"));
+    assert!(text.contains(&format!("--resume|{ID}|")), "{text}");
+    assert_eq!(
+        e.log(),
+        [
+            "start work".to_string(),
+            "got work bare".into(),
+            format!("got work {PROMPT}"),
+            "start personal".into(),
+        ]
+    );
+}
+
+/// D90, SEC-29: no endless round of waits. Each new wait needs a new limit after a typed
+/// prompt, and each continue typed at a reset counts as a start: the limit after the third
+/// one in the window turns auto-switch off, with its notice, and nothing more is typed.
+#[test]
+fn continues_on_the_own_account_count_towards_the_cap() {
+    let mut e = setup(&["work", "personal"]);
+    seed_limit(&e, "personal", usage::now_secs() + 3 * 86_400, false);
+    e.flag("again", "work");
+    let i = e.open(Some("work"), Some(ID));
+    limit_until(&mut e, i, Some(usage::now_secs() + 120));
+    let mut slept = 0;
+    for n in 1..=3 {
+        assert!(
+            e.app.ai.sessions[i].switch.waiting(),
+            "before continue {n}: {:?}",
+            e.notices()
+        );
+        // The run's next limit lasts two minutes from the time it wakes at.
+        slept += 151;
+        e.app.ai.sessions[i].usage = Some(full_until(usage::now_secs() + slept + 120));
+        e.asleep(151);
+        limited_again(&mut e, i, n);
+    }
+    assert!(!e.app.ai.sessions[i].auto_switch, "{:?}", e.notices());
+    assert!(!e.app.ai.sessions[i].switch.waiting());
+    let off = "claude@work: 3 account switches in 30 minutes; auto-switch is off for this session (/ai autoswitch on turns it back on)";
+    assert_eq!(count(&e.notices().join("\n"), off), 1, "{:?}", e.notices());
+    e.asleep(86_400);
+    for _ in 0..3 {
+        e.step(1100);
+    }
+    let prompts = e.log().iter().filter(|l| l.ends_with(PROMPT)).count();
+    assert_eq!(prompts, 3, "{:?}", e.log());
+    assert_eq!(e.log().iter().filter(|l| l.starts_with("start")).count(), 1);
+}
+
+/// D90 (review, round 3): the wall clock was set back during the wait, so it never reaches the
+/// reset: the loop's clock ends the wait once it has counted the time to the reset and the
+/// margin.
+#[test]
+fn the_wait_for_a_reset_ends_by_the_loops_clock_when_the_wall_clock_was_set_back() {
+    let (mut e, i) = waiting_here(&["work", "personal"], 120);
+    e.asleep(-3600);
+    e.step(100_000);
+    assert!(e.app.ai.sessions[i].switch.waiting());
+    assert_eq!(
+        e.log(),
+        ["start work", "got work bare"],
+        "not before the reset"
+    );
+    e.step(51_000);
+    assert!(
+        !e.app.ai.sessions[i].switch.waiting(),
+        "151 s on the loop's clock, the reset was 120 s ahead"
+    );
+    e.step(1100);
+    wait_for(&e.app, i, |s| s.contains(&format!("GOT:{PROMPT}")));
+    assert_eq!(e.account(i), Some("work"));
+    assert_eq!(
+        e.log(),
+        [
+            "start work".to_string(),
+            "got work bare".into(),
+            format!("got work {PROMPT}"),
+        ]
+    );
+}
+
+/// D90: the same for another account's reset: by the loop's clock its limit is over, whatever
+/// the wall clock set back says, and the conversation is resumed there.
+#[test]
+fn the_wait_for_another_accounts_reset_ends_by_the_loops_clock_too() {
+    let mut e = setup(&["work", "personal"]);
+    seed_limit(&e, "personal", usage::now_secs() + 120, false);
+    let i = e.open(Some("work"), Some(ID));
+    limit_until(&mut e, i, Some(usage::now_secs() + 7200));
+    assert!(e.app.ai.sessions[i].switch.waiting(), "{:?}", e.notices());
+    e.asleep(-3600);
+    e.step(100_000);
+    assert_eq!(e.account(i), Some("work"));
+    e.step(51_000);
+    let text = e.switched(i, Some("personal"));
+    assert!(text.contains(&format!("--resume|{ID}|")), "{text}");
+    assert_eq!(e.log(), ["start work", "got work bare", "start personal"]);
+}
+
+/// D64 (review, round 3): the tool draws for over two seconds without a quiet one, then shows
+/// its login screen and goes still. The read mid-drawing acts on no login screen; the still
+/// screen is read again after its quiet second and the account is marked as not working.
+#[test]
+fn a_login_screen_that_goes_still_after_a_busy_spell_is_read() {
+    let mut e = setup(&["work", "personal"]);
+    let i = e.open(Some("work"), Some(ID));
+    e.settle(i, "ACCT:work");
+    // Output on every pass, 0.7 s apart: 0, 0.7, 1.4 s.
+    for (n, word) in ["one", "two", "three"].into_iter().enumerate() {
+        say(&e.app, i, word);
+        wait_for(&e.app, i, |s| s.contains(&format!("GOT:{word}")));
+        e.step(if n == 0 { 0 } else { 700 });
+    }
+    // The login screen, then nothing more: the read at 2.1 s is 0 s after its frame.
+    say(&e.app, i, "relogin");
+    wait_for(&e.app, i, |s| s.contains("Select login method"));
+    e.step(700);
+    let works = |e: &Env| e.known().get("claude/work").is_some_and(|a| a.works);
+    assert!(works(&e), "one read mid-drawing");
+    e.step(1100);
+    e.step(0);
+    assert!(!works(&e), "the still login screen was not read again");
+}
+
+/// D94 (review, round 3): the wait notice is in the language in use, and says what is true:
+/// with another account passed over as busy, not every account is limited.
+#[test]
+fn the_wait_notice_is_translated_and_true_for_a_busy_account() {
+    let mut e = setup(&["work", "personal", "third"]);
+    e.app.settings.language = crate::i18n::Lang::Vi;
+    seed_limit(&e, "personal", usage::now_secs() + 3600, false);
+    let other_window = accounts::hold_exclusive(&e.state, "third").unwrap();
+    let i = e.open(Some("work"), Some(ID));
+    let reset = usage::now_secs() + 120;
+    limit_until(&mut e, i, Some(reset));
+    let want = format!(
+        "không còn tài khoản claude nào dùng được — tiếp tục lúc {} trên claude@work",
+        clock(reset)
+    );
+    assert!(e.notices().contains(&want), "{:?}", e.notices());
+    drop(other_window);
+    // Every other account limited: the notice may say so.
+    let mut e = setup(&["work", "personal"]);
+    e.app.settings.language = crate::i18n::Lang::Vi;
+    seed_limit(&e, "personal", usage::now_secs() + 3600, false);
+    let i = e.open(Some("work"), Some(ID));
+    let reset = usage::now_secs() + 120;
+    limit_until(&mut e, i, Some(reset));
+    let want = format!(
+        "mọi tài khoản claude đều đã chạm giới hạn — tiếp tục lúc {} trên claude@work",
+        clock(reset)
+    );
+    assert!(e.notices().contains(&want), "{:?}", e.notices());
 }
 
 /// Review focus 2 (SEC-31): two tabs of one account in one folder; the limited one resumes its
@@ -517,9 +1571,8 @@ fn all_limited_notifies_and_keeps_session() {
         e.step(1100);
     }
     let want = format!(
-        "no other claude account can be used now (claude: limited until {}; claude@fresh: not \
-         used in vr-ide yet; claude@personal: limited until {})",
-        clock(now + 7200),
+        "no other claude account can be used now (claude@fresh: not used in vr-ide yet; \
+         claude@personal: limited until {})",
         clock(now + 600)
     );
     assert_eq!(
@@ -538,10 +1591,11 @@ fn all_limited_notifies_and_keeps_session() {
     );
 }
 
-/// FR-1 F2: "all … limited until" names the earliest reset of the other accounts, not the one
-/// that just hit its limit (work: 3pm, within a day; personal: two days away).
+/// FR-1 F2, D90: with every account limited the notice names the earliest known reset and the
+/// account it is on; the session's own reset counts (work: 3pm, within a day; personal: two
+/// days away).
 #[test]
-fn all_limited_names_the_other_accounts_reset() {
+fn all_limited_names_the_earliest_reset() {
     let mut e = setup(&["work", "personal"]);
     let now = usage::now_secs();
     let later = now + 2 * 86_400;
@@ -555,7 +1609,12 @@ fn all_limited_names_the_other_accounts_reset() {
     let i = e.open(Some("work"), Some(ID));
     e.limit(i);
     e.step(1100);
-    let want = format!("all claude accounts are limited until {}", clock(later));
+    let own = e.known()["claude/work"].limited_until.unwrap();
+    assert!(own < later);
+    let want = format!(
+        "all claude accounts are limited — continuing at {} on claude@work",
+        clock(own)
+    );
     assert!(e.notices().contains(&want), "{:?}", e.notices());
     assert_eq!(e.account(i), Some("work"));
 }
@@ -576,8 +1635,7 @@ fn no_usable_account_names_each_reason() {
     e.limit(i);
     e.step(1100);
     let want = format!(
-        "no other claude account can be used now (claude: not used in vr-ide yet; \
-         claude@fourth: limited until {}; claude@personal: not used in vr-ide yet; \
+        "no other claude account can be used now (claude@fourth: limited until {}; claude@personal: not used in vr-ide yet; \
          claude@third: busy (being removed or set up))",
         clock(now + 600)
     );
@@ -592,10 +1650,12 @@ fn no_usable_account_names_each_reason() {
     drop(other_window);
 }
 
-/// AC-7, SEC-24: without an id, or with one that is not a canonical UUID, the limit is only
-/// noticed.
+/// AC-20 (revises AC-7), SEC-24: without an id, or with one that is not a canonical UUID, the
+/// next account still takes over, on a new conversation: the id is never passed on, neither are
+/// the continue arguments, a warning after the limit warning says the old conversation stays
+/// on the account left, and nothing is typed into the new run.
 #[test]
-fn no_session_id_notifies_only() {
+fn no_session_id_switches_to_a_new_conversation() {
     for id in [
         None,
         Some("--dangerously-skip-permissions"),
@@ -606,27 +1666,36 @@ fn no_session_id_notifies_only() {
     ] {
         let mut e = setup(&["work", "personal"]);
         let i = e.open(Some("work"), id);
-        let pid = e.app.ai.sessions[i].tab.pid();
         e.limit(i);
-        for _ in 0..3 {
-            e.step(1100);
+        let text = e.switched(i, Some("personal"));
+        assert!(!text.contains("--resume"), "{id:?}: {text}");
+        assert!(!text.contains("--continue"), "{id:?}: {text}");
+        if let Some(id) = id {
+            assert!(!text.contains(id.trim()), "{text}");
         }
-        assert_eq!(e.app.ai.sessions[i].tab.pid(), pid, "{id:?}");
-        assert_eq!(e.account(i), Some("work"));
-        // FR-1 QP1: a warning after the limit warning it follows from, not an info notice put
-        // in front of it.
+        // FR-1 QP1: a warning after the limit warning it follows from.
         let notices = e.notices();
         let limit = notices
             .iter()
             .position(|n| n.contains("hit its usage limit"));
-        let unknown = "claude@work: session id not known; not switching accounts";
-        let at = notices.iter().position(|n| n == unknown);
+        let at = notices.iter().position(|n| {
+            n.starts_with("switched from claude@work to claude@personal")
+                && n.ends_with("; new conversation, the old one stays on claude@work")
+        });
         assert!(limit.is_some() && at.is_some() && limit < at, "{notices:?}");
         assert_eq!(
             e.app.notices[at.unwrap()].level,
             crate::app::NoticeLevel::Warning
         );
-        assert_eq!(e.log(), ["start work", "got work limit"]);
+        wait_for(&e.app, i, |s| s.contains('❯'));
+        for _ in 0..4 {
+            e.step(1100);
+        }
+        assert_eq!(
+            e.log(),
+            ["start work", "got work limit", "start personal"],
+            "nothing typed into the new conversation"
+        );
     }
 }
 
@@ -1247,29 +2316,34 @@ fn codex_switch_resumes_by_id() {
 }
 
 /// SEC-24, SEC-32: a thread id that is no canonical UUID (here an option codex would obey) is
-/// never kept, so the limit is a notice only.
+/// never kept nor passed on: the next account takes over on a new conversation (AC-20), without
+/// `resume` and its continue arguments.
 #[test]
 fn codex_forged_thread_id_is_not_resumed() {
     const FORGED: &str = "--dangerously-bypass-approvals-and-sandbox";
     let mut e = setup_codex(&["work", "personal"]);
     let i = e.open(Some("work"), None);
-    let pid = e.app.ai.sessions[i].tab.pid();
     e.codex_turn(i, FORGED);
     assert_eq!(e.app.ai.sessions[i].session_id(), None);
     e.limit(i);
-    // An info notice: read before the loop's clock runs past its 5 s.
+    e.until("switch", |app| {
+        app.ai.sessions[i].account.as_deref() == Some("personal")
+    });
+    let text = wait_for(&e.app, i, |s| s.contains("ACCT:personal"));
+    let argv = text
+        .lines()
+        .rfind(|l| l.starts_with("ARGV:"))
+        .unwrap_or_default();
+    assert!(!argv.contains(FORGED), "{argv}");
+    assert!(!argv.contains("resume"), "{argv}");
     assert!(
         e.notices()
-            .contains(&"codex@work: session id not known; not switching accounts".into()),
+            .iter()
+            .any(|n| n.ends_with("; new conversation, the old one stays on codex@work")),
         "{:?}",
         e.notices()
     );
-    for _ in 0..3 {
-        e.step(1100);
-    }
-    assert_eq!(e.app.ai.sessions[i].tab.pid(), pid);
-    assert_eq!(e.account(i), Some("work"));
-    assert_eq!(e.log().len(), 3, "{:?}", e.log());
+    assert_eq!(e.log().last().map(String::as_str), Some("start personal"));
 }
 
 /// A codex target showing its sign-in screen is not working: the next account is taken.
@@ -1743,8 +2817,685 @@ fn restore_resumes_each_tab_by_its_stored_id() {
     assert_eq!(ids, [ID, ID2, ""]);
 }
 
+// ---- switch chosen in the tab menu (AC-12, D14) -----------------------------------------------
+
+/// Chooses `account` in the tab menu of session `i` with Enter, at the loop's time.
+fn menu_choose(e: &mut Env, i: usize, account: Option<&str>) {
+    use crate::ai::tab_menu::Row;
+    e.app.ai.visible = true;
+    e.app.focus = Focus::Ai;
+    crate::ai::tab_menu::open(&mut e.app, i, (0, 0));
+    let m = e.app.ai.menu.as_mut().expect("menu open");
+    m.selected = m
+        .rows
+        .iter()
+        .position(|r| matches!(r, Row::Account { name, .. } if Some(name.as_str()) == account))
+        .expect("account row");
+    let enter =
+        crossterm::event::KeyEvent::new(KeyCode::Enter, crossterm::event::KeyModifiers::NONE);
+    e.app.handle_key_at(enter, e.t);
+}
+
+/// AC-12: an idle tab moves to the chosen account through the switch's steps: the old run ends,
+/// the same tab resumes its own conversation by id on the new account, the label names it, the
+/// holds follow; the other tab is untouched and nothing is typed into the new run.
+#[test]
+fn menu_switch_restarts_the_tab_on_the_chosen_account() {
+    let mut e = setup(&["work", "personal"]);
+    let a = e.open(Some("work"), Some(ID));
+    let b = e.open(Some("work"), Some(ID2));
+    let other = e.app.ai.sessions[b].tab.pid();
+    e.settle(a, "ACCT:work");
+    menu_choose(&mut e, a, Some("personal"));
+    assert!(e.app.ai.menu.is_none());
+    assert!(e.app.dialog.is_none(), "an idle agent is not asked about");
+    let text = e.switched(a, Some("personal"));
+    assert!(text.contains(&format!("--base|--resume|{ID}|")), "{text}");
+    assert!(!text.contains("--continue"), "{text}");
+    assert_eq!(e.app.ai.sessions.len(), 2, "the same tab");
+    assert_eq!(e.app.ai.label(a), "claude@personal");
+    let bar = crate::ui::ai_view::tab_bar(&e.app, 120);
+    assert!(
+        bar.tabs[0].label.starts_with(" 1 claude@personal"),
+        "{}",
+        bar.tabs[0].label
+    );
+    assert_eq!(
+        e.app.ai.sessions[b].tab.pid(),
+        other,
+        "the other tab keeps its run"
+    );
+    assert_eq!(e.account(b), Some("work"));
+    assert!(
+        e.notices()
+            .contains(&"switched from claude@work to claude@personal".to_string()),
+        "{:?}",
+        e.notices()
+    );
+    // `personal` is held by the tab now, `work` still by the other tab.
+    assert!(accounts::hold_exclusive(&e.state, "personal").is_err());
+    assert!(accounts::hold_exclusive(&e.state, "work").is_err());
+    wait_for(&e.app, a, |s| s.contains('❯'));
+    for _ in 0..5 {
+        e.step(1100);
+    }
+    let log = e.log();
+    assert_eq!(
+        log,
+        ["start work", "start work", "start personal"],
+        "one run after the other, nothing typed"
+    );
+    assert!(
+        e.app.ai.sessions[a].auto_switch,
+        "a chosen switch leaves auto-switch alone"
+    );
+    // Back to work the same way.
+    e.settle(a, "ACCT:personal");
+    menu_choose(&mut e, a, Some("work"));
+    let text = e.switched(a, Some("work"));
+    assert!(text.contains(&format!("--base|--resume|{ID}|")), "{text}");
+    assert_eq!(e.app.ai.label(a), "claude@work");
+    assert!(accounts::hold_exclusive(&e.state, "personal").is_ok());
+}
+
+/// D65 (A1): a busy agent (it printed within the last second) is switched at once, like an idle
+/// one: no question, the run ends and the same conversation goes on on the chosen account.
+#[test]
+fn menu_switch_of_a_busy_agent_switches_at_once() {
+    let mut e = setup(&["work", "personal"]);
+    let a = e.open(Some("work"), Some(ID));
+    say(&e.app, a, "hello");
+    wait_for(&e.app, a, |s| s.contains("GOT:hello"));
+    e.step(0);
+    assert!(
+        !e.app.ai.sessions[a].limit_watch.quiet(e.t),
+        "the agent counts as busy"
+    );
+    menu_choose(&mut e, a, Some("personal"));
+    assert!(e.app.dialog.is_none(), "no question");
+    let text = e.switched(a, Some("personal"));
+    assert!(text.contains(&format!("--base|--resume|{ID}|")), "{text}");
+    assert!(text.contains("ACCT:personal"), "{text}");
+    assert_eq!(e.app.ai.label(a), "claude@personal");
+}
+
+/// D65 (A1): without a conversation id the tab cannot take its conversation along: the chosen
+/// account starts a new one (never `--continue`, which would pick the folder's latest
+/// conversation of any tab and account) and one notice says the old one stays where it was.
+#[test]
+fn menu_switch_without_an_id_starts_new_on_the_chosen_account() {
+    let mut e = setup(&["work", "personal"]);
+    let a = e.open(Some("work"), None);
+    e.settle(a, "ACCT:work");
+    menu_choose(&mut e, a, Some("personal"));
+    let text = e.switched(a, Some("personal"));
+    let argv = text.lines().find(|l| l.starts_with("ARGV:")).unwrap_or("");
+    assert!(!argv.contains("--continue"), "{text}");
+    assert!(!argv.contains("--resume"), "{text}");
+    assert!(
+        e.notices().contains(
+            &"claude@personal: new conversation; the old one stays on claude@work".to_string()
+        ),
+        "{:?}",
+        e.notices()
+    );
+    assert_eq!(e.app.ai.sessions[a].mode, StartMode::New);
+
+    // An unshared history cannot be resumed elsewhere either: a new conversation, not a refusal.
+    e.app.ai.sessions[a].usage = Some(usage::Usage {
+        session_id: Some(ID.to_string()),
+        ..Default::default()
+    });
+    e.app.ai.sessions[a].shared = false;
+    e.settle(a, "ACCT:personal");
+    menu_choose(&mut e, a, Some("work"));
+    let text = e.switched(a, Some("work"));
+    let argv = text
+        .lines()
+        .rev()
+        .find(|l| l.starts_with("ARGV:"))
+        .unwrap_or("");
+    assert!(!argv.contains("--resume"), "{text}");
+    assert!(
+        e.notices().contains(
+            &"claude@work: new conversation; the old one stays on claude@personal".to_string()
+        ),
+        "{:?}",
+        e.notices()
+    );
+}
+
+/// D63 (A1): the tab menu lists the tool's named accounts only (no `default`), so a tab can
+/// never be moved onto the tool's own config by the menu.
+#[test]
+fn menu_lists_named_accounts_only() {
+    use crate::ai::tab_menu::Row;
+    let mut e = setup(&["work", "personal"]);
+    let a = e.open(Some("work"), Some(ID));
+    crate::ai::tab_menu::open(&mut e.app, a, (0, 0));
+    let names: Vec<String> = e
+        .app
+        .ai
+        .menu
+        .as_ref()
+        .unwrap()
+        .rows
+        .iter()
+        .filter_map(|r| match r {
+            Row::Account { name, .. } => Some(name.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(names, ["personal", "work"]);
+}
+
+/// An exited tab starts on the chosen account at once; a target that cannot be held is refused
+/// before the run is touched (SEC-28) and the tab stays as it was.
+#[test]
+fn menu_switch_of_an_exited_tab_and_a_refused_target() {
+    let mut e = setup(&["work", "personal"]);
+    let a = e.open(Some("work"), Some(ID));
+    e.settle(a, "ACCT:work");
+    let lock = accounts::hold_exclusive(&e.state, "personal").unwrap();
+    let pid = e.app.ai.sessions[a].tab.pid();
+    menu_choose(&mut e, a, Some("personal"));
+    assert!(
+        e.notices()
+            .iter()
+            .any(|n| n.contains("claude@personal: busy")),
+        "{:?}",
+        e.notices()
+    );
+    e.step(6000);
+    assert_eq!(e.account(a), Some("work"));
+    assert_eq!(e.app.ai.sessions[a].tab.pid(), pid, "not hung up");
+    drop(lock);
+
+    e.app.ai.sessions[a].tab.hang_up();
+    wait_exit(&e.app, a);
+    e.step(0);
+    menu_choose(&mut e, a, Some("personal"));
+    assert!(e.app.dialog.is_none());
+    let text = e.switched(a, Some("personal"));
+    assert!(text.contains(&format!("--base|--resume|{ID}|")), "{text}");
+    assert!(e.app.ai.sessions[a].running());
+    assert!(
+        accounts::hold_exclusive(&e.state, "work").is_ok(),
+        "work is let go"
+    );
+}
+
+/// Ends session `i`'s run and starts it again with Enter (a new run, a new pid).
+fn rerun(e: &mut Env, i: usize) {
+    let old = e.app.ai.sessions[i].tab.pid();
+    e.app.ai.sessions[i].tab.hang_up();
+    wait_exit(&e.app, i);
+    e.step(0);
+    e.app.ai.visible = true;
+    e.app.ai.active = i;
+    e.app.focus = Focus::Ai;
+    let enter =
+        crossterm::event::KeyEvent::new(KeyCode::Enter, crossterm::event::KeyModifiers::NONE);
+    e.app.handle_key_at(enter, e.t);
+    assert!(e.app.ai.sessions[i].running(), "started again");
+    assert_ne!(e.app.ai.sessions[i].tab.pid(), old, "a new run");
+}
+
+/// Close answered after the asked-about run changed: a replaced run stays with a notice; a run
+/// that simply ended is closed (an exited tab needs no asking).
+#[test]
+fn menu_close_answered_after_the_run_changed() {
+    let mut e = setup(&["work"]);
+    let a = e.open(None, Some(ID));
+    crate::ai::close_asking(&mut e.app, a);
+    let d = e.app.dialog.take().expect("a running session asks");
+    rerun(&mut e, a);
+    crate::commands::dialog::answer(&mut e.app, d, crate::ui::dialog::Outcome::Chosen(0));
+    assert_eq!(e.app.ai.sessions.len(), 1, "the new run is not closed");
+    assert!(
+        e.notices()
+            .contains(&"claude: its run changed; not closed".to_string()),
+        "{:?}",
+        e.notices()
+    );
+
+    crate::ai::close_asking(&mut e.app, a);
+    let d = e.app.dialog.take().expect("running again: asks");
+    e.app.ai.sessions[a].tab.hang_up();
+    wait_exit(&e.app, a);
+    e.step(0);
+    crate::commands::dialog::answer(&mut e.app, d, crate::ui::dialog::Outcome::Chosen(0));
+    assert!(e.app.ai.sessions.is_empty(), "the ended run is closed");
+}
+
 /// Runs a slash command as the palette's Enter does.
 fn slash(app: &mut App, input: &str) -> Result<(), String> {
-    let (c, arg) = crate::commands::slash::parse(input)?;
+    let (c, arg) = crate::commands::slash::parse(crate::i18n::Lang::En, input)?;
     (c.run)(app, &arg)
+}
+
+/// A6 (user, 13:50): `personal` hit its limit long ago (the 5-hour one, then the weekly one),
+/// and that reset passed while vr-ide was closed: the earlier run's record, its used-up usage
+/// and this run's last report on it all still say 100 %. A limit on `work` switches to
+/// `personal` by itself, and its tab menu row does not show the stale 100 %.
+#[test]
+fn an_account_whose_limit_reset_is_switched_to() {
+    for (window, sticky) in [("five_hour", false), ("seven_day", true)] {
+        let mut e = setup(&["work", "personal"]);
+        let now = usage::now_secs();
+        let reset = now - 600;
+        let text = serde_json::json!({
+            "claude/work": {"works": true},
+            "claude/personal": {
+                "works": true,
+                "limited_until": reset,
+                "sticky": sticky,
+                "usage": {window: {"used_percentage": 100, "resets_at": reset}, "as_of": reset - 3600},
+            },
+        });
+        std::fs::write(e.state.join(limits::STATE_FILE), text.to_string()).unwrap();
+        let full = usage::Window {
+            used_percentage: 100.0,
+            resets_at: Some(reset),
+        };
+        let mut stale = usage::Usage::default();
+        match window {
+            "five_hour" => stale.five_hour = Some(full),
+            _ => stale.seven_day = Some(full),
+        }
+        e.app
+            .ai
+            .account_usage
+            .insert("claude/personal".into(), stale);
+        let i = e.open(Some("work"), Some(ID));
+        e.limit(i);
+        e.switched(i, Some("personal"));
+        let row = e.app.ai.account_usage["claude/personal"].clone();
+        assert!(
+            [row.five_hour, row.seven_day]
+                .into_iter()
+                .flatten()
+                .all(|w| w.used_percentage == 0.0),
+            "{window}: {row:?}"
+        );
+        let kept = e.known()["claude/personal"];
+        assert_eq!(kept.limited_until, None, "{window}");
+        assert!(
+            kept.usage.is_some_and(|u| u
+                .at(now)
+                .usage()
+                .five_hour
+                .is_none_or(|w| w.used_percentage == 0.0)
+                && u.at(now)
+                    .usage()
+                    .seven_day
+                    .is_none_or(|w| w.used_percentage == 0.0)),
+            "{window}: {kept:?}"
+        );
+    }
+}
+
+// ---- the team kind across a switch (T4b, AC-T3, SEC-T8, SEC-T11) -------------------------------
+
+impl Env {
+    /// A team session ("AI: Start Team") on `account` whose conversation id is `id`. The state
+    /// folder is made 0700 first, as vr-ide makes it (the team's copy refuses a looser one).
+    fn open_team(&mut self, account: Option<&str>, id: Option<&str>) -> usize {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&self.state, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let t = self.app.settings.ai_tools[0].clone();
+        let root = canonical(&self.d);
+        let (dir, lock) = crate::ai::team::ensure_locked(&self.state).unwrap();
+        crate::ai::spawn_kind(
+            &mut self.app,
+            &t,
+            account.map(str::to_string),
+            crate::ai::spawn::Start::Mode(StartMode::New),
+            &root,
+            Some("team".into()),
+            crate::ai::spawn::Kind::Team { plugin_dir: &dir },
+        )
+        .unwrap();
+        drop(lock);
+        let i = self.app.ai.sessions.len() - 1;
+        self.app.ai.sessions[i].usage = id.map(|id| usage::Usage {
+            session_id: Some(id.to_string()),
+            ..Default::default()
+        });
+        wait_for(&self.app, i, |s| s.contains("ACCT:"));
+        i
+    }
+
+    fn team_pair(&self) -> String {
+        let dir = self
+            .state
+            .join("team")
+            .join(crate::ai::team::hash_name())
+            .join("vr-team");
+        format!("--plugin-dir|{}|", dir.display())
+    }
+}
+
+/// AC-T3, SEC-T8, SEC-T11 (USER-7 A2 flow): a team tab at its limit moves to the next account
+/// as a team tab: the copy is checked off the UI thread, the run resumes the conversation by id
+/// with `--plugin-dir` and without the first prompt; the continue prompt is typed once as for
+/// any switch.
+#[test]
+fn a_team_tab_switches_with_the_plugin_dir_and_resumes_without_the_first_prompt() {
+    let mut e = setup(&["work", "personal"]);
+    let i = e.open_team(Some("work"), Some(ID));
+    let first = wait_for(&e.app, i, |s| s.contains("ACCT:work")).replace('\n', "");
+    assert!(first.contains(&e.team_pair()), "{first}");
+    assert!(
+        first.contains(&format!("|--|{}|", crate::ai::spawn::TEAM_PROMPT)),
+        "{first}"
+    );
+
+    e.limit(i);
+    let text = e.switched(i, Some("personal")).replace('\n', "");
+    let line = &text[text.rfind("ARGV:").unwrap()..];
+    assert!(
+        line.contains(&format!("{}--base|--resume|{ID}|", e.team_pair())),
+        "{line}"
+    );
+    assert!(!line.contains(crate::ai::spawn::TEAM_PROMPT), "{line}");
+    assert_eq!(line.matches("--plugin-dir").count(), 1, "{line}");
+    let s = &e.app.ai.sessions[i];
+    assert!(s.team, "still a team tab");
+    assert_eq!(e.app.ai.label(i), "team@personal");
+    assert!(e.app.ai.team_start.is_empty());
+    assert_eq!(crate::ai::restore::capture(&e.app).sessions[i].kind, "team");
+
+    wait_for(&e.app, i, |s| s.contains('❯'));
+    e.step(0);
+    e.step(1100);
+    wait_for(&e.app, i, |s| s.contains(&format!("GOT:{PROMPT}")));
+    for _ in 0..3 {
+        e.step(1100);
+    }
+    assert_eq!(
+        e.log(),
+        [
+            "start work".to_string(),
+            "got work limit".into(),
+            "start personal".into(),
+            format!("got personal {PROMPT}"),
+        ],
+        "the first prompt is never typed; the continue prompt once"
+    );
+}
+
+/// SEC-T11: a team tab whose conversation cannot go along (no id) falls back to a new team
+/// conversation on the next account: `--plugin-dir` and the first prompt again, nothing typed.
+#[test]
+fn a_team_tab_switching_without_an_id_starts_a_new_team_conversation_with_the_prompt() {
+    let mut e = setup(&["work", "personal"]);
+    let i = e.open_team(Some("work"), None);
+    e.limit(i);
+    let text = e.switched(i, Some("personal")).replace('\n', "");
+    let line = &text[text.rfind("ARGV:").unwrap()..];
+    let line = &line[..line.find("ACCT:").unwrap_or(line.len())];
+    assert!(line.contains(&e.team_pair()), "{line}");
+    assert!(
+        line.ends_with(&format!("|--|{}|", crate::ai::spawn::TEAM_PROMPT)),
+        "{line}"
+    );
+    assert!(
+        !line.contains("--resume") && !line.contains("--continue"),
+        "{line}"
+    );
+    assert!(e.app.ai.sessions[i].team);
+    wait_for(&e.app, i, |s| s.contains('❯'));
+    for _ in 0..4 {
+        e.step(1100);
+    }
+    assert_eq!(e.log(), ["start work", "got work limit", "start personal"]);
+}
+
+/// A team tab whose copy check fails at the switch: one notice, no run on the next account,
+/// and both holds go as for any failed switch start.
+#[test]
+fn a_team_tab_switch_with_an_unsafe_copy_fails_with_one_notice() {
+    let mut e = setup(&["work", "personal"]);
+    let i = e.open_team(Some("work"), Some(ID));
+    let real = e.d.path().join("team-real");
+    std::fs::rename(e.state.join("team"), &real).unwrap();
+    std::os::unix::fs::symlink(&real, e.state.join("team")).unwrap();
+    e.app.notices.clear();
+    e.limit(i);
+    e.until("the switch ends", |app| {
+        !app.ai.sessions[i].switch.busy() && app.ai.team_start.is_empty()
+    });
+    let failed: Vec<String> = e
+        .notices()
+        .into_iter()
+        .filter(|n| n.starts_with("AI: switch to"))
+        .collect();
+    assert_eq!(failed.len(), 1, "{:?}", e.notices());
+    assert!(
+        failed[0].starts_with("AI: switch to claude@personal failed: ")
+            && failed[0].contains("symbolic link"),
+        "{failed:?}"
+    );
+    assert!(
+        !e.log().contains(&"start personal".to_string()),
+        "{:?}",
+        e.log()
+    );
+    assert!(accounts::hold_exclusive(&e.state, "work").is_ok());
+    assert!(accounts::hold_exclusive(&e.state, "personal").is_ok());
+}
+
+/// Review T4b (major): the team tab is closed while its switch check waits. The answer finds
+/// no tab: nothing starts on the next account, both holds are free, the team lock too.
+#[test]
+fn closing_a_team_tab_while_its_switch_check_waits_starts_nothing() {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut e = setup(&["work", "personal"]);
+    let i = e.open_team(Some("work"), Some(ID));
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .open(e.state.join("team").join(".lock"))
+        .unwrap();
+    rustix::fs::flock(&lock, rustix::fs::FlockOperation::LockExclusive).unwrap();
+    e.limit(i);
+    e.until("the switch waits for its check", |app| {
+        !app.ai.team_start.is_empty()
+    });
+    crate::ai::close(&mut e.app, i);
+    rustix::fs::flock(&lock, rustix::fs::FlockOperation::Unlock).unwrap();
+    e.until("the check answered", |app| app.ai.team_start.is_empty());
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(e.log(), ["start work", "got work limit"]);
+    assert!(e.app.ai.sessions.is_empty());
+    assert!(accounts::hold_exclusive(&e.state, "work").is_ok());
+    assert!(accounts::hold_exclusive(&e.state, "personal").is_ok());
+    rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive)
+        .expect("the team lock is free");
+}
+
+/// Review T4b (major): a switch answer that arrives when the tab's switch is in another phase
+/// (here: its new run is starting and waits for the continue prompt) changes nothing: no
+/// second run, and the continue prompt is still typed once.
+#[test]
+fn a_late_switch_answer_leaves_a_switch_in_another_phase_alone() {
+    let mut e = setup(&["work", "personal"]);
+    let i = e.open_team(Some("work"), Some(ID));
+    let serial = e.app.ai.sessions[i].serial;
+    e.limit(i);
+    e.switched(i, Some("personal"));
+    assert!(e.app.ai.sessions[i].switch.busy(), "the new run is watched");
+    let dir = e
+        .state
+        .join("team")
+        .join(crate::ai::team::hash_name())
+        .join("vr-team");
+    switch::ensured(&mut e.app, serial, e.t, Ok(&dir), false);
+    assert!(e.app.ai.sessions[i].switch.busy(), "the watch goes on");
+    wait_for(&e.app, i, |s| s.contains('❯'));
+    e.step(0);
+    e.step(1100);
+    wait_for(&e.app, i, |s| s.contains(&format!("GOT:{PROMPT}")));
+    for _ in 0..3 {
+        e.step(1100);
+    }
+    assert_eq!(
+        e.log(),
+        [
+            "start work".to_string(),
+            "got work limit".into(),
+            "start personal".into(),
+            format!("got personal {PROMPT}"),
+        ]
+    );
+}
+
+// ---- a busy team copy check at a switch (T4c, AC-T3, USER-7) ------------------------------------
+
+impl Env {
+    /// The team lock held exclusive, as another vr-ide's cleanup holds it; the copy checks of
+    /// this thread wait `wait` for it before they answer busy.
+    fn team_cleanup(&self, wait: Duration) -> std::fs::File {
+        use std::os::unix::fs::OpenOptionsExt;
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .mode(0o600)
+            .open(self.state.join("team").join(".lock"))
+            .unwrap();
+        rustix::fs::flock(&lock, rustix::fs::FlockOperation::LockExclusive).unwrap();
+        crate::ai::team::seam_set_lock_wait(Some(wait));
+        lock
+    }
+
+    /// The limit of team tab `i` was met and its switch now waits for the copy check.
+    fn team_switch_waits(&mut self, i: usize) {
+        self.limit(i);
+        self.until("the switch waits for its check", |app| {
+            !app.ai.team_start.is_empty()
+        });
+        assert_eq!(self.app.ai.sessions[i].switch.ensure_tries(), Some(0));
+    }
+
+    fn switch_notices(&self) -> Vec<String> {
+        self.notices()
+            .into_iter()
+            .filter(|n| n.starts_with("AI: switch to"))
+            .collect()
+    }
+}
+
+fn unlock(lock: &std::fs::File) {
+    rustix::fs::flock(lock, rustix::fs::FlockOperation::Unlock).unwrap();
+}
+
+/// Finding T4c: a busy answer (another vr-ide's cleanup holds the team lock) is retried once
+/// with the Ensuring phase and both account holds kept; once the cleanup is over the switch
+/// completes on the next account as a team tab, resuming the conversation by id.
+#[test]
+fn a_busy_team_copy_check_at_a_switch_is_retried_and_the_switch_completes() {
+    let mut e = setup(&["work", "personal"]);
+    let i = e.open_team(Some("work"), Some(ID));
+    let lock = e.team_cleanup(Duration::from_millis(50));
+    e.app.notices.clear();
+    e.team_switch_waits(i);
+    // The retry waits long enough for the cleanup to end while it waits.
+    crate::ai::team::seam_set_lock_wait(Some(Duration::from_secs(10)));
+    crate::ai::team_start::finish_first(&mut e.app);
+
+    let s = &e.app.ai.sessions[i];
+    assert_eq!(s.switch.ensure_tries(), Some(1), "checked once more");
+    assert_eq!(e.app.ai.team_start.len(), 1);
+    assert!(e.switch_notices().is_empty(), "{:?}", e.notices());
+    assert!(
+        accounts::hold_exclusive(&e.state, "work").is_err(),
+        "work held"
+    );
+    assert!(
+        accounts::hold_exclusive(&e.state, "personal").is_err(),
+        "personal held"
+    );
+
+    unlock(&lock);
+    let text = e.switched(i, Some("personal")).replace('\n', "");
+    let line = &text[text.rfind("ARGV:").unwrap()..];
+    assert!(
+        line.contains(&format!("{}--base|--resume|{ID}|", e.team_pair())),
+        "{line}"
+    );
+    assert!(e.app.ai.sessions[i].team);
+    assert!(e.app.ai.team_start.is_empty());
+    assert!(e.switch_notices().is_empty(), "{:?}", e.notices());
+    assert_eq!(e.log(), ["start work", "got work limit", "start personal"]);
+    crate::ai::team::seam_set_lock_wait(None);
+}
+
+/// Finding T4c: a second busy answer fails the switch with a notice worded for a switch (in
+/// English and Vietnamese, not the nested "AI: Start Team" text), and both holds go.
+#[test]
+fn a_second_busy_answer_fails_the_team_switch_with_a_switch_notice_and_frees_both_holds() {
+    for lang in [crate::i18n::Lang::En, crate::i18n::Lang::Vi] {
+        let mut e = setup(&["work", "personal"]);
+        e.app.settings.language = lang;
+        let i = e.open_team(Some("work"), Some(ID));
+        let lock = e.team_cleanup(Duration::from_millis(50));
+        e.team_switch_waits(i);
+        e.app.notices.clear();
+        crate::ai::team_start::finish_first(&mut e.app);
+        assert_eq!(e.app.ai.sessions[i].switch.ensure_tries(), Some(1));
+        crate::ai::team_start::finish_first(&mut e.app);
+
+        let want = e
+            .app
+            .tf("team.switch_busy", &[("target", &"claude@personal")]);
+        let failed: Vec<String> = e
+            .notices()
+            .into_iter()
+            .filter(|n| n.contains("claude@personal"))
+            .collect();
+        assert_eq!(failed, std::slice::from_ref(&want), "{:?}", e.notices());
+        let start_team = e.app.t("team.picker_title").to_string();
+        assert!(!want.contains(&start_team), "{want}");
+        match lang {
+            crate::i18n::Lang::Vi => assert!(want.starts_with("AI: chuyển sang"), "{want}"),
+            _ => assert!(want.starts_with("AI: switch to"), "{want}"),
+        }
+        assert!(!e.app.ai.sessions[i].switch.busy());
+        assert!(e.app.ai.team_start.is_empty());
+        assert!(accounts::hold_exclusive(&e.state, "work").is_ok());
+        assert!(accounts::hold_exclusive(&e.state, "personal").is_ok());
+        unlock(&lock);
+        std::thread::sleep(Duration::from_millis(200));
+        e.step(0);
+        assert_eq!(e.log(), ["start work", "got work limit"], "nothing started");
+        crate::ai::team::seam_set_lock_wait(None);
+    }
+}
+
+/// Finding T4c with the T4b guard: the team tab is closed while the busy retry waits. Its
+/// answer finds no tab: nothing starts, both holds and the team lock are free.
+#[test]
+fn closing_a_team_tab_during_its_busy_retry_starts_nothing() {
+    let mut e = setup(&["work", "personal"]);
+    let i = e.open_team(Some("work"), Some(ID));
+    let lock = e.team_cleanup(Duration::from_millis(50));
+    e.team_switch_waits(i);
+    crate::ai::team::seam_set_lock_wait(Some(Duration::from_secs(10)));
+    crate::ai::team_start::finish_first(&mut e.app);
+    assert_eq!(e.app.ai.sessions[i].switch.ensure_tries(), Some(1));
+
+    crate::ai::close(&mut e.app, i);
+    unlock(&lock);
+    e.until("the retry answered", |app| app.ai.team_start.is_empty());
+    std::thread::sleep(Duration::from_millis(200));
+    e.step(0);
+    assert_eq!(e.log(), ["start work", "got work limit"]);
+    assert!(e.app.ai.sessions.is_empty());
+    assert!(accounts::hold_exclusive(&e.state, "work").is_ok());
+    assert!(accounts::hold_exclusive(&e.state, "personal").is_ok());
+    rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive)
+        .expect("the team lock is free");
+    crate::ai::team::seam_set_lock_wait(None);
 }

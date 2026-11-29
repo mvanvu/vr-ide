@@ -60,8 +60,20 @@ fn app_on(ws: Workspace) -> App {
 
 /// A `--session` window as `main` starts it: lock and load, the app on the session's
 /// workspace, then the restore.
+fn launch_plain(state: &Path) -> App {
+    let started = session::start(state);
+    let mut app = app_on(started.workspace);
+    session::restore(&mut app, started.restore);
+    app
+}
+
+/// [`launch_plain`] where a start without a saved folder gets `home` as its folder, as if the
+/// user added it at once (the window most tests here need).
 fn launch(state: &Path, home: &Path) -> App {
-    let started = session::start(state, home);
+    let mut started = session::start(state);
+    if started.workspace.is_empty() {
+        started.workspace = Workspace::single(home.to_path_buf());
+    }
     let mut app = app_on(started.workspace);
     session::restore(&mut app, started.restore);
     app
@@ -87,15 +99,44 @@ fn mode(p: &Path) -> u32 {
 }
 
 #[test]
-fn session_without_a_saved_one_opens_home_only() {
+/// AC-1, D1: no saved session, no folder: the welcome screen and a title without a name.
+fn session_without_a_saved_one_starts_without_a_folder() {
     let t = tree();
-    let app = launch(&t.state, &t.home);
-    assert_eq!(app.workspace.paths(), std::slice::from_ref(&t.home));
+    let app = launch_plain(&t.state);
+    assert!(app.workspace.is_empty(), "{:?}", app.workspace.paths());
+    assert!(app.explorer.roots.is_empty());
+    assert_eq!(app.title(), "vr-ide");
     assert!(app.docs.is_empty());
     assert!(app.terminal.tabs.is_empty());
     assert!(app.notices.is_empty(), "{:?}", texts(&app));
     // Nothing is written before a change or the quit.
     assert!(!t.state.join(SESSION_FILE).exists());
+    close(app);
+}
+
+/// AC-4: a window that started without a folder saves none, and the next start is the empty
+/// welcome again; a terminal opened there is kept in the home folder it ran in. Once a folder
+/// is added the session names it, and the next start opens exactly that.
+#[test]
+fn a_window_without_a_folder_saves_none_and_restores_empty() {
+    let t = tree();
+    let mut app = launch_plain(&t.state);
+    assert!(app.workspace.is_empty());
+    assert_eq!(session::snapshot(&app).roots, Vec::<PathBuf>::new());
+    session::save_on_quit(&mut app);
+    close(app);
+    let body = std::fs::read_to_string(t.state.join(SESSION_FILE)).unwrap();
+    assert!(body.contains("roots = []"), "{body}");
+
+    let mut app = launch_plain(&t.state);
+    assert!(app.workspace.is_empty(), "{:?}", app.workspace.paths());
+    assert!(app.notices.is_empty(), "{:?}", texts(&app));
+    app.add_root(&t.api).unwrap();
+    session::save_on_quit(&mut app);
+    close(app);
+
+    let app = launch_plain(&t.state);
+    assert_eq!(app.workspace.paths(), std::slice::from_ref(&t.api));
     close(app);
 }
 
@@ -238,15 +279,15 @@ fn a_change_is_saved_within_two_seconds() {
 }
 
 #[test]
-fn a_corrupt_file_gives_one_notice_opens_home_and_is_kept_as_bad() {
+fn a_corrupt_file_gives_one_notice_starts_without_a_folder_and_is_kept_as_bad() {
     let t = tree();
     let body = format!("roots = [\"{}\"]\n\n\n[[tabs]\n", t.api.display());
     write_session(&t.state, &body);
-    let app = launch(&t.state, &t.home);
-    assert_eq!(app.workspace.paths(), std::slice::from_ref(&t.home));
+    let app = launch_plain(&t.state);
+    assert!(app.workspace.is_empty(), "{:?}", app.workspace.paths());
     assert_eq!(
         texts(&app),
-        ["Session file unreadable (line 4); opened ~/, kept it as session.toml.bad"]
+        ["Session file unreadable (line 4); started without a folder, kept it as session.toml.bad"]
     );
     assert_eq!(app.notices[0].level, NoticeLevel::Error);
     let bad = t.state.join(BAD_FILE);
@@ -257,8 +298,8 @@ fn a_corrupt_file_gives_one_notice_opens_home_and_is_kept_as_bad() {
 
     // A number no field can hold is a parse error, never a panic.
     write_session(&t.state, "[[tabs]]\npath = \"/x\"\nline = 1e30\n");
-    let app = launch(&t.state, &t.home);
-    assert_eq!(app.workspace.paths(), std::slice::from_ref(&t.home));
+    let app = launch_plain(&t.state);
+    assert!(app.workspace.is_empty());
     assert_eq!(app.notices.len(), 1, "{:?}", texts(&app));
     assert!(texts(&app)[0].starts_with("Session file unreadable (line 3)"));
     close(app);
@@ -310,15 +351,13 @@ fn unsafe_session_files_are_ignored_with_one_notice() {
     for (reason, make) in cases {
         let _ = std::fs::remove_file(&file);
         make();
-        let app = launch(&t.state, &t.home);
-        assert_eq!(
-            app.workspace.paths(),
-            std::slice::from_ref(&t.home),
-            "{reason}"
-        );
+        let app = launch_plain(&t.state);
+        assert!(app.workspace.is_empty(), "{reason}");
         assert_eq!(
             texts(&app),
-            [format!("Session file ignored ({reason}); opened ~/")]
+            [format!(
+                "Session file ignored ({reason}); started without a folder"
+            )]
         );
         close(app);
     }
@@ -683,6 +722,77 @@ fn the_ai_section_is_kept_for_the_ai_panel() {
     session::save_on_quit(&mut app);
     let saved = std::fs::read_to_string(t.state.join(SESSION_FILE)).unwrap();
     assert!(!saved.contains("claude"), "{saved}");
+    close(app);
+}
+
+/// SEC-T9: a file from before the kind loads every tab as ordinary; `kind = "team"` is kept;
+/// any other kind is cleared (ordinary); a path or flag field hand-written into a tab is not
+/// read and is gone once the file is written back.
+#[test]
+fn the_ai_kind_loads_only_as_team_or_ordinary_and_no_path_is_read() {
+    let t = tree();
+    let api = t.api.display();
+    let tab = |extra: &str| {
+        format!(
+            "[[ai.sessions]]\ntool = \"claude\"\naccount = \"\"\nfolder = \"{api}\"\nlabel = \"\"\n{extra}"
+        )
+    };
+    let body = format!(
+        "roots = [\"{api}\"]\n[ai]\nshown = true\n{}{}{}{}",
+        tab(""),
+        tab("kind = \"team\"\n"),
+        tab("kind = \"x\"\n"),
+        tab(
+            "kind = \"team\"\nplugin_dir = \"/tmp/evil\"\nargs = [\"--plugin-dir\", \"/tmp/evil\"]\n"
+        ),
+    );
+    write_session(&t.state, &body);
+    let mut app = launch(&t.state, &t.home);
+    let ai = session::take_restored_ai(&mut app).unwrap();
+    let kinds: Vec<&str> = ai.sessions.iter().map(|s| s.kind.as_str()).collect();
+    assert_eq!(kinds, ["", "team", "", "team"]);
+    session::save_on_quit(&mut app);
+    let saved = std::fs::read_to_string(t.state.join(SESSION_FILE)).unwrap();
+    assert_eq!(saved.matches("kind = \"team\"").count(), 2, "{saved}");
+    assert!(!saved.contains("kind = \"x\""), "{saved}");
+    assert!(
+        !saved.contains("evil") && !saved.contains("plugin"),
+        "{saved}"
+    );
+    close(app);
+}
+
+/// SEC-T9: a team tab is written as `kind = "team"` and nothing else of the team: no path,
+/// hash, flag or prompt; an ordinary tab gets no `kind` line.
+#[test]
+fn a_team_tab_is_saved_with_its_kind_only() {
+    let t = tree();
+    let mut app = launch(&t.state, &t.home);
+    let tab = |kind: &str| AiSession {
+        tool: "claude".into(),
+        folder: t.api.clone(),
+        label: "team".into(),
+        kind: kind.into(),
+        ..Default::default()
+    };
+    session::set_ai(
+        &mut app,
+        AiSection {
+            shown: true,
+            width: None,
+            sessions: vec![tab("team"), tab("")],
+        },
+    );
+    session::save_on_quit(&mut app);
+    let saved = std::fs::read_to_string(t.state.join(SESSION_FILE)).unwrap();
+    assert_eq!(saved.matches("kind").count(), 1, "{saved}");
+    assert!(saved.contains("kind = \"team\""), "{saved}");
+    for word in ["plugin", "vr-team", "dev-team", "/team/", "--plugin-dir"] {
+        assert!(!saved.contains(word), "{word}: {saved}");
+    }
+    let back: Session = toml::from_str(&saved).unwrap();
+    assert_eq!(back.ai.sessions[0].kind, "team");
+    assert_eq!(back.ai.sessions[1].kind, "");
     close(app);
 }
 

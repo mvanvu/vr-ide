@@ -1,0 +1,17 @@
+---
+source: crates/vr-ide/src/remote_connect_tests.rs
+expression: shown
+---
+
+┌ SSH: bob@h ──────────────────────────────────────────────┐
+│ ssh ended (exit code 255) before the helper started (see │
+│ Details)                                                 │
+│                                                          │
+│ Details                                                  │
+│ Welcome to evil                                          │
+│ ^[[2J^[]0;owned^Gtitle                                   │
+│ name <U+202E>gpj.exe                                     │
+│ last<U+2028>line                                         │
+│                                                          │
+│ enter hide details · esc close                           │
+└──────────────────────────────────────────────────────────┘

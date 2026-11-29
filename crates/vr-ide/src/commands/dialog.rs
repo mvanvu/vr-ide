@@ -6,34 +6,33 @@ use std::path::PathBuf;
 use crate::app::{App, Dialog};
 use crate::ui::dialog::{DialogWidget, Outcome};
 
-/// A document a dialog is about. Tabs can close or move while the dialog is open, so it is
-/// found again by path (index first, as a fast path).
+/// A document a dialog or a late job answer is about. Tabs can close or move meanwhile, so it
+/// is found again by the document's id (index first, as a fast path): a path or an index alone
+/// can name another tab by then (a new untitled tab at the same index).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DocRef {
     pub index: usize,
     pub path: Option<PathBuf>,
+    pub id: u64,
 }
 
 impl DocRef {
     pub fn of(app: &App, index: usize) -> DocRef {
+        let doc = app.docs.get(index);
         DocRef {
             index,
-            path: app.docs.get(index).and_then(|d| d.path.clone()),
+            path: doc.and_then(|d| d.path.clone()),
+            // 0 is never a document's id: a ref to no tab finds none.
+            id: doc.map_or(0, vr_core::Document::id),
         }
     }
 
     /// Current index of the document, if it is still open.
     pub fn find(&self, app: &App) -> Option<usize> {
-        if app
-            .docs
-            .get(self.index)
-            .is_some_and(|d| d.path == self.path)
-        {
+        if app.docs.get(self.index).is_some_and(|d| d.id() == self.id) {
             return Some(self.index);
         }
-        self.path
-            .as_ref()
-            .and_then(|p| app.docs.iter().position(|d| d.path.as_ref() == Some(p)))
+        app.docs.iter().position(|d| d.id() == self.id)
     }
 }
 
@@ -69,6 +68,23 @@ pub enum DialogAction {
     },
     /// The file was deleted on disk while the buffer has unsaved changes.
     Deleted(DocRef),
+    /// A remote file is a link that leads out of the workspace folder (SEC-R12): Open / Cancel,
+    /// Cancel first. Open reads it through the link and the answer counts for that link for the
+    /// rest of the session.
+    OpenOutside(PathBuf),
+    /// [`DialogAction::ExternalChange`] of a remote file: `seen` is the server version the
+    /// prompt is about (a token); Keep mine replaces only that one, a newer one asks again.
+    RemoteChange {
+        doc: DocRef,
+        seen: Option<vr_fs::Seen>,
+        on_save: bool,
+    },
+    /// [`DialogAction::ReplaceFile`] of a remote Save As target, with the server version seen.
+    RemoteReplace {
+        doc: DocRef,
+        target: PathBuf,
+        seen: Option<vr_fs::Seen>,
+    },
     /// Explorer: name of a new file or folder in `dir`.
     NewEntry { dir: PathBuf, folder: bool },
     /// Explorer: File / Folder for a new entry in `dir` (ctrl+n in the explorer).
@@ -93,8 +109,9 @@ pub enum DialogAction {
     QuitTerminalsDiscard,
     /// A terminal tab's 'x' while a program holds it (D296): Close / Cancel; the tab's pid.
     CloseTerminal(Option<u32>),
-    /// An AI session's close while its program runs (D7): Close / Cancel; the session's pid.
-    CloseAiSession(Option<u32>),
+    /// An AI session's close while its program runs (D7): Close / Cancel; the session (serial)
+    /// and its run (pid) asked about.
+    CloseAiSession { serial: u64, pid: Option<u32> },
     /// AI changes: Revert / Cancel, Cancel first. `seen` is the version of the file the user
     /// was shown; Revert replaces only that one (SEC-12).
     AiRevert {
@@ -111,10 +128,29 @@ pub enum DialogAction {
     /// Terminals and AI sessions are open before the roots are replaced: Continue (closes
     /// them with the switch) / Cancel, Cancel first. Asked before [`DialogAction::OpenWorkspace`].
     OpenWorkspaceSessions(Box<crate::workspace::Workspace>),
+    /// Add Folder of a folder nested in (or holding) roots (D31): Replace / Cancel, Cancel
+    /// first. The folder, links resolved.
+    ReplaceNested(std::path::PathBuf),
+    /// Unsaved files that close with that replace: Save all / Discard / Cancel.
+    ReplaceNestedUnsaved(std::path::PathBuf),
 }
 
 pub fn answer(app: &mut App, dialog: Dialog, outcome: Outcome) {
     let Dialog { widget, action } = dialog;
+    // The nested-folder question answered with no replace: a session waiting for that folder
+    // (AI `+ Add folder…`) is not started by a later add.
+    let refused = match (&action, &outcome) {
+        (DialogAction::ReplaceNested(_), Outcome::Chosen(b)) => *b != 0,
+        (DialogAction::ReplaceNestedUnsaved(_), Outcome::Chosen(b)) => *b == 2,
+        (
+            DialogAction::ReplaceNested(_) | DialogAction::ReplaceNestedUnsaved(_),
+            Outcome::Cancelled,
+        ) => true,
+        _ => false,
+    };
+    if refused {
+        app.ai.pending_add = None;
+    }
     match (action, outcome) {
         (_, Outcome::Pending) => {}
         // Every answer, Esc included, gives the replace row its edit mode back.
@@ -150,6 +186,15 @@ pub fn answer(app: &mut App, dialog: Dialog, outcome: Outcome) {
         (DialogAction::Deleted(doc), Outcome::Chosen(b)) => {
             super::file::answer_deleted(app, &doc, b)
         }
+        (DialogAction::OpenOutside(path), Outcome::Chosen(0)) => {
+            crate::place_jobs::open_remote(app, path, true);
+        }
+        (DialogAction::RemoteChange { doc, seen, on_save }, Outcome::Chosen(b)) => {
+            crate::place_jobs::answer_change(app, &doc, seen, on_save, b)
+        }
+        (DialogAction::RemoteReplace { doc, target, seen }, Outcome::Chosen(0)) => {
+            crate::place_jobs::answer_replace(app, &doc, target, seen)
+        }
         (DialogAction::NewKind { dir }, Outcome::Chosen(b)) => {
             super::explorer::prompt_new_in(app, dir, b == 1);
         }
@@ -171,8 +216,8 @@ pub fn answer(app: &mut App, dialog: Dialog, outcome: Outcome) {
         (DialogAction::CloseTerminal(pid), Outcome::Chosen(0)) => {
             super::terminal::answer_close(app, pid);
         }
-        (DialogAction::CloseAiSession(pid), Outcome::Chosen(0)) => {
-            crate::ai::answer_close(app, pid)
+        (DialogAction::CloseAiSession { serial, pid }, Outcome::Chosen(0)) => {
+            crate::ai::answer_close(app, serial, pid)
         }
         (DialogAction::AiRevert { session, rel, seen }, Outcome::Chosen(0)) => {
             crate::ai::review::answer_revert(app, session, &rel, &seen);
@@ -191,6 +236,10 @@ pub fn answer(app: &mut App, dialog: Dialog, outcome: Outcome) {
         (DialogAction::OpenWorkspace(ws), Outcome::Chosen(b)) => app.answer_open_workspace(*ws, b),
         (DialogAction::OpenWorkspaceSessions(ws), Outcome::Chosen(0)) => {
             app.open_workspace_closing_sessions(*ws)
+        }
+        (DialogAction::ReplaceNested(new), Outcome::Chosen(0)) => app.answer_replace_nested(new),
+        (DialogAction::ReplaceNestedUnsaved(new), Outcome::Chosen(b)) => {
+            app.answer_replace_nested_unsaved(new, b)
         }
         _ => {}
     }

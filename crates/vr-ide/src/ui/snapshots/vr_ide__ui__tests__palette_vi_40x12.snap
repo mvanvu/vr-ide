@@ -1,0 +1,16 @@
+---
+source: crates/vr-ide/src/ui/mod.rs
+expression: t.backend()
+---
+" /home/user/DEV/shop                    "
+" v┌ Bảng lệnh ───────────────────────┐  "
+" T│>                                 │  "
+"  │ AI: Đổi tên phiên…  ai.rename    │  "
+" C│ AI: Đóng phiên  ai.close         │% "
+" R│ AI: Giảm chiều rộng khung        │% "
+" D│ AI: Giữ thay đổi  ai.keep     f5 │% "
+" c│ ──────────────────────────────── │  "
+" f│                                  │  "
+" c│                                  │  "
+" c└──────────────────────────────────┘  "
+" /home/user/DEV/shop                    "

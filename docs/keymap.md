@@ -1,11 +1,13 @@
 # Keymap
 
-vr-ide has its own key set (USER-5, keyset v2 D261): one key per command, and every key is one
-that a terminal without the kitty keyboard protocol can send and that GNOME Terminal and the GNOME
-desktop leave alone: `ctrl` with a letter, or an F key alone, with `ctrl` or with `shift`. No
-default key uses `alt` or `ctrl+shift`. The user approved two exceptions: the built-in `space`
-prefix of read mode (below) and `ctrl+h` (byte 0x08; GNOME Terminal's Backspace sends 0x7f, so the
-two stay apart). The list below comes from `crates/vr-config/defaults/keymap.toml` (keys) and
+vr-ide has its own key set (USER-5, keyset v2 D261): one key per command, and no default uses
+`alt`. vr-ide's own window is the key reference: a default is any chord the window receives, so
+the set includes `ctrl+shift+f`, `ctrl+shift+r`, `ctrl+shift+s` and `ctrl+i`, which a terminal
+without the kitty keyboard protocol cannot send (it sends `ctrl+i` as `tab`; see [Keys in the
+window](#keys-in-the-window)). In `--tui` there, a startup notice lists those keys and the palette
+(`f1`) runs their commands. All other defaults are `ctrl` with a letter, or an F key alone, with
+`ctrl` or with `shift`. The exceptions are the built-in `space space` of read mode (below) and `ctrl+h`
+(byte 0x08; GNOME Terminal's Backspace sends 0x7f, so the two stay apart). The list below comes from `crates/vr-config/defaults/keymap.toml` (keys) and
 `crates/vr-ide/src/commands/registry.rs` (command names and titles). The palette (`f1`) lists
 every command with its key.
 Slash commands (type `/` in the palette) are listed in [commands.md](commands.md).
@@ -15,24 +17,24 @@ Slash commands (type `/` in the palette) are listed in [commands.md](commands.md
 A file opens in **read mode** (normal mode): everything that does not change the text works
 (move, select, copy, find, save, go to line, palette); typing and every text-changing key or
 command (enter, backspace, delete, paste, cut, undo, redo, indent, line operations, replace in the
-file) does nothing and shows the hint "Read mode: space i to edit". A tab is back in read mode
+file) does nothing and shows the hint "Read mode: ctrl+i to edit" (in `--tui` without the kitty protocol: "Read mode: f1 → Enter Edit Mode to edit"). A tab is back in read mode
 whenever the editor gets the keys on it again (tab switch, back from the explorer or the find box, a
 dialog, or a palette closed without running a command). The status bar shows `READ` or `EDIT`.
 Project replace and reloads from disk still update open files in either mode.
 
 | Mode | Key | Does |
 |---|---|---|
-| Read | `space` `i` | enter edit mode |
-| Read | `space` `space` | open the command palette (like `f1`) |
-| Read | `space` + any other key | shows the hint "space i: edit · space space: commands" and nothing else |
+| Read | `ctrl+i` | enter edit mode (a keymap binding, `editor.edit_mode`) |
+| Read | `space` `space` | open Go to File (like `ctrl+p`) |
+| Read | `space` + any other key | shows the hint "space space: go to file" and nothing else |
 | Read | `tab` | focus the next part: editor → explorer → terminal → AI panel (each when shown) → editor; the find box is not in the cycle (`ctrl+f` reaches it, it keeps `tab` for its fields) |
 | Edit | characters, `enter`, `backspace`, `delete` | edit the text |
 | Edit | `tab` / `shift+tab` | indent / outdent |
 | Edit | `esc` | back to read mode |
 
-A single `space` in read mode waits for the second key. The `space` keys are built in, not keymap
-entries (a keymap binding is always one key). `ctrl+i` is not an edit key: without the kitty
-protocol the terminal sends it as `tab`. From the explorer `tab` also moves the focus on; a focused
+A single `space` in read mode waits for the second key. `space space` is built in, not a keymap
+entry (a keymap binding is always one key). Without the kitty protocol a terminal sends `ctrl+i`
+as `tab`, so `--tui` there enters edit mode from the palette (Enter Edit Mode). From the explorer `tab` also moves the focus on; a focused
 terminal keeps `tab` for its program (``ctrl+` `` hides the panel; a click on the editor gives the
 keys back with the panel shown).
 
@@ -44,11 +46,12 @@ keys back with the panel shown).
 |---|---|---|
 | `app.palette` | Command Palette | `f1` |
 | `app.quit` | Quit | `ctrl+q` |
-| `file.goto` | Go to File | `ctrl+p` |
+| `file.goto` | Go to File | `ctrl+p` (read mode: `space` `space` too) |
 | `file.open` | Open File | `ctrl+o` |
 | `file.save` | Save | `ctrl+s` |
-| `file.close` | Close File | `ctrl+w` |
-| `explorer.new_file` | Explorer: New File | `ctrl+n` (creates the file on disk; there are no untitled buffers; in the explorer see below) |
+| `file.save_as` | Save As | `ctrl+shift+s` |
+| `file.close` | Close File | `ctrl+w` (closes the active file tab; a focused terminal closes itself instead, an AI session gets the key) |
+| `explorer.new_file` | Explorer: New File | `ctrl+n` (creates the file on disk; there are no untitled buffers; in the active file's folder, else the explorer's selected folder, else the active workspace folder; in the explorer see below; a focused terminal opens a new terminal) |
 | `tab.next` | Next Tab | `f9` |
 | `tab.prev` | Previous Tab | `shift+f9` |
 | `explorer.toggle_focus` | Explorer: Toggle and Focus | `ctrl+e` (hidden: shows the explorer and focuses it; shown: hides it and the editor gets the keys) |
@@ -56,7 +59,8 @@ keys back with the panel shown).
 | `explorer.reveal` | Explorer: Reveal Active File | `ctrl+k` |
 | `explorer.toggle_hidden` | Explorer: Toggle Hidden Files | `ctrl+h` |
 | `explorer.toggle_ignored` | Explorer: Toggle Ignored Files | `ctrl+f6` |
-| `search.replace_project` | Replace in Project | `ctrl+r` (outside the editor, e.g. in the find box on the project; in the editor `ctrl+r` is the replace of the find box's scope) |
+| `search.workspace_folder` | Search in Workspace Folder | `ctrl+shift+f` (the find box in Project scope limited to the active workspace folder: the root of the active file, else of the explorer's selected row; every folder when neither is in one; with no folder open it says to add one) |
+| `search.replace_workspace_folder` | Replace in Workspace Folder | `ctrl+shift+r` (the same with the replace row) |
 | `terminal.toggle` | Terminal: Toggle Terminal | ``ctrl+` `` (see below) |
 | `terminal.hide` | Terminal: Hide Terminal | `shift+f12` |
 | `terminal.next` | Terminal: Focus Next Terminal | `f8` |
@@ -68,6 +72,7 @@ keys back with the panel shown).
 | `terminal.new` | Terminal: New Terminal | `ctrl+n` in a focused terminal only (`[terminal]`; not in the palette) |
 | `terminal.close` | Terminal: Close Terminal | `ctrl+w` in a focused terminal only (`[terminal]`; not in the palette; asks first while a program runs) |
 | `focus.editor` | Focus Editor | `f3` (the editor gets the keys; the panels stay shown; not taken from a focused terminal: mc's F3) |
+| `workspace.add_workspace` | Workspace: Add Workspace… | `shift+f1` (the in-IDE folder picker; the folder opens as the workspace, like `/ws open`, with its questions; the welcome screen's `+ Add workspace` button runs it too) |
 | `ai.toggle` | AI: Show / Hide Panel | `f12` (hidden: shows the AI panel with the keys, on the session that needs you when one does; shown elsewhere: gives it the keys; focused: hides it, the agents keep running) |
 | `ai.new` | AI: New Session… | `ctrl+f12` (the session picker in a new tab of the panel) |
 | `ai.next` | AI: Next Session | `f7` |
@@ -77,6 +82,7 @@ keys back with the panel shown).
 | `ai.revert` | AI: Revert Change | `shift+f5` (same places: asks, then writes the earlier version back; a created file goes to the trash) |
 | `ai.rename` | AI: Rename Session… | (palette; opens `/ai rename `) |
 | `ai.close` | AI: Close Session | (palette, or the tab's `x`; asks "Close session?" first while the agent runs) |
+| `ai.start_team` | AI: Start Team | (palette, or `/team [@account]`; claude with the team built into vr-ide, `--plugin-dir` on a verified copy and `/vr-team:dev-team` as the first prompt of a new conversation) |
 
 On the right the panel takes the editor's full height under the tab bar and
 `terminal_width_percent` (40 % by default, at least 20 columns) of the editor column; drag the
@@ -87,6 +93,7 @@ under 60 columns wide the panel is shown at the bottom.
 
 | Command | Title | Key |
 |---|---|---|
+| `editor.edit_mode` | Enter Edit Mode | `ctrl+i` (enters edit mode; `--tui` without the kitty protocol runs it from the palette) |
 | `edit.undo` | Undo | `ctrl+z` |
 | `edit.redo` | Redo | `ctrl+y` |
 | `edit.copy` | Copy | `ctrl+c` |
@@ -104,7 +111,7 @@ under 60 columns wide the panel is shown at the bottom.
 | `find.open` | Find | `ctrl+f` (opens the find box on the file, on the project when no file is open; in the box it switches the scope File ↔ Project, see [The find box](#the-find-box)) |
 | `find.next` | Find Next | `f4` (next match; in Project scope the next result) |
 | `find.prev` | Find Previous | `shift+f4` (previous match or result) |
-| `find.replace_open` | Replace | `ctrl+r` (the replace row of the box in its scope: File scope switches the tab to edit mode and `enter` in the replace field asks Replace: One / All / Cancel; Project scope, or no file open, is the project replace) |
+| `find.replace_open` | Replace | `ctrl+r` (the replace row of the box in its scope: File scope switches the tab to edit mode and `enter` in the replace field asks Replace: One / All / Cancel; Project scope, or no file open, is the project replace; it works in the box on the project too) |
 
 ### `[explorer]`
 
@@ -180,10 +187,10 @@ A `ctrl+space` binding you add to `[terminal]` wins over the NUL rule.
 
 | Command | Title |
 |---|---|
-| `file.save_as` | Save As |
 | `file.reload` | Reload File from Disk |
 | `file.save_overwrite` | Save (overwrite) |
-| `search.project` | Search in Project (the find box in Project scope) |
+| `search.project` | Search in Project (the find box in Project scope; `ctrl+f` twice does the same) |
+| `search.replace_project` | Replace in Project (every folder, with the replace row) |
 | `search.next_result` | Search: Next Result |
 | `search.prev_result` | Search: Previous Result |
 | `find.replace_one` | Replace One |
@@ -193,7 +200,6 @@ A `ctrl+space` binding you add to `[terminal]` wins over the NUL rule.
 | `explorer.move` | Explorer: Move |
 | `edit.indent` | Indent (`tab` in edit mode) |
 | `focus.cycle` | Focus Next Part (`tab` in read mode) |
-| `editor.edit_mode` | Enter Edit Mode (`space i` in read mode) |
 | `workspace.add_folder` | Workspace: Add Folder… (opens `/ws add `) |
 | `ssh.connect` | SSH: Connect to Host (opens `/ssh `: open sessions, recent lines, `~/.ssh/config` hosts) |
 | `workspace.remove_folder` | Workspace: Remove Folder (the root row under the explorer cursor, else `/ws remove `; also on a root row's right-click menu as "Remove Folder from Workspace"; files on disk are never touched) |
@@ -253,6 +259,9 @@ Typing and cursor movement are built in and not listed in `keymap.toml`.
 | Terminal | Every key goes to the program except ``ctrl+` ``, `f1`, `ctrl+f7`, `ctrl+f8`, `ctrl+f9`, `ctrl+n` (new terminal), `ctrl+w` (close this terminal), `f12`, `ctrl+f12` and these: `shift+pageup`/`shift+pagedown` scroll back (main screen only; a key sent to the program or a paste returns to the bottom, new output keeps the view); `ctrl+shift+v` pastes the clipboard (bracketed when the program asked for it). After the program exits, `enter` starts a new shell in the tab (an SSH tab connects to the same target again) and `ctrl+w` closes it. Mouse: drag selects and copies, the wheel scrolls back (programs that ask for the mouse get it; hold `shift` to select anyway), a click on a tab switches to it, dragging a tab along the bar moves it there (past the last tab shown, onto `+N`, it moves on one place per cell; at the bar's left edge, past the first tab shown, it moves toward the front the same way), on its `x` closes it (asks "Close terminal?" first while a program other than the shell runs in it; Cancel is the default), on the `+` opens a new terminal, dragging the rest of the tab bar (at the bottom) or the separator (on the right) resizes the panel |
 | AI changes list (`f6`) | `up`/`down` move; `enter` opens the selected file as a diff tab in the editor (the list keeps the keys), or hides the "may be incomplete" line; `f5` keeps and `shift+f5` reverts the selected file; `escape` or `f6` closes the list. Other keys do nothing (they are not typed into the agent). Mouse: a click on `±N` in the tab bar opens the list, a click on a row opens its diff, a click on the session below gives it the keys back. |
 | AI session picker | `up`/`down` move over the starts (tool headers are skipped); `enter` starts the selected one, or, for a tool that can pick up an earlier conversation (`continue_args` / `resume_args` in `ai_tools`), shows New / Continue last / Choose earlier first (Choose earlier opens the tool's own list in the tab); `esc` steps back (the empty state: hides the panel). A click on a row starts it |
+| AI folder step | After the tool, when the workspace does not have exactly one folder: `up`/`down` move over the workspace folders and `+ Add folder…`; `enter` or a click picks (a folder goes on to New / Continue last / Choose earlier for a tool that has them; `+ Add folder…` opens the folder picker); `esc` steps back. From `/ai <tool>` the folder starts a New session at once |
+| AI tab menu | Opened by a right click on a session's tab: `up`/`down`/`home`/`end` move over the rows that can be chosen (usage lines and the current account cannot), `enter` or a left click chooses (another account, `Remove account…`, `Rename…`, `Close`), `esc` or a click outside closes it; any other key closes it and does its usual job |
+| Folder picker | A popup (Add workspace, `+ Add folder…`) that takes every key and click: `up`/`down`/`pageup`/`pagedown` and the wheel move; `enter` or a double click goes into the folder (or to the typed path); `backspace` on an empty input goes up; typing filters (a text with `/`, or `~`, is a path); `ctrl+o` or `[Open this folder]` picks the folder shown (or the typed path); `ctrl+t` or `[ ] hidden` shows hidden folders; `esc` or `[Cancel]` cancels |
 | AI session | Like a terminal: every key but the `[ai]` ones goes to the agent; `shift+pageup`/`shift+pagedown` scroll back; `ctrl+shift+v` pastes. After the agent exits, `enter` starts it again in the tab with its continue arguments. Mouse: as in a terminal; a click on a tab switches to it, on its `x` closes it, on the `+` opens the picker; dragging the separator resizes the panel |
 | Find box, Project scope | `tab`/`shift+tab` switch field; `enter` in the search field searches, in the replace field shows the replace preview, on a result opens it (read mode; the box stays open), and on a shown preview confirms the replace; `down` moves into the results; `up`/`down`/`pageup`/`pagedown`/`home`/`end` move in the list; `space` checks or unchecks a replace preview row; `esc` closes a preview (cancels a running replace), otherwise closes the box and returns to read mode |
 
@@ -319,11 +328,11 @@ Key spelling:
   (likewise `ctrl+?` is `ctrl+shift+/`, `alt+!` is `alt+shift+1`). The same name is used by the
   terminal and the window. Without `ctrl` or `alt` the typed character is unchanged.
 - A binding is one key; a key with a space in it (`"ctrl+x s"`) is reported as an invalid key and
-  skipped (read mode's `space i` / `space space` are built in, not bindings).
+  skipped (read mode's `space space` is built in, not a binding).
 - Quotes around a key are optional when it is a plain word (`f2 = "explorer.rename"`).
 
 An unknown command name or an invalid key is reported in a startup notice; the rest of the file
-still applies. The default keys all work in a terminal without the kitty protocol (the window has
-no such limit). If your own
-keymap binds a key such a terminal cannot send (for example `ctrl+shift+p`), vr-ide lists it in a
-startup notice (unless the command has another key that works), and `f1` opens the palette.
+still applies. Every default key works in the window. A terminal without the kitty protocol cannot
+send `ctrl+shift+f`, `ctrl+shift+r`, `ctrl+shift+s` and `ctrl+i`; a key the keymap binds that such a
+terminal cannot send (these four, or for example `ctrl+shift+p`) is listed in a startup notice
+(unless the command has another key that works), and `f1` opens the palette.

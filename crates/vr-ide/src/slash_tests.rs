@@ -96,6 +96,8 @@ fn registry_has_the_phase_1_commands_once() {
         "keymap",
         "keys",
         "ssh",
+        // T4a.
+        "team",
     ];
     let names: Vec<&str> = SLASH_COMMANDS.iter().map(|c| c.name).collect();
     for w in want {
@@ -107,39 +109,48 @@ fn registry_has_the_phase_1_commands_once() {
 
 #[test]
 fn parse_finds_the_command_and_its_argument() {
-    let (c, a) = parse("/run  echo hi ").unwrap();
+    let (c, a) = parse(crate::i18n::Lang::En, "/run  echo hi ").unwrap();
     assert_eq!((c.name, a.as_str()), ("run", "echo hi"));
-    let (c, a) = parse("/ws add ../x").unwrap();
+    let (c, a) = parse(crate::i18n::Lang::En, "/ws add ../x").unwrap();
     assert_eq!((c.name, a.as_str()), ("ws add", "../x"));
-    let (c, a) = parse("/q!").unwrap();
+    let (c, a) = parse(crate::i18n::Lang::En, "/q!").unwrap();
     assert_eq!((c.name, a.as_str()), ("q!", ""));
-    let (c, _) = parse("/q").unwrap();
+    let (c, _) = parse(crate::i18n::Lang::En, "/q").unwrap();
     assert_eq!(c.name, "q");
-    let (c, a) = parse("/theme dracula").unwrap();
+    let (c, a) = parse(crate::i18n::Lang::En, "/theme dracula").unwrap();
     assert_eq!((c.name, a.as_str()), ("theme", "dracula"));
 }
 
 #[test]
 fn parse_reports_bad_commands_and_arguments() {
     assert_eq!(
-        parse("/nope").unwrap_err(),
+        parse(crate::i18n::Lang::En, "/nope").unwrap_err(),
         "unknown command /nope (/help lists them)"
     );
     assert_eq!(
-        parse("/term").unwrap_err(),
+        parse(crate::i18n::Lang::En, "/term").unwrap_err(),
         "unknown command /term (/help lists them)"
     );
     assert_eq!(
-        parse("/reload now").unwrap_err(),
+        parse(crate::i18n::Lang::En, "/reload now").unwrap_err(),
         "/reload takes no argument"
     );
-    assert_eq!(parse("/run").unwrap_err(), "/run needs <command>");
-    assert_eq!(parse("/ws add   ").unwrap_err(), "/ws add needs <folder>");
     assert_eq!(
-        parse("/theme pink").unwrap_err(),
+        parse(crate::i18n::Lang::En, "/run").unwrap_err(),
+        "/run needs <command>"
+    );
+    assert_eq!(
+        parse(crate::i18n::Lang::En, "/ws add   ").unwrap_err(),
+        "/ws add needs <folder>"
+    );
+    assert_eq!(
+        parse(crate::i18n::Lang::En, "/theme pink").unwrap_err(),
         "/theme: pink is not one of synthwave, dracula, dark, light"
     );
-    assert_eq!(parse("/").unwrap_err(), "type a command (/help lists them)");
+    assert_eq!(
+        parse(crate::i18n::Lang::En, "/").unwrap_err(),
+        "type a command (/help lists them)"
+    );
 }
 
 // ---- the window ---------------------------------------------------------------------------
@@ -155,7 +166,10 @@ fn slash_lists_matching_commands_with_arguments_and_descriptions() {
     assert_eq!(p.items[0].detail, SLASH_COMMANDS[0].description);
     assert!(p.items.iter().all(|i| i.keys.is_empty()));
     typ(&mut app, "te");
-    assert_eq!(titles(&app), ["/term right", "/term bottom",]);
+    assert_eq!(
+        titles(&app),
+        ["/term right", "/term bottom", "/team [@account]"]
+    );
     typ(&mut app, "rm b");
     assert_eq!(titles(&app), ["/term bottom"]);
 }
@@ -210,12 +224,13 @@ fn esc_closes_the_window_and_returns_to_read_mode() {
     assert!(!app.edit_mode(), "Esc returns in read (normal) mode");
 }
 
+/// D29: space space is Go to File now; the slash commands window is the palette key (f1).
 #[test]
-fn space_space_opens_the_window_for_slash_commands() {
+fn the_palette_key_opens_the_window_for_slash_commands() {
     let (_d, _p, mut app, _) = app_with_file("a\n");
     key(&mut app, KeyCode::Esc);
     assert!(!app.edit_mode());
-    typ(&mut app, "  ");
+    crate::app_tests::press(&mut app, "f1");
     assert_eq!(app.focus, Focus::Palette);
     typ(&mut app, "/theme dracula");
     key(&mut app, KeyCode::Enter);
@@ -442,7 +457,9 @@ fn removed_commands_are_unknown_and_change_nothing() {
     use_sh(&mut app);
     for gone in ["/wrap", "/term new", "/term close"] {
         assert!(
-            parse(gone).unwrap_err().starts_with("unknown command"),
+            parse(crate::i18n::Lang::En, gone)
+                .unwrap_err()
+                .starts_with("unknown command"),
             "{gone}"
         );
         slash(&mut app, gone);
@@ -875,6 +892,22 @@ fn ws_open_a_folder_replaces_the_workspace_with_it() {
 }
 
 #[test]
+fn ws_open_refuses_the_accounts_folder_and_what_is_under_it() {
+    let (d, mut app) = ws_app();
+    let state = d.path().join("state");
+    let accounts = crate::ai::accounts::accounts_dir(&state);
+    std::fs::create_dir_all(accounts.join("work")).unwrap();
+    app.ai.state_dir = Some(state);
+    for target in [accounts.clone(), accounts.join("work")] {
+        let before = root_paths(&app);
+        set_input_and_enter(&mut app, &format!("/ws open {}", target.display()));
+        let e = error(&app).unwrap_or_default();
+        assert!(e.contains("private folder"), "{e:?}");
+        assert_eq!(root_paths(&app), before, "{target:?} was opened");
+    }
+}
+
+#[test]
 fn ws_open_still_opens_a_workspace_file_after_a_folder() {
     let (d, mut app) = ws_app();
     app.add_root(&d.path().join("other")).unwrap();
@@ -928,7 +961,7 @@ fn ws_open_a_folder_asks_about_unsaved_files_first() {
     std::fs::write(d.path().join("main/a.txt"), "a\n").unwrap();
     app.recovery_dir = Some(d.path().join("recovery"));
     app.open_path(&d.path().join("main/a.txt")).unwrap();
-    crate::app_tests::space_i(&mut app);
+    crate::app_tests::ctrl_i(&mut app);
     typ(&mut app, "x");
     key(&mut app, KeyCode::Esc);
     let before = root_paths(&app);

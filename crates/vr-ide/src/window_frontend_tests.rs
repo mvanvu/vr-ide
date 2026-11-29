@@ -293,6 +293,25 @@ fn the_palette_follows_the_theme() {
     }
     assert_eq!(palette_for("dark"), Palette::default());
     assert_eq!(palette_for("light").background, rgb(0xff, 0xff, 0xff));
+    // AC-10: the panels of dark / light use `Reset` like the editor, so the window draws them in
+    // `palette_for`, and the text, selection and ANSI colours read on that palette.
+    for name in ["dark", "light"] {
+        use crate::theme::{contrast, indexed_rgb, to_rgb};
+        use ratatui::style::Color;
+        let (p, t) = (palette_for(name), crate::theme::Theme::named(name).unwrap());
+        assert_eq!((t.terminal_bg, t.terminal_fg), (Color::Reset, Color::Reset));
+        let split = |c: u32| ((c >> 16) as u8, (c >> 8) as u8, c as u8);
+        let (fg, bg) = (split(p.foreground), split(p.background));
+        assert!(contrast(fg, bg) >= 4.5, "{name}: text");
+        let sel = to_rgb(t.terminal_selection).expect("selection rgb");
+        assert!(contrast(fg, sel) >= 3.0, "{name}: text on selection");
+        for (i, c) in t.ansi_palette().unwrap().colors.iter().enumerate() {
+            let Color::Indexed(n) = c else {
+                panic!("{name}: ANSI {i} is {c:?}");
+            };
+            assert!(contrast(indexed_rgb(*n), bg) >= 3.0, "{name}: ANSI {i}");
+        }
+    }
     let dracula = crate::theme::Theme::named("dracula").unwrap();
     if let Some(ratatui::style::Color::Rgb(r, g, b)) = dracula.text.bg {
         assert_eq!(palette_for("dracula").background, rgb(r, g, b));
@@ -465,7 +484,10 @@ fn sigterm_ends_the_process_once_recovery_is_written_after_the_window() {
     );
 }
 
-/// FR-1 C1: ctrl+c in the launching shell (SIGINT) takes the same quit path as SIGTERM.
+/// SIGINT (`kill -INT`, or ctrl+c under `--foreground`) takes the same quit path as SIGTERM.
+/// D95 replaced FR-1 C1: a window started from a shell has left that terminal, so the shell's
+/// ctrl+c never reaches it
+/// (`detach_tests::the_shown_window_runs_on_in_its_own_session_off_the_terminal`).
 #[cfg(unix)]
 #[test]
 fn sigint_takes_the_quit_path_and_ends_only_after_recovery() {
@@ -476,7 +498,7 @@ fn sigint_takes_the_quit_path_and_ends_only_after_recovery() {
     );
 }
 
-/// FR-1 C1: closing the launching terminal (SIGHUP) leaves the window as it is (no question, no
+/// SIGHUP (a `--foreground` launching terminal closed) leaves the window as it is (no question, no
 /// quit); after the window it ends the process only once recovery is written.
 #[cfg(unix)]
 #[test]

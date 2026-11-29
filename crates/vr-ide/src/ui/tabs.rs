@@ -35,7 +35,7 @@ fn label<'a>(app: &'a App, i: usize, theme: &Theme) -> Vec<Span<'a>> {
             .path
             .as_deref()
             .and_then(|p| p.file_name())
-            .map_or_else(|| "untitled".into(), |n| n.to_string_lossy()),
+            .map_or_else(|| app.t("file.untitled").into(), |n| n.to_string_lossy()),
     };
     let mut spans = vec![Span::styled(format!(" {name}"), base)];
     if doc.is_modified() {
@@ -43,9 +43,10 @@ fn label<'a>(app: &'a App, i: usize, theme: &Theme) -> Vec<Span<'a>> {
     }
     match doc.disk_state {
         DiskState::ChangedOnDisk => spans.push(Span::styled(" !", base.patch(theme.tab_warning))),
-        DiskState::DeletedOnDisk => {
-            spans.push(Span::styled(" (deleted)", base.patch(theme.tab_warning)))
-        }
+        DiskState::DeletedOnDisk => spans.push(Span::styled(
+            app.t("tabs.deleted"),
+            base.patch(theme.tab_warning),
+        )),
         DiskState::InSync => {}
     }
     // The close button: dim on inactive tabs like the terminal tabs' 'x'.

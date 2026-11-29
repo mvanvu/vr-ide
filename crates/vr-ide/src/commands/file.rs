@@ -57,18 +57,24 @@ pub enum SaveOutcome {
     Prompted,
     /// An error notice was shown.
     Failed,
+    /// A remote save still runs on a place job; its answer comes later (R23).
+    Pending,
 }
 
 /// Saves document `i` through `Document::save`. A file changed on disk is never replaced
 /// here: the external-change prompt opens and the user decides (D64).
 pub fn save_doc(app: &mut App, i: usize) -> SaveOutcome {
+    // A remote window saves on a place job, through the server (R23).
+    if app.is_remote() {
+        return crate::place_jobs::save_remote(app, i, crate::place_jobs::AfterSave::Nothing);
+    }
     let Some(doc) = app.docs.get(i) else {
         return SaveOutcome::Failed;
     };
-    let name = doc
-        .path
-        .as_deref()
-        .map_or_else(|| "untitled".to_string(), |p| app.display_path(p));
+    let name = doc.path.as_deref().map_or_else(
+        || app.t("file.untitled").to_string(),
+        |p| app.display_path(p),
+    );
     let path = app.docs[i].path.clone();
     own_save(app, path.as_deref(), true);
     let doc = &mut app.docs[i];
@@ -92,11 +98,17 @@ pub fn save_doc(app: &mut App, i: usize) -> SaveOutcome {
             SaveOutcome::Prompted
         }
         Err(DocError::NoPath) => {
-            app.error(format!("{name}: has no file name; use Save As"));
+            app.error(app.tf("file.no_name", &[("name", &name)]));
             SaveOutcome::Failed
         }
         Err(e) => {
-            app.error(format!("Save: {name}: {e}"));
+            app.error(app.tf(
+                "file.save_failed",
+                &[
+                    ("name", &name),
+                    ("error", &crate::i18n::doc_error(app.lang(), &e)),
+                ],
+            ));
             SaveOutcome::Failed
         }
     }
@@ -112,9 +124,9 @@ fn own_save(app: &App, path: Option<&Path>, begins: bool) {
 
 fn hard_link_notice(app: &mut App, name: &str, saved: vr_core::Saved) {
     if saved.other_hard_links > 0 {
-        app.warn(format!(
-            "{name} had {} other hard link(s); they keep the old content",
-            saved.other_hard_links
+        app.warn(app.tf(
+            "file.hard_links",
+            &[("name", &name), ("n", &saved.other_hard_links)],
         ));
     }
 }
@@ -137,8 +149,12 @@ fn prompt_external_change_with(app: &mut App, i: usize, on_save: bool, error: Op
         Ok(v) => (Some(v), None),
         Err(e) => (
             None,
-            Some(format!(
-                "{name}: {e}. Keep mine writes nothing until the file can be read."
+            Some(app.tf(
+                "file.unreadable",
+                &[
+                    ("name", &name),
+                    ("error", &crate::i18n::doc_error(app.lang(), &e)),
+                ],
             )),
         ),
     };
@@ -147,27 +163,23 @@ fn prompt_external_change_with(app: &mut App, i: usize, on_save: bool, error: Op
     }
     let (message, buttons, default): (String, &[&str], usize) = if on_save {
         (
-            format!(
-                "{name} changed on disk since it was opened or saved. Keep mine replaces that \
-                 version with yours; Reload takes the disk version (yours goes to the \
-                 recovery folder first)."
-            ),
-            &[KEEP_MINE, RELOAD, CANCEL],
+            app.tf("file.changed_on_save", &[("name", &name)]),
+            &[
+                app.t("dialog.keep_mine"),
+                app.t("dialog.reload"),
+                app.t("dialog.cancel"),
+            ],
             2,
         )
     } else {
         (
-            format!(
-                "{name} changed on disk and you have unsaved changes. Reload takes the disk \
-                 version (yours goes to the recovery folder first); Keep mine keeps your \
-                 text, and saving asks again before replacing the file."
-            ),
-            &[RELOAD, KEEP_MINE],
+            app.tf("file.changed_unsaved", &[("name", &name)]),
+            &[app.t("dialog.reload"), app.t("dialog.keep_mine")],
             1,
         )
     };
     let message = with_errors(message, [error, unread]);
-    let mut dialog = ConfirmDialog::new("File Changed on Disk", message, buttons);
+    let mut dialog = ConfirmDialog::new(app.t("file.changed_title"), message, buttons);
     dialog.selected = default;
     app.open_dialog(
         DialogWidget::Confirm(dialog),
@@ -198,8 +210,8 @@ fn save_as(app: &mut App, args: CmdArgs) -> CmdResult {
         let name = app.active_name();
         app.open_dialog(
             DialogWidget::Prompt(PromptDialog::new(
-                "Save As",
-                "File name (relative to the project folder)",
+                app.t("file.save_as_title"),
+                app.t("file.save_as_label"),
                 &name,
             )),
             DialogAction::SaveAs(DocRef::of(app, app.active)),
@@ -211,11 +223,18 @@ fn save_as(app: &mut App, args: CmdArgs) -> CmdResult {
         save_doc(app, app.active);
         return Ok(());
     }
+    if app.is_remote() {
+        crate::place_jobs::save_as_confirmed(app, app.active, target);
+        return Ok(());
+    }
     match save_as_doc(app, app.active, &target, None) {
         Ok(()) => Ok(()),
         Err(SaveAsError::Changed) => Err(anyhow::anyhow!(
-            "{} changed on disk while saving; nothing was replaced",
-            app.display_path(&target)
+            "{}",
+            app.tf(
+                "file.changed_while_saving",
+                &[("name", &app.display_path(&target))]
+            )
         )),
         Err(SaveAsError::Failed(e)) => Err(anyhow::Error::msg(e)),
     }
@@ -231,14 +250,17 @@ pub fn answer_save_as(app: &mut App, widget: DialogWidget, doc: DocRef, text: &s
         reopen_with_error(app, w, DialogAction::SaveAs(doc.clone()), e);
     };
     if text.trim().is_empty() {
-        return retry(app, widget, "type a file name".to_string());
+        return retry(app, widget, app.t("file.type_name").to_string());
     }
     let target = app.resolve(std::path::Path::new(text.trim()));
+    if app.is_remote() {
+        return crate::place_jobs::save_as_remote(app, widget, doc, i, target);
+    }
     if target.is_dir() {
         return retry(
             app,
             widget,
-            format!("{} is a folder", app.display_path(&target)),
+            app.tf("file.is_folder", &[("name", &app.display_path(&target))]),
         );
     }
     // The own path (also spelled differently or reached through a link) is a plain Save:
@@ -263,9 +285,9 @@ pub fn answer_save_as(app: &mut App, widget: DialogWidget, doc: DocRef, text: &s
         Ok(()) => {}
         // Created on disk since the name was typed: ask before replacing it.
         Err(SaveAsError::Changed) => {
-            let msg = format!(
-                "{} was created on disk meanwhile; nothing was replaced",
-                app.display_path(&target)
+            let msg = app.tf(
+                "file.created_meanwhile",
+                &[("name", &app.display_path(&target))],
             );
             app.warn(msg.clone());
             reopen_replace(app, i, target, msg);
@@ -287,16 +309,13 @@ fn open_replace(
 ) {
     let name = app.display_path(&target);
     let message = match seen {
-        Some(_) => format!("{name} already exists. Replace it?"),
-        None => format!(
-            "{name} already exists. Replace writes nothing until the file can be read; \
-             choose it to read the file again."
-        ),
+        Some(_) => app.tf("file.exists_replace", &[("name", &name)]),
+        None => app.tf("file.exists_unreadable", &[("name", &name)]),
     };
     let mut confirm = ConfirmDialog::new(
-        "Replace File",
+        app.t("file.replace_title"),
         with_errors(message, [error]),
-        &[REPLACE, CANCEL],
+        &[app.t("dialog.replace"), app.t("dialog.cancel")],
     );
     confirm.selected = 1;
     app.open_dialog(
@@ -334,13 +353,13 @@ pub fn answer_replace(app: &mut App, doc: &DocRef, target: PathBuf, seen: Option
             app,
             i,
             target,
-            format!("{name}: read again; nothing was replaced"),
+            app.tf("file.read_again", &[("name", &name)]),
         );
     };
     match save_as_doc(app, i, &target, Some(seen)) {
         Ok(()) => {}
         Err(SaveAsError::Changed) => {
-            let msg = format!("{name} changed on disk; nothing was replaced");
+            let msg = app.tf("file.changed_nothing_replaced", &[("name", &name)]);
             app.warn(msg.clone());
             reopen_replace(app, i, target, msg);
         }
@@ -349,7 +368,7 @@ pub fn answer_replace(app: &mut App, doc: &DocRef, target: PathBuf, seen: Option
 }
 
 /// `message` with the non-empty `errors` in front (each on its own line).
-fn with_errors<const N: usize>(message: String, errors: [Option<String>; N]) -> String {
+pub(crate) fn with_errors<const N: usize>(message: String, errors: [Option<String>; N]) -> String {
     let mut lines: Vec<String> = errors.into_iter().flatten().collect();
     if lines.is_empty() {
         return message;
@@ -408,25 +427,29 @@ fn is_own_path(app: &App, i: usize, target: &Path) -> bool {
     let Some(own) = app.docs.get(i).and_then(|d| d.path.as_deref()) else {
         return false;
     };
+    // A server path is compared as written: canonicalize would ask this disk (SEC-R8).
+    if app.is_remote() {
+        return own == target;
+    }
     own == target || location(own).is_some_and(|l| location(target) == Some(l))
 }
 
 /// Other tabs open on `target` (the same location).
-fn other_tabs_on(app: &App, i: usize, target: &Path) -> Vec<usize> {
+pub(crate) fn other_tabs_on(app: &App, i: usize, target: &Path) -> Vec<usize> {
     (0..app.docs.len())
         .filter(|&j| j != i && is_own_path(app, j, target))
         .collect()
 }
 
 /// Save As must not replace a file whose other tab holds unsaved changes.
-fn check_other_tabs(app: &App, i: usize, target: &Path) -> Result<(), String> {
+pub(crate) fn check_other_tabs(app: &App, i: usize, target: &Path) -> Result<(), String> {
     match other_tabs_on(app, i, target)
         .into_iter()
         .find(|&j| app.docs[j].is_modified())
     {
-        Some(_) => Err(format!(
-            "{} is open with unsaved changes; save or close that tab first",
-            app.display_path(target)
+        Some(_) => Err(app.tf(
+            "file.other_tab_unsaved",
+            &[("name", &app.display_path(target))],
         )),
         None => Ok(()),
     }
@@ -510,13 +533,16 @@ pub fn request_close(app: &mut App, i: usize) {
         .as_deref()
         .map(|p| app.display_path(p))
         .unwrap_or_default();
-    let message =
-        format!("{name} has unsaved changes. Discard keeps a copy in the recovery folder.");
+    let message = app.tf("file.close_unsaved", &[("name", &name)]);
     app.open_dialog(
         DialogWidget::Confirm(ConfirmDialog::new(
-            "Close File",
+            app.t("file.close_title"),
             message,
-            &[SAVE, crate::commands::app::DISCARD, CANCEL],
+            &[
+                app.t("dialog.save"),
+                app.t("dialog.discard"),
+                app.t("dialog.cancel"),
+            ],
         )),
         DialogAction::CloseTab(DocRef::of(app, i)),
     );
@@ -529,6 +555,10 @@ pub fn answer_close(app: &mut App, doc: &DocRef, button: usize) {
         return;
     };
     match button {
+        // The tab closes once the server confirmed the write.
+        0 if app.is_remote() => {
+            crate::place_jobs::save_remote(app, i, crate::place_jobs::AfterSave::Close);
+        }
         0 => {
             if save_doc(app, i) == SaveOutcome::Saved {
                 app.close_doc(i);
@@ -545,7 +575,7 @@ pub fn discard_and_close(app: &mut App, i: usize) {
     match app.keep_discarded(&[i]) {
         Ok(files) => {
             if let Some(f) = files.first() {
-                app.info(format!("unsaved changes kept in {}", f.display()));
+                app.info(app.tf("file.kept_in", &[("path", &f.display())]));
             }
             app.close_doc(i);
         }
@@ -578,7 +608,7 @@ fn open(app: &mut App, args: CmdArgs) -> CmdResult {
 
 pub fn answer_open(app: &mut App, widget: DialogWidget, text: &str) {
     let err = if text.trim().is_empty() {
-        Some("type a file path".to_string())
+        Some(app.t("file.type_path").to_string())
     } else {
         app.open_path(std::path::Path::new(text.trim()))
             .err()
@@ -627,7 +657,7 @@ fn keep_mine(app: &mut App, i: usize, seen: Option<&DiskVersion>) {
         .map(|p| app.display_path(p))
         .unwrap_or_default();
     let Some(seen) = seen else {
-        let msg = format!("{name}: read again; nothing was replaced");
+        let msg = app.tf("file.read_again", &[("name", &name)]);
         return prompt_external_change_with(app, i, true, Some(msg));
     };
     let path = app.docs[i].path.clone();
@@ -651,11 +681,22 @@ fn keep_mine(app: &mut App, i: usize, seen: Option<&DiskVersion>) {
             hard_link_notice(app, &name, saved);
         }
         Err(DocError::ChangedOnDisk) => {
-            let msg = format!("{name} changed again on disk; nothing was replaced");
+            let msg = app.tf("file.changed_again", &[("name", &name)]);
             app.warn(msg.clone());
             prompt_external_change_with(app, i, true, Some(msg));
         }
-        Err(e) => prompt_external_change_with(app, i, true, Some(format!("Save: {name}: {e}"))),
+        Err(e) => prompt_external_change_with(
+            app,
+            i,
+            true,
+            Some(app.tf(
+                "file.save_failed",
+                &[
+                    ("name", &name),
+                    ("error", &crate::i18n::doc_error(app.lang(), &e)),
+                ],
+            )),
+        ),
     }
 }
 
@@ -666,15 +707,18 @@ pub fn reload_doc(app: &mut App, i: usize) {
     match app.keep_discarded(&[i]) {
         Ok(files) => {
             if let Some(f) = files.first() {
-                app.info(format!("unsaved changes kept in {}", f.display()));
+                app.info(app.tf("file.kept_in", &[("path", &f.display())]));
             }
         }
         Err(e) => return app.error(e),
     }
+    if app.is_remote() {
+        return crate::place_jobs::reload_remote(app, i);
+    }
     if let Some(doc) = app.docs.get_mut(i) {
         match doc.reload() {
             Ok(()) => app.syntax.reset(i),
-            Err(e) => app.error(format!("Reload: {e}")),
+            Err(e) => app.error(app.tf("file.reload_failed", &[("error", &e)])),
         }
     }
     app.cursor_moved();
@@ -687,22 +731,23 @@ pub fn prompt_deleted(app: &mut App, i: usize) {
         .as_deref()
         .map(|p| app.display_path(p))
         .unwrap_or_default();
-    let message = format!(
-        "{name} was deleted on disk and you have unsaved changes. Close keeps a copy in the \
-         recovery folder; Keep (or Esc) keeps the tab open and writes nothing."
-    );
+    let message = app.tf("file.deleted", &[("name", &name)]);
     // The prompt opens by itself, so its default writes nothing (D80).
-    let mut dialog = ConfirmDialog::new("File Deleted on Disk", message, &[RECREATE, CLOSE, KEEP]);
+    let mut dialog = ConfirmDialog::new(
+        app.t("file.deleted_title"),
+        message,
+        &[
+            app.t("file.recreate"),
+            app.t("file.close"),
+            app.t("file.keep"),
+        ],
+    );
     dialog.selected = 2;
     app.open_dialog(
         DialogWidget::Confirm(dialog),
         DialogAction::Deleted(DocRef::of(app, i)),
     );
 }
-
-pub const RECREATE: &str = "Save (recreate)";
-pub const CLOSE: &str = "Close";
-pub const KEEP: &str = "Keep";
 
 pub fn answer_deleted(app: &mut App, doc: &DocRef, button: usize) {
     let Some(i) = doc.find(app) else {

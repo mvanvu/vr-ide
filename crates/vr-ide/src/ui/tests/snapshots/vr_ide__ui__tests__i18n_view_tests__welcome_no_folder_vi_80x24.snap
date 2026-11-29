@@ -1,0 +1,28 @@
+---
+source: crates/vr-ide/src/ui/tests/i18n_view_tests.rs
+expression: t.backend()
+---
+"                                                                                "
+"                                        │                                       "
+"  vr-ide v0.1.0                         │ HỆ THỐNG ───────────────────────────  "
+"  Chưa mở thư mục nào                   │ CPU ▃▃▄▂▅▅▅▃▂▅▂▃▂▅▅▃▅▄▄▅▃▅▅▂▃▂▅  37%  "
+"   + Không gian làm việc   shift+f1     │ CORE 0▄ 1▂ 2▅ 3▂ 4▇ 5▃ 6▃ 7▄          "
+"   + Phiên AI              ctrl+f12     │ RAM ████████░░░░░░ 9.4/15.5 GiB  61%  "
+"                                        │ SWP ██░░░░░░░░░░░░  0.3/2.0 GiB  15%  "
+"  BẮT ĐẦU ────────────────────────────  │ DSK ███░░░░░░░░ 120.0/465.8 GiB  26%  "
+"  ctrl+p  Đi tới tệp                    │                  còn trống 345.8 GiB  "
+"  f1      Bảng lệnh                     │ LOAD                  1.42 1.18 0.97  "
+"  ctrl+e  Cây thư mục                   │ UP                             3d 4h  "
+"  ctrl+o  Mở tệp                        │                                       "
+"  ctrl+`  Dòng lệnh                     │ VR-IDE ─────────────────────────────  "
+"  f12     Khung AI                      │ CPU                             1.2%  "
+"  ctrl+q  Thoát                         │ RSS                           48 MiB  "
+"                                        │                                       "
+"                                        │ LỊCH · Thứ Tư 01/01/2025 ───────────  "
+"                                        │  T2   T3   T4   T5   T6   T7   CN     "
+"                                        │  30   31●   1    2    3    4    5     "
+"                                        │ Âm lịch 2/12/2024 · Ngày Canh Ngọ     "
+"                                        │ Tháng Đinh Sửu · Tiết Đông chí        "
+"                                        │ Thiên Lao Hắc Đạo · Xung tuổi Tý      "
+"                                        │ Giờ tốt  Tý Sửu Mão Ngọ Thân Dậu      "
+" Chưa mở thư mục nào                                                            "

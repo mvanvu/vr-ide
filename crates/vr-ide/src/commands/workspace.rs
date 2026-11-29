@@ -1,11 +1,16 @@
 //! Workspace commands of the palette (W-2, spec W): each opens the matching `/ws` slash
 //! command in the F1 window, which holds the path completion, the root and recent-workspace
-//! lists and the checks. None has a default key (keys are the user's choice).
+//! lists and the checks. Only Add Workspace (the welcome screen's button) has a default key.
 
 use super::registry::{CmdArgs, CmdResult, CommandSpec};
 use crate::app::{App, Focus};
 
 pub const COMMANDS: &[CommandSpec] = &[
+    CommandSpec {
+        name: "workspace.add_workspace",
+        title: "Workspace: Add Workspace…",
+        run: add_workspace,
+    },
     CommandSpec {
         name: "workspace.add_folder",
         title: "Workspace: Add Folder…",
@@ -39,6 +44,12 @@ pub fn open_slash(app: &mut App, text: &str) {
     super::slash::set_input(app, text);
 }
 
+/// The welcome screen's Add workspace button and its key (AC-2).
+fn add_workspace(app: &mut App, _: CmdArgs) -> CmdResult {
+    app.add_workspace_action();
+    Ok(())
+}
+
 fn add_folder(app: &mut App, _: CmdArgs) -> CmdResult {
     open_slash(app, "/ws add ");
     Ok(())
@@ -67,11 +78,8 @@ fn remove_folder(app: &mut App, _: CmdArgs) -> CmdResult {
         return Ok(());
     };
     match app.remove_root(id) {
-        Ok(root) => app.info(format!(
-            "workspace: removed {} (nothing on disk was changed)",
-            root.name
-        )),
-        Err(e) => app.warn(e.to_string()),
+        Ok(root) => app.info(app.tf("ws.removed", &[("name", &root.name)])),
+        Err(e) => app.warn(e.message(app.lang())),
     }
     Ok(())
 }

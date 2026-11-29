@@ -14,8 +14,8 @@ The list shows the matching slash commands with their arguments and a short desc
   `ai_tools`) followed by its words `usage`, `autoswitch` and `rename`, and `on` / `off` after
   `/ai autoswitch`; the theme names, the workspace folders of
   `/ws remove`, the numbers of `/ws recent` and `/recent`, the values of `/indent` and `/eol`,
-  the language ids of `/lang`, and for `/set` the setting names (with their value now), then
-  `true` / `false` or the theme names. Hidden files are offered only when what you typed starts
+  `en` / `vi` and the language ids of `/lang`, and for `/set` the setting names (with their value now), then
+  `true` / `false`, the theme names or `en` / `vi` (for `language`). Hidden files are offered only when what you typed starts
   with `.`; a folder is read up to 1000 entries and at most 100 are offered.
 - One match is completed (a folder ends with `/`; a finished `/ssh`, `/run` or `/ai` word gets a
   space). Several: `Tab` fills in what they share and the input shows `tab: list (N)`; the next
@@ -107,14 +107,17 @@ third, `/recent main.rs` the newest whose path contains `main.rs`.
 
 Text commands change the selected lines (`/sort`, `/unique`, `/trim`, `/indent`) or the selected
 text (`/upper`, `/lower`), or the whole file when nothing is selected. Like typing they need edit
-mode (`space` `i`); in read mode they show the read-mode hint and change nothing. Each one is a
+mode (`ctrl+i`; `--tui` without the kitty protocol: Enter Edit Mode from the palette); in read mode they show the read-mode hint and change nothing. Each one is a
 single undo step. `/unique` keeps the first of equal lines; `/trim` drops trailing spaces and tabs.
 `/indent 2|4|tab` re-indents: the old indent step is the most common indent increase between
 lines of the whole file (blank lines and block-comment lines such as ` * text` are skipped; a
 selection uses the step of the whole file too), each step becomes the new unit and columns left
 over stay spaces; the file then indents with that unit. `/eol lf|crlf` converts every line break
 and marks the file changed; in a file with no line break yet it sets the break that Enter and
-paste insert. `/lang <id>` highlights the file as that language until the tab closes.
+paste insert. `/lang en` and `/lang vi` switch the interface language at once and write
+`language = "en"` or `"vi"` into `settings.toml`, so the next start keeps it (text without a
+Vietnamese translation yet shows in English); any other `/lang <id>` highlights the file as that
+language until the tab closes.
 
 `/set <name> <value>` changes one `settings.toml` setting for this session (the file is not
 written); the value is checked as in the file (type, range, theme names). Only that setting is
@@ -144,11 +147,12 @@ protocol does not send are marked).
 | `/trim` | Drop trailing spaces (selection or file) |
 | `/indent 2\|4\|tab` | Re-indent; set the file's indent unit |
 | `/eol lf\|crlf` | Convert the file's line breaks |
-| `/lang <id>` | Highlight the file as another language |
+| `/lang en\|vi\|<id>` | Interface language (en, vi; kept in settings.toml), or highlight the file as language <id> |
 | `/term right` | Terminal panel on the right, for this session |
 | `/term bottom` | Terminal panel at the bottom, for this session |
 | `/run <command>` | Type the command and Enter into the terminal (opens one) |
 | `/ai [<tool> [@account]]` | Start an AI tool of ai_tools in the AI panel (none: pick one); /ai rename <name>, usage, autoswitch on/off |
+| `/team [@account]` | Start the AI team: claude with the team built into vr-ide, in the workspace folder |
 | `/ssh [ssh args]` | Open an SSH session, args as after ssh (none: list hosts) |
 | `/ws add <folder>` | Add a folder to the workspace |
 | `/ws remove [root]` | Remove a workspace folder (default: the active file's) |

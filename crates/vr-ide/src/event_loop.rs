@@ -71,7 +71,8 @@ pub fn chord_from_key(key: &KeyEvent, enhanced: bool) -> Option<KeyChord> {
 
 /// Chords a terminal without keyboard enhancement cannot deliver as themselves.
 /// Legacy encoding has one control byte per letter (shift is lost), only `[ \ ] /` and space
-/// among the other keys (ctrl+[ is Escape itself), and no modified Enter or Tab.
+/// among the other keys (ctrl+[ is Escape itself), and no modified Enter or Tab. ctrl+i and
+/// ctrl+m send the bytes of Tab and Enter, so they arrive as those keys.
 pub fn legacy_unreachable(chord: &KeyChord) -> bool {
     use vr_config::KeyCode as C;
     let m = chord.mods;
@@ -81,6 +82,7 @@ pub fn legacy_unreachable(chord: &KeyChord) -> bool {
             // With alt it arrives as ESC NUL, which is ctrl+alt+space.
             (m.alt && c == '`')
                 || (m.shift && !(c == ' '))
+                || matches!(c, 'i' | 'm')
                 || !(c.is_ascii_lowercase() || matches!(c, ' ' | '\\' | ']' | '/' | '`'))
         }
         C::Enter => m.ctrl || m.shift,
@@ -100,7 +102,7 @@ pub fn draw_frame<B: Backend>(
 where
     B::Error: Send + Sync + 'static,
 {
-    state.publish_in(&app.docs, &app.workspace);
+    state.publish_at(&app.docs, &app.workspace, app.recovery_place().as_deref());
     terminal.draw(|f| render(f, app))?;
     app.dirty = false;
     Ok(())
@@ -114,7 +116,8 @@ pub fn finish(result: anyhow::Result<()>, app: &App, dir: &std::path::Path) -> a
         return Ok(());
     };
     let docs: Vec<&vr_core::Document> = app.docs.iter().filter(|d| d.is_modified()).collect();
-    let written = recovery::write_docs_in(&docs, &app.workspace, dir);
+    let written =
+        recovery::write_docs_at(&docs, &app.workspace, app.recovery_place().as_deref(), dir);
     if written.is_empty() {
         return Err(e);
     }
@@ -195,7 +198,7 @@ pub(crate) fn poll_interval(app: &App) -> Duration {
         .sessions
         .iter()
         .any(|s| s.tab.status() == vr_term::TermStatus::Running);
-    if (app.terminal.visible && running) || (app.ai.visible && agents) {
+    if (app.terminal.visible && running) || (app.ai.visible && agents) || crate::remote::busy(app) {
         TERMINAL_POLL
     } else {
         POLL
@@ -253,6 +256,10 @@ pub(crate) fn background_pass(app: &mut App, now: Instant) {
     app.drain_search();
     app.drain_ws_job();
     app.tick(now);
+    // A slow folder in the folder picker answered.
+    if app.folder_picker.as_mut().is_some_and(|(p, _)| p.poll()) {
+        app.dirty = true;
+    }
     // A highlighter's worker published spans (or gave up) since the last pass.
     if app.syntax.take_wake() {
         app.dirty = true;
@@ -269,8 +276,24 @@ pub(crate) fn background_pass(app: &mut App, now: Instant) {
     if crate::ai::read_usage(app, now) {
         app.dirty = true;
     }
+    // A window that reached its reset reads as reset without waiting for a report (A6).
+    if crate::ai::usage::roll_over(app, crate::ai::usage::now_secs()) {
+        app.dirty = true;
+    }
     // A quiet session's screen is read for its limit or login message (AC-5, SEC-26).
     if crate::ai::limits::check(app, now) {
+        app.dirty = true;
+    }
+    // Accounts are global: an open picker shows those other windows added or removed.
+    if crate::ai::picker::sync(app, now) {
+        app.dirty = true;
+    }
+    // An "AI: Start Team" whose copy check answered starts its session.
+    if crate::ai::team_start::poll(app) {
+        app.dirty = true;
+    }
+    // A login shell PATH that could not be read is said once (A5).
+    if crate::ai::login_path_notice(app) {
         app.dirty = true;
     }
     // A limit event moves a session to another account; a switch under way goes on (AC-6).
@@ -650,6 +673,9 @@ mod tests {
         assert!(!u("alt+up") && !u("ctrl+pagedown"));
         // ctrl+` arrives as NUL, which stands for it outside a focused terminal (D185).
         assert!(!u("ctrl+`") && u("ctrl+shift+`") && u("ctrl+alt+`") && !u("ctrl+alt+f"));
+        // Tab and Enter bytes.
+        assert!(u("ctrl+i") && u("ctrl+m") && u("ctrl+shift+s") && u("ctrl+shift+r"));
+        assert!(u("ctrl+shift+f"));
     }
 
     /// AC-14a: a legacy NUL (ctrl+space) maps to that chord; the app treats it as ctrl+`.

@@ -1,0 +1,389 @@
+//! The `GitExec` seam (R9): every vr-git call goes through `Options::exec` when one is given,
+//! passes the read-command allow-list, and gives the same answers as the local runner.
+
+mod common;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use common::Fixture;
+use vr_git::{
+    FIXED_CONFIG, GitError, GitExec, GitWorker, Limits, LocalRunner, OID, Options, Output,
+    PathProbe, READ_COMMANDS, Repo, Request, check_args,
+};
+
+/// Delegates to a local runner and records every call. Paths beneath `fake` stand for paths
+/// beneath `real` (a "remote" folder that does not exist on this disk under that name).
+struct Recorder {
+    local: LocalRunner,
+    map: Option<(PathBuf, PathBuf)>,
+    runs: Mutex<Vec<Vec<Vec<u8>>>>,
+    probes: Mutex<Vec<PathBuf>>,
+    canon: Mutex<Vec<PathBuf>>,
+    shut: Mutex<u32>,
+}
+
+impl Recorder {
+    fn new(f: &Fixture, map: Option<(PathBuf, PathBuf)>) -> Arc<Recorder> {
+        Arc::new(Recorder {
+            local: LocalRunner::new(f.options()).unwrap(),
+            map,
+            runs: Mutex::default(),
+            probes: Mutex::default(),
+            canon: Mutex::default(),
+            shut: Mutex::default(),
+        })
+    }
+
+    fn real(&self, p: &Path) -> PathBuf {
+        match &self.map {
+            Some((fake, real)) => match p.strip_prefix(fake) {
+                Ok(rest) => real.join(rest),
+                Err(_) => p.to_path_buf(),
+            },
+            None => p.to_path_buf(),
+        }
+    }
+
+    fn calls(&self) -> Vec<Vec<Vec<u8>>> {
+        self.runs.lock().unwrap().clone()
+    }
+}
+
+impl GitExec for Recorder {
+    fn run(
+        &self,
+        cwd: &Path,
+        args: &[&OsStr],
+        stdin: Option<&[u8]>,
+        lim: &Limits,
+    ) -> vr_git::Result<Output> {
+        self.runs
+            .lock()
+            .unwrap()
+            .push(args.iter().map(|a| a.as_bytes().to_vec()).collect());
+        self.local.run(&self.real(cwd), args, stdin, lim)
+    }
+
+    fn probe(&self, paths: &[&Path]) -> Vec<Option<PathProbe>> {
+        self.probes
+            .lock()
+            .unwrap()
+            .extend(paths.iter().map(|p| p.to_path_buf()));
+        let real: Vec<PathBuf> = paths.iter().map(|p| self.real(p)).collect();
+        let refs: Vec<&Path> = real.iter().map(PathBuf::as_path).collect();
+        self.local.probe(&refs)
+    }
+
+    fn canonicalize(&self, p: &Path) -> Option<PathBuf> {
+        self.canon.lock().unwrap().push(p.to_path_buf());
+        self.local.canonicalize(&self.real(p))
+    }
+
+    fn shutdown(&self) {
+        *self.shut.lock().unwrap() += 1;
+        self.local.shutdown();
+    }
+}
+
+fn with_exec(f: &Fixture, exec: Arc<Recorder>) -> Options {
+    Options {
+        // The exec runs git; this side needs none.
+        env: Some(vec![("PATH".into(), "/nonexistent".into())]),
+        exec: Some(exec),
+        ..f.options()
+    }
+}
+
+/// A repo where every read takes every branch that issues git: an upstream, `core.autocrlf`
+/// set, a modified tracked file, a staged file not in HEAD.
+fn rich_repo() -> Fixture {
+    let f = Fixture::new();
+    f.write("a.txt", "one\ntwo\n");
+    f.write("b.txt", "b\n");
+    f.commit_all("first");
+    f.write("a.txt", "one\ntwo\nthree\n");
+    f.commit_all("second");
+    f.git(&["update-ref", "refs/remotes/origin/main", "HEAD~1"]);
+    f.git(&["config", "remote.origin.url", "/nonexistent"]);
+    f.git(&[
+        "config",
+        "remote.origin.fetch",
+        "+refs/heads/*:refs/remotes/origin/*",
+    ]);
+    f.git(&["config", "branch.main.remote", "origin"]);
+    f.git(&["config", "branch.main.merge", "refs/heads/main"]);
+    f.git(&["config", "core.autocrlf", "true"]);
+    f.write("new.txt", "staged\n");
+    f.git(&["add", "new.txt"]);
+    f
+}
+
+/// git dates uncommitted lines "now", which differs between two reads.
+fn blame(b: vr_git::Result<Option<vr_git::Blame>>) -> String {
+    let b = b.map(|o| {
+        o.map(|mut b| {
+            for c in &mut b.commits {
+                if c.uncommitted {
+                    c.author.time = 0;
+                }
+            }
+            b
+        })
+    });
+    format!("{b:?}")
+}
+
+/// Every public read, with answers, so two repos can be compared.
+fn read_everything(r: &Repo) -> Vec<String> {
+    let a = Path::new("a.txt");
+    let crlf = "one\r\ntwo\r\nthree\r\nfour\r\n";
+    vec![
+        format!("{:?}", r.head()),
+        format!("{:?}", r.ahead_behind()),
+        format!("{:?}", r.line_changes(a, crlf)),
+        format!("{:?}", r.line_changes(a, "one\nTWO\nthree\n")),
+        blame(r.inline_blame(a, "one\nx\n")),
+        blame(r.file_blame(a, "one\ntwo\nthree\n")),
+        blame(r.file_blame(Path::new("new.txt"), "staged\n")),
+        format!("{:?}", r.line_changes(Path::new("b.txt"), "b\r\n")),
+    ]
+}
+
+#[test]
+fn every_vr_git_call_passes_check_args_and_answers_like_the_local_runner() {
+    let f = rich_repo();
+    let rec = Recorder::new(&f, None);
+    let seam = Repo::discover_with(&f.dir, with_exec(&f, rec.clone()))
+        .unwrap()
+        .expect("repo through the exec");
+    let local = f.repo();
+    assert_eq!(read_everything(&seam), read_everything(&local));
+    // A blame that fails on a tracked file: vr-git then lists the HEAD tree. An unknown
+    // `blame.date` stops only blame.
+    f.git(&["config", "blame.date", "no-such-format"]);
+    let a = Path::new("a.txt");
+    let failed = seam.file_blame(a, "one\n");
+    assert!(matches!(failed, Err(GitError::Failed { .. })), "{failed:?}");
+    assert_eq!(failed, local.file_blame(a, "one\n"));
+    // Detached: the short id read.
+    let head = f.head();
+    f.git(&["checkout", "-q", "--detach", &head]);
+    assert_eq!(format!("{:?}", seam.head()), format!("{:?}", local.head()));
+
+    let calls = rec.calls();
+    assert!(!calls.is_empty());
+    let mut used: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for call in &calls {
+        let v: Vec<&[u8]> = call.iter().map(Vec::as_slice).collect();
+        assert_eq!(
+            check_args(&v),
+            Ok(()),
+            "{:?}",
+            v.iter()
+                .map(|w| String::from_utf8_lossy(w))
+                .collect::<Vec<_>>()
+        );
+        let cmd = String::from_utf8_lossy(&call[0]).into_owned();
+        let words = used.entry(cmd).or_default();
+        for w in &call[1..] {
+            let w = String::from_utf8_lossy(w).into_owned();
+            let is_oid = w.len() == 40 && w.bytes().all(|b| b.is_ascii_hexdigit());
+            words.insert(if is_oid { OID.to_string() } else { w.clone() });
+            if w == "--" {
+                break;
+            }
+        }
+    }
+    // The table holds exactly what vr-git issues: no unused subcommand, no unused word.
+    let table: BTreeMap<String, BTreeSet<String>> = READ_COMMANDS
+        .iter()
+        .map(|(c, w)| (c.to_string(), w.iter().map(|s| s.to_string()).collect()))
+        .collect();
+    assert_eq!(used, table);
+}
+
+#[test]
+fn discover_resolve_and_stamps_go_through_the_exec() {
+    let f = rich_repo();
+    let fake = PathBuf::from(format!("/vr-git-r9-not-on-disk-{}", std::process::id()));
+    assert!(!fake.exists());
+    let rec = Recorder::new(&f, Some((fake.clone(), f.dir.clone())));
+    let repo = Repo::discover_with(&fake.join("a.txt"), with_exec(&f, rec.clone()))
+        .unwrap()
+        .expect("a path only the exec knows is discovered");
+    assert_eq!(repo.workdir(), f.dir);
+    assert!(rec.probes.lock().unwrap().contains(&fake.join("a.txt")));
+    assert!(rec.canon.lock().unwrap().contains(&fake));
+    assert_eq!(
+        repo.relative(&fake.join("a.txt")).unwrap(),
+        PathBuf::from("a.txt")
+    );
+    std::fs::create_dir(f.dir.join("subdir")).unwrap();
+    assert!(repo.is_parent_repo_of(&fake.join("subdir")));
+
+    let (tx, rx) = mpsc::channel();
+    let w = GitWorker::start(repo, move || {
+        let _ = tx.send(());
+    });
+    rec.probes.lock().unwrap().clear();
+    let id = w.request(Request::LineChanges {
+        path: fake.join("a.txt"),
+        text: "one\n".into(),
+    });
+    let resp = loop {
+        rx.recv_timeout(Duration::from_secs(20)).expect("answer");
+        if let Some(r) = w.try_recv()
+            && r.id == id
+        {
+            break r;
+        }
+    };
+    assert!(resp.result.is_ok(), "{:?}", resp.result);
+    let probed = rec.probes.lock().unwrap().clone();
+    let git_dir = f.dir.join(".git");
+    for want in [
+        fake.join("a.txt"),
+        git_dir.join("HEAD"),
+        git_dir.join("index"),
+        git_dir.join("refs/heads/main"),
+    ] {
+        assert!(probed.contains(&want), "{want:?} not probed: {probed:?}");
+    }
+    drop(w);
+    assert!(
+        *rec.shut.lock().unwrap() >= 1,
+        "dropping the worker shuts the exec"
+    );
+}
+
+#[test]
+fn the_exec_answers_missing_paths_as_no_repo() {
+    let f = Fixture::bare_dir();
+    let rec = Recorder::new(&f, None);
+    let r = Repo::discover_with(&f.dir.join("nothing/here"), with_exec(&f, rec.clone()));
+    assert!(matches!(r, Ok(None)), "{r:?}");
+    assert!(
+        rec.calls().is_empty(),
+        "no git for a path that does not exist"
+    );
+}
+
+#[test]
+fn local_runner_refuses_argv_off_the_list_before_spawning() {
+    let f = rich_repo();
+    let (script, marker) = f.marker_script("fsmonitor");
+    f.git(&["config", "core.fsmonitor", script.to_str().unwrap()]);
+    let runner = LocalRunner::new(f.options()).unwrap();
+    let lim = Limits::new(Duration::from_secs(10), 1 << 20);
+    let run = |words: &[&str]| {
+        let args: Vec<&OsStr> = words.iter().map(OsStr::new).collect();
+        runner.run(&f.dir, &args, None, &lim)
+    };
+    for bad in [
+        &["status"][..],
+        &["-c", "core.sshCommand=x", "rev-parse", "HEAD"],
+        &["rev-parse", "--output=/x"],
+        &["ls-tree", "--upload-pack=x", "HEAD"],
+        &["config", "core.autocrlf", "false"],
+    ] {
+        let e = run(bad).unwrap_err();
+        assert!(matches!(e, GitError::Refused(_)), "{bad:?}: {e:?}");
+    }
+    // Allowed reads run with the forced config: the fsmonitor never runs.
+    let out = run(&["ls-files", "-z", "--stage", "--", "a.txt"]).unwrap();
+    assert_eq!(out.code, 0);
+    let top = run(&[
+        "rev-parse",
+        "--is-bare-repository",
+        "--is-inside-work-tree",
+        "--path-format=absolute",
+        "--git-dir",
+        "--git-common-dir",
+        "--show-toplevel",
+    ])
+    .unwrap();
+    assert!(String::from_utf8_lossy(&top.stdout).ends_with(&format!("{}\n", f.dir.display())));
+    assert!(
+        !marker.exists(),
+        "core.fsmonitor ran through the local runner"
+    );
+    // Control: plain git does run it.
+    let _ = std::process::Command::new("git")
+        .current_dir(&f.dir)
+        .env_clear()
+        .envs(f.env())
+        .args(["status"])
+        .output()
+        .unwrap();
+    assert!(
+        marker.exists(),
+        "control: plain git status runs core.fsmonitor"
+    );
+}
+
+#[test]
+fn forced_config_is_exported_for_the_helper() {
+    for want in [
+        ("core.fsmonitor", "false"),
+        ("core.hooksPath", "/dev/null"),
+        ("core.pager", "cat"),
+        ("protocol.allow", "never"),
+        ("diff.external", ""),
+    ] {
+        assert!(FIXED_CONFIG.contains(&want), "{want:?}");
+    }
+}
+
+#[test]
+fn the_driver_list_read_honours_the_call_timeout() {
+    // QC R13: the driver-list read ran under the runner's own 10 s, not the caller's limit.
+    let f = rich_repo();
+    let bin = f.tmp.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let git = bin.join("git");
+    std::fs::write(&git, "#!/bin/sh\nsleep 5\n").unwrap();
+    std::fs::set_permissions(
+        &git,
+        <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o755),
+    )
+    .unwrap();
+    let mut path = bin.into_os_string();
+    path.push(":/usr/bin:/bin");
+    let runner = LocalRunner::new(Options {
+        env: Some(vec![("PATH".into(), path)]),
+        ..Options::default()
+    })
+    .unwrap();
+    let args = ["ls-files", "-z", "--stage", "--", "a.txt"].map(OsStr::new);
+    let t = std::time::Instant::now();
+    let res = runner.run(
+        &f.dir,
+        &args,
+        None,
+        &Limits::new(Duration::from_millis(300), 1 << 20),
+    );
+    assert!(matches!(res, Err(GitError::Timeout(_))), "{res:?}");
+    assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+    // The cancel flag stops the driver read too.
+    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let lim = Limits {
+        cancel: Some(cancel.clone()),
+        ..Limits::new(Duration::from_secs(10), 1 << 20)
+    };
+    let c = cancel.clone();
+    let stop = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(200));
+        c.store(true, std::sync::atomic::Ordering::SeqCst);
+    });
+    let t = std::time::Instant::now();
+    let res = runner.run(&f.dir, &args, None, &lim);
+    stop.join().unwrap();
+    assert!(matches!(res, Err(GitError::Superseded)), "{res:?}");
+    assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+}

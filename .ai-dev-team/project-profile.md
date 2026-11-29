@@ -25,6 +25,7 @@ design_taste: "minimal, nvim-like density; no decoration that costs space; a col
 |---|---|---|
 | build | `cargo build --workspace` | verified (T1) |
 | test (one crate) | `cargo test -p <crate>` | verified (T1) |
+| test prerequisite | `strace` on PATH and ptrace allowed: `cargo test -p vr-server` (conn_binary_makes_no_socket_or_fifo_syscalls) fails without it (R5 fix round 1) | verified (/usr/bin/strace) |
 | test (one file/module) | `cargo test -p <crate> <module>::` | verified (T1) |
 | test (full, sign-off only, heavy) | `$TEAM_BIN/run-heavy.sh cargo test --workspace -j 4` | provisional |
 | lint changed crate | `cargo clippy -p <crate> --all-targets -- -D warnings` | verified (T1) |
