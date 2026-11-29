@@ -47,6 +47,15 @@ pub fn modes(tool: &AiTool) -> Vec<StartMode> {
     out
 }
 
+/// The modes of a start on an SSH workspace's server (R25): New, and Continue last when the tool
+/// has continue arguments. "Choose earlier" is not offered there.
+pub fn remote_modes(tool: &AiTool) -> Vec<StartMode> {
+    modes(tool)
+        .into_iter()
+        .filter(|m| *m != StartMode::Resume)
+        .collect()
+}
+
 /// The arguments for a start in `mode`; a mode the tool has no arguments for is a plain start.
 pub fn args(tool: &AiTool, mode: StartMode) -> Vec<String> {
     let extra: &[String] = match mode {
