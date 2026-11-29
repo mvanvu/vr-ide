@@ -313,7 +313,7 @@ fn switches_to_next_working_account_and_resumes() {
         ..Default::default()
     });
     usage::warn_high(&mut e.app, i, usage::now_secs());
-    assert_ne!(e.app.ai.sessions[i].high_warned, Default::default());
+    assert!(!e.app.ai.sessions[i].high_warned.none());
 
     e.limit(i);
     let text = e.switched(i, Some("personal"));
@@ -331,7 +331,7 @@ fn switches_to_next_working_account_and_resumes() {
     assert!(e.notices().contains(&want), "{:?}", e.notices());
     // The new account's windows are not the old one's (D36).
     let s = &e.app.ai.sessions[i];
-    assert_eq!(s.high_warned, Default::default());
+    assert!(s.high_warned.none());
     let u = s.usage.as_ref().unwrap();
     assert_eq!(u.session_id.as_deref(), Some(ID));
     assert!(u.five_hour.is_none(), "work's usage is not personal's");
@@ -560,6 +560,7 @@ fn seed_limit(e: &Env, account: &str, until: i64, guessed: bool) {
             limited_until: Some(until),
             sticky: false,
             guessed,
+            ..Default::default()
         },
     );
     limits::save_state(&e.state, &known).unwrap();
@@ -662,6 +663,60 @@ fn all_limited_waits_for_the_earliest_reset() {
             format!("got third {PROMPT}"),
         ]
     );
+}
+
+/// A4a review (D90 after SEC-29): the account switched to was limited outside vr-ide and shows
+/// its limit before its first report. No second switch at once, but the session waits for the
+/// earliest known reset, here of the account it left, and resumes there by id when it passes.
+#[test]
+fn a_limit_right_after_the_switch_waits_for_the_left_accounts_reset() {
+    let mut e = setup(&["work", "personal"]);
+    e.flag("limited", "personal");
+    let i = e.open(Some("work"), Some(ID));
+    let reset = usage::now_secs() + 60;
+    limit_until(&mut e, i, Some(reset));
+    e.switched(i, Some("personal"));
+    // Limited outside vr-ide until well after work's reset: whatever the time of day makes of
+    // its screen's "resets 3pm", the later reset is kept, so work's reset is the earliest.
+    let theirs = usage::now_secs() + 7200;
+    limits::update_state(&e.state, |m| {
+        m.get_mut("claude/personal").unwrap().limited_until = Some(theirs);
+    })
+    .unwrap();
+    e.settle(i, "❯");
+    wait_for(&e.app, i, |s| {
+        s.contains("GOT:Continue") && s.contains("hit your")
+    });
+    e.step(0);
+    e.step(1100);
+    e.step(1100);
+    assert_eq!(e.account(i), Some("personal"));
+    let notices = e.notices();
+    assert!(
+        notices.contains(
+            &"claude@personal hit its limit right after the switch; not switching again".into()
+        ),
+        "{notices:?}"
+    );
+    assert!(
+        e.app.ai.state_writes.load(&e.state)["claude/personal"]
+            .limited_until
+            .is_some_and(|t| t >= theirs)
+    );
+    assert_eq!(
+        e.app.ai.sessions[i].switch.waits_until(),
+        Some(reset),
+        "{notices:?}"
+    );
+    let want = format!("continuing at {} on claude@work", clock(reset));
+    assert!(notices.contains(&want), "{notices:?}");
+    // Not before the reset; then back on work, the conversation resumed by id.
+    e.step(30_000);
+    assert_eq!(e.account(i), Some("personal"));
+    e.asleep(60 + 31);
+    let text = e.switched(i, Some("work"));
+    assert!(text.contains(&format!("--resume|{ID}|")), "{text}");
+    assert!(!e.app.ai.sessions[i].switch.waiting());
 }
 
 /// D90: the user typing into the waiting session ends the wait: nothing is typed or started
@@ -3017,4 +3072,65 @@ fn menu_close_answered_after_the_run_changed() {
 fn slash(app: &mut App, input: &str) -> Result<(), String> {
     let (c, arg) = crate::commands::slash::parse(crate::i18n::Lang::En, input)?;
     (c.run)(app, &arg)
+}
+
+/// A6 (user, 13:50): `personal` hit its limit long ago (the 5-hour one, then the weekly one),
+/// and that reset passed while vr-ide was closed: the earlier run's record, its used-up usage
+/// and this run's last report on it all still say 100 %. A limit on `work` switches to
+/// `personal` by itself, and its tab menu row does not show the stale 100 %.
+#[test]
+fn an_account_whose_limit_reset_is_switched_to() {
+    for (window, sticky) in [("five_hour", false), ("seven_day", true)] {
+        let mut e = setup(&["work", "personal"]);
+        let now = usage::now_secs();
+        let reset = now - 600;
+        let text = serde_json::json!({
+            "claude/work": {"works": true},
+            "claude/personal": {
+                "works": true,
+                "limited_until": reset,
+                "sticky": sticky,
+                "usage": {window: {"used_percentage": 100, "resets_at": reset}, "as_of": reset - 3600},
+            },
+        });
+        std::fs::write(e.state.join(limits::STATE_FILE), text.to_string()).unwrap();
+        let full = usage::Window {
+            used_percentage: 100.0,
+            resets_at: Some(reset),
+        };
+        let mut stale = usage::Usage::default();
+        match window {
+            "five_hour" => stale.five_hour = Some(full),
+            _ => stale.seven_day = Some(full),
+        }
+        e.app
+            .ai
+            .account_usage
+            .insert("claude/personal".into(), stale);
+        let i = e.open(Some("work"), Some(ID));
+        e.limit(i);
+        e.switched(i, Some("personal"));
+        let row = e.app.ai.account_usage["claude/personal"].clone();
+        assert!(
+            [row.five_hour, row.seven_day]
+                .into_iter()
+                .flatten()
+                .all(|w| w.used_percentage == 0.0),
+            "{window}: {row:?}"
+        );
+        let kept = e.known()["claude/personal"];
+        assert_eq!(kept.limited_until, None, "{window}");
+        assert!(
+            kept.usage.is_some_and(|u| u
+                .at(now)
+                .usage()
+                .five_hour
+                .is_none_or(|w| w.used_percentage == 0.0)
+                && u.at(now)
+                    .usage()
+                    .seven_day
+                    .is_none_or(|w| w.used_percentage == 0.0)),
+            "{window}: {kept:?}"
+        );
+    }
 }

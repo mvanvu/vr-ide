@@ -178,10 +178,12 @@ pub const REMOVE: &str = "Remove account…";
 pub const RENAME: &str = "Rename…";
 pub const CLOSE: &str = "Close";
 
-/// `5h 63% · wk 41%`: an account row's usage; the windows not reported are left out.
-pub fn short_usage(u: &usage::Usage) -> Option<String> {
-    let parts: Vec<String> = [("5h", u.five_hour), ("wk", u.seven_day)]
+/// `5h 63% · wk 41%`: an account row's usage, its windows named `names` (the tab's words, in
+/// the language in use); the windows not reported are left out.
+pub fn short_usage(u: &usage::Usage, names: [&str; 2]) -> Option<String> {
+    let parts: Vec<String> = names
         .into_iter()
+        .zip([u.five_hour, u.seven_day])
         .filter_map(|(name, w)| w.map(|w| format!("{name} {}%", w.used_percentage.floor() as u32)))
         .collect();
     (!parts.is_empty()).then(|| parts.join(" · "))
@@ -206,7 +208,11 @@ pub fn open(app: &mut App, i: usize, at: (u16, u16)) {
         rows.push(Row::Info(format!("{tool} does not report usage")));
     } else {
         match s.usage.as_ref().filter(|u| has_windows(u)) {
-            Some(u) => rows.extend(usage::window_texts(u, now, zone).into_iter().map(Row::Info)),
+            Some(u) => rows.extend(
+                usage::window_texts(&u.at(now), now, zone)
+                    .into_iter()
+                    .map(Row::Info),
+            ),
             None => rows.push(Row::Info("no usage reported yet".into())),
         }
     }
@@ -217,7 +223,7 @@ pub fn open(app: &mut App, i: usize, at: (u16, u16)) {
         .as_deref()
         .filter(|_| accounts::var_for(&tool).is_some())
     {
-        let known = app.ai.state_writes.load(state);
+        let known = limits::known(app);
         let names = accounts::for_tool(state, &tool);
         if !names.is_empty() {
             rows.push(Row::Rule);
@@ -267,8 +273,10 @@ pub fn open(app: &mut App, i: usize, at: (u16, u16)) {
     super::reveal(app);
 }
 
-/// An account's last known usage: the tab's own report for its account, else the last report
-/// any tab of this run had on it, else its limit, else that none is known.
+/// An account's last known usage as it stands now (a window past its reset reads as reset,
+/// A6): the tab's own report for its account, else the last report any tab of this run had on
+/// it, else the last one kept in the shared state (D92, from any window or an earlier run),
+/// else its limit, else that none is known.
 fn account_usage(
     app: &App,
     s: &super::AiSession,
@@ -282,8 +290,18 @@ fn account_usage(
         .usage
         .as_ref()
         .filter(|u| s.account.as_deref() == Some(name) && has_windows(u));
-    let last = own.or_else(|| key.as_ref().and_then(|k| app.ai.account_usage.get(k)));
-    if let Some(text) = last.and_then(short_usage) {
+    let kept = || {
+        key.as_ref()
+            .and_then(|k| known.get(k)?.usage)
+            .map(|l| l.usage())
+    };
+    let last = own
+        .or_else(|| key.as_ref().and_then(|k| app.ai.account_usage.get(k)))
+        .cloned()
+        .or_else(kept)
+        .map(|u| u.at(now));
+    let names = [app.t("tabs.usage_5h"), app.t("tabs.usage_week")];
+    if let Some(text) = last.as_ref().and_then(|u| short_usage(u, names)) {
         return text;
     }
     match key.and_then(|k| known.get(&k).copied()) {

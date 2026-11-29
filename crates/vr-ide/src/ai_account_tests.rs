@@ -681,6 +681,7 @@ fn removing_an_account_forgets_its_state() {
         limited_until: Some(until),
         sticky: true,
         guessed: false,
+        ..Default::default()
     };
     let map = [("claude/work", limited), ("claude/alt", limited)]
         .map(|(k, v)| (k.to_string(), v))

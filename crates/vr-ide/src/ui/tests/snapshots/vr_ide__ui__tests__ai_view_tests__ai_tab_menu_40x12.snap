@@ -2,7 +2,7 @@
 source: crates/vr-ide/src/ui/tests/ai_view_tests.rs
 expression: t.backend()
 ---
-" 1  2 claude@work 63%  3              + "
+" 1  2 claude@work 63/41% x  3         + "
 "> restor┌ claude@work ─────────────────┐"
 "  file i│ 5-hour 63%                   │"
 "        │ weekly 41%                   │"
