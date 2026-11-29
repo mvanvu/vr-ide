@@ -652,6 +652,7 @@ pub(crate) fn start_folder(app: &App) -> PathBuf {
             .unwrap_or_default();
     }
     let dir = term::new_tab_dir(app);
+    // place: guarded (a remote window returned above)
     dir.canonicalize().unwrap_or(dir)
 }
 
@@ -988,6 +989,7 @@ fn share_history(app: &mut App, tool: &str, account: Option<&str>) -> bool {
         .state_dir
         .as_deref()
         .and_then(|s| accounts::path_of(s, name).ok())
+        // place: local-state (account folder)
         .filter(|d| d.symlink_metadata().is_ok())
     else {
         return false;
@@ -1328,7 +1330,7 @@ pub(crate) fn add_folder(app: &mut App, tool: String, account: Option<String>) {
     let why = crate::folder_picker::PickFor::AiAddFolder { tool, account };
     // A remote window adds a server folder: the picker lists the server, never this disk
     // (AC-R5, SEC-R8).
-    if app.server_fs().is_some() {
+    if app.is_remote() {
         crate::commands::workspace::server_picker(app, why);
         return;
     }
@@ -1403,6 +1405,7 @@ pub(crate) fn roots_changed(app: &mut App) {
     let canon = if app.is_remote() {
         None
     } else {
+        // place: guarded (local window only)
         wait.picked.canonicalize().ok()
     };
     let root = app
@@ -1898,6 +1901,7 @@ pub(crate) fn ask_remove_account(app: &mut App, tool: &str, name: &str) {
     };
     let shown = crate::git::home_relative(&path);
     // The history entry itself, never what is behind it: a link is the shared history.
+    // place: local-state (account folder)
     let history = match history::entry(tool).map(|e| path.join(e).symlink_metadata()) {
         Some(Ok(m)) if m.file_type().is_symlink() => {
             "The shared conversation history stays; only this account's link to it goes.\n"

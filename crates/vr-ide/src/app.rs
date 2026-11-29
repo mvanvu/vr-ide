@@ -629,6 +629,7 @@ impl App {
                 (tx, Some(rx))
             }
         };
+        // place: local-state (a remote window watches only config files)
         match Watcher::new(tx.clone()) {
             Ok(mut w) => {
                 let own = w.own_writes();
@@ -780,6 +781,7 @@ impl App {
         if self.workspace.is_multi() && !self.is_remote() {
             new.retain(|p| {
                 let lost = roots.contains(p)
+                    // place: guarded (local window only)
                     && matches!(std::fs::metadata(p), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
                 if lost {
                     found_missing.push(p.clone());
