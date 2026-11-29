@@ -66,14 +66,15 @@
 #                           missing from the worktree's HEAD, oldest first with their commit dates; empty means the
 #                           worktree starts on (or already merged) the current main branch; read only
 #   worktree-team-files <worktree> [base ref]
-#                           BASE (verdict gate 28): files under .vr-team/ that the worktree's branch changed since
+#                           BASE (verdict gate 28): files under .vr-team/ (and the old .ai-dev-team/) that the branch changed since
 #                           its merge-base with the base (default: the main tree's HEAD), plus uncommitted or untracked
 #                           (not ignored) ones in the worktree; empty means no team file rides on the branch; read only
 #   migrate-state [repo]    not a check (D110): renames the old state folder .ai-dev-team/ to .vr-team/ when only the
 #                           old one exists (git mv when it holds tracked files, else mv; ignored files such as
 #                           local.md move with it) and prints one line for the user; prints nothing when there is
 #                           no old folder; exits 1 without moving anything when both exist or the old one is a link
-#                           or a file (the leader asks the user, never merges), 2 when the move itself failed
+#                           or a file (the leader asks the user, never merges; with both it lists the old folder's files), 2 when
+#                           tracked files under the old folder are deleted on disk (named) or the move itself failed
 #   review-coverage <id> <review file>
 #                           BASE (verdict gate): changed files of task <id> that the review's "## Files read" table
 #                           does not mark read (rows marked part or grep only do not count)
@@ -661,7 +662,8 @@ worktree_base() {
 worktree_team_files() {
   # Verdict gate 28, read only: team files (task notes, capabilities.md) belong to the main tree; one committed or
   # left in a worktree collides with the main tree's copy when the branches are merged either way.
-  local wt="${1:-}" base="${2:-}" main label committed working all
+  # The old state folder name (D110) is checked too: a branch made before the rename can still carry files there.
+  local wt="${1:-}" base="${2:-}" main label committed working all legacy=.ai-dev-team
   [ -n "$wt" ] && git -C "$wt" rev-parse --git-dir >/dev/null 2>&1 ||
     { echo "usage: $0 worktree-team-files <worktree> [base ref]" >&2; return 64; }
   if [ -z "$base" ]; then
@@ -673,9 +675,9 @@ worktree_team_files() {
     base=$(git -C "$wt" rev-parse --verify "$base^{commit}" 2>/dev/null) ||
       { echo "usage: $0 worktree-team-files <worktree> [base ref]: unknown ref $label" >&2; return 64; }
   fi
-  committed=$(git -C "$wt" diff --name-only "$(git -C "$wt" merge-base HEAD "$base")" HEAD -- .vr-team |
+  committed=$(git -C "$wt" diff --name-only "$(git -C "$wt" merge-base HEAD "$base")" HEAD -- .vr-team "$legacy" |
     sed 's/^/  committed  /')
-  working=$(git -C "$wt" status --porcelain --untracked-files=all -- .vr-team | sed 's/^\(..\) /  working \1 /')
+  working=$(git -C "$wt" status --porcelain --untracked-files=all -- .vr-team "$legacy" | sed 's/^\(..\) /  working \1 /')
   all=$(printf '%s\n%s\n' "$committed" "$working" | sed '/^$/d')
   if [ -z "$all" ]; then
     echo "BASE worktree-team-files $wt: no team file on the branch (vs $label) — ok"
@@ -690,7 +692,7 @@ migrate_state() {
   # D110: the team state folder was renamed from .ai-dev-team/ to .vr-team/. Runs before the resolve snippet
   # creates .vr-team/, so an old folder is renamed whole (local.md and other ignored files go with it) and two
   # folders are never merged: when both exist the leader stops and asks the user which one to keep.
-  local repo="${1:-.}" old=.ai-dev-team new=.vr-team tracked
+  local repo="${1:-.}" old=.ai-dev-team new=.vr-team tracked deleted
   [ -d "$repo" ] || { echo "usage: $0 migrate-state [repo]: no such directory $repo" >&2; return 64; }
   if [ ! -e "$repo/$old" ] && [ ! -L "$repo/$old" ]; then
     return 0
@@ -700,11 +702,24 @@ migrate_state() {
     return 1
   fi
   if [ -e "$repo/$new" ] || [ -L "$repo/$new" ]; then
+    # After a migration the old folder usually comes back only through a stale path (a profile command, a config
+    # line, an old note); naming its files lets the user see that and decide. Never merged here.
     echo "migrate-state $repo: both $old/ and $new/ exist; ask the user which one to keep, nothing was moved or merged" >&2
+    echo "  files in $old/ (often recreated by a stale $old/ path; find it with: git -C '$repo' grep -n -F '$old/'):" >&2
+    (cd "$repo" && find "$old" -type f 2>/dev/null | LC_ALL=C sort | head -n 20 | sed 's/^/    /') >&2
+    [ "$(cd "$repo" && find "$old" -type f 2>/dev/null | wc -l | tr -d ' ')" -gt 20 ] && echo "    ..." >&2
     return 1
   fi
   tracked=$(git -C "$repo" ls-files -- "$old" 2>/dev/null | wc -l | tr -d ' ')
   if [ "${tracked:-0}" -gt 0 ]; then
+    # git mv refuses a tracked file already gone from disk ("bad source"); name them instead of a bare failure.
+    deleted=$(git -C "$repo" ls-files --deleted -- "$old" 2>/dev/null)
+    if [ -n "$deleted" ]; then
+      echo "migrate-state $repo: tracked files under $old/ are deleted on disk but not in git; nothing was moved:" >&2
+      printf '%s\n' "$deleted" | head -n 20 | sed 's/^/    /' >&2
+      echo "  ask the user to commit those deletions (git rm --cached <file>) or restore the files, then start again" >&2
+      return 2
+    fi
     # git mv renames the directory on disk as a whole, so untracked and ignored files move with the tracked ones.
     git -C "$repo" mv -- "$old" "$new" ||
       { echo "migrate-state $repo: git mv $old $new failed; ask the user, nothing else was moved" >&2; return 2; }

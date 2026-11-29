@@ -1260,6 +1260,23 @@ with tempfile.TemporaryDirectory() as tmp:
     if (out.returncode != 1 or "ask the user" not in out.stderr or Path(both, ".vr-team", "a.md").read_text() != ".vr-team"
             or Path(both, OLD_DIR, "a.md").read_text() != OLD_DIR or os.listdir(os.path.join(both, ".vr-team")) != ["a.md"]):
         problem(RULE_CHECKS, f"migrate-state must stop and move nothing when both folders exist: {out.returncode} {out.stderr}")
+    # review T9 minor 2: with both folders, the old folder's files are named (a stale path recreated them)
+    if f"{OLD_DIR}/a.md" not in out.stderr or "grep" not in out.stderr:
+        problem(RULE_CHECKS, f"migrate-state with both folders should name the old folder's files and the grep: {out.stderr}")
+    # review T9 minor 1: a tracked file deleted on disk but not in git is named, nothing moves, exit 2
+    gone = os.path.join(tmp, "gone")
+    os.makedirs(os.path.join(gone, OLD_DIR, "workspace"))
+    run("git", "init", "-q", gone)
+    for name in ("02_tasks.md", "old-note.md"):
+        Path(gone, OLD_DIR, "workspace", name).write_text("x\n")
+    run("git", "add", "--", OLD_DIR, cwd=gone)
+    run("git", "commit", "-qm", "init", cwd=gone)
+    os.remove(os.path.join(gone, OLD_DIR, "workspace", "old-note.md"))
+    out = migrate(gone)
+    if (out.returncode != 2 or f"{OLD_DIR}/workspace/old-note.md" not in out.stderr or "git rm --cached" not in out.stderr
+            or os.path.exists(os.path.join(gone, ".vr-team")) or not Path(gone, OLD_DIR, "workspace", "02_tasks.md").is_file()):
+        problem(RULE_CHECKS, f"migrate-state should name a tracked file deleted on disk and move nothing: "
+                             f"{out.returncode} {out.stdout}{out.stderr}")
     link = os.path.join(tmp, "link")
     os.makedirs(os.path.join(tmp, "elsewhere"))
     os.makedirs(link)
@@ -1269,6 +1286,28 @@ with tempfile.TemporaryDirectory() as tmp:
         problem(RULE_CHECKS, f"migrate-state must not move an old folder that is a link: {out.returncode} {out.stderr}")
     if migrate(os.path.join(tmp, "missing")).returncode != 64:
         problem(RULE_CHECKS, "migrate-state on a missing directory should exit 64")
+    # review T9 minor 3: worktree-team-files (verdict gate 28) also catches old-name files on a branch made before
+    # the rename, committed or left in the worktree
+    main = os.path.join(tmp, "main")
+    os.makedirs(os.path.join(main, ".vr-team"))
+    run("git", "init", "-q", "-b", "master", main)
+    Path(main, "README").write_text("x\n")
+    run("git", "add", "README", cwd=main)
+    run("git", "commit", "-qm", "init", cwd=main)
+    wt = os.path.join(tmp, "wt-old")
+    run("git", "worktree", "add", "-q", "-b", "task", wt, cwd=main)
+    clean = run("bash", str(RULE_CHECKS), "worktree-team-files", wt, "master")
+    if clean.returncode != 0:
+        problem(RULE_CHECKS, f"worktree-team-files should pass a branch with no team file: {clean.stdout}{clean.stderr}")
+    os.makedirs(os.path.join(wt, OLD_DIR, "workspace"))
+    Path(wt, OLD_DIR, "workspace", "04_dev_T1.md").write_text("note\n")
+    run("git", "add", "--", OLD_DIR, cwd=wt)
+    run("git", "commit", "-qm", "note", cwd=wt)
+    Path(wt, OLD_DIR, "workspace", "left.md").write_text("left\n")
+    out = run("bash", str(RULE_CHECKS), "worktree-team-files", wt, "master")
+    if (out.returncode != 1 or f"committed  {OLD_DIR}/workspace/04_dev_T1.md" not in out.stdout
+            or f"{OLD_DIR}/workspace/left.md" not in out.stdout):
+        problem(RULE_CHECKS, f"worktree-team-files should list old-name team files on the branch: {out.returncode} {out.stdout}{out.stderr}")
 
 if problems:
     print("\n".join(problems))
