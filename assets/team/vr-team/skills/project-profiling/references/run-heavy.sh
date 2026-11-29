@@ -13,7 +13,10 @@
 #        AI_DEV_TEAM_TIMEOUT    max seconds the command may run once it has a slot (default 1800; 0 = no limit).
 #                               A hung test runner or build is killed instead of holding the slot and its
 #                               caller forever; needs `timeout` (coreutils), else the command runs unlimited.
-# Exit:  the command's exit code, 75 when the wait for a slot timed out, 124 when the command ran past the timeout.
+#        AI_DEV_TEAM_DISK_MIN_GB  refuse to start below this much free space on the working directory's filesystem
+#                               (default 5); exit 75 before a slot is taken, so a build does not die with ENOSPC midway
+#        AI_DEV_TEAM_DISK_FREE_GB_FOR_TEST  test-only: pretend this many GB are free (used by check-team.py)
+# Exit:  the command's exit code, 75 when the wait for a slot timed out or the disk is below the floor, 124 when the command ran past the timeout.
 # While waiting it prints, once to stderr, what holds each slot (command, directory = project, start time).
 set -u
 
@@ -47,6 +50,21 @@ slot_lock() { if [ "$1" -eq 1 ]; then echo "$lock"; else echo "$lock.$1"; fi; }
 if [ "$#" -eq 0 ]; then
   echo "usage: $0 <command> [args...] | --status" >&2
   exit 64
+fi
+
+disk_min="${AI_DEV_TEAM_DISK_MIN_GB:-5}"
+case "$disk_min" in ''|*[!0-9]*) disk_min=5 ;; esac
+if [ "$1" != "--status" ]; then
+  disk_free="${AI_DEV_TEAM_DISK_FREE_GB_FOR_TEST:-}"
+  if [ -z "$disk_free" ]; then
+    df_kb=$(df -Pk . 2>/dev/null | awk 'NR == 2 { print $4 }')
+    # df gave no number: the free space is unknown and the floor is skipped, not a shell error
+    case "$df_kb" in ''|*[!0-9]*) disk_free="" ;; *) disk_free=$(( df_kb / 1048576 )) ;; esac
+  fi
+  if [ -n "$disk_free" ] && [ "$disk_free" -lt "$disk_min" ] 2>/dev/null; then
+    echo "run-heavy: only ${disk_free}G free on $PWD (minimum ${disk_min}G): free space first (rule-checks.sh disk <repo> <min> <scratchpad>), then rerun" >&2
+    exit 75
+  fi
 fi
 
 owner_file="$lock.owner"

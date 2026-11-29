@@ -73,6 +73,7 @@ keys back with the panel shown).
 | `terminal.close` | Terminal: Close Terminal | `ctrl+w` in a focused terminal only (`[terminal]`; not in the palette; asks first while a program runs) |
 | `focus.editor` | Focus Editor | `f3` (the editor gets the keys; the panels stay shown; not taken from a focused terminal: mc's F3) |
 | `workspace.add_workspace` | Workspace: Add Workspace… | `shift+f1` (the in-IDE folder picker; the folder opens as the workspace, like `/ws open`, with its questions; the welcome screen's `+ Add workspace` button runs it too) |
+| `remote.connect` | SSH: Connect to Host… | `ctrl+f1` (opens `/remote `: recent remote workspaces and the `~/.ssh/config` hosts; the chosen host logs in in a terminal tab, then a folder of that server becomes this window's workspace; in an SSH workspace it says the window is connected already) |
 | `ai.toggle` | AI: Show / Hide Panel | `f12` (hidden: shows the AI panel with the keys, on the session that needs you when one does; shown elsewhere: gives it the keys; focused: hides it, the agents keep running) |
 | `ai.new` | AI: New Session… | `ctrl+f12` (the session picker in a new tab of the panel) |
 | `ai.next` | AI: Next Session | `f7` |

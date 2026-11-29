@@ -148,6 +148,12 @@ impl App {
             next.ai_tools = file.ai_tools.clone();
             changed.push("ai_tools".to_string());
         }
+        // `[remote]` is a table (vr-config checked install_dir per key); the next connect
+        // reads it from the settings in use.
+        if old.remote != file.remote {
+            next.remote = file.remote.clone();
+            changed.push("remote".to_string());
+        }
         if changed.is_empty() {
             if saved {
                 self.info(self.tf("config.settings_unchanged", &[("file", &SETTINGS_FILE)]));

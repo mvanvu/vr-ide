@@ -36,6 +36,9 @@ const CRIT_AT: f32 = 85.0;
 /// The command the welcome screen's Add workspace button runs (AC-2, D2).
 pub const ADD_WORKSPACE_COMMAND: &str = "workspace.add_workspace";
 
+/// The command the welcome screen's SSH entry runs (AC-R1): the host list of `/remote`.
+pub const REMOTE_CONNECT_COMMAND: &str = "remote.connect";
+
 /// The command the welcome screen's AI button runs (AC-9, D6): the AI picker, as `ctrl+f12`.
 pub const AI_SESSION_COMMAND: &str = "ai.new";
 
@@ -63,6 +66,11 @@ fn ai_session_action(app: &App) -> Action {
 /// The action list shown without a folder, one button per row in this order. Rows suit any
 /// width (40 columns too); the layout below keeps room for three of them at 80x24 and 40x12.
 fn actions(app: &App) -> Vec<Action> {
+    // A remote window opens no local folder and has nothing to connect to (SEC-R8): its
+    // Add workspace button would raise the local picker, so neither entry is drawn or hit.
+    if app.is_remote() {
+        return vec![ai_session_action(app)];
+    }
     vec![
         Action {
             face: add_workspace_face(app),
@@ -70,6 +78,11 @@ fn actions(app: &App) -> Vec<Action> {
             hit: WelcomeHit::AddWorkspace,
         },
         ai_session_action(app),
+        Action {
+            face: format!(" {} ", app.t("welcome.remote_connect")),
+            command: REMOTE_CONNECT_COMMAND,
+            hit: WelcomeHit::RemoteConnect,
+        },
     ]
 }
 
@@ -88,6 +101,8 @@ pub enum WelcomeHit {
     AddWorkspace,
     /// The AI button: the AI picker (AC-9).
     AiSession,
+    /// The SSH entry: `remote.connect` (AC-R1).
+    RemoteConnect,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
