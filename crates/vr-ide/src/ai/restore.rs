@@ -79,7 +79,8 @@ pub fn restore(app: &mut App, state: &AiSection) {
         app.ai.width_percent = w.clamp(super::WIDTH_MIN, super::WIDTH_MAX);
         app.ai.width_cols = None;
     }
-    let path = std::env::var_os("PATH");
+    // Only a session to reopen waits for the login shell's PATH (A5).
+    let path = std::cell::OnceCell::new();
     // D71: tabs saved on a tool's own config while that tool now has accounts; one notice.
     let mut own_config: Vec<(String, Vec<String>)> = Vec::new();
     for s in state.sessions.iter().take(session::MAX_AI_SESSIONS) {
@@ -94,7 +95,8 @@ pub fn restore(app: &mut App, state: &AiSection) {
                 continue;
             }
         }
-        match check(app, s, path.as_deref()) {
+        let found = path.get_or_init(|| super::agent_path(app));
+        match check(app, s, found.as_deref()) {
             Err(why) => app.error(format!("Not reopened: {why}")),
             Ok((root, account)) => {
                 let tool = app

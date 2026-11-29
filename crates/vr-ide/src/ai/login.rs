@@ -86,6 +86,123 @@ pub fn run_launcher(_state: &Path, _tool: &str, _account: &str, target: &OsStr) 
     1
 }
 
+// ---- the login shell's PATH (A5) -------------------------------------------------------------
+// Kept with the other launch-time process of vr-ide's own: it runs once from `main`, for a local
+// launch, before any window has a place ([`super::spawn::LoginPath::for_launch`]).
+
+/// How long the login shell may take to print its `PATH` before it is given up on.
+pub const LOGIN_PATH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// The lines the probe prints around the `PATH`, so what the rc files print is ignored.
+const PATH_START: &str = "__VR_IDE_PATH_START__";
+const PATH_END: &str = "__VR_IDE_PATH_END__";
+
+/// Most output the probe reads from the shell.
+const PROBE_OUTPUT_MAX: u64 = 256 * 1024;
+
+/// The `PATH` the user's login shell sets up: `shell -l -i -c` (interactive, because the usual
+/// `~/.bashrc` returns early otherwise and that is where folders such as nvm's are added), run in
+/// `home` with no input, in a session of its own and without vr-ide's own variables. Nothing is
+/// changed; the rc files only run as they do in a new terminal. The error says why there is no
+/// `PATH`: the shell did not start, printed none, or did not answer within `timeout` (then its
+/// whole process group is killed).
+pub(crate) fn login_shell_path(
+    shell: &Path,
+    home: Option<&Path>,
+    timeout: std::time::Duration,
+) -> Result<std::ffi::OsString, String> {
+    use std::io::Read;
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
+
+    // The leading newline: a banner printed without one would hide the start marker.
+    let script =
+        format!("printf '\\n%s\\n' {PATH_START}; printenv PATH; printf '%s\\n' {PATH_END}");
+    let mut cmd = Command::new(shell);
+    cmd.args(["-l", "-i", "-c", &script])
+        .current_dir(home.unwrap_or(Path::new("/")))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    for k in super::spawn::internal_vars(std::env::vars_os()) {
+        cmd.env_remove(k);
+    }
+    // Its own session, so no controlling terminal: an interactive bash opens `/dev/tty` for job
+    // control and, outside the foreground group, stops itself waiting for it (or takes the
+    // terminal from vr-ide). Being a group leader, its whole group is killed on a timeout.
+    // SAFETY: setsid is async-signal-safe and touches no memory of the parent.
+    unsafe {
+        cmd.pre_exec(|| {
+            rustix::process::setsid()
+                .map(|_| ())
+                .map_err(std::io::Error::from)
+        });
+    }
+    let shown = shell.display();
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("{shown} did not start ({e})"))?;
+    let group = rustix::process::Pid::from_child(&child);
+    let mut out = child
+        .stdout
+        .take()
+        .ok_or_else(|| format!("{shown} gave no output"))?
+        .take(PROBE_OUTPUT_MAX);
+    let (tx, rx) = std::sync::mpsc::channel();
+    // Reads until the end marker, not to EOF: a background job the rc files start may keep the
+    // pipe open long after the shell has exited.
+    let reader = std::thread::Builder::new()
+        .name("vr-login-path".into())
+        .spawn(move || {
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let found = loop {
+                match out.read(&mut chunk) {
+                    Ok(0) | Err(_) => break parse_probe(&buf),
+                    Ok(n) => {
+                        buf.extend_from_slice(&chunk[..n]);
+                        if let Some(p) = parse_probe(&buf) {
+                            break Some(p);
+                        }
+                    }
+                }
+            };
+            let _ = tx.send(found);
+        });
+    let found = match reader {
+        Err(e) => Err(format!("{shown} could not be read ({e})")),
+        Ok(_) => match rx.recv_timeout(timeout) {
+            Ok(Some(p)) => Ok(p),
+            Ok(None) => Err(format!("{shown} printed no PATH")),
+            Err(_) => Err(format!(
+                "{shown} did not answer within {} s",
+                timeout.as_secs_f32()
+            )),
+        },
+    };
+    if found.is_err() {
+        let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
+    }
+    // Reaped off this thread: an rc file may leave the shell waiting on a job of its own.
+    let _ = std::thread::Builder::new()
+        .name("vr-login-reap".into())
+        .spawn(move || child.wait());
+    found
+}
+
+/// The `PATH` line between the probe's markers, once both were printed. The start marker may
+/// end a line that an rc file began without a newline.
+fn parse_probe(out: &[u8]) -> Option<std::ffi::OsString> {
+    let text = String::from_utf8_lossy(out);
+    let mut lines = text
+        .lines()
+        .skip_while(|l| !l.trim_end().ends_with(PATH_START));
+    lines.next()?;
+    let path = lines.next()?.trim_end();
+    (lines.next()?.trim_end() == PATH_END && path != PATH_END)
+        .then(|| std::ffi::OsString::from(path))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -11,6 +11,7 @@ pub mod clipboard;
 pub mod commands;
 mod config_reload;
 pub mod desktop;
+pub mod detach;
 pub mod event_loop;
 pub mod folder_picker;
 pub mod frontend;
@@ -39,6 +40,8 @@ mod ai_changes_tests;
 #[cfg(test)]
 mod ai_folder_tests;
 #[cfg(test)]
+mod ai_path_tests;
+#[cfg(test)]
 mod ai_switch_tests;
 #[cfg(test)]
 mod ai_tests;
@@ -54,6 +57,8 @@ mod config_reload_tests;
 mod context_keys_tests;
 #[cfg(test)]
 mod desktop_tests;
+#[cfg(test)]
+mod detach_tests;
 #[cfg(test)]
 mod dialog_tests;
 #[cfg(test)]

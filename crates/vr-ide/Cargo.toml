@@ -21,7 +21,7 @@ vr-git.workspace = true
 vr-remote.workspace = true
 vr-proto.workspace = true
 vr-almanac.workspace = true
-rustix = { workspace = true, features = ["event", "process", "rand"] }
+rustix = { workspace = true, features = ["event", "process", "rand", "stdio"] }
 ratatui.workspace = true
 crossterm.workspace = true
 arboard.workspace = true

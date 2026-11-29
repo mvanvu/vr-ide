@@ -288,6 +288,10 @@ pub(crate) fn background_pass(app: &mut App, now: Instant) {
     if crate::ai::picker::sync(app, now) {
         app.dirty = true;
     }
+    // A login shell PATH that could not be read is said once (A5).
+    if crate::ai::login_path_notice(app) {
+        app.dirty = true;
+    }
     // A limit event moves a session to another account; a switch under way goes on (AC-6).
     if crate::ai::switch::tick(app, now) {
         app.dirty = true;

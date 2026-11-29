@@ -9,11 +9,14 @@
 //! session then replaces (`crate::session`, D1).
 //! `vr-ide --install-desktop` / `--uninstall-desktop` (alone) add or remove the app-menu entry.
 //! `--tui` (with any of the editor forms above) runs the editor in the terminal; without it the
-//! editor opens its own window when this build has one and a display is reachable.
+//! editor opens its own window when this build has one and a display is reachable. Started from
+//! a terminal, the window leaves it once it shows (`crate::detach`, D95); `--foreground` keeps
+//! it there.
 use std::ffi::OsString;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+use crate::detach::FOREGROUND_FLAG as FG;
 use crate::workspace::{Workspace, WorkspaceError};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -42,7 +45,7 @@ impl fmt::Display for CliError {
             CliError::NotFound(p) => write!(f, "path does not exist: {}", p.display()),
             CliError::TooManyArgs => write!(
                 f,
-                "usage: vr-ide [{TUI_FLAG}] [<dir>|<file>]... | vr-ide [{TUI_FLAG}] <file>.{} | vr-ide [{TUI_FLAG}] {SESSION_FLAG} | vr-ide {INSTALL_DESKTOP_FLAG} | vr-ide {UNINSTALL_DESKTOP_FLAG}",
+                "usage: vr-ide [{TUI_FLAG}] [{FG}] [<dir>|<file>]... | vr-ide [{TUI_FLAG}] [{FG}] <file>.{} | vr-ide [{TUI_FLAG}] [{FG}] {SESSION_FLAG} | vr-ide {INSTALL_DESKTOP_FLAG} | vr-ide {UNINSTALL_DESKTOP_FLAG}",
                 vr_config::WORKSPACE_EXT
             ),
             CliError::Io(p, e) => write!(f, "cannot access {}: {e}", p.display()),

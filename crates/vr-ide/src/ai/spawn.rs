@@ -223,6 +223,121 @@ pub fn absolute_path(path: &OsStr) -> OsString {
     OsString::from(OsStr::from_bytes(&kept.join(&b':')))
 }
 
+/// The `PATH` agents are looked up on and run with: the login shell's entries first (what the
+/// user's terminal finds), then vr-ide's own entries it lacks; relative and empty entries never
+/// (SEC-8), no folder twice. `None` when neither has an absolute entry.
+pub fn tool_path(login: Option<&OsStr>, own: Option<&OsStr>) -> Option<OsString> {
+    let mut kept: Vec<&[u8]> = Vec::new();
+    for p in [login, own].into_iter().flatten() {
+        for d in p.as_bytes().split(|&b| b == b':') {
+            if d.first() == Some(&b'/') && !kept.contains(&d) {
+                kept.push(d);
+            }
+        }
+    }
+    (!kept.is_empty()).then(|| OsString::from(OsStr::from_bytes(&kept.join(&b':'))))
+}
+
+/// The login shell's `PATH` (A5): read once, in the background from startup, for a launch that
+/// did not come from a terminal (the desktop icon). Such a launch gets the session's `PATH`,
+/// which lacks the folders the user's shell adds (`~/.local/bin`, nvm, pnpm); a terminal launch
+/// already has them (and its `nvm use`, venv or direnv choices), so it probes nothing.
+#[derive(Clone, Default)]
+pub struct LoginPath(std::sync::Arc<LoginPathInner>);
+
+#[derive(Default)]
+struct LoginPathInner {
+    probe: std::sync::Mutex<Option<std::thread::JoinHandle<Result<OsString, String>>>>,
+    value: std::sync::OnceLock<Result<OsString, String>>,
+}
+
+impl LoginPath {
+    /// A known value (tests, or nothing to add); never reported as failed.
+    pub fn ready(path: Option<OsString>) -> LoginPath {
+        let inner = LoginPathInner::default();
+        let _ = inner.value.set(path.ok_or_else(String::new));
+        LoginPath(std::sync::Arc::new(inner))
+    }
+
+    /// Starts reading `shell`'s `PATH` in the background.
+    pub(crate) fn probe(shell: PathBuf, home: Option<PathBuf>) -> LoginPath {
+        let handle = std::thread::Builder::new()
+            .name("vr-login-path".into())
+            .spawn(move || {
+                super::login::login_shell_path(
+                    &shell,
+                    home.as_deref(),
+                    super::login::LOGIN_PATH_TIMEOUT,
+                )
+            })
+            .ok();
+        let inner = LoginPathInner {
+            probe: std::sync::Mutex::new(handle),
+            value: std::sync::OnceLock::new(),
+        };
+        LoginPath(std::sync::Arc::new(inner))
+    }
+
+    /// For this launch: nothing when it came from a terminal (`from_terminal`: a terminal on any
+    /// standard stream, or the window process a terminal launch detached), else a probe of
+    /// `shell` (`$SHELL`, absolute only).
+    pub fn for_launch(
+        from_terminal: bool,
+        shell: Option<OsString>,
+        home: Option<PathBuf>,
+    ) -> LoginPath {
+        match shell.map(PathBuf::from) {
+            Some(shell) if !from_terminal && shell.is_absolute() => LoginPath::probe(shell, home),
+            _ => LoginPath::ready(None),
+        }
+    }
+
+    /// The login shell's `PATH`; waits for the probe the first time (at most its timeout).
+    pub fn get(&self) -> Option<&OsStr> {
+        // Joined under the lock: a second caller waits there, then finds the value. Without a
+        // probe (the default) the value is "nothing", at once.
+        if self.0.value.get().is_none()
+            && let Ok(mut slot) = self.0.probe.lock()
+            && self.0.value.get().is_none()
+        {
+            let found = match slot.take() {
+                Some(h) => h.join().unwrap_or_else(|_| Err("the probe failed".into())),
+                None => Err(String::new()),
+            };
+            let _ = self.0.value.set(found);
+        }
+        self.0.value.get()?.as_ref().ok().map(OsString::as_os_str)
+    }
+
+    /// Without waiting: `Some` with the `PATH` (or `None` for none) once the probe has ended,
+    /// `None` while it still runs.
+    pub fn try_get(&self) -> Option<Option<&OsStr>> {
+        if self.0.value.get().is_none() {
+            let finished = self
+                .0
+                .probe
+                .try_lock()
+                .ok()
+                .is_some_and(|h| h.as_ref().is_none_or(|h| h.is_finished()));
+            if !finished {
+                return None;
+            }
+            return Some(self.get());
+        }
+        Some(self.0.value.get()?.as_ref().ok().map(OsString::as_os_str))
+    }
+
+    /// Why a started probe gave no `PATH`, once it has ended; `None` while it runs, after a
+    /// `PATH` was read, or without a probe.
+    pub fn failure(&self) -> Option<&str> {
+        self.try_get()?;
+        match self.0.value.get()? {
+            Err(e) if !e.is_empty() => Some(e),
+            _ => None,
+        }
+    }
+}
+
 /// vr-ide's own variables in `vars`: an agent never gets them.
 pub fn internal_vars(vars: impl Iterator<Item = (OsString, OsString)>) -> Vec<OsString> {
     vars.map(|(k, _)| k)
