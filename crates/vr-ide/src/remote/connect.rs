@@ -28,6 +28,7 @@ use vr_remote::ssh::argv::{SshEndpoint, clean_path, find_ssh};
 use vr_remote::ssh::control::{ControlMaster, user_config};
 use vr_remote::ssh::install::{self, ConnectOptions};
 use vr_remote::ssh::scripts::InstallDir;
+use vr_remote::supervisor::{Connector, SshConnector};
 
 use crate::i18n::{self, Lang};
 use crate::ssh::Target;
@@ -84,6 +85,12 @@ pub trait Backend: Send + Sync {
     ) -> Result<Remote, ConnectError>;
     /// Ends vr-ide's own master (`ssh -O exit`); nothing for the user's own `ControlPath`.
     fn close(&self, link: &Link);
+    /// What the reconnect supervisor of a remote window runs after a drop: the same endpoint,
+    /// master and options as the connect the user started (SEC-R17, SEC-R25). `None`: no
+    /// reconnect (a test backend without one).
+    fn connector(&self, _link: &Link, _opts: ConnectOptions) -> Option<Box<dyn Connector>> {
+        None
+    }
 }
 
 /// The real backend: vr-remote's ssh bootstrap.
@@ -129,6 +136,14 @@ impl Backend for SshBackend {
 
     fn close(&self, link: &Link) {
         link.cm.close(&link.ep);
+    }
+
+    fn connector(&self, link: &Link, opts: ConnectOptions) -> Option<Box<dyn Connector>> {
+        Some(Box::new(SshConnector::new(
+            link.ep.clone(),
+            link.cm.clone(),
+            opts,
+        )))
     }
 }
 
@@ -258,6 +273,9 @@ pub struct Connected {
     pub folders: Vec<PathBuf>,
     /// The user confirmed starting the helper as root.
     pub root: bool,
+    /// The options of this connect, for the reconnects after a drop (the same install folder,
+    /// helper source and root answer).
+    pub reconnect: ConnectOptions,
 }
 
 impl std::fmt::Debug for Connected {
@@ -503,6 +521,7 @@ impl Connect {
                     remote,
                     folders: std::mem::take(&mut self.folders),
                     root: self.allow_root,
+                    reconnect: self.options(),
                 })));
                 // The login tab now belongs to the window with the link.
                 self.login_open = false;
@@ -591,8 +610,7 @@ impl Connect {
         let Some(link) = self.link.clone() else {
             return;
         };
-        let mut opts = ConnectOptions::new(self.install_dir.clone(), self.helper.options());
-        opts.allow_root = self.allow_root;
+        let opts = self.options();
         let cancel = self.new_cancel();
         let (step_tx, step_rx) = mpsc::channel();
         self.steps = Some(step_rx);
@@ -603,6 +621,13 @@ impl Connect {
             let done = backend.connect(&link, opts, step_tx, cancel);
             let _ = tx.send(Msg::Done(done));
         });
+    }
+
+    /// The helper options of this connect (install folder, helper source, root answer).
+    fn options(&self) -> ConnectOptions {
+        let mut opts = ConnectOptions::new(self.install_dir.clone(), self.helper.options());
+        opts.allow_root = self.allow_root;
+        opts
     }
 
     fn new_cancel(&mut self) -> Arc<AtomicBool> {
