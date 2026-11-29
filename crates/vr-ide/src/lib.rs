@@ -82,6 +82,8 @@ mod remote_git_tests;
 #[cfg(test)]
 mod remote_search_tests;
 #[cfg(test)]
+mod remote_terminal_tests;
+#[cfg(test)]
 mod search_tests;
 #[cfg(test)]
 mod session_tests;

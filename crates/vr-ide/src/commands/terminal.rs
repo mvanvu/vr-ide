@@ -20,6 +20,8 @@ use vr_term::{
     TermError, TermStatus, Terminal, encode_key, encode_mouse, encode_paste,
 };
 
+mod remote;
+
 use super::dialog::DialogAction;
 use super::registry::{CmdArgs, CmdResult, CommandSpec};
 use crate::app::{App, Focus, WHEEL_LINES};
@@ -84,6 +86,9 @@ pub const HEIGHT_STEP: u16 = 5;
 pub const HEIGHT_MIN: u16 = 10;
 pub const HEIGHT_MAX: u16 = 90;
 
+/// The largest paste sent to a server PTY at once; the helper's input queue holds 1 MiB.
+pub const REMOTE_PASTE_MAX: usize = 256 * 1024;
+
 /// The shell when `$SHELL` is unset or cannot be started.
 const FALLBACK_SHELL: &str = "/bin/sh";
 
@@ -107,6 +112,9 @@ pub struct TermTab {
     /// An account's login running in this tab (D64) and its hold on the account (SEC-37): a
     /// removal is refused until the program exits ([`release_login_holds`]) or the tab closes.
     pub login: Option<(String, crate::ai::accounts::AccountLock)>,
+    /// The program runs in a PTY on the server of this SSH workspace (R24): its pid is a server
+    /// pid and its folder a server path, never looked up on the local disk.
+    remote: bool,
 }
 
 impl TermTab {
@@ -123,6 +131,7 @@ impl TermTab {
             ssh: None,
             cwd: None,
             login: None,
+            remote: false,
         }
     }
 
@@ -134,6 +143,11 @@ impl TermTab {
 
     pub fn running(&self) -> bool {
         self.status() == TermStatus::Running
+    }
+
+    /// The program runs on the server of this SSH workspace.
+    pub fn is_remote(&self) -> bool {
+        self.remote
     }
 
     pub fn pid(&self) -> Option<u32> {
@@ -150,8 +164,12 @@ impl TermTab {
                 .is_some_and(Terminal::shell_in_foreground)
     }
 
-    /// Name of the program holding the terminal's foreground (`/proc/<pgid>/comm`).
+    /// Name of the program holding the terminal's foreground (`/proc/<pgid>/comm`); `None` for a
+    /// server PTY, whose group id is the server's.
     pub fn foreground_name(&self) -> Option<String> {
+        if self.remote {
+            return None;
+        }
         let pgid = self.term.as_ref()?.foreground_pgid()?;
         let name = std::fs::read_to_string(format!("/proc/{pgid}/comm")).ok()?;
         let name = name.trim();
@@ -250,7 +268,11 @@ impl TermTab {
             _ => self
                 .shell
                 .file_name()
-                .map_or_else(|| "shell".to_string(), |n| n.to_string_lossy().into_owned()),
+                // A server PTY's shell is named by the server (SEC-R10).
+                .map_or_else(
+                    || "shell".to_string(),
+                    |n| crate::ui::safe_text::sanitize(&n.to_string_lossy()),
+                ),
         }
     }
 
@@ -291,6 +313,7 @@ impl TermTab {
             ssh: None,
             cwd: None,
             login: None,
+            remote: false,
         }
     }
 
@@ -492,8 +515,7 @@ fn hide_terminal(app: &mut App, _: CmdArgs) -> CmdResult {
 /// the keys, its shell started in the active file's root (the first root still on disk when
 /// that one is gone).
 pub fn new_terminal(app: &mut App) {
-    let cwd = new_tab_dir(app);
-    if add_tab_in(app, &cwd) {
+    if add_tab(app) {
         reveal(app);
     }
 }
@@ -850,12 +872,27 @@ fn step(app: &mut App, forward: bool) {
 /// Starts a terminal in a new tab and makes it active; a failure becomes an error notice.
 /// A new terminal tab in the root of the active file, else the first root (spec W).
 fn add_tab(app: &mut App) -> bool {
+    if app.is_remote() {
+        let dir = remote_tab_dir(app);
+        return add_remote_tab(app, dir);
+    }
     let cwd = new_tab_dir(app);
     add_tab_in(app, &cwd)
 }
 
+/// Where a server shell starts: the active file's root, else the first root; the server's home
+/// without a folder. Nothing is looked up on the local disk: these are server paths (SEC-R8).
+fn remote_tab_dir(app: &App) -> Option<PathBuf> {
+    app.active_root()
+        .or_else(|| app.workspace.roots().first())
+        .map(|r| r.path.clone())
+}
+
 /// A new terminal tab whose shell starts in `cwd`.
 pub(crate) fn add_tab_in(app: &mut App, cwd: &Path) -> bool {
+    if app.is_remote() {
+        return add_remote_tab(app, Some(cwd.to_path_buf()));
+    }
     let output = Arc::new(AtomicBool::new(false));
     match spawn(app, &output, cwd) {
         Ok((term, shell)) => {
@@ -867,6 +904,26 @@ pub(crate) fn add_tab_in(app: &mut App, cwd: &Path) -> bool {
         }
         Err(e) => {
             app.error(app.tf("terminal.error", &[("error", &e)]));
+            false
+        }
+    }
+}
+
+/// A new tab whose shell runs on the server of this SSH workspace, in `dir` (`None`: the home
+/// there), made active. False when nothing started (one notice says why).
+fn add_remote_tab(app: &mut App, dir: Option<PathBuf>) -> bool {
+    let output = Arc::new(AtomicBool::new(false));
+    match spawn_remote(app, &output, dir.clone()) {
+        Ok((term, shell)) => {
+            push_tab(app, term, shell, output, None, true);
+            if let Some(t) = app.terminal.tabs.last_mut() {
+                t.cwd = dir;
+                t.remote = true;
+            }
+            true
+        }
+        Err(text) => {
+            app.warn(text);
             false
         }
     }
@@ -893,6 +950,7 @@ pub(crate) fn push_tab(
         ssh,
         cwd: None,
         login: None,
+        remote: false,
     });
     if !activate {
         return;
@@ -924,6 +982,25 @@ pub(crate) fn replace_term(
 fn restart(app: &mut App) {
     let i = app.terminal.active;
     let output = Arc::new(AtomicBool::new(false));
+    if app.is_remote() {
+        // A server tab restarts in its own start folder there (AC-R15). A local tab left from
+        // before the window turned remote holds a local path, which is never sent: it starts
+        // where a new server tab would.
+        let dir = match app.terminal.tabs.get(i) {
+            Some(t) if t.remote => t.cwd.clone(),
+            _ => remote_tab_dir(app),
+        };
+        match spawn_remote(app, &output, dir.clone()) {
+            Ok((term, shell)) => {
+                replace_term(app, i, term, shell, output);
+                let tab = &mut app.terminal.tabs[i];
+                tab.remote = true;
+                tab.cwd = dir;
+            }
+            Err(text) => app.warn(text),
+        }
+        return;
+    }
     let cwd = app.work_dir();
     match spawn(app, &output, &cwd) {
         Ok((term, shell)) => replace_term(app, i, term, shell, output),
@@ -1016,16 +1093,20 @@ pub(crate) fn spawn_sized(
     env: Vec<(OsString, OsString)>,
     (cols, rows): (u16, u16),
 ) -> Result<Terminal, TermError> {
+    // The place switch (SEC-R8): an SSH workspace starts nothing on this machine; its
+    // programs run on the server ([`spawn_remote`]).
+    if app.is_remote() {
+        return Err(TermError::Spawn {
+            shell: program.display().to_string(),
+            reason: app.t("remote_term.local_refused").into(),
+        });
+    }
     let p = &app.terminal;
     let mut child = child_env(&p.env, crate::theme::ColorDepth::detect());
     child.extend(env);
     // SEC-38: every terminal child (shell, ssh, `/run`, agent) passes here.
     let extras = without_stray_vars(app.ai.state_dir.as_deref(), std::env::vars_os(), extras);
-    let (o, w) = (output.clone(), p.wake.clone());
-    let notify: vr_term::Notify = Arc::new(move || {
-        o.store(true, Ordering::Release);
-        w.store(true, Ordering::Release);
-    });
+    let notify = notify_for(app, output);
     Terminal::spawn_with(
         SpawnOptions {
             shell: program.to_path_buf(),
@@ -1039,6 +1120,51 @@ pub(crate) fn spawn_sized(
         extras,
         notify,
     )
+}
+
+/// The `Notify` of a terminal: sets `output` and the panel's wake flag.
+fn notify_for(app: &App, output: &Arc<AtomicBool>) -> vr_term::Notify {
+    let (o, w) = (output.clone(), app.terminal.wake.clone());
+    Arc::new(move || {
+        o.store(true, Ordering::Release);
+        w.store(true, Ordering::Release);
+    })
+}
+
+/// Starts the host's login shell on the server of this SSH workspace in `dir` (`None`: the
+/// home there) at the panel's size (AC-R9). Returns at once: the server is asked off the UI
+/// thread ([`remote::start`]). Only the locale and colour variables vr-remote allows are sent
+/// (SEC-R19). Err: the notice to show; "not connected" while the link is down (D32).
+fn spawn_remote(
+    app: &App,
+    output: &Arc<AtomicBool>,
+    dir: Option<PathBuf>,
+) -> Result<(Terminal, PathBuf), String> {
+    let not_connected = |host: &str| app.tf("remote_term.not_connected", &[("host", &host)]);
+    let Some(r) = app.remote() else {
+        return Err(not_connected("?"));
+    };
+    let host = crate::ui::safe_text::sanitize(&r.info().host);
+    let p = &app.terminal;
+    let mut env = child_env(&p.env, crate::theme::ColorDepth::detect());
+    env.extend(vr_remote::pty::local_env());
+    let (cols, rows) = spawn_size(app);
+    let start = remote::Start {
+        program: vr_remote::pty::Program::Shell,
+        dir,
+        env,
+        cols,
+        rows,
+        scrollback: p.scrollback,
+        extras: SpawnExtras::default(),
+        notify: notify_for(app, output),
+        lang: app.lang(),
+    };
+    match remote::start(r, start) {
+        Ok(term) => Ok((term, r.info().shell.clone())),
+        Err(remote::StartError::NotConnected) => Err(not_connected(&host)),
+        Err(remote::StartError::Term(e)) => Err(app.tf("terminal.error", &[("error", &e)])),
+    }
 }
 
 /// `extras` with the inherited `CLAUDE_CONFIG_DIR` / `CODEX_HOME` that point into vr-ide's
@@ -1309,7 +1435,10 @@ pub fn handle_key(app: &mut App, key: &KeyEvent) -> bool {
             .is_some_and(|c| app.keymap.keys_for("file.close").contains(c));
         if key.code == K::Enter && key.modifiers.is_empty() {
             if tab.ssh.is_some() {
-                super::ssh::reconnect(app, app.terminal.active);
+                // A plain ssh tab left from before the window turned remote stays ended (AC-R19).
+                if app.place_allows(crate::place_table::Where::LocalOnly("A plain SSH tab")) {
+                    super::ssh::reconnect(app, app.terminal.active);
+                }
             } else {
                 restart(app);
             }
@@ -1409,8 +1538,16 @@ pub fn paste(app: &mut App, text: &str) {
     if !tab.running() {
         return;
     }
+    let remote = tab.remote;
     tab.scroll_to_bottom();
     let bytes = encode_paste(text, tab.grid.modes);
+    if remote && bytes.len() > REMOTE_PASTE_MAX {
+        // The helper ends a PTY whose input queue overflows (1 MiB): a paste that size into a
+        // program that is not reading would end the program, so it is not sent.
+        let kib = REMOTE_PASTE_MAX / 1024;
+        app.warn(app.tf("remote_term.paste_too_big", &[("kib", &kib)]));
+        return;
+    }
     // The view returns to the bottom: a selection made on a scrolled view no longer applies.
     app.terminal.selection = None;
     send(app, &bytes);
@@ -1891,9 +2028,18 @@ pub fn quit_allowed_for(app: &mut App, action: DialogAction) -> bool {
     if std::mem::take(&mut app.terminal.quit_confirmed) {
         return true;
     }
-    let n = app.terminal.running();
+    // Local tabs left from before the window turned remote are named as local terminals.
+    let remote = (app.terminal.tabs.iter())
+        .filter(|t| t.is_remote() && t.running())
+        .count();
+    let local = app.terminal.running() - remote;
     let mut parts = Vec::new();
-    match n {
+    match remote {
+        0 => {}
+        1 => parts.push(app.t("remote_term.quit_one").to_string()),
+        n => parts.push(app.tf("remote_term.quit_many", &[("n", &n)])),
+    }
+    match local {
         0 => {}
         1 => parts.push(app.t("terminal.quit_one").to_string()),
         n => parts.push(app.tf("terminal.quit_many", &[("n", &n)])),
