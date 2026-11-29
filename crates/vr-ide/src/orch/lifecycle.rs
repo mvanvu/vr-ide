@@ -1,22 +1,32 @@
 //! Task git lifecycle (plan "Git writes", SEC-O1, SEC-O3): a task gets its own worktree on its
-//! own branch, and its commit holds only the files its row names.
+//! own branch, and that branch holds only the files its row names.
 //!
 //! - start: `<repo>/.claude/worktrees/<id>` on a new branch `team/<id>` from the main branch
 //!   (`master`), made through `vr-git-write` (the only git write path); the row then becomes
-//!   `in progress` with its worktree, branch and start time recorded through the board store.
-//!   A recording that fails takes the new worktree and branch back.
-//! - commit: the files changed in that worktree AND matched by the row's normalized `files`
-//!   globs are committed by name; every other changed file is reported and never added. A row
-//!   whose Files cell did not parse, or names no file, cannot commit.
+//!   `in progress` with its worktree, branch, base commit and start time recorded through the
+//!   board store. A recording refused before anything was written takes the new worktree and
+//!   branch back; a clean leftover of an interrupted start (on `team/<id>` at the main commit,
+//!   no changes) is adopted instead of failing.
+//! - commit: the worktree must be on `team/<id>` with its tip at the last recorded commit (or
+//!   the base), so no commit made outside commit_task rides along; then the files changed in it
+//!   AND matched by the row's normalized `files` globs are committed by name, every other
+//!   changed file is reported and never added, and the new commit replaces the row's commit
+//!   (its verdict cleared: a verdict binds to the commit it was given for). A row whose Files
+//!   cell did not parse, or names no file, cannot commit.
+//! - branch scope: [`TaskGit::branch_scope_ok`] checks every file of `base..tip` against the
+//!   globs; P2-8b calls it before a merge.
 //! - The worker that runs in the worktree is bound to it: [`Started::worker_role`] is the role
 //!   its session token is issued for, and [`bind_worker`] is the spawner's half of the mcp
-//!   `bind_root` contract (P2-12a calls it right after the spawn returns).
+//!   `bind_root` contract (P2-12a calls it once per token, right after the spawn returns).
 //!
 //! Git work runs outside the store's lock; the row is checked again before the result is
-//! recorded, so a row that changed meanwhile is refused rather than overwritten.
+//! recorded, so a row that changed meanwhile is refused rather than overwritten. A commit the
+//! board could not record is named in the error and recorded by the next commit_task call.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use vr_git_write::{Branch, GitWriter, MainBranch, Oid, Options, WriteError};
@@ -42,6 +52,13 @@ pub enum LifecycleError {
     Store(StoreError),
     /// A failure reported by the caller's board access, with the board revision when known.
     Board { text: String, revision: Option<u64> },
+    /// The commit was made but the board did not take it; the next commit_task records it.
+    Unrecorded {
+        id: String,
+        commit: String,
+        files: Vec<String>,
+        cause: String,
+    },
 }
 
 impl fmt::Display for LifecycleError {
@@ -51,6 +68,17 @@ impl fmt::Display for LifecycleError {
             LifecycleError::Git(e) => write!(f, "git: {e}"),
             LifecycleError::Store(e) => write!(f, "board: {e}"),
             LifecycleError::Board { text, .. } => f.write_str(text),
+            LifecycleError::Unrecorded {
+                id,
+                commit,
+                files,
+                cause,
+            } => write!(
+                f,
+                "committed {commit} for {id} ({}) but the board could not record it: {cause}; \
+                 call commit_task for {id} again once the board takes writes and it is recorded",
+                listed(files)
+            ),
         }
     }
 }
@@ -73,16 +101,30 @@ fn refuse<T>(text: impl Into<String>) -> Result<T> {
     Err(LifecycleError::Refused(text.into()))
 }
 
+/// Whether the error is known to come before the store wrote anything (so an undo is safe).
+fn before_any_write(e: &LifecycleError) -> bool {
+    match e {
+        LifecycleError::Refused(_) | LifecycleError::Board { .. } => true,
+        LifecycleError::Store(s) => matches!(
+            s,
+            StoreError::Stale { .. }
+                | StoreError::Diverged { .. }
+                | StoreError::ReadOnly
+                | StoreError::NoBoard
+                | StoreError::BadFeature(_)
+        ),
+        _ => false,
+    }
+}
+
 /// Access to one board's store for the length of a call (the tools keep stores behind a lock).
 pub trait Boards {
     fn with_board<T>(&self, f: impl FnOnce(&mut BoardStore) -> Result<T>) -> Result<T>;
 }
 
-impl Boards for std::sync::Mutex<BoardStore> {
+impl Boards for Mutex<BoardStore> {
     fn with_board<T>(&self, f: impl FnOnce(&mut BoardStore) -> Result<T>) -> Result<T> {
-        let mut s = self
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut s = self.lock().unwrap_or_else(PoisonError::into_inner);
         f(&mut s)
     }
 }
@@ -98,6 +140,8 @@ pub struct Started {
     pub base: String,
     /// The board revision that records it.
     pub revision: u64,
+    /// A leftover of an interrupted start was taken over instead of a new worktree.
+    pub adopted: bool,
 }
 
 impl Started {
@@ -119,28 +163,43 @@ pub struct Committed {
     pub files: Vec<String>,
     /// Changed files outside the row's globs: reported, never added.
     pub left_out: Vec<String>,
+    /// In-scope names git cannot be given safely (newline, NUL, leading `-`), with the reason;
+    /// not committed.
+    pub refused: Vec<String>,
     pub revision: u64,
 }
 
 /// The spawner's half of the mcp `bind_root` contract: bind `token` (issued for
 /// [`Started::worker_role`]) to the worker process `pid` right after its spawn returns, before
-/// anything else is done for that process. A refusal means the process or token is unknown;
-/// the spawner then stops the process and revokes the token.
+/// anything else is done for that process, exactly once per token (`bind_root` would move the
+/// grant to another pid). On a refusal the token is revoked here; the spawner stops the process.
 pub fn bind_worker(server: &McpServer, token: &Token, pid: u32) -> Result<()> {
     if server.bind_root(token, pid) {
         Ok(())
     } else {
+        server.revoke(token);
         refuse(format!(
-            "worker process {pid} or its token is unknown; stop it and revoke the token"
+            "worker process {pid} or its token is unknown; the token is revoked, stop the process"
         ))
     }
 }
 
-/// Git writes of task worktrees on one repo.
+/// A commit made but not yet on the board.
 #[derive(Debug, Clone)]
+struct Pending {
+    commit: String,
+    files: Vec<String>,
+    left_out: Vec<String>,
+    refused: Vec<String>,
+}
+
+/// Git writes of task worktrees on one repo.
+#[derive(Debug)]
 pub struct TaskGit {
     writer: GitWriter,
     main: MainBranch,
+    /// Commits made whose recording failed, by row ID (recorded on the next commit_task).
+    pending: Mutex<HashMap<String, Pending>>,
 }
 
 impl TaskGit {
@@ -150,6 +209,7 @@ impl TaskGit {
         Ok(TaskGit {
             writer: GitWriter::open(repo, opts)?,
             main: MainBranch::new(main)?,
+            pending: Mutex::new(HashMap::new()),
         })
     }
 
@@ -162,6 +222,37 @@ impl TaskGit {
         Ok(Branch::new(&format!("{}{id}", Branch::PREFIX))?)
     }
 
+    fn pending(&self) -> std::sync::MutexGuard<'_, HashMap<String, Pending>> {
+        self.pending.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// A leftover worktree of an interrupted start may be taken over only when it is on its
+    /// branch at the main commit with nothing changed.
+    fn adoptable(&self, worktree: &Path, branch: &Branch, base: &Oid) -> Result<()> {
+        let path = worktree.to_string_lossy();
+        let leftover = |why: String| {
+            refuse(format!(
+                "a leftover worktree {path} (branch {branch}) exists and {why}; remove it \
+                 (git worktree remove, git branch -d) or finish it by hand"
+            ))
+        };
+        let (head_ref, head) = match self.writer.task_head(worktree) {
+            Ok(h) => h,
+            Err(e) => return leftover(format!("is not a task worktree ({e})")),
+        };
+        if head_ref != format!("refs/heads/{branch}") {
+            return leftover(format!("is on {head_ref}"));
+        }
+        if head != *base {
+            return leftover(format!("is at {head}, not at the main commit {base}"));
+        }
+        let changed = self.writer.changed_files(worktree)?;
+        if !changed.is_empty() {
+            return leftover(format!("has {} changed file(s)", changed.len()));
+        }
+        Ok(())
+    }
+
     /// Creates the worktree and branch of row `id` and records them on the board.
     pub fn start_task(&self, boards: &impl Boards, id: &str) -> Result<Started> {
         boards.with_board(|s| {
@@ -171,7 +262,14 @@ impl TaskGit {
         let branch = Self::branch_of(id)?;
         let worktree = self.worktree_of(id);
         let base = self.writer.branch_oid(&self.main)?;
-        self.writer.worktree_add(&worktree, &branch, &base)?;
+        let adopted = match self.writer.worktree_add(&worktree, &branch, &base) {
+            Ok(()) => false,
+            Err(WriteError::Refused(t)) if t.ends_with("already exists") => {
+                self.adoptable(&worktree, &branch, &base)?;
+                true
+            }
+            Err(e) => return Err(e.into()),
+        };
 
         let path = worktree.to_string_lossy().into_owned();
         let recorded = boards.with_board(|s| {
@@ -183,6 +281,7 @@ impl TaskGit {
                 row.status = "in progress".to_owned();
                 row.runtime.worktree = Some(path.clone());
                 row.runtime.branch = Some(branch.as_str().to_owned());
+                row.runtime.base = Some(base.as_str().to_owned());
                 row.runtime.started_at = Some(at);
                 row.runtime.commit = None;
                 row.runtime.verdict = None;
@@ -195,9 +294,14 @@ impl TaskGit {
                 branch: branch.as_str().to_owned(),
                 base: base.as_str().to_owned(),
                 revision,
+                adopted,
             }),
+            Err(e) if adopted || !before_any_write(&e) => Err(LifecycleError::Refused(format!(
+                "{e}; the worktree {path} and branch {branch} are kept (the board may already \
+                 show part of the change); start_task adopts them once the board takes writes"
+            ))),
             Err(e) => {
-                // Not recorded: take the fresh worktree and branch back.
+                // Refused before any write: take the fresh worktree and branch back.
                 let undo = self
                     .writer
                     .worktree_remove(&worktree)
@@ -212,6 +316,62 @@ impl TaskGit {
         }
     }
 
+    /// Every file `base..tip` of row's branch brings must be in its Files globs (P2-8b calls
+    /// this before a merge). Returns the tip it checked.
+    pub fn branch_scope_ok(&self, row: &Row) -> Result<String> {
+        if let Some(p) = files_problem(row) {
+            return refuse(p);
+        }
+        let Some(base) = &row.runtime.base else {
+            return refuse(format!("{} has no recorded base commit", row.id));
+        };
+        let base = Oid::new(base)?;
+        let branch = Self::branch_of(&row.id)?;
+        let (tip, files) = self.writer.changed_between(&base, &branch)?;
+        let outside: Vec<String> = files
+            .iter()
+            .filter(|p| !p.to_str().is_some_and(|s| in_globs(&row.files, s)))
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        if !outside.is_empty() {
+            return refuse(format!(
+                "branch {branch} changes files outside the Files of {} since {base}: {}",
+                row.id,
+                listed(&outside)
+            ));
+        }
+        Ok(tip.as_str().to_owned())
+    }
+
+    /// Records a commit made earlier whose recording failed, when the worktree's tip is still
+    /// that commit. `Ok(None)` when there is none.
+    fn record_pending(&self, boards: &impl Boards, id: &str) -> Result<Option<Committed>> {
+        let Some(p) = self.pending().get(id).cloned() else {
+            return Ok(None);
+        };
+        let (_, head) = self.writer.task_head(&self.worktree_of(id))?;
+        if head.as_str() != p.commit {
+            self.pending().remove(id);
+            return Ok(None);
+        }
+        let revision =
+            record_commit(boards, id, &p.commit).map_err(|e| LifecycleError::Unrecorded {
+                id: id.to_owned(),
+                commit: p.commit.clone(),
+                files: p.files.clone(),
+                cause: e.to_string(),
+            })?;
+        self.pending().remove(id);
+        Ok(Some(Committed {
+            id: id.to_owned(),
+            commit: p.commit,
+            files: p.files,
+            left_out: p.left_out,
+            refused: p.refused,
+            revision,
+        }))
+    }
+
     /// Commits the files changed in row `id`'s worktree that its `files` globs name; the other
     /// changed files are reported and stay uncommitted. `message` defaults to `<id>: <task>`.
     pub fn commit_task(
@@ -220,36 +380,108 @@ impl TaskGit {
         id: &str,
         message: Option<&str>,
     ) -> Result<Committed> {
-        let (globs, default_message) = boards.with_board(|s| {
-            s.reload()?;
-            let row = committable(board_of(s)?, id, &self.worktree_of(id))?;
-            Ok((row.files.clone(), default_message(row)))
-        })?;
         let worktree = self.worktree_of(id);
-        let changed = self.writer.changed_files(&worktree)?;
-        let (files, left_out) = scope(&changed, &globs);
-        if files.is_empty() {
+        let row = boards.with_board(|s| {
+            s.reload()?;
+            committable(board_of(s)?, id, &worktree).cloned()
+        })?;
+        let recovered = self.record_pending(boards, id)?;
+        let expected = match &recovered {
+            Some(c) => c.commit.clone(),
+            None => match row
+                .runtime
+                .commit
+                .clone()
+                .or_else(|| row.runtime.base.clone())
+            {
+                Some(oid) => oid,
+                None => {
+                    return refuse(format!("{id} has no recorded base commit; start it again"));
+                }
+            },
+        };
+        let branch = Self::branch_of(id)?;
+        if row.runtime.branch.as_deref() != Some(branch.as_str()) {
             return refuse(format!(
-                "no changed file of {id} is in its Files globs; changed outside them: {}",
+                "{id} records the branch {:?}, not {branch}",
+                row.runtime.branch
+            ));
+        }
+        let (head_ref, head) = self.writer.task_head(&worktree)?;
+        if head_ref != format!("refs/heads/{branch}") {
+            return refuse(format!(
+                "the worktree of {id} is on {head_ref}, not {branch}; nothing was committed"
+            ));
+        }
+        if head.as_str() != expected {
+            return refuse(format!(
+                "{branch} is at {head}, the board expects {expected}: it carries commits not made \
+                 by commit_task; nothing was committed"
+            ));
+        }
+        self.branch_scope_ok(&row)?;
+
+        let changed = self.writer.changed_files(&worktree)?;
+        let (files, left_out, refused) = scope(&changed, &row.files);
+        if files.is_empty() {
+            if let Some(c) = recovered {
+                return Ok(c);
+            }
+            let unsafe_names = if refused.is_empty() {
+                String::new()
+            } else {
+                format!("; in scope but refused: {}", listed(&refused))
+            };
+            return refuse(format!(
+                "no changed file of {id} is in its Files globs; changed outside them: {}{unsafe_names}",
                 listed(&left_out)
             ));
         }
-        let message = message.map_or(default_message, str::to_owned);
+        let message = message.map_or_else(|| default_message(&row), str::to_owned);
         let oid: Oid = self.writer.commit_files(&worktree, &files, &message)?;
         let commit = oid.as_str().to_owned();
-        let revision = boards.with_board(|s| {
-            s.reload()?;
-            let index = position(board_of(s)?, id)?;
-            Ok(s.update(|b| b.rows[index].runtime.commit = Some(commit.clone()))?)
-        })?;
-        Ok(Committed {
-            id: id.to_owned(),
-            commit,
-            files,
-            left_out,
-            revision,
-        })
+        match record_commit(boards, id, &commit) {
+            Ok(revision) => Ok(Committed {
+                id: id.to_owned(),
+                commit,
+                files,
+                left_out,
+                refused,
+                revision,
+            }),
+            Err(e) => {
+                self.pending().insert(
+                    id.to_owned(),
+                    Pending {
+                        commit: commit.clone(),
+                        files: files.clone(),
+                        left_out,
+                        refused,
+                    },
+                );
+                Err(LifecycleError::Unrecorded {
+                    id: id.to_owned(),
+                    commit,
+                    files,
+                    cause: e.to_string(),
+                })
+            }
+        }
     }
+}
+
+/// Puts `commit` on row `id` and clears its verdict (a verdict binds to the commit it was
+/// given for).
+fn record_commit(boards: &impl Boards, id: &str, commit: &str) -> Result<u64> {
+    boards.with_board(|s| {
+        s.reload()?;
+        let index = position(board_of(s)?, id)?;
+        Ok(s.update(|b| {
+            let rt = &mut b.rows[index].runtime;
+            rt.commit = Some(commit.to_owned());
+            rt.verdict = None;
+        })?)
+    })
 }
 
 fn board_of(s: &BoardStore) -> Result<&Board> {
@@ -296,10 +528,10 @@ fn startable(board: &Board, id: &str) -> Result<usize> {
     }
     match row.status_kind() {
         Some(Status::Queued | Status::Waiting | Status::Paused | Status::Blocked | Status::Fix) => {
+            Ok(index)
         }
-        _ => return refuse(format!("{id} is {:?}, not a row to start", row.status)),
+        _ => refuse(format!("{id} is {:?}, not a row to start", row.status)),
     }
-    Ok(index)
 }
 
 /// Row `id` when its worktree may be committed.
@@ -342,18 +574,37 @@ fn default_message(row: &Row) -> String {
     }
 }
 
-/// Splits changed paths into the ones a glob names and the rest (non-UTF-8 paths are never in
-/// scope).
-fn scope(changed: &[PathBuf], globs: &[String]) -> (Vec<String>, Vec<String>) {
-    let mut files = Vec::new();
-    let mut left_out = Vec::new();
+fn in_globs(globs: &[String], path: &str) -> bool {
+    globs.iter().any(|g| glob_match(g, path))
+}
+
+/// Why git cannot be given `name` safely as a commit path, if so.
+fn unsafe_name(name: &str) -> Option<&'static str> {
+    if name.contains('\n') {
+        Some("newline in the name")
+    } else if name.contains('\0') {
+        Some("NUL in the name")
+    } else if name.starts_with('-') {
+        Some("leading '-'")
+    } else {
+        None
+    }
+}
+
+/// Splits changed paths into the ones a glob names, the rest (non-UTF-8 paths are never in
+/// scope), and in-scope names that cannot be committed safely (with the reason).
+fn scope(changed: &[PathBuf], globs: &[String]) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let (mut files, mut left_out, mut refused) = (Vec::new(), Vec::new(), Vec::new());
     for p in changed {
         match p.to_str() {
-            Some(s) if globs.iter().any(|g| glob_match(g, s)) => files.push(s.to_owned()),
+            Some(s) if in_globs(globs, s) => match unsafe_name(s) {
+                Some(why) => refused.push(format!("{s:?}: {why}")),
+                None => files.push(s.to_owned()),
+            },
             _ => left_out.push(p.to_string_lossy().into_owned()),
         }
     }
-    (files, left_out)
+    (files, left_out, refused)
 }
 
 /// At most [`MAX_LISTED`] paths, then a count.
@@ -379,10 +630,147 @@ fn now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
+// ---------------------------------------------------------------- glob matching
+
+/// One element of a glob segment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Tok {
+    Lit(char),
+    /// `?`: one character.
+    One,
+    /// `*`: any run of characters within the segment.
+    Star,
+    /// `[...]`: one character in (or, negated, not in) the ranges.
+    Class {
+        negated: bool,
+        ranges: Vec<(char, char)>,
+    },
+}
+
+/// One `/` segment of a glob: `**` or a token list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Seg {
+    AnyDepth,
+    Toks(Vec<Tok>),
+}
+
+impl Tok {
+    fn matches(&self, c: char) -> bool {
+        match self {
+            Tok::Lit(l) => *l == c,
+            Tok::One => true,
+            Tok::Star => false,
+            Tok::Class { negated, ranges } => {
+                ranges.iter().any(|(a, b)| (*a..=*b).contains(&c)) != *negated
+            }
+        }
+    }
+}
+
+/// Tokens of one segment; `None` for an unclosed `[`.
+fn parse_segment(seg: &str) -> Option<Vec<Tok>> {
+    let chars: Vec<char> = seg.chars().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        match chars[i] {
+            '*' => {
+                if out.last() != Some(&Tok::Star) {
+                    out.push(Tok::Star);
+                }
+                i += 1;
+            }
+            '?' => {
+                out.push(Tok::One);
+                i += 1;
+            }
+            '[' => {
+                let mut j = i + 1;
+                let negated = matches!(chars.get(j), Some('!' | '^'));
+                if negated {
+                    j += 1;
+                }
+                let start = j;
+                // A `]` right after `[` or `[!` is a member, not the end.
+                let mut end = None;
+                let mut k = start;
+                while k < chars.len() {
+                    if chars[k] == ']' && k > start {
+                        end = Some(k);
+                        break;
+                    }
+                    k += 1;
+                }
+                let end = end?;
+                let body = &chars[start..end];
+                let mut ranges = Vec::new();
+                let mut m = 0;
+                while m < body.len() {
+                    if m + 2 < body.len() && body[m + 1] == '-' {
+                        ranges.push((body[m], body[m + 2]));
+                        m += 3;
+                    } else {
+                        ranges.push((body[m], body[m]));
+                        m += 1;
+                    }
+                }
+                out.push(Tok::Class { negated, ranges });
+                i = end + 1;
+            }
+            c => {
+                out.push(Tok::Lit(c));
+                i += 1;
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Wildcard match with one backtrack point (the last star): O(pattern × text), no recursion.
+/// `is_star` marks the elements that match any run, `step` matches one element to one item.
+fn wild_match<P, T>(
+    pat: &[P],
+    text: &[T],
+    is_star: impl Fn(&P) -> bool,
+    step: impl Fn(&P, &T) -> bool,
+) -> bool {
+    let (mut p, mut t) = (0, 0);
+    let mut back: Option<(usize, usize)> = None;
+    while t < text.len() {
+        if p < pat.len() {
+            if is_star(&pat[p]) {
+                back = Some((p, t));
+                p += 1;
+                continue;
+            }
+            if step(&pat[p], &text[t]) {
+                p += 1;
+                t += 1;
+                continue;
+            }
+        }
+        match back {
+            Some((bp, bt)) => {
+                p = bp + 1;
+                t = bt + 1;
+                back = Some((bp, bt + 1));
+            }
+            None => return false,
+        }
+    }
+    pat[p..].iter().all(is_star)
+}
+
+fn segment_match(toks: &[Tok], name: &str) -> bool {
+    let chars: Vec<char> = name.chars().collect();
+    wild_match(toks, &chars, |t| *t == Tok::Star, |t, c| t.matches(*c))
+}
+
 /// Whether the repo-relative `path` is named by the normalized glob `glob`: `*` and `?` within
-/// one segment, `[...]` classes, `**` for any number of segments, `{a,b}` alternatives; a glob
-/// without wildcards also names everything below it (a directory). Strict otherwise: an empty
-/// or unbalanced glob names nothing.
+/// one segment (by character), `[...]` classes, `**` for any number of segments, `{a,b}`
+/// alternatives; a glob without wildcards also names everything below it (a directory). Strict
+/// otherwise: an empty or unbalanced glob names nothing. Linear-time per alternative (no
+/// backtracking recursion), so a hostile glob or name cannot stall a call.
 pub fn glob_match(glob: &str, path: &str) -> bool {
     let glob = glob.trim().trim_start_matches("./").trim_end_matches('/');
     if glob.is_empty() || path.is_empty() {
@@ -391,11 +779,31 @@ pub fn glob_match(glob: &str, path: &str) -> bool {
     let Some(alternatives) = expand(glob) else {
         return false;
     };
-    let segs: Vec<&str> = path.split('/').collect();
+    let names: Vec<&str> = path.split('/').collect();
     alternatives.iter().any(|g| {
-        let pat: Vec<&str> = g.split('/').collect();
-        segments_match(&pat, &segs)
-            || (!is_wild(g) && segs.len() > pat.len() && segs.starts_with(&pat))
+        let Some(segs) = g
+            .split('/')
+            .map(|s| {
+                if s == "**" {
+                    Some(Seg::AnyDepth)
+                } else {
+                    parse_segment(s).map(Seg::Toks)
+                }
+            })
+            .collect::<Option<Vec<Seg>>>()
+        else {
+            return false;
+        };
+        let full = wild_match(
+            &segs,
+            &names,
+            |s| *s == Seg::AnyDepth,
+            |s, name| matches!(s, Seg::Toks(t) if segment_match(t, name)),
+        );
+        let plain = !is_wild(g);
+        full || (plain
+            && names.len() > segs.len()
+            && g.split('/').eq(names[..segs.len()].iter().copied()))
     })
 }
 
@@ -440,52 +848,6 @@ fn expand(glob: &str) -> Option<Vec<String>> {
         }
     }
     Some(out)
-}
-
-fn segments_match(pat: &[&str], segs: &[&str]) -> bool {
-    match pat.split_first() {
-        None => segs.is_empty(),
-        Some((&"**", rest)) => (0..=segs.len()).any(|i| segments_match(rest, &segs[i..])),
-        Some((p, rest)) => segs.split_first().is_some_and(|(s, tail)| {
-            segment_match(p.as_bytes(), s.as_bytes()) && segments_match(rest, tail)
-        }),
-    }
-}
-
-/// One segment: `*`, `?` and `[...]` (`!` or `^` negates, `a-z` ranges).
-fn segment_match(pat: &[u8], text: &[u8]) -> bool {
-    match pat.split_first() {
-        None => text.is_empty(),
-        Some((b'*', rest)) => (0..=text.len()).any(|i| segment_match(rest, &text[i..])),
-        Some((b'?', rest)) => !text.is_empty() && segment_match(rest, &text[1..]),
-        Some((b'[', rest)) => {
-            let Some((&c, tail)) = text.split_first() else {
-                return false;
-            };
-            let (negated, body) = match rest.first() {
-                Some(b'!' | b'^') => (true, &rest[1..]),
-                _ => (false, rest),
-            };
-            // A `]` right after `[` or `[!` is a member, not the end.
-            let Some(end) = body.iter().skip(1).position(|&b| b == b']').map(|e| e + 1) else {
-                return false;
-            };
-            let class = &body[..end];
-            let mut hit = false;
-            let mut i = 0;
-            while i < class.len() {
-                if i + 2 < class.len() && class[i + 1] == b'-' {
-                    hit |= (class[i]..=class[i + 2]).contains(&c);
-                    i += 3;
-                } else {
-                    hit |= class[i] == c;
-                    i += 1;
-                }
-            }
-            hit != negated && segment_match(&body[end + 1..], tail)
-        }
-        Some((c, rest)) => text.first() == Some(c) && segment_match(rest, &text[1..]),
-    }
 }
 
 /// Temp git repos for the lifecycle tests here and in `tools.rs`: hermetic HOME, no system
@@ -844,5 +1206,265 @@ mod tests {
         let text = listed(&many);
         assert!(text.ends_with(" and 5 more"), "{text}");
         assert!(!text.contains("f200"));
+    }
+    fn wt_commit(r: &Repo, wt: &Path, files: &[(&str, &str)], msg: &str) -> String {
+        for (f, text) in files {
+            r.write(wt, f, text);
+            r.git(wt, &["add", "--", f]);
+        }
+        r.git(wt, &["commit", "-q", "-m", msg]);
+        r.git(wt, &["rev-parse", "HEAD"])
+    }
+
+    #[test]
+    fn a_commit_made_outside_commit_task_or_a_switched_branch_is_refused() {
+        let r = Repo::new();
+        let (git, boards) = open(&r);
+        let s = git.start_task(&boards, "T1").unwrap();
+        assert_eq!(
+            row(&boards, "T1").runtime.base.as_deref(),
+            Some(s.base.as_str())
+        );
+        // A worker commits by itself, sneaking an out-of-scope file onto the branch.
+        let sneaked = wt_commit(
+            &r,
+            &s.worktree,
+            &[("src/a.rs", "a2\n"), ("extra.txt", "x\n")],
+            "sneak",
+        );
+        r.write(&s.worktree, "docs/n.md", "n\n");
+        let why = refused(git.commit_task(&boards, "T1", None));
+        assert!(why.contains("not made by commit_task"), "{why}");
+        assert_eq!(r.git(&s.worktree, &["rev-parse", "HEAD"]), sneaked);
+        // The merge-side check sees the foreign file too.
+        let why = refused(git.branch_scope_ok(&row(&boards, "T1")));
+        assert!(
+            why.contains("extra.txt") && !why.contains("src/a.rs"),
+            "{why}"
+        );
+        assert!(row(&boards, "T1").runtime.commit.is_none());
+
+        // A worktree switched to another team branch is refused as well.
+        let r2 = Repo::new();
+        let (git2, boards2) = open(&r2);
+        let s2 = git2.start_task(&boards2, "T1").unwrap();
+        r2.git(&s2.worktree, &["switch", "-q", "-c", "team/other"]);
+        r2.write(&s2.worktree, "src/a.rs", "a2\n");
+        let why = refused(git2.commit_task(&boards2, "T1", None));
+        assert!(why.contains("refs/heads/team/other"), "{why}");
+        assert_eq!(
+            r2.git(&s2.worktree, &["rev-parse", "HEAD"]),
+            r2.git(&r2.root, &["rev-parse", "master"])
+        );
+    }
+
+    #[test]
+    fn branch_scope_ok_passes_scoped_work_and_names_the_tip() {
+        let r = Repo::new();
+        let (git, boards) = open(&r);
+        let s = git.start_task(&boards, "T1").unwrap();
+        assert_eq!(git.branch_scope_ok(&row(&boards, "T1")).unwrap(), s.base);
+        r.write(&s.worktree, "src/a.rs", "a2\n");
+        let c = git.commit_task(&boards, "T1", None).unwrap();
+        assert_eq!(git.branch_scope_ok(&row(&boards, "T1")).unwrap(), c.commit);
+        // No base recorded (a row started before bases were kept): refused.
+        boards
+            .lock()
+            .unwrap()
+            .update(|b| b.rows[0].runtime.base = None)
+            .unwrap();
+        assert!(refused(git.branch_scope_ok(&row(&boards, "T1"))).contains("no recorded base"));
+        assert!(refused(git.commit_task(&boards, "T1", None)).contains("no recorded base"));
+    }
+
+    #[test]
+    fn a_markdown_edited_during_the_commit_is_re_imported_and_the_commit_recorded() {
+        let r = Repo::new();
+        let (git, boards) = open(&r);
+        let s = git.start_task(&boards, "T1").unwrap();
+        // A post-commit hook edits the markdown while the commit runs: the record re-imports
+        // the diverged board first, then records.
+        let md = r.root.join(".vr-team/workspace/02_tasks-x.md");
+        let hook = r.root.join(".git/hooks/post-commit");
+        std::fs::write(
+            &hook,
+            format!("#!/bin/sh\nprintf '\\n' >> '{}'\n", md.display()),
+        )
+        .unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        r.write(&s.worktree, "src/a.rs", "a2\n");
+        let c = git.commit_task(&boards, "T1", None).unwrap();
+        assert_eq!(
+            row(&boards, "T1").runtime.commit.as_deref(),
+            Some(c.commit.as_str())
+        );
+    }
+
+    /// Fails the n-th board access once (1-based), with a store refusal.
+    struct Flaky {
+        inner: Mutex<BoardStore>,
+        calls: std::cell::Cell<usize>,
+        fail_at: usize,
+    }
+
+    impl Boards for Flaky {
+        fn with_board<T>(&self, f: impl FnOnce(&mut BoardStore) -> Result<T>) -> Result<T> {
+            let n = self.calls.get() + 1;
+            self.calls.set(n);
+            if n == self.fail_at {
+                return Err(LifecycleError::Store(StoreError::ReadOnly));
+            }
+            self.inner.with_board(f)
+        }
+    }
+
+    #[test]
+    fn a_commit_the_board_did_not_take_is_named_and_recorded_on_the_next_call() {
+        let r = Repo::new();
+        let (git, boards) = open(&r);
+        let s = git.start_task(&boards, "T1").unwrap();
+        boards
+            .lock()
+            .unwrap()
+            .update(|b| b.rows[0].runtime.verdict = Some("APPROVED".into()))
+            .unwrap();
+        // Access 1 reads the row, access 2 records the commit: that one fails.
+        let flaky = Flaky {
+            inner: boards,
+            calls: std::cell::Cell::new(0),
+            fail_at: 2,
+        };
+        r.write(&s.worktree, "src/a.rs", "a2\n");
+        let head = match git.commit_task(&flaky, "T1", None) {
+            Err(e @ LifecycleError::Unrecorded { .. }) => {
+                let LifecycleError::Unrecorded { commit, files, .. } = &e else {
+                    unreachable!()
+                };
+                assert_eq!(files, &["src/a.rs"]);
+                assert!(e.to_string().contains(commit.as_str()), "{e}");
+                commit.clone()
+            }
+            other => panic!("expected an unrecorded commit, got {other:?}"),
+        };
+        assert_eq!(r.git(&s.worktree, &["rev-parse", "HEAD"]), head);
+        assert!(row(&flaky.inner, "T1").runtime.commit.is_none());
+        // The next call records it (nothing new in scope) and clears the old verdict.
+        let c = git.commit_task(&flaky, "T1", None).unwrap();
+        assert_eq!(c.commit, head);
+        assert_eq!(c.files, ["src/a.rs"]);
+        let t1 = row(&flaky.inner, "T1");
+        assert_eq!(t1.runtime.commit.as_deref(), Some(head.as_str()));
+        assert!(t1.runtime.verdict.is_none());
+        // And later work commits on top of it normally.
+        r.write(&s.worktree, "docs/x.md", "x\n");
+        let c2 = git.commit_task(&flaky, "T1", None).unwrap();
+        assert_eq!(c2.files, ["docs/x.md"]);
+    }
+
+    #[test]
+    fn a_new_commit_clears_the_verdict() {
+        let r = Repo::new();
+        let (git, boards) = open(&r);
+        let s = git.start_task(&boards, "T1").unwrap();
+        boards
+            .lock()
+            .unwrap()
+            .update(|b| b.rows[0].runtime.verdict = Some("APPROVED".into()))
+            .unwrap();
+        r.write(&s.worktree, "src/a.rs", "a2\n");
+        git.commit_task(&boards, "T1", None).unwrap();
+        assert!(row(&boards, "T1").runtime.verdict.is_none());
+    }
+
+    #[test]
+    fn an_in_scope_name_with_a_newline_is_refused_and_the_rest_commits() {
+        let r = Repo::new();
+        let (git, boards) = open(&r);
+        let s = git.start_task(&boards, "T1").unwrap();
+        r.write(&s.worktree, "docs/a\nb.md", "x\n");
+        r.write(&s.worktree, "src/a.rs", "a2\n");
+        let c = git.commit_task(&boards, "T1", None).unwrap();
+        assert_eq!(c.files, ["src/a.rs"]);
+        assert_eq!(c.refused.len(), 1);
+        assert!(c.refused[0].contains("newline"), "{:?}", c.refused);
+        // Only refused names in scope: a clear refusal.
+        let why = refused(git.commit_task(&boards, "T1", None));
+        assert!(
+            why.contains("in scope but refused") && why.contains("newline"),
+            "{why}"
+        );
+
+        let globs = vec!["x/*".to_owned()];
+        let changed: Vec<PathBuf> = ["x/ok", "x/a\nb", "x/-o", "y/z"]
+            .iter()
+            .map(PathBuf::from)
+            .collect();
+        let (files, left, bad) = scope(&changed, &globs);
+        assert_eq!(files, ["x/ok", "x/-o"]);
+        assert_eq!(left, ["y/z"]);
+        assert_eq!(bad.len(), 1);
+        let (_, _, bad) = scope(&[PathBuf::from("-x")], &["*".to_owned()]);
+        assert!(bad[0].contains("leading"));
+    }
+
+    #[test]
+    fn an_interrupted_start_is_adopted_when_clean_and_named_when_not() {
+        let r = Repo::new();
+        let (git, boards) = open(&r);
+        // vr-ide died after worktree_add: worktree and branch exist, row still queued.
+        let w = GitWriter::open(&r.root, r.opts()).unwrap();
+        let base = Oid::new(&r.git(&r.root, &["rev-parse", "master"])).unwrap();
+        let wt = r.root.join(".claude/worktrees/T1");
+        w.worktree_add(&wt, &Branch::new("team/T1").unwrap(), &base)
+            .unwrap();
+        let s = git.start_task(&boards, "T1").unwrap();
+        assert!(s.adopted);
+        assert_eq!(
+            row(&boards, "T1").runtime.base.as_deref(),
+            Some(base.as_str())
+        );
+
+        // A leftover with changes is not taken over; the message names it.
+        let r2 = Repo::new();
+        let (git2, boards2) = open(&r2);
+        let w2 = GitWriter::open(&r2.root, r2.opts()).unwrap();
+        let wt2 = r2.root.join(".claude/worktrees/T1");
+        w2.worktree_add(&wt2, &Branch::new("team/T1").unwrap(), &base_of(&r2))
+            .unwrap();
+        r2.write(&wt2, "src/a.rs", "half done\n");
+        let why = refused(git2.start_task(&boards2, "T1"));
+        assert!(
+            why.contains("leftover worktree") && why.contains("team/T1"),
+            "{why}"
+        );
+        assert!(row(&boards2, "T1").runtime.is_empty());
+        assert!(wt2.join("src/a.rs").exists());
+    }
+
+    fn base_of(r: &Repo) -> Oid {
+        Oid::new(&r.git(&r.root, &["rev-parse", "master"])).unwrap()
+    }
+
+    #[test]
+    fn hostile_globs_and_names_finish_fast_and_match_by_character() {
+        let t0 = std::time::Instant::now();
+        let name = "a".repeat(255);
+        assert!(!glob_match(&format!("{}b", "*a".repeat(30)), &name));
+        let deep = vec!["d"; 200].join("/") + "/y";
+        assert!(!glob_match(&format!("{}x", "**/".repeat(30)), &deep));
+        assert!(glob_match(&format!("{}y", "**/".repeat(30)), &deep));
+        assert!(
+            t0.elapsed() < std::time::Duration::from_secs(1),
+            "{:?}",
+            t0.elapsed()
+        );
+        assert!(glob_match("?.md", "é.md"));
+        assert!(!glob_match("??.md", "é.md"));
+        assert!(!glob_match("[!a].md", "a.md"));
+        assert!(glob_match("[!a].md", "é.md"));
+        assert!(glob_match("[]x].md", "].md"));
     }
 }

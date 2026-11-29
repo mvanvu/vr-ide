@@ -1509,6 +1509,7 @@ impl ToolEnv {
         Ok(json!({
             "board": feature, "revision": s.revision, "id": s.id, "status": "in progress",
             "worktree": s.worktree.to_string_lossy(), "branch": s.branch, "base": s.base,
+            "adopted": s.adopted,
         }))
     }
 
@@ -1527,7 +1528,7 @@ impl ToolEnv {
         Ok(json!({
             "board": feature, "revision": c.revision, "id": c.id, "commit": c.commit,
             "committed": c.files, "left_out": lifecycle::listed(&c.left_out),
-            "left_out_count": c.left_out.len(),
+            "left_out_count": c.left_out.len(), "refused": c.refused,
         }))
     }
 }

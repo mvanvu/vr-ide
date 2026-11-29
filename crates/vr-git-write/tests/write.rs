@@ -1164,3 +1164,43 @@ fn reads_for_the_task_lifecycle_name_the_main_commit_and_the_changed_files() {
     refused(w.changed_files(&plain));
     refused(w.changed_files(Path::new("relative")));
 }
+
+#[test]
+fn task_head_and_changed_between_read_the_branch() {
+    let fx = Fx::new();
+    let w = fx.writer();
+    let base = fx.oid(&fx.repo, "master");
+    let wt = fx.add_task(&w, "t");
+    assert_eq!(
+        w.task_head(&wt).unwrap(),
+        ("refs/heads/team/t".to_string(), base.clone())
+    );
+    let (tip, files) = w.changed_between(&base, &branch("t")).unwrap();
+    assert_eq!(tip, base);
+    assert!(files.is_empty());
+    fx.write_in(&wt, "a.txt", "a2\n");
+    fx.write_in(&wt, "d/n.txt", "n\n");
+    fx.git(&wt, &["add", "a.txt", "d/n.txt"]);
+    fx.git(&wt, &["commit", "-q", "-m", "c1"]);
+    fx.git(&wt, &["mv", "b.txt", "c.txt"]);
+    fx.git(&wt, &["commit", "-q", "-m", "c2"]);
+    let (tip, files) = w.changed_between(&base, &branch("t")).unwrap();
+    assert_eq!(tip, fx.oid(&wt, "HEAD"));
+    let names: Vec<String> = files
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names, ["a.txt", "b.txt", "c.txt", "d/n.txt"]);
+    // Not an ancestor, or no such branch: refused.
+    let side = fx.add_task(&w, "side");
+    fx.write_in(&side, "s.txt", "s\n");
+    fx.git(&side, &["add", "s.txt"]);
+    fx.git(&side, &["commit", "-q", "-m", "s"]);
+    let s_oid = fx.oid(&side, "HEAD");
+    assert!(refused(w.changed_between(&s_oid, &branch("t"))).contains("ancestor"));
+    assert!(refused(w.changed_between(&base, &branch("none"))).contains("does not exist"));
+    // A worktree on a switched branch reports that branch.
+    fx.git(&wt, &["switch", "-q", "-c", "team/other"]);
+    assert_eq!(w.task_head(&wt).unwrap().0, "refs/heads/team/other");
+    refused(w.task_head(&fx.repo));
+}

@@ -395,6 +395,9 @@ impl GitWriter {
             self.runner.git(
                 &wt,
                 &[
+                    // A read: never take index.lock to refresh the index, so a worker's own git
+                    // command in the worktree does not fail on the lock.
+                    os("--no-optional-locks"),
                     os("status"),
                     os("--porcelain=v1"),
                     os("-z"),
@@ -415,6 +418,84 @@ impl GitWriter {
         files.sort();
         files.dedup();
         Ok(files)
+    }
+
+    /// Read only: the branch the task worktree `worktree` is on (`refs/heads/team/...`) and the
+    /// commit its HEAD names.
+    pub fn task_head(&self, worktree: &Path) -> Result<(String, Oid)> {
+        let wt = self.worktree_path(worktree, false)?;
+        self.linked_worktree(&wt, Kind::Task)?;
+        let out = ok(
+            self.runner
+                .git(&wt, &[os("symbolic-ref"), os("-q"), os("HEAD")])?,
+            "symbolic-ref",
+        )?;
+        let head_ref = String::from_utf8_lossy(&out).trim().to_string();
+        Ok((head_ref, self.head(&wt)?))
+    }
+
+    /// Read only: the files that differ between `base` and the tip of `branch`, repo-relative
+    /// and sorted (a rename is its deletion plus its new file). Refused unless `base` is an
+    /// ancestor of the tip, so the list is everything the branch would bring on top of `base`.
+    pub fn changed_between(&self, base: &Oid, branch: &Branch) -> Result<(Oid, Vec<PathBuf>)> {
+        use std::os::unix::ffi::OsStrExt;
+        self.commit_exists(base)?;
+        let tip_spec = format!("{}^{{commit}}", branch.full_ref());
+        let out = self.runner.git(
+            &self.root,
+            &[
+                os("rev-parse"),
+                os("--verify"),
+                os("--quiet"),
+                os("--end-of-options"),
+                os(&tip_spec),
+            ],
+        )?;
+        if out.code != 0 {
+            return Err(WriteError::Refused(format!(
+                "branch {branch} does not exist"
+            )));
+        }
+        let tip = Oid::new(String::from_utf8_lossy(&out.stdout).trim())?;
+        let anc = self.runner.git(
+            &self.root,
+            &[
+                os("merge-base"),
+                os("--is-ancestor"),
+                os(base.as_str()),
+                os(tip.as_str()),
+            ],
+        )?;
+        if anc.code != 0 {
+            return Err(WriteError::Refused(format!(
+                "{base} is not an ancestor of {branch}"
+            )));
+        }
+        let out = ok(
+            self.runner.git(
+                &self.root,
+                &[
+                    os("diff"),
+                    os("--name-only"),
+                    os("-z"),
+                    os("--no-renames"),
+                    os("--no-ext-diff"),
+                    os("--no-textconv"),
+                    os(base.as_str()),
+                    os(tip.as_str()),
+                    os("--"),
+                ],
+            )?,
+            "diff",
+        )?;
+        let mut files: Vec<PathBuf> = out
+            .split(|&b| b == 0)
+            .filter(|p| !p.is_empty())
+            .map(|p| PathBuf::from(OsStr::from_bytes(p)))
+            .collect();
+        files.sort();
+        files.dedup();
+        Ok((tip, files))
     }
 
     /// `None` when the main worktree's HEAD is `expected`, else what it is.
