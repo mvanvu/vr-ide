@@ -30,6 +30,8 @@ const PLAIN_SSH: Where = LocalOnly("A plain SSH tab");
 /// T4a: the team copy and its `--plugin-dir` path are on the local disk; a server claude
 /// could not load them.
 const AI_TEAM: Where = LocalOnly("The AI team");
+/// P2-11: the board is read through the local orchestrator store (SEC-O13).
+const TEAM_BOARD: Where = LocalOnly("The team board");
 
 /// Every registered command id.
 pub const COMMANDS: &[(&str, Where)] = &[
@@ -122,6 +124,7 @@ pub const COMMANDS: &[(&str, Where)] = &[
     ("ai.changes", AI_CHANGES),
     ("ai.keep", AI_CHANGES),
     ("ai.revert", AI_CHANGES),
+    ("team.board", TEAM_BOARD),
 ];
 
 /// Every slash command name (without the slash).
