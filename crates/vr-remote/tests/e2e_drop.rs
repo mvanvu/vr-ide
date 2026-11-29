@@ -362,8 +362,11 @@ fn cut_before_end(b: &common::Built, check_temp: bool) {
     let r0 = common::read_bytes(up);
     let place = w.place.clone();
     let saver = thread::spawn(move || place.save_doc(&mut doc, SaveHow::Checked));
+    // The relay can take in only what fits in the 64 KiB pipe to the stopped helper (less any
+    // bytes the helper had not read yet), plus one pending read; it was seen stopping 132 bytes
+    // past 64 KiB. Half the pipe means the save's `Write` and its first Data are past the relay.
     assert!(
-        common::wait_for(T, || common::read_bytes(up) >= r0 + 64 * 1024),
+        common::wait_for(T, || common::read_bytes(up) >= r0 + 32 * 1024),
         "the save's first bytes left the client"
     );
     // The relay stops too, so the helper gets only what is already in the pipe to it: far less
@@ -396,14 +399,10 @@ fn e2e_drop_cut_before_end_keeps_the_old_file() {
     cut_before_end(&b, false);
 }
 
-/// Finding R30-F1: the helper can exit at the end of its grace (at once when no terminal is
-/// left) before the write worker of a cut upload has seen the end of its input and dropped its
-/// temp file, so `.a.txt.vr-tmp.<hex>` stays behind (2 of 3 runs). Code: the grace wait
-/// `wait_grace(|| procs::live(&ctx), …)` in `crates/vr-server/src/conn.rs` against the write
-/// worker `receive` in `crates/vr-server/src/fs_write.rs` (polls its input every 100 ms).
-/// Tracked as FR-15; un-ignore with the fix.
+/// R30-F1: the helper exits at once when no terminal is left; it must not exit while the write
+/// worker of a cut upload still holds its temp file (`Saves::wait_idle` in
+/// `crates/vr-server/src/conn.rs`), or `.a.txt.vr-tmp.<hex>` stays behind.
 #[test]
-#[ignore = "R30-F1: helper exits before a cut upload's temp file is removed"]
 fn e2e_drop_cut_before_end_leaves_no_temp() {
     let Some(b) = need!("e2e_drop_cut_before_end_leaves_no_temp") else {
         return;

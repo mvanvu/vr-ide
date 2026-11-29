@@ -7,15 +7,22 @@
 
 use std::fs;
 use std::io::{Read, Write};
+use std::os::fd::OwnedFd;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use rustix::fs::{FlockOperation, Mode, OFlags};
+use sha2::{Digest, Sha256};
+use vr_proto::limits::MAX_DATA;
 use vr_proto::marker::{MARKER_LEN, Nonce, start_line, start_marker};
-use vr_proto::msg::{AgentTool, ClientMsg, Event, Program, Request, Response, ServerMsg};
+use vr_proto::msg::{
+    AgentTool, ClientMsg, Event, Expect, Program, Request, Response, ServerMsg, Token,
+};
 
 const WAIT: Duration = Duration::from_secs(10);
 
@@ -31,7 +38,7 @@ esac
 type Incoming = Result<Option<ServerMsg>, vr_proto::ProtoError>;
 
 struct Helper {
-    _tmp: tempfile::TempDir,
+    tmp: tempfile::TempDir,
     child: Option<Child>,
     stdin: Option<ChildStdin>,
     rx: Receiver<Incoming>,
@@ -86,7 +93,7 @@ impl Helper {
             }
         });
         let mut h = Helper {
-            _tmp: tmp,
+            tmp,
             child: Some(child),
             stdin: Some(stdin),
             rx,
@@ -333,4 +340,138 @@ fn drop_shutdown_cleans_up_at_once_inside_the_client_deadline() {
     assert_eq!(st.code(), Some(0));
     let left = with_marker(&m);
     assert!(left.is_empty(), "left after Shutdown: {left:?}");
+}
+
+// --- saves running when the connection ends (R30-F1, SEC-R14) --------------------------------
+//
+// The process exits as soon as `serve` returns, killing every thread on the spot: the exit must
+// wait for a running save, or its temp file stays on the host (cut before End) or its rename
+// never happens (cut past End).
+
+impl Helper {
+    /// `ws/a.txt` holding `bytes`, its root id and its token.
+    fn workspace_file(&mut self, bytes: &[u8]) -> (PathBuf, u32, Token) {
+        let ws = self.tmp.path().join("ws");
+        fs::create_dir_all(&ws).expect("ws");
+        fs::write(ws.join("a.txt"), bytes).expect("write");
+        let id = self.req(Request::OpenRoot {
+            path: ws.as_os_str().as_bytes().to_vec(),
+        });
+        let root = match self.until_res(id) {
+            Ok(Response::Root { root, .. }) => root,
+            other => panic!("OpenRoot: {other:?}"),
+        };
+        let id = self.req(Request::Hash {
+            root,
+            rel: b"a.txt".to_vec(),
+        });
+        let token = match self.until_res(id) {
+            Ok(Response::Token(t)) => t,
+            other => panic!("Hash: {other:?}"),
+        };
+        (ws, root, token)
+    }
+
+    /// Opens a save of `a.txt` declaring `bytes` and sends the first `sent` of them, no End.
+    fn begin_save(&mut self, root: u32, token: Token, bytes: &[u8], sent: usize) -> u32 {
+        let id = self.req(Request::Write {
+            root,
+            rel: b"a.txt".to_vec(),
+            expect: Expect::Token(token),
+            save_id: [7; 16],
+            size: bytes.len() as u64,
+            sha256: Sha256::digest(bytes).into(),
+            new_mode: None,
+        });
+        for chunk in bytes[..sent].chunks(MAX_DATA) {
+            self.send(ClientMsg::Data {
+                stream: id,
+                data: chunk.to_vec(),
+            });
+        }
+        id
+    }
+}
+
+fn temps(dir: &Path) -> Vec<PathBuf> {
+    fs::read_dir(dir)
+        .expect("ls")
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .is_some_and(|n| n.as_bytes().windows(8).any(|w| w == b".vr-tmp."))
+        })
+        .collect()
+}
+
+fn wait_until(what: &str, cond: impl Fn() -> bool) {
+    let until = Instant::now() + WAIT;
+    while !cond() {
+        assert!(Instant::now() < until, "timed out waiting for {what}");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn hold_dir_lock(dir: &Path) -> OwnedFd {
+    let fd = rustix::fs::open(
+        dir,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .expect("dir");
+    rustix::fs::flock(&fd, FlockOperation::LockExclusive).expect("flock");
+    fd
+}
+
+#[test]
+fn drop_cut_before_end_leaves_no_temp_after_the_helper_exits() {
+    // The race lost 2 runs out of 3 in R30; ten rounds make a pass meaningful.
+    for _ in 0..10 {
+        let mut h = Helper::start(Some("0"));
+        let (ws, root, token) = h.workspace_file(b"original");
+        let bytes = vec![b'n'; 300_000];
+        h.begin_save(root, token, &bytes, 150_000);
+        wait_until("the temp file", || temps(&ws).len() == 1);
+        h.hang_up();
+        assert_eq!(h.wait_exit(WAIT).code(), Some(0));
+        assert_eq!(temps(&ws), Vec::<PathBuf>::new(), "temp left after exit");
+        assert_eq!(fs::read(ws.join("a.txt")).expect("read"), b"original");
+    }
+}
+
+#[test]
+fn drop_shutdown_before_end_leaves_no_temp_after_the_helper_exits() {
+    for _ in 0..5 {
+        let mut h = Helper::start(None);
+        let (ws, root, token) = h.workspace_file(b"original");
+        let bytes = vec![b'n'; 300_000];
+        h.begin_save(root, token, &bytes, 150_000);
+        wait_until("the temp file", || temps(&ws).len() == 1);
+        let id = h.req(Request::Shutdown);
+        assert_eq!(h.until_res(id), Ok(Response::Ok));
+        assert_eq!(h.wait_exit(WAIT).code(), Some(0));
+        assert_eq!(temps(&ws), Vec::<PathBuf>::new(), "temp left after exit");
+        assert_eq!(fs::read(ws.join("a.txt")).expect("read"), b"original");
+    }
+}
+
+#[test]
+fn drop_cut_after_end_completes_the_save_before_the_helper_exits() {
+    let mut h = Helper::start(Some("0"));
+    let (ws, root, token) = h.workspace_file(b"original");
+    // The folder lock keeps the save running past the cut, as a slow disk would.
+    let held = hold_dir_lock(&ws);
+    let bytes = b"saved after the cut".to_vec();
+    let id = h.begin_save(root, token, &bytes, bytes.len());
+    h.send(ClientMsg::End { stream: id });
+    h.hang_up();
+    let unlock = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(500));
+        drop(held);
+    });
+    assert_eq!(h.wait_exit(WAIT).code(), Some(0));
+    unlock.join().expect("unlock");
+    assert_eq!(fs::read(ws.join("a.txt")).expect("read"), bytes, "landed");
+    assert_eq!(temps(&ws), Vec::<PathBuf>::new(), "temp left after exit");
 }
