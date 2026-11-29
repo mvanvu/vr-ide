@@ -656,40 +656,51 @@ fn project_replace_never_loses_a_concurrent_write() {
             })
             .max()
             .unwrap();
-        let step = (unraced / 20).max(Duration::from_micros(300));
-        for offset in sweep_offsets(40, step) {
-            let (d, mut app) = project(&[("a.txt", "foo\n")]);
-            let path = d.path().join("a.txt");
-            preview(&mut app, "foo", "bar");
-            app.handle_key(key(KeyCode::Enter));
-            app.handle_key(key(KeyCode::Left));
-            let writer =
-                RacingWriter::start_after(offset, &path, mode, Duration::from_micros(300), 6);
-            let (_, run) = timed(
-                || {
-                    app.handle_key(key(KeyCode::Enter));
-                    wait_search(&mut app);
-                    result(&app, "a.txt")
-                },
-                |r| matches!(r, Some(Ok(_))),
-            );
-            let versions = writer.stop();
-            assert_exchange_proofs_known(d.path(), &versions);
-            let final_bytes = std::fs::read(&path).unwrap();
-            let kept: Vec<Vec<u8>> = std::fs::read_dir(d.path())
-                .unwrap()
-                .map(|e| e.unwrap().path())
-                .filter(|p| p.to_string_lossy().contains(".vr-ide-conflict-"))
-                .map(|p| std::fs::read(p).unwrap())
-                .collect();
-            assert_no_lost_write_swapping(INITIAL, &final_bytes, OURS, &versions, run, &kept);
-            if run.ok {
-                ok_count += 1;
-            } else {
-                refused += 1;
-                let why = result(&app, "a.txt").unwrap().unwrap_err();
-                assert!(!why.is_empty());
-                assert!(notices(&app).contains("a.txt"), "{}", notices(&app));
+        // One quiet sample can still undersize the sweep when the load rises afterwards: then
+        // every run is refused. Sweep again (up to 5 times) over twice the slowest raced run
+        // seen, until both outcomes occurred. Every run is checked.
+        let mut slowest = unraced;
+        for _ in 0..5 {
+            if ok_count > 0 && refused > 0 {
+                break;
+            }
+            let step = (slowest / 20).max(Duration::from_micros(300));
+            for offset in sweep_offsets(40, step) {
+                let (d, mut app) = project(&[("a.txt", "foo\n")]);
+                let path = d.path().join("a.txt");
+                preview(&mut app, "foo", "bar");
+                app.handle_key(key(KeyCode::Enter));
+                app.handle_key(key(KeyCode::Left));
+                let started = Instant::now();
+                let writer =
+                    RacingWriter::start_after(offset, &path, mode, Duration::from_micros(300), 6);
+                let (_, run) = timed(
+                    || {
+                        app.handle_key(key(KeyCode::Enter));
+                        wait_search(&mut app);
+                        result(&app, "a.txt")
+                    },
+                    |r| matches!(r, Some(Ok(_))),
+                );
+                slowest = slowest.max(run.finished.duration_since(started));
+                let versions = writer.stop();
+                assert_exchange_proofs_known(d.path(), &versions);
+                let final_bytes = std::fs::read(&path).unwrap();
+                let kept: Vec<Vec<u8>> = std::fs::read_dir(d.path())
+                    .unwrap()
+                    .map(|e| e.unwrap().path())
+                    .filter(|p| p.to_string_lossy().contains(".vr-ide-conflict-"))
+                    .map(|p| std::fs::read(p).unwrap())
+                    .collect();
+                assert_no_lost_write_swapping(INITIAL, &final_bytes, OURS, &versions, run, &kept);
+                if run.ok {
+                    ok_count += 1;
+                } else {
+                    refused += 1;
+                    let why = result(&app, "a.txt").unwrap().unwrap_err();
+                    assert!(!why.is_empty());
+                    assert!(notices(&app).contains("a.txt"), "{}", notices(&app));
+                }
             }
         }
         eprintln!("project_replace {mode:?}: ok={ok_count} refused={refused}");
@@ -1046,19 +1057,27 @@ pub(crate) fn held_apply(
     )
 }
 
-/// Takes the worker's messages until it reports `done` files.
+/// Takes the worker's messages until it reports `done` files. The worker fsyncs every file,
+/// so like [`wait_search`] this fails on a stall (no new file for `STALL_LIMIT`), not on wall
+/// time; passing `done` (the held worker wrote more than it was allowed) fails at once.
 fn wait_done(app: &mut App, done: usize) {
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while app
-        .search
-        .preview
-        .as_ref()
-        .and_then(|p| p.job.as_ref())
-        .map(|j| j.done)
-        != Some(done)
-    {
-        assert!(Instant::now() < deadline, "worker did not reach {done}");
+    let job_done = |app: &App| {
+        app.search
+            .preview
+            .as_ref()
+            .and_then(|p| p.job.as_ref())
+            .map(|j| j.done)
+    };
+    let mut watch = StallWatch::new(STALL_LIMIT, ABSOLUTE_LIMIT, 0);
+    loop {
         app.drain_search();
+        let now = job_done(app);
+        if now == Some(done) {
+            return;
+        }
+        let now = now.unwrap_or(0);
+        assert!(now < done, "worker passed {done}: {now}");
+        watch.check(now);
         std::thread::sleep(Duration::from_millis(2));
     }
 }

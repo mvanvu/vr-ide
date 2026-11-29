@@ -358,6 +358,22 @@ fn conn_proto_mismatch_answers_proto_error_then_closes() {
     assert_eq!(c.end(), End::Dropped(DropReason::Refused));
 }
 
+/// PROTO 2 paces PTY input with `InputCredit`; a PROTO 1 client would not wait for it, so it is
+/// refused at the hello instead of having its terminals ended later.
+#[test]
+fn conn_a_proto_1_client_without_input_credit_is_refused() {
+    assert_eq!(vr_proto::PROTO, 2);
+    let dir = install_dir();
+    let mut c = Client::launch(opts(dir.path()));
+    let id = c.req(Request::Hello {
+        proto: 1,
+        client: "before input credit".into(),
+    });
+    assert_eq!(c.res(id), Err(RpcError::Proto { server: 2 }));
+    c.expect_closed();
+    assert_eq!(c.end(), End::Dropped(DropReason::Refused));
+}
+
 // --- stream rules -------------------------------------------------------------------------
 
 #[test]

@@ -26,7 +26,7 @@ vr-git.workspace = true
 sha2.workspace = true
 ignore.workspace = true
 # No `net` feature: the helper never gets socket APIs (SEC-R4).
-rustix = { workspace = true, features = ["fs", "pty", "termios", "process"] }
+rustix = { workspace = true, features = ["fs", "pty", "termios", "process", "event"] }
 thiserror.workspace = true
 tracing.workspace = true
 

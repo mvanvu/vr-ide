@@ -23,8 +23,12 @@ use crate::msg::{
 pub const MAX_BODY: usize = 262_144;
 /// Largest Data frame body.
 pub const MAX_DATA: usize = 65_536;
-/// Credit a PTY stream starts with.
+/// Output credit a PTY stream starts with (bytes the server may send before a `Credit`).
 pub const INITIAL_PTY_CREDIT: u32 = 262_144;
+/// Input credit a PTY stream starts with: Data bytes the client may send before the server
+/// grants more with `InputCredit`. The server grants bytes back only once they are written to
+/// the PTY, so what it holds for a program that reads nothing stays under this.
+pub const INITIAL_PTY_INPUT_CREDIT: u32 = 262_144;
 /// Streams open at once per connection (PTY and watch streams count).
 pub const MAX_STREAMS: usize = 64;
 /// PTYs (terminals and agents) open at once.

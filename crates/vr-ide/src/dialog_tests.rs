@@ -563,18 +563,27 @@ fn race_enter_on(
 ) {
     use std::time::Duration;
     use vr_core::testutil::{
-        RacingWriter, assert_exchange_proofs_known, assert_no_lost_write_swapping, sweep_offsets,
-        timed,
+        RacingWriter, assert_exchange_proofs_known, assert_no_lost_write_swapping, timed,
     };
+    const STEPS: u32 = 40;
+    const MIN_STEP: Duration = Duration::from_micros(300);
     for &mode in modes {
         let (mut ok_count, mut refused) = (0, 0);
-        // Under load the writer's timing drifts against Enter and one sweep can see only one
-        // outcome: sweep again (up to 5 times) until both occurred. Every run is checked.
-        let sweeps = (0..5).flat_map(|_| sweep_offsets(40, Duration::from_micros(300)));
-        for (i, offset) in sweeps.enumerate() {
-            if i > 0 && i % 40 == 0 && ok_count > 0 && refused > 0 {
-                break;
+        // Success needs the writer's first write to land after Enter has put our bytes in
+        // place. Under load (fsyncs queued behind other tests) Enter can take longer than a
+        // fixed sweep spans, and every run is refused. So each sweep (up to 5) spans twice
+        // the slowest writer-start-to-Enter-end time seen so far, and stops once both outcomes
+        // occurred. The first sweep keeps the fine step around Enter. Every run is checked.
+        let mut slowest = Duration::ZERO;
+        let mut step = MIN_STEP;
+        for i in 0..5 * STEPS {
+            if i > 0 && i % STEPS == 0 {
+                if ok_count > 0 && refused > 0 {
+                    break;
+                }
+                step = MIN_STEP.max(slowest * 2 / STEPS);
             }
+            let offset = step * (i % STEPS);
             let (d, own, mut app, _) = app_with_file("old\n");
             let path = prepare(&mut app, &own);
             if shown.is_empty() {
@@ -583,6 +592,7 @@ fn race_enter_on(
                 assert_eq!(std::fs::read(&path).unwrap(), shown);
             }
             let ours = text(&app).into_bytes();
+            let started = std::time::Instant::now();
             let writer =
                 RacingWriter::start_after(offset, &path, mode, Duration::from_micros(300), 6);
             // A lead makes some writes land before Enter, while the prompt is still open.
@@ -595,6 +605,7 @@ fn race_enter_on(
                 },
                 |saved| *saved,
             );
+            slowest = slowest.max(run.finished.duration_since(started));
             let versions = writer.stop();
             assert_exchange_proofs_known(d.path(), &versions);
             let final_bytes = std::fs::read(&path).unwrap();
