@@ -25,6 +25,7 @@ pub const KEYMAP_GLOBS: &[&str] = &[
 
 const MAX_CELL_CHARS: usize = 8192;
 const MAX_BRACE_RESULTS: usize = 256;
+const MAX_GLOBS_PER_CELL: usize = 256;
 
 /// Why a document is not a board at all (a bad row is not an error, see module docs).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -283,11 +284,6 @@ pub fn normalize_files(cell: &str, src_base: Option<&str>) -> Result<Vec<String>
     }
 
     let mut out: Vec<String> = Vec::new();
-    let mut push = |p: String| {
-        if !out.contains(&p) {
-            out.push(p);
-        }
-    };
     let mut crates: Vec<String> = Vec::new();
     for item in &items {
         if let Item::Path(raw) = item {
@@ -305,7 +301,7 @@ pub fn normalize_files(cell: &str, src_base: Option<&str>) -> Result<Vec<String>
                 {
                     crates.push(name);
                 }
-                push(path);
+                push_unique(&mut out, path)?;
             }
         }
     }
@@ -319,13 +315,28 @@ pub fn normalize_files(cell: &str, src_base: Option<&str>) -> Result<Vec<String>
                     );
                 }
                 for name in &crates {
-                    push(format!("crates/{name}/tests/**"));
+                    push_unique(&mut out, format!("crates/{name}/tests/**"))?;
                 }
             }
-            Item::Fixed(globs) => globs.iter().for_each(|g| push((*g).to_owned())),
+            Item::Fixed(globs) => {
+                for g in *globs {
+                    push_unique(&mut out, (*g).to_owned())?;
+                }
+            }
         }
     }
     Ok(out)
+}
+
+/// Adds a glob once; the whole cell may name at most [`MAX_GLOBS_PER_CELL`].
+fn push_unique(out: &mut Vec<String>, glob: String) -> Result<(), String> {
+    if !out.contains(&glob) {
+        if out.len() >= MAX_GLOBS_PER_CELL {
+            return Err(format!("more than {MAX_GLOBS_PER_CELL} globs in one cell"));
+        }
+        out.push(glob);
+    }
+    Ok(())
 }
 
 fn crate_of(path: &str) -> Option<String> {
@@ -496,8 +507,11 @@ pub fn validate_path(path: &str) -> Result<(), String> {
     {
         return Err(format!("{path:?} has characters a path should not have"));
     }
-    if path.split('/').any(|seg| seg.is_empty() || seg == "..") {
-        return Err(format!("{path:?} has an empty or .. segment"));
+    if path
+        .split('/')
+        .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return Err(format!("{path:?} has an empty, . or .. segment"));
     }
     Ok(())
 }
@@ -509,7 +523,7 @@ pub fn render(board: &Board) -> String {
     let table = render_table(board);
     let mut out = String::new();
     for line in &board.preamble {
-        out.push_str(&sanitize_line(line));
+        out.push_str(&text_line(line));
         out.push('\n');
     }
     out.push_str(&format!(
@@ -519,10 +533,26 @@ pub fn render(board: &Board) -> String {
     ));
     out.push_str(&table);
     for line in &board.notes {
-        out.push_str(&sanitize_line(line));
+        out.push_str(&text_line(line));
         out.push('\n');
     }
     out
+}
+
+/// A free-text line (preamble or note) that cannot act as part of the board: a line that
+/// looks like a render header or a table row gets a leading backslash, so a board built from
+/// JSON cannot forge the header hash or add a row (SEC-O6).
+fn text_line(line: &str) -> String {
+    let clean = sanitize_line(line);
+    let trimmed = clean.trim_start();
+    if parse_mark_line(&clean).is_some()
+        || trimmed.starts_with("<!-- rendered by vr-ide")
+        || trimmed.starts_with('|')
+    {
+        format!("\\{clean}")
+    } else {
+        clean
+    }
 }
 
 /// The table text the header hash covers: header, separator and rows, one `\n` after each line.
@@ -544,8 +574,15 @@ pub fn render_table(board: &Board) -> String {
     );
     for row in &board.rows {
         if let Some(raw) = &row.raw_line {
-            out.push_str(&sanitize_line(raw));
-            out.push('\n');
+            // trimmed like `table_sha256` trims, so both hash the same bytes
+            let line = sanitize_line(raw);
+            let line = line.trim_end();
+            if line.trim_start().starts_with('|') {
+                out.push_str(line);
+                out.push('\n');
+            } else {
+                push_row(&mut out, &[escape_cell(line)]);
+            }
             continue;
         }
         let cells: Vec<String> = board
@@ -654,7 +691,9 @@ fn parse_mark_line(line: &str) -> Option<RenderMark> {
 
 /// The render header of a document, if it has a valid one.
 pub fn read_mark(text: &str) -> Option<RenderMark> {
-    text.lines().find_map(parse_mark_line)
+    text.lines()
+        .take_while(|l| !l.trim_start().starts_with('|'))
+        .find_map(parse_mark_line)
 }
 
 /// SHA-256 of the document's table text exactly as written, for comparing with the header
@@ -916,6 +955,65 @@ mod tests {
         board.notes.push("note \x1b]0;title\x07".to_owned());
         let md = render(&board);
         assert!(!md.contains('\x1b') && !md.contains('\x07'));
+    }
+
+    #[test]
+    fn render_and_table_sha256_hash_the_same_bytes_on_every_live_board() {
+        for (name, text) in LIVE {
+            let md = render(&parse(text).unwrap());
+            let mark = read_mark(&md).unwrap_or_else(|| panic!("{name}: header"));
+            assert_eq!(table_sha256(&md), Some(mark.sha256), "{name}");
+        }
+    }
+
+    #[test]
+    fn unreadable_rows_with_trailing_whitespace_do_not_cause_false_divergence() {
+        let text = "| ID | Task | Status |\n|---|---|---|\n| A1 | t | queued |\n| A2 | a | b | c |   \t \n| A3 | t | queued |\n";
+        let board = parse(text).unwrap();
+        assert!(board.rows[1].raw_line.is_some());
+        let md = render(&board);
+        let mark = read_mark(&md).unwrap();
+        assert_eq!(table_sha256(&md), Some(mark.sha256));
+        // a raw line from JSON that is not even a table line is wrapped into one
+        let mut hand = board.clone();
+        hand.rows[1].raw_line = Some("not a table line  ".to_owned());
+        let md = render(&hand);
+        assert_eq!(table_sha256(&md), Some(read_mark(&md).unwrap().sha256));
+        assert_eq!(md.lines().filter(|l| l.starts_with('|')).count(), 5);
+    }
+
+    #[test]
+    fn json_boards_cannot_forge_the_header_or_inject_rows() {
+        let mut board =
+            parse("| ID | Task | Status |\n|---|---|---|\n| X1 | t | queued |\n").unwrap();
+        let forged = format!(
+            "<!-- rendered by vr-ide rev=1 sha256={} -->",
+            "0".repeat(64)
+        );
+        board.preamble = vec![
+            forged.clone(),
+            "| ID | Task | Status |".into(),
+            "|---|---|---|".into(),
+        ];
+        board.notes = vec!["| X9 | evil | done |".into(), format!("  {forged}")];
+        let md = render(&board);
+        let mark = read_mark(&md).unwrap();
+        assert_eq!(mark.sha256, sha256_hex(render_table(&board).as_bytes()));
+        let back = parse(&md).unwrap();
+        assert_eq!(back.rows.len(), 1);
+        assert_eq!(back.rows[0].id, "X1");
+        assert_eq!(table_sha256(&md), Some(mark.sha256));
+    }
+
+    #[test]
+    fn dot_segments_and_oversized_cells_are_refused() {
+        assert!(norm("`crates/x/./src/a.rs`").is_err());
+        assert!(norm("`./a.rs`").is_ok());
+        let many: Vec<String> = (0..300).map(|i| format!("`d/f{i}.rs`")).collect();
+        let err = norm(&many.join(", ")).unwrap_err();
+        assert!(err.contains("256"), "{err}");
+        let ok: Vec<String> = (0..256).map(|i| format!("`d/f{i}.rs`")).collect();
+        assert_eq!(norm(&ok.join(", ")).unwrap().len(), 256);
     }
 
     #[test]
