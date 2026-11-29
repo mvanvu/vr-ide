@@ -49,6 +49,15 @@ fn write_all(dir: &Path, files: &[(&str, &[u8])]) {
 /// A remote window on `W` whose decoy holds `local_files` and whose server folder holds
 /// `remote_files`; the watcher runs (as `main` starts it).
 fn window(local_files: &[(&str, &[u8])], remote_files: &[(&str, &[u8])]) -> (App, Fixture) {
+    window_with(local_files, remote_files, true)
+}
+
+/// [`window`], with or without the local watcher (`main` may fail to start one).
+fn window_with(
+    local_files: &[(&str, &[u8])],
+    remote_files: &[(&str, &[u8])],
+    watcher: bool,
+) -> (App, Fixture) {
     let tmp = tempfile::tempdir().unwrap();
     let base = tmp.path().canonicalize().unwrap();
     let local = base.join("ws");
@@ -67,7 +76,9 @@ fn window(local_files: &[(&str, &[u8])], remote_files: &[(&str, &[u8])]) -> (App
     app.recovery_dir = Some(base.join("recovery"));
     app.become_remote(RemotePlace::new(r, Arc::new(rfs)))
         .expect("remote");
-    app.start_watcher();
+    if watcher {
+        app.start_watcher();
+    }
     (
         app,
         Fixture {
@@ -582,4 +593,131 @@ fn remote_explorer_goto_file_lists_the_servers_files() {
         Some(Path::new("evil\u{1b}]52;c;x\u{7}.rs"))
     );
     assert_eq!(snapshot(&fx.local), before);
+}
+
+// ---- fix round 1 ------------------------------------------------------------------------------
+
+/// Lets events in for `ms` milliseconds.
+fn drain_for(app: &mut App, ms: u64) {
+    let until = Instant::now() + Duration::from_millis(ms);
+    while Instant::now() < until {
+        app.drain_fs_events();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn remote_explorer_rereads_a_late_listing_once_per_announcement() {
+    let (mut app, fx) = window(&[], &[("src/main.rs", b"x"), ("a.txt", b"a")]);
+    show_until(&mut app, "  src");
+    fx.handle.cut();
+    select(&mut app, &fx.local.join("src"));
+    app.handle_key(key(KeyCode::Right));
+    assert!(has_row(&app, "    reading…"), "{:?}", rows(&app));
+    // The answer comes; its announcement waits in the channel while the link is held again,
+    // so the re-read it starts is late as well (a slow link: every listing takes > 300 ms).
+    fx.handle.heal();
+    std::thread::sleep(Duration::from_millis(500));
+    fx.handle.cut();
+    let before = crate::commands::explorer::reload_count();
+    assert!(
+        wait_for(&mut app, 10, |a| has_row(a, "    main.rs")),
+        "{:?}",
+        rows(&app)
+    );
+    // The late re-read's own answer is announced too: it must not start another re-read.
+    fx.handle.heal();
+    drain_for(&mut app, 1000);
+    assert_eq!(
+        crate::commands::explorer::reload_count() - before,
+        1,
+        "one re-read per announcement"
+    );
+}
+
+#[test]
+fn remote_explorer_empty_root_check_never_waits_on_a_hung_link() {
+    let (mut app, fx) = window(&[("decoy.txt", b"d")], &[]);
+    show(&mut app);
+    let root = fx.local.clone();
+    assert!(wait_for(&mut app, 10, |a| a.explorer.is_loaded()
+        && !a.explorer.is_pending(&root)));
+    fx.handle.cut();
+    let asked = Instant::now();
+    app.explorer.reload_all();
+    assert!(
+        asked.elapsed() < Duration::from_secs(2),
+        "the UI waited {:?} for the server",
+        asked.elapsed()
+    );
+    assert!(!app.explorer.roots[0].missing);
+    fx.handle.heal();
+}
+
+#[test]
+fn remote_explorer_late_listing_resolves_without_a_local_watcher() {
+    let (mut app, fx) = window_with(&[], &[("src/main.rs", b"x")], false);
+    show_until(&mut app, "  src");
+    fx.handle.cut();
+    select(&mut app, &fx.local.join("src"));
+    app.handle_key(key(KeyCode::Right));
+    fx.handle.heal();
+    assert!(
+        wait_for(&mut app, 10, |a| has_row(a, "    main.rs")),
+        "{:?}",
+        rows(&app)
+    );
+}
+
+#[test]
+fn remote_explorer_unresolvable_links_keep_the_link_mark_and_stay_dimmed() {
+    let (mut app, fx) = window(&[], &[("a.txt", b"a")]);
+    std::os::unix::fs::symlink(fx.remote.join("nowhere"), fx.remote.join("broken")).unwrap();
+    std::os::unix::fs::symlink(fx.remote.join("loop"), fx.remote.join("loop")).unwrap();
+    show_until(&mut app, "  loop");
+    // The helper says `Loop` also for a folder link leaving the root and `Broken` for one it
+    // cannot resolve there: on a server those kinds keep the link mark, never "loop"/"broken".
+    let shown = panel(&mut app, 30, 6);
+    assert!(
+        shown.contains("↗ broken") && shown.contains("↗ loop"),
+        "{shown}"
+    );
+    for name in ["broken", "loop"] {
+        let p = fx.local.join(name);
+        let row = app.explorer.rows.iter().find(|r| r.path == p).unwrap();
+        assert!(row.link && !row.expandable(), "{row:?}");
+        assert!(
+            matches!(
+                row.kind,
+                vr_fs::NodeKind::Symlink(vr_fs::SymlinkTarget::Broken | vr_fs::SymlinkTarget::Loop)
+            ),
+            "drawn dimmed: {row:?}"
+        );
+    }
+}
+
+#[test]
+fn remote_explorer_host_in_the_delete_dialog_is_capped_and_sanitized() {
+    let long = format!("{}\u{1b}x", "h".repeat(200));
+    let shown = crate::commands::explorer::host_label(&long);
+    assert_eq!(shown.chars().count(), 64, "{shown}");
+    assert!(shown.ends_with('…') && !shown.contains('\u{1b}'), "{shown}");
+    assert_eq!(crate::commands::explorer::host_label("box1"), "box1");
+}
+
+#[test]
+fn remote_explorer_rename_prompt_shows_a_server_name_made_visible() {
+    let (mut app, fx) = window(&[], &[("rtl\u{202e}txt.exe", b"r")]);
+    show_until(&mut app, "  rtl\u{202e}txt.exe");
+    select(&mut app, &fx.local.join("rtl\u{202e}txt.exe"));
+    app.run_command("explorer.rename", CmdArgs::None);
+    let Some(DialogWidget::Prompt(p)) = app.dialog.as_ref().map(|d| &d.widget) else {
+        panic!("a prompt");
+    };
+    assert_eq!(p.input.text(), "rtl<U+202E>txt.exe");
+    // Enter on the name as shown keeps the file as it is.
+    app.handle_key(key(KeyCode::Enter));
+    assert!(app.dialog.is_none(), "{}", notices(&app));
+    assert!(fx.remote.join("rtl\u{202e}txt.exe").exists());
+    assert!(!fx.remote.join("rtl<U+202E>txt.exe").exists());
 }

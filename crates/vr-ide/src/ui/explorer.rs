@@ -148,14 +148,17 @@ fn icon(row: &Row, expanded: bool) -> &'static str {
     if row.missing {
         return "✗ ";
     }
+    // Every server link gets the link mark: the helper reports a folder link that leaves the
+    // root as `Loop` and one it cannot resolve outside as `Broken`, so those kinds do not mean
+    // "loop" or "broken" there. Such rows stay dimmed (see `render`).
     if row.link {
         return "↗ ";
     }
     match row.kind {
-        _ if row.expandable() && expanded => "▾ ",
-        _ if row.expandable() => "▸ ",
         NodeKind::Symlink(SymlinkTarget::Loop) => "↻ ",
         NodeKind::Symlink(SymlinkTarget::Broken) => "✗ ",
+        _ if row.expandable() && expanded => "▾ ",
+        _ if row.expandable() => "▸ ",
         _ => "  ",
     }
 }

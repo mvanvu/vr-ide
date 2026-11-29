@@ -175,9 +175,18 @@ impl std::fmt::Debug for ExplorerFs {
     }
 }
 
-/// A listing that took this long may be the last one kept while a fresher one is on its way
-/// (RemoteFs answers from its cache after its 300 ms wait and announces the late answer).
-const LATE_LISTING: Duration = Duration::from_millis(250);
+/// A listing that took this long may be the last one kept while a fresher one is on its way:
+/// RemoteFs answers from its cache after waiting `LIST_WAIT` and announces the late answer.
+/// Derived from that wait, a little below it so the timer's jitter does not hide a late one.
+const LATE_LISTING: Duration =
+    vr_remote::fs_cache::LIST_WAIT.saturating_sub(Duration::from_millis(50));
+const _: () = assert!(
+    LATE_LISTING.as_millis() > 0,
+    "LIST_WAIT is too short to tell"
+);
+
+/// How long the by-name check of an empty server root may hold the UI.
+const ROOT_CHECK_WAIT: Duration = vr_remote::fs_cache::LIST_WAIT;
 
 /// The project tree as shown: which folders are expanded, the listing of each, the cursor and
 /// the selection. Folders are read only when expanded (huge trees cost nothing until then).
@@ -189,6 +198,10 @@ pub struct Explorer {
     /// announced as `Modified(dir)` and re-read then. One without any listing yet shows a
     /// "reading…" row.
     pending: HashSet<PathBuf>,
+    /// Folders whose late answer was just announced: the next listing of each is that answer
+    /// (now in the cache) and is taken as final, even when it comes after the wait again, so a
+    /// slow link gets one re-read per announcement, never an endless chain of them.
+    announced: HashSet<PathBuf>,
     /// The hidden / ignored toggles (one pair for every root) and the first root; each
     /// root's folders are listed with that root's own ignore files ([`Explorer::tree_for`]).
     pub tree: Tree,
@@ -243,6 +256,7 @@ impl Explorer {
         Explorer {
             fs: ExplorerFs(Arc::new(LocalFs::new()), None),
             pending: HashSet::new(),
+            announced: HashSet::new(),
             tree: Tree::new(root, show_hidden, show_ignored),
             roots: vec![ExplorerRoot {
                 path: root.to_path_buf(),
@@ -312,6 +326,7 @@ impl Explorer {
         self.filtered.retain(|p| kept(p));
         self.dirty.retain(|p| kept(p));
         self.pending.retain(|p| kept(p));
+        self.announced.retain(|p| kept(p));
         if self.loaded {
             self.rebuild();
         }
@@ -359,13 +374,17 @@ impl Explorer {
                 format!("{} is outside every workspace folder", dir.display()),
             )),
         };
+        let late = started.elapsed() >= LATE_LISTING;
+        let announced = self.announced.remove(dir);
         let listed = match listed {
-            Ok(nodes) if nodes.is_empty() && self.is_root(dir) => self.empty_root(dir),
+            // Only an answer that came in time: a late one is the cache's last listing, and a
+            // link that slow would only hold the UI longer.
+            Ok(nodes) if nodes.is_empty() && self.is_root(dir) && !late => self.empty_root(dir),
             other => other,
         };
         let waiting = match &listed {
             Err(e) => e.kind() == io::ErrorKind::WouldBlock,
-            Ok(_) => self.is_remote() && started.elapsed() >= LATE_LISTING,
+            Ok(_) => self.is_remote() && late && !announced,
         };
         if waiting {
             self.pending.insert(dir.to_path_buf());
@@ -385,10 +404,24 @@ impl Explorer {
     fn empty_root(&self, dir: &Path) -> io::Result<Vec<Node>> {
         use vr_proto::msg::RpcError;
         use vr_remote::error::RemoteError;
-        if let Some(remote) = &self.fs.1
-            && let Err(RemoteError::Rpc(RpcError::NotFound | RpcError::NotDir)) =
-                remote.browse(dir, false)
-        {
+        let Some(remote) = self.fs.1.clone() else {
+            return Ok(Vec::new());
+        };
+        // `browse` may take its full listing deadline (30 s) on a stalled link: it runs on a
+        // thread of its own and the UI waits at most ROOT_CHECK_WAIT for it; no answer in
+        // time counts as "still there" (the next re-read asks again).
+        let (tx, rx) = std::sync::mpsc::channel();
+        let path = dir.to_path_buf();
+        let spawned = std::thread::Builder::new()
+            .name("vr-ide-root-check".into())
+            .spawn(move || {
+                let gone = matches!(
+                    remote.browse(&path, false),
+                    Err(RemoteError::Rpc(RpcError::NotFound | RpcError::NotDir))
+                );
+                let _ = tx.send(gone);
+            });
+        if spawned.is_ok() && rx.recv_timeout(ROOT_CHECK_WAIT) == Ok(true) {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 format!("{} is gone on the server", dir.display()),
@@ -449,6 +482,7 @@ impl Explorer {
         self.expanded.retain(|p| !p.starts_with(dir));
         self.children.retain(|p, _| !p.starts_with(dir));
         self.pending.retain(|p| !p.starts_with(dir));
+        self.announced.retain(|p| !p.starts_with(dir));
         self.rebuild();
     }
 
@@ -579,6 +613,7 @@ pub(crate) fn attach(app: &mut App) {
     ex.children.clear();
     ex.expanded.clear();
     ex.pending.clear();
+    ex.announced.clear();
     ex.filtered.clear();
     ex.dirty.clear();
     ex.selected.clear();
@@ -587,6 +622,10 @@ pub(crate) fn attach(app: &mut App) {
     for r in &mut ex.roots {
         r.missing = false;
     }
+    // The server's watches announce late listings: they start with the remote explorer,
+    // whether or not a local watcher runs.
+    app.ensure_place_watcher();
+    let ex = &mut app.explorer;
     if ex.loaded {
         ex.loaded = false;
         ensure_loaded(app);
@@ -984,7 +1023,9 @@ pub fn on_fs_event(app: &mut App, ev: &vr_core::FsEvent) {
         }
         // The late answer of a listing on its way (RemoteFs announces it so).
         FsEvent::Modified(p) if ex.pending.contains(p) => {
+            ex.pending.remove(p);
             if ex.expanded.contains(p) {
+                ex.announced.insert(p.clone());
                 ex.dirty.insert(p.clone());
             }
         }
@@ -1336,7 +1377,9 @@ fn rename(app: &mut App, _: CmdArgs) -> CmdResult {
         DialogWidget::Prompt(PromptDialog::new(
             app.t("explorer.rename_title"),
             label,
-            &row.name(),
+            // Made visible: a server name may hold direction characters (SEC-R10); Enter on it
+            // unchanged keeps the real name ([`answer_rename`]).
+            &crate::ui::safe_text::sanitize(&row.name()),
         )),
         DialogAction::Rename(row.path),
     );
@@ -1345,6 +1388,13 @@ fn rename(app: &mut App, _: CmdArgs) -> CmdResult {
 
 /// Renames `path` to the typed name in the same folder; open tabs follow.
 pub fn answer_rename(app: &mut App, widget: DialogWidget, path: PathBuf, text: &str) {
+    // The name as the prompt showed it, unchanged: nothing to do (the real name may differ).
+    let as_shown = path
+        .file_name()
+        .map(|n| crate::ui::safe_text::sanitize(&n.to_string_lossy()));
+    if as_shown.as_deref() == Some(text) {
+        return;
+    }
     let action = DialogAction::Rename(path.clone());
     let root = root_for(app, &path);
     match rename_in(app, &root, &path, text) {
@@ -1782,8 +1832,24 @@ fn tabs_under(app: &App, paths: &[PathBuf]) -> Vec<usize> {
 
 /// The server's host as a notice may show it, in a remote window.
 fn host(app: &App) -> Option<String> {
-    app.remote()
-        .map(|r| crate::ui::safe_text::sanitize(&r.info().host))
+    app.remote().map(|r| host_label(&r.info().host))
+}
+
+/// Characters of a host name the delete dialog and its notices show.
+const HOST_MAX: usize = 64;
+
+/// A server-reported host as the delete dialog and its notices show it: made visible and cut
+/// to [`HOST_MAX`] characters, so a long name cannot push the meaning out of the title
+/// (CWE-451). The place keeps no validated ssh target yet (the connect flow, R28, adds it);
+/// until then this is the server's own word.
+pub(crate) fn host_label(raw: &str) -> String {
+    let shown = crate::ui::safe_text::sanitize(raw);
+    if shown.chars().count() <= HOST_MAX {
+        return shown;
+    }
+    let mut cut: String = shown.chars().take(HOST_MAX - 1).collect();
+    cut.push('…');
+    cut
 }
 
 /// Asks before moving the selection to the trash (D9), or in a remote window before deleting it

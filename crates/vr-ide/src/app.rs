@@ -607,7 +607,14 @@ impl App {
 
     /// Starts the file watcher; open documents and later opens are watched.
     pub fn start_watcher(&mut self) {
-        let (tx, rx) = mpsc::channel();
+        // A place watcher started first keeps its channel: both send into the same one.
+        let (tx, rx) = match &self.fs_tx {
+            Some(tx) if self.fs_rx.is_some() => (tx.clone(), None),
+            _ => {
+                let (tx, rx) = mpsc::channel();
+                (tx, Some(rx))
+            }
+        };
         match Watcher::new(tx.clone()) {
             Ok(mut w) => {
                 let own = w.own_writes();
@@ -621,15 +628,21 @@ impl App {
                     }
                 }
                 self.watcher = Some(w);
-                self.fs_rx = Some(rx);
-                self.fs_tx = Some(tx);
+                if let Some(rx) = rx {
+                    self.fs_rx = Some(rx);
+                    self.fs_tx = Some(tx);
+                }
                 self.watch_config_files();
                 for e in failed {
                     self.warn(self.tf("app.watch_failed", &[("error", &e)]));
                 }
                 self.ensure_place_watcher();
             }
-            Err(e) => self.warn(self.tf("app.watch_off", &[("error", &e)])),
+            Err(e) => {
+                self.warn(self.tf("app.watch_off", &[("error", &e)]));
+                // The server's watches do not need the local watcher.
+                self.ensure_place_watcher();
+            }
         }
     }
 
@@ -640,8 +653,16 @@ impl App {
         if !self.is_remote() || self.place_watcher.is_some() {
             return;
         }
-        let Some(tx) = self.fs_tx.clone() else {
-            return;
+        // Without a local watcher (it failed, or was never started) the server's watches get a
+        // channel of their own: late listings are announced there.
+        let tx = match &self.fs_tx {
+            Some(tx) => tx.clone(),
+            None => {
+                let (tx, rx) = mpsc::channel();
+                self.fs_tx = Some(tx.clone());
+                self.fs_rx = Some(rx);
+                tx
+            }
         };
         match self.fs().watcher(tx) {
             Ok(w) => {
