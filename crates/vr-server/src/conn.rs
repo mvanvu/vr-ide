@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -21,10 +21,11 @@ use vr_proto::frame::Kind;
 use vr_proto::marker::{Nonce, read_start_line, start_marker};
 use vr_proto::msg::{ClientMsg, Request, Response, RpcError, ServerMsg};
 
-use crate::dispatch::{self, Ctx, Inbound, Lane, SendError, Stream, StreamShared};
+use crate::dispatch::{self, Ctx, Inbound, InputRx, Lane, SendError, Stream, StreamShared};
+use crate::inbox::{self, PushError};
 use crate::limits::{
-    BULK_QUEUE_MAX, FLUSH_WAIT, GRACE, INBOX_FRAMES, INPUT_BUDGET, INTERACTIVE_QUEUE_MAX, MAX_FILE,
-    MAX_GAPS, MAX_STREAMS, READER_QUEUE, SILENCE, WRITE_MIN_CHUNK,
+    BULK_QUEUE_MAX, FLUSH_WAIT, GRACE, INPUT_BUDGET, INTERACTIVE_QUEUE_MAX, MAX_FILE, MAX_GAPS,
+    MAX_STREAMS, READER_QUEUE, SILENCE, WRITE_MIN_CHUNK,
 };
 use crate::log::{Log, proto_kind};
 use crate::{hello, procs};
@@ -494,8 +495,9 @@ impl Entry {
 enum InputRule {
     /// No Data / End: one is a protocol error.
     None,
-    /// PTY input: at most `INBOX_FRAMES` queued; a full queue ends the stream with `Busy`.
-    Pty(Option<SyncSender<Inbound>>),
+    /// PTY input: at most `INBOX_BYTES` queued, however many frames carried them; more ends the
+    /// stream with `Busy`.
+    Pty(Option<inbox::Sender>),
     /// Write upload: Data up to the declared size (more is a protocol error), at most
     /// `write_frame_cap(size)` frames, then End. Its bytes are reserved in the input budget, so
     /// the queue needs no frame bound of its own and a slow disk never makes it fail.
@@ -842,14 +844,14 @@ impl Conn {
                 let Some(inbox) = tx.as_ref().filter(|_| !cancelled) else {
                     return Ok(());
                 };
-                match inbox.try_send(item) {
+                match inbox.push(item) {
                     Ok(()) => false,
-                    Err(TrySendError::Full(_)) => {
+                    Err(PushError::Full) => {
                         *tx = None;
                         true
                     }
                     // The handler no longer reads input; its answer is on the way.
-                    Err(TrySendError::Disconnected(_)) => {
+                    Err(PushError::Gone) => {
                         *tx = None;
                         false
                     }
@@ -978,8 +980,8 @@ impl Conn {
         }
         let (rule, input, reservation) = match &req {
             Request::PtyOpen { .. } => {
-                let (tx, rx) = mpsc::sync_channel(INBOX_FRAMES);
-                (InputRule::Pty(Some(tx)), Some(rx), None)
+                let (tx, rx) = inbox::pair();
+                (InputRule::Pty(Some(tx)), Some(InputRx::Pty(rx)), None)
             }
             Request::Write { size, .. } => {
                 let size = *size;
@@ -1009,7 +1011,7 @@ impl Conn {
                     frames: write_frame_cap(size),
                     ended: false,
                 };
-                (rule, Some(rx), Some(r))
+                (rule, Some(InputRx::Channel(rx)), Some(r))
             }
             _ => (InputRule::None, None, None),
         };
@@ -1238,19 +1240,26 @@ mod tests {
             s.finish(Ok(Response::Ok));
         });
         let mut t = T::launch(opts(), h, Caps::default());
-        // The 16-frame rule is PTY input's (plan P-12); Write has its own bounds.
+        // The byte bound is PTY input's (plan P-12); Write has its own bounds.
         let id = t.req(pty_req());
         t.send(ClientMsg::Data {
             stream: id,
             data: b"a".to_vec(),
         });
         assert_eq!(got.recv_timeout(WAIT), Ok(Inbound::Data(b"a".to_vec())));
-        for _ in 0..(INBOX_FRAMES + 4) {
+        // Whole frames up to the bound fit; one byte past it is a flood.
+        for _ in 0..(crate::limits::INBOX_BYTES / crate::limits::MAX_DATA) {
             t.send(ClientMsg::Data {
                 stream: id,
-                data: vec![0; 16],
+                data: vec![0; crate::limits::MAX_DATA],
             });
         }
+        t.send(ClientMsg::Ping(0));
+        assert_eq!(t.recv(), ServerMsg::Pong(0), "the bound itself fits");
+        t.send(ClientMsg::Data {
+            stream: id,
+            data: vec![0],
+        });
         assert_eq!(
             t.recv(),
             ServerMsg::Res {
@@ -1261,6 +1270,65 @@ mod tests {
         gate.store(true, Ordering::Release);
         t.send(ClientMsg::Ping(1));
         assert_eq!(t.recv(), ServerMsg::Pong(1));
+    }
+
+    #[test]
+    fn conn_pty_input_in_many_tiny_frames_within_the_credit_is_never_busy() {
+        // The handler reads nothing until released, like a PTY loop that stalls for a moment.
+        let (got_tx, got) = mpsc::channel::<(Vec<u8>, u64)>();
+        let got_tx = Mutex::new(got_tx);
+        let gate = Arc::new(AtomicBool::new(false));
+        let g = Arc::clone(&gate);
+        let h: Handler = Arc::new(move |_ctx, mut s: Stream, _req| {
+            let input = s.take_input().expect("PtyOpen takes input");
+            while !g.load(Ordering::Acquire) && !s.is_cancelled() {
+                thread::sleep(Duration::from_millis(5));
+            }
+            let (mut bytes, mut credit) = (Vec::new(), 0u64);
+            loop {
+                match input.recv_timeout(WAIT) {
+                    Ok(Inbound::Data(d)) => bytes.extend_from_slice(&d),
+                    Ok(Inbound::Credit(n)) => credit += u64::from(n),
+                    Ok(Inbound::End) | Err(_) => break,
+                }
+            }
+            let _ = got_tx.lock().map(|tx| tx.send((bytes, credit)));
+            s.finish(Ok(Response::Ok));
+        });
+        let mut t = T::launch(opts(), h, Caps::default());
+        let id = t.req(pty_req());
+        // Far more frames than any frame count would allow, far fewer bytes than the credit; a
+        // client may also grant output credit as often as it likes.
+        let sent: Vec<u8> = (0..4096u32).map(|i| b'a' + (i % 26) as u8).collect();
+        for (i, b) in sent.iter().enumerate() {
+            t.send(ClientMsg::Data {
+                stream: id,
+                data: vec![*b],
+            });
+            if i % 4 == 0 {
+                t.send(ClientMsg::Credit {
+                    stream: id,
+                    bytes: 3,
+                });
+            }
+        }
+        t.send(ClientMsg::Data {
+            stream: id,
+            data: Vec::new(),
+        });
+        // Every frame above was handled before this answer: none of them ended the stream.
+        t.send(ClientMsg::Ping(1));
+        assert_eq!(t.recv(), ServerMsg::Pong(1));
+        gate.store(true, Ordering::Release);
+        t.send(ClientMsg::End { stream: id });
+        assert_eq!(got.recv_timeout(WAIT), Ok((sent, 3 * 1024)));
+        assert_eq!(
+            t.recv(),
+            ServerMsg::Res {
+                stream: id,
+                res: Ok(Response::Ok)
+            }
+        );
     }
 
     fn pty_req() -> Request {
