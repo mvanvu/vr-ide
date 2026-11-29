@@ -6,7 +6,7 @@ replace, project search and a command palette. It opens its own window when a di
 available and runs in the terminal otherwise (see [Window and terminal](#window-and-terminal)).
 
 Contents: [Requirements](#requirements) · [Install](#install) · [Quick start](#quick-start) ·
-[Using vr-ide](#using-vr-ide) · [Window and terminal](#window-and-terminal) ·
+[Using vr-ide](#using-vr-ide) · [Dev team](#dev-team) · [Window and terminal](#window-and-terminal) ·
 [Configuration](#configuration) ·
 [Troubleshooting](#troubleshooting) · [Recovery](#recovery) · [Safety model](#safety-model) ·
 [Terminal notes](#terminal-notes) · [Scope and roadmap](#scope-and-roadmap) ·
@@ -864,6 +864,14 @@ In the terminal, copy and paste use the system clipboard when a display is reach
 terminal puts the text on its own computer's clipboard. Paste then returns the last text copied
 inside vr-ide, because terminals rarely let programs read the clipboard; paste from other programs
 with your terminal's own paste shortcut (bracketed paste is supported).
+
+## Dev team
+
+vr-ide includes a dev team: Claude Code agents (leader, developer, reviewer, QC, monitor) that
+plan, build, review and test a feature in your project. Start it with **AI: Start Team** in the
+command palette, or with `/team` (`/team @account` to pick the account). It needs the `claude`
+tool. No Claude plugin is installed or needed: the team ships inside vr-ide and works on every
+vr-ide AI account. Local windows only. Details: [docs/team.md](docs/team.md).
 
 ## Window and terminal
 
