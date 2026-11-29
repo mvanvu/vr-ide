@@ -166,6 +166,21 @@ pub fn mcp_bridge(args: &[OsString]) -> Option<PathBuf> {
     }
 }
 
+/// The arguments after `orch-shim` when the call is the supervision shim (`orch-shim --parent
+/// ...`, started by vr-ide itself, SEC-O8); any other form (a folder named `orch-shim`
+/// included) opens the editor. The rest is checked by `orch::shim::ShimArgs::parse`.
+pub fn orch_shim(args: &[OsString]) -> Option<&[OsString]> {
+    match args {
+        [cmd, rest @ ..]
+            if cmd == crate::orch::shim::SHIM_CMD
+                && rest.first().is_some_and(|f| f == "--parent") =>
+        {
+            Some(rest)
+        }
+        _ => None,
+    }
+}
+
 /// A call through a launcher left by an earlier version (D63; see `ai::login`): what such a
 /// claude's `$BROWSER <url>` becomes.
 #[derive(Debug, PartialEq, Eq)]
@@ -553,6 +568,20 @@ mod tests {
             vec![os("--socket"), os("/s"), os("mcp-bridge")],
         ] {
             assert_eq!(mcp_bridge(&args), None, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn orch_shim_needs_its_parent_flag_first() {
+        let args = [os("orch-shim"), os("--parent"), os("12"), os("--")];
+        assert_eq!(orch_shim(&args), Some(&args[1..]));
+        for args in [
+            vec![os("orch-shim")],
+            vec![os("orch-shim"), os("src")],
+            vec![os("src"), os("orch-shim"), os("--parent")],
+            vec![os("--parent"), os("orch-shim")],
+        ] {
+            assert_eq!(orch_shim(&args), None, "{args:?}");
         }
     }
 

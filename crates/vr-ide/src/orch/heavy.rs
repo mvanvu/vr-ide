@@ -12,6 +12,7 @@
 //! argv may come from is decided by the caller (`tools.rs`, SEC-O7).
 
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
@@ -557,12 +558,40 @@ impl Heavy {
         let excess = logs.len().saturating_sub(keep);
         let mut removed = 0;
         for (_, p) in logs.into_iter().take(excess) {
-            if !busy.contains(&p.as_path()) && std::fs::remove_file(&p).is_ok() {
+            if !busy.contains(&p.as_path())
+                && !foreign_live_owner(&p)
+                && std::fs::remove_file(&p).is_ok()
+            {
                 removed += 1;
             }
         }
         removed
     }
+}
+
+/// The log names another live process as its writer (`heavy-<start>-<pid>-<id>.log`): another
+/// vr-ide sharing the log directory may still be running it, and only this instance knows its
+/// own runs (review_P2-5 F8). A dead owner's pid reused by an unrelated process only keeps the
+/// log until that process ends. A name without a readable pid is treated as foreign and kept.
+fn foreign_live_owner(log: &Path) -> bool {
+    let pid = log
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(|n| n.strip_prefix(LOG_PREFIX)?.strip_suffix(".log"))
+        .and_then(|n| n.split('-').nth(1))
+        .and_then(|p| p.parse::<i32>().ok())
+        .and_then(rustix::process::Pid::from_raw);
+    let Some(pid) = pid else {
+        return true;
+    };
+    if pid == rustix::process::getpid() {
+        return false;
+    }
+    // EPERM: a live process of another user holds that pid.
+    !matches!(
+        rustix::process::test_kill_process(pid),
+        Err(rustix::io::Errno::SRCH)
+    )
 }
 
 struct Job {
@@ -658,9 +687,12 @@ impl Job {
                 return (126, false);
             }
         };
-        let mut cmd = Command::new(&self.cmd.argv[0]);
-        cmd.args(&self.cmd.argv[1..])
-            .current_dir(&self.cmd.cwd)
+        let argv: Vec<OsString> = self.cmd.argv.iter().map(OsString::from).collect();
+        // The shim's own wall limit is the backstop for a vr-ide that can no longer act (the
+        // monitor below fires first): it outlasts the monitor's TERM and KILL by one grace.
+        let backstop = self.wall.map(|w| w + self.cfg.grace);
+        let mut cmd = Watchdog::command(&argv, backstop, self.cfg.grace);
+        cmd.current_dir(&self.cmd.cwd)
             .stdin(Stdio::null())
             .stdout(out)
             .stderr(err);
@@ -676,7 +708,7 @@ impl Job {
             stall_after: self.cfg.stall_after,
             grace: self.cfg.grace,
         };
-        let sup = match self.dog.spawn(&mut cmd, opts) {
+        let sup = match self.dog.spawn_shimmed(&mut cmd, opts) {
             Ok(s) => s,
             Err(e) => {
                 self.note(&format!(
@@ -1342,6 +1374,37 @@ mod tests {
         assert!(r.log.exists());
         assert_eq!(h.prune_logs(0), 1);
         assert!(!r.log.exists());
+    }
+
+    #[test]
+    fn prune_logs_never_deletes_a_log_of_another_live_instance() {
+        // F8: two instances share one log directory; each knows only its own runs.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let h = heavy(root, cfg(root, 1));
+        let id = h.run(cmd(root, &["true"]), WallLimit::Unlimited).unwrap();
+        let mine = done(&h, id).log;
+        let logs = root.join("logs");
+        // A live process that is not this one (our own child), and a pid that is surely free.
+        let mut other = Command::new("sleep").arg("30").spawn().unwrap();
+        let live = logs.join(format!("{LOG_PREFIX}1-{}-1.log", other.id()));
+        let dead = logs.join(format!("{LOG_PREFIX}1-{}-1.log", i32::MAX));
+        let odd = logs.join(format!("{LOG_PREFIX}no-pid.log"));
+        for p in [&live, &dead, &odd] {
+            std::fs::write(p, "x").unwrap();
+        }
+        assert_eq!(
+            h.prune_logs(0),
+            2,
+            "own finished log and the dead owner's log"
+        );
+        assert!(!mine.exists() && !dead.exists());
+        assert!(live.exists(), "a live instance's log is kept");
+        assert!(odd.exists(), "a name without an owner pid is kept");
+        other.kill().unwrap();
+        other.wait().unwrap();
+        assert_eq!(h.prune_logs(0), 1, "kept only while its owner lives");
+        assert!(!live.exists());
     }
 
     #[test]
