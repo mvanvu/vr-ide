@@ -4100,6 +4100,7 @@ dependencies = [
  "rustix 1.1.6",
  "serde",
  "serde_json",
+ "sha2",
  "signal-hook 0.3.18",
  "similar 3.2.1",
  "tempfile",
