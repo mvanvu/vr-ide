@@ -20,6 +20,7 @@ pub mod merge;
 pub mod peer;
 pub mod runtime;
 pub mod sched;
+pub mod shim;
 pub mod store;
 pub mod stream;
 pub mod tools;

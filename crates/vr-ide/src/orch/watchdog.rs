@@ -5,9 +5,11 @@
 //! ever go to the group of a pid this watchdog spawned and still tracks: there is no API that takes
 //! a raw pid or a process name. A tracked child stays a zombie (it is observed with `WNOWAIT`)
 //! until it has been untracked, so its group id cannot be reused by another process while a signal
-//! may still be sent to it.
+//! may still be sent to it. PDEATHSIG reaches the leader only, so heavy and worker commands are
+//! built with [`Watchdog::command`], which puts the supervision shim ([`super::shim`]) in front.
 
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::io;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{Child, Command, ExitStatus};
@@ -15,6 +17,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use rustix::process::{Pid, Signal, WaitId, WaitIdOptions};
+
+use super::shim::Shim;
 
 /// Time between SIGTERM and SIGKILL when nothing else is configured (run-heavy.sh: `timeout -k 30`).
 pub const DEFAULT_GRACE: Duration = Duration::from_secs(30);
@@ -117,9 +121,13 @@ impl Watchdog {
         let parent = rustix::process::getpid();
         // SAFETY: prctl and getppid are plain syscalls (async-signal-safe); nothing allocates,
         // and the error is built from a raw errno.
+        // The shim watches vr-ide through a pidfd and must outlive it long enough to kill its
+        // group; a SIGKILL death signal would end it first (it can only clear the signal on
+        // its own thread, which in a test re-exec is not the main one).
+        let death_signal = (!Shim::is_shim(cmd)).then_some(Signal::KILL);
         unsafe {
             cmd.pre_exec(move || {
-                rustix::process::set_parent_process_death_signal(Some(Signal::KILL))?;
+                rustix::process::set_parent_process_death_signal(death_signal)?;
                 // The parent may have died before the prctl: then the signal never comes.
                 if rustix::process::getppid() != Some(parent) {
                     return Err(rustix::io::Errno::SRCH.into());
@@ -147,6 +155,14 @@ impl Watchdog {
                 pid,
             },
         })
+    }
+
+    /// A command that runs `argv` below the supervision shim. Spawned with [`Watchdog::spawn`],
+    /// the shim leads the group and the command runs inside it, so the whole group dies with
+    /// vr-ide even when vr-ide is SIGKILLed, and the shim enforces `wall` on its own (SEC-O8).
+    /// Every heavy or worker child is started this way.
+    pub fn command(argv: &[OsString], wall: Option<Duration>, grace: Duration) -> Command {
+        Shim::current().command(argv, wall, grace)
     }
 
     /// The pids (= group ids) currently tracked.

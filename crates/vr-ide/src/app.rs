@@ -271,6 +271,8 @@ pub struct App {
     pub place: crate::place::PlaceSlot,
     /// The remote overlays and connect state ([`crate::remote`]).
     pub remote_ui: crate::remote::RemoteUi,
+    /// The team orchestrator (P2-0): started by the event loop tick, stopped on drop.
+    pub orch: crate::orch::runtime::Runtime,
 }
 
 /// What the welcome screen shows of one root besides its name.
@@ -386,6 +388,7 @@ impl App {
             session: None,
             place: Default::default(),
             remote_ui: Default::default(),
+            orch: Default::default(),
         }
     }
 
