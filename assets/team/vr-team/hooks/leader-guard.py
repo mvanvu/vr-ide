@@ -2,7 +2,7 @@
 
 During a dev-team run the main session is the leader: it plans, briefs and talks to the user, while agents
 change the project's files. This hook denies a leader tool call that would change a project file (or a file in another git repository) outside
-`.vr-team/` and `.claude/`, or stage a whole folder, or `cd` outside a subshell. Agent calls (the input carries `agent_id`) may edit
+`.vr-team/` and `.claude/`, or stage a whole folder, or `cd` outside a subshell; a leader Bash call is literal simple commands of allowlisted programs with no redirect or expansion, and team files change only through Edit / Write (SEC-T13). Agent calls (the input carries `agent_id`) may edit
 files, but commands that discard or move other people's work on the shared tree, kill processes by name or
 detach a process from the harness are denied for everyone, a leader spawn of a team agent without an explicit `model` is denied, as are shell writes into the team files that still
 expand a backtick. Agents may not write project files through inline node / python scripts or run `sed -i` over
@@ -30,6 +30,7 @@ import os
 import re
 import shlex
 import stat
+import subprocess
 import sys
 import tempfile
 import time
@@ -110,7 +111,8 @@ TEAM_BIN = os.path.join(PLUGIN_ROOT, 'skills', 'project-profiling', 'references'
 REASON = (
     "vr-team guard: during a dev-team run the leader does not change project files "
     "(dev-team SKILL, first paragraph). Make it a board task for a developer, or a one-line text fix with Edit "
-    "on a .md file. Files under .vr-team/ and .claude/ stay writable. Only the user turns this off "
+    "on a .md file. Team files (.vr-team/, a worktree's .vr-team/) stay writable through Edit / Write; settings that "
+    "hold hooks or permissions (.claude/settings*.json) are the user's to change, never the leader's. Only the user turns this off "
     "(`leader_guard: off` in .vr-team/local.md), or allows direct edits for this session by asking for a "
     "hotfix (a prompt with the word `hotfix`; `hotfix off` ends it) - tell the user, never write the marker yourself. "
     f"Loaded vr-team copy: TEAM_BIN={TEAM_BIN} - use it in every brief; if the board notes hold another TEAM_BIN, "
@@ -533,19 +535,34 @@ def git_toplevel(path):
         start = parent
 
 
+def _settings_file(path):
+    """A Claude settings file (hooks, permissions, `disableAllHooks`): `settings*.json` in a `.claude` folder (the
+    project's or ~/.claude) or in the account config folder."""
+    if not re.fullmatch(r"settings[^/]*\.json", os.path.basename(path)):
+        return False
+    folders = {os.path.dirname(path), os.path.dirname(os.path.realpath(path))}
+    config = os.environ.get('CLAUDE_CONFIG_DIR')
+    return any(os.path.basename(d) == '.claude' for d in folders) or bool(
+        config and any(inside(d, os.path.abspath(config)) for d in folders))
+
+
 def edit_denied(data, root):
     tool_input = data.get('tool_input') or {}
     target = tool_input.get('file_path') or tool_input.get('notebook_path')
     if not target:
         return False
     target = os.path.abspath(os.path.join(data.get('cwd') or root, target))
+    if _settings_file(target):
+        return True  # hooks and permissions are the user's to change, never the leader's (SEC-T13)
     if not inside(target, root):
         # A run's tasks may change a sibling repository; its files are agent work too.
         root = git_toplevel(target)
         if not root or inside(target, os.path.expanduser('~/.claude')):
             return False
     rel = os.path.relpath(target, root)
-    if rel.split(os.sep, 1)[0] in ALLOWED_DIRS:
+    # Team files only (`.vr-team/**`, a worktree's `.vr-team/**`), reached through no link; worktree sources and
+    # every other `.claude/` path stay project files (SEC-T13).
+    if TEAM_FILE.fullmatch(rel) and _no_link(root, rel):
         return False
     if data.get('tool_name') == 'Edit' and target.endswith('.md'):
         size = len(tool_input.get('old_string', '')) + len(tool_input.get('new_string', ''))
@@ -790,8 +807,8 @@ def chained_merge_denied(data):
 LEADER_CD = re.compile(r'(?:^|&&|\|\||;|\n)\s*cd(?:\s|$)')
 CD_REASON = (
     "vr-team guard: the leader never `cd`s — its shell keeps the directory between calls and the "
-    "user's `!` commands run in it. Use absolute paths, `git -C <dir>`, a tool's own directory flag, or a "
-    "subshell `( cd <dir> && … )`.")
+    "user's `!` commands run in it, and a subshell `( cd <dir> && … )` is denied too. Use absolute paths, "
+    "`git -C <dir>`, or a tool's own directory flag.")
 
 
 def cd_denied(data):
@@ -803,13 +820,793 @@ def cd_denied(data):
     return bool(LEADER_CD.search(strip_data(command)))
 
 
-def bash_denied(data):
-    command = (data.get('tool_input') or {}).get('command') or ''
-    if '.vr-team' in command:
+# Leader Bash allowlist (SEC-T13, verdict gate item 35). A hand-written shell parser kept leaking, so the leader's
+# Bash is held to a form that needs none: one simple command, or a few joined by `&&`, `;` or `|`, every word
+# literal, every program on the list below. No expansion, redirect, heredoc, comment, newline, continuation,
+# subshell, group or glob at all. Team files are written only with the Edit / Write tools (edit_denied); Bash
+# writes nothing but `rm` of scratch or a worktree's ignored build folder, the submodule link and TEAM_BIN outputs.
+def _spec(short='', long=''):
+    """Option allowlist: short letters (`k:` takes a value, `#` allows `-5` counts) and long names (`name=` takes a
+    value, `name?` an optional `=value`). Matched exactly: GNU and git abbreviations (`--in-pl`, `--forc`) and every
+    unlisted option are denied."""
+    shorts, i = {}, 0
+    while i < len(short):
+        kind = {':': 'req', '?': 'opt'}.get(short[i + 1:i + 2], 'none')
+        shorts[short[i]] = kind
+        i += 1 if kind == 'none' else 2
+    longs = {}
+    for name in long.split():
+        longs[name.rstrip('=?')] = {'=': 'req', '?': 'opt'}.get(name[-1], 'none')
+    return shorts, longs
+
+
+def _opts(args, spec, stop_at_operand=False):
+    """The operands of `args` when every option is in `spec` (exact names, values consumed), else None. With
+    `stop_at_operand` the first operand and everything after it are returned untouched (cargo globals)."""
+    if spec is None:
+        return list(args)
+    shorts, longs = spec
+    ops, i = [], 0
+    while i < len(args):
+        a = args[i]
+        if a == '--':
+            return ops + args[i + 1:]
+        if a.startswith('--'):
+            name, eq, _ = a[2:].partition('=')
+            kind = longs.get(name)
+            if kind is None or (kind == 'none' and eq) or (kind == 'req' and not eq and i + 1 >= len(args)):
+                return None
+            i += 2 if kind == 'req' and not eq else 1
+            continue
+        if a.startswith('-') and len(a) > 1:
+            if a[1:].isdigit() and '#' in shorts:
+                i += 1
+                continue
+            j, take_next = 1, False
+            while j < len(a):
+                kind = shorts.get(a[j])
+                if kind is None or a[j] == '#':
+                    return None
+                if kind != 'none':
+                    take_next = kind == 'req' and j + 1 == len(a)
+                    break
+                j += 1
+            if take_next and i + 1 >= len(args):
+                return None
+            i += 2 if take_next else 1
+            continue
+        if stop_at_operand:
+            return ops + args[i:]
+        ops.append(a)
+        i += 1
+    return ops
+
+
+# Read programs with the options each may take; anything that writes, runs or loads code is simply not listed
+# (sort -o / --output, sed -i / --in-place / -f, grep has no -O, git grep -O / --open-files-in-pager, …).
+READ_SPECS = {
+    'cat': _spec('nAbeEsTv', 'number show-all squeeze-blank'),
+    'head': _spec('#n:c:qv', 'lines= bytes= quiet'), 'tail': _spec('#n:c:qvf', 'lines= bytes= quiet follow'),
+    'grep': _spec('#EFGPiwxvcnlLHhosqrRaIzZA:B:C:e:f:m:',
+                  'recursive ignore-case line-number count files-with-matches files-without-match include= exclude= '
+                  'exclude-dir= color? colour? max-count= word-regexp line-regexp fixed-strings extended-regexp '
+                  'perl-regexp invert-match context= after-context= before-context= no-filename with-filename '
+                  'only-matching quiet silent null text regexp= file='),
+    'rg': _spec('#inlcwvFSsLHuA:B:C:e:g:t:T:m:',
+                'files glob= type= type-not= hidden no-ignore fixed-strings ignore-case smart-case case-sensitive '
+                'line-number count files-with-matches word-regexp context= after-context= before-context= '
+                'max-count= no-heading heading with-filename no-filename only-matching regexp= multiline'),
+    'ls': _spec('lahrtS1RdFGi', 'all almost-all color? sort= time= reverse recursive directory'),
+    'wc': _spec('lwcmL', 'lines words chars bytes'),
+    'sort': _spec('nrufbVhMsgzRck:t:', 'numeric-sort reverse unique key= field-separator= version-sort '
+                                          'human-numeric-sort ignore-case stable'),
+    'uniq': _spec('cduizf:s:w:', 'count repeated unique ignore-case'),
+    'diff': _spec('uqryNawbBiEU:', 'unified? brief recursive color? ignore-all-space ignore-space-change '
+                                   'new-file text report-identical-files'),
+    'cmp': _spec('slb', 'silent quiet verbose print-bytes'), 'comm': _spec('123', 'output-delimiter= check-order'),
+    'stat': _spec('Lftc:', 'format= printf= dereference terse'),
+    'date': _spec('uRId:r:', 'date= iso-8601? rfc-3339= utc reference='),
+    'df': _spec('hHTkPai', 'human-readable output?'), 'du': _spec('shcakxLd:', 'max-depth= summarize human-readable'),
+    'echo': _spec('neE'), 'printf': _spec(), 'true': None, 'false': None, 'test': None,
+    'jq': _spec('rcSjenasM', 'raw-output compact-output sort-keys slurp null-input exit-status tab'),
+    'tr': _spec('dcsC'), 'cut': _spec('sd:f:c:b:', 'delimiter= fields= characters= bytes= output-delimiter= '
+                                                   'only-delimited complement'),
+    'basename': _spec('azs:', 'suffix= multiple zero'), 'dirname': _spec('z'),
+    'realpath': _spec('emsqzLP', 'relative-to= relative-base='), 'readlink': _spec('femnqsz'),
+    'pwd': _spec('LP'), 'which': _spec('a'), 'type': _spec('atpP'),
+    'nl': _spec('b:n:w:s:v:i:'), 'tac': _spec('brs:'), 'column': _spec('txs:o:c:n:', 'table separator= output-separator='),
+    'paste': _spec('sd:'), 'join': _spec('ie1:2:t:j:o:a:v:'), 'seq': _spec('wf:s:'), 'expr': None,
+    'md5sum': _spec('cbt', 'check quiet status'), 'sha1sum': _spec('cbt', 'check quiet status'),
+    'sha256sum': _spec('cbt', 'check quiet status'), 'od': _spec('vcxA:t:N:j:'),
+    'ps': _spec('efuxawlo:p:C:'), 'pgrep': _spec('flaxnoP:u:'), 'id': _spec('unrgG'), 'whoami': _spec(),
+    'uname': _spec('asnrvmo'), 'nproc': _spec('', 'all'), 'free': _spec('hmgk'), 'uptime': _spec('ps'),
+    'printenv': _spec(),
+}
+READ_PROGRAMS = frozenset(READ_SPECS) | {'sed', 'awk', 'find'}
+SED_SPEC = _spec('nErszue:', 'quiet silent regexp-extended separate null-data posix expression=')
+GIT_GLOBAL_FLAGS = ('--no-pager', '-P', '--no-optional-locks', '--literal-pathspecs')
+_LOG = ('#pn:S:G:', 'oneline format= pretty? graph decorate? stat? shortstat name-only name-status since= until= '
+        'author= grep= all merges no-merges first-parent reverse left-right cherry-pick abbrev-commit date= follow '
+        'diff-filter= patch no-patch max-count= skip= topo-order boundary no-walk? count')
+# git verbs with the options each may take; `C` marks verbs that change the tree, index, refs or remote and need
+# an explicit `git -C <dir>`
+GIT_VERBS = {
+    'status': _spec('sbu?', 'short branch porcelain? untracked-files? ignored? ahead-behind no-renames show-stash'),
+    'log': _spec(*_LOG), 'show': _spec(_LOG[0] + 's', _LOG[1]),
+    'diff': _spec('#pwRMU:', 'stat? name-only name-status cached staged diff-filter= unified= check shortstat '
+                             'numstat color? no-color ignore-all-space word-diff? exit-code quiet no-index merge-base'),
+    'rev-parse': _spec('q', 'abbrev-ref? short? show-toplevel git-dir git-common-dir path-format= verify quiet '
+                            'is-inside-work-tree symbolic-full-name show-prefix absolute-git-dir show-cdup git-path'),
+    'rev-list': _spec('#n:', 'count left-right all max-count= reverse first-parent merges no-merges cherry-pick '
+                             'boundary since= until='),
+    'ls-files': _spec('modsciztkux:', 'others modified deleted cached stage exclude-standard error-unmatch '
+                                      'full-name exclude= directory ignored'),
+    'ls-tree': _spec('rtdlz', 'name-only name-status full-tree full-name long'),
+    'cat-file': _spec('tspe', 'batch-check?'), 'merge-base': _spec('a', 'is-ancestor all fork-point independent octopus'),
+    'describe': _spec('', 'tags always dirty? abbrev= long exact-match contains'),
+    'shortlog': _spec('sne', 'summary numbered email'),
+    'blame': _spec('wsleL:M?C?', 'porcelain line-porcelain show-email'),
+    'grep': _spec('#nilLcEFPvhHIwA:B:C:e:', 'name-only files-with-matches count cached untracked no-index '
+                                            'line-number ignore-case heading break word-regexp fixed-strings '
+                                            'extended-regexp perl-regexp invert-match context= after-context= '
+                                            'before-context='),
+    'name-rev': _spec('', 'name-only tags'),
+    'for-each-ref': _spec('', 'format= sort= count= contains= merged? no-merged? points-at='),
+    'show-ref': _spec('sq', 'heads tags verify hash? quiet'), 'diff-tree': _spec('rzM', 'no-commit-id name-only '
+                                                                                   'name-status root'),
+    'diff-index': _spec('', 'cached name-only quiet'), 'diff-files': _spec('q', 'name-only'),
+    'merge-tree': _spec('z', 'write-tree name-only messages no-messages merge-base='),
+    'check-ignore': _spec('qvn', 'quiet verbose non-matching no-index'), 'count-objects': _spec('vH'),
+    'var': _spec('l'), 'version': _spec(), 'cherry': _spec('v'),
+    'range-diff': _spec('s', 'no-dual-color creation-factor='),
+    'reflog': _spec('#n:', 'format= oneline date='),
+    'add': _spec('vn', 'verbose dry-run'),
+    'commit': _spec('qm:F:', 'message= file= no-edit allow-empty quiet'),
+    'merge': _spec('qm:', 'no-ff ff-only no-edit message= abort continue no-commit quiet stat no-stat log'),
+    'push': _spec('nuqv', 'dry-run set-upstream quiet verbose tags'),
+    'fetch': _spec('pqtn', 'prune quiet tags no-tags dry-run all depth='),
+    'restore': _spec('Sq', 'staged quiet pathspec-from-file= pathspec-file-nul'),
+    'rm': _spec('rq', 'cached quiet'),
+    'revert': _spec('m:', 'no-edit mainline= abort continue'),
+}
+GIT_C_VERBS = ('add', 'commit', 'merge', 'worktree', 'branch', 'config', 'push', 'fetch', 'submodule', 'restore',
+               'rm', 'revert')
+BRANCH_READ = _spec('arv', 'all remotes verbose list show-current contains= merged? no-merged? format= sort=')
+BRANCH_WRITE = _spec('dmu:', 'delete move set-upstream-to= unset-upstream track? no-track')
+WORKTREE_SPECS = {'list': _spec('v', 'porcelain verbose'), 'add': _spec('qb:', 'detach checkout no-checkout lock '
+                                                                               'reason= quiet track no-track'),
+                  'remove': _spec('q', 'quiet'), 'prune': _spec('nv', 'dry-run verbose expire=')}
+GIT_CONFIG_SET = re.compile(r"user\.(?:name|email)|credential\.[^\s]+\.username")
+CARGO_GLOBAL = _spec('qv', 'quiet verbose locked offline frozen color=')
+CARGO_SPEC = _spec('qvp:j:F:', 'package= workspace all all-targets lib bins bin= tests test= example= examples benches '
+                               'bench= release profile= features= all-features no-default-features jobs= locked offline '
+                               'frozen quiet verbose no-run no-fail-fast doc message-format= color= check '
+                               'format-version= no-deps')
+# build and test tools a profile guard / test row may run, with the subcommands that only build or test, and the
+# options each may take (no -f / --file / --makefile / --prefix / -C / -c / -p / --init-script / --rootdir)
+BUILD_TOOLS = {'npm': (('run', 'test'), _spec('s', 'silent')), 'pnpm': (('run', 'test'), _spec('s', 'silent')),
+               'yarn': (('run', 'test'), _spec('s', 'silent')), 'flutter': (('test',), _spec('j:', 'concurrency=')),
+               'dart': (('test',), _spec()), 'go': (('test', 'build', 'vet'), _spec('v', 'count= run= race short')),
+               'gradle': ((), _spec('q', 'quiet max-workers= offline')),
+               './gradlew': ((), _spec('q', 'quiet max-workers= offline')), 'mvn': ((), _spec('qBT:', 'batch-mode')),
+               'make': ((), _spec('j:k', 'jobs= keep-going')), 'pytest': ((), _spec('qvxn:k:m:', 'quiet verbose')),
+               'swift': (('test', 'build'), _spec('j:', 'parallel')), 'xcodebuild': ((), _spec())}
+SCRIPT_RUNNERS = ('python', 'python3', 'node', 'bash', 'sh')
+SCRIPT_OUTPUTS = ('--svg', '--out', '--shots')
+ASSIGN_OK = re.compile(
+    r"(?:CARGO_TARGET_DIR|CARGO_TERM_COLOR|RUST_LOG|RUST_BACKTRACE|AI_DEV_TEAM_(?:SLOTS|LOCK_WAIT|TIMEOUT|DISK_MIN_GB)"
+    r"|TZ|LC_ALL|LANG|NO_COLOR|CI|COLUMNS)=")
+TEAM_FILE = re.compile(r"\.vr-team/.+|\.claude/worktrees/[^/]+/\.vr-team/.+")
+WORKTREE_PATH = re.compile(r"\.claude/worktrees/[^/]+")
+BUILD_DIR = re.compile(r"(?P<wt>\.claude/worktrees/[^/]+)/(?:.+/)?(?:target|target-[^/]+|dist|build)")
+BASH_REASON = REASON + (
+    " Leader Bash takes one simple command, or a few joined by `&&`, `;` or `|`, with literal words only: no `$`, "
+    "backtick, `<` / `>` (no redirect or heredoc), `#`, newline, `\\`, parentheses, braces or glob, and only "
+    "allowlisted programs, each with only its listed options spelled in full (no abbreviation): reads (cat, grep, "
+    "ls, sed / awk read-only, git status/log/diff/show, …), `git -C <dir>` "
+    "add / commit / merge / worktree / branch / push / fetch / submodule update / restore --staged / rm --cached / "
+    "revert / config user.*, TEAM_BIN scripts by their absolute path, `<TEAM_BIN>/run-heavy.sh cargo "
+    "<build|test|check|clippy|fmt --check|run --example>` or a profile guard / test row. Write team files with the "
+    "Edit / Write tool (notes too: no printf >>, tee or heredoc).")
+
+
+def _simple_parts(command):
+    """(parts, separators) when the command is simple commands joined by `&&`, `;` or `|` whose words are all
+    literal, else None. A quote-aware scan refuses every character that would make the shell expand, redirect,
+    group, glob or comment; single-quoted text is literal, double-quoted text may not hold `$`, a backtick, `\\`
+    or `#`."""
+    if '\n' in command or '\r' in command:
+        return None
+    quote, prev = None, ' '
+    for ch in command:
+        if quote == "'":
+            quote = None if ch == "'" else quote
+        elif quote == '"':
+            if ch in '$`\\#!':
+                return None
+            quote = None if ch == '"' else quote
+        elif ch in '\'"':
+            quote = ch
+        elif ch in '$`\\<>#(){}*?[]!' or (ch == '~' and prev in ' \t=:;&|'):
+            return None
+        prev = ch
+    if quote:
+        return None
+    try:
+        lexer = shlex.shlex(command, posix=True, punctuation_chars=';&|')
+        lexer.whitespace_split = True
+        lexer.commenters = ''
+        tokens = list(lexer)
+    except ValueError:
+        return None
+    parts, seps, cur = [], [], []
+    for tok in tokens:
+        if tok and set(tok) <= set(';&|'):
+            if tok not in (';', '&&', '|') or not cur:
+                return None
+            parts.append(cur)
+            seps.append(tok)
+            cur = []
+        else:
+            cur.append(tok)
+    if cur:
+        parts.append(cur)
+    elif seps and seps[-1] != ';':
+        return None
+    return (parts, seps) if parts else None
+
+
+def _team_script(word):
+    """True for a script of this vr-team copy's TEAM_BIN, named by its absolute path."""
+    return os.path.isabs(word) and os.path.isfile(word) and \
+        os.path.dirname(os.path.realpath(word)) == os.path.realpath(TEAM_BIN)
+
+
+def _short_flags(args, allowed):
+    """True when every option is `--` or a cluster of `allowed` letters."""
+    for a in args:
+        if a == '--':
+            return True
+        if a.startswith('-') and a != '-' and (a.startswith('--') or set(a[1:]) - set(allowed)):
+            return False
+    return True
+
+
+def _operands(args):
+    out, opts = [], True
+    for a in args:
+        if opts and a == '--':
+            opts = False
+        elif opts and a.startswith('-') and a != '-':
+            continue
+        else:
+            out.append(a)
+    return out
+
+
+def _sed_script_ok(script):
+    """A sed script that only prints, deletes or substitutes: addresses (line, `$`, /re/ or \\cREc, a range, `!`)
+    and the commands p d q Q = n N P D g G h H x l { } and s / y with any delimiter and flags from gpiIM0-9."""
+    s, i, n = script, 0, len(script)
+
+    def regex_end(j, delim):
+        while j < n and s[j] != delim:
+            if s[j] == '\n':
+                return -1
+            j += 2 if s[j] == '\\' else 1
+        return j if j < n else -1
+    while True:
+        while i < n and s[i] in ' \t\n;':
+            i += 1
+        if i >= n:
+            return True
+        for part in range(2):
+            if s[i:i + 1].isdigit():
+                while i < n and (s[i].isdigit() or s[i] == '~'):
+                    i += 1
+            elif s[i:i + 1] == '$':
+                i += 1
+            elif s[i:i + 1] in ('/', '\\'):
+                delim = '/' if s[i] == '/' else s[i + 1:i + 2]
+                start = i + 1 if s[i] == '/' else i + 2
+                if not delim or delim in '\n\\':
+                    return False
+                end = regex_end(start, delim)
+                if end < 0:
+                    return False
+                i = end + 1
+                while i < n and s[i] in 'IM':
+                    i += 1
+            else:
+                break
+            if part == 0 and s[i:i + 1] == ',':
+                i += 1
+                continue
+            break
+        while i < n and s[i] in ' \t!':
+            i += 1
+        if i >= n:
+            return False
+        cmd = s[i]
+        if cmd in 'pdqQ=nNPDgGhHxl{}':
+            i += 1
+            while cmd in 'qQ' and i < n and s[i].isdigit():
+                i += 1
+        elif cmd in 'sy':
+            delim = s[i + 1:i + 2]
+            if not delim or delim in '\n\\ \t':
+                return False
+            j = i + 2
+            for _ in range(2):
+                j = regex_end(j, delim)
+                if j < 0:
+                    return False
+                j += 1
+            while cmd == 's' and j < n and s[j] in 'gpiIM0123456789':
+                j += 1
+            i = j
+        else:
+            return False
+        while i < n and s[i] in ' \t':
+            i += 1
+        if i < n and s[i] not in ';\n}':
+            return False
+
+
+def _sed_scripts(args):
+    """(scripts, files, in_place) of a sed call, or None when a script comes from a file."""
+    scripts, files, in_place, i = [], [], False, 0
+    while i < len(args):
+        a = args[i]
+        if a == '--':
+            files += args[i + 1:]
+            break
+        if a in ('-e', '--expression'):
+            scripts.append(args[i + 1] if i + 1 < len(args) else '')
+            i += 2
+            continue
+        if a.startswith('--expression='):
+            scripts.append(a.split('=', 1)[1])
+        elif a.startswith(('-f', '--file')):
+            return None
+        elif a.startswith('--in-place'):
+            in_place = True
+        elif a.startswith('-') and not a.startswith('--') and len(a) > 1:
+            flags = a[1:]
+            if 'i' in flags:
+                in_place, flags = True, flags[:flags.find('i')]
+            if 'f' in flags:
+                return None
+            if flags.endswith('e'):
+                scripts.append(args[i + 1] if i + 1 < len(args) else '')
+                i += 2
+                continue
+        elif a.startswith('-') and a != '-':
+            pass
+        else:
+            files.append(a)
+        i += 1
+    if not scripts and files:
+        scripts.append(files.pop(0))
+    return scripts, files, in_place
+
+
+def _awk_ok(args):
+    """awk with only -F / -v options and a script that neither redirects, pipes, runs nor loads anything."""
+    scripts, i = [], 0
+    while i < len(args):
+        a = args[i]
+        if a in ('-F', '-v', '-e', '--source'):
+            if i + 1 >= len(args):
+                return False
+            if a in ('-e', '--source'):
+                scripts.append(args[i + 1])
+            i += 2
+            continue
+        if a.startswith('--source='):
+            scripts.append(a.split('=', 1)[1])
+        elif a.startswith(('-F', '-v')) and len(a) > 2:
+            pass
+        elif a == '--':
+            if not scripts and i + 1 < len(args):
+                scripts.append(args[i + 1])
+            break
+        elif a.startswith('-'):
+            return False
+        elif not scripts:
+            scripts.append(a)
+        i += 1
+    return bool(scripts) and not any(re.search(r"[>|]|\bsystem\b|\bgetline\b|\bclose\b|\bfflush\b|@", s) for s in scripts)
+
+
+FIND_TESTS = frozenset((
+    '-name', '-iname', '-path', '-ipath', '-type', '-maxdepth', '-mindepth', '-newer', '-mtime', '-mmin', '-size',
+    '-empty', '-not', '-o', '-a', '-or', '-and', '-print', '-print0', '-prune', '-regex', '-iregex', '-L', '-H', '-P',
+    '-perm', '-user', '-group', '-links', '-xdev', '-depth', '-!', '-wholename', '-samefile', '-readable',
+    '-writable', '-executable', '-true', '-false'))
+
+
+def _read_ok(base, args):
+    """A read program with only its listed options (exact names); sed with a print / delete / substitute script and
+    no -i / -f; awk with a script that neither redirects, pipes nor runs; find with listed tests only."""
+    if base == 'sed':
+        parsed = _sed_scripts(args)
+        return _opts(args, SED_SPEC) is not None and bool(parsed) and not parsed[2] and all(
+            _sed_script_ok(s) for s in parsed[0])
+    if base == 'awk':
+        return _awk_ok(args)
+    if base == 'find':
+        return all(not a.startswith('-') or a in FIND_TESTS for a in args)
+    ops = _opts(args, READ_SPECS[base])
+    if ops is None:
         return False
-    if BASH_WRITES.search(command):
+    if base in ('uniq', 'hostname'):
+        return len(ops) <= 1
+    return True
+
+
+def _git_ok(words, ctx):
+    """Git with a read verb, or with an explicit `-C <dir>` one of the verbs the leader needs; every verb takes only
+    its listed options, matched exactly (no abbreviation, no option that runs a program or forces)."""
+    i, cdir = 1, None
+    while i < len(words) and words[i].startswith('-'):
+        if words[i] == '-C' and cdir is None and i + 1 < len(words):
+            cdir, i = words[i + 1], i + 2
+        elif words[i] in GIT_GLOBAL_FLAGS:
+            i += 1
+        else:
+            return False  # -c, --exec-path, --git-dir, … load config or run programs
+    if i >= len(words) or cdir == '':
+        return False
+    verb, rest = words[i], words[i + 1:]
+    base = (cdir if os.path.isabs(cdir) else os.path.join(ctx['cwd'], cdir)) if cdir else ctx['cwd']
+    if verb == 'branch':
+        if _opts(rest, BRANCH_READ) is not None and not _opts(rest, BRANCH_READ):
+            return True  # listing only: no branch name operand
+        return cdir is not None and _opts(rest, BRANCH_WRITE) is not None
+    if verb == 'tag':
+        return _opts(rest, _spec('l#n?', 'list')) == []
+    if verb == 'stash':
+        sub = rest[:1]
+        return (sub == ['list'] and _opts(rest[1:], _spec('', 'oneline format=')) is not None) or (
+            sub == ['show'] and _opts(rest[1:], _spec('p', 'stat name-only patch')) is not None)
+    if verb == 'remote':
+        return not rest or rest == ['-v'] or (rest[0] in ('get-url', 'show') and len(rest) == 2)
+    if verb == 'config':
+        if rest[:1] in (['--get'], ['--get-all']) and len(rest) == 2 or rest in (['--list'], ['-l']) or (
+                len(rest) == 1 and not rest[0].startswith('-')):
+            return True  # reads
+        args = rest[1:] if rest[:1] == ['--local'] else rest
+        return cdir is not None and len(args) == 2 and bool(GIT_CONFIG_SET.fullmatch(args[0]))
+    if verb == 'worktree':
+        sub = rest[:1]
+        spec = WORKTREE_SPECS.get(sub[0]) if sub else None
+        if spec is None or (sub != ['list'] and cdir is None):
+            return False
+        ops = _opts(rest[1:], spec)
+        if ops is None:
+            return False
+        if sub[0] in ('add', 'remove'):
+            return bool(ops) and _path_ok(ops[0], base, ctx, 'worktree')
         return True
-    return bool(PY_HEREDOC.search(command) and PY_WRITES.search(command))
+    if verb == 'submodule':
+        return cdir is not None and rest[:1] == ['update'] and '--init' in rest and _opts(
+            rest[1:], _spec('', 'init recursive')) is not None
+    spec = GIT_VERBS.get(verb)
+    if spec is None or (verb in GIT_C_VERBS and cdir is None):
+        return False
+    ops = _opts(rest, spec)
+    if ops is None:
+        return False
+    if verb == 'commit':
+        return not ops  # no pathspec: `git commit <path>` stages it like -a would
+    if verb == 'restore':
+        return '--staged' in rest or any(re.fullmatch(r"-[a-zA-Z]*S[a-zA-Z]*", a) for a in rest)
+    if verb == 'add':
+        # named files only: never `.`, a folder or a glob (BASE-7: other tasks' changes would ride along)
+        return bool(ops) and all(o not in ('.', './') and not os.path.isdir(os.path.join(base, o)) for o in ops)
+    if verb == 'rm':
+        # the staged-media step: images / videos or team files leave the index, never project sources
+        return '--cached' in rest and bool(ops) and all(
+            o.startswith('.vr-team/') or re.search(r"\.(?:png|jpe?g|webp|gif|mp4|webm)\Z", o, re.I) for o in ops)
+    if verb in ('push', 'fetch'):
+        return not any(o.startswith(('+', ':')) for o in ops)
+    return True
+
+
+GH_READ = {('pr', 'view'), ('pr', 'list'), ('pr', 'checks'), ('run', 'view'), ('run', 'list'), ('issue', 'view'),
+           ('auth', 'status')}
+GH_READ_SPEC = _spec('q:R:L:s:A:B:H:t:', 'json= jq= repo= limit= state= author= base= head= template= comments')
+# `gh api` only as a GET: no -f / -F / --field / --raw-field / -X / --method / --input in any spelling (exact list)
+GH_API_SPEC = _spec('q:H:it:', 'jq= header= include paginate silent template= cache= hostname=')
+
+
+def _gh_ok(args):
+    """gh read forms only: pr view / list / checks, run view / list, issue view, auth status, and `api` GET."""
+    if tuple(args[:2]) in GH_READ:
+        return _opts(args[2:], GH_READ_SPEC) is not None
+    if args[:1] == ['api']:
+        return _opts(args[1:], GH_API_SPEC) is not None
+    return False
+
+
+def _assign_ok(word, ctx):
+    """A `NAME=value` the leader may set: listed names; a cargo target dir only as a target* folder of the run root,
+    of a worktree or of a scratch dir; run-heavy settings only as numbers."""
+    if not ASSIGN_OK.match(word):
+        return False
+    name, value = word.split('=', 1)
+    if name.startswith('AI_DEV_TEAM_'):
+        return value.isdigit()
+    if name == 'CARGO_TARGET_DIR':
+        if not value or '..' in value.split('/'):
+            return False
+        path = os.path.normpath(value if os.path.isabs(value) else os.path.join(ctx['cwd'], value))
+        if not os.path.basename(path).startswith('target'):
+            return False
+        rel = _root_rel(path, ctx['root'])
+        if rel is not None:
+            return '/' not in rel or bool(re.fullmatch(r"\.claude/worktrees/[^/]+/target[^/]*", rel))
+        return bool(ctx.get('session')) and _scratch_rel(path, ctx['session']) is not None
+    return True
+
+
+def _ln_ok(args, ctx):
+    """`ln -s <root>/<path> <worktree>/<path>`: the read-only link of a submodule checkout into a worktree."""
+    if not _short_flags(args, 'snvT') or 's' not in ''.join(a[1:] for a in args if a.startswith('-') and a != '--'):
+        return False
+    ops = _operands(args)
+    if len(ops) != 2 or any('..' in o.split('/') for o in ops):
+        return False
+    target, link = ops[0], os.path.normpath(os.path.join(ctx['cwd'], ops[1]))
+    target_rel, link_rel = _root_rel(target, ctx['root']) if os.path.isabs(target) else None, _root_rel(link, ctx['root'])
+    if not target_rel or not link_rel or target_rel.split('/')[0] in ('.claude', '.vr-team', '.git'):
+        return False
+    match = re.fullmatch(r"(\.claude/worktrees/[^/]+)/(.+)", link_rel)
+    if not match or match.group(2) != target_rel or os.path.lexists(link):
+        return False
+    if not os.path.isdir(target) or not os.path.exists(os.path.join(target, '.git')):
+        return False
+    return _no_link(ctx['root'], os.path.dirname(link_rel))
+
+
+def _script_outputs_ok(args, ctx):
+    """A TEAM_BIN script's output files (`--svg`, `--out`, `--shots`) go only to team files or this session's scratch."""
+    for j, a in enumerate(args):
+        name, eq, value = a.partition('=')
+        if name in SCRIPT_OUTPUTS:
+            value = value if eq else (args[j + 1] if j + 1 < len(args) else '')
+            if not _path_ok(value, ctx['cwd'], ctx, 'output'):
+                return False
+        elif a.startswith('--') and any(full.startswith(name) for full in SCRIPT_OUTPUTS):
+            return False  # an abbreviation of an output option
+    return True
+
+
+def _profile_rows(root):
+    """The guard and test command lines of the profile's Commands table, without a leading run-heavy.sh, that are
+    themselves one literal simple command."""
+    try:
+        with open(os.path.join(root, '.vr-team', 'project-profile.md'), encoding='utf-8') as fh:
+            text = fh.read()
+    except OSError:
+        return []
+    section = re.search(r"^## Commands\s*$(.*?)(?=^## |\Z)", text, re.S | re.M)
+    out = []
+    for row in (section.group(1) if section else '').splitlines():
+        cells = [c.strip() for c in row.strip().strip('|').split('|')]
+        if len(cells) < 2 or not re.match(r"(?:guard|test)\b", cells[0], re.I):
+            continue
+        for span in re.findall(r"`([^`\n]+)`", cells[1]):
+            span = re.sub(r"^\$\{?TEAM_BIN\}?/run-heavy\.sh\s+", '', span.strip())
+            parsed = _simple_parts(span)
+            if parsed and len(parsed[0]) == 1:
+                out.append(parsed[0][0])
+    return out
+
+
+def _build_tool_ok(words, ctx):
+    """A profile row's command: cargo as _cargo_ok, or a listed build / test tool with a build / test subcommand
+    and only its listed options, where no argument names a team, `.claude/` or scratch path or a file git does
+    not track (the leader writes `.vr-team/` and the profile itself, never tracked project files)."""
+    if words[0] == 'cargo':
+        return _cargo_ok(words[1:])
+    tool = BUILD_TOOLS.get(words[0])
+    if tool is None:
+        return False
+    subs, spec = tool
+    rest = words[1:]
+    if subs:
+        if not rest or rest[0] not in subs:
+            return False
+        rest = rest[1:] if rest[0] != 'run' else rest[2:] if len(rest) > 1 else None
+        if rest is None:
+            return False
+    ops = _opts(rest, spec)
+    if ops is None:
+        return False
+    for a in ops:
+        if '..' in a.split('/') or '.vr-team' in a or '.claude' in a:
+            return False
+        path = os.path.normpath(a if os.path.isabs(a) else os.path.join(ctx['cwd'], a))
+        if _root_rel(path, ctx['root']) is None and (os.path.isabs(a) or _scratch_rel(path, None)):
+            return False
+        if '/' in a or os.path.exists(path):
+            tracked = _git_quiet('-C', ctx['root'], 'ls-files', '--error-unmatch', '--', path)
+            if not tracked or tracked.returncode != 0:
+                return False
+    return True
+
+
+def _cargo_ok(args, read_only=False):
+    """cargo [global options] <build|test|check|clippy|fmt --check|run --example|metadata> with listed options
+    (no --fix, --manifest-path, --config, --target-dir, -Z, …) and no path argument; `read_only` allows only
+    metadata."""
+    rest = _opts(args, CARGO_GLOBAL, stop_at_operand=True)
+    if not rest:
+        return False
+    toolchain = rest[0].startswith('+')
+    sub, sub_args = (rest[1:2], rest[2:]) if toolchain else (rest[:1], rest[1:])
+    if not sub or any('/' in a for a in sub_args):
+        return False
+    sub = sub[0]
+    if read_only and sub != 'metadata':
+        return False
+    if sub not in ('build', 'test', 'check', 'clippy', 'fmt', 'run', 'metadata'):
+        return False
+    if '--' in sub_args:
+        k = sub_args.index('--')
+        head, tail = sub_args[:k], sub_args[k + 1:]
+    else:
+        head, tail = sub_args, []
+    if _opts(head, CARGO_SPEC) is None or any(a.startswith('--') and a.split('=')[0] in ('--fix', '--allow-dirty')
+                                              for a in tail):
+        return False
+    if sub == 'fmt':
+        return '--check' in head
+    if sub == 'run':
+        return any(a == '--example' or a.startswith('--example=') for a in head)
+    if sub == 'metadata':
+        return all(a in ('--no-deps', '--format-version', '--offline', '--locked', '-q', '--quiet')
+                   or a.isdigit() or a.startswith('--format-version=') for a in head) and not tail
+    return '--check' not in head and '--no-deps' not in head
+
+
+def _runner_ok(args, ctx):
+    """What run-heavy.sh runs: cargo as _cargo_ok, or exactly a guard / test row of the profile's Commands table that
+    _build_tool_ok accepts."""
+    i = 0
+    while i < len(args) and re.match(r"[A-Za-z_]\w*=", args[i]):
+        if not _assign_ok(args[i], ctx):
+            return False
+        i += 1
+    rest = args[i:]
+    if not rest:
+        return False
+    if rest[0] == 'cargo':
+        return _cargo_ok(rest[1:])
+    return rest in _profile_rows(ctx['root']) and _build_tool_ok(rest, ctx)
+
+
+def _root_rel(path, root):
+    """`path` relative to the run root (either spelling of the root), else None."""
+    for top in (root, os.path.realpath(root)):
+        if inside(path, top):
+            return os.path.relpath(path, top)
+    return None
+
+
+def _scratch_rel(path, session):
+    """(session dir, relative path) for a path strictly inside this session's scratch dir (a folder named by the
+    session id below a scratch root), else None. With session None, any path below a scratch root matches."""
+    for top in _scratch_roots() | {'/tmp'}:
+        if not inside(path, top) or path == top:
+            continue
+        if session is None:
+            return top, os.path.relpath(path, top)
+        parts = os.path.relpath(path, top).split(os.sep)
+        if session in parts[:-1]:
+            k = parts.index(session)
+            return os.path.join(top, *parts[:k + 1]), os.path.join(*parts[k + 1:])
+    return None
+
+
+def _git_quiet(*args):
+    try:
+        return subprocess.run(['git', *args], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _path_ok(target, base, ctx, kind):
+    """A literal path with no `..` and no link in any part, by kind: rm: inside this session's scratch dir, or a
+    worktree's git-ignored target / target-* / dist / build folder that holds no tracked file; worktree:
+    `.claude/worktrees/<name>` or inside this session's scratch dir; output: a team file or this session's scratch."""
+    root, session = ctx['root'], ctx.get('session')
+    if not target:
+        return False
+    path = target if os.path.isabs(target) else os.path.join(base, target)
+    if '..' in path.split('/'):
+        return False
+    path = os.path.normpath(path)
+    rel = _root_rel(path, root)
+    if rel is not None:
+        top = root if inside(path, root) else os.path.realpath(root)
+        if not _no_link(top, rel):
+            return False
+        if kind == 'worktree':
+            return bool(WORKTREE_PATH.fullmatch(rel))
+        if kind == 'output':
+            return bool(TEAM_FILE.fullmatch(rel))
+        build = BUILD_DIR.fullmatch(rel) if kind == 'rm' else None
+        if not build:
+            return False
+        wt = os.path.join(top, build.group('wt'))
+        ignored, tracked = _git_quiet('-C', wt, 'check-ignore', '-q', path), _git_quiet('-C', wt, 'ls-files', '--', path)
+        return bool(ignored and ignored.returncode == 0 and tracked and tracked.returncode == 0 and not tracked.stdout.strip())
+    if not session:
+        return False
+    scratch = _scratch_rel(path, session)
+    return scratch is not None and _no_link(*scratch)
+
+
+def _no_link(top, rel):
+    cur = top
+    for part in rel.split(os.sep):
+        cur = os.path.join(cur, part)
+        if os.path.islink(cur):
+            return False
+    return True
+
+
+def _leader_cmd_ok(words, ctx, piped_in=False, nested=False):
+    """One simple command of literal words: an allowlisted program with only its listed options."""
+    i = 0
+    while i < len(words) and re.match(r"[A-Za-z_]\w*=", words[i]):
+        if not _assign_ok(words[i], ctx):
+            return False
+        i += 1
+    words = words[i:]
+    if not words:
+        return not nested
+    prog, args = words[0], words[1:]
+    if _team_script(prog):
+        if os.path.basename(prog) == 'run-heavy.sh':
+            return not piped_in and not nested and (args == ['--status'] or _runner_ok(args, ctx))
+        return _script_outputs_ok(args, ctx)
+    if prog in SCRIPT_RUNNERS and args and _team_script(args[0]):
+        return _script_outputs_ok(args[1:], ctx)
+    if prog in READ_PROGRAMS:
+        return _read_ok(prog, args)
+    if nested or '/' in prog:
+        return False
+    if prog == 'cargo':
+        return _cargo_ok(args, read_only=True)
+    if prog == 'git':
+        return _git_ok(words, ctx)
+    if prog == 'gh':
+        return _gh_ok(args)
+    if prog == 'command':
+        return len(args) == 2 and args[0] in ('-v', '-V')
+    if prog == 'ln':
+        return _ln_ok(args, ctx)
+    if prog == 'rm':
+        ops = _opts(args, _spec('rfRv', 'recursive force verbose'))
+        return bool(ops) and all(_path_ok(t, ctx['cwd'], ctx, 'rm') for t in ops)
+    return False
+
+
+def bash_denied(data, root=None):
+    """A leader Bash command that is not literal simple commands of allowlisted programs (see above)."""
+    command = (data.get('tool_input') or {}).get('command') or ''
+    root = os.path.abspath(root or find_root(data.get('cwd')) or data.get('cwd') or os.getcwd())
+    ctx = {'cwd': os.path.abspath(data.get('cwd') or root), 'root': root,
+           'session': re.sub(r"[^\w.-]", '', str(data.get('session_id') or '')) or None}
+    parsed = _simple_parts(command)
+    if parsed is None:
+        return True
+    parts, seps = parsed
+    return not all(_leader_cmd_ok(words, ctx, piped_in=k > 0 and seps[k - 1] == '|') for k, words in enumerate(parts))
 
 
 def retype_denied(data):
@@ -1892,12 +2689,16 @@ def main():
         deny("vr-team guard: stage only the task's own files by name (BASE-7), never `git add -A`, "
              "`git add .`, `-u`, a whole folder, the whole `git status` list, a `--pathspec-from-file` list or `xargs git add` "
              "(also through `git -C <dir>` or a list built in an earlier call); other tasks' unreviewed changes would "
-             "ride along. Stage named files, or `git add -- $($TEAM_BIN/rule-checks.sh task-diff <id> --name-only)`. "
+             "ride along. Stage named files: list them with `<absolute TEAM_BIN>/rule-checks.sh task-diff <id> --name-only`, then run `git -C <dir> add -- <named files>`. "
              "Reaching a denied effect another way counts as resending the denied call (BASE-34).")
         return
     if hotfix_active(data):
         return  # the user asked for a hotfix: direct project edits are allowed
-    denied = bash_denied(data) if tool == 'Bash' else edit_denied(data, root)
+    if tool == 'Bash':
+        if bash_denied(data, root):
+            deny(BASH_REASON)
+        return
+    denied = edit_denied(data, root)
     if denied:
         deny(REASON)
 

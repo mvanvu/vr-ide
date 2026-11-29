@@ -9,7 +9,7 @@ How the in-session monitor watches a dev-team run and turns what it sees into fi
 4. Checks
 
 ## 1. Scan
-- Input: the scan output file the brief names — the leader runs `$TEAM_BIN/monitor-scan.py <repo> > $TEAM_WS/monitor-scan.md` before the spawn (the monitor has no shell, D107): the leader's and agents' transcript lines since the last scan, plus `## Flags`. Read also the board (`$TEAM_WS/02_tasks.md`, notes included), `$TEAM_WS/decisions.md` entries added since the last scan, and `$TEAM_STATE/user-rules.md`.
+- Input: the scan output file the brief names — the leader runs `monitor-scan.py <repo> --out $TEAM_WS/monitor-scan.md` (absolute paths) before the spawn (the monitor has no shell, D107): the leader's and agents' transcript lines since the last scan, plus `## Flags`. Read also the board (`$TEAM_WS/02_tasks.md`, notes included), `$TEAM_WS/decisions.md` entries added since the last scan, and `$TEAM_STATE/user-rules.md`.
 - Judge against the rules this session runs (`$TEAM_BIN/../../`): `dev-team/SKILL.md`, `dev-team/references/rule-packs.md` (§3 `BASE`, §8 verdict gate), `dev-team/references/resource-budget.md` and the packs the board's `Rules` column names. Open a reference only for the behaviour a line shows; never read every rule file.
 - Look for: a rule the leader or an agent broke; a stall (an agent silent past the watchdog limit, a ready task left waiting without a reason, a question that blocks nothing); a wasted cost (whole suites per task, repeated builds, one-command turns, opus where the table gives sonnet); a decision taken that belongs to the user; and a gap — a behaviour that went wrong although every rule was followed.
 - One flag in `## Flags` is a lead, not a finding: open the lines around it and confirm.
