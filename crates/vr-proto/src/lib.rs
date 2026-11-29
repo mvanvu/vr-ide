@@ -24,8 +24,10 @@ pub mod limits;
 pub mod marker;
 pub mod msg;
 
-/// Protocol number sent in `Hello` and `Welcome`; both must match exactly.
-pub const PROTO: u16 = 1;
+/// Protocol number sent in `Hello` and `Welcome`; both must match exactly, so a pair from
+/// different versions is refused at the hello instead of misreading frames.
+/// 2: PTY input is paced by `InputCredit` (s→c) frames.
+pub const PROTO: u16 = 2;
 
 /// Any violation of the wire contract. The connection that produced it must be closed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]

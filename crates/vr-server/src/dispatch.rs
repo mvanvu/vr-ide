@@ -205,6 +205,17 @@ impl Stream {
         Ok(())
     }
 
+    /// Grants the client `bytes` more PTY input on this stream (interactive lane).
+    pub fn input_credit(&self, bytes: u32) -> Result<(), SendError> {
+        self.send(
+            Lane::Interactive,
+            &ServerMsg::InputCredit {
+                stream: self.id,
+                bytes,
+            },
+        )
+    }
+
     /// End of this stream's Data.
     pub fn end(&self, lane: Lane) -> Result<(), SendError> {
         self.send(lane, &ServerMsg::End { stream: self.id })

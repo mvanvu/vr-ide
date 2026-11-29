@@ -473,6 +473,11 @@ pub enum ServerMsg {
         stream: u32,
     },
     Pong(u64),
+    /// `bytes` more PTY input the client may send on `stream` (a grant, never a request).
+    InputCredit {
+        stream: u32,
+        bytes: u32,
+    },
 }
 
 fn to_body<T: Serialize + Bounded>(v: &T) -> Result<Vec<u8>, ProtoError> {
@@ -541,7 +546,9 @@ impl ClientMsg {
                 bytes: u32::from_le_bytes(fixed(&f)?),
             },
             Kind::Ping => ClientMsg::Ping(u64::from_le_bytes(fixed(&f)?)),
-            k @ (Kind::Res | Kind::Evt | Kind::Pong) => return Err(ProtoError::WrongDirection(k)),
+            k @ (Kind::Res | Kind::Evt | Kind::Pong | Kind::InputCredit) => {
+                return Err(ProtoError::WrongDirection(k));
+            }
         })
     }
 
@@ -568,6 +575,9 @@ impl ServerMsg {
                 frame::encode_frame(s, *stream, Kind::Data, data, out)
             }
             ServerMsg::End { stream } => frame::encode_frame(s, *stream, Kind::End, &[], out),
+            ServerMsg::InputCredit { stream, bytes } => {
+                frame::encode_frame(s, *stream, Kind::InputCredit, &bytes.to_le_bytes(), out)
+            }
             ServerMsg::Pong(v) => frame::encode_frame(s, 0, Kind::Pong, &v.to_le_bytes(), out),
         }
     }
@@ -590,6 +600,10 @@ impl ServerMsg {
             },
             Kind::End => ServerMsg::End { stream },
             Kind::Pong => ServerMsg::Pong(u64::from_le_bytes(fixed(&f)?)),
+            Kind::InputCredit => ServerMsg::InputCredit {
+                stream,
+                bytes: u32::from_le_bytes(fixed(&f)?),
+            },
             k @ (Kind::Req | Kind::Cancel | Kind::Credit | Kind::Ping) => {
                 return Err(ProtoError::WrongDirection(k));
             }

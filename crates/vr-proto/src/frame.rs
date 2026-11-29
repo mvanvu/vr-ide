@@ -32,6 +32,8 @@ pub enum Kind {
     Ping = 8,
     /// s→c, the same `u64`, stream 0.
     Pong = 9,
+    /// s→c, `u32 LE` more Data bytes the client may send on a PTY stream (PROTO 2).
+    InputCredit = 10,
 }
 
 /// The side that sends a frame.
@@ -53,6 +55,7 @@ impl Kind {
             7 => Kind::Credit,
             8 => Kind::Ping,
             9 => Kind::Pong,
+            10 => Kind::InputCredit,
             _ => return None,
         })
     }
@@ -65,7 +68,7 @@ impl Kind {
     pub fn sent_by(self, side: Side) -> bool {
         match self {
             Kind::Req | Kind::Cancel | Kind::Credit | Kind::Ping => side == Side::Client,
-            Kind::Res | Kind::Evt | Kind::Pong => side == Side::Server,
+            Kind::Res | Kind::Evt | Kind::Pong | Kind::InputCredit => side == Side::Server,
             Kind::Data | Kind::End => true,
         }
     }
@@ -94,7 +97,7 @@ pub fn check_header(from: Side, len: u32, stream: u32, kind: u8) -> Result<Kind,
         Kind::Req | Kind::Res | Kind::Evt => len > 0,
         Kind::Data => usize::try_from(len).is_ok_and(|l| l <= MAX_DATA),
         Kind::End | Kind::Cancel => len == 0,
-        Kind::Credit => len == 4,
+        Kind::Credit | Kind::InputCredit => len == 4,
         Kind::Ping | Kind::Pong => len == 8,
     };
     if !len_ok {

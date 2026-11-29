@@ -32,6 +32,7 @@ hold) trap '' HUP TERM; printf 'READY\n'; while :; do sleep 1; done;;
 escape) setsid sleep 991 & (setsid sleep 992 &); printf 'READY\n'; exec sleep 1000;;
 flood) head -c 600000 /dev/zero | tr '\0' x; printf '\nDONE\n'; exec sleep 1000;;
 noread) printf 'READY\n'; exec sleep 1000;;
+drain) stty -echo; printf 'READY\n'; exec wc -c;;
 code) exit "$2";;
 orphan) (sleep 0.2 &); printf 'READY\n'; exec sleep 1000;;
 recorded) sh -c 'setsid sleep 993 & sleep 3' & printf 'READY\n'; exec sleep 1000;;
@@ -766,8 +767,159 @@ fn pty_seventeenth_is_busy_and_shutdown_ends_every_session_in_time() {
     wait_none(&m, Duration::from_secs(2));
 }
 
+/// A paste of just under the 256 KiB the client allows in one paste, in 1 KiB lines.
+const PASTE: usize = 255 * 1024;
+const INPUT_CREDIT: usize = vr_proto::limits::INITIAL_PTY_INPUT_CREDIT as usize;
+
+struct Paced {
+    sent: usize,
+    granted: usize,
+}
+
+impl Paced {
+    fn credit(&self) -> usize {
+        INPUT_CREDIT + self.granted - self.sent
+    }
+}
+
+impl Helper {
+    /// The next `InputCredit` of `stream` within `wait` (other messages are kept). An answer on
+    /// `stream` instead is a failure: the helper ended the program.
+    fn grant(&mut self, stream: u32, wait: Duration) -> Option<usize> {
+        if let Some(i) = self
+            .backlog
+            .iter()
+            .position(|m| matches!(m, ServerMsg::InputCredit { stream: s, .. } if *s == stream))
+            && let ServerMsg::InputCredit { bytes, .. } = self.backlog.remove(i)
+        {
+            return Some(bytes as usize);
+        }
+        let until = Instant::now() + wait;
+        loop {
+            match self.next_msg(until) {
+                Some(ServerMsg::InputCredit { stream: s, bytes }) if s == stream => {
+                    return Some(bytes as usize);
+                }
+                Some(ServerMsg::Res { stream: s, res }) if s == stream => {
+                    panic!("the stream was answered while input waited: {res:?}")
+                }
+                Some(m) => self.backlog.push(m),
+                None => return None,
+            }
+        }
+    }
+
+    /// Sends `pastes` pastes of [`PASTE`] bytes as a conforming client does: Data frames of at
+    /// most 64 KiB, never past the input credit (the starting credit plus every grant). With no
+    /// credit left it waits up to `patience` for a grant, and stops when none comes.
+    fn paced_pastes(&mut self, stream: u32, pastes: usize, patience: Duration) -> Paced {
+        let blob = ("y".repeat(1023) + "\n").repeat(PASTE / 1024);
+        let total = pastes * PASTE;
+        let mut p = Paced {
+            sent: 0,
+            granted: 0,
+        };
+        while p.sent < total {
+            if p.credit() == 0 {
+                match self.grant(stream, patience) {
+                    Some(n) => p.granted += n,
+                    None => break,
+                }
+                continue;
+            }
+            let off = p.sent % PASTE;
+            let n = p.credit().min(65_536).min(PASTE - off);
+            self.send(ClientMsg::Data {
+                stream,
+                data: blob.as_bytes()[off..off + n].to_vec(),
+            });
+            p.sent += n;
+        }
+        p
+    }
+
+    /// Waits for the answer to a heartbeat: the connection is up and its loop runs.
+    fn ping(&mut self, v: u64) {
+        self.send(ClientMsg::Ping(v));
+        let until = Instant::now() + WAIT;
+        loop {
+            match self.next_msg(until) {
+                Some(ServerMsg::Pong(p)) if p == v => return,
+                Some(m) => self.backlog.push(m),
+                None => panic!("no pong {v}"),
+            }
+        }
+    }
+}
+
 #[test]
-fn pty_input_overflow_ends_the_stream_busy_and_closes_the_session() {
+fn pty_repeated_large_pastes_into_a_program_that_reads_nothing_wait_and_it_lives() {
+    let place = Place::new();
+    let mut h = Helper::start(&place, &path_with_bin(&place), place.tmp.path(), &[]);
+    let m = marker("noread-pastes");
+    let (id, _) = h.agent(&["noread"], &m);
+    h.output_until(id, "READY", WAIT);
+    // Five pastes just under the client's paste cap: the PTY takes a little, the rest waits on
+    // the client side for credit that does not come.
+    let p = h.paced_pastes(id, 5, Duration::from_secs(1));
+    assert!(
+        p.sent < 5 * PASTE,
+        "a program that reads nothing took {} bytes",
+        p.sent
+    );
+    assert!(p.sent >= INPUT_CREDIT, "the starting credit was not usable");
+    assert!(
+        p.granted < INPUT_CREDIT,
+        "{} bytes granted for a program that reads nothing",
+        p.granted
+    );
+    // Nothing ends: no answer on the stream, the program runs, the connection answers.
+    let until = Instant::now() + Duration::from_secs(1);
+    while let Some(msg) = h.next_msg(until) {
+        assert!(
+            !matches!(msg, ServerMsg::Res { stream, .. } if stream == id),
+            "the program was ended: {msg:?}"
+        );
+        h.backlog.push(msg);
+    }
+    assert!(!with_marker(&m).is_empty(), "the program was ended");
+    h.ping(9);
+    // Closing the tab still ends it at once.
+    h.send(ClientMsg::Cancel { stream: id });
+    assert_eq!(h.res(id, WAIT), Err(RpcError::Cancelled));
+    wait_none(&m, Duration::from_secs(8));
+    h.shutdown();
+}
+
+#[test]
+fn pty_input_credit_comes_back_as_the_program_reads_it() {
+    let place = Place::new();
+    let mut h = Helper::start(&place, &path_with_bin(&place), place.tmp.path(), &[]);
+    let m = marker("drain");
+    let (id, _) = h.agent(&["drain"], &m);
+    h.output_until(id, "READY", WAIT);
+    let t = Instant::now();
+    let mut p = h.paced_pastes(id, 4, WAIT);
+    assert_eq!(p.sent, 4 * PASTE, "input stalled: {} granted", p.granted);
+    while p.credit() == 0 {
+        p.granted += h.grant(id, WAIT).expect("a grant for read input");
+    }
+    h.type_in(id, "\x04");
+    h.output_until(id, &(4 * PASTE).to_string(), WAIT);
+    assert!(
+        t.elapsed() < Duration::from_secs(5),
+        "1 MiB took {:?}",
+        t.elapsed()
+    );
+    // Grants never exceed what was sent.
+    assert!(p.granted <= p.sent, "{} granted for {}", p.granted, p.sent);
+    h.shutdown();
+    wait_none(&m, WAIT);
+}
+
+/// A client that ignores the input credit cannot make the helper hold more than the credit.
+#[test]
+fn pty_input_past_the_credit_ends_the_stream_busy_and_closes_the_session() {
     let place = Place::new();
     let mut h = Helper::start(&place, &path_with_bin(&place), place.tmp.path(), &[]);
     let m = marker("overflow");

@@ -4,7 +4,10 @@
 //! Per PTY there are three threads. The output pump owns the `PtyOpen` stream: it writes each
 //! Data frame into the output pipe and grants that many bytes of credit back only after the pipe
 //! took them, so a terminal that stops reading stops the server's reader and client memory stays
-//! at the starting credit (SEC-R29). The input pump moves the input pipe's bytes onto the stream.
+//! at the starting credit (SEC-R29). The input pump moves the input pipe's bytes onto the stream
+//! within the helper's input credit: for a program that reads nothing it waits, the pipe and then
+//! the terminal's input queue fill, and the terminal refuses more with its backlog error, as for
+//! a local program; the program and the session go on.
 //! The control worker sends `PtyResize` / `PtySignal`, so `PtyControl` calls never wait for the
 //! link on the caller's thread.
 //!
@@ -36,7 +39,7 @@ use crate::session::{Canceller, Item, Session, SessionState, Stream, StreamSende
 /// How long the helper may take to start the program (`PtyStarted`).
 pub const START_DEADLINE: Duration = Duration::from_secs(10);
 /// The status of a program whose stream ended without an exit answer that was not a link loss
-/// (the helper's input queue overflowed, the stream was cancelled).
+/// (the helper refused input past its credit, the stream was cancelled).
 pub const END_UNKNOWN: i32 = -1;
 /// Longest value of an allowed variable; locale and colour names are short.
 const ENV_VALUE_MAX: usize = 64;
