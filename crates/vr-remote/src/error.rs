@@ -236,6 +236,10 @@ pub enum Violation {
     OverDataLimit { stream: u32 },
     #[error("output beyond the granted credit on stream {stream}")]
     OverCredit { stream: u32 },
+    #[error("input credit on stream {stream}, which takes no input credit")]
+    UnexpectedInputCredit { stream: u32 },
+    #[error("input credit beyond what was sent on stream {stream}")]
+    OverInputCredit { stream: u32 },
     #[error("answer that does not fit the request on stream {stream}")]
     WrongResponse { stream: u32 },
     #[error("heartbeat answer that was not asked for")]

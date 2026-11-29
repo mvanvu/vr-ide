@@ -25,7 +25,8 @@ use std::time::{Duration, Instant};
 use vr_proto::PROTO;
 use vr_proto::frame::{FrameDecoder, Side};
 use vr_proto::limits::{
-    INITIAL_PTY_CREDIT, MAX_DATA, MAX_FILE, MAX_PTYS, MAX_STREAMS, PRE_MARKER_TAIL,
+    INITIAL_PTY_CREDIT, INITIAL_PTY_INPUT_CREDIT, MAX_DATA, MAX_FILE, MAX_PTYS, MAX_STREAMS,
+    PRE_MARKER_TAIL,
 };
 use vr_proto::marker::{self, MarkerScanner, Nonce, Scan};
 use vr_proto::msg::{ClientMsg, Event, Request, Response, RpcError, ServerMsg};
@@ -236,6 +237,9 @@ struct Slot {
     rule: DataRule,
     data_seen: u64,
     credit: u64,
+    /// PTY input bytes this client may still send (starting credit plus `InputCredit` grants,
+    /// minus what it queued).
+    input_credit: u64,
     ended: bool,
     /// Cancelled by this client: its late frames are dropped, its answer closes it.
     cancelled: bool,
@@ -362,6 +366,9 @@ struct Shared {
     st: Mutex<State>,
     /// Signalled when the session leaves `Connected`.
     ended: Condvar,
+    /// With `st`: signalled on an input grant, a cancel, an answer and the end of the session,
+    /// which is what a PTY sender waiting for input credit looks at.
+    input_cv: Condvar,
     out: Outbox,
     killer: Killer,
     queued_total: AtomicUsize,
@@ -399,6 +406,7 @@ impl Shared {
             }
             st.state = s.clone();
             self.ended.notify_all();
+            self.input_cv.notify_all();
             (st.watchers.clone(), std::mem::take(&mut st.slots))
         };
         match &s {
@@ -446,6 +454,7 @@ impl Shared {
             slot.cancelled = true;
             tracing::debug!(stream = id, "cancel");
             let _ = self.send_control(&ClientMsg::Cancel { stream: id });
+            self.input_cv.notify_all();
         }
     }
 
@@ -464,6 +473,7 @@ impl Shared {
             if msg.encode(&mut b).is_ok() {
                 cancel = Some(b);
             }
+            self.input_cv.notify_all();
         }
         self.out.purge(id, cancel);
     }
@@ -493,6 +503,8 @@ impl Shared {
             slot.overflowed.store(true, Ordering::Relaxed);
             slot.cancelled = true;
             let _ = self.send_control(&ClientMsg::Cancel { stream: id });
+            // A PTY sender waiting for input credit sees the cancel at once.
+            self.input_cv.notify_all();
             return;
         }
         slot.queued.fetch_add(n, Ordering::Relaxed);
@@ -519,6 +531,7 @@ impl Shared {
                     .slots
                     .remove(&stream)
                     .ok_or(Violation::UnknownStream { stream })?;
+                self.input_cv.notify_all();
                 tracing::debug!(stream, ok = res.is_ok(), "res");
                 if slot.cancelled {
                     // Overflow and a deadline are reported by the stream itself; a plain cancel
@@ -588,6 +601,24 @@ impl Shared {
                 }
                 tracing::trace!(stream, len = n, "data");
                 self.deliver(stream, slot, Item::Data(data), n);
+                Ok(())
+            }
+            ServerMsg::InputCredit { stream, bytes } => {
+                let slot = st
+                    .slots
+                    .get_mut(&stream)
+                    .ok_or(Violation::UnknownStream { stream })?;
+                if slot.op != Op::PtyOpen {
+                    return Err(Violation::UnexpectedInputCredit { stream });
+                }
+                // The helper grants only bytes it took, so the credit can never pass its start.
+                let credit = slot.input_credit.saturating_add(u64::from(bytes));
+                if credit > u64::from(INITIAL_PTY_INPUT_CREDIT) {
+                    return Err(Violation::OverInputCredit { stream });
+                }
+                slot.input_credit = credit;
+                tracing::trace!(stream, bytes, "input credit");
+                self.input_cv.notify_all();
                 Ok(())
             }
             ServerMsg::End { stream } => {
@@ -680,6 +711,7 @@ impl Session {
                 last_pong: 0,
             }),
             ended: Condvar::new(),
+            input_cv: Condvar::new(),
             out: Outbox {
                 q: Mutex::new(OutQ {
                     control: VecDeque::new(),
@@ -862,6 +894,7 @@ impl Session {
                 rule,
                 data_seen: 0,
                 credit: u64::from(INITIAL_PTY_CREDIT),
+                input_credit: u64::from(INITIAL_PTY_INPUT_CREDIT),
                 ended: false,
                 cancelled: false,
             },
@@ -1066,10 +1099,14 @@ impl Stream {
 
     /// Sends bytes on a `Write` or PTY stream, split into frames of at most 64 KiB. Blocks
     /// while the writer is behind, up to the send deadline; past it the stream is cancelled and
-    /// this returns `Timeout`.
+    /// this returns `Timeout`. On a PTY stream it also waits for input credit, without a
+    /// deadline, until the program takes input, the stream ends or the session drops.
     pub fn send_data(&self, bytes: &[u8]) -> Result<(), RemoteError> {
         self.check_send(false)?;
-        push_data(&self.session.sh, self.id, bytes, self.send_deadline())
+        let pty = self.op == Op::PtyOpen;
+        push_data(&self.session.sh, self.id, pty, bytes, || {
+            self.send_deadline()
+        })
     }
 
     /// Ends this client's data on the stream; waits like [`Stream::send_data`].
@@ -1087,6 +1124,7 @@ impl Stream {
         Ok(StreamSender {
             sh: Arc::downgrade(&self.session.sh),
             id: self.id,
+            pty: self.op == Op::PtyOpen,
         })
     }
 
@@ -1158,8 +1196,58 @@ fn push_frame(sh: &Shared, id: u32, b: Vec<u8>, deadline: Instant) -> Result<(),
     }
 }
 
-fn push_data(sh: &Shared, id: u32, bytes: &[u8], deadline: Instant) -> Result<(), RemoteError> {
-    for chunk in bytes.chunks(MAX_DATA) {
+/// How often a sender waiting for input credit looks at the stream again when no signal came.
+const INPUT_WAIT_TICK: Duration = Duration::from_millis(250);
+
+/// Takes up to `want` bytes of PTY input credit on stream `id`, waiting while there is none.
+/// The wait has no deadline: a program that reads nothing holds its input back as a local one
+/// does, and the sender goes on as soon as it reads. It ends with `Disconnected` when the
+/// stream is cancelled (tab closed) or answered, or the session leaves `Connected`.
+fn take_input_credit(sh: &Shared, id: u32, want: usize) -> Result<usize, RemoteError> {
+    let mut st = lock(&sh.st);
+    loop {
+        if st.state != SessionState::Connected {
+            return Err(RemoteError::Disconnected);
+        }
+        let slot = st
+            .slots
+            .get_mut(&id)
+            .filter(|s| !s.cancelled)
+            .ok_or(RemoteError::Disconnected)?;
+        if slot.input_credit > 0 {
+            let n = want.min(usize::try_from(slot.input_credit).unwrap_or(usize::MAX));
+            slot.input_credit -= n as u64;
+            return Ok(n);
+        }
+        st = sh
+            .input_cv
+            .wait_timeout(st, INPUT_WAIT_TICK)
+            .unwrap_or_else(|p| p.into_inner())
+            .0;
+    }
+}
+
+/// Queues `bytes` as Data frames of at most 64 KiB. On a PTY stream (`pty`) each frame first
+/// waits for input credit (PROTO 2), so the helper never holds more than the credit for a
+/// program that is not reading. `deadline` bounds the wait for outbox room (a link that stopped
+/// moving): taken once for the whole send, and again after each credit wait on a PTY stream,
+/// since time spent waiting for a slow program is not the link's.
+fn push_data(
+    sh: &Shared,
+    id: u32,
+    pty: bool,
+    bytes: &[u8],
+    deadline: impl Fn() -> Instant,
+) -> Result<(), RemoteError> {
+    let mut rest = bytes;
+    let mut until = deadline();
+    while !rest.is_empty() {
+        let mut n = rest.len().min(MAX_DATA);
+        if pty {
+            n = take_input_credit(sh, id, n)?;
+            until = deadline();
+        }
+        let (chunk, tail) = rest.split_at(n);
         let mut b = Vec::new();
         ClientMsg::Data {
             stream: id,
@@ -1167,7 +1255,8 @@ fn push_data(sh: &Shared, id: u32, bytes: &[u8], deadline: Instant) -> Result<()
         }
         .encode(&mut b)
         .map_err(RemoteError::Invalid)?;
-        push_frame(sh, id, b, deadline)?;
+        push_frame(sh, id, b, until)?;
+        rest = tail;
     }
     Ok(())
 }
@@ -1187,6 +1276,7 @@ fn push_end(sh: &Shared, id: u32, deadline: Instant) -> Result<(), RemoteError> 
 pub struct StreamSender {
     sh: Weak<Shared>,
     id: u32,
+    pty: bool,
 }
 
 impl StreamSender {
@@ -1207,11 +1297,12 @@ impl StreamSender {
         }
     }
 
-    /// [`Stream::send_data`] from another thread; waits at most the session's `send_timeout`.
+    /// [`Stream::send_data`] from another thread: waits at most the session's `send_timeout` for
+    /// outbox room and, on a PTY stream, for input credit as long as the stream lives.
     pub fn send_data(&self, bytes: &[u8]) -> Result<(), RemoteError> {
         let sh = self.live()?;
-        let deadline = Instant::now() + sh.send_timeout;
-        push_data(&sh, self.id, bytes, deadline)
+        let timeout = sh.send_timeout;
+        push_data(&sh, self.id, self.pty, bytes, || Instant::now() + timeout)
     }
 
     /// [`Stream::send_end`] from another thread; waits at most the session's `send_timeout`.
