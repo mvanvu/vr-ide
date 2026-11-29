@@ -68,9 +68,15 @@ with a notice, like the other local-only AI commands.
 
 ## Project state folder
 
-The team keeps its state in your project, in `.ai-dev-team/`, as before: profile, specs, plans,
-task board, notes and reports. Nothing changed there, so projects that already have this folder
-continue as they were.
+The team keeps its state in your project, in `.vr-team/`: profile, specs, plans, task board,
+notes and reports.
+
+Older versions used `.ai-dev-team/`. When a team session starts in a project that has only that
+folder, it renames it to `.vr-team/` (with `git mv` for tracked files, so the renames show up in
+your next commit; `local.md` and other ignored files move with it) and tells you in one line. If
+both folders exist, nothing is moved: the team stops and asks which one to keep, and never merges
+them. The `AI_DEV_TEAM_*` environment variables and the machine-wide folders under
+`~/.local/state/ai-dev-team/` keep their names.
 
 ## How rule changes flow
 
