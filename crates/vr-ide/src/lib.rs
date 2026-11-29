@@ -111,6 +111,8 @@ mod search_tests;
 #[cfg(test)]
 mod session_tests;
 #[cfg(test)]
+mod session_view_tests;
+#[cfg(test)]
 mod slash2_tests;
 #[cfg(test)]
 mod slash_tests;

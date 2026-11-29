@@ -52,6 +52,7 @@ pub(crate) fn utc_offset(secs: i64) -> i64 {
     }
     static ZONE: std::sync::OnceLock<Vec<(i64, i64)>> = std::sync::OnceLock::new();
     let zone = ZONE.get_or_init(|| {
+        // place: local-state (system zone file)
         std::fs::read("/etc/localtime")
             .ok()
             .and_then(|b| parse_tzif(&b))

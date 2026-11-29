@@ -65,6 +65,56 @@ pub fn capture(app: &App) -> AiSection {
     }
 }
 
+/// The team view the panel shows, as the session keeps it: kind and task ID only (P2-15).
+/// A remote window keeps none.
+pub fn capture_view(app: &App) -> Option<session::TeamView> {
+    if app.is_remote() || !super::board_tab::shown(app) {
+        return None;
+    }
+    let tab = app.ai.board.as_ref()?;
+    let Some(pane) = &tab.agent else {
+        return Some(session::TeamView {
+            kind: session::VIEW_BOARD.into(),
+            task: String::new(),
+        });
+    };
+    let task = super::agent_tab::current(tab)
+        .map(|v| v.task_id.clone())
+        .unwrap_or_else(|| pane.task.clone());
+    Some(session::TeamView {
+        kind: session::VIEW_AGENT.into(),
+        task,
+    })
+}
+
+/// Reopens the saved team view in this local window: the Board, and the Agent pane when its
+/// task is on the board; a board or task that is gone gives the Board and one notice.
+pub fn restore_view(app: &mut App, view: &session::TeamView) {
+    if app.is_remote() {
+        return;
+    }
+    super::board_tab::show(app);
+    let has_board = app.ai.board.as_ref().is_some_and(|t| t.board.is_some());
+    let agent = view.kind == session::VIEW_AGENT;
+    let found = app.ai.board.as_ref().is_some_and(|t| {
+        t.board
+            .as_ref()
+            .is_some_and(|b| !agent || b.rows.iter().any(|r| r.id == view.task))
+    });
+    if found
+        && agent
+        && let Some(tab) = &mut app.ai.board
+    {
+        tab.agent = Some(super::agent_tab::AgentPane {
+            task: view.task.clone(),
+            ..Default::default()
+        });
+    }
+    if !has_board || !found {
+        app.warn(app.t("session.view_missing"));
+    }
+}
+
 /// Reopens the AI section the session file was read with (once), then keeps the file in step
 /// with the panel. A window without `--session` has no section and reports nothing.
 pub fn from_session(app: &mut App) {
@@ -73,6 +123,9 @@ pub fn from_session(app: &mut App) {
     }
     if let Some(state) = session::take_restored_ai(app) {
         restore(app, &state);
+    }
+    if let Some(view) = session::take_restored_view(app) {
+        restore_view(app, &view);
     }
     // What could not be reopened is not written back.
     let now = capture(app);
@@ -345,10 +398,12 @@ fn check(
 
 /// `root` when it is one of the workspace's folders and exists, canonical.
 fn workspace_root(app: &App, root: &Path) -> Option<PathBuf> {
+    // place: guarded (start-up restore, local window)
     let canonical = root.canonicalize().ok().filter(|p| p.is_dir())?;
     app.workspace
         .roots()
         .iter()
+        // place: guarded (start-up restore, local window)
         .any(|r| r.path == root || r.path.canonicalize().is_ok_and(|p| p == canonical))
         .then_some(canonical)
 }

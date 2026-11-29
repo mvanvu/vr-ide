@@ -524,10 +524,16 @@ fn ssh_hosts(app: &App) -> Vec<(String, &'static str)> {
 /// The folder `/ssh` resolves relative paths in (SEC-4): the one the window shows for this
 /// line, made canonical; `None` when it is gone (nothing is completed, never another folder).
 fn ssh_base(app: &App, arg: &str) -> Option<PathBuf> {
+    // place: guarded (ssh_found returns first in a remote window)
     super::ssh::shown_base(app, arg).canonicalize().ok()
 }
 
 fn ssh_found(app: &mut App, head: &str, arg: &str) -> Option<Found> {
+    // A remote window starts no plain `/ssh` (AC-R19), and its folders are server folders:
+    // nothing is resolved on this disk (SEC-R8).
+    if app.is_remote() {
+        return None;
+    }
     let base = ssh_base(app, arg)?;
     let found = |cands, back: &str, note| Found {
         cands,

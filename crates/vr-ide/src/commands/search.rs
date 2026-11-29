@@ -593,6 +593,7 @@ pub fn start(app: &mut App) {
     if let Some(remote) = app.remote() {
         remote.search(&scope_roots(app), &q, cancel.clone(), tx);
     } else {
+        // place: guarded (a remote window searches on the server)
         drop(vr_search::search_roots(
             &scope_roots(app),
             &q,
@@ -660,12 +661,14 @@ pub(crate) fn in_workspace(app: &App, folder: &Path) -> bool {
                 .components()
                 .any(|c| matches!(c, std::path::Component::ParentDir));
     }
+    // place: guarded (a remote window returned above)
     let Ok(canon) = folder.canonicalize() else {
         return false;
     };
     app.workspace
         .paths()
         .iter()
+        // place: guarded (a remote window returned above)
         .filter_map(|r| r.canonicalize().ok())
         .any(|r| canon.starts_with(r))
 }
@@ -1065,6 +1068,7 @@ fn prev_result(app: &mut App, _: CmdArgs) -> CmdResult {
 
 /// Canonical form of `p` (links resolved); `p` itself when it cannot be resolved.
 fn canon(p: &Path) -> PathBuf {
+    // place: guarded (replace is LocalOnly)
     std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
 }
 
@@ -1668,6 +1672,7 @@ pub fn apply(app: &mut App) {
             // is on disk and, if the worker hangs, exactly which file it is on.
             for (i, fp) in batch {
                 set_current(Some(&fp.path));
+                // place: guarded (replace is LocalOnly)
                 let c = std::fs::canonicalize(&fp.path);
                 let key = c.as_ref().map_or_else(|_| fp.path.clone(), Clone::clone);
                 let r = match c {
