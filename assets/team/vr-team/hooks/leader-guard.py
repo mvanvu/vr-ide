@@ -441,7 +441,38 @@ WORKER_ENV = 'AI_DEV_TEAM_WORKER'
 
 
 def worker_session():
-    return os.environ.get(WORKER_ENV) == '1'
+    """AI_DEV_TEAM_WORKER=1, or the worker's role (`developer`, `reviewer`, `qc`), which also gives the hook input an
+    `agent_type` the headless main thread does not carry."""
+    return os.environ.get(WORKER_ENV, '') not in ('', '0')
+
+
+def worker_role():
+    value = os.environ.get(WORKER_ENV, '')
+    return 'vr-team:' + value if re.fullmatch(r"[a-z][a-z-]*", value) else None
+
+
+SETTINGS_REASON = (
+    "vr-team guard: Claude settings files (`.claude/settings*.json`, `~/.claude/settings*`, the config folder's) "
+    "carry hooks, permissions and env of the session, so no agent and no leader changes them - that is the user's job. "
+    "Report the need in your result instead.")
+
+
+def settings_write_denied(data):
+    """An Edit / Write, or a known Bash write form, onto a Claude settings file, for every session."""
+    try:
+        if data.get('tool_name') in EDIT_TOOLS:
+            target = _tool_target(data)
+            return bool(target) and _settings_file(target)
+        if data.get('tool_name') == 'Bash':
+            command = (data.get('tool_input') or {}).get('command') or ''
+            cwd = data.get('cwd') or os.getcwd()
+            targets, _ = bash_write_targets(command)
+            targets += _removed_or_moved(command)
+            return any(not t.startswith('$') and _settings_file(os.path.abspath(os.path.join(cwd, os.path.expanduser(t))))
+                       for t in targets)
+    except (ValueError, OSError, TypeError):
+        return True
+    return False
 
 
 NATIVE_BOARD_NAMES = ('02_tasks*.md', 'board-*.json')
@@ -501,8 +532,21 @@ def _removed_or_moved(command, depth=0):
                 out += _removed_or_moved(tok, depth + 1)
         for seg in _segments(tokens):
             i = _command_at(seg)
-            if i >= 0 and i < len(seg) and os.path.basename(seg[i]) in SOURCE_PROGRAMS:
-                out += [t for t in seg[i + 1:] if t == '--' or not t.startswith('-')]
+            if i < 0 or i >= len(seg):
+                continue
+            prog, rest = os.path.basename(seg[i]), seg[i + 1:]
+            if prog in SOURCE_PROGRAMS:
+                out += [t for t in rest if t == '--' or not t.startswith('-')]
+            elif prog == 'git' and 'clean' in rest:
+                after = [t for t in rest[rest.index('clean') + 1:] if t != '--' and not t.startswith('-')]
+                out += after or ['.']
+            elif prog == 'find' and ('-delete' in rest or '-exec' in rest or '-execdir' in rest):
+                start = []
+                for t in rest:
+                    if t.startswith(('-', '(', '!')):
+                        break
+                    start.append(t)
+                out += start or ['.']
     return [t for t in out if t != '--']
 
 
@@ -2770,6 +2814,8 @@ def main():
         if data.get('hook_event_name') in ('Stop', 'UserPromptSubmit'):
             return  # a worker is not the leader: no leader turn checks
         data['agent_id'] = data.get('agent_id') or 'headless-worker'
+        if not data.get('agent_type') and worker_role():
+            data['agent_type'] = worker_role()
     EVENT.update(data if isinstance(data, dict) else {})
     if data.get('hook_event_name') == 'Stop':
         stop_check(data)
@@ -2796,6 +2842,9 @@ def main():
     # `02_tasks.md` for find_root); the path test itself names the board files.
     if native_board_denied(data):
         deny(NATIVE_BOARD_REASON)
+        return
+    if (active or worker_session() or os.environ.get(NATIVE_ENV) == '1') and settings_write_denied(data):
+        deny(SETTINGS_REASON)
         return
     if not active:
         return

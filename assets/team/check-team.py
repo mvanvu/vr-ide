@@ -1676,6 +1676,33 @@ with tempfile.TemporaryDirectory() as tmp:
          "native: copying a board file out is a read"),
     ]:
         expect_hook(event, denied, label, env)
+    # P2-10b quick pass: settings files for every session, worker role, git clean / find -delete
+    claude_dir = os.path.join(root, ".claude")
+    for event, env, denied, label in [
+        (dict(lead, **write(os.path.join(claude_dir, "settings.local.json"))), NATIVE, True, "native: leader Write of settings.local.json"),
+        (dict(dev, **write(os.path.join(claude_dir, "settings.local.json"))), NATIVE, True, "native: agent Write of settings.local.json"),
+        (dict(dev, **write(os.path.join(claude_dir, "settings.json"))), None, True, "run, no env: agent Write of settings.json"),
+        (dict(dev, tool_name="Bash", tool_input={"command": f"echo x > {claude_dir}/settings.local.json"}), None, True,
+         "run: agent redirect onto settings.local.json"),
+        (dict(dev, tool_name="Bash", tool_input={"command": f"cp /tmp/x {claude_dir}/settings.json"}), NATIVE, True,
+         "native: agent cp onto settings.json"),
+        (dict(lead, cwd=feat, **write(os.path.join(feat, ".claude", "settings.json"))), WORKER, True,
+         "worker env: settings Write in a repo with no run"),
+        (dict(dev, **write(os.path.join(claude_dir, "notes.json"))), NATIVE, False, "native: other .claude files are not judged here"),
+        (bash("git clean -fdX", cwd=ws), NATIVE, True, "native: git clean in the workspace"),
+        (bash(f"git clean -fdX {root}/.vr-team"), NATIVE, True, "native: git clean of .vr-team"),
+        (bash(f"find {ws} -name 'board-*' -delete"), NATIVE, True, "native: find -delete in the workspace"),
+        (dict(dev, tool_name="Bash", tool_input={"command": f"find {root}/src -name x -delete"}), NATIVE, False, "native: find -delete of src is not judged"),
+        (bash(f"mv {ws} /tmp/archive"), NATIVE, True, "native: mv of the workspace (the SKILL asks the user)"),
+    ]:
+        expect_hook(event, denied, label, env)
+    skill_text_early = (SKILLS / "dev-team" / "SKILL.md").read_text(encoding="utf-8")
+    qc_ev = dict(lead, **write(os.path.join(root, "src", "a.rs")))
+    # a headless qc without agent_type: AI_DEV_TEAM_WORKER=qc yields agent_type vr-team:qc (no leader rule applies)
+    if hook_run(dict(qc_ev), {"AI_DEV_TEAM_WORKER": "qc"}) != hook_run(dict(qc_ev, agent_id="x", agent_type="vr-team:qc"), None):
+        problem(GUARD, "AI_DEV_TEAM_WORKER=<role> should judge a headless worker like the agent of that role")
+    if "native mode: the guard denies `mv` of the workspace" not in skill_text_early:
+        problem(GUARD, "SKILL should say that the native archive step goes through the user")
     # R2-1: find_root also recognises a feature board `02_tasks-<feature>.md`
     if guard.find_root(feat) != feat:
         problem(GUARD, "find_root should recognise a repo with only 02_tasks-<feature>.md")
