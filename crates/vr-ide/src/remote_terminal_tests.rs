@@ -524,11 +524,9 @@ fn remote_terminal_a_start_the_server_refuses_shows_why_in_the_tab() {
     let gone = root.join("gone");
     assert!(term::add_tab_in(&mut app, &gone));
     wait_status(&app, TermStatus::Exited(vr_remote::pty::END_UNKNOWN));
-    let screen = tab(&app).screen_text();
-    assert!(
-        screen.contains("could not start on the server: not found"),
-        "{screen}"
-    );
+    // The tab ends as soon as the reason is written to its pipe; the emulator may draw the
+    // text a little later.
+    wait_text(&app, "could not start on the server: not found");
 }
 
 #[test]
