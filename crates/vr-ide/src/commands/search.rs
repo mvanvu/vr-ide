@@ -580,12 +580,17 @@ pub fn start(app: &mut App) {
     let cancel = Arc::new(AtomicBool::new(false));
     // Detached: the walk ends when it is done, cancelled or its receiver is dropped.
     // Every root, one after the other: results come grouped by root, then by file.
-    drop(vr_search::search_roots(
-        &scope_roots(app),
-        &q,
-        cancel.clone(),
-        tx,
-    ));
+    // In a remote window the server walks (its own caps and hardening); the client mirrors them.
+    if let Some(remote) = app.remote() {
+        remote.search(&scope_roots(app), &q, cancel.clone(), tx);
+    } else {
+        drop(vr_search::search_roots(
+            &scope_roots(app),
+            &q,
+            cancel.clone(),
+            tx,
+        ));
+    }
     attach(app, rx, cancel);
     app.search.query = Some(q);
 }
@@ -639,6 +644,10 @@ fn clear_results(app: &mut App) {
 /// True when `folder` resolves (links followed) inside a current workspace root; the only
 /// folders a scope may name, so a replace can never write outside the workspace.
 pub(crate) fn in_workspace(app: &App, folder: &Path) -> bool {
+    // A server folder is not on this disk: only the lexical check applies (the server confines the walk).
+    if app.is_remote() {
+        return app.workspace.paths().iter().any(|r| folder.starts_with(r));
+    }
     let Ok(canon) = folder.canonicalize() else {
         return false;
     };
@@ -764,13 +773,17 @@ pub fn drain(app: &mut App) {
     }
     let mut done = false;
     let mut warnings = Vec::new();
+    let remote = app.is_remote();
     let lang = app.lang();
     let ws = &app.workspace;
     let s = &mut app.search;
     for m in msgs {
         match m {
             SearchMsg::Batch(batch) => {
-                for pm in batch {
+                for mut pm in batch {
+                    if remote {
+                        sanitize_hit(&mut pm);
+                    }
                     let gi = match s.index.get(&pm.path) {
                         Some(&gi) => gi,
                         None => {
@@ -791,6 +804,11 @@ pub fn drain(app: &mut App) {
                 }
             }
             SearchMsg::Error(e) => {
+                let e = if remote {
+                    crate::ui::safe_text::sanitize(&e)
+                } else {
+                    e
+                };
                 warnings.push(crate::i18n::tf(lang, "search.error", &[("error", &e)]));
                 s.errors.push(e);
             }
@@ -818,6 +836,20 @@ pub fn drain(app: &mut App) {
         build_preview(app);
     }
     app.dirty = true;
+}
+
+/// Server text is drawn only after the display filter (SEC-R10); the match range counts chars
+/// of the line, so it is moved with the text (the filter widens tabs and control characters).
+fn sanitize_hit(m: &mut ProjectMatch) {
+    use crate::ui::safe_text::sanitize;
+    let chars: Vec<char> = m.line_text.chars().collect();
+    let at = |n: usize| {
+        sanitize(&chars[..n.min(chars.len())].iter().collect::<String>())
+            .chars()
+            .count()
+    };
+    m.match_range = (at(m.match_range.0), at(m.match_range.1));
+    m.line_text = sanitize(&m.line_text);
 }
 
 /// The selection of the editor as a one-line query, if it is one.

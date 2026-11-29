@@ -44,14 +44,15 @@ fn scroll(top: &mut usize, selected: usize, rows: usize, len: usize) {
 /// File name and folder of a result; the folder starts with the root's name when the
 /// workspace has several roots.
 fn file_label(path: &std::path::Path, ws: &crate::workspace::Workspace) -> (String, String) {
+    // Names of a server are written by whoever owns it (SEC-R10).
     let shown = std::path::PathBuf::from(ws.display_path(path));
     let rel = shown.as_path();
-    let name = rel
-        .file_name()
-        .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-    let dir = rel
-        .parent()
-        .map_or_else(String::new, |d| d.display().to_string());
+    let name = rel.file_name().map_or_else(String::new, |n| {
+        super::safe_text::sanitize(&n.to_string_lossy())
+    });
+    let dir = rel.parent().map_or_else(String::new, |d| {
+        super::safe_text::sanitize(&d.display().to_string())
+    });
     (name, dir)
 }
 
