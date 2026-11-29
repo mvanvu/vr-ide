@@ -254,6 +254,7 @@ impl Explorer {
             |n| n.to_string_lossy().into_owned(),
         );
         Explorer {
+            // place: guarded (nothing is listed here; `attach` puts the window's fs in first)
             fs: ExplorerFs(Arc::new(LocalFs::new()), None),
             pending: HashSet::new(),
             announced: HashSet::new(),
@@ -2458,7 +2459,8 @@ pub fn is_leftover(path: &Path) -> bool {
 /// Names leftover files in `dir` that no notice named yet (D76.4). They may hold the only
 /// copy of someone's data, so they are never deleted automatically.
 fn report_leftovers(app: &mut App, dir: &Path) {
-    let entries: Vec<PathBuf> = if app.explorer.is_remote() {
+    // Keyed on the window's place (review R35 note 9), not the explorer's fs kind.
+    let entries: Vec<PathBuf> = if app.is_remote() || app.explorer.is_remote() {
         // The listing just read from the server; never this disk (SEC-R8).
         app.explorer
             .children
@@ -2466,7 +2468,7 @@ fn report_leftovers(app: &mut App, dir: &Path) {
             .map(|nodes| nodes.iter().map(|n| n.path.clone()).collect())
             .unwrap_or_default()
     } else {
-        // place: guarded (a remote listing is used above)
+        // place: guarded (a remote window took the branch above)
         let Ok(entries) = std::fs::read_dir(dir) else {
             return;
         };

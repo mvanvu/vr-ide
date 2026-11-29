@@ -13,6 +13,7 @@ use std::ffi::OsString;
 use std::io;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{Child, Command, ExitStatus};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -61,6 +62,10 @@ impl Entry {
 #[derive(Debug, Default)]
 pub struct Watchdog {
     tracked: Mutex<HashMap<i32, Entry>>,
+    /// Set by [`Watchdog::shutdown`] under the `tracked` lock: no child is spawned or tracked
+    /// after it, so a call already running when the runtime stops (a heavy run, a git child)
+    /// cannot leave a child nobody stops (review_P2-0b #2).
+    stopping: AtomicBool,
 }
 
 /// How a supervised child ended.
@@ -169,9 +174,22 @@ impl Watchdog {
                 Ok(())
             });
         }
-        let child = cmd.spawn()?;
+        if self.stopping.load(Ordering::SeqCst) {
+            return Err(stopping());
+        }
+        let mut child = cmd.spawn()?;
         let pid = child.id() as i32;
-        self.lock().insert(
+        let mut map = self.lock();
+        // Checked again under the lock shutdown sets it under: a child spawned while it ran is
+        // killed here, never left untracked.
+        if self.stopping.load(Ordering::SeqCst) {
+            // Not reaped yet, so the group is still ours.
+            signal_group(pid, Signal::KILL);
+            drop(map);
+            let _ = child.wait();
+            return Err(stopping());
+        }
+        map.insert(
             pid,
             Entry {
                 last_output: Instant::now(),
@@ -182,6 +200,7 @@ impl Watchdog {
                 kill_sent: false,
             },
         );
+        drop(map);
         Ok(Supervised {
             child: Some(child),
             tracker: Tracker {
@@ -224,12 +243,15 @@ impl Watchdog {
     /// tracked after `grace`. Returns once every child was reaped by its owner or killed.
     pub fn shutdown(&self, grace: Duration) {
         let now = Instant::now();
-        for (pid, e) in self.lock().iter_mut() {
+        let mut map = self.lock();
+        self.stopping.store(true, Ordering::SeqCst);
+        for (pid, e) in map.iter_mut() {
             if e.term_at.is_none() {
                 e.term_at = Some(now);
                 signal_group(*pid, Signal::TERM);
             }
         }
+        drop(map);
         let deadline = now + grace;
         while Instant::now() < deadline && !self.lock().is_empty() {
             std::thread::sleep(Duration::from_millis(20));
@@ -263,6 +285,11 @@ fn step(pid: i32, e: &mut Entry, now: Instant) -> bool {
         signal_group(pid, Signal::KILL);
     }
     newly
+}
+
+/// The refusal of a spawn once [`Watchdog::shutdown`] ran.
+fn stopping() -> io::Error {
+    io::Error::other("vr-ide is stopping its children; nothing new starts")
 }
 
 /// Sends `sig` to the process group `pgid`. Callers hold the tracking lock and have checked that
@@ -567,6 +594,18 @@ pub(crate) mod tests {
         );
         unrelated.kill().unwrap();
         unrelated.wait().unwrap();
+    }
+
+    #[test]
+    fn nothing_is_spawned_after_shutdown() {
+        // review_P2-0b #2: a call still running when the runtime stops cannot start a child.
+        let dog = Watchdog::new();
+        dog.shutdown(Duration::from_millis(10));
+        let e = dog
+            .spawn(&mut sh("echo started"), opts(None, 100))
+            .unwrap_err();
+        assert!(e.to_string().contains("stopping"), "{e}");
+        assert!(dog.tracked().is_empty());
     }
 
     #[test]

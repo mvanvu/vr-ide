@@ -41,6 +41,8 @@ pub fn not_available(lang: crate::i18n::Lang, feature: &str) -> String {
         "AI accounts, usage and switching" => t(lang, "place.f_ai_accounts"),
         "The AI team" => t(lang, "place.f_ai_team"),
         "This command" => t(lang, "place.f_command"),
+        "The team board" => t(lang, "place.f_team_board"),
+        "The team agent view" => t(lang, "place.f_team_agent"),
         other => other,
     };
     tf(lang, "place.not_available", &[("feature", &name)])

@@ -65,6 +65,18 @@ const TARGET: &str = "bob@devbox";
 /// Local programs a remote window may start: the ssh connection and the helper download.
 const ALLOWED_PROGRAMS: &[&str] = &["ssh", "curl"];
 
+/// What vr-ide itself keeps in its own config and state folders: the first name of a path
+/// beneath them. A new local name there that is not one of these is a write meant for the
+/// server that landed on this disk, which the fence allows in [`Layout::Home`] (review R35 F2).
+const OWN_STATE: &[&str] = &[
+    // The recent remote rows a remote window keeps (ssh/remote_recent.rs).
+    "remote-recent",
+    // session.toml, the recent workspaces and the recent files (vr-ide's own state).
+    "session.toml",
+    "recent.toml",
+    "recent-files.toml",
+];
+
 /// Names the spy answers to in any case, beside every program of the original `PATH` (they
 /// matter where the test machine lacks them).
 const SPIED: &[&str] = &[
@@ -325,6 +337,11 @@ struct Machine {
     /// the decoy snapshot leaves them out; a local file of them that the server also has must
     /// not change ([`Sweep::overlap`]).
     own: Vec<PathBuf>,
+    /// The decoy's real folder (links resolved): no local program may start beneath it, but
+    /// for vr-ide's own folders ([`Machine::local_server_folder`]).
+    real: PathBuf,
+    /// [`Machine::own`] with links resolved.
+    own_real: Vec<PathBuf>,
     /// The server's file system root (`fs_prefix`): the server's copy of `decoy` lives at
     /// `prefix + decoy`.
     prefix: PathBuf,
@@ -449,6 +466,8 @@ impl Machine {
         let m = Machine {
             _tmp: tmp,
             decoy,
+            real: real.canonicalize().unwrap(),
+            own_real: own.iter().map(|d| d.canonicalize().unwrap()).collect(),
             own,
             prefix,
             server_dir,
@@ -493,6 +512,13 @@ impl Machine {
     /// in-process helper started it (a real one would be on the server).
     fn on_server(&self, cwd: &Path) -> bool {
         cwd.starts_with(&self.prefix)
+    }
+
+    /// `cwd` (as the spy or `/proc` report it, links resolved) is the server folder's path on
+    /// this disk: the decoy's real folder, except vr-ide's own folders in it (review R35 F5:
+    /// an allowed ssh or curl started there would be a server folder taken as local).
+    fn local_server_folder(&self, cwd: &Path) -> bool {
+        cwd.starts_with(&self.real) && !self.own_real.iter().any(|o| cwd.starts_with(o))
     }
 
     /// Programs the helper started, as `(folder, program and arguments)`: those found through
@@ -763,10 +789,20 @@ impl<'a> Sweep<'a> {
     }
 
     /// Local files of vr-ide's own folders whose path the server also holds that differ from
-    /// how they were: a write meant for the server landed here, where the fence allows it.
+    /// how they were, and new local names there that are not vr-ide's own state
+    /// ([`OWN_STATE`]): a write meant for the server landed here, where the fence allows it.
     fn overlap(&self) -> Vec<String> {
         let mut out = Vec::new();
         for d in &self.m.own {
+            let now = snapshot(d, std::slice::from_ref(&self.m.prefix));
+            for p in now.keys().filter(|p| !self.pristine_own.contains_key(*p)) {
+                let Some(top) = p.strip_prefix(d).ok().and_then(|r| r.iter().next()) else {
+                    continue;
+                };
+                if !OWN_STATE.iter().any(|n| top == *n) {
+                    out.push(format!("created {}", p.display()));
+                }
+            }
             for rel in rels(&self.m.served(d)) {
                 let local = d.join(&rel);
                 match (self.pristine_own.get(&local), entry(&local)) {
@@ -790,9 +826,17 @@ impl<'a> Sweep<'a> {
         }
         let spawned = self.m.spawned();
         for (cwd, line) in spawned.iter().skip(self.spy_cursor.get()) {
-            if !self.m.on_server(cwd) && !ALLOWED_PROGRAMS.contains(&program_name(line)) {
+            if self.m.on_server(cwd) {
+                continue;
+            }
+            if !ALLOWED_PROGRAMS.contains(&program_name(line)) {
                 wrong.push(format!(
                     "{label}: started a local program: {line} (in {})",
+                    cwd.display()
+                ));
+            } else if self.m.local_server_folder(cwd) {
+                wrong.push(format!(
+                    "{label}: started {line} in the server folder's local path {}",
                     cwd.display()
                 ));
             }
@@ -805,8 +849,17 @@ impl<'a> Sweep<'a> {
                 continue;
             }
             let cwd = std::fs::read_link(format!("/proc/{pid}/cwd")).unwrap_or_default();
-            if !self.m.on_server(&cwd) && !ALLOWED_PROGRAMS.contains(&program_name(&argv)) {
+            if self.m.on_server(&cwd) {
+                continue;
+            }
+            if !ALLOWED_PROGRAMS.contains(&program_name(&argv)) {
                 wrong.push(format!("{label}: a local child process: pid {pid}: {argv}"));
+            } else if self.m.local_server_folder(&cwd) {
+                wrong.push(format!(
+                    "{label}: a local child process in the server folder's local path {}: pid \
+                     {pid}: {argv}",
+                    cwd.display()
+                ));
             }
         }
         let mut reported = self.reported.borrow_mut();
@@ -985,29 +1038,53 @@ fn sweep_slash(sweep: &Sweep, inside: &str, tab: &Path) -> Vec<String> {
             _ => vec![String::new(), "1".into(), inside.to_string()],
         };
         for arg in args {
-            let line = format!("/{} {arg}", c.name).trim_end().to_string();
-            let rule = place_table::slash(c.name, &arg);
-            let expect = move |app: &App| refusal(app, rule);
-            let with_tab = !arg.is_empty();
-            for tabbed in [false, true] {
-                if tabbed && !with_tab {
-                    continue;
-                }
-                let what = if tabbed {
-                    format!("{line} (tab {})", tab.display())
-                } else {
-                    line.clone()
-                };
-                wrong.extend(sweep.step(&what, Some(&expect), &|app| {
-                    if tabbed {
-                        open_tab(app, tab);
-                    }
-                    app.run_command("app.palette", CmdArgs::None);
-                    typ(app, &line);
-                    key(app, KeyCode::Enter);
-                }));
-            }
+            wrong.extend(slash_line(sweep, c.name, &arg, tab));
         }
+    }
+    // The rules that depend on the argument (review R35 F7): the AI account words are refused
+    // with their notice, naming a session is not.
+    for (arg, local) in [
+        ("usage", true),
+        ("autoswitch on", true),
+        ("claude @x", true),
+        ("rename x", false),
+    ] {
+        let rule = place_table::slash("ai", arg);
+        assert_eq!(
+            matches!(rule, Where::LocalOnly(_)),
+            local,
+            "/ai {arg}: {rule:?}"
+        );
+        wrong.extend(slash_line(sweep, "ai", arg, tab));
+    }
+    wrong
+}
+
+/// `/<name> <arg>` typed in the command line, then Enter; with an argument, once more with a
+/// tab open on `tab`. A `LocalOnly` rule's notice is expected.
+fn slash_line(sweep: &Sweep, name: &str, arg: &str, tab: &Path) -> Vec<String> {
+    let mut wrong = Vec::new();
+    let line = format!("/{name} {arg}").trim_end().to_string();
+    let rule = place_table::slash(name, arg);
+    let expect = move |app: &App| refusal(app, rule);
+    let with_tab = !arg.is_empty();
+    for tabbed in [false, true] {
+        if tabbed && !with_tab {
+            continue;
+        }
+        let what = if tabbed {
+            format!("{line} (tab {})", tab.display())
+        } else {
+            line.clone()
+        };
+        wrong.extend(sweep.step(&what, Some(&expect), &|app| {
+            if tabbed {
+                open_tab(app, tab);
+            }
+            app.run_command("app.palette", CmdArgs::None);
+            typ(app, &line);
+            key(app, KeyCode::Enter);
+        }));
     }
     wrong
 }
@@ -1453,6 +1530,16 @@ fn remote_guard_session_keeps_the_server_folder_out_of_roots() {
                 1,
                 "the server folder in [remote] only: {text}"
             );
+            // The other stores AC-R20 names (review R35 F6): the recent files, in memory and
+            // on disk, and the recent workspaces hold nothing of the server.
+            assert!(app.recent.is_empty(), "recent files: {:?}", app.recent);
+            for store in [vr_config::RECENT_FILES_FILE, vr_config::RECENT_FILE] {
+                let text = std::fs::read_to_string(state.join(store)).unwrap_or_default();
+                assert!(
+                    !text.contains(r.to_str().unwrap()),
+                    "{store} names the server folder: {text}"
+                );
+            }
         },
     );
     wrong.extend(
@@ -1619,6 +1706,23 @@ fn remote_guard_alarms_catch_local_writes_spawns_and_children() {
         let _ = std::process::Command::new("ssh").arg("-V").status();
     });
     assert!(allowed.is_empty() && end.is_empty(), "{allowed:?} {end:?}");
+    // An allowed program started in the server folder's local path (the decoy, a link, and a
+    // folder in it) is reported all the same (review R35 F5).
+    for sub in ["", "src"] {
+        let (in_decoy, _) = alarm(&|m| {
+            let _ = std::process::Command::new("curl")
+                .arg("-V")
+                .current_dir(m.decoy.join(sub))
+                .status();
+        });
+        assert!(
+            has(
+                &in_decoy,
+                "started curl -V in the server folder's local path"
+            ),
+            "{sub}: {in_decoy:?}"
+        );
+    }
 
     let m = Machine::new(Layout::Plain);
     let host = Host::serving(&m);
@@ -1651,6 +1755,27 @@ fn remote_guard_alarms_catch_local_writes_spawns_and_children() {
     assert!(
         has(&overlap, "local file of vr-ide's own folder changed"),
         "{overlap:?}"
+    );
+    // A write that lands only here, on a name the server does not have and vr-ide does not
+    // keep (review R35 F2).
+    let stray = m.decoy.join(".local/state/vr-ide/stray.txt");
+    let only_here = sweep.step("only here", None, &|_| {
+        std::fs::write(
+            &stray,
+            "written here
+",
+        )
+        .unwrap();
+    });
+    assert!(
+        has(
+            &only_here,
+            &format!(
+                "local file of vr-ide's own folder created {}",
+                stray.display()
+            )
+        ),
+        "{only_here:?}"
     );
     assert!(sweep.finish().is_empty());
 }

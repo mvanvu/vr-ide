@@ -583,6 +583,7 @@ usage_week_mark = "w"
 
 [picker]
 open = "[Open this folder]"
+add = "[Add this folder]"
 cancel = "[Cancel]"
 placeholder = "filter or path (~/…)"
 key_in = "in"
@@ -706,6 +707,8 @@ f_keys = "The key table"
 f_ai_accounts = "AI accounts, usage and switching"
 f_ai_team = "The AI team"
 f_command = "This command"
+f_team_board = "The team board"
+f_team_agent = "The team agent view"
 
 [window]
 font_missing = "settings: font_family {family} is not installed; using the system monospace font at {size} pt"

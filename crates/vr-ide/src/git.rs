@@ -948,6 +948,7 @@ fn watch_unborn(git: &mut GitState, root: &Path, server_says: Option<bool>) {
         return;
     };
     // Unwatchable: the root's own watch still sees `.git` go and come back.
+    // place: fenced (`git_watcher` is the server's watcher in a remote window)
     if w.watch_dir(&dot_git).is_ok() {
         git.unborn_git.push((root.to_path_buf(), dot_git));
     }
@@ -968,12 +969,14 @@ fn watch_repo(git: &mut GitState, e: &mut RepoEntry) {
     };
     let mut failed = Vec::new();
     for d in &e.git_dirs {
+        // place: fenced (`git_watcher` is the server's watcher in a remote window)
         match w.watch_dir(d) {
             Ok(()) => e.flat_watches.push(d.clone()),
             Err(err) => failed.push(err.to_string()),
         }
     }
     let refs = e.repo.common_dir().join("refs");
+    // place: fenced (`git_watcher` is the server's watcher in a remote window)
     match w.watch(&refs) {
         Ok(()) => e.tree_watches.push(refs),
         Err(err) => failed.push(err.to_string()),

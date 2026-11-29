@@ -1162,7 +1162,8 @@ fn proceed(cancel: &AtomicBool, hold: Option<&AtomicUsize>) -> bool {
 /// preview starts) to the UI thread, which previews their buffers, and runs
 /// `vr_search::plan_replace` on the others, batch by batch.
 fn build_preview(app: &mut App) {
-    if !scope_ok(app) {
+    // The plan reads local files (SEC-R8): refused here too, not only by the command guard.
+    if !app.place_allows(crate::place_table::REPLACE_FILES) || !scope_ok(app) {
         return;
     }
     let Some(q) = app.search.query.clone() else {
@@ -1211,6 +1212,7 @@ fn build_preview(app: &mut App) {
                 .collect();
             // plan_replace answers each path in order: zipped back by position.
             // Each file is confined to its own root.
+            // place: guarded (build_preview refuses a remote window: REPLACE_FILES)
             let mut plans = vr_search::plan_replace_roots(&roots, &wq, &wr, &disk).into_iter();
             let out: Vec<Planned> = canons
                 .into_iter()
@@ -1573,7 +1575,8 @@ fn ask_confirm(app: &mut App) {
 /// thread, never one that is open in a tab: at the confirm, or opened since ([`ReplaceGate`]).
 /// Each file's result shows in the preview.
 pub fn apply(app: &mut App) {
-    if !scope_ok(app) {
+    // The writes go to local files (SEC-R8): refused here too, not only by the command guard.
+    if !app.place_allows(crate::place_table::REPLACE_FILES) || !scope_ok(app) {
         return;
     }
     let Some(mut p) = app.search.preview.take() else {
@@ -1685,6 +1688,7 @@ pub fn apply(app: &mut App) {
                             seen.insert(c);
                         }
                         let path = [fp.path.clone()];
+                        // place: guarded (apply refuses a remote window: REPLACE_FILES)
                         let r = vr_search::apply_replace(std::slice::from_ref(fp), &path)
                             .pop()
                             .map_or(Err("no result".into()), |(_, r)| {

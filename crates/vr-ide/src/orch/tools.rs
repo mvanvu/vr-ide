@@ -14,7 +14,7 @@
 //!   event summaries (display-safe), the turn result, the exit. A worker whose init event shows
 //!   claude did not load the requested agent is killed and its row blocked; a usage limit is
 //!   sent to the app as an [`AgentEvent`] for the account switch. wait_agents waits at most
-//!   50 s. report_done appends the worker's notes to its file in `$TEAM_WS`.
+//!   45 s. report_done appends the worker's notes to its file in `$TEAM_WS`.
 //! - `done` is written only by merge_task (after master was fast-forwarded to the gated merge);
 //!   board_set_status cannot set it, and cannot move a row whose merge job is running.
 //! - merge_task runs one merge at a time (the integration worktree is shared). It answers with
@@ -37,12 +37,14 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
 
+use super::accounts::{self, TeamAccounts};
 use super::board::{Board, Row, Status, valid_id};
 use super::board_md;
 use super::heavy::{Heavy, HeavyCommand, HeavyHandle, HeavyStatus, WallLimit};
@@ -53,6 +55,7 @@ use super::merge::{self, GateOutcome, Gates, MergeResult, Prepared, VerdictKind}
 use super::sched::{self, Caps, Context, Running};
 use super::store::{self, Access, BoardStore, MAIN_FEATURE, ProcStamp, StoreError};
 use super::stream::{self, LimitSignal, Signal};
+use super::watchdog::Tracker;
 use super::worker::{
     self, Agent, CrateName, Model, SessionId, Start, Worker, WorkerEnv, WorkerExit, WorkerSpec,
 };
@@ -125,6 +128,9 @@ impl ToolConfig {
     }
 }
 
+/// The team's accounts and their pause flag (read without the accounts lock).
+type AccountsGate = (Arc<Mutex<TeamAccounts>>, Arc<AtomicBool>);
+
 /// Shared state of all tools of one server.
 pub struct ToolEnv {
     cfg: ToolConfig,
@@ -139,6 +145,9 @@ pub struct ToolEnv {
     /// How workers are spawned; set by the runtime once the MCP server runs (spawn_agent is
     /// refused until then).
     workers: Mutex<Option<WorkerEnv>>,
+    /// The team's accounts (P2-14b): spawn_agent starts workers on its current account and
+    /// refuses while a switch or a wait pauses scheduling. None: claude's own config.
+    accounts: Mutex<Option<AccountsGate>>,
     agents: AgentBook,
     /// The merge job (one at a time: the integration worktree is shared).
     merge: Mutex<Option<Arc<MergeJob>>>,
@@ -159,9 +168,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl ToolEnv {
     pub fn new(mut cfg: ToolConfig, access: Access, heavy: Heavy) -> Arc<ToolEnv> {
-        cfg.wait = cfg
-            .wait
-            .min(CALL_LIMIT.saturating_sub(Duration::from_secs(5)));
+        cfg.wait = cfg.wait.min(MAX_AGENT_WAIT);
         cfg.git.timeout = cfg.git.timeout.min(GIT_LIMIT);
         Arc::new(ToolEnv {
             cfg,
@@ -171,6 +178,7 @@ impl ToolEnv {
             heavy,
             runs: Mutex::new(Runs::default()),
             workers: Mutex::new(None),
+            accounts: Mutex::new(None),
             agents: AgentBook::default(),
             asks: AskBook::default(),
             task_git: Mutex::new(None),
@@ -1925,8 +1933,11 @@ impl ToolEnv {
 
 /// Handles of spawned workers are `agent-<n>`.
 const AGENT_PREFIX: &str = "agent-";
-/// The longest wait_agents may wait (below the server's [`CALL_LIMIT`]).
-pub const MAX_AGENT_WAIT: Duration = Duration::from_secs(50);
+/// The longest wait_agents may wait: the server's own wait bound ([`ToolEnv::new`] caps
+/// `cfg.wait` here too), 5 s below [`CALL_LIMIT`] so the reply always beats the time-out.
+pub const MAX_AGENT_WAIT: Duration = Duration::from_secs(CALL_LIMIT.as_secs() - 5);
+/// [`MAX_AGENT_WAIT`] in the unit of the wait_agents schema.
+const MAX_AGENT_WAIT_MS: u64 = MAX_AGENT_WAIT.as_secs() * 1000;
 const MAX_SEND: u64 = 16 * 1024;
 const MAX_SUMMARY: u64 = 2000;
 /// Notes a worker hands over in one report_done (a frame is 1 MiB with JSON escaping).
@@ -1937,7 +1948,7 @@ const RESULT_TAIL: usize = 16 * 1024;
 const STDERR_SHOWN: usize = 2 * 1024;
 /// Finished agents whose status stays readable.
 const KEEP_FINISHED_AGENTS: usize = 64;
-/// How long the reader holds the worker between two lines, so agent_send never waits long.
+/// How long the reader holds the worker per look for its exit once the stream ended.
 const PUMP_POLL: Duration = Duration::from_millis(50);
 
 /// Something about a worker the app acts on (P2-14 consumes [`AgentEventKind::Limit`]).
@@ -1967,6 +1978,8 @@ struct AgentRun {
     /// User messages written whose turn has not ended yet (the brief counts); input is closed
     /// when it drops to zero, so claude ends after its last turn.
     outstanding: u32,
+    /// Input was closed after the last turn (set under the worker lock, review_P2-12b F1).
+    closed: bool,
     exit: Option<WorkerExit>,
     report: Option<Value>,
 }
@@ -1978,9 +1991,17 @@ struct AgentEntry {
     task_id: String,
     agent: Agent,
     session: SessionId,
+    /// What it was started with (an account switch resumes it from this).
+    spec: WorkerSpec,
     key: String,
     pid: u32,
+    /// Held only for short acts (kill, the exit wait); nothing waits for a line or writes stdin
+    /// under it, so the UI's [`ToolEnv::agent_views`] never queues behind the reader (P2-0b).
     worker: Mutex<Worker>,
+    /// Its stdin, apart from the worker lock.
+    input: worker::Input,
+    /// Its watchdog handle (the stall flag), apart from the worker lock.
+    dog: Tracker,
     run: Mutex<AgentRun>,
 }
 
@@ -2071,6 +2092,10 @@ impl AgentEntry {
     }
 }
 
+/// What the Agent views depend on ([`ToolEnv::agent_stamp`]): generation, agents, open
+/// leader questions.
+pub type AgentStamp = (u64, usize, Vec<String>);
+
 /// The state of one worker as the Agent view shows it (P2-13).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AgentState {
@@ -2099,7 +2124,7 @@ pub struct AgentView {
 
 impl AgentEntry {
     fn view(&self, waiting: bool) -> AgentView {
-        let stalled = lock(&self.worker).stalled();
+        let stalled = self.dog.is_stalled();
         let run = lock(&self.run);
         let t = &run.tracker;
         let state = match &run.exit {
@@ -2131,6 +2156,22 @@ impl AgentEntry {
 }
 
 impl ToolEnv {
+    /// What the Agent views depend on, cheap to read: the agents' generation (bumped on every
+    /// line read, spawn, end and report), the number of agents and the open leader questions
+    /// (the Waiting state). The runtime rebuilds the views only when it changed, or when the
+    /// watchdog marked a child stalled (P2-0b).
+    pub fn agent_stamp(&self) -> AgentStamp {
+        let generation = *lock(&self.agents.generation);
+        let count = lock(&self.agents.state).entries.len();
+        let asks = self
+            .asks
+            .open_for(AskTarget::Leader)
+            .into_iter()
+            .map(|(id, _, _)| id)
+            .collect();
+        (generation, count, asks)
+    }
+
     /// Every spawned worker, oldest first, for the Agent view.
     pub fn agent_views(&self) -> Vec<AgentView> {
         let open = self.asks.open_for(AskTarget::Leader);
@@ -2156,6 +2197,30 @@ struct AgentBook {
 struct AgentBookState {
     next: u64,
     entries: Vec<Arc<AgentEntry>>,
+    /// Spawns between their check and their entry (task, agent), so two concurrent calls
+    /// cannot both pass the check (review_P2-12b F2).
+    pending: Vec<(String, Agent)>,
+}
+
+/// A spawn slot taken by [`AgentBook::reserve`]; let go once the entry is in the book or the
+/// spawn failed.
+struct Reservation<'a> {
+    book: &'a AgentBook,
+    task: String,
+    agent: Agent,
+}
+
+impl Drop for Reservation<'_> {
+    fn drop(&mut self) {
+        let mut st = lock(&self.book.state);
+        if let Some(i) = st
+            .pending
+            .iter()
+            .position(|(t, a)| *t == self.task && *a == self.agent)
+        {
+            st.pending.remove(i);
+        }
+    }
 }
 
 impl AgentBook {
@@ -2169,6 +2234,53 @@ impl AgentBook {
 
     fn all(&self) -> Vec<Arc<AgentEntry>> {
         lock(&self.state).entries.clone()
+    }
+
+    /// Takes the spawn slot of `agent` on `task`, checked and taken under one lock. Refused
+    /// while a worker of the same role runs or starts on the task, and while a developer and a
+    /// verifier would share its worktree: a reviewer or qc never checks a tree its developer
+    /// still edits, and a developer never edits a tree under review (review_P2-12b F2).
+    /// Task IDs key the worktree (`.claude/worktrees/<id>`), so boards do not matter here.
+    fn reserve(&self, task: &str, agent: Agent) -> Result<Reservation<'_>, String> {
+        let mut st = lock(&self.state);
+        let busy: Vec<Agent> = st
+            .entries
+            .iter()
+            .filter(|e| e.task_id == task && !e.finished())
+            .map(|e| e.agent)
+            .chain(
+                st.pending
+                    .iter()
+                    .filter(|(t, _)| t == task)
+                    .map(|(_, a)| *a),
+            )
+            .collect();
+        for other in busy {
+            if other == agent {
+                return Err(format!(
+                    "a {} of {task} is still running; wait for it or stop it first",
+                    agent.name()
+                ));
+            }
+            if other == Agent::Developer {
+                return Err(format!(
+                    "the developer of {task} is still running in its worktree; wait for it before a {}",
+                    agent.name()
+                ));
+            }
+            if agent == Agent::Developer {
+                return Err(format!(
+                    "a {} of {task} is still checking its worktree; wait for it before a developer",
+                    other.name()
+                ));
+            }
+        }
+        st.pending.push((task.to_owned(), agent));
+        Ok(Reservation {
+            book: self,
+            task: task.to_owned(),
+            agent,
+        })
     }
 
     fn bump(&self) {
@@ -2211,6 +2323,32 @@ impl AgentBook {
     }
 }
 
+/// Past the grace, how long an account switch waits for a stopped worker's exit.
+const PAUSE_SLACK: Duration = Duration::from_secs(5);
+
+fn switching() -> Failure {
+    Failure::text(
+        "scheduling is paused: the team is switching accounts after a usage limit; try again in a moment",
+    )
+}
+
+fn sched_paused(a: &TeamAccounts) -> Failure {
+    Failure::text(match a.waiting_until() {
+        Some(t) => format!(
+            "scheduling is paused: every account is limited; the paused workers go on by \
+             themselves after {}",
+            crate::ai::usage::reset_clock(
+                t,
+                crate::ai::usage::now_secs(),
+                crate::ai::limits::Zone::local()
+            )
+        ),
+        None => {
+            "scheduling is paused while the team switches accounts; try again in a moment".into()
+        }
+    })
+}
+
 /// The notes file report_done appends to, by agent (the team's names in `$TEAM_WS`).
 fn notes_name(agent: Agent, task: &str) -> String {
     match agent {
@@ -2224,6 +2362,11 @@ impl ToolEnv {
     /// Lets spawn_agent start workers (the runtime calls it once the MCP server runs).
     pub fn set_workers(&self, env: WorkerEnv) {
         *lock(&self.workers) = Some(env);
+    }
+
+    /// Whether spawn_agent may start workers ([`ToolEnv::set_workers`] was called).
+    pub fn has_workers(&self) -> bool {
+        lock(&self.workers).is_some()
     }
 
     /// Where worker events go (usage limits for the account switch, P2-14).
@@ -2301,6 +2444,111 @@ impl ToolEnv {
         });
     }
 
+    /// Lets the team's accounts choose where workers start and pause scheduling (P2-14b).
+    /// Call it again whenever the accounts behind the mutex are replaced (their pause flag).
+    pub fn set_accounts(&self, accounts: Arc<Mutex<TeamAccounts>>) {
+        let flag = lock(&accounts).pause_flag();
+        *lock(&self.accounts) = Some((accounts, flag));
+    }
+
+    /// The team's accounts, or a refusal while scheduling is paused (a switch or a wait is
+    /// under way: the flag is read without the lock, so a switch is never waited for).
+    fn accounts_gate(&self) -> Result<Option<Arc<Mutex<TeamAccounts>>>, Failure> {
+        let Some((g, flag)) = lock(&self.accounts).clone() else {
+            return Ok(None);
+        };
+        if flag.load(Ordering::SeqCst) {
+            return Err(match g.try_lock() {
+                Ok(a) => sched_paused(&a),
+                Err(_) => switching(),
+            });
+        }
+        Ok(Some(g))
+    }
+
+    /// A user notice from outside a tool call (the account switch).
+    pub fn notice(&self, text: String) {
+        lock(&self.notices).push(text);
+    }
+
+    /// The workers still running, as the account switch sees them.
+    pub fn team_live(&self) -> Vec<accounts::Live> {
+        self.agents
+            .all()
+            .into_iter()
+            .filter(|e| !e.finished())
+            .map(|e| accounts::Live {
+                handle: e.handle.clone(),
+                board: e.board.clone(),
+                task_id: e.task_id.clone(),
+                agent: e.agent,
+                session: e.session.clone(),
+            })
+            .collect()
+    }
+
+    /// Ends worker `handle` for an account switch: input closed, group stopped (killed after
+    /// the grace), and waits until its reader recorded the exit. True once it has ended (also
+    /// when it already had, or is unknown); false: it is still running.
+    pub fn pause_agent(&self, handle: &str) -> bool {
+        let Some(e) = self.agents.get(handle) else {
+            return true;
+        };
+        if e.finished() {
+            return true;
+        }
+        let grace = lock(&self.workers)
+            .as_ref()
+            .map_or(worker::DEFAULT_GRACE, |w| w.limits.grace);
+        e.input.close();
+        lock(&e.worker).stop();
+        let ended = |max: Duration| {
+            let deadline = Instant::now() + max;
+            while Instant::now() < deadline {
+                if e.finished() {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            e.finished()
+        };
+        if ended(grace + PAUSE_SLACK) {
+            return true;
+        }
+        lock(&e.worker).kill();
+        ended(PAUSE_SLACK)
+    }
+
+    /// Starts `w`'s conversation again by its session id (the resume prompt, never the brief)
+    /// with `account_env` in place of the inherited account variable; the new run's handle.
+    pub fn resume_agent(
+        this: &Arc<ToolEnv>,
+        w: &accounts::Live,
+        account_env: &[(std::ffi::OsString, std::ffi::OsString)],
+    ) -> Result<String, String> {
+        let Some(wenv) = lock(&this.workers).clone() else {
+            return Err("workers cannot be started in this session".into());
+        };
+        let spec = this
+            .agents
+            .all()
+            .into_iter()
+            .rev()
+            .find(|e| e.session == w.session && e.task_id == w.task_id)
+            .map(|e| e.spec.clone())
+            .ok_or("its run is no longer known")?;
+        let wenv = accounts::worker_env_on(&wenv, account_env);
+        Self::start_entry(this, &wenv, &w.board, spec, Start::Resume, None)
+            .map(|e| e.handle.clone())
+            .map_err(|f| f.text)
+    }
+
+    /// Puts the row of a worker the account switch left paused back to `paused`, with why.
+    pub fn park_row(&self, board: &str, task: &str, reason: &str) {
+        let status = format!("paused (account switch: {reason})");
+        self.mark_row(board, task, |row| row.status = status.clone());
+    }
+
     fn spawn_agent(this: &Arc<ToolEnv>, args: &Value) -> Result<Value, Failure> {
         let Some(wenv) = lock(&this.workers).clone() else {
             return Err(Failure::text(
@@ -2313,17 +2561,10 @@ impl ToolEnv {
         let agent =
             Agent::parse(role).ok_or_else(|| Failure::text(format!("unknown role {role:?}")))?;
         let brief = args["brief"].as_str().unwrap_or("").to_owned();
-        if this
-            .agents
-            .all()
-            .iter()
-            .any(|e| e.task_id == id && e.agent == agent && !e.finished())
-        {
-            return Err(Failure::text(format!(
-                "a {} of {id} is still running; wait for it or stop it first",
-                agent.name()
-            )));
-        }
+        // Before any worktree is made; checked again under the lock at the spawn.
+        this.accounts_gate()?;
+        // Held until the entry is in the book (or the spawn failed).
+        let slot = this.agents.reserve(&id, agent).map_err(Failure::text)?;
         let (row, _) = this.with_store(&feature, |s| {
             s.reload().map_err(Failure::store)?;
             let b = s
@@ -2370,55 +2611,102 @@ impl ToolEnv {
             model,
             session: session.clone(),
         };
-        let worker = Worker::spawn(&wenv, &spec, Start::New { brief })
-            .map_err(|e| Failure::text(e.to_string()))?;
+        // One step under the accounts lock: the pause check, the account's environment, the
+        // spawn and the record of the run on that account (review_P2-14 #2). A switch under way
+        // has set the pause flag first: refused, never waited for.
+        let gate = this.accounts_gate()?;
+        let mut accts = gate.as_ref().map(|g| lock(g));
+        let account = match accts.as_deref() {
+            Some(a) if a.scheduling_paused() => return Err(sched_paused(a)),
+            Some(a) => Some(a.spawn_env().map_err(Failure::text)?),
+            None => None,
+        };
+        let wenv = match &account {
+            Some(sp) => accounts::worker_env_on(&wenv, &sp.env),
+            None => wenv,
+        };
+        let entry = Self::start_entry(
+            this,
+            &wenv,
+            &feature,
+            spec,
+            Start::New { brief },
+            Some(slot),
+        )?;
+        if let (Some(a), Some(sp)) = (accts.as_deref_mut(), &account) {
+            a.started(&entry.handle, sp);
+        }
+        drop(accts);
+        Ok(json!({
+            "handle": entry.handle, "board": feature, "task": id, "role": agent.name(),
+            "agent": agent.agent_id(), "session_id": session.as_str(), "pid": entry.pid,
+            "worktree": worktree.to_string_lossy(), "state": "starting",
+        }))
+    }
+
+    /// Spawns `spec` with `start` on `wenv`, records it on its row and in the book, and starts
+    /// its reader. `slot` (spawn_agent's reservation) is let go once the entry is in the book;
+    /// None: one is taken here.
+    fn start_entry(
+        this: &Arc<ToolEnv>,
+        wenv: &WorkerEnv,
+        feature: &str,
+        spec: WorkerSpec,
+        start: Start,
+        slot: Option<Reservation<'_>>,
+    ) -> Result<Arc<AgentEntry>, Failure> {
+        let slot = match slot {
+            Some(s) => s,
+            None => this
+                .agents
+                .reserve(&spec.task_id, spec.agent)
+                .map_err(Failure::text)?,
+        };
+        let mut worker =
+            Worker::spawn(wenv, &spec, start).map_err(|e| Failure::text(e.to_string()))?;
         let pid = worker.pid();
-        this.record_worker(&feature, &id, pid, &session);
+        // The reader owns the stream: it never holds the worker while it waits for a line.
+        let lines = worker.take_lines();
+        let (id, agent, session) = (spec.task_id.clone(), spec.agent, spec.session.clone());
+        this.record_worker(feature, &id, pid, &session);
         let entry = this.agents.insert(|handle| AgentEntry {
             handle,
-            board: feature.clone(),
+            board: feature.to_owned(),
             task_id: id.clone(),
             agent,
             session: session.clone(),
+            spec,
             key: worker.session_key().to_owned(),
             pid,
+            input: worker.input(),
+            dog: worker.tracker(),
             worker: Mutex::new(worker),
             run: Mutex::new(AgentRun {
                 tracker: stream::Tracker::new(&agent.agent_id()),
                 outstanding: 1,
+                closed: false,
                 exit: None,
                 report: None,
             }),
         });
+        drop(slot);
         let env = Arc::clone(this);
         let e = entry.clone();
         std::thread::Builder::new()
             .name(format!("agent-{id}"))
-            .spawn(move || env.pump(&e))
+            .spawn(move || env.pump(&e, &lines))
             .map_err(|err| {
                 lock(&entry.worker).kill();
                 Failure::text(format!("no reader thread: {err}"))
             })?;
         this.agents.bump();
-        Ok(json!({
-            "handle": entry.handle, "board": feature, "task": id, "role": agent.name(),
-            "agent": agent.agent_id(), "session_id": session.as_str(), "pid": pid,
-            "worktree": worktree.to_string_lossy(), "state": "starting",
-        }))
+        Ok(entry)
     }
 
-    /// Reads one worker's stream until it ends, then records its exit.
-    fn pump(&self, e: &AgentEntry) {
-        loop {
-            let line = {
-                let w = lock(&e.worker);
-                match w.lines().recv_timeout(PUMP_POLL) {
-                    Ok(l) => Some(l),
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
-                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-                }
-            };
-            let Some(line) = line else { continue };
+    /// Reads one worker's stream until it ends, then records its exit. No lock is held while
+    /// it waits for a line.
+    fn pump(&self, e: &AgentEntry, lines: &std::sync::mpsc::Receiver<String>) {
+        while let Ok(line) = lines.recv() {
             let signals = lock(&e.run).tracker.push_line(&line);
             for s in signals {
                 self.on_signal(e, s);
@@ -2451,13 +2739,18 @@ impl ToolEnv {
             }
             Signal::Limit(l) => self.agents.emit(e, AgentEventKind::Limit(l)),
             Signal::Result(_) => {
+                // The last-turn decision and `closed` are one step under the run lock, where
+                // agent_send counts its turn: a message is either counted before it (input
+                // stays open) or sees `closed` and is refused (review_P2-12b F1). The close
+                // itself needs no lock of ours.
                 let close = {
                     let mut run = lock(&e.run);
                     run.outstanding = run.outstanding.saturating_sub(1);
+                    run.closed |= run.outstanding == 0;
                     run.outstanding == 0
                 };
                 if close {
-                    lock(&e.worker).close_input();
+                    e.input.close();
                 }
             }
         }
@@ -2499,11 +2792,28 @@ impl ToolEnv {
         {
             return Ok(json!({"handle": h, "answered": id}));
         }
-        lock(&e.run).outstanding += 1;
-        let sent = lock(&e.worker).send(text);
-        if let Err(err) = sent {
+        // Counted under the run lock, against the pump's last-turn decision (F1); written with
+        // no lock of ours held, so a slow write never stalls the reader or a view (P2-0b).
+        {
             let mut run = lock(&e.run);
-            run.outstanding = run.outstanding.saturating_sub(1);
+            if run.closed {
+                return Err(format!(
+                    "{h} is finishing its last turn (its input is closed); spawn a new agent to go on"
+                ));
+            }
+            run.outstanding += 1;
+        }
+        if let Err(err) = e.input.send(text) {
+            let close = {
+                let mut run = lock(&e.run);
+                run.outstanding = run.outstanding.saturating_sub(1);
+                run.closed |= run.outstanding == 0;
+                run.outstanding == 0
+            };
+            // No turn is left to wait for: let claude end as after its last turn.
+            if close {
+                e.input.close();
+            }
             return Err(format!("not sent: {err}"));
         }
         Ok(json!({"handle": h, "sent": true}))
@@ -2561,7 +2871,8 @@ impl ToolEnv {
     }
 
     /// A worker's hand-over: its notes go to `$TEAM_WS` (appended), the summary to its agent
-    /// status; a developer's report moves its row from in progress / fix to review.
+    /// status; a developer's report moves its row from in progress / fix to review, on the
+    /// board it was spawned for (never a default board).
     fn report_done(&self, ctx: &CallCtx, args: &Value) -> Result<Value, String> {
         let Role::Worker { task_id, agent, .. } = &ctx.role else {
             return Err("report_done is for workers".into());
@@ -2581,9 +2892,6 @@ impl ToolEnv {
             .into_iter()
             .rev()
             .find(|e| e.key == key && !e.finished());
-        let feature = entry
-            .as_ref()
-            .map_or_else(|| self.cfg.feature.clone(), |e| e.board.clone());
         let mut out = json!({"recorded": true, "task": task_id, "role": agent.name()});
         if let Some(n) = notes.as_deref().filter(|n| !n.trim().is_empty()) {
             let name = notes_name(*agent, task_id);
@@ -2597,7 +2905,17 @@ impl ToolEnv {
                 .map_err(|e| format!("notes not written: {e}"))?;
             out["notes"] = json!(format!("{}/workspace/{name}", super::STATE_DIR));
         }
-        if *agent == Agent::Developer {
+        // The row moves only on the board this server spawned the worker for: a session it did
+        // not spawn (resumed by another vr-ide, or by the account switch before it registers)
+        // has no known board, and the default board may hold another row with the same ID
+        // (review_P2-12b F3).
+        if *agent == Agent::Developer && entry.is_none() {
+            out["status_note"] = json!(
+                "row not moved: this session was not started by this vr-ide's spawn_agent, so its board is unknown; the leader moves it"
+            );
+        }
+        if let (Agent::Developer, Some(feature)) = (*agent, entry.as_ref().map(|e| e.board.clone()))
+        {
             let moved = std::cell::Cell::new(false);
             let ok = self.mark_row(&feature, task_id, |row| {
                 if matches!(row.status_kind(), Some(Status::InProgress | Status::Fix)) {
@@ -2860,10 +3178,10 @@ impl Kind {
                 }}),
             ),
             Kind::WaitAgents => (
-                "Waits until all the named workers ended, at most timeout_ms (50 s at most), and returns those that ended and those still running.",
+                "Waits until all the named workers ended, at most timeout_ms (45 s at most; clipped to the server's wait), and returns those that ended and those still running.",
                 json!({"type": "object", "additionalProperties": false, "required": ["handles"], "properties": {
                     "handles": {"type": "array", "minItems": 1, "maxItems": MAX_HANDLES, "items": {"type": "string", "maxLength": 32}},
-                    "timeout_ms": {"type": "integer", "minimum": 0, "maximum": 50000},
+                    "timeout_ms": {"type": "integer", "minimum": 0, "maximum": MAX_AGENT_WAIT_MS},
                 }}),
             ),
             Kind::ReportDone => (
@@ -4397,6 +4715,10 @@ case "$(cat "$d/$task.mode" 2>/dev/null)" in
       printf '%s\n' "$l" >> "$d/sent.$task"
       echo '{"type":"result","subtype":"success","is_error":false,"result":"echoed","num_turns":1}'
     done ;;
+  hold)
+    while IFS= read -r l; do :; done
+    echo eof > "$d/eof.$task"
+    sleep 3 ;;
   *) while IFS= read -r l; do :; done ;;
 esac
 echo done > "$d/exited.$task"
@@ -4845,9 +5167,9 @@ exit 0
             assert_eq!(v["running"], json!([slow]));
             assert_eq!(v["finished"][0]["handle"], quick);
             assert_eq!(v["finished"][0]["state"], "done");
-            // The schema caps the wait at 50 s and the handles at 16; others are refused.
+            // The schema caps the wait at 45 s and the handles at 16; others are refused.
             for args in [
-                json!({"handles": [slow], "timeout_ms": 50001}),
+                json!({"handles": [slow], "timeout_ms": 45001}),
                 json!({"handles": []}),
                 json!({"handles": ["heavy-1"]}),
                 json!({"handles": vec!["agent-1"; 17]}),
@@ -4884,6 +5206,120 @@ exit 0
                 json!({"handles": [slow]}),
             ));
             assert_eq!(v["finished"][0]["state"], "failed");
+        }
+
+        #[test]
+        fn agent_send_after_the_last_turn_is_refused_as_finishing() {
+            // review_P2-12b F1: once the last turn's result closed input, a message is refused
+            // as "finishing", never written to a closed pipe while the agent shows running.
+            let fx = afx(&[("T1", "queued", "normal.jsonl")], true);
+            fs::write(fx.fake.join("T1.mode"), "hold").unwrap();
+            let h = spawn(&fx, "T1", "developer");
+            let end = Instant::now() + Duration::from_secs(10);
+            while !fx.fake.join("eof.T1").exists() {
+                assert!(Instant::now() < end, "input was never closed");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert_eq!(status(&fx, &h)["finished"], false);
+            let r = refused(call(
+                &fx.env,
+                Kind::AgentSend,
+                &Role::Leader,
+                json!({"handle": h, "text": "one more"}),
+            ));
+            assert!(r.contains("finishing its last turn"), "{r}");
+            assert!(!fx.fake.join("sent.T1").exists());
+            kill(&fx, &h);
+        }
+
+        #[test]
+        fn agent_views_never_wait_for_a_reader_or_a_send() {
+            // review_P2-0b #1: the UI calls agent_views every pass; the reader waits for lines
+            // with no lock held, so a view of an idle worker takes no queueing time (it used to
+            // wait ~45 ms behind the reader's 50 ms poll under the worker lock).
+            let init =
+                fs::read_to_string(crate::orch::stream::tests::fixture_dir().join("normal.jsonl"))
+                    .unwrap();
+            let first = init.lines().next().unwrap().to_owned();
+            let fx = afx(&[("T1", "queued", &first)], true);
+            let h = spawn(&fx, "T1", "developer");
+            let end = Instant::now() + Duration::from_secs(10);
+            while status(&fx, &h)["state"] != "running" {
+                assert!(Instant::now() < end);
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let stamp = fx.env.agent_stamp();
+            let mut took = Vec::new();
+            for _ in 0..21 {
+                let t = Instant::now();
+                let views = fx.env.agent_views();
+                took.push(t.elapsed());
+                assert_eq!(views.len(), 1);
+                assert_eq!(views[0].state, AgentState::Running);
+                std::thread::sleep(Duration::from_millis(7));
+            }
+            // The median, so a busy test machine's preemption does not count: queueing behind
+            // the old 50 ms poll made every call take 41 ms or more.
+            took.sort();
+            assert!(took[10] < Duration::from_millis(10), "{took:?}");
+            // Nothing happened, so the stamp the runtime compares did not move.
+            assert_eq!(fx.env.agent_stamp(), stamp);
+            // A send does not hold the worker either: a view during it stays quick.
+            let e = fx.env.agents.get(&h).unwrap();
+            let held = lock(&e.worker);
+            ok(call(
+                &fx.env,
+                Kind::AgentSend,
+                &Role::Leader,
+                json!({"handle": h, "text": "while the worker is held"}),
+            ));
+            // (Under the old locking this call would wait for `held` forever.)
+            let t = Instant::now();
+            assert_eq!(fx.env.agent_views().len(), 1);
+            assert!(t.elapsed() < Duration::from_secs(1));
+            drop(held);
+            kill(&fx, &h);
+        }
+
+        #[test]
+        fn spawn_agent_takes_one_slot_per_task_and_keeps_verifiers_off_a_live_developer() {
+            // review_P2-12b F2. The first init line only: each worker runs until killed.
+            let init =
+                fs::read_to_string(crate::orch::stream::tests::fixture_dir().join("normal.jsonl"))
+                    .unwrap();
+            let first = init.lines().next().unwrap().to_owned();
+            let fx = afx(&[("T1", "queued", &first)], true);
+            let l = &Role::Leader;
+            let brief = |role: &str| json!({"id": "T1", "role": role, "brief": "go"});
+            // Two concurrent spawns of one task and role: exactly one starts.
+            let results: Vec<ToolResult> = std::thread::scope(|sc| {
+                let a = sc.spawn(|| call(&fx.env, Kind::SpawnAgent, l, brief("developer")));
+                let b = sc.spawn(|| call(&fx.env, Kind::SpawnAgent, l, brief("developer")));
+                vec![a.join().unwrap(), b.join().unwrap()]
+            });
+            let (started, lost): (Vec<_>, Vec<_>) = results.into_iter().partition(|r| !r.is_error);
+            assert_eq!((started.len(), lost.len()), (1, 1));
+            assert!(lost[0].text.contains("still running"), "{}", lost[0].text);
+            let dev = ok(started.into_iter().next().unwrap())["handle"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            // No verifier while the developer still edits the worktree.
+            for role in ["reviewer", "qc"] {
+                let r = refused(call(&fx.env, Kind::SpawnAgent, l, brief(role)));
+                assert!(r.contains("developer of T1 is still running"), "{r}");
+            }
+            kill(&fx, &dev);
+            // A reviewer and a qc may check together; no developer edits under them.
+            let rev = spawn(&fx, "T1", "reviewer");
+            let qc = spawn(&fx, "T1", "qc");
+            let r = refused(call(&fx.env, Kind::SpawnAgent, l, brief("developer")));
+            assert!(r.contains("still checking its worktree"), "{r}");
+            kill(&fx, &rev);
+            kill(&fx, &qc);
+            let again = spawn(&fx, "T1", "developer");
+            kill(&fx, &again);
+            assert!(lock(&fx.env.agents.state).pending.is_empty());
         }
 
         #[test]
@@ -4946,7 +5382,7 @@ exit 0
         }
 
         #[test]
-        fn report_done_appends_notes_and_moves_a_developer_row_to_review() {
+        fn report_done_appends_notes_and_moves_only_a_spawned_developers_row_to_review() {
             let first =
                 fs::read_to_string(crate::orch::stream::tests::fixture_dir().join("normal.jsonl"))
                     .unwrap()
@@ -4983,8 +5419,11 @@ exit 0
                 json!({"summary": "built \u{1b}[2Jit", "notes": "# Notes\n\tline \u{1b}]52;c;x\u{7}one\n"}),
             ));
             assert_eq!(v["notes"], ".vr-team/workspace/04_dev_T1.md");
-            assert_eq!(v["status"], "review");
-            assert_eq!(row(&fx, "T1")["status"], "review");
+            // Not spawned by this server: its board is unknown, so no row moves (never the
+            // default board, review_P2-12b F3).
+            assert!(v.get("status").is_none(), "{v}");
+            assert!(v["status_note"].as_str().unwrap().contains("not moved"));
+            assert_eq!(row(&fx, "T1")["status"], "in progress");
             ok(call(
                 &fx.env,
                 Kind::ReportDone,
