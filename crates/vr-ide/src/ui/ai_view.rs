@@ -34,7 +34,9 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App, theme: &Theme) {
     }
     let below_bar = Rect::new(area.x, area.y + 1, area.width, area.height - 1);
     // L2-A: the open changes list takes the top of the session's area.
-    let list_rows = if app.ai.picker_active() {
+    crate::ai::board_tab::sync(app);
+    let board = crate::ai::board_tab::shown(app);
+    let list_rows = if app.ai.picker_active() || board {
         0
     } else {
         crate::ui::ai_changes::render_list(frame.buffer_mut(), below_bar, app, theme)
@@ -53,6 +55,10 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App, theme: &Theme) {
     let buf = frame.buffer_mut();
     render_tab_bar(buf, Rect { height: 1, ..area }, &app.ai, &bar, theme);
     if grid.height == 0 {
+        return;
+    }
+    if board {
+        crate::ui::orch_board::render(buf, grid, app, theme);
         return;
     }
     if app.ai.picker_active() {

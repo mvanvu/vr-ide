@@ -389,6 +389,8 @@ pub struct BoardStore {
     feature: String,
     json_name: String,
     md_name: String,
+    /// The state folder read: [`STATE_DIR`], or the legacy one for a viewer while it is missing.
+    team_name: &'static str,
     ws: OwnedFd,
     state: Option<StoreFile>,
     notices: Vec<String>,
@@ -413,20 +415,22 @@ impl BoardStore {
     /// reconciles; the runtime calls `reconcile` once at start.
     pub fn open(repo: &Path, feature: &str, access: Access) -> Result<BoardStore> {
         let (json_name, md_name) = board_names(feature)?;
-        let team = open_team_dir(repo)?;
+        let team_name = team_name_for(repo, &access);
+        let team = open_team_dir_named(repo, team_name)?;
         if let Access::Owner(lock) = &access
             && lock.team_id != dir_id(&team)?
         {
             return Err(StoreError::WrongRepo);
         }
         let writable = matches!(access, Access::Owner(_));
-        let ws = open_workspace(&team, repo, writable)?;
+        let ws = open_workspace(&team, repo, team_name, writable)?;
         let mut store = BoardStore {
             access,
             repo: repo.to_path_buf(),
             feature: feature.to_owned(),
             json_name,
             md_name,
+            team_name,
             ws,
             state: None,
             notices: Vec::new(),
@@ -467,9 +471,25 @@ impl BoardStore {
         self.state.as_ref()?.pids.get(id)
     }
 
+    /// Size and modification time of the markdown and JSON board files (`None`: missing or not
+    /// readable), to tell cheaply whether a reload could find anything new.
+    pub fn files_stamp(&self) -> [Option<(u64, i64, i64)>; 2] {
+        let stat = |name: &str| {
+            let st = rustix::fs::statat(&self.ws, name, AtFlags::SYMLINK_NOFOLLOW).ok()?;
+            Some((
+                st.st_size as u64,
+                st.st_mtime as i64,
+                st.st_mtime_nsec as i64,
+            ))
+        };
+        [stat(&self.md_name), stat(&self.json_name)]
+    }
+
     /// Repo-relative path of the markdown board.
     pub fn markdown_path(&self) -> PathBuf {
-        Path::new(TEAM_DIR).join(WORKSPACE_DIR).join(&self.md_name)
+        Path::new(self.team_name)
+            .join(WORKSPACE_DIR)
+            .join(&self.md_name)
     }
 
     /// Messages for the user (set aside, re-imported, refused); each is returned once.
@@ -670,7 +690,7 @@ impl BoardStore {
     /// in one process exclude each other too.
     fn lock(&self) -> Result<OwnedFd> {
         let team = open_team_dir(&self.repo)?;
-        let ws = open_workspace(&team, &self.repo, false)?;
+        let ws = open_workspace(&team, &self.repo, TEAM_DIR, false)?;
         rustix::fs::flock(&ws, FlockOperation::LockExclusive)?;
         Ok(ws)
     }
@@ -1072,7 +1092,28 @@ fn no_follow_error(e: Errno, name: &str) -> StoreError {
 
 /// The repo's `.vr-team/`, refused when it is a symlink or not a directory.
 fn open_team_dir(repo: &Path) -> Result<OwnedFd> {
-    let path = repo.join(TEAM_DIR);
+    open_team_dir_named(repo, TEAM_DIR)
+}
+
+/// The state folder a store reads: [`TEAM_DIR`], except that a read-only viewer takes the legacy
+/// folder when `.vr-team/` does not exist (D110; a repo not yet migrated). Only "does not exist"
+/// falls back: a link or a file named `.vr-team` is refused as before.
+fn team_name_for(repo: &Path, access: &Access) -> &'static str {
+    if matches!(access, Access::Owner(_)) {
+        return TEAM_DIR;
+    }
+    match rustix::fs::statat(
+        rustix::fs::CWD,
+        repo.join(TEAM_DIR),
+        rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
+    ) {
+        Err(Errno::NOENT) => super::LEGACY_STATE_DIR,
+        _ => TEAM_DIR,
+    }
+}
+
+fn open_team_dir_named(repo: &Path, name: &str) -> Result<OwnedFd> {
+    let path = repo.join(name);
     let repo_fd = rustix::fs::open(
         repo,
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
@@ -1081,7 +1122,7 @@ fn open_team_dir(repo: &Path) -> Result<OwnedFd> {
     .map_err(|_| StoreError::NotADirectory(repo.to_path_buf()))?;
     rustix::fs::openat(
         &repo_fd,
-        TEAM_DIR,
+        name,
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
     )
@@ -1089,9 +1130,9 @@ fn open_team_dir(repo: &Path) -> Result<OwnedFd> {
 }
 
 /// `.vr-team/workspace/`, created (0755) by the owner when missing; never a symlink.
-fn open_workspace(team: &OwnedFd, repo: &Path, create: bool) -> Result<OwnedFd> {
+fn open_workspace(team: &OwnedFd, repo: &Path, team_name: &str, create: bool) -> Result<OwnedFd> {
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let path = repo.join(TEAM_DIR).join(WORKSPACE_DIR);
+    let path = repo.join(team_name).join(WORKSPACE_DIR);
     match rustix::fs::openat(team, WORKSPACE_DIR, flags, Mode::empty()) {
         Ok(fd) => Ok(fd),
         Err(Errno::NOENT) if create => {
