@@ -56,9 +56,11 @@
 #                           COST-22, USER-8: free space of the repository's filesystem (below <min GB>, default 20: no
 #                           new worktree task) and what to remove, each with its exact command: linked worktrees whose
 #                           branch is merged and have no uncommitted tracked changes, detached worktrees under
-#                           .claude/worktrees or the scratchpad whose HEAD is merged, >100 MB git-ignored directories of
-#                           other merged clean worktrees, and target / target-* dirs in the scratchpad; never a locked
-#                           worktree of a live agent pid or an unmerged branch; read only, it never deletes
+#                           .claude/worktrees or the scratchpad whose HEAD is merged (plain `git worktree remove`, no
+#                           --force), >100 MB target / target-* / dist / build dirs of other merged clean worktrees, and
+#                           target / target-* dirs in the scratchpad; never a worktree with untracked or uncommitted files,
+#                           changed in the last 30 minutes, locked by a live agent pid, or on an unmerged branch; read
+#                           only, it never deletes
 #   worktree-base <worktree> [base ref]
 #                           BASE (verdict gate 27): first-parent commits of the base (default: the main tree's HEAD)
 #                           missing from the worktree's HEAD, oldest first with their commit dates; empty means the
@@ -512,8 +514,8 @@ disk_check() {
     case "$scratch" in ''|/) scratch="" ;; esac
     [ -n "$scratch" ] && case "$repo/" in "$scratch"/*) scratch="" ;; esac
   fi
-  free_kb=$(df -Pk "$repo" | awk 'NR == 2 { print $4 }')
-  free_gb=$((free_kb / 1048576))
+  free_kb=$(df -Pk "$repo" 2>/dev/null | awk 'NR == 2 { print $4 }')
+  case "$free_kb" in ''|*[!0-9]*) free_gb="" ;; *) free_gb=$((free_kb / 1048576)) ;; esac
   DISK_TOTAL_KB=0
   while IFS= read -r line; do
     case "$line" in
@@ -531,7 +533,9 @@ EOF_W
   [ "$have" -eq 1 ] && { disk_worktree "$repo" "$wt" "$head" "$branch" "$detached" "$locked" "$lockmsg" "$scratch" || status=1; }
   disk_scratch_targets "$scratch" || status=1
   [ "$DISK_TOTAL_KB" -gt 0 ] && echo "COST-22 removable output and worktrees hold $((DISK_TOTAL_KB / 1024)) MB"
-  if [ "$free_gb" -lt "$min_gb" ]; then
+  if [ -z "$free_gb" ]; then
+    echo "COST-22 disk: unknown free space (df printed no number for $repo) — check it by hand"
+  elif [ "$free_gb" -lt "$min_gb" ]; then
     echo "COST-22 disk: ${free_gb}G free (below ${min_gb}G) — waiting: start no new worktree task"
     status=1
   else
@@ -550,7 +554,7 @@ disk_scratch_targets() {
     [ -z "$(find "$d" -mmin -5 -print -quit 2>/dev/null)" ] || continue
     kb=$(du -sk "$d" 2>/dev/null | awk '{ print $1 }')
     [ -n "$kb" ] && [ "$kb" -gt 0 ] || continue
-    echo "COST-22 scratchpad build output: $d $((kb / 1024)) MB — remove: rm -rf -- '$d'"
+    echo "COST-22 scratchpad build output: $d $((kb / 1024)) MB — remove: rm -rf -- $(printf '%q' "$d")"
     DISK_TOTAL_KB=$((DISK_TOTAL_KB + kb)); shown=1
   done <<EOF_T
 $(find "$scratch" -maxdepth 4 -type d \( -name target -o -name 'target-*' \) -prune -print 2>/dev/null)
@@ -560,17 +564,16 @@ EOF_T
 
 # disk_worktree <main tree> <worktree> <HEAD> <branch> <detached 0|1> <locked 0|1> <lock text> <scratchpad>:
 # lists a linked worktree that is safe to remove whole (merged branch, or a detached scratch worktree under
-# .claude/worktrees or the scratchpad whose HEAD is merged; no uncommitted tracked changes; not locked by a live
-# agent), else the ignored directories over 100 MB of a merged clean one. Returns 1 when it printed any.
+# .claude/worktrees or the scratchpad whose HEAD is merged), else the build-output directories (target, target-*,
+# dist, build) over 100 MB of a merged one. Never listed: a worktree with any uncommitted change or untracked file
+# (ignored build output excepted), one locked by a live agent, or one whose HEAD or index changed in the last 30
+# minutes (a task just started). The whole-worktree command has no --force, so git itself refuses on dirty files.
+# Returns 1 when it printed any.
 disk_worktree() {
-  local repo="$1" wt="$2" head="$3" branch="$4" detached="$5" locked="$6" lockmsg="$7" scratch="$8" d kb shown=0 pid unlock="" kind
+  local repo="$1" wt="$2" head="$3" branch="$4" detached="$5" locked="$6" lockmsg="$7" scratch="$8" d kb shown=0 pid unlock="" gd qwt qrepo
   [ -n "$wt" ] && [ "$wt" != "$repo" ] && [ -d "$wt" ] && [ -n "$head" ] || return 0
   git -C "$repo" merge-base --is-ancestor "$head" HEAD 2>/dev/null || return 0
-  # A worktree with uncommitted tracked changes is a task still running (untracked build output does not count).
-  if [ -n "$(git -C "$wt" status --porcelain --untracked-files=no 2>/dev/null | head -n 1)" ]; then
-    echo "COST-22 skipped $wt: uncommitted changes (a running task)"
-    return 0
-  fi
+  qwt=$(printf '%q' "$wt"); qrepo=$(printf '%q' "$repo")
   if [ "$locked" -eq 1 ]; then
     # Locked by an agent: only a lock naming a pid that is gone is stale; any other lock stays.
     pid=$(printf '%s' "$lockmsg" | sed -n 's/.*pid[[:space:]:=]*\([0-9][0-9]*\).*/\1/p' | head -n 1)
@@ -578,15 +581,25 @@ disk_worktree() {
       echo "COST-22 skipped $wt: locked (agent running or lock owner unknown)"
       return 0
     fi
-    unlock="git -C '$repo' worktree unlock '$wt' && "
+    unlock="git -C $qrepo worktree unlock $qwt && "
   fi
-  kind=""
+  # Uncommitted changes or untracked (not ignored) files: a running task, or work not saved anywhere else.
+  if [ -n "$(git --no-optional-locks -C "$wt" status --porcelain --untracked-files=normal 2>/dev/null | head -n 1)" ]; then
+    echo "COST-22 skipped $wt: uncommitted or untracked files (a running task)"
+    return 0
+  fi
+  gd=$(git -C "$wt" rev-parse --absolute-git-dir 2>/dev/null)
+  if [ -z "$gd" ] || [ -n "$(find "$gd/HEAD" "$gd/index" -mmin -30 -print -quit 2>/dev/null)" ]; then
+    echo "COST-22 skipped $wt: HEAD or index changed in the last 30 minutes (a task just started)"
+    return 0
+  fi
   if [ "$detached" -eq 1 ]; then
-    case "$wt" in "$repo"/.claude/worktrees/*) kind=scratch ;; esac
-    [ -n "$scratch" ] && case "$wt" in "$scratch"/*) kind=scratch ;; esac
-    if [ "$kind" = scratch ]; then
+    d=""
+    case "$wt" in "$repo"/.claude/worktrees/*) d=scratch ;; esac
+    [ -n "$scratch" ] && case "$wt" in "$scratch"/*) d=scratch ;; esac
+    if [ "$d" = scratch ]; then
       kb=$(du -sk "$wt" 2>/dev/null | awk '{ print $1 }')
-      echo "COST-22 detached worktree: $wt $(( ${kb:-0} / 1024 )) MB — remove: ${unlock}git -C '$repo' worktree remove --force '$wt'"
+      echo "COST-22 detached worktree: $wt $(( ${kb:-0} / 1024 )) MB — remove: ${unlock}git -C $qrepo worktree remove $qwt"
       DISK_TOTAL_KB=$((DISK_TOTAL_KB + ${kb:-0}))
       return 1
     fi
@@ -594,17 +607,17 @@ disk_worktree() {
     # A branch that never got a commit (only its creation in the reflog) is a task that has just started.
     if [ "$(git -C "$repo" reflog show --format=%gs "refs/heads/$branch" 2>/dev/null | wc -l | tr -d ' ')" -gt 1 ]; then
       kb=$(du -sk "$wt" 2>/dev/null | awk '{ print $1 }')
-      echo "COST-22 merged worktree: $wt (branch $branch) $(( ${kb:-0} / 1024 )) MB — remove: ${unlock}git -C '$repo' worktree remove --force '$wt' && git -C '$repo' branch -d '$branch'"
+      echo "COST-22 merged worktree: $wt (branch $branch) $(( ${kb:-0} / 1024 )) MB — remove: ${unlock}git -C $qrepo worktree remove $qwt && git -C $qrepo branch -d $(printf '%q' "$branch")"
       DISK_TOTAL_KB=$((DISK_TOTAL_KB + ${kb:-0}))
       return 1
     fi
   fi
   while IFS= read -r d; do
     d="${d%/}"
-    case "$d" in ''|.ai-dev-team|.ai-dev-team/*|.env*) continue ;; esac
+    case "${d##*/}" in target|target-*|dist|build) ;; *) continue ;; esac
     kb=$(du -sk "$wt/$d" 2>/dev/null | awk '{ print $1 }')
     [ -n "$kb" ] && [ "$kb" -ge 102400 ] || continue
-    echo "COST-22 merged worktree: $wt/$d $((kb / 1024)) MB — remove: rm -rf -- '$wt/$d'"
+    echo "COST-22 merged worktree build output: $wt/$d $((kb / 1024)) MB — remove: rm -rf -- $(printf '%q' "$wt/$d")"
     DISK_TOTAL_KB=$((DISK_TOTAL_KB + kb)); shown=1
   done <<EOF_D
 $(git -C "$wt" ls-files -o -i --exclude-standard --directory 2>/dev/null | grep '/$')

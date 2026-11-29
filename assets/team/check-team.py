@@ -1064,7 +1064,8 @@ with tempfile.TemporaryDirectory() as tmp:
             if "team-rules/" not in pending.stdout or "NOT run" not in pending.stdout:
                 problem(INTEGRATE, f"pending should list the branch and say the executable checks were NOT run: {pending.stdout}")
 
-# 12: rule-checks.sh disk — what it lists (merged clean / unmerged / dirty merged / detached worktrees) and the run-heavy floor
+# 12: rule-checks.sh disk — what it lists (merged clean / unmerged / dirty / untracked / fresh / detached worktrees,
+# build output, quoting, unknown df) and the run-heavy floor
 RUN_HEAVY = SKILLS / "project-profiling" / "references" / "run-heavy.sh"
 with tempfile.TemporaryDirectory() as tmp:
     def sh(*cmd, cwd=None, env=None):
@@ -1073,39 +1074,62 @@ with tempfile.TemporaryDirectory() as tmp:
     scratch = os.path.join(tmp, "scratch")
     os.makedirs(os.path.join(scratch, "t", "target-x", "debug"))
     Path(scratch, "t", "target-x", "debug", "f").write_text("x" * 4096)
-    old = time.time() - 3600
+    old = time.time() - 7200
     for d in (os.path.join(scratch, "t", "target-x", "debug", "f"), os.path.join(scratch, "t", "target-x", "debug"),
               os.path.join(scratch, "t", "target-x")):
         os.utime(d, (old, old))
     g = ("git", "-c", "user.name=t", "-c", "user.email=t@t", "-C", repo)
     sh("git", "init", "-q", "-b", "master", repo)
     Path(repo, "a.txt").write_text("a\n")
+    Path(repo, ".gitignore").write_text("dist/\ndata/\n")
     sh(*g, "add", "-A")
     sh(*g, "commit", "-q", "-m", "init")
     wts = os.path.join(repo, ".claude", "worktrees")
-    for name in ("merged", "unmerged", "dirty"):
+
+    def age(path):
+        gd = sh("git", "-C", path, "rev-parse", "--absolute-git-dir").stdout.strip()
+        for n in ("HEAD", "index"):
+            if os.path.exists(os.path.join(gd, n)):
+                os.utime(os.path.join(gd, n), (old, old))
+
+    for name in ("merged", "unmerged", "dirty", "untracked", "a'b"):
         sh(*g, "worktree", "add", "-q", "-b", "team/" + name, os.path.join(wts, name))
-        Path(wts, name, "n.txt").write_text(name + "\n")
+        Path(wts, name, "n-" + name.replace("'", "") + ".txt").write_text(name + "\n")
         sh(*g[:-1], os.path.join(wts, name), "add", "-A")
         sh(*g[:-1], os.path.join(wts, name), "commit", "-q", "-m", name)
     sh(*g, "worktree", "add", "-q", "--detach", os.path.join(wts, "scratch"), "master")
+    sh(*g, "worktree", "add", "-q", "--detach", os.path.join(wts, "fresh"), "master")
     sh(*g, "worktree", "add", "-q", "--detach", os.path.join(scratch, "pm"), "master")
+    sh(*g, "worktree", "add", "-q", "-b", "team/buildonly", os.path.join(wts, "buildonly"))
     sh(*g, "merge", "-q", "--no-edit", "team/merged")
     sh(*g, "merge", "-q", "--no-edit", "team/dirty")
-    Path(wts, "dirty", "n.txt").write_text("changed\n")
+    sh(*g, "merge", "-q", "--no-edit", "team/untracked")
+    sh(*g, "merge", "-q", "--no-edit", "team/a'b")
+    Path(wts, "dirty", "n-dirty.txt").write_text("changed\n")
+    Path(wts, "untracked", "new-source.rs").write_text("fn main() {}\n")
+    for name in ("merged", "unmerged", "dirty", "untracked", "a'b", "scratch", "pm", "buildonly"):
+        age(os.path.join(scratch, name) if name == "pm" else os.path.join(wts, name))
+    # fresh stays fresh (HEAD and index just written); buildonly holds a big dist/ and a big data/
+    for d in ("dist", "data"):
+        os.makedirs(os.path.join(wts, "buildonly", d))
+        Path(wts, "buildonly", d, "blob").write_bytes(b"\0" * (101 * 1024 * 1024))
     out = sh("bash", str(RULE_CHECKS), "disk", repo, "0", scratch)
     text = out.stdout
-    for need, label in ((f"merged worktree: {wts}/merged", "a merged clean worktree"),
-                        (f"detached worktree: {wts}/scratch", "a detached worktree under .claude/worktrees"),
-                        (f"detached worktree: {scratch}/pm", "a detached worktree in the scratchpad"),
-                        (f"scratchpad build output: {scratch}/t/target-x", "a target-* dir in the scratchpad"),
-                        ("worktree remove", "its removal command")):
+    for need, label in ((f"merged worktree: {wts}/merged ", "a merged clean worktree"),
+                        (f"detached worktree: {wts}/scratch ", "a detached worktree under .claude/worktrees"),
+                        (f"detached worktree: {scratch}/pm ", "a detached worktree in the scratchpad"),
+                        (f"scratchpad build output: {scratch}/t/target-x ", "a target-* dir in the scratchpad"),
+                        (f"build output: {wts}/buildonly/dist ", "a dist dir over 100 MB"),
+                        ("worktree remove ", "its removal command"),
+                        ("a\\'b", "a safely quoted path")):
         if need not in text:
             problem(RULE_CHECKS, f"disk should list {label}: {text}{out.stderr}")
-    if f"{wts}/unmerged" in text.replace("skipped", "") or f"{wts}/dirty " in text and "skipped" not in text:
-        problem(RULE_CHECKS, f"disk must not list an unmerged or dirty worktree: {text}")
-    if f"merged worktree: {wts}/unmerged" in text or f"merged worktree: {wts}/dirty" in text:
-        problem(RULE_CHECKS, f"disk must not list an unmerged or dirty worktree: {text}")
+    for bad, label in ((f"{wts}/unmerged ", "an unmerged worktree"), (f"worktree: {wts}/dirty", "a dirty worktree"),
+                       (f"worktree: {wts}/untracked", "a worktree with untracked files"),
+                       (f"worktree: {wts}/fresh", "a fresh detached worktree"), ("--force", "a --force command"),
+                       ("buildonly/data", "a data dir"), ("a'b'", "an unquoted path")):
+        if bad in text:
+            problem(RULE_CHECKS, f"disk must not list {label}: {text}")
     if out.returncode != 1:
         problem(RULE_CHECKS, f"disk should exit 1 when it lists something, got {out.returncode}")
     # a worktree locked by a live pid is never listed
@@ -1114,9 +1138,20 @@ with tempfile.TemporaryDirectory() as tmp:
     if f"detached worktree: {wts}/scratch" in live:
         problem(RULE_CHECKS, f"disk listed a worktree locked by a live pid: {live}")
     # nothing outside the repo's worktrees and the scratchpad
-    none = sh("bash", str(RULE_CHECKS), "disk", repo, "0").stdout
-    if scratch in none:
+    if f"detached worktree: {scratch}" in live or "scratchpad build output" in live:
         problem(RULE_CHECKS, "disk listed the scratchpad without being given it")
+    # df printing nothing: an "unknown free space" line, no shell error; run-heavy skips the floor
+    fake = os.path.join(tmp, "fakebin")
+    os.makedirs(fake)
+    Path(fake, "df").write_text("#!/bin/sh\nexit 1\n")
+    os.chmod(os.path.join(fake, "df"), 0o755)
+    fenv = dict(os.environ, PATH=fake + os.pathsep + os.environ["PATH"], AI_DEV_TEAM_LOCK=os.path.join(tmp, "lock2"))
+    unk = sh("bash", str(RULE_CHECKS), "disk", repo, "20", env=fenv)
+    if "unknown free space" not in unk.stdout or "syntax error" in unk.stderr or "syntax error" in unk.stdout:
+        problem(RULE_CHECKS, f"disk with an empty df should say unknown free space: {unk.stdout}{unk.stderr}")
+    unk = sh("bash", str(RUN_HEAVY), "true", cwd=tmp, env=fenv)
+    if unk.returncode != 0:
+        problem(RUN_HEAVY, f"run-heavy with an empty df should skip the floor and run: {unk.returncode} {unk.stderr}")
     # run-heavy floor
     env = dict(os.environ, AI_DEV_TEAM_DISK_FREE_GB_FOR_TEST="1", AI_DEV_TEAM_LOCK=os.path.join(tmp, "lock"))
     low = sh("bash", str(RUN_HEAVY), "true", cwd=tmp, env=env)
@@ -1131,7 +1166,7 @@ with tempfile.TemporaryDirectory() as tmp:
 _skill_text = (SKILLS / "dev-team" / "SKILL.md").read_text()
 if "USER-9" not in _skill_text or "typing again is not a return" not in _skill_text:
     problem(SKILLS / "dev-team" / "SKILL.md", "away presence must stay until the user ends it; the return must not trigger on any message (USER-9)")
-if "the first message after the user types again" in _skill_text:
+if "the first message after the user types again" in _skill_text or "when the user types in the session" in _skill_text or "(user typed" in _skill_text:
     problem(SKILLS / "dev-team" / "SKILL.md", "the return hand-off must not trigger merely because the user typed again (USER-9)")
 
 if problems:

@@ -56,8 +56,12 @@ disk_min="${AI_DEV_TEAM_DISK_MIN_GB:-5}"
 case "$disk_min" in ''|*[!0-9]*) disk_min=5 ;; esac
 if [ "$1" != "--status" ]; then
   disk_free="${AI_DEV_TEAM_DISK_FREE_GB_FOR_TEST:-}"
-  [ -n "$disk_free" ] || disk_free=$(( $(df -Pk . 2>/dev/null | awk 'NR == 2 { print $4 }') / 1048576 ))
-  if [ "$disk_free" -lt "$disk_min" ] 2>/dev/null; then
+  if [ -z "$disk_free" ]; then
+    df_kb=$(df -Pk . 2>/dev/null | awk 'NR == 2 { print $4 }')
+    # df gave no number: the free space is unknown and the floor is skipped, not a shell error
+    case "$df_kb" in ''|*[!0-9]*) disk_free="" ;; *) disk_free=$(( df_kb / 1048576 )) ;; esac
+  fi
+  if [ -n "$disk_free" ] && [ "$disk_free" -lt "$disk_min" ] 2>/dev/null; then
     echo "run-heavy: only ${disk_free}G free on $PWD (minimum ${disk_min}G): free space first (rule-checks.sh disk <repo> <min> <scratchpad>), then rerun" >&2
     exit 75
   fi
