@@ -97,6 +97,7 @@ const MARKED: &[(&str, usize)] = &[
     ("ai/picker.rs", 1),
     ("ai/restore.rs", 2),
     ("ai/review.rs", 1),
+    ("ai/spawn.rs", 2),
     ("app.rs", 2),
     ("app_workspace.rs", 3),
     ("commands/completion.rs", 1),
@@ -121,21 +122,7 @@ const MARKED: &[(&str, usize)] = &[
 /// Unmarked lines in a file another running task owns, reviewed as safe and waiting for their
 /// marker: `(file, the line's trimmed text, owner, why it is safe)`. Each row must match exactly
 /// one unmarked line, so it goes in the change that marks the line.
-const DEFERRED: &[(&str, &str, &str, &str)] = &[
-    (
-        "ai/spawn.rs",
-        ".metadata()",
-        "P2-9",
-        "guarded: `resolve` looks up the AI tool's own program on this machine; only the local \
-         start, restore, picker, login and team paths call it, never a remote window",
-    ),
-    (
-        "ai/spawn.rs",
-        ".is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0);",
-        "P2-9",
-        "guarded: same `resolve` call as the line above",
-    ),
-];
+const DEFERRED: &[(&str, &str, &str, &str)] = &[];
 
 fn deferred(rel: &str, h: &Hit) -> bool {
     DEFERRED
