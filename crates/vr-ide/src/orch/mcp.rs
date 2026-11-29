@@ -3,10 +3,13 @@
 //!
 //! - Endpoint: one Unix socket `<run>/<pid>.sock`, `<run>` = `$XDG_RUNTIME_DIR/vr-ide` or
 //!   `<state>/team/run`, a 0700 directory owned by the effective uid, checked before bind.
-//! - Authentication: the first line of a connection is `{"vr_ide_auth":"<64 hex>"}`. A token
-//!   is 256 random bits issued per session ([`McpServer::issue`]) and bound to the process vr-ide
-//!   spawned for it ([`McpServer::bind_root`]); the peer must sit in that process tree
-//!   ([`super::peer`]). Then plain MCP ([`super::mcp_proto`]) runs on the connection.
+//! - Authentication: on accept the peer is pinned (SO_PEERCRED pid + its start time) and its
+//!   process tree decides which session it may have ([`super::peer::classify`]) before anything
+//!   is read; a peer in no session's tree is refused at once. Then the first line,
+//!   `{"vr_ide_auth":"<64 hex>"}`, must carry that session's token, all within one 5 s
+//!   deadline. A token is 256 random bits issued per session ([`McpServer::issue`]) and bound
+//!   to the process vr-ide spawned for it ([`McpServer::bind_root`]). Then plain MCP
+//!   ([`super::mcp_proto`]) runs on the connection. Connections are capped per process tree.
 //! - Calls: every tool call runs on its own thread and its result comes back over an mpsc
 //!   channel within [`CALL_LIMIT`]; a call that would take longer must return a handle at once
 //!   ([`ToolResult::handle`]) and be polled by a status tool. Tools register in `orch/tools.rs`.
@@ -14,7 +17,7 @@
 //!   window never starts them (P2-0 refuses there).
 
 use std::ffi::OsStr;
-use std::io::{self, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -30,7 +33,8 @@ use serde_json::{Value, json};
 use std::os::fd::OwnedFd;
 
 use super::mcp_proto::{self, FrameError, Handler, RpcError, ToolSpec};
-use super::peer::{self, LiveProcs, PeerCred, ProcTable, Refusal, Root};
+use super::peer::{self, Bound, Kind, LiveProcs, Peer, ProcTable, Refusal, Root, Tree};
+use std::collections::HashMap;
 
 pub use super::mcp_proto::ToolResult;
 
@@ -48,15 +52,32 @@ pub const TOKEN_ENV: &str = "VR_IDE_TEAM_TOKEN";
 /// The key of the first line of a connection.
 pub const AUTH_KEY: &str = "vr_ide_auth";
 
-/// Time a connection has to send its token, and that the bridge waits for the answer.
+/// Total time from accept to a complete auth line, including the wait for a session to be
+/// bound after spawn (the bridge can connect before [`McpServer::bind_root`] ran).
 const AUTH_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Time a token may wait for its process to be bound after spawn (the bridge can connect
-/// before [`McpServer::bind_root`] ran).
-const BIND_WAIT: Duration = Duration::from_secs(5);
+/// The longest auth line; a real one is about 90 bytes.
+const AUTH_MAX: usize = 4096;
 
 /// Open connections at once; one leader and a handful of workers need far fewer.
 const MAX_CONNECTIONS: usize = 32;
+
+/// Connections per process tree (the leader's, or one worker's), authenticating or not, so
+/// one tree cannot hold the slots of another.
+const MAX_PER_TREE: usize = 4;
+
+/// Connections from no known tree waiting for a session to be bound.
+const MAX_WAITING: usize = 4;
+
+/// Calls still running (timed-out ones included) per tool, and for all tools together.
+const MAX_RUNNING_PER_TOOL: usize = 2;
+const MAX_RUNNING: usize = 16;
+
+/// Refusal reasons of the endpoint itself (the process-tree ones are [`Refusal`]).
+const LIMIT: &str = "connection limit";
+const AUTH_LATE: &str = "auth timeout";
+const AUTH_LONG: &str = "auth line too long";
+const AUTH_BAD: &str = "malformed or missing token";
 
 /// Errors of the socket directory and endpoint.
 #[derive(Debug)]
@@ -303,6 +324,8 @@ pub struct ServerConfig {
     pub dir: PathBuf,
     pub registry: Registry,
     pub call_limit: Duration,
+    /// Total time from accept to a complete auth line, the wait for a binding included.
+    pub auth_timeout: Duration,
     pub events: Option<Sender<ServerEvent>>,
     pub procs: Arc<dyn ProcTable>,
 }
@@ -313,6 +336,7 @@ impl ServerConfig {
             dir,
             registry,
             call_limit: CALL_LIMIT,
+            auth_timeout: AUTH_TIMEOUT,
             events: None,
             procs: Arc::new(LiveProcs),
         }
@@ -320,23 +344,42 @@ impl ServerConfig {
 }
 
 struct Grant {
+    /// Stable handle of the session (process-tree decisions name sessions by it).
+    key: usize,
     token: Token,
     role: Role,
     root: Option<Root>,
 }
 
+/// One open connection: its stream (shut down on revoke and on drop), the process tree it was
+/// counted against and, once authenticated, its session.
+struct Live {
+    id: u64,
+    stream: UnixStream,
+    tree: Option<usize>,
+    grant: Option<usize>,
+}
+
+/// The tree id of the leader's tree in [`Live::tree`] (worker trees use their session key).
+const LEADER_TREE: usize = usize::MAX;
+
 struct Shared {
     grants: Mutex<Vec<Grant>>,
     bound: Condvar,
+    next_key: AtomicUsize,
     registry: Registry,
     procs: Arc<dyn ProcTable>,
     euid: u32,
     call_limit: Duration,
+    auth_timeout: Duration,
     events: Mutex<Option<Sender<ServerEvent>>>,
     stopping: AtomicBool,
     open: AtomicUsize,
+    waiting: AtomicUsize,
     next_conn: AtomicU64,
-    live: Mutex<Vec<(u64, UnixStream)>>,
+    live: Mutex<Vec<Live>>,
+    /// Calls still running per tool, the timed-out ones included.
+    running: Arc<Mutex<HashMap<String, usize>>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -350,47 +393,94 @@ impl Shared {
         }
     }
 
-    /// The role `token` grants to `cred`, waiting up to [`BIND_WAIT`] for an unbound session.
-    fn authorize(&self, token: &Token, cred: PeerCred) -> Result<Role, Refusal> {
-        let deadline = Instant::now() + BIND_WAIT;
+    /// The sessions the peer's process tree allows (SEC-O5), decided before its token is read.
+    /// A peer in no tree waits for a binding while an unbound session exists, until
+    /// `deadline`, in at most [`MAX_WAITING`] connections at once.
+    fn classify(&self, p: &Peer, deadline: Instant) -> Result<Tree, String> {
         let mut grants = lock(&self.grants);
-        loop {
-            let g = grants
+        let mut counted = false;
+        let result = loop {
+            let bound: Vec<Bound> = grants
                 .iter()
-                .find(|g| g.token.same(token))
-                .ok_or(Refusal::UnknownToken)?;
-            if g.root.is_none() {
-                let left = deadline.saturating_duration_since(Instant::now());
-                if left.is_zero() {
-                    return Err(Refusal::Unbound);
-                }
-                grants = self
-                    .bound
-                    .wait_timeout(grants, left)
-                    .unwrap_or_else(|e| e.into_inner())
-                    .0;
-                continue;
-            }
-            let workers: Vec<Root> = grants
-                .iter()
-                .filter(|w| matches!(w.role, Role::Worker { .. }))
-                .filter_map(|w| w.root)
+                .filter_map(|g| {
+                    let kind = match g.role {
+                        Role::Leader => Kind::Leader,
+                        Role::Worker { .. } => Kind::Worker,
+                    };
+                    g.root.map(|root| Bound {
+                        key: g.key,
+                        kind,
+                        root,
+                    })
+                })
                 .collect();
-            let leader = g.role == Role::Leader;
-            peer::check(
-                cred,
-                self.euid,
-                g.root,
-                leader,
-                &workers,
-                self.procs.as_ref(),
-            )?;
-            return Ok(g.role.clone());
+            match peer::classify(p, self.euid, &bound, self.procs.as_ref()) {
+                Ok(tree) => break Ok(tree),
+                Err(Refusal::ForeignTree) if grants.iter().any(|g| g.root.is_none()) => {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        break Err(Refusal::ForeignTree.to_string());
+                    }
+                    if !counted {
+                        counted = true;
+                        if self.waiting.fetch_add(1, Ordering::SeqCst) >= MAX_WAITING {
+                            break Err(LIMIT.to_string());
+                        }
+                    }
+                    grants = self
+                        .bound
+                        .wait_timeout(grants, left)
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0;
+                }
+                Err(r) => break Err(r.to_string()),
+            }
+        };
+        if counted {
+            self.waiting.fetch_sub(1, Ordering::SeqCst);
+        }
+        result
+    }
+
+    /// The session of `token` when the peer's tree allows it and the peer is still the
+    /// process that connected.
+    fn grant_for(&self, p: &Peer, tree: &Tree, token: &Token) -> Result<(usize, Role), String> {
+        let grants = lock(&self.grants);
+        let g = grants
+            .iter()
+            .find(|g| g.root.is_some() && g.token.same(token) && tree.allows(g.key))
+            .ok_or_else(|| Refusal::WrongToken.to_string())?;
+        if !p.same_process(self.procs.as_ref()) {
+            return Err(Refusal::Reused.to_string());
+        }
+        Ok((g.key, g.role.clone()))
+    }
+
+    fn session_live(&self, key: usize) -> bool {
+        lock(&self.grants).iter().any(|g| g.key == key)
+    }
+
+    /// Counts the connection against its tree; false when the tree already has
+    /// [`MAX_PER_TREE`] connections.
+    fn take_tree_slot(&self, id: u64, tree: usize) -> bool {
+        let mut live = lock(&self.live);
+        if live.iter().filter(|l| l.tree == Some(tree)).count() >= MAX_PER_TREE {
+            return false;
+        }
+        if let Some(l) = live.iter_mut().find(|l| l.id == id) {
+            l.tree = Some(tree);
+        }
+        true
+    }
+
+    fn set_grant(&self, id: u64, key: usize) {
+        if let Some(l) = lock(&self.live).iter_mut().find(|l| l.id == id) {
+            l.grant = Some(key);
         }
     }
 
-    fn token_live(&self, token: &Token) -> bool {
-        lock(&self.grants).iter().any(|g| g.token.same(token))
+    fn forget(&self, id: u64) {
+        lock(&self.live).retain(|l| l.id != id);
     }
 }
 
@@ -416,15 +506,19 @@ impl McpServer {
         let shared = Arc::new(Shared {
             grants: Mutex::new(Vec::new()),
             bound: Condvar::new(),
+            next_key: AtomicUsize::new(0),
             registry: cfg.registry,
             procs: cfg.procs,
             euid: peer::euid(),
             call_limit: cfg.call_limit,
+            auth_timeout: cfg.auth_timeout,
             events: Mutex::new(cfg.events),
             stopping: AtomicBool::new(false),
             open: AtomicUsize::new(0),
+            waiting: AtomicUsize::new(0),
             next_conn: AtomicU64::new(0),
             live: Mutex::new(Vec::new()),
+            running: Arc::new(Mutex::new(HashMap::new())),
         });
         let io_err = |e: io::Error| McpError::Io(path.clone(), e);
         listener.set_nonblocking(true).map_err(io_err)?;
@@ -451,7 +545,9 @@ impl McpServer {
     /// A new session token for `role`; it works once [`McpServer::bind_root`] names its process.
     pub fn issue(&self, role: Role) -> io::Result<Token> {
         let token = Token::generate()?;
+        let key = self.shared.next_key.fetch_add(1, Ordering::SeqCst);
         lock(&self.shared.grants).push(Grant {
+            key,
             token: token.clone(),
             role,
             root: None,
@@ -474,11 +570,23 @@ impl McpServer {
         true
     }
 
-    /// Ends the session: new connections with `token` are refused and open ones close at their
-    /// next message.
+    /// Ends the session: new connections with `token` are refused and its open connections are
+    /// closed now.
     pub fn revoke(&self, token: &Token) {
-        lock(&self.shared.grants).retain(|g| !g.token.same(token));
+        let mut grants = lock(&self.shared.grants);
+        let keys: Vec<usize> = grants
+            .iter()
+            .filter(|g| g.token.same(token))
+            .map(|g| g.key)
+            .collect();
+        grants.retain(|g| !g.token.same(token));
+        drop(grants);
         self.shared.bound.notify_all();
+        for l in lock(&self.shared.live).iter() {
+            if l.grant.is_some_and(|k| keys.contains(&k)) {
+                let _ = l.stream.shutdown(std::net::Shutdown::Both);
+            }
+        }
     }
 }
 
@@ -489,9 +597,12 @@ impl Drop for McpServer {
         if let Some(h) = self.accept.take() {
             let _ = h.join();
         }
-        for (_, s) in lock(&self.shared.live).drain(..) {
-            let _ = s.shutdown(std::net::Shutdown::Both);
+        // Every connection, the ones still authenticating included; the session-bind wait
+        // wakes too.
+        for l in lock(&self.shared.live).drain(..) {
+            let _ = l.stream.shutdown(std::net::Shutdown::Both);
         }
+        self.shared.bound.notify_all();
         let _ = unlinkat(CWD, &self.path, AtFlags::empty());
     }
 }
@@ -509,7 +620,7 @@ fn accept_loop(listener: UnixListener, wake: &OwnedFd, shared: Arc<Shared>) {
         if shared.stopping.load(Ordering::SeqCst) || !fds[1].revents().is_empty() {
             break;
         }
-        let stream = match listener.accept() {
+        let mut stream = match listener.accept() {
             Ok((s, _)) if s.set_nonblocking(false).is_ok() => s,
             Ok(_) => continue,
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
@@ -521,6 +632,13 @@ fn accept_loop(listener: UnixListener, wake: &OwnedFd, shared: Arc<Shared>) {
         };
         if shared.open.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
             shared.open.fetch_sub(1, Ordering::SeqCst);
+            let pid = peer::peer_cred(&stream).map_or(0, |c| c.pid);
+            let _ = stream.set_write_timeout(Some(Duration::from_millis(100)));
+            let _ = mcp_proto::write_frame(&mut stream, &auth_reply(false));
+            shared.emit(ServerEvent::Refused {
+                pid,
+                reason: LIMIT.into(),
+            });
             continue;
         }
         let s = shared.clone();
@@ -540,35 +658,100 @@ fn auth_reply(ok: bool) -> Value {
     json!({ AUTH_KEY: if ok { "ok" } else { "refused" } })
 }
 
-fn read_auth(reader: &mut BufReader<UnixStream>) -> Option<Token> {
-    let frame = mcp_proto::read_frame(reader).ok()??;
-    let v: Value = serde_json::from_slice(&frame).ok()?;
+/// The auth line, read against an absolute `deadline` (a byte at a time does not extend it)
+/// and capped at [`AUTH_MAX`] bytes.
+fn read_auth_line(r: &mut BufReader<UnixStream>, deadline: Instant) -> Result<Vec<u8>, String> {
+    let mut line = Vec::new();
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() || r.get_ref().set_read_timeout(Some(left)).is_err() {
+            return Err(AUTH_LATE.into());
+        }
+        let chunk = match r.fill_buf() {
+            Ok(c) => c,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                return Err(AUTH_LATE.into());
+            }
+            Err(_) => return Err(AUTH_BAD.into()),
+        };
+        if chunk.is_empty() {
+            return Err(AUTH_BAD.into());
+        }
+        let (take, done) = match chunk.iter().position(|b| *b == b'\n') {
+            Some(at) => (at, true),
+            None => (chunk.len(), false),
+        };
+        if line.len() + take > AUTH_MAX {
+            return Err(AUTH_LONG.into());
+        }
+        line.extend_from_slice(&chunk[..take]);
+        r.consume(if done { take + 1 } else { take });
+        if done {
+            return Ok(line);
+        }
+    }
+}
+
+fn parse_auth(line: &[u8]) -> Option<Token> {
+    let v: Value = serde_json::from_slice(line).ok()?;
     Token::from_hex(v.get(AUTH_KEY)?.as_str()?)
+}
+
+/// Authenticates one connection: peer pinned at accept, process tree decided before the token
+/// is read, token matched against that tree, all within one deadline. The session it grants.
+fn admit(
+    shared: &Shared,
+    id: u64,
+    p: &Peer,
+    reader: &mut BufReader<UnixStream>,
+) -> Result<(usize, Role), String> {
+    let deadline = Instant::now() + shared.auth_timeout;
+    let tree = shared.classify(p, deadline)?;
+    let tree_id = match &tree {
+        Tree::Worker(k) => *k,
+        Tree::Leader(_) => LEADER_TREE,
+    };
+    if !shared.take_tree_slot(id, tree_id) {
+        return Err(LIMIT.into());
+    }
+    let line = read_auth_line(reader, deadline)?;
+    let token = parse_auth(&line).ok_or_else(|| AUTH_BAD.to_string())?;
+    shared.grant_for(p, &tree, &token)
 }
 
 fn serve(shared: &Shared, stream: UnixStream) {
     let Ok(cred) = peer::peer_cred(&stream) else {
         return;
     };
-    let Ok(read_half) = stream.try_clone() else {
+    let (Ok(read_half), Ok(tracked)) = (stream.try_clone(), stream.try_clone()) else {
         return;
     };
     let mut writer = stream;
     let mut reader = BufReader::new(read_half);
-    if writer.set_read_timeout(Some(AUTH_TIMEOUT)).is_err() {
-        return;
-    }
-    let granted = match read_auth(&mut reader) {
-        Some(t) => match shared.authorize(&t, cred) {
-            Ok(role) => Ok((t, role)),
-            Err(r) => Err(r.to_string()),
-        },
-        None => Err("malformed or missing token".to_string()),
+    let id = shared.next_conn.fetch_add(1, Ordering::SeqCst);
+    lock(&shared.live).push(Live {
+        id,
+        stream: tracked,
+        tree: None,
+        grant: None,
+    });
+    let admitted = match Peer::pin(cred, shared.procs.as_ref()) {
+        Some(p) => admit(shared, id, &p, &mut reader),
+        None => Err(Refusal::Reused.to_string()),
     };
-    let (token, role) = match granted {
-        Ok(granted) => granted,
+    let (key, role) = match admitted {
+        Ok(a) => a,
         Err(reason) => {
+            let _ = writer.set_write_timeout(Some(Duration::from_millis(100)));
             let _ = mcp_proto::write_frame(&mut writer, &auth_reply(false));
+            let _ = writer.shutdown(std::net::Shutdown::Both);
+            shared.forget(id);
             shared.emit(ServerEvent::Refused {
                 pid: cred.pid,
                 reason,
@@ -576,57 +759,64 @@ fn serve(shared: &Shared, stream: UnixStream) {
             return;
         }
     };
-    if mcp_proto::write_frame(&mut writer, &auth_reply(true)).is_err()
-        || writer.set_read_timeout(None).is_err()
+    shared.set_grant(id, key);
+    if mcp_proto::write_frame(&mut writer, &auth_reply(true)).is_ok()
+        && writer.set_read_timeout(None).is_ok()
     {
-        return;
+        shared.emit(ServerEvent::Connected {
+            pid: cred.pid,
+            role: role.clone(),
+        });
+        session_loop(shared, key, role, cred.pid, &mut reader, &mut writer);
     }
-    let id = shared.next_conn.fetch_add(1, Ordering::SeqCst);
-    if let Ok(c) = writer.try_clone() {
-        lock(&shared.live).push((id, c));
-    }
-    shared.emit(ServerEvent::Connected {
-        pid: cred.pid,
-        role: role.clone(),
-    });
+    let _ = writer.shutdown(std::net::Shutdown::Both);
+    shared.forget(id);
+    shared.emit(ServerEvent::Closed { pid: cred.pid });
+}
+
+fn session_loop(
+    shared: &Shared,
+    key: usize,
+    role: Role,
+    pid: u32,
+    reader: &mut BufReader<UnixStream>,
+    writer: &mut UnixStream,
+) {
     let handler = ConnHandler {
         shared,
         ctx: CallCtx {
             role,
-            peer_pid: cred.pid,
+            peer_pid: pid,
         },
     };
     let mut session = mcp_proto::Session::default();
     loop {
-        let frame = match mcp_proto::read_frame(&mut reader) {
+        let frame = match mcp_proto::read_frame(reader) {
             Ok(Some(f)) => f,
-            Ok(None) | Err(FrameError::Io(_)) => break,
+            Ok(None) | Err(FrameError::Io(_)) => return,
             Err(FrameError::TooLarge) => {
                 let e = mcp_proto::error(
                     Value::Null,
                     mcp_proto::INVALID_REQUEST,
                     "frame exceeds 1 MiB",
                 );
-                let _ = mcp_proto::write_frame(&mut writer, &e);
-                break;
+                let _ = mcp_proto::write_frame(writer, &e);
+                return;
             }
         };
-        if !shared.token_live(&token) {
-            break;
+        if !shared.session_live(key) {
+            return;
         }
         let reply = match mcp_proto::parse(&frame) {
             Ok(msg) => session.handle(msg, &handler),
             Err(e) => Some(e),
         };
         if let Some(r) = reply
-            && mcp_proto::write_frame(&mut writer, &r).is_err()
+            && mcp_proto::write_frame(writer, &r).is_err()
         {
-            break;
+            return;
         }
     }
-    let _ = writer.shutdown(std::net::Shutdown::Both);
-    lock(&shared.live).retain(|(i, _)| *i != id);
-    shared.emit(ServerEvent::Closed { pid: cred.pid });
 }
 
 struct ConnHandler<'a> {
@@ -662,18 +852,64 @@ impl Handler for ConnHandler<'_> {
             self.ctx.clone(),
             args,
             self.shared.call_limit,
+            &self.shared.running,
         ))
     }
 }
 
+/// Takes one running-call slot of `name` until dropped.
+struct CallSlot {
+    running: Arc<Mutex<HashMap<String, usize>>>,
+    name: String,
+}
+
+impl CallSlot {
+    /// `None` when the tool already has [`MAX_RUNNING_PER_TOOL`] calls running or all tools
+    /// together [`MAX_RUNNING`].
+    fn take(running: &Arc<Mutex<HashMap<String, usize>>>, name: &str) -> Option<CallSlot> {
+        let mut r = lock(running);
+        let total: usize = r.values().sum();
+        let mine = r.entry(name.to_string()).or_default();
+        if *mine >= MAX_RUNNING_PER_TOOL || total >= MAX_RUNNING {
+            return None;
+        }
+        *mine += 1;
+        Some(CallSlot {
+            running: running.clone(),
+            name: name.to_string(),
+        })
+    }
+}
+
+impl Drop for CallSlot {
+    fn drop(&mut self) {
+        if let Some(n) = lock(&self.running).get_mut(&self.name) {
+            *n = n.saturating_sub(1);
+        }
+    }
+}
+
 /// Runs one call on its own thread; the result comes back over a channel, or a time-out result
-/// after `limit` (the thread is left to finish and its late result is dropped).
-fn run_bounded(tool: Arc<dyn Tool>, ctx: CallCtx, args: Value, limit: Duration) -> ToolResult {
+/// after `limit`. A timed-out thread keeps its slot until it ends, so a tool that hangs gets no
+/// new threads past [`MAX_RUNNING_PER_TOOL`].
+fn run_bounded(
+    tool: Arc<dyn Tool>,
+    ctx: CallCtx,
+    args: Value,
+    limit: Duration,
+    running: &Arc<Mutex<HashMap<String, usize>>>,
+) -> ToolResult {
     let name = tool.spec().name;
+    let Some(slot) = CallSlot::take(running, &name) else {
+        return ToolResult::err(format!(
+            "{name}: earlier calls are still running; try again later"
+        ));
+    };
     let (tx, rx) = mpsc::channel();
     let spawned = thread::Builder::new()
         .name("vr-mcp-call".into())
         .spawn(move || {
+            let _slot = slot;
             let _ = tx.send(tool.call(&ctx, args));
         });
     if spawned.is_err() {
@@ -726,7 +962,7 @@ pub fn bridge(
 ) -> Result<(), BridgeError> {
     let stream = UnixStream::connect(socket)?;
     let mut write_half = stream.try_clone()?;
-    stream.set_read_timeout(Some(AUTH_TIMEOUT + BIND_WAIT))?;
+    stream.set_read_timeout(Some(AUTH_TIMEOUT + Duration::from_secs(1)))?;
     let mut reader = BufReader::new(stream);
     mcp_proto::write_frame(&mut write_half, &json!({ AUTH_KEY: token.hex() }))?;
     let reply = mcp_proto::read_frame(&mut reader)
@@ -871,11 +1107,17 @@ mod tests {
     }
 
     fn start() -> Fixture {
+        start_with(AUTH_TIMEOUT, Arc::new(LiveProcs))
+    }
+
+    fn start_with(auth_timeout: Duration, procs: Arc<dyn ProcTable>) -> Fixture {
         let tmp = tempfile::tempdir().unwrap();
         let (tx, events) = mpsc::channel();
         let mut cfg = ServerConfig::new(tmp.path().join("run"), registry());
         cfg.events = Some(tx);
         cfg.call_limit = Duration::from_millis(300);
+        cfg.auth_timeout = auth_timeout;
+        cfg.procs = procs;
         let server = McpServer::start(cfg).unwrap();
         Fixture {
             _tmp: tmp,
@@ -890,7 +1132,8 @@ mod tests {
         s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         let mut w = s.try_clone().unwrap();
         let mut r = BufReader::new(s);
-        mcp_proto::write_frame(&mut w, &json!({ AUTH_KEY: token })).unwrap();
+        // A refused peer may be closed before its line is read.
+        let _ = mcp_proto::write_frame(&mut w, &json!({ AUTH_KEY: token }));
         let reply = next(&mut r).unwrap_or(Value::Null);
         (r, w, reply)
     }
@@ -1115,7 +1358,7 @@ mod tests {
         let other = Token::generate().unwrap();
         let (mut r, mut w, reply) = connect(f.server.socket_path(), &other.hex());
         assert_eq!(reply, json!({ AUTH_KEY: "refused" }));
-        assert_eq!(refused_reason(&f.events), "unknown token");
+        assert_eq!(refused_reason(&f.events), Refusal::WrongToken.to_string());
         // The connection is closed: no MCP after a refusal.
         let _ = mcp_proto::write_frame(
             &mut w,
@@ -1191,7 +1434,7 @@ mod tests {
         assert!(f.server.bind_root(&worker, me()));
         let (_, _, reply) = connect(f.server.socket_path(), &leader.hex());
         assert_eq!(reply, json!({ AUTH_KEY: "refused" }));
-        assert_eq!(refused_reason(&f.events), Refusal::WorkerTree.to_string());
+        assert_eq!(refused_reason(&f.events), Refusal::WrongToken.to_string());
     }
 
     #[test]
@@ -1246,6 +1489,216 @@ mod tests {
         );
         let h = ToolResult::handle("h-1", "running");
         assert_eq!(h.to_json()["structuredContent"]["handle"], "h-1");
+    }
+
+    /// /proc of this machine, except that this process's start time can be changed: what pid
+    /// reuse looks like to the server.
+    struct Reusable {
+        reused: AtomicBool,
+        reads_of_me: AtomicUsize,
+    }
+
+    impl ProcTable for Reusable {
+        fn stat(&self, pid: u32) -> Option<peer::ProcStat> {
+            let mut st = LiveProcs.stat(pid)?;
+            if pid == me() {
+                self.reads_of_me.fetch_add(1, Ordering::SeqCst);
+                if self.reused.load(Ordering::SeqCst) {
+                    st.start += 1;
+                }
+            }
+            Some(st)
+        }
+    }
+
+    /// A raw connection that sends nothing yet.
+    fn raw(path: &Path) -> (BufReader<UnixStream>, UnixStream) {
+        let s = UnixStream::connect(path).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let w = s.try_clone().unwrap();
+        (BufReader::new(s), w)
+    }
+
+    #[test]
+    fn worker_tree_client_replaying_the_leader_token_is_refused() {
+        let f = start();
+        // The leader tree is a separate process; this test process is the worker's tree.
+        let mut leader_root = Command::new("sleep").arg("30").spawn().unwrap();
+        let leader = f.server.issue(Role::Leader).unwrap();
+        let worker = f
+            .server
+            .issue(Role::Worker {
+                task_id: "P2-6".into(),
+                worktree: PathBuf::from("/w"),
+            })
+            .unwrap();
+        assert!(f.server.bind_root(&leader, leader_root.id()));
+        assert!(f.server.bind_root(&worker, me()));
+        let (_, _, replayed) = connect(f.server.socket_path(), &leader.hex());
+        let reason = refused_reason(&f.events);
+        let (_, _, own) = connect(f.server.socket_path(), &worker.hex());
+        leader_root.kill().unwrap();
+        leader_root.wait().unwrap();
+        assert_eq!(replayed, json!({ AUTH_KEY: "refused" }));
+        assert_eq!(reason, Refusal::WrongToken.to_string());
+        assert_eq!(own, json!({ AUTH_KEY: "ok" }));
+    }
+
+    #[test]
+    fn pid_reuse_between_connect_and_token_is_refused() {
+        let procs = Arc::new(Reusable {
+            reused: AtomicBool::new(false),
+            reads_of_me: AtomicUsize::new(0),
+        });
+        let f = start_with(AUTH_TIMEOUT, procs.clone());
+        let token = f.server.issue(Role::Leader).unwrap();
+        assert!(f.server.bind_root(&token, me()));
+        let before = procs.reads_of_me.load(Ordering::SeqCst);
+        let (mut r, mut w) = raw(f.server.socket_path());
+        // Wait until the server pinned the peer at accept, then "reuse" the pid.
+        let t0 = Instant::now();
+        while procs.reads_of_me.load(Ordering::SeqCst) == before {
+            assert!(t0.elapsed() < Duration::from_secs(5), "never pinned");
+            thread::sleep(Duration::from_millis(5));
+        }
+        procs.reused.store(true, Ordering::SeqCst);
+        mcp_proto::write_frame(&mut w, &json!({ AUTH_KEY: token.hex() })).unwrap();
+        assert_eq!(next(&mut r), Some(json!({ AUTH_KEY: "refused" })));
+        assert_eq!(refused_reason(&f.events), Refusal::Reused.to_string());
+    }
+
+    #[test]
+    fn auth_has_one_deadline_not_reset_by_each_byte() {
+        let f = start_with(Duration::from_millis(500), Arc::new(LiveProcs));
+        let token = f.server.issue(Role::Leader).unwrap();
+        assert!(f.server.bind_root(&token, me()));
+        let (mut r, mut w) = raw(f.server.socket_path());
+        let line = format!("{{\"{AUTH_KEY}\":\"{}\"}}", token.hex());
+        let t0 = Instant::now();
+        for b in line.bytes() {
+            if w.write_all(&[b]).is_err() || t0.elapsed() > Duration::from_secs(3) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        assert_eq!(refused_reason(&f.events), AUTH_LATE);
+        assert!(t0.elapsed() < Duration::from_secs(2), "{:?}", t0.elapsed());
+        assert_eq!(next(&mut r), Some(json!({ AUTH_KEY: "refused" })));
+    }
+
+    #[test]
+    fn auth_line_is_capped() {
+        let f = start();
+        let token = f.server.issue(Role::Leader).unwrap();
+        assert!(f.server.bind_root(&token, me()));
+        let (mut r, mut w) = raw(f.server.socket_path());
+        let _ = w.write_all(&vec![b'a'; AUTH_MAX + 1]);
+        assert_eq!(refused_reason(&f.events), AUTH_LONG);
+        assert_eq!(next(&mut r), Some(json!({ AUTH_KEY: "refused" })));
+    }
+
+    #[test]
+    fn one_tree_holds_at_most_its_share_of_connections() {
+        let f = start();
+        let token = f.server.issue(Role::Leader).unwrap();
+        assert!(f.server.bind_root(&token, me()));
+        // Idle connections that never send a token hold this tree's slots...
+        let idle: Vec<_> = (0..MAX_PER_TREE)
+            .map(|_| raw(f.server.socket_path()))
+            .collect();
+        let t0 = Instant::now();
+        while lock(&f.server.shared.live)
+            .iter()
+            .filter(|l| l.tree.is_some())
+            .count()
+            < MAX_PER_TREE
+        {
+            assert!(t0.elapsed() < Duration::from_secs(5));
+            thread::sleep(Duration::from_millis(5));
+        }
+        // ...so one more from the same tree is refused at once, token or not.
+        let (_, _, reply) = connect(f.server.socket_path(), &token.hex());
+        assert_eq!(reply, json!({ AUTH_KEY: "refused" }));
+        assert_eq!(refused_reason(&f.events), LIMIT);
+        drop(idle);
+    }
+
+    #[test]
+    fn foreign_connections_are_refused_at_once_without_reading_a_token() {
+        let f = start();
+        let mut leader_root = Command::new("sleep").arg("30").spawn().unwrap();
+        let token = f.server.issue(Role::Leader).unwrap();
+        assert!(f.server.bind_root(&token, leader_root.id()));
+        let t0 = Instant::now();
+        for _ in 0..(MAX_CONNECTIONS + 8) {
+            let (mut r, _w) = raw(f.server.socket_path());
+            assert_eq!(next(&mut r), Some(json!({ AUTH_KEY: "refused" })));
+        }
+        leader_root.kill().unwrap();
+        leader_root.wait().unwrap();
+        assert!(t0.elapsed() < Duration::from_secs(5));
+        assert_eq!(refused_reason(&f.events), Refusal::ForeignTree.to_string());
+    }
+
+    #[test]
+    fn revoke_closes_open_connections_now() {
+        let f = start();
+        let token = f.server.issue(Role::Leader).unwrap();
+        assert!(f.server.bind_root(&token, me()));
+        let (mut r, mut w, reply) = connect(f.server.socket_path(), &token.hex());
+        assert_eq!(reply, json!({ AUTH_KEY: "ok" }));
+        init(&mut r, &mut w);
+        let t0 = Instant::now();
+        f.server.revoke(&token);
+        assert!(next(&mut r).is_none());
+        assert!(t0.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn drop_closes_connections_still_authenticating() {
+        let f = start();
+        let token = f.server.issue(Role::Leader).unwrap();
+        assert!(f.server.bind_root(&token, me()));
+        let (mut r, _w) = raw(f.server.socket_path());
+        let t0 = Instant::now();
+        while lock(&f.server.shared.live).is_empty() {
+            assert!(t0.elapsed() < Duration::from_secs(5));
+            thread::sleep(Duration::from_millis(5));
+        }
+        drop(f.server);
+        assert!(next(&mut r).is_none());
+        assert!(t0.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn a_hanging_tool_gets_no_new_threads_past_its_cap() {
+        let f = start();
+        let token = f.server.issue(Role::Leader).unwrap();
+        assert!(f.server.bind_root(&token, me()));
+        let (mut r, mut w, _) = connect(f.server.socket_path(), &token.hex());
+        init(&mut r, &mut w);
+        // Each call times out after 300 ms while its thread sleeps on for 2 s.
+        for id in 0..MAX_RUNNING_PER_TOOL as i64 {
+            let v = rpc(&mut r, &mut w, id, "tools/call", json!({"name": "slow"}));
+            let text = v["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            assert!(text.contains("did not finish"), "{text}");
+        }
+        let v = rpc(&mut r, &mut w, 9, "tools/call", json!({"name": "slow"}));
+        assert_eq!(v["result"]["isError"], true);
+        let text = v["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("still running"), "{text}");
+        // Other tools are not held back.
+        let v = rpc(
+            &mut r,
+            &mut w,
+            10,
+            "tools/call",
+            json!({"name": "echo", "arguments": {"text": "x"}}),
+        );
+        assert_eq!(v["result"]["isError"], false);
     }
 
     #[test]

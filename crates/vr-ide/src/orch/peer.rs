@@ -2,10 +2,12 @@
 //! "Control channel" M1).
 //!
 //! A token alone is not enough: on accept the server reads the peer's pid and uid with
-//! SO_PEERCRED and walks `/proc/<pid>/stat` parent links up to the [`Root`] vr-ide spawned for
-//! that token (the leader's PTY child, or one worker). A token presented from any other tree is
-//! refused, so a worker that reads the leader's `--mcp-config` and replays its token gets
-//! nothing. Linux only, like the rest of the orchestrator; local only (SEC-O13).
+//! SO_PEERCRED, pins the pid by its start time ([`Peer`]) and walks `/proc/<pid>/stat` parent
+//! links up to the [`Root`]s vr-ide spawned (the leader's PTY child, the workers). The tree
+//! decides the session before any token is read ([`classify`]); the token must then be that
+//! session's. A worker that reads the leader's `--mcp-config` and replays its token gets
+//! nothing, and a pid reused after connect is caught by the start time. Linux only, like the
+//! rest of the orchestrator; local only (SEC-O13).
 
 use std::io;
 use std::os::fd::AsFd;
@@ -134,67 +136,146 @@ pub fn in_tree(procs: &dyn ProcTable, pid: u32, root: Root) -> bool {
     false
 }
 
-/// Why a connection was refused; the text is for the log and the refused client.
+/// A connected peer, pinned when it was accepted: the pid and uid of SO_PEERCRED plus the
+/// start time read right then. Every later decision re-checks the start time, so a process
+/// that later takes over the pid (pid reuse) is not taken for the peer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Peer {
+    pub pid: u32,
+    pub uid: u32,
+    pub start: u64,
+}
+
+impl Peer {
+    /// `None` when the peer is already gone.
+    pub fn pin(cred: PeerCred, procs: &dyn ProcTable) -> Option<Peer> {
+        procs.stat(cred.pid).map(|s| Peer {
+            pid: cred.pid,
+            uid: cred.uid,
+            start: s.start,
+        })
+    }
+
+    /// The pid still names the process that connected.
+    pub fn same_process(&self, procs: &dyn ProcTable) -> bool {
+        procs.stat(self.pid).map(|s| s.start) == Some(self.start)
+    }
+}
+
+/// The kind of session a bound root belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Leader,
+    Worker,
+}
+
+/// One session whose process is known: `key` is the caller's handle for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Bound {
+    pub key: usize,
+    pub kind: Kind,
+    pub root: Root,
+}
+
+/// The sessions a peer's process tree allows, decided before any token is read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Tree {
+    /// Inside exactly one worker's tree: only that worker's session.
+    Worker(usize),
+    /// Inside the leader's tree and no worker's: any of these leader sessions.
+    Leader(Vec<usize>),
+}
+
+impl Tree {
+    pub fn allows(&self, key: usize) -> bool {
+        match self {
+            Tree::Worker(k) => *k == key,
+            Tree::Leader(keys) => keys.contains(&key),
+        }
+    }
+}
+
+/// Why a connection was refused; the text is for the log, the client only hears "refused".
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Refusal {
     /// The peer runs as another user.
     ForeignUser,
-    /// No session has this token.
-    UnknownToken,
-    /// The token's session has no spawned process yet.
-    Unbound,
-    /// The peer is outside the process tree the token belongs to.
+    /// The pid no longer names the process that connected.
+    Reused,
+    /// The peer is inside no session's process tree.
     ForeignTree,
-    /// A process inside a worker's tree presented a token other than that worker's.
-    WorkerTree,
+    /// The peer is inside two workers' trees; neither role is safe to give.
+    Ambiguous,
+    /// The token is not the one of the session the peer's tree allows (a worker replaying the
+    /// leader token, a stale or made-up token).
+    WrongToken,
 }
 
 impl std::fmt::Display for Refusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Refusal::ForeignUser => "peer runs as another user",
-            Refusal::UnknownToken => "unknown token",
-            Refusal::Unbound => "session has no process yet",
-            Refusal::ForeignTree => "token used outside its process tree",
-            Refusal::WorkerTree => "a worker's processes may use only that worker's token",
+            Refusal::Reused => "peer process changed since connect",
+            Refusal::ForeignTree => "peer is outside every session's process tree",
+            Refusal::Ambiguous => "peer is inside two workers' trees",
+            Refusal::WrongToken => "token does not match the peer's process tree",
         })
     }
 }
 
-/// The binding check for one connection: same user, the token's session bound to a root, the
-/// peer inside that root's tree, and — for a leader token — the peer inside no worker's tree.
-pub fn check(
-    cred: PeerCred,
+/// Decides which sessions the peer's process tree allows (SEC-O5): same user; still the
+/// process that connected; a peer inside a worker's tree gets only that worker, whatever token
+/// it holds; otherwise the leader sessions whose tree holds it; otherwise nothing.
+pub fn classify(
+    peer: &Peer,
     euid: u32,
-    root: Option<Root>,
-    leader: bool,
-    worker_roots: &[Root],
+    bound: &[Bound],
     procs: &dyn ProcTable,
-) -> Result<(), Refusal> {
-    if cred.uid != euid {
+) -> Result<Tree, Refusal> {
+    if peer.uid != euid {
         return Err(Refusal::ForeignUser);
     }
-    let root = root.ok_or(Refusal::Unbound)?;
-    if !in_tree(procs, cred.pid, root) {
-        return Err(Refusal::ForeignTree);
+    if !peer.same_process(procs) {
+        return Err(Refusal::Reused);
     }
-    if leader && worker_roots.iter().any(|w| in_tree(procs, cred.pid, *w)) {
-        return Err(Refusal::WorkerTree);
+    let holding = |kind: Kind| -> Vec<usize> {
+        bound
+            .iter()
+            .filter(|b| b.kind == kind && in_tree(procs, peer.pid, b.root))
+            .map(|b| b.key)
+            .collect()
+    };
+    let workers = holding(Kind::Worker);
+    let tree = match workers.as_slice() {
+        [one] => Tree::Worker(*one),
+        [] => {
+            let leaders = holding(Kind::Leader);
+            if leaders.is_empty() {
+                return Err(Refusal::ForeignTree);
+            }
+            Tree::Leader(leaders)
+        }
+        _ => return Err(Refusal::Ambiguous),
+    };
+    // The walk read /proc again: the pid must still be the peer after it.
+    if !peer.same_process(procs) {
+        return Err(Refusal::Reused);
     }
-    Ok(())
+    Ok(tree)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::HashMap;
+    use std::sync::Mutex;
 
-    /// pid -> (ppid, start)
-    struct Fake(HashMap<u32, ProcStat>);
+    /// pid -> (ppid, start); changeable, for pid reuse.
+    struct Fake(Mutex<HashMap<u32, ProcStat>>);
 
     impl Fake {
         fn new(rows: &[(u32, u32, u64)]) -> Fake {
-            Fake(
+            Fake(Mutex::new(
                 rows.iter()
                     .map(|(pid, ppid, start)| {
                         (
@@ -206,13 +287,17 @@ mod tests {
                         )
                     })
                     .collect(),
-            )
+            ))
+        }
+
+        fn set(&self, pid: u32, ppid: u32, start: u64) {
+            self.0.lock().unwrap().insert(pid, ProcStat { ppid, start });
         }
     }
 
     impl ProcTable for Fake {
         fn stat(&self, pid: u32) -> Option<ProcStat> {
-            self.0.get(&pid).copied()
+            self.0.lock().unwrap().get(&pid).copied()
         }
     }
 
@@ -233,18 +318,33 @@ mod tests {
         ])
     }
 
-    const LEADER: Root = Root {
-        pid: 200,
-        start: 20,
-    };
-    const WORKER: Root = Root {
-        pid: 300,
-        start: 30,
-    };
+    const LEADER_KEY: usize = 0;
+    const WORKER_KEY: usize = 1;
     const ME: u32 = 1000;
 
-    fn cred(pid: u32) -> PeerCred {
-        PeerCred { pid, uid: ME }
+    fn bound() -> Vec<Bound> {
+        vec![
+            Bound {
+                key: LEADER_KEY,
+                kind: Kind::Leader,
+                root: Root {
+                    pid: 200,
+                    start: 20,
+                },
+            },
+            Bound {
+                key: WORKER_KEY,
+                kind: Kind::Worker,
+                root: Root {
+                    pid: 300,
+                    start: 30,
+                },
+            },
+        ]
+    }
+
+    fn peer(t: &Fake, pid: u32) -> Peer {
+        Peer::pin(PeerCred { pid, uid: ME }, t).unwrap()
     }
 
     #[test]
@@ -272,77 +372,98 @@ mod tests {
         );
         assert!(LiveProcs.stat(0).is_none());
         assert!(in_tree(&LiveProcs, me, Root::of(me, &LiveProcs).unwrap()));
+        let p = Peer::pin(PeerCred { pid: me, uid: ME }, &LiveProcs).unwrap();
+        assert!(p.same_process(&LiveProcs));
     }
 
     #[test]
-    fn leader_token_works_only_from_the_leader_tree() {
+    fn the_tree_decides_the_role_before_any_token() {
         let t = table();
+        let b = bound();
         for pid in [200, 201, 202] {
             assert_eq!(
-                check(cred(pid), ME, Some(LEADER), true, &[WORKER], &t),
-                Ok(())
+                classify(&peer(&t, pid), ME, &b, &t),
+                Ok(Tree::Leader(vec![LEADER_KEY]))
             );
         }
-        // A worker replaying the leader token it read from the leader's config.
-        assert_eq!(
-            check(cred(301), ME, Some(LEADER), true, &[WORKER], &t),
-            Err(Refusal::ForeignTree)
-        );
-        // Any unrelated process, and vr-ide's own parent chain above the root.
+        // A worker's processes get only the worker session: the leader token it may have
+        // read from the leader's config does not fit `Tree::Worker`.
+        let w = classify(&peer(&t, 301), ME, &b, &t).unwrap();
+        assert_eq!(w, Tree::Worker(WORKER_KEY));
+        assert!(!w.allows(LEADER_KEY));
+        // Unrelated processes and vr-ide's own chain above the roots get nothing.
         for pid in [401, 100, 1] {
             assert_eq!(
-                check(cred(pid), ME, Some(LEADER), true, &[WORKER], &t),
+                classify(&peer(&t, pid), ME, &b, &t),
                 Err(Refusal::ForeignTree)
             );
         }
     }
 
     #[test]
-    fn worker_tree_gets_only_its_worker_role() {
-        let t = table();
+    fn a_worker_nested_in_the_leader_tree_is_still_only_a_worker() {
+        let t = Fake::new(&[(1, 0, 1), (200, 1, 20), (210, 200, 25), (211, 210, 26)]);
+        let b = vec![
+            Bound {
+                key: LEADER_KEY,
+                kind: Kind::Leader,
+                root: Root {
+                    pid: 200,
+                    start: 20,
+                },
+            },
+            Bound {
+                key: WORKER_KEY,
+                kind: Kind::Worker,
+                root: Root {
+                    pid: 210,
+                    start: 25,
+                },
+            },
+        ];
         assert_eq!(
-            check(cred(301), ME, Some(WORKER), false, &[WORKER], &t),
-            Ok(())
+            classify(&peer(&t, 211), ME, &b, &t),
+            Ok(Tree::Worker(WORKER_KEY))
         );
+        let mut two = b.clone();
+        two[0].kind = Kind::Worker;
         assert_eq!(
-            check(cred(202), ME, Some(WORKER), false, &[WORKER], &t),
-            Err(Refusal::ForeignTree)
+            classify(&peer(&t, 211), ME, &two, &t),
+            Err(Refusal::Ambiguous)
         );
-        // Even a worker started under the leader's tree cannot use the leader token.
-        let nested = Fake::new(&[(1, 0, 1), (200, 1, 20), (210, 200, 25), (211, 210, 26)]);
-        let w = Root {
-            pid: 210,
-            start: 25,
-        };
-        assert_eq!(
-            check(cred(211), ME, Some(LEADER), true, &[w], &nested),
-            Err(Refusal::WorkerTree)
-        );
-        assert_eq!(check(cred(211), ME, Some(w), false, &[w], &nested), Ok(()));
     }
 
     #[test]
-    fn reused_root_pid_foreign_user_and_unbound_are_refused() {
+    fn pid_reuse_after_connect_is_refused() {
         let t = table();
-        let stale = Root {
-            pid: 200,
-            start: 19,
-        };
+        let b = bound();
+        // A worker process 301 connects and is pinned, then exits; a leader-tree process takes
+        // pid 301 before the auth line arrives.
+        let p = peer(&t, 301);
+        t.set(301, 201, 99);
+        assert_eq!(classify(&p, ME, &b, &t), Err(Refusal::Reused));
+        // Gone entirely.
+        let q = peer(&t, 202);
+        t.0.lock().unwrap().remove(&202);
+        assert_eq!(classify(&q, ME, &b, &t), Err(Refusal::Reused));
+    }
+
+    #[test]
+    fn reused_root_pid_and_foreign_user_are_refused() {
+        let t = table();
+        let mut b = bound();
+        b[0].root.start = 19;
         assert_eq!(
-            check(cred(202), ME, Some(stale), true, &[], &t),
+            classify(&peer(&t, 202), ME, &b, &t),
             Err(Refusal::ForeignTree)
         );
-        let other = PeerCred {
-            pid: 202,
+        let other = Peer {
             uid: ME + 1,
+            ..peer(&t, 202)
         };
         assert_eq!(
-            check(other, ME, Some(LEADER), true, &[], &t),
+            classify(&other, ME, &bound(), &t),
             Err(Refusal::ForeignUser)
-        );
-        assert_eq!(
-            check(cred(202), ME, None, true, &[], &t),
-            Err(Refusal::Unbound)
         );
     }
 
