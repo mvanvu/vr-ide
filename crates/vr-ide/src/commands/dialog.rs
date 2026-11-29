@@ -6,34 +6,33 @@ use std::path::PathBuf;
 use crate::app::{App, Dialog};
 use crate::ui::dialog::{DialogWidget, Outcome};
 
-/// A document a dialog is about. Tabs can close or move while the dialog is open, so it is
-/// found again by path (index first, as a fast path).
+/// A document a dialog or a late job answer is about. Tabs can close or move meanwhile, so it
+/// is found again by the document's id (index first, as a fast path): a path or an index alone
+/// can name another tab by then (a new untitled tab at the same index).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DocRef {
     pub index: usize,
     pub path: Option<PathBuf>,
+    pub id: u64,
 }
 
 impl DocRef {
     pub fn of(app: &App, index: usize) -> DocRef {
+        let doc = app.docs.get(index);
         DocRef {
             index,
-            path: app.docs.get(index).and_then(|d| d.path.clone()),
+            path: doc.and_then(|d| d.path.clone()),
+            // 0 is never a document's id: a ref to no tab finds none.
+            id: doc.map_or(0, vr_core::Document::id),
         }
     }
 
     /// Current index of the document, if it is still open.
     pub fn find(&self, app: &App) -> Option<usize> {
-        if app
-            .docs
-            .get(self.index)
-            .is_some_and(|d| d.path == self.path)
-        {
+        if app.docs.get(self.index).is_some_and(|d| d.id() == self.id) {
             return Some(self.index);
         }
-        self.path
-            .as_ref()
-            .and_then(|p| app.docs.iter().position(|d| d.path.as_ref() == Some(p)))
+        app.docs.iter().position(|d| d.id() == self.id)
     }
 }
 

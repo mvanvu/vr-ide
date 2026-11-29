@@ -628,3 +628,316 @@ fn remote_file_explorer_operations_never_wait_on_a_hung_link() {
     assert!(!fx.remote.join("a.txt").exists());
     assert!(!fx.local.join("made").exists());
 }
+
+// ---- fix round 1: late answers, per-file order, tab identity ----------------------------------
+
+fn index_of(app: &App, p: &Path) -> usize {
+    app.docs
+        .iter()
+        .position(|d| d.path.as_deref() == Some(p))
+        .expect("a tab on the path")
+}
+
+/// An untitled tab holding `s`, made active (as `/keys` makes one).
+fn untitled(app: &mut App, s: &str) {
+    let mut doc = vr_core::Document::untitled();
+    doc.buffer.insert_text(s);
+    app.docs.push(doc);
+    app.views.push(crate::app::View {
+        follow_cursor: true,
+        ..Default::default()
+    });
+    app.set_active(app.docs.len() - 1);
+}
+
+/// Waits (without applying anything) until `n` workers answered.
+fn answered(app: &mut App, n: usize) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while crate::place_jobs::answered(app) < n {
+        if Instant::now() > deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    true
+}
+
+#[test]
+fn remote_file_late_close_save_keeps_a_tab_typed_into_meanwhile() {
+    let (mut app, fx) = window(&[], &[("a.txt", b"a\n")]);
+    open(&mut app, &fx.local.join("a.txt"));
+    append(&mut app, "b\n");
+    fx.handle.cut();
+    app.run_command("file.close", CmdArgs::None);
+    answer(&mut app, Outcome::Chosen(0));
+    assert_eq!(app.docs.len(), 1, "the save is still on its way");
+    append(&mut app, "c\n");
+    fx.handle.heal();
+    assert!(settle(&mut app, 10, |a| crate::place_jobs::pending(a) == 0));
+    assert_eq!(fs::read(fx.remote.join("a.txt")).unwrap(), b"a\nb\n");
+    assert_eq!(
+        app.docs.len(),
+        1,
+        "closed with unsaved text: {}",
+        notices(&app)
+    );
+    assert_eq!(text(&app), "a\nb\nc\n");
+    assert!(app.active_doc().unwrap().is_modified());
+    assert!(notices(&app).contains("typed while"), "{}", notices(&app));
+}
+
+#[test]
+fn remote_file_late_save_as_keeps_another_tab_on_the_target_typed_into_meanwhile() {
+    let (mut app, fx) = window(&[], &[("a.txt", b"a\n"), ("x.txt", b"x\n")]);
+    let x = fx.local.join("x.txt");
+    open(&mut app, &x);
+    open(&mut app, &fx.local.join("a.txt"));
+    append(&mut app, "b\n");
+    app.run_command("file.save_as", CmdArgs::None);
+    answer(&mut app, Outcome::Submitted("x.txt".into()));
+    assert_eq!(confirm(&app).0, "Replace File");
+    fx.handle.cut();
+    answer(&mut app, Outcome::Chosen(0));
+    // The x.txt tab, unmodified when the save was asked, is typed into while it runs.
+    let xi = index_of(&app, &x);
+    app.set_active(xi);
+    append(&mut app, "mine\n");
+    fx.handle.heal();
+    assert!(settle(&mut app, 10, |a| crate::place_jobs::pending(a) == 0));
+    assert_eq!(fs::read(fx.remote.join("x.txt")).unwrap(), b"a\nb\n");
+    let kept: Vec<_> = app
+        .docs
+        .iter()
+        .filter(|d| d.path.as_deref() == Some(x.as_path()))
+        .collect();
+    assert_eq!(kept.len(), 2, "{}", notices(&app));
+    let edited = kept
+        .iter()
+        .find(|d| d.is_modified())
+        .expect("the edited tab");
+    assert_eq!(edited.buffer.text().to_string(), "x\nmine\n");
+    assert_eq!(edited.disk_state, DiskState::ChangedOnDisk);
+    assert!(
+        notices(&app).contains("edited while the save ran"),
+        "{}",
+        notices(&app)
+    );
+}
+
+#[test]
+fn remote_file_late_delete_keeps_a_tab_typed_into_meanwhile() {
+    let (mut app, fx) = window(&[], &[("a.txt", b"a\n")]);
+    open(&mut app, &fx.local.join("a.txt"));
+    crate::commands::explorer::ensure_loaded(&mut app);
+    fx.handle.cut();
+    crate::commands::explorer::answer_trash(&mut app, &[fx.local.join("a.txt")]);
+    append(&mut app, "typed\n");
+    fx.handle.heal();
+    assert!(settle(&mut app, 10, |a| crate::place_jobs::pending(a) == 0));
+    assert!(!fx.remote.join("a.txt").exists());
+    assert_eq!(app.docs.len(), 1, "{}", notices(&app));
+    assert_eq!(text(&app), "a\ntyped\n");
+    assert_eq!(
+        app.active_doc().unwrap().disk_state,
+        DiskState::DeletedOnDisk
+    );
+    assert!(
+        notices(&app).contains("edited while the delete ran"),
+        "{}",
+        notices(&app)
+    );
+}
+
+/// A background read of the new server version answers, but before its answer is applied the
+/// tab is typed into and saved: the save waits for that answer, the read is not taken (typed
+/// into), so the save asks instead of writing over the version nobody saw (SEC-R14, AC-R8).
+#[test]
+fn remote_file_save_waits_for_a_read_on_the_same_file_and_asks() {
+    let (mut app, fx) = window(&[], &[("a.txt", b"one\n")]);
+    let a = fx.local.join("a.txt");
+    open(&mut app, &a);
+    fx.handle.cut();
+    fs::write(fx.remote.join("a.txt"), "two\n").unwrap();
+    crate::place_jobs::recheck_remote(&mut app, &a, false);
+    assert_eq!(crate::place_jobs::pending(&app), 1);
+    append(&mut app, "mine\n");
+    fx.handle.heal();
+    // The read of "two\n" is done (RemoteFs now expects it); its answer is not applied yet.
+    assert!(answered(&mut app, 1));
+    app.run_command("file.save", CmdArgs::None);
+    assert_eq!(fs::read(fx.remote.join("a.txt")).unwrap(), b"two\n");
+    assert!(
+        settle(&mut app, 10, |a| a.dialog.is_some()),
+        "{}",
+        notices(&app)
+    );
+    assert_eq!(fs::read(fx.remote.join("a.txt")).unwrap(), b"two\n");
+    // The read was not taken: first the question about the change, then the save asks.
+    assert!(matches!(
+        &app.dialog.as_ref().unwrap().action,
+        DialogAction::RemoteChange { on_save: false, .. }
+    ));
+    answer(&mut app, Outcome::Chosen(1));
+    assert!(
+        settle(&mut app, 10, |a| a.dialog.is_some()),
+        "{}",
+        notices(&app)
+    );
+    assert!(matches!(
+        &app.dialog.as_ref().unwrap().action,
+        DialogAction::RemoteChange { on_save: true, .. }
+    ));
+    assert_eq!(fs::read(fx.remote.join("a.txt")).unwrap(), b"two\n");
+    assert_eq!(text(&app), "one\nmine\n");
+    // A later check finds the file "in sync" with the read nobody took: the mark stays, and a
+    // save still asks.
+    answer(&mut app, Outcome::Chosen(2));
+    crate::place_jobs::recheck_remote(&mut app, &a, true);
+    assert!(settle(&mut app, 5, |a| crate::place_jobs::pending(a) == 0));
+    assert_eq!(
+        app.active_doc().unwrap().disk_state,
+        DiskState::ChangedOnDisk
+    );
+    app.run_command("file.save", CmdArgs::None);
+    assert!(settle(&mut app, 5, |a| a.dialog.is_some()));
+    assert_eq!(fs::read(fx.remote.join("a.txt")).unwrap(), b"two\n");
+}
+
+#[test]
+fn remote_file_two_saves_of_one_file_run_in_order_without_a_false_conflict() {
+    let (mut app, fx) = window(&[], &[("a.txt", b"a\n")]);
+    open(&mut app, &fx.local.join("a.txt"));
+    append(&mut app, "b\n");
+    fx.handle.cut();
+    app.run_command("file.save", CmdArgs::None);
+    append(&mut app, "c\n");
+    app.run_command("file.save", CmdArgs::None);
+    assert_eq!(crate::place_jobs::pending(&app), 2);
+    assert!(notices(&app).contains("waits for the earlier server call"));
+    fx.handle.heal();
+    assert!(settle(&mut app, 10, |a| crate::place_jobs::pending(a) == 0));
+    assert!(app.dialog.is_none(), "a false conflict: {}", notices(&app));
+    assert_eq!(fs::read(fx.remote.join("a.txt")).unwrap(), b"a\nb\nc\n");
+    assert!(!app.active_doc().unwrap().is_modified());
+}
+
+/// A late answer for a closed untitled tab never lands on the new untitled tab at its index.
+#[test]
+fn remote_file_late_save_as_never_lands_on_another_tab_at_the_same_index() {
+    let (mut app, fx) = window(&[], &[]);
+    untitled(&mut app, "A");
+    fx.handle.cut();
+    app.run_command("file.save_as", CmdArgs::None);
+    answer(&mut app, Outcome::Submitted("x.txt".into()));
+    assert!(app.dialog.is_none());
+    // Closed (Discard) and a new untitled tab at the same index, same revision.
+    app.run_command("file.close", CmdArgs::None);
+    answer(&mut app, Outcome::Chosen(1));
+    assert!(app.docs.is_empty());
+    untitled(&mut app, "B");
+    fx.handle.heal();
+    assert!(settle(&mut app, 10, |a| crate::place_jobs::pending(a) == 0));
+    let b = app.active_doc().unwrap();
+    assert_eq!(b.path, None, "{}", notices(&app));
+    assert!(b.is_modified());
+    assert!(!fx.remote.join("x.txt").exists());
+}
+
+#[test]
+fn remote_file_server_change_under_a_modified_tab_asks_the_remote_question() {
+    let (mut app, fx) = window(&[("a.txt", b"decoy\n")], &[("a.txt", b"one\n")]);
+    open(&mut app, &fx.local.join("a.txt"));
+    append(&mut app, "mine\n");
+    fs::write(fx.remote.join("a.txt"), "two\n").unwrap();
+    assert!(
+        settle(&mut app, 10, |a| a.dialog.is_some()),
+        "{}",
+        notices(&app)
+    );
+    let (title, message, buttons, _) = confirm(&app);
+    assert_eq!(title, "File Changed on Disk");
+    assert!(!message.contains("not a local"), "{message}");
+    assert_eq!(buttons, ["Reload", "Keep mine"]);
+    assert!(matches!(
+        &app.dialog.as_ref().unwrap().action,
+        DialogAction::RemoteChange {
+            on_save: false,
+            seen: Some(_),
+            ..
+        }
+    ));
+    assert_eq!(text(&app), "one\nmine\n");
+}
+
+#[test]
+fn remote_file_late_open_never_lands_in_the_next_workspace() {
+    let (mut app, fx) = window(&[], &[("a.txt", b"a\n")]);
+    let other = tempfile::tempdir().unwrap();
+    fx.handle.cut();
+    open(&mut app, &fx.local.join("a.txt"));
+    assert_eq!(crate::place_jobs::pending(&app), 1);
+    app.open_workspace_closing_sessions(crate::workspace::Workspace::single(
+        other.path().canonicalize().unwrap(),
+    ));
+    assert_eq!(crate::place_jobs::pending(&app), 0);
+    fx.handle.heal();
+    settle(&mut app, 1, |_| false);
+    assert!(app.docs.is_empty());
+}
+
+/// An untitled tab saved under a new name never touches what is known of a real file named as
+/// the old shadow (`.vr-untitled`): that file's next save is not a false conflict.
+#[test]
+fn remote_file_untitled_save_as_leaves_other_files_versions_alone() {
+    let (mut app, fx) = window(&[], &[(".vr-untitled", b"real\n")]);
+    let real = fx.local.join(".vr-untitled");
+    open(&mut app, &real);
+    untitled(&mut app, "new\n");
+    app.run_command("file.save_as", CmdArgs::None);
+    answer(&mut app, Outcome::Submitted("n.txt".into()));
+    assert_eq!(fs::read(fx.remote.join("n.txt")).unwrap(), b"new\n");
+    let ri = index_of(&app, &real);
+    app.set_active(ri);
+    append(&mut app, "more\n");
+    app.run_command("file.save", CmdArgs::None);
+    assert!(app.dialog.is_none(), "{}", notices(&app));
+    assert_eq!(
+        fs::read(fx.remote.join(".vr-untitled")).unwrap(),
+        b"real\nmore\n"
+    );
+}
+
+#[test]
+fn remote_file_quit_save_all_with_a_slow_save_stays_open_and_modified() {
+    let (mut app, fx) = window(&[], &[("a.txt", b"a\n")]);
+    open(&mut app, &fx.local.join("a.txt"));
+    append(&mut app, "b\n");
+    fx.handle.cut();
+    app.run_command("app.quit", CmdArgs::None);
+    answer(&mut app, Outcome::Chosen(0));
+    assert!(!app.quit);
+    assert!(app.active_doc().unwrap().is_modified());
+    fx.handle.heal();
+    assert!(settle(&mut app, 10, |a| crate::place_jobs::pending(a) == 0));
+    assert!(!app.quit);
+}
+
+#[test]
+fn remote_file_link_prompt_in_vietnamese_at_80x24() {
+    use ratatui::{Terminal, backend::TestBackend};
+    let (mut app, fx) = window(&[], &[]);
+    app.settings.language = crate::i18n::Lang::Vi;
+    let outside = fx.remote.parent().unwrap().join("outside.txt");
+    fs::write(&outside, "secret\n").unwrap();
+    std::os::unix::fs::symlink("../outside.txt", fx.remote.join("k")).unwrap();
+    open(&mut app, &fx.local.join("k"));
+    assert!(app.dialog.is_some(), "{}", notices(&app));
+    let mut t = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    t.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+    let screen = format!("{}", t.backend())
+        .replace(fx.local.parent().unwrap().to_str().unwrap(), "<tmp>")
+        .replace(app.remote().unwrap().info().host.as_str(), "<host>");
+    assert!(screen.contains("Liên kết ra ngoài"), "{screen}");
+    assert!(screen.contains("Hủy") || screen.contains("Huỷ"), "{screen}");
+    insta::assert_snapshot!("remote_file_link_prompt_vi_80x24", screen);
+}

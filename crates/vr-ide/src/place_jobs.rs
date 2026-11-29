@@ -82,19 +82,85 @@ where
     }
 }
 
+/// Where a job stands.
+enum Step {
+    /// Its worker runs (or its answer waits to be applied).
+    Running(Box<dyn Pending>),
+    /// Not started: it waits for the earlier jobs on its paths ([`defer`]).
+    Queued(Box<dyn FnOnce(&mut App)>),
+}
+
 /// A place job whose answer has not been applied yet.
 pub struct PlaceJob {
     /// For the notices ("Open a.txt").
     what: String,
-    job: Box<dyn Pending>,
+    /// The server files it reads or writes. A later job on one of them starts only after this
+    /// one's answer was applied: the reads, checks and saves of one file run one at a time, in
+    /// the order they were asked, so a read never moves the version a save expects under it
+    /// (SEC-R14) and two saves of one file never race.
+    keys: Vec<PathBuf>,
+    step: Step,
 }
 
 impl std::fmt::Debug for PlaceJob {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PlaceJob")
             .field("what", &self.what)
+            .field("keys", &self.keys)
             .finish()
     }
+}
+
+impl PlaceJob {
+    fn shares(&self, keys: &[PathBuf]) -> bool {
+        self.keys.iter().any(|k| keys.contains(k))
+    }
+}
+
+/// The jobs of a window not applied yet, oldest first.
+#[derive(Debug, Default)]
+pub struct PlaceJobs {
+    list: Vec<PlaceJob>,
+    /// While [`drain`] applies the job that stood at `.0`, with the list `.1` long once it was
+    /// taken out: the jobs that answer starts take its place, so only the jobs before `.0` and
+    /// those it started already come first.
+    applying: Option<(usize, usize)>,
+}
+
+impl PlaceJobs {
+    /// Drops every job not applied yet (the workspace changed: their answers are about files
+    /// of the folder left). Workers still running end on their own; nobody takes their answer.
+    pub fn clear(&mut self) {
+        self.list.clear();
+        self.applying = None;
+    }
+}
+
+/// Whether a job on one of `keys` that comes before a new one has not been applied yet.
+fn blocked(app: &App, keys: &[PathBuf]) -> bool {
+    let jobs = &app.place_jobs;
+    match jobs.applying {
+        Some((at, len)) => {
+            let at = at.min(jobs.list.len());
+            let len = len.clamp(at, jobs.list.len());
+            jobs.list[..at]
+                .iter()
+                .chain(&jobs.list[len..])
+                .any(|j| j.shares(keys))
+        }
+        None => jobs.list.iter().any(|j| j.shares(keys)),
+    }
+}
+
+/// Queues `start` behind the jobs on `keys`; [`drain`] calls it once their answers are applied.
+fn defer(app: &mut App, what: String, keys: Vec<PathBuf>, start: impl FnOnce(&mut App) + 'static) {
+    app.info(app.tf("rfile.queued", &[("what", &what)]));
+    app.place_jobs.list.push(PlaceJob {
+        what,
+        keys,
+        step: Step::Queued(Box::new(start)),
+    });
+    app.dirty = true;
 }
 
 /// Runs `work` and gives its result to `then`. Local window: both at once. Remote window: `work`
@@ -102,6 +168,22 @@ impl std::fmt::Debug for PlaceJob {
 /// `then` runs later from [`drain`] (with [`When::Late`]).
 pub fn run<T, R>(
     app: &mut App,
+    what: String,
+    work: impl FnOnce() -> T + Send + 'static,
+    then: impl FnOnce(&mut App, T, When) -> R + 'static,
+) -> Option<R>
+where
+    T: Send + 'static,
+    R: 'static,
+{
+    run_on(app, Vec::new(), what, work, then)
+}
+
+/// [`run`] for a job on the server files `keys`. The caller checked [`blocked`] first (and
+/// queued itself with [`defer`] when it was), so this job is the next one on those files.
+fn run_on<T, R>(
+    app: &mut App,
+    keys: Vec<PathBuf>,
     what: String,
     work: impl FnOnce() -> T + Send + 'static,
     then: impl FnOnce(&mut App, T, When) -> R + 'static,
@@ -133,13 +215,14 @@ where
         }
         Err(RecvTimeoutError::Timeout) => {
             app.info(app.tf("rfile.waiting", &[("what", &what)]));
-            app.place_jobs.push(PlaceJob {
+            app.place_jobs.list.push(PlaceJob {
                 what,
-                job: Box::new(Typed {
+                keys,
+                step: Step::Running(Box::new(Typed {
                     rx,
                     held: None,
                     then,
-                }),
+                })),
             });
             app.dirty = true;
             None
@@ -147,35 +230,73 @@ where
     }
 }
 
-/// Applies the answers of jobs that came in (event loop, through `App::tick`; never blocks).
-/// Held while a dialog, the palette or the folder picker is open.
+/// Applies the answers of jobs that came in and starts the queued jobs whose turn it is (event
+/// loop, through `App::tick`; never waits for a worker). Held while a dialog, the palette or the
+/// folder picker is open. A job waits for every earlier job that shares one of its files.
 pub fn drain(app: &mut App) {
-    if app.place_jobs.is_empty() {
-        return;
-    }
-    let jobs = std::mem::take(&mut app.place_jobs);
-    let mut kept = Vec::new();
-    for mut j in jobs {
+    let mut at = 0;
+    while at < app.place_jobs.list.len() {
         let busy = app.dialog.is_some() || app.palette.is_some() || app.folder_picker.is_some();
-        match j.job.poll() {
-            Ok(true) if !busy => {
-                j.job.apply(app);
-                app.dirty = true;
+        let jobs = &mut app.place_jobs.list;
+        let (earlier, rest) = jobs.split_at_mut(at);
+        let job = &mut rest[0];
+        let ready = if earlier.iter().any(|e| e.shares(&job.keys)) {
+            Ok(false)
+        } else {
+            match &mut job.step {
+                Step::Running(p) => p.poll(),
+                Step::Queued(_) => Ok(true),
             }
-            Ok(_) => kept.push(j),
+        };
+        match ready {
+            Ok(true) if !busy => {
+                let job = app.place_jobs.list.remove(at);
+                let len = app.place_jobs.list.len();
+                app.place_jobs.applying = Some((at, len));
+                match job.step {
+                    Step::Running(p) => p.apply(app),
+                    Step::Queued(start) => start(app),
+                }
+                app.place_jobs.applying = None;
+                app.dirty = true;
+                let jobs = &mut app.place_jobs.list;
+                if jobs.len() < len {
+                    // Cleared by the answer (workspace switch): nothing older is left.
+                    return;
+                }
+                // What the answer started takes its place, before the later jobs on its files.
+                let added: Vec<PlaceJob> = jobs.drain(len..).collect();
+                let n = added.len();
+                jobs.splice(at..at, added);
+                at += n;
+            }
+            Ok(_) => at += 1,
             Err(()) => {
-                app.error(app.tf("rfile.stopped", &[("what", &j.what)]));
+                let job = app.place_jobs.list.remove(at);
+                app.error(app.tf("rfile.stopped", &[("what", &job.what)]));
             }
         }
     }
-    // Jobs started by the answers just applied come after the older ones.
-    kept.append(&mut app.place_jobs);
-    app.place_jobs = kept;
 }
 
-/// Place jobs whose answer has not been applied yet.
+/// Place jobs whose answer has not been applied yet (queued ones included).
 pub fn pending(app: &App) -> usize {
-    app.place_jobs.len()
+    app.place_jobs.list.len()
+}
+
+/// Running jobs whose worker answered (the answer not applied yet): lets a test act between a
+/// worker's end and its answer being applied.
+#[cfg(test)]
+pub fn answered(app: &mut App) -> usize {
+    app.place_jobs
+        .list
+        .iter_mut()
+        .map(|j| match &mut j.step {
+            Step::Running(p) => p.poll() == Ok(true),
+            Step::Queued(_) => false,
+        })
+        .filter(|&ready| ready)
+        .count()
 }
 
 // ---- helpers --------------------------------------------------------------------------------------
@@ -242,12 +363,27 @@ pub fn open_remote(
     path: PathBuf,
     allow_outside: bool,
 ) -> Option<Result<(), String>> {
+    // Already open: a second read would move the version the open tab's saves expect.
+    if let Some(i) = find(app, &path) {
+        app.set_active(i);
+        return Some(Ok(()));
+    }
+    let what = app.tf("rfile.job_open", &[("name", &shown(app, &path))]);
+    let keys = vec![path.clone()];
+    if blocked(app, &keys) {
+        defer(app, what, keys, move |app| {
+            if let Some(Err(msg)) = open_remote(app, path, allow_outside) {
+                app.error(msg);
+            }
+        });
+        return None;
+    }
     let fs = app.fs();
     let max = app.settings.max_highlight_bytes;
     let p = path.clone();
-    let what = app.tf("rfile.job_open", &[("name", &shown(app, &path))]);
-    run(
+    run_on(
         app,
+        keys,
         what,
         move || fs.open_doc(&p, max, allow_outside),
         move |app, r, when| finish_open(app, &path, r, when),
@@ -260,8 +396,16 @@ fn finish_open(
     r: Result<Document, DocError>,
     when: When,
 ) -> Result<(), String> {
-    // Opened twice meanwhile: the first answer made the tab.
+    // A tab on the path appeared meanwhile. This read set the version its saves expect, so a
+    // tab that does not hold exactly these bytes asks before its next save.
     if let Some(i) = find(app, path) {
+        let tab = &app.docs[i];
+        let moved = r
+            .as_ref()
+            .is_ok_and(|d| tab.is_modified() || d.buffer.text() != tab.buffer.text());
+        if moved {
+            app.docs[i].set_disk_state(DiskState::ChangedOnDisk);
+        }
         app.set_active(i);
         return Ok(());
     }
@@ -387,11 +531,6 @@ pub fn save_remote(
         app.error(app.tf("file.no_name", &[("name", &app.t("file.untitled"))]));
         return SaveOutcome::Failed;
     };
-    // A version the user has not seen is never replaced by a plain save: the question first.
-    if doc.disk_state == DiskState::ChangedOnDisk {
-        ask_change(app, i, true, None);
-        return SaveOutcome::Prompted;
-    }
     start_save(
         app,
         SaveJob {
@@ -405,11 +544,28 @@ pub fn save_remote(
     .unwrap_or(SaveOutcome::Pending)
 }
 
-/// Runs a save job; `None` while it runs.
+/// Runs a save job; `None` while it runs or waits for an earlier job on its files (it then
+/// starts from [`drain`], deciding again with the tab as it is by then).
 fn start_save(app: &mut App, job: SaveJob) -> Option<crate::commands::file::SaveOutcome> {
     use crate::commands::file::SaveOutcome;
     let i = job.doc.find(app)?;
     let name = shown(app, &job.target);
+    let mut keys = vec![job.own.clone()];
+    if job.target != job.own {
+        keys.push(job.target.clone());
+    }
+    if blocked(app, &keys) {
+        let what = app.tf("rfile.job_save", &[("name", &name)]);
+        defer(app, what, keys, move |app| {
+            start_save(app, job);
+        });
+        return None;
+    }
+    // A version the user has not seen is never replaced by a plain save: the question first.
+    if matches!(job.how, How::Checked) && app.docs[i].disk_state == DiskState::ChangedOnDisk {
+        ask_change(app, i, true, None);
+        return Some(SaveOutcome::Prompted);
+    }
     // AC-R13: nothing is sent while the link is down; the tab stays modified.
     if !connected(app) {
         app.warn(app.tf("rfile.not_saved_disconnected", &[("name", &name)]));
@@ -434,8 +590,9 @@ fn start_save(app: &mut App, job: SaveJob) -> Option<crate::commands::file::Save
     let how = job.how;
     let what = app.tf("rfile.job_save", &[("name", &name)]);
     let (doc_ref, after) = (job.doc, job.after);
-    run(
+    run_on(
         app,
+        keys,
         what,
         move || {
             // The shadow is the document as sent; the real one stays with the UI thread.
@@ -480,24 +637,39 @@ fn finish_save(
         Ok(()) => {
             let old = app.docs[i].path.clone();
             if old.as_deref() != Some(target) {
-                // Save As: the tab takes the new path, another tab on it closes.
+                // Save As: the tab takes the new path. Another tab on it closes, unless it was
+                // edited while the save ran: then it stays, marked, and saving it asks first.
                 app.docs[i].path = Some(target.to_path_buf());
+                let mut kept = Vec::new();
                 for j in crate::commands::file::other_tabs_on(app, i, target)
                     .into_iter()
                     .rev()
                 {
-                    app.close_doc(j);
+                    if app.docs[j].is_modified() {
+                        app.docs[j].set_disk_state(DiskState::ChangedOnDisk);
+                        kept.push(name.clone());
+                    } else {
+                        app.close_doc(j);
+                    }
+                }
+                if !kept.is_empty() {
+                    app.warn(app.tf("rfile.kept_changed", &[("list", &kept.join(", "))]));
                 }
                 app.rewatch(old.as_deref(), target);
             }
-            let Some(i) = find(app, target) else {
+            let Some(i) = doc_ref.find(app) else {
                 return SaveOutcome::Saved;
             };
             app.docs[i].mark_saved_at(rev);
             crate::commands::explorer::note_written(app, target);
             app.dirty = true;
             if after == AfterSave::Close {
-                app.close_doc(i);
+                // Text typed after the bytes went out is in no file yet: the tab stays.
+                if app.docs[i].is_modified() {
+                    app.warn(app.tf("rfile.changed_while_saving", &[("name", &name)]));
+                } else {
+                    app.close_doc(i);
+                }
             }
             SaveOutcome::Saved
         }
@@ -549,12 +721,26 @@ fn ask_change(app: &mut App, i: usize, on_save: bool, error: Option<String>) {
     let Some(path) = app.docs.get(i).and_then(|d| d.path.clone()) else {
         return;
     };
-    let fs = app.fs();
-    let p = path.clone();
     let doc_ref = DocRef::of(app, i);
     let what = app.tf("rfile.job_check", &[("name", &shown(app, &path))]);
-    run(
+    let keys = vec![path.clone()];
+    if blocked(app, &keys) {
+        defer(app, what, keys, move |app| {
+            // Still about the same file and still not settled by an answer before this one.
+            if let Some(i) = doc_ref.find(app)
+                && app.docs[i].path.as_deref() == Some(path.as_path())
+                && (on_save || app.docs[i].disk_state == DiskState::ChangedOnDisk)
+            {
+                ask_change(app, i, on_save, error);
+            }
+        });
+        return;
+    }
+    let fs = app.fs();
+    let p = path.clone();
+    run_on(
         app,
+        keys,
         what,
         move || fs.seen(&p),
         move |app, seen, _| {
@@ -678,12 +864,21 @@ pub fn answer_replace(app: &mut App, doc: &DocRef, target: PathBuf, seen: Option
         return;
     };
     let Some(seen) = seen else {
+        let what = app.tf("rfile.job_check", &[("name", &shown(app, &target))]);
+        let keys = vec![target.clone()];
+        if blocked(app, &keys) {
+            let doc = doc.clone();
+            defer(app, what, keys, move |app| {
+                answer_replace(app, &doc, target, None)
+            });
+            return;
+        }
         let fs = app.fs();
         let t = target.clone();
         let doc = doc.clone();
-        let what = app.tf("rfile.job_check", &[("name", &shown(app, &target))]);
-        run(
+        run_on(
             app,
+            keys,
             what,
             move || fs.seen(&t),
             move |app, seen, _| {
@@ -712,9 +907,12 @@ pub fn answer_replace(app: &mut App, doc: &DocRef, target: PathBuf, seen: Option
 }
 
 /// The path a shadow of an untitled document carries: never `target` itself, so the server
-/// side treats the save as one to another path.
+/// side treats the save as one to another path. Its name holds a NUL byte, so it can name no
+/// file: `RemoteFs` drops what it knows of the shadow's own path after the write, and a real
+/// file's knowledge must not go with it.
 fn untitled_shadow(target: &Path) -> PathBuf {
-    target.with_file_name(".vr-untitled")
+    use std::os::unix::ffi::OsStrExt;
+    target.with_file_name(std::ffi::OsStr::from_bytes(b"\0untitled"))
 }
 
 // ---- save as ----------------------------------------------------------------------------------------
@@ -730,11 +928,21 @@ pub fn save_as_remote(app: &mut App, widget: DialogWidget, doc: DocRef, i: usize
     if let Err(e) = crate::commands::file::check_other_tabs(app, i, &target) {
         return reopen_with_error(app, widget, DialogAction::SaveAs(doc), e);
     }
+    let what = app.tf("rfile.job_check", &[("name", &shown(app, &target))]);
+    let keys = vec![target.clone()];
+    if blocked(app, &keys) {
+        defer(app, what, keys, move |app| {
+            if let Some(i) = doc.find(app) {
+                save_as_remote(app, widget, doc, i, target);
+            }
+        });
+        return;
+    }
     let fs = app.fs();
     let t = target.clone();
-    let what = app.tf("rfile.job_check", &[("name", &shown(app, &target))]);
-    run(
+    run_on(
         app,
+        keys,
         what,
         move || {
             if fs.is_dir(&t) {
@@ -805,30 +1013,48 @@ pub fn save_as_confirmed(app: &mut App, i: usize, target: PathBuf) {
 // ---- reload and the disk check ---------------------------------------------------------------------
 
 /// Reloads document `i` from the server (its unsaved edits were kept in recovery by the
-/// caller). Text typed while the read runs is kept in recovery too before it is replaced.
+/// caller). Text typed while the read runs is kept in recovery too before it is replaced: the
+/// bytes read are always taken, as the read made them the version the tab's saves expect.
 pub fn reload_remote(app: &mut App, i: usize) {
     let Some(path) = app.docs.get(i).and_then(|d| d.path.clone()) else {
         return;
     };
+    let doc_ref = DocRef::of(app, i);
+    let what = app.tf("rfile.job_reload", &[("name", &shown(app, &path))]);
+    let keys = vec![path.clone()];
+    if blocked(app, &keys) {
+        defer(app, what, keys, move |app| {
+            if let Some(i) = doc_ref.find(app)
+                && app.docs[i].path.as_deref() == Some(path.as_path())
+            {
+                reload_remote(app, i);
+            }
+        });
+        return;
+    }
     let rev = app.docs[i].buffer.revision();
     let fs = app.fs();
     let max = app.settings.max_highlight_bytes;
     let p = path.clone();
-    let doc_ref = DocRef::of(app, i);
-    let what = app.tf("rfile.job_reload", &[("name", &shown(app, &path))]);
-    run(
+    run_on(
         app,
+        keys,
         what,
         move || fs.open_doc(&p, max, false),
         move |app, r, _| {
             let Some(i) = doc_ref.find(app) else {
                 return;
             };
+            if app.docs[i].path.as_deref() != Some(path.as_path()) {
+                return;
+            }
             match r {
                 Ok(fresh) => {
                     if app.docs[i].buffer.revision() != rev
                         && let Err(e) = app.keep_discarded(&[i])
                     {
+                        // Not replaced: the tab no longer holds the version the read set.
+                        app.docs[i].set_disk_state(DiskState::ChangedOnDisk);
                         return app.error(e);
                     }
                     apply_fresh(&mut app.docs[i], fresh);
@@ -850,10 +1076,22 @@ pub fn reload_remote(app: &mut App, i: usize) {
 /// The disk check of the open server file `path` (a watcher event, or a re-check after a
 /// reconnect): an unmodified tab takes the new version, a modified one is marked and asks
 /// (`quiet`: only marked; the caller names the files in one notice).
+///
+/// The mark of a modified tab is cleared only by taking the server's bytes (reload) or by a
+/// save the user confirmed, never by a later check: a read the tab did not take (typed into
+/// while it ran) leaves `RemoteFs` expecting a version the tab never held, and a check then
+/// finds the file "in sync" with that.
 pub fn recheck_remote(app: &mut App, path: &Path, quiet: bool) {
     let Some(i) = find(app, path) else {
         return;
     };
+    let what = app.tf("rfile.job_check", &[("name", &shown(app, path))]);
+    let keys = vec![path.to_path_buf()];
+    if blocked(app, &keys) {
+        let p = path.to_path_buf();
+        defer(app, what, keys, move |app| recheck_remote(app, &p, quiet));
+        return;
+    }
     let doc = &app.docs[i];
     let before = doc.disk_state;
     let modified = doc.is_modified();
@@ -862,9 +1100,9 @@ pub fn recheck_remote(app: &mut App, path: &Path, quiet: bool) {
     let max = app.settings.max_highlight_bytes;
     let p = path.to_path_buf();
     let doc_ref = DocRef::of(app, i);
-    let what = app.tf("rfile.job_check", &[("name", &shown(app, path))]);
-    run(
+    run_on(
         app,
+        keys,
         what,
         move || {
             // Only the path and the state are read from it.
@@ -875,34 +1113,55 @@ pub fn recheck_remote(app: &mut App, path: &Path, quiet: bool) {
             // here: reading would make the new version the one a save expects.
             let fresh = (state == DiskState::ChangedOnDisk && !modified)
                 .then(|| fs.open_doc(&p, max, false));
-            Some((state, fresh))
+            Some((state, fresh, p))
         },
         move |app, r, _| {
-            let Some((state, fresh)) = r else {
+            let Some((state, fresh, p)) = r else {
                 return;
             };
             let Some(i) = doc_ref.find(app) else {
                 return;
             };
+            if app.docs[i].path.as_deref() != Some(p.as_path()) {
+                return;
+            }
+            let taken_back = fresh.is_some();
             match fresh {
                 Some(Ok(fresh)) if app.docs[i].buffer.revision() == rev => {
                     apply_fresh(&mut app.docs[i], fresh);
                     app.syntax.reset(i);
                     app.dirty = true;
+                    return;
                 }
                 Some(Err(e)) => {
-                    let name = shown(app, &app.docs[i].path.clone().unwrap_or_default());
+                    let name = shown(app, &p);
                     let error = error_text(app, &e);
-                    app.error(format!("{name}: reload failed: {error}"));
+                    app.error(app.tf("rfile.reload_failed", &[("name", &name), ("error", &error)]));
+                    return;
                 }
-                // Typed into while the check ran (a stale read: never applied), or modified.
-                _ if quiet => app.docs[i].set_disk_state(state),
-                _ if !app.docs[i].is_modified() && state == DiskState::ChangedOnDisk => {
-                    let p = app.docs[i].path.clone().unwrap_or_default();
-                    recheck_remote(app, &p, quiet);
-                }
-                _ => app.after_disk_check(i, before, state),
+                // Typed into while the read ran: never applied (below, it is marked changed).
+                _ => {}
             }
+            let now = app.docs[i].disk_state;
+            let state =
+                if state == DiskState::InSync && (taken_back || now == DiskState::ChangedOnDisk) {
+                    DiskState::ChangedOnDisk
+                } else {
+                    state
+                };
+            if quiet {
+                return app.docs[i].set_disk_state(state);
+            }
+            if state == DiskState::ChangedOnDisk && !app.docs[i].is_modified() {
+                // Unmodified again: take the server's bytes (and the version they are).
+                return reload_remote(app, i);
+            }
+            if state == DiskState::ChangedOnDisk && now != state && app.dialog.is_none() {
+                // The remote question, about the server version now (never the local one).
+                app.docs[i].set_disk_state(state);
+                return ask_change(app, i, false, None);
+            }
+            app.after_disk_check(i, now, state);
         },
     );
 }

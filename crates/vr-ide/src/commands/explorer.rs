@@ -2085,6 +2085,13 @@ pub fn answer_trash(app: &mut App, paths: &[PathBuf]) {
             return;
         }
     };
+    // The tabs as they were when their edits went to recovery: one typed into after that is
+    // not closed by the answer (its newer text is in no file).
+    let snap: Vec<(u64, u64)> = open
+        .iter()
+        .filter_map(|&i| app.docs.get(i))
+        .map(|d| (d.id(), d.buffer.revision()))
+        .collect();
     let host = host(app);
     if host.is_some() {
         // Permanent, after "Delete permanently on {host}?" (D35), on a place job (D93).
@@ -2094,11 +2101,11 @@ pub fn answer_trash(app: &mut App, paths: &[PathBuf]) {
             app,
             what,
             move || fs.delete(&checked),
-            move |app, results, _| finish_trash(app, results, errors, kept, host),
+            move |app, results, _| finish_trash(app, results, errors, kept, host, &snap),
         );
     } else {
         let results = app.trash.trash(&checked);
-        finish_trash(app, results, errors, kept, host);
+        finish_trash(app, results, errors, kept, host, &snap);
     }
 }
 
@@ -2110,6 +2117,7 @@ fn finish_trash(
     mut errors: Vec<String>,
     kept: Vec<PathBuf>,
     host: Option<String>,
+    snap: &[(u64, u64)],
 ) {
     let mut done: Vec<PathBuf> = Vec::new();
     for (p, res) in results {
@@ -2118,10 +2126,22 @@ fn finish_trash(
             Err(e) => errors.push(describe(app, &e)),
         }
     }
+    let mut edited = Vec::new();
     let mut close = tabs_under(app, &done);
     close.sort_unstable();
     for i in close.into_iter().rev() {
-        app.close_doc(i);
+        let d = &app.docs[i];
+        if d.is_modified() && !snap.contains(&(d.id(), d.buffer.revision())) {
+            let name = shown(app, d.path.as_deref().unwrap_or(Path::new("")));
+            app.docs[i].set_disk_state(vr_core::DiskState::DeletedOnDisk);
+            edited.push(name);
+        } else {
+            app.close_doc(i);
+        }
+    }
+    if !edited.is_empty() {
+        edited.reverse();
+        app.warn(app.tf("rfile.kept_deleted", &[("list", &edited.join(", "))]));
     }
     let refs: Vec<&Path> = done.iter().map(PathBuf::as_path).collect();
     refresh_after(app, &refs);

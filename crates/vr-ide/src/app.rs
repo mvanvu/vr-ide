@@ -258,7 +258,7 @@ pub struct App {
     pub ws_job_wait: Duration,
     /// Calls of a remote window that outlasted [`crate::place_jobs::JOB_WAIT`]: open, save,
     /// reload, the disk check and the explorer operations, applied when they answer.
-    pub(crate) place_jobs: Vec<crate::place_jobs::PlaceJob>,
+    pub(crate) place_jobs: crate::place_jobs::PlaceJobs,
     /// Test hook: the next Add Folder check waits for this signal on its worker thread.
     #[cfg(test)]
     pub ws_check_gate: Option<std::sync::mpsc::Receiver<()>>,
@@ -379,7 +379,7 @@ impl App {
             welcome_hits: Vec::new(),
             ws_job: None,
             ws_job_wait: crate::app_workspace::JOB_WAIT,
-            place_jobs: Vec::new(),
+            place_jobs: Default::default(),
             #[cfg(test)]
             ws_check_gate: None,
             git: Default::default(),
