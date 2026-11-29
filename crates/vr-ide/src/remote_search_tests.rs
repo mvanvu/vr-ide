@@ -1,0 +1,304 @@
+//! R26: project search in a remote window runs on the server, streams its hits, cancels with
+//! the next query and shows only sanitized server text (AC-R11, SEC-R10). Every test name
+//! starts with `remote_search_`.
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
+use vr_fs::{LocalFs, WorkspaceFs};
+
+use crate::app::App;
+use crate::app_tests::test_app;
+use crate::commands::search::Status;
+use crate::place::RemotePlace;
+use crate::place_tests::ServerFs;
+
+struct Fixture {
+    _tmp: tempfile::TempDir,
+    _install: tempfile::TempDir,
+    _handle: vr_remote::testkit::ServerHandle,
+    /// The workspace folder as the window knows it (a decoy on the local disk).
+    local: PathBuf,
+    /// The same folder on the "server": a path under the testkit prefix.
+    remote: PathBuf,
+}
+
+fn key(code: KeyCode) -> KeyEvent {
+    KeyEvent::new(code, KeyModifiers::NONE)
+}
+
+/// A remote window whose folder `W` holds `local_files` on this disk and `remote_files` on the
+/// server (the same path string `W`, so only a search that really runs there finds the second).
+fn window(local_files: &[(&str, &str)], remote_files: &[(&str, &[u8])]) -> (App, Fixture) {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let local = base.join("ws");
+    let prefix = base.join("srv");
+    let remote = prefix.join(local.strip_prefix("/").unwrap());
+    for dir in [&local, &remote] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    for (name, body) in local_files {
+        std::fs::write(local.join(name), body).unwrap();
+    }
+    for (name, body) in remote_files {
+        std::fs::create_dir_all(remote.join(name).parent().unwrap()).unwrap();
+        std::fs::write(remote.join(name), body).unwrap();
+    }
+    let install = tempfile::tempdir().unwrap();
+    let (r, handle) = vr_remote::testkit::remote_at(install.path(), &prefix);
+    let fs: std::sync::Arc<dyn WorkspaceFs> = std::sync::Arc::new(ServerFs(LocalFs::new()));
+    let (mut app, _) = test_app(&local);
+    app.become_remote(RemotePlace::new(r, fs)).expect("remote");
+    (
+        app,
+        Fixture {
+            _tmp: tmp,
+            _install: install,
+            _handle: handle,
+            local,
+            remote,
+        },
+    )
+}
+
+fn type_query(app: &mut App, text: &str) {
+    crate::app_tests::run(app, "search.project");
+    app.search.input.set(text);
+    app.handle_key(key(KeyCode::Enter));
+}
+
+fn wait_done(app: &mut App) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        app.drain_search();
+        if !app.search.running() {
+            return;
+        }
+        assert!(Instant::now() < deadline, "the remote search did not end");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn names(app: &App) -> Vec<String> {
+    let mut v: Vec<String> = app
+        .search
+        .groups
+        .iter()
+        .map(|g| g.path.file_name().unwrap().to_string_lossy().into_owned())
+        .collect();
+    v.sort();
+    v
+}
+
+#[test]
+fn remote_search_runs_on_the_server_and_lists_its_hits() {
+    let (mut app, fx) = window(
+        &[("local.txt", "needle on this disk\n")],
+        &[
+            ("remote.txt", b"one\nneedle here\n"),
+            ("other.txt", b"needle needle\n"),
+        ],
+    );
+    type_query(&mut app, "needle");
+    wait_done(&mut app);
+    assert_eq!(names(&app), vec!["other.txt", "remote.txt"]);
+    assert!(matches!(app.search.status, Status::Done { matches: 3, .. }));
+    // Hits carry the folder the window knows, so a click opens it there (R23's fs).
+    assert!(
+        app.search
+            .groups
+            .iter()
+            .all(|g| g.path.starts_with(&fx.local))
+    );
+    let hit = app
+        .search
+        .groups
+        .iter()
+        .find(|g| g.path.ends_with("remote.txt"))
+        .unwrap();
+    assert_eq!((hit.matches[0].line, hit.matches[0].col), (2, 1));
+}
+
+#[test]
+fn remote_search_a_new_query_cancels_the_old_one() {
+    let (mut app, _fx) = window(&[], &[("a.txt", b"alpha\n"), ("b.txt", b"beta\n")]);
+    type_query(&mut app, "alpha");
+    let first = app.search.run.as_ref().expect("running").cancel.clone();
+    app.search.input.set("beta");
+    app.handle_key(key(KeyCode::Enter));
+    assert!(first.load(std::sync::atomic::Ordering::SeqCst));
+    wait_done(&mut app);
+    assert_eq!(names(&app), vec!["b.txt"]);
+    // An empty query cancels the running one and clears the list.
+    app.search.input.set("beta");
+    app.handle_key(key(KeyCode::Enter));
+    let second = app.search.run.as_ref().map(|r| r.cancel.clone());
+    app.search.input.set("");
+    app.handle_key(key(KeyCode::Enter));
+    if let Some(c) = second {
+        assert!(c.load(std::sync::atomic::Ordering::SeqCst));
+    }
+    assert!(app.search.groups.is_empty());
+    assert!(!app.search.running());
+}
+
+#[test]
+fn remote_search_hit_text_is_shown_sanitized_with_the_match_range_kept() {
+    let body = b"\tx\x1b[2Jneedle\xe2\x80\xaeevil\n";
+    let (mut app, _fx) = window(&[], &[("t.txt", body)]);
+    type_query(&mut app, "needle");
+    wait_done(&mut app);
+    let m = &app.search.groups[0].matches[0];
+    assert!(!m.line_text.contains('\u{1b}') && !m.line_text.contains('\u{202e}'));
+    assert_eq!(m.line_text, "    x^[[2Jneedle<U+202E>evil");
+    let chars: Vec<char> = m.line_text.chars().collect();
+    let hit: String = chars[m.match_range.0..m.match_range.1].iter().collect();
+    assert_eq!(hit, "needle");
+}
+
+#[test]
+fn remote_search_file_names_and_server_errors_are_shown_sanitized() {
+    let (mut app, fx) = window(&[], &[("ok.txt", b"needle\n")]);
+    std::fs::write(fx.remote.join("a\u{1b}[2Jb\u{202e}.txt"), b"needle\n").unwrap();
+    type_query(&mut app, "needle");
+    wait_done(&mut app);
+    assert_eq!(app.search.groups.len(), 2);
+    let mut t = Terminal::new(TestBackend::new(100, 24)).unwrap();
+    t.draw(|f| crate::ui::render(f, &mut app)).unwrap();
+    let shown: String = t
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|c| c.symbol())
+        .collect();
+    assert!(
+        !shown.contains('\u{1b}') && !shown.contains('\u{202e}'),
+        "{shown}"
+    );
+    assert!(shown.contains("a^[[2Jb<U+202E>.txt"), "{shown}");
+    // Errors the server sends reach the panel through the same filter.
+    let (tx, rx) = std::sync::mpsc::channel();
+    crate::commands::search::attach(&mut app, rx, Default::default());
+    tx.send(vr_search::SearchMsg::Error("bad\u{1b}[31m\u{202e}".into()))
+        .unwrap();
+    tx.send(vr_search::SearchMsg::Done {
+        files: 0,
+        matches: 0,
+        elapsed: Duration::ZERO,
+    })
+    .unwrap();
+    app.drain_search();
+    assert_eq!(app.search.errors, vec!["bad^[[31m<U+202E>".to_string()]);
+}
+
+#[test]
+fn remote_search_a_folder_scope_inside_the_workspace_is_kept() {
+    // The server's folder does not exist on this disk: the scope check must not ask it.
+    let (mut app, fx) = window(&[], &[("sub/a.txt", b"needle\n")]);
+    std::fs::create_dir_all(fx.remote.join("sub")).unwrap();
+    std::fs::write(fx.remote.join("sub/a.txt"), b"needle\n").unwrap();
+    let folder = fx.local.join("sub");
+    crate::commands::search::open_folder(&mut app, &folder, false);
+    app.search.input.set("needle");
+    app.handle_key(key(KeyCode::Enter));
+    wait_done(&mut app);
+    assert_eq!(app.search.folder.as_deref(), Some(folder.as_path()));
+    assert_eq!(names(&app), vec!["a.txt"]);
+}
+
+#[test]
+fn remote_search_enter_on_a_hit_opens_its_file_at_the_match() {
+    // Without a prefix the server's path is the local one, so the open itself can be seen.
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    std::fs::write(root.join("f.txt"), "one\ntwo needle\n").unwrap();
+    let install = tempfile::tempdir().unwrap();
+    let (r, _h) = vr_remote::testkit::remote(install.path());
+    let fs: std::sync::Arc<dyn WorkspaceFs> = std::sync::Arc::new(ServerFs(LocalFs::new()));
+    let (mut app, _) = test_app(&root);
+    app.become_remote(RemotePlace::new(r, fs)).unwrap();
+    type_query(&mut app, "needle");
+    wait_done(&mut app);
+    app.handle_key(key(KeyCode::Down));
+    app.handle_key(key(KeyCode::Enter));
+    let path: &Path = app.active_doc().and_then(|d| d.path.as_deref()).unwrap();
+    assert_eq!(path, root.join("f.txt"));
+}
+
+#[test]
+fn remote_search_a_hit_that_cannot_open_shows_its_name_sanitized() {
+    // The decoy folder has no such file locally, so the open fails and names the path.
+    let (mut app, _fx) = window(&[], &[("a\u{1b}[2Jb\u{202e}.txt", b"needle\n")]);
+    type_query(&mut app, "needle");
+    wait_done(&mut app);
+    app.handle_key(key(KeyCode::Down));
+    app.handle_key(key(KeyCode::Enter));
+    let shown = crate::slash_tests::notices(&app);
+    assert!(!shown.is_empty(), "the failed open says so");
+    assert!(
+        !shown.contains('\u{1b}') && !shown.contains('\u{202e}'),
+        "{shown:?}"
+    );
+}
+
+#[test]
+fn remote_search_a_folder_scope_with_dot_dot_is_refused() {
+    let (app, fx) = window(&[], &[]);
+    assert!(crate::commands::search::in_workspace(
+        &app,
+        &fx.local.join("sub")
+    ));
+    assert!(!crate::commands::search::in_workspace(
+        &app,
+        &fx.local.join("../x")
+    ));
+    assert!(!crate::commands::search::in_workspace(
+        &app,
+        &fx.local.join("sub/../../x")
+    ));
+}
+
+#[test]
+fn remote_search_opening_a_hit_selects_the_real_match_not_the_sanitized_width() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    std::fs::write(root.join("f.txt"), "ab needle\tend xyz\n").unwrap();
+    let install = tempfile::tempdir().unwrap();
+    let (r, _h) = vr_remote::testkit::remote(install.path());
+    let fs: std::sync::Arc<dyn WorkspaceFs> = std::sync::Arc::new(ServerFs(LocalFs::new()));
+    let (mut app, _) = test_app(&root);
+    app.become_remote(RemotePlace::new(r, fs)).unwrap();
+    // The match holds a tab, which the display filter widens to spaces.
+    type_query(&mut app, "/needle\\tend/");
+    wait_done(&mut app);
+    let m = &app.search.groups[0].matches[0];
+    assert!(m.match_range.1 - m.match_range.0 > "needle\tend".chars().count());
+    app.handle_key(key(KeyCode::Down));
+    app.handle_key(key(KeyCode::Enter));
+    let doc = app.active_doc().unwrap();
+    let sel = doc.buffer.selection().primary();
+    let text = doc
+        .buffer
+        .text()
+        .slice(sel.anchor.min(sel.head)..sel.anchor.max(sel.head));
+    assert_eq!(text.to_string(), "needle\tend");
+}
+
+#[test]
+fn remote_search_esc_cancels_a_running_remote_search() {
+    let (mut app, _fx) = window(&[], &[("a.txt", b"needle\n")]);
+    type_query(&mut app, "needle");
+    // Nothing was drained yet, so the run is still the app's running search.
+    let cancel = app.search.run.as_ref().expect("running").cancel.clone();
+    app.handle_key(key(KeyCode::Esc));
+    assert!(
+        cancel.load(std::sync::atomic::Ordering::SeqCst),
+        "Esc set the cancel flag"
+    );
+    assert!(!app.search.running());
+}
