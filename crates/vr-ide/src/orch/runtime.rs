@@ -44,6 +44,14 @@ pub const BOARDS_EVERY: Duration = Duration::from_secs(2);
 pub const KEEP_LOGS: usize = 50;
 /// How often the account switch looks whether a wait for a reset has ended.
 pub const ACCOUNTS_TICK: Duration = Duration::from_millis(500);
+/// How often the heavy logs are pruned to [`KEEP_LOGS`] while the runtime runs (also at start).
+pub const PRUNE_EVERY: Duration = Duration::from_secs(300);
+/// Worker run files (`worker-<session>.*.json`) older than this are leftovers of a crashed or
+/// killed vr-ide: no worker outlives its wall limit ([`worker::DEFAULT_WALL`]).
+pub const STALE_RUN_FILE: Duration = Duration::from_secs(worker::DEFAULT_WALL.as_secs() + 3600);
+/// How long the runtime's drop waits for the worker supervisors to remove their run files
+/// after the children were stopped.
+const REAP_WAIT: Duration = Duration::from_secs(1);
 
 /// Where the runtime keeps its sockets, logs and the workers' plugin copy.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -144,8 +152,9 @@ fn worker_env(
     })
 }
 
-/// An open `ask_user` question as the UI shows it: its id, the asking session (`leader`) and
-/// the question (plain text from the tools, cut there; filtered by `ui::safe_text` when drawn).
+/// An open `ask_user` question as the UI shows it: its id, who asks (`leader` for every leader
+/// run, [`tools::asker_label`]; the answer still goes only to the run that asked) and the
+/// question (plain text from the tools, cut there; filtered by `ui::safe_text` when drawn).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingAsk {
     pub id: String,
@@ -165,6 +174,10 @@ pub enum Role {
 /// The started runtime for one repo.
 pub struct Orchestrator {
     repo: PathBuf,
+    /// Unique per started runtime: [`tick`] tells a stopped or replaced runtime by it (M3).
+    serial: u64,
+    /// When the heavy logs were last pruned.
+    pruned_at: Instant,
     /// Dropped last (field order): the lock outlives the server and the children.
     server: Option<Arc<McpServer>>,
     events: Option<Receiver<ServerEvent>>,
@@ -189,6 +202,10 @@ pub struct Orchestrator {
     boards_at: Instant,
     /// Board file stamps at the last reload, by feature.
     seen: std::collections::HashMap<String, (FileStamp, FileStamp)>,
+    /// Markdown boards with no JSON the last automatic import left alone, by their stamp then.
+    md_tried: std::collections::HashMap<String, FileStamp>,
+    /// Boards whose automatic import refusal was already told.
+    md_told: std::collections::HashSet<String>,
     /// Test hook: runs right after a successful reload, before the stamp is recorded.
     #[cfg(test)]
     after_reload: Option<Box<dyn FnMut()>>,
@@ -229,9 +246,12 @@ impl Orchestrator {
         now: Instant,
         lock: Option<Arc<OrchestratorLock>>,
     ) -> Orchestrator {
+        static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let dog = Watchdog::new();
         let mut o = Orchestrator {
             repo: repo.to_path_buf(),
+            serial: SERIAL.fetch_add(1, Ordering::Relaxed),
+            pruned_at: now,
             server: None,
             events: None,
             tools: None,
@@ -248,6 +268,8 @@ impl Orchestrator {
             connections: 0,
             boards_at: now,
             seen: Default::default(),
+            md_tried: Default::default(),
+            md_told: Default::default(),
             #[cfg(test)]
             after_reload: None,
             lock,
@@ -285,6 +307,13 @@ impl Orchestrator {
         let (tx, rx) = mpsc::channel();
         let mut cfg = ServerConfig::new(paths.run_dir.clone(), reg);
         cfg.events = Some(tx);
+        // A leader run that ends takes its open question with it (SEC-O12, review_P2-final M1).
+        let weak = Arc::downgrade(&env);
+        cfg.on_end = Some(Arc::new(move |key: &str| {
+            if let Some(env) = weak.upgrade() {
+                env.asks().drop_session(key);
+            }
+        }));
         let server = match McpServer::start(cfg) {
             Ok(s) => Arc::new(s),
             Err(e) => {
@@ -294,6 +323,12 @@ impl Orchestrator {
                 return o;
             }
         };
+        // Leftovers of earlier runs that crashed or were killed (review_P2-final L2).
+        sweep_run_dir(
+            &paths.run_dir,
+            std::process::id(),
+            std::time::SystemTime::now(),
+        );
         let (atx, arx) = mpsc::channel();
         env.set_agent_events(atx);
         // ask_user reaches the Board tab's ask notice through the UI tick (AC-O8).
@@ -347,6 +382,11 @@ impl Orchestrator {
 
     pub fn repo(&self) -> &Path {
         &self.repo
+    }
+
+    /// Unique per started runtime (see [`tick`]).
+    pub fn serial(&self) -> u64 {
+        self.serial
     }
 
     /// `root` (canonical) is this runtime's repo (P2-9: a leader there may get the tools).
@@ -433,13 +473,16 @@ impl Orchestrator {
     /// at a time. Also clears a question whose session ended (no event for that). True when it
     /// changed.
     fn refresh_ask(&mut self) -> bool {
-        let next = self.tools.as_ref().and_then(|env| {
-            env.asks()
-                .open_for(AskTarget::User)
-                .into_iter()
-                .next()
-                .map(|(id, from, question)| PendingAsk { id, from, question })
-        });
+        let next =
+            self.tools.as_ref().and_then(|env| {
+                env.asks().open_for(AskTarget::User).into_iter().next().map(
+                    |(id, from, question)| PendingAsk {
+                        id,
+                        from: tools::asker_label(&from).to_owned(),
+                        question,
+                    },
+                )
+            });
         if next == self.ask {
             return false;
         }
@@ -462,25 +505,7 @@ impl Orchestrator {
         // place: local-only (SEC-O13): the runtime never runs for a remote window.
         let lock = self.lock.clone()?;
         let ws = self.repo.join(store::TEAM_DIR).join(store::WORKSPACE_DIR);
-        let mut features: Vec<String> = fs::read_dir(&ws)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter_map(|e| {
-                let name = e.file_name().into_string().ok()?;
-                let feature = if name == "02_tasks.md" {
-                    store::MAIN_FEATURE.to_owned()
-                } else {
-                    name.strip_prefix("02_tasks-")?
-                        .strip_suffix(".md")?
-                        .to_owned()
-                };
-                store::board_names(&feature)
-                    .is_ok_and(|(_, md)| md == name)
-                    .then_some(feature)
-            })
-            .collect();
-        features.sort();
+        let features = markdown_features(&ws);
         let mut out = Vec::new();
         for feature in features {
             let r = match self.boards.iter_mut().find(|b| b.feature() == feature) {
@@ -592,6 +617,55 @@ impl Orchestrator {
             self.notices.extend(board.take_notices());
             self.boards.push(board);
         }
+        if self.lock.is_some() {
+            self.import_new_markdown(&ws);
+        }
+    }
+
+    /// AC-O1 (QC D1): a markdown board with no JSON yet is imported by the orchestrator when no
+    /// row is in progress (the store's own rule), so the Board tab and the tools see it without
+    /// a command. With a row in progress it is left to `Team: Import Board`, said once per
+    /// board; it is tried again only when its markdown changes (a prose leader may edit it often).
+    fn import_new_markdown(&mut self, ws: &Path) {
+        let Some(lock) = self.lock.clone() else {
+            return;
+        };
+        for feature in markdown_features(ws) {
+            if self.boards.iter().any(|b| b.feature() == feature) {
+                continue;
+            }
+            let Ok((json, md)) = store::board_names(&feature) else {
+                continue;
+            };
+            if ws.join(&json).exists() {
+                continue;
+            }
+            let stamp = file_stamp(&ws.join(&md));
+            if self.md_tried.get(&feature) == Some(&stamp) {
+                continue;
+            }
+            self.md_tried.insert(feature.clone(), stamp);
+            let mut board =
+                match BoardStore::open(&self.repo, &feature, Access::Owner(Arc::clone(&lock))) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        self.notices.push(format!("board {feature}: {e}"));
+                        continue;
+                    }
+                };
+            let notes = board.take_notices();
+            if board.board().is_none() {
+                // Not imported (rows in progress, or unparseable): one notice per board.
+                if self.md_told.insert(feature.clone()) {
+                    self.notices.extend(notes);
+                }
+                continue;
+            }
+            self.notices.extend(notes);
+            self.notices
+                .push(format!("board {feature}: imported from {md}"));
+            self.boards.push(board);
+        }
     }
 
     /// One pass on the UI thread: server events, watchdog, and every [`BOARDS_EVERY`] the
@@ -629,8 +703,21 @@ impl Orchestrator {
         changed |= !stalled.is_empty();
         self.stalls += u64::from(!stalled.is_empty());
         self.stalled.extend(stalled);
+        if now.saturating_duration_since(self.pruned_at) >= PRUNE_EVERY {
+            self.pruned_at = now;
+            if let Some(h) = &self.heavy {
+                h.prune_logs(KEEP_LOGS);
+            }
+        }
         if now.saturating_duration_since(self.boards_at) >= BOARDS_EVERY {
             self.boards_at = now;
+            // A leader whose process is gone (crash, exit with its tab still open) ends with
+            // its question (review_P2-final M1); the book changes with no event.
+            if let Some(s) = &self.server
+                && s.reap_dead_leaders() > 0
+            {
+                changed |= self.refresh_ask();
+            }
             let before = self.notices.len();
             self.open_boards();
             for b in &mut self.boards {
@@ -664,6 +751,31 @@ impl Orchestrator {
     }
 }
 
+/// The features of the markdown boards in `ws` (`02_tasks.md` → `main`, `02_tasks-<f>.md` →
+/// `<f>`), sorted.
+fn markdown_features(ws: &Path) -> Vec<String> {
+    let mut features: Vec<String> = fs::read_dir(ws)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            let feature = if name == "02_tasks.md" {
+                store::MAIN_FEATURE.to_owned()
+            } else {
+                name.strip_prefix("02_tasks-")?
+                    .strip_suffix(".md")?
+                    .to_owned()
+            };
+            store::board_names(&feature)
+                .is_ok_and(|(_, md)| md == name)
+                .then_some(feature)
+        })
+        .collect();
+    features.sort();
+    features
+}
+
 /// (modified time, size) of a file, None when missing.
 type FileStamp = Option<(std::time::SystemTime, u64)>;
 
@@ -686,10 +798,94 @@ impl Drop for Orchestrator {
         // is ours alone (the workers hold it weakly), so this stops it now.
         self.server = None;
         self.events = None;
+        // A call thread still running (an ask_user wait, a merge job) holds the lock through
+        // the tools: let the flock go now, so a runtime started right after is the
+        // orchestrator, and that thread's later board writes are refused (review_P2-final L1).
+        // Before the children stop: a merge gate failing because nothing new may start then
+        // cannot put its row in `fix` for a reason that is not the task's.
+        if let Some(l) = &self.lock {
+            l.release();
+        }
         self.dog.shutdown(EXIT_GRACE);
+        // The supervisors remove each worker's run files right after its reap (L2).
+        if let Some(t) = &self.tools {
+            t.wait_workers_ended(REAP_WAIT);
+        }
         // Its thread ends within a tick (a pause in progress ends with the children).
         self.accounts = None;
     }
+}
+
+/// Removes what earlier runs left in the run directory when they were killed or crashed
+/// (review_P2-final L2, QC D4): the socket of a server that no longer answers
+/// (`<pid>.sock`), and the leader configs (`<pid>.leader-<n>.json`) and worker run files
+/// (`worker-<pid>-<session>.{mcp,settings}.json`) of a vr-ide that is no longer alive. A worker
+/// file of the older name with no pid goes once it is older than [`STALE_RUN_FILE`] (no worker
+/// lives that long). Only entries directly in `dir` that this user owns, regular files or
+/// sockets, never through a link; this process's files and a live instance's are kept.
+pub(crate) fn sweep_run_dir(dir: &Path, own_pid: u32, now: std::time::SystemTime) -> usize {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let euid = rustix::process::geteuid().as_raw();
+    // A pid that is not ours and names no process (EPERM: another user's live process).
+    let dead = |pid: &str| {
+        pid.parse::<u32>()
+            .ok()
+            .filter(|p| *p != own_pid)
+            .and_then(|p| rustix::process::Pid::from_raw(p as i32))
+            .is_some_and(|p| {
+                matches!(
+                    rustix::process::test_kill_process(p),
+                    Err(rustix::io::Errno::SRCH)
+                )
+            })
+    };
+    let mut removed = 0;
+    for e in entries.flatten() {
+        let Ok(name) = e.file_name().into_string() else {
+            continue;
+        };
+        let path = e.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.uid() != euid {
+            continue;
+        }
+        let ft = meta.file_type();
+        let gone = if let Some(pid) = name.strip_suffix(".sock") {
+            // clear_stale unlinks only a socket nobody answers on.
+            ft.is_socket()
+                && pid.parse::<u32>().is_ok_and(|p| p != own_pid)
+                && mcp::clear_stale(&path).is_ok()
+                && fs::symlink_metadata(&path).is_err()
+        } else if let Some((pid, rest)) = name.split_once(".leader-") {
+            ft.is_file() && rest.ends_with(".json") && dead(pid) && fs::remove_file(&path).is_ok()
+        } else if let Some(rest) = name.strip_prefix("worker-")
+            && (rest.ends_with(".mcp.json") || rest.ends_with(".settings.json"))
+        {
+            // A pid has at most 7 digits (pid_max ≤ 2^22); the older name `worker-<uuid>` starts
+            // with 8 hex digits, so it never reads as one.
+            let pid = rest
+                .split_once('-')
+                .map(|(p, _)| p)
+                .filter(|p| (1..=7).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit()));
+            let owner_dead = pid.is_some_and(dead);
+            let old = pid.is_none()
+                && meta
+                    .modified()
+                    .ok()
+                    .and_then(|m| now.duration_since(m).ok())
+                    .is_some_and(|age| age >= STALE_RUN_FILE);
+            ft.is_file() && (owner_dead || old) && fs::remove_file(&path).is_ok()
+        } else {
+            false
+        };
+        removed += usize::from(gone);
+    }
+    removed
 }
 
 /// claude's shared history folder from vr-ide's own environment (`ai::history::dirs`).
@@ -846,6 +1042,9 @@ pub struct Runtime {
     probed: Option<(PathBuf, Instant)>,
     /// The `ask_user` question last announced in the notice row ([`ask_notice`]).
     ask_seen: Option<String>,
+    /// [`Orchestrator::serial`] at the end of the last [`tick`]: a change means the runtime that
+    /// issued the leaders' grants is gone ([`orphan_leaders`]).
+    serial_seen: Option<u64>,
 }
 
 // Derivable only in test builds, where `enabled` is false.
@@ -858,6 +1057,7 @@ impl Default for Runtime {
             orch: None,
             probed: None,
             ask_seen: None,
+            serial_seen: None,
         }
     }
 }
@@ -872,6 +1072,7 @@ impl Runtime {
             orch: None,
             probed: None,
             ask_seen: None,
+            serial_seen: None,
         }
     }
 
@@ -977,6 +1178,11 @@ pub fn tick(app: &mut crate::app::App, now: Instant) {
     if app.orch.step(remote, root.as_deref(), now) {
         app.dirty = true;
     }
+    let serial = app.orch.get().map(Orchestrator::serial);
+    if app.orch.serial_seen.is_some() && serial != app.orch.serial_seen {
+        orphan_leaders(app);
+    }
+    app.orch.serial_seen = serial;
     ask_notice(app);
     orch_notices(app);
     // The Agent pane (P2-13) shows this orchestrator's workers: bounded, display-safe copies,
@@ -992,6 +1198,36 @@ pub fn tick(app: &mut crate::app::App, now: Instant) {
             crate::ai::agent_tab::set_views(app, views);
         }
     }
+}
+
+/// The runtime that issued the native leaders' grants stopped or was replaced (the first root
+/// changed, the window turned remote, the repo went away): their tokens died with its server
+/// and their bridges are closed (review_P2-final M3). The bridge does not reconnect and claude
+/// does not restart a stdio server that exited, so a token cannot be re-bound in place: each
+/// such grant is retired (its config file goes; the token is unknown to any server now) and
+/// the user gets one notice to restart the team tab, whose restart issues a fresh grant from
+/// the runtime now running. The leader itself, on a dead tool list, follows the skill: it
+/// stops and asks for that restart; its board edits stay denied under the native env, so it
+/// never writes a board the new runtime already owns.
+fn orphan_leaders(app: &mut crate::app::App) {
+    let mut grants = Vec::new();
+    for s in &mut app.ai.sessions {
+        if let Some(g) = s.team_grant.take() {
+            grants.push(g);
+        }
+    }
+    if grants.is_empty() {
+        return;
+    }
+    for g in grants {
+        crate::ai::team_start::retire(app, Some(g));
+    }
+    app.info(
+        "AI team: the team tools restarted and the running team leader lost them; end that \
+         leader, then press Enter on its tab to start it again with the tools"
+            .to_string(),
+    );
+    app.dirty = true;
 }
 
 /// The runtime's messages for the user (P2-17 rider): store notices (re-imported, refused,
@@ -1233,9 +1469,17 @@ pub fn cleanup_worktree(repo: &Path, path: &Path) -> Result<Cleanup, CleanupErro
 
 /// git run in `dir`: nothing config-driven runs (no fsmonitor, no hooks), and outer `GIT_*`
 /// variables cannot point it at another repository.
-fn git_in(dir: &Path) -> Command {
+pub(super) fn git_in(dir: &Path) -> Command {
+    git_in_env(dir, std::env::vars_os())
+}
+
+/// [`git_in`] with `vars` as the outer environment whose `GIT_*` variables are removed.
+fn git_in_env(
+    dir: &Path,
+    vars: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+) -> Command {
     let mut cmd = Command::new("git");
-    for (k, _) in std::env::vars_os() {
+    for (k, _) in vars {
         if k.to_string_lossy().starts_with("GIT_") {
             cmd.env_remove(k);
         }
@@ -2646,5 +2890,181 @@ while IFS= read -r l; do :; done
         for n in ["target-", "targets", "src", ".git", "Build", "dist2", ""] {
             assert!(!is_build_dir_name(n), "{n}");
         }
+    }
+
+    #[test]
+    fn a_leader_question_goes_when_its_grant_is_revoked_or_its_process_dies() {
+        // review_P2-final M1 through the runtime: the server's end of a leader session drops
+        // its question from the book the Board tab shows.
+        let e = env();
+        let t0 = Instant::now();
+        let mut o = owner(&e, t0);
+        let env = o.tools().unwrap().clone();
+        let a = o.server().unwrap().issue(mcp::Role::Leader).unwrap();
+        let b = o.server().unwrap().issue(mcp::Role::Leader).unwrap();
+        // Two leader runs, grants 0 and 1, each with a question.
+        env.asks()
+            .ask(&mcp::leader_key(0), AskTarget::User, "from A?")
+            .unwrap();
+        env.asks()
+            .ask(&mcp::leader_key(1), AskTarget::User, "from B?")
+            .unwrap();
+        o.tick(t0);
+        assert_eq!(o.pending_ask().unwrap().from, "leader");
+        assert_eq!(o.pending_ask().unwrap().question, "from A?");
+        // A's tab closes (retire revokes its token): its question goes, B's shows.
+        o.server().unwrap().revoke(&a);
+        assert!(o.tick(t0));
+        assert_eq!(o.pending_ask().unwrap().question, "from B?");
+        // B's leader process dies with its tab still open: reaped on the next board pass.
+        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+        assert!(o.server().unwrap().bind_root(&b, child.id()));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        o.tick(t0 + BOARDS_EVERY);
+        assert!(o.pending_ask().is_none());
+        assert!(env.asks().open_for(AskTarget::User).is_empty());
+    }
+
+    #[test]
+    fn a_stopped_runtime_lets_the_lock_go_while_a_call_thread_still_holds_it() {
+        // review_P2-final L1: a call in flight keeps the tools (and the lock) alive.
+        let e = env();
+        fs::write(e.repo.join(".vr-team/workspace/02_tasks.md"), BOARD_MD).unwrap();
+        let o = owner(&e, Instant::now());
+        let held = Arc::clone(o.lock().unwrap());
+        let mut store =
+            BoardStore::open(&e.repo, "main", Access::Owner(Arc::clone(&held))).unwrap();
+        drop(o);
+        assert!(!held.held());
+        // The next runtime orchestrates at once (no PROBE_EVERY wait as a viewer)...
+        let next = owner(&e, Instant::now());
+        assert_eq!(next.role(), Role::Orchestrator);
+        // ...and the old call's writes are refused.
+        let err = store
+            .update(|b| b.rows[0].status = "done".into())
+            .unwrap_err();
+        assert!(matches!(err, store::StoreError::Released), "{err}");
+        let main = next
+            .boards()
+            .iter()
+            .find(|b| b.feature() == "main")
+            .unwrap();
+        assert_eq!(main.board().unwrap().row("T1").unwrap().status, "queued");
+    }
+
+    #[test]
+    fn the_run_dir_sweep_removes_only_dead_owners_files() {
+        // review_P2-final L2, QC D4.
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path();
+        let me = std::process::id();
+        let mut live = Command::new("sleep").arg("30").spawn().unwrap();
+        let dead: u32 = 7_999_999; // above pid_max (at most 2^22): never a live process
+        let names = [
+            format!("{dead}.leader-1.json"),
+            format!("{me}.leader-2.json"),
+            format!("{}.leader-3.json", live.id()),
+            format!("worker-{dead}-5b0c2f3e-8d41-4c7a-9e2b-1f6a7c3d9e10.mcp.json"),
+            format!("worker-{dead}-5b0c2f3e-8d41-4c7a-9e2b-1f6a7c3d9e10.settings.json"),
+            format!("worker-{me}-6b0c2f3e-8d41-4c7a-9e2b-1f6a7c3d9e10.mcp.json"),
+            format!(
+                "worker-{}-7b0c2f3e-8d41-4c7a-9e2b-1f6a7c3d9e10.mcp.json",
+                live.id()
+            ),
+            // The older name: kept while young.
+            "worker-12345678-8d41-4c7a-9e2b-1f6a7c3d9e10.mcp.json".to_owned(),
+            "notes.txt".to_owned(),
+        ];
+        for n in &names {
+            fs::write(dir.join(n), "{}").unwrap();
+        }
+        // A link with a dead owner's name is never followed or removed.
+        let target = d.path().join("target.json");
+        fs::write(&target, "keep").unwrap();
+        std::os::unix::fs::symlink(&target, dir.join(format!("{dead}.leader-9.json"))).unwrap();
+        // A socket nobody listens on, and one that answers.
+        let stale = dir.join(format!("{dead}.sock"));
+        drop(std::os::unix::net::UnixListener::bind(&stale).unwrap());
+        let alive = dir.join(format!("{}.sock", live.id()));
+        let _listener = std::os::unix::net::UnixListener::bind(&alive).unwrap();
+        let now = std::time::SystemTime::now();
+        assert_eq!(sweep_run_dir(dir, me, now), 4);
+        let left = |n: &str| dir.join(n).exists();
+        assert!(!left(&names[0]) && !left(&names[3]) && !left(&names[4]));
+        assert!(!stale.exists());
+        for n in &names[5..] {
+            assert!(left(n), "{n}");
+        }
+        assert!(left(&names[1]) && left(&names[2]) && alive.exists());
+        assert!(fs::symlink_metadata(dir.join(format!("{dead}.leader-9.json"))).is_ok());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "keep");
+        // An old-format file past the wall limit goes.
+        let later = now + STALE_RUN_FILE + Duration::from_secs(1);
+        assert_eq!(sweep_run_dir(dir, me, later), 1);
+        assert!(!left(&names[7]));
+        live.kill().unwrap();
+        live.wait().unwrap();
+    }
+
+    #[test]
+    fn a_markdown_board_with_no_json_and_no_row_in_progress_is_imported_by_the_runtime() {
+        // QC D1 (AC-O1): no command needed; a busy one is told once and left to the command.
+        let e = env();
+        let ws = e.repo.join(".vr-team/workspace");
+        fs::write(ws.join("02_tasks-x.md"), BOARD_MD).unwrap();
+        let busy = BOARD_MD.replacen("| queued |", "| in progress |", 1);
+        fs::write(ws.join("02_tasks-y.md"), &busy).unwrap();
+        let t0 = Instant::now();
+        let mut o = owner(&e, t0);
+        assert!(ws.join("board-x.json").exists());
+        assert!(!ws.join("board-y.json").exists());
+        assert!(o.boards().iter().any(|b| b.feature() == "x"));
+        let notes = o.take_notices();
+        assert!(
+            notes
+                .iter()
+                .any(|n| n == "board x: imported from 02_tasks-x.md"),
+            "{notes:?}"
+        );
+        assert_eq!(
+            notes
+                .iter()
+                .filter(|n| n.contains("run Team: Import Board"))
+                .count(),
+            1,
+            "{notes:?}"
+        );
+        // The busy board edited again: tried again, not told again.
+        fs::write(ws.join("02_tasks-y.md"), format!("{busy}\n")).unwrap();
+        o.tick(t0 + BOARDS_EVERY);
+        assert!(!o.take_notices().iter().any(|n| n.contains("Import Board")));
+        // Its rows done: imported on the next change.
+        fs::write(ws.join("02_tasks-y.md"), BOARD_MD).unwrap();
+        o.tick(t0 + BOARDS_EVERY * 2);
+        assert!(ws.join("board-y.json").exists());
+        // A viewer imports nothing.
+        fs::write(ws.join("02_tasks-z.md"), BOARD_MD).unwrap();
+        let mut v = Orchestrator::start(&e.repo, &e.paths, t0).unwrap();
+        assert_eq!(v.role(), Role::Viewer);
+        v.tick(t0 + BOARDS_EVERY);
+        assert!(!ws.join("board-z.json").exists());
+    }
+
+    #[test]
+    fn git_in_drops_every_outer_git_variable() {
+        // review_P2-final L5: heavy's local.md lookup runs git through this.
+        let vars = [
+            ("GIT_DIR".into(), "/elsewhere/.git".into()),
+            ("GIT_WORK_TREE".into(), "/elsewhere".into()),
+            ("HOME".into(), "/home/u".into()),
+        ];
+        let cmd = git_in_env(Path::new("/repo"), vars);
+        let envs: Vec<_> = cmd.get_envs().collect();
+        assert!(envs.contains(&(std::ffi::OsStr::new("GIT_DIR"), None)));
+        assert!(envs.contains(&(std::ffi::OsStr::new("GIT_WORK_TREE"), None)));
+        assert!(!envs.iter().any(|(k, _)| *k == "HOME"));
+        let args: Vec<_> = cmd.get_args().collect();
+        assert!(args.contains(&std::ffi::OsStr::new("core.fsmonitor=false")));
     }
 }

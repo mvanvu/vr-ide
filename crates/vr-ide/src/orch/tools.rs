@@ -77,8 +77,15 @@ const MAX_TASK: u64 = 2000;
 const MAX_CELL: u64 = 1000;
 const MAX_QUESTION: u64 = 2000;
 const MAX_MESSAGE: u64 = 2000;
-/// One git write of a lifecycle tool (hooks included), so its reply beats [`CALL_LIMIT`].
-const GIT_LIMIT: Duration = Duration::from_secs(40);
+/// One git write of a synchronous lifecycle tool (start_task, commit_task), hooks included
+/// (`pre-commit`, `post-checkout`, run as configured, SEC-O1), so its reply beats
+/// [`CALL_LIMIT`]. Fixed, not configurable: a longer one would only turn the timeout into the
+/// server's call time-out, with the git group still running. A repo whose hooks need longer
+/// gets an error that says so ([`hook_budget`]) and commits in the worktree itself.
+pub const GIT_LIMIT: Duration = Duration::from_secs(40);
+/// One git write of the background merge job (`post-merge`, `post-checkout` hooks included):
+/// it answers with a handle, so it is not bound by [`CALL_LIMIT`] (review_P2-final L4).
+pub const MERGE_GIT_LIMIT: Duration = Duration::from_secs(600);
 const MAX_ANSWER: usize = 8000;
 const MAX_ARGV: u64 = 64;
 const MAX_ARG: u64 = 4096;
@@ -103,9 +110,12 @@ pub struct ToolConfig {
     pub wait: Duration,
     /// The branch task worktrees start from.
     pub main_branch: String,
-    /// The git write runner of start_task and commit_task (its timeout is capped below
-    /// [`CALL_LIMIT`]).
+    /// The git write runner of start_task and commit_task (its timeout is capped at
+    /// [`GIT_LIMIT`], below [`CALL_LIMIT`]).
     pub git: vr_git_write::Options,
+    /// The timeout of one git write of the merge job (default [`MERGE_GIT_LIMIT`]); the rest
+    /// of its runner is [`ToolConfig::git`].
+    pub merge_git_timeout: Duration,
 }
 
 impl ToolConfig {
@@ -124,6 +134,7 @@ impl ToolConfig {
                 timeout: GIT_LIMIT,
                 ..vr_git_write::Options::default()
             },
+            merge_git_timeout: MERGE_GIT_LIMIT,
         }
     }
 }
@@ -142,6 +153,8 @@ pub struct ToolEnv {
     asks: AskBook,
     /// Opened on the first lifecycle call (the repo may not be a git repo at all).
     task_git: Mutex<Option<Arc<TaskGit>>>,
+    /// The merge job's runner: [`ToolConfig::merge_git_timeout`] per git write.
+    merge_git: Mutex<Option<Arc<TaskGit>>>,
     /// How workers are spawned; set by the runtime once the MCP server runs (spawn_agent is
     /// refused until then).
     workers: Mutex<Option<WorkerEnv>>,
@@ -182,6 +195,7 @@ impl ToolEnv {
             agents: AgentBook::default(),
             asks: AskBook::default(),
             task_git: Mutex::new(None),
+            merge_git: Mutex::new(None),
             merge: Mutex::new(None),
         })
     }
@@ -324,13 +338,30 @@ fn plain_abs(cwd: &str) -> Option<PathBuf> {
     ok.then(|| lexical(p))
 }
 
-/// The key of the ask and heavy budgets of a session: `leader`, or `worker:<task id>:<agent>`,
-/// so a developer and a verifier on one task never share a budget (review_P2-7 F4). The worker
-/// supervisor uses the same key to drop a session's questions when its worker ends.
-pub fn session_key(role: &Role) -> String {
-    match role {
-        Role::Leader => "leader".to_owned(),
-        Role::Worker { task_id, agent, .. } => format!("worker:{task_id}:{}", agent.name()),
+/// The key of the ask and heavy budgets of the calling session: `leader:<grant>` (every leader
+/// run its own, so a stale question never blocks the next leader and an answer never reaches
+/// another leader, SEC-O12, review_P2-final M1), or `worker:<task id>:<agent>`, so a developer
+/// and a verifier on one task never share a budget (review_P2-7 F4). The worker supervisor uses
+/// the worker key to drop a session's questions when its worker ends; the server drops a
+/// leader's through [`super::mcp::ServerConfig::on_end`].
+pub fn session_key(ctx: &CallCtx) -> String {
+    match &ctx.role {
+        Role::Leader => super::mcp::leader_key(ctx.session),
+        Role::Worker { task_id, agent, .. } => worker_key(task_id, *agent),
+    }
+}
+
+/// The budget key of a worker session (see [`session_key`]).
+pub fn worker_key(task_id: &str, agent: Agent) -> String {
+    format!("worker:{task_id}:{}", agent.name())
+}
+
+/// How the UI names the session behind a budget key: `leader` for every leader run.
+pub fn asker_label(key: &str) -> &str {
+    if key.starts_with("leader:") {
+        "leader"
+    } else {
+        key
     }
 }
 
@@ -1043,7 +1074,7 @@ impl ToolEnv {
     }
 
     fn run_heavy(&self, ctx: &CallCtx, args: &Value) -> Result<Value, String> {
-        let session = session_key(&ctx.role);
+        let session = session_key(ctx);
         let steps: Vec<Vec<String>> = match (args.get("command"), args.get("argv")) {
             (Some(name), None) => {
                 let empty = Map::new();
@@ -1128,7 +1159,7 @@ impl ToolEnv {
             .and_then(Value::as_str)
             .and_then(|h| numbered(h, "heavy-"))
             .ok_or("bad handle")?;
-        let session = session_key(&ctx.role);
+        let session = session_key(ctx);
         let run = lock(&self.runs).map.get(&id).cloned();
         // A worker sees only its own runs; another session's handle reads as unknown.
         let run = run
@@ -1233,9 +1264,13 @@ impl AskBook {
             .collect()
     }
 
-    /// Drops the questions of a session that ended.
+    /// Drops the questions of a session that ended; a call of it still waiting for an answer
+    /// wakes and reads "unknown question". Its hourly budget stays until it expires.
     pub fn drop_session(&self, session: &str) {
-        lock(&self.state).open.retain(|_, a| a.session != session);
+        let mut st = lock(&self.state);
+        st.open.retain(|_, a| a.session != session);
+        drop(st);
+        self.changed.notify_all();
     }
 
     pub(crate) fn ask(&self, session: &str, to: AskTarget, question: &str) -> Result<u64, String> {
@@ -1255,6 +1290,9 @@ impl AskBook {
             ));
         }
         let now = Instant::now();
+        // Budgets of sessions with no question in the last hour (ended leader runs) go.
+        st.recent
+            .retain(|_, q| q.back().is_some_and(|t| now.duration_since(*t) < HOUR));
         let recent = st.recent.entry(session.to_owned()).or_default();
         while recent
             .front()
@@ -1325,7 +1363,7 @@ impl AskBook {
 
 impl ToolEnv {
     fn ask_tool(&self, ctx: &CallCtx, args: &Value, to: AskTarget) -> Result<Value, String> {
-        let session = session_key(&ctx.role);
+        let session = session_key(ctx);
         let n = match (args.get("question"), args.get("check")) {
             (Some(q), None) => self.asks.ask(&session, to, q.as_str().unwrap_or(""))?,
             (None, Some(c)) => numbered(c.as_str().unwrap_or(""), "ask-").ok_or("bad check")?,
@@ -1345,11 +1383,13 @@ impl ToolEnv {
 // ---------------------------------------------------------------- board tools
 
 impl ToolEnv {
+    /// The `board` argument, else the default board; when the default board does not exist
+    /// and exactly one board does, that one (QC D2: a project with only `02_tasks-<f>.md`).
     fn feature_of(&self, args: &Value) -> String {
-        args.get("board")
-            .and_then(Value::as_str)
-            .unwrap_or(&self.cfg.feature)
-            .to_owned()
+        if let Some(b) = args.get("board").and_then(Value::as_str) {
+            return b.to_owned();
+        }
+        default_board(&self.cfg.repo, &self.cfg.feature)
     }
 
     /// The caller's `revision`, when given, must be the board's.
@@ -1586,11 +1626,28 @@ impl Boards for EnvBoards<'_> {
 
 impl ToolEnv {
     fn task_git(&self) -> Result<Arc<TaskGit>, Failure> {
-        let mut slot = lock(&self.task_git);
+        Self::open_git(&self.task_git, || self.cfg.git.clone(), self)
+    }
+
+    /// The merge job's runner: as [`ToolEnv::task_git`] with the merge timeout.
+    fn merge_git(&self) -> Result<Arc<TaskGit>, Failure> {
+        let opts = || vr_git_write::Options {
+            timeout: self.cfg.merge_git_timeout,
+            ..self.cfg.git.clone()
+        };
+        Self::open_git(&self.merge_git, opts, self)
+    }
+
+    fn open_git(
+        slot: &Mutex<Option<Arc<TaskGit>>>,
+        opts: impl FnOnce() -> vr_git_write::Options,
+        env: &ToolEnv,
+    ) -> Result<Arc<TaskGit>, Failure> {
+        let mut slot = lock(slot);
         if let Some(g) = slot.as_ref() {
             return Ok(Arc::clone(g));
         }
-        let g = TaskGit::open(&self.cfg.repo, &self.cfg.main_branch, self.cfg.git.clone())
+        let g = TaskGit::open(&env.cfg.repo, &env.cfg.main_branch, opts())
             .map(Arc::new)
             .map_err(Failure::lifecycle)?;
         *slot = Some(Arc::clone(&g));
@@ -1605,7 +1662,9 @@ impl ToolEnv {
             env: self,
             feature: &feature,
         };
-        let s = git.start_task(&boards, id).map_err(Failure::lifecycle)?;
+        let s = git
+            .start_task(&boards, id)
+            .map_err(|e| hook_budget(Failure::lifecycle(e)))?;
         Ok(json!({
             "board": feature, "revision": s.revision, "id": s.id, "status": "in progress",
             "worktree": s.worktree.to_string_lossy(), "branch": s.branch, "base": s.base,
@@ -1624,7 +1683,7 @@ impl ToolEnv {
         };
         let c = git
             .commit_task(&boards, id, message)
-            .map_err(Failure::lifecycle)?;
+            .map_err(|e| hook_budget(Failure::lifecycle(e)))?;
         Ok(json!({
             "board": feature, "revision": c.revision, "id": c.id, "commit": c.commit,
             "committed": c.files, "left_out": lifecycle::listed(&c.left_out),
@@ -1884,7 +1943,7 @@ impl ToolEnv {
             }
             Err(f)
         };
-        let git = match env.task_git() {
+        let git = match env.merge_git() {
             Ok(g) => g,
             Err(f) => return refused(f),
         };
@@ -1932,6 +1991,28 @@ impl ToolEnv {
         }
         env.merge_reply(&job, wait)
     }
+}
+
+/// `preferred` when that board exists or there is not exactly one board, else the only board.
+pub fn default_board(repo: &Path, preferred: &str) -> String {
+    let all = store::board_features(repo);
+    match all.as_slice() {
+        [only] if !all.iter().any(|f| f == preferred) => only.clone(),
+        _ => preferred.to_owned(),
+    }
+}
+
+/// A git write of start_task / commit_task that ran out of [`GIT_LIMIT`] says why: the limit
+/// covers the repo's hooks too (review_P2-final L4).
+fn hook_budget(mut f: Failure) -> Failure {
+    if f.text.contains("timed out") {
+        f.text.push_str(&format!(
+            " (each git write of this tool has {} s, the repo's hooks included; a hook that \
+             needs longer cannot run through this tool: tell the user)",
+            GIT_LIMIT.as_secs()
+        ));
+    }
+    f
 }
 
 // ---------------------------------------------------------------- agents (P2-12b, AC-O6)
@@ -2723,11 +2804,71 @@ impl ToolEnv {
                 break x;
             }
         };
+        let stalled = exit.stalled;
         lock(&e.run).exit = Some(exit);
         self.asks.drop_session(&e.key);
+        if stalled {
+            self.mark_stalled(e);
+        }
         self.forget_worker(&e.board, &e.task_id, e.pid);
         self.agents.emit(e, AgentEventKind::Ended);
         self.agents.bump();
+    }
+
+    /// AC-O5: the watchdog stopped this worker after the stall limit with no output. Its row
+    /// becomes `stalled` (so the Board tab no longer shows a healthy row with no live agent, and
+    /// its files are free for scheduling again), with one notice. A row the leader already
+    /// moved to a state no worker runs in (done, merging, dropped, paused…) is left as it is.
+    fn mark_stalled(&self, e: &AgentEntry) {
+        let limit = lock(&self.workers)
+            .as_ref()
+            .map_or(worker::DEFAULT_STALL, |w| w.limits.stall);
+        let minutes = limit.as_secs().div_ceil(60);
+        let agent = e.agent.name();
+        let status =
+            format!("stalled ({agent} gave no output for {minutes} min; vr-ide stopped it)");
+        let hit = std::cell::Cell::new(false);
+        let ok = self.mark_row(&e.board, &e.task_id, |row| {
+            let live = matches!(
+                row.status_kind(),
+                Some(
+                    Status::InProgress
+                        | Status::Running
+                        | Status::Review
+                        | Status::Qc
+                        | Status::Fix
+                )
+            );
+            if live {
+                row.status = status.clone();
+            }
+            hit.set(live);
+        });
+        let marked = ok && hit.get();
+        let row = if marked {
+            "its row is now stalled"
+        } else {
+            "its row was left as it is"
+        };
+        self.notice(format!(
+            "{}: {} {agent} ({}) gave no output for {minutes} min and was stopped; {row}",
+            e.board, e.task_id, e.handle
+        ));
+    }
+
+    /// Waits up to `max` until every worker started here has ended and its supervisor removed
+    /// its run files (the runtime's drop, after the children were stopped). True when all did.
+    pub fn wait_workers_ended(&self, max: Duration) -> bool {
+        let end = Instant::now() + max;
+        loop {
+            if self.agents.all().iter().all(|e| e.finished()) {
+                return true;
+            }
+            if Instant::now() >= end {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     fn on_signal(&self, e: &AgentEntry, s: Signal) {
@@ -2890,7 +3031,7 @@ impl ToolEnv {
             .get("notes")
             .and_then(Value::as_str)
             .map(|n| plain_notes(n, MAX_NOTES as usize));
-        let key = session_key(&ctx.role);
+        let key = session_key(ctx);
         let entry = self
             .agents
             .all()
@@ -3002,7 +3143,7 @@ fn id_schema() -> Value {
 }
 
 fn board_schema() -> Value {
-    json!({"type": "string", "minLength": 1, "maxLength": 32, "description": "feature board name (default: the run's board)"})
+    json!({"type": "string", "minLength": 1, "maxLength": 32, "description": "feature board name (default: main, or the only board when there is no main)"})
 }
 
 fn revision_schema() -> Value {
@@ -3140,7 +3281,7 @@ impl Kind {
                 }}),
             ),
             Kind::CommitTask => (
-                "Commits, in the task's worktree, the changed files its Files globs name; other changed files are listed in left_out and never added. Refused when the Files cell cannot be parsed or no changed file is in scope. message defaults to '<id>: <task>'.",
+                "Commits, in the task's worktree, the changed files its Files globs name; other changed files are listed in left_out and never added. Refused when the Files cell cannot be parsed or no changed file is in scope. message defaults to '<id>: <task>'. Each git write has 40 s, the repo's pre-commit hooks included.",
                 json!({"type": "object", "additionalProperties": false, "required": ["id"], "properties": {
                     "board": board_schema(), "id": id_schema(),
                     "message": {"type": "string", "minLength": 1, "maxLength": MAX_MESSAGE},
@@ -3384,8 +3525,19 @@ mod tests {
         }
     }
 
-    /// Validates like the server, then calls.
+    /// Validates like the server, then calls (as session 0).
     fn call(env: &Arc<ToolEnv>, kind: Kind, role: &Role, args: Value) -> ToolResult {
+        call_as(env, kind, role, 0, args)
+    }
+
+    /// [`call`] as the session (grant) `session`.
+    fn call_as(
+        env: &Arc<ToolEnv>,
+        kind: Kind,
+        role: &Role,
+        session: usize,
+        args: Value,
+    ) -> ToolResult {
         let t = TeamTool {
             kind,
             env: env.clone(),
@@ -3397,6 +3549,7 @@ mod tests {
             &CallCtx {
                 role: role.clone(),
                 peer_pid: 1,
+                session,
             },
             args,
         )
@@ -4003,9 +4156,20 @@ mod tests {
             worktree: fx.repo.join(".claude/worktrees/W1"),
             agent: Agent::Qc,
         };
-        assert_eq!(session_key(dev), "worker:W1:developer");
-        assert_eq!(session_key(verifier), "worker:W1:qc");
-        assert_eq!(session_key(&Role::Leader), "leader");
+        let key = |role: &Role, session| {
+            session_key(&CallCtx {
+                role: role.clone(),
+                peer_pid: 1,
+                session,
+            })
+        };
+        // The worker key does not depend on the grant; every leader grant has its own.
+        assert_eq!(key(dev, 7), "worker:W1:developer");
+        assert_eq!(key(verifier, 8), "worker:W1:qc");
+        assert_eq!(key(&Role::Leader, 3), "leader:3");
+        assert_ne!(key(&Role::Leader, 3), key(&Role::Leader, 4));
+        assert_eq!(asker_label("leader:3"), "leader");
+        assert_eq!(asker_label("worker:W1:qc"), "worker:W1:qc");
         let v = ok(call(
             &fx.env,
             Kind::AskLeader,
@@ -4037,6 +4201,154 @@ mod tests {
             json!({"question": "again?", "wait_ms": 0}),
         );
         assert!(refused(r).contains("already has an open question"));
+    }
+
+    #[test]
+    fn the_merge_job_has_its_own_git_limit_and_commit_task_names_the_hook_budget() {
+        // review_P2-final L4.
+        let fx = fixture();
+        let mut cfg = ToolConfig::new(&fx.repo, "main");
+        cfg.git.timeout = Duration::from_secs(900);
+        let env = ToolEnv::new(cfg, Access::ReadOnly, fx.env.heavy.clone());
+        assert_eq!(
+            env.cfg.git.timeout, GIT_LIMIT,
+            "start/commit stay inside the call"
+        );
+        assert_eq!(env.cfg.merge_git_timeout, MERGE_GIT_LIMIT);
+        assert!(MERGE_GIT_LIMIT > GIT_LIMIT * 5);
+        let f = hook_budget(Failure::text("git: git commit timed out"));
+        assert!(
+            f.text.contains("40 s, the repo's hooks included"),
+            "{}",
+            f.text
+        );
+        let f = hook_budget(Failure::text("git: refused"));
+        assert_eq!(f.text, "git: refused");
+        let desc = Kind::CommitTask.spec().description;
+        assert!(
+            desc.contains(&format!("{} s", GIT_LIMIT.as_secs())),
+            "{desc}"
+        );
+    }
+
+    #[test]
+    fn the_default_board_is_the_only_board_when_there_is_no_main() {
+        // QC D2.
+        let d = tempfile::tempdir().unwrap();
+        let ws = d.path().join(".vr-team/workspace");
+        fs::create_dir_all(&ws).unwrap();
+        assert_eq!(default_board(d.path(), "main"), "main", "no board at all");
+        fs::write(ws.join("02_tasks-demo.md"), "x").unwrap();
+        assert_eq!(default_board(d.path(), "main"), "demo");
+        fs::write(ws.join("board-ops.json"), "{}").unwrap();
+        assert_eq!(
+            default_board(d.path(), "main"),
+            "main",
+            "two boards: no guess"
+        );
+        fs::remove_file(ws.join("board-ops.json")).unwrap();
+        fs::write(ws.join("02_tasks.md"), "x").unwrap();
+        assert_eq!(default_board(d.path(), "main"), "main");
+        assert_eq!(
+            store::board_features(d.path()),
+            ["demo".to_owned(), "main".to_owned()]
+        );
+    }
+
+    #[test]
+    fn every_leader_run_has_its_own_question_and_its_answer_reaches_no_other() {
+        // review_P2-final M1, SEC-O12: two leader runs (two team tabs, or a run and the one
+        // that replaced it) are two sessions, keyed by their grant.
+        let fx = fixture();
+        let l = &Role::Leader;
+        let ask = |session, q: &str| {
+            ok(call_as(
+                &fx.env,
+                Kind::AskUser,
+                l,
+                session,
+                json!({"question": q, "wait_ms": 0}),
+            ))["id"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        let a = ask(1, "from A?");
+        // B is not blocked by A's open question...
+        let b = ask(2, "from B?");
+        // ...but each run still has one open question at a time.
+        let r = call_as(
+            &fx.env,
+            Kind::AskUser,
+            l,
+            1,
+            json!({"question": "again?", "wait_ms": 0}),
+        );
+        assert!(refused(r).contains("already has an open question"));
+        let open = fx.env.asks().open_for(AskTarget::User);
+        assert_eq!(
+            open.iter().map(|(_, s, _)| s.as_str()).collect::<Vec<_>>(),
+            ["leader:1", "leader:2"]
+        );
+        // A's answer reaches A only: B cannot collect it.
+        assert!(fx.env.asks().answer(&a, AskTarget::User, "yes A"));
+        let r = call_as(
+            &fx.env,
+            Kind::AskUser,
+            l,
+            2,
+            json!({"check": a, "wait_ms": 0}),
+        );
+        assert!(refused(r).contains("unknown question"));
+        let v = ok(call_as(
+            &fx.env,
+            Kind::AskUser,
+            l,
+            1,
+            json!({"check": a, "wait_ms": 0}),
+        ));
+        assert_eq!(v["answer"], "yes A");
+        // B's run ends while it waits for its answer: its question goes, the wait wakes, and
+        // the next run is not blocked by it.
+        let env = fx.env.clone();
+        let check = b.clone();
+        let waiting = std::thread::spawn(move || {
+            call_as(
+                &env,
+                Kind::AskUser,
+                &Role::Leader,
+                2,
+                json!({"check": check, "wait_ms": 20000}),
+            )
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        let t0 = Instant::now();
+        fx.env.asks().drop_session(&crate::orch::mcp::leader_key(2));
+        assert!(refused(waiting.join().unwrap()).contains("unknown question"));
+        assert!(t0.elapsed() < Duration::from_secs(5), "the wait woke");
+        assert!(fx.env.asks().open_for(AskTarget::User).is_empty());
+        assert!(!fx.env.asks().answer(&b, AskTarget::User, "late"));
+        ask(3, "next run?");
+        // The budget is per run too: ten for run 4 whatever run 3 asked.
+        for i in 0..ASKS_PER_HOUR {
+            let id = ask(4, &format!("q{i}"));
+            assert!(fx.env.asks().answer(&id, AskTarget::User, "a"));
+            ok(call_as(
+                &fx.env,
+                Kind::AskUser,
+                l,
+                4,
+                json!({"check": id, "wait_ms": 0}),
+            ));
+        }
+        let r = call_as(
+            &fx.env,
+            Kind::AskUser,
+            l,
+            4,
+            json!({"question": "eleventh", "wait_ms": 0}),
+        );
+        assert!(refused(r).contains("per hour"));
     }
 
     #[test]
@@ -4124,7 +4436,7 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert_eq!(open[0].1, "leader");
+        assert_eq!(open[0].1, "leader:0");
         assert!(fx.env.asks().answer(&open[0].0, AskTarget::User, "yes"));
         assert_eq!(asker.join().unwrap()["answer"], "yes");
 
@@ -5049,6 +5361,58 @@ exit 0
             // The short list without a handle.
             let all = ok(call(&fx.env, Kind::AgentStatus, &Role::Leader, json!({})));
             assert_eq!(all["agents"].as_array().unwrap().len(), cases.len());
+        }
+
+        #[test]
+        fn a_worker_the_watchdog_stops_as_stalled_marks_its_row_stalled() {
+            // review_P2-final M2, AC-O5: spawn_agent, the worker's real supervisor and reader,
+            // and the watchdog pass the runtime runs every tick; no test hook in between.
+            let init =
+                fs::read_to_string(crate::orch::stream::tests::fixture_dir().join("normal.jsonl"))
+                    .unwrap();
+            let first = init.lines().next().unwrap().to_owned();
+            let fx = afx(&[("T1", "queued", &first)], true);
+            let h = spawn(&fx, "T1", "developer");
+            let end = Instant::now() + Duration::from_secs(10);
+            while status(&fx, &h)["state"] != "running" {
+                assert!(Instant::now() < end);
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert_eq!(row(&fx, "T1")["status"], "in progress");
+            let wenv = lock(&fx.env.workers).clone().unwrap();
+            let pid = fx.env.agents.get(&h).unwrap().pid;
+            // Silent past the stall limit: the watchdog stops the group, the reader records the
+            // exit and the row follows.
+            let later = Instant::now() + wenv.limits.stall + Duration::from_secs(1);
+            assert_eq!(wenv.dog.tick(later), vec![pid]);
+            let e = fx.env.agents.get(&h).unwrap();
+            let end = Instant::now() + Duration::from_secs(10);
+            while !e.finished() {
+                assert!(Instant::now() < end, "the stalled worker never ended");
+                wenv.dog.tick(Instant::now() + wenv.limits.stall * 2);
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert_eq!(status(&fx, &h)["exit"]["stalled"], true);
+            let r = row(&fx, "T1");
+            let text = r["status"].as_str().unwrap();
+            assert_eq!(Status::parse(text), Some(Status::Stalled), "{text}");
+            assert_eq!(
+                text,
+                "stalled (developer gave no output for 1 min; vr-ide stopped it)"
+            );
+            assert!(r["runtime"].get("pid").is_none(), "{r}");
+            let notes = fx.env.take_notices();
+            assert_eq!(
+                notes
+                    .iter()
+                    .filter(|n| n.contains("T1 developer") && n.contains("row is now stalled"))
+                    .count(),
+                1,
+                "{notes:?}"
+            );
+            // A stalled row can be started again.
+            let again = spawn(&fx, "T1", "developer");
+            kill(&fx, &again);
         }
 
         #[test]

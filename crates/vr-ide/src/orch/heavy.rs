@@ -109,24 +109,49 @@ fn free_gb(path: &Path) -> io::Result<u64> {
     Ok(st.f_bavail.saturating_mul(st.f_frsize) / GIB)
 }
 
+/// The longest [`local_md`] waits for git: it runs on the UI thread at runtime start.
+const LOCAL_MD_GIT_LIMIT: Duration = Duration::from_secs(2);
+
 /// local.md of `cwd`, else of the main worktree (a git worktree has no copy of the ignored file).
+/// git runs as vr-ide's other reads do ([`super::runtime::git_in`]: outer `GIT_*` removed, so
+/// `GIT_DIR` cannot point it at another repo's local.md; no fsmonitor, no hooks) and within
+/// [`LOCAL_MD_GIT_LIMIT`] (review_P2-final L5).
 fn local_md(cwd: &Path) -> Option<PathBuf> {
     if let Some(here) = local_md_at(cwd) {
         return Some(here);
     }
-    let out = Command::new("git")
-        .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
-        .current_dir(cwd)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
+    let mut cmd = super::runtime::git_in(cwd);
+    cmd.args(["rev-parse", "--path-format=absolute", "--git-common-dir"]);
+    let out = output_within(cmd, LOCAL_MD_GIT_LIMIT)?;
     let common = String::from_utf8(out.stdout).ok()?;
     let common = common.trim();
     if !out.status.success() || common.is_empty() {
         return None;
     }
     local_md_at(Path::new(common).parent()?)
+}
+
+/// The output of `cmd` (stdin null, stderr dropped), or None when it cannot start or runs past
+/// `limit` (it is killed then). For short reads only: stdout must fit the pipe buffer.
+fn output_within(mut cmd: Command, limit: Duration) -> Option<std::process::Output> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let end = Instant::now() + limit;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return child.wait_with_output().ok(),
+            Ok(None) if Instant::now() < end => std::thread::sleep(Duration::from_millis(5)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
 }
 
 /// `<root>/.vr-team/local.md` when it is a file. Like run-heavy.sh (T9) there is no fallback to
@@ -1437,6 +1462,20 @@ mod tests {
             .run(cmd(root, &["sleep", "1"]), WallLimit::Unlimited)
             .unwrap();
         assert_eq!(done(&h, id).exit, 0);
+    }
+
+    #[test]
+    fn the_local_md_git_read_is_bounded() {
+        // review_P2-final L5: a git that hangs (a stuck filesystem) never holds the UI pass.
+        let t0 = Instant::now();
+        let mut slow = Command::new("sleep");
+        slow.arg("5");
+        assert!(output_within(slow, Duration::from_millis(100)).is_none());
+        assert!(t0.elapsed() < Duration::from_secs(2), "{:?}", t0.elapsed());
+        let mut quick = Command::new("echo");
+        quick.arg("hi");
+        let out = output_within(quick, Duration::from_secs(5)).unwrap();
+        assert_eq!(out.stdout, b"hi\n");
     }
 
     #[test]

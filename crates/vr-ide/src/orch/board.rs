@@ -68,6 +68,9 @@ pub enum Status {
     Merging,
     Paused,
     Blocked,
+    /// The watchdog stopped the row's worker after the stall limit with no output (AC-O5);
+    /// the leader decides what follows (spawn again, or another status).
+    Stalled,
     Done,
     Dropped,
     Split,
@@ -86,6 +89,7 @@ impl Status {
         ("merging", Status::Merging),
         ("paused", Status::Paused),
         ("blocked", Status::Blocked),
+        ("stalled", Status::Stalled),
         ("done", Status::Done),
         ("dropped", Status::Dropped),
         ("split", Status::Split),

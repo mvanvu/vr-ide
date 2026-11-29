@@ -107,6 +107,9 @@ pub enum StoreError {
     WrongRepo,
     /// No live process has this pid.
     NoProcess(u32),
+    /// The runtime that held the orchestrator lock stopped and let it go
+    /// ([`OrchestratorLock::release`]): a call still running from it writes nothing more.
+    Released,
     Io(io::Error),
 }
 
@@ -120,6 +123,7 @@ impl fmt::Display for StoreError {
             StoreError::NotARegularFile(n) => write!(f, "{n} is a link or not a regular file"),
             StoreError::TooLarge(n) => write!(f, "{n} is larger than {MAX_FILE} bytes"),
             StoreError::ReadOnly => write!(f, "another vr-ide orchestrates this repo (read-only)"),
+            StoreError::Released => write!(f, "the team runtime stopped; nothing more is written"),
             StoreError::NoBoard => write!(f, "no board yet"),
             StoreError::Exists => write!(f, "the board already exists"),
             StoreError::Stale { expected, found } => {
@@ -161,10 +165,12 @@ type Result<T> = std::result::Result<T, StoreError>;
 
 // ---------------------------------------------------------------- orchestrator lock
 
-/// Proof that this process orchestrates the repo. Dropping it releases the lock.
+/// Proof that this process orchestrates the repo. Dropping it, or [`OrchestratorLock::release`],
+/// releases the lock.
 #[derive(Debug)]
 pub struct OrchestratorLock {
-    _fd: OwnedFd,
+    /// None once released: owner stores holding this lock refuse every write from then on.
+    fd: Mutex<Option<OwnedFd>>,
     /// `(st_dev, st_ino)` of the repo's `.vr-team/`: an owner store only opens that repo.
     team_id: (u64, u64),
     /// Boards already reconciled under this lock.
@@ -196,7 +202,7 @@ impl OrchestratorLock {
             Ok(()) => {
                 let _ = add_lines(&team, ".gitignore", &[TEAM_IGNORE_LINES[1]], &[]);
                 Ok(Some(OrchestratorLock {
-                    _fd: fd,
+                    fd: Mutex::new(Some(fd)),
                     team_id: dir_id(&team)?,
                     reconciled: Mutex::new(BTreeSet::new()),
                 }))
@@ -204,6 +210,18 @@ impl OrchestratorLock {
             Err(Errno::WOULDBLOCK) => Ok(None),
             Err(e) => Err(e.into()),
         }
+    }
+
+    /// Lets the lock go now, although tool threads may still hold this value (review_P2-final
+    /// L1): another runtime can take it at once, and every owner store on this lock refuses
+    /// writes from then on ([`StoreError::Released`]).
+    pub fn release(&self) {
+        drop(self.fd.lock().unwrap_or_else(|e| e.into_inner()).take());
+    }
+
+    /// Still held (not [`OrchestratorLock::release`]d).
+    pub fn held(&self) -> bool {
+        self.fd.lock().unwrap_or_else(|e| e.into_inner()).is_some()
     }
 }
 
@@ -523,6 +541,7 @@ impl BoardStore {
             Err(Errno::WOULDBLOCK) => return Ok(false),
             Err(e) => return Err(e.into()),
         }
+        self.still_owner()?;
         self.sync_locked(false)?;
         drop(ws);
         Ok(true)
@@ -713,7 +732,18 @@ impl BoardStore {
         let team = open_team_dir(&self.repo)?;
         let ws = open_workspace(&team, &self.repo, TEAM_DIR, false)?;
         rustix::fs::flock(&ws, FlockOperation::LockExclusive)?;
+        // Checked under the workspace flock: a runtime that took the orchestrator lock after
+        // ours was released writes under the same flock, so no write of ours follows its own.
+        self.still_owner()?;
         Ok(ws)
+    }
+
+    /// An owner store whose orchestrator lock was released writes nothing more.
+    fn still_owner(&self) -> Result<()> {
+        match &self.access {
+            Access::Owner(l) if !l.held() => Err(StoreError::Released),
+            _ => Ok(()),
+        }
     }
 
     /// Brings the cached board in line with the disk under the lock (owner only).
@@ -1128,6 +1158,38 @@ fn open_team_dir(repo: &Path) -> Result<OwnedFd> {
 /// The state folder a store reads: [`TEAM_DIR`], except that a read-only viewer takes the legacy
 /// folder when `.vr-team/` does not exist (D110; a repo not yet migrated). Only "does not exist"
 /// falls back: a link or a file named `.vr-team` is refused as before.
+/// The features of the boards in the workspace a read-only view of `repo` reads (`.vr-team/`,
+/// else the legacy folder), from their markdown (`02_tasks.md` → `main`, `02_tasks-<f>.md`) or
+/// their JSON (`board-<f>.json`); sorted, each once, valid names only. Names only: nothing is
+/// opened or followed.
+pub fn board_features(repo: &Path) -> Vec<String> {
+    let ws = repo
+        .join(team_name_for(repo, &Access::ReadOnly))
+        .join(WORKSPACE_DIR);
+    let mut out: Vec<String> = std::fs::read_dir(ws)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            let feature = if name == "02_tasks.md" {
+                MAIN_FEATURE.to_owned()
+            } else if let Some(f) = name.strip_prefix("board-") {
+                f.strip_suffix(".json")?.to_owned()
+            } else {
+                name.strip_prefix("02_tasks-")?
+                    .strip_suffix(".md")?
+                    .to_owned()
+            };
+            let (json, md) = board_names(&feature).ok()?;
+            (name == json || name == md).then_some(feature)
+        })
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
 fn team_name_for(repo: &Path, access: &Access) -> &'static str {
     if matches!(access, Access::Owner(_)) {
         return TEAM_DIR;

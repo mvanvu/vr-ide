@@ -406,3 +406,55 @@ fn orch_board_poll_skips_the_read_while_the_files_are_unchanged() {
     std::fs::write(&md, format!("{SMALL}| A2 | second | fe | done | 1 |\n")).unwrap();
     assert!(board_tab::poll(&mut app, t0 + Duration::from_secs(2)));
 }
+
+#[test]
+fn orch_board_shows_a_feature_board_and_steps_through_several() {
+    // QC D2: a project with only `02_tasks-<feature>.md` shows that board; with several, the
+    // header names the one shown and ←/→ step through them.
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join(".vr-team/workspace");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(
+        ws.join("02_tasks-ops.md"),
+        SMALL.replace("first", "ops task"),
+    )
+    .unwrap();
+    let (mut app, _) = test_app(dir.path());
+    app.ai.visible = true;
+    app.focus = Focus::Ai;
+    board_tab::show(&mut app);
+    let tab = app.ai.board.as_ref().unwrap();
+    assert_eq!(tab.feature, "ops");
+    let t = screen(&mut app, 140, 24);
+    assert!(text(&t).contains("ops task"), "{}", text(&t));
+    assert!(text(&t).contains("Team board · ops"), "{}", text(&t));
+    assert!(!text(&t).contains("(1/1)"), "one board: no chooser");
+    // A second board appears: the view keeps ops and offers ←/→.
+    std::fs::write(
+        ws.join("02_tasks-demo.md"),
+        SMALL.replace("first", "demo task"),
+    )
+    .unwrap();
+    board_tab::poll(&mut app, Instant::now());
+    let tab = app.ai.board.as_ref().unwrap();
+    assert_eq!(tab.features, ["demo", "ops"]);
+    assert_eq!(tab.feature, "ops");
+    let t = screen(&mut app, 140, 24);
+    assert!(text(&t).contains("ops (2/2)"), "{}", text(&t));
+    assert_eq!(
+        app.t("orch_board.hint_boards"),
+        "Esc closes · ↑↓ scroll · ←→ board"
+    );
+    let right = KeyEvent::new(KeyCode::Right, KeyModifiers::NONE);
+    assert!(board_tab::handle_key(&mut app, &right));
+    let t = screen(&mut app, 140, 24);
+    assert!(text(&t).contains("demo task"), "{}", text(&t));
+    assert!(text(&t).contains("demo (1/2)"), "{}", text(&t));
+    // A main board is preferred when the view opens fresh.
+    std::fs::write(ws.join("02_tasks.md"), SMALL.replace("first", "main task")).unwrap();
+    board_tab::close(&mut app);
+    board_tab::show(&mut app);
+    assert_eq!(app.ai.board.as_ref().unwrap().feature, "main");
+    // Nothing was written: a viewer imports nothing.
+    assert!(!ws.join("board-ops.json").exists());
+}

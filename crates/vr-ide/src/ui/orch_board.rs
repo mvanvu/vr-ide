@@ -25,7 +25,7 @@ const TASK_MIN: usize = 12;
 /// Rows the summary line needs on the screen to be worth its space.
 const SUMMARY_MIN_HEIGHT: u16 = 10;
 
-const STATES: [Status; 13] = [
+const STATES: [Status; 14] = [
     Status::InProgress,
     Status::Running,
     Status::Review,
@@ -33,6 +33,7 @@ const STATES: [Status; 13] = [
     Status::Fix,
     Status::Merging,
     Status::Blocked,
+    Status::Stalled,
     Status::Paused,
     Status::Waiting,
     Status::Queued,
@@ -146,7 +147,7 @@ fn status_text(app: &App, row: &Row) -> String {
 fn status_style(row: &Row, theme: &Theme) -> Style {
     match row.status_kind() {
         Some(Status::Done) => theme.ok,
-        Some(Status::Blocked) | None => theme.error,
+        Some(Status::Blocked | Status::Stalled) | None => theme.error,
         Some(Status::Paused | Status::Fix) => theme.warning,
         Some(
             Status::InProgress | Status::Running | Status::Review | Status::Qc | Status::Merging,
@@ -167,6 +168,7 @@ fn status_label(app: &App, s: Status) -> &'static str {
         Status::Merging => app.t("orch_board.s_merging"),
         Status::Paused => app.t("orch_board.s_paused"),
         Status::Blocked => app.t("orch_board.s_blocked"),
+        Status::Stalled => app.t("orch_board.s_stalled"),
         Status::Done => app.t("orch_board.s_done"),
         Status::Dropped => app.t("orch_board.s_dropped"),
         Status::Split => app.t("orch_board.s_split"),
@@ -210,10 +212,11 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &mut App, theme: &Theme) {
         return;
     };
     // With a question open the keys line names `a` (answer).
-    let hint = if tab.ask.is_some() {
-        app.t("orch_board.hint_ask")
-    } else {
-        app.t("orch_board.hint")
+    let hint = match (tab.ask.is_some(), tab.features.len() > 1) {
+        (true, true) => app.t("orch_board.hint_ask_boards"),
+        (true, false) => app.t("orch_board.hint_ask"),
+        (false, true) => app.t("orch_board.hint_boards"),
+        (false, false) => app.t("orch_board.hint"),
     };
     let title = app.t("orch_board.title");
     let w = usize::from(area.width);
@@ -223,10 +226,23 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &mut App, theme: &Theme) {
     };
 
     // Header: the title and the board's revision, the keys on the right when there is room.
+    // Several boards: which one, and its place among them (QC D2).
+    let which = match tab.features.iter().position(|f| *f == tab.feature) {
+        Some(i) if tab.features.len() > 1 => format!(
+            " · {} ({}/{})",
+            sanitize(&tab.feature),
+            i + 1,
+            tab.features.len()
+        ),
+        _ if tab.feature != crate::orch::store::MAIN_FEATURE => {
+            format!(" · {}", sanitize(&tab.feature))
+        }
+        _ => String::new(),
+    };
     let rev = tab.board.as_ref().map(|b| b.revision);
     let head = match rev {
-        Some(r) => format!(" {title} · rev {r}"),
-        None => format!(" {title}"),
+        Some(r) => format!(" {title}{which} · rev {r}"),
+        None => format!(" {title}{which}"),
     };
     line(buf, y, area.x, &head, w, base.add_modifier(Modifier::BOLD));
     let hint_w = width_of(hint);
@@ -385,6 +401,7 @@ fn status_label_key(s: Status) -> &'static str {
         Status::Merging => "merging",
         Status::Paused => "paused",
         Status::Blocked => "blocked",
+        Status::Stalled => "stalled",
         Status::Done => "done",
         Status::Dropped => "dropped",
         Status::Split => "split",
