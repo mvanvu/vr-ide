@@ -66,8 +66,18 @@ impl Sender {
             // Data after End is never written, as the handler stops writing at End.
             Inbound::Data(d) if s.end || d.is_empty() => return Ok(()),
             Inbound::Data(d) => {
-                if s.data.len().saturating_add(d.len()) > INBOX_BYTES {
+                let need = s.data.len().saturating_add(d.len());
+                if need > INBOX_BYTES {
                     return Err(PushError::Full);
+                }
+                // Grow by doubling as usual, but never past the bound: plain growth could leave
+                // close to twice `INBOX_BYTES` allocated after a partial drain.
+                if need > s.data.capacity() {
+                    let target = need
+                        .max(s.data.capacity().saturating_mul(2))
+                        .min(INBOX_BYTES);
+                    let len = s.data.len();
+                    s.data.reserve_exact(target - len);
                 }
                 s.data.extend(d);
             }
@@ -194,6 +204,36 @@ mod tests {
         assert_eq!(bytes, INBOX_BYTES);
         tx.push(Inbound::Data(vec![4; INBOX_BYTES]))
             .expect("room again");
+    }
+
+    #[test]
+    fn inbox_buffer_never_grows_past_its_bound_across_pushes_and_partial_drains() {
+        const K: usize = 1024;
+        let (tx, rx) = pair();
+        let cap = |rx: &Receiver| rx.0.lock().data.capacity();
+        // The reviewer's case: 192 KiB in, 64 KiB out, 128 KiB in.
+        tx.push(Inbound::Data(vec![1; 192 * K])).expect("push");
+        assert!(cap(&rx) <= INBOX_BYTES, "capacity {}", cap(&rx));
+        assert!(matches!(rx.recv_timeout(NOW), Ok(Inbound::Data(d)) if d.len() == MAX_DATA));
+        tx.push(Inbound::Data(vec![2; 128 * K])).expect("push");
+        assert!(cap(&rx) <= INBOX_BYTES, "capacity {}", cap(&rx));
+        // Tiny frames and odd sizes between partial drains, always filled to the bound.
+        for round in 0..200usize {
+            let _ = rx.recv_timeout(NOW);
+            let room = INBOX_BYTES - rx.0.lock().data.len();
+            let n = (round * 7919 % (64 * K)).clamp(1, room.max(1));
+            if room > 0 {
+                tx.push(Inbound::Data(vec![3; n])).expect("push");
+            }
+            for _ in 0..(room - n.min(room)).min(64) {
+                tx.push(Inbound::Data(vec![4])).expect("push");
+            }
+            assert!(
+                cap(&rx) <= INBOX_BYTES,
+                "round {round}: capacity {}",
+                cap(&rx)
+            );
+        }
     }
 
     #[test]
