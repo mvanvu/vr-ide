@@ -64,6 +64,22 @@ pub const OFF_MARK: &str = " ⊘";
 /// rounded to the minute.
 pub const RESET_MARGIN: Duration = Duration::from_secs(30);
 
+#[cfg(test)]
+thread_local! {
+    /// Seconds a test has moved the wall clock on (a machine that slept).
+    pub(crate) static WALL_SKEW: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
+}
+
+/// The wall clock (unix seconds). A wait for a reset is measured against it: it goes on while
+/// the machine sleeps, which the loop's clock does not.
+fn wall() -> i64 {
+    #[cfg(test)]
+    let skew = WALL_SKEW.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    let skew = 0;
+    usage::now_secs().saturating_add(skew)
+}
+
 /// What a session keeps for its switches.
 #[derive(Default)]
 pub(crate) struct State {
@@ -84,7 +100,8 @@ pub(crate) struct State {
 
 /// A session waiting for the earliest known reset of its accounts (D90).
 struct Wait {
-    /// The reset plus [`RESET_MARGIN`], on the loop's clock.
+    /// The reset plus [`RESET_MARGIN`], on the loop's clock: when the wait ends should the
+    /// wall clock, which it is measured against, have been set back meanwhile.
     at: Instant,
     /// The account whose reset it is: the session's own (the live run is continued) or another
     /// one (the conversation is resumed there by id, as a switch does).
@@ -105,6 +122,18 @@ impl State {
     #[cfg(test)]
     pub(crate) fn waiting(&self) -> bool {
         self.wait.is_some()
+    }
+
+    /// The reset the session waits for (unix seconds).
+    #[cfg(test)]
+    pub(crate) fn waits_until(&self) -> Option<i64> {
+        self.wait.as_ref().map(|w| w.reset)
+    }
+
+    /// A switch started a run in this tab at `at` (SEC-29).
+    #[cfg(test)]
+    pub(crate) fn count_start(&mut self, at: Instant) {
+        self.times.push(at);
     }
 
     /// The old run is being ended (its limit event is the one being handled).
@@ -382,7 +411,7 @@ pub fn on_limit(app: &mut App, i: usize, now: Instant) {
         ));
         return;
     }
-    move_on(app, i, now, usage::now_secs());
+    move_on(app, i, now, wall());
 }
 
 /// Session `i` leaves its account: the next usable one takes over (its run hung up first), or,
@@ -435,11 +464,12 @@ fn move_on(app: &mut App, i: usize, now: Instant, secs: i64) {
     });
 }
 
-/// No account to switch to (D90): when every other account was passed over for its limit and a
-/// reset ahead is known, of the session's own account (`until`) or of another one, the session
-/// waits for the earliest one and the notice says when and where it goes on; else the notice of
-/// [`none_left`]. A guessed reset is never waited for; an account passed over for another
-/// reason (never used, busy, not logged in) leaves the session to the user.
+/// No account to switch to (D90): when every other account was passed over for its limit, or
+/// as busy (D94), and a reset ahead is known, of the session's own account (`until`, to the
+/// second when its report has it) or of another one, the session waits for the earliest one
+/// and the notice says when and where it goes on; else the notice of [`none_left`]. A guessed
+/// reset is never waited for; an account passed over for another reason (never used, not
+/// shared, not ready, not logged in) leaves the session to the user.
 fn wait_or_notice(
     app: &mut App,
     i: usize,
@@ -452,7 +482,7 @@ fn wait_or_notice(
     let tool = s.tool.clone();
     let here = s.account.clone();
     let soonest = until
-        .map(|t| (t, here))
+        .map(|t| (exact(t, s.usage.as_ref()), here))
         .into_iter()
         .chain(skipped.iter().filter_map(|(a, why)| match why {
             Skip::Limited(Some(t)) => Some((*t, a.clone())),
@@ -467,7 +497,7 @@ fn wait_or_notice(
         .is_some_and(|state| !accounts::for_tool(state, &tool).is_empty());
     let all = skipped
         .iter()
-        .all(|(_, why)| matches!(why, Skip::Limited(_)));
+        .all(|(_, why)| matches!(why, Skip::Limited(_) | Skip::Busy));
     let Some((t, to)) = soonest.filter(|_| named && all) else {
         none_left(app, &tool, skipped);
         return;
@@ -487,8 +517,24 @@ fn wait_or_notice(
     ));
 }
 
+/// The reset `shown` on the tool's screen, to the second: the report of the same run has the
+/// window's reset exactly, where the screen rounds it to the minute. `shown` itself when no
+/// window of the report resets within a minute of it.
+pub(crate) fn exact(shown: i64, report: Option<&usage::Usage>) -> i64 {
+    report
+        .into_iter()
+        .flat_map(|u| [u.five_hour, u.seven_day])
+        .flatten()
+        .filter_map(|w| w.resets_at)
+        .filter(|t| (t - shown).abs() < 60)
+        .max()
+        .unwrap_or(shown)
+}
+
 /// The wait of session `i` (D90): ended by any input to the session, another run in the tab,
-/// a switch under way or auto-switch turned off; at its time the session goes on, on its own
+/// a switch under way or auto-switch turned off; once the wall clock is past the reset by
+/// [`RESET_MARGIN`] (or the loop's clock has counted that long, should the wall clock have been
+/// set back) the session goes on, on its own
 /// account (the live run gets the continue prompt) or on another one (resumed by id, as a
 /// switch does). True when something changed on screen.
 fn wait_over(app: &mut App, i: usize, now: Instant) -> bool {
@@ -505,15 +551,17 @@ fn wait_over(app: &mut App, i: usize, now: Instant) -> bool {
         s.switch.wait = None;
         return false;
     }
-    if now < w.at {
+    let margin = i64::try_from(RESET_MARGIN.as_secs()).unwrap_or(0);
+    if wall() < w.reset.saturating_add(margin) && now < w.at {
         return false;
     }
     let Some(w) = s.switch.wait.take() else {
         return false;
     };
     if w.to != s.account {
-        // Its reset has passed by the loop's clock: a limit ending by then is over.
-        move_on(app, i, now, usage::now_secs().max(w.reset));
+        // Its reset has passed, by the loop's clock if not by the wall clock: a limit ending
+        // by then is over.
+        move_on(app, i, now, wall().max(w.reset));
         return true;
     }
     // The session's own account has room again: the live run goes on. claude's limit dialog,

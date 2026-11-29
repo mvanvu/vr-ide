@@ -1347,7 +1347,8 @@ struct Seen {
 
 /// Reads the screen of each session that has been quiet for [`QUIET`] since its last output (once
 /// per quiet spell), or has kept drawing for [`BUSY_READ`] (a limit then counts only when found
-/// on two such reads in a row), and acts on a limit or login screen. Called on every loop pass
+/// on two such reads in a row; the quiet read still follows once the drawing stops), and acts on
+/// a limit or login screen. Called on every loop pass
 /// with its time. True when a notice was shown.
 pub(crate) fn check(app: &mut App, now: Instant) -> bool {
     // Records kept while the lock was busy land once the back-off is over (D90).
@@ -1409,6 +1410,10 @@ pub(crate) fn check(app: &mut App, now: Instant) -> bool {
             let text = found.as_ref().map(|(_, text)| text.clone());
             let again = text.is_some() && s.limit_watch.busy_hit == text;
             s.limit_watch.busy_hit = text;
+            // The drawing may stop right here: the spell stays open, so the still screen gets
+            // its quiet read (a limit seen once, a login screen), or the next read mid-drawing.
+            s.limit_watch.pending = true;
+            s.limit_watch.pending_since = Some(now);
             if again {
                 let hit = found.map(|(hit, _)| hit);
                 seen.push((i, Seen { hit, login: false }));
