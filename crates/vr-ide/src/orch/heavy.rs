@@ -37,8 +37,6 @@ const LOCK_NAME: &str = "ai-dev-team-heavy.lock";
 const DEFAULT_WAIT_S: u64 = 1800;
 const DEFAULT_WALL_S: u64 = 1800;
 const DEFAULT_DISK_MIN_GB: u64 = 5;
-/// The state folder before D110, read only while [`super::STATE_DIR`] is missing.
-const LEGACY_STATE_DIR: &str = ".ai-dev-team";
 const GIB: u64 = 1 << 30;
 /// Name prefix of run logs; [`Heavy::prune_logs`] touches only files that carry it.
 const LOG_PREFIX: &str = "heavy-";
@@ -130,15 +128,10 @@ fn local_md(cwd: &Path) -> Option<PathBuf> {
     local_md_at(Path::new(common).parent()?)
 }
 
-/// `<root>/.vr-team/local.md`; the pre-D110 `<root>/.ai-dev-team/local.md` only while `.vr-team/`
-/// does not exist yet (migration).
+/// `<root>/.vr-team/local.md` when it is a file. Like run-heavy.sh (T9) there is no fallback to
+/// the pre-D110 `.ai-dev-team/local.md`.
 fn local_md_at(root: &Path) -> Option<PathBuf> {
-    let state = root.join(super::STATE_DIR);
-    let file = if state.is_dir() {
-        state.join("local.md")
-    } else {
-        root.join(LEGACY_STATE_DIR).join("local.md")
-    };
+    let file = root.join(super::STATE_DIR).join("local.md");
     file.is_file().then_some(file)
 }
 
@@ -821,6 +814,20 @@ mod tests {
         lines.concat()
     }
 
+    /// `slot_status` once every slot reads free, or after 2 s. A child that another test thread
+    /// forks in the same process briefly holds a copy of a released slot's fd, until its exec
+    /// closes it (CLOEXEC); a released slot must still read free once that copy is gone.
+    fn settled_status(c: &HeavyConfig) -> Vec<String> {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let st = c.slot_status();
+            if st.iter().all(|s| s.ends_with(": free")) || Instant::now() >= deadline {
+                return st;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     fn heavy(dir: &Path, c: HeavyConfig) -> Heavy {
         Heavy::new(c, dir.join("logs"), Watchdog::new())
     }
@@ -915,9 +922,9 @@ mod tests {
         assert_eq!(c.wait, Duration::from_secs(1800));
         assert_eq!(c.wall, Some(Duration::from_secs(1800)));
         // local.md in the working directory.
-        std::fs::create_dir(root.join(".ai-dev-team")).unwrap();
+        std::fs::create_dir(root.join(".vr-team")).unwrap();
         std::fs::write(
-            root.join(".ai-dev-team/local.md"),
+            root.join(".vr-team/local.md"),
             "machine: x\nheavy_slots: 3   # two agents\nheavy_slots: 9\n",
         )
         .unwrap();
@@ -944,8 +951,8 @@ mod tests {
     fn local_md_comes_from_the_main_worktree_in_a_git_worktree() {
         let dir = tempfile::tempdir().unwrap();
         let main = dir.path().join("main");
-        std::fs::create_dir_all(main.join(".ai-dev-team")).unwrap();
-        std::fs::write(main.join(".ai-dev-team/local.md"), "heavy_slots: 4\n").unwrap();
+        std::fs::create_dir_all(main.join(".vr-team")).unwrap();
+        std::fs::write(main.join(".vr-team/local.md"), "heavy_slots: 4\n").unwrap();
         let git = |args: &[&str], cwd: &Path| {
             let st = Command::new("git")
                 .args(args)
@@ -1017,6 +1024,7 @@ mod tests {
         );
         assert_eq!(done(&h, id).exit, 0);
         // The slot is free again for the script.
+        assert_eq!(settled_status(h.config()), vec!["slot 1/1: free"]);
         let out = script_cmd(
             root,
             &[
@@ -1120,7 +1128,7 @@ mod tests {
         assert_eq!(done(&h, a).exit, 0);
         assert_eq!(done(&h, b).exit, 0);
         assert_eq!(
-            h.config().slot_status(),
+            settled_status(h.config()),
             vec!["slot 1/2: free", "slot 2/2: free"]
         );
     }
@@ -1172,7 +1180,7 @@ mod tests {
         );
         unrelated.kill().unwrap();
         unrelated.wait().unwrap();
-        assert_eq!(h.config().slot_status(), vec!["slot 1/1: free"]);
+        assert_eq!(settled_status(h.config()), vec!["slot 1/1: free"]);
     }
 
     #[test]
@@ -1369,28 +1377,29 @@ mod tests {
     }
 
     #[test]
-    fn local_md_is_read_from_the_vr_team_folder_with_a_migration_fallback() {
-        // D110: `.vr-team/local.md`; `.ai-dev-team/local.md` only while `.vr-team/` is missing.
+    fn local_md_is_read_from_the_vr_team_folder_only_like_the_script() {
+        // D110 / T9: the script reads `.vr-team/local.md` only; a leftover `.ai-dev-team/local.md`
+        // is ignored on both sides.
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let lock = root.join("l.lock");
         let env = [("AI_DEV_TEAM_LOCK", lock.to_str().unwrap())];
         let none = HeavyConfig::resolve(root, lookup(&env)).slots;
+        assert_eq!(none, script_slots(root, &env));
         std::fs::create_dir(root.join(".ai-dev-team")).unwrap();
         std::fs::write(root.join(".ai-dev-team/local.md"), "heavy_slots: 3\n").unwrap();
         assert_eq!(
             HeavyConfig::resolve(root, lookup(&env)).slots,
-            3,
-            "legacy fallback"
-        );
-        std::fs::create_dir(root.join(crate::orch::STATE_DIR)).unwrap();
-        assert_eq!(
-            HeavyConfig::resolve(root, lookup(&env)).slots,
             none,
-            "no fallback once .vr-team/ exists"
+            "legacy ignored"
         );
+        assert_eq!(script_slots(root, &env), none, "script ignores legacy");
+        std::fs::create_dir(root.join(crate::orch::STATE_DIR)).unwrap();
+        assert_eq!(HeavyConfig::resolve(root, lookup(&env)).slots, none);
+        assert_eq!(script_slots(root, &env), none);
         std::fs::write(root.join(".vr-team/local.md"), "heavy_slots: 6\n").unwrap();
         assert_eq!(HeavyConfig::resolve(root, lookup(&env)).slots, 6);
+        assert_eq!(script_slots(root, &env), 6);
         assert_eq!(crate::orch::STATE_DIR, ".vr-team");
     }
 

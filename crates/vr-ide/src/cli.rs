@@ -145,6 +145,27 @@ pub fn ai_codex_notify(args: &[OsString]) -> Option<(PathBuf, OsString)> {
     }
 }
 
+/// The team MCP bridge (plan "Control channel"): `vr-ide mcp-bridge --socket <path>`, run by
+/// claude as its `vr-ide-team` stdio server. The token comes from the environment
+/// (`orch::mcp::TOKEN_ENV`), never from argv.
+pub const MCP_BRIDGE_CMD: &str = "mcp-bridge";
+pub const MCP_SOCKET_FLAG: &str = "--socket";
+
+/// The socket path, only for exactly the three arguments `mcp-bridge --socket <path>` with an
+/// absolute path; any other form (a folder named `mcp-bridge` included) opens the editor.
+pub fn mcp_bridge(args: &[OsString]) -> Option<PathBuf> {
+    match args {
+        [cmd, flag, socket]
+            if cmd == MCP_BRIDGE_CMD
+                && flag == MCP_SOCKET_FLAG
+                && Path::new(socket).is_absolute() =>
+        {
+            Some(PathBuf::from(socket))
+        }
+        _ => None,
+    }
+}
+
 /// A call through a launcher left by an earlier version (D63; see `ai::login`): what such a
 /// claude's `$BROWSER <url>` becomes.
 #[derive(Debug, PartialEq, Eq)]
@@ -509,6 +530,29 @@ mod tests {
             vec![os("--install-desktop"), os("--uninstall-desktop")],
         ] {
             assert!(matches!(desktop_action(&args), Err(CliError::TooManyArgs)));
+        }
+    }
+
+    #[test]
+    fn mcp_bridge_takes_exactly_its_three_arguments() {
+        let ok = [
+            os("mcp-bridge"),
+            os("--socket"),
+            os("/run/user/1/vr-ide/9.sock"),
+        ];
+        assert_eq!(
+            mcp_bridge(&ok),
+            Some(PathBuf::from("/run/user/1/vr-ide/9.sock"))
+        );
+        for args in [
+            vec![os("mcp-bridge")],
+            vec![os("mcp-bridge"), os("--socket")],
+            vec![os("mcp-bridge"), os("--socket"), os("rel.sock")],
+            vec![os("mcp-bridge"), os("--token"), os("/s")],
+            vec![os("mcp-bridge"), os("--socket"), os("/s"), os("extra")],
+            vec![os("--socket"), os("/s"), os("mcp-bridge")],
+        ] {
+            assert_eq!(mcp_bridge(&args), None, "{args:?}");
         }
     }
 

@@ -60,6 +60,11 @@ const LOCAL_STATE: &[&str] = &[
     "ssh/",
     "monitor.rs",
     "place.rs",
+    // The orchestrator is local-only by design (SEC-O13): its board store in the repo's team
+    // state folder, the heavy-command slots and the worker watchdog never run for a remote window.
+    "orch/store.rs",
+    "orch/heavy.rs",
+    "orch/watchdog.rs",
 ];
 
 /// A line whose `//` comment (never a string literal) carries one of these says why its local
@@ -97,7 +102,15 @@ const BASELINE: &[(&str, usize)] = &[
 
 /// Marked lines per file (path beneath `src/`). A marker is a reviewed exception, so a new one
 /// needs a row change here too; counts may only go down, like [`BASELINE`].
-const MARKED: &[(&str, usize)] = &[("git.rs", 2)];
+const MARKED: &[(&str, usize)] = &[
+    ("git.rs", 2),
+    // local-only (SEC-O13)
+    ("orch/mcp.rs", 1),
+    // local-only (SEC-O13)
+    ("orch/peer.rs", 1),
+    // local-only (SEC-O13)
+    ("orch/tools.rs", 1),
+];
 
 /// One audited line.
 #[derive(Debug, Clone, PartialEq, Eq)]
