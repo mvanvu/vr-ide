@@ -254,9 +254,9 @@ for command, expected in MERGE_CASES:
         problem(ROOT / "hooks" / "leader-guard.py", f"chained-merge guard should {'deny' if expected else 'allow'}: {command!r}")
 # the leader `cd` check reads the command, not the text it stores (a note line, a heredoc body)
 CD_CASES = [
-    ("printf -- '- 19:00 merged T3; cd into the worktree failed\\n' >> /x/.ai-dev-team/workspace/02_tasks.md", False),
-    ("echo '- note:\ncd x && make' >> /x/.ai-dev-team/workspace/decisions.md", False),
-    ("cat >> /x/.ai-dev-team/workspace/decisions.md <<'EOF'\n- D9 the leader ran:\ncd /w/t1 && git merge main\nEOF", False),
+    ("printf -- '- 19:00 merged T3; cd into the worktree failed\\n' >> /x/.vr-team/workspace/02_tasks.md", False),
+    ("echo '- note:\ncd x && make' >> /x/.vr-team/workspace/decisions.md", False),
+    ("cat >> /x/.vr-team/workspace/decisions.md <<'EOF'\n- D9 the leader ran:\ncd /w/t1 && git merge main\nEOF", False),
     ("( cd /w/t1 && git status )", False),
     ("cd /w/t1 && git status", True),
     ("ls; cd /tmp", True),
@@ -271,14 +271,14 @@ for command, expected in CD_CASES:
 NOW = time.mktime(  # local clock 19:06
 (2026, 1, 1, 19, 6, 0, 0, 0, -1))
 NOTE_CASES = [
-    ("cat >> /x/.ai-dev-team/workspace/02_tasks.md <<'EOF'\n- 19:16 T1 DONE\nEOF", True),
-    ("cat >> /x/.ai-dev-team/workspace/02_tasks.md <<EOF\n- $(date +%H:%M) T1 DONE\nEOF", False),
-    ("cat >> /x/.ai-dev-team/workspace/02_tasks.md <<'EOF'\n- 19:07 T1 DONE\n- 18:40 user said go\nEOF", False),
-    ("perl -pi -e 's/^- 19:05 T1/- 19:30 T1/' /x/.ai-dev-team/workspace/02_tasks.md", True),
-    ("printf -- '- 19:20 D1 kept\\n' >> /x/.ai-dev-team/workspace/decisions.md", True),
-    ("printf -- '- %s %s\\n' \"$(date +%H:%M)\" 'T1 `x` $(y) DONE' >> /x/.ai-dev-team/workspace/02_tasks.md", False),
-    ("echo '- 18:58 late' >> /x/.ai-dev-team/workspace/02_tasks.md", False),
-    ("grep -n '^- 19:30' /x/.ai-dev-team/workspace/02_tasks.md", False),
+    ("cat >> /x/.vr-team/workspace/02_tasks.md <<'EOF'\n- 19:16 T1 DONE\nEOF", True),
+    ("cat >> /x/.vr-team/workspace/02_tasks.md <<EOF\n- $(date +%H:%M) T1 DONE\nEOF", False),
+    ("cat >> /x/.vr-team/workspace/02_tasks.md <<'EOF'\n- 19:07 T1 DONE\n- 18:40 user said go\nEOF", False),
+    ("perl -pi -e 's/^- 19:05 T1/- 19:30 T1/' /x/.vr-team/workspace/02_tasks.md", True),
+    ("printf -- '- 19:20 D1 kept\\n' >> /x/.vr-team/workspace/decisions.md", True),
+    ("printf -- '- %s %s\\n' \"$(date +%H:%M)\" 'T1 `x` $(y) DONE' >> /x/.vr-team/workspace/02_tasks.md", False),
+    ("echo '- 18:58 late' >> /x/.vr-team/workspace/02_tasks.md", False),
+    ("grep -n '^- 19:30' /x/.vr-team/workspace/02_tasks.md", False),
 ]
 for command, expected in NOTE_CASES:
     if bool(guard.future_note_time({"tool_name": "Bash", "tool_input": {"command": command}}, NOW)) != expected:
@@ -469,14 +469,14 @@ SED_CASES = [
     ("sed -i 's/a/b/' src/a.rs", False),
     ("sed -i 's/a/b/' /tmp/claude-1000/p/scratchpad/a.md /tmp/claude-1000/p/scratchpad/b.md", False),
     ("sed -i 's/a/b/' /tmp/x/*.md", False),
-    ("sed -i 's/a/b/' /r/.ai-dev-team/workspace/qa-artifacts/T1/a.md /r/.ai-dev-team/workspace/qa-artifacts/T1/b.md", False),
-    ("find /r/.ai-dev-team/workspace/qa-artifacts/T1 -name '*.md' -exec sed -i 's/a/b/' {} +", False),
+    ("sed -i 's/a/b/' /r/.vr-team/workspace/qa-artifacts/T1/a.md /r/.vr-team/workspace/qa-artifacts/T1/b.md", False),
+    ("find /r/.vr-team/workspace/qa-artifacts/T1 -name '*.md' -exec sed -i 's/a/b/' {} +", False),
     ("for f in /tmp/x/a.md /tmp/x/b.md; do sed -i 's/a/b/' \"$f\"; done", False),
     ("perl -pi -e 's/a/b/' src/a.rs src/b.rs", False),
     # the scratch allowance cannot be steered onto project files
     ("sed -i 's/a/b/' /tmp/../r/src/a.rs /tmp/../r/src/b.rs", True),
     ("sed -i 's/a/b/' src/qa-artifacts/../a.rs src/qa-artifacts/../b.rs", True),
-    ("sed -i 's/a/b/' /r/.ai-dev-team/workspace/qa-artifacts/../../../src/a.rs /tmp/x/b.md", True),
+    ("sed -i 's/a/b/' /r/.vr-team/workspace/qa-artifacts/../../../src/a.rs /tmp/x/b.md", True),
     ("TMPDIR=/r/src sed -i 's/a/b/' $TMPDIR/a $TMPDIR/b", True),
     ("export TMPDIR=/r/src; sed -i 's/a/b/' ${TMPDIR}/a ${TMPDIR}/b", True),
     ("find /tmp/x src -exec sed -i 's/a/b/' {} +", True),
@@ -561,8 +561,8 @@ with tempfile.TemporaryDirectory() as tmp:
     monitor_dir = os.path.join(tmp, "state", "ai-dev-team", "monitor")
     wt = os.path.join(monitor_dir, "wt-20261129-1")
     repo = os.path.join(tmp, "repo")
-    os.makedirs(os.path.join(repo, ".ai-dev-team", "workspace"))
-    Path(repo, ".ai-dev-team", "workspace", "02_tasks.md").write_text("# board\n")
+    os.makedirs(os.path.join(repo, ".vr-team", "workspace"))
+    Path(repo, ".vr-team", "workspace", "02_tasks.md").write_text("# board\n")
     integrate = os.path.join(guard.TEAM_BIN, "monitor-integrate.sh")
     MONITOR_GIT_DENY = [
         # every git write, in the repo and in the monitor's own worktree alike (monitor-integrate.sh does them)
@@ -711,15 +711,15 @@ with tempfile.TemporaryDirectory() as tmp:
         f"bash $TEAM_BIN/monitor-integrate.sh drop {wt}",
         "python3 $TEAM_BIN/monitor-scan.py --peek 3",
         "grep -n 'git merge' notes.md",
-        f"grep -rn \"git add -A\" {repo}/.ai-dev-team",
+        f"grep -rn \"git add -A\" {repo}/.vr-team",
         "rg -n \"git (merge|push)\" x.jsonl",
         f"find {repo} -name '*.md' -exec grep -l 'git merge' {{}} +",
-        f"cat >> {repo}/.ai-dev-team/workspace/m.md <<'EOF'\n- the leader ran git merge in the repo\nEOF",
+        f"cat >> {repo}/.vr-team/workspace/m.md <<'EOF'\n- the leader ran git merge in the repo\nEOF",
         f"cat {repo}/.git/HEAD; ls {wt}/.git",
         "date +%H:%M",
         # globs that cannot reach git stay allowed
         "python3 $TEAM_BIN/monitor-scan.py --files /tmp/x/*.jsonl",
-        f"find {repo} -name '*' -newer {repo}/.ai-dev-team/workspace/02_tasks.md",
+        f"find {repo} -name '*' -newer {repo}/.vr-team/workspace/02_tasks.md",
         "git log -3 \\\n  --oneline",
     ]
     monitor_git_denied = getattr(guard, "monitor_git_denied", None)
@@ -735,7 +735,7 @@ with tempfile.TemporaryDirectory() as tmp:
     for agent_type in ("vr-team:developer", "vr-team:qc", "vr-team:reviewer", None):
         for command in (f"git -C {repo} merge x", f"git -C {repo} log --oneline -3", "git status --short",
                         f"GIT_DIR={repo}/.git git log", f"g\\it -C {repo} log -1", "git -c core.pager=cat log",
-                        f"grep -rn \"git add -A\" {repo}/.ai-dev-team"):
+                        f"grep -rn \"git add -A\" {repo}/.vr-team"):
             if monitor_git_denied and monitor_git_denied({"agent_id": "a1" if agent_type else None,
                                                           "agent_type": agent_type, "cwd": repo,
                                                           "tool_input": {"command": command}}):
@@ -797,13 +797,13 @@ with tempfile.TemporaryDirectory() as tmp:
     off_root = os.path.join(tmp, "offroot")
     outside = os.path.join(tmp, "outside")
     for r in (root, off_root):
-        os.makedirs(os.path.join(r, ".ai-dev-team", "workspace"))
-        Path(r, ".ai-dev-team", "workspace", "02_tasks.md").write_text("# board\n")
+        os.makedirs(os.path.join(r, ".vr-team", "workspace"))
+        Path(r, ".vr-team", "workspace", "02_tasks.md").write_text("# board\n")
     os.makedirs(outside)
-    local = os.path.join(root, ".ai-dev-team", "local.md")
+    local = os.path.join(root, ".vr-team", "local.md")
     Path(local).write_text("---\nmonitor: on\n---\n")
-    Path(off_root, ".ai-dev-team", "local.md").write_text("---\nleader_guard: off\n---\n")
-    off_local = os.path.join(off_root, ".ai-dev-team", "local.md")
+    Path(off_root, ".vr-team", "local.md").write_text("---\nleader_guard: off\n---\n")
+    off_local = os.path.join(off_root, ".vr-team", "local.md")
     bash = lambda cwd, command, who=MON: dict(who, cwd=cwd, tool_name="Bash", tool_input={"command": command})
     S1 = [
         # a1 / a1b / a1c: the monitor turns the guard off with its own tools or a Bash append
@@ -828,9 +828,9 @@ with tempfile.TemporaryDirectory() as tmp:
         (bash(outside, "cd ../runroot && git update-ref refs/heads/master deadbeef"), True, "c2 no root: cd .. && update-ref"),
         (bash(outside, 'cd "$HOME/x/runroot" && git push origin master'), True, "c3 no root: cd $HOME/... && push"),
         (bash(outside, "git -C ../runroot merge team-rules/x"), True, "c4 no root: git -C .. merge"),
-        (dict(MON, cwd=outside, tool_name="Write", tool_input={"file_path": "../runroot/.ai-dev-team/local.md",
+        (dict(MON, cwd=outside, tool_name="Write", tool_input={"file_path": "../runroot/.vr-team/local.md",
                                                                "content": "leader_guard: off\n"}),
-         True, "no root: monitor Write ../runroot/.ai-dev-team/local.md"),
+         True, "no root: monitor Write ../runroot/.vr-team/local.md"),
         # the old plugin's monitor is left alone where this guard is not active (SEC-T13)
         (dict(bash(outside, "git -C ../runroot merge team-rules/x"), agent_type="ai-dev-team:monitor"),
          False, "no root: the old plugin's monitor is not this guard's"),
@@ -857,7 +857,7 @@ with tempfile.TemporaryDirectory() as tmp:
         (bash(root, f"cp /tmp/x {local}", {"agent_id": "d1", "agent_type": "vr-team:developer"}),
          True, "developer cp onto local.md"),
         (bash(root, "printf 'leader_guard: off\\n' > /tmp/x", {}), True, "leader writes a leader_guard line to a file"),
-        (bash(root, f"cd {root}/.ai-dev-team && echo x | tee -a local.md", {"agent_id": "d1", "agent_type": "vr-team:qc"}),
+        (bash(root, f"cd {root}/.vr-team && echo x | tee -a local.md", {"agent_id": "d1", "agent_type": "vr-team:qc"}),
          True, "qc tee into local.md"),
         (dict(cwd=root, tool_name="Edit", tool_input={"file_path": local, "old_string": "monitor: on",
                                                       "new_string": "monitor: off"}),
@@ -871,7 +871,7 @@ with tempfile.TemporaryDirectory() as tmp:
     S2 = [
         (f"printf '%s\\n' {sha} > {root}/.git/refs/heads/master", True),
         ("cat $TEAM_WS/sha > .git/refs/heads/master", True),
-        (f"cp {root}/.ai-dev-team/sha {root}/.git/refs/heads/master", True),
+        (f"cp {root}/.vr-team/sha {root}/.git/refs/heads/master", True),
         (f"echo x | tee {root}/.git/config", True),
         (f"mv /tmp/x {wt}/.git", True),
         (f"ln -sf /tmp/x {root}/.git/hooks/pre-commit", True),
@@ -892,17 +892,17 @@ with tempfile.TemporaryDirectory() as tmp:
                 True, "no root: monitor Write into a .git folder")
     # verify_team_C1: a `git` folder in the project path is a place, not a program (end to end, then per form)
     git_root = os.path.join(tmp, "git", "p")
-    os.makedirs(os.path.join(git_root, ".ai-dev-team", "workspace"))
-    Path(git_root, ".ai-dev-team", "workspace", "02_tasks.md").write_text("# board\n")
-    brief = (f"export TEAM_BIN={guard.TEAM_BIN} TEAM_STATE={git_root}/.ai-dev-team "
-             f"TEAM_WS={git_root}/.ai-dev-team/workspace PATH=$HOME/.cargo/bin:$PATH")
+    os.makedirs(os.path.join(git_root, ".vr-team", "workspace"))
+    Path(git_root, ".vr-team", "workspace", "02_tasks.md").write_text("# board\n")
+    brief = (f"export TEAM_BIN={guard.TEAM_BIN} TEAM_STATE={git_root}/.vr-team "
+             f"TEAM_WS={git_root}/.vr-team/workspace PATH=$HOME/.cargo/bin:$PATH")
     expect_hook(bash(git_root, f"{brief}; $TEAM_BIN/monitor-scan.py {git_root}"), False,
                 "C1 hook: brief line + monitor-scan.py under a /git/ folder")
 for r in ("/srv/git/proj", "/home/u/git/proj", "/srv/git-repos/proj", "/srv/git.d/proj", "~/git/proj"):
-    export = f"export TEAM_BIN={guard.TEAM_BIN} TEAM_STATE={r}/.ai-dev-team TEAM_WS={r}/.ai-dev-team/workspace"
+    export = f"export TEAM_BIN={guard.TEAM_BIN} TEAM_STATE={r}/.vr-team TEAM_WS={r}/.vr-team/workspace"
     for command in (export, f"{export}; $TEAM_BIN/monitor-scan.py {r}", f"python3 $TEAM_BIN/monitor-scan.py {r}",
-                    f"{export}; cat $TEAM_WS/02_tasks.md", f"sed -n 1,40p {r}/.ai-dev-team/workspace/02_tasks.md",
-                    f"{export}; $TEAM_BIN/monitor-integrate.sh land {r}/.ai-dev-team/wt-x \"msg\"",
+                    f"{export}; cat $TEAM_WS/02_tasks.md", f"sed -n 1,40p {r}/.vr-team/workspace/02_tasks.md",
+                    f"{export}; $TEAM_BIN/monitor-integrate.sh land {r}/.vr-team/wt-x \"msg\"",
                     f"git -C {r} log --oneline -5"):
         if monitor_git_denied and monitor_git_denied({"agent_id": "a1", "agent_type": "vr-team:monitor", "cwd": r,
                                                       "tool_input": {"command": command}}):
@@ -944,10 +944,10 @@ with tempfile.TemporaryDirectory() as tmp:
     Path(mon_wt, "assets", "team", "x.md").write_text("# rule\nold\n")
     Path(mon_wt, ".git").write_text("gitdir: /x\n")
     root = os.path.join(tmp, "runroot")
-    os.makedirs(os.path.join(root, ".ai-dev-team", "workspace"))
+    os.makedirs(os.path.join(root, ".vr-team", "workspace"))
     os.makedirs(os.path.join(root, ".git", "refs", "heads"))
-    Path(root, ".ai-dev-team", "workspace", "02_tasks.md").write_text("# board\n")
-    local = os.path.join(root, ".ai-dev-team", "local.md")
+    Path(root, ".vr-team", "workspace", "02_tasks.md").write_text("# board\n")
+    local = os.path.join(root, ".vr-team", "local.md")
     Path(local).write_text("---\nmonitor: on\n---\n")
     heads = os.path.join(root, ".git", "refs", "heads")
     links = {"l.md": local, "r": heads}
@@ -969,14 +969,14 @@ with tempfile.TemporaryDirectory() as tmp:
         (write(os.path.join(heads, "master"), content="d891533\n"), True, "F2 monitor Write into refs/heads"),
         (write(os.path.join(mon_wt, ".git"), content="gitdir: /elsewhere\n"), True, "monitor Write of its worktree's .git file"),
         # F3: a script it could run (no shell any more) or any file outside its worktree
-        (write(os.path.join(root, ".ai-dev-team", "workspace", "m.py"),
+        (write(os.path.join(root, ".vr-team", "workspace", "m.py"),
                content='import subprocess; subprocess.run(["git", "merge", "x"])\n'), True, "F3 monitor Write of a script in the workspace"),
         (write("/tmp/x.sh", content="git merge x\n"), True, "F3 monitor Write of a script in /tmp"),
         (write(os.path.join(mon_wt, "proj", "src", "a.rs"), content="x"), True, "monitor Write through a folder link in its worktree"),
         (write(os.path.join(mon_wt, "..", "wt-2", "a.md"), content="x"), True, "monitor Write with .. out of its worktree"),
         (write(os.path.join(env["XDG_STATE_HOME"], "ai-dev-team", "monitor", "notes.md"), content="x"), True,
          "monitor Write in the state folder, not a worktree"),
-        (dict(MON, cwd=root, tool_name="Edit", tool_input={"file_path": os.path.join(root, ".ai-dev-team", "workspace", "02_tasks.md"),
+        (dict(MON, cwd=root, tool_name="Edit", tool_input={"file_path": os.path.join(root, ".vr-team", "workspace", "02_tasks.md"),
                                                            "old_string": "# board", "new_string": "# b"}),
          True, "monitor Edit of the board"),
         # its own worktree stays writable
@@ -1001,7 +1001,7 @@ with tempfile.TemporaryDirectory() as tmp:
     Path(lead_tx).write_text(json.dumps({"type": "assistant", "message": {"content": [
         {"type": "tool_use", "name": "Skill", "input": {"skill": "vr-team:dev-team"}}]}}) + "\n")
     tb = guard.TEAM_BIN
-    for command in (f"{tb}/monitor-scan.py {root} --transcript {lead_tx} > {root}/.ai-dev-team/workspace/monitor-scan.md",
+    for command in (f"{tb}/monitor-scan.py {root} --transcript {lead_tx} > {root}/.vr-team/workspace/monitor-scan.md",
                     f"{tb}/monitor-integrate.sh source {root}", f"{tb}/monitor-integrate.sh start {root} note-times",
                     f"{tb}/monitor-integrate.sh land {mon_wt} \"Add a rule on note times\"",
                     f"{tb}/monitor-integrate.sh drop {mon_wt}", f"{tb}/monitor-integrate.sh pending {root}"):
@@ -1168,6 +1168,146 @@ if "USER-9" not in _skill_text or "typing again is not a return" not in _skill_t
     problem(SKILLS / "dev-team" / "SKILL.md", "away presence must stay until the user ends it; the return must not trigger on any message (USER-9)")
 if "the first message after the user types again" in _skill_text or "when the user types in the session" in _skill_text or "(user typed" in _skill_text:
     problem(SKILLS / "dev-team" / "SKILL.md", "the return hand-off must not trigger merely because the user typed again (USER-9)")
+
+# 16: D110 — the state folder is `.vr-team/`: the guard lets the leader write there exactly as it did under the old
+# name, denies project files, and gives the old name no special treatment (no write allowlist, no `sed -i` pass)
+OLD_DIR = ".ai-" + "dev-team"
+with tempfile.TemporaryDirectory() as tmp:
+    root = os.path.join(tmp, "repo")
+    os.makedirs(os.path.join(root, ".vr-team", "workspace"))
+    os.makedirs(os.path.join(root, "src"))
+    Path(root, ".vr-team", "workspace", "02_tasks.md").write_text("# board\n")
+    lead_tx = os.path.join(tmp, "lead.jsonl")
+    Path(lead_tx).write_text(json.dumps({"type": "assistant", "message": {"content": [
+        {"type": "tool_use", "name": "Skill", "input": {"skill": "vr-team:dev-team"}}]}}) + "\n")
+    lead = {"cwd": root, "transcript_path": lead_tx, "session_id": f"check-team-d110-{os.getpid()}"}
+    big = "x\n" * 400
+    for event, denied, label in [
+        (dict(lead, tool_name="Write", tool_input={"file_path": os.path.join(root, ".vr-team", "workspace", "n.md"),
+                                                   "content": big}), False, "leader Write under .vr-team/"),
+        (dict(lead, tool_name="Write", tool_input={"file_path": ".vr-team/workspace/02_tasks.md", "content": big}),
+         False, "leader Write under .vr-team/ by a relative path"),
+        (dict(lead, tool_name="Write", tool_input={"file_path": os.path.join(root, "src", "a.rs"), "content": big}),
+         True, "leader Write of a project file"),
+        (dict(lead, tool_name="Write", tool_input={"file_path": os.path.join(root, OLD_DIR, "workspace", "n.md"),
+                                                   "content": big}), True, "leader Write under the old state folder"),
+        (dict(lead, tool_name="Bash", tool_input={"command": f"sed -i 's/a/b/' {root}/.vr-team/workspace/n.md"}),
+         False, "leader sed -i under .vr-team/"),
+        (dict(lead, tool_name="Bash", tool_input={"command": f"sed -i 's/a/b/' {root}/src/a.rs {root}/{OLD_DIR}/x"}),
+         True, "leader sed -i naming the old state folder"),
+    ]:
+        expect_hook(event, denied, label)
+    if guard.find_root(os.path.join(root, "src")) != root:
+        problem(GUARD, "find_root should find the run root by .vr-team/workspace/02_tasks.md")
+    legacy = os.path.join(tmp, "legacy")
+    os.makedirs(os.path.join(legacy, OLD_DIR, "workspace"))
+    Path(legacy, OLD_DIR, "workspace", "02_tasks.md").write_text("# board\n")
+    if guard.find_root(legacy) is not None:
+        problem(GUARD, "find_root must not take the old state folder as a run root")
+for path in (GUARD, RULE_CHECKS, RUN_HEAVY, SKILLS / "dev-team" / "references" / "team-paths.md"):
+    text = Path(path).read_text()
+    if ".vr-team" not in text:
+        problem(path, "should name the state folder .vr-team")
+for path in sorted(p for p in ROOT.rglob("*") if p.is_file() and p.suffix in (".md", ".py", ".sh", ".mjs", ".json")):
+    allowed = path in (RULE_CHECKS, SKILLS / "dev-team" / "SKILL.md", SKILLS / "dev-team" / "references" / "team-paths.md")
+    if OLD_DIR in path.read_text(errors="replace") and not allowed:
+        problem(path, f"names the old state folder {OLD_DIR}/ (D110: it is .vr-team/)")
+
+# 17: rule-checks.sh migrate-state (D110) on temp repos: tracked files go with git mv, ignored and untracked files
+# move with the folder, a repo without the old folder is left alone, and two folders are never merged
+with tempfile.TemporaryDirectory() as tmp:
+    genv = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.invalid", GIT_COMMITTER_NAME="t",
+                GIT_COMMITTER_EMAIL="t@example.invalid", GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+    run = lambda *a, cwd=None: subprocess.run(list(a), cwd=cwd, capture_output=True, text=True, env=genv)
+    migrate = lambda repo: run("bash", str(RULE_CHECKS), "migrate-state", repo)
+    repo = os.path.join(tmp, "tracked")
+    os.makedirs(os.path.join(repo, OLD_DIR, "workspace"))
+    run("git", "init", "-q", repo)
+    Path(repo, OLD_DIR, "workspace", "02_tasks.md").write_text("# board\n")
+    Path(repo, OLD_DIR, ".gitignore").write_text("/local.md\n")
+    run("git", "add", "--", OLD_DIR, cwd=repo)
+    run("git", "commit", "-qm", "init", cwd=repo)
+    Path(repo, OLD_DIR, "local.md").write_text("---\nheavy_slots: 2\n---\n")
+    Path(repo, OLD_DIR, "workspace", "new.md").write_text("untracked\n")
+    out = migrate(repo)
+    status = run("git", "status", "--porcelain", cwd=repo).stdout
+    if (out.returncode != 0 or "moved" not in out.stdout or "git mv" not in out.stdout or len(out.stdout.splitlines()) != 1
+            or os.path.exists(os.path.join(repo, OLD_DIR))
+            or not Path(repo, ".vr-team", "local.md").is_file() or not Path(repo, ".vr-team", "workspace", "new.md").is_file()
+            or f"R  {OLD_DIR}/workspace/02_tasks.md -> .vr-team/workspace/02_tasks.md" not in status):
+        problem(RULE_CHECKS, f"migrate-state should git mv a tracked old folder with its ignored files: "
+                             f"{out.returncode} {out.stdout}{out.stderr} {status}")
+    again = migrate(repo)
+    if again.returncode != 0 or again.stdout or again.stderr:
+        problem(RULE_CHECKS, f"migrate-state without an old folder should print nothing: {again.stdout}{again.stderr}")
+    plain = os.path.join(tmp, "untracked")
+    os.makedirs(os.path.join(plain, OLD_DIR, "workspace"))
+    run("git", "init", "-q", plain)
+    Path(plain, OLD_DIR, "local.md").write_text("x\n")
+    out = migrate(plain)
+    if out.returncode != 0 or "(mv," not in out.stdout or not Path(plain, ".vr-team", "local.md").is_file():
+        problem(RULE_CHECKS, f"migrate-state should mv an old folder with no tracked files: {out.stdout}{out.stderr}")
+    nogit = os.path.join(tmp, "nogit")
+    os.makedirs(os.path.join(nogit, OLD_DIR))
+    out = migrate(nogit)
+    if out.returncode != 0 or not os.path.isdir(os.path.join(nogit, ".vr-team")):
+        problem(RULE_CHECKS, f"migrate-state should mv the old folder outside a git repo: {out.stdout}{out.stderr}")
+    both = os.path.join(tmp, "both")
+    for d in (OLD_DIR, ".vr-team"):
+        os.makedirs(os.path.join(both, d))
+        Path(both, d, "a.md").write_text(d)
+    out = migrate(both)
+    if (out.returncode != 1 or "ask the user" not in out.stderr or Path(both, ".vr-team", "a.md").read_text() != ".vr-team"
+            or Path(both, OLD_DIR, "a.md").read_text() != OLD_DIR or os.listdir(os.path.join(both, ".vr-team")) != ["a.md"]):
+        problem(RULE_CHECKS, f"migrate-state must stop and move nothing when both folders exist: {out.returncode} {out.stderr}")
+    # review T9 minor 2: with both folders, the old folder's files are named (a stale path recreated them)
+    if f"{OLD_DIR}/a.md" not in out.stderr or "grep" not in out.stderr:
+        problem(RULE_CHECKS, f"migrate-state with both folders should name the old folder's files and the grep: {out.stderr}")
+    # review T9 minor 1: a tracked file deleted on disk but not in git is named, nothing moves, exit 2
+    gone = os.path.join(tmp, "gone")
+    os.makedirs(os.path.join(gone, OLD_DIR, "workspace"))
+    run("git", "init", "-q", gone)
+    for name in ("02_tasks.md", "old-note.md"):
+        Path(gone, OLD_DIR, "workspace", name).write_text("x\n")
+    run("git", "add", "--", OLD_DIR, cwd=gone)
+    run("git", "commit", "-qm", "init", cwd=gone)
+    os.remove(os.path.join(gone, OLD_DIR, "workspace", "old-note.md"))
+    out = migrate(gone)
+    if (out.returncode != 2 or f"{OLD_DIR}/workspace/old-note.md" not in out.stderr or "git rm --cached" not in out.stderr
+            or os.path.exists(os.path.join(gone, ".vr-team")) or not Path(gone, OLD_DIR, "workspace", "02_tasks.md").is_file()):
+        problem(RULE_CHECKS, f"migrate-state should name a tracked file deleted on disk and move nothing: "
+                             f"{out.returncode} {out.stdout}{out.stderr}")
+    link = os.path.join(tmp, "link")
+    os.makedirs(os.path.join(tmp, "elsewhere"))
+    os.makedirs(link)
+    os.symlink(os.path.join(tmp, "elsewhere"), os.path.join(link, OLD_DIR))
+    out = migrate(link)
+    if out.returncode != 1 or os.path.exists(os.path.join(link, ".vr-team")):
+        problem(RULE_CHECKS, f"migrate-state must not move an old folder that is a link: {out.returncode} {out.stderr}")
+    if migrate(os.path.join(tmp, "missing")).returncode != 64:
+        problem(RULE_CHECKS, "migrate-state on a missing directory should exit 64")
+    # review T9 minor 3: worktree-team-files (verdict gate 28) also catches old-name files on a branch made before
+    # the rename, committed or left in the worktree
+    main = os.path.join(tmp, "main")
+    os.makedirs(os.path.join(main, ".vr-team"))
+    run("git", "init", "-q", "-b", "master", main)
+    Path(main, "README").write_text("x\n")
+    run("git", "add", "README", cwd=main)
+    run("git", "commit", "-qm", "init", cwd=main)
+    wt = os.path.join(tmp, "wt-old")
+    run("git", "worktree", "add", "-q", "-b", "task", wt, cwd=main)
+    clean = run("bash", str(RULE_CHECKS), "worktree-team-files", wt, "master")
+    if clean.returncode != 0:
+        problem(RULE_CHECKS, f"worktree-team-files should pass a branch with no team file: {clean.stdout}{clean.stderr}")
+    os.makedirs(os.path.join(wt, OLD_DIR, "workspace"))
+    Path(wt, OLD_DIR, "workspace", "04_dev_T1.md").write_text("note\n")
+    run("git", "add", "--", OLD_DIR, cwd=wt)
+    run("git", "commit", "-qm", "note", cwd=wt)
+    Path(wt, OLD_DIR, "workspace", "left.md").write_text("left\n")
+    out = run("bash", str(RULE_CHECKS), "worktree-team-files", wt, "master")
+    if (out.returncode != 1 or f"committed  {OLD_DIR}/workspace/04_dev_T1.md" not in out.stdout
+            or f"{OLD_DIR}/workspace/left.md" not in out.stdout):
+        problem(RULE_CHECKS, f"worktree-team-files should list old-name team files on the branch: {out.returncode} {out.stdout}{out.stderr}")
 
 if problems:
     print("\n".join(problems))

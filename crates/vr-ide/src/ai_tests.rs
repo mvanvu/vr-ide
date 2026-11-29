@@ -1307,12 +1307,38 @@ while read cmd; do
 done
 "#;
 
+/// A reset as claude prints it, 40 minutes from now (`3:40pm`), and as the notices show it
+/// (`15:40`; tests run in UTC). A fixed `3pm` reads as a reset that just passed during the hour
+/// after 15:00 UTC, and the tests that wait for it failed then.
+pub(crate) fn screen_reset() -> (String, String) {
+    let at = (crate::ai::usage::now_secs() + 40 * 60).rem_euclid(86_400);
+    let (h, m) = (at / 3600, at % 3600 / 60);
+    let half = if h < 12 { "am" } else { "pm" };
+    let h12 = if h % 12 == 0 { 12 } else { h % 12 };
+    (format!("{h12}:{m:02}{half}"), format!("{h:02}:{m:02}"))
+}
+
+/// `script` with each `resets 3pm` of its limit lines put at `on_screen` (a [`screen_reset`]).
+pub(crate) fn with_screen_reset(script: &str, on_screen: &str) -> String {
+    script.replace("resets 3pm", &format!("resets {on_screen}"))
+}
+
 fn limit_app() -> (tempfile::TempDir, App, PathBuf) {
+    limit_app_at(&screen_reset())
+}
+
+/// [`limit_app`] whose limit line shows `reset` (one [`screen_reset`], so a test asserting its
+/// clock reads the same minute the script prints).
+fn limit_app_at(reset: &(String, String)) -> (tempfile::TempDir, App, PathBuf) {
     let (d, mut app) = ai_app();
     let state = d.path().join(".state");
     std::fs::create_dir(&state).unwrap();
     app.ai.state_dir = Some(state.clone());
-    let agent = script(&d.path().join(".bin"), "limits", LIMIT_AGENT);
+    let agent = script(
+        &d.path().join(".bin"),
+        "limits",
+        &with_screen_reset(LIMIT_AGENT, &reset.0),
+    );
     app.settings.ai_tools = vec![tool("claude", &agent, true)];
     start(&mut app, &d, 0);
     wait_for(&app, 0, |s| s.contains("ready"));
@@ -1337,7 +1363,8 @@ fn agent_says(app: &mut App, cmd: &str, want: &str, at: Instant) {
 
 #[test]
 fn ai_limit_counts_after_a_quiet_second_with_one_notice_per_event() {
-    let (_d, mut app, state) = limit_app();
+    let reset = screen_reset();
+    let (_d, mut app, state) = limit_app_at(&reset);
     let t0 = Instant::now();
     let s = |ms: u64| t0 + Duration::from_millis(ms);
     agent_says(&mut app, "limit", "hit your", s(0));
@@ -1347,7 +1374,7 @@ fn ai_limit_counts_after_a_quiet_second_with_one_notice_per_event() {
     pass(&mut app, s(1000));
     assert_eq!(
         limit_notices(&app),
-        ["claude hit its usage limit (resets 15:00)"]
+        [format!("claude hit its usage limit (resets {})", reset.1)]
     );
     assert!(app.ai.sessions[0].limit_seen);
     assert!(
@@ -1405,7 +1432,7 @@ fn ai_limit_without_a_reset_is_recorded_for_an_hour() {
         "{until} vs {now}"
     );
     assert!(got.guessed && !got.sticky, "{got:?}");
-    // The next event shows its reset (3pm): it replaces the guess, even when it is earlier.
+    // The next event shows its reset (40 minutes away): it replaces the guess, though earlier.
     app.ai.sessions[0].limit_watch.typed = true;
     agent_says(&mut app, "reply", "Done.", t0 + Duration::from_secs(5));
     pass(&mut app, t0 + Duration::from_secs(6));
@@ -1716,6 +1743,41 @@ fn notice_once_at_90_percent() {
             ),
         ]
     );
+}
+
+/// B2: the 90 % warning goes by itself (the tab keeps the live percent in the warning colour)
+/// and comes back only for a new window, never for later reports of the same one.
+#[test]
+fn usage_warning_expires_and_returns_only_for_a_new_window() {
+    let (d, mut app, _) = usage_app();
+    start(&mut app, &d, 0);
+    wait_for(&app, 0, |s| s.contains("ARGV:"));
+    let report = app.ai.sessions[0].usage_file.clone().unwrap();
+    let now = crate::ai::usage::now_secs();
+    let (reset, week) = (now + 3600, now + 3 * 86_400);
+    let t0 = Instant::now();
+    let at = |s: u64| t0 + Duration::from_secs(s);
+    let report_at = |app: &mut App, u: crate::ai::usage::Usage, s: u64| {
+        crate::ai::usage::write_report(&report, &u).unwrap();
+        pass(app, at(s));
+    };
+    report_at(&mut app, windows((90.0, reset), (20.0, week)), 1);
+    assert_eq!(usage_notices(&app).len(), 1, "90 %: warned");
+    let gone = crate::ai::usage::USAGE_WARN_TTL.as_secs() + 2;
+    pass(&mut app, at(gone));
+    assert!(
+        usage_notices(&app).is_empty(),
+        "the warning expired: {:?}",
+        usage_notices(&app)
+    );
+    report_at(&mut app, windows((96.0, reset), (20.0, week)), gone + 1);
+    assert!(usage_notices(&app).is_empty(), "same window: not again");
+    report_at(
+        &mut app,
+        windows((91.0, reset + 5 * 3600), (20.0, week)),
+        gone + 2,
+    );
+    assert_eq!(usage_notices(&app).len(), 1, "a new window warns again");
 }
 
 #[test]

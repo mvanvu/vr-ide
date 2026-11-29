@@ -8,7 +8,7 @@ description: "Turns the in-session run monitor on or off: '/vr-team:monitor on|o
 The monitor watches a dev-team run from inside its own session, so no separate session and no cross-session message is needed. Its rules are pack `MON` (`references/monitor-checks.md`).
 
 ## Arguments
-`on`, `off` or `status` (no argument = `status`). Applies to the repo of the current session: the folder holding `.ai-dev-team/` (`$TEAM_STATE`).
+`on`, `off` or `status` (no argument = `status`). Applies to the repo of the current session: the folder holding `.vr-team/` (`$TEAM_STATE`).
 
 ## Rules source
 The team's rules ship inside vr-ide (`assets/team/vr-team/` of the vr-ide repository); a session runs a read-only copy of them that vr-ide writes and that never changes under it. `rules_src` is found without asking: `$TEAM_BIN/monitor-integrate.sh source <repo root>` prints the repo root when the watched project is the vr-ide repository itself (it holds `assets/team/vr-team/`), else `none`. With a path, rule changes land as commits on a `team-rules/<date>-<slug>` branch of that repository and are never merged by the team: the user reviews the branch, merges it and rebuilds vr-ide, which is the approval. With `none`, the monitor returns proposal text only and the leader saves it (`references/monitor-checks.md` §3). No other place is searched, cloned or fetched.
