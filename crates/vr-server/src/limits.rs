@@ -35,6 +35,11 @@ pub const MAX_GAPS: usize = 1024;
 pub const READER_QUEUE: usize = 16;
 /// Opt-in log file size before it rotates once (SEC-R26).
 pub const LOG_MAX: u64 = 1024 * 1024;
+/// How long the end of a connection waits for running saves before the helper exits: a save cut
+/// before End removes its temp file, one past End completes its rename (SEC-R14). A save stuck on
+/// a hung disk or a held folder lock is left behind after this; its temp is swept by the next
+/// save of the same file.
+pub const WRITE_WAIT: Duration = Duration::from_secs(10);
 /// How long `Shutdown` and a refused Hello wait for the last answer to be written.
 pub const FLUSH_WAIT: Duration = Duration::from_secs(5);
 
