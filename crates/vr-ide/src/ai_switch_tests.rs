@@ -3285,3 +3285,69 @@ fn a_team_tab_switch_with_an_unsafe_copy_fails_with_one_notice() {
     assert!(accounts::hold_exclusive(&e.state, "work").is_ok());
     assert!(accounts::hold_exclusive(&e.state, "personal").is_ok());
 }
+
+/// Review T4b (major): the team tab is closed while its switch check waits. The answer finds
+/// no tab: nothing starts on the next account, both holds are free, the team lock too.
+#[test]
+fn closing_a_team_tab_while_its_switch_check_waits_starts_nothing() {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut e = setup(&["work", "personal"]);
+    let i = e.open_team(Some("work"), Some(ID));
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .open(e.state.join("team").join(".lock"))
+        .unwrap();
+    rustix::fs::flock(&lock, rustix::fs::FlockOperation::LockExclusive).unwrap();
+    e.limit(i);
+    e.until("the switch waits for its check", |app| {
+        !app.ai.team_start.is_empty()
+    });
+    crate::ai::close(&mut e.app, i);
+    rustix::fs::flock(&lock, rustix::fs::FlockOperation::Unlock).unwrap();
+    e.until("the check answered", |app| app.ai.team_start.is_empty());
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(e.log(), ["start work", "got work limit"]);
+    assert!(e.app.ai.sessions.is_empty());
+    assert!(accounts::hold_exclusive(&e.state, "work").is_ok());
+    assert!(accounts::hold_exclusive(&e.state, "personal").is_ok());
+    rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive)
+        .expect("the team lock is free");
+}
+
+/// Review T4b (major): a switch answer that arrives when the tab's switch is in another phase
+/// (here: its new run is starting and waits for the continue prompt) changes nothing: no
+/// second run, and the continue prompt is still typed once.
+#[test]
+fn a_late_switch_answer_leaves_a_switch_in_another_phase_alone() {
+    let mut e = setup(&["work", "personal"]);
+    let i = e.open_team(Some("work"), Some(ID));
+    let serial = e.app.ai.sessions[i].serial;
+    e.limit(i);
+    e.switched(i, Some("personal"));
+    assert!(e.app.ai.sessions[i].switch.busy(), "the new run is watched");
+    let dir = e
+        .state
+        .join("team")
+        .join(crate::ai::team::hash_name())
+        .join("vr-team");
+    switch::ensured(&mut e.app, serial, e.t, Ok(&dir));
+    assert!(e.app.ai.sessions[i].switch.busy(), "the watch goes on");
+    wait_for(&e.app, i, |s| s.contains('❯'));
+    e.step(0);
+    e.step(1100);
+    wait_for(&e.app, i, |s| s.contains(&format!("GOT:{PROMPT}")));
+    for _ in 0..3 {
+        e.step(1100);
+    }
+    assert_eq!(
+        e.log(),
+        [
+            "start work".to_string(),
+            "got work limit".into(),
+            "start personal".into(),
+            format!("got personal {PROMPT}"),
+        ]
+    );
+}

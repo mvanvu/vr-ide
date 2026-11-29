@@ -736,3 +736,248 @@ fn add_account_from_the_team_picker_says_how_to_start_the_team_on_it() {
     );
     assert!(app.ai.sessions.is_empty() && app.ai.team_start.is_empty());
 }
+
+// ---- T4b fix round 1: waiting checks, restore order, busy at restore -----------------------
+
+/// Holds the team lock exclusive, as another vr-ide's cleanup does; a check then waits.
+fn hold_lock(state: &Path) -> std::fs::File {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    let _ = std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(state.join("team"));
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(state.join("team").join(".lock"))
+        .unwrap();
+    rustix::fs::flock(&lock, rustix::fs::FlockOperation::LockExclusive).unwrap();
+    lock
+}
+
+fn release(lock: &std::fs::File) {
+    rustix::fs::flock(lock, rustix::fs::FlockOperation::Unlock).unwrap();
+}
+
+/// `quick_team_app` whose claude also logs each start's arguments in the returned file.
+fn logged_team_app() -> (tempfile::TempDir, App, PathBuf, PathBuf) {
+    let (d, mut app, state) = quick_team_app();
+    let log = d.path().join("starts.log");
+    let quick = crate::ai_tests::script(
+        d.path(),
+        "logged",
+        &format!(
+            "#!/bin/sh\necho \"$*\" >> {}\nprintf RAN:; printf '%s|' \"$@\"; echo\n",
+            log.display()
+        ),
+    );
+    app.settings.ai_tools[0] = tool("claude", &quick, true);
+    (d, app, state, log)
+}
+
+fn starts(log: &Path) -> Vec<String> {
+    std::fs::read_to_string(log)
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_string)
+        .collect()
+}
+
+/// Review T4b (major): the team tab is closed while its Enter-restart check waits. The answer
+/// finds no tab with that serial: nothing starts, in particular not the tab that now sits where
+/// it was, and the team lock is free.
+#[test]
+fn closing_a_team_tab_while_its_restart_check_waits_starts_nothing() {
+    let (_d, mut app, state, log) = logged_team_app();
+    typed(&mut app, "/team");
+    settle(&mut app);
+    ran(&app, 0);
+    crate::ai::open_tool(&mut app, "claude").unwrap();
+    ran(&app, 1);
+    assert_eq!(starts(&log).len(), 2);
+    app.ai.active = 0;
+    app.focus = crate::app::Focus::Ai;
+    let lock = hold_lock(&state);
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.ai.team_start.len(), 1, "the check waits");
+    crate::ai::close(&mut app, 0);
+    assert_eq!(
+        app.ai.active, 0,
+        "the ordinary tab now sits at the closed tab's place"
+    );
+    release(&lock);
+    settle(&mut app);
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    assert_eq!(starts(&log).len(), 2, "{:?}", starts(&log));
+    assert_eq!(app.ai.sessions.len(), 1);
+    assert!(!app.ai.sessions[0].team && !app.ai.sessions[0].running());
+    assert!(lock_free(&state));
+}
+
+/// Review T4b (major): a restart answer that comes after the tab got a run of its own starts
+/// nothing over it.
+#[test]
+fn a_late_restart_answer_never_replaces_a_running_team_run() {
+    let (_d, mut app, state) = team_app();
+    typed(&mut app, "/team");
+    settle(&mut app);
+    argv_of(&app, 0);
+    let (serial, pid) = (app.ai.sessions[0].serial, app.ai.sessions[0].tab.pid());
+    let dir = copy_dir(&state);
+    crate::ai::restart_team(&mut app, serial, Ok(&dir));
+    let s = &app.ai.sessions[0];
+    assert!(s.running());
+    assert_eq!(s.tab.pid(), pid, "the same run");
+}
+
+/// Review T4b (major): the window stops waiting (quit drops the waiting checks): the worker's
+/// answer goes nowhere and its lock is dropped with it; nothing starts.
+#[test]
+fn dropping_the_waiting_checks_frees_the_team_lock() {
+    let (_d, mut app, state) = team_app();
+    let lock = hold_lock(&state);
+    typed(&mut app, "/team");
+    assert_eq!(app.ai.team_start.len(), 1);
+    app.ai.team_start.clear();
+    release(&lock);
+    drop(lock);
+    let deadline = Instant::now() + WAIT;
+    // The copy is written under the lock; once it is there and the lock is free, the worker
+    // has let it go.
+    while !(copy_dir(&state).join(".claude-plugin").is_dir() && lock_free(&state)) {
+        assert!(Instant::now() < deadline, "the worker kept the team lock");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    pass(&mut app, Instant::now());
+    assert!(app.ai.sessions.is_empty());
+}
+
+/// Review T4b (minor): two saved team tabs whose checks answer in reverse order come back in
+/// their saved order, and a save while one still waits writes that order too.
+#[test]
+fn restored_team_tabs_keep_their_saved_order_whatever_order_their_checks_answer_in() {
+    let (d, mut app, _state) = team_app();
+    let root = canonical(&d);
+    let tab = |kind: &str, label: &str| crate::session::AiSession {
+        label: label.into(),
+        ..saved(&root, kind, ID, "claude", "")
+    };
+    let section = crate::session::AiSection {
+        shown: true,
+        width: None,
+        sessions: vec![tab("team", "a"), tab("team", "b"), tab("", "c")],
+    };
+    crate::ai::restore::restore(&mut app, &section);
+    assert_eq!(app.ai.team_start.len(), 2);
+    let labels = |app: &App| -> Vec<String> {
+        (0..app.ai.sessions.len())
+            .map(|i| app.ai.label(i))
+            .collect()
+    };
+    let saved_labels = |app: &App| -> Vec<String> {
+        crate::ai::restore::capture(app)
+            .sessions
+            .iter()
+            .map(|s| s.label.clone())
+            .collect()
+    };
+    assert_eq!(saved_labels(&app), ["a", "b", "c"]);
+    // b answers first.
+    app.ai.team_start.reverse();
+    crate::ai::team_start::finish_first(&mut app);
+    assert_eq!(labels(&app), ["b", "c"]);
+    assert_eq!(
+        saved_labels(&app),
+        ["a", "b", "c"],
+        "a still waits at its place"
+    );
+    crate::ai::team_start::finish_first(&mut app);
+    assert_eq!(labels(&app), ["a", "b", "c"]);
+    assert_eq!(saved_labels(&app), ["a", "b", "c"]);
+    assert!(app.ai.sessions[0].team && app.ai.sessions[1].team && !app.ai.sessions[2].team);
+}
+
+/// Review T4b (minor): a check that stays busy at reopen (the cleanup holds the lock past both
+/// waits) does not lose the saved team tab: one warning says it is kept, and the session file
+/// still holds it for the next start.
+#[test]
+fn a_saved_team_tab_whose_check_stays_busy_is_kept_for_the_next_start() {
+    let (d, mut app, state) = team_app();
+    let root = canonical(&d);
+    let entry = saved(&root, "team", ID, "claude", "");
+    let lock = hold_lock(&state);
+    app.notices.clear();
+    crate::ai::restore::restore(
+        &mut app,
+        &crate::session::AiSection {
+            shown: true,
+            width: None,
+            sessions: vec![entry.clone()],
+        },
+    );
+    let deadline = Instant::now() + WAIT;
+    while !app.ai.team_start.is_empty() {
+        assert!(Instant::now() < deadline, "the checks never answered");
+        pass(&mut app, Instant::now());
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    release(&lock);
+    let said: Vec<String> = notices(&app)
+        .into_iter()
+        .filter(|n| !n.contains("checking the team copy"))
+        .collect();
+    assert_eq!(
+        said,
+        [
+            "Not reopened: claude (old team copies are being removed); kept in the session for the next start"
+        ]
+    );
+    assert!(app.ai.sessions.is_empty());
+    assert_eq!(crate::ai::restore::capture(&app).sessions, [entry]);
+}
+
+/// Review T4b (minor): a busy answer at reopen is tried once more; when the lock is free by
+/// then, the team tab reopens as usual.
+#[test]
+fn a_saved_team_tab_reopens_when_its_second_check_is_no_longer_busy() {
+    let (d, mut app, state) = team_app();
+    let root = canonical(&d);
+    let lock = hold_lock(&state);
+    app.notices.clear();
+    crate::ai::restore::restore(
+        &mut app,
+        &crate::session::AiSection {
+            shown: true,
+            width: None,
+            sessions: vec![saved(&root, "team", ID, "claude", "")],
+        },
+    );
+    let retried = |app: &App| {
+        app.ai
+            .team_start
+            .iter()
+            .any(|p| matches!(&p.then, crate::ai::team_start::Then::Restore(j) if j.tries == 1))
+    };
+    let deadline = Instant::now() + WAIT;
+    while !retried(&app) {
+        assert!(Instant::now() < deadline, "no second check");
+        pass(&mut app, Instant::now());
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    release(&lock);
+    settle(&mut app);
+    assert_eq!(app.ai.sessions.len(), 1, "{:?}", notices(&app));
+    assert!(app.ai.sessions[0].team);
+    let argv = argv_of(&app, 0);
+    assert!(
+        argv.contains(&format!("--plugin-dir|{}|", copy_dir(&state).display())),
+        "{argv}"
+    );
+    assert!(
+        notices(&app).iter().all(|n| !n.starts_with("Not reopened")),
+        "{:?}",
+        notices(&app)
+    );
+}

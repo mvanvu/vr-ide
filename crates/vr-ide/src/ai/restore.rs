@@ -39,11 +39,21 @@ pub fn capture(app: &App) -> AiSection {
             },
         })
         .collect();
-    // A saved team tab still waiting for its copy check keeps its place in the file.
-    for w in &p.team_start {
-        if let team_start::Then::Restore(job) = &w.then {
-            sessions.insert(job.index.min(sessions.len()), job.saved.clone());
-        }
+    // A saved team tab still waiting for its copy check, or kept after a busy one, keeps its
+    // place in the file: before the first tab saved after it (tabs opened since come last).
+    let mut keys: Vec<usize> = p
+        .sessions
+        .iter()
+        .map(|s| s.restore_pos.unwrap_or(usize::MAX))
+        .collect();
+    let waiting = p.team_start.iter().filter_map(|w| match &w.then {
+        team_start::Then::Restore(job) => Some(job.as_ref()),
+        _ => None,
+    });
+    for job in waiting.chain(p.restore_kept.iter()) {
+        let at = keys.iter().position(|&k| k > job.pos).unwrap_or(keys.len());
+        keys.insert(at, job.pos);
+        sessions.insert(at, job.saved.clone());
     }
     AiSection {
         shown: p.visible,
@@ -96,7 +106,12 @@ pub fn restore(app: &mut App, state: &AiSection) {
     let path = std::cell::OnceCell::new();
     // D71: tabs saved on a tool's own config while that tool now has accounts; one notice.
     let mut own_config: Vec<(String, Vec<String>)> = Vec::new();
-    for s in state.sessions.iter().take(session::MAX_AI_SESSIONS) {
+    for (pos, s) in state
+        .sessions
+        .iter()
+        .take(session::MAX_AI_SESSIONS)
+        .enumerate()
+    {
         if s.account.is_empty() && vr_config::valid_tool_name(&s.tool) {
             let named = super::named_accounts(app, &s.tool);
             if !named.is_empty() {
@@ -117,18 +132,24 @@ pub fn restore(app: &mut App, state: &AiSection) {
             Ok((root, account))
                 if s.kind == session::AI_KIND_TEAM && s.tool == spawn::TEAM_TOOL =>
             {
-                let index = app.ai.sessions.len() + waiting(app);
                 let job = team_start::Reopen {
                     saved: s.clone(),
-                    index,
+                    pos,
                     root,
                     account,
+                    tries: 0,
                 };
                 if let Err(e) = team_start::check(app, team_start::Then::Restore(Box::new(job))) {
                     app.error(format!("Not reopened: {} ({e})", s.tool));
                 }
             }
-            Ok((root, account)) => reopen(app, s, root, account, spawn::Kind::Ordinary),
+            Ok((root, account)) => {
+                if reopen(app, s, root, account, spawn::Kind::Ordinary)
+                    && let Some(last) = app.ai.sessions.last_mut()
+                {
+                    last.restore_pos = Some(pos);
+                }
+            }
         }
     }
     if !own_config.is_empty() {
@@ -166,14 +187,15 @@ fn waiting(app: &App) -> usize {
 }
 
 /// Starts the saved session `s` (checked: tool, account, folder) as `kind`: on its own
-/// conversation when its id was kept, else as its tool starts again.
+/// conversation when its id was kept, else as its tool starts again. True when it started (it
+/// is then the last tab).
 fn reopen(
     app: &mut App,
     s: &AiSession,
     root: PathBuf,
     account: Option<String>,
     kind: spawn::Kind<'_>,
-) {
+) -> bool {
     let Some(tool) = app
         .settings
         .ai_tools
@@ -186,7 +208,7 @@ fn reopen(
             "Not reopened: {}, not in ai_tools",
             crate::ui::safe_text::sanitize(&s.tool)
         ));
-        return;
+        return false;
     };
     let name = Some(s.label.as_str())
         .filter(|l| !l.is_empty())
@@ -201,19 +223,54 @@ fn reopen(
     let unknown = start == spawn::Start::Mode(spawn::StartMode::New)
         && spawn::new_without_id(&tool, with_accounts);
     match super::spawn_kind(app, &tool, account, start, &root, name, kind) {
-        Err(e) => app.error(format!("Not reopened: {} ({e})", s.tool)),
-        Ok(()) if unknown => app.info(format!(
-            "{who}: conversation id not known; started a new conversation"
-        )),
-        Ok(()) => {}
+        Err(e) => {
+            app.error(format!("Not reopened: {} ({e})", s.tool));
+            false
+        }
+        Ok(()) => {
+            if unknown {
+                app.info(format!(
+                    "{who}: conversation id not known; started a new conversation"
+                ));
+            }
+            true
+        }
     }
 }
 
-/// The copy check of a saved team tab answered: the tab reopens as a team tab at its place
-/// among the reopened ones, or one notice says why not (it is then not written back).
-pub(crate) fn reopened(app: &mut App, job: team_start::Reopen, dir: Result<&Path, String>) {
+/// Busy answers a saved team tab's check gets before it is kept for the next start instead.
+const BUSY_TRIES: u8 = 2;
+
+/// The copy check of a saved team tab answered: the tab reopens as a team tab at its saved
+/// place (answers come in any order), or one notice says why not (it is then not written back).
+/// A busy answer is passing (another vr-ide's cleanup, or this one's at start, holds the lock):
+/// the check runs once more, then the tab stays in the session file for the next start.
+pub(crate) fn reopened(
+    app: &mut App,
+    mut job: team_start::Reopen,
+    dir: Result<&Path, String>,
+    busy: bool,
+) {
     let dir = match dir {
         Ok(dir) => dir,
+        Err(_) if busy && job.tries + 1 < BUSY_TRIES => {
+            job.tries += 1;
+            let tool = job.saved.tool.clone();
+            if let Err(e) = team_start::check(app, team_start::Then::Restore(Box::new(job))) {
+                app.error(format!("Not reopened: {tool} ({e})"));
+            }
+            return;
+        }
+        Err(_) if busy => {
+            let who = super::usage::account_name(
+                &job.saved.tool,
+                Some(job.saved.account.as_str()).filter(|a| !a.is_empty()),
+            );
+            // At a `--session` start this window's own cleanup is the usual holder.
+            app.warn(app.tf("team.restore_kept", &[("who", &who)]));
+            app.ai.restore_kept.push(job);
+            return;
+        }
         Err(e) => {
             app.error(format!("Not reopened: {} ({e})", job.saved.tool));
             return;
@@ -221,14 +278,18 @@ pub(crate) fn reopened(app: &mut App, job: team_start::Reopen, dir: Result<&Path
     };
     let before = app.ai.sessions.len();
     let kind = spawn::Kind::Team { plugin_dir: dir };
-    reopen(app, &job.saved, job.root, job.account, kind);
-    if app.ai.sessions.len() == before {
+    if !reopen(app, &job.saved, job.root, job.account, kind) {
         return;
     }
-    // Pushed last: moved to its place.
+    // Pushed last: moved before the first tab saved after it (tabs opened since come last).
     let p = &mut app.ai;
-    let at = job.index.min(before);
-    let s = p.sessions.pop().expect("just started");
+    let mut s = p.sessions.pop().expect("just started");
+    s.restore_pos = Some(job.pos);
+    let at = p
+        .sessions
+        .iter()
+        .position(|t| t.restore_pos.is_none_or(|q| q > job.pos))
+        .unwrap_or(before);
     p.sessions.insert(at, s);
     // The active tab after it, or the picker (which sits after the last tab), moves along.
     if p.active >= at && (p.active < before || p.picker.is_some()) {

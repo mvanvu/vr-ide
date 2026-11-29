@@ -52,10 +52,12 @@ pub(crate) enum Then {
 /// folder. While it waits, the session file keeps it as it was read.
 pub(crate) struct Reopen {
     pub saved: AiSession,
-    /// Its place among the reopened tabs.
-    pub index: usize,
+    /// Its place in the saved list ([`super::AiSession::restore_pos`]).
+    pub pos: usize,
     pub root: PathBuf,
     pub account: Option<String>,
+    /// Checks already answered busy (another vr-ide's cleanup held the lock).
+    pub tries: u8,
 }
 
 /// A team start waiting for its copy check.
@@ -246,6 +248,7 @@ pub fn poll(app: &mut App) -> bool {
 /// Goes on with `then` on the checked copy. `None`: the worker ended without an answer. The
 /// lock is held until the run has been spawned (or never will be), then dropped.
 fn finish(app: &mut App, got: Option<Checked>, then: Then) {
+    let busy = matches!(got, Some(Err(TeamError::Busy)));
     let checked = match got {
         Some(Ok(checked)) => Ok(checked),
         Some(Err(e)) => Err(error_text(app, &e)),
@@ -259,7 +262,7 @@ fn finish(app: &mut App, got: Option<Checked>, then: Then) {
         Then::New { account, root } => start_new(app, dir, account, root),
         Then::Restart { serial } => super::restart_team(app, serial, dir),
         Then::Switch { serial } => super::switch::ensured(app, serial, Instant::now(), dir),
-        Then::Restore(job) => super::restore::reopened(app, *job, dir),
+        Then::Restore(job) => super::restore::reopened(app, *job, dir, busy),
     }
     // The child has been spawned, or never will be. Its cmdline now names the copy and keeps
     // cleanup away from it (SEC-T7).
@@ -308,4 +311,13 @@ fn error_text(app: &App, e: &TeamError) -> String {
         TeamError::Unverified(m) => app.tf("team.err_unverified", &[("detail", &sanitize(m))]),
         TeamError::Busy => app.t("team.err_busy").to_string(),
     }
+}
+
+/// Tests: waits for the answer of the first waiting check and goes on with it, whatever order
+/// the threads answer in (the loop takes them as they come).
+#[cfg(test)]
+pub(crate) fn finish_first(app: &mut App) {
+    let p = app.ai.team_start.remove(0);
+    let got = p.rx.recv_timeout(Duration::from_secs(10)).ok();
+    finish(app, got, p.then);
 }

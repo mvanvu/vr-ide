@@ -161,6 +161,9 @@ pub struct AiSession {
     /// Started by "AI: Start Team" (T4b): every later run of this tab is a team run on the copy
     /// checked for that run (SEC-T8); the session file keeps only this kind (SEC-T9).
     pub team: bool,
+    /// Its place in the session file it was reopened from: a saved team tab that reopens later
+    /// (its copy check answered) goes in before the first tab saved after it.
+    pub(crate) restore_pos: Option<usize>,
 }
 
 impl AiSession {
@@ -199,6 +202,7 @@ impl AiSession {
             auto_switch: true,
             switch: Default::default(),
             team: false,
+            restore_pos: None,
         }
     }
 
@@ -324,6 +328,9 @@ pub struct AiPanel {
     /// Team starts waiting for their copy check ([`team_start::poll`]): a new team tab, or the
     /// next run of a team tab (Enter-restart, switch, reopen).
     pub(crate) team_start: Vec<team_start::Pending>,
+    /// Saved team tabs whose copy check stayed busy at reopen (another vr-ide's cleanup):
+    /// kept in the session file at their place for the next start ([`restore::capture`]).
+    pub(crate) restore_kept: Vec<team_start::Reopen>,
 }
 
 /// What `+ Add folder…` starts once its folder is added.
@@ -372,6 +379,7 @@ impl AiPanel {
             account_usage: Default::default(),
             pending_add: None,
             team_start: Vec::new(),
+            restore_kept: Vec::new(),
         }
     }
 
