@@ -59,6 +59,15 @@ impl App {
     /// Which configuration file `p` is, compared by the file it names: the watcher keys files
     /// by their real path, so a tab on a symlink's target reports events under that path.
     fn config_kind(&self, p: &Path) -> Option<&'static str> {
+        // In an SSH workspace a tab or a server watch names a server path: it is never resolved
+        // on this disk (SEC-R8). It can only be a configuration file when it is one of their own
+        // local paths, which come from the local watcher (keyed by the real path) or `/config`.
+        if self.is_remote() {
+            return [SETTINGS_FILE, KEYMAP_FILE].into_iter().find(|n| {
+                self.config_file(n)
+                    .is_some_and(|c| c.as_path() == p || identity(&c) == p)
+            });
+        }
         let p = identity(p);
         [SETTINGS_FILE, KEYMAP_FILE]
             .into_iter()

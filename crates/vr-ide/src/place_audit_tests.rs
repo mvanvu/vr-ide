@@ -606,3 +606,39 @@ impl X {
     assert_eq!(hits.len(), 1, "{hits:?}");
     assert_eq!(hits[0].line, 7);
 }
+
+/// Functions of [`LOCAL_STATE`] files that are also handed workspace paths (a tab's path, a
+/// watch event's path): their file is exempt from the audit, so each must check the place
+/// before its first disk call, or a server path is resolved on the local disk. `(file,
+/// function, guard)`; add a row when an exempt helper starts taking such paths.
+const LOCAL_STATE_ENTRIES: &[(&str, &str, &str)] = &[
+    // `close_doc`, `rewatch`, a save and every watch event ask whether a path is
+    // settings.toml or keymap.toml (QC R29b: a remote tab's close resolved its server path).
+    ("config_reload.rs", "fn config_kind(", "self.is_remote()"),
+];
+
+/// What counts as a disk call inside a [`LOCAL_STATE_ENTRIES`] function.
+const ENTRY_DISK_CALLS: &[&str] = &["identity(", "canonicalize", "std::fs", "fs::", "metadata("];
+
+#[test]
+fn place_audit_local_state_entries_check_the_place_before_the_disk() {
+    for (rel, func, guard) in LOCAL_STATE_ENTRIES {
+        let src = std::fs::read_to_string(src_dir().join(rel)).unwrap();
+        let start = src.find(func).unwrap_or_else(|| panic!("{rel}: no {func}"));
+        let body = &src[start..];
+        // The function ends at the first closing brace at its own (method) indent.
+        let body = &body[..body.find("\n    }\n").unwrap_or(body.len())];
+        let at_guard = body
+            .find(guard)
+            .unwrap_or_else(|| panic!("{rel} {func}: no `{guard}` check"));
+        let first_disk = ENTRY_DISK_CALLS
+            .iter()
+            .filter_map(|c| body.find(c))
+            .min()
+            .unwrap_or(body.len());
+        assert!(
+            at_guard < first_disk,
+            "{rel} {func}: a disk call comes before `{guard}`"
+        );
+    }
+}

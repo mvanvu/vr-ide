@@ -261,6 +261,9 @@ fn drive(app: &mut App, fx: &Fixture, state: &LinkState) {
         LinkState::Closed => fx.remote.shutdown(false),
     }
     settle(app, &format!("{state:?}"), state_is(state.clone()));
+    // The state is set before its event is sent: one more tick after it applies the event.
+    std::thread::sleep(Duration::from_millis(30));
+    app.tick(Instant::now());
 }
 
 /// Every state the status row shows, with the full text expected at 120 columns.
@@ -486,11 +489,10 @@ fn remote_lifecycle_drop_and_reconnect_tell_once_and_recheck_changed_files() {
 fn remote_lifecycle_login_needed_and_failures_give_one_notice_each() {
     let (mut app, fx) = window(&[]);
     drive(&mut app, &fx, &LinkState::LoginNeeded);
-    assert!(
-        notices(&app).contains("bob@h: ssh needs a new login"),
-        "{}",
-        notices(&app)
-    );
+    // The state is set before its event reaches the window: the notice follows on a tick.
+    settle(&mut app, "the login notice", |a| {
+        notices(a).contains("bob@h: ssh needs a new login")
+    });
 
     let (mut app, fx) = window(&[]);
     drive(&mut app, &fx, &LinkState::Failed(FailReason::GaveUp));
@@ -1520,4 +1522,46 @@ fn remote_lifecycle_disconnect_resets_git_watcher_explorer_and_jobs_for_the_next
     }
     crate::remote::shutdown(&mut w.app);
     crate::commands::terminal::shutdown(&mut w.app);
+}
+
+// ---- QC R29b: a remote tab's path is never resolved on this disk (SEC-R8, AC-R17) ------------
+
+#[test]
+fn remote_lifecycle_closing_a_remote_tab_never_resolves_its_server_path_locally() {
+    let (mut app, fx) = window(&[("a.txt", "a\n")]);
+    let cfg = tempfile::tempdir().unwrap();
+    let cfg_dir = cfg.path().canonicalize().unwrap();
+    let settings = cfg_dir.join("settings.toml");
+    fs::write(&settings, "").unwrap();
+    app.config_dir = Some(cfg_dir.clone());
+    // The server path also exists on this disk, as a link to settings.toml: resolving it here
+    // (a local readlink of the server path) would call it the settings file.
+    let p = fx.local.join("a.txt");
+    std::os::unix::fs::symlink(&settings, &p).unwrap();
+    assert!(
+        !app.is_config_file(&p),
+        "a server path is not resolved locally"
+    );
+    assert!(
+        app.is_config_file(&settings),
+        "the config file's own path still is one"
+    );
+    open(&mut app, &p);
+    let before = app.settings.language;
+    app.close_doc(0);
+    assert!(app.docs.is_empty());
+    // A server watch event on that path does not read the settings either.
+    fs::write(&settings, "language = \"vi\"\n").unwrap();
+    app.handle_fs_event(vr_core::FsEvent::Modified(p.clone()));
+    assert_eq!(
+        app.settings.language, before,
+        "nothing was read through the link"
+    );
+    // A local window still resolves links to its configuration files (T24 unchanged).
+    let dir = tempfile::tempdir().unwrap();
+    let (mut local, _) = test_app(dir.path());
+    local.config_dir = Some(cfg_dir.clone());
+    let link = dir.path().canonicalize().unwrap().join("link.toml");
+    std::os::unix::fs::symlink(&settings, &link).unwrap();
+    assert!(local.is_config_file(&link));
 }
