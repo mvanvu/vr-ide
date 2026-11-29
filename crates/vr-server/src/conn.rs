@@ -712,12 +712,31 @@ where
                 out.close();
             }
             procs::stop_reading(&ctx);
-            conn.saves.wait_idle(opts.write_wait, &log);
-            wait_grace(|| procs::live(&ctx), opts.grace);
+            wait_saves_then_grace(
+                &conn.saves,
+                opts.write_wait,
+                || procs::live(&ctx),
+                opts.grace,
+                &log,
+            );
             procs::cleanup(&ctx);
             End::Dropped(why)
         }
     }
+}
+
+/// The end of a dropped connection: running saves get up to `write_wait`, live children up to
+/// `grace`, both counted from the same instant, so the exit takes at most the longer of the two.
+fn wait_saves_then_grace(
+    saves: &Saves,
+    write_wait: Duration,
+    live: impl Fn() -> usize,
+    grace: Duration,
+    log: &Log,
+) {
+    let start = Instant::now();
+    saves.wait_idle(write_wait, log);
+    wait_grace(live, grace.saturating_sub(start.elapsed()));
 }
 
 /// Waits up to `grace` while `live()` reports children, checking at least once a second.
@@ -1847,9 +1866,6 @@ mod tests {
         );
     }
 
-    /// A frame whose handling takes longer than `silence` (Hello creates and fsyncs the install id
-    /// on the loop thread; on a host flushing gigabytes of dirty pages that took 1.5 s) must not
-    /// count as client silence: the client can only answer once it has the reply.
     #[test]
     fn conn_saves_wait_idle_returns_when_the_last_save_ends_or_at_the_bound() {
         let saves = Arc::new(Saves::default());
@@ -1880,6 +1896,26 @@ mod tests {
         ender.join().expect("ender");
     }
 
+    /// A stuck save and a child that never exits share one deadline: the drop ends at the longer
+    /// of `write_wait` and `grace`, not at their sum.
+    #[test]
+    fn conn_save_wait_and_grace_share_one_deadline() {
+        let log = Log::default();
+        let ms = Duration::from_millis;
+        for (write_wait, grace) in [(ms(600), ms(400)), (ms(400), ms(600))] {
+            let saves = Arc::new(Saves::default());
+            let _stuck = saves.begin();
+            let t0 = Instant::now();
+            wait_saves_then_grace(&saves, write_wait, || 1, grace, &log);
+            let took = t0.elapsed();
+            assert!(took >= ms(600), "returned early: {took:?}");
+            assert!(took < ms(900), "waits added up: {took:?}");
+        }
+    }
+
+    /// A frame whose handling takes longer than `silence` (Hello creates and fsyncs the install id
+    /// on the loop thread; on a host flushing gigabytes of dirty pages that took 1.5 s) must not
+    /// count as client silence: the client can only answer once it has the reply.
     #[test]
     fn conn_slow_frame_handling_is_not_client_silence() {
         let silence = Duration::from_millis(500);

@@ -974,10 +974,16 @@ fn fs_write_cut_after_end_completes_the_save_waiting_for_the_lock() {
     let s = save(root, "a.txt", Expect::Token(t), b"saved after the cut");
     let id = c.begin_write(&s, b"saved after the cut");
     c.send(ClientMsg::End { stream: id });
+    // Released 300 ms from here, while `serve` is already waiting for the save after the cut.
     let unlock = thread::spawn(move || {
         thread::sleep(Duration::from_millis(300));
         rustix::fs::flock(&held, FlockOperation::Unlock).expect("unlock");
     });
+    assert_eq!(
+        fs::read(&p).expect("read"),
+        b"original",
+        "the save is still pending at the cut"
+    );
     c.cut();
     assert_eq!(
         fs::read(&p).expect("read"),
