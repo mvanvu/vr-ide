@@ -1,0 +1,3 @@
+# Python caches from running check-team.py or the guard; never part of the shipped team content.
+__pycache__/
+*.pyc

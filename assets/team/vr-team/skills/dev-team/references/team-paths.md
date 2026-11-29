@@ -1,6 +1,6 @@
 # Team paths
 
-The team keeps its state inside the project repository, in one folder, `.ai-dev-team/`, so the spec, plan, board, notes and decisions travel with the repo to every machine and branch. Scripts still run from the installed plugin, so a plugin update never leaves stale copies behind. Large, machine-specific output (screenshots, contact sheets, browser installs) stays out of git.
+The team keeps its state inside the project repository, in one folder, `.ai-dev-team/`, so the spec, plan, board, notes and decisions travel with the repo to every machine and branch. Scripts still run from the vr-team copy the session loaded (vr-ide writes it read-only, named by its content hash), so new rules never leave stale copies behind in a project. Large, machine-specific output (screenshots, contact sheets, browser installs) stays out of git.
 
 ## Contents
 1. The four paths
@@ -12,7 +12,7 @@ The team keeps its state inside the project repository, in one folder, `.ai-dev-
 ## 1. The four paths
 | Name | What | Value |
 |---|---|---|
-| `TEAM_BIN` | team scripts: `run-heavy.sh`, `rule-checks.sh`, `overflow-check.mjs` | the installed plugin's `skills/project-profiling/references/` |
+| `TEAM_BIN` | team scripts: `run-heavy.sh`, `rule-checks.sh`, `overflow-check.mjs` | the loaded vr-team copy's `skills/project-profiling/references/` |
 | `TEAM_STATE` | this project's state, kept across runs: `project-profile.md`, `local.md` (this machine's values, git-ignored), `seed/`, `flows/`, archived workspaces `workspace_<YYYYMMDD-HHMM>/` | `<repo root>/.ai-dev-team` |
 | `TEAM_WS` | the current run: spec, plan, UI spec, threat model, task board, task notes, QC report, `mockups/`, `qa-artifacts/`, ledgers | `$TEAM_STATE/workspace` |
 | `TEAM_TOOLS` | QA tools shared by all projects on this machine (a Playwright install when the project has none) | `${XDG_STATE_HOME:-~/.local/state}/ai-dev-team/qa-tools` |
@@ -37,7 +37,7 @@ done
 echo "TEAM_STATE=$TEAM_STATE TEAM_WS=$TEAM_WS TEAM_TOOLS=$TEAM_TOOLS"
 ```
 
-`TEAM_BIN` is `<dev-team skill base directory>/../project-profiling/references`, resolved to an absolute path (the base directory is printed at the top of the loaded `dev-team` skill). Without it, use the newest `~/.claude/plugins/cache/*/ai-dev-team/*/skills/project-profiling/references`.
+`TEAM_BIN` is `<dev-team skill base directory>/../project-profiling/references`, resolved to an absolute path (the base directory is printed at the top of the loaded `dev-team` skill). There is no other source: when the base directory is not in the context (after a summary, for example), load `/vr-team:dev-team` again to get it; never search the disk for another copy, and never use `$CLAUDE_PLUGIN_ROOT` (it is set for hooks, not in the leader's shell).
 
 Every brief starts with the four absolute values (`TEAM_BIN=… TEAM_STATE=… TEAM_WS=… TEAM_TOOLS=…`), plus `PLAYWRIGHT_DIR=<profile playwright_dir>` when the task uses a browser. Agents never recompute them and never use relative paths for team files. Shell state does not carry over between tool calls, so commands use the absolute paths, not the variable names.
 
@@ -63,4 +63,4 @@ Before anything else, when team files of an older version exist:
 - Commands run with the project root as the working directory; the scripts find the project from there.
 - Files the agent writes under `TEAM_STATE` / `TEAM_WS` name other files by repo-relative path (§3).
 - A tool that can only write to its own output directory (some browser MCP servers) saves there, and the agent moves the file to `$TEAM_WS/qa-artifacts/` right away.
-- `TEAM_TOOLS` is outside the project, so installing Playwright there may ask for permission once; the user can add `~/.local/state/ai-dev-team` to `permissions.additionalDirectories`. The plugin never edits settings itself.
+- `TEAM_TOOLS` is outside the project, so installing Playwright there may ask for permission once; the user can add `~/.local/state/ai-dev-team` to `permissions.additionalDirectories`. The team never edits settings itself, except `monitor-integrate.sh permissions` when the user turns the monitor on (`vr-team:monitor`).
