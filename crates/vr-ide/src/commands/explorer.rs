@@ -1293,16 +1293,41 @@ pub fn answer_new(app: &mut App, widget: DialogWidget, dir: PathBuf, folder: boo
         Ok(p) => p,
         Err(e) => return reopen_with_error(app, widget, action, e),
     };
+    // On a place job: a server call never holds the UI (D93).
     let fs = app.fs();
-    let made = if folder {
-        fs.create_dir(&path)
-    } else {
-        fs.create_file(&path)
-    };
-    if let Err(e) = made {
-        let msg = describe(app, &e);
-        return reopen_with_error(app, widget, action, msg);
-    }
+    let p = path.clone();
+    let what = op_job(app);
+    crate::place_jobs::run(
+        app,
+        what,
+        move || {
+            if folder {
+                fs.create_dir(&p)
+            } else {
+                fs.create_file(&p)
+            }
+        },
+        move |app, made, _| match made {
+            Err(e) => {
+                let msg = describe(app, &e);
+                reopen_with_error(app, widget, action, msg);
+            }
+            Ok(()) => created(app, &dir, &path, folder),
+        },
+    );
+}
+
+/// The name of a place job of the explorer.
+fn op_job(app: &App) -> String {
+    app.tf(
+        "rfile.job_op",
+        &[("host", &host(app).unwrap_or_else(|| "localhost".into()))],
+    )
+}
+
+/// After a new entry was made: shown and selected; a new file opens in edit mode.
+fn created(app: &mut App, dir: &Path, path: &Path, folder: bool) {
+    let (dir, path) = (dir.to_path_buf(), path.to_path_buf());
     expand_dir(app, &dir);
     select_path(app, &path);
     if folder {
@@ -1397,11 +1422,58 @@ pub fn answer_rename(app: &mut App, widget: DialogWidget, path: PathBuf, text: &
     }
     let action = DialogAction::Rename(path.clone());
     let root = root_for(app, &path);
-    match rename_in(app, &root, &path, text) {
+    rename_then(app, &root, &path, text, move |app, r, _| match r {
         Ok(Some(to)) => select_path(app, &to),
         Ok(None) => {}
         Err(e) => reopen_with_error(app, widget, action, e),
+    });
+}
+
+/// [`rename_in`] whose answer goes to `then` (with [`crate::place_jobs::When`]): in a remote
+/// window the server's rename runs on a place job (D93).
+pub fn rename_then<R: 'static>(
+    app: &mut App,
+    root: &Path,
+    path: &Path,
+    text: &str,
+    then: impl FnOnce(&mut App, Result<Option<PathBuf>, String>, crate::place_jobs::When) -> R + 'static,
+) -> Option<R> {
+    let checked = (|| {
+        vr_fs::validate_name(text).map_err(|e| describe(app, &e))?;
+        let from = below_root_of(app, root, path)?;
+        let parent = from.parent().map(Path::to_path_buf).unwrap_or_default();
+        let to = vr_fs::ensure_within(root, &parent.join(text)).map_err(|e| describe(app, &e))?;
+        if from != to {
+            check_tab_free(app, &from, &to)?;
+        }
+        Ok((from, to))
+    })();
+    let (from, to) = match checked {
+        Ok(ft) => ft,
+        Err(e) => return Some(then(app, Err(e), crate::place_jobs::When::Now)),
+    };
+    if from == to {
+        return Some(then(app, Ok(None), crate::place_jobs::When::Now));
     }
+    let fs = app.fs();
+    let (f, t) = (from.clone(), to.clone());
+    let what = op_job(app);
+    crate::place_jobs::run(
+        app,
+        what,
+        move || fs.rename(&f, &t),
+        move |app, r, when| {
+            let r = match r {
+                Err(e) => Err(describe(app, &e)),
+                Ok(()) => {
+                    retarget(app, &from, &to);
+                    refresh_after(app, &[&from, &to]);
+                    Ok(Some(to))
+                }
+            };
+            then(app, r, when)
+        },
+    )
 }
 
 /// Renames `path` (strictly below the workspace root `root`) to the name `text` in the same
@@ -1413,18 +1485,17 @@ pub fn rename_in(
     path: &Path,
     text: &str,
 ) -> Result<Option<PathBuf>, String> {
-    vr_fs::validate_name(text).map_err(|e| describe(app, &e))?;
-    let from = below_root_of(app, root, path)?;
-    let parent = from.parent().map(Path::to_path_buf).unwrap_or_default();
-    let to = vr_fs::ensure_within(root, &parent.join(text)).map_err(|e| describe(app, &e))?;
-    if from == to {
-        return Ok(None);
-    }
-    check_tab_free(app, &from, &to)?;
-    app.fs().rename(&from, &to).map_err(|e| describe(app, &e))?;
-    retarget(app, &from, &to);
-    refresh_after(app, &[&from, &to]);
-    Ok(Some(to))
+    // A server answer later than the UI budget is applied when it comes, its error as a
+    // notice; until then this says nothing was renamed yet.
+    rename_then(app, root, path, text, |app, r, when| {
+        if when == crate::place_jobs::When::Late
+            && let Err(e) = &r
+        {
+            app.error(e.clone());
+        }
+        r
+    })
+    .unwrap_or(Ok(None))
 }
 
 /// Tabs of `from` (a file, or every file under a folder) now point at `to`, unsaved edits
@@ -1560,28 +1631,37 @@ fn copy_name(name: &str, n: usize) -> String {
     }
 }
 
-/// Copies under a free name in `dest`: an existing name is never replaced (vr-fs refuses it
-/// atomically), the next "copy" name is tried instead.
-fn copy_into(app: &App, src: &Path, dest: &Path) -> Result<PathBuf, String> {
-    let from = within(app, src)?;
-    let name = from
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .ok_or_else(|| app.tf("explorer.no_file_name", &[("path", &shown(app, &from))]))?;
+/// Why [`copy_free`] copied nothing.
+enum CopyFail {
+    Op(vr_fs::FsOpError),
+    NoFreeName(String),
+}
+
+/// Copies `from` under a free name in `dest` (below the workspace root `root`): an existing
+/// name is never replaced (vr-fs refuses it atomically), the next "copy" name is tried instead.
+/// Runs on a place job in a remote window (D93), so it touches nothing of the `App`.
+fn copy_free(
+    fs: &dyn vr_fs::WorkspaceFs,
+    root: &Path,
+    from: &Path,
+    name: &str,
+    dest: &Path,
+) -> Result<PathBuf, CopyFail> {
     for n in 0..1000 {
-        let to = within(app, &dest.join(copy_name(&name, n)))?;
+        let to =
+            vr_fs::ensure_within(root, &dest.join(copy_name(name, n))).map_err(CopyFail::Op)?;
         // Pasting into the source's own folder: its own name is taken by itself, and vr-fs
         // would refuse a folder as "into itself" before reporting the name as taken.
         if to == from {
             continue;
         }
-        match app.fs().copy(&from, &to) {
+        match fs.copy(from, &to) {
             Ok(()) => return Ok(to),
             Err(vr_fs::FsOpError::AlreadyExists(p)) if p == to => continue,
-            Err(e) => return Err(describe(app, &e)),
+            Err(e) => return Err(CopyFail::Op(e)),
         }
     }
-    Err(app.tf("explorer.no_free_name", &[("name", &name)]))
+    Err(CopyFail::NoFreeName(name.to_string()))
 }
 
 /// Copies the remembered paths into the folder under the cursor.
@@ -1603,19 +1683,51 @@ fn paste(app: &mut App, _: CmdArgs) -> CmdResult {
         // A cut is pasted once; whatever did not move stays where it was.
         let paths = std::mem::take(&mut app.explorer.copied);
         app.explorer.cut = false;
-        let (moved, errors) = move_paths(app, paths, &dest);
-        finish_batch(app, &dest, &moved, &errors, true);
+        move_and_finish(app, paths, dest, None);
         return Ok(());
     }
-    let mut made = Vec::new();
+    let mut items = Vec::new();
     let mut errors = Vec::new();
     for src in app.explorer.copied.clone() {
-        match copy_into(app, &src, &dest) {
-            Ok(to) => made.push(to),
+        let named = within(app, &src).and_then(|from| {
+            let name = from
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .ok_or_else(|| app.tf("explorer.no_file_name", &[("path", &shown(app, &from))]))?;
+            Ok((from, name))
+        });
+        match named {
+            Ok(item) => items.push(item),
             Err(e) => errors.push(e),
         }
     }
-    finish_batch(app, &dest, &made, &errors, false);
+    let root = root_for(app, &dest);
+    let fs = app.fs();
+    let d = dest.clone();
+    let what = op_job(app);
+    crate::place_jobs::run(
+        app,
+        what,
+        move || {
+            items
+                .into_iter()
+                .map(|(from, name)| copy_free(&*fs, &root, &from, &name, &d))
+                .collect::<Vec<_>>()
+        },
+        move |app, results, _| {
+            let mut made = Vec::new();
+            for r in results {
+                match r {
+                    Ok(to) => made.push(to),
+                    Err(CopyFail::Op(e)) => errors.push(describe(app, &e)),
+                    Err(CopyFail::NoFreeName(name)) => {
+                        errors.push(app.tf("explorer.no_free_name", &[("name", &name)]))
+                    }
+                }
+            }
+            finish_batch(app, &dest, &made, &errors, false);
+        },
+    );
     Ok(())
 }
 
@@ -1685,15 +1797,11 @@ pub fn answer_move(app: &mut App, widget: DialogWidget, paths: Vec<PathBuf>, tex
             let msg = cross_root(app, &paths[0]);
             return reopen_with_error(app, widget, action, msg);
         }
-        Ok(d) if app.fs().is_dir(&d) => d,
-        Ok(d) => {
-            let msg = app.tf("explorer.not_a_folder", &[("path", &shown(app, &d))]);
-            return reopen_with_error(app, widget, action, msg);
-        }
+        Ok(d) => d,
         Err(e) => return reopen_with_error(app, widget, action, e),
     };
-    let (moved, errors) = move_paths(app, paths, &dest);
-    finish_batch(app, &dest, &moved, &errors, true);
+    // Whether it is a folder is asked in the same place job as the moves.
+    move_and_finish(app, paths, dest, Some((widget, action)));
 }
 
 /// A folder typed in the Move prompt as the explorer shows paths: relative to the project
@@ -1722,7 +1830,61 @@ fn typed_folder(app: &App, text: &str, from_root: &Path) -> PathBuf {
 /// Moves each path into `dest` (never over an existing name; one already in `dest` stays);
 /// tabs follow. `paths` come from `targets` (nested paths dropped). Returns the new paths and
 /// one message per failure. A path of another workspace root than `dest` is not moved.
-fn move_paths(app: &mut App, paths: Vec<PathBuf>, dest: &Path) -> (Vec<PathBuf>, Vec<String>) {
+/// `reopen`: the Move prompt, put back with "not a folder" when `dest` is none (asked in the
+/// same place job as the moves, D93).
+fn move_and_finish(
+    app: &mut App,
+    paths: Vec<PathBuf>,
+    dest: PathBuf,
+    reopen: Option<(DialogWidget, DialogAction)>,
+) {
+    let (todo, mut errors) = plan_moves(app, paths, &dest);
+    let fs = app.fs();
+    let d = dest.clone();
+    let check = reopen.is_some();
+    let what = op_job(app);
+    crate::place_jobs::run(
+        app,
+        what,
+        move || {
+            if check && !fs.is_dir(&d) {
+                return None;
+            }
+            Some(
+                todo.into_iter()
+                    .map(|from| {
+                        let r = fs.move_to(&from, &d);
+                        (from, r)
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        },
+        move |app, done, _| {
+            let Some(done) = done else {
+                let msg = app.tf("explorer.not_a_folder", &[("path", &shown(app, &dest))]);
+                if let Some((widget, action)) = reopen {
+                    reopen_with_error(app, widget, action, msg);
+                }
+                return;
+            };
+            let mut moved = Vec::new();
+            for (from, r) in done {
+                match r {
+                    Ok(to) => {
+                        retarget(app, &from, &to);
+                        moved.push(to);
+                    }
+                    Err(e) => errors.push(describe(app, &e)),
+                }
+            }
+            finish_batch(app, &dest, &moved, &errors, true);
+        },
+    );
+}
+
+/// The checks of a move into `dest`, before any file call: the paths to move and one message
+/// per path refused.
+fn plan_moves(app: &App, paths: Vec<PathBuf>, dest: &Path) -> (Vec<PathBuf>, Vec<String>) {
     let mut moved = Vec::new();
     let mut errors = Vec::new();
     let dest_root = root_for(app, dest);
@@ -1755,13 +1917,7 @@ fn move_paths(app: &mut App, paths: Vec<PathBuf>, dest: &Path) -> (Vec<PathBuf>,
             errors.push(e);
             continue;
         }
-        match app.fs().move_to(&from, dest) {
-            Ok(to) => {
-                retarget(app, &from, &to);
-                moved.push(to);
-            }
-            Err(e) => errors.push(describe(app, &e)),
-        }
+        moved.push(from);
     }
     (moved, errors)
 }
@@ -1831,7 +1987,7 @@ fn tabs_under(app: &App, paths: &[PathBuf]) -> Vec<usize> {
 }
 
 /// The server's host as a notice may show it, in a remote window.
-fn host(app: &App) -> Option<String> {
+pub(crate) fn host(app: &App) -> Option<String> {
     app.remote().map(|r| host_label(&r.info().host))
 }
 
@@ -1929,13 +2085,40 @@ pub fn answer_trash(app: &mut App, paths: &[PathBuf]) {
             return;
         }
     };
+    // The tabs as they were when their edits went to recovery: one typed into after that is
+    // not closed by the answer (its newer text is in no file).
+    let snap: Vec<(u64, u64)> = open
+        .iter()
+        .filter_map(|&i| app.docs.get(i))
+        .map(|d| (d.id(), d.buffer.revision()))
+        .collect();
     let host = host(app);
-    let results = if host.is_some() {
-        // Permanent, after "Delete permanently on {host}?" (D35).
-        app.fs().delete(&checked)
+    if host.is_some() {
+        // Permanent, after "Delete permanently on {host}?" (D35), on a place job (D93).
+        let fs = app.fs();
+        let what = op_job(app);
+        crate::place_jobs::run(
+            app,
+            what,
+            move || fs.delete(&checked),
+            move |app, results, _| finish_trash(app, results, errors, kept, host, &snap),
+        );
     } else {
-        app.trash.trash(&checked)
-    };
+        let results = app.trash.trash(&checked);
+        finish_trash(app, results, errors, kept, host, &snap);
+    }
+}
+
+/// What a trash or delete did: tabs of what is gone close, the tree follows, one notice says
+/// what went and one names each failure.
+fn finish_trash(
+    app: &mut App,
+    results: vr_fs::BatchResult,
+    mut errors: Vec<String>,
+    kept: Vec<PathBuf>,
+    host: Option<String>,
+    snap: &[(u64, u64)],
+) {
     let mut done: Vec<PathBuf> = Vec::new();
     for (p, res) in results {
         match res {
@@ -1943,10 +2126,22 @@ pub fn answer_trash(app: &mut App, paths: &[PathBuf]) {
             Err(e) => errors.push(describe(app, &e)),
         }
     }
+    let mut edited = Vec::new();
     let mut close = tabs_under(app, &done);
     close.sort_unstable();
     for i in close.into_iter().rev() {
-        app.close_doc(i);
+        let d = &app.docs[i];
+        if d.is_modified() && !snap.contains(&(d.id(), d.buffer.revision())) {
+            let name = shown(app, d.path.as_deref().unwrap_or(Path::new("")));
+            app.docs[i].set_disk_state(vr_core::DiskState::DeletedOnDisk);
+            edited.push(name);
+        } else {
+            app.close_doc(i);
+        }
+    }
+    if !edited.is_empty() {
+        edited.reverse();
+        app.warn(app.tf("rfile.kept_deleted", &[("list", &edited.join(", "))]));
     }
     let refs: Vec<&Path> = done.iter().map(PathBuf::as_path).collect();
     refresh_after(app, &refs);

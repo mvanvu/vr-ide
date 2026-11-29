@@ -256,6 +256,9 @@ pub struct App {
     /// How long the UI thread waits for such a check before it goes on and the result comes
     /// in later ([`crate::app_workspace::JOB_WAIT`]; tests set zero).
     pub ws_job_wait: Duration,
+    /// Calls of a remote window that outlasted [`crate::place_jobs::JOB_WAIT`]: open, save,
+    /// reload, the disk check and the explorer operations, applied when they answer.
+    pub(crate) place_jobs: crate::place_jobs::PlaceJobs,
     /// Test hook: the next Add Folder check waits for this signal on its worker thread.
     #[cfg(test)]
     pub ws_check_gate: Option<std::sync::mpsc::Receiver<()>>,
@@ -376,6 +379,7 @@ impl App {
             welcome_hits: Vec::new(),
             ws_job: None,
             ws_job_wait: crate::app_workspace::JOB_WAIT,
+            place_jobs: Default::default(),
             #[cfg(test)]
             ws_check_gate: None,
             git: Default::default(),
@@ -619,7 +623,13 @@ impl App {
             Ok(mut w) => {
                 let own = w.own_writes();
                 let mut failed = Vec::new();
-                for doc in &mut self.docs {
+                // A remote window's documents are server files: the place watcher has them.
+                let local_docs: &mut [Document] = if self.place.get().is_remote() {
+                    &mut []
+                } else {
+                    &mut self.docs
+                };
+                for doc in local_docs {
                     doc.set_own_writes(own.clone());
                     if let Some(p) = &doc.path
                         && let Err(e) = w.watch(p)
@@ -670,7 +680,19 @@ impl App {
                 if let Some(local) = &mut self.watcher {
                     local.unwatch_dirs(&old); // place: local-state
                 }
+                // Documents opened before the watches started (R23).
+                let mut w = w;
+                let mut failed = Vec::new();
+                for p in self.docs.iter().filter_map(|d| d.path.as_deref()) {
+                    if let Err(e) = w.watch(p) {
+                        failed.push(e.to_string());
+                    }
+                }
                 self.place_watcher = Some(w);
+                for e in failed {
+                    let error = crate::ui::safe_text::sanitize(&e);
+                    self.warn(self.tf("app.watch_failed", &[("error", &error)]));
+                }
             }
             Err(e) => {
                 let error = crate::ui::safe_text::sanitize(&e.to_string());
@@ -681,7 +703,7 @@ impl App {
 
     /// The watches of the workspace folders: the server's in a remote window, else the local
     /// watcher.
-    fn ws_watcher(&mut self) -> Option<&mut (dyn vr_fs::WatchSet + 'static)> {
+    pub(crate) fn ws_watcher(&mut self) -> Option<&mut (dyn vr_fs::WatchSet + 'static)> {
         if self.is_remote() {
             self.place_watcher.as_deref_mut()
         } else {
@@ -861,10 +883,20 @@ impl App {
             self.remember_recent(&path);
             return Ok(());
         }
+        // The server answers on a place job (R23): the tab comes when the bytes are in.
+        if self.is_remote() {
+            return match crate::place_jobs::open_remote(self, path, false) {
+                Some(Err(msg)) => Err(anyhow::Error::msg(msg)),
+                _ => Ok(()),
+            };
+        }
         // A running project replace never writes a file a tab opens on.
         let claim = commands::search::before_tab_opens(self, &path)
             .map_err(|m| anyhow::Error::new(commands::search::BeingReplaced(m)))?;
-        let mut doc = match Document::open(&path, self.settings.max_highlight_bytes) {
+        let doc = match self
+            .fs()
+            .open_doc(&path, self.settings.max_highlight_bytes, false)
+        {
             Ok(d) => d,
             Err(e) => {
                 if let Some((gate, c)) = claim {
@@ -877,13 +909,26 @@ impl App {
                 );
             }
         };
+        self.add_doc(doc, &path);
+        Ok(())
+    }
+
+    /// Shows the just opened `doc` of `path` in a new, active tab, watched where its file
+    /// lives (the local watcher, or the server's in a remote window).
+    pub(crate) fn add_doc(&mut self, mut doc: Document, path: &Path) {
+        let path = path.to_path_buf();
         doc.buffer.set_options(self.buffer_options());
-        if let Some(w) = &mut self.watcher {
+        self.ensure_place_watcher();
+        let mut failed = None;
+        if let Some(w) = self.ws_watcher() {
             doc.set_own_writes(w.own_writes());
             if let Err(e) = w.watch(&path) {
-                let msg = self.tf("app.watch_failed", &[("error", &e)]);
-                self.warn(msg);
+                failed = Some(crate::ui::safe_text::sanitize(&e.to_string()));
             }
+        }
+        if let Some(e) = failed {
+            let msg = self.tf("app.watch_failed", &[("error", &e)]);
+            self.warn(msg);
         }
         if doc.read_only {
             let what = not_utf8_reason(&doc);
@@ -903,7 +948,6 @@ impl App {
         // The highlighter starts now (its parse runs on a worker), not at the first frame.
         self.sync_syntax();
         self.sync_mode();
-        Ok(())
     }
 
     /// `path` made absolute (relative to the active root) with `.` and `..` removed
@@ -930,13 +974,14 @@ impl App {
         let drop_old = old
             .filter(|p| still_open(p) == 0 && !self.is_config_file(p))
             .map(Path::to_path_buf);
-        let Some(w) = &mut self.watcher else {
+        let Some(w) = self.ws_watcher() else {
             return;
         };
         if let Some(p) = drop_old {
             w.unwatch(&p);
         }
         if let Err(e) = w.watch(new) {
+            let e = crate::ui::safe_text::sanitize(&e.to_string());
             let msg = self.tf("app.watch_failed", &[("error", &e)]);
             self.warn(msg);
         }
@@ -981,7 +1026,9 @@ impl App {
             .is_some_and(|p| self.docs.iter().any(|d| d.path.as_deref() == Some(p)))
             // settings.toml and keymap.toml stay watched for the live reload (T24).
             || doc.path.as_deref().is_some_and(|p| self.is_config_file(p));
-        if let (Some(w), Some(p), false) = (&mut self.watcher, &doc.path, shared) {
+        if let (Some(p), false) = (&doc.path, shared)
+            && let Some(w) = self.ws_watcher()
+        {
             w.unwatch(p);
         }
         if let Some(p) = doc
@@ -1328,6 +1375,7 @@ impl App {
     pub fn tick(&mut self, now: Instant) {
         crate::session::tick(self, now);
         crate::remote::tick(self, now);
+        crate::place_jobs::drain(self);
         crate::git::tick(self, now);
         commands::find::poll(self, now);
         // The welcome screen is the only reader of the monitor: nothing is read behind a file or a panel that covers it.
@@ -1431,6 +1479,13 @@ impl App {
         }
     }
 
+    /// The recovery-name prefix of this window's buffers: the SSH workspace's
+    /// ([`crate::recovery::place_prefix`]), `None` in a local window.
+    pub fn recovery_place(&self) -> Option<String> {
+        self.remote()
+            .map(|r| crate::recovery::place_prefix(&r.info().host, &r.info().install_id))
+    }
+
     /// Writes the unsaved buffers of `idxs` to the recovery directory before they are
     /// discarded. Returns the files written; `Err` (with the message to show) when any buffer
     /// could not be written, and then the caller must not discard anything.
@@ -1446,7 +1501,9 @@ impl App {
         if docs.is_empty() {
             return Ok(Vec::new());
         }
-        let written = crate::recovery::write_docs_in(&docs, &self.workspace, &dir);
+        let place = self.recovery_place();
+        let written =
+            crate::recovery::write_docs_at(&docs, &self.workspace, place.as_deref(), &dir);
         if written.len() == docs.len() {
             Ok(written)
         } else {
@@ -1926,6 +1983,11 @@ impl App {
     /// Compares the open document at `path` with the disk: reload when unmodified, otherwise
     /// keep the buffer and mark the tab.
     fn recheck(&mut self, path: &Path) {
+        // The server's version is asked for on a place job (R23).
+        if self.is_remote() {
+            crate::place_jobs::recheck_remote(self, path, false);
+            return;
+        }
         let Some(i) = self
             .docs
             .iter()
@@ -1933,10 +1995,22 @@ impl App {
         else {
             return;
         };
-        let name = self.display_path(path);
         let doc = &mut self.docs[i];
         let before = doc.disk_state;
         let state = doc.check_disk();
+        self.after_disk_check(i, before, state);
+    }
+
+    /// What follows a disk check of document `i` that went from `before` to `state`: a
+    /// modified buffer asks (or its tab is marked), an unmodified one reloads. A remote window
+    /// reloads an unmodified buffer itself before it gets here.
+    pub(crate) fn after_disk_check(&mut self, i: usize, before: DiskState, state: DiskState) {
+        let Some(path) = self.docs.get(i).and_then(|d| d.path.clone()) else {
+            return;
+        };
+        let name = crate::ui::safe_text::sanitize(&self.display_path(&path));
+        let doc = &mut self.docs[i];
+        doc.set_disk_state(state);
         let modified = doc.is_modified();
         // A modified buffer asks (AC-7) unless another dialog is open; then the tab mark and
         // the notice tell, and saving asks.
