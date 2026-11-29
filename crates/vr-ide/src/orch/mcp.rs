@@ -1,1 +1,1403 @@
-//! MCP server core for the team tools (filled by P2-6).
+//! MCP server core for the team tools (plan "Control channel", SEC-O4, SEC-O5, SEC-O13) and the
+//! stdio bridge claude runs as its `vr-ide-team` server.
+//!
+//! - Endpoint: one Unix socket `<run>/<pid>.sock`, `<run>` = `$XDG_RUNTIME_DIR/vr-ide` or
+//!   `<state>/team/run`, a 0700 directory owned by the effective uid, checked before bind.
+//! - Authentication: the first line of a connection is `{"vr_ide_auth":"<64 hex>"}`. A token
+//!   is 256 random bits issued per session ([`McpServer::issue`]) and bound to the process vr-ide
+//!   spawned for it ([`McpServer::bind_root`]); the peer must sit in that process tree
+//!   ([`super::peer`]). Then plain MCP ([`super::mcp_proto`]) runs on the connection.
+//! - Calls: every tool call runs on its own thread and its result comes back over an mpsc
+//!   channel within [`CALL_LIMIT`]; a call that would take longer must return a handle at once
+//!   ([`ToolResult::handle`]) and be polled by a status tool. Tools register in `orch/tools.rs`.
+//! - Local only: the server, its directory and the bridge exist only on this machine; a remote
+//!   window never starts them (P2-0 refuses there).
+
+use std::ffi::OsStr;
+use std::io::{self, BufReader, Read, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+// place: local-state (local-only, SEC-O13): the socket directory is vr-ide's own runtime state.
+use rustix::event::{EventfdFlags, PollFd, PollFlags};
+use rustix::fs::{AtFlags, CWD, FileType, Mode, chmodat, mkdirat, statat, unlinkat}; // place: local-state
+use serde_json::{Value, json};
+use std::os::fd::OwnedFd;
+
+use super::mcp_proto::{self, FrameError, Handler, RpcError, ToolSpec};
+use super::peer::{self, LiveProcs, PeerCred, ProcTable, Refusal, Root};
+
+pub use super::mcp_proto::ToolResult;
+
+/// How long one tool call may take before the caller gets a time-out result (plan: 50 s; the
+/// claude CLI waits far longer, see the P2-6 notes).
+pub const CALL_LIMIT: Duration = Duration::from_secs(50);
+
+/// `sun_path` holds 108 bytes including the terminating NUL.
+pub const SOCKET_PATH_MAX: usize = 107;
+
+/// The bridge reads its token from this variable (set by the `env` of the `--mcp-config`
+/// server entry), never from argv.
+pub const TOKEN_ENV: &str = "VR_IDE_TEAM_TOKEN";
+
+/// The key of the first line of a connection.
+pub const AUTH_KEY: &str = "vr_ide_auth";
+
+/// Time a connection has to send its token, and that the bridge waits for the answer.
+const AUTH_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Time a token may wait for its process to be bound after spawn (the bridge can connect
+/// before [`McpServer::bind_root`] ran).
+const BIND_WAIT: Duration = Duration::from_secs(5);
+
+/// Open connections at once; one leader and a handful of workers need far fewer.
+const MAX_CONNECTIONS: usize = 32;
+
+/// Errors of the socket directory and endpoint.
+#[derive(Debug)]
+pub enum McpError {
+    NotADir(PathBuf),
+    ForeignOwner(PathBuf),
+    WrongMode(PathBuf, u32),
+    PathTooLong(PathBuf),
+    /// Another live server answers on this socket.
+    Live(PathBuf),
+    /// Something other than a socket is in the way; it is never removed.
+    NotASocket(PathBuf),
+    Io(PathBuf, io::Error),
+}
+
+impl std::fmt::Display for McpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            McpError::NotADir(p) => write!(f, "{} is not a directory", p.display()),
+            McpError::ForeignOwner(p) => write!(f, "{} is owned by another user", p.display()),
+            McpError::WrongMode(p, m) => write!(f, "{} has mode {m:o}, expected 700", p.display()),
+            McpError::PathTooLong(p) => write!(f, "socket path too long: {}", p.display()),
+            McpError::Live(p) => write!(f, "a server already listens on {}", p.display()),
+            McpError::NotASocket(p) => write!(f, "{} exists and is not a socket", p.display()),
+            McpError::Io(p, e) => write!(f, "{}: {e}", p.display()),
+        }
+    }
+}
+
+impl std::error::Error for McpError {}
+
+/// `$XDG_RUNTIME_DIR/vr-ide` when the variable holds an absolute path, else `<state>/team/run`.
+pub fn run_dir(xdg_runtime: Option<&OsStr>, state: &Path) -> PathBuf {
+    match xdg_runtime.map(Path::new) {
+        Some(x) if x.is_absolute() => x.join("vr-ide"),
+        _ => state.join("team").join("run"),
+    }
+}
+
+/// Creates `dir` (and missing parents) 0700 and checks it with [`check_run_dir`]. An existing
+/// directory is never re-moded: a wrong mode or owner is refused, not repaired.
+pub fn prepare_run_dir(dir: &Path) -> Result<(), McpError> {
+    let mut missing = Vec::new();
+    let mut at = dir;
+    loop {
+        match statat(CWD, at, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(_) => break,
+            Err(rustix::io::Errno::NOENT) => missing.push(at),
+            Err(e) => return Err(McpError::Io(at.to_path_buf(), e.into())),
+        }
+        match at.parent() {
+            Some(p) if !p.as_os_str().is_empty() => at = p,
+            _ => break,
+        }
+    }
+    for p in missing.into_iter().rev() {
+        match mkdirat(CWD, p, Mode::from_raw_mode(0o700)) {
+            Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+            Err(e) => return Err(McpError::Io(p.to_path_buf(), e.into())),
+        }
+    }
+    check_run_dir(dir)
+}
+
+/// `dir` itself (not a link to one) is a directory owned by the effective uid with mode 0700.
+pub fn check_run_dir(dir: &Path) -> Result<(), McpError> {
+    let st = statat(CWD, dir, AtFlags::SYMLINK_NOFOLLOW)
+        .map_err(|e| McpError::Io(dir.to_path_buf(), e.into()))?;
+    if FileType::from_raw_mode(st.st_mode) != FileType::Directory {
+        return Err(McpError::NotADir(dir.to_path_buf()));
+    }
+    if st.st_uid != peer::euid() {
+        return Err(McpError::ForeignOwner(dir.to_path_buf()));
+    }
+    let mode = st.st_mode & 0o7777;
+    if mode != 0o700 {
+        return Err(McpError::WrongMode(dir.to_path_buf(), mode));
+    }
+    Ok(())
+}
+
+/// `<dir>/<pid>.sock`, refused when it would not fit `sun_path`.
+pub fn socket_path(dir: &Path, pid: u32) -> Result<PathBuf, McpError> {
+    let p = dir.join(format!("{pid}.sock"));
+    if p.as_os_str().len() > SOCKET_PATH_MAX {
+        return Err(McpError::PathTooLong(p));
+    }
+    Ok(p)
+}
+
+/// Removes a socket left by a dead server; a socket that still answers, or anything that is
+/// not a socket, is left alone and refused.
+pub fn clear_stale(path: &Path) -> Result<(), McpError> {
+    let st = match statat(CWD, path, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(st) => st,
+        Err(rustix::io::Errno::NOENT) => return Ok(()),
+        Err(e) => return Err(McpError::Io(path.to_path_buf(), e.into())),
+    };
+    if FileType::from_raw_mode(st.st_mode) != FileType::Socket {
+        return Err(McpError::NotASocket(path.to_path_buf()));
+    }
+    match UnixStream::connect(path) {
+        Ok(_) => Err(McpError::Live(path.to_path_buf())),
+        Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
+            unlinkat(CWD, path, AtFlags::empty())
+                .map_err(|e| McpError::Io(path.to_path_buf(), e.into()))
+        }
+        Err(e) => Err(McpError::Io(path.to_path_buf(), e)),
+    }
+}
+
+/// A 256-bit session token.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Token([u8; 32]);
+
+impl std::fmt::Debug for Token {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Token(..)")
+    }
+}
+
+impl Token {
+    /// 32 bytes from the kernel's random source.
+    pub fn generate() -> io::Result<Token> {
+        let mut b = [0u8; 32];
+        let mut filled = 0;
+        while filled < b.len() {
+            match rustix::rand::getrandom(&mut b[filled..], rustix::rand::GetRandomFlags::empty()) {
+                Ok(n) => filled += n,
+                Err(rustix::io::Errno::INTR) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(Token(b))
+    }
+
+    /// 64 lowercase hex characters.
+    pub fn hex(&self) -> String {
+        self.0.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// Exactly 64 hex characters, else `None`.
+    pub fn from_hex(s: &str) -> Option<Token> {
+        let s = s.as_bytes();
+        if s.len() != 64 {
+            return None;
+        }
+        let nib = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
+        let mut b = [0u8; 32];
+        for (i, out) in b.iter_mut().enumerate() {
+            *out = nib(s[2 * i])? << 4 | nib(s[2 * i + 1])?;
+        }
+        Some(Token(b))
+    }
+
+    /// Comparison that does not stop at the first differing byte.
+    fn same(&self, other: &Token) -> bool {
+        self.0
+            .iter()
+            .zip(other.0.iter())
+            .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+            == 0
+    }
+}
+
+/// What a session may do (SEC-O5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Role {
+    Leader,
+    /// A worker, bound to one task and its worktree.
+    Worker {
+        task_id: String,
+        worktree: PathBuf,
+    },
+}
+
+/// What a tool handler knows about its caller.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallCtx {
+    pub role: Role,
+    pub peer_pid: u32,
+}
+
+/// One team tool. `orch/tools.rs` implements and registers them.
+pub trait Tool: Send + Sync + 'static {
+    fn spec(&self) -> ToolSpec;
+    /// Whether `role` may see and call it.
+    fn allowed(&self, role: &Role) -> bool;
+    /// The argument check before [`Tool::call`]; by default the schema of [`Tool::spec`].
+    fn validate(&self, args: &Value) -> Result<(), String> {
+        mcp_proto::validate(&self.spec().input_schema, args)
+    }
+    /// Runs the call. It must return within [`CALL_LIMIT`]: long work returns
+    /// [`ToolResult::handle`] and goes on elsewhere. A tool that needs the app thread sends its
+    /// request there over its own channel and waits on the reply within the same limit.
+    fn call(&self, ctx: &CallCtx, args: Value) -> ToolResult;
+}
+
+impl ToolResult {
+    /// The answer of a call whose work goes on: the handle a status tool polls.
+    pub fn handle(handle: &str, text: impl Into<String>) -> ToolResult {
+        ToolResult {
+            text: text.into(),
+            is_error: false,
+            structured: Some(json!({"handle": handle, "state": "running"})),
+        }
+    }
+}
+
+/// The tools of one server, by unique name.
+#[derive(Default, Clone)]
+pub struct Registry {
+    tools: Vec<Arc<dyn Tool>>,
+}
+
+impl Registry {
+    pub fn register(&mut self, tool: impl Tool) -> Result<(), String> {
+        let name = tool.spec().name;
+        if self.tools.iter().any(|t| t.spec().name == name) {
+            return Err(format!("tool {name} registered twice"));
+        }
+        self.tools.push(Arc::new(tool));
+        Ok(())
+    }
+
+    fn find(&self, name: &str, role: &Role) -> Option<Arc<dyn Tool>> {
+        self.tools
+            .iter()
+            .find(|t| t.allowed(role) && t.spec().name == name)
+            .cloned()
+    }
+}
+
+/// What the server tells the app (drained by `orch/runtime.rs`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServerEvent {
+    Connected { pid: u32, role: Role },
+    Refused { pid: u32, reason: String },
+    Closed { pid: u32 },
+}
+
+pub struct ServerConfig {
+    /// The run directory ([`run_dir`]); created and checked by [`McpServer::start`].
+    pub dir: PathBuf,
+    pub registry: Registry,
+    pub call_limit: Duration,
+    pub events: Option<Sender<ServerEvent>>,
+    pub procs: Arc<dyn ProcTable>,
+}
+
+impl ServerConfig {
+    pub fn new(dir: PathBuf, registry: Registry) -> ServerConfig {
+        ServerConfig {
+            dir,
+            registry,
+            call_limit: CALL_LIMIT,
+            events: None,
+            procs: Arc::new(LiveProcs),
+        }
+    }
+}
+
+struct Grant {
+    token: Token,
+    role: Role,
+    root: Option<Root>,
+}
+
+struct Shared {
+    grants: Mutex<Vec<Grant>>,
+    bound: Condvar,
+    registry: Registry,
+    procs: Arc<dyn ProcTable>,
+    euid: u32,
+    call_limit: Duration,
+    events: Mutex<Option<Sender<ServerEvent>>>,
+    stopping: AtomicBool,
+    open: AtomicUsize,
+    next_conn: AtomicU64,
+    live: Mutex<Vec<(u64, UnixStream)>>,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl Shared {
+    fn emit(&self, ev: ServerEvent) {
+        if let Some(tx) = lock(&self.events).as_ref() {
+            let _ = tx.send(ev);
+        }
+    }
+
+    /// The role `token` grants to `cred`, waiting up to [`BIND_WAIT`] for an unbound session.
+    fn authorize(&self, token: &Token, cred: PeerCred) -> Result<Role, Refusal> {
+        let deadline = Instant::now() + BIND_WAIT;
+        let mut grants = lock(&self.grants);
+        loop {
+            let g = grants
+                .iter()
+                .find(|g| g.token.same(token))
+                .ok_or(Refusal::UnknownToken)?;
+            if g.root.is_none() {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Err(Refusal::Unbound);
+                }
+                grants = self
+                    .bound
+                    .wait_timeout(grants, left)
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0;
+                continue;
+            }
+            let workers: Vec<Root> = grants
+                .iter()
+                .filter(|w| matches!(w.role, Role::Worker { .. }))
+                .filter_map(|w| w.root)
+                .collect();
+            let leader = g.role == Role::Leader;
+            peer::check(
+                cred,
+                self.euid,
+                g.root,
+                leader,
+                &workers,
+                self.procs.as_ref(),
+            )?;
+            return Ok(g.role.clone());
+        }
+    }
+
+    fn token_live(&self, token: &Token) -> bool {
+        lock(&self.grants).iter().any(|g| g.token.same(token))
+    }
+}
+
+/// The team MCP server of this process. Dropping it stops accepting, closes every connection
+/// and removes the socket.
+pub struct McpServer {
+    path: PathBuf,
+    shared: Arc<Shared>,
+    /// Written once on drop; the accept loop polls it beside the listener, so stopping never
+    /// depends on the socket file still being there.
+    wake: Arc<OwnedFd>,
+    accept: Option<JoinHandle<()>>,
+}
+
+impl McpServer {
+    pub fn start(cfg: ServerConfig) -> Result<McpServer, McpError> {
+        prepare_run_dir(&cfg.dir)?;
+        let path = socket_path(&cfg.dir, std::process::id())?;
+        clear_stale(&path)?;
+        let listener = UnixListener::bind(&path).map_err(|e| McpError::Io(path.clone(), e))?;
+        chmodat(CWD, &path, Mode::from_raw_mode(0o600), AtFlags::empty())
+            .map_err(|e| McpError::Io(path.clone(), e.into()))?;
+        let shared = Arc::new(Shared {
+            grants: Mutex::new(Vec::new()),
+            bound: Condvar::new(),
+            registry: cfg.registry,
+            procs: cfg.procs,
+            euid: peer::euid(),
+            call_limit: cfg.call_limit,
+            events: Mutex::new(cfg.events),
+            stopping: AtomicBool::new(false),
+            open: AtomicUsize::new(0),
+            next_conn: AtomicU64::new(0),
+            live: Mutex::new(Vec::new()),
+        });
+        let io_err = |e: io::Error| McpError::Io(path.clone(), e);
+        listener.set_nonblocking(true).map_err(io_err)?;
+        let wake = Arc::new(
+            rustix::event::eventfd(0, EventfdFlags::CLOEXEC).map_err(|e| io_err(e.into()))?,
+        );
+        let (s, w) = (shared.clone(), wake.clone());
+        let accept = thread::Builder::new()
+            .name("vr-mcp-accept".into())
+            .spawn(move || accept_loop(listener, &w, s))
+            .map_err(io_err)?;
+        Ok(McpServer {
+            path,
+            shared,
+            wake,
+            accept: Some(accept),
+        })
+    }
+
+    pub fn socket_path(&self) -> &Path {
+        &self.path
+    }
+
+    /// A new session token for `role`; it works once [`McpServer::bind_root`] names its process.
+    pub fn issue(&self, role: Role) -> io::Result<Token> {
+        let token = Token::generate()?;
+        lock(&self.shared.grants).push(Grant {
+            token: token.clone(),
+            role,
+            root: None,
+        });
+        Ok(token)
+    }
+
+    /// Binds `token` to the live process `pid` vr-ide spawned for it (the leader's PTY child,
+    /// a worker); false when the token or the process is unknown.
+    pub fn bind_root(&self, token: &Token, pid: u32) -> bool {
+        let Some(root) = Root::of(pid, self.shared.procs.as_ref()) else {
+            return false;
+        };
+        let mut grants = lock(&self.shared.grants);
+        let Some(g) = grants.iter_mut().find(|g| g.token.same(token)) else {
+            return false;
+        };
+        g.root = Some(root);
+        self.shared.bound.notify_all();
+        true
+    }
+
+    /// Ends the session: new connections with `token` are refused and open ones close at their
+    /// next message.
+    pub fn revoke(&self, token: &Token) {
+        lock(&self.shared.grants).retain(|g| !g.token.same(token));
+        self.shared.bound.notify_all();
+    }
+}
+
+impl Drop for McpServer {
+    fn drop(&mut self) {
+        self.shared.stopping.store(true, Ordering::SeqCst);
+        let _ = rustix::io::write(self.wake.as_ref(), &1u64.to_ne_bytes());
+        if let Some(h) = self.accept.take() {
+            let _ = h.join();
+        }
+        for (_, s) in lock(&self.shared.live).drain(..) {
+            let _ = s.shutdown(std::net::Shutdown::Both);
+        }
+        let _ = unlinkat(CWD, &self.path, AtFlags::empty());
+    }
+}
+
+fn accept_loop(listener: UnixListener, wake: &OwnedFd, shared: Arc<Shared>) {
+    loop {
+        let mut fds = [
+            PollFd::new(&listener, PollFlags::IN),
+            PollFd::new(wake, PollFlags::IN),
+        ];
+        match rustix::event::poll(&mut fds, None) {
+            Ok(_) | Err(rustix::io::Errno::INTR) => {}
+            Err(_) => break,
+        }
+        if shared.stopping.load(Ordering::SeqCst) || !fds[1].revents().is_empty() {
+            break;
+        }
+        let stream = match listener.accept() {
+            Ok((s, _)) if s.set_nonblocking(false).is_ok() => s,
+            Ok(_) => continue,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+            Err(_) => {
+                // EMFILE and friends: back off instead of spinning on the same error.
+                thread::sleep(Duration::from_millis(50));
+                continue;
+            }
+        };
+        if shared.open.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
+            shared.open.fetch_sub(1, Ordering::SeqCst);
+            continue;
+        }
+        let s = shared.clone();
+        let spawned = thread::Builder::new()
+            .name("vr-mcp-conn".into())
+            .spawn(move || {
+                serve(&s, stream);
+                s.open.fetch_sub(1, Ordering::SeqCst);
+            });
+        if spawned.is_err() {
+            shared.open.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
+
+fn auth_reply(ok: bool) -> Value {
+    json!({ AUTH_KEY: if ok { "ok" } else { "refused" } })
+}
+
+fn read_auth(reader: &mut BufReader<UnixStream>) -> Option<Token> {
+    let frame = mcp_proto::read_frame(reader).ok()??;
+    let v: Value = serde_json::from_slice(&frame).ok()?;
+    Token::from_hex(v.get(AUTH_KEY)?.as_str()?)
+}
+
+fn serve(shared: &Shared, stream: UnixStream) {
+    let Ok(cred) = peer::peer_cred(&stream) else {
+        return;
+    };
+    let Ok(read_half) = stream.try_clone() else {
+        return;
+    };
+    let mut writer = stream;
+    let mut reader = BufReader::new(read_half);
+    if writer.set_read_timeout(Some(AUTH_TIMEOUT)).is_err() {
+        return;
+    }
+    let granted = match read_auth(&mut reader) {
+        Some(t) => match shared.authorize(&t, cred) {
+            Ok(role) => Ok((t, role)),
+            Err(r) => Err(r.to_string()),
+        },
+        None => Err("malformed or missing token".to_string()),
+    };
+    let (token, role) = match granted {
+        Ok(granted) => granted,
+        Err(reason) => {
+            let _ = mcp_proto::write_frame(&mut writer, &auth_reply(false));
+            shared.emit(ServerEvent::Refused {
+                pid: cred.pid,
+                reason,
+            });
+            return;
+        }
+    };
+    if mcp_proto::write_frame(&mut writer, &auth_reply(true)).is_err()
+        || writer.set_read_timeout(None).is_err()
+    {
+        return;
+    }
+    let id = shared.next_conn.fetch_add(1, Ordering::SeqCst);
+    if let Ok(c) = writer.try_clone() {
+        lock(&shared.live).push((id, c));
+    }
+    shared.emit(ServerEvent::Connected {
+        pid: cred.pid,
+        role: role.clone(),
+    });
+    let handler = ConnHandler {
+        shared,
+        ctx: CallCtx {
+            role,
+            peer_pid: cred.pid,
+        },
+    };
+    let mut session = mcp_proto::Session::default();
+    loop {
+        let frame = match mcp_proto::read_frame(&mut reader) {
+            Ok(Some(f)) => f,
+            Ok(None) | Err(FrameError::Io(_)) => break,
+            Err(FrameError::TooLarge) => {
+                let e = mcp_proto::error(
+                    Value::Null,
+                    mcp_proto::INVALID_REQUEST,
+                    "frame exceeds 1 MiB",
+                );
+                let _ = mcp_proto::write_frame(&mut writer, &e);
+                break;
+            }
+        };
+        if !shared.token_live(&token) {
+            break;
+        }
+        let reply = match mcp_proto::parse(&frame) {
+            Ok(msg) => session.handle(msg, &handler),
+            Err(e) => Some(e),
+        };
+        if let Some(r) = reply
+            && mcp_proto::write_frame(&mut writer, &r).is_err()
+        {
+            break;
+        }
+    }
+    let _ = writer.shutdown(std::net::Shutdown::Both);
+    lock(&shared.live).retain(|(i, _)| *i != id);
+    shared.emit(ServerEvent::Closed { pid: cred.pid });
+}
+
+struct ConnHandler<'a> {
+    shared: &'a Shared,
+    ctx: CallCtx,
+}
+
+impl Handler for ConnHandler<'_> {
+    fn tools(&self) -> Vec<ToolSpec> {
+        self.shared
+            .registry
+            .tools
+            .iter()
+            .filter(|t| t.allowed(&self.ctx.role))
+            .map(|t| t.spec())
+            .collect()
+    }
+
+    fn call(&self, name: &str, args: Value) -> Result<ToolResult, RpcError> {
+        let tool = self
+            .shared
+            .registry
+            .find(name, &self.ctx.role)
+            .ok_or_else(|| {
+                RpcError::invalid_params(format!(
+                    "tool {} is not available to this session",
+                    mcp_proto::clip(name)
+                ))
+            })?;
+        tool.validate(&args).map_err(RpcError::invalid_params)?;
+        Ok(run_bounded(
+            tool,
+            self.ctx.clone(),
+            args,
+            self.shared.call_limit,
+        ))
+    }
+}
+
+/// Runs one call on its own thread; the result comes back over a channel, or a time-out result
+/// after `limit` (the thread is left to finish and its late result is dropped).
+fn run_bounded(tool: Arc<dyn Tool>, ctx: CallCtx, args: Value, limit: Duration) -> ToolResult {
+    let name = tool.spec().name;
+    let (tx, rx) = mpsc::channel();
+    let spawned = thread::Builder::new()
+        .name("vr-mcp-call".into())
+        .spawn(move || {
+            let _ = tx.send(tool.call(&ctx, args));
+        });
+    if spawned.is_err() {
+        return ToolResult::err(format!("{name}: cannot start the call"));
+    }
+    match rx.recv_timeout(limit) {
+        Ok(r) => r,
+        Err(RecvTimeoutError::Timeout) => ToolResult::err(format!(
+            "{name} did not finish within {} ms; long work must return a handle",
+            limit.as_millis()
+        )),
+        Err(RecvTimeoutError::Disconnected) => ToolResult::err(format!("{name} failed")),
+    }
+}
+
+// ---- the stdio bridge ---------------------------------------------------------------------
+
+#[derive(Debug)]
+pub enum BridgeError {
+    NoToken,
+    Refused,
+    Io(io::Error),
+}
+
+impl std::fmt::Display for BridgeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            BridgeError::NoToken => write!(f, "{TOKEN_ENV} is not set to a valid token"),
+            BridgeError::Refused => write!(f, "the vr-ide team server refused this session"),
+            BridgeError::Io(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl From<io::Error> for BridgeError {
+    fn from(e: io::Error) -> BridgeError {
+        BridgeError::Io(e)
+    }
+}
+
+/// Relays `input` → socket and socket → `output` after authenticating with `token`. Returns
+/// when the server closes; the end of `input` half-closes the socket, so the server closes
+/// next. The input thread is left blocked on its read when the server goes first (the process
+/// exits right after).
+pub fn bridge(
+    socket: &Path,
+    token: &Token,
+    input: impl Read + Send + 'static,
+    mut output: impl Write,
+) -> Result<(), BridgeError> {
+    let stream = UnixStream::connect(socket)?;
+    let mut write_half = stream.try_clone()?;
+    stream.set_read_timeout(Some(AUTH_TIMEOUT + BIND_WAIT))?;
+    let mut reader = BufReader::new(stream);
+    mcp_proto::write_frame(&mut write_half, &json!({ AUTH_KEY: token.hex() }))?;
+    let reply = mcp_proto::read_frame(&mut reader)
+        .map_err(|e| BridgeError::Io(io::Error::other(e.to_string())))?
+        .and_then(|f| serde_json::from_slice::<Value>(&f).ok());
+    if reply
+        .as_ref()
+        .and_then(|v| v.get(AUTH_KEY))
+        .and_then(Value::as_str)
+        != Some("ok")
+    {
+        return Err(BridgeError::Refused);
+    }
+    reader.get_ref().set_read_timeout(None)?;
+    thread::Builder::new()
+        .name("vr-mcp-bridge-in".into())
+        .spawn(move || {
+            let mut input = input;
+            let _ = io::copy(&mut input, &mut write_half);
+            let _ = write_half.shutdown(std::net::Shutdown::Write);
+        })?;
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = match reader.read(&mut buf) {
+            Ok(0) => return Ok(()),
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
+        };
+        output.write_all(&buf[..n])?;
+        output.flush()?;
+    }
+}
+
+/// `vr-ide mcp-bridge --socket <path>`: the token from [`TOKEN_ENV`], stdio relayed. Returns
+/// the exit code; errors go to stderr, which claude logs.
+pub fn bridge_main(socket: &Path) -> i32 {
+    let Some(token) = std::env::var(TOKEN_ENV)
+        .ok()
+        .and_then(|t| Token::from_hex(t.trim()))
+    else {
+        eprintln!("vr-ide mcp-bridge: {}", BridgeError::NoToken);
+        return 2;
+    };
+    match bridge(socket, &token, io::stdin(), io::stdout()) {
+        Ok(()) => 0,
+        Err(e @ BridgeError::Refused) => {
+            eprintln!("vr-ide mcp-bridge: {e}");
+            3
+        }
+        Err(e) => {
+            eprintln!("vr-ide mcp-bridge: {e}");
+            1
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::BufRead;
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::{Child, Command, Stdio};
+
+    /// Set in the re-executed test binary that plays the bridge.
+    const CHILD_ENV: &str = "VR_IDE_TEST_BRIDGE_SOCKET";
+
+    struct Echo;
+    impl Tool for Echo {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "echo".into(),
+                description: "returns its text".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "required": ["text"],
+                    "additionalProperties": false,
+                    "properties": {"text": {"type": "string", "maxLength": 64}},
+                }),
+            }
+        }
+        fn allowed(&self, _: &Role) -> bool {
+            true
+        }
+        fn call(&self, ctx: &CallCtx, args: Value) -> ToolResult {
+            let who = match &ctx.role {
+                Role::Leader => "leader".to_string(),
+                Role::Worker { task_id, .. } => format!("worker {task_id}"),
+            };
+            ToolResult::ok(format!("{who}: {}", args["text"].as_str().unwrap_or("")))
+        }
+    }
+
+    struct LeaderOnly;
+    impl Tool for LeaderOnly {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "merge_task".into(),
+                description: "leader only".into(),
+                input_schema: json!({"type": "object"}),
+            }
+        }
+        fn allowed(&self, role: &Role) -> bool {
+            *role == Role::Leader
+        }
+        fn call(&self, _: &CallCtx, _: Value) -> ToolResult {
+            ToolResult::ok("merged")
+        }
+    }
+
+    struct Slow;
+    impl Tool for Slow {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec {
+                name: "slow".into(),
+                description: "sleeps".into(),
+                input_schema: json!({"type": "object"}),
+            }
+        }
+        fn allowed(&self, _: &Role) -> bool {
+            true
+        }
+        fn call(&self, _: &CallCtx, _: Value) -> ToolResult {
+            thread::sleep(Duration::from_secs(2));
+            ToolResult::ok("late")
+        }
+    }
+
+    fn registry() -> Registry {
+        let mut r = Registry::default();
+        r.register(Echo).unwrap();
+        r.register(LeaderOnly).unwrap();
+        r.register(Slow).unwrap();
+        r
+    }
+
+    // Fields drop in order: the server before its directory.
+    struct Fixture {
+        server: McpServer,
+        events: mpsc::Receiver<ServerEvent>,
+        _tmp: tempfile::TempDir,
+    }
+
+    fn start() -> Fixture {
+        let tmp = tempfile::tempdir().unwrap();
+        let (tx, events) = mpsc::channel();
+        let mut cfg = ServerConfig::new(tmp.path().join("run"), registry());
+        cfg.events = Some(tx);
+        cfg.call_limit = Duration::from_millis(300);
+        let server = McpServer::start(cfg).unwrap();
+        Fixture {
+            _tmp: tmp,
+            server,
+            events,
+        }
+    }
+
+    /// An in-process client: (reader, writer, the auth reply).
+    fn connect(path: &Path, token: &str) -> (BufReader<UnixStream>, UnixStream, Value) {
+        let s = UnixStream::connect(path).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let mut w = s.try_clone().unwrap();
+        let mut r = BufReader::new(s);
+        mcp_proto::write_frame(&mut w, &json!({ AUTH_KEY: token })).unwrap();
+        let reply = next(&mut r).unwrap_or(Value::Null);
+        (r, w, reply)
+    }
+
+    fn next(r: &mut impl BufRead) -> Option<Value> {
+        mcp_proto::read_frame(r)
+            .ok()
+            .flatten()
+            .map(|f| serde_json::from_slice(&f).unwrap())
+    }
+
+    fn rpc(
+        r: &mut BufReader<UnixStream>,
+        w: &mut UnixStream,
+        id: i64,
+        method: &str,
+        params: Value,
+    ) -> Value {
+        let msg = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        mcp_proto::write_frame(w, &msg).unwrap();
+        next(r).expect("reply")
+    }
+
+    fn init(r: &mut BufReader<UnixStream>, w: &mut UnixStream) {
+        let v = rpc(
+            r,
+            w,
+            0,
+            "initialize",
+            json!({"protocolVersion": "2025-06-18"}),
+        );
+        assert_eq!(v["result"]["serverInfo"]["name"], mcp_proto::SERVER_NAME);
+    }
+
+    fn refused_reason(events: &mpsc::Receiver<ServerEvent>) -> String {
+        loop {
+            match events.recv_timeout(Duration::from_secs(10)).expect("event") {
+                ServerEvent::Refused { reason, .. } => return reason,
+                _ => continue,
+            }
+        }
+    }
+
+    fn me() -> u32 {
+        std::process::id()
+    }
+
+    #[test]
+    fn run_dir_prefers_an_absolute_xdg_runtime_dir() {
+        let state = Path::new("/home/u/.local/state/vr-ide");
+        assert_eq!(
+            run_dir(Some(OsStr::new("/run/user/7")), state),
+            Path::new("/run/user/7/vr-ide")
+        );
+        assert_eq!(
+            run_dir(Some(OsStr::new("rel")), state),
+            state.join("team/run")
+        );
+        assert_eq!(run_dir(None, state), state.join("team/run"));
+    }
+
+    #[test]
+    fn run_dir_is_created_0700_and_wrong_mode_link_or_foreign_dirs_are_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let run = tmp.path().join("state/team/run");
+        prepare_run_dir(&run).unwrap();
+        let mode = statat(CWD, &run, AtFlags::empty()).unwrap().st_mode & 0o777;
+        assert_eq!(mode, 0o700);
+        // Wrong mode is refused, never repaired.
+        let open = tmp.path().join("open");
+        std::fs::create_dir(&open).unwrap();
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(matches!(
+            prepare_run_dir(&open),
+            Err(McpError::WrongMode(_, 0o755))
+        ));
+        assert_eq!(
+            std::fs::metadata(&open).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        // A link to a good directory is not the directory.
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(&run, &link).unwrap();
+        assert!(matches!(check_run_dir(&link), Err(McpError::NotADir(_))));
+        // Owned by another user: root's / (or, running as root, its mode).
+        let foreign = check_run_dir(Path::new("/"));
+        if peer::euid() == 0 {
+            assert!(matches!(foreign, Err(McpError::WrongMode(..))));
+        } else {
+            assert!(
+                matches!(foreign, Err(McpError::ForeignOwner(_))),
+                "{foreign:?}"
+            );
+        }
+        // A server never binds in such a directory.
+        let cfg = ServerConfig::new(open.clone(), Registry::default());
+        assert!(matches!(
+            McpServer::start(cfg),
+            Err(McpError::WrongMode(..))
+        ));
+        assert!(std::fs::read_dir(&open).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn socket_path_must_fit_sun_path() {
+        let long = PathBuf::from(format!("/{}", "d".repeat(100)));
+        assert!(matches!(
+            socket_path(&long, 1234567),
+            Err(McpError::PathTooLong(_))
+        ));
+        let p = socket_path(Path::new("/run/user/1000/vr-ide"), 42).unwrap();
+        assert_eq!(p, Path::new("/run/user/1000/vr-ide/42.sock"));
+    }
+
+    #[test]
+    fn stale_socket_goes_live_socket_and_other_files_stay() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dead = tmp.path().join("dead.sock");
+        drop(UnixListener::bind(&dead).unwrap());
+        clear_stale(&dead).unwrap();
+        assert!(statat(CWD, &dead, AtFlags::SYMLINK_NOFOLLOW).is_err());
+        let live = tmp.path().join("live.sock");
+        let _l = UnixListener::bind(&live).unwrap();
+        assert!(matches!(clear_stale(&live), Err(McpError::Live(_))));
+        let file = tmp.path().join("file.sock");
+        std::fs::write(&file, b"keep").unwrap();
+        assert!(matches!(clear_stale(&file), Err(McpError::NotASocket(_))));
+        assert_eq!(std::fs::read(&file).unwrap(), b"keep");
+        clear_stale(&tmp.path().join("none.sock")).unwrap();
+    }
+
+    #[test]
+    fn tokens_are_random_hex_and_strictly_parsed() {
+        let a = Token::generate().unwrap();
+        let b = Token::generate().unwrap();
+        assert_ne!(a, b);
+        assert_eq!(a.hex().len(), 64);
+        assert_eq!(Token::from_hex(&a.hex()), Some(a.clone()));
+        assert_eq!(Token::from_hex(&a.hex().to_uppercase()), Some(a.clone()));
+        assert!(Token::from_hex(&a.hex()[..63]).is_none());
+        assert!(Token::from_hex(&format!("{}g", &a.hex()[..63])).is_none());
+        assert_eq!(format!("{a:?}"), "Token(..)");
+    }
+
+    #[test]
+    fn socket_is_0600_and_removed_on_drop() {
+        let f = start();
+        let path = f.server.socket_path().to_path_buf();
+        assert_eq!(path.file_name().unwrap(), format!("{}.sock", me()).as_str());
+        let st = statat(CWD, &path, AtFlags::SYMLINK_NOFOLLOW).unwrap();
+        assert_eq!(st.st_mode & 0o777, 0o600);
+        drop(f.server);
+        assert!(statat(CWD, &path, AtFlags::SYMLINK_NOFOLLOW).is_err());
+    }
+
+    #[test]
+    fn server_stops_even_when_its_socket_file_is_gone() {
+        let f = start();
+        let token = f.server.issue(Role::Leader).unwrap();
+        assert!(f.server.bind_root(&token, me()));
+        let (mut r, _w, _) = connect(f.server.socket_path(), &token.hex());
+        std::fs::remove_dir_all(f._tmp.path()).unwrap();
+        let t0 = Instant::now();
+        drop(f.server);
+        assert!(t0.elapsed() < Duration::from_secs(2));
+        // The open connection was closed too.
+        assert!(next(&mut r).is_none());
+    }
+
+    #[test]
+    fn protocol_round_trip_over_the_socket() {
+        let f = start();
+        let token = f.server.issue(Role::Leader).unwrap();
+        assert!(f.server.bind_root(&token, me()));
+        let (mut r, mut w, reply) = connect(f.server.socket_path(), &token.hex());
+        assert_eq!(reply, json!({ AUTH_KEY: "ok" }));
+        init(&mut r, &mut w);
+        mcp_proto::write_frame(
+            &mut w,
+            &json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        )
+        .unwrap();
+        let list = rpc(&mut r, &mut w, 1, "tools/list", json!({}));
+        let names: Vec<&str> = list["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["echo", "merge_task", "slow"]);
+        let v = rpc(
+            &mut r,
+            &mut w,
+            2,
+            "tools/call",
+            json!({"name": "echo", "arguments": {"text": "hi"}}),
+        );
+        assert_eq!(v["result"]["content"][0]["text"], "leader: hi");
+        // Schema hook: an unknown field never reaches the tool.
+        let v = rpc(
+            &mut r,
+            &mut w,
+            3,
+            "tools/call",
+            json!({"name": "echo", "arguments": {"text": "a", "cmd": "x"}}),
+        );
+        assert_eq!(v["error"]["code"], mcp_proto::INVALID_PARAMS);
+        assert!(matches!(
+            f.events.recv_timeout(Duration::from_secs(5)).unwrap(),
+            ServerEvent::Connected {
+                role: Role::Leader,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn wrong_token_and_malformed_auth_are_refused() {
+        let f = start();
+        let token = f.server.issue(Role::Leader).unwrap();
+        assert!(f.server.bind_root(&token, me()));
+        let other = Token::generate().unwrap();
+        let (mut r, mut w, reply) = connect(f.server.socket_path(), &other.hex());
+        assert_eq!(reply, json!({ AUTH_KEY: "refused" }));
+        assert_eq!(refused_reason(&f.events), "unknown token");
+        // The connection is closed: no MCP after a refusal.
+        let _ = mcp_proto::write_frame(
+            &mut w,
+            &json!({"jsonrpc": "2.0", "id": 1, "method": "ping"}),
+        );
+        assert!(next(&mut r).is_none());
+        let (_, _, reply) = connect(f.server.socket_path(), "short");
+        assert_eq!(reply, json!({ AUTH_KEY: "refused" }));
+        assert_eq!(refused_reason(&f.events), "malformed or missing token");
+        // A revoked token stops working.
+        f.server.revoke(&token);
+        let (_, _, reply) = connect(f.server.socket_path(), &token.hex());
+        assert_eq!(reply, json!({ AUTH_KEY: "refused" }));
+    }
+
+    #[test]
+    fn replayed_leader_token_from_a_foreign_process_tree_is_refused() {
+        let f = start();
+        // The leader tree is a process this test spawned; the test process is not inside it.
+        let mut leader = Command::new("sleep").arg("30").spawn().unwrap();
+        let token = f.server.issue(Role::Leader).unwrap();
+        assert!(f.server.bind_root(&token, leader.id()));
+        let (_, _, reply) = connect(f.server.socket_path(), &token.hex());
+        leader.kill().unwrap();
+        leader.wait().unwrap();
+        assert_eq!(reply, json!({ AUTH_KEY: "refused" }));
+        assert_eq!(refused_reason(&f.events), Refusal::ForeignTree.to_string());
+    }
+
+    #[test]
+    fn worker_sees_and_calls_only_its_tools() {
+        let f = start();
+        let role = Role::Worker {
+            task_id: "P2-6".into(),
+            worktree: PathBuf::from("/repo/.claude/worktrees/P2-6"),
+        };
+        let token = f.server.issue(role).unwrap();
+        assert!(f.server.bind_root(&token, me()));
+        let (mut r, mut w, reply) = connect(f.server.socket_path(), &token.hex());
+        assert_eq!(reply, json!({ AUTH_KEY: "ok" }));
+        init(&mut r, &mut w);
+        let list = rpc(&mut r, &mut w, 1, "tools/list", json!({}));
+        assert!(!list.to_string().contains("merge_task"));
+        let v = rpc(
+            &mut r,
+            &mut w,
+            2,
+            "tools/call",
+            json!({"name": "merge_task", "arguments": {}}),
+        );
+        assert_eq!(v["error"]["code"], mcp_proto::INVALID_PARAMS);
+        let v = rpc(
+            &mut r,
+            &mut w,
+            3,
+            "tools/call",
+            json!({"name": "echo", "arguments": {"text": "x"}}),
+        );
+        assert_eq!(v["result"]["content"][0]["text"], "worker P2-6: x");
+    }
+
+    #[test]
+    fn leader_token_from_inside_a_worker_tree_is_refused() {
+        let f = start();
+        let leader = f.server.issue(Role::Leader).unwrap();
+        let worker = f.server.issue(Role::Worker {
+            task_id: "T1".into(),
+            worktree: PathBuf::from("/w"),
+        });
+        let worker = worker.unwrap();
+        // Both trees contain this process; the worker binding wins.
+        assert!(f.server.bind_root(&leader, me()));
+        assert!(f.server.bind_root(&worker, me()));
+        let (_, _, reply) = connect(f.server.socket_path(), &leader.hex());
+        assert_eq!(reply, json!({ AUTH_KEY: "refused" }));
+        assert_eq!(refused_reason(&f.events), Refusal::WorkerTree.to_string());
+    }
+
+    #[test]
+    fn unbound_token_waits_for_its_binding() {
+        let f = start();
+        let token = f.server.issue(Role::Leader).unwrap();
+        let path = f.server.socket_path().to_path_buf();
+        let hex = token.hex();
+        let client = thread::spawn(move || connect(&path, &hex).2);
+        thread::sleep(Duration::from_millis(100));
+        assert!(f.server.bind_root(&token, me()));
+        assert_eq!(client.join().unwrap(), json!({ AUTH_KEY: "ok" }));
+        assert!(!f.server.bind_root(&Token::generate().unwrap(), me()));
+    }
+
+    #[test]
+    fn oversize_frame_closes_the_connection() {
+        let f = start();
+        let token = f.server.issue(Role::Leader).unwrap();
+        assert!(f.server.bind_root(&token, me()));
+        let (mut r, mut w, _) = connect(f.server.socket_path(), &token.hex());
+        init(&mut r, &mut w);
+        let big = vec![b'x'; mcp_proto::MAX_FRAME + 10];
+        // The server may close before reading all of it.
+        let _ = w.write_all(&big);
+        let _ = w.write_all(b"\n");
+        let v = next(&mut r).expect("error reply");
+        assert_eq!(v["error"]["code"], mcp_proto::INVALID_REQUEST);
+        assert!(next(&mut r).is_none());
+    }
+
+    #[test]
+    fn slow_call_returns_a_time_out_within_the_limit() {
+        let f = start();
+        let token = f.server.issue(Role::Leader).unwrap();
+        assert!(f.server.bind_root(&token, me()));
+        let (mut r, mut w, _) = connect(f.server.socket_path(), &token.hex());
+        init(&mut r, &mut w);
+        let t0 = Instant::now();
+        let v = rpc(&mut r, &mut w, 1, "tools/call", json!({"name": "slow"}));
+        assert!(
+            t0.elapsed() < Duration::from_millis(1500),
+            "{:?}",
+            t0.elapsed()
+        );
+        assert_eq!(v["result"]["isError"], true);
+        assert!(
+            v["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("handle")
+        );
+        let h = ToolResult::handle("h-1", "running");
+        assert_eq!(h.to_json()["structuredContent"]["handle"], "h-1");
+    }
+
+    #[test]
+    fn registry_refuses_duplicate_names() {
+        let mut r = Registry::default();
+        r.register(Echo).unwrap();
+        assert!(r.register(Echo).is_err());
+    }
+
+    // ---- bridge relay with a real child process ----------------------------------------------
+
+    /// The child half: the re-executed test binary runs the bridge on its own stdio.
+    #[test]
+    #[ignore = "child process of the bridge relay tests"]
+    fn bridge_child() {
+        let Some(sock) = std::env::var_os(CHILD_ENV) else {
+            return;
+        };
+        std::process::exit(bridge_main(Path::new(&sock)));
+    }
+
+    /// Kills our own bridge child after 20 s unless `done` was set first, so a relay that stops
+    /// answering fails the test instead of hanging it on the child's stdout.
+    fn watchdog(child: &Child) -> Arc<AtomicBool> {
+        let done = Arc::new(AtomicBool::new(false));
+        let (d, pid) = (done.clone(), child.id());
+        thread::spawn(move || {
+            thread::sleep(Duration::from_secs(20));
+            if !d.load(Ordering::SeqCst)
+                && let Some(pid) = rustix::process::Pid::from_raw(pid as i32)
+            {
+                let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+            }
+        });
+        done
+    }
+
+    fn spawn_bridge(socket: &Path, token: &str) -> Child {
+        Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "orch::mcp::tests::bridge_child",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CHILD_ENV, socket)
+            .env(TOKEN_ENV, token)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap()
+    }
+
+    /// The next JSON message of the child's stdout. libtest prints its own text around the
+    /// test, and the first message follows `test <name> ... ` on the same line.
+    fn json_line(out: &mut impl BufRead) -> Option<Value> {
+        let mut line = String::new();
+        loop {
+            line.clear();
+            if out.read_line(&mut line).ok()? == 0 {
+                return None;
+            }
+            if let Some(at) = line.find('{') {
+                return serde_json::from_str(&line[at..]).ok();
+            }
+        }
+    }
+
+    /// Waits up to 10 s for the child to exit; kills it (our own pid) otherwise.
+    fn exit_code(child: &mut Child) -> Option<i32> {
+        let t0 = Instant::now();
+        while t0.elapsed() < Duration::from_secs(10) {
+            if let Some(st) = child.try_wait().unwrap() {
+                return st.code();
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        None
+    }
+
+    fn send(stdin: &mut impl Write, id: i64, method: &str, params: Value) {
+        let msg = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        mcp_proto::write_frame(stdin, &msg).unwrap();
+    }
+
+    #[test]
+    fn bridge_relays_stdio_both_ways_and_exits_when_stdin_closes() {
+        let f = start();
+        let token = f.server.issue(Role::Leader).unwrap();
+        let mut child = spawn_bridge(f.server.socket_path(), &token.hex());
+        let done = watchdog(&child);
+        // The bridge's own process is the leader tree here, bound after spawn as in production.
+        assert!(f.server.bind_root(&token, child.id()));
+        let mut stdin = child.stdin.take().unwrap();
+        let mut out = BufReader::new(child.stdout.take().unwrap());
+        send(
+            &mut stdin,
+            1,
+            "initialize",
+            json!({"protocolVersion": "2025-06-18"}),
+        );
+        let v = json_line(&mut out).expect("initialize reply");
+        assert_eq!(v["result"]["serverInfo"]["name"], mcp_proto::SERVER_NAME);
+        send(
+            &mut stdin,
+            2,
+            "tools/call",
+            json!({"name": "echo", "arguments": {"text": "relayed"}}),
+        );
+        let v = json_line(&mut out).expect("call reply");
+        assert_eq!(
+            (v["id"].clone(), v["result"]["content"][0]["text"].clone()),
+            (json!(2), json!("leader: relayed"))
+        );
+        drop(stdin);
+        done.store(true, Ordering::SeqCst);
+        assert_eq!(exit_code(&mut child), Some(0));
+    }
+
+    #[test]
+    fn bridge_exits_when_the_server_closes() {
+        let f = start();
+        let token = f.server.issue(Role::Leader).unwrap();
+        let mut child = spawn_bridge(f.server.socket_path(), &token.hex());
+        let done = watchdog(&child);
+        assert!(f.server.bind_root(&token, child.id()));
+        let mut stdin = child.stdin.take().unwrap();
+        let mut out = BufReader::new(child.stdout.take().unwrap());
+        send(&mut stdin, 1, "ping", json!({}));
+        assert_eq!(json_line(&mut out).expect("pong")["result"], json!({}));
+        drop(f.server);
+        done.store(true, Ordering::SeqCst);
+        assert_eq!(exit_code(&mut child), Some(0));
+    }
+
+    #[test]
+    fn bridge_with_a_foreign_or_missing_token_exits_refused() {
+        let f = start();
+        let token = f.server.issue(Role::Leader).unwrap();
+        // Bound to a sibling of the bridge: the bridge is outside that tree.
+        let mut sibling = Command::new("sleep").arg("30").spawn().unwrap();
+        assert!(f.server.bind_root(&token, sibling.id()));
+        let mut child = spawn_bridge(f.server.socket_path(), &token.hex());
+        let code = exit_code(&mut child);
+        sibling.kill().unwrap();
+        sibling.wait().unwrap();
+        assert_eq!(code, Some(3));
+        let mut child = spawn_bridge(f.server.socket_path(), "not-a-token");
+        assert_eq!(exit_code(&mut child), Some(2));
+    }
+}

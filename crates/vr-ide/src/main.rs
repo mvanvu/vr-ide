@@ -33,6 +33,10 @@ fn main() -> Result<()> {
     if let Some((report, payload)) = cli::ai_codex_notify(&args) {
         std::process::exit(vr_ide::ai::usage::run_codex_notify(&report, &payload));
     }
+    // The team MCP bridge claude runs as its `vr-ide-team` server: stdio relayed to the socket.
+    if let Some(socket) = cli::mcp_bridge(&args) {
+        std::process::exit(vr_ide::orch::mcp::bridge_main(&socket));
+    }
     match cli::desktop_action(&args) {
         Ok(Some(action)) => {
             let result = match action {
