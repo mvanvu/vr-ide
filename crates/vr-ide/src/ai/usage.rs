@@ -91,6 +91,33 @@ pub struct Usage {
     pub model: Option<String>,
 }
 
+impl Window {
+    /// The window as it stands at `now` (unix seconds, wall clock): once its reset has passed it
+    /// has started again, nothing used and its next reset not known. A report or a stored
+    /// record is read this way, so a used-up window never outlives its reset (A6).
+    pub fn at(self, now: i64) -> Window {
+        if self.resets_at.is_some_and(|t| t <= now) {
+            Window {
+                used_percentage: 0.0,
+                resets_at: None,
+            }
+        } else {
+            self
+        }
+    }
+}
+
+impl Usage {
+    /// The report as it stands at `now`: each window through [`Window::at`].
+    pub fn at(&self, now: i64) -> Usage {
+        Usage {
+            five_hour: self.five_hour.map(|w| w.at(now)),
+            seven_day: self.seven_day.map(|w| w.at(now)),
+            ..self.clone()
+        }
+    }
+}
+
 /// SEC-24: a session id is a canonical lowercase UUID, so it can never read as an option when
 /// it is passed on as an argument.
 pub fn valid_session_id(id: &str) -> bool {
@@ -153,7 +180,8 @@ fn clean_model(name: &str) -> String {
         .collect()
 }
 
-fn parse_window(w: &Value, now: i64) -> Option<Window> {
+/// One window of a report (or of the last usage kept per account, read against its `as_of`).
+pub(super) fn parse_window(w: &Value, now: i64) -> Option<Window> {
     let used_percentage = w
         .get("used_percentage")?
         .as_f64()
@@ -285,24 +313,88 @@ fn shown(pct: f64) -> u32 {
     pct.floor() as u32
 }
 
-/// The higher of the two windows (5-hour on a tie) and whether it is the weekly one.
-fn highest(u: &Usage) -> Option<(f64, bool)> {
-    match (u.five_hour, u.seven_day) {
-        (Some(f), Some(w)) if w.used_percentage > f.used_percentage => {
-            Some((w.used_percentage, true))
-        }
-        (Some(f), _) => Some((f.used_percentage, false)),
-        (None, Some(w)) => Some((w.used_percentage, true)),
-        (None, None) => None,
-    }
+/// The tab label's usage suffix (AC-4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Suffix {
+    /// ` 5h 42% wk 87%`: each known window with its short name, leading space included.
+    pub text: String,
+    /// The part in the warning colour (char offset in `text`, chars): the windows at
+    /// [`WARN_PERCENT`] or more, name and percent.
+    pub warn: Option<(usize, usize)>,
 }
 
-/// The tab label's suffix: ` 63%` (5-hour window), ` 91%w` when the weekly one is higher, and
-/// whether it is at [`WARN_PERCENT`] or more. `None` while no window is known.
-pub fn usage_suffix(u: &Usage) -> Option<(String, bool)> {
-    let (pct, weekly) = highest(u)?;
-    let mark = if weekly { "w" } else { "" };
-    Some((format!(" {}%{mark}", shown(pct)), pct >= WARN_PERCENT))
+/// The tab label's suffix: every known window as `<name> <percent>%`, the 5-hour one first
+/// (`names`: the catalog's short names of the 5-hour and weekly windows). `None` while no
+/// window is known.
+pub fn usage_suffix(u: &Usage, names: [&str; 2]) -> Option<Suffix> {
+    suffix_of(u, names)
+}
+
+/// The suffix of a narrow tab bar: ` 63/41%` for both windows (5-hour first, as in the full
+/// form), ` 63%` for the 5-hour one alone; the weekly one alone keeps its name (` wk 41%`).
+/// The whole text warns when a window is at [`WARN_PERCENT`] or more.
+pub fn compact_suffix(u: &Usage, names: [&str; 2]) -> Option<Suffix> {
+    let (Some(f), Some(w)) = (u.five_hour, u.seven_day) else {
+        return match (u.five_hour, u.seven_day) {
+            (Some(f), None) => {
+                let text = format!(" {}%", shown(f.used_percentage));
+                let warn = (f.used_percentage >= WARN_PERCENT).then(|| (1, text.len() - 1));
+                Some(Suffix { text, warn })
+            }
+            _ => suffix_of(u, names),
+        };
+    };
+    let text = format!(
+        " {}/{}%",
+        shown(f.used_percentage),
+        shown(w.used_percentage)
+    );
+    let warns = f.used_percentage.max(w.used_percentage) >= WARN_PERCENT;
+    let warn = warns.then(|| (1, text.len() - 1));
+    Some(Suffix { text, warn })
+}
+
+fn suffix_of(u: &Usage, names: [&str; 2]) -> Option<Suffix> {
+    let mut text = String::new();
+    let mut warn: Option<(usize, usize)> = None;
+    for (name, w) in names.into_iter().zip([u.five_hour, u.seven_day]) {
+        let Some(w) = w else {
+            continue;
+        };
+        text.push(' ');
+        let at = text.chars().count();
+        text.push_str(&format!("{name} {}%", shown(w.used_percentage)));
+        if w.used_percentage >= WARN_PERCENT {
+            let end = text.chars().count();
+            let start = warn.map_or(at, |(s, _)| s);
+            warn = Some((start, end - start));
+        }
+    }
+    (!text.is_empty()).then_some(Suffix { text, warn })
+}
+
+/// Every pass of the loop: a session's report, and the last report kept per account, whose
+/// window has reached its reset is read again as it stands now ([`Usage::at`]): the tab and its
+/// menu stop showing the used-up window without waiting for the tool's next report. True when
+/// one changed.
+pub(crate) fn roll_over(app: &mut crate::app::App, now: i64) -> bool {
+    let mut changed = false;
+    let mut roll = |u: &mut Usage| {
+        let fresh = u.at(now);
+        if fresh != *u {
+            *u = fresh;
+            changed = true;
+        }
+    };
+    for s in &mut app.ai.sessions {
+        if let Some(u) = &mut s.usage {
+            roll(u);
+        }
+    }
+    for u in app.ai.account_usage.values_mut() {
+        roll(u);
+    }
+    changed
 }
 
 /// A reset time as local time (D26, D30): `15:00`, or `Dec 3 15:00` a day or more away; with
@@ -376,7 +468,8 @@ pub fn show(app: &mut crate::app::App, rest: &str) -> Result<(), String> {
         .as_ref()
         .filter(|u| u.five_hour.is_some() || u.seven_day.is_some())
         .ok_or_else(|| format!("/ai usage: no usage reported yet for {who}"))?;
-    let text = usage_text(&who, u, now_secs(), super::limits::Zone::local());
+    let now = now_secs();
+    let text = usage_text(&who, &u.at(now), now, super::limits::Zone::local());
     app.info(text);
     Ok(())
 }
@@ -411,7 +504,7 @@ pub(crate) fn warn_high(app: &mut crate::app::App, i: usize, now: i64) {
     let Some(s) = app.ai.sessions.get_mut(i) else {
         return;
     };
-    let Some(u) = &s.usage else {
+    let Some(u) = s.usage.as_ref().map(|u| u.at(now)) else {
         return;
     };
     let who = account_name(&s.tool, s.account.as_deref());
@@ -606,7 +699,8 @@ pub fn read_report_at(path: &Path, now: i64) -> Option<Usage> {
     if buf.len() as u64 > MAX_REPORT {
         return None;
     }
-    parse_status_at(&buf, now)
+    // A tool may report a window again after its reset (an idle run): it reads as reset.
+    parse_status_at(&buf, now).map(|u| u.at(now))
 }
 
 /// `vr-ide --ai-statusline <report>` (SEC-23): runs before anything else in `main`, touches

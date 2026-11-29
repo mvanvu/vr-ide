@@ -1154,6 +1154,7 @@ mod tests {
                         limited_until: *until,
                         sticky: false,
                         guessed: false,
+                        ..Default::default()
                     },
                 )
             })

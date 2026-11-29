@@ -2,7 +2,7 @@
 source: crates/vr-ide/src/ui/tests/ai_view_tests.rs
 expression: t.backend()
 ---
-" /home/user/DEV/vr-ide                          │ 1  2 claude@work 95%        + "
+" /home/user/DEV/vr-ide                          │ 1  2 claude@work 5h 95%     + "
 " vr-ide v0.1.0                                  │> restore has to skip tabs whos"
 " Thứ tư 01/01/2025  ÂL 2/12/2024                │  file is gone, with one notice"
 "  + AI session   ctrl+f12                       │                               "

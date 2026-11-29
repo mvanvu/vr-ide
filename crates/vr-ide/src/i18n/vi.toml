@@ -554,6 +554,8 @@ keys_heading = "Bảng phím của bộ phím đang dùng (chỉ đọc; /keymap
 
 [tabs]
 deleted = " (đã xóa)"
+usage_5h = "5h"
+usage_week = "tuần"
 
 [picker]
 open = "[Mở thư mục này]"

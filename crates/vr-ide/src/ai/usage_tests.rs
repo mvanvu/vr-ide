@@ -714,38 +714,100 @@ fn window(pct: f64, resets_at: Option<i64>) -> Option<Window> {
     })
 }
 
+const NAMES: [&str; 2] = ["5h", "wk"];
+
+fn suffix(u: &Usage) -> Option<(String, Option<(usize, usize)>)> {
+    usage_suffix(u, NAMES).map(|s| (s.text, s.warn))
+}
+
+/// The tab shows both windows when both are known, the 5-hour one first, each with its short
+/// name; the warning part is the windows at 90 % or more.
 #[test]
-fn usage_suffix_takes_the_higher_window() {
+fn usage_suffix_shows_both_windows() {
     let mut u = Usage::default();
-    assert_eq!(usage_suffix(&u), None, "no window known");
+    assert_eq!(suffix(&u), None, "no window known");
     u.five_hour = window(63.0, None);
-    assert_eq!(usage_suffix(&u), Some((" 63%".into(), false)));
-    u.seven_day = window(63.0, None);
-    assert_eq!(
-        usage_suffix(&u),
-        Some((" 63%".into(), false)),
-        "a tie: 5-hour"
-    );
+    assert_eq!(suffix(&u), Some((" 5h 63%".into(), None)));
+    u.seven_day = window(41.0, None);
+    assert_eq!(suffix(&u), Some((" 5h 63% wk 41%".into(), None)));
     u.seven_day = window(91.0, None);
-    assert_eq!(usage_suffix(&u), Some((" 91%w".into(), true)));
-    u.five_hour = None;
-    u.seven_day = window(20.0, None);
+    assert_eq!(suffix(&u), Some((" 5h 63% wk 91%".into(), Some((8, 6)))));
+    u.five_hour = window(95.0, None);
     assert_eq!(
-        usage_suffix(&u),
-        Some((" 20%w".into(), false)),
-        "weekly only"
+        suffix(&u),
+        Some((" 5h 95% wk 91%".into(), Some((1, 13)))),
+        "both warn: the whole suffix"
     );
+    u.seven_day = window(20.0, None);
+    assert_eq!(suffix(&u), Some((" 5h 95% wk 20%".into(), Some((1, 6)))));
+    u.five_hour = None;
+    assert_eq!(suffix(&u), Some((" wk 20%".into(), None)), "weekly only");
     // Shown whole-number part, so the number never says 90 without the warning.
     u.seven_day = window(89.6, None);
-    assert_eq!(usage_suffix(&u), Some((" 89%w".into(), false)));
+    assert_eq!(suffix(&u), Some((" wk 89%".into(), None)));
     u.seven_day = window(90.0, None);
-    assert_eq!(usage_suffix(&u), Some((" 90%w".into(), true)));
+    assert_eq!(suffix(&u), Some((" wk 90%".into(), Some((1, 6)))));
     u.seven_day = window(130.0, None);
     assert_eq!(
-        usage_suffix(&u),
-        Some((" 130%w".into(), true)),
+        suffix(&u),
+        Some((" wk 130%".into(), Some((1, 7)))),
         "extra usage"
     );
+    // The catalog's names (vi), counted in characters.
+    let u = Usage {
+        five_hour: window(10.0, None),
+        seven_day: window(99.0, None),
+        ..Usage::default()
+    };
+    let vi = usage_suffix(&u, ["5h", "tuần"]).unwrap();
+    assert_eq!(
+        (vi.text.as_str(), vi.warn),
+        (" 5h 10% tuần 99%", Some((8, 8)))
+    );
+}
+
+/// A6: a window whose reset has passed reads as reset (nothing used, next reset unknown), the
+/// 5-hour and the weekly one alike; a window without a reset time, or one still ahead, stays.
+#[test]
+fn a_window_past_its_reset_reads_as_reset() {
+    let u = Usage {
+        session_id: Some("0".repeat(36)),
+        five_hour: window(100.0, Some(NOW - 1)),
+        seven_day: window(100.0, Some(NOW)),
+        model: Some("Opus".into()),
+    };
+    let r = u.at(NOW);
+    assert_eq!(r.five_hour, window(0.0, None));
+    assert_eq!(r.seven_day, window(0.0, None), "the reset second itself");
+    assert_eq!(
+        (r.session_id, r.model),
+        (u.session_id.clone(), u.model.clone())
+    );
+    let ahead = Usage {
+        five_hour: window(100.0, Some(NOW + 1)),
+        seven_day: window(70.0, None),
+        ..Usage::default()
+    };
+    assert_eq!(ahead.at(NOW), ahead);
+}
+
+/// A6: a report the tool writes again after the reset (an idle run keeps its last numbers)
+/// reads as reset on intake.
+#[test]
+fn a_report_read_after_its_reset_reads_as_reset() {
+    let d = tempfile::tempdir().unwrap();
+    let path = d.path().join("r.report");
+    let body = format!(
+        r#"{{"rate_limits":{{"five_hour":{{"used_percentage":100,"resets_at":{}}},"seven_day":{{"used_percentage":100,"resets_at":{}}}}}}}"#,
+        NOW - 600,
+        NOW + 86_400
+    );
+    std::fs::write(&path, body).unwrap();
+    let u = read_report_at(&path, NOW).unwrap();
+    assert_eq!(u.five_hour, window(0.0, None));
+    assert_eq!(u.seven_day, window(100.0, Some(NOW + 86_400)));
+    let late = read_report_at(&path, NOW + 86_400).unwrap();
+    assert_eq!(late.seven_day, window(0.0, None), "weekly reset");
 }
 
 /// D26: `HH:MM` within a day, `Mon D HH:MM` beyond; ` UTC` when the zone is unknown; local
@@ -781,4 +843,23 @@ fn ai_usage_text_lists_both_windows() {
         usage_text("claude", &u, NOW, &utc),
         "claude: 5-hour 63% · weekly not reported"
     );
+}
+
+/// The narrow tab's form: both windows as one pair (5-hour first), the 5-hour one alone as its
+/// percent, the weekly one alone with its name; the whole text warns when either window does.
+#[test]
+fn compact_suffix_pairs_the_windows() {
+    let c = |u: &Usage| compact_suffix(u, NAMES).map(|s| (s.text, s.warn));
+    let mut u = Usage::default();
+    assert_eq!(c(&u), None);
+    u.five_hour = window(63.0, None);
+    assert_eq!(c(&u), Some((" 63%".into(), None)));
+    u.five_hour = window(95.0, None);
+    assert_eq!(c(&u), Some((" 95%".into(), Some((1, 3)))));
+    u.seven_day = window(41.0, None);
+    assert_eq!(c(&u), Some((" 95/41%".into(), Some((1, 6)))));
+    u.five_hour = window(10.0, None);
+    assert_eq!(c(&u), Some((" 10/41%".into(), None)));
+    u.five_hour = None;
+    assert_eq!(c(&u), Some((" wk 41%".into(), None)));
 }

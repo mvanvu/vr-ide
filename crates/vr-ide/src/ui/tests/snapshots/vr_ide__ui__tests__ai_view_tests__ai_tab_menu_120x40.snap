@@ -2,7 +2,7 @@
 source: crates/vr-ide/src/ui/tests/ai_view_tests.rs
 expression: t.backend()
 ---
-" /home/user/DEV/vr-ide                                                  │ 1 claude  2 claude@work 63% x  3 codex      + "
+" /home/user/DEV/vr-ide                                                  │ 1 claude  2 claude@work 63/41% x  3 codex   + "
 "                                    │                                   │> restore has┌ claude@work ─────────────────┐  "
 "  vr-ide v0.1.0                     │ SYSTEM ─────────────────────────  │  file is gon│ 5-hour 63%                   │  "
 "  /home/user/DEV/vr-ide             │ CPU                            —  │             │ weekly 41%                   │  "

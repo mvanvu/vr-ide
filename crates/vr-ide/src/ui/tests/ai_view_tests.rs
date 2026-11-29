@@ -665,8 +665,8 @@ fn label_shows_usage_suffix() {
             .label
             .clone()
     };
-    assert_eq!(tab(1), " 2 claude@work 63% x ");
-    assert_eq!(tab(0), " 1 claude 63% ");
+    assert_eq!(tab(1), " 2 claude@work 5h 63% wk 41% x ");
+    assert_eq!(tab(0), " 1 claude 5h 63% wk 20% ");
     // The label itself (notices, the status bar, diff tab names) keeps its plain form.
     assert_eq!(app.ai.label(1), "claude@work");
     app.ai.sessions[0].usage = None;
@@ -677,8 +677,8 @@ fn label_shows_usage_suffix() {
     }
 }
 
-/// The weekly window when it is the higher one, in the warning colour of every theme (only the
-/// percent; the rest of the tab keeps its own style).
+/// Both windows on the tab; the weekly one at 91 % in the warning colour of every theme (only
+/// that window; the rest of the tab keeps its own style).
 #[test]
 fn label_weekly_when_higher() {
     let mut app = usage_app();
@@ -687,12 +687,15 @@ fn label_weekly_when_higher() {
         app.settings.theme = (*name).to_string();
         let theme = Theme::from_name(name);
         let warning = theme.warning.fg.expect("warning colour");
-        let t = draw(&mut app, 120, 40);
+        // Wide enough for the full form on both tabs.
+        let t = draw(&mut app, 240, 40);
         let bar = row(&t, 0);
-        let at = bar.find("91%w").unwrap_or_else(|| panic!("{name}: {bar}"));
+        let at = bar
+            .find("wk 91%")
+            .unwrap_or_else(|| panic!("{name}: {bar}"));
         let x0 = bar[..at].chars().count() as u16;
         let buf = t.backend().buffer();
-        for x in x0..x0 + 4 {
+        for x in x0..x0 + 6 {
             assert_eq!(buf[(x, 0)].fg, warning, "{name}: percent cell {x}");
             assert_eq!(
                 buf[(x, 0)].bg,
@@ -711,10 +714,12 @@ fn label_weekly_when_higher() {
             warning,
             "{name}: the name keeps its colour"
         );
-        // 63 % on the other tab: no warning.
-        let other = bar.find("63%").unwrap();
+        // The 5-hour window at 40 % on the same tab: no warning.
+        let other = bar.find("5h 40%").unwrap();
         let ox = bar[..other].chars().count() as u16;
-        assert_ne!(buf[(ox, 0)].fg, warning, "{name}: 63% is not a warning");
+        for x in ox..ox + 6 {
+            assert_ne!(buf[(x, 0)].fg, warning, "{name}: 40% is not a warning");
+        }
     }
 }
 
@@ -773,7 +778,7 @@ fn label_marks_auto_switch_off() {
             .label
             .clone()
     };
-    assert_eq!(tab(1), " 2 claude@work ⊘ 63% x ");
+    assert_eq!(tab(1), " 2 claude@work ⊘ 5h 63% x ");
     assert!(!tab(0).contains('⊘'), "on: no mark");
     // codex switches too (AC-8, T7).
     assert!(tab(2).contains('⊘'), "{}", tab(2));
@@ -886,6 +891,7 @@ fn menu_app(state: &Path) -> App {
             limited_until: Some(crate::ai::usage::now_secs() + 3600),
             sticky: false,
             guessed: true,
+            ..Default::default()
         },
     );
     crate::ai::limits::save_state(state, &known).unwrap();
@@ -1256,4 +1262,106 @@ fn ai_tab_menu_removes_an_account() {
     draw(&mut app, 120, 40);
     right_click_tab(&mut app, 1);
     assert!(app.ai.menu.as_ref().unwrap().rows.contains(&Row::Remove));
+}
+
+/// A6 (user, 13:50): a window whose reset has passed never shows its stale percent, the 5-hour
+/// and the weekly one alike: on the tab and in its menu (the tab's own report), for another
+/// account this run saw, and for one an earlier run kept in the shared state (D92) whose reset
+/// passed while vr-ide was closed. The loop's pass reads them again without a new report.
+#[test]
+fn a_reset_window_never_shows_its_stale_percent() {
+    use crate::ai::usage::{Usage, Window};
+    let state = tempfile::tempdir().unwrap();
+    let mut app = menu_app(state.path());
+    let now = crate::ai::usage::now_secs();
+    let used_up = |five: i64, week: i64| Usage {
+        five_hour: Some(Window {
+            used_percentage: 100.0,
+            resets_at: Some(five),
+        }),
+        seven_day: Some(Window {
+            used_percentage: 100.0,
+            resets_at: Some(week),
+        }),
+        ..Default::default()
+    };
+    // `work` (the tab's own account): its 5-hour window reset a minute ago, the weekly one is
+    // still used up.
+    app.ai.sessions[1].usage = Some(used_up(now - 60, now + 86_400));
+    // `personal`: an earlier run kept its usage and its weekly limit; both reset since.
+    let text = serde_json::json!({
+        "claude/personal": {
+            "works": true,
+            "limited_until": now - 60,
+            "sticky": true,
+            "usage": {
+                "five_hour": {"used_percentage": 100, "resets_at": now - 3 * 3600},
+                "seven_day": {"used_percentage": 100, "resets_at": now - 60},
+                "as_of": now - 4 * 3600,
+            },
+        },
+    });
+    std::fs::write(
+        state.path().join(crate::ai::limits::STATE_FILE),
+        text.to_string(),
+    )
+    .unwrap();
+    crate::event_loop::background_pass(&mut app, std::time::Instant::now());
+    let bar = crate::ui::ai_view::tab_bar(&app, 120);
+    let label = &bar.tabs.iter().find(|t| t.index == 1).unwrap().label;
+    assert!(label.contains(" claude@work 5h 0% wk 100% "), "{label}");
+    draw(&mut app, 120, 40);
+    right_click_tab(&mut app, 1);
+    let t = draw(&mut app, 120, 40);
+    let rows = squeezed(&menu_rows(&app, &t));
+    assert_eq!(rows[0], "5-hour 0%", "{rows:?}");
+    assert!(rows[1].starts_with("weekly 100% (resets "), "{rows:?}");
+    for want in ["● work 5h 0% · wk 100%", "personal 5h 0% · wk 0%"] {
+        assert!(rows.iter().any(|r| r == want), "{want}: {rows:?}");
+    }
+    crate::ai::tab_menu::close(&mut app);
+    // This run's last report on `personal`, both windows reset since: read again by the pass.
+    app.ai
+        .account_usage
+        .insert("claude/personal".into(), used_up(now - 1, now - 1));
+    crate::event_loop::background_pass(&mut app, std::time::Instant::now());
+    right_click_tab(&mut app, 1);
+    let t = draw(&mut app, 120, 40);
+    let rows = squeezed(&menu_rows(&app, &t));
+    assert!(
+        rows.iter().any(|r| r == "personal 5h 0% · wk 0%"),
+        "{rows:?}"
+    );
+    assert!(
+        !rows
+            .iter()
+            .any(|r| r.contains("100%") && r.contains("personal"))
+    );
+}
+
+/// Item 3 (user): at 80 columns the AI panel is about 31 cells wide; the active tab still shows
+/// both windows, in the compact form, where the full one does not fit; wide enough, the full
+/// form comes back.
+#[test]
+fn a_narrow_tab_bar_keeps_both_windows_compact() {
+    let mut app = usage_app();
+    app.ai.sessions[1].usage = usage(63.0, Some(41.0));
+    let active = |app: &App, w: u16| {
+        let bar = crate::ui::ai_view::tab_bar(app, w);
+        bar.tabs
+            .iter()
+            .find(|t| t.index == 1)
+            .unwrap()
+            .label
+            .clone()
+    };
+    assert!(
+        active(&app, 31).contains("claude@work 63/41%"),
+        "{}",
+        active(&app, 31)
+    );
+    assert!(active(&app, 120).contains("claude@work 5h 63% wk 41%"));
+    for w in [80, 40, 31, 25, 20, 16] {
+        bar_fits(&mut app, w);
+    }
 }

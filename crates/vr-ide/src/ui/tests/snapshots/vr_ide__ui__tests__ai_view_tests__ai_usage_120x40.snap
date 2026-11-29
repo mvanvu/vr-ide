@@ -2,7 +2,7 @@
 source: crates/vr-ide/src/ui/tests/ai_view_tests.rs
 expression: t.backend()
 ---
-" /home/user/DEV/vr-ide                                                  │ 1 claude 63%  2 claude@work 95% x           + "
+" /home/user/DEV/vr-ide                                                  │ 1 claude 63/20%  2 claude@work 95% x        + "
 "                                    │                                   │> restore has to skip tabs whose               "
 "  vr-ide v0.1.0                     │ SYSTEM ─────────────────────────  │  file is gone, with one notice                "
 "  /home/user/DEV/vr-ide             │ CPU                            —  │                                               "

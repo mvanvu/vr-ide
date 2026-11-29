@@ -319,8 +319,9 @@ struct Item {
     folder: Option<String>,
     mark: bool,
     active: bool,
-    /// The usage suffix (` 63%`) and whether it warns (AC-4).
-    usage: Option<(String, bool)>,
+    /// The usage suffix in its full and its compact form (` 5h 63% wk 41%`, ` 63/41%`), each
+    /// with its part that warns (AC-4).
+    usage: Option<[ai::usage::Suffix; 2]>,
     /// Auto-switch is off for a session that could switch (AC-7): the label is followed by
     /// [`ai::switch::OFF_MARK`], which gives way together with the usage suffix.
     off: bool,
@@ -328,9 +329,10 @@ struct Item {
 
 /// The text of one tab at fit level `level` (ui-spec S1): 0 full; 1 inactive tabs drop the
 /// folder; 2 the active tab drops its 'x' and folder, inactive tabs show what tells them apart;
-/// 3 inactive tabs show their number only. `with_usage` false: no usage suffix (the last resort
-/// before the active tab would push the `+` out).
-fn tab_text(it: &Item, level: u8, with_usage: bool) -> TabText {
+/// 3 inactive tabs show their number only. `form`: the usage suffix in full (0), compact (1) or
+/// none (2, the last resort before the active tab would push the `+` out).
+fn tab_text(it: &Item, level: u8, form: usize) -> TabText {
+    let with_usage = form < 2;
     let label = match (it.active, level) {
         (false, 3) => String::new(),
         (false, 2) => it.short.clone(),
@@ -340,14 +342,15 @@ fn tab_text(it: &Item, level: u8, with_usage: bool) -> TabText {
         .folder
         .as_ref()
         .filter(|_| level == 0 || (it.active && level < 2));
-    let warns = it.usage.as_ref().is_some_and(|(_, w)| *w);
+    let warns = it.usage.as_ref().is_some_and(|u| u[0].warn.is_some());
     // The suffix follows any label that is shown, the short one included (it tells an account
     // near its limit apart); its leading space is not painted. Without it, a `!` after the
     // number carries the warning, so it is never told by colour alone (D39).
     let suffix = it
         .usage
         .as_ref()
-        .filter(|_| with_usage && !label.is_empty());
+        .and_then(|u| u.get(form))
+        .filter(|_| !label.is_empty());
     let mut s = format!(" {}", it.num);
     let mut warn = None;
     if suffix.is_none() && warns {
@@ -359,12 +362,13 @@ fn tab_text(it: &Item, level: u8, with_usage: bool) -> TabText {
     if it.off && with_usage && !label.is_empty() {
         s.push_str(ai::switch::OFF_MARK);
     }
-    if let Some((suffix, _)) = suffix {
-        if warns {
-            let pct = suffix.trim_start();
-            warn = Some((width_of(&s) as u16 + 1, width_of(pct) as u16));
+    if let Some(suffix) = suffix {
+        if let Some((at, n)) = suffix.warn {
+            let cols = |k: usize| width_of(&suffix.text.chars().take(k).collect::<String>());
+            let x = width_of(&s) + cols(at);
+            warn = Some((x as u16, (cols(at + n) - cols(at)) as u16));
         }
-        s.push_str(suffix);
+        s.push_str(&suffix.text);
     }
     let mut folder_at = None;
     if let Some(f) = folder {
@@ -417,6 +421,7 @@ pub fn tab_bar(app: &App, width: u16) -> TabBar {
             changes: None,
         };
     }
+    let names = [app.t("tabs.usage_5h"), app.t("tabs.usage_week")];
     let mut items: Vec<Item> = (0..p.sessions.len())
         .map(|i| Item {
             index: i,
@@ -426,10 +431,12 @@ pub fn tab_bar(app: &App, width: u16) -> TabBar {
             folder: p.folder(i, app.workspace.is_multi()),
             mark: p.sessions[i].attention.is_some(),
             active: i == p.active && !p.picker_active(),
-            usage: p.sessions[i]
-                .usage
-                .as_ref()
-                .and_then(ai::usage::usage_suffix),
+            usage: p.sessions[i].usage.as_ref().and_then(|u| {
+                Some([
+                    ai::usage::usage_suffix(u, names)?,
+                    ai::usage::compact_suffix(u, names)?,
+                ])
+            }),
             off: !ai::switch::off_mark(&p.sessions[i]).is_empty(),
         })
         .collect();
@@ -458,26 +465,30 @@ pub fn tab_bar(app: &App, width: u16) -> TabBar {
     // The change count keeps its place only while the labels are whole (fit steps 0 and 1).
     let badge = changes_badge(app);
     let badge_w = badge.as_deref().map_or(0, |b| width_of(b) + 1);
-    // The fit steps with or without the usage suffixes: the tabs, `+N`, whether the badge
-    // shows, and whether it all fits.
-    let fit = |with_usage: bool| {
-        let texts = |level: u8, keep: &[bool]| {
+    // The fit steps with the usage suffix forms `forms` (at each level the full one, then the
+    // compact one, before the labels shrink further): the tabs, `+N`, whether the badge shows,
+    // and whether it all fits.
+    let fit = |forms: &[usize]| {
+        let last = forms[forms.len() - 1];
+        let texts = |level: u8, form: usize, keep: &[bool]| {
             items
                 .iter()
                 .zip(keep)
                 .filter(|(_, k)| **k)
-                .map(|(it, _)| (it.index, tab_text(it, level, with_usage)))
+                .map(|(it, _)| (it.index, tab_text(it, level, form)))
                 .collect::<Vec<_>>()
         };
         for level in 0..=3u8 {
-            let t = texts(level, &all);
             let room = if level < 2 {
                 avail.saturating_sub(badge_w)
             } else {
                 avail
             };
-            if total(&t) <= room {
-                return (t, None, level < 2, true);
+            for &form in forms {
+                let t = texts(level, form, &all);
+                if total(&t) <= room {
+                    return (t, None, level < 2, true);
+                }
             }
         }
         // Level 4: the last inactive, unmarked tabs go into `+N`; the active and marked tabs
@@ -485,7 +496,7 @@ pub fn tab_bar(app: &App, width: u16) -> TabBar {
         let mut keep = all.clone();
         let mut hidden = 0usize;
         loop {
-            let t = texts(3, &keep);
+            let t = texts(3, last, &keep);
             let more = (hidden > 0).then(|| format!("+{hidden} "));
             let w = total(&t) + more.as_deref().map_or(0, width_of);
             let next = items
@@ -502,9 +513,9 @@ pub fn tab_bar(app: &App, width: u16) -> TabBar {
         }
     };
     // The suffixes give way before a tab goes into `+N` or the `+` is pushed out.
-    let mut fitted = fit(true);
+    let mut fitted = fit(&[0, 1]);
     if fitted.1.is_some() || !fitted.3 {
-        let plain = fit(false);
+        let plain = fit(&[2]);
         if plain.0.len() > fitted.0.len() || !fitted.3 {
             fitted = plain;
         }

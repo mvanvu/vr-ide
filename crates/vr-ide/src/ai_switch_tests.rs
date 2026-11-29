@@ -560,6 +560,7 @@ fn seed_limit(e: &Env, account: &str, until: i64, guessed: bool) {
             limited_until: Some(until),
             sticky: false,
             guessed,
+            ..Default::default()
         },
     );
     limits::save_state(&e.state, &known).unwrap();
@@ -3017,4 +3018,65 @@ fn menu_close_answered_after_the_run_changed() {
 fn slash(app: &mut App, input: &str) -> Result<(), String> {
     let (c, arg) = crate::commands::slash::parse(crate::i18n::Lang::En, input)?;
     (c.run)(app, &arg)
+}
+
+/// A6 (user, 13:50): `personal` hit its limit long ago (the 5-hour one, then the weekly one),
+/// and that reset passed while vr-ide was closed: the earlier run's record, its used-up usage
+/// and this run's last report on it all still say 100 %. A limit on `work` switches to
+/// `personal` by itself, and its tab menu row does not show the stale 100 %.
+#[test]
+fn an_account_whose_limit_reset_is_switched_to() {
+    for (window, sticky) in [("five_hour", false), ("seven_day", true)] {
+        let mut e = setup(&["work", "personal"]);
+        let now = usage::now_secs();
+        let reset = now - 600;
+        let text = serde_json::json!({
+            "claude/work": {"works": true},
+            "claude/personal": {
+                "works": true,
+                "limited_until": reset,
+                "sticky": sticky,
+                "usage": {window: {"used_percentage": 100, "resets_at": reset}, "as_of": reset - 3600},
+            },
+        });
+        std::fs::write(e.state.join(limits::STATE_FILE), text.to_string()).unwrap();
+        let full = usage::Window {
+            used_percentage: 100.0,
+            resets_at: Some(reset),
+        };
+        let mut stale = usage::Usage::default();
+        match window {
+            "five_hour" => stale.five_hour = Some(full),
+            _ => stale.seven_day = Some(full),
+        }
+        e.app
+            .ai
+            .account_usage
+            .insert("claude/personal".into(), stale);
+        let i = e.open(Some("work"), Some(ID));
+        e.limit(i);
+        e.switched(i, Some("personal"));
+        let row = e.app.ai.account_usage["claude/personal"].clone();
+        assert!(
+            [row.five_hour, row.seven_day]
+                .into_iter()
+                .flatten()
+                .all(|w| w.used_percentage == 0.0),
+            "{window}: {row:?}"
+        );
+        let kept = e.known()["claude/personal"];
+        assert_eq!(kept.limited_until, None, "{window}");
+        assert!(
+            kept.usage.is_some_and(|u| u
+                .at(now)
+                .usage()
+                .five_hour
+                .is_none_or(|w| w.used_percentage == 0.0)
+                && u.at(now)
+                    .usage()
+                    .seven_day
+                    .is_none_or(|w| w.used_percentage == 0.0)),
+            "{window}: {kept:?}"
+        );
+    }
 }

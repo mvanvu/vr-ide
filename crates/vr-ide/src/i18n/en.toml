@@ -558,6 +558,8 @@ keys_heading = "Key table of the keymap in use (read-only; /keymap opens keymap.
 
 [tabs]
 deleted = " (deleted)"
+usage_5h = "5h"
+usage_week = "wk"
 
 [picker]
 open = "[Open this folder]"
