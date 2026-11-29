@@ -1718,6 +1718,41 @@ fn notice_once_at_90_percent() {
     );
 }
 
+/// B2: the 90 % warning goes by itself (the tab keeps the live percent in the warning colour)
+/// and comes back only for a new window, never for later reports of the same one.
+#[test]
+fn usage_warning_expires_and_returns_only_for_a_new_window() {
+    let (d, mut app, _) = usage_app();
+    start(&mut app, &d, 0);
+    wait_for(&app, 0, |s| s.contains("ARGV:"));
+    let report = app.ai.sessions[0].usage_file.clone().unwrap();
+    let now = crate::ai::usage::now_secs();
+    let (reset, week) = (now + 3600, now + 3 * 86_400);
+    let t0 = Instant::now();
+    let at = |s: u64| t0 + Duration::from_secs(s);
+    let report_at = |app: &mut App, u: crate::ai::usage::Usage, s: u64| {
+        crate::ai::usage::write_report(&report, &u).unwrap();
+        pass(app, at(s));
+    };
+    report_at(&mut app, windows((90.0, reset), (20.0, week)), 1);
+    assert_eq!(usage_notices(&app).len(), 1, "90 %: warned");
+    let gone = crate::ai::usage::USAGE_WARN_TTL.as_secs() + 2;
+    pass(&mut app, at(gone));
+    assert!(
+        usage_notices(&app).is_empty(),
+        "the warning expired: {:?}",
+        usage_notices(&app)
+    );
+    report_at(&mut app, windows((96.0, reset), (20.0, week)), gone + 1);
+    assert!(usage_notices(&app).is_empty(), "same window: not again");
+    report_at(
+        &mut app,
+        windows((91.0, reset + 5 * 3600), (20.0, week)),
+        gone + 2,
+    );
+    assert_eq!(usage_notices(&app).len(), 1, "a new window warns again");
+}
+
 #[test]
 fn ai_usage_command_lists_windows() {
     let (d, mut app, _) = usage_app();
