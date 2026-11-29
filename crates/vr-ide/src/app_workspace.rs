@@ -573,7 +573,12 @@ impl App {
             .map(|r| RootInfo {
                 path: r.path.clone(),
                 branch: self.git.branch_of_root(&r.path),
-                missing: r.missing(),
+                // A server folder: the explorer's answer from the server, not a local stat.
+                missing: if self.is_remote() {
+                    self.root_missing(&r.path)
+                } else {
+                    r.missing()
+                },
             })
             .collect();
     }

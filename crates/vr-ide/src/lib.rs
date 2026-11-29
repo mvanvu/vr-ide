@@ -78,6 +78,8 @@ mod place_audit_tests;
 #[cfg(test)]
 mod place_tests;
 #[cfg(test)]
+mod remote_explorer_tests;
+#[cfg(test)]
 mod remote_git_tests;
 #[cfg(test)]
 mod remote_search_tests;

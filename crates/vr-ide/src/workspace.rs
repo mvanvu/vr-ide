@@ -413,9 +413,19 @@ impl Workspace {
     /// a root, and only up to the first one found; callers act on it (a terminal spawn, a
     /// typed path), never a frame. `None` only while the workspace has no folder.
     pub fn active_root(&self, active_file: Option<&Path>) -> Option<&Root> {
+        self.active_root_by(active_file, Root::missing)
+    }
+
+    /// [`Workspace::active_root`] with `missing` telling which roots are gone (a remote window
+    /// asks the server's last answer instead of this disk).
+    pub fn active_root_by(
+        &self,
+        active_file: Option<&Path>,
+        missing: impl Fn(&Root) -> bool,
+    ) -> Option<&Root> {
         active_file
             .and_then(|p| self.root_of(p))
-            .or_else(|| self.roots.iter().find(|r| !r.missing()))
+            .or_else(|| self.roots.iter().find(|r| !missing(r)))
             .or_else(|| self.primary())
     }
 
