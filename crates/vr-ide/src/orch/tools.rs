@@ -1238,7 +1238,7 @@ impl AskBook {
         lock(&self.state).open.retain(|_, a| a.session != session);
     }
 
-    fn ask(&self, session: &str, to: AskTarget, question: &str) -> Result<u64, String> {
+    pub(crate) fn ask(&self, session: &str, to: AskTarget, question: &str) -> Result<u64, String> {
         let question = plain(question, MAX_QUESTION as usize);
         if question.trim().is_empty() {
             return Err("the question is empty".into());
@@ -1293,7 +1293,12 @@ impl AskBook {
 
     /// Waits up to `max` for the answer of the session's own question `n`; the answer is
     /// delivered once and the question closed. `Err` when `n` is not this session's.
-    fn collect(&self, session: &str, n: u64, max: Duration) -> Result<Option<String>, String> {
+    pub(crate) fn collect(
+        &self,
+        session: &str,
+        n: u64,
+        max: Duration,
+    ) -> Result<Option<String>, String> {
         let deadline = Instant::now() + max;
         let mut st = lock(&self.state);
         loop {

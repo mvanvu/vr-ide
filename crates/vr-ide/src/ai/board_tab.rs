@@ -15,13 +15,14 @@
 //! cannot tell: a board that exists only as markdown reports revision 0 whatever its text, so
 //! the board itself is compared.
 //!
-//! Ask notice: the store has no pending-question field yet. [`set_ask`] is the hook the P2-7
-//! tools (`ask_user` / `ask_leader`) fill; `None` shows the placeholder line.
+//! Ask notice (AC-O8, SEC-O12): the runtime drains the tools' question events on the UI tick
+//! and fills [`set_ask`] with the oldest open `ask_user` question (`orch::runtime::ask_notice`);
+//! `None` shows the placeholder line. `a` here (or `Team: Answer Question`) answers it.
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use crossterm::event::{KeyCode, KeyEvent, MouseEvent, MouseEventKind as MK};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind as MK};
 
 use crate::app::{App, Focus};
 use crate::orch::board::Board;
@@ -207,7 +208,7 @@ pub fn close(app: &mut App) {
     app.dirty = true;
 }
 
-/// The ask notice hook for the P2-7 tools: the pending question text, or `None` when answered.
+/// The ask notice: the open question as `from: text`, or `None` when none is open.
 /// The text is data (SEC-O6): it is cut here and filtered by `ui::safe_text` when drawn.
 pub fn set_ask(app: &mut App, text: Option<&str>) {
     if let Some(tab) = &mut app.ai.board {
@@ -237,8 +238,9 @@ pub fn poll(app: &mut App, now: Instant) -> bool {
     tab.read(false)
 }
 
-/// Keys while the view is shown: Esc closes it, the arrows, page keys and home / end scroll;
-/// every other key is taken (the session behind it is not typed into).
+/// Keys while the view is shown: Esc closes it, `a` answers the open question, the global keys
+/// of `team.*` commands run them, the arrows,
+/// page keys and home / end scroll; every other key is taken (the session behind it is not typed into).
 pub fn handle_key(app: &mut App, key: &KeyEvent) -> bool {
     sync(app);
     if !shown(app) {
@@ -248,8 +250,31 @@ pub fn handle_key(app: &mut App, key: &KeyEvent) -> bool {
     if super::agent_tab::handle_key(app, key) {
         return true;
     }
+    // The team commands' global keys work here too (ctrl+f11, Team: Import Board, is what the
+    // board's refusal notice asks for); other global keys stay swallowed, as before.
+    if let Some(cmd) = crate::event_loop::chord_from_key(key, app.keyboard_enhanced)
+        .and_then(|c| {
+            app.keymap
+                .command_for_in(vr_config::Context::Global, &c)
+                .map(str::to_owned)
+        })
+        .filter(|c| c.starts_with("team."))
+    {
+        app.run_command(&cmd, crate::commands::CmdArgs::None);
+        app.dirty = true;
+        return true;
+    }
     if key.code == KeyCode::Esc {
         close(app);
+        return true;
+    }
+    // `a` answers the open question (the `team.answer` prompt, bound to its id).
+    if key.code == KeyCode::Char('a')
+        && key.modifiers.difference(KeyModifiers::SHIFT).is_empty()
+        && app.ai.board.as_ref().is_some_and(|t| t.ask.is_some())
+    {
+        app.run_command("team.answer", crate::commands::CmdArgs::None);
+        app.dirty = true;
         return true;
     }
     if key.code == KeyCode::Enter {

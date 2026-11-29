@@ -139,6 +139,9 @@ pub enum DialogAction {
     /// The reconnect reached another server or folder (AC-R18): Disconnect / Keep open, Keep
     /// open first.
     RemoteNotSame,
+    /// The answer to the open `ask_user` question `id` (P2-17, SEC-O12): it goes to that
+    /// question's session only.
+    TeamAnswer { id: String },
 }
 
 pub fn answer(app: &mut App, dialog: Dialog, outcome: Outcome) {
@@ -184,6 +187,14 @@ pub fn answer(app: &mut App, dialog: Dialog, outcome: Outcome) {
             super::find::answer_replace(app, button);
         }
         (_, Outcome::Cancelled) => {}
+        (DialogAction::TeamAnswer { id }, Outcome::Submitted(text)) => {
+            if text.trim().is_empty() {
+                let e = app.t("orch_board.answer_empty").to_string();
+                reopen_with_error(app, widget, DialogAction::TeamAnswer { id }, e);
+            } else {
+                super::team::submit_answer(app, &id, &text);
+            }
+        }
         (DialogAction::GotoLine, Outcome::Submitted(text)) => {
             if let Err(e) = super::nav::goto(app, &text) {
                 reopen_with_error(app, widget, DialogAction::GotoLine, e);

@@ -133,6 +133,35 @@ fn orch_board_ask_notice_shows_the_question_or_the_placeholder() {
     assert!(text(&screen(&mut app, 120, 40)).contains("No pending question"));
 }
 
+/// P2-17 (USER-2): the open question renders in the attention colour of each theme, on one
+/// line, with `a answers` in the keys line; the frame is the same buffer the window and --tui
+/// draw.
+#[test]
+fn orch_board_team_ask_line_in_light_and_dark() {
+    for theme in ["dark", "light"] {
+        let mut app = app_with(fixture(), theme);
+        board_tab::set_ask(&mut app, Some("leader: deploy\nnow?"));
+        // Wide enough for the keys line beside the title.
+        let t = screen(&mut app, 200, 40);
+        let shown = text(&t);
+        // A line break in the question is shown, not followed.
+        assert!(shown.contains("? leader: deploy^Jnow?"), "{theme}: {shown}");
+        assert!(shown.contains("a answers"), "{theme}: {shown}");
+        let want = crate::theme::Theme::named(theme).unwrap().attention.fg;
+        let buf = t.backend().buffer();
+        let (x, y) = (0..buf.area.height)
+            .find_map(|y| {
+                let row: String = (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol().to_string())
+                    .collect();
+                row.find("? leader")
+                    .map(|i| (row[..i].chars().count() as u16, y))
+            })
+            .expect("the ask line");
+        assert_eq!(buf[(x, y)].fg, want.unwrap_or_default(), "{theme}");
+    }
+}
+
 #[test]
 fn orch_board_scroll_keys_and_esc() {
     let mut app = app_with(fixture(), "dark");
