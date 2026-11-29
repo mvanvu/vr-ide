@@ -26,7 +26,7 @@ Paths are relative to the plugin's `skills/` directory. "Verified by" names the 
 | Pack | Applies when the task… | Must read | Numbered checks | Verified by |
 |---|---|---|---|---|
 | `BASE` | always (implied, not written in the `Rules` column) | this file §3 | §3 | reviewer; `BASE-3`, `BASE-4`, `BASE-5`, `BASE-10`, `BASE-11`, `BASE-13`, `BASE-14`, `BASE-15`, `BASE-17`, `BASE-18`, `BASE-19`, `BASE-24`, `BASE-29`, `BASE-31`, `BASE-34`, `BASE-40`, `BASE-41`, `BASE-43`, `BASE-49`, `BASE-50`, `BASE-51`, `BASE-54` self-attested; qc too for `BASE-23`, `BASE-26` and `BASE-53` |
-| `COST` | always (implied, not written) — how tests, builds and other heavy commands are run | `dev-team/references/resource-budget.md` | §7 | self-attested; qc for its own runs |
+| `COST` | always (implied, not written) — how tests, builds and other heavy commands are run, and keeping the disk free (`COST-22`: `rule-checks.sh disk <repo> <min> <scratchpad>` at Phase 0, every checkpoint and after each merge, the leader removes what it lists, `USER-8`) | `dev-team/references/resource-budget.md` | §7 | self-attested; qc for its own runs |
 | `SWEEP` | builds or changes a web-rendered screen (web app, PWA, Capacitor WebView) — not Flutter or native, which qc covers with widget/golden tests | `dev-team/references/resource-budget.md` | `resource-budget.md` §8 | qc, reviewer (design QA) |
 | `TOOL` | scaffolds a new project, app or package | `technical-design/SKILL.md` → Latest-stable toolchain | this file §4 | reviewer |
 | `ARCH` | adds or changes web frontend code in a project that uses the headless core-component architecture (profile or plan says so) | `pwa-headless-ui/SKILL.md`, `pwa-headless-ui/references/architecture.md` | `architecture.md` §9 | reviewer |

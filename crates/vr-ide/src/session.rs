@@ -822,9 +822,14 @@ pub fn snapshot(app: &App) -> Session {
     let mut folders = Vec::new();
     let mut active = 0;
     // SSH sessions are not reopened (nothing is replayed). A server PTY's folder is a server
-    // path and its pid a server pid: neither is read here nor kept (R24, SEC-R9).
+    // path and its pid a server pid: neither is read here nor kept (R24, SEC-R9). An SSH
+    // workspace connect's login runs in vr-ide's state folder and belongs to that connect only.
     for (i, tab) in p.tabs.iter().enumerate() {
-        if tab.ssh.is_some() || tab.is_remote() || folders.len() == MAX_TERMINALS {
+        if tab.ssh.is_some()
+            || tab.is_remote()
+            || tab.connect_login.is_some()
+            || folders.len() == MAX_TERMINALS
+        {
             continue;
         }
         if i == p.active {

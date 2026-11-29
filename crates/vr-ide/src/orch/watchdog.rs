@@ -310,7 +310,12 @@ impl Supervised {
             ) {
                 Ok(_) => break,
                 Err(rustix::io::Errno::INTR) => continue,
-                Err(e) => return Err(e.into()),
+                Err(e) => {
+                    // Someone else reaped it (ECHILD): the pid may already be reused, so untrack
+                    // without signalling.
+                    self.tracker.dog.lock().remove(&self.tracker.pid);
+                    return Err(e.into());
+                }
             }
         }
         let entry = {
@@ -536,6 +541,20 @@ pub(crate) mod tests {
         assert_eq!(exit.code(), 3);
         assert!(!exit.killed && !exit.stalled);
         assert_eq!(exit_code(ExitStatus::from_raw(9)), 137);
+    }
+
+    #[test]
+    fn a_child_reaped_elsewhere_is_untracked_without_a_signal() {
+        // F5: a waitid error (ECHILD) used to leave the reaped pid tracked.
+        let dog = Watchdog::new();
+        let sup = dog.spawn(&mut sh("exit 0"), opts(None, 100)).unwrap();
+        let pid = Pid::from_raw(sup.pid() as i32).unwrap();
+        // Reap it behind the watchdog's back (as a reap-all loop would).
+        rustix::process::waitpid(Some(pid), rustix::process::WaitOptions::empty()).unwrap();
+        let t = sup.tracker();
+        assert!(sup.wait().is_err());
+        assert!(dog.tracked().is_empty());
+        assert!(!t.kill(), "the reaped pid is never signalled");
     }
 
     const HELPER_ENV: &str = "VR_IDE_P2_5_HELPER_PARENT";

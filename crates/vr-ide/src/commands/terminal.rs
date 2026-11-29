@@ -117,6 +117,9 @@ pub struct TermTab {
     /// The program runs in a PTY on the server of this SSH workspace (R24): its pid is a server
     /// pid and its folder a server path, never looked up on the local disk.
     remote: bool,
+    /// The visible ssh login of an SSH workspace connect (R28), titled with this label (built
+    /// from the validated target only); the connect finds its tab by it.
+    pub connect_login: Option<String>,
 }
 
 impl TermTab {
@@ -134,6 +137,7 @@ impl TermTab {
             cwd: None,
             login: None,
             remote: false,
+            connect_login: None,
         }
     }
 
@@ -259,6 +263,9 @@ impl TermTab {
     /// never from what the remote side sends, SEC-S12); else the program's title (OSC 0/2)
     /// with control and direction-changing characters made visible, else the shell's name.
     pub fn title(&self) -> String {
+        if let Some(label) = &self.connect_login {
+            return label.clone();
+        }
         if let Some(session) = &self.ssh {
             return format!("ssh {}", session.target);
         }
@@ -316,6 +323,7 @@ impl TermTab {
             cwd: None,
             login: None,
             remote: false,
+            connect_login: None,
         }
     }
 
@@ -593,12 +601,19 @@ pub fn answer_close(app: &mut App, pid: Option<u32>) {
 /// Closes terminal `i` without asking: its process group is hung up; the last one hides the
 /// panel.
 pub fn close_tab(app: &mut App, i: usize) {
+    if let Some(tab) = take_tab(app, i) {
+        drop_later(tab.term);
+    }
+}
+
+/// Takes terminal `i` out of the panel with its program still running (the SSH workspace
+/// keeps its login out of view, R28); the last one hides the panel.
+pub(crate) fn take_tab(app: &mut App, i: usize) -> Option<TermTab> {
     let p = &mut app.terminal;
     if i >= p.tabs.len() {
-        return;
+        return None;
     }
     let tab = p.tabs.remove(i);
-    drop_later(tab.term);
     p.full = false;
     p.selection = None;
     p.captured = false;
@@ -610,6 +625,7 @@ pub fn close_tab(app: &mut App, i: usize) {
         p.active = p.active.saturating_sub(1).min(p.tabs.len() - 1);
     }
     app.dirty = true;
+    Some(tab)
 }
 
 fn next(app: &mut App, _: CmdArgs) -> CmdResult {
@@ -953,6 +969,7 @@ pub(crate) fn push_tab(
         cwd: None,
         login: None,
         remote: false,
+        connect_login: None,
     });
     if !activate {
         return;

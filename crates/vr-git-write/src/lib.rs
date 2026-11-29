@@ -1,0 +1,615 @@
+//! Typed git writes for the team orchestrator (threat model SEC-O1, SEC-O2, SEC-O3).
+//!
+//! The only API that changes a repo: a fixed set of verbs, each building its own argv from
+//! validated values. There is no way to pass git options, `-c` config or environment from a
+//! caller, and nothing here pushes, resets, adds everything or skips hooks. vr-git stays the
+//! read-only side and does not depend on this crate.
+//!
+//! Layout the verbs enforce (plan "Git writes"): task worktrees live at
+//! `<repo>/.claude/worktrees/<name>` on a `team/...` branch; the one integration worktree is
+//! `<repo>/.claude/worktrees/_integration`, always detached; the main worktree (`<repo>`) only
+//! ever moves by `merge --ff-only`. Every verb that runs git inside a worktree first proves the
+//! directory is a linked worktree of this repo, so a plain folder never falls through to the
+//! main worktree.
+//!
+//! How hooks run: as configured, in the C locale (`LC_ALL=C`, no `LANGUAGE`), with
+//! `GIT_LITERAL_PATHSPECS=1`, no network transport, and no terminal. Background work a hook
+//! starts (`ctags &`) is left running as in a terminal commit; only a timeout kills git's
+//! process group.
+
+mod cmd;
+mod sign;
+mod validate;
+
+use std::ffi::OsStr;
+use std::path::{Component, Path, PathBuf};
+
+pub use cmd::Options;
+pub use validate::{Branch, MainBranch, Oid};
+
+use cmd::{Output, Runner};
+
+/// Errors of a git write. A refusal never ran a writing git command.
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum WriteError {
+    #[error("git was not found in PATH")]
+    GitNotFound,
+    #[error("refused: {0}")]
+    Refused(String),
+    #[error("the main worktree is on {found}, not refs/heads/{expected}; nothing was changed")]
+    WrongHead { expected: String, found: String },
+    #[error(
+        "the main worktree switched to {found} while refs/heads/{expected} was fast-forwarded; \
+         check the reflog of the branch that moved"
+    )]
+    HeadMoved { expected: String, found: String },
+    #[error("local changes in the main worktree would be overwritten; nothing was forced: {0}")]
+    Dirty(String),
+    #[error("not a fast-forward of the main branch (it moved); rebuild from it: {0}")]
+    NotFastForward(String),
+    #[error("merge conflict: {0}")]
+    Conflict(String),
+    #[error(
+        "commit.gpgSign is set but signing cannot run without a prompt ({0}); unlock the key in \
+         its agent or turn off commit.gpgSign for this repo"
+    )]
+    Signing(String),
+    #[error("git {cmd} failed (exit {code}): {stderr}")]
+    Failed {
+        cmd: String,
+        code: i32,
+        stderr: String,
+    },
+    #[error("git {0} timed out")]
+    Timeout(String),
+    #[error("{0}")]
+    Io(String),
+}
+
+pub type Result<T> = std::result::Result<T, WriteError>;
+
+/// Directory name of the integration worktree.
+pub const INTEGRATION: &str = "_integration";
+
+fn os(s: &str) -> &OsStr {
+    OsStr::new(s)
+}
+
+/// Which worktree a verb may run in.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// A task worktree: its HEAD must be a `team/` branch.
+    Task,
+    /// The integration worktree.
+    Integration,
+    /// Either (worktree_remove).
+    Any,
+}
+
+/// Git writes on one repo, opened at its main worktree.
+#[derive(Debug, Clone)]
+pub struct GitWriter {
+    root: PathBuf,
+    /// Canonical common git dir of the repo.
+    common: PathBuf,
+    runner: Runner,
+}
+
+impl GitWriter {
+    /// Open the repo whose main worktree top is `root` (absolute). A linked worktree, a
+    /// subdirectory or a bare repo is refused.
+    pub fn open(root: &Path, opts: Options) -> Result<GitWriter> {
+        if !root.is_absolute() {
+            return Err(WriteError::Refused(format!("{root:?} is not absolute")));
+        }
+        let runner = Runner::new(opts)?;
+        let root = root
+            .canonicalize()
+            .map_err(|e| WriteError::Refused(format!("{root:?}: {e}")))?;
+        let dirs = git_dirs(&runner, &root)?;
+        if dirs.top != root {
+            return Err(WriteError::Refused(format!(
+                "{root:?} is not the top of its work tree"
+            )));
+        }
+        if dirs.git_dir != dirs.common {
+            return Err(WriteError::Refused(format!(
+                "{root:?} is a linked worktree, not the main one"
+            )));
+        }
+        Ok(GitWriter {
+            root,
+            common: dirs.common,
+            runner,
+        })
+    }
+
+    /// The main worktree (canonical).
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// `<root>/.claude/worktrees`.
+    pub fn worktrees_dir(&self) -> PathBuf {
+        self.root.join(".claude").join("worktrees")
+    }
+
+    /// `<root>/.claude/worktrees/_integration`.
+    pub fn integration_path(&self) -> PathBuf {
+        self.worktrees_dir().join(INTEGRATION)
+    }
+
+    /// `git worktree add -b <branch> <path> <base>`: a new task worktree on a new branch.
+    pub fn worktree_add(&self, path: &Path, branch: &Branch, base: &Oid) -> Result<()> {
+        let path = self.worktree_path(path, false)?;
+        if std::fs::symlink_metadata(&path).is_ok() {
+            return Err(WriteError::Refused(format!("{path:?} already exists")));
+        }
+        self.commit_exists(base)?;
+        let out = self.runner.git(
+            &self.root,
+            &[
+                os("worktree"),
+                os("add"),
+                os("-b"),
+                os(branch.as_str()),
+                os("--"),
+                path.as_os_str(),
+                os(base.as_str()),
+            ],
+        )?;
+        ok(out, "worktree add").map(drop)
+    }
+
+    /// `git worktree remove <path>` without `--force`: git refuses a dirty worktree.
+    pub fn worktree_remove(&self, path: &Path) -> Result<()> {
+        let path = self.worktree_path(path, true)?;
+        self.linked_worktree(&path, Kind::Any)?;
+        let out = self.runner.git(
+            &self.root,
+            &[os("worktree"), os("remove"), os("--"), path.as_os_str()],
+        )?;
+        ok(out, "worktree remove").map(drop)
+    }
+
+    /// Put the integration worktree on `oid`, detached (created on first use). Never forced: a
+    /// leftover merge must be aborted first.
+    pub fn checkout_detach(&self, oid: &Oid) -> Result<()> {
+        self.commit_exists(oid)?;
+        let path = self.integration_path();
+        self.check_worktrees_dir()?;
+        let out = if std::fs::symlink_metadata(&path).is_err() {
+            self.runner.git(
+                &self.root,
+                &[
+                    os("worktree"),
+                    os("add"),
+                    os("--detach"),
+                    os("--"),
+                    path.as_os_str(),
+                    os(oid.as_str()),
+                ],
+            )?
+        } else {
+            self.linked_worktree(&path, Kind::Integration)?;
+            self.runner
+                .git(&path, &[os("checkout"), os("--detach"), os(oid.as_str())])?
+        };
+        ok(out, "checkout").map(drop)
+    }
+
+    /// Commit exactly `paths` (repo-relative files, never directories) in the task worktree
+    /// `worktree`: `git add -- paths` then `git commit --only -- paths`. Other changed or
+    /// staged files stay uncommitted. Hooks and filters run as configured. Returns the new
+    /// HEAD.
+    pub fn commit_files<P: AsRef<Path>>(
+        &self,
+        worktree: &Path,
+        paths: &[P],
+        message: &str,
+    ) -> Result<Oid> {
+        let wt = self.worktree_path(worktree, false)?;
+        let message = validate::message(message)?;
+        if paths.is_empty() {
+            return Err(WriteError::Refused("no files to commit".into()));
+        }
+        if paths.len() > 4096 {
+            return Err(WriteError::Refused("over 4096 files in one commit".into()));
+        }
+        let paths: Vec<PathBuf> = paths
+            .iter()
+            .map(|p| validate::rel_path(&wt, p.as_ref()))
+            .collect::<Result<_>>()?;
+        self.linked_worktree(&wt, Kind::Task)?;
+        self.check_missing_paths(&wt, &paths)?;
+        let signing = sign::enabled(&self.runner, &wt)?;
+        if signing {
+            sign::probe(&self.runner, &wt)?;
+        }
+        let mut add: Vec<&OsStr> = vec![os("add"), os("--")];
+        add.extend(paths.iter().map(|p| p.as_os_str()));
+        ok(self.runner.git(&wt, &add)?, "add")?;
+        let msg = message_file(message)?;
+        let mut commit: Vec<&OsStr> = vec![
+            os("commit"),
+            os("--only"),
+            os("-F"),
+            msg.path().as_os_str(),
+            os("--"),
+        ];
+        commit.extend(paths.iter().map(|p| p.as_os_str()));
+        let out = self.runner.git(&wt, &commit)?;
+        if out.code != 0 && signing && sign::is_sign_failure(&out.stderr) {
+            return Err(WriteError::Signing(out.stderr));
+        }
+        ok(out, "commit")?;
+        self.head(&wt)
+    }
+
+    /// `git merge --no-ff <branch>` in the integration worktree. A conflict (unmerged index
+    /// entries) is [`WriteError::Conflict`]; call [`GitWriter::merge_abort`] next. A merge a
+    /// hook or the signer stopped is [`WriteError::Failed`] / [`WriteError::Signing`], with the
+    /// worktree already cleaned up. Returns the merge commit.
+    pub fn merge_no_ff(&self, branch: &Branch, message: &str) -> Result<Oid> {
+        let path = self.integration_path();
+        self.check_worktrees_dir()?;
+        let message = validate::message(message)?;
+        self.linked_worktree(&path, Kind::Integration)?;
+        let signing = sign::enabled(&self.runner, &path)?;
+        if signing {
+            sign::probe(&self.runner, &path)?;
+        }
+        let full = branch.full_ref();
+        let msg = message_file(message)?;
+        let out = self.runner.git(
+            &path,
+            &[
+                os("merge"),
+                os("--no-ff"),
+                os("-F"),
+                msg.path().as_os_str(),
+                os("--end-of-options"),
+                os(&full),
+            ],
+        )?;
+        if out.code != 0 {
+            if self.has_unmerged(&path)? {
+                let all = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), out.stderr);
+                return Err(WriteError::Conflict(all.trim().to_string()));
+            }
+            // Stopped without a conflict (a hook said no, or signing failed after the probe):
+            // git may have left MERGE_HEAD; clear it so the worktree is ready for the next run.
+            if self.merge_head_present(&path)? {
+                let _ = self.runner.git(&path, &[os("merge"), os("--abort")])?;
+            }
+            if signing && sign::is_sign_failure(&out.stderr) {
+                return Err(WriteError::Signing(out.stderr));
+            }
+        }
+        ok(out, "merge")?;
+        self.head(&path)
+    }
+
+    /// `git merge --abort` in the integration worktree.
+    pub fn merge_abort(&self) -> Result<()> {
+        let path = self.integration_path();
+        self.check_worktrees_dir()?;
+        self.linked_worktree(&path, Kind::Integration)?;
+        ok(
+            self.runner.git(&path, &[os("merge"), os("--abort")])?,
+            "merge --abort",
+        )
+        .map(drop)
+    }
+
+    /// Fast-forward the main worktree to `oid`: refused unless its HEAD is
+    /// `refs/heads/<main>`; git's refusal over local changes is [`WriteError::Dirty`] and a
+    /// moved main branch is [`WriteError::NotFastForward`]. Never forced.
+    ///
+    /// The HEAD check and the merge are two git calls. HEAD is read again afterwards: a switch
+    /// in between is reported as [`WriteError::HeadMoved`] (the branch it switched to was the
+    /// one fast-forwarded; its reflog has the old value).
+    pub fn ff_only(&self, main: &MainBranch, oid: &Oid) -> Result<()> {
+        self.commit_exists(oid)?;
+        let expected = format!("refs/heads/{}", main.as_str());
+        if let Some(found) = self.main_head_other_than(&expected)? {
+            return Err(WriteError::WrongHead {
+                expected: main.as_str().to_string(),
+                found,
+            });
+        }
+        let out = self.runner.git(
+            &self.root,
+            &[
+                os("merge"),
+                os("--ff-only"),
+                os("--end-of-options"),
+                os(oid.as_str()),
+            ],
+        )?;
+        if out.code != 0 {
+            // Messages are in the C locale (cmd::FIXED_ENV).
+            let all = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), out.stderr);
+            let msg = all.trim().to_string();
+            if all.contains("would be overwritten") || all.contains("Please commit your changes") {
+                return Err(WriteError::Dirty(msg));
+            }
+            if all.contains("Not possible to fast-forward") {
+                return Err(WriteError::NotFastForward(msg));
+            }
+        }
+        ok(out, "merge --ff-only")?;
+        if let Some(found) = self.main_head_other_than(&expected)? {
+            return Err(WriteError::HeadMoved {
+                expected: main.as_str().to_string(),
+                found,
+            });
+        }
+        Ok(())
+    }
+
+    /// `git branch -d <branch>` (never `-D`): git refuses an unmerged branch or one checked out
+    /// in a worktree.
+    pub fn branch_delete(&self, branch: &Branch) -> Result<()> {
+        ok(
+            self.runner.git(
+                &self.root,
+                &[os("branch"), os("-d"), os("--"), os(branch.as_str())],
+            )?,
+            "branch -d",
+        )
+        .map(drop)
+    }
+
+    /// `None` when the main worktree's HEAD is `expected`, else what it is.
+    fn main_head_other_than(&self, expected: &str) -> Result<Option<String>> {
+        let out = self
+            .runner
+            .git(&self.root, &[os("symbolic-ref"), os("-q"), os("HEAD")])?;
+        let head = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        Ok(if out.code != 0 {
+            Some("a detached HEAD".into())
+        } else if head != expected {
+            Some(head)
+        } else {
+            None
+        })
+    }
+
+    /// Whether the index of `path` has unmerged entries (a real conflict).
+    fn has_unmerged(&self, path: &Path) -> Result<bool> {
+        let unmerged = self
+            .runner
+            .git(path, &[os("ls-files"), os("-u"), os("-z")])?;
+        Ok(unmerged.code == 0 && !unmerged.stdout.is_empty())
+    }
+
+    fn merge_head_present(&self, path: &Path) -> Result<bool> {
+        let out = self.runner.git(
+            path,
+            &[os("rev-parse"), os("-q"), os("--verify"), os("MERGE_HEAD")],
+        )?;
+        Ok(out.code == 0)
+    }
+
+    /// Paths missing from the worktree may only be single files git tracks (a deletion is
+    /// committed by naming the file). A missing path that is a tracked directory, or that git
+    /// does not know, is refused: `git add -- <dir>` would stage every deletion under it.
+    fn check_missing_paths(&self, wt: &Path, paths: &[PathBuf]) -> Result<()> {
+        let missing: Vec<&PathBuf> = paths
+            .iter()
+            .filter(|p| std::fs::symlink_metadata(wt.join(p)).is_err())
+            .collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let mut args: Vec<&OsStr> = vec![os("ls-files"), os("-z"), os("--")];
+        args.extend(missing.iter().map(|p| p.as_os_str()));
+        let tracked = ok(self.runner.git(wt, &args)?, "ls-files")?;
+        let entries: Vec<&[u8]> = tracked
+            .split(|&b| b == 0)
+            .filter(|e| !e.is_empty())
+            .collect();
+        for p in missing {
+            let name = p.as_os_str().as_encoded_bytes();
+            let mut under = name.to_vec();
+            under.push(b'/');
+            if entries.iter().any(|e| e.starts_with(&under)) {
+                return Err(WriteError::Refused(format!(
+                    "path {p:?} is a deleted directory; name its files"
+                )));
+            }
+            if !entries.contains(&name) {
+                return Err(WriteError::Refused(format!(
+                    "path {p:?} is neither in the worktree nor a tracked file"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn head(&self, cwd: &Path) -> Result<Oid> {
+        let out = ok(
+            self.runner
+                .git(cwd, &[os("rev-parse"), os("--verify"), os("HEAD")])?,
+            "rev-parse",
+        )?;
+        Oid::new(String::from_utf8_lossy(&out).trim())
+    }
+
+    fn commit_exists(&self, oid: &Oid) -> Result<()> {
+        let spec = format!("{}^{{commit}}", oid.as_str());
+        let out = self.runner.git(
+            &self.root,
+            &[
+                os("rev-parse"),
+                os("--verify"),
+                os("--quiet"),
+                os("--end-of-options"),
+                os(&spec),
+            ],
+        )?;
+        if out.code != 0 {
+            return Err(WriteError::Refused(format!("{oid} is not a commit here")));
+        }
+        Ok(())
+    }
+
+    /// `path` must be a linked worktree of this repo, at its own top: git, run there, must not
+    /// find the main worktree (a plain directory, or one whose `.git` file is gone, would).
+    /// A task worktree must also be on a `team/` branch; the integration one must be the
+    /// integration path.
+    fn linked_worktree(&self, path: &Path, kind: Kind) -> Result<()> {
+        self.existing_dir(path)?;
+        let refuse = |why: &str| Err(WriteError::Refused(format!("{path:?} {why}")));
+        let Ok(canon) = path.canonicalize() else {
+            return refuse("cannot be resolved");
+        };
+        let dirs = git_dirs(&self.runner, path)?;
+        if dirs.top != canon {
+            return refuse("is not a worktree of its own (git would run in an outer one)");
+        }
+        if dirs.common != self.common {
+            return refuse("belongs to another repository");
+        }
+        if dirs.git_dir == dirs.common {
+            return refuse("is the main worktree, not a linked one");
+        }
+        let is_integration = canon.file_name() == Some(OsStr::new(INTEGRATION));
+        match kind {
+            Kind::Integration if !is_integration => refuse("is not the integration worktree"),
+            Kind::Task => {
+                if is_integration {
+                    return refuse("is the integration worktree, not a task worktree");
+                }
+                let out = self
+                    .runner
+                    .git(path, &[os("symbolic-ref"), os("-q"), os("HEAD")])?;
+                let head = String::from_utf8_lossy(&out.stdout);
+                if out.code != 0 || !head.trim().starts_with("refs/heads/team/") {
+                    return refuse("is not on a team/ branch");
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// `.claude` and `.claude/worktrees` are real directories when present (no symlink that
+    /// would move a worktree out of the repo).
+    fn check_worktrees_dir(&self) -> Result<()> {
+        for dir in [self.root.join(".claude"), self.worktrees_dir()] {
+            if let Ok(m) = std::fs::symlink_metadata(&dir)
+                && (m.file_type().is_symlink() || !m.is_dir())
+            {
+                return Err(WriteError::Refused(format!(
+                    "{dir:?} is not a real directory"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// `path` must be exactly `<root>/.claude/worktrees/<name>`; the integration worktree only
+    /// when `allow_integration`.
+    fn worktree_path(&self, path: &Path, allow_integration: bool) -> Result<PathBuf> {
+        let refuse = || {
+            WriteError::Refused(format!(
+                "{path:?} is not a task worktree under {:?}",
+                self.worktrees_dir()
+            ))
+        };
+        if !path.is_absolute()
+            || path
+                .components()
+                .any(|c| !matches!(c, Component::Normal(_) | Component::RootDir))
+        {
+            return Err(refuse());
+        }
+        let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+            return Err(refuse());
+        };
+        // The parent may be given through a symlinked root (/tmp vs /private/tmp style), so
+        // compare canonical parents when it exists.
+        let parent_ok = parent == self.worktrees_dir()
+            || parent.canonicalize().ok().as_deref() == Some(self.worktrees_dir().as_path());
+        if !parent_ok {
+            return Err(refuse());
+        }
+        let name = validate::worktree_name(name)?;
+        if name == INTEGRATION && !allow_integration {
+            return Err(WriteError::Refused(format!(
+                "{INTEGRATION} is the integration worktree, not a task worktree"
+            )));
+        }
+        self.check_worktrees_dir()?;
+        Ok(self.worktrees_dir().join(name))
+    }
+
+    fn existing_dir(&self, path: &Path) -> Result<()> {
+        match std::fs::symlink_metadata(path) {
+            Ok(m) if m.is_dir() => Ok(()),
+            Ok(_) => Err(WriteError::Refused(format!("{path:?} is not a directory"))),
+            Err(_) => Err(WriteError::Refused(format!("{path:?} does not exist"))),
+        }
+    }
+}
+
+/// Canonical toplevel, git dir and common dir of the work tree git finds from `cwd`.
+struct GitDirs {
+    top: PathBuf,
+    git_dir: PathBuf,
+    common: PathBuf,
+}
+
+fn git_dirs(runner: &Runner, cwd: &Path) -> Result<GitDirs> {
+    let out = runner.git(
+        cwd,
+        &[
+            os("rev-parse"),
+            os("--path-format=absolute"),
+            os("--show-toplevel"),
+            os("--git-dir"),
+            os("--git-common-dir"),
+        ],
+    )?;
+    let refuse = || WriteError::Refused(format!("{cwd:?} is not a git work tree"));
+    if out.code != 0 {
+        return Err(refuse());
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let canon: Vec<PathBuf> = text
+        .lines()
+        .map(|l| Path::new(l).canonicalize())
+        .collect::<std::io::Result<_>>()
+        .map_err(|_| refuse())?;
+    let [top, git_dir, common] = <[PathBuf; 3]>::try_from(canon).map_err(|_| refuse())?;
+    Ok(GitDirs {
+        top,
+        git_dir,
+        common,
+    })
+}
+
+/// The message in a private (0600, O_EXCL) temp file, removed when dropped. The path is
+/// absolute, so `-F` never reads it as an option or as `-` (stdin).
+fn message_file(message: &str) -> Result<tempfile::NamedTempFile> {
+    let mut file = tempfile::Builder::new()
+        .prefix("vr-git-write-msg-")
+        .tempfile()
+        .map_err(|e| WriteError::Io(format!("message file: {e}")))?;
+    std::io::Write::write_all(&mut file, message.as_bytes())
+        .map_err(|e| WriteError::Io(format!("message file: {e}")))?;
+    Ok(file)
+}
+
+fn ok(out: Output, cmd: &str) -> Result<Vec<u8>> {
+    if out.code != 0 {
+        return Err(WriteError::Failed {
+            cmd: cmd.into(),
+            code: out.code,
+            stderr: out.stderr,
+        });
+    }
+    Ok(out.stdout)
+}

@@ -6,7 +6,9 @@
 //! from the same environment variables and `local.md` key as the script. [`Heavy::run`] returns a
 //! handle at once; [`Heavy::status`] reports queued (with the holders), running or done (exit code,
 //! a 16 KiB output tail and the log path). Exit 75 when no slot frees within the wait limit, 124
-//! when the command runs past its wall limit. The command is an argv, never a shell line; where an
+//! when the command runs past its wall limit, and 75 at once, before any slot is taken, when the
+//! cwd's filesystem is below the disk floor (USER-8, `AI_DEV_TEAM_DISK_MIN_GB`, default 5 GB).
+//! The command is an argv, never a shell line; where an
 //! argv may come from is decided by the caller (`tools.rs`, SEC-O7).
 
 use std::collections::HashMap;
@@ -34,17 +36,23 @@ pub const EXIT_TIMEOUT: i32 = 124;
 const LOCK_NAME: &str = "ai-dev-team-heavy.lock";
 const DEFAULT_WAIT_S: u64 = 1800;
 const DEFAULT_WALL_S: u64 = 1800;
+const DEFAULT_DISK_MIN_GB: u64 = 5;
+/// The state folder before D110, read only while [`super::STATE_DIR`] is missing.
+const LEGACY_STATE_DIR: &str = ".ai-dev-team";
+const GIB: u64 = 1 << 30;
+/// Name prefix of run logs; [`Heavy::prune_logs`] touches only files that carry it.
+const LOG_PREFIX: &str = "heavy-";
 
 /// Where the slots are and how long to wait, resolved like run-heavy.sh.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HeavyConfig {
     /// `AI_DEV_TEAM_LOCK`, else `$TMPDIR` (or /tmp) + `ai-dev-team-heavy.lock`.
     pub lock: PathBuf,
-    /// `AI_DEV_TEAM_SLOTS`, else `heavy_slots` in local.md, else max(1, threads / 8).
+    /// `AI_DEV_TEAM_SLOTS`, else `heavy_slots` in `.vr-team/local.md`, else max(1, threads / 8).
     pub slots: usize,
     /// `AI_DEV_TEAM_LOCK_WAIT` (default 1800 s).
     pub wait: Duration,
-    /// `AI_DEV_TEAM_TIMEOUT` (default 1800 s; `0` = none): the wall limit callers pass by default.
+    /// `AI_DEV_TEAM_TIMEOUT` (default 1800 s; `0` = none): the limit of [`WallLimit::Default`].
     pub wall: Option<Duration>,
     /// Time between slot attempts (the script's 2 s); also bounds how late a wall limit fires.
     pub poll: Duration,
@@ -52,6 +60,13 @@ pub struct HeavyConfig {
     pub grace: Duration,
     /// A run without output for this long is marked stalled and its group stopped.
     pub stall_after: Option<Duration>,
+    /// `AI_DEV_TEAM_DISK_MIN_GB` (default 5, anything but digits = 5): with less than this many GiB
+    /// free on the filesystem of the command's cwd, a run is refused with exit 75 before it takes a
+    /// slot (USER-8, same rule as run-heavy.sh).
+    pub disk_min_gb: u64,
+    /// `AI_DEV_TEAM_DISK_FREE_GB_FOR_TEST` as given: the free GiB to assume instead of asking the
+    /// filesystem; a value that is not a number skips the check, as the script's `[ -lt ]` does.
+    pub disk_free_gb_for_test: Option<String>,
 }
 
 /// Seconds from an env value the way the script's arithmetic would take it; else the default.
@@ -70,10 +85,34 @@ fn heavy_slots(local_md: &str) -> Option<String> {
     })
 }
 
+/// The script's `threads`: `nproc` with the OpenMP variables the script would pass it (nproc
+/// honours `OMP_NUM_THREADS` / `OMP_THREAD_LIMIT`), else the CPUs this process may use, else 8.
+fn threads(env: &dyn Fn(&str) -> Option<String>) -> usize {
+    let mut cmd = Command::new("nproc");
+    cmd.stdin(Stdio::null()).stderr(Stdio::null());
+    for k in ["OMP_NUM_THREADS", "OMP_THREAD_LIMIT"] {
+        match env(k) {
+            Some(v) => cmd.env(k, v),
+            None => cmd.env_remove(k),
+        };
+    }
+    cmd.output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(8, |n| n.get()))
+}
+
+/// Free GiB (rounded down) for an unprivileged writer on the filesystem holding `path`.
+fn free_gb(path: &Path) -> io::Result<u64> {
+    let st = rustix::fs::statvfs(path)?;
+    Ok(st.f_bavail.saturating_mul(st.f_frsize) / GIB)
+}
+
 /// local.md of `cwd`, else of the main worktree (a git worktree has no copy of the ignored file).
 fn local_md(cwd: &Path) -> Option<PathBuf> {
-    let here = cwd.join(".ai-dev-team/local.md");
-    if here.is_file() {
+    if let Some(here) = local_md_at(cwd) {
         return Some(here);
     }
     let out = Command::new("git")
@@ -88,8 +127,19 @@ fn local_md(cwd: &Path) -> Option<PathBuf> {
     if !out.status.success() || common.is_empty() {
         return None;
     }
-    let main = Path::new(common).parent()?.join(".ai-dev-team/local.md");
-    main.is_file().then_some(main)
+    local_md_at(Path::new(common).parent()?)
+}
+
+/// `<root>/.vr-team/local.md`; the pre-D110 `<root>/.ai-dev-team/local.md` only while `.vr-team/`
+/// does not exist yet (migration).
+fn local_md_at(root: &Path) -> Option<PathBuf> {
+    let state = root.join(super::STATE_DIR);
+    let file = if state.is_dir() {
+        state.join("local.md")
+    } else {
+        root.join(LEGACY_STATE_DIR).join("local.md")
+    };
+    file.is_file().then_some(file)
 }
 
 impl HeavyConfig {
@@ -112,10 +162,7 @@ impl HeavyConfig {
                     .and_then(|p| std::fs::read_to_string(p).ok())
                     .and_then(|s| heavy_slots(&s))
             })
-            .unwrap_or_else(|| {
-                let threads = std::thread::available_parallelism().map_or(8, |n| n.get());
-                (threads / 8).to_string()
-            });
+            .unwrap_or_else(|| (threads(&env) / 8).to_string());
         // `[ "$slots" -ge 1 ] || slots=1`: anything not a positive number is one slot.
         let slots = slots
             .trim()
@@ -132,7 +179,34 @@ impl HeavyConfig {
             poll: Duration::from_secs(2),
             grace: watchdog::DEFAULT_GRACE,
             stall_after: None,
+            // `case "$disk_min" in ''|*[!0-9]*) disk_min=5`.
+            disk_min_gb: env("AI_DEV_TEAM_DISK_MIN_GB")
+                .filter(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(DEFAULT_DISK_MIN_GB),
+            disk_free_gb_for_test: set("AI_DEV_TEAM_DISK_FREE_GB_FOR_TEST"),
         }
+    }
+
+    /// USER-8: the one refusal line (the script's, word for word) when `cwd`'s filesystem has
+    /// less than `disk_min_gb` GiB free.
+    pub fn disk_refusal(&self, cwd: &Path) -> Option<String> {
+        let (free, shown) = match &self.disk_free_gb_for_test {
+            Some(raw) => (raw.trim().parse::<u64>().ok()?, raw.clone()),
+            // Free space that cannot be read does not block a run.
+            None => {
+                let f = free_gb(cwd).ok()?;
+                (f, f.to_string())
+            }
+        };
+        (free < self.disk_min_gb).then(|| {
+            format!(
+                "run-heavy: only {shown}G free on {} (minimum {}G): free space first \
+                 (rule-checks.sh disk <repo> <min> <scratchpad>), then rerun\n",
+                cwd.display(),
+                self.disk_min_gb
+            )
+        })
     }
 
     /// The lock file of slot `n` (1-based).
@@ -189,6 +263,21 @@ fn try_slot(path: &Path) -> Option<File> {
         .ok()?;
     rustix::fs::flock(&f, FlockOperation::NonBlockingLockExclusive).ok()?;
     Some(f)
+}
+
+/// Writes the owner line like the script's `> owner`, but never through a symlink planted at the
+/// path (the write is then skipped, as the script ignores a failed write).
+fn write_owner(path: &Path, line: &str) {
+    let f = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o644)
+        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+        .open(path);
+    if let Ok(mut f) = f {
+        let _ = f.write_all(line.as_bytes());
+    }
 }
 
 /// `HH:MM:SS`, local time (the script's `date +%H:%M:%S`).
@@ -253,6 +342,16 @@ impl HeavyCommand {
     }
 }
 
+/// The wall limit of one run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WallLimit {
+    /// The configured limit ([`HeavyConfig::wall`], `AI_DEV_TEAM_TIMEOUT`).
+    Default,
+    /// No limit.
+    Unlimited,
+    After(Duration),
+}
+
 /// Names one run of [`Heavy::run`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct HeavyHandle(pub u64);
@@ -287,6 +386,8 @@ pub enum HeavyStatus {
 struct Jobs {
     next: u64,
     map: HashMap<u64, HeavyStatus>,
+    /// Each known run's log.
+    logs: HashMap<u64, PathBuf>,
 }
 
 #[derive(Debug)]
@@ -333,8 +434,13 @@ impl Heavy {
         &self.cfg
     }
 
-    /// Queues `cmd` and returns at once. `wall_limit` None = no limit.
-    pub fn run(&self, cmd: HeavyCommand, wall_limit: Option<Duration>) -> io::Result<HeavyHandle> {
+    /// Queues `cmd` and returns at once.
+    pub fn run(&self, cmd: HeavyCommand, wall_limit: WallLimit) -> io::Result<HeavyHandle> {
+        let wall = match wall_limit {
+            WallLimit::Default => self.cfg.wall,
+            WallLimit::Unlimited => None,
+            WallLimit::After(d) => Some(d),
+        };
         std::fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
@@ -351,9 +457,15 @@ impl Heavy {
             );
             id
         };
-        let log_path = self
-            .log_dir
-            .join(format!("heavy-{}-{id}.log", std::process::id()));
+        // The start time keeps names unique across restarts that reuse a pid; the directory lives
+        // longer than the process.
+        let started = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let log_path = self.log_dir.join(format!(
+            "{LOG_PREFIX}{started}-{}-{id}.log",
+            std::process::id()
+        ));
         let log = match OpenOptions::new()
             .append(true)
             .create_new(true)
@@ -367,10 +479,11 @@ impl Heavy {
                 return Err(e);
             }
         };
+        self.shared.lock().logs.insert(id, log_path.clone());
         let job = Job {
             id,
             cmd,
-            wall: wall_limit,
+            wall,
             log,
             log_path,
             cfg: self.cfg.clone(),
@@ -407,14 +520,55 @@ impl Heavy {
         }
     }
 
-    /// Drops a finished run's record; false while it is not done.
+    /// Drops a finished run's record and its log; false while it is not done.
     pub fn forget(&self, h: HeavyHandle) -> bool {
         let mut jobs = self.shared.lock();
-        if matches!(jobs.map.get(&h.0), Some(HeavyStatus::Done(_))) {
+        if let Some(HeavyStatus::Done(r)) = jobs.map.get(&h.0) {
+            let _ = std::fs::remove_file(&r.log);
             jobs.map.remove(&h.0);
+            jobs.logs.remove(&h.0);
             return true;
         }
         false
+    }
+
+    /// Log retention: removes the oldest run logs in the log directory beyond the newest `keep`.
+    /// Only regular `heavy-*.log` files are touched (never through a symlink), and never the log
+    /// of a run that is still queued or running. Returns how many were removed.
+    pub fn prune_logs(&self, keep: usize) -> usize {
+        let jobs = self.shared.lock();
+        let busy: Vec<&Path> = jobs
+            .map
+            .iter()
+            .filter(|(_, st)| !matches!(st, HeavyStatus::Done(_)))
+            .filter_map(|(id, _)| jobs.logs.get(id).map(PathBuf::as_path))
+            .collect();
+        let Ok(dir) = std::fs::read_dir(&self.log_dir) else {
+            return 0;
+        };
+        let mut logs: Vec<(SystemTime, PathBuf)> = dir
+            .flatten()
+            .filter(|e| {
+                let n = e.file_name();
+                let n = n.to_string_lossy();
+                n.starts_with(LOG_PREFIX) && n.ends_with(".log")
+            })
+            .filter_map(|e| {
+                let m = std::fs::symlink_metadata(e.path()).ok()?;
+                m.file_type()
+                    .is_file()
+                    .then(|| (m.modified().unwrap_or(UNIX_EPOCH), e.path()))
+            })
+            .collect();
+        logs.sort();
+        let excess = logs.len().saturating_sub(keep);
+        let mut removed = 0;
+        for (_, p) in logs.into_iter().take(excess) {
+            if !busy.contains(&p.as_path()) && std::fs::remove_file(&p).is_ok() {
+                removed += 1;
+            }
+        }
+        removed
     }
 }
 
@@ -448,6 +602,12 @@ impl Job {
     }
 
     fn run(self) {
+        // USER-8: refuse before taking a slot rather than fail mid-build on a full disk.
+        if let Some(line) = self.cfg.disk_refusal(&self.cmd.cwd) {
+            self.note(&line);
+            self.done(EXIT_NO_SLOT, false);
+            return;
+        }
         let start = Instant::now();
         let mut announced = false;
         // The script's loop: try every slot, announce the holders once, give up at the wait limit.
@@ -479,9 +639,9 @@ impl Job {
             }
             std::thread::sleep(self.cfg.poll.min(self.cfg.wait - waited));
         };
-        let _ = std::fs::write(
-            self.cfg.owner_path(slot),
-            owner_line(&self.cmd, SystemTime::now()),
+        write_owner(
+            &self.cfg.owner_path(slot),
+            &owner_line(&self.cmd, SystemTime::now()),
         );
         let (exit, stalled) = self.supervise(slot);
         drop(held);
@@ -613,7 +773,13 @@ fn tail(path: &Path) -> io::Result<String> {
     } else {
         0
     };
-    Ok(String::from_utf8_lossy(&buf[skip..]).into_owned())
+    let text = String::from_utf8_lossy(&buf[skip..]);
+    // Each invalid byte became a 3-byte U+FFFD: cut again so the tail stays within TAIL_BYTES.
+    let mut cut = text.len().saturating_sub(TAIL_BYTES);
+    while !text.is_char_boundary(cut) {
+        cut += 1;
+    }
+    Ok(text[cut..].to_string())
 }
 
 #[cfg(test)]
@@ -636,7 +802,23 @@ mod tests {
             poll: Duration::from_millis(50),
             grace: Duration::from_millis(200),
             stall_after: None,
+            disk_min_gb: 5,
+            // The machine's real free space never decides a test.
+            disk_free_gb_for_test: Some("100".into()),
         }
+    }
+
+    /// The command's own output: a run may queue for a moment first, because a child forked by
+    /// another test thread holds a copy of the slot's fd until its exec closes it.
+    fn output(tail: &str) -> String {
+        let mut lines: Vec<&str> = tail.split_inclusive('\n').collect();
+        if lines
+            .first()
+            .is_some_and(|l| l.starts_with("run-heavy: all "))
+        {
+            lines.retain(|l| !l.starts_with("run-heavy: all ") && !l.starts_with("  slot "));
+        }
+        lines.concat()
     }
 
     fn heavy(dir: &Path, c: HeavyConfig) -> Heavy {
@@ -671,6 +853,8 @@ mod tests {
         let mut c = Command::new("bash");
         c.arg(script()).current_dir(cwd).env_clear();
         c.env("PATH", std::env::var_os("PATH").unwrap_or_default());
+        // The machine's real free space never decides a test (tests may override this).
+        c.env("AI_DEV_TEAM_DISK_FREE_GB_FOR_TEST", "100");
         for (k, v) in env {
             c.env(k, v);
         }
@@ -802,7 +986,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let h = heavy(root, cfg(root, 1));
-        let id = h.run(cmd(root, &["sleep", "2"]), None).unwrap();
+        let id = h
+            .run(cmd(root, &["sleep", "2"]), WallLimit::Unlimited)
+            .unwrap();
         wait_running(&h, id);
         let owner = std::fs::read_to_string(h.config().owner_path(1)).unwrap();
         let (c, cwd) = parse_owner(&owner);
@@ -886,7 +1072,9 @@ mod tests {
         assert_eq!(parse_owner(&ours), (sc, scwd));
 
         let h = heavy(root, c);
-        let id = h.run(cmd(root, &["echo", "never"]), None).unwrap();
+        let id = h
+            .run(cmd(root, &["echo", "never"]), WallLimit::Unlimited)
+            .unwrap();
         let mut saw_queue = false;
         let r = loop {
             match h.status(id).unwrap() {
@@ -906,8 +1094,10 @@ mod tests {
         assert!(r.tail.contains("waited 0s for a heavy slot"), "{}", r.tail);
         assert!(!r.tail.contains("never"));
         assert!(script.wait().unwrap().success());
-        let id = h.run(cmd(root, &["echo", "now"]), None).unwrap();
-        assert_eq!(done(&h, id).tail, "now\n");
+        let id = h
+            .run(cmd(root, &["echo", "now"]), WallLimit::Unlimited)
+            .unwrap();
+        assert_eq!(output(&done(&h, id).tail), "now\n");
     }
 
     #[test]
@@ -915,8 +1105,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let h = heavy(root, cfg(root, 2));
-        let a = h.run(cmd(root, &["sleep", "1"]), None).unwrap();
-        let b = h.run(cmd(root, &["sleep", "1"]), None).unwrap();
+        let a = h
+            .run(cmd(root, &["sleep", "1"]), WallLimit::Unlimited)
+            .unwrap();
+        let b = h
+            .run(cmd(root, &["sleep", "1"]), WallLimit::Unlimited)
+            .unwrap();
         wait_running(&h, a);
         wait_running(&h, b);
         let slots: Vec<String> = h.config().slot_status();
@@ -944,7 +1138,7 @@ mod tests {
                     root,
                     &["sh", "-c", "trap '' TERM; sleep 300 & echo $!; wait"],
                 ),
-                Some(Duration::from_millis(300)),
+                WallLimit::After(Duration::from_millis(300)),
             )
             .unwrap();
         let pid = wait_running(&h, id);
@@ -988,7 +1182,9 @@ mod tests {
         let mut c = cfg(root, 1);
         c.stall_after = Some(Duration::from_millis(300));
         let h = heavy(root, c);
-        let id = h.run(cmd(root, &["sleep", "30"]), None).unwrap();
+        let id = h
+            .run(cmd(root, &["sleep", "30"]), WallLimit::Unlimited)
+            .unwrap();
         let r = done(&h, id);
         assert!(r.stalled);
         assert_eq!(r.exit, 128 + 15);
@@ -1002,17 +1198,21 @@ mod tests {
         let id = h
             .run(
                 cmd(root, &["sh", "-c", "echo out; echo err >&2; exit 3"]),
-                None,
+                WallLimit::Unlimited,
             )
             .unwrap();
         let r = done(&h, id);
         assert_eq!(r.exit, 3);
-        assert_eq!(r.tail, "out\nerr\n");
+        assert_eq!(output(&r.tail), "out\nerr\n");
         assert!(r.log.starts_with(root.join("logs")));
         // Shell syntax in an argument stays a literal argument.
-        let id = h.run(cmd(root, &["echo", "$(id); `x` | y"]), None).unwrap();
-        assert_eq!(done(&h, id).tail, "$(id); `x` | y\n");
-        let id = h.run(cmd(root, &["/nonexistent/prog-p2-5"]), None).unwrap();
+        let id = h
+            .run(cmd(root, &["echo", "$(id); `x` | y"]), WallLimit::Unlimited)
+            .unwrap();
+        assert_eq!(output(&done(&h, id).tail), "$(id); `x` | y\n");
+        let id = h
+            .run(cmd(root, &["/nonexistent/prog-p2-5"]), WallLimit::Unlimited)
+            .unwrap();
         let r = done(&h, id);
         assert_eq!(r.exit, 127);
         assert!(r.tail.contains("cannot start /nonexistent/prog-p2-5"));
@@ -1027,7 +1227,7 @@ mod tests {
                         "i=0; while [ $i -lt 20000 ]; do printf 'é'; i=$((i+1)); done; echo END",
                     ],
                 ),
-                None,
+                WallLimit::Unlimited,
             )
             .unwrap();
         let r = done(&h, id);
@@ -1059,7 +1259,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let h = heavy(root, cfg(root, 1));
-        let id = h.run(cmd(root, &["sleep", "1"]), None).unwrap();
+        let id = h
+            .run(cmd(root, &["sleep", "1"]), WallLimit::Unlimited)
+            .unwrap();
         let t = Instant::now();
         let st = h.wait(id, Duration::from_millis(200)).unwrap();
         assert!(t.elapsed() < Duration::from_millis(900));
@@ -1076,8 +1278,256 @@ mod tests {
         let target = root.join("target");
         std::os::unix::fs::symlink(&target, root.join("heavy.lock")).unwrap();
         let h = heavy(root, cfg(root, 1));
-        let id = h.run(cmd(root, &["true"]), None).unwrap();
+        let id = h.run(cmd(root, &["true"]), WallLimit::Unlimited).unwrap();
         assert_eq!(done(&h, id).exit, EXIT_NO_SLOT);
         assert!(!target.exists());
+    }
+
+    // Round 1 (review_P2-5.md).
+
+    #[test]
+    fn log_names_stay_unique_when_a_new_instance_reuses_the_log_dir() {
+        // F2: a restart with the same pid used to collide on `heavy-<pid>-1.log` (EEXIST).
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let first = heavy(root, cfg(root, 1));
+        let a = first
+            .run(cmd(root, &["true"]), WallLimit::Unlimited)
+            .unwrap();
+        let ra = done(&first, a);
+        let second = heavy(root, cfg(root, 1));
+        let b = second
+            .run(cmd(root, &["true"]), WallLimit::Unlimited)
+            .unwrap();
+        let rb = done(&second, b);
+        assert_eq!((a, b), (HeavyHandle(1), HeavyHandle(1)));
+        assert_ne!(ra.log, rb.log);
+        assert!(ra.log.is_file() && rb.log.is_file());
+        assert!(second.forget(b));
+        assert!(!rb.log.exists(), "forget removes the run's log");
+    }
+
+    #[test]
+    fn prune_logs_keeps_the_newest_and_never_a_running_log_or_foreign_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let h = heavy(root, cfg(root, 2));
+        let mut logs = Vec::new();
+        for _ in 0..3 {
+            let id = h.run(cmd(root, &["true"]), WallLimit::Unlimited).unwrap();
+            logs.push(done(&h, id).log);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let running = h
+            .run(cmd(root, &["sleep", "1"]), WallLimit::Unlimited)
+            .unwrap();
+        wait_running(&h, running);
+        let other = root.join("logs/notes.txt");
+        std::fs::write(&other, "x").unwrap();
+        // The running log is the newest: keep 1 leaves it and drops the three finished ones.
+        assert_eq!(h.prune_logs(1), 3);
+        assert!(logs.iter().all(|l| !l.exists()));
+        assert!(other.exists());
+        // keep 0 still spares the running log.
+        assert_eq!(h.prune_logs(0), 0);
+        let r = done(&h, running);
+        assert!(r.log.exists());
+        assert_eq!(h.prune_logs(0), 1);
+        assert!(!r.log.exists());
+    }
+
+    #[test]
+    fn a_symlinked_owner_file_is_never_followed() {
+        // F3: the owner write used to truncate the symlink's target.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let victim = root.join("victim");
+        std::fs::write(&victim, "keep me").unwrap();
+        std::os::unix::fs::symlink(&victim, root.join("heavy.lock.owner")).unwrap();
+        let h = heavy(root, cfg(root, 1));
+        let id = h.run(cmd(root, &["true"]), WallLimit::Unlimited).unwrap();
+        assert_eq!(done(&h, id).exit, 0);
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep me");
+    }
+
+    #[test]
+    fn the_default_wall_limit_is_the_configured_one() {
+        // F4: `run(.., None)` used to mean unlimited even with AI_DEV_TEAM_TIMEOUT set.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut c = cfg(root, 1);
+        c.wall = Some(Duration::from_millis(300));
+        let h = heavy(root, c);
+        let id = h
+            .run(cmd(root, &["sleep", "30"]), WallLimit::Default)
+            .unwrap();
+        assert_eq!(done(&h, id).exit, EXIT_TIMEOUT);
+        let id = h
+            .run(cmd(root, &["sleep", "1"]), WallLimit::Unlimited)
+            .unwrap();
+        assert_eq!(done(&h, id).exit, 0);
+    }
+
+    #[test]
+    fn local_md_is_read_from_the_vr_team_folder_with_a_migration_fallback() {
+        // D110: `.vr-team/local.md`; `.ai-dev-team/local.md` only while `.vr-team/` is missing.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let lock = root.join("l.lock");
+        let env = [("AI_DEV_TEAM_LOCK", lock.to_str().unwrap())];
+        let none = HeavyConfig::resolve(root, lookup(&env)).slots;
+        std::fs::create_dir(root.join(".ai-dev-team")).unwrap();
+        std::fs::write(root.join(".ai-dev-team/local.md"), "heavy_slots: 3\n").unwrap();
+        assert_eq!(
+            HeavyConfig::resolve(root, lookup(&env)).slots,
+            3,
+            "legacy fallback"
+        );
+        std::fs::create_dir(root.join(crate::orch::STATE_DIR)).unwrap();
+        assert_eq!(
+            HeavyConfig::resolve(root, lookup(&env)).slots,
+            none,
+            "no fallback once .vr-team/ exists"
+        );
+        std::fs::write(root.join(".vr-team/local.md"), "heavy_slots: 6\n").unwrap();
+        assert_eq!(HeavyConfig::resolve(root, lookup(&env)).slots, 6);
+        assert_eq!(crate::orch::STATE_DIR, ".vr-team");
+    }
+
+    #[test]
+    fn the_thread_fallback_matches_the_scripts_nproc() {
+        // F6: nproc honours OMP_NUM_THREADS; available_parallelism does not.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let lock = root.join("l.lock");
+        for omp in ["16", "24", "1"] {
+            let env = [
+                ("AI_DEV_TEAM_LOCK", lock.to_str().unwrap()),
+                ("OMP_NUM_THREADS", omp),
+            ];
+            let want = (omp.parse::<usize>().unwrap() / 8).max(1);
+            assert_eq!(
+                HeavyConfig::resolve(root, lookup(&env)).slots,
+                want,
+                "{omp}"
+            );
+            assert_eq!(script_slots(root, &env), want, "script {omp}");
+        }
+    }
+
+    #[test]
+    fn the_tail_is_at_most_16_kib_even_for_invalid_utf8() {
+        // F7: each invalid byte became a 3-byte U+FFFD after the byte cut.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let h = heavy(root, cfg(root, 1));
+        let id = h
+            .run(
+                cmd(root, &["head", "-c", "40000", "/dev/zero"]),
+                WallLimit::Unlimited,
+            )
+            .unwrap();
+        let r = done(&h, id);
+        assert_eq!(
+            r.tail.len(),
+            TAIL_BYTES,
+            "NUL is valid UTF-8: a plain byte cut"
+        );
+        // 0xFF bytes, each invalid.
+        let script = "i=0; while [ $i -lt 20000 ]; do printf '\\377'; i=$((i+1)); done";
+        let id = h
+            .run(cmd(root, &["sh", "-c", script]), WallLimit::Unlimited)
+            .unwrap();
+        let r = done(&h, id);
+        assert!(r.tail.len() <= TAIL_BYTES, "{}", r.tail.len());
+        assert!(r.tail.len() > TAIL_BYTES - 3);
+        assert!(r.tail.chars().all(|c| c == '\u{FFFD}'));
+    }
+
+    #[test]
+    fn low_disk_space_refuses_before_taking_a_slot() {
+        // USER-8: below AI_DEV_TEAM_DISK_MIN_GB free, exit 75 with one line and no slot taken.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let lock = root.join("l.lock");
+        let lock_s = lock.to_str().unwrap();
+        let env = [
+            ("AI_DEV_TEAM_LOCK", lock_s),
+            ("AI_DEV_TEAM_SLOTS", "1"),
+            ("AI_DEV_TEAM_DISK_FREE_GB_FOR_TEST", "3"),
+        ];
+        let c = HeavyConfig::resolve(root, lookup(&env));
+        assert_eq!(c.disk_min_gb, 5);
+        assert_eq!(c.disk_free_gb_for_test.as_deref(), Some("3"));
+        let h = heavy(root, c.clone());
+        let id = h
+            .run(cmd(root, &["echo", "never"]), WallLimit::Unlimited)
+            .unwrap();
+        let r = done(&h, id);
+        assert_eq!(r.exit, EXIT_NO_SLOT);
+        assert_eq!(r.tail.lines().count(), 1, "{}", r.tail);
+        assert!(!c.owner_path(1).exists(), "no slot was taken");
+        assert!(!lock.exists(), "the lock was never opened");
+        // The script refuses the same way with the same line (it prints it on stderr).
+        let out = script_cmd(root, &env)
+            .args(["echo", "never"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(EXIT_NO_SLOT));
+        assert!(out.stdout.is_empty());
+        assert_eq!(String::from_utf8_lossy(&out.stderr), r.tail);
+        assert!(!lock.exists(), "the script took no slot either");
+        // Same verdict as the script on the edges of the env values.
+        let cases: [(&[(&str, &str)], bool); 6] = [
+            (&[("AI_DEV_TEAM_DISK_FREE_GB_FOR_TEST", "5")], false),
+            (&[("AI_DEV_TEAM_DISK_FREE_GB_FOR_TEST", "4")], true),
+            (
+                &[
+                    ("AI_DEV_TEAM_DISK_MIN_GB", "2"),
+                    ("AI_DEV_TEAM_DISK_FREE_GB_FOR_TEST", "1"),
+                ],
+                true,
+            ),
+            (
+                &[
+                    ("AI_DEV_TEAM_DISK_MIN_GB", "0"),
+                    ("AI_DEV_TEAM_DISK_FREE_GB_FOR_TEST", "0"),
+                ],
+                false,
+            ),
+            // Not digits: the floor is 5.
+            (
+                &[
+                    ("AI_DEV_TEAM_DISK_MIN_GB", "x"),
+                    ("AI_DEV_TEAM_DISK_FREE_GB_FOR_TEST", "4"),
+                ],
+                true,
+            ),
+            // A free value that is not a number skips the check.
+            (&[("AI_DEV_TEAM_DISK_FREE_GB_FOR_TEST", "lots")], false),
+        ];
+        for (extra, refused) in cases {
+            let mut env = vec![("AI_DEV_TEAM_LOCK", lock_s), ("AI_DEV_TEAM_SLOTS", "1")];
+            env.extend_from_slice(extra);
+            let ours = HeavyConfig::resolve(root, lookup(&env)).disk_refusal(root);
+            assert_eq!(ours.is_some(), refused, "{extra:?}");
+            let out = script_cmd(root, &env).arg("true").output().unwrap();
+            let theirs = String::from_utf8_lossy(&out.stderr).into_owned();
+            assert_eq!(
+                out.status.code() == Some(EXIT_NO_SLOT),
+                refused,
+                "script {extra:?}"
+            );
+            if let Some(line) = ours {
+                assert_eq!(line, theirs, "{extra:?}");
+            }
+        }
+        // Without the override the real filesystem decides (a floor nobody reaches refuses).
+        let mut real = cfg(root, 1);
+        real.disk_free_gb_for_test = None;
+        real.disk_min_gb = u64::MAX;
+        assert!(real.disk_refusal(root).is_some());
+        real.disk_min_gb = 0;
+        assert_eq!(real.disk_refusal(root), None);
     }
 }

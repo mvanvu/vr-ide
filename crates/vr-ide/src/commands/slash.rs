@@ -38,6 +38,9 @@ pub enum ArgKind {
     /// Optional: an ssh argument line, the words that would follow `ssh ` in a terminal; the
     /// list shows open sessions, recently used lines and the aliases of the ssh config.
     Ssh,
+    /// Optional: an ssh target to open as an SSH workspace, or `#n` for a recent remote
+    /// workspace; the list shows those and the hosts of the ssh config (R28, AC-R1).
+    Remote,
 }
 
 impl ArgKind {
@@ -62,6 +65,7 @@ impl ArgKind {
                 | ArgKind::RecentFile
                 | ArgKind::Language
                 | ArgKind::Ssh
+                | ArgKind::Remote
         )
     }
 }
@@ -257,6 +261,13 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         ArgKind::Ssh,
         "Open an SSH session, args as after ssh (none: list hosts)",
         ssh,
+    ),
+    cmd(
+        "remote",
+        "[host|#n]",
+        ArgKind::Remote,
+        "Open a folder of an SSH host as this window's workspace (none: list hosts)",
+        remote,
     ),
     cmd(
         "ws add",
@@ -477,7 +488,7 @@ pub fn submit(lang: crate::i18n::Lang, input: &str, rows: &[Row], selected: usiz
     // A listed choice with nothing typed yet ("/ws recent "): the highlighted value. The ssh
     // list always runs its highlighted row: what was typed is its first row when it is a target.
     if let Some((c, typed)) = in_argument(input)
-        && (typed.is_empty() || c.arg == ArgKind::Ssh)
+        && (typed.is_empty() || matches!(c.arg, ArgKind::Ssh | ArgKind::Remote))
         && c.arg.picks_from_list()
         && let Some(row) = rows.get(selected)
         && let Ok((c, arg)) = parse(lang, &row.fill)
@@ -574,6 +585,10 @@ fn candidates(app: &App, c: &SlashCommand, arg: &str) -> Vec<(String, String)> {
         ArgKind::Ssh => {
             let held = app.palette.as_ref().and_then(|p| p.ssh_hosts.as_deref());
             super::ssh::rows(app, arg, held.unwrap_or_default())
+        }
+        ArgKind::Remote => {
+            let held = app.palette.as_ref().and_then(|p| p.ssh_hosts.as_deref());
+            super::remote::rows(app, arg, held.unwrap_or_default())
         }
     }
 }
@@ -777,7 +792,7 @@ pub fn prepare(app: &mut App, input: &str) {
         return;
     };
     // The ssh config is read once per window, not per key (and `ssh -G` never, SEC-S4).
-    if c.arg == ArgKind::Ssh {
+    if matches!(c.arg, ArgKind::Ssh | ArgKind::Remote) {
         if app.palette.as_ref().is_some_and(|p| p.ssh_hosts.is_none()) {
             let hosts = app
                 .ssh
@@ -979,6 +994,15 @@ fn ssh(app: &mut App, arg: &str) -> Result<(), String> {
         return Ok(());
     }
     super::ssh::connect(app, arg)
+}
+
+fn remote(app: &mut App, arg: &str) -> Result<(), String> {
+    if arg.is_empty() {
+        palette::open(app);
+        set_input(app, super::remote::SLASH);
+        return Ok(());
+    }
+    super::remote::slash(app, arg)
 }
 
 fn term_right(app: &mut App, _: &str) -> Result<(), String> {
