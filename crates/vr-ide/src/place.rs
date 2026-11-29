@@ -129,7 +129,8 @@ impl Place {
 }
 
 /// The place as `App` holds it: anyone reads it, only [`App::become_remote`] changes it (arming
-/// the fence first), and nothing sets it back to local.
+/// the fence first), and only [`App::become_local`] sets it back, after `remote.disconnect`
+/// emptied the window.
 #[derive(Default)]
 pub struct PlaceSlot(Place);
 
@@ -190,8 +191,8 @@ impl App {
         }
     }
 
-    /// Turns this window into an SSH workspace, once. Arms the process fence when
-    /// [`FENCE_ENABLED`]; nothing turns it back (a remote window stays remote until it closes).
+    /// Turns this window into an SSH workspace. Arms the process fence when [`FENCE_ENABLED`];
+    /// only `remote.disconnect` turns it back ([`App::become_local`]).
     pub fn become_remote(&mut self, place: RemotePlace) -> Result<(), BecomeRemoteError> {
         if self.is_remote() {
             return Err(BecomeRemoteError::AlreadyRemote);
@@ -217,6 +218,23 @@ impl App {
         self.monitor.branch = None;
         self.dirty = true;
         Ok(())
+    }
+
+    /// `remote.disconnect` (R29): the window is local again, on the empty welcome state. The
+    /// caller has closed every tab, terminal, AI session and server root first and emptied the
+    /// workspace, so no server path is left for a local entry point to reach; only then is the
+    /// fence taken down.
+    pub(crate) fn become_local(&mut self) {
+        debug_assert!(self.workspace.is_empty() && self.docs.is_empty());
+        if !self.is_remote() {
+            return;
+        }
+        self.place.0 = Place::default();
+        if FENCE_ENABLED {
+            vr_core::fence::disarm();
+        }
+        self.monitor.branch = None;
+        self.dirty = true;
     }
 
     /// The command guard: `true` when `rule` lets the command run in this window, else the

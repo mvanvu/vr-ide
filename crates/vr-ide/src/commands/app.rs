@@ -25,7 +25,17 @@ pub const COMMANDS: &[CommandSpec] = &[
 /// replaced and nothing reported. A cancelled replace that has not stopped after
 /// `CANCEL_WAIT` (a worker blocked in I/O) asks first, naming the file.
 fn quit(app: &mut App, _: CmdArgs) -> CmdResult {
-    if !quit_unblocked(app) || !super::terminal::quit_allowed(app) {
+    if !quit_unblocked(app) {
+        return Ok(());
+    }
+    // A remote window asks once, naming unsaved files, terminals and agents (AC-R16).
+    if app.is_remote() {
+        if crate::remote::lifecycle::ask_leave(app, crate::remote::lifecycle::Leave::Quit) {
+            app.quit = true;
+        }
+        return Ok(());
+    }
+    if !super::terminal::quit_allowed(app) {
         return Ok(());
     }
     let unsaved: Vec<String> = app

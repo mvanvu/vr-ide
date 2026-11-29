@@ -1,11 +1,15 @@
 //! A remote window after the connect (R29a): the link's events become notices and file
 //! re-checks, the status row segment shows every link state, and the title names the server.
+//! R29b: the login tab opens again when ssh needs a login, a fence refusal asks whether to
+//! disconnect, `remote.retry` / `remote.disconnect`, the one close question with counts, and the
+//! server folders the window lets go are closed on the helper.
 //!
 //! Everything the user reads about the server here names it by the target the one validator
 //! accepted at the connect (SEC-R10, SEC-R21), never by what the helper or a remote program
 //! reports. The reconnect itself is vr-remote's supervisor; this file starts it for the window,
 //! reads its events on the UI thread ([`tick`]) and stops it with the window.
 
+use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
 
 use vr_remote::fs::RemoteFs;
@@ -13,6 +17,9 @@ use vr_remote::remote::{FailReason, LinkState, RemoteEvent};
 use vr_remote::supervisor::{Connector, Supervisor, SystemClock};
 
 use crate::app::{App, NoticeLevel};
+use crate::commands::dialog::DialogAction;
+use crate::commands::file::{SaveOutcome, save_doc};
+use crate::ui::dialog::{ConfirmDialog, DialogWidget};
 use crate::ui::safe_text::sanitize;
 
 /// The link of a remote window: its events and the supervisor that reconnects it.
@@ -31,6 +38,11 @@ impl Life {
     /// Whether a reconnect supervisor runs for the window.
     pub fn supervised(&self) -> bool {
         self.supervisor.is_some()
+    }
+
+    /// The supervisor, taken out to be stopped (and waited for) by the window's close.
+    pub(crate) fn take_supervisor(&mut self) -> Option<Supervisor> {
+        self.supervisor.take()
     }
 }
 
@@ -69,6 +81,12 @@ pub(crate) fn attach_with(app: &mut App, start: impl FnOnce() -> Option<Supervis
 
 /// The events that came since the last tick, applied in order (from `remote::tick`).
 pub fn tick(app: &mut App) {
+    leave_when_saved(app);
+    if app.is_remote() && super::drop_ended_login(app) {
+        let target = target_text(app);
+        let text = app.tf("rleave.login_ended", &[("target", &target)]);
+        app.notify(NoticeLevel::Info, text);
+    }
     let Some(life) = app.remote_ui.life.as_ref() else {
         return;
     };
@@ -101,7 +119,13 @@ pub(crate) fn apply(app: &mut App, ev: RemoteEvent) {
     app.dirty = true;
     let target = target_text(app);
     match ev {
-        RemoteEvent::StateChanged(LinkState::Stalled | LinkState::Reconnecting { .. }) => {
+        RemoteEvent::StateChanged(
+            state @ (LinkState::Stalled | LinkState::Reconnecting { .. }),
+        ) => {
+            // A Reconnecting after a login means the master answers again.
+            if matches!(state, LinkState::Reconnecting { .. }) {
+                super::hide_login(app);
+            }
             if !set_down(app, true) {
                 let text = app.tf("rlife.lost", &[("target", &target)]);
                 say(app, NoticeLevel::Warning, text);
@@ -109,17 +133,34 @@ pub(crate) fn apply(app: &mut App, ev: RemoteEvent) {
         }
         RemoteEvent::StateChanged(LinkState::LoginNeeded) => {
             set_down(app, true);
-            let text = app.tf("rlife.login_needed", &[("target", &target)]);
+            // The supervisor asks once per cycle; the tab opens once with it (AC-R13).
+            let text = if super::reopen_login(app) {
+                app.tf("rleave.login_opened", &[("target", &target)])
+            } else {
+                app.tf("rlife.login_needed", &[("target", &target)])
+            };
             say(app, NoticeLevel::Warning, text);
         }
         RemoteEvent::StateChanged(LinkState::Failed(why)) => {
             set_down(app, true);
             let reason = fail_text(app, &why);
-            let text = app.tf("rlife.failed", &[("target", &target), ("reason", &reason)]);
+            let a: [(&str, &dyn std::fmt::Display); 2] = [("target", &target), ("reason", &reason)];
+            let text = if retryable(&why) {
+                app.tf("rleave.failed_retry", &a)
+            } else {
+                app.tf("rlife.failed", &a)
+            };
             say(app, NoticeLevel::Error, text);
+            if matches!(
+                why,
+                FailReason::DifferentServer | FailReason::DifferentFolder
+            ) {
+                ask_not_same(app, &why);
+            }
         }
         RemoteEvent::StateChanged(LinkState::Connected | LinkState::Closed) => {}
         RemoteEvent::Reconnected => {
+            super::hide_login(app);
             set_down(app, false);
             let text = app.tf("rlife.reconnected", &[("target", &target)]);
             say(app, NoticeLevel::Info, text);
@@ -302,4 +343,342 @@ pub fn kept_notice(app: &App, name: &str, deleted: bool) -> String {
     } else {
         app.tf("rlife.changed_kept_remote", &a)
     }
+}
+
+// ---- R29b: retry, the fence question, the close question, disconnect -------------------------
+
+/// Whether the supervisor takes a Retry after this failure (a fence refusal, a protocol break
+/// or another helper version is final for the window).
+fn retryable(why: &FailReason) -> bool {
+    matches!(why, FailReason::GaveUp | FailReason::Connect(_))
+}
+
+/// AC-R18, SEC-R16: the reconnect reached another server or folder. Nothing was sent; the
+/// question says so and offers Disconnect, Keep open selected (the tabs and their unsaved text
+/// stay). With another question open, the notice already shown stands alone.
+fn ask_not_same(app: &mut App, why: &FailReason) {
+    if app.dialog.is_some() {
+        return;
+    }
+    let target = target_text(app);
+    let a: [(&str, &dyn std::fmt::Display); 1] = [("target", &target)];
+    let (title, message) = if *why == FailReason::DifferentServer {
+        (
+            app.t("rleave.not_same_server_title"),
+            app.tf("rleave.not_same_server", &a),
+        )
+    } else {
+        (
+            app.t("rleave.not_same_folder_title"),
+            app.tf("rleave.not_same_folder", &a),
+        )
+    };
+    let mut dialog = ConfirmDialog::new(
+        title,
+        message,
+        &[app.t("rleave.disconnect"), app.t("rleave.keep_open")],
+    );
+    dialog.selected = 1;
+    app.open_dialog(DialogWidget::Confirm(dialog), DialogAction::RemoteNotSame);
+}
+
+/// `remote.retry` (the Retry of the "failed" state): one more reconnect cycle after the tries
+/// ran out or a launch failed. Any other state says why nothing is done.
+pub fn retry(app: &mut App) {
+    let target = target_text(app);
+    let a: [(&str, &dyn std::fmt::Display); 1] = [("target", &target)];
+    let Some(state) = app.remote().map(|r| r.state()) else {
+        let text = app.t("rleave.not_remote").to_string();
+        app.warn(text);
+        return;
+    };
+    let supervised = app
+        .remote_ui
+        .life
+        .as_ref()
+        .and_then(|l| l.supervisor.as_ref());
+    let (level, text) = match state {
+        LinkState::Failed(why) if retryable(&why) => match supervised {
+            Some(sup) => {
+                sup.retry();
+                (NoticeLevel::Info, app.tf("rleave.retrying", &a))
+            }
+            None => (NoticeLevel::Warning, app.tf("rleave.retry_none", &a)),
+        },
+        LinkState::Failed(why) => {
+            let reason = fail_text(app, &why);
+            (
+                NoticeLevel::Warning,
+                app.tf(
+                    "rleave.retry_final",
+                    &[("target", &target), ("reason", &reason)],
+                ),
+            )
+        }
+        LinkState::Connected => (NoticeLevel::Info, app.tf("rleave.retry_connected", &a)),
+        LinkState::Closed => (NoticeLevel::Warning, app.tf("rleave.retry_none", &a)),
+        LinkState::Stalled | LinkState::Reconnecting { .. } | LinkState::LoginNeeded => {
+            (NoticeLevel::Info, app.tf("rleave.retry_busy", &a))
+        }
+    };
+    say(app, level, text);
+}
+
+/// What a close question is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Leave {
+    /// The window closes (ctrl+q, the close button, SIGTERM).
+    Quit,
+    /// `remote.disconnect`: the window goes back to the empty welcome state.
+    Disconnect,
+}
+
+/// What the close of a remote window ends, for its one question (AC-R16).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Counts {
+    /// The modified tabs, as their tab names them.
+    pub unsaved: Vec<String>,
+    /// Running terminals on the server.
+    pub remote_terminals: usize,
+    /// Running local terminals left from before the window turned remote.
+    pub local_terminals: usize,
+    /// Running AI sessions (agents on the server PTYs).
+    pub agents: usize,
+}
+
+impl Counts {
+    pub fn is_empty(&self) -> bool {
+        *self == Counts::default()
+    }
+}
+
+/// What a close of the window would end now.
+pub fn counts(app: &App) -> Counts {
+    let remote_terminals = (app.terminal.tabs.iter())
+        .filter(|t| t.is_remote() && t.running())
+        .count();
+    let login = (app.terminal.tabs.iter())
+        .filter(|t| t.connect_login.is_some() && t.running())
+        .count();
+    Counts {
+        unsaved: app
+            .docs
+            .iter()
+            .filter(|d| d.is_modified())
+            .map(|d| {
+                d.path.as_deref().map_or_else(
+                    || app.t("file.untitled").to_string(),
+                    |p| sanitize(&app.display_path(p)),
+                )
+            })
+            .collect(),
+        remote_terminals,
+        // The link's own login is not a terminal of the workspace.
+        local_terminals: app.terminal.running() - remote_terminals - login,
+        agents: app.ai.running(),
+    }
+}
+
+/// "1 unsaved file (a.txt), 2 remote terminals, 1 agent".
+pub fn counts_text(app: &App, c: &Counts) -> String {
+    let mut parts = Vec::new();
+    let n = c.unsaved.len();
+    if n > 0 {
+        let a: [(&str, &dyn std::fmt::Display); 2] = [("n", &n), ("files", &c.unsaved.join(", "))];
+        parts.push(crate::i18n::pick(
+            n,
+            app.tf("rleave.unsaved_one", &a),
+            app.tf("rleave.unsaved_many", &a),
+        ));
+    }
+    let (r, l, g) = (c.remote_terminals, c.local_terminals, c.agents);
+    if r > 0 {
+        let a: [(&str, &dyn std::fmt::Display); 1] = [("n", &r)];
+        parts.push(crate::i18n::pick(
+            r,
+            app.tf("rleave.remote_terminal_one", &a),
+            app.tf("rleave.remote_terminals", &a),
+        ));
+    }
+    if l > 0 {
+        let a: [(&str, &dyn std::fmt::Display); 1] = [("n", &l)];
+        parts.push(crate::i18n::pick(
+            l,
+            app.tf("rleave.local_terminal_one", &a),
+            app.tf("rleave.local_terminals", &a),
+        ));
+    }
+    if g > 0 {
+        let a: [(&str, &dyn std::fmt::Display); 1] = [("n", &g)];
+        parts.push(crate::i18n::pick(
+            g,
+            app.tf("rleave.agent_one", &a),
+            app.tf("rleave.agents", &a),
+        ));
+    }
+    parts.join(", ")
+}
+
+/// The one question before a remote window closes or disconnects, naming what ends (AC-R16,
+/// SEC-R20): Save all / Discard / Cancel with unsaved files, else Close (Disconnect) / Cancel;
+/// Cancel selected. `true`: nothing to ask, the caller goes on at once.
+pub fn ask_leave(app: &mut App, leave: Leave) -> bool {
+    let c = counts(app);
+    if c.is_empty() {
+        return true;
+    }
+    let target = target_text(app);
+    let what = counts_text(app, &c);
+    let a: [(&str, &dyn std::fmt::Display); 2] = [("target", &target), ("what", &what)];
+    let (title, mut message, go) = match leave {
+        Leave::Quit => (
+            app.tf("rleave.close_title", &a),
+            app.tf("rleave.close_ask", &a),
+            app.t("rleave.close"),
+        ),
+        Leave::Disconnect => (
+            app.tf("rleave.disconnect_title", &a),
+            app.tf("rleave.disconnect_ask", &a),
+            app.t("rleave.disconnect"),
+        ),
+    };
+    let buttons: Vec<&str> = if c.unsaved.is_empty() {
+        vec![go, app.t("dialog.cancel")]
+    } else {
+        message.push(' ');
+        message.push_str(app.t("rleave.discard_note"));
+        vec![
+            app.t("quit.save_all"),
+            app.t("dialog.discard"),
+            app.t("dialog.cancel"),
+        ]
+    };
+    let mut dialog = ConfirmDialog::new(title, message, &buttons);
+    dialog.selected = buttons.len() - 1;
+    app.open_dialog(
+        DialogWidget::Confirm(dialog),
+        DialogAction::RemoteLeave(leave),
+    );
+    false
+}
+
+/// The answer to [`ask_leave`]. With unsaved files: Save all saves them through the server and
+/// goes on once every save landed (a failed or refused one stops it with a notice); Discard
+/// keeps them in the recovery folder first (nothing is discarded when that write fails).
+/// Without: button 0 goes on.
+pub fn answer_leave(app: &mut App, leave: Leave, button: usize) {
+    let unsaved = app.docs.iter().any(|d| d.is_modified());
+    match (unsaved, button) {
+        (false, 0) => go(app, leave),
+        (true, 0) => {
+            let mut pending = false;
+            for i in 0..app.docs.len() {
+                if !app.docs[i].is_modified() {
+                    continue;
+                }
+                match save_doc(app, i) {
+                    SaveOutcome::Saved => {}
+                    SaveOutcome::Pending => pending = true,
+                    SaveOutcome::Prompted | SaveOutcome::Failed => return,
+                }
+            }
+            if pending {
+                app.remote_ui.leaving = Some(leave);
+            } else {
+                go(app, leave);
+            }
+        }
+        (true, 1) => {
+            let all: Vec<usize> = (0..app.docs.len()).collect();
+            match app.keep_discarded(&all) {
+                Ok(files) => {
+                    if !files.is_empty() {
+                        let list: Vec<String> =
+                            files.iter().map(|f| f.display().to_string()).collect();
+                        let text = app.tf("quit.kept", &[("files", &list.join(", "))]);
+                        match leave {
+                            Leave::Quit => app.exit_messages.push(text),
+                            Leave::Disconnect => app.info(text),
+                        }
+                    }
+                    go(app, leave);
+                }
+                Err(e) => app.error(e),
+            }
+        }
+        _ => {}
+    }
+}
+
+/// A Save all of the close question waits for its server saves; once none is out, the close
+/// goes on, or stops with a notice when a file is still unsaved (a refused or failed save).
+fn leave_when_saved(app: &mut App) {
+    let Some(leave) = app.remote_ui.leaving else {
+        return;
+    };
+    if crate::place_jobs::pending(app) > 0 {
+        return;
+    }
+    app.remote_ui.leaving = None;
+    if app.docs.iter().any(|d| d.is_modified()) {
+        let text = app.t("rleave.not_saved").to_string();
+        app.warn(text);
+        return;
+    }
+    go(app, leave);
+}
+
+fn go(app: &mut App, leave: Leave) {
+    match leave {
+        Leave::Quit => app.quit = true,
+        Leave::Disconnect => disconnect_now(app),
+    }
+}
+
+/// `remote.disconnect`: asks once (AC-R16), then [`disconnect_now`]. A local window says it is
+/// not connected; a project replace that writes files refuses it.
+pub fn disconnect(app: &mut App) {
+    if !app.is_remote() {
+        let text = app.t("rleave.not_remote").to_string();
+        app.warn(text);
+        return;
+    }
+    if crate::commands::search::quit_block(app).is_some() {
+        let text = app.t("rleave.replace_running").to_string();
+        app.warn(text);
+        return;
+    }
+    if ask_leave(app, Leave::Disconnect) {
+        disconnect_now(app);
+    }
+}
+
+/// Every tab, terminal and agent closes, the helper ends the window's processes and exits, the
+/// master closes (`ssh -O exit`), and the window is local again on the empty welcome state.
+pub fn disconnect_now(app: &mut App) {
+    let target = target_text(app);
+    app.empty_for_disconnect();
+    super::disconnect(app);
+    app.become_local();
+    let text = app.tf("rleave.disconnected", &[("target", &target)]);
+    app.info(text);
+}
+
+/// Server folders the window no longer has as roots (a D31 add cancelled or replaced, a
+/// removed folder, a `/ws open` that replaced them or was cancelled) are closed on the helper,
+/// off the UI thread (rider of R28e). A path that is still a root (or a local window) is kept.
+pub fn release_roots(app: &App, paths: Vec<PathBuf>) {
+    let Some(fs) = app.server_fs() else {
+        return;
+    };
+    let roots = app.workspace.paths();
+    let gone: Vec<PathBuf> = paths.into_iter().filter(|p| !roots.contains(p)).collect();
+    if gone.is_empty() {
+        return;
+    }
+    std::thread::spawn(move || {
+        for p in gone {
+            fs.close_root(&p);
+        }
+    });
 }
