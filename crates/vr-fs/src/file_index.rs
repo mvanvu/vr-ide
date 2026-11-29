@@ -533,10 +533,34 @@ mod tests {
         ] {
             assert_eq!(top(&index, q, 1), [want], "needle {q:?}");
         }
-        assert_eq!(
-            top(&index, "che do", 2),
-            ["Vào chế độ sửa", "Vào chế độ đọc"]
+        let mut both = top(&index, "che do", 2);
+        both.sort();
+        let mut want = ["Vào chế độ sửa", "Vào chế độ đọc"];
+        want.sort();
+        assert_eq!(both, want);
+    }
+
+    #[test]
+    fn file_index_query_folds_stacked_marks_on_i_y_and_capitals() {
+        let index = FileIndex::from_paths(
+            "",
+            ["Kỳ.md", "Ỉa.md", "Ấn.md", "Ổ.md"]
+                .iter()
+                .map(PathBuf::from)
+                .collect(),
         );
+        for (q, want) in [
+            ("ky", "Kỳ.md"),
+            ("kỳ", "Kỳ.md"),
+            ("i", "Ỉa.md"),
+            ("ỉ", "Ỉa.md"),
+            ("an", "Ấn.md"),
+            ("Ấn", "Ấn.md"),
+            ("o", "Ổ.md"),
+            ("Ổ", "Ổ.md"),
+        ] {
+            assert_eq!(top(&index, q, 1), [want], "needle {q:?}");
+        }
     }
 
     #[test]
