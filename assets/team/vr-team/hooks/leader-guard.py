@@ -533,8 +533,8 @@ def _team_var_tampered(command):
         before = command[:m.start()]
         if before.endswith('$') or (before.endswith('${') and command[m.end():m.end() + 1] == '}'):
             continue
-        if m.start() > 0 and (command[m.start() - 1].isalnum() or command[m.start() - 1] == '_'):
-            continue  # inside a longer name, e.g. MY_TEAM_X
+        if before.endswith('AI_DEV_'):
+            continue  # AI_DEV_TEAM_*: the team's own switches, not the brief variables
         if any(a <= m.start() < b for a, b in allowed):
             continue
         return True

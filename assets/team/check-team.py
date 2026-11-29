@@ -1780,6 +1780,9 @@ with tempfile.TemporaryDirectory() as tmp:
     os.symlink(os.path.join(cfg, "hooks"), os.path.join(tmp, "hooklink"))
     for cmd, label in [
         ("printf -v TEAM_BIN '%s' x", "printf -v TEAM_BIN"),
+        ("printf -vTEAM_BIN '%s' x", "printf -vTEAM_BIN"),
+        ("printf -vCLAUDE_CONFIG_DIR '%s' x", "printf -vCLAUDE_CONFIG_DIR"),
+        ("xTEAM_BIN=a; cp x $xTEAM_BIN", "xTEAM_BIN= assignment"),
         ("mapfile -t TEAM_WS < f", "mapfile TEAM_WS"),
         ("readarray TEAM_STATE < f", "readarray"),
         ("getopts a TEAM_BIN", "getopts"),
