@@ -1,0 +1,9 @@
+---
+source: crates/vr-ide/src/remote_explorer_tests.rs
+expression: shown
+---
+▾ ws                         │
+    bad?name                 │
+    evil^[[2Jx               │
+    rtl<U+202E>txt.exe       │
+                             │

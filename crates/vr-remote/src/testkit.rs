@@ -133,6 +133,17 @@ pub fn remote_with(
     path_prefix: Option<&Path>,
     opts: SessionOptions,
 ) -> (Remote, ServerHandle) {
+    remote_with_info(dir, path_prefix, opts, |_| {})
+}
+
+/// Like [`remote_with`], with the host facts the client saw in the handshake edited by `edit`
+/// (a host without git, say), since the in-process server reads the test process's own `PATH`.
+pub fn remote_with_info(
+    dir: &Path,
+    path_prefix: Option<&Path>,
+    opts: SessionOptions,
+    edit: impl FnOnce(&mut crate::remote::HostInfo),
+) -> (Remote, ServerHandle) {
     // The server refuses an install dir others can write; a test umask may have made it so.
     std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
         .expect("install dir mode");
@@ -163,7 +174,10 @@ pub fn remote_with(
     let (sr, sw) = (server_side.try_clone().expect("clone"), server_side);
     let server = thread::spawn(move || vr_server::serve(sr, sw, serve_opts));
 
-    let remote = Remote::start(transport, opts).expect("in-process helper handshake");
+    let (session, mut info) =
+        crate::session::Session::start(transport, opts).expect("in-process helper handshake");
+    edit(&mut info);
+    let remote = Remote::new(session, info);
     (
         remote,
         ServerHandle {

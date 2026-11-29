@@ -74,7 +74,17 @@ mod mode_tests;
 #[cfg(test)]
 mod nested_add_tests;
 #[cfg(test)]
+mod place_audit_tests;
+#[cfg(test)]
 mod place_tests;
+#[cfg(test)]
+mod remote_explorer_tests;
+#[cfg(test)]
+mod remote_git_tests;
+#[cfg(test)]
+mod remote_search_tests;
+#[cfg(test)]
+mod remote_terminal_tests;
 #[cfg(test)]
 mod search_tests;
 #[cfg(test)]

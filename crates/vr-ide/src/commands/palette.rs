@@ -451,14 +451,25 @@ fn file_items(app: &App, query: &str) -> Vec<PaletteItem> {
             let text = rel.to_string_lossy().into_owned();
             let base_start = text.rfind('/').map_or(0, |b| b + 1);
             let offset = text[..base_start].chars().count();
+            // A name from a server may hold control or direction characters (SEC-R10): shown
+            // made visible, without match marks (their offsets no longer fit).
+            let unsafe_name = text.chars().any(crate::ui::safe_text::is_unsafe_char);
+            let show = |s: &str| {
+                if unsafe_name {
+                    crate::ui::safe_text::sanitize(s)
+                } else {
+                    s.to_string()
+                }
+            };
             PaletteItem {
                 name: "",
-                title: text[base_start..].to_string(),
-                detail: text[..base_start].trim_end_matches('/').to_string(),
+                title: show(&text[base_start..]),
+                detail: show(text[..base_start].trim_end_matches('/')),
                 path: Some(rel),
                 keys: String::new(),
                 hits: hits
                     .into_iter()
+                    .filter(|_| !unsafe_name)
                     .map(|h| h as usize)
                     .filter(|&h| h >= offset)
                     .map(|h| h - offset)
