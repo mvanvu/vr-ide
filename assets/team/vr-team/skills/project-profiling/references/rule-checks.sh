@@ -14,10 +14,10 @@
 #   flutter-overflow <log>  COMPACT-6 "overflowed" in saved flutter test / run output
 #   ai-look [dir...]        REAL-2/4  placeholder copy (lorem ipsum, John Doe, Acme) and gradient text (candidates)
 #   all [base]              every check above except flutter-overflow
-#   staged-media            BASE-7    images or video staged under .ai-dev-team/ (they must stay git-ignored), and staged
+#   staged-media            BASE-7    images or video staged under .vr-team/ (they must stay git-ignored), and staged
 #                                     media over ~200 KB elsewhere (a kept mockup);
 #                                     run before every commit that includes team files
-#   tracked-media           BASE-7    images or video already tracked under .ai-dev-team/ (committed by an older
+#   tracked-media           BASE-7    images or video already tracked under .vr-team/ (committed by an older
 #                                     ignore file); `--fix` removes them from the index, the files stay on disk
 #   env-drift [file]        not a check: keys of the example env file (.env.example, .env.dist, .env.sample)
 #                           missing from .env (or [file]), keys only .env has, and non-secret keys whose value
@@ -25,10 +25,10 @@
 #                           key names, never values
 #   build-id                not a check: prints one id of the working tree (HEAD + uncommitted changes +
 #                           untracked files), equal for every agent on the same tree; screenshots record it
-#   stray-team-files        not a check: team or third-party skill files left outside .ai-dev-team/ (.superpowers/,
+#   stray-team-files        not a check: team or third-party skill files left outside .vr-team/ (.superpowers/,
 #                           _workspace*/, .claude/team/, mockup folders in the source tree); move them to $TEAM_WS
 #   task-base <id>          not a check: records the tree as it is now (tracked + untracked, ignored files and
-#                           .ai-dev-team/ left out) as the start of task <id>, in .ai-dev-team/workspace/.task-base/;
+#                           .vr-team/ left out) as the start of task <id>, in .vr-team/workspace/.task-base/;
 #                           uses a copy of the index, so the real index and the working tree are untouched
 #   task-diff <id> [git diff options] [-- paths]
 #   agent-context [project dir] [minutes]
@@ -47,7 +47,7 @@
 #                           BASE-25: meta tests (test files that walk or glob the source tree, or are named like
 #                           *guard*, *no_raw*, *lint*_test*, *convention*) that no line of the profile's
 #                           "## Guard map" or guard command names by path or basename; profile defaults to
-#                           $TEAM_STATE/project-profile.md, else .ai-dev-team/project-profile.md
+#                           $TEAM_STATE/project-profile.md, else .vr-team/project-profile.md
 #   guard-line <notes> [profile]
 #                           BASE-25: the task notes quote every part (split at && || ;) of the profile's guard
 #                           command as written (a Commands row whose first cell starts with "guard", or a "guard:"
@@ -66,9 +66,15 @@
 #                           missing from the worktree's HEAD, oldest first with their commit dates; empty means the
 #                           worktree starts on (or already merged) the current main branch; read only
 #   worktree-team-files <worktree> [base ref]
-#                           BASE (verdict gate 28): files under .ai-dev-team/ that the worktree's branch changed since
+#                           BASE (verdict gate 28): files under .vr-team/ (and the old .ai-dev-team/) that the branch changed since
 #                           its merge-base with the base (default: the main tree's HEAD), plus uncommitted or untracked
 #                           (not ignored) ones in the worktree; empty means no team file rides on the branch; read only
+#   migrate-state [repo]    not a check (D110): renames the old state folder .ai-dev-team/ to .vr-team/ when only the
+#                           old one exists (git mv when it holds tracked files, else mv; ignored files such as
+#                           local.md move with it) and prints one line for the user; prints nothing when there is
+#                           no old folder; exits 1 without moving anything when both exist or the old one is a link
+#                           or a file (the leader asks the user, never merges; with both it lists the old folder's files), 2 when
+#                           tracked files under the old folder are deleted on disk (named) or the move itself failed
 #   review-coverage <id> <review file>
 #                           BASE (verdict gate): changed files of task <id> that the review's "## Files read" table
 #                           does not mark read (rows marked part or grep only do not count)
@@ -82,7 +88,7 @@
 set -u
 
 SRC_EXT=(--include='*.ts' --include='*.tsx' --include='*.js' --include='*.jsx' --include='*.vue' --include='*.mjs')
-SKIP_DIRS=(--exclude-dir=node_modules --exclude-dir=dist --exclude-dir=build --exclude-dir=.git --exclude-dir=coverage --exclude-dir=.ai-dev-team)
+SKIP_DIRS=(--exclude-dir=node_modules --exclude-dir=dist --exclude-dir=build --exclude-dir=.git --exclude-dir=coverage --exclude-dir=.vr-team)
 
 # Prints grep hits prefixed with the rule ID; returns 1 when there were any.
 report() {
@@ -95,12 +101,12 @@ report() {
 }
 
 feature_dirs() {
-  find . \( -name node_modules -o -name .git -o -name dist -o -name build -o -name .ai-dev-team \) -prune -o \
+  find . \( -name node_modules -o -name .git -o -name dist -o -name build -o -name .vr-team \) -prune -o \
     -type d \( -path '*/src/features' -o -path '*/src/pages' \) -print
 }
 
 source_dirs() {
-  find . \( -name node_modules -o -name .git -o -name dist -o -name build -o -name .ai-dev-team \) -prune -o \
+  find . \( -name node_modules -o -name .git -o -name dist -o -name build -o -name .vr-team \) -prune -o \
     -type d -name src -print
 }
 
@@ -230,7 +236,7 @@ sha1_stdin() {
 
 # Same tree, same id: HEAD, the diff of tracked files against it and every untracked,
 # non-ignored file (name and content, sorted). Outside git: the newest 200 file mtimes.
-# The team's own output (.ai-dev-team/, _workspace*, .claude/) is left out, so writing screenshots or
+# The team's own output (.vr-team/, _workspace*, .claude/) is left out, so writing screenshots or
 # notes does not change the id of the code under test.
 build_id() {
   local top
@@ -240,12 +246,12 @@ build_id() {
       local listed=(--others)
       if git rev-parse --verify --quiet HEAD >/dev/null; then
         git rev-parse HEAD
-        git -c core.quotepath=off diff --no-ext-diff --no-color --binary HEAD -- . ':(exclude)_workspace*' ':(exclude).claude' ':(exclude).ai-dev-team'
+        git -c core.quotepath=off diff --no-ext-diff --no-color --binary HEAD -- . ':(exclude)_workspace*' ':(exclude).claude' ':(exclude).vr-team'
       else
         echo "no-head"
         listed=(--cached --others)
       fi
-      git ls-files -z "${listed[@]}" --exclude-standard -- . ':(exclude)_workspace*' ':(exclude).claude' ':(exclude).ai-dev-team' | LC_ALL=C sort -z -u | while IFS= read -r -d '' f; do
+      git ls-files -z "${listed[@]}" --exclude-standard -- . ':(exclude)_workspace*' ':(exclude).claude' ':(exclude).vr-team' | LC_ALL=C sort -z -u | while IFS= read -r -d '' f; do
         printf '%s\0' "$f"
         [ -f "$f" ] && cat "$f"
         printf '\0'
@@ -254,7 +260,7 @@ build_id() {
   else
     local fmt=(-f '%m %N')
     if stat -c '%Y %n' . >/dev/null 2>&1; then fmt=(-c '%Y %n'); fi
-    find . \( -name node_modules -o -name .git -o -name '_workspace*' -o -name .claude -o -name .ai-dev-team \) -prune -o -type f -print0 \
+    find . \( -name node_modules -o -name .git -o -name '_workspace*' -o -name .claude -o -name .vr-team \) -prune -o -type f -print0 \
       | xargs -0 stat "${fmt[@]}" 2>/dev/null | LC_ALL=C sort -k1,1nr -k2 | head -n 200 | sha1_stdin
   fi
 }
@@ -264,22 +270,22 @@ check="${1:-}"
 check_staged_media() {
   git rev-parse --git-dir >/dev/null 2>&1 || { echo "BASE-7 ok (not a git repository)"; return 0; }
   local hits
-  hits=$(git diff --cached --name-only --diff-filter=AM -- .ai-dev-team \
-    | grep -iE '\.(png|jpe?g|webp|gif|mp4|webm)$' | sed 's|$|: staged image or video (git rm --cached it, fix .ai-dev-team/.gitignore)|')
+  hits=$(git diff --cached --name-only --diff-filter=AM -- .vr-team \
+    | grep -iE '\.(png|jpe?g|webp|gif|mp4|webm)$' | sed 's|$|: staged image or video (git rm --cached it, fix .vr-team/.gitignore)|')
   # Elsewhere (a kept mockup, sample data), staged images and video over ~200 KB are reported for recompression.
   local f size big=""
   while IFS= read -r f; do
     [ -f "$f" ] || continue
     size=$(wc -c < "$f" | tr -d ' ')
-    [ "$size" -gt 204800 ] && big="${big}${f}: staged media of $((size / 1024)) KB outside .ai-dev-team (recompress to about 150 KB or reference an existing image)"$'\n'
-  done < <(git diff --cached --name-only --diff-filter=AM | grep -v '^\.ai-dev-team/' | grep -iE '\.(png|jpe?g|webp|gif|mp4|webm)$' || true)
+    [ "$size" -gt 204800 ] && big="${big}${f}: staged media of $((size / 1024)) KB outside .vr-team (recompress to about 150 KB or reference an existing image)"$'\n'
+  done < <(git diff --cached --name-only --diff-filter=AM | grep -v '^\.vr-team/' | grep -iE '\.(png|jpe?g|webp|gif|mp4|webm)$' || true)
   report BASE-7 "$(printf '%s\n%s' "$hits" "$big" | sed '/^$/d')"
 }
 
 check_tracked_media() {
   git rev-parse --git-dir >/dev/null 2>&1 || { echo "BASE-7 ok (not a git repository)"; return 0; }
   local hits
-  hits=$(git ls-files -- .ai-dev-team | grep -iE '\.(png|jpe?g|webp|gif|mp4|webm)$' || true)
+  hits=$(git ls-files -- .vr-team | grep -iE '\.(png|jpe?g|webp|gif|mp4|webm)$' || true)
   if [ -n "$hits" ] && [ "${1:-}" = "--fix" ]; then
     printf '%s\n' "$hits" | tr '\n' '\0' | xargs -0 git rm --cached -q --
     echo "BASE-7 fixed: $(printf '%s\n' "$hits" | wc -l | tr -d ' ') image/video file(s) removed from the index (kept on disk); commit the removal"
@@ -315,7 +321,7 @@ stray_team_files() {
   for d in _workspace_*; do [ -e "$d" ] && hits="$hits$d/: move to \$TEAM_STATE"$'\n'; done
   # Mockup code inside a source tree (lib/mockup*, src/mockup*, apps/*/lib/mockup*): stage-1 drafts belong in $TEAM_WS/mockups.
   while IFS= read -r d; do [ -n "$d" ] && hits="$hits$d: mockup code in the source tree (DESIGN-14)"$'\n'; done \
-    < <(find . -path ./node_modules -prune -o -path ./.git -prune -o -path ./.ai-dev-team -prune -o -type d \
+    < <(find . -path ./node_modules -prune -o -path ./.git -prune -o -path ./.vr-team -prune -o -type d \
         \( -path '*/lib/mockup*' -o -path '*/src/mockup*' \) -print 2>/dev/null | head -20)
   if [ -z "$hits" ]; then echo "stray-team-files ok"; return 0; fi
   printf '%s' "$hits" | sed '/^$/d; s|^|stray-team-files |'
@@ -323,20 +329,20 @@ stray_team_files() {
 }
 
 task_tree() {
-  # Writes the current tree (tracked + untracked, ignored files and .ai-dev-team/ excluded) to the object store
+  # Writes the current tree (tracked + untracked, ignored files and .vr-team/ excluded) to the object store
   # through a copy of the index, and prints its id. The real index and the working tree are not changed.
   local idx tmp tree
   idx=$(git rev-parse --git-path index)
   tmp=$(mktemp "${TMPDIR:-/tmp}/ai-dev-team-index.XXXXXX") || return 2
   if [ -f "$idx" ]; then cp "$idx" "$tmp"; else rm -f "$tmp"; fi
-  GIT_INDEX_FILE="$tmp" git add -A -- . ':(exclude).ai-dev-team' >/dev/null 2>&1
+  GIT_INDEX_FILE="$tmp" git add -A -- . ':(exclude).vr-team' >/dev/null 2>&1
   tree=$(GIT_INDEX_FILE="$tmp" git write-tree)
   rm -f "$tmp"
   echo "$tree"
 }
 
 task_base() {
-  local id="${1:-}" dir=.ai-dev-team/workspace/.task-base tree
+  local id="${1:-}" dir=.vr-team/workspace/.task-base tree
   [ -n "$id" ] || { echo "usage: $0 task-base <task id>" >&2; return 64; }
   git rev-parse --git-dir >/dev/null 2>&1 || { echo "task-base n-a: not a git repository"; return 0; }
   mkdir -p "$dir"
@@ -380,7 +386,7 @@ PY
 }
 
 task_diff() {
-  local id="${1:-}" dir=.ai-dev-team/workspace/.task-base base
+  local id="${1:-}" dir=.vr-team/workspace/.task-base base
   [ -n "$id" ] || { echo "usage: $0 task-diff <task id> [git diff options] [-- paths]" >&2; return 64; }
   shift
   base=$(cat "$dir/$id" 2>/dev/null) || { echo "task-diff: no base for $id; the leader records it with task-base when the task starts" >&2; return 64; }
@@ -390,15 +396,15 @@ task_diff() {
 related_tests() {
   local files f stem tests
   if [ "${1:-}" = "--" ]; then shift; files=$(printf '%s\n' "$@")
-  elif [ -n "${1:-}" ] && [ -f ".ai-dev-team/workspace/.task-base/$1" ]; then files=$(task_diff "$1" --name-only) || return 64
+  elif [ -n "${1:-}" ] && [ -f ".vr-team/workspace/.task-base/$1" ]; then files=$(task_diff "$1" --name-only) || return 64
   elif [ -n "${1:-}" ]; then
     git rev-parse --git-dir >/dev/null 2>&1 || { echo "related-tests: not a git repository and no task base for $1" >&2; return 64; }
     # On stderr: written before the sorted list, and the list on stdout stays file paths only.
     echo "related-tests: no task base for $1 — using uncommitted changes against HEAD" >&2
-    files=$( { git diff --name-only HEAD 2>/dev/null; git ls-files --others --exclude-standard; } | grep -v '^\.ai-dev-team/' | sort -u)
+    files=$( { git diff --name-only HEAD 2>/dev/null; git ls-files --others --exclude-standard; } | grep -v '^\.vr-team/' | sort -u)
   else echo "usage: $0 related-tests <task id> | -- <files...>" >&2; return 64; fi
   tests=$( { git ls-files; git ls-files --others --exclude-standard; } 2>/dev/null |
-    grep -v '^\.ai-dev-team/' |
+    grep -v '^\.vr-team/' |
     grep -E '(^|/)(test|tests|spec|__tests__|integration_test)/|_test\.[a-z]+$|\.(test|spec)\.[a-z]+$|Test\.[a-z]+$|(^|/)test_[^/]+\.py$' |
     sort -u)
   [ -n "$tests" ] || return 0
@@ -422,10 +428,10 @@ test_files() {
     all=$( { git ls-files; git ls-files --others --exclude-standard; } 2>/dev/null)
   else
     all=$(find . \( -name node_modules -o -name vendor -o -name .git -o -name dist -o -name build -o -name coverage \
-      -o -name .dart_tool -o -name .ai-dev-team -o -name Pods \) -prune -o -type f -print 2>/dev/null | sed 's|^\./||')
+      -o -name .dart_tool -o -name .vr-team -o -name Pods \) -prune -o -type f -print 2>/dev/null | sed 's|^\./||')
   fi
   printf '%s\n' "$all" |
-    grep -vE '(^|/)(\.ai-dev-team|node_modules|vendor|dist|build|coverage|\.dart_tool|Pods)/' |
+    grep -vE '(^|/)(\.vr-team|node_modules|vendor|dist|build|coverage|\.dart_tool|Pods)/' |
     grep -E '(^|/)(test|tests|spec|__tests__|integration_test)/|_test\.[a-z]+$|\.(test|spec)\.[a-z]+$|Test\.[a-z]+$|(^|/)test_[^/]+\.py$' |
     sort -u
 }
@@ -436,7 +442,7 @@ guard_coverage() {
   local profile="${1:-}" text tests t base hits="" count=0 total=0
   if [ -z "$profile" ]; then
     if [ -n "${TEAM_STATE:-}" ] && [ -f "$TEAM_STATE/project-profile.md" ]; then profile="$TEAM_STATE/project-profile.md"
-    else profile=.ai-dev-team/project-profile.md; fi
+    else profile=.vr-team/project-profile.md; fi
   fi
   [ -f "$profile" ] || { echo "usage: $0 guard-coverage [profile]  (no profile at $profile)" >&2; return 64; }
   # Guard text: the "## Guard map" section, a front-matter "guard:" line and Commands rows whose purpose starts with guard.
@@ -475,7 +481,7 @@ guard_line() {
   local notes="${1:-}" profile="${2:-}" cmds c part missing
   if [ -z "$profile" ]; then
     if [ -n "${TEAM_STATE:-}" ] && [ -f "$TEAM_STATE/project-profile.md" ]; then profile="$TEAM_STATE/project-profile.md"
-    else profile=.ai-dev-team/project-profile.md; fi
+    else profile=.vr-team/project-profile.md; fi
   fi
   [ -f "$notes" ] && [ -f "$profile" ] || { echo "usage: $0 guard-line <notes> [profile]" >&2; return 64; }
   cmds=$(awk -F'`' '
@@ -656,7 +662,8 @@ worktree_base() {
 worktree_team_files() {
   # Verdict gate 28, read only: team files (task notes, capabilities.md) belong to the main tree; one committed or
   # left in a worktree collides with the main tree's copy when the branches are merged either way.
-  local wt="${1:-}" base="${2:-}" main label committed working all
+  # The old state folder name (D110) is checked too: a branch made before the rename can still carry files there.
+  local wt="${1:-}" base="${2:-}" main label committed working all legacy=.ai-dev-team
   [ -n "$wt" ] && git -C "$wt" rev-parse --git-dir >/dev/null 2>&1 ||
     { echo "usage: $0 worktree-team-files <worktree> [base ref]" >&2; return 64; }
   if [ -z "$base" ]; then
@@ -668,9 +675,9 @@ worktree_team_files() {
     base=$(git -C "$wt" rev-parse --verify "$base^{commit}" 2>/dev/null) ||
       { echo "usage: $0 worktree-team-files <worktree> [base ref]: unknown ref $label" >&2; return 64; }
   fi
-  committed=$(git -C "$wt" diff --name-only "$(git -C "$wt" merge-base HEAD "$base")" HEAD -- .ai-dev-team |
+  committed=$(git -C "$wt" diff --name-only "$(git -C "$wt" merge-base HEAD "$base")" HEAD -- .vr-team "$legacy" |
     sed 's/^/  committed  /')
-  working=$(git -C "$wt" status --porcelain --untracked-files=all -- .ai-dev-team | sed 's/^\(..\) /  working \1 /')
+  working=$(git -C "$wt" status --porcelain --untracked-files=all -- .vr-team "$legacy" | sed 's/^\(..\) /  working \1 /')
   all=$(printf '%s\n%s\n' "$committed" "$working" | sed '/^$/d')
   if [ -z "$all" ]; then
     echo "BASE worktree-team-files $wt: no team file on the branch (vs $label) — ok"
@@ -679,6 +686,49 @@ worktree_team_files() {
   echo "BASE worktree-team-files $wt: team files on the branch (vs $label) — move them to the main tree, then reset them here:"
   printf '%s\n' "$all"
   return 1
+}
+
+migrate_state() {
+  # D110: the team state folder was renamed from .ai-dev-team/ to .vr-team/. Runs before the resolve snippet
+  # creates .vr-team/, so an old folder is renamed whole (local.md and other ignored files go with it) and two
+  # folders are never merged: when both exist the leader stops and asks the user which one to keep.
+  local repo="${1:-.}" old=.ai-dev-team new=.vr-team tracked deleted
+  [ -d "$repo" ] || { echo "usage: $0 migrate-state [repo]: no such directory $repo" >&2; return 64; }
+  if [ ! -e "$repo/$old" ] && [ ! -L "$repo/$old" ]; then
+    return 0
+  fi
+  if [ -L "$repo/$old" ] || [ ! -d "$repo/$old" ]; then
+    echo "migrate-state $repo: $old is not a plain directory (a link or a file); ask the user, nothing was moved" >&2
+    return 1
+  fi
+  if [ -e "$repo/$new" ] || [ -L "$repo/$new" ]; then
+    # After a migration the old folder usually comes back only through a stale path (a profile command, a config
+    # line, an old note); naming its files lets the user see that and decide. Never merged here.
+    echo "migrate-state $repo: both $old/ and $new/ exist; ask the user which one to keep, nothing was moved or merged" >&2
+    echo "  files in $old/ (often recreated by a stale $old/ path; find it with: git -C '$repo' grep -n -F '$old/'):" >&2
+    (cd "$repo" && find "$old" -type f 2>/dev/null | LC_ALL=C sort | head -n 20 | sed 's/^/    /') >&2
+    [ "$(cd "$repo" && find "$old" -type f 2>/dev/null | wc -l | tr -d ' ')" -gt 20 ] && echo "    ..." >&2
+    return 1
+  fi
+  tracked=$(git -C "$repo" ls-files -- "$old" 2>/dev/null | wc -l | tr -d ' ')
+  if [ "${tracked:-0}" -gt 0 ]; then
+    # git mv refuses a tracked file already gone from disk ("bad source"); name them instead of a bare failure.
+    deleted=$(git -C "$repo" ls-files --deleted -- "$old" 2>/dev/null)
+    if [ -n "$deleted" ]; then
+      echo "migrate-state $repo: tracked files under $old/ are deleted on disk but not in git; nothing was moved:" >&2
+      printf '%s\n' "$deleted" | head -n 20 | sed 's/^/    /' >&2
+      echo "  ask the user to commit those deletions (git rm --cached <file>) or restore the files, then start again" >&2
+      return 2
+    fi
+    # git mv renames the directory on disk as a whole, so untracked and ignored files move with the tracked ones.
+    git -C "$repo" mv -- "$old" "$new" ||
+      { echo "migrate-state $repo: git mv $old $new failed; ask the user, nothing else was moved" >&2; return 2; }
+    echo "moved $old/ to $new/ in $repo (git mv, $tracked tracked files staged as renames; untracked and ignored files moved with them)"
+  else
+    mv -- "$repo/$old" "$repo/$new" ||
+      { echo "migrate-state $repo: mv $old $new failed; ask the user" >&2; return 2; }
+    echo "moved $old/ to $new/ in $repo (mv, no tracked files)"
+  fi
 }
 
 review_coverage() {
@@ -779,6 +829,7 @@ case "$check" in
   disk) disk_check ${@+"$@"} ;;
   worktree-base) worktree_base ${@+"$@"} ;;
   worktree-team-files) worktree_team_files ${@+"$@"} ;;
+  migrate-state) migrate_state ${@+"$@"} ;;
   all)
     status=0
     check_arch || status=1

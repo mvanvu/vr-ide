@@ -2,7 +2,7 @@
 
 During a dev-team run the main session is the leader: it plans, briefs and talks to the user, while agents
 change the project's files. This hook denies a leader tool call that would change a project file (or a file in another git repository) outside
-`.ai-dev-team/` and `.claude/`, or stage a whole folder, or `cd` outside a subshell. Agent calls (the input carries `agent_id`) may edit
+`.vr-team/` and `.claude/`, or stage a whole folder, or `cd` outside a subshell. Agent calls (the input carries `agent_id`) may edit
 files, but commands that discard or move other people's work on the shared tree, kill processes by name or
 detach a process from the harness are denied for everyone, a leader spawn of a team agent without an explicit `model` is denied, as are shell writes into the team files that still
 expand a backtick. Agents may not write project files through inline node / python scripts or run `sed -i` over
@@ -17,7 +17,7 @@ project files directly and the Stop watchdog check is skipped. Only the user's p
 marker); `hotfix off` / `hotfix done` / `end hotfix`, a typed `/vr-team:dev-team`, or 6 hours without a hotfix prompt end it.
 The marker and the leader cache live in this user's private 0700 directory (XDG_RUNTIME_DIR, else the state dir).
 
-Turned off for one machine by the user with `leader_guard: off` in `.ai-dev-team/local.md`. No tool call may add or change
+Turned off for one machine by the user with `leader_guard: off` in `.vr-team/local.md`. No tool call may add or change
 a `leader_guard` line, and local.md is changed only with Edit / Write, whose result the guard reads. The monitor checks
 (git only to read, no write into a `.git` path or local.md) run before that switch and before the run root is known, so
 neither a guard turned off nor a call made outside the run root lets a monitor past them.
@@ -34,7 +34,7 @@ import sys
 import tempfile
 import time
 
-ALLOWED_DIRS = ('.ai-dev-team', '.claude')
+ALLOWED_DIRS = ('.vr-team', '.claude')
 BASH_WRITES = re.compile(
     r"\bsed\s+(-[a-zA-Z]*\s+)*-i|\bperl\s+(-[a-zA-Z]*\s+)*-[a-zA-Z]*i|\bgit\s+(checkout\s+--|restore\s+(?!--staged)|stash\b|apply\b)"
 )
@@ -75,7 +75,7 @@ SHARED_REASON = (
     "this denial stop that step and report it; never reach the same effect with another command such as "
     "`git update-index` (BASE-34)."
 )
-TEAM_WRITE = re.compile(r"(>>?|\btee\b)[^;&|\n]*(\.ai-dev-team|TEAM_WS|TEAM_STATE)|\.ai-dev-team[^;&|\n]*&&[^;|\n]*(>>?|\btee\b)")
+TEAM_WRITE = re.compile(r"(>>?|\btee\b)[^;&|\n]*(\.vr-team|TEAM_WS|TEAM_STATE)|\.vr-team[^;&|\n]*&&[^;|\n]*(>>?|\btee\b)")
 QUOTED_HEREDOC = re.compile(r"<<-?\s*(['\"])(\w+)\1.*?\n\2[ \t]*(\n|$)", re.S)
 SINGLE_QUOTED = re.compile(r"'[^']*'")
 SUBST_REASON = (
@@ -110,8 +110,8 @@ TEAM_BIN = os.path.join(PLUGIN_ROOT, 'skills', 'project-profiling', 'references'
 REASON = (
     "vr-team guard: during a dev-team run the leader does not change project files "
     "(dev-team SKILL, first paragraph). Make it a board task for a developer, or a one-line text fix with Edit "
-    "on a .md file. Files under .ai-dev-team/ and .claude/ stay writable. Only the user turns this off "
-    "(`leader_guard: off` in .ai-dev-team/local.md), or allows direct edits for this session by asking for a "
+    "on a .md file. Files under .vr-team/ and .claude/ stay writable. Only the user turns this off "
+    "(`leader_guard: off` in .vr-team/local.md), or allows direct edits for this session by asking for a "
     "hotfix (a prompt with the word `hotfix`; `hotfix off` ends it) - tell the user, never write the marker yourself. "
     f"Loaded vr-team copy: TEAM_BIN={TEAM_BIN} - use it in every brief; if the board notes hold another TEAM_BIN, "
     "load /vr-team:dev-team again (Phase 0 step 4) instead of searching the disk."
@@ -121,7 +121,7 @@ REASON = (
 def find_root(start):
     path = os.path.abspath(start or os.getcwd())
     while True:
-        if os.path.isfile(os.path.join(path, '.ai-dev-team', 'workspace', '02_tasks.md')):
+        if os.path.isfile(os.path.join(path, '.vr-team', 'workspace', '02_tasks.md')):
             return path
         parent = os.path.dirname(path)
         if parent == path:
@@ -156,7 +156,7 @@ def find_run_root(data):
 
 def guard_off(root):
     try:
-        with open(os.path.join(root, '.ai-dev-team', 'local.md'), encoding='utf-8') as fh:
+        with open(os.path.join(root, '.vr-team', 'local.md'), encoding='utf-8') as fh:
             return re.search(r'^leader_guard:\s*off\b', fh.read(), re.M) is not None
     except OSError:
         return False
@@ -362,7 +362,7 @@ EDIT_TOOLS = ('Edit', 'Write', 'MultiEdit', 'NotebookEdit')
 GUARD_LINE = re.compile(r'^[ \t]*leader_guard\b.*$', re.M)
 GUARD_LINE_REASON = (
     "vr-team guard: only the user turns the guard off — no tool call adds or changes a `leader_guard` line, and "
-    "`.ai-dev-team/local.md` is changed only with Edit or Write (never a Bash redirect, tee, cp, mv or sed -i), so "
+    "`.vr-team/local.md` is changed only with Edit or Write (never a Bash redirect, tee, cp, mv or sed -i), so "
     "the guard can read the change. Ask the user if the guard is in the way.")
 
 
@@ -805,7 +805,7 @@ def cd_denied(data):
 
 def bash_denied(data):
     command = (data.get('tool_input') or {}).get('command') or ''
-    if '.ai-dev-team' in command:
+    if '.vr-team' in command:
         return False
     if BASH_WRITES.search(command):
         return True
@@ -827,15 +827,15 @@ PY_RECEIVER = r"((?:pathlib\.)?Path\([^()]*\)|[A-Za-z_][\w.]*)"
 PY_METHOD_WRITE = re.compile(PY_RECEIVER + r"\.(?:write_text|write_bytes)\(")
 PY_METHOD_OPEN = re.compile(PY_RECEIVER + r"\.open\(\s*(?:mode\s*=\s*)?['\"](?P<mode>[rwaxbt+]+)['\"]")
 PY_ANY_METHOD_WRITE = re.compile(r"\.(write_text|write_bytes)\(")
-SCRATCH_PATH = re.compile(r"\.ai-dev-team/|\.ai-dev-team['\"]|TEAM_WS|TEAM_STATE|['\"/]tmp/|^['\"]?/tmp/")
+SCRATCH_PATH = re.compile(r"\.vr-team/|\.vr-team['\"]|TEAM_WS|TEAM_STATE|['\"/]tmp/|^['\"]?/tmp/")
 WRITE_REASON = (
     "vr-team guard (COST-8): an inline node or python script that writes project files, or `sed -i` over several "
     "project files, is not allowed. Use the Edit tool (all changes to one file in one pass), `perl -pi -e` for one "
     "substitution across many files, or `git apply` with a unified diff; `sed -i` on one file, or on files under /tmp/ "
     "(the session scratchpad) or a qa-artifacts/ folder, stays allowed; a script only for real logic, saved as a file "
-    "under $TEAM_WS. Inline scripts may write only under .ai-dev-team/, $TEAM_WS, $TEAM_STATE or /tmp/.")
+    "under $TEAM_WS. Inline scripts may write only under .vr-team/, $TEAM_WS, $TEAM_STATE or /tmp/.")
 # Where a fanned-out `sed -i` may write: scratch, not project files (the scratchpad lives under /tmp).
-QA_ARTIFACTS = re.compile(r"(?:\A|/)\.ai-dev-team/workspace/qa-artifacts(?:/|\Z)")
+QA_ARTIFACTS = re.compile(r"(?:\A|/)\.vr-team/workspace/qa-artifacts(?:/|\Z)")
 TMPDIR_REF = re.compile(r"\$\{?TMPDIR\}?")
 TMPDIR_SET = re.compile(r"(?:\A|[\s;&|(])(?:export\s+|env\s+)?TMPDIR=")
 
@@ -1177,7 +1177,7 @@ def monitor_write_denied(data, root):
     if not target:
         return False
     target = os.path.abspath(os.path.join(data.get('cwd') or root, target))
-    return inside(target, root) and os.path.relpath(target, root).split(os.sep, 1)[0] != '.ai-dev-team'
+    return inside(target, root) and os.path.relpath(target, root).split(os.sep, 1)[0] != '.vr-team'
 
 
 MONITOR_WRITE_REASON = (
@@ -1731,7 +1731,7 @@ def checkpoint_armed(transcript):
 MONITOR_DUE = 40 * 60
 MONITOR_SCAN_REASON = (
     "vr-team guard (vr-team:monitor skill, Leader procedure, Cadence): `monitor: on` in "
-    ".ai-dev-team/local.md, agents are running and no monitor scan has started for over 40 minutes. Before ending "
+    ".vr-team/local.md, agents are running and no monitor scan has started for over 40 minutes. Before ending "
     "the turn spawn `vr-team:monitor` with model `sonnet`, mode `scan`, in the background (brief: the four team "
     "paths, repo root, rules_src, this transcript path, \"report findings per references/monitor-checks.md §2\"), "
     "and write `monitor-last: <HH:MM> (<n> findings)` in the board notes when it reports.")
@@ -1739,7 +1739,7 @@ MONITOR_SCAN_REASON = (
 
 def monitor_on(root):
     try:
-        with open(os.path.join(root, '.ai-dev-team', 'local.md'), encoding='utf-8') as fh:
+        with open(os.path.join(root, '.vr-team', 'local.md'), encoding='utf-8') as fh:
             return re.search(r'^monitor:\s*on\b', fh.read(), re.M) is not None
     except OSError:
         return False
