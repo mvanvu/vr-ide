@@ -230,6 +230,10 @@ impl AsFd for TeamLock {
     }
 }
 
+/// Tests: this thread's lock-wait seam, read and set so a check thread can take it along.
+#[cfg(test)]
+pub(crate) use tests::seam::{lock_wait as seam_lock_wait, set_lock_wait as seam_set_lock_wait};
+
 fn lock_wait() -> std::time::Duration {
     #[cfg(test)]
     if let Some(w) = tests::seam::lock_wait() {
