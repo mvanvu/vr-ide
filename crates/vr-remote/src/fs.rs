@@ -353,6 +353,27 @@ impl Shared {
         lock(&self.docs).get(p).cloned()
     }
 
+    /// After a successful rename or move: the entries of `from` and of every path below it
+    /// follow to `to` (whole components, so `/a/b` never matches `/a/bc`). What `to` and below
+    /// held before is gone with the replaced files. A rename onto its own path keeps all.
+    fn move_docs(&self, from: &Path, to: &Path) {
+        if from == to {
+            return;
+        }
+        let mut docs = lock(&self.docs);
+        docs.retain(|p, _| !p.starts_with(to));
+        let moved: Vec<PathBuf> = docs
+            .keys()
+            .filter(|p| p.starts_with(from))
+            .cloned()
+            .collect();
+        for p in moved {
+            if let (Some(meta), Ok(rest)) = (docs.remove(&p), p.strip_prefix(from)) {
+                docs.insert(to.join(rest), meta);
+            }
+        }
+    }
+
     fn set_token(&self, p: &Path, token: Option<Token>, max_highlight: Option<u64>) {
         let mut docs = lock(&self.docs);
         let e = docs.entry(p.to_path_buf()).or_insert(DocMeta {
@@ -1277,7 +1298,9 @@ impl WorkspaceFs for RemoteFs {
             },
             from,
             to,
-        )
+        )?;
+        self.sh.move_docs(from, to);
+        Ok(())
     }
 
     fn copy(&self, from: &Path, to: &Path) -> Result<(), FsOpError> {
