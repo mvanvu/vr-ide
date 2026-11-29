@@ -1757,6 +1757,24 @@ with tempfile.TemporaryDirectory() as tmp:
         ("cd $TEAM_WS && ls", False, "cd $TEAM_WS"),
     ]:
         expect_hook(dict(dev, tool_name="Bash", tool_input={"command": cmd}), denied, "run: agent " + label, cfgenv)
+    for cmd, label in [
+        ("TEAM_BIN=.\\claude; cp x $TEAM_BIN/settings.loc\\al.json", "TEAM_BIN assigned to .\\claude"),
+        ("export TEAM_BIN=$(printf .cla%sde ude); cp x $TEAM_BIN/s.json", "export TEAM_BIN from a substitution"),
+        ("TEAM_BIN=$(printf x) cp x y", "TEAM_BIN from a substitution, one command"),
+        ("env TEAM_WS=$HOME/.c cp x y", "env TEAM_WS="),
+        ("declare -x TEAM_STATE=$X; cp x $TEAM_STATE/a", "declare TEAM_STATE"),
+        ("typeset TEAM_BIN=a$Y", "typeset"),
+        ("readonly TEAM_BIN=`pwd`", "readonly"),
+        ("read TEAM_BIN", "read TEAM_BIN"),
+        ("unset TEAM_BIN", "unset TEAM_BIN"),
+        ("export CLAUDE_CONFIG_DIR=/tmp/x", "export CLAUDE_CONFIG_DIR"),
+        (f"export TEAM_BIN={cfg}; cp x $TEAM_BIN", "TEAM_BIN literal pointing at the config dir"),
+        ("cp x .cl\\audeX/../.claude/settings.json", "backslash escape in a name"),
+        ("cp x $TEAM_BIN/settings.json", "settings name behind $TEAM_BIN"),
+    ]:
+        expect_hook(dict(dev, tool_name="Bash", tool_input={"command": cmd}), True, "run: agent " + label, cfgenv)
+    expect_hook(dict(dev, tool_name="Bash", tool_input={"command": f"export TEAM_BIN={plug} TEAM_WS={ws}; $TEAM_BIN/run-heavy.sh x"}),
+                False, "run: agent plain literal brief export", cfgenv)
     expect_hook(dict(dev, tool_name="Bash", tool_input={"command": "ls | xargs rm"}), True, "native: xargs rm", NATIVE)
     expect_hook(dict(dev, tool_name="Bash", tool_input={"command": "ls | xargs grep x"}), False, "native: xargs grep", NATIVE)
     qc_ev = dict(lead, **write(os.path.join(root, "src", "a.rs")))

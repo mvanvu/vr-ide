@@ -478,7 +478,7 @@ def _claude_dir(path):
     return False
 
 
-TEAM_VAR_WORD = re.compile(r"\$\{?TEAM_(?:WS|STATE|BIN|TOOLS)\}?(?:/[^\s$`*?\[]*)?")
+TEAM_VAR_WORD = re.compile(r"\$\{?TEAM_(?:WS|STATE|BIN|TOOLS)\}?(?:/[^\s$`*?\[\\]*)?")
 WORD = re.compile(r"[^\s;&|()<>]+")
 DEST_PROGRAMS = ('cd', 'cp', 'mv', 'rm', 'tee', 'ln', 'install', 'rsync', 'unlink', 'shred', 'rmdir')
 
@@ -501,6 +501,34 @@ def _home_word(word):
     return word
 
 
+TEAM_ASSIGN = re.compile(r"(?<![\w])(?P<name>TEAM_\w+|CLAUDE_CONFIG_DIR)\+?=(?P<value>[^\s;&|]*)")
+TEAM_UNSET = re.compile(r"\b(?:unset|read)\b[^;&|\n]*\b(?:TEAM_\w+|CLAUDE_CONFIG_DIR)\b")
+
+
+def _team_var_tampered(command):
+    """An assignment, export, declare / typeset / local / readonly / `env X=`, `read` or `unset` of a TEAM_* variable
+    or CLAUDE_CONFIG_DIR that could move what `$TEAM_*` words mean: any of CLAUDE_CONFIG_DIR, a `read` / `unset`, a
+    value that is not a plain literal (`$`, backtick, backslash, glob), or a literal inside a protected folder. A plain
+    literal path (the leader's brief line `export TEAM_BIN=<abs> ...`) stays allowed."""
+    if TEAM_UNSET.search(command):
+        return True
+    for m in TEAM_ASSIGN.finditer(command):
+        value = m.group('value').strip('"\'')
+        if m.group('name') == 'CLAUDE_CONFIG_DIR' or re.search(r"[$`\\*?\[()]", m.group('value')):
+            return True
+        word = _home_word(value)
+        if os.path.isabs(word):
+            norm = os.path.normpath(word)
+            for home in _claude_homes():
+                rel = os.path.relpath(norm, home)
+                if rel == '.' or inside(home, norm) or (not rel.startswith('..') and (
+                        rel.split('/')[0] == 'hooks' or re.fullmatch(r"settings[^/]*\.json", os.path.basename(rel)))):
+                    return True
+            if '.claude' in norm.split('/') and not ALLOWED_CLAUDE.search(norm + '/'):
+                return True
+    return False
+
+
 def _bash_names_claude(command, cwd):
     """Fail closed: the command text names a repo `.claude` folder (other than `.claude/worktrees/<id>/...`), a
     settings file name, or runs from or writes into such a folder; under ~/.claude and the config folder only
@@ -521,6 +549,9 @@ def _bash_names_claude(command, cwd):
                     raise _Protected()
                 return ' '
         return m.group(0)
+    command = re.sub(r"\\(.)", r"\1", command, flags=re.S)  # backslash escapes: `.\claude` is `.claude`
+    if _team_var_tampered(command):
+        return True
     try:
         text = ALLOWED_CLAUDE.sub(keep, command)
         text = re.sub(r"[^\s'\"`;&|()<>]+", home_word, text)
@@ -540,7 +571,8 @@ def _bash_names_claude(command, cwd):
         quoted_out = re.sub(r"\"[^\"]*\"|'[^']*'", '', word)
         return '$' in word or '`' in word or bool(re.search(r"[*?\[]", quoted_out))
     def exempt(word):
-        return bool(TEAM_VAR_WORD.fullmatch(word.strip('"\'')))
+        word = word.strip('"\'')
+        return bool(TEAM_VAR_WORD.fullmatch(word)) and not SETTINGS_NAME.search(word) and 'hooks' not in word
     for w in WORD.findall(text):
         if dynamic(w) and not exempt(w) and re.search(r"cl|\.c|sett|CLAUDE", w.replace('"', '').replace("'", "").replace('.cargo/', '/')):
             return True
