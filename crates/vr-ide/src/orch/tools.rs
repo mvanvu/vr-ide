@@ -2071,6 +2071,77 @@ impl AgentEntry {
     }
 }
 
+/// The state of one worker as the Agent view shows it (P2-13).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentState {
+    Running,
+    /// Running, with a question to the leader open.
+    Waiting,
+    Done,
+    Failed,
+    Stalled,
+}
+
+/// A bounded, display-safe copy of one worker for the UI: no handles into the run.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AgentView {
+    pub handle: String,
+    pub task_id: String,
+    pub role: &'static str,
+    pub model: String,
+    pub state: AgentState,
+    pub feed: Vec<stream::Feed>,
+    /// Set once the run reported its outcome.
+    pub cost_usd: Option<f64>,
+    pub usage: Option<stream::Usage>,
+    pub turns: u64,
+}
+
+impl AgentEntry {
+    fn view(&self, waiting: bool) -> AgentView {
+        let stalled = lock(&self.worker).stalled();
+        let run = lock(&self.run);
+        let t = &run.tracker;
+        let state = match &run.exit {
+            None if stalled => AgentState::Stalled,
+            None if waiting => AgentState::Waiting,
+            None => AgentState::Running,
+            Some(e) if e.stalled => AgentState::Stalled,
+            Some(_) => match Self::state(&run) {
+                "done" => AgentState::Done,
+                _ => AgentState::Failed,
+            },
+        };
+        AgentView {
+            handle: self.handle.clone(),
+            task_id: stream::display_line(&self.task_id, 64),
+            role: self.agent.name(),
+            model: t
+                .init
+                .as_ref()
+                .map(|i| stream::display_line(&i.model, 64))
+                .unwrap_or_default(),
+            state,
+            feed: t.feed(),
+            cost_usd: t.outcome.as_ref().map(|o| o.total_cost_usd),
+            usage: t.outcome.as_ref().map(|o| o.usage),
+            turns: t.outcome.as_ref().map_or(0, |o| o.num_turns),
+        }
+    }
+}
+
+impl ToolEnv {
+    /// Every spawned worker, oldest first, for the Agent view.
+    pub fn agent_views(&self) -> Vec<AgentView> {
+        let open = self.asks.open_for(AskTarget::Leader);
+        self.agents
+            .all()
+            .iter()
+            .map(|e| e.view(open.iter().any(|(_, s, _)| *s == e.key)))
+            .collect()
+    }
+}
+
 /// The spawned workers of one server.
 #[derive(Default)]
 struct AgentBook {

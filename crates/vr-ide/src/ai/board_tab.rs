@@ -51,6 +51,9 @@ pub struct BoardTab {
     /// What the panel showed when the view opened; any other state means a command or a click
     /// moved the panel on, and the view steps aside. `None` (tests): not anchored.
     anchor: Option<Anchor>,
+    /// The workers the orchestrator side reported (P2-13), and the Agent pane when open.
+    pub agents: Vec<crate::orch::tools::AgentView>,
+    pub agent: Option<super::agent_tab::AgentPane>,
 }
 
 /// The panel state the view sits on: the active tab and the tabs there are.
@@ -88,6 +91,8 @@ impl BoardTab {
             polled: None,
             stamp: Default::default(),
             anchor: None,
+            agents: Vec::new(),
+            agent: None,
         };
         tab.read(true);
         tab
@@ -107,6 +112,8 @@ impl BoardTab {
             polled: None,
             stamp: Default::default(),
             anchor: None,
+            agents: Vec::new(),
+            agent: None,
         }
     }
 
@@ -226,8 +233,20 @@ pub fn handle_key(app: &mut App, key: &KeyEvent) -> bool {
     if !shown(app) {
         return false;
     }
+    // The Agent pane (P2-13) takes the keys while it is open; Esc there goes back to the board.
+    if super::agent_tab::handle_key(app, key) {
+        return true;
+    }
     if key.code == KeyCode::Esc {
         close(app);
+        return true;
+    }
+    if key.code == KeyCode::Enter {
+        if !super::agent_tab::open_from_board(app) {
+            let note = app.t("orch_agent.no_agent_row");
+            app.info(note);
+        }
+        app.dirty = true;
         return true;
     }
     if let Some(tab) = &mut app.ai.board {
@@ -256,6 +275,10 @@ pub fn handle_mouse(app: &mut App, ev: &MouseEvent) -> bool {
     if matches!(ev.kind, MK::Down(_)) && ev.row == app.layout.ai.y {
         close(app);
         return false;
+    }
+    if super::agent_tab::handle_mouse(app, ev) {
+        app.dirty = true;
+        return true;
     }
     if let Some(tab) = &mut app.ai.board {
         match ev.kind {

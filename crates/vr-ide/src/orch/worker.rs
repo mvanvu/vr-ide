@@ -717,6 +717,11 @@ impl Worker {
         &self.session
     }
 
+    /// Whether the watchdog marked the child stalled (no output for the stall limit).
+    pub fn stalled(&self) -> bool {
+        self.tracker.is_stalled()
+    }
+
     /// The key of its ask and heavy budgets (see [`session_key`]).
     pub fn session_key(&self) -> &str {
         &self.key
