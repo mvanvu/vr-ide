@@ -229,3 +229,76 @@ fn remote_search_enter_on_a_hit_opens_its_file_at_the_match() {
     let path: &Path = app.active_doc().and_then(|d| d.path.as_deref()).unwrap();
     assert_eq!(path, root.join("f.txt"));
 }
+
+#[test]
+fn remote_search_a_hit_that_cannot_open_shows_its_name_sanitized() {
+    // The decoy folder has no such file locally, so the open fails and names the path.
+    let (mut app, _fx) = window(&[], &[("a\u{1b}[2Jb\u{202e}.txt", b"needle\n")]);
+    type_query(&mut app, "needle");
+    wait_done(&mut app);
+    app.handle_key(key(KeyCode::Down));
+    app.handle_key(key(KeyCode::Enter));
+    let shown = crate::slash_tests::notices(&app);
+    assert!(!shown.is_empty(), "the failed open says so");
+    assert!(
+        !shown.contains('\u{1b}') && !shown.contains('\u{202e}'),
+        "{shown:?}"
+    );
+}
+
+#[test]
+fn remote_search_a_folder_scope_with_dot_dot_is_refused() {
+    let (app, fx) = window(&[], &[]);
+    assert!(crate::commands::search::in_workspace(
+        &app,
+        &fx.local.join("sub")
+    ));
+    assert!(!crate::commands::search::in_workspace(
+        &app,
+        &fx.local.join("../x")
+    ));
+    assert!(!crate::commands::search::in_workspace(
+        &app,
+        &fx.local.join("sub/../../x")
+    ));
+}
+
+#[test]
+fn remote_search_opening_a_hit_selects_the_real_match_not_the_sanitized_width() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    std::fs::write(root.join("f.txt"), "ab needle\tend xyz\n").unwrap();
+    let install = tempfile::tempdir().unwrap();
+    let (r, _h) = vr_remote::testkit::remote(install.path());
+    let fs: std::sync::Arc<dyn WorkspaceFs> = std::sync::Arc::new(ServerFs(LocalFs::new()));
+    let (mut app, _) = test_app(&root);
+    app.become_remote(RemotePlace::new(r, fs)).unwrap();
+    // The match holds a tab, which the display filter widens to spaces.
+    type_query(&mut app, "/needle\\tend/");
+    wait_done(&mut app);
+    let m = &app.search.groups[0].matches[0];
+    assert!(m.match_range.1 - m.match_range.0 > "needle\tend".chars().count());
+    app.handle_key(key(KeyCode::Down));
+    app.handle_key(key(KeyCode::Enter));
+    let doc = app.active_doc().unwrap();
+    let sel = doc.buffer.selection().primary();
+    let text = doc
+        .buffer
+        .text()
+        .slice(sel.anchor.min(sel.head)..sel.anchor.max(sel.head));
+    assert_eq!(text.to_string(), "needle\tend");
+}
+
+#[test]
+fn remote_search_esc_cancels_a_running_remote_search() {
+    let (mut app, _fx) = window(&[], &[("a.txt", b"needle\n")]);
+    type_query(&mut app, "needle");
+    // Nothing was drained yet, so the run is still the app's running search.
+    let cancel = app.search.run.as_ref().expect("running").cancel.clone();
+    app.handle_key(key(KeyCode::Esc));
+    assert!(
+        cancel.load(std::sync::atomic::Ordering::SeqCst),
+        "Esc set the cancel flag"
+    );
+    assert!(!app.search.running());
+}

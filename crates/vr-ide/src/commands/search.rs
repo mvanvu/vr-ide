@@ -100,6 +100,9 @@ pub enum Status {
 pub struct FileGroup {
     pub path: PathBuf,
     pub matches: Vec<ProjectMatch>,
+    /// Chars each match spans in the real line, parallel to `matches`: a remote hit's
+    /// `match_range` is moved onto the sanitized text, but a selection needs the real width.
+    pub widths: Vec<usize>,
     /// The workspace root's name, when the workspace has several roots.
     pub root: Option<String>,
 }
@@ -285,10 +288,16 @@ impl std::error::Error for BeingReplaced {}
 /// Shows a failed open: the temporary replace refusal is a warning (it passes by itself),
 /// anything else an error.
 pub fn report_open_error(app: &mut App, e: &anyhow::Error) {
-    if e.is::<BeingReplaced>() {
-        app.warn(e.to_string());
+    // The text names a file of the server in a remote window (SEC-R10).
+    let text = if app.is_remote() {
+        crate::ui::safe_text::sanitize(&e.to_string())
     } else {
-        app.error(e.to_string());
+        e.to_string()
+    };
+    if e.is::<BeingReplaced>() {
+        app.warn(text);
+    } else {
+        app.error(text);
     }
 }
 
@@ -646,7 +655,10 @@ fn clear_results(app: &mut App) {
 pub(crate) fn in_workspace(app: &App, folder: &Path) -> bool {
     // A server folder is not on this disk: only the lexical check applies (the server confines the walk).
     if app.is_remote() {
-        return app.workspace.paths().iter().any(|r| folder.starts_with(r));
+        return app.workspace.paths().iter().any(|r| folder.starts_with(r))
+            && !folder
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir));
     }
     let Ok(canon) = folder.canonicalize() else {
         return false;
@@ -781,6 +793,7 @@ pub fn drain(app: &mut App) {
         match m {
             SearchMsg::Batch(batch) => {
                 for mut pm in batch {
+                    let width = pm.match_range.1.saturating_sub(pm.match_range.0);
                     if remote {
                         sanitize_hit(&mut pm);
                     }
@@ -793,12 +806,14 @@ pub fn drain(app: &mut App) {
                             s.groups.push(FileGroup {
                                 path: pm.path.clone(),
                                 matches: Vec::new(),
+                                widths: Vec::new(),
                                 root,
                             });
                             s.index.insert(pm.path.clone(), s.groups.len() - 1);
                             s.groups.len() - 1
                         }
                     };
+                    s.groups[gi].widths.push(width);
                     s.groups[gi].matches.push(pm);
                     s.total += 1;
                 }
@@ -955,13 +970,12 @@ fn open_workspace_folder(app: &mut App, replace: bool) {
 /// Opens the file of match `mi` of group `gi` and selects the match (file:line:col); false
 /// when nothing was opened.
 fn open_match(app: &mut App, gi: usize, mi: usize) -> bool {
-    let Some(m) = app
-        .search
-        .groups
-        .get(gi)
-        .and_then(|g| g.matches.get(mi))
-        .cloned()
-    else {
+    let Some((m, width)) = app.search.groups.get(gi).and_then(|g| {
+        let m = g.matches.get(mi)?;
+        let real = g.widths.get(mi).copied();
+        let width = real.unwrap_or(m.match_range.1.saturating_sub(m.match_range.0));
+        Some((m.clone(), width))
+    }) else {
         return false;
     };
     if let Err(e) = app.open_path(&m.path) {
@@ -976,7 +990,7 @@ fn open_match(app: &mut App, gi: usize, mi: usize) -> bool {
             .min(rope.len_lines().saturating_sub(1));
         let end = vr_core::text::line_content_end(rope, line);
         let from = (rope.line_to_char(line) + m.col.saturating_sub(1)).min(end);
-        let to = (from + m.match_range.1.saturating_sub(m.match_range.0)).min(end);
+        let to = (from + width).min(end);
         doc.buffer.set_selection(Selection::single(from, to));
         app.search.opened = doc.path.clone().map(|p| (p, from, to));
     }
@@ -1995,7 +2009,13 @@ fn escape(app: &mut App) {
             }
             app.search.field = Field::Results;
         }
-        None => super::find::close_box(app),
+        None => {
+            // AC-R11: Esc stops the server's walk; a closed box must not leave it running.
+            if app.is_remote() && app.search.running() {
+                clear_results(app);
+            }
+            super::find::close_box(app);
+        }
     }
 }
 
@@ -2491,6 +2511,7 @@ mod refused_open_tests {
                 line_text: "foo".into(),
                 match_range: (0, 3),
             }],
+            widths: vec![3],
             root: None,
         });
         app.search.visible = true;
