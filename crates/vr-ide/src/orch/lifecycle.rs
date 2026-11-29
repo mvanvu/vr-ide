@@ -170,6 +170,9 @@ pub struct Committed {
     /// not committed.
     pub refused: Vec<String>,
     pub revision: u64,
+    /// The commit was not made by this call: a lost record or a commit made by hand (possibly
+    /// with hooks skipped) was taken over; tell the reviewer.
+    pub taken_over: bool,
 }
 
 /// The spawner's half of the mcp `bind_root` contract: bind `token` (issued for
@@ -221,7 +224,17 @@ impl TaskGit {
         self.writer.worktrees_dir().join(id)
     }
 
-    fn branch_of(id: &str) -> Result<Branch> {
+    /// The git write API (orch/merge.rs runs the merge verbs through it).
+    pub(crate) fn writer(&self) -> &GitWriter {
+        &self.writer
+    }
+
+    /// The branch tasks start from and merge into.
+    pub(crate) fn main(&self) -> &MainBranch {
+        &self.main
+    }
+
+    pub(crate) fn branch_of(id: &str) -> Result<Branch> {
         Ok(Branch::new(&format!("{}{id}", Branch::PREFIX))?)
     }
 
@@ -358,7 +371,7 @@ impl TaskGit {
             return Ok(None);
         }
         let revision =
-            record_commit(boards, id, &p.commit).map_err(|e| LifecycleError::Unrecorded {
+            record_commit(boards, id, &p.commit, None).map_err(|e| LifecycleError::Unrecorded {
                 id: id.to_owned(),
                 commit: p.commit.clone(),
                 files: p.files.clone(),
@@ -372,6 +385,7 @@ impl TaskGit {
             left_out: p.left_out,
             refused: p.refused,
             revision,
+            taken_over: false,
         }))
     }
 
@@ -384,7 +398,7 @@ impl TaskGit {
         message: Option<&str>,
     ) -> Result<Committed> {
         let worktree = self.worktree_of(id);
-        let row = boards.with_board(|s| {
+        let mut row = boards.with_board(|s| {
             s.reload()?;
             committable(board_of(s)?, id, &worktree).cloned()
         })?;
@@ -416,11 +430,55 @@ impl TaskGit {
                 "the worktree of {id} is on {head_ref}, not {branch}; nothing was committed"
             ));
         }
+        let mut recovered = recovered;
         if head.as_str() != expected {
-            return refuse(format!(
-                "{branch} is at {head}, the board expects {expected}: it carries commits not made \
-                 by commit_task; nothing was committed"
-            ));
+            // Review P2-8a #12: a commit whose recording was lost (vr-ide restarted after
+            // `Unrecorded`, or one scoped commit made by hand) is taken over when it is exactly
+            // one commit on top of the recorded one and the whole branch stays in scope.
+            let foreign = |why: String| {
+                refuse(format!(
+                    "{branch} is at {head}, the board expects {expected}: it carries commits not \
+                     made by commit_task{why}; nothing was committed"
+                ))
+            };
+            let parents = self.writer.parents(&head)?;
+            let master = self.writer.branch_oid(&self.main)?;
+            // One commit on the recorded one, or the main branch merged into it (the way out of
+            // a merge conflict: the merged main commit becomes the new base, so the scope stays
+            // the task's own changes).
+            let new_base = match parents.as_slice() {
+                [p] if p.as_str() == expected => None,
+                [p, m] if p.as_str() == expected && self.writer.is_ancestor(m, &master)? => {
+                    Some(m.as_str().to_owned())
+                }
+                _ => return foreign(String::new()),
+            };
+            if let Some(b) = &new_base {
+                row.runtime.base = Some(b.clone());
+            }
+            if let Err(e) = self.branch_scope_ok(&row) {
+                return foreign(format!(" ({e})"));
+            }
+            let (_, files) = self.writer.changed_between(
+                &Oid::new(new_base.as_deref().unwrap_or(&expected))?,
+                &branch,
+            )?;
+            let files: Vec<String> = files
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect();
+            let commit = head.as_str().to_owned();
+            let revision = record_commit(boards, id, &commit, new_base.as_deref())?;
+            self.pending().remove(id);
+            recovered = Some(Committed {
+                id: id.to_owned(),
+                commit,
+                files,
+                left_out: Vec::new(),
+                refused: Vec::new(),
+                revision,
+                taken_over: true,
+            });
         }
         self.branch_scope_ok(&row)?;
 
@@ -443,7 +501,7 @@ impl TaskGit {
         let message = message.map_or_else(|| default_message(&row), str::to_owned);
         let oid: Oid = self.writer.commit_files(&worktree, &files, &message)?;
         let commit = oid.as_str().to_owned();
-        match record_commit(boards, id, &commit) {
+        match record_commit(boards, id, &commit, None) {
             Ok(revision) => Ok(Committed {
                 id: id.to_owned(),
                 commit,
@@ -451,6 +509,7 @@ impl TaskGit {
                 left_out,
                 refused,
                 revision,
+                taken_over: false,
             }),
             Err(e) => {
                 self.pending().insert(
@@ -475,23 +534,33 @@ impl TaskGit {
 
 /// Puts `commit` on row `id` and clears its verdict (a verdict binds to the commit it was
 /// given for).
-fn record_commit(boards: &impl Boards, id: &str, commit: &str) -> Result<u64> {
+fn record_commit(
+    boards: &impl Boards,
+    id: &str,
+    commit: &str,
+    new_base: Option<&str>,
+) -> Result<u64> {
     boards.with_board(|s| {
         s.reload()?;
         let index = position(board_of(s)?, id)?;
         Ok(s.update(|b| {
             let rt = &mut b.rows[index].runtime;
             rt.commit = Some(commit.to_owned());
+            if let Some(b) = new_base {
+                rt.base = Some(b.to_owned());
+            }
             rt.verdict = None;
+            rt.review = None;
+            rt.qc = None;
         })?)
     })
 }
 
-fn board_of(s: &BoardStore) -> Result<&Board> {
+pub(crate) fn board_of(s: &BoardStore) -> Result<&Board> {
     s.board().ok_or(LifecycleError::Store(StoreError::NoBoard))
 }
 
-fn position(board: &Board, id: &str) -> Result<usize> {
+pub(crate) fn position(board: &Board, id: &str) -> Result<usize> {
     if !valid_id(id) {
         return refuse(format!("invalid id {id:?}"));
     }
@@ -504,7 +573,7 @@ fn position(board: &Board, id: &str) -> Result<usize> {
 }
 
 /// The Files problem of a row, when its cell did not parse or names nothing.
-fn files_problem(row: &Row) -> Option<String> {
+pub(crate) fn files_problem(row: &Row) -> Option<String> {
     if let Some(p) = row.problems.iter().find(|p| p.starts_with("Files:")) {
         return Some(format!(
             "the Files cell of {} cannot be parsed ({p}); fix it first",
@@ -627,7 +696,7 @@ pub fn listed(paths: &[String]) -> String {
     out
 }
 
-fn now() -> u64 {
+pub(crate) fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
@@ -1260,6 +1329,33 @@ mod tests {
             r2.git(&s2.worktree, &["rev-parse", "HEAD"]),
             r2.git(&r2.root, &["rev-parse", "master"])
         );
+    }
+
+    #[test]
+    fn a_lost_commit_record_is_taken_over_after_a_restart() {
+        // Review P2-8a #12: the commit exists, the board never recorded it, and the memory of
+        // it died with the process.
+        let r = Repo::new();
+        let (git, boards) = open(&r);
+        let s = git.start_task(&boards, "T1").unwrap();
+        let lost = wt_commit(&r, &s.worktree, &[("src/a.rs", "a2\n")], "lost");
+        let (git2, _) = open(&r);
+        let c = git2.commit_task(&boards, "T1", None).unwrap();
+        assert_eq!(c.commit, lost);
+        assert_eq!(c.files, ["src/a.rs"]);
+        assert_eq!(
+            row(&boards, "T1").runtime.commit.as_deref(),
+            Some(lost.as_str())
+        );
+        // Work after it commits on top as usual.
+        r.write(&s.worktree, "docs/n.md", "n\n");
+        let c2 = git2.commit_task(&boards, "T1", None).unwrap();
+        assert_eq!(c2.files, ["docs/n.md"]);
+        // Two commits on top of the recorded one are not taken over.
+        wt_commit(&r, &s.worktree, &[("src/a.rs", "a3\n")], "x1");
+        wt_commit(&r, &s.worktree, &[("src/a.rs", "a4\n")], "x2");
+        let why = refused(git2.commit_task(&boards, "T1", None));
+        assert!(why.contains("not made by commit_task"), "{why}");
     }
 
     #[test]

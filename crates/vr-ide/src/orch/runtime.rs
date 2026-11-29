@@ -169,6 +169,11 @@ impl Orchestrator {
         &self.repo
     }
 
+    /// `root` (canonical) is this runtime's repo (P2-9: a leader there may get the tools).
+    pub fn serves(&self, root: &Path) -> bool {
+        self.repo == root || fs::canonicalize(&self.repo).is_ok_and(|r| r == root)
+    }
+
     pub fn role(&self) -> Role {
         if self.lock.is_some() {
             Role::Orchestrator
@@ -482,6 +487,90 @@ pub fn tick(app: &mut crate::app::App, now: Instant) {
     if app.orch.step(remote, root.as_deref(), now) {
         app.dirty = true;
     }
+}
+
+// ---------------------------------------------------------------- native leader config (P2-9)
+
+/// The `timeout` (ms) of the team server entry: above the server's own call bound
+/// ([`mcp::CALL_LIMIT`]), so claude never cuts a call the server still answers.
+const TOOL_TIMEOUT_MS: u64 = 120_000;
+
+/// The `--mcp-config` body: one stdio server [`crate::ai::spawn::TEAM_SERVER`] running
+/// `<exe> mcp-bridge --socket <socket>`, the token only in its `env` (never argv).
+pub fn leader_config_body(exe: &Path, socket: &Path, token: &crate::orch::mcp::Token) -> String {
+    let body = serde_json::json!({
+        "mcpServers": {
+            (crate::ai::spawn::TEAM_SERVER): {
+                "type": "stdio",
+                "command": exe.to_string_lossy(),
+                "args": [
+                    crate::cli::MCP_BRIDGE_CMD,
+                    crate::cli::MCP_SOCKET_FLAG,
+                    socket.to_string_lossy(),
+                ],
+                "env": { (crate::orch::mcp::TOKEN_ENV): token.hex() },
+                "timeout": TOOL_TIMEOUT_MS,
+            }
+        }
+    });
+    body.to_string()
+}
+
+/// Writes a new leader `--mcp-config` file next to the socket (the run folder, checked 0700 and ours): created
+/// exclusive, 0600, never through a link; a leftover of the same name is unlinked first.
+pub fn write_leader_config(
+    socket: &Path,
+    exe: &Path,
+    token: &crate::orch::mcp::Token,
+) -> Result<PathBuf, String> {
+    use rustix::fs::{Mode, OFlags};
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SERIAL: AtomicU64 = AtomicU64::new(1);
+    let (Some(dir), true) = (socket.parent(), exe.is_absolute()) else {
+        return Err("the control socket path is unusable".into());
+    };
+    if exe.to_str().is_none() || socket.to_str().is_none() {
+        return Err("a path is not UTF-8".into());
+    }
+    crate::orch::mcp::check_run_dir(dir).map_err(|e| e.to_string())?;
+    let name = format!(
+        "{}.leader-{}.json",
+        std::process::id(),
+        SERIAL.fetch_add(1, Ordering::Relaxed)
+    );
+    let dirfd = rustix::fs::open(
+        dir,
+        OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::RDONLY,
+        Mode::empty(),
+    )
+    .map_err(|e| format!("{}: {e}", dir.display()))?;
+    let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mode = Mode::RUSR | Mode::WUSR;
+    let fd = match rustix::fs::openat(&dirfd, name.as_str(), flags, mode) {
+        Err(rustix::io::Errno::EXIST) => {
+            let _ = rustix::fs::unlinkat(&dirfd, name.as_str(), rustix::fs::AtFlags::empty());
+            rustix::fs::openat(&dirfd, name.as_str(), flags, mode)
+        }
+        r => r,
+    }
+    .map_err(|e| format!("{name}: {e}"))?;
+    let path = dir.join(&name);
+    let written = rustix::fs::fchmod(&fd, mode)
+        .map_err(std::io::Error::from)
+        .and_then(|()| {
+            std::fs::File::from(fd).write_all(leader_config_body(exe, socket, token).as_bytes())
+        });
+    if let Err(e) = written {
+        let _ = rustix::fs::unlinkat(&dirfd, name.as_str(), rustix::fs::AtFlags::empty());
+        return Err(format!("{name}: {e}"));
+    }
+    Ok(path)
+}
+
+/// Removes a leader config file (the run ended or was replaced); unlink never follows a link.
+pub fn remove_leader_config(path: &Path) {
+    let _ = fs::remove_file(path);
 }
 
 // ---------------------------------------------------------------- worktree build output

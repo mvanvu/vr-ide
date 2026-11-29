@@ -5,8 +5,21 @@
 //!   `board_set_status`, `next_ready`, `run_heavy`, `heavy_status` and `ask_user`; a worker gets
 //!   `run_heavy` (cwd forced to its worktree, named commands only), `heavy_status` (its own runs)
 //!   and `ask_leader`. The leader also gets `start_task` and `commit_task` (task worktree and
-//!   scoped commit, `orch/lifecycle.rs`, SEC-O1, SEC-O3). The merge and agent tools are added by
-//!   later rows.
+//!   scoped commit, `orch/lifecycle.rs`, SEC-O1, SEC-O3), `report_verdict` and `merge_task`
+//!   (verdicts as data and the gated merge, `orch/merge.rs`, AC-O4, SEC-O2), and the agent tools
+//!   `spawn_agent`, `agent_status`, `agent_send` and `wait_agents`; a worker also gets
+//!   `report_done`.
+//! - Agents (AC-O6): spawn_agent starts a headless worker (`orch/worker.rs`) and a reader
+//!   thread that folds its stream-json lines (`orch/stream.rs`) into a bounded status: the last
+//!   event summaries (display-safe), the turn result, the exit. A worker whose init event shows
+//!   claude did not load the requested agent is killed and its row blocked; a usage limit is
+//!   sent to the app as an [`AgentEvent`] for the account switch. wait_agents waits at most
+//!   50 s. report_done appends the worker's notes to its file in `$TEAM_WS`.
+//! - `done` is written only by merge_task (after master was fast-forwarded to the gated merge);
+//!   board_set_status cannot set it, and cannot move a row whose merge job is running.
+//! - merge_task runs one merge at a time (the integration worktree is shared). It answers with
+//!   the result, or with a handle while the gates still run; calling it again for the same row
+//!   waits for that merge and returns its result.
 //! - Input is data: every argument is checked against the tool's schema plus the ID patterns
 //!   before the call; board text goes into the store as cell text and comes back out of the
 //!   markdown escaped (`board_md::escape_cell`); results are JSON, so no control byte reaches
@@ -36,8 +49,13 @@ use super::heavy::{Heavy, HeavyCommand, HeavyHandle, HeavyStatus, WallLimit};
 use super::lifecycle::{self, Boards, LifecycleError, TaskGit};
 use super::mcp::{CALL_LIMIT, CallCtx, Registry, Role, Tool, ToolResult};
 use super::mcp_proto::{self, ToolSpec};
+use super::merge::{self, GateOutcome, Gates, MergeResult, Prepared, VerdictKind};
 use super::sched::{self, Caps, Context, Running};
-use super::store::{self, Access, BoardStore, MAIN_FEATURE, StoreError};
+use super::store::{self, Access, BoardStore, MAIN_FEATURE, ProcStamp, StoreError};
+use super::stream::{self, LimitSignal, Signal};
+use super::worker::{
+    self, Agent, CrateName, Model, SessionId, Start, Worker, WorkerEnv, WorkerExit, WorkerSpec,
+};
 
 /// The longest a call waits for a run or an answer before it returns a handle; below the
 /// server's [`CALL_LIMIT`] so the reply always beats the time-out.
@@ -118,6 +136,12 @@ pub struct ToolEnv {
     asks: AskBook,
     /// Opened on the first lifecycle call (the repo may not be a git repo at all).
     task_git: Mutex<Option<Arc<TaskGit>>>,
+    /// How workers are spawned; set by the runtime once the MCP server runs (spawn_agent is
+    /// refused until then).
+    workers: Mutex<Option<WorkerEnv>>,
+    agents: AgentBook,
+    /// The merge job (one at a time: the integration worktree is shared).
+    merge: Mutex<Option<Arc<MergeJob>>>,
 }
 
 impl std::fmt::Debug for ToolEnv {
@@ -146,8 +170,11 @@ impl ToolEnv {
             notices: Mutex::new(Vec::new()),
             heavy,
             runs: Mutex::new(Runs::default()),
+            workers: Mutex::new(None),
+            agents: AgentBook::default(),
             asks: AskBook::default(),
             task_git: Mutex::new(None),
+            merge: Mutex::new(None),
         })
     }
 
@@ -261,14 +288,14 @@ fn json_result(v: &Value) -> ToolResult {
 /// Plain text for a question or answer: control, bidi and zero-width characters dropped,
 /// newlines kept.
 fn plain(text: &str, max: usize) -> String {
-    text.chars()
-        .filter(|&c| {
-            c == '\n'
-                || !(c.is_control()
-                    || matches!(c, '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}'))
-        })
-        .take(max)
-        .collect()
+    text.chars().filter(|&c| shown(c)).take(max).collect()
+}
+
+/// A newline, or a character that is neither a control nor bidi / zero-width.
+fn shown(c: char) -> bool {
+    c == '\n'
+        || !(c.is_control()
+            || matches!(c, '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}'))
 }
 
 /// The path with `.` and trailing slashes removed (no file system access).
@@ -345,8 +372,18 @@ fn check_patterns(args: &Value) -> Result<(), String> {
     }
     if let Some(h) = args.get("handle").and_then(Value::as_str)
         && numbered(h, "heavy-").is_none()
+        && numbered(h, AGENT_PREFIX).is_none()
     {
-        return Err("$.handle: expected heavy-<number>".into());
+        return Err("$.handle: expected heavy-<number> or agent-<number>".into());
+    }
+    if let Some(hs) = args.get("handles").and_then(Value::as_array)
+        && (hs.is_empty()
+            || hs.iter().any(|h| {
+                !h.as_str()
+                    .is_some_and(|h| numbered(h, AGENT_PREFIX).is_some())
+            }))
+    {
+        return Err("$.handles: expected agent-<number> each".into());
     }
     if let Some(q) = args.get("check").and_then(Value::as_str)
         && numbered(q, "ask-").is_none()
@@ -388,9 +425,10 @@ const ROW_TEXT_FIELDS: &[(&str, u64)] = &[
     ("model", MAX_CELL),
 ];
 
-/// Statuses a leader may set; `running` and `merging` belong to vr-ide's own lifecycle.
-// TODO(P2-8b): decide whether `done` stays settable here or only comes from the gated
-// merge_task (or is allowed with a notice), and whether a running/merging row may be moved.
+/// Statuses a leader may set; `running` and `merging` belong to vr-ide's own lifecycle, and
+/// `done` only comes from merge_task once master holds the gated merge (P2-8b). A row whose
+/// merge job is running cannot be moved; a `merging` row left by a restart can (merge_task
+/// finishes or redoes its merge from the state kept on the row).
 const SETTABLE: &[&str] = &[
     "queued",
     "waiting",
@@ -400,10 +438,19 @@ const SETTABLE: &[&str] = &[
     "fix",
     "paused",
     "blocked",
-    "done",
     "dropped",
     "split",
 ];
+
+/// The profile command every merge is gated on (BASE-25).
+const GUARD_KEY: &str = "guard";
+/// Post-merge test commands, the first one present is run after the guard: a profile row
+/// `post-merge tests` or a `local.md` key `cmd_post_merge_tests`; without one, the profile's
+/// full test command (a purpose starting `test (full`). A row that exists but is not verified,
+/// or no such row at all, refuses the merge (AC-O4: the merge is gated on the tests too).
+const POST_MERGE_KEYS: &[&str] = &["post merge tests", "post-merge tests"];
+/// The purpose prefix of the profile's full test command.
+const FULL_TEST_PREFIX: &str = "test (full";
 
 fn set_field(row: &mut Row, key: &str, v: &str) {
     let v = v.to_owned();
@@ -691,6 +738,28 @@ impl CommandBook {
         self.entries.iter().map(|(k, _)| k.as_str()).collect()
     }
 
+    /// The post-merge test command's key (see [`POST_MERGE_KEYS`]), or why there is none.
+    pub fn post_merge_key(&self) -> Result<String, String> {
+        let wanted = |k: &str| POST_MERGE_KEYS.contains(&k) || k.starts_with(FULL_TEST_PREFIX);
+        let explicit = |k: &str| POST_MERGE_KEYS.contains(&k);
+        if let Some(k) = self.keys().into_iter().find(|k| explicit(k)) {
+            return Ok(k.to_owned());
+        }
+        if let Some(k) = self.keys().into_iter().find(|k| wanted(k)) {
+            return Ok(k.to_owned());
+        }
+        let why = self
+            .skipped
+            .iter()
+            .find(|(k, _)| wanted(k))
+            .map(|(k, w)| format!("the profile row {k:?} is {w}"))
+            .unwrap_or_else(|| "the profile has no test command row for it".to_owned());
+        Err(format!(
+            "no post-merge test command: {why}; verify that row (status `verified`) or add a \
+             verified `post-merge tests` row or a local.md `cmd_post_merge_tests:` line"
+        ))
+    }
+
     /// The argv steps of `key` with every placeholder filled by exactly one parameter.
     pub fn resolve(
         &self,
@@ -823,6 +892,28 @@ impl Runs {
             self.order.retain(|x| *x != id);
         }
     }
+}
+
+/// The commands of `steps`, run in `cwd`.
+fn heavy_commands(steps: &[Vec<String>], cwd: &Path) -> Result<Vec<HeavyCommand>, String> {
+    // local-only (SEC-O13): heavy runs are local processes; the server never starts in a
+    // remote window (P2-0).
+    steps
+        .iter()
+        .map(|argv| HeavyCommand::new(argv.clone(), cwd.to_path_buf())) // place: local-state
+        .collect()
+}
+
+/// The command line a result repeats: clipped and plain, so a result keeps its exit and log.
+fn display_of(steps: &[Vec<String>]) -> String {
+    plain(
+        &steps
+            .iter()
+            .map(|s| s.join(" "))
+            .collect::<Vec<_>>()
+            .join(" && "),
+        MAX_DISPLAY,
+    )
 }
 
 /// Runs the steps one after another in heavy slots; a step that exits non-zero ends the run.
@@ -974,21 +1065,8 @@ impl ToolEnv {
             _ => return Err("give exactly one of command or argv".into()),
         };
         let cwd = self.run_cwd(&ctx.role, args.get("cwd").and_then(Value::as_str))?;
-        // local-only (SEC-O13): heavy runs are local processes; the server never starts in a
-        // remote window (P2-0).
-        let cmds = steps
-            .iter()
-            .map(|argv| HeavyCommand::new(argv.clone(), cwd.clone())) // place: local-state
-            .collect::<Result<Vec<_>, _>>()?;
-        // Clipped and plain: every result repeats it, and a result keeps its exit and log.
-        let display = plain(
-            &steps
-                .iter()
-                .map(|s| s.join(" "))
-                .collect::<Vec<_>>()
-                .join(" && "),
-            MAX_DISPLAY,
-        );
+        let cmds = heavy_commands(&steps, &cwd)?;
+        let display = display_of(&steps);
         let cap = if ctx.role == Role::Leader {
             LEADER_ACTIVE_RUNS
         } else {
@@ -1403,6 +1481,9 @@ impl ToolEnv {
 
     fn board_set_status(&self, args: &Value) -> Result<Value, Failure> {
         let feature = self.feature_of(args);
+        // Lock order: `merge` is never taken while the store is held (merge_task holds the
+        // store inside prepare), so the merge job is looked up first.
+        let merging = self.merge_running(&feature, args["id"].as_str().unwrap_or(""));
         self.commit_row(&feature, args, |b| {
             let id = args["id"].as_str().unwrap_or("");
             let i = b
@@ -1411,6 +1492,11 @@ impl ToolEnv {
                 .position(|r| r.id == id)
                 .ok_or_else(|| Failure::text(format!("no row {id}")))?;
             let status = args["status"].as_str().unwrap_or("");
+            if b.rows[i].status_kind() == Some(Status::Merging) && merging {
+                return Err(Failure::text(format!(
+                    "{id} is being merged; poll it with merge_task, its result sets the status"
+                )));
+            }
             let mut row = b.rows[i].clone();
             row.status = match args.get("note").and_then(Value::as_str).map(str::trim) {
                 Some(note) if !note.is_empty() => format!("{status} ({note})"),
@@ -1530,8 +1616,946 @@ impl ToolEnv {
             "board": feature, "revision": c.revision, "id": c.id, "commit": c.commit,
             "committed": c.files, "left_out": lifecycle::listed(&c.left_out),
             "left_out_count": c.left_out.len(), "refused": c.refused,
+            "taken_over": c.taken_over,
         }))
     }
+}
+
+// ---------------------------------------------------------------- verdicts and merges
+
+/// A merge running in its own thread (the gates outlast a call).
+struct MergeJob {
+    feature: String,
+    id: String,
+    result: Mutex<Option<Result<Value, Failure>>>,
+    changed: Condvar,
+}
+
+impl MergeJob {
+    fn finish(&self, r: Result<Value, Failure>) {
+        *lock(&self.result) = Some(r);
+        self.changed.notify_all();
+    }
+
+    fn done(&self) -> bool {
+        lock(&self.result).is_some()
+    }
+
+    /// Waits up to `max`; the result once there (taken: it is answered once).
+    fn wait(&self, max: Duration) -> Option<Result<Value, Failure>> {
+        let deadline = Instant::now() + max;
+        let mut r = lock(&self.result);
+        while r.is_none() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return None;
+            }
+            r = self
+                .changed
+                .wait_timeout(r, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        r.take()
+    }
+}
+
+/// The merge gates: the profile's guard, then its post-merge tests when it names them, run in
+/// heavy slots like run_heavy (the integration worktree keeps its own `target/`).
+struct HeavyGates {
+    heavy: Heavy,
+    book: CommandBook,
+}
+
+impl HeavyGates {
+    fn steps(&self) -> Result<Vec<Vec<String>>, String> {
+        let none = Map::new();
+        let mut steps = self.book.resolve(GUARD_KEY, &none)?;
+        steps.extend(self.book.resolve(&self.book.post_merge_key()?, &none)?);
+        Ok(steps)
+    }
+}
+
+impl Gates for HeavyGates {
+    fn run(&self, cwd: &Path) -> GateOutcome {
+        let failed = |tail: String| GateOutcome {
+            passed: false,
+            tail,
+            log: None,
+            ran: Vec::new(),
+        };
+        let steps = match self.steps() {
+            Ok(s) => s,
+            Err(e) => return failed(format!("no merge gate command: {e}")),
+        };
+        let cmds = match heavy_commands(&steps, cwd) {
+            Ok(c) => c,
+            Err(e) => return failed(format!("gate command refused: {e}")),
+        };
+        let run = Arc::new(Run {
+            owner: "merge".into(),
+            display: display_of(&steps),
+            steps: cmds.len(),
+            state: Mutex::new(RunState {
+                current: None,
+                step: 0,
+                done: None,
+            }),
+            changed: Condvar::new(),
+        });
+        drive(self.heavy.clone(), Arc::clone(&run), cmds);
+        let done = lock(&run.state).done.clone();
+        match done {
+            Some(d) => GateOutcome {
+                passed: d.exit == 0 && !d.stalled,
+                tail: format!(
+                    "gate step {}/{} ({}) exit {}{}\n{}",
+                    d.step,
+                    run.steps,
+                    run.display,
+                    d.exit,
+                    if d.stalled { " (stalled)" } else { "" },
+                    d.tail
+                ),
+                log: d.log,
+                ran: steps
+                    .iter()
+                    .map(|s| plain(&s.join(" "), MAX_DISPLAY))
+                    .collect(),
+            },
+            None => failed("the gate run ended without a result".into()),
+        }
+    }
+}
+
+/// Runs a merge job body; a panic becomes an error result, so the job always finishes and its
+/// slot is freed (the row stays `merging` with its state, for merge_task to finish or redo).
+fn guarded(f: impl FnOnce() -> Result<Value, Failure>) -> Result<Value, Failure> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|panic| {
+        let what = panic
+            .downcast_ref::<&str>()
+            .map(|s| (*s).to_owned())
+            .or_else(|| panic.downcast_ref::<String>().cloned())
+            .unwrap_or_default();
+        Err(Failure::text(format!(
+            "the merge stopped unexpectedly ({}); the row keeps its merge state: call \
+             merge_task again to finish or redo it",
+            plain(&what, 500)
+        )))
+    })
+}
+
+fn merge_json(feature: &str, r: MergeResult) -> Value {
+    match r {
+        MergeResult::Merged {
+            id,
+            commit,
+            tip,
+            builds,
+            recovered,
+            cleanup,
+            gates,
+            revision,
+        } => json!({
+            "board": feature, "revision": revision, "id": id, "state": "done", "status": "done",
+            "merged": commit, "tip": tip, "builds": builds, "recovered": recovered,
+            "cleanup": cleanup, "gates": gates,
+        }),
+        MergeResult::Fix {
+            id,
+            reason,
+            tail,
+            log,
+            gates,
+            hint,
+            revision,
+        } => json!({
+            "board": feature, "revision": revision, "id": id, "state": "done", "status": "fix",
+            "reason": reason, "tail": tail, "log": log, "gates": gates, "next": hint,
+        }),
+    }
+}
+
+impl ToolEnv {
+    fn report_verdict(&self, args: &Value) -> Result<Value, Failure> {
+        let feature = self.feature_of(args);
+        let id = args["id"].as_str().unwrap_or("");
+        let verdict = args["verdict"]
+            .as_str()
+            .and_then(VerdictKind::parse)
+            .ok_or_else(|| Failure::text("unknown verdict"))?;
+        let text = args.get("text").and_then(Value::as_str).unwrap_or("");
+        let judged = args["commit"].as_str().unwrap_or("");
+        let boards = EnvBoards {
+            env: self,
+            feature: &feature,
+        };
+        let r = merge::report_verdict(&boards, id, verdict, judged, text)
+            .map_err(Failure::lifecycle)?;
+        Ok(json!({
+            "board": feature, "revision": r.revision, "id": r.id, "verdict": r.verdict.as_str(),
+            "commit": r.commit,
+        }))
+    }
+
+    /// Whether the merge job of row `id` on `feature` is still running.
+    fn merge_running(&self, feature: &str, id: &str) -> bool {
+        lock(&self.merge)
+            .as_ref()
+            .is_some_and(|j| j.feature == feature && j.id == id && !j.done())
+    }
+
+    /// The answer for `job` after waiting up to `wait`: its result, or a handle.
+    fn merge_reply(&self, job: &Arc<MergeJob>, wait: Duration) -> Result<Value, Failure> {
+        match job.wait(wait) {
+            Some(r) => {
+                let mut slot = lock(&self.merge);
+                if slot.as_ref().is_some_and(|j| Arc::ptr_eq(j, job)) {
+                    *slot = None;
+                }
+                r
+            }
+            None => Ok(json!({
+                "board": job.feature, "id": job.id, "state": "running",
+                "handle": format!("merge-{}", job.id),
+                "note": "the gates are still running; call merge_task for this row again to wait for the result",
+            })),
+        }
+    }
+
+    fn merge_task(env: &Arc<ToolEnv>, args: &Value) -> Result<Value, Failure> {
+        let feature = env.feature_of(args);
+        let id = args["id"].as_str().unwrap_or("").to_owned();
+        let wait = env.wait_of(args);
+        let mut slot = lock(&env.merge);
+        if let Some(job) = slot.as_ref().map(Arc::clone) {
+            if job.feature == feature && job.id == id {
+                drop(slot);
+                return env.merge_reply(&job, wait);
+            }
+            if !job.done() {
+                return Err(Failure::text(format!(
+                    "the merge of {} is still running (one merge at a time: the integration \
+                     worktree is shared); call merge_task {} to wait for it",
+                    job.id, job.id
+                )));
+            }
+        }
+        let book = CommandBook::load(&env.cfg.repo);
+        if let Err(e) = book.resolve(GUARD_KEY, &Map::new()) {
+            return Err(Failure::text(format!(
+                "no merge without a gate: the profile has no verified `{GUARD_KEY}` command ({e})"
+            )));
+        }
+        if let Err(e) = book.post_merge_key() {
+            return Err(Failure::text(format!("no merge without its tests: {e}")));
+        }
+        // The slot is reserved before the row is checked, and `merge` is not held while the
+        // store is (lock order: board_set_status holds the store, then reads `merge`).
+        let job = Arc::new(MergeJob {
+            feature: feature.clone(),
+            id: id.clone(),
+            result: Mutex::new(None),
+            changed: Condvar::new(),
+        });
+        *slot = Some(Arc::clone(&job));
+        drop(slot);
+        let refused = |f: Failure| {
+            job.finish(Err(Failure {
+                text: f.text.clone(),
+                revision: f.revision,
+            }));
+            let mut slot = lock(&env.merge);
+            if slot.as_ref().is_some_and(|j| Arc::ptr_eq(j, &job)) {
+                *slot = None;
+            }
+            Err(f)
+        };
+        let git = match env.task_git() {
+            Ok(g) => g,
+            Err(f) => return refused(f),
+        };
+        let prepared = {
+            let boards = EnvBoards {
+                env,
+                feature: &feature,
+            };
+            merge::prepare(&git, &boards, &id)
+        };
+        let plan: Prepared = match prepared {
+            Ok(p) => p,
+            Err(e) => return refused(Failure::lifecycle(e)),
+        };
+        let gates = HeavyGates {
+            heavy: env.heavy.clone(),
+            book,
+        };
+        let (env2, job2) = (Arc::clone(env), Arc::clone(&job));
+        let spawned = std::thread::Builder::new()
+            .name(format!("vr-tool-merge-{id}"))
+            .spawn(move || {
+                let boards = EnvBoards {
+                    env: &env2,
+                    feature: &job2.feature,
+                };
+                let r = guarded(|| {
+                    merge::run(&git, &boards, &plan, &gates)
+                        .map(|m| merge_json(&job2.feature, m))
+                        .map_err(Failure::lifecycle)
+                });
+                job2.finish(r);
+            });
+        if let Err(e) = spawned {
+            // Nothing ran: the row goes back to its prior status.
+            let boards = EnvBoards {
+                env,
+                feature: &feature,
+            };
+            let back = merge::release(&boards, &id);
+            job.finish(Err(Failure::text(format!(
+                "cannot start the merge: {e}{}",
+                back.err().map(|b| format!("; {b}")).unwrap_or_default()
+            ))));
+        }
+        env.merge_reply(&job, wait)
+    }
+}
+
+// ---------------------------------------------------------------- agents (P2-12b, AC-O6)
+
+/// Handles of spawned workers are `agent-<n>`.
+const AGENT_PREFIX: &str = "agent-";
+/// The longest wait_agents may wait (below the server's [`CALL_LIMIT`]).
+pub const MAX_AGENT_WAIT: Duration = Duration::from_secs(50);
+const MAX_SEND: u64 = 16 * 1024;
+const MAX_SUMMARY: u64 = 2000;
+/// Notes a worker hands over in one report_done (a frame is 1 MiB with JSON escaping).
+const MAX_NOTES: u64 = 256 * 1024;
+const MAX_HANDLES: u64 = 16;
+/// Bytes of a turn's result text agent_status returns (its tail).
+const RESULT_TAIL: usize = 16 * 1024;
+const STDERR_SHOWN: usize = 2 * 1024;
+/// Finished agents whose status stays readable.
+const KEEP_FINISHED_AGENTS: usize = 64;
+/// How long the reader holds the worker between two lines, so agent_send never waits long.
+const PUMP_POLL: Duration = Duration::from_millis(50);
+
+/// Something about a worker the app acts on (P2-14 consumes [`AgentEventKind::Limit`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentEvent {
+    pub handle: String,
+    pub board: String,
+    pub task_id: String,
+    pub agent: Agent,
+    pub session: SessionId,
+    pub kind: AgentEventKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgentEventKind {
+    /// Its account hit a usage limit; resume it by session id on the next account.
+    Limit(LimitSignal),
+    /// claude did not run the requested agent; the worker was killed and its row blocked.
+    AgentMismatch(String),
+    /// The process ended (after any of the above).
+    Ended,
+}
+
+/// What one run reported, folded by the reader thread.
+struct AgentRun {
+    tracker: stream::Tracker,
+    /// User messages written whose turn has not ended yet (the brief counts); input is closed
+    /// when it drops to zero, so claude ends after its last turn.
+    outstanding: u32,
+    exit: Option<WorkerExit>,
+    report: Option<Value>,
+}
+
+/// One spawned worker.
+struct AgentEntry {
+    handle: String,
+    board: String,
+    task_id: String,
+    agent: Agent,
+    session: SessionId,
+    key: String,
+    pid: u32,
+    worker: Mutex<Worker>,
+    run: Mutex<AgentRun>,
+}
+
+impl AgentEntry {
+    fn finished(&self) -> bool {
+        lock(&self.run).exit.is_some()
+    }
+
+    fn state(run: &AgentRun) -> &'static str {
+        let t = &run.tracker;
+        match &run.exit {
+            None if t.mismatch.is_some() => "stopping",
+            None if t.limit.is_some() => "limited",
+            None if t.init.is_none() => "starting",
+            None => "running",
+            Some(_) if t.mismatch.is_some() => "stopped",
+            Some(_) if t.limit.is_some() => "limited",
+            Some(e) if e.code == 0 && t.outcome.as_ref().is_some_and(|o| !o.is_error) => "done",
+            Some(_) => "failed",
+        }
+    }
+
+    /// The short form wait_agents and the agent list use.
+    fn brief(&self) -> Value {
+        let run = lock(&self.run);
+        let mut v = json!({
+            "handle": self.handle, "board": self.board, "task": self.task_id,
+            "role": self.agent.name(), "state": Self::state(&run),
+            "finished": run.exit.is_some(),
+        });
+        if let Some(o) = &run.tracker.outcome {
+            v["is_error"] = json!(o.is_error);
+        }
+        if let Some(r) = &run.tracker.mismatch {
+            v["reason"] = json!(stream::display_line(r, 300));
+        }
+        v
+    }
+
+    /// The full, bounded status for agent_status.
+    fn status(&self, asks: &AskBook) -> Value {
+        let mut v = self.brief();
+        let run = lock(&self.run);
+        let t = &run.tracker;
+        v["agent"] = json!(self.agent.agent_id());
+        v["session_id"] = json!(self.session.as_str());
+        v["pid"] = json!(self.pid);
+        v["events"] = json!(t.recent());
+        v["counts"] =
+            json!({"events": t.events, "tool_uses": t.tool_uses, "unreadable": t.invalid});
+        if let Some(l) = &t.limit {
+            v["limit"] = json!({
+                "source": l.source.name(), "resets_at": l.resets_at, "sticky": l.sticky,
+                "kind": l.kind.as_deref().map(|k| stream::display_line(k, 64)),
+            });
+        }
+        if let Some(o) = &t.outcome {
+            v["result"] = json!({
+                "subtype": stream::display_line(&o.subtype, 64), "is_error": o.is_error,
+                "text": stream::display_text(&o.result, RESULT_TAIL),
+                "num_turns": o.num_turns, "duration_ms": o.duration_ms,
+                "cost_usd": o.total_cost_usd,
+                "usage": {
+                    "input_tokens": o.usage.input_tokens, "output_tokens": o.usage.output_tokens,
+                    "cache_creation_input_tokens": o.usage.cache_creation_input_tokens,
+                    "cache_read_input_tokens": o.usage.cache_read_input_tokens,
+                },
+            });
+        }
+        if let Some(e) = &run.exit {
+            v["exit"] = json!({
+                "code": e.code, "stalled": e.stalled, "killed": e.killed,
+                "stderr_tail": stream::display_text(&e.stderr_tail, STDERR_SHOWN),
+            });
+        }
+        if let Some(r) = &run.report {
+            v["report"] = r.clone();
+        }
+        drop(run);
+        if let Some((id, _, q)) = asks
+            .open_for(AskTarget::Leader)
+            .into_iter()
+            .find(|(_, s, _)| *s == self.key)
+        {
+            v["question"] = json!({"id": id, "text": q});
+        }
+        v
+    }
+}
+
+/// The spawned workers of one server.
+#[derive(Default)]
+struct AgentBook {
+    state: Mutex<AgentBookState>,
+    /// Bumped and notified whenever an agent's state changes (wait_agents).
+    generation: Mutex<u64>,
+    changed: Condvar,
+    events: Mutex<Option<Sender<AgentEvent>>>,
+}
+
+#[derive(Default)]
+struct AgentBookState {
+    next: u64,
+    entries: Vec<Arc<AgentEntry>>,
+}
+
+impl AgentBook {
+    fn get(&self, handle: &str) -> Option<Arc<AgentEntry>> {
+        lock(&self.state)
+            .entries
+            .iter()
+            .find(|e| e.handle == handle)
+            .cloned()
+    }
+
+    fn all(&self) -> Vec<Arc<AgentEntry>> {
+        lock(&self.state).entries.clone()
+    }
+
+    fn bump(&self) {
+        *lock(&self.generation) += 1;
+        self.changed.notify_all();
+    }
+
+    fn emit(&self, e: &AgentEntry, kind: AgentEventKind) {
+        if let Some(tx) = lock(&self.events).as_ref() {
+            let _ = tx.send(AgentEvent {
+                handle: e.handle.clone(),
+                board: e.board.clone(),
+                task_id: e.task_id.clone(),
+                agent: e.agent,
+                session: e.session.clone(),
+                kind,
+            });
+        }
+    }
+
+    /// Adds an entry under the next handle, forgetting the oldest finished ones past the cap.
+    fn insert(&self, make: impl FnOnce(String) -> AgentEntry) -> Arc<AgentEntry> {
+        let mut st = lock(&self.state);
+        st.next += 1;
+        let entry = Arc::new(make(format!("{AGENT_PREFIX}{}", st.next)));
+        st.entries.push(entry.clone());
+        let finished = st.entries.iter().filter(|e| e.finished()).count();
+        if finished > KEEP_FINISHED_AGENTS {
+            let mut drop_n = finished - KEEP_FINISHED_AGENTS;
+            st.entries.retain(|e| {
+                if drop_n > 0 && e.finished() {
+                    drop_n -= 1;
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        entry
+    }
+}
+
+/// The notes file report_done appends to, by agent (the team's names in `$TEAM_WS`).
+fn notes_name(agent: Agent, task: &str) -> String {
+    match agent {
+        Agent::Developer => format!("04_dev_{task}.md"),
+        Agent::Reviewer => format!("review_{task}.md"),
+        Agent::Qc => format!("05_qc_{task}.md"),
+    }
+}
+
+impl ToolEnv {
+    /// Lets spawn_agent start workers (the runtime calls it once the MCP server runs).
+    pub fn set_workers(&self, env: WorkerEnv) {
+        *lock(&self.workers) = Some(env);
+    }
+
+    /// Where worker events go (usage limits for the account switch, P2-14).
+    pub fn set_agent_events(&self, tx: Sender<AgentEvent>) {
+        *lock(&self.agents.events) = Some(tx);
+    }
+
+    /// The session ids of the workers still running (the account switch resumes them).
+    pub fn live_agents(&self) -> Vec<(String, String, SessionId)> {
+        self.agents
+            .all()
+            .into_iter()
+            .filter(|e| !e.finished())
+            .map(|e| (e.handle.clone(), e.task_id.clone(), e.session.clone()))
+            .collect()
+    }
+
+    /// Changes one row by vr-ide itself (no caller revision), retrying a moved board.
+    fn mark_row(&self, feature: &str, id: &str, edit: impl Fn(&mut Row)) -> bool {
+        let r = self.with_store(feature, |s| {
+            s.reload().map_err(Failure::store)?;
+            for _ in 0..3 {
+                match s.update(|b| {
+                    if let Some(row) = b.rows.iter_mut().find(|r| r.id == id) {
+                        edit(row);
+                    }
+                }) {
+                    Ok(_) => return Ok(()),
+                    Err(StoreError::Stale { .. } | StoreError::Diverged { .. }) => continue,
+                    Err(e) => return Err(Failure::store(e)),
+                }
+            }
+            Err(Failure::text("the board kept moving"))
+        });
+        if let Err(f) = &r {
+            lock(&self.notices).push(format!("{feature}: row {id} not updated: {}", f.text));
+        }
+        r.is_ok()
+    }
+
+    /// Records the worker's pid (reconcile pauses the row when it dies with vr-ide) and its
+    /// session id (resume after a stop or a limit).
+    fn record_worker(&self, feature: &str, id: &str, pid: u32, session: &SessionId) {
+        let stamp = ProcStamp::of(pid);
+        let r = self.with_store(feature, |s| {
+            s.reload().map_err(Failure::store)?;
+            s.update_with(|b, pids| {
+                if let Some(row) = b.rows.iter_mut().find(|r| r.id == id) {
+                    row.runtime.session_id = Some(session.as_str().to_owned());
+                }
+                if let Some(stamp) = stamp.clone() {
+                    pids.insert(id.to_owned(), stamp);
+                }
+            })
+            .map_err(Failure::store)
+        });
+        if let Err(f) = r {
+            lock(&self.notices).push(format!(
+                "{feature}: worker of {id} not recorded: {}",
+                f.text
+            ));
+        }
+    }
+
+    /// Forgets the worker's pid once it ended, unless another worker of the row took over.
+    fn forget_worker(&self, feature: &str, id: &str, pid: u32) {
+        let _ = self.with_store(feature, |s| {
+            s.reload().map_err(Failure::store)?;
+            s.update_with(|_, pids| {
+                if pids.get(id).is_some_and(|p| p.pid == pid) {
+                    pids.remove(id);
+                }
+            })
+            .map_err(Failure::store)
+        });
+    }
+
+    fn spawn_agent(this: &Arc<ToolEnv>, args: &Value) -> Result<Value, Failure> {
+        let Some(wenv) = lock(&this.workers).clone() else {
+            return Err(Failure::text(
+                "workers cannot be started in this session (no orchestrator runtime)",
+            ));
+        };
+        let feature = this.feature_of(args);
+        let id = args["id"].as_str().unwrap_or("").to_owned();
+        let role = args["role"].as_str().unwrap_or("");
+        let agent =
+            Agent::parse(role).ok_or_else(|| Failure::text(format!("unknown role {role:?}")))?;
+        let brief = args["brief"].as_str().unwrap_or("").to_owned();
+        if this
+            .agents
+            .all()
+            .iter()
+            .any(|e| e.task_id == id && e.agent == agent && !e.finished())
+        {
+            return Err(Failure::text(format!(
+                "a {} of {id} is still running; wait for it or stop it first",
+                agent.name()
+            )));
+        }
+        let (row, _) = this.with_store(&feature, |s| {
+            s.reload().map_err(Failure::store)?;
+            let b = s
+                .board()
+                .ok_or_else(|| Failure::store(StoreError::NoBoard))?;
+            b.row(&id)
+                .cloned()
+                .ok_or_else(|| Failure::text(format!("no row {id}")))
+        })?;
+        let crates = CrateName::of_files(&row.files);
+        if crates.is_empty() {
+            return Err(Failure::text(format!(
+                "row {id} names no crates/<name>/ file, so its worker would have no light command"
+            )));
+        }
+        let model = Model::parse(row.model.trim()).ok_or_else(|| {
+            Failure::text(format!("row {id} has no usable model; set its Model cell"))
+        })?;
+        let worktree = match &row.runtime.worktree {
+            Some(w) => PathBuf::from(w),
+            None if agent == Agent::Developer => {
+                let git = this.task_git()?;
+                let boards = EnvBoards {
+                    env: this,
+                    feature: &feature,
+                };
+                git.start_task(&boards, &id)
+                    .map_err(Failure::lifecycle)?
+                    .worktree
+            }
+            None => {
+                return Err(Failure::text(format!(
+                    "row {id} has no worktree yet; start it first (start_task or a developer)"
+                )));
+            }
+        };
+        let session =
+            SessionId::generate().map_err(|e| Failure::text(format!("no session id: {e}")))?;
+        let spec = WorkerSpec {
+            task_id: id.clone(),
+            agent,
+            worktree: worktree.clone(),
+            crates,
+            model,
+            session: session.clone(),
+        };
+        let worker = Worker::spawn(&wenv, &spec, Start::New { brief })
+            .map_err(|e| Failure::text(e.to_string()))?;
+        let pid = worker.pid();
+        this.record_worker(&feature, &id, pid, &session);
+        let entry = this.agents.insert(|handle| AgentEntry {
+            handle,
+            board: feature.clone(),
+            task_id: id.clone(),
+            agent,
+            session: session.clone(),
+            key: worker.session_key().to_owned(),
+            pid,
+            worker: Mutex::new(worker),
+            run: Mutex::new(AgentRun {
+                tracker: stream::Tracker::new(&agent.agent_id()),
+                outstanding: 1,
+                exit: None,
+                report: None,
+            }),
+        });
+        let env = Arc::clone(this);
+        let e = entry.clone();
+        std::thread::Builder::new()
+            .name(format!("agent-{id}"))
+            .spawn(move || env.pump(&e))
+            .map_err(|err| {
+                lock(&entry.worker).kill();
+                Failure::text(format!("no reader thread: {err}"))
+            })?;
+        this.agents.bump();
+        Ok(json!({
+            "handle": entry.handle, "board": feature, "task": id, "role": agent.name(),
+            "agent": agent.agent_id(), "session_id": session.as_str(), "pid": pid,
+            "worktree": worktree.to_string_lossy(), "state": "starting",
+        }))
+    }
+
+    /// Reads one worker's stream until it ends, then records its exit.
+    fn pump(&self, e: &AgentEntry) {
+        loop {
+            let line = {
+                let w = lock(&e.worker);
+                match w.lines().recv_timeout(PUMP_POLL) {
+                    Ok(l) => Some(l),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            };
+            let Some(line) = line else { continue };
+            let signals = lock(&e.run).tracker.push_line(&line);
+            for s in signals {
+                self.on_signal(e, s);
+            }
+            self.agents.bump();
+        }
+        let exit = loop {
+            if let Some(x) = lock(&e.worker).wait(PUMP_POLL) {
+                break x;
+            }
+        };
+        lock(&e.run).exit = Some(exit);
+        self.asks.drop_session(&e.key);
+        self.forget_worker(&e.board, &e.task_id, e.pid);
+        self.agents.emit(e, AgentEventKind::Ended);
+        self.agents.bump();
+    }
+
+    fn on_signal(&self, e: &AgentEntry, s: Signal) {
+        match s {
+            Signal::AgentMismatch(why) => {
+                // A wrong agent may already edit with acceptEdits: no grace.
+                lock(&e.worker).kill();
+                let agent = e.agent.agent_id();
+                self.mark_row(&e.board, &e.task_id, |row| {
+                    row.status =
+                        format!("blocked (worker refused: claude did not run agent {agent})");
+                });
+                self.agents.emit(e, AgentEventKind::AgentMismatch(why));
+            }
+            Signal::Limit(l) => self.agents.emit(e, AgentEventKind::Limit(l)),
+            Signal::Result(_) => {
+                let close = {
+                    let mut run = lock(&e.run);
+                    run.outstanding = run.outstanding.saturating_sub(1);
+                    run.outstanding == 0
+                };
+                if close {
+                    lock(&e.worker).close_input();
+                }
+            }
+        }
+    }
+
+    fn agent_status(&self, args: &Value) -> Result<Value, String> {
+        match args.get("handle").and_then(Value::as_str) {
+            Some(h) => {
+                let e = self
+                    .agents
+                    .get(h)
+                    .ok_or_else(|| format!("unknown handle {h}"))?;
+                Ok(e.status(&self.asks))
+            }
+            None => Ok(json!({
+                "agents": self.agents.all().iter().map(|e| e.brief()).collect::<Vec<_>>(),
+            })),
+        }
+    }
+
+    /// A message for a worker: the answer to its open ask_leader question when it has one
+    /// (it is waiting in that call), otherwise a new user turn on its stdin.
+    fn agent_send(&self, args: &Value) -> Result<Value, String> {
+        let h = args["handle"].as_str().unwrap_or("");
+        let text = args["text"].as_str().unwrap_or("");
+        let e = self
+            .agents
+            .get(h)
+            .ok_or_else(|| format!("unknown handle {h}"))?;
+        if e.finished() {
+            return Err(format!("{h} has ended; spawn a new agent to go on"));
+        }
+        if let Some((id, _, _)) = self
+            .asks
+            .open_for(AskTarget::Leader)
+            .into_iter()
+            .find(|(_, s, _)| *s == e.key)
+            && self.asks.answer(&id, AskTarget::Leader, text)
+        {
+            return Ok(json!({"handle": h, "answered": id}));
+        }
+        lock(&e.run).outstanding += 1;
+        let sent = lock(&e.worker).send(text);
+        if let Err(err) = sent {
+            let mut run = lock(&e.run);
+            run.outstanding = run.outstanding.saturating_sub(1);
+            return Err(format!("not sent: {err}"));
+        }
+        Ok(json!({"handle": h, "sent": true}))
+    }
+
+    /// Waits until every named worker ended or the wait is over; returns which ended.
+    fn wait_agents(&self, args: &Value) -> Result<Value, String> {
+        let handles: Vec<String> = args["handles"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let entries = handles
+            .iter()
+            .map(|h| {
+                self.agents
+                    .get(h)
+                    .ok_or_else(|| format!("unknown handle {h}"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let limit = self.cfg.wait.min(MAX_AGENT_WAIT);
+        let wait = args
+            .get("timeout_ms")
+            .and_then(Value::as_u64)
+            .map_or(limit, |ms| Duration::from_millis(ms).min(limit));
+        let start = Instant::now();
+        let deadline = start + wait;
+        let mut generation = lock(&self.agents.generation);
+        loop {
+            if entries.iter().all(|e| e.finished()) {
+                break;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            generation = self
+                .agents
+                .changed
+                .wait_timeout(generation, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        drop(generation);
+        let (done, running): (Vec<_>, Vec<_>) = entries.iter().partition(|e| e.finished());
+        Ok(json!({
+            "finished": done.iter().map(|e| e.brief()).collect::<Vec<_>>(),
+            "running": running.iter().map(|e| e.handle.clone()).collect::<Vec<_>>(),
+            "waited_ms": start.elapsed().as_millis() as u64,
+        }))
+    }
+
+    /// A worker's hand-over: its notes go to `$TEAM_WS` (appended), the summary to its agent
+    /// status; a developer's report moves its row from in progress / fix to review.
+    fn report_done(&self, ctx: &CallCtx, args: &Value) -> Result<Value, String> {
+        let Role::Worker { task_id, agent, .. } = &ctx.role else {
+            return Err("report_done is for workers".into());
+        };
+        let summary = plain(args["summary"].as_str().unwrap_or(""), MAX_SUMMARY as usize);
+        if summary.trim().is_empty() {
+            return Err("the summary is empty".into());
+        }
+        let notes = args
+            .get("notes")
+            .and_then(Value::as_str)
+            .map(|n| plain_notes(n, MAX_NOTES as usize));
+        let key = session_key(&ctx.role);
+        let entry = self
+            .agents
+            .all()
+            .into_iter()
+            .rev()
+            .find(|e| e.key == key && !e.finished());
+        let feature = entry
+            .as_ref()
+            .map_or_else(|| self.cfg.feature.clone(), |e| e.board.clone());
+        let mut out = json!({"recorded": true, "task": task_id, "role": agent.name()});
+        if let Some(n) = notes.as_deref().filter(|n| !n.trim().is_empty()) {
+            let name = notes_name(*agent, task_id);
+            let block = format!(
+                "\n<!-- report_done: {} {} -->\n{}\n",
+                agent.name(),
+                crate::ai::usage::now_secs(),
+                n.trim_end()
+            );
+            store::append_team_file(&self.cfg.repo, &name, &block)
+                .map_err(|e| format!("notes not written: {e}"))?;
+            out["notes"] = json!(format!("{}/workspace/{name}", super::STATE_DIR));
+        }
+        if *agent == Agent::Developer {
+            let moved = std::cell::Cell::new(false);
+            let ok = self.mark_row(&feature, task_id, |row| {
+                if matches!(row.status_kind(), Some(Status::InProgress | Status::Fix)) {
+                    row.status = "review".into();
+                    moved.set(true);
+                }
+            });
+            if ok && moved.get() {
+                out["status"] = json!("review");
+            }
+        }
+        if let Some(e) = entry {
+            lock(&e.run).report = Some(json!({"summary": summary, "notes": out.get("notes")}));
+            self.agents.bump();
+        }
+        Ok(out)
+    }
+}
+
+/// Notes text: as [`plain`], tabs kept too, at most `max` bytes.
+fn plain_notes(text: &str, max: usize) -> String {
+    let mut out = String::new();
+    for c in text.chars().filter(|&c| c == '\t' || shown(c)) {
+        if out.len() + c.len_utf8() > max {
+            break;
+        }
+        out.push(c);
+    }
+    out
 }
 
 // ---------------------------------------------------------------- the tool table
@@ -1549,6 +2573,13 @@ enum Kind {
     AskLeader,
     StartTask,
     CommitTask,
+    SpawnAgent,
+    AgentStatus,
+    AgentSend,
+    WaitAgents,
+    ReportDone,
+    ReportVerdict,
+    MergeTask,
 }
 
 const KINDS: &[Kind] = &[
@@ -1561,8 +2592,15 @@ const KINDS: &[Kind] = &[
     Kind::HeavyStatus,
     Kind::AskUser,
     Kind::AskLeader,
+    Kind::SpawnAgent,
+    Kind::AgentStatus,
+    Kind::AgentSend,
+    Kind::WaitAgents,
+    Kind::ReportDone,
     Kind::StartTask,
     Kind::CommitTask,
+    Kind::ReportVerdict,
+    Kind::MergeTask,
 ];
 
 fn id_schema() -> Value {
@@ -1611,13 +2649,20 @@ impl Kind {
             Kind::AskLeader => "ask_leader",
             Kind::StartTask => "start_task",
             Kind::CommitTask => "commit_task",
+            Kind::ReportVerdict => "report_verdict",
+            Kind::MergeTask => "merge_task",
+            Kind::SpawnAgent => "spawn_agent",
+            Kind::AgentStatus => "agent_status",
+            Kind::AgentSend => "agent_send",
+            Kind::WaitAgents => "wait_agents",
+            Kind::ReportDone => "report_done",
         }
     }
 
     fn allowed(self, role: &Role) -> bool {
         match self {
             Kind::RunHeavy | Kind::HeavyStatus => true,
-            Kind::AskLeader => matches!(role, Role::Worker { .. }),
+            Kind::AskLeader | Kind::ReportDone => matches!(role, Role::Worker { .. }),
             _ => *role == Role::Leader,
         }
     }
@@ -1707,6 +2752,56 @@ impl Kind {
                     "message": {"type": "string", "minLength": 1, "maxLength": MAX_MESSAGE},
                 }}),
             ),
+            Kind::ReportVerdict => (
+                "Records a review (APPROVED, CHANGES_REQUESTED) or QC (QC_PASS, QC_FAIL) verdict on the row for the commit that was judged (full oid or at least 12 hex digits); refused unless that is the row's current task commit. A new commit clears it. text is kept as data.",
+                json!({"type": "object", "additionalProperties": false, "required": ["id", "verdict", "commit"], "properties": {
+                    "board": board_schema(), "id": id_schema(),
+                    "commit": {"type": "string", "minLength": 12, "maxLength": 64, "description": "the commit the reviewer or QC judged"},
+                    "verdict": {"type": "string", "enum": VerdictKind::ALL.map(VerdictKind::as_str)},
+                    "text": {"type": "string", "maxLength": merge::MAX_VERDICT_TEXT},
+                }}),
+            ),
+            Kind::MergeTask => (
+                "Merges the task branch into master through the integration worktree: needs APPROVED (and QC_PASS unless the row is tagged light) on the current commit and a branch within its Files; runs the profile guard and post-merge tests there in a heavy slot, then fast-forwards master (main worktree on master, no local changes in the way). A conflict or failing gate leaves master unchanged and puts the row in fix with the output tail; success removes the task worktree and marks the row done. Refused when the profile has no verified guard or post-merge test command. Returns a handle while the gates run: call merge_task again for the same row to wait for the result. One merge runs at a time; a finished result is answered once, to the next merge_task for that row (the board keeps the outcome either way).",
+                json!({"type": "object", "additionalProperties": false, "required": ["id"], "properties": {
+                    "board": board_schema(), "id": id_schema(), "wait_ms": wait_schema(),
+                }}),
+            ),
+            Kind::SpawnAgent => (
+                "Starts a headless worker (claude -p as vr-team:<role>) for a task row in its worktree .claude/worktrees/<id>, with the brief as its first message. A developer on a row without a worktree runs start_task first; a reviewer or qc needs the worktree already. Returns a handle for agent_status, agent_send and wait_agents.",
+                json!({"type": "object", "additionalProperties": false, "required": ["id", "role", "brief"], "properties": {
+                    "board": board_schema(), "id": id_schema(),
+                    "role": {"type": "string", "enum": ["developer", "reviewer", "qc"]},
+                    "brief": {"type": "string", "minLength": 1, "maxLength": worker::MAX_MESSAGE},
+                }}),
+            ),
+            Kind::AgentStatus => (
+                "State of a worker (starting, running, limited, stopping, done, failed, stopped), its last events, its open question, its report_done summary and, once a turn ended, the result (16 KiB tail, cost, usage). Without handle: every worker in short form.",
+                json!({"type": "object", "additionalProperties": false, "properties": {
+                    "handle": {"type": "string", "maxLength": 32},
+                }}),
+            ),
+            Kind::AgentSend => (
+                "Sends a worker a plain-text message: the answer to its open ask_leader question when it has one, otherwise a new user turn after its current one.",
+                json!({"type": "object", "additionalProperties": false, "required": ["handle", "text"], "properties": {
+                    "handle": {"type": "string", "maxLength": 32},
+                    "text": {"type": "string", "minLength": 1, "maxLength": MAX_SEND},
+                }}),
+            ),
+            Kind::WaitAgents => (
+                "Waits until all the named workers ended, at most timeout_ms (50 s at most), and returns those that ended and those still running.",
+                json!({"type": "object", "additionalProperties": false, "required": ["handles"], "properties": {
+                    "handles": {"type": "array", "minItems": 1, "maxItems": MAX_HANDLES, "items": {"type": "string", "maxLength": 32}},
+                    "timeout_ms": {"type": "integer", "minimum": 0, "maximum": 50000},
+                }}),
+            ),
+            Kind::ReportDone => (
+                "Hands your work over: summary (plain text) for the leader, notes (markdown) appended by vr-ide to your notes file in the team workspace. A developer's row moves to review. Never edit the board yourself.",
+                json!({"type": "object", "additionalProperties": false, "required": ["summary"], "properties": {
+                    "summary": {"type": "string", "minLength": 1, "maxLength": MAX_SUMMARY},
+                    "notes": {"type": "string", "maxLength": MAX_NOTES},
+                }}),
+            ),
         };
         ToolSpec {
             name: self.name().into(),
@@ -1786,6 +2881,19 @@ impl Tool for TeamTool {
             Kind::AskLeader => plain_result(env.ask_tool(ctx, &args, AskTarget::Leader)),
             Kind::StartTask => board(env.start_task(&args)),
             Kind::CommitTask => board(env.commit_task(&args)),
+            Kind::SpawnAgent => board(ToolEnv::spawn_agent(env, &args)),
+            Kind::AgentStatus => plain_result(env.agent_status(&args)),
+            Kind::AgentSend => plain_result(env.agent_send(&args)),
+            Kind::WaitAgents => plain_result(env.wait_agents(&args)),
+            Kind::ReportDone => plain_result(env.report_done(ctx, &args)),
+            Kind::ReportVerdict => board(env.report_verdict(&args)),
+            Kind::MergeTask => match ToolEnv::merge_task(env, &args) {
+                Ok(v) if v["state"] == "running" => {
+                    let handle = v["handle"].as_str().unwrap_or("").to_owned();
+                    ToolResult::handle(&handle, v.to_string())
+                }
+                other => board(other),
+            },
         }
     }
 }
@@ -1969,12 +3077,20 @@ mod tests {
         assert_eq!(v["running"], json!(["T1"]));
         assert!(ready_ids(&v).is_empty(), "{v}");
 
-        ok(call(
-            &fx.env,
-            Kind::BoardSetStatus,
-            l,
-            json!({"id": "T1", "status": "done"}),
-        ));
+        // done is not settable here: only merge_task writes it (stood in for by the store).
+        assert!(
+            refused(call(
+                &fx.env,
+                Kind::BoardSetStatus,
+                l,
+                json!({"id": "T1", "status": "done"}),
+            ))
+            .starts_with("invalid:")
+        );
+        BoardStore::open(&fx.repo, "x", Access::Owner(fx.lock.clone()))
+            .unwrap()
+            .update(|b| b.rows[0].status = "done".into())
+            .unwrap();
         let v = ok(call(&fx.env, Kind::NextReady, l, json!({})));
         assert_eq!(ready_ids(&v), vec!["T2"]);
 
@@ -2095,7 +3211,7 @@ mod tests {
             &fx.env,
             Kind::BoardSetStatus,
             l,
-            json!({"id": "T9", "status": "done"}),
+            json!({"id": "T9", "status": "review"}),
         ));
         assert!(
             refused(call(&fx.env, Kind::BoardUpdate, l, json!({"id": "T1"})))
@@ -2120,7 +3236,7 @@ mod tests {
             &fx.env,
             Kind::BoardSetStatus,
             l,
-            json!({"id": "T1", "status": "done", "revision": rev + 7}),
+            json!({"id": "T1", "status": "review", "revision": rev + 7}),
         );
         assert!(r.structured.as_ref().is_some_and(|s| s["revision"] == rev));
         assert!(refused(r).contains("revision conflict"));
@@ -2133,7 +3249,7 @@ mod tests {
             &fx.env,
             Kind::BoardSetStatus,
             l,
-            json!({"id": "T1", "status": "done"}),
+            json!({"id": "T1", "status": "review"}),
         );
         assert_eq!(r.structured, Some(json!({"revision": rev + 1})));
         assert!(refused(r).contains("revision conflict"));
@@ -2146,7 +3262,7 @@ mod tests {
             &fx.env,
             Kind::BoardSetStatus,
             l,
-            json!({"id": "T1", "status": "done", "revision": rev + 1}),
+            json!({"id": "T1", "status": "review", "revision": rev + 1}),
         ));
         assert_eq!(v["revision"].as_u64().unwrap(), rev + 2);
         assert!(markdown(&fx).contains("changed elsewhere"));
@@ -2724,6 +3840,8 @@ mod tests {
         assert_eq!(
             tool_names(&list),
             [
+                "agent_send",
+                "agent_status",
                 "ask_user",
                 "board_add_task",
                 "board_list",
@@ -2731,9 +3849,13 @@ mod tests {
                 "board_update_task",
                 "commit_task",
                 "heavy_status",
+                "merge_task",
                 "next_ready",
+                "report_verdict",
                 "run_heavy",
-                "start_task"
+                "spawn_agent",
+                "start_task",
+                "wait_agents"
             ]
         );
         let v = rpc(
@@ -2762,12 +3884,15 @@ mod tests {
         let list = rpc(&mut r, &mut w, 1, "tools/list", json!({}));
         assert_eq!(
             tool_names(&list),
-            ["ask_leader", "heavy_status", "run_heavy"]
+            ["ask_leader", "heavy_status", "report_done", "run_heavy"]
         );
         for name in [
             "merge_task",
             "board_set_status",
             "spawn_agent",
+            "agent_status",
+            "agent_send",
+            "wait_agents",
             "start_task",
             "commit_task",
         ] {
@@ -2877,5 +4002,973 @@ mod tests {
         assert_eq!(c["commit"], r.git(&wt, &["rev-parse", "HEAD"]));
         assert_eq!(r.git(&wt, &["log", "-1", "--format=%s"]), "T1: scoped");
         assert_eq!(r.git(&wt, &["status", "--porcelain"]), "?? extra.txt");
+    }
+
+    #[test]
+    fn verdict_and_merge_tools_gate_the_merge_and_write_done_only_through_it() {
+        use crate::orch::lifecycle::testkit;
+        let r = testkit::Repo::new();
+        let gate = r.dir.path().join("gate.sh");
+        let runs = r.dir.path().join("gate-runs");
+        let fail = r.dir.path().join("gate-fails");
+        fs::write(
+            &gate,
+            format!(
+                "#!/bin/sh\npwd -P >> '{}'\nif [ -e '{}' ]; then echo 'test merged::x ... FAILED'; exit 101; fi\necho gate ok\n",
+                runs.display(),
+                fail.display()
+            ),
+        )
+        .unwrap();
+        r.write(
+            &r.root,
+            ".vr-team/local.md",
+            &format!(
+                "---\ncmd_guard: true\ncmd_post_merge_tests: sh {}\n---\n",
+                gate.display()
+            ),
+        );
+        let heavy = Heavy::new(
+            HeavyConfig {
+                lock: r.dir.path().join("heavy.lock"),
+                slots: 1,
+                wait: Duration::from_secs(10),
+                wall: None,
+                poll: Duration::from_millis(50),
+                grace: Duration::from_millis(200),
+                stall_after: None,
+                disk_min_gb: 5,
+                disk_free_gb_for_test: Some("100".into()),
+            },
+            r.dir.path().join("logs"),
+            Watchdog::new(),
+        );
+        let mut tc = ToolConfig::new(&r.root, "x");
+        tc.git = r.opts();
+        let env = ToolEnv::new(tc, Access::Owner(r.lock.clone()), heavy);
+        let l = &Role::Leader;
+        let wt = r.root.join(".claude/worktrees/T1");
+        let w = Role::Worker {
+            task_id: "T1".into(),
+            worktree: wt.clone(),
+            agent: Agent::Developer,
+        };
+        let master = || r.git(&r.root, &["rev-parse", "master"]);
+        let merge = |id: &str| -> ToolResult {
+            for _ in 0..20 {
+                let res = call(
+                    &env,
+                    Kind::MergeTask,
+                    l,
+                    json!({"id": id, "wait_ms": 20000}),
+                );
+                let running = res
+                    .structured
+                    .as_ref()
+                    .is_some_and(|v| v["state"] == "running");
+                if !running {
+                    return res;
+                }
+            }
+            panic!("the merge never finished");
+        };
+
+        // Worker sessions get neither tool, even called directly.
+        for (kind, args) in [
+            (
+                Kind::ReportVerdict,
+                json!({"id": "T1", "verdict": "APPROVED", "commit": "0123456789ab"}),
+            ),
+            (Kind::MergeTask, json!({"id": "T1"})),
+        ] {
+            assert!(!kind.allowed(&w));
+            assert!(refused(call(&env, kind, &w, args)).contains("not available"));
+        }
+        // done is not a status the leader can set.
+        assert!(
+            refused(call(
+                &env,
+                Kind::BoardSetStatus,
+                l,
+                json!({"id": "T1", "status": "done"})
+            ))
+            .starts_with("invalid:")
+        );
+
+        ok(call(&env, Kind::StartTask, l, json!({"id": "T1"})));
+        r.write(&wt, "src/a.rs", "a2\n");
+        let c = ok(call(&env, Kind::CommitTask, l, json!({"id": "T1"})));
+        assert!(
+            refused(call(
+                &env,
+                Kind::ReportVerdict,
+                l,
+                json!({"id": "T1", "verdict": "LGTM", "commit": c["commit"]})
+            ))
+            .starts_with("invalid:")
+        );
+        assert!(refused(merge("T1")).contains("APPROVED"));
+        let v = ok(call(
+            &env,
+            Kind::ReportVerdict,
+            l,
+            json!({"id": "T1", "verdict": "APPROVED", "commit": c["commit"], "text": "review notes | with a pipe"}),
+        ));
+        assert_eq!(v["commit"], c["commit"]);
+        ok(call(
+            &env,
+            Kind::ReportVerdict,
+            l,
+            json!({"id": "T1", "verdict": "QC_PASS", "commit": c["commit"]}),
+        ));
+
+        // A failing post-merge test: fix with the tail, master unchanged.
+        let before = master();
+        fs::write(&fail, "").unwrap();
+        let v = ok(merge("T1"));
+        assert_eq!(v["status"], "fix", "{v}");
+        let tail = v["tail"].as_str().unwrap();
+        assert!(
+            tail.contains("gate step 2/2") && tail.contains("FAILED"),
+            "{tail}"
+        );
+        assert!(v["log"].is_string());
+        assert_eq!(master(), before);
+        let row = ok(call(&env, Kind::BoardList, l, json!({"ids": ["T1"]})));
+        assert_eq!(row["rows"][0]["status"], "fix (merge gate failed)");
+
+        // Fixed: commit, verdicts again, merge passes; done comes from merge_task.
+        fs::remove_file(&fail).unwrap();
+        r.write(&wt, "src/a.rs", "a3\n");
+        let c2 = ok(call(&env, Kind::CommitTask, l, json!({"id": "T1"})));
+        // A verdict for the replaced commit is refused.
+        assert!(
+            refused(call(
+                &env,
+                Kind::ReportVerdict,
+                l,
+                json!({"id": "T1", "verdict": "APPROVED", "commit": c["commit"]}),
+            ))
+            .contains("judge that commit")
+        );
+        for verdict in ["APPROVED", "QC_PASS"] {
+            ok(call(
+                &env,
+                Kind::ReportVerdict,
+                l,
+                json!({"id": "T1", "verdict": verdict, "commit": c2["commit"]}),
+            ));
+        }
+        let v = ok(merge("T1"));
+        assert_eq!(v["status"], "done", "{v}");
+        assert_eq!(v["gates"].as_array().map(Vec::len), Some(2), "{v}");
+        assert_eq!(v["merged"], master());
+        assert_eq!(fs::read_to_string(r.root.join("src/a.rs")).unwrap(), "a3\n");
+        assert!(!wt.exists());
+        let row = ok(call(&env, Kind::BoardList, l, json!({"ids": ["T1"]})));
+        assert_eq!(row["rows"][0]["status"], "done");
+        // Both gate runs ran in the integration worktree.
+        let integration = r.root.join(".claude/worktrees/_integration");
+        let ran = fs::read_to_string(&runs).unwrap();
+        assert_eq!(
+            ran.lines().collect::<Vec<_>>(),
+            [integration.to_str().unwrap(); 2]
+        );
+        // No guard command: merge_task refuses before touching anything.
+        r.write(&r.root, ".vr-team/local.md", "---\n---\n");
+        assert!(refused(merge("T3")).contains("no verified `guard`"));
+        // A guard but no post-merge test command: refused, never merged on the guard alone.
+        r.write(&r.root, ".vr-team/local.md", "---\ncmd_guard: true\n---\n");
+        let why = refused(merge("T3"));
+        assert!(why.contains("no post-merge test command"), "{why}");
+        // The profile's full test row exists but is provisional: refused naming it.
+        r.write(
+            &r.root,
+            ".vr-team/project-profile.md",
+            "# P\n\n## Commands\n| Purpose | Command | Status |\n|---|---|---|\n\
+             | test (full, sign-off only, heavy) | `$TEAM_BIN/run-heavy.sh cargo test --workspace` | provisional |\n",
+        );
+        let why = refused(merge("T3"));
+        assert!(
+            why.contains("test (full") && why.contains("not verified"),
+            "{why}"
+        );
+        // Verified, it is the post-merge gate (a leading run-heavy.sh is dropped: the gate
+        // already holds a slot).
+        r.write(
+            &r.root,
+            ".vr-team/project-profile.md",
+            "# P\n\n## Commands\n| Purpose | Command | Status |\n|---|---|---|\n\
+             | test (full, sign-off only, heavy) | `$TEAM_BIN/run-heavy.sh cargo test --workspace` | verified |\n",
+        );
+        let book = CommandBook::load(&r.root);
+        let key = book.post_merge_key().unwrap();
+        assert_eq!(
+            book.resolve(&key, &Map::new()).unwrap(),
+            [["cargo", "test", "--workspace"]]
+        );
+    }
+
+    #[test]
+    fn merge_task_and_board_set_status_never_deadlock() {
+        use crate::orch::lifecycle::testkit;
+        use std::sync::mpsc;
+        let r = testkit::Repo::new();
+        r.write(
+            &r.root,
+            ".vr-team/local.md",
+            "---\ncmd_guard: true\ncmd_post_merge_tests: true\n---\n",
+        );
+        let heavy = Heavy::new(
+            HeavyConfig {
+                lock: r.dir.path().join("heavy.lock"),
+                slots: 1,
+                wait: Duration::from_secs(10),
+                wall: None,
+                poll: Duration::from_millis(50),
+                grace: Duration::from_millis(200),
+                stall_after: None,
+                disk_min_gb: 5,
+                disk_free_gb_for_test: Some("100".into()),
+            },
+            r.dir.path().join("logs"),
+            Watchdog::new(),
+        );
+        let mut tc = ToolConfig::new(&r.root, "x");
+        tc.git = r.opts();
+        let env = ToolEnv::new(tc, Access::Owner(r.lock.clone()), heavy);
+        let mut other = BoardStore::open(&r.root, "x", Access::Owner(r.lock.clone())).unwrap();
+        other
+            .update(|b| {
+                b.rows[0].status = "merging".into();
+                b.rows[1].status = "merging".into();
+            })
+            .unwrap();
+        let (tx, rx) = mpsc::channel();
+        let (e1, tx1) = (Arc::clone(&env), tx.clone());
+        // merge_task on a merging row (prepare reads the store while the slot is reserved)...
+        let a = std::thread::spawn(move || {
+            for _ in 0..100 {
+                let _ = call(&e1, Kind::MergeTask, &Role::Leader, json!({"id": "T1"}));
+            }
+            tx1.send("merge").unwrap();
+        });
+        // ...while board_set_status moves the other merging row (the store is held, then the
+        // merge slot is consulted).
+        let e2 = Arc::clone(&env);
+        let b = std::thread::spawn(move || {
+            for i in 0..100 {
+                let status = if i % 2 == 0 { "review" } else { "fix" };
+                let _ = call(
+                    &e2,
+                    Kind::BoardSetStatus,
+                    &Role::Leader,
+                    json!({"id": "T2", "status": status}),
+                );
+            }
+            tx.send("status").unwrap();
+        });
+        let mut finished = Vec::new();
+        for _ in 0..2 {
+            finished.push(
+                rx.recv_timeout(Duration::from_secs(60))
+                    .expect("merge_task and board_set_status deadlocked"),
+            );
+        }
+        a.join().unwrap();
+        b.join().unwrap();
+        finished.sort();
+        assert_eq!(finished, ["merge", "status"]);
+        // The slot is free again after refusals.
+        assert!(lock(&env.merge).is_none());
+    }
+
+    #[test]
+    fn a_panicking_merge_job_finishes_with_an_error() {
+        let r = guarded(|| panic!("boom in the gates"));
+        let f = r.unwrap_err();
+        assert!(
+            f.text.contains("boom in the gates") && f.text.contains("merge_task again"),
+            "{}",
+            f.text
+        );
+        assert!(guarded(|| Ok(json!({"ok": true}))).is_ok());
+    }
+
+    // ------------------------------------------------------------ agent tools (P2-12b)
+
+    mod agents {
+        use super::*;
+        use crate::orch::lifecycle::testkit;
+        use crate::orch::mcp::Token;
+        use crate::orch::stream::LimitSource;
+        use crate::orch::worker::{Limits, Sessions};
+        use std::collections::BTreeMap;
+        use std::ffi::OsString;
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+        use std::sync::mpsc::{self, Receiver};
+
+        /// Replays `<task>.jsonl` from `$FAKE_DIR` (the task is the worktree's name), then acts
+        /// on `<task>.mode`: `echo` answers every later stdin line with a result, `wait` (the
+        /// default) reads stdin until vr-ide closes it.
+        const FAKE_CLAUDE: &str = r#"#!/bin/sh
+[ "$1" = --probe ] && exit 0
+task=$(basename "$PWD")
+d="$FAKE_DIR"
+printf '%s\n' "$@" > "$d/argv.$task"
+IFS= read -r first
+printf '%s\n' "$first" > "$d/stdin.$task"
+cat "$d/$task.jsonl"
+case "$(cat "$d/$task.mode" 2>/dev/null)" in
+  echo)
+    while IFS= read -r l; do
+      printf '%s\n' "$l" >> "$d/sent.$task"
+      echo '{"type":"result","subtype":"success","is_error":false,"result":"echoed","num_turns":1}'
+    done ;;
+  *) while IFS= read -r l; do :; done ;;
+esac
+echo done > "$d/exited.$task"
+exit 0
+"#;
+
+        struct Rec(PathBuf);
+
+        impl Sessions for Rec {
+            fn socket_path(&self) -> PathBuf {
+                self.0.clone()
+            }
+            fn issue(&self, _role: Role) -> std::io::Result<Token> {
+                Token::generate()
+            }
+            fn bind_root(&self, _token: &Token, _pid: u32) -> bool {
+                true
+            }
+            fn revoke(&self, _token: &Token) {}
+        }
+
+        struct AFx {
+            env: Arc<ToolEnv>,
+            repo: testkit::Repo,
+            fake: PathBuf,
+            events: Receiver<AgentEvent>,
+        }
+
+        fn script(path: &Path, body: &str) {
+            fs::write(path, body).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+            // A child forked by another test thread may still hold the write fd: wait for ETXTBSY
+            // to pass before the real exec.
+            for _ in 0..200 {
+                match Command::new(path).arg("--probe").status() {
+                    Ok(_) => return,
+                    Err(e)
+                        if e.raw_os_error() == Some(rustix::io::Errno::TXTBSY.raw_os_error()) =>
+                    {
+                        std::thread::sleep(Duration::from_millis(10))
+                    }
+                    Err(e) => panic!("{e}"),
+                }
+            }
+            panic!("{} stays busy", path.display());
+        }
+
+        /// Rows `(id, status, stream)`: each row's worker replays that stream (a fixture name, or
+        /// literal lines when it does not end in `.jsonl`).
+        fn afx(rows: &[(&str, &str, &str)], workers: bool) -> AFx {
+            let repo = testkit::Repo::new();
+            let mut board = String::from(
+                "# Board\n\n| ID | Task | Owner | Depends on | Tags | Rules | Files | Verify with | Size | Model | Status | Rounds |\n|---|---|---|---|---|---|---|---|---|---|---|---|\n",
+            );
+            for (id, status, _) in rows {
+                board.push_str(&format!(
+                    "| {id} | task {id} | fe | — | | BASE | `crates/demo/src/{id}.rs` | test | S | opus | {status} | 0 |\n"
+                ));
+            }
+            board.push_str("| N1 | no crate | fe | — | | BASE | `docs/x.md` | test | S | opus | queued | 0 |\n");
+            fs::write(repo.root.join(".vr-team/workspace/02_tasks-x.md"), board).unwrap();
+            let base = repo.dir.path().canonicalize().unwrap();
+            let fake = base.join("fake");
+            let run = base.join("run");
+            let bin = base.join("bin");
+            for d in [&fake, &run, &bin] {
+                fs::create_dir_all(d).unwrap();
+            }
+            fs::set_permissions(&run, fs::Permissions::from_mode(0o700)).unwrap();
+            script(&bin.join("claude"), FAKE_CLAUDE);
+            for (id, _, stream) in rows {
+                let text = if *stream == "oversized" {
+                    crate::orch::stream::tests::oversized_stream()
+                } else if stream.ends_with(".jsonl") {
+                    fs::read_to_string(crate::orch::stream::tests::fixture_dir().join(stream))
+                        .unwrap()
+                } else {
+                    format!("{stream}\n")
+                };
+                fs::write(fake.join(format!("{id}.jsonl")), text).unwrap();
+            }
+            let heavy = Heavy::new(
+                HeavyConfig {
+                    lock: base.join("heavy.lock"),
+                    slots: 1,
+                    wait: Duration::from_secs(10),
+                    wall: None,
+                    poll: Duration::from_millis(50),
+                    grace: Duration::from_millis(200),
+                    stall_after: None,
+                    disk_min_gb: 5,
+                    disk_free_gb_for_test: Some("100".into()),
+                },
+                base.join("logs"),
+                Watchdog::new(),
+            );
+            let mut tc = ToolConfig::new(&repo.root, "x");
+            tc.git = repo.opts();
+            tc.wait = Duration::from_secs(20);
+            let env = ToolEnv::new(tc, Access::Owner(repo.lock.clone()), heavy);
+            let (tx, events) = mpsc::channel();
+            env.set_agent_events(tx);
+            if workers {
+                let base_env: Vec<(OsString, OsString)> = [
+                    ("PATH", "/usr/bin:/bin"),
+                    ("HOME", repo.home.to_str().unwrap()),
+                    ("FAKE_DIR", fake.to_str().unwrap()),
+                    ("LANG", "C"),
+                ]
+                .into_iter()
+                .map(|(k, v)| (k.into(), v.into()))
+                .collect();
+                env.set_workers(WorkerEnv {
+                    repo: repo.root.clone(),
+                    claude: bin.join("claude"),
+                    vr_ide: PathBuf::from("/opt/vr-ide/bin/vr-ide"),
+                    state_dir: base.join("state"),
+                    run_dir: run.clone(),
+                    base_env,
+                    sessions: Arc::new(Rec(run.join("1.sock"))),
+                    dog: Watchdog::new(),
+                    limits: Limits {
+                        stall: Duration::from_secs(60),
+                        wall: Duration::from_secs(600),
+                        grace: Duration::from_millis(300),
+                    },
+                    live: Arc::default(),
+                });
+            }
+            AFx {
+                env,
+                repo,
+                fake,
+                events,
+            }
+        }
+
+        fn spawn(fx: &AFx, id: &str, role: &str) -> String {
+            let v = ok(call(
+                &fx.env,
+                Kind::SpawnAgent,
+                &Role::Leader,
+                json!({"id": id, "role": role, "brief": format!("Brief for {id}: build it.")}),
+            ));
+            assert_eq!(v["state"], "starting");
+            v["handle"].as_str().unwrap().to_owned()
+        }
+
+        fn status(fx: &AFx, h: &str) -> Value {
+            ok(call(
+                &fx.env,
+                Kind::AgentStatus,
+                &Role::Leader,
+                json!({"handle": h}),
+            ))
+        }
+
+        fn row(fx: &AFx, id: &str) -> Value {
+            let v = ok(call(
+                &fx.env,
+                Kind::BoardList,
+                &Role::Leader,
+                json!({"ids": [id]}),
+            ));
+            v["rows"][0].clone()
+        }
+
+        fn kill(fx: &AFx, h: &str) {
+            let e = fx.env.agents.get(h).unwrap();
+            lock(&e.worker).kill();
+            let end = Instant::now() + Duration::from_secs(10);
+            while !e.finished() {
+                assert!(Instant::now() < end, "{h} never ended");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+
+        fn worker_role(fx: &AFx, id: &str, agent: Agent) -> Role {
+            Role::Worker {
+                task_id: id.into(),
+                worktree: fx.repo.root.join(".claude/worktrees").join(id),
+                agent,
+            }
+        }
+
+        #[test]
+        fn recorded_streams_replayed_through_the_supervisor_end_in_the_right_state() {
+            let cases = [
+                ("T1", "normal.jsonl", "done"),
+                ("T2", "tool_use.jsonl", "done"),
+                ("T3", "error_result.jsonl", "failed"),
+                ("T4", "unknown_event.jsonl", "done"),
+                ("T5", "hostile.jsonl", "done"),
+                ("T6", "oversized", "done"),
+                ("T7", "usage_limit.jsonl", "limited"),
+                ("T8", "agent_fallback.jsonl", "stopped"),
+            ];
+            let rows: Vec<_> = cases.iter().map(|(id, f, _)| (*id, "queued", *f)).collect();
+            let fx = afx(&rows, true);
+            let handles: Vec<String> = cases
+                .iter()
+                .map(|(id, ..)| spawn(&fx, id, "developer"))
+                .collect();
+            let v = ok(call(
+                &fx.env,
+                Kind::WaitAgents,
+                &Role::Leader,
+                json!({"handles": handles, "timeout_ms": 20000}),
+            ));
+            assert_eq!(v["running"], json!([]), "{v}");
+            assert_eq!(v["finished"].as_array().unwrap().len(), cases.len());
+            let mut states = BTreeMap::new();
+            for (h, (id, _, want)) in handles.iter().zip(cases) {
+                let s = status(&fx, h);
+                assert_eq!(s["task"], id);
+                assert_eq!(s["state"], want, "{id}: {s:#}");
+                states.insert(id, s);
+            }
+
+            // A normal run: started by start_task in its worktree, the brief as its first
+            // message, its session on the board, its pid gone with it.
+            let t1 = &states["T1"];
+            let wt = fx.repo.root.join(".claude/worktrees/T1");
+            assert_eq!(
+                fs::read_to_string(fx.fake.join("stdin.T1")).unwrap().trim(),
+                crate::orch::worker::user_message("Brief for T1: build it.")
+            );
+            let argv = fs::read_to_string(fx.fake.join("argv.T1")).unwrap();
+            assert!(argv.contains("vr-team:developer\n") && argv.contains("--model\nopus\n"));
+            let r = row(&fx, "T1");
+            assert_eq!(r["status"], "in progress");
+            assert_eq!(r["runtime"]["worktree"], wt.to_str().unwrap());
+            assert_eq!(r["runtime"]["session_id"], t1["session_id"]);
+            assert_eq!(t1["agent"], "vr-team:developer");
+            assert_eq!(t1["result"]["is_error"], false);
+            assert_eq!(t1["result"]["num_turns"], 3);
+            assert_eq!(t1["result"]["usage"]["output_tokens"], 950);
+            assert!(
+                t1["result"]["text"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("Done: stream.rs")
+            );
+            assert_eq!(t1["exit"]["code"], 0);
+            assert_eq!(t1["counts"]["events"], 3);
+            assert!(
+                fx.fake.join("exited.T1").exists(),
+                "input closed after the result"
+            );
+            assert_eq!(states["T2"]["counts"]["tool_uses"], 2);
+            assert_eq!(states["T3"]["result"]["subtype"], "error_during_execution");
+            assert_eq!(states["T4"]["counts"]["unreadable"], 3);
+
+            // Hostile text reaches the leader display-safe; the raw ESC never does.
+            let t5 = states["T5"].to_string();
+            let t5v: Value = serde_json::from_str(&t5).unwrap();
+            for e in t5v["events"].as_array().unwrap() {
+                let e = e.as_str().unwrap();
+                assert!(
+                    !e.chars().any(crate::ui::safe_text::is_unsafe_char),
+                    "{e:?}"
+                );
+            }
+            let text = t5v["result"]["text"].as_str().unwrap();
+            assert!(
+                !text.contains('\u{1b}') && text.contains("^[]52;"),
+                "{text:?}"
+            );
+            assert!(!t5.contains('\u{1b}'));
+
+            // The oversized line is dropped by the supervisor; the rest is read.
+            let t6 = &states["T6"];
+            assert!(t6["events"].to_string().contains("after the big line"));
+            assert_eq!(t6["counts"]["events"], 3);
+
+            // A usage limit: from the structured event, sent once to the app.
+            let t7 = &states["T7"];
+            assert_eq!(t7["limit"]["source"], "rate_limit_event");
+            assert_eq!(t7["limit"]["resets_at"], 1764514800);
+            assert_eq!(t7["limit"]["kind"], "five_hour");
+
+            // The agent check: killed, its row blocked with the reason.
+            let t8 = &states["T8"];
+            assert!(
+                t8["reason"]
+                    .as_str()
+                    .unwrap()
+                    .contains("did not load agent vr-team:developer")
+            );
+            assert_eq!(t8["exit"]["killed"], true);
+            let r8 = row(&fx, "T8");
+            assert_eq!(
+                r8["status"],
+                "blocked (worker refused: claude did not run agent vr-team:developer)"
+            );
+
+            let events: Vec<AgentEvent> = fx.events.try_iter().collect();
+            let limits: Vec<_> = events
+                .iter()
+                .filter_map(|e| match &e.kind {
+                    AgentEventKind::Limit(l) => Some((e.task_id.clone(), l.source)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(limits, [("T7".to_owned(), LimitSource::RateLimitEvent)]);
+            let mismatches: Vec<_> = events
+                .iter()
+                .filter(|e| matches!(e.kind, AgentEventKind::AgentMismatch(_)))
+                .map(|e| e.task_id.clone())
+                .collect();
+            assert_eq!(mismatches, ["T8"]);
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|e| e.kind == AgentEventKind::Ended)
+                    .count(),
+                cases.len()
+            );
+            let limited = events.iter().find(|e| e.task_id == "T7").unwrap();
+            assert_eq!(limited.session.as_str(), t7["session_id"].as_str().unwrap());
+            assert!(fx.env.live_agents().is_empty());
+
+            // The short list without a handle.
+            let all = ok(call(&fx.env, Kind::AgentStatus, &Role::Leader, json!({})));
+            assert_eq!(all["agents"].as_array().unwrap().len(), cases.len());
+        }
+
+        #[test]
+        fn agent_send_answers_an_open_question_or_starts_a_turn() {
+            let init =
+                fs::read_to_string(crate::orch::stream::tests::fixture_dir().join("normal.jsonl"))
+                    .unwrap();
+            let first = init.lines().next().unwrap().to_owned();
+            let fx = afx(&[("T1", "queued", &first)], true);
+            fs::write(fx.fake.join("T1.mode"), "echo").unwrap();
+            let h = spawn(&fx, "T1", "developer");
+            let end = Instant::now() + Duration::from_secs(10);
+            while status(&fx, &h)["state"] != "running" {
+                assert!(Instant::now() < end);
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            // A new turn on its stdin.
+            let v = ok(call(
+                &fx.env,
+                Kind::AgentSend,
+                &Role::Leader,
+                json!({"handle": h, "text": "Also cover \u{1b}[2J text."}),
+            ));
+            assert_eq!(v["sent"], true);
+            let end = Instant::now() + Duration::from_secs(10);
+            while status(&fx, &h).get("result").is_none() {
+                assert!(Instant::now() < end);
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let sent = fs::read_to_string(fx.fake.join("sent.T1")).unwrap();
+            assert_eq!(
+                sent.trim(),
+                crate::orch::worker::user_message("Also cover \u{1b}[2J text.")
+            );
+            assert_eq!(
+                status(&fx, &h)["state"],
+                "running",
+                "the brief's turn is still open"
+            );
+
+            // The worker asks the leader: agent_status shows it, agent_send answers it.
+            let w = worker_role(&fx, "T1", Agent::Developer);
+            let q = ok(call(
+                &fx.env,
+                Kind::AskLeader,
+                &w,
+                json!({"question": "Which file?", "wait_ms": 0}),
+            ));
+            assert_eq!(q["state"], "open");
+            let s = status(&fx, &h);
+            assert_eq!(s["question"]["text"], "Which file?");
+            let v = ok(call(
+                &fx.env,
+                Kind::AgentSend,
+                &Role::Leader,
+                json!({"handle": h, "text": "stream.rs"}),
+            ));
+            assert_eq!(v["answered"], q["id"]);
+            let a = ok(call(
+                &fx.env,
+                Kind::AskLeader,
+                &w,
+                json!({"check": q["id"], "wait_ms": 0}),
+            ));
+            assert_eq!(a["answer"], "stream.rs");
+            assert_eq!(
+                fs::read_to_string(fx.fake.join("sent.T1"))
+                    .unwrap()
+                    .lines()
+                    .count(),
+                1,
+                "an answer is not a turn"
+            );
+
+            // Unknown handles and ended agents are refused.
+            assert!(
+                refused(call(
+                    &fx.env,
+                    Kind::AgentSend,
+                    &Role::Leader,
+                    json!({"handle": "agent-99", "text": "x"})
+                ))
+                .contains("unknown")
+            );
+            kill(&fx, &h);
+            assert!(
+                refused(call(
+                    &fx.env,
+                    Kind::AgentSend,
+                    &Role::Leader,
+                    json!({"handle": h, "text": "x"})
+                ))
+                .contains("ended")
+            );
+        }
+
+        #[test]
+        fn wait_agents_is_bounded_and_returns_what_finished() {
+            let init =
+                fs::read_to_string(crate::orch::stream::tests::fixture_dir().join("normal.jsonl"))
+                    .unwrap();
+            let first = init.lines().next().unwrap().to_owned();
+            let fx = afx(
+                &[("T1", "queued", &first), ("T2", "queued", "normal.jsonl")],
+                true,
+            );
+            let slow = spawn(&fx, "T1", "developer");
+            let quick = spawn(&fx, "T2", "developer");
+            let t = Instant::now();
+            let v = ok(call(
+                &fx.env,
+                Kind::WaitAgents,
+                &Role::Leader,
+                json!({"handles": [slow, quick], "timeout_ms": 1500}),
+            ));
+            let took = t.elapsed();
+            assert!(
+                took >= Duration::from_millis(1400) && took < Duration::from_secs(5),
+                "{took:?}"
+            );
+            assert_eq!(v["running"], json!([slow]));
+            assert_eq!(v["finished"][0]["handle"], quick);
+            assert_eq!(v["finished"][0]["state"], "done");
+            // The schema caps the wait at 50 s and the handles at 16; others are refused.
+            for args in [
+                json!({"handles": [slow], "timeout_ms": 50001}),
+                json!({"handles": []}),
+                json!({"handles": ["heavy-1"]}),
+                json!({"handles": vec!["agent-1"; 17]}),
+            ] {
+                assert!(
+                    refused(call(&fx.env, Kind::WaitAgents, &Role::Leader, args))
+                        .contains("invalid")
+                );
+            }
+            assert!(
+                refused(call(
+                    &fx.env,
+                    Kind::WaitAgents,
+                    &Role::Leader,
+                    json!({"handles": ["agent-77"]})
+                ))
+                .contains("unknown")
+            );
+            // A second developer of a running task is refused; ending it lets wait return.
+            assert!(
+                refused(call(
+                    &fx.env,
+                    Kind::SpawnAgent,
+                    &Role::Leader,
+                    json!({"id": "T1", "role": "developer", "brief": "again"})
+                ))
+                .contains("still running")
+            );
+            kill(&fx, &slow);
+            let v = ok(call(
+                &fx.env,
+                Kind::WaitAgents,
+                &Role::Leader,
+                json!({"handles": [slow]}),
+            ));
+            assert_eq!(v["finished"][0]["state"], "failed");
+        }
+
+        #[test]
+        fn spawn_agent_refusals_and_roles() {
+            let fx = afx(&[("T1", "queued", "normal.jsonl")], false);
+            let l = &Role::Leader;
+            let brief = |id: &str, role: &str| json!({"id": id, "role": role, "brief": "go"});
+            assert!(
+                refused(call(&fx.env, Kind::SpawnAgent, l, brief("T1", "developer")))
+                    .contains("cannot be started")
+            );
+            let fx = afx(&[("T1", "queued", "normal.jsonl")], true);
+            assert!(
+                refused(call(&fx.env, Kind::SpawnAgent, l, brief("T1", "reviewer")))
+                    .contains("no worktree yet")
+            );
+            assert!(
+                refused(call(&fx.env, Kind::SpawnAgent, l, brief("N1", "developer")))
+                    .contains("names no crates/")
+            );
+            assert!(
+                refused(call(&fx.env, Kind::SpawnAgent, l, brief("T9", "developer")))
+                    .contains("no row T9")
+            );
+            for bad in [
+                brief("T1", "leader"),
+                json!({"id": "T1", "role": "developer", "brief": ""}),
+                json!({"id": "T 1", "role": "developer", "brief": "x"}),
+                json!({"id": "T1", "role": "developer"}),
+            ] {
+                assert!(refused(call(&fx.env, Kind::SpawnAgent, l, bad)).contains("invalid"));
+            }
+            // No worker gets the leader's agent tools, even called directly; the leader gets no
+            // report_done.
+            let w = worker_role(&fx, "T1", Agent::Developer);
+            for (kind, args) in [
+                (Kind::SpawnAgent, brief("T1", "developer")),
+                (Kind::AgentStatus, json!({})),
+                (Kind::AgentSend, json!({"handle": "agent-1", "text": "x"})),
+                (Kind::WaitAgents, json!({"handles": ["agent-1"]})),
+            ] {
+                assert!(!kind.allowed(&w));
+                assert!(refused(call(&fx.env, kind, &w, args)).contains("not available"));
+            }
+            assert!(!Kind::ReportDone.allowed(l));
+            assert!(
+                refused(call(&fx.env, Kind::ReportDone, l, json!({"summary": "x"})))
+                    .contains("not available")
+            );
+            // A finished developer's row can get a reviewer in the same worktree.
+            let h = spawn(&fx, "T1", "developer");
+            ok(call(&fx.env, Kind::WaitAgents, l, json!({"handles": [h]})));
+            let r = spawn(&fx, "T1", "reviewer");
+            let v = ok(call(&fx.env, Kind::WaitAgents, l, json!({"handles": [r]})));
+            assert_eq!(v["finished"][0]["role"], "reviewer");
+            // The fixture's init lists every team agent, so the reviewer passes the check too.
+            assert_eq!(v["finished"][0]["state"], "done", "{v}");
+            let argv = fs::read_to_string(fx.fake.join("argv.T1")).unwrap();
+            assert!(argv.contains("vr-team:reviewer\n"));
+        }
+
+        #[test]
+        fn report_done_appends_notes_and_moves_a_developer_row_to_review() {
+            let first =
+                fs::read_to_string(crate::orch::stream::tests::fixture_dir().join("normal.jsonl"))
+                    .unwrap()
+                    .lines()
+                    .next()
+                    .unwrap()
+                    .to_owned();
+            let fx = afx(
+                &[
+                    ("T1", "queued", "normal.jsonl"),
+                    ("T2", "queued", "normal.jsonl"),
+                    ("T3", "queued", &first),
+                ],
+                true,
+            );
+            assert_eq!(row(&fx, "T1")["status"], "queued");
+            ok(call(
+                &fx.env,
+                Kind::BoardSetStatus,
+                &Role::Leader,
+                json!({"id": "T1", "status": "in progress"}),
+            ));
+            ok(call(
+                &fx.env,
+                Kind::BoardSetStatus,
+                &Role::Leader,
+                json!({"id": "T2", "status": "review"}),
+            ));
+            let dev = worker_role(&fx, "T1", Agent::Developer);
+            let v = ok(call(
+                &fx.env,
+                Kind::ReportDone,
+                &dev,
+                json!({"summary": "built \u{1b}[2Jit", "notes": "# Notes\n\tline \u{1b}]52;c;x\u{7}one\n"}),
+            ));
+            assert_eq!(v["notes"], ".vr-team/workspace/04_dev_T1.md");
+            assert_eq!(v["status"], "review");
+            assert_eq!(row(&fx, "T1")["status"], "review");
+            ok(call(
+                &fx.env,
+                Kind::ReportDone,
+                &dev,
+                json!({"summary": "round 1", "notes": "## Round 1\nfixed"}),
+            ));
+            let notes =
+                fs::read_to_string(fx.repo.root.join(".vr-team/workspace/04_dev_T1.md")).unwrap();
+            assert!(notes.contains("# Notes\n\tline ]52;c;xone"), "{notes:?}");
+            assert!(notes.contains("## Round 1\nfixed"));
+            assert!(!notes.contains('\u{1b}') && !notes.contains('\u{7}'));
+            assert_eq!(notes.matches("<!-- report_done: developer ").count(), 2);
+            // A reviewer's notes go to its own file; the row stays as it is.
+            let rev = worker_role(&fx, "T2", Agent::Reviewer);
+            let v = ok(call(
+                &fx.env,
+                Kind::ReportDone,
+                &rev,
+                json!({"summary": "APPROVED", "notes": "verdict text"}),
+            ));
+            assert_eq!(v["notes"], ".vr-team/workspace/review_T2.md");
+            assert!(v.get("status").is_none());
+            assert_eq!(row(&fx, "T2")["status"], "review");
+            // A link planted as the notes file is never followed.
+            let qc = worker_role(&fx, "T2", Agent::Qc);
+            let target = fx.repo.dir.path().join("outside.md");
+            fs::write(&target, "keep").unwrap();
+            std::os::unix::fs::symlink(
+                &target,
+                fx.repo.root.join(".vr-team/workspace/05_qc_T2.md"),
+            )
+            .unwrap();
+            assert!(
+                refused(call(
+                    &fx.env,
+                    Kind::ReportDone,
+                    &qc,
+                    json!({"summary": "x", "notes": "y"})
+                ))
+                .contains("notes not written")
+            );
+            assert_eq!(fs::read_to_string(&target).unwrap(), "keep");
+            // A running worker's report shows in its status.
+            let h = spawn(&fx, "T3", "developer");
+            let dev3 = worker_role(&fx, "T3", Agent::Developer);
+            let v = ok(call(
+                &fx.env,
+                Kind::ReportDone,
+                &dev3,
+                json!({"summary": "all green"}),
+            ));
+            assert_eq!(v["status"], "review");
+            assert!(v.get("notes").is_none());
+            assert_eq!(status(&fx, &h)["report"]["summary"], "all green");
+            kill(&fx, &h);
+        }
     }
 }

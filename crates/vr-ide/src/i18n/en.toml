@@ -1014,3 +1014,9 @@ s_blocked = "blocked"
 s_done = "done"
 s_dropped = "dropped"
 s_split = "split"
+
+# P2-9: a team leader without the native team tools (own section; keep other tasks' keys out).
+[team_native]
+viewer = "AI team: another vr-ide runs this repo's team; this leader works without the team tools"
+off = "AI team: the team tools are not running for this folder; this leader works without them"
+failed = "AI team: the team tools could not be set up ({error}); this leader works without them"
