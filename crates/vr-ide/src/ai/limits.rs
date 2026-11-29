@@ -590,6 +590,18 @@ pub fn limit_hit(tool: &str, screen: &str) -> Option<LimitHit> {
     limit_hit_at(tool, &rows, cols, usage::now_secs(), Zone::local())
 }
 
+/// The matcher on one message (no screen around it): `text`, trimmed, is wholly one of the
+/// tool's limit messages, its reset read at `now` (unix seconds) in `zone`. For text that comes
+/// as a message, such as a worker's stream-json result (P2-14); a model's own words that merely
+/// quote the message inside other text do not match.
+pub fn message_limit(tool: &str, text: &str, now: i64, zone: &Zone) -> Option<LimitHit> {
+    let found = Tool::of(tool)?.limit(text.trim())?;
+    Some(LimitHit {
+        resets_at: found.reset.and_then(|t| parse_when(t, now, zone)),
+        sticky: found.sticky,
+    })
+}
+
 /// [`limit_hit`] on a screen `cols` wide at `now` (unix seconds), screen times read in `zone`.
 pub fn limit_hit_at(
     tool: &str,
@@ -1699,7 +1711,7 @@ fn act(app: &mut App, i: usize, found: Seen, now: Instant) -> bool {
 
 /// A new limit until `t` on an account entry: the later reset wins with its own kind, so a short
 /// window limit never shortens a longer (sticky) one still in force.
-fn record_limit(e: &mut AccountState, t: i64, sticky: bool) {
+pub fn record_limit(e: &mut AccountState, t: i64, sticky: bool) {
     match e.limited_until {
         // A guess gives way to any reset the tool showed or reported.
         Some(old) if old > t && !e.guessed => {}
@@ -1714,7 +1726,7 @@ fn record_limit(e: &mut AccountState, t: i64, sticky: bool) {
 
 /// A limit with no known reset (FR-1): limited until `t` (now + [`GUESSED_LIMIT`]) as a guess,
 /// unless a limit is already recorded.
-fn record_guess(e: &mut AccountState, t: i64) {
+pub fn record_guess(e: &mut AccountState, t: i64) {
     if e.limited_until.is_none() {
         e.limited_until = Some(t);
         e.sticky = false;
@@ -1792,3 +1804,52 @@ pub(crate) fn on_report(app: &mut App, i: usize) {
 #[cfg(test)]
 #[path = "limits_tests.rs"]
 mod tests;
+
+/// P2-14: the matcher on one message, as a worker's stream-json result carries it.
+#[cfg(test)]
+mod message_tests {
+    use super::*;
+
+    #[test]
+    fn message_limit_matches_only_the_whole_message() {
+        // 2025-11-30 12:00 UTC; the recorded fixture's text resets at 3pm UTC that day.
+        let now = crate::ai::usage::days_from_civil(2025, 11, 30) * 86_400 + 12 * 3600;
+        let utc = Zone::fixed("UTC", 0);
+        let hit = message_limit(
+            "claude",
+            "  You've hit your 5-hour limit \u{b7} resets 3pm (UTC)\n",
+            now,
+            &utc,
+        )
+        .expect("the limit message");
+        assert_eq!(hit.resets_at, Some(now + 3 * 3600));
+        assert!(!hit.sticky);
+        let sticky = message_limit("claude", "You're out of usage credits", now, &utc).unwrap();
+        assert!(sticky.sticky && sticky.resets_at.is_none());
+        // A model quoting the message inside its own words is no limit.
+        for text in [
+            "As requested: You've hit your 5-hour limit \u{b7} resets 3pm (UTC)",
+            "You've hit your 5-hour limit \u{b7} resets 3pm (UTC) and more",
+            "",
+        ] {
+            assert_eq!(message_limit("claude", text, now, &utc), None, "{text:?}");
+        }
+        assert_eq!(
+            message_limit("gemini", "You've hit your 5-hour limit", now, &utc),
+            None
+        );
+    }
+
+    #[test]
+    fn a_recorded_limit_keeps_the_later_reset_and_a_guess_gives_way() {
+        let mut e = AccountState::default();
+        record_guess(&mut e, 100);
+        assert_eq!((e.limited_until, e.guessed), (Some(100), true));
+        record_limit(&mut e, 50, false);
+        assert_eq!((e.limited_until, e.guessed), (Some(50), false));
+        record_limit(&mut e, 40, true);
+        assert_eq!((e.limited_until, e.sticky), (Some(50), false));
+        record_guess(&mut e, 900);
+        assert_eq!(e.limited_until, Some(50));
+    }
+}
