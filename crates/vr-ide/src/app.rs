@@ -154,6 +154,11 @@ pub struct App {
     pub clipboard: Box<dyn Clipboard>,
     pub fs_rx: Option<Receiver<FsEvent>>,
     pub(crate) watcher: Option<Watcher>,
+    /// A remote window's watches on the server (the explorer's folders); the local `watcher`
+    /// keeps only vr-ide's own config files then (SEC-R8).
+    pub(crate) place_watcher: Option<Box<dyn vr_fs::WatchSet>>,
+    /// Where watcher events go, kept so a place watcher can join the same channel.
+    fs_tx: Option<mpsc::Sender<FsEvent>>,
     /// The terminal reports keys with the kitty protocol (all chords reachable).
     pub keyboard_enhanced: bool,
     /// A cell's size in device pixels in the window (0 x 0 in a terminal), which embedded
@@ -324,6 +329,8 @@ impl App {
             clipboard,
             fs_rx: None,
             watcher: None,
+            place_watcher: None,
+            fs_tx: None,
             keyboard_enhanced: false,
             cell_px: (0, 0),
             #[cfg(test)]
@@ -474,7 +481,22 @@ impl App {
     /// [`App::work_dir`]).
     pub fn active_root(&self) -> Option<&Root> {
         let file = self.active_doc().and_then(|d| d.path.as_deref());
+        if self.is_remote() {
+            // Whether a server folder is gone is the explorer's last answer from the server,
+            // never a stat of this disk.
+            return self
+                .workspace
+                .active_root_by(file, |r| self.root_missing(&r.path));
+        }
         self.workspace.active_root(file)
+    }
+
+    /// The explorer's mark for the root `path`: its folder was not found when last read.
+    pub(crate) fn root_missing(&self, path: &Path) -> bool {
+        self.explorer
+            .roots
+            .iter()
+            .any(|r| r.path == path && r.missing)
     }
 
     /// Where something that needs a folder but not a project runs (a new terminal, a
@@ -586,7 +608,7 @@ impl App {
     /// Starts the file watcher; open documents and later opens are watched.
     pub fn start_watcher(&mut self) {
         let (tx, rx) = mpsc::channel();
-        match Watcher::new(tx) {
+        match Watcher::new(tx.clone()) {
             Ok(mut w) => {
                 let own = w.own_writes();
                 let mut failed = Vec::new();
@@ -600,12 +622,51 @@ impl App {
                 }
                 self.watcher = Some(w);
                 self.fs_rx = Some(rx);
+                self.fs_tx = Some(tx);
                 self.watch_config_files();
                 for e in failed {
                     self.warn(self.tf("app.watch_failed", &[("error", &e)]));
                 }
+                self.ensure_place_watcher();
             }
             Err(e) => self.warn(self.tf("app.watch_off", &[("error", &e)])),
+        }
+    }
+
+    /// A remote window watches the explorer's folders on the server, through the same channel
+    /// as the local watcher (late listings are announced there too). Folder watches the local
+    /// watcher held before the window became remote end; it keeps the config files.
+    pub(crate) fn ensure_place_watcher(&mut self) {
+        if !self.is_remote() || self.place_watcher.is_some() {
+            return;
+        }
+        let Some(tx) = self.fs_tx.clone() else {
+            return;
+        };
+        match self.fs().watcher(tx) {
+            Ok(w) => {
+                let old: Vec<PathBuf> = self.explorer.watched.drain().collect();
+                if let Some(local) = &mut self.watcher {
+                    local.unwatch_dirs(&old); // place: local-state
+                }
+                self.place_watcher = Some(w);
+            }
+            Err(e) => {
+                let error = crate::ui::safe_text::sanitize(&e.to_string());
+                self.warn(self.tf("app.watch_off", &[("error", &error)]));
+            }
+        }
+    }
+
+    /// The watches of the workspace folders: the server's in a remote window, else the local
+    /// watcher.
+    fn ws_watcher(&mut self) -> Option<&mut (dyn vr_fs::WatchSet + 'static)> {
+        if self.is_remote() {
+            self.place_watcher.as_deref_mut()
+        } else {
+            self.watcher
+                .as_mut()
+                .map(|w| w as &mut (dyn vr_fs::WatchSet + 'static))
         }
     }
 
@@ -628,10 +689,11 @@ impl App {
     /// A folder that cannot be watched is named once and counted as done, so it is not
     /// retried on every event (it still refreshes after our own operations).
     pub(crate) fn sync_explorer_watches(&mut self) {
-        let ex = &self.explorer;
-        if !ex.watching {
+        if !self.explorer.watching {
             return;
         }
+        self.ensure_place_watcher();
+        let ex = &self.explorer;
         // Every root's own folder is watched (its top level is always listed), plus each
         // expanded folder.
         // A root marked missing already has its one notice; a watch would only fail and
@@ -661,7 +723,8 @@ impl App {
         // a root not found here is marked missing and named once, instead of a watch error.
         // One stat per root about to be watched, never per frame.
         let mut found_missing = Vec::new();
-        if self.workspace.is_multi() {
+        // (A remote window learns it from the server's listing instead, never this disk.)
+        if self.workspace.is_multi() && !self.is_remote() {
             new.retain(|p| {
                 let lost = roots.contains(p)
                     && matches!(std::fs::metadata(p), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
@@ -681,7 +744,7 @@ impl App {
             return;
         }
         let mut failed = Vec::new();
-        if let Some(w) = &mut self.watcher {
+        if let Some(w) = self.ws_watcher() {
             for p in &gone {
                 w.unwatch_dir(p);
             }
@@ -696,6 +759,7 @@ impl App {
         }
         self.explorer.watched.extend(new);
         for e in failed {
+            let e = crate::ui::safe_text::sanitize(&e);
             self.warn(self.tf("app.explorer_watch", &[("error", &e)]));
         }
     }
@@ -1952,8 +2016,13 @@ impl App {
             .iter()
             .map(|r| (r.path.clone(), r.name.clone()))
             .collect();
-        // Detached: the walk ends when it is done or when `index_rx` is dropped.
-        drop(vr_fs::FileIndex::build_roots(roots, tx));
+        if let Some(remote) = self.remote() {
+            // The server lists its own files (SEC-R8): this disk is never walked.
+            remote.file_list(roots, tx);
+        } else {
+            // Detached: the walk ends when it is done or when `index_rx` is dropped.
+            drop(vr_fs::FileIndex::build_roots(roots, tx));
+        }
         self.index_rx = Some(rx);
     }
 
