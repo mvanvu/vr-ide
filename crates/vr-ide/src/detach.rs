@@ -71,22 +71,29 @@ pub enum Report {
 /// Reads the window process's stdout until it reports; any other line but an empty one is
 /// passed to `echo` (it would have reached the terminal). A report starts a line of its own:
 /// the writer puts a newline before it. `None`: the process closed stdout without a report.
-pub fn read_report(from: impl BufRead, echo: &mut dyn Write) -> Option<Report> {
-    for line in from.lines() {
-        let Ok(line) = line else {
-            return None;
-        };
-        if line == SHOWN {
+pub fn read_report(mut from: impl BufRead, echo: &mut dyn Write) -> Option<Report> {
+    // Bytes, not text: a line that is not UTF-8 must not end the read (the launcher would then
+    // hold the terminal until the window closes).
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        match from.read_until(b'\n', &mut line) {
+            Ok(0) | Err(_) => return None,
+            Ok(_) => {}
+        }
+        let text = line.strip_suffix(b"\n").unwrap_or(&line);
+        let text = text.strip_suffix(b"\r").unwrap_or(text);
+        if text == SHOWN.as_bytes() {
             return Some(Report::Shown);
         }
-        if let Some(e) = line.strip_prefix(START_ERROR) {
-            return Some(Report::StartError(e.to_string()));
+        if let Some(e) = text.strip_prefix(START_ERROR.as_bytes()) {
+            return Some(Report::StartError(String::from_utf8_lossy(e).into_owned()));
         }
-        if !line.is_empty() {
-            let _ = writeln!(echo, "{line}");
+        if !text.is_empty() {
+            let _ = echo.write_all(text);
+            let _ = echo.write_all(b"\n");
         }
     }
-    None
 }
 
 /// How the launch of the window process went.
@@ -159,7 +166,7 @@ pub fn window_shown() {
         return;
     }
     // The report goes out last, so the launcher exits only once nothing writes to the terminal.
-    let pipe = rustix::io::dup(io::stdout()).map(File::from);
+    let pipe = report_pipe();
     let _ = io::stdout().flush();
     if let Err(e) = leave_terminal(log) {
         eprintln!("vr-ide: cannot leave the terminal: {e}");
@@ -167,6 +174,15 @@ pub fn window_shown() {
     if let Ok(mut pipe) = pipe {
         let _ = writeln!(pipe, "\n{SHOWN}");
     }
+}
+
+/// A copy of stdout (the report pipe while the launcher waits), close-on-exec: a process
+/// another thread starts meanwhile must not inherit it.
+pub fn report_pipe() -> io::Result<File> {
+    Ok(File::from(rustix::io::fcntl_dupfd_cloexec(
+        io::stdout(),
+        3,
+    )?))
 }
 
 /// The window could not start: tell the launcher and end the process (it falls back to the
@@ -196,20 +212,39 @@ fn leave_terminal(log: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Opens the window log for appending, emptied first when it grew past [`LOG_LIMIT`].
+/// Opens the window log for appending, emptied first when it grew past [`LOG_LIMIT`]. As the
+/// server's log (`vr-server` `log.rs`): a new state dir is private, a link at the path is not
+/// followed, a FIFO is refused at once (never waited on: the window would freeze at its first
+/// frame), the file must be this user's regular file, and its mode is set to 0600.
 pub fn open_log(log: &Path) -> io::Result<File> {
     if let Some(dir) = log.parent() {
-        std::fs::create_dir_all(dir)?;
+        crate::recovery::create_private_dir(dir)?;
     }
     let mut opts = OpenOptions::new();
     opts.create(true).append(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+        opts.mode(0o600).custom_flags(
+            (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32,
+        );
     }
     let file = opts.open(log)?;
-    if file.metadata()?.len() > LOG_LIMIT {
+    let meta = file.metadata()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if !meta.file_type().is_file() || meta.uid() != rustix::process::geteuid().as_raw() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "the window log is not your own regular file",
+            ));
+        }
+        if meta.permissions().mode() & 0o777 != 0o600 {
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+    }
+    if meta.len() > LOG_LIMIT {
         file.set_len(0)?;
     }
     Ok(file)

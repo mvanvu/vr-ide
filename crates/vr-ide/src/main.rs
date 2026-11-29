@@ -91,6 +91,22 @@ fn main() -> Result<()> {
             }
         }
     }
+    // The display connection comes before the session lock and restore: a display that does
+    // not answer (a stale DISPLAY under ssh or tmux) is a start error before any terminal or
+    // saved AI conversation is resumed, so the terminal UI that takes over resumes them once.
+    #[cfg(feature = "window")]
+    let mut display = None;
+    #[cfg(feature = "window")]
+    if window {
+        match vr_window::app::connect() {
+            Ok(d) => display = Some(d),
+            Err(e) if detached => detach::start_error(&e.to_string()),
+            Err(e) => {
+                eprintln!("vr-ide: {e}; running in the terminal instead");
+                window = false;
+            }
+        }
+    }
 
     if window {
         // The window draws any colour, whatever COLORTERM the launcher had.
@@ -138,9 +154,9 @@ fn main() -> Result<()> {
     }
 
     #[cfg(feature = "window")]
-    if window {
+    if let Some(display) = display {
         let recovery_dir = vr_config::state_dir().join("recovery");
-        match vr_ide::window_frontend::run(&mut app, &recovery_dir) {
+        match vr_ide::window_frontend::run(display, &mut app, &recovery_dir) {
             Ok(run) => {
                 return event_loop::exit_with(
                     run.result,

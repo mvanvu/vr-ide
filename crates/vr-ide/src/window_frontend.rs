@@ -481,8 +481,13 @@ pub struct WindowRun {
 
 /// Runs the app in its own window until it quits. `Err` when the window could not be shown
 /// (the caller falls back to the terminal; nothing of the window touched the app).
+/// `display` is the connection made before the app was set up (`vr_window::app::connect`);
 /// `recovery_dir` is where a lost X11 server still gets the unsaved buffers written.
-pub fn run(app: &mut App, recovery_dir: &Path) -> Result<WindowRun, StartError> {
+pub fn run(
+    display: vr_window::app::Display,
+    app: &mut App,
+    recovery_dir: &Path,
+) -> Result<WindowRun, StartError> {
     let _ = RECOVERY_DIR.set(recovery_dir.to_path_buf());
     vr_window::app::on_x11_connection_lost(x11_connection_lost);
     let (fonts, font_warning) = FontSet::new(&font_config(&app.settings, 1.0));
@@ -507,7 +512,7 @@ pub fn run(app: &mut App, recovery_dir: &Path) -> Result<WindowRun, StartError> 
     handler
         .start_warnings
         .extend(font_warning.map(|w| font_notice_in(lang, &w, options.fonts.config())));
-    vr_window::app::run(options, &mut handler)?;
+    display.run(options, &mut handler)?;
     Ok(WindowRun {
         result: handler.take_result(),
         sigterm: handler.sigterm_default(),

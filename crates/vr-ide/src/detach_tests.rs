@@ -215,3 +215,86 @@ fn a_window_process_that_ends_before_showing_hands_back_its_status() {
         other => panic!("expected the process to end: {other:?}"),
     }
 }
+
+/// Review W1 finding 3: a line that is not UTF-8 before the report is passed on as it is and
+/// never ends the read (the launcher would hold the terminal until the window closes).
+#[test]
+fn a_line_that_is_not_utf8_is_passed_on_and_the_report_still_counts() {
+    let mut echo = Vec::new();
+    let input = b"bad \xff\xfe bytes\nvr-ide-window-shown\n";
+    assert_eq!(read_report(&input[..], &mut echo), Some(Report::Shown));
+    assert_eq!(echo, b"bad \xff\xfe bytes\n");
+    let mut echo = Vec::new();
+    let input = b"\xc3\nvr-ide-window-start-error no \xff display\n";
+    assert_eq!(
+        read_report(&input[..], &mut echo),
+        Some(Report::StartError("no \u{fffd} display".into()))
+    );
+}
+
+/// Review W1 finding 2: the copy of the report pipe is close-on-exec, so no process the window
+/// starts meanwhile inherits it.
+#[cfg(unix)]
+#[test]
+fn the_report_pipe_copy_is_close_on_exec() {
+    let pipe = detach::report_pipe().unwrap();
+    let flags = rustix::io::fcntl_getfd(&pipe).unwrap();
+    assert!(flags.contains(rustix::io::FdFlags::CLOEXEC), "{flags:?}");
+}
+
+/// Review W1 finding 1: a link at the log's path is refused (its target is never written).
+#[cfg(unix)]
+#[test]
+fn a_link_at_the_log_path_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("elsewhere");
+    std::fs::write(&target, "kept\n").unwrap();
+    let log = dir.path().join(detach::LOG_NAME);
+    std::os::unix::fs::symlink(&target, &log).unwrap();
+    assert!(detach::open_log(&log).is_err());
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "kept\n");
+}
+
+/// Review W1 finding 1: a FIFO at the log's path is refused at once (an open that waited for a
+/// reader would freeze the window at its first frame).
+#[cfg(unix)]
+#[test]
+fn a_fifo_at_the_log_path_is_refused_without_waiting() {
+    use rustix::fs::{CWD, FileType, Mode, mknodat};
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join(detach::LOG_NAME);
+    mknodat(CWD, &log, FileType::Fifo, Mode::from_raw_mode(0o600), 0).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let path = log.clone();
+    std::thread::spawn(move || {
+        let _ = tx.send(detach::open_log(&path).is_err());
+    });
+    let refused = rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("open_log waited on the FIFO");
+    assert!(refused, "a FIFO is not a log");
+}
+
+/// Review W1 finding 1: an existing log readable by others is narrowed to 0600; a new state
+/// dir is made private (0700).
+#[cfg(unix)]
+#[test]
+fn an_existing_wide_log_is_narrowed_and_a_new_state_dir_is_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join(detach::LOG_NAME);
+    std::fs::write(&log, "old\n").unwrap();
+    std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o644)).unwrap();
+    detach::open_log(&log).unwrap();
+    let mode = std::fs::metadata(&log).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+
+    let fresh = dir.path().join("new-state").join(detach::LOG_NAME);
+    detach::open_log(&fresh).unwrap();
+    let dir_mode = std::fs::metadata(fresh.parent().unwrap())
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(dir_mode, 0o700);
+}
