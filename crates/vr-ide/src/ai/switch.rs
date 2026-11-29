@@ -1656,6 +1656,7 @@ mod tests {
         app.orch = Runtime::for_test(Paths {
             run_dir: d.path().join("run"),
             log_dir: d.path().join("logs"),
+            state_dir: d.path().join("state"),
         });
         pass(&mut app, Instant::now());
         crate::ai::team_start::start(&mut app, "").unwrap();
