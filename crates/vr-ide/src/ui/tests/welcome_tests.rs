@@ -1135,9 +1135,9 @@ fn a_four_week_month_leaves_no_dead_row_under_the_page() {
     let rows = lines(&mut app, 120, 36);
     let rule = rows.iter().position(|r| r.contains("LỊCH")).unwrap();
     let left = |r: &String| r.chars().take(57).collect::<String>();
-    // Rule, heading, four weeks, then the page (numeral, can chi, spirit) runs on to the seventh block
+    // Rule, heading, four weeks, then the page (numeral, can chi) runs on to the sixth block
     // row; the almanac lines follow with no blank row between.
-    for r in &rows[rule..rule + 9] {
+    for r in &rows[rule..rule + 8] {
         assert!(
             !left(r).trim().is_empty(),
             "blank row inside the block:\n{}",
@@ -1145,7 +1145,7 @@ fn a_four_week_month_leaves_no_dead_row_under_the_page() {
         );
     }
     assert!(
-        left(&rows[rule + 8]).contains("Tiết"),
+        left(&rows[rule + 7]).contains("Tiết"),
         "{}",
         rows.join("\n")
     );
@@ -1347,5 +1347,88 @@ fn a_section_rule_shows_a_count_only_when_entries_are_hidden() {
     let screen = lines(&mut app, 120, 40).join("\n");
     assert!(screen.contains("RECENT ─"), "{screen}");
     assert!(!screen.contains(" · +"), "{screen}");
+    set_today(TEST_TODAY);
+}
+
+/// The x (counted from `from`) where the value of each of Giờ tốt / Nên / Kiêng starts.
+fn list_value_columns(rows: &[String], from: usize) -> Vec<(&'static str, usize)> {
+    let mut found = Vec::new();
+    for row in rows {
+        let part: Vec<char> = row.chars().skip(from).collect();
+        let text: String = part.iter().collect();
+        for label in ["Giờ tốt", "Nên", "Kiêng"] {
+            let Some(rest) = text.trim_start().strip_prefix(label) else {
+                continue;
+            };
+            // Skip rows of the block that merely start with the word (a wrapped hours line has
+            // no label).
+            if !rest.starts_with("  ") {
+                continue;
+            }
+            let lead = text.chars().count() - text.trim_start().chars().count();
+            let value = rest.chars().take_while(|c| *c == ' ').count();
+            found.push((label, lead + label.chars().count() + value));
+        }
+    }
+    found
+}
+
+#[test]
+fn gio_tot_nen_and_kieng_start_their_values_at_one_column() {
+    // Page form (left-bottom, 120 columns): all three rows, one value column.
+    let mut app = on(welcome_app(), NOV_2026, Lang::Vi);
+    let page = list_value_columns(&lines(&mut app, 120, 36)[..], 0)
+        .into_iter()
+        .collect::<Vec<_>>();
+    let labels: Vec<_> = page.iter().map(|(l, _)| *l).collect();
+    assert_eq!(labels, ["Giờ tốt", "Nên", "Kiêng"], "{page:?}");
+    assert!(page.iter().all(|(_, x)| *x == page[0].1), "{page:?}");
+    // Strip form (80x24 shows Giờ tốt; a taller screen adds Nên and Kiêng): the same column.
+    for (w, h) in [(80, 24), (80, 40)] {
+        let rows = lines(&mut app, w, h);
+        let strip = list_value_columns(&rows, 41);
+        assert!(
+            strip.iter().any(|(l, _)| *l == "Giờ tốt"),
+            "{w}x{h}: {strip:?}\n{}",
+            rows.join("\n")
+        );
+        assert!(
+            strip.iter().all(|(_, x)| *x == strip[0].1),
+            "{w}x{h}: {strip:?}"
+        );
+    }
+    set_today(TEST_TODAY);
+}
+
+#[test]
+fn a_five_week_month_keeps_the_six_row_page_and_the_recent_files() {
+    // Jan 2025 (the test day) has five weeks: the spirit sits on the tiết row, the page is six
+    // rows, so the lines under it do not move and RECENT keeps what it showed before.
+    set_today(TEST_TODAY);
+    let mut app = multi_root_app();
+    let rows = lines(&mut app, 120, 40);
+    let screen = rows.join("\n");
+    let rule = rows.iter().position(|r| r.contains("CALENDAR")).unwrap();
+    let left = |r: &String| r.chars().take(57).collect::<String>();
+    let tiet = left(&rows[rule + 7]);
+    assert!(
+        tiet.contains("Tiết Đông chí") && tiet.contains("Hắc Đạo"),
+        "{screen}"
+    );
+    assert!(screen.contains("RECENT · +2 more"), "{screen}");
+    // A six-week month keeps the spirit on the page, one row below the can chi.
+    let mut app = on(welcome_app(), NOV_2026, Lang::Vi);
+    let rows = lines(&mut app, 120, 36);
+    let rule = rows.iter().position(|r| r.contains("LỊCH")).unwrap();
+    assert!(
+        left(&rows[rule + 7]).contains("Hoàng Đạo"),
+        "{}",
+        rows.join("\n")
+    );
+    assert!(
+        left(&rows[rule + 8]).contains("Tiết"),
+        "{}",
+        rows.join("\n")
+    );
     set_today(TEST_TODAY);
 }
