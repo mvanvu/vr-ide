@@ -65,6 +65,10 @@ const LOCAL_STATE: &[&str] = &[
     "orch/store.rs",
     "orch/heavy.rs",
     "orch/watchdog.rs",
+    // The runtime refuses remote windows before any local call; the shim is the re-executed
+    // vr-ide that supervises those local children (SEC-O8, SEC-O13).
+    "orch/runtime.rs",
+    "orch/shim.rs",
 ];
 
 /// A line whose `//` comment (never a string literal) carries one of these says why its local
