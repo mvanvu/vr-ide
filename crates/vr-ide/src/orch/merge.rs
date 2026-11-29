@@ -118,11 +118,22 @@ pub struct Reported {
     pub revision: u64,
 }
 
-/// Stores `verdict` (with its text, as data) on row `id`, bound to the row's current commit.
+/// Whether `given` (a full oid or a prefix of at least 12 hex digits) names `commit`.
+fn names_commit(given: &str, commit: &str) -> bool {
+    let given = given.trim().to_ascii_lowercase();
+    (12..=64).contains(&given.len())
+        && given.bytes().all(|b| b.is_ascii_hexdigit())
+        && commit.to_ascii_lowercase().starts_with(&given)
+}
+
+/// Stores `verdict` (with its text, as data) on row `id` for the commit `judged` (full oid or
+/// a prefix of at least 12 hex digits), which must be the row's current commit: a verdict on a
+/// commit that has since been replaced is refused, never moved onto the new one.
 pub fn report_verdict(
     boards: &impl Boards,
     id: &str,
     verdict: VerdictKind,
+    judged: &str,
     text: &str,
 ) -> Result<Reported> {
     let text: String = text.chars().take(MAX_VERDICT_TEXT).collect();
@@ -142,6 +153,12 @@ pub fn report_verdict(
                 "{id} has no task commit yet; a verdict binds to the commit commit_task made"
             ));
         };
+        if !names_commit(judged, &commit) {
+            return refuse(format!(
+                "the verdict names commit {judged:?}, but {id} is at {commit}; judge that commit \
+                 (a full oid or at least 12 hex digits)"
+            ));
+        }
         let record = Verdict {
             verdict: verdict.as_str().to_owned(),
             commit: commit.clone(),
@@ -173,6 +190,8 @@ pub struct GateOutcome {
     /// The output tail (at most [`MAX_TAIL`] bytes are kept).
     pub tail: String,
     pub log: Option<PathBuf>,
+    /// The gate commands that were run (or meant to be), in order.
+    pub ran: Vec<String>,
 }
 
 /// Runs the merge gates (guard + post-merge tests) in the integration worktree `cwd`.
@@ -203,6 +222,8 @@ pub enum MergeResult {
         recovered: bool,
         /// What the cleanup did (or why a step was skipped).
         cleanup: Vec<String>,
+        /// The gate commands of the build that was fast-forwarded.
+        gates: Vec<String>,
         revision: u64,
     },
     /// A conflict or a failing gate: master unchanged, the row in `fix`.
@@ -211,6 +232,9 @@ pub enum MergeResult {
         reason: String,
         tail: String,
         log: Option<PathBuf>,
+        gates: Vec<String>,
+        /// What the leader does next.
+        hint: String,
         revision: u64,
     },
 }
@@ -342,6 +366,15 @@ pub fn prepare(git: &TaskGit, boards: &impl Boards, id: &str) -> Result<Prepared
         return refuse(format!("{id} has no task commit; call commit_task first"));
     };
     verdicts_ok(&row, &commit)?;
+    // A main worktree off the main branch is refused before any build (ff_only checks again).
+    let expected = format!("refs/heads/{}", git.main().as_str());
+    let head = git.writer().main_head()?;
+    if head.as_deref() != Some(expected.as_str()) {
+        return Err(LifecycleError::Git(WriteError::WrongHead {
+            expected: git.main().as_str().to_owned(),
+            found: head.unwrap_or_else(|| "a detached HEAD".to_owned()),
+        }));
+    }
     // Review P2-8a F1/#11: the whole branch must be in scope, and the merge takes exactly the
     // tip that was checked, which must be the reviewed commit.
     let tip = git.branch_scope_ok(&row)?;
@@ -395,19 +428,72 @@ fn persist(boards: &impl Boards, id: &str, f: impl FnOnce(&mut MergeState)) -> R
     })
 }
 
-/// Puts the integration worktree on `oid`; a merge left half-done there (a restart mid-merge)
-/// is aborted first.
+/// Puts the integration worktree on `oid`, clean. Anything left in it (a merge half-done by a
+/// crash, files a gate wrote) makes the plain checkout unsafe, so the worktree is restored
+/// instead (`integration_restore`, which touches only `_integration`); it must be clean
+/// afterwards, so one bad run never carries into or blocks the next build.
 fn detach(git: &TaskGit, oid: &Oid) -> Result<()> {
     let w = git.writer();
-    match w.checkout_detach(oid) {
-        Ok(()) => Ok(()),
-        Err(first) => {
-            if w.merge_abort().is_err() {
-                return Err(first.into());
-            }
-            Ok(w.checkout_detach(oid)?)
-        }
+    let dirty = !w.integration_status()?.is_empty();
+    if dirty || w.checkout_detach(oid).is_err() {
+        w.integration_restore(oid)?;
     }
+    let left = w.integration_status()?;
+    if !left.is_empty() {
+        return refuse(format!(
+            "the integration worktree still has changes after a reset: {}",
+            lifecycle::listed(&left)
+        ));
+    }
+    Ok(())
+}
+
+/// [`detach`] after a failed build; its failure is reported with the result, not dropped.
+fn reset_note(git: &TaskGit, oid: &Oid) -> String {
+    match detach(git, oid) {
+        Ok(()) => String::new(),
+        Err(e) => format!("\n(the integration worktree could not be reset to {oid}: {e})"),
+    }
+}
+
+/// The main worktree must be on the main branch with no local change to a file the merge
+/// brings, checked before the gates run (ff_only checks again right before it moves master).
+fn main_ready(git: &TaskGit, base: &Oid, merged: &Oid) -> Result<()> {
+    let w = git.writer();
+    let expected = format!("refs/heads/{}", git.main().as_str());
+    let head = w.main_head()?;
+    if head.as_deref() != Some(expected.as_str()) {
+        return Err(LifecycleError::Git(WriteError::WrongHead {
+            expected: git.main().as_str().to_owned(),
+            found: head.unwrap_or_else(|| "a detached HEAD".to_owned()),
+        }));
+    }
+    let brought = w.diff_files(base, merged)?;
+    let blocking: Vec<String> = w
+        .main_changes()?
+        .into_iter()
+        .filter(|p| brought.iter().any(|b| b == p))
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    if !blocking.is_empty() {
+        return Err(LifecycleError::Git(WriteError::Dirty(format!(
+            "local changes to {} would be overwritten by the merge",
+            lifecycle::listed(&blocking)
+        ))));
+    }
+    Ok(())
+}
+
+/// What the leader does after a conflict: the task branch takes the main branch in first.
+fn conflict_hint(git: &TaskGit, id: &str) -> String {
+    format!(
+        "master changed the same lines: set {id} back to in progress; in its worktree {} run \
+         `git merge {}`, have the developer resolve the conflicted files, commit the merge \
+         there; commit_task then records it (taken_over, new base); review/QC again and call \
+         merge_task",
+        git.worktree_of(id).display(),
+        git.main().as_str()
+    )
 }
 
 fn merge_message(row: &Row, branch: &str) -> String {
@@ -510,7 +596,7 @@ fn run_steps(
 ) -> std::result::Result<MergeResult, Stop> {
     let id = plan.id.as_str();
     if let Some(commit) = &plan.already {
-        return finish(git, boards, plan, commit, 0);
+        return finish(git, boards, plan, commit, 0, Vec::new());
     }
     let w = git.writer();
     let branch = TaskGit::branch_of(id)?;
@@ -529,47 +615,90 @@ fn run_steps(
             Ok(oid) => oid,
             Err(WriteError::Conflict(text)) => {
                 let _ = w.merge_abort();
-                let _ = detach(git, &base);
-                return fix(boards, id, "merge conflict", &text, None);
+                let note = reset_note(git, &base);
+                let hint = conflict_hint(git, id);
+                return fix(
+                    boards,
+                    id,
+                    "merge conflict",
+                    &format!("{text}{note}"),
+                    None,
+                    Vec::new(),
+                    hint,
+                );
             }
             Err(e) => {
-                let _ = detach(git, &base);
-                return Err(e.into());
+                let note = reset_note(git, &base);
+                return Err(LifecycleError::Refused(format!("git: {e}{note}")).into());
             }
         };
         if merged == base {
-            // "Already up to date": the task commit is already in master.
-            return finish(git, boards, plan, base.as_str(), attempt + 1);
+            // "Already up to date": only fine when the reviewed commit really is in master
+            // (the branch may have been moved back to an older commit meanwhile).
+            if !w.is_ancestor(&tip, &base)? {
+                return Err(LifecycleError::Refused(format!(
+                    "{branch} no longer holds the reviewed commit {tip}; nothing was merged"
+                ))
+                .into());
+            }
+            return finish(git, boards, plan, base.as_str(), attempt + 1, Vec::new());
         }
         let parents = w.parents(&merged)?;
         if parents != [base.clone(), tip.clone()] {
-            let _ = detach(git, &base);
+            let note = reset_note(git, &base);
             return Err(LifecycleError::Refused(format!(
                 "{branch} moved after its scope check (merged {}, checked {tip}); nothing was \
-                 merged, call merge_task again",
+                 merged, call merge_task again{note}",
                 parents
                     .get(1)
                     .map_or_else(|| "nothing".to_owned(), |p| p.as_str().to_owned())
             ))
             .into());
         }
+        if let Err(e) = main_ready(git, &base, &merged) {
+            let _ = reset_note(git, &base);
+            return Err(e.into());
+        }
         persist(boards, id, |m| {
             m.phase = PHASE_GATING.to_owned();
             m.gated = Some(merged.as_str().to_owned());
         })?;
         let gate = gates.run(&w.integration_path());
-        if !gate.passed {
+        // A gate that changed the tree did not test the commit that would be fast-forwarded.
+        let changed = w.integration_status()?;
+        if !gate.passed || !changed.is_empty() {
+            let mut tail = gate.tail.clone();
+            if !changed.is_empty() {
+                tail.push_str(&format!(
+                    "\nthe gates changed the integration worktree (tracked or untracked files): {}",
+                    lifecycle::listed(&changed)
+                ));
+            }
             // The merge is committed (detached) in the integration worktree; going back to
             // master drops it. Master never saw it.
-            let _ = detach(git, &base);
-            return fix(boards, id, "merge gate failed", &gate.tail, gate.log);
+            tail.push_str(&reset_note(git, &base));
+            let hint = format!(
+                "fix the failure in the task worktree, commit_task, review/QC again, then \
+                 merge_task {id}"
+            );
+            return fix(
+                boards,
+                id,
+                "merge gate failed",
+                &tail,
+                gate.log,
+                gate.ran,
+                hint,
+            );
         }
         persist(boards, id, |m| m.phase = PHASE_GATED.to_owned())?;
         if w.branch_oid(git.main())? != base {
             continue;
         }
         match w.ff_only(git.main(), &merged) {
-            Ok(()) => return finish(git, boards, plan, merged.as_str(), attempt + 1),
+            Ok(()) => {
+                return finish(git, boards, plan, merged.as_str(), attempt + 1, gate.ran);
+            }
             Err(WriteError::NotFastForward(_)) => continue,
             Err(e @ WriteError::HeadMoved { .. }) => {
                 return Err(Stop {
@@ -597,6 +726,8 @@ fn fix(
     reason: &str,
     output: &str,
     log: Option<PathBuf>,
+    gates: Vec<String>,
+    hint: String,
 ) -> std::result::Result<MergeResult, Stop> {
     let tail = tail_of(output, MAX_TAIL);
     let kept = tail.clone();
@@ -620,6 +751,8 @@ fn fix(
         reason: reason.to_owned(),
         tail,
         log,
+        gates,
+        hint,
         revision,
     })
 }
@@ -631,6 +764,7 @@ fn finish(
     plan: &Prepared,
     commit: &str,
     builds: u32,
+    gates: Vec<String>,
 ) -> std::result::Result<MergeResult, Stop> {
     let id = plan.id.as_str();
     let after = |e: LifecycleError| Stop {
@@ -694,6 +828,7 @@ fn finish(
         builds,
         recovered: plan.recovered,
         cleanup,
+        gates,
         revision,
     })
 }
@@ -744,9 +879,15 @@ mod tests {
         (s, c.commit)
     }
 
+    /// Reports `kind` for T1's current commit.
+    fn verdict(boards: &Mutex<BoardStore>, kind: VerdictKind, text: &str) -> Result<Reported> {
+        let commit = row(boards, "T1").runtime.commit.unwrap_or_default();
+        report_verdict(boards, "T1", kind, &commit, text)
+    }
+
     fn approve(boards: &Mutex<BoardStore>) {
-        report_verdict(boards, "T1", VerdictKind::Approved, "ok").unwrap();
-        report_verdict(boards, "T1", VerdictKind::QcPass, "walked").unwrap();
+        verdict(boards, VerdictKind::Approved, "ok").unwrap();
+        verdict(boards, VerdictKind::QcPass, "walked").unwrap();
     }
 
     /// A gate that counts its runs, checks it sees the merged tree in the integration
@@ -764,6 +905,7 @@ mod tests {
                 passed: true,
                 tail: "gate ok\n".into(),
                 log: None,
+                ran: vec!["fake gate".into()],
             }
         }
     }
@@ -781,14 +923,20 @@ mod tests {
         let (git, boards) = open(&r);
         git.start_task(&boards, "T1").unwrap();
         // No commit yet: nothing to bind a verdict to.
-        let why = refused(report_verdict(&boards, "T1", VerdictKind::Approved, "x"));
+        let why = refused(report_verdict(
+            &boards,
+            "T1",
+            VerdictKind::Approved,
+            &"0".repeat(40),
+            "x",
+        ));
         assert!(why.contains("no task commit"), "{why}");
         let wt = git.worktree_of("T1");
         r.write(&wt, "src/a.rs", "a2\n");
         let c = git.commit_task(&boards, "T1", None).unwrap();
         let rev = revision(&boards);
         let hostile = "| pipes |\nnew line \u{1b}[31m ESC ".repeat(1000);
-        let v = report_verdict(&boards, "T1", VerdictKind::ChangesRequested, &hostile).unwrap();
+        let v = verdict(&boards, VerdictKind::ChangesRequested, &hostile).unwrap();
         assert_eq!(
             (v.commit.as_str(), v.revision),
             (c.commit.as_str(), rev + 1)
@@ -801,7 +949,7 @@ mod tests {
         // The markdown table keeps its rows: verdict text is never rendered into a cell.
         let md = std::fs::read_to_string(r.root.join(".vr-team/workspace/02_tasks-x.md")).unwrap();
         assert!(!md.contains("pipes"), "{md}");
-        report_verdict(&boards, "T1", VerdictKind::QcFail, "red").unwrap();
+        verdict(&boards, VerdictKind::QcFail, "red").unwrap();
         let rt = row(&boards, "T1").runtime;
         assert_eq!(rt.qc.unwrap().verdict, "QC_FAIL");
         assert_eq!(rt.review.unwrap().verdict, "CHANGES_REQUESTED");
@@ -811,7 +959,16 @@ mod tests {
         let rt = row(&boards, "T1").runtime;
         assert!(rt.review.is_none() && rt.qc.is_none() && rt.verdict.is_none());
         // Done rows take no verdict.
-        assert!(refused(report_verdict(&boards, "T3", VerdictKind::Approved, "")).contains("done"));
+        assert!(
+            refused(report_verdict(
+                &boards,
+                "T3",
+                VerdictKind::Approved,
+                &"0".repeat(40),
+                ""
+            ))
+            .contains("done")
+        );
         assert_eq!(VerdictKind::parse("QC_PASS"), Some(VerdictKind::QcPass));
         assert_eq!(VerdictKind::parse("approved"), None);
     }
@@ -902,6 +1059,7 @@ mod tests {
                 passed: false,
                 tail: format!("{}error[E0308]: mismatched types\n", "x".repeat(40_000)),
                 log: Some(PathBuf::from("/logs/run-1.log")),
+                ran: vec!["fake gate".into()],
             }
         };
         let out = merge_task(&git, &boards, "T1", &gate).unwrap();
@@ -1000,7 +1158,17 @@ mod tests {
             "{err:?}"
         );
         assert_eq!(master(&r), before);
-        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        // All three are found before any gate runs (ff_only would check again).
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        // A local change to a file the merge does not bring does not block it.
+        r.git(&r.root, &["switch", "-q", "master"]);
+        r.write(&r.root, "b.txt", "local b\n");
+        let out = merge_task(&git, &boards, "T1", &passing(&r, &calls)).unwrap();
+        assert!(matches!(out, MergeResult::Merged { .. }), "{out:?}");
+        assert_eq!(
+            std::fs::read_to_string(r.root.join("b.txt")).unwrap(),
+            "local b\n"
+        );
     }
 
     /// Commits `name` on master in the main worktree (another merge landing meanwhile).
@@ -1030,6 +1198,7 @@ mod tests {
                 passed: true,
                 tail: String::new(),
                 log: None,
+                ran: vec!["fake gate".into()],
             }
         };
         let out = merge_task(&git, &boards, "T1", &gate).unwrap();
@@ -1066,6 +1235,7 @@ mod tests {
                 passed: true,
                 tail: String::new(),
                 log: None,
+                ran: vec!["fake gate".into()],
             }
         };
         let why = refused(merge_task(&git, &boards, "T1", &gate));
@@ -1126,13 +1296,13 @@ mod tests {
             why.contains("APPROVED") && why.contains("none was reported"),
             "{why}"
         );
-        report_verdict(&boards, "T1", VerdictKind::ChangesRequested, "no").unwrap();
+        verdict(&boards, VerdictKind::ChangesRequested, "no").unwrap();
         let why = refused(merge_task(&git, &boards, "T1", &gate));
         assert!(why.contains("CHANGES_REQUESTED"), "{why}");
-        report_verdict(&boards, "T1", VerdictKind::Approved, "ok").unwrap();
+        verdict(&boards, VerdictKind::Approved, "ok").unwrap();
         let why = refused(merge_task(&git, &boards, "T1", &gate));
         assert!(why.contains("QC_PASS"), "{why}");
-        report_verdict(&boards, "T1", VerdictKind::QcFail, "red").unwrap();
+        verdict(&boards, VerdictKind::QcFail, "red").unwrap();
         assert!(refused(merge_task(&git, &boards, "T1", &gate)).contains("QC_FAIL"));
         // A verdict for an older commit does not count.
         boards
@@ -1326,5 +1496,216 @@ mod tests {
         assert_eq!(master(&r), merged);
         assert_eq!(row(&boards2, "T1").status, "done");
         assert!(!git2.worktree_of("T1").exists());
+    }
+
+    #[test]
+    fn a_verdict_names_the_commit_it_judged() {
+        let r = Repo::new();
+        let (git, boards) = open(&r);
+        let (s, first) = committed(&r, &git, &boards);
+        // The reviewer read `first`; a new commit lands before the leader reports.
+        r.write(&s.worktree, "src/a.rs", "a3\n");
+        let second = git.commit_task(&boards, "T1", None).unwrap().commit;
+        let rev = revision(&boards);
+        let why = refused(report_verdict(
+            &boards,
+            "T1",
+            VerdictKind::Approved,
+            &first,
+            "",
+        ));
+        assert!(why.contains(&second), "{why}");
+        // Too short a prefix, or not hex: refused too.
+        assert!(
+            refused(report_verdict(
+                &boards,
+                "T1",
+                VerdictKind::Approved,
+                &second[..8],
+                ""
+            ))
+            .contains("12 hex")
+        );
+        assert!(
+            refused(report_verdict(
+                &boards,
+                "T1",
+                VerdictKind::Approved,
+                "zzzzzzzzzzzzzzzz",
+                ""
+            ))
+            .contains("12 hex")
+        );
+        assert_eq!(revision(&boards), rev);
+        let v = report_verdict(
+            &boards,
+            "T1",
+            VerdictKind::Approved,
+            &second[..12].to_uppercase(),
+            "",
+        )
+        .unwrap();
+        assert_eq!(v.commit, second);
+    }
+
+    #[test]
+    fn a_gate_that_dirties_the_integration_worktree_fails_and_never_wedges_the_next_merge() {
+        let r = Repo::new();
+        let (git, boards) = open(&r);
+        let (s, _) = committed(&r, &git, &boards);
+        approve(&boards);
+        let before = master(&r);
+        let calls = AtomicUsize::new(0);
+        // The gate passes but rewrites a tracked file and leaves a generated one.
+        let dirtying = |cwd: &Path| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            std::fs::write(cwd.join("b.txt"), "regenerated\n").unwrap();
+            std::fs::write(cwd.join("gen.out"), "g\n").unwrap();
+            GateOutcome {
+                passed: true,
+                tail: "ok\n".into(),
+                log: None,
+                ran: vec!["guard".into()],
+            }
+        };
+        let out = merge_task(&git, &boards, "T1", &dirtying).unwrap();
+        let MergeResult::Fix { tail, gates, .. } = out else {
+            panic!("{out:?}");
+        };
+        assert!(
+            tail.contains("changed the integration worktree") && tail.contains("gen.out"),
+            "{tail}"
+        );
+        assert_eq!(gates, ["guard"]);
+        assert_eq!(master(&r), before);
+        // The integration worktree was restored: clean, on master.
+        let integration = r.root.join(".claude/worktrees/_integration");
+        assert_eq!(r.git(&integration, &["status", "--porcelain"]), "");
+        assert_eq!(integration_head(&r), before);
+        // Leftovers from a crashed run are cleaned before the next build too.
+        std::fs::write(integration.join("b.txt"), "crash leftover\n").unwrap();
+        r.write(&s.worktree, "src/a.rs", "a2\n\n");
+        git.commit_task(&boards, "T1", None).unwrap();
+        approve(&boards);
+        let clean_gate = |cwd: &Path| {
+            assert_eq!(std::fs::read_to_string(cwd.join("b.txt")).unwrap(), "b\n");
+            assert!(!cwd.join("gen.out").exists());
+            GateOutcome {
+                passed: true,
+                tail: String::new(),
+                log: None,
+                ran: vec!["guard".into()],
+            }
+        };
+        let out = merge_task(&git, &boards, "T1", &clean_gate).unwrap();
+        assert!(matches!(out, MergeResult::Merged { .. }), "{out:?}");
+    }
+
+    #[test]
+    fn a_commit_on_the_branch_after_the_scope_check_is_never_merged() {
+        let r = Repo::new();
+        let (git, boards) = open(&r);
+        let (s, _) = committed(&r, &git, &boards);
+        approve(&boards);
+        let prior = row(&boards, "T1").status;
+        let before = master(&r);
+        let plan = prepare(&git, &boards, "T1").unwrap();
+        // In scope, but not the checked tip.
+        r.write(&s.worktree, "docs/late.md", "late\n");
+        r.git(&s.worktree, &["add", "docs/late.md"]);
+        r.git(&s.worktree, &["commit", "-q", "-m", "late"]);
+        let calls = AtomicUsize::new(0);
+        let why = refused(run(&git, &boards, &plan, &passing(&r, &calls)));
+        assert!(why.contains("moved after its scope check"), "{why}");
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(master(&r), before);
+        assert_eq!(integration_head(&r), before);
+        let t1 = row(&boards, "T1");
+        assert_eq!(t1.status, prior);
+        assert!(t1.runtime.merge.is_none());
+    }
+
+    #[test]
+    fn up_to_date_finishes_only_when_the_reviewed_commit_is_in_master() {
+        let r = Repo::new();
+        let (git, boards) = open(&r);
+        let (s, _) = committed(&r, &git, &boards);
+        approve(&boards);
+        let base = master(&r);
+        let plan = prepare(&git, &boards, "T1").unwrap();
+        // The branch is moved back to master's commit: git calls the merge up to date.
+        r.git(&s.worktree, &["reset", "-q", "--hard", &base]);
+        let calls = AtomicUsize::new(0);
+        let why = refused(run(&git, &boards, &plan, &passing(&r, &calls)));
+        assert!(why.contains("no longer holds the reviewed commit"), "{why}");
+        assert_eq!(master(&r), base);
+        assert!(s.worktree.exists());
+        assert_ne!(row(&boards, "T1").status, "done");
+        assert!(
+            r.git(&r.root, &["branch", "--list", "team/T1"])
+                .ends_with("team/T1")
+        );
+    }
+
+    #[test]
+    fn a_conflicted_row_gets_out_by_taking_master_into_its_branch() {
+        let r = Repo::new();
+        let (git, boards) = open(&r);
+        let (s, _) = committed(&r, &git, &boards);
+        approve(&boards);
+        r.write(&r.root, "src/a.rs", "a on master\n");
+        r.git(&r.root, &["commit", "-q", "-am", "master edit"]);
+        let calls = AtomicUsize::new(0);
+        let out = merge_task(&git, &boards, "T1", &passing(&r, &calls)).unwrap();
+        let MergeResult::Fix { reason, hint, .. } = out else {
+            panic!("{out:?}");
+        };
+        assert_eq!(reason, "merge conflict");
+        assert!(
+            hint.contains("git merge master") && hint.contains("taken_over"),
+            "{hint}"
+        );
+        // The way out the hint names: master merged into the task branch, conflict resolved.
+        let merge = std::process::Command::new("git")
+            .current_dir(&s.worktree)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", &r.home)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(["merge", "-q", "master"])
+            .output()
+            .unwrap();
+        assert!(!merge.status.success());
+        r.write(&s.worktree, "src/a.rs", "a2\n");
+        r.git(&s.worktree, &["add", "src/a.rs"]);
+        r.git(&s.worktree, &["commit", "-q", "--no-edit"]);
+        let master_now = master(&r);
+        let c = git.commit_task(&boards, "T1", None).unwrap();
+        assert!(c.taken_over);
+        assert_eq!(c.files, ["src/a.rs"]);
+        let rt = row(&boards, "T1").runtime;
+        assert_eq!(rt.base.as_deref(), Some(master_now.as_str()));
+        approve(&boards);
+        let out = merge_task(&git, &boards, "T1", &passing(&r, &calls)).unwrap();
+        assert!(matches!(out, MergeResult::Merged { .. }), "{out:?}");
+        assert_eq!(
+            std::fs::read_to_string(r.root.join("src/a.rs")).unwrap(),
+            "a2\n"
+        );
+        // A merged side branch that is not part of master is not taken over.
+        let r2 = Repo::new();
+        let (git2, boards2) = open(&r2);
+        let (s2, _) = committed(&r2, &git2, &boards2);
+        r2.git(&r2.root, &["branch", "side", "master"]);
+        let side = r2.dir.path().join("side");
+        r2.git(
+            &r2.root,
+            &["worktree", "add", "-q", side.to_str().unwrap(), "side"],
+        );
+        r2.write(&side, "b.txt", "side\n");
+        r2.git(&side, &["commit", "-q", "-am", "side"]);
+        r2.git(&s2.worktree, &["merge", "-q", "--no-edit", "side"]);
+        let why = refused(git2.commit_task(&boards2, "T1", None));
+        assert!(why.contains("not made by commit_task"), "{why}");
     }
 }

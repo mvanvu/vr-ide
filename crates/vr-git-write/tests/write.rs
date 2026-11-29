@@ -1223,3 +1223,60 @@ fn parents_names_both_sides_of_a_merge() {
     let missing = Oid::new(&"0".repeat(40)).unwrap();
     assert!(refused(w.parents(&missing)).contains("not a commit"));
 }
+
+#[test]
+fn integration_status_and_restore_recover_a_dirty_integration_worktree() {
+    let fx = Fx::new();
+    let w = fx.writer();
+    assert!(w.integration_status().unwrap().is_empty());
+    let base = fx.oid(&fx.repo, "master");
+    w.checkout_detach(&base).unwrap();
+    let integ = w.integration_path();
+    assert!(w.integration_status().unwrap().is_empty());
+    // A gate rewrote a tracked file and left an untracked one; ignored output stays.
+    fx.write_in(&integ, "a.txt", "rewritten\n");
+    fx.write_in(&integ, "new/gen.txt", "g\n");
+    fx.write_in(&fx.repo, ".git/info/exclude", "target/\n");
+    fx.write_in(&integ, "target/keep", "k\n");
+    let st = w.integration_status().unwrap();
+    assert_eq!(st, [" M a.txt", "?? new/gen.txt"]);
+    w.integration_restore(&base).unwrap();
+    assert!(w.integration_status().unwrap().is_empty());
+    assert!(integ.join("target/keep").exists());
+    assert_eq!(fx.oid(&integ, "HEAD"), base);
+    // The main worktree is never touched by it, and its own reads see local changes.
+    fx.write("a.txt", "main edit\n");
+    assert_eq!(w.main_changes().unwrap(), [PathBuf::from("a.txt")]);
+    assert_eq!(w.main_head().unwrap().as_deref(), Some("refs/heads/master"));
+    fx.git(&fx.repo, &["checkout", "-q", "--", "a.txt"]);
+    fx.git(&fx.repo, &["switch", "-q", "--detach", "master"]);
+    assert_eq!(w.main_head().unwrap(), None);
+    // A plain folder at the integration path is refused, not cleaned.
+    let fx2 = Fx::new();
+    let w2 = fx2.writer();
+    std::fs::create_dir_all(w2.integration_path()).unwrap();
+    std::fs::write(w2.integration_path().join("x"), "x").unwrap();
+    let b2 = fx2.oid(&fx2.repo, "master");
+    assert!(refused(w2.integration_restore(&b2)).contains("worktree"));
+    assert!(w2.integration_path().join("x").exists());
+}
+
+#[test]
+fn is_ancestor_and_diff_files_read_commits() {
+    let fx = Fx::new();
+    let w = fx.writer();
+    let base = fx.oid(&fx.repo, "master");
+    let wt = fx.add_task(&w, "d");
+    fx.write_in(&wt, "a.txt", "a2\n");
+    fx.write_in(&wt, "z/n.txt", "n\n");
+    fx.git(&wt, &["add", "a.txt", "z/n.txt"]);
+    fx.git(&wt, &["commit", "-q", "-m", "c"]);
+    let tip = fx.oid(&wt, "HEAD");
+    assert!(w.is_ancestor(&base, &tip).unwrap());
+    assert!(w.is_ancestor(&tip, &tip).unwrap());
+    assert!(!w.is_ancestor(&tip, &base).unwrap());
+    let names: Vec<PathBuf> = w.diff_files(&base, &tip).unwrap();
+    assert_eq!(names, [PathBuf::from("a.txt"), PathBuf::from("z/n.txt")]);
+    let missing = Oid::new(&"0".repeat(40)).unwrap();
+    assert!(refused(w.is_ancestor(&missing, &tip)).contains("not a commit"));
+}

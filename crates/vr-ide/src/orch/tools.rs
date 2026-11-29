@@ -417,8 +417,12 @@ const SETTABLE: &[&str] = &[
 /// The profile command every merge is gated on (BASE-25).
 const GUARD_KEY: &str = "guard";
 /// Post-merge test commands, the first one present is run after the guard: a profile row
-/// `post-merge tests` or a `local.md` key `cmd_post_merge_tests`.
+/// `post-merge tests` or a `local.md` key `cmd_post_merge_tests`; without one, the profile's
+/// full test command (a purpose starting `test (full`). A row that exists but is not verified,
+/// or no such row at all, refuses the merge (AC-O4: the merge is gated on the tests too).
 const POST_MERGE_KEYS: &[&str] = &["post merge tests", "post-merge tests"];
+/// The purpose prefix of the profile's full test command.
+const FULL_TEST_PREFIX: &str = "test (full";
 
 fn set_field(row: &mut Row, key: &str, v: &str) {
     let v = v.to_owned();
@@ -704,6 +708,28 @@ impl CommandBook {
 
     pub fn keys(&self) -> Vec<&str> {
         self.entries.iter().map(|(k, _)| k.as_str()).collect()
+    }
+
+    /// The post-merge test command's key (see [`POST_MERGE_KEYS`]), or why there is none.
+    pub fn post_merge_key(&self) -> Result<String, String> {
+        let wanted = |k: &str| POST_MERGE_KEYS.contains(&k) || k.starts_with(FULL_TEST_PREFIX);
+        let explicit = |k: &str| POST_MERGE_KEYS.contains(&k);
+        if let Some(k) = self.keys().into_iter().find(|k| explicit(k)) {
+            return Ok(k.to_owned());
+        }
+        if let Some(k) = self.keys().into_iter().find(|k| wanted(k)) {
+            return Ok(k.to_owned());
+        }
+        let why = self
+            .skipped
+            .iter()
+            .find(|(k, _)| wanted(k))
+            .map(|(k, w)| format!("the profile row {k:?} is {w}"))
+            .unwrap_or_else(|| "the profile has no test command row for it".to_owned());
+        Err(format!(
+            "no post-merge test command: {why}; verify that row (status `verified`) or add a \
+             verified `post-merge tests` row or a local.md `cmd_post_merge_tests:` line"
+        ))
     }
 
     /// The argv steps of `key` with every placeholder filled by exactly one parameter.
@@ -1427,6 +1453,9 @@ impl ToolEnv {
 
     fn board_set_status(&self, args: &Value) -> Result<Value, Failure> {
         let feature = self.feature_of(args);
+        // Lock order: `merge` is never taken while the store is held (merge_task holds the
+        // store inside prepare), so the merge job is looked up first.
+        let merging = self.merge_running(&feature, args["id"].as_str().unwrap_or(""));
         self.commit_row(&feature, args, |b| {
             let id = args["id"].as_str().unwrap_or("");
             let i = b
@@ -1435,8 +1464,7 @@ impl ToolEnv {
                 .position(|r| r.id == id)
                 .ok_or_else(|| Failure::text(format!("no row {id}")))?;
             let status = args["status"].as_str().unwrap_or("");
-            if b.rows[i].status_kind() == Some(Status::Merging) && self.merge_running(&feature, id)
-            {
+            if b.rows[i].status_kind() == Some(Status::Merging) && merging {
                 return Err(Failure::text(format!(
                     "{id} is being merged; poll it with merge_task, its result sets the status"
                 )));
@@ -1560,6 +1588,7 @@ impl ToolEnv {
             "board": feature, "revision": c.revision, "id": c.id, "commit": c.commit,
             "committed": c.files, "left_out": lifecycle::listed(&c.left_out),
             "left_out_count": c.left_out.len(), "refused": c.refused,
+            "taken_over": c.taken_over,
         }))
     }
 }
@@ -1614,10 +1643,7 @@ impl HeavyGates {
     fn steps(&self) -> Result<Vec<Vec<String>>, String> {
         let none = Map::new();
         let mut steps = self.book.resolve(GUARD_KEY, &none)?;
-        let keys = self.book.keys();
-        if let Some(k) = POST_MERGE_KEYS.iter().find(|k| keys.contains(k)) {
-            steps.extend(self.book.resolve(k, &none)?);
-        }
+        steps.extend(self.book.resolve(&self.book.post_merge_key()?, &none)?);
         Ok(steps)
     }
 }
@@ -1628,6 +1654,7 @@ impl Gates for HeavyGates {
             passed: false,
             tail,
             log: None,
+            ran: Vec::new(),
         };
         let steps = match self.steps() {
             Ok(s) => s,
@@ -1663,10 +1690,31 @@ impl Gates for HeavyGates {
                     d.tail
                 ),
                 log: d.log,
+                ran: steps
+                    .iter()
+                    .map(|s| plain(&s.join(" "), MAX_DISPLAY))
+                    .collect(),
             },
             None => failed("the gate run ended without a result".into()),
         }
     }
+}
+
+/// Runs a merge job body; a panic becomes an error result, so the job always finishes and its
+/// slot is freed (the row stays `merging` with its state, for merge_task to finish or redo).
+fn guarded(f: impl FnOnce() -> Result<Value, Failure>) -> Result<Value, Failure> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|panic| {
+        let what = panic
+            .downcast_ref::<&str>()
+            .map(|s| (*s).to_owned())
+            .or_else(|| panic.downcast_ref::<String>().cloned())
+            .unwrap_or_default();
+        Err(Failure::text(format!(
+            "the merge stopped unexpectedly ({}); the row keeps its merge state: call \
+             merge_task again to finish or redo it",
+            plain(&what, 500)
+        )))
+    })
 }
 
 fn merge_json(feature: &str, r: MergeResult) -> Value {
@@ -1678,21 +1726,24 @@ fn merge_json(feature: &str, r: MergeResult) -> Value {
             builds,
             recovered,
             cleanup,
+            gates,
             revision,
         } => json!({
             "board": feature, "revision": revision, "id": id, "state": "done", "status": "done",
             "merged": commit, "tip": tip, "builds": builds, "recovered": recovered,
-            "cleanup": cleanup,
+            "cleanup": cleanup, "gates": gates,
         }),
         MergeResult::Fix {
             id,
             reason,
             tail,
             log,
+            gates,
+            hint,
             revision,
         } => json!({
             "board": feature, "revision": revision, "id": id, "state": "done", "status": "fix",
-            "reason": reason, "tail": tail, "log": log,
+            "reason": reason, "tail": tail, "log": log, "gates": gates, "next": hint,
         }),
     }
 }
@@ -1706,11 +1757,13 @@ impl ToolEnv {
             .and_then(VerdictKind::parse)
             .ok_or_else(|| Failure::text("unknown verdict"))?;
         let text = args.get("text").and_then(Value::as_str).unwrap_or("");
+        let judged = args["commit"].as_str().unwrap_or("");
         let boards = EnvBoards {
             env: self,
             feature: &feature,
         };
-        let r = merge::report_verdict(&boards, id, verdict, text).map_err(Failure::lifecycle)?;
+        let r = merge::report_verdict(&boards, id, verdict, judged, text)
+            .map_err(Failure::lifecycle)?;
         Ok(json!({
             "board": feature, "revision": r.revision, "id": r.id, "verdict": r.verdict.as_str(),
             "commit": r.commit,
@@ -1766,14 +1819,11 @@ impl ToolEnv {
                 "no merge without a gate: the profile has no verified `{GUARD_KEY}` command ({e})"
             )));
         }
-        let git = env.task_git()?;
-        let plan: Prepared = {
-            let boards = EnvBoards {
-                env,
-                feature: &feature,
-            };
-            merge::prepare(&git, &boards, &id).map_err(Failure::lifecycle)?
-        };
+        if let Err(e) = book.post_merge_key() {
+            return Err(Failure::text(format!("no merge without its tests: {e}")));
+        }
+        // The slot is reserved before the row is checked, and `merge` is not held while the
+        // store is (lock order: board_set_status holds the store, then reads `merge`).
         let job = Arc::new(MergeJob {
             feature: feature.clone(),
             id: id.clone(),
@@ -1782,6 +1832,32 @@ impl ToolEnv {
         });
         *slot = Some(Arc::clone(&job));
         drop(slot);
+        let refused = |f: Failure| {
+            job.finish(Err(Failure {
+                text: f.text.clone(),
+                revision: f.revision,
+            }));
+            let mut slot = lock(&env.merge);
+            if slot.as_ref().is_some_and(|j| Arc::ptr_eq(j, &job)) {
+                *slot = None;
+            }
+            Err(f)
+        };
+        let git = match env.task_git() {
+            Ok(g) => g,
+            Err(f) => return refused(f),
+        };
+        let prepared = {
+            let boards = EnvBoards {
+                env,
+                feature: &feature,
+            };
+            merge::prepare(&git, &boards, &id)
+        };
+        let plan: Prepared = match prepared {
+            Ok(p) => p,
+            Err(e) => return refused(Failure::lifecycle(e)),
+        };
         let gates = HeavyGates {
             heavy: env.heavy.clone(),
             book,
@@ -1794,9 +1870,11 @@ impl ToolEnv {
                     env: &env2,
                     feature: &job2.feature,
                 };
-                let r = merge::run(&git, &boards, &plan, &gates)
-                    .map(|m| merge_json(&job2.feature, m))
-                    .map_err(Failure::lifecycle);
+                let r = guarded(|| {
+                    merge::run(&git, &boards, &plan, &gates)
+                        .map(|m| merge_json(&job2.feature, m))
+                        .map_err(Failure::lifecycle)
+                });
                 job2.finish(r);
             });
         if let Err(e) = spawned {
@@ -1995,15 +2073,16 @@ impl Kind {
                 }}),
             ),
             Kind::ReportVerdict => (
-                "Records a review (APPROVED, CHANGES_REQUESTED) or QC (QC_PASS, QC_FAIL) verdict on the row, bound to its current task commit; a new commit clears it. text is kept as data.",
-                json!({"type": "object", "additionalProperties": false, "required": ["id", "verdict"], "properties": {
+                "Records a review (APPROVED, CHANGES_REQUESTED) or QC (QC_PASS, QC_FAIL) verdict on the row for the commit that was judged (full oid or at least 12 hex digits); refused unless that is the row's current task commit. A new commit clears it. text is kept as data.",
+                json!({"type": "object", "additionalProperties": false, "required": ["id", "verdict", "commit"], "properties": {
                     "board": board_schema(), "id": id_schema(),
+                    "commit": {"type": "string", "minLength": 12, "maxLength": 64, "description": "the commit the reviewer or QC judged"},
                     "verdict": {"type": "string", "enum": VerdictKind::ALL.map(VerdictKind::as_str)},
                     "text": {"type": "string", "maxLength": merge::MAX_VERDICT_TEXT},
                 }}),
             ),
             Kind::MergeTask => (
-                "Merges the task branch into master through the integration worktree: needs APPROVED (and QC_PASS unless the row is tagged light) on the current commit and a branch within its Files; runs the profile guard and post-merge tests there in a heavy slot, then fast-forwards master (main worktree on master, no local changes in the way). A conflict or failing gate leaves master unchanged and puts the row in fix with the output tail; success removes the task worktree and marks the row done. Returns a handle while the gates run: call merge_task again for the same row to wait for the result.",
+                "Merges the task branch into master through the integration worktree: needs APPROVED (and QC_PASS unless the row is tagged light) on the current commit and a branch within its Files; runs the profile guard and post-merge tests there in a heavy slot, then fast-forwards master (main worktree on master, no local changes in the way). A conflict or failing gate leaves master unchanged and puts the row in fix with the output tail; success removes the task worktree and marks the row done. Refused when the profile has no verified guard or post-merge test command. Returns a handle while the gates run: call merge_task again for the same row to wait for the result. One merge runs at a time; a finished result is answered once, to the next merge_task for that row (the board keeps the outcome either way).",
                 json!({"type": "object", "additionalProperties": false, "required": ["id"], "properties": {
                     "board": board_schema(), "id": id_schema(), "wait_ms": wait_schema(),
                 }}),
@@ -3222,7 +3301,7 @@ mod tests {
         for (kind, args) in [
             (
                 Kind::ReportVerdict,
-                json!({"id": "T1", "verdict": "APPROVED"}),
+                json!({"id": "T1", "verdict": "APPROVED", "commit": "0123456789ab"}),
             ),
             (Kind::MergeTask, json!({"id": "T1"})),
         ] {
@@ -3248,7 +3327,7 @@ mod tests {
                 &env,
                 Kind::ReportVerdict,
                 l,
-                json!({"id": "T1", "verdict": "LGTM"})
+                json!({"id": "T1", "verdict": "LGTM", "commit": c["commit"]})
             ))
             .starts_with("invalid:")
         );
@@ -3257,14 +3336,14 @@ mod tests {
             &env,
             Kind::ReportVerdict,
             l,
-            json!({"id": "T1", "verdict": "APPROVED", "text": "review notes | with a pipe"}),
+            json!({"id": "T1", "verdict": "APPROVED", "commit": c["commit"], "text": "review notes | with a pipe"}),
         ));
         assert_eq!(v["commit"], c["commit"]);
         ok(call(
             &env,
             Kind::ReportVerdict,
             l,
-            json!({"id": "T1", "verdict": "QC_PASS"}),
+            json!({"id": "T1", "verdict": "QC_PASS", "commit": c["commit"]}),
         ));
 
         // A failing post-merge test: fix with the tail, master unchanged.
@@ -3285,17 +3364,28 @@ mod tests {
         // Fixed: commit, verdicts again, merge passes; done comes from merge_task.
         fs::remove_file(&fail).unwrap();
         r.write(&wt, "src/a.rs", "a3\n");
-        ok(call(&env, Kind::CommitTask, l, json!({"id": "T1"})));
+        let c2 = ok(call(&env, Kind::CommitTask, l, json!({"id": "T1"})));
+        // A verdict for the replaced commit is refused.
+        assert!(
+            refused(call(
+                &env,
+                Kind::ReportVerdict,
+                l,
+                json!({"id": "T1", "verdict": "APPROVED", "commit": c["commit"]}),
+            ))
+            .contains("judge that commit")
+        );
         for verdict in ["APPROVED", "QC_PASS"] {
             ok(call(
                 &env,
                 Kind::ReportVerdict,
                 l,
-                json!({"id": "T1", "verdict": verdict}),
+                json!({"id": "T1", "verdict": verdict, "commit": c2["commit"]}),
             ));
         }
         let v = ok(merge("T1"));
         assert_eq!(v["status"], "done", "{v}");
+        assert_eq!(v["gates"].as_array().map(Vec::len), Some(2), "{v}");
         assert_eq!(v["merged"], master());
         assert_eq!(fs::read_to_string(r.root.join("src/a.rs")).unwrap(), "a3\n");
         assert!(!wt.exists());
@@ -3311,5 +3401,121 @@ mod tests {
         // No guard command: merge_task refuses before touching anything.
         r.write(&r.root, ".vr-team/local.md", "---\n---\n");
         assert!(refused(merge("T3")).contains("no verified `guard`"));
+        // A guard but no post-merge test command: refused, never merged on the guard alone.
+        r.write(&r.root, ".vr-team/local.md", "---\ncmd_guard: true\n---\n");
+        let why = refused(merge("T3"));
+        assert!(why.contains("no post-merge test command"), "{why}");
+        // The profile's full test row exists but is provisional: refused naming it.
+        r.write(
+            &r.root,
+            ".vr-team/project-profile.md",
+            "# P\n\n## Commands\n| Purpose | Command | Status |\n|---|---|---|\n\
+             | test (full, sign-off only, heavy) | `$TEAM_BIN/run-heavy.sh cargo test --workspace` | provisional |\n",
+        );
+        let why = refused(merge("T3"));
+        assert!(
+            why.contains("test (full") && why.contains("not verified"),
+            "{why}"
+        );
+        // Verified, it is the post-merge gate (a leading run-heavy.sh is dropped: the gate
+        // already holds a slot).
+        r.write(
+            &r.root,
+            ".vr-team/project-profile.md",
+            "# P\n\n## Commands\n| Purpose | Command | Status |\n|---|---|---|\n\
+             | test (full, sign-off only, heavy) | `$TEAM_BIN/run-heavy.sh cargo test --workspace` | verified |\n",
+        );
+        let book = CommandBook::load(&r.root);
+        let key = book.post_merge_key().unwrap();
+        assert_eq!(
+            book.resolve(&key, &Map::new()).unwrap(),
+            [["cargo", "test", "--workspace"]]
+        );
+    }
+
+    #[test]
+    fn merge_task_and_board_set_status_never_deadlock() {
+        use crate::orch::lifecycle::testkit;
+        use std::sync::mpsc;
+        let r = testkit::Repo::new();
+        r.write(
+            &r.root,
+            ".vr-team/local.md",
+            "---\ncmd_guard: true\ncmd_post_merge_tests: true\n---\n",
+        );
+        let heavy = Heavy::new(
+            HeavyConfig {
+                lock: r.dir.path().join("heavy.lock"),
+                slots: 1,
+                wait: Duration::from_secs(10),
+                wall: None,
+                poll: Duration::from_millis(50),
+                grace: Duration::from_millis(200),
+                stall_after: None,
+                disk_min_gb: 5,
+                disk_free_gb_for_test: Some("100".into()),
+            },
+            r.dir.path().join("logs"),
+            Watchdog::new(),
+        );
+        let mut tc = ToolConfig::new(&r.root, "x");
+        tc.git = r.opts();
+        let env = ToolEnv::new(tc, Access::Owner(r.lock.clone()), heavy);
+        let mut other = BoardStore::open(&r.root, "x", Access::Owner(r.lock.clone())).unwrap();
+        other
+            .update(|b| {
+                b.rows[0].status = "merging".into();
+                b.rows[1].status = "merging".into();
+            })
+            .unwrap();
+        let (tx, rx) = mpsc::channel();
+        let (e1, tx1) = (Arc::clone(&env), tx.clone());
+        // merge_task on a merging row (prepare reads the store while the slot is reserved)...
+        let a = std::thread::spawn(move || {
+            for _ in 0..100 {
+                let _ = call(&e1, Kind::MergeTask, &Role::Leader, json!({"id": "T1"}));
+            }
+            tx1.send("merge").unwrap();
+        });
+        // ...while board_set_status moves the other merging row (the store is held, then the
+        // merge slot is consulted).
+        let e2 = Arc::clone(&env);
+        let b = std::thread::spawn(move || {
+            for i in 0..100 {
+                let status = if i % 2 == 0 { "review" } else { "fix" };
+                let _ = call(
+                    &e2,
+                    Kind::BoardSetStatus,
+                    &Role::Leader,
+                    json!({"id": "T2", "status": status}),
+                );
+            }
+            tx.send("status").unwrap();
+        });
+        let mut finished = Vec::new();
+        for _ in 0..2 {
+            finished.push(
+                rx.recv_timeout(Duration::from_secs(60))
+                    .expect("merge_task and board_set_status deadlocked"),
+            );
+        }
+        a.join().unwrap();
+        b.join().unwrap();
+        finished.sort();
+        assert_eq!(finished, ["merge", "status"]);
+        // The slot is free again after refusals.
+        assert!(lock(&env.merge).is_none());
+    }
+
+    #[test]
+    fn a_panicking_merge_job_finishes_with_an_error() {
+        let r = guarded(|| panic!("boom in the gates"));
+        let f = r.unwrap_err();
+        assert!(
+            f.text.contains("boom in the gates") && f.text.contains("merge_task again"),
+            "{}",
+            f.text
+        );
+        assert!(guarded(|| Ok(json!({"ok": true}))).is_ok());
     }
 }

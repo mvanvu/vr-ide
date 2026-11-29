@@ -167,6 +167,9 @@ pub struct Committed {
     /// not committed.
     pub refused: Vec<String>,
     pub revision: u64,
+    /// The commit was not made by this call: a lost record or a commit made by hand (possibly
+    /// with hooks skipped) was taken over; tell the reviewer.
+    pub taken_over: bool,
 }
 
 /// The spawner's half of the mcp `bind_root` contract: bind `token` (issued for
@@ -365,7 +368,7 @@ impl TaskGit {
             return Ok(None);
         }
         let revision =
-            record_commit(boards, id, &p.commit).map_err(|e| LifecycleError::Unrecorded {
+            record_commit(boards, id, &p.commit, None).map_err(|e| LifecycleError::Unrecorded {
                 id: id.to_owned(),
                 commit: p.commit.clone(),
                 files: p.files.clone(),
@@ -379,6 +382,7 @@ impl TaskGit {
             left_out: p.left_out,
             refused: p.refused,
             revision,
+            taken_over: false,
         }))
     }
 
@@ -391,7 +395,7 @@ impl TaskGit {
         message: Option<&str>,
     ) -> Result<Committed> {
         let worktree = self.worktree_of(id);
-        let row = boards.with_board(|s| {
+        let mut row = boards.with_board(|s| {
             s.reload()?;
             committable(board_of(s)?, id, &worktree).cloned()
         })?;
@@ -435,19 +439,33 @@ impl TaskGit {
                 ))
             };
             let parents = self.writer.parents(&head)?;
-            if parents.len() != 1 || parents[0].as_str() != expected {
-                return foreign(String::new());
+            let master = self.writer.branch_oid(&self.main)?;
+            // One commit on the recorded one, or the main branch merged into it (the way out of
+            // a merge conflict: the merged main commit becomes the new base, so the scope stays
+            // the task's own changes).
+            let new_base = match parents.as_slice() {
+                [p] if p.as_str() == expected => None,
+                [p, m] if p.as_str() == expected && self.writer.is_ancestor(m, &master)? => {
+                    Some(m.as_str().to_owned())
+                }
+                _ => return foreign(String::new()),
+            };
+            if let Some(b) = &new_base {
+                row.runtime.base = Some(b.clone());
             }
             if let Err(e) = self.branch_scope_ok(&row) {
                 return foreign(format!(" ({e})"));
             }
-            let (_, files) = self.writer.changed_between(&parents[0], &branch)?;
+            let (_, files) = self.writer.changed_between(
+                &Oid::new(new_base.as_deref().unwrap_or(&expected))?,
+                &branch,
+            )?;
             let files: Vec<String> = files
                 .iter()
                 .map(|p| p.to_string_lossy().into_owned())
                 .collect();
             let commit = head.as_str().to_owned();
-            let revision = record_commit(boards, id, &commit)?;
+            let revision = record_commit(boards, id, &commit, new_base.as_deref())?;
             self.pending().remove(id);
             recovered = Some(Committed {
                 id: id.to_owned(),
@@ -456,6 +474,7 @@ impl TaskGit {
                 left_out: Vec::new(),
                 refused: Vec::new(),
                 revision,
+                taken_over: true,
             });
         }
         self.branch_scope_ok(&row)?;
@@ -479,7 +498,7 @@ impl TaskGit {
         let message = message.map_or_else(|| default_message(&row), str::to_owned);
         let oid: Oid = self.writer.commit_files(&worktree, &files, &message)?;
         let commit = oid.as_str().to_owned();
-        match record_commit(boards, id, &commit) {
+        match record_commit(boards, id, &commit, None) {
             Ok(revision) => Ok(Committed {
                 id: id.to_owned(),
                 commit,
@@ -487,6 +506,7 @@ impl TaskGit {
                 left_out,
                 refused,
                 revision,
+                taken_over: false,
             }),
             Err(e) => {
                 self.pending().insert(
@@ -511,13 +531,21 @@ impl TaskGit {
 
 /// Puts `commit` on row `id` and clears its verdict (a verdict binds to the commit it was
 /// given for).
-fn record_commit(boards: &impl Boards, id: &str, commit: &str) -> Result<u64> {
+fn record_commit(
+    boards: &impl Boards,
+    id: &str,
+    commit: &str,
+    new_base: Option<&str>,
+) -> Result<u64> {
     boards.with_board(|s| {
         s.reload()?;
         let index = position(board_of(s)?, id)?;
         Ok(s.update(|b| {
             let rt = &mut b.rows[index].runtime;
             rt.commit = Some(commit.to_owned());
+            if let Some(b) = new_base {
+                rt.base = Some(b.to_owned());
+            }
             rt.verdict = None;
             rt.review = None;
             rt.qc = None;
