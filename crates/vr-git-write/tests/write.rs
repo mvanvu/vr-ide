@@ -1118,3 +1118,49 @@ fn deleted_directory_and_unknown_paths_are_refused() {
     );
     assert_eq!(fx.git(&wt, &["status", "--porcelain"]), "D old/y.txt");
 }
+
+#[test]
+fn reads_for_the_task_lifecycle_name_the_main_commit_and_the_changed_files() {
+    let fx = Fx::new();
+    let w = fx.writer();
+    let master = MainBranch::new("master").unwrap();
+    assert_eq!(w.branch_oid(&master).unwrap(), fx.oid(&fx.repo, "master"));
+    assert!(refused(w.branch_oid(&MainBranch::new("nope").unwrap())).contains("nope"));
+
+    let wt = fx.add_task(&w, "t");
+    assert!(w.changed_files(&wt).unwrap().is_empty());
+    fx.write_in(&wt, "a.txt", "a2\n");
+    fx.write_in(&wt, "dir/sub/new.txt", "new\n");
+    fx.write_in(&wt, "staged.txt", "s\n");
+    fx.git(&wt, &["add", "staged.txt"]);
+    fx.write_in(&wt, "ignored.log", "x\n");
+    fx.write_in(&wt, ".gitignore", "*.log\n");
+    std::fs::remove_file(wt.join("b.txt")).unwrap();
+    fx.git(&wt, &["mv", "a.txt", "moved.txt"]);
+    let names: Vec<String> = w
+        .changed_files(&wt)
+        .unwrap()
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    // Untracked files are listed one by one; a rename is a deletion plus a new file; ignored
+    // files are left out.
+    assert_eq!(
+        names,
+        [
+            ".gitignore",
+            "a.txt",
+            "b.txt",
+            "dir/sub/new.txt",
+            "moved.txt",
+            "staged.txt"
+        ]
+    );
+
+    // Only a task worktree: the main one, the integration one and a plain folder are refused.
+    refused(w.changed_files(&fx.repo));
+    let plain = fx.task("plain");
+    std::fs::create_dir_all(&plain).unwrap();
+    refused(w.changed_files(&plain));
+    refused(w.changed_files(Path::new("relative")));
+}

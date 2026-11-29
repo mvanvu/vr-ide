@@ -361,6 +361,62 @@ impl GitWriter {
         .map(drop)
     }
 
+    /// Read only: the commit `refs/heads/<main>` points at (the base of a new task worktree).
+    pub fn branch_oid(&self, main: &MainBranch) -> Result<Oid> {
+        let spec = format!("refs/heads/{}^{{commit}}", main.as_str());
+        let out = self.runner.git(
+            &self.root,
+            &[
+                os("rev-parse"),
+                os("--verify"),
+                os("--quiet"),
+                os("--end-of-options"),
+                os(&spec),
+            ],
+        )?;
+        if out.code != 0 {
+            return Err(WriteError::Refused(format!(
+                "branch {} has no commit here",
+                main.as_str()
+            )));
+        }
+        Oid::new(String::from_utf8_lossy(&out.stdout).trim())
+    }
+
+    /// Read only: the files of the task worktree `worktree` that differ from its HEAD, staged
+    /// or not, untracked ones included one by one, repo-relative and sorted. Ignored files and
+    /// submodules are left out; a rename is its deletion plus its new file. These are the
+    /// candidates of [`GitWriter::commit_files`]; the caller picks the ones in its scope.
+    pub fn changed_files(&self, worktree: &Path) -> Result<Vec<PathBuf>> {
+        use std::os::unix::ffi::OsStrExt;
+        let wt = self.worktree_path(worktree, false)?;
+        self.linked_worktree(&wt, Kind::Task)?;
+        let out = ok(
+            self.runner.git(
+                &wt,
+                &[
+                    os("status"),
+                    os("--porcelain=v1"),
+                    os("-z"),
+                    os("--untracked-files=all"),
+                    os("--no-renames"),
+                    os("--ignore-submodules=all"),
+                ],
+            )?,
+            "status",
+        )?;
+        // Each entry is `XY <path>`; with --no-renames no entry carries a second path.
+        let mut files: Vec<PathBuf> = out
+            .split(|&b| b == 0)
+            .filter_map(|e| e.get(3..))
+            .filter(|p| !p.is_empty() && !p.ends_with(b"/"))
+            .map(|p| PathBuf::from(OsStr::from_bytes(p)))
+            .collect();
+        files.sort();
+        files.dedup();
+        Ok(files)
+    }
+
     /// `None` when the main worktree's HEAD is `expected`, else what it is.
     fn main_head_other_than(&self, expected: &str) -> Result<Option<String>> {
         let out = self
