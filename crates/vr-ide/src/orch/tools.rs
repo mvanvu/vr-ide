@@ -289,12 +289,13 @@ fn plain_abs(cwd: &str) -> Option<PathBuf> {
     ok.then(|| lexical(p))
 }
 
-/// The key of the ask and heavy budgets. P2-12: a developer and a verifier on one task share
-/// `worker:<task id>` until `Role::Worker` names the agent; add the agent role to the key then.
-fn session_of(role: &Role) -> String {
+/// The key of the ask and heavy budgets of a session: `leader`, or `worker:<task id>:<agent>`,
+/// so a developer and a verifier on one task never share a budget (review_P2-7 F4). The worker
+/// supervisor uses the same key to drop a session's questions when its worker ends.
+pub fn session_key(role: &Role) -> String {
     match role {
         Role::Leader => "leader".to_owned(),
-        Role::Worker { task_id, .. } => format!("worker:{task_id}"),
+        Role::Worker { task_id, agent, .. } => format!("worker:{task_id}:{}", agent.name()),
     }
 }
 
@@ -943,7 +944,7 @@ impl ToolEnv {
     }
 
     fn run_heavy(&self, ctx: &CallCtx, args: &Value) -> Result<Value, String> {
-        let session = session_of(&ctx.role);
+        let session = session_key(&ctx.role);
         let steps: Vec<Vec<String>> = match (args.get("command"), args.get("argv")) {
             (Some(name), None) => {
                 let empty = Map::new();
@@ -1041,7 +1042,7 @@ impl ToolEnv {
             .and_then(Value::as_str)
             .and_then(|h| numbered(h, "heavy-"))
             .ok_or("bad handle")?;
-        let session = session_of(&ctx.role);
+        let session = session_key(&ctx.role);
         let run = lock(&self.runs).map.get(&id).cloned();
         // A worker sees only its own runs; another session's handle reads as unknown.
         let run = run
@@ -1233,7 +1234,7 @@ impl AskBook {
 
 impl ToolEnv {
     fn ask_tool(&self, ctx: &CallCtx, args: &Value, to: AskTarget) -> Result<Value, String> {
-        let session = session_of(&ctx.role);
+        let session = session_key(&ctx.role);
         let n = match (args.get("question"), args.get("check")) {
             (Some(q), None) => self.asks.ask(&session, to, q.as_str().unwrap_or(""))?,
             (None, Some(c)) => numbered(c.as_str().unwrap_or(""), "ask-").ok_or("bad check")?,
@@ -1804,7 +1805,7 @@ pub fn register(reg: &mut Registry, env: &Arc<ToolEnv>) -> Result<(), String> {
 mod tests {
     use super::*;
     use crate::orch::heavy::HeavyConfig;
-    use crate::orch::mcp::{McpServer, ServerConfig};
+    use crate::orch::mcp::{Agent, McpServer, ServerConfig};
     use crate::orch::store::OrchestratorLock;
     use crate::orch::watchdog::Watchdog;
     use std::fs;
@@ -1877,6 +1878,7 @@ mod tests {
         Role::Worker {
             task_id: "W1".into(),
             worktree: fx.repo.join(".claude/worktrees/W1"),
+            agent: Agent::Developer,
         }
     }
 
@@ -2483,6 +2485,51 @@ mod tests {
     }
 
     #[test]
+    fn a_developer_and_a_verifier_on_one_task_have_budgets_of_their_own() {
+        let fx = fixture();
+        let dev = &worker(&fx);
+        let verifier = &Role::Worker {
+            task_id: "W1".into(),
+            worktree: fx.repo.join(".claude/worktrees/W1"),
+            agent: Agent::Qc,
+        };
+        assert_eq!(session_key(dev), "worker:W1:developer");
+        assert_eq!(session_key(verifier), "worker:W1:qc");
+        assert_eq!(session_key(&Role::Leader), "leader");
+        let v = ok(call(
+            &fx.env,
+            Kind::AskLeader,
+            dev,
+            json!({"question": "dev?", "wait_ms": 0}),
+        ));
+        assert_eq!(v["state"], "open");
+        // The developer's open question does not block the verifier of the same task.
+        let v = ok(call(
+            &fx.env,
+            Kind::AskLeader,
+            verifier,
+            json!({"question": "qc?", "wait_ms": 0}),
+        ));
+        assert_eq!(v["state"], "open");
+        let from: Vec<String> = fx
+            .env
+            .asks()
+            .open_for(AskTarget::Leader)
+            .into_iter()
+            .map(|(_, s, _)| s)
+            .collect();
+        assert_eq!(from, ["worker:W1:developer", "worker:W1:qc"]);
+        // Each still has only one open question.
+        let r = call(
+            &fx.env,
+            Kind::AskLeader,
+            verifier,
+            json!({"question": "again?", "wait_ms": 0}),
+        );
+        assert!(refused(r).contains("already has an open question"));
+    }
+
+    #[test]
     fn questions_are_limited_and_answered_only_to_the_asking_session() {
         let fx = fixture();
         let (tx, rx) = std::sync::mpsc::channel();
@@ -2491,6 +2538,7 @@ mod tests {
         let other = &Role::Worker {
             task_id: "W2".into(),
             worktree: fx.repo.join(".claude/worktrees/W2"),
+            agent: Agent::Developer,
         };
         let v = ok(call(
             &fx.env,
@@ -2503,7 +2551,7 @@ mod tests {
         let ev = rx.try_recv().unwrap();
         assert_eq!(
             (ev.from.as_str(), ev.to, ev.question.as_str()),
-            ("worker:W1", AskTarget::Leader, "which crate?[2J")
+            ("worker:W1:developer", AskTarget::Leader, "which crate?[2J")
         );
         assert_eq!(fx.env.asks().open_for(AskTarget::Leader).len(), 1);
         assert!(fx.env.asks().open_for(AskTarget::User).is_empty());
@@ -2791,6 +2839,7 @@ mod tests {
         let w = Role::Worker {
             task_id: "T1".into(),
             worktree: wt.clone(),
+            agent: Agent::Developer,
         };
 
         // A worker never gets the lifecycle tools, even called directly.

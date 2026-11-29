@@ -65,6 +65,9 @@ const LOCAL_STATE: &[&str] = &[
     "orch/store.rs",
     "orch/heavy.rs",
     "orch/watchdog.rs",
+    // Worker spawn (local-only, SEC-O13): its run files in the 0700 MCP run dir and the
+    // worktree check before claude starts there.
+    "orch/worker.rs",
     // The runtime refuses remote windows before any local call; the shim is the re-executed
     // vr-ide that supervises those local children (SEC-O8, SEC-O13).
     "orch/runtime.rs",
