@@ -55,9 +55,9 @@ const LOCAL_STATE: &[&str] = &[
     "place.rs",
 ];
 
-/// A line carrying one of these (in a `//` comment) says why its local call is safe in a
-/// remote window: it touches vr-ide's own state, it goes through a fenced entry point, or the
-/// command guard keeps a remote window from reaching it.
+/// A line whose `//` comment (never a string literal) carries one of these says why its local
+/// call is safe in a remote window: it touches vr-ide's own state, it goes through a fenced
+/// entry point, or the command guard keeps a remote window from reaching it.
 const MARKERS: &[&str] = &[
     "// place: local-state",
     "// place: fenced",
@@ -88,12 +88,18 @@ const BASELINE: &[(&str, usize)] = &[
     ("workspace.rs", 7),
 ];
 
+/// Marked lines per file (path beneath `src/`). A marker is a reviewed exception, so a new one
+/// needs a row change here too; counts may only go down, like [`BASELINE`].
+const MARKED: &[(&str, usize)] = &[];
+
 /// One audited line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Hit {
     line: usize,
     pattern: &'static str,
     text: String,
+    /// The line's comment carries one of the [`MARKERS`].
+    marked: bool,
 }
 
 /// Lexer state carried from one line to the next.
@@ -110,10 +116,12 @@ enum Carry {
 }
 
 /// The code of `line` with comments removed and literal contents blanked, so a path in a
-/// string or a word in a comment is not a hit and a `{` in a literal is not a brace.
-fn code_of(line: &str, carry: &mut Carry) -> String {
+/// string or a word in a comment is not a hit and a `{` in a literal is not a brace; and the
+/// line's `//` comment (from the `//` on), the only place a marker counts.
+fn code_of(line: &str, carry: &mut Carry) -> (String, String) {
     let b: Vec<char> = line.chars().collect();
     let mut out = String::with_capacity(line.len());
+    let mut comment = String::new();
     let mut i = 0;
     while i < b.len() {
         match *carry {
@@ -162,6 +170,7 @@ fn code_of(line: &str, carry: &mut Carry) -> String {
             Carry::Code => {
                 let c = b[i];
                 if c == '/' && b.get(i + 1) == Some(&'/') {
+                    comment = b[i..].iter().collect();
                     break;
                 }
                 if c == '/' && b.get(i + 1) == Some(&'*') {
@@ -208,7 +217,7 @@ fn code_of(line: &str, carry: &mut Carry) -> String {
             }
         }
     }
-    out
+    (out, comment)
 }
 
 /// `pattern` in `code` where it starts a path segment: `fs::` in `vr_fs::` or `self.fs::` is
@@ -221,8 +230,8 @@ fn has(code: &str, pattern: &str) -> bool {
     })
 }
 
-/// The audited lines of one source file: comments, literals and `#[cfg(test)]` items skipped,
-/// marked lines exempt.
+/// The audited lines of one source file (comments, literals and `#[cfg(test)]` items skipped);
+/// a line whose `//` comment carries one of the [`MARKERS`] comes back with `marked` set.
 fn scan(src: &str) -> Vec<Hit> {
     let mut hits = Vec::new();
     let mut carry = Carry::Code;
@@ -230,7 +239,7 @@ fn scan(src: &str) -> Vec<Hit> {
     let mut test_item: Option<i64> = None;
     let mut pending_test = false;
     for (n, line) in src.lines().enumerate() {
-        let code = code_of(line, &mut carry);
+        let (code, comment) = code_of(line, &mut carry);
         let trimmed = code.trim();
         if test_item.is_none() && !pending_test && trimmed.starts_with("#[cfg(test)]") {
             pending_test = true;
@@ -245,16 +254,22 @@ fn scan(src: &str) -> Vec<Hit> {
             }
             let opens = code.matches('{').count() as i64;
             let closes = code.matches('}').count() as i64;
-            if opens > 0 {
+            if closes > opens {
+                // The enclosing item ended (a last field without a comma): no test item
+                // follows, and this line is ordinary code again.
                 pending_test = false;
-                let depth = opens - closes;
-                if depth > 0 {
-                    test_item = Some(depth);
+            } else {
+                if opens > 0 {
+                    pending_test = false;
+                    let depth = opens - closes;
+                    if depth > 0 {
+                        test_item = Some(depth);
+                    }
+                } else if trimmed.ends_with(';') || trimmed.ends_with(',') {
+                    pending_test = false;
                 }
-            } else if trimmed.ends_with(';') || trimmed.ends_with(',') {
-                pending_test = false;
+                continue;
             }
-            continue;
         }
         if let Some(depth) = test_item.as_mut() {
             *depth += code.matches('{').count() as i64 - code.matches('}').count() as i64;
@@ -263,14 +278,12 @@ fn scan(src: &str) -> Vec<Hit> {
             }
             continue;
         }
-        if MARKERS.iter().any(|m| line.contains(m)) {
-            continue;
-        }
         if let Some(pattern) = PATTERNS.iter().find(|p| has(&code, p)) {
             hits.push(Hit {
                 line: n + 1,
                 pattern,
                 text: line.trim().to_string(),
+                marked: MARKERS.iter().any(|m| comment.contains(m)),
             });
         }
     }
@@ -337,12 +350,35 @@ fn audit() -> BTreeMap<String, Vec<Hit>> {
         .collect()
 }
 
-/// The table as it would be pasted into [`BASELINE`].
-fn table(found: &BTreeMap<String, Vec<Hit>>) -> String {
+/// The table as it would be pasted into [`BASELINE`] (`marked` false) or [`MARKED`].
+fn table(found: &BTreeMap<String, Vec<Hit>>, marked: bool) -> String {
     found
         .iter()
-        .map(|(rel, hits)| format!("    (\"{rel}\", {}),\n", hits.len()))
+        .map(|(rel, hits)| (rel, hits.iter().filter(|h| h.marked == marked).count()))
+        .filter(|(_, n)| *n > 0)
+        .map(|(rel, n)| format!("    (\"{rel}\", {n}),\n"))
         .collect()
+}
+
+/// Files whose `marked` (or unmarked) lines exceed their row in `rows`, with those lines.
+fn above(found: &BTreeMap<String, Vec<Hit>>, rows: &[(&str, usize)], marked: bool) -> Vec<String> {
+    let mut over = Vec::new();
+    for (rel, hits) in found {
+        let hits: Vec<&Hit> = hits.iter().filter(|h| h.marked == marked).collect();
+        let allowed = rows.iter().find(|(f, _)| f == rel).map_or(0, |(_, n)| *n);
+        if hits.len() > allowed {
+            let lines: Vec<String> = hits
+                .iter()
+                .map(|h| format!("    {rel}:{} [{}] {}", h.line, h.pattern, h.text))
+                .collect();
+            over.push(format!(
+                "{rel}: {} lines, row {allowed}\n{}",
+                hits.len(),
+                lines.join("\n")
+            ));
+        }
+    }
+    over
 }
 
 // ---- the audit ------------------------------------------------------------------------------
@@ -350,58 +386,61 @@ fn table(found: &BTreeMap<String, Vec<Hit>>) -> String {
 #[test]
 fn place_audit_no_file_rises_above_its_baseline() {
     let found = audit();
-    let mut over = Vec::new();
-    for (rel, hits) in &found {
-        let allowed = BASELINE
-            .iter()
-            .find(|(f, _)| f == rel)
-            .map_or(0, |(_, n)| *n);
-        if hits.len() > allowed {
-            let lines: Vec<String> = hits
-                .iter()
-                .map(|h| format!("    {rel}:{} [{}] {}", h.line, h.pattern, h.text))
-                .collect();
-            over.push(format!(
-                "{rel}: {} audited lines, baseline {allowed}\n{}",
-                hits.len(),
-                lines.join("\n")
-            ));
-        }
-    }
+    let over = above(&found, BASELINE, false);
     assert!(
         over.is_empty(),
         "local disk or process calls above the baseline. Reach the disk through `App::fs()` or a \
          fenced entry point, or mark a line that is safe in a remote window with \
-         `// place: local-state | fenced | guarded`.\n{}\n\ncurrent counts:\n{}",
+         `// place: local-state | fenced | guarded` (and add it to MARKED).\n{}\n\n\
+         current unmarked counts:\n{}\ncurrent marked counts:\n{}",
         over.join("\n"),
-        table(&found)
+        table(&found, false),
+        table(&found, true)
+    );
+}
+
+#[test]
+fn place_audit_no_file_has_more_marked_lines_than_its_row() {
+    let found = audit();
+    let over = above(&found, MARKED, true);
+    assert!(
+        over.is_empty(),
+        "new `// place:` markers: each is a reviewed exception; list the file in MARKED.\n{}\n\n\
+         current marked counts:\n{}",
+        over.join("\n"),
+        table(&found, true)
     );
 }
 
 #[test]
 fn place_audit_baseline_rows_name_live_audited_files_once() {
     let files: Vec<String> = sources().into_iter().map(|(rel, _)| rel).collect();
-    let mut seen = std::collections::HashSet::new();
-    for (rel, n) in BASELINE {
-        assert!(seen.insert(*rel), "{rel}: two baseline rows");
-        assert!(*n > 0, "{rel}: a zero row; drop it");
-        assert!(
-            files.iter().any(|f| f == rel),
-            "{rel}: no such file under src/"
-        );
-        assert!(!is_test_file(rel), "{rel}: test files are not audited");
-        assert!(
-            !is_local_state(rel),
-            "{rel}: on LOCAL_STATE, so not audited"
+    for (name, rows) in [("BASELINE", BASELINE), ("MARKED", MARKED)] {
+        let mut seen = std::collections::HashSet::new();
+        for (rel, n) in rows {
+            assert!(seen.insert(*rel), "{name} {rel}: two rows");
+            assert!(*n > 0, "{name} {rel}: a zero row; drop it");
+            assert!(
+                files.iter().any(|f| f == rel),
+                "{name} {rel}: no such file under src/"
+            );
+            assert!(
+                !is_test_file(rel),
+                "{name} {rel}: test files are not audited"
+            );
+            assert!(
+                !is_local_state(rel),
+                "{name} {rel}: on LOCAL_STATE, so not audited"
+            );
+        }
+        let mut sorted: Vec<&str> = rows.iter().map(|(f, _)| *f).collect();
+        sorted.sort();
+        assert_eq!(
+            sorted,
+            rows.iter().map(|(f, _)| *f).collect::<Vec<_>>(),
+            "{name} rows in path order"
         );
     }
-    let mut sorted: Vec<&str> = BASELINE.iter().map(|(f, _)| *f).collect();
-    sorted.sort();
-    assert_eq!(
-        sorted,
-        BASELINE.iter().map(|(f, _)| *f).collect::<Vec<_>>(),
-        "baseline rows in path order"
-    );
 }
 
 #[test]
@@ -491,9 +530,12 @@ fn after() {
 }
 ";
     let hits = scan(src);
-    assert_eq!(hits.len(), 1, "{hits:?}");
-    assert_eq!(hits[0].pattern, "File::");
-    assert_eq!(hits[0].line, 19);
+    let marked: Vec<usize> = hits.iter().filter(|h| h.marked).map(|h| h.line).collect();
+    assert_eq!(marked, vec![2, 3, 4], "{hits:?}");
+    let plain: Vec<&Hit> = hits.iter().filter(|h| !h.marked).collect();
+    assert_eq!(plain.len(), 1, "{hits:?}");
+    assert_eq!(plain[0].pattern, "File::");
+    assert_eq!(plain[0].line, 19);
 }
 
 #[test]
@@ -507,4 +549,37 @@ fn place_audit_classifies_test_and_local_state_files() {
     assert!(is_local_state("ai/history.rs"));
     assert!(!is_local_state("ai/spawn.rs"));
     assert!(!is_local_state("sessions.rs"));
+}
+
+#[test]
+fn place_audit_marker_inside_a_string_exempts_nothing() {
+    let src = "notice(\"done // place: fenced\"); std::fs::write(p, b);\n";
+    let hits = scan(src);
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    assert!(!hits[0].marked, "{hits:?}");
+}
+
+#[test]
+fn place_audit_marked_lines_are_reported_as_marked() {
+    let src = "let a = std::fs::read(p); // place: local-state\nlet b = File::open(p);\n";
+    let hits = scan(src);
+    assert_eq!(hits.len(), 2, "{hits:?}");
+    assert!(hits[0].marked && !hits[1].marked, "{hits:?}");
+}
+
+#[test]
+fn place_audit_cfg_test_last_field_without_comma_hides_nothing_after_it() {
+    let src = "\
+struct X {
+    a: u8,
+    #[cfg(test)]
+    ran: Vec<u8>
+}
+impl X {
+    fn f() { let _ = File::open(p); }
+}
+";
+    let hits = scan(src);
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    assert_eq!(hits[0].line, 7);
 }

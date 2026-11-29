@@ -6,10 +6,14 @@
 //! holds) and in trap mode, so a refused local path panics even where a caller would swallow the
 //! error. Commands run in that window; afterwards:
 //! - no fence violation was raised (on any thread: a panic hook records them),
-//! - the decoy is unchanged (paths, sizes, mtimes, content hashes),
-//! - no local program was started other than ssh / curl (a spy on `PATH` and `SHELL`, and the
-//!   process's children in `/proc`),
+//! - the decoy is unchanged since the test started (paths, sizes, mtimes, content hashes),
+//! - no local program was started other than ssh / curl (every program name of the original
+//!   `PATH` and `SHELL` lead to a spy that logs and exits, and the process's children in `/proc`),
 //! - every `LocalOnly` command showed its "<feature> is not available in an SSH workspace yet".
+//!
+//! A [`Sweep`] keeps one pristine decoy snapshot and one spy-log cursor for a whole test. What
+//! shows up between two steps (a worker of the previous step) is reported as "after <step>",
+//! never cleared, and [`Sweep::finish`] checks once more after the last step.
 //!
 //! Skeleton limits (R35 removes them): the window's `Workspace` holds no folder yet (adding a
 //! server folder to a window is R28; the explorer, file index and watcher go through `App::fs()`
@@ -20,13 +24,14 @@
 //! The fence and the environment are process-wide: every test takes [`LOCK`] first, and sets the
 //! environment under it.
 
-use std::collections::BTreeMap;
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsString;
 use std::hash::{Hash, Hasher};
 use std::os::unix::fs::PermissionsExt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, Once};
+use std::sync::{Arc, Mutex, MutexGuard, Once, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -47,13 +52,22 @@ use vr_remote::fs::RemoteFs;
 use vr_remote::remote::Remote;
 use vr_remote::testkit::{self, ServerHandle};
 
-/// Commands not wired to the server yet, with the task that wires them. The sweep skips them;
+/// Which runs of a command a [`PENDING`] row skips.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Arg {
+    /// Every run.
+    Any,
+    /// Only the run with a path argument.
+    Path,
+}
+
+/// Commands not wired to the server yet, with the runs skipped and the task that wires them.
 /// R35 runs every command and this list goes. A `LocalOnly` command never needs a row here: the
 /// guard refuses it before it runs.
-const PENDING: &[(&str, &str)] = &[
-    ("file.open", "R23"),
-    ("terminal.new", "R24"),
-    ("terminal.toggle", "R24"),
+const PENDING: &[(&str, Arg, &str)] = &[
+    ("file.open", Arg::Path, "R23"),
+    ("terminal.new", Arg::Any, "R24"),
+    ("terminal.toggle", Arg::Any, "R24"),
 ];
 
 /// Slash commands (by name) not wired to the server yet, as [`PENDING`].
@@ -62,7 +76,8 @@ const PENDING_SLASH: &[(&str, &str)] = &[("run", "R24")];
 /// Local programs a remote window may start: the ssh connection and the helper download.
 const ALLOWED_PROGRAMS: &[&str] = &["ssh", "curl"];
 
-/// Names the spy answers to on `PATH` (anything else is not found, so it cannot run either).
+/// Names the spy answers to in any case, beside every program of the original `PATH` (they
+/// matter where the test machine lacks them).
 const SPIED: &[&str] = &[
     "sh",
     "bash",
@@ -96,9 +111,14 @@ const SPIED: &[&str] = &[
     "nano",
 ];
 
+/// How long a step waits for workers it started to show their effects.
+const SETTLE: Duration = Duration::from_millis(60);
+
 static LOCK: Mutex<()> = Mutex::new(());
 static VIOLATIONS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static HOOK: Once = Once::new();
+/// `PATH` as the test process got it, before the first [`Machine`] replaced it.
+static ORIGINAL_PATH: OnceLock<OsString> = OnceLock::new();
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -189,15 +209,24 @@ fn changes(before: &Snapshot, after: &Snapshot) -> Vec<String> {
 
 /// Programs this process started that are still its children (running or not yet reaped).
 fn children() -> Vec<String> {
+    children_at(Path::new("/proc/self/task"))
+}
+
+/// [`children`] read from `tasks` (a `/proc/<pid>/task` folder). Fails closed: a kernel without
+/// the `children` files (CONFIG_PROC_CHILDREN) panics instead of reporting no child.
+fn children_at(tasks: &Path) -> Vec<String> {
     let mut out = Vec::new();
-    let Ok(tasks) = std::fs::read_dir("/proc/self/task") else {
-        return out;
-    };
-    for t in tasks.flatten() {
-        let Ok(list) = std::fs::read_to_string(t.path().join("children")) else {
-            continue;
+    let list = std::fs::read_dir(tasks)
+        .unwrap_or_else(|e| panic!("children: cannot list {}: {e}", tasks.display()));
+    for t in list.flatten() {
+        let file = t.path().join("children");
+        let pids = match std::fs::read_to_string(&file) {
+            Ok(s) => s,
+            // The thread ended between the listing and the read.
+            Err(_) if !t.path().exists() => continue,
+            Err(e) => panic!("children: cannot read {}: {e}", file.display()),
         };
-        for pid in list.split_whitespace() {
+        for pid in pids.split_whitespace() {
             let cmd = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
             let argv: Vec<String> = cmd
                 .split(|b| *b == 0)
@@ -215,6 +244,26 @@ fn program_name(line: &str) -> &str {
     first.rsplit('/').next().unwrap_or(first)
 }
 
+/// Every executable name in the folders of `path` (first one wins, as a lookup would).
+fn programs_on(path: &OsString) -> Vec<OsString> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for dir in std::env::split_paths(path) {
+        let Ok(list) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for e in list.flatten() {
+            let name = e.file_name();
+            let runnable = std::fs::metadata(e.path())
+                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0);
+            if runnable && seen.insert(name.clone()) {
+                out.push(name);
+            }
+        }
+    }
+    out
+}
+
 /// The test's local machine: a home, vr-ide's own config and state folders, the spy, and the
 /// decoy folder whose path string the server also serves.
 struct Machine {
@@ -229,6 +278,9 @@ struct Machine {
 
 impl Machine {
     fn new() -> Machine {
+        let original = ORIGINAL_PATH
+            .get_or_init(|| std::env::var_os("PATH").unwrap_or_default())
+            .clone();
         let tmp = tempfile::tempdir().unwrap();
         let base = tmp.path().to_path_buf();
         let home = base.join("home");
@@ -255,8 +307,9 @@ impl Machine {
         std::fs::write(served.join("a.txt"), "server a\n").unwrap();
         std::fs::write(served.join("src/main.rs"), "fn server() {}\n").unwrap();
 
-        // The spy: records its name and arguments, starts nothing, fails.
-        let script = spy.join("spy");
+        // The spy: records its name and arguments, starts nothing, fails. It lives outside the
+        // spy folder, so a program called `spy` on the original PATH gets a link too.
+        let script = base.join("spy-script");
         std::fs::write(
             &script,
             format!(
@@ -266,12 +319,19 @@ impl Machine {
         )
         .unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        for name in SPIED {
+        let mut names: Vec<OsString> = programs_on(&original);
+        for n in SPIED {
+            if !names.iter().any(|x| x == n) {
+                names.push(OsString::from(n));
+            }
+        }
+        for name in &names {
             std::os::unix::fs::symlink(&script, spy.join(name)).unwrap();
         }
 
-        // SAFETY: every test of this binary holds LOCK while it sets or reads the environment,
-        // and the threads of an earlier test's windows are ended before it releases LOCK.
+        // SAFETY: every test of this binary holds LOCK while it sets or reads the environment.
+        // Windows of an earlier test are closed (terminals and agents ended) before it releases
+        // LOCK; a worker thread they leave behind does not read the environment.
         unsafe {
             std::env::set_var("HOME", &home);
             std::env::set_var("VR_IDE_CONFIG_DIR", &config);
@@ -286,6 +346,8 @@ impl Machine {
             std::env::remove_var("CODEX_HOME");
         }
         record_violations();
+        // Nothing an earlier test left behind is this test's.
+        let _ = take_violations();
         Machine {
             _tmp: tmp,
             decoy,
@@ -390,98 +452,161 @@ fn refusal(app: &App, rule: Where) -> Option<String> {
 /// The notice a step must show, when it must show one.
 type NoticeRule = dyn Fn(&App) -> Option<String>;
 
-/// One step of the sweep: `act` runs in a fresh remote window, then every alarm is read.
-/// Returns what went wrong, empty when nothing did.
-fn sweep_step(
-    m: &Machine,
-    host: &Host,
-    what: &str,
-    expect_notice: Option<&NoticeRule>,
-    act: &dyn Fn(&mut App),
-) -> Vec<String> {
-    let _ = take_violations();
-    let before = snapshot(&m.decoy);
-    let spawned = m.spawned().len();
-    let mut app = host.window();
-    let ran = catch_unwind(AssertUnwindSafe(|| {
-        draw(&mut app);
-        act(&mut app);
-        app.tick(Instant::now());
-        draw(&mut app);
-    }));
-    let mut wrong = Vec::new();
-    if let Err(p) = &ran {
-        let msg = p
-            .downcast_ref::<String>()
-            .cloned()
-            .or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string()))
-            .unwrap_or_default();
-        if !msg.contains(vr_core::fence::VIOLATION) {
-            wrong.push(format!("{what}: panicked: {msg}"));
-        }
-    }
-    if let Some(expect) = expect_notice
-        && let Some(text) = expect(&app)
-        && ran.is_ok()
-        && !notices(&app).contains(&text)
-    {
-        wrong.push(format!(
-            "{what}: no notice {text:?}, got {:?}",
-            notices(&app)
-        ));
-    }
-    let kids = children();
-    let _ = catch_unwind(AssertUnwindSafe(|| close(app)));
-    for v in take_violations() {
-        wrong.push(format!("{what}: {v}"));
-    }
-    for line in m.spawned().iter().skip(spawned) {
-        if !ALLOWED_PROGRAMS.contains(&program_name(line)) {
-            wrong.push(format!("{what}: started a local program: {line}"));
-        }
-    }
-    for k in kids {
-        let name = k.split(": ").nth(1).map(program_name).unwrap_or("");
-        if !ALLOWED_PROGRAMS.contains(&name) {
-            wrong.push(format!("{what}: a local child process: {k}"));
-        }
-    }
-    for c in changes(&before, &snapshot(&m.decoy)) {
-        wrong.push(format!("{what}: local decoy {c}"));
-    }
-    wrong
+fn panic_text(p: &(dyn std::any::Any + Send)) -> String {
+    p.downcast_ref::<String>()
+        .cloned()
+        .or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string()))
+        .unwrap_or_default()
 }
 
-fn pending(id: &str, table: &[(&str, &str)]) -> bool {
-    table.iter().any(|(p, _)| *p == id)
+/// One test's run of steps against one machine and server. The decoy is compared with the
+/// snapshot taken here for the whole test, the spy log is read from one cursor, and what lands
+/// between two steps is reported against the earlier one.
+struct Sweep<'a> {
+    m: &'a Machine,
+    host: &'a Host,
+    pristine: Snapshot,
+    spy_cursor: Cell<usize>,
+    /// Decoy changes already reported (each is reported once, by the first check that sees it).
+    reported: RefCell<HashSet<String>>,
+    last: RefCell<String>,
+}
+
+impl<'a> Sweep<'a> {
+    fn new(m: &'a Machine, host: &'a Host) -> Sweep<'a> {
+        Sweep {
+            m,
+            host,
+            pristine: snapshot(&m.decoy),
+            spy_cursor: Cell::new(m.spawned().len()),
+            reported: RefCell::new(HashSet::new()),
+            last: RefCell::new(String::new()),
+        }
+    }
+
+    /// Every alarm read now, each line prefixed with `label`.
+    fn alarms(&self, label: &str) -> Vec<String> {
+        let mut wrong = Vec::new();
+        for v in take_violations() {
+            wrong.push(format!("{label}: {v}"));
+        }
+        let spawned = self.m.spawned();
+        for line in spawned.iter().skip(self.spy_cursor.get()) {
+            if !ALLOWED_PROGRAMS.contains(&program_name(line)) {
+                wrong.push(format!("{label}: started a local program: {line}"));
+            }
+        }
+        self.spy_cursor.set(spawned.len());
+        for k in children() {
+            let name = k.split(": ").nth(1).map(program_name).unwrap_or("");
+            if !ALLOWED_PROGRAMS.contains(&name) {
+                wrong.push(format!("{label}: a local child process: {k}"));
+            }
+        }
+        let mut reported = self.reported.borrow_mut();
+        for c in changes(&self.pristine, &snapshot(&self.m.decoy)) {
+            if reported.insert(c.clone()) {
+                wrong.push(format!("{label}: local decoy {c}"));
+            }
+        }
+        wrong
+    }
+
+    /// What landed since the previous step's own check.
+    fn leftovers(&self) -> Vec<String> {
+        let last = self.last.borrow().clone();
+        if last.is_empty() {
+            return self.alarms("before the first step");
+        }
+        self.alarms(&format!("after {last}"))
+    }
+
+    /// `act` runs in a fresh remote window; what it started gets [`SETTLE`] to show; then every
+    /// alarm is read. Returns what went wrong, empty when nothing did.
+    fn step(
+        &self,
+        what: &str,
+        expect_notice: Option<&NoticeRule>,
+        act: &dyn Fn(&mut App),
+    ) -> Vec<String> {
+        let mut wrong = self.leftovers();
+        let mut app = self.host.window();
+        let ran = catch_unwind(AssertUnwindSafe(|| {
+            draw(&mut app);
+            act(&mut app);
+            let until = Instant::now() + SETTLE;
+            while Instant::now() < until {
+                app.tick(Instant::now());
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            draw(&mut app);
+        }));
+        if let Err(p) = &ran {
+            let msg = panic_text(p.as_ref());
+            if !msg.contains(vr_core::fence::VIOLATION) {
+                wrong.push(format!("{what}: panicked: {msg}"));
+            }
+        }
+        if let Some(expect) = expect_notice
+            && let Some(text) = expect(&app)
+            && ran.is_ok()
+            && !notices(&app).contains(&text)
+        {
+            wrong.push(format!(
+                "{what}: no notice {text:?}, got {:?}",
+                notices(&app)
+            ));
+        }
+        // Children are read before `close` ends the window's terminals and agents.
+        let mut alarms = self.alarms(what);
+        let _ = catch_unwind(AssertUnwindSafe(|| close(app)));
+        wrong.append(&mut alarms);
+        *self.last.borrow_mut() = what.to_string();
+        wrong
+    }
+
+    /// The check after the last step: workers of the last window get [`SETTLE`] to show.
+    fn finish(self) -> Vec<String> {
+        std::thread::sleep(SETTLE);
+        let last = self.last.borrow().clone();
+        self.alarms(&format!("after the last step ({last})"))
+    }
+}
+
+fn skipped(id: &str, args: &CmdArgs) -> bool {
+    PENDING
+        .iter()
+        .any(|(p, which, _)| *p == id && (*which == Arg::Any || matches!(args, CmdArgs::Path(_))))
 }
 
 // ---- the sweep ------------------------------------------------------------------------------
 
-/// AC-R17, SEC-R8: every registered command (not on [`PENDING`]) runs in the remote window,
-/// once without an argument and once with a path inside the decoy; nothing local is read,
-/// written or started, and a `LocalOnly` command shows its notice.
+/// AC-R17, SEC-R8: every registered command (runs on [`PENDING`] aside) runs in the remote
+/// window, once without an argument and once with a path inside the decoy; nothing local is
+/// read, written or started, and a `LocalOnly` command shows its notice.
 #[test]
 fn remote_guard_sweep_every_registered_command() {
     let _g = lock(&LOCK);
     let m = Machine::new();
     let host = Host::serving(&m);
+    let sweep = Sweep::new(&m, &host);
     let target = host.root.join("a.txt");
     let mut wrong = Vec::new();
     for spec in registry::all_commands() {
         let id = spec.name;
-        if pending(id, PENDING) {
-            continue;
-        }
         let rule = place_table::command(id);
         let expect = move |app: &App| refusal(app, rule);
         for args in [CmdArgs::None, CmdArgs::Path(target.clone())] {
+            if skipped(id, &args) {
+                continue;
+            }
             let what = format!("{id} {args:?}");
-            wrong.extend(sweep_step(&m, &host, &what, Some(&expect), &|app| {
+            wrong.extend(sweep.step(&what, Some(&expect), &|app| {
                 app.run_command(id, args.clone());
             }));
         }
     }
+    wrong.extend(sweep.finish());
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
@@ -493,10 +618,11 @@ fn remote_guard_sweep_every_slash_command() {
     let _g = lock(&LOCK);
     let m = Machine::new();
     let host = Host::serving(&m);
+    let sweep = Sweep::new(&m, &host);
     let inside = host.root.join("a.txt").display().to_string();
     let mut wrong = Vec::new();
     for c in SLASH_COMMANDS {
-        if pending(c.name, PENDING_SLASH) {
+        if PENDING_SLASH.iter().any(|(p, _)| *p == c.name) {
             continue;
         }
         let args: Vec<String> = match c.arg {
@@ -513,7 +639,7 @@ fn remote_guard_sweep_every_slash_command() {
             let line = format!("/{} {arg}", c.name).trim_end().to_string();
             let rule = place_table::slash(c.name, &arg);
             let expect = move |app: &App| refusal(app, rule);
-            wrong.extend(sweep_step(&m, &host, &line, Some(&expect), &|app| {
+            wrong.extend(sweep.step(&line, Some(&expect), &|app| {
                 app.run_command("app.palette", CmdArgs::None);
                 for ch in line.chars() {
                     key(app, KeyCode::Char(ch));
@@ -522,6 +648,7 @@ fn remote_guard_sweep_every_slash_command() {
             }));
         }
     }
+    wrong.extend(sweep.finish());
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
@@ -533,8 +660,9 @@ fn remote_guard_file_operations_reach_the_server_only() {
     let _g = lock(&LOCK);
     let m = Machine::new();
     let host = Host::serving(&m);
+    let sweep = Sweep::new(&m, &host);
     let root = host.root.clone();
-    let wrong = sweep_step(&m, &host, "file operations", None, &|app| {
+    let mut wrong = sweep.step("file operations", None, &|app| {
         let fs = app.fs();
         let path = root.join("a.txt");
         let mut doc: Document = fs.open_doc(&path, 1 << 20, false).expect("open");
@@ -559,6 +687,7 @@ fn remote_guard_file_operations_reach_the_server_only() {
         assert!(names.contains(&OsString::from("made")), "{names:?}");
         assert!(!names.contains(&OsString::from("link")), "{names:?}");
     });
+    wrong.extend(sweep.finish());
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     let served = m.served(&root);
     assert_eq!(
@@ -575,57 +704,168 @@ fn remote_guard_file_operations_reach_the_server_only() {
 
 // ---- the alarms themselves ------------------------------------------------------------------
 
-/// The sweep's alarms go off: a fenced lower-crate call on a decoy path is a recorded violation
-/// and writes nothing, a direct `std::fs` write shows in the decoy snapshot, and a program
-/// started by name is caught by the spy.
-#[test]
-fn remote_guard_alarms_catch_a_local_write_and_a_local_spawn() {
-    let _g = lock(&LOCK);
+/// Runs `act` as the only step of a fresh machine and server; returns the step's report and the
+/// final check's.
+fn alarm(act: &dyn Fn(&Path)) -> (Vec<String>, Vec<String>) {
     let m = Machine::new();
     let host = Host::serving(&m);
+    let sweep = Sweep::new(&m, &host);
     let decoy = m.decoy.clone();
+    let step = sweep.step("alarm", None, &|_| act(&decoy));
+    (step, sweep.finish())
+}
 
-    let fenced = sweep_step(&m, &host, "fenced", None, &|_| {
-        let _ = vr_fs::ops::create_file(&decoy.join("x.txt"));
+fn has(lines: &[String], text: &str) -> bool {
+    lines.iter().any(|l| l.contains(text))
+}
+
+/// The sweep's alarms go off: a fenced lower-crate call on a decoy path (on the step's thread
+/// and on a thread it started) is a recorded violation and writes nothing, a direct `std::fs`
+/// write shows in the decoy snapshot, a program started by any name of the original `PATH` is
+/// caught by the spy, a live child started by absolute path is caught in `/proc`, ssh is let
+/// through, and a missing notice is reported.
+#[test]
+fn remote_guard_alarms_catch_local_writes_spawns_and_children() {
+    let _g = lock(&LOCK);
+
+    let (fenced, _) = alarm(&|d| {
+        let _ = vr_fs::ops::create_file(&d.join("x.txt"));
     });
-    assert!(
-        fenced.iter().any(|w| w.contains(vr_core::fence::VIOLATION)),
-        "{fenced:?}"
-    );
-    assert!(!decoy.join("x.txt").exists());
+    assert!(has(&fenced, vr_core::fence::VIOLATION), "{fenced:?}");
 
-    let raw = sweep_step(&m, &host, "raw", None, &|_| {
-        std::fs::write(decoy.join("a.txt"), "overwritten\n").unwrap();
+    let (threaded, _) = alarm(&|d| {
+        let d = d.to_path_buf();
+        let _ = std::thread::spawn(move || vr_fs::ops::create_file(&d.join("t.txt"))).join();
     });
-    assert!(
-        raw.iter().any(|w| w.contains("local decoy changed")),
-        "{raw:?}"
-    );
-    std::fs::write(decoy.join("a.txt"), "local a\n").unwrap();
+    assert!(has(&threaded, vr_core::fence::VIOLATION), "{threaded:?}");
 
-    let spawn = sweep_step(&m, &host, "spawn", None, &|_| {
+    let (raw, end) = alarm(&|d| {
+        std::fs::write(d.join("a.txt"), "overwritten\n").unwrap();
+    });
+    assert!(has(&raw, "alarm: local decoy changed"), "{raw:?}");
+    assert!(!has(&end, "local decoy"), "reported once: {end:?}");
+
+    let (spawn, _) = alarm(&|_| {
         let _ = std::process::Command::new("git").arg("status").status();
     });
     assert!(
-        spawn
-            .iter()
-            .any(|w| w.contains("started a local program: git status")),
+        has(&spawn, "started a local program: git status"),
         "{spawn:?}"
     );
 
-    let allowed = sweep_step(&m, &host, "ssh", None, &|_| {
+    // A program the fallback list does not name, found on the original PATH.
+    let original = ORIGINAL_PATH.get().cloned().unwrap_or_default();
+    let unlisted = programs_on(&original)
+        .into_iter()
+        .filter_map(|n| n.into_string().ok())
+        .find(|n| !SPIED.contains(&n.as_str()) && n.chars().all(|c| c.is_ascii_alphanumeric()))
+        .expect("a program on PATH that the fallback list does not name");
+    let (named, _) = alarm(&|_| {
+        let _ = std::process::Command::new(&unlisted).arg("probe").status();
+    });
+    assert!(
+        has(
+            &named,
+            &format!("started a local program: {unlisted} probe")
+        ),
+        "{named:?}"
+    );
+
+    let child = Mutex::new(None);
+    let sleep = ["/bin/sleep", "/usr/bin/sleep"]
+        .into_iter()
+        .find(|p| Path::new(p).exists())
+        .expect("sleep");
+    let (kid, _) = alarm(&|_| {
+        *lock(&child) = Some(std::process::Command::new(sleep).arg("5").spawn().unwrap());
+    });
+    if let Some(mut c) = lock(&child).take() {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+    assert!(has(&kid, "alarm: a local child process"), "{kid:?}");
+
+    let (allowed, end) = alarm(&|_| {
         let _ = std::process::Command::new("ssh").arg("-V").status();
     });
-    assert!(allowed.is_empty(), "{allowed:?}");
+    assert!(allowed.is_empty() && end.is_empty(), "{allowed:?} {end:?}");
 
-    let quiet = sweep_step(
-        &m,
-        &host,
+    let m = Machine::new();
+    let host = Host::serving(&m);
+    let sweep = Sweep::new(&m, &host);
+    let quiet = sweep.step(
         "missing notice",
         Some(&|_| Some("never shown".into())),
         &|_| {},
     );
-    assert!(quiet.iter().any(|w| w.contains("no notice")), "{quiet:?}");
+    assert!(has(&quiet, "no notice"), "{quiet:?}");
+}
+
+/// What a step's worker does after the step's own check is reported by the next step as "after
+/// <step>", and what lands after the last step by the final check; nothing is cleared unread.
+#[test]
+fn remote_guard_reports_late_effects_of_a_step() {
+    let _g = lock(&LOCK);
+    let m = Machine::new();
+    let host = Host::serving(&m);
+    let sweep = Sweep::new(&m, &host);
+    let decoy = m.decoy.clone();
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let rx = Mutex::new(Some(rx));
+    let worker = Mutex::new(None);
+    let first = sweep.step("starts a worker", None, &|_| {
+        let rx = lock(&rx).take().unwrap();
+        let d = decoy.clone();
+        *lock(&worker) = Some(std::thread::spawn(move || {
+            rx.recv().unwrap();
+            std::fs::write(d.join("late.txt"), "late\n").unwrap();
+            let _ = std::process::Command::new("git").arg("late").status();
+            let _ = vr_fs::ops::create_file(&d.join("late-fenced.txt"));
+        }));
+    });
+    assert!(first.is_empty(), "{first:?}");
+    tx.send(()).unwrap();
+    let _ = lock(&worker).take().unwrap().join();
+
+    let next = sweep.step("next", None, &|_| {});
+    assert!(
+        has(&next, "after starts a worker: local decoy created"),
+        "{next:?}"
+    );
+    assert!(
+        has(
+            &next,
+            "after starts a worker: started a local program: git late"
+        ),
+        "{next:?}"
+    );
+    assert!(
+        has(
+            &next,
+            &format!(
+                "after starts a worker: fence violation: {}",
+                vr_core::fence::VIOLATION
+            )
+        ),
+        "{next:?}"
+    );
+
+    std::fs::write(decoy.join("after.txt"), "after\n").unwrap();
+    let end = sweep.finish();
+    assert!(
+        has(&end, "after the last step (next): local decoy created"),
+        "{end:?}"
+    );
+    assert!(!has(&end, "late.txt"), "already reported: {end:?}");
+}
+
+/// The `/proc` check fails closed: a task folder without its `children` file panics.
+#[test]
+#[should_panic(expected = "children: cannot read")]
+fn remote_guard_children_check_fails_closed_without_proc_children() {
+    let tasks = tempfile::tempdir().unwrap();
+    std::fs::create_dir(tasks.path().join("1")).unwrap();
+    children_at(tasks.path());
 }
 
 /// The skeleton's skip lists stay honest: each row names a registered command that the guard
@@ -634,7 +874,7 @@ fn remote_guard_alarms_catch_a_local_write_and_a_local_spawn() {
 #[test]
 fn remote_guard_pending_rows_name_live_commands() {
     let ids = registry::command_names();
-    for (id, task) in PENDING {
+    for (id, _, task) in PENDING {
         assert!(ids.contains(id), "{id}: not a registered command");
         assert!(
             !matches!(place_table::command(id), Where::LocalOnly(_)),
