@@ -102,8 +102,11 @@ What vr-ide does:
   rendered from it after every change, with a header line holding the revision and a hash. If
   the markdown was edited by hand after the last render, the markdown wins: vr-ide imports it
   again (runtime fields are kept by task ID) and never overwrites it. While tasks are in progress
-  the import is refused with a notice and the markdown is left as it is (a command for it comes
-  later). A markdown that does not parse is refused with one notice and left alone.
+  that automatic import is refused with a notice and the markdown is left as it is; **Team:
+  Import Board** (`team.import_board`, `ctrl+f11`) imports it anyway, and also while tasks run
+  (runtime fields are kept by task ID). It works from the Board view too, only in the vr-ide
+  that runs the team (a second vr-ide on the repo refuses with one notice) and not in a remote
+  window. A markdown that does not parse is refused with one notice and left alone.
 - **Ready set.** `next_ready` returns only tasks whose dependencies are done, whose files do not
   overlap a running task, within the agent limits, and security tasks only once the threat model
   exists.
@@ -153,15 +156,17 @@ Otherwise the team runs the prose path described above, unchanged:
 
 - **Board tab.** `Team: Show Board` (palette, `team.board`) shows the board of the first folder
   in the AI panel: ID, task, owner, status and rounds, coloured by status, a one-line summary
-  and a question line that is a placeholder for now (pending questions are not shown yet). It is read-only and refreshes by itself.
+  and a question line: "No pending question", or the question the leader asked with `ask_user`.
+  It is read-only and refreshes by itself.
   `up`/`down`, `pageup`/`pagedown`, `home`/`end` scroll; `esc` closes it; a click on the tab bar
-  goes back to the sessions.
+  goes back to the sessions. While a question is open, `a` (or the palette command **Team:
+  Answer Question**, `team.answer`) asks for the answer; it goes only to the session that asked.
 - **Agent tab.** `Team: Show Agent` (palette, `team.agent`), or `enter` on the Board, opens a
   worker's stream (role, task, model, state, the last events, cost). `left`/`right` or `tab`
   switch worker; `up`/`down`, page keys, `home`/`end` scroll (`end` follows the newest event);
   `esc` closes the pane, `esc` again closes the Board.
 
-Neither command has a key binding. All text from workers is cleaned of control characters before
+`Team: Show Board`, `Team: Show Agent` and `Team: Answer Question` have no key binding; `Team: Import Board` has `ctrl+f11`. vr-ide also shows a notice when a worker stopped answering and was stopped (the Agent tab shows it) and for other orchestrator events. All text from workers is cleaned of control characters before
 it is shown.
 
 ## Security
