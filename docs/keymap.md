@@ -84,6 +84,8 @@ keys back with the panel shown).
 | `ai.rename` | AI: Rename Session… | (palette; opens `/ai rename `) |
 | `ai.close` | AI: Close Session | (palette, or the tab's `x`; asks "Close session?" first while the agent runs) |
 | `ai.start_team` | AI: Start Team | (palette, or `/team [@account]`; claude with the team built into vr-ide, `--plugin-dir` on a verified copy and `/vr-team:dev-team` as the first prompt of a new conversation) |
+| `team.board` | Team: Show Board | (palette; the read-only task board in the AI panel, local windows only; `esc` closes it) |
+| `team.agent` | Team: Show Agent | (palette; a worker's stream in the AI panel, local windows only; `esc` closes it) |
 
 On the right the panel takes the editor's full height under the tab bar and
 `terminal_width_percent` (40 % by default, at least 20 columns) of the editor column; drag the

@@ -7,7 +7,8 @@ the team to `claude` for that one session.
 
 Contents: [Start the team](#start-the-team) · [Accounts](#accounts) ·
 [Where the files live](#where-the-files-live) · [Remote windows](#remote-windows) ·
-[Project state folder](#project-state-folder) · [How rule changes flow](#how-rule-changes-flow) ·
+[Project state folder](#project-state-folder) · [Native orchestration](#native-orchestration) ·
+[Security](#security) · [How rule changes flow](#how-rule-changes-flow) ·
 [The old plugin](#the-old-plugin) · [Later phases](#later-phases)
 
 ## Start the team
@@ -63,8 +64,9 @@ with; the next team session uses the new one.
 
 ## Remote windows
 
-The team runs only in local windows. In a remote window `AI: Start Team` and `/team` are refused
-with a notice, like the other local-only AI commands.
+The team runs only in local windows. In a remote window `AI: Start Team`, `/team`, `Team: Show Board`
+and `Team: Show Agent` are refused with a notice, like the other local-only AI commands. The
+orchestrator never starts for a remote folder, and a window that becomes remote stops it.
 
 ## Project state folder
 
@@ -77,6 +79,104 @@ your next commit; `local.md` and other ignored files move with it) and tells you
 both folders exist, nothing is moved: the team stops and asks which one to keep, and never merges
 them. The `AI_DEV_TEAM_*` environment variables and the machine-wide folders under
 `~/.local/state/ai-dev-team/` keep their names.
+
+A project that has only the old `.ai-dev-team/` folder (not renamed yet) can still be read: the
+Board tab shows its board, read-only, while `.vr-team/` does not exist.
+
+What is ignored by git:
+
+- `.vr-team/.gitignore` gets `workspace/board-*.json` (the board data) and `/orchestrator.lock`.
+- `.claude/worktrees/` (the task worktrees) is added to the repository's `info/exclude`.
+
+vr-ide adds these lines itself when a board is created and they are missing. The rest of
+`.vr-team/` (specs, plans, the rendered `02_tasks*.md`, reports) is meant to be committed.
+
+## Native orchestration
+
+Phase 2: vr-ide does in code what the leader agent did by following prose. The agents keep the
+judgement (spec, plan, briefs, verdicts, questions); vr-ide keeps the state and the git work.
+
+What vr-ide does:
+
+- **Board.** The source of truth is `.vr-team/workspace/board-<feature>.json`; `02_tasks*.md` is
+  rendered from it after every change, with a header line holding the revision and a hash. If
+  the markdown was edited by hand after the last render, the markdown wins: vr-ide imports it
+  again (runtime fields are kept by task ID) and never overwrites it. A markdown that does not
+  parse is refused with one notice and left alone.
+- **Ready set.** `next_ready` returns only tasks whose dependencies are done, whose files do not
+  overlap a running task, within the agent limits, and security tasks only once the threat model
+  exists.
+- **Git.** Each task gets a worktree under `.claude/worktrees/<id>` on a branch `team/<id>`.
+  Commits contain only the files the task names. A merge is built in a persistent integration
+  worktree (`.claude/worktrees/_integration`), runs the guard and the post-merge tests, and only
+  then moves master with `merge --ff-only`. A conflict or a failing gate leaves master
+  unchanged and puts the task in `fix`. A task needs an APPROVED review on its current commit
+  (plus QC_PASS, except light tasks) to merge.
+- **Heavy commands.** They use the same lock files and slots as `run-heavy.sh` (and the same
+  `AI_DEV_TEAM_SLOTS`, `AI_DEV_TEAM_LOCK*` and `AI_DEV_TEAM_TIMEOUT` settings), so a script and
+  vr-ide never run too many at once. A run returns a handle at once and the agent polls it.
+  Exit 75 means no slot or too little disk, 124 means the wall limit.
+- **Watchdog.** Every child runs in its own process group and dies with vr-ide; a child that
+  stays silent too long is stopped and its task marked stalled.
+- **Workers.** A task's developer, reviewer or QC runs as a headless `claude -p` worker in the
+  task worktree. Each worker gets a fixed list of tools from vr-ide: report and heavy-run tools,
+  `ask_leader`, `cargo check` / `cargo fmt` on the task's crates and a few read-only `git`
+  forms. Nothing from your own settings, hooks or plugins is loaded into a worker.
+- **Account switch.** When any worker hits a usage limit, scheduling pauses, every worker on
+  that account is stopped and resumed by its session id on the next account with room (never
+  two workers' runs on one account lock). With no account free, workers wait paused for the
+  earliest reset. The leader tab is not touched: its own switch handles its limit.
+- **After a restart.** Tasks left running by a closed or crashed vr-ide are set to paused; the
+  Board and Agent tabs come back (only the tab kind and the task ID are saved).
+
+### When it is on
+
+Native mode needs a local window whose first folder has a `.vr-team/` folder. vr-ide then holds
+`.vr-team/orchestrator.lock` for as long as it runs, starts its control socket, and gives each
+new team leader session the tools (`AI_DEV_TEAM_NATIVE=1` and an MCP config for that session).
+In this mode the team guard refuses the leader's Edit/Write on the board files, because vr-ide
+owns them.
+
+Otherwise the team runs the prose path described above, unchanged:
+
+- A second vr-ide on the same repo does not get the lock. Its Board tab is read-only, its team
+  leaders start without the tools, and it says so once ("another vr-ide runs this repo's team").
+- A window without a `.vr-team/` folder, or whose socket could not start, also starts leaders
+  without the tools, with one notice.
+- A remote (SSH) window is refused, as above.
+- A plain `claude` session, or one started by an older vr-ide, uses the prose path too.
+
+### Tabs and commands
+
+- **Board tab.** `Team: Show Board` (palette, `team.board`) shows the board of the first folder
+  in the AI panel: ID, task, owner, status and rounds, coloured by status, a one-line summary
+  and a line for the leader's pending question. It is read-only and refreshes by itself.
+  `up`/`down`, `pageup`/`pagedown`, `home`/`end` scroll; `esc` closes it; a click on the tab bar
+  goes back to the sessions.
+- **Agent tab.** `Team: Show Agent` (palette, `team.agent`), or `enter` on the Board, opens a
+  worker's stream (role, task, model, state, the last events, cost). `left`/`right` or `tab`
+  switch worker; `up`/`down`, page keys, `home`/`end` scroll (`end` follows the newest event);
+  `esc` closes the pane, `esc` again closes the Board.
+
+Neither command has a key binding. All text from workers is cleaned of control characters before
+it is shown.
+
+## Security
+
+- The control channel is a Unix socket in `$XDG_RUNTIME_DIR/vr-ide` (else under the state
+  folder), in a `0700` folder, with a `0600` socket. Each leader and worker session has its own
+  256-bit token. vr-ide also reads the peer's credentials and walks its parent processes: a
+  worker's tree can only act as that worker, and a leader token used from any other tree is
+  refused.
+- Workers cannot merge, commit for others, change the board or start workers. `merge_task`,
+  `commit_task`, `start_task` and the other lifecycle tools belong to the leader role only.
+- Agents never write settings files. A worker runs in its worktree, loads no settings file
+  (`--setting-sources=` is empty) and gets its permissions only from the JSON vr-ide writes. The
+  team guard denies Edit/Write to `.claude/settings*.json`.
+- The guard's Bash checks are lexical and best-effort for interactive sessions and subagents: a
+  crafted glob or expansion may slip past them. The enforced boundary for workers is the fixed
+  allowlist and the worktree as working folder. Workers may run `cargo check`, which runs build
+  scripts from the worktree as you; do not run the team on code you do not trust.
 
 ## How rule changes flow
 
@@ -99,8 +199,6 @@ it from each Claude account that has it enabled.
 
 ## Later phases
 
-- Phase 2: a native task board, scheduler and panels in vr-ide, so board and run state are
-  visible without reading files.
 - Phase 3: a native monitor.
 
-Until then the team runs as described above.
+Until then the monitor runs as described above.
