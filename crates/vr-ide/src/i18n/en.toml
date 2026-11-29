@@ -702,6 +702,7 @@ f_settings = "Editing settings.toml"
 f_keymap = "Editing keymap.toml"
 f_keys = "The key table"
 f_ai_accounts = "AI accounts, usage and switching"
+f_ai_team = "The AI team"
 f_command = "This command"
 
 [window]
@@ -757,6 +758,22 @@ delete_button = "Delete Permanently"
 deleted = "deleted {list} on {host}"
 not_deleted = "not deleted on {host}: {errors}"
 missing_root = "explorer: the workspace folder {path} is missing; Remove Folder takes it out of the workspace"
+
+# AI sessions of an SSH workspace (R25).
+[remote_ai]
+not_installed = "{tool} is not installed on {host}"
+not_agent = "{tool} does not run in an SSH workspace: only claude and codex run on the server"
+lookup_failed = "AI tools could not be looked up on {host}: {reason}"
+looking = "Looking up AI tools on {host}…"
+none_found = "No AI tool found on {host}"
+missing_line = "Not installed on {host}: {tools}"
+others_line = "Only claude and codex run in an SSH workspace, not: {tools}"
+not_available_note = "Accounts, usage, history and change review are not available in an SSH workspace"
+menu_not_available = "Accounts and usage: not available in an SSH workspace"
+lost = "[ended: connection lost] — Enter to restart"
+lost_again = "[ended: connection lost] — Enter to restart ({command})"
+not_connected = "not connected to {host}: press Enter again once the connection is back"
+start_failed = "vr-ide: the AI tool could not start on the server: {reason}"
 
 # Terminals of an SSH workspace (R24).
 [remote_term]
