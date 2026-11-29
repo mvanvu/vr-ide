@@ -1460,6 +1460,7 @@ fn ai_limit_state_follows_usage_reports() {
                 limited_until: Some(now + 3600),
                 sticky,
                 guessed: false,
+                ..Default::default()
             },
         );
         crate::ai::limits::save_state(&state, &seeded).unwrap();
@@ -1491,6 +1492,51 @@ fn ai_limit_state_follows_usage_reports() {
             assert_eq!(got.limited_until, None);
         }
     }
+}
+
+/// D92: a validated report with usage windows keeps the account's last-known usage with the
+/// time it was read, beside the rest of its state; the account is working.
+#[test]
+fn ai_usage_report_keeps_the_accounts_last_usage() {
+    let (d, mut app, _) = usage_app();
+    let state = app.ai.state_dir.clone().unwrap();
+    let before = crate::ai::usage::now_secs();
+    start(&mut app, &d, 0);
+    wait_for(&app, 0, |s| s.contains("ARGV:"));
+    let t0 = Instant::now();
+    pass(&mut app, t0);
+    pass(&mut app, t0 + Duration::from_secs(2));
+    let after = crate::ai::usage::now_secs();
+    let got = crate::ai::limits::load_state(&state)["claude/default"];
+    assert_eq!(got.login(), crate::ai::limits::Login::Working);
+    let u = got.usage.expect("last usage kept");
+    let five = u.five_hour.unwrap();
+    assert_eq!(five.used_percentage, 63.0);
+    assert!(
+        five.resets_at
+            .is_some_and(|t| t >= before + 3600 && t <= after + 3600)
+    );
+    assert_eq!(u.seven_day, None);
+    assert!((before..=after).contains(&u.as_of), "{}", u.as_of);
+    // The read API: what this window knows, the records not written yet included.
+    assert_eq!(crate::ai::limits::known(&app)["claude/default"], got);
+
+    // A6 review: a report that moves a window by a fraction of a percent (the shown 63% stays)
+    // is not written again; one that changes the shown percent is.
+    let mut report = |pct: f64| {
+        let u = app.ai.sessions[0].usage.as_mut().unwrap();
+        u.five_hour.as_mut().unwrap().used_percentage = pct;
+        crate::ai::limits::on_report(&mut app, 0);
+        crate::ai::limits::load_state(&state)["claude/default"]
+            .usage
+            .unwrap()
+            .five_hour
+            .unwrap()
+            .used_percentage
+    };
+    assert_eq!(report(63.4), 63.0, "same shown percent: no write");
+    assert_eq!(report(63.9), 63.0, "same shown percent: no write");
+    assert_eq!(report(64.2), 64.2, "a new shown percent is written");
 }
 
 /// QC F1: a program with no input box echoes what the user typed at column 0; that text is
@@ -1534,6 +1580,7 @@ fn ai_limit_login_screen_marks_the_account_not_working() {
             limited_until: None,
             sticky: false,
             guessed: false,
+            ..Default::default()
         },
     );
     crate::ai::limits::save_state(&state, &seeded).unwrap();
@@ -1542,7 +1589,10 @@ fn ai_limit_login_screen_marks_the_account_not_working() {
     pass(&mut app, t0 + Duration::from_millis(500));
     assert!(crate::ai::limits::load_state(&state)["claude/default"].works);
     pass(&mut app, t0 + Duration::from_millis(1000));
-    assert!(!crate::ai::limits::load_state(&state).contains_key("claude/default"));
+    // D92: kept as "login needed", not dropped as an empty entry.
+    let got = crate::ai::limits::load_state(&state)["claude/default"];
+    assert!(!got.works);
+    assert_eq!(got.login(), crate::ai::limits::Login::Needed);
     assert!(limit_notices(&app).is_empty());
 }
 
@@ -1637,6 +1687,25 @@ fn notice_once_at_90_percent() {
         usage_notices(&app),
         [
             first,
+            format!(
+                "claude used 90% of its 5-hour limit (resets {})",
+                clock(reset + 5 * 3600)
+            ),
+            format!(
+                "claude used 93% of its weekly limit (resets {})",
+                clock(week)
+            ),
+        ]
+    );
+    // A4a QC: once a window's reset passed its warning is untrue and goes, also after the
+    // session moved to another account; the others stay.
+    app.ai.sessions[0].high_warned.new_account();
+    assert!(!crate::ai::usage::roll_over(&mut app, reset - 1));
+    assert_eq!(usage_notices(&app).len(), 3);
+    assert!(crate::ai::usage::roll_over(&mut app, reset));
+    assert_eq!(
+        usage_notices(&app),
+        [
             format!(
                 "claude used 90% of its 5-hour limit (resets {})",
                 clock(reset + 5 * 3600)

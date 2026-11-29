@@ -554,6 +554,9 @@ keys_heading = "Bảng phím của bộ phím đang dùng (chỉ đọc; /keymap
 
 [tabs]
 deleted = " (đã xóa)"
+usage_5h = "5h"
+usage_week = "tuần"
+usage_week_mark = "t"
 
 [picker]
 open = "[Mở thư mục này]"
@@ -772,3 +775,4 @@ queued = "{what}: chờ lệnh trước đó trên tệp này xong"
 [ai_switch]
 wait_all_limited = "mọi tài khoản {tool} đều đã chạm giới hạn — tiếp tục lúc {when} trên {account}"
 wait_none_free = "không còn tài khoản {tool} nào dùng được — tiếp tục lúc {when} trên {account}"
+wait_after_switch = "tiếp tục lúc {when} trên {account}"

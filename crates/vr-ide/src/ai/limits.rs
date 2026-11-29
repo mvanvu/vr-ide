@@ -77,7 +77,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Map, Value};
 
 use super::accounts;
-use super::usage::{self, Usage, civil_from_days, days_from_civil};
+use super::usage::{self, Usage, Window, civil_from_days, days_from_civil};
 use crate::app::App;
 use crate::ui::ai_changes::parse_tzif;
 
@@ -118,10 +118,16 @@ pub struct LimitHit {
 }
 
 /// What is known of one account (`tool/account`).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct AccountState {
-    /// A validated report with a session id came from the tool running on it.
+    /// A validated report with a session id came from the tool running on it (cleared by a
+    /// login screen). The switch reads only this; [`AccountState::login`] tells the rest.
     pub works: bool,
+    /// The tool showed its login screen on it, and no validated report came since (D92).
+    pub login_needed: bool,
+    /// The usage windows of its last validated report that had any (claude only: codex reports
+    /// none), with when that report was read (D92).
+    pub usage: Option<LastUsage>,
     /// Its last limit, until the reset it showed (≤ now + 8 days).
     pub limited_until: Option<i64>,
     /// That limit is [`LimitHit::sticky`]: it lasts until `limited_until` whatever a report says.
@@ -130,6 +136,73 @@ pub struct AccountState {
     /// limit: never sticky, never shown as a time, replaced by any real reset.
     pub guessed: bool,
 }
+
+/// Whether an account is signed in, as far as vr-ide has seen (D92).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Login {
+    /// Never seen working nor on its login screen.
+    Unknown,
+    /// A validated report with a session id came from it.
+    Working,
+    /// It showed its login screen since its last such report.
+    Needed,
+}
+
+impl AccountState {
+    pub fn login(&self) -> Login {
+        if self.login_needed {
+            Login::Needed
+        } else if self.works {
+            Login::Working
+        } else {
+            Login::Unknown
+        }
+    }
+}
+
+/// An account's usage as of its last validated report with windows (D92).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LastUsage {
+    pub five_hour: Option<Window>,
+    pub seven_day: Option<Window>,
+    /// Unix seconds when that report was read: the "as of" time.
+    pub as_of: i64,
+}
+
+impl LastUsage {
+    /// The windows of `u` read at `as_of`; none when it has no window (codex, a report without
+    /// rate limits).
+    pub fn of(u: &Usage, as_of: i64) -> Option<LastUsage> {
+        let u = u.at(as_of);
+        (u.five_hour.is_some() || u.seven_day.is_some()).then_some(LastUsage {
+            five_hour: u.five_hour,
+            seven_day: u.seven_day,
+            as_of,
+        })
+    }
+
+    /// As it stands at `now` (wall clock): a window whose reset passed since `as_of`, while this
+    /// IDE ran or not, reads as reset ([`Usage::at`], A6).
+    pub fn at(&self, now: i64) -> LastUsage {
+        LastUsage {
+            five_hour: self.five_hour.map(|w| w.at(now)),
+            seven_day: self.seven_day.map(|w| w.at(now)),
+            as_of: self.as_of,
+        }
+    }
+
+    /// As a report, for the `usage` text helpers (`window_texts`, `usage_suffix`, ...).
+    pub fn usage(&self) -> Usage {
+        Usage {
+            five_hour: self.five_hour,
+            seven_day: self.seven_day,
+            ..Usage::default()
+        }
+    }
+}
+
+/// How far ahead of now a stored `as_of` may be (another window's clock) before it is not ours.
+const AS_OF_SKEW: i64 = 60;
 
 /// How long a limit whose reset is unknown (none on screen, none in a report at 100 %) keeps the
 /// account out of auto-switch: a later report under 100 % ends it as it ends any other.
@@ -940,7 +1013,8 @@ fn valid_key(key: &str) -> bool {
     })
 }
 
-/// Drops bad keys, past or empty entries, and clamps `limited_until` to now + 8 days.
+/// Drops bad keys, past or empty entries, and clamps `limited_until` to now + 8 days. A
+/// login-needed entry or one with last usage is not empty (D92).
 fn clean(map: &mut BTreeMap<String, AccountState>, now: i64) {
     map.retain(|k, v| {
         v.limited_until = v
@@ -949,14 +1023,50 @@ fn clean(map: &mut BTreeMap<String, AccountState>, now: i64) {
             .map(|t| t.min(now + RESET_MAX));
         v.sticky &= v.limited_until.is_some();
         v.guessed &= v.limited_until.is_some() && !v.sticky;
+        // Both set is no state vr-ide writes; working is what a report proved.
+        v.login_needed &= !v.works;
         valid_key(k) && *v != AccountState::default()
     });
+}
+
+/// The last usage as stored: windows checked as a report's are (against its `as_of`), dropped
+/// without a time, with a time ahead of now, or with no window left.
+fn parse_usage(v: &Value, now: i64) -> Option<LastUsage> {
+    let as_of = v
+        .get("as_of")?
+        .as_i64()
+        .filter(|t| *t > 0 && *t <= now + AS_OF_SKEW)?;
+    let window = |name: &str| v.get(name).and_then(|w| usage::parse_window(w, as_of));
+    let u = Usage {
+        five_hour: window("five_hour"),
+        seven_day: window("seven_day"),
+        ..Usage::default()
+    };
+    LastUsage::of(&u, as_of)
+}
+
+fn usage_json(u: &LastUsage) -> Value {
+    let mut o = Map::new();
+    for (name, w) in [("five_hour", u.five_hour), ("seven_day", u.seven_day)] {
+        if let Some(w) = w {
+            let mut wo = Map::new();
+            wo.insert("used_percentage".into(), Value::from(w.used_percentage));
+            if let Some(t) = w.resets_at {
+                wo.insert("resets_at".into(), Value::from(t));
+            }
+            o.insert(name.into(), Value::Object(wo));
+        }
+    }
+    o.insert("as_of".into(), Value::from(u.as_of));
+    Value::Object(o)
 }
 
 fn parse_state(bytes: &[u8], now: i64) -> BTreeMap<String, AccountState> {
     let Ok(Value::Object(o)) = serde_json::from_slice::<Value>(bytes) else {
         return BTreeMap::new();
     };
+    let flag =
+        |v: &Map<String, Value>, name: &str| v.get(name).and_then(Value::as_bool).unwrap_or(false);
     let mut map: BTreeMap<String, AccountState> = o
         .iter()
         .filter_map(|(k, v)| {
@@ -964,10 +1074,12 @@ fn parse_state(bytes: &[u8], now: i64) -> BTreeMap<String, AccountState> {
             Some((
                 k.clone(),
                 AccountState {
-                    works: v.get("works").and_then(Value::as_bool).unwrap_or(false),
+                    works: flag(v, "works"),
+                    login_needed: flag(v, "login_needed"),
+                    usage: v.get("usage").and_then(|u| parse_usage(u, now)),
                     limited_until: v.get("limited_until").and_then(Value::as_i64),
-                    sticky: v.get("sticky").and_then(Value::as_bool).unwrap_or(false),
-                    guessed: v.get("guessed").and_then(Value::as_bool).unwrap_or(false),
+                    sticky: flag(v, "sticky"),
+                    guessed: flag(v, "guessed"),
                 },
             ))
         })
@@ -1050,6 +1162,12 @@ fn write(state: &Path, _lock: &StateLock, map: &BTreeMap<String, AccountState>) 
             if v.guessed {
                 o.insert("guessed".into(), Value::Bool(true));
             }
+            if v.login_needed {
+                o.insert("login_needed".into(), Value::Bool(true));
+            }
+            if let Some(u) = &v.usage {
+                o.insert("usage".into(), usage_json(u));
+            }
             (k.clone(), Value::Object(o))
         })
         .collect();
@@ -1099,26 +1217,32 @@ pub(crate) const BUSY_BACKOFF: Duration = Duration::from_secs(30);
 const UNSAVED_MAX: usize = 64;
 
 /// A state record from the UI thread that could not be written yet (D90).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum Record {
     /// A limit until a reset the tool showed or reported ([`record_limit`]).
     Limit { until: i64, sticky: bool },
     /// A limit with no known reset ([`record_guess`]).
     Guess(i64),
-    /// The account showed its login screen: it does not work.
+    /// The account showed its login screen: it does not work, a login is needed (D92).
     NotWorking,
+    /// A validated report's usage windows (D92): kept unless a newer one is already stored
+    /// (another window on the same account).
+    Usage(LastUsage),
 }
 
 impl Record {
     fn apply(self, m: &mut BTreeMap<String, AccountState>, key: &str) {
+        let e = m.entry(key.to_string()).or_default();
         match self {
-            Record::Limit { until, sticky } => {
-                record_limit(m.entry(key.to_string()).or_default(), until, sticky)
-            }
-            Record::Guess(t) => record_guess(m.entry(key.to_string()).or_default(), t),
+            Record::Limit { until, sticky } => record_limit(e, until, sticky),
+            Record::Guess(t) => record_guess(e, t),
             Record::NotWorking => {
-                if let Some(e) = m.get_mut(key) {
-                    e.works = false;
+                e.works = false;
+                e.login_needed = true;
+            }
+            Record::Usage(u) => {
+                if e.usage.is_none_or(|old| old.as_of <= u.as_of) {
+                    e.usage = Some(u);
                 }
             }
         }
@@ -1147,11 +1271,21 @@ impl Writes {
 
     /// Records `r` for account `key`: written now, or kept until a write after the back-off.
     pub(crate) fn record(&mut self, state: &Path, key: &str, r: Record) {
+        self.keep(key, r);
+        let _ = self.update(state, |_| {});
+    }
+
+    /// Keeps `r` for the next write without trying one. A usage record replaces the one kept
+    /// for the same account: only the latest report's usage matters.
+    fn keep(&mut self, key: &str, r: Record) {
+        if matches!(r, Record::Usage(_)) {
+            self.unsaved
+                .retain(|(k, old)| k != key || !matches!(old, Record::Usage(_)));
+        }
         if self.unsaved.len() >= UNSAVED_MAX {
             self.unsaved.remove(0);
         }
         self.unsaved.push((key.to_string(), r));
-        let _ = self.update(state, |_| {});
     }
 
     /// Drops the records kept for account `name` under every tool: it was removed, and a new
@@ -1200,6 +1334,9 @@ impl Writes {
 // ---- sessions -----------------------------------------------------------------------------------
 
 /// What a session's limit watch remembers between loop passes.
+/// A usage window as the tab shows it: whole percent and reset.
+type ShownWindow = Option<(u32, Option<i64>)>;
+
 #[derive(Default)]
 pub struct Watch {
     /// The program printed since the last pass.
@@ -1219,6 +1356,10 @@ pub struct Watch {
     works_saved: bool,
     /// This run already cleared (or found no) `limited_until` from a report under 100 %.
     clear_checked: bool,
+    /// The usage this run last recorded as its account's last usage (D92), as shown (whole
+    /// percent and reset per window): a report that changed only its model, its id or a
+    /// fraction of a percent is not written again (no locked write on the UI thread for it).
+    usage_recorded: Option<[ShownWindow; 2]>,
     /// This run's login screen was recorded.
     login_marked: bool,
     /// The latest of what the user typed this run (at most [`TYPED_MAX`] characters, lines split
@@ -1584,10 +1725,23 @@ pub fn forget(state: &Path, name: &str) -> io::Result<bool> {
     })
 }
 
+/// What this window knows of every account (D92): the shared state file with the records it
+/// has not written yet; empty without a state folder. For each `tool/account` key
+/// ([`state_key`]): [`AccountState::login`], [`AccountState::usage`] with its `as_of`, and the
+/// limit.
+pub(crate) fn known(app: &App) -> BTreeMap<String, AccountState> {
+    app.ai
+        .state_dir
+        .as_deref()
+        .map(|state| app.ai.state_writes.load(state))
+        .unwrap_or_default()
+}
+
 /// A new validated report for session `i` (SEC-27): its first one with a session id marks the
-/// account working; one with every window under 100 % ends the account's limit, unless this
-/// session is at its limit now or the limit is sticky (not one the windows show). At most one
-/// locked update per run for each.
+/// account working (and ends "login needed"); one with every window under 100 % ends the
+/// account's limit, unless this session is at its limit now or the limit is sticky (not one the
+/// windows show). At most one locked update per run for each. Its usage windows, when they
+/// changed, become the account's last usage (D92), kept until written like any other record.
 pub(crate) fn on_report(app: &mut App, i: usize) {
     let Some(state) = app.ai.state_dir.clone() else {
         return;
@@ -1599,13 +1753,27 @@ pub(crate) fn on_report(app: &mut App, i: usize) {
     // The run works from its first report with an id, whether or not that reaches the file.
     s.limit_watch.works_marked |= u.session_id.is_some();
     let works = u.session_id.is_some() && !s.limit_watch.works_saved;
-    let clear = !s.limit_seen && !s.limit_watch.clear_checked && below_full(u);
-    if !works && !clear {
+    let clear =
+        !s.limit_seen && !s.limit_watch.clear_checked && below_full(&u.at(usage::now_secs()));
+    let last = LastUsage::of(u, usage::now_secs());
+    let windows = last.map(|l| {
+        [l.five_hour, l.seven_day]
+            .map(|w| w.map(|w| (usage::shown(w.used_percentage), w.resets_at)))
+    });
+    let last = last.filter(|_| s.limit_watch.usage_recorded != windows);
+    if let Some(last) = last {
+        s.limit_watch.usage_recorded = windows;
+        app.ai.state_writes.keep(&key, Record::Usage(last));
+    }
+    if !works && !clear && last.is_none() {
         return;
     }
     let saved = app.ai.state_writes.update(&state, |m| {
         let e = m.entry(key).or_default();
         e.works |= works;
+        if works {
+            e.login_needed = false;
+        }
         if clear && !e.sticky {
             e.limited_until = None;
         }

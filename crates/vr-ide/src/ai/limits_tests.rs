@@ -1224,6 +1224,7 @@ fn entry(works: bool, limited_until: Option<i64>) -> AccountState {
         limited_until,
         sticky: false,
         guessed: false,
+        ..Default::default()
     }
 }
 
@@ -1242,6 +1243,7 @@ fn state_roundtrip_and_mode_0600() {
             limited_until: Some(soon),
             sticky: true,
             guessed: false,
+            ..Default::default()
         },
     );
     save_state(d.path(), &map).unwrap();
@@ -1417,4 +1419,233 @@ fn a_limit_line_is_new_when_no_continue_prompt_lies_under_it() {
     let screen = Screen::new(&refs, 80);
     assert!(!after_prompt(&screen, "Continue where y", None));
     assert!(after_prompt(&screen, "no such prompt", None));
+}
+
+// ---- last-known usage and the login state (D92) -------------------------------------------------
+
+fn window(percent: f64, resets_at: Option<i64>) -> Option<crate::ai::usage::Window> {
+    Some(crate::ai::usage::Window {
+        used_percentage: percent,
+        resets_at,
+    })
+}
+
+fn last_usage(as_of: i64) -> LastUsage {
+    LastUsage {
+        five_hour: window(63.0, Some(as_of + 3600)),
+        seven_day: window(41.0, Some(as_of + 3 * 86_400)),
+        as_of,
+    }
+}
+
+/// A file written before D92 (no `login_needed`, no `usage`) still loads: the login state is
+/// read from `works` and no usage is known.
+#[test]
+fn an_old_state_file_loads_with_its_login_state_and_no_usage() {
+    let d = state_dir();
+    let soon = crate::ai::usage::now_secs() + 3600;
+    let text = serde_json::json!({
+        "claude/work": {"works": true},
+        "codex/work": {"works": false, "limited_until": soon},
+    });
+    std::fs::write(d.path().join(STATE_FILE), text.to_string()).unwrap();
+    let map = load_state(d.path());
+    assert_eq!(map["claude/work"].login(), Login::Working);
+    assert_eq!(map["claude/work"].usage, None);
+    assert_eq!(map["codex/work"].login(), Login::Unknown);
+    assert_eq!(map["codex/work"].limited_until, Some(soon));
+}
+
+/// A login screen on an account never seen before is kept as "login needed", so it can be told
+/// from "never used" (`clean` keeps it); a later validated report makes it working again.
+#[test]
+fn login_needed_is_kept_and_a_report_ends_it() {
+    let d = state_dir();
+    let mut w = Writes::default();
+    w.record(d.path(), "claude/work", Record::NotWorking);
+    let map = load_state(d.path());
+    let e = map["claude/work"];
+    assert_eq!(e.login(), Login::Needed);
+    assert!(!e.works, "the switch still reads it as not working");
+    assert_eq!(AccountState::default().login(), Login::Unknown);
+    // A working account that shows its login screen: needed, no longer working.
+    update_state(d.path(), |m| {
+        m.insert("claude/home".into(), entry(true, None));
+    })
+    .unwrap();
+    w.record(d.path(), "claude/home", Record::NotWorking);
+    let e = load_state(d.path())["claude/home"];
+    assert_eq!((e.works, e.login()), (false, Login::Needed));
+    // A file saying both (another writer's mistake) reads as working: a report proves it.
+    let text = serde_json::json!({"claude/work": {"works": true, "login_needed": true}});
+    std::fs::write(d.path().join(STATE_FILE), text.to_string()).unwrap();
+    assert_eq!(load_state(d.path())["claude/work"].login(), Login::Working);
+}
+
+/// Last-known usage round-trips, keeps an entry that has nothing else (`clean` keeps it), and
+/// only a newer one replaces it (two windows on one account: the latest report wins).
+#[test]
+fn last_usage_roundtrips_and_the_newest_wins() {
+    let d = state_dir();
+    let now = crate::ai::usage::now_secs();
+    let mut w = Writes::default();
+    w.record(d.path(), "claude/work", Record::Usage(last_usage(now - 60)));
+    let map = load_state(d.path());
+    assert_eq!(map["claude/work"].usage, Some(last_usage(now - 60)));
+    assert_eq!(map["claude/work"].login(), Login::Unknown);
+    assert!(!map["claude/work"].works);
+    w.record(
+        d.path(),
+        "claude/work",
+        Record::Usage(last_usage(now - 600)),
+    );
+    assert_eq!(
+        load_state(d.path())["claude/work"].usage,
+        Some(last_usage(now - 60)),
+        "an older report does not replace a newer one"
+    );
+    w.record(d.path(), "claude/work", Record::Usage(last_usage(now)));
+    assert_eq!(
+        load_state(d.path())["claude/work"].usage,
+        Some(last_usage(now))
+    );
+    // A window the report left out stays out.
+    let half = LastUsage {
+        seven_day: None,
+        ..last_usage(now + 1)
+    };
+    w.record(d.path(), "claude/work", Record::Usage(half));
+    assert_eq!(load_state(d.path())["claude/work"].usage, Some(half));
+    // Forgetting the account drops it with the rest.
+    forget(d.path(), "work").unwrap();
+    assert!(load_state(d.path()).is_empty());
+}
+
+/// The usage read from the file is checked as a report is: a bad window is dropped, a bad or
+/// future `as_of` drops the usage, percentages are clamped, a reset far from `as_of` is dropped.
+#[test]
+fn last_usage_from_the_file_is_checked() {
+    let d = state_dir();
+    let now = crate::ai::usage::now_secs();
+    let text = serde_json::json!({
+        "claude/a": {"works": true, "usage": {
+            "five_hour": {"used_percentage": 5000, "resets_at": now + 3600},
+            "seven_day": {"used_percentage": "41"},
+            "as_of": now - 10}},
+        "claude/b": {"works": true, "usage": {
+            "five_hour": {"used_percentage": 10, "resets_at": now + 100 * 86_400},
+            "as_of": now - 10}},
+        "claude/c": {"works": true, "usage": {"five_hour": {"used_percentage": 10}, "as_of": now + 86_400}},
+        "claude/d": {"works": true, "usage": {"five_hour": {"used_percentage": 10}}},
+        "claude/e": {"usage": {"as_of": now}},
+        "claude/f": {"usage": "full"},
+    });
+    std::fs::write(d.path().join(STATE_FILE), text.to_string()).unwrap();
+    let map = load_state(d.path());
+    let a = map["claude/a"].usage.unwrap();
+    assert_eq!(a.five_hour, window(1000.0, Some(now + 3600)));
+    assert_eq!((a.seven_day, a.as_of), (None, now - 10));
+    assert_eq!(map["claude/b"].usage.unwrap().five_hour, window(10.0, None));
+    assert_eq!(map["claude/c"].usage, None, "from the future");
+    assert_eq!(map["claude/d"].usage, None, "no time");
+    assert!(!map.contains_key("claude/e"), "no window: nothing known");
+    assert!(!map.contains_key("claude/f"));
+}
+
+/// While the lock is busy the newest usage record per account is kept (not one per report) and
+/// shown by `Writes::load` until it lands.
+#[test]
+fn busy_lock_keeps_only_the_newest_usage_record() {
+    use rustix::fs::{FlockOperation, Mode, OFlags};
+    let d = state_dir();
+    let now = crate::ai::usage::now_secs();
+    let flags = OFlags::RDWR | OFlags::CREATE | OFlags::CLOEXEC;
+    let other =
+        rustix::fs::open(d.path().join(STATE_LOCK), flags, Mode::RUSR | Mode::WUSR).unwrap();
+    rustix::fs::flock(&other, FlockOperation::LockExclusive).unwrap();
+    let mut w = Writes::default();
+    for n in 0..3 {
+        w.record(d.path(), "claude/work", Record::Usage(last_usage(now + n)));
+    }
+    w.record(d.path(), "claude/home", Record::NotWorking);
+    assert_eq!(w.unsaved.len(), 2, "{:?}", w.unsaved);
+    let shown = w.load(d.path());
+    assert_eq!(shown["claude/work"].usage, Some(last_usage(now + 2)));
+    assert_eq!(shown["claude/home"].login(), Login::Needed);
+    drop(other);
+    w.busy_until = None;
+    w.flush(d.path());
+    assert_eq!(load_state(d.path()), shown);
+}
+
+/// A6: a record an earlier run stored, whose limit and used-up windows reset while vr-ide was
+/// closed (the 5-hour one, the weekly one): the account reads as free with room, the next
+/// account the switch takes, and its last usage reads as reset (0 %, next reset unknown).
+#[test]
+fn a_record_whose_reset_passed_while_closed_reads_as_reset() {
+    let d = state_dir();
+    let now = crate::ai::usage::now_secs();
+    let all = vec!["mvanvu".to_string(), "vufixecom".to_string()];
+    for (window, sticky, reset) in [("five_hour", false, now - 60), ("seven_day", true, now - 1)] {
+        let text = serde_json::json!({
+            "claude/mvanvu": {
+                "works": true,
+                "limited_until": reset,
+                "sticky": sticky,
+                "usage": {window: {"used_percentage": 100, "resets_at": reset}, "as_of": reset - 7200},
+            },
+            "claude/vufixecom": {"works": true, "limited_until": now + 5400},
+        });
+        std::fs::write(d.path().join(STATE_FILE), text.to_string()).unwrap();
+        for map in [load_state(d.path()), Writes::default().load(d.path())] {
+            let a = map["claude/mvanvu"];
+            assert_eq!((a.limited_until, a.sticky), (None, false), "{window}");
+            let stored = a.usage.unwrap();
+            let w = |u: &LastUsage| {
+                [u.five_hour, u.seven_day]
+                    .into_iter()
+                    .flatten()
+                    .next()
+                    .unwrap()
+            };
+            assert_eq!(w(&stored).used_percentage, 100.0, "{window}: kept as read");
+            assert_eq!(
+                w(&stored.at(now)),
+                crate::ai::usage::Window {
+                    used_percentage: 0.0,
+                    resets_at: None
+                },
+                "{window}: reads as reset"
+            );
+            let tried = [Some("vufixecom".to_string())];
+            assert_eq!(
+                crate::ai::switch::next_account(
+                    Some("vufixecom"),
+                    &all,
+                    &map,
+                    "claude",
+                    now,
+                    &tried
+                ),
+                Some(Some("mvanvu".to_string())),
+                "{window}"
+            );
+        }
+    }
+}
+
+/// A6: a report read when one of its windows has already reset is kept as reset: the stored
+/// last usage never carries a used-up window past its reset.
+#[test]
+fn last_usage_of_a_report_past_its_reset_is_reset() {
+    let now = crate::ai::usage::now_secs();
+    let u = crate::ai::usage::Usage {
+        five_hour: window(100.0, Some(now - 5)),
+        seven_day: window(80.0, Some(now + 86_400)),
+        ..Default::default()
+    };
+    let last = LastUsage::of(&u, now).unwrap();
+    assert_eq!(last.five_hour, window(0.0, None));
+    assert_eq!(last.seven_day, window(80.0, Some(now + 86_400)));
+    assert_eq!(last.at(now + 86_400).seven_day, window(0.0, None));
 }

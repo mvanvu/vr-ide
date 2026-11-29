@@ -276,6 +276,10 @@ pub(crate) fn background_pass(app: &mut App, now: Instant) {
     if crate::ai::read_usage(app, now) {
         app.dirty = true;
     }
+    // A window that reached its reset reads as reset without waiting for a report (A6).
+    if crate::ai::usage::roll_over(app, crate::ai::usage::now_secs()) {
+        app.dirty = true;
+    }
     // A quiet session's screen is read for its limit or login message (AC-5, SEC-26).
     if crate::ai::limits::check(app, now) {
         app.dirty = true;
