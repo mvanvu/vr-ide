@@ -493,9 +493,17 @@ fn remote_lifecycle_login_needed_and_failures_give_one_notice_each() {
     settle(&mut app, "the login notice", |a| {
         notices(a).contains("bob@h: ssh needs a new login")
     });
+    assert!(
+        notices(&app).contains("bob@h: ssh needs a new login"),
+        "{}",
+        notices(&app)
+    );
 
     let (mut app, fx) = window(&[]);
     drive(&mut app, &fx, &LinkState::Failed(FailReason::GaveUp));
+    settle(&mut app, "the gave-up notice", |a| {
+        notices(a).contains("bob@h: could not reconnect after 10 tries")
+    });
     let n = notices(&app);
     assert!(
         n.contains("bob@h: could not reconnect after 10 tries"),
@@ -513,8 +521,11 @@ fn remote_lifecycle_login_needed_and_failures_give_one_notice_each() {
         &fx,
         &LinkState::Failed(FailReason::Connect(ConnectError::NoHasher)),
     );
-    let n = notices(&app);
     let want = crate::remote::connect::error_text(Lang::En, &ConnectError::NoHasher);
+    settle(&mut app, "the failure notice", |a| {
+        notices(a).contains(&format!("bob@h: {want}"))
+    });
+    let n = notices(&app);
     assert!(n.contains(&format!("bob@h: {want}")), "{n}");
     assert!(
         !n.contains("connection to bob@h lost"),

@@ -369,6 +369,12 @@ fn remote_file_conflict_asks_and_keep_mine_replaces_only_the_version_shown() {
     append(&mut app, "mine\n");
     fs::write(fx.remote.join("a.txt"), "theirs\n").unwrap();
     app.run_command("file.save", CmdArgs::None);
+    // The save runs off the UI thread: wait for the question, as the loop would.
+    assert!(
+        settle(&mut app, 20, |a| a.dialog.is_some()),
+        "{}",
+        notices(&app)
+    );
     // AC-R8: no silent overwrite.
     assert_eq!(
         fs::read_to_string(fx.remote.join("a.txt")).unwrap(),
@@ -389,14 +395,24 @@ fn remote_file_conflict_asks_and_keep_mine_replaces_only_the_version_shown() {
     // A still newer version: Keep mine asks again and writes nothing.
     fs::write(fx.remote.join("a.txt"), "newer\n").unwrap();
     answer(&mut app, Outcome::Chosen(0));
+    assert!(
+        settle(&mut app, 20, |a| a.dialog.is_some()),
+        "{}",
+        notices(&app)
+    );
     assert_eq!(
         fs::read_to_string(fx.remote.join("a.txt")).unwrap(),
         "newer\n"
     );
-    assert!(app.dialog.is_some(), "{}", notices(&app));
     assert!(notices(&app).contains("changed again"), "{}", notices(&app));
     // Keep mine on the version now shown replaces it.
     answer(&mut app, Outcome::Chosen(0));
+    assert!(
+        settle(&mut app, 20, |a| crate::place_jobs::pending(a) == 0
+            && a.active_doc().is_some_and(|d| !d.is_modified())),
+        "{}",
+        notices(&app)
+    );
     assert_eq!(
         fs::read_to_string(fx.remote.join("a.txt")).unwrap(),
         "one\nmine\n"
