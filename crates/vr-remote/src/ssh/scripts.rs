@@ -186,7 +186,8 @@ pub enum InstallDir {
     Abs(String),
 }
 
-/// Folders an install dir must not be in, nor be (D19).
+/// Folders an install dir must not be in, nor be (D19). Same rule as `valid_install_dir` in
+/// vr-config (the setting check); crates/vr-ide/src/remote_setting_tests.rs keeps them in step.
 const REFUSED_ROOTS: [&str; 4] = ["/tmp", "/var/tmp", "/dev/shm", "/run/user"];
 
 impl Default for InstallDir {
