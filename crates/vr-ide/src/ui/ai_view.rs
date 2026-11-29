@@ -246,7 +246,10 @@ pub(crate) fn exited_lines(app: &App, s: &ai::AiSession, width: u16) -> Vec<Stri
 /// program's PTY is one column narrower while it shows (`ai::fit`), so nothing wraps wrongly.
 pub(crate) fn bar_rect(s: &ai::AiSession, grid: Rect, reserved: u16) -> Option<Rect> {
     let height = grid.height.saturating_sub(reserved);
-    let on = s.tab.grid.scrollback_len > 0 && !s.tab.grid.modes.alt_screen;
+    if s.tab.grid.scrollback_len > 0 && !s.tab.grid.modes.alt_screen {
+        s.bar_latched.set(true);
+    }
+    let on = s.bar_latched.get() && !s.tab.grid.modes.alt_screen;
     (on && grid.width >= 3 && height >= 2)
         .then(|| Rect::new(grid.x + grid.width - 1, grid.y, 1, height))
 }
