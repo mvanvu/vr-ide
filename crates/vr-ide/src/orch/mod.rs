@@ -1,6 +1,9 @@
 //! Native team orchestration: board model, store, scheduler, process supervision, the MCP
 //! control channel and the task git lifecycle. Each submodule is filled by its own task row.
 
+/// The team state folder at a repo root (D110; formerly `.ai-dev-team`).
+pub const STATE_DIR: &str = ".vr-team";
+
 pub mod accounts;
 pub mod board;
 pub mod board_md;
