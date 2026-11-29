@@ -196,10 +196,14 @@ pub(crate) fn check(app: &mut App, then: Then) -> Result<(), String> {
         return Err(app.t("team.no_state").into());
     };
     let (tx, rx) = mpsc::channel();
+    #[cfg(test)]
+    let wait = team::seam_lock_wait();
     // When the window stops waiting (it quit), the send fails and the lock is dropped with it.
     let spawned = std::thread::Builder::new()
         .name("team-ensure".into())
         .spawn(move || {
+            #[cfg(test)]
+            team::seam_set_lock_wait(wait);
             let _ = tx.send(team::ensure_locked(&state));
         });
     if let Err(e) = spawned {
@@ -261,7 +265,7 @@ fn finish(app: &mut App, got: Option<Checked>, then: Then) {
     match then {
         Then::New { account, root } => start_new(app, dir, account, root),
         Then::Restart { serial } => super::restart_team(app, serial, dir),
-        Then::Switch { serial } => super::switch::ensured(app, serial, Instant::now(), dir),
+        Then::Switch { serial } => super::switch::ensured(app, serial, Instant::now(), dir, busy),
         Then::Restore(job) => super::restore::reopened(app, *job, dir, busy),
     }
     // The child has been spawned, or never will be. Its cmdline now names the copy and keeps

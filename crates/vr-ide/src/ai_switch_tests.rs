@@ -3332,7 +3332,7 @@ fn a_late_switch_answer_leaves_a_switch_in_another_phase_alone() {
         .join("team")
         .join(crate::ai::team::hash_name())
         .join("vr-team");
-    switch::ensured(&mut e.app, serial, e.t, Ok(&dir));
+    switch::ensured(&mut e.app, serial, e.t, Ok(&dir), false);
     assert!(e.app.ai.sessions[i].switch.busy(), "the watch goes on");
     wait_for(&e.app, i, |s| s.contains('❯'));
     e.step(0);
@@ -3350,4 +3350,152 @@ fn a_late_switch_answer_leaves_a_switch_in_another_phase_alone() {
             format!("got personal {PROMPT}"),
         ]
     );
+}
+
+// ---- a busy team copy check at a switch (T4c, AC-T3, USER-7) ------------------------------------
+
+impl Env {
+    /// The team lock held exclusive, as another vr-ide's cleanup holds it; the copy checks of
+    /// this thread wait `wait` for it before they answer busy.
+    fn team_cleanup(&self, wait: Duration) -> std::fs::File {
+        use std::os::unix::fs::OpenOptionsExt;
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .mode(0o600)
+            .open(self.state.join("team").join(".lock"))
+            .unwrap();
+        rustix::fs::flock(&lock, rustix::fs::FlockOperation::LockExclusive).unwrap();
+        crate::ai::team::seam_set_lock_wait(Some(wait));
+        lock
+    }
+
+    /// The limit of team tab `i` was met and its switch now waits for the copy check.
+    fn team_switch_waits(&mut self, i: usize) {
+        self.limit(i);
+        self.until("the switch waits for its check", |app| {
+            !app.ai.team_start.is_empty()
+        });
+        assert_eq!(self.app.ai.sessions[i].switch.ensure_tries(), Some(0));
+    }
+
+    fn switch_notices(&self) -> Vec<String> {
+        self.notices()
+            .into_iter()
+            .filter(|n| n.starts_with("AI: switch to"))
+            .collect()
+    }
+}
+
+fn unlock(lock: &std::fs::File) {
+    rustix::fs::flock(lock, rustix::fs::FlockOperation::Unlock).unwrap();
+}
+
+/// Finding T4c: a busy answer (another vr-ide's cleanup holds the team lock) is retried once
+/// with the Ensuring phase and both account holds kept; once the cleanup is over the switch
+/// completes on the next account as a team tab, resuming the conversation by id.
+#[test]
+fn a_busy_team_copy_check_at_a_switch_is_retried_and_the_switch_completes() {
+    let mut e = setup(&["work", "personal"]);
+    let i = e.open_team(Some("work"), Some(ID));
+    let lock = e.team_cleanup(Duration::from_millis(50));
+    e.app.notices.clear();
+    e.team_switch_waits(i);
+    // The retry waits long enough for the cleanup to end while it waits.
+    crate::ai::team::seam_set_lock_wait(Some(Duration::from_secs(10)));
+    crate::ai::team_start::finish_first(&mut e.app);
+
+    let s = &e.app.ai.sessions[i];
+    assert_eq!(s.switch.ensure_tries(), Some(1), "checked once more");
+    assert_eq!(e.app.ai.team_start.len(), 1);
+    assert!(e.switch_notices().is_empty(), "{:?}", e.notices());
+    assert!(
+        accounts::hold_exclusive(&e.state, "work").is_err(),
+        "work held"
+    );
+    assert!(
+        accounts::hold_exclusive(&e.state, "personal").is_err(),
+        "personal held"
+    );
+
+    unlock(&lock);
+    let text = e.switched(i, Some("personal")).replace('\n', "");
+    let line = &text[text.rfind("ARGV:").unwrap()..];
+    assert!(
+        line.contains(&format!("{}--base|--resume|{ID}|", e.team_pair())),
+        "{line}"
+    );
+    assert!(e.app.ai.sessions[i].team);
+    assert!(e.app.ai.team_start.is_empty());
+    assert!(e.switch_notices().is_empty(), "{:?}", e.notices());
+    assert_eq!(e.log(), ["start work", "got work limit", "start personal"]);
+    crate::ai::team::seam_set_lock_wait(None);
+}
+
+/// Finding T4c: a second busy answer fails the switch with a notice worded for a switch (in
+/// English and Vietnamese, not the nested "AI: Start Team" text), and both holds go.
+#[test]
+fn a_second_busy_answer_fails_the_team_switch_with_a_switch_notice_and_frees_both_holds() {
+    for lang in [crate::i18n::Lang::En, crate::i18n::Lang::Vi] {
+        let mut e = setup(&["work", "personal"]);
+        e.app.settings.language = lang;
+        let i = e.open_team(Some("work"), Some(ID));
+        let lock = e.team_cleanup(Duration::from_millis(50));
+        e.team_switch_waits(i);
+        e.app.notices.clear();
+        crate::ai::team_start::finish_first(&mut e.app);
+        assert_eq!(e.app.ai.sessions[i].switch.ensure_tries(), Some(1));
+        crate::ai::team_start::finish_first(&mut e.app);
+
+        let want = e
+            .app
+            .tf("team.switch_busy", &[("target", &"claude@personal")]);
+        let failed: Vec<String> = e
+            .notices()
+            .into_iter()
+            .filter(|n| n.contains("claude@personal"))
+            .collect();
+        assert_eq!(failed, std::slice::from_ref(&want), "{:?}", e.notices());
+        let start_team = e.app.t("team.picker_title").to_string();
+        assert!(!want.contains(&start_team), "{want}");
+        match lang {
+            crate::i18n::Lang::Vi => assert!(want.starts_with("AI: chuyển sang"), "{want}"),
+            _ => assert!(want.starts_with("AI: switch to"), "{want}"),
+        }
+        assert!(!e.app.ai.sessions[i].switch.busy());
+        assert!(e.app.ai.team_start.is_empty());
+        assert!(accounts::hold_exclusive(&e.state, "work").is_ok());
+        assert!(accounts::hold_exclusive(&e.state, "personal").is_ok());
+        unlock(&lock);
+        std::thread::sleep(Duration::from_millis(200));
+        e.step(0);
+        assert_eq!(e.log(), ["start work", "got work limit"], "nothing started");
+        crate::ai::team::seam_set_lock_wait(None);
+    }
+}
+
+/// Finding T4c with the T4b guard: the team tab is closed while the busy retry waits. Its
+/// answer finds no tab: nothing starts, both holds and the team lock are free.
+#[test]
+fn closing_a_team_tab_during_its_busy_retry_starts_nothing() {
+    let mut e = setup(&["work", "personal"]);
+    let i = e.open_team(Some("work"), Some(ID));
+    let lock = e.team_cleanup(Duration::from_millis(50));
+    e.team_switch_waits(i);
+    crate::ai::team::seam_set_lock_wait(Some(Duration::from_secs(10)));
+    crate::ai::team_start::finish_first(&mut e.app);
+    assert_eq!(e.app.ai.sessions[i].switch.ensure_tries(), Some(1));
+
+    crate::ai::close(&mut e.app, i);
+    unlock(&lock);
+    e.until("the retry answered", |app| app.ai.team_start.is_empty());
+    std::thread::sleep(Duration::from_millis(200));
+    e.step(0);
+    assert_eq!(e.log(), ["start work", "got work limit"]);
+    assert!(e.app.ai.sessions.is_empty());
+    assert!(accounts::hold_exclusive(&e.state, "work").is_ok());
+    assert!(accounts::hold_exclusive(&e.state, "personal").is_ok());
+    rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive)
+        .expect("the team lock is free");
+    crate::ai::team::seam_set_lock_wait(None);
 }

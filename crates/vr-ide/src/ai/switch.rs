@@ -128,6 +128,16 @@ impl State {
         self.pending.is_some()
     }
 
+    /// Busy answers the copy check of a team tab's switch has had so far; `None` when the
+    /// switch does not wait for a check.
+    #[cfg(test)]
+    pub(crate) fn ensure_tries(&self) -> Option<u8> {
+        match self.pending.as_ref().map(|p| &p.phase) {
+            Some(Phase::Ensuring { tries, .. }) => Some(*tries),
+            _ => None,
+        }
+    }
+
     /// The session waits for a reset to go on by itself (D90).
     #[cfg(test)]
     pub(crate) fn waiting(&self) -> bool {
@@ -193,6 +203,7 @@ impl Pending {
             Phase::Ensuring {
                 to: None,
                 lock: None,
+                tries: 0,
             },
         )
     }
@@ -243,10 +254,12 @@ enum Phase {
         killed: Option<Instant>,
     },
     /// The old run of a team tab has exited; `to` (held by `lock`) starts once the team's copy
-    /// is checked, off the UI thread ([`super::team_start::check`], [`ensured`]).
+    /// is checked, off the UI thread ([`super::team_start::check`], [`ensured`]). `tries`: the
+    /// busy answers it has had so far.
     Ensuring {
         to: Option<String>,
         lock: Option<AccountLock>,
+        tries: u8,
     },
     /// The new run (`pid`) is starting; `read`: the output its screen was last read after.
     Starting {
@@ -919,17 +932,26 @@ fn start(app: &mut App, i: usize, now: Instant) {
     }
     // A team tab stays one on the next account (AC-T3): its copy is checked first.
     let serial = s.serial;
-    p.phase = Phase::Ensuring { to, lock };
+    p.phase = Phase::Ensuring { to, lock, tries: 0 };
     s.switch.pending = Some(p);
     if let Err(e) = super::team_start::check(app, super::team_start::Then::Switch { serial }) {
-        ensured(app, serial, now, Err(e));
+        ensured(app, serial, now, Err(e), false);
     }
 }
 
 /// The copy check for the switch of team tab `serial` answered: the run on the next account
 /// starts on that copy, or the switch fails with the check's notice and both holds go, as for
 /// any start that fails. A tab closed meanwhile, or whose switch was dropped, is left alone.
-pub(crate) fn ensured(app: &mut App, serial: u64, now: Instant, dir: Result<&Path, String>) {
+/// A `busy` answer is passing (another vr-ide's cleanup holds the team lock) and the switch
+/// usually runs while the user is away: the check runs once more with both holds kept, as a
+/// restored team tab's does ([`super::restore::BUSY_TRIES`]); only the last busy answer fails.
+pub(crate) fn ensured(
+    app: &mut App,
+    serial: u64,
+    now: Instant,
+    dir: Result<&Path, String>,
+    busy: bool,
+) {
     let Some(i) = app.ai.sessions.iter().position(|s| s.serial == serial) else {
         return;
     };
@@ -942,7 +964,7 @@ pub(crate) fn ensured(app: &mut App, serial: u64, now: Instant, dir: Result<&Pat
         s.switch.pending = Some(p);
         return;
     }
-    let Phase::Ensuring { to, lock } = p.take_phase() else {
+    let Phase::Ensuring { to, lock, tries } = p.take_phase() else {
         return;
     };
     match dir {
@@ -955,11 +977,28 @@ pub(crate) fn ensured(app: &mut App, serial: u64, now: Instant, dir: Result<&Pat
             lock,
             spawn::Kind::Team { plugin_dir: dir },
         ),
+        Err(_) if busy && tries + 1 < super::restore::BUSY_TRIES => {
+            p.phase = Phase::Ensuring {
+                to,
+                lock,
+                tries: tries + 1,
+            };
+            s.switch.pending = Some(p);
+            let then = super::team_start::Then::Switch { serial };
+            if let Err(e) = super::team_start::check(app, then) {
+                ensured(app, serial, now, Err(e), false);
+            }
+        }
         Err(e) => {
             s.account_lock = None;
             drop(lock);
             let target = usage::account_name(&s.tool, to.as_deref());
-            app.error(format!("AI: switch to {target} failed: {e}"));
+            let text = if busy {
+                app.tf("team.switch_busy", &[("target", &target)])
+            } else {
+                format!("AI: switch to {target} failed: {e}")
+            };
+            app.error(text);
             app.dirty = true;
         }
     }

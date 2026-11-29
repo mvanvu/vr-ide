@@ -831,6 +831,7 @@ err_symlink = "AI: Khởi động nhóm: {path} là một liên kết tượng t
 err_write = "AI: Khởi động nhóm: ghi bản sao nhóm thất bại ({detail}); chưa chạy gì"
 err_unverified = "AI: Khởi động nhóm: bản sao nhóm vẫn không khớp sau khi ghi lại ({detail}); chưa chạy gì"
 err_busy = "AI: Khởi động nhóm: một vr-ide khác đang xóa các bản sao nhóm cũ; thử lại sau giây lát"
+switch_busy = "AI: chuyển sang {target} thất bại: một vr-ide khác vẫn đang xóa các bản sao nhóm cũ sau lần thử thứ hai; cuộc trò chuyện đã dừng"
 err_failed = "AI: Khởi động nhóm: việc kiểm tra bản sao nhóm dừng mà không có kết quả; chưa chạy gì"
 err_thread = "AI: Khởi động nhóm: không tạo được luồng: {error}"
 start_failed = "AI: Khởi động nhóm: {error}"
