@@ -786,6 +786,7 @@ impl App {
     /// Refused while a project replace writes files.
     pub fn open_workspace(&mut self, ws: Workspace) {
         if !self.replace_allows_switch(self.t("ws.open_title")) {
+            crate::remote::lifecycle::release_roots(self, ws.paths());
             return;
         }
         if let Some(message) = self.sessions_closing_message() {
@@ -841,6 +842,7 @@ impl App {
     /// open): the unsaved-files question, then the switch.
     pub(crate) fn open_workspace_closing_sessions(&mut self, ws: Workspace) {
         if !self.replace_allows_switch(self.t("ws.open_title")) {
+            crate::remote::lifecycle::release_roots(self, ws.paths());
             return;
         }
         let unsaved: Vec<String> = self
@@ -881,12 +883,15 @@ impl App {
     /// buffers are in the recovery folder; when that write fails nothing is discarded.
     pub(crate) fn answer_open_workspace(&mut self, ws: Workspace, button: usize) {
         if !self.replace_allows_switch(self.t("ws.open_title")) {
+            // A `/ws open` of server folders that does not switch: the helper closes them.
+            crate::remote::lifecycle::release_roots(self, ws.paths());
             return;
         }
         match button {
             0 => {
                 for i in 0..self.docs.len() {
                     if self.docs[i].is_modified() && save_doc(self, i) != SaveOutcome::Saved {
+                        crate::remote::lifecycle::release_roots(self, ws.paths());
                         return;
                     }
                 }
@@ -903,7 +908,10 @@ impl App {
                             self.info(self.tf("quit.kept", &[("files", &list.join(", "))]));
                         }
                     }
-                    Err(e) => self.error(e),
+                    Err(e) => {
+                        crate::remote::lifecycle::release_roots(self, ws.paths());
+                        self.error(e)
+                    }
                 }
             }
             _ => {}

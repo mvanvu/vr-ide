@@ -360,6 +360,14 @@ fn ask_not_same(app: &mut App, why: &FailReason) {
     if app.dialog.is_some() {
         return;
     }
+    // A server folder picker lists the server that is no longer the same: it closes, and an
+    // AI add waiting for its pick is dropped (nothing may be picked from it afterwards).
+    if let Some((_, why_open)) = app.folder_picker.take() {
+        if matches!(why_open, crate::folder_picker::PickFor::AiAddFolder { .. }) {
+            app.ai.pending_add = None;
+        }
+        app.dirty = true;
+    }
     let target = target_text(app);
     let a: [(&str, &dyn std::fmt::Display); 1] = [("target", &target)];
     let (title, message) = if *why == FailReason::DifferentServer {
@@ -454,12 +462,16 @@ impl Counts {
 
 /// What a close of the window would end now.
 pub fn counts(app: &App) -> Counts {
-    let remote_terminals = (app.terminal.tabs.iter())
-        .filter(|t| t.is_remote() && t.running())
-        .count();
-    let login = (app.terminal.tabs.iter())
-        .filter(|t| t.connect_login.is_some() && t.running())
-        .count();
+    // One pass: a tab's status is set by its reader thread and may change between reads.
+    let (mut remote_terminals, mut local_terminals) = (0, 0);
+    for t in app.terminal.tabs.iter().filter(|t| t.running()) {
+        if t.is_remote() {
+            remote_terminals += 1;
+        } else if t.connect_login.is_none() {
+            // The link's own login is not a terminal of the workspace.
+            local_terminals += 1;
+        }
+    }
     Counts {
         unsaved: app
             .docs
@@ -473,8 +485,7 @@ pub fn counts(app: &App) -> Counts {
             })
             .collect(),
         remote_terminals,
-        // The link's own login is not a terminal of the workspace.
-        local_terminals: app.terminal.running() - remote_terminals - login,
+        local_terminals,
         agents: app.ai.running(),
     }
 }
@@ -659,9 +670,10 @@ pub fn disconnect_now(app: &mut App) {
     let target = target_text(app);
     app.empty_for_disconnect();
     super::disconnect(app);
-    app.become_local();
-    let text = app.tf("rleave.disconnected", &[("target", &target)]);
-    app.info(text);
+    if app.become_local() {
+        let text = app.tf("rleave.disconnected", &[("target", &target)]);
+        app.info(text);
+    }
 }
 
 /// Server folders the window no longer has as roots (a D31 add cancelled or replaced, a

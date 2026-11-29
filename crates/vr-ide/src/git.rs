@@ -264,7 +264,7 @@ pub struct GitState {
     infos: Vec<String>,
     /// Messages for the notice line (a `.git` folder that cannot be watched), taken by tick.
     warnings: Vec<String>,
-    /// Set once the window is an SSH workspace (never unset: one window, one place).
+    /// Set once the window is an SSH workspace; unset only by [`reset_place`] (disconnect).
     server: Option<ServerGit>,
     /// The "git not found on the host" notice was given (once per window).
     no_git_noticed: bool,
@@ -535,6 +535,38 @@ impl Drop for GitState {
 pub fn start(app: &mut App) {
     app.git.started = true;
     roots_changed(app);
+}
+
+/// `remote.disconnect` (R29): git of the window starts over as in a fresh local window. Every
+/// worker, discovery, watch and answer of the server goes with the old state, the server
+/// binding included, so local repos are read on this disk again and a later connect binds the
+/// new link. Only the settings-like fields are carried over.
+pub(crate) fn reset_place(app: &mut App) {
+    let mut old = std::mem::take(&mut app.git);
+    let started = old.started;
+    old.shutdown();
+    let git = &mut app.git;
+    git.options = old.options.clone();
+    git.debounce = old.debounce;
+    git.rest = old.rest;
+    git.now_secs = old.now_secs;
+    git.annotations = old.annotations;
+    git.lang = old.lang;
+    #[cfg(test)]
+    {
+        git.test_exec = old.test_exec.clone();
+    }
+    if started {
+        start(app);
+    }
+}
+
+/// Which file system git of the window is bound to (tests of the disconnect): `None` for
+/// none (a local window), `Some(true)` when it is the window's own place now.
+#[cfg(test)]
+pub(crate) fn server_binding(app: &App) -> Option<bool> {
+    let s = app.git.server.as_ref()?;
+    Some(Arc::ptr_eq(&s.fs, &app.fs()))
 }
 
 /// Follows the window's place: once it is an SSH workspace, every local repo, watch and answer

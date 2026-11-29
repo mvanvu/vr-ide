@@ -831,6 +831,20 @@ pub(crate) fn disconnect(app: &mut App) {
     close_login(app);
 }
 
+/// The remote side of a window that just went local (`App::become_local`): made new, with the
+/// same backend and state folder; the recent remote list is read again from its file.
+pub(crate) fn reset(app: &mut App) {
+    let backend = Arc::clone(&app.remote_ui.backend);
+    let state = app.remote_ui.state_dir.clone();
+    app.remote_ui = RemoteUi {
+        backend,
+        ..RemoteUi::default()
+    };
+    if let Some(dir) = state {
+        app.remote_ui.load(&dir);
+    }
+}
+
 /// The window closes: the master of a connect in progress, of a handover or of the remote
 /// window is closed before the process goes (`-O exit`, which also removes the control folder,
 /// each bounded by [`CLOSE_WAIT`]); every login tab, shown or kept out of view, is put in the

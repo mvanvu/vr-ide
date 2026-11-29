@@ -1395,3 +1395,129 @@ fn remote_lifecycle_snapshots_of_the_leave_and_not_same_questions() {
         }
     }
 }
+
+// ---- R29b round 1: going local is a reset to a fresh empty local window -----------------------
+
+#[test]
+fn remote_lifecycle_not_same_over_a_server_picker_closes_it_and_nothing_local_follows() {
+    let (mut app, fx) = window(&[]);
+    lifecycle::attach_with(&mut app, || None);
+    app.run_command("workspace.add_folder", CmdArgs::None);
+    assert!(
+        app.folder_picker.is_some(),
+        "the server folder picker is open"
+    );
+    lifecycle::apply(
+        &mut app,
+        RemoteEvent::StateChanged(LinkState::Failed(FailReason::DifferentFolder)),
+    );
+    assert!(
+        app.folder_picker.is_none(),
+        "it listed a server that is not the same"
+    );
+    choose(&mut app, "Disconnect");
+    assert!(!app.is_remote());
+    assert!(app.folder_picker.is_none() && app.dialog.is_none() && app.palette.is_none());
+    // A pick that would still come in (the same path exists on this disk as a decoy) does
+    // nothing: there is no picker to answer.
+    app.answer_folder_picker(crate::folder_picker::PickOutcome::Picked(fx.local.clone()));
+    settle(&mut app, "nothing pending", |a| a.ws_job.is_none());
+    assert!(app.workspace.is_empty(), "no local folder was opened");
+    assert!(app.docs.is_empty());
+}
+
+#[test]
+fn remote_lifecycle_going_local_is_refused_while_anything_is_open() {
+    let (mut app, fx) = window(&[("a.txt", "a\n")]);
+    open(&mut app, &fx.local.join("a.txt"));
+    assert!(!app.become_local());
+    assert!(app.is_remote(), "still fenced");
+    let n = notices(&app);
+    assert!(
+        n.contains("still an SSH workspace: server folders, tabs still open"),
+        "{n}"
+    );
+}
+
+#[test]
+fn remote_lifecycle_disconnect_resets_git_watcher_explorer_and_jobs_for_the_next_connect() {
+    use crate::remote_connect_wiring_tests::{pick, picker_ready, run_until};
+    let mut w = connected("sleep 30");
+    crate::git::start(&mut w.app);
+    assert_eq!(crate::git::server_binding(&w.app), Some(true));
+    assert!(w.app.place_watcher.is_some());
+    w.app.run_command("remote.disconnect", CmdArgs::None);
+    assert!(!w.app.is_remote());
+    assert_eq!(
+        crate::git::server_binding(&w.app),
+        None,
+        "git is local again"
+    );
+    assert!(w.app.place_watcher.is_none(), "the server watch set went");
+    assert_eq!(w.app.explorer.fs.0.kind(), vr_fs::PlaceKind::Local);
+    assert!(w.app.explorer.fs.1.is_none());
+    assert_eq!(crate::place_jobs::pending(&w.app), 0);
+    assert!(w.app.remote_ui.connect.is_none() && w.app.remote_ui.leaving.is_none());
+
+    // A local repo is read on this disk again.
+    let repo = tempfile::tempdir().unwrap();
+    let repo_path = repo.path().canonicalize().unwrap();
+    let ok = std::process::Command::new("git")
+        .args(["init", "-q", "-b", "trunk"])
+        .current_dir(&repo_path)
+        .status()
+        .is_ok_and(|s| s.success());
+    assert!(ok, "git init");
+    w.app.add_root(&repo_path).unwrap();
+    settle(&mut w.app, "the local branch", |a| {
+        a.git.branch_of_root(&repo_path).as_deref() == Some("trunk")
+    });
+    let id = w.app.workspace.roots()[0].id;
+    let _ = w.app.workspace.remove(id);
+    w.app.roots_changed();
+
+    // A second connect binds everything to the new link.
+    crate::commands::remote::slash(&mut w.app, TARGET).unwrap();
+    run_until(&mut w.app, "the picker", picker_ready);
+    pick(&mut w.app, "/home/bob/proj");
+    run_until(&mut w.app, "the second remote window", |a| a.is_remote());
+    assert_eq!(
+        crate::git::server_binding(&w.app),
+        Some(true),
+        "git runs on the new link"
+    );
+    assert!(
+        Arc::ptr_eq(&w.app.explorer.fs.0, &w.app.fs()),
+        "the explorer lists through the new link"
+    );
+    assert!(w.app.place_watcher.is_some(), "a new server watch set");
+    // A change on the server is announced in the second window (its watch set is live).
+    let main = PathBuf::from("/home/bob/proj/main.rs");
+    open(&mut w.app, &main);
+    let srv = w
+        .srv
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("home/bob/proj/main.rs");
+    fs::write(&srv, "fn main() { changed() }\n").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !w
+        .app
+        .docs
+        .iter()
+        .any(|d| d.buffer.text() == "fn main() { changed() }\n")
+    {
+        assert!(
+            Instant::now() < deadline,
+            "no reload from the new watch set: {}",
+            notices(&w.app)
+        );
+        // The event loop's two steps: the watch events, then the tick.
+        w.app.drain_fs_events();
+        w.app.tick(Instant::now());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    crate::remote::shutdown(&mut w.app);
+    crate::commands::terminal::shutdown(&mut w.app);
+}

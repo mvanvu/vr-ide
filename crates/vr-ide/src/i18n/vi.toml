@@ -933,6 +933,12 @@ disconnect_ask = "Ngắt kết nối sẽ kết thúc không gian làm việc SS
 discard_note = "Không lưu sẽ giữ một bản sao trong thư mục khôi phục."
 not_saved = "chưa đóng: vẫn còn tệp chưa lưu"
 disconnected = "đã ngắt kết nối khỏi {target}"
+not_empty = "vẫn là không gian làm việc SSH: còn mở {what}; hãy đóng chúng rồi chạy lại SSH: Ngắt kết nối"
+left_folders = "thư mục trên máy chủ"
+left_tabs = "thẻ"
+left_terminals = "terminal"
+left_agents = "phiên AI"
+left_jobs = "lệnh gọi máy chủ"
 
 [team]
 takes = "/team nhận [@tài_khoản]"
