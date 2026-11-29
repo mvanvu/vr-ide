@@ -12,16 +12,18 @@
 #        $TEAM_BIN/monitor-integrate.sh land <worktree> "<message>"  commit, rebase the branch on the main branch,
 #                                                                   check, remove the worktree, keep the branch
 #        $TEAM_BIN/monitor-integrate.sh drop <worktree>              discard an unfinished worktree and its branch
-#        $TEAM_BIN/monitor-integrate.sh pending <repo root>          list team-rules/ branches not merged yet, with
-#                                                                   their commits (the proposal summary)
+#        $TEAM_BIN/monitor-integrate.sh pending <repo root>          list team-rules/ branches whose land passed and
+#                                                                   that are not merged yet, with their commits
+#                                                                   (the proposal summary)
 #        $TEAM_BIN/monitor-integrate.sh permissions <repo root>      let the monitor work unattended: merge into
 #                                                                   <repo root>/.claude/settings.local.json the
 #                                                                   monitor state folder as an additional directory,
 #                                                                   read access to this config dir's transcripts,
 #                                                                   and allow rules for the monitor scripts
-# Exit:  0 done; 2 usage, not a vr-ide checkout, or not a monitor worktree on a team-rules/ branch; 3 checks
-#        failed (worktree kept, fix and run `land` again); 4 the change touches files outside assets/team/
-#        (worktree kept); 5 rebase conflict (rebase aborted, worktree kept); 75 lock wait timed out.
+# Exit:  0 done; 2 usage, not a vr-ide checkout, not a monitor worktree on a team-rules/ branch, or nothing to
+#        land; 3 checks failed (worktree kept, fix and run `land` again); 4 a commit on the branch touches files
+#        outside assets/team/ (worktree kept; `drop` it and start again); 5 rebase conflict (rebase aborted,
+#        worktree kept); 75 lock wait timed out.
 set -u
 
 state="${XDG_STATE_HOME:-$HOME/.local/state}/ai-dev-team/monitor"
@@ -77,6 +79,7 @@ start)
 land)
   worktree "${2:-}"; msg="${3:?message}"
   git -C "$wt" add -A -- . ':!.monitor-src' ':!.monitor-base'
+  # Refused before it becomes a commit, so removing the stray file and running `land` again is enough.
   outside="$(git -C "$wt" diff --cached --name-only | grep -v '^assets/team/')"
   [ -z "$outside" ] || { echo "not landed: the change touches files outside assets/team/: $outside; worktree kept: $wt"; exit 4; }
   git -C "$wt" diff --cached --quiet || git -C "$wt" commit -q -m "$msg" || exit 2
@@ -85,14 +88,21 @@ land)
   flock -w 900 9 || exit 75
   # Only the team-rules branch moves: it is replayed on the main branch's tip so the user's merge is clean.
   git -C "$wt" rebase -q "$base" || { git -C "$wt" rebase --abort; echo "rebase conflict on $base; worktree kept: $wt"; exit 5; }
+  # Every commit on the branch counts, however it was made (commit, cherry-pick, an earlier failed land).
+  outside="$(git -C "$wt" log --format= --name-only "$base..HEAD" | sort -u | grep -v -e '^assets/team/' -e '^$')"
+  [ -z "$outside" ] || { echo "not landed: the branch touches files outside assets/team/: $outside; worktree kept: $wt"; exit 4; }
+  [ -n "$(git -C "$wt" rev-list "$base..HEAD")" ] || { echo "nothing to land; worktree kept: $wt"; exit 2; }
   ( cd "$wt" && python3 assets/team/check-team.py >/dev/null && claude plugin validate assets/team/vr-team >/dev/null ) \
     || { echo "checks failed; worktree kept: $wt"; exit 3; }
+  # The mark says this exact tip passed `land`; `pending` lists a branch only while its tip carries it.
+  git -C "$src" update-ref "refs/team-rules-landed/${branch#team-rules/}" "$(git -C "$wt" rev-parse HEAD)"
   git -C "$src" worktree remove --force "$wt"
   echo "landed on $branch (not merged; the user reviews and merges): $(git -C "$src" log --oneline -1 "$branch")"
   ;;
 drop)
   worktree "${2:-}"
   git -C "$src" worktree remove --force "$wt" && git -C "$src" branch -q -D "$branch"
+  git -C "$src" update-ref -d "refs/team-rules-landed/${branch#team-rules/}" 2>/dev/null
   ;;
 pending)
   src="$(cd "${2:?repo root}" 2>/dev/null && git rev-parse --show-toplevel)" || exit 2
@@ -101,6 +111,8 @@ pending)
   for b in $(git -C "$src" for-each-ref --format='%(refname:short)' 'refs/heads/team-rules/*'); do
     log="$(git -C "$src" log --format='  %h %s' "$base..$b")"
     [ -n "$log" ] || continue
+    mark="$(git -C "$src" rev-parse -q --verify "refs/team-rules-landed/${b#team-rules/}" 2>/dev/null)"
+    [ "$mark" = "$(git -C "$src" rev-parse "$b")" ] || continue  # not landed, or changed after its land
     found=1; echo "$b"; echo "$log"
   done
   [ "$found" = 1 ] || echo "none"
@@ -125,6 +137,6 @@ print("permissions: " + (", ".join(added) if added else "already set") + f" ({pa
 PY
   ;;
 *)
-  sed -n 2,24p "$0"; exit 2
+  sed -n 2,26p "$0"; exit 2
   ;;
 esac

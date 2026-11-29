@@ -6,7 +6,7 @@ change the project's files. This hook denies a leader tool call that would chang
 files, but commands that discard or move other people's work on the shared tree, kill processes by name or
 detach a process from the harness are denied for everyone, a leader spawn of a team agent without an explicit `model` is denied, as are shell writes into the team files that still
 expand a backtick. Agents may not write project files through inline node / python scripts or run `sed -i` over
-several files (COST-8). A monitor agent may not write project files (MON-1), nor a qc agent while a reviewer or developer of the session runs (BASE-50). A leader note line in the board or decisions whose
+several files (COST-8). A monitor agent may not write project files (MON-1), nor merge, push, rebase, cherry-pick or move refs outside its own `<state>/wt-*` worktree (MON-5), nor a qc agent while a reviewer or developer of the session runs (BASE-50). A leader note line in the board or decisions whose
 leading time is ahead of the clock is denied (note times come from `date`). Agents may not add a third browser script to a task's `qa-artifacts/` folder within 90 minutes. Repositories without a team workspace and leader
 sessions that never loaded the dev-team skill (a Skill call or a typed `/vr-team:dev-team`, not the skill listing)
 Its Stop check refuses the end of a leader turn while agents run with no checkpoint armed, or with `monitor: on` in local.md and
@@ -608,11 +608,36 @@ WRITE_REASON = (
     "(the session scratchpad) or a qa-artifacts/ folder, stays allowed; a script only for real logic, saved as a file "
     "under $TEAM_WS. Inline scripts may write only under .ai-dev-team/, $TEAM_WS, $TEAM_STATE or /tmp/.")
 # Where a fanned-out `sed -i` may write: scratch, not project files (the scratchpad lives under /tmp).
-SED_SCRATCH = re.compile(r"\A(?:/tmp/|\$\{?TMPDIR\}?/)|(?:\A|/)qa-artifacts(?:/|\Z)")
+QA_ARTIFACTS = re.compile(r"(?:\A|/)\.ai-dev-team/workspace/qa-artifacts(?:/|\Z)")
+TMPDIR_REF = re.compile(r"\$\{?TMPDIR\}?")
+TMPDIR_SET = re.compile(r"(?:\A|[\s;&|(])(?:export\s+|env\s+)?TMPDIR=")
 
 
-def _sed_scratch(path):
-    return bool(SED_SCRATCH.search(path))
+def _scratch_roots():
+    roots = {'/tmp', tempfile.gettempdir(), os.environ.get('TMPDIR') or '/tmp'}
+    return {os.path.realpath(r) for r in roots if r and os.path.isabs(r)}
+
+
+def _sed_scratch(path, line=''):
+    """True when `path` resolves (`..` and links resolved) under /tmp, the temp dir from the environment or a
+    team qa-artifacts folder. `$TMPDIR` counts only from the environment, never when the line assigns it; any other
+    variable, a substitution or a path leaving its root is not scratch."""
+    path = path.strip("'\"")
+    if TMPDIR_REF.search(path):
+        if TMPDIR_SET.search(line) or not os.environ.get('TMPDIR'):
+            return False
+        path = TMPDIR_REF.sub(lambda _: os.environ['TMPDIR'], path)
+    if not path or '$' in path or '`' in path or '__SUBST__' in path:
+        return False
+    path = os.path.normpath(path)
+    if path == '..' or path.startswith('../'):
+        return False
+    if os.path.isabs(path):
+        real = os.path.realpath(path)
+        if any(real == r or real.startswith(r.rstrip('/') + '/') for r in _scratch_roots()):
+            return True
+        path = real
+    return bool(QA_ARTIFACTS.search(path))
 
 
 def _line_tokens(line):
@@ -624,14 +649,51 @@ def _line_tokens(line):
         return None
 
 
+PUNCT = set(';&|()<>')
+
+
+def _upto_end(tokens, start, ends):
+    out = []
+    for tok in tokens[start:]:
+        if tok in ends or (tok and set(tok) <= PUNCT):
+            break
+        out.append(tok)
+    return out
+
+
 def _fanout_scratch_only(line):
-    """A find / xargs / loop `sed -i` line whose every path word is scratch (and that names at least one)."""
+    """A find -exec or `for` loop `sed -i` line whose every target is scratch: the find roots (find without a root
+    searches `.`), the loop list, and every sed file word other than `{}` and the loop variable. xargs reads its
+    files from a pipe or the terminal, which cannot be checked, so it never counts as scratch."""
     tokens = _line_tokens(line)
-    if tokens is None:
+    if tokens is None or 'xargs' in (os.path.basename(t) for t in tokens):
         return False
-    paths = [t for t in tokens if t.startswith(('/', '~', '$', '.')) or '/qa-artifacts' in t or t.startswith('qa-artifacts')]
-    paths = [t for t in paths if t not in ('.', '..') and not re.fullmatch(r"\$\{?\w+\}?", t)]
-    return bool(paths) and all(_sed_scratch(t) for t in paths)
+    allowed, roots, sed_at = {'{}'}, [], None
+    if any(os.path.basename(t) == 'find' for t in tokens):
+        at = next(i for i, t in enumerate(tokens) if os.path.basename(t) == 'find')
+        for tok in tokens[at + 1:]:
+            if tok.startswith(('-', '(', '!')) or set(tok) <= PUNCT:
+                break
+            roots.append(tok)
+        if not roots:
+            return False
+        sed_at = next((i + 1 for i, t in enumerate(tokens) if t in ('-exec', '-execdir')), None)
+    elif 'for' in tokens and 'in' in tokens:
+        at = tokens.index('for')
+        if at + 2 >= len(tokens) or tokens[at + 2] != 'in':
+            return False
+        var = tokens[at + 1]
+        allowed |= {'$' + var, '${' + var + '}'}
+        roots = _upto_end(tokens, at + 3, ('do',))
+        if not roots:
+            return False
+        sed_at = next((i for i, t in enumerate(tokens) if os.path.basename(t) == 'sed' and i > at), None)
+    if sed_at is None or sed_at >= len(tokens) or os.path.basename(tokens[sed_at]) != 'sed':
+        return False
+    files = _sed_files(_upto_end(tokens, sed_at + 1, ('+',)))
+    if files is None:
+        return False
+    return all(_sed_scratch(r, line) for r in roots) and all(f in allowed or _sed_scratch(f, line) for f in files)
 
 
 def _resolve(expr, script):
@@ -713,11 +775,13 @@ def sed_fanout_denied(command):
             if tok and set(tok) <= set(';&|()<>'):
                 if segment and segment[-1].isdigit() and set(tok) & set('<>'):
                     segment.pop()  # the file descriptor of a redirect such as 2>/dev/null
+                while segment and (re.fullmatch(r"[A-Za-z_]\w*=\S*", segment[0]) or segment[0] in ('env', 'command')):
+                    segment = segment[1:]  # `VAR=x sed …`, `env sed …` still run sed
                 if segment and os.path.basename(segment[0]) == 'sed':
                     files = _sed_files(segment[1:])
                     if files is not None and (len(files) >= 2 or any(
                             '__SUBST__' in f or re.search(r"[*?\[]", f) for f in files)) and not all(
-                            '__SUBST__' not in f and _sed_scratch(f) for f in files):
+                            _sed_scratch(f, line) for f in files):
                         return True
                 segment = []
             else:
@@ -789,6 +853,69 @@ def monitor_write_denied(data, root):
         return False
     target = os.path.abspath(os.path.join(data.get('cwd') or root, target))
     return inside(target, root) and os.path.relpath(target, root).split(os.sep, 1)[0] != '.ai-dev-team'
+
+
+MONITOR_GIT_REASON = (
+    "vr-team guard (MON-5, SEC-T18): a monitor never merges, pushes, rebases, cherry-picks or moves refs of the "
+    "watched repository; history changes happen only inside its own worktree (`$TEAM_BIN/monitor-integrate.sh start`, "
+    "under ~/.local/state/ai-dev-team/monitor/wt-*), and `land` leaves the team-rules branch unmerged for the user. "
+    "Report a failed landing (exit 3/4/5) to the leader instead of finishing it by hand.")
+GIT_HISTORY = re.compile(
+    r"\bgit((?:\s+(?:-C\s+\S+|-c\s+\S+|--git-dir(?:=|\s+)\S+|--work-tree(?:=|\s+)\S+|--no-pager|-P"
+    r"|--literal-pathspecs))*)\s+(merge|push|rebase|cherry-pick|pull|am|revert|reset|update-ref|branch|fetch)\b"
+    r"([^;&|\n]*)")
+CD_STEP = re.compile(r"(?:^|[;&|(\n])\s*cd\s+([^\s;&|)]+)")
+# History commands that only move the worktree's own checked-out branch; everything else writes shared refs.
+WORKTREE_LOCAL = ('merge', 'rebase', 'cherry-pick', 'pull', 'am', 'revert', 'reset')
+
+
+def monitor_state_dir():
+    base = os.environ.get('XDG_STATE_HOME') or os.path.join(os.path.expanduser('~'), '.local', 'state')
+    return os.path.realpath(os.path.join(base, 'ai-dev-team', 'monitor'))
+
+
+def _in_monitor_worktree(path):
+    """True when `path` (resolved, links followed) lies inside a `<state>/wt-*` monitor worktree."""
+    rel = os.path.relpath(os.path.realpath(path), monitor_state_dir())
+    return not rel.startswith('..') and rel.split(os.sep, 1)[0].startswith('wt-')
+
+
+def _git_dir_of(command, match, cwd):
+    """The directory one git call acts on: the last `cd` before it, then its `-C` options; None when unknown."""
+    here = cwd or os.getcwd()
+    for step in CD_STEP.finditer(command[:match.start()]):
+        here = os.path.join(here, os.path.expanduser(step.group(1).strip("'\"")))
+    globals_ = match.group(1) or ''
+    if '--git-dir' in globals_ or '--work-tree' in globals_:
+        return None
+    for found in re.findall(r"-C\s+(\S+)", globals_):
+        here = os.path.join(here, os.path.expanduser(found.strip("'\"")))
+    return None if '$' in here or '`' in here else os.path.normpath(here)
+
+
+def monitor_git_denied(data):
+    """A monitor agent's git call that could change the main branch or any shared ref (SEC-T18)."""
+    if not str(data.get('agent_type') or '').endswith('monitor'):
+        return False
+    command = strip_data((data.get('tool_input') or {}).get('command') or '')
+    for match in GIT_HISTORY.finditer(command):
+        verb, args = match.group(2), match.group(3)
+        if verb == 'push' or verb == 'update-ref':
+            return True
+        if verb == 'branch':
+            if re.search(r"(^|\s)(-[a-zA-Z]*[fdDmMcC]|--(force|delete|move|copy|set-upstream-to|unset-upstream))\b", args):
+                return True
+            continue
+        if verb == 'fetch':
+            if any(re.fullmatch(r"\+?[^\s:@]*:[^\s:]+", t) for t in args.split()):
+                return True  # a refspec that writes a local ref
+            continue
+        if verb == 'reset' and not re.search(r"--(hard|merge|keep)\b", args):
+            continue
+        where = _git_dir_of(command, match, data.get('cwd'))
+        if verb in WORKTREE_LOCAL and (where is None or not _in_monitor_worktree(where)):
+            return True
+    return False
 
 
 QC_WRITE_REASON = (
@@ -1045,6 +1172,9 @@ def main():
     found = shared_tree_match(data, agent) if tool == 'Bash' else None
     if found:
         deny(shared_reason(found))
+        return
+    if agent and tool == 'Bash' and monitor_git_denied(data):
+        deny(MONITOR_GIT_REASON)
         return
     if tool == 'Bash' and WAIT_LOOP.search((data.get('tool_input') or {}).get('command') or ''):
         deny(WAIT_REASON)
