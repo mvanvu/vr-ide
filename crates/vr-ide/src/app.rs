@@ -469,11 +469,16 @@ impl App {
             .chars()
             .map(|c| if c.is_control() { '?' } else { c })
             .collect();
-        if label.is_empty() {
+        // A remote window names its server by the validated target (AC-R5, SEC-R21).
+        let tag: Option<String> = crate::remote::lifecycle::title_tag(self)
+            .map(|t| t.chars().filter(|c| !c.is_control()).collect());
+        match (tag, label.is_empty()) {
             // No folder (AC-1): the name alone.
-            return "vr-ide".to_string();
+            (None, true) => "vr-ide".to_string(),
+            (None, false) => format!("vr-ide — {label}"),
+            (Some(tag), true) => format!("vr-ide — {tag}"),
+            (Some(tag), false) => format!("vr-ide — {tag} {label}"),
         }
-        format!("vr-ide — {label}")
     }
 
     /// The first root: the explorer's tree (one root: the project root); `None` without a
@@ -2056,15 +2061,18 @@ impl App {
                     self.syntax.reset(i);
                     None
                 }
-                Err(e) => Some((NoticeLevel::Error, format!("{name}: reload failed: {e}"))),
+                Err(e) => Some((
+                    NoticeLevel::Error,
+                    self.tf("rfile.reload_failed", &[("name", &name), ("error", &e)]),
+                )),
             },
             DiskState::ChangedOnDisk if before != state => Some((
                 NoticeLevel::Warning,
-                format!("{name} changed on disk; your unsaved changes are kept"),
+                crate::remote::lifecycle::kept_notice(self, &name, false),
             )),
             DiskState::DeletedOnDisk if before != state => Some((
                 NoticeLevel::Warning,
-                format!("{name} was deleted on disk; the buffer is kept"),
+                crate::remote::lifecycle::kept_notice(self, &name, true),
             )),
             _ => None,
         };

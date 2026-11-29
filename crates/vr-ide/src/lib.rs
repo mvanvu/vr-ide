@@ -91,11 +91,15 @@ mod remote_connect_tests;
 #[cfg(test)]
 mod remote_connect_wiring_tests;
 #[cfg(test)]
+mod remote_connect_ws_tests;
+#[cfg(test)]
 mod remote_explorer_tests;
 #[cfg(test)]
 mod remote_file_tests;
 #[cfg(test)]
 mod remote_git_tests;
+#[cfg(test)]
+mod remote_lifecycle_tests;
 #[cfg(test)]
 mod remote_search_tests;
 #[cfg(test)]

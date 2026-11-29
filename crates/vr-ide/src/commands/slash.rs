@@ -759,6 +759,49 @@ fn expand_home(arg: &str) -> PathBuf {
     }
 }
 
+/// The folder `/ws add` and `/ws open` take: a local path, or in a remote window a server path
+/// (R28e) that the server's helper checks.
+fn ws_path(app: &App, arg: &str) -> Result<PathBuf, String> {
+    if app.is_remote() {
+        server_arg(app, arg)
+    } else {
+        Ok(resolve_arg(app, arg))
+    }
+}
+
+/// `arg` as a server path (a remote window): `~` is the server's home, a relative path is taken
+/// from the active root. Only the text is worked on; nothing is read on either side (SEC-R8).
+/// `~user` (another account's home) is refused: the helper resolves no account names, and
+/// taking it as a relative name would open a different folder.
+fn server_arg(app: &App, arg: &str) -> Result<PathBuf, String> {
+    if let Some(rest) = arg.strip_prefix('~')
+        && !rest.is_empty()
+        && !rest.starts_with('/')
+    {
+        let user = rest.split('/').next().unwrap_or(rest);
+        return Err(app.tf(
+            "rconnect.tilde_user",
+            &[("user", &crate::ui::safe_text::sanitize(user))],
+        ));
+    }
+    let home = app.remote().map(|r| r.info().home.clone());
+    let path = match (arg.strip_prefix('~'), home) {
+        (Some(rest), Some(home)) if rest.is_empty() || rest.starts_with('/') => {
+            home.join(rest.trim_start_matches('/'))
+        }
+        _ => PathBuf::from(arg),
+    };
+    if path.is_absolute() {
+        return Ok(crate::workspace::normalize(&path));
+    }
+    let base = app
+        .active_root()
+        .map(|r| r.path.clone())
+        .or_else(|| app.remote().map(|r| r.info().home.clone()))
+        .unwrap_or_else(|| PathBuf::from("/"));
+    Ok(crate::workspace::normalize(&base.join(path)))
+}
+
 /// The path `arg` names: `~` expanded, relative to the active root.
 pub fn resolve_arg(app: &App, arg: &str) -> PathBuf {
     app.resolve(&expand_home(arg))
@@ -1057,7 +1100,7 @@ fn team(app: &mut App, arg: &str) -> Result<(), String> {
 /// The W-1 checks apply: a missing folder, a file or a repeat is refused; a folder nested in
 /// (or holding) roots asks whether to replace them (D31).
 fn ws_add(app: &mut App, arg: &str) -> Result<(), String> {
-    let path = resolve_arg(app, arg);
+    let path = ws_path(app, arg)?;
     // The checks run off the UI thread (W-2); a slow answer comes later as a notice.
     match app.add_root_checked(&path) {
         Some(Err(e)) => Err(e.message(app.lang())),
@@ -1133,7 +1176,7 @@ fn changed_on_disk(app: &App, path: &Path) -> String {
 /// A folder replaces the workspace as its only root, a `.vr-workspace` file opens its roots.
 /// Open terminals and AI sessions, then unsaved files, ask first ([`App::open_workspace`]).
 fn ws_open(app: &mut App, arg: &str) -> Result<(), String> {
-    let path = resolve_arg(app, arg);
+    let path = ws_path(app, arg)?;
     // Checked and read off the UI thread (W-2): a FIFO or a dead mount never hangs the window.
     let lang = app.lang();
     app.open_folder_or_workspace(path)

@@ -547,3 +547,20 @@ fn place_become_remote_closes_an_open_project_replace() {
     assert!(app.dialog.is_none());
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "foo\n");
 }
+
+/// P2-11 (SEC-O13): `team.board` reads the local store, so a remote window refuses it with the
+/// one notice and opens no view.
+#[test]
+fn place_remote_window_refuses_the_team_board() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, _server) = remote_app(dir.path());
+    assert!(app.run_command("team.board", CmdArgs::None));
+    assert!(!app.ran.iter().any(|n| n == "team.board"));
+    assert!(app.ai.board.is_none());
+    assert_eq!(
+        notices(&app).matches(&refused("The team board")).count(),
+        1,
+        "{}",
+        notices(&app)
+    );
+}
