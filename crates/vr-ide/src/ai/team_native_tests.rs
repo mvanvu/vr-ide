@@ -80,6 +80,7 @@ impl Env {
             app.orch = Runtime::for_test(Paths {
                 run_dir: run.clone(),
                 log_dir: d.path().join("logs"),
+                state_dir: d.path().join("state"),
             });
         }
         let root = canonical(&d);
@@ -383,6 +384,7 @@ fn team_start_without_the_lock_runs_the_prose_path_with_one_notice() {
     e.app.orch = Runtime::for_test(Paths {
         run_dir: e.run.clone(),
         log_dir: e.d.path().join("logs"),
+        state_dir: e.d.path().join("state"),
     });
     e.step();
     assert_eq!(e.app.orch.get().unwrap().role(), Role::Viewer);

@@ -14,7 +14,7 @@
 //!   event summaries (display-safe), the turn result, the exit. A worker whose init event shows
 //!   claude did not load the requested agent is killed and its row blocked; a usage limit is
 //!   sent to the app as an [`AgentEvent`] for the account switch. wait_agents waits at most
-//!   50 s. report_done appends the worker's notes to its file in `$TEAM_WS`.
+//!   45 s. report_done appends the worker's notes to its file in `$TEAM_WS`.
 //! - `done` is written only by merge_task (after master was fast-forwarded to the gated merge);
 //!   board_set_status cannot set it, and cannot move a row whose merge job is running.
 //! - merge_task runs one merge at a time (the integration worktree is shared). It answers with
@@ -159,9 +159,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl ToolEnv {
     pub fn new(mut cfg: ToolConfig, access: Access, heavy: Heavy) -> Arc<ToolEnv> {
-        cfg.wait = cfg
-            .wait
-            .min(CALL_LIMIT.saturating_sub(Duration::from_secs(5)));
+        cfg.wait = cfg.wait.min(MAX_AGENT_WAIT);
         cfg.git.timeout = cfg.git.timeout.min(GIT_LIMIT);
         Arc::new(ToolEnv {
             cfg,
@@ -1925,8 +1923,11 @@ impl ToolEnv {
 
 /// Handles of spawned workers are `agent-<n>`.
 const AGENT_PREFIX: &str = "agent-";
-/// The longest wait_agents may wait (below the server's [`CALL_LIMIT`]).
-pub const MAX_AGENT_WAIT: Duration = Duration::from_secs(50);
+/// The longest wait_agents may wait: the server's own wait bound ([`ToolEnv::new`] caps
+/// `cfg.wait` here too), 5 s below [`CALL_LIMIT`] so the reply always beats the time-out.
+pub const MAX_AGENT_WAIT: Duration = Duration::from_secs(CALL_LIMIT.as_secs() - 5);
+/// [`MAX_AGENT_WAIT`] in the unit of the wait_agents schema.
+const MAX_AGENT_WAIT_MS: u64 = MAX_AGENT_WAIT.as_secs() * 1000;
 const MAX_SEND: u64 = 16 * 1024;
 const MAX_SUMMARY: u64 = 2000;
 /// Notes a worker hands over in one report_done (a frame is 1 MiB with JSON escaping).
@@ -1967,6 +1968,8 @@ struct AgentRun {
     /// User messages written whose turn has not ended yet (the brief counts); input is closed
     /// when it drops to zero, so claude ends after its last turn.
     outstanding: u32,
+    /// Input was closed after the last turn (set under the worker lock, review_P2-12b F1).
+    closed: bool,
     exit: Option<WorkerExit>,
     report: Option<Value>,
 }
@@ -2156,6 +2159,30 @@ struct AgentBook {
 struct AgentBookState {
     next: u64,
     entries: Vec<Arc<AgentEntry>>,
+    /// Spawns between their check and their entry (task, agent), so two concurrent calls
+    /// cannot both pass the check (review_P2-12b F2).
+    pending: Vec<(String, Agent)>,
+}
+
+/// A spawn slot taken by [`AgentBook::reserve`]; let go once the entry is in the book or the
+/// spawn failed.
+struct Reservation<'a> {
+    book: &'a AgentBook,
+    task: String,
+    agent: Agent,
+}
+
+impl Drop for Reservation<'_> {
+    fn drop(&mut self) {
+        let mut st = lock(&self.book.state);
+        if let Some(i) = st
+            .pending
+            .iter()
+            .position(|(t, a)| *t == self.task && *a == self.agent)
+        {
+            st.pending.remove(i);
+        }
+    }
 }
 
 impl AgentBook {
@@ -2169,6 +2196,53 @@ impl AgentBook {
 
     fn all(&self) -> Vec<Arc<AgentEntry>> {
         lock(&self.state).entries.clone()
+    }
+
+    /// Takes the spawn slot of `agent` on `task`, checked and taken under one lock. Refused
+    /// while a worker of the same role runs or starts on the task, and while a developer and a
+    /// verifier would share its worktree: a reviewer or qc never checks a tree its developer
+    /// still edits, and a developer never edits a tree under review (review_P2-12b F2).
+    /// Task IDs key the worktree (`.claude/worktrees/<id>`), so boards do not matter here.
+    fn reserve(&self, task: &str, agent: Agent) -> Result<Reservation<'_>, String> {
+        let mut st = lock(&self.state);
+        let busy: Vec<Agent> = st
+            .entries
+            .iter()
+            .filter(|e| e.task_id == task && !e.finished())
+            .map(|e| e.agent)
+            .chain(
+                st.pending
+                    .iter()
+                    .filter(|(t, _)| t == task)
+                    .map(|(_, a)| *a),
+            )
+            .collect();
+        for other in busy {
+            if other == agent {
+                return Err(format!(
+                    "a {} of {task} is still running; wait for it or stop it first",
+                    agent.name()
+                ));
+            }
+            if other == Agent::Developer {
+                return Err(format!(
+                    "the developer of {task} is still running in its worktree; wait for it before a {}",
+                    agent.name()
+                ));
+            }
+            if agent == Agent::Developer {
+                return Err(format!(
+                    "a {} of {task} is still checking its worktree; wait for it before a developer",
+                    other.name()
+                ));
+            }
+        }
+        st.pending.push((task.to_owned(), agent));
+        Ok(Reservation {
+            book: self,
+            task: task.to_owned(),
+            agent,
+        })
     }
 
     fn bump(&self) {
@@ -2224,6 +2298,11 @@ impl ToolEnv {
     /// Lets spawn_agent start workers (the runtime calls it once the MCP server runs).
     pub fn set_workers(&self, env: WorkerEnv) {
         *lock(&self.workers) = Some(env);
+    }
+
+    /// Whether spawn_agent may start workers ([`ToolEnv::set_workers`] was called).
+    pub fn has_workers(&self) -> bool {
+        lock(&self.workers).is_some()
     }
 
     /// Where worker events go (usage limits for the account switch, P2-14).
@@ -2313,17 +2392,8 @@ impl ToolEnv {
         let agent =
             Agent::parse(role).ok_or_else(|| Failure::text(format!("unknown role {role:?}")))?;
         let brief = args["brief"].as_str().unwrap_or("").to_owned();
-        if this
-            .agents
-            .all()
-            .iter()
-            .any(|e| e.task_id == id && e.agent == agent && !e.finished())
-        {
-            return Err(Failure::text(format!(
-                "a {} of {id} is still running; wait for it or stop it first",
-                agent.name()
-            )));
-        }
+        // Held until the entry is in the book (or the spawn failed).
+        let slot = this.agents.reserve(&id, agent).map_err(Failure::text)?;
         let (row, _) = this.with_store(&feature, |s| {
             s.reload().map_err(Failure::store)?;
             let b = s
@@ -2386,10 +2456,12 @@ impl ToolEnv {
             run: Mutex::new(AgentRun {
                 tracker: stream::Tracker::new(&agent.agent_id()),
                 outstanding: 1,
+                closed: false,
                 exit: None,
                 report: None,
             }),
         });
+        drop(slot);
         let env = Arc::clone(this);
         let e = entry.clone();
         std::thread::Builder::new()
@@ -2451,13 +2523,17 @@ impl ToolEnv {
             }
             Signal::Limit(l) => self.agents.emit(e, AgentEventKind::Limit(l)),
             Signal::Result(_) => {
-                let close = {
-                    let mut run = lock(&e.run);
-                    run.outstanding = run.outstanding.saturating_sub(1);
-                    run.outstanding == 0
-                };
-                if close {
-                    lock(&e.worker).close_input();
+                // Decided and closed under the worker lock, which agent_send holds while it
+                // counts and writes a turn: a message is either counted before this decision
+                // (and keeps input open) or sees `closed` (review_P2-12b F1). Lock order:
+                // worker, then run.
+                let w = lock(&e.worker);
+                let mut run = lock(&e.run);
+                run.outstanding = run.outstanding.saturating_sub(1);
+                if run.outstanding == 0 {
+                    run.closed = true;
+                    drop(run);
+                    w.close_input();
                 }
             }
         }
@@ -2499,9 +2575,19 @@ impl ToolEnv {
         {
             return Ok(json!({"handle": h, "answered": id}));
         }
-        lock(&e.run).outstanding += 1;
-        let sent = lock(&e.worker).send(text);
-        if let Err(err) = sent {
+        // Worker, then run (as the pump's close): the count and the write cannot fall between
+        // the pump's last-turn decision and its close.
+        let w = lock(&e.worker);
+        {
+            let mut run = lock(&e.run);
+            if run.closed {
+                return Err(format!(
+                    "{h} is finishing its last turn (its input is closed); spawn a new agent to go on"
+                ));
+            }
+            run.outstanding += 1;
+        }
+        if let Err(err) = w.send(text) {
             let mut run = lock(&e.run);
             run.outstanding = run.outstanding.saturating_sub(1);
             return Err(format!("not sent: {err}"));
@@ -2561,7 +2647,8 @@ impl ToolEnv {
     }
 
     /// A worker's hand-over: its notes go to `$TEAM_WS` (appended), the summary to its agent
-    /// status; a developer's report moves its row from in progress / fix to review.
+    /// status; a developer's report moves its row from in progress / fix to review, on the
+    /// board it was spawned for (never a default board).
     fn report_done(&self, ctx: &CallCtx, args: &Value) -> Result<Value, String> {
         let Role::Worker { task_id, agent, .. } = &ctx.role else {
             return Err("report_done is for workers".into());
@@ -2581,9 +2668,6 @@ impl ToolEnv {
             .into_iter()
             .rev()
             .find(|e| e.key == key && !e.finished());
-        let feature = entry
-            .as_ref()
-            .map_or_else(|| self.cfg.feature.clone(), |e| e.board.clone());
         let mut out = json!({"recorded": true, "task": task_id, "role": agent.name()});
         if let Some(n) = notes.as_deref().filter(|n| !n.trim().is_empty()) {
             let name = notes_name(*agent, task_id);
@@ -2597,7 +2681,17 @@ impl ToolEnv {
                 .map_err(|e| format!("notes not written: {e}"))?;
             out["notes"] = json!(format!("{}/workspace/{name}", super::STATE_DIR));
         }
-        if *agent == Agent::Developer {
+        // The row moves only on the board this server spawned the worker for: a session it did
+        // not spawn (resumed by another vr-ide, or by the account switch before it registers)
+        // has no known board, and the default board may hold another row with the same ID
+        // (review_P2-12b F3).
+        if *agent == Agent::Developer && entry.is_none() {
+            out["status_note"] = json!(
+                "row not moved: this session was not started by this vr-ide's spawn_agent, so its board is unknown; the leader moves it"
+            );
+        }
+        if let (Agent::Developer, Some(feature)) = (*agent, entry.as_ref().map(|e| e.board.clone()))
+        {
             let moved = std::cell::Cell::new(false);
             let ok = self.mark_row(&feature, task_id, |row| {
                 if matches!(row.status_kind(), Some(Status::InProgress | Status::Fix)) {
@@ -2860,10 +2954,10 @@ impl Kind {
                 }}),
             ),
             Kind::WaitAgents => (
-                "Waits until all the named workers ended, at most timeout_ms (50 s at most), and returns those that ended and those still running.",
+                "Waits until all the named workers ended, at most timeout_ms (45 s at most; clipped to the server's wait), and returns those that ended and those still running.",
                 json!({"type": "object", "additionalProperties": false, "required": ["handles"], "properties": {
                     "handles": {"type": "array", "minItems": 1, "maxItems": MAX_HANDLES, "items": {"type": "string", "maxLength": 32}},
-                    "timeout_ms": {"type": "integer", "minimum": 0, "maximum": 50000},
+                    "timeout_ms": {"type": "integer", "minimum": 0, "maximum": MAX_AGENT_WAIT_MS},
                 }}),
             ),
             Kind::ReportDone => (
@@ -4397,6 +4491,10 @@ case "$(cat "$d/$task.mode" 2>/dev/null)" in
       printf '%s\n' "$l" >> "$d/sent.$task"
       echo '{"type":"result","subtype":"success","is_error":false,"result":"echoed","num_turns":1}'
     done ;;
+  hold)
+    while IFS= read -r l; do :; done
+    echo eof > "$d/eof.$task"
+    sleep 3 ;;
   *) while IFS= read -r l; do :; done ;;
 esac
 echo done > "$d/exited.$task"
@@ -4845,9 +4943,9 @@ exit 0
             assert_eq!(v["running"], json!([slow]));
             assert_eq!(v["finished"][0]["handle"], quick);
             assert_eq!(v["finished"][0]["state"], "done");
-            // The schema caps the wait at 50 s and the handles at 16; others are refused.
+            // The schema caps the wait at 45 s and the handles at 16; others are refused.
             for args in [
-                json!({"handles": [slow], "timeout_ms": 50001}),
+                json!({"handles": [slow], "timeout_ms": 45001}),
                 json!({"handles": []}),
                 json!({"handles": ["heavy-1"]}),
                 json!({"handles": vec!["agent-1"; 17]}),
@@ -4884,6 +4982,71 @@ exit 0
                 json!({"handles": [slow]}),
             ));
             assert_eq!(v["finished"][0]["state"], "failed");
+        }
+
+        #[test]
+        fn agent_send_after_the_last_turn_is_refused_as_finishing() {
+            // review_P2-12b F1: once the last turn's result closed input, a message is refused
+            // as "finishing", never written to a closed pipe while the agent shows running.
+            let fx = afx(&[("T1", "queued", "normal.jsonl")], true);
+            fs::write(fx.fake.join("T1.mode"), "hold").unwrap();
+            let h = spawn(&fx, "T1", "developer");
+            let end = Instant::now() + Duration::from_secs(10);
+            while !fx.fake.join("eof.T1").exists() {
+                assert!(Instant::now() < end, "input was never closed");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert_eq!(status(&fx, &h)["finished"], false);
+            let r = refused(call(
+                &fx.env,
+                Kind::AgentSend,
+                &Role::Leader,
+                json!({"handle": h, "text": "one more"}),
+            ));
+            assert!(r.contains("finishing its last turn"), "{r}");
+            assert!(!fx.fake.join("sent.T1").exists());
+            kill(&fx, &h);
+        }
+
+        #[test]
+        fn spawn_agent_takes_one_slot_per_task_and_keeps_verifiers_off_a_live_developer() {
+            // review_P2-12b F2. The first init line only: each worker runs until killed.
+            let init =
+                fs::read_to_string(crate::orch::stream::tests::fixture_dir().join("normal.jsonl"))
+                    .unwrap();
+            let first = init.lines().next().unwrap().to_owned();
+            let fx = afx(&[("T1", "queued", &first)], true);
+            let l = &Role::Leader;
+            let brief = |role: &str| json!({"id": "T1", "role": role, "brief": "go"});
+            // Two concurrent spawns of one task and role: exactly one starts.
+            let results: Vec<ToolResult> = std::thread::scope(|sc| {
+                let a = sc.spawn(|| call(&fx.env, Kind::SpawnAgent, l, brief("developer")));
+                let b = sc.spawn(|| call(&fx.env, Kind::SpawnAgent, l, brief("developer")));
+                vec![a.join().unwrap(), b.join().unwrap()]
+            });
+            let (started, lost): (Vec<_>, Vec<_>) = results.into_iter().partition(|r| !r.is_error);
+            assert_eq!((started.len(), lost.len()), (1, 1));
+            assert!(lost[0].text.contains("still running"), "{}", lost[0].text);
+            let dev = ok(started.into_iter().next().unwrap())["handle"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            // No verifier while the developer still edits the worktree.
+            for role in ["reviewer", "qc"] {
+                let r = refused(call(&fx.env, Kind::SpawnAgent, l, brief(role)));
+                assert!(r.contains("developer of T1 is still running"), "{r}");
+            }
+            kill(&fx, &dev);
+            // A reviewer and a qc may check together; no developer edits under them.
+            let rev = spawn(&fx, "T1", "reviewer");
+            let qc = spawn(&fx, "T1", "qc");
+            let r = refused(call(&fx.env, Kind::SpawnAgent, l, brief("developer")));
+            assert!(r.contains("still checking its worktree"), "{r}");
+            kill(&fx, &rev);
+            kill(&fx, &qc);
+            let again = spawn(&fx, "T1", "developer");
+            kill(&fx, &again);
+            assert!(lock(&fx.env.agents.state).pending.is_empty());
         }
 
         #[test]
@@ -4946,7 +5109,7 @@ exit 0
         }
 
         #[test]
-        fn report_done_appends_notes_and_moves_a_developer_row_to_review() {
+        fn report_done_appends_notes_and_moves_only_a_spawned_developers_row_to_review() {
             let first =
                 fs::read_to_string(crate::orch::stream::tests::fixture_dir().join("normal.jsonl"))
                     .unwrap()
@@ -4983,8 +5146,11 @@ exit 0
                 json!({"summary": "built \u{1b}[2Jit", "notes": "# Notes\n\tline \u{1b}]52;c;x\u{7}one\n"}),
             ));
             assert_eq!(v["notes"], ".vr-team/workspace/04_dev_T1.md");
-            assert_eq!(v["status"], "review");
-            assert_eq!(row(&fx, "T1")["status"], "review");
+            // Not spawned by this server: its board is unknown, so no row moves (never the
+            // default board, review_P2-12b F3).
+            assert!(v.get("status").is_none(), "{v}");
+            assert!(v["status_note"].as_str().unwrap().contains("not moved"));
+            assert_eq!(row(&fx, "T1")["status"], "in progress");
             ok(call(
                 &fx.env,
                 Kind::ReportDone,

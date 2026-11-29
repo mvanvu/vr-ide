@@ -1227,12 +1227,17 @@ pub fn read_team_file(repo: &Path, in_workspace: bool, name: &str) -> Result<Opt
 /// link at any step: the old content plus `text` go to a temp file that is renamed into place,
 /// so a reader never sees half of it. The whole file stays under the board file cap. For the
 /// notes a worker hands over with report_done (P2-12b); the owner of the orchestrator lock only.
+/// Read, append and rename run under the workspace flock (the board writers' lock), so two
+/// appends to one file, from two threads or two processes, never drop one (review_P2-12b F6).
 pub fn append_team_file(repo: &Path, name: &str, text: &str) -> Result<()> {
     if name.is_empty() || name.contains('/') || name.starts_with('.') {
         return Err(StoreError::NotARegularFile(name.to_owned()));
     }
     let team = open_team_dir(repo)?;
     let ws = open_workspace(&team, repo, TEAM_DIR, true)?;
+    // Released when `ws` closes, after the rename. A fresh open file description per call, so
+    // concurrent callers in this process exclude each other too.
+    rustix::fs::flock(&ws, FlockOperation::LockExclusive)?;
     let mut body = read_no_follow(&ws, name)?.unwrap_or_default();
     if body.len() as u64 + text.len() as u64 > MAX_FILE {
         return Err(StoreError::TooLarge(name.to_owned()));
@@ -2368,5 +2373,28 @@ mod tests {
         for bad in ["", "../local.md", "workspace/x.md", ".hidden", "a/b"] {
             assert!(read_team_file(root, false, bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn concurrent_appends_to_one_team_file_keep_every_block() {
+        // review_P2-12b F6: read + rename under the workspace flock, so no append is lost.
+        let dir = repo();
+        let root = dir.path();
+        std::thread::scope(|sc| {
+            for t in 0..8 {
+                sc.spawn(move || {
+                    for i in 0..15 {
+                        append_team_file(root, "04_dev_T1.md", &format!("<{t}-{i}>\n")).unwrap();
+                    }
+                });
+            }
+        });
+        let body = fs::read_to_string(root.join(".vr-team/workspace/04_dev_T1.md")).unwrap();
+        for t in 0..8 {
+            for i in 0..15 {
+                assert_eq!(body.matches(&format!("<{t}-{i}>\n")).count(), 1, "{t}-{i}");
+            }
+        }
+        assert_eq!(body.lines().count(), 120);
     }
 }

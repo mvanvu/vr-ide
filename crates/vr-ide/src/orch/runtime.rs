@@ -19,14 +19,16 @@ use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use super::heavy::{Heavy, HeavyConfig};
 use super::mcp::{self, McpServer, Registry, ServerConfig, ServerEvent};
 use super::store::{self, Access, BoardStore, OrchestratorLock};
+use super::tools::{self, AgentEvent, ToolConfig, ToolEnv};
 use super::watchdog::Watchdog;
+use super::worker::{self, Sessions, WorkerEnv};
 
 /// SIGTERM → SIGKILL for children still running when the runtime stops; short, because the
 /// app waits for it on exit.
@@ -38,29 +40,96 @@ pub const BOARDS_EVERY: Duration = Duration::from_secs(2);
 /// Heavy run logs kept in the log directory.
 pub const KEEP_LOGS: usize = 50;
 
-/// Where the runtime keeps its sockets and logs.
+/// Where the runtime keeps its sockets, logs and the workers' plugin copy.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Paths {
     /// The MCP run directory ([`mcp::run_dir`]).
     pub run_dir: PathBuf,
     /// Heavy run logs.
     pub log_dir: PathBuf,
+    /// vr-ide's state folder: workers get the verified plugin copy under it
+    /// ([`WorkerEnv::state_dir`], `team::ensure_locked`).
+    pub state_dir: PathBuf,
 }
 
 impl Paths {
-    /// The paths of this vr-ide: `$XDG_RUNTIME_DIR/vr-ide` (else `<state>/team/run`) and
-    /// `<state>/team/logs`.
+    /// The paths of this vr-ide: `$XDG_RUNTIME_DIR/vr-ide` (else `<state>/team/run`),
+    /// `<state>/team/logs` and `<state>`.
     pub fn for_state(state: &Path) -> Paths {
         Paths {
             run_dir: mcp::run_dir(std::env::var_os("XDG_RUNTIME_DIR").as_deref(), state),
             log_dir: state.join("team").join("logs"),
+            state_dir: state.to_path_buf(),
         }
     }
 }
 
-/// The tools the server offers (filled by P2-7 onwards).
-fn registry() -> Registry {
-    Registry::default()
+/// The tools the server offers: every leader and worker tool of `orch/tools.rs` (board,
+/// scheduler, heavy runs, questions, lifecycle, verdicts and merge, agents, report_done), all
+/// on one [`ToolEnv`]. Which session sees which is the tools' own role check (SEC-O5).
+fn registry(env: &Arc<ToolEnv>) -> Result<Registry, String> {
+    let mut reg = Registry::default();
+    tools::register(&mut reg, env)?;
+    Ok(reg)
+}
+
+/// The workers' side of the server, held weakly: the server owns the tools, the tools own the
+/// worker environment, so a strong reference here would keep the server alive after the
+/// runtime let it go. Once it is gone, no token is issued and a revoke has nothing to do.
+struct ServerSessions {
+    socket: PathBuf,
+    server: Weak<McpServer>,
+}
+
+impl Sessions for ServerSessions {
+    fn socket_path(&self) -> PathBuf {
+        self.socket.clone()
+    }
+    fn issue(&self, role: mcp::Role) -> io::Result<mcp::Token> {
+        match self.server.upgrade() {
+            Some(s) => Sessions::issue(&*s, role),
+            None => Err(io::Error::other("the team server stopped")),
+        }
+    }
+    fn bind_root(&self, token: &mcp::Token, pid: u32) -> bool {
+        self.server
+            .upgrade()
+            .is_some_and(|s| Sessions::bind_root(&*s, token, pid))
+    }
+    fn revoke(&self, token: &mcp::Token) {
+        if let Some(s) = self.server.upgrade() {
+            Sessions::revoke(&*s, token);
+        }
+    }
+}
+
+/// How this orchestrator spawns workers; None (with the reason) when claude or vr-ide's own
+/// executable cannot be found, and spawn_agent then refuses.
+fn worker_env(
+    repo: &Path,
+    paths: &Paths,
+    server: &Arc<McpServer>,
+    dog: &Arc<Watchdog>,
+) -> Result<WorkerEnv, String> {
+    let claude = worker::resolve_claude(std::env::var_os("PATH").as_deref())
+        .ok_or("claude was not found on PATH")?;
+    let vr_ide = std::env::current_exe().map_err(|e| format!("vr-ide's executable: {e}"))?;
+    Ok(WorkerEnv {
+        repo: fs::canonicalize(repo).unwrap_or_else(|_| repo.to_path_buf()),
+        claude,
+        vr_ide,
+        state_dir: paths.state_dir.clone(),
+        run_dir: paths.run_dir.clone(),
+        // Filtered by `worker::child_env` at every spawn.
+        base_env: std::env::vars_os().collect(),
+        sessions: Arc::new(ServerSessions {
+            socket: server.socket_path().to_path_buf(),
+            server: Arc::downgrade(server),
+        }),
+        dog: Arc::clone(dog),
+        limits: worker::Limits::default(),
+        live: Arc::default(),
+    })
 }
 
 /// How this process takes part in the repo's team.
@@ -76,8 +145,13 @@ pub enum Role {
 pub struct Orchestrator {
     repo: PathBuf,
     /// Dropped last (field order): the lock outlives the server and the children.
-    server: Option<McpServer>,
+    server: Option<Arc<McpServer>>,
     events: Option<Receiver<ServerEvent>>,
+    /// The state every tool of the server shares (None for a viewer).
+    tools: Option<Arc<ToolEnv>>,
+    /// Worker events (usage limits, agent mismatches, ends); P2-14 consumes them, this runtime
+    /// never reads them.
+    agent_events: Option<Receiver<AgentEvent>>,
     heavy: Option<Heavy>,
     dog: Arc<Watchdog>,
     boards: Vec<BoardStore>,
@@ -98,7 +172,10 @@ impl std::fmt::Debug for Orchestrator {
         f.debug_struct("Orchestrator")
             .field("repo", &self.repo)
             .field("role", &self.role())
-            .field("server", &self.server.as_ref().map(McpServer::socket_path))
+            .field(
+                "server",
+                &self.server.as_deref().map(McpServer::socket_path),
+            )
             .field("boards", &self.boards.len())
             .finish_non_exhaustive()
     }
@@ -129,6 +206,8 @@ impl Orchestrator {
             repo: repo.to_path_buf(),
             server: None,
             events: None,
+            tools: None,
+            agent_events: None,
             heavy: None,
             dog: Arc::clone(&dog),
             boards: Vec::new(),
@@ -147,21 +226,53 @@ impl Orchestrator {
         }
         // Reconcile before anything can start a new run (AC-O12).
         o.open_boards();
-        let heavy = Heavy::new(HeavyConfig::from_env(repo), paths.log_dir.clone(), dog);
+        let heavy = Heavy::new(
+            HeavyConfig::from_env(repo),
+            paths.log_dir.clone(),
+            Arc::clone(&dog),
+        );
         heavy.prune_logs(KEEP_LOGS);
-        o.heavy = Some(heavy);
-        let (tx, rx) = mpsc::channel();
-        let mut cfg = ServerConfig::new(paths.run_dir.clone(), registry());
-        cfg.events = Some(tx);
-        match McpServer::start(cfg) {
-            Ok(s) => {
-                o.server = Some(s);
-                o.events = Some(rx);
+        o.heavy = Some(heavy.clone());
+        let Some(lock) = o.lock.clone() else {
+            return o;
+        };
+        let env = ToolEnv::new(
+            ToolConfig::new(repo, store::MAIN_FEATURE),
+            Access::Owner(lock),
+            heavy,
+        );
+        let reg = match registry(&env) {
+            Ok(r) => r,
+            Err(e) => {
+                o.notices.push(format!(
+                    "team tools are off: the tools did not register ({e})"
+                ));
+                return o;
             }
-            Err(e) => o.notices.push(format!(
-                "team tools are off: the control socket did not start ({e})"
-            )),
+        };
+        let (tx, rx) = mpsc::channel();
+        let mut cfg = ServerConfig::new(paths.run_dir.clone(), reg);
+        cfg.events = Some(tx);
+        let server = match McpServer::start(cfg) {
+            Ok(s) => Arc::new(s),
+            Err(e) => {
+                o.notices.push(format!(
+                    "team tools are off: the control socket did not start ({e})"
+                ));
+                return o;
+            }
+        };
+        let (atx, arx) = mpsc::channel();
+        env.set_agent_events(atx);
+        match worker_env(repo, paths, &server, &dog) {
+            Ok(w) => env.set_workers(w),
+            // spawn_agent refuses; every other tool works.
+            Err(why) => tracing::warn!(%why, "team workers are off"),
         }
+        o.server = Some(server);
+        o.events = Some(rx);
+        o.tools = Some(env);
+        o.agent_events = Some(arx);
         o
     }
 
@@ -189,7 +300,19 @@ impl Orchestrator {
 
     /// The team MCP server; None for a viewer or when it did not start.
     pub fn server(&self) -> Option<&McpServer> {
-        self.server.as_ref()
+        self.server.as_deref()
+    }
+
+    /// The tools' shared state (agents, questions, notices); None for a viewer or when the
+    /// server did not start.
+    pub fn tools(&self) -> Option<&Arc<ToolEnv>> {
+        self.tools.as_ref()
+    }
+
+    /// Worker events for the app (P2-14: [`tools::AgentEventKind::Limit`] → account switch);
+    /// None for a viewer or when the server did not start. This runtime never drains it.
+    pub fn agent_events(&self) -> Option<&Receiver<AgentEvent>> {
+        self.agent_events.as_ref()
     }
 
     /// The heavy slots; None for a viewer.
@@ -285,6 +408,11 @@ impl Orchestrator {
                 changed = true;
             }
         }
+        if let Some(t) = &self.tools {
+            let n = t.take_notices();
+            changed |= !n.is_empty();
+            self.notices.extend(n);
+        }
         let stalled = self.dog.tick(now);
         changed |= !stalled.is_empty();
         self.stalled.extend(stalled);
@@ -341,7 +469,8 @@ fn board_stamp(repo: &Path, b: &BoardStore) -> (FileStamp, FileStamp) {
 
 impl Drop for Orchestrator {
     fn drop(&mut self) {
-        // No new tool call may start a child once the children are being stopped.
+        // No new tool call may start a child once the children are being stopped. The server
+        // is ours alone (the workers hold it weakly), so this stops it now.
         self.server = None;
         self.events = None;
         self.dog.shutdown(EXIT_GRACE);
@@ -486,6 +615,17 @@ pub fn tick(app: &mut crate::app::App, now: Instant) {
     let root = app.root().map(Path::to_path_buf);
     if app.orch.step(remote, root.as_deref(), now) {
         app.dirty = true;
+    }
+    // The Agent pane (P2-13) shows this orchestrator's workers: bounded, display-safe copies,
+    // made only while the Board view is open. No orchestrator (viewer, remote, stopped): none.
+    if app.ai.board.is_some() {
+        let views = app
+            .orch
+            .get()
+            .and_then(Orchestrator::tools)
+            .map(|env| env.agent_views())
+            .unwrap_or_default();
+        crate::ai::agent_tab::set_views(app, views);
     }
 }
 
@@ -790,6 +930,7 @@ mod tests {
         let paths = Paths {
             run_dir: tmp.path().join("run"),
             log_dir: tmp.path().join("logs"),
+            state_dir: tmp.path().join("state"),
         };
         Env {
             _tmp: tmp,
@@ -852,6 +993,349 @@ mod tests {
             drop(c);
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    /// A fake MCP client of the team server through the real bridge ([`mcp::bridge`]) and
+    /// socket, the way claude runs `vr-ide mcp-bridge`: frames in, frames out.
+    struct Client {
+        w: std::os::unix::net::UnixStream,
+        r: io::BufReader<std::os::unix::net::UnixStream>,
+        bridge: std::thread::JoinHandle<Result<(), mcp::BridgeError>>,
+        id: i64,
+    }
+
+    impl Client {
+        fn connect(socket: &Path, token: &mcp::Token) -> Client {
+            use std::os::unix::net::UnixStream;
+            let (w, bridge_in) = UnixStream::pair().unwrap();
+            let (bridge_out, r) = UnixStream::pair().unwrap();
+            r.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+            let (socket, token) = (socket.to_path_buf(), token.clone());
+            let bridge =
+                std::thread::spawn(move || mcp::bridge(&socket, &token, bridge_in, bridge_out));
+            let mut c = Client {
+                w,
+                r: io::BufReader::new(r),
+                bridge,
+                id: 0,
+            };
+            let v = c.rpc(
+                "initialize",
+                serde_json::json!({"protocolVersion": "2025-06-18"}),
+            );
+            assert!(v.get("result").is_some(), "{v}");
+            c
+        }
+
+        fn rpc(&mut self, method: &str, params: serde_json::Value) -> serde_json::Value {
+            self.id += 1;
+            let msg = serde_json::json!({"jsonrpc": "2.0", "id": self.id, "method": method, "params": params});
+            crate::orch::mcp_proto::write_frame(&mut self.w, &msg).unwrap();
+            let f = crate::orch::mcp_proto::read_frame(&mut self.r)
+                .unwrap()
+                .expect("a reply frame");
+            serde_json::from_slice(&f).unwrap()
+        }
+
+        fn tools(&mut self) -> Vec<String> {
+            let v = self.rpc("tools/list", serde_json::json!({}));
+            let mut names: Vec<String> = v["result"]["tools"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{v}"))
+                .iter()
+                .map(|t| t["name"].as_str().unwrap().to_owned())
+                .collect();
+            names.sort();
+            names
+        }
+
+        /// (is_error, text) of one tools/call.
+        fn call(&mut self, name: &str, args: serde_json::Value) -> (bool, String) {
+            let v = self.rpc(
+                "tools/call",
+                serde_json::json!({"name": name, "arguments": args}),
+            );
+            let r = &v["result"];
+            (
+                r["isError"].as_bool().unwrap_or_else(|| panic!("{v}")),
+                r["content"][0]["text"].as_str().unwrap().to_owned(),
+            )
+        }
+
+        /// Ends the input: the bridge half-closes, the server closes, the bridge returns.
+        fn close(self) {
+            drop(self.w);
+            self.bridge.join().unwrap().unwrap();
+        }
+    }
+
+    #[test]
+    fn the_runtime_serves_the_leader_and_worker_tools_over_the_real_bridge() {
+        // P2-0b (SEC-O5, SEC-O13): the runtime registers the tools at server start, the leader
+        // config of P2-9 carries a token that reaches them, and a worker sees only its own.
+        let e = env();
+        fs::write(e.repo.join(".vr-team/workspace/02_tasks.md"), BOARD_MD).unwrap();
+        let now = Instant::now();
+        let mut o = owner(&e, now);
+        let env = o.tools().expect("the tools are built").clone();
+        assert!(o.agent_events().is_some_and(|rx| rx.try_recv().is_err()));
+        let claude_found = worker::resolve_claude(std::env::var_os("PATH").as_deref()).is_some();
+        assert_eq!(env.has_workers(), claude_found);
+        // A strong handle for the test only; dropped before the runtime below.
+        let server = o.server.clone().expect("server started");
+        let socket = server.socket_path().to_path_buf();
+
+        // The leader: token issued and bound as P2-9 does, read back from its --mcp-config.
+        let token = server.issue(mcp::Role::Leader).unwrap();
+        assert!(server.bind_root(&token, std::process::id()));
+        let exe = std::env::current_exe().unwrap();
+        let cfg = write_leader_config(&socket, &exe, &token).unwrap();
+        let body: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&cfg).unwrap()).unwrap();
+        let entry = &body["mcpServers"][crate::ai::spawn::TEAM_SERVER];
+        let from_cfg = mcp::Token::from_hex(entry["env"][mcp::TOKEN_ENV].as_str().unwrap())
+            .expect("the token in the config");
+        let cfg_socket = PathBuf::from(entry["args"][2].as_str().unwrap());
+        assert_eq!(cfg_socket, socket);
+        let mut c = Client::connect(&cfg_socket, &from_cfg);
+        let end = Instant::now() + Duration::from_secs(10);
+        while o.connections() == 0 {
+            assert!(Instant::now() < end, "the runtime never saw the connection");
+            o.tick(Instant::now());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            c.tools(),
+            [
+                "agent_send",
+                "agent_status",
+                "ask_user",
+                "board_add_task",
+                "board_list",
+                "board_set_status",
+                "board_update_task",
+                "commit_task",
+                "heavy_status",
+                "merge_task",
+                "next_ready",
+                "report_verdict",
+                "run_heavy",
+                "spawn_agent",
+                "start_task",
+                "wait_agents"
+            ]
+        );
+        let (err, text) = c.call("board_list", serde_json::json!({}));
+        assert!(!err, "{text}");
+        let list: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(list["board"], "main");
+        let ids: Vec<&str> = list["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["T1", "T2"]);
+        // A board write through the wire lands in the runtime's own view of the board.
+        let (err, text) = c.call(
+            "board_set_status",
+            serde_json::json!({"id": "T2", "status": "blocked"}),
+        );
+        assert!(!err, "{text}");
+        // The worker environment is wired: spawn_agent goes past "no runtime" to the row check
+        // (T1 names no crates/<name>/ file, so nothing is ever spawned here).
+        let (err, text) = c.call(
+            "spawn_agent",
+            serde_json::json!({"id": "T1", "role": "developer", "brief": "go"}),
+        );
+        assert!(err);
+        if claude_found {
+            assert!(text.contains("names no crates/"), "{text}");
+        } else {
+            assert!(text.contains("cannot be started"), "{text}");
+        }
+        c.close();
+        remove_leader_config(&cfg);
+        server.revoke(&token);
+
+        // A worker session (one tree per test process, so after the leader's is gone).
+        let wt = mcp::Role::Worker {
+            task_id: "T1".into(),
+            worktree: e.repo.join(".claude/worktrees/T1"),
+            agent: mcp::Agent::Developer,
+        };
+        let token = server.issue(wt).unwrap();
+        assert!(server.bind_root(&token, std::process::id()));
+        let mut c = Client::connect(&socket, &token);
+        assert_eq!(
+            c.tools(),
+            ["ask_leader", "heavy_status", "report_done", "run_heavy"]
+        );
+        for name in ["board_list", "spawn_agent", "merge_task", "start_task"] {
+            let v = c.rpc(
+                "tools/call",
+                serde_json::json!({"name": name, "arguments": {}}),
+            );
+            let refused = v.get("error").is_some() || v["result"]["isError"] == true;
+            assert!(refused, "{name}: {v}");
+        }
+        c.close();
+        server.revoke(&token);
+
+        let end = Instant::now() + Duration::from_secs(10);
+        loop {
+            o.tick(Instant::now() + BOARDS_EVERY * 2);
+            let row = o.boards()[0]
+                .board()
+                .and_then(|b| b.row("T2").map(|r| r.status.clone()));
+            if row.as_deref() == Some("blocked") {
+                break;
+            }
+            assert!(
+                Instant::now() < end,
+                "the runtime never saw the write: {row:?}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        drop((env, server));
+        drop(o);
+        assert!(!socket.exists(), "the socket goes with the runtime");
+    }
+
+    /// A fake claude worker: the recorded init line of `normal.jsonl` (it lists every team
+    /// agent), then it waits on its input until vr-ide closes it or stops it.
+    const FAKE_WORKER: &str = "#!/bin/sh\n[ \"$1\" = --probe ] && exit 0\ncat \"$FAKE_INIT\"\nwhile IFS= read -r l; do :; done\n";
+
+    #[test]
+    fn a_worker_spawned_through_the_runtime_shows_in_the_agent_pane() {
+        // P2-0b + P2-13: the event loop's tick feeds the Board view's Agent pane from the
+        // runtime's tools. The leader spawns a reviewer over the real bridge; the worker is a
+        // fake claude (never a real one).
+        let (d, mut app) = crate::ai_tests::ai_app();
+        let root = crate::ai_tests::canonical(&d);
+        let ws = root.join(".vr-team/workspace");
+        fs::create_dir_all(&ws).unwrap();
+        fs::write(
+            ws.join("02_tasks.md"),
+            "# Tasks\n\n\
+| ID | Task | Owner | Depends on | Tags | Rules | Files | Verify | Size | Model | Status | Rounds |\n\
+|---|---|---|---|---|---|---|---|---|---|---|---|\n\
+| T3 | check it | be | — | — | BASE | `crates/demo/src/x.rs` | `cargo test` | S | opus | queued | 0 |\n",
+        )
+        .unwrap();
+        // The reviewer's worktree: a plain folder where the worker checks run (no git here).
+        let wt = root.join(".claude/worktrees/T3");
+        fs::create_dir_all(&wt).unwrap();
+        {
+            let lock = Arc::new(OrchestratorLock::try_acquire(&root).unwrap().unwrap());
+            let mut s = BoardStore::open(&root, "main", Access::Owner(lock)).unwrap();
+            s.update(|b| b.rows[0].runtime.worktree = Some(wt.to_string_lossy().into_owned()))
+                .unwrap();
+        }
+        let base = root.join("t");
+        let run = base.join("run");
+        fs::create_dir_all(base.join("home")).unwrap();
+        let init =
+            fs::read_to_string(crate::orch::stream::tests::fixture_dir().join("normal.jsonl"))
+                .unwrap();
+        fs::write(
+            base.join("init.jsonl"),
+            format!("{}\n", init.lines().next().unwrap()),
+        )
+        .unwrap();
+        let claude = crate::ai_tests::script(&base, "claude", FAKE_WORKER);
+        app.orch = Runtime::for_test(Paths {
+            run_dir: run.clone(),
+            log_dir: base.join("logs"),
+            state_dir: base.join("state"),
+        });
+        // The lock fd of the store above may live on in a child another test thread forks.
+        let end = Instant::now() + Duration::from_secs(20);
+        loop {
+            tick(&mut app, Instant::now());
+            if app
+                .orch
+                .get()
+                .is_some_and(|o| o.role() == Role::Orchestrator)
+            {
+                break;
+            }
+            assert!(Instant::now() < end, "the runtime never took the lock");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let o = app.orch.get().unwrap();
+        let env = o.tools().unwrap().clone();
+        let server = o.server.clone().unwrap();
+        env.set_workers(WorkerEnv {
+            repo: root.clone(),
+            claude,
+            vr_ide: std::env::current_exe().unwrap(),
+            state_dir: base.join("state"),
+            run_dir: run.clone(),
+            base_env: [
+                ("PATH", "/usr/bin:/bin".to_owned()),
+                ("HOME", base.join("home").to_string_lossy().into_owned()),
+                (
+                    "FAKE_INIT",
+                    base.join("init.jsonl").to_string_lossy().into_owned(),
+                ),
+                ("LANG", "C".to_owned()),
+            ]
+            .into_iter()
+            .map(|(k, v)| (k.into(), v.into()))
+            .collect(),
+            sessions: Arc::new(ServerSessions {
+                socket: server.socket_path().to_path_buf(),
+                server: Arc::downgrade(&server),
+            }),
+            dog: Arc::clone(o.watchdog()),
+            limits: worker::Limits::default(),
+            live: Arc::default(),
+        });
+        crate::ai::board_tab::show(&mut app);
+        tick(&mut app, Instant::now());
+        assert!(app.ai.board.as_ref().unwrap().agents.is_empty());
+
+        let token = server.issue(mcp::Role::Leader).unwrap();
+        assert!(server.bind_root(&token, std::process::id()));
+        let mut c = Client::connect(server.socket_path(), &token);
+        let (err, text) = c.call(
+            "spawn_agent",
+            serde_json::json!({"id": "T3", "role": "reviewer", "brief": "check T3"}),
+        );
+        assert!(!err, "{text}");
+        let handle = serde_json::from_str::<serde_json::Value>(&text).unwrap()["handle"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let end = Instant::now() + Duration::from_secs(20);
+        loop {
+            tick(&mut app, Instant::now());
+            let agents = &app.ai.board.as_ref().unwrap().agents;
+            if let Some(v) = agents.iter().find(|v| v.handle == handle)
+                && !v.model.is_empty()
+            {
+                assert_eq!((v.task_id.as_str(), v.role), ("T3", "reviewer"));
+                assert_eq!(v.state, tools::AgentState::Running);
+                break;
+            }
+            assert!(Instant::now() < end, "the worker never showed: {agents:?}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // `Team: Show Agent` opens the pane on it (the first running agent).
+        crate::ai::agent_tab::show(&mut app);
+        let tab = app.ai.board.as_ref().unwrap();
+        assert_eq!(
+            crate::ai::agent_tab::current(tab).map(|v| v.handle.as_str()),
+            Some(handle.as_str())
+        );
+        c.close();
+        server.revoke(&token);
+        drop((env, server));
+        // Stopping the runtime stops the worker; the pane then shows no agent.
+        app.orch.stop();
+        tick(&mut app, Instant::now());
+        assert!(app.ai.board.as_ref().unwrap().agents.is_empty());
     }
 
     #[test]
