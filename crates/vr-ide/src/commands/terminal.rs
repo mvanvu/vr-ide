@@ -20,7 +20,7 @@ use vr_term::{
     TermError, TermStatus, Terminal, encode_key, encode_mouse, encode_paste,
 };
 
-mod remote;
+pub(crate) mod remote;
 
 use super::dialog::DialogAction;
 use super::registry::{CmdArgs, CmdResult, CommandSpec};
@@ -154,6 +154,12 @@ impl TermTab {
     /// The program runs on the server of this SSH workspace.
     pub fn is_remote(&self) -> bool {
         self.remote
+    }
+
+    /// Marks a tab whose program was started on the server (an AI session of an SSH
+    /// workspace, R25): its pid and folder are never looked up on this disk.
+    pub(crate) fn set_remote(&mut self) {
+        self.remote = true;
     }
 
     pub fn pid(&self) -> Option<u32> {
@@ -1120,6 +1126,38 @@ pub(crate) fn spawn_sized(
             reason: app.t("remote_term.local_refused").into(),
         });
     }
+    spawn_here(app, output, program, args, cwd, extras, env, (cols, rows))
+}
+
+/// The ssh login of the window's own link (R28 connect, R29 login again after a drop): a
+/// vr-ide program on this machine in vr-ide's state folder, so it also starts in an SSH
+/// workspace. Never a workspace program: `program` is the ssh the connect found and `cwd` the
+/// state folder (both from the link, never from the server).
+pub(crate) fn spawn_link_login(
+    app: &App,
+    output: &Arc<AtomicBool>,
+    program: &Path,
+    args: Vec<OsString>,
+    cwd: &Path,
+    extras: SpawnExtras,
+    env: Vec<(OsString, OsString)>,
+) -> Result<Terminal, TermError> {
+    let size = spawn_size(app);
+    spawn_here(app, output, program, args, cwd, extras, env, size)
+}
+
+/// Starts `program` on this machine, without the place switch (callers decide).
+#[allow(clippy::too_many_arguments)]
+fn spawn_here(
+    app: &App,
+    output: &Arc<AtomicBool>,
+    program: &Path,
+    args: Vec<OsString>,
+    cwd: &Path,
+    extras: SpawnExtras,
+    env: Vec<(OsString, OsString)>,
+    (cols, rows): (u16, u16),
+) -> Result<Terminal, TermError> {
     let p = &app.terminal;
     let mut child = child_env(&p.env, crate::theme::ColorDepth::detect());
     child.extend(env);
@@ -1142,7 +1180,7 @@ pub(crate) fn spawn_sized(
 }
 
 /// The `Notify` of a terminal: sets `output` and the panel's wake flag.
-fn notify_for(app: &App, output: &Arc<AtomicBool>) -> vr_term::Notify {
+pub(crate) fn notify_for(app: &App, output: &Arc<AtomicBool>) -> vr_term::Notify {
     let (o, w) = (output.clone(), app.terminal.wake.clone());
     Arc::new(move || {
         o.store(true, Ordering::Release);
@@ -1178,6 +1216,7 @@ fn spawn_remote(
         extras: SpawnExtras::default(),
         notify: notify_for(app, output),
         lang: app.lang(),
+        agent: false,
     };
     match remote::start(r, start) {
         Ok(term) => Ok((term, r.info().shell.clone())),

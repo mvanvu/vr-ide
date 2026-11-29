@@ -1,0 +1,28 @@
+---
+source: crates/vr-ide/src/remote_lifecycle_tests.rs
+expression: s
+---
+" main.rs ● x                                                                    "
+"  1 fn main() {}                                                                "
+"  2 // mine                                                                     "
+"  3                                                                             "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"        ┌ Ngắt kết nối khỏi h ─────────────────────────────────────────┐        "
+"        │ Ngắt kết nối sẽ kết thúc không gian làm việc SSH trên h: 1   │        "
+"        │ tệp chưa lưu (main.rs). Không lưu sẽ giữ một bản sao trong   │        "
+"        │ thư mục khôi phục.                                           │        "
+"        │                                                              │        "
+"        │ [Lưu tất cả] [Không lưu] [Hủy]                               │        "
+"        └──────────────────────────────────────────────────────────────┘        "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+" SSH: h  ĐỌC main.rs · Dòng 3, Cột 1 · LF · UTF-8                               "

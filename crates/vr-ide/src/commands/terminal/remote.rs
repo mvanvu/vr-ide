@@ -42,6 +42,8 @@ pub(crate) struct Start {
     pub notify: Notify,
     /// The interface language for a refusal written into the tab.
     pub lang: Lang,
+    /// An agent (R25): the refusal names the AI tool, not the shell.
+    pub agent: bool,
 }
 
 /// Why no tab was started.
@@ -87,10 +89,11 @@ pub(crate) fn start(remote: &Remote, s: Start) -> Result<Terminal, StartError> {
     };
     let remote = remote.clone();
     let lang = s.lang;
+    let agent = s.agent;
     let host = crate::ui::safe_text::sanitize(&remote.info().host);
     let started = std::thread::Builder::new()
         .name("vr-ide-remote-pty".into())
-        .spawn(move || run(&remote, req, &control, out_w, in_r, lang, &host));
+        .spawn(move || run(&remote, req, &control, out_w, in_r, (lang, agent), &host));
     // Without the thread the terminal is dropped here, which ends nothing on the server.
     started.map_err(io)?;
     Ok(term)
@@ -103,7 +106,7 @@ fn run(
     control: &Deferred,
     mut out_w: PipeWriter,
     in_r: PipeReader,
-    lang: Lang,
+    (lang, agent): (Lang, bool),
     host: &str,
 ) {
     let (cols, rows) = (req.cols, req.rows);
@@ -118,11 +121,12 @@ fn run(
             if let Some((cut, _)) = reason.char_indices().nth(REASON_MAX) {
                 reason.truncate(cut);
             }
-            let text = crate::i18n::tf(
-                lang,
-                "remote_term.start_failed",
-                &[("host", &host), ("reason", &reason)],
-            );
+            let args: [(&str, &dyn std::fmt::Display); 2] = [("host", &host), ("reason", &reason)];
+            let text = if agent {
+                crate::i18n::tf(lang, "remote_ai.start_failed", &args)
+            } else {
+                crate::i18n::tf(lang, "remote_term.start_failed", &args)
+            };
             let _ = write!(out_w, "\r\n{text}\r\n");
             control.end(status);
             return;

@@ -1,0 +1,28 @@
+---
+source: crates/vr-ide/src/remote_lifecycle_tests.rs
+expression: s
+---
+" main.rs x                                                                      "
+"  1 fn main() {}                                                                "
+"  2                                                                             "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"        ┌ Not the Same Folder ─────────────────────────────────────────┐        "
+"        │ After the reconnect to h, a workspace folder is not the same │        "
+"        │ folder as at the connect (it was replaced or removed), so    │        "
+"        │ nothing was sent. Your tabs and unsaved text stay here.      │        "
+"        │ Disconnect closes this SSH workspace (unsaved files are      │        "
+"        │ asked about first).                                          │        "
+"        │                                                              │        "
+"        │ [Disconnect] [Keep open]                                     │        "
+"        └──────────────────────────────────────────────────────────────┘        "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"h: a workspace folder is not the same folder as at the connect; nothing was sent"
+" SSH: h  READ main.rs · Ln 1, Col 1 · LF · UTF-8                                "

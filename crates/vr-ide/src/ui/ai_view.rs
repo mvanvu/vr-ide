@@ -226,21 +226,36 @@ pub fn render_separator(buf: &mut Buffer, app: &App, theme: &Theme) {
 /// `[exited 0] enter: start again (claude --continue)`, wrapped to `width`; empty while the
 /// session's program runs.
 pub(crate) fn exited_lines(app: &App, s: &ai::AiSession, width: u16) -> Vec<String> {
+    let again = || {
+        app.settings
+            .ai_tools
+            .iter()
+            .find(|t| t.name == s.tool)
+            .map(|t| {
+                // The server runs its own `claude` / `codex`: a local command path means
+                // nothing there and is not shown.
+                if app.is_remote() {
+                    let server = vr_config::AiTool {
+                        command: t.name.clone(),
+                        ..t.clone()
+                    };
+                    return ai::spawn::command_line(&server, ai::spawn::again_mode(t));
+                }
+                ai::spawn::command_line(t, ai::spawn::again_mode(t))
+            })
+    };
+    // An SSH workspace's session whose link dropped keeps its last screen (AC-R15, D32).
+    if s.tab.status() == vr_term::TermStatus::ConnectionLost {
+        let text = match again() {
+            Some(command) => app.tf("remote_ai.lost_again", &[("command", &command)]),
+            None => app.t("remote_ai.lost").to_string(),
+        };
+        return wrap(&text, usize::from(width));
+    }
     let Some(code) = ai::exit_code(s) else {
         return Vec::new();
     };
-    let again = app
-        .settings
-        .ai_tools
-        .iter()
-        .find(|t| t.name == s.tool)
-        .map(|t| {
-            format!(
-                " ({})",
-                ai::spawn::command_line(t, ai::spawn::again_mode(t))
-            )
-        })
-        .unwrap_or_default();
+    let again = again().map(|c| format!(" ({c})")).unwrap_or_default();
     wrap(
         &format!("[exited {code}] enter: start again{again}"),
         usize::from(width),
@@ -690,10 +705,7 @@ fn render_picker(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) {
         } else if picker::asks_folder(app) {
             (app.t("team.picker_title"), String::new())
         } else {
-            (
-                app.t("team.picker_in"),
-                crate::git::home_relative(&pk.folder),
-            )
+            (app.t("team.picker_in"), folder_text(app, &pk.folder))
         }
     } else if pk.folders.is_some() && pk.second.is_none() {
         ("Choose a folder", String::new())
@@ -711,7 +723,7 @@ fn render_picker(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) {
         );
         ("Start in ", crate::ui::safe_text::sanitize(&name))
     } else {
-        ("New session in ", crate::git::home_relative(&pk.folder))
+        ("New session in ", folder_text(app, &pk.folder))
     };
     // One free cell on the right; a long path is left-shortened so the folder name stays.
     let room = w.saturating_sub(2 + width_of(lead));
@@ -778,7 +790,7 @@ fn render_picker(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) {
             let left = format!("   {}", crate::ui::safe_text::sanitize(name));
             // The path gives way first; what is left of it keeps its tail.
             let room = w.saturating_sub(width_of(&left) + 3);
-            let right = crate::ui::status_bar::shorten_left(&crate::git::home_relative(path), room);
+            let right = crate::ui::status_bar::shorten_left(&folder_text(app, path), room);
             row_line(buf, y, &left, &right, Style::default(), i == step.selected);
             y += 1;
         }
@@ -845,7 +857,9 @@ fn render_picker(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) {
         }
         y += u16::from(!pk.rows.is_empty());
         let mut notes = Vec::new();
-        if pk.rows.is_empty() {
+        if app.is_remote() {
+            notes = remote_notes(app, pk);
+        } else if pk.rows.is_empty() {
             notes.push(format!(
                 "No AI tool found on PATH (ai_tools: {})",
                 pk.configured.join(", ")
@@ -909,6 +923,67 @@ fn render_picker(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) {
     }
 }
 
+/// A folder as the panel shows it: `~/…` under the home of the machine it is on. A server
+/// folder (SSH workspace) is shortened by the server's home, never by this machine's.
+fn folder_text(app: &App, path: &std::path::Path) -> String {
+    let Some(r) = app.remote() else {
+        return crate::git::home_relative(path);
+    };
+    let home = &r.info().home;
+    let shown = match path.strip_prefix(home) {
+        Ok(rest) if home.is_absolute() && rest.as_os_str().is_empty() => "~".to_string(),
+        Ok(rest) if home.is_absolute() => format!("~/{}", rest.display()),
+        _ => path.display().to_string(),
+    };
+    crate::ui::safe_text::sanitize(&shown)
+}
+
+/// The picker's notes in an SSH workspace (R25, AC-R10): the server's lookup under way or why it
+/// failed, the tools the server lacks (naming the host) or cannot run, and that accounts,
+/// usage, history and change review are not available there.
+fn remote_notes(app: &App, pk: &picker::Picker) -> Vec<String> {
+    let host = ai::remote::host(app);
+    let lookup = &app.ai.remote_tools;
+    let mut notes = Vec::new();
+    if let Some(why) = lookup.failure() {
+        notes.push(app.tf(
+            "remote_ai.lookup_failed",
+            &[("host", &host), ("reason", &why)],
+        ));
+    } else if pk.rows.is_empty() && lookup.pending() {
+        notes.push(app.tf("remote_ai.looking", &[("host", &host)]));
+    } else {
+        let (lacking, others): (Vec<&String>, Vec<&String>) = pk.missing.iter().partition(|m| {
+            app.settings
+                .ai_tools
+                .iter()
+                .any(|t| &t.name == *m && ai::remote::agent_of(t).is_some())
+        });
+        let list = |v: Vec<&String>| {
+            v.iter()
+                .map(|s| crate::ui::safe_text::sanitize(s))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        if pk.rows.is_empty() {
+            notes.push(app.tf("remote_ai.none_found", &[("host", &host)]));
+        }
+        if !lacking.is_empty() {
+            let tools = list(lacking);
+            notes.push(app.tf(
+                "remote_ai.missing_line",
+                &[("host", &host), ("tools", &tools)],
+            ));
+        }
+        if !others.is_empty() {
+            let tools = list(others);
+            notes.push(app.tf("remote_ai.others_line", &[("tools", &tools)]));
+        }
+    }
+    notes.push(app.t("remote_ai.not_available_note").to_string());
+    notes
+}
+
 // ---- status bar -------------------------------------------------------------------------------
 
 /// Status bar while the panel has the keys: the `AI` badge, the session (or the picker) and its
@@ -923,10 +998,14 @@ pub fn render_status(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) {
     let hide = app.key_hint("ai.toggle");
     let (what, folder) = match p.active_session() {
         Some(s) => {
-            let state = ai::exit_code(s).map_or_else(String::new, |c| format!(" [exited {c}]"));
+            let state = if s.tab.status() == vr_term::TermStatus::ConnectionLost {
+                app.t("remote_term.tab_lost").to_string()
+            } else {
+                ai::exit_code(s).map_or_else(String::new, |c| format!(" [exited {c}]"))
+            };
             (
                 format!("{}{state}", p.label(p.active)),
-                crate::git::home_relative(&s.root),
+                folder_text(app, &s.root),
             )
         }
         None => {
@@ -935,9 +1014,9 @@ pub fn render_status(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) {
                 .picker
                 .as_ref()
                 .and_then(|k| match &k.folders {
-                    Some(f) => f.folder().map(|r| crate::git::home_relative(r)),
+                    Some(f) => f.folder().map(|r| folder_text(app, r)),
                     None if k.second.is_none() && picker::asks_folder(app) => None,
-                    None => Some(crate::git::home_relative(&k.folder)),
+                    None => Some(folder_text(app, &k.folder)),
                 })
                 .unwrap_or_default();
             let adding = p.picker.as_ref().is_some_and(|k| k.adding.is_some());
@@ -951,9 +1030,9 @@ pub fn render_status(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) {
             (what.to_string(), folder)
         }
     };
-    let exited = p
-        .active_session()
-        .is_some_and(|s| ai::exit_code(s).is_some());
+    let exited = p.active_session().is_some_and(|s| {
+        ai::exit_code(s).is_some() || s.tab.status() == vr_term::TermStatus::ConnectionLost
+    });
     let pos = (!p.sessions.is_empty()).then(|| format!("{}/{}", p.active + 1, p.tab_count()));
     // `±N f6 · ` leads the right part while the session has changes.
     let changes = crate::ui::ai_changes::badge(app)
