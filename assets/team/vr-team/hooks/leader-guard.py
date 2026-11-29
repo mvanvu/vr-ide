@@ -15,8 +15,12 @@ no monitor agent spawned for over 40 minutes. are left alone. Any error lets the
 Hotfix (UserPromptSubmit): a user prompt naming a hotfix writes a per-session marker; while it stands the leader may change
 project files directly and the Stop watchdog check is skipped. Only the user's prompt sets it (no tool call may touch the
 marker); `hotfix off` / `hotfix done` / `end hotfix`, a typed `/vr-team:dev-team`, or 6 hours without a hotfix prompt end it.
+The marker and the leader cache live in this user's private 0700 directory (XDG_RUNTIME_DIR, else the state dir).
 
-Turned off for one machine by the user with `leader_guard: off` in `.ai-dev-team/local.md`.
+Turned off for one machine by the user with `leader_guard: off` in `.ai-dev-team/local.md`. No tool call may add or change
+a `leader_guard` line, and local.md is changed only with Edit / Write, whose result the guard reads. The monitor checks
+(git only to read, no write into a `.git` path or local.md) run before that switch and before the run root is known, so
+neither a guard turned off nor a call made outside the run root lets a monitor past them.
 """
 import calendar
 import fnmatch
@@ -25,6 +29,7 @@ import mmap
 import os
 import re
 import shlex
+import stat
 import sys
 import tempfile
 import time
@@ -202,17 +207,86 @@ def transcript_loads_skill(path):
     return False
 
 
+def _private_dir():
+    """(fd, path) of this user's private guard directory, or (None, None) when none can be trusted.
+
+    A shared temp dir lets another local user plant or pre-create a marker under a session id they can see, so the
+    files live in a 0700 directory of the user: XDG_RUNTIME_DIR/vr-team, else <state>/vr-team/guard. The leaf is
+    opened without following a link and trusted only when it is owned by this user and closed to others."""
+    bases = []
+    run = os.environ.get('XDG_RUNTIME_DIR') or ''
+    if os.path.isabs(run):
+        bases.append(os.path.join(run, 'vr-team'))
+    state = os.environ.get('XDG_STATE_HOME') or os.path.join(os.path.expanduser('~'), '.local', 'state')
+    if os.path.isabs(state):
+        bases.append(os.path.join(state, 'vr-team', 'guard'))
+    for path in bases:
+        try:
+            os.makedirs(path, mode=0o700, exist_ok=True)
+            fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        except OSError:
+            continue
+        info = os.fstat(fd)
+        if info.st_uid == os.geteuid() and not info.st_mode & 0o077:
+            return fd, path
+        os.close(fd)
+    return None, None
+
+
+def _private_stat(name):
+    """The stat of a regular file `name` of this user in the private directory, else None (links are not read)."""
+    fd, _ = _private_dir()
+    if fd is None:
+        return None
+    try:
+        info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        return info if stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid() else None
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+def _private_write(name, text):
+    """Write `name` in the private directory without following a link; False when that cannot be done."""
+    fd, _ = _private_dir()
+    if fd is None:
+        return False
+    try:
+        out = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600, dir_fd=fd)
+        with os.fdopen(out, 'w') as fh:
+            fh.write(text)
+        return True
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+
+
+def _private_remove(name):
+    fd, _ = _private_dir()
+    if fd is None:
+        return False
+    try:
+        os.unlink(name, dir_fd=fd)
+        return True
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+
+
 def leading_run(data):
     """True when this session loaded the dev-team skill; a positive is cached per session.
 
     The cache name carries a version: files written by the older rule (any mention of the skill) are ignored."""
     session = _session(data)
-    cache = os.path.join(tempfile.gettempdir(), f'ai-dev-team-leader-v2-{session}')
-    if session and os.path.exists(cache):
+    cache = f'ai-dev-team-leader-v2-{session}'
+    if session and _private_stat(cache):
         return True
     found = transcript_loads_skill(data.get('transcript_path') or '')
     if found and session:
-        open(cache, 'w').close()
+        _private_write(cache, '')
     return found
 
 
@@ -234,18 +308,25 @@ MARKER_REASON = (
     "create, change or remove it. Ask the user if a direct edit is needed.")
 
 
-def hotfix_marker(data):
+def _marker_name(data):
     session = _session(data)
-    return os.path.join(tempfile.gettempdir(), HOTFIX_PREFIX + session) if session else None
+    return HOTFIX_PREFIX + session if session else None
+
+
+def hotfix_marker(data):
+    """Path of this session's hotfix marker in the private directory (None without a session or a trusted dir)."""
+    name = _marker_name(data)
+    fd, path = _private_dir()
+    if fd is not None:
+        os.close(fd)
+    return os.path.join(path, name) if name and path else None
 
 
 def hotfix_active(data, now=None):
     """True while the user's hotfix marker for this session stands and is younger than HOTFIX_TTL."""
-    marker = hotfix_marker(data)
-    try:
-        return bool(marker) and (now or time.time()) - os.path.getmtime(marker) < HOTFIX_TTL
-    except OSError:
-        return False
+    name = _marker_name(data)
+    info = _private_stat(name) if name else None
+    return bool(info) and (now or time.time()) - info.st_mtime < HOTFIX_TTL
 
 
 # The harness also delivers agent hand-backs, task notifications and messages from other sessions as prompts;
@@ -259,19 +340,14 @@ def prompt_check(data):
     """UserPromptSubmit: a prompt the user typed that names a hotfix sets (or refreshes) the session's marker; ending
     words or a typed dev-team command clear it; harness-delivered prompts change nothing. Returns 'on', 'off' or
     None."""
-    marker = hotfix_marker(data)
+    name = _marker_name(data)
     prompt = str(data.get('prompt') or '')
-    if not marker or HARNESS_PROMPT.search(prompt.lstrip()):
+    if not name or HARNESS_PROMPT.search(prompt.lstrip()):
         return None
     if HOTFIX_OFF.search(prompt) or DEV_TEAM_PROMPT.search(prompt):
-        if os.path.exists(marker):
-            os.remove(marker)
-            return 'off'
-        return None
+        return 'off' if _private_stat(name) and _private_remove(name) else None
     if HOTFIX_ON.search(prompt):
-        with open(marker, 'w') as fh:
-            fh.write(str(int(time.time())))
-        return 'on'
+        return 'on' if _private_write(name, str(int(time.time()))) else None
     return None
 
 
@@ -280,6 +356,157 @@ def marker_touched(data):
     tool_input = data.get('tool_input') or {}
     text = ' '.join(str(tool_input.get(k) or '') for k in ('command', 'file_path', 'notebook_path'))
     return HOTFIX_PREFIX in text
+
+
+EDIT_TOOLS = ('Edit', 'Write', 'MultiEdit', 'NotebookEdit')
+GUARD_LINE = re.compile(r'^[ \t]*leader_guard\b.*$', re.M)
+GUARD_LINE_REASON = (
+    "vr-team guard: only the user turns the guard off — no tool call adds or changes a `leader_guard` line, and "
+    "`.ai-dev-team/local.md` is changed only with Edit or Write (never a Bash redirect, tee, cp, mv or sed -i), so "
+    "the guard can read the change. Ask the user if the guard is in the way.")
+
+
+def _tool_target(data):
+    tool_input = data.get('tool_input') or {}
+    target = tool_input.get('file_path') or tool_input.get('notebook_path')
+    if not target:
+        return None
+    return os.path.abspath(os.path.join(data.get('cwd') or os.getcwd(), str(target)))
+
+
+def _edited_text(data, current):
+    """The file text an Edit / Write / MultiEdit call would leave, from the current text."""
+    tool_input = data.get('tool_input') or {}
+    tool = data.get('tool_name')
+    if tool == 'Write':
+        return str(tool_input.get('content') or '')
+    edits = tool_input.get('edits') if tool == 'MultiEdit' else [tool_input]
+    text = current
+    for edit in edits or []:
+        if not isinstance(edit, dict):
+            continue
+        old, new = str(edit.get('old_string') or ''), str(edit.get('new_string') or '')
+        text = text.replace(old, new) if edit.get('replace_all') else text.replace(old, new, 1)
+    return text
+
+
+def guard_line_denied(data):
+    """A tool call that would add or change a `leader_guard` line of local.md, or change local.md through Bash,
+    where the result cannot be read. Only the user turns the guard off (like the hotfix marker)."""
+    tool = data.get('tool_name')
+    if tool in EDIT_TOOLS:
+        target = _tool_target(data)
+        if not target or os.path.basename(target) != 'local.md':
+            return False
+        if tool == 'NotebookEdit':
+            return True
+        try:
+            with open(target, encoding='utf-8', errors='replace') as fh:
+                current = fh.read()
+        except OSError:
+            current = ''
+        before = set(GUARD_LINE.findall(current))
+        return bool(set(GUARD_LINE.findall(_edited_text(data, current))) - before)
+    if tool != 'Bash':
+        return False
+    command = (data.get('tool_input') or {}).get('command') or ''
+    targets, unread = bash_write_targets(command)
+    if any(_matches_name(t, 'local.md') for t in targets) or (unread and 'local.md' in command):
+        return True
+    if 'leader_guard' in command:
+        writes = [t for t in targets if t not in ('/dev/null', '/dev/stdout', '/dev/stderr')]
+        return bool(writes or unread or re.search(r"\b(python3?|perl|node|ruby|sh|bash|zsh|eval)\b", command))
+    return False
+
+
+# Bash write targets: a redirect, tee, cp / mv / ln / install / rsync (destination), dd of=, truncate, and the
+# files of an in-place sed / perl.
+COPY_PROGRAMS = ('cp', 'mv', 'ln', 'install', 'rsync')
+
+
+def _matches_name(target, name):
+    base = target.rstrip('/').rsplit('/', 1)[-1]
+    return any(fnmatch.fnmatchcase(name, w) for w in _brace_words(base)) if base else False
+
+
+def _in_place_files(words):
+    """Files an in-place `sed` / `perl` call rewrites (the script itself left out), else []."""
+    base = os.path.basename(words[0])
+    if base == 'sed':
+        return _sed_files(words[1:]) or []
+    if base != 'perl':
+        return []
+    in_place, script, files, i = False, False, [], 1
+    while i < len(words):
+        tok = words[i]
+        if tok.startswith('-') and not tok.startswith('--') and len(tok) > 1:
+            in_place = in_place or 'i' in tok[1:]
+            if tok[-1] in 'eE':
+                script, i = True, i + 1
+        elif not tok.startswith('-'):
+            files.append(tok)
+        i += 1
+    if not in_place:
+        return []
+    return files if script else files[1:]
+
+
+def _line_write_targets(tokens):
+    targets = []
+    for i, tok in enumerate(tokens):
+        if tok and set(tok) <= PUNCT and '>' in tok and i + 1 < len(tokens):
+            nxt = tokens[i + 1]
+            if (nxt and set(nxt) <= PUNCT) or (tok.endswith('&') and re.fullmatch(r"\d+-?|-", nxt)):
+                continue  # `2>&1`, `>&-`: a descriptor, not a file
+            targets.append(nxt)
+    for seg in _segments(tokens):
+        at = _command_at(seg)
+        if at < 0 or at >= len(seg):
+            continue
+        words = seg[at:]
+        base, args = os.path.basename(words[0]), words[1:]
+        plain = [a for a in args if not a.startswith('-')]
+        if base == 'tee':
+            targets += plain
+        elif base in COPY_PROGRAMS:
+            named = [args[j + 1] for j, a in enumerate(args[:-1]) if a in ('-t', '--target-directory')]
+            named += [a.split('=', 1)[1] for a in args if a.startswith('--target-directory=')]
+            targets += named or plain[-1:]
+        elif base == 'dd':
+            targets += [a[3:] for a in args if a.startswith('of=')]
+        elif base == 'truncate':
+            targets += plain
+        else:
+            targets += _in_place_files(words)
+    return targets
+
+
+def bash_write_targets(command, depth=0):
+    """(targets, unread): the files a Bash command writes by the forms above, also inside `$(...)`, backticks and
+    code strings (`bash -c '…'`); `unread` is True when a line cannot be read."""
+    if depth > 6:
+        return [], True
+    command = re.sub(r"\\\r?\n", '', command)
+    flat, bodies = _split_substitutions(_drop_note_heredocs(command))
+    targets, unread = [], False
+    for body in bodies:
+        more, bad = bash_write_targets(body, depth + 1)
+        targets += more
+        unread = unread or bad
+    for line in flat.split('\n'):
+        if not line.strip():
+            continue
+        tokens = _line_tokens(line)
+        if tokens is None:
+            unread = True
+            continue
+        targets += _line_write_targets(tokens)
+        for tok in tokens:
+            if re.search(r"\s", tok):  # code handed to a shell or interpreter as one argument
+                more, bad = bash_write_targets(tok, depth + 1)
+                targets += more
+                unread = unread or bad
+    return targets, unread
 
 
 def inside(path, root):
@@ -566,11 +793,12 @@ CD_REASON = (
 
 
 def cd_denied(data):
-    """A leader `cd` outside a subshell changes the directory the user's commands run in."""
+    """A leader `cd` outside a subshell changes the directory the user's commands run in. A `cd` inside text the
+    command only stores (a printf / echo argument, a note heredoc) is data."""
     command = (data.get('tool_input') or {}).get('command') or ''
     if command.lstrip().startswith('('):
         return False
-    return bool(LEADER_CD.search(command))
+    return bool(LEADER_CD.search(strip_data(command)))
 
 
 def bash_denied(data):
@@ -950,6 +1178,59 @@ def monitor_write_denied(data, root):
     return inside(target, root) and os.path.relpath(target, root).split(os.sep, 1)[0] != '.ai-dev-team'
 
 
+MONITOR_WRITE_REASON = (
+    "vr-team guard (MON-1, SEC-T18): a monitor writes no `.git` path (refs, HEAD, config, a worktree's `.git` file) "
+    "and no `local.md`, by any tool or Bash redirect, tee, cp, mv, ln, dd or in-place sed / perl. Git state moves "
+    "only through `$TEAM_BIN/monitor-integrate.sh`; `leader_guard` and `monitor:` are the user's switches.")
+GIT_REF_NAMES = ('HEAD', 'ORIG_HEAD', 'FETCH_HEAD', 'MERGE_HEAD', 'packed-refs')
+
+
+def _git_state_path(target):
+    """A path into git's own state: a `.git` component (any glob or brace spelling of it), a `refs/heads|tags|
+    remotes` run, or a ref file name such as HEAD; a target that is only a variable cannot be read and counts too."""
+    target = target.strip()
+    if not target or VAR_WORD.fullmatch(target) or target.startswith('__SUBST__'):
+        return True
+    parts = [p for p in target.split('/') if p]
+    for i, part in enumerate(parts):
+        words = _brace_words(part)
+        if any(fnmatch.fnmatchcase('.git', w) for w in words):
+            return True
+        if part == 'refs' and i + 1 < len(parts) and parts[i + 1] in ('heads', 'tags', 'remotes'):
+            return True
+    return bool(parts) and parts[-1] in GIT_REF_NAMES
+
+
+def _monitor_agent(data, active):
+    """A monitor agent the monitor checks cover. Where the guard is not active (no run root found, or the user
+    turned it off) only this plugin's own monitor counts, so the old plugin's monitor is left alone (SEC-T13)."""
+    kind = str(data.get('agent_type') or '')
+    return bool(data.get('agent_id')) and (kind == 'vr-team:monitor' or (active and kind.endswith('monitor')))
+
+
+def monitor_denied(data):
+    """The reason a monitor's call is refused, else None: git other than to read (D105), or a write into a `.git`
+    path or a local.md. Needs no run root; an error inside the check refuses the call."""
+    tool = data.get('tool_name')
+    try:
+        if tool == 'Bash':
+            if monitor_git_denied(data):
+                return MONITOR_GIT_REASON
+            targets, unread = bash_write_targets((data.get('tool_input') or {}).get('command') or '')
+            command = (data.get('tool_input') or {}).get('command') or ''
+            if any(_git_state_path(t) or _matches_name(t, 'local.md') for t in targets):
+                return MONITOR_WRITE_REASON
+            if unread and re.search(r"(?:^|/)\.git\b|local\.md|refs/heads", command):
+                return MONITOR_WRITE_REASON
+        elif tool in EDIT_TOOLS:
+            target = _tool_target(data)
+            if target and (_git_state_path(target) or os.path.basename(target) == 'local.md'):
+                return MONITOR_WRITE_REASON
+    except Exception:
+        return MONITOR_GIT_REASON if tool == 'Bash' else MONITOR_WRITE_REASON
+    return None
+
+
 MONITOR_GIT_REASON = (
     "vr-team guard (MON-5, SEC-T18, D105): a monitor runs git only to read — status, log, show, diff, rev-parse, "
     "ls-files, cat-file, merge-base, for-each-ref, rev-list, ls-tree, show-ref, blame, describe, shortlog, `branch` / "
@@ -1041,7 +1322,8 @@ def _is_integrate(word, command):
         return False
     real = os.path.realpath(os.path.join(TEAM_BIN, 'monitor-integrate.sh'))
     if re.fullmatch(r"\$\{?TEAM_BIN\}?/monitor-integrate\.sh", word):
-        values = re.findall(r"(?<![\w$])TEAM_BIN=(\S+)", command)
+        # the value ends at a blank or a shell operator: `TEAM_BIN=X; …`, `TEAM_BIN=X && …`, `TEAM_BIN=X|…`
+        values = re.findall(r"(?<![\w$])TEAM_BIN=([^\s;&|()<>]*)", command)
         return all(os.path.realpath(v.strip("'\"") + '/monitor-integrate.sh') == real for v in values)
     return not _unread(word) and os.path.realpath(word) == real
 
@@ -1197,8 +1479,23 @@ def _monitor_words_denied(words, command, runs, depth):
         if re.search(r"\s", tok):
             if _monitor_command_denied(tok, depth + 1):
                 return True  # code given as an argument: `bash -c '…'`, `perl -e '…'`, `ssh host '…'`
-        elif GIT_NAME.search(tok):
+        elif _hidden_git(tok):
             return True  # git hidden in a word: `G=git`, `$'git'`, `["git","merge"]`
+    return False
+
+
+def _hidden_git(tok):
+    """True when a word holds git as something the shell or an interpreter can run: a piece of a code string or
+    an assignment value (split at every character that is not part of a path) that reads `git`, or a path whose
+    last part is `git` / `git-<verb>`. A `git` directory inside a path (`/srv/git/p`, `~/git/p`, `/srv/git-repos/p`,
+    `/etc/git.d/x`) is a place, not a program."""
+    for part in re.split(r"[^\w./-]+", tok):
+        if '/' in part:
+            name = part.rstrip('/').rsplit('/', 1)[-1]
+            if name == 'git' or re.fullmatch(r"git-[a-z-]+", name):
+                return True
+        elif GIT_NAME.search(part):
+            return True
     return False
 
 
@@ -1215,7 +1512,8 @@ def _monitor_command_denied(command, depth=0):
             continue
         tokens = _line_tokens(line)
         if tokens is None:
-            if GIT_NAME.search(line) or 'GIT_' in line:
+            # unreadable quoting: judge each blank-separated word with its quotes and escapes taken out
+            if 'GIT_' in line or any(_hidden_git(re.sub(r"[\"'\\]", '', w)) for w in line.split()):
                 return True
             continue
         runs = bool(RUNS_TEXT.search(line))
@@ -1471,8 +1769,10 @@ EVENT = {}
 
 
 def _monitor_bash(data):
-    return (data.get('hook_event_name') == 'PreToolUse' and data.get('tool_name') == 'Bash' and data.get('agent_id')
-            and str(data.get('agent_type') or '').endswith('monitor'))
+    kind = str(data.get('agent_type') or '')
+    return bool(data.get('hook_event_name') == 'PreToolUse' and data.get('agent_id') and (
+        (data.get('tool_name') == 'Bash' and kind.endswith('monitor'))
+        or (data.get('tool_name') in EDIT_TOOLS and kind == 'vr-team:monitor')))
 
 
 def main():
@@ -1489,19 +1789,27 @@ def main():
                 'additionalContext': HOTFIX_NOTE_ON if state == 'on' else HOTFIX_NOTE_OFF}}))
         return
     root = find_run_root(data)
-    if not root or guard_off(root):
-        return
+    active = bool(root) and not guard_off(root)
     agent = bool(data.get('agent_id'))
     tool = data.get('tool_name')
+    # SEC-T18: before the run-root / leader_guard return, so neither a guard switched off nor a call made from
+    # outside the run root lets a monitor move git state or switch the guard off.
+    if _monitor_agent(data, active):
+        reason = monitor_denied(data)
+        if reason:
+            deny(reason)
+            return
+    if not active:
+        return
     if marker_touched(data):
         deny(MARKER_REASON)
+        return
+    if guard_line_denied(data):
+        deny(GUARD_LINE_REASON)
         return
     found = shared_tree_match(data, agent) if tool == 'Bash' else None
     if found:
         deny(shared_reason(found))
-        return
-    if agent and tool == 'Bash' and monitor_git_denied(data):
-        deny(MONITOR_GIT_REASON)
         return
     if tool == 'Bash' and WAIT_LOOP.search((data.get('tool_input') or {}).get('command') or ''):
         deny(WAIT_REASON)

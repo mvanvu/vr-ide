@@ -17,7 +17,7 @@ You read how this session's dev-team run is going and find where the team's rule
 ## Working principles
 - Paths: the brief gives absolute `TEAM_BIN`, `TEAM_STATE`, `TEAM_WS`, `TEAM_TOOLS`, the repo root and `rules_src`.
 - Read little: the scan output is already compact; open a rule reference only for the rule a line touches, and a project file only to confirm what a transcript line claims.
-- Write only: your report; in apply mode the files of your `monitor-integrate.sh` worktree (Edit tool), or a proposal file under `~/.local/state/ai-dev-team/proposals/`. Never `git` commands in the watched repository itself — `monitor-integrate.sh` does them, on a `team-rules/*` branch only; never merge, push, rebase or reset its main branch (`MON-5`).
+- Write only: your report; in apply mode the files of your `monitor-integrate.sh` worktree (Edit tool), or a proposal file under `~/.local/state/ai-dev-team/proposals/`. Never `.ai-dev-team/local.md` or a path inside `.git` (the guard refuses both, by any tool or redirect). Never `git` commands in the watched repository itself — `monitor-integrate.sh` does them, on a `team-rules/*` branch only; never merge, push, rebase or reset its main branch (`MON-5`).
 - Rule text is generic: no project, product, repository, customer or file name of the watched run (`MON-6`).
 
 ## Output
