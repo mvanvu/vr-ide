@@ -1,0 +1,226 @@
+//! The read-only Board view of the AI panel (P2-11, AC-O8, AC-O11): the task board of the
+//! workspace folder, read through the orchestrator store as a viewer (`Access::ReadOnly`: nothing
+//! is written, moved or imported on disk), and the ask notice area.
+//!
+//! The view takes the place of the session grid while it is shown; the tab bar stays, and a
+//! click on it (or Esc) goes back. It is local-only: the place table refuses `team.board` in a
+//! remote window before this code runs (SEC-O13).
+//!
+//! Which board: the store reads `.ai-dev-team/workspace/` (its `TEAM_DIR`; the store has no
+//! `.vr-team/` fallback yet, so a repo with only `.vr-team/` shows "no board"), feature `main`
+//! (`02_tasks.md`).
+//!
+//! Refresh: [`poll`] runs on the UI tick, at most once per [`POLL`], only while the view is
+//! shown. It reloads the viewer's store and redraws when the board changed. The revision alone
+//! cannot tell: a board that exists only as markdown reports revision 0 whatever its text, so
+//! the board itself is compared.
+//!
+//! Ask notice: the store has no pending-question field yet. [`set_ask`] is the hook the P2-7
+//! tools (`ask_user` / `ask_leader`) fill; `None` shows the placeholder line.
+
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use crossterm::event::{KeyCode, KeyEvent, MouseEvent, MouseEventKind as MK};
+
+use crate::app::{App, Focus};
+use crate::orch::board::Board;
+use crate::orch::store::{Access, BoardStore, MAIN_FEATURE};
+
+/// Least time between two reads of the board files.
+pub const POLL: Duration = Duration::from_secs(1);
+/// Longest question text kept (display filtering and truncation happen at draw time).
+const ASK_MAX: usize = 2000;
+
+pub struct BoardTab {
+    pub(crate) repo: PathBuf,
+    store: Option<BoardStore>,
+    /// The last board read; `None` while there is none.
+    pub board: Option<Board>,
+    /// Why there is no board (the store's message), for the empty state.
+    pub error: Option<String>,
+    /// First row drawn.
+    pub scroll: usize,
+    /// Data rows the last frame had room for.
+    pub(crate) page: usize,
+    /// The pending `ask_user` question, as the tools gave it.
+    pub ask: Option<String>,
+    pub(crate) polled: Option<Instant>,
+}
+
+impl BoardTab {
+    /// A view of the board of `repo`, read now.
+    pub fn new(repo: PathBuf) -> BoardTab {
+        let mut tab = BoardTab {
+            repo,
+            store: None,
+            board: None,
+            error: None,
+            scroll: 0,
+            page: 0,
+            ask: None,
+            polled: None,
+        };
+        tab.read();
+        tab
+    }
+
+    /// A view of a board already in hand (tests).
+    #[cfg(test)]
+    pub fn with_board(repo: PathBuf, board: Board) -> BoardTab {
+        BoardTab {
+            repo,
+            store: None,
+            board: Some(board),
+            error: None,
+            scroll: 0,
+            page: 0,
+            ask: None,
+            polled: None,
+        }
+    }
+
+    /// Opens the store when there is none, else reloads it; true when what the view shows changed.
+    fn read(&mut self) -> bool {
+        // place: local-only (the place table refuses `team.board` in a remote window)
+        if self.store.is_none() {
+            match BoardStore::open(&self.repo, MAIN_FEATURE, Access::ReadOnly) {
+                Ok(s) => self.store = Some(s),
+                Err(e) => return self.set(None, Some(unread(&e))),
+            }
+        } else if let Some(s) = &mut self.store
+            && let Err(e) = s.reload()
+        {
+            self.store = None;
+            return self.set(None, Some(unread(&e)));
+        }
+        let board = self.store.as_ref().and_then(|s| s.board().cloned());
+        let error = board.is_none().then(|| NO_BOARD.to_string());
+        self.set(board, error)
+    }
+
+    fn set(&mut self, board: Option<Board>, error: Option<String>) -> bool {
+        if board == self.board && error == self.error {
+            return false;
+        }
+        self.board = board;
+        self.error = error;
+        let rows = self.board.as_ref().map_or(0, |b| b.rows.len());
+        self.scroll = self.scroll.min(rows.saturating_sub(1));
+        true
+    }
+
+    /// Moves the first drawn row by `delta`, within the board.
+    pub(crate) fn scroll_by(&mut self, delta: isize) {
+        let rows = self.board.as_ref().map_or(0, |b| b.rows.len());
+        let max = rows.saturating_sub(self.page.max(1));
+        self.scroll = self.scroll.saturating_add_signed(delta).min(max);
+    }
+}
+
+/// Opens the view (or refreshes the open one) and gives the panel the keys.
+pub fn show(app: &mut App) {
+    let repo = super::start_folder(app);
+    super::reveal(app);
+    match &mut app.ai.board {
+        Some(tab) if tab.repo == repo => {
+            tab.read();
+        }
+        slot => *slot = Some(BoardTab::new(repo)),
+    }
+    app.dirty = true;
+}
+
+pub fn shown(app: &App) -> bool {
+    app.ai.visible && app.ai.board.is_some()
+}
+
+pub fn close(app: &mut App) {
+    app.ai.board = None;
+    app.dirty = true;
+}
+
+/// The ask notice hook for the P2-7 tools: the pending question text, or `None` when answered.
+/// The text is data (SEC-O6): it is cut here and filtered by `ui::safe_text` when drawn.
+pub fn set_ask(app: &mut App, text: Option<&str>) {
+    if let Some(tab) = &mut app.ai.board {
+        tab.ask = text.map(|t| t.chars().take(ASK_MAX).collect());
+        app.dirty = true;
+    }
+}
+
+/// UI tick: re-reads the board while the view is shown. True when it must be redrawn.
+pub fn poll(app: &mut App, now: Instant) -> bool {
+    if !app.ai.visible {
+        return false;
+    }
+    let Some(tab) = &mut app.ai.board else {
+        return false;
+    };
+    if tab.polled.is_some_and(|t| now.duration_since(t) < POLL) {
+        return false;
+    }
+    tab.polled = Some(now);
+    tab.read()
+}
+
+/// Keys while the view is shown: Esc closes it, the arrows, page keys and home / end scroll;
+/// every other key is taken (the session behind it is not typed into).
+pub fn handle_key(app: &mut App, key: &KeyEvent) -> bool {
+    if !shown(app) {
+        return false;
+    }
+    if key.code == KeyCode::Esc {
+        close(app);
+        return true;
+    }
+    if let Some(tab) = &mut app.ai.board {
+        let page = tab.page.max(1) as isize;
+        match key.code {
+            KeyCode::Up => tab.scroll_by(-1),
+            KeyCode::Down => tab.scroll_by(1),
+            KeyCode::PageUp => tab.scroll_by(-page),
+            KeyCode::PageDown => tab.scroll_by(page),
+            KeyCode::Home => tab.scroll_by(isize::MIN / 2),
+            KeyCode::End => tab.scroll_by(isize::MAX / 2),
+            _ => {}
+        }
+    }
+    app.dirty = true;
+    true
+}
+
+/// The mouse over the view: the wheel scrolls, a click on the tab bar closes the view and is
+/// then handled as a tab click (returns false), anything else is taken.
+pub fn handle_mouse(app: &mut App, ev: &MouseEvent) -> bool {
+    if !shown(app) {
+        return false;
+    }
+    if matches!(ev.kind, MK::Down(_)) && ev.row == app.layout.ai.y {
+        close(app);
+        return false;
+    }
+    if let Some(tab) = &mut app.ai.board {
+        match ev.kind {
+            MK::ScrollUp => tab.scroll_by(-3),
+            MK::ScrollDown => tab.scroll_by(3),
+            _ => {}
+        }
+    }
+    if matches!(ev.kind, MK::Down(_)) {
+        app.focus = Focus::Ai;
+    }
+    app.dirty = true;
+    true
+}
+
+/// A repo with no team folder or board is the empty state, not an error.
+fn unread(e: &crate::orch::store::StoreError) -> String {
+    use crate::orch::store::StoreError as E;
+    match e {
+        E::NotADirectory(_) | E::NoBoard => NO_BOARD.to_string(),
+        other => other.to_string(),
+    }
+}
+
+const NO_BOARD: &str = "no board yet";

@@ -290,6 +290,10 @@ pub(crate) fn background_pass(app: &mut App, now: Instant) {
     if crate::ai::picker::sync(app, now) {
         app.dirty = true;
     }
+    // The Board view re-reads its file while shown (P2-11).
+    if crate::ai::board_tab::poll(app, now) {
+        app.dirty = true;
+    }
     // An "AI: Start Team" whose copy check answered starts its session.
     if crate::ai::team_start::poll(app) {
         app.dirty = true;

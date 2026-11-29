@@ -1,0 +1,28 @@
+---
+source: crates/vr-ide/src/ui/tests/orch_board_tests.rs
+expression: t.backend()
+---
+" /home/user/DEV/vr-ide                          │ AI                            "
+" vr-ide v0.1.0                                  │ Team board · rev 0            "
+" Thứ tư 01/01/2025  ÂL 2/12/2024                │ in progress 1  fix 1          "
+"  + AI session   ctrl+f12                       │ No pending question           "
+" CPU                                          — │ ID     Task    Status       R "
+" RAM ░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░ —    — │ P2-1   Board … in progress    "
+" DSK ░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░ —    — │ P2-2   Board … queued         "
+" ctrl+p  Go to file                             │ P2-3   Schedu… queued         "
+" f1      Command palette                        │ P2-4   vr-git… fix (round … 1 "
+" ctrl+e  Explorer                               │ P2-5   Heavy … queued         "
+" ctrl+o  Open file                              │ P2-6   MCP se… queued         "
+" ctrl+`  Terminal                               │ P2-0   Orches… queued         "
+" f12     AI panel                               │ P2-7   Board,… queued         "
+" ctrl+q  Quit                                   │ P2-8a  Task g… queued         "
+"                                                │ P2-8b  Verdic… queued         "
+"                                                │ P2-9   Launch… queued         "
+"                                                │ P2-10  Skill,… queued         "
+"                                                │ P2-11  Board … queued         "
+"                                                │ P2-12a Worker… queued         "
+"                                                │ P2-12b Stream… queued         "
+"                                                │ P2-10b Step B… queued         "
+"                                                │ P2-13  Agent … queued         "
+"                                                │ P2-14  Team-w… queued         "
+" AI  no session                                                        f12 hide "

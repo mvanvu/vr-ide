@@ -1,0 +1,238 @@
+//! The Board view of the AI panel (P2-11): snapshots at 120x40 and 80x24 in both themes from the
+//! P2 fixture board, hostile cells, state counts, refresh on a changed file, keys, and the
+//! local-only command. Every test name starts with `orch_board`.
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
+
+use super::*;
+use crate::ai::board_tab::{self, BoardTab};
+use crate::app::Focus;
+use crate::app_tests::test_app;
+use crate::orch::board::{Board, Row, Status};
+use crate::orch::board_md;
+
+const FIXTURE: &str = include_str!("../../orch/testdata/02_tasks-p2.md");
+const ROOT: &str = "/home/user/DEV/vr-ide";
+
+fn fixture() -> Board {
+    board_md::parse(FIXTURE).expect("fixture parses")
+}
+
+fn app_with(board: Board, theme: &str) -> App {
+    let (mut app, _) = test_app(Path::new(ROOT));
+    app.settings.theme = theme.into();
+    app.ai.board = Some(BoardTab::with_board(PathBuf::from(ROOT), board));
+    app.ai.visible = true;
+    app.focus = Focus::Ai;
+    app
+}
+
+fn screen(app: &mut App, w: u16, h: u16) -> Terminal<TestBackend> {
+    let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+    t.draw(|f| render(f, app)).unwrap();
+    t
+}
+
+fn text(t: &Terminal<TestBackend>) -> String {
+    let buf = t.backend().buffer();
+    (0..buf.area.height)
+        .map(|y| {
+            (0..buf.area.width)
+                .map(|x| buf[(x, y)].symbol().to_string())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn orch_board_snapshots_both_themes_and_sizes() {
+    for theme in ["dark", "light"] {
+        let mut app = app_with(fixture(), theme);
+        for (w, h) in [(120, 40), (80, 24)] {
+            let t = screen(&mut app, w, h);
+            insta::assert_snapshot!(format!("orch_board_{theme}_{w}x{h}"), t.backend());
+        }
+    }
+}
+
+#[test]
+fn orch_board_state_counts_match_the_rows() {
+    let board = fixture();
+    let (by_state, unknown) = crate::ui::orch_board::counts(&board.rows);
+    let total: usize = by_state.iter().map(|(_, n)| n).sum::<usize>() + unknown;
+    assert_eq!(total, board.rows.len());
+    let queued = board
+        .rows
+        .iter()
+        .filter(|r| r.status_kind() == Some(Status::Queued))
+        .count();
+    assert_eq!(
+        by_state
+            .iter()
+            .find(|(s, _)| *s == Status::Queued)
+            .map_or(0, |(_, n)| *n),
+        queued
+    );
+    let mut app = app_with(board, "dark");
+    let shown = text(&screen(&mut app, 120, 40));
+    assert!(shown.contains(&format!("queued {queued}")), "{shown}");
+}
+
+fn hostile() -> Board {
+    let mut b = fixture();
+    b.rows.truncate(2);
+    b.rows.push(Row {
+        id: "X1".into(),
+        task: "\u{202e}rtl \x1b[2J\x07\x1b]52;c;ZXZpbA==".into(),
+        owner: "\x1b[31mfe".into(),
+        status: "done\x1b[0m".into(),
+        rounds: 1,
+        ..Row::default()
+    });
+    b
+}
+
+#[test]
+fn orch_board_hostile_cells_render_escaped() {
+    let mut app = app_with(hostile(), "dark");
+    if let Some(t) = &mut app.ai.board {
+        t.ask = Some("run \x1b[2J now\n\u{9b}31m".into());
+    }
+    let t = screen(&mut app, 120, 40);
+    let shown = text(&t);
+    for c in ['\x1b', '\x07', '\u{202e}', '\u{9b}'] {
+        assert!(!shown.contains(c), "raw {c:?} reached the screen");
+    }
+    assert!(shown.contains("^[[2J"), "{shown}");
+    assert!(shown.contains("<U+202E>"), "{shown}");
+}
+
+#[test]
+fn orch_board_long_task_is_truncated_not_wrapped() {
+    let mut b = fixture();
+    b.rows.truncate(1);
+    b.rows[0].task = "word ".repeat(80);
+    let mut app = app_with(b, "dark");
+    let t = screen(&mut app, 80, 24);
+    assert!(text(&t).contains('…'));
+}
+
+#[test]
+fn orch_board_ask_notice_shows_the_question_or_the_placeholder() {
+    let mut app = app_with(fixture(), "dark");
+    assert!(text(&screen(&mut app, 120, 40)).contains("No pending question"));
+    board_tab::set_ask(&mut app, Some("Which account should P2-12a use?"));
+    assert!(text(&screen(&mut app, 120, 40)).contains("? Which account should P2-12a use?"));
+    board_tab::set_ask(&mut app, None);
+    assert!(text(&screen(&mut app, 120, 40)).contains("No pending question"));
+}
+
+#[test]
+fn orch_board_scroll_keys_and_esc() {
+    let mut app = app_with(fixture(), "dark");
+    screen(&mut app, 80, 12);
+    let key =
+        |app: &mut App, code| board_tab::handle_key(app, &KeyEvent::new(code, KeyModifiers::NONE));
+    assert!(key(&mut app, KeyCode::Down));
+    assert_eq!(app.ai.board.as_ref().unwrap().scroll, 1);
+    assert!(key(&mut app, KeyCode::End));
+    let last = app.ai.board.as_ref().unwrap().scroll;
+    assert!(last > 1);
+    assert!(key(&mut app, KeyCode::Down));
+    assert_eq!(
+        app.ai.board.as_ref().unwrap().scroll,
+        last,
+        "stops at the end"
+    );
+    assert!(key(&mut app, KeyCode::Home));
+    assert_eq!(app.ai.board.as_ref().unwrap().scroll, 0);
+    // Any other key is taken, never typed into the session behind.
+    assert!(key(&mut app, KeyCode::Char('x')));
+    assert!(key(&mut app, KeyCode::Esc));
+    assert!(app.ai.board.is_none());
+    assert!(!key(&mut app, KeyCode::Char('x')));
+}
+
+fn repo_with_board(md: &str) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join(".ai-dev-team/workspace");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(ws.join("02_tasks.md"), md).unwrap();
+    dir
+}
+
+const SMALL: &str = "# Board\n\n| ID | Task | Owner | Status | Rounds |\n|---|---|---|---|---|\n| A1 | first | fe | queued | 0 |\n";
+
+#[test]
+fn orch_board_reads_the_store_and_refreshes_when_the_file_changes() {
+    let dir = repo_with_board(SMALL);
+    let (mut app, _) = test_app(dir.path());
+    app.ai.visible = true;
+    board_tab::show(&mut app);
+    let rows = |app: &App| {
+        app.ai
+            .board
+            .as_ref()
+            .unwrap()
+            .board
+            .as_ref()
+            .map(|b| b.rows.len())
+    };
+    assert_eq!(rows(&app), Some(1));
+    // Not re-read inside the poll interval; re-read after it, and only a change redraws.
+    let md = dir.path().join(".ai-dev-team/workspace/02_tasks.md");
+    std::fs::write(&md, format!("{SMALL}| A2 | second | fe | done | 1 |\n")).unwrap();
+    let t0 = Instant::now();
+    assert!(board_tab::poll(&mut app, t0));
+    assert_eq!(rows(&app), Some(2));
+    std::fs::write(&md, format!("{SMALL}| A2 | second | fe | review | 1 |\n")).unwrap();
+    assert!(!board_tab::poll(&mut app, t0 + Duration::from_millis(200)));
+    assert_eq!(rows(&app), Some(2));
+    app.dirty = false;
+    assert!(board_tab::poll(&mut app, t0 + Duration::from_secs(2)));
+    let status = app.ai.board.as_ref().unwrap().board.as_ref().unwrap().rows[1]
+        .status
+        .clone();
+    assert_eq!(status, "review");
+    // Unchanged file: no redraw.
+    assert!(!board_tab::poll(&mut app, t0 + Duration::from_secs(4)));
+}
+
+#[test]
+fn orch_board_missing_board_shows_the_empty_state_and_writes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, _) = test_app(dir.path());
+    app.ai.visible = true;
+    board_tab::show(&mut app);
+    let t = screen(&mut app, 80, 24);
+    assert!(text(&t).contains("No task board found"), "{}", text(&t));
+    assert!(std::fs::read_dir(dir.path()).unwrap().next().is_none());
+}
+
+#[test]
+fn orch_board_command_opens_the_view_in_a_local_window() {
+    let dir = repo_with_board(SMALL);
+    let (mut app, _) = test_app(dir.path());
+    assert!(crate::commands::find("team.board").is_some());
+    assert!(app.run_command("team.board", crate::commands::CmdArgs::None));
+    assert!(app.ai.visible);
+    assert_eq!(app.focus, Focus::Ai);
+    let t = screen(&mut app, 80, 24);
+    assert!(text(&t).contains("first"), "{}", text(&t));
+    assert!(text(&t).contains("Team board"));
+}
+
+#[test]
+fn orch_board_columns_drop_the_owner_when_narrow() {
+    let rows = fixture().rows;
+    assert!(crate::ui::orch_board::columns(&rows, 120).owner > 0);
+    let narrow = crate::ui::orch_board::columns(&rows, 40);
+    assert_eq!(narrow.owner, 0);
+    assert!(narrow.task >= 12);
+}

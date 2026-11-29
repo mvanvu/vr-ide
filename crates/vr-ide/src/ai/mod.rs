@@ -6,6 +6,7 @@
 
 pub mod accounts;
 pub mod attention;
+pub mod board_tab;
 pub mod changes;
 #[cfg(test)]
 mod changes_tests;
@@ -322,6 +323,8 @@ pub struct AiPanel {
     pub(crate) state_writes: limits::Writes,
     /// Report reads so far (SEC-39 test seam).
     pub usage_reads: u64,
+    /// The read-only team board shown in place of the session (P2-11).
+    pub board: Option<board_tab::BoardTab>,
     /// The open right-click menu of a tab (AC-12).
     pub menu: Option<tab_menu::Menu>,
     /// Each account's last report with usage windows this run, by [`limits::state_key`]: what
@@ -382,6 +385,7 @@ impl AiPanel {
             history_warned: Default::default(),
             state_writes: Default::default(),
             usage_reads: 0,
+            board: None,
             menu: None,
             account_usage: Default::default(),
             pending_add: None,
@@ -1928,6 +1932,9 @@ pub fn handle_key(app: &mut App, key: &KeyEvent) -> bool {
         app.run_command(&cmd, CmdArgs::None);
         return true;
     }
+    if board_tab::handle_key(app, key) {
+        return true;
+    }
     if app.ai.picker_active() {
         picker_key(app, key);
         return true;
@@ -2111,6 +2118,9 @@ pub fn handle_mouse(app: &mut App, ev: &MouseEvent) -> bool {
             MK::Up(MB::Left) => app.ai.resizing = false,
             _ => {}
         }
+        return true;
+    }
+    if board_tab::handle_mouse(app, ev) {
         return true;
     }
     let area = app.layout.ai;
