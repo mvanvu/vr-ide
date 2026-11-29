@@ -18,6 +18,8 @@ use crate::i18n::{self, Lang};
 use crate::monitor::{HISTORY, MemInfo, Monitor, Ring};
 use crate::theme::Theme;
 
+#[path = "welcome_accounts.rs"]
+pub(super) mod accounts;
 #[path = "welcome_calendar.rs"]
 mod calendar;
 
@@ -831,6 +833,12 @@ fn columns(
     // The month grid and the day's page go under the left column's last block when that has the
     // rows (D91); else a week strip goes under the monitor on the right.
     let page = calendar::left_bottom(&mut left, left_end, app.lang(), p);
+    let (accounts, now) = accounts::rows(app);
+    let zone = crate::ai::limits::Zone::local();
+    if !page {
+        // The week strip is on the right: the accounts take what the left column has left.
+        accounts::draw(&mut left, left_end, &accounts, app.lang(), now, zone, p);
+    }
     let rx = divider + 2;
     let width = area.width.saturating_sub(rx + 2).min(64);
     let mut right = Pen {
@@ -840,7 +848,11 @@ fn columns(
         top: area.y + 1,
         bottom,
     };
-    right_column(&mut right, app, p, mode, !page);
+    let end = right_column(&mut right, app, p, mode, !page);
+    if page {
+        // The calendar took the left bottom: the accounts go under the monitor, after a blank row.
+        accounts::draw(&mut right, end + 1, &accounts, app.lang(), now, zone, p);
+    }
     hits
 }
 
@@ -952,7 +964,8 @@ fn section_rule(pen: &mut Pen, row: u16, app: &App, label: &str, hidden: usize, 
     }
 }
 
-fn right_column(pen: &mut Pen, app: &App, p: &Palette, mode: Mode, strip: bool) {
+/// Draws the right column; returns the row after its last line.
+fn right_column(pen: &mut Pen, app: &App, p: &Palette, mode: Mode, strip: bool) -> u16 {
     pen.rule(0, app.t("welcome.section_system"), p.head, p.line);
     let m = &app.monitor;
     if !m.supported() {
@@ -961,7 +974,7 @@ fn right_column(pen: &mut Pen, app: &App, p: &Palette, mode: Mode, strip: bool) 
         if strip {
             calendar::strip(pen, 3, app.lang(), p);
         }
-        return;
+        return 3;
     }
     let r = &m.reading;
     let mem_w = mem_widths(&r.mem);
@@ -1071,6 +1084,7 @@ fn right_column(pen: &mut Pen, app: &App, p: &Palette, mode: Mode, strip: bool) 
     if strip {
         calendar::strip(pen, row + 2, app.lang(), p);
     }
+    row + 2
 }
 
 /// CPU history as stacked blocks, one column per sample, newest at the right.

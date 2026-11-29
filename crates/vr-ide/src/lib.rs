@@ -119,3 +119,6 @@ mod window_frontend_tests;
 mod workspace_tests;
 #[cfg(test)]
 mod workspace_ui_tests;
+
+#[cfg(test)]
+mod remote_setting_tests;
