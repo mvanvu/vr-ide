@@ -142,30 +142,44 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &mut App, theme: &Theme) {
     let mut x = area.x + 1;
     let y = area.y + 1;
     let state = state_text(app, v.state);
-    seg(
-        buf,
-        &mut x,
-        y,
+    let task = clean(&v.task_id, 32);
+    let role = clean(v.role, 32);
+    // Full line with labels when it fits; else the task ID, state and role without labels, the
+    // least useful (role, then labels) dropped first so the task ID always shows.
+    let labels = [
         app.t("orch_agent.state"),
-        state,
-        state_style(v.state, theme),
-    );
-    seg(
-        buf,
-        &mut x,
-        y,
         app.t("orch_agent.role"),
-        &clean(v.role, 32),
-        base,
-    );
-    seg(
-        buf,
-        &mut x,
-        y,
         app.t("orch_agent.task"),
-        &clean(&v.task_id, 32),
-        base,
-    );
+    ];
+    let full_w: usize = labels.iter().map(|l| l.chars().count() + 1).sum::<usize>()
+        + state.chars().count()
+        + role.chars().count()
+        + task.chars().count()
+        + 4;
+    if full_w < w {
+        seg(
+            buf,
+            &mut x,
+            y,
+            labels[0],
+            state,
+            state_style(v.state, theme),
+        );
+        seg(buf, &mut x, y, labels[1], &role, base);
+        seg(buf, &mut x, y, labels[2], &task, base);
+    } else {
+        put(buf, y, x, &task, base.add_modifier(Modifier::BOLD));
+        x += task.chars().count() as u16 + 1;
+        put(
+            buf,
+            y,
+            x,
+            state,
+            state_style(v.state, theme).add_modifier(Modifier::BOLD),
+        );
+        x += state.chars().count() as u16 + 1;
+        put(buf, y, x, &role, theme.dim);
+    }
     if !v.model.is_empty() {
         let mut x = area.x + 1;
         seg(
@@ -226,7 +240,15 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &mut App, theme: &Theme) {
         );
     }
     if area.height >= 5 {
-        let text = footer(app, v.cost_usd, v.usage, v.turns);
+        let mut text = footer(app, v.cost_usd, v.usage, v.turns);
+        if text.chars().count() + 2 > w
+            && let (Some(c), Some(u)) = (v.cost_usd, v.usage)
+        {
+            text = format!(
+                "${c:.4} · {}/{} · {}",
+                u.input_tokens, u.output_tokens, v.turns
+            );
+        }
         put(buf, foot_y, area.x + 1, &text, theme.dim);
     }
 }

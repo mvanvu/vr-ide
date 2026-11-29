@@ -1038,6 +1038,7 @@ k_error = "error"
 k_other = "event"
 no_events = "No events yet"
 footer = "cost ${cost} · in {input} out {output} · {turns} turns"
+no_agent_row = "No agent is running for these tasks"
 no_usage = "No usage reported yet"
 
 # P2-9: a team leader without the native team tools (own section; keep other tasks' keys out).

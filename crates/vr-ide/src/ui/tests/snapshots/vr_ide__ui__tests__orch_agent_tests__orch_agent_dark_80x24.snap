@@ -4,7 +4,7 @@ expression: t.backend()
 ---
 " /home/user/DEV/vr-ide                          │ AI                            "
 " vr-ide v0.1.0                                  │ Agent 1/1                     "
-" Thứ tư 01/01/2025  ÂL 2/12/2024                │ state done  role developer  t…"
+" Thứ tư 01/01/2025  ÂL 2/12/2024                │ P2-13 done developer          "
 "  + AI session   ctrl+f12                       │ model claude-opus-4-1-20250805"
 " CPU                                          — │ event  init claude-opus-4-1-2…"
 " RAM ░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░ —    — │ event  (thinking)             "
@@ -24,5 +24,5 @@ expression: t.backend()
 "                                                │                               "
 "                                                │                               "
 "                                                │                               "
-"                                                │ cost $0.1093 · in 4200 out 95…"
+"                                                │ $0.1093 · 4200/950 · 5        "
 " AI  no session                                                        f12 hide "

@@ -242,7 +242,10 @@ pub fn handle_key(app: &mut App, key: &KeyEvent) -> bool {
         return true;
     }
     if key.code == KeyCode::Enter {
-        super::agent_tab::open_from_board(app);
+        if !super::agent_tab::open_from_board(app) {
+            let note = app.t("orch_agent.no_agent_row");
+            app.info(note);
+        }
         app.dirty = true;
         return true;
     }

@@ -225,6 +225,26 @@ fn orch_agent_enter_without_an_agent_changes_nothing() {
     app.ai.board.as_mut().unwrap().agent = None;
     assert!(key(&mut app, KeyCode::Enter));
     assert!(app.ai.board.as_ref().unwrap().agent.is_none());
+    assert!(
+        app.notices
+            .iter()
+            .any(|n| n.text.contains("No agent is running")),
+        "one short notice"
+    );
+}
+
+#[test]
+fn orch_agent_narrow_header_keeps_the_task_id() {
+    let mut app = app_with(
+        vec![view(
+            "agent-1",
+            "P2-13",
+            "normal.jsonl",
+            AgentState::Running,
+        )],
+        "dark",
+    );
+    assert!(text(&screen(&mut app, 80, 24)).contains("P2-13"));
 }
 
 #[test]

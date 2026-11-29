@@ -1034,6 +1034,7 @@ k_error = "lỗi"
 k_other = "sự kiện"
 no_events = "Chưa có sự kiện nào"
 footer = "chi phí ${cost} · vào {input} ra {output} · {turns} lượt"
+no_agent_row = "Không có agent nào đang chạy cho các tác vụ này"
 no_usage = "Chưa có thông tin sử dụng"
 
 # P2-9: a team leader without the native team tools (own section; keep other tasks' keys out).
