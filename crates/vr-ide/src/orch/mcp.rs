@@ -980,17 +980,29 @@ pub fn bridge(
     let mut write_half = stream.try_clone()?;
     stream.set_read_timeout(Some(AUTH_TIMEOUT + Duration::from_secs(1)))?;
     let mut reader = BufReader::new(stream);
-    mcp_proto::write_frame(&mut write_half, &json!({ AUTH_KEY: token.hex() }))?;
-    let reply = mcp_proto::read_frame(&mut reader)
-        .map_err(|e| BridgeError::Io(io::Error::other(e.to_string())))?
-        .and_then(|f| serde_json::from_slice::<Value>(&f).ok());
-    if reply
+    // The server refuses a peer outside every session's tree before reading its line and
+    // closes at once, so this write can fail with EPIPE while the refusal already waits in
+    // the socket: read the answer before reporting a failed write.
+    let sent = mcp_proto::write_frame(&mut write_half, &json!({ AUTH_KEY: token.hex() }));
+    let reply = match mcp_proto::read_frame(&mut reader) {
+        Ok(frame) => frame.and_then(|f| serde_json::from_slice::<Value>(&f).ok()),
+        Err(e) => {
+            sent?;
+            return Err(BridgeError::Io(io::Error::other(e.to_string())));
+        }
+    };
+    let answer = reply
         .as_ref()
         .and_then(|v| v.get(AUTH_KEY))
-        .and_then(Value::as_str)
-        != Some("ok")
-    {
-        return Err(BridgeError::Refused);
+        .and_then(Value::as_str);
+    match answer {
+        Some("ok") => sent?,
+        Some(_) => return Err(BridgeError::Refused),
+        // Closed without an answer: a failed write is the better report.
+        None => {
+            sent?;
+            return Err(BridgeError::Refused);
+        }
     }
     reader.get_ref().set_read_timeout(None)?;
     thread::Builder::new()
