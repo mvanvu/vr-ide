@@ -34,9 +34,13 @@ struct Client {
 
 impl Client {
     fn start() -> Client {
+        Client::start_with(ServeOptions::default())
+    }
+
+    fn start_with(opts: ServeOptions) -> Client {
         let (sr, mut cw) = std::io::pipe().expect("pipe");
         let (mut cr, sw) = std::io::pipe().expect("pipe");
-        let server = thread::spawn(move || vr_server::serve(sr, sw, ServeOptions::default()));
+        let server = thread::spawn(move || vr_server::serve(sr, sw, opts));
         let nonce = Nonce::from_bytes(*b"0123456789abcdef");
         cw.write_all(&start_line(&nonce)).expect("start line");
         let mut m = [0u8; MARKER_LEN];
@@ -910,6 +914,131 @@ fn hold_dir_lock(dir: &Path) -> rustix::fd::OwnedFd {
     held
 }
 
+// --- the helper's exit waits for running saves (R30-F1) ----------------------------------------
+//
+// `main` exits the process as soon as `serve` returns, which kills every handler thread on the
+// spot. These tests look at the disk right after `serve` returned, without waiting.
+
+#[test]
+fn fs_write_cut_before_end_leaves_no_temp_once_serve_returns() {
+    for _ in 0..5 {
+        let fx = fixture();
+        let p = fx.ws.join("a.txt");
+        touch(&p, b"original");
+        let mut c = Client::start();
+        let root = c.open_root(&fx.ws);
+        let t = c.token(root, "a.txt");
+        let bytes = vec![b'n'; 300_000];
+        let s = save(root, "a.txt", Expect::Token(t), &bytes);
+        c.begin_write(&s, &bytes[..150_000]);
+        wait_for("the temp file", || temps(&fx.ws).len() == 1);
+        c.cut();
+        assert_eq!(temps(&fx.ws), Vec::<PathBuf>::new(), "temp left at exit");
+        assert_eq!(fs::read(&p).expect("read"), b"original");
+    }
+}
+
+#[test]
+fn fs_write_shutdown_before_end_leaves_no_temp_once_serve_returns() {
+    let fx = fixture();
+    let p = fx.ws.join("a.txt");
+    touch(&p, b"original");
+    let mut c = Client::start();
+    let root = c.open_root(&fx.ws);
+    let t = c.token(root, "a.txt");
+    let bytes = vec![b'n'; 300_000];
+    let s = save(root, "a.txt", Expect::Token(t), &bytes);
+    let id = c.begin_write(&s, &bytes[..150_000]);
+    wait_for("the temp file", || temps(&fx.ws).len() == 1);
+    // The cancelled save answers first; the Shutdown answer follows.
+    c.send(ClientMsg::Req {
+        stream: id + 1,
+        req: Request::Shutdown,
+    });
+    let h = c.server.take().expect("server");
+    assert_eq!(h.join().expect("serve"), End::Shutdown);
+    assert_eq!(temps(&fx.ws), Vec::<PathBuf>::new(), "temp left at exit");
+    assert_eq!(fs::read(&p).expect("read"), b"original");
+}
+
+#[test]
+fn fs_write_cut_after_end_completes_the_save_waiting_for_the_lock() {
+    let fx = fixture();
+    let p = fx.ws.join("a.txt");
+    touch(&p, b"original");
+    let mut c = Client::start();
+    let root = c.open_root(&fx.ws);
+    let t = c.token(root, "a.txt");
+    // The lock keeps the save in its handler past the cut, as a slow disk would.
+    let held = hold_dir_lock(&fx.ws);
+    let s = save(root, "a.txt", Expect::Token(t), b"saved after the cut");
+    let id = c.begin_write(&s, b"saved after the cut");
+    c.send(ClientMsg::End { stream: id });
+    let unlock = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(300));
+        rustix::fs::flock(&held, FlockOperation::Unlock).expect("unlock");
+    });
+    c.cut();
+    assert_eq!(
+        fs::read(&p).expect("read"),
+        b"saved after the cut",
+        "the save completed before exit"
+    );
+    assert_eq!(temps(&fx.ws), Vec::<PathBuf>::new(), "temp left at exit");
+    unlock.join().expect("unlock");
+}
+
+#[test]
+fn fs_write_exit_waits_for_a_stuck_save_only_up_to_the_bound() {
+    let fx = fixture();
+    let p = fx.ws.join("a.txt");
+    touch(&p, b"original");
+    let bound = Duration::from_millis(400);
+    let mut c = Client::start_with(ServeOptions {
+        write_wait: bound,
+        ..ServeOptions::default()
+    });
+    let root = c.open_root(&fx.ws);
+    let t = c.token(root, "a.txt");
+    let held = hold_dir_lock(&fx.ws);
+    let s = save(root, "a.txt", Expect::Token(t), b"late");
+    let id = c.begin_write(&s, b"late");
+    // Past End the cut leaves the save running; it waits for the folder lock to make its temp.
+    c.send(ClientMsg::End { stream: id });
+    let start = Instant::now();
+    c.cut();
+    let took = start.elapsed();
+    assert!(took >= bound, "returned before the bound: {took:?}");
+    assert!(
+        took < bound + Duration::from_secs(3),
+        "waited past the bound: {took:?}"
+    );
+    assert_eq!(fs::read(&p).expect("read"), b"original", "still waiting");
+    // The save is still running in this process; it lands once the lock goes.
+    drop(held);
+    wait_for("the save to land", || {
+        fs::read(&p).is_ok_and(|b| b == b"late")
+    });
+    wait_for("no temp left", || temps(&fx.ws).is_empty());
+}
+
+#[test]
+fn fs_write_exit_without_a_save_does_not_wait() {
+    let fx = fixture();
+    let mut c = Client::start_with(ServeOptions {
+        grace: Duration::ZERO,
+        ..ServeOptions::default()
+    });
+    c.open_root(&fx.ws);
+    let start = Instant::now();
+    c.cut();
+    assert!(
+        start.elapsed() < Duration::from_millis(500),
+        "{:?}",
+        start.elapsed()
+    );
+}
+
 #[test]
 fn fs_write_client_cancel_before_end_discards_the_save_and_its_temp() {
     let fx = fixture();
@@ -968,26 +1097,6 @@ fn fs_write_client_cancel_after_end_answers_what_is_on_disk() {
     // A Cancel after the answer is a late frame: ignored, the connection goes on.
     c.send(ClientMsg::Cancel { stream: id });
     assert_eq!(c.token(root, "a.txt"), t);
-}
-
-#[test]
-fn fs_write_cut_after_end_completes_the_save_waiting_for_the_lock() {
-    let fx = fixture();
-    let p = fx.ws.join("a.txt");
-    touch(&p, b"original");
-    let mut c = Client::start();
-    let root = c.open_root(&fx.ws);
-    let t = c.token(root, "a.txt");
-    let held = hold_dir_lock(&fx.ws);
-    let s = save(root, "a.txt", Expect::Token(t), b"saved after the cut");
-    let id = c.begin_write(&s, b"saved after the cut");
-    c.send(ClientMsg::End { stream: id });
-    c.cut();
-    rustix::fs::flock(&held, FlockOperation::Unlock).expect("unlock");
-    wait_for("the save to land", || {
-        fs::read(&p).is_ok_and(|b| b == b"saved after the cut")
-    });
-    wait_for("no temp left", || temps(&fx.ws).is_empty());
 }
 
 #[test]
