@@ -1026,8 +1026,32 @@ fn remote_file_rename_then_save_on_a_slow_link_saves_the_new_name() {
     assert!(!fx.remote.join("a.txt").exists(), "{}", notices(&app));
     assert_eq!(app.docs.len(), 1);
     assert_eq!(app.docs[0].path.as_deref(), Some(b.as_path()));
-    // RemoteFs knows no version of b.txt yet (its rename does not carry the old name's), so
-    // the save asks before it writes over the server's b.txt; Keep mine then writes it.
+    // The rename carried a.txt's server version to b.txt, so the save is no conflict.
+    assert!(app.dialog.is_none(), "{}", notices(&app));
+    assert_eq!(fs::read(fx.remote.join("b.txt")).unwrap(), b"a\nb\n");
+    assert!(!app.docs[0].is_modified());
+}
+
+/// Rename, then the server's file changes, then ctrl+s: the carried version no longer matches,
+/// so the save asks and writes nothing until the answer (SEC-R14).
+#[test]
+fn remote_file_rename_then_a_server_change_then_save_asks() {
+    let (mut app, fx) = window(&[], &[("a.txt", b"a\n")]);
+    let a = fx.local.join("a.txt");
+    let b = fx.local.join("b.txt");
+    open(&mut app, &a);
+    append(&mut app, "b\n");
+    let r = crate::commands::explorer::rename_in(&mut app, &fx.local.clone(), &a, "b.txt");
+    assert_eq!(r, Ok(Some(b.clone())));
+    assert!(settle(&mut app, 10, |a| crate::place_jobs::pending(a) == 0));
+    assert_eq!(app.docs[0].path.as_deref(), Some(b.as_path()));
+    fs::write(fx.remote.join("b.txt"), "theirs\n").unwrap();
+    app.run_command("file.save", CmdArgs::None);
+    assert!(
+        settle(&mut app, 10, |a| a.dialog.is_some()),
+        "{}",
+        notices(&app)
+    );
     assert!(
         matches!(
             app.dialog.as_ref().map(|d| &d.action),
@@ -1036,13 +1060,7 @@ fn remote_file_rename_then_save_on_a_slow_link_saves_the_new_name() {
         "{}",
         notices(&app)
     );
-    assert_eq!(fs::read(fx.remote.join("b.txt")).unwrap(), b"a\n");
-    answer(&mut app, Outcome::Chosen(0));
-    assert!(settle(&mut app, 10, |a| crate::place_jobs::pending(a) == 0));
-    assert!(app.dialog.is_none(), "{}", notices(&app));
-    assert!(!fx.remote.join("a.txt").exists(), "{}", notices(&app));
-    assert_eq!(fs::read(fx.remote.join("b.txt")).unwrap(), b"a\nb\n");
-    assert!(!app.docs[0].is_modified());
+    assert_eq!(fs::read(fx.remote.join("b.txt")).unwrap(), b"theirs\n");
 }
 
 /// Move and copy wait for a save of the moved or copied file: the moved file and the copy hold

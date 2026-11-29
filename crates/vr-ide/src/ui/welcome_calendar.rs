@@ -154,10 +154,20 @@ fn pair(left: CalLine, right: (String, Style), w: u16) -> Vec<CalLine> {
     }
 }
 
+/// Cells the label column of a list row takes, so Giờ tốt, Nên and Kiêng start their values at one
+/// x instead of three.
+const LIST_GUTTER: u16 = 9;
+
+/// `label` padded with spaces to the list gutter (two spaces at least).
+fn gutter(label: &str) -> String {
+    let pad = LIST_GUTTER.max(text_width(label) + 2) - text_width(label);
+    format!("{label}{}", " ".repeat(usize::from(pad)))
+}
+
 /// `label  a, b, c` wrapped at `w`, later rows under the first item.
 fn wrap_list(label: &str, items: &[String], sep: &str, w: u16, p: &Palette) -> Vec<CalLine> {
-    let indent = text_width(label) + 2;
-    let mut lines = vec![CalLine::of(&[(label, p.dim), ("  ", p.dim)])];
+    let indent = LIST_GUTTER.max(text_width(label) + 2);
+    let mut lines = vec![CalLine::of(&[(&gutter(label), p.dim)])];
     let mut x = indent;
     for (i, item) in items.iter().enumerate() {
         let last = i + 1 == items.len();
@@ -182,7 +192,7 @@ fn wrap_list(label: &str, items: &[String], sep: &str, w: u16, p: &Palette) -> V
 
 /// `label  a, b, …` on one row: the whole items that fit `w`, a `…` when some are left out.
 fn cut_list(label: &str, items: &[String], w: u16, p: &Palette) -> Vec<CalLine> {
-    let mut line = CalLine::of(&[(label, p.dim), ("  ", p.dim)]);
+    let mut line = CalLine::of(&[(&gutter(label), p.dim)]);
     let mut shown = Vec::new();
     for (i, item) in items.iter().enumerate() {
         let rest = i + 1 < items.len();
@@ -308,8 +318,10 @@ fn chosen_lines(items: Vec<CalItem>, chosen: Vec<Option<usize>>) -> Vec<CalLine>
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Shape {
-    /// Under a month grid and the day's page: those already show the date and can chi.
+    /// Under a month grid and a 7-row page (six-week month): the page ends with the spirit.
     Page,
+    /// Under a month grid and a 6-row page (four or five weeks): the spirit is on the tiết row.
+    PageShort,
     /// Under a week strip in a narrow column: the date is in the rule, the rest is here.
     Strip,
 }
@@ -399,34 +411,40 @@ fn almanac_items(day: &Day, w: u16, p: &Palette, shape: Shape) -> Vec<CalItem> {
         }
     };
     match shape {
-        Shape::Page => {
-            let tiet = CalLine::of(&[
-                ("Tiết ", p.dim),
-                (term, p.text),
-                (" · ", p.sep),
-                (&spirit.0, spirit.1),
-                (" · ", p.sep),
-                (&clash.0, clash.1),
-            ]);
-            let combined = tiet.width() <= w;
-            let (term_forms, officer_forms) = if combined {
-                (
-                    vec![vec![tiet]],
-                    vec![vec![officer(&short_star)], vec![officer(&full_star)]],
-                )
+        Shape::Page | Shape::PageShort => {
+            let (term_forms, officer_forms);
+            if shape == Shape::Page {
+                // The spirit is drawn on the page itself; the tiết has the clash at its right edge.
+                term_forms = vec![pair(
+                    CalLine::of(&[("Tiết ", p.dim), (term, p.text)]),
+                    clash.clone(),
+                    w,
+                )];
+                officer_forms = vec![vec![officer(&short_star)], vec![officer(&full_star)]];
             } else {
-                (
-                    vec![pair(
+                let tiet = CalLine::of(&[
+                    ("Tiết ", p.dim),
+                    (term, p.text),
+                    (" · ", p.sep),
+                    (&spirit.0, spirit.1),
+                    (" · ", p.sep),
+                    (&clash.0, clash.1),
+                ]);
+                if tiet.width() <= w {
+                    term_forms = vec![vec![tiet]];
+                    officer_forms = vec![vec![officer(&short_star)], vec![officer(&full_star)]];
+                } else {
+                    term_forms = vec![pair(
                         CalLine::of(&[("Tiết ", p.dim), (term, p.text)]),
                         spirit.clone(),
                         w,
-                    )],
-                    vec![
+                    )];
+                    officer_forms = vec![
                         pair(officer(&short_star), clash.clone(), w),
                         pair(officer(&full_star), clash, w),
-                    ],
-                )
-            };
+                    ];
+                }
+            }
             vec![
                 CalItem::new(1, term_forms, w),
                 CalItem::new(2, hours, w),
@@ -445,7 +463,7 @@ fn almanac_items(day: &Day, w: u16, p: &Palette, shape: Shape) -> Vec<CalItem> {
             ]
             .into_iter()
             .map(|(l, with_day)| {
-                let mut parts = vec![("Âm lịch ", p.dim), (&l as &str, p.head)];
+                let mut parts = vec![("Âm lịch ", p.dim), (&l as &str, p.text)];
                 let tail = [(" · ", p.sep), ("Ngày ", p.dim), (&dc, p.text)];
                 if with_day {
                     parts.extend(tail);
@@ -625,7 +643,8 @@ fn day_cell(pen: &mut Pen, x: u16, row: u16, date: Date, today: Date, in_month: 
     } else if !in_month {
         p.dim
     } else if weekday_index(date) == 6 {
-        p.crit
+        // The heading carries the weight; a bold red column of numbers is too loud.
+        p.crit.remove_modifier(Modifier::BOLD)
     } else {
         p.text
     };
@@ -635,7 +654,7 @@ fn day_cell(pen: &mut Pen, x: u16, row: u16, date: Date, today: Date, in_month: 
         Moon::Full => glyphs.1,
         Moon::None => return,
     };
-    pen.put(x + 3, row, mark, p.warn);
+    pen.put(x + 3, row, mark, p.dim);
 }
 
 /// The seven weekday headings, Monday first, Sunday in the alarm colour.
@@ -691,11 +710,11 @@ fn calendar_rule(pen: &mut Pen, row: u16, label: &str, legend: bool, lang: Lang,
     let mut x = pen.width - w;
     for (s, st) in [
         (" ", p.dim),
-        (glyphs.0, p.warn),
+        (glyphs.0, p.dim),
         (" ", p.dim),
         (new, p.dim),
         (" ", p.dim),
-        (glyphs.1, p.warn),
+        (glyphs.1, p.dim),
         (" ", p.dim),
         (full, p.dim),
     ] {
@@ -706,7 +725,8 @@ fn calendar_rule(pen: &mut Pen, row: u16, label: &str, legend: bool, lang: Lang,
 /// Width of the month grid (7 cells of 4), its divider and the page beside it.
 const GRID_W: u16 = 28;
 const PAGE_X: u16 = GRID_W + 2;
-/// The page needs the numeral and the can chi rows.
+/// The page: the numeral rows and the three can chi rows. A six-week month has one more row
+/// under the grid, which holds the day's spirit; shorter months put it on the tiết row.
 const PAGE_ROWS: u16 = 6;
 /// Narrowest column that holds the grid and a useful page.
 pub(super) const PAGE_MIN_WIDTH: u16 = 52;
@@ -749,6 +769,7 @@ pub(super) fn left_bottom(pen: &mut Pen, row: u16, lang: Lang, p: &Palette) -> b
     let top = row + 1;
     let weeks = weeks_in(date);
     let block = (1 + weeks).max(PAGE_ROWS);
+    let spirit_on_page = block > PAGE_ROWS;
     weekday_head(pen, top, 4, lang, p);
     let first = weekday_index((date.0, date.1, 1));
     for d in 1..=days_in_month(date.0, date.1) {
@@ -763,9 +784,6 @@ pub(super) fn left_bottom(pen: &mut Pen, row: u16, lang: Lang, p: &Palette) -> b
             true,
             p,
         );
-    }
-    for r in 0..block {
-        pen.put(GRID_W, top + r, "│", p.line);
     }
     // The page: the day as a big numeral, its month and lunar day, then the can chi.
     let digits: Vec<[&str; 3]> = date
@@ -794,7 +812,7 @@ pub(super) fn left_bottom(pen: &mut Pen, row: u16, lang: Lang, p: &Palette) -> b
         "ÂL "
     };
     let x = pen.put(tx, top + 2, label, p.dim);
-    pen.put(x, top + 2, &lunar, p.head);
+    pen.put(x, top + 2, &lunar, p.text);
     for (i, (label, value)) in [
         ("Ngày ", day.day_can_chi.to_string()),
         ("Tháng ", day.month_can_chi.to_string()),
@@ -806,9 +824,18 @@ pub(super) fn left_bottom(pen: &mut Pen, row: u16, lang: Lang, p: &Palette) -> b
         let x = pen.put(PAGE_X, top + 3 + i as u16, label, p.dim);
         pen.put(x, top + 3 + i as u16, value, p.text);
     }
+    if spirit_on_page {
+        let spirit = if day.is_hoang_dao() { p.ok } else { p.warn };
+        pen.put(PAGE_X, top + 6, &day.spirit.label(), spirit);
+    }
     let below = top + block;
     let free = usize::from(pen.rows().saturating_sub(below));
-    let items = almanac_items(&day, pen.width, p, Shape::Page);
+    let shape = if spirit_on_page {
+        Shape::Page
+    } else {
+        Shape::PageShort
+    };
+    let items = almanac_items(&day, pen.width, p, shape);
     let chosen = fit(&items, free);
     for (i, line) in chosen_lines(items, chosen).iter().enumerate() {
         cal_line(pen, below + i as u16, line);
