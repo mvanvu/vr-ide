@@ -152,6 +152,10 @@ pub struct Orchestrator {
     /// Worker events (usage limits, agent mismatches, ends); P2-14 consumes them, this runtime
     /// never reads them.
     agent_events: Option<Receiver<AgentEvent>>,
+    /// Watchdog passes that marked a child stalled (a stall changes an Agent view).
+    stalls: u64,
+    /// What the last Agent views were built from ([`Orchestrator::agent_views_changed`]).
+    views_stamp: Option<(tools::AgentStamp, u64)>,
     heavy: Option<Heavy>,
     dog: Arc<Watchdog>,
     boards: Vec<BoardStore>,
@@ -208,6 +212,8 @@ impl Orchestrator {
             events: None,
             tools: None,
             agent_events: None,
+            stalls: 0,
+            views_stamp: None,
             heavy: None,
             dog: Arc::clone(&dog),
             boards: Vec::new(),
@@ -307,6 +313,20 @@ impl Orchestrator {
     /// server did not start.
     pub fn tools(&self) -> Option<&Arc<ToolEnv>> {
         self.tools.as_ref()
+    }
+
+    /// The Agent views (P2-13) when they may have changed since the last call, or `always`;
+    /// None when nothing changed or there are no tools. Rebuilding clones every agent's feed,
+    /// so the event loop asks only on a change (P2-0b).
+    pub fn agent_views_changed(&mut self, always: bool) -> Option<Vec<tools::AgentView>> {
+        let env = self.tools.as_ref()?;
+        let stamp = (env.agent_stamp(), self.stalls);
+        if !always && self.views_stamp.as_ref() == Some(&stamp) {
+            return None;
+        }
+        let views = env.agent_views();
+        self.views_stamp = Some(stamp);
+        Some(views)
     }
 
     /// Worker events for the app (P2-14: [`tools::AgentEventKind::Limit`] → account switch);
@@ -415,6 +435,7 @@ impl Orchestrator {
         }
         let stalled = self.dog.tick(now);
         changed |= !stalled.is_empty();
+        self.stalls += u64::from(!stalled.is_empty());
         self.stalled.extend(stalled);
         if now.saturating_duration_since(self.boards_at) >= BOARDS_EVERY {
             self.boards_at = now;
@@ -618,14 +639,16 @@ pub fn tick(app: &mut crate::app::App, now: Instant) {
     }
     // The Agent pane (P2-13) shows this orchestrator's workers: bounded, display-safe copies,
     // made only while the Board view is open. No orchestrator (viewer, remote, stopped): none.
-    if app.ai.board.is_some() {
-        let views = app
-            .orch
-            .get()
-            .and_then(Orchestrator::tools)
-            .map(|env| env.agent_views())
-            .unwrap_or_default();
-        crate::ai::agent_tab::set_views(app, views);
+    // Rebuilt only when an agent changed, or while the view shows none (it was just opened).
+    if let Some(tab) = &app.ai.board {
+        let always = tab.agents.is_empty();
+        let views = match app.orch.get_mut() {
+            Some(o) if o.tools().is_some() => o.agent_views_changed(always),
+            _ => Some(Vec::new()),
+        };
+        if let Some(views) = views {
+            crate::ai::agent_tab::set_views(app, views);
+        }
     }
 }
 
@@ -1322,6 +1345,11 @@ mod tests {
             assert!(Instant::now() < end, "the worker never showed: {agents:?}");
             std::thread::sleep(Duration::from_millis(20));
         }
+        // Once settled (the reader bumps the generation just after it folded the init line,
+        // so one more rebuild may come), nothing changes: the views are not rebuilt.
+        let o = app.orch.get_mut().unwrap();
+        let _ = o.agent_views_changed(false);
+        assert!(o.agent_views_changed(false).is_none());
         // `Team: Show Agent` opens the pane on it (the first running agent).
         crate::ai::agent_tab::show(&mut app);
         let tab = app.ai.board.as_ref().unwrap();

@@ -53,6 +53,7 @@ use super::merge::{self, GateOutcome, Gates, MergeResult, Prepared, VerdictKind}
 use super::sched::{self, Caps, Context, Running};
 use super::store::{self, Access, BoardStore, MAIN_FEATURE, ProcStamp, StoreError};
 use super::stream::{self, LimitSignal, Signal};
+use super::watchdog::Tracker;
 use super::worker::{
     self, Agent, CrateName, Model, SessionId, Start, Worker, WorkerEnv, WorkerExit, WorkerSpec,
 };
@@ -1938,7 +1939,7 @@ const RESULT_TAIL: usize = 16 * 1024;
 const STDERR_SHOWN: usize = 2 * 1024;
 /// Finished agents whose status stays readable.
 const KEEP_FINISHED_AGENTS: usize = 64;
-/// How long the reader holds the worker between two lines, so agent_send never waits long.
+/// How long the reader holds the worker per look for its exit once the stream ended.
 const PUMP_POLL: Duration = Duration::from_millis(50);
 
 /// Something about a worker the app acts on (P2-14 consumes [`AgentEventKind::Limit`]).
@@ -1983,7 +1984,13 @@ struct AgentEntry {
     session: SessionId,
     key: String,
     pid: u32,
+    /// Held only for short acts (kill, the exit wait); nothing waits for a line or writes stdin
+    /// under it, so the UI's [`ToolEnv::agent_views`] never queues behind the reader (P2-0b).
     worker: Mutex<Worker>,
+    /// Its stdin, apart from the worker lock.
+    input: worker::Input,
+    /// Its watchdog handle (the stall flag), apart from the worker lock.
+    dog: Tracker,
     run: Mutex<AgentRun>,
 }
 
@@ -2074,6 +2081,10 @@ impl AgentEntry {
     }
 }
 
+/// What the Agent views depend on ([`ToolEnv::agent_stamp`]): generation, agents, open
+/// leader questions.
+pub type AgentStamp = (u64, usize, Vec<String>);
+
 /// The state of one worker as the Agent view shows it (P2-13).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AgentState {
@@ -2102,7 +2113,7 @@ pub struct AgentView {
 
 impl AgentEntry {
     fn view(&self, waiting: bool) -> AgentView {
-        let stalled = lock(&self.worker).stalled();
+        let stalled = self.dog.is_stalled();
         let run = lock(&self.run);
         let t = &run.tracker;
         let state = match &run.exit {
@@ -2134,6 +2145,22 @@ impl AgentEntry {
 }
 
 impl ToolEnv {
+    /// What the Agent views depend on, cheap to read: the agents' generation (bumped on every
+    /// line read, spawn, end and report), the number of agents and the open leader questions
+    /// (the Waiting state). The runtime rebuilds the views only when it changed, or when the
+    /// watchdog marked a child stalled (P2-0b).
+    pub fn agent_stamp(&self) -> AgentStamp {
+        let generation = *lock(&self.agents.generation);
+        let count = lock(&self.agents.state).entries.len();
+        let asks = self
+            .asks
+            .open_for(AskTarget::Leader)
+            .into_iter()
+            .map(|(id, _, _)| id)
+            .collect();
+        (generation, count, asks)
+    }
+
     /// Every spawned worker, oldest first, for the Agent view.
     pub fn agent_views(&self) -> Vec<AgentView> {
         let open = self.asks.open_for(AskTarget::Leader);
@@ -2440,9 +2467,11 @@ impl ToolEnv {
             model,
             session: session.clone(),
         };
-        let worker = Worker::spawn(&wenv, &spec, Start::New { brief })
+        let mut worker = Worker::spawn(&wenv, &spec, Start::New { brief })
             .map_err(|e| Failure::text(e.to_string()))?;
         let pid = worker.pid();
+        // The reader owns the stream: it never holds the worker while it waits for a line.
+        let lines = worker.take_lines();
         this.record_worker(&feature, &id, pid, &session);
         let entry = this.agents.insert(|handle| AgentEntry {
             handle,
@@ -2452,6 +2481,8 @@ impl ToolEnv {
             session: session.clone(),
             key: worker.session_key().to_owned(),
             pid,
+            input: worker.input(),
+            dog: worker.tracker(),
             worker: Mutex::new(worker),
             run: Mutex::new(AgentRun {
                 tracker: stream::Tracker::new(&agent.agent_id()),
@@ -2466,7 +2497,7 @@ impl ToolEnv {
         let e = entry.clone();
         std::thread::Builder::new()
             .name(format!("agent-{id}"))
-            .spawn(move || env.pump(&e))
+            .spawn(move || env.pump(&e, &lines))
             .map_err(|err| {
                 lock(&entry.worker).kill();
                 Failure::text(format!("no reader thread: {err}"))
@@ -2479,18 +2510,10 @@ impl ToolEnv {
         }))
     }
 
-    /// Reads one worker's stream until it ends, then records its exit.
-    fn pump(&self, e: &AgentEntry) {
-        loop {
-            let line = {
-                let w = lock(&e.worker);
-                match w.lines().recv_timeout(PUMP_POLL) {
-                    Ok(l) => Some(l),
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
-                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-                }
-            };
-            let Some(line) = line else { continue };
+    /// Reads one worker's stream until it ends, then records its exit. No lock is held while
+    /// it waits for a line.
+    fn pump(&self, e: &AgentEntry, lines: &std::sync::mpsc::Receiver<String>) {
+        while let Ok(line) = lines.recv() {
             let signals = lock(&e.run).tracker.push_line(&line);
             for s in signals {
                 self.on_signal(e, s);
@@ -2523,17 +2546,18 @@ impl ToolEnv {
             }
             Signal::Limit(l) => self.agents.emit(e, AgentEventKind::Limit(l)),
             Signal::Result(_) => {
-                // Decided and closed under the worker lock, which agent_send holds while it
-                // counts and writes a turn: a message is either counted before this decision
-                // (and keeps input open) or sees `closed` (review_P2-12b F1). Lock order:
-                // worker, then run.
-                let w = lock(&e.worker);
-                let mut run = lock(&e.run);
-                run.outstanding = run.outstanding.saturating_sub(1);
-                if run.outstanding == 0 {
-                    run.closed = true;
-                    drop(run);
-                    w.close_input();
+                // The last-turn decision and `closed` are one step under the run lock, where
+                // agent_send counts its turn: a message is either counted before it (input
+                // stays open) or sees `closed` and is refused (review_P2-12b F1). The close
+                // itself needs no lock of ours.
+                let close = {
+                    let mut run = lock(&e.run);
+                    run.outstanding = run.outstanding.saturating_sub(1);
+                    run.closed |= run.outstanding == 0;
+                    run.outstanding == 0
+                };
+                if close {
+                    e.input.close();
                 }
             }
         }
@@ -2575,9 +2599,8 @@ impl ToolEnv {
         {
             return Ok(json!({"handle": h, "answered": id}));
         }
-        // Worker, then run (as the pump's close): the count and the write cannot fall between
-        // the pump's last-turn decision and its close.
-        let w = lock(&e.worker);
+        // Counted under the run lock, against the pump's last-turn decision (F1); written with
+        // no lock of ours held, so a slow write never stalls the reader or a view (P2-0b).
         {
             let mut run = lock(&e.run);
             if run.closed {
@@ -2587,9 +2610,17 @@ impl ToolEnv {
             }
             run.outstanding += 1;
         }
-        if let Err(err) = w.send(text) {
-            let mut run = lock(&e.run);
-            run.outstanding = run.outstanding.saturating_sub(1);
+        if let Err(err) = e.input.send(text) {
+            let close = {
+                let mut run = lock(&e.run);
+                run.outstanding = run.outstanding.saturating_sub(1);
+                run.closed |= run.outstanding == 0;
+                run.outstanding == 0
+            };
+            // No turn is left to wait for: let claude end as after its last turn.
+            if close {
+                e.input.close();
+            }
             return Err(format!("not sent: {err}"));
         }
         Ok(json!({"handle": h, "sent": true}))
@@ -5005,6 +5036,55 @@ exit 0
             ));
             assert!(r.contains("finishing its last turn"), "{r}");
             assert!(!fx.fake.join("sent.T1").exists());
+            kill(&fx, &h);
+        }
+
+        #[test]
+        fn agent_views_never_wait_for_a_reader_or_a_send() {
+            // review_P2-0b #1: the UI calls agent_views every pass; the reader waits for lines
+            // with no lock held, so a view of an idle worker takes no queueing time (it used to
+            // wait ~45 ms behind the reader's 50 ms poll under the worker lock).
+            let init =
+                fs::read_to_string(crate::orch::stream::tests::fixture_dir().join("normal.jsonl"))
+                    .unwrap();
+            let first = init.lines().next().unwrap().to_owned();
+            let fx = afx(&[("T1", "queued", &first)], true);
+            let h = spawn(&fx, "T1", "developer");
+            let end = Instant::now() + Duration::from_secs(10);
+            while status(&fx, &h)["state"] != "running" {
+                assert!(Instant::now() < end);
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let stamp = fx.env.agent_stamp();
+            let mut took = Vec::new();
+            for _ in 0..21 {
+                let t = Instant::now();
+                let views = fx.env.agent_views();
+                took.push(t.elapsed());
+                assert_eq!(views.len(), 1);
+                assert_eq!(views[0].state, AgentState::Running);
+                std::thread::sleep(Duration::from_millis(7));
+            }
+            // The median, so a busy test machine's preemption does not count: queueing behind
+            // the old 50 ms poll made every call take 41 ms or more.
+            took.sort();
+            assert!(took[10] < Duration::from_millis(10), "{took:?}");
+            // Nothing happened, so the stamp the runtime compares did not move.
+            assert_eq!(fx.env.agent_stamp(), stamp);
+            // A send does not hold the worker either: a view during it stays quick.
+            let e = fx.env.agents.get(&h).unwrap();
+            let held = lock(&e.worker);
+            ok(call(
+                &fx.env,
+                Kind::AgentSend,
+                &Role::Leader,
+                json!({"handle": h, "text": "while the worker is held"}),
+            ));
+            // (Under the old locking this call would wait for `held` forever.)
+            let t = Instant::now();
+            assert_eq!(fx.env.agent_views().len(), 1);
+            assert!(t.elapsed() < Duration::from_secs(1));
+            drop(held);
             kill(&fx, &h);
         }
 

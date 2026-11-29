@@ -645,7 +645,7 @@ pub struct Worker {
     session: SessionId,
     key: String,
     tracker: Tracker,
-    input: Arc<Mutex<Option<ChildStdin>>>,
+    input: Input,
     lines: Receiver<String>,
     exit: Arc<ExitSlot>,
     thread: Option<JoinHandle<()>>,
@@ -657,6 +657,36 @@ impl fmt::Debug for Worker {
             .field("pid", &self.pid)
             .field("session", &self.session)
             .finish_non_exhaustive()
+    }
+}
+
+/// A worker's stdin, shared apart from the [`Worker`], so a message never waits for whoever
+/// holds the worker (a kill, the reader) and the reader never waits for a write (P2-0b).
+#[derive(Clone)]
+pub struct Input(Arc<Mutex<Option<ChildStdin>>>);
+
+impl Input {
+    /// Writes one user message; refused when it is too large or input is closed.
+    pub fn send(&self, text: &str) -> Result<(), WorkerError> {
+        if text.is_empty() || text.len() > MAX_MESSAGE {
+            return Err(WorkerError::Invalid(format!(
+                "a message holds 1..={MAX_MESSAGE} bytes"
+            )));
+        }
+        let mut input = lock(&self.0);
+        let Some(w) = input.as_mut() else {
+            return Err(WorkerError::Invalid("the worker's input is closed".into()));
+        };
+        let mut line = user_message(text);
+        line.push('\n');
+        w.write_all(line.as_bytes())
+            .and_then(|()| w.flush())
+            .map_err(io_err("writing to the worker"))
+    }
+
+    /// Closes stdin: claude ends once its current turn is done.
+    pub fn close(&self) {
+        lock(&self.0).take();
     }
 }
 
@@ -701,7 +731,7 @@ impl Worker {
             session: spec.session.clone(),
             key: spec.session_key(),
             tracker: started.tracker,
-            input: Arc::new(Mutex::new(Some(started.input))),
+            input: Input(Arc::new(Mutex::new(Some(started.input)))),
             lines,
             exit,
             thread: Some(thread),
@@ -732,27 +762,30 @@ impl Worker {
         &self.lines
     }
 
+    /// Takes the stream out, for a reader that must not hold the worker while it waits for a
+    /// line (P2-0b): a later [`Worker::lines`] sees an ended stream.
+    pub fn take_lines(&mut self) -> Receiver<String> {
+        std::mem::replace(&mut self.lines, mpsc::channel().1)
+    }
+
+    /// The worker's stdin, usable apart from the worker (see [`Input`]).
+    pub fn input(&self) -> Input {
+        self.input.clone()
+    }
+
+    /// The watchdog handle of the supervised pid (its stall flag, P2-0b).
+    pub fn tracker(&self) -> Tracker {
+        self.tracker.clone()
+    }
+
     /// Writes one user message (agent_send); refused when it is too large or input is closed.
     pub fn send(&self, text: &str) -> Result<(), WorkerError> {
-        if text.is_empty() || text.len() > MAX_MESSAGE {
-            return Err(WorkerError::Invalid(format!(
-                "a message holds 1..={MAX_MESSAGE} bytes"
-            )));
-        }
-        let mut input = lock(&self.input);
-        let Some(w) = input.as_mut() else {
-            return Err(WorkerError::Invalid("the worker's input is closed".into()));
-        };
-        let mut line = user_message(text);
-        line.push('\n');
-        w.write_all(line.as_bytes())
-            .and_then(|()| w.flush())
-            .map_err(io_err("writing to the worker"))
+        self.input.send(text)
     }
 
     /// Closes stdin: claude ends once its current turn is done.
     pub fn close_input(&self) {
-        lock(&self.input).take();
+        self.input.close();
     }
 
     /// SIGTERM to its group, SIGKILL after the grace (watchdog tick).
@@ -794,7 +827,7 @@ impl Worker {
 
 impl Drop for Worker {
     fn drop(&mut self) {
-        lock(&self.input).take();
+        self.input.close();
         if self.exit().is_none() {
             self.tracker.kill();
         }
