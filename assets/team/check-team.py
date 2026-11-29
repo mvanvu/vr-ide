@@ -1692,11 +1692,41 @@ with tempfile.TemporaryDirectory() as tmp:
         (bash("git clean -fdX", cwd=ws), NATIVE, True, "native: git clean in the workspace"),
         (bash(f"git clean -fdX {root}/.vr-team"), NATIVE, True, "native: git clean of .vr-team"),
         (bash(f"find {ws} -name 'board-*' -delete"), NATIVE, True, "native: find -delete in the workspace"),
-        (dict(dev, tool_name="Bash", tool_input={"command": f"find {root}/src -name x -delete"}), NATIVE, False, "native: find -delete of src is not judged"),
+        (dict(dev, tool_name="Bash", tool_input={"command": f"find {root}/src -name x -delete"}), NATIVE, True, "native: find -delete anywhere"),
+        (dict(dev, tool_name="Bash", tool_input={"command": 'find . -name "board-*" -delete'}), NATIVE, True, "native: find -delete from the repo root"),
+        (dict(dev, tool_name="Bash", tool_input={"command": "find . -name x -exec rm {} +"}), NATIVE, True, "native: find -exec rm"),
+        (dict(dev, tool_name="Bash", tool_input={"command": "find . -name x -ok cat {} ;"}), NATIVE, True, "native: find -ok"),
+        (dict(dev, tool_name="Bash", tool_input={"command": "find . -name x -exec grep y {} +"}), NATIVE, False, "native: find -exec grep"),
+        (dict(dev, tool_name="Bash", tool_input={"command": "find src -name '*.rs'"}), NATIVE, False, "native: plain find"),
         (bash(f"mv {ws} /tmp/archive"), NATIVE, True, "native: mv of the workspace (the SKILL asks the user)"),
     ]:
         expect_hook(event, denied, label, env)
     skill_text_early = (SKILLS / "dev-team" / "SKILL.md").read_text(encoding="utf-8")
+    for cmd, denied, label in [
+        ("cp x .claude/", True, "cp into .claude/"),
+        ("cp x $HOME/.claude/settings.json", True, "cp onto $HOME/.claude/settings.json"),
+        ("cp x ${HOME}/.claude", True, "cp onto ${HOME}/.claude"),
+        ("cp x ~/.claude/settings.json", True, "cp onto ~/.claude"),
+        ("cd .claude && echo x > settings.local.json", True, "cd .claude then redirect"),
+        ("mv dir .claude", True, "mv a dir onto .claude"),
+        ("rm -rf .claude", True, "rm -rf .claude"),
+        ("cat .claude/settings.json", True, "read .claude/settings.json"),
+        ("echo x > settings.local.json", True, "a settings file name"),
+        (f"cp x {os.path.join(root, '.claude')}/", True, "absolute .claude destination"),
+        ("echo $CLAUDE_CONFIG_DIR", True, "the config dir variable"),
+        ("git worktree add .claude/worktrees/w1 -b w1", False, "git worktree add .claude/worktrees/<id>"),
+        ("cd .claude/worktrees/w1 && ls", False, "cd into .claude/worktrees/<id>"),
+        ("cp x .claude/worktrees/w1/a.txt", False, "cp into a worktree"),
+        ("cp x .claude/worktrees/w1/../../settings.json", True, "worktree path that climbs back"),
+        ("cat .claude/worktrees/w1/settings.json", False, "a project settings.json inside a worktree"),
+        ("ls src", False, "ordinary command"),
+    ]:
+        expect_hook(dict(dev, tool_name="Bash", tool_input={"command": cmd}), denied, "run: agent " + label, None)
+        expect_hook(dict(dev, tool_name="Bash", tool_input={"command": cmd}), denied, "native: agent " + label, NATIVE)
+    expect_hook(dict(dev, cwd=claude_dir, tool_name="Bash", tool_input={"command": "cp x ."}), True,
+                "run: agent cp into the current dir when it is .claude", None)
+    expect_hook(dict(dev, cwd=os.path.join(claude_dir, "worktrees", "w1"), tool_name="Bash", tool_input={"command": "ls"}),
+                False, "run: agent in a worktree directory", None)
     qc_ev = dict(lead, **write(os.path.join(root, "src", "a.rs")))
     # a headless qc without agent_type: AI_DEV_TEAM_WORKER=qc yields agent_type vr-team:qc (no leader rule applies)
     if hook_run(dict(qc_ev), {"AI_DEV_TEAM_WORKER": "qc"}) != hook_run(dict(qc_ev, agent_id="x", agent_type="vr-team:qc"), None):

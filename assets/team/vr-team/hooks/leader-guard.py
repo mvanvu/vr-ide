@@ -457,21 +457,76 @@ SETTINGS_REASON = (
     "Report the need in your result instead.")
 
 
+ALLOWED_CLAUDE = re.compile(r"\.claude/worktrees/[\w.-]+(?:/[^\s'\"`;&|()<>$]*)?")
+CLAUDE_SEGMENT = re.compile(r"(?<![\w.-])\.claude(?![\w.-])")
+SETTINGS_NAME = re.compile(r"(?<![\w-])settings(?:\.local)?\.json(?![\w-])")
+COPY_DEST_PROGRAMS = ('cp', 'mv', 'ln', 'install', 'rsync')
+
+
+def _claude_dir(path):
+    """A path that is, or is inside, a `.claude` folder or the config folder, other than `.claude/worktrees/<id>`."""
+    for p in {path, os.path.realpath(path)}:
+        if ALLOWED_CLAUDE.search(p + '/') and '..' not in p.split('/'):
+            continue
+        if '.claude' in p.split('/'):
+            return True
+        config = os.environ.get('CLAUDE_CONFIG_DIR')
+        if config and inside(p, os.path.abspath(config)):
+            return True
+        if inside(p, os.path.join(os.path.expanduser('~'), '.claude')):
+            return True
+    return False
+
+
+def _bash_names_claude(command, cwd):
+    """Fail closed: the command text names a `.claude` folder (other than `.claude/worktrees/<id>/...`), a settings
+    file name, the config folder, or runs from / writes into such a folder."""
+    def keep(m):
+        return ' ' if '..' not in m.group(0).split('/') else m.group(0)
+    text = ALLOWED_CLAUDE.sub(keep, command)
+    if CLAUDE_SEGMENT.search(text) or SETTINGS_NAME.search(text) or 'CLAUDE_CONFIG_DIR' in text:
+        return True
+    config = os.environ.get('CLAUDE_CONFIG_DIR')
+    if config and os.path.abspath(config) in command:
+        return True
+    if _claude_dir(cwd):
+        return True
+    targets, unread = bash_write_targets(command)
+    for t in targets:
+        if not t.startswith('$') and _claude_dir(os.path.abspath(os.path.join(cwd, os.path.expanduser(t)))):
+            return True
+    return False
+
+
 def settings_write_denied(data):
-    """An Edit / Write, or a known Bash write form, onto a Claude settings file, for every session."""
+    """Every session of a run (or a worker / native session): an Edit / Write onto a Claude settings file, and any
+    Bash command that names a `.claude` folder, a settings file or the config folder, or runs from one (reads too:
+    no agent needs them)."""
     try:
         if data.get('tool_name') in EDIT_TOOLS:
             target = _tool_target(data)
-            return bool(target) and _settings_file(target)
+            return bool(target) and (_settings_file(target) or (_claude_dir(target) and bool(
+                re.fullmatch(r"settings[^/]*\.json", os.path.basename(target)))))
         if data.get('tool_name') == 'Bash':
             command = (data.get('tool_input') or {}).get('command') or ''
-            cwd = data.get('cwd') or os.getcwd()
-            targets, _ = bash_write_targets(command)
-            targets += _removed_or_moved(command)
-            return any(not t.startswith('$') and _settings_file(os.path.abspath(os.path.join(cwd, os.path.expanduser(t))))
-                       for t in targets)
+            return _bash_names_claude(command, data.get('cwd') or os.getcwd())
     except (ValueError, OSError, TypeError):
         return True
+    return False
+
+
+def _native_find_denied(command):
+    """Native mode: `find` with -delete, -ok / -okdir, or -exec / -execdir of a removing program, whatever its path."""
+    for seg in _segments(_line_tokens(command.replace('\n', ' ')) or command.split()):
+        i = _command_at(seg)
+        if i < 0 or i >= len(seg) or os.path.basename(seg[i]) != 'find':
+            continue
+        rest = seg[i + 1:]
+        if any(t in ('-delete', '-ok', '-okdir') for t in rest):
+            return True
+        for k, t in enumerate(rest[:-1]):
+            if t in ('-exec', '-execdir') and os.path.basename(rest[k + 1]) in ('rm', 'unlink', 'shred', 'mv', 'rmdir', 'sh', 'bash'):
+                return True
     return False
 
 
@@ -610,6 +665,8 @@ def native_board_denied(data):
                 if where[:1] in '"\'' and where[-1:] == where[:1]:
                     where = where[1:-1]
                 cwd = where if where.startswith('$') else os.path.abspath(os.path.join(cwd, os.path.expanduser(where)))
+            if _native_find_denied(command):
+                return True
             targets, _ = bash_write_targets(command)
             for t in targets:
                 if _native_board_path(_native_resolve(cwd, t)):
