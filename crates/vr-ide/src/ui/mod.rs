@@ -9,6 +9,7 @@ pub mod explorer_menu;
 pub mod find_bar;
 pub mod folder_picker;
 pub mod layout;
+pub mod orch_agent;
 pub mod orch_board;
 pub mod palette;
 pub mod remote_view;
@@ -140,6 +141,7 @@ mod tests {
     mod ai_changes_view_tests;
     mod ai_view_tests;
     mod i18n_view_tests;
+    mod orch_agent_tests;
     mod orch_board_tests;
     mod palette_detail;
     mod preview;

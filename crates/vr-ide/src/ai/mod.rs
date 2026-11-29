@@ -5,6 +5,7 @@
 //! table's.
 
 pub mod accounts;
+pub mod agent_tab;
 pub mod attention;
 pub mod board_tab;
 pub mod changes;

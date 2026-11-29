@@ -186,6 +186,11 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &mut App, theme: &Theme) {
             base,
         );
     }
+    // The Agent pane (P2-13) takes the whole area while it is open.
+    if app.ai.board.as_ref().is_some_and(|t| t.agent.is_some()) {
+        super::orch_agent::render(buf, area, app, theme);
+        return;
+    }
     let (title, hint) = (app.t("orch_board.title"), app.t("orch_board.hint"));
     let Some(tab) = &app.ai.board else {
         return;

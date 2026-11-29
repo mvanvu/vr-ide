@@ -32,6 +32,7 @@ const PLAIN_SSH: Where = LocalOnly("A plain SSH tab");
 const AI_TEAM: Where = LocalOnly("The AI team");
 /// P2-11: the board is read through the local orchestrator store (SEC-O13).
 const TEAM_BOARD: Where = LocalOnly("The team board");
+const TEAM_AGENT: Where = LocalOnly("The team agent view");
 
 /// Every registered command id.
 pub const COMMANDS: &[(&str, Where)] = &[
@@ -128,6 +129,7 @@ pub const COMMANDS: &[(&str, Where)] = &[
     ("ai.keep", AI_CHANGES),
     ("ai.revert", AI_CHANGES),
     ("team.board", TEAM_BOARD),
+    ("team.agent", TEAM_AGENT),
 ];
 
 /// Every slash command name (without the slash).
