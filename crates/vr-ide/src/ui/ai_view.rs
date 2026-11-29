@@ -231,7 +231,18 @@ pub(crate) fn exited_lines(app: &App, s: &ai::AiSession, width: u16) -> Vec<Stri
             .ai_tools
             .iter()
             .find(|t| t.name == s.tool)
-            .map(|t| ai::spawn::command_line(t, ai::spawn::again_mode(t)))
+            .map(|t| {
+                // The server runs its own `claude` / `codex`: a local command path means
+                // nothing there and is not shown.
+                if app.is_remote() {
+                    let server = vr_config::AiTool {
+                        command: t.name.clone(),
+                        ..t.clone()
+                    };
+                    return ai::spawn::command_line(&server, ai::spawn::again_mode(t));
+                }
+                ai::spawn::command_line(t, ai::spawn::again_mode(t))
+            })
     };
     // An SSH workspace's session whose link dropped keeps its last screen (AC-R15, D32).
     if s.tab.status() == vr_term::TermStatus::ConnectionLost {
@@ -694,10 +705,7 @@ fn render_picker(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) {
         } else if picker::asks_folder(app) {
             (app.t("team.picker_title"), String::new())
         } else {
-            (
-                app.t("team.picker_in"),
-                crate::git::home_relative(&pk.folder),
-            )
+            (app.t("team.picker_in"), folder_text(app, &pk.folder))
         }
     } else if pk.folders.is_some() && pk.second.is_none() {
         ("Choose a folder", String::new())
@@ -715,7 +723,7 @@ fn render_picker(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) {
         );
         ("Start in ", crate::ui::safe_text::sanitize(&name))
     } else {
-        ("New session in ", crate::git::home_relative(&pk.folder))
+        ("New session in ", folder_text(app, &pk.folder))
     };
     // One free cell on the right; a long path is left-shortened so the folder name stays.
     let room = w.saturating_sub(2 + width_of(lead));
@@ -782,7 +790,7 @@ fn render_picker(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) {
             let left = format!("   {}", crate::ui::safe_text::sanitize(name));
             // The path gives way first; what is left of it keeps its tail.
             let room = w.saturating_sub(width_of(&left) + 3);
-            let right = crate::ui::status_bar::shorten_left(&crate::git::home_relative(path), room);
+            let right = crate::ui::status_bar::shorten_left(&folder_text(app, path), room);
             row_line(buf, y, &left, &right, Style::default(), i == step.selected);
             y += 1;
         }
@@ -915,6 +923,21 @@ fn render_picker(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) {
     }
 }
 
+/// A folder as the panel shows it: `~/…` under the home of the machine it is on. A server
+/// folder (SSH workspace) is shortened by the server's home, never by this machine's.
+fn folder_text(app: &App, path: &std::path::Path) -> String {
+    let Some(r) = app.remote() else {
+        return crate::git::home_relative(path);
+    };
+    let home = &r.info().home;
+    let shown = match path.strip_prefix(home) {
+        Ok(rest) if home.is_absolute() && rest.as_os_str().is_empty() => "~".to_string(),
+        Ok(rest) if home.is_absolute() => format!("~/{}", rest.display()),
+        _ => path.display().to_string(),
+    };
+    crate::ui::safe_text::sanitize(&shown)
+}
+
 /// The picker's notes in an SSH workspace (R25, AC-R10): the server's lookup under way or why it
 /// failed, the tools the server lacks (naming the host) or cannot run, and that accounts,
 /// usage, history and change review are not available there.
@@ -982,7 +1005,7 @@ pub fn render_status(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) {
             };
             (
                 format!("{}{state}", p.label(p.active)),
-                crate::git::home_relative(&s.root),
+                folder_text(app, &s.root),
             )
         }
         None => {
@@ -991,9 +1014,9 @@ pub fn render_status(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) {
                 .picker
                 .as_ref()
                 .and_then(|k| match &k.folders {
-                    Some(f) => f.folder().map(|r| crate::git::home_relative(r)),
+                    Some(f) => f.folder().map(|r| folder_text(app, r)),
                     None if k.second.is_none() && picker::asks_folder(app) => None,
-                    None => Some(crate::git::home_relative(&k.folder)),
+                    None => Some(folder_text(app, &k.folder)),
                 })
                 .unwrap_or_default();
             let adding = p.picker.as_ref().is_some_and(|k| k.adding.is_some());

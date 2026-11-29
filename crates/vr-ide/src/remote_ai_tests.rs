@@ -754,3 +754,65 @@ fn remote_ai_child_drop_and_restart() {
     drop(sup);
     println!("R25-CHILD-OK");
 }
+
+// ---- quick pass (review_R25) ---------------------------------------------------------------------
+
+/// SEC-R9: the session file keeps no remote AI session (its folder is a server path); a local
+/// one left from before the switch is still kept.
+#[test]
+fn remote_ai_session_file_keeps_no_server_session() {
+    let (_d, root) = project();
+    let (mut app, _s) = remote_ai_app(&root);
+    fake_session(&mut app, &root, TermStatus::Running);
+    fake_session(&mut app, Path::new("/srv/u/proj"), TermStatus::Running);
+    app.ai.sessions[1].tab.set_remote();
+    let section = crate::ai::restore::capture(&app);
+    let folders: Vec<PathBuf> = section.sessions.iter().map(|s| s.folder.clone()).collect();
+    assert_eq!(
+        folders,
+        std::slice::from_ref(&root),
+        "the server session is not written"
+    );
+}
+
+/// A server folder is shortened by the server's home, never this machine's; the restart line
+/// names the tool, never a local command path.
+#[test]
+fn remote_ai_status_uses_the_server_home_and_hides_local_paths() {
+    let (_d, root) = project();
+    let (mut app, _) = test_app(&root);
+    let mut t = tools();
+    t[0].command = "/opt/local-only/bin/claude".into();
+    app.settings.ai_tools = t;
+    app.ai.width_percent = crate::ai::WIDTH_MAX;
+    let install = tempfile::tempdir().unwrap();
+    let (remote, _handle) =
+        testkit::remote_with_info(install.path(), None, testkit::session_options(), |i| {
+            i.home = PathBuf::from("/srv/u")
+        });
+    let fs = RemoteFs::new(remote.clone());
+    app.become_remote(RemotePlace::new(remote, Arc::new(fs)).with_target(TARGET))
+        .unwrap();
+    fake_session(
+        &mut app,
+        Path::new("/srv/u/proj"),
+        TermStatus::ConnectionLost,
+    );
+    let text = crate::terminal_tests::frame_text(&crate::terminal_tests::draw(&mut app, 120, 40));
+    assert!(text.contains("~/proj"), "{text}");
+    assert!(!text.contains("/srv/u/proj"), "{text}");
+    let lines = crate::ui::ai_view::exited_lines(&app, &app.ai.sessions[0], 200).join(" ");
+    assert!(lines.contains("(claude --base --continue)"), "{lines}");
+    assert!(!lines.contains("/opt/local-only"), "{lines}");
+    // A local folder is not shortened by this machine's home in a remote window.
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap();
+    app.ai.sessions[0].root = home.join("r25-local-proj");
+    let text = crate::terminal_tests::frame_text(&crate::terminal_tests::draw(&mut app, 120, 40));
+    assert!(!text.contains("~/r25-local-proj"), "{text}");
+}
+
+#[test]
+fn remote_ai_team_refusal_is_translated() {
+    let vi = crate::place::not_available(Lang::Vi, "The AI team");
+    assert!(vi.contains("Nhóm AI"), "{vi}");
+}

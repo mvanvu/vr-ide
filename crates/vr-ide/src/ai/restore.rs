@@ -17,6 +17,9 @@ pub fn capture(app: &App) -> AiSection {
     let mut sessions: Vec<AiSession> = p
         .sessions
         .iter()
+        // An SSH workspace's session runs on the server: its server folder is never kept in the
+        // local session file (SEC-R9), as for remote terminals.
+        .filter(|s| !s.tab.is_remote())
         .map(|s| AiSession {
             tool: s.tool.clone(),
             account: s.account.clone().unwrap_or_default(),

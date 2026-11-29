@@ -700,6 +700,7 @@ f_settings = "Editing settings.toml"
 f_keymap = "Editing keymap.toml"
 f_keys = "The key table"
 f_ai_accounts = "AI accounts, usage and switching"
+f_ai_team = "The AI team"
 f_command = "This command"
 
 [window]

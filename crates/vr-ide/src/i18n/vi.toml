@@ -696,6 +696,7 @@ f_settings = "Sửa settings.toml"
 f_keymap = "Sửa keymap.toml"
 f_keys = "Bảng phím"
 f_ai_accounts = "Tài khoản, mức dùng và chuyển đổi AI"
+f_ai_team = "Nhóm AI"
 f_command = "Lệnh này"
 
 [window]
