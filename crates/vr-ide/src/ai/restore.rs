@@ -65,10 +65,55 @@ pub fn capture(app: &App) -> AiSection {
     }
 }
 
+/// The saved team view held while saved team tabs wait for their copy check (QC D3), with the
+/// panel and focus as they were when it was held (or after the last reopened tab).
+pub(crate) struct HeldView {
+    view: session::TeamView,
+    mark: Mark,
+}
+
+/// What the user changes when they open or close a view, pick a tab or move the focus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Mark {
+    focus: crate::app::Focus,
+    visible: bool,
+    active: usize,
+    tabs: usize,
+    board: bool,
+}
+
+impl Mark {
+    fn of(app: &App) -> Mark {
+        Mark {
+            focus: app.focus,
+            visible: app.ai.visible,
+            active: app.ai.active,
+            tabs: app.ai.tab_count(),
+            board: app.ai.board.is_some(),
+        }
+    }
+}
+
+/// The held view while the user has not moved on from the panel it was held over.
+fn held(app: &App) -> Option<&session::TeamView> {
+    app.ai
+        .restore_view
+        .as_ref()
+        .filter(|h| h.mark == Mark::of(app))
+        .map(|h| &h.view)
+}
+
 /// The team view the panel shows, as the session keeps it: kind and task ID only (P2-15).
 /// A remote window keeps none.
 pub fn capture_view(app: &App) -> Option<session::TeamView> {
-    if app.is_remote() || !super::board_tab::shown(app) {
+    if app.is_remote() {
+        return None;
+    }
+    // Still waiting for the saved team tabs: kept as it was read (AC-O9).
+    if let Some(view) = held(app) {
+        return Some(view.clone());
+    }
+    if !super::board_tab::shown(app) {
         return None;
     }
     let tab = app.ai.board.as_ref()?;
@@ -125,7 +170,14 @@ pub fn from_session(app: &mut App) {
         restore(app, &state);
     }
     if let Some(view) = session::take_restored_view(app) {
-        restore_view(app, &view);
+        // A saved team tab reopens later, after its copy check; the tab it then adds would move
+        // the panel off a view opened now, which would be dropped (QC D3). The view waits.
+        if waiting(app) > 0 {
+            let mark = Mark::of(app);
+            app.ai.restore_view = Some(HeldView { view, mark });
+        } else {
+            restore_view(app, &view);
+        }
     }
     // What could not be reopened is not written back.
     let now = capture(app);
@@ -302,6 +354,37 @@ pub(crate) const BUSY_TRIES: u8 = 2;
 /// A busy answer is passing (another vr-ide's cleanup, or this one's at start, holds the lock):
 /// the check runs once more, then the tab stays in the session file for the next start.
 pub(crate) fn reopened(
+    app: &mut App,
+    job: team_start::Reopen,
+    dir: Result<&Path, String>,
+    busy: bool,
+) {
+    // The user opened or closed a view, picked a tab or moved the focus during the wait: their
+    // pick stands, the held view is dropped.
+    if held(app).is_none() {
+        app.ai.restore_view = None;
+    }
+    reopen_saved(app, job, dir, busy);
+    let mark = Mark::of(app);
+    if let Some(h) = &mut app.ai.restore_view {
+        h.mark = mark;
+    }
+    view_after_wait(app);
+}
+
+/// The saved team view, once no saved team tab waits for its check any more (each one reopened,
+/// was refused or was kept for the next start): it opens over the panel as it is now.
+fn view_after_wait(app: &mut App) {
+    if waiting(app) > 0 {
+        return;
+    }
+    if let Some(h) = app.ai.restore_view.take() {
+        restore_view(app, &h.view);
+    }
+}
+
+/// [`reopened`] for the tab itself.
+fn reopen_saved(
     app: &mut App,
     mut job: team_start::Reopen,
     dir: Result<&Path, String>,
