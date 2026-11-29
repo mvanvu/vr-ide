@@ -6,13 +6,14 @@ scan stopped at (a cursor file per session), and prints one compact line per use
 agent text and tool call, plus a `## Flags` section of patterns the plugin's rules forbid. The cursor
 is advanced only after a successful print, so a failed scan is repeated in full next time.
 
-Usage: monitor-scan.py <repo root> [--transcript <leader .jsonl>] [--max-chars N] [--width N] [--peek]
+Usage: monitor-scan.py <repo root> [--transcript <leader .jsonl>] [--max-chars N] [--width N] [--peek] [--out <file>]
   <repo root>     the project whose `.vr-team/` holds the run
   --transcript    the leader's transcript; default: the newest top-level transcript of this repo in
                   ${CLAUDE_CONFIG_DIR:-~/.claude}/projects/<slug>/ that loaded the dev-team skill
   --max-chars     output cap (default 60000); the oldest lines are dropped first and the cursor still advances
   --width         characters kept per line (default 300)
   --peek          print without advancing the cursor
+  --out           write the scan to <file> instead of stdout (the leader passes `$TEAM_WS/monitor-scan.md`; no shell redirect)
 Cursor: ~/.local/state/ai-dev-team/monitor/<session>.json
 Exit: 0 printed (possibly "nothing new"), 2 no transcript found.
 """
@@ -134,10 +135,15 @@ def main():
     body = '\n'.join(out)
     if len(body) > max_chars:
         body = '[older lines dropped]\n' + body[-max_chars:]
-    print(f'# monitor-scan {session} — {len(out)} new lines from {len(files)} transcripts')
-    print(body or 'nothing new')
-    print('## Flags')
-    print('\n'.join(flags[:60]) or 'none')
+    text = (f'# monitor-scan {session} — {len(out)} new lines from {len(files)} transcripts\n'
+            f'{body or "nothing new"}\n## Flags\n' + ('\n'.join(flags[:60]) or 'none') + '\n')
+    target = get('--out', None) or next((o[len('--out='):] for o in opts if o.startswith('--out=')), None)
+    if target:
+        with open(target, 'w', encoding='utf-8') as fh:
+            fh.write(text)
+        print(f'monitor-scan: wrote {len(out)} new lines to {target}')
+    else:
+        sys.stdout.write(text)
     if not peek:
         with open(cursor_path, 'w') as fh:
             json.dump(new_cursor, fh)

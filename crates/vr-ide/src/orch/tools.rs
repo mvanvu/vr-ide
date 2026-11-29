@@ -1,1 +1,2630 @@
-//! Leader and worker tool implementations (filled by P2-7 onwards).
+//! Leader and worker tools of the `vr-ide-team` MCP server: board, scheduler, heavy runs and
+//! questions (plan "Control channel", AC-O3, AC-O5, SEC-O5, SEC-O6, SEC-O7, SEC-O12).
+//!
+//! - Roles: the leader gets `board_list`, `board_add_task`, `board_update_task`,
+//!   `board_set_status`, `next_ready`, `run_heavy`, `heavy_status` and `ask_user`; a worker gets
+//!   `run_heavy` (cwd forced to its worktree, named commands only), `heavy_status` (its own runs)
+//!   and `ask_leader`. The git and agent tools are added by later rows.
+//! - Input is data: every argument is checked against the tool's schema plus the ID patterns
+//!   before the call; board text goes into the store as cell text and comes back out of the
+//!   markdown escaped (`board_md::escape_cell`); results are JSON, so no control byte reaches
+//!   the model raw. Nothing a caller sends reaches a shell.
+//! - Board writes go through [`BoardStore`], which re-renders the markdown after each change. A
+//!   revision the caller names that is not the board's, or a board that moved on under this
+//!   handle, is refused with the current revision and nothing is applied.
+//! - Heavy runs: a named command comes from the `## Commands` table of the project profile
+//!   (rows whose status starts with `verified`) or a `cmd_<key>:` line of `local.md`, split into
+//!   argv on blanks, `&&` running the next step only after a zero exit; a free argv only for the
+//!   leader. The call waits a bounded time and returns the result or a handle for
+//!   `heavy_status`; a result carries at most a 16 KiB tail and the log path.
+//! - Questions: at most one open per session and ten per hour; an answer goes back only to the
+//!   session that asked, as the text of its own call, never as a call of any tool.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Component, Path, PathBuf};
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use serde_json::{Map, Value, json};
+
+use super::board::{Board, Row, Status, valid_id};
+use super::board_md;
+use super::heavy::{Heavy, HeavyCommand, HeavyHandle, HeavyStatus, WallLimit};
+use super::mcp::{CALL_LIMIT, CallCtx, Registry, Role, Tool, ToolResult};
+use super::mcp_proto::{self, ToolSpec};
+use super::sched::{self, Caps, Context, Running};
+use super::store::{self, Access, BoardStore, MAIN_FEATURE, StoreError};
+
+/// The longest a call waits for a run or an answer before it returns a handle; below the
+/// server's [`CALL_LIMIT`] so the reply always beats the time-out.
+pub const DEFAULT_WAIT: Duration = Duration::from_secs(45);
+/// Questions per session in any hour (SEC-O12).
+pub const ASKS_PER_HOUR: usize = 10;
+const HOUR: Duration = Duration::from_secs(3600);
+/// Unfinished heavy runs per session: a worker cannot fill the slot queue for everyone.
+const WORKER_ACTIVE_RUNS: usize = 2;
+const LEADER_ACTIVE_RUNS: usize = 4;
+/// Finished runs whose result stays readable through `heavy_status`.
+const KEEP_FINISHED_RUNS: usize = 256;
+/// The text of a result; a reply frame (1 MiB) also carries JSON escaping and the envelope.
+const MAX_RESULT: usize = 256 * 1024;
+const MAX_TASK: u64 = 2000;
+const MAX_CELL: u64 = 1000;
+const MAX_QUESTION: u64 = 2000;
+const MAX_ANSWER: usize = 8000;
+const MAX_ARGV: u64 = 64;
+const MAX_ARG: u64 = 4096;
+const MAX_PARAMS: usize = 8;
+/// Characters of the command line a run result repeats.
+const MAX_DISPLAY: usize = 512;
+
+// ---------------------------------------------------------------- configuration
+
+/// What the tools need from the app; `orch/runtime.rs` builds it.
+#[derive(Debug, Clone)]
+pub struct ToolConfig {
+    /// The main worktree (absolute); profile, local.md and boards are read here only, never
+    /// from a worker's worktree.
+    pub repo: PathBuf,
+    /// The board a call without `board` uses.
+    pub feature: String,
+    pub caps: Caps,
+    /// Dependencies satisfied outside the board (see [`sched::Context`]).
+    pub external_done: HashSet<String>,
+    /// Upper bound of every wait inside a call (`wait_ms` is clamped to it).
+    pub wait: Duration,
+}
+
+impl ToolConfig {
+    pub fn new(repo: &Path, feature: &str) -> ToolConfig {
+        ToolConfig {
+            repo: lexical(repo),
+            feature: feature.to_owned(),
+            caps: Caps {
+                max_agents: 3,
+                max_verifiers: 3,
+            },
+            external_done: HashSet::new(),
+            wait: DEFAULT_WAIT,
+        }
+    }
+}
+
+/// Shared state of all tools of one server.
+pub struct ToolEnv {
+    cfg: ToolConfig,
+    access: Access,
+    boards: Mutex<HashMap<String, BoardStore>>,
+    notices: Mutex<Vec<String>>,
+    heavy: Heavy,
+    runs: Mutex<Runs>,
+    asks: AskBook,
+}
+
+impl std::fmt::Debug for ToolEnv {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ToolEnv")
+            .field("repo", &self.cfg.repo)
+            .field("feature", &self.cfg.feature)
+            .finish_non_exhaustive()
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl ToolEnv {
+    pub fn new(mut cfg: ToolConfig, access: Access, heavy: Heavy) -> Arc<ToolEnv> {
+        cfg.wait = cfg
+            .wait
+            .min(CALL_LIMIT.saturating_sub(Duration::from_secs(5)));
+        Arc::new(ToolEnv {
+            cfg,
+            access,
+            boards: Mutex::new(HashMap::new()),
+            notices: Mutex::new(Vec::new()),
+            heavy,
+            runs: Mutex::new(Runs::default()),
+            asks: AskBook::default(),
+        })
+    }
+
+    /// The questions sessions asked; the UI (ask_user) and the leader's agent tools
+    /// (ask_leader) answer through it.
+    pub fn asks(&self) -> &AskBook {
+        &self.asks
+    }
+
+    /// Store notices met by tool calls (re-imported, refused, kept copies), each once.
+    pub fn take_notices(&self) -> Vec<String> {
+        std::mem::take(&mut *lock(&self.notices))
+    }
+
+    /// Runs `f` on the feature's store (opened on first use), then collects its notices.
+    fn with_store<T>(
+        &self,
+        feature: &str,
+        f: impl FnOnce(&mut BoardStore) -> Result<T, Failure>,
+    ) -> Result<(T, Vec<String>), Failure> {
+        let mut boards = lock(&self.boards);
+        if !boards.contains_key(feature) {
+            let s = BoardStore::open(&self.cfg.repo, feature, self.access.clone())
+                .map_err(Failure::store)?;
+            boards.insert(feature.to_owned(), s);
+        }
+        let Some(s) = boards.get_mut(feature) else {
+            return Err(Failure::text("board not open"));
+        };
+        let out = f(s);
+        let notices = s.take_notices();
+        drop(boards);
+        lock(&self.notices).extend(notices.iter().cloned());
+        out.map(|v| (v, notices))
+    }
+
+    fn threat_model(&self, feature: &str) -> bool {
+        let name = if feature == MAIN_FEATURE {
+            "02_threat-model.md".to_owned()
+        } else {
+            format!("02_threat-model-{feature}.md")
+        };
+        matches!(
+            store::read_team_file(&self.cfg.repo, true, &name),
+            Ok(Some(_))
+        )
+    }
+}
+
+/// A refused or failed call: text for the model plus the board revision when it matters.
+#[derive(Debug)]
+struct Failure {
+    text: String,
+    revision: Option<u64>,
+}
+
+impl Failure {
+    fn text(t: impl Into<String>) -> Failure {
+        Failure {
+            text: t.into(),
+            revision: None,
+        }
+    }
+
+    fn store(e: StoreError) -> Failure {
+        match e {
+            StoreError::Stale { expected, found } => Failure {
+                text: format!(
+                    "revision conflict: the board moved to revision {found} (this view had \
+                     {expected}); nothing was applied, read it again with board_list and retry"
+                ),
+                revision: Some(found),
+            },
+            StoreError::Diverged { revision } => Failure {
+                text: format!(
+                    "the markdown board was edited outside vr-ide and re-imported as revision \
+                     {revision}; nothing was applied, read it again with board_list and retry"
+                ),
+                revision: Some(revision),
+            },
+            other => Failure::text(other.to_string()),
+        }
+    }
+
+    fn result(self) -> ToolResult {
+        ToolResult {
+            text: self.text,
+            is_error: true,
+            structured: self.revision.map(|r| json!({"revision": r})),
+        }
+    }
+}
+
+/// A JSON answer as text (escaped, so hostile cell text reaches the model inert).
+fn json_result(v: &Value) -> ToolResult {
+    let text = v.to_string();
+    if text.len() > MAX_RESULT {
+        return ToolResult::err("result too large; narrow it (board_list ids or status)");
+    }
+    ToolResult::ok(text)
+}
+
+/// Plain text for a question or answer: control, bidi and zero-width characters dropped,
+/// newlines kept.
+fn plain(text: &str, max: usize) -> String {
+    text.chars()
+        .filter(|&c| {
+            c == '\n'
+                || !(c.is_control()
+                    || matches!(c, '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}'))
+        })
+        .take(max)
+        .collect()
+}
+
+/// The path with `.` and trailing slashes removed (no file system access).
+fn lexical(p: &Path) -> PathBuf {
+    p.components().filter(|c| *c != Component::CurDir).collect()
+}
+
+/// An absolute path made only of plain names (no `.` or `..`), so it can be compared as text.
+fn plain_abs(cwd: &str) -> Option<PathBuf> {
+    let p = Path::new(cwd);
+    let ok = p.is_absolute()
+        && p.components().all(|c| {
+            matches!(
+                c,
+                Component::RootDir | Component::Normal(_) | Component::CurDir
+            )
+        });
+    ok.then(|| lexical(p))
+}
+
+/// The key of the ask and heavy budgets. P2-12: a developer and a verifier on one task share
+/// `worker:<task id>` until `Role::Worker` names the agent; add the agent role to the key then.
+fn session_of(role: &Role) -> String {
+    match role {
+        Role::Leader => "leader".to_owned(),
+        Role::Worker { task_id, .. } => format!("worker:{task_id}"),
+    }
+}
+
+// ---------------------------------------------------------------- argument patterns
+
+fn valid_feature(f: &str) -> bool {
+    store::board_names(f).is_ok()
+}
+
+fn numbered(s: &str, prefix: &str) -> Option<u64> {
+    let digits = s.strip_prefix(prefix)?;
+    if digits.is_empty() || digits.len() > 12 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+/// A command parameter becomes one argv element: no option, path escape or shell syntax.
+fn valid_param(v: &str) -> bool {
+    let mut chars = v.chars();
+    let first_ok = chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+    first_ok
+        && v.len() <= 128
+        && v.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_.:/+@-".contains(c))
+        && !v.split('/').any(|seg| seg == "..")
+}
+
+/// The checks the schema subset cannot express (patterns, one-of).
+fn check_patterns(args: &Value) -> Result<(), String> {
+    if let Some(id) = args.get("id").and_then(Value::as_str)
+        && !valid_id(id)
+    {
+        return Err("$.id: allowed are A-Z a-z 0-9 -, 1 to 16 characters".into());
+    }
+    if let Some(ids) = args.get("ids").and_then(Value::as_array)
+        && ids.iter().any(|i| !i.as_str().is_some_and(valid_id))
+    {
+        return Err("$.ids: allowed are A-Z a-z 0-9 -, 1 to 16 characters".into());
+    }
+    if let Some(f) = args.get("board").and_then(Value::as_str)
+        && !valid_feature(f)
+    {
+        return Err("$.board: allowed are A-Z a-z 0-9 -, 1 to 32 characters".into());
+    }
+    if let Some(h) = args.get("handle").and_then(Value::as_str)
+        && numbered(h, "heavy-").is_none()
+    {
+        return Err("$.handle: expected heavy-<number>".into());
+    }
+    if let Some(q) = args.get("check").and_then(Value::as_str)
+        && numbered(q, "ask-").is_none()
+    {
+        return Err("$.check: expected ask-<number>".into());
+    }
+    if let Some(params) = args.get("params").and_then(Value::as_object) {
+        if params.len() > MAX_PARAMS {
+            return Err("$.params: too many entries".into());
+        }
+        for (k, v) in params {
+            let key_ok = (1..=32).contains(&k.len())
+                && k.bytes().all(|b| {
+                    b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-'
+                });
+            if !key_ok || !v.as_str().is_some_and(valid_param) {
+                return Err(format!(
+                    "$.params.{}: names are [a-z0-9_-], values [A-Za-z0-9_.:/+@-] without a \
+                     leading - or a .. segment",
+                    mcp_proto::clip(k)
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------- board helpers
+
+const ROW_TEXT_FIELDS: &[(&str, u64)] = &[
+    ("task", MAX_TASK),
+    ("owner", MAX_CELL),
+    ("depends", MAX_CELL),
+    ("tags", MAX_CELL),
+    ("rules", MAX_CELL),
+    ("files", MAX_CELL),
+    ("verify", MAX_CELL),
+    ("size", MAX_CELL),
+    ("model", MAX_CELL),
+];
+
+/// Statuses a leader may set; `running` and `merging` belong to vr-ide's own lifecycle.
+// TODO(P2-8b): decide whether `done` stays settable here or only comes from the gated
+// merge_task (or is allowed with a notice), and whether a running/merging row may be moved.
+const SETTABLE: &[&str] = &[
+    "queued",
+    "waiting",
+    "in progress",
+    "review",
+    "qc",
+    "fix",
+    "paused",
+    "blocked",
+    "done",
+    "dropped",
+    "split",
+];
+
+fn set_field(row: &mut Row, key: &str, v: &str) {
+    let v = v.to_owned();
+    match key {
+        "task" => row.task = v,
+        "owner" => row.owner = v,
+        "depends" => row.depends = v,
+        "tags" => row.tags = v,
+        "rules" => row.rules = v,
+        "files" => {
+            row.files_cell = v;
+            row.files.clear();
+        }
+        "verify" => row.verify = v,
+        "size" => row.size = v,
+        "model" => row.model = v,
+        _ => {}
+    }
+}
+
+/// Puts `row` at `index` (or appends it) and returns it as the rendered markdown reads back:
+/// escaped text, normalized files and its problems. The table must keep its row count, so no
+/// cell text can add or split a row.
+fn normalized(board: &Board, index: Option<usize>, row: Row) -> Result<Row, Failure> {
+    let mut next = board.clone();
+    let runtime = row.runtime.clone();
+    let at = match index {
+        Some(i) => {
+            next.rows[i] = row;
+            i
+        }
+        None => {
+            next.rows.push(row);
+            next.rows.len() - 1
+        }
+    };
+    let parsed = board_md::parse(&board_md::render(&next))
+        .map_err(|e| Failure::text(format!("the row cannot be rendered: {e}")))?;
+    let Some(back) = parsed
+        .rows
+        .get(at)
+        .filter(|_| parsed.rows.len() == next.rows.len())
+    else {
+        return Err(Failure::text("the row cannot be rendered as one table row"));
+    };
+    if back.id != next.rows[at].id {
+        return Err(Failure::text("the row cannot be rendered as one table row"));
+    }
+    let mut back = back.clone();
+    back.runtime = runtime;
+    Ok(back)
+}
+
+fn row_json(r: &Row) -> Value {
+    let mut v = json!({
+        "id": r.id, "task": r.task, "owner": r.owner, "depends": r.depends, "tags": r.tags,
+        "rules": r.rules, "files_cell": r.files_cell, "files": r.files, "verify": r.verify,
+        "size": r.size, "model": r.model, "status": r.status, "rounds": r.rounds,
+    });
+    if !r.problems.is_empty() {
+        v["problems"] = json!(r.problems);
+    }
+    if !r.runtime.is_empty() {
+        v["runtime"] = serde_json::to_value(&r.runtime).unwrap_or(Value::Null);
+    }
+    v
+}
+
+/// Rows a running developer holds, read from the board (verifiers arrive with the agent tools).
+fn running_of(board: &Board) -> Vec<Running> {
+    board
+        .rows
+        .iter()
+        .filter(|r| {
+            matches!(
+                r.status_kind(),
+                Some(Status::InProgress | Status::Running | Status::Merging)
+            )
+        })
+        .map(|r| Running {
+            id: r.id.clone(),
+            role: sched::Role::Developer,
+            files: r.files.clone(),
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------- commands (SEC-O7)
+
+/// Named commands: the profile's verified ones and `local.md`'s `cmd_<key>:` lines (the
+/// machine's own; they win over a profile row of the same name).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct CommandBook {
+    /// Key (lower case, single spaces) → steps (`&&`) → argv template.
+    entries: Vec<(String, Vec<Vec<String>>)>,
+    /// Rows not offered and why.
+    skipped: Vec<(String, String)>,
+}
+
+/// A command name as matched: lower case, `_` read as a space, single spaces. So local.md's
+/// `cmd_lint_changed_crate` is the profile's `lint changed crate`, and callers may write either.
+fn norm_key(k: &str) -> String {
+    k.replace('_', " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+/// `<name>` placeholders of a token, or why the token is refused.
+fn placeholders(tok: &str) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    let mut rest = tok;
+    while let Some(open) = rest.find(['<', '>']) {
+        if rest.as_bytes()[open] == b'>' {
+            return Err(format!("{tok:?}: stray >"));
+        }
+        let after = &rest[open + 1..];
+        let close = after
+            .find('>')
+            .ok_or_else(|| format!("{tok:?}: unclosed <"))?;
+        let name = &after[..close];
+        let ok = (1..=32).contains(&name.len())
+            && name.starts_with(|c: char| c.is_ascii_lowercase())
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-');
+        if !ok {
+            return Err(format!("{tok:?}: bad placeholder"));
+        }
+        out.push(name.to_owned());
+        rest = &after[close + 1..];
+    }
+    Ok(out)
+}
+
+/// Splits a command line into `&&` steps of argv tokens. Anything a shell would interpret
+/// (quotes, pipes, redirection, variables, globs, subshells, comments) is refused rather than
+/// guessed; a leading `run-heavy.sh` is dropped, since run_heavy already holds a slot.
+pub fn split_command(line: &str) -> Result<Vec<Vec<String>>, String> {
+    const SHELL: &str = "|;&$`'\"(){}*?~!#\\[]";
+    let mut toks: Vec<&str> = line.split_whitespace().collect();
+    if toks
+        .first()
+        .is_some_and(|t| *t == "run-heavy.sh" || t.ends_with("/run-heavy.sh"))
+    {
+        toks.remove(0);
+    }
+    let mut steps = vec![Vec::new()];
+    for t in toks {
+        if t == "&&" {
+            steps.push(Vec::new());
+            continue;
+        }
+        if let Some(c) = t.chars().find(|c| SHELL.contains(*c)) {
+            return Err(format!("shell syntax {c:?} in {t:?}"));
+        }
+        placeholders(t)?;
+        if let Some(step) = steps.last_mut() {
+            step.push(t.to_owned());
+        }
+    }
+    if steps.iter().any(Vec::is_empty) {
+        return Err("empty command or step".into());
+    }
+    if steps
+        .iter()
+        .any(|s| s[0].contains('=') || s[0].contains('<'))
+    {
+        return Err("a step must start with a program name".into());
+    }
+    Ok(steps)
+}
+
+/// The cell text of a markdown table line (`| a | b |` → `["a", "b"]`).
+fn table_cells(line: &str) -> Option<Vec<String>> {
+    let t = line.trim();
+    let inner = t.strip_prefix('|')?.strip_suffix('|')?;
+    Some(inner.split('|').map(|c| c.trim().to_owned()).collect())
+}
+
+/// The command of a cell that is exactly one code span.
+fn code_span(cell: &str) -> Option<&str> {
+    let inner = cell.strip_prefix('`')?.strip_suffix('`')?;
+    (!inner.contains('`')).then_some(inner)
+}
+
+impl CommandBook {
+    /// Parses the profile's `## Commands` table and `local.md`.
+    pub fn parse(profile: &str, local: &str) -> CommandBook {
+        let mut book = CommandBook::default();
+        let mut found: Vec<(String, String)> = Vec::new();
+        let mut in_section = false;
+        let mut header: Option<(usize, usize, usize)> = None;
+        for line in profile.lines() {
+            let t = line.trim();
+            if t.starts_with('#') {
+                in_section = norm_key(t.trim_start_matches('#')) == "commands";
+                header = None;
+                continue;
+            }
+            if !in_section || !t.starts_with('|') {
+                continue;
+            }
+            let Some(cells) = table_cells(t) else {
+                continue;
+            };
+            let Some((p, c, s)) = header else {
+                let find = |name: &str| cells.iter().position(|x| norm_key(x) == name);
+                if let (Some(p), Some(c), Some(s)) =
+                    (find("purpose"), find("command"), find("status"))
+                {
+                    header = Some((p, c, s));
+                }
+                continue;
+            };
+            if cells
+                .iter()
+                .all(|x| x.chars().all(|ch| ch == '-' || ch == ':'))
+            {
+                continue;
+            }
+            let (Some(purpose), Some(cmd), Some(status)) =
+                (cells.get(p), cells.get(c), cells.get(s))
+            else {
+                continue;
+            };
+            let key = norm_key(purpose);
+            if !norm_key(status).starts_with("verified") {
+                book.skipped.push((key, "not verified".into()));
+                continue;
+            }
+            match code_span(cmd) {
+                Some(line) => found.push((key, line.to_owned())),
+                None => book
+                    .skipped
+                    .push((key, "the cell is not one command".into())),
+            }
+        }
+        for line in local.lines() {
+            let Some((k, v)) = line.trim().split_once(':') else {
+                continue;
+            };
+            let Some(name) = k.trim().strip_prefix("cmd_") else {
+                continue;
+            };
+            let key_ok = (1..=32).contains(&name.len())
+                && name.bytes().all(|b| {
+                    b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-'
+                });
+            if !key_ok {
+                continue;
+            }
+            let v = v.split(" #").next().unwrap_or("").trim();
+            let v = code_span(v).unwrap_or(v);
+            let name = norm_key(name);
+            found.retain(|(key, _)| *key != name);
+            found.push((name, v.to_owned()));
+        }
+        for (key, line) in found {
+            match split_command(&line) {
+                Ok(steps) => {
+                    book.entries.retain(|(k, _)| *k != key);
+                    book.entries.push((key, steps));
+                }
+                Err(why) => book.skipped.push((key, why)),
+            }
+        }
+        book
+    }
+
+    /// The book of the repo's main worktree (`.vr-team/project-profile.md`, `.vr-team/local.md`).
+    pub fn load(repo: &Path) -> CommandBook {
+        let read = |name: &str| {
+            store::read_team_file(repo, false, name)
+                .ok()
+                .flatten()
+                .map(|b| String::from_utf8_lossy(&b).into_owned())
+                .unwrap_or_default()
+        };
+        CommandBook::parse(&read("project-profile.md"), &read("local.md"))
+    }
+
+    pub fn keys(&self) -> Vec<&str> {
+        self.entries.iter().map(|(k, _)| k.as_str()).collect()
+    }
+
+    /// The argv steps of `key` with every placeholder filled by exactly one parameter.
+    pub fn resolve(
+        &self,
+        key: &str,
+        params: &Map<String, Value>,
+    ) -> Result<Vec<Vec<String>>, String> {
+        let key = norm_key(key);
+        let Some((_, steps)) = self.entries.iter().find(|(k, _)| *k == key) else {
+            let why = self
+                .skipped
+                .iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, w)| format!(" ({w})"))
+                .unwrap_or_default();
+            let known = mcp_proto::clip(&self.keys().join(", "));
+            return Err(format!(
+                "no command named {:?}{why}; named commands: {known}",
+                mcp_proto::clip(&key)
+            ));
+        };
+        let mut used = HashSet::new();
+        let mut out = Vec::new();
+        for step in steps {
+            let mut argv = Vec::new();
+            for tok in step {
+                let mut t = tok.clone();
+                for name in placeholders(tok)? {
+                    let v = params
+                        .get(&name)
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| format!("missing params.{name}"))?;
+                    t = t.replace(&format!("<{name}>"), v);
+                    used.insert(name);
+                }
+                argv.push(t);
+            }
+            out.push(argv);
+        }
+        if let Some(extra) = params.keys().find(|k| !used.contains(*k)) {
+            return Err(format!(
+                "params.{} is not used by this command",
+                mcp_proto::clip(extra)
+            ));
+        }
+        Ok(out)
+    }
+}
+
+// ---------------------------------------------------------------- heavy runs
+
+#[derive(Debug, Clone)]
+struct RunDone {
+    exit: i32,
+    stalled: bool,
+    tail: String,
+    log: Option<PathBuf>,
+    /// 1-based step that ended the run.
+    step: usize,
+}
+
+#[derive(Debug)]
+struct RunState {
+    current: Option<HeavyHandle>,
+    step: usize,
+    done: Option<RunDone>,
+}
+
+#[derive(Debug)]
+struct Run {
+    owner: String,
+    display: String,
+    steps: usize,
+    state: Mutex<RunState>,
+    changed: Condvar,
+}
+
+impl Run {
+    fn finish(&self, d: RunDone) {
+        lock(&self.state).done = Some(d);
+        self.changed.notify_all();
+    }
+
+    fn wait_done(&self, max: Duration) {
+        let deadline = Instant::now() + max;
+        let mut st = lock(&self.state);
+        while st.done.is_none() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return;
+            }
+            st = self
+                .changed
+                .wait_timeout(st, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct Runs {
+    next: u64,
+    map: HashMap<u64, Arc<Run>>,
+    order: VecDeque<u64>,
+}
+
+impl Runs {
+    fn active(&self, owner: &str) -> usize {
+        self.map
+            .values()
+            .filter(|r| r.owner == owner && lock(&r.state).done.is_none())
+            .count()
+    }
+
+    /// Drops the oldest finished runs beyond [`KEEP_FINISHED_RUNS`].
+    fn prune(&mut self) {
+        let finished: Vec<u64> = self
+            .order
+            .iter()
+            .copied()
+            .filter(|id| {
+                self.map
+                    .get(id)
+                    .is_some_and(|r| lock(&r.state).done.is_some())
+            })
+            .collect();
+        let excess = finished.len().saturating_sub(KEEP_FINISHED_RUNS);
+        for id in finished.into_iter().take(excess) {
+            self.map.remove(&id);
+            self.order.retain(|x| *x != id);
+        }
+    }
+}
+
+/// Runs the steps one after another in heavy slots; a step that exits non-zero ends the run.
+fn drive(heavy: Heavy, run: Arc<Run>, steps: Vec<HeavyCommand>) {
+    let total = steps.len();
+    for (i, cmd) in steps.into_iter().enumerate() {
+        let h = match heavy.run(cmd, WallLimit::Default) {
+            Ok(h) => h,
+            Err(e) => {
+                run.finish(RunDone {
+                    exit: 126,
+                    stalled: false,
+                    tail: format!("cannot start: {e}"),
+                    log: None,
+                    step: i + 1,
+                });
+                return;
+            }
+        };
+        {
+            let mut st = lock(&run.state);
+            st.current = Some(h);
+            st.step = i + 1;
+        }
+        let result = loop {
+            match heavy.wait(h, Duration::from_secs(60)) {
+                Some(HeavyStatus::Done(r)) => break Some(r),
+                Some(_) => continue,
+                None => break None,
+            }
+        };
+        let Some(r) = result else {
+            run.finish(RunDone {
+                exit: 126,
+                stalled: false,
+                tail: "the run record was lost".into(),
+                log: None,
+                step: i + 1,
+            });
+            return;
+        };
+        if r.exit != 0 || i + 1 == total {
+            run.finish(RunDone {
+                exit: r.exit,
+                stalled: r.stalled,
+                tail: r.tail,
+                log: Some(r.log),
+                step: i + 1,
+            });
+            return;
+        }
+    }
+}
+
+impl ToolEnv {
+    fn run_status(&self, id: u64, run: &Run) -> Value {
+        let handle = format!("heavy-{id}");
+        let st = lock(&run.state);
+        if let Some(d) = &st.done {
+            return json!({
+                "handle": handle, "state": "done", "command": run.display, "exit": d.exit,
+                "stalled": d.stalled, "step": format!("{}/{}", d.step, run.steps),
+                "log": d.log, "tail": d.tail,
+            });
+        }
+        let step = format!("{}/{}", st.step.max(1), run.steps);
+        match st.current.and_then(|h| self.heavy.status(h)) {
+            Some(HeavyStatus::Running { slot, log, .. }) => json!({
+                "handle": handle, "state": "running", "command": run.display, "step": step,
+                "slot": slot, "log": log,
+            }),
+            Some(HeavyStatus::Queued { holders }) => json!({
+                "handle": handle, "state": "queued", "command": run.display, "step": step,
+                "holders": holders,
+            }),
+            _ => json!({"handle": handle, "state": "queued", "command": run.display, "step": step}),
+        }
+    }
+
+    /// The cwd of a run: a worker's own worktree only; the leader's repo root (default) or a
+    /// task worktree `<repo>/.claude/worktrees/<id>`.
+    fn run_cwd(&self, role: &Role, cwd: Option<&str>) -> Result<PathBuf, String> {
+        match role {
+            Role::Worker { worktree, .. } => {
+                let own = lexical(worktree);
+                match cwd {
+                    None => Ok(own),
+                    Some(c) if plain_abs(c).as_ref() == Some(&own) => Ok(own),
+                    Some(_) => Err("a worker runs only in its own worktree; leave cwd out".into()),
+                }
+            }
+            Role::Leader => {
+                let Some(c) = cwd else {
+                    return Ok(self.cfg.repo.clone());
+                };
+                let p = plain_abs(c).ok_or("cwd must be an absolute path without . or ..")?;
+                if p == self.cfg.repo {
+                    return Ok(p);
+                }
+                let trees = self.cfg.repo.join(".claude").join("worktrees");
+                let rest = p.strip_prefix(&trees).map_err(
+                    |_| "cwd must be the repo root or a task worktree under .claude/worktrees/",
+                )?;
+                let mut parts = rest.components();
+                match (parts.next(), parts.next()) {
+                    (Some(Component::Normal(n)), None)
+                        if n.to_str()
+                            .is_some_and(|n| valid_id(n) || n == "_integration") =>
+                    {
+                        Ok(p)
+                    }
+                    _ => Err(
+                        "cwd must be the repo root or a task worktree under .claude/worktrees/"
+                            .into(),
+                    ),
+                }
+            }
+        }
+    }
+
+    fn run_heavy(&self, ctx: &CallCtx, args: &Value) -> Result<Value, String> {
+        let session = session_of(&ctx.role);
+        let steps: Vec<Vec<String>> = match (args.get("command"), args.get("argv")) {
+            (Some(name), None) => {
+                let empty = Map::new();
+                let params = args
+                    .get("params")
+                    .and_then(Value::as_object)
+                    .unwrap_or(&empty);
+                CommandBook::load(&self.cfg.repo).resolve(name.as_str().unwrap_or(""), params)?
+            }
+            (None, Some(argv)) => {
+                if ctx.role != Role::Leader {
+                    return Err("free commands are for the leader only; name a profile or local.md command (SEC-O7)".into());
+                }
+                if args.get("params").is_some() {
+                    return Err("params belong to a named command".into());
+                }
+                let argv: Vec<String> = argv
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|v| v.as_str().map(str::to_owned))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                vec![argv]
+            }
+            _ => return Err("give exactly one of command or argv".into()),
+        };
+        let cwd = self.run_cwd(&ctx.role, args.get("cwd").and_then(Value::as_str))?;
+        // local-only (SEC-O13): heavy runs are local processes; the server never starts in a
+        // remote window (P2-0).
+        let cmds = steps
+            .iter()
+            .map(|argv| HeavyCommand::new(argv.clone(), cwd.clone())) // place: local-state
+            .collect::<Result<Vec<_>, _>>()?;
+        // Clipped and plain: every result repeats it, and a result keeps its exit and log.
+        let display = plain(
+            &steps
+                .iter()
+                .map(|s| s.join(" "))
+                .collect::<Vec<_>>()
+                .join(" && "),
+            MAX_DISPLAY,
+        );
+        let cap = if ctx.role == Role::Leader {
+            LEADER_ACTIVE_RUNS
+        } else {
+            WORKER_ACTIVE_RUNS
+        };
+        let (id, run) = {
+            let mut runs = lock(&self.runs);
+            if runs.active(&session) >= cap {
+                return Err(format!(
+                    "{cap} runs of this session are still queued or running; poll them with heavy_status first"
+                ));
+            }
+            runs.next += 1;
+            let id = runs.next;
+            let run = Arc::new(Run {
+                owner: session,
+                display,
+                steps: cmds.len(),
+                state: Mutex::new(RunState {
+                    current: None,
+                    step: 0,
+                    done: None,
+                }),
+                changed: Condvar::new(),
+            });
+            runs.map.insert(id, run.clone());
+            runs.order.push_back(id);
+            runs.prune();
+            (id, run)
+        };
+        let (heavy, r) = (self.heavy.clone(), run.clone());
+        if let Err(e) = std::thread::Builder::new()
+            .name(format!("vr-tool-heavy-{id}"))
+            .spawn(move || drive(heavy, r, cmds))
+        {
+            run.finish(RunDone {
+                exit: 126,
+                stalled: false,
+                tail: format!("cannot start: {e}"),
+                log: None,
+                step: 1,
+            });
+        }
+        run.wait_done(self.wait_of(args));
+        Ok(self.run_status(id, &run))
+    }
+
+    fn heavy_status(&self, ctx: &CallCtx, args: &Value) -> Result<Value, String> {
+        let id = args
+            .get("handle")
+            .and_then(Value::as_str)
+            .and_then(|h| numbered(h, "heavy-"))
+            .ok_or("bad handle")?;
+        let session = session_of(&ctx.role);
+        let run = lock(&self.runs).map.get(&id).cloned();
+        // A worker sees only its own runs; another session's handle reads as unknown.
+        let run = run
+            .filter(|r| ctx.role == Role::Leader || r.owner == session)
+            .ok_or("unknown handle")?;
+        run.wait_done(self.wait_of(args));
+        Ok(self.run_status(id, &run))
+    }
+
+    fn wait_of(&self, args: &Value) -> Duration {
+        args.get("wait_ms")
+            .and_then(Value::as_u64)
+            .map_or(self.cfg.wait, |ms| {
+                Duration::from_millis(ms).min(self.cfg.wait)
+            })
+    }
+}
+
+// ---------------------------------------------------------------- questions (SEC-O12)
+
+/// Who a question is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AskTarget {
+    /// ask_user: the UI shows one notice.
+    User,
+    /// ask_leader: the leader answers through its agent tools.
+    Leader,
+}
+
+/// What the app shows; sent when a question is asked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AskEvent {
+    pub id: String,
+    /// `leader` or `worker:<task id>`.
+    pub from: String,
+    pub to: AskTarget,
+    pub question: String,
+}
+
+#[derive(Debug)]
+struct Ask {
+    session: String,
+    to: AskTarget,
+    question: String,
+    answer: Option<String>,
+}
+
+#[derive(Debug, Default)]
+struct AskState {
+    next: u64,
+    /// Asked and not yet delivered (an answered question stays until its session reads it).
+    open: HashMap<u64, Ask>,
+    /// When each session asked, within the last hour.
+    recent: HashMap<String, VecDeque<Instant>>,
+}
+
+/// The open questions of all sessions.
+#[derive(Debug, Default)]
+pub struct AskBook {
+    state: Mutex<AskState>,
+    changed: Condvar,
+    events: Mutex<Option<Sender<AskEvent>>>,
+}
+
+impl AskBook {
+    pub fn set_events(&self, tx: Sender<AskEvent>) {
+        *lock(&self.events) = Some(tx);
+    }
+
+    /// Answers an open question (plain text, cut at 8000 characters); false when it is unknown
+    /// or already answered.
+    /// `to` is who answers: the UI passes `User`, the leader's agent tools `Leader`; a question
+    /// meant for the other party is refused.
+    pub fn answer(&self, id: &str, to: AskTarget, text: &str) -> bool {
+        let Some(n) = numbered(id, "ask-") else {
+            return false;
+        };
+        let mut st = lock(&self.state);
+        match st.open.get_mut(&n) {
+            Some(a) if a.answer.is_none() && a.to == to => {
+                a.answer = Some(plain(text, MAX_ANSWER));
+                drop(st);
+                self.changed.notify_all();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Unanswered questions for `to`, oldest first: `(id, from, question)`.
+    pub fn open_for(&self, to: AskTarget) -> Vec<(String, String, String)> {
+        let st = lock(&self.state);
+        let mut v: Vec<_> = st
+            .open
+            .iter()
+            .filter(|(_, a)| a.to == to && a.answer.is_none())
+            .map(|(n, a)| (*n, a.session.clone(), a.question.clone()))
+            .collect();
+        v.sort_by_key(|(n, _, _)| *n);
+        v.into_iter()
+            .map(|(n, s, q)| (format!("ask-{n}"), s, q))
+            .collect()
+    }
+
+    /// Drops the questions of a session that ended.
+    pub fn drop_session(&self, session: &str) {
+        lock(&self.state).open.retain(|_, a| a.session != session);
+    }
+
+    fn ask(&self, session: &str, to: AskTarget, question: &str) -> Result<u64, String> {
+        let question = plain(question, MAX_QUESTION as usize);
+        if question.trim().is_empty() {
+            return Err("the question is empty".into());
+        }
+        let mut st = lock(&self.state);
+        if let Some(n) = st
+            .open
+            .iter()
+            .find(|(_, a)| a.session == session)
+            .map(|(n, _)| *n)
+        {
+            return Err(format!(
+                "this session already has an open question (ask-{n}); wait for it with check"
+            ));
+        }
+        let now = Instant::now();
+        let recent = st.recent.entry(session.to_owned()).or_default();
+        while recent
+            .front()
+            .is_some_and(|t| now.duration_since(*t) >= HOUR)
+        {
+            recent.pop_front();
+        }
+        if recent.len() >= ASKS_PER_HOUR {
+            return Err(format!(
+                "at most {ASKS_PER_HOUR} questions per hour; decide with what you have"
+            ));
+        }
+        recent.push_back(now);
+        st.next += 1;
+        let n = st.next;
+        st.open.insert(
+            n,
+            Ask {
+                session: session.to_owned(),
+                to,
+                question: question.clone(),
+                answer: None,
+            },
+        );
+        drop(st);
+        if let Some(tx) = lock(&self.events).as_ref() {
+            let _ = tx.send(AskEvent {
+                id: format!("ask-{n}"),
+                from: session.to_owned(),
+                to,
+                question,
+            });
+        }
+        Ok(n)
+    }
+
+    /// Waits up to `max` for the answer of the session's own question `n`; the answer is
+    /// delivered once and the question closed. `Err` when `n` is not this session's.
+    fn collect(&self, session: &str, n: u64, max: Duration) -> Result<Option<String>, String> {
+        let deadline = Instant::now() + max;
+        let mut st = lock(&self.state);
+        loop {
+            match st.open.get(&n) {
+                Some(a) if a.session == session => {
+                    if a.answer.is_some() {
+                        return Ok(st.open.remove(&n).and_then(|a| a.answer));
+                    }
+                }
+                _ => return Err("unknown question".into()),
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Ok(None);
+            }
+            st = self
+                .changed
+                .wait_timeout(st, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+    }
+}
+
+impl ToolEnv {
+    fn ask_tool(&self, ctx: &CallCtx, args: &Value, to: AskTarget) -> Result<Value, String> {
+        let session = session_of(&ctx.role);
+        let n = match (args.get("question"), args.get("check")) {
+            (Some(q), None) => self.asks.ask(&session, to, q.as_str().unwrap_or(""))?,
+            (None, Some(c)) => numbered(c.as_str().unwrap_or(""), "ask-").ok_or("bad check")?,
+            _ => return Err("give exactly one of question or check".into()),
+        };
+        let id = format!("ask-{n}");
+        match self.asks.collect(&session, n, self.wait_of(args))? {
+            Some(answer) => Ok(json!({"id": id, "state": "answered", "answer": answer})),
+            None => Ok(json!({
+                "id": id, "state": "open",
+                "note": "no answer yet; call again with {\"check\": id} to keep waiting",
+            })),
+        }
+    }
+}
+
+// ---------------------------------------------------------------- board tools
+
+impl ToolEnv {
+    fn feature_of(&self, args: &Value) -> String {
+        args.get("board")
+            .and_then(Value::as_str)
+            .unwrap_or(&self.cfg.feature)
+            .to_owned()
+    }
+
+    /// The caller's `revision`, when given, must be the board's.
+    fn check_revision(s: &BoardStore, args: &Value) -> Result<(), Failure> {
+        let current = s
+            .revision()
+            .ok_or_else(|| Failure::store(StoreError::NoBoard))?;
+        match args.get("revision").and_then(Value::as_u64) {
+            Some(r) if r != current => Err(Failure {
+                text: format!(
+                    "revision conflict: the board is at revision {current}, the call names {r}; \
+                     nothing was applied, read it again with board_list and retry"
+                ),
+                revision: Some(current),
+            }),
+            _ => Ok(()),
+        }
+    }
+
+    fn board_list(&self, args: &Value) -> Result<Value, Failure> {
+        let feature = self.feature_of(args);
+        let ids: Option<HashSet<&str>> = args
+            .get("ids")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).collect());
+        let status = match args.get("status").and_then(Value::as_str) {
+            Some(s) => Some(
+                Status::parse(s).ok_or_else(|| Failure::text(format!("unknown status {s:?}")))?,
+            ),
+            None => None,
+        };
+        let ((revision, rows, issues), notices) = self.with_store(&feature, |s| {
+            s.reload().map_err(Failure::store)?;
+            let b = s
+                .board()
+                .ok_or_else(|| Failure::store(StoreError::NoBoard))?;
+            let rows: Vec<Value> = b
+                .rows
+                .iter()
+                .filter(|r| ids.as_ref().is_none_or(|i| i.contains(r.id.as_str())))
+                .filter(|r| status.is_none_or(|st| r.status_kind() == Some(st)))
+                .map(row_json)
+                .collect();
+            let issues: Vec<String> = b.issues().iter().map(ToString::to_string).collect();
+            Ok((b.revision, rows, issues))
+        })?;
+        let mut out = json!({
+            "board": feature, "revision": revision, "rows": rows,
+            "markdown": self.markdown_name(&feature),
+        });
+        if !issues.is_empty() {
+            out["issues"] = json!(issues);
+        }
+        if !notices.is_empty() {
+            out["notices"] = json!(notices);
+        }
+        Ok(out)
+    }
+
+    fn markdown_name(&self, feature: &str) -> String {
+        store::board_names(feature)
+            .map(|(_, md)| format!("{}/{}/{md}", store::TEAM_DIR, store::WORKSPACE_DIR))
+            .unwrap_or_default()
+    }
+
+    /// Commits one row change (`index` None = append) and answers with the stored row.
+    fn commit_row(
+        &self,
+        feature: &str,
+        args: &Value,
+        build: impl FnOnce(&Board) -> Result<(Option<usize>, Row), Failure>,
+    ) -> Result<Value, Failure> {
+        let ((revision, row), notices) = self.with_store(feature, |s| {
+            Self::check_revision(s, args)?;
+            let board = s
+                .board()
+                .ok_or_else(|| Failure::store(StoreError::NoBoard))?;
+            let (index, row) = build(board)?;
+            let row = normalized(board, index, row)?;
+            let stored = row.clone();
+            let rev = s
+                .update(move |b| match index {
+                    Some(i) => b.rows[i] = row,
+                    None => b.rows.push(row),
+                })
+                .map_err(Failure::store)?;
+            Ok((rev, stored))
+        })?;
+        let mut out = json!({"board": feature, "revision": revision, "row": row_json(&row)});
+        if !notices.is_empty() {
+            out["notices"] = json!(notices);
+        }
+        Ok(out)
+    }
+
+    fn board_add_task(&self, args: &Value) -> Result<Value, Failure> {
+        let feature = self.feature_of(args);
+        self.commit_row(&feature, args, |b| {
+            let id = args["id"].as_str().unwrap_or("");
+            if b.row(id).is_some() {
+                return Err(Failure::text(format!("row {id} already exists")));
+            }
+            let mut row = Row {
+                id: id.to_owned(),
+                status: args
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .unwrap_or("queued")
+                    .to_owned(),
+                ..Row::default()
+            };
+            for (key, _) in ROW_TEXT_FIELDS {
+                if let Some(v) = args.get(*key).and_then(Value::as_str) {
+                    set_field(&mut row, key, v);
+                }
+            }
+            Ok((None, row))
+        })
+    }
+
+    fn board_update_task(&self, args: &Value) -> Result<Value, Failure> {
+        let feature = self.feature_of(args);
+        self.commit_row(&feature, args, |b| {
+            let id = args["id"].as_str().unwrap_or("");
+            let i = b
+                .rows
+                .iter()
+                .position(|r| r.id == id)
+                .ok_or_else(|| Failure::text(format!("no row {id}")))?;
+            let mut row = b.rows[i].clone();
+            for (key, _) in ROW_TEXT_FIELDS {
+                if let Some(v) = args.get(*key).and_then(Value::as_str) {
+                    set_field(&mut row, key, v);
+                }
+            }
+            if let Some(n) = args.get("rounds").and_then(Value::as_u64) {
+                row.rounds = n as u32;
+            }
+            Ok((Some(i), row))
+        })
+    }
+
+    fn board_set_status(&self, args: &Value) -> Result<Value, Failure> {
+        let feature = self.feature_of(args);
+        self.commit_row(&feature, args, |b| {
+            let id = args["id"].as_str().unwrap_or("");
+            let i = b
+                .rows
+                .iter()
+                .position(|r| r.id == id)
+                .ok_or_else(|| Failure::text(format!("no row {id}")))?;
+            let status = args["status"].as_str().unwrap_or("");
+            let mut row = b.rows[i].clone();
+            row.status = match args.get("note").and_then(Value::as_str).map(str::trim) {
+                Some(note) if !note.is_empty() => format!("{status} ({note})"),
+                _ => status.to_owned(),
+            };
+            Ok((Some(i), row))
+        })
+    }
+
+    fn next_ready(&self, args: &Value) -> Result<Value, Failure> {
+        let feature = self.feature_of(args);
+        let threat_model = self.threat_model(&feature);
+        let ctx = Context {
+            external_done: self.cfg.external_done.clone(),
+            threat_model,
+        };
+        let caps = self.cfg.caps;
+        let ((revision, schedule, running), notices) = self.with_store(&feature, |s| {
+            s.reload().map_err(Failure::store)?;
+            let b = s
+                .board()
+                .ok_or_else(|| Failure::store(StoreError::NoBoard))?;
+            let running = running_of(b);
+            let schedule = sched::next_ready(b, &running, caps, &ctx);
+            Ok((b.revision, schedule, running))
+        })?;
+        let role = |r: sched::Role| match r {
+            sched::Role::Developer => "developer",
+            sched::Role::Verifier => "verifier",
+        };
+        let mut out = json!({
+            "board": feature, "revision": revision,
+            "ready": schedule.ready.iter().map(|t| json!({"id": t.id, "role": role(t.role)})).collect::<Vec<_>>(),
+            "blocked": schedule.blocked.iter().map(|b| json!({"id": b.id, "reason": b.reason})).collect::<Vec<_>>(),
+            "running": running.iter().map(|r| r.id.clone()).collect::<Vec<_>>(),
+            "threat_model": threat_model,
+        });
+        if !notices.is_empty() {
+            out["notices"] = json!(notices);
+        }
+        Ok(out)
+    }
+}
+
+// ---------------------------------------------------------------- the tool table
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    BoardList,
+    BoardAdd,
+    BoardUpdate,
+    BoardSetStatus,
+    NextReady,
+    RunHeavy,
+    HeavyStatus,
+    AskUser,
+    AskLeader,
+}
+
+const KINDS: &[Kind] = &[
+    Kind::BoardList,
+    Kind::BoardAdd,
+    Kind::BoardUpdate,
+    Kind::BoardSetStatus,
+    Kind::NextReady,
+    Kind::RunHeavy,
+    Kind::HeavyStatus,
+    Kind::AskUser,
+    Kind::AskLeader,
+];
+
+fn id_schema() -> Value {
+    json!({"type": "string", "minLength": 1, "maxLength": 16, "description": "row ID, [A-Za-z0-9-]{1,16}"})
+}
+
+fn board_schema() -> Value {
+    json!({"type": "string", "minLength": 1, "maxLength": 32, "description": "feature board name (default: the run's board)"})
+}
+
+fn revision_schema() -> Value {
+    json!({"type": "integer", "minimum": 0, "description": "the revision you last read; refused when the board moved on"})
+}
+
+fn wait_schema() -> Value {
+    json!({"type": "integer", "minimum": 0, "maximum": 45000, "description": "how long to wait inside this call (ms)"})
+}
+
+fn row_props(required_id: bool) -> (Map<String, Value>, Vec<&'static str>) {
+    let mut props = Map::new();
+    props.insert("board".into(), board_schema());
+    props.insert("revision".into(), revision_schema());
+    props.insert("id".into(), id_schema());
+    for (key, max) in ROW_TEXT_FIELDS {
+        props.insert((*key).into(), json!({"type": "string", "maxLength": max}));
+    }
+    let required = if required_id {
+        vec!["id", "task", "files"]
+    } else {
+        vec!["id"]
+    };
+    (props, required)
+}
+
+impl Kind {
+    fn name(self) -> &'static str {
+        match self {
+            Kind::BoardList => "board_list",
+            Kind::BoardAdd => "board_add_task",
+            Kind::BoardUpdate => "board_update_task",
+            Kind::BoardSetStatus => "board_set_status",
+            Kind::NextReady => "next_ready",
+            Kind::RunHeavy => "run_heavy",
+            Kind::HeavyStatus => "heavy_status",
+            Kind::AskUser => "ask_user",
+            Kind::AskLeader => "ask_leader",
+        }
+    }
+
+    fn allowed(self, role: &Role) -> bool {
+        match self {
+            Kind::RunHeavy | Kind::HeavyStatus => true,
+            Kind::AskLeader => matches!(role, Role::Worker { .. }),
+            _ => *role == Role::Leader,
+        }
+    }
+
+    fn spec(self) -> ToolSpec {
+        let (description, schema) = match self {
+            Kind::BoardList => (
+                "Rows of the task board (JSON) with its revision; filter by ids or status.",
+                json!({"type": "object", "additionalProperties": false, "properties": {
+                    "board": board_schema(),
+                    "ids": {"type": "array", "maxItems": 64, "items": id_schema()},
+                    "status": {"type": "string", "maxLength": 32},
+                }}),
+            ),
+            Kind::BoardAdd => {
+                let (mut props, required) = row_props(true);
+                props.insert(
+                    "status".into(),
+                    json!({"type": "string", "enum": ["queued", "waiting", "blocked", "paused"]}),
+                );
+                (
+                    "Adds a task row at the end of the board and re-renders the markdown. Files is the Files cell (backticked repo-relative paths or globs).",
+                    json!({"type": "object", "additionalProperties": false, "required": required, "properties": props}),
+                )
+            }
+            Kind::BoardUpdate => {
+                let (mut props, required) = row_props(false);
+                props.insert(
+                    "rounds".into(),
+                    json!({"type": "integer", "minimum": 0, "maximum": 99}),
+                );
+                (
+                    "Changes cells of one row (not its status) and re-renders the markdown.",
+                    json!({"type": "object", "additionalProperties": false, "required": required, "properties": props}),
+                )
+            }
+            Kind::BoardSetStatus => (
+                "Sets the status of one row (with an optional short note) and re-renders the markdown.",
+                json!({"type": "object", "additionalProperties": false, "required": ["id", "status"], "properties": {
+                    "board": board_schema(), "revision": revision_schema(), "id": id_schema(),
+                    "status": {"type": "string", "enum": SETTABLE},
+                    "note": {"type": "string", "maxLength": 200},
+                }}),
+            ),
+            Kind::NextReady => (
+                "Rows that can start now (dependencies done, no file overlap with a running row, within the caps, security rows after the threat model) and why the others wait.",
+                json!({"type": "object", "additionalProperties": false, "properties": {"board": board_schema()}}),
+            ),
+            Kind::RunHeavy => (
+                "Runs a heavy command in a shared slot (same slots as run-heavy.sh). command names a verified profile command or a local.md cmd_ key (placeholders like <crate> filled from params); argv (leader only) is a program and its arguments, never a shell line. Returns the result, or a handle for heavy_status when it takes longer than wait_ms.",
+                json!({"type": "object", "additionalProperties": false, "properties": {
+                    "command": {"type": "string", "minLength": 1, "maxLength": 64},
+                    "params": {"type": "object"},
+                    "argv": {"type": "array", "maxItems": MAX_ARGV, "items": {"type": "string", "maxLength": MAX_ARG}},
+                    "cwd": {"type": "string", "maxLength": 4096},
+                    "wait_ms": wait_schema(),
+                }}),
+            ),
+            Kind::HeavyStatus => (
+                "State of a run_heavy handle: queued (with the slot holders), running, or done with the exit code, a 16 KiB output tail and the log path.",
+                json!({"type": "object", "additionalProperties": false, "required": ["handle"], "properties": {
+                    "handle": {"type": "string", "maxLength": 32}, "wait_ms": wait_schema(),
+                }}),
+            ),
+            Kind::AskUser | Kind::AskLeader => (
+                if self == Kind::AskUser {
+                    "Asks the user one plain-text question (one open at a time, 10 per hour). Waits up to wait_ms for the answer; otherwise call again with check."
+                } else {
+                    "Asks the leader one plain-text question (one open at a time, 10 per hour). Waits up to wait_ms for the answer; otherwise call again with check."
+                },
+                json!({"type": "object", "additionalProperties": false, "properties": {
+                    "question": {"type": "string", "minLength": 1, "maxLength": MAX_QUESTION},
+                    "check": {"type": "string", "maxLength": 32},
+                    "wait_ms": wait_schema(),
+                }}),
+            ),
+        };
+        ToolSpec {
+            name: self.name().into(),
+            description: description.into(),
+            input_schema: schema,
+        }
+    }
+}
+
+/// One registered tool.
+struct TeamTool {
+    kind: Kind,
+    env: Arc<ToolEnv>,
+}
+
+impl Tool for TeamTool {
+    fn spec(&self) -> ToolSpec {
+        self.kind.spec()
+    }
+
+    fn allowed(&self, role: &Role) -> bool {
+        self.kind.allowed(role)
+    }
+
+    fn validate(&self, args: &Value) -> Result<(), String> {
+        mcp_proto::validate(&self.kind.spec().input_schema, args)?;
+        check_patterns(args)?;
+        if self.kind == Kind::BoardUpdate
+            && !ROW_TEXT_FIELDS.iter().any(|(k, _)| args.get(*k).is_some())
+            && args.get("rounds").is_none()
+        {
+            return Err("$: name at least one field to change".into());
+        }
+        Ok(())
+    }
+
+    fn call(&self, ctx: &CallCtx, args: Value) -> ToolResult {
+        // A refusal by role is also checked here, so a tool is safe even if called directly.
+        if !self.kind.allowed(&ctx.role) {
+            return ToolResult::err(format!(
+                "{} is not available to this session",
+                self.kind.name()
+            ));
+        }
+        let env = &self.env;
+        let board = |r: Result<Value, Failure>| match r {
+            Ok(v) => json_result(&v),
+            Err(f) => f.result(),
+        };
+        let plain_result = |r: Result<Value, String>| match r {
+            Ok(v) => json_result(&v),
+            Err(e) => ToolResult::err(e),
+        };
+        match self.kind {
+            Kind::BoardList => board(env.board_list(&args)),
+            Kind::BoardAdd => board(env.board_add_task(&args)),
+            Kind::BoardUpdate => board(env.board_update_task(&args)),
+            Kind::BoardSetStatus => board(env.board_set_status(&args)),
+            Kind::NextReady => board(env.next_ready(&args)),
+            Kind::RunHeavy => match env.run_heavy(ctx, &args) {
+                Ok(v) if v["state"] != "done" => {
+                    let handle = v["handle"].as_str().unwrap_or("").to_owned();
+                    let mut r = ToolResult::handle(&handle, v.to_string());
+                    r.structured = Some(json!({"handle": handle, "state": v["state"]}));
+                    r
+                }
+                Ok(v) => ToolResult::ok(v.to_string()),
+                Err(e) => ToolResult::err(e),
+            },
+            // Never refused for size: the tail is capped and the command clipped, so the exit
+            // code and log path always arrive.
+            Kind::HeavyStatus => match env.heavy_status(ctx, &args) {
+                Ok(v) => ToolResult::ok(v.to_string()),
+                Err(e) => ToolResult::err(e),
+            },
+            Kind::AskUser => plain_result(env.ask_tool(ctx, &args, AskTarget::User)),
+            Kind::AskLeader => plain_result(env.ask_tool(ctx, &args, AskTarget::Leader)),
+        }
+    }
+}
+
+/// Registers this row's tools; later rows add theirs to the same registry.
+pub fn register(reg: &mut Registry, env: &Arc<ToolEnv>) -> Result<(), String> {
+    for &kind in KINDS {
+        reg.register(TeamTool {
+            kind,
+            env: Arc::clone(env),
+        })?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::orch::heavy::HeavyConfig;
+    use crate::orch::mcp::{McpServer, ServerConfig};
+    use crate::orch::store::OrchestratorLock;
+    use crate::orch::watchdog::Watchdog;
+    use std::fs;
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::net::UnixStream;
+
+    const BOARD: &str = "# Board\n\n\
+| ID | Task | Owner | Depends on | Tags | Rules | Files | Verify with | Size | Model | Status | Rounds |\n\
+|---|---|---|---|---|---|---|---|---|---|---|---|\n\
+| T1 | first | be | — | | BASE | `src/a.rs` | test | S | opus | queued | 0 |\n\
+| T2 | second | be | T1 | | BASE | `src/b.rs` | test | S | opus | queued | 0 |\n\
+\nNotes.\n";
+
+    const PROFILE: &str = "# Profile\n\n## Commands\n| Purpose | Command | Status |\n|---|---|---|\n\
+| print dir | `pwd` | verified (T1) |\n\
+| say | `$TEAM_BIN/run-heavy.sh echo <word>` | verified |\n\
+| unverified | `echo no` | provisional |\n\
+| home | `echo $HOME` | verified |\n\
+| prose | run `echo x` first | verified |\n\
+\n## Conventions\n| Purpose | Command | Status |\n|---|---|---|\n| hidden | `echo hidden` | verified |\n";
+
+    const LOCAL: &str = "---\nheavy_slots: 2\ncmd_chain: false && echo never\ncmd_two: `true && echo second`   # comment\ncmd_nap: sleep 1\n---\n";
+
+    struct Fx {
+        env: Arc<ToolEnv>,
+        repo: PathBuf,
+        lock: Arc<OrchestratorLock>,
+        _tmp: tempfile::TempDir,
+    }
+
+    fn fixture() -> Fx {
+        let tmp = tempfile::Builder::new()
+            .prefix("vr-p2-7-tools-")
+            .tempdir()
+            .unwrap();
+        let repo = tmp.path().join("repo");
+        let ws = repo.join(".vr-team/workspace");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(repo.join(".git/info")).unwrap();
+        fs::create_dir_all(repo.join(".claude/worktrees/W1")).unwrap();
+        fs::write(ws.join("02_tasks-x.md"), BOARD).unwrap();
+        fs::write(repo.join(".vr-team/project-profile.md"), PROFILE).unwrap();
+        fs::write(repo.join(".vr-team/local.md"), LOCAL).unwrap();
+        let lock = Arc::new(OrchestratorLock::try_acquire(&repo).unwrap().unwrap());
+        let cfg = HeavyConfig {
+            lock: tmp.path().join("heavy.lock"),
+            slots: 2,
+            wait: Duration::from_secs(10),
+            wall: None,
+            poll: Duration::from_millis(50),
+            grace: Duration::from_millis(200),
+            stall_after: None,
+            disk_min_gb: 5,
+            // The machine's real free space never decides a test.
+            disk_free_gb_for_test: Some("100".into()),
+        };
+        let heavy = Heavy::new(cfg, tmp.path().join("logs"), Watchdog::new());
+        let mut tc = ToolConfig::new(&repo, "x");
+        tc.wait = Duration::from_secs(10);
+        let env = ToolEnv::new(tc, Access::Owner(lock.clone()), heavy);
+        Fx {
+            env,
+            repo,
+            lock,
+            _tmp: tmp,
+        }
+    }
+
+    fn worker(fx: &Fx) -> Role {
+        Role::Worker {
+            task_id: "W1".into(),
+            worktree: fx.repo.join(".claude/worktrees/W1"),
+        }
+    }
+
+    /// Validates like the server, then calls.
+    fn call(env: &Arc<ToolEnv>, kind: Kind, role: &Role, args: Value) -> ToolResult {
+        let t = TeamTool {
+            kind,
+            env: env.clone(),
+        };
+        if let Err(e) = t.validate(&args) {
+            return ToolResult::err(format!("invalid: {e}"));
+        }
+        t.call(
+            &CallCtx {
+                role: role.clone(),
+                peer_pid: 1,
+            },
+            args,
+        )
+    }
+
+    fn ok(r: ToolResult) -> Value {
+        assert!(!r.is_error, "{}", r.text);
+        serde_json::from_str(&r.text).unwrap()
+    }
+
+    fn refused(r: ToolResult) -> String {
+        assert!(r.is_error, "expected a refusal: {}", r.text);
+        r.text
+    }
+
+    fn markdown(fx: &Fx) -> String {
+        fs::read_to_string(fx.repo.join(".vr-team/workspace/02_tasks-x.md")).unwrap()
+    }
+
+    fn ready_ids(v: &Value) -> Vec<String> {
+        v["ready"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["id"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn add_update_set_status_and_next_ready_re_render_the_markdown() {
+        let fx = fixture();
+        let l = &Role::Leader;
+        let v = ok(call(&fx.env, Kind::BoardList, l, json!({})));
+        assert_eq!(v["rows"].as_array().unwrap().len(), 2);
+        let rev = v["revision"].as_u64().unwrap();
+
+        let v = ok(call(
+            &fx.env,
+            Kind::BoardAdd,
+            l,
+            json!({"id": "T3", "task": "third", "files": "`src/c.rs`", "depends": "T2", "revision": rev}),
+        ));
+        assert_eq!(v["revision"].as_u64().unwrap(), rev + 1);
+        assert_eq!(v["row"]["files"], json!(["src/c.rs"]));
+        assert_eq!(v["row"]["status"], "queued");
+        let md = markdown(&fx);
+        assert!(md.contains("| T3 | third |"), "{md}");
+        assert!(md.contains(&format!("rev={}", rev + 1)), "{md}");
+
+        let v = ok(call(
+            &fx.env,
+            Kind::BoardUpdate,
+            l,
+            json!({"id": "T3", "task": "third, renamed", "rounds": 2}),
+        ));
+        assert_eq!(v["row"]["task"], "third, renamed");
+        assert_eq!(v["row"]["rounds"], 2);
+        assert!(markdown(&fx).contains("| T3 | third, renamed |"));
+
+        let v = ok(call(&fx.env, Kind::NextReady, l, json!({})));
+        assert_eq!(ready_ids(&v), vec!["T1"]);
+        assert!(v["blocked"].to_string().contains("waiting for T1"), "{v}");
+
+        ok(call(
+            &fx.env,
+            Kind::BoardSetStatus,
+            l,
+            json!({"id": "T1", "status": "in progress", "note": "R1"}),
+        ));
+        assert!(markdown(&fx).contains("| in progress (R1) |"));
+        let v = ok(call(&fx.env, Kind::NextReady, l, json!({})));
+        assert_eq!(v["running"], json!(["T1"]));
+        assert!(ready_ids(&v).is_empty(), "{v}");
+
+        ok(call(
+            &fx.env,
+            Kind::BoardSetStatus,
+            l,
+            json!({"id": "T1", "status": "done"}),
+        ));
+        let v = ok(call(&fx.env, Kind::NextReady, l, json!({})));
+        assert_eq!(ready_ids(&v), vec!["T2"]);
+
+        // The rendered markdown reads back as the same board.
+        let parsed = board_md::parse(&markdown(&fx)).unwrap();
+        let ids: Vec<&str> = parsed.rows.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, ["T1", "T2", "T3"]);
+        let v = ok(call(&fx.env, Kind::BoardList, l, json!({"ids": ["T3"]})));
+        assert_eq!(v["rows"].as_array().unwrap().len(), 1);
+        let v = ok(call(&fx.env, Kind::BoardList, l, json!({"status": "done"})));
+        assert_eq!(v["rows"][0]["id"], "T1");
+    }
+
+    #[test]
+    fn security_rows_wait_for_the_threat_model() {
+        let fx = fixture();
+        let l = &Role::Leader;
+        ok(call(
+            &fx.env,
+            Kind::BoardUpdate,
+            l,
+            json!({"id": "T1", "tags": "security"}),
+        ));
+        let v = ok(call(&fx.env, Kind::NextReady, l, json!({})));
+        assert!(v["blocked"].to_string().contains("threat model"), "{v}");
+        fs::write(
+            fx.repo.join(".vr-team/workspace/02_threat-model-x.md"),
+            "# TM\n",
+        )
+        .unwrap();
+        let v = ok(call(&fx.env, Kind::NextReady, l, json!({})));
+        assert_eq!(ready_ids(&v), vec!["T1"]);
+    }
+
+    #[test]
+    fn hostile_text_is_stored_as_data_and_rendered_escaped() {
+        let fx = fixture();
+        let l = &Role::Leader;
+        let hostile = "a | b\n| T9 | injected | x | — | | | `src/z.rs` | | | | queued | 0 |\u{1b}[31mred\u{202e}";
+        let v = ok(call(
+            &fx.env,
+            Kind::BoardAdd,
+            l,
+            json!({"id": "T4", "task": hostile, "files": "`src/d.rs`", "owner": "x|y"}),
+        ));
+        assert!(!v.to_string().contains('\u{1b}'));
+        let md = markdown(&fx);
+        assert!(!md.contains('\u{1b}') && !md.contains('\u{202e}'), "{md:?}");
+        assert!(md.contains("a \\| b<br>\\| T9 \\| injected"), "{md}");
+        assert!(md.contains("| x\\|y |"), "{md}");
+        let parsed = board_md::parse(&md).unwrap();
+        let ids: Vec<&str> = parsed.rows.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, ["T1", "T2", "T4"], "no row was injected");
+        let list = call(&fx.env, Kind::BoardList, l, json!({}));
+        assert!(!list.text.contains('\u{1b}'));
+        let v: Value = serde_json::from_str(&list.text).unwrap();
+        assert!(
+            v["rows"][2]["task"]
+                .as_str()
+                .unwrap()
+                .starts_with("a | b\n")
+        );
+
+        // IDs, boards and handles have fixed alphabets.
+        for bad in ["../x", "T 1", "T1\n", "", "A2345678901234567", "T1;rm"] {
+            let r = call(
+                &fx.env,
+                Kind::BoardAdd,
+                l,
+                json!({"id": bad, "task": "t", "files": "`a`"}),
+            );
+            assert!(refused(r).starts_with("invalid:"), "{bad:?}");
+        }
+        assert!(
+            refused(call(&fx.env, Kind::BoardList, l, json!({"board": "../x"})))
+                .starts_with("invalid:")
+        );
+        assert!(
+            refused(call(
+                &fx.env,
+                Kind::HeavyStatus,
+                l,
+                json!({"handle": "heavy-1;x"})
+            ))
+            .starts_with("invalid:")
+        );
+        assert!(
+            refused(call(&fx.env, Kind::BoardList, l, json!({"extra": 1}))).starts_with("invalid:")
+        );
+        let r = call(
+            &fx.env,
+            Kind::BoardSetStatus,
+            l,
+            json!({"id": "T1", "status": "merging"}),
+        );
+        assert!(refused(r).starts_with("invalid:"));
+    }
+
+    #[test]
+    fn refused_changes_leave_the_board_alone() {
+        let fx = fixture();
+        let l = &Role::Leader;
+        let rev = ok(call(&fx.env, Kind::BoardList, l, json!({})))["revision"].clone();
+        let before = markdown(&fx);
+        refused(call(
+            &fx.env,
+            Kind::BoardAdd,
+            l,
+            json!({"id": "T1", "task": "dup", "files": "`a`"}),
+        ));
+        refused(call(
+            &fx.env,
+            Kind::BoardUpdate,
+            l,
+            json!({"id": "T9", "task": "none"}),
+        ));
+        refused(call(
+            &fx.env,
+            Kind::BoardSetStatus,
+            l,
+            json!({"id": "T9", "status": "done"}),
+        ));
+        assert!(
+            refused(call(&fx.env, Kind::BoardUpdate, l, json!({"id": "T1"})))
+                .contains("at least one")
+        );
+        assert_eq!(markdown(&fx), before);
+        assert_eq!(
+            ok(call(&fx.env, Kind::BoardList, l, json!({})))["revision"],
+            rev
+        );
+    }
+
+    #[test]
+    fn a_store_revision_conflict_is_surfaced_and_nothing_applied() {
+        let fx = fixture();
+        let l = &Role::Leader;
+        let rev = ok(call(&fx.env, Kind::BoardList, l, json!({})))["revision"]
+            .as_u64()
+            .unwrap();
+        // The caller's revision is not the board's.
+        let r = call(
+            &fx.env,
+            Kind::BoardSetStatus,
+            l,
+            json!({"id": "T1", "status": "done", "revision": rev + 7}),
+        );
+        assert!(r.structured.as_ref().is_some_and(|s| s["revision"] == rev));
+        assert!(refused(r).contains("revision conflict"));
+        // Another owner handle moves the board on under the tools' handle.
+        let mut other = BoardStore::open(&fx.repo, "x", Access::Owner(fx.lock.clone())).unwrap();
+        other
+            .update(|b| b.rows[1].task = "changed elsewhere".into())
+            .unwrap();
+        let r = call(
+            &fx.env,
+            Kind::BoardSetStatus,
+            l,
+            json!({"id": "T1", "status": "done"}),
+        );
+        assert_eq!(r.structured, Some(json!({"revision": rev + 1})));
+        assert!(refused(r).contains("revision conflict"));
+        let t1 = board_md::parse(&markdown(&fx)).unwrap().rows[0]
+            .status
+            .clone();
+        assert_eq!(t1, "queued", "nothing applied");
+        // The handle now holds the newer board: the retry applies.
+        let v = ok(call(
+            &fx.env,
+            Kind::BoardSetStatus,
+            l,
+            json!({"id": "T1", "status": "done", "revision": rev + 1}),
+        ));
+        assert_eq!(v["revision"].as_u64().unwrap(), rev + 2);
+        assert!(markdown(&fx).contains("changed elsewhere"));
+    }
+
+    #[test]
+    fn the_command_book_offers_only_verified_shell_free_commands() {
+        let book = CommandBook::parse(PROFILE, LOCAL);
+        let mut keys = book.keys();
+        keys.sort();
+        assert_eq!(keys, ["chain", "nap", "print dir", "say", "two"]);
+        let none = Map::new();
+        assert_eq!(
+            book.resolve("print dir", &none).unwrap(),
+            vec![vec!["pwd".to_string()]]
+        );
+        assert_eq!(
+            book.resolve("chain", &none).unwrap(),
+            vec![
+                vec!["false".to_string()],
+                vec!["echo".into(), "never".into()]
+            ]
+        );
+        let p = |v: Value| v.as_object().unwrap().clone();
+        assert_eq!(
+            book.resolve("SAY", &p(json!({"word": "hi"}))).unwrap(),
+            vec![vec!["echo".to_string(), "hi".into()]]
+        );
+        assert!(
+            book.resolve("say", &none)
+                .unwrap_err()
+                .contains("missing params.word")
+        );
+        assert!(
+            book.resolve("say", &p(json!({"word": "hi", "x": "y"})))
+                .unwrap_err()
+                .contains("not used")
+        );
+        assert!(
+            book.resolve("unverified", &none)
+                .unwrap_err()
+                .contains("not verified")
+        );
+        assert!(
+            book.resolve("home", &none)
+                .unwrap_err()
+                .contains("shell syntax")
+        );
+        assert!(
+            book.resolve("prose", &none)
+                .unwrap_err()
+                .contains("not one command")
+        );
+        assert!(book.resolve("hidden", &none).is_err());
+
+        let guard =
+            "cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings";
+        assert_eq!(split_command(guard).unwrap().len(), 2);
+        for bad in [
+            "a | b", "a; b", "a > f", "a $(b)", "a `b`", "X=1 a", "a 'b'", "a *.rs", "a &&",
+            "a <b", "a b>",
+        ] {
+            assert!(split_command(bad).is_err(), "{bad}");
+        }
+        for v in ["-rf", "../x", "a/../b", "a b", "a;b", "$x"] {
+            assert!(!valid_param(v), "{v}");
+        }
+        assert!(valid_param("vr-ide") && valid_param("orch::tools") && valid_param("src/a.rs"));
+    }
+
+    #[test]
+    fn a_local_md_command_overrides_the_profile_purpose_it_names_with_underscores() {
+        let local = "cmd_print_dir: echo local\ncmd_lint: echo lint\n";
+        let book = CommandBook::parse(PROFILE, local);
+        let none = Map::new();
+        let local_argv = vec![vec!["echo".to_string(), "local".into()]];
+        assert_eq!(book.resolve("print dir", &none).unwrap(), local_argv);
+        assert_eq!(book.resolve("print_dir", &none).unwrap(), local_argv);
+        assert_eq!(book.keys().iter().filter(|k| **k == "print dir").count(), 1);
+        assert!(book.resolve("lint", &none).is_ok());
+    }
+
+    #[test]
+    fn a_huge_command_line_never_costs_a_run_its_exit_or_log() {
+        let fx = fixture();
+        let l = &Role::Leader;
+        let mut argv = vec![json!("true")];
+        argv.extend((0..63).map(|_| json!("\u{1}".repeat(4000))));
+        let r = call(&fx.env, Kind::RunHeavy, l, json!({"argv": argv}));
+        let v = done(&fx, l, ok(r));
+        assert_eq!(v["exit"], 0);
+        assert!(v["log"].as_str().is_some_and(|p| p.contains("heavy-")));
+        assert!(v["command"].as_str().unwrap().chars().count() <= MAX_DISPLAY);
+        assert!(!v["command"].as_str().unwrap().contains('\u{1}'));
+        let again = call(
+            &fx.env,
+            Kind::HeavyStatus,
+            l,
+            json!({"handle": v["handle"], "wait_ms": 0}),
+        );
+        assert_eq!(ok(again)["exit"], 0);
+    }
+
+    fn done(fx: &Fx, role: &Role, v: Value) -> Value {
+        let mut v = v;
+        for _ in 0..20 {
+            if v["state"] == "done" {
+                return v;
+            }
+            let handle = v["handle"].as_str().unwrap().to_owned();
+            v = ok(call(
+                &fx.env,
+                Kind::HeavyStatus,
+                role,
+                json!({"handle": handle, "wait_ms": 5000}),
+            ));
+        }
+        panic!("never done: {v}");
+    }
+
+    #[test]
+    fn run_heavy_returns_a_handle_and_heavy_status_the_result() {
+        let fx = fixture();
+        let l = &Role::Leader;
+        let r = call(
+            &fx.env,
+            Kind::RunHeavy,
+            l,
+            json!({"argv": ["sleep", "0.3"], "wait_ms": 0}),
+        );
+        assert!(!r.is_error, "{}", r.text);
+        let s = r.structured.clone().unwrap();
+        assert!(s["handle"].as_str().unwrap().starts_with("heavy-"));
+        assert_ne!(s["state"], "done");
+        let v = done(&fx, l, serde_json::from_str(&r.text).unwrap());
+        assert_eq!(v["exit"], 0);
+        assert!(v["log"].as_str().unwrap().contains("heavy-"));
+
+        let v = ok(call(
+            &fx.env,
+            Kind::RunHeavy,
+            l,
+            json!({"argv": ["echo", "a;b", "$HOME"]}),
+        ));
+        assert_eq!(v["state"], "done");
+        assert!(
+            v["tail"].as_str().unwrap().contains("a;b $HOME"),
+            "no shell: {v}"
+        );
+
+        // && runs the next step only after a zero exit.
+        let v = done(
+            &fx,
+            l,
+            ok(call(
+                &fx.env,
+                Kind::RunHeavy,
+                l,
+                json!({"command": "chain"}),
+            )),
+        );
+        assert_eq!(
+            (v["exit"].as_i64(), v["step"].as_str()),
+            (Some(1), Some("1/2"))
+        );
+        assert!(!v["tail"].as_str().unwrap().contains("never"));
+        let v = done(
+            &fx,
+            l,
+            ok(call(&fx.env, Kind::RunHeavy, l, json!({"command": "two"}))),
+        );
+        assert_eq!(v["exit"], 0);
+        assert!(v["tail"].as_str().unwrap().contains("second"));
+
+        // The leader may run in a task worktree, nowhere else.
+        let wt = fx.repo.join(".claude/worktrees/W1");
+        let v = done(
+            &fx,
+            l,
+            ok(call(
+                &fx.env,
+                Kind::RunHeavy,
+                l,
+                json!({"command": "print dir", "cwd": wt}),
+            )),
+        );
+        assert!(
+            v["tail"].as_str().unwrap().contains(".claude/worktrees/W1"),
+            "{v}"
+        );
+        for cwd in ["/", "/tmp", "relative"] {
+            refused(call(
+                &fx.env,
+                Kind::RunHeavy,
+                l,
+                json!({"command": "print dir", "cwd": cwd}),
+            ));
+        }
+        let up = format!("{}/../..", wt.display());
+        refused(call(
+            &fx.env,
+            Kind::RunHeavy,
+            l,
+            json!({"command": "print dir", "cwd": up}),
+        ));
+        refused(call(
+            &fx.env,
+            Kind::RunHeavy,
+            l,
+            json!({"command": "print dir", "argv": ["x"]}),
+        ));
+        refused(call(
+            &fx.env,
+            Kind::HeavyStatus,
+            l,
+            json!({"handle": "heavy-999"}),
+        ));
+    }
+
+    #[test]
+    fn a_worker_runs_only_named_commands_in_its_own_worktree() {
+        let fx = fixture();
+        let w = &worker(&fx);
+        let r = call(
+            &fx.env,
+            Kind::RunHeavy,
+            w,
+            json!({"argv": ["echo", "free"]}),
+        );
+        assert!(refused(r).contains("leader only"));
+        let wt = fx.repo.join(".claude/worktrees/W1");
+        for cwd in [
+            fx.repo.display().to_string(),
+            format!("{}/..", wt.display()),
+            format!("{}/sub", wt.display()),
+            "/".into(),
+        ] {
+            let r = call(
+                &fx.env,
+                Kind::RunHeavy,
+                w,
+                json!({"command": "print dir", "cwd": cwd}),
+            );
+            assert!(refused(r).contains("own worktree"), "{cwd}");
+        }
+        refused(call(
+            &fx.env,
+            Kind::RunHeavy,
+            w,
+            json!({"command": "unverified"}),
+        ));
+        let v = done(
+            &fx,
+            w,
+            ok(call(
+                &fx.env,
+                Kind::RunHeavy,
+                w,
+                json!({"command": "print dir"}),
+            )),
+        );
+        assert!(
+            v["tail"]
+                .as_str()
+                .unwrap()
+                .trim_end()
+                .ends_with(&wt.display().to_string())
+        );
+        let v = done(
+            &fx,
+            w,
+            ok(call(
+                &fx.env,
+                Kind::RunHeavy,
+                w,
+                json!({"command": "say", "params": {"word": "hello"}}),
+            )),
+        );
+        assert!(v["tail"].as_str().unwrap().contains("hello"));
+        let r = call(
+            &fx.env,
+            Kind::RunHeavy,
+            w,
+            json!({"command": "say", "params": {"word": "-n"}}),
+        );
+        assert!(refused(r).starts_with("invalid:"));
+
+        // A worker cannot read the leader's runs, nor call leader tools.
+        let lv = ok(call(
+            &fx.env,
+            Kind::RunHeavy,
+            &Role::Leader,
+            json!({"argv": ["true"]}),
+        ));
+        let r = call(
+            &fx.env,
+            Kind::HeavyStatus,
+            w,
+            json!({"handle": lv["handle"]}),
+        );
+        assert!(refused(r).contains("unknown handle"));
+        assert!(!Kind::BoardSetStatus.allowed(w) && !Kind::AskUser.allowed(w));
+        assert!(
+            refused(call(
+                &fx.env,
+                Kind::BoardAdd,
+                w,
+                json!({"id": "T5", "task": "t", "files": "`a`"})
+            ))
+            .contains("not available")
+        );
+        assert!(!Kind::AskLeader.allowed(&Role::Leader));
+
+        // At most two unfinished runs per worker.
+        let a = ok(call(
+            &fx.env,
+            Kind::RunHeavy,
+            w,
+            json!({"command": "nap", "wait_ms": 0}),
+        ));
+        let b = ok(call(
+            &fx.env,
+            Kind::RunHeavy,
+            w,
+            json!({"command": "nap", "wait_ms": 0}),
+        ));
+        let r = call(
+            &fx.env,
+            Kind::RunHeavy,
+            w,
+            json!({"command": "nap", "wait_ms": 0}),
+        );
+        assert!(refused(r).contains("still queued or running"));
+        done(&fx, w, a);
+        done(&fx, w, b);
+    }
+
+    #[test]
+    fn questions_are_limited_and_answered_only_to_the_asking_session() {
+        let fx = fixture();
+        let (tx, rx) = std::sync::mpsc::channel();
+        fx.env.asks().set_events(tx);
+        let w = &worker(&fx);
+        let other = &Role::Worker {
+            task_id: "W2".into(),
+            worktree: fx.repo.join(".claude/worktrees/W2"),
+        };
+        let v = ok(call(
+            &fx.env,
+            Kind::AskLeader,
+            w,
+            json!({"question": "which crate?\u{1b}[2J", "wait_ms": 0}),
+        ));
+        assert_eq!(v["state"], "open");
+        let id = v["id"].as_str().unwrap().to_owned();
+        let ev = rx.try_recv().unwrap();
+        assert_eq!(
+            (ev.from.as_str(), ev.to, ev.question.as_str()),
+            ("worker:W1", AskTarget::Leader, "which crate?[2J")
+        );
+        assert_eq!(fx.env.asks().open_for(AskTarget::Leader).len(), 1);
+        assert!(fx.env.asks().open_for(AskTarget::User).is_empty());
+
+        // One open question per session.
+        let r = call(
+            &fx.env,
+            Kind::AskLeader,
+            w,
+            json!({"question": "again?", "wait_ms": 0}),
+        );
+        assert!(refused(r).contains("already has an open question"));
+        // Another session cannot collect it.
+        let r = call(
+            &fx.env,
+            Kind::AskLeader,
+            other,
+            json!({"check": id, "wait_ms": 0}),
+        );
+        assert!(refused(r).contains("unknown question"));
+
+        // A question for the leader is not answered by the user's notice, and the reverse.
+        assert!(!fx.env.asks().answer(&id, AskTarget::User, "from the UI"));
+        assert!(fx.env.asks().answer(&id, AskTarget::Leader, "vr-ide\u{7}"));
+        assert!(!fx.env.asks().answer(&id, AskTarget::Leader, "twice"));
+        let v = ok(call(
+            &fx.env,
+            Kind::AskLeader,
+            w,
+            json!({"check": id, "wait_ms": 0}),
+        ));
+        assert_eq!(
+            (v["state"].as_str(), v["answer"].as_str()),
+            (Some("answered"), Some("vr-ide"))
+        );
+        // Delivered once.
+        refused(call(
+            &fx.env,
+            Kind::AskLeader,
+            w,
+            json!({"check": id, "wait_ms": 0}),
+        ));
+
+        // A waiting call gets the answer within its wait.
+        let l = Role::Leader;
+        let env = fx.env.clone();
+        let asker = std::thread::spawn(move || {
+            ok(call(
+                &env,
+                Kind::AskUser,
+                &l,
+                json!({"question": "ship it?", "wait_ms": 5000}),
+            ))
+        });
+        let mut open = Vec::new();
+        for _ in 0..500 {
+            open = fx.env.asks().open_for(AskTarget::User);
+            if !open.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(open[0].1, "leader");
+        assert!(fx.env.asks().answer(&open[0].0, AskTarget::User, "yes"));
+        assert_eq!(asker.join().unwrap()["answer"], "yes");
+
+        // Ten per hour: the worker asked once already.
+        for i in 1..ASKS_PER_HOUR {
+            let v = ok(call(
+                &fx.env,
+                Kind::AskLeader,
+                w,
+                json!({"question": format!("q{i}"), "wait_ms": 0}),
+            ));
+            let id = v["id"].as_str().unwrap().to_owned();
+            assert!(fx.env.asks().answer(&id, AskTarget::Leader, "a"));
+            ok(call(
+                &fx.env,
+                Kind::AskLeader,
+                w,
+                json!({"check": id, "wait_ms": 0}),
+            ));
+        }
+        let r = call(
+            &fx.env,
+            Kind::AskLeader,
+            w,
+            json!({"question": "eleventh", "wait_ms": 0}),
+        );
+        assert!(refused(r).contains("per hour"));
+        // The other worker has its own budget.
+        ok(call(
+            &fx.env,
+            Kind::AskLeader,
+            other,
+            json!({"question": "mine", "wait_ms": 0}),
+        ));
+        refused(call(
+            &fx.env,
+            Kind::AskLeader,
+            w,
+            json!({"question": "x", "check": "ask-1"}),
+        ));
+    }
+
+    // ---- over the real MCP socket
+
+    fn connect(server: &McpServer, token: &str) -> (BufReader<UnixStream>, UnixStream) {
+        let s = UnixStream::connect(server.socket_path()).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        let mut w = s.try_clone().unwrap();
+        let mut r = BufReader::new(s);
+        mcp_proto::write_frame(&mut w, &json!({ crate::orch::mcp::AUTH_KEY: token })).unwrap();
+        assert_eq!(next(&mut r)[crate::orch::mcp::AUTH_KEY], "ok");
+        let v = rpc(
+            &mut r,
+            &mut w,
+            0,
+            "initialize",
+            json!({"protocolVersion": "2025-06-18"}),
+        );
+        assert!(v.get("result").is_some(), "{v}");
+        (r, w)
+    }
+
+    fn next(r: &mut impl BufRead) -> Value {
+        let f = mcp_proto::read_frame(r).unwrap().expect("frame");
+        serde_json::from_slice(&f).unwrap()
+    }
+
+    fn rpc(
+        r: &mut BufReader<UnixStream>,
+        w: &mut UnixStream,
+        id: i64,
+        method: &str,
+        params: Value,
+    ) -> Value {
+        let msg = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        mcp_proto::write_frame(w, &msg).unwrap();
+        next(r)
+    }
+
+    fn tool_names(v: &Value) -> Vec<String> {
+        let mut n: Vec<String> = v["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap().to_owned())
+            .collect();
+        n.sort();
+        n
+    }
+
+    fn server(fx: &Fx, run: &Path) -> McpServer {
+        let mut reg = Registry::default();
+        register(&mut reg, &fx.env).unwrap();
+        McpServer::start(ServerConfig::new(run.to_path_buf(), reg)).unwrap()
+    }
+
+    #[test]
+    fn leader_and_worker_sessions_over_the_socket() {
+        let fx = fixture();
+        let run = fx._tmp.path().join("run");
+        // Both trees would hold this test process, so each role gets its own server.
+        let s = server(&fx, &run.join("l"));
+        let token = s.issue(Role::Leader).unwrap();
+        assert!(s.bind_root(&token, std::process::id()));
+        let (mut r, mut w) = connect(&s, &token.hex());
+        let list = rpc(&mut r, &mut w, 1, "tools/list", json!({}));
+        assert_eq!(
+            tool_names(&list),
+            [
+                "ask_user",
+                "board_add_task",
+                "board_list",
+                "board_set_status",
+                "board_update_task",
+                "heavy_status",
+                "next_ready",
+                "run_heavy"
+            ]
+        );
+        let v = rpc(
+            &mut r,
+            &mut w,
+            2,
+            "tools/call",
+            json!({"name": "board_add_task", "arguments": {"id": "T7", "task": "over the wire", "files": "`src/w.rs`"}}),
+        );
+        assert_eq!(v["result"]["isError"], false, "{v}");
+        assert!(markdown(&fx).contains("| T7 | over the wire |"));
+        let v = rpc(
+            &mut r,
+            &mut w,
+            3,
+            "tools/call",
+            json!({"name": "board_add_task", "arguments": {"id": "T 8", "task": "x", "files": "`a`"}}),
+        );
+        assert_eq!(v["error"]["code"], mcp_proto::INVALID_PARAMS);
+        drop((r, w, s));
+
+        let s = server(&fx, &run.join("w"));
+        let token = s.issue(worker(&fx)).unwrap();
+        assert!(s.bind_root(&token, std::process::id()));
+        let (mut r, mut w) = connect(&s, &token.hex());
+        let list = rpc(&mut r, &mut w, 1, "tools/list", json!({}));
+        assert_eq!(
+            tool_names(&list),
+            ["ask_leader", "heavy_status", "run_heavy"]
+        );
+        for name in ["merge_task", "board_set_status", "spawn_agent"] {
+            let v = rpc(
+                &mut r,
+                &mut w,
+                2,
+                "tools/call",
+                json!({"name": name, "arguments": {}}),
+            );
+            assert_eq!(v["error"]["code"], mcp_proto::INVALID_PARAMS, "{name}: {v}");
+        }
+        let v = rpc(
+            &mut r,
+            &mut w,
+            3,
+            "tools/call",
+            json!({"name": "run_heavy", "arguments": {"argv": ["id"]}}),
+        );
+        assert_eq!(v["result"]["isError"], true);
+        assert!(
+            v["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("leader only")
+        );
+        let v = rpc(
+            &mut r,
+            &mut w,
+            4,
+            "tools/call",
+            json!({"name": "run_heavy", "arguments": {"command": "print dir"}}),
+        );
+        let text: Value =
+            serde_json::from_str(v["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        let text = done(&fx, &worker(&fx), text);
+        assert!(
+            text["tail"]
+                .as_str()
+                .unwrap()
+                .contains(".claude/worktrees/W1")
+        );
+    }
+}

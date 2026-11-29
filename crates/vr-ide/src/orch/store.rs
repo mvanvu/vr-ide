@@ -54,6 +54,8 @@ pub const MAIN_FEATURE: &str = "main";
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 /// Marks a temp file: `.<name>.vr-tmp-<pid>-<n>`.
 const TEMP_MARK: &str = ".vr-tmp-";
+/// Names tried for a kept prose save before it stays under its temp name.
+const KEEP_ATTEMPTS: usize = 64;
 
 /// The JSON bytes of a board file, refused when larger than what `read_no_follow` accepts.
 fn encode(file: &StoreFile, name: &str) -> Result<Vec<u8>> {
@@ -834,21 +836,30 @@ impl BoardStore {
         let secs = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
-        let stem = self.md_name.trim_end_matches(".md");
-        let kept = format!(
-            "{stem}.prose-{secs}-{}.md",
-            TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
-        );
-        let name = match rustix::fs::renameat_with(
-            &self.ws,
-            tmp,
-            &self.ws,
-            kept.as_str(),
-            RenameFlags::NOREPLACE,
-        ) {
-            Ok(()) => kept,
-            Err(_) => tmp.to_owned(),
-        };
+        let stem = self.md_name.trim_end_matches(".md").to_owned();
+        // A taken name moves on to the next sequence number: left under its temp name, the
+        // save would be swept as a crash leftover at the next open (review P2-2 R1-1).
+        let mut name = tmp.to_owned();
+        for _ in 0..KEEP_ATTEMPTS {
+            let kept = format!(
+                "{stem}.prose-{secs}-{}.md",
+                TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+            );
+            match rustix::fs::renameat_with(
+                &self.ws,
+                tmp,
+                &self.ws,
+                kept.as_str(),
+                RenameFlags::NOREPLACE,
+            ) {
+                Ok(()) => {
+                    name = kept;
+                    break;
+                }
+                Err(Errno::EXIST) => continue,
+                Err(_) => break,
+            }
+        }
         self.notice(format!(
             "{}: a save made while vr-ide rendered it was kept as {name}",
             self.md_name
@@ -1188,6 +1199,28 @@ fn read_no_follow(dir: &OwnedFd, name: &str) -> Result<Option<Vec<u8>>> {
         return Err(StoreError::TooLarge(name.to_owned()));
     }
     Ok(Some(out))
+}
+
+/// Reads `.vr-team/<name>` (`in_workspace`: `.vr-team/workspace/<name>`) without following a
+/// link at any step, capped like a board file; `None` when it does not exist. For the tools that
+/// read team files (profile, local.md, threat model) next to the boards.
+pub fn read_team_file(repo: &Path, in_workspace: bool, name: &str) -> Result<Option<Vec<u8>>> {
+    if name.is_empty() || name.contains('/') || name.starts_with('.') {
+        return Err(StoreError::NotARegularFile(name.to_owned()));
+    }
+    let team = match open_team_dir(repo) {
+        Ok(fd) => fd,
+        Err(StoreError::NotADirectory(_)) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if !in_workspace {
+        return read_no_follow(&team, name);
+    }
+    match open_workspace(&team, repo, TEAM_DIR, false) {
+        Ok(ws) => read_no_follow(&ws, name),
+        Err(StoreError::NotADirectory(_)) => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 /// Writes `body` to a fresh temp file beside `name` (O_EXCL, no-follow, fsynced) and returns
@@ -2220,6 +2253,97 @@ mod tests {
                 .is_err()
         {
             assert!(!init.alive());
+        }
+    }
+
+    #[test]
+    fn a_kept_prose_save_skips_taken_names_and_survives_the_next_open() {
+        let dir = repo();
+        fs::write(md_path(dir.path()), board_md(&[("T1", "queued")])).unwrap();
+        let l = lock(dir.path());
+        let mut s = owner(dir.path(), &l);
+        let tmp = write_temp(
+            &s.ws,
+            &s.md_name,
+            b"prose save\n",
+            Mode::from_raw_mode(0o644),
+        )
+        .unwrap();
+        // Take the names the next sequence numbers would give, this second and the next.
+        let ws = dir.path().join(".vr-team/workspace");
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let seq = TEMP_SEQ.load(Ordering::Relaxed);
+        let mut decoys = Vec::new();
+        for t in [secs, secs + 1] {
+            for n in seq..seq + 8 {
+                let p = ws.join(format!("02_tasks-x.prose-{t}-{n}.md"));
+                fs::write(&p, "decoy").unwrap();
+                decoys.push(p);
+            }
+        }
+        s.keep_copy(&tmp);
+        drop(s);
+        let _again = owner(dir.path(), &l);
+        let kept: Vec<PathBuf> = fs::read_dir(&ws)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| !decoys.contains(p))
+            .filter(|p| p.to_string_lossy().contains(".prose-"))
+            .collect();
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        assert_eq!(read(&kept[0]), "prose save\n");
+        assert!(!ws.join(&tmp).exists());
+        for d in &decoys {
+            assert_eq!(read(d), "decoy");
+        }
+    }
+
+    #[test]
+    fn read_team_file_never_follows_a_link_and_takes_plain_names_only() {
+        let dir = repo();
+        let root = dir.path();
+        let outside = tempfile::tempdir().unwrap();
+        fs::write(outside.path().join("local.md"), "secret").unwrap();
+        fs::write(root.join(".vr-team/project-profile.md"), "profile").unwrap();
+        fs::write(root.join(".vr-team/workspace/02_threat-model-x.md"), "tm").unwrap();
+        assert_eq!(
+            read_team_file(root, false, "project-profile.md").unwrap(),
+            Some(b"profile".to_vec())
+        );
+        assert_eq!(
+            read_team_file(root, true, "02_threat-model-x.md").unwrap(),
+            Some(b"tm".to_vec())
+        );
+        assert_eq!(read_team_file(root, false, "missing.md").unwrap(), None);
+
+        // A linked file.
+        symlink(
+            outside.path().join("local.md"),
+            root.join(".vr-team/local.md"),
+        )
+        .unwrap();
+        assert!(matches!(
+            read_team_file(root, false, "local.md"),
+            Err(StoreError::NotARegularFile(_))
+        ));
+        // A linked workspace/.
+        fs::remove_dir_all(root.join(".vr-team/workspace")).unwrap();
+        symlink(outside.path(), root.join(".vr-team/workspace")).unwrap();
+        assert_eq!(read_team_file(root, true, "local.md").unwrap(), None);
+        // A linked .vr-team/.
+        let other = repo();
+        fs::remove_dir_all(other.path().join(".vr-team")).unwrap();
+        symlink(outside.path(), other.path().join(".vr-team")).unwrap();
+        assert_eq!(
+            read_team_file(other.path(), false, "local.md").unwrap(),
+            None
+        );
+        // Names, not paths.
+        for bad in ["", "../local.md", "workspace/x.md", ".hidden", "a/b"] {
+            assert!(read_team_file(root, false, bad).is_err(), "{bad:?}");
         }
     }
 }
