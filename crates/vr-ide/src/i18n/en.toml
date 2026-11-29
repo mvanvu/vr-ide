@@ -644,6 +644,7 @@ unknown_command = "keymap: {key} is bound to unknown command {command} ({context
 another_window = "Another vr-ide --session window keeps the session; this one is not saved"
 ai_elsewhere = "AI sessions not reopened: they run in the other vr-ide --session window"
 ai_not_kept = "AI sessions not reopened: this window does not keep the session"
+view_missing = "The saved team view was not restored: the board or the task is gone; showing the Board"
 lock_failed = "Session not saved: cannot lock {path}: {error}"
 ignored = "Session file ignored ({why}); started without a folder"
 why_unreadable = "cannot read it"

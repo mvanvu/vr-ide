@@ -88,6 +88,46 @@ pub struct Session {
     /// The SSH workspace the window had; when present every local path field above is empty.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub remote: Option<RemoteSection>,
+    /// The team Board or Agent view the AI panel showed (P2-15, AC-O9): kind and task ID only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub view: Option<TeamView>,
+}
+
+/// [`TeamView::kind`] of the Board view.
+pub const VIEW_BOARD: &str = "board";
+/// [`TeamView::kind`] of the Board view with the Agent pane open.
+pub const VIEW_AGENT: &str = "agent";
+/// Longest task ID kept.
+const MAX_TASK_ID: usize = 64;
+
+/// `[view]`: which team view was open and, for the Agent pane, its task ID. Never a path, a
+/// token, a handle or any board data; the board is read again on restore, in a local window only.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TeamView {
+    pub kind: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub task: String,
+}
+
+impl TeamView {
+    fn valid_task(t: &str) -> bool {
+        t.len() <= MAX_TASK_ID
+            && t.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    }
+
+    /// The view as the file may keep it: a known kind, a plain task ID (agent only).
+    fn sanitized(self) -> Option<TeamView> {
+        match self.kind.as_str() {
+            VIEW_BOARD => Some(TeamView {
+                kind: self.kind,
+                task: String::new(),
+            }),
+            VIEW_AGENT if Self::valid_task(&self.task) => Some(self),
+            _ => None,
+        }
+    }
 }
 
 /// `[remote]`: the validated ssh target and the server folders of a remote window. Never read
@@ -271,6 +311,8 @@ pub fn restore(app: &mut App, r: Restore) {
         // the same conversations (D2, D7).
         if keeper.saves() {
             keeper.restored_ai = Some(s.ai.clone());
+            // Never in a remote window: its sanitized session has no view.
+            keeper.restored_view = s.view.clone();
         } else if !s.ai.sessions.is_empty() {
             let why = if other_window {
                 app.t("session.ai_elsewhere")
@@ -306,6 +348,11 @@ fn keeper_saves(app: &App) -> bool {
 /// The AI section read at start, once, in the window that saves (see the module docs).
 pub fn take_restored_ai(app: &mut App) -> Option<AiSection> {
     app.session.as_mut()?.restored_ai.take()
+}
+
+/// The team view read at start, once, in the window that saves.
+pub fn take_restored_view(app: &mut App) -> Option<TeamView> {
+    app.session.as_mut()?.restored_view.take()
 }
 
 /// The AI panel's current state; the next save writes it.
@@ -586,6 +633,8 @@ pub struct Keeper {
     checked: Option<Instant>,
     ai: AiSection,
     restored_ai: Option<AiSection>,
+    /// The team view read at start, handed out once with the AI section.
+    restored_view: Option<TeamView>,
     /// The active file tab and its edit mode while no dialog was open: the quit question takes
     /// the keys (read mode) before the quit save, which keeps the mode the user had.
     edit_seen: Option<(PathBuf, bool)>,
@@ -635,6 +684,7 @@ impl Keeper {
             checked: None,
             ai: AiSection::default(),
             restored_ai: None,
+            restored_view: None,
             edit_seen: None,
             error,
             reported: None,
@@ -896,6 +946,7 @@ pub fn snapshot(app: &App) -> Session {
             .map(|k| k.ai.clone())
             .unwrap_or_default(),
         remote: None,
+        view: crate::ai::restore::capture_view(app),
     }
 }
 
@@ -948,6 +999,7 @@ pub fn sanitize(mut s: Session) -> Session {
         s.terminal.active = 0;
         s.terminal.shown = false;
         s.ai.sessions.clear();
+        s.view = None;
         s.remote = crate::ssh::remote_recent::Entry::new(&r.host, r.folders.clone()).map(|e| {
             RemoteSection {
                 host: e.host,
@@ -972,6 +1024,7 @@ pub fn sanitize(mut s: Session) -> Session {
     t.folders.truncate(MAX_TERMINALS);
     t.active = t.active.min(t.folders.len().saturating_sub(1));
     s.ai = sanitize_ai(s.ai);
+    s.view = s.view.take().and_then(TeamView::sanitized);
     s
 }
 
