@@ -18,6 +18,7 @@ vr-search.workspace = true
 vr-syntax.workspace = true
 vr-term.workspace = true
 vr-git.workspace = true
+vr-git-write.workspace = true
 vr-remote.workspace = true
 vr-proto.workspace = true
 vr-almanac.workspace = true
