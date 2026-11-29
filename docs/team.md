@@ -16,7 +16,7 @@ Contents: [Start the team](#start-the-team) · [Accounts](#accounts) ·
 - Slash command: `/team`, or `/team @account` to pick the account.
 
 It needs the `claude` tool on your `PATH`; without it you get one notice and nothing starts. The
-session opens in the workspace folder and its first prompt is `/vr-team:dev-team`. The prompt is
+session opens in the workspace folder (vr-ide asks first when the workspace has several folders or none) and its first prompt is `/vr-team:dev-team`. The prompt is
 sent only when the conversation is new: resuming or continuing a conversation does not send it
 again. The commands are listed in [commands.md](commands.md) and [keymap.md](keymap.md); the
 command has no key binding.
@@ -26,14 +26,16 @@ An ordinary `/ai claude` session is not changed: it does not get the team.
 ## Accounts
 
 The team works on every account vr-ide manages for AI sessions. `/team @work` starts it on the
-account `work`; with several accounts, **AI: Start Team** asks which one to use (only accounts of
-`claude` are listed).
+account `work`; when claude has named accounts, **AI: Start Team** asks which one to use (only
+accounts of `claude` are listed).
 
 When vr-ide switches the session to another account automatically (usage limit), the session
-stays a team session: it resumes on the next account with the same team and does not send the
-first prompt again. The same holds after restoring sessions at start, and when you press Enter to
-restart an ended session. A fresh restart begins a new conversation and sends the first prompt
-again.
+stays a team session: it keeps the team on the next account. The same holds after restoring
+sessions at start and when you press Enter to restart an ended session. The first prompt is sent
+only when a new conversation starts. If vr-ide knows the conversation (its id), it resumes that
+conversation and sends nothing; the same for claude without named accounts, which continues the
+folder's last conversation. If the conversation is not known (no saved id, or claude did not find
+it), a new conversation starts and the first prompt is sent again.
 
 ## Where the files live
 
@@ -75,7 +77,7 @@ continue as they were.
 The team's rules live in the vr-ide repository under `assets/team/` (see
 `assets/team/CHANGES.md`). A running session never sees a change: it reads its own copy.
 
-The team's monitor (`vr-team:monitor`) can propose a rule change. It commits the change to a
+When you turn monitoring on (`/vr-team:monitor on`; it is off by default), the team's monitor can propose a rule change. It commits the change to a
 branch named `team-rules/<date>-<slug>` in the vr-ide repository and adds a row to
 `assets/team/CHANGES.md`. It never merges. You review the branch, merge it yourself and rebuild
 vr-ide; the next team session then uses the new rules. When the project being watched is not the
