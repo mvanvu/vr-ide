@@ -9,22 +9,28 @@
 //! - The JSON remembers the SHA-256 of the whole markdown document as last rendered or imported.
 //!   A different document means it was edited outside vr-ide: the markdown wins, it is
 //!   re-imported (runtime fields kept by row ID, revision bumped) and never overwritten.
-//! - The render re-checks that hash under the flock right before its rename (compare-and-swap).
-//!   The markdown is renamed before the JSON is written, so a crash between the two leaves a
-//!   markdown that the next open re-imports, never a lost change.
+//! - The render is a compare-and-swap with no gap: the new document is swapped in with
+//!   `RENAME_EXCHANGE` and the displaced file is hashed afterwards. When it is not the document
+//!   the change was based on (a prose save landed in between), it is swapped back, anything the
+//!   swap-back displaces that is not the render is kept as `<board>.prose-<secs>-<n>.md`, and the
+//!   markdown is re-imported. A rename-based save is therefore never deleted.
+//! - The markdown is renamed before the JSON is written: a crash between the two leaves a
+//!   markdown that the next open re-imports, so table changes are not lost; a runtime-only change
+//!   (runtime fields, pids) of that commit is, and `reconcile` pauses a row left without its pid.
 //! - One orchestrator per repo: `OrchestratorLock` holds `flock` on `.ai-dev-team/orchestrator.lock`
-//!   for its owner's lifetime; any other instance opens the store read-only.
+//!   for its owner's lifetime; any other instance opens the store read-only. Reconcile runs once
+//!   per lock and board, when the runtime calls `reconcile` at start.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
-use rustix::fs::{AtFlags, FileType, FlockOperation, Mode, OFlags};
+use rustix::fs::{AtFlags, FileType, FlockOperation, Mode, OFlags, RenameFlags};
 use rustix::io::Errno;
 use serde::{Deserialize, Serialize};
 
@@ -45,6 +51,18 @@ const FEATURE_MAX: usize = 32;
 pub const MAIN_FEATURE: &str = "main";
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+/// Marks a temp file: `.<name>.vr-tmp-<pid>-<n>`.
+const TEMP_MARK: &str = ".vr-tmp-";
+
+/// The JSON bytes of a board file, refused when larger than what `read_no_follow` accepts.
+fn encode(file: &StoreFile, name: &str) -> Result<Vec<u8>> {
+    let mut body = serde_json::to_vec_pretty(file).map_err(io::Error::other)?;
+    body.push(b'\n');
+    if body.len() as u64 > MAX_FILE {
+        return Err(StoreError::TooLarge(name.to_owned()));
+    }
+    Ok(body)
+}
 
 // ---------------------------------------------------------------- errors
 
@@ -82,6 +100,10 @@ pub enum StoreError {
     /// The board JSON is not valid or has an unknown schema; it was set aside (owner) or left in
     /// place (read-only).
     Corrupt(String),
+    /// The owner lock was taken for another repo.
+    WrongRepo,
+    /// No live process has this pid.
+    NoProcess(u32),
     Io(io::Error),
 }
 
@@ -111,6 +133,8 @@ impl fmt::Display for StoreError {
             ),
             StoreError::Unparseable(e) => write!(f, "markdown board not readable: {e}"),
             StoreError::Corrupt(why) => write!(f, "board file refused: {why}"),
+            StoreError::WrongRepo => write!(f, "the orchestrator lock belongs to another repo"),
+            StoreError::NoProcess(pid) => write!(f, "no process {pid}"),
             StoreError::Io(e) => write!(f, "{e}"),
         }
     }
@@ -138,11 +162,21 @@ type Result<T> = std::result::Result<T, StoreError>;
 #[derive(Debug)]
 pub struct OrchestratorLock {
     _fd: OwnedFd,
+    /// `(st_dev, st_ino)` of the repo's `.ai-dev-team/`: an owner store only opens that repo.
+    team_id: (u64, u64),
+    /// Boards already reconciled under this lock.
+    reconciled: Mutex<BTreeSet<String>>,
+}
+
+fn dir_id(fd: &OwnedFd) -> Result<(u64, u64)> {
+    let st = rustix::fs::fstat(fd)?;
+    Ok((st.st_dev, st.st_ino))
 }
 
 impl OrchestratorLock {
     /// Takes the repo's orchestrator lock; `None` when another instance holds it (that instance
-    /// then gets read-only stores and its leaders run the prose path, AC-O12).
+    /// then gets read-only stores and its leaders run the prose path, AC-O12). The holder adds
+    /// `/orchestrator.lock` to `.ai-dev-team/.gitignore` when missing (best effort).
     pub fn try_acquire(repo: &Path) -> Result<Option<OrchestratorLock>> {
         let team = open_team_dir(repo)?;
         let fd = rustix::fs::openat(
@@ -156,12 +190,79 @@ impl OrchestratorLock {
             return Err(StoreError::NotARegularFile(ORCHESTRATOR_LOCK.into()));
         }
         match rustix::fs::flock(&fd, FlockOperation::NonBlockingLockExclusive) {
-            Ok(()) => Ok(Some(OrchestratorLock { _fd: fd })),
+            Ok(()) => {
+                let _ = add_lines(&team, ".gitignore", &[TEAM_IGNORE_LINES[1]], &[]);
+                Ok(Some(OrchestratorLock {
+                    _fd: fd,
+                    team_id: dir_id(&team)?,
+                    reconciled: Mutex::new(BTreeSet::new()),
+                }))
+            }
             Err(Errno::WOULDBLOCK) => Ok(None),
             Err(e) => Err(e.into()),
         }
     }
 }
+
+/// A supervised process: pid plus its start time and the boot it started in, so a pid the
+/// kernel reused for another process counts as dead.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcStamp {
+    pub pid: u32,
+    /// Field 22 of `/proc/<pid>/stat` (clock ticks after boot).
+    pub start: u64,
+    /// `/proc/sys/kernel/random/boot_id`.
+    pub boot: String,
+}
+
+fn boot_id() -> Option<String> {
+    let id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+    Some(id.trim().to_owned())
+}
+
+/// `(state, start time)` of a process from `/proc/<pid>/stat`.
+fn proc_state(pid: u32) -> Option<(char, u64)> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let (_, rest) = stat.rsplit_once(')')?;
+    let fields: Vec<&str> = rest.split_whitespace().collect();
+    // `rest` starts at field 3 (state); field 22 is index 19.
+    let state = fields.first()?.chars().next()?;
+    Some((state, fields.get(19)?.parse().ok()?))
+}
+
+impl ProcStamp {
+    /// The stamp of a live process; `None` when there is none with this pid.
+    pub fn of(pid: u32) -> Option<ProcStamp> {
+        let (state, start) = proc_state(pid)?;
+        if state == 'Z' || pid == 0 {
+            return None;
+        }
+        Some(ProcStamp {
+            pid,
+            start,
+            boot: boot_id()?,
+        })
+    }
+
+    /// Alive = signal 0 is allowed (every supervised child runs as this user, so EPERM means a
+    /// reused pid), same boot, same start time, not a zombie.
+    pub fn alive(&self) -> bool {
+        let Some(p) = i32::try_from(self.pid)
+            .ok()
+            .and_then(rustix::process::Pid::from_raw)
+        else {
+            return false;
+        };
+        if rustix::process::test_kill_process(p).is_err() {
+            return false;
+        }
+        boot_id().as_deref() == Some(self.boot.as_str())
+            && proc_state(self.pid).is_some_and(|(s, start)| s != 'Z' && start == self.start)
+    }
+}
+
+/// Supervising process per row ID.
+pub type Pids = BTreeMap<String, ProcStamp>;
 
 /// How a store may touch the disk.
 #[derive(Debug, Clone)]
@@ -184,7 +285,7 @@ struct StoreFile {
     rendered_sha256: Option<String>,
     /// Process of the agent supervising a row, for reconcile on start.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pids: BTreeMap<String, u32>,
+    pids: Pids,
 }
 
 fn decode(bytes: &[u8]) -> std::result::Result<StoreFile, String> {
@@ -199,6 +300,9 @@ fn decode(bytes: &[u8]) -> std::result::Result<StoreFile, String> {
         serde_json::from_value(value).map_err(|e| format!("not a board ({e})"))?;
     if let Some(bad) = file.pids.keys().find(|id| !valid_id(id)) {
         return Err(format!("invalid row id {bad:?}"));
+    }
+    if file.pids.values().any(|s| s.boot.len() > 64) {
+        return Err("invalid process stamp".into());
     }
     if let Some(h) = &file.rendered_sha256
         && !(h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
@@ -242,7 +346,7 @@ fn reimport(old: &StoreFile, mut parsed: Board, md_sha: String) -> StoreFile {
         .pids
         .iter()
         .filter(|(id, _)| parsed.row(id).is_some())
-        .map(|(id, pid)| (id.clone(), *pid))
+        .map(|(id, stamp)| (id.clone(), stamp.clone()))
         .collect();
     parsed.schema = SCHEMA_VERSION;
     parsed.revision = old.board.revision.max(parsed.revision) + 1;
@@ -274,7 +378,7 @@ pub fn board_names(feature: &str) -> Result<(String, String)> {
 
 // ---------------------------------------------------------------- the store
 
-/// Called between writing the markdown temp file and renaming it (tests only).
+/// Called after the swap pre-check and right before the exchange (tests only).
 #[cfg(test)]
 type Hook = Box<dyn Fn() + Send>;
 
@@ -302,22 +406,18 @@ impl fmt::Debug for BoardStore {
 }
 
 impl BoardStore {
-    /// Opens a feature's board. As owner: a corrupt JSON is set aside, a missing one is imported
-    /// from the markdown when no row is in progress, a diverged markdown is re-imported, and rows
-    /// left running by a dead process are paused. Read-only: the same view, nothing written.
+    /// Opens a feature's board. As owner: stale temp files are removed, a corrupt JSON is set
+    /// aside, a missing one is imported from the markdown when no row is in progress, and a
+    /// diverged markdown is re-imported. Read-only: the same view, nothing written. Open never
+    /// reconciles; the runtime calls `reconcile` once at start.
     pub fn open(repo: &Path, feature: &str, access: Access) -> Result<BoardStore> {
-        Self::open_with(repo, feature, access, &pid_alive)
-    }
-
-    /// `open` with the liveness check used by reconcile.
-    pub fn open_with(
-        repo: &Path,
-        feature: &str,
-        access: Access,
-        alive: &dyn Fn(u32) -> bool,
-    ) -> Result<BoardStore> {
         let (json_name, md_name) = board_names(feature)?;
         let team = open_team_dir(repo)?;
+        if let Access::Owner(lock) = &access
+            && lock.team_id != dir_id(&team)?
+        {
+            return Err(StoreError::WrongRepo);
+        }
         let writable = matches!(access, Access::Owner(_));
         let ws = open_workspace(&team, repo, writable)?;
         let mut store = BoardStore {
@@ -334,8 +434,8 @@ impl BoardStore {
         };
         if writable {
             let _lock = store.lock()?;
+            store.sweep_temps_locked();
             store.sync_locked(false)?;
-            store.reconcile_locked(alive)?;
         } else {
             store.load_read_only()?;
         }
@@ -359,7 +459,11 @@ impl BoardStore {
     }
 
     pub fn pid(&self, id: &str) -> Option<u32> {
-        self.state.as_ref()?.pids.get(id).copied()
+        Some(self.state.as_ref()?.pids.get(id)?.pid)
+    }
+
+    pub fn proc_stamp(&self, id: &str) -> Option<&ProcStamp> {
+        self.state.as_ref()?.pids.get(id)
     }
 
     /// Repo-relative path of the markdown board.
@@ -425,19 +529,92 @@ impl BoardStore {
         self.modify(|file| edit(&mut file.board))
     }
 
-    /// Records (or clears) the pid of the process working on a row.
+    /// `update` that may also change the supervising processes in the same commit, so a row
+    /// becomes `running` together with its pid. Entries for invalid or absent row IDs are dropped.
+    pub fn update_with(&mut self, edit: impl FnOnce(&mut Board, &mut Pids)) -> Result<u64> {
+        self.modify(|file| {
+            edit(&mut file.board, &mut file.pids);
+            let board = &file.board;
+            file.pids
+                .retain(|id, s| valid_id(id) && board.row(id).is_some() && s.boot.len() <= 64);
+        })
+    }
+
+    /// Records (or clears) the process working on a row; the start time is read now.
     pub fn set_pid(&mut self, id: &str, pid: Option<u32>) -> Result<u64> {
-        if !valid_id(id) {
-            return Err(StoreError::Corrupt(format!("invalid row id {id:?}")));
-        }
-        self.modify(|file| match pid {
-            Some(p) => {
-                file.pids.insert(id.to_owned(), p);
+        let stamp = match pid {
+            Some(p) => Some(ProcStamp::of(p).ok_or(StoreError::NoProcess(p))?),
+            None => None,
+        };
+        let id = id.to_owned();
+        self.update_with(move |_, pids| match stamp {
+            Some(s) => {
+                pids.insert(id, s);
             }
             None => {
-                file.pids.remove(id);
+                pids.remove(&id);
             }
         })
+    }
+
+    /// Pauses rows whose agent is gone (resumable by session id, AC-O12): a `running` row with
+    /// no live process, or an `in progress` row whose recorded process is dead. An `in progress`
+    /// row with no pid belongs to a prose leader and is left alone (AC-O10). Status and pid
+    /// change in one commit. Runs once per orchestrator lock and board; later calls return an
+    /// empty list. When the markdown is diverged or unparseable it does nothing and stays due.
+    pub fn reconcile(&mut self) -> Result<Vec<String>> {
+        self.reconcile_with(&ProcStamp::alive)
+    }
+
+    /// `reconcile` with the liveness check given.
+    pub fn reconcile_with(&mut self, alive: &dyn Fn(&ProcStamp) -> bool) -> Result<Vec<String>> {
+        let Access::Owner(lock) = self.access.clone() else {
+            return Err(StoreError::ReadOnly);
+        };
+        let mut done = lock.reconciled.lock().unwrap_or_else(|e| e.into_inner());
+        if done.contains(&self.feature) {
+            return Ok(Vec::new());
+        }
+        let _flock = self.lock()?;
+        self.sync_locked(false)?;
+        let Some(file) = self.state.clone() else {
+            return Ok(Vec::new());
+        };
+        let mut next = file.clone();
+        let mut paused = Vec::new();
+        for row in &mut next.board.rows {
+            let stamp = file.pids.get(&row.id);
+            let stale = match row.status_kind() {
+                Some(Status::Running) => !stamp.is_some_and(alive),
+                Some(Status::InProgress) => stamp.is_some_and(|s| !alive(s)),
+                _ => false,
+            };
+            if stale {
+                row.status = "paused".into();
+                next.pids.remove(&row.id);
+                paused.push(row.id.clone());
+            }
+        }
+        if paused.is_empty() {
+            done.insert(self.feature.clone());
+            return Ok(paused);
+        }
+        next.board.revision += 1;
+        let previous = file.rendered_sha256.clone();
+        match self.commit_locked(next, previous.as_deref()) {
+            Ok(_) => {
+                done.insert(self.feature.clone());
+                self.notice(format!(
+                    "{}: paused rows whose agent is gone: {}",
+                    self.md_name,
+                    paused.join(", ")
+                ));
+                Ok(paused)
+            }
+            // The markdown changed under us (re-imported or refused with a notice); still due.
+            Err(StoreError::Diverged { .. } | StoreError::Unparseable(_)) => Ok(Vec::new()),
+            Err(e) => Err(e),
+        }
     }
 
     fn modify(&mut self, edit: impl FnOnce(&mut StoreFile)) -> Result<u64> {
@@ -526,17 +703,13 @@ impl BoardStore {
                 let parsed = match board_md::parse(&String::from_utf8_lossy(&md)) {
                     Ok(b) => b,
                     Err(e) => {
-                        self.notices.push(format!(
-                            "{}: {}",
-                            self.md_name,
-                            StoreError::Unparseable(e)
-                        ));
+                        self.notice(format!("{}: {}", self.md_name, StoreError::Unparseable(e)));
                         return Ok(());
                     }
                 };
                 let busy = in_progress(&parsed);
                 if !busy.is_empty() && !explicit_import {
-                    self.notices.push(format!(
+                    self.notice(format!(
                         "{}: {}",
                         self.md_name,
                         StoreError::ImportRefused { in_progress: busy }
@@ -571,7 +744,7 @@ impl BoardStore {
         let parsed = match board_md::parse(&String::from_utf8_lossy(&md)) {
             Ok(b) => b,
             Err(e) => {
-                self.notices.push(format!(
+                self.notice(format!(
                     "{}: edited outside vr-ide and {}; kept as it is, board changes wait until it is fixed",
                     self.md_name,
                     StoreError::Unparseable(e.clone())
@@ -582,7 +755,7 @@ impl BoardStore {
         let next = reimport(file, parsed, hash);
         self.write_json(&next)?;
         let rev = next.board.revision;
-        self.notices.push(format!(
+        self.notice(format!(
             "{}: edited outside vr-ide; re-imported as revision {rev}",
             self.md_name
         ));
@@ -590,53 +763,116 @@ impl BoardStore {
         Ok(Some(rev))
     }
 
-    /// Running rows whose agent is gone become paused (resumable by session id, AC-O12):
-    /// a `running` row with no live pid, or an `in progress` row whose recorded pid is dead.
-    /// An `in progress` row with no pid belongs to a prose leader and is left alone (AC-O10).
-    fn reconcile_locked(&mut self, alive: &dyn Fn(u32) -> bool) -> Result<()> {
-        let Some(file) = self.state.clone() else {
-            return Ok(());
-        };
-        let mut next = file.clone();
-        let mut paused = Vec::new();
-        for row in &mut next.board.rows {
-            let pid = file.pids.get(&row.id).copied();
-            let stale = match row.status_kind() {
-                Some(Status::Running) => !pid.is_some_and(alive),
-                Some(Status::InProgress) => pid.is_some_and(|p| !alive(p)),
-                _ => false,
-            };
-            if stale {
-                row.status = "paused".into();
-                next.pids.remove(&row.id);
-                paused.push(row.id.clone());
-            }
-        }
-        if paused.is_empty() {
-            return Ok(());
-        }
-        next.board.revision += 1;
-        let previous = file.rendered_sha256.clone();
-        match self.commit_locked(next, previous.as_deref()) {
-            Ok(_) => {
-                self.notices.push(format!(
-                    "{}: paused rows whose agent is gone: {}",
-                    self.md_name,
-                    paused.join(", ")
-                ));
-                Ok(())
-            }
-            // The markdown changed under us and was re-imported; the next open reconciles.
-            Err(StoreError::Diverged { .. }) => Ok(()),
-            Err(e) => Err(e),
+    /// Queues a notice for the user, once per distinct text until taken.
+    fn notice(&mut self, text: String) {
+        if !self.notices.contains(&text) {
+            self.notices.push(text);
         }
     }
 
-    /// Renders the markdown (compare-and-swap against `expected_md`, the hash of the document
-    /// the change was based on; `None` = no markdown yet), then writes the JSON.
+    /// Removes this board's temp files left by a crash; under the flock no write is running.
+    fn sweep_temps_locked(&self) {
+        let prefixes = [
+            format!(".{}{TEMP_MARK}", self.md_name),
+            format!(".{}{TEMP_MARK}", self.json_name),
+        ];
+        let Ok(dir) = rustix::fs::Dir::read_from(&self.ws) else {
+            return;
+        };
+        let stale: Vec<String> = dir
+            .filter_map(|e| e.ok())
+            .filter_map(|e| e.file_name().to_str().ok().map(str::to_owned))
+            .filter(|n| prefixes.iter().any(|p| n.starts_with(p.as_str())))
+            .collect();
+        for name in stale {
+            let _ = rustix::fs::unlinkat(&self.ws, name.as_str(), AtFlags::empty());
+        }
+    }
+
+    /// Keeps a displaced markdown save as `<board>.prose-<secs>-<n>.md` with a notice.
+    fn keep_copy(&mut self, tmp: &str) {
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let stem = self.md_name.trim_end_matches(".md");
+        let kept = format!(
+            "{stem}.prose-{secs}-{}.md",
+            TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        );
+        let name = match rustix::fs::renameat_with(
+            &self.ws,
+            tmp,
+            &self.ws,
+            kept.as_str(),
+            RenameFlags::NOREPLACE,
+        ) {
+            Ok(()) => kept,
+            Err(_) => tmp.to_owned(),
+        };
+        self.notice(format!(
+            "{}: a save made while vr-ide rendered it was kept as {name}",
+            self.md_name
+        ));
+    }
+
+    /// After a failed swap check (`tmp` holds the displaced save, the render is in place):
+    /// swaps back so the save is the markdown again. Whatever the swap-back displaces that is
+    /// not the render (a further save) is kept as a copy, never deleted.
+    fn swap_back(&mut self, tmp: &str, render_hash: &str) {
+        let md = self.md_name.clone();
+        match rustix::fs::renameat_with(&self.ws, tmp, &self.ws, md.as_str(), RenameFlags::EXCHANGE)
+        {
+            Ok(()) => match read_no_follow(&self.ws, tmp) {
+                Ok(Some(b)) if board_md::sha256_hex(&b) == render_hash => {
+                    let _ = rustix::fs::unlinkat(&self.ws, tmp, AtFlags::empty());
+                }
+                _ => self.keep_copy(tmp),
+            },
+            Err(Errno::NOENT) => {
+                if rustix::fs::renameat_with(
+                    &self.ws,
+                    tmp,
+                    &self.ws,
+                    md.as_str(),
+                    RenameFlags::NOREPLACE,
+                )
+                .is_err()
+                {
+                    self.keep_copy(tmp);
+                }
+            }
+            Err(_) => self.keep_copy(tmp),
+        }
+        let _ = rustix::fs::fsync(&self.ws);
+    }
+
+    /// The markdown is not the document the change was based on: re-import it (markdown wins)
+    /// on top of the JSON as it was before the change, and report `Diverged`.
+    fn lost_swap(&mut self, file: &StoreFile, expected_md: Option<&str>) -> Result<u64> {
+        let base = self.read_json_checked()?.unwrap_or(StoreFile {
+            rendered_sha256: expected_md.map(str::to_owned),
+            ..file.clone()
+        });
+        self.state = Some(base.clone());
+        match self.diverged_locked(&base)? {
+            Some(rev) => Err(StoreError::Diverged { revision: rev }),
+            None => Err(StoreError::Diverged {
+                revision: base.board.revision,
+            }),
+        }
+    }
+
+    /// Renders the markdown as a compare-and-swap against `expected_md` (the hash of the
+    /// document the change was based on; `None` = no markdown yet), then writes the JSON.
     fn commit_locked(&mut self, mut file: StoreFile, expected_md: Option<&str>) -> Result<u64> {
         let doc = board_md::render(&file.board);
         let new_hash = board_md::sha256_hex(doc.as_bytes());
+        // Never write what could not be read back (8 MiB cap), checked before any temp file.
+        if doc.len() as u64 > MAX_FILE {
+            return Err(StoreError::TooLarge(self.md_name.clone()));
+        }
+        file.rendered_sha256 = Some(new_hash.clone());
+        encode(&file, &self.json_name)?;
         let mode =
             match rustix::fs::statat(&self.ws, self.md_name.as_str(), AtFlags::SYMLINK_NOFOLLOW) {
                 Ok(st) if FileType::from_raw_mode(st.st_mode) == FileType::RegularFile => {
@@ -647,8 +883,7 @@ impl BoardStore {
                 Err(e) => return Err(e.into()),
             };
         let tmp = write_temp(&self.ws, &self.md_name, doc.as_bytes(), mode)?;
-        self.run_test_hook();
-        // Compare-and-swap: the markdown must still be the document this change was based on.
+        // Cheap pre-check, so a markdown already edited is re-imported without a swap.
         let current = match self.read_md() {
             Ok(md) => md.map(|m| board_md::sha256_hex(&m)),
             Err(e) => {
@@ -663,26 +898,52 @@ impl BoardStore {
         };
         if !unchanged {
             let _ = rustix::fs::unlinkat(&self.ws, tmp.as_str(), AtFlags::empty());
-            let base = self.read_json_checked()?.unwrap_or(StoreFile {
-                rendered_sha256: expected_md.map(str::to_owned),
-                ..file.clone()
-            });
-            self.state = Some(base.clone());
-            return match self.diverged_locked(&base)? {
-                Some(rev) => Err(StoreError::Diverged { revision: rev }),
-                None => Err(StoreError::Diverged {
-                    revision: base.board.revision,
-                }),
-            };
+            return self.lost_swap(&file, expected_md);
         }
-        if let Err(e) =
-            rustix::fs::renameat(&self.ws, tmp.as_str(), &self.ws, self.md_name.as_str())
-        {
-            let _ = rustix::fs::unlinkat(&self.ws, tmp.as_str(), AtFlags::empty());
-            return Err(e.into());
+        self.run_test_hook();
+        // The swap itself: exchange, then check what was displaced. No window in which a save
+        // can be replaced unseen.
+        let md = self.md_name.clone();
+        match rustix::fs::renameat_with(
+            &self.ws,
+            tmp.as_str(),
+            &self.ws,
+            md.as_str(),
+            RenameFlags::EXCHANGE,
+        ) {
+            Ok(()) => {
+                let displaced = read_no_follow(&self.ws, &tmp);
+                let same = matches!(&displaced, Ok(Some(b))
+                    if Some(board_md::sha256_hex(b).as_str()) == expected_md);
+                if !same {
+                    self.swap_back(&tmp, &new_hash);
+                    return self.lost_swap(&file, expected_md);
+                }
+                let _ = rustix::fs::unlinkat(&self.ws, tmp.as_str(), AtFlags::empty());
+            }
+            // No markdown (deleted, or a new board): create it, unless one appeared meanwhile.
+            Err(Errno::NOENT) => match rustix::fs::renameat_with(
+                &self.ws,
+                tmp.as_str(),
+                &self.ws,
+                md.as_str(),
+                RenameFlags::NOREPLACE,
+            ) {
+                Ok(()) => {}
+                Err(e) => {
+                    let _ = rustix::fs::unlinkat(&self.ws, tmp.as_str(), AtFlags::empty());
+                    if e == Errno::EXIST {
+                        return self.lost_swap(&file, expected_md);
+                    }
+                    return Err(e.into());
+                }
+            },
+            Err(e) => {
+                let _ = rustix::fs::unlinkat(&self.ws, tmp.as_str(), AtFlags::empty());
+                return Err(e.into());
+            }
         }
         let _ = rustix::fs::fsync(&self.ws);
-        file.rendered_sha256 = Some(new_hash);
         self.write_json(&file)?;
         let rev = file.board.revision;
         self.state = Some(file);
@@ -691,8 +952,7 @@ impl BoardStore {
 
     fn write_json(&mut self, file: &StoreFile) -> Result<()> {
         let first = self.read_json_raw()?.is_none();
-        let mut body = serde_json::to_vec_pretty(file).map_err(io::Error::other)?;
-        body.push(b'\n');
+        let body = encode(file, &self.json_name)?;
         // A symlink in place of the JSON is refused, never replaced.
         match rustix::fs::statat(&self.ws, self.json_name.as_str(), AtFlags::SYMLINK_NOFOLLOW) {
             Ok(st) if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile => {
@@ -747,8 +1007,7 @@ impl BoardStore {
                     aside.as_str(),
                     rustix::fs::RenameFlags::NOREPLACE,
                 )?;
-                self.notices
-                    .push(format!("{}: {why}; moved aside to {aside}", self.json_name));
+                self.notice(format!("{}: {why}; moved aside to {aside}", self.json_name));
                 Ok(None)
             }
         }
@@ -761,7 +1020,7 @@ impl BoardStore {
             Some(bytes) => match decode(&bytes) {
                 Ok(f) => Some(f),
                 Err(why) => {
-                    self.notices.push(format!(
+                    self.notice(format!(
                         "{}: {why}; left in place for the orchestrating instance",
                         self.json_name
                     ));
@@ -791,8 +1050,7 @@ impl BoardStore {
                     pids: BTreeMap::new(),
                 }),
                 Err(e) => {
-                    self.notices
-                        .push(format!("{}: {}", self.md_name, StoreError::Unparseable(e)));
+                    self.notice(format!("{}: {}", self.md_name, StoreError::Unparseable(e)));
                     None
                 }
             },
@@ -875,7 +1133,7 @@ fn read_no_follow(dir: &OwnedFd, name: &str) -> Result<Option<Vec<u8>>> {
 /// the temp name; the caller renames it into place or unlinks it.
 fn write_temp(dir: &OwnedFd, name: &str, body: &[u8], mode: Mode) -> Result<String> {
     let tmp = format!(
-        ".{name}.vr-tmp-{}-{}",
+        ".{name}{TEMP_MARK}{}-{}",
         std::process::id(),
         TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
     );
@@ -1022,29 +1280,8 @@ fn add_lines(dir: &OwnedFd, name: &str, lines: &[&str], covered: &[&str]) -> Res
         let _ = rustix::fs::unlinkat(dir, tmp.as_str(), AtFlags::empty());
         return Err(e.into());
     }
+    let _ = rustix::fs::fsync(dir);
     Ok(())
-}
-
-// ---------------------------------------------------------------- liveness
-
-/// Whether `pid` names a live, non-zombie process (a process of another user counts as live).
-pub fn pid_alive(pid: u32) -> bool {
-    let Some(p) = i32::try_from(pid)
-        .ok()
-        .and_then(rustix::process::Pid::from_raw)
-    else {
-        return false;
-    };
-    match rustix::process::test_kill_process(p) {
-        Ok(()) | Err(Errno::PERM) => {}
-        Err(_) => return false,
-    }
-    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-        Ok(stat) => stat
-            .rsplit_once(')')
-            .is_none_or(|(_, rest)| !rest.trim_start().starts_with('Z')),
-        Err(_) => true,
-    }
 }
 
 #[cfg(test)]
@@ -1092,6 +1329,15 @@ mod tests {
 
     fn owner(repo: &Path, lock: &Arc<OrchestratorLock>) -> BoardStore {
         BoardStore::open(repo, FEATURE, Access::Owner(lock.clone())).unwrap()
+    }
+
+    /// A recorded process for tests whose liveness comes from the closure given to reconcile.
+    fn stamp(pid: u32) -> ProcStamp {
+        ProcStamp {
+            pid,
+            start: 1,
+            boot: "test-boot".into(),
+        }
     }
 
     fn read(p: &Path) -> String {
@@ -1390,8 +1636,11 @@ mod tests {
             b.rows[1].runtime.branch = Some("team/T2".into());
         })
         .unwrap();
-        s.set_pid("T1", Some(4242)).unwrap();
-        s.set_pid("T2", Some(4343)).unwrap();
+        s.update_with(|_, pids| {
+            pids.insert("T1".into(), stamp(4242));
+            pids.insert("T2".into(), stamp(4343));
+        })
+        .unwrap();
         // Prose edit: T2 removed, T1 retitled, T3 added, rows reordered.
         let md = read(&md_path(dir.path()));
         let edited: String = md
@@ -1410,8 +1659,7 @@ mod tests {
             .collect();
         fs::write(md_path(dir.path()), &edited).unwrap();
 
-        let s2 = BoardStore::open_with(dir.path(), FEATURE, Access::Owner(l.clone()), &|_| true)
-            .unwrap();
+        let s2 = owner(dir.path(), &l);
         let board = s2.board().unwrap();
         let ids: Vec<&str> = board.rows.iter().map(|r| r.id.as_str()).collect();
         assert_eq!(ids, ["T3", "T1"]);
@@ -1426,7 +1674,7 @@ mod tests {
     }
 
     #[test]
-    fn the_render_compares_and_swaps_right_before_the_rename() {
+    fn a_save_between_the_check_and_the_swap_is_swapped_back_and_re_imported() {
         let dir = repo();
         fs::write(md_path(dir.path()), board_md(&[("T1", "queued")])).unwrap();
         let l = lock(dir.path());
@@ -1459,6 +1707,84 @@ mod tests {
         assert!(leftovers.is_empty(), "temp file removed");
     }
 
+    /// Rename-based save, as editors and prose leaders do.
+    fn prose_save(repo: &Path, text: &str) {
+        let tmp = repo.join(".ai-dev-team/workspace/prose-save.tmp");
+        fs::write(&tmp, text).unwrap();
+        fs::rename(&tmp, md_path(repo)).unwrap();
+    }
+
+    fn markers(text: &str) -> BTreeSet<u64> {
+        text.lines()
+            .filter_map(|l| l.trim().strip_prefix("prose-"))
+            .filter_map(|n| n.parse().ok())
+            .collect()
+    }
+
+    #[test]
+    fn a_prose_writer_racing_the_render_never_loses_a_save() {
+        let dir = repo();
+        fs::write(md_path(dir.path()), board_md(&[("T1", "queued")])).unwrap();
+        let l = lock(dir.path());
+        drop(owner(dir.path(), &l));
+        let base = board_md(&[("T1", "queued")]);
+        const SAVES: u64 = 120;
+        // Highest marker the owner's board has seen; the writer saves marker k+1 only after
+        // the owner saw k, or fails: a save replaced unseen would never be seen.
+        let seen = Arc::new(AtomicU64::new(u64::MAX));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let owner_thread = {
+            let (repo, l, seen, stop) = (
+                dir.path().to_path_buf(),
+                l.clone(),
+                seen.clone(),
+                stop.clone(),
+            );
+            std::thread::spawn(move || {
+                let mut s = BoardStore::open(&repo, FEATURE, Access::Owner(l)).unwrap();
+                let mut n = 0u64;
+                while !stop.load(Ordering::SeqCst) {
+                    n += 1;
+                    let status = if n.is_multiple_of(2) {
+                        "queued"
+                    } else {
+                        "blocked"
+                    };
+                    match s.update(|b| b.rows[0].status = status.into()) {
+                        Ok(_) | Err(StoreError::Diverged { .. } | StoreError::Stale { .. }) => {}
+                        Err(e) => panic!("{e}"),
+                    }
+                    if let Some(max) = markers(&s.board().unwrap().notes.join("\n")).last() {
+                        seen.store(*max, Ordering::SeqCst);
+                    }
+                }
+                n
+            })
+        };
+        let mut failed = None;
+        for k in 0..SAVES {
+            prose_save(dir.path(), &format!("{base}prose-{k}\n"));
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            while seen.load(Ordering::SeqCst) != k {
+                if std::time::Instant::now() > deadline {
+                    failed = Some(k);
+                    break;
+                }
+                std::thread::yield_now();
+            }
+            if failed.is_some() {
+                break;
+            }
+        }
+        stop.store(true, Ordering::SeqCst);
+        let updates = owner_thread.join().unwrap();
+        assert_eq!(
+            failed, None,
+            "a prose save was lost (after {updates} updates)"
+        );
+        assert!(updates >= SAVES);
+    }
+
     #[test]
     fn a_second_instance_gets_a_read_only_handle() {
         let dir = repo();
@@ -1483,9 +1809,10 @@ mod tests {
         assert!(matches!(ro.update(|_| {}), Err(StoreError::ReadOnly)));
         assert!(matches!(ro.import_markdown(), Err(StoreError::ReadOnly)));
         assert!(matches!(
-            ro.set_pid("T1", Some(1)),
+            ro.set_pid("T1", Some(std::process::id())),
             Err(StoreError::ReadOnly)
         ));
+        assert!(matches!(ro.reconcile(), Err(StoreError::ReadOnly)));
         assert_eq!(read(&md_path(dir.path())), md_before);
         s.update(|b| b.rows[0].status = "blocked".into()).unwrap();
         ro.reload().unwrap();
@@ -1524,21 +1851,21 @@ mod tests {
             }
         })
         .unwrap();
-        for (id, pid) in [
-            ("R1", 111),
-            ("R2", 222),
-            ("R4", 0),
-            ("R5", 333),
-            ("R6", 444),
-        ] {
-            if pid != 0 {
-                s.set_pid(id, Some(pid)).unwrap();
+        s.update_with(|_, pids| {
+            for (id, pid) in [("R1", 111), ("R2", 222), ("R5", 333), ("R6", 444)] {
+                pids.insert(id.into(), stamp(pid));
             }
-        }
+        })
+        .unwrap();
         drop(s);
-        let mut s =
-            BoardStore::open_with(dir.path(), FEATURE, Access::Owner(l.clone()), &|p| p == 111)
-                .unwrap();
+        let mut s = owner(dir.path(), &l);
+        assert_eq!(
+            s.board().unwrap().row("R2").unwrap().status,
+            "running",
+            "open never reconciles"
+        );
+        let paused = s.reconcile_with(&|st| st.pid == 111).unwrap();
+        assert_eq!(paused, ["R2", "R3", "R5"]);
         let status = |id: &str| s.board().unwrap().row(id).unwrap().status.clone();
         assert_eq!(status("R1"), "running", "live pid");
         assert_eq!(status("R2"), "paused", "dead pid");
@@ -1562,9 +1889,125 @@ mod tests {
         );
         // The viewer never reconciles.
         let before = json_revision(dir.path());
-        let ro = BoardStore::open_with(dir.path(), FEATURE, Access::ReadOnly, &|_| false).unwrap();
+        let ro = BoardStore::open(dir.path(), FEATURE, Access::ReadOnly).unwrap();
         assert_eq!(ro.board().unwrap().row("R1").unwrap().status, "running");
         assert_eq!(json_revision(dir.path()), before);
+    }
+
+    #[test]
+    fn reconcile_runs_once_per_lock_and_status_and_pid_land_in_one_commit() {
+        let dir = repo();
+        fs::write(
+            md_path(dir.path()),
+            board_md(&[("T1", "queued"), ("T2", "queued")]),
+        )
+        .unwrap();
+        let l = lock(dir.path());
+        let mut a = owner(dir.path(), &l);
+        let rev = a
+            .update_with(|b, pids| {
+                b.rows[0].status = "running".into();
+                pids.insert("T1".into(), stamp(777));
+                pids.insert("ZZ".into(), stamp(1)); // no such row: dropped
+            })
+            .unwrap();
+        let on_disk = decode(&fs::read(json_path(dir.path())).unwrap()).unwrap();
+        assert_eq!(on_disk.board.revision, rev);
+        assert_eq!(on_disk.board.rows[0].status, "running");
+        assert_eq!(on_disk.pids.keys().collect::<Vec<_>>(), ["T1"]);
+
+        // A second owner store opened meanwhile leaves the live row alone.
+        let mut b = owner(dir.path(), &l);
+        assert_eq!(b.board().unwrap().rows[0].status, "running");
+        assert_eq!(
+            b.reconcile_with(&|s| s.pid == 777).unwrap(),
+            Vec::<String>::new()
+        );
+
+        // Done for this lock: a dead row found later waits for the next start.
+        a.reload().unwrap();
+        a.update(|bd| bd.rows[1].status = "running".into()).unwrap();
+        assert!(a.reconcile_with(&|_| false).unwrap().is_empty());
+        assert_eq!(a.board().unwrap().rows[1].status, "running");
+        drop((a, b, l));
+
+        let l2 = lock(dir.path());
+        let mut c = owner(dir.path(), &l2);
+        assert_eq!(c.reconcile_with(&|_| false).unwrap(), ["T1", "T2"]);
+    }
+
+    #[test]
+    fn an_unparseable_markdown_with_a_row_to_reconcile_still_opens_with_one_notice() {
+        let dir = repo();
+        fs::write(md_path(dir.path()), board_md(&[("T5", "queued")])).unwrap();
+        let l = lock(dir.path());
+        let mut s = owner(dir.path(), &l);
+        s.update_with(|b, pids| {
+            b.rows[0].status = "running".into();
+            pids.insert("T5".into(), stamp(999));
+        })
+        .unwrap();
+        drop(s);
+        let broken = "# Board\n\n| ID | Colour |\n|---|---|\n| T5 | red |\n";
+        fs::write(md_path(dir.path()), broken).unwrap();
+
+        let mut s = owner(dir.path(), &l);
+        assert!(s.reconcile_with(&|_| false).unwrap().is_empty());
+        assert_eq!(s.board().unwrap().rows[0].status, "running");
+        assert_eq!(read(&md_path(dir.path())), broken);
+        let notices = s.take_notices();
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        // Still due: once the markdown is fixed, reconcile pauses the row.
+        fs::write(md_path(dir.path()), board_md(&[("T5", "running")])).unwrap();
+        assert_eq!(s.reconcile_with(&|_| false).unwrap(), ["T5"]);
+    }
+
+    #[test]
+    fn a_change_too_large_to_read_back_is_refused_before_any_write() {
+        let dir = repo();
+        fs::write(md_path(dir.path()), board_md(&[("T1", "queued")])).unwrap();
+        let l = lock(dir.path());
+        let mut s = owner(dir.path(), &l);
+        let md_before = read(&md_path(dir.path()));
+        let big = "x".repeat(MAX_FILE as usize + 1);
+        assert!(matches!(
+            s.update(|b| b.rows[0].task = big),
+            Err(StoreError::TooLarge(_))
+        ));
+        assert_eq!(read(&md_path(dir.path())), md_before);
+        assert_eq!(json_revision(dir.path()), 1);
+        assert_eq!(s.revision(), Some(1));
+        assert!(s.update(|b| b.rows[0].status = "done".into()).is_ok());
+    }
+
+    #[test]
+    fn an_owner_lock_opens_only_its_own_repo() {
+        let a = repo();
+        let b = repo();
+        let la = lock(a.path());
+        assert!(matches!(
+            BoardStore::open(b.path(), FEATURE, Access::Owner(la.clone())),
+            Err(StoreError::WrongRepo)
+        ));
+        assert!(BoardStore::open(a.path(), FEATURE, Access::Owner(la)).is_ok());
+    }
+
+    #[test]
+    fn taking_the_lock_ignores_the_lock_file_and_open_sweeps_stale_temps() {
+        let dir = repo();
+        let l = lock(dir.path());
+        assert_eq!(
+            read(&dir.path().join(".ai-dev-team/.gitignore")),
+            "/orchestrator.lock\n"
+        );
+        let ws = dir.path().join(".ai-dev-team/workspace");
+        fs::write(ws.join(".02_tasks-x.md.vr-tmp-1-2"), "old").unwrap();
+        fs::write(ws.join(".board-x.json.vr-tmp-1-3"), "old").unwrap();
+        fs::write(ws.join(".02_tasks-y.md.vr-tmp-1-4"), "other board").unwrap();
+        drop(owner(dir.path(), &l));
+        assert!(!ws.join(".02_tasks-x.md.vr-tmp-1-2").exists());
+        assert!(!ws.join(".board-x.json.vr-tmp-1-3").exists());
+        assert!(ws.join(".02_tasks-y.md.vr-tmp-1-4").exists());
     }
 
     #[test]
@@ -1618,7 +2061,7 @@ mod tests {
         let team = read(&dir.path().join(".ai-dev-team/.gitignore"));
         assert_eq!(
             team,
-            "/local.md\nworkspace/board-*.json\n/orchestrator.lock\n"
+            "/local.md\n/orchestrator.lock\nworkspace/board-*.json\n"
         );
         let exclude = read(&dir.path().join(".git/info/exclude"));
         assert_eq!(exclude, ".claude/worktrees/\n");
@@ -1675,13 +2118,39 @@ mod tests {
     }
 
     #[test]
-    fn pid_liveness() {
-        assert!(pid_alive(std::process::id()));
-        assert!(!pid_alive(0));
-        assert!(!pid_alive(u32::MAX));
+    fn process_stamps_catch_reused_pids() {
+        let me = ProcStamp::of(std::process::id()).unwrap();
+        assert!(me.alive());
+        let reused = ProcStamp {
+            start: me.start + 1,
+            ..me.clone()
+        };
+        assert!(!reused.alive(), "same pid, other start time");
+        let other_boot = ProcStamp {
+            boot: "another-boot".into(),
+            ..me.clone()
+        };
+        assert!(!other_boot.alive());
+        assert!(ProcStamp::of(0).is_none());
+        assert!(
+            !ProcStamp {
+                pid: u32::MAX,
+                ..me.clone()
+            }
+            .alive()
+        );
         let mut child = std::process::Command::new("true").spawn().unwrap();
-        let pid = child.id();
+        let child_stamp = ProcStamp::of(child.id());
         child.wait().unwrap();
-        assert!(!pid_alive(pid), "reaped child");
+        if let Some(st) = child_stamp {
+            assert!(!st.alive(), "reaped child");
+        }
+        // Pid 1 runs as root: EPERM would mean a reused pid for a supervised child.
+        if let Some(init) = ProcStamp::of(1)
+            && rustix::process::test_kill_process(rustix::process::Pid::from_raw(1).unwrap())
+                .is_err()
+        {
+            assert!(!init.alive());
+        }
     }
 }
