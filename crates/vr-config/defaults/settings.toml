@@ -54,6 +54,15 @@ ai_auto_switch = true
 # control characters). An invalid value is reported and this default stays.
 ai_auto_switch_prompt = "Continue where you left off."
 
+# Every local claude session gets VR_IDE_HANDOFF, a file path. A one-line resume prompt written
+# there at a clean stop point makes vr-ide clear the session's context (`/clear`) once it is idle
+# and type that line back. "AI: Clear Context Now" does it at once.
+ai_auto_clear = true
+
+# At or under this percent of context left (claude's own indicator), an idle session is asked to
+# write its hand-off line; the clear follows once it did (0..=50, 0 never asks).
+ai_auto_clear_context_left = 15
+
 # Font of the window frontend (ignored by the terminal one). An empty family is the system
 # monospace font; a family that is not installed falls back to it with a warning. Size is in
 # points (6..=72), line_height a multiple of the font size (1.0..=2.0). An invalid value is

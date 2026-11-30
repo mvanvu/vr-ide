@@ -81,6 +81,7 @@ keys back with the panel shown).
 | `ai.changes` | AI: Show Changes | `f6` (the list of files changed while the active session ran, at the top of its tab, with the keys; again, or `escape`: closes it) |
 | `ai.keep` | AI: Keep Change | `f5` (only while the changes list has the keys or the editor shows a diff tab: drops the record, no question) |
 | `ai.revert` | AI: Revert Change | `shift+f5` (same places: asks, then writes the earlier version back; a created file goes to the trash) |
+| `ai.clear_context` | AI: Clear Context Now | `shift+f6` (also from a focused AI session: types `/clear` into the active claude session at its idle input box, then its hand-off line from `$VR_IDE_HANDOFF`, else a default line; refused while a team's workers run and in an SSH workspace; see "Clearing a session's context" in the README) |
 | `ai.rename` | AI: Rename Session… | (palette; opens `/ai rename `) |
 | `ai.close` | AI: Close Session | (palette, or the tab's `x`; asks "Close session?" first while the agent runs) |
 | `ai.start_team` | AI: Start Team | (palette, or `/team [@account]`; claude with the team built into vr-ide, `--plugin-dir` on a verified copy and `/vr-team:dev-team` as the first prompt of a new conversation) |
@@ -132,8 +133,8 @@ under 60 columns wide the panel is shown at the bottom.
 
 ### `[ai]`
 
-A focused AI session receives every key except ten: `f1`, `f3` (`focus.editor`), `f6` (`ai.changes`), `f7` / `shift+f7`
-(`ai.next` / `ai.prev`), `f12` (`ai.toggle`), `ctrl+f12` (`ai.new`), `ctrl+f8` / `ctrl+f9`
+A focused AI session receives every key except eleven: `f1`, `f3` (`focus.editor`), `f6` (`ai.changes`), `f7` / `shift+f7`
+(`ai.next` / `ai.prev`), `f12` (`ai.toggle`), `ctrl+f12` (`ai.new`), `shift+f6` (`ai.clear_context`), `ctrl+f8` / `ctrl+f9`
 (`ai.grow` / `ai.shrink`: the panel's width) and ``ctrl+` `` (`terminal.toggle`; NUL follows the
 `terminal_pass_nul` rule of terminals). `f5` / `shift+f5` and every `ctrl` letter reach the agent.
 There is no `ctrl+n` / `ctrl+w` here (unlike `[terminal]`): agents' prompt editors use `ctrl+w`

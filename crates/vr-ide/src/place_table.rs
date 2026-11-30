@@ -33,6 +33,8 @@ const AI_TEAM: Where = LocalOnly("The AI team");
 /// P2-11: the board is read through the local orchestrator store (SEC-O13).
 const TEAM_BOARD: Where = LocalOnly("The team board");
 const TEAM_AGENT: Where = LocalOnly("The team agent view");
+/// HU-0: the hand-off files are on the local disk; a server session is never typed into.
+const AI_CLEAR: Where = LocalOnly("Clearing an AI session's context");
 
 /// Every registered command id.
 pub const COMMANDS: &[(&str, Where)] = &[
@@ -125,6 +127,7 @@ pub const COMMANDS: &[(&str, Where)] = &[
     ("ai.rename", Any),
     ("ai.close", Any),
     ("ai.start_team", AI_TEAM),
+    ("ai.clear_context", AI_CLEAR),
     ("ai.changes", AI_CHANGES),
     ("ai.keep", AI_CHANGES),
     ("ai.revert", AI_CHANGES),
