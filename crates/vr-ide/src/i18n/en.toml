@@ -1129,6 +1129,7 @@ status = "AWAY"
 # P4-2c (D118-6): an account's own ai-dev-team install (own section; keep other tasks' keys out).
 [ai]
 plugin_install_unchecked = "ai-dev-team: the copy installed in claude account {who} could not be checked ({file} {reason}); this session uses vr-ide's copy. To remove the installed one: {command}"
+plugin_install_unchecked_no_command = "ai-dev-team: the copy installed in claude account {who} could not be checked ({file} {reason}); this session uses vr-ide's copy."
 plugin_install_reason_unreadable = "cannot be read"
 plugin_install_reason_not_file = "is not a file"
 plugin_install_reason_too_large = "is too large"

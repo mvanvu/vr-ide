@@ -252,6 +252,74 @@ fn an_unusable_file_is_a_problem_not_a_crash() {
     }
 }
 
+/// A key longer than the shown limit is not named, even with an unusable marketplace; one at
+/// the limit is.
+#[test]
+fn a_key_over_the_shown_limit_is_not_named() {
+    let key_of = |len: usize| {
+        format!(
+            "ai-dev-team@a b{}",
+            "x".repeat(len - "ai-dev-team@a b".len())
+        )
+    };
+    for (len, shown) in [(200, true), (201, false)] {
+        let key = key_of(len);
+        assert_eq!(key.len(), len);
+        let d = tempfile::tempdir().unwrap();
+        put(d.path(), INSTALLED, &installed(&[&key]));
+        let p = scan(d.path()).problem.unwrap();
+        assert_eq!(p.reason, Reason::Marketplace);
+        assert_eq!(p.key, shown.then_some(key), "{len} bytes");
+    }
+}
+
+/// Zero-width, direction and bidi format characters hide in a shown key: it is not named.
+#[test]
+fn a_key_with_format_characters_is_not_named() {
+    for c in [
+        '\u{200B}', '\u{200F}', '\u{202A}', '\u{202E}', '\u{2066}', '\u{2069}',
+    ] {
+        let key = format!("ai-dev-team@a b{c}");
+        let d = tempfile::tempdir().unwrap();
+        put(d.path(), INSTALLED, &installed(&[&key]));
+        let p = scan(d.path()).problem.unwrap();
+        assert_eq!(p.reason, Reason::Marketplace, "{c:?}");
+        assert_eq!(p.key, None, "{c:?}");
+    }
+    // Neighbours of the ranges stay shown.
+    for c in [
+        '\u{200A}', '\u{2010}', '\u{2029}', '\u{202F}', '\u{2065}', '\u{206A}',
+    ] {
+        let key = format!("ai-dev-team@a b{c}");
+        let d = tempfile::tempdir().unwrap();
+        put(d.path(), INSTALLED, &installed(&[&key]));
+        assert_eq!(scan(d.path()).problem.unwrap().key, Some(key), "{c:?}");
+    }
+}
+
+/// A config folder whose path is not valid UTF-8 gets no command: one without the
+/// `CLAUDE_CONFIG_DIR` prefix would act on another folder. The notice still names the account
+/// and the file.
+#[test]
+fn a_config_path_that_is_not_utf8_prints_no_command() {
+    use std::os::unix::ffi::OsStrExt;
+    let odd = Path::new(std::ffi::OsStr::from_bytes(b"/s/accounts/w\xffork"));
+    assert_eq!(command(Some(odd), Some("ai-dev-team@x")), None);
+    let (_d, app) = ai_app();
+    let text = notice(
+        &app,
+        "work",
+        Some(odd),
+        &problem(SETTINGS, Reason::NotJson, None),
+    );
+    assert_eq!(
+        text,
+        "ai-dev-team: the copy installed in claude account work could not be checked \
+         (settings.json is not valid JSON); this session uses vr-ide's copy."
+    );
+    assert!(!text.contains("claude plugin"), "{text}");
+}
+
 /// A file this user may not read: a problem (only meaningful when not run as root).
 #[test]
 fn an_unreadable_installed_list_is_a_problem() {
@@ -348,13 +416,13 @@ fn the_problem_names_the_unchecked_install_not_a_turned_off_one() {
     let p = found.problem.unwrap();
     assert_eq!(p.key.as_deref(), Some("ai-dev-team@bad name"));
     assert_eq!(
-        command(None, p.key.as_deref()),
-        "claude plugin uninstall 'ai-dev-team@bad name'"
+        command(None, p.key.as_deref()).as_deref(),
+        Some("claude plugin uninstall 'ai-dev-team@bad name'")
     );
     // Unknown subject (the file could not be read): the plugin's name, never a found key.
     assert_eq!(
-        command(Some(Path::new("/c d")), None),
-        "CLAUDE_CONFIG_DIR='/c d' claude plugin uninstall ai-dev-team"
+        command(Some(Path::new("/c d")), None).as_deref(),
+        Some("CLAUDE_CONFIG_DIR='/c d' claude plugin uninstall ai-dev-team")
     );
 }
 
@@ -539,7 +607,7 @@ fn the_default_accounts_command_names_vr_ides_own_config_folder() {
     e.app.ai.plugin_install_warned.clear();
     e.app.notices.clear();
     for_session(&mut e.app, &claude, None, kind);
-    let want = format!(": {}", command(Some(&e.default), None));
+    let want = format!(": {}", command(Some(&e.default), None).unwrap());
     assert!(
         e.plugin_notices()[0].ends_with(&want),
         "{:?}",
@@ -817,7 +885,7 @@ fn a_malformed_installed_list_starts_on_vr_ides_copy_with_one_notice() {
     assert_eq!(e.plugin_notices(), [want]);
     // Not the copy settings.json names: that one is already off (review P4-2c #2).
     assert!(
-        e.plugin_notices()[0].ends_with(&command(Some(&work), None)),
+        e.plugin_notices()[0].ends_with(&command(Some(&work), None).unwrap()),
         "{:?}",
         e.plugin_notices()
     );
@@ -849,3 +917,6 @@ fn a_start_without_the_snapshot_or_of_another_tool_is_not_scanned() {
         ["ai-dev-team@mvanvu"]
     );
 }
+
+#[path = "plugin_installs_extra_tests.rs"]
+mod extra;

@@ -913,3 +913,6 @@ fn remote_ai_team_refusal_is_translated() {
     let vi = crate::place::not_available(Lang::Vi, "The AI team");
     assert!(vi.contains("Nhóm AI"), "{vi}");
 }
+
+#[path = "remote_ai_install_tests.rs"]
+mod installs;

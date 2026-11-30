@@ -73,11 +73,19 @@ pub struct Found {
     pub problem: Option<Problem>,
 }
 
+/// A character that must not appear in a shown key: a control character, a zero-width or
+/// direction mark (U+200B-U+200F), a bidi embedding or override (U+202A-U+202E) or an
+/// isolate (U+2066-U+2069), which could make the displayed text read differently.
+fn hides_text(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+}
+
 impl Found {
     fn fail(&mut self, file: &'static str, reason: Reason, key: Option<&str>) {
         if self.problem.is_none() {
             let key = key
-                .filter(|k| k.len() <= MAX_SHOWN_KEY && !k.chars().any(char::is_control))
+                .filter(|k| k.len() <= MAX_SHOWN_KEY && !k.chars().any(hides_text))
                 .map(str::to_string);
             self.problem = Some(Problem { file, reason, key });
         }
@@ -252,15 +260,17 @@ pub(crate) fn for_session(
 }
 
 /// `claude plugin uninstall <target>` for the install `key` (quoted) or, when it is unknown,
-/// the plugin name; with `CLAUDE_CONFIG_DIR=<config>` first when given.
-pub fn command(config: Option<&Path>, key: Option<&str>) -> String {
+/// the plugin name; with `CLAUDE_CONFIG_DIR=<config>` first when given. `None` when `config`
+/// is not valid UTF-8: a command without the prefix would act on another folder.
+pub fn command(config: Option<&Path>, key: Option<&str>) -> Option<String> {
     let target = key.map_or_else(|| PLUGIN_NAME.to_string(), usage::shell_quote);
-    match config.and_then(Path::to_str) {
-        Some(dir) => format!(
+    match config.map(Path::to_str) {
+        Some(Some(dir)) => Some(format!(
             "CLAUDE_CONFIG_DIR={} claude plugin uninstall {target}",
             usage::shell_quote(dir)
-        ),
-        None => format!("claude plugin uninstall {target}"),
+        )),
+        Some(None) => None,
+        None => Some(format!("claude plugin uninstall {target}")),
     }
 }
 
@@ -281,16 +291,21 @@ fn reason_text(app: &App, reason: Reason) -> String {
 /// install the problem is about from the scanned folder (`config`: see [`command`]).
 pub(crate) fn notice(app: &App, who: &str, config: Option<&Path>, problem: &Problem) -> String {
     let reason = reason_text(app, problem.reason);
-    let command = command(config, problem.key.as_deref());
-    app.tf(
-        "ai.plugin_install_unchecked",
-        &[
-            ("who", &who),
-            ("file", &problem.file),
-            ("reason", &reason),
-            ("command", &command),
-        ],
-    )
+    match command(config, problem.key.as_deref()) {
+        Some(command) => app.tf(
+            "ai.plugin_install_unchecked",
+            &[
+                ("who", &who),
+                ("file", &problem.file),
+                ("reason", &reason),
+                ("command", &command),
+            ],
+        ),
+        None => app.tf(
+            "ai.plugin_install_unchecked_no_command",
+            &[("who", &who), ("file", &problem.file), ("reason", &reason)],
+        ),
+    }
 }
 
 #[cfg(test)]

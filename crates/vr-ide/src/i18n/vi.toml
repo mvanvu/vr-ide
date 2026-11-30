@@ -1125,6 +1125,7 @@ status = "TREO MÁY"
 # P4-2c (D118-6): an account's own ai-dev-team install (own section; keep other tasks' keys out).
 [ai]
 plugin_install_unchecked = "ai-dev-team: không kiểm tra được bản đã cài trong tài khoản claude {who} ({file} {reason}); phiên này dùng bản của vr-ide. Để gỡ bản đã cài: {command}"
+plugin_install_unchecked_no_command = "ai-dev-team: không kiểm tra được bản đã cài trong tài khoản claude {who} ({file} {reason}); phiên này dùng bản của vr-ide."
 plugin_install_reason_unreadable = "không đọc được"
 plugin_install_reason_not_file = "không phải là tệp"
 plugin_install_reason_too_large = "quá lớn"
