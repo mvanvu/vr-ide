@@ -9,6 +9,13 @@
 //! content hash. The diff the user approves and the D2 override text are rendered here from the
 //! validated edits, never from the model's prose.
 //!
+//! Destinations (P4, D119-4): code sends every proposal to D1, the ai-dev-team work clone, and
+//! to D2, a user-level override, only when the user picks override in the approve dialog; the
+//! model's `destination` field is never read. Both bases are a git commit read through
+//! [`TreeReader`]: D1 = `origin/<branch>` of the work clone (fetched by the caller right before
+//! validation and again before apply), D2 = the run's pinned snapshot commit ([`d2_base`]).
+//! Blob oids and modes come from git's tree listing, and every blob is re-hashed against its oid.
+//!
 //! [`UserApproval`] is the only proof of the user's yes: built in memory by the Monitor view's
 //! confirm dialog, never stored or serialized, and checked against the stored body, its hash and
 //! the current base by [`check_approval`] before anything is applied.
@@ -20,14 +27,15 @@ use std::time::Duration;
 
 use serde::Serialize;
 use sha2::{Digest, Sha256};
+use vr_git_write::{Oid, PluginRepo, TreeEntry};
 
+use crate::ai::plugin_src::PluginSource;
 use crate::orch::mon_model::{
     ChangesRow, Destination, DigestLine, Edit, Effect, Finding, FindingClass, FindingRecord,
     LineId, Proposal, ProposalKind,
 };
 
-/// The plugin tree every target is relative to.
-pub const TEAM_ROOT: &str = "assets/team/vr-team";
+// Targets are paths beneath the ai-dev-team plugin root (`skills/…`, `agents/…`).
 pub const MAX_TARGETS: usize = 3;
 pub const MAX_EDITS: usize = 8;
 /// Bytes of `new` text per edit.
@@ -50,8 +58,8 @@ const IDENTIFIER_MIN: usize = 3;
 /// Base + post bytes above which a target gets a note instead of a line diff.
 const DIFF_INPUT_MAX: usize = 1 << 20;
 const DIFF_TIMEOUT: Duration = Duration::from_secs(1);
-/// The only agent file whose body is config for the monitor itself (SEC-M6).
-const MONITOR_AGENT: &str = "agents/monitor.md";
+/// Largest total size of the target blobs one base reads (≤ 3 Markdown rule files).
+pub const BASE_MAX_BYTES: usize = 4 << 20;
 
 // ---------------------------------------------------------------- rejections
 
@@ -145,49 +153,163 @@ impl fmt::Display for Reject {
 
 // ---------------------------------------------------------------- bases and blob oids
 
-/// A target file as the destination's base holds it (D1: master; D2: the embedded copy).
+/// A target file as the destination's base holds it (D1: `origin/<branch>` of the ai-dev-team
+/// work clone; D2: the run's pinned snapshot commit).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BaseFile {
     pub text: String,
-    /// Git blob oid of the bytes (`git hash-object`).
+    /// Git blob oid of the bytes, as git's tree lists it.
     pub blob: String,
     /// Mode has an execute bit (an executable target is config, never text).
     pub executable: bool,
 }
 
 /// Where target texts come from. An implementation returns `None` for a missing, non-UTF-8 or
-/// non-regular file (a symlink on master is not a target, SEC-M3).
+/// non-regular file (a symlink is not a target, SEC-M3).
 pub trait BaseSource {
     fn file(&self, target: &str) -> Option<BaseFile>;
 }
 
-/// D2's base: the team copy embedded in the running binary.
-pub struct EmbeddedBase;
-
-impl BaseSource for EmbeddedBase {
-    fn file(&self, target: &str) -> Option<BaseFile> {
-        let (_, mode, bytes) = crate::ai::team::content().iter().find(|e| e.0 == target)?;
-        Some(BaseFile {
-            text: std::str::from_utf8(bytes).ok()?.to_owned(),
-            blob: git_blob_oid(bytes),
-            executable: mode & 0o111 != 0,
-        })
-    }
-}
-
-/// A base read by the caller (D1 reads master through git; tests build one by hand).
+/// A base built by hand (tests, callers that already hold the texts).
 impl BaseSource for BTreeMap<String, BaseFile> {
     fn file(&self, target: &str) -> Option<BaseFile> {
         self.get(target).cloned()
     }
 }
 
+/// Reads one commit's tree and blobs from a git repository: the plugin clone
+/// `<state>/team/src` for D2, the work clone for D1 (M7a).
+pub trait TreeReader {
+    /// Every file of `commit` (`git ls-tree -r`): path, git mode, blob oid. A tree holding a
+    /// symlink or submodule is refused.
+    fn tree(&self, commit: &Oid) -> Result<Vec<TreeEntry>, String>;
+    /// The bytes of each blob, in order; refused when they total more than `max_total`.
+    fn blobs(&self, oids: &[Oid], max_total: usize) -> Result<Vec<Vec<u8>>, String>;
+}
+
+impl TreeReader for PluginRepo {
+    fn tree(&self, commit: &Oid) -> Result<Vec<TreeEntry>, String> {
+        PluginRepo::tree(self, commit).map_err(|e| e.to_string())
+    }
+    fn blobs(&self, oids: &[Oid], max_total: usize) -> Result<Vec<Vec<u8>>, String> {
+        PluginRepo::blobs(self, oids, max_total).map_err(|e| e.to_string())
+    }
+}
+
+/// Why a base could not be read; the proposal stays waiting and the caller shows one notice.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BaseError(pub String);
+
+impl fmt::Display for BaseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "rule base: {}", self.0)
+    }
+}
+
+/// The target files of one commit, with the blob oids and modes git lists for them (D1 and D2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TreeBase {
+    commit: Oid,
+    files: BTreeMap<String, BaseFile>,
+}
+
+impl TreeBase {
+    /// Reads `targets` from `commit`. A target missing from the tree or not UTF-8 is left out
+    /// (validation then refuses it as not in the base); a blob whose bytes do not hash to the
+    /// oid git lists (a damaged object: `cat-file` does not re-hash) refuses the whole base.
+    pub fn load(
+        reader: &dyn TreeReader,
+        commit: &Oid,
+        targets: &[String],
+    ) -> Result<TreeBase, BaseError> {
+        let tree = reader.tree(commit).map_err(BaseError)?;
+        let wanted: Vec<&TreeEntry> = tree.iter().filter(|e| targets.contains(&e.path)).collect();
+        let oids: Vec<Oid> = wanted.iter().map(|e| e.oid.clone()).collect();
+        let bodies = reader.blobs(&oids, BASE_MAX_BYTES).map_err(BaseError)?;
+        if bodies.len() != wanted.len() {
+            return Err(BaseError(format!(
+                "{} blobs read for {} targets",
+                bodies.len(),
+                wanted.len()
+            )));
+        }
+        let mut files = BTreeMap::new();
+        for (e, bytes) in wanted.into_iter().zip(bodies) {
+            if git_blob_oid_as(e.oid.as_str(), &bytes) != e.oid.as_str() {
+                return Err(BaseError(format!(
+                    "{}: its bytes do not hash to blob {}",
+                    e.path, e.oid
+                )));
+            }
+            let Ok(text) = String::from_utf8(bytes) else {
+                continue;
+            };
+            files.insert(
+                e.path.clone(),
+                BaseFile {
+                    text,
+                    blob: e.oid.as_str().to_owned(),
+                    executable: e.mode & 0o111 != 0,
+                },
+            );
+        }
+        Ok(TreeBase {
+            commit: commit.clone(),
+            files,
+        })
+    }
+
+    /// The commit the base was read from.
+    pub fn commit(&self) -> &Oid {
+        &self.commit
+    }
+}
+
+impl BaseSource for TreeBase {
+    fn file(&self, target: &str) -> Option<BaseFile> {
+        self.files.get(target).cloned()
+    }
+}
+
+/// D2's base: the run's pinned snapshot commit, read from the verified plugin clone. Like
+/// [`PluginSource::snapshot_for`], only a commit on the accepted ai-dev-team history is read.
+/// Blocking (local git): call it off the UI thread.
+pub fn d2_base(
+    src: &PluginSource,
+    pinned: &Oid,
+    targets: &[String],
+) -> Result<TreeBase, BaseError> {
+    let repo = src.reader().map_err(|e| BaseError(e.to_string()))?;
+    if !repo
+        .on_branch(pinned)
+        .map_err(|e| BaseError(e.to_string()))?
+    {
+        return Err(BaseError(format!(
+            "commit {pinned} is not on the accepted ai-dev-team history"
+        )));
+    }
+    TreeBase::load(&repo, pinned, targets)
+}
+
 /// The git blob oid of `bytes` (SHA-1 of `blob <len>\0<bytes>`), as `git hash-object` prints it
-/// for a SHA-1 repository. Used for the D2 embedded copy; D1 oids come from git itself.
+/// for a SHA-1 repository.
 pub fn git_blob_oid(bytes: &[u8]) -> String {
+    hex(&sha1(&blob_header(bytes)))
+}
+
+/// The blob oid of `bytes` in the object format of `like` (64 hex = SHA-256, else SHA-1).
+fn git_blob_oid_as(like: &str, bytes: &[u8]) -> String {
+    if like.len() == 64 {
+        hex(&Sha256::digest(blob_header(bytes)))
+    } else {
+        git_blob_oid(bytes)
+    }
+}
+
+fn blob_header(bytes: &[u8]) -> Vec<u8> {
     let mut data = format!("blob {}\0", bytes.len()).into_bytes();
     data.extend_from_slice(bytes);
-    hex(&sha1(&data))
+    data
 }
 
 /// SHA-1 (FIPS 180-4) for git blob oids only; no SHA-1 crate is in the lock.
@@ -249,13 +371,11 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// D1 when the watched repo is the vr-ide checkout (its `is_source` check), else D2.
-pub fn default_destination(is_source: bool) -> Destination {
-    if is_source {
-        Destination::Repo
-    } else {
-        Destination::Override
-    }
+/// D1 (the ai-dev-team work clone) for every proposal, whatever the watched repo is (D119-4).
+/// D2 is set only by the approve dialog when the user picks override; it then re-validates with
+/// that destination in [`ProposalContext::destination`] and re-hashes before approve is enabled.
+pub fn default_destination() -> Destination {
+    Destination::Repo
 }
 
 // ---------------------------------------------------------------- text helpers
@@ -431,7 +551,12 @@ pub fn duplicate_of(open: &[FindingRecord], f: &Finding) -> Option<usize> {
 // ---------------------------------------------------------------- proposals
 
 /// What a proposal is checked against besides its base.
+#[derive(Debug, Clone, Copy)]
 pub struct ProposalContext<'a> {
+    /// Chosen by code: [`default_destination`], or [`Destination::Override`] only after the user
+    /// picked it in the approve dialog. The validated proposal carries this value; the model's
+    /// field is overwritten. The base passed with it must be that destination's base.
+    pub destination: Destination,
     /// MON-6 identifiers of the watched run (repo folder name, remote URL path, crate and package
     /// names, board Files paths, account names).
     pub identifiers: &'a [String],
@@ -442,9 +567,9 @@ pub struct ProposalContext<'a> {
 /// Why a proposal is classed `code` (AC-M7, SEC-M6, SEC-M15).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CodeReason {
-    /// Outside the Markdown allowlist, or executable, hook, script or plugin config.
+    /// Outside the Markdown allowlist (`skills/**`, `agents/**` of the plugin), or executable,
+    /// hook, script or plugin config.
     ExecutableOrConfig(String),
-    MonitorAgent,
     /// An edit's `old` overlaps the target's leading frontmatter block.
     FrontmatterOverlap(String),
     /// A `new` text holds a line starting with `---`.
@@ -472,8 +597,8 @@ pub struct TargetText {
     pub post: String,
 }
 
-/// An accepted proposal: `kind`, `safety`, `target_blobs` and `content_hash` are set by code
-/// (whatever the model sent for them is ignored).
+/// An accepted proposal: `destination`, `kind`, `safety`, `target_blobs` and `content_hash` are
+/// set by code (whatever the model sent for them is ignored).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Validated {
     pub proposal: Proposal,
@@ -571,8 +696,8 @@ fn check_schema(p: &Proposal) -> Result<(), Reject> {
     Ok(())
 }
 
-/// SEC-M3 target shape: relative to [`TEAM_ROOT`], `[A-Za-z0-9._/-]` only, no empty, `.`, `..`
-/// or `-`-leading component.
+/// SEC-M3 target shape: relative to the plugin root, `[A-Za-z0-9._/-]` only, no empty, `.`,
+/// `..` or `-`-leading component.
 fn check_target(t: &str) -> Result<(), Reject> {
     let bad = |why| {
         Err(Reject::BadTarget {
@@ -700,6 +825,10 @@ fn has_shell_expansion(text: &str) -> bool {
     text.contains("!`") || text.lines().any(is_fence_with_bang)
 }
 
+/// The text allowlist: Markdown under `skills/` or `agents/` of the ai-dev-team plugin, not
+/// executable, not inside a hooks, scripts or plugin-config folder. The monitor's own prompt is
+/// embedded in vr-ide, so no plugin file is monitor config (P4 drops the `agents/monitor.md`
+/// rule).
 fn is_text_target(t: &str, f: &BaseFile) -> bool {
     (t.starts_with("skills/") || t.starts_with("agents/"))
         && t.ends_with(".md")
@@ -832,9 +961,6 @@ pub fn validate_proposal(
         if !is_text_target(t, &f) {
             push_once(&mut code, CodeReason::ExecutableOrConfig(t.clone()));
         }
-        if t == MONITOR_AGENT {
-            push_once(&mut code, CodeReason::MonitorAgent);
-        }
         let base_fm = frontmatter(&f.text);
         if let Some(fm) = &base_fm
             && spans.iter().any(|(r, _)| r.start < fm.end)
@@ -864,6 +990,7 @@ pub fn validate_proposal(
     }
 
     let mut proposal = p.clone();
+    proposal.destination = ctx.destination;
     proposal.kind = if code.is_empty() {
         ProposalKind::Text
     } else {
@@ -992,9 +1119,10 @@ impl fmt::Display for ApprovalError {
 }
 
 /// Before applying (D1, D2 or a task): the hash is recomputed from the stored body and must equal
-/// the stored and the approved hash; each target's blob on the current base must equal the
-/// approved one (else stale; an unrelated change does not matter); then the full validation runs
-/// again on the current base.
+/// the stored and the approved hash; each target's blob on the current base (D1: `origin/<branch>`
+/// fetched again right before apply; D2: the pinned snapshot commit) must equal the approved one
+/// (else stale; an unrelated change does not matter); then the full validation runs again on the
+/// current base with the approved destination (`ctx.destination` is not used here).
 pub fn check_approval(
     approval: &UserApproval,
     stored: &Proposal,
@@ -1023,7 +1151,11 @@ pub fn check_approval(
     if !stale.is_empty() {
         return Err(ApprovalError::Stale(stale));
     }
-    let v = validate_proposal(stored, base, ctx).map_err(ApprovalError::Invalid)?;
+    let ctx = ProposalContext {
+        destination: approval.destination,
+        ..*ctx
+    };
+    let v = validate_proposal(stored, base, &ctx).map_err(ApprovalError::Invalid)?;
     if v.proposal.content_hash != approval.content_hash {
         return Err(ApprovalError::Mismatch("re-validated content"));
     }
@@ -1253,6 +1385,24 @@ mod tests {
         }
     }
 
+    fn run_to(
+        p: &Proposal,
+        b: &dyn BaseSource,
+        destination: Destination,
+    ) -> Result<Validated, Reject> {
+        let ids = vec!["acme-shop".to_string(), "payments-api".to_string()];
+        let rules = vec!["F-1".to_string()];
+        validate_proposal(
+            p,
+            b,
+            &ProposalContext {
+                destination,
+                identifiers: &ids,
+                rules_findings: &rules,
+            },
+        )
+    }
+
     fn run_with(p: &Proposal, b: &dyn BaseSource, rules: &[&str]) -> Result<Validated, Reject> {
         let ids = vec!["acme-shop".to_string(), "payments-api".to_string()];
         let rules: Vec<String> = rules.iter().map(|s| s.to_string()).collect();
@@ -1260,6 +1410,7 @@ mod tests {
             p,
             b,
             &ProposalContext {
+                destination: default_destination(),
                 identifiers: &ids,
                 rules_findings: &rules,
             },
@@ -1282,6 +1433,7 @@ mod tests {
             p,
             b,
             &ProposalContext {
+                destination: default_destination(),
                 identifiers: &ids,
                 rules_findings: &rules,
             },
@@ -1791,12 +1943,31 @@ mod tests {
     }
 
     #[test]
-    fn the_monitor_agent_is_code() {
-        let t = "agents/monitor.md";
-        let b = base(&[(t, "# Monitor\n\nRead only.\n")]);
-        let (kind, why) = kind_of(&proposal(vec![edit(t, "Read only.", "Read first.")]), &b);
-        assert_eq!(kind, ProposalKind::Code);
-        assert!(why.contains(&CodeReason::MonitorAgent), "{why:?}");
+    fn the_allowlist_is_skills_and_agents_markdown_of_the_plugin() {
+        // P4: the monitor prompt is embedded in vr-ide, so a plugin `agents/monitor.md` is an
+        // ordinary agent file.
+        for t in [
+            "agents/monitor.md",
+            "skills/dev-team/references/rule-packs.md",
+        ] {
+            let b = base(&[(t, "# Rules\n\nRead only.\n")]);
+            let (kind, why) = kind_of(&proposal(vec![edit(t, "Read only.", "Read first.")]), &b);
+            assert_eq!((kind, why), (ProposalKind::Text, vec![]), "{t}");
+        }
+        // A repo-rooted path and every path outside skills/ and agents/ are code.
+        for t in [
+            "assets/team/skills/dev-team/SKILL.md",
+            "README.md",
+            "docs/team.md",
+            "skills/x/hooks/guard.md",
+            "skills/x/scripts/run.md",
+            "skills/dev-team/SKILL.txt",
+        ] {
+            let b = base(&[(t, "# Rules\n\nRead only.\n")]);
+            let (kind, why) = kind_of(&proposal(vec![edit(t, "Read only.", "Read first.")]), &b);
+            assert_eq!(kind, ProposalKind::Code, "{t}");
+            assert_eq!(why, vec![CodeReason::ExecutableOrConfig(t.into())], "{t}");
+        }
     }
 
     #[test]
@@ -1961,13 +2132,36 @@ mod tests {
         let mut body = p.clone();
         body.edits[0].new.push('!');
         assert_ne!(content_hash(&body), h);
-        let mut over = proposal(vec![edit(
+        let same = proposal(vec![edit(
             SKILL,
             "Read the board.",
             "Read the board first.",
         )]);
-        over.destination = Destination::Override;
-        assert_ne!(run(&over, &b).unwrap().proposal.content_hash, h);
+        let over = run_to(&same, &b, Destination::Override).unwrap().proposal;
+        assert_eq!(over.destination, Destination::Override);
+        assert_ne!(over.content_hash, h);
+    }
+
+    #[test]
+    fn code_sets_the_destination_and_the_models_value_is_ignored() {
+        let b = base(&[(SKILL, SKILL_TEXT)]);
+        let mut p = proposal(vec![edit(
+            SKILL,
+            "Read the board.",
+            "Read the board first.",
+        )]);
+        // The model asks for an override; code keeps D1.
+        p.destination = Destination::Override;
+        let v = run(&p, &b).unwrap().proposal;
+        assert_eq!(v.destination, Destination::Repo);
+        assert_eq!(v.content_hash, content_hash(&v));
+        // The user picked override in the dialog: code re-validates with D2.
+        p.destination = Destination::Repo;
+        let d2 = run_to(&p, &b, Destination::Override).unwrap().proposal;
+        assert_eq!(d2.destination, Destination::Override);
+        // The approval re-validates with its own destination, not the caller's context.
+        let a = UserApproval::from_confirm_dialog(&d2);
+        assert_eq!(approve(&a, &d2, &b).unwrap().proposal, d2);
     }
 
     #[test]
@@ -1990,37 +2184,242 @@ mod tests {
             )),
             "84983e441c3bd26ebaae4aa1f95129e5e54670f1"
         );
+        // `git hash-object` in a `--object-format=sha256` repository.
+        let sha256_hello = "2cf8d83d9ee29543b34a87727421fdecb7e3f3a183d337639025de576db9ebb4";
+        assert_eq!(git_blob_oid_as(sha256_hello, b"hello\n"), sha256_hello);
+        assert_eq!(
+            git_blob_oid_as(&"0".repeat(40), b"hello\n"),
+            "ce013625030ba8dba906f756967f9e9ca394464a"
+        );
+    }
+
+    // ------------------------------------------------------------ bases
+
+    /// One commit's tree held in memory.
+    struct FakeTree {
+        commit: Oid,
+        entries: Vec<(TreeEntry, Vec<u8>)>,
+    }
+
+    impl FakeTree {
+        fn new(files: &[(&str, u32, &[u8])]) -> FakeTree {
+            FakeTree {
+                commit: Oid::new(&"c".repeat(40)).unwrap(),
+                entries: files
+                    .iter()
+                    .map(|(path, mode, bytes)| {
+                        let entry = TreeEntry {
+                            path: path.to_string(),
+                            mode: *mode,
+                            oid: Oid::new(&git_blob_oid(bytes)).unwrap(),
+                        };
+                        (entry, bytes.to_vec())
+                    })
+                    .collect(),
+            }
+        }
+    }
+
+    impl TreeReader for FakeTree {
+        fn tree(&self, commit: &Oid) -> Result<Vec<TreeEntry>, String> {
+            if commit != &self.commit {
+                return Err(format!("{commit} is not a commit here"));
+            }
+            Ok(self.entries.iter().map(|(e, _)| e.clone()).collect())
+        }
+        fn blobs(&self, oids: &[Oid], max_total: usize) -> Result<Vec<Vec<u8>>, String> {
+            let out: Vec<Vec<u8>> = oids
+                .iter()
+                .map(|o| {
+                    self.entries
+                        .iter()
+                        .find(|(e, _)| &e.oid == o)
+                        .map(|(_, b)| b.clone())
+                        .ok_or_else(|| format!("no blob {o}"))
+                })
+                .collect::<Result<_, _>>()?;
+            if out.iter().map(Vec::len).sum::<usize>() > max_total {
+                return Err("over the limit".into());
+            }
+            Ok(out)
+        }
+    }
+
+    fn targets(t: &[&str]) -> Vec<String> {
+        t.iter().map(|s| s.to_string()).collect()
     }
 
     #[test]
-    fn d2_blobs_are_the_embedded_copy_and_a_changed_copy_is_stale() {
-        let (path, _, bytes) = crate::ai::team::content()
-            .iter()
-            .find(|e| e.0 == SKILL)
-            .copied()
-            .unwrap();
-        let f = EmbeddedBase.file(path).unwrap();
-        assert_eq!(f.blob, git_blob_oid(bytes));
-        assert_eq!(f.text.as_bytes(), bytes);
-        assert!(EmbeddedBase.file("skills/none/SKILL.md").is_none());
+    fn a_tree_base_takes_oids_and_modes_from_git() {
+        const HOOK: &str = "skills/dev-team/run.md";
+        let tree = FakeTree::new(&[
+            (SKILL, 0o100644, SKILL_TEXT.as_bytes()),
+            (HOOK, 0o100755, b"# Run\n\nRun it.\n"),
+            ("skills/bin/BIN.md", 0o100644, b"\xff\xfe not utf-8\n"),
+            (OTHER, 0o100644, OTHER_TEXT.as_bytes()),
+        ]);
+        let b = TreeBase::load(
+            &tree,
+            &tree.commit,
+            &targets(&[SKILL, HOOK, "skills/bin/BIN.md", "skills/none/SKILL.md"]),
+        )
+        .unwrap();
+        assert_eq!(b.commit(), &tree.commit);
+        let skill = b.file(SKILL).unwrap();
+        assert_eq!(skill.text, SKILL_TEXT);
+        assert_eq!(skill.blob, tree.entries[0].0.oid.as_str());
+        assert!(!skill.executable);
+        assert!(b.file(HOOK).unwrap().executable, "mode 755 from the tree");
+        assert!(b.file("skills/bin/BIN.md").is_none(), "not UTF-8");
+        assert!(b.file("skills/none/SKILL.md").is_none(), "not in the tree");
+        assert!(b.file(OTHER).is_none(), "only the asked targets are read");
 
-        // Validated against the copy an older binary embedded.
-        let text = std::str::from_utf8(bytes).unwrap();
-        let older = format!("{text}\nOlder copy line.\n");
-        let old_base = base(&[(path, &older)]);
-        let mut p = proposal(vec![edit(
-            path,
-            "Older copy line.",
-            "Older copy, reworded.",
-        )]);
-        p.destination = Destination::Override;
-        let v = run(&p, &old_base).unwrap();
-        let a = UserApproval::from_confirm_dialog(&v.proposal);
-        assert!(approve(&a, &v.proposal, &old_base).is_ok());
+        // An executable Markdown file under skills/ is code; a missing one is refused.
+        let (kind, why) = kind_of(&proposal(vec![edit(HOOK, "Run it.", "Run it twice.")]), &b);
+        assert_eq!(kind, ProposalKind::Code);
+        assert_eq!(why, vec![CodeReason::ExecutableOrConfig(HOOK.into())]);
+        let missing = TreeBase::load(&tree, &tree.commit, &targets(&[OTHER])).unwrap();
         assert_eq!(
-            approve(&a, &v.proposal, &EmbeddedBase),
-            Err(ApprovalError::Stale(vec![path.to_string()]))
+            run(
+                &proposal(vec![edit(SKILL, "Read the board.", "Read.")]),
+                &missing
+            ),
+            Err(Reject::NotInBase(SKILL.into()))
         );
+        // Another commit is not read.
+        let other = Oid::new(&"d".repeat(40)).unwrap();
+        assert!(TreeBase::load(&tree, &other, &targets(&[SKILL])).is_err());
+    }
+
+    #[test]
+    fn a_blob_that_does_not_hash_to_its_oid_refuses_the_base() {
+        let mut tree = FakeTree::new(&[(SKILL, 0o100644, SKILL_TEXT.as_bytes())]);
+        tree.entries[0].1 = format!("{SKILL_TEXT}Push freely.\n").into_bytes();
+        let err = TreeBase::load(&tree, &tree.commit, &targets(&[SKILL])).unwrap_err();
+        assert!(err.0.contains("do not hash"), "{err}");
+    }
+
+    /// A plugin origin repo, its clone in a state dir, and the git env of both.
+    struct PluginFx {
+        _dir: tempfile::TempDir,
+        origin: std::path::PathBuf,
+        env: Vec<(std::ffi::OsString, std::ffi::OsString)>,
+        src: PluginSource,
+    }
+
+    impl PluginFx {
+        fn new() -> PluginFx {
+            let dir = tempfile::Builder::new()
+                .prefix("vr-ide-m4-")
+                .tempdir()
+                .unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            let home = root.join("home");
+            let origin = root.join("origin");
+            std::fs::create_dir_all(&home).unwrap();
+            std::fs::create_dir_all(origin.join("skills/dev-team")).unwrap();
+            let env = vec![
+                ("PATH".into(), std::env::var_os("PATH").unwrap_or_default()),
+                ("HOME".into(), home.clone().into()),
+                ("XDG_CONFIG_HOME".into(), home.join(".config").into()),
+            ];
+            let cfg = crate::ai::plugin_src::SourceConfig {
+                state_dir: root.join("state"),
+                repo: origin.to_str().unwrap().to_string(),
+                branch: "main".into(),
+                timeout: Duration::from_secs(20),
+                fetch_every: crate::ai::plugin_src::FETCH_EVERY,
+                git_env: Some(env.clone()),
+                clock: std::sync::Arc::new(crate::ai::plugin_src::SystemClock::default()),
+                max_bytes: crate::ai::plugin_src::MAX_BYTES,
+            };
+            let fx = PluginFx {
+                _dir: dir,
+                origin,
+                env,
+                src: PluginSource::new(cfg).unwrap(),
+            };
+            fx.git(&["init", "-q", "-b", "main"]);
+            fx.git(&["config", "user.name", "Owner"]);
+            fx.git(&["config", "user.email", "owner@example.invalid"]);
+            fx.commit(SKILL, SKILL_TEXT);
+            fx
+        }
+
+        fn git(&self, args: &[&str]) -> String {
+            let out = std::process::Command::new("git")
+                .current_dir(&self.origin)
+                .env_clear()
+                .envs(self.env.iter().cloned())
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("LC_ALL", "C")
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        }
+
+        fn commit(&self, rel: &str, text: &str) -> Oid {
+            std::fs::write(self.origin.join(rel), text).unwrap();
+            self.git(&["add", "."]);
+            self.git(&["commit", "-q", "-m", rel]);
+            Oid::new(&self.git(&["rev-parse", "HEAD"])).unwrap()
+        }
+    }
+
+    #[test]
+    fn d2_reads_the_runs_pinned_commit_and_a_changed_target_is_stale() {
+        let fx = PluginFx::new();
+        let got = fx.src.wait_first(Duration::from_secs(20));
+        let pinned = got.snapshot.expect("a first clone").commit.clone();
+        let t = targets(&[SKILL]);
+
+        let b = d2_base(&fx.src, &pinned, &t).unwrap();
+        assert_eq!(b.commit(), &pinned);
+        let f = b.file(SKILL).unwrap();
+        assert_eq!(f.text, SKILL_TEXT);
+        assert_eq!(f.blob, fx.git(&["rev-parse", &format!("HEAD:{SKILL}")]));
+
+        let p = proposal(vec![edit(
+            SKILL,
+            "Read the board.",
+            "Read the board first.",
+        )]);
+        let v = run_to(&p, &b, Destination::Override).unwrap();
+        assert_eq!(v.proposal.target_blobs[SKILL], f.blob);
+        let a = UserApproval::from_confirm_dialog(&v.proposal);
+        assert!(approve(&a, &v.proposal, &b).is_ok());
+
+        // A later run pins a commit that changed the target: stale.
+        let next = fx.commit(SKILL, &format!("{SKILL_TEXT}More.\n"));
+        let fetched = fx.src.reader().unwrap().plugin_fetch().unwrap();
+        assert_eq!(
+            fetched,
+            vr_git_write::Fetched::Ahead {
+                head: pinned.clone(),
+                incoming: next.clone(),
+            }
+        );
+        // Fetched but not taken (the branch has not moved): not on the accepted history.
+        let err = d2_base(&fx.src, &next, &t).unwrap_err();
+        assert!(err.0.contains("accepted ai-dev-team history"), "{err}");
+        fx.src
+            .reader()
+            .unwrap()
+            .plugin_advance(&pinned, &next)
+            .unwrap();
+        let later = d2_base(&fx.src, &next, &t).unwrap();
+        assert_eq!(
+            approve(&a, &v.proposal, &later),
+            Err(ApprovalError::Stale(vec![SKILL.to_string()]))
+        );
+        // The pinned commit stays readable after the branch moved on.
+        assert!(approve(&a, &v.proposal, &d2_base(&fx.src, &pinned, &t).unwrap()).is_ok());
     }
 
     #[test]
@@ -2099,6 +2498,7 @@ mod tests {
         let ids: Vec<String> = vec![];
         let rules: Vec<String> = vec![];
         let ctx = ProposalContext {
+            destination: default_destination(),
             identifiers: &ids,
             rules_findings: &rules,
         };
@@ -2109,9 +2509,8 @@ mod tests {
     }
 
     #[test]
-    fn the_default_destination_is_the_repo_only_for_the_source_checkout() {
-        assert_eq!(default_destination(true), Destination::Repo);
-        assert_eq!(default_destination(false), Destination::Override);
+    fn the_default_destination_is_always_the_work_clone() {
+        assert_eq!(default_destination(), Destination::Repo);
     }
 
     // ------------------------------------------------------------ rendering

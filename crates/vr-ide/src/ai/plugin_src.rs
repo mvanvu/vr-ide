@@ -465,6 +465,13 @@ impl PluginSource {
         Ok(released)
     }
 
+    /// The clone after the folder, owner and source checks, for reading a pinned commit's tree
+    /// and blobs (the monitor's D2 base, `orch::mon_validate::d2_base`). Blocking (local git):
+    /// call it off the UI thread.
+    pub fn reader(&self) -> Result<PluginRepo, PluginError> {
+        self.inner.reader()
+    }
+
     /// The notices gathered since the last call (fetch results arrive here).
     pub fn take_notices(&self) -> Vec<PluginNotice> {
         let mut st = self.inner.st.lock().unwrap_or_else(|e| e.into_inner());

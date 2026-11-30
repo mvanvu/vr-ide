@@ -206,7 +206,7 @@ pub enum ProposalKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Destination {
-    /// D1: a merge into the vr-ide checkout's master.
+    /// D1: a commit in the ai-dev-team work clone, pushed to the plugin repository.
     Repo,
     /// D2: a user-level override entry.
     Override,
