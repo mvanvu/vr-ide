@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
+use vr_fs::PlaceFs;
 use vr_remote::fs::RemoteFs;
 use vr_remote::remote::{LinkState, Remote};
 use vr_remote::supervisor::{Attempt, Clock, Connector, Stop, Supervisor};
@@ -22,6 +23,7 @@ use crate::commands::CmdArgs;
 use crate::commands::terminal::{self as term, LineTarget, TermTab};
 use crate::i18n::Lang;
 use crate::place::RemotePlace;
+use crate::places::{Live, PlaceId, SshState, SshWorkspace};
 use crate::slash_tests::notices;
 use crate::terminal_tests::{frame_text, tab, wait_text};
 
@@ -674,4 +676,258 @@ fn remote_terminal_output_reaches_neither_the_clipboard_nor_the_window_title() {
     let title = tab(&app).title();
     assert!(!title.contains('\u{1b}'), "{title:?}");
     assert!(!app.title().contains("bank"), "{}", app.title());
+}
+
+// ---- S5: terminals per place (AC-S1, SEC-S6) -------------------------------------------------
+
+/// A local window on `local` with SSH place `bob@devbox` beside it over the testkit helper,
+/// whose folders are `folders` (server paths). The window itself stays local.
+fn local_app_with_place(local: &Path, folders: &[&Path]) -> (App, Server, PlaceId) {
+    let (mut app, clip) = test_app(local);
+    app.terminal.shell = Some(PathBuf::from("/bin/sh"));
+    let install = tempfile::tempdir().unwrap();
+    let (remote, handle) = testkit::remote(install.path());
+    let fs = RemoteFs::new(remote.clone());
+    let id = app.places.reserve_id();
+    let live = Live {
+        remote: remote.clone(),
+        fs: PlaceFs::remote(id, Arc::new(fs.clone())).expect("a server file system"),
+        server: Some(fs.clone()),
+        link: None,
+        life: None,
+    };
+    let info = remote.info().clone();
+    let mut ws = SshWorkspace::new(
+        id,
+        "bob@devbox",
+        info.host,
+        info.install_id,
+        SshState::Live(Box::new(live)),
+    );
+    for f in folders {
+        ws.ws.add_checked(f.to_path_buf()).unwrap();
+    }
+    app.places.insert(ws).unwrap();
+    let s = Server {
+        install,
+        handle,
+        remote,
+        fs,
+        clip,
+    };
+    (app, s, id)
+}
+
+/// `terminal.new` with `focus`, the place last active `last`: one more tab, the active one.
+fn new_tab_from(app: &mut App, focus: crate::app::Focus, last: PlaceId) {
+    let n = app.terminal.tabs.len();
+    app.focus = focus;
+    app.places.last = last;
+    app.run_command("terminal.new", CmdArgs::None);
+    assert_eq!(app.terminal.tabs.len(), n + 1, "{}", notices(app));
+    focus_terminal(app);
+}
+
+/// The active tab's `$PWD`, as its shell prints it.
+fn shell_pwd(app: &mut App, tag: &str) -> String {
+    line(app, &format!("echo {tag}:$PWD:$((40+2))"));
+    let screen = wait_text(app, ":42");
+    let start = screen
+        .rfind(&format!("{tag}:/"))
+        .expect("the printed folder")
+        + tag.len()
+        + 1;
+    let rest = &screen[start..];
+    rest[..rest.find(":42").unwrap()].to_string()
+}
+
+/// AC-S1: with an SSH place active, a new terminal is a server PTY of that place in its first
+/// folder; the terminal focus keeps new tabs on the active tab's place; a LOCAL one still
+/// starts on this machine; Enter on an ended tab starts it again on its own place.
+#[test]
+fn remote_terminal_new_terminal_in_ssh_place_starts_on_server() {
+    use crate::app::Focus;
+    let (_l, local) = project();
+    let (_d, server) = project();
+    let (mut app, _s, id) = local_app_with_place(&local, &[&server]);
+    assert!(!app.is_remote(), "the window itself stays local");
+
+    new_tab_from(&mut app, Focus::Editor, id);
+    let t = tab(&app);
+    assert_eq!(t.place(), id, "{}", notices(&app));
+    assert!(t.is_remote());
+    assert_eq!(t.cwd.as_deref(), Some(server.as_path()));
+    assert_eq!(shell_pwd(&mut app, "s1"), server.display().to_string());
+
+    // The terminal focus: the active tab's place, whatever was last active elsewhere.
+    new_tab_from(&mut app, Focus::Terminal, PlaceId::LOCAL);
+    assert_eq!(tab(&app).place(), id);
+    assert_eq!(tab(&app).cwd.as_deref(), Some(server.as_path()));
+
+    new_tab_from(&mut app, Focus::Editor, PlaceId::LOCAL);
+    let t = tab(&app);
+    assert_eq!(t.place(), PlaceId::LOCAL);
+    assert!(!t.is_remote());
+    assert_eq!(t.cwd.as_deref(), Some(local.as_path()));
+    assert_eq!(shell_pwd(&mut app, "l1"), local.display().to_string());
+
+    // Restart per place: the server tab again on its place in its folder.
+    app.terminal.active = 1;
+    line(&mut app, "exit");
+    wait_status(&app, TermStatus::Exited(0));
+    app.places.last = PlaceId::LOCAL;
+    key(&mut app, KeyCode::Enter);
+    wait_status(&app, TermStatus::Running);
+    assert_eq!(tab(&app).place(), id, "{}", notices(&app));
+    assert_eq!(shell_pwd(&mut app, "r1"), server.display().to_string());
+    // The local tab again on this machine.
+    app.terminal.active = 2;
+    line(&mut app, "exit");
+    wait_status(&app, TermStatus::Exited(0));
+    app.places.last = id;
+    key(&mut app, KeyCode::Enter);
+    wait_status(&app, TermStatus::Running);
+    assert_eq!(tab(&app).place(), PlaceId::LOCAL, "{}", notices(&app));
+    assert_eq!(shell_pwd(&mut app, "r2"), local.display().to_string());
+    term::shutdown(&mut app);
+}
+
+/// SEC-S6: a server PTY gets only a folder of its own place, a local one only a local folder.
+/// Without a server folder the server shell starts in its home, never in the local root; a
+/// local document lying in a folder named like a server root (the testkit server is this
+/// machine) never picks that server folder; a local terminal never starts in a server folder.
+#[test]
+fn remote_terminal_spawn_cwd_per_place() {
+    use crate::app::Focus;
+    let (_l, local) = project();
+    let (_d, server) = project();
+    let first = server.join("first");
+    let decoy = server.join("decoy");
+    std::fs::create_dir_all(&first).unwrap();
+    std::fs::create_dir_all(&decoy).unwrap();
+
+    // A place without folders: the server's home, never the LOCAL root.
+    let (mut app, _s, bare) = local_app_with_place(&local, &[]);
+    new_tab_from(&mut app, Focus::Editor, bare);
+    assert_eq!(tab(&app).place(), bare);
+    assert_eq!(tab(&app).cwd, None, "no folder of the place: nothing sent");
+    assert_ne!(shell_pwd(&mut app, "h"), local.display().to_string());
+    term::shutdown(&mut app);
+
+    let (mut app, _s, id) = local_app_with_place(&local, &[&first, &decoy]);
+    new_tab_from(&mut app, Focus::Editor, id);
+    assert_eq!(tab(&app).cwd.as_deref(), Some(first.as_path()));
+    // A LOCAL document inside the server's second folder (same path on this machine).
+    let doc = decoy.join("x.txt");
+    std::fs::write(&doc, "local\n").unwrap();
+    app.open_path(&doc).unwrap();
+    assert_eq!(app.views[app.active].place, PlaceId::LOCAL);
+    // From the SSH tab: the place's own first folder, not the local document's folder.
+    new_tab_from(&mut app, Focus::Terminal, PlaceId::LOCAL);
+    assert_eq!(tab(&app).place(), id);
+    assert_eq!(tab(&app).cwd.as_deref(), Some(first.as_path()));
+    assert_eq!(shell_pwd(&mut app, "f"), first.display().to_string());
+    // From the local document: a local shell in the LOCAL root, never a server folder.
+    new_tab_from(&mut app, Focus::Editor, id);
+    assert_eq!(tab(&app).place(), PlaceId::LOCAL);
+    assert_eq!(tab(&app).cwd.as_deref(), Some(local.as_path()));
+    term::shutdown(&mut app);
+}
+
+/// Opens `path` (written first) as a document of `place` (the testkit server is this machine).
+fn open_doc_in_place(app: &mut App, path: &Path, place: PlaceId) {
+    std::fs::write(path, "x\n").unwrap();
+    app.open_path(path).unwrap();
+    let a = app.active;
+    app.views[a].place = place;
+}
+
+/// With a document of the SSH place active, a new terminal starts on that server in the
+/// place's folder, whatever place was last active.
+#[test]
+fn remote_terminal_ssh_doc_active_starts_on_server_in_place_folder() {
+    use crate::app::Focus;
+    let (_l, local) = project();
+    let (_d, server) = project();
+    let (mut app, _s, id) = local_app_with_place(&local, &[&server]);
+    open_doc_in_place(&mut app, &server.join("a.txt"), id);
+    app.focus = Focus::Editor;
+    app.places.last = PlaceId::LOCAL;
+    assert_eq!(app.active_place(), id);
+    app.run_command("terminal.new", CmdArgs::None);
+    focus_terminal(&mut app);
+    let t = tab(&app);
+    assert_eq!(t.place(), id, "{}", notices(&app));
+    assert!(t.is_remote());
+    assert_eq!(t.cwd.as_deref(), Some(server.as_path()));
+    assert_eq!(shell_pwd(&mut app, "q1"), server.display().to_string());
+    term::shutdown(&mut app);
+}
+
+/// With a LOCAL document active, a new terminal starts on this machine even when an SSH
+/// place was last active.
+#[test]
+fn remote_terminal_local_doc_active_starts_locally_even_if_last_was_ssh() {
+    use crate::app::Focus;
+    let (_l, local) = project();
+    let (_d, server) = project();
+    let (mut app, _s, id) = local_app_with_place(&local, &[&server]);
+    open_doc_in_place(&mut app, &local.join("b.txt"), PlaceId::LOCAL);
+    app.focus = Focus::Editor;
+    app.places.last = id;
+    assert_eq!(app.active_place(), PlaceId::LOCAL);
+    app.run_command("terminal.new", CmdArgs::None);
+    focus_terminal(&mut app);
+    let t = tab(&app);
+    assert_eq!(t.place(), PlaceId::LOCAL, "{}", notices(&app));
+    assert!(!t.is_remote());
+    assert_eq!(t.cwd.as_deref(), Some(local.as_path()));
+    assert_eq!(shell_pwd(&mut app, "q2"), local.display().to_string());
+    term::shutdown(&mut app);
+}
+
+/// Decoys: an SSH document whose path lies under the LOCAL root still starts the server shell
+/// in the place's own folder; a LOCAL document under the server folder starts a local shell
+/// in the local root.
+#[test]
+fn remote_terminal_decoys_never_cross_places() {
+    use crate::app::Focus;
+    let (_l, local) = project();
+    let (_d, server) = project();
+    let (mut app, _s, id) = local_app_with_place(&local, &[&server]);
+    open_doc_in_place(&mut app, &local.join("decoy.txt"), id);
+    app.focus = Focus::Editor;
+    app.run_command("terminal.new", CmdArgs::None);
+    focus_terminal(&mut app);
+    assert_eq!(tab(&app).place(), id, "{}", notices(&app));
+    assert_eq!(tab(&app).cwd.as_deref(), Some(server.as_path()));
+    assert_ne!(tab(&app).cwd.as_deref(), Some(local.as_path()));
+    open_doc_in_place(&mut app, &server.join("decoy2.txt"), PlaceId::LOCAL);
+    app.focus = Focus::Editor;
+    app.run_command("terminal.new", CmdArgs::None);
+    focus_terminal(&mut app);
+    assert_eq!(tab(&app).place(), PlaceId::LOCAL, "{}", notices(&app));
+    assert_eq!(tab(&app).cwd.as_deref(), Some(local.as_path()));
+    term::shutdown(&mut app);
+}
+
+/// A server tab of an SSH place running a program is never recorded for a reload.
+#[test]
+fn remote_terminal_reload_never_records_a_server_tab_command() {
+    use crate::app::Focus;
+    let (_l, local) = project();
+    let (_d, server) = project();
+    let (mut app, _s, id) = local_app_with_place(&local, &[&server]);
+    open_doc_in_place(&mut app, &server.join("a.txt"), id);
+    app.focus = Focus::Editor;
+    app.run_command("terminal.new", CmdArgs::None);
+    focus_terminal(&mut app);
+    assert_eq!(tab(&app).place(), id);
+    line(&mut app, "sleep 100");
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(matches!(
+        crate::reload::foreground_command(tab(&app)),
+        crate::reload::Foreground::Idle
+    ));
+    term::shutdown(&mut app);
 }
