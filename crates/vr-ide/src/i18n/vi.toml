@@ -1121,3 +1121,15 @@ refused = "Treo máy: {session} hỏi quyền; vr-ide đã từ chối và bảo
 remote = "Treo máy: phiên AI trên máy chủ không nhận được cài đặt của vr-ide; chỉ các hộp hỏi trên màn hình được từ chối"
 not_saved = "Treo máy: không lưu được trạng thái ({error})"
 status = "TREO MÁY"
+
+# P4-2c (D118-6): an account's own ai-dev-team install (own section; keep other tasks' keys out).
+[ai]
+plugin_install_unchecked = "ai-dev-team: không kiểm tra được bản đã cài trong tài khoản claude {who} ({file} {reason}); phiên này dùng bản của vr-ide. Để gỡ bản đã cài: {command}"
+plugin_install_unchecked_no_command = "ai-dev-team: không kiểm tra được bản đã cài trong tài khoản claude {who} ({file} {reason}); phiên này dùng bản của vr-ide."
+plugin_install_reason_unreadable = "không đọc được"
+plugin_install_reason_not_file = "không phải là tệp"
+plugin_install_reason_too_large = "quá lớn"
+plugin_install_reason_not_json = "không phải JSON hợp lệ"
+plugin_install_reason_shape = "có cấu trúc không như mong đợi"
+plugin_install_reason_marketplace = "ghi tên marketplace mà vr-ide không dùng được"
+plugin_install_reason_too_many = "ghi hơn {max} bản cài"

@@ -335,6 +335,37 @@ fn team_start_restart_reissues_the_token_and_rewrites_the_config() {
     assert_eq!(e.configs(), [e.grant(0).config().to_path_buf()]);
 }
 
+/// D118-6, AC-T9: a native leader on an account with ai-dev-team installed gets the `false`
+/// entry in the same settings file as its allow-list and statusLine (one file, merged); the
+/// account's files stay as they were.
+#[test]
+fn team_start_native_leader_turns_the_accounts_install_off_in_the_same_settings() {
+    let mut e = Env::new(true);
+    let history = e.d.path().join(".home/.claude/projects");
+    std::fs::create_dir_all(&history).unwrap();
+    let installed =
+        e.d.path()
+            .join(".home/.claude/plugins/installed_plugins.json");
+    std::fs::create_dir_all(installed.parent().unwrap()).unwrap();
+    let text = r#"{"version":2,"plugins":{"ai-dev-team@mvanvu":[{"scope":"user"}]}}"#;
+    std::fs::write(&installed, text).unwrap();
+    e.app
+        .ai
+        .history_dirs
+        .insert("claude".into(), history.canonicalize().unwrap());
+    super::start(&mut e.app, "").unwrap();
+    e.settle();
+    let l = e.starts(1);
+    let g = e.grant(0);
+    assert_native(&e, &l[0], g.token(), g.config());
+    let settings = l[0].settings.as_ref().expect("settings read");
+    assert_eq!(
+        settings["enabledPlugins"],
+        serde_json::json!({ "ai-dev-team@mvanvu": false })
+    );
+    assert_eq!(std::fs::read_to_string(&installed).unwrap(), text);
+}
+
 /// An account switch of the team tab: a new token for the new account's run, the old revoked.
 #[test]
 fn team_start_account_switch_reissues_the_token() {
