@@ -219,6 +219,14 @@ impl OrchestratorLock {
         drop(self.fd.lock().unwrap_or_else(|e| e.into_inner()).take());
     }
 
+    /// Whether this lock was taken on `repo` (same `.vr-team/` folder, as `BoardStore::open`
+    /// checks); false when the folder cannot be opened.
+    pub(crate) fn is_for(&self, repo: &Path) -> bool {
+        open_team_dir(repo)
+            .and_then(|team| dir_id(&team))
+            .is_ok_and(|id| id == self.team_id)
+    }
+
     /// Still held (not [`OrchestratorLock::release`]d).
     pub fn held(&self) -> bool {
         self.fd.lock().unwrap_or_else(|e| e.into_inner()).is_some()
