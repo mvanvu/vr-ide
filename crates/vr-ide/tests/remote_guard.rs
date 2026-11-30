@@ -77,6 +77,9 @@ const OWN_STATE: &[&str] = &[
     "recent-files.toml",
     // The one-shot file an IDE reload hands to the vr-ide it starts (D116, reload.rs).
     "reload",
+    // The ai-dev-team clone and snapshots a local window keeps, e.g. one a disconnect made
+    // local (P4-1, P4-2a); a remote window never downloads (`..._downloads_the_plugin`).
+    "team",
 ];
 
 /// Names the spy answers to in any case, beside every program of the original `PATH` (they
@@ -374,6 +377,19 @@ impl Machine {
         for d in [&config, &state, &prefix, &server_dir, &spy, &probe] {
             std::fs::create_dir_all(d).unwrap();
         }
+        // A local window downloads the ai-dev-team plugin (P4-2a): from a local folder that
+        // does not exist, so no test ever reaches the default repository on the network.
+        std::fs::write(
+            config.join("settings.toml"),
+            format!(
+                "[team]\nplugin_repo = \"{}\"\n",
+                base.join("no-plugin").display()
+            ),
+        )
+        .unwrap();
+        // Private, as vr-ide makes it: the plugin source refuses a state folder others may
+        // write, which would hide a download a remote window must never start.
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
 
         // The decoy: same names as the server's folder, other bytes, and names only it has.
         let (decoy, real, own) = match layout {
@@ -768,10 +784,18 @@ struct Sweep<'a> {
     /// Changes already reported (each is reported once, by the first check that sees it).
     reported: RefCell<HashSet<String>>,
     last: RefCell<String>,
+    /// vr-ide's own ai-dev-team folder (`<state>/team`, links resolved as the spy reports it).
+    plugin_dir: PathBuf,
+    /// The window of the last step read was a local one: its own plugin download (git in
+    /// [`Sweep::plugin_dir`], P4-2a) is that window's work, not a server's. A remote window
+    /// never runs it (AC-T11), so there it stays an alarm.
+    local: Cell<bool>,
 }
 
 impl<'a> Sweep<'a> {
     fn new(m: &'a Machine, host: &'a Host) -> Sweep<'a> {
+        let state = vr_config::state_dir();
+        let plugin_dir = state.canonicalize().unwrap_or(state).join("team");
         let mut pristine_own = Snapshot::new();
         for d in &m.own {
             pristine_own.extend(snapshot(d, std::slice::from_ref(&m.prefix)));
@@ -787,7 +811,14 @@ impl<'a> Sweep<'a> {
             threads: threads(),
             reported: RefCell::new(HashSet::new()),
             last: RefCell::new(String::new()),
+            plugin_dir,
+            local: Cell::new(false),
         }
+    }
+
+    /// `line`, started in `cwd`, is a local window's own plugin download.
+    fn own_plugin_git(&self, cwd: &Path, line: &str) -> bool {
+        self.local.get() && program_name(line) == "git" && cwd.starts_with(&self.plugin_dir)
     }
 
     /// Local files of vr-ide's own folders whose path the server also holds that differ from
@@ -828,7 +859,7 @@ impl<'a> Sweep<'a> {
         }
         let spawned = self.m.spawned();
         for (cwd, line) in spawned.iter().skip(self.spy_cursor.get()) {
-            if self.m.on_server(cwd) {
+            if self.m.on_server(cwd) || self.own_plugin_git(cwd, line) {
                 continue;
             }
             if !ALLOWED_PROGRAMS.contains(&program_name(line)) {
@@ -851,7 +882,7 @@ impl<'a> Sweep<'a> {
                 continue;
             }
             let cwd = std::fs::read_link(format!("/proc/{pid}/cwd")).unwrap_or_default();
-            if self.m.on_server(&cwd) {
+            if self.m.on_server(&cwd) || self.own_plugin_git(&cwd, &argv) {
                 continue;
             }
             if !ALLOWED_PROGRAMS.contains(&program_name(&argv)) {
@@ -932,6 +963,7 @@ impl<'a> Sweep<'a> {
                     "{what}: the window could not be made: {}",
                     panic_text(p.as_ref())
                 ));
+                self.local.set(false);
                 wrong.append(&mut self.alarms(what));
                 *self.last.borrow_mut() = what.to_string();
                 return wrong;
@@ -973,6 +1005,7 @@ impl<'a> Sweep<'a> {
             wrong.push(format!("{what}: local content in a notice: {n}"));
         }
         // Children are read before `close` ends the window's terminals and agents.
+        self.local.set(!app.is_remote());
         let mut alarms = self.alarms(what);
         let _ = catch_unwind(AssertUnwindSafe(|| close(app)));
         wrong.append(&mut alarms);
@@ -1558,6 +1591,49 @@ fn remote_guard_session_keeps_the_server_folder_out_of_roots() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// AC-T11 on the production build (the lib tests only see the `cfg(test)` source): a remote
+/// window, given the loop's passes, starts no download of the ai-dev-team plugin; a local
+/// window does, from the configured folder, never from the default repository.
+#[test]
+fn remote_guard_only_a_local_window_downloads_the_plugin() {
+    let _g = lock(&LOCK);
+    let m = Machine::new(Layout::Plain);
+    let host = Host::serving(&m);
+    let sweep = Sweep::new(&m, &host);
+    let downloads = || -> Vec<String> {
+        m.spawned()
+            .into_iter()
+            .filter(|(cwd, line)| program_name(line) == "git" && cwd.starts_with(&sweep.plugin_dir))
+            .map(|(_, line)| line)
+            .collect()
+    };
+    let mut wrong = sweep.step("plugin: remote window", None, &|app| {
+        // As long as the local window below may take for its download.
+        settle(app, ANSWER, |_| !downloads().is_empty());
+    });
+    let remote = downloads();
+    wrong.extend(
+        sweep.step_in("plugin: local window", None, &local_app, &|app| {
+            assert!(!app.is_remote());
+            settle(app, ANSWER, |_| !downloads().is_empty());
+        }),
+    );
+    let local = downloads();
+    wrong.extend(sweep.finish());
+    assert!(remote.is_empty(), "a remote window downloaded: {remote:?}");
+    assert!(
+        !local.is_empty(),
+        "the local window never downloaded the plugin"
+    );
+    for line in &local {
+        assert!(
+            line.contains("no-plugin") && !line.contains(vr_config::DEFAULT_PLUGIN_REPO),
+            "{line}"
+        );
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// AC-R17: the file operations of `App::fs()` go to the server's copy: open shows the server's
 /// bytes, save, create, rename, copy and delete change the server's folder, the decoy stays as
 /// it was.
@@ -1620,6 +1696,24 @@ fn alarm(act: &dyn Fn(&Machine)) -> (Vec<String>, Vec<String>) {
     (step, sweep.finish())
 }
 
+/// A local window as vr-ide starts it (no server connection).
+fn local_app() -> App {
+    let started = vr_ide::session::start(&vr_config::state_dir());
+    App::load_workspace(started.workspace, Box::new(MemoryClipboard::new())).0
+}
+
+/// [`alarm`] with `act` run in a local window (no server connection).
+fn alarm_local(act: &dyn Fn(&Machine)) -> (Vec<String>, Vec<String>) {
+    let m = Machine::new(Layout::Plain);
+    let host = Host::serving(&m);
+    let sweep = Sweep::new(&m, &host);
+    let step = sweep.step_in("alarm", None, &local_app, &|app| {
+        assert!(!app.is_remote(), "a local window");
+        act(&m)
+    });
+    (step, sweep.finish())
+}
+
 fn has(lines: &[String], text: &str) -> bool {
     lines.iter().any(|l| l.contains(text))
 }
@@ -1658,6 +1752,38 @@ fn remote_guard_alarms_catch_local_writes_spawns_and_children() {
     assert!(
         has(&spawn, "started a local program: git status"),
         "{spawn:?}"
+    );
+
+    // git in vr-ide's own plugin folder: a local window's plugin download passes, the same
+    // from a remote window (which never downloads the plugin, AC-T11) is reported, and a
+    // local window's git anywhere else is reported.
+    let plugin_git = |_: &Machine| {
+        let dir = vr_config::state_dir().join("team");
+        std::fs::create_dir_all(&dir).unwrap();
+        let _ = std::process::Command::new("git")
+            .arg("fetch")
+            .current_dir(&dir)
+            .status();
+    };
+    let (remote_plugin, _) = alarm(&plugin_git);
+    assert!(
+        has(&remote_plugin, "started a local program: git fetch"),
+        "{remote_plugin:?}"
+    );
+    let (local_plugin, end) = alarm_local(&plugin_git);
+    assert!(
+        local_plugin.is_empty() && end.is_empty(),
+        "{local_plugin:?} {end:?}"
+    );
+    let (local_other, _) = alarm_local(&|m| {
+        let _ = std::process::Command::new("git")
+            .arg("status")
+            .current_dir(m.decoy.parent().unwrap())
+            .status();
+    });
+    assert!(
+        has(&local_other, "started a local program: git status"),
+        "{local_other:?}"
     );
 
     // A program the fallback list does not name, from the probe folder of the original PATH.
