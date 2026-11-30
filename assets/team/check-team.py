@@ -1673,13 +1673,16 @@ skill_text = SKILL_MD.read_text(encoding="utf-8")
 NATIVE_TOOLS = ["board_list", "board_add_task", "board_update_task", "board_set_status", "next_ready", "run_heavy",
                 "heavy_status", "ask_user", "ask_leader", "start_task", "commit_task", "report_verdict", "merge_task",
                 "spawn_agent", "agent_status", "agent_send", "wait_agents", "report_done"]
+# The monitor's own tools: registered in tools.rs, named in agents/monitor.md, not in the leader's skill.
+MONITOR_ONLY_TOOLS = ["report_findings"]
 TOOLS_RS = TEAM.parent.parent / "crates" / "vr-ide" / "src" / "orch" / "tools.rs"
 if TOOLS_RS.is_file():  # the source tree is there (not a copied tree): the list follows the registered tools
     names = re.findall(r'Kind::\w+ => "([a-z_]+)",', TOOLS_RS.read_text(encoding="utf-8"))
+    known = NATIVE_TOOLS + MONITOR_ONLY_TOOLS
     if not names:
         problem(SKILL_MD, f"no `Kind::… => \"name\",` line found in {TOOLS_RS} (reformatted?): update section 18")
-    elif sorted(set(names)) != sorted(NATIVE_TOOLS):
-        problem(SKILL_MD, f"check-team's tool list differs from tools.rs: {sorted(set(names) ^ set(NATIVE_TOOLS))}")
+    elif sorted(set(names)) != sorted(known):
+        problem(SKILL_MD, f"check-team's tool list differs from tools.rs: {sorted(set(names) ^ set(known))}")
 for name in NATIVE_TOOLS:
     if f"`{name}`" not in skill_text:
         problem(SKILL_MD, f"native tools: `{name}` is not named")
