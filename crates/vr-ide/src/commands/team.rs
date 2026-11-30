@@ -58,6 +58,15 @@ fn import_board(app: &mut App, _: CmdArgs) -> CmdResult {
     if app.is_remote() {
         return Ok(());
     }
+    // The team is local-only (plan ssh-ws §3): refused while an SSH place is the active one,
+    // with the table's own notice, before the board store is touched.
+    let rule = crate::place_table::command("team.import_board");
+    if let crate::place_table::Where::LocalOnly(feature) = rule
+        && !crate::place::allowed_at(rule, app.active_place())
+    {
+        app.warn(crate::place::not_available(app.lang(), feature));
+        return Ok(());
+    }
     let done = match app.orch.get_mut() {
         None => None,
         Some(o) if o.role() == Role::Viewer => Some(None),
@@ -357,6 +366,25 @@ mod tests {
             "{n}"
         );
         assert!(!t.json().exists());
+    }
+
+    /// Plan ssh-ws §3 (SEC-S3): the team is local-only. With an SSH place active the import
+    /// writes no board and says so with the table's notice; with LOCAL active again it imports.
+    #[test]
+    fn team_import_board_is_refused_while_an_ssh_place_is_active() {
+        let mut t = team();
+        started(&mut t.app, Role::Orchestrator);
+        let ssh = t.app.places.test_add("bob@devbox");
+        t.app.places.last = ssh;
+        assert_eq!(t.app.active_place(), ssh);
+        t.app.notices.clear();
+        assert!(t.app.run_command("team.import_board", CmdArgs::None));
+        assert!(!t.json().exists());
+        let want = crate::place::not_available(t.app.lang(), "The team board");
+        assert_eq!(notices(&t.app), want);
+        t.app.places.last = crate::places::PlaceId::LOCAL;
+        assert!(t.app.run_command("team.import_board", CmdArgs::None));
+        assert!(t.json().exists(), "{}", notices(&t.app));
     }
 
     #[test]

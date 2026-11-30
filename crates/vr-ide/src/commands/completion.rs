@@ -16,6 +16,7 @@ use super::palette::{self, PaletteItem};
 use super::slash::{self, ArgKind};
 use crate::app::App;
 use crate::ui::safe_text;
+use vr_core::place::PlaceId;
 
 /// Paths offered at most for one Tab.
 pub const SHOWN_LIMIT: usize = 100;
@@ -235,15 +236,10 @@ fn unescape(s: &str) -> String {
     out
 }
 
-fn home() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .filter(|h| !h.is_empty())
-        .map(PathBuf::from)
-}
-
-/// `p` made absolute against `base`, `~` and `~/…` as the home folder.
-fn resolve_from(base: &Path, p: &str) -> PathBuf {
-    let expanded = match (p.strip_prefix('~'), home()) {
+/// `p` made absolute against `base`, `~` and `~/…` as `home` (the home of the place the path
+/// is on).
+fn resolve_from(base: &Path, p: &str, home: Option<PathBuf>) -> PathBuf {
+    let expanded = match (p.strip_prefix('~'), home) {
         (Some(rest), Some(h)) if rest.is_empty() || rest.starts_with('/') => {
             h.join(rest.trim_start_matches('/'))
         }
@@ -280,10 +276,12 @@ enum Style {
     Word,
 }
 
-/// Path candidates for the typed `word` (relative to `base`): `(fill, label, kind)` where the
-/// fill is `lead` + the completed word.
+/// Path candidates for the typed `word` on `place` (relative to `base`, a folder of `place`):
+/// `(fill, label, kind)` where the fill is `lead` + the completed word. Listed through
+/// `place`'s own file system only ([`slash::cached_listing`]).
 fn path_cands(
     app: &mut App,
+    place: PlaceId,
     base: &Path,
     lead: &str,
     word: &str,
@@ -305,9 +303,9 @@ fn path_cands(
     let dir = if typed_dir.is_empty() {
         base.to_path_buf()
     } else {
-        resolve_from(base, typed_dir)
+        resolve_from(base, typed_dir, slash::home_of(app, place))
     };
-    let entries = slash::cached_listing(app, &dir);
+    let entries = slash::cached_listing(app, place, &dir);
     entries
         .iter()
         .filter(|(name, is_dir)| {
@@ -399,9 +397,11 @@ fn find(app: &mut App, input: &str) -> Option<Found> {
             if ws.len() < 2 {
                 return None;
             }
-            let base = app.work_dir();
+            // The files of the place the line runs on (USER-13: code picks it).
+            let place = slash::arg_place(app, "run");
+            let base = slash::place_base(app, place);
             let lead = format!("{head}{}", &arg[..start]);
-            let cands = path_cands(app, &base, &lead, word, Filter::All, Style::Word);
+            let cands = path_cands(app, place, &base, &lead, word, Filter::All, Style::Word);
             Some(found(cands, word, Note::Keys))
         }
         ("ai", _) => {
@@ -428,10 +428,12 @@ fn find(app: &mut App, input: &str) -> Option<Found> {
                 // `/ai` refuses (D63). Names come from the validated listing only.
                 let word = rest.trim_start();
                 let plain = word.is_empty() || word.starts_with('@');
-                // An SSH workspace names no local account (D36 Q4): none is read.
+                // An SSH workspace names no local account (D36 Q4): none is read while the
+                // window is remote or an SSH place is the active one.
                 if word.contains(char::is_whitespace)
                     || !plain
                     || app.is_remote()
+                    || !app.active_place().is_local()
                     || !crate::ai::picker::supports_accounts(tool)
                     || !ai_tool_names(app).iter().any(|t| t == tool)
                 {
@@ -474,8 +476,9 @@ fn find(app: &mut App, input: &str) -> Option<Found> {
                 (false, "ws open") => Filter::Workspaces,
                 _ => Filter::All,
             };
-            let base = app.work_dir();
-            let cands = path_cands(app, &base, head, arg, filter, Style::Plain);
+            let place = slash::arg_place(app, name);
+            let base = slash::place_base(app, place);
+            let cands = path_cands(app, place, &base, head, arg, filter, Style::Plain);
             Some(found(cands, arg, Note::Keys))
         }
         (_, ArgKind::None | ArgKind::Text | ArgKind::OptionalText) => None,
@@ -545,7 +548,9 @@ fn ssh_found(app: &mut App, head: &str, arg: &str) -> Option<Found> {
         SshSlot::Path(start) => {
             let word = &arg[start..];
             let lead = format!("{head}{}", &arg[..start]);
-            let cands = path_cands(app, &base, &lead, word, Filter::All, Style::Word);
+            // `/ssh` runs on this machine: its file arguments are local files.
+            let local = PlaceId::LOCAL;
+            let cands = path_cands(app, local, &base, &lead, word, Filter::All, Style::Word);
             let note = Note::Text(app.tf(
                 "completion.files_in",
                 &[("dir", &tilde(&base, app.ssh.home.as_deref()))],

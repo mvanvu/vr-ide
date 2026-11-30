@@ -1354,7 +1354,7 @@ fn place_action(app: &mut App, action: PlaceAction, place: PlaceId) {
 
 /// The file commands act on the window's own folders only for now: a row of another place's
 /// section is refused with one notice naming that place, before anything is read or written.
-fn refuse_other_place(app: &mut App, place: PlaceId) {
+pub(crate) fn refuse_other_place(app: &mut App, place: PlaceId) {
     let name = app
         .explorer
         .section(place)

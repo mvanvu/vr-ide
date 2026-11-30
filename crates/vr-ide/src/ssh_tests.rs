@@ -1922,3 +1922,31 @@ fn d28_recent_keeps_no_secret_from_a_remote_command() {
         }
     }
 }
+
+// ---- S9: the /ssh folder is LOCAL (plan ssh-ws B3, SEC-S6) -------------------------------------
+
+/// B3, SEC-S6: `ssh` runs on this machine, so only a LOCAL file picks the folder it runs in. A
+/// server file whose path lies in the second local root (the same path string on both sides)
+/// never picks that root: the first LOCAL root is shown and run in. The same file as a LOCAL
+/// tab still picks its own root.
+#[test]
+fn ssh_base_ignores_server_doc() {
+    let d = tempfile::tempdir().unwrap();
+    let base = d.path().canonicalize().unwrap();
+    let (first, second) = (base.join("first"), base.join("second"));
+    for p in [&first, &second] {
+        std::fs::create_dir(p).unwrap();
+    }
+    let file = second.join("f.txt");
+    std::fs::write(&file, "x\n").unwrap();
+    let (mut app, _) = test_app(&first);
+    app.workspace.add(&second).unwrap();
+    app.open_path(&file).unwrap();
+    // A LOCAL file: its own root.
+    assert_eq!(crate::commands::ssh::shown_base(&app, "host"), second);
+    // The same path as a file of an SSH place: never a local folder chosen by it.
+    let ssh = app.places.test_add("bob@devbox");
+    let i = app.active;
+    app.views[i].place = ssh;
+    assert_eq!(crate::commands::ssh::shown_base(&app, "host"), first);
+}

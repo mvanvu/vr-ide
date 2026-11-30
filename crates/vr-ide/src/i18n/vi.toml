@@ -563,6 +563,7 @@ one_line = "/{name}: văn bản phải nằm trên một dòng và không chứa
 no_file = "chưa mở tệp nào"
 ws_no_folder = "không gian làm việc không có thư mục nào để gỡ"
 ws_remove_none = "/ws remove: không có thư mục không gian làm việc tên {arg}"
+ws_remove_other_place = "/ws remove: tệp đang mở thuộc {place}; hãy ghi tên thư mục cần gỡ"
 ws_no_file = "không gian làm việc chưa có tệp: /ws save <tệp>"
 ws_recent_none = "/ws recent: không có không gian làm việc gần đây {arg}"
 theme_session = "giao diện {name} trong phiên này (settings.toml `theme` giữ lựa chọn cũ)"

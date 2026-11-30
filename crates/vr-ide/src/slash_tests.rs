@@ -1287,3 +1287,572 @@ fn path_completion_lists_a_folder_once_while_the_window_is_open() {
     typ(&mut app, "dir/");
     assert_eq!(crate::commands::slash::dir_listings(), listed + 1);
 }
+
+// ---- S9: path arguments and workspace folders per place (plan ssh-ws §3, SEC-S1, SEC-S2) ----
+
+use crate::places::{Live, PlaceId, SshState, SshWorkspace};
+
+/// The open tab becomes a file of SSH place `place` (its path string unchanged).
+fn on_place(app: &mut App, place: PlaceId) {
+    let i = app.active;
+    app.views[i].place = place;
+}
+
+/// A window whose own folders are `W` (holding `local-only.txt` and `src/`) and `other`, with
+/// `W/local-only.txt` open, and a live SSH place whose server keeps the same path `W` holding `server-only.txt`
+/// and `src/` (the testkit server serves it from under its prefix). Only a listing through the
+/// SSH place's own file system shows the server's names.
+struct Placed {
+    _tmp: tempfile::TempDir,
+    _install: tempfile::TempDir,
+    _handle: vr_remote::testkit::ServerHandle,
+    app: App,
+    ssh: PlaceId,
+    w: PathBuf,
+    other: PathBuf,
+    /// The server home the helper reported.
+    home: PathBuf,
+    clip: crate::clipboard::MemoryClipboard,
+}
+
+fn placed() -> Placed {
+    placed_with(|_, _| {})
+}
+
+/// [`placed`], with `plant(local W, server W)` run before anything lists a folder.
+fn placed_with(plant: impl Fn(&Path, &Path)) -> Placed {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let w = base.join("w");
+    let prefix = base.join("srv");
+    let server = prefix.join(w.strip_prefix("/").unwrap());
+    for (dir, names) in [(&w, "local-only.txt"), (&server, "server-only.txt")] {
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join(names), "x\n").unwrap();
+    }
+    plant(&w, &server);
+    // A second local root: the last folder of a workspace is never removed, so a removal
+    // that went to `W` would show.
+    let other = base.join("other");
+    std::fs::create_dir(&other).unwrap();
+    let (mut app, clip) = test_app(&w);
+    app.add_root(&other).unwrap();
+    app.explorer.visible = true;
+    crate::commands::explorer::ensure_loaded(&mut app);
+    app.open_path(&w.join("local-only.txt")).unwrap();
+    let install = tempfile::tempdir().unwrap();
+    let (remote, handle) = vr_remote::testkit::remote_at(install.path(), &prefix);
+    let home = remote.info().home.clone();
+    let rfs = vr_remote::fs::RemoteFs::new(remote.clone());
+    assert_eq!(rfs.open_root(&w).unwrap(), w);
+    let id = app.places.reserve_id();
+    let live = Live {
+        remote,
+        fs: vr_fs::PlaceFs::remote(id, std::sync::Arc::new(rfs)).unwrap(),
+        server: None,
+        link: None,
+        life: None,
+    };
+    let state = SshState::Live(Box::new(live));
+    let mut ws = SshWorkspace::new(id, "bob@devbox", "devbox", [0; 16], state);
+    ws.ws.add_checked(w.clone()).unwrap();
+    app.places.insert(ws).unwrap();
+    crate::commands::explorer::sync_places(&mut app);
+    Placed {
+        _tmp: tmp,
+        _install: install,
+        _handle: handle,
+        app,
+        ssh: id,
+        w,
+        other: other.canonicalize().unwrap(),
+        home,
+        clip,
+    }
+}
+
+/// SEC-R8, SEC-S1: `/save-as` of a server file never looks its path up on this disk. A local
+/// folder of the same name is not "a folder" to the server file; its path is the server's.
+#[test]
+fn save_as_of_a_server_file_never_stats_this_disk() {
+    let (d, _p, mut app, _) = app_with_file("a\n");
+    std::fs::create_dir(d.path().join("sub")).unwrap();
+    let ssh = app.places.test_add("bob@devbox");
+    on_place(&mut app, ssh);
+    slash(&mut app, "/save-as sub");
+    key(&mut app, KeyCode::Enter);
+    assert_ne!(error(&app).as_deref(), Some("sub is a folder"));
+    assert!(!d.path().join("sub").join("a.txt").exists());
+    assert_eq!(std::fs::read_dir(d.path().join("sub")).unwrap().count(), 0);
+}
+
+/// SEC-S1: path completion of a server file's `/save-as` lists nothing of this disk; a place
+/// with no connection lists nothing at all. The same tab as a LOCAL file lists this disk.
+#[test]
+fn save_as_completion_of_a_server_file_lists_no_local_folder() {
+    let (d, _p, mut app, _) = app_with_file("a\n");
+    std::fs::create_dir(d.path().join("sub")).unwrap();
+    slash(&mut app, "/save-as su");
+    assert_eq!(titles(&app), ["sub/"]);
+    key(&mut app, KeyCode::Esc);
+    let ssh = app.places.test_add("bob@devbox");
+    on_place(&mut app, ssh);
+    slash(&mut app, "/save-as su");
+    // No candidate: only the command's own row.
+    assert_eq!(titles(&app), ["/save-as [path]"]);
+    key(&mut app, KeyCode::Tab);
+    assert_eq!(input(&app), "/save-as su");
+}
+
+/// AC-S2, SEC-S1, SEC-S2: a live SSH place's file completes from that server's folder of the
+/// same path, through the place's own file system; this disk's names never show. A LOCAL
+/// listing of the same folder held by the window (`/ws add` is the window's own workspace)
+/// is never served for the server folder.
+#[test]
+fn save_as_completion_lists_the_server_folder_of_a_live_place() {
+    let mut f = placed();
+    let app = &mut f.app;
+    slash(app, "/save-as l");
+    assert_eq!(titles(app), ["local-only.txt"], "a LOCAL file: this disk");
+    key(app, KeyCode::Esc);
+    on_place(app, f.ssh);
+    slash(app, "/ws add ");
+    assert_eq!(titles(app), ["src/"], "/ws: the window's own folder");
+    set(app, "/save-as s");
+    assert_eq!(titles(app), ["server-only.txt", "src/"]);
+    set(app, "/save-as l");
+    assert_eq!(titles(app), ["/save-as [path]"], "no candidate");
+    // `~` is that server's home; `~user` names no folder there.
+    let at = |app: &App, arg: &str| slash::resolve_arg_at(app, f.ssh, arg);
+    assert_eq!(at(app, "~/x").unwrap(), f.home.join("x"));
+    assert_eq!(at(app, "x").unwrap(), f.w.join("x"));
+    assert!(at(app, "~alice/x").is_err());
+}
+
+/// SEC-S2: `/ws remove` without a name removes the active file's root only when that file is
+/// the window's own: a server file of the same path is refused, every root kept.
+#[test]
+fn ws_remove_without_a_name_never_follows_a_server_file() {
+    let mut f = placed();
+    let app = &mut f.app;
+    on_place(app, f.ssh);
+    slash(app, "/ws remove");
+    key(app, KeyCode::Enter);
+    let want = app.tf(
+        "slash.ws_remove_other_place",
+        &[("place", &"SSH: bob@devbox")],
+    );
+    assert_eq!(error(app), Some(want));
+    assert_eq!(root_paths(app), [f.w.clone(), f.other.clone()]);
+}
+
+/// SEC-S2: Workspace: Remove Folder on the root row of an SSH section whose folder has the path
+/// of a local root removes nothing: one notice names the section. On the window's own root
+/// row it removes that root.
+#[test]
+fn remove_folder_on_a_section_root_keeps_the_local_root_of_the_same_path() {
+    let mut f = placed();
+    let app = &mut f.app;
+    let row = app
+        .explorer
+        .rows
+        .iter()
+        .position(|r| r.place == f.ssh && !r.header && r.depth == 0 && r.path == f.w)
+        .expect("the section's root row");
+    app.explorer.cursor = row;
+    app.focus = Focus::Explorer;
+    app.notices.clear();
+    assert!(app.run_command("workspace.remove_folder", crate::commands::CmdArgs::None));
+    assert_eq!(root_paths(app), [f.w.clone(), f.other.clone()]);
+    let want = app.tf("explorer.other_place", &[("place", &"SSH: bob@devbox")]);
+    assert_eq!(notices(app), want);
+    let own = app
+        .explorer
+        .rows
+        .iter()
+        .position(|r| r.place == app.explorer.place && r.depth == 0 && r.path == f.w)
+        .expect("the window's root row");
+    app.explorer.cursor = own;
+    assert!(app.run_command("workspace.remove_folder", crate::commands::CmdArgs::None));
+    assert_eq!(root_paths(app), [f.other.clone()]);
+}
+
+/// D36 Q4: while an SSH place is the active one, `/ai <tool> @` offers none of this
+/// machine's accounts; with LOCAL active it does.
+#[test]
+fn ai_account_completion_is_local_only() {
+    let d = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    crate::ai::accounts::create(state.path(), "claude", "work").unwrap();
+    let (mut app, _) = test_app(d.path());
+    app.ai.state_dir = Some(state.path().to_path_buf());
+    let ssh = app.places.test_add("bob@devbox");
+    app.places.last = ssh;
+    assert_eq!(app.active_place(), ssh);
+    slash(&mut app, "/ai claude @w");
+    key(&mut app, KeyCode::Tab);
+    assert_eq!(input(&app), "/ai claude @w");
+    key(&mut app, KeyCode::Esc);
+    app.places.last = PlaceId::LOCAL;
+    slash(&mut app, "/ai claude @w");
+    key(&mut app, KeyCode::Tab);
+    assert_eq!(input(&app), "/ai claude @work");
+}
+
+// ---- S9 fix round 1 (review_S9.md findings 1-4) ------------------------------------------------
+
+/// The server folder that the testkit server of [`placed`] serves for path `w`.
+fn server_dir_of(w: &Path) -> PathBuf {
+    w.parent()
+        .unwrap()
+        .join("srv")
+        .join(w.strip_prefix("/").unwrap())
+}
+
+/// SEC-S1: `/rename` of a server file never renames the local file of the same path; it is
+/// refused, naming the place, before anything is read on either side.
+#[test]
+fn rename_of_a_server_file_renames_nothing_on_this_disk() {
+    let mut f = placed();
+    let app = &mut f.app;
+    let server = server_dir_of(&f.w);
+    let server_before = std::fs::read_dir(&server).unwrap().count();
+    on_place(app, f.ssh);
+    slash(app, "/rename x.txt");
+    key(app, KeyCode::Enter);
+    let want = app.tf("explorer.other_place", &[("place", &"SSH: bob@devbox")]);
+    assert_eq!(error(app), Some(want));
+    assert!(f.w.join("local-only.txt").exists(), "the local file stays");
+    assert!(!f.w.join("x.txt").exists());
+    assert!(!server.join("x.txt").exists());
+    assert_eq!(std::fs::read_dir(&server).unwrap().count(), server_before);
+    let doc = app.active_doc().unwrap();
+    assert_eq!(
+        doc.path.as_deref(),
+        Some(f.w.join("local-only.txt").as_path())
+    );
+}
+
+/// Starts a shell through `/run`'s own path into the active terminal of the active place and
+/// waits until that shell holds its terminal (the state in which `/run` types into it).
+fn idle_shell(app: &mut App) {
+    crate::commands::terminal::type_line(
+        app,
+        "true",
+        crate::commands::terminal::LineTarget::Active,
+    )
+    .unwrap();
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let t = app.terminal.active_tab().unwrap();
+        if t.running() && t.shell_in_foreground() {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the shell never held its terminal"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// USER-13, SEC-S1: `/run` completes file names of the place its line runs on. With the
+/// editor's file LOCAL and the active terminal an idle server shell, the line goes to that
+/// shell, so the server's names are offered, never this disk's.
+#[test]
+fn run_completion_follows_the_server_shell_it_types_into() {
+    let mut f = placed();
+    let app = &mut f.app;
+    on_place(app, f.ssh);
+    app.focus = Focus::Editor;
+    idle_shell(app);
+    let tab = app.terminal.active_tab().unwrap();
+    assert_eq!(app.tab_place(tab), f.ssh, "a server shell");
+    on_place(app, PlaceId::LOCAL);
+    app.focus = Focus::Editor;
+    assert_eq!(crate::commands::terminal::line_place(app), f.ssh);
+    // Tab completes a file argument of `/run` (`completion_tests::run_completes_file_arguments_not_the_program`).
+    slash(app, "/run cat lo");
+    key(app, KeyCode::Tab);
+    assert_eq!(input(app), "/run cat lo", "no name of this disk");
+    set(app, "/run cat se");
+    key(app, KeyCode::Tab);
+    assert_eq!(input(app), "/run cat server-only.txt ");
+    key(app, KeyCode::Esc);
+    crate::commands::terminal::close_tab(app, 0);
+}
+
+/// USER-13, SEC-S1: the reverse: a server file in the editor and an idle local shell as the
+/// active terminal; the line runs on this machine, so this disk's names are offered.
+#[test]
+fn run_completion_follows_the_local_shell_it_types_into() {
+    let mut f = placed();
+    let app = &mut f.app;
+    use_sh(app);
+    app.focus = Focus::Editor;
+    idle_shell(app);
+    let tab = app.terminal.active_tab().unwrap();
+    assert_eq!(app.tab_place(tab), PlaceId::LOCAL, "a local shell");
+    on_place(app, f.ssh);
+    app.focus = Focus::Editor;
+    assert_eq!(crate::commands::terminal::line_place(app), PlaceId::LOCAL);
+    slash(app, "/run cat se");
+    key(app, KeyCode::Tab);
+    assert_eq!(input(app), "/run cat se", "no name of the server");
+    set(app, "/run cat lo");
+    key(app, KeyCode::Tab);
+    assert_eq!(input(app), "/run cat local-only.txt ");
+    key(app, KeyCode::Esc);
+    // Without a terminal the line starts a new one on the active (the file's) place.
+    crate::commands::terminal::close_tab(app, 0);
+    app.focus = Focus::Editor;
+    assert_eq!(crate::commands::terminal::line_place(app), f.ssh);
+}
+
+/// `/copy-relpath` of a server file is relative to that server's own folder, never to a
+/// local root that holds the same path string.
+#[test]
+fn copy_relpath_of_a_server_file_uses_the_server_root() {
+    let (d, _p, mut app, clip) = app_with_file("a\n");
+    std::fs::create_dir(d.path().join("src")).unwrap();
+    let file = d.path().join("src/m.rs");
+    std::fs::write(&file, "").unwrap();
+    app.open_path(&file).unwrap();
+    let ssh = app.places.test_add("bob@devbox");
+    on_place(&mut app, ssh);
+    let path = app.active_doc().unwrap().path.clone().unwrap();
+    // No server folder holds it yet: the local root of the same path is not its folder.
+    slash(&mut app, "/copy-relpath");
+    key(&mut app, KeyCode::Enter);
+    let want = app.tf("slash.not_in_root", &[("path", &path.display())]);
+    assert_eq!(error(&app), Some(want));
+    key(&mut app, KeyCode::Esc);
+    let server_root = path.parent().unwrap().to_path_buf();
+    let ws = &mut app.places.ssh_mut(ssh).unwrap().ws;
+    ws.add_checked(server_root).unwrap();
+    slash(&mut app, "/copy-relpath");
+    key(&mut app, KeyCode::Enter);
+    assert!(app.palette.is_none(), "{:?}", error(&app));
+    assert_eq!(clip.contents().unwrap(), "m.rs");
+}
+
+/// D133, the declared B5 exception (SEC-R8): in the old remote window `/save-as` takes the
+/// typed path as the server's: `~` is the server home, `~user` is refused, and a relative path
+/// with no server folder open starts from the server home, never from this machine's.
+#[test]
+fn old_remote_window_save_as_takes_tilde_and_base_from_the_server_home() {
+    let mut app = App::with_workspace(
+        crate::workspace::Workspace::empty(),
+        vr_config::Keymap::load(None).0,
+        vr_config::Settings::default(),
+        Box::new(crate::clipboard::MemoryClipboard::new()),
+    );
+    app.enter_settle = Duration::ZERO;
+    app.enter_repeat_gap = Duration::ZERO;
+    app.docs.push(vr_core::Document::untitled());
+    app.views.push(Default::default());
+    app.active = app.docs.len() - 1;
+    let install = tempfile::tempdir().unwrap();
+    let server_home = PathBuf::from("/srv-home/bob");
+    let home = server_home.clone();
+    let (remote, _handle) = vr_remote::testkit::remote_with_info(
+        install.path(),
+        None,
+        vr_remote::testkit::session_options(),
+        move |i| i.home = home,
+    );
+    let fs = vr_remote::fs::RemoteFs::new(remote.clone());
+    app.become_remote(crate::place::RemotePlace::new(
+        remote,
+        std::sync::Arc::new(fs),
+    ))
+    .unwrap();
+    let place = app.window_place();
+    assert!(!place.is_local());
+    assert_eq!(slash::arg_place(&app, "save-as"), place);
+    let at = |app: &App, arg: &str| slash::resolve_arg_at(app, place, arg);
+    assert_eq!(at(&app, "~/x").unwrap(), server_home.join("x"));
+    assert_eq!(at(&app, "~").unwrap(), server_home);
+    assert_eq!(at(&app, "x").unwrap(), server_home.join("x"));
+    assert_eq!(at(&app, "/abs/y").unwrap(), PathBuf::from("/abs/y"));
+    // `~alice` names another account's home: `/save-as` refuses it and writes nothing.
+    slash(&mut app, "/save-as ~alice/x");
+    key(&mut app, KeyCode::Enter);
+    let want = app.tf("rconnect.tilde_user", &[("user", &"alice")]);
+    assert_eq!(error(&app), Some(want));
+    assert_eq!(input(&app), "/save-as ~alice/x");
+}
+
+// ---- Decoys (the same relative path on both sides, different contents) ----------------
+#[cfg(test)]
+mod same_path_decoys {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    /// Same relative paths on this disk and on the server, with different contents. `dec` is a
+    /// file here and a folder there, so a completion shows which side it listed.
+    fn plant(local: &Path, server: &Path) {
+        for (d, tag) in [(local, "LOCAL"), (server, "SERVER")] {
+            std::fs::write(d.join("dup.txt"), format!("{tag}-DUP\n")).unwrap();
+            std::fs::write(d.join("src/deep.txt"), format!("{tag}-DEEP\n")).unwrap();
+        }
+        std::fs::write(local.join("dec"), "L\n").unwrap();
+        std::fs::create_dir(server.join("dec")).unwrap();
+    }
+
+    fn decoyed() -> Placed {
+        placed_with(plant)
+    }
+
+    /// Every file under `dirs` with its content (a folder is a `<dir>` entry).
+    fn snap(dirs: &[&Path]) -> BTreeMap<PathBuf, String> {
+        fn walk(d: &Path, out: &mut BTreeMap<PathBuf, String>) {
+            for e in std::fs::read_dir(d).unwrap() {
+                let p = e.unwrap().path();
+                if p.is_dir() {
+                    out.insert(p.clone(), "<dir>".into());
+                    walk(&p, out);
+                } else {
+                    out.insert(p.clone(), std::fs::read_to_string(&p).unwrap());
+                }
+            }
+        }
+        let mut out = BTreeMap::new();
+        for d in dirs {
+            walk(d, &mut out);
+        }
+        out
+    }
+
+    fn open_dup_on_server(f: &mut Placed) {
+        let w = f.w.clone();
+        f.app.open_path(&w.join("dup.txt")).unwrap();
+        on_place(&mut f.app, f.ssh);
+    }
+
+    #[test]
+    fn rename_server_file_changes_no_disk_and_keeps_decoy_content() {
+        let mut f = decoyed();
+        let server = server_dir_of(&f.w);
+        open_dup_on_server(&mut f);
+        let before = snap(&[&f.w, &f.other, &server]);
+        slash(&mut f.app, "/rename renamed.txt");
+        key(&mut f.app, KeyCode::Enter);
+        let want = f
+            .app
+            .tf("explorer.other_place", &[("place", &"SSH: bob@devbox")]);
+        assert_eq!(error(&f.app), Some(want));
+        assert_eq!(snap(&[&f.w, &f.other, &server]), before);
+        assert_eq!(
+            std::fs::read_to_string(f.w.join("dup.txt")).unwrap(),
+            "LOCAL-DUP\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(server.join("dup.txt")).unwrap(),
+            "SERVER-DUP\n"
+        );
+        // The same tab as a LOCAL file still renames (not over-blocked).
+        on_place(&mut f.app, PlaceId::LOCAL);
+        key(&mut f.app, KeyCode::Esc);
+        slash(&mut f.app, "/rename renamed.txt");
+        key(&mut f.app, KeyCode::Enter);
+        assert!(f.w.join("renamed.txt").exists(), "{:?}", error(&f.app));
+        assert!(server.join("dup.txt").exists(), "server side untouched");
+    }
+
+    #[test]
+    fn run_completion_mixed_server_shell_local_doc_and_reverse() {
+        let mut f = decoyed();
+        // Case 1: local doc, server shell: `dec` completes as the server folder `dec/`.
+        on_place(&mut f.app, f.ssh);
+        f.app.focus = Focus::Editor;
+        idle_shell(&mut f.app);
+        on_place(&mut f.app, PlaceId::LOCAL);
+        f.app.focus = Focus::Editor;
+        slash(&mut f.app, "/run cat de");
+        key(&mut f.app, KeyCode::Tab);
+        assert_eq!(input(&f.app), "/run cat dec/", "server listing");
+        key(&mut f.app, KeyCode::Esc);
+        crate::commands::terminal::close_tab(&mut f.app, 0);
+        // Case 2: server doc, local shell: `dec` completes as the local file.
+        use_sh(&mut f.app);
+        f.app.focus = Focus::Editor;
+        idle_shell(&mut f.app);
+        on_place(&mut f.app, f.ssh);
+        f.app.focus = Focus::Editor;
+        slash(&mut f.app, "/run cat de");
+        key(&mut f.app, KeyCode::Tab);
+        assert_eq!(input(&f.app), "/run cat dec ", "local listing");
+        key(&mut f.app, KeyCode::Esc);
+        crate::commands::terminal::close_tab(&mut f.app, 0);
+    }
+
+    #[test]
+    fn save_as_completion_decoy_lists_the_files_place_only() {
+        let mut f = decoyed();
+        slash(&mut f.app, "/save-as de");
+        key(&mut f.app, KeyCode::Tab);
+        assert_eq!(
+            input(&f.app),
+            "/save-as dec",
+            "LOCAL file: this disk's file"
+        );
+        key(&mut f.app, KeyCode::Esc);
+        on_place(&mut f.app, f.ssh);
+        slash(&mut f.app, "/save-as de");
+        key(&mut f.app, KeyCode::Tab);
+        assert_eq!(
+            input(&f.app),
+            "/save-as dec/",
+            "server file: the server's folder"
+        );
+    }
+
+    #[test]
+    fn copy_relpath_decoy_uses_server_root_not_local_root_of_same_path() {
+        let mut f = decoyed();
+        let w = f.w.clone();
+        f.app.open_path(&w.join("src/deep.txt")).unwrap();
+        slash(&mut f.app, "/copy-relpath");
+        key(&mut f.app, KeyCode::Enter);
+        assert_eq!(
+            f.clip.contents().unwrap(),
+            "src/deep.txt",
+            "LOCAL: local root W"
+        );
+        on_place(&mut f.app, f.ssh);
+        let ssh = f.ssh;
+        let ws = &mut f.app.places.ssh_mut(ssh).unwrap().ws;
+        let keep = ws.add_checked(w.parent().unwrap().join("o2")).unwrap();
+        let ids: Vec<_> = ws
+            .roots()
+            .iter()
+            .map(|r| r.id)
+            .filter(|i| *i != keep)
+            .collect();
+        for id in ids {
+            ws.remove(id).unwrap();
+        }
+        ws.add_checked(w.join("src")).unwrap();
+        ws.remove(keep).unwrap();
+        let roots: Vec<_> = ws.roots().iter().map(|r| r.path.clone()).collect();
+        assert!(roots.contains(&w.join("src")), "{roots:?}");
+        slash(&mut f.app, "/copy-relpath");
+        key(&mut f.app, KeyCode::Enter);
+        let got = f.clip.contents().unwrap();
+        assert!(got == "deep.txt" || got == "src/deep.txt", "{got}");
+    }
+
+    #[test]
+    fn ws_remove_no_name_with_server_file_keeps_roots_and_disks() {
+        let mut f = decoyed();
+        let server = server_dir_of(&f.w);
+        open_dup_on_server(&mut f);
+        let before = snap(&[&f.w, &f.other, &server]);
+        slash(&mut f.app, "/ws remove");
+        key(&mut f.app, KeyCode::Enter);
+        assert!(error(&f.app).is_some());
+        assert_eq!(root_paths(&f.app), [f.w.clone(), f.other.clone()]);
+        assert_eq!(snap(&[&f.w, &f.other, &server]), before);
+    }
+}

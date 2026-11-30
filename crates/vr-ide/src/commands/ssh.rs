@@ -327,8 +327,19 @@ fn stored_base(app: &App, text: &str) -> Option<PathBuf> {
 /// The workspace folder of the active file, else the first folder: where a typed line runs
 /// (SEC-4). One rule for what is shown and what runs; reads nothing from the disk, so a
 /// missing folder is shown and then refused, never swapped for another.
+///
+/// `ssh` runs on this machine, so only a LOCAL file picks the folder (B3, SEC-S6): a server
+/// file's path names nothing here, even when a local folder has the same path; with one
+/// active, the first LOCAL folder or the home folder is used.
 fn active_base(app: &App) -> PathBuf {
-    let file = app.active_doc().and_then(|d| d.path.as_deref());
+    let local_file = app
+        .views
+        .get(app.active)
+        .is_some_and(|v| v.place.is_local());
+    let file = app
+        .active_doc()
+        .filter(|_| local_file)
+        .and_then(|d| d.path.as_deref());
     // Without a folder: the home folder, like a new terminal (AC-3).
     file.and_then(|f| app.workspace.root_of(f))
         .or_else(|| app.workspace.primary())
