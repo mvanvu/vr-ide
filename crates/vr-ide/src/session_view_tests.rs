@@ -6,10 +6,11 @@ use std::time::Duration;
 
 use vr_config::{Keymap, Settings};
 
-use crate::ai::agent_tab::AgentPane;
+use crate::ai::agent_tab::{self, AgentPane};
 use crate::ai::board_tab;
 use crate::app::App;
 use crate::clipboard::MemoryClipboard;
+use crate::orch::tools::{AgentState, AgentView};
 use crate::session::{self, RemoteSection, SESSION_FILE, Session, TeamView};
 use crate::workspace::Workspace;
 
@@ -188,6 +189,61 @@ fn session_view_hostile_values_are_dropped_and_old_files_load() {
     // A file written before the field existed still loads.
     let old: Session = toml::from_str("roots = []\nactive_tab = 0\n").unwrap();
     assert!(old.view.is_none());
+}
+
+fn agent_view(handle: &str, task: &str, state: AgentState) -> AgentView {
+    AgentView {
+        handle: handle.into(),
+        task_id: task.into(),
+        role: "developer",
+        model: String::new(),
+        state,
+        feed: Vec::new(),
+        cost_usd: None,
+        usage: None,
+        turns: 0,
+    }
+}
+
+fn pane_handle(app: &App) -> String {
+    let tab = app.ai.board.as_ref().unwrap();
+    tab.agent.as_ref().unwrap().handle.clone()
+}
+
+/// P2-20 review: an Agent pane restored on `P2-1` is not moved to a worker of another task when
+/// the views arrive; it takes the worker of its own task once one is listed, and the saved
+/// choice survives the next save.
+#[test]
+fn session_view_restored_agent_pane_keeps_its_task_when_views_arrive() {
+    let t = tree(true);
+    write_session(
+        &t,
+        &format!(
+            "roots = [\"{}\"]\n[view]\nkind = \"agent\"\ntask = \"P2-1\"\n",
+            t.repo.display()
+        ),
+    );
+    let mut app = launch(&t);
+    assert_eq!(
+        app.ai.board.as_ref().unwrap().agent.as_ref().unwrap().task,
+        "P2-1"
+    );
+    agent_tab::set_views(
+        &mut app,
+        vec![agent_view("agent-3", "P2-3", AgentState::Running)],
+    );
+    assert_eq!(pane_handle(&app), "", "moved to another task's worker");
+    agent_tab::set_views(
+        &mut app,
+        vec![
+            agent_view("agent-3", "P2-3", AgentState::Running),
+            agent_view("agent-1", "P2-1", AgentState::Done),
+        ],
+    );
+    assert_eq!(pane_handle(&app), "agent-1");
+    quit(app);
+    let body = saved(&t);
+    assert!(body.contains("task = \"P2-1\""), "{body}");
 }
 
 /// A `launch` whose `claude` is a fake agent and whose team copy is checked in a throwaway

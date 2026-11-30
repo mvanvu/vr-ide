@@ -167,7 +167,7 @@ fn orch_agent_empty_and_missing_agent() {
         &mut app,
         vec![view("agent-1", "T1", "normal.jsonl", AgentState::Done)],
     );
-    // The pane still names no agent: it asks for one with the arrows.
+    // The pane takes the only agent (P2-20); the arrows stay on it.
     assert!(key(&mut app, KeyCode::Right));
     assert!(text(&screen(&mut app, 100, 20)).contains("1/1"));
     agent_tab::set_views(&mut app, vec![]);
@@ -315,5 +315,30 @@ fn orch_agent_palette_command_picks_the_running_worker_once_views_arrive() {
         .unwrap()
         .handle;
     assert_eq!(handle, "agent-2");
+    assert!(!text(&screen(&mut app, 100, 20)).contains("no longer listed"));
+}
+
+#[test]
+fn orch_agent_palette_command_falls_back_to_the_first_worker_when_none_runs() {
+    // P2-20 review: like `show()`, a pane opened before the views arrive takes the first agent
+    // when every worker is done.
+    let mut app = app_with(vec![], "dark");
+    agent_tab::set_views(
+        &mut app,
+        vec![
+            view("agent-1", "T1", "normal.jsonl", AgentState::Done),
+            view("agent-2", "T2", "tool_use.jsonl", AgentState::Done),
+        ],
+    );
+    let handle = &app
+        .ai
+        .board
+        .as_ref()
+        .unwrap()
+        .agent
+        .as_ref()
+        .unwrap()
+        .handle;
+    assert_eq!(handle, "agent-1");
     assert!(!text(&screen(&mut app, 100, 20)).contains("no longer listed"));
 }
