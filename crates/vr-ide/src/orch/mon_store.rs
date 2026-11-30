@@ -34,6 +34,8 @@ pub enum MonStoreError {
     TooLarge(PathBuf),
     /// This handle is not the orchestrating instance's.
     ReadOnly,
+    /// The orchestrator lock belongs to another repo.
+    WrongRepo,
     /// The orchestrator lock this handle wrote under was released.
     Released,
     /// The file moved on since this handle read it; the handle now holds the newer state.
@@ -62,6 +64,9 @@ impl fmt::Display for MonStoreError {
             }
             MonStoreError::ReadOnly => {
                 write!(f, "another vr-ide orchestrates this repo (read-only)")
+            }
+            MonStoreError::WrongRepo => {
+                write!(f, "the orchestrator lock belongs to another repo")
             }
             MonStoreError::Released => {
                 write!(f, "the team runtime stopped; nothing more is written")
@@ -260,6 +265,11 @@ impl MonitorStore {
     fn open_as(state: &Path, repo: &Path, access: Access, uid: u32) -> Result<MonitorStore> {
         let key = repo_key(repo)?;
         let owner = matches!(access, Access::Owner(_));
+        if let Access::Owner(lock) = &access
+            && !lock.is_for(repo)
+        {
+            return Err(MonStoreError::WrongRepo);
+        }
         let dir = open_chain(state, &key, owner, uid)?;
         let mut store = MonitorStore {
             state: state.to_path_buf(),
@@ -274,6 +284,9 @@ impl MonitorStore {
         if store.dir.is_none() {
             return Ok(store);
         }
+        // Approvals reset on every Owner open (a restart must not keep a stale approval), so a
+        // runtime must keep one Owner handle for its lifetime rather than reopening it: a second
+        // Owner open would drop approvals the first handle's user already gave.
         if owner {
             let _lock = store.lock()?;
             store.sweep_temps_locked();
@@ -765,6 +778,65 @@ mod tests {
             "{r:?}"
         );
         assert_eq!(mode(&f.dir()), 0o750);
+    }
+
+    #[test]
+    fn a_foreign_owned_store_file_is_refused_with_its_folder_fine() {
+        let f = fx();
+        let mut s = f.owner();
+        s.set_on(true).unwrap();
+        // The folder chain was checked when the handle opened; only the file check is left.
+        s.uid = s.uid.wrapping_add(1);
+        let r = s.reload();
+        assert!(matches!(r, Err(MonStoreError::ForeignOwner(_))), "{r:?}");
+    }
+
+    #[test]
+    fn a_link_put_in_the_files_place_after_the_read_is_refused_on_write() {
+        let f = fx();
+        let mut s = f.owner();
+        let target = f.state.parent().unwrap().join("target.json");
+        fs::write(&target, b"keep").unwrap();
+        let (file, tgt) = (f.file(), target.clone());
+        // The file is missing at the read, then a link appears before the write.
+        let r = s.update(|m| {
+            m.state.on = true;
+            std::os::unix::fs::symlink(&tgt, &file).unwrap();
+        });
+        assert!(matches!(r, Err(MonStoreError::NotARegularFile(_))), "{r:?}");
+        assert_eq!(fs::read(&target).unwrap(), b"keep");
+        assert!(fs::symlink_metadata(f.file()).unwrap().is_symlink());
+    }
+
+    #[test]
+    fn an_owner_open_removes_leftover_temp_files_only() {
+        let f = fx();
+        let mut s = f.owner();
+        s.set_on(true).unwrap();
+        let stale = [
+            f.dir().join(format!(".{STORE_FILE}{TEMP_MARK}1-1")),
+            f.dir().join(format!(".{STORE_FILE}{TEMP_MARK}99-7")),
+        ];
+        let other = f.dir().join("unrelated.txt");
+        for p in stale.iter().chain([&other]) {
+            fs::write(p, b"x").unwrap();
+        }
+        let _again = f.owner();
+        for p in &stale {
+            assert!(!p.exists(), "{} survived", p.display());
+        }
+        assert!(other.exists());
+        assert!(f.file().exists());
+    }
+
+    #[test]
+    fn a_lock_of_another_repo_is_refused_for_an_owner() {
+        let a = fx();
+        let b = fx();
+        let r = MonitorStore::open(&b.state, &b.repo, Access::Owner(a.lock.clone()));
+        assert!(matches!(r, Err(MonStoreError::WrongRepo)), "{r:?}");
+        // Nothing was created for the wrong repo.
+        assert!(!b.state.join("team").exists());
     }
 
     #[test]
