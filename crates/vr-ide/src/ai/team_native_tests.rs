@@ -66,6 +66,7 @@ impl Env {
             .create(&state)
             .unwrap();
         app.ai.state_dir = Some(state.clone());
+        crate::ai::plugin_fixture::install(&mut app, &state);
         let log = d.path().join("leader.log");
         let leader = script(
             d.path(),
@@ -281,10 +282,18 @@ fn team_start_native_leader_gets_config_allow_and_env() {
     assert_native(&e, &l[0], g.token(), g.config());
     assert_eq!(e.configs(), [g.config().to_path_buf()]);
     assert!(e.team_notices().is_empty(), "{:?}", e.team_notices());
-    // An ordinary claude in the same window gets none of it.
+    // P4-2a: the workers of this run use the leader's pinned snapshot.
+    let pinned = e.app.orch.get().unwrap().pinned_run(g.token());
+    assert_eq!(
+        pinned.map(|p| p.commit),
+        Some(crate::ai::plugin_fixture::head(&e.state))
+    );
+    // An ordinary claude in the same window gets none of it but the current snapshot.
     crate::ai::open_tool(&mut e.app, "claude").unwrap();
+    e.settle();
     let l = e.starts(2);
-    assert!(!l[1].argv.contains("--mcp-config") && !l[1].argv.contains("--plugin-dir"));
+    assert!(!l[1].argv.contains("--mcp-config") && l[1].argv.contains("--plugin-dir"));
+    assert!(!l[1].argv.contains("dev-team"), "{}", l[1].argv);
     assert_eq!(l[1].native, "unset");
     assert!(l[1].settings.as_ref().unwrap().get("permissions").is_none());
     assert!(e.app.ai.sessions[1].team_grant.is_none());
@@ -360,6 +369,7 @@ fn team_start_restore_reissues_the_token_and_the_session_file_keeps_no_secret() 
             label: "team".into(),
             session_id: "0f8e2c1a-7b3d-4e5f-9a1b-2c3d4e5f6a7b".into(),
             kind: "team".into(),
+            run: String::new(),
         }],
     };
     crate::ai::restore::restore(&mut e.app, &section);

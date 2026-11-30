@@ -39,7 +39,6 @@
 //! read for its sign-in screen and never gets the continue prompt: the notice says to type.
 
 use std::collections::BTreeMap;
-use std::path::Path;
 use std::time::{Duration, Instant};
 
 use super::accounts::AccountLock;
@@ -992,12 +991,14 @@ fn start(app: &mut App, i: usize, now: Instant) {
     let Phase::Ending { to, lock, .. } = p.take_phase() else {
         return;
     };
-    if !s.team {
+    let (team, serial, tool) = (s.team, s.serial, s.tool.clone());
+    if !super::team_start::needs_check(app, &tool, team) {
         run(app, i, now, p, to, lock, spawn::Kind::Ordinary);
         return;
     }
-    // A team tab stays one on the next account (AC-T3): its copy is checked first.
-    let serial = s.serial;
+    // A team tab stays one on the next account, on its run's pinned snapshot (AC-T3); an
+    // ordinary local claude tab takes the current snapshot (P4-2a). It is obtained first.
+    let s = &mut app.ai.sessions[i];
     p.phase = Phase::Ensuring { to, lock, tries: 0 };
     s.switch.pending = Some(p);
     if let Err(e) = super::team_start::check(app, super::team_start::Then::Switch { serial }) {
@@ -1015,7 +1016,7 @@ pub(crate) fn ensured(
     app: &mut App,
     serial: u64,
     now: Instant,
-    dir: Result<&Path, String>,
+    ready: Result<super::team_start::Ready<'_>, String>,
     busy: bool,
 ) {
     let Some(i) = app.ai.sessions.iter().position(|s| s.serial == serial) else {
@@ -1033,16 +1034,14 @@ pub(crate) fn ensured(
     let Phase::Ensuring { to, lock, tries } = p.take_phase() else {
         return;
     };
-    match dir {
-        Ok(dir) => run(
-            app,
-            i,
-            now,
-            p,
-            to,
-            lock,
-            spawn::Kind::Team { plugin_dir: dir },
-        ),
+    match ready {
+        Ok(ready) => {
+            let team = s.team;
+            if team && let Some(r) = ready.run {
+                s.run = Some(r.clone());
+            }
+            run(app, i, now, p, to, lock, ready.kind(team));
+        }
         Err(_) if busy && tries + 1 < super::restore::BUSY_TRIES => {
             p.phase = Phase::Ensuring {
                 to,
@@ -1649,6 +1648,7 @@ mod tests {
             .create(&state)
             .unwrap();
         app.ai.state_dir = Some(state.clone());
+        crate::ai::plugin_fixture::install(&mut app, &state);
         let leader = script(d.path(), "leader", "#!/bin/sh\necho READY\nexec cat\n");
         app.settings.ai_tools[0] = tool("claude", &leader, true);
         app.ai.usage_exe = Some(script(d.path(), "helper", "#!/bin/sh\nexit 0\n"));

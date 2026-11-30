@@ -494,16 +494,32 @@ pub fn open_at(
     path: PathBuf,
     allow_outside: bool,
 ) -> Option<Result<(), String>> {
+    open_at_then(app, place, path, allow_outside, |_, _| {})
+}
+
+/// [`open_at`] that also calls `done` with whether a tab of `place` on `path` is open once
+/// the open is over: at once, or when a queued or late open ends. A caller that reserved
+/// something for the tab (the replace gate) releases it there; `done` is dropped uncalled
+/// when a server's worker could not run at all, and when [`PlaceJobs::clear`] drops a queued
+/// or running open (a workspace switch or a disconnect).
+pub fn open_at_then(
+    app: &mut App,
+    place: PlaceId,
+    path: PathBuf,
+    allow_outside: bool,
+    done: impl FnOnce(&mut App, bool) + 'static,
+) -> Option<Result<(), String>> {
     // Already open: a second read would move the version the open tab's saves expect.
     if let Some(i) = find(app, place, &path) {
         app.set_active(i);
+        done(app, true);
         return Some(Ok(()));
     }
     let what = app.tf("rfile.job_open", &[("name", &shown(app, &path))]);
     let keys = vec![At::new(place, path.clone())];
     if blocked(app, &keys) {
         defer(app, what, keys, move |app| {
-            if let Some(Err(msg)) = open_at(app, place, path, allow_outside) {
+            if let Some(Err(msg)) = open_at_then(app, place, path, allow_outside, done) {
                 app.error(msg);
             }
         });
@@ -521,8 +537,21 @@ pub fn open_at(
             Some(fs) => fs.open_doc(&at, max, allow_outside),
             None => Err(place_gone()),
         },
-        move |app, r, when| finish_open(app, place, &path, r, when),
+        move |app, r, when| {
+            let r = finish_open(app, place, &path, r, when);
+            // A late failure is reported by `finish_open` and returns `Ok`: the tab decides.
+            let opened = find(app, place, &path).is_some();
+            done(app, opened);
+            r
+        },
     )
+}
+
+/// Holds the files `keys` like a job still on its way, so an open on them is queued behind
+/// it until the next [`drain`].
+#[cfg(test)]
+pub fn hold(app: &mut App, keys: Vec<At>) {
+    defer(app, "hold".into(), keys, |_| {});
 }
 
 /// Shows `doc`, just read from `place`, in a new active tab of that place. The old window's
