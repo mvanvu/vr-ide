@@ -1125,3 +1125,14 @@ refused = "Away mode: {session} asked for permission; vr-ide refused it and told
 remote = "Away mode: AI sessions on the server get no vr-ide settings; only the prompts on their screen are refused"
 not_saved = "Away mode: the state could not be saved ({error})"
 status = "AWAY"
+
+# P4-2c (D118-6): an account's own ai-dev-team install (own section; keep other tasks' keys out).
+[ai]
+plugin_install_unchecked = "ai-dev-team: the copy installed in claude account {who} could not be checked ({file} {reason}); this session uses vr-ide's copy. To remove the installed one: {command}"
+plugin_install_reason_unreadable = "cannot be read"
+plugin_install_reason_not_file = "is not a file"
+plugin_install_reason_too_large = "is too large"
+plugin_install_reason_not_json = "is not valid JSON"
+plugin_install_reason_shape = "has an unexpected shape"
+plugin_install_reason_marketplace = "names a marketplace vr-ide cannot use"
+plugin_install_reason_too_many = "names more than {max} copies"

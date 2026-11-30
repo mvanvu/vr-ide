@@ -340,6 +340,9 @@ pub struct AiPanel {
     /// Accounts whose installed ai-dev-team could not be checked and got the notice (D118-6,
     /// once per account per window).
     pub(crate) plugin_install_warned: std::collections::BTreeSet<String>,
+    /// vr-ide itself runs with a usable `CLAUDE_CONFIG_DIR` (set by [`history::configure`]): the
+    /// default account's folder is that, so a command for it names it.
+    pub(crate) claude_config_env: bool,
     /// `tool@account` whose "history not shared" warning was shown (once per account per run:
     /// every start and switch attempt on it would repeat it).
     pub(crate) history_warned: std::collections::BTreeSet<String>,
@@ -419,6 +422,7 @@ impl AiPanel {
             usage_swept: false,
             usage_warned: false,
             plugin_install_warned: Default::default(),
+            claude_config_env: false,
             history_warned: Default::default(),
             state_writes: Default::default(),
             usage_reads: 0,

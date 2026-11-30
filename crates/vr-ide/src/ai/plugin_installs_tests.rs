@@ -10,11 +10,15 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use super::{Found, INSTALLED, MAX_BYTES, SETTINGS, for_session, notice, scan};
+use super::{
+    Found, INSTALLED, MAX_BYTES, MAX_KEYS, Problem, Reason, SETTINGS, command, for_session, notice,
+    scan,
+};
 use crate::ai::spawn::Kind;
 use crate::ai::{accounts, plugin_fixture, usage};
 use crate::ai_tests::{WAIT, ai_app, pass, script, tool};
 use crate::app::App;
+use crate::i18n::Lang;
 
 fn put(dir: &Path, rel: &str, text: &str) {
     let p = dir.join(rel);
@@ -41,6 +45,26 @@ fn enabled(pairs: &[(&str, bool)]) -> String {
         .map(|(k, v)| (k.to_string(), Value::Bool(*v)))
         .collect();
     json!({ "model": "opus", "enabledPlugins": map }).to_string()
+}
+
+fn problem(file: &'static str, reason: Reason, key: Option<&str>) -> Problem {
+    Problem {
+        file,
+        reason,
+        key: key.map(str::to_string),
+    }
+}
+
+fn fifo(p: &Path) {
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    rustix::fs::mknodat(
+        rustix::fs::CWD,
+        p,
+        rustix::fs::FileType::Fifo,
+        rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+        0,
+    )
+    .unwrap();
 }
 
 fn keys(list: &[&str]) -> BTreeSet<String> {
@@ -159,41 +183,31 @@ fn nothing_installed_gives_nothing() {
 #[test]
 fn an_unusable_file_is_a_problem_not_a_crash() {
     type Make = Box<dyn Fn(&Path)>;
-    let cases: Vec<(&str, Make, &str)> = vec![
+    let cases: Vec<(&str, Make, Problem)> = vec![
         (
             "not JSON",
             Box::new(|p: &Path| put(p, INSTALLED, "{\"plugins\": {")),
-            "plugins/installed_plugins.json is not valid JSON",
+            problem(INSTALLED, Reason::NotJson, None),
         ),
         (
             "plugins not an object",
             Box::new(|p: &Path| put(p, INSTALLED, "{\"plugins\": [\"ai-dev-team@x\"]}")),
-            "plugins/installed_plugins.json has an unexpected shape",
+            problem(INSTALLED, Reason::Shape, None),
         ),
         (
             "no plugins",
             Box::new(|p: &Path| put(p, INSTALLED, "[1,2]")),
-            "plugins/installed_plugins.json has an unexpected shape",
+            problem(INSTALLED, Reason::Shape, None),
         ),
         (
             "a folder",
             Box::new(|p: &Path| std::fs::create_dir_all(p.join(INSTALLED)).unwrap()),
-            "plugins/installed_plugins.json is not a file",
+            problem(INSTALLED, Reason::NotFile, None),
         ),
         (
             "a FIFO",
-            Box::new(|p: &Path| {
-                std::fs::create_dir_all(p.join("plugins")).unwrap();
-                rustix::fs::mknodat(
-                    rustix::fs::CWD,
-                    p.join(INSTALLED).as_path(),
-                    rustix::fs::FileType::Fifo,
-                    rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
-                    0,
-                )
-                .unwrap();
-            }),
-            "plugins/installed_plugins.json is not a file",
+            Box::new(|p: &Path| fifo(&p.join(INSTALLED))),
+            problem(INSTALLED, Reason::NotFile, None),
         ),
         (
             "too large",
@@ -201,17 +215,22 @@ fn an_unusable_file_is_a_problem_not_a_crash() {
                 let pad = " ".repeat(MAX_BYTES as usize);
                 put(p, INSTALLED, &format!("{{\"plugins\":{{}}}}{pad}"));
             }),
-            "plugins/installed_plugins.json is too large",
+            problem(INSTALLED, Reason::TooLarge, None),
         ),
         (
             "bad marketplace",
             Box::new(|p: &Path| put(p, INSTALLED, &installed(&["ai-dev-team@a b\"c"]))),
-            "plugins/installed_plugins.json names a marketplace vr-ide cannot use",
+            problem(INSTALLED, Reason::Marketplace, Some("ai-dev-team@a b\"c")),
+        ),
+        (
+            "bad marketplace with a control character: not shown",
+            Box::new(|p: &Path| put(p, INSTALLED, &installed(&["ai-dev-team@a\u{1b}[2J"]))),
+            problem(INSTALLED, Reason::Marketplace, None),
         ),
         (
             "settings enabledPlugins not an object",
             Box::new(|p: &Path| put(p, SETTINGS, "{\"enabledPlugins\": true}")),
-            "settings.json has an unexpected shape",
+            problem(SETTINGS, Reason::Shape, None),
         ),
     ];
     for (name, make, want) in cases {
@@ -224,7 +243,7 @@ fn an_unusable_file_is_a_problem_not_a_crash() {
             started.elapsed() < Duration::from_secs(2),
             "{name}: stalled"
         );
-        assert_eq!(found.problem.as_deref(), Some(want), "{name}");
+        assert_eq!(found.problem, Some(want), "{name}");
         if name.starts_with("settings") {
             assert!(found.keys.is_empty(), "{name}: {:?}", found.keys);
         } else {
@@ -247,10 +266,96 @@ fn an_unreadable_installed_list_is_a_problem() {
         return; // root reads anyway
     }
     assert_eq!(
-        found.problem.as_deref(),
-        Some("plugins/installed_plugins.json cannot be read")
+        found.problem,
+        Some(problem(INSTALLED, Reason::Unreadable, None))
     );
     assert!(found.keys.is_empty());
+}
+
+/// Review P4-2c #5: only a regular file is ever opened. A link to something else (here a FIFO,
+/// standing in for a device whose open has effects) is refused before any open, seen by
+/// inotify on the FIFO; a settings file linked from a dotfiles folder is still read.
+#[test]
+fn only_a_regular_file_is_ever_opened() {
+    use rustix::fs::inotify;
+    let d = tempfile::tempdir().unwrap();
+    let elsewhere = d.path().join("dotfiles");
+    put(
+        &elsewhere,
+        "settings.json",
+        &enabled(&[("ai-dev-team@linked", true)]),
+    );
+    let config = d.path().join("cfg");
+    std::fs::create_dir_all(config.join("plugins")).unwrap();
+    std::os::unix::fs::symlink(elsewhere.join("settings.json"), config.join(SETTINGS)).unwrap();
+    let pipe = d.path().join("pipe");
+    fifo(&pipe);
+    std::os::unix::fs::symlink(&pipe, config.join(INSTALLED)).unwrap();
+    let watch =
+        inotify::init(inotify::CreateFlags::NONBLOCK | inotify::CreateFlags::CLOEXEC).unwrap();
+    inotify::add_watch(&watch, &pipe, inotify::WatchFlags::OPEN).unwrap();
+    let found = scan(&config);
+    assert_eq!(found.keys, keys(&["ai-dev-team@linked"]));
+    assert_eq!(
+        found.problem,
+        Some(problem(INSTALLED, Reason::NotFile, None))
+    );
+    let mut buf = [std::mem::MaybeUninit::uninit(); 1024];
+    let mut events = inotify::Reader::new(&watch, &mut buf);
+    match events.next() {
+        Err(e) => assert_eq!(e, rustix::io::Errno::AGAIN),
+        Ok(ev) => panic!("the FIFO was opened: {:?}", ev.events()),
+    }
+}
+
+/// Review P4-2c #4: at most MAX_KEYS installs are turned off; the next one is the notice's
+/// subject and is not written.
+#[test]
+fn past_the_cap_no_key_is_written_and_the_next_is_the_problem() {
+    let d = tempfile::tempdir().unwrap();
+    let names: Vec<String> = (0..MAX_KEYS + 6)
+        .map(|i| format!("ai-dev-team@m{i:03}"))
+        .collect();
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    put(d.path(), INSTALLED, &installed(&refs));
+    let found = scan(d.path());
+    assert_eq!(found.keys.len(), MAX_KEYS);
+    assert_eq!(
+        found.keys,
+        refs[..MAX_KEYS].iter().map(|s| s.to_string()).collect()
+    );
+    assert_eq!(
+        found.problem,
+        Some(problem(INSTALLED, Reason::TooMany, Some(refs[MAX_KEYS])))
+    );
+    // Exactly the cap: no problem.
+    put(d.path(), INSTALLED, &installed(&refs[..MAX_KEYS]));
+    assert_eq!(scan(d.path()).problem, None);
+}
+
+/// Review P4-2c #2: the problem never names a copy that was turned off: with one good and one
+/// bad install, the bad one is the subject and the command quotes its full key.
+#[test]
+fn the_problem_names_the_unchecked_install_not_a_turned_off_one() {
+    let d = tempfile::tempdir().unwrap();
+    put(
+        d.path(),
+        INSTALLED,
+        &installed(&["ai-dev-team@ok", "ai-dev-team@bad name"]),
+    );
+    let found = scan(d.path());
+    assert_eq!(found.keys, keys(&["ai-dev-team@ok"]));
+    let p = found.problem.unwrap();
+    assert_eq!(p.key.as_deref(), Some("ai-dev-team@bad name"));
+    assert_eq!(
+        command(None, p.key.as_deref()),
+        "claude plugin uninstall 'ai-dev-team@bad name'"
+    );
+    // Unknown subject (the file could not be read): the plugin's name, never a found key.
+    assert_eq!(
+        command(Some(Path::new("/c d")), None),
+        "CLAUDE_CONFIG_DIR='/c d' claude plugin uninstall ai-dev-team"
+    );
 }
 
 /// The scan only reads: every file of the account folder is byte-identical, with the same
@@ -323,28 +428,135 @@ fn the_settings_file_turns_each_install_off_next_to_its_own_keys() {
 /// The fallback notice names the account and the uninstall command for its config folder.
 #[test]
 fn the_notice_names_the_account_and_the_uninstall_command() {
-    let found = Found {
-        keys: keys(&["ai-dev-team@mvanvu"]),
-        problem: None,
-    };
+    let (_d, app) = ai_app();
     let text = notice(
+        &app,
         "work",
         Some(Path::new("/s/accounts/work")),
-        "settings.json is not valid JSON",
-        &found,
+        &problem(SETTINGS, Reason::NotJson, None),
     );
     assert_eq!(
         text,
         "ai-dev-team: the copy installed in claude account work could not be checked \
          (settings.json is not valid JSON); this session uses vr-ide's copy. To remove the \
          installed one: CLAUDE_CONFIG_DIR='/s/accounts/work' claude plugin uninstall \
-         ai-dev-team@mvanvu"
+         ai-dev-team"
     );
-    let text = notice("default", None, "x", &Found::default());
+    let text = notice(
+        &app,
+        "default",
+        None,
+        &problem(INSTALLED, Reason::TooMany, Some("ai-dev-team@m064")),
+    );
     assert!(
-        text.ends_with("To remove the installed one: claude plugin uninstall ai-dev-team"),
+        text.contains(&format!(
+            "(plugins/installed_plugins.json names more than {MAX_KEYS} copies)"
+        )),
         "{text}"
     );
+    assert!(
+        text.ends_with("To remove the installed one: claude plugin uninstall 'ai-dev-team@m064'"),
+        "{text}"
+    );
+    // The catalog entry carries exactly the four placeholders the call fills.
+    for lang in [Lang::En, Lang::Vi] {
+        let entry = crate::i18n::t(lang, "ai.plugin_install_unchecked");
+        assert_eq!(
+            crate::i18n::placeholders(entry),
+            ["command", "file", "reason", "who"]
+                .into_iter()
+                .map(String::from)
+                .collect::<BTreeSet<_>>(),
+            "{entry}"
+        );
+    }
+}
+
+/// Every reason has its own text, in both languages; a vi window shows the Vietnamese notice.
+#[test]
+fn a_vi_window_shows_the_vietnamese_notice() {
+    let (_d, mut app) = ai_app();
+    let reasons = [
+        Reason::Unreadable,
+        Reason::NotFile,
+        Reason::TooLarge,
+        Reason::NotJson,
+        Reason::Shape,
+        Reason::Marketplace,
+        Reason::TooMany,
+    ];
+    for lang in [Lang::En, Lang::Vi] {
+        app.settings.language = lang;
+        let texts: BTreeSet<String> = reasons
+            .iter()
+            .map(|r| notice(&app, "w", None, &problem(SETTINGS, *r, None)))
+            .collect();
+        assert_eq!(texts.len(), reasons.len(), "{lang:?}: {texts:?}");
+    }
+    app.settings.language = Lang::Vi;
+    let text = notice(
+        &app,
+        "work",
+        Some(Path::new("/s/accounts/work")),
+        &problem(INSTALLED, Reason::NotJson, None),
+    );
+    assert_eq!(
+        text,
+        "ai-dev-team: không kiểm tra được bản đã cài trong tài khoản claude work \
+         (plugins/installed_plugins.json không phải JSON hợp lệ); phiên này dùng bản của vr-ide. \
+         Để gỡ bản đã cài: CLAUDE_CONFIG_DIR='/s/accounts/work' claude plugin uninstall \
+         ai-dev-team"
+    );
+}
+
+/// Review P4-2c #3: the default account's command names its folder when vr-ide itself runs
+/// with CLAUDE_CONFIG_DIR (set by `history::configure`), and not otherwise.
+#[test]
+fn the_default_accounts_command_names_vr_ides_own_config_folder() {
+    let mut e = Env::new();
+    put(&e.default, INSTALLED, "not json");
+    let claude = e.app.settings.ai_tools[0].clone();
+    let snap = e.d.path().join("snap");
+    let kind = Kind::Plugin { plugin_dir: &snap };
+    for_session(&mut e.app, &claude, None, kind);
+    let without = e.plugin_notices();
+    assert_eq!(without.len(), 1, "{without:?}");
+    assert!(
+        without[0].ends_with(": claude plugin uninstall ai-dev-team"),
+        "{without:?}"
+    );
+    // vr-ide started with CLAUDE_CONFIG_DIR = that folder.
+    let state = e.state.clone();
+    let home = e.d.path().join(".home");
+    crate::ai::history::configure(
+        &mut e.app.ai,
+        &state,
+        Some(&home),
+        Some(e.default.as_os_str()),
+        None,
+    );
+    assert!(e.app.ai.claude_config_env);
+    e.app.ai.plugin_install_warned.clear();
+    e.app.notices.clear();
+    for_session(&mut e.app, &claude, None, kind);
+    let want = format!(": {}", command(Some(&e.default), None));
+    assert!(
+        e.plugin_notices()[0].ends_with(&want),
+        "{:?}",
+        e.plugin_notices()
+    );
+    assert!(want.contains("CLAUDE_CONFIG_DIR="), "{want}");
+    // A value pointing into vr-ide's own accounts (SEC-38) or a relative one is not vr-ide's.
+    for v in [state.join("accounts/x"), PathBuf::from("rel")] {
+        crate::ai::history::configure(
+            &mut e.app.ai,
+            &state,
+            Some(&home),
+            Some(v.as_os_str()),
+            None,
+        );
+        assert!(!e.app.ai.claude_config_env, "{v:?}");
+    }
 }
 
 // ---- sessions ------------------------------------------------------------------------------
@@ -597,20 +809,19 @@ fn a_malformed_installed_list_starts_on_vr_ides_copy_with_one_notice() {
         );
     }
     let want = notice(
+        &e.app,
         "work",
         Some(&work),
-        "plugins/installed_plugins.json is not valid JSON",
-        &Found {
-            keys: keys(&["ai-dev-team@mvanvu"]),
-            problem: None,
-        },
+        &problem(INSTALLED, Reason::NotJson, None),
     );
     assert_eq!(e.plugin_notices(), [want]);
+    // Not the copy settings.json names: that one is already off (review P4-2c #2).
     assert!(
-        e.plugin_notices()[0].contains("claude plugin uninstall ai-dev-team@mvanvu"),
+        e.plugin_notices()[0].ends_with(&command(Some(&work), None)),
         "{:?}",
         e.plugin_notices()
     );
+    assert!(!e.plugin_notices()[0].contains("@mvanvu"));
     assert_eq!(settings_files(&work), before);
 }
 
