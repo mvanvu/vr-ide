@@ -1486,6 +1486,48 @@ fn remote_file_old_window_untitled_local_tab_saves_as_through_the_server() {
     assert_eq!(snapshot(&fx.local), before);
 }
 
+/// B5 (until S10a): after a LOCAL-place tab without a file is saved as a server file in the
+/// old remote window, it is a tab of that server file: its next plain Save writes the server
+/// again, never the decoy of the same path on this disk.
+#[test]
+fn remote_file_old_window_untitled_local_tab_saves_again_on_the_server_after_save_as() {
+    let (mut app, fx) = window(&[("n.txt", b"decoy\n")], &[]);
+    let before = snapshot(&fx.local);
+    let server = app.window_place();
+    let i = local_untitled(&mut app, "n\n", None);
+
+    app.run_command("file.save_as", CmdArgs::None);
+    answer(
+        &mut app,
+        Outcome::Submitted(fx.local.join("n.txt").display().to_string()),
+    );
+    assert!(settle(&mut app, 10, |a| crate::place_jobs::pending(a) == 0));
+    assert_eq!(
+        fs::read(fx.remote.join("n.txt")).unwrap(),
+        b"n\n",
+        "{}",
+        notices(&app)
+    );
+    assert_eq!(
+        app.docs[i].path.as_deref(),
+        Some(fx.local.join("n.txt").as_path())
+    );
+
+    append(&mut app, "more\n");
+    app.run_command("file.save", CmdArgs::None);
+    assert!(settle(&mut app, 10, |a| crate::place_jobs::pending(a) == 0));
+    assert_eq!(
+        fs::read(fx.remote.join("n.txt")).unwrap(),
+        b"n\nmore\n",
+        "{}",
+        notices(&app)
+    );
+    assert!(!app.docs[i].is_modified(), "{}", notices(&app));
+    assert_eq!(snapshot(&fx.local), before);
+    assert_eq!(app.views[i].place, server);
+    assert_eq!(crate::commands::file::doc_place(&app, i), server);
+}
+
 /// Place jobs are keyed by `At`: a server save held on `a.txt` (cut link) never queues a LOCAL
 /// job on the same path; the LOCAL open runs at once and its save writes this disk while the
 /// server's save still waits, which then lands on the server only.
