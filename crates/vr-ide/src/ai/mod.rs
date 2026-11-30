@@ -7,6 +7,7 @@
 pub mod accounts;
 pub mod agent_tab;
 pub mod attention;
+pub mod auto_clear;
 pub mod board_tab;
 pub mod changes;
 #[cfg(test)]
@@ -92,6 +93,11 @@ pub const COMMANDS: &[CommandSpec] = &[
         name: "ai.start_team",
         title: "AI: Start Team",
         run: team_start::command,
+    },
+    CommandSpec {
+        name: "ai.clear_context",
+        title: "AI: Clear Context Now",
+        run: auto_clear::command,
     },
 ];
 
@@ -353,6 +359,8 @@ pub struct AiPanel {
     pub(crate) restore_view: Option<restore::HeldView>,
     /// The server's AI tools as last asked (an SSH workspace, R25).
     pub(crate) remote_tools: remote::Lookup,
+    /// Hand-off files of the claude runs and each tab's auto-clear state (HU-0).
+    pub(crate) auto_clear: auto_clear::Book,
 }
 
 /// What `+ Add folder…` starts once its folder is added.
@@ -406,6 +414,7 @@ impl AiPanel {
             restore_kept: Vec::new(),
             restore_view: None,
             remote_tools: Default::default(),
+            auto_clear: Default::default(),
         }
     }
 
@@ -1099,6 +1108,22 @@ fn start_run(
     } else {
         env_remove.push(OsString::from(spawn::NATIVE_ENV));
     }
+    // HU-0: a claude run's hand-off file, new for every run (an inherited one was removed with
+    // the other VR_IDE_ variables).
+    let handoff = if tool.name == spawn::TEAM_TOOL {
+        let ai = &mut app.ai;
+        ai.state_dir
+            .as_deref()
+            .and_then(|state| ai.auto_clear.new_path(state))
+    } else {
+        None
+    };
+    if let Some(p) = &handoff {
+        env.push((
+            OsString::from(spawn::HANDOFF_ENV),
+            p.clone().into_os_string(),
+        ));
+    }
     let extras = SpawnExtras {
         marker: None,
         env_remove,
@@ -1114,6 +1139,9 @@ fn start_run(
             return Err(e.to_string());
         }
     };
+    if let (Some(p), Some(pid)) = (handoff, t.pid()) {
+        app.ai.auto_clear.add_run(pid, p);
+    }
     if let Some(g) = &mut grant {
         // SEC-O5: right after the spawn, the leader's tree becomes the token's root.
         team_start::bind(app, g, t.pid());
@@ -2225,6 +2253,9 @@ fn send_typed(app: &mut App, bytes: &[u8]) {
     if let Some(s) = app.ai.active_session_mut() {
         s.limit_watch.typed_input(bytes);
         s.switch.typed = true;
+        let serial = s.serial;
+        // HU-0: no auto-clear while the user works in the tab.
+        app.ai.auto_clear.typed(serial, std::time::Instant::now());
     }
     send(app, bytes);
 }
@@ -2577,6 +2608,8 @@ fn forward_mouse(app: &mut App, ev: &MouseEvent, col: u16, row: u16) {
         && let Some(s) = app.ai.active_session_mut()
     {
         s.switch.typed = true;
+        let serial = s.serial;
+        app.ai.auto_clear.typed(serial, std::time::Instant::now());
     }
     send(app, &bytes);
 }

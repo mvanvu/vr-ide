@@ -674,6 +674,45 @@ recent conversation of any account and tab. If claude does not find the conversa
 Enter falls back to the continue arguments. A run that cannot report (its report files could not
 be set up) keeps its id when it ends.
 
+#### Clearing a session's context (auto-clear)
+
+A claude session cannot type `/clear` into its own prompt, so vr-ide does it at a clean stop
+point. Every claude session vr-ide starts in a local window gets the environment variable
+`VR_IDE_HANDOFF`: a file path, new for every run, in `<state>/ai/handoff/` (a folder only you can
+read, `0700`, checked to be yours and not a link). When the session writes a one-line resume
+prompt there (at most 1 KiB) at a clean stop point (no agents running, its work committed),
+vr-ide, once the session is idle:
+
+1. reads the file and removes it before typing anything (a link, a folder, a file of another
+   user or a file over 1 KiB is removed and not used, with a notice);
+2. types `/clear` and Enter;
+3. waits for claude's input box (up to 30 seconds), then types the resume line (one line, control
+   characters dropped; an empty file gives `Continue the work from where you left off.`, for a
+   team leader `Read .vr-team/workspace/02_tasks.md and continue the run from its hand-off line.`)
+   and Enter;
+4. shows one notice: `claude@work: context cleared and resumed`.
+
+Idle means: no output for 20 seconds, claude's idle input box on screen (not a trust, login or
+permission question, not scrolled back), you typed, pasted or clicked nothing in that tab for 20
+seconds, no account switch under way, and for a team leader no native workers running (a team run
+by another vr-ide is left alone). A tab is cleared at most once in 10 minutes. Typing into the tab
+after `/clear` leaves the resume line to you.
+
+Context fill: when claude's own indicator (`Context left until auto-compact: 9%`, `Context low
+(9% remaining)`) shows `ai_auto_clear_context_left` percent or less (15 by default, 0 never asks)
+and the session is idle, vr-ide does not clear blindly: it types one line asking the session to
+write its hand-off to `$VR_IDE_HANDOFF` at its next clean stop point, and clears once the file is
+there. No hand-off within 15 minutes: one notice, nothing else.
+
+- `ai_auto_clear = false` in `settings.toml` turns the automatic clear off; "AI: Clear Context
+  Now" (`shift+f6`, also from a focused AI session) still clears the active claude session at once
+  with its hand-off line (or the default line), when claude is at its input box and no team
+  workers run.
+- Local windows only: an SSH workspace's sessions run on the server, get no `VR_IDE_HANDOFF` and
+  are never cleared from here; the command is refused there.
+- Hand-off files of ended runs are removed when the run ends, and those of ended vr-ide
+  processes at the next claude start.
+
 Codex sessions switch the same way, with `codex resume <conversation id>` (never `resume --last`),
 and Enter on an exited codex session or a restored tab resumes by that id too. Codex has no status
 line for vr-ide, so its id comes from codex's `notify` program: vr-ide starts codex with

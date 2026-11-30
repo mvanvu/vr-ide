@@ -24,6 +24,15 @@ command has no key binding.
 
 An ordinary `/ai claude` session is not changed: it does not get the team.
 
+**Context clear.** A leader cannot type `/clear` itself. Like every claude session vr-ide starts in
+a local window, it gets `VR_IDE_HANDOFF` (a file path); at a clean stop point (no agents running,
+everything committed, the board updated) the leader writes its one-line resume prompt there, and
+once the tab is idle and no native workers run, vr-ide types `/clear` and then that line (empty:
+`Read .vr-team/workspace/02_tasks.md and continue the run from its hand-off line.`). The same
+happens when claude's context indicator falls to `ai_auto_clear_context_left`: vr-ide first asks
+the leader to write its hand-off. Details and settings: "Clearing a session's context" in the
+README; **AI: Clear Context Now** (`shift+f6`) does it at once.
+
 ## Accounts
 
 The team works on every account vr-ide manages for AI sessions. `/team @work` starts it on the

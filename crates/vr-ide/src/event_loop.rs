@@ -308,6 +308,10 @@ pub fn background_pass(app: &mut App, now: Instant) {
     if crate::ai::switch::tick(app, now) {
         app.dirty = true;
     }
+    // A session's hand-off or context fill clears its context and resumes it (HU-0).
+    if crate::ai::auto_clear::tick(app, now) {
+        app.dirty = true;
+    }
 }
 
 /// What [`step`] tells its caller.

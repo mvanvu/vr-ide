@@ -2277,6 +2277,10 @@ struct AgentBook {
     generation: Mutex<u64>,
     changed: Condvar,
     events: Mutex<Option<Sender<AgentEvent>>>,
+    /// Workers other modules' tests count as running without a process (HU-0: the auto-clear
+    /// worker check reads them through [`ToolEnv::live_agents`]).
+    #[cfg(test)]
+    test_live: Mutex<Vec<(String, String, SessionId)>>,
 }
 
 #[derive(Default)]
@@ -2462,12 +2466,34 @@ impl ToolEnv {
 
     /// The session ids of the workers still running (the account switch resumes them).
     pub fn live_agents(&self) -> Vec<(String, String, SessionId)> {
-        self.agents
+        #[cfg_attr(not(test), allow(unused_mut))]
+        let mut live: Vec<_> = self
+            .agents
             .all()
             .into_iter()
             .filter(|e| !e.finished())
             .map(|e| (e.handle.clone(), e.task_id.clone(), e.session.clone()))
-            .collect()
+            .collect();
+        #[cfg(test)]
+        live.extend(lock(&self.agents.test_live).iter().cloned());
+        live
+    }
+
+    /// A worker of task `task` counted as running (tests of other modules; no process).
+    #[cfg(test)]
+    pub(crate) fn add_live_for_test(&self, task: &str) {
+        let session = SessionId::generate().unwrap();
+        lock(&self.agents.test_live).push((
+            format!("{AGENT_PREFIX}test"),
+            task.to_owned(),
+            session,
+        ));
+    }
+
+    /// Forgets the workers [`ToolEnv::add_live_for_test`] added.
+    #[cfg(test)]
+    pub(crate) fn clear_live_for_test(&self) {
+        lock(&self.agents.test_live).clear();
     }
 
     /// Changes one row by vr-ide itself (no caller revision), retrying a moved board.

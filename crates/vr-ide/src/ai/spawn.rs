@@ -147,6 +147,11 @@ pub const TEAM_ALLOW: &str = "mcp__vr-ide-team__*";
 /// from every other agent's environment, so an inherited value never reaches a prose leader.
 pub const NATIVE_ENV: &str = "AI_DEV_TEAM_NATIVE";
 
+/// The hand-off file of a local claude run (HU-0, [`super::auto_clear`]): the session writes its
+/// one-line resume prompt there at a clean stop point and vr-ide clears its context and types
+/// that line back. Inherited values are removed with the other `VR_IDE_*` variables.
+pub const HANDOFF_ENV: &str = "VR_IDE_HANDOFF";
+
 /// A native team leader (P2-9): `--mcp-config <config>` as two elements in front of `args`,
 /// called after [`kind_args`], so `--plugin-dir` always follows and closes claude's variadic
 /// `--mcp-config <configs...>`. Only claude, only a team session; anything else is unchanged.

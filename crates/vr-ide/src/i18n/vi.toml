@@ -81,6 +81,7 @@ already = "Ngôn ngữ giao diện đã là {name}"
 
 [cmd]
 "ai.changes" = "AI: Xem thay đổi"
+"ai.clear_context" = "AI: Xóa ngữ cảnh ngay"
 "ai.close" = "AI: Đóng phiên"
 "ai.grow" = "AI: Tăng chiều rộng khung"
 "ai.keep" = "AI: Giữ thay đổi"
@@ -707,6 +708,7 @@ f_ai_team = "Nhóm AI"
 f_command = "Lệnh này"
 f_team_board = "Bảng công việc của nhóm"
 f_team_agent = "Khung xem agent của nhóm"
+f_ai_clear = "Xóa ngữ cảnh của phiên AI"
 
 [window]
 font_missing = "cài đặt: font_family {family} chưa được cài; dùng phông đơn cách của hệ thống ở cỡ {size} pt"
@@ -819,6 +821,24 @@ queued = "{what}: chờ lệnh trước đó trên tệp này xong"
 wait_all_limited = "mọi tài khoản {tool} đều đã chạm giới hạn — tiếp tục lúc {when} trên {account}"
 wait_none_free = "không còn tài khoản {tool} nào dùng được — tiếp tục lúc {when} trên {account}"
 wait_after_switch = "tiếp tục lúc {when} trên {account}"
+
+[auto_clear]
+done = "{who}: đã xóa ngữ cảnh và tiếp tục"
+asked = "{who}: còn {left}% ngữ cảnh; đã nhờ phiên ghi lời bàn giao"
+no_handoff = "{who}: không có lời bàn giao trong {minutes} phút; ngữ cảnh chưa bị xóa"
+write_failed = "{who}: không gõ được vào phiên; ngữ cảnh chưa bị xóa"
+not_own_file = "{who}: tệp bàn giao không phải tệp thường của bạn; đã xóa và không dùng"
+too_big = "{who}: tệp bàn giao lớn hơn {max} byte; đã xóa và không dùng"
+not_ready = "{who}: ô nhập của claude không trở lại sau /clear; dòng tiếp tục chưa được gõ"
+cmd_none = "Không có phiên AI nào để xóa"
+cmd_remote = "{who}: phiên của không gian SSH không được xóa từ đây"
+cmd_not_claude = "{who}: chỉ xóa được phiên claude"
+cmd_exited = "{who}: phiên đã thoát"
+cmd_busy = "{who}: đang xóa hoặc đang chuyển tài khoản cho phiên này"
+cmd_workers = "{who}: nhóm vẫn còn worker đang chạy; hãy xóa khi chúng xong"
+cmd_viewer = "{who}: một vr-ide khác đang chạy nhóm này; hãy xóa ở đó"
+cmd_not_ready = "{who}: claude chưa ở ô nhập; hãy thử lại khi nó sẵn sàng"
+cmd_draft = "{who}: ô nhập còn chữ bạn chưa gửi; hãy gửi hoặc xóa trước"
 
 [rconnect]
 title = "SSH: {target}"
