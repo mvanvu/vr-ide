@@ -174,9 +174,16 @@ impl Default for Places {
     }
 }
 
+/// The highest id [`Places::reserve_id`] hands out: ids above it are vr-ide's own markers
+/// (`commands::terminal::UNNAMED_SERVER`), never a place.
+pub const MAX_ID: u32 = u32::MAX - 1;
+
 impl Places {
-    /// A new SSH id, never handed out before in this process's window.
+    /// A new SSH id, never handed out before in this process's window, and never above
+    /// [`MAX_ID`]. Running out takes about four billion places in one process: it stops there
+    /// rather than hand out a marker id as a place.
     pub fn reserve_id(&mut self) -> PlaceId {
+        assert!(self.next <= MAX_ID, "SSH place ids used up");
         let id = PlaceId(self.next);
         self.next += 1;
         self.reserved.insert(id);
@@ -355,17 +362,45 @@ impl App {
         (self.active < self.docs.len() && view.title.is_none()).then_some(view.place)
     }
 
-    /// The place a terminal tab runs in: a server PTY runs in the old window's SSH place;
-    /// every other tab (a shell, an `/ssh` session, a login) is a program on this machine.
+    /// The place a terminal tab runs in: its own ([`TermTab::place`]); a shell, an `/ssh`
+    /// session and a login are programs on this machine (LOCAL). A server PTY whose starter
+    /// named no place (an AI session of the old remote window, until S8a) is that window's.
     pub fn tab_place(&self, tab: &TermTab) -> PlaceId {
-        match self.places.window {
-            Some(id) if tab.is_remote() => id,
-            _ => PlaceId::LOCAL,
+        match tab.place() {
+            p if p == crate::commands::terminal::UNNAMED_SERVER => self.places.window.unwrap_or(p),
+            p => p,
         }
     }
 
     /// Keeps [`Places::last`] on the place the focus is on (each case of the table sets it).
     pub(crate) fn note_active_place(&mut self) {
         self.places.last = self.active_place();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The last id handed out is [`MAX_ID`]; the next reservation stops instead of handing out
+    /// the unnamed-server marker as a place.
+    #[test]
+    fn places_reserve_id_never_hands_out_the_unnamed_server_marker() {
+        let marker = crate::commands::terminal::UNNAMED_SERVER;
+        let mut p = Places {
+            next: MAX_ID,
+            ..Places::default()
+        };
+        let last = p.reserve_id();
+        assert_eq!(last, PlaceId(MAX_ID));
+        assert_ne!(last, marker);
+        let again = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| p.reserve_id()));
+        // Stopped by the bound check itself, not by an overflow that a release build wraps.
+        let why = again.expect_err("no id past MAX_ID");
+        let why = (why.downcast_ref::<&str>().map(|s| s.to_string()))
+            .or_else(|| why.downcast_ref::<String>().cloned())
+            .unwrap_or_default();
+        assert_eq!(why, "SSH place ids used up");
+        assert!(!p.reserved.contains(&marker));
     }
 }

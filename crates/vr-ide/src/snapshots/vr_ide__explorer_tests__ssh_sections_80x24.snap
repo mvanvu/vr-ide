@@ -1,0 +1,28 @@
+---
+source: crates/vr-ide/src/explorer_tests.rs
+expression: term.backend()
+---
+"▾ w                │ a.rs x                                                     "
+"  ▸ src            │  1 src/a.rs                                                "
+"    local-only.txt │                                                            "
+"SSH: bob@devbox  x │                                                            "
+"▾ w                │                                                            "
+"  ▾ src            │                                                            "
+"      b.rs         │                                                            "
+"    server-only.txt│                                                            "
+"SSH: alice@buil… x │                                                            "
+"  offline · Enter  │                                                            "
+"✗ old-re… (missing)│                                                            "
+"                   │                                                            "
+"                   │                                                            "
+"                   │                                                            "
+"                   │                                                            "
+"                   │                                                            "
+"                   │                                                            "
+"                   │                                                            "
+"                   │                                                            "
+"                   │                                                            "
+"                   │                                                            "
+"                   │                                                            "
+"                   │                                                            "
+" READ src/a.rs · Ln 1, Col 1 · LF · UTF-8                                       "

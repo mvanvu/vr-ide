@@ -192,15 +192,17 @@ pub fn request_with(app: &mut App, exe: io::Result<PathBuf>) {
             return;
         }
     };
-    // A remote window keeps no terminal (its restore lists the workspace to reconnect to).
-    let (commands, skipped) = if app.is_remote() {
+    let mut s = session::snapshot_for_reload(app);
+    // A command goes with a terminal the snapshot keeps, by its index there: only LOCAL tabs
+    // ([`foreground_command`]); a window whose snapshot keeps none (a remote window lists only
+    // the workspace to reconnect to) records none.
+    let (commands, skipped) = if s.terminal.folders.is_empty() {
         (Vec::new(), 0)
     } else {
         capture_commands(app)
     };
     let pid = std::process::id();
     let file = state.join(session::reload_file_name(pid));
-    let mut s = session::snapshot_for_reload(app);
     let count = commands.len();
     s.reload = Some(ReloadSection {
         keep_session: session::keeps(app),
@@ -258,7 +260,10 @@ pub enum Foreground {
 
 /// What runs in the foreground of `tab` (see [`Foreground`]).
 pub fn foreground_command(tab: &TermTab) -> Foreground {
-    if tab.is_remote() || tab.ssh.is_some() || tab.connect_login.is_some() || !tab.running() {
+    // Only a program of this machine is read and run again: a tab on any SSH place has a
+    // server pid.
+    let local = tab.place().is_local();
+    if !local || tab.ssh.is_some() || tab.connect_login.is_some() || !tab.running() {
         return Foreground::Idle;
     }
     let (Some(shell), Some(pgid)) = (tab.pid(), tab.foreground_pgid()) else {

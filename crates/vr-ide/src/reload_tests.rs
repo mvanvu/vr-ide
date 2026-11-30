@@ -566,6 +566,72 @@ fn reload_of_a_remote_window_lists_its_workspace_to_reconnect() {
     );
 }
 
+/// S5 reload per place: a tab on an SSH place has a server pid, so its program is never read
+/// nor run again; a LOCAL tab beside it still re-runs its command in its own tab.
+#[test]
+fn reload_records_only_commands_of_local_tabs() {
+    let mut f = fx();
+    first_terminal(&mut f.app);
+    start_job(&mut f.app, "sleep 30", "sleep", 1);
+    f.app.run_command("terminal.new", CmdArgs::None);
+    wait_idle(&f.app);
+    start_job(&mut f.app, "sleep 31", "sleep", 1);
+    assert!(matches!(
+        reload::foreground_command(&f.app.terminal.tabs[1]),
+        Foreground::Recorded(_)
+    ));
+    // The same tab as a server PTY of an SSH place.
+    f.app.terminal.tabs[1].set_remote();
+    assert_eq!(
+        reload::foreground_command(&f.app.terminal.tabs[1]),
+        Foreground::Idle,
+        "a server pid is never read"
+    );
+    reload::request_with(&mut f.app, Ok(f.exe.clone()));
+    let plan = f.app.reload.clone().expect("a plan");
+    assert_eq!(
+        (plan.commands, plan.skipped),
+        (1, 0),
+        "only the LOCAL sleep"
+    );
+    crate::commands::terminal::shutdown(&mut f.app);
+    let mut app = reloaded_app(&f.state, plan.pid);
+    assert_eq!(app.terminal.tabs.len(), 1, "the server tab is not kept");
+    wait_tab(&app, 0, "sleep typed into the LOCAL tab", |s| {
+        s.contains("sleep 30")
+    });
+    crate::commands::terminal::shutdown(&mut app);
+}
+
+/// A remote window keeps no terminal in its snapshot, so its reload records no command, not
+/// even of a LOCAL tab left from before the window turned remote.
+#[test]
+fn reload_of_a_remote_window_records_no_terminal_command() {
+    let mut f = fx();
+    first_terminal(&mut f.app);
+    start_job(&mut f.app, "sleep 30", "sleep", 1);
+    let install = tempfile::tempdir().unwrap();
+    let (remote, _handle) = vr_remote::testkit::remote(install.path());
+    let fs = vr_remote::fs::RemoteFs::new(remote.clone());
+    f.app
+        .become_remote(crate::place::RemotePlace::new(
+            remote,
+            std::sync::Arc::new(fs),
+        ))
+        .expect("a local window turns remote");
+    assert!(matches!(
+        reload::foreground_command(&f.app.terminal.tabs[0]),
+        Foreground::Recorded(_)
+    ));
+    reload::request_with(&mut f.app, Ok(f.exe.clone()));
+    let plan = f.app.reload.clone().expect("a plan");
+    assert_eq!((plan.commands, plan.skipped), (0, 0), "{:?}", texts(&f.app));
+    let s: Session = toml::from_str(&std::fs::read_to_string(&plan.file).unwrap()).unwrap();
+    assert!(s.terminal.folders.is_empty());
+    assert!(s.reload.expect("a reload section").commands.is_empty());
+    crate::commands::terminal::shutdown(&mut f.app);
+}
+
 #[test]
 fn reload_file_that_is_a_link_or_writable_by_others_is_refused_and_removed() {
     let f = fx();
