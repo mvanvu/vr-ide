@@ -262,8 +262,8 @@ fn tool_path_puts_the_login_shell_first_and_drops_relative_entries() {
     });
 }
 
-/// The probe runs the shell as a login, interactive shell (where `~/.bashrc` adds its folders),
-/// in the home folder, and takes the `PATH` printed between its markers: what the rc files print
+/// The probe runs the shell as an interactive shell and as a login, interactive shell, in the
+/// home folder, and takes the `PATH` printed between its markers: what the rc files print
 /// around it is ignored.
 #[test]
 fn login_shell_path_is_read_between_markers() {
@@ -275,9 +275,9 @@ fn login_shell_path_is_read_between_markers() {
             dir.path(),
             "fake-shell",
             &format!(
-                "#!/bin/sh\necho \"args:$1 $2 $3\" > '{out}/args'\npwd > '{out}/cwd'\n\
+                "#!/bin/sh\nprintf 'args:%s %s\\n' \"$1\" \"$2\" >> '{out}/args'\npwd > '{out}/cwd'\n\
          echo 'Welcome banner from the rc file'\n\
-         PATH=/opt/a5-login/bin:/usr/bin:/bin; export PATH\neval \"$4\"\necho trailing noise\n",
+         PATH=/opt/a5-login/bin:/usr/bin:/bin; export PATH\nfor a; do s=$a; done; eval \"$s\"\necho trailing noise\n",
             ),
         );
         let got = login_shell_path(&shell, Some(dir.path()), Duration::from_secs(5));
@@ -285,8 +285,11 @@ fn login_shell_path_is_read_between_markers() {
             got.as_deref().ok(),
             Some(OsStr::new("/opt/a5-login/bin:/usr/bin:/bin"))
         );
+        // Both ways a terminal starts the shell: interactive, and login.
         let args = std::fs::read_to_string(dir.path().join("args")).unwrap();
-        assert_eq!(args.trim(), "args:-l -i -c");
+        let mut args: Vec<&str> = args.lines().collect();
+        args.sort();
+        assert_eq!(args, ["args:-i -c", "args:-l -i"]);
         let cwd = std::fs::read_to_string(dir.path().join("cwd")).unwrap();
         assert_eq!(
             Path::new(cwd.trim()).canonicalize().unwrap(),
@@ -339,6 +342,39 @@ fn a_hung_login_shell_times_out_and_is_killed() {
     });
 }
 
+/// A `~/.bash_profile` that never reads `~/.bashrc`: the login shell lacks the folders only the
+/// interactive shell adds (`~/.local/bin`, nvm), which a new terminal has. Both are taken, the
+/// interactive shell's first; one that gives nothing does not lose the other's.
+#[test]
+fn the_interactive_shells_folders_are_kept_when_the_login_shell_skips_bashrc() {
+    bounded(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let shell = script(
+            dir.path(),
+            "profile-shell",
+            "#!/bin/sh\nif [ \"$1\" = -l ]; then PATH=/opt/a5-cargo/bin:/usr/bin; \
+             else PATH=/opt/a5-local/bin:/usr/bin; fi; export PATH\n\
+             for a; do s=$a; done; eval \"$s\"\n",
+        );
+        let got = login_shell_path(&shell, Some(dir.path()), Duration::from_secs(5));
+        assert_eq!(
+            got.as_deref().ok(),
+            Some(OsStr::new("/opt/a5-local/bin:/usr/bin:/opt/a5-cargo/bin"))
+        );
+        let login_only = script(
+            dir.path(),
+            "login-only-shell",
+            "#!/bin/sh\n[ \"$1\" = -l ] || exit 0\nPATH=/opt/a5-cargo/bin:/usr/bin:/bin; export PATH\n\
+             for a; do s=$a; done; eval \"$s\"\n",
+        );
+        let got = login_shell_path(&login_only, Some(dir.path()), Duration::from_secs(5));
+        assert_eq!(
+            got.as_deref().ok(),
+            Some(OsStr::new("/opt/a5-cargo/bin:/usr/bin:/bin"))
+        );
+    });
+}
+
 /// An rc file that prints a banner without a newline does not hide the start marker.
 #[test]
 fn a_banner_without_a_newline_does_not_hide_the_path() {
@@ -347,7 +383,7 @@ fn a_banner_without_a_newline_does_not_hide_the_path() {
         let shell = script(
             dir.path(),
             "banner-shell",
-            "#!/bin/sh\nprintf 'Welcome'\nPATH=/opt/a5-banner/bin:/usr/bin; export PATH\neval \"$4\"\n",
+            "#!/bin/sh\nprintf 'Welcome'\nPATH=/opt/a5-banner/bin:/usr/bin; export PATH\nfor a; do s=$a; done; eval \"$s\"\n",
         );
         let got = login_shell_path(&shell, Some(dir.path()), Duration::from_secs(5));
         assert_eq!(
@@ -364,7 +400,7 @@ fn recording_shell(dir: &Path, name: &str, path: &str, delay: &str) -> PathBuf {
         dir,
         name,
         &format!(
-            "#!/bin/sh\ntouch '{}'\nsleep {delay}\nPATH={path}:/usr/bin:/bin; export PATH\neval \"$4\"\n",
+            "#!/bin/sh\ntouch '{}'\nsleep {delay}\nPATH={path}:/usr/bin:/bin; export PATH\nfor a; do s=$a; done; eval \"$s\"\n",
             ran.display()
         ),
     )

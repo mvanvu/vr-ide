@@ -100,14 +100,44 @@ const PATH_END: &str = "__VR_IDE_PATH_END__";
 /// Most output the probe reads from the shell.
 const PROBE_OUTPUT_MAX: u64 = 256 * 1024;
 
-/// The `PATH` the user's login shell sets up: `shell -l -i -c` (interactive, because the usual
+/// The `PATH` a new terminal of the user gets: the shell run both ways a terminal may start it,
+/// `shell -i -c` (an interactive shell, what most Linux terminals open: it reads `~/.bashrc`)
+/// and `shell -l -i -c` (a login shell: `~/.profile`, or `~/.bash_profile` instead when that
+/// exists, which then often never reads `~/.bashrc`), at the same time. The interactive shell's
+/// entries come first, then the login shell's it lacks. Either one alone is enough; the error,
+/// when both give nothing, is the login shell's.
+pub(crate) fn login_shell_path(
+    shell: &Path,
+    home: Option<&Path>,
+    timeout: std::time::Duration,
+) -> Result<std::ffi::OsString, String> {
+    let interactive = {
+        let (shell, home) = (shell.to_path_buf(), home.map(Path::to_path_buf));
+        std::thread::Builder::new()
+            .name("vr-login-path-i".into())
+            .spawn(move || shell_path(&shell, &["-i", "-c"], home.as_deref(), timeout))
+    };
+    let login = shell_path(shell, &["-l", "-i", "-c"], home, timeout);
+    let interactive = match interactive {
+        Ok(h) => h.join().unwrap_or_else(|_| Err("the probe failed".into())),
+        Err(e) => Err(e.to_string()),
+    };
+    match (interactive, login) {
+        (Ok(i), Ok(l)) => Ok(super::spawn::tool_path(Some(&i), Some(&l)).unwrap_or(i)),
+        (Ok(p), Err(_)) | (Err(_), Ok(p)) => Ok(p),
+        (Err(_), Err(e)) => Err(e),
+    }
+}
+
+/// One probe of [`login_shell_path`]: `shell <args> <script>` (interactive, because the usual
 /// `~/.bashrc` returns early otherwise and that is where folders such as nvm's are added), run in
 /// `home` with no input, in a session of its own and without vr-ide's own variables. Nothing is
 /// changed; the rc files only run as they do in a new terminal. The error says why there is no
 /// `PATH`: the shell did not start, printed none, or did not answer within `timeout` (then its
 /// whole process group is killed).
-pub(crate) fn login_shell_path(
+fn shell_path(
     shell: &Path,
+    args: &[&str],
     home: Option<&Path>,
     timeout: std::time::Duration,
 ) -> Result<std::ffi::OsString, String> {
@@ -119,7 +149,8 @@ pub(crate) fn login_shell_path(
     let script =
         format!("printf '\\n%s\\n' {PATH_START}; printenv PATH; printf '%s\\n' {PATH_END}");
     let mut cmd = Command::new(shell);
-    cmd.args(["-l", "-i", "-c", &script])
+    cmd.args(args)
+        .arg(&script)
         .current_dir(home.unwrap_or(Path::new("/")))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
