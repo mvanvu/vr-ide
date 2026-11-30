@@ -303,6 +303,31 @@ pub struct PluginSource {
     inner: Arc<Inner>,
 }
 
+/// The checked plugin clone with only its history, tree and blob reads: a holder cannot fetch,
+/// move the branch or release kept tips outside [`PluginSource`]'s lock and throttle.
+pub(crate) struct PluginReader(PluginRepo);
+
+impl PluginReader {
+    /// Whether `commit` is on the accepted history (the branch, its ancestors, kept tips).
+    pub(crate) fn on_branch(&self, commit: &Oid) -> Result<bool, PluginError> {
+        Ok(self.0.on_branch(commit)?)
+    }
+
+    /// Every file of `commit` (`git ls-tree -r`); a symlink or submodule refuses the tree.
+    pub(crate) fn tree(&self, commit: &Oid) -> Result<Vec<TreeEntry>, PluginError> {
+        Ok(self.0.tree(commit)?)
+    }
+
+    /// The bytes of each blob, in order, at most `max_total` in all.
+    pub(crate) fn blobs(
+        &self,
+        oids: &[Oid],
+        max_total: usize,
+    ) -> Result<Vec<Vec<u8>>, PluginError> {
+        Ok(self.0.blobs(oids, max_total)?)
+    }
+}
+
 struct Inner {
     cfg: SourceConfig,
     url: PluginUrl,
@@ -463,6 +488,20 @@ impl PluginSource {
         let released = self.inner.reader()?.release_unpinned(keep)?;
         drop(lock);
         Ok(released)
+    }
+
+    /// A read-only view of the clone after the folder, owner and source checks, for reading a
+    /// pinned commit's tree and blobs (the monitor's D2 base, `orch::mon_validate::d2_base`).
+    /// Fetch, advance and release stay behind the src lock in this type. Blocking (local git):
+    /// call it off the UI thread.
+    pub(crate) fn reader(&self) -> Result<PluginReader, PluginError> {
+        self.inner.reader().map(PluginReader)
+    }
+
+    /// The full clone, for tests that move the branch the way a fetch would.
+    #[cfg(test)]
+    pub(crate) fn repo_for_test(&self) -> Result<PluginRepo, PluginError> {
+        self.inner.reader()
     }
 
     /// The notices gathered since the last call (fetch results arrive here).
