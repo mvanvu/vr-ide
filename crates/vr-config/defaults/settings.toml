@@ -86,6 +86,17 @@ language = "en"
 install_dir = "~/.vr-ide-server"
 helper_download = true
 
+# The ai-dev-team plugin every local Claude session loads (vr-ide keeps a clone and read-only
+# snapshots of it under its state folder).
+#   plugin_repo    https:// address (no credentials) or an absolute local path for plugin work
+#   plugin_branch  the branch followed, fast-forward only
+#   plugin_work    vr-ide's working clone for approved monitor proposals; "" = <state>/team/work,
+#                  else an absolute path
+[team]
+plugin_repo = "https://github.com/mvanvu/ai-dev-team"
+plugin_branch = "master"
+plugin_work = ""
+
 # AI agent CLIs of the AI panel (f12, ctrl+f12, /ai <tool>); only the ones found on PATH are
 # offered. A user file that sets ai_tools replaces this whole list.
 #   command        a bare name looked up in the absolute PATH entries, or an absolute path;

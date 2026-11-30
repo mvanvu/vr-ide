@@ -80,6 +80,32 @@ const FIXED_CONFIG: &[(&str, &str)] = &[
     ("i18n.logOutputEncoding", "UTF-8"),
 ];
 
+/// Config added for the plugin source calls only ([`Runner::git_plugin`]): no hooks, no
+/// credential helper (the empty value clears the list), no automatic gc or maintenance (a
+/// snapshot export reads objects without the fetch lock), no submodules, checked objects.
+pub(crate) const PLUGIN_CONFIG: &[(&str, &str)] = &[
+    ("core.hooksPath", "/dev/null"),
+    ("credential.helper", ""),
+    ("core.askPass", ""),
+    ("gc.auto", "0"),
+    ("maintenance.auto", "false"),
+    ("fetch.recurseSubmodules", "false"),
+    ("submodule.recurse", "false"),
+    ("transfer.fsckObjects", "true"),
+    ("fetch.writeCommitGraph", "false"),
+];
+
+/// One plugin source spawn ([`Runner::git_plugin`]).
+pub(crate) struct PluginCall<'a> {
+    pub cwd: &'a Path,
+    pub git_dir: Option<&'a Path>,
+    /// The one transport allowed for this call: `https`, `file`, or `none` for local reads.
+    pub protocol: &'a str,
+    pub args: &'a [&'a OsStr],
+    pub stdin: Option<&'a [u8]>,
+    pub timeout: Duration,
+}
+
 const STDERR_CAP: usize = 64 << 10;
 
 /// How long the pipe readers may take after the child exited.
@@ -159,6 +185,47 @@ impl Runner {
             timeout: self.opts.timeout,
         };
         self.spawn(cmd, &name, &vars, call)
+    }
+
+    /// Run git for the plugin source (P4-1) and nothing else: the user's global and system git
+    /// config are not read (`GIT_CONFIG_GLOBAL=/dev/null`, `GIT_CONFIG_NOSYSTEM=1`), so no
+    /// `insteadOf`, credential helper or proxy rule of theirs applies; [`PLUGIN_CONFIG`] is
+    /// forced on top of [`FIXED_CONFIG`]; `GIT_ALLOW_PROTOCOL` is `protocol` (`https` or
+    /// `file`) for this call only, while every other call keeps `none`. `git_dir` pins the
+    /// repository (no discovery from `cwd`).
+    pub fn git_plugin(&self, call: PluginCall<'_>) -> Result<Output> {
+        let mut cmd = Command::new(&self.exe);
+        let config: Vec<(&str, &str)> = FIXED_CONFIG
+            .iter()
+            .chain(PLUGIN_CONFIG.iter())
+            .copied()
+            .collect();
+        let mut vars: Vec<(OsString, OsString)> =
+            vec![("GIT_CONFIG_COUNT".into(), config.len().to_string().into())];
+        for (i, (k, v)) in config.iter().enumerate() {
+            vars.push((format!("GIT_CONFIG_KEY_{i}").into(), (*k).into()));
+            vars.push((format!("GIT_CONFIG_VALUE_{i}").into(), (*v).into()));
+        }
+        vars.push(("GIT_CONFIG_GLOBAL".into(), "/dev/null".into()));
+        vars.push(("GIT_CONFIG_NOSYSTEM".into(), "1".into()));
+        vars.push(("GIT_ALLOW_PROTOCOL".into(), call.protocol.into()));
+        if let Some(dir) = call.git_dir {
+            vars.push(("GIT_DIR".into(), dir.into()));
+        }
+        cmd.arg("--no-pager").arg("--literal-pathspecs");
+        cmd.args(call.args);
+        let name = call
+            .args
+            .first()
+            .map(|a| a.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let inner = Call {
+            cwd: call.cwd,
+            args: call.args,
+            stdin: call.stdin,
+            timeout: call.timeout,
+        };
+        self.spawn(cmd, &name, &vars, inner)
     }
 
     /// Run a non-git program (the signing probe) with the same environment and limits.
@@ -402,6 +469,16 @@ mod tests {
         assert!(has("protocol.allow", "never"));
         assert!(!FIXED_CONFIG.iter().any(|(k, _)| *k == "core.hooksPath"));
         assert!(!FIXED_CONFIG.iter().any(|(k, _)| k.starts_with("filter.")));
+    }
+
+    #[test]
+    fn plugin_config_clears_helpers_and_hooks_and_keeps_protocol_never_elsewhere() {
+        let has = |k: &str, v: &str| PLUGIN_CONFIG.iter().any(|&(a, b)| a == k && b == v);
+        assert!(has("credential.helper", ""));
+        assert!(has("core.hooksPath", "/dev/null"));
+        assert!(has("gc.auto", "0"));
+        assert!(!PLUGIN_CONFIG.iter().any(|(k, _)| k.starts_with("protocol")));
+        assert!(FIXED_CONFIG.contains(&("protocol.allow", "never")));
     }
 
     #[test]
