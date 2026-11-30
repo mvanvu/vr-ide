@@ -19,6 +19,7 @@ pub mod login;
 pub mod picker;
 #[cfg(test)]
 pub(crate) mod plugin_fixture;
+pub mod plugin_installs;
 pub mod plugin_src;
 pub mod remote;
 pub mod restore;
@@ -336,6 +337,12 @@ pub struct AiPanel {
     pub(crate) usage_swept: bool,
     /// The "usage not available" notice was shown (once per run).
     pub(crate) usage_warned: bool,
+    /// Accounts whose installed ai-dev-team could not be checked and got the notice (D118-6,
+    /// once per account per window).
+    pub(crate) plugin_install_warned: std::collections::BTreeSet<String>,
+    /// vr-ide itself runs with a usable `CLAUDE_CONFIG_DIR` (set by [`history::configure`]): the
+    /// default account's folder is that, so a command for it names it.
+    pub(crate) claude_config_env: bool,
     /// `tool@account` whose "history not shared" warning was shown (once per account per run:
     /// every start and switch attempt on it would repeat it).
     pub(crate) history_warned: std::collections::BTreeSet<String>,
@@ -414,6 +421,8 @@ impl AiPanel {
             usage_exe: None,
             usage_swept: false,
             usage_warned: false,
+            plugin_install_warned: Default::default(),
+            claude_config_env: false,
             history_warned: Default::default(),
             state_writes: Default::default(),
             usage_reads: 0,
@@ -1116,8 +1125,11 @@ fn start_run(
             Err(why) => team_start::prose_notice(app, &why),
         }
     }
+    // D118-6, AC-T9: the account's own ai-dev-team installs, turned off in the settings file
+    // (read-only scan, on every start: a switch is a start on the new account).
+    let plugins_off = plugin_installs::for_session(app, tool, account, kind);
     // SEC-22, SEC-32: two argv elements, before the tool's own arguments.
-    let usage_files = usage_files(app, tool, grant.is_some());
+    let usage_files = usage_files(app, tool, grant.is_some(), &plugins_off);
     if grant.is_some() && usage_files.is_none() {
         // Without the settings file the allow-list is missing: all three or none.
         team_start::retire(app, grant.take());
@@ -1229,16 +1241,25 @@ fn pin_workers(app: &mut App, token: &crate::orch::mcp::Token, kind: spawn::Kind
 /// (AC-8, SEC-32) its conversation id through the notify helper; the first one of a run sweeps
 /// what ended windows left. A path the helper cannot be named by gives one notice per run and a
 /// start without it.
-fn usage_files(app: &mut App, tool: &AiTool, leader: bool) -> Option<usage::SessionFiles> {
-    type Prepare = fn(&Path, &Path) -> Result<usage::SessionFiles, &'static str>;
-    let prepare: Prepare = match tool.name.as_str() {
-        // P2-9, SEC-O9: a native leader's settings allow only the team server's tools.
-        "claude" if leader => {
-            |s: &Path, e: &Path| usage::prepare_leader(s, e, &[spawn::TEAM_ALLOW])
-        }
-        "claude" => usage::prepare,
-        "codex" => usage::prepare_codex,
+fn usage_files(
+    app: &mut App,
+    tool: &AiTool,
+    leader: bool,
+    plugins_off: &[String],
+) -> Option<usage::SessionFiles> {
+    // P2-9, SEC-O9: a native leader's settings allow only the team server's tools.
+    let allow: &[&str] = if leader { &[spawn::TEAM_ALLOW] } else { &[] };
+    let claude = match tool.name.as_str() {
+        "claude" => true,
+        "codex" => false,
         _ => return None,
+    };
+    let prepare = |s: &Path, e: &Path| {
+        if claude {
+            usage::prepare_claude(s, e, allow, plugins_off)
+        } else {
+            usage::prepare_codex(s, e)
+        }
     };
     let state = app.ai.state_dir.clone()?;
     if !app.ai.usage_swept {

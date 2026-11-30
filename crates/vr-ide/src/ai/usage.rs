@@ -980,24 +980,44 @@ enum Channel {
 /// in it naming `exe` as the statusLine helper. `exe` must be an absolute, existing regular
 /// file, not one replaced since start (` (deleted)`).
 pub fn prepare(state: &Path, exe: &Path) -> Result<SessionFiles, &'static str> {
-    prepare_channel(state, exe, Channel::StatusLine, &[])
+    prepare_claude(state, exe, &[], &[])
 }
 
-/// [`prepare`] for a team leader with the native tools (P2-9, SEC-O9): the same settings file
-/// also allows exactly `allow` (`permissions.allow`), written by code, never from settings.
-pub fn prepare_leader(
+/// [`prepare`] for a claude session, the one settings file vr-ide writes for it:
+/// - a team leader with the native tools (P2-9, SEC-O9) also allows exactly `allow`
+///   (`permissions.allow`), written by code, never from settings;
+/// - `plugins_off` (D118-6, AC-T9): the account's own ai-dev-team installs
+///   (`ai-dev-team@<marketplace>`), each written `false` in `enabledPlugins` so only vr-ide's
+///   `--plugin-dir` copy loads. A key of another shape is left out: one invalid value makes
+///   claude ignore the whole file (P4-S1 (b)).
+pub fn prepare_claude(
     state: &Path,
     exe: &Path,
     allow: &[&str],
+    plugins_off: &[String],
 ) -> Result<SessionFiles, &'static str> {
-    prepare_channel(state, exe, Channel::StatusLine, allow)
+    prepare_channel(state, exe, Channel::StatusLine, allow, plugins_off)
 }
 
 /// SEC-32: the files of a codex session and `-c notify=["<exe>","--ai-codex-notify","<report>"]`,
 /// the TOML array written by the serializer; the paths follow the rules of [`prepare`]. This
 /// replaces the user's own `notify` setting for that run.
 pub fn prepare_codex(state: &Path, exe: &Path) -> Result<SessionFiles, &'static str> {
-    prepare_channel(state, exe, Channel::Notify, &[])
+    prepare_channel(state, exe, Channel::Notify, &[], &[])
+}
+
+/// `enabledPlugins` with `false` for each of `keys` that is `ai-dev-team@<marketplace>`.
+fn plugins_off_value(keys: &[String]) -> Option<Value> {
+    let prefix = format!("{}@", super::spawn::PLUGIN_NAME);
+    let off: Map<String, Value> = keys
+        .iter()
+        .filter(|k| {
+            k.strip_prefix(&prefix)
+                .is_some_and(super::plugin_installs::usable_marketplace)
+        })
+        .map(|k| (k.clone(), Value::Bool(false)))
+        .collect();
+    (!off.is_empty()).then_some(Value::Object(off))
 }
 
 fn prepare_channel(
@@ -1005,6 +1025,7 @@ fn prepare_channel(
     exe: &Path,
     channel: Channel,
     allow: &[&str],
+    plugins_off: &[String],
 ) -> Result<SessionFiles, &'static str> {
     let exe_text = command_path(exe)?;
     if exe_text.ends_with(" (deleted)") || !std::fs::metadata(exe).is_ok_and(|m| m.is_file()) {
@@ -1038,6 +1059,9 @@ fn prepare_channel(
             let mut body = json!({ "statusLine": { "type": "command", "command": command } });
             if !allow.is_empty() {
                 body["permissions"] = json!({ "allow": allow });
+            }
+            if let Some(off) = plugins_off_value(plugins_off) {
+                body["enabledPlugins"] = off;
             }
             let args = vec![OsString::from("--settings"), settings.clone().into()];
             (body, args)
