@@ -640,6 +640,15 @@ impl McpServer {
         true
     }
 
+    /// The session key of `token` (what [`CallCtx::session`] carries for its connections);
+    /// None once it was revoked or never issued.
+    pub fn key_of(&self, token: &Token) -> Option<usize> {
+        lock(&self.shared.grants)
+            .iter()
+            .find(|g| g.token.same(token))
+            .map(|g| g.key)
+    }
+
     /// Ends the session: new connections with `token` are refused and its open connections are
     /// closed now.
     pub fn revoke(&self, token: &Token) {

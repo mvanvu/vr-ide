@@ -132,6 +132,7 @@ fn worker_env(
         claude,
         vr_ide,
         state_dir: paths.state_dir.clone(),
+        run: Default::default(),
         run_dir: paths.run_dir.clone(),
         // Filtered by `worker::child_env` at every spawn; an inherited account variable never
         // reaches a worker started without that account (SEC-38, as ai/mod.rs does for
@@ -312,6 +313,7 @@ impl Orchestrator {
         cfg.on_end = Some(Arc::new(move |key: &str| {
             if let Some(env) = weak.upgrade() {
                 env.asks().drop_session(key);
+                env.drop_pin(key);
             }
         }));
         let server = match McpServer::start(cfg) {
@@ -355,6 +357,26 @@ impl Orchestrator {
         o.events = Some(rx);
         o.tools = Some(env);
         o
+    }
+
+    /// The native leader of `token` was bound (P4-2a): the workers it starts use `run`'s
+    /// pinned snapshot; another leader's workers keep their own run. False when the token is
+    /// unknown (revoked) or the tools are off.
+    pub fn pin_run(&self, token: &super::mcp::Token, run: worker::PinnedRun) -> bool {
+        let (Some(t), Some(s)) = (&self.tools, &self.server) else {
+            return false;
+        };
+        let Some(key) = s.key_of(token) else {
+            return false;
+        };
+        t.pin_run(key, run);
+        true
+    }
+
+    /// The pinned run of the leader of `token`, while its session lasts.
+    pub fn pinned_run(&self, token: &super::mcp::Token) -> Option<worker::PinnedRun> {
+        let key = self.server.as_ref()?.key_of(token)?;
+        self.tools.as_ref()?.pinned_run(key)
     }
 
     /// Puts the team on `cfg` and `current` (tests only: a state dir of their own, a named
@@ -1934,6 +1956,7 @@ mod tests {
             claude,
             vr_ide: std::env::current_exe().unwrap(),
             state_dir: base.join("state"),
+            run: Default::default(),
             run_dir: run.clone(),
             base_env: [
                 ("PATH", "/usr/bin:/bin".to_owned()),
@@ -1961,6 +1984,11 @@ mod tests {
 
         let token = server.issue(mcp::Role::Leader).unwrap();
         assert!(server.bind_root(&token, std::process::id()));
+        // P4-2a: this leader's team run is pinned (as start_run does once it is bound).
+        env.pin_run(
+            server.key_of(&token).unwrap(),
+            crate::ai::plugin_fixture::pinned(&base.join("state")),
+        );
         let mut c = Client::connect(server.socket_path(), &token);
         let (err, text) = c.call(
             "spawn_agent",
@@ -2129,6 +2157,7 @@ while IFS= read -r l; do :; done
             claude,
             vr_ide: std::env::current_exe().unwrap(),
             state_dir: state.clone(),
+            run: Default::default(),
             run_dir: e.paths.run_dir.clone(),
             base_env: [
                 ("PATH", "/usr/bin:/bin".to_owned()),
@@ -2155,6 +2184,11 @@ while IFS= read -r l; do :; done
 
         let token = server.issue(mcp::Role::Leader).unwrap();
         assert!(server.bind_root(&token, std::process::id()));
+        // P4-2a: this leader's team run is pinned (as start_run does once it is bound).
+        env.pin_run(
+            server.key_of(&token).unwrap(),
+            crate::ai::plugin_fixture::pinned(&state),
+        );
         let mut c = Client::connect(server.socket_path(), &token);
         let (err, text) = c.call(
             "spawn_agent",

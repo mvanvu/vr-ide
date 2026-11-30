@@ -422,6 +422,63 @@ fn remote_ai_lost_session_says_so_and_enter_waits_for_the_link() {
     assert_eq!(app.ai.sessions[0].tab.status(), TermStatus::ConnectionLost);
 }
 
+// ---- AC-T11 (P4-2a): no ai-dev-team snapshot for a session on a server -----------------------
+
+/// AC-T11: a window on a server (the old remote window; S8a rewrites this for the place model)
+/// has no plugin source even when the local one had one, so no claude start there waits for a
+/// snapshot or gets `--plugin-dir`: Enter on an exited server claude tab goes straight to the
+/// server's restart. (The start choke point's own drop of a plugin kind is a second guard no
+/// remote path reaches; `Kind::without_plugin` is covered in ai_team_tests.)
+#[test]
+fn remote_ai_sessions_get_no_plugin_dir() {
+    let (_d, root) = project();
+    let local = tempfile::tempdir().unwrap();
+    let state = local.path().canonicalize().unwrap().join("state");
+    std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700)
+        .create(&state)
+        .unwrap();
+    let (mut app, s) = remote_ai_app_after(&root, |app| {
+        app.ai.state_dir = Some(state.clone());
+        crate::ai::plugin_fixture::install(app, &state);
+        assert!(crate::ai::team_start::needs_check(app, "claude", false));
+    });
+    assert!(crate::ai::team_start::plugin_source(&mut app).is_none());
+    for team in [false, true] {
+        assert!(!crate::ai::team_start::needs_check(
+            &mut app, "claude", team
+        ));
+    }
+    fake_session(&mut app, &root, TermStatus::ConnectionLost);
+    s.handle.kill();
+    wait_until("the link down", || s.remote.state() != LinkState::Connected);
+    press(&mut app, KeyCode::Enter);
+    assert!(app.ai.team_start.is_empty(), "no snapshot check");
+    assert!(
+        notices(&app).contains("not connected to devbox"),
+        "the server's restart path: {}",
+        notices(&app)
+    );
+    // Start Team on the server, from the palette and as `/team`: the translated place notice,
+    // no snapshot check (review_P4-2a #5).
+    let want = crate::place::not_available(app.lang(), "The AI team");
+    app.notices.clear();
+    app.run_command("ai.start_team", crate::commands::CmdArgs::None);
+    assert!(app.ai.team_start.is_empty(), "no snapshot check");
+    assert!(notices(&app).contains(&want), "{}", notices(&app));
+    app.notices.clear();
+    crate::slash_tests::slash(&mut app, "/team");
+    press(&mut app, KeyCode::Enter);
+    assert!(app.ai.team_start.is_empty(), "no snapshot check");
+    let said = format!(
+        "{} {}",
+        notices(&app),
+        crate::slash_tests::error(&app).unwrap_or_default()
+    );
+    assert!(said.contains(&want), "{said}");
+    // Nothing was cloned or exported for the server session.
+    assert!(!state.join("team").exists());
+}
+
 // ---- AC-R5: `+ Add folder…` ---------------------------------------------------------------------
 
 /// With two server folders the picker asks for the folder; `+ Add folder…` opens the server's

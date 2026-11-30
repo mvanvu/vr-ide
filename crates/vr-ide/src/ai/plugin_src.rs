@@ -372,6 +372,12 @@ impl PluginSource {
         got
     }
 
+    /// The commit the branch is on now in the clone (no export, no fetch); None before the
+    /// first clone or when the clone is refused. Blocking (local git): off the UI thread.
+    pub fn current_commit(&self) -> Option<Oid> {
+        self.inner.reader().ok()?.head().ok()
+    }
+
     /// Starts a background clone or fetch when one is due (none running, the last one at
     /// least `fetch_every` ago) and returns at once; `true` when one started. vr-ide calls it
     /// at start and on a timer every [`FETCH_EVERY`], so a remote commit reaches the next

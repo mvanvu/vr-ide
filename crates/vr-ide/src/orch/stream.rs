@@ -7,7 +7,7 @@
 //! - `system`/`init`: `session_id`, `cwd`, `model`, `tools`, `permissionMode`,
 //!   `claude_code_version`, and `agents`, the agent types this session knows. The init event
 //!   names no main-thread agent: the agent check reads `agent` when a later claude adds one, and
-//!   otherwise requires the requested `vr-team:<role>` among `agents`. claude matches `--agent`
+//!   otherwise requires the requested `<plugin>:<role>` among `agents`. claude matches `--agent`
 //!   against exactly those types, so an agent missing there is the silent fallback to the
 //!   default agent that stream-json mode allows (review_P2-12a F1b).
 //! - `assistant` / `user`: `message.content` blocks (`text`, `thinking`, `tool_use`,
@@ -612,7 +612,7 @@ pub fn limit_of(ev: &Event) -> Option<LimitSignal> {
 
 // ---------------------------------------------------------------- agent check
 
-/// Whether the session runs as `want` (`vr-team:<role>`): the init event's `agent` when it
+/// Whether the session runs as `want` (`<plugin>:<role>`): the init event's `agent` when it
 /// names one, otherwise `want` among the agents the session knows (see the module doc).
 pub fn check_agent(init: &Init, want: &str) -> Result<(), String> {
     match &init.agent {
@@ -657,7 +657,7 @@ pub struct Tracker {
 }
 
 impl Tracker {
-    /// A run that must be agent `want_agent` (`vr-team:<role>`).
+    /// A run that must be agent `want_agent` (`<plugin>:<role>`).
     pub fn new(want_agent: &str) -> Tracker {
         Tracker {
             want_agent: want_agent.to_owned(),
@@ -759,7 +759,7 @@ pub(crate) mod tests {
     }
 
     fn run(name: &str) -> (Tracker, Vec<Signal>) {
-        let mut t = Tracker::new("vr-team:developer");
+        let mut t = Tracker::new("ai-dev-team:developer");
         let mut sig = Vec::new();
         for l in fixture(name).lines() {
             sig.extend(t.push_line(l));
@@ -777,7 +777,7 @@ pub(crate) mod tests {
         assert_eq!(i.model, "claude-opus-4-1-20250805");
         assert_eq!(i.permission_mode, "acceptEdits");
         assert_eq!(i.version, "2.1.332");
-        assert!(i.agents.contains(&"vr-team:developer".to_owned()));
+        assert!(i.agents.contains(&"ai-dev-team:developer".to_owned()));
         assert!(
             i.tools
                 .contains(&"mcp__vr-ide-team__report_done".to_owned())
@@ -1015,34 +1015,34 @@ pub(crate) mod tests {
         let (t, sig) = run("agent_fallback.jsonl");
         let why = t.mismatch.unwrap();
         assert!(
-            why.contains("did not load agent vr-team:developer"),
+            why.contains("did not load agent ai-dev-team:developer"),
             "{why}"
         );
         assert!(matches!(&sig[0], Signal::AgentMismatch(_)));
         // Once only, even when init repeats.
-        let mut t = Tracker::new("vr-team:developer");
+        let mut t = Tracker::new("ai-dev-team:developer");
         let line = fixture("agent_fallback.jsonl");
         let first = line.lines().next().unwrap();
         assert_eq!(t.push_line(first).len(), 1);
         assert!(t.push_line(first).is_empty());
         // A later claude naming the agent: that name decides.
         let mut i = Init {
-            agents: vec!["vr-team:developer".into()],
+            agents: vec!["ai-dev-team:developer".into()],
             agent: Some("general-purpose".into()),
             ..Init::default()
         };
-        assert!(check_agent(&i, "vr-team:developer").is_err());
-        i.agent = Some("vr-team:developer".into());
-        assert!(check_agent(&i, "vr-team:developer").is_ok());
+        assert!(check_agent(&i, "ai-dev-team:developer").is_err());
+        i.agent = Some("ai-dev-team:developer".into());
+        assert!(check_agent(&i, "ai-dev-team:developer").is_ok());
         // The reviewer is not the developer.
         let (t, _) = {
-            let mut t = Tracker::new("vr-team:reviewer");
+            let mut t = Tracker::new("ai-dev-team:reviewer");
             let s = t.push_line(first);
             (t, s)
         };
         assert!(t.mismatch.is_some());
         // Output before any init event cannot be checked: refused.
-        let mut t = Tracker::new("vr-team:developer");
+        let mut t = Tracker::new("ai-dev-team:developer");
         let sig = t.push_line(fixture("normal.jsonl").lines().nth(1).unwrap());
         assert!(matches!(&sig[0], Signal::AgentMismatch(w) if w.contains("before its init")));
     }
@@ -1074,7 +1074,7 @@ pub(crate) mod tests {
         };
         assert!(t.len() <= MAX_TEXT && t.chars().all(|c| c == 'é'));
         // The tracker keeps RECENT summaries whatever the run prints.
-        let mut tr = Tracker::new("vr-team:developer");
+        let mut tr = Tracker::new("ai-dev-team:developer");
         for _ in 0..500 {
             tr.push_line(&big);
         }

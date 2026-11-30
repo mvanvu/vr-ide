@@ -1639,6 +1639,7 @@ exit 0
             claude: root.join("bin/claude"),
             vr_ide: PathBuf::from("/opt/vr-ide/bin/vr-ide"),
             state_dir: root.join("vrstate"),
+            run: Default::default(),
             run_dir: root.join("run"),
             base_env,
             sessions: Arc::new(NoMcp(root.join("run/1.sock"))),
@@ -1706,7 +1707,7 @@ exit 0
                 },
                 spec: spec.clone(),
                 worker: w,
-                tracker: stream::Tracker::new(&format!("vr-team:{}", spec.agent.name())),
+                tracker: stream::Tracker::new(&spec.agent.agent_id()),
             });
             Ok(handle)
         }
@@ -1825,7 +1826,11 @@ exit 0
         .collect();
         let mut accts = TeamAccounts::new(f.cfg(), Some("a".into())).unwrap();
         let team = RealTeam {
-            env: test_env(base, root.clone()),
+            // P4-2a: task workers start only on their run's pinned snapshot.
+            env: WorkerEnv {
+                run: crate::ai::plugin_fixture::pinned_run(&root.join("vrstate")),
+                ..test_env(base, root.clone())
+            },
             runs: Mutex::new(Vec::new()),
             next: Mutex::new(0),
             log: Mutex::new(Vec::new()),

@@ -17,10 +17,13 @@ pub mod history;
 pub mod limits;
 pub mod login;
 pub mod picker;
+#[cfg(test)]
+pub(crate) mod plugin_fixture;
 pub mod plugin_src;
 pub mod remote;
 pub mod restore;
 pub mod review;
+pub mod run_record;
 pub mod spawn;
 pub mod switch;
 pub mod tab_menu;
@@ -181,6 +184,9 @@ pub struct AiSession {
     /// The native leader grant of the current team run (P2-9): its token and config file, in
     /// memory only (never in the session file); replaced and revoked on every new run.
     pub(crate) team_grant: Option<team_start::Grant>,
+    /// The run of a team tab (P4-2a): its record names the ai-dev-team commit every run of
+    /// this tab and every worker of it use. `None` for an ordinary tab.
+    pub(crate) run: Option<run_record::RunId>,
 }
 
 impl AiSession {
@@ -222,6 +228,7 @@ impl AiSession {
             team: false,
             restore_pos: None,
             team_grant: None,
+            run: None,
         }
     }
 
@@ -363,6 +370,8 @@ pub struct AiPanel {
     pub(crate) remote_tools: remote::Lookup,
     /// Hand-off files of the claude runs and each tab's auto-clear state (HU-0).
     pub(crate) auto_clear: auto_clear::Book,
+    /// The ai-dev-team source of this window and its timer (P4-2a).
+    pub(crate) plugin: team_start::PluginSlot,
 }
 
 /// What `+ Add folder…` starts once its folder is added.
@@ -417,6 +426,7 @@ impl AiPanel {
             restore_view: None,
             remote_tools: Default::default(),
             auto_clear: Default::default(),
+            plugin: Default::default(),
         }
     }
 
@@ -851,7 +861,30 @@ pub fn open_tool(app: &mut App, arg: &str) -> Result<(), String> {
         }
         return Ok(());
     }
-    spawn_session(app, &tool, account, StartMode::New, &folder, None)?;
+    open_new(app, &tool, account, StartMode::New, &folder)
+}
+
+/// A new tab of `tool` in place of the picker, made active. A local claude tab is started once
+/// its ai-dev-team snapshot is obtained off the UI thread ([`team_start::check`]); a second
+/// one meanwhile waits beside it (each opens its own tab). Any other start runs now.
+pub(crate) fn open_new(
+    app: &mut App,
+    tool: &AiTool,
+    account: Option<String>,
+    mode: StartMode,
+    root: &Path,
+) -> Result<(), String> {
+    if team_start::needs_check(app, &tool.name, false) {
+        let then = team_start::Then::New {
+            tool: tool.name.clone(),
+            account,
+            root: root.to_path_buf(),
+            mode,
+            team: false,
+        };
+        return team_start::check(app, then);
+    }
+    spawn_session(app, tool, account, mode, root, None)?;
     app.ai.picker = None;
     app.ai.active = app.ai.sessions.len() - 1;
     reveal(app);
@@ -1065,7 +1098,14 @@ fn start_run(
         }
     };
     let mut args: Vec<OsString> = words.into_iter().map(OsString::from).collect();
-    // SEC-T8, SEC-T10..12: `--plugin-dir <dir>` and the first prompt of a team session only.
+    // AC-T11: the snapshot is a local path; a window on a server never passes it.
+    let kind = if app.is_remote() {
+        kind.without_plugin()
+    } else {
+        kind
+    };
+    // SEC-T8, SEC-T10..12: `--plugin-dir <snapshot>` for a local claude session with one, and
+    // the first prompt of a new team conversation only.
     spawn::kind_args(&tool.name, kind, start, &mut args);
     // P2-9: a team leader gets the native tools only from the orchestrator of its repo (a new
     // token for every run); else it runs the prose path, with one notice.
@@ -1158,8 +1198,31 @@ fn start_run(
             team_start::prose_notice(app, &why);
             return start_run(app, tool, account, start, root, kind, false);
         }
+        let token = g.token().clone();
+        pin_workers(app, &token, kind);
     }
     Ok((t, program, output, usage_files, grant))
+}
+
+/// A native leader runs (P4-2a, spec Track T item 5): every worker this leader (its grant
+/// `token`) starts uses this run's pinned snapshot, named by the snapshot folder
+/// (`snap/<commit>`); another leader's workers keep their own run.
+fn pin_workers(app: &mut App, token: &crate::orch::mcp::Token, kind: spawn::Kind<'_>) {
+    let spawn::Kind::Team { plugin_dir } = kind else {
+        return;
+    };
+    let commit = plugin_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(|n| vr_git_write::Oid::new(n).ok());
+    let source = team_start::plugin_source(app);
+    let (Some(commit), Some(source), Some(o)) = (commit, source, app.orch.get()) else {
+        tracing::warn!("plugin: the leader's snapshot was not pinned for its workers");
+        return;
+    };
+    if !o.pin_run(token, crate::orch::worker::PinnedRun { source, commit }) {
+        tracing::warn!("plugin: the leader's session ended before its snapshot was pinned");
+    }
 }
 
 /// AC-3, SEC-22: claude with a state folder reports through the statusLine helper, codex
@@ -1323,15 +1386,9 @@ fn picker_enter(app: &mut App) {
         team_start::launch(app, account, folder);
         return;
     }
-    let started =
-        find_tool(app, &tool).and_then(|t| spawn_session(app, &t, account, mode, &folder, None));
-    match started {
-        Ok(()) => {
-            app.ai.picker = None;
-            app.ai.active = app.ai.sessions.len() - 1;
-            reveal(app);
-        }
-        Err(e) => app.error(format!("AI: {e}")),
+    let started = find_tool(app, &tool).and_then(|t| open_new(app, &t, account, mode, &folder));
+    if let Err(e) = started {
+        app.error(format!("AI: {e}"));
     }
 }
 
@@ -1494,21 +1551,17 @@ fn start_new_in(app: &mut App, tool: &str, account: Option<String>, root: &Path,
         team_start::launch(app, account, root.to_path_buf());
         return;
     }
-    let started = find_tool(app, tool)
-        .and_then(|t| spawn_session(app, &t, account, StartMode::New, root, None));
-    match started {
-        Ok(()) => {
-            app.ai.picker = None;
-            app.ai.active = app.ai.sessions.len() - 1;
-            reveal(app);
-        }
-        Err(e) => app.error(format!("AI: {e}")),
+    let started =
+        find_tool(app, tool).and_then(|t| open_new(app, &t, account, StartMode::New, root));
+    if let Err(e) = started {
+        app.error(format!("AI: {e}"));
     }
 }
 
 /// Enter on an exited session: its tool again in the same tab, with the continue arguments
-/// when the tool has them. A team tab checks the team's copy first, off the UI thread
-/// ([`team_start::check`]), and starts as a team run once it is checked ([`restart_team`]).
+/// when the tool has them. A local claude tab obtains its ai-dev-team snapshot first, off the
+/// UI thread ([`team_start::check`]): a team tab its run's pinned one, an ordinary tab the
+/// current one; it starts once that answered ([`restart_checked`]).
 fn restart(app: &mut App) {
     let i = app.ai.active;
     let Some(s) = app.ai.active_session_mut() else {
@@ -1518,14 +1571,16 @@ fn restart(app: &mut App) {
     if s.switch.busy() {
         return;
     }
-    let (team, serial) = (s.team, s.serial);
-    // An SSH workspace has no team copy: its tabs start again as plain sessions on the server.
-    if !team || app.is_remote() {
+    let (team, serial, tool) = (s.team, s.serial, s.tool.clone());
+    // An SSH workspace has no snapshot: its tabs start again as plain sessions on the server.
+    if !team_start::needs_check(app, &tool, team) {
         restart_in(app, i, spawn::Kind::Ordinary);
         return;
     }
     if team_start::waits_for(app, serial) {
-        app.info(app.t("team.already"));
+        if team {
+            app.info(app.t("team.already"));
+        }
         return;
     }
     if let Err(e) = team_start::check(app, team_start::Then::Restart { serial }) {
@@ -1533,15 +1588,26 @@ fn restart(app: &mut App) {
     }
 }
 
-/// The copy check for the Enter-restart of team tab `serial` answered: the tab starts again on
-/// that copy, or the check's one notice says why not. A tab that was closed, or got a run of
-/// its own meanwhile, is left as it is.
-pub(crate) fn restart_team(app: &mut App, serial: u64, dir: Result<&Path, String>) {
+/// The snapshot check for the Enter-restart of tab `serial` answered: the tab starts again on
+/// that snapshot (a team tab as a team run, an ordinary one with or without the plugin), or
+/// the check's one notice says why not. A tab that was closed, or got a run of its own
+/// meanwhile, is left as it is.
+pub(crate) fn restart_checked(
+    app: &mut App,
+    serial: u64,
+    ready: Result<team_start::Ready<'_>, String>,
+) {
     let Some(i) = app.ai.sessions.iter().position(|s| s.serial == serial) else {
         return;
     };
-    match dir {
-        Ok(dir) => restart_in(app, i, spawn::Kind::Team { plugin_dir: dir }),
+    match ready {
+        Ok(ready) => {
+            let team = app.ai.sessions[i].team;
+            if team && let Some(run) = ready.run {
+                app.ai.sessions[i].run = Some(run.clone());
+            }
+            restart_in(app, i, ready.kind(team));
+        }
         Err(e) => app.error(e),
     }
 }
@@ -1700,6 +1766,8 @@ pub fn close(app: &mut App, i: usize) {
     let mut s = p.sessions.remove(i);
     s.tab.close_later();
     let grant = s.team_grant.take();
+    // The team run ends with its tab: its record no longer keeps its snapshot.
+    let run = s.run.take();
     p.selection = None;
     p.captured = false;
     if let Some(picker) = &mut p.picker
@@ -1716,6 +1784,9 @@ pub fn close(app: &mut App, i: usize) {
         p.active = p.active.saturating_sub(1);
     }
     team_start::retire(app, grant);
+    if let Some(run) = run {
+        team_start::forget_run(app, run);
+    }
     app.dirty = true;
 }
 

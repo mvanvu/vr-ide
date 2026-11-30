@@ -113,6 +113,10 @@ const LOCAL_STATE: &[&str] = &[
     // P4-1: the ai-dev-team clone and snapshots under `<state>/team` (fd-based, the same root
     // checks as ai/team.rs); used only for local-place Claude sessions (D119-3, P4-2a).
     "ai/plugin_src.rs",
+    // P4-2a: team run records under `<state>/team/runs` (fd-based, the same root checks), and
+    // the test-only fixture origin next to a test's state folder.
+    "ai/run_record.rs",
+    "ai/plugin_fixture.rs",
     // HU-0: the hand-off files under `<state>/ai/handoff` (0700, owner-checked, opened without
     // following links). `tick` returns first in a remote window, the place table refuses
     // `ai.clear_context` there, and a server session gets no hand-off path.
