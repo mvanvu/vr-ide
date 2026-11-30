@@ -1312,9 +1312,15 @@ struct Placed {
     other: PathBuf,
     /// The server home the helper reported.
     home: PathBuf,
+    clip: crate::clipboard::MemoryClipboard,
 }
 
 fn placed() -> Placed {
+    placed_with(|_, _| {})
+}
+
+/// [`placed`], with `plant(local W, server W)` run before anything lists a folder.
+fn placed_with(plant: impl Fn(&Path, &Path)) -> Placed {
     let tmp = tempfile::tempdir().unwrap();
     let base = tmp.path().canonicalize().unwrap();
     let w = base.join("w");
@@ -1324,11 +1330,12 @@ fn placed() -> Placed {
         std::fs::create_dir_all(dir.join("src")).unwrap();
         std::fs::write(dir.join(names), "x\n").unwrap();
     }
+    plant(&w, &server);
     // A second local root: the last folder of a workspace is never removed, so a removal
     // that went to `W` would show.
     let other = base.join("other");
     std::fs::create_dir(&other).unwrap();
-    let (mut app, _) = test_app(&w);
+    let (mut app, clip) = test_app(&w);
     app.add_root(&other).unwrap();
     app.explorer.visible = true;
     crate::commands::explorer::ensure_loaded(&mut app);
@@ -1360,6 +1367,7 @@ fn placed() -> Placed {
         w,
         other: other.canonicalize().unwrap(),
         home,
+        clip,
     }
 }
 
@@ -1673,4 +1681,178 @@ fn old_remote_window_save_as_takes_tilde_and_base_from_the_server_home() {
     let want = app.tf("rconnect.tilde_user", &[("user", &"alice")]);
     assert_eq!(error(&app), Some(want));
     assert_eq!(input(&app), "/save-as ~alice/x");
+}
+
+// ---- Decoys (the same relative path on both sides, different contents) ----------------
+#[cfg(test)]
+mod same_path_decoys {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    /// Same relative paths on this disk and on the server, with different contents. `dec` is a
+    /// file here and a folder there, so a completion shows which side it listed.
+    fn plant(local: &Path, server: &Path) {
+        for (d, tag) in [(local, "LOCAL"), (server, "SERVER")] {
+            std::fs::write(d.join("dup.txt"), format!("{tag}-DUP\n")).unwrap();
+            std::fs::write(d.join("src/deep.txt"), format!("{tag}-DEEP\n")).unwrap();
+        }
+        std::fs::write(local.join("dec"), "L\n").unwrap();
+        std::fs::create_dir(server.join("dec")).unwrap();
+    }
+
+    fn decoyed() -> Placed {
+        placed_with(plant)
+    }
+
+    /// Every file under `dirs` with its content (a folder is a `<dir>` entry).
+    fn snap(dirs: &[&Path]) -> BTreeMap<PathBuf, String> {
+        fn walk(d: &Path, out: &mut BTreeMap<PathBuf, String>) {
+            for e in std::fs::read_dir(d).unwrap() {
+                let p = e.unwrap().path();
+                if p.is_dir() {
+                    out.insert(p.clone(), "<dir>".into());
+                    walk(&p, out);
+                } else {
+                    out.insert(p.clone(), std::fs::read_to_string(&p).unwrap());
+                }
+            }
+        }
+        let mut out = BTreeMap::new();
+        for d in dirs {
+            walk(d, &mut out);
+        }
+        out
+    }
+
+    fn open_dup_on_server(f: &mut Placed) {
+        let w = f.w.clone();
+        f.app.open_path(&w.join("dup.txt")).unwrap();
+        on_place(&mut f.app, f.ssh);
+    }
+
+    #[test]
+    fn rename_server_file_changes_no_disk_and_keeps_decoy_content() {
+        let mut f = decoyed();
+        let server = server_dir_of(&f.w);
+        open_dup_on_server(&mut f);
+        let before = snap(&[&f.w, &f.other, &server]);
+        slash(&mut f.app, "/rename renamed.txt");
+        key(&mut f.app, KeyCode::Enter);
+        let want = f
+            .app
+            .tf("explorer.other_place", &[("place", &"SSH: bob@devbox")]);
+        assert_eq!(error(&f.app), Some(want));
+        assert_eq!(snap(&[&f.w, &f.other, &server]), before);
+        assert_eq!(
+            std::fs::read_to_string(f.w.join("dup.txt")).unwrap(),
+            "LOCAL-DUP\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(server.join("dup.txt")).unwrap(),
+            "SERVER-DUP\n"
+        );
+        // The same tab as a LOCAL file still renames (not over-blocked).
+        on_place(&mut f.app, PlaceId::LOCAL);
+        key(&mut f.app, KeyCode::Esc);
+        slash(&mut f.app, "/rename renamed.txt");
+        key(&mut f.app, KeyCode::Enter);
+        assert!(f.w.join("renamed.txt").exists(), "{:?}", error(&f.app));
+        assert!(server.join("dup.txt").exists(), "server side untouched");
+    }
+
+    #[test]
+    fn run_completion_mixed_server_shell_local_doc_and_reverse() {
+        let mut f = decoyed();
+        // Case 1: local doc, server shell: `dec` completes as the server folder `dec/`.
+        on_place(&mut f.app, f.ssh);
+        f.app.focus = Focus::Editor;
+        idle_shell(&mut f.app);
+        on_place(&mut f.app, PlaceId::LOCAL);
+        f.app.focus = Focus::Editor;
+        slash(&mut f.app, "/run cat de");
+        key(&mut f.app, KeyCode::Tab);
+        assert_eq!(input(&f.app), "/run cat dec/", "server listing");
+        key(&mut f.app, KeyCode::Esc);
+        crate::commands::terminal::close_tab(&mut f.app, 0);
+        // Case 2: server doc, local shell: `dec` completes as the local file.
+        use_sh(&mut f.app);
+        f.app.focus = Focus::Editor;
+        idle_shell(&mut f.app);
+        on_place(&mut f.app, f.ssh);
+        f.app.focus = Focus::Editor;
+        slash(&mut f.app, "/run cat de");
+        key(&mut f.app, KeyCode::Tab);
+        assert_eq!(input(&f.app), "/run cat dec ", "local listing");
+        key(&mut f.app, KeyCode::Esc);
+        crate::commands::terminal::close_tab(&mut f.app, 0);
+    }
+
+    #[test]
+    fn save_as_completion_decoy_lists_the_files_place_only() {
+        let mut f = decoyed();
+        slash(&mut f.app, "/save-as de");
+        key(&mut f.app, KeyCode::Tab);
+        assert_eq!(
+            input(&f.app),
+            "/save-as dec",
+            "LOCAL file: this disk's file"
+        );
+        key(&mut f.app, KeyCode::Esc);
+        on_place(&mut f.app, f.ssh);
+        slash(&mut f.app, "/save-as de");
+        key(&mut f.app, KeyCode::Tab);
+        assert_eq!(
+            input(&f.app),
+            "/save-as dec/",
+            "server file: the server's folder"
+        );
+    }
+
+    #[test]
+    fn copy_relpath_decoy_uses_server_root_not_local_root_of_same_path() {
+        let mut f = decoyed();
+        let w = f.w.clone();
+        f.app.open_path(&w.join("src/deep.txt")).unwrap();
+        slash(&mut f.app, "/copy-relpath");
+        key(&mut f.app, KeyCode::Enter);
+        assert_eq!(
+            f.clip.contents().unwrap(),
+            "src/deep.txt",
+            "LOCAL: local root W"
+        );
+        on_place(&mut f.app, f.ssh);
+        let ssh = f.ssh;
+        let ws = &mut f.app.places.ssh_mut(ssh).unwrap().ws;
+        let keep = ws.add_checked(w.parent().unwrap().join("o2")).unwrap();
+        let ids: Vec<_> = ws
+            .roots()
+            .iter()
+            .map(|r| r.id)
+            .filter(|i| *i != keep)
+            .collect();
+        for id in ids {
+            ws.remove(id).unwrap();
+        }
+        ws.add_checked(w.join("src")).unwrap();
+        ws.remove(keep).unwrap();
+        let roots: Vec<_> = ws.roots().iter().map(|r| r.path.clone()).collect();
+        assert!(roots.contains(&w.join("src")), "{roots:?}");
+        slash(&mut f.app, "/copy-relpath");
+        key(&mut f.app, KeyCode::Enter);
+        let got = f.clip.contents().unwrap();
+        assert!(got == "deep.txt" || got == "src/deep.txt", "{got}");
+    }
+
+    #[test]
+    fn ws_remove_no_name_with_server_file_keeps_roots_and_disks() {
+        let mut f = decoyed();
+        let server = server_dir_of(&f.w);
+        open_dup_on_server(&mut f);
+        let before = snap(&[&f.w, &f.other, &server]);
+        slash(&mut f.app, "/ws remove");
+        key(&mut f.app, KeyCode::Enter);
+        assert!(error(&f.app).is_some());
+        assert_eq!(root_paths(&f.app), [f.w.clone(), f.other.clone()]);
+        assert_eq!(snap(&[&f.w, &f.other, &server]), before);
+    }
 }
