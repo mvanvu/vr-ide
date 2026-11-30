@@ -52,6 +52,14 @@ pub fn set_views(app: &mut App, mut views: Vec<AgentView>) {
         && tab.agents != views
     {
         tab.agents = views;
+        // `Team: Show Agent` opens a fresh board whose views arrive on the next tick: a pane
+        // that named no agent yet takes the first running one (the arrows choose among several).
+        if let Some(pane) = tab.agent.as_mut()
+            && pane.handle.is_empty()
+            && let Some(v) = tab.agents.iter().find(|v| running(v))
+        {
+            pane.handle = v.handle.clone();
+        }
         app.dirty = true;
     }
 }

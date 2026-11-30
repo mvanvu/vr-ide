@@ -281,3 +281,39 @@ fn orch_agent_steps_aside_with_the_board() {
 fn orch_agent_command_is_registered() {
     assert!(crate::commands::find("team.agent").is_some());
 }
+
+#[test]
+fn orch_agent_palette_command_picks_the_running_worker_once_views_arrive() {
+    // P2-20: the command opens a fresh board whose views are still empty (the tick fills them);
+    // the pane must not stay on "no longer listed" once a running worker is reported.
+    let mut app = app_with(vec![], "dark");
+    assert_eq!(
+        app.ai
+            .board
+            .as_ref()
+            .unwrap()
+            .agent
+            .as_ref()
+            .unwrap()
+            .handle,
+        ""
+    );
+    agent_tab::set_views(
+        &mut app,
+        vec![
+            view("agent-1", "T1", "normal.jsonl", AgentState::Done),
+            view("agent-2", "T2", "tool_use.jsonl", AgentState::Running),
+        ],
+    );
+    let handle = &app
+        .ai
+        .board
+        .as_ref()
+        .unwrap()
+        .agent
+        .as_ref()
+        .unwrap()
+        .handle;
+    assert_eq!(handle, "agent-2");
+    assert!(!text(&screen(&mut app, 100, 20)).contains("no longer listed"));
+}
