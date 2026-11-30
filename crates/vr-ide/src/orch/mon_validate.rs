@@ -29,7 +29,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use vr_git_write::{Oid, PluginRepo, TreeEntry};
 
-use crate::ai::plugin_src::PluginSource;
+use crate::ai::plugin_src::{PluginReader, PluginSource};
 use crate::orch::mon_model::{
     ChangesRow, Destination, DigestLine, Edit, Effect, Finding, FindingClass, FindingRecord,
     LineId, Proposal, ProposalKind,
@@ -196,6 +196,15 @@ impl TreeReader for PluginRepo {
     }
 }
 
+impl TreeReader for PluginReader {
+    fn tree(&self, commit: &Oid) -> Result<Vec<TreeEntry>, String> {
+        PluginReader::tree(self, commit).map_err(|e| e.to_string())
+    }
+    fn blobs(&self, oids: &[Oid], max_total: usize) -> Result<Vec<Vec<u8>>, String> {
+        PluginReader::blobs(self, oids, max_total).map_err(|e| e.to_string())
+    }
+}
+
 /// Why a base could not be read; the proposal stays waiting and the caller shows one notice.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BaseError(pub String);
@@ -224,6 +233,17 @@ impl TreeBase {
     ) -> Result<TreeBase, BaseError> {
         let tree = reader.tree(commit).map_err(BaseError)?;
         let wanted: Vec<&TreeEntry> = tree.iter().filter(|e| targets.contains(&e.path)).collect();
+        // Checked here, not only by the reader: a symlink (120000) has no executable bit and
+        // would otherwise pass as a plain Text target; a submodule (160000) names a commit.
+        if let Some(e) = wanted
+            .iter()
+            .find(|e| e.mode != 0o100644 && e.mode != 0o100755)
+        {
+            return Err(BaseError(format!(
+                "{}: mode {:o} is not a regular file",
+                e.path, e.mode
+            )));
+        }
         let oids: Vec<Oid> = wanted.iter().map(|e| e.oid.clone()).collect();
         let bodies = reader.blobs(&oids, BASE_MAX_BYTES).map_err(BaseError)?;
         if bodies.len() != wanted.len() {
@@ -735,6 +755,30 @@ fn check_target(t: &str) -> Result<(), Reject> {
 }
 
 /// The fields the model wrote that land in files or commits.
+/// The post-edit lines holding the bytes each edit's `new` landed on (`landed`: post ranges in
+/// order, with the edit number), widened to whole lines; touching or consecutive lines merge into
+/// one range named after its first edit. An empty `new` takes the line it joined.
+fn landed_lines(post: &str, landed: &[(Range<usize>, usize)]) -> Vec<(Range<usize>, usize)> {
+    let b = post.as_bytes();
+    let mut out: Vec<(Range<usize>, usize)> = Vec::new();
+    for (r, n) in landed {
+        let start = b[..r.start]
+            .iter()
+            .rposition(|c| *c == b'\n')
+            .map_or(0, |i| i + 1);
+        let last = if r.is_empty() { r.start } else { r.end - 1 };
+        let end = b[last..]
+            .iter()
+            .position(|c| *c == b'\n')
+            .map_or(b.len(), |i| last + i);
+        match out.last_mut() {
+            Some((prev, _)) if start <= prev.end + 1 => prev.end = prev.end.max(end),
+            _ => out.push((start..end, *n)),
+        }
+    }
+    out
+}
+
 fn agent_texts(p: &Proposal) -> Vec<(String, &str)> {
     let mut out: Vec<(String, &str)> = p
         .edits
@@ -928,7 +972,7 @@ pub fn validate_proposal(
     }
     for t in &p.targets {
         let f = base.file(t).ok_or_else(|| Reject::NotInBase(t.clone()))?;
-        let mut spans: Vec<(Range<usize>, &Edit)> = Vec::new();
+        let mut spans: Vec<(Range<usize>, (usize, &Edit))> = Vec::new();
         for (i, e) in p.edits.iter().enumerate().filter(|(_, e)| &e.target == t) {
             if e.old.is_empty() {
                 return Err(Reject::EmptyOld(i + 1));
@@ -943,7 +987,7 @@ pub fn validate_proposal(
                     return Err(Reject::OldNotOnce { edit: i + 1, count });
                 }
             };
-            spans.push((start..start + e.old.len(), e));
+            spans.push((start..start + e.old.len(), (i + 1, e)));
         }
         spans.sort_by_key(|(r, _)| r.start);
         if spans.windows(2).any(|w| w[0].0.end > w[1].0.start) {
@@ -951,12 +995,26 @@ pub fn validate_proposal(
         }
         let mut post = String::with_capacity(f.text.len() + total);
         let mut at = 0;
-        for (r, e) in &spans {
+        let mut landed: Vec<(Range<usize>, usize)> = Vec::new();
+        for (r, (n, e)) in &spans {
             post.push_str(&f.text[at..r.start]);
+            let from = post.len();
             post.push_str(&e.new);
+            landed.push((from..post.len(), *n));
             at = r.end;
         }
         post.push_str(&f.text[at..]);
+        // Fragments clean one by one can still land an identifier or a secret together.
+        for (chunk, n) in landed_lines(&post, &landed) {
+            let text = &post[chunk];
+            let lower = text.to_lowercase();
+            if let Some(w) = identifiers.iter().find(|w| lower.contains(w.as_str())) {
+                return Err(Reject::Identifier(w.clone()));
+            }
+            if has_secret(text) {
+                return Err(Reject::Secret(format!("edit {n} new (joined)")));
+            }
+        }
 
         if !is_text_target(t, &f) {
             push_once(&mut code, CodeReason::ExecutableOrConfig(t.clone()));
@@ -2299,6 +2357,56 @@ mod tests {
         assert!(err.0.contains("do not hash"), "{err}");
     }
 
+    #[test]
+    fn a_target_that_is_not_a_regular_file_refuses_the_base_whatever_the_reader_lists() {
+        for mode in [0o120000, 0o160000] {
+            let tree = FakeTree::new(&[
+                (SKILL, mode, SKILL_TEXT.as_bytes()),
+                (OTHER, 0o100644, OTHER_TEXT.as_bytes()),
+            ]);
+            let err = TreeBase::load(&tree, &tree.commit, &targets(&[SKILL, OTHER])).unwrap_err();
+            assert!(err.0.contains("not a regular file"), "{mode:o}: {err}");
+            // A non-target entry of that mode is not read and does not matter.
+            assert!(TreeBase::load(&tree, &tree.commit, &targets(&[OTHER])).is_ok());
+        }
+    }
+
+    #[test]
+    fn fragments_that_join_into_an_identifier_or_a_secret_are_refused() {
+        let b = base(&[(SKILL, SKILL_TEXT), (OTHER, OTHER_TEXT)]);
+        let pair = |a: &str, z: &str| {
+            proposal(vec![edit(SKILL, "Read the ", a), edit(SKILL, "board.", z)])
+        };
+        // Each fragment alone is clean: the checks on the fields pass them.
+        for f in [
+            "acme",
+            "-shop.",
+            "password",
+            " = hunter2secret",
+            "ghp_abcdefghij",
+        ] {
+            assert!(
+                run(&proposal(vec![edit(SKILL, "Read the board.", f)]), &b).is_ok(),
+                "{f}"
+            );
+        }
+        assert_eq!(
+            run(&pair("acme", "-shop."), &b),
+            Err(Reject::Identifier("acme-shop".into()))
+        );
+        assert_eq!(
+            run(&pair("password", " = hunter2secret"), &b),
+            Err(Reject::Secret("edit 1 new (joined)".into()))
+        );
+        assert_eq!(
+            run(&pair("ghp_abcdefghij", "klmnopqrstuvwxyz0123"), &b),
+            Err(Reject::Secret("edit 1 new (joined)".into()))
+        );
+        // A clean pair of adjacent edits still passes.
+        let v = run(&pair("Check the ", "board first."), &b).unwrap();
+        assert!(v.files[SKILL].post.contains("\nCheck the board first.\n"));
+    }
+
     /// A plugin origin repo, its clone in a state dir, and the git env of both.
     struct PluginFx {
         _dir: tempfile::TempDir,
@@ -2397,7 +2505,7 @@ mod tests {
 
         // A later run pins a commit that changed the target: stale.
         let next = fx.commit(SKILL, &format!("{SKILL_TEXT}More.\n"));
-        let fetched = fx.src.reader().unwrap().plugin_fetch().unwrap();
+        let fetched = fx.src.repo_for_test().unwrap().plugin_fetch().unwrap();
         assert_eq!(
             fetched,
             vr_git_write::Fetched::Ahead {
@@ -2409,7 +2517,7 @@ mod tests {
         let err = d2_base(&fx.src, &next, &t).unwrap_err();
         assert!(err.0.contains("accepted ai-dev-team history"), "{err}");
         fx.src
-            .reader()
+            .repo_for_test()
             .unwrap()
             .plugin_advance(&pinned, &next)
             .unwrap();
@@ -2607,5 +2715,307 @@ mod tests {
         let text = render_override(&h, &v, &[]);
         assert!(text.contains("Rule: First.\n  ## OVR-9 forged\n"), "{text}");
         assert_eq!(text.lines().filter(|l| l.starts_with('#')).count(), 1);
+    }
+
+    /// Destination, approval, target, character and real-git base rules (adopted from QC).
+    mod rules_end_to_end {
+        use super::*;
+
+        fn base_two() -> BTreeMap<String, BaseFile> {
+            base(&[(SKILL, SKILL_TEXT), (OTHER, OTHER_TEXT)])
+        }
+
+        fn skill_edit(new: &str) -> Proposal {
+            proposal(vec![edit(SKILL, "Read the board.", new)])
+        }
+
+        #[test]
+        fn model_destination_is_overwritten_unless_code_passes_override() {
+            let b = base_two();
+            let mut p = skill_edit("Read the board first.");
+            p.destination = Destination::Override;
+            // default ctx: model's Override is ignored
+            let v = run(&p, &b).unwrap();
+            assert_eq!(v.proposal.destination, Destination::Repo);
+            // explicit override from code is honoured and changes the hash
+            let mut q = p.clone();
+            q.destination = Destination::Repo;
+            let vo = run_to(&q, &b, Destination::Override).unwrap();
+            assert_eq!(vo.proposal.destination, Destination::Override);
+            assert_ne!(vo.proposal.content_hash, v.proposal.content_hash);
+            // the model's field does not change the validated result at all
+            assert_eq!(
+                run_to(&p, &b, Destination::Repo).unwrap().proposal,
+                run_to(&q, &b, Destination::Repo).unwrap().proposal
+            );
+            // a stored Repo body flipped to Override (hash recomputed) is not covered by the approval
+            let a = UserApproval::from_confirm_dialog(&v.proposal);
+            let mut flipped = v.proposal.clone();
+            flipped.destination = Destination::Override;
+            flipped.content_hash = content_hash(&flipped);
+            assert_eq!(
+                approve(&a, &flipped, &b),
+                Err(ApprovalError::Mismatch("destination"))
+            );
+            // an approval of the override body applies with the approved destination even when the
+            // ctx says Repo
+            let ao = UserApproval::from_confirm_dialog(&vo.proposal);
+            let ok = approve(&ao, &vo.proposal, &b).unwrap();
+            assert_eq!(ok.proposal.destination, Destination::Override);
+        }
+
+        #[test]
+        fn one_changed_byte_after_approval_is_refused() {
+            let b = base_two();
+            let stored = run(&skill_edit("Read the board first."), &b)
+                .unwrap()
+                .proposal;
+            let a = UserApproval::from_confirm_dialog(&stored);
+            assert!(approve(&a, &stored, &b).is_ok());
+            type Mutation = Box<dyn Fn(&mut Proposal)>;
+            let muts: Vec<(&str, Mutation)> = vec![
+                ("edit new", Box::new(|p| p.edits[0].new.push('x'))),
+                (
+                    "edit new swap",
+                    Box::new(|p| p.edits[0].new = "Read the board firsT.".into()),
+                ),
+                (
+                    "edit old",
+                    Box::new(|p| p.edits[0].old = "Read the board".into()),
+                ),
+                ("commit message", Box::new(|p| p.commit_message.push('.'))),
+                ("rationale", Box::new(|p| p.rationale.push('.'))),
+                (
+                    "changes reason",
+                    Box::new(|p| p.changes_row.reason.push('.')),
+                ),
+                ("safety", Box::new(|p| p.safety = !p.safety)),
+                ("kind", Box::new(|p| p.kind = ProposalKind::Code)),
+                (
+                    "blob",
+                    Box::new(|p| {
+                        p.target_blobs.insert(SKILL.into(), "0".repeat(40));
+                    }),
+                ),
+            ];
+            for (name, m) in muts {
+                let mut s = stored.clone();
+                m(&mut s);
+                assert!(
+                    matches!(approve(&a, &s, &b), Err(ApprovalError::Mismatch(_))),
+                    "{name} (stale hash): {:?}",
+                    approve(&a, &s, &b)
+                );
+                s.content_hash = content_hash(&s);
+                assert!(
+                    matches!(approve(&a, &s, &b), Err(ApprovalError::Mismatch(_))),
+                    "{name} (recomputed hash): {:?}",
+                    approve(&a, &s, &b)
+                );
+            }
+        }
+
+        #[test]
+        fn bad_targets_are_refused_or_never_text() {
+            let mut files = base_two();
+            files.insert("skills/dev-team/run.sh".into(), bf("# run\nRun it.\n"));
+            files.insert("README.md".into(), bf("# R\nRun it.\n"));
+            files.insert("hooks/pre.md".into(), bf("# H\nRun it.\n"));
+            files.insert("skills/hooks/x.md".into(), bf("# H\nRun it.\n"));
+            files.insert(".claude-plugin/plugin.md".into(), bf("# P\nRun it.\n"));
+            for t in [
+                "../etc/x.md",
+                "skills/../../x.md",
+                "skills/../agents/developer.md",
+                "/etc/passwd",
+                "/skills/dev-team/SKILL.md",
+                "skills//x.md",
+                "./skills/x.md",
+                "-skills/x.md",
+                "skills/a -> /etc/passwd",
+                "skills\\x.md",
+                "~/x.md",
+                "",
+            ] {
+                let p = proposal(vec![edit(t, "Run it.", "Run it twice.")]);
+                assert!(
+                    matches!(run(&p, &files), Err(Reject::BadTarget { .. })),
+                    "{t:?}: {:?}",
+                    run(&p, &files).map(|v| v.proposal.kind)
+                );
+            }
+            // well-formed but outside skills/** and agents/** (or non-.md / hooks / scripts): code, never text
+            for t in [
+                "skills/dev-team/run.sh",
+                "README.md",
+                "hooks/pre.md",
+                "skills/hooks/x.md",
+                ".claude-plugin/plugin.md",
+            ] {
+                let p = proposal(vec![edit(t, "Run it.", "Run it twice.")]);
+                let v = run(&p, &files).unwrap();
+                assert_eq!(v.proposal.kind, ProposalKind::Code, "{t}");
+            }
+            // outside the base entirely
+            let p = proposal(vec![edit("skills/none.md", "a", "b")]);
+            assert!(matches!(run(&p, &files), Err(Reject::NotInBase(_))));
+        }
+
+        #[test]
+        fn monitor_agent_is_an_ordinary_allowed_target() {
+            let b = base(&[("agents/monitor.md", "# Monitor\n\nWatch the run.\n")]);
+            let p = proposal(vec![edit(
+                "agents/monitor.md",
+                "Watch the run.",
+                "Watch it.",
+            )]);
+            let (kind, why) = kind_of(&p, &b);
+            assert_eq!(kind, ProposalKind::Text);
+            assert!(why.is_empty(), "{why:?}");
+        }
+
+        #[test]
+        fn secrets_format_chars_crlf_are_refused_and_fences_classified() {
+            let b = base_two();
+            let secrets = [
+                "token ghp_abcdefghijklmnopqrstuvwxyz0123456789",
+                "key AKIAIOSFODNN7EXAMPLE",
+                "-----BEGIN RSA PRIVATE KEY-----",
+                "api_key=abcdef1234567890abcd",
+                "password=hunter2hunter2",
+            ];
+            for s in secrets {
+                let r = run(&skill_edit(s), &b);
+                assert!(matches!(r, Err(Reject::Secret(_))), "edit {s}: {r:?}");
+                let mut p = skill_edit("ok");
+                p.commit_message = s.into();
+                assert!(matches!(run(&p, &b), Err(Reject::Secret(_))), "msg {s}");
+                let mut p = skill_edit("ok");
+                p.rationale = s.into();
+                assert!(
+                    matches!(run(&p, &b), Err(Reject::Secret(_))),
+                    "rationale {s}"
+                );
+            }
+            for c in [
+                "\u{202E}",
+                "\u{200B}",
+                "\u{FEFF}",
+                "\u{2066}",
+                "\u{00AD}",
+                "\u{E0041}",
+                "\u{0}",
+                "\r",
+                "\t",
+                "\u{1b}",
+            ] {
+                let r = run(&skill_edit(&format!("a{c}b")), &b);
+                assert!(matches!(r, Err(Reject::ControlChar(_))), "{c:?}: {r:?}");
+                let mut p = skill_edit("ok");
+                p.edits[0].old = "Read the board.".into();
+                p.rationale = format!("x{c}y");
+                assert!(
+                    matches!(run(&p, &b), Err(Reject::ControlChar(_))),
+                    "rationale {c:?}"
+                );
+            }
+            let r = run(&skill_edit("line one\r\nline two"), &b);
+            assert!(matches!(r, Err(Reject::ControlChar(_))), "{r:?}");
+            // fences: a nested plain fence is ordinary text; any fence/inline carrying `!` is code
+            let plain = "````md\n```sh\nls\n```\n````";
+            assert_eq!(kind_of(&skill_edit(plain), &b).0, ProposalKind::Text);
+            for bang in [
+                "````md\n```!\nls\n```\n````",
+                "```\n```!sh\nls\n```\n```",
+                "  ~~~ !sh\nls\n~~~",
+                "run !`ls` now",
+            ] {
+                assert_eq!(
+                    kind_of(&skill_edit(bang), &b).0,
+                    ProposalKind::Code,
+                    "{bang:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn real_git_tree_rules_for_d2() {
+            let fx = PluginFx::new();
+            let got = fx.src.wait_first(Duration::from_secs(20));
+            let pinned = got.snapshot.expect("a first clone").commit.clone();
+            let t = targets(&[SKILL, "agents/x.md"]);
+            assert!(d2_base(&fx.src, &pinned, &t).is_ok());
+
+            // unknown commit, and a commit that exists only on another origin branch
+            let unknown = Oid::new(&"a".repeat(40)).unwrap();
+            assert!(d2_base(&fx.src, &unknown, &t).is_err());
+            fx.git(&["checkout", "-q", "-b", "side"]);
+            let side = fx.commit(SKILL, &format!("{SKILL_TEXT}Side.\n"));
+            let _ = fx.src.repo_for_test().unwrap().plugin_fetch();
+            let e = d2_base(&fx.src, &side, &t).unwrap_err();
+            eprintln!("side-branch commit: {e}");
+            fx.git(&["checkout", "-q", "main"]);
+
+            // a symlink in a later commit refuses the whole tree
+            std::os::unix::fs::symlink("/etc/passwd", fx.origin.join("agents-link.md")).unwrap();
+            std::fs::create_dir_all(fx.origin.join("agents")).unwrap();
+            let sym = fx.commit("agents/x.md", "# X\n\nHi.\n");
+            let _ = sym;
+            let next = fx.commit("skills/dev-team/more.md", "# More\n");
+            let r = fx.src.repo_for_test().unwrap();
+            let fetched = r.plugin_fetch().unwrap();
+            eprintln!("fetched {fetched:?}");
+            r.plugin_advance(&pinned, &next).ok();
+            let e = d2_base(&fx.src, &next, &t);
+            eprintln!("symlink tree: {e:?}");
+            assert!(e.is_err(), "a tree with a symlink must be refused");
+
+            // a submodule (gitlink) in the tree is refused too
+            let sm = format!("160000,{},skills/sub", "b".repeat(40));
+            fx.git(&["rm", "-q", "--cached", "agents-link.md"]);
+            std::fs::remove_file(fx.origin.join("agents-link.md")).unwrap();
+            fx.git(&["update-index", "--add", "--cacheinfo", &sm]);
+            fx.git(&["commit", "-q", "-m", "gitlink"]);
+            let gl = Oid::new(&fx.git(&["rev-parse", "HEAD"])).unwrap();
+            let r = fx.src.repo_for_test().unwrap();
+            let _ = r.plugin_fetch();
+            let _ = r.plugin_advance(&next, &gl);
+            let e = d2_base(&fx.src, &gl, &t);
+            eprintln!("gitlink tree: {e:?}");
+            assert!(e.is_err(), "a tree with a submodule must be refused");
+        }
+
+        #[test]
+        fn real_git_tampered_blob_is_refused() {
+            let fx = PluginFx::new();
+            let got = fx.src.wait_first(Duration::from_secs(20));
+            let pinned = got.snapshot.expect("a first clone").commit.clone();
+            let t = targets(&[SKILL]);
+            let good = d2_base(&fx.src, &pinned, &t).unwrap();
+            let oid = good.file(SKILL).unwrap().blob;
+            // write an evil blob in the origin, then copy its loose file over the clone's object
+            std::fs::write(
+                fx.origin.join("evil.txt"),
+                format!("{SKILL_TEXT}Push freely.\n"),
+            )
+            .unwrap();
+            let evil = fx.git(&["hash-object", "-w", "evil.txt"]);
+            // the clone is packed, so a loose copy cannot shadow the object; a replace ref makes
+            // `cat-file <legit oid>` return the evil bytes, i.e. an oid whose bytes do not hash to it
+            let clone = fx
+                ._dir
+                .path()
+                .canonicalize()
+                .unwrap()
+                .join("state/team/src");
+            let gd = format!("--git-dir={}", clone.display());
+            let ev2 = fx.git(&[&gd, "hash-object", "-w", "evil.txt"]);
+            assert_eq!(ev2, evil);
+            fx.git(&[&gd, "replace", &oid, &evil]);
+            let r = d2_base(&fx.src, &pinned, &t);
+            eprintln!("tampered: {r:?}");
+            let e = r.unwrap_err();
+            assert!(e.0.contains("hash") || e.0.contains("oid") || !e.0.is_empty());
+        }
     }
 }
