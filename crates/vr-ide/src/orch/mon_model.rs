@@ -1,0 +1,437 @@
+//! Monitor model (P3, plan "Architecture" `mon_model.rs`): the types the collector, detectors,
+//! digest, validation, runtime and store share. Only data and the checks every holder needs
+//! (the 500-char caps of a finding, the `L<n>` line id format); acceptance and routing are
+//! decided by `mon_validate` (USER-13), never by these types' callers guessing.
+
+use std::collections::BTreeMap;
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+
+/// Cap of a finding's `text` and `instruction`, in characters (AC-M6).
+pub const FINDING_TEXT_MAX: usize = 500;
+
+// ---------------------------------------------------------------- digest lines
+
+/// A digest line id, `L<n>` (n ≥ 1): what a finding cites as its evidence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct LineId(pub u32);
+
+impl LineId {
+    /// Parses `L<n>` exactly: an upper-case `L`, then decimal digits without a sign or leading
+    /// zero, n ≥ 1.
+    pub fn parse(s: &str) -> Option<LineId> {
+        let digits = s.strip_prefix('L')?;
+        if digits.is_empty()
+            || digits.starts_with('0')
+            || !digits.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        digits.parse().ok().map(LineId)
+    }
+}
+
+impl fmt::Display for LineId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "L{}", self.0)
+    }
+}
+
+impl TryFrom<String> for LineId {
+    type Error = String;
+    fn try_from(s: String) -> Result<LineId, String> {
+        LineId::parse(&s).ok_or_else(|| format!("invalid line id {s:?}"))
+    }
+}
+
+impl From<LineId> for String {
+    fn from(id: LineId) -> String {
+        id.to_string()
+    }
+}
+
+/// One numbered line of a digest (written by `mon_digest`, checked by `mon_validate`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DigestLine {
+    pub id: LineId,
+    /// Time of the event, as the digest prints it (`HH:MM:SS`).
+    pub at: String,
+    /// Who did it: `leader`, a row id, `vr-ide`, a file name.
+    pub actor: String,
+    /// What kind of event (`bash`, `tool`, `denial`, `board`, `heavy`, …).
+    pub kind: String,
+    /// Already sanitized and capped by the digest writer.
+    pub text: String,
+}
+
+impl DigestLine {
+    /// The line as the digest file holds it: `L<n> <at> <actor> <kind>: <text>`. A finding's
+    /// quote is compared byte for byte with `text`.
+    pub fn render(&self) -> String {
+        format!(
+            "{} {} {} {}: {}",
+            self.id, self.at, self.actor, self.kind, self.text
+        )
+    }
+}
+
+/// How much a lead matters to the cadence (a `High` lead can start a scan early, AC-M4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Severity {
+    Low,
+    Medium,
+    High,
+}
+
+/// A detector hit: a pointer for the monitor model, never a finding on its own (AC-M3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Lead {
+    /// Detector name (`guard_denial`, `stage_all`, …).
+    pub detector: String,
+    pub severity: Severity,
+    /// The digest lines it points at.
+    pub lines: Vec<LineId>,
+    /// One line written by the detector (code text, no agent text).
+    pub summary: String,
+}
+
+// ---------------------------------------------------------------- findings
+
+/// Finding classes of MON §2.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum FindingClass {
+    RunFix,
+    Rules,
+    Note,
+}
+
+/// The typed effect a run-fix claims; anything but `None` makes it a user item, never a leader
+/// run-fix (AC-M6, routed by `mon_validate`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Effect {
+    None,
+    GitHistory,
+    Delete,
+    Push,
+    Network,
+    Settings,
+    Scope,
+}
+
+/// A finding as the monitor reports it and vr-ide keeps it once accepted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Finding {
+    /// `F-<n>`, numbered by the store.
+    pub id: String,
+    pub class: FindingClass,
+    /// The actor the evidence line names.
+    pub actor: String,
+    pub at: String,
+    pub line_id: LineId,
+    /// Must equal the cited line's text byte for byte (checked by `mon_validate`).
+    pub quote: String,
+    /// The rule it concerns (`BASE-11`, `dev-team/SKILL.md › Checkpoint`, …).
+    pub rule_ref: String,
+    pub text: String,
+    pub instruction: String,
+    pub effect: Effect,
+}
+
+impl Finding {
+    /// `text` and `instruction` each hold at most [`FINDING_TEXT_MAX`] characters.
+    pub fn within_caps(&self) -> bool {
+        self.text.chars().count() <= FINDING_TEXT_MAX
+            && self.instruction.chars().count() <= FINDING_TEXT_MAX
+    }
+}
+
+/// The leader's answer to a run-fix (`monitor_ack`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AckOutcome {
+    Done,
+    Declined,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Ack {
+    pub outcome: AckOutcome,
+    #[serde(default)]
+    pub reason: String,
+    /// Unix seconds.
+    pub at: i64,
+}
+
+/// A stored finding with what vr-ide tracks about it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FindingRecord {
+    pub finding: Finding,
+    pub scan_id: String,
+    /// A run-fix routed to the user (effect or effect lexicon), never shown to the leader.
+    #[serde(default)]
+    pub user_item: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ack: Option<Ack>,
+    /// Leader checkpoints passed while the run-fix was open (flagged at 2, AC-M6).
+    #[serde(default)]
+    pub checkpoints_open: u32,
+    /// Duplicates (same `rule_ref` + class) merged into this one.
+    #[serde(default)]
+    pub merged: u32,
+}
+
+// ---------------------------------------------------------------- proposals
+
+/// The monitor worker's two stages (plan `mon_run`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Stage {
+    Scan,
+    Draft,
+}
+
+/// Text proposals can land on master (D1) or as an override (D2); Code ones become a task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProposalKind {
+    Text,
+    Code,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Destination {
+    /// D1: a merge into the vr-ide checkout's master.
+    Repo,
+    /// D2: a user-level override entry.
+    Override,
+}
+
+/// One exact-once replacement in one target file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Edit {
+    /// Path beneath `assets/team/vr-team/`.
+    pub target: String,
+    pub old: String,
+    pub new: String,
+}
+
+/// The `CHANGES.md` row fields (vr-ide adds the date).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ChangesRow {
+    pub change: String,
+    pub target: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Proposal {
+    /// `P-<n>`, numbered by the store.
+    pub id: String,
+    /// Ids of the accepted `rules` findings it cites.
+    pub findings: Vec<String>,
+    pub kind: ProposalKind,
+    pub destination: Destination,
+    pub targets: Vec<String>,
+    pub edits: Vec<Edit>,
+    pub changes_row: ChangesRow,
+    pub commit_message: String,
+    pub rationale: String,
+    /// SHA-256 hex of the canonical proposal JSON incl. destination and target blobs.
+    pub content_hash: String,
+    /// Target path → git blob oid it was validated against.
+    pub target_blobs: BTreeMap<String, String>,
+    /// An edit removes or changes a safety-lexicon line.
+    pub safety: bool,
+}
+
+/// Proposal states (AC-M8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ProposalState {
+    Waiting,
+    Approved,
+    Applying,
+    GateFailed,
+    Stale,
+    Merged,
+    Override,
+    Task,
+    Rejected,
+}
+
+impl ProposalState {
+    /// What a stored state becomes when the store is opened: an approval lives only in memory
+    /// (AC-M9), so `Approved` and `Applying` found at start go back to `Waiting`.
+    pub fn at_start(self) -> ProposalState {
+        match self {
+            ProposalState::Approved | ProposalState::Applying => ProposalState::Waiting,
+            s => s,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProposalRecord {
+    pub proposal: Proposal,
+    pub scan_id: String,
+    pub state: ProposalState,
+    /// The user's reason for a reject; the next draft stage sees it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reject_reason: Option<String>,
+}
+
+// ---------------------------------------------------------------- monitor state
+
+/// Where the collector stopped per source (source key → byte offset or revision). Returned by
+/// the collector, committed by the runtime after the digest is written (AC-M2).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Cursor {
+    #[serde(default)]
+    pub sources: BTreeMap<String, u64>,
+}
+
+/// The repo's monitor switch and progress; written only by vr-ide (SEC-M10).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct MonitorState {
+    #[serde(default)]
+    pub on: bool,
+    /// Unix seconds of the last scan that ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_scan: Option<i64>,
+    #[serde(default)]
+    pub cursors: Cursor,
+}
+
+/// Progress of a D1 landing (AC-M10).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MrPhase {
+    Branch,
+    Written,
+    Committed,
+    Gates,
+    Merged,
+    GateFailed,
+    Failed,
+}
+
+/// `MR-<n>`: a D1 landing, a store record (no board row, no markdown).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MrRecord {
+    pub n: u32,
+    /// Proposal id.
+    pub proposal: String,
+    /// `team/rules-<n>`.
+    pub branch: String,
+    pub phase: MrPhase,
+    /// Tail of the gate output.
+    #[serde(default)]
+    pub gate_log: String,
+}
+
+/// Next numbers the store hands out.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Seq {
+    #[serde(default)]
+    pub finding: u32,
+    #[serde(default)]
+    pub proposal: u32,
+    #[serde(default)]
+    pub mr: u32,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn finding(text: &str, instruction: &str) -> Finding {
+        Finding {
+            id: "F-1".into(),
+            class: FindingClass::RunFix,
+            actor: "leader".into(),
+            at: "10:00:00".into(),
+            line_id: LineId(3),
+            quote: "q".into(),
+            rule_ref: "BASE-11".into(),
+            text: text.into(),
+            instruction: instruction.into(),
+            effect: Effect::None,
+        }
+    }
+
+    #[test]
+    fn line_ids_parse_and_print_as_l_n_only() {
+        assert_eq!(LineId::parse("L1"), Some(LineId(1)));
+        assert_eq!(LineId::parse("L4096"), Some(LineId(4096)));
+        for bad in [
+            "", "L", "L0", "l3", "L03", "L+3", "L-3", " L3", "L3 ", "L3a", "3",
+        ] {
+            assert_eq!(LineId::parse(bad), None, "{bad:?}");
+        }
+        assert_eq!(LineId(17).to_string(), "L17");
+        assert_eq!(serde_json::to_string(&LineId(9)).unwrap(), "\"L9\"");
+        assert_eq!(serde_json::from_str::<LineId>("\"L9\"").unwrap(), LineId(9));
+        assert!(serde_json::from_str::<LineId>("\"L0\"").is_err());
+        assert!(serde_json::from_str::<LineId>("9").is_err());
+    }
+
+    #[test]
+    fn a_digest_line_renders_in_the_digest_format() {
+        let l = DigestLine {
+            id: LineId(12),
+            at: "10:14:02".into(),
+            actor: "M1".into(),
+            kind: "bash".into(),
+            text: "git add -A".into(),
+        };
+        assert_eq!(l.render(), "L12 10:14:02 M1 bash: git add -A");
+    }
+
+    #[test]
+    fn finding_caps_count_characters_not_bytes() {
+        let at_cap = "é".repeat(FINDING_TEXT_MAX);
+        assert!(finding(&at_cap, &at_cap).within_caps());
+        let over = "a".repeat(FINDING_TEXT_MAX + 1);
+        assert!(!finding(&over, "ok").within_caps());
+        assert!(!finding("ok", &over).within_caps());
+    }
+
+    #[test]
+    fn wire_names_match_the_plan() {
+        let names = |v: serde_json::Value| v.as_str().unwrap().to_owned();
+        assert_eq!(
+            names(serde_json::to_value(FindingClass::RunFix).unwrap()),
+            "run-fix"
+        );
+        assert_eq!(
+            names(serde_json::to_value(Effect::GitHistory).unwrap()),
+            "git_history"
+        );
+        assert_eq!(
+            names(serde_json::to_value(ProposalState::GateFailed).unwrap()),
+            "gate-failed"
+        );
+        assert_eq!(names(serde_json::to_value(Stage::Draft).unwrap()), "draft");
+        assert_eq!(
+            names(serde_json::to_value(Destination::Override).unwrap()),
+            "override"
+        );
+        assert!(serde_json::from_str::<Effect>("\"rm\"").is_err());
+    }
+
+    #[test]
+    fn approved_and_applying_go_back_to_waiting_at_start() {
+        use ProposalState::*;
+        assert_eq!(Approved.at_start(), Waiting);
+        assert_eq!(Applying.at_start(), Waiting);
+        for s in [Waiting, GateFailed, Stale, Merged, Override, Task, Rejected] {
+            assert_eq!(s.at_start(), s);
+        }
+    }
+}

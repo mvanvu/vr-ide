@@ -17,6 +17,17 @@ pub mod lifecycle;
 pub mod mcp;
 pub mod mcp_proto;
 pub mod merge;
+// The native monitor (P3): one file per task row, all `mon_` prefixed.
+pub mod mon_apply;
+pub mod mon_collect;
+pub mod mon_detect;
+pub mod mon_digest;
+pub mod mon_model;
+pub mod mon_override;
+pub mod mon_run;
+pub mod mon_store;
+pub mod mon_task;
+pub mod mon_validate;
 pub mod peer;
 pub mod runtime;
 pub mod sched;

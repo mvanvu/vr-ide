@@ -120,6 +120,9 @@ const LOCAL_STATE: &[&str] = &[
     "orch/shim.rs",
     // The team account switch reads the local AI accounts folder (local-only, SEC-O13).
     "orch/accounts.rs",
+    // The monitor store under `<state>/team/monitor/` (fd-based, owner and link checks of its
+    // own, SEC-M12); the monitor never runs for a remote window (AC-M14).
+    "orch/mon_store.rs",
 ];
 
 /// A line whose `//` comment (never a string literal), or the comment block right above it,
