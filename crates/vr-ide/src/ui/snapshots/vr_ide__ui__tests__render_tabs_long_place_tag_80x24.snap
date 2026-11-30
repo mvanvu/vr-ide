@@ -1,0 +1,29 @@
+---
+source: crates/vr-ide/src/ui/mod.rs
+assertion_line: 281
+expression: t.backend()
+---
+" a.txt x  deploy@build-r…: second.rs x  用户@漢字漢字…: third.md x              " Hidden by multi-width symbols: [(41, " "), (43, " "), (46, " "), (48, " "), (50, " "), (52, " ")]
+"  1 x                                                                           "
+"  2                                                                             "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+" READ second.rs · Ln 1, Col 1 · LF · UTF-8                                      "

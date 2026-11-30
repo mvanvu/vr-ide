@@ -20,6 +20,18 @@ const IGNORED_MARK: &str = " ·";
 /// After the name of a workspace root whose folder is gone (W-2).
 const MISSING_MARK: &str = " (missing)";
 
+/// Before the state line of a disconnected SSH section: under the title, as a child row.
+const STATUS_INDENT: &str = "  ";
+
+/// The close button of an SSH section header.
+const CLOSE: &str = "x";
+
+/// The column of a section header's x button: two cells left of the separator, so a space
+/// keeps it off the border; `None` when the panel is too narrow to hold a title and the button.
+pub(crate) fn close_x(area: Rect) -> Option<u16> {
+    (area.width >= 8).then(|| area.x + area.width - 3)
+}
+
 pub fn render(buf: &mut Buffer, area: Rect, app: &mut App, theme: &Theme) {
     app.explorer.area = area;
     if area.width < 3 || area.height == 0 {
@@ -28,6 +40,12 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &mut App, theme: &Theme) {
     let focused = app.focus == Focus::Explorer;
     // Fetched before the explorer is borrowed for the rows.
     let reading = app.t("rexplorer.reading");
+    let offline = (
+        app.t("explorer.disconnected").to_string(),
+        app.t("explorer.disconnected_short").to_string(),
+        app.t("explorer.reconnect_hint").to_string(),
+        app.t("explorer.reconnect_short").to_string(),
+    );
     let ex = &mut app.explorer;
     let height = usize::from(area.height);
     // Keep the cursor visible, unless the wheel moved the view away from it.
@@ -42,7 +60,7 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &mut App, theme: &Theme) {
     ex.drawn_top = ex.top;
     let inner = area.width - 1;
     buf.set_style(Rect::new(area.x, area.y, inner, area.height), theme.text);
-    if ex.roots.is_empty() {
+    if ex.roots.is_empty() && ex.sections.is_empty() {
         // No folder (AC-1): a short hint and the key of the welcome screen's button.
         let key = app
             .display_key(crate::ui::welcome::ADD_WORKSPACE_COMMAND)
@@ -79,12 +97,24 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &mut App, theme: &Theme) {
         let y = area.y + row_y as u16;
         let mut style = if ex.cursor == i && focused {
             theme.list_selected
-        } else if ex.cursor == i || ex.selected.contains(&row.path) {
+        } else if ex.cursor == i || ex.is_selected(row) {
             theme.selection
         } else {
             theme.text
         };
         buf.set_style(Rect::new(area.x, y, inner, 1), style);
+        if row.status {
+            // The cursor row keeps the selection's text colours (focused or not: the warning
+            // colour is too faint on the light selection); elsewhere the state takes the
+            // warning colour, readable on both themes' backgrounds.
+            let plain = ex.cursor != i;
+            status_line(buf, area, y, &offline, style, plain, theme);
+            continue;
+        }
+        if row.header {
+            header(buf, area, y, row, style);
+            continue;
+        }
         // The focused row keeps the selected-row foreground: the kind colours are only checked
         // against the editor and selection backgrounds.
         if !(ex.cursor == i && focused) {
@@ -112,7 +142,7 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &mut App, theme: &Theme) {
         let text = format!(
             "{}{}{}",
             " ".repeat(INDENT * row.depth),
-            icon(row, ex.expanded.contains(&row.path)),
+            icon(row, ex.is_expanded(row)),
             if row.reading {
                 reading.to_string()
             } else {
@@ -136,6 +166,57 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &mut App, theme: &Theme) {
     for y in area.y..area.y + area.height {
         buf.set_string(area.x + inner, y, "│", sep);
     }
+}
+
+/// An SSH section's header: `SSH: <target>` in the row's text colour, bold, connected or not
+/// (the state has its own line, [`status_line`]), then its x button at [`close_x`]. The title
+/// was made visible when the section took it (SEC-S8); it is made visible again here, as
+/// every drawn name is.
+fn header(buf: &mut Buffer, area: Rect, y: u16, row: &Row, style: ratatui::style::Style) {
+    let inner = area.width - 1;
+    let style = style.add_modifier(Modifier::BOLD);
+    let close = close_x(area);
+    // The title leaves room for " x " when the button is drawn.
+    let room = usize::from(match close {
+        Some(x) => x.saturating_sub(area.x + 1),
+        None => inner,
+    });
+    buf.set_stringn(area.x, y, fit(&display_name(row), room), room, style);
+    if let Some(x) = close {
+        buf.set_string(x, y, CLOSE, style);
+    }
+}
+
+/// The line under a disconnected section's header (plan ssh-ws §2, D131): the state always
+/// (cut only on a panel too narrow for the word itself) and how to reconnect: in full on a
+/// wide panel, as the key alone on the default one (with the state's short word on the
+/// narrow 80x24 panel). In words, so it shows without colours
+/// and never reads as a missing folder's `✗`.
+fn status_line(
+    buf: &mut Buffer,
+    area: Rect,
+    y: u16,
+    (state, state_short, hint, short): &(String, String, String, String),
+    style: ratatui::style::Style,
+    plain: bool,
+    theme: &Theme,
+) {
+    let inner = usize::from(area.width - 1);
+    let style = if plain {
+        style.patch(theme.warning)
+    } else {
+        style
+    };
+    let fits = |s: &String| ratatui::text::Span::raw(s.as_str()).width() <= inner;
+    let text = [
+        format!("{STATUS_INDENT}{state} — {hint}"),
+        format!("{STATUS_INDENT}{state} · {short}"),
+        format!("{STATUS_INDENT}{state_short} · {short}"),
+    ]
+    .into_iter()
+    .find(fits)
+    .unwrap_or_else(|| fit(&format!("{STATUS_INDENT}{state}"), inner));
+    buf.set_stringn(area.x, y, text, inner, style);
 }
 
 /// A row's name as drawn: names may come from a server, so control and direction characters

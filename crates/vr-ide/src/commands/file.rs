@@ -1,8 +1,15 @@
 //! `file.*` commands. Every write to a user file goes through `Document::save*`.
+//!
+//! Places (plan ssh-ws §1): a command that acts on a document (save, Save All, close, reload,
+//! the questions about it) acts on the document's own place ([`doc_place`]), never on what is
+//! focused; a typed path (Open File, Save As) is a path of the active document's place, else
+//! of the active place ([`typed_place`]). A LOCAL document is written on this disk, a server
+//! document only through its place's jobs ([`crate::place_jobs`]).
 
 use std::path::{Path, PathBuf};
 
-use vr_core::{DiskState, DiskVersion, DocError};
+use vr_core::place::PlaceId;
+use vr_core::{DiskState, DiskVersion, DocError, Document};
 
 use super::dialog::{DialogAction, DocRef, reopen_with_error};
 use super::registry::{CmdArgs, CmdResult, CommandSpec};
@@ -49,6 +56,89 @@ fn save(app: &mut App, _: CmdArgs) -> CmdResult {
     Ok(())
 }
 
+/// The place of document `i`'s file (its `View.place`), fixed when the tab opened. A tab
+/// without a view (never made by the app) counts as the old window's place, so it is never
+/// taken for a local file in a remote window. In the old single-place remote window a LOCAL
+/// tab without a file (`/keys`, the AI diff, an untitled buffer: `View.place` is LOCAL by
+/// default) is the window's place too, so its Save As goes to the server as before places
+/// (review_S0 B5; S10a drops this case).
+pub fn doc_place(app: &App, i: usize) -> PlaceId {
+    let place = app
+        .views
+        .get(i)
+        .map_or_else(|| app.window_place(), |v| v.place);
+    let no_file = app.docs.get(i).is_some_and(|d| d.path.is_none());
+    if place.is_local() && no_file && app.is_remote() {
+        return app.window_place();
+    }
+    place
+}
+
+/// Whether document `i` is a file of an SSH place (saved, reloaded and checked through
+/// [`crate::place_jobs`], never on this disk).
+fn on_server(app: &App, i: usize) -> bool {
+    !doc_place(app, i).is_local()
+}
+
+/// The place a typed path names (Open File, a new untitled tab): the active document's place;
+/// without one, the old single-place remote window's place (every path typed there is the
+/// server's, review_S0 B5; S10a drops this case), else [`App::active_place`].
+pub fn typed_place(app: &App) -> PlaceId {
+    let file_tab =
+        app.active < app.docs.len() && app.views.get(app.active).is_some_and(|v| v.title.is_none());
+    if file_tab {
+        return doc_place(app, app.active);
+    }
+    if app.is_remote() {
+        return app.window_place();
+    }
+    app.active_place()
+}
+
+/// `path` typed for `place`, made absolute: the old window's place resolves as
+/// [`App::resolve`] does (its active root); another place against its own first folder. A
+/// relative path of a place without folders stays relative (its file system refuses it).
+pub fn resolve_at(app: &App, place: PlaceId, path: &Path) -> PathBuf {
+    if place == app.window_place() {
+        return app.resolve(path);
+    }
+    let base = crate::place_jobs::workspace_of(app, place)
+        .and_then(|ws| ws.primary())
+        .map(|r| r.path.clone());
+    match base {
+        Some(b) if !path.is_absolute() => crate::workspace::normalize(&b.join(path)),
+        _ => crate::workspace::normalize(path),
+    }
+}
+
+/// A new untitled tab on the place a typed path would name ([`typed_place`]), made active;
+/// returns its index. On an SSH place it is a server document (`Backing::External`): its
+/// Save As goes to that place's file system, and a LOCAL untitled buffer can never be saved
+/// to a server (the place's file system refuses a local-disk document). `None` (no tab) when
+/// the server document cannot be made.
+pub fn new_untitled(app: &mut App) -> Option<usize> {
+    let place = typed_place(app);
+    let mut doc = if place.is_local() {
+        Document::untitled()
+    } else {
+        // An empty server buffer under no name: only its bytes and its place are known.
+        let mut d = Document::from_bytes(Path::new("untitled"), Vec::new(), u64::MAX).ok()?;
+        d.path = None;
+        d
+    };
+    doc.buffer.set_options(app.buffer_options());
+    app.docs.push(doc);
+    app.views.push(crate::app::View {
+        follow_cursor: true,
+        place,
+        ..Default::default()
+    });
+    let i = app.docs.len() - 1;
+    app.set_active(i);
+    app.sync_syntax();
+    Some(i)
+}
+
 /// What [`save_doc`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SaveOutcome {
@@ -64,8 +154,9 @@ pub enum SaveOutcome {
 /// Saves document `i` through `Document::save`. A file changed on disk is never replaced
 /// here: the external-change prompt opens and the user decides (D64).
 pub fn save_doc(app: &mut App, i: usize) -> SaveOutcome {
-    // A remote window saves on a place job, through the server (R23).
-    if app.is_remote() {
+    // A server document saves on a place job of its own place, through the server (R23),
+    // whatever is focused.
+    if on_server(app, i) {
         return crate::place_jobs::save_remote(app, i, crate::place_jobs::AfterSave::Nothing);
     }
     let Some(doc) = app.docs.get(i) else {
@@ -86,9 +177,7 @@ pub fn save_doc(app: &mut App, i: usize) -> SaveOutcome {
     match result {
         Ok(saved) => {
             if let Some(p) = app.docs[i].path.clone() {
-                super::explorer::note_written(app, &p);
-                // settings.toml / keymap.toml apply when saved (T24).
-                app.config_file_changed(&p, true);
+                after_local_write(app, &p);
             }
             hard_link_notice(app, &name, saved);
             SaveOutcome::Saved
@@ -112,6 +201,17 @@ pub fn save_doc(app: &mut App, i: usize) -> SaveOutcome {
             SaveOutcome::Failed
         }
     }
+}
+
+/// What follows a write of a LOCAL document's file `p` (only LOCAL documents come here): the
+/// explorer hears of it while it shows this disk (the old remote window's explorer shows the
+/// server, whose file of the same path was not written), and settings.toml / keymap.toml
+/// apply when saved (T24; a LOCAL file only, never a server file of the same path).
+fn after_local_write(app: &mut App, p: &Path) {
+    if app.window_place().is_local() {
+        super::explorer::note_written(app, p);
+    }
+    app.config_file_changed(p, true);
 }
 
 /// Tells the AI sessions' change trackers about a save of the editor: before it (`begins`),
@@ -218,12 +318,13 @@ fn save_as(app: &mut App, args: CmdArgs) -> CmdResult {
         );
         return Ok(());
     };
-    let target = app.resolve(&target);
+    // The typed target is a file of the document's own place.
+    let target = resolve_at(app, doc_place(app, app.active), &target);
     if is_own_path(app, app.active, &target) {
         save_doc(app, app.active);
         return Ok(());
     }
-    if app.is_remote() {
+    if on_server(app, app.active) {
         crate::place_jobs::save_as_confirmed(app, app.active, target);
         return Ok(());
     }
@@ -252,11 +353,12 @@ pub fn answer_save_as(app: &mut App, widget: DialogWidget, doc: DocRef, text: &s
     if text.trim().is_empty() {
         return retry(app, widget, app.t("file.type_name").to_string());
     }
-    let target = app.resolve(std::path::Path::new(text.trim()));
-    if app.is_remote() {
+    // The typed name is a file of the document's own place.
+    let target = resolve_at(app, doc_place(app, i), Path::new(text.trim()));
+    if on_server(app, i) {
         return crate::place_jobs::save_as_remote(app, widget, doc, i, target);
     }
-    // place: guarded (a remote window returned above)
+    // place: guarded (a server document returned above)
     if target.is_dir() {
         return retry(
             app,
@@ -279,7 +381,7 @@ pub fn answer_save_as(app: &mut App, widget: DialogWidget, doc: DocRef, text: &s
         Ok(v) => v,
         Err(e) => return retry(app, widget, format!("{}: {e}", app.display_path(&target))),
     };
-    // place: guarded (a remote window returned above)
+    // place: guarded (a server document returned above)
     if target.symlink_metadata().is_ok() {
         return open_replace(app, i, target, Some(seen), None);
     }
@@ -346,15 +448,15 @@ fn reopen_replace(app: &mut App, i: usize, target: PathBuf, error: String) {
 /// version, a conflict copy, an error, no version read) brings the prompt back with the
 /// reason in it; nothing is written without a version the user was asked about.
 pub fn answer_replace(app: &mut App, doc: &DocRef, target: PathBuf, seen: Option<&DiskVersion>) {
-    // A remote window replaces through `place_jobs`; no local stat or write (SEC-R8).
-    if app.is_remote() {
+    let Some(i) = doc.find(app) else {
+        return;
+    };
+    // A server document replaces through `place_jobs`; no local stat or write (SEC-R8).
+    if on_server(app, i) {
         let msg = crate::place::not_available(app.lang(), "This command");
         app.warn(msg);
         return;
     }
-    let Some(i) = doc.find(app) else {
-        return;
-    };
     let name = app.display_path(&target);
     let Some(seen) = seen else {
         return reopen_replace(
@@ -431,23 +533,26 @@ pub enum SaveAsError {
     Failed(String),
 }
 
-/// True when `target` names the file of document `i`: the same path, or the same location
-/// once links and `.`/`..` are resolved.
+/// True when `target`, a path of document `i`'s place, names the file of document `i`: the
+/// same path, or the same location once links and `.`/`..` are resolved.
 fn is_own_path(app: &App, i: usize, target: &Path) -> bool {
     let Some(own) = app.docs.get(i).and_then(|d| d.path.as_deref()) else {
         return false;
     };
     // A server path is compared as written: canonicalize would ask this disk (SEC-R8).
-    if app.is_remote() {
+    if on_server(app, i) {
         return own == target;
     }
     own == target || location(own).is_some_and(|l| location(target) == Some(l))
 }
 
-/// Other tabs open on `target` (the same location).
+/// Other tabs open on `target` (the same location) of document `i`'s place: a tab of another
+/// place on the same path is another file (SEC-S2), never closed or renamed by this one's
+/// Save As.
 pub(crate) fn other_tabs_on(app: &App, i: usize, target: &Path) -> Vec<usize> {
+    let place = doc_place(app, i);
     (0..app.docs.len())
-        .filter(|&j| j != i && is_own_path(app, j, target))
+        .filter(|&j| j != i && doc_place(app, j) == place && is_own_path(app, j, target))
         .collect()
 }
 
@@ -467,10 +572,10 @@ pub(crate) fn check_other_tabs(app: &App, i: usize, target: &Path) -> Result<(),
 
 /// Canonical location of a path whose file may not exist (its folder must).
 fn location(p: &Path) -> Option<PathBuf> {
-    // place: guarded (is_own_path, local window only)
+    // place: guarded (is_own_path, LOCAL-place documents only)
     p.canonicalize()
         .ok()
-        // place: guarded (is_own_path, local window only)
+        // place: guarded (is_own_path, LOCAL-place documents only)
         .or_else(|| Some(p.parent()?.canonicalize().ok()?.join(p.file_name()?)))
 }
 
@@ -484,9 +589,9 @@ pub fn save_as_doc(
     target: &Path,
     seen: Option<&DiskVersion>,
 ) -> Result<(), SaveAsError> {
-    if app.is_remote() {
-        // A remote window saves through `place_jobs` (the server's file): this local write is
-        // never reached for a server path (SEC-R8), whoever calls it.
+    if on_server(app, i) {
+        // A server document saves through `place_jobs` (the server's file): this local write
+        // is never reached for a server path (SEC-R8), whoever calls it.
         return Err(SaveAsError::Failed(crate::place::not_available(
             app.lang(),
             "This command",
@@ -505,9 +610,9 @@ pub fn save_as_doc(
     doc.buffer.break_undo_group();
     let result = match (seen, injected_commit_error()) {
         (Some(_), Some(e)) => Err(e),
-        // place: guarded (a remote window returned at the top)
+        // place: guarded (a server document returned at the top)
         (Some(seen), None) => doc.save_as_seen(target, seen),
-        // place: guarded (a remote window returned at the top)
+        // place: guarded (a server document returned at the top)
         (None, _) => doc.save_as(target),
     };
     if matches!(result, Err(DocError::ChangedOnDisk)) {
@@ -527,10 +632,12 @@ pub fn save_as_doc(
     for j in other_tabs_on(app, i, target).into_iter().rev() {
         app.close_doc(j);
     }
-    app.rewatch(old.as_deref(), target);
-    super::explorer::note_written(app, target);
+    // `rewatch` goes to the window's watcher, which is this disk's only in a local window.
+    if app.window_place().is_local() {
+        app.rewatch(old.as_deref(), target);
+    }
     hard_link_notice(app, &name, saved);
-    app.config_file_changed(target, true);
+    after_local_write(app, target);
     app.dirty = true;
     Ok(())
 }
@@ -577,8 +684,8 @@ pub fn answer_close(app: &mut App, doc: &DocRef, button: usize) {
         return;
     };
     match button {
-        // The tab closes once the server confirmed the write.
-        0 if app.is_remote() => {
+        // A server tab closes once its server confirmed the write.
+        0 if on_server(app, i) => {
             crate::place_jobs::save_remote(app, i, crate::place_jobs::AfterSave::Close);
         }
         0 => {
@@ -605,11 +712,26 @@ pub fn discard_and_close(app: &mut App, i: usize) {
     }
 }
 
+/// Opens the typed `path` on the place it names ([`typed_place`]): a server place's file on
+/// that place's job (the tab of that place's file when one is open, never a tab of the same
+/// path on another place), a LOCAL file through [`App::open_path`].
+fn open_typed(app: &mut App, path: &Path) -> anyhow::Result<()> {
+    let place = typed_place(app);
+    if place.is_local() {
+        return app.open_path(path);
+    }
+    let path = resolve_at(app, place, path);
+    match crate::place_jobs::open_at(app, place, path, false) {
+        Some(Err(msg)) => Err(anyhow::Error::msg(msg)),
+        _ => Ok(()),
+    }
+}
+
 /// Without a path, asks for one ([`answer_open`]).
 fn open(app: &mut App, args: CmdArgs) -> CmdResult {
     match args {
         CmdArgs::Path(p) => {
-            if let Err(e) = app.open_path(&p) {
+            if let Err(e) = open_typed(app, &p) {
                 super::search::report_open_error(app, &e);
             }
             Ok(())
@@ -632,7 +754,7 @@ pub fn answer_open(app: &mut App, widget: DialogWidget, text: &str) {
     let err = if text.trim().is_empty() {
         Some(app.t("file.type_path").to_string())
     } else {
-        app.open_path(std::path::Path::new(text.trim()))
+        open_typed(app, Path::new(text.trim()))
             .err()
             .map(|e| e.to_string())
     };
@@ -673,8 +795,8 @@ pub fn answer_external_change(
 /// Keep mine on the save prompt: replaces only `seen`. Any refusal (a newer version, a
 /// conflict copy, an error, no version read) brings the prompt back with the reason in it.
 fn keep_mine(app: &mut App, i: usize, seen: Option<&DiskVersion>) {
-    // A remote window keeps its text through `place_jobs`; no local write (SEC-R8).
-    if app.is_remote() {
+    // A server document keeps its text through `place_jobs`; no local write (SEC-R8).
+    if on_server(app, i) {
         let msg = crate::place::not_available(app.lang(), "This command");
         app.warn(msg);
         return;
@@ -703,9 +825,7 @@ fn keep_mine(app: &mut App, i: usize, seen: Option<&DiskVersion>) {
     match result {
         Ok(saved) => {
             if let Some(p) = app.docs[i].path.clone() {
-                super::explorer::note_written(app, &p);
-                // settings.toml / keymap.toml apply when saved (T24).
-                app.config_file_changed(&p, true);
+                after_local_write(app, &p);
             }
             hard_link_notice(app, &name, saved);
         }
@@ -741,11 +861,11 @@ pub fn reload_doc(app: &mut App, i: usize) {
         }
         Err(e) => return app.error(e),
     }
-    if app.is_remote() {
+    if on_server(app, i) {
         return crate::place_jobs::reload_remote(app, i);
     }
     if let Some(doc) = app.docs.get_mut(i) {
-        // place: guarded (a remote window returned above)
+        // place: guarded (a server document returned above)
         match doc.reload() {
             Ok(()) => app.syntax.reset(i),
             Err(e) => app.error(app.tf("file.reload_failed", &[("error", &e)])),

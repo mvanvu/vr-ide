@@ -202,8 +202,7 @@ const MARKED: &[(&str, &str, usize)] = &[
     // The new local shell's folder is a `LocalPath` (S5, SEC-S6).
     ("commands/terminal.rs", "local", 2),
     ("folder_picker.rs", "guarded", 5),
-    ("git.rs", "fenced", 4),
-    ("git.rs", "guarded", 2),
+    ("git.rs", "guarded", 9),
     ("git.rs", "local-state", 2),
     // local-only (SEC-O13)
     ("orch/mcp.rs", "local-state", 1),
