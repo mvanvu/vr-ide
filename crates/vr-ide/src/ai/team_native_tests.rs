@@ -64,7 +64,7 @@ struct Logged {
 
 impl Env {
     /// An app whose claude is [`LEADER`], with a 0700 state folder, a statusLine helper and a
-    /// `.vr-team/` folder; `orch`: the runtime runs (its sockets under `<tmp>/run`).
+    /// `.ai-dev-team/` folder; `orch`: the runtime runs (its sockets under `<tmp>/run`).
     fn new(orch: bool) -> Env {
         let (d, mut app) = ai_app();
         let state = d.path().join(".state");
@@ -81,7 +81,7 @@ impl Env {
         );
         app.settings.ai_tools[0] = tool("claude", &leader, true);
         app.ai.usage_exe = Some(script(d.path(), "helper", "#!/bin/sh\nexit 0\n"));
-        std::fs::create_dir(d.path().join(".vr-team")).unwrap();
+        std::fs::create_dir(d.path().join(".ai-dev-team")).unwrap();
         let run = d.path().join("run");
         if orch {
             app.orch = Runtime::for_test(Paths {
@@ -671,4 +671,108 @@ fn team_start_runtime_restart_retires_native_grants_with_one_notice() {
     assert!(g.bound);
     assert_native(&e, &l[1], g.token(), g.config());
     assert_eq!(restarted(&e), 1);
+}
+
+// ---------------------------------------------------------------- state folder move (P4-3)
+
+impl Env {
+    /// The legacy state folder (with a board) instead of `.ai-dev-team/`; `orch`: a runtime is
+    /// set up (it finds no state folder yet).
+    fn legacy(orch: bool) -> Env {
+        let mut e = Env::new(false);
+        std::fs::remove_dir(e.d.path().join(crate::orch::STATE_DIR)).unwrap();
+        let ws =
+            e.d.path()
+                .join(crate::orch::LEGACY_STATE_DIR)
+                .join("workspace");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("02_tasks.md"), "board\n").unwrap();
+        if orch {
+            e.app.orch = Runtime::for_test(Paths {
+                run_dir: e.run.clone(),
+                log_dir: e.d.path().join("logs"),
+                state_dir: e.d.path().join("state"),
+            });
+        }
+        e.step();
+        e
+    }
+
+    fn state_dirs(&self) -> (bool, bool) {
+        (
+            self.d.path().join(crate::orch::LEGACY_STATE_DIR).exists(),
+            self.d.path().join(crate::orch::STATE_DIR).exists(),
+        )
+    }
+}
+
+/// AC-T6: Start Team moves the legacy folder before the leader starts; the runtime starts on
+/// the moved folder at once, so the first leader is already native.
+#[test]
+fn team_start_moves_the_legacy_state_folder_before_the_leader_starts() {
+    let mut e = Env::legacy(true);
+    assert!(e.app.orch.get().is_none(), "no state folder yet");
+    super::start(&mut e.app, "").unwrap();
+    e.settle();
+    assert_eq!(e.state_dirs(), (false, true));
+    assert_eq!(
+        std::fs::read_to_string(e.d.path().join(".ai-dev-team/workspace/02_tasks.md")).unwrap(),
+        "board\n"
+    );
+    assert!(
+        e.app.orch.orchestrates(e.d.path()),
+        "runtime on the new folder"
+    );
+    let l = e.starts(1);
+    let g = e.grant(0);
+    assert_native(&e, &l[0], g.token(), g.config());
+    let said = e.team_notices();
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains("renamed"), "{said:?}");
+}
+
+/// AC-T6: while a team tab of the folder runs in this window, nothing moves (one notice).
+#[test]
+fn team_start_with_a_run_active_leaves_the_legacy_folder() {
+    let mut e = Env::new(false);
+    std::fs::remove_dir(e.d.path().join(crate::orch::STATE_DIR)).unwrap();
+    super::start(&mut e.app, "").unwrap();
+    e.settle();
+    e.starts(1);
+    assert!(e.app.ai.sessions[0].team && e.app.ai.sessions[0].running());
+    std::fs::create_dir(e.d.path().join(crate::orch::LEGACY_STATE_DIR)).unwrap();
+    let before = e.team_notices().len();
+    super::start(&mut e.app, "").unwrap();
+    e.settle();
+    assert_eq!(e.state_dirs(), (true, false));
+    // The new notices: the move's one, and the prose-path notice of this runtime-less window.
+    let said = e.team_notices();
+    let new: Vec<&String> = said[before..].iter().collect();
+    assert_eq!(new.len(), 2, "{said:?}");
+    assert_eq!(
+        new.iter().filter(|t| t.contains("active")).count(),
+        1,
+        "{said:?}"
+    );
+}
+
+/// AC-T6, SEC-O13: a remote window never migrates (the start is refused first).
+#[test]
+fn team_start_in_a_remote_window_never_moves_the_legacy_folder() {
+    use crate::place::RemotePlace;
+    use vr_remote::fs::RemoteFs;
+    use vr_remote::testkit;
+    let mut e = Env::legacy(false);
+    let install = tempfile::tempdir().unwrap();
+    let (remote, _handle) = testkit::remote(install.path());
+    let fs = RemoteFs::new(remote.clone());
+    let place = RemotePlace::new(remote, Arc::new(fs.clone()))
+        .with_target("devbox")
+        .with_server(fs);
+    e.app.become_remote(place).expect("turns remote");
+    e.step();
+    assert!(super::start(&mut e.app, "").is_err());
+    assert!(super::local_repo(&e.app, &e.root).is_none());
+    e.settle();
+    assert_eq!(e.state_dirs(), (true, false));
 }

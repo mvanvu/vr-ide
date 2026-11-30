@@ -982,7 +982,7 @@ pub(crate) mod testkit {
             r.write(&r.root, "b.txt", "b\n");
             r.git(&r.root, &["add", "src/a.rs", "b.txt"]);
             r.git(&r.root, &["commit", "-q", "-m", "init"]);
-            r.write(&r.root, ".vr-team/workspace/02_tasks-x.md", BOARD);
+            r.write(&r.root, ".ai-dev-team/workspace/02_tasks-x.md", BOARD);
             r
         }
 
@@ -1018,9 +1018,9 @@ pub(crate) mod testkit {
         }
     }
 
-    /// The lock needs `.vr-team/` first; it is taken once the folder exists.
+    /// The lock needs `.ai-dev-team/` first; it is taken once the folder exists.
     fn placeholder_lock(root: &Path) -> OrchestratorLock {
-        std::fs::create_dir_all(root.join(".vr-team/workspace")).unwrap();
+        std::fs::create_dir_all(root.join(".ai-dev-team/workspace")).unwrap();
         OrchestratorLock::try_acquire(root).unwrap().unwrap()
     }
 
@@ -1094,7 +1094,8 @@ mod tests {
             }
         );
         // The rendered markdown shows the new status too.
-        let md = std::fs::read_to_string(r.root.join(".vr-team/workspace/02_tasks-x.md")).unwrap();
+        let md =
+            std::fs::read_to_string(r.root.join(".ai-dev-team/workspace/02_tasks-x.md")).unwrap();
         assert!(md.contains("| in progress |"), "{md}");
 
         // In scope: src/a.rs (modified), docs/new.md (untracked). Out: b.txt, extra.txt, src/z.rs.
@@ -1389,7 +1390,7 @@ mod tests {
         let s = git.start_task(&boards, "T1").unwrap();
         // A post-commit hook edits the markdown while the commit runs: the record re-imports
         // the diverged board first, then records.
-        let md = r.root.join(".vr-team/workspace/02_tasks-x.md");
+        let md = r.root.join(".ai-dev-team/workspace/02_tasks-x.md");
         let hook = r.root.join(".git/hooks/post-commit");
         std::fs::write(
             &hook,

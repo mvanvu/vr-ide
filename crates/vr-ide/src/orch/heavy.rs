@@ -47,7 +47,7 @@ const LOG_PREFIX: &str = "heavy-";
 pub struct HeavyConfig {
     /// `AI_DEV_TEAM_LOCK`, else `$TMPDIR` (or /tmp) + `ai-dev-team-heavy.lock`.
     pub lock: PathBuf,
-    /// `AI_DEV_TEAM_SLOTS`, else `heavy_slots` in `.vr-team/local.md`, else max(1, threads / 8).
+    /// `AI_DEV_TEAM_SLOTS`, else `heavy_slots` in `.ai-dev-team/local.md`, else max(1, threads / 8).
     pub slots: usize,
     /// `AI_DEV_TEAM_LOCK_WAIT` (default 1800 s).
     pub wait: Duration,
@@ -154,7 +154,7 @@ fn output_within(mut cmd: Command, limit: Duration) -> Option<std::process::Outp
     }
 }
 
-/// `<root>/.vr-team/local.md` when it is a file. Like run-heavy.sh (T9) there is no fallback to
+/// `<root>/.ai-dev-team/local.md` when it is a file. Like run-heavy.sh (T9) there is no fallback to
 /// the pre-D110 `.ai-dev-team/local.md`.
 fn local_md_at(root: &Path) -> Option<PathBuf> {
     let file = root.join(super::STATE_DIR).join("local.md");
@@ -981,9 +981,9 @@ mod tests {
         assert_eq!(c.wait, Duration::from_secs(1800));
         assert_eq!(c.wall, Some(Duration::from_secs(1800)));
         // local.md in the working directory.
-        std::fs::create_dir(root.join(".vr-team")).unwrap();
+        std::fs::create_dir(root.join(".ai-dev-team")).unwrap();
         std::fs::write(
-            root.join(".vr-team/local.md"),
+            root.join(".ai-dev-team/local.md"),
             "machine: x\nheavy_slots: 3   # two agents\nheavy_slots: 9\n",
         )
         .unwrap();
@@ -1010,8 +1010,8 @@ mod tests {
     fn local_md_comes_from_the_main_worktree_in_a_git_worktree() {
         let dir = tempfile::tempdir().unwrap();
         let main = dir.path().join("main");
-        std::fs::create_dir_all(main.join(".vr-team")).unwrap();
-        std::fs::write(main.join(".vr-team/local.md"), "heavy_slots: 4\n").unwrap();
+        std::fs::create_dir_all(main.join(".ai-dev-team")).unwrap();
+        std::fs::write(main.join(".ai-dev-team/local.md"), "heavy_slots: 4\n").unwrap();
         let git = |args: &[&str], cwd: &Path| {
             let st = Command::new("git")
                 .args(args)
@@ -1481,17 +1481,18 @@ mod tests {
     }
 
     #[test]
-    fn local_md_is_read_from_the_vr_team_folder_only_like_the_script() {
-        // D110 / T9: the script reads `.vr-team/local.md` only; a leftover `.ai-dev-team/local.md`
-        // is ignored on both sides.
+    fn local_md_is_read_from_the_state_folder_only_like_the_script() {
+        // D120 / T9: the script reads `.ai-dev-team/local.md` only; a leftover `local.md` in the
+        // legacy folder is ignored on both sides.
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let lock = root.join("l.lock");
         let env = [("AI_DEV_TEAM_LOCK", lock.to_str().unwrap())];
         let none = HeavyConfig::resolve(root, lookup(&env)).slots;
         assert_eq!(none, script_slots(root, &env));
-        std::fs::create_dir(root.join(".ai-dev-team")).unwrap();
-        std::fs::write(root.join(".ai-dev-team/local.md"), "heavy_slots: 3\n").unwrap();
+        let legacy = root.join(crate::orch::LEGACY_STATE_DIR);
+        std::fs::create_dir(&legacy).unwrap();
+        std::fs::write(legacy.join("local.md"), "heavy_slots: 3\n").unwrap();
         assert_eq!(
             HeavyConfig::resolve(root, lookup(&env)).slots,
             none,
@@ -1501,10 +1502,10 @@ mod tests {
         std::fs::create_dir(root.join(crate::orch::STATE_DIR)).unwrap();
         assert_eq!(HeavyConfig::resolve(root, lookup(&env)).slots, none);
         assert_eq!(script_slots(root, &env), none);
-        std::fs::write(root.join(".vr-team/local.md"), "heavy_slots: 6\n").unwrap();
+        std::fs::write(root.join(".ai-dev-team/local.md"), "heavy_slots: 6\n").unwrap();
         assert_eq!(HeavyConfig::resolve(root, lookup(&env)).slots, 6);
         assert_eq!(script_slots(root, &env), 6);
-        assert_eq!(crate::orch::STATE_DIR, ".vr-team");
+        assert_eq!(crate::orch::STATE_DIR, ".ai-dev-team");
     }
 
     #[test]

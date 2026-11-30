@@ -248,6 +248,169 @@ impl GitWriter {
         self.head(&wt)
     }
 
+    /// Read only: the files the index of the main worktree tracks under the directory `dir`
+    /// (repo-relative), sorted. A `dir` that is a symlink is refused, never followed.
+    pub fn tracked_files(&self, dir: &Path) -> Result<Vec<PathBuf>> {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = validate::dir_path(&self.root, dir)?;
+        let out = ok(
+            self.runner.git(
+                &self.root,
+                &[os("ls-files"), os("-z"), os("--"), dir.as_os_str()],
+            )?,
+            "ls-files",
+        )?;
+        let mut files: Vec<PathBuf> = out
+            .split(|&b| b == 0)
+            .filter(|e| !e.is_empty())
+            .map(|p| PathBuf::from(OsStr::from_bytes(p)))
+            .collect();
+        files.sort();
+        Ok(files)
+    }
+
+    /// Moves the directory `from` to `to` (repo-relative, `to` absent) in the main worktree
+    /// with `git mv`, then commits the rename and nothing else: the commit is HEAD's tree with
+    /// HEAD's entries under `from` renamed under `to`, built in a private index, so other
+    /// staged or unstaged changes (inside the folder too) stay as they were, at their new
+    /// paths. Untracked and ignored files move with the folder. A failed commit (hook,
+    /// signing) moves the folder back. Hooks run as configured. Returns the new HEAD.
+    pub fn move_dir(&self, from: &Path, to: &Path, message: &str) -> Result<Oid> {
+        use std::os::unix::ffi::OsStrExt;
+        let message = validate::message(message)?;
+        let from = validate::dir_path(&self.root, from)?;
+        let to = validate::dir_path(&self.root, to)?;
+        match std::fs::symlink_metadata(self.root.join(&from)) {
+            Ok(m) if m.is_dir() => {}
+            _ => {
+                return Err(WriteError::Refused(format!(
+                    "{from:?} is not a directory here"
+                )));
+            }
+        }
+        if std::fs::symlink_metadata(self.root.join(&to)).is_ok() {
+            return Err(WriteError::Refused(format!("{to:?} already exists")));
+        }
+        if self.has_unmerged(&self.root)? {
+            return Err(WriteError::Refused(
+                "the index has unmerged entries; nothing was moved".into(),
+            ));
+        }
+        let head = self.head(&self.root)?;
+        let listed = ok(
+            self.runner.git(
+                &self.root,
+                &[
+                    os("ls-tree"),
+                    os("-r"),
+                    os("-z"),
+                    os("--full-tree"),
+                    os(head.as_str()),
+                    os("--"),
+                    from.as_os_str(),
+                ],
+            )?,
+            "ls-tree",
+        )?;
+        // Each entry is `<mode> <type> <oid>\t<path>`; the paths all start with `from/`.
+        let prefix = from.as_os_str().as_bytes();
+        let mut info = Vec::new();
+        for entry in listed.split(|&b| b == 0).filter(|e| !e.is_empty()) {
+            let Some(tab) = entry.iter().position(|&b| b == b'\t') else {
+                return Err(WriteError::Io("ls-tree: entry without a path".into()));
+            };
+            let (meta, path) = (&entry[..tab], &entry[tab + 1..]);
+            let mut fields = meta.split(|&b| b == b' ');
+            let (Some(mode), Some(_), Some(oid)) = (fields.next(), fields.next(), fields.next())
+            else {
+                return Err(WriteError::Io("ls-tree: short entry".into()));
+            };
+            let Some(rest) = path
+                .strip_prefix(prefix)
+                .filter(|r| r.first() == Some(&b'/'))
+            else {
+                return Err(WriteError::Io("ls-tree: entry outside the folder".into()));
+            };
+            // Mode 0 removes the old path from the private index; the second line adds it
+            // under the new name with the blob HEAD has.
+            info.extend_from_slice(b"0 ");
+            info.extend(std::iter::repeat_n(b'0', oid.len()));
+            info.push(b'\t');
+            info.extend_from_slice(path);
+            info.push(0);
+            info.extend_from_slice(mode);
+            info.push(b' ');
+            info.extend_from_slice(oid);
+            info.push(b'\t');
+            info.extend_from_slice(to.as_os_str().as_bytes());
+            info.extend_from_slice(rest);
+            info.push(0);
+        }
+        if info.is_empty() {
+            return Err(WriteError::Refused(format!(
+                "nothing under {from:?} is committed; nothing was moved"
+            )));
+        }
+        let signing = sign::enabled(&self.runner, &self.root)?;
+        if signing {
+            sign::probe(&self.runner, &self.root)?;
+        }
+        let scratch = tempfile::Builder::new()
+            .prefix("vr-git-write-index-")
+            .tempdir()
+            .map_err(|e| WriteError::Io(format!("index dir: {e}")))?;
+        let index = scratch.path().join("index");
+        ok(
+            self.runner.git_index(
+                &self.root,
+                Some(&index),
+                &[os("read-tree"), os(head.as_str())],
+                None,
+            )?,
+            "read-tree",
+        )?;
+        ok(
+            self.runner.git_index(
+                &self.root,
+                Some(&index),
+                &[os("update-index"), os("-z"), os("--index-info")],
+                Some(&info),
+            )?,
+            "update-index",
+        )?;
+        ok(
+            self.runner.git(
+                &self.root,
+                &[os("mv"), os("--"), from.as_os_str(), to.as_os_str()],
+            )?,
+            "mv",
+        )?;
+        let msg = message_file(message)?;
+        let out = self.runner.git_index(
+            &self.root,
+            Some(&index),
+            &[os("commit"), os("-F"), msg.path().as_os_str()],
+            None,
+        )?;
+        if out.code != 0 {
+            let back = self.runner.git(
+                &self.root,
+                &[os("mv"), os("--"), to.as_os_str(), from.as_os_str()],
+            );
+            let mut out = out;
+            if !matches!(&back, Ok(o) if o.code == 0) {
+                out.stderr.push_str(&format!(
+                    "\n(the folder could not be moved back to {from:?})"
+                ));
+            }
+            if signing && sign::is_sign_failure(&out.stderr) {
+                return Err(WriteError::Signing(out.stderr));
+            }
+            ok(out, "commit")?;
+        }
+        self.head(&self.root)
+    }
+
     /// `git merge --no-ff <branch>` in the integration worktree. A conflict (unmerged index
     /// entries) is [`WriteError::Conflict`]; call [`GitWriter::merge_abort`] next. A merge a
     /// hook or the signer stopped is [`WriteError::Failed`] / [`WriteError::Signing`], with the

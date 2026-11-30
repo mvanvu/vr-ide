@@ -161,6 +161,18 @@ impl Runner {
 
     /// Run git in `cwd`; a non-zero exit is returned in [`Output::code`].
     pub fn git(&self, cwd: &Path, args: &[&OsStr]) -> Result<Output> {
+        self.git_index(cwd, None, args, None)
+    }
+
+    /// [`Runner::git`] on the index file `index` (`GIT_INDEX_FILE`, absolute) instead of the
+    /// worktree's own, with `stdin` fed to git when given.
+    pub fn git_index(
+        &self,
+        cwd: &Path,
+        index: Option<&Path>,
+        args: &[&OsStr],
+        stdin: Option<&[u8]>,
+    ) -> Result<Output> {
         let mut cmd = Command::new(&self.exe);
         // GIT_CONFIG_COUNT has command-line scope: it beats the repo's own config.
         let mut vars: Vec<(OsString, OsString)> = vec![(
@@ -172,6 +184,9 @@ impl Runner {
             vars.push((format!("GIT_CONFIG_VALUE_{i}").into(), (*v).into()));
         }
         vars.push(("GIT_ALLOW_PROTOCOL".into(), "none".into()));
+        if let Some(index) = index {
+            vars.push(("GIT_INDEX_FILE".into(), index.into()));
+        }
         cmd.arg("--no-pager").arg("--literal-pathspecs");
         cmd.args(args);
         let name = args
@@ -181,7 +196,7 @@ impl Runner {
         let call = Call {
             cwd,
             args,
-            stdin: None,
+            stdin,
             timeout: self.opts.timeout,
         };
         self.spawn(cmd, &name, &vars, call)
