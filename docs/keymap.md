@@ -192,6 +192,7 @@ A `ctrl+space` binding you add to `[terminal]` wins over the NUL rule.
 | Command | Title |
 |---|---|
 | `file.reload` | Reload File from Disk |
+| `ide.reload` | IDE: Reload (also `/reload`: restart vr-ide on the same files, terminals and AI sessions) |
 | `file.save_overwrite` | Save (overwrite) |
 | `search.project` | Search in Project (the find box in Project scope; `ctrl+f` twice does the same) |
 | `search.replace_project` | Replace in Project (every folder, with the replace row) |

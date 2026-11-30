@@ -6,7 +6,7 @@ use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use vr_ide::app::App;
 use vr_ide::frontend::{self, Crossterm, Frontend, restore_terminal};
-use vr_ide::{cli, clipboard, detach, event_loop, recovery, session, ui};
+use vr_ide::{cli, clipboard, detach, event_loop, recovery, reload, session, ui};
 
 fn main() -> Result<()> {
     let mut argv = std::env::args_os();
@@ -24,6 +24,12 @@ fn main() -> Result<()> {
             let code = vr_ide::ai::login::run_launcher(&l.state, &l.tool, &l.account, &l.target);
             std::process::exit(code);
         }
+    }
+    // An IDE reload asks the binary it will start whether it takes the reload (D116): the
+    // answer only, nothing else starts.
+    if let Some(reply) = reload::probe_reply(&args) {
+        println!("{reply}");
+        return Ok(());
     }
     // claude's statusLine helper (SEC-23): before the panic hook, session, config and terminal.
     if let Some(report) = cli::ai_statusline(&args) {
@@ -80,11 +86,30 @@ fn main() -> Result<()> {
     if detached && !window {
         detach::start_error("no display to open the window on");
     }
-    let launch = match cli::resolve(&args, &std::env::current_dir()?) {
-        Ok(l) => l,
+    // An IDE reload's new vr-ide (D116): the window state comes from the reload file.
+    let reloaded_from = match reload::take_flag(&mut args) {
+        Ok(pid) => pid,
         Err(e) => {
             eprintln!("vr-ide: {e}");
             std::process::exit(2);
+        }
+    };
+    // Reload files older than a day (a younger one stays for its recovery command).
+    reload::sweep(&vr_config::state_dir(), std::time::SystemTime::now());
+    let launch = if reloaded_from.is_some() {
+        cli::Launch {
+            workspace: vr_ide::workspace::Workspace::empty(),
+            open_files: Vec::new(),
+            notices: Vec::new(),
+            session: false,
+        }
+    } else {
+        match cli::resolve(&args, &std::env::current_dir()?) {
+            Ok(l) => l,
+            Err(e) => {
+                eprintln!("vr-ide: {e}");
+                std::process::exit(2);
+            }
         }
     };
     // Bad arguments are reported above, in the terminal; from here the window runs in a
@@ -140,7 +165,10 @@ fn main() -> Result<()> {
         session: keep_session,
     } = launch;
     // `--session` only (D2): lock and read the saved session, which names the roots.
-    let (workspace, restore) = if keep_session {
+    let (workspace, restore) = if let Some(pid) = reloaded_from {
+        let started = session::start_reload(&vr_config::state_dir(), pid);
+        (started.workspace, Some(started.restore))
+    } else if keep_session {
         let started = session::start(&vr_config::state_dir());
         (started.workspace, Some(started.restore))
     } else {
@@ -178,7 +206,7 @@ fn main() -> Result<()> {
         let recovery_dir = vr_config::state_dir().join("recovery");
         match vr_ide::window_frontend::run(display, &mut app, &recovery_dir) {
             Ok(run) => {
-                return event_loop::exit_with(
+                let result = event_loop::exit_with(
                     run.result,
                     &mut app,
                     &recovery_dir,
@@ -186,6 +214,7 @@ fn main() -> Result<()> {
                     &mut || run.sigterm.enable(),
                     vr_ide::commands::search::EXIT_WAIT,
                 );
+                return restart_if_reloading(result, app, reload::Mode::Window);
             }
             // The launcher, still in the terminal, runs the terminal UI instead.
             Err(e) if detach::is_child() => detach::start_error(&e.to_string()),
@@ -201,13 +230,24 @@ fn main() -> Result<()> {
     let result = run(&mut app);
     // Terminal and recovery first, then the bounded wait for a project replace, then the
     // exit messages (readable now that the alternate screen is gone).
-    event_loop::exit(
+    let result = event_loop::exit(
         result,
         &mut app,
         &vr_config::state_dir().join("recovery"),
         &mut restore_if_entered,
         vr_ide::commands::search::EXIT_WAIT,
-    )
+    );
+    restart_if_reloading(result, app, reload::Mode::Tui)
+}
+
+/// After the exit sequence of a reload (D116): the App is dropped (every lock and socket let
+/// go), then the new vr-ide starts (the terminal UI is replaced in the same terminal). A start
+/// that still fails is reported with the command that restores the window by hand.
+fn restart_if_reloading(result: Result<()>, app: App, mode: reload::Mode) -> Result<()> {
+    let mut launcher = reload::System {
+        log: vr_config::state_dir().join(detach::LOG_NAME),
+    };
+    reload::finish(app, result, mode, &mut launcher)
 }
 
 /// Starts the window in a process of its own session and waits until it shows: then this

@@ -38,6 +38,9 @@ const TEAM_AGENT: Where = LocalOnly("The team agent view");
 pub const COMMANDS: &[(&str, Where)] = &[
     ("app.quit", Any),
     ("app.palette", Any),
+    // D116: restarts the local vr-ide; a remote window comes back as its session restore does
+    // (the workspace first in the recent remote list, reconnected from there).
+    ("ide.reload", Any),
     ("file.save", RemoteOk),
     ("file.save_as", RemoteOk),
     ("file.save_overwrite", RemoteOk),
@@ -139,7 +142,7 @@ pub const COMMANDS: &[(&str, Where)] = &[
 /// Every slash command name (without the slash).
 pub const SLASH: &[(&str, Where)] = &[
     ("save-as", RemoteOk),
-    ("reload", RemoteOk),
+    ("reload-file", RemoteOk),
     ("rename", RemoteOk),
     ("copy-path", Any),
     ("copy-relpath", Any),
@@ -173,6 +176,7 @@ pub const SLASH: &[(&str, Where)] = &[
     ("keymap", LocalOnly("Editing keymap.toml")),
     ("keys", LocalOnly("The key table")),
     ("help", Any),
+    ("reload", Any),
     ("q", Any),
     ("q!", Any),
 ];

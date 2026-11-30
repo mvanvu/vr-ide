@@ -6,7 +6,7 @@ expression: t.backend()
 " v┌ Command Palette ─────────────────┐  "
 " T│> /                               │  "
 "  │ /save-as [path]  Save under ano… │  "
-" C│ /reload  Reload the file from d… │— "
+" C│ /reload-file  Reload the file f… │— "
 " R│ /rename <name>  Rename the file… │— "
 " D│ ──────────────────────────────── │— "
 " c│ /save-as [path]  Save under      │  "

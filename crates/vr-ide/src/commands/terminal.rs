@@ -189,6 +189,15 @@ impl TermTab {
         (!name.is_empty()).then(|| name.to_string())
     }
 
+    /// The PTY's foreground process group (`tcgetpgrp`); `None` for a server PTY, whose group
+    /// id is the server's, and for a fake tab.
+    pub fn foreground_pgid(&self) -> Option<u32> {
+        if self.remote {
+            return None;
+        }
+        self.term.as_ref()?.foreground_pgid()
+    }
+
     /// Columns and rows of the PTY (of the grid for a fake tab).
     pub fn size(&self) -> (u16, u16) {
         self.term.as_ref().map_or(

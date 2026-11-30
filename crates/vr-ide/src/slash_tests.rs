@@ -100,6 +100,8 @@ fn registry_has_the_phase_1_commands_once() {
         "team",
         // R28d.
         "remote",
+        // RL-1 (D116): `/reload` restarts the IDE; the file reload is `/reload-file`.
+        "reload-file",
     ];
     let names: Vec<&str> = SLASH_COMMANDS.iter().map(|c| c.name).collect();
     for w in want {
@@ -137,6 +139,14 @@ fn parse_reports_bad_commands_and_arguments() {
         parse(crate::i18n::Lang::En, "/reload now").unwrap_err(),
         "/reload takes no argument"
     );
+    assert_eq!(
+        parse(crate::i18n::Lang::En, "/reload-file now").unwrap_err(),
+        "/reload-file takes no argument"
+    );
+    let (c, _) = parse(crate::i18n::Lang::En, "/reload").unwrap();
+    assert_eq!(c.name, "reload");
+    let (c, _) = parse(crate::i18n::Lang::En, "/reload-file").unwrap();
+    assert_eq!(c.name, "reload-file");
     assert_eq!(
         parse(crate::i18n::Lang::En, "/run").unwrap_err(),
         "/run needs <command>"
@@ -251,9 +261,9 @@ fn tab_completes_the_command_name() {
         "a command with an argument gets a space"
     );
     let (mut app, _) = test_app(Path::new("/p"));
-    slash(&mut app, "/rel");
+    slash(&mut app, "/reload-");
     key(&mut app, KeyCode::Tab);
-    assert_eq!(input(&app), "/reload");
+    assert_eq!(input(&app), "/reload-file");
     // Several matches: the highlighted one.
     let (mut app, _) = test_app(Path::new("/p"));
     slash(&mut app, "/term");
@@ -341,10 +351,10 @@ fn save_as_refuses_a_folder_and_no_file() {
 }
 
 #[test]
-fn reload_reads_the_file_again() {
+fn reload_file_reads_the_file_again() {
     let (_d, path, mut app, _) = app_with_file("a\n");
     std::fs::write(&path, "fresh\n").unwrap();
-    slash(&mut app, "/reload");
+    slash(&mut app, "/reload-file");
     key(&mut app, KeyCode::Enter);
     assert!(app.palette.is_none(), "{:?}", error(&app));
     assert_eq!(
@@ -352,7 +362,7 @@ fn reload_reads_the_file_again() {
         "fresh\n"
     );
     let (mut app, _) = test_app(Path::new("/p"));
-    slash(&mut app, "/reload");
+    slash(&mut app, "/reload-file");
     key(&mut app, KeyCode::Enter);
     assert_eq!(error(&app).as_deref(), Some("no file is open"));
 }

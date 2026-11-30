@@ -259,7 +259,8 @@ files of `/ssh -i`), `/ssh` hosts and `/ai` tools; a second `tab` lists the cand
 | New file (created on disk at once; there are no untitled buffers; in the active file's folder, else the explorer's selected folder, else the active workspace folder; in the explorer it asks File / Folder first; in a focused terminal it opens a new terminal) | `ctrl+n` |
 | Save | `ctrl+s` |
 | Save As (a new file name, relative to the project root) | `ctrl+shift+s` |
-| Reload the file from disk | palette: Reload File from Disk |
+| Reload the file from disk | palette: Reload File from Disk, or `/reload-file` |
+| Restart vr-ide (the installed build) on the same files, terminals and AI sessions; the commands running in terminals run again | palette: IDE: Reload, or `/reload` |
 | Close the tab (in a focused terminal `ctrl+w` closes that terminal instead; an AI session gets the key) | `ctrl+w`, or left click the `x` at the end of its label (any tab, without switching to it) |
 | Next / previous tab | `f9` / `shift+f9` |
 | Command palette | `F1` |

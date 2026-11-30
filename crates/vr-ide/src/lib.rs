@@ -24,6 +24,7 @@ pub mod place_jobs;
 pub mod place_table;
 mod recent_files;
 pub mod recovery;
+pub mod reload;
 pub mod remote;
 pub mod session;
 pub mod ssh;
@@ -86,6 +87,8 @@ mod nested_add_tests;
 mod place_audit_tests;
 #[cfg(test)]
 mod place_tests;
+#[cfg(test)]
+mod reload_tests;
 #[cfg(test)]
 mod remote_ai_tests;
 #[cfg(test)]

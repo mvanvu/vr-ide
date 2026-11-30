@@ -60,6 +60,21 @@ vr-ide window) is refused, never overwritten. `/q!` quits without asking about u
 copy goes to the recovery folder); running terminals still ask first, and "Quit anyway" then still
 discards.
 
+`/reload` (palette: IDE: Reload) closes this vr-ide and starts the installed vr-ide again: after
+`scripts/install.sh` it runs the new build. Nothing reloads or redraws by itself while vr-ide runs;
+only this command restarts it. Before anything closes it checks that the binary starts and takes
+this reload (it asks it with a hidden `--reload-probe`; if not, an error says why and vr-ide keeps
+running), keeps unsaved changes in the recovery folder, and records the command running in each
+local terminal (read from `/proc`): a command the shell started whose own input and output are
+the terminal is recorded (`npm run dev`, `make`, `cargo watch` with their children), never a
+pipeline, a redirect, a background job or an interactive shell.
+The new vr-ide (a window started as the desktop launcher starts it, or the terminal UI in the same
+terminal) reopens the folders, files, layout, terminals and AI sessions (each on its own
+conversation), types each recorded command into its terminal (the folder it was typed in) and
+says so: "Reloaded: 2 terminals re-ran their command; 1 command not run again (…)". A remote window comes
+back as its session restore does: the workspace first in the recent remote list.
+`/reload-file` (palette: Reload File from Disk) reads the active file from disk again.
+
 `/theme` changes the theme for this session; set `theme` in `settings.toml` to keep it.
 `/term right` and `/term bottom` move the terminal panel for this session, as `ctrl+f7`
 (Terminal: Toggle Panel Position) does; set `terminal_position` in `settings.toml` to keep it.
@@ -146,7 +161,7 @@ protocol does not send are marked).
 | Command | What it does |
 |---|---|
 | `/save-as [path]` | Save under another name (no path: the Save As prompt) |
-| `/reload` | Reload the file from disk |
+| `/reload-file` | Reload the file from disk |
 | `/rename <name>` | Rename the file on disk (the tab follows) |
 | `/copy-path` | Copy the file's full path |
 | `/copy-relpath` | Copy the path within its workspace folder |
@@ -179,6 +194,7 @@ protocol does not send are marked).
 | `/keymap` | Open keymap.toml (made when missing) |
 | `/keys` | Show the key table (read-only tab) |
 | `/help` | List the slash commands |
+| `/reload` | Restart vr-ide; files, terminals and AI sessions reopen, running commands run again |
 | `/q` | Quit (asks about unsaved files) |
 | `/q!` | Quit, discarding unsaved changes (copy kept in recovery) |
 <!-- slash-commands:end -->

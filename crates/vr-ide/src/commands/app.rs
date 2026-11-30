@@ -18,7 +18,18 @@ pub const COMMANDS: &[CommandSpec] = &[
         title: "Command Palette",
         run: palette,
     },
+    CommandSpec {
+        name: "ide.reload",
+        title: "IDE: Reload",
+        run: reload_ide,
+    },
 ];
+
+/// D116: closes this vr-ide and starts the installed one again on the same window state.
+fn reload_ide(app: &mut App, _: CmdArgs) -> CmdResult {
+    crate::reload::request(app);
+    Ok(())
+}
 
 /// With unsaved changes, asks: Save all / Discard / Cancel (the answer is in [`answer_quit`]).
 /// Refused while a project replace writes files: exiting would stop it with some files
