@@ -301,6 +301,14 @@ fn exited(pid: &str) -> bool {
     }
 }
 
+/// The `comm` of the process or thread folder `dir` (empty when it cannot be read).
+fn comm_at(dir: &str) -> String {
+    std::fs::read_to_string(format!("{dir}/comm"))
+        .unwrap_or_default()
+        .trim_end()
+        .to_string()
+}
+
 /// The working folder of process `pid` (empty when it cannot be read).
 fn cwd_of(pid: &str) -> PathBuf {
     std::fs::read_link(format!("/proc/{pid}/cwd")).unwrap_or_default()
@@ -855,6 +863,11 @@ struct Sweep<'a> {
     /// ([`Sweep::wait_left`]).
     left_threads: RefCell<HashSet<OsString>>,
     left_pids: RefCell<HashSet<String>>,
+    /// Kept threads and pids that already ran into the bound once: never waited for again
+    /// (each later step would pay [`ANSWER`] for it); while one still runs, a step fails
+    /// closed at once.
+    outlived_threads: RefCell<HashSet<OsString>>,
+    outlived_pids: RefCell<HashSet<String>>,
     /// Threads the harness started for a spare server connection ([`Sweep::window`]): they
     /// live as long as that [`Host`], and no window left them running.
     host_threads: RefCell<HashSet<OsString>>,
@@ -891,6 +904,8 @@ impl<'a> Sweep<'a> {
             pids_remote: RefCell::new(HashSet::new()),
             left_threads: RefCell::new(HashSet::new()),
             left_pids: RefCell::new(HashSet::new()),
+            outlived_threads: RefCell::new(HashSet::new()),
+            outlived_pids: RefCell::new(HashSet::new()),
             host_threads: RefCell::new(HashSet::new()),
             in_pump: Cell::new(None),
         }
@@ -1005,13 +1020,21 @@ impl<'a> Sweep<'a> {
     /// runs during the wait, so every child that appears is theirs: the child list is read
     /// again on each poll, after the threads (as in [`Sweep::seen_turn`]). Returns false when
     /// something still ran at the bound: it stays kept for the next step, and this step
-    /// exempts nothing as a local window's (fail closed).
-    fn wait_left(&self) -> bool {
+    /// exempts nothing as a local window's (fail closed). What runs into the bound is reported
+    /// once, by name (labelled `label`), and never waited for again: while it still runs, a
+    /// later step returns false at once.
+    fn wait_left(&self, label: &str) -> (bool, Vec<String>) {
         let mut tids = self.left_threads.take();
         let mut pids = self.left_pids.take();
         if tids.is_empty() && pids.is_empty() {
-            return true;
+            return (true, Vec::new());
         }
+        let old_tids = self.outlived_threads.borrow().clone();
+        let old_pids = self.outlived_pids.borrow().clone();
+        // Something not yet past the bound once still runs: only that is waited for.
+        let fresh = |tids: &HashSet<OsString>, pids: &HashSet<String>| {
+            tids.iter().any(|t| !old_tids.contains(t)) || pids.iter().any(|p| !old_pids.contains(p))
+        };
         let mut seen: HashSet<String> = pids.clone();
         let until = Instant::now() + ANSWER;
         loop {
@@ -1022,17 +1045,31 @@ impl<'a> Sweep<'a> {
                 pids.insert(pid);
             }
             pids.retain(|pid| !exited(pid) && !self.m.on_server(&cwd_of(pid)));
-            if (tids.is_empty() && pids.is_empty()) || Instant::now() >= until {
+            if !fresh(&tids, &pids) || Instant::now() >= until {
                 break;
             }
             std::thread::sleep(Duration::from_millis(10));
         }
         self.pids_remote.borrow_mut().extend(seen);
         self.seen_team_remote();
+        let mut wrong = Vec::new();
+        for t in tids.iter().filter(|t| !old_tids.contains(*t)) {
+            let t = t.to_string_lossy();
+            let comm = comm_at(&format!("/proc/self/task/{t}"));
+            wrong.push(format!("{label}: left running past the bound: {comm}/{t}"));
+        }
+        for p in pids.iter().filter(|p| !old_pids.contains(*p)) {
+            let comm = comm_at(&format!("/proc/{p}"));
+            wrong.push(format!("{label}: left running past the bound: {comm}/{p}"));
+        }
+        self.outlived_threads
+            .borrow_mut()
+            .extend(tids.iter().cloned());
+        self.outlived_pids.borrow_mut().extend(pids.iter().cloned());
         let done = tids.is_empty() && pids.is_empty();
         self.left_threads.borrow_mut().extend(tids);
         self.left_pids.borrow_mut().extend(pids);
-        done
+        (done, wrong)
     }
 
     /// `p`, new beneath vr-ide's own folder `d`, is the ai-dev-team folder's: under the state
@@ -1193,8 +1230,9 @@ impl<'a> Sweep<'a> {
     ) -> Vec<String> {
         // Before the previous step's leftovers are read: what they show of an earlier remote
         // window's work then counts as that window's.
-        let left_ended = self.wait_left();
+        let (left_ended, mut outlived) = self.wait_left(what);
         let mut wrong = self.leftovers();
+        wrong.append(&mut outlived);
         // Threads running before the window exists: every later one may be that window's.
         let before = threads();
         let made = catch_unwind(AssertUnwindSafe(make));
@@ -2551,6 +2589,52 @@ fn remote_guard_reports_what_a_window_left_running_when_it_turned_local() {
     }
 
     assert!(bad.is_empty(), "rows that missed:\n{}", bad.join("\n"));
+}
+
+/// A thread a remote step leaves running that outlives the bound is waited for once: the next
+/// step pays [`ANSWER`] and reports it by name, a later step neither waits nor reports it
+/// again, and both fail closed while it runs.
+#[test]
+fn remote_guard_waits_once_for_what_outlives_the_bound() {
+    let _g = lock(&LOCK);
+    let m = Machine::new(Layout::Plain);
+    let host = Host::serving(&m);
+    let sweep = Sweep::new(&m, &host);
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let worker = Mutex::new(None);
+    let left = sweep.step("leaves a thread", None, &|_| {
+        let s = stop.clone();
+        *lock(&worker) = std::thread::Builder::new()
+            .name("rg-never-ends".into())
+            .spawn(move || {
+                while !s.load(std::sync::atomic::Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            })
+            .ok();
+    });
+    let timed = |what: &str| {
+        let t0 = Instant::now();
+        let got = sweep.step(what, None, &|_| {});
+        (got, t0.elapsed())
+    };
+    let (first, first_took) = timed("first after");
+    let (second, second_took) = timed("second after");
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    if let Some(w) = lock(&worker).take() {
+        let _ = w.join();
+    }
+    let end = sweep.finish();
+    let named = "left running past the bound: rg-never-ends/";
+    assert!(left.is_empty(), "{left:?}");
+    assert!(first_took >= ANSWER, "the first step waits: {first_took:?}");
+    assert!(
+        second_took < ANSWER,
+        "the second step does not wait again: {second_took:?}"
+    );
+    assert!(has(&first, &format!("first after: {named}")), "{first:?}");
+    assert!(!has(&second, named), "reported once: {second:?}");
+    assert!(!has(&end, named), "{end:?}");
 }
 
 /// Set by the turn [`Sweep::in_pump`] runs in the pump self-test row.
