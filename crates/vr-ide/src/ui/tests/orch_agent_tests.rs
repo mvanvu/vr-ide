@@ -21,7 +21,7 @@ const ROOT: &str = "/home/user/DEV/vr-ide";
 const TASKS: &str = include_str!("../../orch/testdata/02_tasks-p2.md");
 
 fn view(handle: &str, task: &str, stream: &str, state: AgentState) -> AgentView {
-    let mut t = Tracker::new("vr-team:developer");
+    let mut t = Tracker::new("ai-dev-team:developer");
     let raw = std::fs::read_to_string(fixture_dir().join(stream)).unwrap();
     for l in raw.lines() {
         t.push_line(l);

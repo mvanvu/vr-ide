@@ -40,6 +40,13 @@ pub fn capture(app: &App) -> AiSection {
             } else {
                 String::new()
             },
+            // P4-2a: the run id only; its record names the pinned commit.
+            run: s
+                .run
+                .as_ref()
+                .filter(|_| s.team)
+                .map(|r| r.as_str().to_string())
+                .unwrap_or_default(),
         })
         .collect();
     // A saved team tab still waiting for its copy check, or kept after a busy one, keeps its
@@ -234,12 +241,11 @@ pub fn restore(app: &mut App, state: &AiSection) {
         let found = path.get_or_init(|| super::agent_path(app));
         match check(app, s, found.as_deref()) {
             Err(why) => app.error(format!("Not reopened: {why}")),
-            // AC-T3: a team tab reopens as one once the team's copy is checked, off the UI
-            // thread; its path is never read from the file (SEC-T8, SEC-T9). Only claude runs
-            // as the team (SEC-T12): another tool's "team" tab reopens as an ordinary one.
-            Ok((root, account))
-                if s.kind == session::AI_KIND_TEAM && s.tool == spawn::TEAM_TOOL =>
-            {
+            // AC-T3: a team tab reopens as one once its run's pinned snapshot is checked, off
+            // the UI thread; its path is never read from the file (SEC-T8, SEC-T9). Only claude
+            // runs as the team (SEC-T12): another tool's "team" tab reopens as an ordinary one.
+            // An ordinary local claude tab waits the same way for the current snapshot (P4-2a).
+            Ok((root, account)) if super::team_start::needs_check(app, &s.tool, is_team(s)) => {
                 let job = team_start::Reopen {
                     saved: s.clone(),
                     pos,
@@ -285,7 +291,12 @@ pub fn restore(app: &mut App, state: &AiSection) {
     app.dirty = true;
 }
 
-/// Saved team tabs waiting for their copy check.
+/// The saved tab reopens as a team tab: kind "team" on claude (SEC-T12).
+pub(crate) fn is_team(s: &AiSession) -> bool {
+    s.kind == session::AI_KIND_TEAM && s.tool == spawn::TEAM_TOOL
+}
+
+/// Saved tabs waiting for their snapshot check.
 fn waiting(app: &App) -> usize {
     app.ai
         .team_start
@@ -356,7 +367,7 @@ pub(crate) const BUSY_TRIES: u8 = 2;
 pub(crate) fn reopened(
     app: &mut App,
     job: team_start::Reopen,
-    dir: Result<&Path, String>,
+    ready: Result<team_start::Ready<'_>, String>,
     busy: bool,
 ) {
     // The user opened or closed a view, picked a tab or moved the focus during the wait: their
@@ -364,7 +375,7 @@ pub(crate) fn reopened(
     if held(app).is_none() {
         app.ai.restore_view = None;
     }
-    reopen_saved(app, job, dir, busy);
+    reopen_saved(app, job, ready, busy);
     let mark = Mark::of(app);
     if let Some(h) = &mut app.ai.restore_view {
         h.mark = mark;
@@ -387,11 +398,11 @@ fn view_after_wait(app: &mut App) {
 fn reopen_saved(
     app: &mut App,
     mut job: team_start::Reopen,
-    dir: Result<&Path, String>,
+    ready: Result<team_start::Ready<'_>, String>,
     busy: bool,
 ) {
-    let dir = match dir {
-        Ok(dir) => dir,
+    let ready = match ready {
+        Ok(ready) => ready,
         Err(_) if busy && job.tries + 1 < BUSY_TRIES => {
             job.tries += 1;
             let tool = job.saved.tool.clone();
@@ -416,14 +427,18 @@ fn reopen_saved(
         }
     };
     let before = app.ai.sessions.len();
-    let kind = spawn::Kind::Team { plugin_dir: dir };
-    if !reopen(app, &job.saved, job.root, job.account, kind) {
+    let team = is_team(&job.saved);
+    if !reopen(app, &job.saved, job.root, job.account, ready.kind(team)) {
+        // A run made for this reopen is forgotten by the check (team_start::finish).
         return;
     }
     // Pushed last: moved before the first tab saved after it (tabs opened since come last).
     let p = &mut app.ai;
     let mut s = p.sessions.pop().expect("just started");
     s.restore_pos = Some(job.pos);
+    if s.team {
+        s.run = ready.run.cloned();
+    }
     let at = p
         .sessions
         .iter()

@@ -1174,15 +1174,15 @@ fn restarts(app: &mut App, now: Instant) -> bool {
     dirty
 }
 
-/// Starts session `i`'s tool again in its tab on its conversation (the run has exited): a team
-/// tab after its copy check, as Enter does.
+/// Starts session `i`'s tool again in its tab on its conversation (the run has exited): a local
+/// claude tab after its snapshot check, as Enter does.
 fn start_again(app: &mut App, i: usize) {
     let s = &app.ai.sessions[i];
-    if !s.team {
+    let (team, serial, tool) = (s.team, s.serial, s.tool.clone());
+    if !super::team_start::needs_check(app, &tool, team) {
         super::restart_in(app, i, super::spawn::Kind::Ordinary);
         return;
     }
-    let serial = s.serial;
     if super::team_start::waits_for(app, serial) {
         return;
     }
