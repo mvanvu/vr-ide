@@ -130,6 +130,9 @@ const LOCAL_STATE: &[&str] = &[
     // The monitor digest folders under the 0700 MCP run dir (fd-based, owner and link checks of
     // their own, SEC-M2); the monitor never runs for a remote window (AC-M14).
     "orch/mon_digest.rs",
+    // The monitor collector reads the local claude history and the repo's team files (fd-based,
+    // no-follow and owner checks of its own, SEC-M2); the monitor never runs remote (AC-M14).
+    "orch/mon_collect.rs",
 ];
 
 /// A line whose `//` comment (never a string literal), or the comment block right above it,
