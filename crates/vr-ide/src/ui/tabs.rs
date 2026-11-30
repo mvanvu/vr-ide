@@ -43,20 +43,21 @@ fn place_tags(app: &App) -> Vec<Option<String>> {
     places
         .iter()
         .map(|p| match p {
-            Some(place) if mixed && !place.is_local() => {
-                let target = app
-                    .places
-                    .ssh(*place)
-                    .map_or(crate::places::NO_TARGET, |s| s.target.as_str());
-                let shown = crate::ui::safe_text::sanitize(target);
-                Some(format!(
-                    "{}:",
-                    crate::ui::orch_board::truncate(&shown, TAG_WIDTH - 1)
-                ))
-            }
+            Some(place) if mixed => place_tag_text(app, *place),
             _ => None,
         })
         .collect()
+}
+
+/// The text of the place tag of a file of `place`, shared by the tab bar and the search
+/// panel (each decides when to show it): `<target>:` with the validated ssh target
+/// (SEC-S8) made visible and cut to [`TAG_WIDTH`] cells with `…`; `None` for LOCAL.
+pub(crate) fn place_tag_text(app: &App, place: vr_core::place::PlaceId) -> Option<String> {
+    let shown = crate::commands::search::place_target(app, place)?;
+    Some(format!(
+        "{}:",
+        crate::ui::orch_board::truncate(&shown, TAG_WIDTH - 1)
+    ))
 }
 
 /// The pieces of tab `i`'s label with their styles; `tag` from [`place_tags`].

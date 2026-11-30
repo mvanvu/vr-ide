@@ -2545,3 +2545,21 @@ fn removed_place_drops_its_copied_and_selected_paths() {
     assert!(ex.copied.is_empty() && !ex.cut && ex.copied_place.is_none());
     assert!(ex.selected.is_empty() && ex.sel_place.is_none());
 }
+
+/// S7 (SEC-S2): with no file tab, Search in Workspace Folder takes the folder of the
+/// explorer's selected row on the row's own place: a row of the explorer's place gives its
+/// root there; a row of an SSH section on the same path string is no folder of this
+/// machine, so the scope is never this disk's folder of that path.
+#[test]
+fn workspace_folder_scope_takes_the_explorer_rows_place() {
+    let mut t = two_places("bob@devbox", "devbox");
+    let (app, ssh, w) = (&mut t.app, t.ssh, t.local.clone());
+    assert!(app.active_doc().and_then(|d| d.path.as_ref()).is_none());
+    cursor_to(app, PlaceId::LOCAL, &w.join("src"));
+    assert_eq!(
+        crate::commands::search::active_workspace_folder(app),
+        Some((PlaceId::LOCAL, w.clone()))
+    );
+    cursor_to(app, ssh, &w.join("src"));
+    assert_eq!(crate::commands::search::active_workspace_folder(app), None);
+}
