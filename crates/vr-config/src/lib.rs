@@ -23,8 +23,9 @@ pub use recent::{
 };
 pub use recent_files::{RECENT_FILES_FILE, RECENT_FILES_MAX, RecentFiles};
 pub use settings::{
-    AiTool, DEFAULT_INSTALL_DIR, DEFAULT_SETTINGS, INSTALL_DIR_RULE, RemoteSettings, SaveError,
-    Settings, TerminalPosition, UiLanguage, valid_install_dir, valid_tool_name,
+    AiTool, DEFAULT_INSTALL_DIR, DEFAULT_PLUGIN_BRANCH, DEFAULT_PLUGIN_REPO, DEFAULT_SETTINGS,
+    INSTALL_DIR_RULE, RemoteSettings, SaveError, Settings, TeamSettings, TerminalPosition,
+    UiLanguage, valid_install_dir, valid_plugin_branch, valid_plugin_repo, valid_tool_name,
 };
 pub use workspace_file::{
     MAX_WORKSPACE_FILE, WORKSPACE_EXT, format_workspace, is_workspace_file, parse_workspace,

@@ -18,6 +18,7 @@
 //! process group.
 
 mod cmd;
+mod plugin;
 mod sign;
 mod validate;
 
@@ -25,6 +26,7 @@ use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
 
 pub use cmd::Options;
+pub use plugin::{Fetched, PluginRepo, PluginUrl, TreeEntry};
 pub use validate::{Branch, MainBranch, Oid};
 
 use cmd::{Output, Runner};
