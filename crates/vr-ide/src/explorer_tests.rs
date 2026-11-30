@@ -1846,3 +1846,702 @@ fn explorer_names_take_their_kind_colour() {
     );
     assert_eq!(fg_of("README.md"), want(crate::theme::ExplorerKind::Docs));
 }
+
+// ---- S3: one section per place (plan ssh-ws §1/§2, AC-S1/S3/S5/S6, SEC-S2/S8) --------------
+
+use crate::places::{Live, PlaceId, SshState, SshWorkspace};
+use crate::remote_explorer_tests::snapshot as tree_of;
+
+/// A window whose own folder `W` is on this disk (holding `local-only.txt`, `src/a.rs`) and an
+/// SSH place on the same path string: the testkit server serves `W` from under its prefix,
+/// holding `server-only.txt`, `src/b.rs`. Only a section that really lists through its own
+/// place's file system shows the server's names.
+struct TwoPlaces {
+    _tmp: tempfile::TempDir,
+    _install: tempfile::TempDir,
+    _handle: vr_remote::testkit::ServerHandle,
+    app: App,
+    ssh: PlaceId,
+    /// `W` on this disk (the window's folder).
+    local: PathBuf,
+    /// `W` as the server keeps it.
+    server: PathBuf,
+}
+
+fn two_places(target: &str, host: &str) -> TwoPlaces {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let local = base.join("w");
+    let prefix = base.join("srv");
+    let server = prefix.join(local.strip_prefix("/").unwrap());
+    for (dir, files) in [
+        (&local, ["local-only.txt", "src/a.rs"]),
+        (&server, ["server-only.txt", "src/b.rs"]),
+    ] {
+        for f in files {
+            let p = dir.join(f);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, f).unwrap();
+        }
+    }
+    let (mut app, _) = test_app(&local);
+    app.explorer.visible = true;
+    explorer::ensure_loaded(&mut app);
+    let install = tempfile::tempdir().unwrap();
+    let (remote, handle) = vr_remote::testkit::remote_at(install.path(), &prefix);
+    let rfs = vr_remote::fs::RemoteFs::new(remote.clone());
+    assert_eq!(rfs.open_root(&local).unwrap(), local);
+    let id = app.places.reserve_id();
+    let live = Live {
+        remote,
+        fs: vr_fs::PlaceFs::remote(id, std::sync::Arc::new(rfs)).unwrap(),
+        server: None,
+        link: None,
+        life: None,
+    };
+    let mut ws = SshWorkspace::new(id, target, host, [0; 16], SshState::Live(Box::new(live)));
+    ws.ws.add_checked(local.clone()).unwrap();
+    app.places.insert(ws).unwrap();
+    explorer::sync_places(&mut app);
+    TwoPlaces {
+        _tmp: tmp,
+        _install: install,
+        _handle: handle,
+        app,
+        ssh: id,
+        local,
+        server,
+    }
+}
+
+/// Rows as "<place> <indent><name>" ("L" for the window's own, "S<n>" for SSH place n).
+fn placed_rows(app: &App) -> Vec<String> {
+    app.explorer
+        .rows
+        .iter()
+        .map(|r| {
+            let place = if r.place == app.explorer.place {
+                "L".to_string()
+            } else {
+                format!("S{}", r.place.0)
+            };
+            format!("{place} {}{}", "  ".repeat(r.depth), r.name())
+        })
+        .collect()
+}
+
+/// Puts the cursor on the row of `place` at `path` (headers excluded).
+fn cursor_to(app: &mut App, place: PlaceId, path: &Path) {
+    let i = app
+        .explorer
+        .rows
+        .iter()
+        .position(|r| r.place == place && !r.header && r.path == path)
+        .unwrap_or_else(|| panic!("no row {path:?} of {place:?}: {:?}", placed_rows(app)));
+    app.explorer.cursor = i;
+    app.explorer.selected.clear();
+    app.explorer.sel_place = None;
+}
+
+fn row_of<'a>(app: &'a App, place: PlaceId, path: &Path) -> &'a explorer::Row {
+    app.explorer
+        .rows
+        .iter()
+        .find(|r| r.place == place && !r.header && r.path == path)
+        .unwrap()
+}
+
+#[test]
+fn same_path_two_sections_separate_state() {
+    let mut t = two_places("bob@devbox", "devbox");
+    let (app, ssh, w) = (&mut t.app, t.ssh, t.local.clone());
+    let local_before = tree_of(&t.local);
+    let server_before = tree_of(&t.server);
+    // AC-S1: the window's folder, then the SSH section with the server's own files.
+    assert_eq!(
+        placed_rows(app),
+        [
+            "L w",
+            "L   src",
+            "L   local-only.txt",
+            &format!("S{} SSH: bob@devbox", ssh.0),
+            &format!("S{} w", ssh.0),
+            &format!("S{}   src", ssh.0),
+            &format!("S{}   server-only.txt", ssh.0),
+        ]
+    );
+    let sec = app.explorer.section(ssh).unwrap();
+    assert!(sec.live && sec.tree.place == ssh);
+
+    // Opening `src` in the SSH section opens it there only (keyed by place, SEC-S2).
+    app.focus = Focus::Explorer;
+    cursor_to(app, ssh, &w.join("src"));
+    app.handle_key(key(KeyCode::Enter));
+    assert!(app.explorer.is_expanded(row_of(app, ssh, &w.join("src"))));
+    assert!(
+        !app.explorer
+            .is_expanded(row_of(app, PlaceId::LOCAL, &w.join("src")))
+    );
+    assert!(!app.explorer.expanded.contains(&w.join("src")));
+    assert!(placed_rows(app).contains(&format!("S{}     b.rs", ssh.0)));
+    assert!(!placed_rows(app).iter().any(|r| r.ends_with("a.rs")));
+    // ...and the same path opened on this machine stays its own.
+    cursor_to(app, PlaceId::LOCAL, &w.join("src"));
+    app.handle_key(key(KeyCode::Enter));
+    assert!(placed_rows(app).contains(&"L     a.rs".to_string()));
+    cursor_to(app, ssh, &w.join("src"));
+    app.handle_key(key(KeyCode::Left));
+    assert!(!app.explorer.is_expanded(row_of(app, ssh, &w.join("src"))));
+    assert!(
+        app.explorer
+            .is_expanded(row_of(app, PlaceId::LOCAL, &w.join("src")))
+    );
+
+    // A selection is on one place: the same paths on the other place are not selected.
+    cursor_to(app, PlaceId::LOCAL, &w.join("src"));
+    app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT));
+    assert!(
+        app.explorer
+            .is_selected(row_of(app, PlaceId::LOCAL, &w.join("src")))
+    );
+    assert!(!app.explorer.is_selected(row_of(app, ssh, &w.join("src"))));
+    // Shift+Down across the header keeps only the rows of the place the cursor lands on.
+    let header = app.explorer.rows.iter().position(|r| r.header).unwrap();
+    // A plain Down onto the last row above the header drops the old selection and anchor.
+    app.explorer.cursor = header - 2;
+    app.handle_key(key(KeyCode::Down));
+    app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT));
+    app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT));
+    assert_eq!(app.explorer.sel_place, Some(ssh));
+    assert!(
+        app.explorer
+            .rows
+            .iter()
+            .filter(|r| app.explorer.is_selected(r))
+            .all(|r| r.place == ssh && !r.header)
+    );
+    // Copying on the window's folder keeps its place with the paths.
+    cursor_to(app, PlaceId::LOCAL, &w.join("local-only.txt"));
+    app.run_command("explorer.copy", crate::commands::CmdArgs::None);
+    assert_eq!(app.explorer.copied_place, Some(PlaceId::LOCAL));
+
+    // A removed place takes its section with it; the window's folder keeps its state.
+    app.places.remove(ssh);
+    explorer::sync_places(app);
+    assert!(app.explorer.sections.is_empty());
+    assert!(app.explorer.expanded.contains(&w.join("src")));
+    assert!(placed_rows(app).iter().all(|r| r.starts_with("L ")));
+    assert_eq!(tree_of(&t.local), local_before, "nothing local changed");
+    assert_eq!(
+        tree_of(&t.server),
+        server_before,
+        "nothing on the server changed"
+    );
+}
+
+#[test]
+fn paste_across_places_refused() {
+    let mut t = two_places("bob@devbox", "devbox");
+    let (app, ssh, w) = (&mut t.app, t.ssh, t.local.clone());
+    app.focus = Focus::Explorer;
+    let local_before = tree_of(&t.local);
+    let server_before = tree_of(&t.server);
+    let refused = app.t("explorer.cross_place").to_string();
+    let only_notice = |app: &mut App| {
+        let n: Vec<String> = app.notices.iter().map(|n| n.text.clone()).collect();
+        app.notices.clear();
+        n
+    };
+    for cut in [false, true] {
+        // This machine → the server.
+        cursor_to(app, PlaceId::LOCAL, &w.join("local-only.txt"));
+        let what = if cut { "explorer.cut" } else { "explorer.copy" };
+        app.run_command(what, crate::commands::CmdArgs::None);
+        app.notices.clear();
+        cursor_to(app, ssh, &w.join("src"));
+        app.run_command("explorer.paste", crate::commands::CmdArgs::None);
+        assert_eq!(
+            only_notice(app),
+            std::slice::from_ref(&refused),
+            "local → ssh, cut {cut}"
+        );
+        assert_eq!(crate::place_jobs::pending(app), 0, "no job started");
+        // The copied paths stay for a paste on their own place.
+        assert_eq!(app.explorer.copied, [w.join("local-only.txt")]);
+        assert_eq!(app.explorer.cut, cut);
+        // The server → this machine.
+        cursor_to(app, ssh, &w.join("server-only.txt"));
+        app.run_command(what, crate::commands::CmdArgs::None);
+        assert_eq!(app.explorer.copied_place, Some(ssh));
+        app.notices.clear();
+        cursor_to(app, PlaceId::LOCAL, &w.join("src"));
+        app.run_command("explorer.paste", crate::commands::CmdArgs::None);
+        assert_eq!(
+            only_notice(app),
+            std::slice::from_ref(&refused),
+            "ssh → local, cut {cut}"
+        );
+        assert_eq!(crate::place_jobs::pending(app), 0);
+        assert_eq!(app.explorer.copied, [w.join("server-only.txt")]);
+    }
+    // Two SSH places: one host's paths never go to the other either.
+    let other = app.places.test_add("alice@other");
+    explorer::sync_places(app);
+    let header = app
+        .explorer
+        .rows
+        .iter()
+        .position(|r| r.header && r.place == other)
+        .unwrap();
+    app.explorer.cursor = header;
+    app.run_command("explorer.paste", crate::commands::CmdArgs::None);
+    assert_eq!(only_notice(app), [refused]);
+    // Nothing was read or written anywhere: both trees as they were.
+    assert_eq!(tree_of(&t.local), local_before);
+    assert_eq!(tree_of(&t.server), server_before);
+}
+
+#[test]
+fn section_header_validated_target_only() {
+    let mut t = two_places("bob@devbox", "evil\u{1b}[31mHOST\u{202e}gnp.exe");
+    let app = &mut t.app;
+    // A place made without a validated target shows the fixed placeholder, never the host.
+    let id = app.places.reserve_id();
+    let ws = SshWorkspace::new(
+        id,
+        "",
+        "evil-host-word",
+        [0; 16],
+        SshState::Disconnected { gave_up: true },
+    );
+    app.places.insert(ws).unwrap();
+    explorer::sync_places(app);
+    let titles: Vec<String> = app
+        .explorer
+        .rows
+        .iter()
+        .filter(|r| r.header && !r.status)
+        .map(|r| r.name())
+        .collect();
+    assert_eq!(
+        titles,
+        [
+            "SSH: bob@devbox".to_string(),
+            format!("SSH: {}", crate::places::NO_TARGET)
+        ]
+    );
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 20)).unwrap();
+    term.draw(|f| crate::ui::render(f, app)).unwrap();
+    let text: String = term
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .map(|c| c.symbol())
+        .collect();
+    assert!(text.contains("SSH: bob@devbox"), "{text}");
+    // Disconnected: the title as it is, the state on the line under it.
+    assert!(text.contains("SSH: (ssh)"), "{text}");
+    assert!(text.contains(app.t("explorer.disconnected")), "{text}");
+    for word in ["HOST", "evil", "\u{202e}", "\u{1b}"] {
+        assert!(!text.contains(word), "{word:?} drawn: {text}");
+    }
+    // A target is drawn made visible, whatever it holds (it is validated before it gets here).
+    assert_eq!(
+        explorer::section_title("bob@dev\u{202e}box"),
+        format!(
+            "SSH: {}",
+            crate::ui::safe_text::sanitize("bob@dev\u{202e}box")
+        )
+    );
+    assert!(!explorer::section_title("bob@dev\u{202e}box").contains('\u{202e}'));
+}
+
+#[test]
+fn section_header_x_closes_and_enter_reconnects_its_place() {
+    let (_d, mut app) = project();
+    let id = app.places.test_add("bob@devbox");
+    let p = PathBuf::from("/nonexistent-s3/home/bob/p");
+    let gone = PathBuf::from("/nonexistent-s3/home/bob/gone");
+    {
+        let s = app.places.ssh_mut(id).unwrap();
+        s.ws.add_checked(p.clone()).unwrap();
+        s.missing.push(gone.clone());
+    }
+    explorer::sync_places(&mut app);
+    // AC-S5: disconnected: the state line, its folders by name only, the missing one marked;
+    // nothing read.
+    let tail: Vec<String> = placed_rows(&app)
+        .into_iter()
+        .skip_while(|r| !r.contains("SSH:"))
+        .collect();
+    assert_eq!(
+        tail,
+        [
+            format!("S{} SSH: bob@devbox", id.0),
+            format!("S{} ", id.0),
+            format!("S{} p", id.0),
+            format!("S{} gone", id.0)
+        ]
+    );
+    let sec = app.explorer.section(id).unwrap();
+    assert!(!sec.live && sec.tree.children.is_empty() && !sec.tree.is_loaded());
+    assert!(row_of(&app, id, &gone).missing);
+    let header = app.explorer.rows.iter().position(|r| r.header).unwrap();
+    assert!(app.explorer.rows[header].offline);
+    // Opening a folder of a disconnected place reads nothing.
+    app.focus = Focus::Explorer;
+    cursor_to(&mut app, id, &p);
+    app.handle_key(key(KeyCode::Enter));
+    assert!(app.explorer.section(id).unwrap().tree.children.is_empty());
+
+    let before = explorer::place_actions().len();
+    // Enter on the header reconnects; the window's own place is never the one acted on.
+    app.explorer.cursor = header;
+    app.handle_key(key(KeyCode::Enter));
+    // A click on the title reconnects too; one on the x closes the place.
+    draw(&mut app, 80, 24);
+    let a = app.explorer.area;
+    let y = a.y + (header - app.explorer.top) as u16;
+    let x = crate::ui::explorer::close_x(a).unwrap();
+    // The state line under it reconnects too, wherever it is clicked (it has no x).
+    for (column, row) in [(a.x + 2, y), (x, y), (x, y + 1)] {
+        app.handle_mouse(crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        });
+    }
+    assert!(app.explorer.rows[header + 1].status);
+    use explorer::PlaceAction::{Close, Reconnect};
+    assert_eq!(
+        explorer::place_actions()[before..],
+        [
+            (Reconnect, id),
+            (Reconnect, id),
+            (Close, id),
+            (Reconnect, id)
+        ]
+    );
+    // Until S10b the lifecycle acts only on the old remote window's place: this one is told so.
+    let n: Vec<String> = app.notices.iter().map(|n| n.text.clone()).collect();
+    assert!(n.contains(&app.t("rleave.not_remote").to_string()), "{n:?}");
+    // The header is no folder: no menu, no file command acts on it.
+    app.explorer.cursor = header;
+    app.notices.clear();
+    app.run_command("explorer.delete", crate::commands::CmdArgs::None);
+    app.run_command("explorer.rename", crate::commands::CmdArgs::None);
+    let n: Vec<String> = app.notices.iter().map(|n| n.text.clone()).collect();
+    let other = app.tf("explorer.other_place", &[("place", &"SSH: bob@devbox")]);
+    assert_eq!(n, [other.clone(), other]);
+    assert!(app.dialog.is_none());
+}
+
+#[test]
+fn live_section_clicks_on_its_title_do_not_reconnect_and_its_rows_get_no_file_commands() {
+    let mut t = two_places("bob@devbox", "devbox");
+    let (app, ssh, w) = (&mut t.app, t.ssh, t.local.clone());
+    let server_before = tree_of(&t.server);
+    draw(app, 80, 24);
+    let before = explorer::place_actions().len();
+    let header = app.explorer.rows.iter().position(|r| r.header).unwrap();
+    let a = app.explorer.area;
+    app.handle_mouse(crossterm::event::MouseEvent {
+        kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+        column: a.x + 2,
+        row: a.y + (header - app.explorer.top) as u16,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(
+        explorer::place_actions().len(),
+        before,
+        "a live title click does nothing"
+    );
+    // File commands on another place's rows are refused before any I/O (one notice each).
+    let other = app.tf("explorer.other_place", &[("place", &"SSH: bob@devbox")]);
+    for cmd in [
+        "explorer.new_folder",
+        "explorer.rename",
+        "explorer.delete",
+        "explorer.move",
+        "explorer.search_folder",
+    ] {
+        cursor_to(app, ssh, &w.join("server-only.txt"));
+        if cmd == "explorer.search_folder" {
+            cursor_to(app, ssh, &w.join("src"));
+        }
+        app.notices.clear();
+        app.run_command(cmd, crate::commands::CmdArgs::None);
+        let n: Vec<String> = app.notices.iter().map(|n| n.text.clone()).collect();
+        assert_eq!(n, std::slice::from_ref(&other), "{cmd}");
+        assert!(app.dialog.is_none(), "{cmd}");
+    }
+    // Enter on a server file of another place does not open it from here.
+    cursor_to(app, ssh, &w.join("server-only.txt"));
+    app.focus = Focus::Explorer;
+    app.handle_key(key(KeyCode::Enter));
+    assert!(
+        app.docs
+            .iter()
+            .all(|d| d.path.as_deref() != Some(&w.join("server-only.txt")))
+    );
+    // Its menu offers only Copy, Cut and Paste.
+    crate::commands::explorer_menu::open(app, a.x + 2, a.y + 2);
+    let enabled: Vec<&str> = app
+        .explorer
+        .menu
+        .as_ref()
+        .unwrap()
+        .items
+        .iter()
+        .filter(|i| i.enabled)
+        .map(|i| i.command)
+        .collect();
+    assert_eq!(enabled, ["explorer.copy", "explorer.cut"]);
+    assert_eq!(tree_of(&t.server), server_before);
+}
+
+#[test]
+fn ssh_section_snapshots() {
+    // AC-S6: the window's folder, a live SSH section opened one level, a disconnected one
+    // with a folder the server no longer has; 120x40 and 80x24.
+    for (w, h) in [(120, 40), (80, 24)] {
+        let mut t = two_places("bob@devbox", "devbox");
+        let app = &mut t.app;
+        let id = app.places.test_add("alice@build-01");
+        app.places
+            .ssh_mut(id)
+            .unwrap()
+            .missing
+            .push(PathBuf::from("/srv/old-release"));
+        explorer::sync_places(app);
+        // A local file open, so no temporary path shows (the welcome screen names the folder).
+        app.open_path(&t.local.join("src/a.rs")).unwrap();
+        app.focus = Focus::Explorer;
+        cursor_to(app, t.ssh, &t.local.join("src"));
+        app.handle_key(key(KeyCode::Enter));
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+        term.draw(|f| crate::ui::render(f, app)).unwrap();
+        insta::assert_snapshot!(format!("ssh_sections_{w}x{h}"), term.backend());
+    }
+}
+
+/// A left click on the explorer's row `i`.
+fn click_row_at(app: &mut App, i: usize) {
+    let a = app.explorer.area;
+    app.handle_mouse(crossterm::event::MouseEvent {
+        kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+        column: a.x + 2,
+        row: a.y + (i - app.explorer.top) as u16,
+        modifiers: KeyModifiers::NONE,
+    });
+}
+
+fn notice_texts(app: &mut App) -> Vec<String> {
+    let n = app.notices.iter().map(|n| n.text.clone()).collect();
+    app.notices.clear();
+    n
+}
+
+#[test]
+fn missing_section_folder_never_read_on_enter_click_or_reconnect() {
+    let mut t = two_places("bob@devbox", "devbox");
+    // `old` beside `W`: the server has it again, the place keeps it as missing (AC-S5).
+    let old = t.local.parent().unwrap().join("old");
+    let on_server = t.server.parent().unwrap().join("old");
+    fs::create_dir_all(&on_server).unwrap();
+    fs::write(on_server.join("back.txt"), "x").unwrap();
+    let (app, ssh) = (&mut t.app, t.ssh);
+    app.places.ssh_mut(ssh).unwrap().missing.push(old.clone());
+    explorer::sync_places(app);
+    let unread = |app: &App, step: &str| {
+        let s = app.explorer.section(ssh).unwrap();
+        assert!(
+            !s.tree.children.contains_key(&old) && !s.tree.expanded.contains(&old),
+            "{step}: {:?}",
+            placed_rows(app)
+        );
+        assert!(row_of(app, ssh, &old).missing, "{step}");
+        assert!(
+            !placed_rows(app).iter().any(|r| r.ends_with("back.txt")),
+            "{step}"
+        );
+    };
+    unread(app, "synced");
+    let said = app.tf(
+        "explorer.missing_elsewhere",
+        &[
+            ("place", &"SSH: bob@devbox"),
+            ("path", &old.display().to_string()),
+        ],
+    );
+    // Enter, Right and a click on it read nothing; each says why once.
+    app.focus = Focus::Explorer;
+    cursor_to(app, ssh, &old);
+    app.notices.clear();
+    app.handle_key(key(KeyCode::Enter));
+    unread(app, "enter");
+    assert_eq!(notice_texts(app), std::slice::from_ref(&said));
+    app.handle_key(key(KeyCode::Right));
+    unread(app, "right");
+    assert_eq!(notice_texts(app), std::slice::from_ref(&said));
+    draw(app, 80, 24);
+    let i = app
+        .explorer
+        .rows
+        .iter()
+        .position(|r| r.place == ssh && r.path == old)
+        .unwrap();
+    click_row_at(app, i);
+    unread(app, "click");
+    assert_eq!(notice_texts(app), std::slice::from_ref(&said));
+    // Reconnect: a folder open before the drop and missing since is not read again.
+    let live = std::mem::replace(
+        &mut app.places.ssh_mut(ssh).unwrap().state,
+        SshState::Disconnected { gave_up: false },
+    );
+    explorer::sync_places(app);
+    let sec = app
+        .explorer
+        .sections
+        .iter_mut()
+        .find(|s| s.place == ssh)
+        .unwrap();
+    assert!(!sec.live);
+    sec.tree.expanded.insert(old.clone());
+    app.places.ssh_mut(ssh).unwrap().state = live;
+    explorer::sync_places(app);
+    assert!(app.explorer.section(ssh).unwrap().live);
+    unread(app, "reconnected");
+    assert!(placed_rows(app).contains(&format!("S{}   server-only.txt", ssh.0)));
+}
+
+#[test]
+fn disconnected_section_state_line_shows_at_both_sizes_and_reads_in_light() {
+    use crate::theme::Theme;
+    use ratatui::style::{Color, Modifier};
+    for (w, h) in [(120, 40), (80, 24)] {
+        let mut t = two_places("bob@devbox", "devbox");
+        let app = &mut t.app;
+        let id = app.places.test_add("alice@build-01");
+        explorer::sync_places(app);
+        let state = app.t("explorer.disconnected").to_string();
+        // How to reconnect fits the default panels in its short form (120x40: 29 columns;
+        // 80x24: 19, with the state's short word).
+        let word = if w == 120 {
+            state.clone()
+        } else {
+            app.t("explorer.disconnected_short").to_string()
+        };
+        let short = format!("{word} · {}", app.t("explorer.reconnect_short"));
+        app.focus = Focus::Editor;
+        let status = app.explorer.rows.iter().position(|r| r.status).unwrap();
+        for (name, theme, on_cursor) in [
+            ("dark", Theme::dark(), false),
+            ("light", Theme::light(), false),
+            ("light", Theme::light(), true),
+        ] {
+            // The cursor on the state line while the explorer has no focus: selection colours.
+            app.explorer.cursor = if on_cursor { status } else { 0 };
+            let mut term =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+            term.draw(|f| crate::ui::render_with(f, app, &theme))
+                .unwrap();
+            let buf = term.backend().buffer().clone();
+            let a = app.explorer.area;
+            let header = app
+                .explorer
+                .rows
+                .iter()
+                .position(|r| r.place == id && r.header)
+                .unwrap();
+            let y = a.y + (header - app.explorer.top) as u16;
+            let line = |y: u16| -> String {
+                (a.x..a.x + a.width - 1)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect()
+            };
+            let at = format!("{name} {w}x{h} cursor={on_cursor}");
+            // The header keeps the target (cut to the panel), drawn as text: the theme's text
+            // colour, bold.
+            assert!(line(y).starts_with("SSH: alice@b"), "{at}: {:?}", line(y));
+            let title = &buf[(a.x, y)];
+            assert_eq!(title.fg, theme.text.fg.unwrap_or(Color::Reset), "{at}");
+            assert!(title.modifier.contains(Modifier::BOLD), "{at}");
+            // The state and how to reconnect, on its own line under it, whole.
+            assert_eq!(line(y + 1).trim(), short, "{at}");
+            let x = a.x + (line(y + 1).len() - line(y + 1).trim_start().len()) as u16;
+            let cell = &buf[(x, y + 1)];
+            if on_cursor {
+                assert_eq!(cell.fg, theme.text.fg.unwrap_or(Color::Reset), "{at}");
+                assert_eq!(Some(cell.bg), theme.selection.bg, "{at}");
+            } else {
+                assert_eq!(Some(cell.fg), theme.warning.fg, "{at}");
+            }
+            // Readable on the light window's background and on its selection (≥ 4.5:1).
+            if name == "light" {
+                let p = crate::window_frontend::palette_for("light");
+                let c = |v: u32| ((v >> 16) as u8, (v >> 8) as u8, v as u8);
+                let ratio = crate::theme::contrast(c(p.fg(cell.fg)), c(p.bg(cell.bg)));
+                assert!(ratio >= 4.5, "{at}: {ratio}");
+            }
+        }
+    }
+}
+
+#[test]
+fn section_file_click_is_quiet_and_enter_names_opening() {
+    let mut t = two_places("bob@devbox", "devbox");
+    let (app, ssh, w) = (&mut t.app, t.ssh, t.local.clone());
+    let file = w.join("server-only.txt");
+    app.focus = Focus::Explorer;
+    draw(app, 80, 24);
+    app.notices.clear();
+    // A plain click only puts the cursor there, every time.
+    let i = app
+        .explorer
+        .rows
+        .iter()
+        .position(|r| r.place == ssh && r.path == file)
+        .unwrap();
+    click_row_at(app, i);
+    click_row_at(app, i);
+    assert_eq!(app.explorer.cursor, i);
+    assert!(notice_texts(app).is_empty());
+    // Enter asks to open it: the notice names that refused action.
+    app.handle_key(key(KeyCode::Enter));
+    let open = app.tf(
+        "explorer.other_place_open",
+        &[("place", &"SSH: bob@devbox")],
+    );
+    assert_eq!(notice_texts(app), [open]);
+    assert!(app.docs.iter().all(|d| d.path.as_deref() != Some(&file)));
+}
+
+#[test]
+fn removed_place_drops_its_copied_and_selected_paths() {
+    let mut t = two_places("bob@devbox", "devbox");
+    let (app, ssh, w) = (&mut t.app, t.ssh, t.local.clone());
+    app.focus = Focus::Explorer;
+    // Copied on this machine: another place going leaves it alone.
+    cursor_to(app, PlaceId::LOCAL, &w.join("local-only.txt"));
+    app.run_command("explorer.copy", crate::commands::CmdArgs::None);
+    let other = app.places.test_add("alice@build-01");
+    explorer::sync_places(app);
+    app.places.remove(other);
+    explorer::sync_places(app);
+    assert_eq!(app.explorer.copied, [w.join("local-only.txt")]);
+    assert_eq!(app.explorer.copied_place, Some(PlaceId::LOCAL));
+    // Cut and selected on the SSH place: gone with it.
+    cursor_to(app, ssh, &w.join("src"));
+    app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT));
+    app.run_command("explorer.cut", crate::commands::CmdArgs::None);
+    assert_eq!(app.explorer.copied_place, Some(ssh));
+    assert_eq!(app.explorer.sel_place, Some(ssh));
+    app.places.remove(ssh);
+    explorer::sync_places(app);
+    let ex = &app.explorer;
+    assert!(ex.copied.is_empty() && !ex.cut && ex.copied_place.is_none());
+    assert!(ex.selected.is_empty() && ex.sel_place.is_none());
+}

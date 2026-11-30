@@ -135,12 +135,19 @@ fn screen(app: &App) -> Rect {
 /// renamed, copied, cut or deleted; Paste needs something copied or cut.
 pub fn open(app: &mut App, column: u16, row: u16) {
     let ex = &app.explorer;
-    let rename = ex.current().is_some_and(|r| r.depth > 0);
+    if ex.current().is_some_and(|r| r.header) {
+        // A section header has no menu: its x button and a click are its actions.
+        return;
+    }
+    // A row of another place's section: only Copy, Cut and Paste are offered (the other
+    // file commands act on the window's own folders for now; paste checks the place).
+    let here = ex.cursor_place() == ex.place;
+    let rename = here && ex.current().is_some_and(|r| r.depth > 0);
     let (paths, _) = super::explorer::targets(app);
     let paste = !ex.copied.is_empty();
     // A root row of a workspace with several roots also takes that root out of the
     // workspace (W-2); the last root stays (D241), so one root never offers it.
-    let remove_root = ex.is_multi() && ex.current().is_some_and(|r| r.depth == 0);
+    let remove_root = here && ex.is_multi() && ex.current().is_some_and(|r| r.depth == 0);
     let mut items: Vec<Item> = ITEMS
         .iter()
         .map(|&(label, command)| Item {
@@ -148,10 +155,11 @@ pub fn open(app: &mut App, column: u16, row: u16) {
             command,
             key: app.display_key(command).unwrap_or_default(),
             enabled: match command {
-                "explorer.new" => true,
+                "explorer.new" => here,
                 "explorer.rename" => rename,
                 "explorer.paste" => paste,
-                _ => !paths.is_empty(),
+                "explorer.copy" | "explorer.cut" => !paths.is_empty(),
+                _ => here && !paths.is_empty(),
             },
         })
         .collect();
