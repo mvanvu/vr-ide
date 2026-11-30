@@ -109,6 +109,7 @@ pub const COMMANDS: &[(&str, Where)] = &[
     ("terminal.grow", Any),
     ("terminal.shrink", Any),
     ("terminal.toggle_position", Any),
+    ("terminal.full_screen", Any),
     ("workspace.add_workspace", LOCAL_FOLDER),
     ("workspace.add_folder", RemoteOk),
     ("workspace.remove_folder", RemoteOk),

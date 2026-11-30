@@ -402,11 +402,7 @@ fn ac_s2_ac_s3_a_session_starts_as_a_tab_and_goes_full_screen_after_login() {
     assert!(rows[0].starts_with("password:"), "{screen}");
     assert!(screen.contains("Welcome to remote"), "{screen}");
     assert!(rows[23].starts_with(" SSH  bob@web1"), "{}", rows[23]);
-    assert!(
-        rows[23].trim_end().ends_with("ctrl+` editor"),
-        "{}",
-        rows[23]
-    );
+    assert!(rows[23].trim_end().ends_with("f11 exit"), "{}", rows[23]);
     assert!(!screen.contains(" 1 ssh "), "no tab bar in full screen");
     assert_eq!(f.app.terminal.tabs[0].size(), (80, 23));
     assert_eq!(f.app.layout.editor.height, 0);
@@ -622,6 +618,36 @@ fn ac_s4_ctrl_backtick_leaves_and_choosing_the_session_returns() {
     assert!(term::full_screen(&f.app));
     assert_eq!(f.sessions().len(), 1, "no second ssh was started");
     assert_eq!(f.app.terminal.tabs.len(), 1);
+}
+
+/// Track F (AC-F1, AC-F4): f11 also leaves a login's full screen, to the panel with the keys;
+/// f11 again gives the session the window as any tab, and that full screen outlives the
+/// session (the exited tab stays full, f11 leaves).
+#[test]
+fn f11_leaves_and_retakes_a_logged_in_session_s_full_screen() {
+    let mut f = fx("");
+    login(&mut f, "web1");
+    key(&mut f.app, KeyCode::F(11));
+    let screen = pump(&mut f.app);
+    assert!(!term::full_screen(&f.app) && f.app.terminal.visible);
+    assert_eq!(f.app.focus, Focus::Terminal);
+    assert!(screen.contains(" 1 ssh web1 x "), "{screen}");
+    key(&mut f.app, KeyCode::F(11));
+    let screen = pump(&mut f.app);
+    assert!(term::full_screen(&f.app), "{screen}");
+    assert!(screen.lines().last().unwrap().starts_with(" SSH  web1"));
+    typ(&mut f.app, "exit 3\n");
+    wait(&mut f.app, "the exit", |a, _| {
+        a.terminal.tabs[0].status() == TermStatus::Exited(3)
+    });
+    pump(&mut f.app);
+    assert!(
+        term::full_screen(&f.app),
+        "f11's full screen outlives the session"
+    );
+    key(&mut f.app, KeyCode::F(11));
+    pump(&mut f.app);
+    assert!(!term::full_screen(&f.app) && f.app.terminal.visible);
 }
 
 #[test]
@@ -1311,7 +1337,7 @@ fn f4_1_the_notice_count_never_takes_the_key_back_s_place() {
         .unwrap()
         .to_string();
     assert!(
-        row.contains("1 notice") && row.contains("editor"),
+        row.contains("1 notice") && row.contains("f11 exit"),
         "{row:?}"
     );
 }
