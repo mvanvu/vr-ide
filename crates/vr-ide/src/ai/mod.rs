@@ -8,6 +8,7 @@ pub mod accounts;
 pub mod agent_tab;
 pub mod attention;
 pub mod auto_clear;
+pub mod away;
 pub mod board_tab;
 pub mod changes;
 #[cfg(test)]
@@ -1185,7 +1186,10 @@ fn usage_files(app: &mut App, tool: &AiTool, leader: bool) -> Option<usage::Sess
         None => std::env::current_exe().map_err(|_| "vr-ide path unusable"),
     };
     match exe.and_then(|e| prepare(&state, &e)) {
-        Ok(files) => Some(files),
+        Ok(files) => {
+            away::on_prepared(app, &files);
+            Some(files)
+        }
         Err(why) => {
             if !app.ai.usage_warned {
                 app.ai.usage_warned = true;
@@ -1542,7 +1546,7 @@ pub(crate) fn restart_team(app: &mut App, serial: u64, dir: Result<&Path, String
 }
 
 /// [`restart`] of session `i` as `kind`.
-fn restart_in(app: &mut App, i: usize, kind: spawn::Kind<'_>) {
+pub(crate) fn restart_in(app: &mut App, i: usize, kind: spawn::Kind<'_>) {
     // An SSH workspace starts it again on the server (AC-R15).
     if app.is_remote() {
         if app.ai.sessions.get(i).is_some_and(|s| !s.running()) {
@@ -2257,6 +2261,7 @@ fn send_typed(app: &mut App, bytes: &[u8]) {
         // HU-0: no auto-clear while the user works in the tab.
         app.ai.auto_clear.typed(serial, std::time::Instant::now());
     }
+    away::typed(app, bytes);
     send(app, bytes);
 }
 

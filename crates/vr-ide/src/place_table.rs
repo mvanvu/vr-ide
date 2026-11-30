@@ -131,6 +131,8 @@ pub const COMMANDS: &[(&str, Where)] = &[
     ("ai.close", Any),
     ("ai.start_team", AI_TEAM),
     ("ai.clear_context", AI_CLEAR),
+    // AW-1: a state flag of this vr-ide; a remote window's sessions get the screen fallback.
+    ("ai.away", Any),
     ("ai.changes", AI_CHANGES),
     ("ai.keep", AI_CHANGES),
     ("ai.revert", AI_CHANGES),

@@ -216,3 +216,37 @@ vr-ide --uninstall-desktop            remove it (alone)
   Otherwise (SSH, a console, a terminal-only build) it runs in the terminal. If the window cannot
   be opened, it prints the reason on stderr and runs in the terminal instead.
 - The window does not need a terminal; the terminal mode needs an interactive one.
+
+## Away mode
+
+"AI: Away Mode" (`ai.away`, `ctrl+f10`) turns away mode on and off for this vr-ide (every window;
+it is kept in the state folder as `ai-away` and survives a restart; an SSH workspace window keeps it
+in its own memory only). Typing "treo máy" into an AI tab as the whole line turns it on; "ngưng
+treo máy", "tôi quay lại" or "tôi ở máy" as the whole line turns it off (case, Vietnamese marks
+and punctuation do not matter; a longer line such as "đừng treo máy" does nothing, and anything
+else typed leaves it as it is). The status bar shows `AWAY` while it is on. vr-ide itself makes
+sure no AI session waits on you:
+
+- Every claude session started while away gets, in vr-ide's own `--settings` file (never your
+  settings files), `permissions.defaultMode = "dontAsk"` (a call that is not pre-approved is
+  denied instead of asked) and a PreToolUse hook, `vr-ide --ai-away-hook <state>/ai-away`, that
+  denies `AskUserQuestion` and `ExitPlanMode` with "The user is away (away mode). Do not ask;
+  decide yourself, record the choice, and list anything only the user can do in the return
+  report." The hook reads the away state on each call, so it stops denying once you are back
+  (a state file that is there but unreadable counts as away; a missing one as off).
+  The settings files of running sessions are rewritten on every toggle; claude does not reload
+  its `--settings` file, so running sessions rely on the hook's state check and the next point.
+- vr-ide reads the screen of every running claude session. A permission prompt ("Do you want
+  to …?" or "Would you like to proceed?" with Yes / No choices) or a question ("Type something."
+  among the choices) is answered with Esc (claude's "No"), never with a Yes; once it is gone
+  vr-ide types a line telling the agent the user is away and to go on without that step and list
+  it in its report, then Enter. At most one answer per session every 2 s; a prompt that stays after
+  three Esc presses is left alone. One notice per away period says it happened.
+- AI sessions of an SSH workspace run on the server, where vr-ide's settings file and hook do not
+  reach: they get the screen answers only, and a notice says so.
+
+Turning away mode off restores the settings of every session and says how many prompts were
+refused meanwhile (by every window). A session started while away keeps `dontAsk` for its run,
+so vr-ide restarts it on its conversation (by id) at its next idle point: quiet, its input box
+empty, no dialog, no turn running, no account switch under way. The notice says how many will
+restart.

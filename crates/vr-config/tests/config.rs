@@ -81,6 +81,8 @@ const KEYSET_V2: &[(&str, &str, &str)] = &[
     ("global", "shift+f6", "ai.clear_context"),
     ("global", "ctrl+f11", "team.import_board"),
     ("global", "ctrl+f1", "remote.connect"),
+    // Away mode (AW-1).
+    ("global", "ctrl+f10", "ai.away"),
     ("ai", "ctrl+f8", "ai.grow"),
     ("ai", "ctrl+f9", "ai.shrink"),
     // Explorer focus. ctrl+n there asks File / Folder first (user change to the spec).
@@ -180,6 +182,7 @@ const KNOWN: &[&str] = &[
     "ai.clear_context",
     "team.import_board",
     "remote.connect",
+    "ai.away",
 ];
 
 #[test]
@@ -348,6 +351,7 @@ fn defaults_load_without_user_file() {
                 ("ctrl+f12", "ai.new"),
                 ("shift+f6", "ai.clear_context"),
                 ("ctrl+`", "terminal.toggle"),
+                ("ctrl+f10", "ai.away"),
             ]
             .iter()
             .any(|&(key, command)| chord(key) == *k && command == cmd);
@@ -866,6 +870,7 @@ fn ai_context_keeps_only_its_table() {
         ("ctrl+f9", "ai.shrink"),
         ("shift+f6", "ai.clear_context"),
         ("ctrl+`", "terminal.toggle"),
+        ("ctrl+f10", "ai.away"),
     ] {
         assert_eq!(km.command_for_in(Context::Ai, &chord(k)), Some(cmd), "{k}");
     }

@@ -80,6 +80,7 @@ err_place = "{path}: không đặt được {key} vào tệp"
 already = "Ngôn ngữ giao diện đã là {name}"
 
 [cmd]
+"ai.away" = "AI: Chế độ treo máy"
 "ai.changes" = "AI: Xem thay đổi"
 "ai.clear_context" = "AI: Xóa ngữ cảnh ngay"
 "ai.close" = "AI: Đóng phiên"
@@ -1100,3 +1101,15 @@ cannot_start = "Không khởi động lại được: không chạy được {pa
 write_failed = "Không khởi động lại được: không ghi được {file} ({error}); vr-ide vẫn chạy tiếp"
 no_state = "Không khởi động lại được: vr-ide không có thư mục trạng thái; vr-ide vẫn chạy tiếp"
 replace_running = "Không khởi động lại được khi việc thay thế trong dự án đang ghi tệp"
+
+# AW-1: away mode (own section; keep other tasks' keys out).
+[away]
+on = "Treo máy: bật — các phiên AI tự từ chối hỏi quyền và câu hỏi, không chờ bạn"
+off = "Treo máy: tắt — đã từ chối {n} lần hỏi trong lúc bạn vắng mặt"
+off_restart = "Treo máy: tắt — đã từ chối {n} lần hỏi trong lúc bạn vắng mặt; {sessions} phiên AI mở lúc treo máy sẽ khởi động lại trên cuộc hội thoại của nó khi rảnh, không còn cài đặt treo máy"
+restart_stuck = "Đã tắt treo máy nhưng {session} vẫn chạy với cài đặt treo máy (nó hiện việc mà vr-ide không biết đã xong chưa); hãy tự khởi động lại khi nó xong"
+restart_failed ="Treo máy: {session} không dừng; nó vẫn chạy với cài đặt treo máy (hãy tự khởi động lại)"
+refused = "Treo máy: {session} hỏi quyền; vr-ide đã từ chối và bảo agent làm tiếp mà không cần bước đó"
+remote = "Treo máy: phiên AI trên máy chủ không nhận được cài đặt của vr-ide; chỉ các hộp hỏi trên màn hình được từ chối"
+not_saved = "Treo máy: không lưu được trạng thái ({error})"
+status = "TREO MÁY"
