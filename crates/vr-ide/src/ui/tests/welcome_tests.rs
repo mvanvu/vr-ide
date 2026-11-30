@@ -791,6 +791,34 @@ fn welcome_remote_connect_entry_shows_its_key_and_a_click_opens_the_host_list() 
     assert!(screen.contains("SSH: Kết nối tới máy chủ…"), "{screen}");
 }
 
+/// Plan ssh-ws §3 (S9): the welcome screen is the window's own (LOCAL) screen. With an SSH
+/// place open, and active, it keeps both entries (Add workspace and SSH) at every size, and
+/// its disk figure stays on this machine's folder.
+#[test]
+fn welcome_keeps_both_entries_and_a_local_disk_with_an_ssh_place_active() {
+    let mut app = empty_welcome_app();
+    let ssh = app.places.test_add("bob@devbox");
+    app.places.last = ssh;
+    assert_eq!(app.active_place(), ssh);
+    for (w, h) in [(120, 40), (80, 24), (40, 12)] {
+        let screen = lines(&mut app, w, h).join("\n");
+        assert!(screen.contains("Add workspace"), "{w}x{h}:\n{screen}");
+        assert!(screen.contains("SSH: Connect"), "{w}x{h}:\n{screen}");
+        for hit in [
+            crate::ui::welcome::WelcomeHit::AddWorkspace,
+            crate::ui::welcome::WelcomeHit::RemoteConnect,
+        ] {
+            assert!(
+                app.welcome_hits.iter().any(|(_, h)| *h == hit),
+                "{w}x{h}: {hit:?}"
+            );
+        }
+    }
+    app.tick(std::time::Instant::now());
+    let home = crate::session::home_dir().unwrap_or_else(|| PathBuf::from("/"));
+    assert_eq!(app.monitor.disk_path(), home.as_path());
+}
+
 /// SEC-R8: a remote window has no Add workspace button (it would raise the local picker) and
 /// no SSH entry; a click where the button was opens nothing.
 #[test]

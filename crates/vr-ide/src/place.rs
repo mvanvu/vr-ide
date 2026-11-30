@@ -54,7 +54,7 @@ pub fn not_available(lang: crate::i18n::Lang, feature: &str) -> String {
 pub fn allowed_at(rule: Where, active: vr_core::place::PlaceId) -> bool {
     match rule {
         Where::LocalOnly(_) => active.is_local(),
-        Where::Any | Where::RemoteOk => true,
+        Where::Any | Where::Placed => true,
     }
 }
 

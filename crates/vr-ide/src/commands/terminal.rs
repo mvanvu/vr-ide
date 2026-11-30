@@ -670,6 +670,20 @@ pub(crate) fn new_tab_place(app: &App) -> PlaceId {
     start_place(app, app.active_place())
 }
 
+/// The place a line typed by [`type_line`] with [`LineTarget::Active`] (`/run`) runs on, by
+/// the same reuse decision: the active tab's place when its program is running with the shell
+/// in the foreground (it takes the line), else the place a new tab starts on.
+pub(crate) fn line_place(app: &App) -> PlaceId {
+    let reused = app
+        .terminal
+        .active_tab()
+        .filter(|t| t.term.is_some() && t.running() && t.shell_in_foreground());
+    match reused {
+        Some(tab) => start_place(app, app.tab_place(tab)),
+        None => new_tab_place(app),
+    }
+}
+
 /// The place a program meant for `place` starts on. Until S10a the old remote window starts
 /// no program on this machine ([`spawn_sized`] refuses): there LOCAL, which is also the place
 /// its server folders are listed under in `App.workspace`, means the window's SSH place, as

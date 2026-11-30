@@ -11,6 +11,7 @@ use super::registry::CmdArgs;
 use super::terminal::LineTarget;
 use crate::app::App;
 use crate::ui::dialog::{DialogWidget, PromptDialog};
+use vr_core::place::{At, PlaceId};
 
 /// What a slash command takes after its name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -542,7 +543,7 @@ pub fn submit(lang: crate::i18n::Lang, input: &str, rows: &[Row], selected: usiz
 fn candidates(app: &App, c: &SlashCommand, arg: &str) -> Vec<(String, String)> {
     match c.arg {
         ArgKind::None | ArgKind::Text | ArgKind::OptionalText => Vec::new(),
-        ArgKind::Path { dirs, .. } => path_candidates(app, arg, dirs, c.name == "ws open"),
+        ArgKind::Path { dirs, .. } => path_candidates(app, c, arg, dirs),
         ArgKind::Choice(list) => list
             .iter()
             .filter(|v| v.starts_with(arg))
@@ -649,13 +650,56 @@ fn recent_label(i: usize, e: &vr_config::RecentWorkspace) -> String {
 /// One folder's entries as path completion needs them: (name, is a folder), sorted by name.
 /// The window keeps the last one read while it is open, so typing in the same folder, an
 /// index update or a Tab does not read the folder again (a large or slow folder is read once).
+/// Keyed by place and folder: a listing of this disk's folder is never served for a server
+/// folder of the same path, nor the reverse (SEC-S2).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirListing {
+    place: PlaceId,
     base: PathBuf,
     entries: Vec<(String, bool)>,
 }
 
 impl DirListing {
+    fn empty(place: PlaceId, base: &Path) -> DirListing {
+        DirListing {
+            place,
+            base: base.to_path_buf(),
+            entries: Vec::new(),
+        }
+    }
+
+    /// Whether this is the listing of `base` on `place`.
+    fn is_of(&self, place: PlaceId, base: &Path) -> bool {
+        self.place == place && self.base == base
+    }
+
+    /// `base` on SSH place `place`, listed by that place's own file system (one helper call,
+    /// bounded like a local read); empty when the place has no connection.
+    fn read_on(app: &App, place: PlaceId, base: &Path) -> DirListing {
+        #[cfg(test)]
+        LISTINGS.with(|c| c.set(c.get() + 1));
+        let at = At::new(place, base);
+        let nodes = app
+            .places
+            .fs(place)
+            .and_then(|fs| fs.children(&at, &at, true, true).ok())
+            .unwrap_or_default();
+        let mut entries: Vec<(String, bool)> = nodes
+            .into_iter()
+            .take(READ_LIMIT)
+            .filter_map(|n| {
+                let name = n.at.file_name()?.to_str()?.to_string();
+                Some((name, n.kind.is_expandable()))
+            })
+            .collect();
+        entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        DirListing {
+            place,
+            base: base.to_path_buf(),
+            entries,
+        }
+    }
+
     fn read(base: &Path) -> DirListing {
         #[cfg(test)]
         LISTINGS.with(|c| c.set(c.get() + 1));
@@ -683,6 +727,7 @@ impl DirListing {
             .unwrap_or_default();
         entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         DirListing {
+            place: PlaceId::LOCAL,
             base: base.to_path_buf(),
             entries,
         }
@@ -725,30 +770,35 @@ pub(crate) fn in_accounts(app: &App, dir: &Path) -> bool {
     dir.starts_with(accounts)
 }
 
-/// The one way path completion reads a folder: an empty listing for the accounts folder, and
-/// for every folder in a remote window (its paths name server folders, AC-R17).
-fn read_listing(app: &App, base: &Path) -> DirListing {
-    if app.is_remote() || in_accounts(app, base) {
-        return DirListing {
-            base: base.to_path_buf(),
-            entries: Vec::new(),
-        };
+/// The one way path completion reads a folder `base` of `place`: this disk for LOCAL (never
+/// the accounts folder), the server for an SSH place through that place's own file system,
+/// never the other place's (SEC-S1). The old remote window completes nothing: its folders are
+/// server folders listed by the explorer (AC-R17).
+fn read_listing(app: &App, place: PlaceId, base: &Path) -> DirListing {
+    if app.is_remote() {
+        return DirListing::empty(place, base);
+    }
+    if !place.is_local() {
+        return DirListing::read_on(app, place, base);
+    }
+    if in_accounts(app, base) {
+        return DirListing::empty(place, base);
     }
     DirListing::read(base)
 }
 
-/// The entries of `dir` (name, is a folder), read once per window: the listing the window
-/// holds when it is for `dir`, else read now and held.
-pub(crate) fn cached_listing(app: &mut App, dir: &Path) -> Vec<(String, bool)> {
+/// The entries of `dir` on `place` (name, is a folder), read once per window: the listing the
+/// window holds when it is for that folder of that place, else read now and held.
+pub(crate) fn cached_listing(app: &mut App, place: PlaceId, dir: &Path) -> Vec<(String, bool)> {
     if let Some(l) = app
         .palette
         .as_ref()
         .and_then(|p| p.dir_cache.as_ref())
-        .filter(|l| l.base == dir)
+        .filter(|l| l.is_of(place, dir))
     {
         return l.entries.clone();
     }
-    let listing = read_listing(app, dir);
+    let listing = read_listing(app, place, dir);
     let entries = listing.entries.clone();
     if let Some(p) = &mut app.palette {
         p.dir_cache = Some(listing);
@@ -781,21 +831,86 @@ fn expand_home(arg: &str) -> PathBuf {
     }
 }
 
-/// The folder `/ws add` and `/ws open` take: a local path, or in a remote window a server path
-/// (R28e) that the server's helper checks.
+/// The folder `/ws add` and `/ws open` take: a path of the window's own workspace (LOCAL), or
+/// in the old remote window a server path (R28e) that the server's helper checks.
 fn ws_path(app: &App, arg: &str) -> Result<PathBuf, String> {
-    if app.is_remote() {
-        server_arg(app, arg)
-    } else {
-        Ok(resolve_arg(app, arg))
+    resolve_arg_at(app, app.window_place(), arg)
+}
+
+/// The place the path argument of slash command `name` names, decided by code (USER-13):
+/// `/save-as` the active document's ([`super::file::typed_place`]), `/run` the place its
+/// line runs on (the active terminal it types into, else a new one's), every other path
+/// (`/ws …`) the window's own workspace.
+pub(crate) fn arg_place(app: &App, name: &str) -> PlaceId {
+    match name {
+        "save-as" => super::file::typed_place(app),
+        "run" => super::terminal::line_place(app),
+        _ => app.window_place(),
     }
 }
 
-/// `arg` as a server path (a remote window): `~` is the server's home, a relative path is taken
-/// from the active root. Only the text is worked on; nothing is read on either side (SEC-R8).
-/// `~user` (another account's home) is refused: the helper resolves no account names, and
-/// taking it as a relative name would open a different folder.
-fn server_arg(app: &App, arg: &str) -> Result<PathBuf, String> {
+/// The home folder of `place` for `~`: this machine's `$HOME`, or the home a live SSH place's
+/// server reported; `None` when it is not known.
+pub(crate) fn home_of(app: &App, place: PlaceId) -> Option<PathBuf> {
+    if place.is_local() {
+        return std::env::var_os("HOME")
+            .filter(|h| !h.is_empty())
+            .map(PathBuf::from);
+    }
+    let live = app.places.ssh(place)?.live()?;
+    Some(live.remote.info().home.clone())
+}
+
+/// The place of the active file tab ([`super::file::doc_place`]); `None` without one (no tab,
+/// or a generated tab such as `/keys`).
+fn active_file_place(app: &App) -> Option<PlaceId> {
+    let view = app.views.get(app.active)?;
+    (app.active < app.docs.len() && view.title.is_none())
+        .then(|| super::file::doc_place(app, app.active))
+}
+
+/// The shown name of SSH place `place`: `SSH: <target>`, the validated target (SEC-S8).
+fn place_name(app: &App, place: PlaceId) -> String {
+    let target = app.places.ssh(place).map_or("", |s| s.target.as_str());
+    super::explorer::section_title(target)
+}
+
+/// The folder a relative path of `place` starts from: the root of the active file when that
+/// file is on `place`, else `place`'s first folder, else its home. A file of another place
+/// never picks the folder: its path names nothing on `place` (SEC-S1).
+pub(crate) fn place_base(app: &App, place: PlaceId) -> PathBuf {
+    let on_place = active_file_place(app).is_none_or(|p| p == place);
+    if place == app.window_place() && on_place {
+        if place.is_local() {
+            return app.work_dir();
+        }
+        // The old remote window: the active root by the server's last answer, never a stat
+        // of this disk.
+        return app
+            .active_root()
+            .map(|r| r.path.clone())
+            .or_else(|| home_of(app, place))
+            .unwrap_or_else(|| PathBuf::from("/"));
+    }
+    let file = app
+        .active_doc()
+        .and_then(|d| d.path.as_deref())
+        .filter(|_| on_place);
+    crate::place_jobs::workspace_of(app, place)
+        .and_then(|ws| file.and_then(|f| ws.root_of(f)).or_else(|| ws.primary()))
+        .map(|r| r.path.clone())
+        .or_else(|| home_of(app, place))
+        .unwrap_or_else(|| PathBuf::from("/"))
+}
+
+/// `arg` typed for `place`, made absolute: `~` is that place's home, a relative path starts
+/// from [`place_base`]. Only the text is worked on; nothing is read on either side (SEC-R8).
+/// On an SSH place `~user` (another account's home) is refused: the helper resolves no account
+/// names, and taking it as a relative name would open a different folder.
+pub(crate) fn resolve_arg_at(app: &App, place: PlaceId, arg: &str) -> Result<PathBuf, String> {
+    if place.is_local() {
+        return Ok(resolve_arg(app, arg));
+    }
     if let Some(rest) = arg.strip_prefix('~')
         && !rest.is_empty()
         && !rest.starts_with('/')
@@ -806,8 +921,7 @@ fn server_arg(app: &App, arg: &str) -> Result<PathBuf, String> {
             &[("user", &crate::ui::safe_text::sanitize(user))],
         ));
     }
-    let home = app.remote().map(|r| r.info().home.clone());
-    let path = match (arg.strip_prefix('~'), home) {
+    let path = match (arg.strip_prefix('~'), home_of(app, place)) {
         (Some(rest), Some(home)) if rest.is_empty() || rest.starts_with('/') => {
             home.join(rest.trim_start_matches('/'))
         }
@@ -816,30 +930,34 @@ fn server_arg(app: &App, arg: &str) -> Result<PathBuf, String> {
     if path.is_absolute() {
         return Ok(crate::workspace::normalize(&path));
     }
-    let base = app
-        .active_root()
-        .map(|r| r.path.clone())
-        .or_else(|| app.remote().map(|r| r.info().home.clone()))
-        .unwrap_or_else(|| PathBuf::from("/"));
-    Ok(crate::workspace::normalize(&base.join(path)))
+    Ok(crate::workspace::normalize(
+        &place_base(app, place).join(path),
+    ))
 }
 
-/// The path `arg` names: `~` expanded, relative to the active root.
+/// The path `arg` names in the window's own workspace: `~` expanded, relative to the active
+/// root, which the active file picks only when it is the window's own (a server file's path
+/// never picks a local folder, SEC-S1).
 pub fn resolve_arg(app: &App, arg: &str) -> PathBuf {
-    app.resolve(&expand_home(arg))
+    let path = expand_home(arg);
+    if path.is_absolute() || app.is_remote() {
+        return app.resolve(&path);
+    }
+    crate::workspace::normalize(&place_base(app, PlaceId::LOCAL).join(path))
 }
 
-/// `arg` split into its folder part (up to the last `/`) and the name typed after it, with the
-/// folder that part names.
-fn split_path_arg<'a>(app: &App, arg: &'a str) -> (&'a str, &'a str, PathBuf) {
+/// `arg` of a path argument on `place` split into its folder part (up to the last `/`) and the
+/// name typed after it, with the folder that part names on `place`.
+fn split_path_arg<'a>(app: &App, place: PlaceId, arg: &'a str) -> (&'a str, &'a str, PathBuf) {
     let (dir_part, prefix) = match arg.rfind('/') {
         Some(i) => (&arg[..=i], &arg[i + 1..]),
         None => ("", arg),
     };
     let base = if dir_part.is_empty() {
-        app.work_dir()
+        place_base(app, place)
     } else {
-        resolve_arg(app, dir_part)
+        // `~user/` on a server names no folder vr-ide can list: nothing is offered.
+        resolve_arg_at(app, place, dir_part).unwrap_or_default()
     };
     (dir_part, prefix, base)
 }
@@ -874,14 +992,15 @@ pub fn prepare(app: &mut App, input: &str) {
     if !matches!(c.arg, ArgKind::Path { .. }) {
         return;
     }
-    let (_, _, base) = split_path_arg(app, arg);
+    let place = arg_place(app, c.name);
+    let (_, _, base) = split_path_arg(app, place, arg);
     let held = app
         .palette
         .as_ref()
         .and_then(|p| p.dir_cache.as_ref())
-        .is_some_and(|l| l.base == base);
+        .is_some_and(|l| l.is_of(place, &base));
     if !held {
-        let listing = read_listing(app, &base);
+        let listing = read_listing(app, place, &base);
         if let Some(p) = &mut app.palette {
             p.dir_cache = Some(listing);
         }
@@ -893,21 +1012,23 @@ pub fn prepare(app: &mut App, input: &str) {
 /// `workspaces`: folders and `.vr-workspace` files only (`/ws open`, as Tab offers them).
 fn path_candidates(
     app: &App,
+    c: &SlashCommand,
     arg: &str,
     dirs_only: bool,
-    workspaces: bool,
 ) -> Vec<(String, String)> {
-    let (dir_part, prefix, base) = split_path_arg(app, arg);
+    let workspaces = c.name == "ws open";
+    let place = arg_place(app, c.name);
+    let (dir_part, prefix, base) = split_path_arg(app, place, arg);
     let held = app
         .palette
         .as_ref()
         .and_then(|p| p.dir_cache.as_ref())
-        .filter(|l| l.base == base);
+        .filter(|l| l.is_of(place, &base));
     let read;
     let listing = match held {
         Some(l) => l,
         None => {
-            read = read_listing(app, &base);
+            read = read_listing(app, place, &base);
             &read
         }
     };
@@ -1027,10 +1148,13 @@ fn save_as(app: &mut App, arg: &str) -> Result<(), String> {
         app.run_command("file.save_as", CmdArgs::None);
         return Ok(());
     }
-    let target = resolve_arg(app, arg);
-    // A server path is never looked up on this disk: the remote Save As checks it (SEC-R8).
-    // place: guarded (local window only)
-    if !app.is_remote() && target.is_dir() {
+    // The typed path is a file of the document's own place: a server document's is resolved
+    // against that server's folders and home, and never looked up on this disk; the remote
+    // Save As checks it (SEC-R8, SEC-S1).
+    let place = arg_place(app, "save-as");
+    let target = resolve_arg_at(app, place, arg)?;
+    // place: guarded (LOCAL place only)
+    if place.is_local() && !app.is_remote() && target.is_dir() {
         return Err(app.tf("file.is_folder", &[("name", &app.display_path(&target))]));
     }
     // The Save As prompt's own path: an existing file asks before it is replaced, and a
@@ -1141,6 +1265,14 @@ fn ws_add(app: &mut App, arg: &str) -> Result<(), String> {
 /// Nothing on disk is touched and no tab is closed (W-1).
 fn ws_remove(app: &mut App, arg: &str) -> Result<(), String> {
     let id = if arg.is_empty() {
+        // The active file's root only when the file is the window's own: a server file's
+        // path never picks a local folder of the same path (SEC-S2).
+        if let Some(p) = active_file_place(app).filter(|p| *p != app.window_place()) {
+            return Err(app.tf(
+                "slash.ws_remove_other_place",
+                &[("place", &place_name(app, p))],
+            ));
+        }
         app.active_root()
             .ok_or_else(|| app.t("slash.ws_no_folder").to_string())?
             .id
@@ -1293,6 +1425,11 @@ fn active_file(app: &App) -> Result<PathBuf, String> {
 /// The explorer's rename (same checks, open tabs follow) for the active file, in the
 /// workspace folder that holds it.
 fn rename(app: &mut App, name: &str) -> Result<(), String> {
+    // Until S10a routes a rename per place, only a file of the window's own place is renamed:
+    // a server file's path names nothing on this disk (SEC-S1).
+    if let Some(p) = active_file_place(app).filter(|p| *p != app.window_place()) {
+        return Err(app.tf("explorer.other_place", &[("place", &place_name(app, p))]));
+    }
     let path = active_file(app)?;
     let root = app
         .workspace
@@ -1323,12 +1460,13 @@ fn copy_path(app: &mut App, _: &str) -> Result<(), String> {
     copy_text(app, path.display().to_string())
 }
 
-/// Relative to the workspace folder holding the file (with several roots, its own root).
+/// Relative to the workspace folder holding the file (with several roots, its own root), among
+/// the folders of the file's own place: a server file never takes a local root's path.
 fn copy_relpath(app: &mut App, _: &str) -> Result<(), String> {
     let path = active_file(app)?;
-    let rel = app
-        .workspace
-        .root_of(&path)
+    let place = active_file_place(app).unwrap_or_else(|| app.window_place());
+    let rel = crate::place_jobs::workspace_of(app, place)
+        .and_then(|ws| ws.root_of(&path))
         .and_then(|r| path.strip_prefix(&r.path).ok())
         .map(|p| p.display().to_string())
         .ok_or_else(|| app.tf("slash.not_in_root", &[("path", &path.display())]))?;
