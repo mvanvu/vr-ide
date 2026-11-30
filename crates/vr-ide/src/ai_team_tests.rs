@@ -22,7 +22,7 @@ fn team_kind(dir: &Path) -> Kind<'_> {
     Kind::Team { plugin_dir: dir }
 }
 
-const DIR: &str = "/state/team/0123456789abcdef/vr-team";
+const DIR: &str = "/state/team/snap/0123456789abcdef0123456789abcdef01234567";
 
 #[test]
 fn team_argv_new_conversation_has_the_plugin_dir_pair_first_and_the_prompt_last() {
@@ -212,7 +212,7 @@ fn lock_free(state: &Path) -> bool {
     ok
 }
 
-/// AC-T1, SEC-T8, SEC-T11: `/team` starts claude with one `--plugin-dir <state>/team/<hash>/vr-team`
+/// AC-T1, SEC-T8, SEC-T11: `/team` starts claude with one `--plugin-dir <state>/team/snap/<commit>`
 /// pair before the tool's words and the prompt once, last; the lock is gone once it started.
 #[test]
 fn slash_team_starts_claude_with_the_plugin_dir_and_the_prompt_once() {
@@ -399,8 +399,8 @@ fn start_team_while_cleanup_holds_the_lock_gives_one_busy_notice() {
         said,
         [
             "AI: Start Team: the team is already starting",
-            "AI: Start Team: checking the team copy…",
-            "AI: Start Team: another vr-ide is removing old team copies; try again in a moment",
+            "AI: Start Team: getting the ai-dev-team plugin…",
+            "AI: Start Team: another vr-ide is removing old plugin snapshots; try again in a moment",
         ]
     );
     assert!(app.ai.sessions.is_empty());
@@ -922,7 +922,7 @@ fn a_team_tab_whose_pinned_commit_is_gone_does_not_start_on_another() {
     settle(&mut app);
     let said: Vec<String> = notices(&app)
         .into_iter()
-        .filter(|n| !n.contains("checking the team copy"))
+        .filter(|n| !n.contains("getting the ai-dev-team plugin"))
         .collect();
     assert_eq!(said.len(), 1, "{said:?}");
     assert!(
@@ -1391,12 +1391,12 @@ fn a_saved_team_tab_whose_check_stays_busy_is_kept_for_the_next_start() {
     release(&lock);
     let said: Vec<String> = notices(&app)
         .into_iter()
-        .filter(|n| !n.contains("checking the team copy"))
+        .filter(|n| !n.contains("getting the ai-dev-team plugin"))
         .collect();
     assert_eq!(
         said,
         [
-            "Not reopened: claude (old team copies are being removed); kept in the session for the next start"
+            "Not reopened: claude (old plugin snapshots are being removed); kept in the session for the next start"
         ]
     );
     assert!(app.ai.sessions.is_empty());

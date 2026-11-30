@@ -87,7 +87,7 @@ pub struct Lines {
 /// A candidate target's current text on the destination base (draft stage).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TargetText {
-    /// Path beneath `assets/team/vr-team/`.
+    /// Path beneath the ai-dev-team plugin root (`skills/…`, `agents/…`).
     pub target: String,
     pub text: String,
 }

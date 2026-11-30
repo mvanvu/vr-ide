@@ -15,7 +15,7 @@
 #                               caller forever; needs `timeout` (coreutils), else the command runs unlimited.
 #        AI_DEV_TEAM_DISK_MIN_GB  refuse to start below this much free space on the working directory's filesystem
 #                               (default 5); exit 75 before a slot is taken, so a build does not die with ENOSPC midway
-#        AI_DEV_TEAM_DISK_FREE_GB_FOR_TEST  test-only: pretend this many GB are free (used by check-team.py)
+#        AI_DEV_TEAM_DISK_FREE_GB_FOR_TEST  test-only: pretend this many GB are free (used by heavy.rs tests)
 # Exit:  the command's exit code, 75 when the wait for a slot timed out or the disk is below the floor, 124 when the command ran past the timeout.
 # While waiting it prints, once to stderr, what holds each slot (command, directory = project, start time).
 set -u

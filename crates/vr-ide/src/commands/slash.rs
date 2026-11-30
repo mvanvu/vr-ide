@@ -259,7 +259,7 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         "team",
         "[@account]",
         ArgKind::OptionalText,
-        "Start the AI team: claude with the team built into vr-ide, in the workspace folder",
+        "Start the AI team: claude with the ai-dev-team plugin, in the workspace folder",
         team,
     ),
     cmd(
