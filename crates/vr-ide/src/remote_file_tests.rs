@@ -654,16 +654,12 @@ fn index_of(app: &App, p: &Path) -> usize {
         .expect("a tab on the path")
 }
 
-/// An untitled tab holding `s`, made active (as `/keys` makes one).
+/// An untitled tab holding `s`, made active: a new untitled document of the window's server
+/// place (a server document; a LOCAL untitled buffer is never saved to a server).
 fn untitled(app: &mut App, s: &str) {
-    let mut doc = vr_core::Document::untitled();
-    doc.buffer.insert_text(s);
-    app.docs.push(doc);
-    app.views.push(crate::app::View {
-        follow_cursor: true,
-        ..Default::default()
-    });
-    app.set_active(app.docs.len() - 1);
+    let i = crate::commands::file::new_untitled(app).expect("an untitled tab");
+    assert_eq!(app.views[i].place, app.window_place());
+    app.docs[i].buffer.insert_text(s);
 }
 
 /// Waits (without applying anything) until `n` workers answered.
@@ -1226,4 +1222,309 @@ fn remote_file_local_replace_answers_return_before_any_local_call() {
     );
     assert!(app.dialog.is_none(), "{}", notices(&app));
     assert!(text(&app).contains("mine"));
+}
+
+// ---- places (plan ssh-ws S4: AC-S2, SEC-S1, SEC-S2) -------------------------------------------
+
+/// A LOCAL tab on this disk's file `p` (here the decoy), as a window with a LOCAL and an SSH
+/// place holds it, made active.
+fn local_tab(app: &mut App, p: &Path) -> usize {
+    let doc = vr_core::Document::open(p, u64::MAX).unwrap();
+    app.docs.push(doc);
+    app.views.push(crate::app::View {
+        follow_cursor: true,
+        place: vr_core::place::PlaceId::LOCAL,
+        ..Default::default()
+    });
+    let i = app.docs.len() - 1;
+    app.set_active(i);
+    i
+}
+
+/// Row `y` of `buf` as text.
+fn row(buf: &ratatui::buffer::Buffer, y: u16) -> String {
+    (0..buf.area.width)
+        .map(|x| buf[(x, y)].symbol().to_string())
+        .collect()
+}
+
+/// AC-S2 / SEC-S2: a local file and a server file of the same path are two tabs; Open File
+/// finds the tab of the typed path's place; Save All with the focus on the local tab and each
+/// Save write each to its own place; a server Save As onto a name a modified local tab holds
+/// is not refused or closed by that tab.
+#[test]
+fn same_path_two_places_two_tabs_saves_each_place() {
+    let (mut app, fx) = window(
+        &[("a.txt", b"decoy\n"), ("b.txt", b"decoy b\n")],
+        &[("a.txt", b"server\n")],
+    );
+    let path = fx.local.join("a.txt");
+    let server = app.window_place();
+    assert!(!server.is_local());
+    let l = local_tab(&mut app, &path);
+    // The server's file of the same path is another file: it opens in a tab of its own.
+    let opened = crate::place_jobs::open_remote(&mut app, path.clone(), false);
+    assert!(!matches!(opened, Some(Err(_))), "{}", notices(&app));
+    assert!(settle(&mut app, 10, |a| crate::place_jobs::pending(a) == 0));
+    assert_eq!(app.docs.len(), 2, "{}", notices(&app));
+    let s = app.active;
+    assert_ne!(s, l);
+    assert_eq!(app.views[s].place, server);
+    assert_eq!(app.views[l].place, vr_core::place::PlaceId::LOCAL);
+    assert_eq!(text(&app), "server\n");
+    // Open File with the server tab active: the server tab, never the local one.
+    open(&mut app, &path);
+    assert_eq!((app.active, app.docs.len()), (s, 2), "{}", notices(&app));
+
+    // Save All on quit, focus on the local tab: each buffer goes to its own place.
+    app.set_active(s);
+    append(&mut app, "srv\n");
+    app.set_active(l);
+    append(&mut app, "loc\n");
+    app.run_command("app.quit", CmdArgs::None);
+    answer(&mut app, Outcome::Chosen(0));
+    // A server write slower than the job wait answers later (the window then stays open).
+    assert!(settle(&mut app, 10, |a| crate::place_jobs::pending(a) == 0));
+    assert_eq!(fs::read_to_string(&path).unwrap(), "decoy\nloc\n");
+    assert_eq!(
+        fs::read_to_string(fx.remote.join("a.txt")).unwrap(),
+        "server\nsrv\n",
+        "{}",
+        notices(&app)
+    );
+    assert!(app.docs.iter().all(|d| !d.is_modified()));
+    app.quit = false;
+
+    // Plain saves, each with the other tab's place focused last.
+    app.set_active(s);
+    append(&mut app, "s2\n");
+    app.set_active(l);
+    append(&mut app, "l2\n");
+    app.run_command("file.save", CmdArgs::None);
+    app.set_active(s);
+    app.run_command("file.save", CmdArgs::None);
+    assert!(settle(&mut app, 10, |a| crate::place_jobs::pending(a) == 0));
+    assert!(app.dialog.is_none(), "{}", notices(&app));
+    assert_eq!(fs::read_to_string(&path).unwrap(), "decoy\nloc\nl2\n");
+    assert_eq!(
+        fs::read_to_string(fx.remote.join("a.txt")).unwrap(),
+        "server\nsrv\ns2\n"
+    );
+
+    // A modified local tab on `b.txt` is another place's file: the server tab's Save As to
+    // `b.txt` writes the server file and leaves the local tab (and the decoy) alone.
+    let lb = local_tab(&mut app, &fx.local.join("b.txt"));
+    append(&mut app, "local b\n");
+    app.set_active(s);
+    app.run_command("file.save_as", CmdArgs::None);
+    answer(&mut app, Outcome::Submitted("b.txt".into()));
+    assert!(settle(&mut app, 10, |a| crate::place_jobs::pending(a) == 0));
+    assert!(app.dialog.is_none(), "{}", notices(&app));
+    assert_eq!(
+        fs::read_to_string(fx.remote.join("b.txt")).unwrap(),
+        "server\nsrv\ns2\n"
+    );
+    let lb_doc = &app.docs[lb];
+    assert_eq!(
+        lb_doc.path.as_deref(),
+        Some(fx.local.join("b.txt").as_path())
+    );
+    assert!(lb_doc.is_modified());
+    assert_eq!(
+        fs::read_to_string(fx.local.join("b.txt")).unwrap(),
+        "decoy b\n"
+    );
+    assert_eq!(app.docs.len(), 3);
+}
+
+/// "New file" on the server place is a server document: its Save As writes the server, and a
+/// LOCAL untitled buffer's bytes are refused by the server place's file system (S1).
+#[test]
+fn remote_file_new_untitled_on_the_server_is_a_server_document() {
+    let (mut app, fx) = window(&[], &[]);
+    let before = snapshot(&fx.local);
+    let server = app.window_place();
+    let i = crate::commands::file::new_untitled(&mut app).unwrap();
+    assert_eq!(app.views[i].place, server);
+    assert_eq!(app.docs[i].backing(), Backing::External);
+    assert_eq!(app.docs[i].path, None);
+    append(&mut app, "n\n");
+    app.run_command("file.save_as", CmdArgs::None);
+    answer(&mut app, Outcome::Submitted("n.txt".into()));
+    assert!(settle(&mut app, 10, |a| crate::place_jobs::pending(a) == 0));
+    assert_eq!(fs::read(fx.remote.join("n.txt")).unwrap(), b"n\n");
+    assert!(!app.docs[i].is_modified(), "{}", notices(&app));
+    assert_eq!(snapshot(&fx.local), before);
+
+    let fs = app.places.fs(server).unwrap();
+    let mut local = vr_core::Document::untitled();
+    local.buffer.insert_text("local\n");
+    let to = vr_core::place::At::new(server, fx.local.join("m.txt"));
+    let refused = fs.save_doc(&mut local, vr_fs::PlaceSave::As(&to));
+    assert!(
+        matches!(&refused, Err(vr_core::DocError::Io(e)) if e.kind() == std::io::ErrorKind::Unsupported),
+        "{refused:?}"
+    );
+    assert!(!fx.remote.join("m.txt").exists());
+    assert_eq!(local.path, None);
+    assert_eq!(snapshot(&fx.local), before);
+}
+
+/// The tab bar and the status flags take each tab's own place: a window of one place looks
+/// as before; with tabs of two places the server tab names its place, and a local tab's
+/// changed-on-disk flag is the disk's, not the server's.
+#[test]
+fn remote_file_tab_label_and_disk_flag_follow_the_tabs_place() {
+    let (mut app, fx) = window(&[("a.txt", b"decoy\n")], &[("a.txt", b"server\n")]);
+    let theme = crate::theme::Theme::dark();
+    let area = ratatui::layout::Rect::new(0, 0, 60, 1);
+    open(&mut app, &fx.local.join("a.txt"));
+    assert!(settle(&mut app, 10, |a| a.docs.len() == 1));
+    let mut buf = ratatui::buffer::Buffer::empty(area);
+    crate::ui::tabs::render(&mut buf, area, &app, &theme);
+    let one = row(&buf, 0);
+    assert!(one.starts_with(" a.txt "), "{one:?}");
+    let target = app.places.ssh(app.window_place()).unwrap().target.clone();
+    let l = local_tab(&mut app, &fx.local.join("a.txt"));
+    let mut buf = ratatui::buffer::Buffer::empty(area);
+    crate::ui::tabs::render(&mut buf, area, &app, &theme);
+    let two = row(&buf, 0);
+    assert!(two.starts_with(&format!(" {target}: a.txt ")), "{two:?}");
+    assert_eq!(two.matches("a.txt").count(), 2, "{two:?}");
+    assert!(
+        !two.contains(&format!("{target}: a.txt  {target}")),
+        "{two:?}"
+    );
+
+    app.docs[l].set_disk_state(DiskState::ChangedOnDisk);
+    app.set_active(l);
+    let bar = ratatui::layout::Rect::new(0, 0, 200, 1);
+    let mut buf = ratatui::buffer::Buffer::empty(bar);
+    crate::ui::status_bar::render(&mut buf, bar, &app, &theme);
+    let status = row(&buf, 0);
+    assert!(status.contains(app.t("status.changed")), "{status:?}");
+    assert!(!status.contains(app.t("rlife.flag_changed")), "{status:?}");
+}
+
+// ---- quick pass 1 (review_S4 minors) ------------------------------------------------------------
+
+/// An untitled LOCAL-place tab holding `s`, made active, as `/keys` or the AI diff make one in
+/// the old remote window (`View.place` LOCAL by default, no file); `title` as the tab has it.
+fn local_untitled(app: &mut App, s: &str, title: Option<&'static str>) -> usize {
+    let mut doc = vr_core::Document::untitled();
+    doc.buffer.insert_text(s);
+    app.docs.push(doc);
+    app.views.push(crate::app::View {
+        follow_cursor: true,
+        title,
+        ..Default::default()
+    });
+    let i = app.docs.len() - 1;
+    app.set_active(i);
+    i
+}
+
+/// B5 (until S10a): in the old remote window a tab made without a file keeps the window's
+/// server place, as before places: its Save As asks the server (a server folder is refused by
+/// name, a decoy folder of the same name is never looked at) and writes the server's file,
+/// never this disk.
+#[test]
+fn remote_file_old_window_untitled_local_tab_saves_as_through_the_server() {
+    let (mut app, fx) = window(&[("n.txt/x", b"decoy\n")], &[("d/x", b"server\n")]);
+    let before = snapshot(&fx.local);
+    let server = app.window_place();
+    let g = local_untitled(&mut app, "", Some(crate::ai::review::DIFF_TITLE));
+    assert_eq!(crate::commands::file::doc_place(&app, g), server);
+    let i = local_untitled(&mut app, "n\n", None);
+    assert_eq!(app.views[i].place, vr_core::place::PlaceId::LOCAL);
+    assert_eq!(crate::commands::file::doc_place(&app, i), server);
+
+    // `d` is a folder on the server only: the server's answer refuses it.
+    app.run_command("file.save_as", CmdArgs::None);
+    answer(
+        &mut app,
+        Outcome::Submitted(fx.local.join("d").display().to_string()),
+    );
+    assert!(settle(&mut app, 10, |a| crate::place_jobs::pending(a) == 0));
+    match &app
+        .dialog
+        .as_ref()
+        .expect("the Save As prompt again")
+        .widget
+    {
+        DialogWidget::Prompt(p) => {
+            assert!(
+                p.error.as_deref().unwrap_or("").contains("is a folder"),
+                "{:?}",
+                p.error
+            )
+        }
+        DialogWidget::Confirm(c) => panic!("a confirm: {}", c.message),
+    }
+    app.dialog = None;
+
+    // `n.txt` is a folder on this disk only: never asked, so not refused as a folder.
+    app.run_command("file.save_as", CmdArgs::None);
+    answer(
+        &mut app,
+        Outcome::Submitted(fx.local.join("n.txt").display().to_string()),
+    );
+    assert!(settle(&mut app, 10, |a| crate::place_jobs::pending(a) == 0));
+    if let Some(DialogWidget::Prompt(p)) = app.dialog.as_ref().map(|d| &d.widget) {
+        assert!(
+            !p.error.as_deref().unwrap_or("").contains("is a folder"),
+            "{:?}",
+            p.error
+        );
+    }
+    assert_eq!(
+        fs::read(fx.remote.join("n.txt")).unwrap(),
+        b"n\n",
+        "{}",
+        notices(&app)
+    );
+    assert_eq!(snapshot(&fx.local), before);
+}
+
+/// Place jobs are keyed by `At`: a server save held on `a.txt` (cut link) never queues a LOCAL
+/// job on the same path; the LOCAL open runs at once and its save writes this disk while the
+/// server's save still waits, which then lands on the server only.
+#[test]
+fn remote_file_server_job_never_delays_a_local_job_on_the_same_path() {
+    let (mut app, fx) = window(&[("a.txt", b"decoy\n")], &[("a.txt", b"server\n")]);
+    let path = fx.local.join("a.txt");
+    open(&mut app, &path);
+    assert!(settle(&mut app, 10, |a| a.docs.len() == 1));
+    let s = app.active;
+    append(&mut app, "srv\n");
+    fx.handle.cut();
+    app.run_command("file.save", CmdArgs::None);
+    assert_eq!(crate::place_jobs::pending(&app), 1, "{}", notices(&app));
+
+    let local = vr_core::place::PlaceId::LOCAL;
+    let opened = crate::place_jobs::open_at(&mut app, local, path.clone(), false);
+    assert!(
+        matches!(opened, Some(Ok(()))),
+        "{opened:?} {}",
+        notices(&app)
+    );
+    assert_eq!(app.docs.len(), 2, "{}", notices(&app));
+    let l = app.active;
+    assert_ne!(l, s);
+    assert_eq!(app.views[l].place, local);
+    assert_eq!(text(&app), "decoy\n");
+    append(&mut app, "loc\n");
+    app.run_command("file.save", CmdArgs::None);
+    assert_eq!(fs::read_to_string(&path).unwrap(), "decoy\nloc\n");
+    assert_eq!(crate::place_jobs::pending(&app), 1);
+
+    fx.handle.heal();
+    assert!(settle(&mut app, 10, |a| crate::place_jobs::pending(a) == 0));
+    assert_eq!(
+        fs::read_to_string(fx.remote.join("a.txt")).unwrap(),
+        "server\nsrv\n",
+        "{}",
+        notices(&app)
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), "decoy\nloc\n");
 }
