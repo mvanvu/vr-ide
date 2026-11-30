@@ -690,9 +690,9 @@ fn place_remote_window_refuses_the_team_board() {
 fn place_remote_window_refuses_team_import_board_and_team_answer() {
     for id in ["team.import_board", "team.answer"] {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(dir.path().join(".vr-team/workspace")).unwrap();
+        std::fs::create_dir_all(dir.path().join(".ai-dev-team/workspace")).unwrap();
         std::fs::write(
-            dir.path().join(".vr-team/workspace/02_tasks.md"),
+            dir.path().join(".ai-dev-team/workspace/02_tasks.md"),
             "# Tasks\n",
         )
         .unwrap();
@@ -708,7 +708,7 @@ fn place_remote_window_refuses_team_import_board_and_team_answer() {
         );
         assert!(
             !dir.path()
-                .join(".vr-team/workspace/board-main.json")
+                .join(".ai-dev-team/workspace/board-main.json")
                 .exists()
         );
     }

@@ -910,18 +910,18 @@ impl Pass<'_> {
         let repo = match open_root(self.src.repo, &self.owner) {
             Open::Ok(fd) => fd,
             _ => {
-                self.note(".vr-team: the repo folder is unreadable; team files skipped".into());
+                self.note(".ai-dev-team: the repo folder is unreadable; team files skipped".into());
                 return;
             }
         };
-        let state = match open_at(&repo, ".vr-team", true, &self.owner) {
+        let state = match open_at(&repo, super::STATE_DIR, true, &self.owner) {
             Open::Ok(fd) => fd,
             Open::Missing => {
-                self.note(".vr-team: missing; team files skipped".into());
+                self.note(".ai-dev-team: missing; team files skipped".into());
                 return;
             }
             Open::Refused(why) => {
-                self.note(format!(".vr-team: refused ({why}); team files skipped"));
+                self.note(format!(".ai-dev-team: refused ({why}); team files skipped"));
                 return;
             }
         };
@@ -929,12 +929,12 @@ impl Pass<'_> {
         let ws = match open_at(&state, "workspace", true, &self.owner) {
             Open::Ok(fd) => fd,
             Open::Missing => {
-                self.note(".vr-team/workspace: missing; run files skipped".into());
+                self.note(".ai-dev-team/workspace: missing; run files skipped".into());
                 return;
             }
             Open::Refused(why) => {
                 self.note(format!(
-                    ".vr-team/workspace: refused ({why}); run files skipped"
+                    ".ai-dev-team/workspace: refused ({why}); run files skipped"
                 ));
                 return;
             }
@@ -1391,7 +1391,7 @@ mod tests {
     fn fx() -> Fx {
         let root = tempfile::tempdir().unwrap();
         let repo = root.path().join("repo");
-        fs::create_dir_all(repo.join(".vr-team/workspace")).unwrap();
+        fs::create_dir_all(repo.join(".ai-dev-team/workspace")).unwrap();
         let history = root.path().join("projects");
         let f = Fx {
             _root: root,
@@ -1417,7 +1417,7 @@ mod tests {
             self.sub_dir().join(format!("{SUB}.jsonl"))
         }
         fn ws(&self, name: &str) -> PathBuf {
-            self.repo.join(".vr-team/workspace").join(name)
+            self.repo.join(".ai-dev-team/workspace").join(name)
         }
         fn src(&self) -> Sources<'_> {
             Sources {
@@ -1483,7 +1483,7 @@ mod tests {
                     .into(),
                 format!("10:00:06 {sub} user: Implement M2."),
                 "10:00:07 leader result: agent started".into(),
-                "10:00:08 leader tool: Read: .vr-team/workspace/02_tasks.md".into(),
+                "10:00:08 leader tool: Read: .ai-dev-team/workspace/02_tasks.md".into(),
                 format!("10:00:09 {sub} tool: Bash: cargo test -p vr-ide --lib"),
                 format!("10:00:10 {sub} result: test result: FAILED. 3 passed; 1 failed"),
             ]
@@ -1635,7 +1635,7 @@ mod tests {
         assert!(c.events.iter().all(|e| e.actor != "decisions.md"));
         assert!(c.events.iter().any(|e| e.actor == "rule-violations.md"));
 
-        // A folder level: `subagents/` and `.vr-team/workspace`.
+        // A folder level: `subagents/` and `.ai-dev-team/workspace`.
         let c = as_foreign(&f, "subagents");
         assert!(
             refused(&c, "transcripts: the subagents folder"),
@@ -1643,7 +1643,7 @@ mod tests {
             c.notes
         );
         let c = as_foreign(&f, "workspace");
-        assert!(refused(&c, ".vr-team/workspace"), "{:?}", c.notes);
+        assert!(refused(&c, ".ai-dev-team/workspace"), "{:?}", c.notes);
         assert!(c.events.iter().all(|e| e.kind != EventKind::File));
     }
 
@@ -1995,7 +1995,7 @@ mod tests {
             "board",
             "worker streams",
             "outcomes",
-            ".vr-team",
+            ".ai-dev-team",
         ] {
             assert!(
                 c.notes.iter().any(|n| n.starts_with(what)),
@@ -2027,7 +2027,7 @@ mod tests {
     #[test]
     fn team_files_are_tailed_from_their_byte_offset() {
         let f = fx();
-        fs::write(f.repo.join(".vr-team/user-rules.md"), "- USER-1 one\n").unwrap();
+        fs::write(f.repo.join(".ai-dev-team/user-rules.md"), "- USER-1 one\n").unwrap();
         fs::write(f.ws("decisions.md"), "## D1\n\n- chose A\n").unwrap();
         fs::write(f.ws("rule-violations.md"), "| BASE-11 | M1 |\n").unwrap();
         fs::write(f.ws("notes-p3.md"), "note one\n").unwrap();

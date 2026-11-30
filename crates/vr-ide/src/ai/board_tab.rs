@@ -6,8 +6,8 @@
 //! click on it (or Esc) goes back. It is local-only: the place table refuses `team.board` in a
 //! remote window before this code runs (SEC-O13).
 //!
-//! Which board: the store reads `.vr-team/workspace/` when `.vr-team/` exists, else (viewer only)
-//! the legacy `.ai-dev-team/workspace/` (`orch::LEGACY_STATE_DIR`, chosen by
+//! Which board: the store reads `.ai-dev-team/workspace/` when `.ai-dev-team/` exists, else
+//! (viewer only) the legacy folder's `workspace/` (`orch::LEGACY_STATE_DIR`, chosen by
 //! `store::team_name_for`). The boards there are listed on every read (`store::board_features`):
 //! the view opens `main` (`02_tasks.md`) when it exists, else the first board, and ←/→ step
 //! through the others when there are several (QC D2: a project with only `02_tasks-<f>.md`).

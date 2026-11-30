@@ -1,6 +1,6 @@
 //! Monitor store (P3, plan "Architecture" `mon_store.rs`, AC-M1, AC-M9, AC-M15, SEC-M10,
 //! SEC-M12): `<state>/team/monitor/<repo key>/monitor.json` in vr-ide's own state dir, never
-//! under the repo, so no leader, agent or file under `.vr-team/` can change what it decides.
+//! under the repo, so no leader, agent or file under `.ai-dev-team/` can change what it decides.
 
 use std::fmt;
 use std::fs::File;
@@ -565,7 +565,7 @@ mod tests {
         fs::create_dir(&state).unwrap();
         fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
         let repo = root.path().join("repo");
-        fs::create_dir_all(repo.join(".vr-team")).unwrap();
+        fs::create_dir_all(repo.join(".ai-dev-team")).unwrap();
         let lock = Arc::new(OrchestratorLock::try_acquire(&repo).unwrap().unwrap());
         Fx {
             _root: root,
@@ -964,7 +964,7 @@ mod tests {
                 .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
         );
         assert_eq!(repo_key(&f.repo.join(".")).unwrap(), k);
-        assert_eq!(repo_key(&f.repo.join(".vr-team/..")).unwrap(), k);
+        assert_eq!(repo_key(&f.repo.join(".ai-dev-team/..")).unwrap(), k);
         let link = f.state.parent().unwrap().join("link");
         std::os::unix::fs::symlink(&f.repo, &link).unwrap();
         assert_eq!(repo_key(&link).unwrap(), k);

@@ -467,6 +467,16 @@ pub(crate) fn check(app: &mut App, then: Then) -> Result<(), String> {
                 .into(),
         );
     };
+    // A new team run moves the legacy state folder first (P4-3), on the same thread, so the
+    // leader starts on the plugin's folder.
+    let migrate = match &then {
+        Then::New {
+            team: true, root, ..
+        } => local_repo(app, root).map(|repo| (repo, run_active(app, root))),
+        _ => None,
+    };
+    let lang = app.lang();
+    let git_opts = migrate_git_options();
     let (tx, rx) = mpsc::channel();
     #[cfg(test)]
     let wait = super::team::seam_lock_wait();
@@ -476,7 +486,18 @@ pub(crate) fn check(app: &mut App, then: Then) -> Result<(), String> {
         .spawn(move || {
             #[cfg(test)]
             super::team::seam_set_lock_wait(wait);
-            let _ = tx.send(obtain(&src, &state, need));
+            let moved = migrate.and_then(|(repo, active)| {
+                crate::orch::migrate::migrate(&repo, active, git_opts).notice(lang)
+            });
+            let mut checked = obtain(&src, &state, need);
+            if let Some((warn, text)) = moved {
+                let notes = match &mut checked {
+                    Ok(got) => &mut got.notes,
+                    Err(f) => &mut f.notes,
+                };
+                notes.insert(0, Note { warn, text });
+            }
+            let _ = tx.send(checked);
         });
     if let Err(e) = spawned {
         return Err(app.tf("team.err_thread", &[("error", &e)]));
@@ -489,6 +510,50 @@ pub(crate) fn check(app: &mut App, then: Then) -> Result<(), String> {
         team,
     });
     Ok(())
+}
+
+#[cfg(test)]
+type GitEnv = Vec<(std::ffi::OsString, std::ffi::OsString)>;
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: the environment git starts from in the migration (a scratch HOME keeps the
+    /// user's git config out); `None` = this process's.
+    pub(crate) static SEAM_MIGRATE_GIT_ENV: std::cell::RefCell<Option<GitEnv>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The git options of the state folder migration: the defaults (this process's environment).
+fn migrate_git_options() -> vr_git_write::Options {
+    #[cfg(test)]
+    if let Some(env) = SEAM_MIGRATE_GIT_ENV.with(|s| s.borrow().clone()) {
+        return vr_git_write::Options {
+            env: Some(env),
+            ..vr_git_write::Options::default()
+        };
+    }
+    vr_git_write::Options::default()
+}
+
+/// The team folder `root` as a local path: `None` in a remote window or when `root` is not in a
+/// local workspace folder (a server folder is never migrated).
+fn local_repo(app: &App, root: &Path) -> Option<vr_core::place::LocalPath> {
+    if app.is_remote() {
+        return None;
+    }
+    app.workspace.roots().iter().find_map(|r| {
+        let rest = root.strip_prefix(&r.path).ok()?;
+        Some(r.local()?.join(rest))
+    })
+}
+
+/// A team run of `root` is active in this window: a team tab of that folder still runs. (Another
+/// process's run is seen by the migration itself, through the legacy orchestrator lock.)
+fn run_active(app: &App, root: &Path) -> bool {
+    app.ai
+        .sessions
+        .iter()
+        .any(|s| s.team && s.running() && s.root.starts_with(root))
 }
 
 /// The worker thread: the snapshot `need` asks for. A team run gets its pinned commit or
@@ -657,6 +722,12 @@ fn finish(app: &mut App, got: Option<Checked>, then: Then) {
             run: run.as_ref(),
         })
         .map_err(Clone::clone);
+    if new_team {
+        // The check may have just moved the legacy state folder: the runtime starts on it now,
+        // so the leader gets the native tools from its first start.
+        app.orch.reprobe();
+        crate::orch::runtime::tick(app, Instant::now());
+    }
     match then {
         Then::New {
             tool,
@@ -791,7 +862,7 @@ impl Drop for Grant {
 pub(crate) enum Prose {
     /// Another vr-ide holds this repo's orchestrator lock.
     Viewer,
-    /// No team runtime with tools for this folder here (no `.vr-team/` yet, another folder,
+    /// No team runtime with tools for this folder here (no `.ai-dev-team/` yet, another folder,
     /// the control socket did not start, or an SSH window).
     Off,
     /// The grant could not be set up.

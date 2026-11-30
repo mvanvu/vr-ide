@@ -89,7 +89,7 @@ keys back with the panel shown).
 | `team.board` | Team: Show Board | (palette; the read-only task board in the AI panel, local windows only; `esc` closes it) |
 | `team.agent` | Team: Show Agent | (palette; a worker's stream in the AI panel, local windows only; `esc` closes it) |
 | `ai.away` | AI: Away Mode | `ctrl+f10` (on / off; also from a focused AI session. While on, no AI session waits on you: vr-ide starts claude with `dontAsk` and a hook that refuses questions, and refuses any permission prompt or question still shown on screen with Esc, then tells the agent to go on without that step. Typing "treo máy" into an AI tab turns it on, "ngưng treo máy", "tôi quay lại" or "tôi ở máy" off; marks and case do not matter. The status bar shows `AWAY`; off says how many prompts were refused. See [commands.md](commands.md#away-mode)) |
-| `team.import_board` | Team: Import Board | `ctrl+f11` (imports the markdown boards of `.vr-team/workspace/` into their JSON even while rows are in progress; only the vr-ide that runs the repo's team, a second one on the repo refuses; refused in an SSH workspace; works from the Team board view too, not from a focused AI session) |
+| `team.import_board` | Team: Import Board | `ctrl+f11` (imports the markdown boards of `.ai-dev-team/workspace/` into their JSON even while rows are in progress; only the vr-ide that runs the repo's team, a second one on the repo refuses; refused in an SSH workspace; works from the Team board view too, not from a focused AI session) |
 
 On the right the panel takes the editor's full height under the tab bar and
 `terminal_width_percent` (40 % by default, at least 20 columns) of the editor column; drag the

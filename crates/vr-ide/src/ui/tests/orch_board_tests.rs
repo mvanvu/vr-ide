@@ -189,7 +189,7 @@ fn orch_board_scroll_keys_and_esc() {
 }
 
 fn repo_with_board(md: &str) -> tempfile::TempDir {
-    repo_with_board_in(crate::orch::LEGACY_STATE_DIR, md)
+    repo_with_board_in(crate::orch::STATE_DIR, md)
 }
 
 fn repo_with_board_in(state: &str, md: &str) -> tempfile::TempDir {
@@ -277,7 +277,7 @@ fn first_task(app: &App) -> String {
 }
 
 #[test]
-fn orch_board_reads_vr_team_when_it_exists() {
+fn orch_board_reads_the_state_folder_when_it_exists() {
     let dir = repo_with_board_in(crate::orch::STATE_DIR, SMALL);
     let (mut app, _) = test_app(dir.path());
     app.ai.visible = true;
@@ -286,19 +286,19 @@ fn orch_board_reads_vr_team_when_it_exists() {
 }
 
 #[test]
-fn orch_board_falls_back_to_the_legacy_folder_without_vr_team() {
+fn orch_board_falls_back_to_the_legacy_folder_without_the_state_folder() {
     let dir = repo_with_board_in(crate::orch::LEGACY_STATE_DIR, SMALL);
     assert!(!dir.path().join(crate::orch::STATE_DIR).exists());
     let (mut app, _) = test_app(dir.path());
     app.ai.visible = true;
     board_tab::show(&mut app);
     assert_eq!(first_task(&app), "first");
-    // Still read only: no `.vr-team/` appeared.
+    // Still read only: no `.ai-dev-team/` appeared.
     assert!(!dir.path().join(crate::orch::STATE_DIR).exists());
 }
 
 #[test]
-fn orch_board_vr_team_wins_over_the_legacy_folder() {
+fn orch_board_state_folder_wins_over_the_legacy_folder() {
     let dir = repo_with_board_in(crate::orch::STATE_DIR, SMALL);
     let legacy = dir
         .path()
@@ -412,7 +412,7 @@ fn orch_board_shows_a_feature_board_and_steps_through_several() {
     // QC D2: a project with only `02_tasks-<feature>.md` shows that board; with several, the
     // header names the one shown and ←/→ step through them.
     let dir = tempfile::tempdir().unwrap();
-    let ws = dir.path().join(".vr-team/workspace");
+    let ws = dir.path().join(".ai-dev-team/workspace");
     std::fs::create_dir_all(&ws).unwrap();
     std::fs::write(
         ws.join("02_tasks-ops.md"),

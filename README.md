@@ -695,7 +695,7 @@ vr-ide, once the session is idle:
 2. types `/clear` and Enter;
 3. waits for claude's input box (up to 30 seconds), then types the resume line (one line, control
    characters dropped; an empty file gives `Continue the work from where you left off.`, for a
-   team leader `Read .vr-team/workspace/02_tasks.md and continue the run from its hand-off line.`)
+   team leader `Read .ai-dev-team/workspace/02_tasks.md and continue the run from its hand-off line.`)
    and Enter;
 4. shows one notice: `claude@work: context cleared and resumed`.
 
@@ -940,7 +940,7 @@ vr-ide includes a dev team: Claude Code agents (leader, developer, reviewer, QC,
 plan, build, review and test a feature in your project. Start it with **AI: Start Team** in the
 command palette, or with `/team` (`/team @account` to pick the account). It needs the `claude`
 tool. No Claude plugin is installed or needed: the team ships inside vr-ide and works on every
-vr-ide AI account. Local windows only; the native part is Linux only. In a project with a `.vr-team/` folder vr-ide also runs
+vr-ide AI account. Local windows only; the native part is Linux only. In a project with a `.ai-dev-team/` folder vr-ide also runs
 the team natively: the task board (JSON, rendered to markdown), scheduling, task worktrees and
 gated fast-forward merges, heavy-command slots shared with `run-heavy.sh`, headless workers, a
 team-wide account switch on a usage limit, and a Board tab and Agent tab (`Team: Show Board`,

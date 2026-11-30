@@ -130,6 +130,37 @@ pub(crate) fn worktree_name(name: &OsStr) -> Result<&str> {
 /// A repo-relative path given to `commit_files`: relative, no `.`/`..` components, no leading
 /// `-`, no `.git` component, and no symlinked directory between `root` and the file.
 pub(crate) fn rel_path(root: &Path, path: &Path) -> Result<PathBuf> {
+    rel_parts(root, path)?;
+    // A directory would make `git add -- dir` stage every file below it.
+    if let Ok(m) = std::fs::symlink_metadata(root.join(path)) {
+        if m.is_dir() {
+            return refuse(format!("path {path:?} is a directory; name its files"));
+        }
+        if !m.is_file() && !m.file_type().is_symlink() {
+            return refuse(format!("path {path:?} is not a regular file or symlink"));
+        }
+    }
+    Ok(path.to_path_buf())
+}
+
+/// A repo-relative directory given to `move_dir` / `tracked_files`: the checks of [`rel_path`]
+/// on its text and parents, and the directory itself, when it exists, is a real directory
+/// (never a symlink, which would lead out of the worktree).
+pub(crate) fn dir_path(root: &Path, path: &Path) -> Result<PathBuf> {
+    rel_parts(root, path)?;
+    if let Ok(m) = std::fs::symlink_metadata(root.join(path)) {
+        if m.file_type().is_symlink() {
+            return refuse(format!("path {path:?} is a symlink; it is never followed"));
+        }
+        if !m.is_dir() {
+            return refuse(format!("path {path:?} is not a directory"));
+        }
+    }
+    Ok(path.to_path_buf())
+}
+
+/// The text and parent checks shared by [`rel_path`] and [`dir_path`].
+fn rel_parts(root: &Path, path: &Path) -> Result<()> {
     let bytes = path.as_os_str().as_bytes();
     if bytes.is_empty() {
         return refuse("empty path");
@@ -178,16 +209,7 @@ pub(crate) fn rel_path(root: &Path, path: &Path) -> Result<PathBuf> {
             Err(_) => break,
         }
     }
-    // A directory would make `git add -- dir` stage every file below it.
-    if let Ok(m) = std::fs::symlink_metadata(root.join(path)) {
-        if m.is_dir() {
-            return refuse(format!("path {path:?} is a directory; name its files"));
-        }
-        if !m.is_file() && !m.file_type().is_symlink() {
-            return refuse(format!("path {path:?} is not a regular file or symlink"));
-        }
-    }
-    Ok(path.to_path_buf())
+    Ok(())
 }
 
 /// A commit message: non-empty, no NUL, bounded.
