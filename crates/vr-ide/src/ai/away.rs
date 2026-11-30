@@ -810,7 +810,8 @@ pub fn set(app: &mut App, on: bool) {
     }
     // Written now when the lock is free, else on a later tick; until then the window follows
     // its own toggle, not the file. The summary is the count of every window as the file holds
-    // it (this window's alone when the write waits); a new away period starts at zero.
+    // it (when the write waits: the file read without the lock plus what this window still owes);
+    // a new away period starts at zero.
     app.away.owed_toggle = Some(on);
     flush(app);
     let mut denied = app.away.denied;
