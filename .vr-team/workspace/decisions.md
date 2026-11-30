@@ -199,6 +199,32 @@
 - P3-D2: the override for projects other than vr-ide is user-level (`<state>/team/overrides.md`, all projects), not a project file; each entry records its origin repo key. Reason: plan and review recommend it; MON-6 strips project identifiers so rules are generic; a project file under `.vr-team/` would be writable by the leader; origin key keeps per-project scoping possible later.
 - P3-D3: the plugin-era monitor (skills/monitor, monitor-scan.py, monitor-integrate.sh, apply mode, Stop-hook cadence) is removed; a prose-path leader has no monitor. Reason: plan and review recommend it; the plugin is uninstalled (D101); removal sequenced M10a → M10b (after M5b) so no SKILL ever calls a missing tool.
 - USER-13 applied to P3 (rev 2): code decides detection, thresholds, cadence, acceptance, class, run-fix routing (typed effect + lexicon → user item), default destination, applying, merge retries, worker retry, Code→task row fields and override delivery to the leader; the models only judge and write text.
+
+## D115 — hot-upgrade plan decisions (leader; user away, confirm-on-return)
+Plan 02_plan-hotup.md rev 2 answers review_plan-hotup.md B1–B10/N1–N16. Each item took the safest option that keeps the scope (USER-12: no wait on the user).
+- D115-1 (B1): commit point = ACK1, sent before any adopted thread starts; the fallback to the old binary applies only before it. After ACK1 a failure is a crash → holder rescue (fds only, frozen grids + "output not shown" marker). No "freeze the live state back into the old binary" (out of scope).
+- D115-2 (B1): during the 30 s settle window the durable copy is refreshed after every 2 s of edit idle; AC-H12 now promises no loss of unsaved text older than 2 s.
+- D115-3 (B2): RELEASE from every exit path; a second upgrade waits for ACK2 ("previous upgrade settling") instead of a holder take-over.
+- D115-4 (B2): window-mode rescue runs after any death without RELEASE before ACK2, a user `kill -9` included (it cannot be told apart from a crash); reopening a window is the safer error than losing terminals.
+- D115-5 (B3): holder lost before the hand-over → normal start in the same pid, buffers from the durable copy, orphan shim groups ended, rows resume through the normal crash reconcile, honest loss notice.
+- D115-6 (B4): rescue gated by tty binding (`tty_nr`, `tpgid == pgrp`), no vr-ide ancestor and no `VR_IDE_*` child markers (SEC-H17); nonce removed from the socket name.
+- D115-7 (B9): default `upgrade.auto = auto` under the code rules (probe passes, not older, no defer reason, 5 s idle, no IME, no login prompt, no busy tier-B window), with a notice after. `notify`/`off` stay. Replaces rev 1 D-H1 (`notify`).
+- D115-8 (B9): no "Upgrade anyway" and no merge cancel; a merge defers the upgrade until it ends.
+- D115-9 (B9): tier-B remote windows upgrade by themselves when every remote terminal is at its shell and remote AI sessions have been quiet ≥ 10 s; otherwise defer and name them. Replaces rev 1 D-H2 (confirm).
+- D115-10 (B9; superseded by D115-19 — v0 is palette-only): the v0 restart (incompatible format) runs by itself only in `auto` when nothing running would die (no non-shell foreground job, no live worker/heavy run, AI sessions quiet ≥ 10 s). Shell scrollback is not carried by v0 — confirm on return whether that loss is acceptable, or whether v0 should stay palette-only.
+- D115-11 (B7): orphan reaper = per-pid list taken at the top of the `--handoff` branch, `waitpid(pid)` each; never `waitpid(-1)`.
+- D115-12 (N16): the fd-holding process is the "handoff holder" (`handoff-hold`, comm `vrh-hold`); `session::Keeper` keeps its name.
+- D115-13 (N12): AC-H9 is scoped to X11, Wayland outcome stated; window mode is REAL-only QC (HU-18), no Xvfb e2e.
+- D115-14 (N14): 10 s overall quiesce limit, then resume and retry at the next idle moment.
+- D115-15 (N8): unsaved remote buffers go into the local durable copy under the existing remote recovery place key, never as a local path.
+- D115-16 (B6): AC-H4 drops the "commit message draft": vr-ide has no commit box (vr-git-write is used only by orch).
+- D115-17 (N3): install.sh writes `share/vr-ide/install-done` last; a plain `cargo install` is ready after 10 s with no writes.
+- D115-18 (N5): auto never takes an older build; notify labels it "older build".
+- D-H3 (hard crash ends workers through their shims, resumable by session id) and D-H4 (`ctrl+f10`) unchanged.
+- D115-19 (re-check B-R1, plan rev 3): an automatic v0 or tier-B restart requires that each terminal's session holds only the shell (no other process in the session, no background job); otherwise it defers. v0 is palette-only, never automatic. This closes D115-10 (no longer confirm-on-return). vr-remote has no remote session query today, so tier B stays manual (`ctrl+f10`) unless HU-12a adds one after HU-S4.
+- D115-20 (re-check B-R2): an automatic upgrade never recreates a focused window without a focus hand-over: on Wayland it passes a winit 0.30 xdg-activation token when one is granted, and without one it defers while the window is focused.
+- D115-21 (re-check N-R1): alacritty 0.26 `Term` is not Clone, so HU-4a encodes alt grid → `swap_alt()` → primary and `resume` rebuilds the Term from `EmuState`; needs HU-S3 evidence, with a byte-replay design as the fallback.
+- D115-22 (re-check N-R4): the rescue ancestor rule refuses only vr-ide-started agents and workers, so a `vr-ide --tui` nested in a vr-ide terminal tab can rescue.
 - Rev 3 (re-check N1–N6, n1–n6): `` !`cmd` `` in a proposal's new text → code (blocking N1). An interrupted D1 apply is settled by `mon_apply::reconcile` at runtime start, called from M6b, which now depends on M7a; reason: the runtime starts even when the view is never opened. Overrides are delivered by code through `--append-system-prompt` at leader launch rather than a tool call; reason: USER-13, and it survives compaction. `UserApproval` lives in M4, so M7b depends on M4, and M5b depends on M7b. M10a retires the plugin-era monitor text in SKILL.md and skills/monitor now rather than waiting for M10b; reason: this repo has `monitor: on`, and the old procedure would spawn agents that can no longer act. The leader must commit the pending `rule-packs.md` change, or put it on a row, before M10b.
 - Rev 4 (re-check R1, R2, n7, n8):
   - The `` !` `` check now counts on the post-edit text against the base.

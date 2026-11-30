@@ -301,17 +301,241 @@ Resolved (rev 2): AC-H5 is verified through a debug-only byte tap checksum (HU-4
   the files.
 - HU-S2 bundles seven experiments that gate HU-2 and HU-8a. Consider splitting it so HU-2 can start sooner.
 
+Resolved (rev 2): critical path no longer has HU-2 → HU-4a; HU-4b2 depends on HU-S2b; defer predicates are assigned to their owning rows through `handoff::inflight` (Notes list); HU-S2 split into HU-S2a (exec mechanics, gates HU-2) and HU-S2b (children across exec, gates HU-4b2, HU-8a, HU-14b).
+
 **N14. Quiesce bounds.**
 With `CALL_LIMIT` at 50 s, "Upgrading… waiting for …" can last almost a minute.
 Fix: set an overall quiesce timeout (for example 10 s). Code then unfreezes and retries at the next idle moment (B9),
 instead of holding the UI.
 
+Resolved (rev 2): overall quiesce limit 10 s; on timeout every module resumes and code retries at the next idle moment (Flow 3, HU-14a test). D115-14.
+
 **N15. --tui input bytes that crossterm has already read are lost.**
 crossterm's internal buffer may hold a partial escape sequence or queued events at exec.
 Fix: freeze the input side only after a poll shows no pending event, or carry the parsed events.
+
+Resolved (rev 2): --tui input is frozen only after a poll shows no pending event (Flow 4, HU-13b test; HU-S5 checks crossterm's buffer).
 
 **N16. Naming.**
 `session::Keeper` (session.rs:624) and the handoff "keeper" process share a name. HU-6's "Keeper freeze" will be
 misread. Rename one of them in the plan (for example "handoff holder").
 
+Resolved (rev 2): the process is the "handoff holder" (`vr-ide handoff-hold`, `holder.rs`, comm `vrh-hold`) everywhere in the plan and threat model; `session::Keeper` keeps its name. D115-12.
+
 Verdict: CHANGES_REQUESTED
+
+Rev 2 (planner): every blocking and non-blocking finding has a "Resolved (rev 2)" line above; plan and threat model updated, choices recorded as D115 in decisions.md. Ready for re-review.
+
+## Re-check (rev 2)
+
+I re-checked plan rev 2, threat model rev 2 (including SEC-H17) and D115-1..18 against the code: `main.rs`,
+`detach.rs`, `app.rs` `load_workspace`, `ai/changes.rs` `sweep`, `orch/mcp.rs` `run_bounded`,
+`window_frontend.rs` signal setup, and alacritty_terminal 0.26 `term/mod.rs`.
+
+### Blocking findings, rev 1
+
+- **B1 resolved.** Phase V (validate and build; no thread, no read of an adopted fd, no reap, no frame) followed by
+  ACK1 as the commit point gives the fallback an exact blob. After ACK1 a failure goes to rescue with a missing-output
+  marker, which is honest. The 2 s durable refresh bounds text loss. One leftover is listed as N-R5.
+- **B2 resolved.** RELEASE is sent from every exit path, and "previous upgrade settling" is a defer reason. One gap,
+  listed as N-R6: --tui has no SIGTERM/SIGHUP path.
+- **B3 resolved.** The holder is hardened, fds are sent before the blob, and every holder-lost stage has an outcome and
+  a test.
+- **B4 resolved.** `tty_nr` + `tpgid == pgrp` is read from the kernel, and a worker cannot obtain that controlling tty.
+  The nonce is out of the socket name. Two refinements are listed as N-R3 and N-R4.
+- **B5 resolved in the contract.** Every module has a freeze/resume/adopt triple, every freeze row has a resume test,
+  and freeze uses flags plus a wake. HU-4a's mechanism is not feasible as written; see N-R1.
+- **B6 resolved.** HU-20 is added, and dropping the commit draft is correct: vr-ide has no commit box.
+  - `load_workspace` already spawns `vr-ai-sweep`. That is harmless in phase V because the changes locks arrive first
+    and stay held.
+  - HU-20 touches 7 files. That is acceptable only if the 4 accessor files get one-liners. Otherwise split it into
+    `freeze` and `from_handoff`.
+- **B7 resolved.** The orphan list is taken first, and each orphan is reaped with its own `waitpid(pid)`.
+- **B8 resolved.** One registry covers every MCP call thread (overdue ones included), every vr-git-write call, and
+  merge jobs. `enter()` is called before any side effect.
+- **B9 mostly resolved.** The policy is a pure function, and the default is `auto`. There is no "Upgrade anyway" and
+  no confirm prompt. --tui rescue happens on the next plain start. Two of the new code rules are unsafe; see B-R1
+  and B-R2.
+- **B10 resolved.** The splits are done, and the Order and critical path match the dependencies.
+
+### New blocking findings
+
+**B-R1. The "nothing would die" test lets automatic v0 restart and tier-B restart kill background jobs and shell
+state without warning (D115-9, D115-10).**
+The rule only checks that each terminal's foreground job is its shell.
+Failure scenario:
+- A user ran `npm run dev &` or `ssh -fN tunnel &`, or activated a venv or exported variables, in a local or remote
+  shell.
+- That shell is at its prompt, and its AI sessions have been quiet for 10 s.
+- In `auto` mode, a build with a new major triggers the v0 restart, or a tier-B window starts its reconnect.
+- The PTY master closes and the kernel hangs up the session, so the background job dies.
+- The shell restarts without its environment, its `cd` history and its scrollback.
+- No prompt is shown, and the only notice comes afterwards.
+
+Code can see the session, so it can decide this properly:
+- The predicate must be "the PTY's session contains only the shell process". Read it locally from `/proc/*/stat`,
+  where the `session` field equals the shell pid. For a remote window it needs a remote-side query; if vr-remote has
+  none, tier B is never automatic.
+- Lost shell state (environment, history) is something code cannot judge. Under USER-13 that is a legitimate case for
+  the user, so v0 stays palette-only. This answers the open question in D115-10: keep v0 palette-only. Automatic v0
+  is allowed only when there is no terminal at all, or no terminal whose shell has run a command since it started.
+- Fix HU-11 (the session-only predicate), HU-12b, HU-16 (policy table cases) and AC-H2/AC-H8/AC-H11.
+
+Resolved (rev 3): v0 is palette-only (Format; AC-H11; HU-16 policy never chooses it); closes D115-10 (D115-19). "Session-only rule" in Code rules: an automatic terminal restart needs the PTY's session to hold the shell alone (no other process, no background job), read locally from `/proc/*/stat` (HU-11 predicate + tests with `sleep 1000 &`). vr-remote has no session query today (`Foreground` gives only the group), so tier B is never automatic unless HU-12a adds one after HU-S4; otherwise it defers with "remote terminals would restart (N)" until `ctrl+f10`/palette (Remote windows, AC-H2, AC-H8, HU-12a/12b/16).
+
+**B-R2. Default `auto` recreates the focused window without a Wayland activation token.**
+On Wayland the new toplevel comes from a process with no user input. GNOME and KDE focus-stealing prevention then
+shows "vr-ide is ready" instead of focusing it. Rev 2 accepts "focus is what the compositor gives".
+Failure scenario: after 5 s without input, the window disappears and comes back unfocused. The user goes on typing,
+including a password typed into a terminal tab, and the keys go to whatever window has focus now.
+Code can avoid this:
+- winit 0.30.13 is already in the tree. Before the exec, the old image calls
+  `WindowExtStartupNotify::request_activation_token`.
+- The token travels in the blob, and the new window gets `WindowAttributesExtStartupNotify::with_activation_token`.
+  This is the standard xdg-activation hand-over.
+- If no token arrives within the quiesce limit, or on a compositor without xdg-activation, the policy upgrades a
+  Wayland window by itself only while it is unfocused or minimized. Otherwise it defers with the reason "window
+  focused".
+- Add this to HU-13a (token), HU-16 (policy case) and AC-H9 (focus kept on Wayland when a token was granted).
+
+Resolved (rev 3): "Window rule" in Code rules (D115-20): on Wayland the old image requests an xdg-activation token in quiesce, carries it in the blob and creates the new window `with_activation_token` (HU-13a, now M); without a token a focused Wayland window is never recreated automatically, defer reason "window focused" (HU-16 policy cases); `ctrl+f10` is user input and not held back. AC-H9: focus kept on Wayland when a token was granted.
+
+### New non-blocking findings
+
+**N-R1. HU-4a's "read both grids from a copy of the Term" is not feasible.**
+alacritty_terminal 0.26 `Term<T>` is not `Clone`, and `inactive_grid` is private. `swap_alt()` is the only way to
+reach the other grid, and it is destructive in one direction: when it enters the alternate screen, it resets the alt
+grid (`inactive_grid.reset_region(..)`) and overwrites the primary's `saved_cursor`. A round trip from the alt screen
+to the primary and back therefore wipes the visible vim or htop screen, so `resume` would be broken.
+Fix:
+- When not in the alt screen, the alt grid carries nothing and only the active grid is encoded.
+- When in the alt screen, encode the alt grid, swap, then encode the primary.
+- `resume` replaces the live Term with one decoded from `EmuState`. This also exercises the decoder on every rollback.
+- Rewrite HU-4a's "live Term unchanged" check as "resumed Term equals the frozen one cell by cell", and tell HU-S3.
+
+Resolved (rev 3): Architecture vr-term contract and HU-4a/HU-4b1 rewritten as suggested: active grid only outside the alt screen; inside it alt grid → `swap_alt()` → primary; `resume` swaps in a Term decoded from `EmuState` (decode: primary, enter alt, alt grid, both saved cursors); verify "decoded/resumed Term equals the frozen one cell by cell with an alt screen open". Marked as needing HU-S3 evidence, with a byte-replay fallback design if the public API cannot restore a piece. A rev 3 note for the running HU-S3 is in the Spikes section for the leader to forward (spike row unchanged). D115-21.
+
+**N-R2. The window-mode rescue image inherits the holder's ignored signals.**
+SIG_IGN dispositions survive execve. The holder ignores HUP, INT, QUIT and PIPE, and also TERM before ACK1. The
+rescued IDE therefore ignores them, and so does every shell or claude it starts afterwards: std `Command` resets only
+SIGPIPE. Ctrl+C does not work in new terminals, and shells do not end on the shutdown hang-up. `window_frontend.rs`
+`start()` uses a flag handler instead of SIG_IGN precisely to avoid this.
+Fix: before the rescue exec, the holder restores SIG_DFL for every signal it ignored and clears its signal mask; or
+the `--handoff-rescue` branch does it first thing. Test this in HU-15.
+
+Resolved (rev 3): both: the holder restores SIG_DFL and clears its mask before the rescue exec (HU-2, SEC-H10) and the `--handoff-rescue` branch re-checks first thing (HU-15; test: ctrl+c works in a shell started in a rescued window).
+
+**N-R3. Refused rescue connections must not use up the session limit.**
+SEC-H3 allows "at most 3 sessions", and SEC-H17 allows "one rescue session ever". If a refused peer counts, an
+in-scope child can connect repeatedly and use up the slot, and the user loses their terminals.
+Fix: count only accepted sessions, cap concurrent pending connections, and close each refused peer at once.
+
+Resolved (rev 3): SEC-H3 counts only accepted sessions, refused peers closed at once, pending connections capped (HU-2; test: 10 refused peers do not use up the rescue slot).
+
+**N-R4. The SEC-H17 ancestor rule refuses a legitimate nested start.**
+On this project, `vr-ide --tui` is commonly run in a terminal tab of a vr-ide window. The rescuing `vr-ide` then has a
+vr-ide ancestor and is refused for ever. The tty and foreground-group binding already excludes every worker and agent,
+and the environment check excludes vr-ide children.
+Fix: either drop the ancestor rule or narrow it to an ancestor that is a vr-ide-started agent or worker; or make the
+hint line say why the rescue was refused.
+
+Resolved (rev 3): the ancestor rule is narrowed to a vr-ide-started AI agent or team worker (shim, worker or AI-session process); a plain shell tab of a vr-ide window is allowed, so a nested `vr-ide --tui` rescues (SEC-H17, Rescue section, HU-15 test). D115-22.
+
+**N-R5. Rescue after ACK1 needs the holder to know which fds were dropped.**
+The new image may have closed some adopted fds through drop requests: a tab closed, a worker's stdin, the team
+stopped. The rescue image works from the original blob. The holder must mark the dropped indexes so per-entry mode
+skips those entries instead of failing SEC-H4 on missing fds. Test this in HU-15.
+
+Resolved (rev 3): the holder marks every dropped index (HU-2) and reports them to the rescue session; the rescue image skips those entries (Rescue section, SEC-H4; HU-15 test: a tab closed before the crash is skipped, not refused).
+
+**N-R6. --tui has no SIGTERM/SIGHUP handler, so RELEASE is never sent on those paths.**
+In --tui, closing the terminal or a logout inside the 30 s settle window kills the process with no RELEASE. The holder
+then holds session.lock and orchestrator.lock for 10 minutes, and a vr-ide started elsewhere becomes a viewer with no
+explanation.
+Fix: add a flag handler in --tui that leads to RELEASE, or have the holder see that the recorded tty was hung up
+(`POLLHUP` on its tty fd) and release instead of rescuing. A plain start that finds a live holder on another tty should
+also name it ("terminals of the crashed vr-ide kept for rescue in <tty> until <time>").
+
+Resolved (rev 3): all three: --tui SIGTERM/SIGHUP flag handler leading to the normal exit path and RELEASE (HU-13b); the holder polls the recorded tty and treats `POLLHUP` then parent death as release (HU-2, SEC-H10); a plain start on another tty names the tty and deadline and starts normally (HU-15).
+
+**N-R7. ACK2 counts event-loop ticks, but the window loop is wake-driven.**
+An idle or minimized window may not tick for a long time, so the holder keeps its duplicates and the durable copy
+longer than the 30 s the plan assumes.
+Fix: define ACK2 as 30 s of wall time measured by a timer wake on the main loop, plus at least one completed frame.
+
+Resolved (rev 3): Flow 14 and HU-14b use exactly that definition; HU-14b test: ACK2 sent on an idle loop with no input.
+
+**N-R8. A plain start that rescues has no rule for its own arguments.**
+The plan does not say what a plain `vr-ide <other-folder>` or `vr-ide --session` on the rescue tty does: rescue first
+and then open the given folder, or rescue only.
+Fix: state the rule (suggested: rescue first, then apply the arguments as an `open`) and test it in HU-15.
+
+Resolved (rev 3): rescue first, then the start's arguments are applied as an `open`; `--session` names are ignored with a notice (Rescue section; HU-15 test `vr-ide <folder>`).
+
+USER-13 overall: the remaining user decisions are notify/off as settings, the --tui rescue start (code cannot take the
+tty back from the shell), and v0 kept palette-only under B-R1. Each is a case code cannot decide safely. Everything
+else is decided by code.
+
+Verdict: CHANGES_REQUESTED (B-R1, B-R2; both are narrow fixes to policy, HU-11/12b/13a/16 and the ACs)
+
+Rev 3 (planner): B-R1, B-R2 and N-R1..N-R8 each carry a "Resolved (rev 3)" line; the B6 accessor note is applied to HU-20 (one-line accessors or split). Decisions D115-19..22. Spike rows unchanged; notes for the running HU-S3/HU-S4 are in the plan's Spikes section. Ready for re-check.
+
+## Re-check (rev 3)
+
+Scope: B-R1, B-R2, N-R1..N-R8, D115-19..22, and the plan text, threat model and task rows they touch: Code rules,
+Remote windows, Flow 14–15, Rescue, SEC-H3, SEC-H10, SEC-H17, HU-2, HU-4a/4b1, HU-11, HU-12a/12b, HU-13a/13b, HU-15,
+HU-16, and AC-H2/H8/H9/H11.
+
+### Blocking findings, rev 2
+
+- **B-R1 resolved.**
+  - v0 is palette-only (D115-19 closes D115-10).
+  - The session-only predicate reads the `session` field from `/proc/*/stat`. The HU-11 tests cover `sleep 1000 &`,
+    a foreground job, and a `setsid` child that is correctly not counted, because a hang-up does not kill it.
+  - vr-remote has no session query today, so tier B stays manual with a defer reason that gives the count. That is a
+    legitimate user decision under USER-13: code cannot see the remote session. HU-12a adds the query only if HU-S4
+    shows it fits the helper protocol.
+- **B-R2 resolved for Wayland.** The xdg-activation token is requested during quiesce and passed `with_activation_token`.
+  Without a token a focused window defers, and ctrl+f10 is not held back. The HU-16 policy table covers both cases. X11
+  is still vague; see N-R9.
+
+### Non-blocking findings, rev 2
+
+- **N-R1 resolved.** The swap order is alt grid → `swap_alt()` → primary. `resume` rebuilds the Term from `EmuState`,
+  and the check compares the two cell by cell with an alt screen open. There is a byte-replay fallback, pending HU-S3.
+- **N-R2 resolved.** The holder restores SIG_DFL and clears the signal mask before the rescue exec. The rescue branch
+  re-checks, and HU-15 tests that ctrl+c works.
+- **N-R3 resolved.** Only accepted sessions count. One refinement is listed as N-R10.
+- **N-R4 resolved.** The ancestor rule and the environment rule now cover agents and workers only. vr-ide sets
+  `VR_IDE_TEAM_TOKEN` only for agents and workers, so a nested `--tui` from a shell tab passes both. An agent that the
+  user starts by hand in that tty is the user's own process and is out of scope, as before.
+- **N-R5 resolved.** Dropped fd indexes are marked and reported to the rescue session, which skips those entries.
+- **N-R6 resolved.** --tui now has a flag handler (no SIG_IGN, so children are unaffected). As a second net, the holder
+  treats a `POLLHUP` on the recorded tty followed by the old pid's death as a release.
+- **N-R7 resolved.** ACK2 is 30 s of wall time on a timer wake, plus at least one completed frame.
+- **N-R8 resolved.** A rescuing start applies its own arguments as an `open` afterwards. `--session` names are ignored
+  with a notice, and a plain start on another tty names the rescue tty and its deadline.
+
+### New non-blocking findings
+
+**N-R9. The X11 focus hand-over is not specified.**
+"On X11 the new window takes focus from the carried state" names no mechanism. mutter and KWin on X11 apply
+focus-stealing prevention through `_NET_WM_USER_TIME` and startup-id. A window mapped by a process with no recent user
+time can open unfocused, which is the B-R2 scenario on X11.
+Fix:
+- In HU-13a, either carry the last input timestamp and set `_NET_WM_USER_TIME` on the new window, or use winit's
+  StartupNotify activation token, which also works on X11 through `_NET_STARTUP_ID`.
+- HU-18 checks on X11 that focus was actually obtained.
+
+**N-R10. The holder can learn when a granted token or user time was not honoured.**
+A compositor can grant a token and still refuse focus, for example when the user touched another window in between.
+Fix: after an automatic upgrade, the new image checks for a focus event within about 1 s. If none arrives, it records
+"focus hand-over unreliable on this display", and from then on the policy defers while the window is focused. This
+keeps the decision with code (USER-13).
+
+**N-R11. Judge rescue peers at accept time.**
+The SEC-H17 checks (`SO_PEERCRED`, `/proc/<peer>/stat`, `environ`) and the adopt pid check need no data from the peer.
+Run them at accept and close a failing peer at once, so there is no pending unauthenticated state for an in-scope child
+to fill up to the cap. Only the nonce of an adopt session needs a read. Bound that read with a short timeout.
+
+Verdict: APPROVED
