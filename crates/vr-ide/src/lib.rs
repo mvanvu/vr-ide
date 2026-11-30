@@ -22,6 +22,7 @@ pub mod orch;
 pub mod place;
 pub mod place_jobs;
 pub mod place_table;
+pub mod places;
 mod recent_files;
 pub mod recovery;
 pub mod reload;
