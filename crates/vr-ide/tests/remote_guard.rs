@@ -301,13 +301,17 @@ fn exited(pid: &str) -> bool {
     }
 }
 
-/// Thread `tid` belongs to the test's server connection, not to a window: the watch stream's
-/// threads (vr-remote's `vr-remote-watch` and `vr-remote-watch-own`, both `vr-remote-watch` in
-/// `comm`, which keeps 15 bytes) live as long as the [`Host`] does, so waiting for them would
-/// only run into the bound. They only carry the server's events.
-fn connection_thread(tid: &OsString) -> bool {
+/// Long-lived threads that only carry file events, by their exact `comm` (which keeps 15 bytes):
+/// vr-remote's watch stream (`vr-remote-watch`, `vr-remote-watch-own`), which lives as long as
+/// the [`Host`], and the notify crate's loops behind a window's file watcher
+/// (`notify-rs inotify loop`, `notify-rs debouncer loop`), which live as long as the watcher.
+/// None of them writes a file or starts a program.
+const EVENT_THREADS: &[&str] = &["vr-remote-watch", "notify-rs inoti", "notify-rs debou"];
+
+/// Thread `tid` is one of [`EVENT_THREADS`]: waiting for it would only run into the bound.
+fn event_thread(tid: &OsString) -> bool {
     std::fs::read_to_string(format!("/proc/self/task/{}/comm", tid.to_string_lossy()))
-        .is_ok_and(|c| c.trim_end() == "vr-remote-watch")
+        .is_ok_and(|c| EVENT_THREADS.contains(&c.trim_end()))
 }
 
 /// Thread ids of this process now.
@@ -827,6 +831,10 @@ struct Sweep<'a> {
     /// Child pids seen while a step's window was remote: such a child is never a local
     /// window's own, whatever window a later check runs in.
     pids_remote: RefCell<HashSet<String>>,
+    /// Self-test seam: run once inside the next step's first settle pump, so a self-test can
+    /// turn the window local within a pump (no product path does that from a background pass
+    /// today: dialog answers come from keys).
+    in_pump: Cell<Option<fn(&mut App)>>,
 }
 
 impl<'a> Sweep<'a> {
@@ -854,6 +862,7 @@ impl<'a> Sweep<'a> {
             team_remote: RefCell::new(HashSet::new()),
             team_local: RefCell::new(HashSet::new()),
             pids_remote: RefCell::new(HashSet::new()),
+            in_pump: Cell::new(None),
         }
     }
 
@@ -901,25 +910,27 @@ impl<'a> Sweep<'a> {
     }
 
     /// The window turned local within an act or a pump that began with it remote: what it left
-    /// running then (local children, threads not in `before`) is still the remote window's, so
-    /// they get up to [`ANSWER`] to end before [`Sweep::seen_remote`] samples their spy lines
-    /// and names. The caller runs no pump in between, so nothing the local window starts is
-    /// mixed in. Returns false when something was still running at the bound (the step then
-    /// exempts nothing as a local window's: fail closed).
+    /// running then (local children, threads not in `before`, the threads the step began with)
+    /// is still the remote window's, so they get up to [`ANSWER`] to end before
+    /// [`Sweep::seen_remote`] samples their spy lines and names. The caller runs no pump in
+    /// between, so every child that appears meanwhile is the remote window's too: the child
+    /// list is read again on each poll and every child seen must have ended (or run beneath
+    /// the server root). Returns false when something was still running at the bound (the step
+    /// then exempts nothing as a local window's: fail closed).
     fn seen_turn(&self, upto: &Cell<usize>, before: &HashSet<OsString>) -> bool {
-        let pids: Vec<String> = children()
-            .into_iter()
-            .map(|(pid, _)| pid)
-            .filter(|pid| {
-                let cwd = std::fs::read_link(format!("/proc/{pid}/cwd")).unwrap_or_default();
-                !self.m.on_server(&cwd)
-            })
-            .collect();
-        let ended = || {
-            pids.iter().all(|p| exited(p))
-                && threads()
-                    .iter()
-                    .all(|t| before.contains(t) || connection_thread(t))
+        let mut pids: HashSet<String> = HashSet::new();
+        let mut ended = || {
+            // Threads first: a child a thread started before it ended is in the list read
+            // after it.
+            let threads_ended = threads()
+                .iter()
+                .all(|t| before.contains(t) || event_thread(t));
+            pids.extend(children().into_iter().map(|(pid, _)| pid));
+            threads_ended
+                && pids.iter().all(|pid| {
+                    let cwd = std::fs::read_link(format!("/proc/{pid}/cwd")).unwrap_or_default();
+                    exited(pid) || self.m.on_server(&cwd)
+                })
         };
         let until = Instant::now() + ANSWER;
         let mut done = ended();
@@ -1083,6 +1094,8 @@ impl<'a> Sweep<'a> {
         act: &dyn Fn(&mut App),
     ) -> Vec<String> {
         let mut wrong = self.leftovers();
+        // Threads running before the window exists: every later one may be that window's.
+        let before = threads();
         let made = catch_unwind(AssertUnwindSafe(make));
         let mut app = match made {
             Ok(app) => app,
@@ -1107,9 +1120,9 @@ impl<'a> Sweep<'a> {
         let turn_seen = Cell::new(true);
         // After an act or a pump that began with the window remote (`began`) and ended local,
         // what it left running is waited for, then sampled; one that ends remote is sampled.
-        let after = |app: &App, began: bool, before: &HashSet<OsString>| {
+        let after = |app: &App, began: bool| {
             if began && !app.is_remote() {
-                if !self.seen_turn(&remote_upto, before) {
+                if !self.seen_turn(&remote_upto, &before) {
                     turn_seen.set(false);
                 }
             } else if app.is_remote() {
@@ -1119,18 +1132,20 @@ impl<'a> Sweep<'a> {
         let shown = RefCell::new(String::new());
         let ran = catch_unwind(AssertUnwindSafe(|| {
             draw(&mut app);
-            let before = threads();
             act(&mut app);
             // An act that began remote and ended local: what it started cannot be told apart,
             // so all of it counts as the remote window's, including what it left running.
-            after(&app, was_remote, &before);
+            after(&app, was_remote);
             let until = Instant::now() + SETTLE;
             while Instant::now() < until {
                 let began = app.is_remote();
-                let before = threads();
                 pump(&mut app);
-                // The same for a pump that turns the window local (a dialog answer).
-                after(&app, began, &before);
+                if let Some(turn) = self.in_pump.take() {
+                    turn(&mut app);
+                }
+                // The same for a pump that turns the window local (none does in the product
+                // today; the self-test seam `in_pump` does).
+                after(&app, began);
                 std::thread::sleep(Duration::from_millis(10));
             }
             *shown.borrow_mut() = draw(&mut app);
@@ -2288,8 +2303,111 @@ fn remote_guard_reports_what_a_window_left_running_when_it_turned_local() {
         }
     }
 
+    // A thread of the remote window that starts the late git and ends: the child appears
+    // after the turn was first looked at (as product jobs spawn, from their own thread).
+    {
+        let m = Machine::new(Layout::Plain);
+        let host = Host::serving(&m);
+        let sweep = Sweep::new(&m, &host);
+        let kid = Arc::new(Mutex::new(None));
+        let ended_local = Cell::new(false);
+        let early = Cell::new(true);
+        let from_thread = sweep.step("git from a thread", None, &|app| {
+            let dir = vr_config::state_dir().join(TEAM);
+            std::fs::create_dir_all(&dir).unwrap();
+            let k = kid.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(hold);
+                *lock(&k) = std::process::Command::new("/bin/sh")
+                    .arg("-c")
+                    .arg(format!("{sleep} {}; exec git fetch", hold.as_secs_f64()))
+                    .current_dir(&dir)
+                    .spawn()
+                    .ok();
+            });
+            app.run_command("remote.disconnect", CmdArgs::None);
+            ended_local.set(!app.is_remote());
+            early.set(lock(&kid).is_some());
+        });
+        if let Some(mut k) = lock(&kid).take() {
+            let _ = k.wait();
+        }
+        let end = sweep.finish();
+        assert!(ended_local.get(), "the disconnect made the window local");
+        assert!(!early.get(), "the child starts after the act returned");
+        if !has(
+            &from_thread,
+            "git from a thread: started a local program: git fetch",
+        ) {
+            bad.push(format!("git from a thread: {from_thread:?} {end:?}"));
+        }
+    }
+
+    // A thread started while the window was made (before the act), and one started in the
+    // act when the turn comes in a later pump: both are the remote window's.
+    {
+        let m = Machine::new(Layout::Home);
+        let host = Host::serving(&m);
+        let sweep = Sweep::new(&m, &host);
+        let team = m.decoy.join(".local/state/vr-ide").join(TEAM);
+        let write_late = |name: &'static str| {
+            let t = team.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(hold);
+                std::fs::create_dir_all(&t).unwrap();
+                std::fs::write(t.join(name), "written here\n").unwrap();
+            });
+        };
+        let ended_local = Cell::new(false);
+        let early = Cell::new(true);
+        let made = sweep.step_in(
+            "team by a thread of make",
+            None,
+            &|| {
+                let app = sweep.window();
+                write_late("make.txt");
+                app
+            },
+            &|app| {
+                app.run_command("remote.disconnect", CmdArgs::None);
+                ended_local.set(!app.is_remote());
+                early.set(team.join("make.txt").exists());
+            },
+        );
+        assert!(ended_local.get(), "the disconnect made the window local");
+        assert!(!early.get(), "the name lands after the act returned");
+        TURNED_IN_PUMP.store(false, std::sync::atomic::Ordering::SeqCst);
+        sweep.in_pump.set(Some(|app| {
+            app.run_command("remote.disconnect", CmdArgs::None);
+            TURNED_IN_PUMP.store(!app.is_remote(), std::sync::atomic::Ordering::SeqCst);
+        }));
+        let still_remote = Cell::new(false);
+        let pumped = sweep.step("team then a turn in a pump", None, &|app| {
+            write_late("pump.txt");
+            still_remote.set(app.is_remote());
+        });
+        let end = sweep.finish();
+        assert!(still_remote.get(), "the act leaves the window remote");
+        assert!(
+            TURNED_IN_PUMP.load(std::sync::atomic::Ordering::SeqCst),
+            "the pump made the window local"
+        );
+        for (row, got, name) in [
+            ("team by a thread of make", &made, "make.txt"),
+            ("team then a turn in a pump", &pumped, "pump.txt"),
+        ] {
+            let text = format!("own folder created {}", team.join(name).display());
+            if !has(got, &text) {
+                bad.push(format!("{row}: {got:?} {end:?}"));
+            }
+        }
+    }
+
     assert!(bad.is_empty(), "rows that missed:\n{}", bad.join("\n"));
 }
+
+/// Set by the turn [`Sweep::in_pump`] runs in the pump self-test row.
+static TURNED_IN_PUMP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// What a step's worker does after the step's own check is reported by the next step as "after
 /// <step>", and what lands after the last step by the final check; nothing is cleared unread.
