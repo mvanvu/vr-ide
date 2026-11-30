@@ -500,7 +500,8 @@ pub fn open_at(
 /// [`open_at`] that also calls `done` with whether a tab of `place` on `path` is open once
 /// the open is over: at once, or when a queued or late open ends. A caller that reserved
 /// something for the tab (the replace gate) releases it there; `done` is dropped uncalled
-/// only when a server's worker could not run at all.
+/// when a server's worker could not run at all, and when [`PlaceJobs::clear`] drops a queued
+/// or running open (a workspace switch or a disconnect).
 pub fn open_at_then(
     app: &mut App,
     place: PlaceId,
