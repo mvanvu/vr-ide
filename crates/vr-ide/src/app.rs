@@ -2035,6 +2035,7 @@ impl App {
         };
         let doc = &mut self.docs[i];
         let before = doc.disk_state;
+        // place: guarded (a remote window returned above)
         let state = doc.check_disk();
         self.after_disk_check(i, before, state);
     }

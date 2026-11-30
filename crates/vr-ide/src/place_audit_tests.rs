@@ -44,6 +44,12 @@ const PATTERNS: &[&str] = &[
     // `Document::reload` / `save_as` / `save_as_seen` (vr-core) write or read the local file.
     ".reload()",
     ".save_as",
+    // The other local-file entry points of `Document` (vr-core): a version stamp, a freshness
+    // check and the write that replaces only the version shown.
+    "DiskVersion::of_path",
+    ".save_overwrite_seen",
+    ".check_disk()",
+    ".disk_version()",
     // A watcher's `watch` / `watch_dir`: the local `Watcher` starts inotify on this disk.
     ".watch(",
     ".watch_dir(",
@@ -135,11 +141,11 @@ const MARKED: &[(&str, usize)] = &[
     ("ai/restore.rs", 2),
     ("ai/review.rs", 1),
     ("ai/spawn.rs", 2),
-    ("app.rs", 9),
-    ("app_workspace.rs", 4),
+    ("app.rs", 10),
+    ("app_workspace.rs", 6),
     ("commands/completion.rs", 1),
     ("commands/explorer.rs", 10),
-    ("commands/file.rs", 7),
+    ("commands/file.rs", 10),
     ("commands/search.rs", 7),
     ("commands/slash.rs", 10),
     ("commands/ssh.rs", 1),
@@ -153,7 +159,7 @@ const MARKED: &[(&str, usize)] = &[
     // local-only (SEC-O13)
     ("orch/tools.rs", 1),
     ("ui/ai_changes.rs", 1),
-    ("workspace.rs", 7),
+    ("workspace.rs", 8),
 ];
 
 /// Unmarked lines in a file another running task owns, reviewed as safe and waiting for their
