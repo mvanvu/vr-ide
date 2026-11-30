@@ -2951,24 +2951,24 @@ mod tests {
             assert!(d2_base(&fx.src, &unknown, &t).is_err());
             fx.git(&["checkout", "-q", "-b", "side"]);
             let side = fx.commit(SKILL, &format!("{SKILL_TEXT}Side.\n"));
-            let _ = fx.src.repo_for_test().unwrap().plugin_fetch();
+            fx.src.repo_for_test().unwrap().plugin_fetch().unwrap();
             let e = d2_base(&fx.src, &side, &t).unwrap_err();
-            eprintln!("side-branch commit: {e}");
+            assert!(
+                e.0.contains("accepted ai-dev-team history") || e.0.contains("not a commit"),
+                "{e}"
+            );
             fx.git(&["checkout", "-q", "main"]);
 
             // a symlink in a later commit refuses the whole tree
             std::os::unix::fs::symlink("/etc/passwd", fx.origin.join("agents-link.md")).unwrap();
             std::fs::create_dir_all(fx.origin.join("agents")).unwrap();
-            let sym = fx.commit("agents/x.md", "# X\n\nHi.\n");
-            let _ = sym;
+            fx.commit("agents/x.md", "# X\n\nHi.\n");
             let next = fx.commit("skills/dev-team/more.md", "# More\n");
             let r = fx.src.repo_for_test().unwrap();
-            let fetched = r.plugin_fetch().unwrap();
-            eprintln!("fetched {fetched:?}");
-            r.plugin_advance(&pinned, &next).ok();
-            let e = d2_base(&fx.src, &next, &t);
-            eprintln!("symlink tree: {e:?}");
-            assert!(e.is_err(), "a tree with a symlink must be refused");
+            r.plugin_fetch().unwrap();
+            r.plugin_advance(&pinned, &next).unwrap();
+            let e = d2_base(&fx.src, &next, &t).unwrap_err();
+            assert!(e.0.contains("symbolic link"), "{e}");
 
             // a submodule (gitlink) in the tree is refused too
             let sm = format!("160000,{},skills/sub", "b".repeat(40));
@@ -2978,11 +2978,10 @@ mod tests {
             fx.git(&["commit", "-q", "-m", "gitlink"]);
             let gl = Oid::new(&fx.git(&["rev-parse", "HEAD"])).unwrap();
             let r = fx.src.repo_for_test().unwrap();
-            let _ = r.plugin_fetch();
-            let _ = r.plugin_advance(&next, &gl);
-            let e = d2_base(&fx.src, &gl, &t);
-            eprintln!("gitlink tree: {e:?}");
-            assert!(e.is_err(), "a tree with a submodule must be refused");
+            r.plugin_fetch().unwrap();
+            r.plugin_advance(&next, &gl).unwrap();
+            let e = d2_base(&fx.src, &gl, &t).unwrap_err();
+            assert!(e.0.contains("submodule"), "{e}");
         }
 
         #[test]
@@ -3012,10 +3011,8 @@ mod tests {
             let ev2 = fx.git(&[&gd, "hash-object", "-w", "evil.txt"]);
             assert_eq!(ev2, evil);
             fx.git(&[&gd, "replace", &oid, &evil]);
-            let r = d2_base(&fx.src, &pinned, &t);
-            eprintln!("tampered: {r:?}");
-            let e = r.unwrap_err();
-            assert!(e.0.contains("hash") || e.0.contains("oid") || !e.0.is_empty());
+            let e = d2_base(&fx.src, &pinned, &t).unwrap_err();
+            assert!(e.0.contains("do not hash"), "{e}");
         }
     }
 }
