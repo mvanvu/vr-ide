@@ -8,6 +8,7 @@
 //! really asks the server sees the server's bytes, and a snapshot of the decoy proves nothing
 //! local was touched.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -25,10 +26,35 @@ use crate::commands::dialog::DialogAction;
 use crate::place::RemotePlace;
 use crate::ui::dialog::{DialogWidget, Outcome};
 
+thread_local! {
+    /// Whether this test's link is cut: a job is then held on purpose, so `quiet` must not wait.
+    static HELD: Cell<bool> = const { Cell::new(false) };
+}
+
+/// The testkit's server handle plus the cut state the helpers need (each test runs on its own
+/// thread, so the state is per test).
+struct Link(vr_remote::testkit::ServerHandle);
+
+impl Link {
+    fn cut(&self) {
+        self.0.cut();
+        HELD.set(true);
+    }
+
+    fn heal(&self) {
+        self.0.heal();
+        HELD.set(false);
+    }
+
+    fn kill(&self) {
+        self.0.kill();
+    }
+}
+
 struct Fixture {
     tmp: tempfile::TempDir,
     _install: tempfile::TempDir,
-    handle: vr_remote::testkit::ServerHandle,
+    handle: Link,
     /// The workspace folder as the window names it; on this disk it is the decoy.
     local: PathBuf,
     /// The same folder on the "server": the path under the testkit prefix.
@@ -76,7 +102,7 @@ fn window(local_files: &[(&str, &[u8])], remote_files: &[(&str, &[u8])]) -> (App
         Fixture {
             tmp,
             _install: install,
-            handle,
+            handle: Link(handle),
             local,
             remote,
         },
@@ -137,6 +163,29 @@ fn settle(app: &mut App, secs: u64, done: impl Fn(&App) -> bool) -> bool {
     }
 }
 
+/// After a command or an answer: runs the loop until every place job it started has been
+/// applied, so a loaded machine cannot turn a job that outlasts `place_jobs::JOB_WAIT` into a
+/// failure. An open dialog also ends the wait (no late answer is applied under a dialog).
+/// Does nothing while the link is cut: those tests hold the job on purpose.
+fn quiet(app: &mut App) {
+    if HELD.get() {
+        return;
+    }
+    assert!(
+        settle(app, 20, |a| {
+            crate::place_jobs::pending(a) == 0 || a.dialog.is_some()
+        }),
+        "a place job never finished: {}",
+        notices(app)
+    );
+}
+
+/// Runs the command `name` (no argument) and waits for its place jobs (see `quiet`).
+fn run(app: &mut App, name: &str) {
+    app.run_command(name, CmdArgs::None);
+    quiet(app);
+}
+
 /// The open confirm dialog: title, message, buttons and the selected one.
 fn confirm(app: &App) -> (String, String, Vec<String>, usize) {
     match &app.dialog.as_ref().expect("a dialog").widget {
@@ -154,10 +203,12 @@ fn confirm(app: &App) -> (String, String, Vec<String>, usize) {
 fn answer(app: &mut App, outcome: Outcome) {
     let d = app.dialog.take().expect("a dialog");
     crate::commands::dialog::answer(app, d, outcome);
+    quiet(app);
 }
 
 fn open(app: &mut App, p: &Path) {
     app.run_command("file.open", CmdArgs::Path(p.to_path_buf()));
+    quiet(app);
 }
 
 // ---- open -------------------------------------------------------------------------------------
@@ -220,7 +271,7 @@ fn remote_file_non_utf8_opens_read_only_and_is_never_written() {
     let (mut app, fx) = window(&[], &[("l1.txt", latin1)]);
     open(&mut app, &fx.local.join("l1.txt"));
     assert!(app.active_doc().unwrap().read_only, "{}", notices(&app));
-    app.run_command("file.save", CmdArgs::None);
+    run(&mut app, "file.save");
     assert_eq!(fs::read(fx.remote.join("l1.txt")).unwrap(), latin1);
 }
 
@@ -293,7 +344,7 @@ fn remote_file_link_out_of_the_folder_asks_once_per_link() {
     assert_eq!(text(&app), "secret\n");
     // A save through the link is refused by the helper; the target stays as it was.
     append(&mut app, "x");
-    app.run_command("file.save", CmdArgs::None);
+    run(&mut app, "file.save");
     settle(&mut app, 2, |a| !a.notices.is_empty() || a.dialog.is_some());
     assert_eq!(fs::read_to_string(&outside).unwrap(), "secret\n");
 }
@@ -308,7 +359,7 @@ fn remote_file_save_writes_the_server_byte_exact_and_keeps_the_mode() {
     let before = snapshot(&fx.local);
     open(&mut app, &fx.local.join("a.txt"));
     append(&mut app, "line3\r\n");
-    app.run_command("file.save", CmdArgs::None);
+    run(&mut app, "file.save");
     assert!(
         !app.active_doc().unwrap().is_modified(),
         "{}",
@@ -333,7 +384,7 @@ fn remote_file_typing_during_a_late_save_stays_modified() {
     append(&mut app, "b\n");
     fx.handle.cut();
     let asked = Instant::now();
-    app.run_command("file.save", CmdArgs::None);
+    run(&mut app, "file.save");
     assert!(asked.elapsed() < Duration::from_secs(2));
     append(&mut app, "c\n");
     fx.handle.heal();
@@ -350,7 +401,7 @@ fn remote_file_save_while_disconnected_says_so_and_stays_modified() {
     open(&mut app, &fx.local.join("a.txt"));
     append(&mut app, "b\n");
     fx.handle.kill();
-    app.run_command("file.save", CmdArgs::None);
+    run(&mut app, "file.save");
     assert!(settle(&mut app, 12, |a| notices(a).contains("not saved")));
     assert!(
         notices(&app).contains("a.txt not saved: disconnected"),
@@ -368,7 +419,7 @@ fn remote_file_conflict_asks_and_keep_mine_replaces_only_the_version_shown() {
     open(&mut app, &fx.local.join("a.txt"));
     append(&mut app, "mine\n");
     fs::write(fx.remote.join("a.txt"), "theirs\n").unwrap();
-    app.run_command("file.save", CmdArgs::None);
+    run(&mut app, "file.save");
     // The save runs off the UI thread: wait for the question, as the loop would.
     assert!(
         settle(&mut app, 20, |a| a.dialog.is_some()),
@@ -426,7 +477,7 @@ fn remote_file_conflict_reload_takes_the_servers_version_and_keeps_a_recovery_co
     open(&mut app, &fx.local.join("a.txt"));
     append(&mut app, "mine\n");
     fs::write(fx.remote.join("a.txt"), "theirs\n").unwrap();
-    app.run_command("file.save", CmdArgs::None);
+    run(&mut app, "file.save");
     answer(&mut app, Outcome::Chosen(1));
     assert_eq!(text(&app), "theirs\n", "{}", notices(&app));
     assert!(!app.active_doc().unwrap().is_modified());
@@ -439,7 +490,7 @@ fn remote_file_close_with_save_closes_after_the_server_write() {
     let (mut app, fx) = window(&[], &[("a.txt", b"a\n")]);
     open(&mut app, &fx.local.join("a.txt"));
     append(&mut app, "b\n");
-    app.run_command("file.close", CmdArgs::None);
+    run(&mut app, "file.close");
     answer(&mut app, Outcome::Chosen(0));
     assert!(app.docs.is_empty(), "{}", notices(&app));
     assert_eq!(fs::read(fx.remote.join("a.txt")).unwrap(), b"a\nb\n");
@@ -454,7 +505,7 @@ fn remote_file_save_as_writes_a_new_server_file_and_asks_before_replacing() {
     open(&mut app, &fx.local.join("a.txt"));
     append(&mut app, "b\n");
     // A name that is free on the server (the decoy has it locally).
-    app.run_command("file.save_as", CmdArgs::None);
+    run(&mut app, "file.save_as");
     answer(&mut app, Outcome::Submitted("new.txt".into()));
     assert_eq!(
         fs::read(fx.remote.join("new.txt")).unwrap(),
@@ -469,7 +520,7 @@ fn remote_file_save_as_writes_a_new_server_file_and_asks_before_replacing() {
     // A name that exists on the server: Replace / Cancel, Cancel first.
     fs::write(fx.remote.join("other.txt"), "other\n").unwrap();
     append(&mut app, "c\n");
-    app.run_command("file.save_as", CmdArgs::None);
+    run(&mut app, "file.save_as");
     answer(&mut app, Outcome::Submitted("other.txt".into()));
     let (title, _, buttons, selected) = confirm(&app);
     assert_eq!(title, "Replace File");
@@ -491,7 +542,7 @@ fn remote_file_save_as_writes_a_new_server_file_and_asks_before_replacing() {
     );
     // A server folder is refused by name.
     fs::create_dir(fx.remote.join("dir")).unwrap();
-    app.run_command("file.save_as", CmdArgs::None);
+    run(&mut app, "file.save_as");
     answer(&mut app, Outcome::Submitted("dir".into()));
     match &app.dialog.as_ref().unwrap().widget {
         DialogWidget::Prompt(p) => {
@@ -524,7 +575,7 @@ fn remote_file_reload_command_reads_the_server() {
     let (mut app, fx) = window(&[], &[("a.txt", b"one\n")]);
     open(&mut app, &fx.local.join("a.txt"));
     fs::write(fx.remote.join("a.txt"), "two\n").unwrap();
-    app.run_command("file.reload", CmdArgs::None);
+    run(&mut app, "file.reload");
     assert!(settle(&mut app, 5, |a| text(a) == "two\n"));
 }
 
@@ -565,7 +616,7 @@ fn remote_file_recovery_copy_names_the_host_and_stays_in_the_recovery_folder() {
     let before = snapshot(&fx.local);
     open(&mut app, &fx.local.join("a.txt"));
     append(&mut app, "unsaved\n");
-    app.run_command("file.close", CmdArgs::None);
+    run(&mut app, "file.close");
     answer(&mut app, Outcome::Chosen(1));
     assert!(app.docs.is_empty());
     let kept: Vec<PathBuf> = fs::read_dir(fx.recovery())
@@ -680,7 +731,7 @@ fn remote_file_late_close_save_keeps_a_tab_typed_into_meanwhile() {
     open(&mut app, &fx.local.join("a.txt"));
     append(&mut app, "b\n");
     fx.handle.cut();
-    app.run_command("file.close", CmdArgs::None);
+    run(&mut app, "file.close");
     answer(&mut app, Outcome::Chosen(0));
     assert_eq!(app.docs.len(), 1, "the save is still on its way");
     append(&mut app, "c\n");
@@ -705,7 +756,7 @@ fn remote_file_late_save_as_keeps_another_tab_on_the_target_typed_into_meanwhile
     open(&mut app, &x);
     open(&mut app, &fx.local.join("a.txt"));
     append(&mut app, "b\n");
-    app.run_command("file.save_as", CmdArgs::None);
+    run(&mut app, "file.save_as");
     answer(&mut app, Outcome::Submitted("x.txt".into()));
     assert_eq!(confirm(&app).0, "Replace File");
     fx.handle.cut();
@@ -747,7 +798,7 @@ fn remote_file_late_save_as_keeps_another_tab_on_the_target_typed_into_meanwhile
     );
     // Saving it writes the new file only; x.txt keeps the Save As bytes.
     app.set_active(ci);
-    app.run_command("file.save", CmdArgs::None);
+    run(&mut app, "file.save");
     assert!(settle(&mut app, 10, |a| crate::place_jobs::pending(a) == 0));
     assert!(app.dialog.is_none(), "{}", notices(&app));
     assert_eq!(
@@ -773,7 +824,7 @@ fn remote_file_late_save_as_kept_tab_takes_a_free_conflict_name() {
     open(&mut app, &fx.local.join("x (conflict).txt"));
     open(&mut app, &x);
     open(&mut app, &fx.local.join("a.txt"));
-    app.run_command("file.save_as", CmdArgs::None);
+    run(&mut app, "file.save_as");
     answer(&mut app, Outcome::Submitted("x.txt".into()));
     fx.handle.cut();
     answer(&mut app, Outcome::Chosen(0));
@@ -834,7 +885,7 @@ fn remote_file_save_waits_for_a_read_on_the_same_file_and_asks() {
     fx.handle.heal();
     // The read of "two\n" is done (RemoteFs now expects it); its answer is not applied yet.
     assert!(answered(&mut app, 1));
-    app.run_command("file.save", CmdArgs::None);
+    run(&mut app, "file.save");
     assert_eq!(fs::read(fx.remote.join("a.txt")).unwrap(), b"two\n");
     assert!(
         settle(&mut app, 10, |a| a.dialog.is_some()),
@@ -868,7 +919,7 @@ fn remote_file_save_waits_for_a_read_on_the_same_file_and_asks() {
         app.active_doc().unwrap().disk_state,
         DiskState::ChangedOnDisk
     );
-    app.run_command("file.save", CmdArgs::None);
+    run(&mut app, "file.save");
     assert!(settle(&mut app, 5, |a| a.dialog.is_some()));
     assert_eq!(fs::read(fx.remote.join("a.txt")).unwrap(), b"two\n");
 }
@@ -879,9 +930,9 @@ fn remote_file_two_saves_of_one_file_run_in_order_without_a_false_conflict() {
     open(&mut app, &fx.local.join("a.txt"));
     append(&mut app, "b\n");
     fx.handle.cut();
-    app.run_command("file.save", CmdArgs::None);
+    run(&mut app, "file.save");
     append(&mut app, "c\n");
-    app.run_command("file.save", CmdArgs::None);
+    run(&mut app, "file.save");
     assert_eq!(crate::place_jobs::pending(&app), 2);
     assert!(notices(&app).contains("waits for the earlier server call"));
     fx.handle.heal();
@@ -897,11 +948,11 @@ fn remote_file_late_save_as_never_lands_on_another_tab_at_the_same_index() {
     let (mut app, fx) = window(&[], &[]);
     untitled(&mut app, "A");
     fx.handle.cut();
-    app.run_command("file.save_as", CmdArgs::None);
+    run(&mut app, "file.save_as");
     answer(&mut app, Outcome::Submitted("x.txt".into()));
     assert!(app.dialog.is_none());
     // Closed (Discard) and a new untitled tab at the same index, same revision.
-    app.run_command("file.close", CmdArgs::None);
+    run(&mut app, "file.close");
     answer(&mut app, Outcome::Chosen(1));
     assert!(app.docs.is_empty());
     untitled(&mut app, "B");
@@ -951,7 +1002,7 @@ fn remote_file_save_then_delete_on_a_slow_link_keeps_the_delete() {
     crate::commands::explorer::ensure_loaded(&mut app);
     append(&mut app, "b\n");
     fx.handle.cut();
-    app.run_command("file.save", CmdArgs::None);
+    run(&mut app, "file.save");
     crate::commands::explorer::answer_trash(&mut app, std::slice::from_ref(&a));
     assert_eq!(crate::place_jobs::pending(&app), 2);
     assert!(
@@ -975,7 +1026,7 @@ fn remote_file_save_then_folder_delete_on_a_slow_link_keeps_the_delete() {
     crate::commands::explorer::ensure_loaded(&mut app);
     append(&mut app, "b\n");
     fx.handle.cut();
-    app.run_command("file.save", CmdArgs::None);
+    run(&mut app, "file.save");
     crate::commands::explorer::answer_trash(&mut app, std::slice::from_ref(&d));
     assert_eq!(crate::place_jobs::pending(&app), 2);
     assert!(
@@ -999,7 +1050,7 @@ fn remote_file_save_then_rename_on_a_slow_link_leaves_only_the_new_name() {
     open(&mut app, &a);
     append(&mut app, "b\n");
     fx.handle.cut();
-    app.run_command("file.save", CmdArgs::None);
+    run(&mut app, "file.save");
     let r = crate::commands::explorer::rename_in(&mut app, &fx.local.clone(), &a, "b.txt");
     assert_eq!(r, Ok(None), "nothing renamed yet");
     assert_eq!(crate::place_jobs::pending(&app), 2);
@@ -1030,7 +1081,7 @@ fn remote_file_rename_then_save_on_a_slow_link_saves_the_new_name() {
     fx.handle.cut();
     let r = crate::commands::explorer::rename_in(&mut app, &fx.local.clone(), &a, "b.txt");
     assert_eq!(r, Ok(None));
-    app.run_command("file.save", CmdArgs::None);
+    run(&mut app, "file.save");
     assert_eq!(crate::place_jobs::pending(&app), 2);
     fx.handle.heal();
     assert!(settle(&mut app, 10, |a| crate::place_jobs::pending(a) == 0));
@@ -1054,11 +1105,18 @@ fn remote_file_rename_then_a_server_change_then_save_asks() {
     open(&mut app, &a);
     append(&mut app, "b\n");
     let r = crate::commands::explorer::rename_in(&mut app, &fx.local.clone(), &a, "b.txt");
-    assert_eq!(r, Ok(Some(b.clone())));
-    assert!(settle(&mut app, 10, |a| crate::place_jobs::pending(a) == 0));
+    // On a loaded machine the rename outlasts the UI wait and answers `Ok(None)`; the outcome
+    // is the same once its job is applied.
+    assert!(
+        r == Ok(Some(b.clone())) || r == Ok(None),
+        "{r:?} {}",
+        notices(&app)
+    );
+    assert!(settle(&mut app, 20, |a| crate::place_jobs::pending(a) == 0));
+    assert!(fx.remote.join("b.txt").exists() && !fx.remote.join("a.txt").exists());
     assert_eq!(app.docs[0].path.as_deref(), Some(b.as_path()));
     fs::write(fx.remote.join("b.txt"), "theirs\n").unwrap();
-    app.run_command("file.save", CmdArgs::None);
+    run(&mut app, "file.save");
     assert!(
         settle(&mut app, 10, |a| a.dialog.is_some()),
         "{}",
@@ -1096,10 +1154,10 @@ fn remote_file_save_then_move_or_copy_on_a_slow_link_carries_the_saved_text() {
     fx.handle.cut();
     let ci = index_of(&app, &c);
     app.set_active(ci);
-    app.run_command("file.save", CmdArgs::None);
+    run(&mut app, "file.save");
     let ai = index_of(&app, &a);
     app.set_active(ai);
-    app.run_command("file.save", CmdArgs::None);
+    run(&mut app, "file.save");
     crate::commands::explorer::answer_move(
         &mut app,
         DialogWidget::Prompt(crate::ui::dialog::PromptDialog::new("Move", "to", "")),
@@ -1114,7 +1172,7 @@ fn remote_file_save_then_move_or_copy_on_a_slow_link_carries_the_saved_text() {
         .iter()
         .position(|r| r.path == d)
         .expect("d shown");
-    app.run_command("explorer.paste", CmdArgs::None);
+    run(&mut app, "explorer.paste");
     assert_eq!(crate::place_jobs::pending(&app), 4, "{}", notices(&app));
     fx.handle.heal();
     assert!(settle(&mut app, 10, |a| crate::place_jobs::pending(a) == 0));
@@ -1154,13 +1212,13 @@ fn remote_file_untitled_save_as_leaves_other_files_versions_alone() {
     let real = fx.local.join(".vr-untitled");
     open(&mut app, &real);
     untitled(&mut app, "new\n");
-    app.run_command("file.save_as", CmdArgs::None);
+    run(&mut app, "file.save_as");
     answer(&mut app, Outcome::Submitted("n.txt".into()));
     assert_eq!(fs::read(fx.remote.join("n.txt")).unwrap(), b"new\n");
     let ri = index_of(&app, &real);
     app.set_active(ri);
     append(&mut app, "more\n");
-    app.run_command("file.save", CmdArgs::None);
+    run(&mut app, "file.save");
     assert!(app.dialog.is_none(), "{}", notices(&app));
     assert_eq!(
         fs::read(fx.remote.join(".vr-untitled")).unwrap(),
@@ -1174,7 +1232,7 @@ fn remote_file_quit_save_all_with_a_slow_save_stays_open_and_modified() {
     open(&mut app, &fx.local.join("a.txt"));
     append(&mut app, "b\n");
     fx.handle.cut();
-    app.run_command("app.quit", CmdArgs::None);
+    run(&mut app, "app.quit");
     answer(&mut app, Outcome::Chosen(0));
     assert!(!app.quit);
     assert!(app.active_doc().unwrap().is_modified());
@@ -1193,6 +1251,12 @@ fn remote_file_link_prompt_in_vietnamese_at_80x24() {
     std::os::unix::fs::symlink("../outside.txt", fx.remote.join("k")).unwrap();
     open(&mut app, &fx.local.join("k"));
     assert!(app.dialog.is_some(), "{}", notices(&app));
+    // The "waiting for the server" line shows while the open's job is still listed.
+    assert!(
+        settle(&mut app, 20, |a| crate::place_jobs::pending(a) == 0),
+        "{}",
+        notices(&app)
+    );
     let mut t = Terminal::new(TestBackend::new(80, 24)).unwrap();
     t.draw(|f| crate::ui::render(f, &mut app)).unwrap();
     let screen = format!("{}", t.backend())
@@ -1281,7 +1345,7 @@ fn same_path_two_places_two_tabs_saves_each_place() {
     append(&mut app, "srv\n");
     app.set_active(l);
     append(&mut app, "loc\n");
-    app.run_command("app.quit", CmdArgs::None);
+    run(&mut app, "app.quit");
     answer(&mut app, Outcome::Chosen(0));
     // A server write slower than the job wait answers later (the window then stays open).
     assert!(settle(&mut app, 10, |a| crate::place_jobs::pending(a) == 0));
@@ -1300,9 +1364,9 @@ fn same_path_two_places_two_tabs_saves_each_place() {
     append(&mut app, "s2\n");
     app.set_active(l);
     append(&mut app, "l2\n");
-    app.run_command("file.save", CmdArgs::None);
+    run(&mut app, "file.save");
     app.set_active(s);
-    app.run_command("file.save", CmdArgs::None);
+    run(&mut app, "file.save");
     assert!(settle(&mut app, 10, |a| crate::place_jobs::pending(a) == 0));
     assert!(app.dialog.is_none(), "{}", notices(&app));
     assert_eq!(fs::read_to_string(&path).unwrap(), "decoy\nloc\nl2\n");
@@ -1316,7 +1380,7 @@ fn same_path_two_places_two_tabs_saves_each_place() {
     let lb = local_tab(&mut app, &fx.local.join("b.txt"));
     append(&mut app, "local b\n");
     app.set_active(s);
-    app.run_command("file.save_as", CmdArgs::None);
+    run(&mut app, "file.save_as");
     answer(&mut app, Outcome::Submitted("b.txt".into()));
     assert!(settle(&mut app, 10, |a| crate::place_jobs::pending(a) == 0));
     assert!(app.dialog.is_none(), "{}", notices(&app));
@@ -1349,7 +1413,7 @@ fn remote_file_new_untitled_on_the_server_is_a_server_document() {
     assert_eq!(app.docs[i].backing(), Backing::External);
     assert_eq!(app.docs[i].path, None);
     append(&mut app, "n\n");
-    app.run_command("file.save_as", CmdArgs::None);
+    run(&mut app, "file.save_as");
     answer(&mut app, Outcome::Submitted("n.txt".into()));
     assert!(settle(&mut app, 10, |a| crate::place_jobs::pending(a) == 0));
     assert_eq!(fs::read(fx.remote.join("n.txt")).unwrap(), b"n\n");
@@ -1440,7 +1504,7 @@ fn remote_file_old_window_untitled_local_tab_saves_as_through_the_server() {
     assert_eq!(crate::commands::file::doc_place(&app, i), server);
 
     // `d` is a folder on the server only: the server's answer refuses it.
-    app.run_command("file.save_as", CmdArgs::None);
+    run(&mut app, "file.save_as");
     answer(
         &mut app,
         Outcome::Submitted(fx.local.join("d").display().to_string()),
@@ -1464,7 +1528,7 @@ fn remote_file_old_window_untitled_local_tab_saves_as_through_the_server() {
     app.dialog = None;
 
     // `n.txt` is a folder on this disk only: never asked, so not refused as a folder.
-    app.run_command("file.save_as", CmdArgs::None);
+    run(&mut app, "file.save_as");
     answer(
         &mut app,
         Outcome::Submitted(fx.local.join("n.txt").display().to_string()),
@@ -1496,7 +1560,7 @@ fn remote_file_old_window_untitled_local_tab_saves_again_on_the_server_after_sav
     let server = app.window_place();
     let i = local_untitled(&mut app, "n\n", None);
 
-    app.run_command("file.save_as", CmdArgs::None);
+    run(&mut app, "file.save_as");
     answer(
         &mut app,
         Outcome::Submitted(fx.local.join("n.txt").display().to_string()),
@@ -1514,7 +1578,7 @@ fn remote_file_old_window_untitled_local_tab_saves_again_on_the_server_after_sav
     );
 
     append(&mut app, "more\n");
-    app.run_command("file.save", CmdArgs::None);
+    run(&mut app, "file.save");
     assert!(settle(&mut app, 10, |a| crate::place_jobs::pending(a) == 0));
     assert_eq!(
         fs::read(fx.remote.join("n.txt")).unwrap(),
@@ -1540,7 +1604,7 @@ fn remote_file_server_job_never_delays_a_local_job_on_the_same_path() {
     let s = app.active;
     append(&mut app, "srv\n");
     fx.handle.cut();
-    app.run_command("file.save", CmdArgs::None);
+    run(&mut app, "file.save");
     assert_eq!(crate::place_jobs::pending(&app), 1, "{}", notices(&app));
 
     let local = vr_core::place::PlaceId::LOCAL;
@@ -1556,7 +1620,7 @@ fn remote_file_server_job_never_delays_a_local_job_on_the_same_path() {
     assert_eq!(app.views[l].place, local);
     assert_eq!(text(&app), "decoy\n");
     append(&mut app, "loc\n");
-    app.run_command("file.save", CmdArgs::None);
+    run(&mut app, "file.save");
     assert_eq!(fs::read_to_string(&path).unwrap(), "decoy\nloc\n");
     assert_eq!(crate::place_jobs::pending(&app), 1);
 
