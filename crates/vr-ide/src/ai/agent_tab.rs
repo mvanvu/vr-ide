@@ -52,6 +52,15 @@ pub fn set_views(app: &mut App, mut views: Vec<AgentView>) {
         && tab.agents != views
     {
         tab.agents = views;
+        // `Team: Show Agent` opens a fresh board whose views arrive on the next tick: a pane
+        // that named no agent yet takes the first running one, else the first (as `show()`).
+        // A pane restored on a task (P2-15) only takes an agent of that task.
+        if let Some(pane) = tab.agent.as_mut()
+            && pane.handle.is_empty()
+            && let Some(handle) = pick(&tab.agents, &pane.task)
+        {
+            pane.handle = handle;
+        }
         app.dirty = true;
     }
 }
@@ -60,20 +69,26 @@ fn running(v: &AgentView) -> bool {
     matches!(v.state, AgentState::Running | AgentState::Waiting)
 }
 
+/// The first running agent, else the first; only agents of `task` when it is not empty.
+fn pick(agents: &[AgentView], task: &str) -> Option<String> {
+    let mut of_task = agents
+        .iter()
+        .filter(|v| task.is_empty() || v.task_id == task);
+    of_task
+        .clone()
+        .find(|v| running(v))
+        .or_else(|| of_task.next())
+        .map(|v| v.handle.clone())
+}
+
 /// `Team: Show Agent`: the board with the Agent pane on the first running agent (else the first).
 pub fn show(app: &mut App) {
     if !board_tab::shown(app) {
         board_tab::show(app);
     }
     if let Some(tab) = &mut app.ai.board {
-        let pick = tab
-            .agents
-            .iter()
-            .find(|v| running(v))
-            .or(tab.agents.first())
-            .map(|v| v.handle.clone())
-            .unwrap_or_default();
-        tab.agent = Some(AgentPane::of(&pick));
+        let handle = pick(&tab.agents, "").unwrap_or_default();
+        tab.agent = Some(AgentPane::of(&handle));
     }
     app.dirty = true;
 }
