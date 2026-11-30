@@ -27,6 +27,11 @@
 //!   first message is written (mcp.rs `bind_root` contract); a refused binding kills the group.
 //! - Resume after a stop or a limit uses `--resume <id>` and sends [`RESUME_PROMPT`], never the
 //!   brief again (SEC-T11).
+//! - The monitor (P3, [`Worker::spawn_monitor`], SEC-M1) is one more run of this kind: the same
+//!   argv shape as `vr-team:monitor` with `--permission-mode default`, `--tools Read,Grep,Glob`
+//!   and `--add-dir <verified copy>`, cwd = its digest folder (no task, no worktree), settings
+//!   that allow only reads of those two folders and `report_findings`; 10 min stall, 20 min
+//!   wall, one token per stage.
 
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
@@ -46,7 +51,8 @@ use serde_json::{Value, json};
 use super::board::valid_id;
 use super::lifecycle::{self, Started};
 use super::mcp::{self, McpServer, Role, Token};
-use super::tools::worker_key;
+use super::mon_model::Stage;
+use super::tools::{monitor_key, worker_key};
 use super::watchdog::{Shimmed, SpawnOpts, Tracker, Watchdog};
 use crate::ai::{spawn, team};
 
@@ -55,6 +61,35 @@ pub const SERVER: &str = "vr-ide-team";
 
 /// The tools a worker may call (plan "Control channel": the worker set).
 pub const WORKER_TOOLS: [&str; 4] = ["report_done", "run_heavy", "heavy_status", "ask_leader"];
+
+/// The one MCP tool the monitor may call (SEC-M3); the server refuses every other.
+pub const MONITOR_TOOLS: [&str; 1] = ["report_findings"];
+
+/// The monitor's built-in tools (`--tools`): reads only (SEC-M1).
+pub const MONITOR_BUILTINS: &str = "Read,Grep,Glob";
+
+/// Denied to the monitor by bare name, which removes the tool from its context.
+pub const MONITOR_DENY: [&str; 8] = [
+    "Bash",
+    "Edit",
+    "Write",
+    "NotebookEdit",
+    "WebFetch",
+    "WebSearch",
+    "Agent",
+    "Skill",
+];
+
+/// The plugin agent the monitor runs as (`agents/monitor.md`); also its [`WORKER_ENV`] value.
+pub const MONITOR_AGENT: &str = "monitor";
+
+/// A monitor silent this long counts as stalled and its group is stopped (SEC-M11).
+pub const MONITOR_STALL: Duration = Duration::from_secs(10 * 60);
+/// The shim's wall limit for one monitor stage (SEC-M11).
+pub const MONITOR_WALL: Duration = Duration::from_secs(20 * 60);
+
+/// The longest scan id (`[A-Za-z0-9][A-Za-z0-9-]*`).
+pub const MAX_SCAN_ID: usize = 32;
 
 /// The first message of a resumed worker: the brief is already in its conversation.
 pub const RESUME_PROMPT: &str = "Continue your task from where it stopped. Do not start it over; \
@@ -241,6 +276,56 @@ impl WorkerSpec {
     }
 }
 
+/// Whether `s` can be a scan id: 1..=[`MAX_SCAN_ID`] of `A-Z a-z 0-9 -`, not starting with `-`.
+pub fn valid_scan_id(s: &str) -> bool {
+    (1..=MAX_SCAN_ID).contains(&s.len())
+        && s.as_bytes()[0].is_ascii_alphanumeric()
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+/// One stage of one scan of the monitor worker (P3 M5a, AC-M5): no task and no worktree; its
+/// cwd is the stage's private digest folder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MonitorSpec {
+    pub scan_id: String,
+    pub stage: Stage,
+    /// `<run>/monitor/<scan id>-<stage>`: absolute, a real 0700 folder of this user.
+    pub digest: PathBuf,
+    pub session: SessionId,
+}
+
+impl MonitorSpec {
+    /// Chosen by code from the stage (USER-13): the scan judges leads (sonnet), the draft writes
+    /// rule text (opus).
+    pub fn model(&self) -> Model {
+        Model(
+            match self.stage {
+                Stage::Scan => "sonnet",
+                Stage::Draft => "opus",
+            }
+            .to_owned(),
+        )
+    }
+
+    /// The MCP role of this stage's token.
+    pub fn role(&self) -> Role {
+        Role::Monitor {
+            scan_id: self.scan_id.clone(),
+            stage: self.stage,
+        }
+    }
+
+    /// `monitor:<scan id>:<stage>`, the key the tools use.
+    pub fn session_key(&self) -> String {
+        monitor_key(&self.scan_id, self.stage)
+    }
+
+    /// `vr-team:monitor`.
+    pub fn agent_id() -> String {
+        format!("{}:{MONITOR_AGENT}", team::PLUGIN)
+    }
+}
+
 // ---------------------------------------------------------------- argv and files
 
 /// The light Bash commands a worker may run (exact rules; heavy work only through run_heavy).
@@ -301,6 +386,41 @@ pub fn settings_json(crates: &[CrateName], agent: Agent) -> Value {
         },
         "env": { WORKER_ENV: agent.name() },
     })
+}
+
+/// `Read(//<dir>/**)`: the absolute-path form of a Read rule (`/<path>` alone would be relative
+/// to the settings source); Read rules also scope Grep and Glob. Refused for a path that is not
+/// absolute and plain, not UTF-8, or holds a character a rule would read as a pattern.
+fn read_rule(dir: &Path) -> Result<String, WorkerError> {
+    let bad = || WorkerError::Invalid(format!("{} cannot be named in a read rule", dir.display()));
+    let s = dir.to_str().ok_or_else(bad)?;
+    let plain = dir.is_absolute()
+        && dir
+            .components()
+            .all(|c| matches!(c, Component::RootDir | Component::Normal(_)));
+    let special = s
+        .chars()
+        .any(|c| c.is_control() || "*?[]{}()\\!".contains(c));
+    if !plain || special || s.ends_with('/') {
+        return Err(bad());
+    }
+    Ok(format!("Read(/{s}/**)"))
+}
+
+/// The monitor's `--settings` json, from code only (SEC-M1): reads of its digest folder and
+/// of the verified team copy, `report_findings`; every write, shell, web and agent tool denied
+/// by name; bypass mode disabled; `env` marks the session as the monitor for the team guard.
+pub fn monitor_settings_json(digest: &Path, copy: &Path) -> Result<Value, WorkerError> {
+    let mut allow = vec![read_rule(digest)?, read_rule(copy)?];
+    allow.extend(MONITOR_TOOLS.iter().map(|t| format!("mcp__{SERVER}__{t}")));
+    Ok(json!({
+        "permissions": {
+            "allow": allow,
+            "deny": MONITOR_DENY,
+            "disableBypassPermissionsMode": "disable",
+        },
+        "env": { WORKER_ENV: MONITOR_AGENT },
+    }))
 }
 
 /// The worker's `--mcp-config`: one stdio server, vr-ide's bridge, the token in its env.
@@ -373,29 +493,95 @@ pub fn claude_args(spec: &WorkerSpec, start: &Start, files: &RunFiles) -> Vec<Os
     v
 }
 
-/// The worker's command: claude with [`claude_args`] below the supervision shim
-/// ([`Watchdog::command`], P2-0: the shim watches this process, keeps the wall limit and takes
-/// the group down with it), in the task worktree, with [`child_env`] only (no inherited
-/// variable survives), all three stdio piped. Start it with [`Watchdog::spawn_shimmed`].
+/// The monitor's claude arguments: the worker's shape (always a new conversation: one token
+/// and one run per stage) with `--permission-mode default`, the read-only built-ins and the
+/// verified team copy as the one extra working directory; `files.plugin_dir` is that copy.
+pub fn monitor_claude_args(spec: &MonitorSpec, files: &RunFiles) -> Vec<OsString> {
+    let mut v: Vec<OsString> = Vec::new();
+    let mut push = |s: &OsStr| v.push(s.to_owned());
+    for a in [
+        "-p",
+        "--verbose",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--session-id",
+    ] {
+        push(OsStr::new(a));
+    }
+    push(OsStr::new(spec.session.as_str()));
+    push(OsStr::new("--plugin-dir"));
+    push(files.plugin_dir.as_os_str());
+    push(OsStr::new("--agent"));
+    push(OsStr::new(&MonitorSpec::agent_id()));
+    push(OsStr::new("--mcp-config"));
+    push(files.mcp_config.as_os_str());
+    push(OsStr::new("--strict-mcp-config"));
+    push(OsStr::new("--settings"));
+    push(files.settings.as_os_str());
+    for a in [
+        "--setting-sources=",
+        "--permission-prompts",
+        "none",
+        "--permission-mode",
+        "default",
+        "--tools",
+        MONITOR_BUILTINS,
+        // Variadic in claude: the next argument is a flag, so it takes exactly the copy.
+        "--add-dir",
+    ] {
+        push(OsStr::new(a));
+    }
+    push(files.plugin_dir.as_os_str());
+    push(OsStr::new("--model"));
+    push(OsStr::new(spec.model().as_str()));
+    v
+}
+
+/// claude with `args` below the supervision shim ([`Watchdog::command`], P2-0: the shim
+/// watches this process, keeps the wall limit and takes the group down with it), in `cwd`,
+/// with [`child_env`] only (no inherited variable survives), all three stdio piped. Start it
+/// with [`Watchdog::spawn_shimmed`].
+fn shimmed(env: &WorkerEnv, args: Vec<OsString>, cwd: &Path, wall: Duration) -> Shimmed {
+    let mut argv: Vec<OsString> = vec![env.claude.clone().into_os_string()];
+    argv.extend(args);
+    let mut cmd = Watchdog::command(&argv, Some(wall), env.limits.grace);
+    // Not env_clear: that would also drop what the shim command itself carries.
+    for (k, _) in std::env::vars_os() {
+        cmd.env_remove(k);
+    }
+    cmd.envs(child_env(&env.base_env))
+        .current_dir(cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    cmd
+}
+
+/// The worker's command: [`claude_args`] in the task worktree with the env's wall limit.
 pub fn worker_command(
     env: &WorkerEnv,
     spec: &WorkerSpec,
     start: &Start,
     files: &RunFiles,
 ) -> Shimmed {
-    let mut argv: Vec<OsString> = vec![env.claude.clone().into_os_string()];
-    argv.extend(claude_args(spec, start, files));
-    let mut cmd = Watchdog::command(&argv, Some(env.limits.wall), env.limits.grace);
-    // Not env_clear: that would also drop what the shim command itself carries.
-    for (k, _) in std::env::vars_os() {
-        cmd.env_remove(k);
-    }
-    cmd.envs(child_env(&env.base_env))
-        .current_dir(&spec.worktree)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    cmd
+    shimmed(
+        env,
+        claude_args(spec, start, files),
+        &spec.worktree,
+        env.limits.wall,
+    )
+}
+
+/// The monitor's command: [`monitor_claude_args`] in its digest folder with [`MONITOR_WALL`].
+pub fn monitor_command(env: &WorkerEnv, spec: &MonitorSpec, files: &RunFiles) -> Shimmed {
+    shimmed(
+        env,
+        monitor_claude_args(spec, files),
+        &spec.digest,
+        MONITOR_WALL,
+    )
 }
 
 /// Whether an agent file's frontmatter (between the first two `---` lines) says `name: <name>`.
@@ -583,6 +769,43 @@ pub fn validate(env: &WorkerEnv, spec: &WorkerSpec, start: &Start) -> Result<(),
     Ok(())
 }
 
+/// Checks a monitor stage against the environment before anything is written or started.
+pub fn validate_monitor(
+    env: &WorkerEnv,
+    spec: &MonitorSpec,
+    brief: &str,
+) -> Result<(), WorkerError> {
+    let bad = |m: String| Err(WorkerError::Invalid(m));
+    if !valid_scan_id(&spec.scan_id) {
+        return bad(format!("scan id {:?}", spec.scan_id));
+    }
+    if brief.trim().is_empty() || brief.len() > MAX_MESSAGE {
+        return bad(format!(
+            "the brief must hold 1..={MAX_MESSAGE} bytes of text"
+        ));
+    }
+    if !env.claude.is_absolute() || !env.vr_ide.is_absolute() {
+        return bad("claude and vr-ide must be absolute paths".into());
+    }
+    // The digest folder is the monitor's cwd and read scope: absolute and plain, a real folder
+    // reached through no link, this user's and 0700 (nobody else can put text in it).
+    read_rule(&spec.digest)?;
+    let real = std::fs::canonicalize(&spec.digest).ok();
+    let meta = std::fs::symlink_metadata(&spec.digest).ok();
+    let private = meta.as_ref().is_some_and(|m| {
+        use std::os::unix::fs::MetadataExt;
+        m.is_dir() && m.uid() == super::peer::euid() && m.mode() & 0o777 == 0o700
+    });
+    if !private || real.as_deref() != Some(spec.digest.as_path()) {
+        return bad(format!(
+            "{} is not a private real folder (missing, reached through a link, or not 0700)",
+            spec.digest.display()
+        ));
+    }
+    mcp::check_run_dir(&env.run_dir).map_err(|e| WorkerError::Invalid(format!("{e}")))?;
+    Ok(())
+}
+
 /// A 0600 file in the checked run dir, created new (a leftover of the same name is unlinked
 /// first, never followed).
 fn write_run_file(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<PathBuf> {
@@ -713,17 +936,45 @@ impl Worker {
     /// The process is spawned and waited on by one supervisor thread (PDEATHSIG is per thread).
     pub fn spawn(env: &WorkerEnv, spec: &WorkerSpec, start: Start) -> Result<Worker, WorkerError> {
         validate(env, spec, &start)?;
-        let live = LiveGuard::take(&env.live, &spec.session)?;
+        Worker::spawn_job(
+            env,
+            Job::Task {
+                spec: spec.clone(),
+                start,
+            },
+        )
+    }
+
+    /// Starts one monitor stage (P3 M5a, SEC-M1): the same steps as [`Worker::spawn`], read-only
+    /// in its digest folder, with `brief` as its first message and the monitor's stall and wall
+    /// limits (10 and 20 minutes). A stage never resumes: a retry is a new stage spec.
+    pub fn spawn_monitor(
+        env: &WorkerEnv,
+        spec: &MonitorSpec,
+        brief: String,
+    ) -> Result<Worker, WorkerError> {
+        validate_monitor(env, spec, &brief)?;
+        Worker::spawn_job(
+            env,
+            Job::Monitor {
+                spec: spec.clone(),
+                brief,
+            },
+        )
+    }
+
+    fn spawn_job(env: &WorkerEnv, job: Job) -> Result<Worker, WorkerError> {
+        let live = LiveGuard::take(&env.live, job.session())?;
+        let (session, key) = (job.session().clone(), job.session_key());
         let (tx_started, rx_started) = mpsc::sync_channel::<Result<Spawned, WorkerError>>(1);
         let (tx_lines, lines) = mpsc::channel::<String>();
         let exit = Arc::new(ExitSlot::default());
         let thread = {
             let env = env.clone();
-            let spec = spec.clone();
             let exit = exit.clone();
             std::thread::Builder::new()
-                .name(format!("worker-{}", spec.task_id))
-                .spawn(move || supervise(env, spec, start, tx_started, tx_lines, exit, live))
+                .name(job.thread_name())
+                .spawn(move || supervise(env, job, tx_started, tx_lines, exit, live))
                 .map_err(io_err("supervisor thread"))?
         };
         let started = match rx_started.recv() {
@@ -739,8 +990,8 @@ impl Worker {
         };
         Ok(Worker {
             pid: started.pid,
-            session: spec.session.clone(),
-            key: spec.session_key(),
+            session,
+            key,
             tracker: started.tracker,
             input: Input(Arc::new(Mutex::new(Some(started.input)))),
             lines,
@@ -865,10 +1116,89 @@ impl Drop for Cleanup<'_> {
     }
 }
 
+/// What one supervised run is: a task worker or a monitor stage.
+enum Job {
+    Task { spec: WorkerSpec, start: Start },
+    Monitor { spec: MonitorSpec, brief: String },
+}
+
+impl Job {
+    fn session(&self) -> &SessionId {
+        match self {
+            Job::Task { spec, .. } => &spec.session,
+            Job::Monitor { spec, .. } => &spec.session,
+        }
+    }
+
+    fn session_key(&self) -> String {
+        match self {
+            Job::Task { spec, .. } => spec.session_key(),
+            Job::Monitor { spec, .. } => spec.session_key(),
+        }
+    }
+
+    fn role(&self) -> Role {
+        match self {
+            Job::Task { spec, .. } => spec.role(),
+            Job::Monitor { spec, .. } => spec.role(),
+        }
+    }
+
+    fn thread_name(&self) -> String {
+        match self {
+            Job::Task { spec, .. } => format!("worker-{}", spec.task_id),
+            Job::Monitor { spec, .. } => format!("monitor-{}", spec.scan_id),
+        }
+    }
+
+    /// The agent the verified copy must declare: (frontmatter name, `--agent` value).
+    fn agent(&self) -> (&'static str, String) {
+        match self {
+            Job::Task { spec, .. } => (spec.agent.name(), spec.agent.agent_id()),
+            Job::Monitor { .. } => (MONITOR_AGENT, MonitorSpec::agent_id()),
+        }
+    }
+
+    fn stall(&self, env: &WorkerEnv) -> Duration {
+        match self {
+            Job::Task { .. } => env.limits.stall,
+            Job::Monitor { .. } => MONITOR_STALL,
+        }
+    }
+
+    /// The settings json; the monitor's names the verified copy `copy`.
+    fn settings(&self, copy: &Path) -> Result<Value, WorkerError> {
+        match self {
+            Job::Task { spec, .. } => Ok(settings_json(&spec.crates, spec.agent)),
+            Job::Monitor { spec, .. } => monitor_settings_json(&spec.digest, copy),
+        }
+    }
+
+    fn command(&self, env: &WorkerEnv, files: &RunFiles) -> Shimmed {
+        match self {
+            Job::Task { spec, start } => worker_command(env, spec, start, files),
+            Job::Monitor { spec, .. } => monitor_command(env, spec, files),
+        }
+    }
+
+    fn first_message(&self) -> String {
+        match self {
+            Job::Task {
+                start: Start::New { brief },
+                ..
+            } => brief.clone(),
+            Job::Task {
+                start: Start::Resume,
+                ..
+            } => RESUME_PROMPT.to_owned(),
+            Job::Monitor { brief, .. } => brief.clone(),
+        }
+    }
+}
+
 fn supervise(
     env: WorkerEnv,
-    spec: WorkerSpec,
-    start: Start,
+    job: Job,
     tx_started: mpsc::SyncSender<Result<Spawned, WorkerError>>,
     tx_lines: Sender<String>,
     exit: Arc<ExitSlot>,
@@ -877,9 +1207,9 @@ fn supervise(
     let mut cleanup = Cleanup {
         env: &env,
         token: None,
-        names: run_file_names(&spec.session),
+        names: run_file_names(job.session()),
     };
-    let r = launch(&env, &spec, &start, &mut cleanup);
+    let r = launch(&env, &job, &mut cleanup);
     let (mut child, first) = match r {
         Ok(v) => v,
         Err(e) => {
@@ -987,37 +1317,33 @@ impl Drop for LiveGuard {
 /// Token, run files, plugin copy, spawn, bind. Returns the child and its first message.
 fn launch(
     env: &WorkerEnv,
-    spec: &WorkerSpec,
-    start: &Start,
+    job: &Job,
     cleanup: &mut Cleanup<'_>,
 ) -> Result<(super::watchdog::Supervised, String), WorkerError> {
     let token = env
         .sessions
-        .issue(spec.role())
+        .issue(job.role())
         .map_err(io_err("issuing the session token"))?;
     cleanup.token = Some(token.clone());
     let cfg = mcp_config_json(&env.vr_ide, &env.sessions.socket_path(), &token)?;
-    let [mcp_name, settings_name] = run_file_names(&spec.session);
+    let [mcp_name, settings_name] = run_file_names(job.session());
     let mcp_config = write_run_file(&env.run_dir, &mcp_name, cfg.to_string().as_bytes())
         .map_err(io_err("writing the MCP config"))?;
-    let settings = serde_json::to_vec_pretty(&settings_json(&spec.crates, spec.agent))
+    // The copy is verified now and the team lock held until claude has been spawned (SEC-T8);
+    // the monitor's settings name the copy, so they are written after it.
+    let (plugin_dir, team_lock) = team::ensure_locked(&env.state_dir).map_err(WorkerError::Team)?;
+    let settings = serde_json::to_vec_pretty(&job.settings(&plugin_dir)?)
         .map_err(|e| WorkerError::Io(e.to_string()))?;
     let settings = write_run_file(&env.run_dir, &settings_name, &settings)
         .map_err(io_err("writing the settings"))?;
-    // The copy is verified now and the team lock held until claude has been spawned (SEC-T8).
-    let (plugin_dir, team_lock) = team::ensure_locked(&env.state_dir).map_err(WorkerError::Team)?;
     // claude falls back to its default agent, silently in stream-json mode, when `--agent`
     // names no agent: the verified copy must declare it (review_P2-12a F1a).
-    let declared = std::fs::read_to_string(
-        plugin_dir
-            .join("agents")
-            .join(format!("{}.md", spec.agent.name())),
-    )
-    .is_ok_and(|text| declares_agent(&text, spec.agent.name()));
+    let (agent, agent_id) = job.agent();
+    let declared = std::fs::read_to_string(plugin_dir.join("agents").join(format!("{agent}.md")))
+        .is_ok_and(|text| declares_agent(&text, agent));
     if !declared {
         return Err(WorkerError::Invalid(format!(
-            "the team copy declares no agent {}",
-            spec.agent.agent_id()
+            "the team copy declares no agent {agent_id}"
         )));
     }
     let files = RunFiles {
@@ -1025,9 +1351,9 @@ fn launch(
         mcp_config,
         settings,
     };
-    let mut cmd = worker_command(env, spec, start, &files);
+    let mut cmd = job.command(env, &files);
     let opts = SpawnOpts {
-        stall_after: Some(env.limits.stall),
+        stall_after: Some(job.stall(env)),
         grace: env.limits.grace,
     };
     let child = env
@@ -1042,11 +1368,7 @@ fn launch(
         drop(child); // kills the group and reaps it
         return Err(WorkerError::Bind(pid));
     }
-    let first = match start {
-        Start::New { brief } => brief.clone(),
-        Start::Resume => RESUME_PROMPT.to_owned(),
-    };
-    Ok((child, first))
+    Ok((child, job.first_message()))
 }
 
 /// Forwards stream-json lines; any output restarts the stall clock. A line longer than
@@ -1879,6 +2201,258 @@ esac
         assert!(w.send("late").is_err());
         let exit = w.wait(Duration::from_secs(20)).unwrap();
         assert_eq!((exit.code, exit.stalled, exit.killed), (0, false, false));
+    }
+
+    // ---- the monitor worker (M5a)
+
+    /// A digest folder `<root>/mon/<name>` (0700), the monitor's cwd.
+    fn digest(fx: &Fx, name: &str) -> PathBuf {
+        let d = fx.root.join("mon").join(name);
+        fs::create_dir_all(&d).unwrap();
+        fs::set_permissions(&d, fs::Permissions::from_mode(0o700)).unwrap();
+        d
+    }
+
+    fn monitor_spec(fx: &Fx, stage: Stage) -> MonitorSpec {
+        MonitorSpec {
+            scan_id: "S1".into(),
+            stage,
+            digest: digest(fx, "S1-scan"),
+            session: SessionId::generate().unwrap(),
+        }
+    }
+
+    const MONITOR_BRIEF: &str = "Scan the digest in your cwd and call report_findings once.";
+
+    #[test]
+    fn a_monitor_gets_the_exact_argv_settings_env_and_cwd_below_the_shim() {
+        let fx = fixture("exit");
+        let spec = monitor_spec(&fx, Stage::Scan);
+        let w = Worker::spawn_monitor(&fx.env, &spec, MONITOR_BRIEF.into()).unwrap();
+        let exit = w.wait(Duration::from_secs(20)).expect("monitor exits");
+        assert_eq!((exit.code, exit.stalled, exit.killed), (3, false, false));
+
+        let copy = team::ensure(&fx.env.state_dir).unwrap();
+        let copy_s = copy.to_str().unwrap();
+        let dig = spec.digest.to_str().unwrap();
+        let id = spec.session.as_str();
+        let run = fx.env.run_dir.display();
+        let me = std::process::id();
+        let want: Vec<String> = [
+            "-p",
+            "--verbose",
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+            "--session-id",
+            id,
+            "--plugin-dir",
+            copy_s,
+            "--agent",
+            "vr-team:monitor",
+            "--mcp-config",
+            &format!("{run}/worker-{me}-{id}.mcp.json"),
+            "--strict-mcp-config",
+            "--settings",
+            &format!("{run}/worker-{me}-{id}.settings.json"),
+            "--setting-sources=",
+            "--permission-prompts",
+            "none",
+            "--permission-mode",
+            "default",
+            "--tools",
+            "Read,Grep,Glob",
+            "--add-dir",
+            copy_s,
+            "--model",
+            "sonnet",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        assert_eq!(lines(&read(&fx, "argv.1")), want);
+        // Below the shim with the monitor's own wall limit (20 min).
+        let mut shim = vec![
+            "--parent".to_owned(),
+            me.to_string(),
+            "--wall-ms".into(),
+            "1200000".into(),
+            "--grace-ms".into(),
+            "300".into(),
+            "--".into(),
+            fx.env.claude.to_str().unwrap().to_owned(),
+        ];
+        shim.extend(want.iter().cloned());
+        assert_eq!(lines(&read(&fx, "shimargs.1")), shim);
+
+        // Settings: the two read scopes and report_findings; every write, shell, web and agent
+        // tool denied by name; the guard learns the session is the monitor.
+        let settings: Value = serde_json::from_str(&read(&fx, "settings.1")).unwrap();
+        assert_eq!(
+            settings,
+            json!({
+                "permissions": {
+                    "allow": [
+                        format!("Read(/{dig}/**)"),
+                        format!("Read(/{copy_s}/**)"),
+                        "mcp__vr-ide-team__report_findings",
+                    ],
+                    "deny": ["Bash", "Edit", "Write", "NotebookEdit", "WebFetch", "WebSearch", "Agent", "Skill"],
+                    "disableBypassPermissionsMode": "disable",
+                },
+                "env": {"AI_DEV_TEAM_WORKER": "monitor"},
+            })
+        );
+        assert!(format!("Read(/{dig}/**)").starts_with("Read(//"));
+        assert_eq!(read(&fx, "settings_mode.1").trim(), "600");
+        let mcp: Value = serde_json::from_str(&read(&fx, "mcp.1")).unwrap();
+        let token = lock(&fx.rec.issued)[0].clone();
+        assert_eq!(
+            mcp["mcpServers"]["vr-ide-team"]["env"],
+            json!({"VR_IDE_TEAM_TOKEN": token})
+        );
+
+        // cwd = the digest folder; no vr-ide variable, no relative PATH entry.
+        assert_eq!(read(&fx, "cwd.1").trim(), dig);
+        assert!(!read(&fx, "env.1").contains(&token));
+        assert!(!read(&fx, "env.1").contains("VR_IDE_"));
+        let first: Value = serde_json::from_str(&read(&fx, "stdin.1")).unwrap();
+        assert_eq!(first["message"]["content"], MONITOR_BRIEF);
+
+        // One token for this stage, bound to the live pid before the brief, then revoked.
+        let pid = w.pid();
+        assert_eq!(
+            *lock(&fx.rec.log),
+            [
+                format!(
+                    "issue {:?}",
+                    Role::Monitor {
+                        scan_id: "S1".into(),
+                        stage: Stage::Scan,
+                    }
+                ),
+                format!("bind {pid} alive=true fed=false token=true"),
+                "revoke token=true".to_owned(),
+            ]
+        );
+        assert!(run_files_left(&fx).is_empty());
+        assert_eq!(w.session_key(), "monitor:S1:scan");
+        assert!(fx.env.dog.tracked().is_empty());
+    }
+
+    #[test]
+    fn the_monitor_model_comes_from_its_stage() {
+        let fx = fixture("exit");
+        assert_eq!(monitor_spec(&fx, Stage::Scan).model().as_str(), "sonnet");
+        assert_eq!(monitor_spec(&fx, Stage::Draft).model().as_str(), "opus");
+        let spec = monitor_spec(&fx, Stage::Draft);
+        let w = Worker::spawn_monitor(&fx.env, &spec, MONITOR_BRIEF.into()).unwrap();
+        w.wait(Duration::from_secs(20)).expect("monitor exits");
+        let argv = lines(&read(&fx, "argv.1"));
+        assert_eq!(argv[argv.len() - 2..], ["--model", "opus"]);
+        assert_eq!(w.session_key(), "monitor:S1:draft");
+    }
+
+    #[test]
+    fn a_silent_monitor_is_stopped_by_group_after_ten_minutes() {
+        let fx = fixture("hang");
+        let spec = monitor_spec(&fx, Stage::Scan);
+        let w = Worker::spawn_monitor(&fx.env, &spec, MONITOR_BRIEF.into()).unwrap();
+        wait_for(&fx.fake.join("sleeper.1"));
+        let sleeper: u32 = read(&fx, "sleeper.1").trim().parse().unwrap();
+        // The worker env's own stall limit (60 s here) does not apply: the monitor's is 10 min.
+        let now = Instant::now();
+        assert!(
+            fx.env
+                .dog
+                .tick(now + Duration::from_secs(9 * 60))
+                .is_empty()
+        );
+        assert_eq!(
+            fx.env.dog.tick(now + Duration::from_secs(10 * 60 + 1)),
+            vec![w.pid()]
+        );
+        let exit = loop {
+            fx.env.dog.tick(now + Duration::from_secs(30 * 60));
+            if let Some(e) = w.wait(Duration::from_millis(100)) {
+                break e;
+            }
+        };
+        assert!(exit.stalled && exit.killed, "{exit:?}");
+        assert!(gone(sleeper), "the forked sleeper died with the group");
+        assert!(run_files_left(&fx).is_empty());
+    }
+
+    #[test]
+    fn monitor_specs_are_validated_before_anything_is_written_or_started() {
+        let fx = fixture("exit");
+        let refused = |env: &WorkerEnv, spec: &MonitorSpec, brief: &str| match Worker::spawn_monitor(
+            env,
+            spec,
+            brief.into(),
+        ) {
+            Err(WorkerError::Invalid(m)) => m,
+            other => panic!("{other:?}"),
+        };
+        let good = monitor_spec(&fx, Stage::Scan);
+        let open = digest(&fx, "open");
+        fs::set_permissions(&open, fs::Permissions::from_mode(0o755)).unwrap();
+        let link = fx.root.join("mon/link");
+        std::os::unix::fs::symlink(&good.digest, &link).unwrap();
+        let glob = digest(&fx, "a*b");
+        let cases = [
+            MonitorSpec {
+                scan_id: "S 1".into(),
+                ..good.clone()
+            },
+            MonitorSpec {
+                scan_id: String::new(),
+                ..good.clone()
+            },
+            MonitorSpec {
+                scan_id: "-S1".into(),
+                ..good.clone()
+            },
+            MonitorSpec {
+                digest: PathBuf::from("mon/S1-scan"),
+                ..good.clone()
+            },
+            MonitorSpec {
+                digest: good.digest.join("../S1-scan"),
+                ..good.clone()
+            },
+            MonitorSpec {
+                digest: fx.root.join("mon/missing"),
+                ..good.clone()
+            },
+            MonitorSpec {
+                digest: open,
+                ..good.clone()
+            },
+            MonitorSpec {
+                digest: link,
+                ..good.clone()
+            },
+            // A glob character would widen the Read rule beyond the folder.
+            MonitorSpec {
+                digest: glob,
+                ..good.clone()
+            },
+        ];
+        for spec in &cases {
+            refused(&fx.env, spec, MONITOR_BRIEF);
+        }
+        refused(&fx.env, &good, " \n");
+        refused(&fx.env, &good, &"x".repeat(MAX_MESSAGE + 1));
+        let rel = WorkerEnv {
+            claude: PathBuf::from("bin/claude"),
+            ..fx.env.clone()
+        };
+        refused(&rel, &good, MONITOR_BRIEF);
+        assert!(lock(&fx.rec.log).is_empty());
+        assert!(!fx.fake.join("count").exists());
+        assert!(run_files_left(&fx).is_empty());
     }
 
     #[test]

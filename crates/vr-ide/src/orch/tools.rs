@@ -52,6 +52,7 @@ use super::lifecycle::{self, Boards, LifecycleError, TaskGit};
 use super::mcp::{CALL_LIMIT, CallCtx, Registry, Role, Tool, ToolResult};
 use super::mcp_proto::{self, ToolSpec};
 use super::merge::{self, GateOutcome, Gates, MergeResult, Prepared, VerdictKind};
+use super::mon_model::Stage;
 use super::sched::{self, Caps, Context, Running};
 use super::store::{self, Access, BoardStore, MAIN_FEATURE, ProcStamp, StoreError};
 use super::stream::{self, LimitSignal, Signal};
@@ -348,12 +349,26 @@ pub fn session_key(ctx: &CallCtx) -> String {
     match &ctx.role {
         Role::Leader => super::mcp::leader_key(ctx.session),
         Role::Worker { task_id, agent, .. } => worker_key(task_id, *agent),
+        Role::Monitor { scan_id, stage } => monitor_key(scan_id, *stage),
     }
 }
 
 /// The budget key of a worker session (see [`session_key`]).
 pub fn worker_key(task_id: &str, agent: Agent) -> String {
     format!("worker:{task_id}:{}", agent.name())
+}
+
+/// The key of a monitor session: `monitor:<scan id>:<stage>`, one per stage token.
+pub fn monitor_key(scan_id: &str, stage: Stage) -> String {
+    format!("monitor:{scan_id}:{}", stage_name(stage))
+}
+
+/// The wire name of a monitor stage (the `stage` argument of `report_findings`).
+pub fn stage_name(stage: Stage) -> &'static str {
+    match stage {
+        Stage::Scan => "scan",
+        Stage::Draft => "draft",
+    }
 }
 
 /// How the UI names the session behind a budget key: `leader` for every leader run.
@@ -1033,9 +1048,10 @@ impl ToolEnv {
     }
 
     /// The cwd of a run: a worker's own worktree only; the leader's repo root (default) or a
-    /// task worktree `<repo>/.claude/worktrees/<id>`.
+    /// task worktree `<repo>/.claude/worktrees/<id>`. The monitor runs nothing.
     fn run_cwd(&self, role: &Role, cwd: Option<&str>) -> Result<PathBuf, String> {
         match role {
+            Role::Monitor { .. } => Err("the monitor runs no commands".into()),
             Role::Worker { worktree, .. } => {
                 let own = lexical(worktree);
                 match cwd {
@@ -3153,6 +3169,8 @@ enum Kind {
     ReportDone,
     ReportVerdict,
     MergeTask,
+    /// The monitor's one tool (P3); its handler arrives with M5b and refuses until then.
+    ReportFindings,
 }
 
 const KINDS: &[Kind] = &[
@@ -3174,7 +3192,13 @@ const KINDS: &[Kind] = &[
     Kind::CommitTask,
     Kind::ReportVerdict,
     Kind::MergeTask,
+    Kind::ReportFindings,
 ];
+
+/// Most findings and proposals one `report_findings` call may carry (M4/M5b check the caps of
+/// their contents).
+const MAX_REPORT_FINDINGS: u64 = 32;
+const MAX_REPORT_PROPOSALS: u64 = 8;
 
 fn id_schema() -> Value {
     json!({"type": "string", "minLength": 1, "maxLength": 16, "description": "row ID, [A-Za-z0-9-]{1,16}"})
@@ -3229,14 +3253,37 @@ impl Kind {
             Kind::AgentSend => "agent_send",
             Kind::WaitAgents => "wait_agents",
             Kind::ReportDone => "report_done",
+            Kind::ReportFindings => "report_findings",
         }
     }
 
+    /// Default-deny (SEC-M3): every kind names the roles that may call it, with no wildcard, so
+    /// a new kind or role is refused until it is listed here.
     fn allowed(self, role: &Role) -> bool {
-        match self {
-            Kind::RunHeavy | Kind::HeavyStatus => true,
-            Kind::AskLeader | Kind::ReportDone => matches!(role, Role::Worker { .. }),
-            _ => *role == Role::Leader,
+        // (leader, worker, monitor)
+        let (leader, worker, monitor) = match self {
+            Kind::BoardList
+            | Kind::BoardAdd
+            | Kind::BoardUpdate
+            | Kind::BoardSetStatus
+            | Kind::NextReady
+            | Kind::AskUser
+            | Kind::StartTask
+            | Kind::CommitTask
+            | Kind::SpawnAgent
+            | Kind::AgentStatus
+            | Kind::AgentSend
+            | Kind::WaitAgents
+            | Kind::ReportVerdict
+            | Kind::MergeTask => (true, false, false),
+            Kind::RunHeavy | Kind::HeavyStatus => (true, true, false),
+            Kind::AskLeader | Kind::ReportDone => (false, true, false),
+            Kind::ReportFindings => (false, false, true),
+        };
+        match role {
+            Role::Leader => leader,
+            Role::Worker { .. } => worker,
+            Role::Monitor { .. } => monitor,
         }
     }
 
@@ -3375,6 +3422,15 @@ impl Kind {
                     "notes": {"type": "string", "maxLength": MAX_NOTES},
                 }}),
             ),
+            Kind::ReportFindings => (
+                "Hands in the result of this monitor stage, once per stage: findings (scan) and rule-change proposals (draft) as data. vr-ide validates and stores them and answers with what it accepted and rejected.",
+                json!({"type": "object", "additionalProperties": false, "required": ["scan_id", "stage"], "properties": {
+                    "scan_id": {"type": "string", "minLength": 1, "maxLength": 32},
+                    "stage": {"type": "string", "enum": [stage_name(Stage::Scan), stage_name(Stage::Draft)]},
+                    "findings": {"type": "array", "maxItems": MAX_REPORT_FINDINGS, "items": {"type": "object"}},
+                    "proposals": {"type": "array", "maxItems": MAX_REPORT_PROPOSALS, "items": {"type": "object"}},
+                }}),
+            ),
         };
         ToolSpec {
             name: self.name().into(),
@@ -3467,6 +3523,10 @@ impl Tool for TeamTool {
                 }
                 other => board(other),
             },
+            // M5b validates and stores the report; until then the stage gets a clear refusal.
+            Kind::ReportFindings => ToolResult::err(
+                "report_findings is not available in this build yet; nothing was stored",
+            ),
         }
     }
 }
@@ -4680,6 +4740,150 @@ mod tests {
                 .contains(".claude/worktrees/W1")
         );
     }
+
+    fn monitor(stage: Stage) -> Role {
+        Role::Monitor {
+            scan_id: "S3".into(),
+            stage,
+        }
+    }
+
+    /// M5a, SEC-M3: Kind::allowed is default-deny per role; the monitor gets report_findings
+    /// and nothing else, run_heavy and heavy_status stay with the leader and the workers.
+    #[test]
+    fn the_monitor_role_may_call_only_report_findings() {
+        let fx = fixture();
+        let (l, w) = (&Role::Leader, &worker(&fx));
+        for stage in [Stage::Scan, Stage::Draft] {
+            let m = &monitor(stage);
+            for &kind in KINDS {
+                assert_eq!(
+                    kind.allowed(m),
+                    kind == Kind::ReportFindings,
+                    "{}",
+                    kind.name()
+                );
+            }
+            // Refused by the handler too, whatever the arguments, before any work is done.
+            for (kind, args) in [
+                (Kind::RunHeavy, json!({"command": "print dir"})),
+                (Kind::HeavyStatus, json!({"handle": "heavy-1"})),
+                (Kind::AskLeader, json!({"question": "q", "wait_ms": 0})),
+                (Kind::AskUser, json!({"question": "q", "wait_ms": 0})),
+                (Kind::ReportDone, json!({"summary": "s"})),
+                (Kind::BoardList, json!({})),
+                (Kind::MergeTask, json!({"id": "T1"})),
+            ] {
+                let text = refused(call(&fx.env, kind, m, args));
+                assert!(text.contains("not available"), "{}: {text}", kind.name());
+            }
+        }
+        assert!(Kind::RunHeavy.allowed(l) && Kind::HeavyStatus.allowed(l));
+        assert!(Kind::RunHeavy.allowed(w) && Kind::HeavyStatus.allowed(w));
+        assert!(!Kind::ReportFindings.allowed(l) && !Kind::ReportFindings.allowed(w));
+        assert!(
+            refused(call(
+                &fx.env,
+                Kind::ReportFindings,
+                l,
+                json!({"scan_id": "S3", "stage": "scan", "findings": [], "proposals": []}),
+            ))
+            .contains("not available")
+        );
+        // Until M5b the monitor's own tool stores nothing and says so.
+        let text = refused(call(
+            &fx.env,
+            Kind::ReportFindings,
+            &monitor(Stage::Scan),
+            json!({"scan_id": "S3", "stage": "scan", "findings": [], "proposals": []}),
+        ));
+        assert!(text.contains("nothing was stored"), "{text}");
+        assert!(
+            refused(call(
+                &fx.env,
+                Kind::ReportFindings,
+                &monitor(Stage::Scan),
+                json!({"scan_id": "S3", "stage": "apply"}),
+            ))
+            .starts_with("invalid:")
+        );
+
+        // Its budget key names the scan and the stage; it has no cwd to run anything in.
+        let key = |role: Role| {
+            session_key(&CallCtx {
+                role,
+                peer_pid: 1,
+                session: 9,
+            })
+        };
+        assert_eq!(key(monitor(Stage::Scan)), "monitor:S3:scan");
+        assert_eq!(key(monitor(Stage::Draft)), "monitor:S3:draft");
+        assert_eq!(monitor_key("S3", Stage::Draft), "monitor:S3:draft");
+        assert!(fx.env.run_cwd(&monitor(Stage::Scan), None).is_err());
+        let wt = fx.repo.join(".claude/worktrees/W1");
+        assert!(fx.env.run_cwd(&monitor(Stage::Scan), wt.to_str()).is_err());
+    }
+
+    /// M5a, SEC-M3 proof: a monitor token's tools/list is exactly report_findings and every
+    /// other tool is refused by the server; leader and worker never see report_findings.
+    #[test]
+    fn a_monitor_session_over_the_socket_sees_only_report_findings() {
+        let fx = fixture();
+        let run = fx._tmp.path().join("run");
+        let s = server(&fx, &run.join("m"));
+        let token = s.issue(monitor(Stage::Scan)).unwrap();
+        assert!(s.bind_root(&token, std::process::id()));
+        let (mut r, mut w) = connect(&s, &token.hex());
+        let list = rpc(&mut r, &mut w, 1, "tools/list", json!({}));
+        assert_eq!(tool_names(&list), ["report_findings"]);
+        for (i, &kind) in KINDS.iter().enumerate() {
+            if kind == Kind::ReportFindings {
+                continue;
+            }
+            let v = rpc(
+                &mut r,
+                &mut w,
+                10 + i as i64,
+                "tools/call",
+                json!({"name": kind.name(), "arguments": {}}),
+            );
+            assert_eq!(
+                v["error"]["code"],
+                mcp_proto::INVALID_PARAMS,
+                "{}: {v}",
+                kind.name()
+            );
+        }
+        let v = rpc(
+            &mut r,
+            &mut w,
+            2,
+            "tools/call",
+            json!({"name": "report_findings", "arguments": {"scan_id": "S3", "stage": "scan", "findings": [], "proposals": []}}),
+        );
+        assert_eq!(v["result"]["isError"], true, "{v}");
+        drop((r, w, s));
+
+        for (name, role) in [("l", Role::Leader), ("w", worker(&fx))] {
+            let s = server(&fx, &run.join(name));
+            let token = s.issue(role).unwrap();
+            assert!(s.bind_root(&token, std::process::id()));
+            let (mut r, mut w) = connect(&s, &token.hex());
+            let list = rpc(&mut r, &mut w, 1, "tools/list", json!({}));
+            let names = tool_names(&list);
+            assert!(!names.iter().any(|n| n == "report_findings"), "{names:?}");
+            assert!(names.iter().any(|n| n == "run_heavy"), "{names:?}");
+            let v = rpc(
+                &mut r,
+                &mut w,
+                2,
+                "tools/call",
+                json!({"name": "report_findings", "arguments": {"scan_id": "S3", "stage": "scan"}}),
+            );
+            assert_eq!(v["error"]["code"], mcp_proto::INVALID_PARAMS, "{v}");
+        }
+    }
+
     /// start_task and commit_task through the tool layer on a temp git repo (P2-8a).
     #[test]
     fn start_and_commit_task_tools_scope_the_commit_and_stay_leader_only() {
