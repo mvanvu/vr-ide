@@ -18,6 +18,7 @@ use std::time::{Duration, SystemTime};
 use ropey::Rope;
 
 use crate::fence;
+use crate::place::LocalPath;
 use crate::safe_replace;
 use crate::text::Buffer;
 use crate::transaction::{Change, Transaction};
@@ -787,6 +788,27 @@ impl Document {
     }
 }
 
+/// Local disk I/O typed by place (SEC-S1): the path must come from `At::local`, so a server
+/// path cannot reach this machine's disk. Same behaviour as the `&Path` functions, which stay
+/// until their callers move over.
+impl Document {
+    pub fn open_local(path: &LocalPath, max_size_highlight: u64) -> Result<Self, DocError> {
+        Self::open(path.as_path(), max_size_highlight)
+    }
+
+    pub fn save_as_local(&mut self, p: &LocalPath) -> Result<Saved, DocError> {
+        self.save_as(p.as_path())
+    }
+
+    pub fn save_as_seen_local(
+        &mut self,
+        p: &LocalPath,
+        seen: &DiskVersion,
+    ) -> Result<Saved, DocError> {
+        self.save_as_seen(p.as_path(), seen)
+    }
+}
+
 /// True for the temp files `save` writes next to the target before renaming them over it.
 pub fn is_save_temp(path: &Path) -> bool {
     path.file_name()
@@ -1036,6 +1058,11 @@ impl DiskVersion {
         Err(DocError::Io(io::Error::other(
             "the file keeps changing on disk; try again",
         )))
+    }
+
+    /// [`DiskVersion::of_path`] for a path proven local.
+    pub fn of_local(path: &LocalPath) -> Result<DiskVersion, DocError> {
+        Self::of_path(path.as_path())
     }
 }
 

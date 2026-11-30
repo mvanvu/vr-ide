@@ -1,10 +1,10 @@
-//! A logged-in SSH session in full screen (FR-25, AC-S3): the session's grid over the whole
-//! window, drawn by the terminal panel's own grid renderer (so it has the panel's colours),
-//! and one status row that vr-ide draws below it.
+//! A terminal tab in full screen: any tab on f11 (Track F, AC-F1) and a logged-in SSH session
+//! (FR-25, AC-S3). The tab's grid covers the whole window, drawn by the terminal panel's own
+//! grid renderer (so it has the panel's colours), and vr-ide draws one status row below it.
 //!
-//! The PTY is sized to the window minus that row, so nothing the remote side prints can reach
-//! it, and its text comes from the validated target only (SEC-S12): it is the one part of the
-//! screen the remote side cannot imitate.
+//! The PTY is sized to the window minus that row, so nothing the program prints can reach it.
+//! For an SSH session its text comes from the validated target only (SEC-S12): it is the one
+//! part of the screen the remote side cannot imitate.
 
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
@@ -53,29 +53,31 @@ pub fn render(frame: &mut Frame, area: Rect, app: &mut App, theme: &Theme) {
     render_status(frame.buffer_mut(), layout.status, app, theme);
 }
 
-/// ` SSH  <target>` and, on the right, the key that gives the editor back.
+/// ` SSH  <target>` for an SSH session, ` TERM  <title>` for any other tab, and on the right
+/// the key that leaves full screen (`f11 exit`).
 fn render_status(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) {
     if area.width == 0 || area.height == 0 {
         return;
     }
     let width = usize::from(area.width);
     buf.set_style(area, theme.status);
-    let badge = " SSH ";
+    let tab = app.terminal.active_tab();
+    let session = tab.and_then(|t| t.ssh.as_ref());
+    let badge = if session.is_some() { " SSH " } else { " TERM " };
     buf.set_stringn(area.x, area.y, badge, width, theme.mode_term);
     let used = Span::raw(badge).width().min(width);
     let room = width - used;
-    let target = app
-        .terminal
-        .active_tab()
-        .and_then(|t| t.ssh.as_ref())
-        .map(|s| s.target.to_string())
-        .unwrap_or_default();
-    // The way back outranks a long target: the target is cut first.
+    let target = match (session, tab) {
+        (Some(s), _) => s.target.to_string(),
+        (None, Some(t)) => t.title().to_string(),
+        (None, None) => String::new(),
+    };
+    // The way out outranks a long title: the title is cut first.
     let hint = format!(
         " {} ",
         app.tf(
-            "terminal.ssh_editor",
-            &[("key", &app.key_hint("terminal.toggle"))],
+            "terminal.full_exit",
+            &[("key", &app.key_hint("terminal.full_screen"))],
         )
     );
     let hint_w = Span::raw(hint.as_str()).width();
