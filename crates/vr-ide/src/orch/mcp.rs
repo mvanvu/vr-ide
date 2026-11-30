@@ -33,6 +33,7 @@ use serde_json::{Value, json};
 use std::os::fd::OwnedFd;
 
 use super::mcp_proto::{self, FrameError, Handler, RpcError, ToolSpec};
+use super::mon_model::Stage;
 use super::peer::{self, Bound, Kind, LiveProcs, Peer, ProcTable, Refusal, Root, Tree};
 use std::collections::HashMap;
 
@@ -282,6 +283,12 @@ pub enum Role {
         worktree: PathBuf,
         agent: Agent,
     },
+    /// The monitor worker of one stage of one scan (P3 M5a, SEC-M1, SEC-M3): bound to its spawned
+    /// process tree like a worker, one token per stage, and allowed only `report_findings`.
+    Monitor {
+        scan_id: String,
+        stage: Stage,
+    },
 }
 
 /// What a tool handler knows about its caller.
@@ -460,7 +467,8 @@ impl Shared {
                 .filter_map(|g| {
                     let kind = match g.role {
                         Role::Leader => Kind::Leader,
-                        Role::Worker { .. } => Kind::Worker,
+                        // The monitor's tree is a spawned child like a worker's (SEC-O5).
+                        Role::Worker { .. } | Role::Monitor { .. } => Kind::Worker,
                     };
                     g.root.map(|root| Bound {
                         key: g.key,
@@ -1160,6 +1168,7 @@ mod tests {
             let who = match &ctx.role {
                 Role::Leader => "leader".to_string(),
                 Role::Worker { task_id, .. } => format!("worker {task_id}"),
+                Role::Monitor { scan_id, stage } => format!("monitor {scan_id} {stage:?}"),
             };
             ToolResult::ok(format!("{who}: {}", args["text"].as_str().unwrap_or("")))
         }
@@ -1563,6 +1572,66 @@ mod tests {
         // Both trees contain this process; the worker binding wins.
         assert!(f.server.bind_root(&leader, me()));
         assert!(f.server.bind_root(&worker, me()));
+        let (_, _, reply) = connect(f.server.socket_path(), &leader.hex());
+        assert_eq!(reply, json!({ AUTH_KEY: "refused" }));
+        assert_eq!(refused_reason(&f.events), Refusal::WrongToken.to_string());
+    }
+
+    fn monitor_role() -> Role {
+        Role::Monitor {
+            scan_id: "S7".into(),
+            stage: Stage::Draft,
+        }
+    }
+
+    /// M5a, SEC-O5: a monitor token works only from the process tree it was bound to, like a
+    /// worker's, and the session it opens carries the monitor role.
+    #[test]
+    fn a_monitor_token_works_only_inside_its_own_process_tree() {
+        let f = start();
+        let token = f.server.issue(monitor_role()).unwrap();
+        assert!(f.server.bind_root(&token, me()));
+        let (mut r, mut w, reply) = connect(f.server.socket_path(), &token.hex());
+        assert_eq!(reply, json!({ AUTH_KEY: "ok" }));
+        assert!(matches!(
+            f.events.recv_timeout(Duration::from_secs(5)).unwrap(),
+            ServerEvent::Connected { role, .. } if role == monitor_role()
+        ));
+        init(&mut r, &mut w);
+        let v = rpc(
+            &mut r,
+            &mut w,
+            1,
+            "tools/call",
+            json!({"name": "echo", "arguments": {"text": "x"}}),
+        );
+        assert_eq!(v["result"]["content"][0]["text"], "monitor S7 Draft: x");
+        // A leader-only tool is neither listed nor callable.
+        let list = rpc(&mut r, &mut w, 2, "tools/list", json!({}));
+        assert!(!list.to_string().contains("merge_task"));
+        drop((r, w, f));
+
+        // Replayed from outside the monitor's tree (its root is a process this test spawned).
+        let f = start();
+        let mut monitor = Command::new("sleep").arg("30").spawn().unwrap();
+        let token = f.server.issue(monitor_role()).unwrap();
+        assert!(f.server.bind_root(&token, monitor.id()));
+        let (_, _, reply) = connect(f.server.socket_path(), &token.hex());
+        monitor.kill().unwrap();
+        monitor.wait().unwrap();
+        assert_eq!(reply, json!({ AUTH_KEY: "refused" }));
+        assert_eq!(refused_reason(&f.events), Refusal::ForeignTree.to_string());
+    }
+
+    /// A leader token replayed from inside a monitor's tree is refused: the monitor binding
+    /// counts as a worker tree.
+    #[test]
+    fn leader_token_from_inside_a_monitor_tree_is_refused() {
+        let f = start();
+        let leader = f.server.issue(Role::Leader).unwrap();
+        let monitor = f.server.issue(monitor_role()).unwrap();
+        assert!(f.server.bind_root(&leader, me()));
+        assert!(f.server.bind_root(&monitor, me()));
         let (_, _, reply) = connect(f.server.socket_path(), &leader.hex());
         assert_eq!(reply, json!({ AUTH_KEY: "refused" }));
         assert_eq!(refused_reason(&f.events), Refusal::WrongToken.to_string());

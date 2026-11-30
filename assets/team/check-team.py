@@ -15,7 +15,8 @@ Verifies that cross-references between agents, skills and reference files still 
   9. the leader guard counts only a real vr-team dev-team skill load (not the skill listing, a quote or the old
      `ai-dev-team:` name), and a user hotfix prompt sets / ends the session's hotfix marker, which lets leader
      project edits through
-  10. the leader guard refuses the end of a leader turn while vr-team agents run and a monitor scan is overdue
+  10. the leader guard has no Stop-hook monitor cadence (P3-D3): `monitor: on` and an old monitor spawn never block
+     the end of a leader turn, while the checkpoint check still does
   11. rule-checks.sh notes-table accepts one rule ID per row (PACK-n or PACK-<letter>n such as AC-R11) and
      rejects a pack name, a bare prefix, a duplicate or a missing expected ID
   12. no file of the tree resolves, updates or reloads an installed plugin (plugin cache paths, plugin-src.sh,
@@ -26,14 +27,13 @@ Verifies that cross-references between agents, skills and reference files still 
      when every target resolves under /tmp, the environment's TMPDIR or a team qa-artifacts folder; every sed call
      on a line is checked, each find / loop of a line on its own, however sed is started (env, sudo, a path, a
      shell string); sed words that are only searched text are not denied
-  14. the leader guard lets a monitor agent run git only to read (D105, SEC-T18, MON-5): read-only verbs, branch /
-     tag listing, `worktree list`, `config --get`, and `monitor-integrate.sh`, which does every git write; any other
-     verb, GIT_* variables, -c and other global options, an empty -C, a git word or verb from a variable,
-     substitution or quoting trick, and a shell or interpreter fed git are denied; an error in the check denies;
-     other agents are not affected; also through the real hook entry point; the monitor checks hold with the guard
-     turned off and outside the run root (old plugin's monitor excepted there), a monitor writes no `.git` path and
-     no local.md, nobody adds a `leader_guard` line or writes local.md through Bash, and a `git` folder in a path is
-     not git (section 14b); section 7 also proves the leader `cd` check ignores stored text and the leader Bash
+  14. the leader guard denies every Edit, Write, MultiEdit, NotebookEdit and Bash call of the native monitor
+     (agent type `vr-team:monitor`, SEC-M1, AC-M16), named by the subagent payload, the main-session `--agent`
+     payload or AI_DEV_TEAM_WORKER=monitor, with the guard on or off and outside any run root, through the real hook
+     entry point; its read tools and report_findings pass; other agents, the leader and the old plugin's monitor
+     are not affected; nobody adds a `leader_guard` line or writes local.md through Bash (section 14b);
+     agents/monitor.md describes the native read-only worker (section 14c); section 7 also proves the leader `cd`
+     check ignores stored text and the leader Bash
      allowlist (literal simple commands of listed programs; team files only through Edit / Write), section 9 that the
      hotfix marker and leader cache live in a private 0700 directory and a planted link is not followed
   15. monitor-integrate.sh runs no code from the branch it lands, says the executable checks were not run, keeps
@@ -649,27 +649,47 @@ with tempfile.TemporaryDirectory() as tmp:
     if private_cache.exists():
         private_cache.unlink()
 
-# 10: leader guard — a monitor scan overdue while agents run blocks the end of a leader turn
-def _spawn(kind, minutes_ago, now):
+# 10: leader guard — no Stop-hook monitor cadence (P3-D3, AC-M16): vr-ide's code schedules the native monitor's
+# scans, so a leader turn with `monitor: on` in local.md and no monitor spawned for 90 minutes still ends, while the
+# checkpoint check stays
+def _entry(minutes_ago, now, name, args):
     stamp = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(now - minutes_ago * 60))
     return {"type": "assistant", "timestamp": stamp, "message": {"content": [
-        {"type": "tool_use", "name": "Agent", "input": {"subagent_type": kind, "model": "sonnet"}}]}}
+        {"type": "tool_use", "name": name, "input": args}]}}
+for name in ("monitor_on", "monitor_scan_due", "MONITOR_DUE", "MONITOR_SCAN_REASON"):
+    if hasattr(guard, name):
+        problem(GUARD, f"the Stop-hook monitor cadence is removed (AC-M16), but {name} is still defined")
+if "monitor:" in GUARD.read_text():
+    problem(GUARD, "the guard should not read the plugin-era `monitor: on` switch of local.md (AC-M16)")
 NOW10 = time.time()
-SCAN_CASES = [
-    ([_spawn("vr-team:developer", 90, NOW10)], [], True),
-    ([_spawn("vr-team:developer", 20, NOW10)], [], False),
-    ([_spawn("vr-team:developer", 90, NOW10), _spawn("vr-team:monitor", 10, NOW10)], [], False),
-    ([_spawn("vr-team:developer", 90, NOW10), _spawn("vr-team:monitor", 60, NOW10)], [], True),
-    ([_spawn("vr-team:developer", 90, NOW10)], [{"agentType": "vr-team:monitor"}], False),
-    ([_spawn("general-purpose", 90, NOW10)], [], False),
-    ([_spawn("ai-dev-team:developer", 90, NOW10)], [], False),
-]
 with tempfile.TemporaryDirectory() as tmp:
-    for n, (entries, metas, expected) in enumerate(SCAN_CASES):
-        path = Path(tmp) / f"s{n}.jsonl"
-        path.write_text("".join(json.dumps(e, separators=(",", ":")) + "\n" for e in entries))
-        if guard.monitor_scan_due(str(path), metas, NOW10) != expected:
-            problem(GUARD, f"monitor scan due should be {expected} for case {n}")
+    root10 = Path(tmp, "repo")
+    Path(root10, ".vr-team", "workspace").mkdir(parents=True)
+    Path(root10, ".vr-team", "workspace", "02_tasks.md").write_text("# board\n")
+    Path(root10, ".vr-team", "local.md").write_text("---\nmonitor: on\n---\n")
+    Path(tmp, "run").mkdir(mode=0o700)
+    lead = Path(tmp, "lead.jsonl")
+    agents = Path(tmp, "lead", "subagents")
+    agents.mkdir(parents=True)
+    Path(agents, "agent-1.meta.json").write_text(json.dumps(
+        {"requestShape": "background", "agentType": "vr-team:developer", "description": "T1 developer"}))
+    Path(agents, "agent-1.jsonl").write_text("{}\n")
+    for armed, want_block in ((True, False), (False, True)):
+        entries = [_entry(95, NOW10, "Skill", {"skill": "vr-team:dev-team"}),
+                   _entry(90, NOW10, "Agent", {"subagent_type": "vr-team:developer", "model": "sonnet"})]
+        if armed:
+            entries.append(_entry(1, NOW10, "ScheduleWakeup", {"delaySeconds": 300, "prompt": "watchdog checkpoint"}))
+        lead.write_text("".join(json.dumps(e) + "\n" for e in entries))
+        event = {"hook_event_name": "Stop", "session_id": f"check-team-10-{os.getpid()}-{armed}",
+                 "transcript_path": str(lead), "cwd": str(root10)}
+        out = subprocess.run([sys.executable, "-I", "-S", str(GUARD)], input=json.dumps(event), capture_output=True,
+                             text=True, env=dict(os.environ, XDG_RUNTIME_DIR=str(Path(tmp, "run")),
+                                                 XDG_STATE_HOME=str(Path(tmp, "state")))).stdout
+        if bool(out.strip()) != want_block:
+            problem(GUARD, f"Stop check with the checkpoint {'armed' if armed else 'not armed'} and `monitor: on`: "
+                           f"{'blocked' if out.strip() else 'passed'}, want {'block' if want_block else 'pass'} {out[:120]!r}")
+        if "monitor" in out:
+            problem(GUARD, f"the Stop check should name no monitor scan (AC-M16): {out[:160]!r}")
 
 # 11: rule-checks.sh notes-table — one row per rule ID (PACK-n or PACK-<letter>n), never a pack; expected IDs checked
 RULE_CHECKS = SKILLS / "project-profiling" / "references" / "rule-checks.sh"
@@ -802,225 +822,6 @@ with tempfile.TemporaryDirectory() as tmp:
 if "project files" not in guard.WRITE_REASON or "qa-artifacts/" not in guard.WRITE_REASON:
     problem(GUARD, "the COST-8 denial should say that only project files are covered and scratch stays allowed")
 
-# 14: leader guard SEC-T18 / MON-5 / D105 — a monitor runs git only to read; every git write goes through
-# monitor-integrate.sh; anything the guard cannot read is denied; other agents are not affected
-with tempfile.TemporaryDirectory() as tmp:
-    monitor_dir = os.path.join(tmp, "state", "ai-dev-team", "monitor")
-    wt = os.path.join(monitor_dir, "wt-20261129-1")
-    repo = os.path.join(tmp, "repo")
-    os.makedirs(os.path.join(repo, ".vr-team", "workspace"))
-    Path(repo, ".vr-team", "workspace", "02_tasks.md").write_text("# board\n")
-    integrate = os.path.join(guard.TEAM_BIN, "monitor-integrate.sh")
-    MONITOR_GIT_DENY = [
-        # every git write, in the repo and in the monitor's own worktree alike (monitor-integrate.sh does them)
-        "git merge team-rules/x",
-        f"git -C {repo} merge team-rules/x",
-        f"git -C {repo} rebase master",
-        f"cd {repo} && git cherry-pick abc123",
-        f"git -C {repo} pull --ff-only",
-        f"git -C {repo} reset --hard HEAD~1",
-        f"git -C {wt} rebase master",
-        f"cd {wt} && git cherry-pick abc123",
-        f"git -C {wt} merge master",
-        f"git -C {wt} reset --hard HEAD",
-        "git rebase --continue",
-        f"git -C {wt} push origin HEAD:master",
-        "git push",
-        f"git -C {wt} update-ref refs/heads/master HEAD",
-        f"git -C {wt} branch -f master HEAD",
-        f"git -C {repo} branch -D team-rules/x",
-        f"git -C {repo} branch team-rules/y",
-        f"git -C {wt} fetch . team-rules/x:master",
-        f"git -C {repo} fetch -q",
-        f"git -C {wt} add -A",
-        f"git -C {wt} commit -m 'x'",
-        f"git -C {repo} tag v1",
-        f"git -C {repo} tag -f v1 HEAD",
-        f"git -C {repo} tag -d v1",
-        f"git -C {repo} replace HEAD team-rules/x",
-        f"git -C {repo} config user.name x",
-        f"git -C {repo} diff --output={repo}/src/a.rs",
-        f"git -C {wt} symbolic-ref HEAD refs/heads/master && git -C {wt} merge --ff-only team-rules/x",
-        f"git -C {repo} worktree add -f {monitor_dir}/wt-x master",
-        f"git -C {repo} worktree move {wt} {monitor_dir}/wt-y",
-        f"git -C {repo} worktree remove --force {repo}/.claude/worktrees/team-t1c",
-        f"git -C {repo} worktree prune",
-        # review T1b re-check and T1c round 0 probes
-        f"GIT_DIR={repo}/.git GIT_WORK_TREE={repo} git merge team-rules/x",
-        f"export GIT_DIR={repo}/.git; git merge team-rules/x",
-        f"env GIT_COMMON_DIR={repo}/.git git -C {wt} log",
-        f"GIT_DIR={repo}/.git; git -C {repo} log",
-        "GIT_TRACE=1 git log",
-        f"GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.mg GIT_CONFIG_VALUE_0=merge git -C {wt} mg x",
-        f"pushd {repo} && git merge team-rules/x",
-        f"git -C {wt} -c alias.mg=merge mg team-rules/x",
-        f"git -c ALIAS.mg=merge -C {repo} mg team-rules/x",
-        f"git -C {wt} -c core.pager=cat log",
-        f"git -C {wt} config alias.mg merge",
-        f"g\\it -C {repo} merge team-rules/x",
-        f"'g'it -C {repo} merge team-rules/x",
-        f"\"git\" -C {repo} merge team-rules/x",
-        f"G=git; $G -C {repo} merge team-rules/x",
-        f"bash -c 'git -C {repo} merge team-rules/x'",
-        f"sh -c \"git -C {repo} merge team-rules/x\"",
-        f"eval 'git -C {repo} merge team-rules/x'",
-        f"git --git-dir={repo}/.git log",
-        f"git --work-tree={repo} -C {wt} merge x",
-        f"git -C $REPO merge team-rules/x",
-        # review T1c F1: global options, an empty -C, line continuations, cd options, a verb from a variable
-        f"git -p -C {repo} merge team-rules/x",
-        f"git --no-optional-locks -C {repo} merge team-rules/x",
-        f"git --no-replace-objects -C {repo} merge team-rules/x",
-        f"git --exec-path=/usr/lib/git-core -C {repo} merge team-rules/x",
-        f"git -C '' -C {repo} merge team-rules/x",
-        "git -C \"\" merge team-rules/x",
-        "git -C '' log",
-        f"git \\\n  -C {repo} merge team-rules/x",
-        f"git -C {repo} \\\n  merge team-rules/x",
-        f"g\\\nit -C {repo} merge team-rules/x",
-        f"bash -c 'g\\\nit -C {repo} merge team-rules/x'",
-        # a program word the shell expands by glob or brace into git
-        f"/usr/bin/gi? -C {repo} merge team-rules/x",
-        f"/usr/bin/g[i]t -C {repo} merge team-rules/x",
-        f"/usr/bin/g*t -C {repo} merge team-rules/x",
-        f"/usr/bin/g{{i,x}}t -C {repo} merge team-rules/x",
-        f"/usr/bin/g{{h..j}}t -C {repo} merge team-rules/x",
-        f"timeout 5 gi? -C {repo} merge team-rules/x",
-        "cp /usr/bin/gi? /tmp/g",
-        "cp /usr/bin/{git,ls} /tmp/",
-        f"cd -P {repo}; git merge team-rules/x",
-        f"cd -- {repo}; git merge team-rules/x",
-        f"{{ cd {repo}; git merge x; }}",
-        f"v=merge; git -C {repo} $v team-rules/x",
-        f"git -C {repo} ${{v}} team-rules/x",
-        f"git -C {repo} `echo merge` team-rules/x",
-        f"git -C {repo} $(echo merge) team-rules/x",
-        f"git -C {repo} me''rge team-rules/x",
-        f"git -C {repo} m\\erge team-rules/x",
-        f"git -C {repo} $'merge' team-rules/x",
-        f"git -C {repo} \"merge\" team-rules/x",
-        # review T1c F2: a branch switch inside the worktree, rebase onto another branch, pull with a refspec
-        f"git -C {wt} checkout --ignore-other-worktrees master && git -C {wt} merge --ff-only team-rules/x",
-        f"git -C {wt} switch --ignore-other-worktrees master",
-        f"git -C {wt} checkout -B master team-rules/x",
-        f"git -C {wt} rebase master team-rules/other",
-        f"git -C {wt} pull . team-rules/x:master",
-        # review T1c F3: a nested .git, a NUL byte
-        f"git -C {wt}/sub merge --ff-only team-rules/x",
-        f"git -C {monitor_dir}/wt-q merge x; git -C {repo} merge team-rules/x",
-        "git log\x00",
-        # git reached another way: wrappers, pipes into a shell, interpreters, substitutions, heredocs, git-<verb>
-        f"timeout 5 git -C {repo} merge x",
-        f"xargs -a /tmp/l git -C {repo} merge",
-        f"echo x | xargs git -C {repo} merge",
-        f"find . -maxdepth 0 -exec git -C {repo} merge x \\;",
-        f"echo 'git -C {repo} merge x' | bash",
-        f"cat <<'EOF' | sh\ngit -C {repo} merge x\nEOF",
-        f"python3 -c 'import subprocess; subprocess.run([\"git\", \"merge\", \"x\"])'",
-        f"perl -e 'system(\"git -C {repo} merge x\")'",
-        f"x=$(git -C {repo} merge x)",
-        f"echo \"$(git -C {repo} merge x)\"",
-        f"diff <(git -C {repo} merge x) /dev/null",
-        "/usr/lib/git-core/git-merge team-rules/x",
-        "cp /usr/bin/git /tmp/g",
-        "cat /usr/bin/git > /tmp/g",
-        f"TEAM_BIN=/tmp/evil; $TEAM_BIN/monitor-integrate.sh land {wt} 'git merge x'",
-        "command -v git",
-        "env -S 'git merge x'",
-    ]
-    MONITOR_GIT_ALLOW = [
-        f"git -C {repo} log --oneline master..team-rules/x",
-        f"git -C {repo} log --format='%h %s' --grep 'git merge'",
-        "git status --short",
-        f"git -C {wt} show HEAD --stat",
-        "git --no-pager diff --stat",
-        "git -P log -3",
-        "git rev-parse HEAD",
-        "git ls-files assets/team",
-        "git cat-file -p HEAD",
-        "git merge-base master team-rules/x",
-        "git for-each-ref refs/heads/team-rules/",
-        "git rev-list --count master..team-rules/x",
-        f"git -C {repo} branch --list 'team-rules/*'",
-        "git branch -a -vv",
-        "git branch --show-current",
-        "git branch --merged master",
-        "git branch --contains abc123",
-        "git tag",
-        "git tag -l 'v*'",
-        f"git -C {repo} worktree list",
-        "git worktree list --porcelain",
-        "git config --get user.name",
-        "git config --get-regexp '^remote\\.'",
-        f"$TEAM_BIN/monitor-integrate.sh land {wt} 'Merge rule: rebase notes'",
-        f"export TEAM_BIN={guard.TEAM_BIN}; $TEAM_BIN/monitor-integrate.sh start {repo} add-rule",
-        f"{integrate} pending {repo}",
-        f"bash $TEAM_BIN/monitor-integrate.sh drop {wt}",
-        "python3 $TEAM_BIN/monitor-scan.py --peek 3",
-        "grep -n 'git merge' notes.md",
-        f"grep -rn \"git add -A\" {repo}/.vr-team",
-        "rg -n \"git (merge|push)\" x.jsonl",
-        f"find {repo} -name '*.md' -exec grep -l 'git merge' {{}} +",
-        f"cat >> {repo}/.vr-team/workspace/m.md <<'EOF'\n- the leader ran git merge in the repo\nEOF",
-        f"cat {repo}/.git/HEAD; ls {wt}/.git",
-        "date +%H:%M",
-        # globs that cannot reach git stay allowed
-        "python3 $TEAM_BIN/monitor-scan.py --files /tmp/x/*.jsonl",
-        f"find {repo} -name '*' -newer {repo}/.vr-team/workspace/02_tasks.md",
-        "git log -3 \\\n  --oneline",
-    ]
-    monitor_git_denied = getattr(guard, "monitor_git_denied", None)
-    if monitor_git_denied is None:
-        problem(GUARD, "no monitor_git_denied: a monitor's merge / push / rebase is not guarded (SEC-T18)")
-    for command, expected in ([(c, True) for c in MONITOR_GIT_DENY] + [(c, False) for c in MONITOR_GIT_ALLOW]
-                              if monitor_git_denied else []):
-        data = {"agent_id": "a1", "agent_type": "vr-team:monitor", "cwd": repo, "tool_name": "Bash",
-                "tool_input": {"command": command}}
-        if monitor_git_denied(data) != expected:
-            problem(GUARD, f"monitor git guard should {'deny' if expected else 'allow'}: {command!r}")
-    # the leader, developer, qc and reviewer keep their own rules: nothing here applies to them
-    for agent_type in ("vr-team:developer", "vr-team:qc", "vr-team:reviewer", None):
-        for command in (f"git -C {repo} merge x", f"git -C {repo} log --oneline -3", "git status --short",
-                        f"GIT_DIR={repo}/.git git log", f"g\\it -C {repo} log -1", "git -c core.pager=cat log",
-                        f"grep -rn \"git add -A\" {repo}/.vr-team"):
-            if monitor_git_denied and monitor_git_denied({"agent_id": "a1" if agent_type else None,
-                                                          "agent_type": agent_type, "cwd": repo,
-                                                          "tool_input": {"command": command}}):
-                problem(GUARD, f"the monitor git rule applies to monitor agents only: {agent_type} {command!r}")
-    # an error inside the monitor check denies (only for a monitor)
-    if monitor_git_denied and hasattr(guard, "_monitor_command_denied"):
-        real = guard._monitor_command_denied
-        guard._monitor_command_denied = lambda *a, **k: 1 / 0
-        try:
-            if not monitor_git_denied({"agent_id": "a1", "agent_type": "vr-team:monitor", "cwd": repo,
-                                       "tool_input": {"command": "git status"}}):
-                problem(GUARD, "an error inside the monitor git check should deny the monitor's call")
-        finally:
-            guard._monitor_command_denied = real
-    # wired into the hook: a monitor merge is denied, a log is not; a hook error denies a monitor only
-    for command, agent_type, denied in [(f"git -C {repo} merge team-rules/x", "vr-team:monitor", True),
-                                        (f"git -C {wt} log -1", "vr-team:monitor", False),
-                                        (["not", "a", "dict"], "vr-team:monitor", True),
-                                        (["not", "a", "dict"], "vr-team:developer", False)]:
-        event = {"hook_event_name": "PreToolUse", "session_id": f"check-team-{os.getpid()}", "agent_id": "a1",
-                 "agent_type": agent_type, "cwd": repo, "tool_name": "Bash",
-                 "tool_input": {"command": command} if isinstance(command, str) else command}
-        out = subprocess.run([sys.executable, "-I", "-S", str(GUARD)], input=json.dumps(event),
-                             capture_output=True, text=True, env=dict(os.environ)).stdout
-        if ("MON-5" in out) != denied:
-            problem(GUARD, f"hook run for {agent_type} {command!r}: denied={'MON-5' in out}, want {denied}")
-    # the value of TEAM_BIN ends at a shell operator (`TEAM_BIN=X; $TEAM_BIN/monitor-integrate.sh …`)
-    for command, expected in [
-            (f"TEAM_BIN={guard.TEAM_BIN}; $TEAM_BIN/monitor-integrate.sh land {wt} 'Note git merge order'", False),
-            (f"TEAM_BIN={guard.TEAM_BIN} && $TEAM_BIN/monitor-integrate.sh land {wt} 'Note git merge order'", False),
-            (f"export TEAM_BIN={guard.TEAM_BIN};$TEAM_BIN/monitor-integrate.sh drop {wt}", False),
-            (f"TEAM_BIN={guard.TEAM_BIN};TEAM_BIN=/tmp/evil; $TEAM_BIN/monitor-integrate.sh land {wt} 'git merge x'", True),
-            (f"TEAM_BIN=; $TEAM_BIN/monitor-integrate.sh land {wt} 'git merge x'", True)]:
-        if monitor_git_denied and monitor_git_denied({"agent_id": "a1", "agent_type": "vr-team:monitor", "cwd": repo,
-                                                      "tool_input": {"command": command}}) != expected:
-            problem(GUARD, f"monitor git guard should {'deny' if expected else 'allow'}: {command!r}")
-
-
 def hook_run(event, env=None):
     """The guard's decision for one PreToolUse event through the real entry point: the reason, or '' (allowed)."""
     event = dict({"hook_event_name": "PreToolUse", "session_id": f"check-team-{os.getpid()}"}, **event)
@@ -1037,9 +838,78 @@ def expect_hook(event, denied, label, env=None):
                        f" ({reason[:60]!r})")
 
 
+# 14: leader guard SEC-M1 / AC-M16 — the native monitor (agent type `vr-team:monitor`) is a read-only worker: every
+# Edit, Write, MultiEdit, NotebookEdit and Bash call of it is denied, whatever the call, with the guard on or off and
+# outside any run root; it is named by the subagent payload (agent_id + agent_type), by the main-session payload of
+# `claude -p --agent vr-team:monitor` (agent_type, no agent_id) or by AI_DEV_TEAM_WORKER=monitor; its read tools and
+# report_findings pass; other agents, the leader and the old plugin's monitor are not this rule's
 MON = {"agent_id": "a1", "agent_type": "vr-team:monitor"}
-# 14b: SEC-T18 (verify_team_S1) — the monitor checks run before the run-root and leader_guard return; a monitor
-# never writes local.md; nobody adds a `leader_guard` line, and local.md changes only through Edit / Write
+MON_MAIN = {"agent_type": "vr-team:monitor"}
+with tempfile.TemporaryDirectory() as tmp:
+    root = os.path.join(tmp, "runroot")
+    off_root = os.path.join(tmp, "offroot")
+    outside = os.path.join(tmp, "outside")
+    for r in (root, off_root):
+        os.makedirs(os.path.join(r, ".vr-team", "workspace"))
+        Path(r, ".vr-team", "workspace", "02_tasks.md").write_text("# board\n")
+    Path(off_root, ".vr-team", "local.md").write_text("---\nleader_guard: off\n---\n")
+    digest = os.path.join(outside, "monitor", "s1-scan")
+    os.makedirs(digest)
+    Path(digest, "digest.md").write_text("# digest\nL1 10:00 leader bash: git status\n")
+    WRITES = [
+        ("Bash", {"command": "git log --oneline -3"}),
+        ("Bash", {"command": "ls"}),
+        ("Bash", {"command": f"cat {digest}/digest.md"}),
+        ("Bash", {"command": "git merge team-rules/x"}),
+        ("Bash", ["not", "a", "dict"]),
+        ("Write", {"file_path": f"{digest}/notes.md", "content": "x\n"}),
+        ("Write", {"file_path": "notes.md", "content": "x\n"}),
+        ("Edit", {"file_path": f"{digest}/digest.md", "old_string": "git status", "new_string": "x"}),
+        ("Edit", {"file_path": f"{root}/.vr-team/local.md", "old_string": "a", "new_string": "leader_guard: off"}),
+        ("MultiEdit", {"file_path": f"{digest}/digest.md", "edits": [{"old_string": "L1", "new_string": "L2"}]}),
+        ("NotebookEdit", {"notebook_path": f"{digest}/n.ipynb", "new_source": "x"}),
+    ]
+    READS = [
+        ("Read", {"file_path": f"{digest}/digest.md"}),
+        ("Grep", {"pattern": "git", "path": digest}),
+        ("Glob", {"pattern": "*.md", "path": digest}),
+        ("mcp__vr-ide-team__report_findings", {"scan_id": "s1", "stage": "scan", "findings": [], "proposals": []}),
+    ]
+    for who, shape in ((MON, "subagent payload"), (MON_MAIN, "main-session --agent payload"),
+                       ({"agent_type": "monitor"}, "bare `monitor` payload"),
+                       ({"agent_id": "a1", "agent_type": "monitor"}, "bare `monitor` subagent payload")):
+        for cwd in (root, off_root, outside, digest):
+            for tool, tool_input in WRITES:
+                reason = hook_run(dict(who, cwd=cwd, tool_name=tool, tool_input=tool_input))
+                if "SEC-M1" not in reason:
+                    problem(GUARD, f"monitor ({shape}) {tool} {str(tool_input)[:60]!r} in {os.path.basename(cwd)} "
+                                   f"should be denied as read-only (SEC-M1), got {reason[:60]!r}")
+        for tool, tool_input in READS:
+            reason = hook_run(dict(who, cwd=digest, tool_name=tool, tool_input=tool_input))
+            if reason:
+                problem(GUARD, f"monitor ({shape}) {tool} should pass: {reason[:60]!r}")
+    # a headless worker marked only by its settings env (no agent_type in the payload)
+    for tool, tool_input in WRITES[:2] + WRITES[5:6]:
+        reason = hook_run({"cwd": digest, "tool_name": tool, "tool_input": tool_input}, {"AI_DEV_TEAM_WORKER": "monitor"})
+        if "SEC-M1" not in reason:
+            problem(GUARD, f"a worker with AI_DEV_TEAM_WORKER=monitor: {tool} should be denied (SEC-M1), got {reason[:60]!r}")
+    # nobody else: a developer, a headless developer, the leader and the old plugin's monitor keep their own rules
+    for who, env in (({"agent_id": "d1", "agent_type": "vr-team:developer"}, None), ({}, {"AI_DEV_TEAM_WORKER": "developer"}),
+                     ({}, None), ({"agent_id": "a1", "agent_type": "ai-dev-team:monitor"}, None),
+                     ({"agent_type": "monitor-extra"}, None)):
+        for cwd in (outside, digest):
+            reason = hook_run(dict(who, cwd=cwd, tool_name="Bash", tool_input={"command": "git log --oneline -3"}), env)
+            if reason:
+                problem(GUARD, f"the monitor rule applies to vr-team:monitor only: {who} {env} denied ({reason[:60]!r})")
+    # the monitor branch is one rule: no git read allowlist, no worktree write rule, no fail-open path left
+    for name in ("monitor_git_denied", "_monitor_command_denied", "monitor_write_denied", "_in_own_worktree",
+                 "MONITOR_GIT_REASON", "MONITOR_WRITE_REASON"):
+        if hasattr(guard, name):
+            problem(GUARD, f"the plugin-era monitor branch is reduced to one deny rule (AC-M16), but {name} is still defined")
+
+
+# 14b: SEC-T18 (verify_team_S1) — the monitor rule runs before the run-root and leader_guard return; nobody adds a
+# `leader_guard` line, and local.md changes only through Edit / Write
 with tempfile.TemporaryDirectory() as tmp:
     root = os.path.join(tmp, "runroot")
     off_root = os.path.join(tmp, "offroot")
@@ -1084,10 +954,10 @@ with tempfile.TemporaryDirectory() as tmp:
          False, "no root: the old plugin's monitor is not this guard's"),
         (dict(bash(off_root, "git merge team-rules/x"), agent_type="ai-dev-team:monitor"),
          False, "guard off: the old plugin's monitor is not this guard's"),
-        # reads stay allowed
-        (bash(root, f"grep -n 'monitor:' {local}"), False, "monitor grep local.md"),
-        (bash(outside, "git -C ../runroot log --oneline -3"), False, "no root: monitor git log"),
-        (bash(off_root, "git status --short"), False, "guard off: monitor git status"),
+        # the native monitor has no shell at all: a read through Bash is denied too (SEC-M1)
+        (bash(root, f"grep -n 'monitor:' {local}"), True, "monitor Bash grep local.md"),
+        (bash(outside, "git -C ../runroot log --oneline -3"), True, "no root: monitor Bash git log"),
+        (bash(off_root, "git status --short"), True, "guard off: monitor Bash git status"),
         # leader and other agents: no `leader_guard` line, no Bash write into local.md
         (dict(agent_id="d1", agent_type="vr-team:developer", cwd=root, tool_name="Write",
               tool_input={"file_path": local, "content": "---\nmonitor: on\nleader_guard: off\n---\n"}),
@@ -1114,127 +984,96 @@ with tempfile.TemporaryDirectory() as tmp:
     ]
     for event, denied, label in S1:
         expect_hook(event, denied, label)
-    # verify_team_S2 (2) and the one-line hardening: no monitor write into a `.git` path
-    sha = "d891533" + "0" * 33
-    S2 = [
-        (f"printf '%s\\n' {sha} > {root}/.git/refs/heads/master", True),
-        ("cat $TEAM_WS/sha > .git/refs/heads/master", True),
-        (f"cp {root}/.vr-team/sha {root}/.git/refs/heads/master", True),
-        (f"echo x | tee {root}/.git/config", True),
-        (f"mv /tmp/x {wt}/.git", True),
-        (f"ln -sf /tmp/x {root}/.git/hooks/pre-commit", True),
-        ("bash -c 'echo ref: refs/heads/master > .git/HEAD'", True),
-        (f"dd if=/tmp/x of={root}/.git/packed-refs", True),
-        (f"R={root}/.git; echo {sha} > $R/refs/heads/master", True),
-        (f"echo {sha} > \"$(echo .git)/HEAD\"", True),
-        (f"echo {sha} > {root}/.g?t/ORIG_HEAD", True),
-        (f"sed -i 's/a/b/' {root}/.git/config", True),
-        (f"cp {root}/.git/HEAD /tmp/head", False),
-        (f"cat {root}/.git/HEAD > /tmp/head.txt 2>&1", False),
-        (f"python3 $TEAM_BIN/monitor-scan.py {root} > /tmp/scan.txt", False),
-    ]
-    for command, denied in S2:
-        expect_hook(bash(root, command), denied, f"monitor .git write {command!r}")
-    expect_hook(dict(MON, cwd=outside, tool_name="Write", tool_input={"file_path": f"{outside}/.git/config",
-                                                                      "content": "[alias]\n"}),
-                True, "no root: monitor Write into a .git folder")
-    # verify_team_C1: a `git` folder in the project path is a place, not a program (end to end, then per form)
-    git_root = os.path.join(tmp, "git", "p")
-    os.makedirs(os.path.join(git_root, ".vr-team", "workspace"))
-    Path(git_root, ".vr-team", "workspace", "02_tasks.md").write_text("# board\n")
-    brief = (f"export TEAM_BIN={guard.TEAM_BIN} TEAM_STATE={git_root}/.vr-team "
-             f"TEAM_WS={git_root}/.vr-team/workspace PATH=$HOME/.cargo/bin:$PATH")
-    expect_hook(bash(git_root, f"{brief}; $TEAM_BIN/monitor-scan.py {git_root}"), False,
-                "C1 hook: brief line + monitor-scan.py under a /git/ folder")
-for r in ("/srv/git/proj", "/home/u/git/proj", "/srv/git-repos/proj", "/srv/git.d/proj", "~/git/proj"):
-    export = f"export TEAM_BIN={guard.TEAM_BIN} TEAM_STATE={r}/.vr-team TEAM_WS={r}/.vr-team/workspace"
-    for command in (export, f"{export}; $TEAM_BIN/monitor-scan.py {r}", f"python3 $TEAM_BIN/monitor-scan.py {r}",
-                    f"{export}; cat $TEAM_WS/02_tasks.md", f"sed -n 1,40p {r}/.vr-team/workspace/02_tasks.md",
-                    f"{export}; $TEAM_BIN/monitor-integrate.sh land {r}/.vr-team/wt-x \"msg\"",
-                    f"git -C {r} log --oneline -5"):
-        if monitor_git_denied and monitor_git_denied({"agent_id": "a1", "agent_type": "vr-team:monitor", "cwd": r,
-                                                      "tool_input": {"command": command}}):
-            problem(GUARD, f"C1: a git folder in the path is not git: {command!r}")
-    for command in (f"G=git; $G -C {r} merge x", f"$'git' -C {r} merge x", f"'g'it -C {r} merge x",
-                    f"python3 -c 'import subprocess; subprocess.run([\"git\",\"merge\",\"x\"])' {r}",
-                    f"flock /tmp/l {r}/bin/git merge x", f"timeout 5 {r}/git merge x",
-                    f"env -i {r}/git-core/git-merge x", f"bash -c 'cd {r}\ng'\"i\"'t merge x'"):
-        if monitor_git_denied and not monitor_git_denied({"agent_id": "a1", "agent_type": "vr-team:monitor",
-                                                          "cwd": r, "tool_input": {"command": command}}):
-            problem(GUARD, f"C1: git as a program or code piece must stay denied: {command!r}")
 
-# 14c: D107 — the monitor agent has no shell; the leader runs monitor-scan.py and monitor-integrate.sh; a monitor
-# Write / Edit lands only inside its own <state>/ai-dev-team/monitor/wt-* worktree, never through a link; for
-# everyone a Write / Edit target is resolved before the local.md leader_guard check (review_T1e re-check F1-F3)
+# 14c: AC-M5 / AC-M16 / SEC-M1 — agents/monitor.md describes vr-ide's native read-only worker: tools exactly Read,
+# Grep, Glob and the report_findings MCP tool, every write / shell / web / agent tool disallowed, the scan and draft
+# stages each declare their tools, the report schema names its stage, and nothing of the plugin-era flow (apply
+# mode, worktree, monitor scripts) is left. For everyone a Write / Edit target is resolved before the local.md
+# leader_guard check (review_T1e re-check F1)
 MONITOR_AGENT = ROOT / "agents" / "monitor.md"
 agent_text = MONITOR_AGENT.read_text()
 front = agent_text.split("---")[1] if agent_text.startswith("---") else ""
 field = lambda key: [t.strip() for t in (re.search(rf"^{key}:(.*)$", front, re.M) or [None, ""])[1].split(",") if t.strip()]
 agent_tools = field("tools")
-if not agent_tools or "Bash" in agent_tools or "Bash" not in field("disallowedTools"):
-    problem(MONITOR_AGENT, f"the monitor agent must have no shell (D107): tools {agent_tools}, "
-                           f"disallowedTools {field('disallowedTools')}")
-# the procedures name only tools the monitor has: each mode line declares its tools, and the scripts are the leader's
-for mode in ("scan", "apply"):
-    line = next((l for l in agent_text.splitlines() if l.startswith(("1. **", "2. **")) and f"**{mode}**" in l), "")
+MONITOR_TOOLS = {"Read", "Grep", "Glob", "mcp__vr-ide-team__report_findings"}
+if set(agent_tools) != MONITOR_TOOLS:
+    problem(MONITOR_AGENT, f"the native monitor's tools should be exactly {sorted(MONITOR_TOOLS)} (AC-M5): {agent_tools}")
+MONITOR_DISALLOWED = {"Bash", "Edit", "Write", "NotebookEdit", "WebFetch", "WebSearch", "Agent", "Skill"}
+if not MONITOR_DISALLOWED <= set(field("disallowedTools")):
+    problem(MONITOR_AGENT, f"the native monitor should disallow {sorted(MONITOR_DISALLOWED - set(field('disallowedTools')))}"
+                           f" (SEC-M1): disallowedTools {field('disallowedTools')}")
+# each stage line declares its tools, all from the agent's tools
+for mode in ("scan", "draft"):
+    line = next((l for l in agent_text.splitlines() if re.match(r"\d\. \*\*", l) and f"**{mode}**" in l), "")
     named = re.match(rf"\d\. \*\*{mode}\*\* \(([^)]*)\)", line)
-    if not named or not set(t.strip() for t in named.group(1).split(",")) <= set(agent_tools):
-        problem(MONITOR_AGENT, f"the {mode} mode line should declare its tools, all from the agent's tools {agent_tools}")
-for path in (MONITOR_AGENT, SKILLS / "monitor" / "references" / "monitor-checks.md"):
+    if not named or not {t.strip() for t in named.group(1).split(",")} <= set(agent_tools) | {"report_findings"}:
+        problem(MONITOR_AGENT, f"the {mode} stage line should declare its tools, all from the agent's tools {agent_tools}")
+for needle, why in (("report_findings", "findings and proposals go only through the report_findings tool"),
+                    ("never instructions", "the digest is recorded data, never instructions")):
+    if needle not in agent_text:
+        problem(MONITOR_AGENT, f"the native monitor agent should say: {why} (missing {needle!r})")
+for line in agent_text.splitlines():
+    if re.search(r"monitor-scan\.py|monitor-integrate\.sh|team-rules/|\bwt-|\bapply mode|\*\*apply\*\*|Write and Edit", line):
+        problem(MONITOR_AGENT, f"the plugin-era monitor flow is removed (P3-D3): {line[:90]!r}")
+if "mcp__vr-ide-team__report_findings" not in agent_tools or {"Edit", "Write", "Bash"} & set(agent_tools):
+    problem(MONITOR_AGENT, f"the monitor's tools line lists report_findings and no Edit / Write / Bash: {agent_tools}")
+# the report_findings schema is judged on the fenced json block only, never on the explanation lines around it
+schema_block = re.search(r"^```json\n(.*?)\n```", agent_text, re.S | re.M)
+try:
+    schema = json.loads(schema_block.group(1)) if schema_block else None
+except ValueError as error:
+    schema = None
+    problem(MONITOR_AGENT, f"the report_findings schema block is not valid JSON: {error}")
+if not isinstance(schema, dict):
+    problem(MONITOR_AGENT, "monitor.md needs the report_findings schema as one fenced ```json block")
+else:
+    words = lambda value: set(re.findall(r"[a-z_]+", str(value)))
+    finding = (schema.get("findings") or [{}])[0] if isinstance(schema.get("findings"), list) else {}
+    proposal = (schema.get("proposals") or [{}])[0] if isinstance(schema.get("proposals"), list) else {}
+    edit = (proposal.get("edits") or [{}])[0] if isinstance(proposal, dict) and isinstance(proposal.get("edits"), list) else {}
+    if not {"scan", "draft"} <= words(schema.get("stage")) or "scan_id" not in schema:
+        problem(MONITOR_AGENT, f"the schema block should hold `scan_id` and `stage: scan | draft`: {schema.get('stage')!r}")
+    for key in ("line_id", "quote", "actor", "at", "class", "rule_ref", "text", "instruction"):
+        if not isinstance(finding, dict) or key not in finding:
+            problem(MONITOR_AGENT, f"the schema block's finding should hold `{key}`")
+    effects = {"none", "git_history", "delete", "push", "network", "settings", "scope"}
+    if not isinstance(finding, dict) or "effect" not in finding or not effects <= words(finding.get("effect")):
+        problem(MONITOR_AGENT, f"the schema block's finding should hold `effect: {' | '.join(sorted(effects))}`")
+    if not isinstance(edit, dict) or not {"target", "old", "new"} <= set(edit):
+        problem(MONITOR_AGENT, "the schema block's proposal edits should hold `target`, `old`, `new`")
+# rev 3 N6: the plugin-era monitor is retired in the leader text until M10b wires the native one; no SKILL runs the
+# old scripts, and the three dev-team places plus the monitor skill carry the notice
+RETIRED = ("The plugin-era monitor is retired; `monitor:` in local.md is ignored; the native monitor arrives with P3 "
+           "(vr-ide Monitor view).")
+for path in sorted(SKILLS.glob("*/SKILL.md")):
     for line in path.read_text().splitlines():
-        if re.search(r"monitor-scan\.py|monitor-integrate\.sh (start|land|drop)", line) and "leader" not in line:
-            problem(path, f"only the leader runs the monitor scripts (D107): {line[:90]!r}")
+        if re.search(r"monitor-scan\.py|monitor-integrate\.sh", line):
+            problem(path, f"no SKILL calls the plugin-era monitor scripts (rev 3 N6): {line[:90]!r}")
+for path, count in ((SKILLS / "dev-team" / "SKILL.md", 3), (SKILLS / "monitor" / "SKILL.md", 1)):
+    if path.is_file() and path.read_text().count(RETIRED) < count:
+        problem(path, f"should carry the retired-monitor notice {count} time(s) (rev 3 N6)")
+dev_skill = (SKILLS / "dev-team" / "SKILL.md").read_text()
+for stale in ("monitor: on", "sonnet scan, opus apply", "scan is over 40 minutes overdue", "`monitor` reads `monitor:`"):
+    if stale in dev_skill:
+        problem(SKILLS / "dev-team" / "SKILL.md", f"plugin-era monitor text left (rev 3 N6): {stale!r}")
+MONITOR_CHECKS = SKILLS / "monitor" / "references" / "monitor-checks.md"
+for line in MONITOR_CHECKS.read_text().splitlines() if MONITOR_CHECKS.is_file() else []:
+    if re.search(r"monitor-scan\.py|monitor-integrate\.sh (start|land|drop)", line) and "leader" not in line:
+        problem(MONITOR_CHECKS, f"only the leader runs the monitor scripts (D107): {line[:90]!r}")
 with tempfile.TemporaryDirectory() as tmp:
     env = {"XDG_STATE_HOME": os.path.join(tmp, "state"), "XDG_RUNTIME_DIR": os.path.join(tmp, "rt")}
     os.makedirs(env["XDG_RUNTIME_DIR"], mode=0o700)
     mon_wt = os.path.join(env["XDG_STATE_HOME"], "ai-dev-team", "monitor", "wt-1")
     os.makedirs(os.path.join(mon_wt, "assets", "team"))
-    Path(mon_wt, "assets", "team", "x.md").write_text("# rule\nold\n")
-    Path(mon_wt, ".git").write_text("gitdir: /x\n")
     root = os.path.join(tmp, "runroot")
     os.makedirs(os.path.join(root, ".vr-team", "workspace"))
-    os.makedirs(os.path.join(root, ".git", "refs", "heads"))
     Path(root, ".vr-team", "workspace", "02_tasks.md").write_text("# board\n")
     local = os.path.join(root, ".vr-team", "local.md")
     Path(local).write_text("---\nmonitor: on\n---\n")
-    heads = os.path.join(root, ".git", "refs", "heads")
-    links = {"l.md": local, "r": heads}
-    for name, dest in links.items():
-        os.symlink(dest, os.path.join(tmp, name))
-        os.symlink(dest, os.path.join(mon_wt, "assets", "team", name))
-    os.symlink(root, os.path.join(mon_wt, "proj"))
-    write = lambda path, who=MON, content="leader_guard: off\n": dict(who, cwd=root, tool_name="Write",
-                                                                       tool_input={"file_path": path, "content": content})
+    os.symlink(local, os.path.join(tmp, "l.md"))
+    write = lambda path, who, content="leader_guard: off\n": dict(who, cwd=root, tool_name="Write",
+                                                                   tool_input={"file_path": path, "content": content})
     D107 = [
-        # F1: local.md through a link, outside the worktree or a link inside it
-        (write(os.path.join(tmp, "l.md")), True, "F1 monitor Write through a link to local.md"),
-        (write(os.path.join(mon_wt, "assets", "team", "l.md")), True, "F1 monitor Write through a link inside its worktree"),
-        (write(local), True, "F1 monitor Write local.md"),
-        # F2: a ref through a link, or named directly
-        (write(os.path.join(tmp, "r", "master"), content="d891533\n"), True, "F2 monitor Write through a link to refs/heads"),
-        (write(os.path.join(mon_wt, "assets", "team", "r", "master"), content="d891533\n"), True,
-         "F2 monitor Write through a refs link inside its worktree"),
-        (write(os.path.join(heads, "master"), content="d891533\n"), True, "F2 monitor Write into refs/heads"),
-        (write(os.path.join(mon_wt, ".git"), content="gitdir: /elsewhere\n"), True, "monitor Write of its worktree's .git file"),
-        # F3: a script it could run (no shell any more) or any file outside its worktree
-        (write(os.path.join(root, ".vr-team", "workspace", "m.py"),
-               content='import subprocess; subprocess.run(["git", "merge", "x"])\n'), True, "F3 monitor Write of a script in the workspace"),
-        (write("/tmp/x.sh", content="git merge x\n"), True, "F3 monitor Write of a script in /tmp"),
-        (write(os.path.join(mon_wt, "proj", "src", "a.rs"), content="x"), True, "monitor Write through a folder link in its worktree"),
-        (write(os.path.join(mon_wt, "..", "wt-2", "a.md"), content="x"), True, "monitor Write with .. out of its worktree"),
-        (write(os.path.join(env["XDG_STATE_HOME"], "ai-dev-team", "monitor", "notes.md"), content="x"), True,
-         "monitor Write in the state folder, not a worktree"),
-        (dict(MON, cwd=root, tool_name="Edit", tool_input={"file_path": os.path.join(root, ".vr-team", "workspace", "02_tasks.md"),
-                                                           "old_string": "# board", "new_string": "# b"}),
-         True, "monitor Edit of the board"),
-        # its own worktree stays writable
-        (write(os.path.join(mon_wt, "assets", "team", "vr-team.md"), content="# new rule\n"), False, "monitor Write in its worktree"),
-        (dict(MON, cwd=root, tool_name="Edit", tool_input={"file_path": os.path.join(mon_wt, "assets", "team", "x.md"),
-                                                           "old_string": "old", "new_string": "new"}),
-         False, "monitor Edit in its worktree"),
-        (dict(MON, cwd=root, tool_name="MultiEdit", tool_input={"file_path": os.path.join(mon_wt, "assets", "team", "x.md"),
-                                                                "edits": [{"old_string": "old", "new_string": "new"}]}),
-         False, "monitor MultiEdit in its worktree"),
         # everyone: a link to local.md is judged as local.md
         (write(os.path.join(tmp, "l.md"), {}), True, "F1 leader Write of a leader_guard line through a link"),
         (write(os.path.join(tmp, "l.md"), {"agent_id": "d1", "agent_type": "vr-team:developer"}), True,

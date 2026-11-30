@@ -84,6 +84,7 @@ already = "Interface language is already {name}"
 # Command titles (palette), by command name; kept equal to the title in the command table.
 [cmd]
 "ai.changes" = "AI: Show Changes"
+"ai.clear_context" = "AI: Clear Context Now"
 "ai.close" = "AI: Close Session"
 "ai.grow" = "AI: Increase Panel Width"
 "ai.keep" = "AI: Keep Change"
@@ -711,6 +712,7 @@ f_ai_team = "The AI team"
 f_command = "This command"
 f_team_board = "The team board"
 f_team_agent = "The team agent view"
+f_ai_clear = "Clearing an AI session's context"
 
 [window]
 font_missing = "settings: font_family {family} is not installed; using the system monospace font at {size} pt"
@@ -823,6 +825,24 @@ queued = "{what}: waits for the earlier server call on this file"
 wait_all_limited = "all {tool} accounts are limited — continuing at {when} on {account}"
 wait_none_free = "no other {tool} account is free — continuing at {when} on {account}"
 wait_after_switch = "continuing at {when} on {account}"
+
+[auto_clear]
+done = "{who}: context cleared and resumed"
+asked = "{who}: {left}% context left; asked the session to write its hand-off"
+no_handoff = "{who}: no hand-off written within {minutes} minutes; the context was not cleared"
+write_failed = "{who}: could not type into the session; the context was not cleared"
+not_own_file = "{who}: the hand-off is not a plain file of yours; it was removed and not used"
+too_big = "{who}: the hand-off is over {max} bytes; it was removed and not used"
+not_ready = "{who}: claude's input box did not come back after /clear; the resume line was not typed"
+cmd_none = "No AI session to clear"
+cmd_remote = "{who}: a session of an SSH workspace is not cleared from here"
+cmd_not_claude = "{who}: only a claude session can be cleared"
+cmd_exited = "{who}: the session has exited"
+cmd_busy = "{who}: a clear or an account switch of this session is under way"
+cmd_workers = "{who}: the team still has workers running; clear it once they are done"
+cmd_viewer = "{who}: another vr-ide runs this team; clear it there"
+cmd_not_ready = "{who}: claude is not at its input box; try again once it is"
+cmd_draft = "{who}: the input box holds text you have not sent; send or clear it first"
 
 [rconnect]
 title = "SSH: {target}"

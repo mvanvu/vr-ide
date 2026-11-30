@@ -77,6 +77,8 @@ const KEYSET_V2: &[(&str, &str, &str)] = &[
     ("global", "f6", "ai.changes"),
     ("global", "f5", "ai.keep"),
     ("global", "shift+f5", "ai.revert"),
+    // HU-0: clear the active claude session's context now.
+    ("global", "shift+f6", "ai.clear_context"),
     ("global", "ctrl+f11", "team.import_board"),
     ("global", "ctrl+f1", "remote.connect"),
     ("ai", "ctrl+f8", "ai.grow"),
@@ -175,6 +177,7 @@ const KNOWN: &[&str] = &[
     "ai.changes",
     "ai.keep",
     "ai.revert",
+    "ai.clear_context",
     "team.import_board",
     "remote.connect",
 ];
@@ -343,6 +346,7 @@ fn defaults_load_without_user_file() {
                 ("shift+f7", "ai.prev"),
                 ("f12", "ai.toggle"),
                 ("ctrl+f12", "ai.new"),
+                ("shift+f6", "ai.clear_context"),
                 ("ctrl+`", "terminal.toggle"),
             ]
             .iter()
@@ -860,6 +864,7 @@ fn ai_context_keeps_only_its_table() {
         ("ctrl+f12", "ai.new"),
         ("ctrl+f8", "ai.grow"),
         ("ctrl+f9", "ai.shrink"),
+        ("shift+f6", "ai.clear_context"),
         ("ctrl+`", "terminal.toggle"),
     ] {
         assert_eq!(km.command_for_in(Context::Ai, &chord(k)), Some(cmd), "{k}");
@@ -951,6 +956,30 @@ fn ai_auto_switch_defaults_and_override() {
     let (s, w) = Settings::load(Some(&path));
     assert!(w.is_empty(), "{w:?}");
     assert_eq!(s.ai_auto_switch_prompt, ok);
+}
+
+#[test]
+fn ai_auto_clear_defaults_and_range() {
+    let (s, w) = Settings::load(None);
+    assert!(w.is_empty(), "{w:?}");
+    assert!(s.ai_auto_clear);
+    assert_eq!(s.ai_auto_clear_context_left, 15);
+
+    let (_d, path) = write_user("ai_auto_clear = false\nai_auto_clear_context_left = 0\n");
+    let (s, w) = Settings::load(Some(&path));
+    assert!(w.is_empty(), "{w:?}");
+    assert!(!s.ai_auto_clear);
+    assert_eq!(s.ai_auto_clear_context_left, 0);
+
+    for bad in ["51", "-1", "\"10\""] {
+        let (_d, path) = write_user(&format!("ai_auto_clear_context_left = {bad}\n"));
+        let (s, w) = Settings::load(Some(&path));
+        assert_eq!(s.ai_auto_clear_context_left, 15, "{bad}");
+        assert!(
+            matches!(w.as_slice(), [ConfigWarning::InvalidValue { key, .. }] if key == "ai_auto_clear_context_left"),
+            "{bad}: {w:?}"
+        );
+    }
 }
 
 #[test]

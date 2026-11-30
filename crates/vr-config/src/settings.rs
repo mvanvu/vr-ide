@@ -107,6 +107,12 @@ pub struct Settings {
     pub ai_auto_switch: bool,
     /// One line typed into the resumed session after an automatic switch, 1..=200 characters.
     pub ai_auto_switch_prompt: String,
+    /// Clear a local claude session's context at a clean stop point and resume it with the
+    /// hand-off line it wrote to `$VR_IDE_HANDOFF` (HU-0).
+    pub ai_auto_clear: bool,
+    /// At or under this percent of context left (claude's own indicator), an idle session is
+    /// asked to write its hand-off; 0..=50, 0 never asks.
+    pub ai_auto_clear_context_left: u8,
     /// Font family of the window frontend; empty = the system monospace font. One line, at most
     /// 100 characters.
     pub font_family: String,
@@ -534,6 +540,9 @@ fn parse(table: toml::Table) -> Result<Settings, String> {
     let prompt = &s.ai_auto_switch_prompt;
     if prompt.is_empty() || prompt.chars().count() > 200 || prompt.chars().any(char::is_control) {
         return Err("ai_auto_switch_prompt must be one line of 1 to 200 characters".into());
+    }
+    if s.ai_auto_clear_context_left > 50 {
+        return Err("ai_auto_clear_context_left must be between 0 and 50".into());
     }
     let family = &s.font_family;
     if family.chars().count() > 100 || family.chars().any(char::is_control) {
