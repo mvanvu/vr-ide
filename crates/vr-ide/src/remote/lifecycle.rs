@@ -676,6 +676,29 @@ pub fn disconnect_now(app: &mut App) {
     }
 }
 
+/// Closes SSH place `id`, asking first when something of it is still open (plan ssh-ws §2
+/// Close). Until S10b this is the old remote window's disconnect for the place it maps onto;
+/// any other id names no place of this window and is told so.
+pub fn close_place_asking(app: &mut App, id: crate::places::PlaceId) {
+    if id.is_local() || id != app.window_place() {
+        let text = app.t("rleave.not_remote").to_string();
+        app.warn(text);
+        return;
+    }
+    disconnect(app);
+}
+
+/// Reconnects SSH place `id` (plan ssh-ws §2 Drop: click or Enter on a dropped place). Until
+/// S10b this is `remote.retry` of the old remote window for the place it maps onto.
+pub fn reconnect_place(app: &mut App, id: crate::places::PlaceId) {
+    if id.is_local() || id != app.window_place() {
+        let text = app.t("rleave.not_remote").to_string();
+        app.warn(text);
+        return;
+    }
+    retry(app);
+}
+
 /// Server folders the window no longer has as roots (a D31 add cancelled or replaced, a
 /// removed folder, a `/ws open` that replaced them or was cancelled) are closed on the helper,
 /// off the UI thread (rider of R28e). A path that is still a root (or a local window) is kept.
