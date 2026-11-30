@@ -234,6 +234,24 @@ fn cleanup_until_removed(
     }
 }
 
+/// Runs `f` until it returns `Some` or `secs` went by. A lock that another test thread's forked
+/// child still holds a copy of (until its exec) frees within a moment, so a test that expects a
+/// free lock waits on that condition instead of assuming it at once. The hung-scan test passes
+/// 5 s, below the scan's own 10 s hold, so a lock kept by the scan thread still fails it.
+fn wait_for<T>(what: &str, secs: u64, mut f: impl FnMut() -> Option<T>) -> T {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    loop {
+        if let Some(v) = f() {
+            return v;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{what}: not met in {secs} s"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
 const OLD: &str = "0123456789abcdef";
 const OTHER: &str = "fedcba9876543210";
 const NEWEST: &str = "00000000000000aa";
@@ -516,12 +534,14 @@ fn team_cleanup_gives_up_a_hung_scan_and_frees_the_lock() {
     // both get it at once.
     assert!(ended.try_recv().is_err(), "the scan is still stuck");
     let probe = lock_fd(s.path());
-    rustix::fs::flock(&probe, rustix::fs::FlockOperation::NonBlockingLockExclusive).unwrap();
+    wait_for("exclusive lock free", 5, || {
+        rustix::fs::flock(&probe, rustix::fs::FlockOperation::NonBlockingLockExclusive).ok()
+    });
     drop(probe);
     seam::set_lock_wait(Some(std::time::Duration::from_millis(30)));
-    let launched = launch(s.path());
+    let launched = wait_for("launch not Busy", 5, || launch(s.path()).ok());
     seam::set_lock_wait(None);
-    drop(launched.expect("launch is not Busy"));
+    drop(launched);
     // Its late answer changes nothing.
     release.send(()).unwrap();
     ended
@@ -542,7 +562,9 @@ fn team_launch_reports_busy_while_cleanup_holds_the_lock() {
     assert_eq!(err, TeamError::Busy);
     assert!(!err.to_string().is_empty());
     drop(held);
-    assert!(launch(s.path()).is_ok());
+    drop(wait_for("launch after cleanup", 20, || {
+        launch(s.path()).ok()
+    }));
 }
 
 #[test]
