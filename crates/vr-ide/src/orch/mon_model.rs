@@ -215,7 +215,7 @@ pub enum Destination {
 /// One exact-once replacement in one target file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Edit {
-    /// Path beneath `assets/team/vr-team/`.
+    /// Path beneath the ai-dev-team plugin root (`skills/…`, `agents/…`).
     pub target: String,
     pub old: String,
     pub new: String,

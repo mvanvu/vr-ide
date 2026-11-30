@@ -2,8 +2,9 @@
 //!
 //! Every named account's history entry (`projects` for claude, `sessions` for codex) becomes a
 //! symlink to the default account's history folder, so `/resume` and a switch between accounts
-//! see one history; logins stay per account. This is the only code that looks inside an account
-//! folder, and only at that one entry: absent → linked; already linked there → kept; a real
+//! see one history; logins stay per account. Besides the read-only plugin scan of
+//! `ai::plugin_installs`, this is the only code that looks inside an account folder, and only at
+//! that one entry: absent → linked; already linked there → kept; a real
 //! folder → its content is moved into the shared folder (once, under the account's exclusive
 //! lock, fd-based, never replacing a file) and the emptied folder becomes the link; anything else
 //! (a link elsewhere, a file, a clash, a link inside) leaves everything as found and the account
@@ -134,6 +135,11 @@ pub fn configure(
     codex_home: Option<&OsStr>,
 ) {
     panel.history_dirs = dirs(state, home, claude_config_dir, codex_home);
+    // The value `shared_dir` takes for the default account (absolute, not a stray one).
+    panel.claude_config_env = home.is_some()
+        && claude_config_dir.is_some_and(|v| {
+            Path::new(v).is_absolute() && !points_into_accounts(state, Path::new(v))
+        });
     panel
         .changes_excluded
         .extend(panel.history_dirs.values().cloned());

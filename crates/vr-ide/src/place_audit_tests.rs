@@ -106,10 +106,9 @@ const LOCAL_STATE: &[&str] = &[
     // session has no capture), refused as `ai.changes` / `ai.keep` / `ai.revert` (LocalOnly);
     // runtime check: the remote AI start in tests/remote_guard.rs leaves `changes` empty.
     "ai/changes.rs",
-    // The team copy under `<state>/team` (fd-based, its own root checks, SEC-T1/T2) and the
-    // build-time walk of `assets/team` (compiled into build.rs and tests only).
+    // The team folder `<state>/team`: root checks, lock and old-copy cleanup (fd-based,
+    // SEC-T1/T2).
     "ai/team.rs",
-    "ai/team_manifest.rs",
     // P4-1: the ai-dev-team clone and snapshots under `<state>/team` (fd-based, the same root
     // checks as ai/team.rs); used only for local-place Claude sessions (D119-3, P4-2a).
     "ai/plugin_src.rs",
@@ -117,6 +116,11 @@ const LOCAL_STATE: &[&str] = &[
     // the test-only fixture origin next to a test's state folder.
     "ai/run_record.rs",
     "ai/plugin_fixture.rs",
+    // P4-2c (D118-6): a read-only look at a local claude account's `settings.json` and
+    // `plugins/installed_plugins.json` (`<state>/accounts/<n>` or the default config folder).
+    // `for_session` returns first in a remote window and for a start without the snapshot;
+    // runtime check: remote_ai_tests' `remote_ai_sessions_scan_no_local_plugin_installs`.
+    "ai/plugin_installs.rs",
     // HU-0: the hand-off files under `<state>/ai/handoff` (0700, owner-checked, opened without
     // following links). `tick` returns first in a remote window, the place table refuses
     // `ai.clear_context` there, and a server session gets no hand-off path.

@@ -19,6 +19,12 @@ use crate::app::App;
 use crate::orch::mcp::{TOKEN_ENV, Token};
 use crate::orch::runtime::{Paths, Role, Runtime};
 
+/// How long a team start (Start Team, a switch of a team tab) may take before it answers: its
+/// check waits up to [`super::FIRST_WAIT`] for the plugin's first clone, then starts claude like
+/// every other start here ([`WAIT`]). A shorter wait fails on a loaded machine while the start
+/// is still within its own limit.
+const START_WAIT: Duration = super::FIRST_WAIT.saturating_add(WAIT);
+
 /// Logs one `START|<argv>|native=<v>|token=<v>` line per start, then `CFG|<mode>|<json>` and
 /// `SET|<json>` for the files after `--mcp-config` and `--settings`, then `END`; then waits on
 /// its input.
@@ -101,9 +107,9 @@ impl Env {
         pass(&mut self.app, Instant::now());
     }
 
-    /// Loop passes until no team start waits.
+    /// Loop passes until no team start waits, for as long as a start may take ([`START_WAIT`]).
     fn settle(&mut self) {
-        let deadline = Instant::now() + WAIT;
+        let deadline = Instant::now() + START_WAIT;
         loop {
             self.step();
             if self.app.ai.team_start.is_empty() {
@@ -329,6 +335,37 @@ fn team_start_restart_reissues_the_token_and_rewrites_the_config() {
     assert_eq!(e.configs(), [e.grant(0).config().to_path_buf()]);
 }
 
+/// D118-6, AC-T9: a native leader on an account with ai-dev-team installed gets the `false`
+/// entry in the same settings file as its allow-list and statusLine (one file, merged); the
+/// account's files stay as they were.
+#[test]
+fn team_start_native_leader_turns_the_accounts_install_off_in_the_same_settings() {
+    let mut e = Env::new(true);
+    let history = e.d.path().join(".home/.claude/projects");
+    std::fs::create_dir_all(&history).unwrap();
+    let installed =
+        e.d.path()
+            .join(".home/.claude/plugins/installed_plugins.json");
+    std::fs::create_dir_all(installed.parent().unwrap()).unwrap();
+    let text = r#"{"version":2,"plugins":{"ai-dev-team@mvanvu":[{"scope":"user"}]}}"#;
+    std::fs::write(&installed, text).unwrap();
+    e.app
+        .ai
+        .history_dirs
+        .insert("claude".into(), history.canonicalize().unwrap());
+    super::start(&mut e.app, "").unwrap();
+    e.settle();
+    let l = e.starts(1);
+    let g = e.grant(0);
+    assert_native(&e, &l[0], g.token(), g.config());
+    let settings = l[0].settings.as_ref().expect("settings read");
+    assert_eq!(
+        settings["enabledPlugins"],
+        serde_json::json!({ "ai-dev-team@mvanvu": false })
+    );
+    assert_eq!(std::fs::read_to_string(&installed).unwrap(), text);
+}
+
 /// An account switch of the team tab: a new token for the new account's run, the old revoked.
 #[test]
 fn team_start_account_switch_reissues_the_token() {
@@ -339,7 +376,7 @@ fn team_start_account_switch_reissues_the_token() {
     let old = e.grant(0).token().clone();
     crate::ai::accounts::create(&e.state, "claude", "b").unwrap();
     crate::ai::switch::to_account(&mut e.app, 0, Some("b".into()), Instant::now()).unwrap();
-    let deadline = Instant::now() + WAIT;
+    let deadline = Instant::now() + START_WAIT;
     while e.app.ai.sessions[0].account.as_deref() != Some("b") {
         assert!(Instant::now() < deadline, "never switched");
         e.step();
@@ -472,7 +509,7 @@ fn team_start_in_a_remote_window_is_refused_and_grants_nothing() {
 #[test]
 fn team_start_native_args_only_for_a_claude_team_session() {
     let os = |w: &[&str]| w.iter().map(OsString::from).collect::<Vec<_>>();
-    let dir = Path::new("/state/team/x/vr-team");
+    let dir = Path::new("/state/team/snap/x");
     let cfg = Path::new("/run/vr-ide/1.leader-1.json");
     let team = Kind::Team { plugin_dir: dir };
     let mut args = os(&["--base"]);
@@ -595,7 +632,7 @@ fn team_start_automatic_switch_at_a_limit_reissues_the_token() {
     assert!(e.app.ai.sessions[0].auto_switch);
     // What the limit check sets on a new limit screen; the switch tick then acts on it.
     e.app.ai.sessions[0].limit_seen = true;
-    let deadline = Instant::now() + WAIT;
+    let deadline = Instant::now() + START_WAIT;
     while e.app.ai.sessions[0].account.as_deref() != Some("b") {
         assert!(
             Instant::now() < deadline,
