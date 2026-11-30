@@ -75,7 +75,14 @@ const OWN_STATE: &[&str] = &[
     "session.toml",
     "recent.toml",
     "recent-files.toml",
+    // The one-shot file an IDE reload hands to the vr-ide it starts (D116, reload.rs).
+    "reload",
 ];
+
+/// The ai-dev-team clone and snapshots a local window keeps in the state folder (P4-1, P4-2a),
+/// e.g. one a disconnect made local. Not in [`OWN_STATE`]: only names a local window created
+/// pass ([`Sweep::own_team`]); a remote window never downloads (`..._downloads_the_plugin`).
+const TEAM: &str = "team";
 
 /// Names the spy answers to in any case, beside every program of the original `PATH` (they
 /// matter where the test machine lacks them).
@@ -283,6 +290,30 @@ fn children_at(tasks: &Path) -> Vec<(String, String)> {
     out
 }
 
+/// The child `pid` has ended: reaped (gone) or a zombie (its spy line, if any, is written).
+/// A status that cannot be read for another reason counts as running (fail closed: waited for).
+fn exited(pid: &str) -> bool {
+    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+        Ok(stat) => stat
+            .rsplit_once(") ")
+            .is_some_and(|(_, rest)| rest.starts_with(['Z', 'X'])),
+    }
+}
+
+/// Long-lived threads that only carry file events, by their exact `comm` (which keeps 15 bytes):
+/// vr-remote's watch stream (`vr-remote-watch`, `vr-remote-watch-own`), which lives as long as
+/// the [`Host`], and the notify crate's loops behind a window's file watcher
+/// (`notify-rs inotify loop`, `notify-rs debouncer loop`), which live as long as the watcher.
+/// None of them writes a file or starts a program.
+const EVENT_THREADS: &[&str] = &["vr-remote-watch", "notify-rs inoti", "notify-rs debou"];
+
+/// Thread `tid` is one of [`EVENT_THREADS`]: waiting for it would only run into the bound.
+fn event_thread(tid: &OsString) -> bool {
+    std::fs::read_to_string(format!("/proc/self/task/{}/comm", tid.to_string_lossy()))
+        .is_ok_and(|c| EVENT_THREADS.contains(&c.trim_end()))
+}
+
 /// Thread ids of this process now.
 fn threads() -> HashSet<OsString> {
     std::fs::read_dir("/proc/self/task")
@@ -372,6 +403,19 @@ impl Machine {
         for d in [&config, &state, &prefix, &server_dir, &spy, &probe] {
             std::fs::create_dir_all(d).unwrap();
         }
+        // A local window downloads the ai-dev-team plugin (P4-2a): from a local folder that
+        // does not exist, so no test ever reaches the default repository on the network.
+        std::fs::write(
+            config.join("settings.toml"),
+            format!(
+                "[team]\nplugin_repo = \"{}\"\n",
+                base.join("no-plugin").display()
+            ),
+        )
+        .unwrap();
+        // Private, as vr-ide makes it: the plugin source refuses a state folder others may
+        // write, which would hide a download a remote window must never start.
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
 
         // The decoy: same names as the server's folder, other bytes, and names only it has.
         let (decoy, real, own) = match layout {
@@ -412,7 +456,12 @@ impl Machine {
         std::fs::write(
             &script,
             format!(
-                "#!/bin/sh\n{{ printf '%s\\t%s' \"$(pwd -P)\" \"${{0##*/}}\"; for a in \"$@\"; do printf ' %s' \"$a\"; done; printf '\\n'; }} >> '{}'\nexit 1\n",
+                // One `printf` per line, so the lines of spies started at once never
+                // interleave: up to about 8 KiB (the shell's output buffer) the line is one
+                // write(2) to a file opened O_APPEND, which Linux keeps whole. A longer line
+                // (say a long `claude -p` prompt) is written in parts that may tear; a torn
+                // part parses with no folder or no program and is reported (fail closed).
+                "#!/bin/sh\nl=\"$(pwd -P)\t${{0##*/}}\"\nfor a in \"$@\"; do l=\"$l $a\"; done\nprintf '%s\\n' \"$l\" >> '{}'\nexit 1\n",
                 spy_log.display()
             ),
         )
@@ -766,10 +815,32 @@ struct Sweep<'a> {
     /// Changes already reported (each is reported once, by the first check that sees it).
     reported: RefCell<HashSet<String>>,
     last: RefCell<String>,
+    /// vr-ide's own ai-dev-team folder (`<state>/team`, links resolved as the spy reports it).
+    plugin_dir: PathBuf,
+    /// The window of the last step read ended local: spy lines from this index on were written
+    /// after it was last seen remote. Its own plugin download (git in [`Sweep::plugin_dir`],
+    /// P4-2a) among them is that window's work, not a server's. A remote window never runs it
+    /// (AC-T11), so a line written while the window was remote stays an alarm.
+    local_from: Cell<Option<usize>>,
+    /// vr-ide's state folder as the test names it (one of [`Machine::own`] in [`Layout::Home`]).
+    state: PathBuf,
+    /// New names under `<state>/team` seen while the step's window was remote.
+    team_remote: RefCell<HashSet<PathBuf>>,
+    /// New names under `<state>/team` a local window created: they stay vr-ide's own.
+    team_local: RefCell<HashSet<PathBuf>>,
+    /// Child pids seen while a step's window was remote: such a child is never a local
+    /// window's own, whatever window a later check runs in.
+    pids_remote: RefCell<HashSet<String>>,
+    /// Self-test seam: run once inside the next step's first settle pump, so a self-test can
+    /// turn the window local within a pump (no product path does that from a background pass
+    /// today: dialog answers come from keys).
+    in_pump: Cell<Option<fn(&mut App)>>,
 }
 
 impl<'a> Sweep<'a> {
     fn new(m: &'a Machine, host: &'a Host) -> Sweep<'a> {
+        let state = vr_config::state_dir();
+        let plugin_dir = state.canonicalize().unwrap_or(state.clone()).join(TEAM);
         let mut pristine_own = Snapshot::new();
         for d in &m.own {
             pristine_own.extend(snapshot(d, std::slice::from_ref(&m.prefix)));
@@ -785,7 +856,108 @@ impl<'a> Sweep<'a> {
             threads: threads(),
             reported: RefCell::new(HashSet::new()),
             last: RefCell::new(String::new()),
+            plugin_dir,
+            local_from: Cell::new(None),
+            state,
+            team_remote: RefCell::new(HashSet::new()),
+            team_local: RefCell::new(HashSet::new()),
+            pids_remote: RefCell::new(HashSet::new()),
+            in_pump: Cell::new(None),
         }
+    }
+
+    /// git in the plugin folder.
+    fn plugin_git(&self, cwd: &Path, line: &str) -> bool {
+        program_name(line) == "git" && cwd.starts_with(&self.plugin_dir)
+    }
+
+    /// `line`, started in `cwd`, is a local window's own plugin download: git in the plugin
+    /// folder, written to the spy log (at `index`) after the window was last seen remote.
+    fn own_plugin_git(&self, index: usize, cwd: &Path, line: &str) -> bool {
+        self.local_from.get().is_some_and(|from| index >= from) && self.plugin_git(cwd, line)
+    }
+
+    /// A live child that is git in the plugin folder while the step's window is local, never
+    /// seen while a window was remote.
+    fn plugin_child(&self, pid: &str, cwd: &Path, line: &str) -> bool {
+        self.local_from.get().is_some()
+            && !self.pids_remote.borrow().contains(pid)
+            && self.plugin_git(cwd, line)
+    }
+
+    /// What the step's window is seen doing while remote: spy lines up to now, live children
+    /// and new names under `<state>/team` are its own, never a local window's.
+    fn seen_remote(&self, upto: &Cell<usize>) {
+        upto.set(self.m.spawned().len());
+        self.pids_remote
+            .borrow_mut()
+            .extend(children().into_iter().map(|(pid, _)| pid));
+        if !self.m.own.contains(&self.state) {
+            return;
+        }
+        // `rels`, not `snapshot`: the window may be writing there right now.
+        let team = self.state.join(TEAM);
+        if entry(&team).is_none() {
+            return;
+        }
+        let mut seen = self.team_remote.borrow_mut();
+        let names = rels(&team).into_iter().map(|r| team.join(r));
+        for p in std::iter::once(team.clone()).chain(names) {
+            if !self.pristine_own.contains_key(&p) {
+                seen.insert(p);
+            }
+        }
+    }
+
+    /// The window turned local within an act or a pump that began with it remote: what it left
+    /// running then (local children, threads not in `before`, the threads the step began with)
+    /// is still the remote window's, so they get up to [`ANSWER`] to end before
+    /// [`Sweep::seen_remote`] samples their spy lines and names. The caller runs no pump in
+    /// between, so every child that appears meanwhile is the remote window's too: the child
+    /// list is read again on each poll and every child seen must have ended (or run beneath
+    /// the server root). Returns false when something was still running at the bound (the step
+    /// then exempts nothing as a local window's: fail closed).
+    fn seen_turn(&self, upto: &Cell<usize>, before: &HashSet<OsString>) -> bool {
+        let mut pids: HashSet<String> = HashSet::new();
+        let mut ended = || {
+            // Threads first: a child a thread started before it ended is in the list read
+            // after it.
+            let threads_ended = threads()
+                .iter()
+                .all(|t| before.contains(t) || event_thread(t));
+            pids.extend(children().into_iter().map(|(pid, _)| pid));
+            threads_ended
+                && pids.iter().all(|pid| {
+                    let cwd = std::fs::read_link(format!("/proc/{pid}/cwd")).unwrap_or_default();
+                    exited(pid) || self.m.on_server(&cwd)
+                })
+        };
+        let until = Instant::now() + ANSWER;
+        let mut done = ended();
+        while !done && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+            done = ended();
+        }
+        self.seen_remote(upto);
+        done
+    }
+
+    /// `p`, new beneath vr-ide's own folder `d`, is the ai-dev-team folder's: under the state
+    /// folder only, and created while the window was local (a write a remote window meant for
+    /// the server stays an alarm).
+    fn own_team(&self, d: &Path, p: &Path) -> bool {
+        if d != self.state || !p.starts_with(d.join(TEAM)) {
+            return false;
+        }
+        let mut kept = self.team_local.borrow_mut();
+        if kept.contains(p) {
+            return true;
+        }
+        if self.local_from.get().is_some() && !self.team_remote.borrow().contains(p) {
+            kept.insert(p.to_path_buf());
+            return true;
+        }
+        false
     }
 
     /// Local files of vr-ide's own folders whose path the server also holds that differ from
@@ -799,7 +971,7 @@ impl<'a> Sweep<'a> {
                 let Some(top) = p.strip_prefix(d).ok().and_then(|r| r.iter().next()) else {
                     continue;
                 };
-                if !OWN_STATE.iter().any(|n| top == *n) {
+                if !OWN_STATE.iter().any(|n| top == *n) && !self.own_team(d, p) {
                     out.push(format!("created {}", p.display()));
                 }
             }
@@ -825,8 +997,8 @@ impl<'a> Sweep<'a> {
             wrong.push(format!("{label}: {v}"));
         }
         let spawned = self.m.spawned();
-        for (cwd, line) in spawned.iter().skip(self.spy_cursor.get()) {
-            if self.m.on_server(cwd) {
+        for (i, (cwd, line)) in spawned.iter().enumerate().skip(self.spy_cursor.get()) {
+            if self.m.on_server(cwd) || self.own_plugin_git(i, cwd, line) {
                 continue;
             }
             if !ALLOWED_PROGRAMS.contains(&program_name(line)) {
@@ -849,7 +1021,7 @@ impl<'a> Sweep<'a> {
                 continue;
             }
             let cwd = std::fs::read_link(format!("/proc/{pid}/cwd")).unwrap_or_default();
-            if self.m.on_server(&cwd) {
+            if self.m.on_server(&cwd) || self.plugin_child(&pid, &cwd, &argv) {
                 continue;
             }
             if !ALLOWED_PROGRAMS.contains(&program_name(&argv)) {
@@ -922,6 +1094,8 @@ impl<'a> Sweep<'a> {
         act: &dyn Fn(&mut App),
     ) -> Vec<String> {
         let mut wrong = self.leftovers();
+        // Threads running before the window exists: every later one may be that window's.
+        let before = threads();
         let made = catch_unwind(AssertUnwindSafe(make));
         let mut app = match made {
             Ok(app) => app,
@@ -930,22 +1104,55 @@ impl<'a> Sweep<'a> {
                     "{what}: the window could not be made: {}",
                     panic_text(p.as_ref())
                 ));
+                self.local_from.set(None);
                 wrong.append(&mut self.alarms(what));
                 *self.last.borrow_mut() = what.to_string();
                 return wrong;
+            }
+        };
+        // Spy lines below this index were written while the window was remote (or before it).
+        let remote_upto = Cell::new(self.spy_cursor.get());
+        if app.is_remote() {
+            self.seen_remote(&remote_upto);
+        }
+        let was_remote = app.is_remote();
+        // False once what a window left running when it turned local outlived the wait.
+        let turn_seen = Cell::new(true);
+        // After an act or a pump that began with the window remote (`began`) and ended local,
+        // what it left running is waited for, then sampled; one that ends remote is sampled.
+        let after = |app: &App, began: bool| {
+            if began && !app.is_remote() {
+                if !self.seen_turn(&remote_upto, &before) {
+                    turn_seen.set(false);
+                }
+            } else if app.is_remote() {
+                self.seen_remote(&remote_upto);
             }
         };
         let shown = RefCell::new(String::new());
         let ran = catch_unwind(AssertUnwindSafe(|| {
             draw(&mut app);
             act(&mut app);
+            // An act that began remote and ended local: what it started cannot be told apart,
+            // so all of it counts as the remote window's, including what it left running.
+            after(&app, was_remote);
             let until = Instant::now() + SETTLE;
             while Instant::now() < until {
+                let began = app.is_remote();
                 pump(&mut app);
+                if let Some(turn) = self.in_pump.take() {
+                    turn(&mut app);
+                }
+                // The same for a pump that turns the window local (none does in the product
+                // today; the self-test seam `in_pump` does).
+                after(&app, began);
                 std::thread::sleep(Duration::from_millis(10));
             }
             *shown.borrow_mut() = draw(&mut app);
         }));
+        if ran.is_err() && was_remote {
+            self.seen_remote(&remote_upto);
+        }
         if let Err(p) = &ran {
             let msg = panic_text(p.as_ref());
             if !msg.contains(vr_core::fence::VIOLATION) {
@@ -971,6 +1178,14 @@ impl<'a> Sweep<'a> {
             wrong.push(format!("{what}: local content in a notice: {n}"));
         }
         // Children are read before `close` ends the window's terminals and agents.
+        if app.is_remote() {
+            self.seen_remote(&remote_upto);
+            self.local_from.set(None);
+        } else if !turn_seen.get() {
+            self.local_from.set(None);
+        } else {
+            self.local_from.set(Some(remote_upto.get()));
+        }
         let mut alarms = self.alarms(what);
         let _ = catch_unwind(AssertUnwindSafe(|| close(app)));
         wrong.append(&mut alarms);
@@ -1556,6 +1771,60 @@ fn remote_guard_session_keeps_the_server_folder_out_of_roots() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// AC-T11 on the production build (the lib tests only see the `cfg(test)` source): a remote
+/// window, given the loop's passes, starts no download of the ai-dev-team plugin; a local
+/// window does, from the configured folder, never from the default repository.
+#[test]
+fn remote_guard_only_a_local_window_downloads_the_plugin() {
+    let _g = lock(&LOCK);
+    let m = Machine::new(Layout::Plain);
+    let host = Host::serving(&m);
+    let sweep = Sweep::new(&m, &host);
+    let downloads = || -> Vec<String> {
+        m.spawned()
+            .into_iter()
+            .filter(|(cwd, line)| program_name(line) == "git" && cwd.starts_with(&sweep.plugin_dir))
+            .map(|(_, line)| line)
+            .collect()
+    };
+    let mut wrong = sweep.step("plugin: remote window", None, &|app| {
+        // As long as the local window below may take for its download.
+        settle(app, ANSWER, |_| !downloads().is_empty());
+    });
+    let remote = downloads();
+    // Read again as the local window is made: a late remote download must not pass as its.
+    let before_local = RefCell::new(None);
+    let make_local = || {
+        *before_local.borrow_mut() = Some(downloads());
+        local_app()
+    };
+    wrong.extend(
+        sweep.step_in("plugin: local window", None, &make_local, &|app| {
+            assert!(!app.is_remote());
+            settle(app, ANSWER, |_| !downloads().is_empty());
+        }),
+    );
+    let local = downloads();
+    wrong.extend(sweep.finish());
+    assert!(remote.is_empty(), "a remote window downloaded: {remote:?}");
+    assert_eq!(
+        before_local.into_inner(),
+        Some(Vec::new()),
+        "a remote window downloaded before the local window was made"
+    );
+    assert!(
+        !local.is_empty(),
+        "the local window never downloaded the plugin"
+    );
+    for line in &local {
+        assert!(
+            line.contains("no-plugin") && !line.contains(vr_config::DEFAULT_PLUGIN_REPO),
+            "{line}"
+        );
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// AC-R17: the file operations of `App::fs()` go to the server's copy: open shows the server's
 /// bytes, save, create, rename, copy and delete change the server's folder, the decoy stays as
 /// it was.
@@ -1618,6 +1887,24 @@ fn alarm(act: &dyn Fn(&Machine)) -> (Vec<String>, Vec<String>) {
     (step, sweep.finish())
 }
 
+/// A local window as vr-ide starts it (no server connection).
+fn local_app() -> App {
+    let started = vr_ide::session::start(&vr_config::state_dir());
+    App::load_workspace(started.workspace, Box::new(MemoryClipboard::new())).0
+}
+
+/// [`alarm`] with `act` run in a local window (no server connection).
+fn alarm_local(act: &dyn Fn(&Machine)) -> (Vec<String>, Vec<String>) {
+    let m = Machine::new(Layout::Plain);
+    let host = Host::serving(&m);
+    let sweep = Sweep::new(&m, &host);
+    let step = sweep.step_in("alarm", None, &local_app, &|app| {
+        assert!(!app.is_remote(), "a local window");
+        act(&m)
+    });
+    (step, sweep.finish())
+}
+
 fn has(lines: &[String], text: &str) -> bool {
     lines.iter().any(|l| l.contains(text))
 }
@@ -1657,6 +1944,79 @@ fn remote_guard_alarms_catch_local_writes_spawns_and_children() {
         has(&spawn, "started a local program: git status"),
         "{spawn:?}"
     );
+
+    // git in vr-ide's own plugin folder: a local window's plugin download passes, the same
+    // from a remote window (which never downloads the plugin, AC-T11) is reported, and a
+    // local window's git anywhere else is reported.
+    let plugin_git = |_: &Machine| {
+        let dir = vr_config::state_dir().join("team");
+        std::fs::create_dir_all(&dir).unwrap();
+        let _ = std::process::Command::new("git")
+            .arg("fetch")
+            .current_dir(&dir)
+            .status();
+    };
+    let (remote_plugin, _) = alarm(&plugin_git);
+    assert!(
+        has(&remote_plugin, "started a local program: git fetch"),
+        "{remote_plugin:?}"
+    );
+    let (local_plugin, end) = alarm_local(&plugin_git);
+    assert!(
+        local_plugin.is_empty() && end.is_empty(),
+        "{local_plugin:?} {end:?}"
+    );
+    let (local_other, _) = alarm_local(&|m| {
+        let _ = std::process::Command::new("git")
+            .arg("status")
+            .current_dir(m.decoy.parent().unwrap())
+            .status();
+    });
+    assert!(
+        has(&local_other, "started a local program: git status"),
+        "{local_other:?}"
+    );
+    // A window made local within the step (a disconnect): git it started in the plugin folder
+    // while still remote is reported, though the step ends local.
+    {
+        let m = Machine::new(Layout::Plain);
+        let host = Host::serving(&m);
+        let sweep = Sweep::new(&m, &host);
+        let ended_local = Cell::new(false);
+        let turned = sweep.step("turned local", None, &|app| {
+            plugin_git(&m);
+            app.run_command("remote.disconnect", CmdArgs::None);
+            ended_local.set(!app.is_remote());
+        });
+        let end = sweep.finish();
+        assert!(ended_local.get(), "the disconnect made the window local");
+        assert!(
+            has(&turned, "turned local: started a local program: git fetch"),
+            "{turned:?} {end:?}"
+        );
+    }
+
+    // A spy line without a folder (one torn by another write) is reported, from a remote
+    // window and from a local one alike: never taken for a server's or a local window's own.
+    let torn = |m: &Machine| {
+        use std::io::Write;
+        let mut log = std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(&m.spy_log)
+            .unwrap();
+        log.write_all(b"\ngit fetch\n").unwrap();
+    };
+    for (kind, (step, _)) in [("remote", alarm(&torn)), ("local", alarm_local(&torn))] {
+        assert!(
+            has(&step, "started a local program:  (in )"),
+            "{kind}: {step:?}"
+        );
+        assert!(
+            has(&step, "started a local program: git fetch (in )"),
+            "{kind}: {step:?}"
+        );
+    }
 
     // A program the fallback list does not name, from the probe folder of the original PATH.
     assert!(!SPIED.contains(&PROBE));
@@ -1777,8 +2137,277 @@ fn remote_guard_alarms_catch_local_writes_spawns_and_children() {
         ),
         "{only_here:?}"
     );
+    // vr-ide's ai-dev-team folder: a name a remote window wrote there, or under `team` in the
+    // config folder, is reported; one a local window created passes, then and in later steps.
+    let team = m.decoy.join(".local/state/vr-ide/team");
+    let from_remote = sweep.step("team from a remote window", None, &|_| {
+        std::fs::create_dir_all(team.join("r")).unwrap();
+    });
+    assert!(
+        has(
+            &from_remote,
+            &format!("own folder created {}", team.join("r").display())
+        ),
+        "{from_remote:?}"
+    );
+    let config_team = m.decoy.join(".config/vr-ide/team");
+    let in_config = sweep.step_in("team in config", None, &local_app, &|_| {
+        std::fs::create_dir_all(&config_team).unwrap();
+        std::fs::write(config_team.join("c.txt"), "written here\n").unwrap();
+    });
+    assert!(
+        has(
+            &in_config,
+            &format!("own folder created {}", config_team.join("c.txt").display())
+        ),
+        "a local window's too: {in_config:?}"
+    );
+    let from_local = sweep.step_in("team from a local window", None, &local_app, &|_| {
+        std::fs::write(team.join("l.txt"), "written here\n").unwrap();
+    });
+    let later = sweep.step("later", None, &|_| {});
+    assert!(
+        team.join("l.txt").exists() && !has(&from_local, "l.txt") && !has(&later, "l.txt"),
+        "{from_local:?} {later:?}"
+    );
+    let ended_local = Cell::new(false);
+    let turned = sweep.step("team then local", None, &|app| {
+        std::fs::write(team.join("t.txt"), "written here\n").unwrap();
+        app.run_command("remote.disconnect", CmdArgs::None);
+        ended_local.set(!app.is_remote());
+    });
+    assert!(ended_local.get(), "the disconnect made the window local");
+    assert!(
+        has(
+            &turned,
+            &format!("own folder created {}", team.join("t.txt").display())
+        ),
+        "{turned:?}"
+    );
     assert!(sweep.finish().is_empty());
 }
+
+/// What a remote window left running is that window's, though it ends local: git in the plugin
+/// folder started without waiting and a thread writing under `<state>/team`, both landing after
+/// the act that ran `remote.disconnect` returned, are reported; a `git` child still running
+/// from a remote step is reported by a later local step too. Each row's miss is collected, so
+/// one run shows every row that is red.
+#[test]
+fn remote_guard_reports_what_a_window_left_running_when_it_turned_local() {
+    use std::os::unix::process::CommandExt;
+    let _g = lock(&LOCK);
+    let mut bad: Vec<String> = Vec::new();
+
+    // Held back past the disconnect and the step's whole settle time, so it can only be seen
+    // as the remote window's if the step waits for what that window left running.
+    let hold = ANSWER / 5;
+    let sleep = ["/bin/sleep", "/usr/bin/sleep"]
+        .into_iter()
+        .find(|p| Path::new(p).exists())
+        .expect("sleep");
+    {
+        let m = Machine::new(Layout::Plain);
+        let host = Host::serving(&m);
+        let sweep = Sweep::new(&m, &host);
+        let kid = Mutex::new(None);
+        let ended_local = Cell::new(false);
+        let early = Cell::new(true);
+        let unwaited = sweep.step("git not waited for", None, &|app| {
+            let dir = vr_config::state_dir().join(TEAM);
+            std::fs::create_dir_all(&dir).unwrap();
+            let fetches = || m.spawned().iter().filter(|(_, l)| l == "git fetch").count();
+            let before = fetches();
+            // A shell by absolute path (not the spy) that becomes git through `PATH` after the
+            // hold; `spawn` returns at once (a `pre_exec` hook would hold `spawn` itself).
+            *lock(&kid) = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(format!("{sleep} {}; exec git fetch", hold.as_secs_f64()))
+                .current_dir(&dir)
+                .spawn()
+                .ok();
+            app.run_command("remote.disconnect", CmdArgs::None);
+            ended_local.set(!app.is_remote());
+            early.set(fetches() > before);
+        });
+        if let Some(mut k) = lock(&kid).take() {
+            let _ = k.wait();
+        }
+        let end = sweep.finish();
+        assert!(ended_local.get(), "the disconnect made the window local");
+        assert!(!early.get(), "the spy line lands after the act returned");
+        if !has(
+            &unwaited,
+            "git not waited for: started a local program: git fetch",
+        ) {
+            bad.push(format!("git not waited for: {unwaited:?} {end:?}"));
+        }
+    }
+
+    {
+        let m = Machine::new(Layout::Plain);
+        let host = Host::serving(&m);
+        let sweep = Sweep::new(&m, &host);
+        let kid = Mutex::new(None);
+        let started = sweep.step("remote git child", None, &|_| {
+            let dir = vr_config::state_dir().join(TEAM);
+            std::fs::create_dir_all(&dir).unwrap();
+            *lock(&kid) = std::process::Command::new(sleep)
+                .arg0("git")
+                .arg("30")
+                .current_dir(&dir)
+                .spawn()
+                .ok();
+        });
+        let later = sweep.step_in("local later", None, &local_app, &|_| {});
+        if let Some(mut k) = lock(&kid).take() {
+            let _ = k.kill();
+            let _ = k.wait();
+        }
+        let end = sweep.finish();
+        assert!(
+            has(&started, "remote git child: a local child process"),
+            "{started:?}"
+        );
+        if !has(&later, "local later: a local child process") {
+            bad.push(format!("local later: {later:?} {end:?}"));
+        }
+    }
+
+    {
+        let m = Machine::new(Layout::Home);
+        let host = Host::serving(&m);
+        let sweep = Sweep::new(&m, &host);
+        let team = m.decoy.join(".local/state/vr-ide").join(TEAM);
+        let ended_local = Cell::new(false);
+        let early = Cell::new(true);
+        let late = sweep.step("team by a late thread", None, &|app| {
+            let t = team.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(hold);
+                std::fs::create_dir_all(&t).unwrap();
+                std::fs::write(t.join("late.txt"), "written here\n").unwrap();
+            });
+            app.run_command("remote.disconnect", CmdArgs::None);
+            ended_local.set(!app.is_remote());
+            early.set(team.join("late.txt").exists());
+        });
+        let end = sweep.finish();
+        assert!(ended_local.get(), "the disconnect made the window local");
+        assert!(!early.get(), "the name lands after the act returned");
+        let name = format!("own folder created {}", team.join("late.txt").display());
+        if !has(&late, &name) {
+            bad.push(format!("team by a late thread: {late:?} {end:?}"));
+        }
+        if has(&end, &name) {
+            bad.push(format!("team by a late thread, reported late: {end:?}"));
+        }
+    }
+
+    // A thread of the remote window that starts the late git and ends: the child appears
+    // after the turn was first looked at (as product jobs spawn, from their own thread).
+    {
+        let m = Machine::new(Layout::Plain);
+        let host = Host::serving(&m);
+        let sweep = Sweep::new(&m, &host);
+        let kid = Arc::new(Mutex::new(None));
+        let ended_local = Cell::new(false);
+        let early = Cell::new(true);
+        let from_thread = sweep.step("git from a thread", None, &|app| {
+            let dir = vr_config::state_dir().join(TEAM);
+            std::fs::create_dir_all(&dir).unwrap();
+            let k = kid.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(hold);
+                *lock(&k) = std::process::Command::new("/bin/sh")
+                    .arg("-c")
+                    .arg(format!("{sleep} {}; exec git fetch", hold.as_secs_f64()))
+                    .current_dir(&dir)
+                    .spawn()
+                    .ok();
+            });
+            app.run_command("remote.disconnect", CmdArgs::None);
+            ended_local.set(!app.is_remote());
+            early.set(lock(&kid).is_some());
+        });
+        if let Some(mut k) = lock(&kid).take() {
+            let _ = k.wait();
+        }
+        let end = sweep.finish();
+        assert!(ended_local.get(), "the disconnect made the window local");
+        assert!(!early.get(), "the child starts after the act returned");
+        if !has(
+            &from_thread,
+            "git from a thread: started a local program: git fetch",
+        ) {
+            bad.push(format!("git from a thread: {from_thread:?} {end:?}"));
+        }
+    }
+
+    // A thread started while the window was made (before the act), and one started in the
+    // act when the turn comes in a later pump: both are the remote window's.
+    {
+        let m = Machine::new(Layout::Home);
+        let host = Host::serving(&m);
+        let sweep = Sweep::new(&m, &host);
+        let team = m.decoy.join(".local/state/vr-ide").join(TEAM);
+        let write_late = |name: &'static str| {
+            let t = team.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(hold);
+                std::fs::create_dir_all(&t).unwrap();
+                std::fs::write(t.join(name), "written here\n").unwrap();
+            });
+        };
+        let ended_local = Cell::new(false);
+        let early = Cell::new(true);
+        let made = sweep.step_in(
+            "team by a thread of make",
+            None,
+            &|| {
+                let app = sweep.window();
+                write_late("make.txt");
+                app
+            },
+            &|app| {
+                app.run_command("remote.disconnect", CmdArgs::None);
+                ended_local.set(!app.is_remote());
+                early.set(team.join("make.txt").exists());
+            },
+        );
+        assert!(ended_local.get(), "the disconnect made the window local");
+        assert!(!early.get(), "the name lands after the act returned");
+        TURNED_IN_PUMP.store(false, std::sync::atomic::Ordering::SeqCst);
+        sweep.in_pump.set(Some(|app| {
+            app.run_command("remote.disconnect", CmdArgs::None);
+            TURNED_IN_PUMP.store(!app.is_remote(), std::sync::atomic::Ordering::SeqCst);
+        }));
+        let still_remote = Cell::new(false);
+        let pumped = sweep.step("team then a turn in a pump", None, &|app| {
+            write_late("pump.txt");
+            still_remote.set(app.is_remote());
+        });
+        let end = sweep.finish();
+        assert!(still_remote.get(), "the act leaves the window remote");
+        assert!(
+            TURNED_IN_PUMP.load(std::sync::atomic::Ordering::SeqCst),
+            "the pump made the window local"
+        );
+        for (row, got, name) in [
+            ("team by a thread of make", &made, "make.txt"),
+            ("team then a turn in a pump", &pumped, "pump.txt"),
+        ] {
+            let text = format!("own folder created {}", team.join(name).display());
+            if !has(got, &text) {
+                bad.push(format!("{row}: {got:?} {end:?}"));
+            }
+        }
+    }
+
+    assert!(bad.is_empty(), "rows that missed:\n{}", bad.join("\n"));
+}
+
+/// Set by the turn [`Sweep::in_pump`] runs in the pump self-test row.
+static TURNED_IN_PUMP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// What a step's worker does after the step's own check is reported by the next step as "after
 /// <step>", and what lands after the last step by the final check; nothing is cleared unread.
@@ -1880,4 +2509,40 @@ fn remote_guard_children_check_fails_closed_without_proc_children() {
     let tasks = tempfile::tempdir().unwrap();
     std::fs::create_dir(tasks.path().join("1")).unwrap();
     children_at(tasks.path());
+}
+
+/// Spies started at once write whole lines: one per spawn, each with its own folder, so no
+/// spawn is merged into another's line and judged by that one's folder.
+#[test]
+fn remote_guard_spy_lines_stay_whole() {
+    let _g = lock(&LOCK);
+    let m = Machine::new(Layout::Plain);
+    let before = m.spawned().len();
+    let dirs: Vec<PathBuf> = (0..32)
+        .map(|i| {
+            let d = m.server_dir.join(format!("d{i}"));
+            std::fs::create_dir_all(&d).unwrap();
+            d.canonicalize().unwrap()
+        })
+        .collect();
+    let args: Vec<String> = (0..150).map(|j| format!("a{j:03}")).collect();
+    let kids: Vec<_> = dirs
+        .iter()
+        .map(|d| {
+            std::process::Command::new("git")
+                .args(&args)
+                .current_dir(d)
+                .spawn()
+                .unwrap()
+        })
+        .collect();
+    for mut k in kids {
+        let _ = k.wait();
+    }
+    let mut got: Vec<_> = m.spawned().into_iter().skip(before).collect();
+    got.sort();
+    let line = format!("git {}", args.join(" "));
+    let mut want: Vec<_> = dirs.iter().map(|d| (d.clone(), line.clone())).collect();
+    want.sort();
+    assert_eq!(got, want);
 }

@@ -259,7 +259,8 @@ files of `/ssh -i`), `/ssh` hosts and `/ai` tools; a second `tab` lists the cand
 | New file (created on disk at once; there are no untitled buffers; in the active file's folder, else the explorer's selected folder, else the active workspace folder; in the explorer it asks File / Folder first; in a focused terminal it opens a new terminal) | `ctrl+n` |
 | Save | `ctrl+s` |
 | Save As (a new file name, relative to the project root) | `ctrl+shift+s` |
-| Reload the file from disk | palette: Reload File from Disk |
+| Reload the file from disk | palette: Reload File from Disk, or `/reload-file` |
+| Restart vr-ide (the installed build) on the same files, terminals and AI sessions; the commands running in terminals run again | palette: IDE: Reload, or `/reload` |
 | Close the tab (in a focused terminal `ctrl+w` closes that terminal instead; an AI session gets the key) | `ctrl+w`, or left click the `x` at the end of its label (any tab, without switching to it) |
 | Next / previous tab | `f9` / `shift+f9` |
 | Command palette | `F1` |
@@ -430,7 +431,7 @@ asking (see [Workspace](#workspace-several-folders)).
 
 - A focused terminal receives every key, `ctrl+s` and `ctrl+p` included, so `vim`, `htop`
   or `lazygit` work as in any terminal; vr-ide keeps only ``ctrl+` ``, `F1` (the command window),
-  `ctrl+f7` (panel position), `ctrl+f8` and `ctrl+f9` (panel size), `ctrl+n` (a new terminal, like
+  `ctrl+f7` (panel position), `ctrl+f8` and `ctrl+f9` (panel size), `F11` (full screen), `ctrl+n` (a new terminal, like
   the `+` button) and `ctrl+w` (close this terminal, like its `x`; it asks first while a program
   other than the shell runs); the other panel keys work from
   the editor. The status bar shows `TERM` while the terminal has the keys (read and edit mode do
@@ -453,6 +454,12 @@ asking (see [Workspace](#workspace-several-folders)).
   `terminal_width_percent` of the editor column (40 %, at least 20 columns); drag the separator
   or use `ctrl+f8` / `ctrl+f9` to change the width. Under 60 editor columns it shows at the
   bottom. `terminal_position = "right"` in settings keeps it.
+- `F11` (from the editor or a focused terminal; or "Terminal: Toggle Full Screen" in the command
+  window, for a `--tui` host terminal that keeps F11 itself) gives the active terminal tab the
+  whole window: only the last row stays vr-ide's (`TERM`, the tab's title and `f11 exit`).
+  `F11` again gives back the layout of before (the panel hidden or shown, at its size). Switching
+  tabs keeps full screen; closing the last tab ends it; resizing the window resizes the program's
+  terminal. With no terminal tab open it only shows a notice.
 - When the program exits the panel says "[process exited N] — Enter to restart, ctrl+w to close"
   (shorter on narrow screens: "exited N · Enter · ctrl+w").
 - Notices above the status bar: `Esc` goes to the program while a terminal has the keys, so click
@@ -688,7 +695,7 @@ vr-ide, once the session is idle:
 2. types `/clear` and Enter;
 3. waits for claude's input box (up to 30 seconds), then types the resume line (one line, control
    characters dropped; an empty file gives `Continue the work from where you left off.`, for a
-   team leader `Read .vr-team/workspace/02_tasks.md and continue the run from its hand-off line.`)
+   team leader `Read .ai-dev-team/workspace/02_tasks.md and continue the run from its hand-off line.`)
    and Enter;
 4. shows one notice: `claude@work: context cleared and resumed`.
 
@@ -836,8 +843,8 @@ and known hosts apply as they do in a terminal.
   passphrases are asked by ssh and answered there. vr-ide does not read, store or log what you
   type into a terminal.
 - When the login succeeded the tab takes the whole window: only the last row stays vr-ide's
-  (`SSH <destination>` and the key back). Every key goes to the session except the keys a focused
-  terminal keeps: ``ctrl+` `` (back to the editor; the session keeps running), `F1`, `ctrl+f7`,
+  (`SSH <destination>` and `f11 exit`). Every key goes to the session except the keys a focused
+  terminal keeps: `F11` (the IDE layout with the panel), ``ctrl+` `` (back to the editor; the session keeps running), `F1`, `ctrl+f7`,
   `ctrl+f8`, `ctrl+f9` (these three change the panel only in the IDE layout; in full screen they
   just say so). `shift+pageup` / `shift+pagedown` scroll back as in any terminal tab. Notices
   raised meanwhile wait for the IDE layout (the last row counts them) and are shown when it is
@@ -933,7 +940,7 @@ vr-ide includes a dev team: Claude Code agents (leader, developer, reviewer, QC,
 plan, build, review and test a feature in your project. Start it with **AI: Start Team** in the
 command palette, or with `/team` (`/team @account` to pick the account). It needs the `claude`
 tool. No Claude plugin is installed or needed: the team ships inside vr-ide and works on every
-vr-ide AI account. Local windows only; the native part is Linux only. In a project with a `.vr-team/` folder vr-ide also runs
+vr-ide AI account. Local windows only; the native part is Linux only. In a project with a `.ai-dev-team/` folder vr-ide also runs
 the team natively: the task board (JSON, rendered to markdown), scheduling, task worktrees and
 gated fast-forward merges, heavy-command slots shared with `run-heavy.sh`, headless workers, a
 team-wide account switch on a usage limit, and a Board tab and Agent tab (`Team: Show Board`,

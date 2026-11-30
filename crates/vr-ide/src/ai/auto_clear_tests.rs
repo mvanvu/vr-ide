@@ -671,7 +671,7 @@ fn the_command_needs_the_input_box() {
 #[test]
 fn a_viewer_leader_is_refused() {
     let mut e = Env::new();
-    std::fs::create_dir(e.d.path().join(".vr-team")).unwrap();
+    std::fs::create_dir(e.d.path().join(".ai-dev-team")).unwrap();
     let _other = crate::orch::store::OrchestratorLock::try_acquire(e.d.path())
         .unwrap()
         .expect("the other vr-ide's lock");
@@ -706,7 +706,7 @@ fn a_viewer_leader_is_refused() {
 #[test]
 fn an_orchestrator_leader_without_workers_is_cleared() {
     let mut e = Env::new();
-    std::fs::create_dir(e.d.path().join(".vr-team")).unwrap();
+    std::fs::create_dir(e.d.path().join(".ai-dev-team")).unwrap();
     e.app.orch = Runtime::for_test(Paths {
         run_dir: e.d.path().join("run"),
         log_dir: e.d.path().join("logs"),
@@ -727,7 +727,7 @@ fn an_orchestrator_leader_without_workers_is_cleared() {
 #[test]
 fn a_leader_with_a_running_worker_waits() {
     let mut e = Env::new();
-    std::fs::create_dir(e.d.path().join(".vr-team")).unwrap();
+    std::fs::create_dir(e.d.path().join(".ai-dev-team")).unwrap();
     e.app.orch = Runtime::for_test(Paths {
         run_dir: e.d.path().join("run"),
         log_dir: e.d.path().join("logs"),

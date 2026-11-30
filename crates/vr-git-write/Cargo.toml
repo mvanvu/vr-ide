@@ -6,6 +6,6 @@ license.workspace = true
 
 [dependencies]
 thiserror.workspace = true
-rustix = { workspace = true, features = ["process"] }
+rustix = { workspace = true, features = ["fs", "process"] }
 # Commit and merge messages go to git through a private temp file (`-F <file>`).
 tempfile.workspace = true

@@ -402,11 +402,7 @@ fn ac_s2_ac_s3_a_session_starts_as_a_tab_and_goes_full_screen_after_login() {
     assert!(rows[0].starts_with("password:"), "{screen}");
     assert!(screen.contains("Welcome to remote"), "{screen}");
     assert!(rows[23].starts_with(" SSH  bob@web1"), "{}", rows[23]);
-    assert!(
-        rows[23].trim_end().ends_with("ctrl+` editor"),
-        "{}",
-        rows[23]
-    );
+    assert!(rows[23].trim_end().ends_with("f11 exit"), "{}", rows[23]);
     assert!(!screen.contains(" 1 ssh "), "no tab bar in full screen");
     assert_eq!(f.app.terminal.tabs[0].size(), (80, 23));
     assert_eq!(f.app.layout.editor.height, 0);
@@ -622,6 +618,36 @@ fn ac_s4_ctrl_backtick_leaves_and_choosing_the_session_returns() {
     assert!(term::full_screen(&f.app));
     assert_eq!(f.sessions().len(), 1, "no second ssh was started");
     assert_eq!(f.app.terminal.tabs.len(), 1);
+}
+
+/// Track F (AC-F1, AC-F4): f11 also leaves a login's full screen, to the panel with the keys;
+/// f11 again gives the session the window as any tab, and that full screen outlives the
+/// session (the exited tab stays full, f11 leaves).
+#[test]
+fn f11_leaves_and_retakes_a_logged_in_session_s_full_screen() {
+    let mut f = fx("");
+    login(&mut f, "web1");
+    key(&mut f.app, KeyCode::F(11));
+    let screen = pump(&mut f.app);
+    assert!(!term::full_screen(&f.app) && f.app.terminal.visible);
+    assert_eq!(f.app.focus, Focus::Terminal);
+    assert!(screen.contains(" 1 ssh web1 x "), "{screen}");
+    key(&mut f.app, KeyCode::F(11));
+    let screen = pump(&mut f.app);
+    assert!(term::full_screen(&f.app), "{screen}");
+    assert!(screen.lines().last().unwrap().starts_with(" SSH  web1"));
+    typ(&mut f.app, "exit 3\n");
+    wait(&mut f.app, "the exit", |a, _| {
+        a.terminal.tabs[0].status() == TermStatus::Exited(3)
+    });
+    pump(&mut f.app);
+    assert!(
+        term::full_screen(&f.app),
+        "f11's full screen outlives the session"
+    );
+    key(&mut f.app, KeyCode::F(11));
+    pump(&mut f.app);
+    assert!(!term::full_screen(&f.app) && f.app.terminal.visible);
 }
 
 #[test]
@@ -1311,7 +1337,7 @@ fn f4_1_the_notice_count_never_takes_the_key_back_s_place() {
         .unwrap()
         .to_string();
     assert!(
-        row.contains("1 notice") && row.contains("editor"),
+        row.contains("1 notice") && row.contains("f11 exit"),
         "{row:?}"
     );
 }
@@ -1895,4 +1921,32 @@ fn d28_recent_keeps_no_secret_from_a_remote_command() {
             assert!(!saved.contains(word), "{line}: {saved}");
         }
     }
+}
+
+// ---- S9: the /ssh folder is LOCAL (plan ssh-ws B3, SEC-S6) -------------------------------------
+
+/// B3, SEC-S6: `ssh` runs on this machine, so only a LOCAL file picks the folder it runs in. A
+/// server file whose path lies in the second local root (the same path string on both sides)
+/// never picks that root: the first LOCAL root is shown and run in. The same file as a LOCAL
+/// tab still picks its own root.
+#[test]
+fn ssh_base_ignores_server_doc() {
+    let d = tempfile::tempdir().unwrap();
+    let base = d.path().canonicalize().unwrap();
+    let (first, second) = (base.join("first"), base.join("second"));
+    for p in [&first, &second] {
+        std::fs::create_dir(p).unwrap();
+    }
+    let file = second.join("f.txt");
+    std::fs::write(&file, "x\n").unwrap();
+    let (mut app, _) = test_app(&first);
+    app.workspace.add(&second).unwrap();
+    app.open_path(&file).unwrap();
+    // A LOCAL file: its own root.
+    assert_eq!(crate::commands::ssh::shown_base(&app, "host"), second);
+    // The same path as a file of an SSH place: never a local folder chosen by it.
+    let ssh = app.places.test_add("bob@devbox");
+    let i = app.active;
+    app.views[i].place = ssh;
+    assert_eq!(crate::commands::ssh::shown_base(&app, "host"), first);
 }

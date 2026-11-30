@@ -2,7 +2,7 @@
 //! AC-O11, AC-O12, SEC-O8, SEC-O13).
 //!
 //! The app holds a [`Runtime`] and the event loop calls [`tick`] once per background pass. When
-//! the window's first root is a local folder with a team state folder (`.vr-team/`), the runtime
+//! the window's first root is a local folder with a team state folder (`.ai-dev-team/`), the runtime
 //! takes that repo's orchestrator lock:
 //! - lock taken: it reconciles every board once (rows left running by a crash → paused), starts
 //!   the team MCP server, owns the heavy slots and the watchdog, drains the server's events on
@@ -36,7 +36,7 @@ use super::worker::{self, Sessions, WorkerEnv};
 /// SIGTERM → SIGKILL for children still running when the runtime stops; short, because the
 /// app waits for it on exit.
 pub const EXIT_GRACE: Duration = Duration::from_secs(2);
-/// How often a window without a running orchestrator looks for `.vr-team/` again.
+/// How often a window without a running orchestrator looks for `.ai-dev-team/` again.
 pub const PROBE_EVERY: Duration = Duration::from_secs(5);
 /// How often the boards are re-read and new boards opened (and reconciled).
 pub const BOARDS_EVERY: Duration = Duration::from_secs(2);
@@ -60,8 +60,8 @@ pub struct Paths {
     pub run_dir: PathBuf,
     /// Heavy run logs.
     pub log_dir: PathBuf,
-    /// vr-ide's state folder: workers get the verified plugin copy under it
-    /// ([`WorkerEnv::state_dir`], `team::ensure_locked`).
+    /// vr-ide's state folder ([`WorkerEnv::state_dir`]); the ai-dev-team snapshots live
+    /// under it (`ai::plugin_src`).
     pub state_dir: PathBuf,
 }
 
@@ -132,6 +132,7 @@ fn worker_env(
         claude,
         vr_ide,
         state_dir: paths.state_dir.clone(),
+        run: Default::default(),
         run_dir: paths.run_dir.clone(),
         // Filtered by `worker::child_env` at every spawn; an inherited account variable never
         // reaches a worker started without that account (SEC-38, as ai/mod.rs does for
@@ -227,7 +228,7 @@ impl std::fmt::Debug for Orchestrator {
 }
 
 impl Orchestrator {
-    /// Starts the runtime for `repo` (a local folder holding `.vr-team/`). Fails only when the
+    /// Starts the runtime for `repo` (a local folder holding `.ai-dev-team/`). Fails only when the
     /// lock cannot be tried at all; a server that cannot start leaves an orchestrator without
     /// tools (one notice), whose leaders then run the prose path.
     pub fn start(
@@ -312,6 +313,7 @@ impl Orchestrator {
         cfg.on_end = Some(Arc::new(move |key: &str| {
             if let Some(env) = weak.upgrade() {
                 env.asks().drop_session(key);
+                env.drop_pin(key);
             }
         }));
         let server = match McpServer::start(cfg) {
@@ -355,6 +357,26 @@ impl Orchestrator {
         o.events = Some(rx);
         o.tools = Some(env);
         o
+    }
+
+    /// The native leader of `token` was bound (P4-2a): the workers it starts use `run`'s
+    /// pinned snapshot; another leader's workers keep their own run. False when the token is
+    /// unknown (revoked) or the tools are off.
+    pub fn pin_run(&self, token: &super::mcp::Token, run: worker::PinnedRun) -> bool {
+        let (Some(t), Some(s)) = (&self.tools, &self.server) else {
+            return false;
+        };
+        let Some(key) = s.key_of(token) else {
+            return false;
+        };
+        t.pin_run(key, run);
+        true
+    }
+
+    /// The pinned run of the leader of `token`, while its session lasts.
+    pub fn pinned_run(&self, token: &super::mcp::Token) -> Option<worker::PinnedRun> {
+        let key = self.server.as_ref()?.key_of(token)?;
+        self.tools.as_ref()?.pinned_run(key)
     }
 
     /// Puts the team on `cfg` and `current` (tests only: a state dir of their own, a named
@@ -490,7 +512,7 @@ impl Orchestrator {
         true
     }
 
-    /// "Team: Import Board" (AC-O1): imports every markdown board of `.vr-team/workspace/`,
+    /// "Team: Import Board" (AC-O1): imports every markdown board of `.ai-dev-team/workspace/`,
     /// rows in progress or not. A board already open is re-imported in place (its runtime
     /// fields kept by row ID, new revision); a new one is opened, kept open and reconciled
     /// (rows running with no live pid become paused). `None` for a viewer: only the lock
@@ -1038,7 +1060,7 @@ pub struct Runtime {
     /// None: the paths of vr-ide's state folder.
     paths: Option<Paths>,
     orch: Option<Orchestrator>,
-    /// The root of the last look for `.vr-team/` and when it was.
+    /// The root of the last look for `.ai-dev-team/` and when it was.
     probed: Option<(PathBuf, Instant)>,
     /// The `ask_user` question last announced in the notice row ([`ask_notice`]).
     ask_seen: Option<String>,
@@ -1090,6 +1112,14 @@ impl Runtime {
         self.orch
             .as_ref()
             .is_some_and(|o| o.role() == Role::Orchestrator && o.repo == repo)
+    }
+
+    /// The next [`Runtime::step`] looks for the state folder at once (it was just made, e.g. by
+    /// the state-folder migration) instead of waiting for [`PROBE_EVERY`].
+    pub fn reprobe(&mut self) {
+        if self.orch.is_none() {
+            self.probed = None;
+        }
     }
 
     /// Stops the runtime: server, children, lock.
@@ -1581,7 +1611,7 @@ mod tests {
         paths: Paths,
     }
 
-    /// A repo with `.vr-team/workspace/` and run/log dirs, all in one temp dir (short enough
+    /// A repo with `.ai-dev-team/workspace/` and run/log dirs, all in one temp dir (short enough
     /// for a socket path).
     fn env() -> Env {
         let tmp = tempfile::Builder::new()
@@ -1589,7 +1619,7 @@ mod tests {
             .tempdir_in("/tmp")
             .unwrap();
         let repo = tmp.path().join("repo");
-        fs::create_dir_all(repo.join(".vr-team/workspace")).unwrap();
+        fs::create_dir_all(repo.join(".ai-dev-team/workspace")).unwrap();
         let paths = Paths {
             run_dir: tmp.path().join("run"),
             log_dir: tmp.path().join("logs"),
@@ -1737,7 +1767,7 @@ mod tests {
         // P2-0b (SEC-O5, SEC-O13): the runtime registers the tools at server start, the leader
         // config of P2-9 carries a token that reaches them, and a worker sees only its own.
         let e = env();
-        fs::write(e.repo.join(".vr-team/workspace/02_tasks.md"), BOARD_MD).unwrap();
+        fs::write(e.repo.join(".ai-dev-team/workspace/02_tasks.md"), BOARD_MD).unwrap();
         let now = Instant::now();
         let mut o = owner(&e, now);
         let env = o.tools().expect("the tools are built").clone();
@@ -1876,7 +1906,7 @@ mod tests {
         // fake claude (never a real one).
         let (d, mut app) = crate::ai_tests::ai_app();
         let root = crate::ai_tests::canonical(&d);
-        let ws = root.join(".vr-team/workspace");
+        let ws = root.join(".ai-dev-team/workspace");
         fs::create_dir_all(&ws).unwrap();
         fs::write(
             ws.join("02_tasks.md"),
@@ -1934,6 +1964,7 @@ mod tests {
             claude,
             vr_ide: std::env::current_exe().unwrap(),
             state_dir: base.join("state"),
+            run: Default::default(),
             run_dir: run.clone(),
             base_env: [
                 ("PATH", "/usr/bin:/bin".to_owned()),
@@ -1961,6 +1992,11 @@ mod tests {
 
         let token = server.issue(mcp::Role::Leader).unwrap();
         assert!(server.bind_root(&token, std::process::id()));
+        // P4-2a: this leader's team run is pinned (as start_run does once it is bound).
+        env.pin_run(
+            server.key_of(&token).unwrap(),
+            crate::ai::plugin_fixture::pinned(&base.join("state")),
+        );
         let mut c = Client::connect(server.socket_path(), &token);
         let (err, text) = c.call(
             "spawn_agent",
@@ -2060,7 +2096,7 @@ while IFS= read -r l; do :; done
         let root = fs::canonicalize(e.repo.parent().unwrap()).unwrap();
         let repo = fs::canonicalize(&e.repo).unwrap();
         fs::write(
-            repo.join(".vr-team/workspace/02_tasks.md"),
+            repo.join(".ai-dev-team/workspace/02_tasks.md"),
             "# Tasks\n\n\
 | ID | Task | Owner | Depends on | Tags | Rules | Files | Verify | Size | Model | Status | Rounds |\n\
 |---|---|---|---|---|---|---|---|---|---|---|---|\n\
@@ -2129,6 +2165,7 @@ while IFS= read -r l; do :; done
             claude,
             vr_ide: std::env::current_exe().unwrap(),
             state_dir: state.clone(),
+            run: Default::default(),
             run_dir: e.paths.run_dir.clone(),
             base_env: [
                 ("PATH", "/usr/bin:/bin".to_owned()),
@@ -2155,6 +2192,11 @@ while IFS= read -r l; do :; done
 
         let token = server.issue(mcp::Role::Leader).unwrap();
         assert!(server.bind_root(&token, std::process::id()));
+        // P4-2a: this leader's team run is pinned (as start_run does once it is bound).
+        env.pin_run(
+            server.key_of(&token).unwrap(),
+            crate::ai::plugin_fixture::pinned(&state),
+        );
         let mut c = Client::connect(server.socket_path(), &token);
         let (err, text) = c.call(
             "spawn_agent",
@@ -2292,7 +2334,7 @@ while IFS= read -r l; do :; done
     #[test]
     fn rows_left_running_by_a_crash_are_paused_once_on_lock() {
         let e = env();
-        fs::write(e.repo.join(".vr-team/workspace/02_tasks.md"), BOARD_MD).unwrap();
+        fs::write(e.repo.join(".ai-dev-team/workspace/02_tasks.md"), BOARD_MD).unwrap();
         {
             let lock = acquired(&e.repo);
             let mut s = BoardStore::open(&e.repo, "main", Access::Owner(lock)).unwrap();
@@ -2314,7 +2356,7 @@ while IFS= read -r l; do :; done
     #[test]
     fn a_viewer_opens_boards_read_only_and_never_reconciles() {
         let e = env();
-        fs::write(e.repo.join(".vr-team/workspace/02_tasks.md"), BOARD_MD).unwrap();
+        fs::write(e.repo.join(".ai-dev-team/workspace/02_tasks.md"), BOARD_MD).unwrap();
         let lock = acquired(&e.repo);
         let mut s = BoardStore::open(&e.repo, "main", Access::Owner(Arc::clone(&lock))).unwrap();
         s.update(|b| b.rows[0].status = "running".into()).unwrap();
@@ -2424,7 +2466,7 @@ while IFS= read -r l; do :; done
         // progress` stays (AC-O12, review M1). The open's other notices reach the user, its
         // refusal does not (L1). A viewer imports nothing.
         let e = env();
-        let ws = e.repo.join(".vr-team/workspace");
+        let ws = e.repo.join(".ai-dev-team/workspace");
         let busy = BOARD_MD.replacen("| queued |", "| in progress |", 1);
         fs::write(ws.join("02_tasks.md"), &busy).unwrap();
         let running = BOARD_MD.replacen("| queued |", "| running |", 1);
@@ -2586,7 +2628,7 @@ while IFS= read -r l; do :; done
     #[test]
     fn the_periodic_reload_never_waits_for_a_writer() {
         let e = env();
-        fs::write(e.repo.join(".vr-team/workspace/02_tasks.md"), BOARD_MD).unwrap();
+        fs::write(e.repo.join(".ai-dev-team/workspace/02_tasks.md"), BOARD_MD).unwrap();
         {
             let lock = acquired(&e.repo);
             BoardStore::open(&e.repo, "main", Access::Owner(lock)).unwrap();
@@ -2595,10 +2637,10 @@ while IFS= read -r l; do :; done
         let mut o = owner(&e, t0);
         o.take_notices();
         // A writer holds the workspace lock (as a long tool write would).
-        let ws = fs::File::open(e.repo.join(".vr-team/workspace")).unwrap();
+        let ws = fs::File::open(e.repo.join(".ai-dev-team/workspace")).unwrap();
         rustix::fs::flock(&ws, rustix::fs::FlockOperation::LockExclusive).unwrap();
         fs::write(
-            e.repo.join(".vr-team/workspace/02_tasks.md"),
+            e.repo.join(".ai-dev-team/workspace/02_tasks.md"),
             BOARD_MD.replace("| T2 | two", "| T2 | two!"),
         )
         .unwrap();
@@ -2630,7 +2672,7 @@ while IFS= read -r l; do :; done
     fn a_write_right_after_a_reload_is_seen_on_the_next_pass() {
         // Review P2-0 R1-1: the stamp used to be read after the reload let the lock go.
         let e = env();
-        let md = e.repo.join(".vr-team/workspace/02_tasks.md");
+        let md = e.repo.join(".ai-dev-team/workspace/02_tasks.md");
         fs::write(&md, BOARD_MD).unwrap();
         {
             let lock = acquired(&e.repo);
@@ -2687,7 +2729,7 @@ while IFS= read -r l; do :; done
         let t0 = Instant::now();
         assert!(!rt.step(false, Some(&plain), t0));
         assert!(rt.get().is_none());
-        fs::create_dir_all(plain.join(".vr-team")).unwrap();
+        fs::create_dir_all(plain.join(".ai-dev-team")).unwrap();
         assert!(
             !rt.step(false, Some(&plain), t0 + Duration::from_secs(1)),
             "not due yet"
@@ -2930,7 +2972,7 @@ while IFS= read -r l; do :; done
     fn a_stopped_runtime_lets_the_lock_go_while_a_call_thread_still_holds_it() {
         // review_P2-final L1: a call in flight keeps the tools (and the lock) alive.
         let e = env();
-        fs::write(e.repo.join(".vr-team/workspace/02_tasks.md"), BOARD_MD).unwrap();
+        fs::write(e.repo.join(".ai-dev-team/workspace/02_tasks.md"), BOARD_MD).unwrap();
         let o = owner(&e, Instant::now());
         let held = Arc::clone(o.lock().unwrap());
         let mut store =
@@ -3011,7 +3053,7 @@ while IFS= read -r l; do :; done
     fn a_markdown_board_with_no_json_and_no_row_in_progress_is_imported_by_the_runtime() {
         // QC D1 (AC-O1): no command needed; a busy one is told once and left to the command.
         let e = env();
-        let ws = e.repo.join(".vr-team/workspace");
+        let ws = e.repo.join(".ai-dev-team/workspace");
         fs::write(ws.join("02_tasks-x.md"), BOARD_MD).unwrap();
         let busy = BOARD_MD.replacen("| queued |", "| in progress |", 1);
         fs::write(ws.join("02_tasks-y.md"), &busy).unwrap();

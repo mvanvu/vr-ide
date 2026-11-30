@@ -49,6 +49,15 @@ pub fn not_available(lang: crate::i18n::Lang, feature: &str) -> String {
     tf(lang, "place.not_available", &[("feature", &name)])
 }
 
+/// Whether `rule` lets a command run while `active` is the active place: a local-only feature
+/// runs only while LOCAL is active (SEC-S3); everything else runs on any place.
+pub fn allowed_at(rule: Where, active: vr_core::place::PlaceId) -> bool {
+    match rule {
+        Where::LocalOnly(_) => active.is_local(),
+        Where::Any | Where::Placed => true,
+    }
+}
+
 /// The server side of a remote window: the connection and the file system on top of it.
 pub struct RemotePlace {
     remote: Remote,
@@ -204,12 +213,25 @@ impl App {
         if place.fs.kind() != PlaceKind::Remote {
             return Err(BecomeRemoteError::NotRemoteFs);
         }
+        // The window's SSH place in `places` (S2), which becomes the active one.
+        let Some(id) = self.map_window_place(
+            place.target(),
+            &place.remote,
+            place.fs.clone(),
+            place.server.clone(),
+        ) else {
+            return Err(BecomeRemoteError::NotRemoteFs);
+        };
         // The fence first: from the moment the window is remote, no lower-crate entry point may
         // reach a local path the server named.
         if FENCE_ENABLED {
             vr_core::fence::arm(fence_allowed());
         }
         self.place.0 = Place::Remote(Box::new(place));
+        // In the single-place window every open tab is the place's (as the old code reads it).
+        for v in &mut self.views {
+            v.place = id;
+        }
         // A Replace in Project opened while local would write local files on its next Enter: the
         // row closes and its preview goes (a replace already writing keeps its job; the fence
         // stops its local writes from here on).
@@ -247,6 +269,7 @@ impl App {
         self.explorer.menu = None;
         self.modal_since = None;
         self.place.0 = Place::default();
+        self.unmap_window_place();
         if FENCE_ENABLED {
             vr_core::fence::disarm();
         }
@@ -284,6 +307,11 @@ impl App {
 
     /// The command guard: `true` when `rule` lets the command run in this window, else the
     /// refusal notice is shown.
+    ///
+    /// Still decided by [`App::is_remote`] (review_S0 B5): the explorer sections and terminal
+    /// places that [`App::active_place`] reads land in S3–S5, so in the old remote window with
+    /// no document open it would fall back to LOCAL and let local-only commands through. S10a
+    /// switches this to `allowed_at(rule, self.active_place())`.
     pub(crate) fn place_allows(&mut self, rule: Where) -> bool {
         match rule {
             Where::LocalOnly(feature) if self.is_remote() => {

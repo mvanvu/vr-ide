@@ -2,7 +2,7 @@
 //! markdown board (`02_tasks*.md`) is rendered from it after every change (plan "Board",
 //! AC-O1, AC-O2, AC-O12, SEC-O11).
 //!
-//! - Every file is opened relative to a no-follow handle of the repo's `.vr-team/` and its
+//! - Every file is opened relative to a no-follow handle of the repo's `.ai-dev-team/` and its
 //!   `workspace/`, with `O_NOFOLLOW` on the last component; writes go temp + rename.
 //! - Writers take an exclusive `flock` on the workspace directory and check the revision they
 //!   last saw against the one on disk; a mismatch is `Stale` and the caller retries.
@@ -17,7 +17,7 @@
 //! - The markdown is renamed before the JSON is written: a crash between the two leaves a
 //!   markdown that the next open re-imports, so table changes are not lost; a runtime-only change
 //!   (runtime fields, pids) of that commit is, and `reconcile` pauses a row left without its pid.
-//! - One orchestrator per repo: `OrchestratorLock` holds `flock` on `.vr-team/orchestrator.lock`
+//! - One orchestrator per repo: `OrchestratorLock` holds `flock` on `.ai-dev-team/orchestrator.lock`
 //!   for its owner's lifetime; any other instance opens the store read-only. Reconcile runs once
 //!   per lock and board, when the runtime calls `reconcile` at start.
 
@@ -41,7 +41,7 @@ use super::board_md;
 pub const TEAM_DIR: &str = super::STATE_DIR;
 pub const WORKSPACE_DIR: &str = "workspace";
 pub const ORCHESTRATOR_LOCK: &str = "orchestrator.lock";
-/// Lines `.vr-team/.gitignore` must hold once a board JSON exists.
+/// Lines `.ai-dev-team/.gitignore` must hold once a board JSON exists.
 pub const TEAM_IGNORE_LINES: &[&str] = &["workspace/board-*.json", "/orchestrator.lock"];
 /// The task worktrees; written to the repo's `info/exclude` (see `ensure_ignore_lines`).
 pub const WORKTREES_IGNORE_LINE: &str = ".claude/worktrees/";
@@ -73,7 +73,7 @@ fn encode(file: &StoreFile, name: &str) -> Result<Vec<u8>> {
 pub enum StoreError {
     /// The feature name is not `[A-Za-z0-9-]{1,32}`.
     BadFeature(String),
-    /// `.vr-team/` or `workspace/` is missing, not a directory, or a symlink.
+    /// `.ai-dev-team/` or `workspace/` is missing, not a directory, or a symlink.
     NotADirectory(PathBuf),
     /// A board file is a symlink or not a regular file; it is left as it is.
     NotARegularFile(String),
@@ -171,7 +171,7 @@ type Result<T> = std::result::Result<T, StoreError>;
 pub struct OrchestratorLock {
     /// None once released: owner stores holding this lock refuse every write from then on.
     fd: Mutex<Option<OwnedFd>>,
-    /// `(st_dev, st_ino)` of the repo's `.vr-team/`: an owner store only opens that repo.
+    /// `(st_dev, st_ino)` of the repo's `.ai-dev-team/`: an owner store only opens that repo.
     team_id: (u64, u64),
     /// Boards already reconciled under this lock.
     reconciled: Mutex<BTreeSet<String>>,
@@ -185,7 +185,7 @@ fn dir_id(fd: &OwnedFd) -> Result<(u64, u64)> {
 impl OrchestratorLock {
     /// Takes the repo's orchestrator lock; `None` when another instance holds it (that instance
     /// then gets read-only stores and its leaders run the prose path, AC-O12). The holder adds
-    /// `/orchestrator.lock` to `.vr-team/.gitignore` when missing (best effort).
+    /// `/orchestrator.lock` to `.ai-dev-team/.gitignore` when missing (best effort).
     pub fn try_acquire(repo: &Path) -> Result<Option<OrchestratorLock>> {
         let team = open_team_dir(repo)?;
         let fd = rustix::fs::openat(
@@ -216,10 +216,16 @@ impl OrchestratorLock {
     /// L1): another runtime can take it at once, and every owner store on this lock refuses
     /// writes from then on ([`StoreError::Released`]).
     pub fn release(&self) {
-        drop(self.fd.lock().unwrap_or_else(|e| e.into_inner()).take());
+        let fd = self.fd.lock().unwrap_or_else(|e| e.into_inner()).take();
+        // Unlock, not only close: a child another thread forked meanwhile shares the open file
+        // until it execs, and a close alone would leave the lock held for that long (RL-1b).
+        if let Some(fd) = &fd {
+            let _ = rustix::fs::flock(fd, FlockOperation::Unlock);
+        }
+        drop(fd);
     }
 
-    /// Whether this lock was taken on `repo` (same `.vr-team/` folder, as `BoardStore::open`
+    /// Whether this lock was taken on `repo` (same `.ai-dev-team/` folder, as `BoardStore::open`
     /// checks); false when the folder cannot be opened.
     pub(crate) fn is_for(&self, repo: &Path) -> bool {
         open_team_dir(repo)
@@ -1158,15 +1164,15 @@ fn no_follow_error(e: Errno, name: &str) -> StoreError {
     }
 }
 
-/// The repo's `.vr-team/`, refused when it is a symlink or not a directory.
+/// The repo's `.ai-dev-team/`, refused when it is a symlink or not a directory.
 fn open_team_dir(repo: &Path) -> Result<OwnedFd> {
     open_team_dir_named(repo, TEAM_DIR)
 }
 
 /// The state folder a store reads: [`TEAM_DIR`], except that a read-only viewer takes the legacy
-/// folder when `.vr-team/` does not exist (D110; a repo not yet migrated). Only "does not exist"
-/// falls back: a link or a file named `.vr-team` is refused as before.
-/// The features of the boards in the workspace a read-only view of `repo` reads (`.vr-team/`,
+/// folder when `.ai-dev-team/` does not exist (D120; a repo not yet migrated). Only "does not exist"
+/// falls back: a link or a file named `.ai-dev-team` is refused as before.
+/// The features of the boards in the workspace a read-only view of `repo` reads (`.ai-dev-team/`,
 /// else the legacy folder), from their markdown (`02_tasks.md` → `main`, `02_tasks-<f>.md`) or
 /// their JSON (`board-<f>.json`); sorted, each once, valid names only. Names only: nothing is
 /// opened or followed.
@@ -1229,7 +1235,7 @@ fn open_team_dir_named(repo: &Path, name: &str) -> Result<OwnedFd> {
     .map_err(|_| StoreError::NotADirectory(path))
 }
 
-/// `.vr-team/workspace/`, created (0755) by the owner when missing; never a symlink.
+/// `.ai-dev-team/workspace/`, created (0755) by the owner when missing; never a symlink.
 fn open_workspace(team: &OwnedFd, repo: &Path, team_name: &str, create: bool) -> Result<OwnedFd> {
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let path = repo.join(team_name).join(WORKSPACE_DIR);
@@ -1271,7 +1277,7 @@ fn read_no_follow(dir: &OwnedFd, name: &str) -> Result<Option<Vec<u8>>> {
     Ok(Some(out))
 }
 
-/// Reads `.vr-team/<name>` (`in_workspace`: `.vr-team/workspace/<name>`) without following a
+/// Reads `.ai-dev-team/<name>` (`in_workspace`: `.ai-dev-team/workspace/<name>`) without following a
 /// link at any step, capped like a board file; `None` when it does not exist. For the tools that
 /// read team files (profile, local.md, threat model) next to the boards.
 pub fn read_team_file(repo: &Path, in_workspace: bool, name: &str) -> Result<Option<Vec<u8>>> {
@@ -1293,7 +1299,7 @@ pub fn read_team_file(repo: &Path, in_workspace: bool, name: &str) -> Result<Opt
     }
 }
 
-/// Appends `text` to `.vr-team/workspace/<name>` (created 0644 when missing) without following a
+/// Appends `text` to `.ai-dev-team/workspace/<name>` (created 0644 when missing) without following a
 /// link at any step: the old content plus `text` go to a temp file that is renamed into place,
 /// so a reader never sees half of it. The whole file stays under the board file cap. For the
 /// notes a worker hands over with report_done (P2-12b); the owner of the orchestrator lock only.
@@ -1343,7 +1349,7 @@ fn write_temp(dir: &OwnedFd, name: &str, body: &[u8], mode: Mode) -> Result<Stri
 
 // ---------------------------------------------------------------- ignore lines
 
-/// Adds the board ignore lines to `.vr-team/.gitignore`, and `.claude/worktrees/` to the
+/// Adds the board ignore lines to `.ai-dev-team/.gitignore`, and `.claude/worktrees/` to the
 /// repo's `info/exclude`, when missing. `info/exclude` rather than `.gitignore`: it is local to
 /// the clone, so vr-ide never leaves a change in a tracked file of a project it opens. Returns
 /// one notice per file it could not update.
@@ -1489,17 +1495,17 @@ mod tests {
             .prefix("vr-p2-2-store-")
             .tempdir()
             .unwrap();
-        fs::create_dir_all(dir.path().join(".vr-team/workspace")).unwrap();
+        fs::create_dir_all(dir.path().join(".ai-dev-team/workspace")).unwrap();
         fs::create_dir_all(dir.path().join(".git/info")).unwrap();
         dir
     }
 
     fn md_path(repo: &Path) -> PathBuf {
-        repo.join(".vr-team/workspace/02_tasks-x.md")
+        repo.join(".ai-dev-team/workspace/02_tasks-x.md")
     }
 
     fn json_path(repo: &Path) -> PathBuf {
-        repo.join(".vr-team/workspace/board-x.json")
+        repo.join(".ai-dev-team/workspace/board-x.json")
     }
 
     fn board_md(rows: &[(&str, &str)]) -> String {
@@ -1729,26 +1735,30 @@ mod tests {
         }
         assert!(!json_path(dir.path()).exists());
 
-        // A linked workspace or team directory is not under the repo's .vr-team/.
+        // A linked workspace or team directory is not under the repo's .ai-dev-team/.
         let elsewhere = tempfile::Builder::new()
             .prefix("vr-p2-2-elsewhere-")
             .tempdir()
             .unwrap();
-        fs::remove_dir_all(dir.path().join(".vr-team/workspace")).unwrap();
-        symlink(elsewhere.path(), dir.path().join(".vr-team/workspace")).unwrap();
+        fs::remove_dir_all(dir.path().join(".ai-dev-team/workspace")).unwrap();
+        symlink(elsewhere.path(), dir.path().join(".ai-dev-team/workspace")).unwrap();
         let err = BoardStore::open(dir.path(), FEATURE, Access::Owner(l.clone())).unwrap_err();
         assert!(matches!(err, StoreError::NotADirectory(_)), "{err:?}");
         assert_eq!(fs::read_dir(elsewhere.path()).unwrap().count(), 0);
 
         let other = repo();
-        fs::remove_dir_all(other.path().join(".vr-team")).unwrap();
-        symlink(elsewhere.path(), other.path().join(".vr-team")).unwrap();
+        fs::remove_dir_all(other.path().join(".ai-dev-team")).unwrap();
+        symlink(elsewhere.path(), other.path().join(".ai-dev-team")).unwrap();
         assert!(matches!(
             OrchestratorLock::try_acquire(other.path()),
             Err(StoreError::NotADirectory(_))
         ));
         let third = repo();
-        symlink(&outside, third.path().join(".vr-team/orchestrator.lock")).unwrap();
+        symlink(
+            &outside,
+            third.path().join(".ai-dev-team/orchestrator.lock"),
+        )
+        .unwrap();
         assert!(matches!(
             OrchestratorLock::try_acquire(third.path()),
             Err(StoreError::NotARegularFile(_))
@@ -1899,7 +1909,7 @@ mod tests {
             ("prose won the race", "fix")
         );
         assert_eq!(json_revision(dir.path()), 3);
-        let leftovers: Vec<_> = fs::read_dir(dir.path().join(".vr-team/workspace"))
+        let leftovers: Vec<_> = fs::read_dir(dir.path().join(".ai-dev-team/workspace"))
             .unwrap()
             .filter_map(|e| e.ok())
             .filter(|e| e.file_name().to_string_lossy().contains("vr-tmp"))
@@ -1909,7 +1919,7 @@ mod tests {
 
     /// Rename-based save, as editors and prose leaders do.
     fn prose_save(repo: &Path, text: &str) {
-        let tmp = repo.join(".vr-team/workspace/prose-save.tmp");
+        let tmp = repo.join(".ai-dev-team/workspace/prose-save.tmp");
         fs::write(&tmp, text).unwrap();
         fs::rename(&tmp, md_path(repo)).unwrap();
     }
@@ -1994,7 +2004,7 @@ mod tests {
         let viewer = BoardStore::open(dir.path(), FEATURE, Access::ReadOnly).unwrap();
         assert_eq!(viewer.board().unwrap().rows.len(), 1);
         assert!(!json_path(dir.path()).exists());
-        assert!(!dir.path().join(".vr-team/.gitignore").exists());
+        assert!(!dir.path().join(".ai-dev-team/.gitignore").exists());
 
         let first = OrchestratorLock::try_acquire(dir.path()).unwrap().unwrap();
         assert!(OrchestratorLock::try_acquire(dir.path()).unwrap().is_none());
@@ -2197,10 +2207,10 @@ mod tests {
         let dir = repo();
         let l = lock(dir.path());
         assert_eq!(
-            read(&dir.path().join(".vr-team/.gitignore")),
+            read(&dir.path().join(".ai-dev-team/.gitignore")),
             "/orchestrator.lock\n"
         );
-        let ws = dir.path().join(".vr-team/workspace");
+        let ws = dir.path().join(".ai-dev-team/workspace");
         fs::write(ws.join(".02_tasks-x.md.vr-tmp-1-2"), "old").unwrap();
         fs::write(ws.join(".board-x.json.vr-tmp-1-3"), "old").unwrap();
         fs::write(ws.join(".02_tasks-y.md.vr-tmp-1-4"), "other board").unwrap();
@@ -2234,14 +2244,14 @@ mod tests {
                 1,
                 "{notices:?}"
             );
-            let aside: Vec<String> = fs::read_dir(dir.path().join(".vr-team/workspace"))
+            let aside: Vec<String> = fs::read_dir(dir.path().join(".ai-dev-team/workspace"))
                 .unwrap()
                 .filter_map(|e| e.ok())
                 .map(|e| e.file_name().to_string_lossy().into_owned())
                 .filter(|n| n.starts_with("board-x.corrupt-") && n.ends_with(".json"))
                 .collect();
             assert_eq!(aside.len(), 1);
-            let kept = dir.path().join(".vr-team/workspace").join(&aside[0]);
+            let kept = dir.path().join(".ai-dev-team/workspace").join(&aside[0]);
             assert_eq!(read(&kept), body);
             // The markdown is imported in its place; a later reload says nothing more.
             assert_eq!(s.board().unwrap().rows.len(), 1);
@@ -2253,12 +2263,12 @@ mod tests {
     #[test]
     fn ignore_lines_are_written_once_at_board_creation() {
         let dir = repo();
-        fs::write(dir.path().join(".vr-team/.gitignore"), "/local.md").unwrap();
+        fs::write(dir.path().join(".ai-dev-team/.gitignore"), "/local.md").unwrap();
         fs::write(md_path(dir.path()), board_md(&[("T1", "queued")])).unwrap();
         let l = lock(dir.path());
         let mut s = owner(dir.path(), &l);
         assert!(s.take_notices().is_empty());
-        let team = read(&dir.path().join(".vr-team/.gitignore"));
+        let team = read(&dir.path().join(".ai-dev-team/.gitignore"));
         assert_eq!(
             team,
             "/local.md\n/orchestrator.lock\nworkspace/board-*.json\n"
@@ -2266,7 +2276,7 @@ mod tests {
         let exclude = read(&dir.path().join(".git/info/exclude"));
         assert_eq!(exclude, ".claude/worktrees/\n");
         assert!(ensure_ignore_lines(dir.path()).is_empty());
-        assert_eq!(read(&dir.path().join(".vr-team/.gitignore")), team);
+        assert_eq!(read(&dir.path().join(".ai-dev-team/.gitignore")), team);
         assert_eq!(read(&dir.path().join(".git/info/exclude")), exclude);
 
         // A pattern that already covers the worktrees is left alone.
@@ -2368,7 +2378,7 @@ mod tests {
         )
         .unwrap();
         // Take the names the next sequence numbers would give, this second and the next.
-        let ws = dir.path().join(".vr-team/workspace");
+        let ws = dir.path().join(".ai-dev-team/workspace");
         let secs = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -2405,8 +2415,12 @@ mod tests {
         let root = dir.path();
         let outside = tempfile::tempdir().unwrap();
         fs::write(outside.path().join("local.md"), "secret").unwrap();
-        fs::write(root.join(".vr-team/project-profile.md"), "profile").unwrap();
-        fs::write(root.join(".vr-team/workspace/02_threat-model-x.md"), "tm").unwrap();
+        fs::write(root.join(".ai-dev-team/project-profile.md"), "profile").unwrap();
+        fs::write(
+            root.join(".ai-dev-team/workspace/02_threat-model-x.md"),
+            "tm",
+        )
+        .unwrap();
         assert_eq!(
             read_team_file(root, false, "project-profile.md").unwrap(),
             Some(b"profile".to_vec())
@@ -2420,7 +2434,7 @@ mod tests {
         // A linked file.
         symlink(
             outside.path().join("local.md"),
-            root.join(".vr-team/local.md"),
+            root.join(".ai-dev-team/local.md"),
         )
         .unwrap();
         assert!(matches!(
@@ -2428,13 +2442,13 @@ mod tests {
             Err(StoreError::NotARegularFile(_))
         ));
         // A linked workspace/.
-        fs::remove_dir_all(root.join(".vr-team/workspace")).unwrap();
-        symlink(outside.path(), root.join(".vr-team/workspace")).unwrap();
+        fs::remove_dir_all(root.join(".ai-dev-team/workspace")).unwrap();
+        symlink(outside.path(), root.join(".ai-dev-team/workspace")).unwrap();
         assert_eq!(read_team_file(root, true, "local.md").unwrap(), None);
-        // A linked .vr-team/.
+        // A linked .ai-dev-team/.
         let other = repo();
-        fs::remove_dir_all(other.path().join(".vr-team")).unwrap();
-        symlink(outside.path(), other.path().join(".vr-team")).unwrap();
+        fs::remove_dir_all(other.path().join(".ai-dev-team")).unwrap();
+        symlink(outside.path(), other.path().join(".ai-dev-team")).unwrap();
         assert_eq!(
             read_team_file(other.path(), false, "local.md").unwrap(),
             None
@@ -2459,7 +2473,7 @@ mod tests {
                 });
             }
         });
-        let body = fs::read_to_string(root.join(".vr-team/workspace/04_dev_T1.md")).unwrap();
+        let body = fs::read_to_string(root.join(".ai-dev-team/workspace/04_dev_T1.md")).unwrap();
         for t in 0..8 {
             for i in 0..15 {
                 assert_eq!(body.matches(&format!("<{t}-{i}>\n")).count(), 1, "{t}-{i}");

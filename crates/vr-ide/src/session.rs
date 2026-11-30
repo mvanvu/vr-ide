@@ -12,6 +12,10 @@
 //!   the AI panel's own section ([`AiSection`]). Never kept: buffer text, terminal input,
 //!   commands, ssh lines or anything secret; a restore starts each terminal as a fresh shell
 //!   and runs nothing else.
+//! - An IDE reload (D116, `crate::reload`) hands the same snapshot to the vr-ide it starts in a
+//!   one-shot file of its own (`reload/<pid>.toml`, written like this one, removed once restored),
+//!   with a `[reload]` section: the foreground command of each terminal, typed into it again.
+//!   That section is dropped from the session file on load.
 //! - Only the window holding the exclusive lock on `session.lock` writes the file; a second
 //!   `--session` window says so and runs without saving.
 //! - Writes are atomic (a private temp file in the same folder, fsync, rename), 0600 inside a
@@ -91,6 +95,65 @@ pub struct Session {
     /// The team Board or Agent view the AI panel showed (P2-15, AC-O9): kind and task ID only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub view: Option<TeamView>,
+    /// Only in the one-shot file an IDE reload hands to the vr-ide it starts (D116, RL-1);
+    /// never written to, nor read from, the session file itself.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reload: Option<ReloadSection>,
+}
+
+/// `[reload]`: what an IDE reload (D116) hands to the next vr-ide besides the session.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ReloadSection {
+    /// The window that reloaded kept the session file: the new one takes the session over.
+    pub keep_session: bool,
+    /// The commands the terminals ran, typed into them again once their shells start.
+    pub commands: Vec<TerminalCommand>,
+    /// Where the unsaved buffers were kept (the recovery folder), for the notice.
+    pub kept: Vec<PathBuf>,
+    /// Terminals that ran a command which is not run again (a pipeline, a redirect, an
+    /// interactive shell or one that could not be read in full), for the notice.
+    pub skipped: usize,
+}
+
+/// A terminal's foreground command at reload: its argv and its folder.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TerminalCommand {
+    /// Index into [`TerminalLayout::folders`].
+    pub terminal: usize,
+    pub argv: Vec<String>,
+    pub cwd: PathBuf,
+}
+
+/// Most arguments a re-run command may have, and its longest argv in bytes (all arguments).
+pub const MAX_ARGS: usize = 256;
+pub const MAX_ARGV_BYTES: usize = 16 * 1024;
+
+impl TerminalCommand {
+    /// Safe to type into a shell: arguments with no control character (a tab or a newline
+    /// would complete or run part of the line, an escape would be a key), within the caps,
+    /// and a plain absolute folder.
+    pub fn typable(&self) -> bool {
+        !self.argv.is_empty()
+            && !self.argv[0].is_empty()
+            && self.argv.len() <= MAX_ARGS
+            && self.argv.iter().map(String::len).sum::<usize>() <= MAX_ARGV_BYTES
+            && self.argv.iter().all(|a| !a.chars().any(char::is_control))
+            && self
+                .cwd
+                .to_str()
+                .is_some_and(|c| !c.chars().any(char::is_control))
+            && plain_absolute(&self.cwd)
+    }
+}
+
+/// The folder of the reload files, in the state folder (private, as the state folder).
+pub const RELOAD_DIR: &str = "reload";
+
+/// The reload file of the vr-ide with pid `pid`, relative to the state folder.
+pub fn reload_file_name(pid: u32) -> PathBuf {
+    Path::new(RELOAD_DIR).join(format!("{pid}.toml"))
 }
 
 /// [`TeamView::kind`] of the Board view.
@@ -193,6 +256,11 @@ pub struct AiSession {
     /// checked again on reopen. Any other value is cleared on load (ordinary).
     #[serde(skip_serializing_if = "String::is_empty")]
     pub kind: String,
+    /// The team run of a team tab (P4-2a): the id of its run record under `<state>/team/runs`,
+    /// which holds the ai-dev-team commit the run pinned. An id, never a path or commit; any
+    /// value that is not a run id, or on an ordinary tab, is cleared on load.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub run: String,
 }
 
 /// [`AiSession::kind`] of a team tab.
@@ -220,21 +288,24 @@ pub struct Restore {
     notices: Vec<(NoticeLevel, StartNotice)>,
     /// Another window holds the lock (not a lock error).
     other_window: bool,
+    /// Started by an IDE reload (D116): the AI section reopens even in a window that does not
+    /// keep the session (it was this window's own).
+    reloaded: bool,
+    /// The reload file read: removed once the restore is done (a crash before leaves it for
+    /// another `--reload` start).
+    reload_file: Option<PathBuf>,
 }
 
-/// Takes the lock and reads the session kept in `dir`; without one (or with a file that is
-/// ignored or unreadable) the workspace has no folder (D1); a session saved without a folder
-/// starts without one again (AC-4).
-pub fn start(dir: &Path) -> Started {
-    let file = dir.join(SESSION_FILE);
-    let mut notices = Vec::new();
-    let mut other_window = false;
+/// The session lock, or why not (a notice); true when another window holds it.
+fn lock_or_notice(
+    dir: &Path,
+    notices: &mut Vec<(NoticeLevel, StartNotice)>,
+) -> (Option<File>, bool) {
     let lock = match take_lock(dir) {
         Ok(Some(f)) => Some(f),
         Ok(None) => {
-            other_window = true;
             notices.push((NoticeLevel::Warning, StartNotice::AnotherWindow));
-            None
+            return (None, true);
         }
         Err(e) => {
             notices.push((
@@ -250,9 +321,24 @@ pub fn start(dir: &Path) -> Started {
     if lock.is_some() {
         remove_stale_temps(dir);
     }
+    (lock, false)
+}
+
+/// Takes the lock and reads the session kept in `dir`; without one (or with a file that is
+/// ignored or unreadable) the workspace has no folder (D1); a session saved without a folder
+/// starts without one again (AC-4).
+pub fn start(dir: &Path) -> Started {
+    let file = dir.join(SESSION_FILE);
+    let mut notices = Vec::new();
+    let (lock, other_window) = lock_or_notice(dir, &mut notices);
     let session = match load(&file) {
         Loaded::Missing => None,
-        Loaded::Read(s) => Some(sanitize(*s)),
+        // A `[reload]` section belongs to the one-shot reload file only: commands are never
+        // run from the session file (D116).
+        Loaded::Read(s) => Some(Session {
+            reload: None,
+            ..sanitize(*s)
+        }),
         Loaded::Ignored(reason) => {
             notices.push((NoticeLevel::Error, StartNotice::Ignored(reason)));
             None
@@ -271,16 +357,7 @@ pub fn start(dir: &Path) -> Started {
             None
         }
     };
-    // `from_paths` refuses only an empty list: no folder saved is no folder now.
-    let (workspace, refused) = session
-        .as_ref()
-        .and_then(|s| Workspace::from_paths(&s.roots).ok())
-        .unwrap_or_else(|| (Workspace::empty(), Vec::new()));
-    for e in refused {
-        if !matches!(e, WorkspaceError::Duplicate { .. }) {
-            notices.push((NoticeLevel::Warning, StartNotice::Refused(e)));
-        }
-    }
+    let workspace = workspace_of(session.as_ref(), &mut notices);
     Started {
         workspace,
         restore: Restore {
@@ -288,19 +365,137 @@ pub fn start(dir: &Path) -> Started {
             session,
             notices,
             other_window,
+            reloaded: false,
+            reload_file: None,
         },
     }
+}
+
+/// The workspace a session names; `from_paths` refuses only an empty list: no folder saved is
+/// no folder now.
+fn workspace_of(
+    session: Option<&Session>,
+    notices: &mut Vec<(NoticeLevel, StartNotice)>,
+) -> Workspace {
+    let (workspace, refused) = session
+        .and_then(|s| Workspace::from_paths(&s.roots).ok())
+        .unwrap_or_else(|| (Workspace::empty(), Vec::new()));
+    for e in refused {
+        if !matches!(e, WorkspaceError::Duplicate { .. }) {
+            notices.push((NoticeLevel::Warning, StartNotice::Refused(e)));
+        }
+    }
+    workspace
+}
+
+/// The start of a vr-ide an IDE reload started (D116): reads the reload file the vr-ide with
+/// pid `pid` wrote in `dir` (with the same checks as the session file); [`restore`] removes it
+/// once done. A file refused (a link, not the user's, writable by others, unreadable) is
+/// removed at once. When that window kept the session, this one takes the lock and keeps it
+/// from now on; otherwise it never writes the session file.
+pub fn start_reload(dir: &Path, pid: u32) -> Started {
+    let file = dir.join(reload_file_name(pid));
+    let mut notices = Vec::new();
+    let mut reload_file = None;
+    let session = match load(&file) {
+        Loaded::Read(s) => {
+            reload_file = Some(file.clone());
+            Some(sanitize(*s))
+        }
+        Loaded::Missing => {
+            notices.push((NoticeLevel::Error, StartNotice::Ignored("cannot read it")));
+            None
+        }
+        Loaded::Ignored(reason) => {
+            // A link is removed, never followed.
+            let _ = std::fs::remove_file(&file);
+            notices.push((NoticeLevel::Error, StartNotice::Ignored(reason)));
+            None
+        }
+        Loaded::Corrupt { line, .. } => {
+            let _ = std::fs::remove_file(&file);
+            let text = StartNotice::Unreadable {
+                line,
+                kept: Kept::No,
+            };
+            notices.push((NoticeLevel::Error, text));
+            None
+        }
+    };
+    let keep = session
+        .as_ref()
+        .and_then(|s| s.reload.as_ref())
+        .is_some_and(|r| r.keep_session);
+    let (lock, other_window) = if keep {
+        lock_or_notice(dir, &mut notices)
+    } else {
+        (None, false)
+    };
+    let workspace = workspace_of(session.as_ref(), &mut notices);
+    Started {
+        workspace,
+        restore: Restore {
+            keeper: Keeper::new(dir.join(SESSION_FILE), lock),
+            session,
+            notices,
+            other_window,
+            reloaded: true,
+            reload_file,
+        },
+    }
+}
+
+/// Writes the reload file `file` (private and atomic, as the session file).
+pub(crate) fn write_reload(file: &Path, s: &Session) -> io::Result<()> {
+    let body = toml::to_string(s).map_err(io::Error::other)?;
+    write_file(
+        file,
+        format!("# vr-ide reload: read once by the vr-ide it starts\n{body}").as_bytes(),
+    )
+}
+
+/// Whether this window keeps the session file (an IDE reload hands that on).
+pub(crate) fn keeps(app: &App) -> bool {
+    keeper_saves(app)
+}
+
+/// What the window has open now with the AI panel as it is (a window without `--session`
+/// does not track it otherwise): what an IDE reload hands on.
+pub(crate) fn snapshot_for_reload(app: &mut App) -> Session {
+    crate::ai::restore::report(app);
+    let mut s = snapshot(app);
+    if !app.is_remote() {
+        s.ai = crate::ai::restore::capture(app);
+    }
+    s
 }
 
 /// Puts the session back into `app` (built on [`Started::workspace`], with the file watcher
 /// started) and keeps it from now on. Files are read as they are on disk now.
 pub fn restore(app: &mut App, r: Restore) {
     let Restore {
-        mut keeper,
+        keeper,
         session,
         notices,
         other_window,
+        reloaded,
+        reload_file,
     } = r;
+    restore_session(app, keeper, session, notices, other_window, reloaded);
+    // One shot, once the restore is done: a second start never runs the commands again.
+    if let Some(f) = reload_file {
+        let _ = std::fs::remove_file(f);
+    }
+}
+
+fn restore_session(
+    app: &mut App,
+    mut keeper: Keeper,
+    session: Option<Session>,
+    notices: Vec<(NoticeLevel, StartNotice)>,
+    other_window: bool,
+    reloaded: bool,
+) {
     for (level, notice) in notices {
         app.notify(level, notice.text(app.lang()));
     }
@@ -308,8 +503,9 @@ pub fn restore(app: &mut App, r: Restore) {
         keeper.ai = s.ai.clone();
         // Only the window that keeps the session resumes its agents: the holder of the lock
         // already runs them in the same folders and accounts, and a second copy would resume
-        // the same conversations (D2, D7).
-        if keeper.saves() {
+        // the same conversations (D2, D7). A reload's section is its own window's: the agents
+        // it ran ended with it.
+        if keeper.saves() || reloaded {
             keeper.restored_ai = Some(s.ai.clone());
             // Never in a remote window: its sanitized session has no view.
             keeper.restored_view = s.view.clone();
@@ -328,17 +524,52 @@ pub fn restore(app: &mut App, r: Restore) {
     };
     // A remote window's session: a recent remote row, nothing opened, nothing connected.
     if let Some(r) = &s.remote {
-        if keeper_saves(app) {
+        if keeper_saves(app) || reloaded {
             app.remote_ui.record_recent(&r.host, r.folders.clone());
+        }
+        if let Some(reload) = &s.reload {
+            reload_notice(app, 0, reload);
         }
         return;
     }
     restore_explorer(app, &s.expanded);
     let skipped = restore_tabs(app, &s);
-    restore_terminal(app, &s.terminal);
+    let commands = s.reload.as_ref().map_or(&[][..], |r| &r.commands[..]);
+    let ran = restore_terminal(app, &s.terminal, commands);
     if !skipped.is_empty() {
         app.warn(skipped_notice(app.lang(), &skipped));
     }
+    if let Some(reload) = &s.reload {
+        reload_notice(app, ran, reload);
+    }
+}
+
+/// D116: one notice once the reloaded window is up.
+fn reload_notice(app: &mut App, ran: usize, r: &ReloadSection) {
+    let lang = app.lang();
+    let mut text = crate::i18n::pick(
+        ran,
+        crate::i18n::tf(lang, "reload.done_one", &[("n", &ran)]),
+        crate::i18n::tf(lang, "reload.done_many", &[("n", &ran)]),
+    );
+    let skipped = r.skipped;
+    if skipped > 0 {
+        text.push_str(&crate::i18n::pick(
+            skipped,
+            crate::i18n::tf(lang, "reload.skipped_one", &[("n", &skipped)]),
+            crate::i18n::tf(lang, "reload.skipped_many", &[("n", &skipped)]),
+        ));
+    }
+    let kept = &r.kept;
+    if !kept.is_empty() {
+        let list: Vec<String> = kept.iter().map(|p| shown_name(app, p)).collect();
+        text.push_str(&crate::i18n::tf(
+            lang,
+            "reload.kept",
+            &[("files", &list.join(", "))],
+        ));
+    }
+    app.info(text);
 }
 
 fn keeper_saves(app: &App) -> bool {
@@ -453,7 +684,9 @@ fn place_cursor(app: &mut App, di: usize, t: &TabState) {
     view.follow_cursor = false;
 }
 
-fn restore_terminal(app: &mut App, t: &TerminalLayout) {
+/// Starts the terminals; each command of an IDE reload is typed into its terminal (the PTY
+/// holds the line until the shell reads it). Returns how many were typed.
+fn restore_terminal(app: &mut App, t: &TerminalLayout, commands: &[TerminalCommand]) -> usize {
     let p = &mut app.terminal;
     if let Some(pos) = t.position {
         p.position = pos;
@@ -465,15 +698,30 @@ fn restore_terminal(app: &mut App, t: &TerminalLayout) {
         p.width_percent = w;
         p.width_cols = None;
     }
-    for f in &t.folders {
+    let mut ran = 0;
+    for (i, f) in t.folders.iter().enumerate() {
         let dir = terminal_dir(app, f);
-        crate::commands::terminal::add_tab_in(app, &dir);
+        if !crate::commands::terminal::add_tab_in(app, &dir) {
+            continue;
+        }
+        let Some(c) = commands.iter().find(|c| c.terminal == i) else {
+            continue;
+        };
+        let Some(line) = crate::reload::command_line(c, &dir) else {
+            continue;
+        };
+        if let Some(tab) = app.terminal.tabs.last()
+            && tab.write(line.as_bytes()).is_ok()
+        {
+            ran += 1;
+        }
     }
     let p = &mut app.terminal;
     if !p.tabs.is_empty() {
         p.active = t.active.min(p.tabs.len() - 1);
         p.visible = t.shown;
     }
+    ran
 }
 
 /// A terminal's folder when it is an existing folder inside a root; else the first root
@@ -902,17 +1150,8 @@ pub fn snapshot(app: &App) -> Session {
     let p = &app.terminal;
     let mut folders = Vec::new();
     let mut active = 0;
-    // SSH sessions are not reopened (nothing is replayed). A server PTY's folder is a server
-    // path and its pid a server pid: neither is read here nor kept (R24, SEC-R9). An SSH
-    // workspace connect's login runs in vr-ide's state folder and belongs to that connect only.
-    for (i, tab) in p.tabs.iter().enumerate() {
-        if tab.ssh.is_some()
-            || tab.is_remote()
-            || tab.connect_login.is_some()
-            || folders.len() == MAX_TERMINALS
-        {
-            continue;
-        }
+    for i in kept_terminals(app) {
+        let tab = &p.tabs[i];
         if i == p.active {
             active = folders.len();
         }
@@ -947,7 +1186,24 @@ pub fn snapshot(app: &App) -> Session {
             .unwrap_or_default(),
         remote: None,
         view: crate::ai::restore::capture_view(app),
+        reload: None,
     }
+}
+
+/// The terminal tabs the session keeps, in order (their places in
+/// [`TerminalLayout::folders`]). SSH sessions are not reopened (nothing is replayed). A server
+/// PTY's folder is a server path and its pid a server pid: neither is read nor kept (R24,
+/// SEC-R9). An SSH workspace connect's login runs in vr-ide's state folder and belongs to that
+/// connect only.
+pub(crate) fn kept_terminals(app: &App) -> Vec<usize> {
+    app.terminal
+        .tabs
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| t.ssh.is_none() && !t.is_remote() && t.connect_login.is_none())
+        .map(|(i, _)| i)
+        .take(MAX_TERMINALS)
+        .collect()
 }
 
 /// A remote window as saved (SEC-R9): the `[remote]` section and the panel layout; every
@@ -1025,6 +1281,16 @@ pub fn sanitize(mut s: Session) -> Session {
     t.active = t.active.min(t.folders.len().saturating_sub(1));
     s.ai = sanitize_ai(s.ai);
     s.view = s.view.take().and_then(TeamView::sanitized);
+    let folders = s.terminal.folders.len();
+    if let Some(r) = &mut s.reload {
+        // One command per local terminal, only those safe to type (a remote window has none).
+        r.commands.retain(|c| c.terminal < folders && c.typable());
+        r.commands.dedup_by_key(|c| c.terminal);
+        r.commands.truncate(MAX_TERMINALS);
+        r.kept.retain(|p| plain_absolute(p) && utf8(p));
+        r.kept.truncate(MAX_TABS);
+        r.skipped = r.skipped.min(MAX_TERMINALS);
+    }
     s
 }
 
@@ -1045,6 +1311,9 @@ fn sanitize_ai(mut ai: AiSection) -> AiSection {
         // SEC-T9: an unknown kind is an ordinary session.
         if a.kind != AI_KIND_TEAM {
             a.kind.clear();
+        }
+        if a.kind.is_empty() || crate::ai::run_record::RunId::new(&a.run).is_none() {
+            a.run.clear();
         }
     }
     ai.width = ai.width.map(|v| v.clamp(10, 90));

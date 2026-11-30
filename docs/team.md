@@ -1,9 +1,10 @@
 # Dev team
 
-vr-ide carries its own copy of the dev team: a set of Claude Code agents and skills (leader,
-developer, reviewer, QC, monitor) that plan, build, review and test a feature in your project. It
-runs inside a normal AI session of vr-ide. No Claude plugin is installed or needed: vr-ide hands
-the team to `claude` for that one session.
+The dev team is the ai-dev-team Claude Code plugin: a set of agents and skills (leader,
+developer, reviewer, QC) that plan, build, review and test a feature in your project. It runs
+inside a normal AI session of vr-ide. Nothing needs to be installed: vr-ide fetches the plugin
+from its repository and hands a read-only snapshot of it to `claude` for each local session. The
+monitor is vr-ide's own and is not part of the plugin.
 
 Contents: [Start the team](#start-the-team) · [Accounts](#accounts) ·
 [Where the files live](#where-the-files-live) · [Remote windows](#remote-windows) ·
@@ -17,18 +18,19 @@ Contents: [Start the team](#start-the-team) · [Accounts](#accounts) ·
 - Slash command: `/team`, or `/team @account` to pick the account.
 
 It needs the `claude` tool on your `PATH`; without it you get one notice and nothing starts. The
-session opens in the workspace folder (vr-ide asks first when the workspace has several folders or none) and its first prompt is `/vr-team:dev-team`. The prompt is
+session opens in the workspace folder (vr-ide asks first when the workspace has several folders or none) and its first prompt is `/ai-dev-team:dev-team`. The prompt is
 sent only when the conversation is new: resuming or continuing a conversation does not send it
 again. The commands are listed in [commands.md](commands.md) and [keymap.md](keymap.md); the
 command has no key binding.
 
-An ordinary `/ai claude` session is not changed: it does not get the team.
+An ordinary `/ai claude` session also gets the plugin snapshot, but no first prompt; the plugin's
+guard and hooks act only in a team leader or worker session.
 
 **Context clear.** A leader cannot type `/clear` itself. Like every claude session vr-ide starts in
 a local window, it gets `VR_IDE_HANDOFF` (a file path); at a clean stop point (no agents running,
 everything committed, the board updated) the leader writes its one-line resume prompt there, and
 once the tab is idle and no native workers run, vr-ide types `/clear` and then that line (empty:
-`Read .vr-team/workspace/02_tasks.md and continue the run from its hand-off line.`). The same
+`Read .ai-dev-team/workspace/02_tasks.md and continue the run from its hand-off line.`). The same
 happens when claude's context indicator falls to `ai_auto_clear_context_left`: vr-ide first asks
 the leader to write its hand-off. Details and settings: "Clearing a session's context" in the
 README; **AI: Clear Context Now** (`shift+f6`) does it at once.
@@ -49,27 +51,27 @@ it), a new conversation starts and the first prompt is sent again.
 
 ## Where the files live
 
-The team's files are embedded in the vr-ide binary. When a team session starts, vr-ide writes
-them to:
+vr-ide keeps a clone of the plugin repository (setting `team.plugin_repo`, branch
+`team.plugin_branch`) and exports each commit it uses to a read-only snapshot:
 
 ```
-<state_dir>/team/<hash>/vr-team
+<state_dir>/team/src             the clone (fast-forward only)
+<state_dir>/team/snap/<commit>   one snapshot per commit, passed as --plugin-dir
 ```
 
-`<state_dir>` is vr-ide's state folder (`~/.local/state/vr-ide`, or `VR_IDE_STATE_DIR`) and
-`<hash>` is derived from the content, so each vr-ide build has its own folder.
+`<state_dir>` is vr-ide's state folder (`~/.local/state/vr-ide`, or `VR_IDE_STATE_DIR`).
 
-- The copy is read-only and is never edited in place. Before each start vr-ide checks it; a
-  damaged or changed copy is moved aside and written again.
-- Old copies are removed when vr-ide starts, but only those that no running session uses.
-  Leftovers of a failed write (`.tmp-*`) and moved-aside copies (`*.bad-*`, after 7 days) go too.
-- `<state_dir>/team/.lock` is a lock file that keeps two vr-ide processes from writing or
+- A snapshot is read-only and is never edited in place. Before each start vr-ide checks it
+  against the commit; a damaged or changed snapshot is moved aside and exported again.
+- A team run keeps the snapshot it started with for the leader and every worker; a newer commit
+  is used by the next run.
+- Old snapshots are removed when vr-ide starts, but only those that no running session or team
+  run uses. Copies written by older vr-ide builds straight under `<state_dir>/team` are removed
+  the same way.
+- `<state_dir>/team/.lock` is a lock file that keeps two vr-ide processes from exporting or
   cleaning at the same time. If it is held, the start says "try again in a moment".
 - If the state folder is read-only or full, you get one notice, the team does not start, and
   ordinary sessions keep working.
-
-A newer vr-ide build brings newer team content. A running team session keeps the copy it started
-with; the next team session uses the new one.
 
 ## Remote windows
 
@@ -79,26 +81,42 @@ orchestrator never starts for a remote folder, and a window that becomes remote 
 
 ## Project state folder
 
-The team keeps its state in your project, in `.vr-team/`: profile, specs, plans, task board,
-notes and reports.
+The team keeps its state in your project, in `.ai-dev-team/` (the ai-dev-team plugin's own
+folder): profile, specs, plans, task board, notes and reports.
 
-Older versions used `.ai-dev-team/`. When a team session starts in a project that has only that
-folder, it renames it to `.vr-team/` (with `git mv` for tracked files, so the renames show up in
-your next commit; `local.md` and other ignored files move with it) and tells you in one line. If
-both folders exist, nothing is moved: the team stops and asks which one to keep, and never merges
-them. The `AI_DEV_TEAM_*` environment variables and the machine-wide folders under
-`~/.local/state/ai-dev-team/` keep their names.
+Earlier vr-ide versions kept it in a folder of their own. When **AI: Start Team** starts in a
+project that has only that older folder, vr-ide moves it to `.ai-dev-team/` before the leader
+starts, once, and tells you in one line:
 
-A project that has only the old `.ai-dev-team/` folder (not renamed yet) can still be read: the
-Board tab shows its board, read-only, while `.vr-team/` does not exist.
+- Files git tracks are moved with `git mv` and committed at once as "Move team state to
+  .ai-dev-team". The commit names only the moved files; anything else you have staged or changed
+  (inside the folder too) stays as it was, at its new path. `local.md` and other ignored or
+  untracked files move with the folder. The commit only renames files already committed, so
+  your commit hooks do not run for it; it is signed when your repo signs commits. If HEAD moves
+  while the folder is being moved (you commit at the same moment), nothing is committed, the
+  folder stays where it was, and the next team start tries again.
+- A folder that is staged but was never committed is moved with `git mv` and left staged, with
+  no commit.
+- A folder git does not track is renamed.
+- Nothing moves while a team run of that folder is active (a team tab of this window still
+  running, or an older vr-ide holding the folder's `orchestrator.lock`); the next team start
+  tries again.
+- If both folders exist, nothing is moved and vr-ide says so once; the team uses `.ai-dev-team/`
+  and never merges them.
+- An older folder that is a symlink is never followed or moved; an SSH workspace is never
+  migrated.
+
+The `AI_DEV_TEAM_*` environment variables and the machine-wide folders under
+`~/.local/state/ai-dev-team/` keep their names. Until the move, the Board tab shows the older
+folder's board, read-only, while `.ai-dev-team/` does not exist.
 
 What is ignored by git:
 
-- `.vr-team/.gitignore` gets `workspace/board-*.json` (the board data) and `/orchestrator.lock`.
+- `.ai-dev-team/.gitignore` gets `workspace/board-*.json` (the board data) and `/orchestrator.lock`.
 - `.claude/worktrees/` (the task worktrees) is added to the repository's `info/exclude`.
 
 vr-ide adds these lines itself when a board is created and they are missing. The rest of
-`.vr-team/` (specs, plans, the rendered `02_tasks*.md`, reports) is meant to be committed.
+`.ai-dev-team/` (specs, plans, the rendered `02_tasks*.md`, reports) is meant to be committed.
 
 ## Native orchestration
 
@@ -107,7 +125,7 @@ judgement (spec, plan, briefs, verdicts, questions); vr-ide keeps the state and 
 
 What vr-ide does:
 
-- **Board.** The source of truth is `.vr-team/workspace/board-<feature>.json`; `02_tasks*.md` is
+- **Board.** The source of truth is `.ai-dev-team/workspace/board-<feature>.json`; `02_tasks*.md` is
   rendered from it after every change, with a header line holding the revision and a hash. If
   the markdown was edited by hand after the last render, the markdown wins: vr-ide imports it
   again (runtime fields are kept by task ID) and never overwrites it. While tasks are in progress
@@ -146,8 +164,8 @@ What vr-ide does:
 ### When it is on
 
 Native mode is Linux only (it uses `/proc` and socket peer credentials); elsewhere the team runs
-the prose path. It needs a local window whose first folder has a `.vr-team/` folder. vr-ide then holds
-`.vr-team/orchestrator.lock` for as long as it runs, starts its control socket, and gives each
+the prose path. It needs a local window whose first folder has a `.ai-dev-team/` folder. vr-ide then holds
+`.ai-dev-team/orchestrator.lock` for as long as it runs, starts its control socket, and gives each
 new team leader session the tools (`AI_DEV_TEAM_NATIVE=1` and an MCP config for that session).
 In this mode the team guard refuses the leader's Edit/Write on the board files vr-ide owns (a board
 markdown with no board JSON beside it yet stays writable).
@@ -156,7 +174,7 @@ Otherwise the team runs the prose path described above, unchanged:
 
 - A second vr-ide on the same repo does not get the lock. Its Board tab is read-only, its team
   leaders start without the tools, and it says so once ("another vr-ide runs this repo's team").
-- A window without a `.vr-team/` folder, or whose socket could not start, also starts leaders
+- A window without a `.ai-dev-team/` folder, or whose socket could not start, also starts leaders
   without the tools, with one notice.
 - A remote (SSH) window is refused, as above.
 - A plain `claude` session, or one started by an older vr-ide, uses the prose path too.
@@ -196,25 +214,19 @@ it is shown.
 
 ## How rule changes flow
 
-The team's rules live in the vr-ide repository under `assets/team/` (see
-`assets/team/CHANGES.md`). A running session never sees a change: it reads its own copy.
+The team's rules live in the ai-dev-team plugin repository. A running team run never sees a
+change: it keeps its snapshot. A new commit on the plugin's branch reaches the next run after
+vr-ide fetched it.
 
-When you turn monitoring on (`/vr-team:monitor on`; it is off by default), the team's monitor can propose a rule change. It commits the change to a
-branch named `team-rules/<date>-<slug>` in the vr-ide repository and adds a row to
-`assets/team/CHANGES.md`. It never merges. You review the branch, merge it yourself and rebuild
-vr-ide; the next team session then uses the new rules. When the project being watched is not the
-vr-ide repository, the monitor writes a proposal file under
-`~/.local/state/ai-dev-team/proposals/` instead.
+The monitor is part of vr-ide (its prompt ships with vr-ide). Its rule proposals target the
+plugin's `skills/` and `agents/` Markdown files and are applied only after you approve them.
 
 ## The old plugin
 
-Earlier the team was the Claude plugin `ai-dev-team`. If you still have it installed, remove it:
-both would load, which doubles skills and hooks. vr-ide does not detect it. The plugin will be
-removed for the maintainer's accounts once this phase is complete; for your own accounts, remove
-it from each Claude account that has it enabled.
+If you also have the ai-dev-team plugin installed in a Claude account, the snapshot vr-ide passes
+with `--plugin-dir` is the copy that loads in vr-ide's sessions.
 
 ## Later phases
 
-- Phase 3: a native monitor.
-
-Until then the monitor runs as described above.
+- The native monitor (scan, proposals, approval in the Monitor view) is being wired in; until
+  then no monitor runs.

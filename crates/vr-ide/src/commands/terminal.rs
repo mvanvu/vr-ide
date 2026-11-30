@@ -15,6 +15,7 @@ use crossterm::event::{
 };
 use ratatui::layout::Rect;
 use vr_config::{Context, KeyChord, TerminalPosition};
+use vr_core::place::{At, LocalPath, PlaceId};
 use vr_term::{
     CursorShape, Grid, KeyCode as T, Modifiers, MouseButton, MouseKind, SpawnExtras, SpawnOptions,
     TermError, TermStatus, Terminal, encode_key, encode_mouse, encode_paste,
@@ -75,6 +76,11 @@ pub const COMMANDS: &[CommandSpec] = &[
         run: toggle_position,
     },
     CommandSpec {
+        name: "terminal.full_screen",
+        title: "Terminal: Toggle Full Screen",
+        run: toggle_full,
+    },
+    CommandSpec {
         name: "focus.editor",
         title: "Focus Editor",
         run: focus_editor,
@@ -93,6 +99,22 @@ pub const REMOTE_PASTE_MAX: usize = 256 * 1024;
 
 /// The shell when `$SHELL` is unset or cannot be started.
 const FALLBACK_SHELL: &str = "/bin/sh";
+
+/// What a terminal tab is to its place (plan ssh-ws §1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TermRole {
+    /// A terminal like any other: closing it ends only its program.
+    Plain,
+    /// The `SSH: <host>` tab of SSH place `id`: closing it closes that place (S10b).
+    SshMain(PlaceId),
+}
+
+/// The place of a server PTY whose starter does not name its place yet
+/// ([`TermTab::set_remote`]). Never a place of the window: [`crate::places::Places::reserve_id`]
+/// hands out no id above [`crate::places::MAX_ID`]. [`App::tab_place`] reads it as the old
+/// remote window's SSH place, and [`App::active_place`] never acts on it otherwise.
+pub(crate) const UNNAMED_SERVER: PlaceId = PlaceId(crate::places::MAX_ID + 1);
+const _: () = assert!(UNNAMED_SERVER.0 > crate::places::MAX_ID);
 
 /// One terminal tab: the running (or exited) program and what the panel last showed of it.
 pub struct TermTab {
@@ -114,9 +136,13 @@ pub struct TermTab {
     /// An account's login running in this tab (D64) and its hold on the account (SEC-37): a
     /// removal is refused until the program exits ([`release_login_holds`]) or the tab closes.
     pub login: Option<(String, crate::ai::accounts::AccountLock)>,
-    /// The program runs in a PTY on the server of this SSH workspace (R24): its pid is a server
-    /// pid and its folder a server path, never looked up on the local disk.
-    remote: bool,
+    /// The place the program runs on (plan ssh-ws §1): LOCAL, or an SSH place whose server
+    /// PTY it is (R24): then its pid is a server pid and its folder a server path, never looked
+    /// up on the local disk. Fixed when the program starts; a restart starts it there again.
+    place: PlaceId,
+    /// What the tab is to its place: a plain terminal, or an SSH workspace's own `SSH: <host>`
+    /// tab (its close ends the place, S10b).
+    role: TermRole,
     /// The visible ssh login of an SSH workspace connect (R28), titled with this label (built
     /// from the validated target only); the connect finds its tab by it.
     pub connect_login: Option<String>,
@@ -136,7 +162,8 @@ impl TermTab {
             ssh: None,
             cwd: None,
             login: None,
-            remote: false,
+            place: PlaceId::LOCAL,
+            role: TermRole::Plain,
             connect_login: None,
         }
     }
@@ -151,15 +178,25 @@ impl TermTab {
         self.status() == TermStatus::Running
     }
 
-    /// The program runs on the server of this SSH workspace.
-    pub fn is_remote(&self) -> bool {
-        self.remote
+    /// The place the program runs on.
+    pub fn place(&self) -> PlaceId {
+        self.place
     }
 
-    /// Marks a tab whose program was started on the server (an AI session of an SSH
-    /// workspace, R25): its pid and folder are never looked up on this disk.
+    pub fn role(&self) -> TermRole {
+        self.role
+    }
+
+    /// The program runs on a server (any SSH place), not on this machine.
+    pub fn is_remote(&self) -> bool {
+        !self.place.is_local()
+    }
+
+    /// Marks a tab whose program was started on the server by code that does not name the
+    /// place yet (an AI session of the old remote window, R25; S8a gives it the session's
+    /// place): its pid and folder are never looked up on this disk.
     pub(crate) fn set_remote(&mut self) {
-        self.remote = true;
+        self.place = UNNAMED_SERVER;
     }
 
     pub fn pid(&self) -> Option<u32> {
@@ -179,7 +216,7 @@ impl TermTab {
     /// Name of the program holding the terminal's foreground (`/proc/<pgid>/comm`); `None` for a
     /// server PTY, whose group id is the server's.
     pub fn foreground_name(&self) -> Option<String> {
-        if self.remote {
+        if self.is_remote() {
             return None;
         }
         let pgid = self.term.as_ref()?.foreground_pgid()?;
@@ -187,6 +224,15 @@ impl TermTab {
         let name = std::fs::read_to_string(format!("/proc/{pgid}/comm")).ok()?;
         let name = name.trim();
         (!name.is_empty()).then(|| name.to_string())
+    }
+
+    /// The PTY's foreground process group (`tcgetpgrp`); `None` for a server PTY, whose group
+    /// id is the server's, and for a fake tab.
+    pub fn foreground_pgid(&self) -> Option<u32> {
+        if self.is_remote() {
+            return None;
+        }
+        self.term.as_ref()?.foreground_pgid()
     }
 
     /// Columns and rows of the PTY (of the grid for a fake tab).
@@ -329,7 +375,8 @@ impl TermTab {
             ssh: None,
             cwd: None,
             login: None,
-            remote: false,
+            place: PlaceId::LOCAL,
+            role: TermRole::Plain,
             connect_login: None,
         }
     }
@@ -438,9 +485,15 @@ pub struct TerminalPanel {
     /// Extra environment for new terminals (tests).
     pub env: Vec<(OsString, OsString)>,
     pub scrollback: usize,
-    /// The active tab, a logged-in SSH session, takes the whole window (FR-25); see
-    /// [`full_screen`] for when that is drawn.
+    /// The active tab takes the whole window: chosen with f11 for any tab (Track F), or given
+    /// by an SSH login (FR-25); see [`full_screen`] for when that is drawn.
     pub full: bool,
+    /// The full screen was given by an SSH login or a click on a logged-in SSH tab (FR-25): it
+    /// lasts only while the active tab is that live session. f11 full screen lasts for any tab.
+    full_ssh: bool,
+    /// Whether the panel was shown, and what had the keys, before f11 gave the active tab the
+    /// window: f11 again gives that layout back.
+    full_from: Option<(bool, Focus)>,
     pub selection: Option<Selection>,
     selecting: bool,
     /// The program got a mouse press; drags and the release go to it until that release.
@@ -473,6 +526,8 @@ impl TerminalPanel {
             env: Vec::new(),
             scrollback,
             full: false,
+            full_ssh: false,
+            full_from: None,
             selection: None,
             selecting: false,
             captured: false,
@@ -505,6 +560,21 @@ impl TerminalPanel {
     /// Terminals whose program still runs.
     pub fn running(&self) -> usize {
         self.tabs.iter().filter(|t| t.running()).count()
+    }
+
+    /// Leaves full screen, whichever way it came.
+    fn end_full(&mut self) {
+        self.full = false;
+        self.full_ssh = false;
+        self.full_from = None;
+    }
+
+    /// Another tab becomes active: an SSH login's full screen belonged to that session and
+    /// ends (FR-25); f11 full screen shows the new active tab full (AC-F3).
+    fn end_ssh_full(&mut self) {
+        if self.full_ssh {
+            self.end_full();
+        }
     }
 }
 
@@ -555,24 +625,97 @@ fn close_cmd(app: &mut App, _: CmdArgs) -> CmdResult {
 /// exists; the active root when none does (the start then fails with a notice). One stat per
 /// click. Without a folder: the home folder (AC-3).
 pub(crate) fn new_tab_dir(app: &App) -> PathBuf {
-    let Some(active) = app.active_root().map(|r| r.path.clone()) else {
-        return app.work_dir();
-    };
     // A server folder is not checked on this disk (SEC-R8); the server shell starts there.
     if app.is_remote() {
-        return active;
+        return app.work_dir();
     }
-    // place: guarded (a remote window returned above)
-    if active.is_dir() {
-        return active;
+    local_tab_dir(app).as_path().to_path_buf()
+}
+
+/// [`new_tab_dir`] of a local shell: only a folder of this machine (SEC-S6), the LOCAL
+/// workspace's roots by [`crate::workspace::Root::local`], else the home folder.
+fn local_tab_dir(app: &App) -> LocalPath {
+    let active = app.active_root().and_then(|r| r.local());
+    let found = active
+        .clone()
+        // place: local (a LocalPath)
+        .filter(|p| p.as_path().is_dir())
+        .or_else(|| {
+            let mut roots = app.workspace.roots().iter().filter_map(|r| r.local());
+            // place: local (a LocalPath)
+            roots.find(|p| p.as_path().is_dir())
+        })
+        .or(active);
+    found.unwrap_or_else(local_home)
+}
+
+/// The home folder of this machine (`/` when it cannot be told).
+fn local_home() -> LocalPath {
+    local_at(crate::session::home_dir().unwrap_or_else(|| PathBuf::from("/")))
+}
+
+/// `path` on this machine: a path vr-ide itself chose there (the home folder, a restored
+/// local terminal's folder), never one a server named.
+fn local_at(path: PathBuf) -> LocalPath {
+    match At::new(PlaceId::LOCAL, path).local() {
+        Some(p) => p,
+        None => unreachable!("an At on LOCAL is a local path"),
     }
-    app.workspace
-        .roots()
-        .iter()
-        .map(|r| r.path.clone())
-        // place: guarded (a remote window returned above)
-        .find(|p| p.is_dir())
-        .unwrap_or(active)
+}
+
+/// The place a new terminal starts on: the place commands act on now ([`App::active_place`]:
+/// the active tab's, the active document's, the place last active), as [`start_place`] maps
+/// it.
+pub(crate) fn new_tab_place(app: &App) -> PlaceId {
+    start_place(app, app.active_place())
+}
+
+/// The place a line typed by [`type_line`] with [`LineTarget::Active`] (`/run`) runs on, by
+/// the same reuse decision: the active tab's place when its program is running with the shell
+/// in the foreground (it takes the line), else the place a new tab starts on.
+pub(crate) fn line_place(app: &App) -> PlaceId {
+    let reused = app
+        .terminal
+        .active_tab()
+        .filter(|t| t.term.is_some() && t.running() && t.shell_in_foreground());
+    match reused {
+        Some(tab) => start_place(app, app.tab_place(tab)),
+        None => new_tab_place(app),
+    }
+}
+
+/// The place a program meant for `place` starts on. Until S10a the old remote window starts
+/// no program on this machine ([`spawn_sized`] refuses): there LOCAL, which is also the place
+/// its server folders are listed under in `App.workspace`, means the window's SSH place, as
+/// before. Every other place is its own.
+fn start_place(app: &App, place: PlaceId) -> PlaceId {
+    if place.is_local() {
+        app.window_place()
+    } else {
+        place
+    }
+}
+
+/// Where a server shell of SSH place `place` starts: that place's root of the active
+/// document when the document is on it, else its first root; `None` (the server's home)
+/// without one. Only folders of `place` itself: never a local root or another server's
+/// (SEC-S6), and nothing is looked up on the local disk (SEC-R8).
+fn server_tab_dir(app: &App, place: PlaceId) -> Option<At> {
+    if place.is_local() {
+        return None;
+    }
+    let on_place = app.views.get(app.active).is_some_and(|v| v.place == place);
+    let file = app
+        .active_doc()
+        .and_then(|d| d.path.as_deref())
+        .filter(|_| on_place);
+    let root = match app.places.ssh(place) {
+        Some(s) if !s.ws.is_empty() => s.ws.active_root_by(file, |r| s.missing.contains(&r.path)),
+        // Until S10a the old remote window's server folders are `App.workspace`'s.
+        Some(_) if place == app.window_place() => app.active_root(),
+        _ => None,
+    };
+    root.map(|r| At::new(place, r.path.clone()))
 }
 
 /// A tab's 'x' in the tab bar (D280, D296): closes that terminal (its process group is hung
@@ -627,7 +770,9 @@ pub(crate) fn take_tab(app: &mut App, i: usize) -> Option<TermTab> {
         return None;
     }
     let tab = p.tabs.remove(i);
-    p.full = false;
+    // f11 full screen goes on with the tab that becomes active (AC-F3); the last tab's close
+    // ends it below (hide).
+    p.end_ssh_full();
     p.selection = None;
     p.captured = false;
     p.tab_drag = None;
@@ -669,7 +814,7 @@ fn held_in_full_screen(app: &mut App) -> bool {
     if !full_screen(app) {
         return false;
     }
-    let back = app.key_hint("terminal.toggle");
+    let back = app.key_hint("terminal.full_screen");
     let text = app.tf("terminal.full_screen", &[("back", &back)]);
     // Repeated presses must not stack copies for when the layout is back.
     if !app.notices.iter().any(|n| n.text == text) {
@@ -870,7 +1015,7 @@ fn covered(app: &App) -> bool {
 fn hide(app: &mut App) {
     let p = &mut app.terminal;
     p.visible = false;
-    p.full = false;
+    p.end_full();
     p.selection = None;
     p.selecting = false;
     p.captured = false;
@@ -893,7 +1038,7 @@ fn step(app: &mut App, forward: bool) {
     } else {
         (p.active + n - 1) % n
     };
-    p.full = false;
+    p.end_ssh_full();
     p.selection = None;
     // A release now would reach another program.
     p.captured = false;
@@ -903,33 +1048,33 @@ fn step(app: &mut App, forward: bool) {
 /// Starts a terminal in a new tab and makes it active; a failure becomes an error notice.
 /// A new terminal tab in the root of the active file, else the first root (spec W).
 fn add_tab(app: &mut App) -> bool {
-    if app.is_remote() {
-        let dir = remote_tab_dir(app);
-        return add_remote_tab(app, dir);
+    let place = new_tab_place(app);
+    if place.is_local() {
+        let cwd = local_tab_dir(app);
+        return add_local_tab(app, &cwd);
     }
-    let cwd = new_tab_dir(app);
-    add_tab_in(app, &cwd)
+    let dir = server_tab_dir(app, place);
+    add_server_tab(app, place, dir)
 }
 
-/// Where a server shell starts: the active file's root, else the first root; the server's home
-/// without a folder. Nothing is looked up on the local disk: these are server paths (SEC-R8).
-fn remote_tab_dir(app: &App) -> Option<PathBuf> {
-    app.active_root()
-        .or_else(|| app.workspace.roots().first())
-        .map(|r| r.path.clone())
-}
-
-/// A new terminal tab whose shell starts in `cwd`.
+/// A new terminal tab whose shell starts in `cwd`, a folder of the window's place as the
+/// session restores it ([`start_place`] of LOCAL).
 pub(crate) fn add_tab_in(app: &mut App, cwd: &Path) -> bool {
-    if app.is_remote() {
-        return add_remote_tab(app, Some(cwd.to_path_buf()));
+    let place = start_place(app, PlaceId::LOCAL);
+    if place.is_local() {
+        return add_local_tab(app, &local_at(cwd.to_path_buf()));
     }
+    add_server_tab(app, place, Some(At::new(place, cwd)))
+}
+
+/// A new local shell in `cwd`, made active. False when nothing started (one notice says why).
+fn add_local_tab(app: &mut App, cwd: &LocalPath) -> bool {
     let output = Arc::new(AtomicBool::new(false));
     match spawn(app, &output, cwd) {
         Ok((term, shell)) => {
             push_tab(app, term, shell, output, None, true);
             if let Some(t) = app.terminal.tabs.last_mut() {
-                t.cwd = Some(cwd.to_path_buf());
+                t.cwd = Some(cwd.as_path().to_path_buf());
             }
             true
         }
@@ -940,16 +1085,16 @@ pub(crate) fn add_tab_in(app: &mut App, cwd: &Path) -> bool {
     }
 }
 
-/// A new tab whose shell runs on the server of this SSH workspace, in `dir` (`None`: the home
+/// A new tab whose shell runs on the server of SSH place `place`, in `dir` (`None`: the home
 /// there), made active. False when nothing started (one notice says why).
-fn add_remote_tab(app: &mut App, dir: Option<PathBuf>) -> bool {
+fn add_server_tab(app: &mut App, place: PlaceId, dir: Option<At>) -> bool {
     let output = Arc::new(AtomicBool::new(false));
-    match spawn_remote(app, &output, dir.clone()) {
-        Ok((term, shell)) => {
+    match spawn_remote(app, place, &output, dir.as_ref()) {
+        Ok((term, shell, dir)) => {
             push_tab(app, term, shell, output, None, true);
             if let Some(t) = app.terminal.tabs.last_mut() {
                 t.cwd = dir;
-                t.remote = true;
+                t.place = place;
             }
             true
         }
@@ -981,14 +1126,15 @@ pub(crate) fn push_tab(
         ssh,
         cwd: None,
         login: None,
-        remote: false,
+        place: PlaceId::LOCAL,
+        role: TermRole::Plain,
         connect_login: None,
     });
     if !activate {
         return;
     }
     p.active = p.tabs.len() - 1;
-    p.full = false;
+    p.end_ssh_full();
     p.selection = None;
     p.captured = false;
 }
@@ -1013,27 +1159,34 @@ pub(crate) fn replace_term(
 /// Enter on an exited terminal: a new shell in the same tab.
 fn restart(app: &mut App) {
     let i = app.terminal.active;
+    let Some(tab) = app.terminal.tabs.get(i) else {
+        return;
+    };
+    // The tab's own place (as [`start_place`] maps it).
+    let place = start_place(app, tab.place());
     let output = Arc::new(AtomicBool::new(false));
-    if app.is_remote() {
-        // A server tab restarts in its own start folder there (AC-R15). A local tab left from
-        // before the window turned remote holds a local path, which is never sent: it starts
-        // where a new server tab would.
-        let dir = match app.terminal.tabs.get(i) {
-            Some(t) if t.remote => t.cwd.clone(),
-            _ => remote_tab_dir(app),
+    if !place.is_local() {
+        // A server tab restarts in its own start folder there (AC-R15). A tab of another
+        // place (a local tab left from before the window turned remote) holds no folder of
+        // this one, and its own is never sent: it starts where a new server tab would.
+        let dir = if tab.place() == place {
+            tab.cwd.as_ref().map(|c| At::new(place, c))
+        } else {
+            server_tab_dir(app, place)
         };
-        match spawn_remote(app, &output, dir.clone()) {
-            Ok((term, shell)) => {
+        match spawn_remote(app, place, &output, dir.as_ref()) {
+            Ok((term, shell, dir)) => {
                 replace_term(app, i, term, shell, output);
                 let tab = &mut app.terminal.tabs[i];
-                tab.remote = true;
+                tab.place = place;
                 tab.cwd = dir;
             }
             Err(text) => app.warn(text),
         }
         return;
     }
-    let cwd = app.work_dir();
+    // A local shell starts in the active LOCAL folder, else the home folder (SEC-S6).
+    let cwd = (app.active_root().and_then(|r| r.local())).unwrap_or_else(local_home);
     match spawn(app, &output, &cwd) {
         Ok((term, shell)) => replace_term(app, i, term, shell, output),
         Err(e) => app.error(app.tf("terminal.error", &[("error", &e)])),
@@ -1058,12 +1211,14 @@ fn drop_later(term: Option<Terminal>) {
         .spawn(move || drop(term));
 }
 
-/// `$SHELL` (or the test override), falling back to `/bin/sh` when it cannot start.
+/// `$SHELL` (or the test override), falling back to `/bin/sh` when it cannot start, in `cwd`:
+/// a folder of this machine only (SEC-S6).
 fn spawn(
     app: &App,
     output: &Arc<AtomicBool>,
-    cwd: &Path,
+    cwd: &LocalPath,
 ) -> Result<(Terminal, PathBuf), TermError> {
+    let cwd = cwd.as_path();
     let p = &app.terminal;
     let preferred = p.shell.clone().or_else(|| {
         std::env::var_os("SHELL")
@@ -1196,27 +1351,37 @@ pub(crate) fn notify_for(app: &App, output: &Arc<AtomicBool>) -> vr_term::Notify
     })
 }
 
-/// Starts the host's login shell on the server of this SSH workspace in `dir` (`None`: the
-/// home there) at the panel's size (AC-R9). Returns at once: the server is asked off the UI
-/// thread ([`remote::start`]). Only the locale and colour variables vr-remote allows are sent
-/// (SEC-R19). Err: the notice to show; "not connected" while the link is down (D32).
+/// Starts the host's login shell on the server of SSH place `place` in `dir` (`None`: the home
+/// there) at the panel's size (AC-R9). Only a folder of `place` itself is sent (SEC-S6): a
+/// path of another place is dropped and the shell starts in the home there. Returns at once:
+/// the server is asked off the UI thread ([`remote::start`]). Only the locale and colour
+/// variables vr-remote allows are sent (SEC-R19). Ok: the program, its shell and the folder
+/// sent; Err: the notice to show; "not connected" while the place has no link (D32).
 fn spawn_remote(
     app: &App,
+    place: PlaceId,
     output: &Arc<AtomicBool>,
-    dir: Option<PathBuf>,
-) -> Result<(Terminal, PathBuf), String> {
+    dir: Option<&At>,
+) -> Result<(Terminal, PathBuf, Option<PathBuf>), String> {
     let not_connected = |host: &str| app.tf("remote_term.not_connected", &[("host", &host)]);
-    let Some(r) = app.remote() else {
+    let Some(ssh) = app.places.ssh(place) else {
         return Err(not_connected("?"));
     };
+    let Some(r) = ssh.live().map(|l| &l.remote) else {
+        // The validated target names a place without a connection (SEC-S8).
+        return Err(not_connected(&crate::ui::safe_text::sanitize(&ssh.target)));
+    };
     let host = crate::ui::safe_text::sanitize(&r.info().host);
+    // The place's own path only: the one call that reads a server path out of an `At` here,
+    // with the id of the place the shell starts on (the use `At::on`'s contract names).
+    let dir = dir.and_then(|d| d.on(place)).map(Path::to_path_buf);
     let p = &app.terminal;
     let mut env = child_env(&p.env, crate::theme::ColorDepth::detect());
     env.extend(vr_remote::pty::local_env());
     let (cols, rows) = spawn_size(app);
     let start = remote::Start {
         program: vr_remote::pty::Program::Shell,
-        dir,
+        dir: dir.clone(),
         env,
         cols,
         rows,
@@ -1227,7 +1392,7 @@ fn spawn_remote(
         agent: false,
     };
     match remote::start(r, start) {
-        Ok(term) => Ok((term, r.info().shell.clone())),
+        Ok(term) => Ok((term, r.info().shell.clone(), dir)),
         Err(remote::StartError::NotConnected) => Err(not_connected(&host)),
         Err(remote::StartError::Term(e)) => Err(app.tf("terminal.error", &[("error", &e)])),
     }
@@ -1364,36 +1529,94 @@ fn active_session_live(app: &App) -> bool {
         .is_some_and(|t| t.ssh.as_ref().is_some_and(|s| s.logged_in) && t.running())
 }
 
-/// The active tab is drawn full screen (FR-25, AC-S3): it was chosen for it, it is a logged-in
-/// SSH session that still runs, the terminal is where keys go, and no dialog needs the screen
-/// (a quit or close question must be seen, SEC-S17).
+/// Full screen still applies to the active tab: any tab for f11 (Track F); for an SSH login's
+/// full screen (FR-25) only while that tab is a logged-in session that still runs.
+fn full_applies(app: &App) -> bool {
+    has_focus(app) && (!app.terminal.full_ssh || active_session_live(app))
+}
+
+/// The active tab is drawn full screen (FR-25, AC-S3, AC-F1): it was chosen for it, the
+/// terminal is where keys go, and no dialog needs the screen (a quit or close question must
+/// be seen, SEC-S17).
 pub fn full_screen(app: &App) -> bool {
-    app.terminal.full && app.dialog.is_none() && has_focus(app) && active_session_live(app)
+    app.terminal.full && app.dialog.is_none() && full_applies(app)
 }
 
-/// Ends full screen for good once its session ended or something else took the keys (a dialog
-/// only suspends it). Called before keys are routed and before each frame.
+/// Ends full screen for good once an SSH login's session ended or something else took the
+/// keys (a dialog only suspends it). Called before keys are routed and before each frame.
 pub fn sync_full(app: &mut App) {
-    if app.terminal.full && !(has_focus(app) && active_session_live(app)) {
-        app.terminal.full = false;
+    if app.terminal.full && !full_applies(app) {
+        app.terminal.end_full();
     }
 }
 
-/// Gives the active tab the whole window when it is a logged-in SSH session; a no-op for
-/// every other tab.
-pub(crate) fn enter_full(app: &mut App) {
-    if !active_session_live(app) {
-        return;
-    }
-    let p = &mut app.terminal;
-    p.full = true;
-    // The grid changes shape and the tab bar goes: nothing of the old view applies.
+/// The grid changes shape and the tab bar comes or goes: nothing of the old view applies.
+fn reset_view(p: &mut TerminalPanel) {
     p.selection = None;
     p.selecting = false;
     p.captured = false;
     p.resizing = false;
     p.tab_drag = None;
+}
+
+/// Gives the active tab the whole window when it is a logged-in SSH session (FR-25); a no-op
+/// for every other tab. f11 full screen already on stays f11's (it outlives the session).
+pub(crate) fn enter_full(app: &mut App) {
+    if !active_session_live(app) {
+        return;
+    }
+    let p = &mut app.terminal;
+    if !p.full {
+        p.full_ssh = true;
+        p.full_from = None;
+    }
+    p.full = true;
+    reset_view(p);
     app.dirty = true;
+}
+
+/// f11 (`terminal.full_screen`, AC-F1..F4): the active terminal tab, whatever runs in it,
+/// takes the window with one status row; again, the layout from before comes back (the panel
+/// hidden or shown, the editor or explorer with the keys). No terminal tab: one notice.
+fn toggle_full(app: &mut App, _: CmdArgs) -> CmdResult {
+    sync_full(app);
+    if app.terminal.full {
+        leave_full(app);
+        return Ok(());
+    }
+    if app.terminal.tabs.is_empty() {
+        let text = app.t("terminal.no_full_screen").to_string();
+        // Repeated presses must not stack copies.
+        if !app.notices.iter().any(|n| n.text == text) {
+            app.info(text);
+        }
+        return Ok(());
+    }
+    let from = (app.terminal.visible, app.focus);
+    reveal(app);
+    let p = &mut app.terminal;
+    p.full = true;
+    p.full_ssh = false;
+    p.full_from = Some(from);
+    reset_view(p);
+    app.dirty = true;
+    Ok(())
+}
+
+/// f11 in full screen: the IDE layout of before full screen. An SSH login's full screen had
+/// none: the panel stays shown with the keys.
+fn leave_full(app: &mut App) {
+    let from = app.terminal.full_from;
+    let p = &mut app.terminal;
+    p.end_full();
+    reset_view(p);
+    app.dirty = true;
+    match from {
+        Some((false, _)) => hide(app),
+        Some((true, Focus::Editor)) => super::search::focus_editor(app),
+        Some((true, Focus::Explorer)) if app.explorer.visible => app.focus = Focus::Explorer,
+        _ => {}
+    }
 }
 
 /// Shows the panel with the keys on terminal `i` (an SSH session chosen from the list).
@@ -1403,7 +1626,7 @@ pub(crate) fn select_tab(app: &mut App, i: usize) {
     }
     let p = &mut app.terminal;
     p.active = i;
-    p.full = false;
+    p.end_ssh_full();
     p.selection = None;
     p.captured = false;
     reveal(app);
@@ -1604,7 +1827,7 @@ pub fn paste(app: &mut App, text: &str) {
     if !tab.running() {
         return;
     }
-    let remote = tab.remote;
+    let remote = tab.is_remote();
     tab.scroll_to_bottom();
     let bytes = encode_paste(text, tab.grid.modes);
     if remote && bytes.len() > REMOTE_PASTE_MAX {

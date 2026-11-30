@@ -54,7 +54,7 @@ pub const DIR: &str = "handoff";
 pub const DEFAULT_RESUME: &str = "Continue the work from where you left off.";
 /// The same for a team leader.
 pub const TEAM_RESUME: &str =
-    "Read .vr-team/workspace/02_tasks.md and continue the run from its hand-off line.";
+    "Read .ai-dev-team/workspace/02_tasks.md and continue the run from its hand-off line.";
 /// Typed into a session whose context is nearly full.
 pub const ASK_PROMPT: &str = "vr-ide: your context is nearly full. At the next clean stop point \
      (no agents running, work committed), write a one-line resume prompt to the file named by \

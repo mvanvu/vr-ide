@@ -119,9 +119,9 @@ fn command_names_common_part_then_list_then_step() {
 fn one_match_completes_and_a_bare_slash_opens_the_list_at_once() {
     let mut f = Fx::new("vr-ide");
     let app = &mut f.app;
-    slash(app, "/rel");
+    slash(app, "/reload-");
     key(app, KeyCode::Tab);
-    assert_eq!(input(app), "/reload");
+    assert_eq!(input(app), "/reload-file");
     assert_eq!(phase(app), None);
     crate::slash_tests::set(app, "/");
     key(app, KeyCode::Tab);

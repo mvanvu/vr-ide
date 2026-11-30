@@ -422,6 +422,101 @@ fn remote_ai_lost_session_says_so_and_enter_waits_for_the_link() {
     assert_eq!(app.ai.sessions[0].tab.status(), TermStatus::ConnectionLost);
 }
 
+// ---- AC-T11 (P4-2a): no ai-dev-team snapshot for a session on a server -----------------------
+
+/// AC-T11: a window on a server (the old remote window; S8a rewrites this for the place model)
+/// has no plugin source even when the local one had one, so no claude start there waits for a
+/// snapshot or gets `--plugin-dir`: Enter on an exited server claude tab goes straight to the
+/// server's restart. (The start choke point's own drop of a plugin kind is a second guard no
+/// remote path reaches; `Kind::without_plugin` is covered in ai_team_tests.)
+#[test]
+fn remote_ai_sessions_get_no_plugin_dir() {
+    let (_d, root) = project();
+    let local = tempfile::tempdir().unwrap();
+    let state = local.path().canonicalize().unwrap().join("state");
+    std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700)
+        .create(&state)
+        .unwrap();
+    let (mut app, s) = remote_ai_app_after(&root, |app| {
+        app.ai.state_dir = Some(state.clone());
+        crate::ai::plugin_fixture::install(app, &state);
+        assert!(crate::ai::team_start::needs_check(app, "claude", false));
+    });
+    assert!(crate::ai::team_start::plugin_source(&mut app).is_none());
+    for team in [false, true] {
+        assert!(!crate::ai::team_start::needs_check(
+            &mut app, "claude", team
+        ));
+    }
+    fake_session(&mut app, &root, TermStatus::ConnectionLost);
+    s.handle.kill();
+    wait_until("the link down", || s.remote.state() != LinkState::Connected);
+    press(&mut app, KeyCode::Enter);
+    assert!(app.ai.team_start.is_empty(), "no snapshot check");
+    assert!(
+        notices(&app).contains("not connected to devbox"),
+        "the server's restart path: {}",
+        notices(&app)
+    );
+    // Start Team on the server, from the palette and as `/team`: the translated place notice,
+    // no snapshot check (review_P4-2a #5).
+    let want = crate::place::not_available(app.lang(), "The AI team");
+    app.notices.clear();
+    app.run_command("ai.start_team", crate::commands::CmdArgs::None);
+    assert!(app.ai.team_start.is_empty(), "no snapshot check");
+    assert!(notices(&app).contains(&want), "{}", notices(&app));
+    app.notices.clear();
+    crate::slash_tests::slash(&mut app, "/team");
+    press(&mut app, KeyCode::Enter);
+    assert!(app.ai.team_start.is_empty(), "no snapshot check");
+    let said = format!(
+        "{} {}",
+        notices(&app),
+        crate::slash_tests::error(&app).unwrap_or_default()
+    );
+    assert!(said.contains(&want), "{said}");
+    // Nothing was cloned or exported for the server session.
+    assert!(!state.join("team").exists());
+}
+
+/// D118-6 on a server: no local account's ai-dev-team installs are read for a session there,
+/// even when asked with a snapshot kind and an unusable local file (no `enabledPlugins`, no
+/// notice).
+#[test]
+fn remote_ai_sessions_scan_no_local_plugin_installs() {
+    let (_d, root) = project();
+    let local = tempfile::tempdir().unwrap();
+    let config = local.path().canonicalize().unwrap().join(".claude");
+    std::fs::create_dir_all(config.join("projects")).unwrap();
+    std::fs::create_dir_all(config.join("plugins")).unwrap();
+    std::fs::write(config.join("plugins/installed_plugins.json"), "not json").unwrap();
+    let (mut app, _s) = remote_ai_app_after(&root, |app| {
+        app.ai
+            .history_dirs
+            .insert("claude".into(), config.join("projects"));
+        assert_eq!(
+            crate::ai::plugin_installs::config_dir(app, None).as_deref(),
+            Some(config.as_path())
+        );
+    });
+    let claude = vr_config::AiTool {
+        name: "claude".into(),
+        command: "claude".into(),
+        args: vec![],
+        continue_args: vec![],
+        resume_args: vec![],
+    };
+    let snap = local.path().join("snap");
+    let kind = crate::ai::spawn::Kind::Plugin { plugin_dir: &snap };
+    app.notices.clear();
+    assert!(crate::ai::plugin_installs::for_session(&mut app, &claude, None, kind).is_empty());
+    assert!(
+        !notices(&app).contains("could not be checked"),
+        "{}",
+        notices(&app)
+    );
+}
+
 // ---- AC-R5: `+ Add folder…` ---------------------------------------------------------------------
 
 /// With two server folders the picker asks for the folder; `+ Add folder…` opens the server's
@@ -745,7 +840,9 @@ fn remote_ai_child_drop_and_restart() {
     wait_until("reconnected", || s.remote.state() == LinkState::Connected);
     press(&mut app, KeyCode::Enter);
     assert!(app.ai.sessions[0].running(), "{}", notices(&app));
-    let screen = wait_screen(&app, 0, "FAKE args:--base --continue|");
+    // "FAKE ready" comes after the args and pwd lines, so both are on screen once it shows.
+    let screen = wait_screen(&app, 0, "FAKE ready");
+    assert!(screen.contains("FAKE args:--base --continue|"), "{screen}");
     assert!(
         screen.contains(&format!("FAKE pwd:{}|", root.display())),
         "{screen}"
@@ -816,3 +913,6 @@ fn remote_ai_team_refusal_is_translated() {
     let vi = crate::place::not_available(Lang::Vi, "The AI team");
     assert!(vi.contains("Nhóm AI"), "{vi}");
 }
+
+#[path = "remote_ai_install_tests.rs"]
+mod installs;

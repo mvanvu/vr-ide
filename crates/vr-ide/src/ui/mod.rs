@@ -40,7 +40,7 @@ pub fn render_with(frame: &mut Frame, app: &mut App, theme: &Theme) {
     crate::ai::attention::clear_viewed(app);
     // Paint the theme background everywhere first; widgets then only patch their own cells.
     frame.buffer_mut().set_style(area, theme.text);
-    // A logged-in SSH session chosen for it takes the whole window (FR-25).
+    // The active terminal tab chosen for it (f11, AC-F1; an SSH login, FR-25) takes the window.
     crate::commands::terminal::sync_full(app);
     if area.height >= 2 && crate::commands::terminal::full_screen(app) {
         ssh_view::render(frame, area, app, theme);
@@ -257,6 +257,33 @@ mod tests {
         app.docs[2].disk_state = vr_core::DiskState::ChangedOnDisk;
         app.notices.clear();
         snap("render_tabs_modified", &mut app);
+    }
+
+    /// D128: a tab's place tag is cut to 16 columns with `…` (wide characters counted by
+    /// their cells), so a long ssh target never fills the tab bar.
+    #[test]
+    fn render_tabs_long_place_tag() {
+        let (d, _p, mut app, _) = app_with_file("first\n");
+        for n in ["second.rs", "third.md"] {
+            let p = d.path().join(n);
+            std::fs::write(&p, "x\n").unwrap();
+            app.open_path(&p).unwrap();
+        }
+        let long = app
+            .places
+            .test_add("deploy@build-runner-eu-west-1.corp.example.internal");
+        let wide = app.places.test_add("用户@漢字漢字漢字漢字漢字.example");
+        app.views[1].place = long;
+        app.views[2].place = wide;
+        app.set_active(1);
+        app.notices.clear();
+        let t = draw(&mut app, 80, 24);
+        insta::assert_snapshot!("render_tabs_long_place_tag_80x24", t.backend());
+        let screen = format!("{:?}", t.backend());
+        assert!(
+            screen.contains(" a.txt x  deploy@build-r…: second.rs x  用户@漢字漢字…: third.md x"),
+            "{screen}"
+        );
     }
 
     #[test]

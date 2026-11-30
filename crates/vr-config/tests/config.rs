@@ -62,6 +62,7 @@ const KEYSET_V2: &[(&str, &str, &str)] = &[
     ("global", "ctrl+f8", "terminal.grow"),
     ("global", "ctrl+f9", "terminal.shrink"),
     ("global", "ctrl+f7", "terminal.toggle_position"),
+    ("global", "f11", "terminal.full_screen"),
     ("global", "shift+f2", "editor.toggle_blame"),
     ("global", "f1", "app.palette"),
     ("global", "ctrl+q", "app.quit"),
@@ -81,6 +82,8 @@ const KEYSET_V2: &[(&str, &str, &str)] = &[
     ("global", "shift+f6", "ai.clear_context"),
     ("global", "ctrl+f11", "team.import_board"),
     ("global", "ctrl+f1", "remote.connect"),
+    // Away mode (AW-1).
+    ("global", "ctrl+f10", "ai.away"),
     ("ai", "ctrl+f8", "ai.grow"),
     ("ai", "ctrl+f9", "ai.shrink"),
     // Explorer focus. ctrl+n there asks File / Folder first (user change to the spec).
@@ -165,6 +168,7 @@ const KNOWN: &[&str] = &[
     "terminal.hide",
     "terminal.shrink",
     "terminal.toggle_position",
+    "terminal.full_screen",
     "terminal.new",
     "terminal.close",
     "editor.toggle_blame",
@@ -180,6 +184,7 @@ const KNOWN: &[&str] = &[
     "ai.clear_context",
     "team.import_board",
     "remote.connect",
+    "ai.away",
 ];
 
 #[test]
@@ -316,7 +321,8 @@ fn defaults_load_without_user_file() {
         assert_eq!(km.keys_for(cmd), [chord(k)], "{cmd} has one key");
     }
     // Nothing is bound that the table does not list (the terminal table repeats ctrl+`, D8, and
-    // f1, D279, and ctrl+f7 / ctrl+f8 / ctrl+f9, FR-17, FR-24, and ctrl+n / ctrl+w, D330).
+    // f1, D279, and ctrl+f7 / ctrl+f8 / ctrl+f9, FR-17, FR-24, and ctrl+n / ctrl+w, D330, and
+    // f11, D118-1).
     for (ctx, k, cmd) in km.bindings() {
         let listed = KEYSET_V2.iter().any(|&(c, key, command)| {
             Context::from_name(c) == Some(ctx) && chord(key) == *k && command == cmd
@@ -328,6 +334,7 @@ fn defaults_load_without_user_file() {
                 ("ctrl+f7", "terminal.toggle_position"),
                 ("ctrl+f8", "terminal.grow"),
                 ("ctrl+f9", "terminal.shrink"),
+                ("f11", "terminal.full_screen"),
                 ("ctrl+n", "terminal.new"),
                 ("ctrl+w", "terminal.close"),
                 ("f12", "ai.toggle"),
@@ -348,6 +355,7 @@ fn defaults_load_without_user_file() {
                 ("ctrl+f12", "ai.new"),
                 ("shift+f6", "ai.clear_context"),
                 ("ctrl+`", "terminal.toggle"),
+                ("ctrl+f10", "ai.away"),
             ]
             .iter()
             .any(|&(key, command)| chord(key) == *k && command == cmd);
@@ -866,6 +874,7 @@ fn ai_context_keeps_only_its_table() {
         ("ctrl+f9", "ai.shrink"),
         ("shift+f6", "ai.clear_context"),
         ("ctrl+`", "terminal.toggle"),
+        ("ctrl+f10", "ai.away"),
     ] {
         assert_eq!(km.command_for_in(Context::Ai, &chord(k)), Some(cmd), "{k}");
     }

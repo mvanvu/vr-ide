@@ -22,8 +22,10 @@ pub mod orch;
 pub mod place;
 pub mod place_jobs;
 pub mod place_table;
+pub mod places;
 mod recent_files;
 pub mod recovery;
+pub mod reload;
 pub mod remote;
 pub mod session;
 pub mod ssh;
@@ -36,6 +38,8 @@ pub mod workspace;
 
 #[cfg(test)]
 mod ai_account_tests;
+#[cfg(test)]
+mod ai_away_tests;
 #[cfg(test)]
 mod ai_changes_tests;
 #[cfg(test)]
@@ -87,6 +91,8 @@ mod place_audit_tests;
 #[cfg(test)]
 mod place_tests;
 #[cfg(test)]
+mod reload_tests;
+#[cfg(test)]
 mod remote_ai_tests;
 #[cfg(test)]
 mod remote_connect_tests;
@@ -120,6 +126,8 @@ mod slash_tests;
 mod ssh_tests;
 #[cfg(test)]
 mod syntax_tests;
+#[cfg(test)]
+mod terminal_full_tests;
 #[cfg(test)]
 mod terminal_right_tests;
 #[cfg(test)]

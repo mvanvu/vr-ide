@@ -42,6 +42,7 @@ const GROUPS: &[&[CommandSpec]] = &[
     super::team::COMMANDS,
     crate::ai::COMMANDS,
     crate::ai::review::COMMANDS,
+    crate::ai::away::COMMANDS,
     PENDING,
 ];
 

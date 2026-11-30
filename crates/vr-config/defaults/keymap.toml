@@ -78,6 +78,9 @@
 "ctrl+f9" = "terminal.shrink"
 # Terminal panel at the bottom / on the right, for the session (setting terminal_position).
 "ctrl+f7" = "terminal.toggle_position"
+# The active terminal tab takes the whole window (one status row: its title, "f11 exit"); f11
+# again gives the layout of before back. Any tab; with no terminal tab, a notice.
+"f11" = "terminal.full_screen"
 # Blame annotations: author and date of each line left of the line numbers, every editor tab,
 # read and edit mode (FR-27).
 "shift+f2" = "editor.toggle_blame"
@@ -102,9 +105,12 @@
 "shift+f1" = "workspace.add_workspace"
 # Open a folder of an SSH host as this window's workspace (the host list in the command window).
 "ctrl+f1" = "remote.connect"
-# AI team (P2-17): import the markdown boards of .vr-team/workspace even while rows are in
+# AI team (P2-17): import the markdown boards of .ai-dev-team/workspace even while rows are in
 # progress (only the vr-ide that runs the repo's team; refused in an SSH window).
 "ctrl+f11" = "team.import_board"
+# Away mode (AW-1): on, no AI session waits on you (prompts are refused); off again. Typing
+# "treo máy" / "ngưng treo máy" / "tôi quay lại" / "tôi ở máy" into an AI tab does the same.
+"ctrl+f10" = "ai.away"
 
 [editor]
 # Read mode / edit mode (D145): a file opens in read mode; ctrl+i edits, escape goes back to
@@ -162,6 +168,9 @@
 "ctrl+f7" = "terminal.toggle_position"
 "ctrl+f8" = "terminal.grow"
 "ctrl+f9" = "terminal.shrink"
+# Full screen of this terminal on / off (programs no longer get f11; mc and most TUI programs use
+# only f1-f10).
+"f11" = "terminal.full_screen"
 # ctrl+n opens a new terminal (like the tab bar '+'), ctrl+w closes this one (like its 'x'; it asks
 # first while a program other than the shell runs). Neither reaches the program.
 "ctrl+n" = "terminal.new"
@@ -189,3 +198,4 @@
 "ctrl+f8" = "ai.grow"
 "ctrl+f9" = "ai.shrink"
 "ctrl+`" = "terminal.toggle"
+"ctrl+f10" = "ai.away"

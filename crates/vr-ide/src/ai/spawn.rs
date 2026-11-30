@@ -97,28 +97,68 @@ pub const TEAM_TOOL: &str = "claude";
 
 /// The first prompt of a new team conversation: claude's positional prompt, never typed into
 /// the terminal (SEC-T11).
-pub const TEAM_PROMPT: &str = "/vr-team:dev-team";
+pub const TEAM_PROMPT: &str = "/ai-dev-team:dev-team";
 
-/// What a session is started as: an ordinary agent, or the team ("AI: Start Team") on the
-/// copy that `team::ensure_locked` has just verified. The caller holds that lock until the
-/// start returns. The path lives only for this start: it is never stored (SEC-T8).
+/// The plugin name of the ai-dev-team snapshot (its `.claude-plugin/plugin.json`): claude
+/// names its agents `ai-dev-team:<name>` (D124: task workers run them).
+pub const PLUGIN_NAME: &str = "ai-dev-team";
+
+/// What a session is started as (P4-2a): an ordinary agent without the plugin, an ordinary
+/// local claude session on the ai-dev-team snapshot `plugin_src` has just verified, or the team
+/// ("AI: Start Team") on its run's pinned snapshot. The caller holds the snapshot's spawn lock
+/// until the start returns. The path lives only for this start: it is never stored (SEC-T8).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Kind<'a> {
+    /// No `--plugin-dir`: a tool other than claude, a session on a server, or no snapshot.
     #[default]
     Ordinary,
+    /// A local claude session with `--plugin-dir <plugin_dir>` and no first prompt.
+    Plugin {
+        plugin_dir: &'a Path,
+    },
     Team {
         plugin_dir: &'a Path,
     },
 }
 
-/// `args` (the tool's words for `start`) for a session of `kind`. A team session of claude
-/// gets `--plugin-dir <dir>` as two elements in front (SEC-T8). It gets [`TEAM_PROMPT`] as the
-/// last word only on a new conversation, never on a start by id or a continue (SEC-T11), after
-/// `--`: an option of the user's `args` that takes several values (claude's `--add-dir <dirs...>`)
-/// would otherwise read the prompt as one more value. An ordinary session (SEC-T10), or any tool
-/// not named claude (SEC-T12), keeps `args` as they are.
+impl<'a> Kind<'a> {
+    /// A team session on `plugin_dir` when `team`; else an ordinary one, with the plugin when a
+    /// snapshot was given. A team session always has its snapshot (the check refuses without).
+    pub fn of(team: bool, plugin_dir: Option<&'a Path>) -> Kind<'a> {
+        match (team, plugin_dir) {
+            (true, Some(plugin_dir)) => Kind::Team { plugin_dir },
+            (_, Some(plugin_dir)) => Kind::Plugin { plugin_dir },
+            (_, None) => Kind::Ordinary,
+        }
+    }
+
+    /// The snapshot this start passes as `--plugin-dir`.
+    pub fn plugin_dir(self) -> Option<&'a Path> {
+        match self {
+            Kind::Ordinary => None,
+            Kind::Plugin { plugin_dir } | Kind::Team { plugin_dir } => Some(plugin_dir),
+        }
+    }
+
+    /// The same start without the plugin, for a session that runs on a server: the snapshot is
+    /// a local path (AC-T11). A team session is never started there.
+    pub fn without_plugin(self) -> Kind<'a> {
+        match self {
+            Kind::Plugin { .. } => Kind::Ordinary,
+            other => other,
+        }
+    }
+}
+
+/// `args` (the tool's words for `start`) for a session of `kind`. A claude session with a
+/// snapshot (ordinary or team) gets `--plugin-dir <dir>` as two elements in front (SEC-T8). A
+/// team session gets [`TEAM_PROMPT`] as the last word only on a new conversation, never on a
+/// start by id or a continue (SEC-T11), after `--`: an option of the user's `args` that takes
+/// several values (claude's `--add-dir <dirs...>`) would otherwise read the prompt as one more
+/// value. A session without a snapshot (SEC-T10), or any tool not named claude (SEC-T12), keeps
+/// `args` as they are.
 pub fn kind_args(tool: &str, kind: Kind<'_>, start: Start<'_>, args: &mut Vec<OsString>) {
-    let Kind::Team { plugin_dir } = kind else {
+    let Some(plugin_dir) = kind.plugin_dir() else {
         return;
     };
     if tool != TEAM_TOOL {
@@ -131,7 +171,7 @@ pub fn kind_args(tool: &str, kind: Kind<'_>, start: Start<'_>, args: &mut Vec<Os
             plugin_dir.as_os_str().to_owned(),
         ],
     );
-    if start == Start::Mode(StartMode::New) {
+    if matches!(kind, Kind::Team { .. }) && start == Start::Mode(StartMode::New) {
         args.push(OsString::from("--"));
         args.push(OsString::from(TEAM_PROMPT));
     }
@@ -547,7 +587,7 @@ mod tests {
     fn the_leader_launch_never_carries_the_worker_marker() {
         let mut args = Vec::new();
         let kind = Kind::Team {
-            plugin_dir: Path::new("/state/team/vr-team"),
+            plugin_dir: Path::new("/state/team/snap/0123456789abcdef0123456789abcdef01234567"),
         };
         kind_args("claude", kind, Start::Mode(StartMode::New), &mut args);
         native_args(

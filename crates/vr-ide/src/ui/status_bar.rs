@@ -138,6 +138,22 @@ pub fn render_notice(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) {
 }
 
 pub fn render(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) {
+    // Away mode (AW-1) holds the bar's right end while on; the rest reflows left of it.
+    let area = match crate::ai::away::status_text(app) {
+        Some(mark) if area.height > 0 && width_of(&mark) < usize::from(area.width) => {
+            let w = width_of(&mark) as u16;
+            let x = area.x + area.width - w;
+            buf.set_stringn(
+                x,
+                area.y,
+                &mark,
+                usize::from(w),
+                theme.status.patch(theme.warning),
+            );
+            Rect::new(area.x, area.y, area.width - w, area.height)
+        }
+        _ => area,
+    };
     // The bar reflows into the width the badge leaves (its tiers drop detail as usual).
     let badge = (area.height > 0)
         .then(|| crate::ai::attention::badge(app, area.width))
@@ -270,8 +286,9 @@ fn render_bar(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) {
     if doc.read_only {
         flag(app.t("status.read_only"), app.t("status.read_only_short"));
     }
-    // In a remote window the file lives on the server, not on this disk.
-    let remote = app.is_remote();
+    // A server document's file lives on its server, not on this disk: the flag follows the
+    // document's own place, whatever is focused.
+    let remote = !crate::commands::file::doc_place(app, app.active).is_local();
     match doc.disk_state {
         DiskState::ChangedOnDisk if remote => {
             flag(app.t("rlife.flag_changed"), app.t("status.changed_short"))

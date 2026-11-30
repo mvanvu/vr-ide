@@ -20,8 +20,48 @@ fn close_style(active: bool, base: Style, theme: &Theme) -> Style {
     }
 }
 
-/// The pieces of tab `i`'s label with their styles.
-fn label<'a>(app: &'a App, i: usize, theme: &Theme) -> Vec<Span<'a>> {
+/// Widest place tag, `:` included (D128): a long ssh target never fills the tab bar.
+const TAG_WIDTH: usize = 16;
+
+/// The place tag in front of each tab's name, from the tab's own place (never the focused
+/// one): `<target>:` for an SSH place's file, shown only while the open file tabs come from
+/// more than one place (so a window of one place, the old single-place window included, looks
+/// as before); a tab without a tag is then this machine's. The target is the validated ssh
+/// target (SEC-S8), made visible like any shown text and cut to [`TAG_WIDTH`] cells with `…`.
+/// One pass over the tabs.
+fn place_tags(app: &App) -> Vec<Option<String>> {
+    let places: Vec<Option<vr_core::place::PlaceId>> = (0..app.docs.len())
+        .map(|j| {
+            let file_tab = app.views.get(j).is_some_and(|v| v.title.is_none());
+            file_tab.then(|| crate::commands::file::doc_place(app, j))
+        })
+        .collect();
+    let mut file_places = places.iter().flatten();
+    let mixed = file_places
+        .next()
+        .is_some_and(|first| file_places.any(|p| p != first));
+    places
+        .iter()
+        .map(|p| match p {
+            Some(place) if mixed => place_tag_text(app, *place),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The text of the place tag of a file of `place`, shared by the tab bar and the search
+/// panel (each decides when to show it): `<target>:` with the validated ssh target
+/// (SEC-S8) made visible and cut to [`TAG_WIDTH`] cells with `…`; `None` for LOCAL.
+pub(crate) fn place_tag_text(app: &App, place: vr_core::place::PlaceId) -> Option<String> {
+    let shown = crate::commands::search::place_target(app, place)?;
+    Some(format!(
+        "{}:",
+        crate::ui::orch_board::truncate(&shown, TAG_WIDTH - 1)
+    ))
+}
+
+/// The pieces of tab `i`'s label with their styles; `tag` from [`place_tags`].
+fn label<'a>(app: &'a App, i: usize, tag: Option<&str>, theme: &Theme) -> Vec<Span<'a>> {
     let doc = &app.docs[i];
     let base = if i == app.active {
         theme.tab_active
@@ -37,7 +77,14 @@ fn label<'a>(app: &'a App, i: usize, theme: &Theme) -> Vec<Span<'a>> {
             .and_then(|p| p.file_name())
             .map_or_else(|| app.t("file.untitled").into(), |n| n.to_string_lossy()),
     };
-    let mut spans = vec![Span::styled(format!(" {name}"), base)];
+    let mut spans = match tag {
+        Some(tag) => vec![
+            Span::styled(" ", base),
+            Span::styled(tag.to_string(), base.patch(theme.dim)),
+            Span::styled(format!(" {name}"), base),
+        ],
+        None => vec![Span::styled(format!(" {name}"), base)],
+    };
     if doc.is_modified() {
         spans.push(Span::styled(" ●", base.patch(theme.tab_modified)));
     }
@@ -59,15 +106,21 @@ fn label<'a>(app: &'a App, i: usize, theme: &Theme) -> Vec<Span<'a>> {
     spans
 }
 
-fn label_width(app: &App, i: usize) -> u16 {
-    let w: usize = label(app, i, &Theme::dark()).iter().map(Span::width).sum();
+fn label_width(app: &App, i: usize, tag: Option<&str>) -> u16 {
+    let w: usize = label(app, i, tag, &Theme::dark())
+        .iter()
+        .map(Span::width)
+        .sum();
     w.min(usize::from(u16::MAX)) as u16
 }
 
 /// Visible tabs as `(index, x offset, width)`: the leftmost start that keeps the active
 /// tab on screen.
 pub fn positions(app: &App, width: u16) -> Vec<(usize, u16, u16)> {
-    let widths: Vec<u16> = (0..app.docs.len()).map(|i| label_width(app, i)).collect();
+    let tags = place_tags(app);
+    let widths: Vec<u16> = (0..app.docs.len())
+        .map(|i| label_width(app, i, tags[i].as_deref()))
+        .collect();
     let active = app.active.min(widths.len().saturating_sub(1));
     let mut first = 0;
     while first < active
@@ -106,7 +159,8 @@ pub fn close_offset(app: &App, i: usize, width: u16) -> Option<u16> {
         .into_iter()
         .find(|(j, ..)| *j == i)
         .and_then(|(_, start, w)| {
-            let full = label_width(app, i);
+            let tag = place_tags(app).swap_remove(i);
+            let full = label_width(app, i, tag.as_deref());
             (w == full).then(|| start + full - 2)
         })
 }
@@ -133,14 +187,18 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) {
     }
     buf.set_style(area, theme.tab_bar);
     if app.docs.is_empty() {
-        let root = format!(" {}", app.workspace.label());
+        // The folders of the active place (no tab: its own place has nothing to say); the old
+        // remote window's LOCAL focus has no folders of its own here and keeps the window's.
+        let ws = crate::place_jobs::workspace_of(app, app.active_place()).unwrap_or(&app.workspace);
+        let root = format!(" {}", ws.label());
         buf.set_stringn(area.x, area.y, root, usize::from(area.width), theme.dim);
         return;
     }
+    let tags = place_tags(app);
     for (i, x, w) in positions(app, area.width) {
         let mut cx = area.x + x;
         let end = cx + w;
-        for span in label(app, i, theme) {
+        for span in label(app, i, tags[i].as_deref(), theme) {
             if cx >= end {
                 break;
             }

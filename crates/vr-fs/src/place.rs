@@ -9,15 +9,17 @@
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 
 use vr_core::{
-    DiskState, DiskVersion, DocError, Document, FsEvent, OwnWrites, Saved, WatchError, Watcher,
-    fence,
+    At, Backing, DiskState, DiskVersion, DocError, Document, FsEvent, OwnWrites, PlaceId, Saved,
+    WatchError, Watcher, fence,
 };
 
 use crate::ops::{self, BatchResult, FsOpError, SystemTrash, Trash};
-use crate::tree::{Node, Tree};
+use crate::tree::{Node, NodeKind, Tree};
 
 /// Which kind of place a [`WorkspaceFs`] reaches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -278,6 +280,344 @@ impl WorkspaceFs for LocalFs {
     }
 }
 
+// --- place-typed file system (SEC-S1) -------------------------------------------------------
+
+/// Panic instead of answering `Unsupported` when a path or document of another place arrives
+/// (guard tests, see [`PlaceFs::set_mismatch_trap`]).
+static MISMATCH_TRAP: AtomicBool = AtomicBool::new(false);
+
+/// The file system of one place, taking only [`At`] paths and documents of that place. A path
+/// or document of any other place is refused with `Unsupported` before any I/O, and every
+/// path it returns is an `At` of its own place: a server path never reaches the local disk,
+/// nor a local path a server.
+#[derive(Clone)]
+pub enum PlaceFs {
+    /// This machine.
+    Local(Arc<LocalFs>),
+    /// An SSH workspace's file system (made by [`PlaceFs::remote`]).
+    Remote(ServerFs),
+}
+
+/// The file system of one SSH workspace under its place id: vr-remote's `RemoteFs`, which
+/// vr-fs cannot name (vr-remote depends on vr-fs). Made only by [`ServerFs::new`], which
+/// refuses the local id and a file system that is not remote, so a `LocalFs` can never pose
+/// as a server.
+#[derive(Clone)]
+pub struct ServerFs {
+    place: PlaceId,
+    fs: Arc<dyn WorkspaceFs>,
+}
+
+impl ServerFs {
+    pub fn new(place: PlaceId, fs: Arc<dyn WorkspaceFs>) -> Option<ServerFs> {
+        (!place.is_local() && fs.kind() == PlaceKind::Remote).then_some(ServerFs { place, fs })
+    }
+
+    pub fn place(&self) -> PlaceId {
+        self.place
+    }
+}
+
+impl fmt::Debug for PlaceFs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PlaceFs::Local(_) => f.write_str("PlaceFs::Local"),
+            PlaceFs::Remote(s) => write!(f, "PlaceFs::Remote({})", s.place.0),
+        }
+    }
+}
+
+/// How [`PlaceFs::save_doc`] writes a document (see [`SaveHow`]); the `At` of `Checked` and
+/// `OverwriteSeen` is the document's own path.
+#[derive(Debug, Clone, Copy)]
+pub enum PlaceSave<'a> {
+    Checked(&'a At),
+    OverwriteSeen(&'a At, &'a Seen),
+    As(&'a At),
+    AsSeen(&'a At, &'a Seen),
+}
+
+/// A listed entry of [`PlaceFs::children`]: a [`Node`] whose path is an `At`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlaceNode {
+    pub at: At,
+    pub kind: NodeKind,
+    pub ignored: bool,
+    pub depth: usize,
+}
+
+/// The watches of one place, taking only its own paths (see [`WatchSet`]).
+pub struct PlaceWatch {
+    place: PlaceId,
+    inner: Box<dyn WatchSet>,
+}
+
+/// A path of another place: the error every refusal carries.
+fn foreign() -> io::Error {
+    io::Error::new(io::ErrorKind::Unsupported, "path of another place")
+}
+
+/// With the trap armed, a refusal panics instead of returning.
+fn trap(what: fmt::Arguments<'_>) {
+    if MISMATCH_TRAP.load(Ordering::SeqCst) {
+        panic!("place mismatch: {what}");
+    }
+}
+
+/// `at`'s path when it is on `place`, else a refusal.
+fn own(place: PlaceId, at: &At) -> Option<&Path> {
+    let p = at.on(place);
+    if p.is_none() {
+        trap(format_args!(
+            "{} of place {} handed to place {}",
+            at.display(),
+            at.place().0,
+            place.0
+        ));
+    }
+    p
+}
+
+fn foreign_op(at: &At) -> FsOpError {
+    FsOpError::Io {
+        path: PathBuf::from(at.display()),
+        source: foreign(),
+    }
+}
+
+impl PlaceFs {
+    /// Arms (or disarms) the mismatch trap for the whole process: a refused path or document
+    /// then panics, so a guard test cannot miss a refusal that a caller swallowed. Test builds
+    /// only, and only in a test binary where no test expects a refusal (`tests/remote_guard.rs`):
+    /// every other test in the same process would panic on its refusals.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn set_mismatch_trap(on: bool) {
+        MISMATCH_TRAP.store(on, Ordering::SeqCst);
+    }
+
+    /// The file system of the SSH workspace `place`; `None` for the local id or a file system
+    /// that is not remote.
+    pub fn remote(place: PlaceId, fs: Arc<dyn WorkspaceFs>) -> Option<PlaceFs> {
+        ServerFs::new(place, fs).map(PlaceFs::Remote)
+    }
+
+    pub fn place(&self) -> PlaceId {
+        match self {
+            PlaceFs::Local(_) => PlaceId::LOCAL,
+            PlaceFs::Remote(s) => s.place,
+        }
+    }
+
+    fn fs(&self) -> &dyn WorkspaceFs {
+        match self {
+            PlaceFs::Local(l) => l.as_ref(),
+            PlaceFs::Remote(s) => s.fs.as_ref(),
+        }
+    }
+
+    /// `at`'s path when it is on this place.
+    fn path<'a>(&self, at: &'a At) -> Option<&'a Path> {
+        own(self.place(), at)
+    }
+
+    fn wrap(&self, p: PathBuf) -> At {
+        At::new(self.place(), p)
+    }
+
+    /// The document's bytes belong to this place: a local disk document (an untitled one
+    /// included) on a server, or a server document on this disk, is refused before any path
+    /// is looked at. Save As would otherwise give a local-disk document a server path, which
+    /// a later local save writes to this disk.
+    fn fits(&self, doc: &Document) -> Result<(), DocError> {
+        let fits = match self {
+            PlaceFs::Local(_) => doc.backing() == Backing::LocalDisk,
+            PlaceFs::Remote(_) => doc.backing() == Backing::External,
+        };
+        if !fits {
+            trap(format_args!(
+                "a {:?} document handed to place {}",
+                doc.backing(),
+                self.place().0
+            ));
+            return Err(foreign().into());
+        }
+        Ok(())
+    }
+
+    /// The document `doc` is of this place and is the one at `at`.
+    fn doc_path<'a>(&self, at: &'a At, doc: &Document) -> Result<&'a Path, DocError> {
+        self.fits(doc)?;
+        let p = self.path(at).ok_or_else(foreign)?;
+        if doc.path.as_deref() != Some(p) {
+            return Err(foreign().into());
+        }
+        Ok(p)
+    }
+
+    pub fn open_doc(
+        &self,
+        at: &At,
+        max_highlight: u64,
+        allow_outside: bool,
+    ) -> Result<Document, DocError> {
+        let p = self.path(at).ok_or_else(foreign)?;
+        self.fs().open_doc(p, max_highlight, allow_outside)
+    }
+
+    pub fn save_doc(&self, doc: &mut Document, how: PlaceSave<'_>) -> Result<Saved, DocError> {
+        let how = match how {
+            PlaceSave::Checked(at) => {
+                self.doc_path(at, doc)?;
+                SaveHow::Checked
+            }
+            PlaceSave::OverwriteSeen(at, seen) => {
+                self.doc_path(at, doc)?;
+                SaveHow::OverwriteSeen(seen)
+            }
+            PlaceSave::As(to) => {
+                self.fits(doc)?;
+                SaveHow::As(self.path(to).ok_or_else(foreign)?)
+            }
+            PlaceSave::AsSeen(to, seen) => {
+                self.fits(doc)?;
+                SaveHow::AsSeen(self.path(to).ok_or_else(foreign)?, seen)
+            }
+        };
+        self.fs().save_doc(doc, how)
+    }
+
+    pub fn seen(&self, at: &At) -> Result<Seen, DocError> {
+        let p = self.path(at).ok_or_else(foreign)?;
+        self.fs().seen(p)
+    }
+
+    pub fn reload_doc(&self, at: &At, doc: &mut Document) -> Result<(), DocError> {
+        self.doc_path(at, doc)?;
+        self.fs().reload_doc(doc)
+    }
+
+    pub fn check_doc(&self, at: &At, doc: &mut Document) -> Result<DiskState, DocError> {
+        self.doc_path(at, doc)?;
+        Ok(self.fs().check_doc(doc))
+    }
+
+    pub fn children(
+        &self,
+        root: &At,
+        dir: &At,
+        hidden: bool,
+        ignored: bool,
+    ) -> io::Result<Vec<PlaceNode>> {
+        let root = self.path(root).ok_or_else(foreign)?;
+        let dir = self.path(dir).ok_or_else(foreign)?;
+        let nodes = self.fs().children(root, dir, hidden, ignored)?;
+        Ok(nodes
+            .into_iter()
+            .map(|n| PlaceNode {
+                at: self.wrap(n.path),
+                kind: n.kind,
+                ignored: n.ignored,
+                depth: n.depth,
+            })
+            .collect())
+    }
+
+    /// `false` for a path of another place, without a stat.
+    pub fn is_dir(&self, at: &At) -> bool {
+        self.path(at).is_some_and(|p| self.fs().is_dir(p))
+    }
+
+    pub fn create_file(&self, at: &At) -> Result<(), FsOpError> {
+        let p = self.path(at).ok_or_else(|| foreign_op(at))?;
+        self.fs().create_file(p)
+    }
+
+    pub fn create_dir(&self, at: &At) -> Result<(), FsOpError> {
+        let p = self.path(at).ok_or_else(|| foreign_op(at))?;
+        self.fs().create_dir(p)
+    }
+
+    pub fn rename(&self, from: &At, to: &At) -> Result<(), FsOpError> {
+        let f = self.path(from).ok_or_else(|| foreign_op(from))?;
+        let t = self.path(to).ok_or_else(|| foreign_op(to))?;
+        self.fs().rename(f, t)
+    }
+
+    pub fn copy(&self, from: &At, to: &At) -> Result<(), FsOpError> {
+        let f = self.path(from).ok_or_else(|| foreign_op(from))?;
+        let t = self.path(to).ok_or_else(|| foreign_op(to))?;
+        self.fs().copy(f, t)
+    }
+
+    pub fn move_to(&self, from: &At, dest_dir: &At) -> Result<At, FsOpError> {
+        let f = self.path(from).ok_or_else(|| foreign_op(from))?;
+        let d = self.path(dest_dir).ok_or_else(|| foreign_op(dest_dir))?;
+        self.fs().move_to(f, d).map(|p| self.wrap(p))
+    }
+
+    /// One path of another place refuses the whole batch: nothing is deleted.
+    pub fn delete(&self, ats: &[At]) -> Vec<(At, Result<(), FsOpError>)> {
+        let paths: Option<Vec<PathBuf>> = ats
+            .iter()
+            .map(|a| self.path(a).map(Path::to_path_buf))
+            .collect();
+        let Some(paths) = paths else {
+            return ats
+                .iter()
+                .map(|a| (a.clone(), Err(foreign_op(a))))
+                .collect();
+        };
+        self.fs()
+            .delete(&paths)
+            .into_iter()
+            .map(|(p, r)| (self.wrap(p), r))
+            .collect()
+    }
+
+    pub fn watcher(&self, tx: Sender<FsEvent>) -> Result<PlaceWatch, WatchError> {
+        Ok(PlaceWatch {
+            place: self.place(),
+            inner: self.fs().watcher(tx)?,
+        })
+    }
+}
+
+impl PlaceWatch {
+    fn path<'a>(&self, at: &'a At) -> Result<&'a Path, WatchError> {
+        own(self.place, at).ok_or_else(|| WatchError::Path(PathBuf::from(at.display()), foreign()))
+    }
+
+    pub fn place(&self) -> PlaceId {
+        self.place
+    }
+
+    pub fn watch(&mut self, at: &At) -> Result<(), WatchError> {
+        let p = self.path(at)?;
+        self.inner.watch(p)
+    }
+
+    pub fn unwatch(&mut self, at: &At) {
+        if let Ok(p) = self.path(at) {
+            self.inner.unwatch(p);
+        }
+    }
+
+    pub fn watch_dir(&mut self, dir: &At) -> Result<(), WatchError> {
+        let p = self.path(dir)?;
+        self.inner.watch_dir(p)
+    }
+
+    pub fn unwatch_dir(&mut self, dir: &At) {
+        if let Ok(p) = self.path(dir) {
+            self.inner.unwatch_dir(p);
+        }
+    }
+
+    pub fn own_writes(&self) -> OwnWrites {
+        self.inner.own_writes()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     //! The conformance suite on `LocalFs`, plus what only the local place does. Unit tests
@@ -353,5 +693,30 @@ mod tests {
         let p2 = place.clone();
         assert!(std::thread::spawn(move || p2.is_dir(&d)).join().unwrap());
         assert!(!place.is_dir(&dir.path().join("missing")));
+    }
+
+    /// The only test of this binary that arms the trap, and no other one hands `PlaceFs` a
+    /// path or document of another place (see `set_mismatch_trap`).
+    #[test]
+    fn placefs_mismatch_trap_panics_on_a_foreign_path_and_document() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+        let local = PlaceFs::Local(Arc::new(LocalFs::new()));
+        let foreign = At::new(PlaceId(2), "/srv/x");
+        let mut server_doc = Document::from_bytes(Path::new("/srv/x"), b"s\n".to_vec(), 1).unwrap();
+        let to = At::new(PlaceId::LOCAL, "/nowhere/x");
+        PlaceFs::set_mismatch_trap(true);
+        let path = catch_unwind(AssertUnwindSafe(|| local.is_dir(&foreign)));
+        let doc = catch_unwind(AssertUnwindSafe(|| {
+            local.save_doc(&mut server_doc, PlaceSave::As(&to))
+        }));
+        PlaceFs::set_mismatch_trap(false);
+        let text = |r: Box<dyn std::any::Any + Send>| r.downcast_ref::<String>().cloned();
+        let msg = text(path.unwrap_err()).unwrap_or_default();
+        assert!(msg.contains("place mismatch: /srv/x of place 2"), "{msg}");
+        let msg = text(doc.unwrap_err()).unwrap_or_default();
+        assert!(msg.contains("place mismatch: a External document"), "{msg}");
+        // Disarmed again: refusals, not panics.
+        assert!(!local.is_dir(&foreign));
+        assert!(local.save_doc(&mut server_doc, PlaceSave::As(&to)).is_err());
     }
 }

@@ -12,27 +12,51 @@ use std::path::{Path, PathBuf};
 
 use vr_config::RecentWorkspace;
 use vr_core::DiskVersion;
+use vr_core::place::{At, LocalPath, PlaceId};
 
 /// Stable identity of a root while it is in the workspace (names can change when roots are
-/// added or removed).
+/// added or removed). Carries its place, so roots of two places never share an id.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct RootId(u32);
+pub struct RootId {
+    place: PlaceId,
+    n: u32,
+}
+
+impl RootId {
+    pub fn place(self) -> PlaceId {
+        self.place
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Root {
     pub id: RootId,
-    /// Absolute; canonical when the folder existed when it was added.
+    /// Absolute; canonical when the folder existed when it was added. On the root's place.
     pub path: PathBuf,
     /// Display name (`api`, or `api (work)` when another root is also called `api`).
     pub name: String,
 }
 
 impl Root {
+    /// The folder on its place.
+    pub fn at(&self) -> At {
+        At::new(self.id.place, self.path.clone())
+    }
+
+    /// The folder as a local disk path; `None` for a server folder.
+    pub fn local(&self) -> Option<LocalPath> {
+        self.at().local()
+    }
+
     /// The folder is gone (deleted or unmounted since it was added); it stays listed and
-    /// removable.
+    /// removable. A server folder is never looked up on this disk: its server reports it
+    /// (`false` here).
     pub fn missing(&self) -> bool {
+        let Some(local) = self.local() else {
+            return false;
+        };
         // place: guarded (refresh_root_info asks the server in a remote window)
-        !self.path.is_dir()
+        !local.as_path().is_dir()
     }
 }
 
@@ -146,6 +170,8 @@ impl std::error::Error for WorkspaceError {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Workspace {
+    /// The machine every root is on; fixed for the workspace's life.
+    place: PlaceId,
     roots: Vec<Root>,
     next_id: u32,
     /// The `.vr-workspace` file the roots came from or were last saved to.
@@ -159,12 +185,31 @@ impl Workspace {
     /// No folder at all (D1: a `--session` start without a saved session): the welcome
     /// screen until a folder is added or a workspace opened.
     pub fn empty() -> Workspace {
+        Workspace::empty_in(PlaceId::LOCAL)
+    }
+
+    /// No folder yet, on `place` (an SSH workspace's roots are added by its server picker).
+    pub fn empty_in(place: PlaceId) -> Workspace {
         Workspace {
+            place,
             roots: Vec::new(),
             next_id: 0,
             file: None,
             file_version: None,
         }
+    }
+
+    pub fn place(&self) -> PlaceId {
+        self.place
+    }
+
+    fn next_root_id(&mut self) -> RootId {
+        let id = RootId {
+            place: self.place,
+            n: self.next_id,
+        };
+        self.next_id += 1;
+        id
     }
 
     /// One root, taken as given (today's single project root).
@@ -372,8 +417,7 @@ impl Workspace {
             return Ok(self.push(canon));
         };
         self.roots.retain(|r| !gone.contains(&r.id));
-        let id = RootId(self.next_id);
-        self.next_id += 1;
+        let id = self.next_root_id();
         self.roots.insert(
             at,
             Root {
@@ -487,15 +531,19 @@ impl Workspace {
 
     /// Refuses `path` (canonical) when it repeats, sits in or holds a root.
     fn check(&self, path: &Path) -> Result<(), WorkspaceError> {
+        // Server roots are compared as stored: their links are not resolved on this disk.
+        let local = self.place.is_local();
         check_against(
             path,
-            self.roots.iter().map(|r| (real(&r.path), r.name.as_str())),
+            self.roots.iter().map(|r| {
+                let p = if local { real(&r.path) } else { r.path.clone() };
+                (p, r.name.as_str())
+            }),
         )
     }
 
     fn push(&mut self, path: PathBuf) -> RootId {
-        let id = RootId(self.next_id);
-        self.next_id += 1;
+        let id = self.next_root_id();
         self.roots.push(Root {
             id,
             path,

@@ -3174,7 +3174,14 @@ impl Env {
         std::fs::set_permissions(&self.state, std::fs::Permissions::from_mode(0o700)).unwrap();
         let t = self.app.settings.ai_tools[0].clone();
         let root = canonical(&self.d);
-        let (dir, lock) = crate::ai::team::ensure_locked(&self.state).unwrap();
+        // P4-2a: the team run on the fixture's snapshot, pinned in a run record.
+        let src = crate::ai::plugin_fixture::install(&mut self.app, &self.state);
+        let snap = src
+            .wait_first(std::time::Duration::from_secs(20))
+            .snapshot
+            .expect("the fixture's snapshot");
+        let run = crate::ai::run_record::RunId::fresh();
+        crate::ai::run_record::write(&self.state, &run, &snap.commit).unwrap();
         crate::ai::spawn_kind(
             &mut self.app,
             &t,
@@ -3182,11 +3189,14 @@ impl Env {
             crate::ai::spawn::Start::Mode(StartMode::New),
             &root,
             Some("team".into()),
-            crate::ai::spawn::Kind::Team { plugin_dir: &dir },
+            crate::ai::spawn::Kind::Team {
+                plugin_dir: &snap.path,
+            },
         )
         .unwrap();
-        drop(lock);
+        drop(snap);
         let i = self.app.ai.sessions.len() - 1;
+        self.app.ai.sessions[i].run = Some(run);
         self.app.ai.sessions[i].usage = id.map(|id| usage::Usage {
             session_id: Some(id.to_string()),
             ..Default::default()
@@ -3196,11 +3206,7 @@ impl Env {
     }
 
     fn team_pair(&self) -> String {
-        let dir = self
-            .state
-            .join("team")
-            .join(crate::ai::team::hash_name())
-            .join("vr-team");
+        let dir = crate::ai::plugin_fixture::snap_dir(&self.state);
         format!("--plugin-dir|{}|", dir.display())
     }
 }
@@ -3356,12 +3362,12 @@ fn a_late_switch_answer_leaves_a_switch_in_another_phase_alone() {
     e.limit(i);
     e.switched(i, Some("personal"));
     assert!(e.app.ai.sessions[i].switch.busy(), "the new run is watched");
-    let dir = e
-        .state
-        .join("team")
-        .join(crate::ai::team::hash_name())
-        .join("vr-team");
-    switch::ensured(&mut e.app, serial, e.t, Ok(&dir), false);
+    let dir = crate::ai::plugin_fixture::snap_dir(&e.state);
+    let ready = crate::ai::team_start::Ready {
+        plugin_dir: Some(&dir),
+        run: None,
+    };
+    switch::ensured(&mut e.app, serial, e.t, Ok(ready), false);
     assert!(e.app.ai.sessions[i].switch.busy(), "the watch goes on");
     wait_for(&e.app, i, boxed);
     e.step(0);

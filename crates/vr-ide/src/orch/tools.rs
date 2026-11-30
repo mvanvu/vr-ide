@@ -159,6 +159,10 @@ pub struct ToolEnv {
     /// How workers are spawned; set by the runtime once the MCP server runs (spawn_agent is
     /// refused until then).
     workers: Mutex<Option<WorkerEnv>>,
+    /// The pinned team run of each bound leader session, by its key ([`super::mcp::leader_key`])
+    /// (P4-2a, AC-T2): a worker starts on the run of the leader that spawned it, never on
+    /// another leader's commit. Dropped when the session ends.
+    pins: Mutex<HashMap<String, super::worker::PinnedRun>>,
     /// The team's accounts (P2-14b): spawn_agent starts workers on its current account and
     /// refuses while a switch or a wait pauses scheduling. None: claude's own config.
     accounts: Mutex<Option<AccountsGate>>,
@@ -192,6 +196,7 @@ impl ToolEnv {
             heavy,
             runs: Mutex::new(Runs::default()),
             workers: Mutex::new(None),
+            pins: Mutex::new(HashMap::new()),
             accounts: Mutex::new(None),
             agents: AgentBook::default(),
             asks: AskBook::default(),
@@ -776,7 +781,7 @@ impl CommandBook {
         book
     }
 
-    /// The book of the repo's main worktree (`.vr-team/project-profile.md`, `.vr-team/local.md`).
+    /// The book of the repo's main worktree (`.ai-dev-team/project-profile.md`, `.ai-dev-team/local.md`).
     pub fn load(repo: &Path) -> CommandBook {
         let read = |name: &str| {
             store::read_team_file(repo, false, name)
@@ -2095,6 +2100,8 @@ struct AgentEntry {
     session: SessionId,
     /// What it was started with (an account switch resumes it from this).
     spec: WorkerSpec,
+    /// The team run it started on; a resume uses the same one (P4-2a, AC-T2).
+    pinned: Option<super::worker::PinnedRun>,
     key: String,
     pid: u32,
     /// Held only for short acts (kill, the exit wait); nothing waits for a line or writes stdin
@@ -2470,6 +2477,24 @@ impl ToolEnv {
         *lock(&self.workers) = Some(env);
     }
 
+    /// The team run of the bound leader session `session` (P4-2a): every task worker that
+    /// leader starts uses its pinned ai-dev-team snapshot.
+    pub fn pin_run(&self, session: usize, run: super::worker::PinnedRun) {
+        lock(&self.pins).insert(super::mcp::leader_key(session), run);
+    }
+
+    /// The leader session `key` ([`super::mcp::leader_key`]) ended: its pin goes with it.
+    pub fn drop_pin(&self, key: &str) {
+        lock(&self.pins).remove(key);
+    }
+
+    /// The pinned run of leader session `session`, if it has one.
+    pub fn pinned_run(&self, session: usize) -> Option<super::worker::PinnedRun> {
+        lock(&self.pins)
+            .get(&super::mcp::leader_key(session))
+            .cloned()
+    }
+
     /// Whether spawn_agent may start workers ([`ToolEnv::set_workers`] was called).
     pub fn has_workers(&self) -> bool {
         lock(&self.workers).is_some()
@@ -2669,15 +2694,19 @@ impl ToolEnv {
         let Some(wenv) = lock(&this.workers).clone() else {
             return Err("workers cannot be started in this session".into());
         };
-        let spec = this
+        let (spec, pinned) = this
             .agents
             .all()
             .into_iter()
             .rev()
             .find(|e| e.session == w.session && e.task_id == w.task_id)
-            .map(|e| e.spec.clone())
+            .map(|e| (e.spec.clone(), e.pinned.clone()))
             .ok_or("its run is no longer known")?;
-        let wenv = accounts::worker_env_on(&wenv, account_env);
+        // The same team run as its first start, whatever another leader pinned since.
+        let wenv = WorkerEnv {
+            run: Arc::new(Mutex::new(pinned)),
+            ..accounts::worker_env_on(&wenv, account_env)
+        };
         Self::start_entry(this, &wenv, &w.board, spec, Start::Resume, None)
             .map(|e| e.handle.clone())
             .map_err(|f| f.text)
@@ -2689,11 +2718,16 @@ impl ToolEnv {
         self.mark_row(board, task, |row| row.status = status.clone());
     }
 
-    fn spawn_agent(this: &Arc<ToolEnv>, args: &Value) -> Result<Value, Failure> {
+    fn spawn_agent(this: &Arc<ToolEnv>, session: usize, args: &Value) -> Result<Value, Failure> {
         let Some(wenv) = lock(&this.workers).clone() else {
             return Err(Failure::text(
                 "workers cannot be started in this session (no orchestrator runtime)",
             ));
+        };
+        // AC-T2: the calling leader's own team run, never the one another leader pinned.
+        let wenv = WorkerEnv {
+            run: Arc::new(Mutex::new(this.pinned_run(session))),
+            ..wenv
         };
         let feature = this.feature_of(args);
         let id = args["id"].as_str().unwrap_or("").to_owned();
@@ -2816,6 +2850,7 @@ impl ToolEnv {
             agent,
             session: session.clone(),
             spec,
+            pinned: lock(&wenv.run).clone(),
             key: worker.session_key().to_owned(),
             pid,
             input: worker.input(),
@@ -3388,7 +3423,7 @@ impl Kind {
                 }}),
             ),
             Kind::SpawnAgent => (
-                "Starts a headless worker (claude -p as vr-team:<role>) for a task row in its worktree .claude/worktrees/<id>, with the brief as its first message. A developer on a row without a worktree runs start_task first; a reviewer or qc needs the worktree already. Returns a handle for agent_status, agent_send and wait_agents.",
+                "Starts a headless worker (claude -p as ai-dev-team:<role>) for a task row in its worktree .claude/worktrees/<id>, with the brief as its first message. A developer on a row without a worktree runs start_task first; a reviewer or qc needs the worktree already. Returns a handle for agent_status, agent_send and wait_agents.",
                 json!({"type": "object", "additionalProperties": false, "required": ["id", "role", "brief"], "properties": {
                     "board": board_schema(), "id": id_schema(),
                     "role": {"type": "string", "enum": ["developer", "reviewer", "qc"]},
@@ -3510,7 +3545,7 @@ impl Tool for TeamTool {
             Kind::AskLeader => plain_result(env.ask_tool(ctx, &args, AskTarget::Leader)),
             Kind::StartTask => board(env.start_task(&args)),
             Kind::CommitTask => board(env.commit_task(&args)),
-            Kind::SpawnAgent => board(ToolEnv::spawn_agent(env, &args)),
+            Kind::SpawnAgent => board(ToolEnv::spawn_agent(env, ctx.session, &args)),
             Kind::AgentStatus => plain_result(env.agent_status(&args)),
             Kind::AgentSend => plain_result(env.agent_send(&args)),
             Kind::WaitAgents => plain_result(env.wait_agents(&args)),
@@ -3583,13 +3618,13 @@ mod tests {
             .tempdir()
             .unwrap();
         let repo = tmp.path().join("repo");
-        let ws = repo.join(".vr-team/workspace");
+        let ws = repo.join(".ai-dev-team/workspace");
         fs::create_dir_all(&ws).unwrap();
         fs::create_dir_all(repo.join(".git/info")).unwrap();
         fs::create_dir_all(repo.join(".claude/worktrees/W1")).unwrap();
         fs::write(ws.join("02_tasks-x.md"), BOARD).unwrap();
-        fs::write(repo.join(".vr-team/project-profile.md"), PROFILE).unwrap();
-        fs::write(repo.join(".vr-team/local.md"), LOCAL).unwrap();
+        fs::write(repo.join(".ai-dev-team/project-profile.md"), PROFILE).unwrap();
+        fs::write(repo.join(".ai-dev-team/local.md"), LOCAL).unwrap();
         let lock = Arc::new(OrchestratorLock::try_acquire(&repo).unwrap().unwrap());
         let cfg = HeavyConfig {
             lock: tmp.path().join("heavy.lock"),
@@ -3664,7 +3699,7 @@ mod tests {
     }
 
     fn markdown(fx: &Fx) -> String {
-        fs::read_to_string(fx.repo.join(".vr-team/workspace/02_tasks-x.md")).unwrap()
+        fs::read_to_string(fx.repo.join(".ai-dev-team/workspace/02_tasks-x.md")).unwrap()
     }
 
     fn ready_ids(v: &Value) -> Vec<String> {
@@ -3762,7 +3797,7 @@ mod tests {
         let v = ok(call(&fx.env, Kind::NextReady, l, json!({})));
         assert!(v["blocked"].to_string().contains("threat model"), "{v}");
         fs::write(
-            fx.repo.join(".vr-team/workspace/02_threat-model-x.md"),
+            fx.repo.join(".ai-dev-team/workspace/02_threat-model-x.md"),
             "# TM\n",
         )
         .unwrap();
@@ -4333,7 +4368,7 @@ mod tests {
     fn the_default_board_is_the_only_board_when_there_is_no_main() {
         // QC D2.
         let d = tempfile::tempdir().unwrap();
-        let ws = d.path().join(".vr-team/workspace");
+        let ws = d.path().join(".ai-dev-team/workspace");
         fs::create_dir_all(&ws).unwrap();
         assert_eq!(default_board(d.path(), "main"), "main", "no board at all");
         fs::write(ws.join("02_tasks-demo.md"), "x").unwrap();
@@ -4970,7 +5005,7 @@ mod tests {
         .unwrap();
         r.write(
             &r.root,
-            ".vr-team/local.md",
+            ".ai-dev-team/local.md",
             &format!(
                 "---\ncmd_guard: true\ncmd_post_merge_tests: sh {}\n---\n",
                 gate.display()
@@ -5123,16 +5158,20 @@ mod tests {
             [integration.to_str().unwrap(); 2]
         );
         // No guard command: merge_task refuses before touching anything.
-        r.write(&r.root, ".vr-team/local.md", "---\n---\n");
+        r.write(&r.root, ".ai-dev-team/local.md", "---\n---\n");
         assert!(refused(merge("T3")).contains("no verified `guard`"));
         // A guard but no post-merge test command: refused, never merged on the guard alone.
-        r.write(&r.root, ".vr-team/local.md", "---\ncmd_guard: true\n---\n");
+        r.write(
+            &r.root,
+            ".ai-dev-team/local.md",
+            "---\ncmd_guard: true\n---\n",
+        );
         let why = refused(merge("T3"));
         assert!(why.contains("no post-merge test command"), "{why}");
         // The profile's full test row exists but is provisional: refused naming it.
         r.write(
             &r.root,
-            ".vr-team/project-profile.md",
+            ".ai-dev-team/project-profile.md",
             "# P\n\n## Commands\n| Purpose | Command | Status |\n|---|---|---|\n\
              | test (full, sign-off only, heavy) | `$TEAM_BIN/run-heavy.sh cargo test --workspace` | provisional |\n",
         );
@@ -5145,7 +5184,7 @@ mod tests {
         // already holds a slot).
         r.write(
             &r.root,
-            ".vr-team/project-profile.md",
+            ".ai-dev-team/project-profile.md",
             "# P\n\n## Commands\n| Purpose | Command | Status |\n|---|---|---|\n\
              | test (full, sign-off only, heavy) | `$TEAM_BIN/run-heavy.sh cargo test --workspace` | verified |\n",
         );
@@ -5164,7 +5203,7 @@ mod tests {
         let r = testkit::Repo::new();
         r.write(
             &r.root,
-            ".vr-team/local.md",
+            ".ai-dev-team/local.md",
             "---\ncmd_guard: true\ncmd_post_merge_tests: true\n---\n",
         );
         let heavy = Heavy::new(
@@ -5338,7 +5377,11 @@ exit 0
                 ));
             }
             board.push_str("| N1 | no crate | fe | — | | BASE | `docs/x.md` | test | S | opus | queued | 0 |\n");
-            fs::write(repo.root.join(".vr-team/workspace/02_tasks-x.md"), board).unwrap();
+            fs::write(
+                repo.root.join(".ai-dev-team/workspace/02_tasks-x.md"),
+                board,
+            )
+            .unwrap();
             let base = repo.dir.path().canonicalize().unwrap();
             let fake = base.join("fake");
             let run = base.join("run");
@@ -5395,6 +5438,7 @@ exit 0
                     claude: bin.join("claude"),
                     vr_ide: PathBuf::from("/opt/vr-ide/bin/vr-ide"),
                     state_dir: base.join("state"),
+                    run: Default::default(),
                     run_dir: run.clone(),
                     base_env,
                     sessions: Arc::new(Rec(run.join("1.sock"))),
@@ -5406,6 +5450,8 @@ exit 0
                     },
                     live: Arc::default(),
                 });
+                // P4-2a: the leader of session 0 (`call`) has a pinned team run.
+                env.pin_run(0, crate::ai::plugin_fixture::pinned(&base.join("state")));
             }
             AFx {
                 env,
@@ -5506,12 +5552,12 @@ exit 0
                 crate::orch::worker::user_message("Brief for T1: build it.")
             );
             let argv = fs::read_to_string(fx.fake.join("argv.T1")).unwrap();
-            assert!(argv.contains("vr-team:developer\n") && argv.contains("--model\nopus\n"));
+            assert!(argv.contains("ai-dev-team:developer\n") && argv.contains("--model\nopus\n"));
             let r = row(&fx, "T1");
             assert_eq!(r["status"], "in progress");
             assert_eq!(r["runtime"]["worktree"], wt.to_str().unwrap());
             assert_eq!(r["runtime"]["session_id"], t1["session_id"]);
-            assert_eq!(t1["agent"], "vr-team:developer");
+            assert_eq!(t1["agent"], "ai-dev-team:developer");
             assert_eq!(t1["result"]["is_error"], false);
             assert_eq!(t1["result"]["num_turns"], 3);
             assert_eq!(t1["result"]["usage"]["output_tokens"], 950);
@@ -5565,13 +5611,13 @@ exit 0
                 t8["reason"]
                     .as_str()
                     .unwrap()
-                    .contains("did not load agent vr-team:developer")
+                    .contains("did not load agent ai-dev-team:developer")
             );
             assert_eq!(t8["exit"]["killed"], true);
             let r8 = row(&fx, "T8");
             assert_eq!(
                 r8["status"],
-                "blocked (worker refused: claude did not run agent vr-team:developer)"
+                "blocked (worker refused: claude did not run agent ai-dev-team:developer)"
             );
 
             let events: Vec<AgentEvent> = fx.events.try_iter().collect();
@@ -5909,6 +5955,107 @@ exit 0
             kill(&fx, &h);
         }
 
+        /// The argv of task `id`'s last start, once its fake claude wrote it.
+        fn argv_of(fx: &AFx, id: &str) -> String {
+            let path = fx.fake.join(format!("argv.{id}"));
+            let end = Instant::now() + Duration::from_secs(10);
+            loop {
+                if let Ok(t) = fs::read_to_string(&path)
+                    && t.contains("--plugin-dir")
+                {
+                    return t;
+                }
+                assert!(Instant::now() < end, "{id} never started");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+
+        /// P4-2a, AC-T2: two leaders of one repo on different team runs. Each worker starts on
+        /// the commit of the leader that spawned it, whichever leader was pinned last, and an
+        /// account-switch resume keeps that commit even after its leader's pin changed.
+        #[test]
+        fn each_worker_starts_and_resumes_on_its_own_leaders_pinned_run() {
+            let init =
+                fs::read_to_string(crate::orch::stream::tests::fixture_dir().join("normal.jsonl"))
+                    .unwrap();
+            let first = init.lines().next().unwrap().to_owned();
+            let fx = afx(&[("T1", "queued", &first), ("T2", "queued", &first)], true);
+            let state = fx.fake.parent().unwrap().join("state");
+            let fixture = |c: &vr_git_write::Oid| crate::ai::plugin_fixture::snap_of(&state, c);
+            // Leader 0 was pinned on c1 by the fixture; leader 1 binds later, on c2.
+            let c1 = fx.env.pinned_run(0).unwrap().commit;
+            let c2 = crate::ai::plugin_fixture::commit(
+                &state,
+                "agents/developer.md",
+                "---\nname: developer\n---\ntwo\n",
+            );
+            let src = crate::ai::plugin_fixture::source(&state);
+            assert!(src.prefetch());
+            src.wait_idle();
+            let run2 = super::super::worker::PinnedRun {
+                source: src,
+                commit: c2.clone(),
+            };
+            fx.env.pin_run(1, run2.clone());
+            let spawn_as = |session: usize, id: &str| {
+                ok(call_as(
+                    &fx.env,
+                    Kind::SpawnAgent,
+                    &Role::Leader,
+                    session,
+                    json!({"id": id, "role": "developer", "brief": "go"}),
+                ))["handle"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            };
+            let h1 = spawn_as(0, "T1");
+            let h2 = spawn_as(1, "T2");
+            let a1 = argv_of(&fx, "T1");
+            let a2 = argv_of(&fx, "T2");
+            assert!(
+                a1.contains(&format!("\n{}\n", fixture(&c1).display())),
+                "{a1}"
+            );
+            assert!(
+                a2.contains(&format!("\n{}\n", fixture(&c2).display())),
+                "{a2}"
+            );
+
+            // Leader 0 now pins c2 as well (a new run): its earlier worker still resumes on c1.
+            fx.env.pin_run(0, run2);
+            kill(&fx, &h1);
+            fs::remove_file(fx.fake.join("argv.T1")).unwrap();
+            let e = fx.env.agents.get(&h1).unwrap();
+            let live = accounts::Live {
+                handle: h1.clone(),
+                board: e.board.clone(),
+                task_id: "T1".into(),
+                agent: Agent::Developer,
+                session: e.session.clone(),
+            };
+            let h1b = ToolEnv::resume_agent(&fx.env, &live, &[]).unwrap();
+            let a1b = argv_of(&fx, "T1");
+            assert!(
+                a1b.contains(&format!("\n{}\n", fixture(&c1).display())),
+                "{a1b}"
+            );
+            for h in [h1b, h2] {
+                kill(&fx, &h);
+            }
+            // Leader 1's session ended: its pin went, and no task worker starts for it on
+            // another leader's commit.
+            fx.env.drop_pin(&crate::orch::mcp::leader_key(1));
+            let r = refused(call_as(
+                &fx.env,
+                Kind::SpawnAgent,
+                &Role::Leader,
+                1,
+                json!({"id": "T2", "role": "developer", "brief": "go"}),
+            ));
+            assert!(r.contains("no team run has pinned"), "{r}");
+        }
+
         #[test]
         fn spawn_agent_takes_one_slot_per_task_and_keeps_verifiers_off_a_live_developer() {
             // review_P2-12b F2. The first init line only: each worker runs until killed.
@@ -6006,7 +6153,7 @@ exit 0
             // The fixture's init lists every team agent, so the reviewer passes the check too.
             assert_eq!(v["finished"][0]["state"], "done", "{v}");
             let argv = fs::read_to_string(fx.fake.join("argv.T1")).unwrap();
-            assert!(argv.contains("vr-team:reviewer\n"));
+            assert!(argv.contains("ai-dev-team:reviewer\n"));
         }
 
         #[test]
@@ -6046,7 +6193,7 @@ exit 0
                 &dev,
                 json!({"summary": "built \u{1b}[2Jit", "notes": "# Notes\n\tline \u{1b}]52;c;x\u{7}one\n"}),
             ));
-            assert_eq!(v["notes"], ".vr-team/workspace/04_dev_T1.md");
+            assert_eq!(v["notes"], ".ai-dev-team/workspace/04_dev_T1.md");
             // Not spawned by this server: its board is unknown, so no row moves (never the
             // default board, review_P2-12b F3).
             assert!(v.get("status").is_none(), "{v}");
@@ -6059,7 +6206,8 @@ exit 0
                 json!({"summary": "round 1", "notes": "## Round 1\nfixed"}),
             ));
             let notes =
-                fs::read_to_string(fx.repo.root.join(".vr-team/workspace/04_dev_T1.md")).unwrap();
+                fs::read_to_string(fx.repo.root.join(".ai-dev-team/workspace/04_dev_T1.md"))
+                    .unwrap();
             assert!(notes.contains("# Notes\n\tline ]52;c;xone"), "{notes:?}");
             assert!(notes.contains("## Round 1\nfixed"));
             assert!(!notes.contains('\u{1b}') && !notes.contains('\u{7}'));
@@ -6072,7 +6220,7 @@ exit 0
                 &rev,
                 json!({"summary": "APPROVED", "notes": "verdict text"}),
             ));
-            assert_eq!(v["notes"], ".vr-team/workspace/review_T2.md");
+            assert_eq!(v["notes"], ".ai-dev-team/workspace/review_T2.md");
             assert!(v.get("status").is_none());
             assert_eq!(row(&fx, "T2")["status"], "review");
             // A link planted as the notes file is never followed.
@@ -6081,7 +6229,7 @@ exit 0
             fs::write(&target, "keep").unwrap();
             std::os::unix::fs::symlink(
                 &target,
-                fx.repo.root.join(".vr-team/workspace/05_qc_T2.md"),
+                fx.repo.root.join(".ai-dev-team/workspace/05_qc_T2.md"),
             )
             .unwrap();
             assert!(

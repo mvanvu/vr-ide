@@ -1,16 +1,27 @@
-//! "AI: Start Team" (T4a, D100): a claude session in the workspace folder with the team built
-//! into vr-ide. The session gets `--plugin-dir <verified copy>` and, for a new conversation,
-//! `/vr-team:dev-team` as its first prompt.
+//! "AI: Start Team" (T4a, D100) and the ai-dev-team snapshot of every local claude start
+//! (P4-2a, spec Track T items 4–6).
+//!
+//! Every claude session vr-ide starts on the local place gets `--plugin-dir <snapshot>`, a
+//! read-only ai-dev-team snapshot verified by [`super::plugin_src`]; a session on a server gets
+//! none (AC-T11). "AI: Start Team" also gives a new conversation `/ai-dev-team:dev-team` as its
+//! first prompt and starts a team run: the run pins the snapshot's commit in a run record
+//! ([`super::run_record`]); the team tab's restarts, account switches and reopening, and every
+//! worker of the run, use that commit, never a newer one (a newer pull applies to the next run).
+//! An ordinary session takes the current snapshot each time it starts.
 //!
 //! The account and the folder are chosen as for `/ai claude`, in the same picker, which then
-//! lists only claude. The copy is checked off the UI thread, because `team::ensure_locked` can
-//! wait up to 2 s for another vr-ide's cleanup. The loop picks up the answer in [`poll`] and
-//! starts the session while the team lock is still held. The lock is dropped as soon as the
-//! child is spawned (T3 contract), and neither the lock nor the path is kept in the session
-//! (SEC-T8).
+//! lists only claude. The snapshot is obtained off the UI thread ([`check`]): it runs local git,
+//! hashes the snapshot's files, may wait up to 2 s for a cleanup's lock and, before the very
+//! first download, up to [`FIRST_WAIT`] for it. The loop picks up the answer in [`poll`] and
+//! starts the session while the snapshot's spawn lock is still held. The lock is dropped as soon
+//! as the child is spawned (T3 contract), and neither the lock nor the path is kept in the
+//! session (SEC-T8). An ordinary session without a snapshot starts without the plugin, with the
+//! source's one notice; a team run never starts without its snapshot.
 //!
-//! A team tab stays a team tab (T4b, AC-T3): its Enter-restart, its account switch and its
-//! reopening from the session file check the copy the same way ([`Then`]) before the run starts.
+//! [`poll`] also runs the source's timer: at the first pass the cleanup of old snapshots (keeping
+//! every run record's commit) and the release of kept tips, then a due fetch offered every
+//! [`PREFETCH_EVERY`] (the source itself fetches at most once per `FETCH_EVERY`), and the
+//! source's notices shown.
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -18,26 +29,116 @@ use std::time::{Duration, Instant};
 
 use vr_config::AiTool;
 
+use super::plugin_src::{self, PluginError, PluginNotice, PluginSource, Snapshot};
+use super::run_record::{self, RunId};
 use super::spawn::{self, StartMode};
-use super::team::{self, TeamError, TeamLock};
+use super::team::TeamError;
 use super::{accounts, picker};
 use crate::app::App;
 use crate::commands::registry::{CmdArgs, CmdResult};
 use crate::session::AiSession;
 use crate::ui::safe_text::sanitize;
 
-/// What the worker thread answers: the verified copy and the shared team lock, or why not.
-type Checked = Result<(PathBuf, TeamLock), TeamError>;
+/// What the worker thread answers.
+type Checked = Result<Got, Failed>;
 
-/// A copy check that takes longer than this says so once ("starting…").
+/// A snapshot (or, for an ordinary session, none) and the run it belongs to.
+struct Got {
+    snapshot: Option<Snapshot>,
+    /// The team run whose record names the snapshot's commit (team starts only).
+    run: Option<RunId>,
+    /// `run` was made by this check: once the start went on, a record no tab holds goes.
+    fresh: bool,
+    notes: Vec<Note>,
+}
+
+/// Why a team start cannot go on.
+struct Failed {
+    text: String,
+    /// Another vr-ide's cleanup (or this one's at start) held the spawn lock: passing.
+    busy: bool,
+    notes: Vec<Note>,
+}
+
+/// One message of the plugin source for the notice path.
+struct Note {
+    warn: bool,
+    text: String,
+}
+
+impl Note {
+    fn of(n: PluginNotice) -> Note {
+        Note {
+            warn: !matches!(
+                n,
+                PluginNotice::Updated { .. } | PluginNotice::Reexported { .. }
+            ),
+            text: n.to_string(),
+        }
+    }
+}
+
+/// Which snapshot a start needs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Need {
+    /// An ordinary session: the current one, or none.
+    Current,
+    /// A new team run (or a team tab from before run records): the current one, pinned now.
+    NewRun,
+    /// A team run's restart, switch or reopening: the commit its record names.
+    Pinned(RunId),
+}
+
+/// How long a start waits for the very first download of ai-dev-team (AC-T3).
+pub(crate) const FIRST_WAIT: Duration = plugin_src::FETCH_TIMEOUT;
+/// How often [`poll`] offers the source a fetch. The source starts one only when the last was
+/// at least `FETCH_EVERY` ago, so a remote commit reaches the next session within that period
+/// plus this (AC-T2).
+pub(crate) const PREFETCH_EVERY: Duration = Duration::from_secs(10);
+
+/// A check that takes longer than this says so once ("starting…").
 pub(crate) const STARTING_AFTER: Duration = Duration::from_millis(300);
 
-/// What starts once the copy is checked.
+/// The plugin source of this window and its timer.
+#[derive(Default)]
+pub(crate) struct PluginSlot {
+    /// `None`: no state folder, settings refused, a remote window, or (tests) none installed.
+    pub(crate) source: Option<PluginSource>,
+    /// The state folder, repository and branch the source was made for.
+    #[cfg_attr(test, allow(dead_code))]
+    key: Option<(PathBuf, String, String)>,
+    /// The start-time cleanup was started (once per window).
+    pub(crate) started: bool,
+    /// When [`poll`] next offers a fetch.
+    pub(crate) next_prefetch: Option<Instant>,
+}
+
+/// What a check hands to the start it was for.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Ready<'a> {
+    /// The verified snapshot, its spawn lock held by [`poll`] until the start returns.
+    pub plugin_dir: Option<&'a Path>,
+    /// The team run the snapshot was pinned for.
+    pub run: Option<&'a RunId>,
+}
+
+impl<'a> Ready<'a> {
+    /// A team start of a tab that is a team tab, else an ordinary one with or without the
+    /// plugin.
+    pub(crate) fn kind(self, team: bool) -> spawn::Kind<'a> {
+        spawn::Kind::of(team, self.plugin_dir)
+    }
+}
+
+/// What starts once the snapshot is obtained.
 pub(crate) enum Then {
-    /// "AI: Start Team": a new tab on `account` in `root`.
+    /// A new tab of `tool` (claude) on `account` in `root`; `team`: "AI: Start Team".
     New {
+        tool: String,
         account: Option<String>,
         root: PathBuf,
+        mode: StartMode,
+        team: bool,
     },
     /// Enter on the exited team tab `serial`: its run starts again ([`super::restart_team`]).
     Restart { serial: u64 },
@@ -66,6 +167,8 @@ pub(crate) struct Pending {
     pub(crate) then: Then,
     since: Instant,
     told: bool,
+    /// For a team tab (its slow check says so once).
+    team: bool,
 }
 
 /// The palette's "AI: Start Team": `/team` without an account.
@@ -81,6 +184,10 @@ pub(super) fn command(app: &mut App, _: CmdArgs) -> CmdResult {
 /// accounts, like the picker of `/ai`. A workspace with two folders or none asks for the folder
 /// first. Otherwise the start goes straight to the copy check.
 pub fn start(app: &mut App, arg: &str) -> Result<(), String> {
+    // place: local-only (SEC-O13); checked first, before the picker or any plugin source.
+    if app.is_remote() {
+        return Err(crate::place::not_available(app.lang(), "The AI team"));
+    }
     let mut words = arg.split_whitespace();
     let account = words.next();
     if words.next().is_some() {
@@ -162,12 +269,142 @@ fn open_picker(app: &mut App, account: Option<String>, folder_step: bool) {
     super::reveal(app);
 }
 
-/// An "AI: Start Team" for a new tab is waiting for its check.
-fn starting_new(app: &App) -> bool {
+/// A new team tab is waiting for its check (ordinary new tabs wait side by side).
+pub(crate) fn starting_new(app: &App) -> bool {
     app.ai
         .team_start
         .iter()
-        .any(|p| matches!(p.then, Then::New { .. }))
+        .any(|p| matches!(p.then, Then::New { team: true, .. }))
+}
+
+/// A start of `tool` waits for a snapshot check before it runs: every local claude start of a
+/// team tab, and of an ordinary tab while this window has a plugin source. A session on a
+/// server never does (AC-T11), nor a tool other than claude.
+pub(crate) fn needs_check(app: &mut App, tool: &str, team: bool) -> bool {
+    if app.is_remote() || tool != spawn::TEAM_TOOL {
+        return false;
+    }
+    team || plugin_source(app).is_some()
+}
+
+/// This window's plugin source, made from the settings' `[team]` values on first use and again
+/// when they change. `None` in a remote window, without a state folder, or when the settings
+/// are refused (one warning; sessions then start without the plugin).
+#[cfg(not(test))]
+pub(crate) fn plugin_source(app: &mut App) -> Option<PluginSource> {
+    if app.is_remote() {
+        return None;
+    }
+    let state = app.ai.state_dir.clone()?;
+    let team = app.settings.team.clone();
+    let key = (
+        state.clone(),
+        team.plugin_repo.clone(),
+        team.plugin_branch.clone(),
+    );
+    if app.ai.plugin.key.as_ref() != Some(&key) {
+        app.ai.plugin.key = Some(key);
+        match PluginSource::new(plugin_src::SourceConfig::new(&state, &team)) {
+            Ok(s) => app.ai.plugin.source = Some(s),
+            Err(e) => {
+                app.ai.plugin.source = None;
+                app.warn(format!(
+                    "ai-dev-team: {}; Claude sessions start without the plugin",
+                    sanitize(&e.to_string())
+                ));
+            }
+        }
+    }
+    app.ai.plugin.source.clone()
+}
+
+/// Tests: only the source a test installed ([`super::plugin_fixture`]); never the network.
+#[cfg(test)]
+pub(crate) fn plugin_source(app: &mut App) -> Option<PluginSource> {
+    if app.is_remote() {
+        return None;
+    }
+    app.ai.plugin.source.clone()
+}
+
+/// The source's timer, on each pass of the loop: the start-time cleanup once, a due fetch every
+/// [`PREFETCH_EVERY`], and the notices a background fetch left. True when a notice was shown.
+fn plugin_tick(app: &mut App, now: Instant) -> bool {
+    let Some(src) = plugin_source(app) else {
+        return false;
+    };
+    if !app.ai.plugin.started {
+        app.ai.plugin.started = true;
+        if let Some(state) = app.ai.state_dir.clone() {
+            start_cleanup(src.clone(), state);
+        }
+    }
+    if app.ai.plugin.next_prefetch.is_none_or(|t| now >= t) {
+        app.ai.plugin.next_prefetch = Some(now + PREFETCH_EVERY);
+        src.prefetch();
+    }
+    let notes: Vec<Note> = src.take_notices().into_iter().map(Note::of).collect();
+    let shown = !notes.is_empty();
+    show(app, notes);
+    shown
+}
+
+/// vr-ide start (SEC-T7): on a thread of its own, the commits of every run record are kept
+/// first by `release_kept` (tips kept from replaced clones), then by the snapshot cleanup,
+/// which also keeps every snapshot a running process names in `--plugin-dir` and the branch's
+/// current one (the next tab starts on it at once, AC-T3).
+fn start_cleanup(src: PluginSource, state: PathBuf) {
+    let spawned = std::thread::Builder::new()
+        .name("plugin-start".into())
+        .spawn(move || {
+            let pins = run_record::pins(&state);
+            let mut keep = pins.clone();
+            if let Some(tip) = src.current_commit()
+                && !keep.contains(&tip)
+            {
+                keep.push(tip);
+            }
+            match src.release_kept(&pins) {
+                Ok(gone) if !gone.is_empty() => {
+                    tracing::info!("plugin: released kept tips {gone:?}");
+                }
+                Ok(_) => {}
+                Err(e) => tracing::warn!("plugin: kept tips not released: {e}"),
+            }
+            drop(plugin_src::cleanup_at_start(&state, keep));
+        });
+    if let Err(e) = spawned {
+        tracing::warn!("plugin: start cleanup not run: {e}");
+    }
+}
+
+/// Shows the source's messages: failures and refusals as warnings, the rest as info.
+fn show(app: &mut App, notes: Vec<Note>) {
+    for n in notes {
+        let text = sanitize(&n.text);
+        if n.warn {
+            app.warn(text);
+        } else {
+            app.info(text);
+        }
+    }
+}
+
+/// Removes the record of a team run that never started, off the UI thread.
+pub(crate) fn forget_run(app: &App, run: RunId) {
+    // Another tab of the same run (reopened from a session file) still needs its pin.
+    if app.ai.sessions.iter().any(|s| s.run.as_ref() == Some(&run)) {
+        return;
+    }
+    let Some(state) = app.ai.state_dir.clone() else {
+        return;
+    };
+    let spawned = std::thread::Builder::new()
+        .name("run-record".into())
+        .spawn(move || run_record::remove(&state, &run));
+    if let Err(e) = spawned {
+        tracing::warn!("plugin: run record not removed: {e}");
+    }
 }
 
 /// The run of team tab `serial` already waits for a check (an Enter-restart or its switch).
@@ -178,33 +415,89 @@ pub(crate) fn waits_for(app: &App, serial: u64) -> bool {
     })
 }
 
-/// A new team tab: the copy is checked first, [`poll`] starts the session with its answer.
+/// A new team tab: the snapshot is obtained first, [`poll`] starts the session with it.
 pub(crate) fn launch(app: &mut App, account: Option<String>, root: PathBuf) {
     if starting_new(app) {
         app.info(app.t("team.already"));
         return;
     }
-    if let Err(e) = check(app, Then::New { account, root }) {
+    let then = Then::New {
+        tool: spawn::TEAM_TOOL.to_string(),
+        account,
+        root,
+        mode: StartMode::New,
+        team: true,
+    };
+    if let Err(e) = check(app, then) {
         app.error(e);
     }
 }
 
-/// Checks the copy on a thread of its own for `then`; [`poll`] goes on with its answer. Err:
-/// the notice text (nothing waits).
+/// The snapshot `then` needs, decided on the UI thread from the tab it is for.
+fn need_of(app: &App, then: &Then) -> Need {
+    let team_need = |run: Option<RunId>| run.map_or(Need::NewRun, Need::Pinned);
+    match then {
+        Then::New { team: true, .. } => Need::NewRun,
+        Then::New { .. } => Need::Current,
+        Then::Restart { serial } | Then::Switch { serial } => {
+            match app.ai.sessions.iter().find(|s| s.serial == *serial) {
+                Some(s) if s.team => team_need(s.run.clone()),
+                _ => Need::Current,
+            }
+        }
+        Then::Restore(job) if super::restore::is_team(&job.saved) => {
+            team_need(RunId::new(&job.saved.run))
+        }
+        Then::Restore(_) => Need::Current,
+    }
+}
+
+/// Obtains the snapshot for `then` on a thread of its own; [`poll`] goes on with the answer.
+/// Err: the notice text (nothing waits).
 pub(crate) fn check(app: &mut App, then: Then) -> Result<(), String> {
     let Some(state) = app.ai.state_dir.clone() else {
         return Err(app.t("team.no_state").into());
     };
+    let need = need_of(app, &then);
+    let team = need != Need::Current;
+    let Some(src) = plugin_source(app) else {
+        return Err(
+            "AI: ai-dev-team is not available here (settings team.plugin_repo, \
+             team.plugin_branch); nothing was started"
+                .into(),
+        );
+    };
+    // A new team run moves the legacy state folder first (P4-3), on the same thread, so the
+    // leader starts on the plugin's folder.
+    let migrate = match &then {
+        Then::New {
+            team: true, root, ..
+        } => local_repo(app, root).map(|repo| (repo, run_active(app, root))),
+        _ => None,
+    };
+    let lang = app.lang();
+    let git_opts = migrate_git_options();
     let (tx, rx) = mpsc::channel();
     #[cfg(test)]
-    let wait = team::seam_lock_wait();
+    let wait = super::team::seam_lock_wait();
     // When the window stops waiting (it quit), the send fails and the lock is dropped with it.
     let spawned = std::thread::Builder::new()
-        .name("team-ensure".into())
+        .name("plugin-check".into())
         .spawn(move || {
             #[cfg(test)]
-            team::seam_set_lock_wait(wait);
-            let _ = tx.send(team::ensure_locked(&state));
+            super::team::seam_set_lock_wait(wait);
+            let moved = migrate.and_then(|(repo, active)| {
+                crate::orch::migrate::migrate(&repo, active, git_opts).notice(lang)
+            });
+            let mut checked = obtain(&src, &state, need);
+            if let Some((warn, text)) = moved {
+                let notes = match &mut checked {
+                    Ok(got) => &mut got.notes,
+                    Err(f) => &mut f.notes,
+                };
+                notes.insert(0, Note { warn, text });
+            }
+            let _ = tx.send(checked);
         });
     if let Err(e) = spawned {
         return Err(app.tf("team.err_thread", &[("error", &e)]));
@@ -214,23 +507,166 @@ pub(crate) fn check(app: &mut App, then: Then) -> Result<(), String> {
         then,
         since: Instant::now(),
         told: false,
+        team,
     });
     Ok(())
 }
 
-/// Run on each pass of the loop: each copy check that answered goes on with what it was for,
-/// or shows why it could not; one that takes long says so once. True when something changed.
+#[cfg(test)]
+type GitEnv = Vec<(std::ffi::OsString, std::ffi::OsString)>;
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: the environment git starts from in the migration (a scratch HOME keeps the
+    /// user's git config out); `None` = this process's.
+    pub(crate) static SEAM_MIGRATE_GIT_ENV: std::cell::RefCell<Option<GitEnv>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The git options of the state folder migration: the defaults (this process's environment).
+fn migrate_git_options() -> vr_git_write::Options {
+    #[cfg(test)]
+    if let Some(env) = SEAM_MIGRATE_GIT_ENV.with(|s| s.borrow().clone()) {
+        return vr_git_write::Options {
+            env: Some(env),
+            ..vr_git_write::Options::default()
+        };
+    }
+    vr_git_write::Options::default()
+}
+
+/// The team folder `root` as a local path: `None` in a remote window or when `root` is not in a
+/// local workspace folder (a server folder is never migrated).
+fn local_repo(app: &App, root: &Path) -> Option<vr_core::place::LocalPath> {
+    if app.is_remote() {
+        return None;
+    }
+    app.workspace.roots().iter().find_map(|r| {
+        let rest = root.strip_prefix(&r.path).ok()?;
+        Some(r.local()?.join(rest))
+    })
+}
+
+/// A team run of `root` is active in this window: a team tab of that folder still runs. (Another
+/// process's run is seen by the migration itself, through the legacy orchestrator lock.)
+fn run_active(app: &App, root: &Path) -> bool {
+    app.ai
+        .sessions
+        .iter()
+        .any(|s| s.team && s.running() && s.root.starts_with(root))
+}
+
+/// The worker thread: the snapshot `need` asks for. A team run gets its pinned commit or
+/// nothing (never another commit); an ordinary session gets the current snapshot or none.
+fn obtain(src: &PluginSource, state: &Path, need: Need) -> Checked {
+    match need {
+        Need::Current => {
+            let got = src.wait_first(FIRST_WAIT);
+            Ok(Got {
+                snapshot: got.snapshot,
+                run: None,
+                fresh: false,
+                notes: got.notices.into_iter().map(Note::of).collect(),
+            })
+        }
+        Need::NewRun => new_run(src, state, Vec::new()),
+        Need::Pinned(run) => match run_record::read(state, &run) {
+            Ok(Some(commit)) => {
+                let snap = src.snapshot_for(&commit);
+                let notes = src.take_notices().into_iter().map(Note::of).collect();
+                match snap {
+                    Ok(snap) => Ok(Got {
+                        snapshot: Some(snap),
+                        run: Some(run),
+                        fresh: false,
+                        notes,
+                    }),
+                    Err(e) => Err(Failed {
+                        busy: e == PluginError::from(TeamError::Busy),
+                        text: format!(
+                            "AI team: not started: ai-dev-team {} pinned by this team run \
+                             cannot be used ({e}); it never starts on another commit",
+                            short(commit.as_str())
+                        ),
+                        notes,
+                    }),
+                }
+            }
+            // A record lost outside vr-ide: the tab goes on as a new run on today's snapshot,
+            // with one notice, rather than never starting again.
+            Ok(None) => new_run(
+                src,
+                state,
+                vec![Note {
+                    warn: true,
+                    text: "AI team: the run record of this team tab is missing; it starts a \
+                           new run on the current ai-dev-team snapshot"
+                        .into(),
+                }],
+            ),
+            Err(e) => Err(Failed {
+                text: format!("AI team: not started: the run record cannot be read ({e})"),
+                busy: false,
+                notes: Vec::new(),
+            }),
+        },
+    }
+}
+
+/// A new team run: the current snapshot (waiting for the very first download), pinned in a new
+/// run record. Without a snapshot the run does not start: the source's "starts without the
+/// plugin" notice becomes the failure's reason.
+fn new_run(src: &PluginSource, state: &Path, mut notes: Vec<Note>) -> Checked {
+    let got = src.wait_first(FIRST_WAIT);
+    let mut reason = None;
+    for n in got.notices {
+        match n {
+            PluginNotice::NoPlugin { reason: r } => reason = Some(r),
+            n => notes.push(Note::of(n)),
+        }
+    }
+    let Some(snap) = got.snapshot else {
+        let reason = reason.unwrap_or_else(|| PluginError::NoSource.to_string());
+        return Err(Failed {
+            busy: reason == PluginError::from(TeamError::Busy).to_string(),
+            text: format!("AI team: not started: ai-dev-team is not available ({reason})"),
+            notes,
+        });
+    };
+    let run = RunId::fresh();
+    if let Err(e) = run_record::write(state, &run, &snap.commit) {
+        return Err(Failed {
+            text: format!("AI team: not started: the run record could not be written ({e})"),
+            busy: false,
+            notes,
+        });
+    }
+    Ok(Got {
+        snapshot: Some(snap),
+        run: Some(run),
+        fresh: true,
+        notes,
+    })
+}
+
+fn short(commit: &str) -> &str {
+    &commit[..commit.len().min(12)]
+}
+
+/// Run on each pass of the loop: the source's timer ([`plugin_tick`]); each check that
+/// answered goes on with what it was for, or shows why it could not; a team check that takes
+/// long says so once. True when something changed.
 pub fn poll(app: &mut App) -> bool {
-    let mut changed = false;
+    let mut changed = plugin_tick(app, Instant::now());
     let mut i = 0;
     while i < app.ai.team_start.len() {
         let p = &mut app.ai.team_start[i];
         let got = match p.rx.try_recv() {
             Ok(r) => Some(r),
             Err(TryRecvError::Empty) => {
-                if !p.told && p.since.elapsed() >= STARTING_AFTER {
+                // One notice however many team checks wait; an ordinary tab says nothing.
+                if p.team && !p.told && p.since.elapsed() >= STARTING_AFTER {
                     p.told = true;
-                    // One notice however many checks wait.
                     let shown = app.ai.team_start.iter().filter(|p| p.told).count();
                     if shown == 1 {
                         app.info(app.t("team.starting"));
@@ -249,71 +685,127 @@ pub fn poll(app: &mut App) -> bool {
     changed
 }
 
-/// Goes on with `then` on the checked copy. `None`: the worker ended without an answer. The
-/// lock is held until the run has been spawned (or never will be), then dropped.
+/// Goes on with `then` on the obtained snapshot. `None`: the worker ended without an answer.
+/// The spawn lock is held until the run has been spawned (or never will be), then dropped.
 fn finish(app: &mut App, got: Option<Checked>, then: Then) {
-    let busy = matches!(got, Some(Err(TeamError::Busy)));
-    let checked = match got {
-        Some(Ok(checked)) => Ok(checked),
-        Some(Err(e)) => Err(error_text(app, &e)),
-        None => Err(app.t("team.err_failed").to_string()),
+    let new_team = matches!(then, Then::New { team: true, .. });
+    let mut fresh_run = None;
+    let (checked, busy) = match got {
+        Some(Ok(Got {
+            snapshot,
+            run,
+            fresh,
+            notes,
+        })) => {
+            show(app, notes);
+            if fresh {
+                fresh_run = run.clone();
+            }
+            (Ok((snapshot, run)), false)
+        }
+        Some(Err(f)) => {
+            show(app, f.notes);
+            // Git and fetch messages and paths of the fetched tree are foreign text (SEC-15).
+            let text = if f.busy && new_team {
+                app.t("team.err_busy").to_string()
+            } else {
+                sanitize(&f.text)
+            };
+            (Err(text), f.busy)
+        }
+        None => (Err(app.t("team.err_failed").to_string()), false),
     };
-    let dir = checked
+    let ready = checked
         .as_ref()
-        .map(|(d, _)| d.as_path())
+        .map(|(snap, run)| Ready {
+            plugin_dir: snap.as_ref().map(|s| s.path.as_path()),
+            run: run.as_ref(),
+        })
         .map_err(Clone::clone);
-    match then {
-        Then::New { account, root } => start_new(app, dir, account, root),
-        Then::Restart { serial } => super::restart_team(app, serial, dir),
-        Then::Switch { serial } => super::switch::ensured(app, serial, Instant::now(), dir, busy),
-        Then::Restore(job) => super::restore::reopened(app, *job, dir, busy),
+    if new_team {
+        // The check may have just moved the legacy state folder: the runtime starts on it now,
+        // so the leader gets the native tools from its first start.
+        app.orch.reprobe();
+        crate::orch::runtime::tick(app, Instant::now());
     }
-    // The child has been spawned, or never will be. Its cmdline now names the copy and keeps
-    // cleanup away from it (SEC-T7).
+    match then {
+        Then::New {
+            tool,
+            account,
+            root,
+            mode,
+            team,
+        } => start_new(app, ready, &tool, account, root, mode, team),
+        Then::Restart { serial } => super::restart_checked(app, serial, ready),
+        Then::Switch { serial } => {
+            super::switch::ensured(app, serial, Instant::now(), ready, busy);
+        }
+        Then::Restore(job) => super::restore::reopened(app, *job, ready, busy),
+    }
+    // A run made by this check whose tab never started, or was closed while it waited: its
+    // record would keep a snapshot forever (no-op while a tab holds the run).
+    if let Some(run) = fresh_run {
+        forget_run(app, run);
+    }
+    // The child has been spawned, or never will be. Its cmdline now names the snapshot and
+    // keeps cleanup away from it (SEC-T7).
     drop(checked);
 }
 
-/// Starts the new team tab on the checked copy.
-fn start_new(app: &mut App, dir: Result<&Path, String>, account: Option<String>, root: PathBuf) {
-    let dir = match dir {
-        Ok(dir) => dir,
+/// Starts the new tab on the obtained snapshot: a team tab on its new run's pinned snapshot,
+/// an ordinary claude tab with the current snapshot or without one.
+#[allow(clippy::too_many_arguments)]
+fn start_new(
+    app: &mut App,
+    ready: Result<Ready<'_>, String>,
+    tool: &str,
+    account: Option<String>,
+    root: PathBuf,
+    mode: StartMode,
+    team: bool,
+) {
+    let ready = match ready {
+        Ok(ready) => ready,
         Err(e) => {
             app.error(e);
             return;
         }
     };
-    // The settings may have changed while the copy was checked.
-    let name = Some(app.t("team.tab_name").to_string());
-    let started = team_tool(app).and_then(|tool| {
+    // The settings may have changed while the snapshot was obtained.
+    let (found, name) = if team {
+        (team_tool(app), Some(app.t("team.tab_name").to_string()))
+    } else {
+        (super::find_tool(app, tool), None)
+    };
+    let started = found.and_then(|tool| {
         super::spawn_kind(
             app,
             &tool,
             account,
-            spawn::Start::Mode(StartMode::New),
+            spawn::Start::Mode(mode),
             &root,
             name,
-            spawn::Kind::Team { plugin_dir: dir },
+            ready.kind(team),
         )
     });
     match started {
         Ok(()) => {
+            if let Some(s) = app.ai.sessions.last_mut()
+                && s.team
+            {
+                s.run = ready.run.cloned();
+            }
             app.ai.picker = None;
             app.ai.active = app.ai.sessions.len() - 1;
             super::reveal(app);
         }
-        Err(e) => app.error(app.tf("team.start_failed", &[("error", &e)])),
-    }
-}
-
-/// One notice per [`TeamError`]; the details come from the check and are shown sanitized.
-fn error_text(app: &App, e: &TeamError) -> String {
-    match e {
-        TeamError::StateDir(m) => app.tf("team.err_state_dir", &[("detail", &sanitize(m))]),
-        TeamError::TeamDir(m) => app.tf("team.err_team_dir", &[("detail", &sanitize(m))]),
-        TeamError::Symlink(p) => app.tf("team.err_symlink", &[("path", &sanitize(p))]),
-        TeamError::Write(m) => app.tf("team.err_write", &[("detail", &sanitize(m))]),
-        TeamError::Unverified(m) => app.tf("team.err_unverified", &[("detail", &sanitize(m))]),
-        TeamError::Busy => app.t("team.err_busy").to_string(),
+        Err(e) => {
+            if team {
+                app.error(app.tf("team.start_failed", &[("error", &e)]));
+            } else {
+                app.error(format!("AI: {e}"));
+            }
+        }
     }
 }
 
@@ -354,7 +846,6 @@ impl Grant {
         &self.config
     }
 
-    #[cfg(test)]
     pub(crate) fn token(&self) -> &crate::orch::mcp::Token {
         &self.token
     }
@@ -371,7 +862,7 @@ impl Drop for Grant {
 pub(crate) enum Prose {
     /// Another vr-ide holds this repo's orchestrator lock.
     Viewer,
-    /// No team runtime with tools for this folder here (no `.vr-team/` yet, another folder,
+    /// No team runtime with tools for this folder here (no `.ai-dev-team/` yet, another folder,
     /// the control socket did not start, or an SSH window).
     Off,
     /// The grant could not be set up.

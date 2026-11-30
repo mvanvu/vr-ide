@@ -8,6 +8,7 @@ pub mod edit_ops;
 pub mod fence;
 pub mod history;
 pub mod motion;
+pub mod place;
 pub mod safe_replace;
 pub mod selection;
 #[cfg(any(test, feature = "test-util"))]
@@ -21,6 +22,7 @@ pub use document::{
     LineEnding, OwnWrites, Saved, create_temp, is_save_temp,
 };
 pub use history::{Clock, EditKind, History, ManualClock, SystemClock};
+pub use place::{At, LocalPath, PlaceId};
 pub use ropey;
 pub use selection::{Pos, Range, Selection};
 pub use text::{Buffer, BufferOptions, display_col};

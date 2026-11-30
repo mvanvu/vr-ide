@@ -488,3 +488,37 @@ fn roots_do_not_change_while_a_project_replace_writes() {
         notices(&app)
     );
 }
+
+#[test]
+fn roots_carry_the_place_of_their_workspace() {
+    use vr_core::place::{At, PlaceId};
+    let (_d, roots) = folders(&[("a", &[]), ("b", &[])]);
+    // The app's workspace and every loaded one are on this machine.
+    let app = ws_app(&roots);
+    assert_eq!(app.workspace.place(), PlaceId::LOCAL);
+    for r in app.workspace.roots() {
+        assert_eq!(r.id.place(), PlaceId::LOCAL);
+        assert_eq!(r.at(), At::new(PlaceId::LOCAL, &r.path));
+        assert_eq!(r.local().unwrap().as_path(), r.path.as_path());
+    }
+    let (from_paths, _) = Workspace::from_paths(&roots).unwrap();
+    assert_eq!(from_paths.place(), PlaceId::LOCAL);
+
+    // A server workspace with the same folder: another id, no local path.
+    let mut server = Workspace::empty_in(PlaceId(2));
+    let id = server.add_checked(roots[0].clone()).unwrap();
+    assert_eq!(server.place(), PlaceId(2));
+    assert_eq!(id.place(), PlaceId(2));
+    let root = server.get(id).unwrap();
+    assert_eq!(root.at(), At::new(PlaceId(2), &roots[0]));
+    assert!(root.local().is_none());
+    assert_ne!(id, app.workspace.roots()[0].id);
+    let id2 = server.replace_nested(roots[0].join("inner")).unwrap();
+    assert_eq!(id2.place(), PlaceId(2));
+    assert_eq!(server.paths(), vec![roots[0].join("inner")]);
+    // `inner` does not exist on this disk: a local root is missing, a server root is not
+    // looked up here at all.
+    assert!(!server.roots()[0].missing());
+    let local = Workspace::single(roots[0].join("inner"));
+    assert!(local.roots()[0].missing());
+}

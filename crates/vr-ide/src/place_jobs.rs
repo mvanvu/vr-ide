@@ -14,14 +14,21 @@
 //!   revision that was sent, so typing during a save stays unsaved. A server version other
 //!   than the one the user was shown is never replaced without the question (SEC-R14);
 //! - reload and the disk check, and the re-check of files that changed during a drop (AC-R14).
+//!
+//! Places (plan ssh-ws §1, M2): every job is about one place, fixed when it is made: the
+//! document's `View.place` for a save, reload or check, the typed path's place for an open.
+//! Its work goes to that place's [`PlaceFs`] with [`At`]s of that place and its keys are
+//! `At`s, so a job never re-resolves its place through what is focused later, and two places'
+//! files of the same path are two files.
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
 use std::time::Duration;
 
 use remote_file::{FsFailure, doc_failure};
+use vr_core::place::{At, PlaceId};
 use vr_core::{Change, DiskState, DocError, Document, Transaction};
-use vr_fs::{SaveHow, Seen};
+use vr_fs::{PlaceFs, PlaceSave, Seen};
 use vr_remote::error::RemoteError;
 use vr_remote::fs as remote_file;
 use vr_remote::remote::LinkState;
@@ -97,8 +104,9 @@ pub struct PlaceJob {
     /// The server files it reads or writes. A later job on one of them starts only after this
     /// one's answer was applied: the reads, checks and saves of one file run one at a time, in
     /// the order they were asked, so a read never moves the version a save expects under it
-    /// (SEC-R14) and two saves of one file never race.
-    keys: Vec<PathBuf>,
+    /// (SEC-R14) and two saves of one file never race. Keys are `At`s: the same path on two
+    /// places is two files and never orders one place's jobs behind the other's.
+    keys: Vec<At>,
     step: Step,
 }
 
@@ -115,7 +123,7 @@ impl PlaceJob {
     /// A key is a file or a folder: a job on a folder (an explorer rename, move, copy or
     /// delete) shares every path below it, so it is ordered against the jobs on its files and on
     /// the open tabs under it.
-    fn shares(&self, keys: &[PathBuf]) -> bool {
+    fn shares(&self, keys: &[At]) -> bool {
         self.keys
             .iter()
             .any(|k| keys.iter().any(|o| k.starts_with(o) || o.starts_with(k)))
@@ -142,7 +150,7 @@ impl PlaceJobs {
 }
 
 /// Whether a job on one of `keys` that comes before a new one has not been applied yet.
-fn blocked(app: &App, keys: &[PathBuf]) -> bool {
+fn blocked(app: &App, keys: &[At]) -> bool {
     let jobs = &app.place_jobs;
     match jobs.applying {
         Some((at, len)) => {
@@ -158,7 +166,7 @@ fn blocked(app: &App, keys: &[PathBuf]) -> bool {
 }
 
 /// Queues `start` behind the jobs on `keys`; [`drain`] calls it once their answers are applied.
-fn defer(app: &mut App, what: String, keys: Vec<PathBuf>, start: impl FnOnce(&mut App) + 'static) {
+fn defer(app: &mut App, what: String, keys: Vec<At>, start: impl FnOnce(&mut App) + 'static) {
     app.info(app.tf("rfile.queued", &[("what", &what)]));
     app.place_jobs.list.push(PlaceJob {
         what,
@@ -168,9 +176,10 @@ fn defer(app: &mut App, what: String, keys: Vec<PathBuf>, start: impl FnOnce(&mu
     app.dirty = true;
 }
 
-/// Runs `work` and gives its result to `then`. Local window: both at once. Remote window: `work`
-/// on a thread; `Some(then's answer)` when it finished within [`JOB_WAIT`], else `None` and
-/// `then` runs later from [`drain`] (with [`When::Late`]).
+/// Runs `work` and gives its result to `then`, for the place the window's explorer shows
+/// ([`App::window_place`]). Local window: both at once. Remote window: `work` on a thread;
+/// `Some(then's answer)` when it finished within [`JOB_WAIT`], else `None` and `then` runs
+/// later from [`drain`] (with [`When::Late`]).
 pub fn run<T, R>(
     app: &mut App,
     what: String,
@@ -181,7 +190,8 @@ where
     T: Send + 'static,
     R: 'static,
 {
-    run_on(app, Vec::new(), what, work, then)
+    let place = app.window_place();
+    run_on(app, place, Vec::new(), what, work, then)
 }
 
 /// [`run`] for an explorer operation on the server paths `keys` (files or folders, with the
@@ -189,6 +199,7 @@ where
 /// applied, and a later file job there waits for it. So a late save never recreates a file the
 /// explorer deleted or renamed meanwhile, and a save asked after the operation goes to the
 /// path the tab has by then. A queued operation's answer always comes with [`When::Late`].
+/// The paths are the window's explorer place's ([`App::window_place`]).
 pub fn run_paths<T, R>(
     app: &mut App,
     keys: Vec<PathBuf>,
@@ -200,23 +211,28 @@ where
     T: Send + 'static,
     R: 'static,
 {
+    let place = app.window_place();
+    let keys: Vec<At> = keys.into_iter().map(|k| At::new(place, k)).collect();
     if !blocked(app, &keys) {
-        return run_on(app, keys, what, work, then);
+        return run_on(app, place, keys, what, work, then);
     }
     // `drain` starts it only when no earlier job shares one of its paths.
     defer(app, what.clone(), keys.clone(), move |app| {
-        run_on(app, keys, what, work, move |app, t, _| {
+        run_on(app, place, keys, what, work, move |app, t, _| {
             then(app, t, When::Late);
         });
     });
     None
 }
 
-/// [`run`] for a job on the server files `keys`. The caller checked [`blocked`] first (and
-/// queued itself with [`defer`] when it was), so this job is the next one on those files.
+/// [`run`] for a job of `place` on its files `keys`. The caller checked [`blocked`] first (and
+/// queued itself with [`defer`] when it was), so this job is the next one on those files. A
+/// LOCAL job runs at once on the UI thread, as a local window always did; a server place's
+/// on a thread.
 fn run_on<T, R>(
     app: &mut App,
-    keys: Vec<PathBuf>,
+    place: PlaceId,
+    keys: Vec<At>,
     what: String,
     work: impl FnOnce() -> T + Send + 'static,
     then: impl FnOnce(&mut App, T, When) -> R + 'static,
@@ -225,7 +241,7 @@ where
     T: Send + 'static,
     R: 'static,
 {
-    if !app.is_remote() {
+    if place.is_local() {
         let t = work();
         return Some(then(app, t, When::Now));
     }
@@ -339,9 +355,48 @@ fn shown(app: &App, p: &Path) -> String {
     sanitize(&app.display_path(p))
 }
 
-fn connected(app: &App) -> bool {
-    app.remote()
-        .is_none_or(|r| matches!(r.state(), LinkState::Connected))
+/// Whether `place` can take a call now: LOCAL always; the old remote window's place while its
+/// link is up (as before); another SSH place while it is live and connected.
+fn connected(app: &App, place: PlaceId) -> bool {
+    if place.is_local() {
+        return true;
+    }
+    if place == app.window_place() {
+        return app
+            .remote()
+            .is_none_or(|r| matches!(r.state(), LinkState::Connected));
+    }
+    app.places
+        .ssh(place)
+        .and_then(|s| s.live())
+        .is_some_and(|l| matches!(l.remote.state(), LinkState::Connected))
+}
+
+/// The file system of `place` for a job's worker: LOCAL's, or the SSH place's own (it takes
+/// only that place's `At`s and documents); `None` for a place that is gone or disconnected.
+fn fs_of(app: &App, place: PlaceId) -> Option<PlaceFs> {
+    app.places.fs(place)
+}
+
+/// What a job reports when its place has no file system any more (closed or disconnected).
+fn place_gone() -> DocError {
+    DocError::Io(std::io::Error::new(
+        std::io::ErrorKind::NotConnected,
+        "the place is not connected",
+    ))
+}
+
+/// The folders of `place` as the window knows them: the old single-place window's
+/// `App.workspace` for its own place, an SSH place's own folders, `None` for LOCAL while the
+/// window is the old remote window (its `App.workspace` holds the server's folders then).
+pub(crate) fn workspace_of(app: &App, place: PlaceId) -> Option<&crate::workspace::Workspace> {
+    if place == app.window_place() {
+        return Some(&app.workspace);
+    }
+    if place.is_local() {
+        return None;
+    }
+    app.places.ssh(place).map(|s| &s.ws)
 }
 
 /// The link was down when the call was made.
@@ -359,9 +414,10 @@ fn error_text(app: &App, e: &DocError) -> String {
     sanitize(&crate::i18n::doc_error(app.lang(), e))
 }
 
-/// `stem (conflict).ext` next to `target`, numbered from 2 while an open tab holds the name.
-/// Whether the server has such a file is found out by the first save, which expects none.
-fn conflict_path(app: &App, target: &Path) -> PathBuf {
+/// `stem (conflict).ext` next to `target`, numbered from 2 while an open tab of `place` holds
+/// the name. Whether the server has such a file is found out by the first save, which expects
+/// none.
+fn conflict_path(app: &App, place: PlaceId, target: &Path) -> PathBuf {
     (1..)
         .map(|n| {
             // OsString pieces: a name that is not UTF-8 keeps its bytes.
@@ -377,14 +433,21 @@ fn conflict_path(app: &App, target: &Path) -> PathBuf {
             }
             target.with_file_name(name)
         })
-        .find(|p| find(app, p).is_none())
+        .find(|p| find(app, place, p).is_none())
         .expect("a free name")
 }
 
-fn find(app: &App, path: &Path) -> Option<usize> {
+/// The tab of `place`'s file `path`: a tab of another place on the same path is another file.
+fn find(app: &App, place: PlaceId, path: &Path) -> Option<usize> {
     app.docs
         .iter()
-        .position(|d| d.path.as_deref() == Some(path))
+        .zip(&app.views)
+        .position(|(d, v)| v.place == place && d.path.as_deref() == Some(path))
+}
+
+/// The place of document `i` (see [`crate::commands::file::doc_place`]).
+fn place_of(app: &App, i: usize) -> PlaceId {
+    crate::commands::file::doc_place(app, i)
 }
 
 /// `fresh` (just read from the server) in place of document `doc`'s text, as one undo step;
@@ -418,42 +481,108 @@ pub fn open_remote(
     path: PathBuf,
     allow_outside: bool,
 ) -> Option<Result<(), String>> {
+    // The old single-place window's file (its explorer, search results, the link question).
+    let place = app.window_place();
+    open_at(app, place, path, allow_outside)
+}
+
+/// [`open_remote`] of the file `path` of `place`, fixed now: the open's job, its tab and the
+/// tab's later saves stay on that place whatever is focused when the answer comes.
+pub fn open_at(
+    app: &mut App,
+    place: PlaceId,
+    path: PathBuf,
+    allow_outside: bool,
+) -> Option<Result<(), String>> {
+    open_at_then(app, place, path, allow_outside, |_, _| {})
+}
+
+/// [`open_at`] that also calls `done` with whether a tab of `place` on `path` is open once
+/// the open is over: at once, or when a queued or late open ends. A caller that reserved
+/// something for the tab (the replace gate) releases it there; `done` is dropped uncalled
+/// when a server's worker could not run at all, and when [`PlaceJobs::clear`] drops a queued
+/// or running open (a workspace switch or a disconnect).
+pub fn open_at_then(
+    app: &mut App,
+    place: PlaceId,
+    path: PathBuf,
+    allow_outside: bool,
+    done: impl FnOnce(&mut App, bool) + 'static,
+) -> Option<Result<(), String>> {
     // Already open: a second read would move the version the open tab's saves expect.
-    if let Some(i) = find(app, &path) {
+    if let Some(i) = find(app, place, &path) {
         app.set_active(i);
+        done(app, true);
         return Some(Ok(()));
     }
     let what = app.tf("rfile.job_open", &[("name", &shown(app, &path))]);
-    let keys = vec![path.clone()];
+    let keys = vec![At::new(place, path.clone())];
     if blocked(app, &keys) {
         defer(app, what, keys, move |app| {
-            if let Some(Err(msg)) = open_remote(app, path, allow_outside) {
+            if let Some(Err(msg)) = open_at_then(app, place, path, allow_outside, done) {
                 app.error(msg);
             }
         });
         return None;
     }
-    let fs = app.fs();
+    let fs = fs_of(app, place);
     let max = app.settings.max_highlight_bytes;
-    let p = path.clone();
+    let at = At::new(place, path.clone());
     run_on(
         app,
+        place,
         keys,
         what,
-        move || fs.open_doc(&p, max, allow_outside),
-        move |app, r, when| finish_open(app, &path, r, when),
+        move || match fs {
+            Some(fs) => fs.open_doc(&at, max, allow_outside),
+            None => Err(place_gone()),
+        },
+        move |app, r, when| {
+            let r = finish_open(app, place, &path, r, when);
+            // A late failure is reported by `finish_open` and returns `Ok`: the tab decides.
+            let opened = find(app, place, &path).is_some();
+            done(app, opened);
+            r
+        },
     )
+}
+
+/// Holds the files `keys` like a job still on its way, so an open on them is queued behind
+/// it until the next [`drain`].
+#[cfg(test)]
+pub fn hold(app: &mut App, keys: Vec<At>) {
+    defer(app, "hold".into(), keys, |_| {});
+}
+
+/// Shows `doc`, just read from `place`, in a new active tab of that place. The old window's
+/// own place keeps `App::add_doc` (its watcher, as before); another place's tab gets no local
+/// recent entry and no watch of the window's watcher (its own watcher comes with S10a).
+fn add_doc_at(app: &mut App, place: PlaceId, mut doc: Document, path: &Path) {
+    if place == app.window_place() {
+        return app.add_doc(doc, path);
+    }
+    doc.buffer.set_options(app.buffer_options());
+    app.docs.push(doc);
+    app.views.push(crate::app::View {
+        follow_cursor: true,
+        place,
+        ..Default::default()
+    });
+    app.set_active(app.docs.len() - 1);
+    app.sync_syntax();
+    app.sync_mode();
 }
 
 fn finish_open(
     app: &mut App,
+    place: PlaceId,
     path: &Path,
     r: Result<Document, DocError>,
     when: When,
 ) -> Result<(), String> {
     // A tab on the path appeared meanwhile. This read set the version its saves expect, so a
     // tab that does not hold exactly these bytes asks before its next save.
-    if let Some(i) = find(app, path) {
+    if let Some(i) = find(app, place, path) {
         let tab = &app.docs[i];
         let moved = r
             .as_ref()
@@ -466,13 +595,18 @@ fn finish_open(
     }
     let e = match r {
         Ok(doc) => {
-            app.add_doc(doc, path);
+            add_doc_at(app, place, doc, path);
             return Ok(());
         }
         Err(e) => e,
     };
     let name = shown(app, path);
-    if let Some(FsFailure::OutsideRoot { target, .. }) = doc_failure(&e) {
+    // The link question's answer reopens on the old window's place (its dialog action holds a
+    // path only), so it is asked for that place's files only; another place's link out of
+    // its folder is refused with the error below.
+    if let Some(FsFailure::OutsideRoot { target, .. }) = doc_failure(&e)
+        && place == app.window_place()
+    {
         ask_outside(app, path, target);
         return Ok(());
     }
@@ -613,10 +747,13 @@ fn start_save(app: &mut App, mut job: SaveJob) -> Option<crate::commands::file::
         job.own = now.clone();
         job.target = now;
     }
+    // The document's own place, for the job's whole life: its own file and the Save As target
+    // are both files of that place.
+    let place = place_of(app, i);
     let name = shown(app, &job.target);
-    let mut keys = vec![job.own.clone()];
+    let mut keys = vec![At::new(place, job.own.clone())];
     if job.target != job.own {
-        keys.push(job.target.clone());
+        keys.push(At::new(place, job.target.clone()));
     }
     if blocked(app, &keys) {
         let what = app.tf("rfile.job_save", &[("name", &name)]);
@@ -631,7 +768,7 @@ fn start_save(app: &mut App, mut job: SaveJob) -> Option<crate::commands::file::
         return Some(SaveOutcome::Prompted);
     }
     // AC-R13: nothing is sent while the link is down; the tab stays modified.
-    if !connected(app) {
+    if !connected(app, place) {
         app.warn(app.tf("rfile.not_saved_disconnected", &[("name", &name)]));
         return Some(SaveOutcome::Failed);
     }
@@ -647,7 +784,7 @@ fn start_save(app: &mut App, mut job: SaveJob) -> Option<crate::commands::file::
     };
     doc.buffer.break_undo_group();
     let rev = doc.buffer.revision();
-    let fs = app.fs();
+    let fs = fs_of(app, place);
     let max = app.settings.max_highlight_bytes;
     let own = job.own.clone();
     let target = job.target.clone();
@@ -656,22 +793,40 @@ fn start_save(app: &mut App, mut job: SaveJob) -> Option<crate::commands::file::
     let (doc_ref, after) = (job.doc, job.after);
     run_on(
         app,
+        place,
         keys,
         what,
         move || {
-            // The shadow is the document as sent; the real one stays with the UI thread.
+            let Some(fs) = fs else {
+                let wrote = Wrote {
+                    result: Err(place_gone()),
+                    seen: None,
+                };
+                return (wrote, how, target);
+            };
+            let own_at = At::new(place, own.clone());
+            // The shadow is the document as sent; the real one stays with the UI thread. It is
+            // a server document (`Backing::External`): the place's file system refuses it on any
+            // other place, so the bytes can only reach this place's file.
             let result = Document::from_bytes(&own, bytes, max).and_then(|mut shadow| {
                 match &how {
-                    How::Checked => fs.save_doc(&mut shadow, SaveHow::Checked),
+                    How::Checked => fs.save_doc(&mut shadow, PlaceSave::Checked(&own_at)),
                     How::OverwriteSeen(seen) => {
-                        fs.save_doc(&mut shadow, SaveHow::OverwriteSeen(seen))
+                        fs.save_doc(&mut shadow, PlaceSave::OverwriteSeen(&own_at, seen))
                     }
-                    How::As(p, Some(seen)) => fs.save_doc(&mut shadow, SaveHow::AsSeen(p, seen)),
-                    How::As(p, None) => fs.save_doc(&mut shadow, SaveHow::As(p)),
+                    How::As(p, Some(seen)) => {
+                        let to = At::new(place, p.clone());
+                        fs.save_doc(&mut shadow, PlaceSave::AsSeen(&to, seen))
+                    }
+                    How::As(p, None) => {
+                        let to = At::new(place, p.clone());
+                        fs.save_doc(&mut shadow, PlaceSave::As(&to))
+                    }
                 }
                 .map(|_| ())
             });
-            let seen = matches!(result, Err(DocError::ChangedOnDisk)).then(|| fs.seen(&target));
+            let seen = matches!(result, Err(DocError::ChangedOnDisk))
+                .then(|| fs.seen(&At::new(place, target.clone())));
             (Wrote { result, seen }, how, target)
         },
         move |app, (wrote, how, target), when| {
@@ -700,6 +855,10 @@ fn finish_save(
     match wrote.result {
         Ok(()) => {
             let old = app.docs[i].path.clone();
+            let place = place_of(app, i);
+            // The window's watcher and explorer are the old single-place window's: another
+            // place's paths never go to them (its own watcher and section come with S10a/S3).
+            let window = place == app.window_place();
             if old.as_deref() != Some(target) {
                 // Save As: the tab takes the new path. Another tab on it closes, unless it was
                 // edited while the save ran: then it stays under a free "(conflict)" name, so
@@ -707,17 +866,25 @@ fn finish_save(
                 // a path reach one tab only), and saving it writes a new file, never over this
                 // save (no server version is known for that name, so the file must be absent).
                 app.docs[i].path = Some(target.to_path_buf());
+                // The tab is now a file of the place the bytes went to: a LOCAL tab without a
+                // file of the old remote window (`doc_place` B5) would otherwise read as LOCAL
+                // once it has a path, and its next plain save would miss the server.
+                if let Some(v) = app.views.get_mut(i) {
+                    v.place = place;
+                }
                 let mut kept = Vec::new();
                 for j in crate::commands::file::other_tabs_on(app, i, target)
                     .into_iter()
                     .rev()
                 {
                     if app.docs[j].is_modified() {
-                        let free = conflict_path(app, target);
+                        let free = conflict_path(app, place, target);
                         app.docs[j].path = Some(free.clone());
                         app.docs[j].set_disk_state(DiskState::InSync);
                         kept.push(format!("{name} → {}", shown(app, &free)));
-                        app.rewatch(Some(target), &free);
+                        if window {
+                            app.rewatch(Some(target), &free);
+                        }
                     } else {
                         app.close_doc(j);
                     }
@@ -725,13 +892,17 @@ fn finish_save(
                 if !kept.is_empty() {
                     app.warn(app.tf("rfile.kept_changed", &[("list", &kept.join(", "))]));
                 }
-                app.rewatch(old.as_deref(), target);
+                if window {
+                    app.rewatch(old.as_deref(), target);
+                }
             }
             let Some(i) = doc_ref.find(app) else {
                 return SaveOutcome::Saved;
             };
             app.docs[i].mark_saved_at(rev);
-            crate::commands::explorer::note_written(app, target);
+            if window {
+                crate::commands::explorer::note_written(app, target);
+            }
             app.dirty = true;
             if after == AfterSave::Close {
                 // Text typed after the bytes went out is in no file yet: the tab stays.
@@ -792,8 +963,9 @@ fn ask_change(app: &mut App, i: usize, on_save: bool, error: Option<String>) {
         return;
     };
     let doc_ref = DocRef::of(app, i);
+    let place = place_of(app, i);
     let what = app.tf("rfile.job_check", &[("name", &shown(app, &path))]);
-    let keys = vec![path.clone()];
+    let keys = vec![At::new(place, path.clone())];
     if blocked(app, &keys) {
         defer(app, what, keys, move |app| {
             // Still about the same file and still not settled by an answer before this one.
@@ -806,13 +978,14 @@ fn ask_change(app: &mut App, i: usize, on_save: bool, error: Option<String>) {
         });
         return;
     }
-    let fs = app.fs();
-    let p = path.clone();
+    let fs = fs_of(app, place);
+    let at = At::new(place, path.clone());
     run_on(
         app,
+        place,
         keys,
         what,
-        move || fs.seen(&p),
+        move || fs.ok_or_else(place_gone)?.seen(&at),
         move |app, seen, _| {
             if let Some(i) = doc_ref.find(app) {
                 let (seen, unread) = match seen {
@@ -934,8 +1107,10 @@ pub fn answer_replace(app: &mut App, doc: &DocRef, target: PathBuf, seen: Option
         return;
     };
     let Some(seen) = seen else {
+        // The target is a file of the document's own place.
+        let place = place_of(app, i);
         let what = app.tf("rfile.job_check", &[("name", &shown(app, &target))]);
-        let keys = vec![target.clone()];
+        let keys = vec![At::new(place, target.clone())];
         if blocked(app, &keys) {
             let doc = doc.clone();
             defer(app, what, keys, move |app| {
@@ -943,14 +1118,15 @@ pub fn answer_replace(app: &mut App, doc: &DocRef, target: PathBuf, seen: Option
             });
             return;
         }
-        let fs = app.fs();
-        let t = target.clone();
+        let fs = fs_of(app, place);
+        let at = At::new(place, target.clone());
         let doc = doc.clone();
         run_on(
             app,
+            place,
             keys,
             what,
-            move || fs.seen(&t),
+            move || fs.ok_or_else(place_gone)?.seen(&at),
             move |app, seen, _| {
                 if let Some(i) = doc.find(app) {
                     let msg = app.tf("file.read_again", &[("name", &shown(app, &target))]);
@@ -998,8 +1174,10 @@ pub fn save_as_remote(app: &mut App, widget: DialogWidget, doc: DocRef, i: usize
     if let Err(e) = crate::commands::file::check_other_tabs(app, i, &target) {
         return reopen_with_error(app, widget, DialogAction::SaveAs(doc), e);
     }
+    // The typed name is a file of the document's own place (plan ssh-ws §1, typed paths).
+    let place = place_of(app, i);
     let what = app.tf("rfile.job_check", &[("name", &shown(app, &target))]);
-    let keys = vec![target.clone()];
+    let keys = vec![At::new(place, target.clone())];
     if blocked(app, &keys) {
         defer(app, what, keys, move |app| {
             if let Some(i) = doc.find(app) {
@@ -1008,17 +1186,19 @@ pub fn save_as_remote(app: &mut App, widget: DialogWidget, doc: DocRef, i: usize
         });
         return;
     }
-    let fs = app.fs();
-    let t = target.clone();
+    let fs = fs_of(app, place);
+    let at = At::new(place, target.clone());
     run_on(
         app,
+        place,
         keys,
         what,
         move || {
-            if fs.is_dir(&t) {
+            let fs = fs.ok_or_else(|| Some(place_gone()))?;
+            if fs.is_dir(&at) {
                 return Err(None);
             }
-            fs.seen(&t).map_err(Some)
+            fs.seen(&at).map_err(Some)
         },
         move |app, r, _| {
             let Some(i) = doc.find(app) else {
@@ -1090,8 +1270,9 @@ pub fn reload_remote(app: &mut App, i: usize) {
         return;
     };
     let doc_ref = DocRef::of(app, i);
+    let place = place_of(app, i);
     let what = app.tf("rfile.job_reload", &[("name", &shown(app, &path))]);
-    let keys = vec![path.clone()];
+    let keys = vec![At::new(place, path.clone())];
     if blocked(app, &keys) {
         defer(app, what, keys, move |app| {
             if let Some(i) = doc_ref.find(app)
@@ -1103,14 +1284,15 @@ pub fn reload_remote(app: &mut App, i: usize) {
         return;
     }
     let rev = app.docs[i].buffer.revision();
-    let fs = app.fs();
+    let fs = fs_of(app, place);
     let max = app.settings.max_highlight_bytes;
-    let p = path.clone();
+    let at = At::new(place, path.clone());
     run_on(
         app,
+        place,
         keys,
         what,
-        move || fs.open_doc(&p, max, false),
+        move || fs.ok_or_else(place_gone)?.open_doc(&at, max, false),
         move |app, r, _| {
             let Some(i) = doc_ref.find(app) else {
                 return;
@@ -1152,37 +1334,51 @@ pub fn reload_remote(app: &mut App, i: usize) {
 /// while it ran) leaves `RemoteFs` expecting a version the tab never held, and a check then
 /// finds the file "in sync" with that.
 pub fn recheck_remote(app: &mut App, path: &Path, quiet: bool) {
-    let Some(i) = find(app, path) else {
+    // The old single-place window's watcher and supervisor report its own place's files.
+    let place = app.window_place();
+    recheck_at(app, place, path, quiet);
+}
+
+/// [`recheck_remote`] of `place`'s file `path`: only that place's tab is checked, against that
+/// place's file system.
+pub fn recheck_at(app: &mut App, place: PlaceId, path: &Path, quiet: bool) {
+    let Some(i) = find(app, place, path) else {
         return;
     };
     let what = app.tf("rfile.job_check", &[("name", &shown(app, path))]);
-    let keys = vec![path.to_path_buf()];
+    let keys = vec![At::new(place, path.to_path_buf())];
     if blocked(app, &keys) {
         let p = path.to_path_buf();
-        defer(app, what, keys, move |app| recheck_remote(app, &p, quiet));
+        defer(app, what, keys, move |app| {
+            recheck_at(app, place, &p, quiet)
+        });
         return;
     }
     let doc = &app.docs[i];
     let before = doc.disk_state;
     let modified = doc.is_modified();
     let rev = doc.buffer.revision();
-    let fs = app.fs();
+    let fs = fs_of(app, place);
     let max = app.settings.max_highlight_bytes;
     let p = path.to_path_buf();
     let doc_ref = DocRef::of(app, i);
     run_on(
         app,
+        place,
         keys,
         what,
         move || {
-            // Only the path and the state are read from it.
+            let fs = fs?;
+            let at = At::new(place, p.clone());
+            // Only the path and the state are read from it (a server document, which only a
+            // server place takes).
             let mut shadow = Document::from_bytes(&p, Vec::new(), 0).ok()?;
             shadow.set_disk_state(before);
-            let state = fs.check_doc(&mut shadow);
+            let state = fs.check_doc(&at, &mut shadow).ok()?;
             // An unmodified tab takes the new version at once. A modified one is never read
             // here: reading would make the new version the one a save expects.
             let fresh = (state == DiskState::ChangedOnDisk && !modified)
-                .then(|| fs.open_doc(&p, max, false));
+                .then(|| fs.open_doc(&at, max, false));
             Some((state, fresh, p))
         },
         move |app, r, _| {
@@ -1239,9 +1435,11 @@ pub fn recheck_remote(app: &mut App, path: &Path, quiet: bool) {
 /// Files that changed on the server while the link was down (the supervisor's list after a
 /// reconnect, AC-R14): each open one is re-checked, and one notice names them.
 pub fn files_changed(app: &mut App, paths: Vec<PathBuf>) {
+    // The old single-place window's supervisor: the paths are its own place's.
+    let place = app.window_place();
     let open: Vec<PathBuf> = paths
         .into_iter()
-        .filter(|p| find(app, p).is_some())
+        .filter(|p| find(app, place, p).is_some())
         .collect();
     if open.is_empty() {
         return;
@@ -1249,6 +1447,6 @@ pub fn files_changed(app: &mut App, paths: Vec<PathBuf>) {
     let list: Vec<String> = open.iter().map(|p| shown(app, p)).collect();
     app.info(app.tf("rfile.changed_list", &[("list", &list.join(", "))]));
     for p in open {
-        recheck_remote(app, &p, true);
+        recheck_at(app, place, &p, true);
     }
 }

@@ -68,6 +68,7 @@ keys back with the panel shown).
 | `terminal.grow` | Terminal: Increase Panel Size | `ctrl+f8` (height at the bottom, width on the right; the AI panel's width while it has the keys) |
 | `terminal.shrink` | Terminal: Decrease Panel Size | `ctrl+f9` (height at the bottom, width on the right; the AI panel's width while it has the keys) |
 | `terminal.toggle_position` | Terminal: Toggle Panel Position | `ctrl+f7` (bottom ↔ right for this session; `terminal_position` in settings keeps it) |
+| `terminal.full_screen` | Terminal: Toggle Full Screen | `f11` (the active terminal tab, whatever runs in it, takes the whole window with one status row: its title and `f11 exit`; `f11` again gives back the layout of before; switching tabs keeps full screen, closing the last tab ends it; with no terminal tab a notice says so. Works from a focused terminal too. In `--tui`, when the host terminal keeps F11 for its own full screen, run it from `f1`) |
 | `editor.toggle_blame` | Toggle Blame Annotations | `shift+f2` (blame column on / off for this session, every editor tab, read and edit mode; see `docs/commands.md`) |
 | `terminal.new` | Terminal: New Terminal | `ctrl+n` in a focused terminal only (`[terminal]`; not in the palette) |
 | `terminal.close` | Terminal: Close Terminal | `ctrl+w` in a focused terminal only (`[terminal]`; not in the palette; asks first while a program runs) |
@@ -84,10 +85,11 @@ keys back with the panel shown).
 | `ai.clear_context` | AI: Clear Context Now | `shift+f6` (also from a focused AI session: types `/clear` into the active claude session at its idle input box, then its hand-off line from `$VR_IDE_HANDOFF`, else a default line; refused while a team's workers run and in an SSH workspace; see "Clearing a session's context" in the README) |
 | `ai.rename` | AI: Rename Session… | (palette; opens `/ai rename `) |
 | `ai.close` | AI: Close Session | (palette, or the tab's `x`; asks "Close session?" first while the agent runs) |
-| `ai.start_team` | AI: Start Team | (palette, or `/team [@account]`; claude with the team built into vr-ide, `--plugin-dir` on a verified copy and `/vr-team:dev-team` as the first prompt of a new conversation) |
+| `ai.start_team` | AI: Start Team | (palette, or `/team [@account]`; claude with the ai-dev-team plugin, `--plugin-dir` on a verified snapshot and `/ai-dev-team:dev-team` as the first prompt of a new conversation) |
 | `team.board` | Team: Show Board | (palette; the read-only task board in the AI panel, local windows only; `esc` closes it) |
 | `team.agent` | Team: Show Agent | (palette; a worker's stream in the AI panel, local windows only; `esc` closes it) |
-| `team.import_board` | Team: Import Board | `ctrl+f11` (imports the markdown boards of `.vr-team/workspace/` into their JSON even while rows are in progress; only the vr-ide that runs the repo's team, a second one on the repo refuses; refused in an SSH workspace; works from the Team board view too, not from a focused AI session) |
+| `ai.away` | AI: Away Mode | `ctrl+f10` (on / off; also from a focused AI session. While on, no AI session waits on you: vr-ide starts claude with `dontAsk` and a hook that refuses questions, and refuses any permission prompt or question still shown on screen with Esc, then tells the agent to go on without that step. Typing "treo máy" into an AI tab turns it on, "ngưng treo máy", "tôi quay lại" or "tôi ở máy" off; marks and case do not matter. The status bar shows `AWAY`; off says how many prompts were refused. See [commands.md](commands.md#away-mode)) |
+| `team.import_board` | Team: Import Board | `ctrl+f11` (imports the markdown boards of `.ai-dev-team/workspace/` into their JSON even while rows are in progress; only the vr-ide that runs the repo's team, a second one on the repo refuses; refused in an SSH workspace; works from the Team board view too, not from a focused AI session) |
 
 On the right the panel takes the editor's full height under the tab bar and
 `terminal_width_percent` (40 % by default, at least 20 columns) of the editor column; drag the
@@ -135,7 +137,7 @@ under 60 columns wide the panel is shown at the bottom.
 
 A focused AI session receives every key except eleven: `f1`, `f3` (`focus.editor`), `f6` (`ai.changes`), `f7` / `shift+f7`
 (`ai.next` / `ai.prev`), `f12` (`ai.toggle`), `ctrl+f12` (`ai.new`), `shift+f6` (`ai.clear_context`), `ctrl+f8` / `ctrl+f9`
-(`ai.grow` / `ai.shrink`: the panel's width) and ``ctrl+` `` (`terminal.toggle`; NUL follows the
+(`ai.grow` / `ai.shrink`: the panel's width), `ctrl+f10` (`ai.away`) and ``ctrl+` `` (`terminal.toggle`; NUL follows the
 `terminal_pass_nul` rule of terminals). `f5` / `shift+f5` and every `ctrl` letter reach the agent.
 There is no `ctrl+n` / `ctrl+w` here (unlike `[terminal]`): agents' prompt editors use `ctrl+w`
 (delete word) and other `ctrl` letters, so a session takes only F keys from the program. Add your
@@ -145,6 +147,7 @@ own keys to `[ai]` to take them from agents.
 |---|---|---|
 | `ai.grow` | AI: Increase Panel Width | `ctrl+f8` |
 | `ai.shrink` | AI: Decrease Panel Width | `ctrl+f9` |
+| `ai.away` | AI: Away Mode | `ctrl+f10` (the global key, repeated here) |
 
 The AI panel is a column right of the editor from the top row to the notices, one tab per agent
 session (`n tool[@account][·k]`). Its width is `ai_width_percent` (40 % by default, at least 30
@@ -159,9 +162,9 @@ No keymap entries; the palette's keys are built in (see below).
 
 ### `[terminal]`
 
-A focused terminal receives every key except nine: ``ctrl+` ``, `f1` (the command window, from
+A focused terminal receives every key except ten: ``ctrl+` ``, `f1` (the command window, from
 the terminal too), `f12` / `ctrl+f12` (the AI panel), `ctrl+f7` (panel position, bottom ↔ right), `ctrl+f8` / `ctrl+f9` (grow /
-shrink the panel), `ctrl+n` (`terminal.new`: a new terminal tab, as the `+` button does) and
+shrink the panel), `f11` (`terminal.full_screen`: full screen on / off; programs no longer get `f11`), `ctrl+n` (`terminal.new`: a new terminal tab, as the `+` button does) and
 `ctrl+w` (`terminal.close`: closes this terminal, as its `x` does; it asks "Close terminal?" first
 while a program other than the shell runs). Other global keys such as `ctrl+s`, `ctrl+p` or `f8` go to the program.
 Add your own keys to `[terminal]` to take them from programs.
@@ -193,6 +196,7 @@ A `ctrl+space` binding you add to `[terminal]` wins over the NUL rule.
 | Command | Title |
 |---|---|
 | `file.reload` | Reload File from Disk |
+| `ide.reload` | IDE: Reload (also `/reload`: restart vr-ide on the same files, terminals and AI sessions) |
 | `file.save_overwrite` | Save (overwrite) |
 | `search.project` | Search in Project (the find box in Project scope; `ctrl+f` twice does the same) |
 | `search.replace_project` | Replace in Project (every folder, with the replace row) |
@@ -262,7 +266,7 @@ Typing and cursor movement are built in and not listed in `keymap.toml`.
 | Palette | `up`/`down`, `pageup`/`pagedown` move; `enter` runs; `esc` closes |
 | Dialogs | `left`/`right`/`tab`/`shift+tab` choose a button; `enter` confirms; `esc` cancels. A held (repeating) `enter` never confirms |
 | Find box, File scope | typing searches as you type; `up`/`down`/`pageup`/`pagedown` move in the list (the editor shows the match); `enter` in the find field goes to the match and gives the editor the keys in read mode (the box stays open: `f4`/`shift+f4` go on); `shift+enter` there selects the previous match and keeps the box (terminals with the kitty keyboard protocol; others send it as `enter`); in the replace field `enter` asks "Replace: One / All / Cancel" (One first; the box shows "enter replace"; each replacement is one undo step); `tab`/`shift+tab` switch field; `esc` closes the box and returns to read mode. A click on a row selects that match |
-| Terminal | Every key goes to the program except ``ctrl+` ``, `f1`, `ctrl+f7`, `ctrl+f8`, `ctrl+f9`, `ctrl+n` (new terminal), `ctrl+w` (close this terminal), `f12`, `ctrl+f12` and these: `shift+pageup`/`shift+pagedown` scroll back (main screen only; a key sent to the program or a paste returns to the bottom, new output keeps the view); `ctrl+shift+v` pastes the clipboard (bracketed when the program asked for it). After the program exits, `enter` starts a new shell in the tab (an SSH tab connects to the same target again) and `ctrl+w` closes it. Mouse: drag selects and copies, the wheel scrolls back (programs that ask for the mouse get it; hold `shift` to select anyway), a click on a tab switches to it, dragging a tab along the bar moves it there (past the last tab shown, onto `+N`, it moves on one place per cell; at the bar's left edge, past the first tab shown, it moves toward the front the same way), on its `x` closes it (asks "Close terminal?" first while a program other than the shell runs in it; Cancel is the default), on the `+` opens a new terminal, dragging the rest of the tab bar (at the bottom) or the separator (on the right) resizes the panel |
+| Terminal | Every key goes to the program except ``ctrl+` ``, `f1`, `ctrl+f7`, `ctrl+f8`, `ctrl+f9`, `f11` (full screen), `ctrl+n` (new terminal), `ctrl+w` (close this terminal), `f12`, `ctrl+f12` and these: `shift+pageup`/`shift+pagedown` scroll back (main screen only; a key sent to the program or a paste returns to the bottom, new output keeps the view); `ctrl+shift+v` pastes the clipboard (bracketed when the program asked for it). After the program exits, `enter` starts a new shell in the tab (an SSH tab connects to the same target again) and `ctrl+w` closes it. Mouse: drag selects and copies, the wheel scrolls back (programs that ask for the mouse get it; hold `shift` to select anyway), a click on a tab switches to it, dragging a tab along the bar moves it there (past the last tab shown, onto `+N`, it moves on one place per cell; at the bar's left edge, past the first tab shown, it moves toward the front the same way), on its `x` closes it (asks "Close terminal?" first while a program other than the shell runs in it; Cancel is the default), on the `+` opens a new terminal, dragging the rest of the tab bar (at the bottom) or the separator (on the right) resizes the panel |
 | AI changes list (`f6`) | `up`/`down` move; `enter` opens the selected file as a diff tab in the editor (the list keeps the keys), or hides the "may be incomplete" line; `f5` keeps and `shift+f5` reverts the selected file; `escape` or `f6` closes the list. Other keys do nothing (they are not typed into the agent). Mouse: a click on `±N` in the tab bar opens the list, a click on a row opens its diff, a click on the session below gives it the keys back. |
 | AI session picker | `up`/`down` move over the starts (tool headers are skipped); `enter` starts the selected one, or, for a tool that can pick up an earlier conversation (`continue_args` / `resume_args` in `ai_tools`), shows New / Continue last / Choose earlier first (Choose earlier opens the tool's own list in the tab); `esc` steps back (the empty state: hides the panel). A click on a row starts it |
 | AI folder step | After the tool, when the workspace does not have exactly one folder: `up`/`down` move over the workspace folders and `+ Add folder…`; `enter` or a click picks (a folder goes on to New / Continue last / Choose earlier for a tool that has them; `+ Add folder…` opens the folder picker); `esc` steps back. From `/ai <tool>` the folder starts a New session at once |

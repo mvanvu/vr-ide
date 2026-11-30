@@ -48,7 +48,7 @@ fn agent(app: &mut App, _: CmdArgs) -> CmdResult {
     Ok(())
 }
 
-/// `Team: Import Board` (AC-O1): imports the markdown boards of `.vr-team/workspace/` into
+/// `Team: Import Board` (AC-O1): imports the markdown boards of `.ai-dev-team/workspace/` into
 /// their JSON even while rows are in progress (the open refuses that and names this command).
 /// Only the orchestrating vr-ide writes boards: a second instance on the repo (read-only
 /// viewer, AC-O12) refuses with one notice and writes nothing.
@@ -56,6 +56,15 @@ fn import_board(app: &mut App, _: CmdArgs) -> CmdResult {
     // place: local-only (SEC-O13): the place table refuses `team.import_board` in a remote
     // window with its one notice before this runs; a window that turned remote has no runtime.
     if app.is_remote() {
+        return Ok(());
+    }
+    // The team is local-only (plan ssh-ws §3): refused while an SSH place is the active one,
+    // with the table's own notice, before the board store is touched.
+    let rule = crate::place_table::command("team.import_board");
+    if let crate::place_table::Where::LocalOnly(feature) = rule
+        && !crate::place::allowed_at(rule, app.active_place())
+    {
+        app.warn(crate::place::not_available(app.lang(), feature));
         return Ok(());
     }
     let done = match app.orch.get_mut() {
@@ -167,11 +176,11 @@ mod tests {
 
     impl Team {
         fn json(&self) -> PathBuf {
-            self.root.join(".vr-team/workspace/board-main.json")
+            self.root.join(".ai-dev-team/workspace/board-main.json")
         }
     }
 
-    /// A window on a repo with `.vr-team/workspace/02_tasks.md` and a runtime that starts in
+    /// A window on a repo with `.ai-dev-team/workspace/02_tasks.md` and a runtime that starts in
     /// tests (short paths under /tmp: the control socket lives there).
     fn team() -> Team {
         let dir = tempfile::Builder::new()
@@ -179,7 +188,7 @@ mod tests {
             .tempdir_in("/tmp")
             .unwrap();
         let root = dir.path().canonicalize().unwrap().join("repo");
-        let ws = root.join(".vr-team/workspace");
+        let ws = root.join(".ai-dev-team/workspace");
         std::fs::create_dir_all(&ws).unwrap();
         std::fs::write(ws.join("02_tasks.md"), BOARD_MD).unwrap();
         let (mut app, _) = test_app(&root);
@@ -359,13 +368,32 @@ mod tests {
         assert!(!t.json().exists());
     }
 
+    /// Plan ssh-ws §3 (SEC-S3): the team is local-only. With an SSH place active the import
+    /// writes no board and says so with the table's notice; with LOCAL active again it imports.
+    #[test]
+    fn team_import_board_is_refused_while_an_ssh_place_is_active() {
+        let mut t = team();
+        started(&mut t.app, Role::Orchestrator);
+        let ssh = t.app.places.test_add("bob@devbox");
+        t.app.places.last = ssh;
+        assert_eq!(t.app.active_place(), ssh);
+        t.app.notices.clear();
+        assert!(t.app.run_command("team.import_board", CmdArgs::None));
+        assert!(!t.json().exists());
+        let want = crate::place::not_available(t.app.lang(), "The team board");
+        assert_eq!(notices(&t.app), want);
+        t.app.places.last = crate::places::PlaceId::LOCAL;
+        assert!(t.app.run_command("team.import_board", CmdArgs::None));
+        assert!(t.json().exists(), "{}", notices(&t.app));
+    }
+
     #[test]
     fn team_import_board_without_a_team_folder_says_so() {
         let dir = tempfile::tempdir().unwrap();
         let (mut app, _) = test_app(dir.path());
         assert!(app.run_command("team.import_board", CmdArgs::None));
         assert!(
-            notices(&app).contains("no .vr-team folder"),
+            notices(&app).contains("no .ai-dev-team folder"),
             "{}",
             notices(&app)
         );

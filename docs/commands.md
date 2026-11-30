@@ -60,6 +60,21 @@ vr-ide window) is refused, never overwritten. `/q!` quits without asking about u
 copy goes to the recovery folder); running terminals still ask first, and "Quit anyway" then still
 discards.
 
+`/reload` (palette: IDE: Reload) closes this vr-ide and starts the installed vr-ide again: after
+`scripts/install.sh` it runs the new build. Nothing reloads or redraws by itself while vr-ide runs;
+only this command restarts it. Before anything closes it checks that the binary starts and takes
+this reload (it asks it with a hidden `--reload-probe`; if not, an error says why and vr-ide keeps
+running), keeps unsaved changes in the recovery folder, and records the command running in each
+local terminal (read from `/proc`): a command the shell started whose own input and output are
+the terminal is recorded (`npm run dev`, `make`, `cargo watch` with their children), never a
+pipeline, a redirect, a background job or an interactive shell.
+The new vr-ide (a window started as the desktop launcher starts it, or the terminal UI in the same
+terminal) reopens the folders, files, layout, terminals and AI sessions (each on its own
+conversation), types each recorded command into its terminal (the folder it was typed in) and
+says so: "Reloaded: 2 terminals re-ran their command; 1 command not run again (…)". A remote window comes
+back as its session restore does: the workspace first in the recent remote list.
+`/reload-file` (palette: Reload File from Disk) reads the active file from disk again.
+
 `/theme` changes the theme for this session; set `theme` in `settings.toml` to keep it.
 `/term right` and `/term bottom` move the terminal panel for this session, as `ctrl+f7`
 (Terminal: Toggle Panel Position) does; set `terminal_position` in `settings.toml` to keep it.
@@ -146,7 +161,7 @@ protocol does not send are marked).
 | Command | What it does |
 |---|---|
 | `/save-as [path]` | Save under another name (no path: the Save As prompt) |
-| `/reload` | Reload the file from disk |
+| `/reload-file` | Reload the file from disk |
 | `/rename <name>` | Rename the file on disk (the tab follows) |
 | `/copy-path` | Copy the file's full path |
 | `/copy-relpath` | Copy the path within its workspace folder |
@@ -163,7 +178,7 @@ protocol does not send are marked).
 | `/term bottom` | Terminal panel at the bottom, for this session |
 | `/run <command>` | Type the command and Enter into the terminal (opens one) |
 | `/ai [<tool> [@account]]` | Start an AI tool of ai_tools in the AI panel (none: pick one); /ai rename <name>, usage, autoswitch on/off |
-| `/team [@account]` | Start the AI team: claude with the team built into vr-ide, in the workspace folder |
+| `/team [@account]` | Start the AI team: claude with the ai-dev-team plugin, in the workspace folder |
 | `/ssh [ssh args]` | Open an SSH session, args as after ssh (none: list hosts) |
 | `/remote [host\|#n]` | Open a folder of an SSH host as this window's workspace (none: list hosts) |
 | `/ws add <folder>` | Add a folder to the workspace |
@@ -179,6 +194,7 @@ protocol does not send are marked).
 | `/keymap` | Open keymap.toml (made when missing) |
 | `/keys` | Show the key table (read-only tab) |
 | `/help` | List the slash commands |
+| `/reload` | Restart vr-ide; files, terminals and AI sessions reopen, running commands run again |
 | `/q` | Quit (asks about unsaved files) |
 | `/q!` | Quit, discarding unsaved changes (copy kept in recovery) |
 <!-- slash-commands:end -->
@@ -200,3 +216,37 @@ vr-ide --uninstall-desktop            remove it (alone)
   Otherwise (SSH, a console, a terminal-only build) it runs in the terminal. If the window cannot
   be opened, it prints the reason on stderr and runs in the terminal instead.
 - The window does not need a terminal; the terminal mode needs an interactive one.
+
+## Away mode
+
+"AI: Away Mode" (`ai.away`, `ctrl+f10`) turns away mode on and off for this vr-ide (every window;
+it is kept in the state folder as `ai-away` and survives a restart; an SSH workspace window keeps it
+in its own memory only). Typing "treo máy" into an AI tab as the whole line turns it on; "ngưng
+treo máy", "tôi quay lại" or "tôi ở máy" as the whole line turns it off (case, Vietnamese marks
+and punctuation do not matter; a longer line such as "đừng treo máy" does nothing, and anything
+else typed leaves it as it is). The status bar shows `AWAY` while it is on. vr-ide itself makes
+sure no AI session waits on you:
+
+- Every claude session started while away gets, in vr-ide's own `--settings` file (never your
+  settings files), `permissions.defaultMode = "dontAsk"` (a call that is not pre-approved is
+  denied instead of asked) and a PreToolUse hook, `vr-ide --ai-away-hook <state>/ai-away`, that
+  denies `AskUserQuestion` and `ExitPlanMode` with "The user is away (away mode). Do not ask;
+  decide yourself, record the choice, and list anything only the user can do in the return
+  report." The hook reads the away state on each call, so it stops denying once you are back
+  (a state file that is there but unreadable counts as away; a missing one as off).
+  The settings files of running sessions are rewritten on every toggle; claude does not reload
+  its `--settings` file, so running sessions rely on the hook's state check and the next point.
+- vr-ide reads the screen of every running claude session. A permission prompt ("Do you want
+  to …?" or "Would you like to proceed?" with Yes / No choices) or a question ("Type something."
+  among the choices) is answered with Esc (claude's "No"), never with a Yes; once it is gone
+  vr-ide types a line telling the agent the user is away and to go on without that step and list
+  it in its report, then Enter. At most one answer per session every 2 s; a prompt that stays after
+  three Esc presses is left alone. One notice per away period says it happened.
+- AI sessions of an SSH workspace run on the server, where vr-ide's settings file and hook do not
+  reach: they get the screen answers only, and a notice says so.
+
+Turning away mode off restores the settings of every session and says how many prompts were
+refused meanwhile (by every window). A session started while away keeps `dontAsk` for its run,
+so vr-ide restarts it on its conversation (by id) at its next idle point: quiet, its input box
+empty, no dialog, no turn running, no account switch under way. The notice says how many will
+restart.
