@@ -431,7 +431,7 @@ asking (see [Workspace](#workspace-several-folders)).
 
 - A focused terminal receives every key, `ctrl+s` and `ctrl+p` included, so `vim`, `htop`
   or `lazygit` work as in any terminal; vr-ide keeps only ``ctrl+` ``, `F1` (the command window),
-  `ctrl+f7` (panel position), `ctrl+f8` and `ctrl+f9` (panel size), `ctrl+n` (a new terminal, like
+  `ctrl+f7` (panel position), `ctrl+f8` and `ctrl+f9` (panel size), `F11` (full screen), `ctrl+n` (a new terminal, like
   the `+` button) and `ctrl+w` (close this terminal, like its `x`; it asks first while a program
   other than the shell runs); the other panel keys work from
   the editor. The status bar shows `TERM` while the terminal has the keys (read and edit mode do
@@ -454,6 +454,12 @@ asking (see [Workspace](#workspace-several-folders)).
   `terminal_width_percent` of the editor column (40 %, at least 20 columns); drag the separator
   or use `ctrl+f8` / `ctrl+f9` to change the width. Under 60 editor columns it shows at the
   bottom. `terminal_position = "right"` in settings keeps it.
+- `F11` (from the editor or a focused terminal; or "Terminal: Toggle Full Screen" in the command
+  window, for a `--tui` host terminal that keeps F11 itself) gives the active terminal tab the
+  whole window: only the last row stays vr-ide's (`TERM`, the tab's title and `f11 exit`).
+  `F11` again gives back the layout of before (the panel hidden or shown, at its size). Switching
+  tabs keeps full screen; closing the last tab ends it; resizing the window resizes the program's
+  terminal. With no terminal tab open it only shows a notice.
 - When the program exits the panel says "[process exited N] — Enter to restart, ctrl+w to close"
   (shorter on narrow screens: "exited N · Enter · ctrl+w").
 - Notices above the status bar: `Esc` goes to the program while a terminal has the keys, so click
@@ -837,8 +843,8 @@ and known hosts apply as they do in a terminal.
   passphrases are asked by ssh and answered there. vr-ide does not read, store or log what you
   type into a terminal.
 - When the login succeeded the tab takes the whole window: only the last row stays vr-ide's
-  (`SSH <destination>` and the key back). Every key goes to the session except the keys a focused
-  terminal keeps: ``ctrl+` `` (back to the editor; the session keeps running), `F1`, `ctrl+f7`,
+  (`SSH <destination>` and `f11 exit`). Every key goes to the session except the keys a focused
+  terminal keeps: `F11` (the IDE layout with the panel), ``ctrl+` `` (back to the editor; the session keeps running), `F1`, `ctrl+f7`,
   `ctrl+f8`, `ctrl+f9` (these three change the panel only in the IDE layout; in full screen they
   just say so). `shift+pageup` / `shift+pagedown` scroll back as in any terminal tab. Notices
   raised meanwhile wait for the IDE layout (the last row counts them) and are shown when it is

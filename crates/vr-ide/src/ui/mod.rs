@@ -40,7 +40,7 @@ pub fn render_with(frame: &mut Frame, app: &mut App, theme: &Theme) {
     crate::ai::attention::clear_viewed(app);
     // Paint the theme background everywhere first; widgets then only patch their own cells.
     frame.buffer_mut().set_style(area, theme.text);
-    // A logged-in SSH session chosen for it takes the whole window (FR-25).
+    // The active terminal tab chosen for it (f11, AC-F1; an SSH login, FR-25) takes the window.
     crate::commands::terminal::sync_full(app);
     if area.height >= 2 && crate::commands::terminal::full_screen(app) {
         ssh_view::render(frame, area, app, theme);
