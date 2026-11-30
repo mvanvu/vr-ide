@@ -11,5 +11,9 @@ pub use file_index::{FileIndex, IndexMsg};
 pub use ops::{
     BatchResult, FakeTrash, FsOpError, SystemTrash, Trash, ensure_within, validate_name,
 };
-pub use place::{LocalFs, PlaceKind, SaveHow, Seen, WatchSet, WorkspaceFs};
+pub use place::{
+    LocalFs, PlaceFs, PlaceKind, PlaceNode, PlaceSave, PlaceWatch, SaveHow, Seen, ServerFs,
+    WatchSet, WorkspaceFs,
+};
 pub use tree::{Node, NodeKind, SymlinkTarget, Tree};
+pub use vr_core::place::{At, LocalPath, PlaceId};
