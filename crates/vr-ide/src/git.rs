@@ -19,6 +19,16 @@
 //! when a file is first shown with the column on and again after each save (or a change of the
 //! file or the repo); edits in between move each annotation with its line ([`remap`]), so
 //! typing never runs git.
+//!
+//! One git per place (plan ssh-ws §1, row S6): `App.git` is LOCAL's and each SSH place has its
+//! own [`GitState`] in [`crate::places::SshWorkspace::git`], bound to that place's link when
+//! the place is live ([`sync_places`]) and dropped with the place. A state serves one place
+//! ([`GitState::place`]): its roots, repos, marks and blame are that place's, so a path is
+//! only ever looked up under its own place ([`shown_marks_at`], [`branch_at`]), and a git of an
+//! SSH place without its server binding runs nothing (SEC-S1). The views (status bar, gutter,
+//! inline blame, blame column) show the active document's place, else the active place.
+//! Until S10a the old single-place remote window keeps its git in `App.git`, bound to the
+//! window's place by [`sync_place`] and reset by [`reset_place`] (B5).
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -28,9 +38,10 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use vr_core::place::{At, PlaceId};
 use vr_core::ropey::Rope;
-use vr_core::{DiskStamp, Encoding, FsEvent, Watcher};
-use vr_fs::{WatchSet, WorkspaceFs};
+use vr_core::{DiskStamp, Encoding, FsEvent, OwnWrites, WatchError, Watcher};
+use vr_fs::{PlaceFs, PlaceWatch, WatchSet};
 use vr_git::{
     AheadBehind, Blame, GitError, GitExec, GitWorker, Head, LineChange, Reply, Repo, Request,
 };
@@ -56,16 +67,77 @@ const HOST_MAX: usize = 64;
 pub(crate) type ExecFactory = Arc<dyn Fn() -> Arc<dyn GitExec> + Send + Sync>;
 
 /// Where git runs in an SSH workspace (AC-R12): every git command goes to the helper through
-/// the exec, `.git` is watched through the window's file system, and paths are the server's.
+/// the exec, `.git` is watched through the place's own file system, and paths are the
+/// server's.
 struct ServerGit {
     /// Sanitized and cut (server text, SEC-R10).
     host: String,
     /// The server's home, for the "parent repo" label.
     home: PathBuf,
     exec: ExecFactory,
-    fs: Arc<dyn WorkspaceFs>,
+    /// The link this binding was made on: a place whose live link is another one is bound
+    /// again ([`sync_places`]).
+    remote: vr_remote::remote::Remote,
+    /// The place's file system: its watches take only this place's paths (SEC-S1).
+    fs: PlaceFs,
     /// The helper said in its hello that the host has no git: nothing is asked.
     no_git: bool,
+}
+
+/// The `.git` watches of an SSH place's git: the place's own watch set, which refuses a path
+/// of any other place (SEC-S1). Git's paths are the place's by construction (its roots and
+/// the repos found under them on the server), so each is named as an `At` of that place;
+/// [`git_watcher`] makes one only from the file system of the git's own place.
+struct PlaceGitWatch(PlaceWatch);
+
+impl PlaceGitWatch {
+    fn at(&self, p: &Path) -> At {
+        At::new(self.0.place(), p)
+    }
+}
+
+impl WatchSet for PlaceGitWatch {
+    fn watch(&mut self, p: &Path) -> Result<(), WatchError> {
+        let at = self.at(p);
+        self.0.watch(&at) // place: guarded (the place's PlaceWatch, its own paths only)
+    }
+
+    fn unwatch(&mut self, p: &Path) {
+        let at = self.at(p);
+        self.0.unwatch(&at);
+    }
+
+    fn watch_dir(&mut self, dir: &Path) -> Result<(), WatchError> {
+        let at = self.at(dir);
+        self.0.watch_dir(&at) // place: guarded (the place's PlaceWatch, its own paths only)
+    }
+
+    fn unwatch_dir(&mut self, dir: &Path) {
+        let at = self.at(dir);
+        self.0.unwatch_dir(&at);
+    }
+
+    fn watch_dirs(&mut self, dirs: &[PathBuf]) -> Vec<(PathBuf, WatchError)> {
+        let mut failed = Vec::new();
+        for d in dirs {
+            let at = self.at(d);
+            // place: guarded (the place's PlaceWatch, its own paths only)
+            if let Err(e) = self.0.watch_dir(&at) {
+                failed.push((d.clone(), e));
+            }
+        }
+        failed
+    }
+
+    fn unwatch_dirs(&mut self, dirs: &[PathBuf]) {
+        for d in dirs {
+            self.unwatch_dir(d);
+        }
+    }
+
+    fn own_writes(&self) -> OwnWrites {
+        self.0.own_writes()
+    }
 }
 
 /// A discovery result from its thread.
@@ -220,6 +292,10 @@ pub struct StatusLabel {
 }
 
 pub struct GitState {
+    /// The place this git serves: its roots, repos, marks and blame are that place's. LOCAL
+    /// for `App.git` (the old remote window's place while it runs, B5) and for an SSH place's
+    /// git that is not bound yet; an SSH place's id once [`sync_places`] bound it to its link.
+    place: PlaceId,
     started: bool,
     /// Limits and environment of the git runner (tests point it at a hermetic home).
     pub options: vr_git::Options,
@@ -264,9 +340,11 @@ pub struct GitState {
     infos: Vec<String>,
     /// Messages for the notice line (a `.git` folder that cannot be watched), taken by tick.
     warnings: Vec<String>,
-    /// Set once the window is an SSH workspace; unset only by [`reset_place`] (disconnect).
+    /// Set once this git is bound to an SSH place (the old remote window's, or a place of its
+    /// own); unset only with the whole state ([`reset_place`], the place going or dropping
+    /// its link).
     server: Option<ServerGit>,
-    /// The "git not found on the host" notice was given (once per window).
+    /// The "git not found on the host" notice was given (once per place).
     no_git_noticed: bool,
     /// Tests: the exec a remote window uses instead of `Remote::git_exec`.
     #[cfg(test)]
@@ -277,6 +355,7 @@ impl Default for GitState {
     fn default() -> Self {
         let (tx, rx) = mpsc::channel();
         GitState {
+            place: PlaceId::LOCAL,
             started: false,
             options: vr_git::Options::default(),
             debounce: DEBOUNCE,
@@ -317,6 +396,11 @@ impl Default for GitState {
 }
 
 impl GitState {
+    /// The place this git serves.
+    pub fn place(&self) -> PlaceId {
+        self.place
+    }
+
     /// The repo of the root holding `path` (roots never nest, so the first match is it).
     fn serial_for(&self, path: &Path) -> Option<u64> {
         let root = self.roots.iter().find(|r| path.starts_with(&r.path))?;
@@ -545,59 +629,88 @@ pub(crate) fn reset_place(app: &mut App) {
     let mut old = std::mem::take(&mut app.git);
     let started = old.started;
     old.shutdown();
-    let git = &mut app.git;
-    git.options = old.options.clone();
-    git.debounce = old.debounce;
-    git.rest = old.rest;
-    git.now_secs = old.now_secs;
-    git.annotations = old.annotations;
-    git.lang = old.lang;
-    #[cfg(test)]
-    {
-        git.test_exec = old.test_exec.clone();
-    }
+    let mut git = settings_of(&old);
+    carry_test_exec(&old, &mut git);
+    app.git = git;
     if started {
         start(app);
     }
 }
 
-/// Which file system git of the window is bound to (tests of the disconnect): `None` for
-/// none (a local window), `Some(true)` when it is the window's own place now.
+/// Which place the window's git (`App.git`) is bound to (tests of the disconnect): `None` for
+/// none (a local window), `Some(true)` when it is the window's own SSH place now.
 #[cfg(test)]
 pub(crate) fn server_binding(app: &App) -> Option<bool> {
     let s = app.git.server.as_ref()?;
-    Some(Arc::ptr_eq(&s.fs, &app.fs()))
+    let window = app.window_place();
+    Some(!window.is_local() && s.fs.place() == window && app.git.place == window)
 }
 
-/// Follows the window's place: once it is an SSH workspace, every local repo, watch and answer
-/// goes and the roots are found again on the server (their paths are the server's now).
-/// Returns whether that happened.
+/// The server binding of SSH place `id`'s git: its helper's exec (`test` in tests), its
+/// place's file system and what its hello said.
+fn server_git(
+    remote: &vr_remote::remote::Remote,
+    fs: PlaceFs,
+    test: Option<ExecFactory>,
+) -> ServerGit {
+    let info = remote.info();
+    let from = remote.clone();
+    let exec: ExecFactory = match test {
+        Some(f) => f,
+        None => Arc::new(move || from.git_exec()),
+    };
+    ServerGit {
+        host: cut(&sanitize(&info.host), HOST_MAX),
+        home: info.home.clone(),
+        exec,
+        remote: remote.clone(),
+        fs,
+        no_git: info.git.is_none(),
+    }
+}
+
+/// Whether `a` and `b` are the same link (clones of one connection). A `Remote` is one shared
+/// state per connection and its host facts live in it, so the two share them exactly when
+/// they are the same connection; the binding holds its clone, so the address is never reused
+/// while it is compared.
+fn same_link(a: &vr_remote::remote::Remote, b: &vr_remote::remote::Remote) -> bool {
+    std::ptr::eq(a.info(), b.info())
+}
+
+/// The exec tests put in place of the helper's.
+fn test_exec_of(git: &GitState) -> Option<ExecFactory> {
+    #[cfg(test)]
+    {
+        git.test_exec.clone()
+    }
+    #[cfg(not(test))]
+    {
+        let _ = git;
+        None
+    }
+}
+
+/// Follows the old single-place window's place (until S10a, B5): once it is an SSH workspace,
+/// `App.git` serves that place — every local repo, watch and answer goes and the roots are
+/// found again on the server (their paths are the server's now). Returns whether that
+/// happened.
 fn sync_place(app: &mut App) -> bool {
     if app.git.server.is_some() {
         return false;
     }
-    let Some(remote) = app.remote() else {
+    let window = app.window_place();
+    if window.is_local() {
+        return false;
+    }
+    let (Some(remote), Some(fs)) = (app.remote().cloned(), app.places.fs(window)) else {
         return false;
     };
-    let info = remote.info();
-    let from = remote.clone();
-    #[allow(unused_mut)]
-    let mut exec: ExecFactory = Arc::new(move || from.git_exec());
-    #[cfg(test)]
-    if let Some(f) = app.git.test_exec.clone() {
-        exec = f;
-    }
-    let server = ServerGit {
-        host: cut(&sanitize(&info.host), HOST_MAX),
-        home: info.home.clone(),
-        exec,
-        fs: app.fs(),
-        no_git: info.git.is_none(),
-    };
+    let server = server_git(&remote, fs, test_exec_of(&app.git));
     let git = &mut app.git;
     let started = git.started;
     git.shutdown();
     git.started = started;
+    git.place = window;
     git.server = Some(server);
     if git.server.as_ref().is_some_and(|s| s.no_git) {
         notice_no_git(git);
@@ -606,7 +719,245 @@ fn sync_place(app: &mut App) -> bool {
     true
 }
 
-/// The "git not found on the host" notice of a remote window, once per window.
+/// Keeps each SSH place's own git in step with the place (the old window's place excepted,
+/// whose git is `App.git` until S10a): bound to the place's link once it is live, started on
+/// the place's folders and following them; a place that lost its link has its git dropped
+/// (every worker, discovery and watch ends) and bound again when it is live again. A place
+/// that goes takes its git with it ([`GitState`]'s drop shuts it down). A place whose live
+/// link was replaced between two ticks (a reconnect never seen disconnected) is bound again
+/// to the new link: the old binding's workers, discoveries and watches end with it.
+fn sync_places(app: &mut App) {
+    let window = app.places.window();
+    let ids: Vec<PlaceId> = app
+        .places
+        .all()
+        .iter()
+        .map(|s| s.id())
+        .filter(|id| Some(*id) != window)
+        .collect();
+    for id in ids {
+        let Some(s) = app.places.ssh_mut(id) else {
+            continue;
+        };
+        let live = s.live().map(|l| (l.remote.clone(), l.fs.clone()));
+        let on_live_link = match (&s.git.server, &live) {
+            (Some(g), Some((remote, _))) => same_link(&g.remote, remote),
+            _ => true,
+        };
+        // A binding on a link the place no longer has counts as none: it is made again below.
+        let bound = s.git.place == id && on_live_link;
+        match (bound, live) {
+            (false, Some((remote, fs))) => {
+                let server = server_git(&remote, fs, test_exec_of(&s.git));
+                let mut git = settings_of(&app.git);
+                git.place = id;
+                git.started = true;
+                git.server = Some(server);
+                if git.server.as_ref().is_some_and(|s| s.no_git) {
+                    notice_no_git(&mut git);
+                }
+                if let Some(s) = app.places.ssh_mut(id) {
+                    carry_test_exec(&s.git, &mut git);
+                    s.git = git;
+                }
+                app.dirty = true;
+            }
+            (true, None) => {
+                let mut git = GitState::default();
+                carry_test_exec(&s.git, &mut git);
+                s.git = git;
+                app.dirty = true;
+                continue;
+            }
+            _ => {}
+        }
+        let Some(s) = app.places.ssh(id) else {
+            continue;
+        };
+        if s.git.place != id {
+            continue;
+        }
+        let paths = s.ws.paths();
+        if s.git.roots.iter().map(|r| &r.path).ne(paths.iter()) {
+            with_git(app, id, |app, git| set_roots(app, git, paths));
+        }
+    }
+}
+
+/// Tests: the exec `from` was given goes on to `to` (a place's git made again).
+fn carry_test_exec(from: &GitState, to: &mut GitState) {
+    #[cfg(test)]
+    {
+        to.test_exec = from.test_exec.clone();
+    }
+    #[cfg(not(test))]
+    {
+        let _ = (from, to);
+    }
+}
+
+/// A fresh state with `from`'s settings: limits and environment, timings, the blame column
+/// and the language (an SSH place's git shows what LOCAL's does).
+fn settings_of(from: &GitState) -> GitState {
+    let mut git = GitState::default();
+    git.options = from.options.clone();
+    git.debounce = from.debounce;
+    git.rest = from.rest;
+    git.now_secs = from.now_secs;
+    git.annotations = from.annotations;
+    git.lang = from.lang;
+    git
+}
+
+/// The git of `place`: LOCAL's is `App.git`, an SSH place's is its own once bound to its link
+/// (`None` before, or for a place not in the window). While the old remote window runs, its
+/// place's git is `App.git` and LOCAL has none (B5).
+pub fn git_of(app: &App, place: PlaceId) -> Option<&GitState> {
+    if app.git.place == place {
+        return Some(&app.git);
+    }
+    if place.is_local() {
+        return None;
+    }
+    let git = &app.places.ssh(place)?.git;
+    (git.place == place).then_some(git)
+}
+
+fn git_of_mut(app: &mut App, place: PlaceId) -> Option<&mut GitState> {
+    if app.git.place == place {
+        return Some(&mut app.git);
+    }
+    if place.is_local() {
+        return None;
+    }
+    let git = &mut app.places.ssh_mut(place)?.git;
+    (git.place == place).then_some(git)
+}
+
+/// Runs `f` on the git of `place` with the rest of the app at hand (the state is taken out
+/// for the call and put back; when the place went meanwhile, it is dropped and so shut down).
+fn with_git<R>(
+    app: &mut App,
+    place: PlaceId,
+    f: impl FnOnce(&mut App, &mut GitState) -> R,
+) -> Option<R> {
+    if app.git.place == place {
+        let mut git = std::mem::take(&mut app.git);
+        let r = f(app, &mut git);
+        app.git = git;
+        return Some(r);
+    }
+    if place.is_local() {
+        return None;
+    }
+    let slot = app.places.ssh_mut(place)?;
+    if slot.git.place != place {
+        return None;
+    }
+    let mut git = std::mem::take(&mut slot.git);
+    let r = f(app, &mut git);
+    if let Some(s) = app.places.ssh_mut(place) {
+        s.git = git;
+    }
+    Some(r)
+}
+
+/// The places with a git: `App.git`'s first, then each bound SSH place's.
+fn git_places(app: &App) -> Vec<PlaceId> {
+    std::iter::once(app.git.place)
+        .chain(
+            app.places
+                .all()
+                .iter()
+                .filter(|s| s.git.place == s.id() && s.id() != app.git.place)
+                .map(|s| s.id()),
+        )
+        .collect()
+}
+
+/// Whether SSH place `id` has a git bound to its link (tests).
+#[cfg(test)]
+pub(crate) fn place_bound(app: &App, id: PlaceId) -> bool {
+    app.places
+        .ssh(id)
+        .is_some_and(|s| s.git.place == id && s.git.server.is_some())
+}
+
+/// Whether a git serving `place` without a server binding starts a discovery of `root`
+/// (tests of the guard in [`discover`]).
+#[cfg(test)]
+pub(crate) fn discovery_starts(place: PlaceId, root: &Path) -> bool {
+    let mut git = GitState::default();
+    git.place = place;
+    git.started = true;
+    let started = matches!(discover(&mut git, root), RootState::Discovering(_));
+    git.shutdown();
+    started
+}
+
+/// Whether a git serving `place`, bound to `remote` with the file system `fs`, gets its `.git`
+/// watcher (tests of the place check in [`git_watcher`]).
+#[cfg(test)]
+pub(crate) fn watcher_made(
+    place: PlaceId,
+    remote: &vr_remote::remote::Remote,
+    fs: PlaceFs,
+) -> bool {
+    let mut git = GitState::default();
+    git.place = place;
+    git.server = Some(server_git(remote, fs, None));
+    let made = git_watcher(&mut git).is_some();
+    git.shutdown();
+    made
+}
+
+/// The place git's views show: the active place. The old single-place remote window shows
+/// its own place whatever has the focus, as before places (B5, until S10a).
+fn shown_place(app: &App) -> PlaceId {
+    let window = app.window_place();
+    if window.is_local() {
+        app.active_place()
+    } else {
+        window
+    }
+}
+
+/// The place whose git serves a view tagged `place`. In the old single-place remote window a
+/// view still tagged LOCAL (a `/keys` or AI-diff tab, kept LOCAL by a Save As) is the
+/// window's, as every document there was before places and as S4's `doc_place` counts it
+/// (B5; S10a drops this case). LOCAL has no git there.
+fn served_place(app: &App, place: PlaceId) -> PlaceId {
+    let window = app.window_place();
+    if place.is_local() && !window.is_local() {
+        window
+    } else {
+        place
+    }
+}
+
+/// The place of the active tab's document; `None` without a document.
+fn active_doc_place(app: &App) -> Option<PlaceId> {
+    app.active_doc()?;
+    app.views
+        .get(app.active)
+        .map(|v| served_place(app, v.place))
+}
+
+/// The active document when it is a file of `place` (git of another place never reads it).
+fn active_doc_in(app: &App, place: PlaceId) -> Option<&vr_core::Document> {
+    let doc = app.docs.get(app.active)?;
+    (active_doc_place(app)? == place).then_some(doc)
+}
+
+/// Whether a document of `place` is open on `path`.
+fn open_in(app: &App, place: PlaceId, path: &Path) -> bool {
+    app.docs
+        .iter()
+        .zip(&app.views)
+        .any(|(d, v)| served_place(app, v.place) == place && d.path.as_deref() == Some(path))
+}
+
+/// The "git not found on the host" notice of a remote place, once per place.
 fn notice_no_git(git: &mut GitState) {
     let Some(s) = &git.server else {
         return;
@@ -627,11 +978,21 @@ pub fn no_git_notice(lang: crate::i18n::Lang, host: &str) -> String {
 /// thread, removed ones end their worker (when no other root uses the repo).
 pub fn roots_changed(app: &mut App) {
     sync_place(app);
-    let git = &mut app.git;
+    if !app.git.started {
+        return;
+    }
+    // `App.workspace` holds the roots of `App.git`'s place (LOCAL's, or the old remote
+    // window's); an SSH place's git follows the place's own folders ([`sync_places`]).
+    let paths = app.workspace.paths();
+    let place = app.git.place;
+    with_git(app, place, |app, git| set_roots(app, git, paths));
+}
+
+/// Brings `git`'s roots in step with `paths`, the folders of its place.
+fn set_roots(app: &mut App, git: &mut GitState, paths: Vec<PathBuf>) {
     if !git.started {
         return;
     }
-    let paths = app.workspace.paths();
     let mut old = std::mem::take(&mut git.roots);
     for p in paths {
         if let Some(i) = old.iter().position(|r| r.path == p) {
@@ -657,6 +1018,11 @@ fn discover(git: &mut GitState, root: &Path) -> RootState {
     git.next_generation += 1;
     let generation = git.next_generation;
     if git.server.as_ref().is_some_and(|s| s.no_git) {
+        return RootState::NoRepo;
+    }
+    // Only LOCAL's git runs git on this machine: a git of an SSH place runs nothing until it
+    // is bound to its server (SEC-S1), whatever its paths name on this disk.
+    if git.server.is_none() && !git.place.is_local() {
         return RootState::NoRepo;
     }
     if spawn_discovery(git, root, generation) {
@@ -686,7 +1052,8 @@ fn spawn_discovery(git: &mut GitState, root: &Path, generation: u64) -> bool {
             }
             let remote = opts.exec.clone().filter(|_| home.is_some());
             // Other errors (a refused repo, a timeout) mean "no repo": nothing is shown.
-            // place: fenced (a remote window runs git on the server via opts.exec)
+            // place: guarded (an SSH place's git runs on its server via opts.exec; `discover`
+            // starts none for an SSH place's git without its server binding)
             let (repo, no_git) = match Repo::discover_with(&root, opts) {
                 Ok(repo) => (repo, false),
                 Err(GitError::GitNotFound) => (None, true),
@@ -828,10 +1195,9 @@ fn drop_unused_repos(git: &mut GitState) {
     }
 }
 
-fn drain_discovered(app: &mut App) {
-    let found: Vec<Discovered> = app.git.rx.try_iter().collect();
+fn drain_discovered(app: &mut App, git: &mut GitState) {
+    let found: Vec<Discovered> = git.rx.try_iter().collect();
     for d in found {
-        let git = &mut app.git;
         let Some(i) = git
             .roots
             .iter()
@@ -905,10 +1271,18 @@ fn add_repo(git: &mut GitState, repo: Repo) -> u64 {
 fn git_watcher(git: &mut GitState) -> Option<&mut Box<dyn WatchSet>> {
     if git.watcher.is_none() {
         let (tx, rx) = mpsc::channel();
-        // A remote window watches through its file system (the helper's watches).
+        // An SSH place's git watches through its place's file system (the helper's watches).
         let made: Result<Box<dyn WatchSet>, String> = match &git.server {
-            Some(s) => s.fs.watcher(tx).map_err(|e| sanitize(&e.to_string())),
-            // Local window only: a remote one took the arm above.
+            // A file system of another place never serves this git's watches (SEC-S1).
+            Some(s) if s.fs.place() != git.place => Err("place mismatch".to_string()),
+            Some(s) => {
+                s.fs.watcher(tx)
+                    .map(|w| Box::new(PlaceGitWatch(w)) as Box<dyn WatchSet>)
+                    .map_err(|e| sanitize(&e.to_string()))
+            }
+            // An SSH place's git without its server binding watches nothing (SEC-S1).
+            None if !git.place.is_local() => Err("no server binding".to_string()),
+            // LOCAL's git only: the arms above took every other.
             None => Watcher::new(tx) // place: guarded
                 .map(|w| Box::new(w) as Box<dyn WatchSet>)
                 .map_err(|e| e.to_string()),
@@ -938,7 +1312,7 @@ fn watch_unborn(git: &mut GitState, root: &Path, server_says: Option<bool>) {
     // A remote root is never looked at on the local disk: the discovery asked the server.
     let is_dir = match server_says {
         Some(d) => d,
-        None if git.server.is_some() => false,
+        None if git.server.is_some() || !git.place.is_local() => false,
         None => std::fs::symlink_metadata(&dot_git).is_ok_and(|m| m.is_dir()), // place: guarded
     };
     if !is_dir || git.unborn_git.iter().any(|(r, _)| r == root) {
@@ -948,7 +1322,7 @@ fn watch_unborn(git: &mut GitState, root: &Path, server_says: Option<bool>) {
         return;
     };
     // Unwatchable: the root's own watch still sees `.git` go and come back.
-    // place: fenced (`git_watcher` is the server's watcher in a remote window)
+    // place: guarded (`git_watcher` is this git's place's: a server place's PlaceWatch)
     if w.watch_dir(&dot_git).is_ok() {
         git.unborn_git.push((root.to_path_buf(), dot_git));
     }
@@ -969,14 +1343,14 @@ fn watch_repo(git: &mut GitState, e: &mut RepoEntry) {
     };
     let mut failed = Vec::new();
     for d in &e.git_dirs {
-        // place: fenced (`git_watcher` is the server's watcher in a remote window)
+        // place: guarded (`git_watcher` is this git's place's: a server place's PlaceWatch)
         match w.watch_dir(d) {
             Ok(()) => e.flat_watches.push(d.clone()),
             Err(err) => failed.push(err.to_string()),
         }
     }
     let refs = e.repo.common_dir().join("refs");
-    // place: fenced (`git_watcher` is the server's watcher in a remote window)
+    // place: guarded (`git_watcher` is this git's place's: a server place's PlaceWatch)
     match w.watch(&refs) {
         Ok(()) => e.tree_watches.push(refs),
         Err(err) => failed.push(err.to_string()),
@@ -993,12 +1367,26 @@ fn watch_repo(git: &mut GitState, e: &mut RepoEntry) {
 // ---- events -------------------------------------------------------------------------------
 
 /// A file-system event of the app's watcher (open files, shown folders): the file's cached
-/// answers are dropped and asked again.
+/// answers are dropped and asked again. The app's watcher serves the old window's place, the
+/// one `App.git` serves (until S10a gives each place a receiver of its own, which calls
+/// [`on_fs_event_at`]).
 pub fn on_fs_event(app: &mut App, ev: &FsEvent) {
-    if root_git_changed(app, ev) {
-        app.dirty = true;
-    }
-    let git = &mut app.git;
+    let place = app.git.place;
+    on_fs_event_at(app, place, ev);
+}
+
+/// [`on_fs_event`] for an event of `place`'s watches: only that place's git hears it, so a
+/// server path never touches LOCAL's answers for the same path, nor the reverse (SEC-S2).
+pub fn on_fs_event_at(app: &mut App, place: PlaceId, ev: &FsEvent) {
+    with_git(app, place, |app, git| {
+        if root_git_changed(git, ev) {
+            app.dirty = true;
+        }
+        fs_event(git, ev);
+    });
+}
+
+fn fs_event(git: &mut GitState, ev: &FsEvent) {
     if git.repos.is_empty() {
         return;
     }
@@ -1030,8 +1418,7 @@ pub fn on_fs_event(app: &mut App, ev: &FsEvent) {
 /// `<root>/.git` appeared, went away or was renamed (`git init`, `git clone .`, `rm -rf
 /// .git`), seen by the explorer's watch of each root: that root's repo is found again.
 /// Returns whether a discovery started.
-fn root_git_changed(app: &mut App, ev: &FsEvent) -> bool {
-    let git = &mut app.git;
+fn root_git_changed(git: &mut GitState, ev: &FsEvent) -> bool {
     if !git.started {
         return false;
     }
@@ -1061,8 +1448,7 @@ fn root_git_changed(app: &mut App, ev: &FsEvent) -> bool {
 
 /// Events of the `.git` watcher: the repo's answers are all dropped, HEAD and upstream asked
 /// again, and the open file's marks and blame on the next tick.
-fn drain_git_events(app: &mut App) {
-    let git = &mut app.git;
+fn drain_git_events(git: &mut GitState) {
     let Some(rx) = &git.fs_rx else {
         return;
     };
@@ -1133,8 +1519,7 @@ fn event_under(ev: &FsEvent, dir: &Path) -> bool {
     }
 }
 
-fn drain_responses(app: &mut App) {
-    let git = &mut app.git;
+fn drain_responses(app: &mut App, git: &mut GitState) {
     let mut got = Vec::new();
     for e in &mut git.repos {
         while let Some(r) = e.worker.try_recv() {
@@ -1149,8 +1534,9 @@ fn drain_responses(app: &mut App) {
     app.dirty = true;
     for (serial, id, pending, result) in got {
         if let Pending::FileBlame(path, version, rope, stamp) = pending {
-            let open = app.docs.iter().any(|d| d.path.as_deref() == Some(&*path));
-            let git = &mut app.git;
+            // Open as a file of this git's place: a tab of another place on the same path
+            // is another file (SEC-S2).
+            let open = open_in(app, git.place, &path);
             let latest = git.asked_file_blame.get(&path).map(|a| a.2) == Some(id);
             if matches!(result, Err(GitError::Superseded | GitError::ShutDown)) {
                 if latest {
@@ -1173,7 +1559,6 @@ fn drain_responses(app: &mut App) {
             }
             continue;
         }
-        let git = &mut app.git;
         // A newer request of the same kind is on its way; shutdown is the end.
         if matches!(result, Err(GitError::Superseded | GitError::ShutDown)) {
             continue;
@@ -1240,6 +1625,8 @@ fn drain_responses(app: &mut App) {
 
 /// Called from [`App::tick`]: takes discoveries, `.git` events and answers, then asks for what
 /// the active document needs and updates the inline blame.
+/// Each place's git does this with its own answers; only the git of the active document's
+/// place asks anything for it.
 pub fn tick(app: &mut App, now: Instant) {
     app.git.lang = app.lang();
     if !app.git.started {
@@ -1248,22 +1635,30 @@ pub fn tick(app: &mut App, now: Instant) {
     if sync_place(app) {
         roots_changed(app);
     }
-    drain_discovered(app);
-    drain_git_events(app);
-    drain_responses(app);
-    schedule(app, now);
-    schedule_annotations(app);
-    sync_annotations(app);
-    for w in std::mem::take(&mut app.git.warnings) {
+    sync_places(app);
+    for place in git_places(app) {
+        with_git(app, place, |app, git| tick_git(app, git, now));
+    }
+}
+
+fn tick_git(app: &mut App, git: &mut GitState, now: Instant) {
+    git.lang = app.lang();
+    drain_discovered(app, git);
+    drain_git_events(git);
+    drain_responses(app, git);
+    schedule(app, git, now);
+    schedule_annotations(app, git);
+    sync_annotations_of(app, git);
+    for w in std::mem::take(&mut git.warnings) {
         app.warn(w);
     }
-    blame_infos(app);
+    blame_infos(app, git);
 }
 
 /// Shows the blame column's notices; one saying why a file shows no column replaces the
 /// plain "on" notice, so the reason is what the notice line shows.
-fn blame_infos(app: &mut App) {
-    let infos = std::mem::take(&mut app.git.infos);
+fn blame_infos(app: &mut App, git: &mut GitState) {
+    let infos = std::mem::take(&mut git.infos);
     if infos.is_empty() {
         return;
     }
@@ -1287,8 +1682,8 @@ fn buffer_text(doc: &vr_core::Document) -> Arc<str> {
     Arc::from(s)
 }
 
-fn set_inline(app: &mut App, inline: Option<Inline>) {
-    let same = match (&app.git.inline, &inline) {
+fn set_inline(app: &mut App, git: &mut GitState, inline: Option<Inline>) {
+    let same = match (&git.inline, &inline) {
         (None, None) => true,
         (Some(a), Some(b)) => {
             a.text == b.text && a.line == b.line && a.version == b.version && a.path == b.path
@@ -1296,34 +1691,34 @@ fn set_inline(app: &mut App, inline: Option<Inline>) {
         _ => false,
     };
     if !same {
-        app.git.inline = inline;
+        git.inline = inline;
         app.dirty = true;
     }
 }
 
-fn schedule(app: &mut App, now: Instant) {
-    let doc = app.docs.get(app.active);
-    // Only files git can compare: UTF-8 text with a path inside a root that has a repo.
+fn schedule(app: &mut App, git: &mut GitState, now: Instant) {
+    // Only a document of this git's place, and only files git can compare: UTF-8 text with a
+    // path inside a root that has a repo.
+    let doc = active_doc_in(app, git.place);
     let target =
         doc.filter(|d| !d.read_only && matches!(d.encoding, Encoding::Utf8 | Encoding::Utf8Bom));
     let Some((doc, path)) = target.and_then(|d| d.path.clone().map(|p| (d, p))) else {
-        app.git.track = Track::default();
-        set_inline(app, None);
+        git.track = Track::default();
+        set_inline(app, git, None);
         return;
     };
-    let Some(serial) = app.git.serial_for(&path) else {
-        app.git.track = Track::default();
-        set_inline(app, None);
+    let Some(serial) = git.serial_for(&path) else {
+        git.track = Track::default();
+        set_inline(app, git, None);
         return;
     };
     let version = doc.buffer.version();
     let rope = doc.buffer.text();
     let head = doc.buffer.selection().primary().head;
     let line = rope.char_to_line(head.min(rope.len_chars()));
-    let too_large = rope.len_bytes() > app.git.options.max_file;
+    let too_large = rope.len_bytes() > git.options.max_file;
     let blame_on = app.settings.git_inline_blame;
 
-    let git = &mut app.git;
     let key = (path.clone(), version);
     if git.track.key.as_ref() != Some(&key) {
         let same_file = git.track.key.as_ref().is_some_and(|(p, _)| *p == path);
@@ -1344,7 +1739,6 @@ fn schedule(app: &mut App, now: Instant) {
             git.asked_blame = Some((serial, path.clone(), version));
         } else if want_marks || want_blame {
             let text = buffer_text(&app.docs[app.active]);
-            let git = &mut app.git;
             if want_marks {
                 git.request(
                     serial,
@@ -1370,7 +1764,6 @@ fn schedule(app: &mut App, now: Instant) {
         }
     }
 
-    let git = &mut app.git;
     let ckey = (path.clone(), version, line);
     if git.track.cursor.as_ref() != Some(&ckey) {
         git.track.cursor = Some(ckey);
@@ -1397,7 +1790,7 @@ fn schedule(app: &mut App, now: Instant) {
         line,
         text,
     });
-    set_inline(app, inline);
+    set_inline(app, git, inline);
 }
 
 /// "Author, 3 days ago • subject" for 0-based `line`, or "You, uncommitted".
@@ -1479,9 +1872,10 @@ pub fn relative_age(lang: crate::i18n::Lang, secs: i64) -> String {
 
 // ---- what the UI draws ----------------------------------------------------------------------
 
-/// The inline blame of the active document's cursor line, when it is shown now.
+/// The inline blame of the active document's cursor line, when it is shown now (from the git
+/// of the document's place).
 pub fn inline_text(app: &App) -> Option<String> {
-    let i = app.git.inline.as_ref()?;
+    let i = git_of(app, active_doc_place(app)?)?.inline.as_ref()?;
     let doc = app.active_doc()?;
     let rope = doc.buffer.text();
     let head = doc.buffer.selection().primary().head;
@@ -1490,17 +1884,20 @@ pub fn inline_text(app: &App) -> Option<String> {
         .then(|| i.text.clone())
 }
 
-/// The git part of the status bar for the active file's root (no file: the active root's),
-/// once HEAD is known; `None` without a repo.
+/// The git part of the status bar for the active place: the active file's root when the file
+/// is of that place, else the place's active root; once HEAD is known; `None` without a repo
+/// (or a git) there.
 pub fn status_label(app: &App) -> Option<StatusLabel> {
+    let place = shown_place(app);
+    let git = git_of(app, place)?;
     let path = match app.active_doc() {
-        Some(d) => d.path.clone()?,
-        None => app.active_root()?.path.clone(),
+        Some(d) if active_doc_place(app) == Some(place) => d.path.clone()?,
+        _ => root_of(app, place)?,
     };
-    let RootState::Repo { serial, parent } = app.git.root_state(&path)? else {
+    let RootState::Repo { serial, parent } = git.root_state(&path)? else {
         return None;
     };
-    let e = app.git.entry(*serial)?;
+    let e = git.entry(*serial)?;
     let (full, short) = match e.head.as_ref()? {
         Head::Branch { name, .. } => {
             let name = sanitize(name);
@@ -1546,29 +1943,82 @@ fn cut(s: &str, max: usize) -> String {
     out
 }
 
-/// Exit and workspace close: every git process is killed and no new one starts.
+/// The folder git shows for `place` without a document of it: LOCAL's (or the old remote
+/// window's) active root, an SSH place's first folder.
+fn root_of(app: &App, place: PlaceId) -> Option<PathBuf> {
+    if place == app.git.place {
+        return Some(app.active_root()?.path.clone());
+    }
+    Some(app.places.ssh(place)?.ws.primary()?.path.clone())
+}
+
+/// Gutter marks to draw for the file `at`, from its own place's git only (SEC-S2): the
+/// same path on another place has marks of its own, or none.
+pub fn shown_marks_at<'a>(app: &'a App, at: &At) -> Option<&'a [LineChange]> {
+    let place = at.place();
+    git_of(app, place)?.shown_marks(at.on(place)?)
+}
+
+/// [`GitState::marks_for`] of the file `at`, from its own place's git only.
+pub fn marks_for_at<'a>(app: &'a App, at: &At) -> Option<(u64, &'a [LineChange])> {
+    let place = at.place();
+    git_of(app, place)?.marks_for(at.on(place)?)
+}
+
+/// [`GitState::branch_of_root`] of the folder `root`, from its own place's git only.
+pub fn branch_at(app: &App, root: &At) -> Option<String> {
+    let place = root.place();
+    git_of(app, place)?.branch_of_root(root.on(place)?)
+}
+
+/// [`GitState::forget_doc`] for a document opened or closed on `at`: told to its own
+/// place's git only, so a tab of another place on the same path keeps its answers.
+pub fn forget_doc_at(app: &mut App, at: &At) {
+    let place = at.place();
+    if let (Some(git), Some(path)) = (git_of_mut(app, place), at.on(place)) {
+        git.forget_doc(path);
+    }
+}
+
+/// Exit and workspace close: every git process of every place is killed and no new one
+/// starts.
 pub fn shutdown(app: &mut App) {
     app.git.shutdown();
+    for id in app.places.ids() {
+        if let Some(s) = app.places.ssh_mut(id) {
+            s.git.shutdown();
+        }
+    }
 }
 
 // ---- blame column (FR-27, D321) ---------------------------------------------------------------
 
-/// `editor.toggle_blame`: the column on or off for the session and every tab (AC-B1, AC-B5).
+/// `editor.toggle_blame`: the column on or off for the session and every tab of every place
+/// (AC-B1, AC-B5).
 pub fn toggle_annotations(app: &mut App) {
-    let git = &mut app.git;
-    git.annotations = !git.annotations;
-    git.blame_noticed.clear();
-    let on = git.annotations;
+    let on = !app.git.annotations;
     let lang = app.lang();
-    app.git.lang = lang;
+    let set = |git: &mut GitState| {
+        git.annotations = on;
+        git.blame_noticed.clear();
+        git.lang = lang;
+    };
+    set(&mut app.git);
+    for id in app.places.ids() {
+        if let Some(s) = app.places.ssh_mut(id) {
+            set(&mut s.git);
+        }
+    }
     app.info(if on {
         app.t("git.blame_on")
     } else {
         app.t("git.blame_off")
     });
-    if on {
-        schedule_annotations(app);
-        blame_infos(app);
+    if on && let Some(place) = active_doc_place(app) {
+        with_git(app, place, |app, git| {
+            schedule_annotations(app, git);
+            blame_infos(app, git);
+        });
     }
     app.dirty = true;
 }
@@ -1582,15 +2032,17 @@ pub fn annotations_ready(app: &App) -> bool {
     current_file_blame(app).is_some()
 }
 
-/// The active document's column when it is on and current (same repo, same text version).
+/// The active document's column when it is on and current (same repo, same text version),
+/// from the git of the document's place.
 fn current_file_blame(app: &App) -> Option<&FileBlame> {
-    if !app.git.annotations {
+    let git = git_of(app, active_doc_place(app)?)?;
+    if !git.annotations {
         return None;
     }
     let doc = app.active_doc()?;
     let path = doc.path.as_deref()?;
-    let b = app.git.file_blames.get(path)?;
-    (Some(b.serial) == app.git.serial_for(path) && b.version == doc.buffer.version()).then_some(b)
+    let b = git.file_blames.get(path)?;
+    (Some(b.serial) == git.serial_for(path) && b.version == doc.buffer.version()).then_some(b)
 }
 
 /// A notice for `path` once per reason while the column is on.
@@ -1602,15 +2054,16 @@ fn notice_once(git: &mut GitState, path: &Path, reason: &'static str, text: Stri
 
 /// Asks for the active document's blame when the column is on and it has none for the file as
 /// saved (first shown, saved since, file or repo changed). Edits never ask (AC-B4).
-fn schedule_annotations(app: &mut App) {
-    if !app.git.started {
+fn schedule_annotations(app: &mut App, git: &mut GitState) {
+    if !git.started {
         return;
     }
-    cancel_unneeded_file_blames(app);
-    if !app.git.annotations {
+    cancel_unneeded_file_blames(app, git);
+    if !git.annotations {
         return;
     }
-    let Some(doc) = app.docs.get(app.active) else {
+    // Only a document of this git's place.
+    let Some(doc) = active_doc_in(app, git.place) else {
         return;
     };
     let Some(path) = doc.path.clone() else {
@@ -1620,20 +2073,19 @@ fn schedule_annotations(app: &mut App) {
     let doc = &app.docs[app.active];
     if doc.read_only || !matches!(doc.encoding, Encoding::Utf8 | Encoding::Utf8Bom) {
         let text = app.tf("git.blame_not_utf8", &[("name", &name)]);
-        notice_once(&mut app.git, &path, "encoding", text);
+        notice_once(git, &path, "encoding", text);
         return;
     }
-    let serial = match app.git.root_state(&path) {
+    let serial = match git.root_state(&path) {
         Some(RootState::Repo { serial, .. }) => *serial,
         Some(RootState::Discovering(_)) => return,
         Some(RootState::NoRepo) | None => {
             let text = app.tf("git.blame_no_repo", &[("name", &name)]);
-            notice_once(&mut app.git, &path, "no-repo", text);
+            notice_once(git, &path, "no-repo", text);
             return;
         }
     };
     let stamp = doc.disk_stamp();
-    let git = &app.git;
     let have = git
         .file_blames
         .get(&path)
@@ -1650,7 +2102,6 @@ fn schedule_annotations(app: &mut App) {
     if rope.len_bytes() > git.options.max_file {
         // vr-git would refuse it (TooLarge): said once, nothing asked.
         let text = app.tf("git.blame_too_large", &[("name", &name)]);
-        let git = &mut app.git;
         git.asked_file_blame
             .insert(path.clone(), (serial, stamp, 0));
         git.file_blames.remove(&path);
@@ -1658,7 +2109,6 @@ fn schedule_annotations(app: &mut App) {
         return;
     }
     let text = buffer_text(doc);
-    let git = &mut app.git;
     let Some(id) = git.request(
         serial,
         Request::FileBlame {
@@ -1676,12 +2126,13 @@ fn schedule_annotations(app: &mut App) {
 /// Cancels the column's reads nothing waits for any more: all of them when the column is off,
 /// else those of files other than the active one. A whole-file blame can take many seconds
 /// (SEC-7); the worker's lane runs one at a time.
-fn cancel_unneeded_file_blames(app: &App) {
+fn cancel_unneeded_file_blames(app: &App, git: &GitState) {
     let want = app
         .active_doc()
+        .filter(|_| active_doc_place(app) == Some(git.place))
         .and_then(|d| d.path.as_deref())
-        .filter(|_| app.git.annotations);
-    for e in &app.git.repos {
+        .filter(|_| git.annotations);
+    for e in &git.repos {
         for (id, p) in &e.pending {
             if let Pending::FileBlame(path, ..) = p
                 && Some(path.as_path()) != want
@@ -1797,16 +2248,41 @@ fn fix_last(rope: &Rope, lines: &mut Vec<Ann>) {
 /// Brings the active document's column in step with its text (called each tick and before
 /// drawing): the annotations move with their lines through the edits since.
 pub fn sync_annotations(app: &mut App) {
-    if !app.git.annotations {
+    let Some(place) = app
+        .views
+        .get(app.active)
+        .map(|v| served_place(app, v.place))
+    else {
+        return;
+    };
+    // The git of the document's place (fields apart, so the document is read beside it).
+    let git = if app.git.place == place {
+        &mut app.git
+    } else {
+        match app.places.ssh_mut(place) {
+            Some(s) if s.git.place == place => &mut s.git,
+            _ => return,
+        }
+    };
+    sync_file_blame(git, app.docs.get(app.active));
+}
+
+/// [`sync_annotations`] inside a tick of `git`, for a document of its place only.
+fn sync_annotations_of(app: &App, git: &mut GitState) {
+    sync_file_blame(git, active_doc_in(app, git.place));
+}
+
+fn sync_file_blame(git: &mut GitState, doc: Option<&vr_core::Document>) {
+    if !git.annotations {
         return;
     }
-    let Some(doc) = app.docs.get(app.active) else {
+    let Some(doc) = doc else {
         return;
     };
     let Some(path) = doc.path.as_deref() else {
         return;
     };
-    let Some(b) = app.git.file_blames.get_mut(path) else {
+    let Some(b) = git.file_blames.get_mut(path) else {
         return;
     };
     let version = doc.buffer.version();
