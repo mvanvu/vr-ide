@@ -727,6 +727,26 @@ fn reload_restart_goes_through_the_launcher() {
     );
 }
 
+/// RL-1b: the wait before the start sees a held lock as held (bounded) and a released one as
+/// free.
+#[test]
+fn reload_waits_for_the_orchestrator_lock_to_come_free() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().canonicalize().unwrap();
+    std::fs::create_dir_all(repo.join(".vr-team")).unwrap();
+    let held = crate::orch::store::OrchestratorLock::try_acquire(&repo)
+        .unwrap()
+        .unwrap();
+    let start = Instant::now();
+    assert!(!reload::wait_lock_free(&repo, Duration::from_millis(200)));
+    assert!(
+        start.elapsed() >= Duration::from_millis(200),
+        "bounded, not skipped"
+    );
+    held.release();
+    assert!(reload::wait_lock_free(&repo, Duration::from_millis(200)));
+}
+
 #[test]
 fn reload_finish_drops_the_app_before_the_launcher_and_names_the_way_back() {
     let dir = tempfile::Builder::new()
