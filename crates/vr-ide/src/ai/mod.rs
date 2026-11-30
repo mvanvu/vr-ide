@@ -17,6 +17,7 @@ pub mod history;
 pub mod limits;
 pub mod login;
 pub mod picker;
+pub mod plugin_src;
 pub mod remote;
 pub mod restore;
 pub mod review;

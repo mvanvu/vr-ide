@@ -47,8 +47,8 @@ pub const DIR_MODE: u32 = 0o500;
 /// `$CLAUDE_CONFIG_DIR/plugins/data/<name>-inline`); see the T3 notes for the trace.
 pub const CLAUDE_WRITES: &[&str] = &[];
 /// A copy moved aside is kept this long (seconds) for a look before cleanup removes it.
-const BAD_KEEP_SECS: u64 = 7 * 24 * 3600;
-const MAX_DEPTH: usize = 32;
+pub(crate) const BAD_KEEP_SECS: u64 = 7 * 24 * 3600;
+pub(crate) const MAX_DEPTH: usize = 32;
 
 /// The exact embedded file set, sorted by path.
 pub fn content() -> &'static [Entry] {
@@ -201,7 +201,7 @@ impl TeamLock {
     }
 
     /// Shared, waiting up to [`LOCK_WAIT`] for a cleanup that holds it exclusive.
-    fn shared(team: BorrowedFd, team_path: &Path) -> Result<TeamLock, TeamError> {
+    pub(crate) fn shared(team: BorrowedFd, team_path: &Path) -> Result<TeamLock, TeamError> {
         let fd = Self::open(team, team_path)?;
         let started = std::time::Instant::now();
         loop {
@@ -217,7 +217,7 @@ impl TeamLock {
     }
 
     /// Exclusive without waiting; `None` while a launch (or another cleanup) holds it.
-    fn exclusive(team: BorrowedFd, team_path: &Path) -> Option<TeamLock> {
+    pub(crate) fn exclusive(team: BorrowedFd, team_path: &Path) -> Option<TeamLock> {
         let fd = Self::open(team, team_path).ok()?;
         rustix::fs::flock(&fd, rustix::fs::FlockOperation::NonBlockingLockExclusive).ok()?;
         Some(TeamLock { fd })
@@ -230,6 +230,9 @@ impl AsFd for TeamLock {
     }
 }
 
+/// Tests: this thread's fake effective uid (plugin_src's owner checks share it).
+#[cfg(test)]
+pub(crate) use tests::seam::set_euid as seam_set_euid;
 /// Tests: this thread's lock-wait seam, read and set so a check thread can take it along.
 #[cfg(test)]
 pub(crate) use tests::seam::{lock_wait as seam_lock_wait, set_lock_wait as seam_set_lock_wait};
@@ -255,7 +258,7 @@ fn scan_deadline() -> std::time::Duration {
 }
 
 /// The real path of `<team_path>/<rel>` for a notice the user can act on.
-fn shown_path(team_path: &Path, rel: &str) -> String {
+pub(crate) fn shown_path(team_path: &Path, rel: &str) -> String {
     if rel.is_empty() {
         team_path.display().to_string()
     } else {
@@ -277,7 +280,7 @@ pub(crate) fn check_root(uid: u32, mode: u32, euid: u32) -> Result<(), &'static 
     Ok(())
 }
 
-fn open_state(state_dir: &Path, create: bool) -> Result<OwnedFd, TeamError> {
+pub(crate) fn open_state(state_dir: &Path, create: bool) -> Result<OwnedFd, TeamError> {
     let shown = state_dir.display().to_string();
     if !state_dir.is_absolute() {
         return Err(TeamError::StateDir(format!(
@@ -306,7 +309,7 @@ fn exists_nofollow(p: &Path) -> bool {
 }
 
 /// `<state>/team`, created 0700 when `create`; `None` when it is missing and not created.
-fn open_team(
+pub(crate) fn open_team(
     state: &OwnedFd,
     state_dir: &Path,
     create: bool,
@@ -573,7 +576,7 @@ fn check_bytes(
 }
 
 /// The names in the dir behind `fd`, without `.` and `..`.
-fn list(fd: BorrowedFd) -> rustix::io::Result<Vec<Vec<u8>>> {
+pub(crate) fn list(fd: BorrowedFd) -> rustix::io::Result<Vec<Vec<u8>>> {
     let mut out = Vec::new();
     for entry in Dir::read_from(fd)? {
         let name = entry?.file_name().to_bytes().to_vec();
@@ -674,7 +677,7 @@ fn write_dir(fd: BorrowedFd, node: &Node, count: &mut usize) -> std::io::Result<
     Ok(())
 }
 
-fn rename_noreplace(team: BorrowedFd, from: &[u8], to: &[u8]) -> rustix::io::Result<()> {
+pub(crate) fn rename_noreplace(team: BorrowedFd, from: &[u8], to: &[u8]) -> rustix::io::Result<()> {
     match rustix::fs::renameat_with(team, from, team, to, RenameFlags::NOREPLACE) {
         // A file system without RENAME_NOREPLACE: a plain rename still fails on a non-empty
         // target dir, and the only empty dirs here are fresh temp dirs under random names.
@@ -699,7 +702,7 @@ fn move_aside(team: BorrowedFd, name: &str) -> Result<(), TeamError> {
 
 /// Removes `<parent>/<name>` and everything below it without following a link: a symlink or
 /// file is unlinked, a dir gets u+w (the copy's dirs are 0500) and is emptied first.
-fn remove_tree(parent: BorrowedFd, name: &[u8], depth: usize) -> rustix::io::Result<()> {
+pub(crate) fn remove_tree(parent: BorrowedFd, name: &[u8], depth: usize) -> rustix::io::Result<()> {
     let st = rustix::fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)?;
     if FileType::from_raw_mode(mode_of(&st)) != FileType::Directory {
         return rustix::fs::unlinkat(parent, name, AtFlags::empty());
@@ -733,7 +736,7 @@ pub struct RunningDirs {
 impl RunningDirs {
     /// Whether `name` (a dir under `<state>/team`) is a component of a running value: any
     /// spelling of the state path then still protects it.
-    fn uses(&self, name: &str) -> bool {
+    pub(crate) fn uses(&self, name: &str) -> bool {
         self.values.iter().any(|v| {
             Path::new(v)
                 .components()
@@ -852,7 +855,7 @@ pub(crate) type Scan = Box<dyn FnOnce() -> RunningDirs + Send>;
 /// the exclusive team lock meanwhile, so it must not wait without bound. `None` (timed out, or
 /// the thread could not start or panicked) means the scan is unknown: nothing may be removed.
 /// A thread still stuck after the deadline holds no lock and its late result is dropped.
-fn scan(running: Scan) -> Option<RunningDirs> {
+pub(crate) fn scan(running: Scan) -> Option<RunningDirs> {
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     std::thread::Builder::new()
         .name("team-scan".into())
@@ -940,7 +943,7 @@ fn classify(name: &str) -> Kind {
     Kind::Other
 }
 
-fn pid_alive(pid: i32) -> bool {
+pub(crate) fn pid_alive(pid: i32) -> bool {
     match rustix::process::Pid::from_raw(pid) {
         Some(p) => !matches!(rustix::process::test_kill_process(p), Err(Errno::SRCH)),
         None => false,
@@ -950,21 +953,21 @@ fn pid_alive(pid: i32) -> bool {
 // ---------------------------------------------------------------------------------------------
 // Small helpers
 
-fn dir_flags() -> OFlags {
+pub(crate) fn dir_flags() -> OFlags {
     OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC
 }
 
 #[allow(clippy::unnecessary_cast)]
-fn mode_of(st: &Stat) -> u32 {
+pub(crate) fn mode_of(st: &Stat) -> u32 {
     st.st_mode as u32
 }
 
 #[allow(clippy::unnecessary_cast)]
-fn uid_of(st: &Stat) -> u32 {
+pub(crate) fn uid_of(st: &Stat) -> u32 {
     st.st_uid as u32
 }
 
-fn euid() -> u32 {
+pub(crate) fn euid() -> u32 {
     #[cfg(test)]
     if let Some(uid) = tests::seam::euid() {
         return uid;
@@ -972,14 +975,14 @@ fn euid() -> u32 {
     rustix::process::geteuid().as_raw()
 }
 
-fn now_secs() -> u64 {
+pub(crate) fn now_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
 }
 
-fn random_u64() -> u64 {
+pub(crate) fn random_u64() -> u64 {
     let mut b = [0u8; 8];
     // A failed getrandom still leaves the pid and a counter-free time in the name; the
     // NOREPLACE rename and EXCL creates keep a clash from overwriting anything.
