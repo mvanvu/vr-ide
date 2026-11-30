@@ -111,3 +111,54 @@ Fix: record strace as a test prerequisite in the profile's test section (and in 
 | BASE-51 | pass | `conn.rs`/`main.rs restored: identical` |
 
 APPROVED
+
+## FR-4 oracle check
+Change (worktree fr4, `crates/vr-server/tests/conn.rs:517-538`): silence 400 → 1000 ms, ping loop 1200 → 2500 ms (ping every 100 ms). Assertions unchanged: Pong for each ping, `expect_closed`, a drop in under 3 s after the quiet starts, `End::Dropped(Silence)`.
+- **Never drops**: caught. `expect_closed` fails (WAIT), or the `< 3 s` bound fails.
+- **Ignores pings** (deadline not reset, or no Pong): caught. The drop comes at about 1 s, inside the 2.5 s loop, so `recv` gets `None`. A missing Pong fails `assert_eq`.
+- **Drops too early**: only partly caught, the same as before the change. A drop less than about 100 ms after a ping fails the loop. A server that drops at, say, 0.5 × silence passes both the old and the new test, because nothing bounds the quiet time from below.
+- The change only adds slack where load can delay the client. It weakens no assertion, and the loop still covers 2.5 silence windows. The coverage is no weaker than R5's original oracle.
+
+Recommended in the same FR (strengthens the test; load cannot make it flaky because load only delays a drop): after `expect_closed`, add `assert!(quiet.elapsed() >= Duration::from_millis(850), "no drop before the silence window")`. This is 1000 ms minus the 100 ms sleep since the last ping, minus 50 ms of slack.
+
+Side note: the FR-4 notes report `conn_helper_source_opens_no_socket_or_fifo` red on master. `src/search.rs` contains `fn accept(`, which is a real hit of the SEC-R4 scan pattern from R5 round 1. Before merge it needs its own task: rename the function, or narrow the pattern to `extern` blocks.
+
+AGREED
+
+## FR-4 round 2 review
+Scope: commit `cb663da` on `fr4b-task` (worktree `.claude/worktrees/fr4b`). `src/conn.rs` `Conn::run` now sets the deadline after `on_msg` (one line moved), and the commit adds the unit test `conn_slow_frame_handling_is_not_client_silence`. tests/conn.rs is unchanged, and the oracle check (with the ≥ 850 ms lower bound) still holds.
+
+### SEC-R20 judgement of the source change
+- **No way for a client to avoid a drop it should get.** The window now starts when the loop finishes a frame instead of when it takes one. A client therefore gains at most the time `on_msg` itself takes, and only for that one frame; after that it must send again within `silence`.
+- **The loop thread blocks only on Hello.** Every request goes to its own thread (`start` only spawns: `conn.rs` `.spawn(move || handler(...))`). Write input uses an unbounded `send`, PTY input uses `try_send`, Cancel and Ping only take the short `Out` lock. So a long Write, a PtyOpen or a stuck handler never holds the loop, and silence keeps counting while they run. Hello (`install_id` fsync, `/etc/passwd`) blocks the loop, but it runs once: a second Hello is `HelloOrder`.
+- **EOF / SIGHUP / protocol error / writer failure: unchanged.** They arrive as `Input::Eof` / `Hangup` / `Bad` or through `out.failed()` and are handled on the next turn, exactly as before. A frame whose handling hangs forever (Hello on a hung install dir) also hides EOF and SIGHUP until it returns. That was already true before this change, so it is not a regression.
+- The source change is a correct fix for a real SEC-R20 measurement defect. The reproduction in g/it19 (1478 ms Hello right after a relink) supports it.
+
+### Finding
+[major] crates/vr-server/src/conn.rs (new test, the `sleep(silence / 3)` + `Ping(2)` + `Eof` tail) — The new test has 200 ms of scheduling slack, the same class of flake this FR fixes
+Scenario: after `drop(held)` the loop sends Pong(1) and starts a 300 ms window. The test thread sleeps 100 ms, then sends Ping(2) and Eof. If the test thread wakes more than about 200 ms late, the loop drops for `Silence` and the assertion fails. The FR's own traces show the client's 100 ms sleep waking after 228 ms under load (notes, loop d), which leaves about 70 ms of margin in exactly the conditions this FR targets.
+Fix (keeps red on the old code): after `drop(held)`, poll until Pong(1) is queued (`out.lock().inter.len() >= 2`, the same way the test waits for Pong(0)), then send `Input::Eof` at once (drop the sleep and Ping(2)). Raise `silence` to 500 ms (hold `2 * silence`).
+- Old code: the deadline has already passed when `on_msg` returns, so `recv_timeout(0)` times out before the test even sees Pong(1). The test stays red.
+- New code: a 500 ms window against a 5 ms poll plus one channel send.
+
+### Rule check (FR-4 round 2)
+| Rule | Status | Evidence |
+|---|---|---|
+| SEC-R20 (detection) | pass | deadline measures client silence only; slow handlers are off the loop thread; EOF, SIGHUP and protocol drops unchanged |
+| BASE-3 | pass | red 3/3 `left: Some(Silence) right: Some(Eof)` on the old code, then green (notes) |
+| BASE-42 / test stability | fail (major, finding above) | new test slack 200 ms against observed wake-ups of up to 228 ms under load |
+
+CHANGES_REQUESTED
+
+## FR-4 round 2 re-check
+Scope: commit `14c7e60` (test only, `conn_slow_frame_handling_is_not_client_silence`).
+- Round 2 finding: **fixed.** `silence` is now 500 ms and the lock is held `2 * silence`. After `drop(held)` the test polls until `inter.len() >= 2` and sends `Eof` at once. No writer thread drains `inter`, so the only frames there are Pong(0) and Pong(1). On the fixed code the window is 500 ms, against one 5 ms poll plus one channel send; a false fail needs a stall of about 495 ms.
+- Still red on the old code. There the deadline has already passed when `on_msg` returns, so `recv_timeout(0)` runs microseconds after Pong(1) is queued, well before the 5 ms poll sees it. The notes show 3/3 `Some(Silence)`. If the test thread were extremely lucky, the old code could pass by accident; that would weaken the red proof but never makes the fixed code fail. Acceptable.
+- Source unchanged since round 2. The SEC-R20 judgement above stands.
+
+| Rule | Status | Evidence |
+|---|---|---|
+| BASE-3 | pass | red 3/3 on the old code, then green 30/30 (notes) |
+| BASE-42 / test stability | pass | 500 ms window against a poll of about 5 ms |
+
+APPROVED

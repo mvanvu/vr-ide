@@ -745,7 +745,9 @@ fn remote_ai_child_drop_and_restart() {
     wait_until("reconnected", || s.remote.state() == LinkState::Connected);
     press(&mut app, KeyCode::Enter);
     assert!(app.ai.sessions[0].running(), "{}", notices(&app));
-    let screen = wait_screen(&app, 0, "FAKE args:--base --continue|");
+    // "FAKE ready" comes after the args and pwd lines, so both are on screen once it shows.
+    let screen = wait_screen(&app, 0, "FAKE ready");
+    assert!(screen.contains("FAKE args:--base --continue|"), "{screen}");
     assert!(
         screen.contains(&format!("FAKE pwd:{}|", root.display())),
         "{screen}"

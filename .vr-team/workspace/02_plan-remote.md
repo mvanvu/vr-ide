@@ -352,7 +352,7 @@ Seams (server capability → client task that consumes it):
 - Session: one demux thread and one writer thread. The client treats the server as untrusted:
   frame and field bounds, no local file access by a server-supplied path, no local command, no
   clipboard, settings or URL action from any event (SEC-R7). `Welcome.proto` and `Welcome.server`
-  must equal the compiled values exactly: a mismatch reinstalls once, then `Failed(Proto)`. Server
+  must equal the compiled values exactly: a mismatch fails with `Failed(Proto)` (no reinstall — LAUNCH only runs bytes matching the compiled sha256; R14 review). Server
   text (`host`, error strings, names) is shown only through `ui/safe_text.rs::sanitize` with a cap;
   the title and status use the validated target, never `Welcome.host` (SEC-R10, SEC-R21). Client
   buffers mirror the server caps (SEC-R29). Ping every 5 s; 15 s without any frame → `Stalled`, the
@@ -816,3 +816,8 @@ None that blocks the build. Items for the leader's `decisions.md` (confirm-on-re
 first connect), P-18 (SEC-R8 compile-time type replaced by fence + audit + sweep), P-13 (threat-model
 limits replace planner limits). Before a release can be downloaded, the maintainer has to publish
 the release files (outward step, not part of this run).
+
+## Amendment (2026-11-29, FR-14): PTY input credit, PROTO 2
+- Wire contract: PROTO is 2. New server→client frame `InputCredit` (kind 10, u32 LE, never on stream 0) grants back PTY input bytes after the helper has written them to the PTY; initial credit `INITIAL_PTY_INPUT_CREDIT` = 256 KiB per PTY stream. The client deducts before queuing and waits (no deadline; ends on tab close, program exit or link drop). A grant on a non-PTY stream or above the initial credit is a protocol violation. Proto-1 peers are refused at hello.
+- P-12: the helper's per-PTY input queue no longer relies on a 1 MiB cap to stop a runaway client; a client within its credit never fills it. The 16-frame per-PTY inbox remains (FR-16).
+- P-12 (2026-11-29, FR-16): the per-PTY inbox is bounded by bytes (INBOX_BYTES = the 256 KiB input credit), not by frame count; a client within its credit never fills it.

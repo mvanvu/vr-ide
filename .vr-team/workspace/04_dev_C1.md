@@ -169,3 +169,28 @@ guard: `cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D 
 | AC-18 (engine) | pass | lunar conversion matches published tables 1901–2100, incl. leap months and Tết (lunar.rs, 10 tests); almanac fields checked (almanac.rs, 14 tests); offline and pure. Rendering at 80x24 / 40x12 is C2's job |
 
 n-a: BASE-7 (no commit in this task) · BASE-12, BASE-13 (nothing written outside this worktree, no untracked file deleted, no shared environment) · BASE-20 (nothing removed) · BASE-21 (no secrets handled) · BASE-23 (one entry path: the library call `for_date`/`try_for_date`, both tested) · BASE-26 (not a rewrite) · BASE-27, BASE-30 (tests write no shared data) · BASE-28 (no third-party code changed) · BASE-29, BASE-40, BASE-41 (no browser session, outward write or sign-in) · BASE-31 (no containers) · BASE-33 (relies on no other system's state) · BASE-35 (USER-1..6 cover keys, mockups and system settings, none of which a library engine touches) · BASE-36 (library inside vr-ide's scope, D53) · BASE-37 (not a runtime defect fix) · BASE-39 (no schema) · BASE-42 (no test settings changed) · BASE-43 (no access rules) · BASE-44 (no fake adapter; library) · BASE-47 (new values, no existing readers) · BASE-48 (no machine state claimed) · BASE-49 (no program run by guesswork; run-heavy.sh and rule-checks.sh usage read from their source headers) · BASE-50 (developer, not verifier) · COST-2, COST-6, COST-7, COST-21 (developer role; no UI checks, audits or browser) · COST-4, COST-18 (no full suite) · COST-5 (no browser, server or emulator started) · COST-11 (no e2e) · COST-12, COST-14 (leader / CI only) · COST-15, COST-17 (no goldens or snapshots changed) · COST-19, COST-20 (no qc check set; first round)
+
+## Quick pass 1
+Leader findings (review APPROVED, QC_PASS), 2026-11-28 14:12:
+1. YEAR_RANGE wider than the tests pinned — **fixed, range kept at 1800..=2199**. `every_day_of_two_centuries_round_trips` became `every_day_of_the_supported_range_round_trips` (`crates/vr-almanac/tests/lunar.rs`). It now walks every day from 1800-01-01 to 2199-12-31 and also checks that each new month is the next number or the leap repeat of the same number. The `YEAR_RANGE` doc (`crates/vr-almanac/src/lib.rs`) says that only 1901–2100 is checked against published tables, and that 1800–1900 and 2101–2199 are self-consistent but not checked against a source.
+2. Month 11 must hold the winter solstice — **fixed**. New test `month_11_holds_the_winter_solstice_in_every_year` covers every year 1800–2199. It finds the Đông chí start day in December, then checks: 1/11 (non-leap) starts 0..30 days before it, the solstice falls inside that month, and `solar_to_lunar` of the solstice day gives month 11 (non-leap) of the same year. Red proof: `cp crates/vr-almanac/src/astro.rs qa-artifacts/C1/astro.rs.orig`, then mutate `lunar_month_11` (`>= 9` → `>= 12`, so the earlier new moon is never taken) → `1802: month 11 starts 1802-12-25, solstice is -3 days later`, `test result: FAILED. 0 passed; 1 failed` (`qa-artifacts/C1/qp1-mutation.log`). Restored with `cp`; `cmp crates/vr-almanac/src/astro.rs qa-artifacts/C1/astro.rs.orig` → identical.
+3. "Yêu nước thương nòi." (modern slogan) — **fixed**. Replaced in `crates/vr-almanac/src/sayings.rs` by the folk weather saying "Mưa chẳng qua ngọ, gió chẳng qua mùi." The uniqueness test still passes; the count stays 567.
+
+Edit methods: Edit tool; `rustfmt --edition 2024` on `tests/lunar.rs`, `src/lib.rs`, `src/sayings.rs` only.
+
+`cargo test -p vr-almanac` (`qa-artifacts/C1/qp1-test.log`):
+```
+     Running tests/almanac.rs
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+     Running tests/lunar.rs
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.40s
+```
+`cargo clippy -p vr-almanac --all-targets -- -D warnings` → `Finished dev profile … in 1.16s`, no warnings.
+
+Guard (`qa-artifacts/C1/guard.sh`, log `qa-artifacts/C1/qp1-guard.log`), each part through run-heavy.sh, run as background task b6dajqeb0:
+guard: `cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings`
+- `$TEAM_BIN/run-heavy.sh cargo fmt --all --check` → `FMT_OK`
+- `$TEAM_BIN/run-heavy.sh cargo clippy --workspace --all-targets -- -D warnings` → `Finished … in 1.70s`, `CLIPPY_OK`
+- `$TEAM_BIN/run-heavy.sh cargo build --workspace` → `BUILD_OK`; `exit=0`
+
+Rows changed by this round: BASE-3 (new test seen red by mutation), BASE-4 and BASE-25 (the output above), BASE-51 (astro.rs copy, restore and cmp above), AC-18 (lunar.rs now has 11 tests). Every other row is unchanged. Nothing left running (b6dajqeb0 completed, exit 0).

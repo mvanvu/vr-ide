@@ -120,7 +120,7 @@ without it. Non-blockers must be covered before phase-1 sign-off.
   attempt are removed. Two concurrent installers converge (each verifies; rename is atomic).
   Verify: shim test with a truncated upload → refused and no `vr-server`; tampered installed binary → re-upload,
   never exec of the tampered one; PATH without any hash tool → refused; local helper file altered → refused
-  before any ssh call; two parallel connects in the same temp `HOME` → one valid binary, no temp left.
+  before any upload (R14 review: the probe runs first and sends nothing of the file); two parallel connects in the same temp `HOME` → one valid binary, no temp left.
 - **SEC-R3 (remote command is a constant) — blocker.** Every remote command vr-ide sends (probe, upload, launch,
   prune) is a compile-time constant script; the only variable parts are the version, triple and install dir,
   each validated against `[A-Za-z0-9._/~-]` and passed as positional arguments of `sh -c '<const>' vr-ide
@@ -371,3 +371,6 @@ without it. Non-blockers must be covered before phase-1 sign-off.
   too strict, the planner can add a verified tiny pre-stage, but must not skip verification.
 - AI change capture (run-4 SEC-9..13) for remote agents is refused in phase 1 (SEC-R8) unless a task moves it
   into the helper.
+
+## Amendment (2026-11-29, FR-14) to SEC-R29 / SEC-R21
+- Stream credit now applies in both directions: output (existing) and PTY input (`InputCredit`, kind 10, PROTO 2). A client sending past its input credit gets Busy and the session closes; a helper granting on a non-PTY stream or above the initial credit is a violation that closes the session.
