@@ -1206,3 +1206,24 @@ fn remote_file_link_prompt_in_vietnamese_at_80x24() {
     assert!(screen.contains("Hủy") || screen.contains("Huỷ"), "{screen}");
     insta::assert_snapshot!("remote_file_link_prompt_vi_80x24", screen);
 }
+
+#[test]
+fn remote_file_local_replace_answers_return_before_any_local_call() {
+    // The local Replace / Keep mine answers are never reached for a server path (SEC-R8);
+    // called directly in a remote window they refuse before a local stat or write.
+    let (mut app, fx) = window(&[("a.txt", b"decoy\n")], &[("a.txt", b"one\n")]);
+    open(&mut app, &fx.local.join("a.txt"));
+    append(&mut app, "mine\n");
+    let seen = vr_core::DiskVersion::of_path(&fx.local.join("a.txt")).unwrap();
+    let before = snapshot(&fx.local);
+    let doc = crate::commands::dialog::DocRef::of(&app, 0);
+    crate::commands::file::answer_replace(&mut app, &doc, fx.local.join("a.txt"), Some(&seen));
+    crate::commands::file::answer_external_change(&mut app, &doc, Some(&seen), true, 0);
+    assert_eq!(snapshot(&fx.local), before, "the decoy was touched");
+    assert_eq!(
+        fs::read_to_string(fx.remote.join("a.txt")).unwrap(),
+        "one\n"
+    );
+    assert!(app.dialog.is_none(), "{}", notices(&app));
+    assert!(text(&app).contains("mine"));
+}

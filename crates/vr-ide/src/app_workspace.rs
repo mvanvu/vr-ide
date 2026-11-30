@@ -969,6 +969,7 @@ impl App {
                         "{shown} exists; /ws save does not replace another file"
                     ));
                 }
+                // place: guarded (a remote window returned at the top)
                 // An absent file is a version too: one created meanwhile is refused.
                 fresh = DiskVersion::of_path(path).map_err(|e| format!("{shown}: {e}"))?;
                 &fresh
@@ -990,6 +991,7 @@ impl App {
             .map_err(|e| format!("{shown}: {e}"))?;
         // place: guarded (a remote window returned at the top)
         let file = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        // place: guarded (a remote window returned at the top)
         // What was just written is the version the next save onto this file may replace.
         // (A write landing between the save and this read would be taken as ours.)
         let version = DiskVersion::of_path(path).ok();

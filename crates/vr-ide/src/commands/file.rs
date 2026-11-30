@@ -346,6 +346,12 @@ fn reopen_replace(app: &mut App, i: usize, target: PathBuf, error: String) {
 /// version, a conflict copy, an error, no version read) brings the prompt back with the
 /// reason in it; nothing is written without a version the user was asked about.
 pub fn answer_replace(app: &mut App, doc: &DocRef, target: PathBuf, seen: Option<&DiskVersion>) {
+    // A remote window replaces through `place_jobs`; no local stat or write (SEC-R8).
+    if app.is_remote() {
+        let msg = crate::place::not_available(app.lang(), "This command");
+        app.warn(msg);
+        return;
+    }
     let Some(i) = doc.find(app) else {
         return;
     };
@@ -386,6 +392,7 @@ fn take_version(path: &Path) -> Result<DiskVersion, DocError> {
     if seam::version_fails() {
         return Err(keeps_changing());
     }
+    // place: guarded (callers are the local Replace prompt; answer_replace refuses a remote window)
     DiskVersion::of_path(path)
 }
 
@@ -395,6 +402,7 @@ fn doc_version(doc: &vr_core::Document) -> Result<DiskVersion, DocError> {
     if seam::version_fails() {
         return Err(keeps_changing());
     }
+    // place: guarded (callers are the local save prompt; a remote window returned before)
     doc.disk_version()
 }
 
@@ -665,6 +673,12 @@ pub fn answer_external_change(
 /// Keep mine on the save prompt: replaces only `seen`. Any refusal (a newer version, a
 /// conflict copy, an error, no version read) brings the prompt back with the reason in it.
 fn keep_mine(app: &mut App, i: usize, seen: Option<&DiskVersion>) {
+    // A remote window keeps its text through `place_jobs`; no local write (SEC-R8).
+    if app.is_remote() {
+        let msg = crate::place::not_available(app.lang(), "This command");
+        app.warn(msg);
+        return;
+    }
     let name = app.docs[i]
         .path
         .as_deref()
@@ -680,6 +694,7 @@ fn keep_mine(app: &mut App, i: usize, seen: Option<&DiskVersion>) {
     doc.buffer.break_undo_group();
     let result = match injected_commit_error() {
         Some(e) => Err(e),
+        // place: guarded (a remote window returned at the top)
         None => doc.save_overwrite_seen(seen),
     };
     if matches!(result, Err(DocError::ChangedOnDisk)) {

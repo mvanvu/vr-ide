@@ -201,6 +201,7 @@ impl Workspace {
 
     /// Roots of the workspace file `file` (see [`Workspace::from_paths`]).
     pub fn from_file(file: &Path) -> Result<(Workspace, Vec<WorkspaceError>), WorkspaceError> {
+        // place: guarded (a local workspace file; open_workspace_from refuses a remote window)
         // Taken before the read: a change after it is a later version, and a save refuses it.
         let version = DiskVersion::of_path(file).ok();
         let paths =
