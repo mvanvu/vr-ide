@@ -34,6 +34,7 @@ use ratatui::layout::Rect;
 use ratatui::text::Span;
 use vr_config::Context;
 use vr_core::Selection;
+use vr_core::place::{At, PlaceId};
 use vr_core::ropey::Rope;
 use vr_search::{FilePreview, Hunk, ProjectMatch, Query, SearchMsg};
 
@@ -105,6 +106,16 @@ pub struct FileGroup {
     pub widths: Vec<usize>,
     /// The workspace root's name, when the workspace has several roots.
     pub root: Option<String>,
+    /// The place the search that found the file walked (plan ssh-ws §1): opening it, and
+    /// everything else done with it, goes to this place, never to the one focused now.
+    pub place: PlaceId,
+}
+
+impl FileGroup {
+    /// The file as a path of its own place.
+    pub fn at(&self) -> At {
+        At::new(self.place, self.path.clone())
+    }
 }
 
 /// One row of the results list.
@@ -121,6 +132,8 @@ pub enum Row {
 pub struct Running {
     pub cancel: Arc<AtomicBool>,
     rx: Receiver<SearchMsg>,
+    /// The place the walk runs on; each result it sends belongs to it.
+    pub place: PlaceId,
 }
 
 /// Where a previewed file's replacement goes.
@@ -288,8 +301,14 @@ impl std::error::Error for BeingReplaced {}
 /// Shows a failed open: the temporary replace refusal is a warning (it passes by itself),
 /// anything else an error.
 pub fn report_open_error(app: &mut App, e: &anyhow::Error) {
-    // The text names a file of the server in a remote window (SEC-R10).
-    let text = if app.is_remote() {
+    let place = app.window_place();
+    report_open_error_at(app, place, e);
+}
+
+/// [`report_open_error`] of a file of `place`.
+pub fn report_open_error_at(app: &mut App, place: PlaceId, e: &anyhow::Error) {
+    // The text names a file of a server (SEC-R10).
+    let text = if !place.is_local() || app.is_remote() {
         crate::ui::safe_text::sanitize(&e.to_string())
     } else {
         e.to_string()
@@ -405,12 +424,15 @@ impl Preview {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct SearchPanel {
     pub visible: bool,
     /// FR-31: the search and its replace are limited to this folder (canonical path, inside
     /// a workspace root); `None` is the whole workspace.
     pub folder: Option<PathBuf>,
+    /// The place of `folder` and of the shown results: fixed when the scope is chosen or the
+    /// search starts (the active place then), never re-resolved from the focus afterwards.
+    pub place: PlaceId,
     pub replace_mode: bool,
     pub field: Field,
     pub input: LineInput,
@@ -433,12 +455,41 @@ pub struct SearchPanel {
     /// Selected row of the results list, and the first visible one.
     pub selected: usize,
     pub top: usize,
-    /// The file and char range of the result last opened from the list: that selection
-    /// does not seed the query (the user did not choose it).
-    pub opened: Option<(PathBuf, usize, usize)>,
+    /// The place, file and char range of the result last opened from the list: that
+    /// selection does not seed the query (the user did not choose it).
+    pub opened: Option<(PlaceId, PathBuf, usize, usize)>,
     /// Panel and list areas in the last frame.
     pub area: Rect,
     pub list_area: Rect,
+}
+
+impl Default for SearchPanel {
+    fn default() -> SearchPanel {
+        SearchPanel {
+            visible: false,
+            folder: None,
+            place: PlaceId::LOCAL,
+            replace_mode: false,
+            field: Field::default(),
+            input: LineInput::default(),
+            replace: LineInput::default(),
+            query: None,
+            groups: Vec::new(),
+            index: HashMap::new(),
+            total: 0,
+            status: Status::default(),
+            errors: Vec::new(),
+            run: None,
+            preview_pending: false,
+            preview: None,
+            hold: None,
+            selected: 0,
+            top: 0,
+            opened: None,
+            area: Rect::default(),
+            list_area: Rect::default(),
+        }
+    }
 }
 
 impl SearchPanel {
@@ -532,6 +583,12 @@ fn cancel_running(app: &mut App) {
 /// Shows the results of `rx` from now on; the previous search is cancelled and whatever it
 /// still sends is never read.
 pub fn attach(app: &mut App, rx: Receiver<SearchMsg>, cancel: Arc<AtomicBool>) {
+    let place = app.window_place();
+    attach_at(app, place, rx, cancel);
+}
+
+/// [`attach`] of a walk on `place`: the results it sends are files of that place.
+pub fn attach_at(app: &mut App, place: PlaceId, rx: Receiver<SearchMsg>, cancel: Arc<AtomicBool>) {
     cancel_running(app);
     drop_preview(app);
     let s = &mut app.search;
@@ -542,20 +599,68 @@ pub fn attach(app: &mut App, rx: Receiver<SearchMsg>, cancel: Arc<AtomicBool>) {
     s.selected = 0;
     s.top = 0;
     s.status = Status::Running;
-    s.run = Some(Running { cancel, rx });
+    s.place = place;
+    s.run = Some(Running { cancel, rx, place });
     app.dirty = true;
 }
 
-/// Starts a search for the panel's query off the UI thread (cancelling the running one).
-/// Not while a replace runs: its results are still coming in.
+/// The place a search starts on, decided by code (plan ssh-ws §1, USER-13): a folder
+/// scope's own place, else the active place. The old single-place remote window searches
+/// its own place whatever has the focus, as before (B5; S10a drops that branch).
+fn scope_place(app: &App) -> PlaceId {
+    if app.is_remote() {
+        return app.window_place();
+    }
+    if app.search.folder.is_some() {
+        return app.search.place;
+    }
+    app.active_place()
+}
+
+/// The connection that walks `place`'s folders: the old window's link for its own place
+/// (as before), another SSH place's while it is live; `None` for LOCAL or a place that is
+/// not connected.
+fn remote_of(app: &App, place: PlaceId) -> Option<vr_remote::remote::Remote> {
+    if place.is_local() {
+        return None;
+    }
+    if place == app.window_place() {
+        return app.remote().cloned();
+    }
+    app.places
+        .ssh(place)
+        .and_then(|s| s.live())
+        .map(|l| l.remote.clone())
+}
+
+/// The validated target `place` is shown by (SEC-S8), made visible; `None` for LOCAL.
+pub fn place_target(app: &App, place: PlaceId) -> Option<String> {
+    if place.is_local() {
+        return None;
+    }
+    let target = app
+        .places
+        .ssh(place)
+        .map_or(crate::places::NO_TARGET, |s| s.target.as_str());
+    Some(crate::ui::safe_text::sanitize(target))
+}
+
+/// Starts a search for the panel's query off the UI thread (cancelling the running one), on
+/// the place of [`scope_place`]. Not while a replace runs: its results are still coming in.
 pub fn start(app: &mut App) {
+    let place = scope_place(app);
+    start_at(app, place);
+}
+
+/// [`start`] on `place`: its folders are the scope, and every result is a file of it.
+fn start_at(app: &mut App, place: PlaceId) {
     // A preview asked for earlier is for another search; `request_preview` asks again.
     app.search.preview_pending = false;
     if app.search.preview.as_ref().is_some_and(Preview::applying) {
         app.info(app.t("search.replace_running"));
         return;
     }
-    if !scope_ok(app) {
+    if !scope_ok(app, place) {
         return;
     }
     let q = app.search.query();
@@ -587,21 +692,24 @@ pub fn start(app: &mut App) {
     }
     let (tx, rx) = mpsc::channel();
     let cancel = Arc::new(AtomicBool::new(false));
+    let roots = scope_roots(app, place);
     // Detached: the walk ends when it is done, cancelled or its receiver is dropped.
     // Every root, one after the other: results come grouped by root, then by file.
-    // In a remote window the server walks (its own caps and hardening); the client mirrors them.
-    if let Some(remote) = app.remote() {
-        remote.search(&scope_roots(app), &q, cancel.clone(), tx);
+    // An SSH place's server walks (its own caps and hardening); the client mirrors them.
+    if place.is_local() {
+        // place: guarded (only LOCAL walks this disk; a server place searches on its server)
+        drop(vr_search::search_roots(&roots, &q, cancel.clone(), tx));
+    } else if let Some(remote) = remote_of(app, place) {
+        remote.search(&roots, &q, cancel.clone(), tx);
     } else {
-        // place: guarded (a remote window searches on the server)
-        drop(vr_search::search_roots(
-            &scope_roots(app),
-            &q,
-            cancel.clone(),
-            tx,
-        ));
+        // Never the local disk in its place: nothing is searched.
+        clear_results(app);
+        app.search.place = place;
+        let target = place_target(app, place).unwrap_or_default();
+        app.warn(app.tf("search.not_connected", &[("target", &target)]));
+        return;
     }
-    attach(app, rx, cancel);
+    attach_at(app, place, rx, cancel);
     app.search.query = Some(q);
 }
 
@@ -613,11 +721,26 @@ pub fn roots_changed(app: &mut App) {
     if app.search.preview.as_ref().is_some_and(Preview::applying) {
         return;
     }
+    // The window's own folders changed: results of another place stay as they are.
+    let place = shown_place(app);
+    if place != app.window_place() {
+        return;
+    }
     // A folder scope whose root was removed ends with it.
-    scope_ok(app);
+    scope_ok(app, place);
     let shown = app.search.query.clone();
     if shown.is_some() && shown == Some(app.search.query()) {
-        start(app);
+        start_at(app, place);
+    }
+}
+
+/// The place of the folder scope and of the shown results ([`SearchPanel::place`]); the old
+/// single-place remote window's own place there, as before (B5).
+fn shown_place(app: &App) -> PlaceId {
+    if app.is_remote() {
+        app.window_place()
+    } else {
+        app.search.place
     }
 }
 
@@ -651,36 +774,44 @@ fn clear_results(app: &mut App) {
     app.dirty = true;
 }
 
-/// True when `folder` resolves (links followed) inside a current workspace root; the only
-/// folders a scope may name, so a replace can never write outside the workspace.
+/// True when `folder` resolves (links followed) inside a current root of the window's own
+/// folders (the explorer's tree); see [`in_workspace_at`].
 pub(crate) fn in_workspace(app: &App, folder: &Path) -> bool {
+    in_workspace_at(app, app.window_place(), folder)
+}
+
+/// True when `folder` of `place` lies inside a current root of that place; the only folders
+/// a scope may name, so a replace can never write outside the workspace.
+pub(crate) fn in_workspace_at(app: &App, place: PlaceId, folder: &Path) -> bool {
+    let Some(ws) = crate::place_jobs::workspace_of(app, place) else {
+        return false;
+    };
     // A server folder is not on this disk: only the lexical check applies (the server confines the walk).
-    if app.is_remote() {
-        return app.workspace.paths().iter().any(|r| folder.starts_with(r))
+    if !place.is_local() {
+        return ws.paths().iter().any(|r| folder.starts_with(r))
             && !folder
                 .components()
                 .any(|c| matches!(c, std::path::Component::ParentDir));
     }
-    // place: guarded (a remote window returned above)
+    // place: guarded (a server place returned above)
     let Ok(canon) = folder.canonicalize() else {
         return false;
     };
-    app.workspace
-        .paths()
+    ws.paths()
         .iter()
-        // place: guarded (a remote window returned above)
+        // place: guarded (a server place returned above)
         .filter_map(|r| r.canonicalize().ok())
         .any(|r| canon.starts_with(r))
 }
 
-/// Re-checks the folder scope each time it is used (search, preview, confirm): one that is
-/// no longer inside the workspace ends with a notice, and false says nothing may run on it.
-/// While a replace writes, its already confirmed files stay as they are.
-fn scope_ok(app: &mut App) -> bool {
+/// Re-checks the folder scope of `place` each time it is used (search, preview, confirm): one
+/// that is no longer inside the workspace ends with a notice, and false says nothing may run
+/// on it. While a replace writes, its already confirmed files stay as they are.
+fn scope_ok(app: &mut App, place: PlaceId) -> bool {
     let Some(f) = app.search.folder.clone() else {
         return true;
     };
-    if in_workspace(app, &f) {
+    if in_workspace_at(app, place, &f) {
         return true;
     }
     if !replacing(app) {
@@ -691,39 +822,59 @@ fn scope_ok(app: &mut App) -> bool {
     false
 }
 
-/// The folders a search / replace preview walks: the chosen folder, else every root. The
-/// replace planner confines each file to these, so a folder scope can never write outside it.
-fn scope_roots(app: &App) -> Vec<PathBuf> {
+/// The folders a search / replace preview walks on `place`: the chosen folder, else every
+/// root of that place. The replace planner confines each file to these, so a folder scope
+/// can never write outside it.
+fn scope_roots(app: &App, place: PlaceId) -> Vec<PathBuf> {
     match &app.search.folder {
         Some(f) => vec![f.clone()],
-        None => app.workspace.paths(),
+        None => crate::place_jobs::workspace_of(app, place)
+            .map(crate::workspace::Workspace::paths)
+            .unwrap_or_default(),
     }
 }
 
-/// Sets (or ends) the folder scope. A change drops results and preview, which were for the
-/// old scope, so the next search starts clean. Not while a replace writes files.
+/// Sets (or ends) the folder scope on the window's own folders; see [`set_scope`].
 pub(crate) fn set_folder(app: &mut App, folder: Option<PathBuf>) {
-    if app.search.folder == folder || replacing(app) {
+    let place = app.window_place();
+    set_scope(app, place, folder);
+}
+
+/// Sets (or ends) the folder scope, `folder` being a folder of `place`. A change drops
+/// results and preview, which were for the old scope, so the next search starts clean. Not
+/// while a replace writes files.
+fn set_scope(app: &mut App, place: PlaceId, folder: Option<PathBuf>) {
+    let same = app.search.folder == folder && (folder.is_none() || app.search.place == place);
+    if same || replacing(app) {
         return;
+    }
+    if folder.is_some() {
+        app.search.place = place;
     }
     app.search.folder = folder;
     clear_results(app);
 }
 
-/// FR-31 (D328): opens the find box in Project scope limited to `folder`, with the keys in
-/// the query field; `replace` shows the replace row.
+/// FR-31 (D328): opens the find box in Project scope limited to `folder` of the window's own
+/// folders (the explorer's tree), with the keys in the query field; `replace` shows the
+/// replace row.
 pub fn open_folder(app: &mut App, folder: &Path, replace: bool) {
-    open_scope(app, Some(folder.to_path_buf()), replace);
+    let place = app.window_place();
+    open_scope(app, Some((place, folder.to_path_buf())), replace);
 }
 
-/// The find box in Project scope over `folder` (every folder when `None`), with the keys in the
-/// query field; a kept query is searched again in that scope. Not while a replace writes.
-fn open_scope(app: &mut App, folder: Option<PathBuf>, replace: bool) {
+/// The find box in Project scope over `folder` of its place (every folder of the active place
+/// when `None`), with the keys in the query field; a kept query is searched again in that
+/// scope. Not while a replace writes.
+fn open_scope(app: &mut App, folder: Option<(PlaceId, PathBuf)>, replace: bool) {
     if replacing(app) {
         app.info(app.t("search.replace_running"));
         return;
     }
-    set_folder(app, folder);
+    match folder {
+        Some((place, f)) => set_scope(app, place, Some(f)),
+        None => set_folder(app, None),
+    }
     super::find::open_project(app, replace);
     // The keys go to the search field even when an earlier query is kept (AC-R1).
     if !replacing(app) {
@@ -738,7 +889,12 @@ fn open_scope(app: &mut App, folder: Option<PathBuf>, replace: bool) {
 /// `max` cells; `None` for the whole workspace.
 pub fn folder_label(app: &App, max: usize) -> Option<String> {
     let f = app.search.folder.as_ref()?;
-    let mut shown = app.display_path(f);
+    let mut shown = crate::place_jobs::workspace_of(app, shown_place(app))
+        .map_or_else(|| f.display().to_string(), |ws| ws.display_path(f));
+    if !shown_place(app).is_local() {
+        // A server's folder names are written by whoever owns it (SEC-R10).
+        shown = crate::ui::safe_text::sanitize(&shown);
+    }
     if shown.is_empty() {
         // The only root itself: its folder name.
         shown = f
@@ -788,9 +944,13 @@ pub fn drain(app: &mut App) {
     }
     let mut done = false;
     let mut warnings = Vec::new();
-    let remote = app.is_remote();
+    // Each result is a file of the place the walk runs on, whatever has the focus now.
+    let place = run.place;
+    let remote = !place.is_local();
     let lang = app.lang();
-    let ws = &app.workspace;
+    let ws = crate::place_jobs::workspace_of(app, place)
+        .cloned()
+        .unwrap_or_else(|| crate::workspace::Workspace::empty_in(place));
     let s = &mut app.search;
     for m in msgs {
         match m {
@@ -811,6 +971,7 @@ pub fn drain(app: &mut App) {
                                 matches: Vec::new(),
                                 widths: Vec::new(),
                                 root,
+                                place,
                             });
                             s.index.insert(pm.path.clone(), s.groups.len() - 1);
                             s.groups.len() - 1
@@ -880,8 +1041,11 @@ fn selection_seed(app: &App) -> Option<String> {
     if r.is_empty() || r.to() - r.from() > 1000 {
         return None;
     }
-    // The result the box opened is selected: the box's query found it, so it stays.
-    if let (Some((path, from, to)), Some(p)) = (&app.search.opened, &doc.path)
+    // The result the box opened is selected: the box's query found it, so it stays. The same
+    // path of another place is another file.
+    let place = super::file::doc_place(app, app.active);
+    if let (Some((at, path, from, to)), Some(p)) = (&app.search.opened, &doc.path)
+        && *at == place
         && path == p
         && (*from, *to) == (r.from(), r.to())
     {
@@ -894,10 +1058,13 @@ fn selection_seed(app: &App) -> Option<String> {
 /// Shows the project scope of the find box (`find::open_project`) and gives it the keys. A
 /// selection in the editor becomes the query, typed so that it searches literally.
 pub(crate) fn show(app: &mut App, replace: bool) {
-    // A remote window replaces in no files yet (SEC-R8): the row is refused with its notice, and
-    // never left on from before.
-    let replace = replace && app.place_allows(crate::place_table::REPLACE_FILES);
-    if app.is_remote() {
+    // A remote window replaces in no files yet (SEC-R8), nor does a search on a server place
+    // (SEC-S2): the row is refused with its notice, and never left on from before.
+    let place = scope_place(app);
+    let replace = replace
+        && app.place_allows(crate::place_table::REPLACE_FILES)
+        && replace_allowed(app, place);
+    if !place.is_local() {
         app.search.replace_mode = false;
     }
     // A running replace is shown as it is: its fields stay what it was confirmed with.
@@ -944,16 +1111,34 @@ fn replace_workspace_folder(app: &mut App, _: CmdArgs) -> CmdResult {
     Ok(())
 }
 
-/// The active workspace folder (D22): the root of the active file, else the root of the
-/// explorer's selected row; `None` when neither is in a root (the scope is then every folder).
-pub(crate) fn active_workspace_folder(app: &App) -> Option<PathBuf> {
+/// Replace in Project writes this disk only (vr-search's planner and writer, LOCAL paths):
+/// results of a server place are opened, never replaced (SEC-S2), refused with one notice.
+fn replace_allowed(app: &mut App, place: PlaceId) -> bool {
+    if place.is_local() {
+        return true;
+    }
+    let target = place_target(app, place).unwrap_or_default();
+    app.warn(app.tf("search.replace_local_only", &[("target", &target)]));
+    false
+}
+
+/// The active workspace folder (D22) with its place: the root of the active file in its
+/// document's place, else the root of the explorer's selected row in the explorer's own
+/// folders; `None` when neither is in a root (the scope is then every folder).
+pub(crate) fn active_workspace_folder(app: &App) -> Option<(PlaceId, PathBuf)> {
+    let root_in = |place: PlaceId, p: &Path| {
+        crate::place_jobs::workspace_of(app, place)?
+            .root_of(p)
+            .map(|r| (place, r.path.clone()))
+    };
     let file = app.active_doc().and_then(|d| d.path.as_deref());
-    file.and_then(|p| app.workspace.root_of(p))
+    file.and_then(|p| root_in(super::file::doc_place(app, app.active), p))
         .or_else(|| {
             let row = app.explorer.current()?;
-            app.workspace.root_of(&row.path)
+            // Every row of the explorer is a folder of the window's own place until S3's
+            // sections; then a row of another section is no folder of the window's.
+            root_in(app.window_place(), &row.path)
         })
-        .map(|r| r.path.clone())
 }
 
 /// ctrl+shift+f / ctrl+shift+r (AC-14, D44): the find box in Project scope limited to the active
@@ -973,16 +1158,25 @@ fn open_workspace_folder(app: &mut App, replace: bool) {
 /// Opens the file of match `mi` of group `gi` and selects the match (file:line:col); false
 /// when nothing was opened.
 fn open_match(app: &mut App, gi: usize, mi: usize) -> bool {
-    let Some((m, width)) = app.search.groups.get(gi).and_then(|g| {
+    let Some((place, m, width)) = app.search.groups.get(gi).and_then(|g| {
         let m = g.matches.get(mi)?;
         let real = g.widths.get(mi).copied();
         let width = real.unwrap_or(m.match_range.1.saturating_sub(m.match_range.0));
-        Some((m.clone(), width))
+        Some((g.place, m.clone(), width))
     }) else {
         return false;
     };
-    if let Err(e) = app.open_path(&m.path) {
-        report_open_error(app, &e);
+    match open_result(app, place, &m.path) {
+        Err(e) => {
+            report_open_error_at(app, place, &e);
+            return false;
+        }
+        // The server's answer is on its way: its tab comes then, without a selection.
+        Ok(false) => return true,
+        Ok(true) => {}
+    }
+    // Only the result's own tab is touched: never another place's tab of the same path.
+    if tab_of(app, place, &m.path) != Some(app.active) {
         return false;
     }
     if let Some(doc) = app.active_doc_mut() {
@@ -995,10 +1189,54 @@ fn open_match(app: &mut App, gi: usize, mi: usize) -> bool {
         let from = (rope.line_to_char(line) + m.col.saturating_sub(1)).min(end);
         let to = (from + width).min(end);
         doc.buffer.set_selection(Selection::single(from, to));
-        app.search.opened = doc.path.clone().map(|p| (p, from, to));
+        app.search.opened = doc.path.clone().map(|p| (place, p, from, to));
     }
     app.cursor_moved();
     true
+}
+
+/// The tab of `place`'s file `path`; a tab of another place on the same path is another file.
+fn tab_of(app: &App, place: PlaceId, path: &Path) -> Option<usize> {
+    (0..app.docs.len()).find(|&i| {
+        app.docs[i].path.as_deref() == Some(path) && super::file::doc_place(app, i) == place
+    })
+}
+
+/// Opens result file `path` in a tab of `place`, the place the search walked, never the
+/// focused one (SEC-S2, AC-S2). `Ok(true)` once that tab is active, `Ok(false)` while a
+/// server's answer is on its way (the tab comes then).
+fn open_result(app: &mut App, place: PlaceId, path: &Path) -> anyhow::Result<bool> {
+    // `App::open_path` takes the first tab on the path, of any place: used only when that
+    // tab, if any, is this place's (it keeps the replace gate and the recent list).
+    let first = app
+        .docs
+        .iter()
+        .position(|d| d.path.as_deref() == Some(path));
+    let own_first = first.is_none_or(|i| super::file::doc_place(app, i) == place);
+    if place.is_local() && !app.is_remote() && own_first {
+        app.open_path(path)?;
+        return Ok(true);
+    }
+    if let Some(i) = tab_of(app, place, path) {
+        app.set_active(i);
+        return Ok(true);
+    }
+    // A running project replace never writes a local file a tab opens on.
+    let claim = if place.is_local() {
+        before_tab_opens(app, path).map_err(|m| anyhow::Error::new(BeingReplaced(m)))?
+    } else {
+        None
+    };
+    match crate::place_jobs::open_at(app, place, path.to_path_buf(), false) {
+        Some(Ok(())) => Ok(true),
+        Some(Err(msg)) => {
+            if let Some((gate, c)) = claim {
+                gate.open_failed(&c);
+            }
+            Err(anyhow::Error::msg(msg))
+        }
+        None => Ok(false),
+    }
 }
 
 /// Enter on a result row: opens it (a file or root row opens its first match) and gives the
@@ -1072,12 +1310,14 @@ fn canon(p: &Path) -> PathBuf {
     std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
 }
 
-/// Open tabs by the canonical path of their file: a tab opened through a link is the
-/// same file as the search result of its target.
+/// Open tabs of this machine's files by the canonical path of their file: a tab opened
+/// through a link is the same file as the search result of its target. A server tab of the
+/// same path is another file: never a target of a (local) replace, nor resolved on this disk.
 fn open_tabs(app: &App) -> HashMap<PathBuf, usize> {
     app.docs
         .iter()
         .enumerate()
+        .filter(|&(i, _)| super::file::doc_place(app, i).is_local())
         .filter_map(|(i, d)| d.path.as_deref().map(|p| (canon(p), i)))
         .collect()
 }
@@ -1162,8 +1402,13 @@ fn proceed(cancel: &AtomicBool, hold: Option<&AtomicUsize>) -> bool {
 /// preview starts) to the UI thread, which previews their buffers, and runs
 /// `vr_search::plan_replace` on the others, batch by batch.
 fn build_preview(app: &mut App) {
-    // The plan reads local files (SEC-R8): refused here too, not only by the command guard.
-    if !app.place_allows(crate::place_table::REPLACE_FILES) || !scope_ok(app) {
+    // The plan reads local files (SEC-R8): refused here too, not only by the command guard,
+    // and for results of a server place (SEC-S2).
+    let place = shown_place(app);
+    if !app.place_allows(crate::place_table::REPLACE_FILES)
+        || !replace_allowed(app, place)
+        || !scope_ok(app, place)
+    {
         return;
     }
     let Some(q) = app.search.query.clone() else {
@@ -1176,7 +1421,14 @@ fn build_preview(app: &mut App) {
     drop_preview(app);
     let replacement = app.search.replace.text().to_string();
     let tabs: HashSet<PathBuf> = open_tabs(app).into_keys().collect();
-    let paths: Vec<PathBuf> = app.search.groups.iter().map(|g| g.path.clone()).collect();
+    // Only this machine's files are planned, whatever else the list holds.
+    let paths: Vec<PathBuf> = app
+        .search
+        .groups
+        .iter()
+        .filter(|g| g.place.is_local())
+        .map(|g| g.path.clone())
+        .collect();
     let files = paths
         .iter()
         .map(|p| PreviewFile {
@@ -1193,7 +1445,7 @@ fn build_preview(app: &mut App) {
     let (tx, rx) = mpsc::channel();
     let cancel = Arc::new(AtomicBool::new(false));
     let job = Job::new(JobKind::Preview, paths.len(), cancel.clone(), rx);
-    let (roots, hold) = (scope_roots(app), app.search.hold.clone());
+    let (roots, hold) = (scope_roots(app, place), app.search.hold.clone());
     let (wq, wr) = (q.clone(), replacement.clone());
     // Never joined: it writes nothing, and stops at the next batch once cancelled or once
     // the receiver is gone; exit does not wait for it.
@@ -1455,6 +1707,11 @@ fn moved_path(p: &Path, from: &Path, to: &Path) -> Option<PathBuf> {
 /// is dropped (with a notice) rather than confirmed for files that moved. A running replace
 /// keeps its preview: its worker reports a moved file as not found.
 pub fn paths_moved(app: &mut App, from: &Path, to: &Path) {
+    // The explorer moves files of the window's own folders: results of another place are
+    // other files, even on the same paths.
+    if shown_place(app) != app.window_place() {
+        return;
+    }
     let s = &mut app.search;
     if let Some(n) = s.folder.as_ref().and_then(|f| moved_path(f, from, to)) {
         s.folder = Some(n);
@@ -1575,8 +1832,13 @@ fn ask_confirm(app: &mut App) {
 /// thread, never one that is open in a tab: at the confirm, or opened since ([`ReplaceGate`]).
 /// Each file's result shows in the preview.
 pub fn apply(app: &mut App) {
-    // The writes go to local files (SEC-R8): refused here too, not only by the command guard.
-    if !app.place_allows(crate::place_table::REPLACE_FILES) || !scope_ok(app) {
+    // The writes go to local files (SEC-R8): refused here too, not only by the command guard,
+    // and for results of a server place (SEC-S2).
+    let place = shown_place(app);
+    if !app.place_allows(crate::place_table::REPLACE_FILES)
+        || !replace_allowed(app, place)
+        || !scope_ok(app, place)
+    {
         return;
     }
     let Some(mut p) = app.search.preview.take() else {
@@ -2014,13 +2276,16 @@ fn escape(app: &mut App) {
             let applied = p.applied;
             drop_preview(app);
             if applied {
-                start(app);
+                // Searched again on the place it replaced in, not on the focused one.
+                let place = shown_place(app);
+                start_at(app, place);
             }
             app.search.field = Field::Results;
         }
         None => {
             // AC-R11: Esc stops the server's walk; a closed box must not leave it running.
-            if app.is_remote() && app.search.running() {
+            let on_server = app.search.run.as_ref().is_some_and(|r| !r.place.is_local());
+            if on_server {
                 clear_results(app);
             }
             super::find::close_box(app);
@@ -2522,6 +2787,7 @@ mod refused_open_tests {
             }],
             widths: vec![3],
             root: None,
+            place: PlaceId::LOCAL,
         });
         app.search.visible = true;
         app.search.selected = 1;

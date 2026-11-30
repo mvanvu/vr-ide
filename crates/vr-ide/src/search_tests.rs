@@ -1482,3 +1482,208 @@ fn ctrl_r_in_the_search_panel_is_the_project_replace() {
         assert!(app.find.project(), "not the in-file replace");
     }
 }
+
+// ---- search per place (plan ssh-ws S7) ------------------------------------------------------
+
+/// A tab on `path` whose document is a file of `place` (another place's tab of the same
+/// path string), made active with the editor focused.
+fn place_tab(app: &mut App, place: vr_core::place::PlaceId, path: &Path) -> usize {
+    let doc = vr_core::Document::open(path, u64::MAX).unwrap();
+    app.docs.push(doc);
+    app.views.push(crate::app::View {
+        follow_cursor: true,
+        place,
+        ..Default::default()
+    });
+    let i = app.docs.len() - 1;
+    app.set_active(i);
+    app.focus = Focus::Editor;
+    i
+}
+
+/// AC-S2 / SEC-S2: a search walks the place that is active when it starts and its rows keep
+/// that place (`At`); opening a row after the focus moved to a tab of another place on the
+/// same path opens a tab of the row's place and leaves the other place's tab as it was.
+/// With that other place active, a new search scopes to it (not connected here: nothing is
+/// walked, and the local files are not searched in its place).
+#[test]
+fn result_opens_in_its_place_after_focus_change() {
+    use vr_core::place::{At, PlaceId};
+    let (_d, mut app) = project(&[("f.txt", "one\ntwo needle\n")]);
+    let ssh = app.places.test_add("bob@devbox");
+    assert_eq!(app.active_place(), PlaceId::LOCAL);
+    search_for(&mut app, "needle");
+    assert_eq!(app.search.groups.len(), 1, "{}", notices(&app));
+    let path = app.search.groups[0].path.clone();
+    assert_eq!(
+        app.search.groups[0].at(),
+        At::new(PlaceId::LOCAL, path.clone())
+    );
+
+    // The focus moves to the SSH place's tab of the same path.
+    let s = place_tab(&mut app, ssh, &path);
+    assert_eq!(app.active_place(), ssh);
+    crate::app_tests::run(&mut app, "search.next_result");
+    let l = app.active;
+    assert_ne!(l, s, "the SSH tab of the same path is another file");
+    assert_eq!(app.views[l].place, PlaceId::LOCAL);
+    assert_eq!(app.docs.len(), 2);
+    let r = app.active_doc().unwrap().buffer.selection().primary();
+    assert_eq!(
+        (r.from(), r.to()),
+        (4 + 4, 4 + 4 + 6),
+        "the match is selected"
+    );
+    let other = app.docs[s].buffer.selection().primary();
+    assert_eq!(
+        (other.from(), other.to()),
+        (0, 0),
+        "the SSH tab is untouched"
+    );
+    // Again from the SSH tab: the row's place's tab, never the focused one.
+    app.set_active(s);
+    crate::app_tests::run(&mut app, "search.next_result");
+    assert_eq!((app.active, app.docs.len()), (l, 2));
+
+    // A search started with the SSH place active is that place's: not connected, so nothing
+    // is walked and the local file of the same path is no result.
+    app.set_active(s);
+    app.focus = Focus::Editor;
+    crate::app_tests::run(&mut app, "search.project");
+    app.search.input.set("two needle");
+    app.handle_key(key(KeyCode::Enter));
+    wait_search(&mut app);
+    assert_eq!(app.search.place, ssh);
+    assert!(app.search.groups.is_empty(), "the local disk was searched");
+    assert!(
+        notices(&app).contains("bob@devbox is not connected"),
+        "{}",
+        notices(&app)
+    );
+}
+
+/// The rows of an SSH place's results carry its target; LOCAL rows carry none.
+#[test]
+fn search_rows_are_labelled_by_their_place() {
+    let (d, mut app) = project(&[("f.txt", "needle\n")]);
+    let root = d.path().canonicalize().unwrap();
+    let ssh = app.places.test_add("bob@devbox");
+    let feed = |app: &mut App, place| {
+        let (tx, rx) = mpsc::channel();
+        search::attach_at(app, place, rx, Arc::new(AtomicBool::new(false)));
+        tx.send(SearchMsg::Batch(vec![pm(&root, "f.txt", 1, "needle")]))
+            .unwrap();
+        tx.send(SearchMsg::Done {
+            files: 1,
+            matches: 1,
+            elapsed: Duration::ZERO,
+        })
+        .unwrap();
+        app.search.visible = true;
+        app.drain_search();
+    };
+    crate::app_tests::run(&mut app, "search.project");
+    feed(&mut app, ssh);
+    assert_eq!(app.search.groups[0].place, ssh);
+    let t = draw(&mut app, 100, 30);
+    let shown = panel_text(&app, &t);
+    assert!(shown.contains("bob@devbox: f.txt"), "{shown}");
+    feed(&mut app, vr_core::place::PlaceId::LOCAL);
+    let t = draw(&mut app, 100, 30);
+    let shown = panel_text(&app, &t);
+    assert!(
+        shown.contains("f.txt") && !shown.contains("bob@devbox"),
+        "{shown}"
+    );
+}
+
+/// SEC-S2: Replace in Project writes this disk only, so results of an SSH place are never
+/// planned or replaced (one notice), and the replace row stays shut while it is active.
+#[test]
+fn replace_refused_for_results_of_an_ssh_place() {
+    let (d, mut app) = project(&[("f.txt", "needle\n")]);
+    let root = d.path().canonicalize().unwrap();
+    let ssh = app.places.test_add("bob@devbox");
+    crate::app_tests::run(&mut app, "search.project");
+    app.search.input.set("needle");
+    let (tx, rx) = mpsc::channel();
+    search::attach_at(&mut app, ssh, rx, Arc::new(AtomicBool::new(false)));
+    app.search.query = Some(app.search.query());
+    tx.send(SearchMsg::Batch(vec![pm(&root, "f.txt", 1, "needle")]))
+        .unwrap();
+    tx.send(SearchMsg::Done {
+        files: 1,
+        matches: 1,
+        elapsed: Duration::ZERO,
+    })
+    .unwrap();
+    app.drain_search();
+    app.search.replace_mode = true;
+    app.search.replace.set("x");
+    app.search.field = Field::Replace;
+    app.focus = Focus::Search;
+    app.handle_key(key(KeyCode::Enter));
+    assert!(
+        app.search.preview.is_none(),
+        "no preview of a server's files"
+    );
+    assert!(
+        notices(&app).contains("files of bob@devbox cannot be replaced"),
+        "{}",
+        notices(&app)
+    );
+    search::apply(&mut app);
+    assert_eq!(read(&d, "f.txt"), "needle\n");
+
+    // With the SSH place active, the replace row does not open.
+    app.search.replace_mode = false;
+    place_tab(&mut app, ssh, &root.join("f.txt"));
+    crate::app_tests::run(&mut app, "search.replace_project");
+    assert!(!app.search.replace_mode);
+}
+
+/// SEC-S2: a local replace never takes an SSH place's tab of the same path for the result's
+/// buffer: the local file is written on disk and the server tab keeps its text.
+#[test]
+fn replace_never_changes_another_places_tab_of_the_same_path() {
+    use vr_core::place::PlaceId;
+    let (d, mut app) = project(&[("f.txt", "needle\n"), ("g.txt", "other\n")]);
+    let root = d.path().canonicalize().unwrap();
+    let ssh = app.places.test_add("bob@devbox");
+    let s = place_tab(&mut app, ssh, &root.join("f.txt"));
+    place_tab(&mut app, PlaceId::LOCAL, &root.join("g.txt"));
+    assert_eq!(app.active_place(), PlaceId::LOCAL);
+    preview(&mut app, "needle", "pin");
+    let i = preview_index(&app, "f.txt");
+    let target = &app.search.preview.as_ref().unwrap().files[i].target;
+    assert!(!matches!(target, Target::Buffer { .. }), "{target:?}");
+    confirm(&mut app);
+    assert_eq!(result(&app, "f.txt"), Some(Ok(1)), "{}", notices(&app));
+    assert_eq!(read(&d, "f.txt"), "pin\n");
+    assert_eq!(app.docs[s].buffer.text().to_string(), "needle\n");
+    assert!(!app.docs[s].is_modified());
+}
+
+/// Search in the active workspace folder takes the folder of the active file in that file's
+/// place: the same root path on a server and on this machine are two scopes.
+#[test]
+fn workspace_folder_scope_is_the_active_files_place() {
+    use vr_core::place::PlaceId;
+    let (d, mut app) = project(&[("f.txt", "needle\n")]);
+    let root = d.path().canonicalize().unwrap();
+    let ssh = app.places.test_add("bob@devbox");
+    // The server has a folder of the same path string.
+    let server = app.places.ssh_mut(ssh).unwrap();
+    server.ws.add_checked(root.clone()).unwrap();
+    place_tab(&mut app, ssh, &root.join("f.txt"));
+    assert_eq!(
+        search::active_workspace_folder(&app),
+        Some((ssh, root.clone()))
+    );
+    let l = place_tab(&mut app, PlaceId::LOCAL, &root.join("f.txt"));
+    assert_eq!(app.active, l);
+    assert_eq!(
+        search::active_workspace_folder(&app),
+        Some((PlaceId::LOCAL, root.clone()))
+    );
+}

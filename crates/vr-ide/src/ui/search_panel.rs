@@ -3,9 +3,12 @@
 //! checkbox, changed lines and result. The box's fields, status and errors are drawn by
 //! `ui::find_bar`.
 
+use std::collections::HashMap;
+
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
+use vr_core::place::PlaceId;
 
 use crate::app::App;
 use crate::commands::search::{Field, Preview, PreviewRow, Row, SearchPanel, Target};
@@ -14,7 +17,17 @@ use crate::theme::Theme;
 /// Draws the results (or the preview) in `list`; the selected row is highlighted while the
 /// list has the keys (Down or Tab from the fields).
 pub fn render_list(buf: &mut Buffer, list: Rect, app: &mut App, focused: bool, theme: &Theme) {
-    let root = app.workspace.clone();
+    // The results' place, not the focused one: its folders name the rows, and the rows of a
+    // server place carry its target.
+    let place = app.search.place;
+    let root = crate::place_jobs::workspace_of(app, place)
+        .cloned()
+        .unwrap_or_else(|| crate::workspace::Workspace::empty_in(place));
+    let mut tags = HashMap::new();
+    for g in &app.search.groups {
+        tags.entry(g.place)
+            .or_insert_with(|| place_tag(app, g.place));
+    }
     let lang = app.lang();
     let s = &mut app.search;
     let show_sel = s.field == Field::Results;
@@ -27,8 +40,26 @@ pub fn render_list(buf: &mut Buffer, list: Rect, app: &mut App, focused: bool, t
     if let Some(p) = &mut s.preview {
         render_preview(buf, list, p, &root, sel, theme, lang);
     } else {
-        render_results(buf, list, s, &root, sel, theme);
+        render_results(buf, list, s, &root, &tags, sel, theme);
     }
+}
+
+/// Cells a place tag takes at most, `:` included.
+const TAG_WIDTH: usize = 16;
+
+/// `<target>:` before the file rows of an SSH place's results: the validated target
+/// (SEC-S8), made visible and cut to [`TAG_WIDTH`] cells. None for LOCAL, and for the old
+/// single-place remote window's own place, whose rows are drawn as before (B5; from S10a
+/// every SSH place is tagged).
+fn place_tag(app: &App, place: PlaceId) -> Option<String> {
+    if place == app.window_place() {
+        return None;
+    }
+    let target = crate::commands::search::place_target(app, place)?;
+    Some(format!(
+        "{}:",
+        crate::ui::orch_board::truncate(&target, TAG_WIDTH - 1)
+    ))
 }
 
 /// Keeps `selected` within the `rows` visible from `top`.
@@ -69,6 +100,7 @@ fn render_results(
     list: Rect,
     s: &mut SearchPanel,
     root: &crate::workspace::Workspace,
+    tags: &HashMap<PlaceId, Option<String>>,
     sel: Option<Style>,
     theme: &Theme,
 ) {
@@ -95,9 +127,13 @@ fn render_results(
                 let count = g.matches.len().to_string();
                 let cw = count.len() as u16;
                 let text_end = end.saturating_sub(cw + 1).max(list.x);
+                let mut x = list.x;
+                if let Some(Some(tag)) = tags.get(&g.place) {
+                    x = put(buf, x, y, text_end, tag, base.patch(theme.dim)) + 1;
+                }
                 let x = put(
                     buf,
-                    list.x,
+                    x,
                     y,
                     text_end,
                     &name,
