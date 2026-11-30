@@ -240,6 +240,8 @@ pub struct App {
     pub terminal: commands::terminal::TerminalPanel,
     /// The AI panel (D7); no agent runs until the user starts one.
     pub ai: crate::ai::AiPanel,
+    /// Away mode (AW-1): global for this vr-ide, kept in the state folder.
+    pub away: crate::ai::away::Away,
     /// SSH sessions (FR-25): the recent targets and the session being started.
     pub ssh: commands::ssh::SshState,
     /// Branch and missing mark of each root for the welcome screen (W-2), read with the
@@ -375,6 +377,7 @@ impl App {
             config_dir: None,
             terminal,
             ai: crate::ai::AiPanel::new(settings_ai_width),
+            away: Default::default(),
             ssh: Default::default(),
             root_info: Vec::new(),
             root_files: Default::default(),

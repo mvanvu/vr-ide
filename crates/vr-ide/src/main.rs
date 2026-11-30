@@ -29,6 +29,10 @@ fn main() -> Result<()> {
     if let Some(report) = cli::ai_statusline(&args) {
         std::process::exit(vr_ide::ai::usage::run_helper(&report));
     }
+    // Away mode's PreToolUse hook (AW-1): the same place, nothing else is loaded.
+    if let Some(state) = cli::ai_away_hook(&args) {
+        std::process::exit(vr_ide::ai::away::run_hook(&state));
+    }
     // codex's notify program (SEC-32): the same place, the same rules.
     if let Some((report, payload)) = cli::ai_codex_notify(&args) {
         std::process::exit(vr_ide::ai::usage::run_codex_notify(&report, &payload));

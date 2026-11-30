@@ -83,6 +83,7 @@ already = "Interface language is already {name}"
 
 # Command titles (palette), by command name; kept equal to the title in the command table.
 [cmd]
+"ai.away" = "AI: Away Mode"
 "ai.changes" = "AI: Show Changes"
 "ai.close" = "AI: Close Session"
 "ai.grow" = "AI: Increase Panel Width"
@@ -1070,3 +1071,15 @@ no_usage = "No usage reported yet"
 viewer = "AI team: another vr-ide runs this repo's team; this leader works without the team tools"
 off = "AI team: the team tools are not running for this folder; this leader works without them"
 failed = "AI team: the team tools could not be set up ({error}); this leader works without them"
+
+# AW-1: away mode (own section; keep other tasks' keys out).
+[away]
+on = "Away mode on: AI sessions refuse permission prompts and questions instead of waiting for you"
+off = "Away mode off: {n} prompts were refused while you were away"
+off_restart = "Away mode off: {n} prompts were refused while you were away; {sessions} AI sessions started while away restart on their conversation when idle, without the away settings"
+restart_stuck = "Away mode is off but {session} still runs with the away settings (it shows work vr-ide does not know is finished); restart it yourself when it is done"
+restart_failed ="Away mode: {session} did not end; it still runs with the away settings (restart it yourself)"
+refused = "Away mode: {session} asked for permission; vr-ide refused it and told the agent to go on without that step"
+remote = "Away mode: AI sessions on the server get no vr-ide settings; only the prompts on their screen are refused"
+not_saved = "Away mode: the state could not be saved ({error})"
+status = "AWAY"

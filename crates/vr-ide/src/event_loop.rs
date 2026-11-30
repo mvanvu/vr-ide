@@ -304,6 +304,10 @@ pub fn background_pass(app: &mut App, now: Instant) {
     if crate::ai::login_path_notice(app) {
         app.dirty = true;
     }
+    // Away mode (AW-1): other windows' toggles, settings files, prompts refused on screen.
+    if crate::ai::away::tick(app, now) {
+        app.dirty = true;
+    }
     // A limit event moves a session to another account; a switch under way goes on (AC-6).
     if crate::ai::switch::tick(app, now) {
         app.dirty = true;

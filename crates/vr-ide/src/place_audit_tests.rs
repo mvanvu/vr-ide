@@ -94,6 +94,10 @@ const LOCAL_STATE: &[&str] = &[
     "ai/usage.rs",
     "ai/limits.rs",
     "ai/history.rs",
+    // Away mode (AW-1): its state file `<state>/ai-away` and the sessions' settings files under
+    // `<state>/ai-usage/`; a remote window has no state path (memory only, SEC-R19); runtime
+    // check: remote_ai_tests' strace spy sees nothing under the state folder.
+    "ai/away.rs",
     // Local AI change capture (D8): its store under `state_dir()/ai/` and the walk of a local
     // session's folder. Started only after `spawn`'s remote branch returned (R25: a server
     // session has no capture), refused as `ai.changes` / `ai.keep` / `ai.revert` (LocalOnly);

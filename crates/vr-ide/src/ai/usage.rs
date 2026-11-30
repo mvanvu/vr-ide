@@ -676,6 +676,49 @@ pub(crate) fn write_at(dir: &OwnedFd, name: &str, body: &[u8]) -> io::Result<()>
     res
 }
 
+/// The settings file of an open session, read and replaced in place by away mode (AW-1): `path`
+/// must be `<state>/ai-usage/<stem>.json` in the private folder and still a regular file (a
+/// closed session's file is never made again). `edit` gets its JSON and returns the new one, or
+/// `None` to leave it as it is. True when the file was written.
+pub(crate) fn rewrite_settings(
+    path: &Path,
+    edit: impl FnOnce(&Value) -> Option<Value>,
+) -> io::Result<bool> {
+    let refused = || io::Error::from(io::ErrorKind::PermissionDenied);
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(refused)?;
+    let stem = name.strip_suffix(SETTINGS_EXT).ok_or_else(refused)?;
+    let parent = path.parent().ok_or_else(refused)?;
+    if !path.is_absolute()
+        || !is_stem(stem)
+        || parent.file_name().and_then(|n| n.to_str()) != Some(DIR)
+    {
+        return Err(refused());
+    }
+    let dir = open_private_dir(parent)?;
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+    let fd = rustix::fs::openat(&dir, name, flags, Mode::empty())?;
+    if FileType::from_raw_mode(rustix::fs::fstat(&fd)?.st_mode) != FileType::RegularFile {
+        return Err(refused());
+    }
+    let mut bytes = Vec::new();
+    File::from(fd)
+        .take(MAX_STATUS as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_STATUS {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let current: Value =
+        serde_json::from_slice(&bytes).map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?;
+    let Some(next) = edit(&current) else {
+        return Ok(false);
+    };
+    write_at(&dir, name, next.to_string().as_bytes())?;
+    Ok(true)
+}
+
 /// Writes the report of a session whose settings file was there when the helper started; when
 /// the session closed meanwhile (its settings file is gone), the report is taken back so none
 /// outlives its session.

@@ -86,6 +86,7 @@ keys back with the panel shown).
 | `ai.start_team` | AI: Start Team | (palette, or `/team [@account]`; claude with the team built into vr-ide, `--plugin-dir` on a verified copy and `/vr-team:dev-team` as the first prompt of a new conversation) |
 | `team.board` | Team: Show Board | (palette; the read-only task board in the AI panel, local windows only; `esc` closes it) |
 | `team.agent` | Team: Show Agent | (palette; a worker's stream in the AI panel, local windows only; `esc` closes it) |
+| `ai.away` | AI: Away Mode | `ctrl+f10` (on / off; also from a focused AI session. While on, no AI session waits on you: vr-ide starts claude with `dontAsk` and a hook that refuses questions, and refuses any permission prompt or question still shown on screen with Esc, then tells the agent to go on without that step. Typing "treo máy" into an AI tab turns it on, "ngưng treo máy", "tôi quay lại" or "tôi ở máy" off; marks and case do not matter. The status bar shows `AWAY`; off says how many prompts were refused. See [commands.md](commands.md#away-mode)) |
 | `team.import_board` | Team: Import Board | `ctrl+f11` (imports the markdown boards of `.vr-team/workspace/` into their JSON even while rows are in progress; only the vr-ide that runs the repo's team, a second one on the repo refuses; refused in an SSH workspace; works from the Team board view too, not from a focused AI session) |
 
 On the right the panel takes the editor's full height under the tab bar and
@@ -132,9 +133,9 @@ under 60 columns wide the panel is shown at the bottom.
 
 ### `[ai]`
 
-A focused AI session receives every key except ten: `f1`, `f3` (`focus.editor`), `f6` (`ai.changes`), `f7` / `shift+f7`
+A focused AI session receives every key except eleven: `f1`, `f3` (`focus.editor`), `f6` (`ai.changes`), `f7` / `shift+f7`
 (`ai.next` / `ai.prev`), `f12` (`ai.toggle`), `ctrl+f12` (`ai.new`), `ctrl+f8` / `ctrl+f9`
-(`ai.grow` / `ai.shrink`: the panel's width) and ``ctrl+` `` (`terminal.toggle`; NUL follows the
+(`ai.grow` / `ai.shrink`: the panel's width), `ctrl+f10` (`ai.away`) and ``ctrl+` `` (`terminal.toggle`; NUL follows the
 `terminal_pass_nul` rule of terminals). `f5` / `shift+f5` and every `ctrl` letter reach the agent.
 There is no `ctrl+n` / `ctrl+w` here (unlike `[terminal]`): agents' prompt editors use `ctrl+w`
 (delete word) and other `ctrl` letters, so a session takes only F keys from the program. Add your
@@ -144,6 +145,7 @@ own keys to `[ai]` to take them from agents.
 |---|---|---|
 | `ai.grow` | AI: Increase Panel Width | `ctrl+f8` |
 | `ai.shrink` | AI: Decrease Panel Width | `ctrl+f9` |
+| `ai.away` | AI: Away Mode | `ctrl+f10` (the global key, repeated here) |
 
 The AI panel is a column right of the editor from the top row to the notices, one tab per agent
 session (`n tool[@account][·k]`). Its width is `ai_width_percent` (40 % by default, at least 30
