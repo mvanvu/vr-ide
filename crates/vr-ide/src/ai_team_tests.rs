@@ -22,7 +22,7 @@ fn team_kind(dir: &Path) -> Kind<'_> {
     Kind::Team { plugin_dir: dir }
 }
 
-const DIR: &str = "/state/team/0123456789abcdef/vr-team";
+const DIR: &str = "/state/team/snap/0123456789abcdef0123456789abcdef01234567";
 
 #[test]
 fn team_argv_new_conversation_has_the_plugin_dir_pair_first_and_the_prompt_last() {
@@ -212,7 +212,7 @@ fn lock_free(state: &Path) -> bool {
     ok
 }
 
-/// AC-T1, SEC-T8, SEC-T11: `/team` starts claude with one `--plugin-dir <state>/team/<hash>/vr-team`
+/// AC-T1, SEC-T8, SEC-T11: `/team` starts claude with one `--plugin-dir <state>/team/snap/<commit>`
 /// pair before the tool's words and the prompt once, last; the lock is gone once it started.
 #[test]
 fn slash_team_starts_claude_with_the_plugin_dir_and_the_prompt_once() {

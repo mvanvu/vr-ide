@@ -27,11 +27,12 @@
 //!   first message is written (mcp.rs `bind_root` contract); a refused binding kills the group.
 //! - Resume after a stop or a limit uses `--resume <id>` and sends [`RESUME_PROMPT`], never the
 //!   brief again (SEC-T11).
-//! - The monitor (P3, [`Worker::spawn_monitor`], SEC-M1) is one more run of this kind: the same
-//!   argv shape as `vr-team:monitor` with `--permission-mode default`, `--tools Read,Grep,Glob`
-//!   and `--add-dir <verified copy>`, cwd = its digest folder (no task, no worktree), settings
-//!   that allow only reads of those two folders and `report_findings`; 10 min stall, 20 min
-//!   wall, one token per stage.
+//! - The monitor (P3, [`Worker::spawn_monitor`], SEC-M1) is one more run of this kind, without
+//!   the plugin: vr-ide's own prompt ([`MONITOR_PROMPT`]) as `--system-prompt` instead of
+//!   `--plugin-dir`/`--agent` (spike P4-S1 (c)), `--permission-mode default`,
+//!   `--tools Read,Grep,Glob` and `--add-dir <the run's pinned snapshot>`, cwd = its digest
+//!   folder (no task, no worktree), settings that allow only reads of those two folders and
+//!   `report_findings`; 10 min stall, 20 min wall, one token per stage.
 
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
@@ -54,7 +55,7 @@ use super::mcp::{self, McpServer, Role, Token};
 use super::mon_model::Stage;
 use super::tools::{monitor_key, worker_key};
 use super::watchdog::{Shimmed, SpawnOpts, Tracker, Watchdog};
-use crate::ai::{spawn, team};
+use crate::ai::spawn;
 
 /// The MCP server name of the team channel; its tools are `mcp__vr-ide-team__<tool>` to claude.
 pub const SERVER: &str = "vr-ide-team";
@@ -80,8 +81,11 @@ pub const MONITOR_DENY: [&str; 8] = [
     "Skill",
 ];
 
-/// The plugin agent the monitor runs as (`agents/monitor.md`); also its [`WORKER_ENV`] value.
-pub const MONITOR_AGENT: &str = "monitor";
+/// The monitor's [`WORKER_ENV`] value.
+pub const MONITOR_ROLE: &str = "monitor";
+
+/// The monitor's system prompt: vr-ide's own text, never the plugin's (D118-2).
+pub const MONITOR_PROMPT: &str = include_str!("../../../../assets/monitor/monitor.md");
 
 /// A monitor silent this long counts as stalled and its group is stopped (SEC-M11).
 pub const MONITOR_STALL: Duration = Duration::from_secs(10 * 60);
@@ -118,8 +122,8 @@ pub use super::mcp::Agent;
 impl Agent {
     /// The `--agent` value: claude names a plugin agent `<plugin>:<name>` and matches it exactly
     /// first (a bare name would also match any other plugin's `*:<name>`). A task worker runs
-    /// on its run's ai-dev-team snapshot (D124); the monitor keeps the embedded copy's
-    /// [`MonitorSpec::agent_id`].
+    /// on its run's ai-dev-team snapshot (D124); the monitor has no agent (its prompt is
+    /// [`MONITOR_PROMPT`]).
     pub fn agent_id(self) -> String {
         format!("{}:{}", crate::ai::spawn::PLUGIN_NAME, self.name())
     }
@@ -321,11 +325,6 @@ impl MonitorSpec {
     pub fn session_key(&self) -> String {
         monitor_key(&self.scan_id, self.stage)
     }
-
-    /// `vr-team:monitor`.
-    pub fn agent_id() -> String {
-        format!("{}:{MONITOR_AGENT}", team::PLUGIN)
-    }
 }
 
 // ---------------------------------------------------------------- argv and files
@@ -410,10 +409,10 @@ fn read_rule(dir: &Path) -> Result<String, WorkerError> {
 }
 
 /// The monitor's `--settings` json, from code only (SEC-M1): reads of its digest folder and
-/// of the verified team copy, `report_findings`; every write, shell, web and agent tool denied
-/// by name; bypass mode disabled; `env` marks the session as the monitor for the team guard.
-pub fn monitor_settings_json(digest: &Path, copy: &Path) -> Result<Value, WorkerError> {
-    let mut allow = vec![read_rule(digest)?, read_rule(copy)?];
+/// of the run's pinned snapshot, `report_findings`; every write, shell, web and agent tool
+/// denied by name; bypass mode disabled; `env` marks the session as the monitor.
+pub fn monitor_settings_json(digest: &Path, snapshot: &Path) -> Result<Value, WorkerError> {
+    let mut allow = vec![read_rule(digest)?, read_rule(snapshot)?];
     allow.extend(MONITOR_TOOLS.iter().map(|t| format!("mcp__{SERVER}__{t}")));
     Ok(json!({
         "permissions": {
@@ -421,7 +420,7 @@ pub fn monitor_settings_json(digest: &Path, copy: &Path) -> Result<Value, Worker
             "deny": MONITOR_DENY,
             "disableBypassPermissionsMode": "disable",
         },
-        "env": { WORKER_ENV: MONITOR_AGENT },
+        "env": { WORKER_ENV: MONITOR_ROLE },
     }))
 }
 
@@ -448,6 +447,8 @@ pub fn mcp_config_json(vr_ide: &Path, socket: &Path, token: &Token) -> Result<Va
 /// The paths one run passes to claude.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunFiles {
+    /// The run's pinned ai-dev-team snapshot: a task worker's `--plugin-dir`, the monitor's
+    /// read-only `--add-dir`.
     pub plugin_dir: PathBuf,
     pub mcp_config: PathBuf,
     pub settings: PathBuf,
@@ -496,8 +497,9 @@ pub fn claude_args(spec: &WorkerSpec, start: &Start, files: &RunFiles) -> Vec<Os
 }
 
 /// The monitor's claude arguments: the worker's shape (always a new conversation: one token
-/// and one run per stage) with `--permission-mode default`, the read-only built-ins and the
-/// verified team copy as the one extra working directory; `files.plugin_dir` is that copy.
+/// and one run per stage) without the plugin: [`MONITOR_PROMPT`] as the system prompt instead
+/// of `--plugin-dir`/`--agent`, `--permission-mode default`, the read-only built-ins and the
+/// run's pinned snapshot (`files.plugin_dir`) as the one extra working directory.
 pub fn monitor_claude_args(spec: &MonitorSpec, files: &RunFiles) -> Vec<OsString> {
     let mut v: Vec<OsString> = Vec::new();
     let mut push = |s: &OsStr| v.push(s.to_owned());
@@ -513,10 +515,8 @@ pub fn monitor_claude_args(spec: &MonitorSpec, files: &RunFiles) -> Vec<OsString
         push(OsStr::new(a));
     }
     push(OsStr::new(spec.session.as_str()));
-    push(OsStr::new("--plugin-dir"));
-    push(files.plugin_dir.as_os_str());
-    push(OsStr::new("--agent"));
-    push(OsStr::new(&MonitorSpec::agent_id()));
+    push(OsStr::new("--system-prompt"));
+    push(OsStr::new(MONITOR_PROMPT));
     push(OsStr::new("--mcp-config"));
     push(files.mcp_config.as_os_str());
     push(OsStr::new("--strict-mcp-config"));
@@ -530,7 +530,7 @@ pub fn monitor_claude_args(spec: &MonitorSpec, files: &RunFiles) -> Vec<OsString
         "default",
         "--tools",
         MONITOR_BUILTINS,
-        // Variadic in claude: the next argument is a flag, so it takes exactly the copy.
+        // Variadic in claude: the next argument is a flag, so it takes exactly the snapshot.
         "--add-dir",
     ] {
         push(OsStr::new(a));
@@ -673,11 +673,11 @@ pub struct WorkerEnv {
     /// vr-ide's executable for the bridge entry (`current_exe`; claude runs it, so not
     /// `/proc/self/exe`).
     pub vr_ide: PathBuf,
-    /// vr-ide's state dir; the monitor's plugin copy is `team::ensure_locked(state_dir)` at
-    /// every spawn.
+    /// vr-ide's state dir.
     pub state_dir: PathBuf,
-    /// The team run this worker belongs to (P4-2a, spec Track T item 5): a task worker gets
-    /// that run's pinned ai-dev-team snapshot ([`PinnedRun`]); none set, it does not start.
+    /// The team run this worker belongs to (P4-2a, spec Track T item 5): a task worker and a
+    /// monitor stage get that run's pinned ai-dev-team snapshot ([`PinnedRun`]); none set,
+    /// they do not start.
     /// spawn_agent sets the calling leader's run per spawn and a resume the run of the first
     /// start, so two leaders' workers never share one.
     pub run: Arc<Mutex<Option<PinnedRun>>>,
@@ -737,7 +737,6 @@ pub fn resolve_claude(path: Option<&OsStr>) -> Option<PathBuf> {
 #[derive(Debug)]
 pub enum WorkerError {
     Invalid(String),
-    Team(team::TeamError),
     /// The run's pinned ai-dev-team snapshot cannot be used (P4-2a).
     Plugin(String),
     Io(String),
@@ -749,7 +748,6 @@ impl fmt::Display for WorkerError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             WorkerError::Invalid(m) => write!(f, "worker refused: {m}"),
-            WorkerError::Team(e) => write!(f, "{e}"),
             WorkerError::Plugin(m) => write!(f, "worker refused: {m}"),
             WorkerError::Io(m) => write!(f, "worker could not start: {m}"),
             WorkerError::Bind(pid) => write!(
@@ -1197,11 +1195,12 @@ impl Job {
         }
     }
 
-    /// The agent the verified copy must declare: (frontmatter name, `--agent` value).
-    fn agent(&self) -> (&'static str, String) {
+    /// The task worker's role (developer, reviewer or qc), which its snapshot must declare;
+    /// the monitor has none (its prompt is vr-ide's own).
+    fn agent(&self) -> Option<Agent> {
         match self {
-            Job::Task { spec, .. } => (spec.agent.name(), spec.agent.agent_id()),
-            Job::Monitor { .. } => (MONITOR_AGENT, MonitorSpec::agent_id()),
+            Job::Task { spec, .. } => Some(spec.agent),
+            Job::Monitor { .. } => None,
         }
     }
 
@@ -1212,11 +1211,11 @@ impl Job {
         }
     }
 
-    /// The settings json; the monitor's names the verified copy `copy`.
-    fn settings(&self, copy: &Path) -> Result<Value, WorkerError> {
+    /// The settings json; the monitor's names the run's snapshot `snapshot`.
+    fn settings(&self, snapshot: &Path) -> Result<Value, WorkerError> {
         match self {
             Job::Task { spec, .. } => Ok(settings_json(&spec.crates, spec.agent)),
-            Job::Monitor { spec, .. } => monitor_settings_json(&spec.digest, copy),
+            Job::Monitor { spec, .. } => monitor_settings_json(&spec.digest, snapshot),
         }
     }
 
@@ -1360,7 +1359,7 @@ impl Drop for LiveGuard {
     }
 }
 
-/// Token, run files, plugin copy, spawn, bind. Returns the child and its first message.
+/// Token, run files, the run's snapshot, spawn, bind. Returns the child and its first message.
 fn launch(
     env: &WorkerEnv,
     job: &Job,
@@ -1375,30 +1374,29 @@ fn launch(
     let [mcp_name, settings_name] = run_file_names(job.session());
     let mcp_config = write_run_file(&env.run_dir, &mcp_name, cfg.to_string().as_bytes())
         .map_err(io_err("writing the MCP config"))?;
-    // The plugin is verified now and its spawn lock held until claude has been spawned
-    // (SEC-T8); the monitor's settings name it, so they are written after it. A task worker
-    // runs on its run's pinned ai-dev-team snapshot (P4-2a). The monitor keeps the embedded
-    // copy, whose agents/monitor.md the snapshot does not have (P4-2b moves it into vr-ide).
-    let (plugin_dir, team_lock) = match job {
-        Job::Task { .. } => {
-            let snap = run_snapshot(env)?;
-            (snap.path, snap.lock)
-        }
-        Job::Monitor { .. } => team::ensure_locked(&env.state_dir).map_err(WorkerError::Team)?,
-    };
+    // The run's pinned ai-dev-team snapshot is verified now and its spawn lock held until
+    // claude has been spawned (SEC-T8): a task worker's `--plugin-dir`, the monitor's read-only
+    // `--add-dir` (its prompt is vr-ide's own). The monitor's settings name it, so they are
+    // written after it.
+    let snap = run_snapshot(env)?;
+    let (plugin_dir, team_lock) = (snap.path, snap.lock);
     let settings = serde_json::to_vec_pretty(&job.settings(&plugin_dir)?)
         .map_err(|e| WorkerError::Io(e.to_string()))?;
     let settings = write_run_file(&env.run_dir, &settings_name, &settings)
         .map_err(io_err("writing the settings"))?;
     // claude falls back to its default agent, silently in stream-json mode, when `--agent`
-    // names no agent: the verified copy must declare it (review_P2-12a F1a).
-    let (agent, agent_id) = job.agent();
-    let declared = std::fs::read_to_string(plugin_dir.join("agents").join(format!("{agent}.md")))
-        .is_ok_and(|text| declares_agent(&text, agent));
-    if !declared {
-        return Err(WorkerError::Invalid(format!(
-            "the team copy declares no agent {agent_id}"
-        )));
+    // names no agent: the snapshot must declare the task worker's role (review_P2-12a F1a).
+    if let Some(agent) = job.agent() {
+        let name = agent.name();
+        let declared =
+            std::fs::read_to_string(plugin_dir.join("agents").join(format!("{name}.md")))
+                .is_ok_and(|text| declares_agent(&text, name));
+        if !declared {
+            return Err(WorkerError::Invalid(format!(
+                "the ai-dev-team snapshot declares no agent {}",
+                agent.agent_id()
+            )));
+        }
     }
     let files = RunFiles {
         plugin_dir,
@@ -1499,6 +1497,7 @@ d="$FAKE_DIR"
 n=$(( $(cat "$d/count" 2>/dev/null || echo 0) + 1 ))
 echo "$n" > "$d/count"
 printf '%s\n' "$@" > "$d/argv.$n"
+printf '%s\0' "$@" > "$d/argv0.$n"
 env > "$d/env.$n"
 pwd -P > "$d/cwd.$n"
 echo "$$" > "$d/pid.$n"
@@ -1686,6 +1685,14 @@ esac
 
     fn lines(s: &str) -> Vec<String> {
         s.lines().map(str::to_owned).collect()
+    }
+
+    /// The argv the fake claude recorded NUL-separated (`argv0.<n>`): exact even for an
+    /// argument that spans lines, such as the monitor's system prompt.
+    fn args0(s: &str) -> Vec<String> {
+        let mut v: Vec<String> = s.split('\0').map(str::to_owned).collect();
+        assert_eq!(v.pop().as_deref(), Some(""), "NUL-terminated");
+        v
     }
 
     fn wait_for(path: &Path) {
@@ -2070,18 +2077,52 @@ esac
         assert!(run_files_left(&fx).is_empty());
     }
 
+    /// P4-2b: a task worker's role must be declared by `agents/<role>.md` of its run's snapshot
+    /// (claude would silently run its default agent otherwise); the snapshot is never asked for
+    /// a monitor agent.
     #[test]
-    fn every_agent_is_declared_by_the_embedded_team_and_others_are_refused() {
+    fn a_task_worker_whose_snapshot_does_not_declare_its_role_is_refused() {
+        let fx = fixture("exit");
+        let state = fx.env.state_dir.clone();
+        let c2 = crate::ai::plugin_fixture::commit(
+            &state,
+            "agents/developer.md",
+            "---\nname: someone-else\n---\nnot the developer\n",
+        );
+        let fresh = crate::ai::plugin_fixture::source(&state);
+        assert!(fresh.prefetch());
+        fresh.wait_idle();
+        *lock(&fx.env.run) = Some(PinnedRun {
+            source: fresh,
+            commit: c2.clone(),
+        });
+        let err = Worker::spawn(&fx.env, &fx.spec, brief()).unwrap_err();
+        assert!(
+            matches!(&err, WorkerError::Invalid(m) if m.contains("declares no agent ai-dev-team:developer")),
+            "{err:?}"
+        );
+        assert_eq!(read(&fx, "count").trim(), "", "nothing ran");
+        assert!(run_files_left(&fx).is_empty());
+        // The monitor runs on the same snapshot: it needs no agent file there.
+        let spec = monitor_spec(&fx, Stage::Scan);
+        let w = Worker::spawn_monitor(&fx.env, &spec, MONITOR_BRIEF.into()).unwrap();
+        w.wait(Duration::from_secs(20)).expect("monitor exits");
+        let argv = args0(&read(&fx, "argv0.1"));
+        let at = argv.iter().position(|a| a == "--add-dir").unwrap();
+        assert_eq!(
+            Path::new(&argv[at + 1]),
+            crate::ai::plugin_fixture::snap_of(&state, &c2)
+        );
+    }
+
+    #[test]
+    fn every_task_agent_is_declared_by_the_snapshot_and_others_are_refused() {
+        let fx = fixture("exit");
+        let snap = crate::ai::plugin_fixture::snap_dir(&fx.env.state_dir);
         for a in [Agent::Developer, Agent::Reviewer, Agent::Qc] {
-            let path = format!("agents/{}.md", a.name());
-            let (_, _, bytes) = team::content()
-                .iter()
-                .find(|(p, _, _)| *p == path)
-                .unwrap_or_else(|| panic!("{path} is embedded"));
-            assert!(
-                declares_agent(std::str::from_utf8(bytes).unwrap(), a.name()),
-                "{path}"
-            );
+            let path = snap.join("agents").join(format!("{}.md", a.name()));
+            let text = fs::read_to_string(&path).unwrap();
+            assert!(declares_agent(&text, a.name()), "{}", path.display());
         }
         assert!(declares_agent("---\nname: qc\nmodel: x\n---\nbody", "qc"));
         assert!(!declares_agent("---\nname: reviewer\n---\n", "qc"));
@@ -2346,7 +2387,9 @@ esac
         let exit = w.wait(Duration::from_secs(20)).expect("monitor exits");
         assert_eq!((exit.code, exit.stalled, exit.killed), (3, false, false));
 
-        let copy = team::ensure(&fx.env.state_dir).unwrap();
+        // The run's pinned ai-dev-team snapshot, read-only; it has no agents/monitor.md.
+        let copy = crate::ai::plugin_fixture::snap_dir(&fx.env.state_dir);
+        assert!(!copy.join("agents").join("monitor.md").exists());
         let copy_s = copy.to_str().unwrap();
         let dig = spec.digest.to_str().unwrap();
         let id = spec.session.as_str();
@@ -2361,10 +2404,8 @@ esac
             "stream-json",
             "--session-id",
             id,
-            "--plugin-dir",
-            copy_s,
-            "--agent",
-            "vr-team:monitor",
+            "--system-prompt",
+            MONITOR_PROMPT,
             "--mcp-config",
             &format!("{run}/worker-{me}-{id}.mcp.json"),
             "--strict-mcp-config",
@@ -2385,8 +2426,17 @@ esac
         .into_iter()
         .map(str::to_owned)
         .collect();
-        assert_eq!(lines(&read(&fx, "argv.1")), want);
-        // Below the shim with the monitor's own wall limit (20 min).
+        // No `--plugin-dir` and no `--agent`: the prompt is vr-ide's own (P4-S1 (c)).
+        assert_eq!(args0(&read(&fx, "argv0.1")), want);
+        assert!(
+            MONITOR_PROMPT.starts_with("# Monitor") && MONITOR_PROMPT.contains("report_findings")
+        );
+        // Below the shim with the monitor's own wall limit (20 min). The shim's test record
+        // keeps one line per argument, so the multi-line prompt shows as its first line there.
+        let want: Vec<String> = want
+            .into_iter()
+            .map(|a| a.lines().next().unwrap_or_default().to_owned())
+            .collect();
         let mut shim = vec![
             "--parent".to_owned(),
             me.to_string(),

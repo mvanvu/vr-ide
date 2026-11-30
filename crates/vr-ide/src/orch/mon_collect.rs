@@ -1470,15 +1470,17 @@ mod tests {
     fn recorded_transcripts_give_the_ported_lines_in_time_order() {
         let f = fx().with_fixtures();
         let c = collect(&f.src(), &Cursor::default());
-        let sub = "vr-team:developer#a1b2c3d4e";
+        let sub = "ai-dev-team:developer#a1b2c3d4e";
         assert_eq!(
             lines(&c),
             vec![
-                "10:00:01 leader user: /vr-team:dev-team run the P3 board".to_owned(),
+                "10:00:01 leader user: /ai-dev-team:dev-team run the P3 board".to_owned(),
                 "10:00:03 leader says: Reading the board.".into(),
                 "10:00:04 leader tool: Bash: git add -A".into(),
-                "10:00:05 leader error: Denied by the vr-team guard: stage all (BASE-24)".into(),
-                "10:00:06 leader tool: Agent[vr-team:developer model=None]: M2 collector".into(),
+                "10:00:05 leader error: Denied by the ai-dev-team guard: stage all (BASE-24)"
+                    .into(),
+                "10:00:06 leader tool: Agent[ai-dev-team:developer model=None]: M2 collector"
+                    .into(),
                 format!("10:00:06 {sub} user: Implement M2."),
                 "10:00:07 leader result: agent started".into(),
                 "10:00:08 leader tool: Read: .vr-team/workspace/02_tasks.md".into(),
@@ -1532,7 +1534,7 @@ mod tests {
         let third = collect(&f.src(), &second.cursor);
         assert_eq!(
             lines(&third),
-            vec!["10:02:00 vr-team:developer#a1b2c3d4e says: done"]
+            vec!["10:02:00 ai-dev-team:developer#a1b2c3d4e says: done"]
         );
     }
 
@@ -1608,7 +1610,11 @@ mod tests {
         // The subagent transcript: the leader and the team files are still read.
         let c = as_foreign(&f, &format!("{SUB}.jsonl"));
         assert!(refused(&c, "transcripts: subagent"), "{:?}", c.notes);
-        assert!(c.events.iter().all(|e| !e.actor.starts_with("vr-team:")));
+        assert!(
+            c.events
+                .iter()
+                .all(|e| !e.actor.starts_with("ai-dev-team:"))
+        );
         assert!(c.events.iter().any(|e| e.actor == "leader"));
         assert!(c.events.iter().any(|e| e.actor == "decisions.md"));
         assert!(
@@ -1621,7 +1627,7 @@ mod tests {
         let c = as_foreign(&f, &format!("{SESSION}.jsonl"));
         assert!(refused(&c, "transcripts: leader"), "{:?}", c.notes);
         assert!(c.events.iter().all(|e| e.actor != "leader"));
-        assert!(c.events.iter().any(|e| e.actor.starts_with("vr-team:")));
+        assert!(c.events.iter().any(|e| e.actor.starts_with("ai-dev-team:")));
 
         // One team file: its neighbours are read.
         let c = as_foreign(&f, "decisions.md");

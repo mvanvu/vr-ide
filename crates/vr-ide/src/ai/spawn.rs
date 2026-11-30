@@ -587,7 +587,7 @@ mod tests {
     fn the_leader_launch_never_carries_the_worker_marker() {
         let mut args = Vec::new();
         let kind = Kind::Team {
-            plugin_dir: Path::new("/state/team/vr-team"),
+            plugin_dir: Path::new("/state/team/snap/0123456789abcdef0123456789abcdef01234567"),
         };
         kind_args("claude", kind, Start::Mode(StartMode::New), &mut args);
         native_args(
