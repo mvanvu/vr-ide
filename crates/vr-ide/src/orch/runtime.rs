@@ -60,8 +60,8 @@ pub struct Paths {
     pub run_dir: PathBuf,
     /// Heavy run logs.
     pub log_dir: PathBuf,
-    /// vr-ide's state folder: workers get the verified plugin copy under it
-    /// ([`WorkerEnv::state_dir`], `team::ensure_locked`).
+    /// vr-ide's state folder ([`WorkerEnv::state_dir`]); the ai-dev-team snapshots live
+    /// under it (`ai::plugin_src`).
     pub state_dir: PathBuf,
 }
 

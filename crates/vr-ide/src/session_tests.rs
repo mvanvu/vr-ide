@@ -787,7 +787,14 @@ fn a_team_tab_is_saved_with_its_kind_only() {
     let saved = std::fs::read_to_string(t.state.join(SESSION_FILE)).unwrap();
     assert_eq!(saved.matches("kind").count(), 1, "{saved}");
     assert!(saved.contains("kind = \"team\""), "{saved}");
-    for word in ["plugin", "vr-team", "dev-team", "/team/", "--plugin-dir"] {
+    for word in [
+        "plugin",
+        "ai-dev-team",
+        "dev-team",
+        "/team/",
+        "/snap/",
+        "--plugin-dir",
+    ] {
         assert!(!saved.contains(word), "{word}: {saved}");
     }
     let back: Session = toml::from_str(&saved).unwrap();

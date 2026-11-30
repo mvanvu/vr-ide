@@ -189,9 +189,6 @@ impl From<TeamError> for PluginError {
             TeamError::TeamDir(m) => PluginError::Unsafe(format!("team folder {m}")),
             TeamError::Symlink(p) => PluginError::Unsafe(format!("{p} is a symbolic link")),
             TeamError::Write(m) => PluginError::Write(format!("writing a snapshot failed: {m}")),
-            TeamError::Unverified(m) => {
-                PluginError::Write(format!("a snapshot does not match: {m}"))
-            }
             TeamError::Busy => PluginError::Unsafe(
                 "another vr-ide is removing old snapshots; try again".to_string(),
             ),
@@ -284,8 +281,8 @@ impl std::fmt::Display for PluginNotice {
 }
 
 /// A verified snapshot for one launch. Keep [`Snapshot::lock`] until the `claude --plugin-dir
-/// <path>` child has been spawned, as with `team::ensure_locked`: cleanup cannot remove the
-/// snapshot meanwhile, and afterwards the child's cmdline protects it.
+/// <path>` child (or the monitor's `--add-dir <path>` one) has been spawned: cleanup cannot
+/// remove the snapshot meanwhile, and afterwards the child's cmdline protects it.
 #[derive(Debug)]
 pub struct Snapshot {
     pub commit: Oid,

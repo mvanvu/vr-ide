@@ -1101,7 +1101,7 @@ mod tests {
             self.streams.push(StreamItem {
                 at: self.clock.now(),
                 row: row.into(),
-                line: StreamLine::Error("vr-team guard: git add -A denied".into()),
+                line: StreamLine::Error("ai-dev-team guard: git add -A denied".into()),
             });
             self.tool(row, "git add --all");
         }

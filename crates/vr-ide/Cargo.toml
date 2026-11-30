@@ -41,10 +41,6 @@ vr-window = { workspace = true, optional = true }
 # The window's signal flags, and the orchestrator shim's SIGTERM handler (orch/shim.rs).
 signal-hook = { workspace = true }
 
-[build-dependencies]
-# The team tree's manifest hash (plan team §2); already in the lock for vr-server and vr-remote.
-sha2.workspace = true
-
 [dev-dependencies]
 sha2.workspace = true
 vr-remote = { workspace = true, features = ["testkit"] }

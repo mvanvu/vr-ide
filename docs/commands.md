@@ -178,7 +178,7 @@ protocol does not send are marked).
 | `/term bottom` | Terminal panel at the bottom, for this session |
 | `/run <command>` | Type the command and Enter into the terminal (opens one) |
 | `/ai [<tool> [@account]]` | Start an AI tool of ai_tools in the AI panel (none: pick one); /ai rename <name>, usage, autoswitch on/off |
-| `/team [@account]` | Start the AI team: claude with the team built into vr-ide, in the workspace folder |
+| `/team [@account]` | Start the AI team: claude with the ai-dev-team plugin, in the workspace folder |
 | `/ssh [ssh args]` | Open an SSH session, args as after ssh (none: list hosts) |
 | `/remote [host\|#n]` | Open a folder of an SSH host as this window's workspace (none: list hosts) |
 | `/ws add <folder>` | Add a folder to the workspace |

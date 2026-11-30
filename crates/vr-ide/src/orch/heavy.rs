@@ -837,9 +837,11 @@ mod tests {
     use super::*;
     use crate::orch::watchdog::tests::{gone_within, proc_stat};
 
+    /// The plugin's `run-heavy.sh` as vr-ide shares its slots: a pinned copy of the script
+    /// (the plugin is no longer part of vr-ide), the contract the parity tests below hold
+    /// heavy.rs to.
     fn script() -> PathBuf {
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../assets/team/vr-team/skills/project-profiling/references/run-heavy.sh")
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("src/orch/testdata/run-heavy.sh")
     }
 
     /// A config on a temp lock; never the machine's real slots.
