@@ -85,7 +85,7 @@ fn seeded_defects_fail_the_check() {
         return;
     }
     type Seed = fn(&Path);
-    let cases: [(&str, Seed, &str); 5] = [
+    let cases: [(&str, Seed, &str); 9] = [
         (
             "stale_prefix",
             |b| {
@@ -138,6 +138,65 @@ fn seeded_defects_fail_the_check() {
             "no_changes",
             |b| fs::remove_file(b.join("CHANGES.md")).unwrap(),
             "CHANGES.md",
+        ),
+        // M10a (AC-M5, SEC-M1): the native monitor gets no write tool back.
+        (
+            "monitor_write_tool",
+            |b| {
+                let p = b.join("vr-team/agents/monitor.md");
+                let body = fs::read_to_string(&p).unwrap();
+                let seeded = body.replacen(
+                    "tools: Read, Grep, Glob, mcp__vr-ide-team__report_findings",
+                    "tools: Read, Grep, Glob, Write, mcp__vr-ide-team__report_findings",
+                    1,
+                );
+                assert_ne!(body, seeded, "seed anchor not found in monitor.md");
+                fs::write(&p, seeded).unwrap();
+            },
+            "tools should be exactly",
+        ),
+        // M10a review n1: the schema block loses its typed `effect`; the explanation lines keep naming it.
+        (
+            "monitor_schema_no_effect",
+            |b| {
+                let p = b.join("vr-team/agents/monitor.md");
+                let body = fs::read_to_string(&p).unwrap();
+                let seeded = body.replacen(
+                    ",\n      \"effect\": \"none | git_history | delete | push | network | settings | scope\"",
+                    "",
+                    1,
+                );
+                assert_ne!(body, seeded, "seed anchor not found in monitor.md");
+                fs::write(&p, seeded).unwrap();
+            },
+            "should hold `effect",
+        ),
+        // M10a (AC-M16, SEC-M1): a guard whose monitor rule no longer matches the agent type.
+        (
+            "monitor_guard_open",
+            |b| {
+                let p = b.join("vr-team/hooks/leader-guard.py");
+                let body = fs::read_to_string(&p).unwrap();
+                let seeded = body.replacen(
+                    "MONITOR_AGENTS = ('vr-team:monitor', 'monitor')",
+                    "MONITOR_AGENTS = ('vr-team:nobody',)",
+                    1,
+                );
+                assert_ne!(body, seeded, "seed anchor not found in leader-guard.py");
+                fs::write(&p, seeded).unwrap();
+            },
+            "SEC-M1",
+        ),
+        // M10a (AC-M16): the Stop-hook monitor cadence does not come back.
+        (
+            "monitor_cadence_back",
+            |b| {
+                append(
+                    &b.join("vr-team/hooks/leader-guard.py"),
+                    "\n\ndef monitor_scan_due(*args):\n    return True\n",
+                )
+            },
+            "monitor_scan_due",
         ),
     ];
     for (name, seed, needle) in cases {

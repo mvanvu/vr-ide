@@ -6,11 +6,12 @@ change the project's files. This hook denies a leader tool call that would chang
 files, but commands that discard or move other people's work on the shared tree, kill processes by name or
 detach a process from the harness are denied for everyone, a leader spawn of a team agent without an explicit `model` is denied, as are shell writes into the team files that still
 expand a backtick. Agents may not write project files through inline node / python scripts or run `sed -i` over
-several files (COST-8). A monitor agent may not write project files (MON-1), nor merge, push, rebase, cherry-pick or move refs outside its own `<state>/wt-*` worktree (MON-5), nor a qc agent while a reviewer or developer of the session runs (BASE-50). A leader note line in the board or decisions whose
+several files (COST-8). The native monitor (agent type `vr-team:monitor`) is read-only: every Edit, Write and Bash
+call of it is denied (SEC-M1). A qc agent may not write project files while a reviewer or developer of the session runs (BASE-50). A leader note line in the board or decisions whose
 leading time is ahead of the clock is denied (note times come from `date`). Agents may not add a third browser script to a task's `qa-artifacts/` folder within 90 minutes. Repositories without a team workspace and leader
 sessions that never loaded the dev-team skill (a Skill call or a typed `/vr-team:dev-team`, not the skill listing)
-Its Stop check refuses the end of a leader turn while agents run with no checkpoint armed, or with `monitor: on` in local.md and
-no monitor agent spawned for over 40 minutes. are left alone. Any error lets the call through.
+are left alone. Its Stop check refuses the end of a leader turn while agents run with no checkpoint armed. Any error
+lets the call through, except for the monitor's write and shell calls.
 
 Hotfix (UserPromptSubmit): a user prompt naming a hotfix writes a per-session marker; while it stands the leader may change
 project files directly and the Stop watchdog check is skipped. Only the user's prompt sets it (no tool call may touch the
@@ -25,9 +26,9 @@ beside it, no link in the path: the first board, or one whose first import faile
 judged. Names are compared case folded; an error inside the rule denies. Without that env nothing of it applies.
 
 Turned off for one machine by the user with `leader_guard: off` in `.vr-team/local.md`. No tool call may add or change
-a `leader_guard` line, and local.md is changed only with Edit / Write, whose result the guard reads. The monitor checks
-(git only to read, no write into a `.git` path or local.md) run before that switch and before the run root is known, so
-neither a guard turned off nor a call made outside the run root lets a monitor past them.
+a `leader_guard` line, and local.md is changed only with Edit / Write, whose result the guard reads. The monitor rule
+runs before that switch and before the run root is known, so neither a guard turned off nor a call made outside the
+run root lets the monitor past it.
 """
 import calendar
 import fnmatch
@@ -2342,140 +2343,28 @@ def extra_script_denied(data):
     return recent >= 2
 
 
+# P3 (SEC-M1, AC-M16): the monitor is vr-ide's native read-only worker. It reads its digest with Read, Grep and Glob
+# and returns findings and proposals only through report_findings; vr-ide validates them, and applies a proposal
+# only after the user approved it in the Monitor view. So the monitor branch is one rule: every Edit / Write / Bash
+# of agent type vr-team:monitor is denied, before the run-root and leader_guard returns. The type comes from the
+# hook payload (a subagent's, or the main session's of `claude -p --agent vr-team:monitor`) or, for a headless
+# worker whose payload names none, from AI_DEV_TEAM_WORKER=monitor (worker_role). A payload that names neither is
+# left to vr-ide's code-written worker settings (--tools Read,Grep,Glob, path-scoped allows, deny list).
+# Both forms: the plugin-scoped name and a bare `monitor`, so the rule does not depend on how a payload spells it.
+MONITOR_AGENTS = ('vr-team:monitor', 'monitor')
+MONITOR_DENIED_TOOLS = ('Bash',) + EDIT_TOOLS
 MONITOR_REASON = (
-    "vr-team guard (MON-1): the monitor never changes the watched project. Report the finding to the leader as a "
-    "`run-fix`; rule changes go only into the team-rules worktree from `$TEAM_BIN/monitor-integrate.sh start`.")
-
-
-def monitor_write_denied(data, root):
-    """A monitor agent writing a project file outside the team folder."""
-    if not str(data.get('agent_type') or '').endswith('monitor'):
-        return False
-    target = (data.get('tool_input') or {}).get('file_path') or (data.get('tool_input') or {}).get('notebook_path')
-    if not target:
-        return False
-    target = os.path.abspath(os.path.join(data.get('cwd') or root, target))
-    return inside(target, root) and os.path.relpath(target, root).split(os.sep, 1)[0] != '.vr-team'
-
-
-MONITOR_WRITE_REASON = (
-    "vr-team guard (MON-1, SEC-T18): a monitor writes no `.git` path (refs, HEAD, config, a worktree's `.git` file) "
-    "and no `local.md`, by any tool or Bash redirect, tee, cp, mv, ln, dd or in-place sed / perl. Git state moves "
-    "only through `$TEAM_BIN/monitor-integrate.sh`; `leader_guard` and `monitor:` are the user's switches.")
-GIT_REF_NAMES = ('HEAD', 'ORIG_HEAD', 'FETCH_HEAD', 'MERGE_HEAD', 'packed-refs')
-
-
-def _git_state_path(target):
-    """A path into git's own state: a `.git` component (any glob or brace spelling of it), a `refs/heads|tags|
-    remotes` run, or a ref file name such as HEAD; a target that is only a variable cannot be read and counts too."""
-    target = target.strip()
-    if not target or VAR_WORD.fullmatch(target) or target.startswith('__SUBST__'):
-        return True
-    parts = [p for p in target.split('/') if p]
-    for i, part in enumerate(parts):
-        words = _brace_words(part)
-        if any(fnmatch.fnmatchcase('.git', w) for w in words):
-            return True
-        if part == 'refs' and i + 1 < len(parts) and parts[i + 1] in ('heads', 'tags', 'remotes'):
-            return True
-    return bool(parts) and parts[-1] in GIT_REF_NAMES
-
-
-def _monitor_state():
-    """The folder monitor-integrate.sh keeps its worktrees in (same default as the script)."""
-    state = os.environ.get('XDG_STATE_HOME') or os.path.join(os.path.expanduser('~'), '.local', 'state')
-    return os.path.join(state, 'ai-dev-team', 'monitor')
-
-
-def _in_own_worktree(target):
-    """D107: a monitor writes only inside a `<state>/ai-dev-team/monitor/wt-*` worktree, named directly. The path
-    must resolve there, and no part of it below the state folder may be a link: a link planted inside the worktree
-    (or anywhere the path passes) could point at local.md or a ref."""
-    state = os.path.normpath(_monitor_state())
-    real_state = os.path.realpath(state)
-    path = os.path.normpath(target)
-    for base in (state, real_state):
-        if path.startswith(base + os.sep):
-            rest = path[len(base) + 1:].split(os.sep)
-            break
-    else:
-        return False
-    if not rest[0].startswith('wt-') or len(rest) < 2:
-        return False
-    current = real_state
-    for part in rest:
-        current = os.path.join(current, part)
-        if os.path.islink(current):
-            return False
-    real = os.path.realpath(path)
-    return real.startswith(os.path.join(real_state, rest[0]) + os.sep)
-
-
-def _monitor_agent(data, active):
-    """A monitor agent the monitor checks cover. Where the guard is not active (no run root found, or the user
-    turned it off) only this plugin's own monitor counts, so the old plugin's monitor is left alone (SEC-T13)."""
-    kind = str(data.get('agent_type') or '')
-    return bool(data.get('agent_id')) and (kind == 'vr-team:monitor' or (active and kind.endswith('monitor')))
+    "vr-team guard (SEC-M1): the monitor is a read-only worker. It reads its digest folder with Read, Grep and Glob "
+    "and returns findings and proposals only through mcp__vr-ide-team__report_findings; every Edit, Write and Bash "
+    "call is denied. vr-ide validates a proposal and applies it only after the user approves it in the Monitor view.")
 
 
 def monitor_denied(data):
-    """The reason a monitor's call is refused, else None: git other than to read (D105), or a write into a `.git`
-    path or a local.md. Needs no run root; an error inside the check refuses the call."""
-    tool = data.get('tool_name')
-    try:
-        if tool == 'Bash':
-            if monitor_git_denied(data):
-                return MONITOR_GIT_REASON
-            targets, unread = bash_write_targets((data.get('tool_input') or {}).get('command') or '')
-            command = (data.get('tool_input') or {}).get('command') or ''
-            if any(_git_state_path(t) or _matches_name(t, 'local.md') for t in targets):
-                return MONITOR_WRITE_REASON
-            if unread and re.search(r"(?:^|/)\.git\b|local\.md|refs/heads", command):
-                return MONITOR_WRITE_REASON
-        elif tool in EDIT_TOOLS:
-            target = _tool_target(data)
-            raw = (data.get('tool_input') or {}).get('file_path') or (data.get('tool_input') or {}).get('notebook_path')
-            # a `..` after a link resolves differently for the kernel than for a lexical join: never read
-            if '..' in str(raw or '').split('/'):
-                return MONITOR_WRITE_REASON
-            if not target or not _in_own_worktree(target) or _git_state_path(target) \
-                    or os.path.basename(os.path.realpath(target)) == 'local.md':
-                return MONITOR_WRITE_REASON
-    except Exception:
-        return MONITOR_GIT_REASON if tool == 'Bash' else MONITOR_WRITE_REASON
-    return None
+    """A tool call of the native monitor that is not a read: any Edit / Write / MultiEdit / NotebookEdit / Bash."""
+    return (isinstance(data, dict) and str(data.get('agent_type') or '') in MONITOR_AGENTS
+            and data.get('tool_name') in MONITOR_DENIED_TOOLS)
 
 
-MONITOR_GIT_REASON = (
-    "vr-team guard (MON-5, SEC-T18, D105): a monitor runs git only to read — status, log, show, diff, rev-parse, "
-    "ls-files, cat-file, merge-base, for-each-ref, rev-list, ls-tree, show-ref, blame, describe, shortlog, `branch` / "
-    "`tag` in listing form, `worktree list`, `config --get` — as a plain `git` with at most `-C <dir>`, `--no-pager` "
-    "or `-P`. Every git write (start, land, drop) goes through `$TEAM_BIN/monitor-integrate.sh`, which owns the "
-    "team-rules worktree and its checks. GIT_* variables, -c and other global options, a git word or verb taken from "
-    "a variable, a substitution or a quoting trick, and a shell or interpreter fed a git command are refused. Report "
-    "a failed landing (exit 3/4/5) to the leader instead of finishing it by hand.")
-# D105: an allowlist, because every deny list of git writes had another spelling that moved the main branch.
-GIT_READS = frozenset(('status', 'log', 'show', 'diff', 'rev-parse', 'ls-files', 'cat-file', 'merge-base',
-                       'for-each-ref', 'rev-list', 'ls-tree', 'show-ref', 'blame', 'describe', 'shortlog'))
-BRANCH_LIST = frozenset(('--list', '--all', '--remotes', '--verbose', '--show-current', '--merged', '--no-merged',
-                         '--contains', '--no-contains', '--points-at', '--format', '--sort', '--color', '--no-color',
-                         '--column', '--no-column', '--ignore-case', '--omit-empty', '--abbrev', '--no-abbrev'))
-TAG_LIST = frozenset(('--list', '--contains', '--no-contains', '--points-at', '--merged', '--no-merged', '--sort',
-                      '--format', '--column', '--no-column', '--ignore-case', '--color', '--omit-empty'))
-LIST_VALUE = frozenset(('--merged', '--no-merged', '--contains', '--no-contains', '--points-at', '--format', '--sort'))
-CONFIG_GET = frozenset(('--get', '--get-all', '--get-regexp', '--get-urlmatch', '-l', '--list'))
-CONFIG_WRITE = frozenset(('--add', '--unset', '--unset-all', '--replace-all', '--rename-section', '--remove-section',
-                          '-e', '--edit'))
-# A git word: `git`, any path to it, or a `git-<verb>` program; `.git` and `--git-dir` are not.
-GIT_NAME = re.compile(r"(?<![\w.-])git(?![\w])")
-# Programs whose arguments are only data for the monitor (unless the line pipes into a shell or interpreter).
-MONITOR_DATA = DATA_COMMANDS + ('jq', 'head', 'tail', 'wc', 'sort', 'uniq', 'cut', 'tr', 'ls', 'stat', 'date',
-                                'basename', 'dirname', 'realpath', 'test', '[', 'true', 'false', ':')
-# Programs that run a command or code given as an argument: an argument from a variable cannot be read.
-RUNNERS = ('sh', 'bash', 'dash', 'zsh', 'ksh', 'eval', 'source', '.', 'python', 'python3', 'perl', 'node', 'ruby',
-           'timeout', 'nice', 'nohup', 'stdbuf', 'ionice', 'setsid', 'sudo', 'doas', 'exec', 'watch', 'flock',
-           'chrt', 'taskset', 'parallel', 'ssh', 'su', 'script', 'busybox', 'env', 'command')
-VAR_WORD = re.compile(r"\$\{?[\w@*#?!-]+\}?|__SUBST__")
 SUBST_HEREDOC = re.compile(r"(?<!<)(<<-?[ \t]*(['\"]?)(\w+)\2)([^\n]*)\n(.*?)^([ \t]*\3[ \t]*)$", re.S | re.M)
 
 
@@ -2515,7 +2404,7 @@ def _split_substitutions(text):
 
 
 def _drop_note_heredocs(command):
-    """Drop the body of a heredoc that only `cat` / `tee` store (a note the monitor appends). A body the line runs
+    """Drop the body of a heredoc that only `cat` / `tee` store (a note appended to a file). A body the line runs
     (piped into a shell or interpreter) or an unquoted one holding a substitution stays and is checked."""
     def body(match):
         head = command[command.rfind('\n', 0, match.start()) + 1:match.start()]
@@ -2525,123 +2414,6 @@ def _drop_note_heredocs(command):
             return match.group(0)
         return match.group(1) + match.group(4) + '\n' + match.group(6)
     return SUBST_HEREDOC.sub(body, command)
-
-
-def _unread(tok):
-    return '$' in tok or '`' in tok or '__SUBST__' in tok
-
-
-def _is_integrate(word, command):
-    """`$TEAM_BIN/monitor-integrate.sh` (with TEAM_BIN unset on the line or set to this copy) or its real path."""
-    if os.path.basename(word) != 'monitor-integrate.sh':
-        return False
-    real = os.path.realpath(os.path.join(TEAM_BIN, 'monitor-integrate.sh'))
-    if re.fullmatch(r"\$\{?TEAM_BIN\}?/monitor-integrate\.sh", word):
-        # the value ends at a blank or a shell operator: `TEAM_BIN=X; …`, `TEAM_BIN=X && …`, `TEAM_BIN=X|…`
-        values = re.findall(r"(?<![\w$])TEAM_BIN=([^\s;&|()<>]*)", command)
-        return all(os.path.realpath(v.strip("'\"") + '/monitor-integrate.sh') == real for v in values)
-    return not _unread(word) and os.path.realpath(word) == real
-
-
-def _listing(rest, allowed, short):
-    """`branch` / `tag` arguments that only list: known options, short flags from `short`, and a name pattern only
-    with --list / -l or as the value of an option such as --contains."""
-    listing = any(t == '--list' or (t.startswith('-') and not t.startswith('--') and 'l' in t) for t in rest)
-    i = 0
-    while i < len(rest):
-        tok = rest[i]
-        if tok.startswith('--'):
-            name = tok.split('=', 1)[0]
-            if name not in allowed:
-                return False
-            if name in LIST_VALUE and '=' not in tok:
-                i += 1
-        elif tok.startswith('-') and len(tok) > 1:
-            if not (set(tok[1:]) <= set(short) or re.fullmatch(r"-n\d*", tok)):
-                return False
-        elif not listing:
-            return False
-        i += 1
-    return True
-
-
-def _git_read_only(args):
-    """True when the words after `git` are one read-only call (D105)."""
-    i = 0
-    while i < len(args) and args[i].startswith('-'):
-        if args[i] == '-C' and i + 1 < len(args) and args[i + 1] and not _unread(args[i + 1]):
-            i += 2
-        elif args[i] in ('--no-pager', '-P'):
-            i += 1
-        else:
-            return False  # -c, --exec-path, --git-dir, --work-tree, -p, an empty -C and every other global option
-    if i >= len(args) or _unread(args[i]):
-        return False
-    verb, rest = args[i], args[i + 1:]
-    if any(t.startswith('--output') for t in rest):
-        return False  # diff / log / show --output writes a file
-    if verb in GIT_READS:
-        return True
-    if verb == 'branch':
-        return _listing(rest, BRANCH_LIST, 'avrli')
-    if verb == 'tag':
-        return _listing(rest, TAG_LIST, 'li')
-    if verb == 'worktree':
-        return rest[:1] == ['list'] and set(rest[1:]) <= {'--porcelain', '-v', '--verbose', '-z'}
-    if verb == 'config':
-        positional = [t for t in rest if not t.startswith('-')]
-        return not (set(rest) & CONFIG_WRITE) and (bool(set(rest) & CONFIG_GET) or positional[:1] in (['get'], ['list']))
-    return False
-
-
-def _subcommands(words):
-    """The commands a `find -exec` / `xargs` runs, so each is checked as a command of its own."""
-    base = os.path.basename(words[0])
-    if base == 'find':
-        parts, cur, inside = [words[:1]], None, False
-        for tok in words[1:]:
-            if tok in ('-exec', '-execdir', '-ok', '-okdir'):
-                cur, inside = [], True
-                parts.append(cur)
-            elif inside and tok in ('+', ';', '\\;'):
-                inside = False
-            elif inside:
-                cur.append(tok)
-            else:
-                parts[0].append(tok)
-        return parts
-    if base == 'xargs':
-        i = 1
-        while i < len(words) and words[i].startswith('-'):
-            i += 2 if words[i] in ('-I', '-n', '-P', '-L', '-d', '-E', '-s', '-a') else 1
-        return [words[:i], words[i:]]
-    return None
-
-
-def _monitor_segment_denied(seg, command, runs, depth):
-    """One simple command of a monitor's Bash call."""
-    if any(re.match(r"GIT_\w*(=|$)", t) for t in seg):
-        return True  # GIT_DIR, GIT_CONFIG_*, GIT_EXEC_PATH … point git elsewhere or change what a verb does
-    at = _command_at(seg)
-    if at < 0:
-        return True  # env -S: the program sits inside one string
-    if at >= len(seg):
-        return False
-    words, base = seg[at:], os.path.basename(seg[at])
-    if _is_integrate(words[0], command):
-        return False  # its arguments are data (a commit message may name git verbs)
-    if base in ('sh', 'bash') and len(words) > 1 and _is_integrate(words[1], command):
-        return False
-    if '$' in base or '`' in base or '__SUBST__' in base:
-        return True  # the program comes from a variable or substitution
-    if base in MONITOR_DATA and not runs and not (base == 'rg' and any(t.startswith('--pre') for t in words)):
-        # stored or searched text; only a copy of the git program itself counts
-        return base in DATA_SINKS and any(GIT_NAME.fullmatch(os.path.basename(t)) for t in words[1:])
-    parts = _subcommands(words)
-    if parts:
-        return any(_monitor_segment_denied(p, command, runs, depth) for p in parts[1:] if p) or \
-            _monitor_words_denied(parts[0], command, runs, depth)
-    return _monitor_words_denied(words, command, runs, depth)
 
 
 BRACE = re.compile(r"\{([^{}]*)\}")
@@ -2664,88 +2436,6 @@ def _brace_words(word, limit=64):
                 break
         return out[:limit + 1]
     return [word]
-
-
-def _expanded_git(name, program):
-    """True when the shell can turn this word into the git program by brace or glob expansion. A program word
-    holding glob or brace syntax is never read (it names whatever file matches); an argument counts only when an
-    expansion matches `git` or `git-<verb>` and holds more than wildcards (so `find -name '*'` passes)."""
-    words = _brace_words(name)
-    globbed = [w for w in words if re.search(r"[*?\[]", w)]
-    if program and (len(words) > 1 or globbed):
-        return True
-    if len(words) > 1 and any(w == 'git' or re.fullmatch(r"git-[a-z-]+", w) for w in words):
-        return True
-    return any(w.strip('*?') and (fnmatch.fnmatchcase('git', w) or fnmatch.fnmatchcase('git-merge', w)) for w in globbed)
-
-
-def _monitor_words_denied(words, command, runs, depth):
-    base = os.path.basename(words[0])
-    if base in RUNNERS and any(VAR_WORD.fullmatch(t) for t in words[1:]):
-        return True  # `eval "$x"`, `xargs $g merge`, `bash -c "$x"`: what runs cannot be read
-    for i, tok in enumerate(words):
-        name = os.path.basename(tok)
-        if name == 'git':
-            return not _git_read_only(words[i + 1:])
-        if _expanded_git(name, program=i == 0):
-            return True  # `/usr/bin/gi?`, `g[i]t`, `g{i,x}t`: the shell turns the word into git
-        if re.fullmatch(r"git-[a-z-]+", name):
-            return True  # a git-<verb> program such as git-merge
-        if re.search(r"\s", tok):
-            if _monitor_command_denied(tok, depth + 1):
-                return True  # code given as an argument: `bash -c '…'`, `perl -e '…'`, `ssh host '…'`
-        elif _hidden_git(tok):
-            return True  # git hidden in a word: `G=git`, `$'git'`, `["git","merge"]`
-    return False
-
-
-def _hidden_git(tok):
-    """True when a word holds git as something the shell or an interpreter can run: a piece of a code string or
-    an assignment value (split at every character that is not part of a path) that reads `git`, or a path whose
-    last part is `git` / `git-<verb>`. A `git` directory inside a path (`/srv/git/p`, `~/git/p`, `/srv/git-repos/p`,
-    `/etc/git.d/x`) is a place, not a program."""
-    for part in re.split(r"[^\w./-]+", tok):
-        if '/' in part:
-            name = part.rstrip('/').rsplit('/', 1)[-1]
-            if name == 'git' or re.fullmatch(r"git-[a-z-]+", name):
-                return True
-        elif GIT_NAME.search(part):
-            return True
-    return False
-
-
-def _monitor_command_denied(command, depth=0):
-    if depth > 6 or '\x00' in command:
-        return True
-    command = re.sub(r"\\\r?\n", '', command)  # the shell drops a backslash-newline: `g\<newline>it` is `git`
-    command = _drop_note_heredocs(command)
-    flat, bodies = _split_substitutions(command)
-    if any(_monitor_command_denied(b, depth + 1) for b in bodies):
-        return True
-    for line in flat.split('\n'):
-        if not line.strip():
-            continue
-        tokens = _line_tokens(line)
-        if tokens is None:
-            # unreadable quoting: judge each blank-separated word with its quotes and escapes taken out
-            if 'GIT_' in line or any(_hidden_git(re.sub(r"[\"'\\]", '', w)) for w in line.split()):
-                return True
-            continue
-        runs = bool(RUNS_TEXT.search(line))
-        if any(_monitor_segment_denied(seg, command, runs, depth) for seg in _segments(tokens)):
-            return True
-    return False
-
-
-def monitor_git_denied(data):
-    """A monitor agent's Bash call that runs git other than a read-only call, or runs it in a way the guard cannot
-    read (D105, SEC-T18). Only monitor agents are checked; an error inside the check denies their call."""
-    if not str(data.get('agent_type') or '').endswith('monitor'):
-        return False
-    try:
-        return _monitor_command_denied((data.get('tool_input') or {}).get('command') or '')
-    except Exception:
-        return True
 
 
 QC_WRITE_REASON = (
@@ -2906,73 +2596,19 @@ def checkpoint_armed(transcript):
     return armed
 
 
-MONITOR_DUE = 40 * 60
-MONITOR_SCAN_REASON = (
-    "vr-team guard (vr-team:monitor skill, Leader procedure, Cadence): `monitor: on` in "
-    ".vr-team/local.md, agents are running and no monitor scan has started for over 40 minutes. Before ending "
-    "the turn spawn `vr-team:monitor` with model `sonnet`, mode `scan`, in the background (brief: the four team "
-    "paths, repo root, rules_src, this transcript path, \"report findings per references/monitor-checks.md §2\"), "
-    "and write `monitor-last: <HH:MM> (<n> findings)` in the board notes when it reports.")
-
-
-def monitor_on(root):
-    try:
-        with open(os.path.join(root, '.vr-team', 'local.md'), encoding='utf-8') as fh:
-            return re.search(r'^monitor:\s*on\b', fh.read(), re.M) is not None
-    except OSError:
-        return False
-
-
-def monitor_scan_due(transcript, metas, now=None):
-    """True when no monitor agent runs and none was spawned for MONITOR_DUE seconds.
-
-    The clock starts at the last monitor spawn, else at the session's first team-agent spawn."""
-    if any(str(m.get('agentType') or '').endswith('monitor') for m in metas):
-        return False
-    first = last_monitor = None
-    with open(transcript, encoding='utf-8', errors='ignore') as fh:
-        for line in fh:
-            if '"tool_use"' not in line or 'vr-team:' not in line or '"subagent_type"' not in line:
-                continue
-            try:
-                entry = json.loads(line)
-            except ValueError:
-                continue
-            if entry.get('type') != 'assistant':
-                continue
-            started = _ts(entry.get('timestamp'))
-            for block in (entry.get('message') or {}).get('content') or []:
-                if not isinstance(block, dict) or block.get('type') != 'tool_use' or block.get('name') not in ('Agent', 'Task'):
-                    continue
-                kind = str((block.get('input') or {}).get('subagent_type') or '')
-                if not kind.startswith('vr-team:') or not started:
-                    continue
-                first = first or started
-                if kind == 'vr-team:monitor':
-                    last_monitor = started
-    since = last_monitor or first
-    return bool(since) and (now or time.time()) - since > MONITOR_DUE
-
-
 def stop_check(data):
-    """Stop hook: the leader may not end a turn with agents running and no checkpoint armed, nor skip a due monitor scan."""
+    """Stop hook: the leader may not end a turn with agents running and no checkpoint armed. (The plugin-era monitor
+    cadence is gone, P3-D3: vr-ide schedules the native monitor's scans in code.)"""
     transcript = data.get('transcript_path') or ''
     if data.get('stop_hook_active') or not transcript.endswith('.jsonl') or not leading_run(data):
         return
     root = find_root(data.get('cwd'))
     if not root or guard_off(root) or hotfix_active(data):
         return
-    metas = []
-    agents = running_agents(transcript, metas)
-    if not agents:
-        return
-    reasons = []
-    if not checkpoint_armed(transcript):
-        reasons.append(CHECKPOINT_REASON + ' Running: ' + ', '.join(agents[:6]) + '.')
-    if monitor_on(root) and monitor_scan_due(transcript, metas):
-        reasons.append(MONITOR_SCAN_REASON)
-    if reasons:
-        print(json.dumps({'decision': 'block', 'reason': ' '.join(reasons)}))
+    agents = running_agents(transcript)
+    if agents and not checkpoint_armed(transcript):
+        reason = CHECKPOINT_REASON + ' Running: ' + ', '.join(agents[:6]) + '.'
+        print(json.dumps({'decision': 'block', 'reason': reason}))
 
 
 def deny(reason):
@@ -2981,13 +2617,6 @@ def deny(reason):
 
 
 EVENT = {}
-
-
-def _monitor_bash(data):
-    kind = str(data.get('agent_type') or '')
-    return bool(data.get('hook_event_name') == 'PreToolUse' and data.get('agent_id') and (
-        (data.get('tool_name') == 'Bash' and kind.endswith('monitor'))
-        or (data.get('tool_name') in EDIT_TOOLS and kind == 'vr-team:monitor')))
 
 
 def main():
@@ -3009,17 +2638,15 @@ def main():
                 'hookEventName': 'UserPromptSubmit',
                 'additionalContext': HOTFIX_NOTE_ON if state == 'on' else HOTFIX_NOTE_OFF}}))
         return
+    # SEC-M1: first, so neither a guard switched off, a call made outside the run root nor an error in a later
+    # check lets the monitor write or run a shell.
+    if monitor_denied(data):
+        deny(MONITOR_REASON)
+        return
     root = find_run_root(data)
     active = bool(root) and not guard_off(root)
     agent = bool(data.get('agent_id'))
     tool = data.get('tool_name')
-    # SEC-T18: before the run-root / leader_guard return, so neither a guard switched off nor a call made from
-    # outside the run root lets a monitor move git state or switch the guard off.
-    if _monitor_agent(data, active):
-        reason = monitor_denied(data)
-        if reason:
-            deny(reason)
-            return
     # Native mode: before the run-root return, since a native board may be only `02_tasks-<feature>.md` (no
     # `02_tasks.md` for find_root); the path test itself names the board files.
     if native_board_denied(data):
@@ -3051,9 +2678,6 @@ def main():
         return
     if agent and tool == 'Bash' and inline_write_denied(data):
         deny(WRITE_REASON)
-        return
-    if agent and tool in ('Edit', 'Write', 'MultiEdit', 'NotebookEdit') and monitor_write_denied(data, root):
-        deny(MONITOR_REASON)
         return
     if agent and tool in ('Edit', 'Write', 'MultiEdit', 'NotebookEdit'):
         others = qc_write_denied(data, root)
@@ -3101,6 +2725,6 @@ def main():
 if __name__ == '__main__':
     try:
         main()
-    except Exception:  # never block on a guard failure, except a monitor's Bash call (D105: that check fails closed)
-        if _monitor_bash(EVENT):
-            deny(MONITOR_GIT_REASON)
+    except Exception:  # never block on a guard failure, except a monitor's write or shell call (SEC-M1 fails closed)
+        if EVENT.get('hook_event_name') == 'PreToolUse' and monitor_denied(EVENT):
+            deny(MONITOR_REASON)
