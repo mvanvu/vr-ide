@@ -216,7 +216,13 @@ impl OrchestratorLock {
     /// L1): another runtime can take it at once, and every owner store on this lock refuses
     /// writes from then on ([`StoreError::Released`]).
     pub fn release(&self) {
-        drop(self.fd.lock().unwrap_or_else(|e| e.into_inner()).take());
+        let fd = self.fd.lock().unwrap_or_else(|e| e.into_inner()).take();
+        // Unlock, not only close: a child another thread forked meanwhile shares the open file
+        // until it execs, and a close alone would leave the lock held for that long (RL-1b).
+        if let Some(fd) = &fd {
+            let _ = rustix::fs::flock(fd, FlockOperation::Unlock);
+        }
+        drop(fd);
     }
 
     /// Whether this lock was taken on `repo` (same `.vr-team/` folder, as `BoardStore::open`
