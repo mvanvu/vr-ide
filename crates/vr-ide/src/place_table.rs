@@ -10,14 +10,17 @@
 pub enum Where {
     /// Touches no workspace path (editing the buffer, panels, the theme).
     Any,
-    /// Acts on the workspace through the window's place (`App::fs()`, server terminals).
-    RemoteOk,
-    /// Works only on the local disk; a remote window refuses it with
-    /// "<feature> is not available in an SSH workspace yet".
+    /// Acts on a place's workspace: the place of the object it acts on (a document, a result,
+    /// an explorer row) or else the active place (`App::active_place`), through that place's
+    /// own file system and terminals. Runs on every place.
+    Placed,
+    /// Works only on the local disk; refused with "<feature> is not available in an SSH
+    /// workspace yet" while an SSH place is active (SEC-S3; until S10a: in the old remote
+    /// window, `App::place_allows`).
     LocalOnly(&'static str),
 }
 
-use Where::{Any, LocalOnly, RemoteOk};
+use Where::{Any, LocalOnly, Placed};
 
 pub const REPLACE_FILES: Where = LocalOnly("Replace in files");
 const AI_CHANGES: Where = LocalOnly("AI change review");
@@ -25,7 +28,10 @@ const WORKSPACE_FILE: Where = LocalOnly("Saving a workspace file");
 pub const RECENT_WORKSPACES: Where = LocalOnly("Opening a recent workspace");
 /// SEC-R8: the folder picker lists the local disk, so a remote window never opens it.
 pub const LOCAL_FOLDER: Where = LocalOnly("Opening a local folder");
-/// AC-R19: a remote window opens no plain `ssh` tab.
+/// AC-R19: a remote window opens no plain `ssh` tab. A plain `ssh` tab runs on this machine
+/// and its folder is LOCAL (`commands::ssh` `active_base`), so with the old remote window gone
+/// it becomes `Any`; S10a makes that change when `place_allows` follows the active place (B5:
+/// until then `place_tests` keeps asserting this row).
 const PLAIN_SSH: Where = LocalOnly("A plain SSH tab");
 /// T4a: the team copy and its `--plugin-dir` path are on the local disk; a server claude
 /// could not load them.
@@ -43,13 +49,13 @@ pub const COMMANDS: &[(&str, Where)] = &[
     // D116: restarts the local vr-ide; a remote window comes back as its session restore does
     // (the workspace first in the recent remote list, reconnected from there).
     ("ide.reload", Any),
-    ("file.save", RemoteOk),
-    ("file.save_as", RemoteOk),
-    ("file.save_overwrite", RemoteOk),
-    ("file.close", RemoteOk),
-    ("file.open", RemoteOk),
-    ("file.reload", RemoteOk),
-    ("file.goto", RemoteOk),
+    ("file.save", Placed),
+    ("file.save_as", Placed),
+    ("file.save_overwrite", Placed),
+    ("file.close", Placed),
+    ("file.open", Placed),
+    ("file.reload", Placed),
+    ("file.goto", Placed),
     ("edit.undo", Any),
     ("edit.redo", Any),
     ("edit.copy", Any),
@@ -65,28 +71,28 @@ pub const COMMANDS: &[(&str, Where)] = &[
     ("edit.toggle_comment", Any),
     ("editor.edit_mode", Any),
     ("editor.read_mode", Any),
-    ("editor.toggle_blame", RemoteOk),
+    ("editor.toggle_blame", Placed),
     ("tab.next", Any),
     ("tab.prev", Any),
     ("nav.goto_line", Any),
     ("focus.cycle", Any),
     ("focus.editor", Any),
-    ("explorer.toggle", RemoteOk),
-    ("explorer.focus", RemoteOk),
-    ("explorer.toggle_focus", RemoteOk),
-    ("explorer.reveal", RemoteOk),
-    ("explorer.new", RemoteOk),
-    ("explorer.new_file", RemoteOk),
-    ("explorer.new_folder", RemoteOk),
-    ("explorer.rename", RemoteOk),
-    ("explorer.copy", RemoteOk),
-    ("explorer.cut", RemoteOk),
-    ("explorer.paste", RemoteOk),
-    ("explorer.move", RemoteOk),
-    ("explorer.delete", RemoteOk),
-    ("explorer.toggle_hidden", RemoteOk),
-    ("explorer.toggle_ignored", RemoteOk),
-    ("explorer.search_folder", RemoteOk),
+    ("explorer.toggle", Placed),
+    ("explorer.focus", Placed),
+    ("explorer.toggle_focus", Placed),
+    ("explorer.reveal", Placed),
+    ("explorer.new", Placed),
+    ("explorer.new_file", Placed),
+    ("explorer.new_folder", Placed),
+    ("explorer.rename", Placed),
+    ("explorer.copy", Placed),
+    ("explorer.cut", Placed),
+    ("explorer.paste", Placed),
+    ("explorer.move", Placed),
+    ("explorer.delete", Placed),
+    ("explorer.toggle_hidden", Placed),
+    ("explorer.toggle_ignored", Placed),
+    ("explorer.search_folder", Placed),
     ("explorer.replace_folder", LocalOnly("Replace in folder")),
     ("find.open", Any),
     ("find.next", Any),
@@ -94,14 +100,14 @@ pub const COMMANDS: &[(&str, Where)] = &[
     ("find.replace_open", Any),
     ("find.replace_one", Any),
     ("find.replace_all", Any),
-    ("search.project", RemoteOk),
-    ("search.workspace_folder", RemoteOk),
-    ("search.next_result", RemoteOk),
-    ("search.prev_result", RemoteOk),
+    ("search.project", Placed),
+    ("search.workspace_folder", Placed),
+    ("search.next_result", Placed),
+    ("search.prev_result", Placed),
     ("search.replace_project", REPLACE_FILES),
     ("search.replace_workspace_folder", REPLACE_FILES),
-    ("terminal.new", RemoteOk),
-    ("terminal.toggle", RemoteOk),
+    ("terminal.new", Placed),
+    ("terminal.toggle", Placed),
     ("terminal.close", Any),
     ("terminal.hide", Any),
     ("terminal.next", Any),
@@ -111,9 +117,9 @@ pub const COMMANDS: &[(&str, Where)] = &[
     ("terminal.toggle_position", Any),
     ("terminal.full_screen", Any),
     ("workspace.add_workspace", LOCAL_FOLDER),
-    ("workspace.add_folder", RemoteOk),
-    ("workspace.remove_folder", RemoteOk),
-    ("workspace.open", RemoteOk),
+    ("workspace.add_folder", Placed),
+    ("workspace.remove_folder", Placed),
+    ("workspace.open", Placed),
     ("workspace.save_as", WORKSPACE_FILE),
     ("workspace.open_recent", RECENT_WORKSPACES),
     ("ssh.connect", PLAIN_SSH),
@@ -122,8 +128,8 @@ pub const COMMANDS: &[(&str, Where)] = &[
     // Act on the window's own link; a local window gets "not connected".
     ("remote.disconnect", Any),
     ("remote.retry", Any),
-    ("ai.toggle", RemoteOk),
-    ("ai.new", RemoteOk),
+    ("ai.toggle", Placed),
+    ("ai.new", Placed),
     ("ai.next", Any),
     ("ai.prev", Any),
     ("ai.grow", Any),
@@ -147,9 +153,9 @@ pub const COMMANDS: &[(&str, Where)] = &[
 
 /// Every slash command name (without the slash).
 pub const SLASH: &[(&str, Where)] = &[
-    ("save-as", RemoteOk),
-    ("reload-file", RemoteOk),
-    ("rename", RemoteOk),
+    ("save-as", Placed),
+    ("reload-file", Placed),
+    ("rename", Placed),
     ("copy-path", Any),
     ("copy-relpath", Any),
     ("recent", LocalOnly("Opening a recent file")),
@@ -163,19 +169,19 @@ pub const SLASH: &[(&str, Where)] = &[
     ("lang", Any),
     ("term right", Any),
     ("term bottom", Any),
-    ("run", RemoteOk),
-    ("ai", RemoteOk),
+    ("run", Placed),
+    ("ai", Placed),
     ("team", AI_TEAM),
     ("ssh", PLAIN_SSH),
     ("remote", Any),
-    ("ws add", RemoteOk),
-    ("ws remove", RemoteOk),
+    ("ws add", Placed),
+    ("ws remove", Placed),
     ("ws save", WORKSPACE_FILE),
-    ("ws open", RemoteOk),
+    ("ws open", Placed),
     ("ws recent", RECENT_WORKSPACES),
     ("theme", Any),
-    ("hidden", RemoteOk),
-    ("ignored", RemoteOk),
+    ("hidden", Placed),
+    ("ignored", Placed),
     ("set", Any),
     // D36 Q5: they open local files.
     ("config", LocalOnly("Editing settings.toml")),

@@ -67,12 +67,23 @@ fn add_folder(app: &mut App, _: CmdArgs) -> CmdResult {
 /// The root under the explorer cursor (its row's menu, or the command with the explorer
 /// focused on a root row); otherwise the list of roots to pick from. Nothing on disk is
 /// touched and no tab closes (W-1).
+///
+/// Only a row of the window's own tree names one of its roots: a folder row of another
+/// place's section is refused with one notice naming that place, so a server folder never
+/// removes the local root of the same path (SEC-S2).
 fn remove_folder(app: &mut App, _: CmdArgs) -> CmdResult {
-    let on_root = (app.focus == Focus::Explorer)
+    let row = (app.focus == Focus::Explorer)
         .then(|| app.explorer.current())
         .flatten()
-        .filter(|r| r.depth == 0)
-        .map(|r| r.path.clone());
+        .filter(|r| r.depth == 0);
+    if let Some(r) = row
+        && r.place != app.explorer.place
+    {
+        let place = r.place;
+        super::explorer::refuse_other_place(app, place);
+        return Ok(());
+    }
+    let on_root = row.map(|r| r.path.clone());
     let Some(path) = on_root else {
         open_slash(app, "/ws remove ");
         return Ok(());

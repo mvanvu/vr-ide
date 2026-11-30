@@ -1287,3 +1287,206 @@ fn path_completion_lists_a_folder_once_while_the_window_is_open() {
     typ(&mut app, "dir/");
     assert_eq!(crate::commands::slash::dir_listings(), listed + 1);
 }
+
+// ---- S9: path arguments and workspace folders per place (plan ssh-ws §3, SEC-S1, SEC-S2) ----
+
+use crate::places::{Live, PlaceId, SshState, SshWorkspace};
+
+/// The open tab becomes a file of SSH place `place` (its path string unchanged).
+fn on_place(app: &mut App, place: PlaceId) {
+    let i = app.active;
+    app.views[i].place = place;
+}
+
+/// A window whose own folders are `W` (holding `local-only.txt` and `src/`) and `other`, with
+/// `W/local-only.txt` open, and a live SSH place whose server keeps the same path `W` holding `server-only.txt`
+/// and `src/` (the testkit server serves it from under its prefix). Only a listing through the
+/// SSH place's own file system shows the server's names.
+struct Placed {
+    _tmp: tempfile::TempDir,
+    _install: tempfile::TempDir,
+    _handle: vr_remote::testkit::ServerHandle,
+    app: App,
+    ssh: PlaceId,
+    w: PathBuf,
+    other: PathBuf,
+    /// The server home the helper reported.
+    home: PathBuf,
+}
+
+fn placed() -> Placed {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let w = base.join("w");
+    let prefix = base.join("srv");
+    let server = prefix.join(w.strip_prefix("/").unwrap());
+    for (dir, names) in [(&w, "local-only.txt"), (&server, "server-only.txt")] {
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join(names), "x\n").unwrap();
+    }
+    // A second local root: the last folder of a workspace is never removed, so a removal
+    // that went to `W` would show.
+    let other = base.join("other");
+    std::fs::create_dir(&other).unwrap();
+    let (mut app, _) = test_app(&w);
+    app.add_root(&other).unwrap();
+    app.explorer.visible = true;
+    crate::commands::explorer::ensure_loaded(&mut app);
+    app.open_path(&w.join("local-only.txt")).unwrap();
+    let install = tempfile::tempdir().unwrap();
+    let (remote, handle) = vr_remote::testkit::remote_at(install.path(), &prefix);
+    let home = remote.info().home.clone();
+    let rfs = vr_remote::fs::RemoteFs::new(remote.clone());
+    assert_eq!(rfs.open_root(&w).unwrap(), w);
+    let id = app.places.reserve_id();
+    let live = Live {
+        remote,
+        fs: vr_fs::PlaceFs::remote(id, std::sync::Arc::new(rfs)).unwrap(),
+        server: None,
+        link: None,
+        life: None,
+    };
+    let state = SshState::Live(Box::new(live));
+    let mut ws = SshWorkspace::new(id, "bob@devbox", "devbox", [0; 16], state);
+    ws.ws.add_checked(w.clone()).unwrap();
+    app.places.insert(ws).unwrap();
+    crate::commands::explorer::sync_places(&mut app);
+    Placed {
+        _tmp: tmp,
+        _install: install,
+        _handle: handle,
+        app,
+        ssh: id,
+        w,
+        other: other.canonicalize().unwrap(),
+        home,
+    }
+}
+
+/// SEC-R8, SEC-S1: `/save-as` of a server file never looks its path up on this disk. A local
+/// folder of the same name is not "a folder" to the server file; its path is the server's.
+#[test]
+fn save_as_of_a_server_file_never_stats_this_disk() {
+    let (d, _p, mut app, _) = app_with_file("a\n");
+    std::fs::create_dir(d.path().join("sub")).unwrap();
+    let ssh = app.places.test_add("bob@devbox");
+    on_place(&mut app, ssh);
+    slash(&mut app, "/save-as sub");
+    key(&mut app, KeyCode::Enter);
+    assert_ne!(error(&app).as_deref(), Some("sub is a folder"));
+    assert!(!d.path().join("sub").join("a.txt").exists());
+    assert_eq!(std::fs::read_dir(d.path().join("sub")).unwrap().count(), 0);
+}
+
+/// SEC-S1: path completion of a server file's `/save-as` lists nothing of this disk; a place
+/// with no connection lists nothing at all. The same tab as a LOCAL file lists this disk.
+#[test]
+fn save_as_completion_of_a_server_file_lists_no_local_folder() {
+    let (d, _p, mut app, _) = app_with_file("a\n");
+    std::fs::create_dir(d.path().join("sub")).unwrap();
+    slash(&mut app, "/save-as su");
+    assert_eq!(titles(&app), ["sub/"]);
+    key(&mut app, KeyCode::Esc);
+    let ssh = app.places.test_add("bob@devbox");
+    on_place(&mut app, ssh);
+    slash(&mut app, "/save-as su");
+    // No candidate: only the command's own row.
+    assert_eq!(titles(&app), ["/save-as [path]"]);
+    key(&mut app, KeyCode::Tab);
+    assert_eq!(input(&app), "/save-as su");
+}
+
+/// AC-S2, SEC-S1, SEC-S2: a live SSH place's file completes from that server's folder of the
+/// same path, through the place's own file system; this disk's names never show. A LOCAL
+/// listing of the same folder held by the window (`/ws add` is the window's own workspace)
+/// is never served for the server folder.
+#[test]
+fn save_as_completion_lists_the_server_folder_of_a_live_place() {
+    let mut f = placed();
+    let app = &mut f.app;
+    slash(app, "/save-as l");
+    assert_eq!(titles(app), ["local-only.txt"], "a LOCAL file: this disk");
+    key(app, KeyCode::Esc);
+    on_place(app, f.ssh);
+    slash(app, "/ws add ");
+    assert_eq!(titles(app), ["src/"], "/ws: the window's own folder");
+    set(app, "/save-as s");
+    assert_eq!(titles(app), ["server-only.txt", "src/"]);
+    set(app, "/save-as l");
+    assert_eq!(titles(app), ["/save-as [path]"], "no candidate");
+    // `~` is that server's home; `~user` names no folder there.
+    let at = |app: &App, arg: &str| slash::resolve_arg_at(app, f.ssh, arg);
+    assert_eq!(at(app, "~/x").unwrap(), f.home.join("x"));
+    assert_eq!(at(app, "x").unwrap(), f.w.join("x"));
+    assert!(at(app, "~alice/x").is_err());
+}
+
+/// SEC-S2: `/ws remove` without a name removes the active file's root only when that file is
+/// the window's own: a server file of the same path is refused, every root kept.
+#[test]
+fn ws_remove_without_a_name_never_follows_a_server_file() {
+    let mut f = placed();
+    let app = &mut f.app;
+    on_place(app, f.ssh);
+    slash(app, "/ws remove");
+    key(app, KeyCode::Enter);
+    let want = app.tf(
+        "slash.ws_remove_other_place",
+        &[("place", &"SSH: bob@devbox")],
+    );
+    assert_eq!(error(app), Some(want));
+    assert_eq!(root_paths(app), [f.w.clone(), f.other.clone()]);
+}
+
+/// SEC-S2: Workspace: Remove Folder on the root row of an SSH section whose folder has the path
+/// of a local root removes nothing: one notice names the section. On the window's own root
+/// row it removes that root.
+#[test]
+fn remove_folder_on_a_section_root_keeps_the_local_root_of_the_same_path() {
+    let mut f = placed();
+    let app = &mut f.app;
+    let row = app
+        .explorer
+        .rows
+        .iter()
+        .position(|r| r.place == f.ssh && !r.header && r.depth == 0 && r.path == f.w)
+        .expect("the section's root row");
+    app.explorer.cursor = row;
+    app.focus = Focus::Explorer;
+    app.notices.clear();
+    assert!(app.run_command("workspace.remove_folder", crate::commands::CmdArgs::None));
+    assert_eq!(root_paths(app), [f.w.clone(), f.other.clone()]);
+    let want = app.tf("explorer.other_place", &[("place", &"SSH: bob@devbox")]);
+    assert_eq!(notices(app), want);
+    let own = app
+        .explorer
+        .rows
+        .iter()
+        .position(|r| r.place == app.explorer.place && r.depth == 0 && r.path == f.w)
+        .expect("the window's root row");
+    app.explorer.cursor = own;
+    assert!(app.run_command("workspace.remove_folder", crate::commands::CmdArgs::None));
+    assert_eq!(root_paths(app), [f.other.clone()]);
+}
+
+/// D36 Q4: while an SSH place is the active one, `/ai <tool> @` offers none of this
+/// machine's accounts; with LOCAL active it does.
+#[test]
+fn ai_account_completion_is_local_only() {
+    let d = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    crate::ai::accounts::create(state.path(), "claude", "work").unwrap();
+    let (mut app, _) = test_app(d.path());
+    app.ai.state_dir = Some(state.path().to_path_buf());
+    let ssh = app.places.test_add("bob@devbox");
+    app.places.last = ssh;
+    assert_eq!(app.active_place(), ssh);
+    slash(&mut app, "/ai claude @w");
+    key(&mut app, KeyCode::Tab);
+    assert_eq!(input(&app), "/ai claude @w");
+    key(&mut app, KeyCode::Esc);
+    app.places.last = PlaceId::LOCAL;
+    slash(&mut app, "/ai claude @w");
+    key(&mut app, KeyCode::Tab);
+    assert_eq!(input(&app), "/ai claude @work");
+}
