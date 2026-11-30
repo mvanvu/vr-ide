@@ -1490,3 +1490,187 @@ fn ai_account_completion_is_local_only() {
     key(&mut app, KeyCode::Tab);
     assert_eq!(input(&app), "/ai claude @work");
 }
+
+// ---- S9 fix round 1 (review_S9.md findings 1-4) ------------------------------------------------
+
+/// The server folder that the testkit server of [`placed`] serves for path `w`.
+fn server_dir_of(w: &Path) -> PathBuf {
+    w.parent()
+        .unwrap()
+        .join("srv")
+        .join(w.strip_prefix("/").unwrap())
+}
+
+/// SEC-S1: `/rename` of a server file never renames the local file of the same path; it is
+/// refused, naming the place, before anything is read on either side.
+#[test]
+fn rename_of_a_server_file_renames_nothing_on_this_disk() {
+    let mut f = placed();
+    let app = &mut f.app;
+    let server = server_dir_of(&f.w);
+    let server_before = std::fs::read_dir(&server).unwrap().count();
+    on_place(app, f.ssh);
+    slash(app, "/rename x.txt");
+    key(app, KeyCode::Enter);
+    let want = app.tf("explorer.other_place", &[("place", &"SSH: bob@devbox")]);
+    assert_eq!(error(app), Some(want));
+    assert!(f.w.join("local-only.txt").exists(), "the local file stays");
+    assert!(!f.w.join("x.txt").exists());
+    assert!(!server.join("x.txt").exists());
+    assert_eq!(std::fs::read_dir(&server).unwrap().count(), server_before);
+    let doc = app.active_doc().unwrap();
+    assert_eq!(
+        doc.path.as_deref(),
+        Some(f.w.join("local-only.txt").as_path())
+    );
+}
+
+/// Starts a shell through `/run`'s own path into the active terminal of the active place and
+/// waits until that shell holds its terminal (the state in which `/run` types into it).
+fn idle_shell(app: &mut App) {
+    crate::commands::terminal::type_line(
+        app,
+        "true",
+        crate::commands::terminal::LineTarget::Active,
+    )
+    .unwrap();
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let t = app.terminal.active_tab().unwrap();
+        if t.running() && t.shell_in_foreground() {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the shell never held its terminal"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// USER-13, SEC-S1: `/run` completes file names of the place its line runs on. With the
+/// editor's file LOCAL and the active terminal an idle server shell, the line goes to that
+/// shell, so the server's names are offered, never this disk's.
+#[test]
+fn run_completion_follows_the_server_shell_it_types_into() {
+    let mut f = placed();
+    let app = &mut f.app;
+    on_place(app, f.ssh);
+    app.focus = Focus::Editor;
+    idle_shell(app);
+    let tab = app.terminal.active_tab().unwrap();
+    assert_eq!(app.tab_place(tab), f.ssh, "a server shell");
+    on_place(app, PlaceId::LOCAL);
+    app.focus = Focus::Editor;
+    assert_eq!(crate::commands::terminal::line_place(app), f.ssh);
+    // Tab completes a file argument of `/run` (`completion_tests::run_completes_file_arguments_not_the_program`).
+    slash(app, "/run cat lo");
+    key(app, KeyCode::Tab);
+    assert_eq!(input(app), "/run cat lo", "no name of this disk");
+    set(app, "/run cat se");
+    key(app, KeyCode::Tab);
+    assert_eq!(input(app), "/run cat server-only.txt ");
+    key(app, KeyCode::Esc);
+    crate::commands::terminal::close_tab(app, 0);
+}
+
+/// USER-13, SEC-S1: the reverse: a server file in the editor and an idle local shell as the
+/// active terminal; the line runs on this machine, so this disk's names are offered.
+#[test]
+fn run_completion_follows_the_local_shell_it_types_into() {
+    let mut f = placed();
+    let app = &mut f.app;
+    use_sh(app);
+    app.focus = Focus::Editor;
+    idle_shell(app);
+    let tab = app.terminal.active_tab().unwrap();
+    assert_eq!(app.tab_place(tab), PlaceId::LOCAL, "a local shell");
+    on_place(app, f.ssh);
+    app.focus = Focus::Editor;
+    assert_eq!(crate::commands::terminal::line_place(app), PlaceId::LOCAL);
+    slash(app, "/run cat se");
+    key(app, KeyCode::Tab);
+    assert_eq!(input(app), "/run cat se", "no name of the server");
+    set(app, "/run cat lo");
+    key(app, KeyCode::Tab);
+    assert_eq!(input(app), "/run cat local-only.txt ");
+    key(app, KeyCode::Esc);
+    // Without a terminal the line starts a new one on the active (the file's) place.
+    crate::commands::terminal::close_tab(app, 0);
+    app.focus = Focus::Editor;
+    assert_eq!(crate::commands::terminal::line_place(app), f.ssh);
+}
+
+/// `/copy-relpath` of a server file is relative to that server's own folder, never to a
+/// local root that holds the same path string.
+#[test]
+fn copy_relpath_of_a_server_file_uses_the_server_root() {
+    let (d, _p, mut app, clip) = app_with_file("a\n");
+    std::fs::create_dir(d.path().join("src")).unwrap();
+    let file = d.path().join("src/m.rs");
+    std::fs::write(&file, "").unwrap();
+    app.open_path(&file).unwrap();
+    let ssh = app.places.test_add("bob@devbox");
+    on_place(&mut app, ssh);
+    let path = app.active_doc().unwrap().path.clone().unwrap();
+    // No server folder holds it yet: the local root of the same path is not its folder.
+    slash(&mut app, "/copy-relpath");
+    key(&mut app, KeyCode::Enter);
+    let want = app.tf("slash.not_in_root", &[("path", &path.display())]);
+    assert_eq!(error(&app), Some(want));
+    key(&mut app, KeyCode::Esc);
+    let server_root = path.parent().unwrap().to_path_buf();
+    let ws = &mut app.places.ssh_mut(ssh).unwrap().ws;
+    ws.add_checked(server_root).unwrap();
+    slash(&mut app, "/copy-relpath");
+    key(&mut app, KeyCode::Enter);
+    assert!(app.palette.is_none(), "{:?}", error(&app));
+    assert_eq!(clip.contents().unwrap(), "m.rs");
+}
+
+/// D133, the declared B5 exception (SEC-R8): in the old remote window `/save-as` takes the
+/// typed path as the server's: `~` is the server home, `~user` is refused, and a relative path
+/// with no server folder open starts from the server home, never from this machine's.
+#[test]
+fn old_remote_window_save_as_takes_tilde_and_base_from_the_server_home() {
+    let mut app = App::with_workspace(
+        crate::workspace::Workspace::empty(),
+        vr_config::Keymap::load(None).0,
+        vr_config::Settings::default(),
+        Box::new(crate::clipboard::MemoryClipboard::new()),
+    );
+    app.enter_settle = Duration::ZERO;
+    app.enter_repeat_gap = Duration::ZERO;
+    app.docs.push(vr_core::Document::untitled());
+    app.views.push(Default::default());
+    app.active = app.docs.len() - 1;
+    let install = tempfile::tempdir().unwrap();
+    let server_home = PathBuf::from("/srv-home/bob");
+    let home = server_home.clone();
+    let (remote, _handle) = vr_remote::testkit::remote_with_info(
+        install.path(),
+        None,
+        vr_remote::testkit::session_options(),
+        move |i| i.home = home,
+    );
+    let fs = vr_remote::fs::RemoteFs::new(remote.clone());
+    app.become_remote(crate::place::RemotePlace::new(
+        remote,
+        std::sync::Arc::new(fs),
+    ))
+    .unwrap();
+    let place = app.window_place();
+    assert!(!place.is_local());
+    assert_eq!(slash::arg_place(&app, "save-as"), place);
+    let at = |app: &App, arg: &str| slash::resolve_arg_at(app, place, arg);
+    assert_eq!(at(&app, "~/x").unwrap(), server_home.join("x"));
+    assert_eq!(at(&app, "~").unwrap(), server_home);
+    assert_eq!(at(&app, "x").unwrap(), server_home.join("x"));
+    assert_eq!(at(&app, "/abs/y").unwrap(), PathBuf::from("/abs/y"));
+    // `~alice` names another account's home: `/save-as` refuses it and writes nothing.
+    slash(&mut app, "/save-as ~alice/x");
+    key(&mut app, KeyCode::Enter);
+    let want = app.tf("rconnect.tilde_user", &[("user", &"alice")]);
+    assert_eq!(error(&app), Some(want));
+    assert_eq!(input(&app), "/save-as ~alice/x");
+}

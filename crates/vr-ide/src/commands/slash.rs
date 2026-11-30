@@ -839,11 +839,12 @@ fn ws_path(app: &App, arg: &str) -> Result<PathBuf, String> {
 
 /// The place the path argument of slash command `name` names, decided by code (USER-13):
 /// `/save-as` the active document's ([`super::file::typed_place`]), `/run` the place its
-/// terminal starts on, every other path (`/ws …`) the window's own workspace.
+/// line runs on (the active terminal it types into, else a new one's), every other path
+/// (`/ws …`) the window's own workspace.
 pub(crate) fn arg_place(app: &App, name: &str) -> PlaceId {
     match name {
         "save-as" => super::file::typed_place(app),
-        "run" => super::terminal::new_tab_place(app),
+        "run" => super::terminal::line_place(app),
         _ => app.window_place(),
     }
 }
@@ -1424,6 +1425,11 @@ fn active_file(app: &App) -> Result<PathBuf, String> {
 /// The explorer's rename (same checks, open tabs follow) for the active file, in the
 /// workspace folder that holds it.
 fn rename(app: &mut App, name: &str) -> Result<(), String> {
+    // Until S10a routes a rename per place, only a file of the window's own place is renamed:
+    // a server file's path names nothing on this disk (SEC-S1).
+    if let Some(p) = active_file_place(app).filter(|p| *p != app.window_place()) {
+        return Err(app.tf("explorer.other_place", &[("place", &place_name(app, p))]));
+    }
     let path = active_file(app)?;
     let root = app
         .workspace
@@ -1454,12 +1460,13 @@ fn copy_path(app: &mut App, _: &str) -> Result<(), String> {
     copy_text(app, path.display().to_string())
 }
 
-/// Relative to the workspace folder holding the file (with several roots, its own root).
+/// Relative to the workspace folder holding the file (with several roots, its own root), among
+/// the folders of the file's own place: a server file never takes a local root's path.
 fn copy_relpath(app: &mut App, _: &str) -> Result<(), String> {
     let path = active_file(app)?;
-    let rel = app
-        .workspace
-        .root_of(&path)
+    let place = active_file_place(app).unwrap_or_else(|| app.window_place());
+    let rel = crate::place_jobs::workspace_of(app, place)
+        .and_then(|ws| ws.root_of(&path))
         .and_then(|r| path.strip_prefix(&r.path).ok())
         .map(|p| p.display().to_string())
         .ok_or_else(|| app.tf("slash.not_in_root", &[("path", &path.display())]))?;
