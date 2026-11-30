@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 
 use rustix::fs::{CWD, FlockOperation, Mode, OFlags, RenameFlags};
 use vr_core::place::LocalPath;
-use vr_git_write::{GitWriter, Oid, Options};
+use vr_git_write::{GitWriter, Oid, Options, WriteError};
 
 use super::{LEGACY_STATE_DIR, STATE_DIR};
 use crate::i18n::{Lang, tf};
@@ -101,43 +101,47 @@ pub fn migrate(repo: &LocalPath, run_active: bool, opts: Options) -> Outcome {
     settle(repo, move_now(repo, opts))
 }
 
-/// A failed move whose folder is gone while [`STATE_DIR`] exists: another window moved it
-/// between the checks and the move, so there is nothing to do and nothing to say.
-fn settle(repo: &Path, got: Outcome) -> Outcome {
-    let gone = matches!(
-        std::fs::symlink_metadata(repo.join(LEGACY_STATE_DIR)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound
-    );
+/// The legacy folder was no longer there when this window's move started: nothing was moved
+/// by this window.
+#[derive(Debug, PartialEq, Eq)]
+struct Gone;
+
+/// A move that found the legacy folder gone while [`STATE_DIR`] exists: another window moved
+/// it between the checks and the move, so there is nothing to do and nothing to say. Every
+/// other outcome, a failed move-back included, keeps its notice.
+fn settle(repo: &Path, got: Result<Outcome, Gone>) -> Outcome {
     match got {
-        Outcome::NotMoved(_) if gone && std::fs::symlink_metadata(repo.join(STATE_DIR)).is_ok() => {
-            Outcome::Nothing
-        }
-        got => got,
+        Ok(got) => got,
+        Err(Gone) if std::fs::symlink_metadata(repo.join(STATE_DIR)).is_ok() => Outcome::Nothing,
+        Err(Gone) => Outcome::NotMoved("it is no longer there".into()),
     }
 }
 
 /// The move itself, once the checks passed: `git mv` (+ commit) for a tracked folder, else a
-/// rename.
-fn move_now(repo: &Path, opts: Options) -> Outcome {
+/// rename. [`Gone`] when the folder was missing as the move started.
+fn move_now(repo: &Path, opts: Options) -> Result<Outcome, Gone> {
     let Some(top) = git_top(repo) else {
         return rename(repo);
     };
     let Ok(inner) = repo.strip_prefix(&top) else {
-        return Outcome::NotMoved("the git work tree is not above the folder".into());
+        return Ok(Outcome::NotMoved(
+            "the git work tree is not above the folder".into(),
+        ));
     };
     let (from, to) = (inner.join(LEGACY_STATE_DIR), inner.join(STATE_DIR));
     let writer = match GitWriter::open(&top, opts) {
         Ok(w) => w,
-        Err(e) => return Outcome::NotMoved(e.to_string()),
+        Err(e) => return Ok(Outcome::NotMoved(e.to_string())),
     };
     match writer.tracked_files(&from) {
         Ok(files) if files.is_empty() => rename(repo),
         Ok(_) => match writer.move_dir(&from, &to, MESSAGE) {
-            Ok(Some(oid)) => Outcome::Committed(oid),
-            Ok(None) => Outcome::Staged,
-            Err(e) => Outcome::NotMoved(e.to_string()),
+            Ok(Some(oid)) => Ok(Outcome::Committed(oid)),
+            Ok(None) => Ok(Outcome::Staged),
+            Err(WriteError::Missing(_)) => Err(Gone),
+            Err(e) => Ok(Outcome::NotMoved(e.to_string())),
         },
-        Err(e) => Outcome::NotMoved(e.to_string()),
+        Err(e) => Ok(Outcome::NotMoved(e.to_string())),
     }
 }
 
@@ -149,7 +153,7 @@ fn git_top(repo: &Path) -> Option<PathBuf> {
 }
 
 /// The untracked case: one rename that fails instead of replacing a folder made meanwhile.
-fn rename(repo: &Path) -> Outcome {
+fn rename(repo: &Path) -> Result<Outcome, Gone> {
     match rustix::fs::renameat_with(
         CWD,
         repo.join(LEGACY_STATE_DIR),
@@ -157,8 +161,10 @@ fn rename(repo: &Path) -> Outcome {
         repo.join(STATE_DIR),
         RenameFlags::NOREPLACE,
     ) {
-        Ok(()) => Outcome::Renamed,
-        Err(e) => Outcome::NotMoved(std::io::Error::from(e).to_string()),
+        Ok(()) => Ok(Outcome::Renamed),
+        // ENOENT names the source: STATE_DIR's parent is the repo, which the checks found.
+        Err(rustix::io::Errno::NOENT) => Err(Gone),
+        Err(e) => Ok(Outcome::NotMoved(std::io::Error::from(e).to_string())),
     }
 }
 

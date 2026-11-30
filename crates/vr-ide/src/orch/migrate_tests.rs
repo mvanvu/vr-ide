@@ -380,6 +380,53 @@ fn migrate_after_another_window_moved_the_folder_says_nothing() {
     ));
 }
 
+/// Re-check R2: this window's own double failure (the ref update refused, then the move back
+/// refused too) leaves the folder at the new path, and that is said, never hidden.
+#[test]
+fn migrate_says_so_when_the_move_back_fails_too() {
+    use std::os::unix::fs::PermissionsExt;
+    let r = Repo::new(true);
+    let real = std::env::var_os("PATH")
+        .and_then(|p| {
+            std::env::split_paths(&p)
+                .map(|d| d.join("git"))
+                .find(|g| g.is_file())
+        })
+        .expect("git in PATH");
+    let bin = r.scratch.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let mark = r.scratch.join("ref-refused");
+    // Another commit lands just before our ref update (so it is refused); every `git mv`
+    // after that fails.
+    let script = format!(
+        "#!/bin/sh\nREAL='{real}'\nMARK='{mark}'\ncase \" $* \" in\n*' update-ref '*)\n  c=$(\"$REAL\" commit-tree 'HEAD^{{tree}}' -p HEAD -m other) && \"$REAL\" update-ref HEAD \"$c\" && : > \"$MARK\";;\n*' mv '*)\n  if [ -e \"$MARK\" ]; then echo 'mv refused' >&2; exit 1; fi;;\nesac\nexec \"$REAL\" \"$@\"\n",
+        real = real.display(),
+        mark = mark.display(),
+    );
+    let wrapper = bin.join("git");
+    std::fs::write(&wrapper, script).unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut env = env(&r.home);
+    let mut path = std::ffi::OsString::from(bin.as_os_str());
+    path.push(":");
+    path.push(std::env::var_os("PATH").unwrap_or_default());
+    env[0].1 = path;
+    let opts = Options {
+        env: Some(env),
+        ..Options::default()
+    };
+    let got = migrate(&r.local(), false, opts);
+    let Outcome::NotMoved(why) = &got else {
+        panic!("{got:?}");
+    };
+    assert!(why.contains("could not be moved back"), "{why}");
+    assert!(mark.exists(), "the ref update was refused");
+    assert!(!r.root.join(OLD).exists());
+    assert!(r.root.join(NEW).exists());
+    let (warn, text) = got.notice(Lang::En).unwrap();
+    assert!(warn && text.contains("could not be moved back"), "{text}");
+}
+
 /// D137: every notice has its Vietnamese text, with the folders and values filled in.
 #[test]
 fn migrate_notices_are_translated() {

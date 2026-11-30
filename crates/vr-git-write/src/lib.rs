@@ -40,6 +40,10 @@ pub enum WriteError {
     GitNotFound,
     #[error("refused: {0}")]
     Refused(String),
+    /// [`GitWriter::move_dir`]: the folder to move was not there when the move started (moved
+    /// or removed by someone else); nothing was changed.
+    #[error("{0} does not exist; nothing was moved")]
+    Missing(String),
     #[error("the main worktree is on {found}, not refs/heads/{expected}; nothing was changed")]
     WrongHead { expected: String, found: String },
     #[error(
@@ -293,6 +297,9 @@ impl GitWriter {
         let to = validate::dir_path(&self.root, to)?;
         match std::fs::symlink_metadata(self.root.join(&from)) {
             Ok(m) if m.is_dir() => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(WriteError::Missing(format!("{from:?}")));
+            }
             _ => {
                 return Err(WriteError::Refused(format!(
                     "{from:?} is not a directory here"
@@ -444,31 +451,42 @@ impl GitWriter {
         Ok(Some(new))
     }
 
-    /// `git mv from to`, then proof that the folder landed at `to` itself: a `to` made after
-    /// the caller's absence check takes the folder inside it, which is moved back and refused.
+    /// `git mv from to`, then proof that the folder landed at `to` itself: the directory at
+    /// `to` must be the one that was at `from` (same device and inode). A `to` made after the
+    /// caller's absence check takes the folder inside it, which is moved back and refused.
     fn mv_checked(&self, from: &Path, to: &Path) -> Result<()> {
-        ok(
-            self.runner.git(
-                &self.root,
-                &[os("mv"), os("--"), from.as_os_str(), to.as_os_str()],
-            )?,
-            "mv",
+        use std::os::unix::fs::MetadataExt;
+        let id = |p: &Path| {
+            std::fs::symlink_metadata(self.root.join(p))
+                .ok()
+                .map(|m| (m.dev(), m.ino()))
+        };
+        let Some(folder) = id(from) else {
+            return Err(WriteError::Missing(format!("{from:?}")));
+        };
+        let out = self.runner.git(
+            &self.root,
+            &[os("mv"), os("--"), from.as_os_str(), to.as_os_str()],
         )?;
+        if out.code != 0 && id(from).is_none() {
+            return Err(WriteError::Missing(format!("{from:?}")));
+        }
+        ok(out, "mv")?;
+        if id(to) == Some(folder) {
+            return Ok(());
+        }
         if let Some(name) = from.file_name() {
             let inside = to.join(name);
-            if std::fs::symlink_metadata(self.root.join(&inside)).is_ok() {
+            if id(&inside) == Some(folder) {
                 let back = self.mv_back(&inside, from);
                 return Err(WriteError::Refused(format!(
                     "{to:?} already exists (made meanwhile); {back}"
                 )));
             }
         }
-        if std::fs::symlink_metadata(self.root.join(from)).is_ok() {
-            return Err(WriteError::Refused(format!(
-                "{from:?} is still there after git mv; check {to:?}"
-            )));
-        }
-        Ok(())
+        Err(WriteError::Refused(format!(
+            "{from:?} is not at {to:?} after git mv; check both"
+        )))
     }
 
     /// Undoes a move with `git mv now back`; says where the folder is.

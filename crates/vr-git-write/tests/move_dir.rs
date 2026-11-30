@@ -467,6 +467,48 @@ fn a_target_made_meanwhile_is_never_moved_into() {
     assert_eq!(fx.status(), want);
 }
 
+/// Re-check R1: a folder holding a child of its own name moves whole; the child is not taken
+/// for a sign that the folder went inside an existing target.
+#[test]
+fn a_child_named_like_the_folder_moves_with_it() {
+    let fx = Fx::new();
+    fx.write(".old-team/.old-team/inner.md", "inner\n");
+    fx.git(&["add", ".old-team/.old-team/inner.md"]);
+    fx.git(&["commit", "-q", "-m", "nested"]);
+    fx.write(".old-team/.old-team/loose.md", "loose\n");
+    let before = fx.head();
+    let w = fx.writer();
+    let oid = w
+        .move_dir(Path::new(".old-team"), Path::new(".ai-dev-team"), MSG)
+        .unwrap()
+        .expect("a commit");
+    assert_eq!(oid.as_str(), fx.head());
+    assert_eq!(fx.git(&["rev-parse", "HEAD^"]).trim(), before);
+    assert!(!fx.repo.join(".old-team").exists());
+    assert_eq!(fx.read(".ai-dev-team/.old-team/inner.md"), "inner\n");
+    assert_eq!(fx.read(".ai-dev-team/.old-team/loose.md"), "loose\n");
+    assert_eq!(fx.read(".ai-dev-team/project-profile.md"), "profile\n");
+    assert_eq!(
+        fx.git(&["show", "HEAD:.ai-dev-team/.old-team/inner.md"]),
+        "inner\n"
+    );
+}
+
+/// Re-check R2: a folder that is not there when the move starts is `Missing`, not a refusal,
+/// and nothing changes.
+#[test]
+fn a_folder_gone_before_the_move_is_missing() {
+    let fx = Fx::new();
+    let head = fx.head();
+    let w = fx.writer();
+    let e = w
+        .move_dir(Path::new(".gone-team"), Path::new(".ai-dev-team"), MSG)
+        .unwrap_err();
+    assert!(matches!(e, WriteError::Missing(_)), "{e:?}");
+    assert_eq!(fx.head(), head);
+    assert!(!fx.repo.join(".ai-dev-team").exists());
+}
+
 /// Review F4: a folder that is staged but has never been committed moves in the index only,
 /// with no commit.
 #[test]
