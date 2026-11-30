@@ -362,6 +362,62 @@ fn launch(
     })
 }
 
+/// Marks every fd from 3 up close-on-exec. The fast path lists `/proc/self/fd` (only the fds
+/// that exist, a few dozen) instead of probing every number up to RLIMIT_NOFILE, which can be
+/// a million. Falls back to a bounded per-fd walk when `/proc` is unavailable or `use_proc` is
+/// false. Async-signal-safe: raw system calls and a stack buffer only, no allocation.
+fn cloexec_from_3(nofile: i32, use_proc: bool) {
+    if use_proc && cloexec_from_proc() {
+        return;
+    }
+    for fd in 3..nofile {
+        // SAFETY: only used for the flag change; a closed or invalid fd just fails.
+        let _ = rustix::io::fcntl_setfd(unsafe { BorrowedFd::borrow_raw(fd) }, FdFlags::CLOEXEC);
+    }
+}
+
+/// The `/proc/self/fd` listing for `cloexec_from_3`; false when it could not be completed.
+fn cloexec_from_proc() -> bool {
+    cloexec_from_listing(c"/proc/self/fd")
+}
+
+/// Lists `path` and marks the fds it names; false unless `path` is on procfs, so a replaced or
+/// missing `/proc` can never make the sweep skip a leaked fd.
+fn cloexec_from_listing(path: &std::ffi::CStr) -> bool {
+    let Ok(dir) = rustix::fs::open(
+        path,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) else {
+        return false;
+    };
+    match rustix::fs::fstatfs(&dir) {
+        Ok(st) if st.f_type as u64 == rustix::fs::PROC_SUPER_MAGIC as u64 => {}
+        _ => return false,
+    }
+    let mut buf = [std::mem::MaybeUninit::<u8>::uninit(); 2048];
+    let mut raw = rustix::fs::RawDir::new(&dir, &mut buf);
+    while let Some(entry) = raw.next() {
+        let Ok(entry) = entry else {
+            return false;
+        };
+        let name = entry.file_name().to_bytes();
+        if name.is_empty() || !name.iter().all(u8::is_ascii_digit) {
+            continue;
+        }
+        let mut fd: i32 = 0;
+        for d in name {
+            fd = fd.saturating_mul(10).saturating_add(i32::from(d - b'0'));
+        }
+        if fd >= 3 && fd != dir.as_raw_fd() {
+            // SAFETY: only used for the flag change; a closed fd just fails.
+            let _ =
+                rustix::io::fcntl_setfd(unsafe { BorrowedFd::borrow_raw(fd) }, FdFlags::CLOEXEC);
+        }
+    }
+    true
+}
+
 /// Opens the PTY pair and starts the child on it.
 fn spawn(l: &Launch, size: Winsize) -> std::io::Result<(Child, OwnedFd)> {
     let master =
@@ -409,9 +465,7 @@ fn spawn(l: &Launch, size: Winsize) -> std::io::Result<(Child, OwnedFd)> {
                 rustix::process::umask(m);
             }
             // Nothing of the helper above stdio survives exec, whoever opened it.
-            for fd in 3..nofile {
-                let _ = rustix::io::fcntl_setfd(BorrowedFd::borrow_raw(fd), FdFlags::CLOEXEC);
-            }
+            cloexec_from_3(nofile, true);
             Ok(())
         });
     }
@@ -829,6 +883,48 @@ fn grant(owed: &AtomicUsize, shared: &Shared, n: usize) {
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
+
+    /// Forks a child that applies `cloexec_from_3` and reports whether `fd` is still open
+    /// across exec of `sh` (exit 0 = inherited).
+    fn inherited_after_cloexec(use_proc: bool) -> bool {
+        use std::os::fd::{FromRawFd, IntoRawFd};
+        let file = std::fs::File::open("/dev/null").unwrap();
+        let fd = rustix::io::fcntl_dupfd_cloexec(&file, 10).unwrap();
+        // Clear CLOEXEC on the duplicate.
+        rustix::io::fcntl_setfd(&fd, FdFlags::empty()).unwrap();
+        let raw = fd.into_raw_fd();
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c").arg(format!("[ -e /proc/self/fd/{raw} ]"));
+        cmd.arg0("sh").env_clear();
+        unsafe {
+            cmd.pre_exec(move || {
+                cloexec_from_3(1024, use_proc);
+                Ok(())
+            });
+        }
+        // The shell itself opens nothing at that number, so existence means inherited.
+        let ok = cmd.status().unwrap().success();
+        drop(unsafe { OwnedFd::from_raw_fd(raw) });
+        ok
+    }
+
+    #[test]
+    fn cloexec_proc_listing_stops_fd_inheritance() {
+        assert!(!inherited_after_cloexec(true));
+    }
+
+    #[test]
+    fn cloexec_listing_rejects_a_dir_that_is_not_procfs() {
+        let d = tempfile::tempdir().unwrap();
+        let c = std::ffi::CString::new(d.path().as_os_str().as_bytes()).unwrap();
+        assert!(!cloexec_from_listing(&c));
+        assert!(cloexec_from_listing(c"/proc/self/fd"));
+    }
+
+    #[test]
+    fn cloexec_walk_fallback_stops_fd_inheritance() {
+        assert!(!inherited_after_cloexec(false));
+    }
 
     fn own(vars: &[(&str, &str)]) -> impl Iterator<Item = (OsString, OsString)> {
         vars.iter()
