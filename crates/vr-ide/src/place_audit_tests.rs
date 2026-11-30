@@ -198,7 +198,9 @@ const MARKED: &[(&str, &str, usize)] = &[
     ("commands/slash.rs", "guarded", 7),
     ("commands/slash.rs", "local-state", 3),
     ("commands/ssh.rs", "guarded", 1),
-    ("commands/terminal.rs", "guarded", 4),
+    ("commands/terminal.rs", "guarded", 2),
+    // The new local shell's folder is a `LocalPath` (S5, SEC-S6).
+    ("commands/terminal.rs", "local", 2),
     ("folder_picker.rs", "guarded", 5),
     ("git.rs", "fenced", 4),
     ("git.rs", "guarded", 2),
