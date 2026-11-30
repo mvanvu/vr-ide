@@ -837,6 +837,12 @@ fn finish_save(
                 // a path reach one tab only), and saving it writes a new file, never over this
                 // save (no server version is known for that name, so the file must be absent).
                 app.docs[i].path = Some(target.to_path_buf());
+                // The tab is now a file of the place the bytes went to: a LOCAL tab without a
+                // file of the old remote window (`doc_place` B5) would otherwise read as LOCAL
+                // once it has a path, and its next plain save would miss the server.
+                if let Some(v) = app.views.get_mut(i) {
+                    v.place = place;
+                }
                 let mut kept = Vec::new();
                 for j in crate::commands::file::other_tabs_on(app, i, target)
                     .into_iter()
