@@ -117,6 +117,11 @@ const LOCAL_STATE: &[&str] = &[
     // the test-only fixture origin next to a test's state folder.
     "ai/run_record.rs",
     "ai/plugin_fixture.rs",
+    // P4-2c (D118-6): a read-only look at a local claude account's `settings.json` and
+    // `plugins/installed_plugins.json` (`<state>/accounts/<n>` or the default config folder).
+    // `for_session` returns first in a remote window and for a start without the snapshot;
+    // runtime check: remote_ai_tests' `remote_ai_sessions_scan_no_local_plugin_installs`.
+    "ai/plugin_installs.rs",
     // HU-0: the hand-off files under `<state>/ai/handoff` (0700, owner-checked, opened without
     // following links). `tick` returns first in a remote window, the place table refuses
     // `ai.clear_context` there, and a server session gets no hand-off path.

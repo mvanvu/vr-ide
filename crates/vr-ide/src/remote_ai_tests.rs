@@ -479,6 +479,44 @@ fn remote_ai_sessions_get_no_plugin_dir() {
     assert!(!state.join("team").exists());
 }
 
+/// D118-6 on a server: no local account's ai-dev-team installs are read for a session there,
+/// even when asked with a snapshot kind and an unusable local file (no `enabledPlugins`, no
+/// notice).
+#[test]
+fn remote_ai_sessions_scan_no_local_plugin_installs() {
+    let (_d, root) = project();
+    let local = tempfile::tempdir().unwrap();
+    let config = local.path().canonicalize().unwrap().join(".claude");
+    std::fs::create_dir_all(config.join("projects")).unwrap();
+    std::fs::create_dir_all(config.join("plugins")).unwrap();
+    std::fs::write(config.join("plugins/installed_plugins.json"), "not json").unwrap();
+    let (mut app, _s) = remote_ai_app_after(&root, |app| {
+        app.ai
+            .history_dirs
+            .insert("claude".into(), config.join("projects"));
+        assert_eq!(
+            crate::ai::plugin_installs::config_dir(app, None).as_deref(),
+            Some(config.as_path())
+        );
+    });
+    let claude = vr_config::AiTool {
+        name: "claude".into(),
+        command: "claude".into(),
+        args: vec![],
+        continue_args: vec![],
+        resume_args: vec![],
+    };
+    let snap = local.path().join("snap");
+    let kind = crate::ai::spawn::Kind::Plugin { plugin_dir: &snap };
+    app.notices.clear();
+    assert!(crate::ai::plugin_installs::for_session(&mut app, &claude, None, kind).is_empty());
+    assert!(
+        !notices(&app).contains("could not be checked"),
+        "{}",
+        notices(&app)
+    );
+}
+
 // ---- AC-R5: `+ Add folder…` ---------------------------------------------------------------------
 
 /// With two server folders the picker asks for the folder; `+ Add folder…` opens the server's
