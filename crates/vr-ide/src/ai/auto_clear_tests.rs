@@ -77,10 +77,33 @@ impl Env {
         crate::ai::spawn_session(&mut self.app, &t, None, StartMode::New, &root, None).unwrap();
         let i = self.app.ai.sessions.len() - 1;
         self.app.ai.active = i;
-        wait_for(&self.app, i, |s| s.contains("READY"));
+        wait_for(&self.app, i, |s| {
+            s.contains("READY") && s.contains('\u{276f}')
+        });
         self.settle_files();
-        self.step(0);
+        self.settle(i);
         i
+    }
+
+    /// Passes until the loop has seen all of session `i`'s output: its last output time stays
+    /// the same over several passes with real time between them (the screen can show output
+    /// before the loop's wake flag says so; under load that lag is long). Bounded by [`WAIT`].
+    fn settle(&mut self, i: usize) {
+        let deadline = Instant::now() + WAIT;
+        let mut last = None;
+        let mut same = 0;
+        while same < 5 {
+            assert!(Instant::now() < deadline, "session {i} never went quiet");
+            self.step(1);
+            let seen = self.app.ai.sessions[i].limit_watch.last_output();
+            if seen.is_some() && seen == last {
+                same += 1;
+            } else {
+                same = 0;
+                last = seen;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     /// Waits until the script wrote its environment file.
@@ -127,14 +150,26 @@ impl Env {
         self.step(IDLE.as_millis() as u64 + 1_100);
     }
 
+    /// Idle passes until `done` (output the loop saw late makes a pass not idle yet). Bounded by
+    /// [`WAIT`] of real time.
+    fn idle_until(&mut self, what: &str, done: impl Fn(&Env) -> bool) {
+        let deadline = Instant::now() + WAIT;
+        while !done(self) {
+            assert!(
+                Instant::now() < deadline,
+                "timed out: {what}; notices {:?}; log {:?}",
+                self.notices(),
+                self.log()
+            );
+            self.idle();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     /// A clear typed `/clear`; claude's box is back and the loop types the resume line.
     fn finish_clear(&mut self, i: usize, line: &str) {
         let serial = self.app.ai.sessions[i].serial;
-        assert!(
-            self.app.ai.auto_clear.clearing(serial),
-            "{:?}",
-            self.notices()
-        );
+        self.idle_until("the clear starts", |e| e.app.ai.auto_clear.clearing(serial));
         // The script took this `/clear` (its last log line says whether the file was there);
         // the screen already said CLEARED after an earlier clear.
         let deadline = Instant::now() + WAIT;
@@ -373,7 +408,9 @@ fn a_handoff_clears_then_resumes_in_order() {
     e.idle();
     assert!(e.log().is_empty(), "nothing without a hand-off");
     std::fs::write(&path, "Resume\tthe\u{1b}[31m task T3\n\nnow").unwrap();
-    e.step(1_100);
+    e.idle_until("the hand-off is taken", |_| {
+        path.symlink_metadata().is_err()
+    });
     assert!(
         path.symlink_metadata().is_err(),
         "removed before anything is typed"
@@ -442,8 +479,7 @@ fn input_after_clear_leaves_the_resume_line_to_the_user() {
     let serial = e.app.ai.sessions[i].serial;
     e.idle();
     std::fs::write(e.handoff(i), "go").unwrap();
-    e.step(1_100);
-    assert!(e.app.ai.auto_clear.clearing(serial));
+    e.idle_until("the clear starts", |e| e.app.ai.auto_clear.clearing(serial));
     wait_for(&e.app, i, |s| s.contains("CLEARED"));
     e.app
         .ai
@@ -472,8 +508,10 @@ fn the_rate_limit_holds_a_second_handoff() {
     e.idle();
     assert!(!e.app.ai.auto_clear.clearing(serial));
     assert!(path.exists(), "the hand-off waits for the rate limit");
-    e.step(EVERY.as_millis() as u64);
-    assert!(path.symlink_metadata().is_err());
+    e.t += EVERY;
+    e.idle_until("the second hand-off is taken", |_| {
+        path.symlink_metadata().is_err()
+    });
     e.finish_clear(i, "second");
     assert_eq!(
         e.logged(6),
@@ -498,8 +536,7 @@ fn a_symlinked_handoff_is_refused() {
     let target = e.d.path().join("elsewhere");
     std::fs::write(&target, "do something else").unwrap();
     std::os::unix::fs::symlink(&target, &path).unwrap();
-    e.idle();
-    assert!(path.symlink_metadata().is_err(), "the link is removed");
+    e.idle_until("the link is refused", |_| path.symlink_metadata().is_err());
     assert_eq!(
         std::fs::read_to_string(&target).unwrap(),
         "do something else"
@@ -525,14 +562,13 @@ fn context_fill_asks_for_a_handoff_then_clears() {
     let serial = e.app.ai.sessions[i].serial;
     crate::ai_tests::say(&e.app, i, "ctx");
     wait_for(&e.app, i, |s| s.contains("auto-compact: 9%"));
-    e.step(0);
+    e.settle(i);
     // Above the threshold: nothing.
     e.app.settings.ai_auto_clear_context_left = 5;
     e.idle();
     assert!(!e.app.ai.auto_clear.asked(serial));
     e.app.settings.ai_auto_clear_context_left = 15;
-    e.step(1_100);
-    assert!(e.app.ai.auto_clear.asked(serial));
+    e.idle_until("the request", |e| e.app.ai.auto_clear.asked(serial));
     let log = e.logged(2);
     assert_eq!(log, ["got ctx", &format!("got {ASK_PROMPT}")]);
     assert!(
@@ -540,6 +576,8 @@ fn context_fill_asks_for_a_handoff_then_clears() {
         "{:?}",
         e.notices()
     );
+    // Checked first: the loop's clock runs ahead of the info notice's lifetime.
+    e.settle(i);
     // Asked once: the indicator still on screen asks nothing more.
     e.idle();
     e.idle();
@@ -558,9 +596,8 @@ fn context_fill_without_a_handoff_gives_one_notice() {
     let serial = e.app.ai.sessions[i].serial;
     crate::ai_tests::say(&e.app, i, "ctx");
     wait_for(&e.app, i, |s| s.contains("auto-compact: 9%"));
-    e.step(0);
-    e.idle();
-    assert!(e.app.ai.auto_clear.asked(serial));
+    e.settle(i);
+    e.idle_until("the request", |e| e.app.ai.auto_clear.asked(serial));
     e.logged(2);
     e.step(ASK_WAIT.as_millis() as u64);
     assert!(!e.app.ai.auto_clear.asked(serial));
@@ -765,7 +802,7 @@ fn a_draft_in_the_input_box_blocks_clear_and_ask() {
     let serial = e.app.ai.sessions[i].serial;
     crate::ai_tests::say(&e.app, i, "draft");
     wait_for(&e.app, i, |s| s.contains("half-typed idea"));
-    e.step(0);
+    e.settle(i);
     // At the threshold, but the box holds text: no request.
     e.idle();
     e.idle();
@@ -790,7 +827,7 @@ fn a_draft_in_the_input_box_blocks_clear_and_ask() {
     // The box is empty again.
     crate::ai_tests::say(&e.app, i, "clean");
     wait_for(&e.app, i, |s| s.contains("CLEAN"));
-    e.step(0);
+    e.settle(i);
     e.idle();
     e.finish_clear(i, "resume");
 }
@@ -811,7 +848,7 @@ fn a_folder_at_the_handoff_path_warns_once_per_period() {
             .filter(|n| n.contains("not a plain file of yours"))
             .count()
     };
-    e.idle();
+    e.idle_until("the first warning", |e| warned(e) >= 1);
     assert_eq!(warned(&e), 1);
     for _ in 0..10 {
         e.step(1_100);
@@ -819,7 +856,8 @@ fn a_folder_at_the_handoff_path_warns_once_per_period() {
     assert_eq!(warned(&e), 1, "one warning per period");
     assert!(path.join("inside").exists(), "the session's folder is kept");
     assert!(!e.app.ai.auto_clear.clearing(serial));
-    e.step(EVERY.as_millis() as u64);
+    e.t += EVERY;
+    e.idle_until("the second warning", |e| warned(e) >= 2);
     assert_eq!(warned(&e), 2, "again after the period");
     assert!(e.log().is_empty(), "nothing typed");
 }
