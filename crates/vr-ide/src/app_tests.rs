@@ -732,6 +732,7 @@ pub(crate) const KEYSET_V2: &[(&str, &str, &str)] = &[
     ("global", "ctrl+f8", "terminal.grow"),
     ("global", "ctrl+f9", "terminal.shrink"),
     ("global", "ctrl+f7", "terminal.toggle_position"),
+    ("global", "f11", "terminal.full_screen"),
     ("global", "shift+f2", "editor.toggle_blame"),
     ("global", "f1", "app.palette"),
     ("global", "ctrl+f1", "remote.connect"),
@@ -818,6 +819,7 @@ pub(crate) fn legacy_event(k: &str) -> (Vec<u8>, Option<KeyEvent>) {
         "ctrl+f6" => "\x1b[17;5~",
         "ctrl+f7" => "\x1b[18;5~",
         "ctrl+f12" => "\x1b[24;5~",
+        "f11" => "\x1b[23~",
         "shift+f12" => "\x1b[24;2~",
         other => panic!("no legacy bytes for {other}"),
     };

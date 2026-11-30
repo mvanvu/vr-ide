@@ -75,6 +75,11 @@ pub const COMMANDS: &[CommandSpec] = &[
         run: toggle_position,
     },
     CommandSpec {
+        name: "terminal.full_screen",
+        title: "Terminal: Toggle Full Screen",
+        run: toggle_full,
+    },
+    CommandSpec {
         name: "focus.editor",
         title: "Focus Editor",
         run: focus_editor,
@@ -447,9 +452,15 @@ pub struct TerminalPanel {
     /// Extra environment for new terminals (tests).
     pub env: Vec<(OsString, OsString)>,
     pub scrollback: usize,
-    /// The active tab, a logged-in SSH session, takes the whole window (FR-25); see
-    /// [`full_screen`] for when that is drawn.
+    /// The active tab takes the whole window: chosen with f11 for any tab (Track F), or given
+    /// by an SSH login (FR-25); see [`full_screen`] for when that is drawn.
     pub full: bool,
+    /// The full screen was given by an SSH login or a click on a logged-in SSH tab (FR-25): it
+    /// lasts only while the active tab is that live session. f11 full screen lasts for any tab.
+    full_ssh: bool,
+    /// Whether the panel was shown, and what had the keys, before f11 gave the active tab the
+    /// window: f11 again gives that layout back.
+    full_from: Option<(bool, Focus)>,
     pub selection: Option<Selection>,
     selecting: bool,
     /// The program got a mouse press; drags and the release go to it until that release.
@@ -482,6 +493,8 @@ impl TerminalPanel {
             env: Vec::new(),
             scrollback,
             full: false,
+            full_ssh: false,
+            full_from: None,
             selection: None,
             selecting: false,
             captured: false,
@@ -514,6 +527,21 @@ impl TerminalPanel {
     /// Terminals whose program still runs.
     pub fn running(&self) -> usize {
         self.tabs.iter().filter(|t| t.running()).count()
+    }
+
+    /// Leaves full screen, whichever way it came.
+    fn end_full(&mut self) {
+        self.full = false;
+        self.full_ssh = false;
+        self.full_from = None;
+    }
+
+    /// Another tab becomes active: an SSH login's full screen belonged to that session and
+    /// ends (FR-25); f11 full screen shows the new active tab full (AC-F3).
+    fn end_ssh_full(&mut self) {
+        if self.full_ssh {
+            self.end_full();
+        }
     }
 }
 
@@ -636,7 +664,9 @@ pub(crate) fn take_tab(app: &mut App, i: usize) -> Option<TermTab> {
         return None;
     }
     let tab = p.tabs.remove(i);
-    p.full = false;
+    // f11 full screen goes on with the tab that becomes active (AC-F3); the last tab's close
+    // ends it below (hide).
+    p.end_ssh_full();
     p.selection = None;
     p.captured = false;
     p.tab_drag = None;
@@ -678,7 +708,7 @@ fn held_in_full_screen(app: &mut App) -> bool {
     if !full_screen(app) {
         return false;
     }
-    let back = app.key_hint("terminal.toggle");
+    let back = app.key_hint("terminal.full_screen");
     let text = app.tf("terminal.full_screen", &[("back", &back)]);
     // Repeated presses must not stack copies for when the layout is back.
     if !app.notices.iter().any(|n| n.text == text) {
@@ -879,7 +909,7 @@ fn covered(app: &App) -> bool {
 fn hide(app: &mut App) {
     let p = &mut app.terminal;
     p.visible = false;
-    p.full = false;
+    p.end_full();
     p.selection = None;
     p.selecting = false;
     p.captured = false;
@@ -902,7 +932,7 @@ fn step(app: &mut App, forward: bool) {
     } else {
         (p.active + n - 1) % n
     };
-    p.full = false;
+    p.end_ssh_full();
     p.selection = None;
     // A release now would reach another program.
     p.captured = false;
@@ -997,7 +1027,7 @@ pub(crate) fn push_tab(
         return;
     }
     p.active = p.tabs.len() - 1;
-    p.full = false;
+    p.end_ssh_full();
     p.selection = None;
     p.captured = false;
 }
@@ -1373,36 +1403,94 @@ fn active_session_live(app: &App) -> bool {
         .is_some_and(|t| t.ssh.as_ref().is_some_and(|s| s.logged_in) && t.running())
 }
 
-/// The active tab is drawn full screen (FR-25, AC-S3): it was chosen for it, it is a logged-in
-/// SSH session that still runs, the terminal is where keys go, and no dialog needs the screen
-/// (a quit or close question must be seen, SEC-S17).
+/// Full screen still applies to the active tab: any tab for f11 (Track F); for an SSH login's
+/// full screen (FR-25) only while that tab is a logged-in session that still runs.
+fn full_applies(app: &App) -> bool {
+    has_focus(app) && (!app.terminal.full_ssh || active_session_live(app))
+}
+
+/// The active tab is drawn full screen (FR-25, AC-S3, AC-F1): it was chosen for it, the
+/// terminal is where keys go, and no dialog needs the screen (a quit or close question must
+/// be seen, SEC-S17).
 pub fn full_screen(app: &App) -> bool {
-    app.terminal.full && app.dialog.is_none() && has_focus(app) && active_session_live(app)
+    app.terminal.full && app.dialog.is_none() && full_applies(app)
 }
 
-/// Ends full screen for good once its session ended or something else took the keys (a dialog
-/// only suspends it). Called before keys are routed and before each frame.
+/// Ends full screen for good once an SSH login's session ended or something else took the
+/// keys (a dialog only suspends it). Called before keys are routed and before each frame.
 pub fn sync_full(app: &mut App) {
-    if app.terminal.full && !(has_focus(app) && active_session_live(app)) {
-        app.terminal.full = false;
+    if app.terminal.full && !full_applies(app) {
+        app.terminal.end_full();
     }
 }
 
-/// Gives the active tab the whole window when it is a logged-in SSH session; a no-op for
-/// every other tab.
-pub(crate) fn enter_full(app: &mut App) {
-    if !active_session_live(app) {
-        return;
-    }
-    let p = &mut app.terminal;
-    p.full = true;
-    // The grid changes shape and the tab bar goes: nothing of the old view applies.
+/// The grid changes shape and the tab bar comes or goes: nothing of the old view applies.
+fn reset_view(p: &mut TerminalPanel) {
     p.selection = None;
     p.selecting = false;
     p.captured = false;
     p.resizing = false;
     p.tab_drag = None;
+}
+
+/// Gives the active tab the whole window when it is a logged-in SSH session (FR-25); a no-op
+/// for every other tab. f11 full screen already on stays f11's (it outlives the session).
+pub(crate) fn enter_full(app: &mut App) {
+    if !active_session_live(app) {
+        return;
+    }
+    let p = &mut app.terminal;
+    if !p.full {
+        p.full_ssh = true;
+        p.full_from = None;
+    }
+    p.full = true;
+    reset_view(p);
     app.dirty = true;
+}
+
+/// f11 (`terminal.full_screen`, AC-F1..F4): the active terminal tab, whatever runs in it,
+/// takes the window with one status row; again, the layout from before comes back (the panel
+/// hidden or shown, the editor or explorer with the keys). No terminal tab: one notice.
+fn toggle_full(app: &mut App, _: CmdArgs) -> CmdResult {
+    sync_full(app);
+    if app.terminal.full {
+        leave_full(app);
+        return Ok(());
+    }
+    if app.terminal.tabs.is_empty() {
+        let text = app.t("terminal.no_full_screen").to_string();
+        // Repeated presses must not stack copies.
+        if !app.notices.iter().any(|n| n.text == text) {
+            app.info(text);
+        }
+        return Ok(());
+    }
+    let from = (app.terminal.visible, app.focus);
+    reveal(app);
+    let p = &mut app.terminal;
+    p.full = true;
+    p.full_ssh = false;
+    p.full_from = Some(from);
+    reset_view(p);
+    app.dirty = true;
+    Ok(())
+}
+
+/// f11 in full screen: the IDE layout of before full screen. An SSH login's full screen had
+/// none: the panel stays shown with the keys.
+fn leave_full(app: &mut App) {
+    let from = app.terminal.full_from;
+    let p = &mut app.terminal;
+    p.end_full();
+    reset_view(p);
+    app.dirty = true;
+    match from {
+        Some((false, _)) => hide(app),
+        Some((true, Focus::Editor)) => super::search::focus_editor(app),
+        Some((true, Focus::Explorer)) if app.explorer.visible => app.focus = Focus::Explorer,
+        _ => {}
+    }
 }
 
 /// Shows the panel with the keys on terminal `i` (an SSH session chosen from the list).
@@ -1412,7 +1500,7 @@ pub(crate) fn select_tab(app: &mut App, i: usize) {
     }
     let p = &mut app.terminal;
     p.active = i;
-    p.full = false;
+    p.end_ssh_full();
     p.selection = None;
     p.captured = false;
     reveal(app);

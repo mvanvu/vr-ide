@@ -126,6 +126,8 @@ mod ssh_tests;
 #[cfg(test)]
 mod syntax_tests;
 #[cfg(test)]
+mod terminal_full_tests;
+#[cfg(test)]
 mod terminal_right_tests;
 #[cfg(test)]
 mod terminal_tab_drag_tests;
