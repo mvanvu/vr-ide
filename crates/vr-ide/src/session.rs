@@ -256,6 +256,11 @@ pub struct AiSession {
     /// checked again on reopen. Any other value is cleared on load (ordinary).
     #[serde(skip_serializing_if = "String::is_empty")]
     pub kind: String,
+    /// The team run of a team tab (P4-2a): the id of its run record under `<state>/team/runs`,
+    /// which holds the ai-dev-team commit the run pinned. An id, never a path or commit; any
+    /// value that is not a run id, or on an ordinary tab, is cleared on load.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub run: String,
 }
 
 /// [`AiSession::kind`] of a team tab.
@@ -1306,6 +1311,9 @@ fn sanitize_ai(mut ai: AiSection) -> AiSection {
         // SEC-T9: an unknown kind is an ordinary session.
         if a.kind != AI_KIND_TEAM {
             a.kind.clear();
+        }
+        if a.kind.is_empty() || crate::ai::run_record::RunId::new(&a.run).is_none() {
+            a.run.clear();
         }
     }
     ai.width = ai.width.map(|v| v.clamp(10, 90));

@@ -10,7 +10,6 @@ use std::time::Instant;
 use crossterm::event::KeyCode;
 
 use crate::ai::spawn::{self, Kind, Start, StartMode};
-use crate::ai::team;
 use crate::ai_tests::{WAIT, ai_app, canonical, pass, press, tool, wait_for};
 use crate::app::App;
 use crate::commands::CmdArgs;
@@ -38,7 +37,73 @@ fn team_argv_new_conversation_has_the_plugin_dir_pair_first_and_the_prompt_last(
         args,
         os(&["--plugin-dir", DIR, "--base", "--", spawn::TEAM_PROMPT])
     );
-    assert_eq!(spawn::TEAM_PROMPT, "/vr-team:dev-team");
+    assert_eq!(spawn::TEAM_PROMPT, "/ai-dev-team:dev-team");
+}
+
+/// AC-T1 (P4-2a): an ordinary local claude session with a snapshot gets the `--plugin-dir`
+/// pair in front and never the first prompt, whatever its start; no other tool gets it.
+#[test]
+fn plugin_argv_has_the_plugin_dir_pair_and_never_the_prompt() {
+    let id = "0b0c3a52-6f0e-4a8e-9f61-2d7e2f6c1a11";
+    let plugin = Kind::Plugin {
+        plugin_dir: Path::new(DIR),
+    };
+    for start in [
+        Start::Mode(StartMode::New),
+        Start::Mode(StartMode::Continue),
+        Start::Id(id),
+    ] {
+        let mut args = os(&["--base"]);
+        spawn::kind_args("claude", plugin, start, &mut args);
+        assert_eq!(args, os(&["--plugin-dir", DIR, "--base"]), "{start:?}");
+        let mut args = os(&["--base"]);
+        spawn::kind_args("codex", plugin, start, &mut args);
+        assert_eq!(args, os(&["--base"]), "{start:?}");
+    }
+    // The native leader's config is never given to an ordinary session.
+    let mut args = os(&["--base"]);
+    spawn::native_args("claude", plugin, Path::new("/run/cfg.json"), &mut args);
+    assert_eq!(args, os(&["--base"]));
+    assert_eq!(Kind::of(false, Some(Path::new(DIR))), plugin);
+    assert_eq!(Kind::of(false, None), Kind::Ordinary);
+    assert_eq!(
+        Kind::of(true, Some(Path::new(DIR))),
+        team_kind(Path::new(DIR))
+    );
+}
+
+/// AC-T11: the start of a session on a server drops the snapshot (a local path); a team kind
+/// is never started there and is left alone.
+#[test]
+fn a_server_start_drops_the_plugin() {
+    let plugin = Kind::Plugin {
+        plugin_dir: Path::new(DIR),
+    };
+    assert_eq!(plugin.without_plugin(), Kind::Ordinary);
+    assert_eq!(Kind::Ordinary.without_plugin(), Kind::Ordinary);
+    assert_eq!(plugin.without_plugin().plugin_dir(), None);
+}
+
+/// The variadic `--mcp-config <configs...>` of a native leader is closed by `--plugin-dir`
+/// (spawn.rs `native_args`): the config pair comes first, then the plugin pair.
+#[test]
+fn native_leader_argv_keeps_mcp_config_before_the_plugin_dir() {
+    let mut args = os(&["--base"]);
+    let kind = team_kind(Path::new(DIR));
+    spawn::kind_args("claude", kind, Start::Mode(StartMode::New), &mut args);
+    spawn::native_args("claude", kind, Path::new("/run/cfg.json"), &mut args);
+    assert_eq!(
+        args,
+        os(&[
+            "--mcp-config",
+            "/run/cfg.json",
+            "--plugin-dir",
+            DIR,
+            "--base",
+            "--",
+            spawn::TEAM_PROMPT
+        ])
+    );
 }
 
 /// SEC-T11: a start by id, continue or the tool's own resume list never carries the prompt.
@@ -99,6 +164,8 @@ fn team_app() -> (tempfile::TempDir, App, PathBuf) {
         .create(&state)
         .unwrap();
     app.ai.state_dir = Some(state.clone());
+    // P4-2a: the ai-dev-team source is a local origin next to the state folder.
+    crate::ai::plugin_fixture::install(&mut app, &state);
     (d, app, state)
 }
 
@@ -124,8 +191,9 @@ fn typed(app: &mut App, line: &str) {
     press(app, KeyCode::Enter);
 }
 
+/// The snapshot of the fixture origin's head (`<state>/team/snap/<commit>`).
 fn copy_dir(state: &Path) -> PathBuf {
-    state.join("team").join(team::hash_name()).join("vr-team")
+    crate::ai::plugin_fixture::snap_dir(state)
 }
 
 /// The argv line of session `i`, joined across the screen's wrapping.
@@ -166,7 +234,7 @@ fn slash_team_starts_claude_with_the_plugin_dir_and_the_prompt_once() {
     );
     assert_eq!(argv.matches("--plugin-dir").count(), 1, "{argv}");
     assert_eq!(argv.matches(spawn::TEAM_PROMPT).count(), 1, "{argv}");
-    assert!(dir.join(".claude-plugin").is_dir(), "the verified copy");
+    assert!(dir.join(".claude-plugin").is_dir(), "the verified snapshot");
     let s = &app.ai.sessions[0];
     assert_eq!((s.tool.as_str(), s.mode), ("claude", StartMode::New));
     assert_eq!(app.ai.label(0), "team");
@@ -175,18 +243,93 @@ fn slash_team_starts_claude_with_the_plugin_dir_and_the_prompt_once() {
         lock_free(&state),
         "the team lock is dropped after the spawn"
     );
+    // AC-T2 (pinning): the run record names the snapshot's commit; the tab keeps only its id.
+    let run = s.run.clone().expect("a team run");
+    assert_eq!(
+        crate::ai::run_record::read(&state, &run).unwrap(),
+        Some(crate::ai::plugin_fixture::head(&state))
+    );
+    let saved = crate::ai::restore::capture(&app);
+    assert_eq!(saved.sessions[0].run, run.as_str());
 }
 
-/// AC-T7, SEC-T10: `/ai claude` with the same state folder gets neither.
+/// AC-T1, AC-T7, SEC-T10 (P4-2a): `/ai claude` with the same state folder gets the current
+/// snapshot as `--plugin-dir`, obtained off the UI thread, and never the first prompt; it is
+/// not a team run.
 #[test]
-fn slash_ai_claude_gets_no_plugin_dir_and_no_prompt() {
-    let (_d, mut app, _state) = team_app();
+fn slash_ai_claude_gets_the_plugin_dir_and_no_prompt() {
+    let (_d, mut app, state) = team_app();
     typed(&mut app, "/ai claude");
-    assert_eq!(app.ai.sessions.len(), 1);
+    assert!(app.ai.sessions.is_empty(), "the snapshot is obtained first");
+    assert_eq!(app.ai.team_start.len(), 1);
+    settle(&mut app);
+    assert_eq!(app.ai.sessions.len(), 1, "{:?}", notices(&app));
+    let argv = argv_of(&app, 0);
+    let pair = format!("--plugin-dir|{}|--base|", copy_dir(&state).display());
+    assert!(argv.contains(&pair), "{argv}");
+    assert!(!argv.contains("dev-team"), "{argv}");
+    assert!(argv.ends_with("--base|"), "{argv}");
+    let s = &app.ai.sessions[0];
+    assert!(!s.team && s.run.is_none());
+    assert!(app.ai.picker.is_none() && app.ai.active == 0);
+    assert!(lock_free(&state));
+    assert!(crate::ai::run_record::pins(&state).is_empty(), "no run");
+}
+
+/// AC-T3: before the first download, an ordinary claude tab waits for it (here: no origin at
+/// all, so the download fails at once) and then starts without the plugin, with one notice.
+#[test]
+fn slash_ai_claude_without_any_snapshot_starts_without_the_plugin_and_one_notice() {
+    let (d, mut app, _state) = team_app();
+    std::fs::remove_dir_all(d.path().join(crate::ai::plugin_fixture::ORIGIN)).unwrap();
+    app.notices.clear();
+    typed(&mut app, "/ai claude");
+    settle(&mut app);
+    assert_eq!(app.ai.sessions.len(), 1, "{:?}", notices(&app));
     let argv = argv_of(&app, 0);
     assert!(!argv.contains("--plugin-dir"), "{argv}");
-    assert!(!argv.contains("vr-team"), "{argv}");
-    assert!(argv.ends_with("--base|"), "{argv}");
+    let said = notices(&app);
+    let without: Vec<&String> = said
+        .iter()
+        .filter(|n| n.contains("starts without the plugin"))
+        .collect();
+    assert_eq!(without.len(), 1, "{said:?}");
+}
+
+/// CWE-150 (review_P4-2a #3): the reason a team start fails with (here git's own error naming
+/// a source path with a BIDI override) reaches the notice row only through the display filter.
+#[test]
+fn a_start_team_refusal_reason_is_shown_sanitized() {
+    let (d, mut app, state) = team_app();
+    let bad = d.path().join("gone\u{202e}exe.txt");
+    let mut cfg = crate::ai::plugin_src::SourceConfig::new(
+        &state,
+        &vr_config::TeamSettings {
+            plugin_repo: bad.to_str().unwrap().to_string(),
+            plugin_branch: "main".into(),
+            ..Default::default()
+        },
+    );
+    cfg.git_env = Some(vec![
+        ("PATH".into(), std::env::var_os("PATH").unwrap_or_default()),
+        ("HOME".into(), d.path().into()),
+    ]);
+    app.ai.plugin.source = Some(crate::ai::plugin_src::PluginSource::new(cfg).unwrap());
+    app.notices.clear();
+    app.run_command("ai.start_team", CmdArgs::None);
+    settle(&mut app);
+    assert!(app.ai.sessions.is_empty());
+    let said = notices(&app);
+    let failed: Vec<&String> = said.iter().filter(|n| n.contains("not started")).collect();
+    assert_eq!(failed.len(), 1, "{said:?}");
+    assert!(
+        failed[0].contains("gone"),
+        "the reason names the source: {said:?}"
+    );
+    assert!(
+        said.iter().all(|n| !n.contains('\u{202e}')),
+        "no raw BIDI override: {said:?}"
+    );
 }
 
 /// SEC-T12: no claude entry → one notice, nothing started, no check running.
@@ -230,8 +373,11 @@ fn start_team_with_claude_not_on_path_gives_one_notice() {
 fn start_team_while_cleanup_holds_the_lock_gives_one_busy_notice() {
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
     let (_d, mut app, state) = team_app();
+    prime(&mut app);
+    // The primed clone already made the team folder.
     std::fs::DirBuilder::new()
         .mode(0o700)
+        .recursive(true)
         .create(state.join("team"))
         .unwrap();
     let lock = std::fs::OpenOptions::new()
@@ -490,21 +636,40 @@ fn enter_restart_of_a_team_tab_keeps_the_plugin_dir_and_sends_the_prompt_only_wh
     assert!(lock_free(&state));
 }
 
-/// AC-T7, SEC-T10: Enter on an ordinary tab with the same state folder gets neither, and no
-/// copy check runs for it.
+/// AC-T2, AC-T7, SEC-T10 (P4-2a): Enter on an ordinary claude tab obtains the current snapshot
+/// off the UI thread and starts again with it, never with the first prompt. After a new commit
+/// reached the clone, the restart takes the new one: an ordinary tab is pinned to nothing.
 #[test]
-fn enter_restart_of_an_ordinary_tab_gets_no_plugin_dir() {
-    let (_d, mut app, _state) = quick_team_app();
+fn enter_restart_of_an_ordinary_tab_gets_the_current_snapshot_and_no_prompt() {
+    let (_d, mut app, state) = quick_team_app();
     crate::ai::open_tool(&mut app, "claude").unwrap();
-    ran(&app, 0);
+    settle(&mut app);
+    let first = ran(&app, 0);
+    let c1 = crate::ai::plugin_fixture::head(&state);
+    let pair1 = format!(
+        "--plugin-dir|{}|",
+        crate::ai::plugin_fixture::snap_of(&state, &c1).display()
+    );
+    assert!(first.contains(&pair1), "{first}");
+    let c2 = crate::ai::plugin_fixture::commit(&state, "skills/dev-team/SKILL.md", "two\n");
+    // The next fetch is due only after FETCH_EVERY: a fresh source (as after its timer) takes it.
+    let src = crate::ai::plugin_fixture::install(&mut app, &state);
+    assert!(src.prefetch());
+    src.wait_idle();
     press(&mut app, KeyCode::Enter);
-    assert!(app.ai.team_start.is_empty());
+    assert_eq!(app.ai.team_start.len(), 1, "checked off the UI thread");
+    settle(&mut app);
     let again = ran(&app, 0);
+    let pair2 = format!(
+        "--plugin-dir|{}|",
+        crate::ai::plugin_fixture::snap_of(&state, &c2).display()
+    );
+    assert!(again.contains(&pair2), "{again}");
     assert!(
-        !again.contains("--plugin-dir") && !again.contains("vr-team"),
+        !again.contains("dev-team|") && !again.contains("|--|"),
         "{again}"
     );
-    assert!(!app.ai.sessions[0].team);
+    assert!(!app.ai.sessions[0].team && app.ai.sessions[0].run.is_none());
 }
 
 /// One copy check failing on Enter-restart gives its one notice; the tab stays exited.
@@ -546,12 +711,14 @@ fn saved(
         },
         session_id: id.into(),
         kind: kind.into(),
+        run: String::new(),
     }
 }
 
 /// AC-T3, SEC-T8, SEC-T9, SEC-T11: a saved team tab reopens as a team tab at its place, after
-/// a copy check off the UI thread (meanwhile the session file still holds it): by id without
-/// the prompt. Ordinary tabs and a tab whose kind is not "team" get no `--plugin-dir`.
+/// a snapshot check off the UI thread (meanwhile the session file still holds it): by id
+/// without the prompt. Ordinary claude tabs (and a claude tab whose kind is not "team") reopen
+/// with the current snapshot and no prompt; a tool other than claude gets no `--plugin-dir`.
 #[test]
 fn restore_reopens_a_team_tab_with_the_plugin_dir_and_by_id_without_the_prompt() {
     let (d, mut app, state) = team_app();
@@ -568,26 +735,36 @@ fn restore_reopens_a_team_tab_with_the_plugin_dir_and_by_id_without_the_prompt()
         ],
     };
     crate::ai::restore::restore(&mut app, &section);
-    assert_eq!(app.ai.sessions.len(), 3, "{:?}", notices(&app));
-    assert_eq!(app.ai.team_start.len(), 1, "checked off the UI thread");
+    assert_eq!(app.ai.sessions.len(), 1, "{:?}", notices(&app));
+    assert_eq!(
+        app.ai.team_start.len(),
+        3,
+        "claude tabs: checked off the UI thread"
+    );
     assert!(app.ai.visible);
-    // While it waits, the session file keeps it at its place, as read.
+    // While they wait, the session file keeps them at their place, as read.
     let now = crate::ai::restore::capture(&app);
     assert_eq!(now.sessions.len(), 4);
     assert_eq!(now.sessions[1], section.sessions[1]);
     settle(&mut app);
     assert_eq!(app.ai.sessions.len(), 4, "{:?}", notices(&app));
     let dir = copy_dir(&state);
-    for i in [0, 2, 3] {
+    for i in [0, 2] {
         let argv = argv_of(&app, i);
         assert!(
-            !argv.contains("--plugin-dir") && !argv.contains("vr-team"),
+            argv.contains(&format!("--plugin-dir|{}|", dir.display())),
             "{i}: {argv}"
         );
+        assert!(!argv.contains("dev-team"), "{i}: {argv}");
         assert!(!app.ai.sessions[i].team);
     }
+    let argv = argv_of(&app, 3);
+    assert!(!argv.contains("--plugin-dir"), "gemini: {argv}");
+    assert!(!app.ai.sessions[3].team);
     let argv = argv_of(&app, 1);
     assert!(app.ai.sessions[1].team);
+    // A saved team tab without a run (from before run records) is pinned on reopen.
+    assert!(app.ai.sessions[1].run.is_some());
     assert!(
         argv.contains(&format!(
             "--plugin-dir|{}|--base|--resume|{ID}|",
@@ -605,6 +782,201 @@ fn restore_reopens_a_team_tab_with_the_plugin_dir_and_by_id_without_the_prompt()
         .map(|s| s.kind.clone())
         .collect();
     assert_eq!(kinds, ["", "team", "", ""]);
+}
+
+/// AC-T2, AC-T3 (P4-2a): a team run keeps its pinned commit. After a newer commit reached the
+/// clone, the team tab's Enter-restart and its reopening from the session file still pass the
+/// pinned snapshot (re-exported when it was removed), while a new ordinary tab gets the new
+/// one; a new "AI: Start Team" pins the new one.
+#[test]
+fn a_team_run_keeps_its_pinned_snapshot_after_a_newer_pull() {
+    let (d, mut app, state) = quick_team_app();
+    let c1 = crate::ai::plugin_fixture::head(&state);
+    let snap1 = crate::ai::plugin_fixture::snap_of(&state, &c1);
+    typed(&mut app, "/team");
+    settle(&mut app);
+    assert!(ran(&app, 0).contains(&format!("--plugin-dir|{}|", snap1.display())));
+    let saved_tab = crate::ai::restore::capture(&app).sessions[0].clone();
+    let run = crate::ai::run_record::RunId::new(&saved_tab.run).expect("a run id");
+
+    let c2 = crate::ai::plugin_fixture::commit(&state, "skills/dev-team/SKILL.md", "two\n");
+    let src = crate::ai::plugin_fixture::install(&mut app, &state);
+    assert!(src.prefetch());
+    src.wait_idle();
+    let snap2 = crate::ai::plugin_fixture::snap_of(&state, &c2);
+
+    // Enter-restart of the team tab: still c1.
+    press(&mut app, KeyCode::Enter);
+    settle(&mut app);
+    let again = ran(&app, 0);
+    assert!(
+        again.contains(&format!("--plugin-dir|{}|", snap1.display())),
+        "{again}"
+    );
+
+    // A new ordinary tab: c2.
+    crate::ai::open_tool(&mut app, "claude").unwrap();
+    settle(&mut app);
+    let plain = ran(&app, 1);
+    assert!(
+        plain.contains(&format!("--plugin-dir|{}|", snap2.display())),
+        "{plain}"
+    );
+
+    // Reopened from the session file, with its snapshot removed meanwhile: c1, written again.
+    let mut perms = std::fs::metadata(&snap1).unwrap().permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o700);
+    std::fs::set_permissions(&snap1, perms).unwrap();
+    let chmod = std::process::Command::new("chmod")
+        .args(["-R", "u+w"])
+        .arg(&snap1)
+        .status()
+        .unwrap();
+    assert!(chmod.success());
+    std::fs::remove_dir_all(&snap1).unwrap();
+    let section = crate::session::AiSection {
+        shown: true,
+        width: None,
+        sessions: vec![saved_tab],
+    };
+    crate::ai::restore::restore(&mut app, &section);
+    settle(&mut app);
+    // The reopened tab goes back to its saved place (before the unsaved tabs).
+    let last = app
+        .ai
+        .sessions
+        .iter()
+        .position(|s| s.restore_pos.is_some())
+        .expect("the reopened tab");
+    let reopened = ran(&app, last);
+    assert!(app.ai.sessions[last].team);
+    assert_eq!(app.ai.sessions[last].run.as_ref(), Some(&run));
+    assert!(
+        reopened.contains(&format!("--plugin-dir|{}|", snap1.display())),
+        "{reopened}"
+    );
+    assert!(snap1.join(".claude-plugin").is_dir(), "re-exported");
+
+    // A new team run pins c2.
+    typed(&mut app, "/team");
+    settle(&mut app);
+    let newest = app.ai.sessions.len() - 1;
+    let team2 = ran(&app, newest);
+    assert!(
+        team2.contains(&format!("--plugin-dir|{}|", snap2.display())),
+        "{team2}"
+    );
+    let run2 = app.ai.sessions[newest].run.clone().unwrap();
+    assert_ne!(run2, run);
+    assert_eq!(
+        crate::ai::run_record::read(&state, &run2).unwrap(),
+        Some(c2.clone())
+    );
+    // Every record's commit is kept at the next start.
+    let mut pins: Vec<String> = crate::ai::run_record::pins(&state)
+        .iter()
+        .map(|c| c.as_str().to_string())
+        .collect();
+    pins.sort();
+    let mut want = vec![c1.as_str().to_string(), c2.as_str().to_string()];
+    want.sort();
+    assert_eq!(pins, want);
+    // Closing one of the two tabs of the first run keeps its record; closing the other ends it.
+    crate::ai::close(&mut app, last);
+    assert_eq!(
+        crate::ai::run_record::read(&state, &run).unwrap(),
+        Some(c1.clone()),
+        "the other tab of the run still holds the pin"
+    );
+    let other = app
+        .ai
+        .sessions
+        .iter()
+        .position(|s| s.run.as_ref() == Some(&run))
+        .expect("the first team tab");
+    crate::ai::close(&mut app, other);
+    let deadline = Instant::now() + WAIT;
+    while crate::ai::run_record::read(&state, &run).unwrap().is_some() {
+        assert!(Instant::now() < deadline, "the run record stayed");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    drop(d);
+}
+
+/// AC-T2, SEC-T7: a pinned commit whose snapshot cannot be given gives one notice and the team
+/// tab does not start on another commit.
+#[test]
+fn a_team_tab_whose_pinned_commit_is_gone_does_not_start_on_another() {
+    let (_d, mut app, state) = quick_team_app();
+    typed(&mut app, "/team");
+    settle(&mut app);
+    ran(&app, 0);
+    let run = app.ai.sessions[0].run.clone().unwrap();
+    // The record now names a commit the clone does not have.
+    crate::ai::run_record::remove(&state, &run);
+    let gone = vr_git_write::Oid::new("3333333333333333333333333333333333333333").unwrap();
+    crate::ai::run_record::write(&state, &run, &gone).unwrap();
+    let before = app.ai.sessions[0].tab.pid();
+    app.notices.clear();
+    press(&mut app, KeyCode::Enter);
+    settle(&mut app);
+    let said: Vec<String> = notices(&app)
+        .into_iter()
+        .filter(|n| !n.contains("checking the team copy"))
+        .collect();
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(
+        said[0].contains("333333333333") && said[0].contains("never starts on another commit"),
+        "{said:?}"
+    );
+    assert!(!app.ai.sessions[0].running());
+    assert_eq!(app.ai.sessions[0].tab.pid(), before);
+}
+
+/// SEC-T7: the first pass of the loop runs the start-time cleanup once, keeping every run
+/// record's snapshot, the branch's current one and the ones running processes name; others go.
+#[test]
+fn the_start_cleanup_keeps_pinned_snapshots_only() {
+    let (_d, mut app, state) = quick_team_app();
+    typed(&mut app, "/team");
+    settle(&mut app);
+    ran(&app, 0);
+    let c1 = crate::ai::plugin_fixture::head(&state);
+    // An unpinned snapshot of a newer commit, exported by an ordinary tab that has exited.
+    let c2 = crate::ai::plugin_fixture::commit(&state, "skills/dev-team/SKILL.md", "two\n");
+    let src = crate::ai::plugin_fixture::install(&mut app, &state);
+    assert!(src.prefetch());
+    src.wait_idle();
+    crate::ai::open_tool(&mut app, "claude").unwrap();
+    settle(&mut app);
+    ran(&app, 1);
+    let snap2 = crate::ai::plugin_fixture::snap_of(&state, &c2);
+    assert!(snap2.is_dir());
+    // The branch moves on to c3, exported by another ordinary tab: the current snapshot.
+    let c3 = crate::ai::plugin_fixture::commit(&state, "skills/dev-team/SKILL.md", "three\n");
+    let src = crate::ai::plugin_fixture::install(&mut app, &state);
+    assert!(src.prefetch());
+    src.wait_idle();
+    crate::ai::open_tool(&mut app, "claude").unwrap();
+    settle(&mut app);
+    ran(&app, 2);
+    let snap3 = crate::ai::plugin_fixture::snap_of(&state, &c3);
+    assert!(snap3.is_dir());
+    // The next start of this window.
+    app.ai.plugin.started = false;
+    pass(&mut app, Instant::now());
+    assert!(app.ai.plugin.started);
+    let deadline = Instant::now() + WAIT;
+    while snap2.exists() {
+        assert!(Instant::now() < deadline, "the unpinned snapshot stayed");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(
+        crate::ai::plugin_fixture::snap_of(&state, &c1).is_dir(),
+        "pinned: kept"
+    );
+    // review_P4-2a #7: the branch's current snapshot is kept too.
+    assert!(snap3.is_dir(), "current: kept");
 }
 
 /// SEC-T11: a saved team tab whose conversation cannot be resumed (no id, and claude has named
@@ -757,6 +1129,14 @@ fn hold_lock(state: &Path) -> std::fs::File {
     lock
 }
 
+/// The first download done (and its notice taken), so a test holding the lock sees only the
+/// launch's own answer.
+fn prime(app: &mut App) {
+    let src = app.ai.plugin.source.clone().expect("the fixture source");
+    let got = src.wait_first(std::time::Duration::from_secs(20));
+    assert!(got.snapshot.is_some(), "{:?}", got.notices);
+}
+
 fn release(lock: &std::fs::File) {
     rustix::fs::flock(lock, rustix::fs::FlockOperation::Unlock).unwrap();
 }
@@ -795,6 +1175,7 @@ fn closing_a_team_tab_while_its_restart_check_waits_starts_nothing() {
     settle(&mut app);
     ran(&app, 0);
     crate::ai::open_tool(&mut app, "claude").unwrap();
+    settle(&mut app);
     ran(&app, 1);
     assert_eq!(starts(&log).len(), 2);
     app.ai.active = 0;
@@ -816,6 +1197,81 @@ fn closing_a_team_tab_while_its_restart_check_waits_starts_nothing() {
     assert!(lock_free(&state));
 }
 
+/// review_P4-2a #6: a second claude tab opened while the first one's check waits is not
+/// dropped (both open), and Start Team is not told the team is already starting by an
+/// ordinary tab's check.
+#[test]
+fn ordinary_tab_checks_wait_side_by_side_and_never_block_start_team() {
+    let (_d, mut app, _state) = quick_team_app();
+    app.notices.clear();
+    crate::ai::open_tool(&mut app, "claude").unwrap();
+    crate::ai::open_tool(&mut app, "claude").unwrap();
+    assert_eq!(app.ai.team_start.len(), 2, "both checks wait");
+    typed(&mut app, "/team");
+    assert_eq!(app.ai.team_start.len(), 3, "the team check waits too");
+    settle(&mut app);
+    assert_eq!(app.ai.sessions.len(), 3, "{:?}", notices(&app));
+    assert_eq!(app.ai.sessions.iter().filter(|s| s.team).count(), 1);
+    let said = notices(&app);
+    assert!(
+        said.iter().all(|n| !n.contains("already starting")),
+        "{said:?}"
+    );
+}
+
+/// review_P4-2a #4: a run made for a start that never happens leaves no record: a team tab
+/// without a run id closed while its new-run check waits, and a reopen that fails after its
+/// check made a new run.
+#[test]
+fn a_new_run_whose_tab_never_starts_leaves_no_record() {
+    let (_d, mut app, state) = quick_team_app();
+    let records = || {
+        std::fs::read_dir(state.join("team").join("runs"))
+            .map(|d| d.count())
+            .unwrap_or(0)
+    };
+    let until = |want: usize, what: &str| {
+        let deadline = Instant::now() + WAIT;
+        while records() != want {
+            assert!(Instant::now() < deadline, "{what}: {} records", records());
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    };
+    typed(&mut app, "/team");
+    settle(&mut app);
+    ran(&app, 0);
+    let first = app.ai.sessions[0].run.clone().unwrap();
+    let saved = crate::ai::restore::capture(&app).sessions[0].clone();
+    assert_eq!(records(), 1);
+
+    // The tab lost its run id (an older session file): its Enter-restart makes a new run, and
+    // the tab is closed before the answer is taken.
+    app.ai.sessions[0].run = None;
+    app.ai.active = 0;
+    app.focus = crate::app::Focus::Ai;
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.ai.team_start.len(), 1, "the check waits");
+    crate::ai::close(&mut app, 0);
+    settle(&mut app);
+    until(1, "the closed tab's new run stayed");
+
+    // The saved tab's record is gone: its reopen makes a new run, then fails (claude left
+    // the settings meanwhile).
+    crate::ai::run_record::remove(&state, &first);
+    assert_eq!(records(), 0);
+    let section = crate::session::AiSection {
+        shown: true,
+        width: None,
+        sessions: vec![saved],
+    };
+    crate::ai::restore::restore(&mut app, &section);
+    app.settings.ai_tools.clear();
+    settle(&mut app);
+    assert!(app.ai.sessions.is_empty(), "{:?}", notices(&app));
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    until(0, "the failed reopen's new run stayed");
+}
+
 /// Review T4b (major): a restart answer that comes after the tab got a run of its own starts
 /// nothing over it.
 #[test]
@@ -826,7 +1282,11 @@ fn a_late_restart_answer_never_replaces_a_running_team_run() {
     argv_of(&app, 0);
     let (serial, pid) = (app.ai.sessions[0].serial, app.ai.sessions[0].tab.pid());
     let dir = copy_dir(&state);
-    crate::ai::restart_team(&mut app, serial, Ok(&dir));
+    let ready = crate::ai::team_start::Ready {
+        plugin_dir: Some(&dir),
+        run: None,
+    };
+    crate::ai::restart_checked(&mut app, serial, Ok(ready));
     let s = &app.ai.sessions[0];
     assert!(s.running());
     assert_eq!(s.tab.pid(), pid, "the same run");
@@ -837,6 +1297,7 @@ fn a_late_restart_answer_never_replaces_a_running_team_run() {
 #[test]
 fn dropping_the_waiting_checks_frees_the_team_lock() {
     let (_d, mut app, state) = team_app();
+    prime(&mut app);
     let lock = hold_lock(&state);
     typed(&mut app, "/team");
     assert_eq!(app.ai.team_start.len(), 1);
@@ -870,7 +1331,8 @@ fn restored_team_tabs_keep_their_saved_order_whatever_order_their_checks_answer_
         sessions: vec![tab("team", "a"), tab("team", "b"), tab("", "c")],
     };
     crate::ai::restore::restore(&mut app, &section);
-    assert_eq!(app.ai.team_start.len(), 2);
+    // P4-2a: the ordinary claude tab waits for its snapshot too.
+    assert_eq!(app.ai.team_start.len(), 3);
     let labels = |app: &App| -> Vec<String> {
         (0..app.ai.sessions.len())
             .map(|i| app.ai.label(i))
@@ -884,8 +1346,10 @@ fn restored_team_tabs_keep_their_saved_order_whatever_order_their_checks_answer_
             .collect()
     };
     assert_eq!(saved_labels(&app), ["a", "b", "c"]);
-    // b answers first.
+    // c answers first, then b.
     app.ai.team_start.reverse();
+    crate::ai::team_start::finish_first(&mut app);
+    assert_eq!(labels(&app), ["c"]);
     crate::ai::team_start::finish_first(&mut app);
     assert_eq!(labels(&app), ["b", "c"]);
     assert_eq!(
@@ -905,6 +1369,7 @@ fn restored_team_tabs_keep_their_saved_order_whatever_order_their_checks_answer_
 #[test]
 fn a_saved_team_tab_whose_check_stays_busy_is_kept_for_the_next_start() {
     let (d, mut app, state) = team_app();
+    prime(&mut app);
     let root = canonical(&d);
     let entry = saved(&root, "team", ID, "claude", "");
     let lock = hold_lock(&state);
@@ -943,6 +1408,7 @@ fn a_saved_team_tab_whose_check_stays_busy_is_kept_for_the_next_start() {
 #[test]
 fn a_saved_team_tab_reopens_when_its_second_check_is_no_longer_busy() {
     let (d, mut app, state) = team_app();
+    prime(&mut app);
     let root = canonical(&d);
     let lock = hold_lock(&state);
     app.notices.clear();

@@ -5,8 +5,8 @@
 //!
 //! ```text
 //! claude -p --verbose --input-format stream-json --output-format stream-json
-//!        (--session-id <uuid> | --resume <uuid>) --plugin-dir <just-verified copy>
-//!        --agent vr-team:<role> --mcp-config <worker cfg> --strict-mcp-config
+//!        (--session-id <uuid> | --resume <uuid>) --plugin-dir <run's pinned snapshot>
+//!        --agent ai-dev-team:<role> --mcp-config <worker cfg> --strict-mcp-config
 //!        --settings <worker json> --setting-sources= --permission-prompts none
 //!        --permission-mode acceptEdits --model <row model>
 //! ```
@@ -117,9 +117,11 @@ pub use super::mcp::Agent;
 
 impl Agent {
     /// The `--agent` value: claude names a plugin agent `<plugin>:<name>` and matches it exactly
-    /// first (a bare name would also match any other plugin's `*:<name>`).
+    /// first (a bare name would also match any other plugin's `*:<name>`). A task worker runs
+    /// on its run's ai-dev-team snapshot (D124); the monitor keeps the embedded copy's
+    /// [`MonitorSpec::agent_id`].
     pub fn agent_id(self) -> String {
-        format!("{}:{}", team::PLUGIN, self.name())
+        format!("{}:{}", crate::ai::spawn::PLUGIN_NAME, self.name())
     }
 }
 
@@ -671,8 +673,14 @@ pub struct WorkerEnv {
     /// vr-ide's executable for the bridge entry (`current_exe`; claude runs it, so not
     /// `/proc/self/exe`).
     pub vr_ide: PathBuf,
-    /// vr-ide's state dir; the plugin copy is `team::ensure_locked(state_dir)` at every spawn.
+    /// vr-ide's state dir; the monitor's plugin copy is `team::ensure_locked(state_dir)` at
+    /// every spawn.
     pub state_dir: PathBuf,
+    /// The team run this worker belongs to (P4-2a, spec Track T item 5): a task worker gets
+    /// that run's pinned ai-dev-team snapshot ([`PinnedRun`]); none set, it does not start.
+    /// spawn_agent sets the calling leader's run per spawn and a resume the run of the first
+    /// start, so two leaders' workers never share one.
+    pub run: Arc<Mutex<Option<PinnedRun>>>,
     /// The MCP run dir (0700, owner-checked); the run files live here.
     pub run_dir: PathBuf,
     /// The environment the child starts from (vr-ide's own, filtered by [`child_env`]).
@@ -685,6 +693,41 @@ pub struct WorkerEnv {
     pub live: Arc<Mutex<HashSet<SessionId>>>,
 }
 
+/// The ai-dev-team commit a team run pinned and the source that exports its snapshot. Set when
+/// the run's native leader is bound ([`crate::orch::runtime::Orchestrator::pin_run`]).
+#[derive(Clone)]
+pub struct PinnedRun {
+    pub source: crate::ai::plugin_src::PluginSource,
+    pub commit: vr_git_write::Oid,
+}
+
+impl fmt::Debug for PinnedRun {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PinnedRun")
+            .field("commit", &self.commit)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The run's pinned snapshot, verified now (re-exported when missing) with its spawn lock: the
+/// commit the run pinned or nothing, never another commit (AC-T2). Blocking (local git, file
+/// hashes): workers start on the server's threads, never on the UI thread.
+fn run_snapshot(env: &WorkerEnv) -> Result<crate::ai::plugin_src::Snapshot, WorkerError> {
+    let Some(run) = lock(&env.run).clone() else {
+        return Err(WorkerError::Plugin(
+            "no team run has pinned an ai-dev-team snapshot here; start the team again".into(),
+        ));
+    };
+    let commit = run.commit.as_str();
+    run.source.snapshot_for(&run.commit).map_err(|e| {
+        WorkerError::Plugin(format!(
+            "the run's ai-dev-team snapshot {} cannot be used ({e}); the worker does not start \
+             on another commit",
+            &commit[..commit.len().min(12)]
+        ))
+    })
+}
+
 /// claude on `path` (absolute entries only, SEC-8).
 pub fn resolve_claude(path: Option<&OsStr>) -> Option<PathBuf> {
     spawn::resolve(spawn::TEAM_TOOL, path)
@@ -695,6 +738,8 @@ pub fn resolve_claude(path: Option<&OsStr>) -> Option<PathBuf> {
 pub enum WorkerError {
     Invalid(String),
     Team(team::TeamError),
+    /// The run's pinned ai-dev-team snapshot cannot be used (P4-2a).
+    Plugin(String),
     Io(String),
     /// The MCP server did not accept the pid for the token; the process was killed.
     Bind(u32),
@@ -705,6 +750,7 @@ impl fmt::Display for WorkerError {
         match self {
             WorkerError::Invalid(m) => write!(f, "worker refused: {m}"),
             WorkerError::Team(e) => write!(f, "{e}"),
+            WorkerError::Plugin(m) => write!(f, "worker refused: {m}"),
             WorkerError::Io(m) => write!(f, "worker could not start: {m}"),
             WorkerError::Bind(pid) => write!(
                 f,
@@ -1329,9 +1375,17 @@ fn launch(
     let [mcp_name, settings_name] = run_file_names(job.session());
     let mcp_config = write_run_file(&env.run_dir, &mcp_name, cfg.to_string().as_bytes())
         .map_err(io_err("writing the MCP config"))?;
-    // The copy is verified now and the team lock held until claude has been spawned (SEC-T8);
-    // the monitor's settings name the copy, so they are written after it.
-    let (plugin_dir, team_lock) = team::ensure_locked(&env.state_dir).map_err(WorkerError::Team)?;
+    // The plugin is verified now and its spawn lock held until claude has been spawned
+    // (SEC-T8); the monitor's settings name it, so they are written after it. A task worker
+    // runs on its run's pinned ai-dev-team snapshot (P4-2a). The monitor keeps the embedded
+    // copy, whose agents/monitor.md the snapshot does not have (P4-2b moves it into vr-ide).
+    let (plugin_dir, team_lock) = match job {
+        Job::Task { .. } => {
+            let snap = run_snapshot(env)?;
+            (snap.path, snap.lock)
+        }
+        Job::Monitor { .. } => team::ensure_locked(&env.state_dir).map_err(WorkerError::Team)?,
+    };
     let settings = serde_json::to_vec_pretty(&job.settings(&plugin_dir)?)
         .map_err(|e| WorkerError::Io(e.to_string()))?;
     let settings = write_run_file(&env.run_dir, &settings_name, &settings)
@@ -1591,6 +1645,8 @@ esac
             claude: bin.join("claude"),
             vr_ide: PathBuf::from("/opt/vr-ide/bin/vr-ide"),
             state_dir: root.join("state"),
+            // P4-2a: the run's pinned ai-dev-team snapshot, from a local fixture origin.
+            run: crate::ai::plugin_fixture::pinned_run(&root.join("state")),
             run_dir: run,
             base_env,
             sessions: rec.clone(),
@@ -1685,7 +1741,7 @@ esac
             "--plugin-dir",
             plugin_dir,
             "--agent",
-            "vr-team:developer",
+            "ai-dev-team:developer",
             "--mcp-config",
             &format!("{run}/worker-{}-{id}.mcp.json", std::process::id()),
             "--strict-mcp-config",
@@ -1747,7 +1803,7 @@ esac
         );
         assert_eq!(read(&fx, "count").trim(), "1");
 
-        let plugin_dir = team::ensure(&fx.env.state_dir).unwrap();
+        let plugin_dir = crate::ai::plugin_fixture::snap_dir(&fx.env.state_dir);
         let plugin = plugin_dir.to_str().unwrap();
         let claude_args = expected_claude_args(&fx, "--session-id", plugin);
         // Below P2-0's shim: claude's parent is the supervised pid (the group leader), which runs
@@ -1885,7 +1941,7 @@ esac
         let w = Worker::spawn(&fx.env, &spec, Start::Resume).unwrap();
         w.wait(Duration::from_secs(20)).expect("resumed run exits");
         assert_eq!(read(&fx, "count").trim(), "2");
-        let plugin_dir = team::ensure(&fx.env.state_dir).unwrap();
+        let plugin_dir = crate::ai::plugin_fixture::snap_dir(&fx.env.state_dir);
         let plugin = plugin_dir.to_str().unwrap();
         let argv = lines(&read(&fx, "argv.2"));
         assert_eq!(argv, expected_claude_args(&fx, "--resume", plugin));
@@ -1953,6 +2009,64 @@ esac
         wait_for(&fx.fake.join("stdin.2"));
         again.kill();
         again.wait(Duration::from_secs(20)).expect("killed");
+        assert!(run_files_left(&fx).is_empty());
+    }
+
+    /// AC-T2 (P4-2a): a task worker starts on its run's pinned snapshot, even after a newer
+    /// commit reached the clone; with no pinned run, or a pinned commit the source cannot give,
+    /// it does not start (never on another commit) and says why once.
+    #[test]
+    fn a_task_worker_uses_only_its_runs_pinned_snapshot() {
+        let fx = fixture("exit");
+        let state = fx.env.state_dir.clone();
+        let c1 = crate::ai::plugin_fixture::head(&state);
+        let src = lock(&fx.env.run).clone().unwrap().source;
+        let c2 = crate::ai::plugin_fixture::commit(
+            &state,
+            "agents/developer.md",
+            "---\nname: developer\n---\ntwo\n",
+        );
+        let fresh = crate::ai::plugin_fixture::source(&state);
+        assert!(fresh.prefetch());
+        fresh.wait_idle();
+        assert_eq!(
+            fresh
+                .wait_first(Duration::from_secs(20))
+                .snapshot
+                .unwrap()
+                .commit,
+            c2,
+            "the clone moved on"
+        );
+        let w = Worker::spawn(&fx.env, &fx.spec, brief()).unwrap();
+        w.wait(Duration::from_secs(20)).expect("worker exits");
+        let argv = lines(&read(&fx, "argv.1"));
+        let at = argv.iter().position(|a| a == "--plugin-dir").unwrap();
+        assert_eq!(
+            Path::new(&argv[at + 1]),
+            crate::ai::plugin_fixture::snap_of(&state, &c1),
+            "the pinned commit, not the newer one"
+        );
+
+        // A pinned commit the source cannot give: refused, nothing spawned.
+        let gone = vr_git_write::Oid::new("3333333333333333333333333333333333333333").unwrap();
+        *lock(&fx.env.run) = Some(PinnedRun {
+            source: src,
+            commit: gone,
+        });
+        let err = Worker::spawn(&fx.env, &fx.spec, Start::Resume).unwrap_err();
+        let text = err.to_string();
+        assert!(
+            matches!(err, WorkerError::Plugin(_))
+                && text.contains("333333333333")
+                && text.contains("does not start on another commit"),
+            "{text}"
+        );
+        // No pinned run at all.
+        *lock(&fx.env.run) = None;
+        let err = Worker::spawn(&fx.env, &fx.spec, Start::Resume).unwrap_err();
+        assert!(matches!(err, WorkerError::Plugin(_)), "{err:?}");
+        assert_eq!(read(&fx, "count").trim(), "1", "nothing else ran");
         assert!(run_files_left(&fx).is_empty());
     }
 
@@ -2480,7 +2594,7 @@ esac
         );
         assert_eq!(Agent::parse("qc"), Some(Agent::Qc));
         assert_eq!(Agent::parse("monitor"), None);
-        assert_eq!(Agent::Reviewer.agent_id(), "vr-team:reviewer");
+        assert_eq!(Agent::Reviewer.agent_id(), "ai-dev-team:reviewer");
         let id = SessionId::generate().unwrap();
         assert!(SessionId::parse(id.as_str()).is_some());
         assert_eq!(&id.as_str()[14..15], "4");

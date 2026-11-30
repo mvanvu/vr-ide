@@ -275,6 +275,8 @@ fn launch_with_team(t: &Tree) -> App {
     }
     let agent = crate::ai_tests::script(&bin, "agent", "#!/bin/sh\nexec cat\n");
     app.settings.ai_tools = vec![crate::ai_tests::tool("claude", &agent, true)];
+    // P4-2a: team tabs start on an ai-dev-team snapshot from a local fixture origin.
+    crate::ai::plugin_fixture::install(&mut app, &team_state);
     app.ai.state_dir = Some(team_state);
     session::restore(&mut app, started.restore);
     crate::ai::restore::from_session(&mut app);
