@@ -44,16 +44,62 @@ impl Entry {
     }
 
     fn in_workspace(d: &Document, ws: &Workspace, place: Option<&str>) -> Entry {
+        Entry::in_place(d, Some(ws), place)
+    }
+
+    /// The entry of a document of a place whose folders are `ws` (`None`: the place's folders
+    /// are not known here, so no root name is recorded) and whose prefix is `place`.
+    fn in_place(d: &Document, ws: Option<&Workspace>, place: Option<&str>) -> Entry {
         Entry {
             place: place.map(str::to_string),
             root: d
                 .path
                 .as_deref()
-                .and_then(|p| ws.root_of(p))
+                .and_then(|p| ws?.root_of(p))
                 .map(|r| r.name.clone()),
             ..Entry::of(d)
         }
     }
+}
+
+/// The entries of the window's documents (only the modified ones with `modified_only`), each
+/// named by its own place (plan ssh-ws §2 Recovery, review_S0 B1): a LOCAL buffer with no
+/// prefix and the LOCAL folders' root name, an SSH place's buffer with that place's prefix
+/// ([`crate::app::App::recovery_place_of`]) and its own folders. So a local and a server
+/// buffer of the same path never share a recovery name, whatever is focused.
+pub fn app_entries(app: &crate::app::App, modified_only: bool) -> Vec<Entry> {
+    use vr_core::place::PlaceId;
+    // One prefix per place, worked out once per call (a frame publishes through here).
+    let mut prefixes: Vec<(PlaceId, Option<String>)> = Vec::new();
+    let mut out = Vec::new();
+    for (i, d) in app.docs.iter().enumerate() {
+        if modified_only && !d.is_modified() {
+            continue;
+        }
+        let place = crate::commands::file::doc_place(app, i);
+        let prefix = match prefixes.iter().find(|(p, _)| *p == place) {
+            Some((_, pre)) => pre.clone(),
+            None => {
+                let pre = app.recovery_place_of(place);
+                prefixes.push((place, pre.clone()));
+                pre
+            }
+        };
+        let ws = crate::place_jobs::workspace_of(app, place);
+        out.push(Entry::in_place(d, ws, prefix.as_deref()));
+    }
+    out
+}
+
+/// Publishes the modified buffers of every place of the window for the panic hook.
+pub fn publish_app(state: &RecoveryState, app: &crate::app::App) {
+    state.publish_entries(app_entries(app, true));
+}
+
+/// Writes the modified buffers of every place of the window to `dir`, each named by its own
+/// place (the event loop failed).
+pub fn write_app(app: &crate::app::App, dir: &Path) -> Vec<PathBuf> {
+    write_entries(&app_entries(app, true), dir, NAME_BUDGET)
 }
 
 /// The modified buffers as of the last publish.
@@ -126,6 +172,12 @@ impl RecoveryState {
             .filter(|d| d.is_modified())
             .map(|d| Entry::in_workspace(d, ws, place))
             .collect();
+        self.publish_entries(entries);
+    }
+
+    /// Records `entries` in place of the last publish (one call carries every place's
+    /// buffers: a second call replaces the first).
+    pub fn publish_entries(&self, entries: Vec<Entry>) {
         *self.entries.lock().unwrap_or_else(|p| p.into_inner()) = entries;
     }
 
@@ -610,6 +662,95 @@ pub(crate) mod tests {
         let _ = std::panic::take_hook();
         assert_eq!(PREVIOUS_CALLS.load(SeqCst), before + 1, "late panic lost");
         assert!(rs.take_deferred().is_empty());
+    }
+
+    /// A local window with one SSH place `bob@devbox` and two modified tabs of the same path
+    /// `/home/u/p/a.txt`: the first LOCAL, the second on the SSH place.
+    fn two_places_same_path() -> (crate::app::App, vr_core::place::PlaceId, tempfile::TempDir) {
+        let root = tempfile::tempdir().unwrap();
+        let (mut app, _) = crate::app_tests::test_app(root.path());
+        let ssh = app.places.test_add("bob@devbox");
+        let path = PathBuf::from("/home/u/p/a.txt");
+        for (place, text) in [
+            (vr_core::place::PlaceId::LOCAL, "local edit\n"),
+            (ssh, "server edit\n"),
+        ] {
+            app.docs.push(modified(Some(path.clone()), text));
+            app.views.push(crate::app::View {
+                place,
+                ..Default::default()
+            });
+        }
+        (app, ssh, root)
+    }
+
+    fn base_names(files: &[PathBuf]) -> Vec<String> {
+        files
+            .iter()
+            .map(|f| f.file_name().unwrap().to_string_lossy().into_owned())
+            .collect()
+    }
+
+    /// SEC-S2 (review_S0 B1): a local and a server buffer of the same path, both modified, get
+    /// two recovery files with their own text, from the frame publish (panic hook) and from the
+    /// failed event loop alike, whatever is focused.
+    #[test]
+    fn recovery_same_path_two_places_two_files() {
+        let (mut app, _, _root) = two_places_same_path();
+        let state = tempfile::tempdir().unwrap();
+        for active in [0, 1] {
+            app.set_active(active);
+            let rs = RecoveryState::new();
+            publish_app(&rs, &app);
+            let dir = state.path().join(format!("hook{active}"));
+            let hooked = write_recovery(&rs, &dir);
+            let failed = write_app(&app, &state.path().join(format!("loop{active}")));
+            for written in [&hooked, &failed] {
+                assert_eq!(written.len(), 2, "{written:?}");
+                let names = base_names(written);
+                // Different names by place, not only by the same-second counter: the server
+                // copy is never taken for the local file's.
+                assert!(!names[0].contains("ssh-"), "{names:?}");
+                assert!(names[1].contains("ssh-bob_devbox-"), "{names:?}");
+                let texts: Vec<String> = written
+                    .iter()
+                    .map(|f| std::fs::read_to_string(f).unwrap())
+                    .collect();
+                assert_eq!(texts, ["local edit\n", "server edit\n"], "{names:?}");
+            }
+        }
+    }
+
+    /// The server buffer's file is named `<stamp>-<place prefix>@<path>` with its own place's
+    /// prefix (host + install id hash); the local one carries no place prefix at all.
+    #[test]
+    fn recovery_server_buffer_named_with_place_prefix() {
+        let (app, ssh, _root) = two_places_same_path();
+        let prefix = app.places.ssh(ssh).unwrap().recovery_prefix();
+        assert!(prefix.starts_with("ssh-bob_devbox-"), "{prefix}");
+        let entries = app_entries(&app, true);
+        assert_eq!(entries[0].place, None);
+        assert_eq!(entries[1].place.as_deref(), Some(prefix.as_str()));
+        let state = tempfile::tempdir().unwrap();
+        let names = base_names(&write_app(&app, state.path()));
+        assert!(
+            names[1].contains(&format!("-{prefix}@home_u_p_a.txt")),
+            "{names:?}"
+        );
+        assert!(
+            !names[0].contains("ssh-") && !names[0].contains('@'),
+            "{names:?}"
+        );
+        assert!(names[0].ends_with("-home_u_p_a.txt"), "{names:?}");
+        // An unmodified buffer is not written; a place gone from the window keeps a prefix of
+        // its own, never the local name.
+        let (mut app, ssh, _root2) = two_places_same_path();
+        app.docs[0] = Document::untitled();
+        app.places.remove(ssh);
+        let entries = app_entries(&app, true);
+        assert_eq!(entries.len(), 1);
+        let gone = entries[0].place.as_deref().unwrap_or_default();
+        assert!(gone.starts_with("ssh-place-"), "{gone}");
     }
 
     #[test]

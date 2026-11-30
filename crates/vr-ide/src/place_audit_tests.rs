@@ -150,43 +150,73 @@ const LOCAL_STATE: &[&str] = &[
 ];
 
 /// A line whose `//` comment (never a string literal), or the comment block right above it,
-/// carries one of these says why its local call is safe in a remote window: it touches
-/// vr-ide's own state, it goes through a fenced entry point, or the command guard keeps a
-/// remote window from reaching it.
-const MARKERS: &[&str] = &[
-    "// place: local-state",
-    "// place: fenced",
-    "// place: guarded",
-];
+/// carries `// place: <word>` with one of these words says why its local call is safe while
+/// the window has SSH places:
+/// - `local-state`: it touches vr-ide's own state;
+/// - `local`: its path is on this machine by type (a `LocalPath`, the LOCAL workspace or the
+///   LOCAL place's file system), never a server's;
+/// - `guarded`: the command guard or a place check before it keeps a server path away;
+/// - `fenced`: it goes through a fenced entry point. Transitional: the fence stays armed until
+///   S12 deletes it; each row moves its own `fenced` lines to `local` (or `guarded`) as it
+///   routes them by place, and S13a drops the word.
+///
+/// The word must be followed by the end of the comment, a space or `(`, so `local-only`,
+/// `local_state` and `local2` are not `local`.
+const MARKERS: &[&str] = &["local-state", "local", "guarded", "fenced"];
 
-/// Marked lines per file (path beneath `src/`), exactly. A marker is a reviewed exception, so a
-/// new one needs a row change here too, and a removed one lowers its row.
-const MARKED: &[(&str, usize)] = &[
-    ("ai/board_tab.rs", 1),
-    ("ai/mod.rs", 4),
-    ("ai/picker.rs", 1),
-    ("ai/restore.rs", 2),
-    ("ai/review.rs", 1),
-    ("ai/spawn.rs", 2),
-    ("app.rs", 10),
-    ("app_workspace.rs", 6),
-    ("commands/completion.rs", 1),
-    ("commands/explorer.rs", 10),
-    ("commands/file.rs", 10),
-    ("commands/search.rs", 7),
-    ("commands/slash.rs", 10),
-    ("commands/ssh.rs", 1),
-    ("commands/terminal.rs", 4),
-    ("folder_picker.rs", 5),
-    ("git.rs", 8),
+/// The marker word of a `//` comment (see [`MARKERS`]).
+fn marker_of(comment: &str) -> Option<&'static str> {
+    const LEAD: &str = "// place: ";
+    comment.match_indices(LEAD).find_map(|(at, _)| {
+        let rest = &comment[at + LEAD.len()..];
+        // The word ends only at the end of the comment, a space or `(`: `local_state`,
+        // `local2` or `local,` are no marker at all, never a shorter one.
+        let end = rest
+            .find(|c: char| c.is_whitespace() || c == '(')
+            .unwrap_or(rest.len());
+        MARKERS.iter().copied().find(|m| *m == &rest[..end])
+    })
+}
+
+/// Marked lines per file (path beneath `src/`) and marker word, exactly. A marker is a
+/// reviewed exception, so a new one needs a row change here too, and a removed one lowers its
+/// row. Rows are `(file, marker, count)` in path then marker order; each task edits only the
+/// rows of its own files (the leader merges).
+const MARKED: &[(&str, &str, usize)] = &[
+    ("ai/board_tab.rs", "guarded", 1),
+    ("ai/mod.rs", "guarded", 2),
+    ("ai/mod.rs", "local-state", 2),
+    ("ai/picker.rs", "local-state", 1),
+    ("ai/restore.rs", "guarded", 2),
+    ("ai/review.rs", "guarded", 1),
+    ("ai/spawn.rs", "guarded", 2),
+    ("app.rs", "fenced", 4),
+    ("app.rs", "guarded", 5),
+    ("app.rs", "local-state", 1),
+    ("app_workspace.rs", "guarded", 6),
+    ("commands/completion.rs", "guarded", 1),
+    ("commands/explorer.rs", "fenced", 2),
+    ("commands/explorer.rs", "guarded", 8),
+    ("commands/file.rs", "guarded", 10),
+    ("commands/search.rs", "guarded", 7),
+    ("commands/slash.rs", "guarded", 7),
+    ("commands/slash.rs", "local-state", 3),
+    ("commands/ssh.rs", "guarded", 1),
+    ("commands/terminal.rs", "guarded", 4),
+    ("folder_picker.rs", "guarded", 5),
+    ("git.rs", "fenced", 4),
+    ("git.rs", "guarded", 2),
+    ("git.rs", "local-state", 2),
     // local-only (SEC-O13)
-    ("orch/mcp.rs", 1),
+    ("orch/mcp.rs", "local-state", 1),
     // local-only (SEC-O13)
-    ("orch/peer.rs", 1),
+    ("orch/peer.rs", "local-state", 1),
     // local-only (SEC-O13)
-    ("orch/tools.rs", 1),
-    ("ui/ai_changes.rs", 1),
-    ("workspace.rs", 8),
+    ("orch/tools.rs", "local-state", 1),
+    // The LOCAL place's own file system (`Places::local`).
+    ("places.rs", "local", 1),
+    ("ui/ai_changes.rs", "local-state", 1),
+    ("workspace.rs", "guarded", 8),
 ];
 
 /// Unmarked lines in a file another running task owns, reviewed as safe and waiting for their
@@ -208,6 +238,8 @@ struct Hit {
     text: String,
     /// The line's comment carries one of the [`MARKERS`].
     marked: bool,
+    /// That marker's word (`""` when not marked).
+    marker: &'static str,
 }
 
 /// Lexer state carried from one line to the next.
@@ -371,17 +403,22 @@ fn scan_in(rel: &str, src: &str) -> Vec<Hit> {
     let mut pending_test = false;
     // A marker in the comment block right above a line covers that line (rustfmt moves a
     // trailing comment off a line that ends in `{`).
-    let mut above = false;
+    let mut above: Option<&'static str> = None;
     for (n, line) in src.lines().enumerate() {
         let (code, comment) = code_of(line, &mut carry);
         let trimmed = code.trim();
-        let marker_here = MARKERS.iter().any(|m| comment.contains(m));
+        let marker_here = marker_of(&comment);
         if trimmed.is_empty() {
             // A blank line ends the block; a comment line keeps it going.
-            above = !comment.is_empty() && (above || marker_here);
+            above = if comment.is_empty() {
+                None
+            } else {
+                above.or(marker_here)
+            };
             continue;
         }
-        let marked = marker_here || std::mem::take(&mut above);
+        let marker = marker_here.or(above.take());
+        let marked = marker.is_some();
         if test_item.is_none() && !pending_test && trimmed.starts_with("#[cfg(test)]") {
             pending_test = true;
             let rest = trimmed.trim_start_matches("#[cfg(test)]").trim();
@@ -428,6 +465,7 @@ fn scan_in(rel: &str, src: &str) -> Vec<Hit> {
                 pattern,
                 text: line.trim().to_string(),
                 marked,
+                marker: marker.unwrap_or(""),
             });
         }
     }
@@ -497,12 +535,21 @@ fn audit() -> BTreeMap<String, Vec<Hit>> {
 
 /// The table as it would be pasted into [`MARKED`].
 fn table(found: &BTreeMap<String, Vec<Hit>>) -> String {
-    found
+    marked_counts(found)
         .iter()
-        .map(|(rel, hits)| (rel, hits.iter().filter(|h| h.marked).count()))
-        .filter(|(_, n)| *n > 0)
-        .map(|(rel, n)| format!("    (\"{rel}\", {n}),\n"))
+        .map(|((rel, m), n)| format!("    (\"{rel}\", \"{m}\", {n}),\n"))
         .collect()
+}
+
+/// Marked lines per `(file, marker)`.
+fn marked_counts(found: &BTreeMap<String, Vec<Hit>>) -> BTreeMap<(String, &'static str), usize> {
+    let mut out = BTreeMap::new();
+    for (rel, hits) in found {
+        for h in hits.iter().filter(|h| h.marked) {
+            *out.entry((rel.clone(), h.marker)).or_insert(0) += 1;
+        }
+    }
+    out
 }
 
 /// Every audited line without a marker (and not on [`DEFERRED`]), as `file:line [pattern] text`.
@@ -520,27 +567,38 @@ fn unmarked(found: &BTreeMap<String, Vec<Hit>>) -> Vec<String> {
 /// Files whose marked-line count differs from their [`MARKED`] row (no row: zero), with those
 /// lines.
 fn marked_off(found: &BTreeMap<String, Vec<Hit>>) -> Vec<String> {
-    let mut files: Vec<&str> = found.keys().map(String::as_str).collect();
-    files.extend(MARKED.iter().map(|(f, _)| *f));
-    files.sort();
-    files.dedup();
+    let mut keys: Vec<(&str, &str)> = found
+        .iter()
+        .flat_map(|(rel, hits)| {
+            hits.iter()
+                .filter(|h| h.marked)
+                .map(move |h| (rel.as_str(), h.marker))
+        })
+        .collect();
+    keys.extend(MARKED.iter().map(|(f, m, _)| (*f, *m)));
+    keys.sort();
+    keys.dedup();
     let mut off = Vec::new();
-    for rel in files {
+    for (rel, marker) in keys {
         let hits: Vec<&Hit> = found
             .get(rel)
-            .map(|h| h.iter().filter(|h| h.marked).collect())
+            .map(|h| {
+                h.iter()
+                    .filter(|h| h.marked && h.marker == marker)
+                    .collect()
+            })
             .unwrap_or_default();
         let row = MARKED
             .iter()
-            .find(|(f, _)| *f == rel)
-            .map_or(0, |(_, n)| *n);
+            .find(|(f, m, _)| *f == rel && *m == marker)
+            .map_or(0, |(_, _, n)| *n);
         if hits.len() != row {
             let lines: Vec<String> = hits
                 .iter()
                 .map(|h| format!("    {rel}:{} [{}] {}", h.line, h.pattern, h.text))
                 .collect();
             off.push(format!(
-                "{rel}: {} marked lines, row {row}\n{}",
+                "{rel} `{marker}`: {} marked lines, row {row}\n{}",
                 hits.len(),
                 lines.join("\n")
             ));
@@ -613,7 +671,7 @@ fn place_audit_every_audited_line_is_marked() {
         lines.is_empty(),
         "local disk or process calls without a marker. Reach the disk through `App::fs()` or a \
          fenced entry point, or mark a line that is safe in a remote window with \
-         `// place: local-state | fenced | guarded` (and count it in MARKED).\n{}\n\n\
+         `// place: local-state | local | guarded | fenced` (and count it in MARKED).\n{}\n\n\
          current marked counts:\n{}",
         lines.join("\n"),
         table(&found)
@@ -664,9 +722,16 @@ fn place_audit_marked_rows_name_live_audited_files_once() {
     let files: Vec<String> = sources().into_iter().map(|(rel, _)| rel).collect();
     for (name, rows) in [("MARKED", MARKED)] {
         let mut seen = std::collections::HashSet::new();
-        for (rel, n) in rows {
-            assert!(seen.insert(*rel), "{name} {rel}: two rows");
-            assert!(*n > 0, "{name} {rel}: a zero row; drop it");
+        for (rel, marker, n) in rows {
+            assert!(
+                seen.insert((*rel, *marker)),
+                "{name} {rel} {marker}: two rows"
+            );
+            assert!(
+                MARKERS.contains(marker),
+                "{name} {rel}: no marker `{marker}`"
+            );
+            assert!(*n > 0, "{name} {rel} {marker}: a zero row; drop it");
             assert!(
                 files.iter().any(|f| f == rel),
                 "{name} {rel}: no such file under src/"
@@ -680,12 +745,12 @@ fn place_audit_marked_rows_name_live_audited_files_once() {
                 "{name} {rel}: on LOCAL_STATE, so not audited"
             );
         }
-        let mut sorted: Vec<&str> = rows.iter().map(|(f, _)| *f).collect();
+        let mut sorted: Vec<(&str, &str)> = rows.iter().map(|(f, m, _)| (*f, *m)).collect();
         sorted.sort();
         assert_eq!(
             sorted,
-            rows.iter().map(|(f, _)| *f).collect::<Vec<_>>(),
-            "{name} rows in path order"
+            rows.iter().map(|(f, m, _)| (*f, *m)).collect::<Vec<_>>(),
+            "{name} rows in path then marker order"
         );
     }
 }
@@ -1049,6 +1114,49 @@ fn place_audit_marked_lines_are_reported_as_marked() {
     let hits = scan(src);
     assert_eq!(hits.len(), 2, "{hits:?}");
     assert!(hits[0].marked && !hits[1].marked, "{hits:?}");
+}
+
+/// S2: `MARKED` counts each marker word on its own; `local` is a word of its own, not a prefix
+/// of `local-state` or `local-only`.
+#[test]
+fn place_audit_marker_words_are_exact() {
+    let src = "\
+let a = std::fs::read(p); // place: local-state (config)
+let b = std::fs::read(p); // place: local (a LocalPath)
+let c = std::fs::read(p); // place: local-only (SEC-O13)
+let d = std::fs::read(p); // place: fenced
+// place: local
+let e = File::open(p);
+let f = File::open(p); // place: localish
+let g = File::open(p); // place: local_state
+let h = File::open(p); // place: local2
+let i = File::open(p); // place: guarded(why)
+let j = File::open(p); // place: local, typed
+";
+    let hits = scan(src);
+    let words: Vec<(usize, &str)> = hits.iter().map(|h| (h.line, h.marker)).collect();
+    assert_eq!(
+        words,
+        vec![
+            (1, "local-state"),
+            (2, "local"),
+            (3, ""),
+            (4, "fenced"),
+            (6, "local"),
+            (7, ""),
+            (8, ""),
+            (9, ""),
+            (10, "guarded"),
+            (11, "")
+        ],
+        "{hits:?}"
+    );
+    let found: BTreeMap<String, Vec<Hit>> = [("x.rs".to_string(), hits)].into_iter().collect();
+    assert_eq!(
+        table(&found),
+        "    (\"x.rs\", \"fenced\", 1),\n    (\"x.rs\", \"guarded\", 1),\n    \
+         (\"x.rs\", \"local\", 2),\n    (\"x.rs\", \"local-state\", 1),\n"
+    );
 }
 
 #[test]

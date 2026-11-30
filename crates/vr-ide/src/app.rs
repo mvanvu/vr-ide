@@ -118,7 +118,7 @@ pub const WHEEL_LINES: usize = 3;
 pub const NO_FOLDER: &str = "add a workspace folder first (/ws open or /ws add)";
 
 /// Per-tab scroll state.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct View {
     /// First visible line.
     pub top: usize,
@@ -132,6 +132,22 @@ pub struct View {
     pub edit: bool,
     /// Tab name of a generated read-only tab without a file (`/keys`); `None` for documents.
     pub title: Option<&'static str>,
+    /// The place of the document's file (plan ssh-ws §1): saves, reloads, disk checks, its
+    /// watch and its recovery name go to this place, whatever is focused later.
+    pub place: vr_core::place::PlaceId,
+}
+
+impl Default for View {
+    fn default() -> View {
+        View {
+            top: 0,
+            left: 0,
+            follow_cursor: false,
+            edit: false,
+            title: None,
+            place: vr_core::place::PlaceId::LOCAL,
+        }
+    }
 }
 
 pub struct App {
@@ -204,6 +220,8 @@ pub struct App {
     pub trash: Box<dyn vr_fs::Trash>,
     /// Go-to-file index (built in the background) and its build in progress.
     pub file_index: Option<vr_fs::FileIndex>,
+    /// The place `file_index` (and the build in `index_rx`) lists.
+    pub(crate) index_place: vr_core::place::PlaceId,
     pub(crate) index_rx: Option<Receiver<vr_fs::IndexMsg>>,
     /// An index was asked for (at startup or by go to file), even if there was no folder to
     /// list yet: the first folder added then builds it.
@@ -273,6 +291,8 @@ pub struct App {
     pub reload: Option<crate::reload::Plan>,
     /// Where the workspace lives: the local disk, or a server after the connect (SEC-R8).
     pub place: crate::place::PlaceSlot,
+    /// The places of the window (LOCAL and each SSH workspace) and the one last active.
+    pub places: crate::places::Places,
     /// The remote overlays and connect state ([`crate::remote`]).
     pub remote_ui: crate::remote::RemoteUi,
     /// The team orchestrator (P2-0): started by the event loop tick, stopped on drop.
@@ -363,6 +383,7 @@ impl App {
             trash: Box::new(vr_fs::SystemTrash),
             file_index: None,
             index_rx: None,
+            index_place: vr_core::place::PlaceId::LOCAL,
             index_wanted: false,
             index_cap_noticed: false,
             find: Default::default(),
@@ -393,6 +414,7 @@ impl App {
             session: None,
             reload: None,
             place: Default::default(),
+            places: Default::default(),
             remote_ui: Default::default(),
             orch: Default::default(),
         }
@@ -724,12 +746,23 @@ impl App {
     /// The watches of the workspace folders: the server's in a remote window, else the local
     /// watcher.
     pub(crate) fn ws_watcher(&mut self) -> Option<&mut (dyn vr_fs::WatchSet + 'static)> {
-        if self.is_remote() {
-            self.place_watcher.as_deref_mut()
-        } else {
+        self.watcher_of(self.window_place())
+    }
+
+    /// The watches of `place`: the local watcher for LOCAL, the server's for the SSH place of
+    /// the old remote window; `None` for any other place (it has no watches in this window).
+    pub(crate) fn watcher_of(
+        &mut self,
+        place: vr_core::place::PlaceId,
+    ) -> Option<&mut (dyn vr_fs::WatchSet + 'static)> {
+        if place.is_local() {
             self.watcher
                 .as_mut()
                 .map(|w| w as &mut (dyn vr_fs::WatchSet + 'static))
+        } else if place == self.window_place() {
+            self.place_watcher.as_deref_mut()
+        } else {
+            None
         }
     }
 
@@ -941,8 +974,10 @@ impl App {
         let path = path.to_path_buf();
         doc.buffer.set_options(self.buffer_options());
         self.ensure_place_watcher();
+        // Every document the old single-place window opens is a file of its place.
+        let place = self.window_place();
         let mut failed = None;
-        if let Some(w) = self.ws_watcher() {
+        if let Some(w) = self.watcher_of(place) {
             doc.set_own_writes(w.own_writes());
             // place: fenced (`ws_watcher` is the server's watcher in a remote window)
             if let Err(e) = w.watch(&path) {
@@ -965,6 +1000,7 @@ impl App {
         self.docs.push(doc);
         self.views.push(View {
             follow_cursor: true,
+            place,
             ..View::default()
         });
         self.set_active(self.docs.len() - 1);
@@ -1041,25 +1077,24 @@ impl App {
             return;
         }
         let doc = self.docs.remove(i);
-        self.views.remove(i);
+        let place = self.views.remove(i).place;
         self.syntax.remove(i);
-        // The watch is per path: another tab still on it keeps needing it.
-        let shared = doc
-            .path
-            .as_deref()
-            .is_some_and(|p| self.docs.iter().any(|d| d.path.as_deref() == Some(p)))
+        // The watch is per place and path: another tab of the same file keeps needing it.
+        let same_file = |app: &App, p: &Path| {
+            app.docs
+                .iter()
+                .zip(&app.views)
+                .any(|(d, v)| v.place == place && d.path.as_deref() == Some(p))
+        };
+        let shared = doc.path.as_deref().is_some_and(|p| same_file(self, p))
             // settings.toml and keymap.toml stay watched for the live reload (T24).
             || doc.path.as_deref().is_some_and(|p| self.is_config_file(p));
         if let (Some(p), false) = (&doc.path, shared)
-            && let Some(w) = self.ws_watcher()
+            && let Some(w) = self.watcher_of(place)
         {
             w.unwatch(p);
         }
-        if let Some(p) = doc
-            .path
-            .as_deref()
-            .filter(|p| !self.docs.iter().any(|d| d.path.as_deref() == Some(*p)))
-        {
+        if let Some(p) = doc.path.as_deref().filter(|p| !same_file(self, p)) {
             self.git.forget_doc(p);
         }
         if self.active > i || self.active >= self.docs.len() {
@@ -1145,6 +1180,9 @@ impl App {
     /// [`App::palette_dismissed`]. Called at the end of every input and
     /// watcher event, so the many places that move the focus need no hook of their own.
     pub(crate) fn sync_mode(&mut self) {
+        // Every key, click, watcher event and tab change ends here: the place last active
+        // follows the focus (USER-13: code keeps it, nothing asks).
+        self.note_active_place();
         let focus = match &self.palette {
             Some(p) => p.prev_focus,
             None => self.focus,
@@ -1507,8 +1545,29 @@ impl App {
     /// The recovery-name prefix of this window's buffers: the SSH workspace's
     /// ([`crate::recovery::place_prefix`]), `None` in a local window.
     pub fn recovery_place(&self) -> Option<String> {
-        self.remote()
-            .map(|r| crate::recovery::place_prefix(&r.info().host, &r.info().install_id))
+        self.recovery_place_of(self.window_place())
+    }
+
+    /// The recovery-name prefix of place `id`'s buffers: `None` for LOCAL (no prefix), the SSH
+    /// place's [`crate::recovery::place_prefix`] otherwise. A place no longer in the window
+    /// still gets a prefix of its own (its id), so its buffers never take a local file's name.
+    pub fn recovery_place_of(&self, id: vr_core::place::PlaceId) -> Option<String> {
+        if id.is_local() {
+            return None;
+        }
+        // The old remote window's live connection answers as it always did.
+        if id == self.window_place()
+            && let Some(r) = self.remote()
+        {
+            return Some(crate::recovery::place_prefix(
+                &r.info().host,
+                &r.info().install_id,
+            ));
+        }
+        Some(match self.places.ssh(id) {
+            Some(s) => s.recovery_prefix(),
+            None => crate::recovery::place_prefix(&format!("place-{}", id.0), &[0; 16]),
+        })
     }
 
     /// Writes the unsaved buffers of `idxs` to the recovery directory before they are
@@ -1518,18 +1577,31 @@ impl App {
         let Some(dir) = self.recovery_dir.clone() else {
             return Ok(Vec::new());
         };
-        let docs: Vec<&Document> = idxs
-            .iter()
-            .filter_map(|&i| self.docs.get(i))
-            .filter(|d| d.is_modified())
-            .collect();
-        if docs.is_empty() {
+        // Each place's buffers are named with that place's prefix (plan ssh-ws §2 Recovery).
+        let mut by_place: std::collections::BTreeMap<vr_core::place::PlaceId, Vec<&Document>> =
+            Default::default();
+        for &i in idxs {
+            if let (Some(d), Some(v)) = (self.docs.get(i), self.views.get(i))
+                && d.is_modified()
+            {
+                by_place.entry(v.place).or_default().push(d);
+            }
+        }
+        let count: usize = by_place.values().map(Vec::len).sum();
+        if count == 0 {
             return Ok(Vec::new());
         }
-        let place = self.recovery_place();
-        let written =
-            crate::recovery::write_docs_at(&docs, &self.workspace, place.as_deref(), &dir);
-        if written.len() == docs.len() {
+        let mut written = Vec::new();
+        for (place, docs) in &by_place {
+            let prefix = self.recovery_place_of(*place);
+            written.extend(crate::recovery::write_docs_at(
+                docs,
+                &self.workspace,
+                prefix.as_deref(),
+                &dir,
+            ));
+        }
+        if written.len() == count {
             Ok(written)
         } else {
             Err(format!(
@@ -2027,11 +2099,6 @@ impl App {
     /// Compares the open document at `path` with the disk: reload when unmodified, otherwise
     /// keep the buffer and mark the tab.
     fn recheck(&mut self, path: &Path) {
-        // The server's version is asked for on a place job (R23).
-        if self.is_remote() {
-            crate::place_jobs::recheck_remote(self, path, false);
-            return;
-        }
         let Some(i) = self
             .docs
             .iter()
@@ -2039,9 +2106,15 @@ impl App {
         else {
             return;
         };
+        // A server file's version is asked for on a place job (R23), by the document's own
+        // place, never by what is focused.
+        if !self.views[i].place.is_local() {
+            crate::place_jobs::recheck_remote(self, path, false);
+            return;
+        }
         let doc = &mut self.docs[i];
         let before = doc.disk_state;
-        // place: guarded (a remote window returned above)
+        // place: guarded (a server file returned above)
         let state = doc.check_disk();
         self.after_disk_check(i, before, state);
     }
@@ -2072,14 +2145,14 @@ impl App {
                 DiskState::InSync => {}
             }
         }
-        if state == DiskState::ChangedOnDisk && !modified && self.is_remote() {
+        if state == DiskState::ChangedOnDisk && !modified && !self.views[i].place.is_local() {
             // The server's bytes, never the local file of the same path (SEC-R8). The remote
             // re-check reloads before it gets here; this keeps any other caller safe.
             return crate::place_jobs::reload_remote(self, i);
         }
         let doc = &mut self.docs[i];
         let msg = match state {
-            // place: guarded (a remote window returned above)
+            // place: guarded (a server file returned above)
             DiskState::ChangedOnDisk if !modified => match doc.reload() {
                 Ok(()) => {
                     self.syntax.reset(i);
@@ -2165,6 +2238,8 @@ impl App {
             .iter()
             .map(|r| (r.path.clone(), r.name.clone()))
             .collect();
+        // The index lists the place of the window's folders and says so.
+        let place = self.window_place();
         if let Some(remote) = self.remote() {
             // The server lists its own files (SEC-R8): this disk is never walked.
             remote.file_list(roots, tx);
@@ -2173,7 +2248,16 @@ impl App {
             // place: guarded (a remote window took the branch above)
             drop(vr_fs::FileIndex::build_roots(roots, tx));
         }
+        self.index_place = place;
         self.index_rx = Some(rx);
+    }
+
+    /// The go-to-file index of `place`, when the one built (or being built) lists that place;
+    /// a list of another place is never offered for this one.
+    pub fn file_index_of(&self, place: vr_core::place::PlaceId) -> Option<&vr_fs::FileIndex> {
+        self.file_index
+            .as_ref()
+            .filter(|_| self.index_place == place)
     }
 
     /// Handles every pending watcher event without blocking.
