@@ -301,6 +301,11 @@ fn exited(pid: &str) -> bool {
     }
 }
 
+/// The working folder of process `pid` (empty when it cannot be read).
+fn cwd_of(pid: &str) -> PathBuf {
+    std::fs::read_link(format!("/proc/{pid}/cwd")).unwrap_or_default()
+}
+
 /// Long-lived threads that only carry file events, by their exact `comm` (which keeps 15 bytes):
 /// vr-remote's watch stream (`vr-remote-watch`, `vr-remote-watch-own`), which lives as long as
 /// the [`Host`], and the notify crate's loops behind a window's file watcher
@@ -310,8 +315,21 @@ const EVENT_THREADS: &[&str] = &["vr-remote-watch", "notify-rs inoti", "notify-r
 
 /// Thread `tid` is one of [`EVENT_THREADS`]: waiting for it would only run into the bound.
 fn event_thread(tid: &OsString) -> bool {
+    thread_named(tid, EVENT_THREADS)
+}
+
+/// The in-process test server's own threads, by their exact `comm`: its request handlers
+/// (`vr-server-req`, vr-server/src/conn.rs) and its watch event pump (`vr-watch`,
+/// vr-server/src/watch.rs), which live as long as the [`Host`]'s connection. They work beneath
+/// the server's path prefix (left out of every snapshot), and the programs they start run
+/// under the server root ([`Machine::on_server`]), so a step's window never leaves them
+/// running. Only [`Sweep::keep_left`] skips them.
+const SERVER_THREADS: &[&str] = &["vr-server-req", "vr-watch"];
+
+/// Thread `tid`'s `comm` is one of `names` exactly.
+fn thread_named(tid: &OsString, names: &[&str]) -> bool {
     std::fs::read_to_string(format!("/proc/self/task/{}/comm", tid.to_string_lossy()))
-        .is_ok_and(|c| EVENT_THREADS.contains(&c.trim_end()))
+        .is_ok_and(|c| names.contains(&c.trim_end()))
 }
 
 /// Thread ids of this process now.
@@ -831,6 +849,15 @@ struct Sweep<'a> {
     /// Child pids seen while a step's window was remote: such a child is never a local
     /// window's own, whatever window a later check runs in.
     pids_remote: RefCell<HashSet<String>>,
+    /// Threads and local child pids that a step whose window was remote at its end left
+    /// running after the window closed ([`Sweep::keep_left`]). They are that window's, so the
+    /// next step waits for them before anything it sees can count as a local window's
+    /// ([`Sweep::wait_left`]).
+    left_threads: RefCell<HashSet<OsString>>,
+    left_pids: RefCell<HashSet<String>>,
+    /// Threads the harness started for a spare server connection ([`Sweep::window`]): they
+    /// live as long as that [`Host`], and no window left them running.
+    host_threads: RefCell<HashSet<OsString>>,
     /// Self-test seam: run once inside the next step's first settle pump, so a self-test can
     /// turn the window local within a pump (no product path does that from a background pass
     /// today: dialog answers come from keys).
@@ -862,6 +889,9 @@ impl<'a> Sweep<'a> {
             team_remote: RefCell::new(HashSet::new()),
             team_local: RefCell::new(HashSet::new()),
             pids_remote: RefCell::new(HashSet::new()),
+            left_threads: RefCell::new(HashSet::new()),
+            left_pids: RefCell::new(HashSet::new()),
+            host_threads: RefCell::new(HashSet::new()),
             in_pump: Cell::new(None),
         }
     }
@@ -892,6 +922,11 @@ impl<'a> Sweep<'a> {
         self.pids_remote
             .borrow_mut()
             .extend(children().into_iter().map(|(pid, _)| pid));
+        self.seen_team_remote();
+    }
+
+    /// New names under `<state>/team` now are a remote window's, never a local window's.
+    fn seen_team_remote(&self) {
         if !self.m.own.contains(&self.state) {
             return;
         }
@@ -939,6 +974,64 @@ impl<'a> Sweep<'a> {
             done = ended();
         }
         self.seen_remote(upto);
+        done
+    }
+
+    /// A step whose window was remote at its end (or whose turn outlived the wait) is over and
+    /// its window closed: the threads not in `before` (but [`EVENT_THREADS`],
+    /// [`SERVER_THREADS`] and [`Sweep::host_threads`]) and the local children still running
+    /// are that window's, kept for [`Sweep::wait_left`].
+    fn keep_left(&self, before: &HashSet<OsString>) {
+        let host = self.host_threads.borrow();
+        self.left_threads
+            .borrow_mut()
+            .extend(threads().into_iter().filter(|t| {
+                !before.contains(t)
+                    && !host.contains(t)
+                    && !event_thread(t)
+                    && !thread_named(t, SERVER_THREADS)
+            }));
+        self.left_pids.borrow_mut().extend(
+            children()
+                .into_iter()
+                .map(|(pid, _)| pid)
+                .filter(|pid| !exited(pid) && !self.m.on_server(&cwd_of(pid))),
+        );
+    }
+
+    /// At the start of a step, before any window of it exists: what earlier remote steps left
+    /// running ([`Sweep::keep_left`]) gets up to [`ANSWER`] to end, then the names under
+    /// `<state>/team` and the children seen meanwhile count as a remote window's. No window
+    /// runs during the wait, so every child that appears is theirs: the child list is read
+    /// again on each poll, after the threads (as in [`Sweep::seen_turn`]). Returns false when
+    /// something still ran at the bound: it stays kept for the next step, and this step
+    /// exempts nothing as a local window's (fail closed).
+    fn wait_left(&self) -> bool {
+        let mut tids = self.left_threads.take();
+        let mut pids = self.left_pids.take();
+        if tids.is_empty() && pids.is_empty() {
+            return true;
+        }
+        let mut seen: HashSet<String> = pids.clone();
+        let until = Instant::now() + ANSWER;
+        loop {
+            let now = threads();
+            tids.retain(|t| now.contains(t));
+            for (pid, _) in children() {
+                seen.insert(pid.clone());
+                pids.insert(pid);
+            }
+            pids.retain(|pid| !exited(pid) && !self.m.on_server(&cwd_of(pid)));
+            if (tids.is_empty() && pids.is_empty()) || Instant::now() >= until {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        self.pids_remote.borrow_mut().extend(seen);
+        self.seen_team_remote();
+        let done = tids.is_empty() && pids.is_empty();
+        self.left_threads.borrow_mut().extend(tids);
+        self.left_pids.borrow_mut().extend(pids);
         done
     }
 
@@ -1069,7 +1162,12 @@ impl<'a> Sweep<'a> {
             return self.host.window();
         }
         if !spare.as_ref().is_some_and(alive) {
+            // No window of the step exists yet: the threads that start now are the connection's.
+            let pre = threads();
             *spare = Some(Host::serving(self.m));
+            self.host_threads
+                .borrow_mut()
+                .extend(threads().into_iter().filter(|t| !pre.contains(t)));
         }
         spare.as_ref().unwrap().window()
     }
@@ -1093,6 +1191,9 @@ impl<'a> Sweep<'a> {
         make: &dyn Fn() -> App,
         act: &dyn Fn(&mut App),
     ) -> Vec<String> {
+        // Before the previous step's leftovers are read: what they show of an earlier remote
+        // window's work then counts as that window's.
+        let left_ended = self.wait_left();
         let mut wrong = self.leftovers();
         // Threads running before the window exists: every later one may be that window's.
         let before = threads();
@@ -1178,16 +1279,20 @@ impl<'a> Sweep<'a> {
             wrong.push(format!("{what}: local content in a notice: {n}"));
         }
         // Children are read before `close` ends the window's terminals and agents.
-        if app.is_remote() {
+        let ended_remote = app.is_remote();
+        if ended_remote {
             self.seen_remote(&remote_upto);
             self.local_from.set(None);
-        } else if !turn_seen.get() {
+        } else if !turn_seen.get() || !left_ended {
             self.local_from.set(None);
         } else {
             self.local_from.set(Some(remote_upto.get()));
         }
         let mut alarms = self.alarms(what);
         let _ = catch_unwind(AssertUnwindSafe(|| close(app)));
+        if ended_remote || !turn_seen.get() {
+            self.keep_left(&before);
+        }
         wrong.append(&mut alarms);
         *self.last.borrow_mut() = what.to_string();
         wrong
@@ -2400,6 +2505,48 @@ fn remote_guard_reports_what_a_window_left_running_when_it_turned_local() {
             if !has(got, &text) {
                 bad.push(format!("{row}: {got:?} {end:?}"));
             }
+        }
+    }
+
+    // A thread a remote step left running (its window closed remote) that writes under
+    // `<state>/team` while the next step, a local one, runs: still the remote window's.
+    {
+        let m = Machine::new(Layout::Home);
+        let host = Host::serving(&m);
+        let sweep = Sweep::new(&m, &host);
+        let team = m.decoy.join(".local/state/vr-ide").join(TEAM);
+        let ended_remote = Cell::new(false);
+        let left = sweep.step("team left by a remote step", None, &|app| {
+            let t = team.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(hold);
+                std::fs::create_dir_all(&t).unwrap();
+                std::fs::write(t.join("late.txt"), "written here\n").unwrap();
+            });
+            ended_remote.set(app.is_remote());
+        });
+        let early = team.join("late.txt").exists();
+        let landed = Cell::new(false);
+        let later = sweep.step_in("local after a remote thread", None, &local_app, &|app| {
+            assert!(!app.is_remote(), "a local window");
+            let until = Instant::now() + ANSWER;
+            while !team.join("late.txt").exists() && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            landed.set(team.join("late.txt").exists());
+        });
+        let end = sweep.finish();
+        assert!(ended_remote.get(), "the remote step's window stays remote");
+        assert!(!early, "the name lands after the remote step's check");
+        assert!(
+            landed.get(),
+            "the name lands by the end of the local step's act"
+        );
+        let name = format!("own folder created {}", team.join("late.txt").display());
+        if !has(&later, &name) {
+            bad.push(format!(
+                "local after a remote thread: {left:?} {later:?} {end:?}"
+            ));
         }
     }
 
