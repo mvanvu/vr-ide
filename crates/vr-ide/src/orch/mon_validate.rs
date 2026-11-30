@@ -64,10 +64,8 @@ pub enum Reject {
     QuoteMismatch(LineId),
     FindingTooLong,
     FindingField(&'static str),
-    Secret {
-        field: String,
-        pattern: &'static str,
-    },
+    /// The field holds a secret of the digest redaction set (named by field, never by value).
+    Secret(String),
     // proposals
     Schema(&'static str),
     NoEdits,
@@ -106,8 +104,8 @@ impl fmt::Display for Reject {
             Reject::QuoteMismatch(l) => write!(f, "quote does not match {l} byte for byte"),
             Reject::FindingTooLong => write!(f, "text or instruction over 500 characters"),
             Reject::FindingField(why) => write!(f, "{why}"),
-            Reject::Secret { field, pattern } => {
-                write!(f, "{field} holds a secret pattern ({pattern})")
+            Reject::Secret(field) => {
+                write!(f, "{field} holds a secret (digest redaction set)")
             }
             Reject::Schema(why) => write!(f, "schema: {why}"),
             Reject::NoEdits => write!(f, "no edits"),
@@ -260,36 +258,10 @@ pub fn default_destination(is_source: bool) -> Destination {
     }
 }
 
-// ---------------------------------------------------------------- secret patterns
-
-/// Token prefixes (case-sensitive) with the least number of token characters after them.
-const TOKEN_PREFIXES: &[(&str, usize, &str)] = &[
-    ("ghp_", 20, "GitHub token"),
-    ("gho_", 20, "GitHub token"),
-    ("ghs_", 20, "GitHub token"),
-    ("github_pat_", 20, "GitHub token"),
-    ("sk-", 20, "API key"),
-    ("AKIA", 16, "AWS access key"),
-    ("AIza", 30, "Google API key"),
-];
-/// `key=value` / `key: value` / JSON forms (matched lower-case, also as a name suffix).
-const SECRET_KEYS: &[&str] = &[
-    "password", "passwd", "token", "secret", "api_key", "apikey", "api-key",
-];
-/// `.env`-style names holding one of these are secret lines.
-const ENV_SECRET_NAMES: &[&str] = &["KEY", "TOKEN", "SECRET", "PASSWORD"];
-
-fn is_tok(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
-}
+// ---------------------------------------------------------------- text helpers
 
 fn boundary_before(b: &[u8], at: usize) -> bool {
     at == 0 || !b[at - 1].is_ascii_alphanumeric()
-}
-
-/// A value that is a placeholder or a reference, not a secret (`[REDACTED]`, `<token>`, `$VAR`).
-fn placeholder(first: u8) -> bool {
-    matches!(first, b'[' | b'<' | b'$' | b'*' | b'`' | b'{' | b'%')
 }
 
 /// Byte offsets of every occurrence of `needle` (ASCII) in `hay`.
@@ -297,120 +269,10 @@ fn occurrences<'a>(hay: &'a str, needle: &'a str) -> impl Iterator<Item = usize>
     hay.match_indices(needle).map(|(i, _)| i)
 }
 
-/// The secret pattern `text` holds (the plan's redaction set, SEC-M13), by name only.
-pub fn secret_pattern(text: &str) -> Option<&'static str> {
-    let b = text.as_bytes();
-    if let Some(i) = text.find("-----BEGIN")
-        && text[i..].contains("PRIVATE KEY-----")
-    {
-        return Some("private key block");
-    }
-    let lower = text.to_ascii_lowercase();
-    for at in occurrences(&lower, "authorization:") {
-        let rest = lower[at + "authorization:".len()..]
-            .lines()
-            .next()
-            .unwrap_or("");
-        let value = rest.trim_start();
-        let len = value.bytes().filter(|c| !c.is_ascii_whitespace()).count();
-        if len >= 8 && !value.bytes().next().is_some_and(placeholder) {
-            return Some("authorization header");
-        }
-    }
-    for &(prefix, min, name) in TOKEN_PREFIXES {
-        for at in occurrences(text, prefix) {
-            let tail = b[at + prefix.len()..]
-                .iter()
-                .take_while(|c| is_tok(**c))
-                .count();
-            if boundary_before(b, at) && tail >= min {
-                return Some(name);
-            }
-        }
-    }
-    for at in occurrences(text, "xox") {
-        let rest = &b[at + 3..];
-        if boundary_before(b, at)
-            && rest.len() > 2
-            && rest[0].is_ascii_alphanumeric()
-            && rest[1] == b'-'
-            && rest[2..].iter().take_while(|c| is_tok(**c)).count() >= 10
-        {
-            return Some("Slack token");
-        }
-    }
-    let lb = lower.as_bytes();
-    for key in SECRET_KEYS {
-        for at in occurrences(&lower, key) {
-            let mut j = at + key.len();
-            if j < lb.len() && matches!(lb[j], b'"' | b'\'') {
-                j += 1;
-            }
-            while j < lb.len() && matches!(lb[j], b' ' | b'\t') {
-                j += 1;
-            }
-            if j >= lb.len() || !matches!(lb[j], b'=' | b':') {
-                continue;
-            }
-            j += 1;
-            while j < lb.len() && matches!(lb[j], b' ' | b'\t') {
-                j += 1;
-            }
-            if j < lb.len() && matches!(lb[j], b'"' | b'\'') {
-                j += 1;
-            }
-            if j >= lb.len() || placeholder(lb[j]) {
-                continue;
-            }
-            let value: Vec<u8> = lb[j..]
-                .iter()
-                .copied()
-                .take_while(|c| !c.is_ascii_whitespace() && !b"\"'`,;})<>".contains(c))
-                .collect();
-            if value.len() >= 4 && value.iter().any(u8::is_ascii_alphanumeric) {
-                return Some("secret assignment");
-            }
-        }
-    }
-    for line in text.lines() {
-        let l = line.trim_start();
-        let l = l.strip_prefix("export ").unwrap_or(l);
-        let name_len = l
-            .bytes()
-            .take_while(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || *c == b'_')
-            .count();
-        let (name, rest) = l.split_at(name_len);
-        if name.starts_with(|c: char| c.is_ascii_uppercase())
-            && let Some(value) = rest.strip_prefix('=')
-            && value
-                .bytes()
-                .next()
-                .is_some_and(|c| !c.is_ascii_whitespace() && !placeholder(c))
-            && ENV_SECRET_NAMES.iter().any(|s| name.contains(s))
-        {
-            return Some("secret env line");
-        }
-    }
-    for at in occurrences(text, "eyJ") {
-        if !boundary_before(b, at) {
-            continue;
-        }
-        let seg = |from: usize| {
-            b[from.min(b.len())..]
-                .iter()
-                .take_while(|c| is_tok(**c))
-                .count()
-        };
-        let s1 = seg(at);
-        let s2_at = at + s1 + 1;
-        if s1 >= 10 && b.get(at + s1) == Some(&b'.') {
-            let s2 = seg(s2_at);
-            if s2 >= 10 && b.get(s2_at + s2) == Some(&b'.') && seg(s2_at + s2 + 1) >= 10 {
-                return Some("JWT");
-            }
-        }
-    }
-    None
+/// The one secret check (SEC-M13): the digest's redaction set, so what the digest redacts and
+/// what validation refuses can never drift apart.
+fn has_secret(text: &str) -> bool {
+    crate::orch::mon_digest::has_secret(text)
 }
 
 // ---------------------------------------------------------------- findings
@@ -538,11 +400,8 @@ pub fn check_finding(f: &Finding, digest: &[DigestLine]) -> Result<AcceptedFindi
         ("quote", &f.quote),
         ("rule_ref", &f.rule_ref),
     ] {
-        if let Some(pattern) = secret_pattern(text) {
-            return Err(Reject::Secret {
-                field: field.into(),
-                pattern,
-            });
+        if has_secret(text) {
+            return Err(Reject::Secret(field.into()));
         }
     }
     let mut finding = f.clone();
@@ -923,8 +782,8 @@ pub fn validate_proposal(
         if let Some(w) = identifiers.iter().find(|w| lower.contains(w.as_str())) {
             return Err(Reject::Identifier(w.clone()));
         }
-        if let Some(pattern) = secret_pattern(text) {
-            return Err(Reject::Secret { field, pattern });
+        if has_secret(text) {
+            return Err(Reject::Secret(field));
         }
     }
 
@@ -1504,7 +1363,7 @@ mod tests {
         let mut f = finding(FindingClass::RunFix, 1, "git add -A");
         f.instruction = format!("Use ghp_{} to log in.", "a1B2".repeat(9));
         let err = check_finding(&f, &d).unwrap_err();
-        assert!(matches!(err, Reject::Secret { .. }), "{err:?}");
+        assert!(matches!(err, Reject::Secret(_)), "{err:?}");
         assert!(err.to_string().contains("instruction"), "{err}");
         assert!(
             !err.to_string().contains("a1B2"),
@@ -1605,19 +1464,22 @@ mod tests {
             "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U".into(),
         ];
         for h in &hits {
-            assert!(secret_pattern(h).is_some(), "{h:?}");
+            assert!(has_secret(h), "{h:?}");
+        }
+        // M3's set refuses any value after a secret name (`password=` + "`", `Authorization:` +
+        // "header"); over-refusal is accepted and counted, and the draft agent can rephrase.
+        for over in ["Redact `password=` values.", "the Authorization: header"] {
+            assert!(has_secret(over), "{over:?}");
         }
         for clean in [
             "Never print a token to the notes.",
-            "Redact `password=` values.",
             "tokens: 5",
             "Ask before pushing.",
-            "password=[REDACTED]",
+            "password=[redacted]",
             "sk-learn is a library",
             "API_KEY_NAME is documented",
-            "the Authorization: header",
         ] {
-            assert_eq!(secret_pattern(clean), None, "{clean:?}");
+            assert!(!has_secret(clean), "{clean:?}");
         }
     }
 
