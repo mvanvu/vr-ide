@@ -1027,6 +1027,13 @@ import_nothing = "Nhóm: Nhập bảng công việc: không có bảng markdown 
 import_none = "Nhóm: Nhập bảng công việc: thư mục này không có nhóm (không có thư mục .ai-dev-team)"
 import_viewer = "Nhóm: Nhập bảng công việc: một vr-ide khác đang chạy nhóm của repo này; chỉ cửa sổ đó nhập bảng"
 stalled = "Nhóm AI: một worker ngừng phản hồi và đã bị dừng (pid {pid}); Nhóm: Xem agent cho thấy nó"
+# P4-3: chuyển thư mục trạng thái cũ của nhóm khi Khởi động nhóm.
+migrate_committed = "Nhóm AI: đã chuyển thư mục trạng thái của nhóm {old}/ sang {new}/ (commit {commit})"
+migrate_staged = "Nhóm AI: đã chuyển thư mục trạng thái của nhóm {old}/ sang {new}/; thư mục này chưa từng được commit nên việc chuyển chỉ được stage, chưa commit"
+migrate_renamed = "Nhóm AI: đã đổi tên thư mục trạng thái của nhóm {old}/ thành {new}/"
+migrate_both = "Nhóm AI: cả {old}/ và {new}/ đều có nên chưa chuyển gì. Nhóm dùng {new}/; hãy chuyển những gì bạn cần từ {old}/ rồi xóa thư mục đó"
+migrate_run_active = "Nhóm AI: chưa chuyển {old}/ sang {new}/ vì nhóm của thư mục này đang chạy; lần khởi động nhóm sau, khi không còn nhóm nào chạy, sẽ chuyển nó"
+migrate_not_moved = "Nhóm AI: chưa chuyển được {old}/ sang {new}/ ({why})"
 
 # P2-11: bảng công việc của nhóm (chỉ đọc) trong khung AI.
 [orch_board]

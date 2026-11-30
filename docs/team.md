@@ -91,7 +91,12 @@ starts, once, and tells you in one line:
 - Files git tracks are moved with `git mv` and committed at once as "Move team state to
   .ai-dev-team". The commit names only the moved files; anything else you have staged or changed
   (inside the folder too) stays as it was, at its new path. `local.md` and other ignored or
-  untracked files move with the folder.
+  untracked files move with the folder. The commit only renames files already committed, so
+  your commit hooks do not run for it; it is signed when your repo signs commits. If HEAD moves
+  while the folder is being moved (you commit at the same moment), nothing is committed, the
+  folder stays where it was, and the next team start tries again.
+- A folder that is staged but was never committed is moved with `git mv` and left staged, with
+  no commit.
 - A folder git does not track is renamed.
 - Nothing moves while a team run of that folder is active (a team tab of this window still
   running, or an older vr-ide holding the folder's `orchestrator.lock`); the next team start

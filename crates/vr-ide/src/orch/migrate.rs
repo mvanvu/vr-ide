@@ -5,11 +5,14 @@
 //!   process holding the legacy folder's orchestrator lock), or when [`STATE_DIR`] already
 //!   exists (one notice; the folders are never merged).
 //! - Files git tracks: `git mv` and one commit through vr-git-write that names only the moved
-//!   paths ([`MESSAGE`]); other staged or unstaged changes stay as they were.
+//!   paths ([`MESSAGE`]), with no hook run (D138); other staged or unstaged changes stay as
+//!   they were. A folder only staged, never committed: `git mv` alone.
+//! - Two windows starting at once: the one that finds the folder already moved says nothing.
 //! - A folder git does not track (or no git at all): one rename that never replaces anything.
 //! - A legacy folder that is a symlink is never followed or moved.
 //! - Only a [`LocalPath`]: a server folder cannot be handed in.
 
+use std::fmt::Display;
 use std::path::{Path, PathBuf};
 
 use rustix::fs::{CWD, FlockOperation, Mode, OFlags, RenameFlags};
@@ -17,6 +20,7 @@ use vr_core::place::LocalPath;
 use vr_git_write::{GitWriter, Oid, Options};
 
 use super::{LEGACY_STATE_DIR, STATE_DIR};
+use crate::i18n::{Lang, tf};
 
 /// The message of the migration commit.
 pub const MESSAGE: &str = "Move team state to .ai-dev-team";
@@ -28,6 +32,8 @@ pub enum Outcome {
     Nothing,
     /// Tracked: moved with `git mv` and committed as this commit.
     Committed(Oid),
+    /// Staged but never committed: moved with `git mv`, the move staged and not committed.
+    Staged,
     /// Not tracked by git: renamed.
     Renamed,
     /// Both folders exist: nothing moved.
@@ -39,40 +45,32 @@ pub enum Outcome {
 }
 
 impl Outcome {
-    /// The one notice of this outcome, `(warn, text)`; `None` when there is nothing to say.
-    pub fn notice(&self) -> Option<(bool, String)> {
+    /// The one notice of this outcome in `lang`, `(warn, text)`; `None` when there is nothing
+    /// to say.
+    pub fn notice(&self, lang: Lang) -> Option<(bool, String)> {
         let (old, new) = (LEGACY_STATE_DIR, STATE_DIR);
+        let dirs: [(&str, &dyn Display); 2] = [("old", &old), ("new", &new)];
         Some(match self {
             Outcome::Nothing => return None,
-            Outcome::Committed(oid) => (
-                false,
-                format!(
-                    "AI team: the team state folder {old}/ moved to {new}/ (commit {})",
-                    &oid.as_str()[..oid.as_str().len().min(12)]
-                ),
-            ),
-            Outcome::Renamed => (
-                false,
-                format!("AI team: the team state folder {old}/ was renamed to {new}/"),
-            ),
-            Outcome::Both => (
-                true,
-                format!(
-                    "AI team: both {old}/ and {new}/ exist; nothing was moved. The team uses \
-                     {new}/; move what you need from {old}/ and remove it"
-                ),
-            ),
-            Outcome::RunActive => (
-                true,
-                format!(
-                    "AI team: {old}/ is not moved to {new}/ while a team run of this folder is \
-                     active; a team start with no run active moves it"
-                ),
-            ),
-            Outcome::NotMoved(why) => (
-                true,
-                format!("AI team: {old}/ was not moved to {new}/ ({why})"),
-            ),
+            Outcome::Committed(oid) => {
+                let short = &oid.as_str()[..oid.as_str().len().min(12)];
+                let [o, n] = dirs;
+                (
+                    false,
+                    tf(lang, "team.migrate_committed", &[o, n, ("commit", &short)]),
+                )
+            }
+            Outcome::Staged => (false, tf(lang, "team.migrate_staged", &dirs)),
+            Outcome::Renamed => (false, tf(lang, "team.migrate_renamed", &dirs)),
+            Outcome::Both => (true, tf(lang, "team.migrate_both", &dirs)),
+            Outcome::RunActive => (true, tf(lang, "team.migrate_run_active", &dirs)),
+            Outcome::NotMoved(why) => {
+                let [o, n] = dirs;
+                (
+                    true,
+                    tf(lang, "team.migrate_not_moved", &[o, n, ("why", why)]),
+                )
+            }
         })
     }
 }
@@ -100,6 +98,27 @@ pub fn migrate(repo: &LocalPath, run_active: bool, opts: Options) -> Outcome {
     if run_active || legacy_lock_held(repo) {
         return Outcome::RunActive;
     }
+    settle(repo, move_now(repo, opts))
+}
+
+/// A failed move whose folder is gone while [`STATE_DIR`] exists: another window moved it
+/// between the checks and the move, so there is nothing to do and nothing to say.
+fn settle(repo: &Path, got: Outcome) -> Outcome {
+    let gone = matches!(
+        std::fs::symlink_metadata(repo.join(LEGACY_STATE_DIR)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound
+    );
+    match got {
+        Outcome::NotMoved(_) if gone && std::fs::symlink_metadata(repo.join(STATE_DIR)).is_ok() => {
+            Outcome::Nothing
+        }
+        got => got,
+    }
+}
+
+/// The move itself, once the checks passed: `git mv` (+ commit) for a tracked folder, else a
+/// rename.
+fn move_now(repo: &Path, opts: Options) -> Outcome {
     let Some(top) = git_top(repo) else {
         return rename(repo);
     };
@@ -114,7 +133,8 @@ pub fn migrate(repo: &LocalPath, run_active: bool, opts: Options) -> Outcome {
     match writer.tracked_files(&from) {
         Ok(files) if files.is_empty() => rename(repo),
         Ok(_) => match writer.move_dir(&from, &to, MESSAGE) {
-            Ok(oid) => Outcome::Committed(oid),
+            Ok(Some(oid)) => Outcome::Committed(oid),
+            Ok(None) => Outcome::Staged,
             Err(e) => Outcome::NotMoved(e.to_string()),
         },
         Err(e) => Outcome::NotMoved(e.to_string()),

@@ -1031,6 +1031,13 @@ import_nothing = "Team: Import Board: no markdown board in .ai-dev-team/workspac
 import_none = "Team: Import Board: no team runs for this folder (no .ai-dev-team folder)"
 import_viewer = "Team: Import Board: another vr-ide runs this repo's team; only that window imports boards"
 stalled = "AI team: a worker stopped answering and was stopped (pid {pid}); Team: Show Agent shows it"
+# P4-3: the move of the legacy team state folder on Start Team (own block; keep other tasks' keys out).
+migrate_committed = "AI team: the team state folder {old}/ moved to {new}/ (commit {commit})"
+migrate_staged = "AI team: the team state folder {old}/ moved to {new}/; it was never committed, so the move is staged, not committed"
+migrate_renamed = "AI team: the team state folder {old}/ was renamed to {new}/"
+migrate_both = "AI team: both {old}/ and {new}/ exist; nothing was moved. The team uses {new}/; move what you need from {old}/ and remove it"
+migrate_run_active = "AI team: {old}/ is not moved to {new}/ while a team run of this folder is active; a team start with no run active moves it"
+migrate_not_moved = "AI team: {old}/ was not moved to {new}/ ({why})"
 
 # P2-11: the read-only team board in the AI panel (own section; keep other tasks' keys out).
 [orch_board]

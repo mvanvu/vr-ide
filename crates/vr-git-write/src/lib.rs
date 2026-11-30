@@ -2,8 +2,10 @@
 //!
 //! The only API that changes a repo: a fixed set of verbs, each building its own argv from
 //! validated values. There is no way to pass git options, `-c` config or environment from a
-//! caller, and nothing here pushes, resets, adds everything or skips hooks. vr-git stays the
-//! read-only side and does not depend on this crate.
+//! caller, and nothing here pushes, resets or adds everything. Hooks run as configured, except
+//! for the state folder move ([`GitWriter::move_dir`], D138), whose commit renames blobs HEAD
+//! already has and is built with plumbing that runs none. vr-git stays the read-only side and
+//! does not depend on this crate.
 //!
 //! Layout the verbs enforce (plan "Git writes"): task worktrees live at
 //! `<repo>/.claude/worktrees/<name>` on a `team/...` branch; the one integration worktree is
@@ -273,9 +275,18 @@ impl GitWriter {
     /// with `git mv`, then commits the rename and nothing else: the commit is HEAD's tree with
     /// HEAD's entries under `from` renamed under `to`, built in a private index, so other
     /// staged or unstaged changes (inside the folder too) stay as they were, at their new
-    /// paths. Untracked and ignored files move with the folder. A failed commit (hook,
-    /// signing) moves the folder back. Hooks run as configured. Returns the new HEAD.
-    pub fn move_dir(&self, from: &Path, to: &Path, message: &str) -> Result<Oid> {
+    /// paths. Untracked and ignored files move with the folder.
+    ///
+    /// The commit is made with `write-tree` and `commit-tree -p <HEAD>` (signed with `-S` when
+    /// `commit.gpgSign` is on) and lands with `update-ref HEAD <new> <old>`, which fails when
+    /// HEAD moved meanwhile. No commit hook runs (D138): the commit only renames blobs HEAD
+    /// already has. The `reference-transaction` hook, a guard on refs rather than on content,
+    /// still runs with the ref update. A move that took the folder inside a `to` made
+    /// meanwhile, or a refused ref update, moves the folder back and is refused.
+    ///
+    /// Returns the new HEAD, or `None` when HEAD has nothing under `from` but the index does
+    /// (a folder staged and never committed): it is moved in the index only, with no commit.
+    pub fn move_dir(&self, from: &Path, to: &Path, message: &str) -> Result<Option<Oid>> {
         use std::os::unix::ffi::OsStrExt;
         let message = validate::message(message)?;
         let from = validate::dir_path(&self.root, from)?;
@@ -347,9 +358,13 @@ impl GitWriter {
             info.push(0);
         }
         if info.is_empty() {
-            return Err(WriteError::Refused(format!(
-                "nothing under {from:?} is committed; nothing was moved"
-            )));
+            if self.tracked_files(&from)?.is_empty() {
+                return Err(WriteError::Refused(format!(
+                    "nothing under {from:?} is tracked; nothing was moved"
+                )));
+            }
+            self.mv_checked(&from, &to)?;
+            return Ok(None);
         }
         let signing = sign::enabled(&self.runner, &self.root)?;
         if signing {
@@ -378,6 +393,60 @@ impl GitWriter {
             )?,
             "update-index",
         )?;
+        let tree = ok(
+            self.runner
+                .git_index(&self.root, Some(&index), &[os("write-tree")], None)?,
+            "write-tree",
+        )?;
+        // A tree id has the same form as a commit id.
+        let tree = Oid::new(String::from_utf8_lossy(&tree).trim())?;
+        // commit-tree keeps the message as given; end it with one newline as `git commit` does.
+        let msg = message_file(&format!("{}\n", message.trim_end()))?;
+        let mut commit: Vec<&OsStr> = vec![
+            os("commit-tree"),
+            os("-p"),
+            os(head.as_str()),
+            os("-F"),
+            msg.path().as_os_str(),
+        ];
+        // commit-tree ignores commit.gpgSign, so the repo's choice is passed on explicitly.
+        if signing {
+            commit.push(os("-S"));
+        }
+        commit.push(os(tree.as_str()));
+        let out = self.runner.git(&self.root, &commit)?;
+        if out.code != 0 && signing && sign::is_sign_failure(&out.stderr) {
+            return Err(WriteError::Signing(out.stderr));
+        }
+        let new = Oid::new(String::from_utf8_lossy(&ok(out, "commit-tree")?).trim())?;
+        self.mv_checked(&from, &to)?;
+        let reason = format!("commit: {}", message.lines().next().unwrap_or_default());
+        // Compare-and-swap: refused by git when HEAD is no longer `head`.
+        let out = self.runner.git(
+            &self.root,
+            &[
+                os("update-ref"),
+                os("-m"),
+                os(&reason),
+                os("HEAD"),
+                os(new.as_str()),
+                os(head.as_str()),
+            ],
+        )?;
+        if out.code != 0 {
+            let back = self.mv_back(&to, &from);
+            return Err(WriteError::Refused(format!(
+                "the update of HEAD was refused (HEAD changed meanwhile, or a \
+                 reference-transaction hook said no); nothing was committed and {back}: {}",
+                out.stderr
+            )));
+        }
+        Ok(Some(new))
+    }
+
+    /// `git mv from to`, then proof that the folder landed at `to` itself: a `to` made after
+    /// the caller's absence check takes the folder inside it, which is moved back and refused.
+    fn mv_checked(&self, from: &Path, to: &Path) -> Result<()> {
         ok(
             self.runner.git(
                 &self.root,
@@ -385,30 +454,32 @@ impl GitWriter {
             )?,
             "mv",
         )?;
-        let msg = message_file(message)?;
-        let out = self.runner.git_index(
-            &self.root,
-            Some(&index),
-            &[os("commit"), os("-F"), msg.path().as_os_str()],
-            None,
-        )?;
-        if out.code != 0 {
-            let back = self.runner.git(
-                &self.root,
-                &[os("mv"), os("--"), to.as_os_str(), from.as_os_str()],
-            );
-            let mut out = out;
-            if !matches!(&back, Ok(o) if o.code == 0) {
-                out.stderr.push_str(&format!(
-                    "\n(the folder could not be moved back to {from:?})"
-                ));
+        if let Some(name) = from.file_name() {
+            let inside = to.join(name);
+            if std::fs::symlink_metadata(self.root.join(&inside)).is_ok() {
+                let back = self.mv_back(&inside, from);
+                return Err(WriteError::Refused(format!(
+                    "{to:?} already exists (made meanwhile); {back}"
+                )));
             }
-            if signing && sign::is_sign_failure(&out.stderr) {
-                return Err(WriteError::Signing(out.stderr));
-            }
-            ok(out, "commit")?;
         }
-        self.head(&self.root)
+        if std::fs::symlink_metadata(self.root.join(from)).is_ok() {
+            return Err(WriteError::Refused(format!(
+                "{from:?} is still there after git mv; check {to:?}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Undoes a move with `git mv now back`; says where the folder is.
+    fn mv_back(&self, now: &Path, back: &Path) -> String {
+        match self.runner.git(
+            &self.root,
+            &[os("mv"), os("--"), now.as_os_str(), back.as_os_str()],
+        ) {
+            Ok(o) if o.code == 0 => format!("the folder is back at {back:?}"),
+            _ => format!("the folder could not be moved back from {now:?} to {back:?}"),
+        }
     }
 
     /// `git merge --no-ff <branch>` in the integration worktree. A conflict (unmerged index

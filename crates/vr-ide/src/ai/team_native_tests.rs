@@ -776,3 +776,439 @@ fn team_start_in_a_remote_window_never_moves_the_legacy_folder() {
     e.settle();
     assert_eq!(e.state_dirs(), (true, false));
 }
+
+/// AC-T6 through the app in throwaway git repos (adopted from QC P4-3). Git, here and in the
+/// migration, starts from a scratch HOME, so the user's git config stays out.
+mod legacy_move {
+    use super::*;
+    use crate::orch::{LEGACY_STATE_DIR as OLD, STATE_DIR as NEW};
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+
+    /// The environment git starts from: PATH and a scratch HOME under the env's folder.
+    fn git_env(root: &Path) -> Vec<(OsString, OsString)> {
+        let home = root.join(".git-home");
+        std::fs::create_dir_all(&home).unwrap();
+        vec![
+            ("PATH".into(), std::env::var_os("PATH").unwrap_or_default()),
+            ("HOME".into(), home.clone().into()),
+            ("XDG_CONFIG_HOME".into(), home.join(".config").into()),
+        ]
+    }
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .current_dir(dir)
+            .env_clear()
+            .envs(git_env(dir))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("LC_ALL", "C")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).to_string()
+    }
+
+    fn put(root: &Path, rel: &str, text: &str) {
+        let p = root.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, text).unwrap();
+    }
+
+    /// The harness's own files (fake claude, logs, state, git home) are never part of a check.
+    const NOISE: [&str; 7] = [
+        ".state",
+        "leader",
+        "helper",
+        "leader.log",
+        "run",
+        "logs",
+        ".git-home",
+    ];
+
+    /// The legacy folder with tracked files and an ignored `local.md`, committed in a git repo
+    /// of the env's folder (only the named paths are added); `dirty`: then changes inside and
+    /// outside the folder, staged and not.
+    fn tracked(e: &Env, dirty: bool) {
+        let r = &e.root;
+        let _ = std::fs::remove_dir(r.join(NEW));
+        put(r, "a.txt", "a\n");
+        put(r, &format!("{OLD}/.gitignore"), "/local.md\n");
+        put(r, &format!("{OLD}/project-profile.md"), "profile\n");
+        put(r, &format!("{OLD}/workspace/02_tasks.md"), "board\n");
+        git(r, &["init", "-q", "-b", "master"]);
+        git(r, &["config", "user.name", "Repo Owner"]);
+        git(r, &["config", "user.email", "owner@example.invalid"]);
+        git(r, &["add", "a.txt", OLD]);
+        git(r, &["commit", "-q", "-m", "init"]);
+        put(r, &format!("{OLD}/local.md"), "leader_guard: on\n");
+        if dirty {
+            put(r, "a.txt", "a changed\n");
+            put(r, "staged.txt", "s\n");
+            git(r, &["add", "staged.txt"]);
+            put(r, &format!("{OLD}/project-profile.md"), "profile changed\n");
+            put(r, &format!("{OLD}/workspace/02_tasks.md"), "board staged\n");
+            git(r, &["add", &format!("{OLD}/workspace/02_tasks.md")]);
+            put(r, &format!("{OLD}/untracked-inside.md"), "u\n");
+            put(r, "untracked-outside.md", "u\n");
+        }
+    }
+
+    /// Porcelain status without the harness's own files, the old folder name mapped to the new.
+    fn status(r: &Path) -> Vec<String> {
+        let mut v: Vec<String> = git(r, &["status", "--porcelain=v1", "--untracked-files=all"])
+            .lines()
+            .filter(|l| !NOISE.iter().any(|n| l[3..].starts_with(n)))
+            .map(|l| l.replace(OLD, NEW))
+            .collect();
+        v.sort();
+        v
+    }
+
+    fn start(e: &mut Env) {
+        let env = git_env(&e.root);
+        super::super::SEAM_MIGRATE_GIT_ENV.with(|s| *s.borrow_mut() = Some(env));
+        super::super::start(&mut e.app, "").unwrap();
+        e.settle();
+    }
+
+    /// Every file below `dir` with its text and modification time, sorted.
+    fn files_below(dir: &Path) -> Vec<(String, String)> {
+        fn walk(base: &Path, d: &Path, out: &mut Vec<(String, String)>) {
+            for x in std::fs::read_dir(d).unwrap().flatten() {
+                let p = x.path();
+                if x.file_type().unwrap().is_dir() {
+                    walk(base, &p, out);
+                } else {
+                    let m = std::fs::metadata(&p).unwrap();
+                    out.push((
+                        p.strip_prefix(base).unwrap().display().to_string(),
+                        format!(
+                            "{:?}|{:?}",
+                            std::fs::read_to_string(&p).unwrap_or_default(),
+                            m.modified().unwrap()
+                        ),
+                    ));
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(dir, dir, &mut out);
+        out.sort();
+        out
+    }
+
+    /// A tracked folder on a dirty tree: one commit with only the moved paths, every other
+    /// change kept, history followed across the move.
+    #[test]
+    fn team_start_commits_only_the_moved_paths_and_keeps_other_changes() {
+        let mut e = Env::legacy(false);
+        tracked(&e, true);
+        let r = e.root.clone();
+        let before_status = status(&r);
+        let before_head = git(&r, &["rev-parse", "HEAD"]).trim().to_string();
+        start(&mut e);
+        assert_eq!(git(&r, &["rev-parse", "HEAD^"]).trim(), before_head);
+        assert_eq!(
+            git(&r, &["log", "-1", "--format=%B"]).trim_end(),
+            "Move team state to .ai-dev-team"
+        );
+        assert_eq!(git(&r, &["rev-list", "--count", "HEAD"]).trim(), "2");
+        let names = git(
+            &r,
+            &["show", "--no-renames", "--name-status", "--format=", "HEAD"],
+        );
+        let mut got: Vec<&str> = names.lines().collect();
+        got.sort();
+        let mut want: Vec<String> = [".gitignore", "project-profile.md", "workspace/02_tasks.md"]
+            .iter()
+            .flat_map(|f| [format!("A\t{NEW}/{f}"), format!("D\t{OLD}/{f}")])
+            .collect();
+        want.sort();
+        assert_eq!(got, want);
+        // HEAD's content, not the dirty content.
+        assert_eq!(
+            git(&r, &["show", &format!("HEAD:{NEW}/project-profile.md")]),
+            "profile\n"
+        );
+        assert_eq!(
+            git(&r, &["show", &format!("HEAD:{NEW}/workspace/02_tasks.md")]),
+            "board\n"
+        );
+        assert_eq!(status(&r), before_status, "other changes stay as they were");
+        assert!(!r.join(OLD).exists());
+        assert_eq!(
+            std::fs::read_to_string(r.join(NEW).join("project-profile.md")).unwrap(),
+            "profile changed\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(r.join(NEW).join("local.md")).unwrap(),
+            "leader_guard: on\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(r.join("a.txt")).unwrap(),
+            "a changed\n"
+        );
+        // The index still holds the staged edits, the one in the folder at its new path.
+        let staged = git(&r, &["diff", "--cached", "--name-only"]);
+        assert!(
+            staged.contains("staged.txt")
+                && staged.contains(&format!("{NEW}/workspace/02_tasks.md")),
+            "{staged}"
+        );
+        let follow = git(
+            &r,
+            &[
+                "log",
+                "--follow",
+                "--format=%s",
+                "--",
+                &format!("{NEW}/project-profile.md"),
+            ],
+        );
+        assert_eq!(
+            follow.lines().collect::<Vec<_>>(),
+            ["Move team state to .ai-dev-team", "init"]
+        );
+        let said = e.team_notices();
+        assert!(said.iter().any(|t| t.contains("moved to")), "{said:?}");
+    }
+
+    /// An untracked folder in a repo, and a folder with no git at all: renamed, no commit.
+    #[test]
+    fn team_start_renames_an_untracked_folder_without_a_commit() {
+        let mut e = Env::legacy(false);
+        tracked(&e, false);
+        let r = e.root.clone();
+        git(&r, &["rm", "-r", "-q", "--cached", OLD]);
+        git(&r, &["commit", "-q", "-m", "untrack"]);
+        let head = git(&r, &["rev-parse", "HEAD"]);
+        let count = git(&r, &["rev-list", "--count", "HEAD"]);
+        start(&mut e);
+        assert_eq!(git(&r, &["rev-parse", "HEAD"]), head);
+        assert_eq!(git(&r, &["rev-list", "--count", "HEAD"]), count);
+        assert!(!r.join(OLD).exists() && r.join(NEW).join("workspace/02_tasks.md").exists());
+        assert!(e.team_notices().iter().any(|t| t.contains("renamed")));
+        // No git.
+        let mut p = Env::legacy(false);
+        assert!(!p.root.join(".git").exists());
+        start(&mut p);
+        assert!(!p.root.join(OLD).exists());
+        assert_eq!(
+            std::fs::read_to_string(p.root.join(NEW).join("workspace/02_tasks.md")).unwrap(),
+            "board\n"
+        );
+        assert!(p.team_notices().iter().any(|t| t.contains("renamed")));
+    }
+
+    /// Both folders present: nothing moves, exactly one notice about it.
+    #[test]
+    fn team_start_with_both_folders_moves_nothing_with_one_notice() {
+        let mut e = Env::legacy(false);
+        tracked(&e, false);
+        put(&e.root, &format!("{NEW}/keep.md"), "k\n");
+        let old_before = files_below(&e.root.join(OLD));
+        let new_before = files_below(&e.root.join(NEW));
+        let head = git(&e.root, &["rev-parse", "HEAD"]);
+        start(&mut e);
+        assert_eq!(files_below(&e.root.join(OLD)), old_before);
+        assert_eq!(files_below(&e.root.join(NEW)), new_before);
+        assert_eq!(git(&e.root, &["rev-parse", "HEAD"]), head);
+        let said = e.team_notices();
+        assert_eq!(
+            said.iter().filter(|t| t.contains("both")).count(),
+            1,
+            "{said:?}"
+        );
+        assert_eq!(
+            said.iter()
+                .filter(|t| t.contains("moved") || t.contains("renamed"))
+                .count(),
+            1,
+            "{said:?}"
+        );
+    }
+
+    /// Another process (an older vr-ide) holds the legacy orchestrator lock: nothing moves.
+    #[test]
+    fn team_start_with_the_legacy_lock_held_moves_nothing() {
+        let mut e = Env::legacy(false);
+        tracked(&e, false);
+        let lock = e.root.join(OLD).join("orchestrator.lock");
+        std::fs::write(&lock, "").unwrap();
+        let held = std::fs::File::open(&lock).unwrap();
+        rustix::fs::flock(&held, rustix::fs::FlockOperation::LockExclusive).unwrap();
+        let head = git(&e.root, &["rev-parse", "HEAD"]);
+        start(&mut e);
+        assert!(e.root.join(OLD).join("workspace/02_tasks.md").exists());
+        assert!(!e.root.join(NEW).exists());
+        assert_eq!(git(&e.root, &["rev-parse", "HEAD"]), head);
+        let said = e.team_notices();
+        assert_eq!(
+            said.iter().filter(|t| t.contains("active")).count(),
+            1,
+            "{said:?}"
+        );
+        drop(held);
+    }
+
+    /// A running team tab of the folder, in a git repo with a tracked folder: nothing moves.
+    #[test]
+    fn team_start_with_a_running_team_tab_moves_nothing_in_a_git_repo() {
+        let mut e = Env::new(false);
+        start(&mut e);
+        e.starts(1);
+        assert!(e.app.ai.sessions[0].team && e.app.ai.sessions[0].running());
+        tracked(&e, false);
+        let head = git(&e.root, &["rev-parse", "HEAD"]);
+        start(&mut e);
+        assert!(e.root.join(OLD).join("workspace/02_tasks.md").exists());
+        assert!(!e.root.join(NEW).exists());
+        assert_eq!(git(&e.root, &["rev-parse", "HEAD"]), head);
+        let said = e.team_notices();
+        assert_eq!(
+            said.iter().filter(|t| t.contains("active")).count(),
+            1,
+            "{said:?}"
+        );
+    }
+
+    /// A legacy folder that is a symlink to a folder outside the repo (or a dangling one) is
+    /// never followed or moved, and its target is untouched; the same for a tracked link.
+    #[test]
+    fn team_start_never_follows_or_moves_a_symlinked_legacy_folder() {
+        for dangling in [false, true] {
+            let mut e = Env::new(false);
+            let outside = tempfile::tempdir().unwrap();
+            let target = outside.path().join("elsewhere");
+            if !dangling {
+                put(&target, "workspace/02_tasks.md", "board\n");
+                put(&target, "local.md", "x\n");
+            }
+            std::fs::remove_dir(e.root.join(NEW)).unwrap();
+            std::os::unix::fs::symlink(&target, e.root.join(OLD)).unwrap();
+            let before = if dangling {
+                vec![]
+            } else {
+                files_below(&target)
+            };
+            let meta = std::fs::symlink_metadata(&target)
+                .ok()
+                .map(|m| m.modified().unwrap());
+            start(&mut e);
+            assert!(
+                std::fs::symlink_metadata(e.root.join(OLD))
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+            assert_eq!(std::fs::read_link(e.root.join(OLD)).unwrap(), target);
+            assert!(!e.root.join(NEW).exists());
+            if dangling {
+                assert!(!target.exists());
+            } else {
+                assert_eq!(files_below(&target), before);
+            }
+            assert_eq!(
+                std::fs::symlink_metadata(&target)
+                    .ok()
+                    .map(|m| m.modified().unwrap()),
+                meta
+            );
+            let said = e.team_notices();
+            assert!(said.iter().any(|t| t.contains("symlink")), "{said:?}");
+        }
+        // A tracked symlink inside a git repo, pointing outside.
+        let mut e = Env::legacy(false);
+        tracked(&e, false);
+        let outside = tempfile::tempdir().unwrap();
+        let away = outside.path().join("away");
+        git(&e.root, &["rm", "-r", "-q", "--cached", OLD]);
+        std::fs::rename(e.root.join(OLD), &away).unwrap();
+        std::os::unix::fs::symlink(&away, e.root.join(OLD)).unwrap();
+        git(&e.root, &["add", OLD]);
+        git(&e.root, &["commit", "-q", "-m", "link"]);
+        let before = files_below(&away);
+        let head = git(&e.root, &["rev-parse", "HEAD"]);
+        start(&mut e);
+        assert!(
+            std::fs::symlink_metadata(e.root.join(OLD))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(!e.root.join(NEW).exists());
+        assert_eq!(git(&e.root, &["rev-parse", "HEAD"]), head);
+        assert_eq!(files_below(&away), before);
+    }
+
+    /// A remote window: the start is refused and nothing moves locally.
+    #[test]
+    fn team_start_in_a_remote_window_leaves_the_git_repo_alone() {
+        use crate::place::RemotePlace;
+        use vr_remote::fs::RemoteFs;
+        use vr_remote::testkit;
+        let mut e = Env::legacy(false);
+        tracked(&e, false);
+        let install = tempfile::tempdir().unwrap();
+        let (remote, _handle) = testkit::remote(install.path());
+        let fs = RemoteFs::new(remote.clone());
+        let place = RemotePlace::new(remote, Arc::new(fs.clone()))
+            .with_target("devbox")
+            .with_server(fs);
+        e.app.become_remote(place).expect("turns remote");
+        e.step();
+        let head = git(&e.root, &["rev-parse", "HEAD"]);
+        let r = super::super::start(&mut e.app, "");
+        e.settle();
+        assert!(r.is_err());
+        assert!(e.root.join(OLD).join("workspace/02_tasks.md").exists());
+        assert!(!e.root.join(NEW).exists());
+        assert_eq!(git(&e.root, &["rev-parse", "HEAD"]), head);
+    }
+
+    /// D138: a pre-commit or commit-msg hook that would refuse never runs; the move commits,
+    /// every other change is kept, and the hook's marker file is never written.
+    #[test]
+    fn team_start_moves_with_no_commit_hook_run() {
+        for hook in ["pre-commit", "commit-msg"] {
+            let mut e = Env::legacy(false);
+            tracked(&e, true);
+            let r = e.root.clone();
+            let marker = e.d.path().join(format!("{hook}-ran"));
+            let h = r.join(".git/hooks").join(hook);
+            std::fs::write(
+                &h,
+                format!(
+                    "#!/bin/sh\ntouch '{}'\necho rejected >&2\nexit 1\n",
+                    marker.display()
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&h, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let before_status = status(&r);
+            let before_head = git(&r, &["rev-parse", "HEAD"]).trim().to_string();
+            start(&mut e);
+            assert!(!marker.exists(), "{hook} ran");
+            assert_eq!(
+                git(&r, &["rev-parse", "HEAD^"]).trim(),
+                before_head,
+                "{hook}"
+            );
+            assert!(!r.join(OLD).exists(), "{hook}");
+            assert!(r.join(NEW).join("workspace/02_tasks.md").exists(), "{hook}");
+            assert_eq!(status(&r), before_status, "{hook}: other changes kept");
+            let said = e.team_notices();
+            assert!(said.iter().any(|t| t.contains("moved to")), "{said:?}");
+            assert!(
+                !said.iter().any(|t| t.contains("was not moved")),
+                "{said:?}"
+            );
+        }
+    }
+}

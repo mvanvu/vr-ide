@@ -112,6 +112,60 @@ impl Fx {
     fn head(&self) -> String {
         self.git(&["rev-parse", "HEAD"]).trim().to_string()
     }
+
+    /// Whether `git args` succeeds (for commands expected to fail, such as a conflicted merge).
+    fn git_ok(&self, args: &[&str]) -> bool {
+        Command::new("git")
+            .current_dir(&self.repo)
+            .env_clear()
+            .envs(base_env(&self.home))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("LC_ALL", "C")
+            .args(args)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    }
+
+    /// A writer whose git is a wrapper that runs `act` (shell, cwd = the repo, `$REAL` = the
+    /// real git) once, just before the first git call whose arguments hold the word `verb`,
+    /// then runs the real git: a stand-in for another program acting between two steps.
+    fn writer_acting_before(&self, verb: &str, act: &str) -> GitWriter {
+        let real = std::env::var_os("PATH")
+            .and_then(|p| {
+                std::env::split_paths(&p)
+                    .map(|d| d.join("git"))
+                    .find(|g| g.is_file())
+            })
+            .expect("git in PATH");
+        let bin = self.scratch.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let mark = self.scratch.join("acted");
+        let script = format!(
+            "#!/bin/sh\nREAL='{}'\ncase \" $* \" in *' {verb} '*)\n  if [ ! -e '{}' ]; then\n    : > '{}'\n    {act}\n  fi;;\nesac\nexec \"$REAL\" \"$@\"\n",
+            real.display(),
+            mark.display(),
+            mark.display(),
+        );
+        let wrapper = bin.join("git");
+        std::fs::write(&wrapper, script).unwrap();
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut env = base_env(&self.home);
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let mut joined = OsString::from(bin.as_os_str());
+        joined.push(":");
+        joined.push(path);
+        env[0].1 = joined;
+        GitWriter::open(
+            &self.repo,
+            Options {
+                env: Some(env),
+                ..Options::default()
+            },
+        )
+        .unwrap()
+    }
 }
 
 fn refused<T: std::fmt::Debug>(r: Result<T, WriteError>) -> String {
@@ -148,7 +202,8 @@ fn move_dir_commits_only_the_moved_paths_with_the_message() {
     let w = fx.writer();
     let oid = w
         .move_dir(Path::new(".old-team"), Path::new(".ai-dev-team"), MSG)
-        .unwrap();
+        .unwrap()
+        .expect("a commit");
     assert_eq!(oid.as_str(), fx.head());
     assert_eq!(fx.git(&["log", "-1", "--format=%B"]).trim_end(), MSG);
     assert_eq!(
@@ -303,23 +358,181 @@ fn move_dir_with_nothing_tracked_is_refused_and_moves_nothing() {
     assert!(!fx.repo.join("other").exists());
 }
 
+/// D138: the move commit is built with commit-tree, so no hook runs, and a hook that would
+/// refuse or stage more files cannot stop or widen it.
 #[test]
-fn a_failed_commit_puts_the_folder_back() {
+fn move_dir_runs_no_hooks() {
     let fx = Fx::new();
-    fx.write(".old-team/workspace/02_tasks.md", "board staged\n");
-    fx.git(&["add", ".old-team/workspace/02_tasks.md"]);
-    let hook = fx.repo.join(".git/hooks/pre-commit");
-    std::fs::write(&hook, "#!/bin/sh\necho no >&2\nexit 1\n").unwrap();
-    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let ran = fx.scratch.join("hook-ran");
+    for hook in [
+        "pre-commit",
+        "prepare-commit-msg",
+        "commit-msg",
+        "post-commit",
+    ] {
+        let path = fx.repo.join(".git/hooks").join(hook);
+        std::fs::write(
+            &path,
+            format!(
+                "#!/bin/sh\necho {hook} >> '{}'\necho x > a.txt\ngit add a.txt\nexit 1\n",
+                ran.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let before = fx.head();
+    let w = fx.writer();
+    let oid = w
+        .move_dir(Path::new(".old-team"), Path::new(".ai-dev-team"), MSG)
+        .unwrap()
+        .expect("a commit");
+    assert_eq!(oid.as_str(), fx.head());
+    assert_eq!(fx.git(&["rev-parse", "HEAD^"]).trim(), before);
+    assert!(!ran.exists(), "a hook ran");
+    assert_eq!(fx.git(&["show", "HEAD:a.txt"]), "a\n");
+    assert_eq!(fx.read("a.txt"), "a\n");
+}
+
+/// The reference-transaction hook guards refs, not content: it still runs, and its refusal
+/// puts the folder back.
+#[test]
+fn a_ref_guard_hook_that_refuses_puts_the_folder_back() {
+    let fx = Fx::new();
+    let path = fx.repo.join(".git/hooks/reference-transaction");
+    std::fs::write(&path, "#!/bin/sh\nexit 1\n").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
     let head = fx.head();
     let status = fx.status();
     let w = fx.writer();
-    let e = w
-        .move_dir(Path::new(".old-team"), Path::new(".ai-dev-team"), MSG)
-        .unwrap_err();
-    assert!(matches!(e, WriteError::Failed { .. }), "{e:?}");
+    let m = refused(w.move_dir(Path::new(".old-team"), Path::new(".ai-dev-team"), MSG));
+    assert!(m.contains("back at"), "{m}");
     assert_eq!(fx.head(), head);
     assert_eq!(fx.status(), status);
     assert!(!fx.repo.join(".ai-dev-team").exists());
     assert_eq!(fx.read(".old-team/local.md"), "leader_guard: on\n");
+}
+
+/// Review F1: HEAD moving between the build of the commit and the ref update (another program
+/// commits meanwhile) is refused: HEAD keeps the other commit and the folder is put back.
+#[test]
+fn a_head_moved_during_the_move_is_refused_and_the_folder_put_back() {
+    let fx = Fx::new();
+    fx.write(".old-team/workspace/02_tasks.md", "board staged\n");
+    fx.git(&["add", ".old-team/workspace/02_tasks.md"]);
+    let status = fx.status();
+    let other = fx.scratch.join("other-commit");
+    let w = fx.writer_acting_before(
+        "update-ref",
+        &format!(
+            "c=$(\"$REAL\" commit-tree 'HEAD^{{tree}}' -p HEAD -m other) && \"$REAL\" update-ref HEAD \"$c\" && echo \"$c\" > '{}'",
+            other.display()
+        ),
+    );
+    let m = refused(w.move_dir(Path::new(".old-team"), Path::new(".ai-dev-team"), MSG));
+    assert!(m.contains("HEAD"), "{m}");
+    let other = std::fs::read_to_string(&other).expect("the other commit was made");
+    assert_eq!(fx.head(), other.trim(), "the other commit stays");
+    assert_eq!(
+        fx.git(&["log", "--format=%s"]).lines().collect::<Vec<_>>(),
+        ["other", "init"]
+    );
+    assert_eq!(fx.status(), status);
+    assert!(!fx.repo.join(".ai-dev-team").exists());
+    assert_eq!(fx.read(".old-team/local.md"), "leader_guard: on\n");
+    assert_eq!(fx.read(".old-team/workspace/02_tasks.md"), "board staged\n");
+}
+
+/// Review F3: a target that appears after the absence check (another program made it) would
+/// take the folder inside it; that is undone and refused.
+#[test]
+fn a_target_made_meanwhile_is_never_moved_into() {
+    let fx = Fx::new();
+    let head = fx.head();
+    let status = fx.status();
+    let w = fx.writer_acting_before(
+        "mv",
+        "mkdir -p .ai-dev-team && echo k > .ai-dev-team/keep.md",
+    );
+    let m = refused(w.move_dir(Path::new(".old-team"), Path::new(".ai-dev-team"), MSG));
+    assert!(m.contains("exists"), "{m}");
+    assert_eq!(fx.head(), head);
+    assert!(!fx.repo.join(".ai-dev-team/.old-team").exists());
+    assert_eq!(fx.read(".old-team/project-profile.md"), "profile\n");
+    assert_eq!(fx.read(".old-team/local.md"), "leader_guard: on\n");
+    assert_eq!(fx.read(".ai-dev-team/keep.md"), "k\n");
+    let mut want = status.clone();
+    want.push("?? .ai-dev-team/keep.md".into());
+    want.sort();
+    assert_eq!(fx.status(), want);
+}
+
+/// Review F4: a folder that is staged but has never been committed moves in the index only,
+/// with no commit.
+#[test]
+fn a_staged_never_committed_folder_moves_without_a_commit() {
+    let fx = Fx::new();
+    fx.write(".new-team/workspace/02_tasks.md", "board\n");
+    fx.git(&["add", ".new-team"]);
+    fx.write(".new-team/notes.md", "u\n");
+    let head = fx.head();
+    let w = fx.writer();
+    let got = w
+        .move_dir(Path::new(".new-team"), Path::new(".ai-dev-team"), MSG)
+        .unwrap();
+    assert_eq!(got, None);
+    assert_eq!(fx.head(), head);
+    assert!(!fx.repo.join(".new-team").exists());
+    assert_eq!(fx.read(".ai-dev-team/notes.md"), "u\n");
+    assert_eq!(
+        fx.status(),
+        [
+            "?? .ai-dev-team/notes.md",
+            "?? .old-team/workspace/notes-untracked.md",
+            "A  .ai-dev-team/workspace/02_tasks.md",
+        ]
+    );
+}
+
+/// Review F6: an index with unmerged entries is refused before anything moves.
+#[test]
+fn move_dir_refuses_an_unmerged_index() {
+    let fx = Fx::new();
+    fx.git(&["checkout", "-q", "-b", "side"]);
+    fx.write("a.txt", "side\n");
+    fx.git(&["commit", "-q", "-am", "side"]);
+    fx.git(&["checkout", "-q", "master"]);
+    fx.write("a.txt", "main\n");
+    fx.git(&["commit", "-q", "-am", "main"]);
+    assert!(!fx.git_ok(&["merge", "-q", "side"]), "a conflict");
+    let head = fx.head();
+    let w = fx.writer();
+    let m = refused(w.move_dir(Path::new(".old-team"), Path::new(".ai-dev-team"), MSG));
+    assert!(m.contains("unmerged"), "{m}");
+    assert_eq!(fx.head(), head);
+    assert!(fx.repo.join(".old-team/project-profile.md").is_file());
+    assert!(!fx.repo.join(".ai-dev-team").exists());
+}
+
+/// D138: with commit.gpgSign on, the move commit is signed (commit-tree -S).
+#[test]
+fn move_dir_signs_when_the_repo_asks() {
+    let fx = Fx::new();
+    let signer = fx.scratch.join("signer.sh");
+    std::fs::write(
+        &signer,
+        "#!/bin/sh\ncat >/dev/null\necho '[GNUPG:] KEY_CONSIDERED X 0' >&2\necho '[GNUPG:] SIG_CREATED D 1 8 00 0 X' >&2\nprintf -- '-----BEGIN PGP SIGNATURE-----\\n\\nZmFrZQ==\\n-----END PGP SIGNATURE-----\\n'\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&signer, std::fs::Permissions::from_mode(0o755)).unwrap();
+    fx.git(&["config", "commit.gpgSign", "true"]);
+    fx.git(&["config", "gpg.program", signer.to_str().unwrap()]);
+    let w = fx.writer();
+    w.move_dir(Path::new(".old-team"), Path::new(".ai-dev-team"), MSG)
+        .unwrap()
+        .expect("a commit");
+    assert!(
+        fx.git(&["cat-file", "commit", "HEAD"])
+            .contains("gpgsig -----BEGIN PGP SIGNATURE-----")
+    );
 }

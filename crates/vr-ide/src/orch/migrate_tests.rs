@@ -9,7 +9,8 @@ use rustix::fs::FlockOperation;
 use vr_core::place::{At, LocalPath, PlaceId};
 use vr_git_write::Options;
 
-use super::{MESSAGE, Outcome, legacy_lock_held, migrate};
+use super::{MESSAGE, Outcome, legacy_lock_held, migrate, move_now, settle};
+use crate::i18n::Lang;
 use crate::orch::{LEGACY_STATE_DIR as OLD, STATE_DIR as NEW};
 
 struct Repo {
@@ -168,12 +169,12 @@ fn migrate_tracked_folder_commits_only_the_moved_paths_with_the_message() {
     assert!(!r.root.join(OLD).exists());
     assert_eq!(r.tree(NEW), FILES);
     assert!(r.status().is_empty(), "{:?}", r.status());
-    let (warn, text) = got.notice().unwrap();
+    let (warn, text) = got.notice(Lang::En).unwrap();
     assert!(!warn);
     assert!(text.contains(&oid.as_str()[..12]), "{text}");
     // Once moved, a second start has nothing to do.
     assert_eq!(r.run(false), Outcome::Nothing);
-    assert_eq!(Outcome::Nothing.notice(), None);
+    assert_eq!(Outcome::Nothing.notice(Lang::En), None);
 }
 
 #[test]
@@ -231,7 +232,7 @@ fn migrate_untracked_folder_is_renamed_without_a_commit() {
     assert_eq!(plain.run(false), Outcome::Renamed);
     assert_eq!(plain.tree(NEW), FILES);
     assert!(!plain.root.join(OLD).exists());
-    let (warn, _) = Outcome::Renamed.notice().unwrap();
+    let (warn, _) = Outcome::Renamed.notice(Lang::En).unwrap();
     assert!(!warn);
 }
 
@@ -245,7 +246,7 @@ fn migrate_with_both_folders_moves_nothing_and_says_so_once() {
     assert_eq!(r.head(), head);
     assert_eq!(r.tree(OLD), FILES);
     assert_eq!(r.tree(NEW), ["keep.md"]);
-    let (warn, text) = got.notice().unwrap();
+    let (warn, text) = got.notice(Lang::En).unwrap();
     assert!(warn);
     assert_eq!(text.lines().count(), 1, "{text}");
     assert!(text.contains(OLD) && text.contains(NEW), "{text}");
@@ -271,7 +272,7 @@ fn migrate_waits_while_a_run_is_active() {
     assert!(!r.root.join(NEW).exists());
     drop(held);
     assert!(matches!(r.run(false), Outcome::Committed(_)));
-    let (warn, text) = Outcome::RunActive.notice().unwrap();
+    let (warn, text) = Outcome::RunActive.notice(Lang::En).unwrap();
     assert!(warn && text.contains("active"), "{text}");
 }
 
@@ -324,4 +325,90 @@ fn migrate_leaves_a_file_named_like_the_folder_alone() {
     assert!(matches!(r.run(false), Outcome::NotMoved(_)));
     assert_eq!(r.read(OLD), "not a folder\n");
     assert!(!r.root.join(NEW).exists());
+}
+
+/// Review F4: a legacy folder that is staged but was never committed is moved in the index
+/// (staged at the new path), with no commit.
+#[test]
+fn migrate_staged_never_committed_folder_moves_without_a_commit() {
+    let r = Repo::new(false);
+    r.git(&["init", "-q", "-b", "master"]);
+    r.git(&["config", "user.name", "Repo Owner"]);
+    r.git(&["config", "user.email", "owner@example.invalid"]);
+    r.git(&["add", "a.txt"]);
+    r.git(&["commit", "-q", "-m", "init"]);
+    r.git(&["add", OLD]);
+    let head = r.head();
+    let got = r.run(false);
+    assert_eq!(got, Outcome::Staged);
+    assert_eq!(r.head(), head);
+    assert!(!r.root.join(OLD).exists());
+    assert_eq!(r.tree(NEW), FILES);
+    let mut want: Vec<String> = [".gitignore", "project-profile.md", "workspace/02_tasks.md"]
+        .iter()
+        .map(|f| format!("A  {NEW}/{f}"))
+        .collect();
+    want.sort();
+    assert_eq!(r.status(), want);
+    let (warn, text) = got.notice(Lang::En).unwrap();
+    assert!(!warn && text.contains("staged"), "{text}");
+}
+
+/// Review F5: two windows start a team at once; the one that reaches the move after the other
+/// moved the folder has nothing to do and says nothing (tracked and untracked cases).
+#[test]
+fn migrate_after_another_window_moved_the_folder_says_nothing() {
+    for git in [true, false] {
+        let r = Repo::new(git);
+        // The other window's move, done after this one passed its checks.
+        assert!(matches!(
+            migrate(&r.local(), false, r.opts()),
+            Outcome::Committed(_) | Outcome::Renamed
+        ));
+        let tree = r.tree(NEW);
+        let got = settle(&r.root, move_now(&r.root, r.opts()));
+        assert_eq!(got, Outcome::Nothing, "git: {git}");
+        assert_eq!(got.notice(Lang::En), None);
+        assert_eq!(r.tree(NEW), tree);
+    }
+    // A real failure is still reported: the legacy folder is there.
+    let r = Repo::new(false);
+    std::fs::create_dir(r.root.join(NEW)).unwrap();
+    assert!(matches!(
+        settle(&r.root, move_now(&r.root, r.opts())),
+        Outcome::NotMoved(_)
+    ));
+}
+
+/// D137: every notice has its Vietnamese text, with the folders and values filled in.
+#[test]
+fn migrate_notices_are_translated() {
+    let oid = vr_git_write::Oid::new(&"ab".repeat(20)).unwrap();
+    for got in [
+        Outcome::Committed(oid),
+        Outcome::Staged,
+        Outcome::Renamed,
+        Outcome::Both,
+        Outcome::RunActive,
+        Outcome::NotMoved("why-text".into()),
+    ] {
+        let (warn_en, en) = got.notice(Lang::En).unwrap();
+        let (warn_vi, vi) = got.notice(Lang::Vi).unwrap();
+        assert_eq!(warn_en, warn_vi);
+        assert!(en.starts_with("AI team: "), "{en}");
+        assert!(vi.starts_with("Nhóm AI: "), "{vi}");
+        for text in [&en, &vi] {
+            assert!(!text.contains('{'), "{text}");
+            assert!(text.contains(&format!("{OLD}/")), "{text}");
+            assert!(text.contains(&format!("{NEW}/")), "{text}");
+        }
+    }
+    let (_, vi) = Outcome::Committed(vr_git_write::Oid::new(&"ab".repeat(20)).unwrap())
+        .notice(Lang::Vi)
+        .unwrap();
+    assert!(vi.contains("ababababab"), "{vi}");
+    let (_, vi) = Outcome::NotMoved("why-text".into())
+        .notice(Lang::Vi)
+        .unwrap();
+    assert!(vi.contains("(why-text)"), "{vi}");
 }

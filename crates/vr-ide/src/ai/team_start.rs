@@ -475,6 +475,8 @@ pub(crate) fn check(app: &mut App, then: Then) -> Result<(), String> {
         } => local_repo(app, root).map(|repo| (repo, run_active(app, root))),
         _ => None,
     };
+    let lang = app.lang();
+    let git_opts = migrate_git_options();
     let (tx, rx) = mpsc::channel();
     #[cfg(test)]
     let wait = super::team::seam_lock_wait();
@@ -485,8 +487,7 @@ pub(crate) fn check(app: &mut App, then: Then) -> Result<(), String> {
             #[cfg(test)]
             super::team::seam_set_lock_wait(wait);
             let moved = migrate.and_then(|(repo, active)| {
-                crate::orch::migrate::migrate(&repo, active, vr_git_write::Options::default())
-                    .notice()
+                crate::orch::migrate::migrate(&repo, active, git_opts).notice(lang)
             });
             let mut checked = obtain(&src, &state, need);
             if let Some((warn, text)) = moved {
@@ -509,6 +510,29 @@ pub(crate) fn check(app: &mut App, then: Then) -> Result<(), String> {
         team,
     });
     Ok(())
+}
+
+#[cfg(test)]
+type GitEnv = Vec<(std::ffi::OsString, std::ffi::OsString)>;
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: the environment git starts from in the migration (a scratch HOME keeps the
+    /// user's git config out); `None` = this process's.
+    pub(crate) static SEAM_MIGRATE_GIT_ENV: std::cell::RefCell<Option<GitEnv>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The git options of the state folder migration: the defaults (this process's environment).
+fn migrate_git_options() -> vr_git_write::Options {
+    #[cfg(test)]
+    if let Some(env) = SEAM_MIGRATE_GIT_ENV.with(|s| s.borrow().clone()) {
+        return vr_git_write::Options {
+            env: Some(env),
+            ..vr_git_write::Options::default()
+        };
+    }
+    vr_git_write::Options::default()
 }
 
 /// The team folder `root` as a local path: `None` in a remote window or when `root` is not in a

@@ -155,7 +155,7 @@ fn output_within(mut cmd: Command, limit: Duration) -> Option<std::process::Outp
 }
 
 /// `<root>/.ai-dev-team/local.md` when it is a file. Like run-heavy.sh (T9) there is no fallback to
-/// the pre-D110 `.ai-dev-team/local.md`.
+/// the legacy folder's `local.md` ([`super::LEGACY_STATE_DIR`]).
 fn local_md_at(root: &Path) -> Option<PathBuf> {
     let file = root.join(super::STATE_DIR).join("local.md");
     file.is_file().then_some(file)
