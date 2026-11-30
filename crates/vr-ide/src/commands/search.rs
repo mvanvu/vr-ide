@@ -1123,8 +1123,10 @@ fn replace_allowed(app: &mut App, place: PlaceId) -> bool {
 }
 
 /// The active workspace folder (D22) with its place: the root of the active file in its
-/// document's place, else the root of the explorer's selected row in the explorer's own
-/// folders; `None` when neither is in a root (the scope is then every folder).
+/// document's place, else the root of the explorer's selected row when that row is of the
+/// explorer's own place (a row of an SSH section is no folder of it until S10a routes
+/// section commands per place); `None` when neither is in a root (the scope is then every
+/// folder).
 pub(crate) fn active_workspace_folder(app: &App) -> Option<(PlaceId, PathBuf)> {
     let root_in = |place: PlaceId, p: &Path| {
         crate::place_jobs::workspace_of(app, place)?
@@ -1134,10 +1136,13 @@ pub(crate) fn active_workspace_folder(app: &App) -> Option<(PlaceId, PathBuf)> {
     let file = app.active_doc().and_then(|d| d.path.as_deref());
     file.and_then(|p| root_in(super::file::doc_place(app, app.active), p))
         .or_else(|| {
-            let row = app.explorer.current()?;
-            // Every row of the explorer is a folder of the window's own place until S3's
-            // sections; then a row of another section is no folder of the window's.
-            root_in(app.window_place(), &row.path)
+            // The row's own place, never the window's (SEC-S2): the same path in an SSH
+            // section is another place's folder.
+            let row = app
+                .explorer
+                .current()
+                .filter(|r| r.place == app.explorer.place)?;
+            root_in(row.place, &row.path)
         })
 }
 
@@ -1227,14 +1232,15 @@ fn open_result(app: &mut App, place: PlaceId, path: &Path) -> anyhow::Result<boo
     } else {
         None
     };
-    match crate::place_jobs::open_at(app, place, path.to_path_buf(), false) {
-        Some(Ok(())) => Ok(true),
-        Some(Err(msg)) => {
-            if let Some((gate, c)) = claim {
-                gate.open_failed(&c);
-            }
-            Err(anyhow::Error::msg(msg))
+    // The claim is released when no tab came of the open, now or once a queued open ran.
+    let done = move |_: &mut App, opened: bool| {
+        if let (false, Some((gate, c))) = (opened, claim) {
+            gate.open_failed(&c);
         }
+    };
+    match crate::place_jobs::open_at_then(app, place, path.to_path_buf(), false, done) {
+        Some(Ok(())) => Ok(true),
+        Some(Err(msg)) => Err(anyhow::Error::msg(msg)),
         None => Ok(false),
     }
 }
@@ -2748,6 +2754,67 @@ mod gate_tests {
         let n = app.notices.back().expect("a notice");
         assert_eq!(n.level, NoticeLevel::Warning, "{}", n.text);
         assert!(!n.text.starts_with("Open File"), "{}", n.text);
+    }
+
+    /// A LOCAL result whose path an SSH tab holds opens through a place job; queued behind
+    /// another job on that file, it claims the file for the tab, and when the queued read
+    /// fails the claim is given back (the replace still writes the file); when the queued
+    /// read opens the tab the claim stays.
+    #[test]
+    fn a_queued_local_result_open_that_fails_releases_its_replace_claim() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().canonicalize().unwrap().join("a.txt");
+        std::fs::write(&f, "foo\n").unwrap();
+        let (mut app, _) = crate::app_tests::test_app(dir.path());
+        let (_tx, rx) = mpsc::channel();
+        let job = Job::new(JobKind::Apply, 1, Arc::new(AtomicBool::new(false)), rx);
+        let gate = job.gate.clone();
+        app.search.preview = Some(Preview {
+            query: app.search.query(),
+            replacement: String::new(),
+            files: Vec::new(),
+            applied: false,
+            selected: 0,
+            top: 0,
+            job: Some(job),
+            in_tabs: 0,
+        });
+        let ssh = app.places.test_add("bob@devbox");
+        app.docs
+            .push(vr_core::Document::open(&f, u64::MAX).unwrap());
+        app.views.push(crate::app::View {
+            follow_cursor: true,
+            place: ssh,
+            ..Default::default()
+        });
+        app.set_active(0);
+        let local_tab = |app: &App| tab_of(app, PlaceId::LOCAL, &f);
+        let at = vr_core::place::At::new(PlaceId::LOCAL, f.clone());
+
+        crate::place_jobs::hold(&mut app, vec![at.clone()]);
+        assert!(
+            !open_result(&mut app, PlaceId::LOCAL, &f).unwrap(),
+            "queued"
+        );
+        std::fs::remove_file(&f).unwrap();
+        while crate::place_jobs::pending(&app) > 0 {
+            crate::place_jobs::drain(&mut app);
+        }
+        assert_eq!(local_tab(&app), None);
+        assert_eq!(gate.open(&f), Some(true), "the failed open kept its claim");
+        gate.open_failed(&f);
+
+        std::fs::write(&f, "foo\n").unwrap();
+        crate::place_jobs::hold(&mut app, vec![at]);
+        assert!(
+            !open_result(&mut app, PlaceId::LOCAL, &f).unwrap(),
+            "queued"
+        );
+        while crate::place_jobs::pending(&app) > 0 {
+            crate::place_jobs::drain(&mut app);
+        }
+        assert!(local_tab(&app).is_some(), "{:?}", app.notices);
+        assert_eq!(gate.open(&f), Some(false), "the opened tab keeps its claim");
     }
 }
 

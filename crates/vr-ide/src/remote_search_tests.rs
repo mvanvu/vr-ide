@@ -495,3 +495,146 @@ fn remote_search_result_opens_on_the_server_while_a_local_tab_of_its_path_is_foc
     assert!(panel.contains("a.txt"), "{panel}");
     assert!(!panel.contains("(ssh):"), "{panel}");
 }
+
+// ---- adopted from QC S7 ---------------------------------------------------------------------
+
+fn count(hay: &str, needle: &str) -> usize {
+    hay.matches(needle).count()
+}
+
+/// Every match row as (row place, line text).
+fn placed_hits(app: &App) -> Vec<(PlaceId, String)> {
+    app.search
+        .groups
+        .iter()
+        .flat_map(|g| {
+            g.matches
+                .iter()
+                .map(move |m| (g.at().place(), m.line_text.clone()))
+        })
+        .collect()
+}
+
+/// AC-S2: the active place decides the scope. A LOCAL tab active (although the SSH place was
+/// focused last) finds only this disk's files; the SSH place active finds only the server's
+/// file (no decoy, no local-only file); its row, opened while a LOCAL tab of the same path is
+/// focused, opens the server's file in a tab of the SSH place and leaves the local tab and the
+/// local file as they were.
+#[test]
+fn remote_search_ssh_active_finds_only_server_and_opens_server_file() {
+    let (mut app, ssh, fx) = two_places(
+        &[
+            ("a.txt", "needle LOCALDECOY\n"),
+            ("only_local.txt", "needle onlylocal\n"),
+        ],
+        &[("a.txt", b"needle SERVERCONTENT\n")],
+        false,
+    );
+    let path = fx.local.join("a.txt");
+    local_tab(&mut app, &path);
+    app.places.last = ssh;
+    assert_eq!(app.active_place(), PlaceId::LOCAL);
+    type_query(&mut app, "needle");
+    wait_done(&mut app);
+    let hits = placed_hits(&app);
+    assert!(hits.iter().all(|(p, _)| *p == PlaceId::LOCAL), "{hits:?}");
+    assert!(
+        hits.iter().all(|(_, t)| !t.contains("SERVERCONTENT")),
+        "{hits:?}"
+    );
+    assert!(
+        hits.iter().any(|(_, t)| t.contains("LOCALDECOY")),
+        "{hits:?}"
+    );
+
+    // The SSH place focused last with no document tab.
+    app.docs.clear();
+    app.views.clear();
+    app.places.last = ssh;
+    assert_eq!(app.active_place(), ssh);
+    type_query(&mut app, "needle");
+    assert_eq!(app.search.place, ssh);
+    wait_done(&mut app);
+    let hits = placed_hits(&app);
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    assert_eq!(hits[0].0, ssh);
+    assert!(hits[0].1.contains("SERVERCONTENT"), "{hits:?}");
+
+    let l = local_tab(&mut app, &path);
+    assert_eq!(app.active_place(), PlaceId::LOCAL);
+    crate::app_tests::run(&mut app, "search.next_result");
+    assert!(settle_jobs(&mut app));
+    assert_ne!(app.active, l);
+    assert_eq!(app.views[app.active].place, ssh);
+    assert!(active_text(&app).contains("SERVERCONTENT"));
+    assert_eq!(app.docs[l].buffer.text().to_string(), "needle LOCALDECOY\n");
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "needle LOCALDECOY\n"
+    );
+}
+
+/// SEC-S2: Replace on a server place's results is refused with exactly one notice; no
+/// preview, `apply` does nothing, no tab opens, and neither the local nor the server file
+/// changes (bytes and mtimes).
+#[test]
+fn remote_search_replace_on_server_results_refused_once_writes_nothing() {
+    let (mut app, ssh, fx) = two_places(
+        &[("a.txt", "needle LOCALDECOY\n")],
+        &[("a.txt", b"needle SERVERCONTENT\n")],
+        false,
+    );
+    app.places.last = ssh;
+    type_query(&mut app, "needle");
+    wait_done(&mut app);
+    assert_eq!(app.search.groups.len(), 1);
+    assert_eq!(app.search.groups[0].at().place(), ssh);
+    let (loc, srv) = (fx.local.join("a.txt"), fx.remote.join("a.txt"));
+    let state = || {
+        let mtime = |p: &Path| std::fs::metadata(p).unwrap().modified().unwrap();
+        (
+            std::fs::read(&loc).unwrap(),
+            std::fs::read(&srv).unwrap(),
+            mtime(&loc),
+            mtime(&srv),
+        )
+    };
+    let before = state();
+    let n0 = count(&crate::slash_tests::notices(&app), "cannot be replaced");
+    app.search.replace_mode = true;
+    app.search.replace.set("REPLACED");
+    app.search.field = crate::commands::search::Field::Replace;
+    app.focus = crate::app::Focus::Search;
+    app.handle_key(key(KeyCode::Enter));
+    assert!(app.search.preview.is_none());
+    let n = crate::slash_tests::notices(&app);
+    assert_eq!(count(&n, "cannot be replaced") - n0, 1, "{n}");
+    crate::commands::search::apply(&mut app);
+    assert!(app.docs.is_empty());
+    assert_eq!(state(), before);
+}
+
+/// SEC-S2: a search on an SSH place that is not connected is refused with one notice and
+/// lists nothing; it is never run on this disk. (QC proved the zero local reads with strace
+/// around this call; the plain test keeps the assertions that need no tracer.)
+#[test]
+fn remote_search_disconnected_ssh_place_one_notice_no_results() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    std::fs::write(root.join("a.txt"), "needle LOCALDECOY\n").unwrap();
+    let (mut app, _) = test_app(&root);
+    let ssh = app.places.test_add("bob@devbox");
+    app.places.last = ssh;
+    assert_eq!(app.active_place(), ssh);
+    type_query(&mut app, "needle");
+    wait_done(&mut app);
+    let n = crate::slash_tests::notices(&app);
+    assert!(app.search.groups.is_empty());
+    assert_eq!(
+        count(&n, "is not connected; nothing was searched"),
+        1,
+        "{n}"
+    );
+    assert!(!app.search.running());
+    assert_eq!(app.search.place, ssh);
+}

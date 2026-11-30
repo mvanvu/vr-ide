@@ -44,22 +44,14 @@ pub fn render_list(buf: &mut Buffer, list: Rect, app: &mut App, focused: bool, t
     }
 }
 
-/// Cells a place tag takes at most, `:` included.
-const TAG_WIDTH: usize = 16;
-
-/// `<target>:` before the file rows of an SSH place's results: the validated target
-/// (SEC-S8), made visible and cut to [`TAG_WIDTH`] cells. None for LOCAL, and for the old
-/// single-place remote window's own place, whose rows are drawn as before (B5; from S10a
-/// every SSH place is tagged).
+/// The tab bar's place tag ([`crate::ui::tabs::place_tag_text`]) before the file rows of an
+/// SSH place's results. None for LOCAL, and for the old single-place remote window's own
+/// place, whose rows are drawn as before (B5; from S10a every SSH place is tagged).
 fn place_tag(app: &App, place: PlaceId) -> Option<String> {
     if place == app.window_place() {
         return None;
     }
-    let target = crate::commands::search::place_target(app, place)?;
-    Some(format!(
-        "{}:",
-        crate::ui::orch_board::truncate(&target, TAG_WIDTH - 1)
-    ))
+    crate::ui::tabs::place_tag_text(app, place)
 }
 
 /// Keeps `selected` within the `rows` visible from `top`.
