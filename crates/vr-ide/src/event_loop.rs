@@ -102,7 +102,8 @@ pub fn draw_frame<B: Backend>(
 where
     B::Error: Send + Sync + 'static,
 {
-    state.publish_at(&app.docs, &app.workspace, app.recovery_place().as_deref());
+    // Each buffer under its own place's name and folders (plan ssh-ws §2 Recovery).
+    recovery::publish_app(state, app);
     terminal.draw(|f| render(f, app))?;
     app.dirty = false;
     Ok(())
@@ -115,9 +116,7 @@ pub fn finish(result: anyhow::Result<()>, app: &App, dir: &std::path::Path) -> a
     let Err(e) = result else {
         return Ok(());
     };
-    let docs: Vec<&vr_core::Document> = app.docs.iter().filter(|d| d.is_modified()).collect();
-    let written =
-        recovery::write_docs_at(&docs, &app.workspace, app.recovery_place().as_deref(), dir);
+    let written = recovery::write_app(app, dir);
     if written.is_empty() {
         return Err(e);
     }

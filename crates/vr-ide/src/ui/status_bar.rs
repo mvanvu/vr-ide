@@ -286,8 +286,9 @@ fn render_bar(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) {
     if doc.read_only {
         flag(app.t("status.read_only"), app.t("status.read_only_short"));
     }
-    // In a remote window the file lives on the server, not on this disk.
-    let remote = app.is_remote();
+    // A server document's file lives on its server, not on this disk: the flag follows the
+    // document's own place, whatever is focused.
+    let remote = !crate::commands::file::doc_place(app, app.active).is_local();
     match doc.disk_state {
         DiskState::ChangedOnDisk if remote => {
             flag(app.t("rlife.flag_changed"), app.t("status.changed_short"))
