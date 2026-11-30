@@ -813,7 +813,16 @@ pub fn set(app: &mut App, on: bool) {
     // it (this window's alone when the write waits); a new away period starts at zero.
     app.away.owed_toggle = Some(on);
     flush(app);
-    let denied = app.away.denied;
+    let mut denied = app.away.denied;
+    if !on && app.away.owed_toggle.is_some() {
+        // The write waits for the lock: the file's count (read without it) plus what this
+        // window still owes is every window's, not this window's last view of it.
+        if let Some(path) = state_path(app)
+            && let StateRead::Read(_, d) = state_of(&path)
+        {
+            denied = d.saturating_add(app.away.owed_denied);
+        }
+    }
     app.away.on = on;
     if on {
         app.away.denied = 0;
