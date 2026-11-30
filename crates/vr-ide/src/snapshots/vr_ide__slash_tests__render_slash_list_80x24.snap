@@ -6,7 +6,7 @@ expression: t.backend()
 "    ┌ Command Palette ─────────────────────────────────────────────────────┐    "
 "  vr│> /                                                                   │──  "
 "  /h│ /save-as [path]  Save under another name (no path: the Save As prom… │ —  "
-"    │ /reload  Reload the file from disk                                   │    "
+"    │ /reload-file  Reload the file from disk                              │    "
 "    │ /rename <name>  Rename the file on disk (the tab follows)            │ —  "
 "  ST│ /copy-path  Copy the file's full path                                │ —  "
 "   +│ /copy-relpath  Copy the path within its workspace folder             │ —  "

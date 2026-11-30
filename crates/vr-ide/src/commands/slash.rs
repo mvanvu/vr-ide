@@ -135,7 +135,13 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         "Save under another name (no path: the Save As prompt)",
         save_as,
     ),
-    cmd("reload", "", NO_ARG, "Reload the file from disk", reload),
+    cmd(
+        "reload-file",
+        "",
+        NO_ARG,
+        "Reload the file from disk",
+        reload_file,
+    ),
     cmd(
         "rename",
         "<name>",
@@ -363,6 +369,13 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         keys,
     ),
     cmd("help", "", NO_ARG, "List the slash commands", help),
+    cmd(
+        "reload",
+        "",
+        NO_ARG,
+        "Restart vr-ide; files, terminals and AI sessions reopen, running commands run again",
+        reload_ide,
+    ),
     cmd("q", "", NO_ARG, "Quit (asks about unsaved files)", quit),
     cmd(
         "q!",
@@ -1032,11 +1045,17 @@ fn save_as(app: &mut App, arg: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn reload(app: &mut App, _: &str) -> Result<(), String> {
+fn reload_file(app: &mut App, _: &str) -> Result<(), String> {
     if app.docs.is_empty() {
         return Err(app.t("slash.no_file").into());
     }
     app.run_command("file.reload", CmdArgs::None);
+    Ok(())
+}
+
+/// D116: the "IDE: Reload" command.
+fn reload_ide(app: &mut App, _: &str) -> Result<(), String> {
+    app.run_command("ide.reload", CmdArgs::None);
     Ok(())
 }
 

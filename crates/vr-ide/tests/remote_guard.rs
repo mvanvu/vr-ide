@@ -75,6 +75,8 @@ const OWN_STATE: &[&str] = &[
     "session.toml",
     "recent.toml",
     "recent-files.toml",
+    // The one-shot file an IDE reload hands to the vr-ide it starts (D116, reload.rs).
+    "reload",
 ];
 
 /// Names the spy answers to in any case, beside every program of the original `PATH` (they

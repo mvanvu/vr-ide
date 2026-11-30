@@ -267,6 +267,8 @@ pub struct App {
     /// The `--session` store (D2, D3); `None` for every other launch, which never reads or
     /// writes the session.
     pub session: Option<crate::session::Keeper>,
+    /// An IDE reload requested (D116): `main` starts the new vr-ide once this one has ended.
+    pub reload: Option<crate::reload::Plan>,
     /// Where the workspace lives: the local disk, or a server after the connect (SEC-R8).
     pub place: crate::place::PlaceSlot,
     /// The remote overlays and connect state ([`crate::remote`]).
@@ -386,6 +388,7 @@ impl App {
             ws_check_gate: None,
             git: Default::default(),
             session: None,
+            reload: None,
             place: Default::default(),
             remote_ui: Default::default(),
             orch: Default::default(),
