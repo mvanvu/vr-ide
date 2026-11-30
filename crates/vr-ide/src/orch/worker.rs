@@ -2678,4 +2678,88 @@ esac
         assert_eq!(spec.role(), started.worker_role(Agent::Qc));
         assert_eq!(spec.session_key(), "worker:T9:qc");
     }
+
+    fn origin_git(state: &Path, args: &[&str]) {
+        let base = state.parent().unwrap();
+        let out = Command::new("git")
+            .current_dir(base.join(crate::ai::plugin_fixture::ORIGIN))
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", base.join(".plugin-home"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn repin(fx: &Fx) {
+        let state = fx.env.state_dir.clone();
+        let c = crate::ai::plugin_fixture::head(&state);
+        let fresh = crate::ai::plugin_fixture::source(&state);
+        assert!(fresh.prefetch());
+        fresh.wait_idle();
+        *lock(&fx.env.run) = Some(PinnedRun {
+            source: fresh,
+            commit: c,
+        });
+    }
+
+    #[test]
+    fn each_task_role_starts_with_its_agent_only_when_the_snapshot_has_it() {
+        for role in [Agent::Developer, Agent::Reviewer, Agent::Qc] {
+            let name = role.name();
+            // Present: starts with --agent ai-dev-team:<role>.
+            let mut fx = fixture("exit");
+            fx.spec.agent = role;
+            let w = Worker::spawn(&fx.env, &fx.spec, brief()).unwrap();
+            w.wait(Duration::from_secs(20)).expect("exits");
+            let argv = lines(&read(&fx, "argv.1"));
+            let at = argv.iter().position(|a| a == "--agent").expect("--agent");
+            assert_eq!(argv[at + 1], format!("ai-dev-team:{name}"));
+            assert!(
+                !argv.iter().any(|a| a.contains(concat!("vr", "-team"))),
+                "{argv:?}"
+            );
+
+            // File deleted in a newer pinned commit: refused, nothing started.
+            let state = fx.env.state_dir.clone();
+            origin_git(&state, &["rm", "-q", &format!("agents/{name}.md")]);
+            origin_git(&state, &["commit", "-q", "-m", "drop"]);
+            repin(&fx);
+            let err = Worker::spawn(&fx.env, &fx.spec, brief()).unwrap_err();
+            assert!(
+                matches!(&err, WorkerError::Invalid(m) if m.contains(&format!("declares no agent ai-dev-team:{name}"))),
+                "{name}: {err:?}"
+            );
+            assert_eq!(read(&fx, "count").trim(), "1", "{name}: nothing else ran");
+            assert!(run_files_left(&fx).is_empty());
+
+            // Present but declaring another name: refused too.
+            crate::ai::plugin_fixture::commit(
+                &state,
+                &format!("agents/{name}.md"),
+                "---\nname: other\n---\nx\n",
+            );
+            repin(&fx);
+            let err = Worker::spawn(&fx.env, &fx.spec, brief()).unwrap_err();
+            assert!(matches!(&err, WorkerError::Invalid(_)), "{name}: {err:?}");
+            assert_eq!(read(&fx, "count").trim(), "1");
+        }
+    }
+
+    #[test]
+    fn the_monitor_is_refused_without_a_pinned_run_and_nothing_starts() {
+        let fx = fixture("exit");
+        *lock(&fx.env.run) = None;
+        let spec = monitor_spec(&fx, Stage::Scan);
+        let err = Worker::spawn_monitor(&fx.env, &spec, MONITOR_BRIEF.into()).unwrap_err();
+        assert!(matches!(err, WorkerError::Plugin(_)), "{err:?}");
+        assert_eq!(read(&fx, "count").trim(), "", "claude never ran");
+        assert!(run_files_left(&fx).is_empty());
+    }
 }
