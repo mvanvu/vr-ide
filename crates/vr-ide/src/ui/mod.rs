@@ -259,6 +259,33 @@ mod tests {
         snap("render_tabs_modified", &mut app);
     }
 
+    /// D128: a tab's place tag is cut to 16 columns with `…` (wide characters counted by
+    /// their cells), so a long ssh target never fills the tab bar.
+    #[test]
+    fn render_tabs_long_place_tag() {
+        let (d, _p, mut app, _) = app_with_file("first\n");
+        for n in ["second.rs", "third.md"] {
+            let p = d.path().join(n);
+            std::fs::write(&p, "x\n").unwrap();
+            app.open_path(&p).unwrap();
+        }
+        let long = app
+            .places
+            .test_add("deploy@build-runner-eu-west-1.corp.example.internal");
+        let wide = app.places.test_add("用户@漢字漢字漢字漢字漢字.example");
+        app.views[1].place = long;
+        app.views[2].place = wide;
+        app.set_active(1);
+        app.notices.clear();
+        let t = draw(&mut app, 80, 24);
+        insta::assert_snapshot!("render_tabs_long_place_tag_80x24", t.backend());
+        let screen = format!("{:?}", t.backend());
+        assert!(
+            screen.contains(" a.txt x  deploy@build-r…: second.rs x  用户@漢字漢字…: third.md x"),
+            "{screen}"
+        );
+    }
+
     #[test]
     fn render_long_line_horizontal_scroll() {
         let long: String = (0..30).map(|i| format!("w{i:02} ")).collect();
