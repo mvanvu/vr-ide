@@ -1023,7 +1023,7 @@ mod tests {
                 7,
                 "leader",
                 KIND_TOOL,
-                "Read: .vr-team/workspace/02_tasks.md",
+                "Read: .ai-dev-team/workspace/02_tasks.md",
             ),
             line(8, sub, KIND_TOOL, "Bash: cargo test -p vr-ide --lib"),
             line(

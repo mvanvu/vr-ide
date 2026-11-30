@@ -1005,7 +1005,7 @@ mod tests {
         let state = root.path().join("state");
         private(&state);
         let repo = root.path().join("repo");
-        fs::create_dir_all(repo.join(".vr-team/workspace")).unwrap();
+        fs::create_dir_all(repo.join(".ai-dev-team/workspace")).unwrap();
         let run = root.path().join("run");
         private(&run);
         let lock = Arc::new(OrchestratorLock::try_acquire(&repo).unwrap().unwrap());
@@ -1798,7 +1798,7 @@ mod tests {
     fn run_facts_come_from_the_board_the_events_and_the_whole_rule_violations_file() {
         let f = fx();
         fs::write(
-            f.repo.join(".vr-team/workspace/rule-violations.md"),
+            f.repo.join(".ai-dev-team/workspace/rule-violations.md"),
             "- M1 broke BASE-11 (stash)\n- M2 broke BASE-11 again, and COST-4\n",
         )
         .unwrap();

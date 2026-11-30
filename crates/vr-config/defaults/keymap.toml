@@ -105,7 +105,7 @@
 "shift+f1" = "workspace.add_workspace"
 # Open a folder of an SSH host as this window's workspace (the host list in the command window).
 "ctrl+f1" = "remote.connect"
-# AI team (P2-17): import the markdown boards of .vr-team/workspace even while rows are in
+# AI team (P2-17): import the markdown boards of .ai-dev-team/workspace even while rows are in
 # progress (only the vr-ide that runs the repo's team; refused in an SSH window).
 "ctrl+f11" = "team.import_board"
 # Away mode (AW-1): on, no AI session waits on you (prompts are refused); off again. Typing

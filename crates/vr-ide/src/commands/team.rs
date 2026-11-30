@@ -48,7 +48,7 @@ fn agent(app: &mut App, _: CmdArgs) -> CmdResult {
     Ok(())
 }
 
-/// `Team: Import Board` (AC-O1): imports the markdown boards of `.vr-team/workspace/` into
+/// `Team: Import Board` (AC-O1): imports the markdown boards of `.ai-dev-team/workspace/` into
 /// their JSON even while rows are in progress (the open refuses that and names this command).
 /// Only the orchestrating vr-ide writes boards: a second instance on the repo (read-only
 /// viewer, AC-O12) refuses with one notice and writes nothing.
@@ -176,11 +176,11 @@ mod tests {
 
     impl Team {
         fn json(&self) -> PathBuf {
-            self.root.join(".vr-team/workspace/board-main.json")
+            self.root.join(".ai-dev-team/workspace/board-main.json")
         }
     }
 
-    /// A window on a repo with `.vr-team/workspace/02_tasks.md` and a runtime that starts in
+    /// A window on a repo with `.ai-dev-team/workspace/02_tasks.md` and a runtime that starts in
     /// tests (short paths under /tmp: the control socket lives there).
     fn team() -> Team {
         let dir = tempfile::Builder::new()
@@ -188,7 +188,7 @@ mod tests {
             .tempdir_in("/tmp")
             .unwrap();
         let root = dir.path().canonicalize().unwrap().join("repo");
-        let ws = root.join(".vr-team/workspace");
+        let ws = root.join(".ai-dev-team/workspace");
         std::fs::create_dir_all(&ws).unwrap();
         std::fs::write(ws.join("02_tasks.md"), BOARD_MD).unwrap();
         let (mut app, _) = test_app(&root);
@@ -393,7 +393,7 @@ mod tests {
         let (mut app, _) = test_app(dir.path());
         assert!(app.run_command("team.import_board", CmdArgs::None));
         assert!(
-            notices(&app).contains("no .vr-team folder"),
+            notices(&app).contains("no .ai-dev-team folder"),
             "{}",
             notices(&app)
         );
