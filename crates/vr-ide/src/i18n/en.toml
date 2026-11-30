@@ -1137,3 +1137,8 @@ plugin_install_reason_not_json = "is not valid JSON"
 plugin_install_reason_shape = "has an unexpected shape"
 plugin_install_reason_marketplace = "names a marketplace vr-ide cannot use"
 plugin_install_reason_too_many = "names more than {max} copies"
+
+# P4-6: the workspace grant of local claude sessions (D137: this task's own block).
+[ai_roots]
+grant_failed = "claude: this session could not be given access to the workspace folders; it asks before reading or editing files there."
+sync_failed = "claude: the list of workspace folders could not be updated for a running session; its file tools are refused until it is restarted."

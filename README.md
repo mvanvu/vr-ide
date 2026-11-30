@@ -720,6 +720,22 @@ there. No hand-off within 15 minutes: one notice, nothing else.
 - Hand-off files of ended runs are removed when the run ends, and those of ended vr-ide
   processes at the next claude start.
 
+Workspace access: a claude session vr-ide starts in a local window may read, create and edit
+files in every folder of the open workspace without asking. vr-ide passes `--add-dir <folder>` for
+each folder and `--permission-mode acceptEdits` (`dontAsk` when the session starts in away mode),
+and its own per-session settings file allows `Read` and `Edit` on those folders. When you remove
+a folder from the workspace, every running session loses it at once: a PreToolUse hook
+(`vr-ide hook-roots`) reads the session's current folder list on each file tool call and refuses
+calls into a removed folder. A folder added while a session runs is not refused, but claude asks
+for it until the session is restarted.
+
+- Shell commands still ask. Files under a `.claude/` folder always ask (the team's
+  `.claude/worktrees/<name>/` folders count as ordinary folders). Files outside the workspace are
+  left to claude, which asks as usual.
+- If the hook cannot read its input or the folder list, it refuses the call.
+- `ai_edit_all_workspaces = false` in `settings.toml` turns all of this off for new sessions.
+- SSH workspace sessions are never changed.
+
 Codex sessions switch the same way, with `codex resume <conversation id>` (never `resume --last`),
 and Enter on an exited codex session or a restored tab resumes by that id too. Codex has no status
 line for vr-ide, so its id comes from codex's `notify` program: vr-ide starts codex with

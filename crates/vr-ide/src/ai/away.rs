@@ -928,6 +928,11 @@ pub fn on_prepared(app: &mut App, files: &super::usage::SessionFiles) {
     }
 }
 
+/// The session of `settings` got away mode's settings before its tool started.
+pub(crate) fn started_away(app: &App, settings: &Path) -> bool {
+    app.away.started_away.contains(settings)
+}
+
 /// Away mode went off: every running local session whose tool started with the away settings
 /// is to be restarted at its next idle point ([`restarts`]). Returns how many.
 fn plan_restarts(app: &mut App) -> usize {

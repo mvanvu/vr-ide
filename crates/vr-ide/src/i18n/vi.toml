@@ -1133,3 +1133,8 @@ plugin_install_reason_not_json = "không phải JSON hợp lệ"
 plugin_install_reason_shape = "có cấu trúc không như mong đợi"
 plugin_install_reason_marketplace = "ghi tên marketplace mà vr-ide không dùng được"
 plugin_install_reason_too_many = "ghi hơn {max} bản cài"
+
+# P4-6: the workspace grant of local claude sessions (D137: this task's own block).
+[ai_roots]
+grant_failed = "claude: không cấp được quyền vào các thư mục của workspace cho phiên này; phiên sẽ hỏi trước khi đọc hoặc sửa tệp ở đó."
+sync_failed = "claude: không cập nhật được danh sách thư mục workspace cho một phiên đang chạy; các lệnh làm việc với tệp của phiên đó bị từ chối cho tới khi khởi động lại phiên."

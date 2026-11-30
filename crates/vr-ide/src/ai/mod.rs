@@ -24,6 +24,7 @@ pub mod plugin_src;
 pub mod remote;
 pub mod restore;
 pub mod review;
+pub mod roots;
 pub mod run_record;
 pub mod spawn;
 pub mod switch;
@@ -343,6 +344,12 @@ pub struct AiPanel {
     /// vr-ide itself runs with a usable `CLAUDE_CONFIG_DIR` (set by [`history::configure`]): the
     /// default account's folder is that, so a command for it names it.
     pub(crate) claude_config_env: bool,
+    /// A session's workspace roots file could not be kept current and got the notice (P4-6,
+    /// once per window).
+    pub(crate) roots_warned: bool,
+    /// A session started without its workspace grant and got the notice (P4-6, once per
+    /// window).
+    pub(crate) grant_warned: bool,
     /// `tool@account` whose "history not shared" warning was shown (once per account per run:
     /// every start and switch attempt on it would repeat it).
     pub(crate) history_warned: std::collections::BTreeSet<String>,
@@ -423,6 +430,8 @@ impl AiPanel {
             usage_warned: false,
             plugin_install_warned: Default::default(),
             claude_config_env: false,
+            roots_warned: false,
+            grant_warned: false,
             history_warned: Default::default(),
             state_writes: Default::default(),
             usage_reads: 0,
@@ -1128,8 +1137,10 @@ fn start_run(
     // D118-6, AC-T9: the account's own ai-dev-team installs, turned off in the settings file
     // (read-only scan, on every start: a switch is a start on the new account).
     let plugins_off = plugin_installs::for_session(app, tool, account, kind);
+    // P4-6 (D130–D132): every local root, granted in the same settings file.
+    let granted = roots::for_session(app, tool);
     // SEC-22, SEC-32: two argv elements, before the tool's own arguments.
-    let usage_files = usage_files(app, tool, grant.is_some(), &plugins_off);
+    let usage_files = usage_files(app, tool, grant.is_some(), &plugins_off, granted.as_deref());
     if grant.is_some() && usage_files.is_none() {
         // Without the settings file the allow-list is missing: all three or none.
         team_start::retire(app, grant.take());
@@ -1140,6 +1151,20 @@ fn start_run(
         spawn::native_args(&tool.name, kind, g.config(), &mut args);
     }
     if let Some(f) = &usage_files {
+        // P4-6: right after `--settings <file>`, which stays first. A session that starts with
+        // away mode's settings keeps its `dontAsk` (an argv mode would override it).
+        if let Some(r) = &f.roots {
+            let mode = if away::started_away(app, &f.settings) {
+                away::AWAY_MODE
+            } else {
+                roots::ACCEPT_EDITS
+            };
+            args.splice(0..0, roots::start_args(&r.start, mode));
+        } else if f.grant_failed && !app.ai.grant_warned {
+            app.ai.grant_warned = true;
+            let text = app.t("ai_roots.grant_failed");
+            app.warn(text);
+        }
         args.splice(0..0, f.args.iter().cloned());
     }
     let mut env = Vec::new();
@@ -1246,6 +1271,7 @@ fn usage_files(
     tool: &AiTool,
     leader: bool,
     plugins_off: &[String],
+    granted: Option<&[PathBuf]>,
 ) -> Option<usage::SessionFiles> {
     // P2-9, SEC-O9: a native leader's settings allow only the team server's tools.
     let allow: &[&str] = if leader { &[spawn::TEAM_ALLOW] } else { &[] };
@@ -1256,7 +1282,7 @@ fn usage_files(
     };
     let prepare = |s: &Path, e: &Path| {
         if claude {
-            usage::prepare_claude(s, e, allow, plugins_off)
+            usage::prepare_claude_granted(s, e, allow, plugins_off, granted)
         } else {
             usage::prepare_codex(s, e)
         }
@@ -1512,6 +1538,8 @@ pub(crate) fn folder_resolved(app: &mut App, asked: &Path, real: &Path) {
 /// folder is a root. Any other change drops the wait, so a later, unrelated add never starts
 /// a session.
 pub(crate) fn roots_changed(app: &mut App) {
+    // P4-6 (D132): running sessions follow the workspace at once.
+    roots::sync(app);
     refresh_folder_step(app);
     let Some(wait) = app.ai.pending_add.take() else {
         return;

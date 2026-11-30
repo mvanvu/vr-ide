@@ -63,6 +63,13 @@ ai_auto_clear = true
 # write its hand-off line; the clear follows once it did (0..=50, 0 never asks).
 ai_auto_clear_context_left = 15
 
+# A local claude session vr-ide starts may read, create and edit files in every folder of the
+# open workspace without asking (`--permission-mode acceptEdits`, `--add-dir` per folder, Read and
+# Edit allows in vr-ide's own settings file for the session). A folder removed from the workspace
+# is taken back from running sessions at once. Shell commands still ask, `.claude/` files always
+# ask, and SSH workspace sessions are never changed. false: claude asks as it does on its own.
+ai_edit_all_workspaces = true
+
 # Font of the window frontend (ignored by the terminal one). An empty family is the system
 # monospace font; a family that is not installed falls back to it with a warning. Size is in
 # points (6..=72), line_height a multiple of the font size (1.0..=2.0). An invalid value is

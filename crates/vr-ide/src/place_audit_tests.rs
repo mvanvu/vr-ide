@@ -121,6 +121,11 @@ const LOCAL_STATE: &[&str] = &[
     // `for_session` returns first in a remote window and for a start without the snapshot;
     // runtime check: remote_ai_tests' `remote_ai_sessions_scan_no_local_plugin_installs`.
     "ai/plugin_installs.rs",
+    // P4-6: the session roots files under `<state>/ai-usage/` (0600, private folder, opened
+    // without following links) and the hook, which runs in claude's process, never in a window.
+    // `for_session`, `local_roots` and `sync` return first in a remote window; runtime check:
+    // remote_ai_tests' `remote_ai_sessions_get_no_workspace_grant`.
+    "ai/roots.rs",
     // HU-0: the hand-off files under `<state>/ai/handoff` (0700, owner-checked, opened without
     // following links). `tick` returns first in a remote window, the place table refuses
     // `ai.clear_context` there, and a server session gets no hand-off path.
