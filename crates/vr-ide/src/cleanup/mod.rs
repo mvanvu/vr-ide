@@ -475,11 +475,24 @@ fn show_notice(app: &mut App) -> bool {
         .as_deref()
         .map(|p| p.display().to_string())
         .unwrap_or_default();
-    let size = janitor::size_label(d.freed);
-    let text = app.tf(
-        "cleanup.janitor_freed",
-        &[("size", &size), ("count", &d.removed), ("log", &log)],
+    let items = crate::i18n::pick(
+        d.removed,
+        app.tf("cleanup.janitor_items_one", &[]),
+        app.tf("cleanup.janitor_items", &[("count", &d.removed)]),
     );
+    // Items that held no bytes (empty leftovers) must not read as "freed 0 B".
+    let text = if d.freed > 0 {
+        let size = janitor::size_label(d.freed);
+        app.tf(
+            "cleanup.janitor_freed",
+            &[("size", &size), ("items", &items), ("log", &log)],
+        )
+    } else {
+        app.tf(
+            "cleanup.janitor_removed",
+            &[("items", &items), ("log", &log)],
+        )
+    };
     app.info(text);
     true
 }

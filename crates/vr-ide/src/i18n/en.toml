@@ -1183,4 +1183,7 @@ waiting = "Away mode: waiting for the SSH workspace to reconnect: {sessions}; no
 
 # DC2: the team janitor (D137: this task's own block).
 [cleanup]
-janitor_freed = "Disk cleanup: freed {size} of the AI team's finished work ({count} items removed); details in {log}"
+janitor_freed = "Disk cleanup: freed {size} of the AI team's finished work ({items}); details in {log}"
+janitor_removed = "Disk cleanup: removed the AI team's finished work ({items}); details in {log}"
+janitor_items_one = "1 item removed"
+janitor_items = "{count} items removed"

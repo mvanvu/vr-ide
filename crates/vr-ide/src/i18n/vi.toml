@@ -1179,4 +1179,7 @@ waiting = "Treo máy: đang chờ workspace SSH kết nối lại: {sessions}; v
 
 # DC2: the team janitor (D137: this task's own block).
 [cleanup]
-janitor_freed = "Dọn ổ đĩa: đã giải phóng {size} từ phần việc đã xong của nhóm AI ({count} mục đã xoá); chi tiết trong {log}"
+janitor_freed = "Dọn ổ đĩa: đã giải phóng {size} từ phần việc đã xong của nhóm AI ({items}); chi tiết trong {log}"
+janitor_removed = "Dọn ổ đĩa: đã xoá phần việc đã xong của nhóm AI ({items}); chi tiết trong {log}"
+janitor_items_one = "đã xoá 1 mục"
+janitor_items = "đã xoá {count} mục"

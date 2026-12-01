@@ -3,22 +3,27 @@
 //! own finished work left in the team repos the window has open (a local root inside a repo
 //! that holds `.ai-dev-team/`), in this order:
 //!
-//! - (a) the `target*` folders of a git worktree under `<repo>/.claude/worktrees/` whose work
-//!   is merged ([`check_worktree`]: ≥ 1 commit of its own, merged into the branch the main
-//!   worktree has checked out, nothing changed for 2 h, no process and no open window in it);
+//! - (a) the `target*` folders of a git worktree under `<repo>/.claude/worktrees/` on a
+//!   `team/*` branch (D157) whose work is merged ([`Pass::check_worktree`]: ≥ 1 commit made on
+//!   its branch, merged into the branch the main worktree has checked out, every commit its
+//!   own HEAD log names held by a branch or tag, nothing changed for 2 h, no file of another
+//!   user, no process and no open window in it);
 //! - (b) `target` / `target-*` folders of `<repo>/.ai-dev-team/workspace/qa-artifacts/<task>/`
 //!   (and of its `qc/` and `merge/`) older than 2 h, of any age below the disk floor;
-//! - (c) leftover plugin clones under `<state>/team` (the team's own cleanup, reused);
+//! - (c) leftover plugin clones under `<state>/team` (the team's own cleanup rules, with the
+//!   team lock held only for the scan and the moves aside);
 //! - (d) the merged worktree itself (`git worktree remove`, never `--force`) once nothing but
 //!   the removed targets was there.
 //!
-//! vr-ide code decides every step (USER-13); a check that cannot be made keeps the item. Items
+//! vr-ide code decides every step (USER-13); a check that cannot be made keeps the item. The
+//! process scan and the list of open windows are taken anew right before every removal. Items
 //! owned by another user, or holding a file of another user, are left and reported. Removal is
 //! the engine's move aside + drain; git runs below the supervision shim at nice 19, with hooks
 //! and fsmonitor off and no optional lock.
 
 use std::ffi::{OsStr, OsString};
 use std::io::Read;
+use std::os::fd::BorrowedFd;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -32,6 +37,7 @@ use super::procscan::{self, InUse};
 use super::registry::OpenRoots;
 use super::throttle::{Gate, Throttle};
 use super::{Ctx, child_wall, prio};
+use crate::ai::team;
 
 #[cfg(test)]
 #[path = "janitor_tests.rs"]
@@ -53,6 +59,12 @@ pub const WORKTREES: &str = ".claude/worktrees";
 pub const QA: &str = ".ai-dev-team/workspace/qa-artifacts";
 /// The folder that marks a team repo.
 pub const TEAM_DIR: &str = ".ai-dev-team";
+/// The only branches whose worktrees are team output (D157).
+pub const TEAM_BRANCHES: &str = "refs/heads/team/";
+/// Commits a worktree's HEAD log may name before it is too long to check.
+pub const HEAD_LOG_COMMITS: usize = 10_000;
+/// Time the pass must still have for (c) to start.
+pub const LEFTOVERS_MIN: Duration = Duration::from_secs(3);
 
 /// What one janitor pass did (the notice and [`super::PassReport`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -68,26 +80,36 @@ pub struct Done {
     pub log: Option<PathBuf>,
 }
 
+/// Takes one plugin leftover away: `(team fd, team folder, name)`, true when it went.
+pub(crate) type RemoveOne<'r> = dyn FnMut(BorrowedFd, &Path, &str) -> bool + 'r;
+
+/// The team's cleanup of `<state>`, given `go` and `remove` ([`Env::plugin_tmp`]).
+pub(crate) type PluginTmp<'a> = dyn Fn(&Path, &dyn Fn(Duration) -> bool, &mut RemoveOne) + 'a;
+
 /// What the janitor reads of the machine besides files and git (fakes in tests).
 pub(crate) struct Env<'a> {
-    /// The user's processes ([`procscan::scan`]).
+    /// The user's processes ([`procscan::scan`]); called anew before every removal.
     pub in_use: &'a dyn Fn() -> InUse,
-    /// The plugin leftovers cleanup of `<state>`; returns the names it removed.
-    pub plugin_tmp: &'a dyn Fn(&Path) -> Vec<String>,
+    /// The roots open in vr-ide windows ([`Ctx::open_roots`]); called anew before every removal.
+    pub open_roots: &'a dyn Fn() -> OpenRoots,
+    /// The team's cleanup of `<state>/team` ([`team::cleanup_by`]): `go` gets how long the team
+    /// lock has been held, `remove` takes one name away while it is held.
+    pub plugin_tmp: &'a PluginTmp<'a>,
 }
 
 /// The janitor body of every window ([`super::JanitorBody`]).
 pub fn run(ctx: &Ctx, th: &mut Throttle, log: &mut Log) -> Done {
     let scan = || procscan::scan(Path::new("/proc"), fsx::euid(), procscan::DEADLINE);
-    let tmp = |state: &Path| {
-        use crate::ai::team;
-        team::cleanup_with(
+    let open = || ctx.open_roots();
+    let tmp = |state: &Path, go: &dyn Fn(Duration) -> bool, remove: &mut RemoveOne| {
+        team::cleanup_by(
             state,
             Box::new(team::running_plugin_dirs),
             team::now_secs(),
             &team::pid_alive,
-        )
-        .removed
+            go,
+            remove,
+        );
     };
     run_with(
         ctx,
@@ -95,6 +117,7 @@ pub fn run(ctx: &Ctx, th: &mut Throttle, log: &mut Log) -> Done {
         log,
         &Env {
             in_use: &scan,
+            open_roots: &open,
             plugin_tmp: &tmp,
         },
     )
@@ -111,8 +134,7 @@ pub(crate) fn run_with(ctx: &Ctx, th: &mut Throttle, log: &mut Log, env: &Env) -
         log,
         env,
         git: None,
-        open: ctx.open_roots(),
-        scan: None,
+        said_incomplete: false,
         done: Done::default(),
         ended: false,
     };
@@ -141,20 +163,14 @@ pub(crate) fn run_with(ctx: &Ctx, th: &mut Throttle, log: &mut Log, env: &Env) -
         && p.go()
         && let Some(state) = ctx.dir.parent()
     {
-        for name in (env.plugin_tmp)(state) {
-            p.say(&format!(
-                "janitor: removed plugin leftover {}",
-                state.join("team").join(&name).display()
-            ));
-            p.done.removed += 1;
-        }
+        p.leftovers(state);
     }
     // (d)
-    for (repo, wt, bytes) in merged {
+    for m in merged {
         if p.ended {
             break;
         }
-        p.remove_worktree(&repo, &wt, bytes);
+        p.remove_worktree(&m);
     }
     p.done
 }
@@ -366,11 +382,31 @@ struct Pass<'a, 'b> {
     log: &'b mut Log,
     env: &'a Env<'a>,
     git: Option<PathBuf>,
-    open: OpenRoots,
-    scan: Option<InUse>,
+    /// An incomplete process scan was logged once.
+    said_incomplete: bool,
     done: Done,
     /// Stop or the box ended the pass.
     ended: bool,
+}
+
+/// A worktree whose targets all went, for (d).
+struct Merged {
+    repo: PathBuf,
+    wt: PathBuf,
+    admin: PathBuf,
+    /// Size of what is not a target.
+    bytes: u64,
+    /// Its HEAD as checked in (a); any change meanwhile keeps the worktree.
+    head: HeadState,
+}
+
+/// The admin `HEAD` file and the length of `logs/HEAD`: a commit, switch or reset changes one.
+type HeadState = Option<(Vec<u8>, u64)>;
+
+fn head_state(admin: &Path) -> HeadState {
+    let head = std::fs::read(admin.join("HEAD")).ok()?;
+    let log = std::fs::symlink_metadata(admin.join("logs/HEAD")).ok()?;
+    Some((head, log.len()))
 }
 
 impl Pass<'_, '_> {
@@ -386,23 +422,34 @@ impl Pass<'_, '_> {
         !self.ended
     }
 
-    /// The process scan, taken once per pass and only when an item needs it.
-    fn in_use(&mut self) -> &InUse {
-        if self.scan.is_none() {
-            let s = (self.env.in_use)();
-            if !s.complete {
-                let why = s.unread.join("; ");
-                self.say(&format!(
-                    "janitor: the process scan is incomplete, so every item is kept ({why})"
-                ));
-            }
-            self.scan = Some(s);
+    /// Whether a running process uses `p`, from a process scan taken now: a build started
+    /// since the last check counts (an incomplete scan uses everything).
+    fn used(&mut self, p: &Path) -> bool {
+        let s = (self.env.in_use)();
+        if !s.complete && !self.said_incomplete {
+            self.said_incomplete = true;
+            let why = s.unread.join("; ");
+            self.say(&format!(
+                "janitor: the process scan is incomplete, so every item is kept ({why})"
+            ));
         }
-        self.scan.as_ref().expect("just set")
+        s.uses(p)
     }
 
-    fn used(&mut self, p: &Path) -> bool {
-        self.in_use().uses(p)
+    /// Why `dir` must stay, from the open windows and the processes read now; None when
+    /// neither uses it. Called right before every removal.
+    fn busy(&mut self, dir: &Path) -> Option<&'static str> {
+        let open = (self.env.open_roots)();
+        if !open.complete {
+            return Some("the list of open vr-ide windows could not be read in full");
+        }
+        if open.roots.iter().any(|r| within(r, dir)) {
+            return Some("open in a vr-ide window");
+        }
+        if self.used(dir) {
+            return Some("in use by a running process (or the process scan is incomplete)");
+        }
+        None
     }
 
     /// Runs git with `args` (cwd the cleanup folder, stdin closed, stdout read up to
@@ -470,8 +517,8 @@ impl Pass<'_, '_> {
     // ---- (a) worktrees and their targets ------------------------------------------------
 
     /// Removes the targets of every merged worktree of `repo`; returns the worktrees whose
-    /// targets all went, with the size of the rest, for (d).
-    fn worktrees(&mut self, repo: &Path) -> Vec<(PathBuf, PathBuf, u64)> {
+    /// targets all went, for (d).
+    fn worktrees(&mut self, repo: &Path) -> Vec<Merged> {
         let mut out = Vec::new();
         if self.git.is_none() {
             return out;
@@ -526,9 +573,15 @@ impl Pass<'_, '_> {
                     "janitor: kept worktree {}: {why}",
                     wt.path.display()
                 )),
-                Ok(rest_bytes) => {
+                Ok((admin, bytes, head)) => {
                     if self.targets_of(&wt.path) {
-                        out.push((repo.to_path_buf(), wt.path.clone(), rest_bytes));
+                        out.push(Merged {
+                            repo: repo.to_path_buf(),
+                            wt: wt.path.clone(),
+                            admin,
+                            bytes,
+                            head,
+                        });
                     }
                 }
             }
@@ -536,9 +589,14 @@ impl Pass<'_, '_> {
         out
     }
 
-    /// Every rule of B2 for the worktree `wt` of `repo`; Ok with the size of what is not a
-    /// target, or why it stays.
-    fn check_worktree(&mut self, repo: &Path, main: &str, wt: &Wt) -> Result<u64, String> {
+    /// Every rule of B2 and D157 for the worktree `wt` of `repo`; Ok with its admin folder, the
+    /// size of what is not a target and its HEAD as checked, or why it stays.
+    fn check_worktree(
+        &mut self,
+        repo: &Path,
+        main: &str,
+        wt: &Wt,
+    ) -> Result<(PathBuf, u64, HeadState), String> {
         if wt.bare {
             return Err("bare".into());
         }
@@ -559,14 +617,22 @@ impl Pass<'_, '_> {
                 home.display()
             ));
         }
+        // D157: only a worktree on a team branch is the team's; Claude Code's own
+        // (`worktree-*`), any other branch and a detached HEAD are the user's.
+        let branch = match &wt.branch {
+            Some(b) if b.starts_with(TEAM_BRANCHES) && b.len() > TEAM_BRANCHES.len() => b,
+            Some(b) => return Err(format!("not on a team/ branch ({b}): the user's own")),
+            None => return Err("detached, not on a team/ branch: the user's own".into()),
+        };
         if !is_sha(&wt.head) {
             return Err("no commit checked out".into());
         }
         let admin = admin_dir(repo, &wt.path)?;
-        match &wt.branch {
-            Some(b) => self.has_own_commit(repo, b, &wt.head)?,
-            None => detached_commit(&admin)?,
+        let head = head_state(&admin);
+        if head.is_none() {
+            return Err("its HEAD or HEAD log cannot be read".into());
         }
+        self.has_own_commit(repo, branch, &wt.head)?;
         match self.git(&[
             os("-C"),
             os(repo),
@@ -579,20 +645,37 @@ impl Pass<'_, '_> {
             Ok((1, _)) => return Err(format!("not merged into {main}")),
             other => return Err(format!("merge check failed ({})", ended(&other))),
         }
-        if !self.open.complete {
-            return Err("the list of open vr-ide windows could not be read in full".into());
-        }
-        if self.open.roots.iter().any(|r| within(r, &wt.path)) {
-            return Err("open in a vr-ide window".into());
-        }
+        self.head_log_held(repo, &admin)?;
         let bytes = quiet(&wt.path, &admin, self.th)?;
-        if self.used(&wt.path) {
-            return Err("in use by a running process (or the process scan is incomplete)".into());
+        if let Some(why) = self.busy(&wt.path) {
+            return Err(why.into());
         }
-        Ok(bytes)
+        Ok((admin, bytes, head))
     }
 
-    /// The branch `branch` holds a commit past where it was created (B2, m11).
+    /// Every commit the worktree's own HEAD log names (both columns) is held by a branch or
+    /// tag: `git worktree remove` deletes that log, the only thing that still reaches a
+    /// commit made while detached and left behind.
+    fn head_log_held(&mut self, repo: &Path, admin: &Path) -> Result<(), String> {
+        let shas = head_log_commits(admin)?;
+        if shas.is_empty() {
+            return Err("its HEAD log names no commit".into());
+        }
+        let mut args = vec![os("-C"), os(repo), os("rev-list"), os("--max-count=1")];
+        args.extend(shas.iter().map(os));
+        args.extend([os("--not"), os("--branches"), os("--tags"), os("--")]);
+        match self.git(&args) {
+            Ok((0, o)) if o.iter().all(u8::is_ascii_whitespace) => Ok(()),
+            Ok((0, _)) => Err("its HEAD log names a commit no branch or tag holds".into()),
+            other => Err(format!(
+                "the check of its HEAD log failed ({})",
+                ended(&other)
+            )),
+        }
+    }
+
+    /// A commit was made on the branch `branch` and it moved past where it was created (B2,
+    /// m11); a branch only fast-forwarded holds no work of its own.
     fn has_own_commit(&mut self, repo: &Path, branch: &str, tip: &str) -> Result<(), String> {
         if !branch.starts_with("refs/heads/") {
             return Err(format!("odd branch {branch}"));
@@ -616,7 +699,11 @@ impl Pass<'_, '_> {
         if !subject.starts_with("branch: Created from") {
             return Err("its branch's reflog no longer reaches the branch's creation".into());
         }
-        if base == tip {
+        let made = log.iter().any(|l| {
+            l.split_once('\t')
+                .is_some_and(|(_, s)| s.starts_with("commit"))
+        });
+        if base == tip || !made {
             return Err("no commit made on its branch".into());
         }
         Ok(())
@@ -629,7 +716,7 @@ impl Pass<'_, '_> {
             if !name.as_bytes().starts_with(b"target") {
                 continue;
             }
-            if self.remove_item(wt, &name, None) != Outcome::Removed {
+            if self.remove_item(wt, &name, None, wt) != Outcome::Removed {
                 all = false;
             }
             if self.ended {
@@ -690,7 +777,7 @@ impl Pass<'_, '_> {
                         ));
                         continue;
                     }
-                    self.remove_item(&at, &name, Some(sum));
+                    self.remove_item(&at, &name, Some(sum), &path);
                     if self.ended {
                         return;
                     }
@@ -702,8 +789,15 @@ impl Pass<'_, '_> {
     // ---- removal ------------------------------------------------------------------------
 
     /// Moves `<parent>/<name>` aside and drains it, unless it is not ours, holds a file of
-    /// another user, or a process uses it. `sum` is its walk when the caller took one.
-    fn remove_item(&mut self, parent: &Path, name: &OsStr, sum: Option<WalkSum>) -> Outcome {
+    /// another user, or a process or an open window uses `guard` (the item, or the worktree it
+    /// belongs to) right before the move. `sum` is its walk when the caller took one.
+    fn remove_item(
+        &mut self,
+        parent: &Path,
+        name: &OsStr,
+        sum: Option<WalkSum>,
+        guard: &Path,
+    ) -> Outcome {
         let path = parent.join(name);
         let st = match rustix::fs::lstat(&path) {
             Ok(st) => st,
@@ -720,13 +814,6 @@ impl Pass<'_, '_> {
             ));
             self.done.left += 1;
             return Outcome::Left;
-        }
-        if self.used(&path) {
-            self.say(&format!(
-                "janitor: kept {}: in use by a running process (or the process scan is incomplete)",
-                path.display()
-            ));
-            return Outcome::Kept;
         }
         let sum = match sum {
             Some(s) => s,
@@ -755,10 +842,15 @@ impl Pass<'_, '_> {
         if !self.go() {
             return Outcome::Kept;
         }
-        let size = size_label(sum.bytes);
+        // Nothing but this check stands between here and the move aside.
+        if let Some(why) = self.busy(guard) {
+            self.say(&format!("janitor: kept {}: {why}", path.display()));
+            return Outcome::Kept;
+        }
         self.say(&format!(
-            "janitor: remove {} ({size}): move aside, then drain",
-            path.display()
+            "janitor: remove {} ({}): move aside, then drain",
+            path.display(),
+            size_label(sum.bytes)
         ));
         let expect = Expect {
             dev: st.st_dev,
@@ -773,16 +865,22 @@ impl Pass<'_, '_> {
                 return Outcome::Left;
             }
         };
-        match fsx::drain(&aside, expect.dev, expect.ino, self.th) {
+        self.drain_aside(&path, &aside, expect, sum.bytes)
+    }
+
+    /// Drains `aside`, the item once at `path` moved aside as `expect`, of `bytes`.
+    fn drain_aside(&mut self, path: &Path, aside: &Path, expect: Expect, bytes: u64) -> Outcome {
+        match fsx::drain(aside, expect.dev, expect.ino, self.th) {
             Drained::Done { .. } => {
-                if let Err(e) = fsx::unlist(&self.ctx.dir, &aside) {
+                if let Err(e) = fsx::unlist(&self.ctx.dir, aside) {
                     self.say(&format!("janitor: trash list: {e}"));
                 }
                 self.say(&format!(
-                    "janitor: removed {}: freed {size}",
-                    path.display()
+                    "janitor: removed {}: freed {}",
+                    path.display(),
+                    size_label(bytes)
                 ));
-                self.done.freed += sum.bytes;
+                self.done.freed += bytes;
                 self.done.removed += 1;
                 Outcome::Removed
             }
@@ -808,13 +906,106 @@ impl Pass<'_, '_> {
         }
     }
 
+    // ---- (c) plugin leftovers -----------------------------------------------------------
+
+    /// The team's own cleanup of `<state>/team` (old copies and clones no process uses). Under
+    /// the team lock each leftover is only moved aside, while the time the lock is held stays
+    /// below [`team::ASIDE_HOLD`] and the pass is not stopped, so a `/team` launch waiting for
+    /// the lock still gets it; the drains run after the lock is released.
+    fn leftovers(&mut self, state: &Path) {
+        let left = self
+            .th
+            .deadline()
+            .saturating_duration_since(self.ctx.clock.now());
+        if left < LEFTOVERS_MIN {
+            self.say("janitor: plugin leftovers skipped: less than 3 s left in this pass");
+            return;
+        }
+        let team_dir = state.join(team::TEAM_DIR);
+        self.say(&format!(
+            "janitor: plugin leftovers: old team copies in {} that no running process uses are moved aside, then drained",
+            team_dir.display()
+        ));
+        let ctx = self.ctx;
+        let deadline = self.th.deadline();
+        let go = |held: Duration| {
+            held < team::ASIDE_HOLD
+                && !ctx.stop.load(Ordering::Relaxed)
+                && ctx.clock.now() < deadline
+        };
+        let log = &mut *self.log;
+        let mut moved = Vec::new();
+        let mut refused = 0;
+        let mut remove = |_: BorrowedFd, team: &Path, name: &str| {
+            let path = team.join(name);
+            let Ok(expect) = fsx::Expect::of(&path) else {
+                return false;
+            };
+            if !std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()) {
+                log.line(
+                    wall_secs(),
+                    &format!("janitor: kept {}: not a folder", path.display()),
+                );
+                return false;
+            }
+            log.line(
+                wall_secs(),
+                &format!(
+                    "janitor: remove plugin leftover {}: move aside, then drain",
+                    path.display()
+                ),
+            );
+            match fsx::aside(&ctx.dir, team, OsStr::new(name), expect) {
+                Ok(aside) => {
+                    moved.push((path, aside, expect));
+                    true
+                }
+                Err(e) => {
+                    log.line(
+                        wall_secs(),
+                        &format!("janitor: left {}: {e}", path.display()),
+                    );
+                    refused += 1;
+                    false
+                }
+            }
+        };
+        (self.env.plugin_tmp)(state, &go, &mut remove);
+        self.done.left += refused;
+        for (path, aside, expect) in moved {
+            let opts = WalkOpts {
+                max_entries: SIZE_BUDGET,
+                skip: None,
+            };
+            let bytes = fsx::walk(&aside, &opts, self.th).map_or(0, |s| s.bytes);
+            self.drain_aside(&path, &aside, expect, bytes);
+            if self.ended {
+                // The rest stays in the trash list; the next pass drains it.
+                break;
+            }
+        }
+    }
+
     // ---- (d) the worktree itself --------------------------------------------------------
 
-    fn remove_worktree(&mut self, repo: &Path, wt: &Path, bytes: u64) {
+    fn remove_worktree(&mut self, m: &Merged) {
+        let (repo, wt, bytes) = (m.repo.as_path(), m.wt.as_path(), m.bytes);
         if !self.go() {
             return;
         }
-        // m8: only when nothing at all is left besides tracked, unchanged files.
+        if head_state(&m.admin) != m.head {
+            self.say(&format!(
+                "janitor: kept worktree {}: its HEAD changed during this pass",
+                wt.display()
+            ));
+            return;
+        }
+        if let Err(why) = self.head_log_held(repo, &m.admin) {
+            self.say(&format!("janitor: kept worktree {}: {why}", wt.display()));
+            return;
+        }
+        // m8: only when nothing at all is left besides tracked, unchanged files. From here
+        // on, only the process and window check stands between the status and the removal.
         match self.git(&[
             os("-C"),
             os(wt),
@@ -839,6 +1030,10 @@ impl Pass<'_, '_> {
                 ));
                 return;
             }
+        }
+        if let Some(why) = self.busy(wt) {
+            self.say(&format!("janitor: kept worktree {}: {why}", wt.display()));
+            return;
         }
         let args = [os("-C"), os(repo), os("worktree"), os("remove"), os(wt)];
         let shown = git_argv(self.git.as_deref().unwrap_or(Path::new("git")), &args);
@@ -905,27 +1100,31 @@ fn admin_dir(repo: &Path, wt: &Path) -> Result<PathBuf, String> {
     Ok(admin)
 }
 
-/// A detached worktree counts only when its own HEAD log shows a commit made in it (B2).
-fn detached_commit(admin: &Path) -> Result<(), String> {
+/// The commits the worktree's own HEAD log names, old and new column, without the zero id and
+/// without repeats. A missing, odd or too long log is an error: nothing can be proven.
+fn head_log_commits(admin: &Path) -> Result<Vec<String>, String> {
     let p = admin.join("logs/HEAD");
-    let meta = std::fs::symlink_metadata(&p).map_err(|_| "detached, with no HEAD log")?;
+    let meta = std::fs::symlink_metadata(&p).map_err(|_| "it has no HEAD log to check")?;
     if !meta.is_file() || meta.len() > OUT_CAP as u64 {
-        return Err("detached, and its HEAD log is odd".into());
+        return Err("its HEAD log is odd or too long to check".into());
     }
-    let text = std::fs::read(&p).map_err(|e| e.to_string())?;
-    let made = lines(&text).iter().any(|l| {
-        l.split_once('\t')
-            .is_some_and(|(_, msg)| msg.starts_with("commit"))
-    });
-    if made {
-        Ok(())
-    } else {
-        Err("detached, and no commit was made in it".into())
+    let text = std::fs::read(&p).map_err(|e| format!("its HEAD log: {e}"))?;
+    let mut v: Vec<String> = lines(&text)
+        .iter()
+        .flat_map(|l| l.split(' ').take(2).map(str::to_owned).collect::<Vec<_>>())
+        .filter(|s| is_sha(s) && !s.bytes().all(|b| b == b'0'))
+        .collect();
+    v.sort();
+    v.dedup();
+    if v.len() > HEAD_LOG_COMMITS {
+        return Err("its HEAD log names too many commits to check".into());
     }
+    Ok(v)
 }
 
 /// Nothing below the worktree (its `target*` folders and the QA folder left out, M8) nor its
-/// admin `HEAD`, `index` and `logs/HEAD` changed for [`QUIET`]; Ok with the size counted.
+/// admin `HEAD`, `index` and `logs/HEAD` changed for [`QUIET`], and no file there belongs to
+/// another user (`git worktree remove` would unlink it); Ok with the size counted.
 fn quiet(wt: &Path, admin: &Path, th: &mut Throttle) -> Result<u64, String> {
     let skip = |rel: &[u8], is_dir: bool| {
         (is_dir && !rel.contains(&b'/') && rel.starts_with(b"target")) || rel == QA.as_bytes()
@@ -935,6 +1134,9 @@ fn quiet(wt: &Path, admin: &Path, th: &mut Throttle) -> Result<u64, String> {
         skip: Some(&skip),
     };
     let sum = fsx::walk(wt, &opts, th).map_err(|e| e.to_string())?;
+    if sum.foreign {
+        return Err("it holds files of another user".into());
+    }
     if sum.partial {
         return Err(format!(
             "changed within 2 h (more than {QUIET_BUDGET} entries to look at)"

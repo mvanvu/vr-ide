@@ -21,14 +21,25 @@ use crate::orch::watchdog::Watchdog;
 
 // ---- fixtures -------------------------------------------------------------------------------
 
-/// Runs git for a fixture (never in a real repo of this machine) and returns its stdout.
+/// The empty home folder of a fixture's git, made by [`Fx::new`] next to the repo.
+const FIXTURE_HOME: &str = "git-home";
+
+/// Runs git for a fixture (never in a real repo of this machine) and returns its stdout. The
+/// user's own git config (global, system, XDG) is never read: a setting there such as
+/// `core.logAllRefUpdates=false` or `merge.ff=only` would fail a test or fake a pass.
 fn git(dir: &Path, args: &[&str]) -> String {
+    let home = dir
+        .ancestors()
+        .map(|a| a.join(FIXTURE_HOME))
+        .find(|h| h.is_dir())
+        .expect("git runs only inside a fixture");
     let mut cmd = std::process::Command::new("git");
     for (k, _) in std::env::vars_os() {
-        if k.to_string_lossy().starts_with("GIT_") {
+        if k.to_string_lossy().starts_with("GIT_") || k == "XDG_CONFIG_HOME" {
             cmd.env_remove(k);
         }
     }
+    cmd.env("HOME", &home).env("GIT_CONFIG_GLOBAL", "/dev/null");
     let out = cmd
         .args([
             "-c",
@@ -68,6 +79,7 @@ impl Fx {
         let tmp = tempfile::tempdir().unwrap();
         let base = tmp.path().canonicalize().unwrap();
         let repo = base.join("repo");
+        std::fs::create_dir_all(base.join(FIXTURE_HOME)).unwrap();
         std::fs::create_dir_all(repo.join(".ai-dev-team/workspace")).unwrap();
         git(&repo, &["init", "-q", "-b", "master"]);
         std::fs::write(repo.join(".gitignore"), "target*/\n").unwrap();
@@ -88,31 +100,28 @@ impl Fx {
     /// A worktree `.claude/worktrees/<name>` on a new branch `team/<name>` with `commits`
     /// commits of its own.
     fn worktree(&self, name: &str, commits: usize) -> PathBuf {
+        self.worktree_on(name, &format!("team/{name}"), commits)
+    }
+
+    /// A worktree `.claude/worktrees/<name>` on a new branch `branch`.
+    fn worktree_on(&self, name: &str, branch: &str, commits: usize) -> PathBuf {
         let wt = self.repo.join(".claude/worktrees").join(name);
-        let branch = format!("team/{name}");
         git(
             &self.repo,
-            &["worktree", "add", "-q", "-b", &branch, wt.to_str().unwrap()],
+            &["worktree", "add", "-q", "-b", branch, wt.to_str().unwrap()],
         );
         for i in 0..commits {
-            std::fs::write(wt.join(format!("{name}-{i}.txt")), format!("{i}\n")).unwrap();
-            git(&wt, &["add", "-A"]);
-            git(&wt, &["commit", "-q", "-m", &format!("{name} {i}")]);
+            commit_in(&wt, &format!("{name}-{i}.txt"));
         }
         wt
     }
 
     fn merge(&self, name: &str) {
-        git(
-            &self.repo,
-            &[
-                "merge",
-                "-q",
-                "--no-ff",
-                "--no-edit",
-                &format!("team/{name}"),
-            ],
-        );
+        self.merge_ref(&format!("team/{name}"));
+    }
+
+    fn merge_ref(&self, what: &str) {
+        git(&self.repo, &["merge", "-q", "--no-ff", "--no-edit", what]);
     }
 
     /// Moves master on by one commit (so a zero-commit branch is an ancestor of it).
@@ -142,6 +151,14 @@ impl Fx {
     fn listed(&self) -> String {
         git(&self.repo, &["worktree", "list", "--porcelain"])
     }
+}
+
+/// Adds the file `file` in `wt` and commits it; returns the new commit.
+fn commit_in(wt: &Path, file: &str) -> String {
+    std::fs::write(wt.join(file), format!("{file}\n")).unwrap();
+    git(wt, &["add", "-A"]);
+    git(wt, &["commit", "-q", "-m", file]);
+    git(wt, &["rev-parse", "HEAD"]).trim().to_owned()
 }
 
 /// `n` files of `size` bytes below `dir` (created).
@@ -221,7 +238,24 @@ impl Run {
 
     /// One janitor body run with `in_use` as the process scan; returns what it did and the log.
     fn pass(&self, in_use: InUse) -> (Done, String) {
-        let deadline = self.clock.now() + crate::cleanup::JANITOR_BOX;
+        let scan = move || in_use.clone();
+        let open = || self.ctx.open_roots();
+        let tmp = |_: &Path, _: &dyn Fn(Duration) -> bool, _: &mut RemoveOne| {};
+        self.pass_env(&Env {
+            in_use: &scan,
+            open_roots: &open,
+            plugin_tmp: &tmp,
+        })
+    }
+
+    /// One janitor body run on `env`.
+    fn pass_env(&self, env: &Env) -> (Done, String) {
+        self.pass_box(env, crate::cleanup::JANITOR_BOX)
+    }
+
+    /// One janitor body run on `env` within a box of `within`.
+    fn pass_box(&self, env: &Env, within: Duration) -> (Done, String) {
+        let deadline = self.clock.now() + within;
         let mut th = Throttle::with_baseline(
             self.clock.clone(),
             self.probes.clone(),
@@ -232,13 +266,7 @@ impl Run {
         );
         let now = 1_800_000_000;
         let mut log = log::Log::open(&self.ctx.dir, now, 0).unwrap();
-        let scan = move || in_use.clone();
-        let tmp = |_: &Path| Vec::new();
-        let env = Env {
-            in_use: &scan,
-            plugin_tmp: &tmp,
-        };
-        let done = run_with(&self.ctx, &mut th, &mut log, &env);
+        let done = run_with(&self.ctx, &mut th, &mut log, env);
         let text = std::fs::read_to_string(log.path()).unwrap();
         (done, text)
     }
@@ -498,7 +526,7 @@ fn a_merged_worktree_with_untracked_files_loses_only_its_target() {
 }
 
 #[test]
-fn a_detached_worktree_counts_only_with_a_commit_made_in_it() {
+fn a_detached_worktree_is_never_the_teams_even_with_a_merged_commit_made_in_it() {
     let fx = Fx::new();
     let d = fx.repo.join(".claude/worktrees/d");
     git(
@@ -506,25 +534,141 @@ fn a_detached_worktree_counts_only_with_a_commit_made_in_it() {
         &["worktree", "add", "-q", "--detach", d.to_str().unwrap()],
     );
     fill(&d.join("target"), 1, 10);
-    fx.master_commit();
+    let tip = commit_in(&d, "d.txt");
+    fx.merge_ref(&tip);
     fx.age_worktree("d");
     let run = Run::new(&fx, vec![fx.repo.clone()]);
     let (done, log) = run.pass(free_of_processes());
-    assert!(
-        d.join("target").exists(),
-        "no commit made in it: kept\n{log}"
-    );
-    assert_eq!(done.removed, 0);
+    assert!(d.join("target/debug/deps/f0").exists(), "{log}");
+    assert!(d.join("d.txt").exists());
+    assert_eq!(done.removed, 0, "{log}");
+    assert!(log.contains("detached, not on a team/ branch"), "{log}");
+}
 
-    std::fs::write(d.join("d.txt"), "d\n").unwrap();
-    git(&d, &["add", "-A"]);
-    git(&d, &["commit", "-q", "-m", "d"]);
-    let tip = git(&d, &["rev-parse", "HEAD"]);
-    git(&fx.repo, &["merge", "-q", "--no-edit", tip.trim()]);
-    fx.age_worktree("d");
+/// D157: Claude Code's own worktrees (`worktree-*`, `worktree-agent-*`) and any other branch
+/// are the user's, even merged, quiet and clean under `.claude/worktrees/`.
+#[test]
+fn only_a_worktree_on_a_team_branch_is_team_output() {
+    let fx = Fx::new();
+    let mut user = Vec::new();
+    for (name, branch) in [
+        ("feat", "worktree-feat"),
+        ("agent-ac23", "worktree-agent-ac23"),
+        ("other", "feature/other"),
+        ("teamish", "teamwork/x"),
+    ] {
+        let wt = fx.worktree_on(name, branch, 1);
+        fill(&wt.join("target"), 1, 10);
+        fx.merge_ref(branch);
+        user.push(wt);
+    }
+    let t = fx.worktree("t", 1);
+    fill(&t.join("target"), 1, 10);
+    fx.merge("t");
+    for name in ["feat", "agent-ac23", "other", "teamish", "t"] {
+        fx.age_worktree(name);
+    }
+    let run = Run::new(&fx, vec![fx.repo.clone()]);
     let (done, log) = run.pass(free_of_processes());
-    assert!(!d.exists(), "{log}");
-    assert_eq!(done.removed, 2, "{log}");
+    for wt in &user {
+        assert!(wt.join("target/debug/deps/f0").exists(), "{wt:?}\n{log}");
+    }
+    assert!(!t.exists(), "the team worktree goes\n{log}");
+    assert_eq!(done.removed, 2, "{done:?}\n{log}");
+    assert_eq!(log.matches("not on a team/ branch").count(), 4, "{log}");
+}
+
+// ---- the HEAD log (blocker 1) ---------------------------------------------------------------
+
+/// A commit made while detached inside a team worktree, then a switch back to the merged
+/// branch: only the worktree's own HEAD log still reaches that commit, so it stays.
+#[test]
+fn a_commit_left_behind_by_a_detached_head_keeps_the_worktree() {
+    let fx = Fx::new();
+    let a = fx.worktree("a", 1);
+    fill(&a.join("target"), 1, 10);
+    fx.merge("a");
+    git(&a, &["switch", "-q", "--detach"]);
+    let lost = commit_in(&a, "detached.txt");
+    git(&a, &["switch", "-q", "team/a"]);
+    fx.age_worktree("a");
+    let run = Run::new(&fx, vec![fx.repo.clone()]);
+    let (done, log) = run.pass(free_of_processes());
+    assert!(a.exists(), "{log}");
+    assert!(a.join("target/debug/deps/f0").exists(), "{log}");
+    assert_eq!(done.removed, 0, "{done:?}\n{log}");
+    assert!(
+        log.contains("names a commit no branch or tag holds"),
+        "{log}"
+    );
+    // The commit is still there to be found.
+    assert_eq!(git(&a, &["cat-file", "-t", &lost]).trim(), "commit");
+}
+
+/// The same, with the left-behind commit then merged: every commit of the HEAD log is held,
+/// so the worktree goes.
+#[test]
+fn a_worktree_whose_head_log_commits_are_all_held_is_removed() {
+    let fx = Fx::new();
+    let a = fx.worktree("a", 1);
+    fill(&a.join("target"), 1, 10);
+    git(&a, &["switch", "-q", "--detach"]);
+    let side = commit_in(&a, "detached.txt");
+    git(&a, &["switch", "-q", "team/a"]);
+    fx.merge("a");
+    fx.merge_ref(&side);
+    fx.age_worktree("a");
+    let run = Run::new(&fx, vec![fx.repo.clone()]);
+    let (done, log) = run.pass(free_of_processes());
+    assert!(!a.exists(), "{log}");
+    assert_eq!(done.removed, 2, "{done:?}\n{log}");
+}
+
+/// A tag holds a commit as well as a branch does.
+#[test]
+fn a_left_behind_commit_held_by_a_tag_does_not_keep_the_worktree() {
+    let fx = Fx::new();
+    let a = fx.worktree("a", 1);
+    git(&a, &["switch", "-q", "--detach"]);
+    let side = commit_in(&a, "detached.txt");
+    git(&a, &["switch", "-q", "team/a"]);
+    git(&fx.repo, &["tag", "keep", &side]);
+    fx.merge("a");
+    fx.age_worktree("a");
+    let run = Run::new(&fx, vec![fx.repo.clone()]);
+    let (done, log) = run.pass(free_of_processes());
+    assert!(!a.exists(), "{log}");
+    assert_eq!(done.removed, 1, "{done:?}\n{log}");
+}
+
+/// A HEAD log the janitor cannot read proves nothing: the worktree stays.
+#[test]
+fn a_worktree_without_a_head_log_is_kept() {
+    let fx = Fx::new();
+    let a = fx.worktree("a", 1);
+    fx.merge("a");
+    std::fs::remove_file(fx.admin("a").join("logs/HEAD")).unwrap();
+    fx.age_worktree("a");
+    let run = Run::new(&fx, vec![fx.repo.clone()]);
+    let (done, log) = run.pass(free_of_processes());
+    assert!(a.exists(), "{log}");
+    assert_eq!(done.removed, 0, "{log}");
+}
+
+/// A branch only fast-forwarded (no commit made on it) holds no work of its own.
+#[test]
+fn a_branch_only_fast_forwarded_is_not_own_work() {
+    let fx = Fx::new();
+    let f = fx.worktree("f", 0);
+    fill(&f.join("target"), 1, 10);
+    fx.master_commit();
+    git(&f, &["merge", "-q", "--ff-only", "master"]);
+    fx.age_worktree("f");
+    let run = Run::new(&fx, vec![fx.repo.clone()]);
+    let (done, log) = run.pass(free_of_processes());
+    assert!(f.join("target/debug/deps/f0").exists(), "{log}");
+    assert_eq!(done.removed, 0, "{log}");
+    assert!(log.contains("no commit made on its branch"), "{log}");
 }
 
 /// The three git facts the janitor's rules rest on, checked against the git of this machine.
@@ -558,18 +702,23 @@ fn git_behaves_as_the_janitor_expects() {
     );
     let first = parse_worktrees(from_wt.as_bytes());
     assert_eq!(first.first().map(|w| w.path.clone()), Some(fx.repo.clone()));
-    // 3. `worktree add --detach` writes no "commit" line to the worktree's own HEAD log; a
-    //    commit made in it does.
-    let d = fx.repo.join(".claude/worktrees/d");
-    git(
+    // 3. A commit made while detached in a linked worktree is named by that worktree's own
+    //    HEAD log (in the admin folder) and stays there after a switch back.
+    let a = fx.repo.join(".claude/worktrees/a");
+    git(&a, &["switch", "-q", "--detach"]);
+    let side = commit_in(&a, "side.txt");
+    git(&a, &["switch", "-q", "team/a"]);
+    assert!(head_log_commits(&fx.admin("a")).unwrap().contains(&side));
+    // 4. A commit on a branch shows in the branch's reflog with a subject starting "commit".
+    commit_in(&a, "own.txt");
+    let reflog = git(
         &fx.repo,
-        &["worktree", "add", "-q", "--detach", d.to_str().unwrap()],
+        &["reflog", "show", "--format=%gs", "refs/heads/team/a", "--"],
     );
-    assert!(detached_commit(&fx.admin("d")).is_err());
-    std::fs::write(d.join("d.txt"), "d\n").unwrap();
-    git(&d, &["add", "-A"]);
-    git(&d, &["commit", "-q", "-m", "d"]);
-    assert!(detached_commit(&fx.admin("d")).is_ok());
+    assert!(
+        reflog.lines().next().unwrap().starts_with("commit"),
+        "{reflog}"
+    );
 }
 
 #[test]
@@ -696,6 +845,328 @@ fn drain_leaves_a_file_of_another_user_and_reports_the_folder_left() {
     );
 }
 
+#[test]
+fn a_worktree_holding_a_file_of_another_user_is_kept() {
+    let fx = Fx::new();
+    let a = fx.worktree("a", 1);
+    fill(&a.join("target"), 1, 10);
+    fx.merge("a");
+    fx.age_worktree("a");
+    // A tracked, unchanged file: `git status` is clean, `worktree remove` would unlink it.
+    fsx::seam::fake_owner(ino(&a.join("a-0.txt")), fsx::euid() + 1);
+    let run = Run::new(&fx, vec![fx.repo.clone()]);
+    let (done, log) = run.pass(free_of_processes());
+    fsx::seam::clear();
+    assert!(a.join("a-0.txt").exists(), "{log}");
+    assert!(a.join("target/debug/deps/f0").exists(), "{log}");
+    assert_eq!(done.removed, 0, "{done:?}\n{log}");
+    assert!(log.contains("files of another user"), "{log}");
+}
+
+// ---- fresh process and window checks (major 2) ----------------------------------------------
+
+/// Two merged worktrees `a` and `b` with targets, quiet for 3 h.
+fn two_merged(fx: &Fx) -> (PathBuf, PathBuf) {
+    let a = fx.worktree("a", 1);
+    fill(&a.join("target"), 2, 10);
+    fx.merge("a");
+    let b = fx.worktree("b", 1);
+    fill(&b.join("target"), 2, 10);
+    fx.merge("b");
+    fx.age_worktree("a");
+    fx.age_worktree("b");
+    (a, b)
+}
+
+fn open_with(run: &Run, extra: Option<PathBuf>) -> OpenRoots {
+    let mut o = run.ctx.open_roots();
+    if let Some(e) = extra {
+        o.add(&e);
+    }
+    o
+}
+
+#[test]
+fn a_build_started_in_a_second_worktree_while_the_first_is_cleaned_keeps_it() {
+    let fx = Fx::new();
+    let (a, b) = two_merged(&fx);
+    let run = Run::new(&fx, vec![fx.repo.clone()]);
+    // The build starts once `a`'s target is gone.
+    let scan = || {
+        if a.join("target").exists() {
+            free_of_processes()
+        } else {
+            using(&b.join("target/debug"))
+        }
+    };
+    let open = || open_with(&run, None);
+    let tmp = |_: &Path, _: &dyn Fn(Duration) -> bool, _: &mut RemoveOne| {};
+    let (done, log) = run.pass_env(&Env {
+        in_use: &scan,
+        open_roots: &open,
+        plugin_tmp: &tmp,
+    });
+    assert!(!a.exists(), "{log}");
+    assert!(b.join("target/debug/deps/f0").exists(), "{log}");
+    assert!(b.exists(), "{log}");
+    assert_eq!(done.removed, 2, "{done:?}\n{log}");
+}
+
+#[test]
+fn a_process_started_between_the_targets_and_the_worktree_removal_keeps_the_worktree() {
+    let fx = Fx::new();
+    let (a, b) = two_merged(&fx);
+    let run = Run::new(&fx, vec![fx.repo.clone()]);
+    // A shell starts in `b` once `a` itself is gone: both targets went before.
+    let scan = || {
+        if a.exists() {
+            free_of_processes()
+        } else {
+            using(&b)
+        }
+    };
+    let open = || open_with(&run, None);
+    let tmp = |_: &Path, _: &dyn Fn(Duration) -> bool, _: &mut RemoveOne| {};
+    let (done, log) = run.pass_env(&Env {
+        in_use: &scan,
+        open_roots: &open,
+        plugin_tmp: &tmp,
+    });
+    assert!(!a.exists(), "{log}");
+    assert!(!b.join("target").exists(), "{log}");
+    assert!(b.join("b-0.txt").exists(), "the worktree stays\n{log}");
+    assert_eq!(done.removed, 3, "{done:?}\n{log}");
+    assert!(log.contains("in use by a running process"), "{log}");
+}
+
+#[test]
+fn a_window_opened_mid_pass_on_a_second_worktree_keeps_it() {
+    let fx = Fx::new();
+    let (a, b) = two_merged(&fx);
+    let run = Run::new(&fx, vec![fx.repo.clone()]);
+    let scan = free_of_processes;
+    // A window opens on `b` once `a`'s target is gone.
+    let open = || {
+        let late = (!a.join("target").exists()).then(|| b.join("src"));
+        open_with(&run, late)
+    };
+    let tmp = |_: &Path, _: &dyn Fn(Duration) -> bool, _: &mut RemoveOne| {};
+    let (done, log) = run.pass_env(&Env {
+        in_use: &scan,
+        open_roots: &open,
+        plugin_tmp: &tmp,
+    });
+    assert!(!a.exists(), "{log}");
+    assert!(b.join("target/debug/deps/f0").exists(), "{log}");
+    assert_eq!(done.removed, 2, "{done:?}\n{log}");
+
+    // The same window opening between the targets and the worktree removal.
+    let fx = Fx::new();
+    let (a, b) = two_merged(&fx);
+    let run = Run::new(&fx, vec![fx.repo.clone()]);
+    let open = || {
+        let late = (!a.exists()).then(|| b.join("src"));
+        open_with(&run, late)
+    };
+    let (done, log) = run.pass_env(&Env {
+        in_use: &scan,
+        open_roots: &open,
+        plugin_tmp: &tmp,
+    });
+    assert!(!a.exists(), "{log}");
+    assert!(b.join("b-0.txt").exists(), "{log}");
+    assert_eq!(done.removed, 3, "{done:?}\n{log}");
+    assert!(log.contains("open in a vr-ide window"), "{log}");
+}
+
+#[test]
+fn an_unreadable_window_list_keeps_everything() {
+    let fx = Fx::new();
+    let (a, b) = two_merged(&fx);
+    let run = Run::new(&fx, vec![fx.repo.clone()]);
+    let scan = free_of_processes;
+    let open = || OpenRoots::default();
+    let tmp = |_: &Path, _: &dyn Fn(Duration) -> bool, _: &mut RemoveOne| {};
+    let (done, log) = run.pass_env(&Env {
+        in_use: &scan,
+        open_roots: &open,
+        plugin_tmp: &tmp,
+    });
+    assert!(
+        a.join("target").exists() && b.join("target").exists(),
+        "{log}"
+    );
+    assert_eq!(done.removed, 0, "{done:?}\n{log}");
+}
+
+// ---- (c) plugin leftovers (minor 4) ---------------------------------------------------------
+
+/// `<state>/team` with an old copy, a clone of a dead process, one of this process and a name
+/// the team's cleanup never touches; returns the team folder.
+fn team_leftovers(fx: &Fx) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let state = fx.state.parent().unwrap();
+    std::fs::set_permissions(state, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let team = state.join(team::TEAM_DIR);
+    std::fs::create_dir(&team).unwrap();
+    std::fs::set_permissions(&team, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let copy = team.join("0123456789abcdef");
+    fill(&copy, 3, 100);
+    // Copies are read-only.
+    std::fs::set_permissions(copy.join("debug"), std::fs::Permissions::from_mode(0o500)).unwrap();
+    fill(&team.join(".tmp-999999999-x"), 1, 100);
+    fill(&team.join(format!(".tmp-{}-y", std::process::id())), 1, 10);
+    fill(&team.join("src"), 1, 10);
+    team
+}
+
+fn real_team_cleanup(state: &Path, go: &dyn Fn(Duration) -> bool, remove: &mut RemoveOne) {
+    let running = || team::RunningDirs {
+        values: Vec::new(),
+        complete: true,
+    };
+    team::cleanup_by(
+        state,
+        Box::new(running),
+        team::now_secs(),
+        &team::pid_alive,
+        go,
+        remove,
+    );
+}
+
+#[test]
+fn plugin_leftovers_are_moved_aside_under_the_lock_and_drained_after_it() {
+    let fx = Fx::new();
+    let team_dir = team_leftovers(&fx);
+    let run = Run::new(&fx, vec![fx.repo.clone()]);
+    let scan = free_of_processes;
+    let open = || run.ctx.open_roots();
+    let lock_free_after = std::cell::Cell::new(None);
+    let tmp = |s: &Path, go: &dyn Fn(Duration) -> bool, remove: &mut RemoveOne| {
+        real_team_cleanup(s, go, remove);
+        // Right after the team's cleanup returns, before any drain, a launch gets the lock.
+        let fd = rustix::fs::open(
+            &team_dir,
+            rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY,
+            rustix::fs::Mode::empty(),
+        )
+        .unwrap();
+        let aside_left = std::fs::read_dir(&team_dir)
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().starts_with(".vr-ide-trash"));
+        let shared = team::TeamLock::shared(rustix::fd::AsFd::as_fd(&fd), &team_dir).is_ok();
+        lock_free_after.set(Some((shared, aside_left)));
+    };
+    let (done, log) = run.pass_env(&Env {
+        in_use: &scan,
+        open_roots: &open,
+        plugin_tmp: &tmp,
+    });
+    assert_eq!(lock_free_after.get(), Some((true, true)), "{log}");
+    assert!(!team_dir.join("0123456789abcdef").exists(), "{log}");
+    assert!(!team_dir.join(".tmp-999999999-x").exists(), "{log}");
+    assert!(team_dir.join("src/debug/deps/f0").exists(), "{log}");
+    assert!(
+        team_dir
+            .join(format!(".tmp-{}-y", std::process::id()))
+            .exists()
+    );
+    assert_eq!(done.removed, 2, "{done:?}\n{log}");
+    assert!(done.freed >= 400, "{done:?}");
+    assert_eq!(done.left, 0, "{done:?}\n{log}");
+    // Plan line first, for each leftover.
+    let plan = log.find("remove plugin leftover").expect(&log);
+    let removed = log.find("janitor: removed ").expect(&log);
+    assert!(plan < removed, "{log}");
+    assert!(fsx::trash_read(&fx.state).unwrap().is_empty(), "{log}");
+    let only_trash = std::fs::read_dir(&team_dir)
+        .unwrap()
+        .flatten()
+        .all(|e| !e.file_name().to_string_lossy().starts_with(".vr-ide-trash"));
+    assert!(only_trash, "every aside folder drained\n{log}");
+}
+
+#[test]
+fn plugin_leftovers_wait_when_the_pass_has_less_than_3_s_or_the_lock_was_held_too_long() {
+    let fx = Fx::new();
+    let team_dir = team_leftovers(&fx);
+    let run = Run::new(&fx, vec![fx.repo.clone()]);
+    let scan = free_of_processes;
+    let open = || run.ctx.open_roots();
+    let tmp = |s: &Path, go: &dyn Fn(Duration) -> bool, remove: &mut RemoveOne| {
+        real_team_cleanup(s, go, remove)
+    };
+    let env = Env {
+        in_use: &scan,
+        open_roots: &open,
+        plugin_tmp: &tmp,
+    };
+    let (done, log) = run.pass_box(&env, Duration::from_secs(2));
+    assert!(team_dir.join("0123456789abcdef").exists(), "{log}");
+    assert_eq!(done.removed, 0, "{log}");
+    assert!(log.contains("less than 3 s"), "{log}");
+
+    // The team's cleanup stops removing once `go` says no (lock held too long, or stop).
+    let mut calls = 0;
+    let mut remove = |_: rustix::fd::BorrowedFd, _: &Path, _: &str| {
+        calls += 1;
+        true
+    };
+    let cleaned = team::cleanup_by(
+        fx.state.parent().unwrap(),
+        Box::new(|| team::RunningDirs {
+            values: Vec::new(),
+            complete: true,
+        }),
+        team::now_secs(),
+        &team::pid_alive,
+        &|held| held >= team::ASIDE_HOLD,
+        &mut remove,
+    );
+    assert_eq!(calls, 0);
+    assert!(cleaned.removed.is_empty());
+    assert!(team_dir.join(".tmp-999999999-x").exists());
+}
+
+// ---- the notice (minor 3) -------------------------------------------------------------------
+
+#[test]
+fn the_notice_never_reads_freed_0_b_and_counts_items_properly() {
+    use crate::i18n::{Lang, tf};
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, _) = crate::app_tests::test_app(dir.path());
+    let mut shown = |d: Done| {
+        app.cleanup.notice = Some(d);
+        assert!(crate::cleanup::show_notice(&mut app));
+        app.notices.back().unwrap().text.clone()
+    };
+    let one_empty = shown(Done {
+        removed: 1,
+        ..Done::default()
+    });
+    assert!(!one_empty.contains("0 B"), "{one_empty}");
+    assert!(one_empty.contains("(1 item removed)"), "{one_empty}");
+    let three = shown(Done {
+        freed: 2048,
+        removed: 3,
+        ..Done::default()
+    });
+    assert!(three.contains("freed 2.0 KiB"), "{three}");
+    assert!(three.contains("(3 items removed)"), "{three}");
+    assert_eq!(
+        tf(Lang::Vi, "cleanup.janitor_items_one", &[]),
+        "đã xoá 1 mục"
+    );
+    let vi = tf(
+        Lang::Vi,
+        "cleanup.janitor_removed",
+        &[("items", &"đã xoá 1 mục"), ("log", &"/l")],
+    );
+    assert!(!vi.contains("0 B") && vi.contains("đã xoá 1 mục"), "{vi}");
+}
+
 // ---- never a user folder (D127, SEC-C1, SEC-C6) ---------------------------------------------
 
 #[test]
@@ -784,6 +1255,41 @@ fn a_hostile_gitdir_naming_a_home_folder_is_never_a_worktree() {
     assert_eq!(done.removed, 0, "{log}");
 }
 
+/// Copies the folder `from` (files and folders only) to `to`.
+fn copy_dir(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for e in std::fs::read_dir(from).unwrap() {
+        let e = e.unwrap();
+        if e.file_type().unwrap().is_dir() {
+            copy_dir(&e.path(), &to.join(e.file_name()));
+        } else {
+            std::fs::copy(e.path(), to.join(e.file_name())).unwrap();
+        }
+    }
+}
+
+/// SEC-C6: the `.git` file names a full copy of the admin folder outside `.git/worktrees/`,
+/// one git itself still works with; the janitor trusts only the real admin folders.
+#[test]
+fn a_gitdir_outside_the_admin_folders_keeps_the_worktree() {
+    let fx = Fx::new();
+    let a = fx.worktree("a", 1);
+    fill(&a.join("target"), 1, 10);
+    fx.merge("a");
+    let other = fx.repo.join(".git/elsewhere/a");
+    copy_dir(&fx.admin("a"), &other);
+    std::fs::write(a.join(".git"), format!("gitdir: {}\n", other.display())).unwrap();
+    assert_eq!(git(&a, &["status", "--porcelain"]), "", "git accepts it");
+    fx.age_worktree("a");
+    age(&other);
+    let run = Run::new(&fx, vec![fx.repo.clone()]);
+    let (done, log) = run.pass(free_of_processes());
+    assert!(a.join("target/debug/deps/f0").exists(), "{log}");
+    assert!(a.exists(), "{log}");
+    assert_eq!(done.removed, 0, "{done:?}\n{log}");
+    assert!(log.contains("is not in"), "{log}");
+}
+
 #[test]
 fn a_worktree_whose_git_file_points_out_of_the_repo_is_kept() {
     let fx = Fx::new();
@@ -851,13 +1357,15 @@ fn size_labels_are_short() {
 /// The janitor body with the fake process scan (a real scan may be incomplete on a busy machine).
 fn body_without_processes(ctx: &Ctx, th: &mut Throttle, log: &mut log::Log) -> Done {
     let scan = free_of_processes;
-    let tmp = |_: &Path| Vec::new();
+    let open = || ctx.open_roots();
+    let tmp = |_: &Path, _: &dyn Fn(Duration) -> bool, _: &mut RemoveOne| {};
     run_with(
         ctx,
         th,
         log,
         &Env {
             in_use: &scan,
+            open_roots: &open,
             plugin_tmp: &tmp,
         },
     )
