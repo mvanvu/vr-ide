@@ -1652,7 +1652,7 @@ mod tests {
         let leader = script(d.path(), "leader", "#!/bin/sh\necho READY\nexec cat\n");
         app.settings.ai_tools[0] = tool("claude", &leader, true);
         app.ai.usage_exe = Some(script(d.path(), "helper", "#!/bin/sh\nexit 0\n"));
-        std::fs::create_dir(d.path().join(".vr-team")).unwrap();
+        std::fs::create_dir(d.path().join(".ai-dev-team")).unwrap();
         app.orch = Runtime::for_test(Paths {
             run_dir: d.path().join("run"),
             log_dir: d.path().join("logs"),

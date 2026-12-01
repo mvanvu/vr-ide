@@ -9,4 +9,4 @@
 {"type":"file-history-snapshot","messageId":"m-4","snapshot":{"trackedFileBackups":{}},"isSnapshotUpdate":false}
 {"type":"mystery-entry","uuid":"x-1","timestamp":"2026-11-29T10:00:07.500Z"}
 not json at all
-{"parentUuid":"u-3","type":"assistant","message":{"role":"assistant","model":"claude-opus-5-5","content":[{"type":"tool_use","id":"toolu_3","name":"Read","input":{"file_path":".vr-team/workspace/02_tasks.md"}}]},"uuid":"m-5","timestamp":"2026-11-29T10:00:08.000Z"}
+{"parentUuid":"u-3","type":"assistant","message":{"role":"assistant","model":"claude-opus-5-5","content":[{"type":"tool_use","id":"toolu_3","name":"Read","input":{"file_path":".ai-dev-team/workspace/02_tasks.md"}}]},"uuid":"m-5","timestamp":"2026-11-29T10:00:08.000Z"}

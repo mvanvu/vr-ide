@@ -799,7 +799,7 @@ fn reload_restart_goes_through_the_launcher() {
 fn reload_waits_for_the_orchestrator_lock_to_come_free() {
     let dir = tempfile::tempdir().unwrap();
     let repo = dir.path().canonicalize().unwrap();
-    std::fs::create_dir_all(repo.join(".vr-team")).unwrap();
+    std::fs::create_dir_all(repo.join(".ai-dev-team")).unwrap();
     let held = crate::orch::store::OrchestratorLock::try_acquire(&repo)
         .unwrap()
         .unwrap();
@@ -821,7 +821,7 @@ fn reload_finish_drops_the_app_before_the_launcher_and_names_the_way_back() {
         .unwrap();
     let base = dir.path().canonicalize().unwrap();
     let repo = base.join("repo");
-    std::fs::create_dir_all(repo.join(".vr-team/workspace")).unwrap();
+    std::fs::create_dir_all(repo.join(".ai-dev-team/workspace")).unwrap();
     let (mut app, _) = test_app(&repo);
     app.orch = crate::orch::runtime::Runtime::for_test(crate::orch::runtime::Paths {
         run_dir: base.join("run"),

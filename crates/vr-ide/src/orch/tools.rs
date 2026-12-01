@@ -781,7 +781,7 @@ impl CommandBook {
         book
     }
 
-    /// The book of the repo's main worktree (`.vr-team/project-profile.md`, `.vr-team/local.md`).
+    /// The book of the repo's main worktree (`.ai-dev-team/project-profile.md`, `.ai-dev-team/local.md`).
     pub fn load(repo: &Path) -> CommandBook {
         let read = |name: &str| {
             store::read_team_file(repo, false, name)
@@ -3618,13 +3618,13 @@ mod tests {
             .tempdir()
             .unwrap();
         let repo = tmp.path().join("repo");
-        let ws = repo.join(".vr-team/workspace");
+        let ws = repo.join(".ai-dev-team/workspace");
         fs::create_dir_all(&ws).unwrap();
         fs::create_dir_all(repo.join(".git/info")).unwrap();
         fs::create_dir_all(repo.join(".claude/worktrees/W1")).unwrap();
         fs::write(ws.join("02_tasks-x.md"), BOARD).unwrap();
-        fs::write(repo.join(".vr-team/project-profile.md"), PROFILE).unwrap();
-        fs::write(repo.join(".vr-team/local.md"), LOCAL).unwrap();
+        fs::write(repo.join(".ai-dev-team/project-profile.md"), PROFILE).unwrap();
+        fs::write(repo.join(".ai-dev-team/local.md"), LOCAL).unwrap();
         let lock = Arc::new(OrchestratorLock::try_acquire(&repo).unwrap().unwrap());
         let cfg = HeavyConfig {
             lock: tmp.path().join("heavy.lock"),
@@ -3699,7 +3699,7 @@ mod tests {
     }
 
     fn markdown(fx: &Fx) -> String {
-        fs::read_to_string(fx.repo.join(".vr-team/workspace/02_tasks-x.md")).unwrap()
+        fs::read_to_string(fx.repo.join(".ai-dev-team/workspace/02_tasks-x.md")).unwrap()
     }
 
     fn ready_ids(v: &Value) -> Vec<String> {
@@ -3797,7 +3797,7 @@ mod tests {
         let v = ok(call(&fx.env, Kind::NextReady, l, json!({})));
         assert!(v["blocked"].to_string().contains("threat model"), "{v}");
         fs::write(
-            fx.repo.join(".vr-team/workspace/02_threat-model-x.md"),
+            fx.repo.join(".ai-dev-team/workspace/02_threat-model-x.md"),
             "# TM\n",
         )
         .unwrap();
@@ -4368,7 +4368,7 @@ mod tests {
     fn the_default_board_is_the_only_board_when_there_is_no_main() {
         // QC D2.
         let d = tempfile::tempdir().unwrap();
-        let ws = d.path().join(".vr-team/workspace");
+        let ws = d.path().join(".ai-dev-team/workspace");
         fs::create_dir_all(&ws).unwrap();
         assert_eq!(default_board(d.path(), "main"), "main", "no board at all");
         fs::write(ws.join("02_tasks-demo.md"), "x").unwrap();
@@ -5005,7 +5005,7 @@ mod tests {
         .unwrap();
         r.write(
             &r.root,
-            ".vr-team/local.md",
+            ".ai-dev-team/local.md",
             &format!(
                 "---\ncmd_guard: true\ncmd_post_merge_tests: sh {}\n---\n",
                 gate.display()
@@ -5158,16 +5158,20 @@ mod tests {
             [integration.to_str().unwrap(); 2]
         );
         // No guard command: merge_task refuses before touching anything.
-        r.write(&r.root, ".vr-team/local.md", "---\n---\n");
+        r.write(&r.root, ".ai-dev-team/local.md", "---\n---\n");
         assert!(refused(merge("T3")).contains("no verified `guard`"));
         // A guard but no post-merge test command: refused, never merged on the guard alone.
-        r.write(&r.root, ".vr-team/local.md", "---\ncmd_guard: true\n---\n");
+        r.write(
+            &r.root,
+            ".ai-dev-team/local.md",
+            "---\ncmd_guard: true\n---\n",
+        );
         let why = refused(merge("T3"));
         assert!(why.contains("no post-merge test command"), "{why}");
         // The profile's full test row exists but is provisional: refused naming it.
         r.write(
             &r.root,
-            ".vr-team/project-profile.md",
+            ".ai-dev-team/project-profile.md",
             "# P\n\n## Commands\n| Purpose | Command | Status |\n|---|---|---|\n\
              | test (full, sign-off only, heavy) | `$TEAM_BIN/run-heavy.sh cargo test --workspace` | provisional |\n",
         );
@@ -5180,7 +5184,7 @@ mod tests {
         // already holds a slot).
         r.write(
             &r.root,
-            ".vr-team/project-profile.md",
+            ".ai-dev-team/project-profile.md",
             "# P\n\n## Commands\n| Purpose | Command | Status |\n|---|---|---|\n\
              | test (full, sign-off only, heavy) | `$TEAM_BIN/run-heavy.sh cargo test --workspace` | verified |\n",
         );
@@ -5199,7 +5203,7 @@ mod tests {
         let r = testkit::Repo::new();
         r.write(
             &r.root,
-            ".vr-team/local.md",
+            ".ai-dev-team/local.md",
             "---\ncmd_guard: true\ncmd_post_merge_tests: true\n---\n",
         );
         let heavy = Heavy::new(
@@ -5373,7 +5377,11 @@ exit 0
                 ));
             }
             board.push_str("| N1 | no crate | fe | — | | BASE | `docs/x.md` | test | S | opus | queued | 0 |\n");
-            fs::write(repo.root.join(".vr-team/workspace/02_tasks-x.md"), board).unwrap();
+            fs::write(
+                repo.root.join(".ai-dev-team/workspace/02_tasks-x.md"),
+                board,
+            )
+            .unwrap();
             let base = repo.dir.path().canonicalize().unwrap();
             let fake = base.join("fake");
             let run = base.join("run");
@@ -6185,7 +6193,7 @@ exit 0
                 &dev,
                 json!({"summary": "built \u{1b}[2Jit", "notes": "# Notes\n\tline \u{1b}]52;c;x\u{7}one\n"}),
             ));
-            assert_eq!(v["notes"], ".vr-team/workspace/04_dev_T1.md");
+            assert_eq!(v["notes"], ".ai-dev-team/workspace/04_dev_T1.md");
             // Not spawned by this server: its board is unknown, so no row moves (never the
             // default board, review_P2-12b F3).
             assert!(v.get("status").is_none(), "{v}");
@@ -6198,7 +6206,8 @@ exit 0
                 json!({"summary": "round 1", "notes": "## Round 1\nfixed"}),
             ));
             let notes =
-                fs::read_to_string(fx.repo.root.join(".vr-team/workspace/04_dev_T1.md")).unwrap();
+                fs::read_to_string(fx.repo.root.join(".ai-dev-team/workspace/04_dev_T1.md"))
+                    .unwrap();
             assert!(notes.contains("# Notes\n\tline ]52;c;xone"), "{notes:?}");
             assert!(notes.contains("## Round 1\nfixed"));
             assert!(!notes.contains('\u{1b}') && !notes.contains('\u{7}'));
@@ -6211,7 +6220,7 @@ exit 0
                 &rev,
                 json!({"summary": "APPROVED", "notes": "verdict text"}),
             ));
-            assert_eq!(v["notes"], ".vr-team/workspace/review_T2.md");
+            assert_eq!(v["notes"], ".ai-dev-team/workspace/review_T2.md");
             assert!(v.get("status").is_none());
             assert_eq!(row(&fx, "T2")["status"], "review");
             // A link planted as the notes file is never followed.
@@ -6220,7 +6229,7 @@ exit 0
             fs::write(&target, "keep").unwrap();
             std::os::unix::fs::symlink(
                 &target,
-                fx.repo.root.join(".vr-team/workspace/05_qc_T2.md"),
+                fx.repo.root.join(".ai-dev-team/workspace/05_qc_T2.md"),
             )
             .unwrap();
             assert!(

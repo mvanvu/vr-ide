@@ -2,8 +2,10 @@
 //!
 //! The only API that changes a repo: a fixed set of verbs, each building its own argv from
 //! validated values. There is no way to pass git options, `-c` config or environment from a
-//! caller, and nothing here pushes, resets, adds everything or skips hooks. vr-git stays the
-//! read-only side and does not depend on this crate.
+//! caller, and nothing here pushes, resets or adds everything. Hooks run as configured, except
+//! for the state folder move ([`GitWriter::move_dir`], D138), whose commit renames blobs HEAD
+//! already has and is built with plumbing that runs none. vr-git stays the read-only side and
+//! does not depend on this crate.
 //!
 //! Layout the verbs enforce (plan "Git writes"): task worktrees live at
 //! `<repo>/.claude/worktrees/<name>` on a `team/...` branch; the one integration worktree is
@@ -38,6 +40,10 @@ pub enum WriteError {
     GitNotFound,
     #[error("refused: {0}")]
     Refused(String),
+    /// [`GitWriter::move_dir`]: the folder to move was not there when the move started (moved
+    /// or removed by someone else); nothing was changed.
+    #[error("{0} does not exist; nothing was moved")]
+    Missing(String),
     #[error("the main worktree is on {found}, not refs/heads/{expected}; nothing was changed")]
     WrongHead { expected: String, found: String },
     #[error(
@@ -246,6 +252,252 @@ impl GitWriter {
         }
         ok(out, "commit")?;
         self.head(&wt)
+    }
+
+    /// Read only: the files the index of the main worktree tracks under the directory `dir`
+    /// (repo-relative), sorted. A `dir` that is a symlink is refused, never followed.
+    pub fn tracked_files(&self, dir: &Path) -> Result<Vec<PathBuf>> {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = validate::dir_path(&self.root, dir)?;
+        let out = ok(
+            self.runner.git(
+                &self.root,
+                &[os("ls-files"), os("-z"), os("--"), dir.as_os_str()],
+            )?,
+            "ls-files",
+        )?;
+        let mut files: Vec<PathBuf> = out
+            .split(|&b| b == 0)
+            .filter(|e| !e.is_empty())
+            .map(|p| PathBuf::from(OsStr::from_bytes(p)))
+            .collect();
+        files.sort();
+        Ok(files)
+    }
+
+    /// Moves the directory `from` to `to` (repo-relative, `to` absent) in the main worktree
+    /// with `git mv`, then commits the rename and nothing else: the commit is HEAD's tree with
+    /// HEAD's entries under `from` renamed under `to`, built in a private index, so other
+    /// staged or unstaged changes (inside the folder too) stay as they were, at their new
+    /// paths. Untracked and ignored files move with the folder.
+    ///
+    /// The commit is made with `write-tree` and `commit-tree -p <HEAD>` (signed with `-S` when
+    /// `commit.gpgSign` is on) and lands with `update-ref HEAD <new> <old>`, which fails when
+    /// HEAD moved meanwhile. No commit hook runs (D138): the commit only renames blobs HEAD
+    /// already has. The `reference-transaction` hook, a guard on refs rather than on content,
+    /// still runs with the ref update. A move that took the folder inside a `to` made
+    /// meanwhile, or a refused ref update, moves the folder back and is refused.
+    ///
+    /// Returns the new HEAD, or `None` when HEAD has nothing under `from` but the index does
+    /// (a folder staged and never committed): it is moved in the index only, with no commit.
+    pub fn move_dir(&self, from: &Path, to: &Path, message: &str) -> Result<Option<Oid>> {
+        use std::os::unix::ffi::OsStrExt;
+        let message = validate::message(message)?;
+        let from = validate::dir_path(&self.root, from)?;
+        let to = validate::dir_path(&self.root, to)?;
+        match std::fs::symlink_metadata(self.root.join(&from)) {
+            Ok(m) if m.is_dir() => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(WriteError::Missing(format!("{from:?}")));
+            }
+            _ => {
+                return Err(WriteError::Refused(format!(
+                    "{from:?} is not a directory here"
+                )));
+            }
+        }
+        if std::fs::symlink_metadata(self.root.join(&to)).is_ok() {
+            return Err(WriteError::Refused(format!("{to:?} already exists")));
+        }
+        if self.has_unmerged(&self.root)? {
+            return Err(WriteError::Refused(
+                "the index has unmerged entries; nothing was moved".into(),
+            ));
+        }
+        let head = self.head(&self.root)?;
+        let listed = ok(
+            self.runner.git(
+                &self.root,
+                &[
+                    os("ls-tree"),
+                    os("-r"),
+                    os("-z"),
+                    os("--full-tree"),
+                    os(head.as_str()),
+                    os("--"),
+                    from.as_os_str(),
+                ],
+            )?,
+            "ls-tree",
+        )?;
+        // Each entry is `<mode> <type> <oid>\t<path>`; the paths all start with `from/`.
+        let prefix = from.as_os_str().as_bytes();
+        let mut info = Vec::new();
+        for entry in listed.split(|&b| b == 0).filter(|e| !e.is_empty()) {
+            let Some(tab) = entry.iter().position(|&b| b == b'\t') else {
+                return Err(WriteError::Io("ls-tree: entry without a path".into()));
+            };
+            let (meta, path) = (&entry[..tab], &entry[tab + 1..]);
+            let mut fields = meta.split(|&b| b == b' ');
+            let (Some(mode), Some(_), Some(oid)) = (fields.next(), fields.next(), fields.next())
+            else {
+                return Err(WriteError::Io("ls-tree: short entry".into()));
+            };
+            let Some(rest) = path
+                .strip_prefix(prefix)
+                .filter(|r| r.first() == Some(&b'/'))
+            else {
+                return Err(WriteError::Io("ls-tree: entry outside the folder".into()));
+            };
+            // Mode 0 removes the old path from the private index; the second line adds it
+            // under the new name with the blob HEAD has.
+            info.extend_from_slice(b"0 ");
+            info.extend(std::iter::repeat_n(b'0', oid.len()));
+            info.push(b'\t');
+            info.extend_from_slice(path);
+            info.push(0);
+            info.extend_from_slice(mode);
+            info.push(b' ');
+            info.extend_from_slice(oid);
+            info.push(b'\t');
+            info.extend_from_slice(to.as_os_str().as_bytes());
+            info.extend_from_slice(rest);
+            info.push(0);
+        }
+        if info.is_empty() {
+            if self.tracked_files(&from)?.is_empty() {
+                return Err(WriteError::Refused(format!(
+                    "nothing under {from:?} is tracked; nothing was moved"
+                )));
+            }
+            self.mv_checked(&from, &to)?;
+            return Ok(None);
+        }
+        let signing = sign::enabled(&self.runner, &self.root)?;
+        if signing {
+            sign::probe(&self.runner, &self.root)?;
+        }
+        let scratch = tempfile::Builder::new()
+            .prefix("vr-git-write-index-")
+            .tempdir()
+            .map_err(|e| WriteError::Io(format!("index dir: {e}")))?;
+        let index = scratch.path().join("index");
+        ok(
+            self.runner.git_index(
+                &self.root,
+                Some(&index),
+                &[os("read-tree"), os(head.as_str())],
+                None,
+            )?,
+            "read-tree",
+        )?;
+        ok(
+            self.runner.git_index(
+                &self.root,
+                Some(&index),
+                &[os("update-index"), os("-z"), os("--index-info")],
+                Some(&info),
+            )?,
+            "update-index",
+        )?;
+        let tree = ok(
+            self.runner
+                .git_index(&self.root, Some(&index), &[os("write-tree")], None)?,
+            "write-tree",
+        )?;
+        // A tree id has the same form as a commit id.
+        let tree = Oid::new(String::from_utf8_lossy(&tree).trim())?;
+        // commit-tree keeps the message as given; end it with one newline as `git commit` does.
+        let msg = message_file(&format!("{}\n", message.trim_end()))?;
+        let mut commit: Vec<&OsStr> = vec![
+            os("commit-tree"),
+            os("-p"),
+            os(head.as_str()),
+            os("-F"),
+            msg.path().as_os_str(),
+        ];
+        // commit-tree ignores commit.gpgSign, so the repo's choice is passed on explicitly.
+        if signing {
+            commit.push(os("-S"));
+        }
+        commit.push(os(tree.as_str()));
+        let out = self.runner.git(&self.root, &commit)?;
+        if out.code != 0 && signing && sign::is_sign_failure(&out.stderr) {
+            return Err(WriteError::Signing(out.stderr));
+        }
+        let new = Oid::new(String::from_utf8_lossy(&ok(out, "commit-tree")?).trim())?;
+        self.mv_checked(&from, &to)?;
+        let reason = format!("commit: {}", message.lines().next().unwrap_or_default());
+        // Compare-and-swap: refused by git when HEAD is no longer `head`.
+        let out = self.runner.git(
+            &self.root,
+            &[
+                os("update-ref"),
+                os("-m"),
+                os(&reason),
+                os("HEAD"),
+                os(new.as_str()),
+                os(head.as_str()),
+            ],
+        )?;
+        if out.code != 0 {
+            let back = self.mv_back(&to, &from);
+            return Err(WriteError::Refused(format!(
+                "the update of HEAD was refused (HEAD changed meanwhile, or a \
+                 reference-transaction hook said no); nothing was committed and {back}: {}",
+                out.stderr
+            )));
+        }
+        Ok(Some(new))
+    }
+
+    /// `git mv from to`, then proof that the folder landed at `to` itself: the directory at
+    /// `to` must be the one that was at `from` (same device and inode). A `to` made after the
+    /// caller's absence check takes the folder inside it, which is moved back and refused.
+    fn mv_checked(&self, from: &Path, to: &Path) -> Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let id = |p: &Path| {
+            std::fs::symlink_metadata(self.root.join(p))
+                .ok()
+                .map(|m| (m.dev(), m.ino()))
+        };
+        let Some(folder) = id(from) else {
+            return Err(WriteError::Missing(format!("{from:?}")));
+        };
+        let out = self.runner.git(
+            &self.root,
+            &[os("mv"), os("--"), from.as_os_str(), to.as_os_str()],
+        )?;
+        if out.code != 0 && id(from).is_none() {
+            return Err(WriteError::Missing(format!("{from:?}")));
+        }
+        ok(out, "mv")?;
+        if id(to) == Some(folder) {
+            return Ok(());
+        }
+        if let Some(name) = from.file_name() {
+            let inside = to.join(name);
+            if id(&inside) == Some(folder) {
+                let back = self.mv_back(&inside, from);
+                return Err(WriteError::Refused(format!(
+                    "{to:?} already exists (made meanwhile); {back}"
+                )));
+            }
+        }
+        Err(WriteError::Refused(format!(
+            "{from:?} is not at {to:?} after git mv; check both"
+        )))
+    }
+
+    /// Undoes a move with `git mv now back`; says where the folder is.
+    fn mv_back(&self, now: &Path, back: &Path) -> String {
+        match self.runner.git(
+            &self.root,
+            &[os("mv"), os("--"), now.as_os_str(), back.as_os_str()],
+        ) {
+            Ok(o) if o.code == 0 => format!("the folder is back at {back:?}"),
+            _ => format!("the folder could not be moved back from {now:?} to {back:?}"),
+        }
     }
 
     /// `git merge --no-ff <branch>` in the integration worktree. A conflict (unmerged index

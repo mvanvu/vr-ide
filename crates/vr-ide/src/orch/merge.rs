@@ -991,7 +991,8 @@ mod tests {
         assert_eq!(review.text.chars().count(), MAX_VERDICT_TEXT);
         assert_eq!(rt.verdict.as_deref(), Some("CHANGES_REQUESTED"));
         // The markdown table keeps its rows: verdict text is never rendered into a cell.
-        let md = std::fs::read_to_string(r.root.join(".vr-team/workspace/02_tasks-x.md")).unwrap();
+        let md =
+            std::fs::read_to_string(r.root.join(".ai-dev-team/workspace/02_tasks-x.md")).unwrap();
         assert!(!md.contains("pipes"), "{md}");
         verdict(&boards, VerdictKind::QcFail, "red").unwrap();
         let rt = row(&boards, "T1").runtime;

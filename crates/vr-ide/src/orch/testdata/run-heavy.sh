@@ -7,7 +7,7 @@
 #        $TEAM_BIN/run-heavy.sh --status      print every slot: free, or the command, directory and start time
 # Env:   AI_DEV_TEAM_LOCK       lock path (default: $TMPDIR or /tmp + ai-dev-team-heavy.lock; machine-wide; slot N > 1
 #                               uses <lock>.N; without flock there is one slot, the directory <lock>.d holding the pid)
-#        AI_DEV_TEAM_SLOTS      slots (default: `heavy_slots` in .vr-team/local.md of the working directory,
+#        AI_DEV_TEAM_SLOTS      slots (default: `heavy_slots` in .ai-dev-team/local.md of the working directory,
 #                               else max(1, CPU threads / 8))
 #        AI_DEV_TEAM_LOCK_WAIT  max seconds to wait for a slot (default 1800)
 #        AI_DEV_TEAM_TIMEOUT    max seconds the command may run once it has a slot (default 1800; 0 = no limit).
@@ -29,11 +29,11 @@ if [ "$run_s" != "0" ] && command -v timeout >/dev/null 2>&1; then
 fi
 
 slots="${AI_DEV_TEAM_SLOTS:-}"
-local_md=.vr-team/local.md
+local_md=.ai-dev-team/local.md
 if [ ! -f "$local_md" ]; then
   # a git worktree has no copy of the git-ignored local.md: read the main worktree's
   common=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)
-  [ -n "$common" ] && local_md="$(dirname "$common")/.vr-team/local.md"
+  [ -n "$common" ] && local_md="$(dirname "$common")/.ai-dev-team/local.md"
 fi
 if [ -z "$slots" ] && [ -f "$local_md" ]; then
   slots=$(sed -n 's/^heavy_slots:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$local_md" | head -n 1)
