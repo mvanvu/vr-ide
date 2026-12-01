@@ -3,8 +3,8 @@
 //! A remote window whose server folder path also exists on the local disk as a decoy with its
 //! own files, while the server's bytes live elsewhere (`testkit::remote_at`). The window holds
 //! that server folder in its `Workspace` (added through the helper as Add Folder does), its
-//! explorer lists it, and the process fence is armed by `App::become_remote` (this is an
-//! integration binary, so `place::FENCE_ENABLED` holds) and in trap mode, so a refused local
+//! explorer lists it, and the process fence is armed by this harness (vr-ide itself arms none
+//! since S10a; S13a moves the sweep to a mixed window) and in trap mode, so a refused local
 //! path panics even where a caller would swallow the error. Every registered command, every
 //! slash command and every explorer action runs in such a window, plus a save, a terminal start
 //! and an AI start; afterwards:
@@ -660,11 +660,11 @@ impl Host {
         let place = RemotePlace::new(self.remote.clone(), fs)
             .with_server((*self.fs).clone())
             .with_target(TARGET);
+        // vr-ide arms no fence since S10a; this harness arms it as an extra detector of local
+        // I/O on a server path (until S12 deletes the fence); `become_local` takes it down.
+        vr_core::fence::arm(place::fence_allowed());
         app.become_remote(place).expect("the window turns remote");
-        assert!(
-            vr_core::fence::armed(),
-            "an integration binary arms the fence"
-        );
+        assert!(vr_core::fence::armed(), "the harness armed the fence");
         vr_core::fence::set_trap(true);
         app.start_watcher();
         let added = app.add_root_checked(&self.root);

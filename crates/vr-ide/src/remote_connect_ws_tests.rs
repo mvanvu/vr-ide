@@ -18,13 +18,30 @@ use crate::remote_connect_tests::{Script, key, notices};
 use crate::remote_connect_wiring_tests::{World, pick, picker_ready, run_until, world};
 use crate::ui::dialog::{ConfirmDialog, DialogWidget};
 
-/// A window turned remote by the connect flow on `bob@h`, with `/home/bob/proj` as its folder.
+/// The old remote window on `bob@h`, with `/home/bob/proj` as its folder. Since S10a a connect
+/// adds an SSH place and the window stays local; these cases cover the old window's Add Folder
+/// and Open, still in the tree until S10a2 routes them per place, so the window is turned
+/// remote over the connection the connect made.
 fn remote_world() -> World {
     let mut w = world(true, vec![Script::Ok]);
     crate::commands::remote::slash(&mut w.app, "bob@h").unwrap();
     run_until(&mut w.app, "the picker", |a| a.folder_picker.is_some());
     pick(&mut w.app, "/home/bob/proj");
-    run_until(&mut w.app, "the remote window", |a| a.is_remote());
+    run_until(&mut w.app, "the SSH place", |a| !a.places.all().is_empty());
+    let live = w.app.places.all()[0].live().expect("a live place");
+    let (remote, server) = (live.remote.clone(), live.server.clone().expect("typed fs"));
+    let place = crate::place::RemotePlace::new(remote, std::sync::Arc::new(server.clone()))
+        .with_server(server)
+        .with_target("bob@h");
+    w.app.become_remote(place).expect("the old remote window");
+    // The place's SSH tab would make the switch below ask about running terminals.
+    while !w.app.terminal.tabs.is_empty() {
+        crate::commands::terminal::close_tab(&mut w.app, 0);
+    }
+    w.app
+        .open_workspace(crate::workspace::Workspace::single(PathBuf::from(
+            "/home/bob/proj",
+        )));
     assert_eq!(roots(&w.app), [PathBuf::from("/home/bob/proj")]);
     w.app.notices.clear();
     w
@@ -49,6 +66,11 @@ fn settle(app: &mut App, what: &str, done: impl Fn(&App) -> bool) {
         );
         std::thread::sleep(Duration::from_millis(5));
     }
+}
+
+/// The connect's link is still held (by the SSH place the connect added, since S10a).
+fn link_kept(app: &App) -> bool {
+    (app.places.all().iter()).any(|s| s.live().is_some_and(|l| l.link.is_some()))
 }
 
 fn roots(app: &App) -> Vec<PathBuf> {
@@ -147,7 +169,7 @@ fn remote_connect_ws_add_folder_esc_in_the_server_picker_keeps_the_window() {
     w.app.answer_folder_picker(PickOutcome::Cancelled);
     assert!(w.app.folder_picker.is_none());
     assert!(w.app.is_remote(), "Esc does not end the remote window");
-    assert!(w.app.remote_ui.link.is_some());
+    assert!(link_kept(&w.app));
     assert_eq!(roots(&w.app), [PathBuf::from("/home/bob/proj")]);
 }
 
@@ -241,7 +263,7 @@ fn remote_connect_ws_slash_open_replaces_the_folder_with_another_server_folder()
     });
     assert!(w.app.is_remote(), "the same server's window");
     assert_eq!(w.app.remote_target(), Some("bob@h"));
-    assert!(w.app.remote_ui.link.is_some(), "the link stays");
+    assert!(link_kept(&w.app), "the link stays");
     assert!(w.app.fs().is_dir(Path::new("/home/bob/other")));
 }
 

@@ -63,6 +63,25 @@ pub fn attach(app: &mut App, fs: RemoteFs, connector: Option<Box<dyn Connector>>
     });
 }
 
+/// The link of an SSH place the connect just added (plan ssh-ws §2 Connect step 3): its
+/// events are subscribed before the supervisor starts, and with a connector the supervisor
+/// reconnects it after a drop (only the connect the user made, SEC-R17). The place keeps it
+/// ([`crate::places::Live::life`]); the window's close stops it.
+pub(crate) fn life_of(
+    remote: &vr_remote::remote::Remote,
+    fs: RemoteFs,
+    connector: Option<Box<dyn Connector>>,
+) -> Life {
+    let events = remote.events();
+    let supervisor = connector.map(|c| Supervisor::start(fs, c, Box::new(SystemClock)));
+    Life {
+        events,
+        supervisor,
+        down: false,
+        said: Vec::new(),
+    }
+}
+
 /// Like [`attach`] with a supervisor the caller started (tests drive their own connector and
 /// clock).
 #[cfg(test)]

@@ -22,7 +22,7 @@ use crate::place_table::{self, Where};
 use crate::slash_tests::{input, key, notices, set_input_and_enter, slash, titles};
 
 /// A file system that says it is the server's; the calls themselves are the local ones (the
-/// fence is never armed in unit tests, see `place::FENCE_ENABLED`).
+/// fence is never armed: vr-ide arms it nowhere since S10a).
 pub(crate) struct ServerFs(pub(crate) LocalFs);
 
 impl WorkspaceFs for ServerFs {
@@ -103,6 +103,11 @@ fn remote_app(root: &Path) -> (App, Server) {
 fn refused(feature: &str) -> String {
     place::not_available(crate::i18n::Lang::En, feature)
 }
+
+/// The project replace refused on a server place's results (SEC-S2); the old window's place
+/// has no validated target, so it is named `(ssh)`.
+const SERVER_REPLACE_REFUSED: &str =
+    "Replace in Project: files of (ssh) cannot be replaced; open the results to edit them";
 
 // ---- the table ------------------------------------------------------------------------------
 
@@ -269,8 +274,10 @@ fn place_far_caller_guards_hold_in_a_remote_window() {
     ));
     assert!(!target.exists());
 
+    // Refused by the server place's own replace check first (S10a: its notice names the
+    // target), before the place guard.
     crate::commands::search::apply(&mut app);
-    assert!(notices(&app).contains(&refused("Replace in files")));
+    assert!(notices(&app).contains(SERVER_REPLACE_REFUSED));
 
     crate::ai::board_tab::show(&mut app);
     assert!(app.ai.board.is_none());
@@ -346,9 +353,10 @@ fn place_become_remote_refuses_a_local_file_system() {
     drop((place, server));
 }
 
+/// S10a: vr-ide arms the process fence nowhere (typed places replace it); the old window's
+/// `become_remote` arms nothing either.
 #[test]
-fn place_unit_tests_never_arm_the_process_fence() {
-    const { assert!(!place::FENCE_ENABLED, "unit tests share one process") };
+fn place_no_window_arms_the_process_fence() {
     let dir = tempfile::tempdir().unwrap();
     let (app, _server) = remote_app(dir.path());
     assert!(app.is_remote());
@@ -606,7 +614,7 @@ fn place_remote_replace_open_refuses_the_project_replace() {
     app.run_command("find.replace_open", CmdArgs::None);
     assert!(!app.search.replace_mode, "no replace row in Project scope");
     assert!(
-        notices(&app).contains(&refused("Replace in files")),
+        notices(&app).contains(SERVER_REPLACE_REFUSED),
         "{}",
         notices(&app)
     );
@@ -791,29 +799,30 @@ fn local_only_refused_when_ssh_active() {
     );
 }
 
-/// review_S0 B5: until S10a the guard still decides by the old remote window, so a focus that
-/// `active_place` reads as LOCAL (a local terminal tab, or no document with `last` LOCAL) does
-/// not let a local-only command through in that window.
+/// S10a: the guard decides by `active_place()` in a local window with an SSH place: the
+/// focused tab of the SSH place refuses a local-only command with the notice, a local tab of
+/// the same window lets it run (replaces B5's `old_remote_window_still_refuses_local_only`).
 #[test]
-fn old_remote_window_still_refuses_local_only() {
+fn place_allows_follows_the_active_place() {
     let dir = tempfile::tempdir().unwrap();
-    let (mut app, _server) = remote_app(dir.path());
+    let (mut app, _) = test_app(dir.path());
+    let id = app.places.test_add("bob@devbox");
+    app.terminal.tabs.push(fake_tab(id));
     app.terminal.tabs.push(fake_tab(PlaceId::LOCAL));
-    app.terminal.active = 0;
     app.focus = Focus::Terminal;
-    app.sync_mode();
-    assert_eq!(app.active_place(), PlaceId::LOCAL, "a local tab is LOCAL");
-    assert_eq!(app.places.last, PlaceId::LOCAL);
-    app.focus = Focus::Editor;
-    assert_eq!(app.active_place(), PlaceId::LOCAL, "no document: last");
-
+    app.terminal.active = 0;
+    assert_eq!(app.active_place(), id);
     assert!(!app.place_allows(place_table::LOCAL_FOLDER));
-    assert!(app.run_command("workspace.add_workspace", CmdArgs::None));
-    assert!(app.folder_picker.is_none());
     assert!(notices(&app).contains(&refused("Opening a local folder")));
     assert!(app.run_command("team.agent", CmdArgs::None));
     assert!(app.ai.board.is_none());
     assert!(notices(&app).contains(&refused("The team agent view")));
+    app.notices.clear();
+    app.terminal.active = 1;
+    assert_eq!(app.active_place(), PlaceId::LOCAL);
+    assert!(app.place_allows(place_table::LOCAL_FOLDER));
+    assert!(notices(&app).is_empty(), "{:?}", notices(&app));
+    assert!(!app.is_remote(), "the window itself stays local");
 }
 
 /// SSH ids come from a counter and are never reused; only a reserved, free id goes in.

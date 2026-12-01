@@ -1,13 +1,14 @@
-//! Where this window's workspace lives (SEC-R8, D11: one window is one place).
+//! The command guard by place (SEC-S3) and the old single-place remote window (SEC-R8, D11).
 //!
-//! A window starts local. [`App::become_remote`] turns it into an SSH workspace once, for the
-//! rest of the process: from then on [`App::fs`] answers with the server's file system, the
-//! command guard ([`crate::place_table`]) refuses what only works on the local disk, and the
-//! process fence of `vr_core::fence` refuses local I/O on any path outside vr-ide's own state.
+//! A connect adds an SSH place to the window, which stays local ([`App::add_ssh`]); the
+//! command guard ([`App::place_allows`]) refuses a local-only feature while the active place
+//! is an SSH place. vr-ide no longer arms the process fence of `vr_core::fence`: typed
+//! per-place paths (`At`, `LocalPath`, `PlaceFs`) keep server paths off local I/O (S12
+//! deletes the fence).
 //!
-//! Arming policy: the fence is process-global and a crate's unit tests run as threads of one
-//! process, so [`FENCE_ENABLED`] is false in vr-ide's unit tests; production and the
-//! integration-test binaries (`tests/remote_guard.rs`, one process each) arm it.
+//! Transition (until S10a2): [`App::become_remote`] still turns a window into the old remote
+//! window for the tests that cover the old-window code paths left in the tree; production
+//! never calls it.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -18,9 +19,6 @@ use vr_remote::remote::Remote;
 
 use crate::app::App;
 use crate::place_table::Where;
-
-/// Whether [`App::become_remote`] arms the process fence (see the module docs).
-pub const FENCE_ENABLED: bool = cfg!(not(test));
 
 /// The notice of a refused command: "<feature> is not available in an SSH workspace yet".
 pub fn not_available(lang: crate::i18n::Lang, feature: &str) -> String {
@@ -155,8 +153,8 @@ impl PlaceSlot {
 
 /// What stays usable on the local disk while the fence is armed: vr-ide's own config and
 /// state folders (settings, keymap, themes, recovery, recent lists, the ssh login tab's cwd).
-/// vr-ide keeps no cache folder (vr-config has no cache path), so none is allowed: an allowed
-/// folder nothing uses would only widen what a server path may reach.
+/// vr-ide itself no longer arms the fence; the guard harness (`tests/remote_guard.rs`) arms it
+/// with this list as an extra detector until S12 deletes the fence.
 pub fn fence_allowed() -> Vec<PathBuf> {
     vec![vr_config::config_dir(), vr_config::state_dir()]
 }
@@ -204,8 +202,8 @@ impl App {
         }
     }
 
-    /// Turns this window into an SSH workspace. Arms the process fence when [`FENCE_ENABLED`];
-    /// only `remote.disconnect` turns it back ([`App::become_local`]).
+    /// Turns this window into the old remote window (tests only reach it, see the module
+    /// docs); only `remote.disconnect` turns it back ([`App::become_local`]). Arms nothing.
     pub fn become_remote(&mut self, place: RemotePlace) -> Result<(), BecomeRemoteError> {
         if self.is_remote() {
             return Err(BecomeRemoteError::AlreadyRemote);
@@ -222,11 +220,6 @@ impl App {
         ) else {
             return Err(BecomeRemoteError::NotRemoteFs);
         };
-        // The fence first: from the moment the window is remote, no lower-crate entry point may
-        // reach a local path the server named.
-        if FENCE_ENABLED {
-            vr_core::fence::arm(fence_allowed());
-        }
         self.place.0 = Place::Remote(Box::new(place));
         // In the single-place window every open tab is the place's (as the old code reads it).
         for v in &mut self.views {
@@ -270,9 +263,8 @@ impl App {
         self.modal_since = None;
         self.place.0 = Place::default();
         self.unmap_window_place();
-        if FENCE_ENABLED {
-            vr_core::fence::disarm();
-        }
+        // A fence the guard harness armed for the old window ends with it (vr-ide arms none).
+        vr_core::fence::disarm();
         crate::git::reset_place(self);
         self.place_watcher = None;
         self.explorer.watched.clear();
@@ -305,20 +297,16 @@ impl App {
         out.into_iter().map(str::to_string).collect()
     }
 
-    /// The command guard: `true` when `rule` lets the command run in this window, else the
-    /// refusal notice is shown.
-    ///
-    /// Still decided by [`App::is_remote`] (review_S0 B5): the explorer sections and terminal
-    /// places that [`App::active_place`] reads land in S3–S5, so in the old remote window with
-    /// no document open it would fall back to LOCAL and let local-only commands through. S10a
-    /// switches this to `allowed_at(rule, self.active_place())`.
+    /// The command guard: `true` when `rule` lets the command run while the active place
+    /// ([`App::active_place`], decided by code) is what it is, else the refusal notice is
+    /// shown: a local-only feature runs only while LOCAL is active (SEC-S3).
     pub(crate) fn place_allows(&mut self, rule: Where) -> bool {
-        match rule {
-            Where::LocalOnly(feature) if self.is_remote() => {
-                self.warn(not_available(self.lang(), feature));
-                false
-            }
-            _ => true,
+        if allowed_at(rule, self.active_place()) {
+            return true;
         }
+        if let Where::LocalOnly(feature) = rule {
+            self.warn(not_available(self.lang(), feature));
+        }
+        false
     }
 }

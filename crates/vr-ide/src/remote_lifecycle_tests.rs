@@ -636,6 +636,8 @@ fn remote_lifecycle_busy_counts_place_jobs() {
 
 // ---- the connect flow attaches the lifecycle --------------------------------------------------
 
+/// Since S10a the connect adds an SSH place (the window stays local): the place holds the
+/// link and its watched events; the window's close stops them and closes the master.
 #[test]
 fn remote_lifecycle_connect_attaches_the_link_and_the_window_close_stops_it() {
     use crate::remote_connect_tests::{Script, request};
@@ -645,13 +647,93 @@ fn remote_lifecycle_connect_attaches_the_link_and_the_window_close_stops_it() {
     assert!(crate::remote::start(&mut w.app, req));
     run_until(&mut w.app, "the picker", picker_ready);
     pick(&mut w.app, "/home/bob/proj");
-    run_until(&mut w.app, "the remote window", |a| a.is_remote());
-    assert_eq!(w.app.title(), "vr-ide — [SSH: bob@h] /home/bob/proj");
-    let life = w.app.remote_ui.life.as_ref().expect("the link is watched");
+    run_until(&mut w.app, "the SSH place", |a| !a.places.all().is_empty());
+    let id = live_place(&w.app);
+    assert!(!w.app.is_remote(), "the window stays local");
+    assert!(!w.app.title().contains("SSH"), "{}", w.app.title());
+    let live = w.app.places.ssh(id).unwrap().live().unwrap();
+    assert!(live.link.is_some(), "the place holds the link");
+    let life = live.life.as_ref().expect("the link is watched");
     assert!(!life.supervised(), "the fake backend has no connector");
-    assert!(status_row(&mut w.app, 120).starts_with(" SSH: bob@h "));
+    assert!(w.app.remote_ui.life.is_none(), "the window watches no link");
     crate::remote::shutdown(&mut w.app);
-    assert!(w.app.remote_ui.life.is_none());
+    let live = w.app.places.ssh(id).unwrap().live().unwrap();
+    assert!(live.life.is_none() && live.link.is_none(), "stopped");
+    assert_eq!(
+        w.fake.closes.load(std::sync::atomic::Ordering::Relaxed),
+        1,
+        "ssh -O exit on the master"
+    );
+    crate::commands::terminal::shutdown(&mut w.app);
+}
+
+/// The SSH place a connect just added (S10a, AC-S1): live, with its `SSH: bob@h` explorer
+/// section and its `SSH: bob@h` server tab, active.
+fn live_place(app: &App) -> crate::places::PlaceId {
+    use crate::commands::terminal::TermRole;
+    let [ssh] = app.places.all() else {
+        panic!("one SSH place: {}", app.places.all().len());
+    };
+    let id = ssh.id();
+    assert_eq!(ssh.target, TARGET);
+    assert!(ssh.is_live(), "the place is live");
+    assert!(
+        (app.explorer.sections.iter()).any(|s| s.place == id && s.title == "SSH: bob@h"),
+        "its section"
+    );
+    let tab = app.terminal.active_tab().expect("the SSH tab");
+    assert_eq!(tab.role(), TermRole::SshMain(id));
+    assert_eq!(tab.title(), "SSH: bob@h");
+    assert_eq!(app.active_place(), id);
+    id
+}
+
+/// Waits (at most 10 s) until no process runs in `dir` (the testkit "server" runs on this
+/// machine, so its shells are local processes).
+fn wait_no_process_in(dir: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let alive: Vec<u32> = fs::read_dir("/proc")
+            .unwrap()
+            .filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok())
+            .filter(|pid: &u32| fs::read_link(format!("/proc/{pid}/cwd")).is_ok_and(|c| c == dir))
+            .collect();
+        if alive.is_empty() {
+            return;
+        }
+        assert!(Instant::now() < deadline, "left on the server: {alive:?}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// The old remote window over SSH place `id`'s connection, as the connect built it until S10a
+/// (the removed `take_place`): the place's link, its watched events and its folder move to the
+/// window. The old window's lifecycle (`RemoteUi::life`, `remote.disconnect`, the login tab
+/// opened again) is still the code these cases cover; S10b moves it to each place and rewrites
+/// them on the place (see the S10a notes).
+fn into_old_window(w: &mut crate::remote_connect_wiring_tests::World, id: crate::places::PlaceId) {
+    let app = &mut w.app;
+    // The place's SSH tab leaves the panel (these cases count the old window's own terminals)
+    // but keeps running on the helper, as the old window's server processes would: closing it
+    // here would race its kill ladder against the cases' own shells and the helper shutdown.
+    while let Some(tab) = crate::commands::terminal::take_tab(app, 0) {
+        w.kept_tabs.push(tab);
+    }
+    let ws = app.places.remove(id).expect("the place");
+    assert!(ws.login_tab.is_none(), "the master answered: no login tab");
+    let folders = ws.ws.paths();
+    let crate::places::SshState::Live(live) = ws.state else {
+        panic!("not live");
+    };
+    let server = live.server.clone().expect("typed fs");
+    let place = RemotePlace::new(live.remote.clone(), Arc::new(server.clone()))
+        .with_server(server)
+        .with_target(ws.target.clone());
+    app.become_remote(place).expect("the old remote window");
+    app.remote_ui.link = live.link;
+    app.remote_ui.life = live.life;
+    app.open_workspace(crate::workspace::Workspace::single(folders[0].clone()));
+    assert!(app.is_remote() && app.places.all().len() == 1);
 }
 
 // ---- R29b: login again, fence question, retry, close question, disconnect, session -----------
@@ -691,7 +773,9 @@ fn connected(login: &str) -> crate::remote_connect_wiring_tests::World {
     crate::commands::remote::slash(&mut w.app, TARGET).unwrap();
     run_until(&mut w.app, "the picker", picker_ready);
     pick(&mut w.app, "/home/bob/proj");
-    run_until(&mut w.app, "the remote window", |a| a.is_remote());
+    run_until(&mut w.app, "the SSH place", |a| !a.places.all().is_empty());
+    let id = live_place(&w.app);
+    into_old_window(&mut w, id);
     w.app.notices.clear();
     w
 }
@@ -1105,6 +1189,15 @@ fn remote_lifecycle_disconnect_ends_terminals_helper_and_master_and_goes_local()
     settle(&mut w.app, "the remote shell", |a| {
         lifecycle::counts(a).remote_terminals == 1
     });
+    // The shell has finished starting and answers a line: a shell still starting under load
+    // takes the helper's kill ladder past `CLOSE_WAIT`, which is not what this case measures.
+    crate::commands::terminal::type_line(
+        &mut w.app,
+        "echo VRREADY$((6*7))",
+        crate::commands::terminal::LineTarget::Active,
+    )
+    .unwrap();
+    crate::terminal_tests::wait_text(&w.app, "VRREADY42");
     w.app.run_command("remote.disconnect", CmdArgs::None);
     let c = confirm(&w.app);
     assert_eq!(c.title, "Disconnect from bob@h");
@@ -1124,6 +1217,13 @@ fn remote_lifecycle_disconnect_ends_terminals_helper_and_master_and_goes_local()
     assert_eq!(w.app.fs().kind(), vr_fs::PlaceKind::Local);
     assert!(w.app.workspace.is_empty(), "the empty welcome state");
     assert!(w.app.docs.is_empty() && w.app.terminal.tabs.is_empty());
+    // The disconnect waits for the helper at most `CLOSE_WAIT` and goes on; under a loaded
+    // parallel run its kill ladder can finish after that (a shell answers HUP late), so the
+    // end is awaited here, bounded.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while remote.state() != LinkState::Closed && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
     assert_eq!(
         remote.state(),
         LinkState::Closed,
@@ -1139,21 +1239,7 @@ fn remote_lifecycle_disconnect_ends_terminals_helper_and_master_and_goes_local()
     assert!(notices(&w.app).contains("disconnected from bob@h"));
     assert_eq!(w.app.title(), "vr-ide");
     // The server's shell is gone (the testkit "server" runs on this machine).
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let alive: Vec<u32> = fs::read_dir("/proc")
-            .unwrap()
-            .filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok())
-            .filter(|pid: &u32| {
-                fs::read_link(format!("/proc/{pid}/cwd")).is_ok_and(|c| c == server_proj)
-            })
-            .collect();
-        if alive.is_empty() {
-            break;
-        }
-        assert!(Instant::now() < deadline, "left on the server: {alive:?}");
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    wait_no_process_in(&server_proj);
     // A second connect is possible from the welcome state.
     assert!(
         w.app
@@ -1493,7 +1579,11 @@ fn remote_lifecycle_disconnect_resets_git_watcher_explorer_and_jobs_for_the_next
     crate::commands::remote::slash(&mut w.app, TARGET).unwrap();
     run_until(&mut w.app, "the picker", picker_ready);
     pick(&mut w.app, "/home/bob/proj");
-    run_until(&mut w.app, "the second remote window", |a| a.is_remote());
+    run_until(&mut w.app, "the second SSH place", |a| {
+        !a.places.all().is_empty()
+    });
+    let id = live_place(&w.app);
+    into_old_window(&mut w, id);
     assert_eq!(
         crate::git::server_binding(&w.app),
         Some(true),
