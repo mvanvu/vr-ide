@@ -37,7 +37,7 @@ use rustix::fs::{AtFlags, FileType, Mode, OFlags};
 use rustix::io::Errno;
 use serde_json::{Map, Value, json};
 
-use crate::cli::{AI_CODEX_NOTIFY_FLAG, AI_STATUSLINE_FLAG};
+use crate::cli::{AI_CODEX_NOTIFY_FLAG, AI_ROOTS_HOOK, AI_STATUSLINE_FLAG};
 
 /// The folder under the state folder holding every session's settings and report.
 pub const DIR: &str = "ai-usage";
@@ -719,6 +719,37 @@ pub(crate) fn rewrite_settings(
     Ok(true)
 }
 
+/// Replaces an open session's roots file (P4-6) with `body`, atomically: `path` must be
+/// `<state>/ai-usage/<stem>.roots` in the private folder, and the session's settings file must
+/// still be there (a closed session's roots file is never made again).
+pub(crate) fn rewrite_roots(path: &Path, body: &[u8]) -> io::Result<()> {
+    let refused = || io::Error::from(io::ErrorKind::PermissionDenied);
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(refused)?;
+    let stem = name
+        .strip_suffix(super::roots::ROOTS_EXT)
+        .ok_or_else(refused)?;
+    let parent = path.parent().ok_or_else(refused)?;
+    if !path.is_absolute()
+        || !is_stem(stem)
+        || parent.file_name().and_then(|n| n.to_str()) != Some(DIR)
+    {
+        return Err(refused());
+    }
+    let dir = open_private_dir(parent)?;
+    let settings = rustix::fs::statat(
+        &dir,
+        format!("{stem}{SETTINGS_EXT}").as_str(),
+        AtFlags::SYMLINK_NOFOLLOW,
+    )?;
+    if FileType::from_raw_mode(settings.st_mode) != FileType::RegularFile {
+        return Err(refused());
+    }
+    write_at(&dir, name, body)
+}
+
 /// Writes the report of a session whose settings file was there when the helper started; when
 /// the session closed meanwhile (its settings file is gone), the report is taken back so none
 /// outlives its session.
@@ -949,6 +980,11 @@ pub struct SessionFiles {
     /// The argv items naming the channel, put before the tool's own arguments: claude
     /// `--settings <settings>`, codex `-c notify=[…]`.
     pub args: Vec<OsString>,
+    /// The workspace grant's roots file (P4-6); `None`: no grant.
+    pub roots: Option<super::roots::RootsFile>,
+    /// A grant was asked for and its roots file could not be made: the session starts
+    /// without it.
+    pub grant_failed: bool,
 }
 
 impl Drop for SessionFiles {
@@ -996,14 +1032,29 @@ pub fn prepare_claude(
     allow: &[&str],
     plugins_off: &[String],
 ) -> Result<SessionFiles, &'static str> {
-    prepare_channel(state, exe, Channel::StatusLine, allow, plugins_off)
+    prepare_claude_granted(state, exe, allow, plugins_off, None)
+}
+
+/// [`prepare_claude`] with the workspace grant (P4-6) when `roots` is given: a roots file
+/// holding it next to the settings file, `Read`/`Edit` allows for its roots
+/// ([`super::roots::allow_rules`]) and the PreToolUse hook `'<exe>' hook-roots '<roots file>'`
+/// in the same settings file. A roots file that cannot be made leaves all three out
+/// (`grant_failed`).
+pub fn prepare_claude_granted(
+    state: &Path,
+    exe: &Path,
+    allow: &[&str],
+    plugins_off: &[String],
+    roots: Option<&super::roots::Grant>,
+) -> Result<SessionFiles, &'static str> {
+    prepare_channel(state, exe, Channel::StatusLine, allow, plugins_off, roots)
 }
 
 /// SEC-32: the files of a codex session and `-c notify=["<exe>","--ai-codex-notify","<report>"]`,
 /// the TOML array written by the serializer; the paths follow the rules of [`prepare`]. This
 /// replaces the user's own `notify` setting for that run.
 pub fn prepare_codex(state: &Path, exe: &Path) -> Result<SessionFiles, &'static str> {
-    prepare_channel(state, exe, Channel::Notify, &[], &[])
+    prepare_channel(state, exe, Channel::Notify, &[], &[], None)
 }
 
 /// `enabledPlugins` with `false` for each of `keys` that is `ai-dev-team@<marketplace>`.
@@ -1026,6 +1077,7 @@ fn prepare_channel(
     channel: Channel,
     allow: &[&str],
     plugins_off: &[String],
+    roots: Option<&super::roots::Grant>,
 ) -> Result<SessionFiles, &'static str> {
     let exe_text = command_path(exe)?;
     if exe_text.ends_with(" (deleted)") || !std::fs::metadata(exe).is_ok_and(|m| m.is_file()) {
@@ -1049,6 +1101,28 @@ fn prepare_channel(
     let report = dir_path.join(format!("{stem}{REPORT_EXT}"));
     let report_text = command_path(&report).map_err(|_| "state folder path unusable")?;
     let settings = dir_path.join(&settings_name);
+    // P4-6: the grant's roots file first, so its path can go into the hook command; dropped
+    // (and removed) with the files on any later failure.
+    let mut grant_failed = false;
+    let mut roots_file = None;
+    let mut hook = None;
+    if let (Channel::StatusLine, Some(list)) = (channel, roots) {
+        let name = format!("{stem}{}", super::roots::ROOTS_EXT);
+        match super::roots::RootsFile::create(&dir, &dir_path, &name, list) {
+            Ok(f) => match command_path(&f.path) {
+                Ok(text) => {
+                    hook = Some(format!(
+                        "{} {AI_ROOTS_HOOK} {}",
+                        shell_quote(exe_text),
+                        shell_quote(text)
+                    ));
+                    roots_file = Some(f);
+                }
+                Err(_) => grant_failed = true,
+            },
+            Err(_) => grant_failed = true,
+        }
+    }
     let (body, args) = match channel {
         Channel::StatusLine => {
             let command = format!(
@@ -1057,6 +1131,11 @@ fn prepare_channel(
                 shell_quote(report_text)
             );
             let mut body = json!({ "statusLine": { "type": "command", "command": command } });
+            let mut allow: Vec<String> = allow.iter().map(|s| s.to_string()).collect();
+            if let (Some(f), Some(hook)) = (&roots_file, &hook) {
+                allow.extend(super::roots::allow_rules(&f.start));
+                body["hooks"] = json!({ "PreToolUse": [super::roots::hook_entry(hook)] });
+            }
             if !allow.is_empty() {
                 body["permissions"] = json!({ "allow": allow });
             }
@@ -1085,6 +1164,8 @@ fn prepare_channel(
         settings,
         report,
         args,
+        roots: roots_file,
+        grant_failed,
     };
     rustix::fs::fchmod(&fd, Mode::RUSR | Mode::WUSR).map_err(|_| DIR_UNUSABLE)?;
     File::from(fd)
@@ -1148,18 +1229,19 @@ fn stem_of(name: &str) -> &str {
     name.split('.').next().unwrap_or(name)
 }
 
-/// The vr-ide pid a usage file name starts with: `<stem>.json`, `<stem>.report` or a helper's
-/// `<stem>.report.tmp<pid>`.
+/// The vr-ide pid a usage file name starts with: `<stem>.json`, `<stem>.report`, `<stem>.roots`
+/// (P4-6) or a writer's `<stem>.report.tmp<pid>` / `<stem>.roots.tmp<pid>`.
 fn owner_pid(name: &str) -> Option<u32> {
     let (stem, rest) = name.split_at(name.find('.')?);
     if !is_stem(stem) {
         return None;
     }
-    let temp = rest
-        .strip_prefix(REPORT_EXT)
-        .and_then(|r| r.strip_prefix(TEMP_MARK))
-        .is_some_and(|p| !p.is_empty() && p.bytes().all(|c| c.is_ascii_digit()));
-    if !(rest == SETTINGS_EXT || rest == REPORT_EXT || temp) {
+    let temp = [REPORT_EXT, super::roots::ROOTS_EXT].iter().any(|ext| {
+        rest.strip_prefix(ext)
+            .and_then(|r| r.strip_prefix(TEMP_MARK))
+            .is_some_and(|p| !p.is_empty() && p.bytes().all(|c| c.is_ascii_digit()))
+    });
+    if !(rest == SETTINGS_EXT || rest == REPORT_EXT || rest == super::roots::ROOTS_EXT || temp) {
         return None;
     }
     stem.split('-').next()?.parse().ok()

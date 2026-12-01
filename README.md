@@ -720,6 +720,35 @@ there. No hand-off within 15 minutes: one notice, nothing else.
 - Hand-off files of ended runs are removed when the run ends, and those of ended vr-ide
   processes at the next claude start.
 
+Workspace access: a claude session vr-ide starts in a local window may read, create and edit
+files in every folder of that window's workspace without asking. vr-ide passes
+`--add-dir <folder>` for each folder, and its own per-session settings file allows `Read` and
+`Edit` on those folders. No permission mode is set: claude's own mode applies (`dontAsk` in away
+mode). When you remove a folder from the workspace, every running session loses it at once: a
+PreToolUse hook (`vr-ide hook-roots`) reads the session's current folder list on each file tool
+call and shell command (Bash, PowerShell, Monitor) and refuses a call that names a path in a
+removed folder or runs in one. The session is then restarted on its conversation at its next idle
+point, so its new start no longer names that folder. A folder added while a session runs is not
+refused, but claude asks for it until the session is restarted.
+
+- Shell commands still ask. Edits under a `.claude/` folder always ask (the team's
+  `.claude/worktrees/<name>/` folders count as ordinary folders). Files outside the workspace are
+  left to claude, which asks as usual.
+- Never granted: your home folder itself, a folder holding vr-ide's state or config folder, and a
+  folder whose name has a line break. No session may write into vr-ide's state or config folder
+  (claude's account folders, the plugin snapshots under the state folder and the session's own
+  auto-clear hand-off file excepted). Shell commands that name vr-ide's state or config folder
+  are refused, reads included, since vr-ide cannot tell a read-only command reliably; the `Read`
+  tool may read those folders.
+- The grant needs claude 2.1.295 or later (its `onFailure: "block"` makes a failed hook refuse
+  the call); with an older claude, or one whose version vr-ide cannot read from claude's
+  `versions/` folder, sessions start without it and vr-ide says so once.
+- If the hook cannot read its input or the folder list, panics, or has not answered within 5
+  seconds, it refuses the call.
+- The native team leader never gets it: its allow list holds only the team tools.
+- `ai_edit_all_workspaces = false` in `settings.toml` turns all of this off for new sessions.
+- SSH workspace sessions are never changed.
+
 Codex sessions switch the same way, with `codex resume <conversation id>` (never `resume --last`),
 and Enter on an exited codex session or a restored tab resumes by that id too. Codex has no status
 line for vr-ide, so its id comes from codex's `notify` program: vr-ide starts codex with
@@ -939,8 +968,16 @@ with your terminal's own paste shortcut (bracketed paste is supported).
 vr-ide includes a dev team: Claude Code agents (leader, developer, reviewer, QC, monitor) that
 plan, build, review and test a feature in your project. Start it with **AI: Start Team** in the
 command palette, or with `/team` (`/team @account` to pick the account). It needs the `claude`
-tool. No Claude plugin is installed or needed: the team ships inside vr-ide and works on every
-vr-ide AI account. Local windows only; the native part is Linux only. In a project with a `.ai-dev-team/` folder vr-ide also runs
+tool. The team is the ai-dev-team Claude Code plugin: nothing is installed by you, vr-ide pulls it
+from its repository (settings `team.plugin_repo` and `team.plugin_branch`), checks it and gives each
+local `claude` session a read-only snapshot of it; a team run keeps the snapshot it started with,
+and a newer commit applies to the next run. Offline, sessions keep the last snapshot; before the
+first download an ordinary session starts without the plugin and the team does not start. A copy
+of the plugin installed in your Claude account is turned off in the sessions vr-ide starts (vr-ide's
+copy wins; the account's files are never changed). Sessions on an SSH server get no plugin. The
+team works on every vr-ide AI account. Local windows only; the native part is Linux only. The
+team's project state lives in `.ai-dev-team/`; a folder from an earlier vr-ide version is moved
+there once when the team starts. In a project with a `.ai-dev-team/` folder vr-ide also runs
 the team natively: the task board (JSON, rendered to markdown), scheduling, task worktrees and
 gated fast-forward merges, heavy-command slots shared with `run-heavy.sh`, headless workers, a
 team-wide account switch on a usage limit, and a Board tab and Agent tab (`Team: Show Board`,

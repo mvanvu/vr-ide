@@ -1157,3 +1157,11 @@ merged = "Monitor: đề xuất {id} đã vào {branch} của kho plugin ({commi
 reconcile_merged = "Monitor: MR-{mr} (đề xuất {id}) đã vào kho trước khi khởi động lại ({commit})"
 reconcile_aborted = "Monitor: MR-{mr} (đề xuất {id}) bị gián đoạn và đã được hoàn tác; đề xuất chờ duyệt lại"
 unsettled = "Monitor: chưa đối chiếu được MR-{mr} (đề xuất {id}) với kho plugin ({error}); sẽ kiểm tra lại ở lần khởi động sau"
+
+# P4-6: the workspace grant of local claude sessions (D137: this task's own block).
+[ai_roots]
+grant_failed = "claude: không cấp được quyền vào các thư mục của workspace cho phiên này; phiên sẽ hỏi trước khi đọc hoặc sửa tệp ở đó."
+sync_failed = "claude: không cập nhật được danh sách thư mục workspace cho một phiên đang chạy; các lệnh làm việc với tệp và lệnh shell của phiên đó bị từ chối cho tới khi phiên khởi động lại, việc vr-ide tự làm khi phiên rảnh."
+old_claude = "claude: các phiên AI khởi động mà không có quyền vào các thư mục workspace vì bản claude này cũ hơn {version} hoặc không rõ phiên bản; phiên sẽ hỏi trước khi đọc hoặc sửa tệp ở đó."
+restart_stuck = "{session} vẫn còn quyền vào một thư mục workspace đã bị gỡ (nó hiện việc mà vr-ide không biết đã xong chưa); hãy tự khởi động lại khi nó xong"
+restart_failed = "{session} không dừng; nó vẫn còn quyền vào một thư mục workspace đã bị gỡ (hãy tự khởi động lại)"

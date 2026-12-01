@@ -39,6 +39,10 @@ fn main() -> Result<()> {
     if let Some(state) = cli::ai_away_hook(&args) {
         std::process::exit(vr_ide::ai::away::run_hook(&state));
     }
+    // The workspace grant's PreToolUse hook (P4-6): the same place, nothing else is loaded.
+    if let Some(roots) = cli::ai_roots_hook(&args) {
+        std::process::exit(vr_ide::ai::roots::run_hook(&roots));
+    }
     // codex's notify program (SEC-32): the same place, the same rules.
     if let Some((report, payload)) = cli::ai_codex_notify(&args) {
         std::process::exit(vr_ide::ai::usage::run_codex_notify(&report, &payload));

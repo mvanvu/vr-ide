@@ -1161,3 +1161,11 @@ merged = "Monitor: proposal {id} landed on {branch} of the plugin repository ({c
 reconcile_merged = "Monitor: MR-{mr} (proposal {id}) had landed before the restart ({commit})"
 reconcile_aborted = "Monitor: MR-{mr} (proposal {id}) was interrupted and undone; the proposal waits for a new approval"
 unsettled = "Monitor: MR-{mr} (proposal {id}) could not be checked against the plugin repository ({error}); it is checked again at the next start"
+
+# P4-6: the workspace grant of local claude sessions (D137: this task's own block).
+[ai_roots]
+grant_failed = "claude: this session could not be given access to the workspace folders; it asks before reading or editing files there."
+sync_failed = "claude: the list of workspace folders could not be updated for a running session; its file and shell tools are refused until it restarts, which vr-ide does at its next idle point."
+old_claude = "claude: AI sessions start without access to the workspace folders because this claude is older than {version} or its version is unknown; they ask before reading or editing files there."
+restart_stuck = "{session} still has access to a removed workspace folder (it shows work vr-ide does not know is finished); restart it yourself when it is done"
+restart_failed = "{session} did not end; it still has access to a removed workspace folder (restart it yourself)"
