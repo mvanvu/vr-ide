@@ -26,7 +26,7 @@ use connect::{
     StartError,
 };
 use vr_remote::fs::RemoteFs;
-use vr_remote::remote::Remote;
+use vr_remote::remote::{LinkState, Remote};
 
 use crate::commands::terminal::{self, TermTab};
 use crate::folder_picker::{FolderPicker, PickFor, ReadResult, Reader};
@@ -163,14 +163,24 @@ pub fn start(app: &mut App, req: Request) -> bool {
     }
 }
 
-/// The validated target of the live SSH place on `target`, if the window has
-/// one. A disconnected place on it does not count: connecting it again is allowed.
+/// The validated target of the SSH place on `target` whose link can still serve, if the window
+/// has one. A disconnected place, or one whose link failed, closed or needs a login again, does
+/// not count: connecting the target again is allowed, so a dropped place is never a dead end
+/// (S10b adds reconnecting that place itself).
 fn live_place_of(app: &App, target: &str) -> Option<String> {
     app.places
         .all()
         .iter()
-        .find(|s| s.is_live() && s.target == target)
+        .find(|s| s.target == target && s.live().is_some_and(|l| link_serves(&l.remote.state())))
         .map(|s| s.target.clone())
+}
+
+/// Whether a link in `state` is up or may still come back by itself (the supervisor retries).
+fn link_serves(state: &LinkState) -> bool {
+    !matches!(
+        state,
+        LinkState::Failed(_) | LinkState::Closed | LinkState::LoginNeeded
+    )
 }
 
 /// One pass of the remote side, from `App::tick`: connection progress, link events.
@@ -769,14 +779,29 @@ fn add_place(app: &mut App, folders: Vec<PathBuf>) {
         login_tab,
         folders: folders.clone(),
     };
-    if app.add_ssh(new).is_some() {
-        app.remote_ui.record_recent(&h.target, folders);
-        return;
-    }
-    // Never reached with a server file system; ends like a refused place: the master closes.
+    let refused = match app.add_ssh(new) {
+        Ok(_) => {
+            app.remote_ui.record_recent(&h.target, folders);
+            return;
+        }
+        Err(refused) => *refused,
+    };
+    // Never reached with a server file system; ends the whole connection like a refused
+    // place: the login tab is closed and reaped, then on a worker the supervisor stops, the
+    // helper ends and the master closes.
+    app.remote_ui.login_tab = refused.login_tab;
+    close_login(app);
     let backend = Arc::clone(&app.remote_ui.backend);
     let link = h.link;
-    std::thread::spawn(move || backend.close(&link));
+    let sup = refused.life.and_then(|mut l| l.take_supervisor());
+    let remote = refused.remote;
+    std::thread::spawn(move || {
+        if let Some(sup) = sup {
+            sup.stop();
+        }
+        remote.shutdown(true);
+        backend.close(&link);
+    });
     let error = app.t("rconnect.err_place").to_string();
     let text = app.tf(
         "rconnect.open_failed",

@@ -607,7 +607,7 @@ pub fn attach_at(app: &mut App, place: PlaceId, rx: Receiver<SearchMsg>, cancel:
 /// The place a search starts on, decided by code (plan ssh-ws §1, USER-13): a folder
 /// scope's own place, else the active place. The old single-place remote window searches
 /// its own place whatever has the focus, as before (B5; S10a drops that branch).
-fn scope_place(app: &App) -> PlaceId {
+pub(crate) fn scope_place(app: &App) -> PlaceId {
     if app.is_remote() {
         return app.window_place();
     }

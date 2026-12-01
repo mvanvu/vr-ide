@@ -825,6 +825,67 @@ fn place_allows_follows_the_active_place() {
     assert!(!app.is_remote(), "the window itself stays local");
 }
 
+/// Explorer focus: the active place is the cursor row's section (plan ssh-ws §1 table). A row
+/// of `SSH: bob@devbox` makes the SSH place active: local-only refused, a new terminal and a
+/// project search start there, and `last` follows. A local row gives LOCAL back.
+#[test]
+fn place_explorer_cursor_row_decides_the_active_place() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "a\n").unwrap();
+    let (mut app, _) = test_app(dir.path());
+    app.explorer.visible = true;
+    crate::commands::explorer::ensure_loaded(&mut app);
+    let id = app.places.test_add("bob@devbox");
+    app.places
+        .ssh_mut(id)
+        .unwrap()
+        .ws
+        .add_checked(PathBuf::from("/nonexistent-s10a/home/bob/p"))
+        .unwrap();
+    crate::commands::explorer::sync_places(&mut app);
+    let row_of = |app: &App, place: PlaceId| {
+        app.explorer
+            .rows
+            .iter()
+            .position(|r| r.place == place && !r.header)
+            .unwrap_or_else(|| panic!("no row of {place:?}"))
+    };
+    app.focus = Focus::Explorer;
+
+    app.explorer.cursor = row_of(&app, id);
+    app.sync_mode();
+    assert_eq!(app.active_place(), id);
+    assert_eq!(
+        app.places.last, id,
+        "note_active_place follows the cursor row"
+    );
+    assert_eq!(crate::commands::terminal::new_tab_place(&app), id);
+    assert_eq!(crate::commands::search::scope_place(&app), id);
+    assert!(!app.place_allows(place_table::LOCAL_FOLDER));
+    assert!(notices(&app).contains(&refused("Opening a local folder")));
+    app.notices.clear();
+    // The section's header row is in the place too.
+    app.explorer.cursor = app
+        .explorer
+        .rows
+        .iter()
+        .position(|r| r.header && r.place == id)
+        .unwrap();
+    assert_eq!(app.active_place(), id);
+
+    app.explorer.cursor = row_of(&app, PlaceId::LOCAL);
+    app.sync_mode();
+    assert_eq!(app.active_place(), PlaceId::LOCAL);
+    assert_eq!(app.places.last, PlaceId::LOCAL);
+    assert_eq!(
+        crate::commands::terminal::new_tab_place(&app),
+        PlaceId::LOCAL
+    );
+    assert_eq!(crate::commands::search::scope_place(&app), PlaceId::LOCAL);
+    assert!(app.place_allows(place_table::LOCAL_FOLDER));
+    assert!(notices(&app).is_empty(), "{:?}", notices(&app));
+}
+
 /// SSH ids come from a counter and are never reused; only a reserved, free id goes in.
 #[test]
 fn places_ids_are_never_reused() {

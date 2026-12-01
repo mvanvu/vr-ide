@@ -15,6 +15,8 @@ use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use vr_remote::error::ConnectError;
+use vr_remote::remote::{FailReason, LinkState};
+use vr_remote::supervisor::{Attempt, Clock, Connector, Stop, Supervisor};
 
 use crate::app::App;
 use crate::commands::registry::CmdArgs;
@@ -239,6 +241,114 @@ fn same_target_twice_refused() {
     crate::commands::remote::slash(&mut w.app, "alice@h").unwrap();
     assert!(w.app.remote_ui.connect.is_some(), "another host connects");
     remote::shutdown(&mut w.app);
+}
+
+/// Every wait passes at once (the supervisor runs its whole retry ladder).
+struct NoWait;
+
+impl Clock for NoWait {
+    fn wait(&mut self, _: Duration, _: &Stop) {}
+}
+
+/// Every reconnect launch fails with an error worth retrying, so the supervisor gives up.
+struct NeverBack;
+
+impl Connector for NeverBack {
+    fn master_alive(&mut self) -> bool {
+        true
+    }
+    fn launch(&mut self, _: bool, _: &Stop) -> Attempt {
+        Attempt {
+            result: Err(ConnectError::HashMismatch),
+            installed: false,
+        }
+    }
+}
+
+/// The place of the first connect to `bob@h`, live, with its link's state.
+fn connected_place(w: &mut World) -> PlaceId {
+    crate::commands::remote::slash(&mut w.app, "bob@h").unwrap();
+    run_until(&mut w.app, "the picker", |a| a.folder_picker.is_some());
+    pick(&mut w.app, "/home/bob/proj");
+    run_until(&mut w.app, "the SSH place", |a| !a.places.all().is_empty());
+    w.app.places.all()[0].id()
+}
+
+fn link_state(app: &App, id: PlaceId) -> Option<LinkState> {
+    app.places
+        .ssh(id)
+        .and_then(|s| s.live())
+        .map(|l| l.remote.state())
+}
+
+/// A second connect to the target of a dropped place starts: the place's link `drop`s into a
+/// state it cannot serve from by itself, and `/remote bob@h` is not refused (review S10a: a
+/// dropped place never blocks its target). The place's events are drained meanwhile.
+fn second_connect_after(drop: impl FnOnce(&mut World, PlaceId), want: LinkState) {
+    let mut w = world(true, vec![Script::Ok, Script::Ok]);
+    let id = connected_place(&mut w);
+    drop(&mut w, id);
+    run_until(&mut w.app, "the dropped link", |a| {
+        link_state(a, id).as_ref() == Some(&want)
+    });
+    // The state is set before its event is sent: one more tick takes it too.
+    std::thread::sleep(Duration::from_millis(30));
+    w.app.tick(Instant::now());
+    let queued = w
+        .app
+        .places
+        .ssh(id)
+        .and_then(|s| s.live())
+        .and_then(|l| l.life.as_ref())
+        .map(|l| l.queued());
+    assert_eq!(
+        queued,
+        Some(0),
+        "the place's events are drained by the tick"
+    );
+    w.app.notices.clear();
+    let connects = w.fake.connects.lock().unwrap().len();
+    crate::commands::remote::slash(&mut w.app, "bob@h").unwrap();
+    assert!(
+        w.app.remote_ui.connect.is_some(),
+        "the second connect starts; notices {:?}",
+        notices(&w.app)
+    );
+    run_until(&mut w.app, "the second connect", |a| {
+        a.places.all().len() == 2 || a.folder_picker.is_some()
+    });
+    assert!(w.fake.connects.lock().unwrap().len() > connects);
+    remote::shutdown(&mut w.app);
+}
+
+#[test]
+fn a_closed_place_does_not_block_a_second_connect() {
+    second_connect_after(
+        |w, id| {
+            let remote = w.app.places.ssh(id).unwrap().live().unwrap().remote.clone();
+            remote.shutdown(false);
+        },
+        LinkState::Closed,
+    );
+}
+
+#[test]
+fn a_failed_place_does_not_block_a_second_connect() {
+    second_connect_after(
+        |w, id| {
+            let live = match &mut w.app.places.ssh_mut(id).unwrap().state {
+                crate::places::SshState::Live(l) => l,
+                _ => unreachable!("connected"),
+            };
+            let fs = live.server.clone().unwrap();
+            let sup = Supervisor::start(fs, Box::new(NeverBack), Box::new(NoWait));
+            live.life = Some(remote::lifecycle::life_with(&live.remote, Some(sup)));
+            for h in w.fake.handles.lock().unwrap().iter() {
+                h.kill();
+            }
+        },
+        LinkState::Failed(FailReason::GaveUp),
+    );
 }
 
 /// The "Open this folder" of the picker on `path` (the key path is covered by the picker's own

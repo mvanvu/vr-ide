@@ -307,42 +307,51 @@ impl App {
     /// `id` — (1) the place with its explorer section `SSH: <target>`, (2) the login tab kept
     /// out of view by the place, (3) its git and its link with the reconnect supervisor, and
     /// (5) its `SSH: <target>` server tab in the first folder, active. The local workspace,
-    /// its tabs and every other place are untouched. `None`: the server's file system was
-    /// refused as a place (nothing was added).
-    pub(crate) fn add_ssh(&mut self, new: NewSsh) -> Option<PlaceId> {
+    /// its tabs and every other place are untouched. `Err`: the server's file system was
+    /// refused as a place; nothing was added and the connection comes back whole, for the
+    /// caller to end (its login tab, helper, supervisor and master).
+    pub(crate) fn add_ssh(&mut self, new: NewSsh) -> Result<PlaceId, Box<NewSsh>> {
         let id = self.places.reserve_id();
-        let fs = PlaceFs::remote(id, Arc::new(new.server.clone()))?;
+        let Some(fs) = PlaceFs::remote(id, Arc::new(new.server.clone())) else {
+            return Err(Box::new(new));
+        };
         let info = new.remote.info();
         let (host, install_id) = (info.host.clone(), info.install_id);
-        let live = Live {
+        // The place goes in before it takes the connection, so a refusal hands it back.
+        let mut ws = SshWorkspace::new(
+            id,
+            new.target.clone(),
+            host,
+            install_id,
+            SshState::Disconnected { gave_up: false },
+        );
+        for folder in &new.folders {
+            // Compared as stored: a server path is never looked up on this disk.
+            let _ = ws.ws.add_checked(folder.clone());
+        }
+        let first = ws.ws.paths().into_iter().next();
+        let label = crate::commands::explorer::section_title(&ws.target);
+        if self.places.insert(ws).is_err() {
+            return Err(Box::new(new));
+        }
+        let Some(ws) = self.places.ssh_mut(id) else {
+            return Err(Box::new(new));
+        };
+        ws.state = SshState::Live(Box::new(Live {
             remote: new.remote,
             fs,
             server: Some(new.server),
             link: new.link,
             life: new.life,
-        };
-        let mut ws = SshWorkspace::new(
-            id,
-            new.target,
-            host,
-            install_id,
-            SshState::Live(Box::new(live)),
-        );
-        for folder in new.folders {
-            // Compared as stored: a server path is never looked up on this disk.
-            let _ = ws.ws.add_checked(folder);
-        }
+        }));
         ws.login_tab = new.login_tab;
-        let first = ws.ws.paths().into_iter().next();
-        let label = crate::commands::explorer::section_title(&ws.target);
-        self.places.insert(ws).ok()?;
         self.places.last = id;
         crate::commands::explorer::sync_places(self);
         crate::git::roots_changed(self);
         let dir = first.map(|p| vr_core::place::At::new(id, p));
         crate::commands::terminal::add_ssh_main_tab(self, id, dir, label);
         self.dirty = true;
-        Some(id)
+        Ok(id)
     }
 
     /// The old single-place remote window becomes SSH place `id`'s: [`App::become_remote`]
@@ -420,9 +429,13 @@ impl App {
                 .ai
                 .active_session()
                 .map(|s| crate::ai::session_place(self, s)),
-            // Every explorer row of the old single-place window is in its place (S3 adds a
-            // section per place).
-            Focus::Explorer => Some(self.window_place()),
+            // The cursor row's place: a row (or header) of an `SSH: <target>` section is that
+            // place's; a row of the window's own tree, or no row, is the window's (the old
+            // remote window's tree may not be re-listed yet, so its own place is asked for).
+            Focus::Explorer => Some(match self.explorer.cursor_place() {
+                p if p == self.explorer.place => self.window_place(),
+                p => p,
+            }),
             Focus::Editor | Focus::FindBar | Focus::Search | Focus::Palette => self.doc_place(),
         };
         found
