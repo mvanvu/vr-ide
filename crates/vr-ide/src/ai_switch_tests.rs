@@ -151,7 +151,7 @@ impl Env {
     /// Session `i`'s screen shows `want`, the loop's passes going on meanwhile: a prompt the
     /// loop types waits for a quiet second of the run's output as the loop's pass saw it, and a
     /// pass that saw the output late (a loaded machine) needs another second to go by. The
-    /// time moves on only while the screen stands still, so the run's own wait stays far off.
+    /// time moves on only while the screen stands still; a stuck run still fails at the deadline.
     fn until_screen(&mut self, i: usize, want: &str) -> String {
         let deadline = Instant::now() + WAIT;
         let mut last = String::new();
