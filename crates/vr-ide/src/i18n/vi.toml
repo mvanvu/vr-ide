@@ -1151,5 +1151,5 @@ restart_failed = "{session} không dừng; nó vẫn còn quyền vào một th�
 
 # S8a: AI sessions per place (D137: this task's own block).
 [ai_place]
-not_local = "AI: phiên của một workspace SSH chạy trên máy chủ của nó, không bao giờ chạy như một chương trình trên máy này"
+not_local = "phiên của một workspace SSH chạy trên máy chủ của nó, không bao giờ chạy như một chương trình trên máy này"
 add_folder_in_section = "AI: hãy thêm thư mục trên {target} từ mục SSH của nó trong explorer trước, rồi mở phiên ở đó"

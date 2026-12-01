@@ -1326,5 +1326,337 @@ fn remote_ai_team_refusal_is_translated() {
     assert!(vi.contains("Nhóm AI"), "{vi}");
 }
 
+// ---- QC S8a: argv/cwd/env logger helpers --------------------------------------------------------
+
+/// A fake claude that appends its argv, cwd and whole environment to `<bin>/claude.log`.
+fn qc_logger(bin: &Path) -> String {
+    format!(
+        "#!/bin/sh\n\
+{{ echo START; printf 'ARGV:%s|\\n' \"$*\"; printf 'PWD:%s|\\n' \"$PWD\"; env; echo END; }} >>\"{}/claude.log\"\n\
+echo 'FAKE ready'\n\
+while read -r l; do [ \"$l\" = bye ] && exit 3; echo \"got:$l\"; done\n",
+        bin.display()
+    )
+}
+
+struct QcBlock {
+    argv: String,
+    pwd: String,
+    env: Vec<String>,
+}
+
+fn qc_blocks(log: &Path) -> Vec<QcBlock> {
+    let text = std::fs::read_to_string(log).unwrap_or_default();
+    let mut out: Vec<QcBlock> = Vec::new();
+    let mut open = false;
+    for l in text.lines() {
+        if l == "START" {
+            out.push(QcBlock {
+                argv: String::new(),
+                pwd: String::new(),
+                env: Vec::new(),
+            });
+            open = true;
+        } else if l == "END" {
+            open = false;
+        } else if open {
+            let b = out.last_mut().unwrap();
+            if let Some(a) = l.strip_prefix("ARGV:") {
+                b.argv = a.trim_end_matches('|').to_string();
+            } else if let Some(p) = l.strip_prefix("PWD:") {
+                b.pwd = p.trim_end_matches('|').to_string();
+            } else if !l.starts_with("VR_R25_") {
+                b.env.push(l.to_string());
+            }
+        }
+    }
+    out
+}
+
+fn qc_starts(log: &Path) -> usize {
+    std::fs::read_to_string(log)
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| *l == "START")
+        .count()
+}
+
+fn qc_dirs() -> ChildDirs {
+    let dirs = child_dirs();
+    std::fs::write(dirs.bin.join("claude"), qc_logger(&dirs.bin)).unwrap();
+    dirs
+}
+
+/// QC S8a: the places flow (child process, fake agent, `strace` spy), the picker's folders and a
+/// disconnected place.
+mod qc_s8a {
+    use super::*;
+
+    const MARK_SSH: &str = "MARK-SSH-START";
+    const MARK_LOCAL: &str = "MARK-LOCAL-START";
+
+    fn mark(name: &str) {
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        let _ = std::fs::metadata(home.join(name));
+    }
+
+    /// A local window with a live SSH place. Under `strace`: no local state file is touched
+    /// while the SSH session starts; the local start after it does touch it. Without `strace`
+    /// on PATH the child runs unspied and only the spy assertions are skipped.
+    #[test]
+    fn remote_ai_qc_s8a_places_flow() {
+        let dirs = qc_dirs();
+        let have_strace =
+            crate::ssh::find_in_path(&std::env::var_os("PATH").unwrap_or_default(), "strace")
+                .is_some();
+        let trace = dirs.home.parent().unwrap().join("trace.log");
+        let spy = have_strace.then_some(trace.as_path());
+        let out = run_child("qc_s8a::remote_ai_qc_s8a_places_child", &dirs, spy);
+        assert!(out.contains("R25-CHILD-OK"), "{out}");
+        let blocks = qc_blocks(&dirs.bin.join("claude.log"));
+        assert_eq!(
+            blocks.len(),
+            4,
+            "SSH start, local start, SSH restart, local restart"
+        );
+        let root = dirs.root.display().to_string();
+        let state = dirs.state.display().to_string();
+        let local = dirs.home.join("lp").display().to_string();
+        for i in [0, 2] {
+            let b = &blocks[i];
+            println!("S8A|{i}|argv={}|pwd={}", b.argv, b.pwd);
+            assert_eq!(b.pwd, root, "the server's folder");
+            assert!(!b.argv.contains("--plugin-dir"), "{}", b.argv);
+            assert!(!b.argv.contains("--settings"), "{}", b.argv);
+            assert!(!b.argv.contains("--add-dir"), "{}", b.argv);
+            let bad: Vec<&String> = b
+                .env
+                .iter()
+                .filter(|l| {
+                    l.starts_with("CLAUDE_") || l.starts_with("CODEX_") || l.contains(&state)
+                })
+                .collect();
+            assert!(bad.is_empty(), "account env on a server session: {bad:?}");
+        }
+        assert_eq!(blocks[0].argv, "--base");
+        assert_eq!(blocks[2].argv, "--base --continue");
+        for i in [1, 3] {
+            let b = &blocks[i];
+            println!("S8A|{i}|argv={}|pwd={}", b.argv, b.pwd);
+            assert_eq!(b.pwd, local, "this machine's folder");
+            assert!(b.argv.contains("--plugin-dir"), "{}", b.argv);
+            assert!(b.argv.contains("--settings"), "{}", b.argv);
+            assert!(
+                b.env.iter().any(|l| l.starts_with("CLAUDE_CONFIG_DIR=")),
+                "the account env"
+            );
+        }
+        if !have_strace {
+            eprintln!("strace is not on PATH: the local-state spy assertions were skipped");
+            return;
+        }
+        // The spy: between the two marks (the SSH start) nothing of the local state.
+        let trace = std::fs::read_to_string(&trace).unwrap();
+        let lines: Vec<&str> = trace.lines().collect();
+        let at = |m: &str| lines.iter().position(|l| l.contains(m)).expect(m);
+        let (a, b) = (at(MARK_SSH), at(MARK_LOCAL));
+        assert!(a < b);
+        let claude_home = dirs.home.join(".claude").display().to_string();
+        let codex_home = dirs.home.join(".codex").display().to_string();
+        let hits = |range: &[&str]| -> Vec<String> {
+            range
+                .iter()
+                .filter(|l| {
+                    l.contains(&state)
+                        || l.contains(&claude_home)
+                        || l.contains(&codex_home)
+                        || l.contains(".roots")
+                        || l.contains("ai-usage")
+                })
+                .map(|l| l.to_string())
+                .collect()
+        };
+        // The window's own background (the plugin snapshot refresh the fixture started, the
+        // away poll) touches `team` and `ai-away`; a server session must add nothing else:
+        // no settings file, roots file, account or login folder, `.claude` or `.codex`.
+        let prefix = format!("{state}/");
+        let mut subs = std::collections::BTreeSet::new();
+        for l in &lines[a..b] {
+            for part in l.split('"').filter(|p| p.starts_with(&prefix)) {
+                let rest = &part[prefix.len()..];
+                subs.insert(rest.split('/').next().unwrap_or("").to_string());
+            }
+        }
+        println!(
+            "S8A|ssh window: {} lines; state subfolders seen: {subs:?}",
+            b - a
+        );
+        let ours = hits(&lines[a..b])
+            .into_iter()
+            .filter(|l| {
+                l.contains(".roots")
+                    || l.contains("ai-usage")
+                    || l.contains(&claude_home)
+                    || l.contains(&codex_home)
+                    || l.contains("ai-login")
+                    || l.contains("accounts")
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            ours.is_empty(),
+            "a server session touched local state:\n{}",
+            ours.join("\n")
+        );
+        subs.retain(|s| !s.is_empty() && s != "team" && s != "ai-away" && !s.starts_with(".tmp"));
+        assert!(
+            subs.is_empty(),
+            "unexpected state subfolders in the SSH window: {subs:?}"
+        );
+        let local_window = hits(&lines[b..]);
+        println!(
+            "S8A|local window: {} state hits (the spy works)",
+            local_window.len()
+        );
+        assert!(
+            local_window.iter().any(|l| l.contains("ai-usage")),
+            "the local start writes its settings/roots under the state folder"
+        );
+    }
+
+    #[test]
+    #[ignore = "child of remote_ai_qc_s8a_places_flow"]
+    fn remote_ai_qc_s8a_places_child() {
+        assert_fake_claude();
+        let server = child_env(ENV_ROOT);
+        let state = child_env(ENV_STATE);
+        let log = child_env(ENV_BIN).join("claude.log");
+        let local = PathBuf::from(std::env::var_os("HOME").unwrap()).join("lp");
+        std::fs::create_dir_all(&local).unwrap();
+        let (mut app, _s, id) = local_ai_app_with_place(&local, &[&server]);
+        app.ai.state_dir = Some(state.clone());
+        crate::ai::plugin_fixture::install(&mut app, &state);
+
+        // 1. an SSH document active: the session is the place's.
+        open_doc_in_place(&mut app, &server.join("a.txt"), id);
+        app.places.last = PlaceId::LOCAL;
+        mark(MARK_SSH);
+        crate::ai::open_tool(&mut app, "claude").unwrap();
+        settle(&mut app, "the server session", |a| a.ai.sessions.len() == 1);
+        wait_until("the SSH start", || qc_starts(&log) == 1);
+        wait_screen(&app, 0, "FAKE ready");
+        // Let the loop's background passes run while the spy watches the SSH-only window.
+        for _ in 0..5 {
+            crate::event_loop::background_pass(&mut app, Instant::now());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // 2. a LOCAL document active: the next session is local.
+        open_doc_in_place(&mut app, &local.join("b.txt"), PlaceId::LOCAL);
+        mark(MARK_LOCAL);
+        crate::ai::open_tool(&mut app, "claude @work").unwrap();
+        settle(&mut app, "the local session", |a| a.ai.sessions.len() == 2);
+        wait_until("the local start", || qc_starts(&log) == 2);
+        wait_screen(&app, 1, "FAKE ready");
+
+        // 3. switching the focus keeps each tab's place; each restarts in its own place.
+        for (i, want_place, n) in [(0, id, 3), (1, PlaceId::LOCAL, 4)] {
+            app.ai.active = 1 - i;
+            app.ai.active = i;
+            app.ai.visible = true;
+            app.focus = Focus::Ai;
+            assert_eq!(app.active_place(), want_place);
+            typ_line(&mut app, "bye");
+            wait_until("the exit", || !app.ai.sessions[i].running());
+            press(&mut app, KeyCode::Enter);
+            settle(&mut app, "the restart", |_| qc_starts(&log) == n);
+            wait_screen(&app, i, "FAKE ready");
+            assert_eq!(app.ai.sessions[i].tab.place(), want_place);
+        }
+        assert_eq!(app.ai.sessions[0].tab.place(), id);
+        assert_eq!(app.ai.sessions[1].tab.place(), PlaceId::LOCAL);
+        crate::ai::shutdown(&mut app);
+        println!("R25-CHILD-OK");
+    }
+
+    /// Decoys. The same folder `shared` is a root locally and on the server; each place also has
+    /// a root of its own. The picker of the SSH place lists the server's roots only, the local
+    /// picker the local ones only, whatever focus moves in between.
+    #[test]
+    fn remote_ai_qc_s8a_picker_lists_server_folders_only() {
+        let (_l, shared) = project();
+        let (_a, local_only) = project();
+        let (_b, server_only) = project();
+        let (mut app, _s, id) = local_ai_app_with_place(&shared, &[&shared, &server_only]);
+        app.workspace.add_checked(local_only.clone()).unwrap();
+        // Never a real claude: the local command is /bin/sh, nothing is started here.
+        app.settings.ai_tools[0].command = "/bin/sh".into();
+        app.ai
+            .remote_tools
+            .insert(id, rai::Lookup::fixed(true, false));
+        open_doc_in_place(&mut app, &server_only.join("a.txt"), id);
+        app.run_command("ai.toggle", crate::commands::CmdArgs::None);
+        // The focus moves to a local document before the choice: the picker stays the place's.
+        open_doc_in_place(&mut app, &local_only.join("b.txt"), PlaceId::LOCAL);
+        app.places.last = PlaceId::LOCAL;
+        app.focus = Focus::Ai;
+        press(&mut app, KeyCode::Enter);
+        let p = app.ai.picker.as_ref().expect("the picker");
+        assert_eq!(p.place, id);
+        let step = p.folders.as_ref().expect("the folder step");
+        let paths: Vec<&PathBuf> = step.roots.iter().map(|(_, p)| p).collect();
+        assert_eq!(paths, [&shared, &server_only], "the server's folders");
+        assert!(!paths.contains(&&local_only), "a decoy of this machine");
+        let text =
+            crate::terminal_tests::frame_text(&crate::terminal_tests::draw(&mut app, 120, 40));
+        assert!(!text.contains(&local_only.display().to_string()), "{text}");
+        assert!(app.ai.sessions.is_empty(), "nothing started");
+        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::Esc);
+
+        // The local picker: this machine's roots only.
+        open_doc_in_place(&mut app, &local_only.join("b.txt"), PlaceId::LOCAL);
+        app.run_command("ai.toggle", crate::commands::CmdArgs::None);
+        let p = app.ai.picker.as_ref().expect("the picker");
+        assert_eq!(p.place, PlaceId::LOCAL);
+        press(&mut app, KeyCode::Enter);
+        let p = app.ai.picker.as_ref().expect("the picker");
+        let step = p.folders.as_ref().expect("the folder step");
+        let paths: Vec<&PathBuf> = step.roots.iter().map(|(_, p)| p).collect();
+        assert_eq!(paths, [&shared, &local_only], "this machine's folders");
+        assert!(!paths.contains(&&server_only), "a decoy of the server");
+    }
+
+    /// A disconnected SSH place: one notice, nothing started (the local command is a path that
+    /// does not exist, so a wrong local start would show as a session or a process).
+    #[test]
+    fn remote_ai_qc_s8a_disconnected_place_one_notice_starts_nothing() {
+        let (_l, local) = project();
+        let (_d, server) = project();
+        let (mut app, s, id) = local_ai_app_with_place(&local, &[&server]);
+        app.settings.ai_tools[0].command = "/nonexistent/claude".into();
+        s.handle.kill();
+        wait_until("the link down", || s.remote.state() != LinkState::Connected);
+        app.ai
+            .remote_tools
+            .insert(id, rai::Lookup::fixed(true, false));
+        open_doc_in_place(&mut app, &server.join("a.txt"), id);
+        let want = format!("not connected to {PLACE_TARGET}");
+        let e = crate::ai::open_tool(&mut app, "claude").unwrap_err();
+        assert!(e.contains(&want), "{e}");
+        assert!(app.ai.sessions.is_empty(), "nothing started");
+        assert_eq!(
+            count(&app, &want),
+            0,
+            "the refusal is returned once, not also pushed"
+        );
+        // The picker path and a restart on an ended session of the place: one notice each.
+        fake_session_on(&mut app, &server, TermStatus::ConnectionLost, id);
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(count(&app, &want), 1, "{}", notices(&app));
+        assert_eq!(app.ai.sessions.len(), 1);
+        assert!(!app.ai.sessions[0].running());
+        assert_eq!(app.ai.sessions[0].tab.status(), TermStatus::ConnectionLost);
+    }
+}
+
 #[path = "remote_ai_install_tests.rs"]
 mod installs;
