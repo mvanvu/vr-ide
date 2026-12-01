@@ -51,6 +51,7 @@ use crate::commands::file::CANCEL;
 use crate::commands::registry::{CmdArgs, CmdResult, CommandSpec};
 use crate::commands::terminal::{self as term, Selection, TermTab};
 use crate::event_loop::chord_from_key;
+use crate::places::PlaceId;
 use crate::ui::dialog::{ConfirmDialog, DialogWidget};
 use picker::Picker;
 use spawn::StartMode;
@@ -383,8 +384,8 @@ pub struct AiPanel {
     /// and kept in the session file meanwhile ([`restore::capture_view`]). Dropped when the
     /// user moves the panel or the focus first.
     pub(crate) restore_view: Option<restore::HeldView>,
-    /// The server's AI tools as last asked (an SSH workspace, R25).
-    pub(crate) remote_tools: remote::Lookup,
+    /// Each SSH place's server AI tools as last asked (R25; one lookup per place, S8a).
+    pub(crate) remote_tools: std::collections::BTreeMap<PlaceId, remote::Lookup>,
     /// Hand-off files of the claude runs and each tab's auto-clear state (HU-0).
     pub(crate) auto_clear: auto_clear::Book,
     /// The ai-dev-team source of this window and its timer (P4-2a).
@@ -655,14 +656,15 @@ pub fn reveal(app: &mut App) {
         }
     }
     if app.ai.sessions.is_empty() && app.ai.picker.is_none() {
-        if app.is_remote() {
-            remote::ask(app);
+        let place = new_place(app);
+        if !place.is_local() {
+            remote::ask(app, place);
         }
-        let folder = start_folder(app);
-        app.ai.picker = Some(Picker::build(app, folder, None, None));
+        let folder = start_at(app, place);
+        app.ai.picker = Some(Picker::build_in(app, place, folder, None, None, false));
         app.ai.active = 0;
-        if app.is_remote() {
-            remote::notice_missing(app);
+        if !place.is_local() {
+            remote::notice_missing(app, place);
         }
     }
     app.ai.active = app.ai.active.min(app.ai.tab_count().saturating_sub(1));
@@ -689,24 +691,82 @@ pub fn hide(app: &mut App) {
     app.dirty = true;
 }
 
+// ---- places (plan ssh-ws §1, S8a) ------------------------------------------------------------
+//
+// Code decides where a session runs (USER-13): a new one on the place commands act on when it
+// is asked for ([`new_place`]), kept by the picker that asks; from then on its tab's place
+// ([`session_place`]). A session of an SSH place runs on that server with no local account,
+// plugin snapshot or workspace grant; LOCAL ones start as before. Until S10a the old remote
+// window's LOCAL means that window's place ([`term::start_place`], B5).
+
+/// The place a new session starts on: the place commands act on now ([`App::active_place`]:
+/// the active document's, tab's or session's, else the place last active).
+pub(crate) fn new_place(app: &App) -> PlaceId {
+    term::start_place(app, app.active_place())
+}
+
+/// The place session `s` runs on: its tab's, fixed when its program started.
+pub(crate) fn session_place(app: &App, s: &AiSession) -> PlaceId {
+    term::start_place(app, s.tab.place())
+}
+
+/// The place of session `i` (LOCAL when there is none).
+fn place_of(app: &App, i: usize) -> PlaceId {
+    app.ai
+        .sessions
+        .get(i)
+        .map_or(PlaceId::LOCAL, |s| session_place(app, s))
+}
+
+/// The folders of `place` a session may start in: LOCAL's (and, until S10a, the old remote
+/// window's) are `App.workspace`; another SSH place's its own; `None` for a place not in the
+/// window.
+pub(crate) fn place_ws(app: &App, place: PlaceId) -> Option<&crate::workspace::Workspace> {
+    let place = term::start_place(app, place);
+    if place.is_local() || place == app.window_place() {
+        return Some(&app.workspace);
+    }
+    app.places.ssh(place).map(|s| &s.ws)
+}
+
 /// The folder a new session starts in: the active file's workspace folder (D7), canonical.
-/// In an SSH workspace a server folder, never looked up on this disk (SEC-R8): the active
-/// file's root, else the first root (empty without one: the picker then asks).
+/// Kept for the callers that start on the window's own place (team starts, LOCAL only).
 pub(crate) fn start_folder(app: &App) -> PathBuf {
-    if app.is_remote() {
+    start_at(app, PlaceId::LOCAL)
+}
+
+/// The folder a new session of `place` starts in. LOCAL: the active file's workspace folder
+/// (D7), canonical. An SSH place: a folder of that place only, never looked up on this disk
+/// (SEC-R8, SEC-S6): the active file's root when the file is on that place, else its first
+/// root (empty without one: the picker then asks).
+pub(crate) fn start_at(app: &App, place: PlaceId) -> PathBuf {
+    let place = term::start_place(app, place);
+    if place.is_local() {
+        let dir = term::new_tab_dir(app);
+        // place: guarded (LOCAL after `start_place`: a remote window maps LOCAL to its place)
+        return dir.canonicalize().unwrap_or(dir);
+    }
+    if place == app.window_place() {
         return app
             .active_root()
             .or_else(|| app.workspace.roots().first())
             .map(|r| r.path.clone())
             .unwrap_or_default();
     }
-    let dir = term::new_tab_dir(app);
-    // place: guarded (a remote window returned above)
-    dir.canonicalize().unwrap_or(dir)
+    term::server_root(app, place)
+        .map(|r| r.path.clone())
+        .unwrap_or_default()
 }
 
-/// The picker in its own tab (or the open one again), preselecting the active session's tool.
+/// The picker in its own tab (or the open one again), preselecting the active session's tool,
+/// on the place a new session starts on now ([`new_place`]).
 pub fn open_picker(app: &mut App) {
+    let place = new_place(app);
+    open_picker_in(app, place);
+}
+
+/// [`open_picker`] for sessions of `place`.
+fn open_picker_in(app: &mut App, place: PlaceId) {
     // A new intent: a session still waiting for an added folder no longer starts.
     app.ai.pending_add = None;
     let prefer = app
@@ -717,21 +777,23 @@ pub fn open_picker(app: &mut App) {
         Some(p) => p.back,
         None => (!app.ai.sessions.is_empty()).then_some(app.ai.active),
     };
-    if app.is_remote() {
-        remote::ask(app);
+    if !place.is_local() {
+        remote::ask(app, place);
     }
-    let folder = start_folder(app);
-    let picker = Picker::build(
+    let folder = start_at(app, place);
+    let picker = Picker::build_in(
         app,
+        place,
         folder,
         prefer.as_ref().map(|(t, a)| (t.as_str(), a.as_deref())),
         back,
+        false,
     );
     app.ai.picker = Some(picker);
     app.ai.active = app.ai.sessions.len();
     reveal(app);
-    if app.is_remote() {
-        remote::notice_missing(app);
+    if !place.is_local() {
+        remote::notice_missing(app, place);
     }
 }
 
@@ -831,16 +893,17 @@ pub fn open_tool(app: &mut App, arg: &str) -> Result<(), String> {
     if words.next().is_some() {
         return Err("/ai takes <tool> [@account]".into());
     }
-    // An SSH workspace runs the server's tool on the server's own login: no local account is
+    // An SSH place runs the server's tool on the server's own login: no local account is
     // named or read (D36 Q4, SEC-R19).
-    if app.is_remote() {
+    let place = new_place(app);
+    if !place.is_local() {
         if account.is_some() {
             return Err(crate::place::not_available(
                 app.lang(),
                 "AI accounts, usage and switching",
             ));
         }
-        return remote::open_tool(app, name);
+        return remote::open_tool(app, place, name);
     }
     let account = match account {
         None => None,
@@ -872,18 +935,19 @@ pub fn open_tool(app: &mut App, arg: &str) -> Result<(), String> {
             return Err(format!("/ai: account {a} not found for {}", tool.name));
         }
     }
-    let folder = start_folder(app);
+    let folder = start_at(app, place);
     // Two or more workspace folders, or none: the picker asks for the folder (AC-5).
-    if picker::asks_folder(app) {
-        open_picker(app);
-        let mut step = picker::FolderStep::build(app, &tool.name, account.as_deref(), &folder);
+    if picker::asks_folder_in(app, place) {
+        open_picker_in(app, place);
+        let mut step =
+            picker::FolderStep::build_in(app, place, &tool.name, account.as_deref(), &folder);
         step.new_only = true;
         if let Some(p) = &mut app.ai.picker {
             p.folders = Some(step);
         }
         return Ok(());
     }
-    open_new(app, &tool, account, StartMode::New, &folder)
+    open_new_in(app, place, &tool, account, StartMode::New, &folder)
 }
 
 /// A new tab of `tool` in place of the picker, made active. A local claude tab is started once
@@ -896,7 +960,21 @@ pub(crate) fn open_new(
     mode: StartMode,
     root: &Path,
 ) -> Result<(), String> {
-    if team_start::needs_check(app, &tool.name, false) {
+    open_new_in(app, PlaceId::LOCAL, tool, account, mode, root)
+}
+
+/// [`open_new`] on `place`: a session of an SSH place starts on its server at once, with no
+/// snapshot check (AC-T11: the snapshot is a local path).
+pub(crate) fn open_new_in(
+    app: &mut App,
+    place: PlaceId,
+    tool: &AiTool,
+    account: Option<String>,
+    mode: StartMode,
+    root: &Path,
+) -> Result<(), String> {
+    let place = term::start_place(app, place);
+    if place.is_local() && team_start::needs_check(app, &tool.name, false) {
         let then = team_start::Then::New {
             tool: tool.name.clone(),
             account,
@@ -906,7 +984,16 @@ pub(crate) fn open_new(
         };
         return team_start::check(app, then);
     }
-    spawn_session(app, tool, account, mode, root, None)?;
+    spawn_kind_in(
+        app,
+        place,
+        tool,
+        account,
+        spawn::Start::Mode(mode),
+        root,
+        None,
+        spawn::Kind::Ordinary,
+    )?;
     app.ai.picker = None;
     app.ai.active = app.ai.sessions.len() - 1;
     reveal(app);
@@ -966,7 +1053,9 @@ fn find_tool(app: &App, name: &str) -> Result<AiTool, String> {
 /// Starts `tool` as a new session in `root` (canonical) and adds it after the others; the
 /// caller decides what becomes active. SEC-8: the program and its arguments come from
 /// `ai_tools` only, found in the absolute `PATH` entries, started without a shell; its
-/// environment loses `VR_IDE_*` and the relative `PATH` entries.
+/// environment loses `VR_IDE_*` and the relative `PATH` entries. Tests only: every start of the
+/// app goes through [`spawn_kind_in`] with the place it was decided for (S8a).
+#[cfg(test)]
 pub(crate) fn spawn_session(
     app: &mut App,
     tool: &AiTool,
@@ -975,23 +1064,13 @@ pub(crate) fn spawn_session(
     root: &Path,
     name: Option<String>,
 ) -> Result<(), String> {
-    spawn_started(app, tool, account, spawn::Start::Mode(mode), root, name)
-}
-
-/// [`spawn_session`] for any start: a picker mode, or one known conversation (a restored tab
-/// whose id the session file kept, SEC-31).
-pub(crate) fn spawn_started(
-    app: &mut App,
-    tool: &AiTool,
-    account: Option<String>,
-    start: spawn::Start<'_>,
-    root: &Path,
-    name: Option<String>,
-) -> Result<(), String> {
+    let start = spawn::Start::Mode(mode);
     spawn_kind(app, tool, account, start, root, name, spawn::Kind::Ordinary)
 }
 
-/// [`spawn_started`] for a session of `kind` (a team session: "AI: Start Team").
+/// A session of `kind` (a team session: "AI: Start Team") on the window's own place, for any
+/// start: a picker mode, or one known conversation (a restored tab whose id the session file
+/// kept, SEC-31).
 pub(crate) fn spawn_kind(
     app: &mut App,
     tool: &AiTool,
@@ -1001,11 +1080,36 @@ pub(crate) fn spawn_kind(
     name: Option<String>,
     kind: spawn::Kind<'_>,
 ) -> Result<(), String> {
-    // An SSH workspace starts the agent on the server and touches no local account, history,
-    // usage or change data (R25).
-    if app.is_remote() {
+    spawn_kind_in(app, PlaceId::LOCAL, tool, account, start, root, name, kind)
+}
+
+/// [`spawn_kind`] on `place` (`root` is a folder of that place).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spawn_kind_in(
+    app: &mut App,
+    place: PlaceId,
+    tool: &AiTool,
+    account: Option<String>,
+    start: spawn::Start<'_>,
+    root: &Path,
+    name: Option<String>,
+    kind: spawn::Kind<'_>,
+) -> Result<(), String> {
+    // A session of an SSH place starts the agent on that server and touches no local account,
+    // history, usage, change data, plugin snapshot or workspace grant (R25, AC-T11, D131).
+    let place = term::start_place(app, place);
+    if !place.is_local() {
         let team = matches!(kind, spawn::Kind::Team { .. });
-        return remote::spawn(app, tool, account.as_deref(), start, root, name, team);
+        return remote::spawn(
+            app,
+            place,
+            tool,
+            account.as_deref(),
+            start,
+            root,
+            name,
+            team,
+        );
     }
     let mode = start.mode();
     // Before the hold: a first migration needs the account to itself (SEC-20).
@@ -1021,7 +1125,7 @@ pub(crate) fn spawn_kind(
     // The tracker's start time must precede the program's first write (SEC-9).
     let tracker = review::start(app, root);
     let (tab_term, program, output, usage_files, grant) =
-        start_program(app, tool, account.as_deref(), start, root, kind)?;
+        start_program(app, place, tool, account.as_deref(), start, root, kind)?;
     let mut session = AiSession::new(
         TermTab::new(tab_term, program, output),
         &tool.name,
@@ -1087,14 +1191,21 @@ pub(crate) type Started = (
     Option<team_start::Grant>,
 );
 
+/// Starts `tool` as a program on this machine for a session of `place`, which must be LOCAL
+/// (SEC-S6, AC-T11): a session of an SSH place starts on its server ([`remote::spawn`]), so
+/// this refuses before anything local is read, built or run (no account, snapshot or grant).
 fn start_program(
     app: &mut App,
+    place: PlaceId,
     tool: &AiTool,
     account: Option<&str>,
     start: spawn::Start<'_>,
     root: &Path,
     kind: spawn::Kind<'_>,
 ) -> Result<Started, String> {
+    if !term::start_place(app, place).is_local() {
+        return Err(app.t("ai_place.not_local").to_string());
+    }
     start_run(app, tool, account, start, root, kind, true)
 }
 
@@ -1120,12 +1231,6 @@ fn start_run(
         }
     };
     let mut args: Vec<OsString> = words.into_iter().map(OsString::from).collect();
-    // AC-T11: the snapshot is a local path; a window on a server never passes it.
-    let kind = if app.is_remote() {
-        kind.without_plugin()
-    } else {
-        kind
-    };
     // SEC-T8, SEC-T10..12: `--plugin-dir <snapshot>` for a local claude session with one, and
     // the first prompt of a new team conversation only.
     spawn::kind_args(&tool.name, kind, start, &mut args);
@@ -1404,6 +1509,8 @@ fn picker_enter(app: &mut App) {
     }
     // The team picker lists only claude and always starts a new conversation (SEC-T11).
     let team = p.team;
+    // The place the picker was opened for: the session starts there, wherever the focus went.
+    let place = p.place;
     let (tool, account, mode) = if let Some(s) = &p.second {
         (s.tool.clone(), s.account.clone(), s.modes[s.selected])
     } else if let Some(f) = &p.folders {
@@ -1423,9 +1530,10 @@ fn picker_enter(app: &mut App) {
         };
         let (tool, account) = (tool.to_string(), account.map(str::to_string));
         // Two or more workspace folders, or none: the folder comes next (AC-5, D3).
-        if picker::asks_folder(app) {
-            let start = start_folder(app);
-            let mut step = picker::FolderStep::build(app, &tool, account.as_deref(), &start);
+        if picker::asks_folder_in(app, place) {
+            let start = start_at(app, place);
+            let mut step =
+                picker::FolderStep::build_in(app, place, &tool, account.as_deref(), &start);
             step.new_only = team;
             if let Some(p) = &mut app.ai.picker {
                 p.folders = Some(step);
@@ -1445,7 +1553,8 @@ fn picker_enter(app: &mut App) {
         team_start::launch(app, account, folder);
         return;
     }
-    let started = find_tool(app, &tool).and_then(|t| open_new(app, &t, account, mode, &folder));
+    let started =
+        find_tool(app, &tool).and_then(|t| open_new_in(app, place, &t, account, mode, &folder));
     if let Err(e) = started {
         app.error(format!("AI: {e}"));
     }
@@ -1457,8 +1566,9 @@ fn open_second(app: &mut App, tool: &str, account: &Option<String>) -> bool {
     let Ok(t) = find_tool(app, tool) else {
         return false;
     };
+    let place = app.ai.picker.as_ref().map_or(PlaceId::LOCAL, |p| p.place);
     // A server start offers New and Continue last only (R25).
-    let modes = if app.is_remote() {
+    let modes = if !term::start_place(app, place).is_local() {
         spawn::remote_modes(&t)
     } else {
         spawn::modes(&t)
@@ -1483,10 +1593,19 @@ fn open_second(app: &mut App, tool: &str, account: &Option<String>) -> bool {
 pub(crate) fn add_folder(app: &mut App, tool: String, account: Option<String>) {
     app.ai.pending_add = None;
     let why = crate::folder_picker::PickFor::AiAddFolder { tool, account };
+    let place = app.ai.picker.as_ref().map_or(PlaceId::LOCAL, |p| p.place);
+    let place = term::start_place(app, place);
     // A remote window adds a server folder: the picker lists the server, never this disk
     // (AC-R5, SEC-R8).
-    if app.is_remote() {
+    if !place.is_local() && place == app.window_place() {
         crate::commands::workspace::server_picker(app, why);
+        return;
+    }
+    // Another SSH place's folders are added from its own section (S10a gives it the server
+    // picker): never this disk's picker for a server session (SEC-S1).
+    if !place.is_local() {
+        let target = remote::host(app, place);
+        app.warn(app.tf("ai_place.add_folder_in_section", &[("target", &target)]));
         return;
     }
     app.open_folder_picker("Add Folder", why);
@@ -1585,8 +1704,10 @@ fn refresh_folder_step(app: &mut App) {
         return;
     };
     let keep = old.folder().cloned();
-    let mut step = picker::FolderStep::build(
+    let place = app.ai.picker.as_ref().map_or(PlaceId::LOCAL, |p| p.place);
+    let mut step = picker::FolderStep::build_in(
         app,
+        place,
         &old.tool,
         old.account.as_deref(),
         keep.as_deref().unwrap_or(Path::new("")),
@@ -1633,8 +1754,9 @@ fn restart(app: &mut App) {
         return;
     }
     let (team, serial, tool) = (s.team, s.serial, s.tool.clone());
-    // An SSH workspace has no snapshot: its tabs start again as plain sessions on the server.
-    if !team_start::needs_check(app, &tool, team) {
+    // A session of an SSH place has no snapshot (AC-T11): it starts again as a plain session
+    // on its server, with no check.
+    if !place_of(app, i).is_local() || !team_start::needs_check(app, &tool, team) {
         restart_in(app, i, spawn::Kind::Ordinary);
         return;
     }
@@ -1675,8 +1797,9 @@ pub(crate) fn restart_checked(
 
 /// [`restart`] of session `i` as `kind`.
 pub(crate) fn restart_in(app: &mut App, i: usize, kind: spawn::Kind<'_>) {
-    // An SSH workspace starts it again on the server (AC-R15).
-    if app.is_remote() {
+    // A session of an SSH place starts again on its server (AC-R15).
+    let place = place_of(app, i);
+    if !place.is_local() {
         if app.ai.sessions.get(i).is_some_and(|s| !s.running()) {
             remote::restart(app, i);
         }
@@ -1728,7 +1851,7 @@ pub(crate) fn restart_in(app: &mut App, i: usize, kind: spawn::Kind<'_>) {
             && (fresh || spawn::new_without_id(&tool, with_accounts));
         // A team tab: `--plugin-dir` on every start, the first prompt only on a new
         // conversation (fresh, or no usable id) (SEC-T8, SEC-T11).
-        start_program(app, &tool, account.as_deref(), start, &root, kind).map(|r| {
+        start_program(app, place, &tool, account.as_deref(), start, &root, kind).map(|r| {
             let by_id = matches!(start, spawn::Start::Id(_));
             (r, start.mode(), by_id, unknown)
         })
@@ -2028,7 +2151,8 @@ fn account_busy(app: &App, name: &str) -> Option<String> {
 /// config (the single row of a tool without accounts) stays.
 fn ask_remove_picked(app: &mut App) {
     // The server's own login: no local account is listed or removed there (D36 Q4).
-    if app.is_remote() {
+    let place = app.ai.picker.as_ref().map_or(PlaceId::LOCAL, |p| p.place);
+    if !term::start_place(app, place).is_local() {
         app.warn(crate::place::not_available(
             app.lang(),
             "AI accounts, usage and switching",

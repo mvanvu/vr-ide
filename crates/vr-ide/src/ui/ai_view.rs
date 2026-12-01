@@ -234,7 +234,7 @@ pub(crate) fn exited_lines(app: &App, s: &ai::AiSession, width: u16) -> Vec<Stri
             .map(|t| {
                 // The server runs its own `claude` / `codex`: a local command path means
                 // nothing there and is not shown.
-                if app.is_remote() {
+                if !ai::session_place(app, s).is_local() {
                     let server = vr_config::AiTool {
                         command: t.name.clone(),
                         ..t.clone()
@@ -702,14 +702,17 @@ fn render_picker(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) {
         // The team picker says what Enter starts (T4a): only claude is listed.
         if pk.folders.is_some() {
             (app.t("team.picker_folder"), String::new())
-        } else if picker::asks_folder(app) {
+        } else if picker::asks_folder_in(app, pk.place) {
             (app.t("team.picker_title"), String::new())
         } else {
-            (app.t("team.picker_in"), folder_text(app, &pk.folder))
+            (
+                app.t("team.picker_in"),
+                folder_text(app, pk.place, &pk.folder),
+            )
         }
     } else if pk.folders.is_some() && pk.second.is_none() {
         ("Choose a folder", String::new())
-    } else if picker::asks_folder(app) && pk.second.is_none() {
+    } else if picker::asks_folder_in(app, pk.place) && pk.second.is_none() {
         let lead = if empty && pk.back.is_none() {
             "Start an AI session"
         } else {
@@ -723,7 +726,7 @@ fn render_picker(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) {
         );
         ("Start in ", crate::ui::safe_text::sanitize(&name))
     } else {
-        ("New session in ", folder_text(app, &pk.folder))
+        ("New session in ", folder_text(app, pk.place, &pk.folder))
     };
     // One free cell on the right; a long path is left-shortened so the folder name stays.
     let room = w.saturating_sub(2 + width_of(lead));
@@ -790,7 +793,8 @@ fn render_picker(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) {
             let left = format!("   {}", crate::ui::safe_text::sanitize(name));
             // The path gives way first; what is left of it keeps its tail.
             let room = w.saturating_sub(width_of(&left) + 3);
-            let right = crate::ui::status_bar::shorten_left(&folder_text(app, path), room);
+            let right =
+                crate::ui::status_bar::shorten_left(&folder_text(app, pk.place, path), room);
             row_line(buf, y, &left, &right, Style::default(), i == step.selected);
             y += 1;
         }
@@ -857,7 +861,7 @@ fn render_picker(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) {
         }
         y += u16::from(!pk.rows.is_empty());
         let mut notes = Vec::new();
-        if app.is_remote() {
+        if !pk.place.is_local() {
             notes = remote_notes(app, pk);
         } else if pk.rows.is_empty() {
             notes.push(format!(
@@ -923,11 +927,17 @@ fn render_picker(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) {
     }
 }
 
-/// A folder as the panel shows it: `~/…` under the home of the machine it is on. A server
-/// folder (SSH workspace) is shortened by the server's home, never by this machine's.
-fn folder_text(app: &App, path: &std::path::Path) -> String {
-    let Some(r) = app.remote() else {
+/// A folder of `place` as the panel shows it: `~/…` under the home of the machine it is on. A
+/// server folder (SSH place) is shortened by that server's home, never by this machine's, nor
+/// by another server's; without the server's home it is shown whole.
+fn folder_text(app: &App, place: crate::places::PlaceId, path: &std::path::Path) -> String {
+    let place = crate::commands::terminal::start_place(app, place);
+    if place.is_local() {
         return crate::git::home_relative(path);
+    }
+    let live = app.places.ssh(place).and_then(|s| s.live());
+    let Some(r) = live.map(|l| &l.remote) else {
+        return crate::ui::safe_text::sanitize(&path.display().to_string());
     };
     let home = &r.info().home;
     let shown = match path.strip_prefix(home) {
@@ -942,8 +952,8 @@ fn folder_text(app: &App, path: &std::path::Path) -> String {
 /// failed, the tools the server lacks (naming the host) or cannot run, and that accounts,
 /// usage, history and change review are not available there.
 fn remote_notes(app: &App, pk: &picker::Picker) -> Vec<String> {
-    let host = ai::remote::host(app);
-    let lookup = &app.ai.remote_tools;
+    let host = ai::remote::host(app, pk.place);
+    let lookup = ai::remote::lookup(app, pk.place);
     let mut notes = Vec::new();
     if let Some(why) = lookup.failure() {
         notes.push(app.tf(
@@ -1005,7 +1015,7 @@ pub fn render_status(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) {
             };
             (
                 format!("{}{state}", p.label(p.active)),
-                folder_text(app, &s.root),
+                folder_text(app, ai::session_place(app, s), &s.root),
             )
         }
         None => {
@@ -1014,9 +1024,9 @@ pub fn render_status(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) {
                 .picker
                 .as_ref()
                 .and_then(|k| match &k.folders {
-                    Some(f) => f.folder().map(|r| folder_text(app, r)),
-                    None if k.second.is_none() && picker::asks_folder(app) => None,
-                    None => Some(folder_text(app, &k.folder)),
+                    Some(f) => f.folder().map(|r| folder_text(app, k.place, r)),
+                    None if k.second.is_none() && picker::asks_folder_in(app, k.place) => None,
+                    None => Some(folder_text(app, k.place, &k.folder)),
                 })
                 .unwrap_or_default();
             let adding = p.picker.as_ref().is_some_and(|k| k.adding.is_some());

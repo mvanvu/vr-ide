@@ -174,18 +174,14 @@ impl Default for Places {
     }
 }
 
-/// The highest id [`Places::reserve_id`] hands out: ids above it are vr-ide's own markers
-/// (`commands::terminal::UNNAMED_SERVER`), never a place.
-pub const MAX_ID: u32 = u32::MAX - 1;
-
 impl Places {
-    /// A new SSH id, never handed out before in this process's window, and never above
-    /// [`MAX_ID`]. Running out takes about four billion places in one process: it stops there
-    /// rather than hand out a marker id as a place.
+    /// A new SSH id, never handed out before in this process's window. Running out takes about
+    /// four billion places in one process: it stops there rather than wrap around to an id
+    /// already used (a release build would wrap silently).
     pub fn reserve_id(&mut self) -> PlaceId {
-        assert!(self.next <= MAX_ID, "SSH place ids used up");
+        let next = self.next.checked_add(1).expect("SSH place ids used up");
         let id = PlaceId(self.next);
-        self.next += 1;
+        self.next = next;
         self.reserved.insert(id);
         id
     }
@@ -342,9 +338,11 @@ impl App {
         };
         let found = match focus {
             Focus::Terminal => self.terminal.active_tab().map(|t| self.tab_place(t)),
-            // Every session of the old single-place window runs in its place; the picker has
-            // none of its own.
-            Focus::Ai => (self.ai.active < self.ai.sessions.len()).then(|| self.window_place()),
+            // The active session's own place (S8a); the picker has none of its own.
+            Focus::Ai => self
+                .ai
+                .active_session()
+                .map(|s| crate::ai::session_place(self, s)),
             // Every explorer row of the old single-place window is in its place (S3 adds a
             // section per place).
             Focus::Explorer => Some(self.window_place()),
@@ -363,13 +361,9 @@ impl App {
     }
 
     /// The place a terminal tab runs in: its own ([`TermTab::place`]); a shell, an `/ssh`
-    /// session and a login are programs on this machine (LOCAL). A server PTY whose starter
-    /// named no place (an AI session of the old remote window, until S8a) is that window's.
+    /// session and a login are programs on this machine (LOCAL).
     pub fn tab_place(&self, tab: &TermTab) -> PlaceId {
-        match tab.place() {
-            p if p == crate::commands::terminal::UNNAMED_SERVER => self.places.window.unwrap_or(p),
-            p => p,
-        }
+        tab.place()
     }
 
     /// Keeps [`Places::last`] on the place the focus is on (each case of the table sets it).
@@ -382,25 +376,23 @@ impl App {
 mod tests {
     use super::*;
 
-    /// The last id handed out is [`MAX_ID`]; the next reservation stops instead of handing out
-    /// the unnamed-server marker as a place.
+    /// The last id handed out is `u32::MAX - 1`; the next reservation stops instead of
+    /// wrapping around to an id already used.
     #[test]
-    fn places_reserve_id_never_hands_out_the_unnamed_server_marker() {
-        let marker = crate::commands::terminal::UNNAMED_SERVER;
+    fn places_reserve_id_stops_instead_of_wrapping() {
         let mut p = Places {
-            next: MAX_ID,
+            next: u32::MAX - 1,
             ..Places::default()
         };
         let last = p.reserve_id();
-        assert_eq!(last, PlaceId(MAX_ID));
-        assert_ne!(last, marker);
+        assert_eq!(last, PlaceId(u32::MAX - 1));
         let again = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| p.reserve_id()));
         // Stopped by the bound check itself, not by an overflow that a release build wraps.
-        let why = again.expect_err("no id past MAX_ID");
+        let why = again.expect_err("no id past the last one");
         let why = (why.downcast_ref::<&str>().map(|s| s.to_string()))
             .or_else(|| why.downcast_ref::<String>().cloned())
             .unwrap_or_default();
         assert_eq!(why, "SSH place ids used up");
-        assert!(!p.reserved.contains(&marker));
+        assert_eq!(p.reserved.len(), 1, "only the id handed out is reserved");
     }
 }

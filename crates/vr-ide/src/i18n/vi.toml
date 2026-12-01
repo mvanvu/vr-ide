@@ -1148,3 +1148,8 @@ sync_failed = "claude: không cập nhật được danh sách thư mục worksp
 old_claude = "claude: các phiên AI khởi động mà không có quyền vào các thư mục workspace vì bản claude này cũ hơn {version} hoặc không rõ phiên bản; phiên sẽ hỏi trước khi đọc hoặc sửa tệp ở đó."
 restart_stuck = "{session} vẫn còn quyền vào một thư mục workspace đã bị gỡ (nó hiện việc mà vr-ide không biết đã xong chưa); hãy tự khởi động lại khi nó xong"
 restart_failed = "{session} không dừng; nó vẫn còn quyền vào một thư mục workspace đã bị gỡ (hãy tự khởi động lại)"
+
+# S8a: AI sessions per place (D137: this task's own block).
+[ai_place]
+not_local = "AI: phiên của một workspace SSH chạy trên máy chủ của nó, không bao giờ chạy như một chương trình trên máy này"
+add_folder_in_section = "AI: hãy thêm thư mục trên {target} từ mục SSH của nó trong explorer trước, rồi mở phiên ở đó"
