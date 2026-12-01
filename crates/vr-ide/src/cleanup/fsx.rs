@@ -45,6 +45,13 @@ pub(crate) mod seam {
         static HOOK: RefCell<Option<Hook>> = RefCell::new(None);
         /// inode → fake mount id, for folders of this thread's test.
         pub(crate) static MOUNTS: RefCell<HashMap<u64, u64>> = RefCell::new(HashMap::new());
+        /// inode → fake owner uid (a chown needs root).
+        pub(crate) static OWNERS: RefCell<HashMap<u64, u32>> = RefCell::new(HashMap::new());
+    }
+
+    /// Makes the item with inode `ino` look owned by `uid` to [`super::aside`].
+    pub(crate) fn fake_owner(ino: u64, uid: u32) {
+        OWNERS.with(|m| m.borrow_mut().insert(ino, uid));
     }
 
     pub(crate) fn set_hook(h: impl FnMut(Step) + 'static) {
@@ -54,6 +61,7 @@ pub(crate) mod seam {
     pub(crate) fn clear() {
         HOOK.with(|c| *c.borrow_mut() = None);
         MOUNTS.with(|m| m.borrow_mut().clear());
+        OWNERS.with(|m| m.borrow_mut().clear());
     }
 
     pub(crate) fn at(step: Step) {
@@ -386,10 +394,23 @@ pub fn aside(state: &Path, parent: &Path, name: &OsStr, expect: Expect) -> io::R
         Mode::empty(),
     )?;
     let st = rustix::fs::statat(&pfd, name, AtFlags::SYMLINK_NOFOLLOW)?;
+    #[cfg(test)]
+    let owner = seam::OWNERS
+        .with(|m| m.borrow().get(&(st.st_ino as u64)).copied())
+        .unwrap_or(st.st_uid);
+    #[cfg(not(test))]
+    let owner = st.st_uid;
+    // Only our own items are moved: a foreign owner is refused even when the scan saw the same.
+    if owner != euid() {
+        return Err(io::Error::other(format!(
+            "{} is not owned by this user",
+            parent.join(name).display()
+        )));
+    }
     let now = Expect {
         dev: st.st_dev,
         ino: st.st_ino as u64,
-        uid: st.st_uid,
+        uid: owner,
     };
     if now != expect || file_type(&st) != FileType::Directory {
         return Err(io::Error::other(format!(

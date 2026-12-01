@@ -314,13 +314,16 @@ fn procscan_sees_a_process_whose_cwd_is_under_a_folder() {
     // A process that is exiting right then (no command line any more, entries hidden: seen
     // here from other tests' and other runs' children) makes one scan incomplete, as it
     // should; the janitor's next pass looks again, and so does this test, a few times.
-    let mut seen = procscan::scan(Path::new("/proc"), fsx::euid(), procscan::DEADLINE);
+    // The product deadline (2 s) is not the subject here: on a machine busy with other builds a
+    // whole-/proc read can outlast it, so this test gives the scan a long one.
+    let deadline = Duration::from_secs(30);
+    let mut seen = procscan::scan(Path::new("/proc"), fsx::euid(), deadline);
     for _ in 0..4 {
         if seen.complete {
             break;
         }
         std::thread::sleep(Duration::from_millis(250));
-        seen = procscan::scan(Path::new("/proc"), fsx::euid(), procscan::DEADLINE);
+        seen = procscan::scan(Path::new("/proc"), fsx::euid(), deadline);
     }
     let _ = child.kill();
     let _ = child.wait();
@@ -2199,4 +2202,117 @@ fn a_remote_window_tick_does_nothing() {
     );
     assert!(probes.calls.lock().unwrap().is_empty(), "no probe read");
     assert!(!state.join(DIR).exists(), "no file written");
+}
+
+// ---- QC DC1 (adopted) ------------------------------------------------------------------------
+
+fn listed_entry(path: &Path, dev: u64, ino: u64, restore: Option<&str>) -> TrashEntry {
+    TrashEntry {
+        path: path.to_path_buf(),
+        dev,
+        ino,
+        time: 0,
+        restore: restore.map(OsString::from),
+    }
+}
+
+#[test]
+fn a_trash_list_entry_that_names_a_user_folder_or_a_link_out_is_never_drained() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = state_in(dir.path());
+    // A user folder with a plain name and the right dev/ino (a tampered list).
+    let user = dir.path().join("src");
+    std::fs::create_dir_all(&user).unwrap();
+    std::fs::write(user.join("main.rs"), b"m").unwrap();
+    let e = Expect::of(&user).unwrap();
+    fsx::trash_append(&state, &listed_entry(&user, e.dev, e.ino, None)).unwrap();
+    // A trash-named link to a user folder, listed with the user folder's own dev/ino and with
+    // the link's own.
+    let outside = dir.path().join("keep");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("precious"), b"p").unwrap();
+    let lnk = dir.path().join(format!("{}link", fsx::ASIDE_PREFIX));
+    symlink(&outside, &lnk).unwrap();
+    let o = Expect::of(&outside).unwrap();
+    fsx::trash_append(&state, &listed_entry(&lnk, o.dev, o.ino, None)).unwrap();
+    let l = Expect::of(&lnk).unwrap();
+    fsx::trash_append(&state, &listed_entry(&lnk, l.dev, l.ino, None)).unwrap();
+    let done = fsx::finish_pending(&state, &mut Unpaced).unwrap();
+    assert_eq!(done.len(), 3, "{done:?}");
+    assert!(user.join("main.rs").exists(), "user folder untouched");
+    assert!(outside.join("precious").exists(), "link target untouched");
+    assert!(std::fs::symlink_metadata(&lnk).is_ok());
+    assert!(
+        done.iter().all(
+            |p| !matches!(p, Pending::Finished(_, Drained::Done { unlinked }) if *unlinked > 0)
+        ),
+        "{done:?}"
+    );
+}
+
+#[test]
+fn an_interrupted_rename_aside_is_restored_and_never_drained() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = state_in(dir.path());
+    let proj = dir.path().join("proj");
+    std::fs::create_dir_all(&proj).unwrap();
+    // The user's folder was moved aside by a swap and could not go back: restore entry.
+    let aside = proj.join(format!("{}9-00000000000000aa", fsx::ASIDE_PREFIX));
+    std::fs::create_dir_all(aside.join("sub")).unwrap();
+    std::fs::write(aside.join("sub/work.txt"), b"w").unwrap();
+    let e = Expect::of(&aside).unwrap();
+    fsx::trash_append(&state, &listed_entry(&aside, e.dev, e.ino, Some("target"))).unwrap();
+    // Name taken: stays listed, nothing deleted.
+    std::fs::create_dir_all(proj.join("target")).unwrap();
+    let first = fsx::finish_pending(&state, &mut Unpaced).unwrap();
+    assert!(matches!(&first[..], [Pending::Left(..)]), "{first:?}");
+    assert!(aside.join("sub/work.txt").exists());
+    assert_eq!(fsx::trash_read(&state).unwrap().len(), 1);
+    // Name free: moved back with all content.
+    std::fs::remove_dir(proj.join("target")).unwrap();
+    let second = fsx::finish_pending(&state, &mut Unpaced).unwrap();
+    assert!(matches!(&second[..], [Pending::Restored(_)]), "{second:?}");
+    assert!(proj.join("target/sub/work.txt").exists());
+    assert!(!aside.exists());
+    assert!(fsx::trash_read(&state).unwrap().is_empty());
+}
+
+#[test]
+fn the_open_roots_hold_the_root_its_parents_and_its_children() {
+    let r = registry::OpenRoots {
+        roots: vec![PathBuf::from("/qc/ws/proj")],
+        complete: true,
+    };
+    assert!(r.holds(Path::new("/qc/ws/proj")));
+    assert!(r.holds(Path::new("/qc/ws/proj/target")));
+    assert!(r.holds(Path::new("/qc/ws")));
+    assert!(!r.holds(Path::new("/qc/ws/other/target")));
+    assert!(
+        !r.holds(Path::new("/qc/ws/project2")),
+        "name prefix is not a path prefix"
+    );
+}
+
+#[test]
+fn aside_refuses_an_item_owned_by_another_uid_before_any_rename() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = state_in(dir.path());
+    let item = dir.path().join("target");
+    std::fs::create_dir_all(&item).unwrap();
+    let real = Expect::of(&item).unwrap();
+    let foreign = fsx::euid() + 1;
+    // The scan and the item agree on a foreign owner; only our own uid may be moved.
+    fsx::seam::fake_owner(real.ino, foreign);
+    let expect = Expect {
+        uid: foreign,
+        ..real
+    };
+    let err = fsx::aside(&state, dir.path(), std::ffi::OsStr::new("target"), expect).unwrap_err();
+    fsx::seam::clear();
+    assert!(err.to_string().contains("not owned by this user"), "{err}");
+    assert!(item.is_dir(), "not renamed");
+    assert!(
+        fsx::trash_read(&state).unwrap().is_empty(),
+        "nothing listed"
+    );
 }
