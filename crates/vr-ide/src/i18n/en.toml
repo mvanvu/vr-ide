@@ -1152,3 +1152,8 @@ sync_failed = "claude: the list of workspace folders could not be updated for a 
 old_claude = "claude: AI sessions start without access to the workspace folders because this claude is older than {version} or its version is unknown; they ask before reading or editing files there."
 restart_stuck = "{session} still has access to a removed workspace folder (it shows work vr-ide does not know is finished); restart it yourself when it is done"
 restart_failed = "{session} did not end; it still has access to a removed workspace folder (restart it yourself)"
+
+# S8a: AI sessions per place (D137: this task's own block).
+[ai_place]
+not_local = "a session of an SSH workspace runs on its server, never as a program on this machine"
+add_folder_in_section = "AI: add folders on {target} from its SSH section in the explorer first, then start the session there"

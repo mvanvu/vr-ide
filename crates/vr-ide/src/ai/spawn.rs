@@ -140,8 +140,9 @@ impl<'a> Kind<'a> {
         }
     }
 
-    /// The same start without the plugin, for a session that runs on a server: the snapshot is
-    /// a local path (AC-T11). A team session is never started there.
+    /// The same start without the plugin (a team start is kept). Only tests use it: a session
+    /// of an SSH place never reaches a local start (AC-T11).
+    #[cfg(test)]
     pub fn without_plugin(self) -> Kind<'a> {
         match self {
             Kind::Plugin { .. } => Kind::Ordinary,

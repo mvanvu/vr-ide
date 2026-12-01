@@ -459,12 +459,13 @@ pub fn command(app: &mut App, rest: &str) -> Result<(), String> {
 /// Every loop pass, after the limit check: acts once on each new limit event and advances the
 /// switches under way. True when something to draw changed.
 pub(crate) fn tick(app: &mut App, now: Instant) -> bool {
-    // No account switch in an SSH workspace (R25, D36 Q4).
-    if app.is_remote() {
-        return false;
-    }
     let mut changed = false;
     for i in 0..app.ai.sessions.len() {
+        // No account switch for a session of an SSH place (R25, D36 Q4): it runs on the
+        // server's own login.
+        if !super::session_place(app, &app.ai.sessions[i]).is_local() {
+            continue;
+        }
         let s = &mut app.ai.sessions[i];
         if !s.limit_seen {
             s.switch.handled = false;
@@ -1086,6 +1087,8 @@ fn run(
         c.resume();
     }
     let id = p.id.clone();
+    // The session's own place: a switch never moves a session to this machine (SEC-S1).
+    let place = super::place_of(app, i);
     let started = super::find_tool(app, &tool_name).and_then(|tool| {
         // Without the id (or the shared history) a new conversation starts, chosen by hand (D65)
         // or not (AC-20); SEC-31: never the continue arguments.
@@ -1095,7 +1098,7 @@ fn run(
         };
         // A team tab keeps `--plugin-dir`; the first prompt goes again only when a new
         // conversation starts (SEC-T8, SEC-T11).
-        super::start_program(app, &tool, to.as_deref(), start, &root, kind)
+        super::start_program(app, place, &tool, to.as_deref(), start, &root, kind)
             .map(|r| (r, start.mode()))
     });
     let s = &mut app.ai.sessions[i];
