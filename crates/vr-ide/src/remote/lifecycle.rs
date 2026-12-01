@@ -63,6 +63,25 @@ pub fn attach(app: &mut App, fs: RemoteFs, connector: Option<Box<dyn Connector>>
     });
 }
 
+/// The link of an SSH place the connect just added (plan ssh-ws §2 Connect step 3): its
+/// events are subscribed before the supervisor starts, and with a connector the supervisor
+/// reconnects it after a drop (only the connect the user made, SEC-R17). The place keeps it
+/// ([`crate::places::Live::life`]); the window's close stops it.
+pub(crate) fn life_of(
+    remote: &vr_remote::remote::Remote,
+    fs: RemoteFs,
+    connector: Option<Box<dyn Connector>>,
+) -> Life {
+    let events = remote.events();
+    let supervisor = connector.map(|c| Supervisor::start(fs, c, Box::new(SystemClock)));
+    Life {
+        events,
+        supervisor,
+        down: false,
+        said: Vec::new(),
+    }
+}
+
 /// Like [`attach`] with a supervisor the caller started (tests drive their own connector and
 /// clock).
 #[cfg(test)]
@@ -79,8 +98,29 @@ pub(crate) fn attach_with(app: &mut App, start: impl FnOnce() -> Option<Supervis
     });
 }
 
+/// A place's [`Life`] with a supervisor the caller started (tests drive their own connector
+/// and clock).
+#[cfg(test)]
+pub(crate) fn life_with(remote: &vr_remote::remote::Remote, sup: Option<Supervisor>) -> Life {
+    Life {
+        events: remote.events(),
+        supervisor: sup,
+        down: false,
+        said: Vec::new(),
+    }
+}
+
+#[cfg(test)]
+impl Life {
+    /// Takes the events still queued and counts them.
+    pub(crate) fn queued(&self) -> usize {
+        self.events.try_iter().count()
+    }
+}
+
 /// The events that came since the last tick, applied in order (from `remote::tick`).
 pub fn tick(app: &mut App) {
+    drain_places(app);
     leave_when_saved(app);
     if app.is_remote() && super::drop_ended_login(app) {
         let target = target_text(app);
@@ -93,6 +133,17 @@ pub fn tick(app: &mut App) {
     let events: Vec<RemoteEvent> = life.events.try_iter().collect();
     for ev in events {
         apply(app, ev);
+    }
+}
+
+/// Empties the event queue of every SSH place's link so it cannot grow for the window's life.
+/// Nothing reads them yet: the connect refusal reads the link's state itself
+/// (`remote::live_place_of`); S10b turns these events into per-place notices.
+fn drain_places(app: &App) {
+    for s in app.places.all().iter() {
+        if let Some(life) = s.live().and_then(|l| l.life.as_ref()) {
+            life.events.try_iter().for_each(drop);
+        }
     }
 }
 

@@ -6,6 +6,7 @@
 pub mod ai;
 pub mod app;
 mod app_workspace;
+pub mod cleanup;
 pub mod cli;
 pub mod clipboard;
 pub mod commands;

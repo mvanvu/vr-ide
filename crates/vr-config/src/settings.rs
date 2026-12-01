@@ -130,6 +130,8 @@ pub struct Settings {
     pub remote: RemoteSettings,
     /// The ai-dev-team plugin source (P4-1).
     pub team: TeamSettings,
+    /// Disk cleanup categories and age limits (02_plan-cleanup.md §3).
+    pub cleanup: crate::cleanup::CleanupSettings,
     pub ai_tools: Vec<AiTool>,
 }
 
@@ -144,6 +146,9 @@ pub struct TeamSettings {
     /// vr-ide's working clone for monitor proposals: empty = `<state>/team/work`, else an
     /// absolute path. A user-level key only, never read from a project file.
     pub plugin_work: String,
+    /// Free GiB below which the janitor cleans the team's output even when the machine is
+    /// busy or on battery (USER-14).
+    pub disk_floor_gb: u64,
 }
 
 impl Default for TeamSettings {
@@ -152,6 +157,7 @@ impl Default for TeamSettings {
             plugin_repo: DEFAULT_PLUGIN_REPO.to_string(),
             plugin_branch: DEFAULT_PLUGIN_BRANCH.to_string(),
             plugin_work: String::new(),
+            disk_floor_gb: 20,
         }
     }
 }
@@ -307,7 +313,7 @@ impl Settings {
                         }
                         // The [remote] table is applied key by key: a bad or unknown sub-key
                         // warns and only that key keeps its default.
-                        if key == "remote" || key == "team" {
+                        if key == "remote" || key == "team" || key == "cleanup" {
                             match value {
                                 toml::Value::Table(sub) => {
                                     apply_table(&mut merged, &key, sub, path, &mut warnings)
@@ -563,8 +569,8 @@ fn trailing_comment(line: &str) -> &str {
     }
 }
 
-/// Applies the keys of a user `[remote]` or `[team]` table one at a time onto `merged`; the
-/// keys the built-in file has in that table are the known ones.
+/// Applies the keys of a user `[remote]`, `[team]` or `[cleanup]` table one at a time onto
+/// `merged`; the keys the built-in file has in that table are the known ones.
 fn apply_table(
     merged: &mut toml::Table,
     table: &str,
@@ -646,6 +652,7 @@ fn parse(table: toml::Table) -> Result<Settings, String> {
     if !s.team.plugin_work.is_empty() && !valid_abs_path(&s.team.plugin_work) {
         return Err("team.plugin_work must be empty or an absolute path".into());
     }
+    crate::cleanup::check(&s.cleanup, s.team.disk_floor_gb)?;
     for (i, t) in s.ai_tools.iter().enumerate() {
         if !valid_tool_name(&t.name) {
             return Err(format!(

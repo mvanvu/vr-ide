@@ -607,7 +607,7 @@ pub fn attach_at(app: &mut App, place: PlaceId, rx: Receiver<SearchMsg>, cancel:
 /// The place a search starts on, decided by code (plan ssh-ws §1, USER-13): a folder
 /// scope's own place, else the active place. The old single-place remote window searches
 /// its own place whatever has the focus, as before (B5; S10a drops that branch).
-fn scope_place(app: &App) -> PlaceId {
+pub(crate) fn scope_place(app: &App) -> PlaceId {
     if app.is_remote() {
         return app.window_place();
     }
@@ -1058,12 +1058,13 @@ fn selection_seed(app: &App) -> Option<String> {
 /// Shows the project scope of the find box (`find::open_project`) and gives it the keys. A
 /// selection in the editor becomes the query, typed so that it searches literally.
 pub(crate) fn show(app: &mut App, replace: bool) {
-    // A remote window replaces in no files yet (SEC-R8), nor does a search on a server place
-    // (SEC-S2): the row is refused with its notice, and never left on from before.
+    // A search on a server place replaces in no files (SEC-S2), nor does anything while an
+    // SSH place is active (SEC-S3): the row is refused with one notice, the server place's
+    // own first since it names the target, and never left on from before.
     let place = scope_place(app);
     let replace = replace
-        && app.place_allows(crate::place_table::REPLACE_FILES)
-        && replace_allowed(app, place);
+        && replace_allowed(app, place)
+        && app.place_allows(crate::place_table::REPLACE_FILES);
     if !place.is_local() {
         app.search.replace_mode = false;
     }
@@ -1409,10 +1410,10 @@ fn proceed(cancel: &AtomicBool, hold: Option<&AtomicUsize>) -> bool {
 /// `vr_search::plan_replace` on the others, batch by batch.
 fn build_preview(app: &mut App) {
     // The plan reads local files (SEC-R8): refused here too, not only by the command guard,
-    // and for results of a server place (SEC-S2).
+    // and for results of a server place (SEC-S2, its notice first: it names the target).
     let place = shown_place(app);
-    if !app.place_allows(crate::place_table::REPLACE_FILES)
-        || !replace_allowed(app, place)
+    if !replace_allowed(app, place)
+        || !app.place_allows(crate::place_table::REPLACE_FILES)
         || !scope_ok(app, place)
     {
         return;
@@ -1839,10 +1840,10 @@ fn ask_confirm(app: &mut App) {
 /// Each file's result shows in the preview.
 pub fn apply(app: &mut App) {
     // The writes go to local files (SEC-R8): refused here too, not only by the command guard,
-    // and for results of a server place (SEC-S2).
+    // and for results of a server place (SEC-S2, its notice first: it names the target).
     let place = shown_place(app);
-    if !app.place_allows(crate::place_table::REPLACE_FILES)
-        || !replace_allowed(app, place)
+    if !replace_allowed(app, place)
+        || !app.place_allows(crate::place_table::REPLACE_FILES)
         || !scope_ok(app, place)
     {
         return;

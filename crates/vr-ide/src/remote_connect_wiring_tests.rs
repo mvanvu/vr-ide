@@ -15,11 +15,15 @@ use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use vr_remote::error::ConnectError;
+use vr_remote::remote::{FailReason, LinkState};
+use vr_remote::supervisor::{Attempt, Clock, Connector, Stop, Supervisor};
 
 use crate::app::App;
 use crate::commands::registry::CmdArgs;
+use crate::commands::terminal::TermRole;
+use crate::places::PlaceId;
+use crate::remote;
 use crate::remote::connect::Stage;
-use crate::remote::{self, Phase};
 use crate::remote_connect_tests::{
     Fake, Script, app_with, key, notices, popup, stage_is, wait_for,
 };
@@ -32,6 +36,8 @@ pub(crate) struct World {
     pub(crate) app: App,
     _dir: tempfile::TempDir,
     pub(crate) srv: tempfile::TempDir,
+    /// Terminal tabs a case took out of the panel and keeps running until the world ends.
+    pub(crate) kept_tabs: Vec<crate::commands::terminal::TermTab>,
 }
 
 pub(crate) fn world(alive: bool, scripts: Vec<Script>) -> World {
@@ -49,6 +55,7 @@ pub(crate) fn world(alive: bool, scripts: Vec<Script>) -> World {
         app,
         _dir: dir,
         srv,
+        kept_tabs: Vec::new(),
     }
 }
 
@@ -100,9 +107,19 @@ fn connect_from_palette(app: &mut App, target: &str) {
 
 // ---- the whole flow (AC-R1, AC-R5, AC-R20) --------------------------------------------------
 
+/// S10a (AC-S1, spec Track S 2): the connect adds an `SSH: bob@h` section with the picked server
+/// folder and opens its `SSH: bob@h` server tab, active; the window stays local and its own
+/// folder, open file and recent lists are untouched; the place owns the link, its supervisor
+/// and the hidden login tab.
 #[test]
-fn remote_connect_wiring_palette_picker_and_switch_make_the_window_remote() {
+fn connect_adds_section_and_ssh_tab_keeps_local() {
     let mut w = world(true, vec![Script::Ok]);
+    let local_root = w._dir.path().canonicalize().unwrap();
+    let local_file = local_root.join("a.txt");
+    std::fs::write(&local_file, "x\n").unwrap();
+    w.app
+        .open_workspace(crate::workspace::Workspace::single(local_root.clone()));
+    w.app.open_path(&local_file).unwrap();
     let local_recent = w.app.recent_workspaces.clone();
     connect_from_palette(&mut w.app, "bob@h");
     assert_eq!(
@@ -135,16 +152,45 @@ fn remote_connect_wiring_palette_picker_and_switch_make_the_window_remote() {
         picker_screen(&mut w.app, 70, 16)
     );
     pick(&mut w.app, "/home/bob/proj");
-    run_until(&mut w.app, "the remote window", |a| a.is_remote());
-    assert_eq!(w.app.remote_target(), Some("bob@h"));
-    assert_eq!(
-        w.app.workspace.paths(),
-        vec![PathBuf::from("/home/bob/proj")]
-    );
+    run_until(&mut w.app, "the SSH place", |a| !a.places.all().is_empty());
     assert!(!remote::busy(&w.app), "the handover is over");
-    // The window's file system is the server's: its folder exists there, not on this disk.
-    assert!(w.app.fs().is_dir(Path::new("/home/bob/proj/src")));
+    // The window stays local: its folder and its open file are untouched.
+    assert!(!w.app.is_remote());
+    assert!(w.app.places.window().is_none(), "no old remote window");
+    assert_eq!(w.app.workspace.paths(), vec![local_root.clone()]);
+    assert_eq!(w.app.docs.len(), 1, "the local file stays open");
+    assert!(w.app.views[0].place.is_local());
+    // One SSH place on the validated target with the picked server folder.
+    let [ssh] = w.app.places.all() else {
+        panic!("one SSH place: {}", w.app.places.all().len());
+    };
+    let id = ssh.id();
+    assert_eq!(ssh.target, "bob@h");
+    assert_eq!(ssh.ws.place(), id);
+    assert_eq!(ssh.ws.paths(), vec![PathBuf::from("/home/bob/proj")]);
+    let live = ssh.live().expect("live");
+    assert!(live.link.is_some(), "the place owns the link");
+    assert!(live.life.is_some(), "and its reconnect supervisor's events");
+    // (A master that answered at once needed no login tab; the hidden-login case is
+    // `remote_connect_wiring_the_login_tab_is_visible_then_kept_out_of_view`.)
+    assert!(!w.app.remote_ui.login_hidden(), "the window keeps no login");
+    assert!(w.app.remote_ui.link.is_none());
+    // Its file system is the server's: the folder exists there, not on this disk.
+    let at = vr_core::place::At::new(id, PathBuf::from("/home/bob/proj/src"));
+    assert!(w.app.places.fs(id).unwrap().is_dir(&at));
     assert!(!Path::new("/home/bob/proj/src").exists());
+    // The explorer has its `SSH: bob@h` section.
+    let sections: Vec<(PlaceId, String)> = (w.app.explorer.sections.iter())
+        .map(|s| (s.place, s.title.clone()))
+        .collect();
+    assert_eq!(sections, vec![(id, "SSH: bob@h".to_string())]);
+    // Its server tab is the active one, on the place, with the fixed label.
+    let tab = w.app.terminal.active_tab().expect("the SSH tab");
+    assert_eq!(tab.role(), TermRole::SshMain(id));
+    assert_eq!(tab.place(), id);
+    assert_eq!(tab.title(), "SSH: bob@h");
+    assert_eq!(tab.cwd.as_deref(), Some(Path::new("/home/bob/proj")));
+    assert_eq!(w.app.active_place(), id, "the SSH place is active");
     // Recent remote list recorded (0600 file), local recents untouched (AC-R20).
     assert_eq!(
         w.app.remote_ui.recent,
@@ -160,10 +206,149 @@ fn remote_connect_wiring_palette_picker_and_switch_make_the_window_remote() {
     assert_eq!(
         w.fake.closes.load(Ordering::Relaxed),
         0,
-        "the window owns the link"
+        "the place owns the link"
     );
-    assert!(w.app.remote_ui.link.is_some());
+    // The window's close ends the place's master (SEC-R24) and reaps its login tab.
+    remote::shutdown(&mut w.app);
+    assert_eq!(w.fake.closes.load(Ordering::Relaxed), 1);
+    let ssh = w.app.places.ssh(id).unwrap();
+    assert!(ssh.live().unwrap().link.is_none());
+    assert!(ssh.live().unwrap().life.is_none(), "the supervisor stopped");
     drop(w.srv);
+}
+
+/// S10a (SEC-S7): a second connect to a target that already has a live place is refused by
+/// code before anything runs, with one notice naming the place; the window and the place are
+/// unchanged.
+#[test]
+fn same_target_twice_refused() {
+    let mut w = world(true, vec![Script::Ok, Script::Ok]);
+    crate::commands::remote::slash(&mut w.app, "bob@h").unwrap();
+    run_until(&mut w.app, "the picker", |a| a.folder_picker.is_some());
+    pick(&mut w.app, "/home/bob/proj");
+    run_until(&mut w.app, "the SSH place", |a| !a.places.all().is_empty());
+    w.app.notices.clear();
+    let connects = w.fake.connects.lock().unwrap().len();
+    crate::commands::remote::slash(&mut w.app, "bob@h").unwrap();
+    assert!(w.app.remote_ui.connect.is_none(), "nothing started");
+    assert_eq!(w.fake.connects.lock().unwrap().len(), connects);
+    assert_eq!(
+        notices(&w.app),
+        vec!["already connected to bob@h".to_string()]
+    );
+    assert_eq!(w.app.places.all().len(), 1);
+    // Another target is a second place of the same window.
+    crate::commands::remote::slash(&mut w.app, "alice@h").unwrap();
+    assert!(w.app.remote_ui.connect.is_some(), "another host connects");
+    remote::shutdown(&mut w.app);
+}
+
+/// Every wait passes at once (the supervisor runs its whole retry ladder).
+struct NoWait;
+
+impl Clock for NoWait {
+    fn wait(&mut self, _: Duration, _: &Stop) {}
+}
+
+/// Every reconnect launch fails with an error worth retrying, so the supervisor gives up.
+struct NeverBack;
+
+impl Connector for NeverBack {
+    fn master_alive(&mut self) -> bool {
+        true
+    }
+    fn launch(&mut self, _: bool, _: &Stop) -> Attempt {
+        Attempt {
+            result: Err(ConnectError::HashMismatch),
+            installed: false,
+        }
+    }
+}
+
+/// The place of the first connect to `bob@h`, live, with its link's state.
+fn connected_place(w: &mut World) -> PlaceId {
+    crate::commands::remote::slash(&mut w.app, "bob@h").unwrap();
+    run_until(&mut w.app, "the picker", |a| a.folder_picker.is_some());
+    pick(&mut w.app, "/home/bob/proj");
+    run_until(&mut w.app, "the SSH place", |a| !a.places.all().is_empty());
+    w.app.places.all()[0].id()
+}
+
+fn link_state(app: &App, id: PlaceId) -> Option<LinkState> {
+    app.places
+        .ssh(id)
+        .and_then(|s| s.live())
+        .map(|l| l.remote.state())
+}
+
+/// A second connect to the target of a dropped place starts: the place's link `drop`s into a
+/// state it cannot serve from by itself, and `/remote bob@h` is not refused (review S10a: a
+/// dropped place never blocks its target). The place's events are drained meanwhile.
+fn second_connect_after(drop: impl FnOnce(&mut World, PlaceId), want: LinkState) {
+    let mut w = world(true, vec![Script::Ok, Script::Ok]);
+    let id = connected_place(&mut w);
+    drop(&mut w, id);
+    run_until(&mut w.app, "the dropped link", |a| {
+        link_state(a, id).as_ref() == Some(&want)
+    });
+    // The state is set before its event is sent: one more tick takes it too.
+    std::thread::sleep(Duration::from_millis(30));
+    w.app.tick(Instant::now());
+    let queued = w
+        .app
+        .places
+        .ssh(id)
+        .and_then(|s| s.live())
+        .and_then(|l| l.life.as_ref())
+        .map(|l| l.queued());
+    assert_eq!(
+        queued,
+        Some(0),
+        "the place's events are drained by the tick"
+    );
+    w.app.notices.clear();
+    let connects = w.fake.connects.lock().unwrap().len();
+    crate::commands::remote::slash(&mut w.app, "bob@h").unwrap();
+    assert!(
+        w.app.remote_ui.connect.is_some(),
+        "the second connect starts; notices {:?}",
+        notices(&w.app)
+    );
+    run_until(&mut w.app, "the second connect", |a| {
+        a.places.all().len() == 2 || a.folder_picker.is_some()
+    });
+    assert!(w.fake.connects.lock().unwrap().len() > connects);
+    remote::shutdown(&mut w.app);
+}
+
+#[test]
+fn a_closed_place_does_not_block_a_second_connect() {
+    second_connect_after(
+        |w, id| {
+            let remote = w.app.places.ssh(id).unwrap().live().unwrap().remote.clone();
+            remote.shutdown(false);
+        },
+        LinkState::Closed,
+    );
+}
+
+#[test]
+fn a_failed_place_does_not_block_a_second_connect() {
+    second_connect_after(
+        |w, id| {
+            let live = match &mut w.app.places.ssh_mut(id).unwrap().state {
+                crate::places::SshState::Live(l) => l,
+                _ => unreachable!("connected"),
+            };
+            let fs = live.server.clone().unwrap();
+            let sup = Supervisor::start(fs, Box::new(NeverBack), Box::new(NoWait));
+            live.life = Some(remote::lifecycle::life_with(&live.remote, Some(sup)));
+            for h in w.fake.handles.lock().unwrap().iter() {
+                h.kill();
+            }
+        },
+        LinkState::Failed(FailReason::GaveUp),
+    );
 }
 
 /// The "Open this folder" of the picker on `path` (the key path is covered by the picker's own
@@ -209,6 +394,7 @@ fn remote_connect_wiring_a_recent_row_opens_its_folders_without_the_picker() {
     remote_recent::record(&file, &e).unwrap();
     w.app.remote_ui.load(w.fake.state.path());
     // The list shows the recent row first; `#1` is its value.
+    let own_roots = w.app.workspace.paths();
     let rows = crate::commands::remote::rows(&w.app, "", &["box1".to_string()]);
     assert_eq!(rows[0].0, "#1");
     assert!(
@@ -219,19 +405,21 @@ fn remote_connect_wiring_a_recent_row_opens_its_folders_without_the_picker() {
     );
     assert_eq!(rows[1].0, "box1");
     crate::commands::remote::slash(&mut w.app, "#1").unwrap();
-    run_until(&mut w.app, "the remote window", |a| a.is_remote());
+    run_until(&mut w.app, "the SSH place", |a| !a.places.all().is_empty());
     assert!(w.app.folder_picker.is_none(), "no picker for a recent row");
     assert_eq!(
-        w.app.workspace.paths(),
+        w.app.places.all()[0].ws.paths(),
         vec![
             PathBuf::from("/home/bob/proj"),
             PathBuf::from("/home/bob/other")
         ]
     );
     assert_eq!(
-        crate::commands::remote::slash(&mut w.app, "#9").unwrap_err(),
-        "SSH: this window is already connected to bob@h; open a new vr-ide window for another host"
+        w.app.workspace.paths(),
+        own_roots,
+        "the window's own folders stay"
     );
+    remote::shutdown(&mut w.app);
 }
 
 // ---- endings that leave the window unchanged (AC-R2, SEC-R24) -------------------------------
@@ -253,7 +441,7 @@ fn remote_connect_wiring_esc_in_the_server_picker_closes_the_master() {
 }
 
 #[test]
-fn remote_connect_wiring_cancel_on_the_unsaved_question_keeps_the_local_window() {
+fn remote_connect_wiring_an_unsaved_local_file_asks_nothing_and_stays() {
     let mut w = world(true, vec![Script::Ok]);
     let local = w._dir.path().join("a.txt");
     std::fs::write(&local, "x\n").unwrap();
@@ -264,22 +452,12 @@ fn remote_connect_wiring_cancel_on_the_unsaved_question_keeps_the_local_window()
     crate::commands::remote::slash(&mut w.app, "bob@h").unwrap();
     run_until(&mut w.app, "the picker", |a| a.folder_picker.is_some());
     pick(&mut w.app, "/home/bob/proj");
-    run_until(&mut w.app, "the unsaved question", |a| a.dialog.is_some());
-    assert!(matches!(
-        w.app.remote_ui.handover.as_ref().map(|h| &h.phase),
-        Some(Phase::Switching(_))
-    ));
-    w.app.handle_key(key(KeyCode::Esc));
-    run_until(&mut w.app, "the handover to end", |a| {
-        a.remote_ui.handover.is_none()
-    });
-    wait_for(|| w.fake.closes.load(Ordering::Relaxed) == 1);
-    assert!(!w.app.is_remote());
-    assert!(
-        w.app.active_doc().unwrap().is_modified(),
-        "the edit is kept"
-    );
-    assert!(w.app.remote_ui.recent.is_empty(), "nothing recorded");
+    // S10a: the window stays local, so no switch question is asked.
+    run_until(&mut w.app, "the SSH place", |a| !a.places.all().is_empty());
+    assert!(w.app.dialog.is_none(), "no unsaved question");
+    assert!(w.app.docs[0].is_modified(), "the edit is kept");
+    assert_eq!(w.fake.closes.load(Ordering::Relaxed), 0);
+    remote::shutdown(&mut w.app);
 }
 
 #[test]
@@ -305,13 +483,15 @@ fn remote_connect_wiring_the_login_tab_is_visible_then_kept_out_of_view() {
         w.app.terminal.tabs.is_empty(),
         "the login left the panel (it keeps the master alive)"
     );
-    // The switch closes every terminal, but not the hidden login.
+    // The place keeps the hidden login; its SSH tab is the panel's only tab.
     pick(&mut w.app, "/home/bob/proj");
-    run_until(&mut w.app, "the remote window", |a| a.is_remote());
+    run_until(&mut w.app, "the SSH place", |a| !a.places.all().is_empty());
     assert_eq!(w.fake.closes.load(Ordering::Relaxed), 0);
+    assert!(w.app.places.all()[0].login_tab.is_some());
+    assert_eq!(w.app.terminal.tabs.len(), 1);
     // Closing the window: the login goes back to the panel to be reaped.
     remote::shutdown(&mut w.app);
-    assert_eq!(w.app.terminal.tabs.len(), 1);
+    assert_eq!(w.app.terminal.tabs.len(), 2);
     crate::commands::terminal::shutdown(&mut w.app);
 }
 
@@ -393,29 +573,25 @@ fn remote_connect_wiring_the_popup_takes_keys_mouse_and_paste() {
 // ---- remote window, settings, delete dialog (SEC-R1, SEC-R8, R22 rider) ---------------------
 
 #[test]
-fn remote_connect_wiring_a_remote_window_refuses_another_connect_and_names_the_target() {
+fn remote_connect_wiring_a_window_with_a_place_connects_another_host_and_names_the_target() {
     let mut w = world(true, vec![Script::Ok]);
     crate::commands::remote::slash(&mut w.app, "bob@h").unwrap();
     run_until(&mut w.app, "the picker", |a| a.folder_picker.is_some());
     pick(&mut w.app, "/home/bob/proj");
-    run_until(&mut w.app, "the remote window", |a| a.is_remote());
-    // The server calls itself something else: the dialog names the validated target.
-    assert_ne!(w.app.remote().unwrap().info().host, "bob@h");
-    assert_eq!(
-        crate::commands::explorer::host(&w.app).as_deref(),
-        Some("bob@h")
-    );
+    run_until(&mut w.app, "the SSH place", |a| !a.places.all().is_empty());
+    // The server calls itself something else: the section names the validated target.
+    let ssh = &w.app.places.all()[0];
+    assert_ne!(ssh.live().unwrap().remote.info().host, "bob@h");
+    assert_eq!(w.app.explorer.sections[0].title, "SSH: bob@h");
     w.app.notices.clear();
+    // S10a: one window holds several SSH places, so the host list opens.
     w.app.run_command("remote.connect", CmdArgs::None);
-    assert!(w.app.palette.is_none());
     assert_eq!(
-        notices(&w.app),
-        vec![
-            "SSH: this window is already connected to bob@h; open a new vr-ide window for another host"
-                .to_string()
-        ]
+        w.app.palette.as_ref().map(|p| p.input.text().to_string()),
+        Some("/remote ".to_string())
     );
-    assert_eq!(w.fake.plans.load(Ordering::Relaxed), 1);
+    assert!(notices(&w.app).is_empty());
+    remote::shutdown(&mut w.app);
 }
 
 #[test]
@@ -593,9 +769,10 @@ fn remote_connect_wiring_the_login_tab_is_not_saved_in_the_session() {
     crate::commands::terminal::shutdown(&mut w.app);
 }
 
-/// A window that cannot turn remote at the switch keeps its own folders and says why.
+/// S10a: a running local terminal stays through the connect (no sessions question); the
+/// window's folders are unchanged and the SSH tab is added beside the local one.
 #[test]
-fn remote_connect_wiring_a_refused_place_keeps_the_local_folders() {
+fn remote_connect_wiring_a_local_terminal_stays_through_the_connect() {
     let mut w = world(true, vec![Script::Ok]);
     w.app.terminal.shell = Some(PathBuf::from("/bin/sh"));
     crate::commands::terminal::new_terminal(&mut w.app);
@@ -604,25 +781,13 @@ fn remote_connect_wiring_a_refused_place_keeps_the_local_folders() {
     crate::commands::remote::slash(&mut w.app, "bob@h").unwrap();
     run_until(&mut w.app, "the picker", |a| a.folder_picker.is_some());
     pick(&mut w.app, "/home/bob/proj");
-    run_until(&mut w.app, "the sessions question", |a| a.dialog.is_some());
-    // Something else turned the window remote meanwhile: become_remote now refuses.
-    let other = w.fake.remote(1000);
-    let fs = vr_remote::fs::RemoteFs::new(other.clone());
-    w.app
-        .become_remote(crate::place::RemotePlace::new(other, Arc::new(fs)))
-        .unwrap();
-    w.app.notices.clear();
-    // Continue (Cancel is the default).
-    w.app.handle_key(key(KeyCode::Left));
-    w.app.handle_key(key(KeyCode::Enter));
-    assert!(w.app.dialog.is_none());
+    run_until(&mut w.app, "the SSH place", |a| !a.places.all().is_empty());
+    assert!(w.app.dialog.is_none(), "no sessions question");
     assert_eq!(w.app.workspace.paths(), roots, "no server path taken");
-    assert!(w.app.remote_ui.handover.is_none());
-    assert!(
-        notices(&w.app).iter().any(|n| n
-            == "SSH bob@h: the folder could not be opened (this window could not become an SSH workspace); the window is unchanged"),
-        "{:?}",
-        notices(&w.app)
-    );
-    wait_for(|| w.fake.closes.load(Ordering::Relaxed) == 1);
+    let places: Vec<PlaceId> = w.app.terminal.tabs.iter().map(|t| t.place()).collect();
+    let id = w.app.places.all()[0].id();
+    assert_eq!(places, vec![PlaceId::LOCAL, id]);
+    assert!(w.app.terminal.tabs[0].running(), "the local shell runs on");
+    remote::shutdown(&mut w.app);
+    crate::commands::terminal::shutdown(&mut w.app);
 }

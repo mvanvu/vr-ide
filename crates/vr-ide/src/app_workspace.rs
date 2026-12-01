@@ -1080,11 +1080,6 @@ impl App {
         }
         // Late answers are about files of the folder left: none lands in the new workspace.
         self.place_jobs.clear();
-        // The SSH connect's folders (R28): the window turns remote here, after every question
-        // was answered and before the roots change, so the explorer reads the server.
-        if !crate::remote::take_place(self, &ws) {
-            return;
-        }
         let old = self.workspace.paths();
         self.workspace = ws;
         self.roots_changed();

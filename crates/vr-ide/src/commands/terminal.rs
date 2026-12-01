@@ -139,6 +139,9 @@ pub struct TermTab {
     /// The visible ssh login of an SSH workspace connect (R28), titled with this label (built
     /// from the validated target only); the connect finds its tab by it.
     pub connect_login: Option<String>,
+    /// The fixed `SSH: <target>` label of an SSH workspace's own tab (built from the validated
+    /// target only, SEC-S8): the server's title never replaces it.
+    main_label: Option<String>,
 }
 
 impl TermTab {
@@ -158,6 +161,7 @@ impl TermTab {
             place: PlaceId::LOCAL,
             role: TermRole::Plain,
             connect_login: None,
+            main_label: None,
         }
     }
 
@@ -309,7 +313,7 @@ impl TermTab {
     /// never from what the remote side sends, SEC-S12); else the program's title (OSC 0/2)
     /// with control and direction-changing characters made visible, else the shell's name.
     pub fn title(&self) -> String {
-        if let Some(label) = &self.connect_login {
+        if let Some(label) = self.connect_login.as_ref().or(self.main_label.as_ref()) {
             return label.clone();
         }
         if let Some(session) = &self.ssh {
@@ -371,6 +375,7 @@ impl TermTab {
             place: PlaceId::LOCAL,
             role: TermRole::Plain,
             connect_login: None,
+            main_label: None,
         }
     }
 
@@ -1104,6 +1109,27 @@ fn add_server_tab(app: &mut App, place: PlaceId, dir: Option<At>) -> bool {
     }
 }
 
+/// The `SSH: <target>` tab of SSH place `place` (plan ssh-ws §2 Connect step 5): its server
+/// shell in `dir` (`None`: the home there), active and shown, labelled `label` (built from
+/// the validated target only, SEC-S8), with the role that ties its close to the place (S10b).
+/// False when nothing started (one notice says why).
+pub(crate) fn add_ssh_main_tab(
+    app: &mut App,
+    place: PlaceId,
+    dir: Option<At>,
+    label: String,
+) -> bool {
+    if !add_server_tab(app, place, dir) {
+        return false;
+    }
+    if let Some(t) = app.terminal.tabs.last_mut() {
+        t.role = TermRole::SshMain(place);
+        t.main_label = Some(label);
+    }
+    reveal(app);
+    true
+}
+
 /// Adds a tab for a started program; `activate`: it becomes the active tab.
 pub(crate) fn push_tab(
     app: &mut App,
@@ -1128,6 +1154,7 @@ pub(crate) fn push_tab(
         place: PlaceId::LOCAL,
         role: TermRole::Plain,
         connect_login: None,
+        main_label: None,
     });
     if !activate {
         return;
@@ -1724,7 +1751,13 @@ pub fn handle_key(app: &mut App, key: &KeyEvent) -> bool {
         if key.code == K::Enter && key.modifiers.is_empty() {
             if tab.ssh.is_some() {
                 // A plain ssh tab left from before the window turned remote stays ended (AC-R19).
-                if app.place_allows(crate::place_table::Where::LocalOnly("A plain SSH tab")) {
+                // The tab is a LOCAL program, so the place guard (active place = the tab's)
+                // lets it through: the old remote window keeps its own window-wide refusal
+                // until S10a2 removes that window (production never builds it since S10a).
+                let plain = crate::place_table::Where::LocalOnly("A plain SSH tab");
+                if app.is_remote() {
+                    app.warn(crate::place::not_available(app.lang(), "A plain SSH tab"));
+                } else if app.place_allows(plain) {
                     super::ssh::reconnect(app, app.terminal.active);
                 }
             } else {
