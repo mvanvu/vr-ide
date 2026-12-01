@@ -1286,12 +1286,14 @@ fn start_run(
     };
     let leader = grant.is_some().then_some(overrides.snapshot);
     // SEC-22, SEC-32: two argv elements, before the tool's own arguments.
-    let usage_files = usage_files(app, tool, leader, &plugins_off, granted.as_ref());
+    let mut usage_files = usage_files(app, tool, leader, &plugins_off, granted.as_ref());
     if grant.is_some() && usage_files.is_none() {
         // Without the settings file the allow-list is missing: all three or none.
         team_start::retire(app, grant.take());
         let why = team_start::Prose::Failed("no settings file".into());
         team_start::prose_notice(app, &why);
+        // The prose start keeps its own settings (plugin off-list, statusLine).
+        usage_files = self::usage_files(app, tool, None, &plugins_off, granted.as_ref());
     }
     if let Some(g) = &grant {
         spawn::native_args(&tool.name, kind, g.config(), &mut args);
@@ -1333,7 +1335,8 @@ fn start_run(
     } else {
         env_remove.push(OsString::from(spawn::NATIVE_ENV));
     }
-    // Only a native leader's own snapshot; an inherited value never reaches any other run.
+    // Only a native leader's own snapshot; an inherited value is removed here
+    // (`spawn::internal_vars`, which every child spawn shares) and set again only for that leader.
     let snapshot = grant
         .as_ref()
         .and(usage_files.as_ref())

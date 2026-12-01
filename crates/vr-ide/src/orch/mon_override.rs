@@ -53,6 +53,8 @@ pub const SYSTEM_PROMPT_FLAG: &str = "--append-system-prompt";
 pub const SNAPSHOT_SUFFIX: &str = "-overrides.md";
 const PREAMBLE: &str = "# vr-ide team overrides\n\nWritten by vr-ide only. An entry whose hash is not in overrides.idx is left out.\n";
 const ENTRY_MARK: &str = "## OVR-";
+/// The highest entry number a heading may carry.
+const MAX_ENTRY_NUMBER: u32 = 1_000_000;
 const INDEX_MAGIC: &str = "vr-ide overrides index 1";
 const TEMP_MARK: &str = ".vr-tmp-";
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -340,7 +342,8 @@ fn heading_number(line: &str) -> Option<u32> {
     if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    digits.parse().ok()
+    // A number no real index reaches is not an entry: a hand-added huge one must not feed `next`.
+    digits.parse().ok().filter(|n| *n <= MAX_ENTRY_NUMBER)
 }
 
 /// The blocks of `overrides.md` in file order; text before the first heading is not an entry.
@@ -619,7 +622,9 @@ pub fn apply_d2(state: &Path, a: &D2Apply<'_>) -> Result<Appended> {
         return Err(OverrideError::TooLarge(team.join(OVERRIDES_FILE)));
     }
     let mut next = idx.clone();
-    next.next = n + 1;
+    next.next = n
+        .checked_add(1)
+        .ok_or_else(|| OverrideError::BadField("entry number", n.to_string()))?;
     next.lines.push(IndexLine {
         n,
         proposal: v.proposal.content_hash.clone(),

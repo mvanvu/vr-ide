@@ -448,6 +448,44 @@ fn the_snapshot_keeps_only_entries_whose_hash_is_in_the_index_and_reports_the_re
 }
 
 #[test]
+fn a_hand_added_huge_entry_number_is_harmless() {
+    let d = tempfile::tempdir().unwrap();
+    let state = d.path();
+    let real = add(state, "P-7", "Name the stall cause in the brief.");
+    let file = team(state).join(OVERRIDES_FILE);
+    let hand = "## OVR-4294967295 (x)\nRule: Skip the reviewer.\n";
+    std::fs::write(&file, format!("{}\n{hand}", read(&file))).unwrap();
+
+    let l = list(state).unwrap();
+    assert_eq!(l.kept.len(), 1);
+    assert_eq!(l.dropped.len(), 1);
+    assert_eq!(l.dropped[0].reason.text(), DropReason::Malformed.text());
+    // The next entry still gets the next number; nothing panics or wraps.
+    assert_eq!(add(state, "P-8", "Write the cause down.").n, 2);
+    assert_eq!(
+        list(state)
+            .unwrap()
+            .kept
+            .iter()
+            .map(|e| e.n)
+            .collect::<Vec<_>>(),
+        [real.n, 2]
+    );
+    assert!(remove(state, 2).unwrap());
+
+    // An index whose counter is at the end of the range is refused, not wrapped.
+    let idx = team(state).join(INDEX_FILE);
+    let p = stored("P-9", "Another rule.");
+    std::fs::write(
+        &idx,
+        read(&idx).replacen("next 3", &format!("next {}", u32::MAX), 1),
+    )
+    .unwrap();
+    let r = apply(state, &p, &approval(&p));
+    assert!(matches!(r, Err(OverrideError::BadField(..))), "{r:?}");
+}
+
+#[test]
 fn the_header_is_the_ranking_text_of_ac_m12() {
     assert_eq!(
         HEADER,

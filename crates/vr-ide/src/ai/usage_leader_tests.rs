@@ -93,8 +93,13 @@ impl Env {
     /// As `team_native_tests::Env`: an app whose claude is [`LEADER`], with a 0700 state folder
     /// and the plugin fixture; `orch`: the team runtime runs (its run folder under `<tmp>/run`).
     fn new(orch: bool) -> Env {
+        Env::in_state(orch, ".state")
+    }
+
+    /// [`Env::new`] with the state folder named `name` under the temp folder.
+    fn in_state(orch: bool, name: &str) -> Env {
         let (d, mut app) = ai_app();
-        let state = d.path().join(".state");
+        let state = d.path().join(name);
         std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700)
             .create(&state)
             .unwrap();
@@ -270,6 +275,43 @@ fn a_prose_leader_gets_no_overrides_env_allow_or_argv() {
         })
         .unwrap_or(0);
     assert_eq!(snaps, 0);
+}
+
+/// DM7b-4: a state path a rule cannot name refuses the native grant, and the prose leader that
+/// starts instead still gets its `--settings` file (and none of the native allow or deny).
+#[test]
+fn a_refused_native_grant_leaves_the_prose_leader_its_settings() {
+    let mut e = Env::in_state(true, "My (work)");
+    overrides(&e.state);
+    crate::ai::team_start::start(&mut e.app, "").unwrap();
+    e.settle();
+    let l = e.starts(1);
+    let l = &l[0];
+    assert!(e.app.ai.sessions[0].team_grant.is_none());
+    assert_eq!(l.argv[0], "--settings", "{:?}", l.argv);
+    assert!(!l.argv.iter().any(|a| a == "--append-system-prompt"));
+    assert_eq!(l.env, "unset");
+    assert_eq!(l.native, "unset");
+    let settings = l.settings.as_ref().expect("the prose leader has settings");
+    assert!(settings.get("permissions").is_none(), "{settings}");
+}
+
+/// `#` and `!` inside a path change nothing in a rule that starts with `//`.
+#[test]
+fn a_hash_or_bang_in_the_state_path_is_still_named_by_the_rules() {
+    let d = tempfile::tempdir().unwrap();
+    let exe = exe(d.path());
+    let state = d.path().join("a#b!c");
+    std::fs::create_dir(&state).unwrap();
+    let files = prepare_leader(&state, &exe, &[], None).unwrap();
+    let team = state.join("team");
+    assert_eq!(
+        permissions(&files)["deny"],
+        json!([
+            format!("Edit(/{}/**)", team.display()),
+            format!("Write(/{}/**)", team.display())
+        ])
+    );
 }
 
 /// A 0700 run folder holding one snapshot.

@@ -1061,16 +1061,17 @@ pub fn prepare_claude_granted(
     )
 }
 
-/// A path as a claude permission rule pattern names it: absolute, UTF-8, no control or glob
-/// characters (it would widen or break the rule); written `/<path>` (`//abs`, as
-/// [`super::roots::allow_rules`] does).
+/// A path as a claude permission rule pattern names it: absolute, UTF-8, no control, glob,
+/// escape, brace or parenthesis characters (it would widen or break the rule); written `/<path>`
+/// (`//abs`, as [`super::roots::allow_rules`] does). `#` and `!` stay allowed: a gitignore-style
+/// pattern gives them a meaning only at its start, and this one always starts with `//`.
 fn rule_path(p: &Path) -> Option<String> {
     let text = p.to_str()?;
     let usable = p.is_absolute()
         && text != "/"
         && !text
             .chars()
-            .any(|c| c.is_control() || "*?[]\\!#{}()".contains(c));
+            .any(|c| c.is_control() || "*?[]\\{}()".contains(c));
     usable.then(|| format!("/{}", text.trim_end_matches('/')))
 }
 
