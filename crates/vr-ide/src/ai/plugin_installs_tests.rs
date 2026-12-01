@@ -16,7 +16,7 @@ use super::{
 };
 use crate::ai::spawn::Kind;
 use crate::ai::{accounts, plugin_fixture, usage};
-use crate::ai_tests::{WAIT, ai_app, pass, script, tool};
+use crate::ai_tests::{ai_app, pass, script, tool};
 use crate::app::App;
 use crate::i18n::Lang;
 
@@ -644,6 +644,13 @@ echo END\n\
 echo READY\n\
 exec cat\n";
 
+/// How long a test waits for a start's snapshot check. The check runs local git (a clone and an
+/// export) on its own thread and the product itself allows it 20 s for a clone plus 30 s for
+/// local git (`FETCH_TIMEOUT`, `LOCAL_TIMEOUT` of the source); under a loaded full run (many
+/// tests cloning at once) it takes several seconds, so the shared 10 s `WAIT` is shorter than a
+/// healthy check can be.
+const CHECK_WAIT: Duration = Duration::from_secs(60);
+
 struct Env {
     d: tempfile::TempDir,
     app: App,
@@ -670,7 +677,14 @@ impl Env {
             .create(&state)
             .unwrap();
         app.ai.state_dir = Some(state.clone());
-        plugin_fixture::install(&mut app, &state);
+        // The first clone is made here, outside what a test times or waits for.
+        let first = plugin_fixture::install(&mut app, &state).wait_first(CHECK_WAIT);
+        assert!(
+            first.snapshot.is_some(),
+            "no first snapshot: {:?}",
+            first.notices
+        );
+        drop(first);
         let history = d.path().join(".home/.claude/projects");
         std::fs::DirBuilder::new()
             .mode(0o700)
@@ -703,7 +717,7 @@ impl Env {
 
     /// Loop passes until no snapshot check waits.
     fn settle(&mut self) {
-        let deadline = Instant::now() + WAIT;
+        let deadline = Instant::now() + CHECK_WAIT;
         loop {
             pass(&mut self.app, Instant::now());
             if self.app.ai.team_start.is_empty() {
@@ -720,7 +734,7 @@ impl Env {
     }
 
     fn starts(&self, n: usize) -> Vec<Logged> {
-        let deadline = Instant::now() + WAIT;
+        let deadline = Instant::now() + CHECK_WAIT;
         loop {
             let text = std::fs::read_to_string(&self.log).unwrap_or_default();
             if text.lines().filter(|l| *l == "END").count() >= n {
@@ -837,7 +851,7 @@ fn an_account_switch_scans_the_new_account() {
     put(&b, SETTINGS, &enabled(&[("ai-dev-team@b-market", true)]));
     put(&b, INSTALLED, &installed(&["ai-dev-team@b-market"]));
     crate::ai::switch::to_account(&mut e.app, 0, Some("b".into()), Instant::now()).unwrap();
-    let deadline = Instant::now() + WAIT;
+    let deadline = Instant::now() + CHECK_WAIT;
     while e.app.ai.sessions[0].account.as_deref() != Some("b") {
         assert!(Instant::now() < deadline, "never switched");
         e.settle();

@@ -12,7 +12,7 @@ use crate::ai::limits::{self, AccountState, Zone};
 use crate::ai::spawn::StartMode;
 use crate::ai::{accounts, switch, usage};
 use crate::ai_tests::{
-    WAIT, ai_app, canonical, pass, press, say, script, tool, wait_exit, wait_for,
+    CHECK_WAIT, WAIT, ai_app, canonical, pass, press, say, script, tool, wait_exit, wait_for,
 };
 use crate::app::{App, Focus};
 use crate::session::{AiSection, AiSession};
@@ -108,7 +108,12 @@ impl Env {
 
     /// Passes at the current time until `done` (real processes need real time).
     fn until(&mut self, what: &str, done: impl Fn(&App) -> bool) {
-        let deadline = Instant::now() + WAIT;
+        self.until_within(WAIT, what, done);
+    }
+
+    /// [`Env::until`] with its own bound, for a step that includes a team copy check.
+    fn until_within(&mut self, wait: Duration, what: &str, done: impl Fn(&App) -> bool) {
+        let deadline = Instant::now() + wait;
         loop {
             pass(&mut self.app, self.t);
             if done(&self.app) {
@@ -141,6 +146,30 @@ impl Env {
         wait_for(&self.app, i, |s| s.contains(want));
         self.step(0);
         self.step(1100);
+    }
+
+    /// Session `i`'s screen shows `want`, the loop's passes going on meanwhile: a prompt the
+    /// loop types waits for a quiet second of the run's output as the loop's pass saw it, and a
+    /// pass that saw the output late (a loaded machine) needs another second to go by. The
+    /// time moves on only while the screen stands still; a stuck run still fails at the deadline.
+    fn until_screen(&mut self, i: usize, want: &str) -> String {
+        let deadline = Instant::now() + WAIT;
+        let mut last = String::new();
+        let mut moved = Instant::now();
+        loop {
+            pass(&mut self.app, self.t);
+            let text = self.app.ai.sessions[i].tab.screen_text();
+            if text.contains(want) {
+                return text;
+            }
+            assert!(Instant::now() < deadline, "timed out; screen:\n{text}");
+            if text == last && moved.elapsed() >= Duration::from_millis(100) {
+                self.step(1100);
+                moved = Instant::now();
+            }
+            last = text;
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     /// Session `i` shows its limit line for a quiet second: the limit event.
@@ -229,7 +258,13 @@ impl Env {
     /// The switch of session `i` to `account` happened and its program printed.
     fn switched(&mut self, i: usize, account: Option<&str>) -> String {
         let want = account.map(str::to_string);
-        self.until("switch", |app| app.ai.sessions[i].account == want);
+        // A team tab's switch first waits for its copy check (a local git run).
+        let wait = if self.app.ai.sessions[i].team {
+            CHECK_WAIT
+        } else {
+            WAIT
+        };
+        self.until_within(wait, "switch", |app| app.ai.sessions[i].account == want);
         let name = account.unwrap_or("default");
         wait_for(&self.app, i, |s| s.contains(&format!("ACCT:{name}")))
     }
@@ -3416,7 +3451,7 @@ fn a_team_tab_switches_with_the_plugin_dir_and_resumes_without_the_first_prompt(
     wait_for(&e.app, i, boxed);
     e.step(0);
     e.step(1100);
-    wait_for(&e.app, i, |s| s.contains(&format!("GOT:{PROMPT}")));
+    e.until_screen(i, &format!("GOT:{PROMPT}"));
     for _ in 0..3 {
         e.step(1100);
     }
@@ -3544,7 +3579,7 @@ fn a_late_switch_answer_leaves_a_switch_in_another_phase_alone() {
     wait_for(&e.app, i, boxed);
     e.step(0);
     e.step(1100);
-    wait_for(&e.app, i, |s| s.contains(&format!("GOT:{PROMPT}")));
+    e.until_screen(i, &format!("GOT:{PROMPT}"));
     for _ in 0..3 {
         e.step(1100);
     }
