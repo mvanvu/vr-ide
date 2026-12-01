@@ -78,7 +78,8 @@ fn quit(app: &mut App, _: CmdArgs) -> CmdResult {
 }
 
 /// Save all: quits once every modified file is saved (stops at a failure or a prompt; a
-/// pending server save keeps the window open while the other files are still saved).
+/// pending server save keeps the window open while the other files are still saved, and the
+/// window quits by itself once the last one lands).
 /// Discard: quits once the buffers are in the recovery folder (D57), and prints where after
 /// the terminal is restored; when that write fails nothing is discarded.
 pub fn answer_quit(app: &mut App, button: usize) {
@@ -88,7 +89,7 @@ pub fn answer_quit(app: &mut App, button: usize) {
     match button {
         0 => {
             // A server save still on its way never stops the tabs after it from saving: the
-            // window stays open until it answers.
+            // window stays open until it answers, then quits once nothing is left unsaved.
             let mut all_saved = true;
             for i in 0..app.docs.len() {
                 if !app.docs[i].is_modified() {
@@ -100,7 +101,11 @@ pub fn answer_quit(app: &mut App, button: usize) {
                     SaveOutcome::Prompted | SaveOutcome::Failed => return,
                 }
             }
-            app.quit = all_saved;
+            if all_saved {
+                app.quit = true;
+            } else {
+                app.remote_ui.leaving = Some(crate::remote::lifecycle::Leave::Quit);
+            }
         }
         1 => {
             let all: Vec<usize> = (0..app.docs.len()).collect();

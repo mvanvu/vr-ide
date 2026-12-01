@@ -531,7 +531,8 @@ pub fn hook_answer(input: &[u8]) -> Option<String> {
 
 /// The state file under the local state folder (the window is LOCAL's; away mode is the
 /// window's, never an SSH place's). `None` while the window holds an SSH place and no LOCAL
-/// session (D160, SEC-R19): away mode then lives in its memory only.
+/// session (D160, SEC-R19): away mode then lives in its memory only, and a toggle made then is
+/// written once a LOCAL session is there ([`flush`]).
 fn state_path(app: &App) -> Option<PathBuf> {
     if !super::uses_local_state(app) {
         return None;
@@ -757,9 +758,14 @@ pub(crate) fn add_denied(app: &mut App, n: u32) {
 /// Writes what this window owes the state file: its toggle first, then its refusals. Each
 /// write tries the lock once; what could not be written waits for the next tick.
 fn flush(app: &mut App) {
-    if state_path(app).is_none() {
+    if app.ai.state_dir.is_none() {
         app.away.owed_toggle = None;
         app.away.owed_denied = 0;
+        return;
+    }
+    // An SSH-only window (D160) keeps what it owes: the user's toggle waits in memory and the
+    // first pass with a LOCAL session writes it before the file is read (USER-13).
+    if state_path(app).is_none() {
         return;
     }
     if let Some(on) = app.away.owed_toggle {

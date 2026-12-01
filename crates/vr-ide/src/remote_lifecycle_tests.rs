@@ -173,6 +173,38 @@ fn remote_lifecycle_kept_notices_name_the_place_and_stay_unchanged_locally() {
     assert!(lifecycle::deleted_wording(&app, PlaceId::LOCAL, "a.txt").is_none());
 }
 
+// ---- disconnect before S10b's per-place close -------------------------------------------------
+
+/// `remote.disconnect` while an SSH place is connected names that place, says closing it
+/// arrives later and closes nothing; it never says the window is not connected (in en and vi).
+/// A window with no SSH place still says it is not connected.
+#[test]
+fn remote_lifecycle_disconnect_names_the_connected_place_and_closes_nothing() {
+    for lang in [crate::i18n::Lang::En, crate::i18n::Lang::Vi] {
+        let (mut app, fx) = window(&[]);
+        app.settings.language = lang;
+        app.notices.clear();
+        app.run_command("remote.disconnect", CmdArgs::None);
+        let said = notices(&app);
+        let later = app.tf("rleave.close_later", &[("target", &TARGET)]);
+        assert!(said.contains(&later), "{lang:?}: {said}");
+        assert!(said.contains(TARGET), "{lang:?}: {said}");
+        assert!(
+            !said.contains(app.t("rleave.not_remote")),
+            "{lang:?}: {said}"
+        );
+        assert!(app.places.ssh(fx.place).is_some_and(|s| s.is_live()));
+        let mut local = crate::app_tests::empty_app();
+        local.settings.language = lang;
+        local.run_command("remote.disconnect", CmdArgs::None);
+        assert!(
+            notices(&local).contains(local.t("rleave.not_remote")),
+            "{lang:?}: {}",
+            notices(&local)
+        );
+    }
+}
+
 // ---- the loop stays awake for server calls (R23 rider) ----------------------------------------
 
 #[test]

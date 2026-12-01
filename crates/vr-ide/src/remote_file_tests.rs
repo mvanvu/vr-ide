@@ -1244,8 +1244,10 @@ fn remote_file_untitled_save_as_leaves_other_files_versions_alone() {
     );
 }
 
+/// Quit's Save All with a server save still on its way: the window stays open and modified
+/// until the link heals, then the save lands and the window quits on its own (USER-13).
 #[test]
-fn remote_file_quit_save_all_with_a_slow_save_stays_open_and_modified() {
+fn remote_file_quit_save_all_with_a_slow_save_quits_once_it_lands() {
     let (mut app, fx) = window(&[], &[("a.txt", b"a\n")]);
     open(&mut app, &fx.local.join("a.txt"));
     append(&mut app, "b\n");
@@ -1266,8 +1268,52 @@ fn remote_file_quit_save_all_with_a_slow_save_stays_open_and_modified() {
     assert!(!app.quit);
     assert!(app.active_doc().unwrap().is_modified());
     fx.handle.heal();
+    assert!(
+        settle(&mut app, 10, |a| a.quit),
+        "no quit after the save landed: {}",
+        notices(&app)
+    );
+    assert_eq!(fs::read(fx.remote.join("a.txt")).unwrap(), b"a\nb\n");
+    assert!(!app.active_doc().unwrap().is_modified());
+}
+
+/// Quit's Save All on a live link: the server save answers and the window quits after it.
+#[test]
+fn remote_file_quit_save_all_quits_after_the_server_save() {
+    let (mut app, fx) = window(&[], &[("a.txt", b"a\n")]);
+    open(&mut app, &fx.local.join("a.txt"));
+    append(&mut app, "b\n");
+    run(&mut app, "app.quit");
+    answer(&mut app, Outcome::Chosen(0));
+    assert!(matches!(
+        app.dialog.as_ref().map(|d| &d.action),
+        Some(DialogAction::Quit)
+    ));
+    answer(&mut app, Outcome::Chosen(0));
+    assert!(
+        settle(&mut app, 10, |a| a.quit),
+        "no quit after Save All: {}",
+        notices(&app)
+    );
+    assert_eq!(fs::read(fx.remote.join("a.txt")).unwrap(), b"a\nb\n");
+}
+
+/// Quit's Save All whose server save fails: the window stays open with the file modified and
+/// says why; it never quits on its own later.
+#[test]
+fn remote_file_quit_save_all_with_a_failed_server_save_stays_open() {
+    let (mut app, fx) = window(&[], &[("a.txt", b"a\n")]);
+    open(&mut app, &fx.local.join("a.txt"));
+    append(&mut app, "b\n");
+    fs::remove_file(fx.remote.join("a.txt")).unwrap();
+    fs::create_dir(fx.remote.join("a.txt")).unwrap();
+    run(&mut app, "app.quit");
+    answer(&mut app, Outcome::Chosen(0));
+    answer(&mut app, Outcome::Chosen(0));
     assert!(settle(&mut app, 10, |a| crate::place_jobs::pending(a) == 0));
-    assert!(!app.quit);
+    settle(&mut app, 1, |_| false);
+    assert!(!app.quit, "{}", notices(&app));
+    assert!(app.active_doc().unwrap().is_modified());
 }
 
 #[test]

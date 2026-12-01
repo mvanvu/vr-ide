@@ -401,17 +401,6 @@ impl App {
         self.dirty = true;
     }
 
-    /// `text` as a notice may show it: LOCAL's folders are named as they are (the window holds
-    /// no server folder in `App.workspace`).
-    fn server_safe(&self, text: String) -> String {
-        text
-    }
-
-    /// An add or open refusal of LOCAL's folders, as it is.
-    fn server_safe_err(&self, e: WorkspaceError) -> WorkspaceError {
-        e
-    }
-
     /// Adds the checked folder. One nested in (or holding) roots is not refused: the Replace
     /// question opens instead (D31) and `Ok(None)` says nothing was added yet.
     fn finish_add(
@@ -427,12 +416,12 @@ impl App {
                 self.ask_replace_nested(path);
                 return Ok(None);
             }
-            Err(e) => return Err(self.server_safe_err(e)),
+            Err(e) => return Err(e),
         };
         self.roots_changed();
         self.remember_first_folder();
         if let Some(r) = self.workspace.get(id) {
-            let msg = self.server_safe(self.tf("ws.added", &[("name", &r.name)]));
+            let msg = self.tf("ws.added", &[("name", &r.name)]);
             self.info(msg);
         }
         Ok(Some(id))
@@ -460,9 +449,6 @@ impl App {
                 )
             }
         };
-        // Server paths and root names in a remote window were named by the server: made safe to
-        // show (SEC-R10). A local window shows them as they are.
-        let message = self.server_safe(message);
         let mut dialog = ConfirmDialog::new(
             self.t("ws.add_folder_title"),
             message,
@@ -691,10 +677,10 @@ impl App {
             ));
         }
         if let Some(r) = self.workspace.get(id) {
-            let msg = self.server_safe(self.tf(
+            let msg = self.tf(
                 "ws.replaced",
                 &[("gone", &gone.join(", ")), ("name", &r.name)],
-            ));
+            );
             self.info(msg);
         }
         true
@@ -757,14 +743,14 @@ impl App {
         &mut self,
         read: Result<(Workspace, Vec<WorkspaceError>), WorkspaceError>,
     ) -> Result<(), WorkspaceError> {
-        let (ws, refused) = read.map_err(|e| self.server_safe_err(e))?;
+        let (ws, refused) = read?;
         for e in refused {
-            self.warn(self.server_safe(self.tf("ws.error", &[("error", &e)])));
+            self.warn(self.tf("ws.error", &[("error", &e)]));
         }
         // The same folders and no file to read again: switching would only close the tabs.
         // A workspace file is still reopened, which takes its current version for /ws save.
         if ws.file().is_none() && ws.paths() == self.workspace.paths() {
-            let msg = self.server_safe(self.tf("ws.already_open", &[("label", &ws.label())]));
+            let msg = self.tf("ws.already_open", &[("label", &ws.label())]);
             self.info(msg);
             return Ok(());
         }

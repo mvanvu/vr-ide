@@ -756,6 +756,33 @@ fn remote_ai_away_toggle_writes_no_state_file_without_a_local_session() {
     assert!(left.is_empty(), "an SSH-only window wrote {left:?}");
 }
 
+/// USER-13, D160: away mode turned on in an SSH-only window is the user's decision. It waits in
+/// memory, and the first pass with a LOCAL session writes it; the older file value never
+/// replaces it.
+#[test]
+fn remote_ai_away_toggle_in_an_ssh_only_window_survives_until_a_local_session() {
+    use crate::ai::away::{STATE_FILE, StateRead, state_of, tick, write_state};
+    let (_d, root) = project();
+    let (mut app, _s) = remote_ai_app(&root);
+    let state = tempfile::tempdir().unwrap();
+    app.ai.state_dir = Some(state.path().to_path_buf());
+    let file = state.path().join(STATE_FILE);
+    write_state(&file, false, 0).unwrap();
+    fake_server_session(&mut app, &root, TermStatus::Exited(0));
+    app.run_command("ai.away", crate::commands::CmdArgs::None);
+    assert!(app.away.on, "the toggle holds in this window");
+    tick(&mut app, Instant::now());
+    assert_eq!(state_of(&file), StateRead::Read(false, 0), "no write yet");
+    fake_session(&mut app, &root, TermStatus::Exited(0));
+    tick(&mut app, Instant::now());
+    assert!(app.away.on, "the file's older value replaced the toggle");
+    assert!(
+        matches!(state_of(&file), StateRead::Read(true, _)),
+        "the toggle was never written: {:?}",
+        state_of(&file)
+    );
+}
+
 /// D160: the plugin's start cleanup and prefetch wait while the window holds an SSH place and
 /// no LOCAL session (no local state work); the first pass with a LOCAL session runs both.
 #[test]

@@ -654,9 +654,30 @@ fn go(app: &mut App, leave: Leave) {
 
 /// `remote.disconnect`: the window-level disconnect of the old single-place window is gone
 /// (the window stays local); closing an SSH place is per place (S10b, `close_place_asking`).
-/// Says the window itself is not connected.
+/// Until then it names the place it would close (the active one when it is an SSH place, else
+/// every SSH place) and says closing arrives later; with no SSH place, that there is none.
 pub fn disconnect(app: &mut App) {
-    let text = app.t("rleave.not_remote").to_string();
+    let active = app.active_place();
+    let ids: Vec<_> = if active.is_local() {
+        app.places.all().iter().map(|s| s.id()).collect()
+    } else {
+        vec![active]
+    };
+    if ids.is_empty() {
+        let text = app.t("rleave.not_remote").to_string();
+        app.warn(text);
+        return;
+    }
+    let names: Vec<String> = ids
+        .into_iter()
+        .map(|id| crate::ai::remote::host(app, id))
+        .collect();
+    close_later(app, &names.join(", "));
+}
+
+/// Closing SSH place(s) `target` from this window arrives with S10b: said, nothing is closed.
+fn close_later(app: &mut App, target: &str) {
+    let text = app.tf("rleave.close_later", &[("target", &target)]);
     app.warn(text);
 }
 
@@ -668,9 +689,9 @@ pub fn disconnect_now(app: &mut App) {
 
 /// Closes SSH place `id`, asking first when something of it is still open (plan ssh-ws §2
 /// Close). S10b builds the per-place close; until then the place is told not closable here.
-pub fn close_place_asking(app: &mut App, _id: crate::places::PlaceId) {
-    let text = app.t("rleave.not_remote").to_string();
-    app.warn(text);
+pub fn close_place_asking(app: &mut App, id: crate::places::PlaceId) {
+    let target = crate::ai::remote::host(app, id);
+    close_later(app, &target);
 }
 
 /// Reconnects SSH place `id` (plan ssh-ws §2 Drop: click or Enter on a dropped place): one

@@ -446,7 +446,7 @@ impl Cleanup {
     }
 }
 
-/// The window's local roots (a remote window has none here).
+/// LOCAL's workspace roots; an SSH place's folders are never among them.
 fn local_roots(app: &App) -> Vec<PathBuf> {
     let mut v = app.workspace.paths();
     v.sort();

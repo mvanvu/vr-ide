@@ -2224,9 +2224,11 @@ fn section_header_x_closes_and_enter_reconnects_its_place() {
             (Reconnect, id)
         ]
     );
-    // Until S10b the lifecycle acts only on the old remote window's place: this one is told so.
+    // Until S10b a place is not closed from here: the x's notice names it.
     let n: Vec<String> = app.notices.iter().map(|n| n.text.clone()).collect();
-    assert!(n.contains(&app.t("rleave.not_remote").to_string()), "{n:?}");
+    let target = crate::ai::remote::host(&app, id);
+    let later = app.tf("rleave.close_later", &[("target", &target)]);
+    assert!(n.contains(&later), "{n:?}");
     // The header is no folder: no menu, no file command acts on it.
     app.explorer.cursor = header;
     app.notices.clear();

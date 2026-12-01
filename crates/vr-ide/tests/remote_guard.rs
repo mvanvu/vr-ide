@@ -1790,10 +1790,11 @@ fn remote_guard_save_terminal_and_ai_start_reach_the_server() {
 
 /// AC-R17 variant: the server folder is the local `HOME`, so its `.config/vr-ide` and
 /// `.local/state/vr-ide` paths are vr-ide's own folders, which the fence allows. Every command
-/// and slash command runs; the server's `notes.txt` in those folders is edited, saved, created
-/// beside and deleted through the window; the local files of the same paths stay as they were.
+/// and slash command runs; the server's `notes.txt` in those folders is edited, saved and saved
+/// as through the window; the local files of the same paths stay as they were. Creating and
+/// deleting a file there from a section row is [`remote_guard_home_overlap_explorer_commands`]
+/// (S10a3).
 #[test]
-#[ignore = "S10a3 (D151): explorer file commands on a section"]
 fn remote_guard_home_overlap_sweep() {
     let _g = lock(&LOCK);
     let m = Machine::new(Layout::Home);
@@ -1803,7 +1804,7 @@ fn remote_guard_home_overlap_sweep() {
     let config = root.join(".config/vr-ide");
     let notes = config.join("notes.txt");
     let s_config = m.served(&config);
-    let (n, c, sc) = (&notes, &config, &s_config);
+    let (n, sc) = (&notes, &s_config);
     let mut wrong = Vec::new();
     wrong.extend(
         sweep.step("home: save a server file in .config/vr-ide", None, &|app| {
@@ -1823,6 +1824,43 @@ fn remote_guard_home_overlap_sweep() {
         }),
     );
     wrong.extend(
+        sweep.step("home: save as into .local/state/vr-ide", None, &|app| {
+            open_tab(app, n);
+            let to = root.join(".local/state/vr-ide/copied.txt");
+            app.run_command("file.save_as", CmdArgs::Path(to.clone()));
+            let st = m.served(&to);
+            assert!(settle(app, ANSWER, |_| st.is_file()));
+        }),
+    );
+    wrong.extend(sweep_commands(&sweep, n, n, &root.join("src")));
+    wrong.extend(sweep_slash(&sweep, &n.display().to_string(), n));
+    wrong.extend(sweep.finish());
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    let local = m.decoy.join(".config/vr-ide");
+    assert_eq!(
+        std::fs::read_to_string(local.join("notes.txt")).unwrap(),
+        format!("local notes {LOCAL_MARK}\n")
+    );
+    assert!(!m.decoy.join(".local/state/vr-ide/copied.txt").exists());
+}
+
+/// The explorer half of the home-overlap case: from a section row, a new file is made in the
+/// server's `.config/vr-ide` and the server's `notes.txt` there is deleted; the local files of
+/// the same paths stay as they were. A section's rows take no file command before S10a3.
+#[test]
+#[ignore = "S10a3 (D151): explorer file commands on a section"]
+fn remote_guard_home_overlap_explorer_commands() {
+    let _g = lock(&LOCK);
+    let m = Machine::new(Layout::Home);
+    let host = Host::serving(&m);
+    let sweep = Sweep::new(&m, &host);
+    let root = host.root.clone();
+    let config = root.join(".config/vr-ide");
+    let notes = config.join("notes.txt");
+    let s_config = m.served(&config);
+    let (n, c, sc) = (&notes, &config, &s_config);
+    let mut wrong = Vec::new();
+    wrong.extend(
         sweep.step("home: new file in .config/vr-ide", None, &|app| {
             show_hidden(app);
             expand(app, &root.join(".config"));
@@ -1834,18 +1872,6 @@ fn remote_guard_home_overlap_sweep() {
             assert!(settle(app, ANSWER, |_| sc.join("probe.txt").is_file()));
         }),
     );
-    wrong.extend(
-        sweep.step("home: save as into .local/state/vr-ide", None, &|app| {
-            open_tab(app, n);
-            let to = root.join(".local/state/vr-ide/copied.txt");
-            app.run_command("file.save_as", CmdArgs::Path(to.clone()));
-            let st = m.served(&to);
-            assert!(settle(app, ANSWER, |_| st.is_file()));
-        }),
-    );
-    wrong.extend(sweep_commands(&sweep, n, n, &root.join("src")));
-    wrong.extend(sweep_slash(&sweep, &n.display().to_string(), n));
-    sweep.reseed.set(false);
     wrong.extend(sweep.step("home: delete the server's notes", None, &|app| {
         show_hidden(app);
         expand(app, &root.join(".config"));
@@ -1864,17 +1890,31 @@ fn remote_guard_home_overlap_sweep() {
         format!("local notes {LOCAL_MARK}\n")
     );
     assert!(!local.join("probe.txt").exists());
-    assert!(!m.decoy.join(".local/state/vr-ide/copied.txt").exists());
 }
 
-/// AC-R20, SEC-R9 (rider of R25's QC): a `--session` window that became remote and holds the
+/// AC-R20, SEC-R9 (rider of R25's QC): a `--session` window that holds an SSH place with the
 /// server folder, a tab, an expanded folder, a server terminal and a server AI session saves
-/// session.toml with that folder in `[remote]` only: `roots`, tabs, expanded folders, terminal
-/// and AI folders stay empty. Started again, the session opens no folder and nothing local,
-/// and lists the server folder as a recent remote row.
+/// session.toml with `roots`, tabs, expanded folders, terminal and AI folders empty, and the
+/// server folder nowhere but in `[remote]` (when there is one). The recent files hold nothing
+/// of it. Started again, the session opens no folder and nothing local. The `[remote]` section
+/// and the recent remote row are [`remote_guard_session_saves_the_server_folder_in_remote`]
+/// (S11).
+#[test]
+fn remote_guard_session_keeps_the_server_folder_out_of_roots() {
+    session_case(false);
+}
+
+/// The S11 half of [`remote_guard_session_keeps_the_server_folder_out_of_roots`]: the saved
+/// session holds the server folder once, in `[remote]` for its host, and the session started
+/// again lists it as a recent remote row.
 #[test]
 #[ignore = "S11: per-place session save"]
-fn remote_guard_session_keeps_the_server_folder_out_of_roots() {
+fn remote_guard_session_saves_the_server_folder_in_remote() {
+    session_case(true);
+}
+
+/// The session case; `remote_rows` adds the `[remote]` and recent-row checks (S11).
+fn session_case(remote_rows: bool) {
     let _g = lock(&LOCK);
     let m = Machine::new(Layout::Plain);
     let host = Host::serving(&m);
@@ -1912,14 +1952,17 @@ fn remote_guard_session_keeps_the_server_folder_out_of_roots() {
             assert!(saved.tabs.is_empty() && saved.expanded.is_empty(), "{text}");
             assert!(saved.terminal.folders.is_empty(), "{text}");
             assert!(saved.ai.sessions.is_empty(), "{text}");
-            let remote = saved.remote.as_ref().expect("[remote]");
-            assert_eq!(remote.host, TARGET);
-            assert_eq!(remote.folders, vec![r.clone()]);
+            // The server folder is written once at most, and only with a `[remote]` section.
             assert_eq!(
                 text.matches(r.to_str().unwrap()).count(),
-                1,
+                usize::from(saved.remote.is_some()),
                 "the server folder in [remote] only: {text}"
             );
+            if remote_rows {
+                let remote = saved.remote.as_ref().expect("[remote]");
+                assert_eq!(remote.host, TARGET);
+                assert_eq!(remote.folders, vec![r.clone()]);
+            }
             // The other stores AC-R20 names (review R35 F6): the recent files, in memory and
             // on disk, and the recent workspaces hold nothing of the server.
             assert!(app.recent.is_empty(), "recent files: {:?}", app.recent);
@@ -1937,9 +1980,11 @@ fn remote_guard_session_keeps_the_server_folder_out_of_roots() {
             assert!(!ssh_active(app), "no automatic connection (D36 Q3)");
             assert!(app.workspace.is_empty(), "no root from a remote session");
             assert!(app.docs.is_empty(), "the decoy file is not opened");
-            let first = app.remote_ui.recent.first().expect("a recent remote row");
-            assert_eq!(first.host, TARGET);
-            assert_eq!(first.folders, vec![r.clone()]);
+            if remote_rows {
+                let first = app.remote_ui.recent.first().expect("a recent remote row");
+                assert_eq!(first.host, TARGET);
+                assert_eq!(first.folders, vec![r.clone()]);
+            }
         }),
     );
     wrong.extend(sweep.finish());

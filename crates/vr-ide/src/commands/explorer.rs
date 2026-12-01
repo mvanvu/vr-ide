@@ -281,7 +281,8 @@ const ROOT_CHECK_WAIT: Duration = vr_remote::fs_cache::LIST_WAIT;
 /// the selection. Folders are read only when expanded (huge trees cost nothing until then).
 #[derive(Debug, Clone)]
 pub struct Explorer {
-    /// Where folders are listed: the local disk or the server (remote window).
+    /// Where LOCAL's own tree is listed (the window's [`App::fs`]); a section lists through its
+    /// place instead (`section`).
     pub fs: ExplorerFs,
     /// The place these folders are on: LOCAL for the window's own tree, the SSH place for a
     /// section's tree.
