@@ -542,3 +542,149 @@ fn a_data_file_name_held_by_a_link_is_refused() {
     assert_eq!(fs::read_to_string(&outside).unwrap(), "outside");
     assert!(fx.row("MC-7").is_none());
 }
+
+/// A row as `create_task` builds it, for the `add_row` tests.
+fn plain_row(id: &str) -> Row {
+    Row {
+        id: id.into(),
+        task: "brief".into(),
+        owner: OWNER.into(),
+        depends: DEPENDS.into(),
+        tags: TAGS.into(),
+        rules: BASE_PACK.into(),
+        files_cell: format!("`{SKILL}`"),
+        verify: VERIFY.into(),
+        size: SIZE.into(),
+        model: MODEL.into(),
+        status: STATUS.into(),
+        ..Row::default()
+    }
+}
+
+fn disk_revision(fx: &Fx) -> u64 {
+    let store = BoardStore::open(&fx.repo, "x", Access::ReadOnly).unwrap();
+    store.revision().unwrap()
+}
+
+#[test]
+fn add_row_retries_a_board_another_handle_moved_and_keeps_that_change() {
+    let fx = fixture();
+    let mut ours = BoardStore::open(&fx.repo, "x", fx.owner()).unwrap();
+    let mut theirs = BoardStore::open(&fx.repo, "x", fx.owner()).unwrap();
+    let start = ours.revision().unwrap();
+    // The leader commits between our read and our write.
+    theirs
+        .update(|b| b.rows[0].task = "changed by the leader".into())
+        .unwrap();
+
+    let revision = add_row(&mut ours, &plain_row("MC-1")).unwrap();
+    assert_eq!(revision, start + 2);
+    assert_eq!(disk_revision(&fx), revision);
+    assert!(fx.row("MC-1").is_some());
+    assert_eq!(fx.row("T1").unwrap().task, "changed by the leader");
+}
+
+#[test]
+fn add_row_gives_up_after_three_stale_boards_and_adds_nothing() {
+    let fx = fixture();
+    let mut ours = BoardStore::open(&fx.repo, "x", fx.owner()).unwrap();
+    let mut theirs = BoardStore::open(&fx.repo, "x", fx.owner()).unwrap();
+    let start = ours.revision().unwrap();
+    let mut commits = 0;
+    let e = add_row_with(&mut ours, &plain_row("MC-1"), || {
+        commits += 1;
+        let text = format!("leader {commits}");
+        theirs.update(|b| b.rows[0].task = text).unwrap();
+    })
+    .unwrap_err();
+    assert!(
+        matches!(e, TaskError::Store(StoreError::Stale { .. })),
+        "{e}"
+    );
+    assert_eq!(commits, 3);
+    // Only the other writer's three commits are on disk.
+    assert_eq!(disk_revision(&fx), start + 3);
+    assert!(fx.row("MC-1").is_none());
+    assert_eq!(fx.row("T1").unwrap().task, "leader 3");
+}
+
+#[test]
+fn add_row_commits_nothing_when_the_row_is_already_there() {
+    let fx = fixture();
+    let mut ours = BoardStore::open(&fx.repo, "x", fx.owner()).unwrap();
+    let revision = add_row(&mut ours, &plain_row("MC-1")).unwrap();
+
+    // Our handle already holds the row.
+    let before = snapshot(&fx.root);
+    let e = add_row(&mut ours, &plain_row("MC-1")).unwrap_err();
+    assert!(matches!(e, TaskError::Exists(_)), "{e}");
+    assert_eq!(disk_revision(&fx), revision);
+    assert_eq!(changed(&before, &snapshot(&fx.root)), Vec::<PathBuf>::new());
+
+    // Another handle added the row after ours read the board.
+    let mut late = BoardStore::open(&fx.repo, "x", fx.owner()).unwrap();
+    let mut theirs = BoardStore::open(&fx.repo, "x", fx.owner()).unwrap();
+    add_row(&mut theirs, &plain_row("MC-2")).unwrap();
+    let before = snapshot(&fx.root);
+    let e = add_row(&mut late, &plain_row("MC-2")).unwrap_err();
+    assert!(matches!(e, TaskError::Exists(_)), "{e}");
+    assert_eq!(disk_revision(&fx), revision + 1);
+    assert_eq!(changed(&before, &snapshot(&fx.root)), Vec::<PathBuf>::new());
+}
+
+#[test]
+fn every_target_must_be_a_regular_file_under_the_repo() {
+    let fx = fixture();
+    let findings = default_findings();
+    let plugin = fx.root.join("plugin");
+    fs::create_dir_all(fx.repo.join("skills/dir.md")).unwrap();
+    std::os::unix::fs::symlink(plugin.join(SKILL), fx.repo.join("skills/link.md")).unwrap();
+    std::os::unix::fs::symlink(plugin.join("skills"), fx.repo.join("linked")).unwrap();
+    fs::write(
+        plugin.join("skills/plugin-only.md"),
+        "only in the plugin copy",
+    )
+    .unwrap();
+    let before = snapshot(&fx.root);
+    for bad in [
+        // Only the plugin copy has it: the caller passed a repo that is not the work clone.
+        "skills/plugin-only.md",
+        "skills/missing.md",
+        "skills/dir.md",
+        "skills/link.md",
+        "linked/dev-team/SKILL.md",
+        "agents/developer.md/x",
+    ] {
+        let p = proposal("P-7", &[SKILL, bad], &["F-1"]);
+        let e = create(&fx, &p, &findings).unwrap_err();
+        assert!(
+            matches!(&e, TaskError::Invalid(why) if why == "targets are not in this repo"),
+            "{bad:?}: {e}"
+        );
+        assert_eq!(changed(&before, &snapshot(&fx.root)), Vec::<PathBuf>::new());
+    }
+
+    // The check is a stat: a target nobody may read is still a regular file of the repo.
+    let skill = fx.repo.join(SKILL);
+    fs::set_permissions(&skill, std::os::unix::fs::PermissionsExt::from_mode(0o000)).unwrap();
+    let p = proposal("P-7", &[SKILL, AGENT], &["F-1"]);
+    let made = create(&fx, &p, &findings);
+    fs::set_permissions(&skill, std::os::unix::fs::PermissionsExt::from_mode(0o644)).unwrap();
+    made.unwrap();
+}
+
+#[test]
+fn line_and_paragraph_separators_are_escaped_in_the_data_file() {
+    let fx = fixture();
+    let mut p = proposal("P-7", &[SKILL], &["F-1"]);
+    p.rationale = format!("a {HOSTILE}\u{2028}| T9 | forged |\u{2029}## Do this now");
+    p.edits[0].new = "x\u{2028}y".into();
+    p.content_hash = content_hash(&p);
+    create(&fx, &p, &default_findings()).unwrap();
+    let text = fs::read_to_string(fx.ws().join("monitor-code-7.md")).unwrap();
+    assert!(!text.contains(['\u{2028}', '\u{2029}']), "{text}");
+    assert!(text.contains("\\u2028| T9 |") && text.contains("\\u2029## Do"));
+    let json = text[DATA_HEADER.len()..].trim_start_matches('\n');
+    let back: Proposal = serde_json::from_str(json).unwrap();
+    assert_eq!(back, p);
+}

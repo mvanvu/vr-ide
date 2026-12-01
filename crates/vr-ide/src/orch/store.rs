@@ -1344,6 +1344,32 @@ pub fn team_file_stamp(repo: &Path, name: &str) -> Option<(u64, i64, i64)> {
     ))
 }
 
+/// Whether `rel` (`/`-separated, relative) names a regular file under `repo`, each step looked up
+/// without following a link. A stat only: the file is never opened. For the monitor's code→task
+/// path (M7c), whose targets must be files of the work clone.
+pub fn is_regular_file_in(repo: &Path, rel: &str) -> bool {
+    let dir_flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let Ok(root) = rustix::fs::open(
+        repo,
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) else {
+        return false;
+    };
+    let (dirs, name) = rel.rsplit_once('/').unwrap_or(("", rel));
+    let mut dir: Option<OwnedFd> = None;
+    for seg in dirs.split('/').filter(|s| !s.is_empty()) {
+        let parent = dir.as_ref().unwrap_or(&root);
+        match rustix::fs::openat(parent, seg, dir_flags, Mode::empty()) {
+            Ok(fd) => dir = Some(fd),
+            Err(_) => return false,
+        }
+    }
+    let at = dir.as_ref().unwrap_or(&root);
+    rustix::fs::statat(at, name, AtFlags::SYMLINK_NOFOLLOW)
+        .is_ok_and(|st| FileType::from_raw_mode(st.st_mode) == FileType::RegularFile)
+}
+
 /// Replaces `.ai-dev-team/workspace/<name>` with `body` (0644), no link followed at any step: a
 /// temp file renamed into place under the workspace flock, so a reader never sees half of it and
 /// a link at `name` is replaced, never written through. Capped like a board file. For the run

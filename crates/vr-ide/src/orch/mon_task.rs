@@ -6,7 +6,8 @@
 //! are the targets, the proposal number and the finding ids, each taken only in a fixed alphabet
 //! (plain paths, `P-<n>`, `F-<n>`), and the rule packs, taken only from a fixed list. All other
 //! proposal and finding text goes to `<workspace>/monitor-code-<n>.md` alone, as JSON after a
-//! fixed data header. No target file is read or written here.
+//! fixed data header. No target file is read or written here; each is only stat'ed (no-follow)
+//! to be a regular file of the repo.
 
 use std::fmt;
 use std::path::Path;
@@ -96,6 +97,10 @@ impl From<StoreError> for TaskError {
 /// `approved_at` is the Unix time of the user's yes. Every check runs before the first write.
 /// A data file with the same bytes (left by a call interrupted before the row) is kept; any
 /// other file of that name, or an existing row, refuses the call.
+///
+/// `repo` is the clone whose board runs the row and whose files the targets name: for a
+/// plugin-root proposal M9 passes the work clone of the plugin (D169 amended, plan-p4), never the
+/// watched project. Each target must already be a regular file there (no-follow stat).
 pub fn create_task(
     repo: &Path,
     feature: &str,
@@ -112,6 +117,7 @@ pub fn create_task(
     let n = number(&stored.id, "P-")
         .ok_or_else(|| TaskError::Invalid("the proposal id is not P-<n>".into()))?;
     let targets = checked_targets(&stored.targets)?;
+    check_in_repo(repo, &targets)?;
     let cited = cited_findings(&stored.findings, findings)?;
     let data_name = data_file_name(n);
     let data_path = format!("{}/{}/{data_name}", store::TEAM_DIR, store::WORKSPACE_DIR);
@@ -152,11 +158,40 @@ pub fn create_task(
         None => store::write_team_file(repo, &data_name, body.as_bytes())?,
     }
 
+    let revision = add_row(&mut board, &row)?;
+    Ok(Created {
+        row_id: row.id,
+        data_file: data_path,
+        revision,
+    })
+}
+
+/// Adds `row` (as the rendered markdown reads it back) to the board and returns the revision
+/// holding it. A board that moved since the handle last read it is retried on the newer board up
+/// to [`STALE_TRIES`] times; a row with that id already there is `Exists`.
+fn add_row(board: &mut BoardStore, row: &Row) -> Result<u64, TaskError> {
+    add_row_with(board, row, || {})
+}
+
+/// [`add_row`] with `before_update` run before each commit attempt (tests commit through a
+/// second handle there to make the board stale).
+fn add_row_with(
+    board: &mut BoardStore,
+    row: &Row,
+    mut before_update: impl FnMut(),
+) -> Result<u64, TaskError> {
+    let exists = || TaskError::Exists(format!("row {}", row.id));
     let mut tries = 0;
     loop {
         tries += 1;
+        // The handle holds the board of the revision `update` commits on (a stale one is
+        // refreshed and refused), so a row found here is never committed again as a no-op.
         let current = board.board().ok_or(TaskError::Store(StoreError::NoBoard))?;
+        if current.row(&row.id).is_some() {
+            return Err(exists());
+        }
         let stored_row = read_back(current, row.clone())?;
+        before_update();
         let mut added = false;
         let result = board.update(|b| {
             if b.row(&stored_row.id).is_none() {
@@ -165,21 +200,22 @@ pub fn create_task(
             }
         });
         match result {
-            Ok(revision) if added => {
-                return Ok(Created {
-                    row_id: row.id.clone(),
-                    data_file: data_path,
-                    revision,
-                });
-            }
-            Ok(_) => return Err(TaskError::Exists(format!("row {}", row.id))),
-            Err(StoreError::Stale { .. }) if tries < STALE_TRIES => {
-                if has_row(&board) {
-                    return Err(TaskError::Exists(format!("row {}", row.id)));
-                }
-            }
+            Ok(revision) if added => return Ok(revision),
+            Ok(_) => return Err(exists()),
+            Err(StoreError::Stale { .. }) if tries < STALE_TRIES => {}
             Err(e) => return Err(TaskError::Store(e)),
         }
+    }
+}
+
+/// Every target is a regular file under `repo`, each path step looked up without following a
+/// link. A stat only: no target is opened for reading. M9 passes the work clone as `repo`
+/// (D169 amended), so a target only the plugin copy has is refused here.
+fn check_in_repo(repo: &Path, targets: &[&str]) -> Result<(), TaskError> {
+    if targets.iter().all(|t| store::is_regular_file_in(repo, t)) {
+        Ok(())
+    } else {
+        Err(TaskError::Invalid("targets are not in this repo".into()))
     }
 }
 
@@ -340,10 +376,15 @@ pub fn data_file_name(n: u32) -> String {
 }
 
 /// The data file: [`DATA_HEADER`], a blank line, the stored proposal as pretty JSON. JSON keeps
-/// every newline and control character of the proposal inside an escaped string, so no
-/// proposal text can start a line of its own.
+/// every newline and control character of the proposal inside an escaped string, and U+2028 /
+/// U+2029 (which `serde_json` leaves raw, and some renderers break lines on) are escaped here,
+/// so no proposal text can start a line of its own.
 pub(crate) fn data_file_body(p: &Proposal) -> Option<String> {
-    let json = serde_json::to_string_pretty(p).ok()?;
+    // Both characters can only occur inside JSON strings, where ` ` is the same value.
+    let json = serde_json::to_string_pretty(p)
+        .ok()?
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029");
     Some(format!("{DATA_HEADER}\n{json}\n"))
 }
 
