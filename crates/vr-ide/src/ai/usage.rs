@@ -559,8 +559,9 @@ impl Warned {
 }
 
 /// After a new report of session `i`: one warning per window that reached [`WARN_PERCENT`],
-/// once per window (a new reset time is a new window).
-pub(crate) fn warn_high(app: &mut crate::app::App, i: usize, now: i64) {
+/// once per window (a new reset time is a new window). `now` is the wall clock for the reset
+/// times, `at` the loop's clock the notices expire on (the one `background_pass` is given).
+pub(crate) fn warn_high(app: &mut crate::app::App, i: usize, now: i64, at: Instant) {
     let Some(s) = app.ai.sessions.get_mut(i) else {
         return;
     };
@@ -603,7 +604,7 @@ pub(crate) fn warn_high(app: &mut crate::app::App, i: usize, now: i64) {
         app.push_notice(crate::app::Notice {
             level: crate::app::NoticeLevel::Warning,
             text,
-            expires: Some(Instant::now() + USAGE_WARN_TTL),
+            expires: Some(at + USAGE_WARN_TTL),
             until_next: false,
             detail: None,
         });
