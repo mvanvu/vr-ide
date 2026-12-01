@@ -185,6 +185,9 @@ const LOCAL_STATE: &[&str] = &[
     // them through `prio`; docker checks its local socket. Reached only from a cleanup pass.
     "cleanup/cat/mod.rs",
     "cleanup/cat/docker.rs",
+    // DC4: the tool caches size the folder each tool names (walk, canonicalize) and read the
+    // user's `/proc` entries for the busy check. Reached only from a cleanup pass.
+    "cleanup/cat/tools.rs",
     // DC2: the team janitor works only on the window's LOCAL roots (`app.workspace`, never an
     // SSH place, D153) inside team repos, plus vr-ide's own `<state>/team` leftovers.
     "cleanup/janitor.rs",
