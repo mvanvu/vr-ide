@@ -17,6 +17,10 @@ use crate::commands::CmdArgs;
 use crate::session::{AiSection, AiSession};
 
 pub(crate) const WAIT: Duration = Duration::from_secs(10);
+/// What a wait that includes a team start's snapshot check may take: the product allows the
+/// first check a clone (`FETCH_TIMEOUT`, 20 s) and local git (`LOCAL_TIMEOUT`, 30 s), so a
+/// healthy check can outlast [`WAIT`] when the whole suite runs at once.
+pub(crate) const CHECK_WAIT: Duration = Duration::from_secs(60);
 
 /// Prints its arguments and folder, then echoes what it is sent (an agent waiting for input).
 /// The `ARGV:` line is one write, so a test that sees `ARGV:` sees the whole line.
