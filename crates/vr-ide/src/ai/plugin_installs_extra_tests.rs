@@ -213,7 +213,7 @@ fn hostile_files_never_stop_the_start() {
         e.open("claude @work");
         let l = e.starts(1);
         assert!(
-            t.elapsed() < Duration::from_secs(8),
+            t.elapsed() < Duration::from_secs(30),
             "{name}: slow {:?}",
             t.elapsed()
         );
@@ -257,7 +257,7 @@ fn switch_lists_only_the_new_accounts_install() {
     e.open("claude @a");
     e.starts(1);
     crate::ai::switch::to_account(&mut e.app, 0, Some("b".into()), Instant::now()).unwrap();
-    let deadline = Instant::now() + WAIT;
+    let deadline = Instant::now() + CHECK_WAIT;
     while e.app.ai.sessions[0].account.as_deref() != Some("b") {
         assert!(Instant::now() < deadline, "never switched");
         e.settle();

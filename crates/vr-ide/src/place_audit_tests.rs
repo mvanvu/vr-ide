@@ -163,6 +163,20 @@ const LOCAL_STATE: &[&str] = &[
     // P4-3: the state-folder migration takes a `LocalPath` only (made by `At::local`), and the
     // team start refuses remote windows before it; no-follow checks of its own.
     "orch/migrate.rs",
+    // DC1: the disk cleanup engine's own folder `<state>/cleanup` (0700, owner-checked, opened
+    // without following links), `/proc` and `/sys` readings and its low-priority children.
+    // `cleanup::tick` returns first in a remote window (no thread, no file, no process); runtime
+    // check: tests/remote_guard.rs sweeps run the event loop's background pass in remote windows.
+    // Listed file by file: later cleanup rows (tool children, code-root walks) add their own.
+    "cleanup/mod.rs",
+    "cleanup/fsx.rs",
+    "cleanup/lock.rs",
+    "cleanup/log.rs",
+    "cleanup/prio.rs",
+    "cleanup/probe.rs",
+    "cleanup/procscan.rs",
+    "cleanup/registry.rs",
+    "cleanup/throttle.rs",
 ];
 
 /// A line whose `//` comment (never a string literal), or the comment block right above it,
