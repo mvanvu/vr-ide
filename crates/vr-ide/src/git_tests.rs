@@ -727,11 +727,6 @@ fn removing_a_root_and_exit_shut_the_git_workers_down() {
 
 // ---- AC-1 / AC-16e: nothing blocks the UI thread -----------------------------------------------
 
-/// A `git` that sleeps 2 s before every command.
-fn slow_git(f: &Fixture) -> vr_git::Options {
-    shim_git(f, "sleep 2\nexec {git} \"$@\"\n")
-}
-
 /// Options whose `git` is the shell script `body` (`{git}` = the real git), first in PATH.
 pub(crate) fn shim_git(f: &Fixture, body: &str) -> vr_git::Options {
     let bin = f.base.join("slowbin");
@@ -818,13 +813,23 @@ fn git_never_runs_on_the_ui_thread() {
     let f = Fixture::new();
     let p = f.commit("a.txt", "a\n", "c1");
     let (mut app, _) = test_app(&f.dir);
-    app.git.options = slow_git(&f);
+    // Every git command sleeps, then leaves a marker, then runs. A git call made on the UI
+    // thread would have to finish (marker present) before the tick that made it returned, so
+    // "no marker after the ticks" proves nothing waited for git, without reading a wall clock
+    // that a loaded machine stretches (a 1.5 s bound failed at 1.79 s and a 5 s one at 6 s).
+    let done = f.base.join("git-finished");
+    app.git.options = shim_git(
+        &f,
+        &format!(
+            "sleep 30\ntouch '{}'\nexec {{git}} \"$@\"\n",
+            done.display()
+        ),
+    );
     app.git.debounce = Duration::ZERO;
     app.settings.git_inline_blame = true;
     // Nothing starts before start_git (main calls it after the first frame).
     app.tick(Instant::now());
     assert!(!app.git.discovering() && app.git.repo_count() == 0);
-    let t = Instant::now();
     app.start_git();
     app.open_path(&p).unwrap();
     for _ in 0..20 {
@@ -832,9 +837,8 @@ fn git_never_runs_on_the_ui_thread() {
         let _ = draw(&mut app, 80, 24);
     }
     assert!(
-        t.elapsed() < Duration::from_millis(1500),
-        "the UI thread waited for git: {:?}",
-        t.elapsed()
+        !done.exists(),
+        "the UI thread waited for a git command to finish"
     );
     app.git.shutdown();
 }

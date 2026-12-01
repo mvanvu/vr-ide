@@ -303,11 +303,10 @@ fn sec_s4_fifty_listed_hosts_run_no_probe() {
     let mut f = fx_with("", &config);
     let t0 = Instant::now();
     slash(&mut f.app, "/ssh ");
-    assert!(
-        t0.elapsed() < Duration::from_millis(200),
-        "{:?}",
-        t0.elapsed()
-    );
+    // A hang detector, not a speed test: "no probe" is proved by the empty log below, and a
+    // probe that waited on a host would take far longer than WAIT. 200 ms was real work on a
+    // loaded machine.
+    assert!(t0.elapsed() < WAIT, "{:?}", t0.elapsed());
     assert_eq!(titles(&f.app).len(), 50);
     typ(&mut f.app, "h4");
     assert_eq!(titles(&f.app).len(), 11);

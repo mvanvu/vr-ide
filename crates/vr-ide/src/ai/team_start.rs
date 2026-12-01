@@ -822,11 +822,13 @@ fn start_new(
 }
 
 /// Tests: waits for the answer of the first waiting check and goes on with it, whatever order
-/// the threads answer in (the loop takes them as they come).
+/// the threads answer in (the loop takes them as they come). The check runs a git clone, which
+/// takes tens of seconds when the machine runs the whole suite; a timeout here would be
+/// taken for "the worker ended without an answer" and fail the switch, so it is generous.
 #[cfg(test)]
 pub(crate) fn finish_first(app: &mut App) {
     let p = app.ai.team_start.remove(0);
-    let got = p.rx.recv_timeout(Duration::from_secs(10)).ok();
+    let got = p.rx.recv_timeout(Duration::from_secs(120)).ok();
     finish(app, got, p.then);
 }
 

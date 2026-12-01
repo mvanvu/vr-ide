@@ -1182,6 +1182,13 @@ add_folder_in_section = "AI: add folders on {target} from its SSH section in the
 [away_place]
 waiting = "Away mode: waiting for the SSH workspace to reconnect: {sessions}; nothing is sent to them until then"
 
+# DC2: the team janitor (D137: this task's own block).
+[cleanup]
+janitor_freed = "Disk cleanup: freed {size} of the AI team's finished work ({items}); details in {log}"
+janitor_removed = "Disk cleanup: removed the AI team's finished work ({items}); details in {log}"
+janitor_items_one = "1 item removed"
+janitor_items = "{count} items removed"
+
 # R1: the run report and vr-ide's usage and switch log (D137: this task's own block).
 [run_report]
 title = "Run report"

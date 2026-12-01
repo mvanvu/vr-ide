@@ -1178,6 +1178,13 @@ add_folder_in_section = "AI: hãy thêm thư mục trên {target} từ mục SSH
 [away_place]
 waiting = "Treo máy: đang chờ workspace SSH kết nối lại: {sessions}; vr-ide không gửi gì cho các phiên này cho tới lúc đó"
 
+# DC2: the team janitor (D137: this task's own block).
+[cleanup]
+janitor_freed = "Dọn ổ đĩa: đã giải phóng {size} từ phần việc đã xong của nhóm AI ({items}); chi tiết trong {log}"
+janitor_removed = "Dọn ổ đĩa: đã xoá phần việc đã xong của nhóm AI ({items}); chi tiết trong {log}"
+janitor_items_one = "1 mục"
+janitor_items = "{count} mục"
+
 # R1: the run report and vr-ide's usage and switch log (D137: this task's own block).
 [run_report]
 title = "Báo cáo tổng kết"

@@ -1167,10 +1167,11 @@ fn a_janitor_pass_ends_at_its_60_s_box_on_fake_time() {
     let clock = FakeClock::new();
     let p = parts(clock.clone());
     let ctx = ctx_in(dir.path(), &p);
-    fn endless(ctx: &Ctx, th: &mut Throttle, _: &mut log::Log) {
+    fn endless(ctx: &Ctx, th: &mut Throttle, _: &mut log::Log) -> janitor::Done {
         while th.batch() == Gate::Go {
             ctx.clock.sleep(Duration::from_millis(250));
         }
+        janitor::Done::default()
     }
     let t0 = clock.now();
     let r = janitor_pass(&ctx, endless);
@@ -2002,8 +2003,9 @@ fn a_busy_heavy_slot_brings_the_next_look_to_30_s() {
 
 static BODY_RUNS: AtomicUsize = AtomicUsize::new(0);
 
-fn counting_body(_: &Ctx, _: &mut Throttle, _: &mut log::Log) {
+fn counting_body(_: &Ctx, _: &mut Throttle, _: &mut log::Log) -> janitor::Done {
     BODY_RUNS.fetch_add(1, Ordering::SeqCst);
+    janitor::Done::default()
 }
 
 #[test]
