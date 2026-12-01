@@ -491,6 +491,10 @@ fn a_redirect_or_program_key_in_the_clones_config_refuses_fetch_checkout_and_pus
         ("remote.origin.proxy", "http://127.0.0.1:9"),
         ("core.sshCommand", "touch /tmp/pwned"),
         ("include.path", "/tmp/other.config"),
+        ("core.alternateRefsCommand", "touch /tmp/pwned"),
+        ("gpg.program", "touch /tmp/pwned"),
+        ("gpg.ssh.program", "touch /tmp/pwned"),
+        ("push.gpgSign", "true"),
     ] {
         fx.git(w.dir(), &["config", key, value]);
         let found = w.foreign_config().unwrap();
@@ -515,6 +519,144 @@ fn a_redirect_or_program_key_in_the_clones_config_refuses_fetch_checkout_and_pus
     fx.git(w.dir(), &["config", "pull.rebase", "true"]);
     assert_eq!(w.foreign_config().unwrap(), None);
     assert_eq!(fx.rev(&fx.origin, "main"), base);
+}
+
+/// A commit on the clone's main, fast-forwarded, ready to push.
+fn ready_commit(w: &WorkClone, text: &str) -> Oid {
+    let base = w.fetch().unwrap();
+    let c = w
+        .commit_files(
+            &base,
+            &[("agents/dev.md".into(), text.as_bytes().to_vec())],
+            "mine",
+        )
+        .unwrap();
+    w.fast_forward(&c).unwrap();
+    c
+}
+
+#[test]
+fn a_remote_named_by_the_url_cannot_redirect_the_fetch_or_the_push() {
+    let fx = Fx::new();
+    let w = fx.clone();
+    let c = ready_commit(&w, "mine\n");
+    let decoy = fx.scratch.join("decoy.git");
+    fx.bare(&decoy);
+    let d = decoy.to_str().unwrap();
+    let o = fx.origin.to_str().unwrap();
+    // Git takes a remote named by the exact URL string, so these keys would send an
+    // explicit-URL fetch or push to the decoy.
+    for var in ["url", "pushurl"] {
+        let key = format!("remote.{o}.{var}");
+        fx.git(w.dir(), &["config", &key, d]);
+        let found = w.foreign_config().unwrap();
+        assert_eq!(found.as_deref(), Some(key.to_ascii_lowercase().as_str()));
+        assert!(matches!(w.fetch(), Err(WriteError::Refused(_))), "{key}");
+        assert!(
+            matches!(w.plugin_push(), Err(WriteError::Refused(_))),
+            "{key}"
+        );
+        fx.git(w.dir(), &["config", "--unset", &key]);
+    }
+    // Any other key of such a remote is refused too; a plain nickname's are not.
+    fx.git(w.dir(), &["config", "remote.host:repo.fetch", "x"]);
+    assert_eq!(
+        w.foreign_config().unwrap().as_deref(),
+        Some("remote.host:repo.fetch")
+    );
+    fx.git(w.dir(), &["config", "--unset", "remote.host:repo.fetch"]);
+    assert_eq!(w.foreign_config().unwrap(), None);
+    assert_eq!(
+        fx.git(&decoy, &["for-each-ref"]),
+        "",
+        "the decoy stays empty"
+    );
+    assert_ne!(fx.rev(&fx.origin, "main"), c, "nothing was pushed");
+    w.plugin_push().unwrap();
+    assert_eq!(fx.rev(&fx.origin, "main"), c);
+    assert_eq!(
+        fx.git(&decoy, &["for-each-ref"]),
+        "",
+        "the decoy stays empty"
+    );
+}
+
+#[test]
+fn an_insteadof_in_the_worktree_config_is_refused() {
+    let fx = Fx::new();
+    let w = fx.clone();
+    let c = ready_commit(&w, "mine\n");
+    let decoy = fx.scratch.join("decoy.git");
+    fx.bare(&decoy);
+    let o = fx.origin.to_str().unwrap();
+    // `git config --local` does not list `.git/config.worktree`, which git still applies.
+    fx.git(w.dir(), &["config", "extensions.worktreeConfig", "true"]);
+    let key = format!("url.{}.insteadOf", decoy.display());
+    fx.git(w.dir(), &["config", "--worktree", &key, o]);
+    let push_key = format!("url.{}.pushInsteadOf", decoy.display());
+    fx.git(w.dir(), &["config", "--worktree", &push_key, o]);
+    assert_eq!(
+        w.foreign_config().unwrap().as_deref(),
+        Some(key.to_ascii_lowercase().as_str())
+    );
+    assert!(matches!(w.fetch(), Err(WriteError::Refused(_))));
+    assert!(matches!(w.plugin_push(), Err(WriteError::Refused(_))));
+    let dir = fx.scratch.join("gate");
+    assert!(matches!(
+        w.checkout_into(&dir, &c),
+        Err(WriteError::Refused(_))
+    ));
+    assert_eq!(
+        fx.git(&decoy, &["for-each-ref"]),
+        "",
+        "the decoy stays empty"
+    );
+    assert_ne!(fx.rev(&fx.origin, "main"), c, "nothing was pushed");
+}
+
+#[test]
+fn a_checkout_left_by_an_interrupted_check_is_removed_and_nothing_else() {
+    let fx = Fx::new();
+    let w = fx.clone();
+    let base = w.fetch().unwrap();
+    let parent = fx.scratch.join("state/team");
+    // A crash between `worktree add` and its removal leaves this behind.
+    let left = parent.join(".vr-ide-gate-abc123");
+    std::fs::create_dir(&left).unwrap();
+    w.checkout_into(&left.join("tree"), &base).unwrap();
+    write(&left, "tree/__pycache__/x.pyc", "build output");
+    // An empty one (crash before the checkout) and folders that are not ours.
+    std::fs::create_dir(parent.join(".vr-ide-gate-empty")).unwrap();
+    std::fs::create_dir(parent.join("keep-me")).unwrap();
+    std::fs::create_dir(fx.scratch.join("elsewhere")).unwrap();
+    std::os::unix::fs::symlink(
+        fx.scratch.join("elsewhere"),
+        parent.join(".vr-ide-gate-link"),
+    )
+    .unwrap();
+    assert_eq!(
+        fx.git(w.dir(), &["worktree", "list", "--porcelain"])
+            .matches("worktree ")
+            .count(),
+        2
+    );
+    w.remove_stale_checkouts(&parent).unwrap();
+    assert!(!left.exists());
+    assert!(!parent.join(".vr-ide-gate-empty").exists());
+    assert!(parent.join("keep-me").is_dir());
+    assert!(parent.join("work").is_dir());
+    assert!(
+        fx.scratch.join("elsewhere").is_dir(),
+        "a link is not followed"
+    );
+    assert_eq!(
+        fx.git(w.dir(), &["worktree", "list", "--porcelain"])
+            .matches("worktree ")
+            .count(),
+        1
+    );
+    // Nothing to do the next time.
+    w.remove_stale_checkouts(&parent).unwrap();
 }
 
 #[test]

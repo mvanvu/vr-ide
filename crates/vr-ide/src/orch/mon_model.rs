@@ -261,7 +261,7 @@ pub enum ProposalState {
     Stale,
     Merged,
     /// D1: the commit was gated but the push failed twice (or failed for a reason a retry
-    /// cannot fix); the work clone is back on `origin/<branch>`.
+    /// cannot fix); origin was read after the push and does not hold the commit.
     PushFailed,
     Override,
     Task,

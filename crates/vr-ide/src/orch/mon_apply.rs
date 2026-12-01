@@ -16,15 +16,23 @@
 //!   when the commit has one, the local branch is fast-forwarded and pushed
 //!   ([`WorkClone::plugin_push`]: the configured URL, refspec `<branch>:<branch>`, never forced,
 //!   the user's credential helper). No URL, remote or branch comes from the proposal.
-//! - A failed push: origin is fetched; if it contains the commit, the landing is merged.
-//!   Otherwise the local branch goes back to `origin/<branch>`. When origin moved, the approval
-//!   is checked again on the new tip (a changed target → `stale`), `team-rules/<n>` is rebuilt
-//!   on it, the check reruns and the push is tried once more. A second failure, or a failure
-//!   while origin did not move (a retry would fail the same way), is `push-failed` with one
-//!   notice.
+//! - Only a Text proposal with no code reason lands, checked after each [`check_approval`]
+//!   (SEC-M6): a Code proposal is refused before anything is written, whatever the caller let
+//!   through.
+//! - After the push origin is fetched; if it contains the commit, the landing is merged. When
+//!   that fetch fails, whether the push landed is unknown: nothing is undone, the record stays
+//!   `pushing` and [`reconcile`] judges it. Otherwise the local branch goes back to
+//!   `origin/<branch>`. When origin moved, the approval is checked again on the new tip (a
+//!   changed target → `stale`), `team-rules/<n>` is rebuilt on it, the check reruns and the
+//!   push is tried once more. A second failure, or a failure while origin did not move (a
+//!   retry would fail the same way), is `push-failed` with one notice.
+//! - A clone the user changed during the check is not fast-forwarded: nothing is pushed and
+//!   the proposal waits ([`NoticeKind::WorkUnusable`]).
 //! - [`reconcile`] (orchestrator start): an interrupted landing is `merged` when origin contains
-//!   its commit; otherwise its branch is removed, the work clone's branch is put back on origin
-//!   when it holds the commit, and the proposal waits again.
+//!   its commit; otherwise its branch is removed and the proposal waits again. A commit of a
+//!   landing that did not land, left on the work clone's branch, is dropped by code (here and
+//!   in [`apply_d1`] through [`Landing::left`]), never handed to the user to push. A checkout
+//!   an interrupted check left behind is removed.
 //!
 //! Every call here runs git or the check: blocking, off the UI thread.
 
@@ -42,7 +50,9 @@ use vr_git_write::{
 
 use crate::i18n::{self, Lang};
 use crate::orch::merge::{GateOutcome, Gates, MAX_TAIL, tail_of};
-use crate::orch::mon_model::{Destination, MrPhase, MrRecord, Proposal, ProposalState};
+use crate::orch::mon_model::{
+    Destination, MrPhase, MrRecord, Proposal, ProposalKind, ProposalState,
+};
 use crate::orch::mon_store::MonitorFile;
 use crate::orch::mon_validate::{
     ApprovalError, ProposalContext, Reject, TreeBase, TreeReader, UserApproval, Validated,
@@ -320,6 +330,9 @@ pub struct Landing<'a> {
     /// Absolute folder for the check's temporary checkout (`<state>/team`).
     pub scratch: &'a Path,
     pub ctx: ProposalContext<'a>,
+    /// Commits of earlier landings that did not land ([`abandoned`] of the store): one left
+    /// on the work clone's branch is dropped by code, never handed to the user to push.
+    pub left: &'a [Oid],
 }
 
 /// How a landing ended.
@@ -333,6 +346,9 @@ pub enum Outcome {
     GateFailed(String),
     /// The push failed twice (or in a way a retry cannot fix).
     PushFailed(String),
+    /// The push ran but origin could not be read back, so whether it landed is unknown: the
+    /// record stays `pushing` and [`reconcile`] judges it from origin.
+    Unsettled(String),
     /// Nothing was written; the proposal stays waiting.
     Refused,
 }
@@ -345,9 +361,25 @@ impl Outcome {
             Outcome::Stale(_) => ProposalState::Stale,
             Outcome::GateFailed(_) => ProposalState::GateFailed,
             Outcome::PushFailed(_) => ProposalState::PushFailed,
+            // Back to waiting at the next start, where reconcile settles it.
+            Outcome::Unsettled(_) => ProposalState::Applying,
             Outcome::Refused => ProposalState::Waiting,
         }
     }
+}
+
+/// Why `v` may not land through D1, if so: only a Text proposal with no code reason does
+/// (SEC-M6: a proposal cannot change the check that gates it, D118-3), whatever the caller
+/// let through.
+fn not_text(v: &Validated) -> Option<String> {
+    if v.proposal.kind == ProposalKind::Text && v.code_reasons.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "the proposal changes code ({} reason(s)); only text proposals land in the plugin \
+         repository",
+        v.code_reasons.len()
+    ))
 }
 
 /// A landing's result: the outcome, its one notice and the MR record (none when nothing was
@@ -400,11 +432,14 @@ pub fn apply_d1(
         Ok(b) => b,
         Err(kind) => return refused(kind),
     };
-    let ahead = l
-        .work
-        .local_head()
-        .and_then(|local| l.work.contains(&tip, &local));
-    if !matches!(ahead, Ok(true)) {
+    let behind = match l.work.local_head() {
+        Ok(local) => {
+            matches!(l.work.contains(&tip, &local), Ok(true))
+                || drop_left(l.work, &local, &tip, l.left)
+        }
+        Err(_) => false,
+    };
+    if !behind {
         return refused(NoticeKind::WorkAhead {
             dir: l.work.dir().display().to_string(),
             branch: l.work.branch().as_str().to_owned(),
@@ -430,6 +465,9 @@ pub fn apply_d1(
             });
         }
     };
+    if let Some(error) = not_text(&v) {
+        return refused(NoticeKind::NotApplied { error });
+    }
 
     let mut rec = MrRecord {
         n,
@@ -483,18 +521,57 @@ pub fn apply_d1(
                 progress,
             );
         }
+        // Without the script nothing checked the commit: the record and the notice say so.
+        let checked = !gate.ran.is_empty();
+        if !checked {
+            rec.gate_log = gate.tail.clone();
+        }
         if let Err(e) = l.work.fast_forward(&commit) {
-            return push_failed(l.work, rec, &commit, e.to_string(), progress);
+            // The user changed the clone during the check (dirt, another branch): nothing
+            // was pushed, so the proposal waits for a clean clone again.
+            return end(
+                l.work,
+                rec,
+                &commit,
+                MrPhase::Failed,
+                Outcome::Refused,
+                NoticeKind::WorkUnusable {
+                    dir: l.work.dir().display().to_string(),
+                    error: e.to_string(),
+                },
+                progress,
+            );
         }
         rec.phase = MrPhase::Pushing;
         progress(&rec);
         let pushed = l.work.plugin_push();
-        let after = l.work.fetch();
+        let after = match l.work.fetch() {
+            Ok(t) => t,
+            Err(e) => {
+                // Whether the push landed is unknown: nothing is undone or judged here, the
+                // record stays `pushing` and reconcile asks origin.
+                let error = match pushed {
+                    Ok(()) => format!("pushed, but origin could not be read back: {e}"),
+                    Err(p) => format!("{p}; origin could not be read back either: {e}"),
+                };
+                rec.gate_log = error.clone();
+                progress(&rec);
+                return Applied {
+                    notice: Notice {
+                        proposal: rec.proposal.clone(),
+                        kind: NoticeKind::Unsettled {
+                            mr: rec.n,
+                            error: error.clone(),
+                        },
+                    },
+                    outcome: Outcome::Unsettled(error),
+                    record: Some(rec),
+                };
+            }
+        };
         // A push reported as failed may still have landed (a dropped connection after the
         // server took it): origin decides.
-        if let Ok(t) = &after
-            && matches!(l.work.contains(t, &commit), Ok(true))
-        {
+        if matches!(l.work.contains(&after, &commit), Ok(true)) {
             let done = commit.clone();
             return end(
                 l.work,
@@ -507,6 +584,7 @@ pub fn apply_d1(
                 NoticeKind::Merged {
                     branch: l.work.branch().as_str().to_owned(),
                     commit: done.to_string(),
+                    checked,
                 },
                 progress,
             );
@@ -516,21 +594,23 @@ pub fn apply_d1(
             Err(e) => e.to_string(),
         };
         // The local branch never keeps a commit origin refused.
-        let back = after.as_ref().unwrap_or(&tip).clone();
-        let reset = l.work.reset_branch(&commit, &back);
-        let moved = matches!(&after, Ok(t) if *t != tip);
+        let reset = l.work.reset_branch(&commit, &after);
+        let moved = after != tip;
         if tries >= 2 || !moved || reset.is_err() {
-            let error = match reset {
-                Ok(()) => error,
-                Err(r) => format!("{error}; the work clone's branch was not put back: {r}"),
+            let (error, put_back) = match reset {
+                Ok(()) => (error, true),
+                Err(r) => (
+                    format!("{error}; the work clone's branch was not put back: {r}"),
+                    false,
+                ),
             };
-            return push_failed(l.work, rec, &commit, error, progress);
+            return push_failed(l.work, rec, &commit, error, put_back, progress);
         }
         // Origin moved: rebuild on its tip, after the approval holds there too.
-        tip = back;
+        tip = after;
         let base = match TreeBase::load(l.work, &tip, &stored.targets) {
             Ok(b) => b,
-            Err(e) => return push_failed(l.work, rec, &commit, e.to_string(), progress),
+            Err(e) => return push_failed(l.work, rec, &commit, e.to_string(), true, progress),
         };
         v = match check_approval(approval, stored, &base, &l.ctx) {
             Ok(v) => v,
@@ -548,11 +628,22 @@ pub fn apply_d1(
                     progress,
                 );
             }
-            Err(e) => return push_failed(l.work, rec, &commit, e.to_string(), progress),
+            Err(e) => return push_failed(l.work, rec, &commit, e.to_string(), true, progress),
         };
+        if let Some(error) = not_text(&v) {
+            return end(
+                l.work,
+                rec,
+                &commit,
+                MrPhase::Failed,
+                Outcome::Refused,
+                NoticeKind::NotApplied { error },
+                progress,
+            );
+        }
         match build(l.work, &tip, &v, &rec.branch, Some(&commit)) {
             Ok(c) => commit = c,
-            Err(e) => return push_failed(l.work, rec, &commit, e.to_string(), progress),
+            Err(e) => return push_failed(l.work, rec, &commit, e.to_string(), true, progress),
         }
         rec.phase = MrPhase::Committed;
         rec.commit = Some(commit.to_string());
@@ -560,12 +651,14 @@ pub fn apply_d1(
     }
 }
 
-/// Ends a landing as `push-failed` with `error` (kept in the record and the one notice).
+/// Ends a landing as `push-failed` with `error` (kept in the record and the one notice);
+/// `put_back`: the work clone's branch is on origin again.
 fn push_failed(
     work: &WorkClone,
     mut rec: MrRecord,
     commit: &Oid,
     error: String,
+    put_back: bool,
     progress: &mut dyn FnMut(&MrRecord),
 ) -> Applied {
     rec.gate_log = error.clone();
@@ -575,9 +668,42 @@ fn push_failed(
         commit,
         MrPhase::PushFailed,
         Outcome::PushFailed(error.clone()),
-        NoticeKind::PushFailed { error },
+        NoticeKind::PushFailed { error, put_back },
         progress,
     )
+}
+
+/// Drops `local` from the work clone's branch (back to `tip`) when it is the commit of a
+/// landing that did not land and its parent is on `tip`, so nothing but that commit leaves
+/// the branch. Whether it did.
+fn drop_left(work: &WorkClone, local: &Oid, tip: &Oid, left: &[Oid]) -> bool {
+    if !left.contains(local) {
+        return false;
+    }
+    let parent_on_tip = match work.parent(local) {
+        Ok(Some(p)) => matches!(work.contains(tip, &p), Ok(true)),
+        _ => false,
+    };
+    if !parent_on_tip {
+        return false;
+    }
+    match work.reset_branch(local, tip) {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::warn!("monitor: the work clone's branch stays on {local}: {e}");
+            false
+        }
+    }
+}
+
+/// Commits of the store's MR records that ended without landing (not merged, not in
+/// progress): [`Landing::left`].
+pub fn abandoned(file: &MonitorFile) -> Vec<Oid> {
+    file.mrs
+        .iter()
+        .filter(|m| !m.phase.in_progress() && m.phase != MrPhase::Merged)
+        .filter_map(|m| m.commit.as_deref().and_then(|c| Oid::new(c).ok()))
+        .collect()
 }
 
 /// Commits the validated post texts on `tip` and points `team-rules/<n>` at the commit
@@ -676,11 +802,20 @@ fn set_state(file: &mut MonitorFile, proposal: &str, state: ProposalState) {
 /// commit; else `team-rules/<n>` is removed, the work clone's branch goes back to origin when
 /// it holds the commit, the record is `aborted` and the proposal waits again. When origin
 /// cannot be fetched nothing is settled (one notice per record; the next start tries again).
-pub fn reconcile(work: &WorkClone, file: &mut MonitorFile) -> Vec<Notice> {
+/// A commit of an earlier landing that did not land and still sits on the work clone's branch
+/// (its undo failed) is dropped the same way, and a checkout an interrupted check left under
+/// `scratch` (`<state>/team`) is removed.
+pub fn reconcile(work: &WorkClone, scratch: &Path, file: &mut MonitorFile) -> Vec<Notice> {
+    if let Err(e) = work.remove_stale_checkouts(scratch) {
+        tracing::warn!("monitor: a checkout left by an interrupted check stays: {e}");
+    }
     let open: Vec<usize> = (0..file.mrs.len())
         .filter(|&i| file.mrs[i].phase.in_progress())
         .collect();
-    if open.is_empty() {
+    let stuck = work
+        .local_head()
+        .is_ok_and(|h| abandoned(file).contains(&h));
+    if open.is_empty() && !stuck {
         return Vec::new();
     }
     let origin = match work.fetch() {
@@ -722,12 +857,6 @@ pub fn reconcile(work: &WorkClone, file: &mut MonitorFile) -> Vec<Notice> {
                 },
             )
         } else {
-            if let Some(c) = &commit
-                && work.local_head().ok().as_ref() == Some(c)
-                && let Err(e) = work.reset_branch(c, &origin)
-            {
-                tracing::warn!("monitor: the work clone's branch stays on {c}: {e}");
-            }
             (
                 MrPhase::Aborted,
                 ProposalState::Waiting,
@@ -740,6 +869,10 @@ pub fn reconcile(work: &WorkClone, file: &mut MonitorFile) -> Vec<Notice> {
             proposal: rec.proposal,
             kind,
         });
+    }
+    // The records just aborted are among these: their commit leaves the branch here.
+    if let Ok(local) = work.local_head() {
+        drop_left(work, &local, &origin, &abandoned(file));
     }
     notices
 }
@@ -788,10 +921,14 @@ pub enum NoticeKind {
     GateFailed,
     PushFailed {
         error: String,
+        /// The work clone's branch is back on origin (else it still holds the commit).
+        put_back: bool,
     },
     Merged {
         branch: String,
         commit: String,
+        /// The plugin's check ran (else the commit had no check script).
+        checked: bool,
     },
     ReconcileMerged {
         mr: u32,
@@ -852,15 +989,44 @@ impl Notice {
                 i18n::tf(lang, "mon_apply.stale", &[("id", id), ("targets", targets)])
             }
             NoticeKind::GateFailed => i18n::tf(lang, "mon_apply.gate_failed", &[("id", id)]),
-            NoticeKind::PushFailed { error } => i18n::tf(
+            NoticeKind::PushFailed {
+                error,
+                put_back: true,
+            } => i18n::tf(
                 lang,
                 "mon_apply.push_failed",
                 &[("id", id), ("error", error)],
             ),
-            NoticeKind::Merged { branch, commit } => i18n::tf(
+            NoticeKind::PushFailed {
+                error,
+                put_back: false,
+            } => i18n::tf(
+                lang,
+                "mon_apply.push_failed_kept",
+                &[("id", id), ("error", error)],
+            ),
+            NoticeKind::Merged {
+                branch,
+                commit,
+                checked: true,
+            } => i18n::tf(
                 lang,
                 "mon_apply.merged",
                 &[("id", id), ("branch", branch), ("commit", commit)],
+            ),
+            NoticeKind::Merged {
+                branch,
+                commit,
+                checked: false,
+            } => i18n::tf(
+                lang,
+                "mon_apply.merged_unchecked",
+                &[
+                    ("id", id),
+                    ("branch", branch),
+                    ("commit", commit),
+                    ("script", &CHECK_SCRIPT),
+                ],
             ),
             NoticeKind::ReconcileMerged { mr, commit } => i18n::tf(
                 lang,

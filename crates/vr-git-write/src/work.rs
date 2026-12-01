@@ -39,9 +39,32 @@ const FOREIGN_PREFIXES: &[&str] = &[
     "core.worktree",
     "core.fsmonitor",
     "core.hookspath",
+    // Run by a fetch when the repository has alternates.
+    "core.alternaterefscommand",
+    // A signing program (`gpg.program`, `gpg.<format>.program`) and the switch that runs it
+    // on push.
+    "gpg.",
+    "push.gpgsign",
 ];
 /// `remote.<name>.<key>` keys refused for any remote name.
 const FOREIGN_REMOTE_KEYS: &[&str] = &[".proxy", ".uploadpack", ".receivepack", ".vcs"];
+
+/// Whether the clone's config key `key` (lower case) refuses a transfer.
+fn foreign_key(key: &str) -> bool {
+    if FOREIGN_PREFIXES.iter().any(|p| key.starts_with(p)) {
+        return true;
+    }
+    let Some(rest) = key.strip_prefix("remote.") else {
+        return false;
+    };
+    // Git takes a remote named by the exact URL string, so `remote."<url>".url` (or any key
+    // of a remote whose name looks like a URL or a path) would redirect a fetch or push
+    // given an explicit URL. A plain nickname has no `:`, `/` or `\`.
+    let sub = rest.rsplit_once('.').map_or("", |(sub, _)| sub);
+    sub.contains([':', '/', '\\']) || FOREIGN_REMOTE_KEYS.iter().any(|s| key.ends_with(s))
+}
+/// Prefix of the folder [`WorkClone::with_checkout`] makes for the check.
+const GATE_PREFIX: &str = ".vr-ide-gate-";
 /// Prefix of the branch a proposal is committed on (`team-rules/<n>`).
 pub const RULES_BRANCH_PREFIX: &str = "team-rules/";
 
@@ -211,12 +234,46 @@ impl WorkClone {
     }
 
     /// The first key of the clone's own config that could redirect a transfer or run a
-    /// program ([`FOREIGN_PREFIXES`], `remote.*.proxy`, …); `None` when there is none.
+    /// program ([`FOREIGN_PREFIXES`], `remote.*.proxy`, a remote named like a URL, …); `None`
+    /// when there is none.
     pub fn foreign_config(&self) -> Result<Option<String>> {
-        Ok(self.git.local_keys()?.into_iter().find(|k| {
-            FOREIGN_PREFIXES.iter().any(|p| k.starts_with(p))
-                || (k.starts_with("remote.") && FOREIGN_REMOTE_KEYS.iter().any(|s| k.ends_with(s)))
-        }))
+        Ok(self.config_keys()?.into_iter().find(|k| foreign_key(k)))
+    }
+
+    /// Every config key a git call in the clone sees, lower case, except the runner's own
+    /// command-line entries. `--local` would miss `.git/config.worktree` (applied when
+    /// `extensions.worktreeConfig` is on), so every scope is listed; the runner already keeps
+    /// the user's global and system files out.
+    fn config_keys(&self) -> Result<Vec<String>> {
+        let out = self.local(
+            &[
+                os("config"),
+                os("--no-includes"),
+                os("--list"),
+                os("--show-scope"),
+                os("--name-only"),
+                os("-z"),
+            ],
+            self.git.deadline_now(),
+        )?;
+        let out = ok(out, "config")?;
+        // `-z` gives `<scope> NUL <name> NUL` per entry.
+        let fields: Vec<&[u8]> = out.split(|&b| b == 0).collect();
+        let mut keys = Vec::new();
+        for pair in fields.chunks(2) {
+            match pair {
+                [scope, name] if *scope != b"command" => {
+                    keys.push(String::from_utf8_lossy(name).to_ascii_lowercase());
+                }
+                [_, _] | [b""] => {}
+                _ => {
+                    return Err(WriteError::Refused(
+                        "the work clone's config list could not be read".into(),
+                    ));
+                }
+            }
+        }
+        Ok(keys)
     }
 
     fn refuse_foreign(&self) -> Result<()> {
@@ -274,6 +331,27 @@ impl WorkClone {
             return Ok(false);
         }
         self.git.is_ancestor(commit, tip)
+    }
+
+    /// The first parent of `commit` (`None` for a root commit).
+    pub fn parent(&self, commit: &Oid) -> Result<Option<Oid>> {
+        let out = self.local(
+            &[
+                os("rev-list"),
+                os("--parents"),
+                os("-n"),
+                os("1"),
+                os("--end-of-options"),
+                os(commit.as_str()),
+            ],
+            self.git.deadline_now(),
+        )?;
+        let out = ok(out, "rev-list")?;
+        let text = String::from_utf8_lossy(&out);
+        match text.split_whitespace().nth(1) {
+            Some(p) => Oid::new(p).map(Some),
+            None => Ok(None),
+        }
     }
 
     /// Every file of `commit`; a symbolic link, a submodule or a path that is not plain
@@ -425,7 +503,7 @@ impl WorkClone {
         f: impl FnOnce(&Path) -> T,
     ) -> Result<T> {
         let tmp = tempfile::Builder::new()
-            .prefix(".vr-ide-gate-")
+            .prefix(GATE_PREFIX)
             .tempdir_in(parent)
             .map_err(|e| WriteError::Io(format!("{parent:?}: {e}")))?;
         let dir = tmp.path().join("tree");
@@ -433,6 +511,56 @@ impl WorkClone {
         let out = f(&dir);
         self.remove_checkout(&dir)?;
         Ok(out)
+    }
+
+    /// Removes what an interrupted [`WorkClone::with_checkout`] left under `parent`: each
+    /// `.vr-ide-gate-*` real folder (never a link) with the checkout inside it, then prunes the
+    /// clone's worktree records. Nothing else under `parent` is touched.
+    pub fn remove_stale_checkouts(&self, parent: &Path) -> Result<()> {
+        let io = |e: std::io::Error| WriteError::Io(format!("{parent:?}: {e}"));
+        let entries = match std::fs::read_dir(parent) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(io(e)),
+        };
+        let deadline = self.git.deadline_now();
+        for entry in entries {
+            let entry = entry.map_err(io)?;
+            let ours = entry
+                .file_name()
+                .to_str()
+                .is_some_and(|n| n.starts_with(GATE_PREFIX));
+            let path = entry.path();
+            let real_dir = std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir());
+            if !ours || !real_dir {
+                continue;
+            }
+            let tree = path.join("tree");
+            if std::fs::symlink_metadata(&tree).is_ok_and(|m| m.is_dir()) {
+                // Its failure (a checkout git no longer lists) is fine: the folder goes next
+                // and `prune` drops any record left.
+                let _ = self.git.call_with(
+                    self.spec("none", None, &[]),
+                    &[
+                        os("worktree"),
+                        os("remove"),
+                        os("--force"),
+                        os("--"),
+                        tree.as_os_str(),
+                    ],
+                    None,
+                    deadline,
+                )?;
+            }
+            std::fs::remove_dir_all(&path).map_err(io)?;
+        }
+        let out = self.git.call_with(
+            self.spec("none", None, &[]),
+            &[os("worktree"), os("prune")],
+            None,
+            deadline,
+        )?;
+        ok(out, "worktree prune").map(drop)
     }
 
     /// Checks `commit` out, detached, into the empty or missing folder `dir` as a linked
