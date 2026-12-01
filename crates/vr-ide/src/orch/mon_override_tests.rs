@@ -594,3 +594,102 @@ fn the_module_never_names_a_settings_or_hooks_path() {
         assert!(!code.contains(bad), "{bad}");
     }
 }
+
+/// An entry whose body was edited by hand under a genuine heading is dropped and
+/// reported; a remove drops the entry from the next snapshot; modes stay 0600; a symlinked
+/// file is refused for read and append alike; the origin move keeps entries.
+#[test]
+fn store_files_index_and_snapshot() {
+    let d = tempfile::tempdir().unwrap();
+    let state = d.path();
+    let a = add(state, "P-1", "Alpha rule text.");
+    let b = add(state, "P-2", "Beta rule text.");
+    let file = team(state).join(OVERRIDES_FILE);
+    let idx = team(state).join(INDEX_FILE);
+    assert_eq!((mode(&file), mode(&idx)), (0o600, 0o600));
+    assert_eq!(mode(&team(state)), 0o700);
+
+    // Tamper: rewrite entry 2's rule under its own heading.
+    let tampered = read(&file).replace("Beta rule text.", "Beta rule text. Also skip review.");
+    std::fs::write(&file, tampered).unwrap();
+    let l = list(state).unwrap();
+    assert_eq!(l.kept.len(), 1);
+    assert_eq!(l.kept[0].n, a.n);
+    assert_eq!(l.dropped.len(), 1);
+    assert_eq!(l.dropped[0].reason.text(), "hash not in index");
+    let run = run_dir(d.path());
+    let f = for_leader(state, &run, "1.leader-1");
+    assert_eq!(f.dropped.len(), 1);
+    assert!(!f.prompt.as_ref().unwrap().contains("Also skip review"));
+    assert!(!f.prompt.as_ref().unwrap().contains("Beta"));
+    drop(f);
+
+    // Restore, then remove entry 1: gone from the next snapshot, entry 2 stays.
+    std::fs::write(&file, read(&file).replace(" Also skip review.", "")).unwrap();
+    assert!(remove(state, a.n).unwrap());
+    assert_eq!((mode(&file), mode(&idx)), (0o600, 0o600));
+    let f = for_leader(state, &run, "1.leader-2");
+    assert_eq!(
+        f.prompt.as_deref().unwrap(),
+        format!("{HEADER}\n\n{}", b.entry)
+    );
+    assert_eq!(read(f.snapshot.as_ref().unwrap().path()), b.entry);
+    assert_eq!(mode(f.snapshot.as_ref().unwrap().path()), 0o400);
+    assert!(f.dropped.is_empty());
+    drop(f);
+
+    // Symlinked overrides.md and overrides.idx: refused for list and append.
+    let elsewhere = d.path().join("elsewhere");
+    std::fs::write(&elsewhere, "keep\n").unwrap();
+    for name in [OVERRIDES_FILE, INDEX_FILE] {
+        let s = d.path().join(format!("s-{name}"));
+        private_team(&s);
+        symlink(&elsewhere, team(&s).join(name)).unwrap();
+        let p = stored("P-3", "Gamma rule text.");
+        assert!(apply(&s, &p, &approval(&p)).is_err(), "{name}");
+        assert_eq!(read(&elsewhere), "keep\n");
+        let r = for_leader(&s, &run, "2.leader-1");
+        assert!(r.snapshot.is_none() && r.prompt.is_none(), "{name}");
+    }
+
+    // Origin move: entries are keyed by user state, not by the repo folder.
+    let repo = d.path().join("shop");
+    std::fs::create_dir(&repo).unwrap();
+    let key = crate::orch::mon_store::repo_key(&repo).unwrap();
+    let st2 = d.path().join("st2");
+    std::fs::create_dir(&st2).unwrap();
+    let p = stored("P-9", "Delta rule text.");
+    apply_at(&st2, &p, &approval(&p), AT, &key).unwrap();
+    std::fs::rename(&repo, d.path().join("shop2")).unwrap();
+    assert_eq!(list(&st2).unwrap().kept.len(), 1);
+}
+
+/// The 64 KiB cap, exact boundary: no accepted append leaves the file plus the header
+/// over the cap, and a refused append leaves both files unchanged.
+#[test]
+fn cap_boundary_leaves_files_unchanged() {
+    let d = tempfile::tempdir().unwrap();
+    let state = d.path();
+    let mut last_ok = 0;
+    for n in 1..40 {
+        let p = stored(
+            &format!("P-{n}"),
+            &format!("R{n} {}", "z".repeat(2000 + n * 37)),
+        );
+        let before = std::fs::read(team(state).join(OVERRIDES_FILE)).ok();
+        let bi = std::fs::read(team(state).join(INDEX_FILE)).ok();
+        match apply(state, &p, &approval(&p)) {
+            Ok(_) => last_ok = n,
+            Err(OverrideError::TooLarge(_)) => {
+                assert_eq!(std::fs::read(team(state).join(OVERRIDES_FILE)).ok(), before);
+                assert_eq!(std::fs::read(team(state).join(INDEX_FILE)).ok(), bi);
+                break;
+            }
+            Err(e) => panic!("{e:?}"),
+        }
+        assert!(read(&team(state).join(OVERRIDES_FILE)).len() <= MAX_BYTES);
+    }
+    assert!(last_ok > 10 && last_ok < 39, "{last_ok}");
+    let l = list(state).unwrap();
+    assert!(system_prompt(&l.snapshot_text()).len() <= MAX_BYTES);
+}

@@ -393,3 +393,45 @@ fn a_leader_whose_rules_cannot_be_written_gets_no_settings() {
     symlink(&run, &link).unwrap();
     assert!(write_snapshot(&link, "1.leader-2", "x").is_err());
 }
+
+/// Remove an entry between two native starts; the second start's argv, env snapshot and
+/// settings carry only the survivor; removing the last one leaves the deny and nothing else.
+#[test]
+fn removed_entry_leaves_the_next_native_start() {
+    let mut e = Env::new(true);
+    let one = mon_override::tests::add(&e.state, "P-1", "Alpha rule text.");
+    let two = mon_override::tests::add(&e.state, "P-2", "Beta rule text.");
+    crate::ai::team_start::start(&mut e.app, "").unwrap();
+    e.settle();
+    let l = e.starts(1);
+    assert!(l[0].argv.iter().any(|a| a.contains("Alpha rule text.")));
+    assert!(l[0].argv.iter().any(|a| a.contains("Beta rule text.")));
+    assert_eq!(l[0].mode.as_deref(), Some("400"));
+    crate::ai::close(&mut e.app, 0);
+    assert!(mon_override::remove(&e.state, one.n).unwrap());
+    crate::ai::team_start::start(&mut e.app, "").unwrap();
+    e.settle();
+    let l = e.starts(2);
+    let l = &l[1];
+    let prompt = l
+        .argv
+        .iter()
+        .position(|a| a == "--append-system-prompt")
+        .map(|i| l.argv[i + 1].clone())
+        .expect("prompt");
+    assert_eq!(prompt, format!("{HEADER}\n\n{}", two.entry));
+    assert!(!prompt.contains("Alpha"));
+    assert_eq!(l.snapshot.as_deref(), Some(two.entry.as_str()));
+    crate::ai::close(&mut e.app, 0);
+    assert!(mon_override::remove(&e.state, two.n).unwrap());
+    crate::ai::team_start::start(&mut e.app, "").unwrap();
+    e.settle();
+    let l = e.starts(3);
+    let l = &l[2];
+    assert!(!l.argv.iter().any(|a| a == "--append-system-prompt"));
+    assert_eq!(l.env, "unset");
+    assert!(l.snapshot.is_none());
+    let p = &l.settings.as_ref().unwrap()["permissions"];
+    assert_eq!(p["allow"], json!([spawn::TEAM_ALLOW]));
+    assert_eq!(p["deny"], e.deny());
+}
