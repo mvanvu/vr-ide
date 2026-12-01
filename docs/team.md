@@ -66,13 +66,18 @@ How it is pulled:
   needs it and finds no clone waits up to 20 seconds for it (the same limit applies to every
   clone and fetch).
 - After that vr-ide fetches in the background at start and then at most once every 5 minutes.
-  A session start also starts a fetch when one is due, but never waits for it.
+  The start of an ordinary session also starts a fetch when one is due, but never waits for it.
+  A team tab's restart, account switch or reopening uses its pinned commit and never fetches.
 - A fetched commit is used by the sessions started after it was taken, and vr-ide says so in
   one line. A session that is already running keeps what it has.
 - The branch is followed fast-forward only. If the remote branch was rewritten, the new history
   is refused with one notice and the last good commit stays.
 - Changing `team.plugin_repo` or `team.plugin_branch` makes vr-ide clone the new source at the
-  next download. Snapshots of earlier commits stay, and a commit a team run pinned stays usable.
+  next download. Snapshots of earlier commits stay on disk, and a commit a team run pinned stays
+  usable. Until the new clone exists no snapshot is handed out, not even an old one: a new
+  session waits up to 20 seconds for it and, if it fails, starts without the plugin (a team start
+  says ai-dev-team is not available). A damaged clone behaves the same until it is downloaded
+  again.
 - Your own git configuration (URL rewrites, credential helpers, hooks) is not used for these
   downloads.
 
@@ -120,7 +125,9 @@ snapshot:
 
 ## Offline
 
-A missing network never blocks a session that already has a snapshot:
+A missing network never blocks a session while the clone matches the settings and is intact (a
+changed `team.plugin_repo` or `team.plugin_branch`, or a damaged clone, is the exception: see
+[Getting the plugin](#getting-the-plugin)):
 
 - When a fetch fails (offline, timeout, a refused or rewritten branch), sessions keep using the
   last good snapshot and you get one notice naming the commit in use. The same failure is not
@@ -129,8 +136,9 @@ A missing network never blocks a session that already has a snapshot:
 - Before the very first clone there is nothing to fall back on. An ordinary `claude` session then
   starts without the plugin, with one notice ("this session starts without the plugin"). The team
   does not start: you get "AI team: not started: ai-dev-team is not available" with the reason.
-  A failed first clone is tried again only after 5 minutes; a session started in between does not
-  wait and gets the same answer at once.
+  A failed first clone is tried again only after 5 minutes. A session started while that clone is
+  still running waits for it, up to 20 seconds; once the attempt has ended, a session started
+  before the next try does not wait and gets the same answer at once.
 - The snapshots and the clone are on disk, so once one clone has succeeded every later start works
   offline.
 
