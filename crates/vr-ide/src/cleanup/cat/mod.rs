@@ -73,7 +73,7 @@ pub fn owner(id: &str) -> Option<Owner> {
 
 /// The categories of the Disk Cleanup view, in [`REGISTRY`] order.
 pub fn view_categories() -> [&'static dyn Category; 3] {
-    [&docker::Docker, &projects::Projects, &tools::Tools]
+    [&docker::DOCKER, &projects::Projects, &tools::Tools]
 }
 
 /// The category that owns `id` in the view (None for `team` and unknown ids).
@@ -241,6 +241,8 @@ const PROBE_VARS: [(&str, &str); 1] = [("npm_config_offline", "true")];
 #[derive(Debug, Clone, Default)]
 pub struct ToolEnv {
     vars: Vec<(OsString, OsString)>,
+    /// Values a category pinned for its children (set last, over everything else).
+    pinned: Vec<(OsString, OsString)>,
 }
 
 impl ToolEnv {
@@ -248,6 +250,7 @@ impl ToolEnv {
     pub fn from_process() -> ToolEnv {
         ToolEnv {
             vars: std::env::vars_os().collect(),
+            pinned: Vec::new(),
         }
     }
 
@@ -259,6 +262,31 @@ impl ToolEnv {
                 .into_iter()
                 .map(|(k, v)| (k.into(), v.into()))
                 .collect(),
+            pinned: Vec::new(),
+        }
+    }
+
+    /// The same environment with `set` pinned for every child and `unset` never passed.
+    pub fn pin(&self, set: &[(&str, &OsStr)], unset: &[&str]) -> ToolEnv {
+        let gone = |k: &OsString| set.iter().any(|(s, _)| k == s) || unset.iter().any(|u| k == u);
+        let mut pinned: Vec<(OsString, OsString)> = self
+            .pinned
+            .iter()
+            .filter(|(k, _)| !gone(k))
+            .cloned()
+            .collect();
+        pinned.extend(
+            set.iter()
+                .map(|(k, v)| (OsString::from(k), (*v).to_owned())),
+        );
+        ToolEnv {
+            vars: self
+                .vars
+                .iter()
+                .filter(|(k, _)| !gone(k))
+                .cloned()
+                .collect(),
+            pinned,
         }
     }
 
@@ -295,6 +323,7 @@ impl ToolEnv {
         }
         let fixed = FIXED_VARS.iter().chain(PROBE_VARS.iter().filter(|_| probe));
         out.extend(fixed.map(|(k, v)| (OsString::from(k), OsString::from(v))));
+        out.extend(self.pinned.iter().cloned());
         out
     }
 }
@@ -380,6 +409,9 @@ pub struct Ran {
     pub over: bool,
     /// The item limit was cut by the pass's box.
     pub boxed: bool,
+    /// The output pipe was still open when the wait for it ended (a process the child left
+    /// behind holds it); `out` is then empty.
+    pub open: bool,
 }
 
 /// Reads `r` to its end, keeping the first `cap` bytes (the rest is drained so the child never
@@ -426,9 +458,12 @@ pub fn exec(
         cmd.stderr(writer);
         ERR_CAP
     };
-    let rd = std::thread::Builder::new()
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::Builder::new()
         .name("vr-cleanup-out".into())
-        .spawn(move || read_capped(reader, cap))
+        .spawn(move || {
+            let _ = tx.send(read_capped(reader, cap));
+        })
         .map_err(|e| e.to_string())?;
     let stop = &cx.ctx.stop;
     let end = prio::run(&cx.ctx.dog, &mut cmd, now + wall, &|| {
@@ -436,12 +471,19 @@ pub fn exec(
     });
     // The command holds the pipe's write end: dropping it lets the reader see the end.
     drop(cmd);
-    let (out, over) = rd.join().unwrap_or_default();
+    // A process the child left behind may hold the pipe open: the reader gets at most
+    // TERM_GRACE and never time past the child's wall, then is left behind.
+    let until = (now + wall).min(Instant::now() + prio::TERM_GRACE);
+    let (out, over, open) = match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
+        Ok((out, over)) => (out, over, false),
+        Err(_) => (Vec::new(), false, true),
+    };
     Ok(Ran {
         end: end.map_err(|e| e.to_string())?,
         out,
         over,
         boxed: wall < limit,
+        open,
     })
 }
 
@@ -450,8 +492,10 @@ pub fn exec(
 pub enum ProbeErr {
     /// Stop or the scan box came first: "not measured".
     Cut,
-    /// It failed, timed out on its own limit or printed too much: the category is hidden.
+    /// It failed or printed too much: the category is hidden.
     Failed(String),
+    /// It ran past its own limit: the category is hidden unless it has a cheaper probe.
+    TimedOut(String),
 }
 
 impl ProbeErr {
@@ -459,7 +503,7 @@ impl ProbeErr {
     pub fn row(self) -> Row {
         match self {
             ProbeErr::Cut => Row::NotMeasured,
-            ProbeErr::Failed(why) => Row::Unavailable(why),
+            ProbeErr::Failed(why) | ProbeErr::TimedOut(why) => Row::Unavailable(why),
         }
     }
 }
@@ -469,17 +513,33 @@ fn no_room(deadline: Instant) -> bool {
     child_wall(Instant::now(), deadline).is_none()
 }
 
-/// Runs a read-only probe and returns its stdout (exit 0, within the limits).
+/// Runs a read-only probe with the item limit [`super::ITEM_PROBE`] (see [`probe_for`]).
 pub fn probe(cx: &Cx, argv: &[OsString], deadline: Instant) -> Result<Vec<u8>, ProbeErr> {
+    probe_for(cx, argv, super::ITEM_PROBE, deadline)
+}
+
+/// Runs a read-only probe for at most `limit` and returns its stdout (exit 0, within the
+/// limits).
+pub fn probe_for(
+    cx: &Cx,
+    argv: &[OsString],
+    limit: Duration,
+    deadline: Instant,
+) -> Result<Vec<u8>, ProbeErr> {
     let what = super::log::quote_argv(argv);
-    let ran = exec(cx, argv, super::ITEM_PROBE, deadline, true).map_err(|e| {
-        if no_room(deadline) || cx.ctx.stop.load(Ordering::Relaxed) {
+    let cut = || no_room(deadline) || cx.ctx.stop.load(Ordering::Relaxed);
+    let ran = exec(cx, argv, limit, deadline, true).map_err(|e| {
+        if cut() {
             ProbeErr::Cut
         } else {
             ProbeErr::Failed(format!("{what}: {e}"))
         }
     })?;
     match ran.end {
+        ChildEnd::Exited(0) if ran.open && cut() => Err(ProbeErr::Cut),
+        ChildEnd::Exited(0) if ran.open => Err(ProbeErr::Failed(format!(
+            "{what}: its output stayed open after it exited"
+        ))),
         ChildEnd::Exited(0) if !ran.over => Ok(ran.out),
         ChildEnd::Exited(0) => Err(ProbeErr::Failed(format!(
             "{what}: printed more than {OUT_CAP} bytes"
@@ -487,7 +547,7 @@ pub fn probe(cx: &Cx, argv: &[OsString], deadline: Instant) -> Result<Vec<u8>, P
         ChildEnd::Exited(c) => Err(ProbeErr::Failed(format!("{what}: exited with {c}"))),
         ChildEnd::Ended { by_stop: true, .. } => Err(ProbeErr::Cut),
         ChildEnd::Ended { .. } if ran.boxed => Err(ProbeErr::Cut),
-        ChildEnd::Ended { .. } => Err(ProbeErr::Failed(format!("{what}: timed out"))),
+        ChildEnd::Ended { .. } => Err(ProbeErr::TimedOut(format!("{what}: timed out"))),
     }
 }
 
@@ -530,7 +590,7 @@ pub fn display(s: &str) -> String {
 pub fn listing_line(l: &Listing) -> String {
     match &l.row {
         Row::Items(items) => {
-            let bytes: u64 = items.iter().map(|i| i.bytes).sum();
+            let bytes = items.iter().fold(0u64, |a, i| a.saturating_add(i.bytes));
             format!("{}: scan: {} item(s), {bytes} bytes", l.id, items.len())
         }
         Row::Unavailable(why) => format!("{}: hidden: {why}", l.id),
@@ -650,6 +710,44 @@ mod tests {
             probe
                 .iter()
                 .any(|(k, v)| k == "npm_config_offline" && v == "true")
+        );
+    }
+
+    #[test]
+    fn pinned_values_replace_the_users_and_unset_ones_are_never_passed() {
+        let env = ToolEnv::from_vars([
+            ("PATH", "/usr/bin"),
+            ("DOCKER_HOST", "unix:///elsewhere.sock"),
+            ("DOCKER_CONTEXT", "remote"),
+            ("BUILDX_BUILDER", "ci"),
+        ]);
+        let pinned = env.pin(
+            &[
+                ("DOCKER_HOST", OsStr::new("unix:///checked.sock")),
+                ("BUILDX_BUILDER", OsStr::new("ctx")),
+            ],
+            &["DOCKER_CONTEXT"],
+        );
+        let vars = pinned.child_vars(true);
+        let get = |k: &str| {
+            vars.iter()
+                .filter(|(n, _)| n == k)
+                .map(|(_, v)| v.to_str().unwrap())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(get("DOCKER_HOST"), ["unix:///checked.sock"]);
+        assert_eq!(get("BUILDX_BUILDER"), ["ctx"]);
+        assert!(get("DOCKER_CONTEXT").is_empty());
+        assert_eq!(get("PATH"), ["/usr/bin"]);
+        assert_eq!(
+            pinned.get("DOCKER_HOST"),
+            None,
+            "only children see pinned values"
+        );
+        assert!(
+            env.child_vars(true)
+                .iter()
+                .all(|(k, _)| k != "BUILDX_BUILDER")
         );
     }
 
