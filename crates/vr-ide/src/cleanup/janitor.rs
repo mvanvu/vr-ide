@@ -1,0 +1,952 @@
+//! The team janitor (DC2 = P4-5; USER-14, D127, D129, AC-T12): the one cleanup that runs
+//! without the user, on the engine of this module's parent. It removes only what the AI team's
+//! own finished work left in the team repos the window has open (a local root inside a repo
+//! that holds `.ai-dev-team/`), in this order:
+//!
+//! - (a) the `target*` folders of a git worktree under `<repo>/.claude/worktrees/` whose work
+//!   is merged ([`check_worktree`]: ≥ 1 commit of its own, merged into the branch the main
+//!   worktree has checked out, nothing changed for 2 h, no process and no open window in it);
+//! - (b) `target` / `target-*` folders of `<repo>/.ai-dev-team/workspace/qa-artifacts/<task>/`
+//!   (and of its `qc/` and `merge/`) older than 2 h, of any age below the disk floor;
+//! - (c) leftover plugin clones under `<state>/team` (the team's own cleanup, reused);
+//! - (d) the merged worktree itself (`git worktree remove`, never `--force`) once nothing but
+//!   the removed targets was there.
+//!
+//! vr-ide code decides every step (USER-13); a check that cannot be made keeps the item. Items
+//! owned by another user, or holding a file of another user, are left and reported. Removal is
+//! the engine's move aside + drain; git runs below the supervision shim at nice 19, with hooks
+//! and fsmonitor off and no optional lock.
+
+use std::ffi::{OsStr, OsString};
+use std::io::Read;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use super::fsx::{self, Drained, Expect, WalkOpts, WalkSum};
+use super::log::{self, Log};
+use super::procscan::{self, InUse};
+use super::registry::OpenRoots;
+use super::throttle::{Gate, Throttle};
+use super::{Ctx, child_wall, prio};
+
+#[cfg(test)]
+#[path = "janitor_tests.rs"]
+mod tests;
+
+/// A worktree or QA target must have been left alone this long.
+pub const QUIET: Duration = Duration::from_secs(2 * 3600);
+/// Entries the quiet check of a worktree looks at; more counts as changed (M8).
+pub const QUIET_BUDGET: usize = 20_000;
+/// Entries sized below one item; past it the size is a lower bound.
+pub const SIZE_BUDGET: usize = 2_000_000;
+/// Wall limit of one git call.
+pub const GIT_WALL: Duration = Duration::from_secs(10);
+/// Output kept of one git call; more is a failed call.
+pub const OUT_CAP: usize = 1 << 20;
+/// Where team worktrees live, below the repo.
+pub const WORKTREES: &str = ".claude/worktrees";
+/// The QA scratch folder, below the repo (also skipped by a worktree's quiet check).
+pub const QA: &str = ".ai-dev-team/workspace/qa-artifacts";
+/// The folder that marks a team repo.
+pub const TEAM_DIR: &str = ".ai-dev-team";
+
+/// What one janitor pass did (the notice and [`super::PassReport`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Done {
+    /// Bytes of the items removed in full.
+    pub freed: u64,
+    /// Items removed in full.
+    pub removed: usize,
+    /// Items it tried to remove and left (another user's files, a drain that failed or
+    /// stopped); a stopped drain is finished by the next pass.
+    pub left: usize,
+    /// The log of the pass, when a team repo was looked at.
+    pub log: Option<PathBuf>,
+}
+
+/// What the janitor reads of the machine besides files and git (fakes in tests).
+pub(crate) struct Env<'a> {
+    /// The user's processes ([`procscan::scan`]).
+    pub in_use: &'a dyn Fn() -> InUse,
+    /// The plugin leftovers cleanup of `<state>`; returns the names it removed.
+    pub plugin_tmp: &'a dyn Fn(&Path) -> Vec<String>,
+}
+
+/// The janitor body of every window ([`super::JanitorBody`]).
+pub fn run(ctx: &Ctx, th: &mut Throttle, log: &mut Log) -> Done {
+    let scan = || procscan::scan(Path::new("/proc"), fsx::euid(), procscan::DEADLINE);
+    let tmp = |state: &Path| {
+        use crate::ai::team;
+        team::cleanup_with(
+            state,
+            Box::new(team::running_plugin_dirs),
+            team::now_secs(),
+            &team::pid_alive,
+        )
+        .removed
+    };
+    run_with(
+        ctx,
+        th,
+        log,
+        &Env {
+            in_use: &scan,
+            plugin_tmp: &tmp,
+        },
+    )
+}
+
+pub(crate) fn run_with(ctx: &Ctx, th: &mut Throttle, log: &mut Log, env: &Env) -> Done {
+    let repos = team_repos(&ctx.roots);
+    if repos.is_empty() {
+        return Done::default();
+    }
+    let mut p = Pass {
+        ctx,
+        th,
+        log,
+        env,
+        git: None,
+        open: ctx.open_roots(),
+        scan: None,
+        done: Done::default(),
+        ended: false,
+    };
+    p.done.log = Some(p.log.path().to_path_buf());
+    p.git = find_git();
+    if p.git.is_none() {
+        p.say("janitor: no git program on an absolute PATH entry; worktrees are kept");
+    }
+    // (a), and the worktrees (d) may remove once (b) and (c) are done.
+    let mut merged = Vec::new();
+    for repo in &repos {
+        if p.ended {
+            break;
+        }
+        merged.extend(p.worktrees(repo));
+    }
+    // (b)
+    for repo in &repos {
+        if p.ended {
+            break;
+        }
+        p.qa(repo);
+    }
+    // (c)
+    if !p.ended
+        && p.go()
+        && let Some(state) = ctx.dir.parent()
+    {
+        for name in (env.plugin_tmp)(state) {
+            p.say(&format!(
+                "janitor: removed plugin leftover {}",
+                state.join("team").join(&name).display()
+            ));
+            p.done.removed += 1;
+        }
+    }
+    // (d)
+    for (repo, wt, bytes) in merged {
+        if p.ended {
+            break;
+        }
+        p.remove_worktree(&repo, &wt, bytes);
+    }
+    p.done
+}
+
+/// The team repos holding `roots`: for each root, the nearest folder at or above it with a
+/// `.git` folder (a linked worktree's or submodule's `.git` file is passed over) when that
+/// folder also holds `.ai-dev-team/`. Neither may be a link. Sorted, without repeats.
+pub(crate) fn team_repos(roots: &[PathBuf]) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for root in roots {
+        let start = root.canonicalize().unwrap_or_else(|_| root.clone());
+        for dir in start.ancestors() {
+            let Ok(meta) = std::fs::symlink_metadata(dir.join(".git")) else {
+                continue;
+            };
+            if !meta.is_dir() {
+                continue;
+            }
+            let team = std::fs::symlink_metadata(dir.join(TEAM_DIR)).is_ok_and(|m| m.is_dir());
+            let real = dir.canonicalize().is_ok_and(|c| c == dir);
+            if team && real {
+                out.push(dir.to_path_buf());
+            }
+            break;
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// git
+
+/// `git` from the first absolute PATH entry that has it (relative entries are never used).
+fn find_git() -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .filter(|d| d.is_absolute())
+        .map(|d| d.join("git"))
+        .find(|g| {
+            std::fs::metadata(g).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        })
+}
+
+/// The argv of one git call: hooks and fsmonitor off, no optional lock (m12, SEC-C6).
+pub(crate) fn git_argv(git: &Path, args: &[OsString]) -> Vec<OsString> {
+    let mut v: Vec<OsString> = vec![
+        git.as_os_str().to_os_string(),
+        "-c".into(),
+        "core.hooksPath=/dev/null".into(),
+        "-c".into(),
+        "core.fsmonitor=false".into(),
+        "--no-optional-locks".into(),
+    ];
+    v.extend(args.iter().cloned());
+    v
+}
+
+/// Environment names a git child must not inherit (02_plan-cleanup.md §2).
+fn dropped_env(name: &OsStr) -> bool {
+    let n = name.as_bytes();
+    n.starts_with(b"GIT_")
+        || [
+            b"CARGO_TARGET_DIR".as_slice(),
+            b"CARGO_BUILD_TARGET_DIR",
+            b"RUSTUP_TOOLCHAIN",
+            b"GOFLAGS",
+            b"RUSTC_WRAPPER",
+            b"CARGO_BUILD_RUSTC_WRAPPER",
+        ]
+        .contains(&n)
+}
+
+fn os<S: AsRef<OsStr>>(s: S) -> OsString {
+    s.as_ref().to_os_string()
+}
+
+/// A git call's end: its exit code and stdout.
+type GitOut = Result<(i32, Vec<u8>), String>;
+
+/// How a git call ended, for the log (never its output).
+fn ended(r: &GitOut) -> String {
+    match r {
+        Ok((code, _)) => format!("exit {code}"),
+        Err(e) => e.clone(),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// worktree list
+
+/// One entry of `git worktree list --porcelain -z`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Wt {
+    pub path: PathBuf,
+    pub head: String,
+    /// `refs/heads/<name>`; None when detached.
+    pub branch: Option<String>,
+    pub detached: bool,
+    pub bare: bool,
+    pub locked: bool,
+    pub prunable: bool,
+}
+
+pub(crate) fn parse_worktrees(out: &[u8]) -> Vec<Wt> {
+    let mut v = Vec::new();
+    let mut cur: Option<Wt> = None;
+    for field in out.split(|b| *b == 0) {
+        if field.is_empty() {
+            v.extend(cur.take());
+            continue;
+        }
+        let (key, val) = match field.iter().position(|b| *b == b' ') {
+            Some(i) => (&field[..i], &field[i + 1..]),
+            None => (field, &b""[..]),
+        };
+        if key == b"worktree" {
+            v.extend(cur.take());
+            cur = Some(Wt {
+                path: PathBuf::from(OsString::from_vec(val.to_vec())),
+                ..Wt::default()
+            });
+            continue;
+        }
+        let Some(w) = cur.as_mut() else { continue };
+        match key {
+            b"HEAD" => w.head = String::from_utf8_lossy(val).into_owned(),
+            b"branch" => w.branch = Some(String::from_utf8_lossy(val).into_owned()),
+            b"detached" => w.detached = true,
+            b"bare" => w.bare = true,
+            b"locked" => w.locked = true,
+            b"prunable" => w.prunable = true,
+            _ => {}
+        }
+    }
+    v.extend(cur);
+    v
+}
+
+fn is_sha(s: &str) -> bool {
+    (s.len() == 40 || s.len() == 64) && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn lines(out: &[u8]) -> Vec<String> {
+    String::from_utf8_lossy(out)
+        .lines()
+        .filter(|l| !l.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+// ---------------------------------------------------------------------------------------------
+// the pass
+
+/// Short size text for the log and the notice.
+pub fn size_label(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["KiB", "MiB", "GiB", "TiB"];
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    let mut v = bytes as f64 / 1024.0;
+    let mut u = 0;
+    while v >= 1024.0 && u + 1 < UNITS.len() {
+        v /= 1024.0;
+        u += 1;
+    }
+    format!("{v:.1} {}", UNITS[u])
+}
+
+fn wall_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
+/// mtime in seconds, without following a link.
+fn mtime(p: &Path) -> Option<i64> {
+    rustix::fs::lstat(p).ok().map(|st| st.st_mtime)
+}
+
+/// The real folders in `dir` (links and files left out), sorted by name.
+fn real_dirs(dir: &Path) -> Vec<OsString> {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut v: Vec<OsString> = rd
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .map(|e| e.file_name())
+        .collect();
+    v.sort();
+    v
+}
+
+/// How an item ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Outcome {
+    Removed,
+    /// Not removed by a rule (in use, young): normal.
+    Kept,
+    /// Tried and not removed (another user, a failed or stopped drain).
+    Left,
+}
+
+struct Pass<'a, 'b> {
+    ctx: &'a Ctx,
+    th: &'b mut Throttle,
+    log: &'b mut Log,
+    env: &'a Env<'a>,
+    git: Option<PathBuf>,
+    open: OpenRoots,
+    scan: Option<InUse>,
+    done: Done,
+    /// Stop or the box ended the pass.
+    ended: bool,
+}
+
+impl Pass<'_, '_> {
+    fn say(&mut self, text: &str) {
+        self.log.line(wall_secs(), text);
+    }
+
+    /// Waits as the throttle says before an item; false when the pass ends.
+    fn go(&mut self) -> bool {
+        if self.th.before_item() == Gate::Stop {
+            self.ended = true;
+        }
+        !self.ended
+    }
+
+    /// The process scan, taken once per pass and only when an item needs it.
+    fn in_use(&mut self) -> &InUse {
+        if self.scan.is_none() {
+            let s = (self.env.in_use)();
+            if !s.complete {
+                let why = s.unread.join("; ");
+                self.say(&format!(
+                    "janitor: the process scan is incomplete, so every item is kept ({why})"
+                ));
+            }
+            self.scan = Some(s);
+        }
+        self.scan.as_ref().expect("just set")
+    }
+
+    fn used(&mut self, p: &Path) -> bool {
+        self.in_use().uses(p)
+    }
+
+    /// Runs git with `args` (cwd the cleanup folder, stdin closed, stdout read up to
+    /// [`OUT_CAP`]) at nice 19 below the shim, within the pass's box.
+    fn git(&mut self, args: &[OsString]) -> GitOut {
+        let Some(bin) = self.git.clone() else {
+            return Err("no git".into());
+        };
+        let Some(wall) = child_wall(self.ctx.clock.now(), self.th.deadline()) else {
+            return Err("no time left in the pass".into());
+        };
+        let wall = wall.min(GIT_WALL);
+        let argv = git_argv(&bin, args);
+        let mut cmd = prio::command(&argv, wall);
+        for (k, _) in std::env::vars_os() {
+            if dropped_env(&k) {
+                cmd.env_remove(k);
+            }
+        }
+        cmd.env("LC_ALL", "C")
+            .env("NO_COLOR", "1")
+            .env("TERM", "dumb")
+            .current_dir(&self.ctx.dir)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null());
+        let (mut r, w) = std::io::pipe().map_err(|e| e.to_string())?;
+        cmd.stdout(w);
+        let reader = std::thread::Builder::new()
+            .name("vr-cleanup-git-out".into())
+            .spawn(move || {
+                let mut out = Vec::new();
+                let mut over = false;
+                let mut buf = [0u8; 8192];
+                loop {
+                    match r.read(&mut buf) {
+                        Ok(0) => break,
+                        // Read on past the cap so the child never blocks on a full pipe.
+                        Ok(n) if out.len() + n > OUT_CAP => over = true,
+                        Ok(n) => out.extend_from_slice(&buf[..n]),
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                        Err(_) => break,
+                    }
+                }
+                (out, over)
+            })
+            .map_err(|e| e.to_string())?;
+        let stop = Ordering::Relaxed;
+        let end = prio::run(&self.ctx.dog, &mut cmd, Instant::now() + wall, &|| {
+            self.ctx.stop.load(stop)
+        });
+        // The write end lives in the command until it goes.
+        drop(cmd);
+        let (out, over) = reader.join().map_err(|_| "the output reader failed")?;
+        match end.map_err(|e| e.to_string())? {
+            prio::ChildEnd::Exited(_) if over => Err("more output than expected".into()),
+            prio::ChildEnd::Exited(code) => Ok((code, out)),
+            prio::ChildEnd::Ended { by_stop, .. } => Err(if by_stop {
+                "stopped".into()
+            } else {
+                "out of time".into()
+            }),
+        }
+    }
+
+    // ---- (a) worktrees and their targets ------------------------------------------------
+
+    /// Removes the targets of every merged worktree of `repo`; returns the worktrees whose
+    /// targets all went, with the size of the rest, for (d).
+    fn worktrees(&mut self, repo: &Path) -> Vec<(PathBuf, PathBuf, u64)> {
+        let mut out = Vec::new();
+        if self.git.is_none() {
+            return out;
+        }
+        let main = match self.git(&[os("-C"), os(repo), os("symbolic-ref"), os("-q"), os("HEAD")]) {
+            Ok((0, o)) => String::from_utf8_lossy(&o).trim().to_owned(),
+            _ => String::new(),
+        };
+        if !main.starts_with("refs/heads/") {
+            // m13: no branch to judge "merged" against.
+            self.say(&format!(
+                "janitor: {}: the main worktree is on a detached HEAD (no branch); every worktree is kept",
+                repo.display()
+            ));
+            return out;
+        }
+        let list = match self.git(&[
+            os("-C"),
+            os(repo),
+            os("worktree"),
+            os("list"),
+            os("--porcelain"),
+            os("-z"),
+        ]) {
+            Ok((0, o)) => parse_worktrees(&o),
+            other => {
+                self.say(&format!(
+                    "janitor: {}: git worktree list failed ({}); every worktree is kept",
+                    repo.display(),
+                    ended(&other)
+                ));
+                return out;
+            }
+        };
+        let Some((first, rest)) = list.split_first() else {
+            return out;
+        };
+        if first.path != repo {
+            self.say(&format!(
+                "janitor: {}: git names {} as the main worktree; every worktree is kept",
+                repo.display(),
+                first.path.display()
+            ));
+            return out;
+        }
+        for wt in rest {
+            if !self.go() {
+                break;
+            }
+            match self.check_worktree(repo, &main, wt) {
+                Err(why) => self.say(&format!(
+                    "janitor: kept worktree {}: {why}",
+                    wt.path.display()
+                )),
+                Ok(rest_bytes) => {
+                    if self.targets_of(&wt.path) {
+                        out.push((repo.to_path_buf(), wt.path.clone(), rest_bytes));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Every rule of B2 for the worktree `wt` of `repo`; Ok with the size of what is not a
+    /// target, or why it stays.
+    fn check_worktree(&mut self, repo: &Path, main: &str, wt: &Wt) -> Result<u64, String> {
+        if wt.bare {
+            return Err("bare".into());
+        }
+        if wt.locked {
+            return Err("locked".into());
+        }
+        if wt.prunable {
+            return Err("its folder is gone (prunable)".into());
+        }
+        let home = repo.join(WORKTREES);
+        let confined = wt.path.parent() == Some(home.as_path())
+            && home.canonicalize().is_ok_and(|c| c == home)
+            && wt.path.canonicalize().is_ok_and(|c| c == wt.path)
+            && std::fs::symlink_metadata(&wt.path).is_ok_and(|m| m.is_dir());
+        if !confined {
+            return Err(format!(
+                "not under {} (or reached through a link)",
+                home.display()
+            ));
+        }
+        if !is_sha(&wt.head) {
+            return Err("no commit checked out".into());
+        }
+        let admin = admin_dir(repo, &wt.path)?;
+        match &wt.branch {
+            Some(b) => self.has_own_commit(repo, b, &wt.head)?,
+            None => detached_commit(&admin)?,
+        }
+        match self.git(&[
+            os("-C"),
+            os(repo),
+            os("merge-base"),
+            os("--is-ancestor"),
+            os(&wt.head),
+            os(main),
+        ]) {
+            Ok((0, _)) => {}
+            Ok((1, _)) => return Err(format!("not merged into {main}")),
+            other => return Err(format!("merge check failed ({})", ended(&other))),
+        }
+        if !self.open.complete {
+            return Err("the list of open vr-ide windows could not be read in full".into());
+        }
+        if self.open.roots.iter().any(|r| within(r, &wt.path)) {
+            return Err("open in a vr-ide window".into());
+        }
+        let bytes = quiet(&wt.path, &admin, self.th)?;
+        if self.used(&wt.path) {
+            return Err("in use by a running process (or the process scan is incomplete)".into());
+        }
+        Ok(bytes)
+    }
+
+    /// The branch `branch` holds a commit past where it was created (B2, m11).
+    fn has_own_commit(&mut self, repo: &Path, branch: &str, tip: &str) -> Result<(), String> {
+        if !branch.starts_with("refs/heads/") {
+            return Err(format!("odd branch {branch}"));
+        }
+        let log = match self.git(&[
+            os("-C"),
+            os(repo),
+            os("reflog"),
+            os("show"),
+            os("--format=%H%x09%gs"),
+            os(branch),
+            os("--"),
+        ]) {
+            Ok((0, o)) => lines(&o),
+            _ => Vec::new(),
+        };
+        let Some(oldest) = log.last() else {
+            return Err("its branch has no reflog".into());
+        };
+        let (base, subject) = oldest.split_once('\t').unwrap_or((oldest, ""));
+        if !subject.starts_with("branch: Created from") {
+            return Err("its branch's reflog no longer reaches the branch's creation".into());
+        }
+        if base == tip {
+            return Err("no commit made on its branch".into());
+        }
+        Ok(())
+    }
+
+    /// Removes the `target*` folders at the top of the worktree; true when none is left.
+    fn targets_of(&mut self, wt: &Path) -> bool {
+        let mut all = true;
+        for name in real_dirs(wt) {
+            if !name.as_bytes().starts_with(b"target") {
+                continue;
+            }
+            if self.remove_item(wt, &name, None) != Outcome::Removed {
+                all = false;
+            }
+            if self.ended {
+                return false;
+            }
+        }
+        all
+    }
+
+    // ---- (b) QA targets -----------------------------------------------------------------
+
+    fn qa(&mut self, repo: &Path) {
+        let qa = repo.join(QA);
+        if !qa.canonicalize().is_ok_and(|c| c == qa) {
+            return;
+        }
+        let low = self
+            .ctx
+            .probes
+            .free_bytes(repo)
+            .is_some_and(|f| f < self.ctx.floor);
+        let now = wall_secs();
+        for task in real_dirs(&qa) {
+            let task = qa.join(task);
+            let mut places = vec![task.clone()];
+            for sub in ["qc", "merge"] {
+                if std::fs::symlink_metadata(task.join(sub)).is_ok_and(|m| m.is_dir()) {
+                    places.push(task.join(sub));
+                }
+            }
+            for at in places {
+                for name in real_dirs(&at) {
+                    let b = name.as_bytes();
+                    if b != b"target" && !b.starts_with(b"target-") {
+                        continue;
+                    }
+                    if !self.go() {
+                        return;
+                    }
+                    let path = at.join(&name);
+                    let opts = WalkOpts {
+                        max_entries: SIZE_BUDGET,
+                        skip: None,
+                    };
+                    let sum = match fsx::walk(&path, &opts, self.th) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            self.say(&format!("janitor: kept {}: {e}", path.display()));
+                            continue;
+                        }
+                    };
+                    let newest = sum.newest.max(mtime(&path)).unwrap_or(now);
+                    let young = sum.partial || now.saturating_sub(newest) < QUIET.as_secs() as i64;
+                    if young && !low {
+                        self.say(&format!(
+                            "janitor: kept {}: changed within 2 h (or too large to tell)",
+                            path.display()
+                        ));
+                        continue;
+                    }
+                    self.remove_item(&at, &name, Some(sum));
+                    if self.ended {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- removal ------------------------------------------------------------------------
+
+    /// Moves `<parent>/<name>` aside and drains it, unless it is not ours, holds a file of
+    /// another user, or a process uses it. `sum` is its walk when the caller took one.
+    fn remove_item(&mut self, parent: &Path, name: &OsStr, sum: Option<WalkSum>) -> Outcome {
+        let path = parent.join(name);
+        let st = match rustix::fs::lstat(&path) {
+            Ok(st) => st,
+            Err(e) => {
+                self.say(&format!("janitor: kept {}: {e}", path.display()));
+                return Outcome::Kept;
+            }
+        };
+        let me = fsx::euid();
+        if fsx::owner(&st) != me {
+            self.say(&format!(
+                "janitor: left {}: owned by another user",
+                path.display()
+            ));
+            self.done.left += 1;
+            return Outcome::Left;
+        }
+        if self.used(&path) {
+            self.say(&format!(
+                "janitor: kept {}: in use by a running process (or the process scan is incomplete)",
+                path.display()
+            ));
+            return Outcome::Kept;
+        }
+        let sum = match sum {
+            Some(s) => s,
+            None => {
+                let opts = WalkOpts {
+                    max_entries: SIZE_BUDGET,
+                    skip: None,
+                };
+                match fsx::walk(&path, &opts, self.th) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        self.say(&format!("janitor: kept {}: {e}", path.display()));
+                        return Outcome::Kept;
+                    }
+                }
+            }
+        };
+        if sum.foreign {
+            self.say(&format!(
+                "janitor: left {}: it holds files of another user",
+                path.display()
+            ));
+            self.done.left += 1;
+            return Outcome::Left;
+        }
+        if !self.go() {
+            return Outcome::Kept;
+        }
+        let size = size_label(sum.bytes);
+        self.say(&format!(
+            "janitor: remove {} ({size}): move aside, then drain",
+            path.display()
+        ));
+        let expect = Expect {
+            dev: st.st_dev,
+            ino: st.st_ino as u64,
+            uid: me,
+        };
+        let aside = match fsx::aside(&self.ctx.dir, parent, name, expect) {
+            Ok(p) => p,
+            Err(e) => {
+                self.say(&format!("janitor: left {}: {e}", path.display()));
+                self.done.left += 1;
+                return Outcome::Left;
+            }
+        };
+        match fsx::drain(&aside, expect.dev, expect.ino, self.th) {
+            Drained::Done { .. } => {
+                if let Err(e) = fsx::unlist(&self.ctx.dir, &aside) {
+                    self.say(&format!("janitor: trash list: {e}"));
+                }
+                self.say(&format!(
+                    "janitor: removed {}: freed {size}",
+                    path.display()
+                ));
+                self.done.freed += sum.bytes;
+                self.done.removed += 1;
+                Outcome::Removed
+            }
+            Drained::Stopped { .. } => {
+                self.say(&format!(
+                    "janitor: left {} (moved aside to {}): the pass ended; the next pass finishes it",
+                    path.display(),
+                    aside.display()
+                ));
+                self.done.left += 1;
+                self.ended = true;
+                Outcome::Left
+            }
+            Drained::Failed { why, .. } => {
+                self.say(&format!(
+                    "janitor: left {} (moved aside to {}): {why}",
+                    path.display(),
+                    aside.display()
+                ));
+                self.done.left += 1;
+                Outcome::Left
+            }
+        }
+    }
+
+    // ---- (d) the worktree itself --------------------------------------------------------
+
+    fn remove_worktree(&mut self, repo: &Path, wt: &Path, bytes: u64) {
+        if !self.go() {
+            return;
+        }
+        // m8: only when nothing at all is left besides tracked, unchanged files.
+        match self.git(&[
+            os("-C"),
+            os(wt),
+            os("status"),
+            os("--porcelain"),
+            os("--ignored"),
+            os("-z"),
+        ]) {
+            Ok((0, o)) if o.is_empty() => {}
+            Ok((0, _)) => {
+                self.say(&format!(
+                    "janitor: kept worktree {}: it holds changed, untracked or ignored files",
+                    wt.display()
+                ));
+                return;
+            }
+            other => {
+                self.say(&format!(
+                    "janitor: kept worktree {}: git status failed ({})",
+                    wt.display(),
+                    ended(&other)
+                ));
+                return;
+            }
+        }
+        let args = [os("-C"), os(repo), os("worktree"), os("remove"), os(wt)];
+        let shown = git_argv(self.git.as_deref().unwrap_or(Path::new("git")), &args);
+        self.say(&format!(
+            "janitor: remove worktree {} ({}): {}",
+            wt.display(),
+            size_label(bytes),
+            log::quote_argv(&shown)
+        ));
+        match self.git(&args) {
+            Ok((0, _)) => {
+                self.say(&format!(
+                    "janitor: removed worktree {}: freed {}",
+                    wt.display(),
+                    size_label(bytes)
+                ));
+                self.done.freed += bytes;
+                self.done.removed += 1;
+            }
+            other => {
+                self.say(&format!(
+                    "janitor: left worktree {}: git worktree remove ended with {}",
+                    wt.display(),
+                    ended(&other)
+                ));
+                self.done.left += 1;
+            }
+        }
+    }
+}
+
+/// `root` (as given or resolved through links) lies in or is `dir`.
+fn within(root: &Path, dir: &Path) -> bool {
+    let mut forms = vec![root.to_path_buf()];
+    if let Ok(c) = root.canonicalize() {
+        forms.push(c);
+    }
+    forms.iter().any(|r| r.starts_with(dir))
+}
+
+/// The git admin folder the worktree's `.git` file names; it must be a real folder below
+/// `<repo>/.git/worktrees/` (SEC-C6).
+fn admin_dir(repo: &Path, wt: &Path) -> Result<PathBuf, String> {
+    let dot = wt.join(".git");
+    let meta = std::fs::symlink_metadata(&dot).map_err(|e| format!(".git: {e}"))?;
+    if !meta.is_file() || meta.len() > 4096 {
+        return Err("its .git is not a small file".into());
+    }
+    let text = std::fs::read(&dot).map_err(|e| format!(".git: {e}"))?;
+    let line = text.split(|b| *b == b'\n').next().unwrap_or_default();
+    let Some(p) = line.strip_prefix(b"gitdir: ") else {
+        return Err("its .git file names no gitdir".into());
+    };
+    let p = PathBuf::from(OsStr::from_bytes(p));
+    let p = if p.is_absolute() { p } else { wt.join(p) };
+    let admin = p.canonicalize().map_err(|e| format!("its gitdir: {e}"))?;
+    if admin.parent() != Some(repo.join(".git/worktrees").as_path()) {
+        return Err(format!(
+            "its gitdir {} is not in {}",
+            admin.display(),
+            repo.join(".git/worktrees").display()
+        ));
+    }
+    Ok(admin)
+}
+
+/// A detached worktree counts only when its own HEAD log shows a commit made in it (B2).
+fn detached_commit(admin: &Path) -> Result<(), String> {
+    let p = admin.join("logs/HEAD");
+    let meta = std::fs::symlink_metadata(&p).map_err(|_| "detached, with no HEAD log")?;
+    if !meta.is_file() || meta.len() > OUT_CAP as u64 {
+        return Err("detached, and its HEAD log is odd".into());
+    }
+    let text = std::fs::read(&p).map_err(|e| e.to_string())?;
+    let made = lines(&text).iter().any(|l| {
+        l.split_once('\t')
+            .is_some_and(|(_, msg)| msg.starts_with("commit"))
+    });
+    if made {
+        Ok(())
+    } else {
+        Err("detached, and no commit was made in it".into())
+    }
+}
+
+/// Nothing below the worktree (its `target*` folders and the QA folder left out, M8) nor its
+/// admin `HEAD`, `index` and `logs/HEAD` changed for [`QUIET`]; Ok with the size counted.
+fn quiet(wt: &Path, admin: &Path, th: &mut Throttle) -> Result<u64, String> {
+    let skip = |rel: &[u8], is_dir: bool| {
+        (is_dir && !rel.contains(&b'/') && rel.starts_with(b"target")) || rel == QA.as_bytes()
+    };
+    let opts = WalkOpts {
+        max_entries: QUIET_BUDGET,
+        skip: Some(&skip),
+    };
+    let sum = fsx::walk(wt, &opts, th).map_err(|e| e.to_string())?;
+    if sum.partial {
+        return Err(format!(
+            "changed within 2 h (more than {QUIET_BUDGET} entries to look at)"
+        ));
+    }
+    let since = wall_secs() - QUIET.as_secs() as i64;
+    let admin_newest = ["HEAD", "index", "logs/HEAD"]
+        .iter()
+        .filter_map(|f| mtime(&admin.join(f)))
+        .max();
+    if sum.newest.max(admin_newest).is_some_and(|t| t > since) {
+        return Err("changed within 2 h".into());
+    }
+    Ok(sum.bytes)
+}
