@@ -991,6 +991,29 @@ fn ai_auto_clear_defaults_and_range() {
     }
 }
 
+/// P4-6 (D130): AI sessions may edit every open local workspace by default; off restores the
+/// prompts.
+#[test]
+fn ai_edit_all_workspaces_defaults_on() {
+    let (s, w) = Settings::load(None);
+    assert!(w.is_empty(), "{w:?}");
+    assert!(s.ai_edit_all_workspaces);
+    assert!(Settings::default().ai_edit_all_workspaces);
+
+    let (_d, path) = write_user("ai_edit_all_workspaces = false\n");
+    let (s, w) = Settings::load(Some(&path));
+    assert!(w.is_empty(), "{w:?}");
+    assert!(!s.ai_edit_all_workspaces);
+
+    let (_d, path) = write_user("ai_edit_all_workspaces = \"no\"\n");
+    let (s, w) = Settings::load(Some(&path));
+    assert!(s.ai_edit_all_workspaces, "a bad value keeps the default");
+    assert!(
+        matches!(w.as_slice(), [ConfigWarning::InvalidValue { key, .. }] if key == "ai_edit_all_workspaces"),
+        "{w:?}"
+    );
+}
+
 #[test]
 fn font_settings_defaults_valid_and_invalid() {
     let (s, w) = Settings::load(None);

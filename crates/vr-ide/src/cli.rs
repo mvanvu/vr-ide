@@ -131,6 +131,20 @@ pub fn ai_statusline(args: &[OsString]) -> Option<PathBuf> {
     }
 }
 
+/// The workspace grant's PreToolUse hook (P4-6): `vr-ide hook-roots <session roots file>`, run
+/// by claude.
+pub const AI_ROOTS_HOOK: &str = "hook-roots";
+
+/// The roots file, only for exactly the two arguments `hook-roots <path>` with an absolute path.
+pub fn ai_roots_hook(args: &[OsString]) -> Option<PathBuf> {
+    match args {
+        [word, file] if word == AI_ROOTS_HOOK && Path::new(file).is_absolute() => {
+            Some(PathBuf::from(file))
+        }
+        _ => None,
+    }
+}
+
 /// Away mode's PreToolUse hook (AW-1): `vr-ide --ai-away-hook <away state file>`, run by claude.
 pub const AI_AWAY_HOOK_FLAG: &str = "--ai-away-hook";
 

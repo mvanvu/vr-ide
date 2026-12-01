@@ -113,6 +113,9 @@ pub struct Settings {
     /// At or under this percent of context left (claude's own indicator), an idle session is
     /// asked to write its hand-off; 0..=50, 0 never asks.
     pub ai_auto_clear_context_left: u8,
+    /// A local claude session may read and edit every open local workspace root without a
+    /// prompt and loses a root the moment it leaves the workspace (P4-6, D130–D132).
+    pub ai_edit_all_workspaces: bool,
     /// Font family of the window frontend; empty = the system monospace font. One line, at most
     /// 100 characters.
     pub font_family: String,

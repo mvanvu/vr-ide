@@ -384,6 +384,37 @@ fn switches_to_next_working_account_and_resumes() {
     );
 }
 
+/// P4-6 with the grant on (the product default): the run on the new account gets the workspace
+/// roots open at the switch, `--add-dir` before `--settings`, on the same conversation.
+#[test]
+fn a_switch_carries_the_workspace_grant() {
+    let mut e = setup(&["work", "personal"]);
+    e.app.settings.ai_edit_all_workspaces = true;
+    crate::ai::roots::tests::versioned(&e.bin.join("claude"));
+    // Roots outside the project (the project holds the state folder: never granted, D143).
+    let (t1, t2) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (r1, r2) = (canonical(&t1), canonical(&t2));
+    e.app.add_root(&r1).unwrap();
+    let i = e.open(Some("work"), Some(ID));
+    let first = e.app.ai.sessions[i].tab.screen_text().replace('\n', "");
+    assert!(
+        first.contains(&format!("ARGV:--add-dir|{}|--settings|", r1.display())),
+        "{first}"
+    );
+    e.app.add_root(&r2).unwrap();
+    e.limit(i);
+    let text = e.switched(i, Some("personal")).replace('\n', "");
+    assert!(
+        text.contains(&format!(
+            "ARGV:--add-dir|{}|--add-dir|{}|--settings|",
+            r1.display(),
+            r2.display()
+        )),
+        "{text}"
+    );
+    assert!(text.contains(&format!("--base|--resume|{ID}|")), "{text}");
+}
+
 /// The switch from session `i` on `work` to `personal` happened by itself: the same
 /// conversation resumed by id, and the continue prompt typed once with no key from the user.
 fn resumed_and_continued(e: &mut Env, i: usize, first: &str) {

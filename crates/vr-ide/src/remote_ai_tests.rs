@@ -517,6 +517,42 @@ fn remote_ai_sessions_scan_no_local_plugin_installs() {
     );
 }
 
+/// P4-6, D131: a session of an SSH workspace gets no workspace grant (no `--add-dir`, allows,
+/// hook or roots file), with the setting on and a local state folder there; a root change in
+/// that window writes no roots file either.
+#[test]
+fn remote_ai_sessions_get_no_workspace_grant() {
+    let (_d, root) = project();
+    let local = tempfile::tempdir().unwrap();
+    let state = local.path().canonicalize().unwrap().join("state");
+    std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700)
+        .create(&state)
+        .unwrap();
+    let (mut app, _s) = remote_ai_app_after(&root, |app| {
+        app.ai.state_dir = Some(state.clone());
+        // The product default (test_app turns it off for the older tests).
+        app.settings.ai_edit_all_workspaces = true;
+    });
+    let claude = tools().into_iter().find(|t| t.name == "claude").unwrap();
+    assert_eq!(crate::ai::roots::for_session(&app, &claude), None);
+    assert!(crate::ai::roots::local_roots(&app).is_empty());
+    fake_session(&mut app, &root, TermStatus::Running);
+    app.notices.clear();
+    crate::ai::roots::sync(&mut app);
+    assert!(app.notices.is_empty());
+    let usage = state.join(crate::ai::usage::DIR);
+    let roots_files = std::fs::read_dir(&usage)
+        .map(|d| {
+            d.filter(|e| {
+                e.as_ref()
+                    .is_ok_and(|e| e.file_name().to_string_lossy().ends_with(".roots"))
+            })
+            .count()
+        })
+        .unwrap_or(0);
+    assert_eq!(roots_files, 0);
+}
+
 // ---- AC-R5: `+ Add folder…` ---------------------------------------------------------------------
 
 /// With two server folders the picker asks for the folder; `+ Add folder…` opens the server's
