@@ -1,0 +1,945 @@
+//! DC5 tests: project build output (AC-C1' cargo, AC-C3, D128, D129, SEC-C1, SEC-C4). Temp
+//! dirs and temp git repos only; the process scan and the open-window list are fakes unless a
+//! test says otherwise. Nothing here runs cargo, npm or the real cleanup on a real folder.
+
+use std::os::unix::fs::{MetadataExt, symlink};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
+
+use vr_config::{CleanupMode, CleanupSettings};
+
+use super::*;
+use crate::cleanup::cat::{ToolEnv, view_categories};
+use crate::cleanup::probe::{Psi, RealClock};
+use crate::cleanup::tests::FakeProbes;
+use crate::cleanup::{Ctx, DIR, SCAN_BOX};
+use crate::orch::watchdog::Watchdog;
+
+// ---- fixtures -------------------------------------------------------------------------------
+
+/// The empty home folder of the fixtures' git (and of the scan's children).
+const HOME: &str = "home";
+
+/// Runs git for a fixture (never in a real repo of this machine); the user's own git config is
+/// never read.
+fn git(dir: &Path, args: &[&str]) -> String {
+    let home = dir
+        .ancestors()
+        .map(|a| a.join(HOME))
+        .find(|h| h.is_dir())
+        .expect("git runs only inside a fixture");
+    let mut cmd = std::process::Command::new("git");
+    for (k, _) in std::env::vars_os() {
+        if k.to_string_lossy().starts_with("GIT_") || k == "XDG_CONFIG_HOME" {
+            cmd.env_remove(k);
+        }
+    }
+    let out = cmd
+        .env("HOME", &home)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .args([
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-C",
+        ])
+        .arg(dir)
+        .args(args)
+        .output()
+        .expect("git runs");
+    assert!(
+        out.status.success(),
+        "git {args:?} in {}: {}",
+        dir.display(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// Sets the mtime of `p` itself (a link's own, never what it points to).
+fn set_mtime(p: &Path, t: SystemTime) {
+    use rustix::fs::{AtFlags, Timespec, Timestamps, UTIME_OMIT};
+    let d = t.duration_since(SystemTime::UNIX_EPOCH).unwrap();
+    let ts = Timestamps {
+        last_access: Timespec {
+            tv_sec: 0,
+            tv_nsec: UTIME_OMIT,
+        },
+        last_modification: Timespec {
+            tv_sec: d.as_secs() as i64,
+            tv_nsec: 0,
+        },
+    };
+    rustix::fs::utimensat(rustix::fs::CWD, p, &ts, AtFlags::SYMLINK_NOFOLLOW).unwrap();
+}
+
+fn days_ago(d: u64) -> SystemTime {
+    SystemTime::now() - Duration::from_secs(d * 86_400)
+}
+
+/// `root` and everything below it (links left alone) get the mtime `t`.
+fn age_tree(root: &Path, t: SystemTime) {
+    let mut stack = vec![root.to_path_buf()];
+    let mut dirs = Vec::new();
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).unwrap() {
+            let e = e.unwrap();
+            if e.file_type().unwrap().is_dir() {
+                stack.push(e.path());
+            } else {
+                set_mtime(&e.path(), t);
+            }
+        }
+        dirs.push(d);
+    }
+    for d in dirs.iter().rev() {
+        set_mtime(d, t);
+    }
+}
+
+fn write(p: &Path, text: &str) {
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    std::fs::write(p, text).unwrap();
+}
+
+/// Every path below `root` (links not followed), sorted.
+fn tree(root: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&d) else {
+            continue;
+        };
+        for e in rd.flatten() {
+            out.push(
+                e.path()
+                    .strip_prefix(root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+            if e.file_type().unwrap().is_dir() {
+                stack.push(e.path());
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+struct Rig {
+    _tmp: tempfile::TempDir,
+    base: PathBuf,
+    code: PathBuf,
+    ctx: Ctx,
+    env: ToolEnv,
+    probes: Arc<FakeProbes>,
+    in_use: Mutex<InUse>,
+    open: Mutex<OpenRoots>,
+    /// How many times the process scan and the window list were read.
+    reads: Mutex<(usize, usize)>,
+}
+
+fn free() -> InUse {
+    InUse {
+        complete: true,
+        ..InUse::default()
+    }
+}
+
+fn none_open() -> OpenRoots {
+    OpenRoots {
+        roots: Vec::new(),
+        complete: true,
+    }
+}
+
+impl Rig {
+    fn new() -> Rig {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let code = base.join("code");
+        std::fs::create_dir_all(base.join(HOME)).unwrap();
+        std::fs::create_dir_all(&code).unwrap();
+        let dir = base.join("state").join(DIR);
+        fsx::ensure_state_dir(&dir).unwrap();
+        let probes = Arc::new(FakeProbes::default());
+        let settings = CleanupSettings {
+            code_roots: vec![code.to_string_lossy().into_owned()],
+            ..CleanupSettings::default()
+        };
+        let ctx = Ctx {
+            dir,
+            clock: Arc::new(RealClock),
+            probes: probes.clone(),
+            input: Arc::new(AtomicU64::new(0)),
+            stop: Arc::new(AtomicBool::new(false)),
+            last_input: None,
+            settings,
+            floor: 20 << 30,
+            roots: Vec::new(),
+            dog: Watchdog::new(),
+            recheck: false,
+        };
+        let home = base.join(HOME);
+        let env = ToolEnv::from_vars([
+            ("PATH", "/usr/bin:/bin"),
+            ("HOME", home.to_str().unwrap()),
+            ("GIT_DIR", "/elsewhere/.git"),
+            ("GIT_WORK_TREE", "/elsewhere"),
+            ("CARGO_TARGET_DIR", "/elsewhere/target"),
+        ]);
+        Rig {
+            _tmp: tmp,
+            base,
+            code,
+            ctx,
+            env,
+            probes,
+            in_use: Mutex::new(free()),
+            open: Mutex::new(none_open()),
+            reads: Mutex::new((0, 0)),
+        }
+    }
+
+    /// A cargo project `code/<rel>` (its own git repo ignoring `/target`) with a target last
+    /// built 30 days ago.
+    fn cargo(&self, rel: &str) -> PathBuf {
+        let dir = self.code.join(rel);
+        std::fs::create_dir_all(&dir).unwrap();
+        git(&dir, &["init", "-q", "-b", "main"]);
+        write(&dir.join("Cargo.toml"), "[package]\nname = \"x\"\n");
+        write(&dir.join("src/main.rs"), "fn main() {}\n");
+        write(&dir.join(".gitignore"), "/target\n");
+        git(&dir, &["add", "-A"]);
+        git(&dir, &["commit", "-q", "-m", "init"]);
+        let t = dir.join("target");
+        write(
+            &t.join(CACHEDIR_TAG),
+            "Signature: 8a477f597d28d172789f06886806bc55\n",
+        );
+        write(&t.join("debug/deps/libx-1.rlib"), &"x".repeat(8192));
+        write(&t.join("debug/.fingerprint/x-1/lib-x"), "fp");
+        write(&t.join("debug/build/x-1/out/gen.rs"), "// gen");
+        age_tree(&t, days_ago(30));
+        t
+    }
+
+    /// A git repo `code/<repo>` ignoring `node_modules/` with a node project in `<sub>` whose
+    /// install is 40 days old.
+    fn node(&self, repo: &str, sub: &str) -> PathBuf {
+        let r = self.code.join(repo);
+        std::fs::create_dir_all(&r).unwrap();
+        git(&r, &["init", "-q", "-b", "main"]);
+        write(&r.join(".gitignore"), "node_modules/\n");
+        let p = if sub.is_empty() {
+            r.clone()
+        } else {
+            r.join(sub)
+        };
+        write(&p.join("package.json"), "{}\n");
+        write(&p.join("package-lock.json"), "{}\n");
+        git(&r, &["add", "-A"]);
+        git(&r, &["commit", "-q", "-m", "init"]);
+        let nm = p.join(NODE);
+        write(&nm.join("left-pad/index.js"), &"y".repeat(4096));
+        write(&nm.join(".package-lock.json"), "{}\n");
+        age_tree(&nm, days_ago(40));
+        for f in ["package.json", "package-lock.json"] {
+            set_mtime(&p.join(f), days_ago(40));
+        }
+        set_mtime(&r.join(".git/index"), days_ago(40));
+        nm
+    }
+
+    fn cx(&self) -> Cx<'_> {
+        Cx {
+            ctx: &self.ctx,
+            env: &self.env,
+        }
+    }
+
+    fn throttle(&self, deadline: Instant) -> Throttle {
+        Throttle::with_baseline(
+            Arc::new(RealClock),
+            self.probes.clone(),
+            Arc::clone(&self.ctx.input),
+            Arc::clone(&self.ctx.stop),
+            deadline,
+            Psi {
+                io: Some(1.0),
+                cpu: Some(5.0),
+            },
+        )
+    }
+
+    fn log(&self) -> Log {
+        Log::open(&self.ctx.dir, now_secs(), 0).unwrap()
+    }
+
+    fn with_env<R>(&self, f: impl FnOnce(&Env) -> R) -> R {
+        let in_use = || {
+            self.reads.lock().unwrap().0 += 1;
+            self.in_use.lock().unwrap().clone()
+        };
+        let open = || {
+            self.reads.lock().unwrap().1 += 1;
+            self.open.lock().unwrap().clone()
+        };
+        let env = Env {
+            in_use: &in_use,
+            open_roots: &open,
+            recent: Vec::new(),
+            home: Some(self.base.join(HOME)),
+        };
+        f(&env)
+    }
+
+    fn scan_until(&self, deadline: Instant) -> Vec<Listing> {
+        let mut th = self.throttle(deadline);
+        let mut log = self.log();
+        self.with_env(|env| scan_with(&self.cx(), &mut th, &mut log, env))
+    }
+
+    fn scan(&self) -> Vec<Listing> {
+        self.scan_until(Instant::now() + SCAN_BOX)
+    }
+
+    fn clean(&self, item: &Item) -> Outcome {
+        let mut th = self.throttle(Instant::now() + Duration::from_secs(120));
+        let mut log = self.log();
+        self.with_env(|env| clean_with(&self.cx(), item, &mut th, &mut log, env))
+    }
+
+    fn log_text(&self) -> String {
+        let mut s = String::new();
+        for e in std::fs::read_dir(&self.ctx.dir).unwrap().flatten() {
+            if e.file_name().to_string_lossy().starts_with("log-") {
+                s += &std::fs::read_to_string(e.path()).unwrap();
+            }
+        }
+        s
+    }
+
+    fn trash(&self) -> Vec<fsx::TrashEntry> {
+        fsx::trash_read(&self.ctx.dir).unwrap()
+    }
+}
+
+fn items<'a>(l: &'a [Listing], id: &str) -> &'a [Item] {
+    match &l
+        .iter()
+        .find(|x| x.id == id)
+        .unwrap_or_else(|| panic!("{id}: {l:?}"))
+        .row
+    {
+        Row::Items(v) => v,
+        other => panic!("{id}: {other:?}"),
+    }
+}
+
+fn one<'a>(l: &'a [Listing], id: &str, path: &Path) -> &'a Item {
+    let want = path.to_string_lossy();
+    items(l, id)
+        .iter()
+        .find(|i| i.key.ends_with(&format!(":{want}")))
+        .unwrap_or_else(|| panic!("{} not listed in {l:?}", path.display()))
+}
+
+fn listed_paths(l: &[Listing], id: &str) -> Vec<String> {
+    items(l, id)
+        .iter()
+        .map(|i| i.key.splitn(3, ':').nth(2).unwrap().to_owned())
+        .collect()
+}
+
+fn blocked_why(l: &[Listing], id: &str, path: &Path) -> String {
+    one(l, id, path)
+        .blocked
+        .clone()
+        .unwrap_or_else(|| panic!("{} is not blocked", path.display()))
+}
+
+// ---- AC-C1' (cargo) -------------------------------------------------------------------------
+
+#[test]
+fn a_stale_target_of_a_closed_repo_is_listed_checked_and_removed_only_after_confirm() {
+    let rig = Rig::new();
+    let t = rig.cargo("app");
+    let l = rig.scan();
+    let it = one(&l, CARGO, &t).clone();
+    assert_eq!(it.blocked, None);
+    assert!(
+        it.selected,
+        "cargo targets default to auto: preselected (D128)"
+    );
+    assert!(it.bytes >= 8192, "{}", it.bytes);
+    assert!(
+        it.argv.is_empty(),
+        "vr-ide removes it itself, no tool command"
+    );
+    assert_eq!(it.label, t.to_string_lossy());
+    assert!(
+        t.join("debug/deps/libx-1.rlib").exists(),
+        "a scan removes nothing"
+    );
+    assert_eq!(rig.clean(&it), Outcome::Done);
+    assert!(!t.exists());
+    let app = t.parent().unwrap();
+    assert!(app.join("Cargo.toml").exists() && app.join("src/main.rs").exists());
+    assert_eq!(
+        tree(app)
+            .iter()
+            .filter(|p| p.contains(".vr-ide-trash"))
+            .count(),
+        0
+    );
+    assert!(
+        rig.trash().is_empty(),
+        "the drained entry left the trash list"
+    );
+    let log = rig.log_text();
+    assert!(log.contains("cargo_targets: plan: "), "{log}");
+    assert!(log.contains("move aside, then remove"), "{log}");
+    assert!(log.contains("cargo_targets: result: "), "{log}");
+}
+
+#[test]
+fn a_target_of_an_open_workspace_is_never_listed_both_ways() {
+    let rig = Rig::new();
+    let t = rig.cargo("open");
+    let other = rig.cargo("closed");
+    let app = t.parent().unwrap().to_path_buf();
+    // The repo is open; a folder inside the target is open; a parent of the repo is open.
+    for root in [app.clone(), t.join("debug"), rig.code.clone()] {
+        *rig.open.lock().unwrap() = OpenRoots {
+            roots: vec![root.clone()],
+            complete: true,
+        };
+        let l = rig.scan();
+        let paths = listed_paths(&l, CARGO);
+        assert!(
+            !paths.contains(&t.to_string_lossy().into_owned()),
+            "{root:?}: {paths:?}"
+        );
+        if root != rig.code {
+            assert!(paths.contains(&other.to_string_lossy().into_owned()));
+        }
+    }
+    // A window list that could not be read in full lists no project item at all.
+    *rig.open.lock().unwrap() = OpenRoots {
+        roots: Vec::new(),
+        complete: false,
+    };
+    assert!(items(&rig.scan(), CARGO).is_empty());
+    // A root opened between the scan and the confirm keeps it.
+    *rig.open.lock().unwrap() = none_open();
+    let it = one(&rig.scan(), CARGO, &t).clone();
+    *rig.open.lock().unwrap() = OpenRoots {
+        roots: vec![app],
+        complete: true,
+    };
+    assert!(matches!(rig.clean(&it), Outcome::Refused(w) if w.contains("open in a vr-ide window")));
+    assert!(t.join("debug/deps/libx-1.rlib").exists());
+}
+
+#[test]
+fn a_target_in_use_is_kept_at_the_scan_and_at_the_confirm() {
+    let rig = Rig::new();
+    let t = rig.cargo("busy");
+    *rig.in_use.lock().unwrap() = InUse {
+        complete: true,
+        paths: vec![t.join("debug/.cargo-lock")],
+        ..InUse::default()
+    };
+    let l = rig.scan();
+    assert_eq!(blocked_why(&l, CARGO, &t), "in use by a running process");
+    assert!(!one(&l, CARGO, &t).selected);
+    // Free at the scan, in use at the confirm (a build started meanwhile).
+    *rig.in_use.lock().unwrap() = free();
+    let it = one(&rig.scan(), CARGO, &t).clone();
+    assert_eq!(it.blocked, None);
+    *rig.in_use.lock().unwrap() = InUse {
+        complete: true,
+        cmdlines: vec![vec![
+            "rustc".into(),
+            format!("--out-dir={}/debug/deps", t.display()).into(),
+        ]],
+        ..InUse::default()
+    };
+    assert!(matches!(rig.clean(&it), Outcome::Refused(w) if w.contains("in use")));
+    assert!(t.join("debug/deps/libx-1.rlib").exists());
+    // An incomplete process scan keeps every item.
+    *rig.in_use.lock().unwrap() = InUse::default();
+    assert!(blocked_why(&rig.scan(), CARGO, &t).contains("incomplete"));
+    assert!(matches!(rig.clean(&it), Outcome::Refused(_)));
+    assert!(t.exists());
+    let reads = rig.reads.lock().unwrap().0;
+    assert!(
+        reads >= 5,
+        "the process scan is read anew for every check: {reads}"
+    );
+}
+
+#[test]
+fn a_real_process_working_in_a_target_keeps_it() {
+    let rig = Rig::new();
+    let t = rig.cargo("live");
+    let mut child = std::process::Command::new("sleep")
+        .arg("30")
+        .current_dir(t.join("debug"))
+        .spawn()
+        .unwrap();
+    let real = || procscan::scan(Path::new("/proc"), fsx::euid(), procscan::DEADLINE);
+    let open = || none_open();
+    let env = Env {
+        in_use: &real,
+        open_roots: &open,
+        recent: Vec::new(),
+        home: Some(rig.base.join(HOME)),
+    };
+    let mut th = rig.throttle(Instant::now() + SCAN_BOX);
+    let l = scan_with(&rig.cx(), &mut th, &mut rig.log(), &env);
+    let why = blocked_why(&l, CARGO, &t);
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(
+        why.contains("in use") || why.contains("incomplete"),
+        "{why}"
+    );
+    assert!(t.join("debug/deps/libx-1.rlib").exists());
+}
+
+#[test]
+fn links_are_never_followed() {
+    let rig = Rig::new();
+    // Outside every project: a folder that looks like a target, with data.
+    let outside = rig.base.join("outside");
+    write(&outside.join(CACHEDIR_TAG), "Signature: x\n");
+    write(&outside.join("debug/deps/keep.rlib"), "precious");
+    write(&outside.join("data/keep.txt"), "precious");
+    age_tree(&outside, days_ago(30));
+    // (a) A project whose `target` is a link out: never listed.
+    let linked = rig.cargo("linked");
+    std::fs::remove_dir_all(&linked).unwrap();
+    symlink(&outside, &linked).unwrap();
+    // (b) A real target holding a link out: the link goes, what it points to stays.
+    let t = rig.cargo("holder");
+    symlink(outside.join("data"), t.join("debug/data-link")).unwrap();
+    age_tree(&t, days_ago(30));
+    let l = rig.scan();
+    let paths = listed_paths(&l, CARGO);
+    assert!(
+        !paths.contains(&linked.to_string_lossy().into_owned()),
+        "{paths:?}"
+    );
+    let it = one(&l, CARGO, &t).clone();
+    assert_eq!(it.blocked, None);
+    assert_eq!(rig.clean(&it), Outcome::Done);
+    assert!(!t.exists());
+    assert_eq!(
+        tree(&outside),
+        [
+            "CACHEDIR.TAG",
+            "data",
+            "data/keep.txt",
+            "debug",
+            "debug/deps",
+            "debug/deps/keep.rlib"
+        ]
+    );
+    // (c) The target swapped for a link between the scan and the confirm: refused.
+    let s = rig.cargo("swapped");
+    let it = one(&rig.scan(), CARGO, &s).clone();
+    std::fs::rename(&s, s.with_file_name("target.moved")).unwrap();
+    symlink(&outside, &s).unwrap();
+    assert!(matches!(rig.clean(&it), Outcome::Refused(w) if w.contains("link")));
+    assert!(
+        outside.join("data/keep.txt").exists() && outside.join("debug/deps/keep.rlib").exists()
+    );
+    // (d) A start folder below which projects are reached only through a link: not searched.
+    let elsewhere = rig.base.join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    std::fs::rename(s.with_file_name("target.moved"), elsewhere.join("t")).unwrap();
+    symlink(rig.code.join("holder"), rig.code.join("via-link")).unwrap();
+    let l = rig.scan();
+    assert!(
+        listed_paths(&l, CARGO)
+            .iter()
+            .all(|p| !p.contains("via-link"))
+    );
+    assert!(outside.join("data/keep.txt").exists());
+}
+
+#[test]
+fn a_target_changed_within_the_quiet_window_is_kept() {
+    let rig = Rig::new();
+    let t = rig.cargo("quiet");
+    // A file written now, outside deps/.fingerprint (so the age rule alone would pass).
+    write(&t.join("debug/build/x-1/out/new.rs"), "// now");
+    let l = rig.scan();
+    assert_eq!(
+        blocked_why(&l, CARGO, &t),
+        "something in it changed within 24 h"
+    );
+    // Quiet at the scan, written to between the scan and the confirm.
+    age_tree(&t, days_ago(30));
+    let it = one(&rig.scan(), CARGO, &t).clone();
+    assert_eq!(it.blocked, None);
+    write(&t.join("debug/incremental/x-1/s-new"), "now");
+    assert!(matches!(rig.clean(&it), Outcome::Refused(w) if w.contains("24 h")));
+    assert!(t.join("debug/deps/libx-1.rlib").exists());
+}
+
+#[test]
+fn young_or_undatable_targets_are_blocked() {
+    let rig = Rig::new();
+    let young = rig.cargo("young");
+    set_mtime(&young.join("debug/deps/libx-1.rlib"), days_ago(3));
+    let bare = rig.cargo("bare");
+    std::fs::remove_dir_all(bare.join("debug")).unwrap();
+    write(&bare.join("other/file"), "x");
+    age_tree(&bare, days_ago(30));
+    let huge = rig.cargo("huge");
+    for i in 0..=AGE_BUDGET {
+        std::fs::write(huge.join(format!("debug/deps/f{i}")), "").unwrap();
+    }
+    age_tree(&huge, days_ago(30));
+    let l = rig.scan();
+    assert_eq!(
+        blocked_why(&l, CARGO, &young),
+        "used 3 d ago; stale after 14 d"
+    );
+    assert_eq!(blocked_why(&l, CARGO, &bare), "its age is unknown");
+    assert_eq!(blocked_why(&l, CARGO, &huge), "its age is unknown");
+    for p in [&young, &bare, &huge] {
+        assert!(!one(&l, CARGO, p).selected);
+    }
+    // The age setting decides.
+    let mut rig2 = Rig::new();
+    rig2.ctx.settings.target_age_days = 40;
+    let t = rig2.cargo("thirty");
+    assert_eq!(
+        blocked_why(&rig2.scan(), CARGO, &t),
+        "used 30 d ago; stale after 40 d"
+    );
+}
+
+#[test]
+fn a_target_git_does_not_ignore_or_that_holds_tracked_files_is_blocked() {
+    let rig = Rig::new();
+    let plain = rig.cargo("plain");
+    std::fs::write(plain.parent().unwrap().join(".gitignore"), "").unwrap();
+    let tracked = rig.cargo("tracked");
+    let repo = tracked.parent().unwrap();
+    git(repo, &["add", "-f", "target/debug/deps/libx-1.rlib"]);
+    git(repo, &["commit", "-q", "-m", "oops"]);
+    age_tree(&tracked, days_ago(30));
+    // Other ignore spellings still count as ignored.
+    let slash = rig.cargo("slash");
+    std::fs::write(slash.parent().unwrap().join(".gitignore"), "target/\n").unwrap();
+    let bare = rig.cargo("bare-name");
+    std::fs::write(bare.parent().unwrap().join(".gitignore"), "target\n").unwrap();
+    let l = rig.scan();
+    assert_eq!(blocked_why(&l, CARGO, &plain), "not ignored by git");
+    // git itself reports a folder holding tracked files as not ignored; the ls-files look
+    // stays as a second guard.
+    let why = blocked_why(&l, CARGO, &tracked);
+    assert!(
+        ["not ignored by git", "git tracks files inside it"].contains(&why.as_str()),
+        "{why}"
+    );
+    assert_eq!(one(&l, CARGO, &slash).blocked, None);
+    assert_eq!(one(&l, CARGO, &bare).blocked, None);
+    // No git program: nothing can be proven ignored.
+    let mut rig2 = Rig::new();
+    rig2.env = ToolEnv::from_vars([("PATH", "/nonexistent")]);
+    let t = rig2.cargo("nogit");
+    assert!(blocked_why(&rig2.scan(), CARGO, &t).contains("cannot ask git"));
+}
+
+#[test]
+fn a_target_of_another_user_or_on_another_mount_is_blocked() {
+    let rig = Rig::new();
+    let mine = rig.cargo("theirs");
+    fsx::seam::fake_owner(std::fs::metadata(&mine).unwrap().ino(), fsx::euid() + 1);
+    let inner = rig.cargo("inner");
+    let f = inner.join("debug/deps/libx-1.rlib");
+    fsx::seam::fake_owner(std::fs::metadata(&f).unwrap().ino(), fsx::euid() + 1);
+    let mounted = rig.cargo("mounted");
+    fsx::seam::fake_mount(std::fs::metadata(&mounted).unwrap().ino(), 999_999);
+    let l = rig.scan();
+    assert_eq!(blocked_why(&l, CARGO, &mine), "owned by another user");
+    assert_eq!(
+        blocked_why(&l, CARGO, &inner),
+        "holds files of another user"
+    );
+    assert_eq!(
+        blocked_why(&l, CARGO, &mounted),
+        "on another mount than its project"
+    );
+    fsx::seam::clear();
+}
+
+// ---- node_modules -----------------------------------------------------------------------------
+
+#[test]
+fn a_stale_node_modules_in_a_repo_starts_unchecked_and_goes_after_confirm() {
+    let rig = Rig::new();
+    let nm = rig.node("web", "packages/ui");
+    // A node project outside any git repo: listed, never checkable.
+    let loose = rig.code.join("loose");
+    write(&loose.join("package.json"), "{}\n");
+    write(&loose.join("node_modules/a/i.js"), "z");
+    age_tree(&loose, days_ago(60));
+    let l = rig.scan();
+    let it = one(&l, NODE, &nm).clone();
+    assert_eq!(it.blocked, None);
+    assert!(
+        !it.selected,
+        "node_modules defaults to ask: unchecked (D128)"
+    );
+    assert_eq!(
+        blocked_why(&l, NODE, &loose.join(NODE)),
+        "not in a git repository"
+    );
+    assert_eq!(rig.clean(&it), Outcome::Done);
+    assert!(!nm.exists());
+    assert!(nm.with_file_name("package.json").exists());
+    assert!(loose.join("node_modules/a/i.js").exists());
+}
+
+#[test]
+fn the_age_of_node_modules_follows_its_lockfiles_records_and_git_index() {
+    for (what, file) in [
+        ("lockfile", "web/package-lock.json"),
+        ("record", "web/node_modules/.package-lock.json"),
+        ("git index", "web/.git/index"),
+        ("package.json", "web/package.json"),
+    ] {
+        let rig = Rig::new();
+        let nm = rig.node("web", "");
+        set_mtime(&rig.code.join(file), days_ago(2));
+        let why = blocked_why(&rig.scan(), NODE, &nm);
+        assert_eq!(why, "used 2 d ago; stale after 30 d", "{what}");
+    }
+}
+
+// ---- modes, tampering, Stop ---------------------------------------------------------------
+
+#[test]
+fn modes_decide_what_is_listed_and_what_starts_checked() {
+    let mut rig = Rig::new();
+    let t = rig.cargo("app");
+    let nm = rig.node("web", "");
+    rig.ctx.settings.cargo_targets = CleanupMode::Ask;
+    rig.ctx.settings.node_modules = CleanupMode::Auto;
+    let l = rig.scan();
+    assert!(!one(&l, CARGO, &t).selected);
+    assert!(one(&l, NODE, &nm).selected);
+    rig.ctx.settings.cargo_targets = CleanupMode::Off;
+    let l = rig.scan();
+    assert_eq!(
+        l.iter().map(|x| x.id).collect::<Vec<_>>(),
+        [NODE],
+        "off is never listed"
+    );
+    rig.ctx.settings.node_modules = CleanupMode::Off;
+    assert!(rig.scan().is_empty());
+    // An item of a category turned off since the scan is refused.
+    rig.ctx.settings.node_modules = CleanupMode::Auto;
+    let it = one(&rig.scan(), NODE, &nm).clone();
+    rig.ctx.settings.node_modules = CleanupMode::Off;
+    assert!(matches!(rig.clean(&it), Outcome::Refused(_)));
+    assert!(nm.exists());
+}
+
+#[test]
+fn tampered_or_blocked_items_are_refused_and_nothing_moves() {
+    let rig = Rig::new();
+    let t = rig.cargo("app");
+    let docs = rig.base.join(HOME).join("Documents");
+    write(&docs.join("letter.txt"), "precious");
+    age_tree(&docs, days_ago(90));
+    let good = one(&rig.scan(), CARGO, &t).clone();
+    let st = std::fs::metadata(&docs).unwrap();
+    let doc_key = format!("{}:{}:{}", st.dev(), st.ino(), docs.display());
+    let dotdot = format!(
+        "{}:{}:{}/../../home/Documents",
+        st.dev(),
+        st.ino(),
+        t.display()
+    );
+    let cases: Vec<(&str, Item)> = vec![
+        (
+            "other category",
+            Item {
+                category: "docker_dangling",
+                ..good.clone()
+            },
+        ),
+        (
+            "unknown category",
+            Item {
+                category: "team",
+                ..good.clone()
+            },
+        ),
+        (
+            "blocked",
+            Item {
+                blocked: Some("young".into()),
+                ..good.clone()
+            },
+        ),
+        (
+            "not a target",
+            Item {
+                key: doc_key,
+                ..good.clone()
+            },
+        ),
+        (
+            "dot-dot",
+            Item {
+                key: dotdot,
+                ..good.clone()
+            },
+        ),
+        (
+            "bad key",
+            Item {
+                key: "x".into(),
+                ..good.clone()
+            },
+        ),
+        (
+            "argv",
+            Item {
+                argv: vec!["/bin/rm".into()],
+                ..good.clone()
+            },
+        ),
+    ];
+    for (what, it) in cases {
+        assert!(matches!(rig.clean(&it), Outcome::Refused(_)), "{what}");
+    }
+    assert!(docs.join("letter.txt").exists());
+    assert!(t.join("debug/deps/libx-1.rlib").exists());
+    // The same path holding another folder since the scan (rebuilt): refused.
+    let moved = t.with_file_name("old-target");
+    std::fs::rename(&t, &moved).unwrap();
+    std::fs::create_dir(&t).unwrap();
+    for e in std::fs::read_dir(&moved).unwrap().flatten() {
+        std::fs::rename(e.path(), t.join(e.file_name())).unwrap();
+    }
+    age_tree(&t, days_ago(30));
+    assert!(
+        matches!(rig.clean(&good), Outcome::Refused(w) if w.contains("changed since the scan"))
+    );
+    assert!(t.join("debug/deps/libx-1.rlib").exists());
+    assert!(rig.trash().is_empty());
+    assert_eq!(
+        rig.clean(&Item {
+            blocked: None,
+            ..one(&rig.scan(), CARGO, &t).clone()
+        }),
+        Outcome::Done
+    );
+}
+
+#[test]
+fn stop_before_or_during_a_confirmed_item_and_the_scan_box_are_honoured() {
+    let rig = Rig::new();
+    let t = rig.cargo("app");
+    let it = one(&rig.scan(), CARGO, &t).clone();
+    rig.ctx
+        .stop
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(rig.clean(&it), Outcome::Stopped);
+    assert!(t.join("debug/deps/libx-1.rlib").exists());
+    assert!(rig.scan().iter().all(|l| l.row == Row::NotMeasured));
+    rig.ctx
+        .stop
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+    // A box already gone: not measured, nothing run.
+    let l = rig.scan_until(Instant::now());
+    assert!(l.iter().all(|l| l.row == Row::NotMeasured), "{l:?}");
+    assert_eq!(rig.clean(&it), Outcome::Done);
+}
+
+// ---- start folders and the search -----------------------------------------------------------
+
+#[test]
+fn start_folders_are_the_recent_and_open_folders_and_parents_never_home_or_root() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let home = base.join("home");
+    let a = home.join("dev/a");
+    let b = base.join("work/b");
+    for d in [&a, &b] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let got = starts(
+        &[],
+        &[a.clone(), PathBuf::from("/")],
+        std::slice::from_ref(&b),
+        Some(&home),
+    );
+    let mut want = vec![home.join("dev"), a.clone(), base.join("work"), b.clone()];
+    want.sort();
+    assert_eq!(got, want, "each folder and its parent; / never");
+    // A recent folder right below home: home itself is never a start.
+    let top = home.join("top");
+    std::fs::create_dir_all(&top).unwrap();
+    assert_eq!(
+        starts(&[], std::slice::from_ref(&top), &[], Some(&home)),
+        std::slice::from_ref(&top)
+    );
+    // code_roots replace the default; home and / are dropped there too.
+    let roots = vec![
+        b.to_string_lossy().into_owned(),
+        home.to_string_lossy().into_owned(),
+        "/".into(),
+        "relative".into(),
+        base.join("missing").to_string_lossy().into_owned(),
+    ];
+    assert_eq!(starts(&roots, &[a], &[], Some(&home)), [b]);
+}
+
+#[test]
+fn the_search_goes_four_levels_down_and_never_into_hidden_target_or_node_modules() {
+    let rig = Rig::new();
+    let near = rig.cargo("a/b/c/near");
+    let far = rig.cargo("a/b/c/d/far");
+    let hidden = rig.cargo(".cache/hidden");
+    let nested = rig.cargo("near-holder/node_modules/pkg");
+    let in_target = rig.cargo("a/target/x");
+    let found = find(
+        std::slice::from_ref(&rig.code),
+        &mut crate::cleanup::throttle::Unpaced,
+        &mut rig.log(),
+    )
+    .unwrap();
+    assert!(found.cargo.contains(&near), "{found:?}");
+    for p in [&far, &hidden, &nested, &in_target] {
+        assert!(!found.cargo.contains(p), "{}", p.display());
+    }
+    assert!(!found.over_budget);
+}
+
+#[test]
+fn the_projects_category_owns_its_ids_and_runs_through_the_view_registry() {
+    assert_eq!(IDS, ["cargo_targets", "node_modules"]);
+    let c = crate::cleanup::cat::category_of(CARGO).unwrap();
+    assert_eq!(c.ids(), IDS);
+    assert!(view_categories().iter().any(|c| c.ids() == IDS));
+}
