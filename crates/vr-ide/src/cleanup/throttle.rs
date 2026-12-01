@@ -36,28 +36,25 @@ pub const UNLINK_WINDOW: Duration = Duration::from_millis(100);
 /// Baseline readings and the time they are spread over.
 pub const BASELINE_READS: usize = 3;
 pub const BASELINE_SPAN: Duration = Duration::from_secs(2);
-/// The file in the cleanup folder every local window rewrites (at most once per
+/// The empty file in the cleanup folder whose mtime every local window sets (at most once per
 /// [`STAMP_EVERY`], off the UI thread) while the user types, so typing in any window pauses
 /// the pass of every window.
 pub const INPUT_STAMP: &str = "input.stamp";
 pub const STAMP_EVERY: Duration = Duration::from_secs(1);
 
-/// Rewrites the input stamp of the cleanup folder `dir` (its mtime is what passes look at).
+/// Sets the mtime of the input stamp of the cleanup folder `dir` to now (what passes look
+/// at): metadata only, no data written; the file is created empty the first time.
 pub fn touch_input_stamp(dir: &std::path::Path) -> std::io::Result<()> {
-    use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     super::fsx::ensure_state_dir(dir)?;
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    let mut f = std::fs::OpenOptions::new()
+    let f = std::fs::OpenOptions::new()
         .write(true)
         .create(true)
-        .truncate(true)
+        .truncate(false)
         .mode(0o600)
         .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC).bits() as i32)
         .open(dir.join(INPUT_STAMP))?;
-    f.write_all(format!("{nanos}\n").as_bytes())
+    f.set_times(std::fs::FileTimes::new().set_modified(std::time::SystemTime::now()))
 }
 
 /// The input stamp's mtime (None: no stamp yet or unreadable).

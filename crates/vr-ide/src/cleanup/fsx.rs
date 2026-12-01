@@ -548,7 +548,7 @@ pub fn drain(path: &Path, dev: u64, ino: u64, pace: &mut dyn Pace) -> Drained {
         let fd = match rustix::fs::openat(at, n, dir_flags(), Mode::empty()) {
             Ok(fd) => fd,
             // Mode 0o000 or 0o300: made readable first.
-            Err(Errno::ACCESS) => open_unreadable(at, n, want, dev, me)?,
+            Err(Errno::ACCESS) => open_unreadable(at, n, want, (dev, mnt), me)?,
             Err(e) => return Err(e.to_string()),
         };
         let st = rustix::fs::fstat(&fd).map_err(|e| e.to_string())?;
@@ -650,21 +650,28 @@ pub fn drain(path: &Path, dev: u64, ino: u64, pace: &mut dyn Pace) -> Drained {
 
 /// Opens our folder `n` of `at` that has no read permission: the folder itself is opened
 /// with O_PATH (no permission needed, never through a link), checked to be inode `want` on
-/// `dev` and ours, given u+rwx through its `/proc/self/fd` link (so the mode change lands on
-/// that very inode, not on whatever the name points to by then) and reopened the same way.
+/// `dev`, on mount `mnt` and ours, and only then given u+rwx through its `/proc/self/fd` link
+/// (so the mode change lands on that very inode, not on whatever the name points to by then)
+/// and reopened the same way. A folder on another mount keeps its mode.
 fn open_unreadable(
     at: BorrowedFd,
     n: &[u8],
     want: u64,
-    dev: u64,
+    (dev, mnt): (u64, u64),
     me: u32,
 ) -> Result<OwnedFd, String> {
     use std::os::fd::AsRawFd;
     let flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let p = rustix::fs::openat(at, n, flags, Mode::empty()).map_err(|e| e.to_string())?;
     let st = rustix::fs::fstat(&p).map_err(|e| e.to_string())?;
-    if st.st_dev != dev || st.st_ino as u64 != want {
+    if st.st_dev != dev {
+        return Err("another file system inside".into());
+    }
+    if st.st_ino as u64 != want {
         return Err("a folder changed while it was opened".into());
+    }
+    if mount_id(p.as_fd()).map_err(|e| e.to_string())? != mnt {
+        return Err("another mount inside".into());
     }
     if st.st_uid != me {
         return Err("a folder of another user inside".into());

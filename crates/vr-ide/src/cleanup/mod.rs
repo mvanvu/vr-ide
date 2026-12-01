@@ -480,11 +480,16 @@ pub fn tick(app: &mut App, now: Instant) -> bool {
     }
     c.finish(now);
     // The shared input stamp: at most once per second, off the UI thread; like the registry,
-    // only a window with a local folder writes (D-DC1-2).
+    // only a window with a local folder writes (D-DC1-2). With cleanup.team off no pass runs,
+    // so nothing reads the stamp and typing touches no file.
     let stamp_free = c
         .stamp_at
         .is_none_or(|t| now.saturating_duration_since(t) >= throttle::STAMP_EVERY);
-    if c.stamp_due && stamp_free && c.stamp_job.is_none() && !roots.is_empty() {
+    let pass_can_run = settings.team != CleanupMode::Off;
+    if !pass_can_run {
+        c.stamp_due = false;
+    }
+    if c.stamp_due && stamp_free && c.stamp_job.is_none() && !roots.is_empty() && pass_can_run {
         let d = dir.clone();
         let job = std::thread::Builder::new()
             .name("vr-cleanup-input".into())

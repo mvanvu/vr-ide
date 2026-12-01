@@ -4,7 +4,7 @@
 
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader};
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -611,6 +611,16 @@ fn plain_start_needs_an_absolute_or_system_program_and_no_relative_argument() {
         start(&["/usr/bin/node", "server.js"]),
         Err("a relative path argument")
     );
+    // Round 2 m1: a relative path inside an option value names something below the cwd too.
+    assert_eq!(
+        start(&["/usr/bin/node", "--import=./target/x.js"]),
+        Err("a relative path argument")
+    );
+    assert_eq!(
+        start(&["/usr/bin/node", "--require=target/x.js"]),
+        Err("a relative path argument")
+    );
+    assert!(start(&["/usr/bin/x", "--level=3", "--sock=/run/x", "-v"]).is_ok());
     let tool = bin.join("tool");
     assert_eq!(
         start(&[tool.to_str().unwrap()]),
@@ -645,15 +655,38 @@ fn a_systemd_helper_counts_only_under_a_plain_parent() {
     let scan = || procscan::scan_in(&proc_root, fsx::euid(), procscan::FD_CAP, &no_origin());
     std::fs::write(parent.join("cmdline"), "/usr/lib/systemd/systemd\0--user\0").unwrap();
     let plain = scan();
+    std::fs::write(parent.join("cmdline"), "/lib/systemd/systemd\0--user\0").unwrap();
+    let lib = scan();
+    std::fs::write(parent.join("cmdline"), "/usr/bin/systemd\0--user\0").unwrap();
+    let usr_bin = scan();
     std::fs::write(parent.join("cmdline"), "./x\0").unwrap();
     let relative_parent = scan();
+    // Round 2 m2: a parent that passes `plain_start` but is not `systemd --user`.
+    std::fs::write(parent.join("cmdline"), "/usr/bin/bash\0").unwrap();
+    let shell_parent = scan();
+    std::fs::write(
+        parent.join("cmdline"),
+        "/usr/lib/systemd/systemd\0--system\0",
+    )
+    .unwrap();
+    let system_parent = scan();
+    std::fs::write(parent.join("cmdline"), "/opt/x/systemd\0--user\0").unwrap();
+    let elsewhere_parent = scan();
     std::fs::write(parent.join("cmdline"), "/usr/lib/systemd/systemd\0--user\0").unwrap();
     std::fs::write(proc_root.join("201/cmdline"), "(sd pam)").unwrap();
     let odd_title = scan();
     readable_again(&refused);
     assert!(plain.complete, "{:?}", plain.unread);
     assert_eq!(plain.protected, ["201 agent (set-id, helper)"]);
+    assert!(lib.complete, "{:?}", lib.unread);
+    assert!(usr_bin.complete, "{:?}", usr_bin.unread);
     assert!(!relative_parent.complete);
+    assert!(!shell_parent.complete, "a shell parent is not systemd");
+    assert!(!system_parent.complete, "not the user manager");
+    assert!(
+        !elsewhere_parent.complete,
+        "systemd outside the system folders"
+    );
     assert!(!odd_title.complete);
 }
 
@@ -1490,6 +1523,40 @@ fn drain_stops_at_a_bind_mount_and_removes_nothing_beyond_it() {
 }
 
 #[test]
+fn drain_refuses_an_unreadable_folder_on_another_mount_with_its_mode_untouched() {
+    // Round 2 m3: the mount is checked on the O_PATH fd before any chmod.
+    fsx::seam::clear();
+    let dir = tempfile::tempdir().unwrap();
+    let state = state_in(dir.path());
+    let proj = dir.path().join("proj");
+    let v = victim(&proj, dir.path());
+    let aside = fsx::aside(
+        &state,
+        &proj,
+        v.file_name().unwrap(),
+        Expect::of(&v).unwrap(),
+    )
+    .unwrap();
+    let pkg = aside.join("pkg");
+    fsx::seam::fake_mount(ino(&pkg), OTHER_MOUNT);
+    std::fs::set_permissions(&pkg, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let done = fsx::finish_pending(&state, &mut Unpaced).unwrap();
+    fsx::seam::clear();
+    let mode = std::fs::symlink_metadata(&pkg)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    std::fs::set_permissions(&pkg, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(
+        matches!(&done[..], [Pending::Left(_, Drained::Failed { why, .. })] if why == "another mount inside"),
+        "{done:?}"
+    );
+    assert_eq!(mode, 0o000, "the mode of the other mount's folder is kept");
+    assert!(pkg.join("lib/a.js").exists());
+}
+
+#[test]
 fn a_folder_swapped_between_the_check_and_the_rename_is_moved_back() {
     // Review finding 4.
     fsx::seam::clear();
@@ -1728,6 +1795,27 @@ fn a_registry_that_cannot_be_read_in_full_holds_every_project_item() {
     std::fs::set_permissions(&entry, std::fs::Permissions::from_mode(0o600)).unwrap();
     assert!(!bad.complete);
     assert!(bad.holds(Path::new("/home/u/b/target")), "every item held");
+    // Round 2 m4: a root or an item named through a link still holds.
+    let base = dir.path().canonicalize().unwrap();
+    std::fs::create_dir_all(base.join("real/wt/target")).unwrap();
+    symlink(base.join("real"), base.join("link")).unwrap();
+    let via_link = registry::OpenRoots {
+        roots: vec![base.join("link/wt")],
+        complete: true,
+    };
+    assert!(
+        via_link.holds(&base.join("real/wt/target")),
+        "root via a link"
+    );
+    let real_root = registry::OpenRoots {
+        roots: vec![base.join("real/wt")],
+        complete: true,
+    };
+    assert!(
+        real_root.holds(&base.join("link/wt/target")),
+        "item via a link"
+    );
+    assert!(!real_root.holds(&base.join("real/other")));
     // A damaged entry, and one that left roots out.
     std::fs::write(&entry, b"zz\n").unwrap();
     assert!(!registry::open_roots(&s, &live).complete, "damaged");
@@ -1978,7 +2066,8 @@ fn input_writes_the_shared_stamp_off_the_ui_thread_at_most_once_a_second() {
     std::fs::create_dir_all(&root).unwrap();
     let state = state_in(dir.path());
     let (mut app, _, _) = tick_app(&root, &state);
-    app.settings.cleanup.team = vr_config::CleanupMode::Off;
+    // Ask: no unattended pass in this test, yet a pass the user starts can run.
+    app.settings.cleanup.team = vr_config::CleanupMode::Ask;
     let stamp = state.join(DIR).join(throttle::INPUT_STAMP);
     let t0 = Instant::now();
     tick(&mut app, t0);
@@ -1987,26 +2076,48 @@ fn input_writes_the_shared_stamp_off_the_ui_thread_at_most_once_a_second() {
     app.input_count += 1;
     tick(&mut app, t0);
     settle(&mut app, t0);
-    let first = std::fs::read_to_string(&stamp).unwrap();
+    let first = std::fs::metadata(&stamp).unwrap();
     app.input_count += 1;
     let soon = t0 + Duration::from_millis(500);
     tick(&mut app, soon);
     settle(&mut app, soon);
     assert_eq!(
-        std::fs::read_to_string(&stamp).unwrap(),
-        first,
+        std::fs::metadata(&stamp).unwrap().modified().unwrap(),
+        first.modified().unwrap(),
         "once a second"
     );
     let later = t0 + throttle::STAMP_EVERY;
     tick(&mut app, later);
     settle(&mut app, later);
-    assert_ne!(
-        std::fs::read_to_string(&stamp).unwrap(),
-        first,
+    let second = std::fs::metadata(&stamp).unwrap();
+    assert!(
+        second.modified().unwrap() > first.modified().unwrap(),
         "the input of 500 ms is written after the second"
     );
-    let mode = std::fs::metadata(&stamp).unwrap().permissions().mode();
-    assert_eq!(mode & 0o777, 0o600);
+    // Round 2 m5: only the time changes; the file is created once and never rewritten.
+    assert_eq!((second.ino(), second.len()), (first.ino(), 0));
+    assert_eq!(second.permissions().mode() & 0o777, 0o600);
+}
+
+#[test]
+fn no_input_stamp_is_written_while_no_pass_can_run() {
+    // Round 2 m5: cleanup.team off runs no pass, so typing touches no file.
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("proj");
+    std::fs::create_dir_all(&root).unwrap();
+    let state = state_in(dir.path());
+    let (mut app, _, _) = tick_app(&root, &state);
+    app.settings.cleanup.team = vr_config::CleanupMode::Off;
+    let stamp = state.join(DIR).join(throttle::INPUT_STAMP);
+    let t0 = Instant::now();
+    for s in 0..3 {
+        app.input_count += 1;
+        let at = t0 + throttle::STAMP_EVERY * s;
+        tick(&mut app, at);
+        settle(&mut app, at);
+    }
+    assert!(!stamp.exists());
+    assert!(app.cleanup.stamp_job.is_none());
 }
 
 #[test]

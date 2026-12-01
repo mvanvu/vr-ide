@@ -244,7 +244,7 @@ fn under_system(p: &Path) -> bool {
 /// proves where it came from: `argv[0]` is absolute, or a bare name that `origin`'s `PATH`
 /// resolves under `/usr`, `/bin`, `/sbin` or `/lib*`; never under `$HOME`; and no argument
 /// that is not an option is a relative path (which would name something below the hidden
-/// cwd). Returns the program's path (resolved through links), which then counts as a used
+/// cwd), also not as an option's `=` value (`--import=./x.js`). Returns the program's path (resolved through links), which then counts as a used
 /// path, so a program under a candidate still marks it used; or why not.
 pub fn plain_start(args: &[OsString], origin: &Origin) -> Result<PathBuf, &'static str> {
     let Some(first) = args.first() else {
@@ -282,7 +282,14 @@ pub fn plain_start(args: &[OsString], origin: &Origin) -> Result<PathBuf, &'stat
     }
     let relative = args[1..].iter().any(|a| {
         let a = a.as_bytes();
-        !a.starts_with(b"-") && !a.starts_with(b"/")
+        if !a.starts_with(b"-") {
+            return !a.starts_with(b"/");
+        }
+        // `--import=./target/x.js` names a file below the hidden cwd as well.
+        a.iter().position(|b| *b == b'=').is_some_and(|i| {
+            let v = &a[i + 1..];
+            v.contains(&b'/') && !v.starts_with(b"/")
+        })
     });
     if relative {
         return Err("a relative path argument");
@@ -435,9 +442,10 @@ fn read_process(dir: &Path, uid: u32, origin: &Origin, out: &mut InUse, fds_left
 
 /// D-DC1-9 (narrows D149 for one case): systemd titles its helper processes `(sd-pam)`: a
 /// command line of one word in parentheses, naming no path. Such a kernel-marked process
-/// counts as plain only when its parent (`PPid`) is ours and the parent's own command line
-/// passes [`plain_start`] (`/usr/lib/systemd/systemd --user`). Without this, `(sd-pam)` of
-/// every systemd login would keep every scan incomplete for good.
+/// counts as plain only when its parent (`PPid`) is ours and is the user's systemd manager:
+/// its command line is exactly `<systemd> --user` with `<systemd>` one of [`SYSTEMD`], and it
+/// passes [`plain_start`]. Any other plain parent (a terminal's shell) does not vouch for it.
+/// Without this, `(sd-pam)` of every systemd login would keep every scan incomplete for good.
 fn plain_helper(args: &[OsString], dir: &Path, uid: u32, origin: &Origin) -> bool {
     let [title] = args else {
         return false;
@@ -476,8 +484,20 @@ fn plain_helper(args: &[OsString], dir: &Path, uid: u32, origin: &Origin) -> boo
         .filter(|a| !a.is_empty())
         .map(|a| std::ffi::OsStr::from_bytes(a).to_os_string())
         .collect();
-    plain_start(&pargs, origin).is_ok()
+    let [prog, mode] = pargs.as_slice() else {
+        return false;
+    };
+    SYSTEMD.iter().any(|s| prog.as_bytes() == s.as_bytes())
+        && mode.as_bytes() == b"--user"
+        && plain_start(&pargs, origin).is_ok()
 }
+
+/// Where the systemd binary lives on the distributions vr-ide runs on.
+const SYSTEMD: [&str; 3] = [
+    "/usr/lib/systemd/systemd",
+    "/lib/systemd/systemd",
+    "/usr/bin/systemd",
+];
 
 /// Why the kernel refuses `/proc` reads of a process of `uid`, from its `status` text and the
 /// owners of its entries; `None` when nothing explains it.

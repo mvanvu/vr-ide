@@ -72,13 +72,19 @@ pub struct OpenRoots {
 impl OpenRoots {
     /// Whether a project item at `path` must be left alone: it lies in or around an open
     /// root, or the registry was not read in full, which blocks every project item (SEC-C5,
-    /// fail closed like an incomplete process scan).
+    /// fail closed like an incomplete process scan). Both sides are compared as given and
+    /// resolved through links, so a root or an item named through a link still matches.
     pub fn holds(&self, path: &Path) -> bool {
-        !self.complete
-            || self
-                .roots
+        if !self.complete {
+            return true;
+        }
+        let items = forms(path);
+        self.roots.iter().any(|r| {
+            let roots = forms(r);
+            items
                 .iter()
-                .any(|r| path.starts_with(r) || r.starts_with(path))
+                .any(|p| roots.iter().any(|r| p.starts_with(r) || r.starts_with(p)))
+        })
     }
 
     /// Adds `root` when it is not listed yet.
@@ -87,6 +93,17 @@ impl OpenRoots {
             self.roots.push(root.to_path_buf());
         }
     }
+}
+
+/// `p` as given, and resolved through links when that differs.
+fn forms(p: &Path) -> Vec<PathBuf> {
+    let mut out = vec![p.to_path_buf()];
+    if let Ok(real) = p.canonicalize()
+        && real != p
+    {
+        out.push(real);
+    }
+    out
 }
 
 /// Writes the entry of process `pid` in the cleanup folder `state`.
