@@ -732,15 +732,14 @@ fn place_remote_window_refuses_team_import_board_and_team_answer() {
 use crate::app::Focus;
 use crate::places::{InsertError, PlaceId, Places, SshState, SshWorkspace};
 
-fn fake_tab(remote_pty: bool) -> crate::commands::terminal::TermTab {
+/// A tab whose program runs on `place` (a server PTY of an SSH place, or a LOCAL program).
+fn fake_tab(place: PlaceId) -> crate::commands::terminal::TermTab {
     let mut t = crate::commands::terminal::TermTab::fake(
         vr_term::Grid::default(),
         "bash",
         vr_term::TermStatus::Running,
     );
-    if remote_pty {
-        t.set_remote();
-    }
+    t.set_place(place);
     t
 }
 
@@ -799,7 +798,7 @@ fn local_only_refused_when_ssh_active() {
 fn old_remote_window_still_refuses_local_only() {
     let dir = tempfile::tempdir().unwrap();
     let (mut app, _server) = remote_app(dir.path());
-    app.terminal.tabs.push(fake_tab(false));
+    app.terminal.tabs.push(fake_tab(PlaceId::LOCAL));
     app.terminal.active = 0;
     app.focus = Focus::Terminal;
     app.sync_mode();
@@ -946,7 +945,7 @@ fn place_active_place_follows_the_table() {
     crate::commands::palette::close(&mut app);
 
     // A terminal tab: a local program is LOCAL.
-    app.terminal.tabs.push(fake_tab(false));
+    app.terminal.tabs.push(fake_tab(PlaceId::LOCAL));
     app.terminal.active = 0;
     app.focus = Focus::Terminal;
     assert_eq!(app.active_place(), PlaceId::LOCAL);
@@ -964,7 +963,7 @@ fn place_active_place_of_remote_tabs_in_the_old_window() {
     let (mut app, _server) = remote_app(dir.path());
     let ssh = app.window_place();
     app.places.last = PlaceId::LOCAL;
-    app.terminal.tabs.push(fake_tab(true));
+    app.terminal.tabs.push(fake_tab(ssh));
     app.terminal.active = 0;
     app.focus = Focus::Terminal;
     assert_eq!(app.active_place(), ssh);

@@ -109,13 +109,6 @@ pub enum TermRole {
     SshMain(PlaceId),
 }
 
-/// The place of a server PTY whose starter does not name its place yet
-/// ([`TermTab::set_remote`]). Never a place of the window: [`crate::places::Places::reserve_id`]
-/// hands out no id above [`crate::places::MAX_ID`]. [`App::tab_place`] reads it as the old
-/// remote window's SSH place, and [`App::active_place`] never acts on it otherwise.
-pub(crate) const UNNAMED_SERVER: PlaceId = PlaceId(crate::places::MAX_ID + 1);
-const _: () = assert!(UNNAMED_SERVER.0 > crate::places::MAX_ID);
-
 /// One terminal tab: the running (or exited) program and what the panel last showed of it.
 pub struct TermTab {
     /// `None` only for a tab made by [`TermTab::fake`] (rendering tests).
@@ -192,11 +185,11 @@ impl TermTab {
         !self.place.is_local()
     }
 
-    /// Marks a tab whose program was started on the server by code that does not name the
-    /// place yet (an AI session of the old remote window, R25; S8a gives it the session's
-    /// place): its pid and folder are never looked up on this disk.
-    pub(crate) fn set_remote(&mut self) {
-        self.place = UNNAMED_SERVER;
+    /// The program in this tab was started on `place` by code other than this module (an AI
+    /// session on its server, R25 / S8a): its pid and folder are then never looked up on this
+    /// disk unless `place` is LOCAL.
+    pub(crate) fn set_place(&mut self, place: PlaceId) {
+        self.place = place;
     }
 
     pub fn pid(&self) -> Option<u32> {
@@ -687,8 +680,8 @@ pub(crate) fn line_place(app: &App) -> PlaceId {
 /// The place a program meant for `place` starts on. Until S10a the old remote window starts
 /// no program on this machine ([`spawn_sized`] refuses): there LOCAL, which is also the place
 /// its server folders are listed under in `App.workspace`, means the window's SSH place, as
-/// before. Every other place is its own.
-fn start_place(app: &App, place: PlaceId) -> PlaceId {
+/// before. Every other place is its own. AI sessions start by the same rule (S8a).
+pub(crate) fn start_place(app: &App, place: PlaceId) -> PlaceId {
     if place.is_local() {
         app.window_place()
     } else {
@@ -701,6 +694,13 @@ fn start_place(app: &App, place: PlaceId) -> PlaceId {
 /// without one. Only folders of `place` itself: never a local root or another server's
 /// (SEC-S6), and nothing is looked up on the local disk (SEC-R8).
 fn server_tab_dir(app: &App, place: PlaceId) -> Option<At> {
+    server_root(app, place).map(|r| At::new(place, r.path.clone()))
+}
+
+/// The root of SSH place `place` a program of it starts in ([`server_tab_dir`]; an AI session
+/// of that place, S8a): the active document's root when the document is on `place`, else its
+/// first root; `None` without one, and for LOCAL.
+pub(crate) fn server_root(app: &App, place: PlaceId) -> Option<&crate::workspace::Root> {
     if place.is_local() {
         return None;
     }
@@ -709,13 +709,12 @@ fn server_tab_dir(app: &App, place: PlaceId) -> Option<At> {
         .active_doc()
         .and_then(|d| d.path.as_deref())
         .filter(|_| on_place);
-    let root = match app.places.ssh(place) {
+    match app.places.ssh(place) {
         Some(s) if !s.ws.is_empty() => s.ws.active_root_by(file, |r| s.missing.contains(&r.path)),
         // Until S10a the old remote window's server folders are `App.workspace`'s.
         Some(_) if place == app.window_place() => app.active_root(),
         _ => None,
-    };
-    root.map(|r| At::new(place, r.path.clone()))
+    }
 }
 
 /// A tab's 'x' in the tab bar (D280, D296): closes that terminal (its process group is hung

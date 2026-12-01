@@ -620,8 +620,9 @@ fn a_remote_session_gets_the_screen_fallback_and_a_place_notice() {
     away::set(&mut app, true);
     let t = app.settings.ai_tools[0].clone();
     start(&mut app, &d, &t);
+    let server = app.places.test_add("devbox");
     let s = &mut app.ai.sessions[0];
-    s.tab.set_remote();
+    s.tab.set_place(server);
     // As remote::spawn makes them: no usage files.
     s.usage_files = None;
     wait_for(&app, 0, |s| s.contains("Do you want to proceed?"));
