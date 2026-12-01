@@ -2122,7 +2122,7 @@ fn three_switches_in_thirty_minutes_then_notice_only() {
     }
     let i = e.open(Some("work"), Some(ID));
     e.limit(i);
-    e.switched(i, Some("a"));
+    e.switched_late(i, Some("a"));
     // The prompt is answered with the limit line at once: within a minute of the switch and
     // without a report from `a`, it does not count.
     e.settle(i, "❯");
@@ -2143,7 +2143,7 @@ fn three_switches_in_thirty_minutes_then_notice_only() {
     e.user_says(i, "go");
     e.step(61_000);
     e.limit(i);
-    e.switched(i, Some("b"));
+    e.switched_late(i, Some("b"));
     // `b` has reported: its limit right after the prompt is a new event at once: c.
     e.app.ai.sessions[i].limit_watch.works_marked = true;
     e.settle(i, "❯");
@@ -2940,6 +2940,11 @@ fn a_limit_during_the_back_off_is_kept_and_written_after() {
     .unwrap();
     rustix::fs::flock(&other, FlockOperation::LockExclusive).unwrap();
     e.limit(a);
+    // The limit event can still wait for a quiet second on a loaded machine; the lock must be
+    // held until a pass has acted on it.
+    e.until_ticking(WAIT, "the limit met the held lock", |app| {
+        app.ai.state_writes.busy_until.is_some()
+    });
     drop(other);
     assert!(e.app.ai.state_writes.busy_until.is_some());
     let limited = |e: &Env, key: &str| {
