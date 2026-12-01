@@ -1,0 +1,47 @@
+---
+source: crates/vr-ide/src/ui/tests/welcome_tests.rs
+expression: w1_styles(t.backend().buffer())
+---
+LỊCH ───────────────────────────────── Tháng 12 · 2026
+aaaa bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb ccccc cc c cccc
+▄█   Thứ Ba                         │ Ngày   Kỷ Dậu   
+dd   eee ee                         b cccc   ff fff   
+ █   Dương lịch 01/12/2026          │ Tháng  Kỷ Hợi   
+ d   ccccc cccc cccccccccc          b ccccc  ff fff   
+▄█▄  Âm lịch 23/10                  │ Năm    Bính Ngọ 
+ddd  cc cccc fffff                  b ccc    ffff fff 
+T2     T3     T4     T5     T6     T7     CN          
+cc     cc     cc     cc     cc     cc     gg          
+        1 23   2 24   3 25   4 26   5 27   6 28       
+       hhhhhh  f cc   f cc   f cc   f cc   g cc       
+ 7 29   8 30   9●1   10 2   11 3   12 4   13 5        
+ f cc   f cc   fci   ff c   ff c   ff c   gg c        
+14 6   15 7   16 8   17 9   18 10  19 11  20 12       
+ff c   ff c   ff c   ff c   ff cc  ff cc  gg cc       
+21 13  22 14  23○15  24 16  25 17  26 18  27 19       
+ff cc  ff cc  ffcii  ff cc  ff cc  ff cc  gg cc       
+28 20  29 21  30 22  31 23                            
+ff cc  ff cc  ff cc  ff cc                            
+Tiết     Tiểu tuyết            Trực       Khai        
+cccc     ffff fffff            cccc       ffff        
+Ngày     Chu Tước Hắc Đạo      Xung tuổi  Mão         
+cccc     jjj jjjj jjj jjj      cccc cccc  fff         
+Sao      Chủy Hỏa Hầu (xấu)                           
+ccc      jjjj jjj jjj jjjjj                           
+Giờ tốt  Tý Dần Mão Ngọ Mùi Dậu                       
+ccc ccc  ff fff fff fff fff fff                       
+Nên      khai trương, động thổ, nhập học, nhậm chức, …
+kkk      ffff fffffff ffff ffff ffff ffff ffff fffff f
+Kiêng    an táng, chôn cất                            
+ggggg    ff fffff ffff fff                            
+a = fg Rgb(45, 226, 230) bg Rgb(26, 16, 40) BOLD
+b = fg Rgb(67, 41, 106) bg Rgb(26, 16, 40) NONE
+c = fg Rgb(185, 166, 230) bg Rgb(26, 16, 40) NONE
+d = fg Rgb(255, 46, 151) bg Rgb(26, 16, 40) BOLD
+e = fg Rgb(246, 238, 252) bg Rgb(26, 16, 40) BOLD
+f = fg Rgb(246, 238, 252) bg Rgb(26, 16, 40) NONE
+g = fg Rgb(255, 110, 127) bg Rgb(26, 16, 40) NONE
+h = fg Rgb(26, 16, 40) bg Rgb(255, 46, 151) BOLD
+i = fg Rgb(185, 166, 230) bg Rgb(26, 16, 40) BOLD
+j = fg Rgb(255, 157, 60) bg Rgb(26, 16, 40) NONE
+k = fg Rgb(45, 226, 230) bg Rgb(26, 16, 40) NONE
