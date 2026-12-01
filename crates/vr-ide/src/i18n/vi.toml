@@ -1156,4 +1156,4 @@ add_folder_in_section = "AI: hãy thêm thư mục trên {target} từ mục SSH
 
 # S8b: away mode per place (D137: this task's own block).
 [away_place]
-waiting = "Treo máy: {sessions} đang chờ workspace SSH của nó kết nối lại; vr-ide không gửi gì cho chúng cho tới khi kết nối lại"
+waiting = "Treo máy: {sessions} đang chờ workspace SSH của chúng kết nối lại; vr-ide không gửi gì cho các phiên này cho tới khi kết nối lại"
