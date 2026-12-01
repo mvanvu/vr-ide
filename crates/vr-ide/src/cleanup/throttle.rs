@@ -1,8 +1,8 @@
 //! Pacing of every cleanup pass (02_plan-cleanup.md §1 and M9, AC-C4): looked at before every
 //! batch of 256 entries and before every item.
 //!
-//! - Input within the last 2 s pauses (looked at every 50 ms); no new item starts until 2 s
-//!   after the last input.
+//! - Input within the last 2 s, in this window or any other local window ([`INPUT_STAMP`]),
+//!   pauses (looked at every 50 ms); no new item starts until 2 s after the last input.
 //! - Pressure is relative: a baseline (median of 3 readings over 2 s) is taken when the pass
 //!   starts; io or cpu `some avg10` above baseline + 20 pauses, above baseline + 10 slows (100 ms
 //!   per batch). Pressure alone never holds a walk below one batch per second.
@@ -36,6 +36,36 @@ pub const UNLINK_WINDOW: Duration = Duration::from_millis(100);
 /// Baseline readings and the time they are spread over.
 pub const BASELINE_READS: usize = 3;
 pub const BASELINE_SPAN: Duration = Duration::from_secs(2);
+/// The file in the cleanup folder every local window rewrites (at most once per
+/// [`STAMP_EVERY`], off the UI thread) while the user types, so typing in any window pauses
+/// the pass of every window.
+pub const INPUT_STAMP: &str = "input.stamp";
+pub const STAMP_EVERY: Duration = Duration::from_secs(1);
+
+/// Rewrites the input stamp of the cleanup folder `dir` (its mtime is what passes look at).
+pub fn touch_input_stamp(dir: &std::path::Path) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    super::fsx::ensure_state_dir(dir)?;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC).bits() as i32)
+        .open(dir.join(INPUT_STAMP))?;
+    f.write_all(format!("{nanos}\n").as_bytes())
+}
+
+/// The input stamp's mtime (None: no stamp yet or unreadable).
+fn stamp_time(path: &std::path::Path) -> Option<std::time::SystemTime> {
+    std::fs::symlink_metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+}
 
 /// Whether a pass goes on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,6 +123,10 @@ pub struct Throttle {
     psi: Option<(Instant, Psi)>,
     window: (Instant, usize),
     flow: Flow,
+    /// The shared input stamp, its last mtime seen and when it was last looked at.
+    stamp: Option<std::path::PathBuf>,
+    stamp_seen: Option<std::time::SystemTime>,
+    stamp_looked: Option<Instant>,
 }
 
 impl Throttle {
@@ -133,7 +167,25 @@ impl Throttle {
             psi: None,
             window: (now, 0),
             flow: Flow::Running,
+            stamp: None,
+            stamp_seen: None,
+            stamp_looked: None,
         }
+    }
+
+    /// Input of other windows: a change of the input stamp at `path` counts as input. A stamp
+    /// written within the last [`INPUT_QUIET`] counts as input now.
+    pub fn shared_input(mut self, path: std::path::PathBuf) -> Throttle {
+        let seen = stamp_time(&path);
+        let recent = seen
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age < INPUT_QUIET);
+        if recent {
+            self.last_input = Some(self.clock.now());
+        }
+        self.stamp_seen = seen;
+        self.stamp = Some(path);
+        self
     }
 
     /// The time of the last input before the pass started (the UI thread saw it), so a pass
@@ -167,6 +219,19 @@ impl Throttle {
         if n != self.seen_input {
             self.seen_input = n;
             self.last_input = Some(now);
+        }
+        let due = self
+            .stamp_looked
+            .is_none_or(|t| now.saturating_duration_since(t) >= PAUSE_STEP);
+        if let Some(path) = self.stamp.as_deref()
+            && due
+        {
+            self.stamp_looked = Some(now);
+            let t = stamp_time(path);
+            if t.is_some() && t != self.stamp_seen {
+                self.stamp_seen = t;
+                self.last_input = Some(now);
+            }
         }
     }
 

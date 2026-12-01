@@ -14,10 +14,102 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
-use rustix::fs::{AtFlags, Dir, FileType, FlockOperation, Mode, OFlags, RenameFlags, Stat};
+use rustix::fs::{
+    AtFlags, Dir, FileType, FlockOperation, Mode, OFlags, RenameFlags, Stat, StatxFlags,
+};
 use rustix::io::Errno;
 
 use super::throttle::{BATCH, Gate, Pace};
+
+/// Test seams: a hook at the race windows of [`aside`] and [`drain`], and fake mount ids
+/// (a bind mount needs root or a user namespace, which this machine refuses).
+#[cfg(test)]
+pub(crate) mod seam {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+
+    /// Where the hook runs.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum Step {
+        /// `aside` checked the item and is about to rename it.
+        AsideChecked,
+        /// `aside` renamed it and is about to check what it moved.
+        AsideRenamed,
+        /// `drain` checked the aside folder by name and is about to open it.
+        DrainRootChecked,
+    }
+
+    type Hook = Box<dyn FnMut(Step)>;
+
+    thread_local! {
+        static HOOK: RefCell<Option<Hook>> = RefCell::new(None);
+        /// inode → fake mount id, for folders of this thread's test.
+        pub(crate) static MOUNTS: RefCell<HashMap<u64, u64>> = RefCell::new(HashMap::new());
+    }
+
+    pub(crate) fn set_hook(h: impl FnMut(Step) + 'static) {
+        HOOK.with(|c| *c.borrow_mut() = Some(Box::new(h)));
+    }
+
+    pub(crate) fn clear() {
+        HOOK.with(|c| *c.borrow_mut() = None);
+        MOUNTS.with(|m| m.borrow_mut().clear());
+    }
+
+    pub(crate) fn at(step: Step) {
+        let hook = HOOK.with(|c| c.borrow_mut().take());
+        if let Some(mut h) = hook {
+            h(step);
+            HOOK.with(|c| {
+                let mut slot = c.borrow_mut();
+                if slot.is_none() {
+                    *slot = Some(h);
+                }
+            });
+        }
+    }
+
+    /// Marks the folder with inode `ino` as the root of another mount.
+    pub(crate) fn fake_mount(ino: u64, id: u64) {
+        MOUNTS.with(|m| m.borrow_mut().insert(ino, id));
+    }
+}
+
+#[cfg(test)]
+fn hook(step: seam::Step) {
+    seam::at(step);
+}
+
+#[cfg(not(test))]
+fn hook(_: Step) {}
+
+#[cfg(not(test))]
+#[derive(Clone, Copy)]
+enum Step {
+    AsideChecked,
+    AsideRenamed,
+    DrainRootChecked,
+}
+
+#[cfg(test)]
+use seam::Step;
+
+/// The mount id of the folder `fd` (statx `STATX_MNT_ID`): a bind mount of the same file
+/// system has the same `st_dev` but another mount id (SEC-C4, USER-8).
+fn mount_id(fd: BorrowedFd) -> io::Result<u64> {
+    #[cfg(test)]
+    {
+        let ino = rustix::fs::fstat(fd)?.st_ino as u64;
+        if let Some(id) = seam::MOUNTS.with(|m| m.borrow().get(&ino).copied()) {
+            return Ok(id);
+        }
+    }
+    let st = rustix::fs::statx(fd, "", AtFlags::EMPTY_PATH, StatxFlags::MNT_ID)?;
+    if st.stx_mask & StatxFlags::MNT_ID.bits() == 0 {
+        return Err(io::Error::other("the kernel gives no mount id"));
+    }
+    Ok(st.stx_mnt_id)
+}
 
 /// Name prefix of a folder moved aside; only such names are ever drained from the list.
 pub const ASIDE_PREFIX: &str = ".vr-ide-trash-";
@@ -96,11 +188,13 @@ struct WalkFrame {
 }
 
 /// Sizes the tree at `root` (not followed when it is a link) with `openat` + `getdents`, never
-/// following a link and never leaving the root's device; iterative, with [`Pace::batch`]
-/// before every [`BATCH`] entries.
+/// following a link and never leaving the root's device or mount (a bind mount below is not
+/// entered and makes the sum partial); iterative, with [`Pace::batch`] before every [`BATCH`]
+/// entries.
 pub fn walk(root: &Path, opts: &WalkOpts, pace: &mut dyn Pace) -> io::Result<WalkSum> {
     let fd = rustix::fs::open(root, dir_flags(), Mode::empty())?;
     let dev = rustix::fs::fstat(&fd)?.st_dev;
+    let mnt = mount_id(fd.as_fd())?;
     let mut sum = WalkSum::default();
     let mut stack: Vec<WalkFrame> = Vec::new();
     let mut seen = 0usize;
@@ -129,6 +223,11 @@ pub fn walk(root: &Path, opts: &WalkOpts, pace: &mut dyn Pace) -> io::Result<Wal
         };
         let st = rustix::fs::fstat(&child)?;
         if st.st_dev != dev || st.st_ino != ino {
+            sum.partial = true;
+            continue;
+        }
+        // A bind mount of the same file system: same st_dev, another mount.
+        if mount_id(child.as_fd()).ok() != Some(mnt) {
             sum.partial = true;
             continue;
         }
@@ -307,17 +406,84 @@ pub fn aside(state: &Path, parent: &Path, name: &OsStr, expect: Expect) -> io::R
         Err(e) => return Err(e.into()),
     }
     let path = parent.join(&to);
-    trash_append(
-        state,
-        &TrashEntry {
-            path: path.clone(),
-            dev: expect.dev,
-            ino: expect.ino,
-            time: now_secs(),
-        },
-    )?;
+    let entry = TrashEntry {
+        path: path.clone(),
+        dev: expect.dev,
+        ino: expect.ino,
+        time: now_secs(),
+        restore: None,
+    };
+    trash_append(state, &entry)?;
+    hook(Step::AsideChecked);
     rename_noreplace(pfd.as_fd(), name.as_bytes(), to.as_bytes())?;
-    Ok(path)
+    hook(Step::AsideRenamed);
+    // The item may have been swapped between the check and the rename: what was moved must
+    // be the folder the scan saw, or it goes back (SEC-C4).
+    let moved = rustix::fs::statat(&pfd, to.as_str(), AtFlags::SYMLINK_NOFOLLOW);
+    if let Ok(st) = &moved
+        && st.st_dev == expect.dev
+        && st.st_ino == expect.ino
+        && st.st_uid == expect.uid
+        && file_type(st) == FileType::Directory
+    {
+        return Ok(path);
+    }
+    let what = parent.join(name);
+    let back = match rustix::fs::statat(&pfd, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Err(Errno::NOENT) => rename_noreplace(pfd.as_fd(), to.as_bytes(), name.as_bytes()),
+        Ok(_) => Err(Errno::EXIST),
+        Err(e) => Err(e),
+    };
+    match back {
+        Ok(()) => {
+            drop_entries(state, std::slice::from_ref(&entry))?;
+            Err(io::Error::other(format!(
+                "{} changed while it was moved aside; moved back",
+                what.display()
+            )))
+        }
+        Err(e) => {
+            // Listed to be moved back by the next pass; the drain entry goes (its dev/ino no
+            // longer match, so it would only be dropped).
+            if let Ok(st) = moved {
+                trash_append(
+                    state,
+                    &TrashEntry {
+                        dev: st.st_dev,
+                        ino: st.st_ino,
+                        restore: Some(name.to_os_string()),
+                        ..entry.clone()
+                    },
+                )?;
+            }
+            drop_entries(state, std::slice::from_ref(&entry))?;
+            Err(io::Error::other(format!(
+                "{} changed while it was moved aside and could not be moved back ({e}); \
+                 listed to move back",
+                what.display()
+            )))
+        }
+    }
+}
+
+/// Moves the aside folder of a restore entry back to its name (only while that name is free
+/// and the folder is still the one recorded).
+fn move_back(e: &TrashEntry, name: &OsStr) -> Result<(), String> {
+    let (Some(parent), Some(aside)) = (e.path.parent(), e.path.file_name()) else {
+        return Err("no parent folder".into());
+    };
+    let pfd = rustix::fs::open(
+        parent,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| e.to_string())?;
+    match rustix::fs::statat(&pfd, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Err(Errno::NOENT) => {}
+        Ok(_) => return Err(format!("{} is taken", name.to_string_lossy())),
+        Err(e) => return Err(e.to_string()),
+    }
+    rename_noreplace(pfd.as_fd(), aside.as_bytes(), name.as_bytes()).map_err(|e| e.to_string())
 }
 
 fn rename_noreplace(dir: BorrowedFd, from: &[u8], to: &[u8]) -> rustix::io::Result<()> {
@@ -372,12 +538,28 @@ pub fn drain(path: &Path, dev: u64, ino: u64, pace: &mut dyn Pace) -> Drained {
         Err(e) => return failed(0, format!("{}: {e}", parent.display())),
     };
     let me = euid();
-    let open_own = |at: BorrowedFd, n: &[u8]| -> Result<OwnedFd, String> {
-        let fd =
-            rustix::fs::openat(at, n, dir_flags(), Mode::empty()).map_err(|e| e.to_string())?;
+    let mnt = match mount_id(pfd.as_fd()) {
+        Ok(m) => m,
+        Err(e) => return failed(0, format!("{}: {e}", parent.display())),
+    };
+    // Opens the folder `n` of `at` that was seen as inode `want`, checks it is still that
+    // folder, on the same file system and mount, and ours, and gives it u+rwx.
+    let open_own = |at: BorrowedFd, n: &[u8], want: u64| -> Result<OwnedFd, String> {
+        let fd = match rustix::fs::openat(at, n, dir_flags(), Mode::empty()) {
+            Ok(fd) => fd,
+            // Mode 0o000 or 0o300: made readable first.
+            Err(Errno::ACCESS) => open_unreadable(at, n, want, dev, me)?,
+            Err(e) => return Err(e.to_string()),
+        };
         let st = rustix::fs::fstat(&fd).map_err(|e| e.to_string())?;
         if st.st_dev != dev {
             return Err("another file system inside".into());
+        }
+        if st.st_ino as u64 != want {
+            return Err("a folder changed while it was opened".into());
+        }
+        if mount_id(fd.as_fd()).map_err(|e| e.to_string())? != mnt {
+            return Err("another mount inside".into());
         }
         if st.st_uid != me {
             return Err("a folder of another user inside".into());
@@ -396,7 +578,8 @@ pub fn drain(path: &Path, dev: u64, ino: u64, pace: &mut dyn Pace) -> Drained {
         Ok(_) => return failed(0, "not the folder that was moved aside".into()),
         Err(e) => return failed(0, e.to_string()),
     }
-    let root = match open_own(pfd.as_fd(), name.as_bytes()) {
+    hook(Step::DrainRootChecked);
+    let root = match open_own(pfd.as_fd(), name.as_bytes(), ino) {
         Ok(fd) => fd,
         Err(why) => return failed(0, why),
     };
@@ -437,7 +620,7 @@ pub fn drain(path: &Path, dev: u64, ino: u64, pace: &mut dyn Pace) -> Drained {
             Err(e) => return failed(unlinked, e.to_string()),
         };
         if file_type(&st) == FileType::Directory {
-            let fd = match open_own(top.fd.as_fd(), &entry) {
+            let fd = match open_own(top.fd.as_fd(), &entry, st.st_ino as u64) {
                 Ok(fd) => fd,
                 Err(why) => return failed(unlinked, why),
             };
@@ -465,6 +648,37 @@ pub fn drain(path: &Path, dev: u64, ino: u64, pace: &mut dyn Pace) -> Drained {
     }
 }
 
+/// Opens our folder `n` of `at` that has no read permission: the folder itself is opened
+/// with O_PATH (no permission needed, never through a link), checked to be inode `want` on
+/// `dev` and ours, given u+rwx through its `/proc/self/fd` link (so the mode change lands on
+/// that very inode, not on whatever the name points to by then) and reopened the same way.
+fn open_unreadable(
+    at: BorrowedFd,
+    n: &[u8],
+    want: u64,
+    dev: u64,
+    me: u32,
+) -> Result<OwnedFd, String> {
+    use std::os::fd::AsRawFd;
+    let flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let p = rustix::fs::openat(at, n, flags, Mode::empty()).map_err(|e| e.to_string())?;
+    let st = rustix::fs::fstat(&p).map_err(|e| e.to_string())?;
+    if st.st_dev != dev || st.st_ino as u64 != want {
+        return Err("a folder changed while it was opened".into());
+    }
+    if st.st_uid != me {
+        return Err("a folder of another user inside".into());
+    }
+    let link = format!("/proc/self/fd/{}", p.as_raw_fd());
+    rustix::fs::chmod(link.as_str(), Mode::from_raw_mode(0o700)).map_err(|e| e.to_string())?;
+    rustix::fs::open(
+        link.as_str(),
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| e.to_string())
+}
+
 // ---------------------------------------------------------------------------------------------
 // Trash list (M10)
 
@@ -476,51 +690,80 @@ pub struct TrashEntry {
     pub ino: u64,
     /// When it was moved aside (seconds since the epoch).
     pub time: u64,
+    /// Not to drain but to move back to this name in the same folder: a folder swapped in
+    /// while the item was moved aside, which could not be moved back at once.
+    pub restore: Option<std::ffi::OsString>,
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn unhex(hex: &str) -> Option<Vec<u8>> {
+    if !hex.len().is_multiple_of(2) || hex.is_empty() {
+        return None;
+    }
+    (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok())
+        .collect()
 }
 
 impl TrashEntry {
     fn line(&self) -> String {
-        let hex: String = self
-            .path
-            .as_os_str()
-            .as_bytes()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
-        format!("v1\t{}\t{}\t{}\t{hex}\n", self.dev, self.ino, self.time)
+        let path = hex(self.path.as_os_str().as_bytes());
+        match &self.restore {
+            None => format!("v1\t{}\t{}\t{}\t{path}\n", self.dev, self.ino, self.time),
+            Some(name) => format!(
+                "r1\t{}\t{}\t{}\t{path}\t{}\n",
+                self.dev,
+                self.ino,
+                self.time,
+                hex(name.as_bytes())
+            ),
+        }
     }
 
     fn parse(line: &str) -> Option<TrashEntry> {
         let mut f = line.split('\t');
-        if f.next()? != "v1" {
+        let kind = f.next()?;
+        if kind != "v1" && kind != "r1" {
             return None;
         }
         let dev = f.next()?.parse().ok()?;
         let ino = f.next()?.parse().ok()?;
         let time = f.next()?.parse().ok()?;
-        let hex = f.next()?;
-        if f.next().is_some() || hex.len() % 2 != 0 || hex.is_empty() {
+        let path = PathBuf::from(OsStr::from_bytes(&unhex(f.next()?)?));
+        let restore = if kind == "r1" {
+            Some(OsStr::from_bytes(&unhex(f.next()?)?).to_os_string())
+        } else {
+            None
+        };
+        if f.next().is_some() {
             return None;
         }
-        let bytes: Option<Vec<u8>> = (0..hex.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok())
-            .collect();
         Some(TrashEntry {
-            path: PathBuf::from(OsStr::from_bytes(&bytes?)),
+            path,
             dev,
             ino,
             time,
+            restore,
         })
     }
 
-    /// Only an absolute path whose last part is an aside name is ever drained.
+    /// Only an absolute path whose last part is an aside name is ever drained or moved back,
+    /// and only to a plain name in the same folder.
     fn drainable(&self) -> bool {
-        self.path.is_absolute()
+        let aside = self.path.is_absolute()
             && self
                 .path
                 .file_name()
-                .is_some_and(|n| n.as_bytes().starts_with(ASIDE_PREFIX.as_bytes()))
+                .is_some_and(|n| n.as_bytes().starts_with(ASIDE_PREFIX.as_bytes()));
+        let back_ok = self.restore.as_ref().is_none_or(|n| {
+            let b = n.as_bytes();
+            !b.is_empty() && b != b"." && b != b".." && !b.contains(&b'/')
+        });
+        aside && back_ok
     }
 }
 
@@ -609,6 +852,8 @@ pub enum Pending {
     Mismatch(TrashEntry),
     /// Stopped or failed: the entry stays for the next pass.
     Left(TrashEntry, Drained),
+    /// A folder swapped in during a move aside went back to its name: the entry was dropped.
+    Restored(TrashEntry),
 }
 
 /// Finishes the removals a pass left (M10): every entry of the trash list whose path still is
@@ -643,6 +888,16 @@ pub fn finish_pending(state: &Path, pace: &mut dyn Pace) -> io::Result<Vec<Pendi
                 out.push(Pending::Left(e, why));
                 continue;
             }
+        }
+        if let Some(name) = &e.restore {
+            match move_back(&e, name) {
+                Ok(()) => {
+                    gone.push(e.clone());
+                    out.push(Pending::Restored(e));
+                }
+                Err(why) => out.push(Pending::Left(e, Drained::Failed { unlinked: 0, why })),
+            }
+            continue;
         }
         let d = drain(&e.path, e.dev, e.ino, pace);
         match d {

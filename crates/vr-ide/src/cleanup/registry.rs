@@ -17,9 +17,13 @@ pub const OPEN_DIR: &str = "open";
 /// Roots kept per entry, at most.
 pub const MAX_ROOTS: usize = 256;
 
-/// One root per line, hex-encoded (a path may hold a newline).
+/// The line that stands for roots left out (more than [`MAX_ROOTS`]).
+const MORE: &str = "*";
+
+/// One root per line, hex-encoded (a path may hold a newline); [`MORE`] when some were left
+/// out, so readers know the list is not whole.
 fn encode(roots: &[PathBuf]) -> String {
-    roots
+    let mut out: String = roots
         .iter()
         .take(MAX_ROOTS)
         .map(|r| {
@@ -32,12 +36,18 @@ fn encode(roots: &[PathBuf]) -> String {
             s.push('\n');
             s
         })
-        .collect()
+        .collect();
+    if roots.len() > MAX_ROOTS {
+        out.push_str(MORE);
+        out.push('\n');
+    }
+    out
 }
 
-fn decode(text: &str) -> Vec<PathBuf> {
+/// The roots of an entry; None when a line is not a root (damaged, or [`MORE`]).
+fn decode(text: &str) -> Option<Vec<PathBuf>> {
     text.lines()
-        .filter_map(|l| {
+        .map(|l| {
             if l.is_empty() || l.len() % 2 != 0 {
                 return None;
             }
@@ -48,8 +58,35 @@ fn decode(text: &str) -> Vec<PathBuf> {
             let p = PathBuf::from(OsStr::from_bytes(&bytes?));
             p.is_absolute().then_some(p)
         })
-        .take(MAX_ROOTS)
         .collect()
+}
+
+/// The local roots of every live window, and whether the registry was read in full.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OpenRoots {
+    pub roots: Vec<PathBuf>,
+    /// Every entry was read. When not, a window's roots may be missing.
+    pub complete: bool,
+}
+
+impl OpenRoots {
+    /// Whether a project item at `path` must be left alone: it lies in or around an open
+    /// root, or the registry was not read in full, which blocks every project item (SEC-C5,
+    /// fail closed like an incomplete process scan).
+    pub fn holds(&self, path: &Path) -> bool {
+        !self.complete
+            || self
+                .roots
+                .iter()
+                .any(|r| path.starts_with(r) || r.starts_with(path))
+    }
+
+    /// Adds `root` when it is not listed yet.
+    pub fn add(&mut self, root: &Path) {
+        if !self.roots.iter().any(|r| r == root) {
+            self.roots.push(root.to_path_buf());
+        }
+    }
 }
 
 /// Writes the entry of process `pid` in the cleanup folder `state`.
@@ -85,14 +122,27 @@ pub fn pid_alive(pid: u32) -> bool {
 }
 
 /// The roots of every live window, from the cleanup folder `state`; entries of processes
-/// `alive` says are gone are removed. A missing registry is empty.
-pub fn open_roots(state: &Path, alive: &dyn Fn(u32) -> bool) -> Vec<PathBuf> {
+/// `alive` says are gone are removed. A missing registry is empty and complete; any other
+/// error, or an entry that cannot be read or decoded, makes the answer incomplete.
+pub fn open_roots(state: &Path, alive: &dyn Fn(u32) -> bool) -> OpenRoots {
     let dir = state.join(OPEN_DIR);
-    let Ok(rd) = std::fs::read_dir(&dir) else {
-        return Vec::new();
+    let mut out = OpenRoots {
+        roots: Vec::new(),
+        complete: true,
     };
-    let mut out: Vec<PathBuf> = Vec::new();
-    for e in rd.flatten() {
+    let rd = match std::fs::read_dir(&dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return out,
+        Err(_) => {
+            out.complete = false;
+            return out;
+        }
+    };
+    for e in rd {
+        let Ok(e) = e else {
+            out.complete = false;
+            continue;
+        };
         let Some(pid) = e
             .file_name()
             .to_str()
@@ -110,12 +160,17 @@ pub fn open_roots(state: &Path, alive: &dyn Fn(u32) -> bool) -> Vec<PathBuf> {
             .custom_flags((OFlags::NOFOLLOW | OFlags::CLOEXEC).bits() as i32)
             .open(e.path())
             .and_then(io::read_to_string);
-        for r in decode(&text.unwrap_or_default()) {
-            if !out.contains(&r) {
-                out.push(r);
+        match text.map(|t| decode(&t)) {
+            Ok(Some(roots)) => {
+                for r in &roots {
+                    out.add(r);
+                }
             }
+            // The window closed meanwhile.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Ok(None) | Err(_) => out.complete = false,
         }
     }
-    out.sort();
+    out.roots.sort();
     out
 }

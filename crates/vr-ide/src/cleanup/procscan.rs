@@ -16,11 +16,40 @@ pub const FD_CAP: usize = 20_000;
 /// The longest a scan may take: a read of a process stuck in D state can block.
 pub const DEADLINE: Duration = Duration::from_secs(2);
 
+/// Where a bare program name of a kernel-marked process is looked up, and the user's home
+/// (D149).
+#[derive(Debug, Clone, Default)]
+pub struct Origin {
+    /// The folders of `PATH`, in order (absolute ones only).
+    pub path_dirs: Vec<PathBuf>,
+    pub home: Option<PathBuf>,
+}
+
+impl Origin {
+    /// From vr-ide's own `PATH` and `HOME`.
+    pub fn from_env() -> Origin {
+        let path_dirs = std::env::var_os("PATH")
+            .map(|p| {
+                std::env::split_paths(&p)
+                    .filter(|d| d.is_absolute())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .filter(|h| h.is_absolute() && h.parent().is_some());
+        Origin { path_dirs, home }
+    }
+}
+
 /// What the user's processes hold.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct InUse {
-    /// cwd, root, exe, open files and mapped files.
+    /// cwd, root, exe, open files and mapped files; the program of a kernel-marked process.
     pub paths: Vec<PathBuf>,
+    /// The paths named in arguments, resolved through links (each argument that is an absolute
+    /// path, or `--flag=<absolute path>`), so a target named through a link still counts.
+    pub arg_paths: Vec<PathBuf>,
     /// The command lines, one argument per entry.
     pub cmdlines: Vec<Vec<OsString>>,
     /// `/proc/<pid>/comm` of each process.
@@ -40,19 +69,29 @@ pub const MAX_REASONS: usize = 8;
 
 impl InUse {
     /// Whether any process uses `dir` or something beneath it, or names it (or a path beneath
-    /// it) in an argument, also inside `--flag=<path>`. An incomplete scan uses everything.
+    /// it) in an argument, also inside `--flag=<path>`. `dir` is compared as given and resolved
+    /// through links, against what /proc shows (already resolved) and against the arguments as
+    /// written and resolved. An incomplete scan uses everything.
     pub fn uses(&self, dir: &Path) -> bool {
         if !self.complete {
             return true;
         }
-        if self.paths.iter().any(|p| p.starts_with(dir)) {
-            return true;
+        let mut forms = vec![dir.to_path_buf()];
+        if let Ok(real) = dir.canonicalize()
+            && real != dir
+        {
+            forms.push(real);
         }
-        let needle = dir.as_os_str().as_bytes();
-        self.cmdlines
-            .iter()
-            .flatten()
-            .any(|a| names(a.as_bytes(), needle))
+        forms.iter().any(|d| {
+            let needle = d.as_os_str().as_bytes();
+            self.paths.iter().any(|p| p.starts_with(d))
+                || self.arg_paths.iter().any(|p| p.starts_with(d))
+                || self
+                    .cmdlines
+                    .iter()
+                    .flatten()
+                    .any(|a| names(a.as_bytes(), needle))
+        })
     }
 
     /// Whether a process named `comm` (for example `cargo`, `rustc`) runs. An incomplete scan
@@ -90,7 +129,7 @@ pub fn scan(proc_root: &Path, uid: u32, deadline: Duration) -> InUse {
     let spawned = std::thread::Builder::new()
         .name("vr-cleanup-procscan".into())
         .spawn(move || {
-            let _ = tx.send(scan_in(&root, uid, FD_CAP));
+            let _ = tx.send(scan_in(&root, uid, FD_CAP, &Origin::from_env()));
         });
     if spawned.is_err() {
         return InUse::default();
@@ -108,8 +147,8 @@ fn note(out: &mut InUse, why: String) {
     }
 }
 
-/// The scan itself; `fd_cap` fd links at most.
-pub fn scan_in(proc_root: &Path, uid: u32, fd_cap: usize) -> InUse {
+/// The scan itself; `fd_cap` fd links at most; bare program names are looked up in `origin`.
+pub fn scan_in(proc_root: &Path, uid: u32, fd_cap: usize, origin: &Origin) -> InUse {
     let mut out = InUse {
         complete: true,
         ..InUse::default()
@@ -122,7 +161,15 @@ pub fn scan_in(proc_root: &Path, uid: u32, fd_cap: usize) -> InUse {
         }
     };
     let mut fds_left = fd_cap;
-    for entry in rd.flatten() {
+    for entry in rd {
+        let entry = match entry {
+            Ok(e) => e,
+            // D147: a /proc listing error may hide a process.
+            Err(e) => {
+                note(&mut out, format!("{}: {e}", proc_root.display()));
+                continue;
+            }
+        };
         let name = entry.file_name();
         if name.is_empty() || !name.as_bytes().iter().all(u8::is_ascii_digit) {
             continue;
@@ -138,9 +185,109 @@ pub fn scan_in(proc_root: &Path, uid: u32, fd_cap: usize) -> InUse {
                 continue;
             }
         }
-        read_process(&dir, uid, &mut out, &mut fds_left);
+        read_process(&dir, uid, origin, &mut out, &mut fds_left);
     }
     out
+}
+
+/// A path an argument names: the whole argument when absolute, else the absolute part after
+/// the first `=` (`--manifest-path=/a/Cargo.toml`).
+fn arg_path(arg: &[u8]) -> Option<&Path> {
+    let p = if arg.starts_with(b"/") {
+        arg
+    } else {
+        let i = arg.iter().position(|b| *b == b'=')?;
+        let rest = &arg[i + 1..];
+        if !rest.starts_with(b"/") {
+            return None;
+        }
+        rest
+    };
+    Some(Path::new(std::ffi::OsStr::from_bytes(p)))
+}
+
+/// `p` with its longest existing ancestor resolved through links (the rest kept as written);
+/// None when that changes nothing.
+fn resolved(p: &Path) -> Option<PathBuf> {
+    let mut tail: Vec<&std::ffi::OsStr> = Vec::new();
+    let mut at = p;
+    loop {
+        if let Ok(real) = at.canonicalize() {
+            let mut out = real;
+            for part in tail.iter().rev() {
+                out.push(part);
+            }
+            return (out != p).then_some(out);
+        }
+        tail.push(at.file_name()?);
+        at = at.parent()?;
+    }
+}
+
+/// The top folder of `p` is `/usr`, `/bin`, `/sbin` or `/lib*`.
+fn under_system(p: &Path) -> bool {
+    use std::path::Component;
+    let mut c = p.components();
+    if c.next() != Some(Component::RootDir) {
+        return false;
+    }
+    match c.next() {
+        Some(Component::Normal(n)) => {
+            let n = n.as_bytes();
+            n == b"usr" || n == b"bin" || n == b"sbin" || n.starts_with(b"lib")
+        }
+        _ => false,
+    }
+}
+
+/// D149: whether the command line of a kernel-marked process (its cwd, exe and fds hidden)
+/// proves where it came from: `argv[0]` is absolute, or a bare name that `origin`'s `PATH`
+/// resolves under `/usr`, `/bin`, `/sbin` or `/lib*`; never under `$HOME`; and no argument
+/// that is not an option is a relative path (which would name something below the hidden
+/// cwd). Returns the program's path (resolved through links), which then counts as a used
+/// path, so a program under a candidate still marks it used; or why not.
+pub fn plain_start(args: &[OsString], origin: &Origin) -> Result<PathBuf, &'static str> {
+    let Some(first) = args.first() else {
+        return Err("no command line");
+    };
+    let b = first.as_bytes();
+    let prog = if b.starts_with(b"/") {
+        PathBuf::from(first)
+    } else if b.contains(&b'/') {
+        return Err("started by a relative path");
+    } else {
+        let found = origin
+            .path_dirs
+            .iter()
+            .map(|d| d.join(first))
+            .find(|p| p.is_file())
+            .ok_or("a bare program name not found in PATH")?;
+        let real = found
+            .canonicalize()
+            .map_err(|_| "a bare program name that does not resolve")?;
+        if !under_system(&real) {
+            return Err("a bare program name outside /usr, /bin, /sbin and /lib*");
+        }
+        real
+    };
+    let real = prog.canonicalize().unwrap_or_else(|_| prog.clone());
+    if let Some(home) = &origin.home {
+        let home_real = home.canonicalize().unwrap_or_else(|_| home.clone());
+        if [&prog, &real]
+            .iter()
+            .any(|p| p.starts_with(home) || p.starts_with(&home_real))
+        {
+            return Err("a program under $HOME");
+        }
+    }
+    let relative = args[1..].iter().any(|a| {
+        let a = a.as_bytes();
+        !a.starts_with(b"-") && !a.starts_with(b"/")
+    });
+    if relative {
+        return Err("a relative path argument");
+    }
+    Ok(real)
 }
 
 /// The process ended while it was read.
@@ -152,15 +299,19 @@ fn gone(e: &std::io::Error) -> bool {
 /// with one exception for a permission refusal the kernel explains (D-DC1-1): `status` (always
 /// readable) shows the process changed ids at exec (setuid/setgid, e.g. ssh-agent), holds
 /// capabilities (`systemd --user`), or its entries belong to another owner (made itself
-/// non-dumpable, e.g. gpg-agent). Builds, editors and the tools whose output we remove do none
-/// of these, so such a process counts with what stays readable (always its command line,
-/// which must name no candidate) and is logged as protected. A refusal without such a mark,
-/// or an unreadable command line, keeps the scan incomplete.
-fn read_process(dir: &Path, uid: u32, out: &mut InUse, fds_left: &mut usize) {
+/// non-dumpable, e.g. gpg-agent) AND its command line passes [`plain_start`] (D148, D149).
+/// Such a process counts with what stays readable (its command line and program) and is logged
+/// as protected. A refusal without such a mark, an unreadable command line or one that does
+/// not pass keeps the scan incomplete: a non-dumpable server started as `./x` or
+/// `node server.js` from a worktree may hold that worktree through its hidden cwd.
+fn read_process(dir: &Path, uid: u32, origin: &Origin, out: &mut InUse, fds_left: &mut usize) {
     let mut refused: Vec<&'static str> = Vec::new();
+    let mut args: Vec<OsString> = Vec::new();
     let mut failed = |out: &mut InUse, what: &'static str, e: std::io::Error| {
         if e.kind() == std::io::ErrorKind::PermissionDenied {
-            refused.push(what);
+            if !refused.contains(&what) {
+                refused.push(what);
+            }
         } else {
             note(out, format!("{}/{what}: {e}", dir.display()));
         }
@@ -175,13 +326,18 @@ fn read_process(dir: &Path, uid: u32, out: &mut InUse, fds_left: &mut usize) {
     }
     match std::fs::read(dir.join("cmdline")) {
         Ok(c) => {
-            let args: Vec<OsString> = c
+            args = c
                 .split(|b| *b == 0)
                 .filter(|a| !a.is_empty())
                 .map(|a| std::ffi::OsStr::from_bytes(a).to_os_string())
                 .collect();
+            for a in &args {
+                if let Some(real) = arg_path(a.as_bytes()).and_then(resolved) {
+                    out.arg_paths.push(real);
+                }
+            }
             if !args.is_empty() {
-                out.cmdlines.push(args);
+                out.cmdlines.push(args.clone());
             }
         }
         Err(e) if gone(&e) => {}
@@ -194,16 +350,28 @@ fn read_process(dir: &Path, uid: u32, out: &mut InUse, fds_left: &mut usize) {
     }
     match std::fs::read_dir(dir.join("fd")) {
         Ok(rd) => {
-            for e in rd.flatten() {
+            for e in rd {
+                // D147: an fd that cannot be listed or read may be the one holding a target;
+                // one closed meanwhile is gone.
+                let e = match e {
+                    Ok(e) => e,
+                    Err(e) if gone(&e) => continue,
+                    Err(e) => {
+                        failed(out, "fd", e);
+                        continue;
+                    }
+                };
                 if *fds_left == 0 {
                     note(out, "more open files than the scan reads".into());
                     return;
                 }
                 *fds_left -= 1;
-                if let Ok(p) = std::fs::read_link(e.path())
-                    && p.is_absolute()
-                {
-                    out.paths.push(clean(p));
+                match std::fs::read_link(e.path()) {
+                    Ok(p) if p.is_absolute() => out.paths.push(clean(p)),
+                    // socket:[…], pipe:[…], anon_inode:… name no file.
+                    Ok(_) => {}
+                    Err(e) if gone(&e) => {}
+                    Err(e) => failed(out, "fd", e),
                 }
             }
         }
@@ -232,14 +400,29 @@ fn read_process(dir: &Path, uid: u32, out: &mut InUse, fds_left: &mut usize) {
             .map(|m| m.uid());
         refusal_mark(&status, uid, owners)
     };
+    let comm = || {
+        std::fs::read_to_string(dir.join("comm"))
+            .unwrap_or_default()
+            .trim_end()
+            .to_string()
+    };
     match explained {
-        Some(mark) => {
-            if out.protected.len() < MAX_REASONS {
-                let comm = std::fs::read_to_string(dir.join("comm")).unwrap_or_default();
-                out.protected
-                    .push(format!("{pid} {} ({mark})", comm.trim_end()));
+        Some(mark) => match plain_start(&args, origin) {
+            Ok(prog) => {
+                out.paths.push(prog);
+                if out.protected.len() < MAX_REASONS {
+                    out.protected.push(format!("{pid} {} ({mark})", comm()));
+                }
             }
-        }
+            Err(_) if plain_helper(&args, dir, uid, origin) => {
+                if out.protected.len() < MAX_REASONS {
+                    out.protected
+                        .push(format!("{pid} {} ({mark}, helper)", comm()));
+                }
+            }
+            // The command line is not logged (it may hold secrets): the reason only.
+            Err(why) => note(out, format!("{pid} {} ({mark}): {why}", comm())),
+        },
         None => note(
             out,
             format!(
@@ -248,6 +431,52 @@ fn read_process(dir: &Path, uid: u32, out: &mut InUse, fds_left: &mut usize) {
             ),
         ),
     }
+}
+
+/// D-DC1-9 (narrows D149 for one case): systemd titles its helper processes `(sd-pam)`: a
+/// command line of one word in parentheses, naming no path. Such a kernel-marked process
+/// counts as plain only when its parent (`PPid`) is ours and the parent's own command line
+/// passes [`plain_start`] (`/usr/lib/systemd/systemd --user`). Without this, `(sd-pam)` of
+/// every systemd login would keep every scan incomplete for good.
+fn plain_helper(args: &[OsString], dir: &Path, uid: u32, origin: &Origin) -> bool {
+    let [title] = args else {
+        return false;
+    };
+    let t = title.as_bytes();
+    let titled = t.len() > 2
+        && t.starts_with(b"(")
+        && t.ends_with(b")")
+        && t[1..t.len() - 1]
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.@:".contains(b));
+    if !titled {
+        return false;
+    }
+    let (Some(proc_root), Ok(status)) = (dir.parent(), std::fs::read_to_string(dir.join("status")))
+    else {
+        return false;
+    };
+    let ppid = status
+        .lines()
+        .find_map(|l| l.strip_prefix("PPid:"))
+        .map(str::trim)
+        .filter(|p| !p.is_empty() && *p != "0" && p.bytes().all(|b| b.is_ascii_digit()));
+    let Some(ppid) = ppid else {
+        return false;
+    };
+    let parent = proc_root.join(ppid);
+    if std::fs::metadata(&parent).map(|m| m.uid()).ok() != Some(uid) {
+        return false;
+    }
+    let Ok(c) = std::fs::read(parent.join("cmdline")) else {
+        return false;
+    };
+    let pargs: Vec<OsString> = c
+        .split(|b| *b == 0)
+        .filter(|a| !a.is_empty())
+        .map(|a| std::ffi::OsStr::from_bytes(a).to_os_string())
+        .collect();
+    plain_start(&pargs, origin).is_ok()
 }
 
 /// Why the kernel refuses `/proc` reads of a process of `uid`, from its `status` text and the

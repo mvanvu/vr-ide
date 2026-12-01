@@ -64,6 +64,8 @@ pub const JANITOR_IDLE: Duration = Duration::from_secs(30);
 pub const HEAVY_RECHECK: Duration = Duration::from_secs(30);
 /// How long after a busy heavy slot the short recheck goes on (the load average lags).
 pub const HEAVY_AFTER: Duration = Duration::from_secs(5 * 60);
+/// A registry entry that could not be written is tried again after this.
+pub const REGISTRY_RETRY: Duration = Duration::from_secs(5);
 /// Below this charge a discharging battery holds the janitor (unless below the disk floor).
 pub const BATTERY_MIN_PERCENT: u8 = 30;
 const GIB: u64 = 1 << 30;
@@ -90,17 +92,24 @@ pub enum Hold {
     Load,
     /// On a discharging battery below [`BATTERY_MIN_PERCENT`].
     Battery,
+    /// A short recheck found a heavy slot still busy: it ended after the probe (no lock, no
+    /// log, no work); the full pass runs at the first look that finds the slot free.
+    HeavyBusy,
+}
+
+/// Free space (the lowest over `paths`) is below `floor` bytes.
+fn below_floor(probes: &dyn Probes, paths: &[PathBuf], floor: u64) -> bool {
+    paths
+        .iter()
+        .filter_map(|p| probes.free_bytes(p))
+        .any(|f| f < floor)
 }
 
 /// The janitor's machine gate (input idle is checked by [`tick`] before a pass starts): load
 /// below half the cores and not on a low, discharging battery, unless free space (the lowest
 /// over `paths`) is below `floor` bytes.
 pub fn janitor_gate(probes: &dyn Probes, paths: &[PathBuf], floor: u64) -> Result<(), Hold> {
-    let below_floor = paths
-        .iter()
-        .filter_map(|p| probes.free_bytes(p))
-        .any(|f| f < floor);
-    if below_floor {
+    if below_floor(probes, paths, floor) {
         return Ok(());
     }
     if probes
@@ -134,10 +143,14 @@ pub struct Ctx {
     /// This window's local roots (other windows' come from the registry).
     pub roots: Vec<PathBuf>,
     pub dog: Arc<Watchdog>,
+    /// A short recheck after a busy heavy slot: a slot still busy ends the pass after the
+    /// probe ([`Hold::HeavyBusy`]).
+    pub recheck: bool,
 }
 
 impl Ctx {
-    /// The pass's throttle, its pressure baseline taken now.
+    /// The pass's throttle, its pressure baseline taken now; input in any local window
+    /// pauses it.
     pub fn throttle(&self, deadline: Instant) -> Throttle {
         Throttle::new(
             Arc::clone(&self.clock),
@@ -147,15 +160,15 @@ impl Ctx {
             deadline,
         )
         .last_input_at(self.last_input)
+        .shared_input(self.dir.join(throttle::INPUT_STAMP))
     }
 
-    /// Local roots of every live window, this one's included.
-    pub fn open_roots(&self) -> Vec<PathBuf> {
+    /// Local roots of every live window, this one's included. When the registry could not
+    /// be read in full, [`registry::OpenRoots::holds`] holds every project item.
+    pub fn open_roots(&self) -> registry::OpenRoots {
         let mut all = registry::open_roots(&self.dir, &registry::pid_alive);
         for r in &self.roots {
-            if !all.contains(r) {
-                all.push(r.clone());
-            }
+            all.add(r);
         }
         all
     }
@@ -205,6 +218,13 @@ pub fn janitor_pass(ctx: &Ctx, body: JanitorBody) -> PassReport {
     };
     let mut paths = ctx.roots.clone();
     paths.push(ctx.dir.clone());
+    if ctx.recheck
+        && report.heavy_busy == Some(true)
+        && !below_floor(&*ctx.probes, &paths, ctx.floor)
+    {
+        report.held = Some(Hold::HeavyBusy);
+        return report;
+    }
     if let Err(h) = janitor_gate(&*ctx.probes, &paths, ctx.floor) {
         report.held = Some(h);
         return report;
@@ -263,6 +283,10 @@ fn pending_line(p: &fsx::Pending) -> String {
             "pending removal dropped, the path holds something else now: {}",
             e.path.display()
         ),
+        fsx::Pending::Restored(e) => format!(
+            "a folder swapped in during a removal was moved back from {}",
+            e.path.display()
+        ),
         fsx::Pending::Left(e, d) => {
             format!(
                 "pending removal left for later: {} ({d:?})",
@@ -281,9 +305,20 @@ pub struct Cleanup {
     /// Set to end the running pass at its next batch.
     stop: Arc<AtomicBool>,
     janitor_next: Option<Instant>,
-    /// The roots last handed to the registry writer.
+    /// A full pass is due at the next look from then on, a heavy slot busy or not (every
+    /// [`JANITOR_EVERY`] after the last pass that ran).
+    full_due: Option<Instant>,
+    /// The roots the registry holds for this window (set once the writer succeeded).
     registry_roots: Option<Vec<PathBuf>>,
-    registry_job: Option<JoinHandle<()>>,
+    /// The running writer and the roots it writes; it answers whether the write succeeded.
+    registry_job: Option<(JoinHandle<bool>, Vec<PathBuf>)>,
+    /// A failed write is tried again from then on.
+    registry_retry: Option<Instant>,
+    /// Input arrived that the shared stamp does not show yet.
+    stamp_due: bool,
+    /// When the stamp writer last started.
+    stamp_at: Option<Instant>,
+    stamp_job: Option<JoinHandle<()>>,
     seen_input: u64,
     last_input: Option<Instant>,
     started: Option<Instant>,
@@ -305,8 +340,13 @@ impl Default for Cleanup {
             input: Arc::new(AtomicU64::new(0)),
             stop: Arc::new(AtomicBool::new(false)),
             janitor_next: None,
+            full_due: None,
             registry_roots: None,
             registry_job: None,
+            registry_retry: None,
+            stamp_due: false,
+            stamp_at: None,
+            stamp_job: None,
             seen_input: 0,
             last_input: None,
             started: None,
@@ -350,6 +390,9 @@ impl Cleanup {
                 let short = self.recheck_until.is_some_and(|u| now < u)
                     && (r.heavy_busy == Some(true) || r.held.is_some() || r.locked_elsewhere);
                 self.janitor_next = Some(now + if short { HEAVY_RECHECK } else { JANITOR_EVERY });
+                if r.ran {
+                    self.full_due = Some(now + JANITOR_EVERY);
+                }
                 self.last_report = Some(r);
             }
         }
@@ -363,8 +406,22 @@ impl Cleanup {
                 self.janitor_next = Some(now + JANITOR_EVERY);
             }
         }
-        if self.registry_job.as_ref().is_some_and(|j| j.is_finished())
-            && let Some(j) = self.registry_job.take()
+        if self
+            .registry_job
+            .as_ref()
+            .is_some_and(|(j, _)| j.is_finished())
+            && let Some((j, roots)) = self.registry_job.take()
+        {
+            // SEC-C5: only a written entry counts; anything else is tried again.
+            if j.join().unwrap_or(false) {
+                self.registry_roots = Some(roots);
+                self.registry_retry = None;
+            } else {
+                self.registry_retry = Some(now + REGISTRY_RETRY);
+            }
+        }
+        if self.stamp_job.as_ref().is_some_and(|j| j.is_finished())
+            && let Some(j) = self.stamp_job.take()
         {
             let _ = j.join();
         }
@@ -419,26 +476,51 @@ pub fn tick(app: &mut App, now: Instant) -> bool {
         c.seen_input = input;
         c.input.store(input, Ordering::Relaxed);
         c.last_input = Some(now);
+        c.stamp_due = true;
     }
     c.finish(now);
-    // The registry: a window that never had a local root writes nothing.
+    // The shared input stamp: at most once per second, off the UI thread; like the registry,
+    // only a window with a local folder writes (D-DC1-2).
+    let stamp_free = c
+        .stamp_at
+        .is_none_or(|t| now.saturating_duration_since(t) >= throttle::STAMP_EVERY);
+    if c.stamp_due && stamp_free && c.stamp_job.is_none() && !roots.is_empty() {
+        let d = dir.clone();
+        let job = std::thread::Builder::new()
+            .name("vr-cleanup-input".into())
+            .spawn(move || {
+                if let Err(e) = throttle::touch_input_stamp(&d) {
+                    tracing::warn!("cleanup: input stamp not written: {e}");
+                }
+            });
+        if let Ok(j) = job {
+            c.stamp_job = Some(j);
+            c.stamp_at = Some(now);
+            c.stamp_due = false;
+        }
+    }
+    // The registry: a window that never had a local root writes nothing; a failed write is
+    // tried again until it succeeds.
     let changed = match &c.registry_roots {
         Some(old) => *old != roots,
         None => !roots.is_empty(),
     };
-    if changed && c.registry_job.is_none() {
+    let retry_ok = c.registry_retry.is_none_or(|t| now >= t);
+    if changed && retry_ok && c.registry_job.is_none() {
         let (d, r) = (dir.clone(), roots.clone());
         let pid = std::process::id();
         let job = std::thread::Builder::new()
             .name("vr-cleanup-registry".into())
-            .spawn(move || {
-                if let Err(e) = registry::write_entry(&d, pid, &r) {
-                    tracing::warn!("cleanup: registry entry not written: {e}");
+            .spawn(move || match registry::write_entry(&d, pid, &r) {
+                Ok(()) => true,
+                Err(e) => {
+                    tracing::warn!("cleanup: registry entry not written, will retry: {e}");
+                    false
                 }
             });
-        if let Ok(j) = job {
-            c.registry_job = Some(j);
-            c.registry_roots = Some(roots.clone());
+        match job {
+            Ok(j) => c.registry_job = Some((j, roots.clone())),
+            Err(_) => c.registry_retry = Some(now + REGISTRY_RETRY),
         }
     }
     // The janitor (USER-14): due, idle for 30 s, nothing running, not turned off.
@@ -454,6 +536,9 @@ pub fn tick(app: &mut App, now: Instant) -> bool {
         return false;
     }
     c.stop.store(false, Ordering::Relaxed);
+    // A short recheck (a heavy slot was busy lately) before the next full pass is due only
+    // probes the slot.
+    let recheck = c.recheck_until.is_some_and(|u| now < u) && c.full_due.is_some_and(|t| now < t);
     let ctx = Ctx {
         dir,
         clock: Arc::clone(&c.clock),
@@ -465,6 +550,7 @@ pub fn tick(app: &mut App, now: Instant) -> bool {
         floor,
         roots,
         dog: Arc::clone(&c.dog),
+        recheck,
     };
     c.start_janitor(ctx);
     false

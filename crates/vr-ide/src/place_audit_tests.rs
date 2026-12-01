@@ -163,7 +163,16 @@ const LOCAL_STATE: &[&str] = &[
     // without following links), `/proc` and `/sys` readings and its low-priority children.
     // `cleanup::tick` returns first in a remote window (no thread, no file, no process); runtime
     // check: tests/remote_guard.rs sweeps run the event loop's background pass in remote windows.
-    "cleanup/",
+    // Listed file by file: later cleanup rows (tool children, code-root walks) add their own.
+    "cleanup/mod.rs",
+    "cleanup/fsx.rs",
+    "cleanup/lock.rs",
+    "cleanup/log.rs",
+    "cleanup/prio.rs",
+    "cleanup/probe.rs",
+    "cleanup/procscan.rs",
+    "cleanup/registry.rs",
+    "cleanup/throttle.rs",
 ];
 
 /// A line whose `//` comment (never a string literal), or the comment block right above it,

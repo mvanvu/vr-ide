@@ -221,7 +221,23 @@ fn a_held_flock_shows_in_proc_locks_and_a_missing_lock_file_is_free() {
     };
     assert_eq!(probes.heavy_busy(), Some(true));
     drop(f);
-    assert_eq!(probes.heavy_busy(), Some(false));
+    assert!(eventually(|| probes.heavy_busy() == Some(false)));
+}
+
+/// `cond` holds within 2 s. A child another test forks in the meantime holds a copy of every
+/// open fd (a flock included) until its exec closes the CLOEXEC ones, so a lock dropped here
+/// can stay held for a moment in the full parallel run.
+fn eventually(cond: impl Fn() -> bool) -> bool {
+    let until = Instant::now() + Duration::from_secs(2);
+    loop {
+        if cond() {
+            return true;
+        }
+        if Instant::now() >= until {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 #[test]
@@ -278,8 +294,13 @@ fn battery_is_the_lowest_and_discharging_when_any_is() {
 
 // ---- procscan -------------------------------------------------------------------------------
 
+/// Tests that scan or start real processes run one at a time.
+static REAL_PROC: Mutex<()> = Mutex::new(());
+
 #[test]
 fn procscan_sees_a_process_whose_cwd_is_under_a_folder() {
+    // The non-dumpable child of the D149 test would make this whole-machine scan incomplete.
+    let _one = REAL_PROC.lock().unwrap_or_else(|e| e.into_inner());
     let dir = tempfile::tempdir().unwrap();
     let busy = dir.path().join("wt");
     let idle = dir.path().join("other");
@@ -290,7 +311,17 @@ fn procscan_sees_a_process_whose_cwd_is_under_a_folder() {
         .current_dir(busy.join("sub"))
         .spawn()
         .unwrap();
-    let seen = procscan::scan(Path::new("/proc"), fsx::euid(), procscan::DEADLINE);
+    // A process that is exiting right then (no command line any more, entries hidden: seen
+    // here from other tests' and other runs' children) makes one scan incomplete, as it
+    // should; the janitor's next pass looks again, and so does this test, a few times.
+    let mut seen = procscan::scan(Path::new("/proc"), fsx::euid(), procscan::DEADLINE);
+    for _ in 0..4 {
+        if seen.complete {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+        seen = procscan::scan(Path::new("/proc"), fsx::euid(), procscan::DEADLINE);
+    }
     let _ = child.kill();
     let _ = child.wait();
     assert!(
@@ -310,6 +341,7 @@ fn procscan_matches_paths_named_in_arguments_at_a_path_boundary() {
         complete: true,
         cmdlines: vec![os(&["cargo", "--manifest-path=/a/wt/Cargo.toml"])],
         paths: vec![PathBuf::from("/b/x/file")],
+        arg_paths: Vec::new(),
         comms: vec!["cargo".into()],
         unread: Vec::new(),
         protected: Vec::new(),
@@ -361,7 +393,7 @@ fn procscan_counts_a_set_id_process_the_kernel_hides_by_what_stays_readable() {
     // ssh-agent on this machine: setgid, so Gid shows a saved/effective id unlike the real one.
     let sgid = PLAIN_STATUS.replace("Gid:\t1000\t1000\t1000", "Gid:\t1000\t1000\t115");
     let refused = fake_refusing_process(&proc_root, "123", &sgid, &["/usr/bin/agent", "/wt/a"]);
-    let seen = procscan::scan_in(&proc_root, fsx::euid(), procscan::FD_CAP);
+    let seen = procscan::scan_in(&proc_root, fsx::euid(), procscan::FD_CAP, &no_origin());
     readable_again(&refused);
     assert!(seen.complete, "{:?}", seen.unread);
     assert_eq!(seen.protected, ["123 agent (set-id)"]);
@@ -380,7 +412,7 @@ fn procscan_counts_a_process_with_capabilities_the_kernel_hides() {
     // systemd --user: CapPrm/CapEff hold cap_wake_alarm.
     let caps = PLAIN_STATUS.replace("CapEff:\t0000000000000000", "CapEff:\t0000000800000000");
     let refused = fake_refusing_process(&proc_root, "124", &caps, &["/lib/systemd/systemd"]);
-    let seen = procscan::scan_in(&proc_root, fsx::euid(), procscan::FD_CAP);
+    let seen = procscan::scan_in(&proc_root, fsx::euid(), procscan::FD_CAP, &no_origin());
     readable_again(&refused);
     assert!(seen.complete, "{:?}", seen.unread);
     assert_eq!(seen.protected, ["124 agent (capabilities)"]);
@@ -393,7 +425,7 @@ fn procscan_refusal_without_a_kernel_mark_keeps_the_scan_incomplete() {
     // Same uid, no set-id, no capability, entries owned by us: nothing explains the refusal,
     // so it may be a build holding a target.
     let refused = fake_refusing_process(&proc_root, "125", PLAIN_STATUS, &["/usr/bin/cargo"]);
-    let seen = procscan::scan_in(&proc_root, fsx::euid(), procscan::FD_CAP);
+    let seen = procscan::scan_in(&proc_root, fsx::euid(), procscan::FD_CAP, &no_origin());
     readable_again(&refused);
     assert!(!seen.complete);
     assert!(seen.protected.is_empty());
@@ -419,7 +451,7 @@ fn procscan_set_id_process_with_an_unreadable_command_line_keeps_the_scan_incomp
     let cmdline = proc_root.join("126/cmdline");
     std::fs::set_permissions(&cmdline, std::fs::Permissions::from_mode(0o000)).unwrap();
     refused.push(cmdline);
-    let seen = procscan::scan_in(&proc_root, fsx::euid(), procscan::FD_CAP);
+    let seen = procscan::scan_in(&proc_root, fsx::euid(), procscan::FD_CAP, &no_origin());
     readable_again(&refused);
     assert!(!seen.complete);
     assert!(
@@ -435,7 +467,12 @@ fn procscan_does_not_read_processes_of_another_uid() {
     let proc_root = dir.path().join("proc");
     // Unexplained refusal, but the process belongs to another uid: not read, not counted.
     let refused = fake_refusing_process(&proc_root, "127", PLAIN_STATUS, &["/wt/x"]);
-    let seen = procscan::scan_in(&proc_root, fsx::euid().wrapping_add(1), procscan::FD_CAP);
+    let seen = procscan::scan_in(
+        &proc_root,
+        fsx::euid().wrapping_add(1),
+        procscan::FD_CAP,
+        &no_origin(),
+    );
     readable_again(&refused);
     assert!(seen.complete, "{:?}", seen.unread);
     assert!(!seen.uses(Path::new("/wt")));
@@ -468,7 +505,7 @@ fn procscan_odd_read_error_makes_the_scan_incomplete() {
     let odd = proc_root.join("456");
     std::fs::create_dir_all(&odd).unwrap();
     std::fs::write(odd.join("fd"), b"not a folder").unwrap();
-    let seen = procscan::scan_in(&proc_root, fsx::euid(), procscan::FD_CAP);
+    let seen = procscan::scan_in(&proc_root, fsx::euid(), procscan::FD_CAP, &no_origin());
     assert!(!seen.complete);
     assert!(
         seen.unread.iter().any(|u| u.contains("456/fd")),
@@ -479,8 +516,191 @@ fn procscan_odd_read_error_makes_the_scan_incomplete() {
 
 #[test]
 fn procscan_past_the_fd_cap_is_incomplete() {
-    let seen = procscan::scan_in(Path::new("/proc"), fsx::euid(), 0);
+    let seen = procscan::scan_in(Path::new("/proc"), fsx::euid(), 0, &no_origin());
     assert!(!seen.complete);
+}
+
+fn no_origin() -> procscan::Origin {
+    procscan::Origin::default()
+}
+
+#[test]
+fn a_non_dumpable_server_started_with_a_relative_argument_in_a_target_keeps_the_scan_incomplete() {
+    let _one = REAL_PROC.lock().unwrap_or_else(|e| e.into_inner());
+    // D149, review finding 1: like `node server.js` (or this repo's NotDumpable vr-server run
+    // from a worktree), the kernel hides its cwd, exe and fds, and its command line names the
+    // target only relative to that hidden cwd.
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("wt/target-qc/debug");
+    std::fs::create_dir_all(&target).unwrap();
+    std::fs::write(
+        target.join("server.py"),
+        "import ctypes, time\n\
+         ctypes.CDLL(None).prctl(4, 0, 0, 0, 0)\n\
+         print('ready', flush=True)\n\
+         time.sleep(30)\n",
+    )
+    .unwrap();
+    let mut child = std::process::Command::new("/usr/bin/python3")
+        .arg("server.py")
+        .current_dir(&target)
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    assert_eq!(line.trim(), "ready");
+    // Only this process: a /proc of one entry that links to the real one.
+    let proc_root = dir.path().join("proc");
+    std::fs::create_dir(&proc_root).unwrap();
+    let pid = child.id().to_string();
+    symlink(Path::new("/proc").join(&pid), proc_root.join(&pid)).unwrap();
+    let seen = procscan::scan_in(
+        &proc_root,
+        fsx::euid(),
+        procscan::FD_CAP,
+        &procscan::Origin::from_env(),
+    );
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(!seen.complete, "{seen:?}");
+    assert!(
+        seen.unread.iter().any(|u| u.starts_with(&format!("{pid} "))
+            && u.ends_with("(non-dumpable): a relative path argument")),
+        "{:?}",
+        seen.unread
+    );
+    assert!(seen.uses(&target.canonicalize().unwrap()));
+}
+
+#[test]
+fn plain_start_needs_an_absolute_or_system_program_and_no_relative_argument() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().canonicalize().unwrap().join("home");
+    let bin = home.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::write(bin.join("sh"), "").unwrap();
+    let sys = procscan::Origin {
+        path_dirs: vec![PathBuf::from("/usr/bin"), PathBuf::from("/bin")],
+        home: Some(home.clone()),
+    };
+    let start = |a: &[&str]| procscan::plain_start(&os(a), &sys);
+    // ssh-agent, systemd --user, gpg-agent as they run on this machine.
+    let agent = [
+        "/usr/bin/ssh-agent",
+        "-D",
+        "-a",
+        "/run/user/1000/openssh_agent",
+    ];
+    assert!(start(&agent).is_ok());
+    assert!(start(&["/lib/systemd/systemd", "--user"]).is_ok());
+    let gpg = ["sh", "--homedir", "/home/u/.gnupg", "--daemon"];
+    assert_eq!(
+        start(&gpg),
+        Ok(Path::new("/usr/bin/sh").canonicalize().unwrap()),
+        "a bare name resolves under /usr and its program counts as used"
+    );
+    assert_eq!(start(&["./x"]), Err("started by a relative path"));
+    assert_eq!(
+        start(&["target-qc/debug/vr-server"]),
+        Err("started by a relative path")
+    );
+    assert_eq!(
+        start(&["/usr/bin/node", "server.js"]),
+        Err("a relative path argument")
+    );
+    let tool = bin.join("tool");
+    assert_eq!(
+        start(&[tool.to_str().unwrap()]),
+        Err("a program under $HOME")
+    );
+    assert_eq!(
+        start(&["no-such-program-x"]),
+        Err("a bare program name not found in PATH")
+    );
+    let home_first = procscan::Origin {
+        path_dirs: vec![bin.clone(), PathBuf::from("/usr/bin")],
+        home: Some(home.clone()),
+    };
+    assert_eq!(
+        procscan::plain_start(&os(&["sh"]), &home_first),
+        Err("a bare program name outside /usr, /bin, /sbin and /lib*")
+    );
+    assert_eq!(procscan::plain_start(&[], &sys), Err("no command line"));
+}
+
+#[test]
+fn a_systemd_helper_counts_only_under_a_plain_parent() {
+    // D-DC1-9: `(sd-pam)` (non-dumpable, child of `systemd --user`) on this machine.
+    let dir = tempfile::tempdir().unwrap();
+    let proc_root = dir.path().join("proc");
+    let parent = proc_root.join("200");
+    std::fs::create_dir_all(&parent).unwrap();
+    std::fs::write(parent.join("status"), PLAIN_STATUS).unwrap();
+    let sgid = PLAIN_STATUS.replace("Gid:\t1000\t1000\t1000", "Gid:\t1000\t1000\t115");
+    let status = format!("{sgid}PPid:\t200\n");
+    let refused = fake_refusing_process(&proc_root, "201", &status, &["(sd-pam)"]);
+    let scan = || procscan::scan_in(&proc_root, fsx::euid(), procscan::FD_CAP, &no_origin());
+    std::fs::write(parent.join("cmdline"), "/usr/lib/systemd/systemd\0--user\0").unwrap();
+    let plain = scan();
+    std::fs::write(parent.join("cmdline"), "./x\0").unwrap();
+    let relative_parent = scan();
+    std::fs::write(parent.join("cmdline"), "/usr/lib/systemd/systemd\0--user\0").unwrap();
+    std::fs::write(proc_root.join("201/cmdline"), "(sd pam)").unwrap();
+    let odd_title = scan();
+    readable_again(&refused);
+    assert!(plain.complete, "{:?}", plain.unread);
+    assert_eq!(plain.protected, ["201 agent (set-id, helper)"]);
+    assert!(!relative_parent.complete);
+    assert!(!odd_title.complete);
+}
+
+#[test]
+fn procscan_an_fd_link_that_cannot_be_read_makes_the_scan_incomplete() {
+    // D147, review finding 7: the error is not dropped.
+    let dir = tempfile::tempdir().unwrap();
+    let proc_root = dir.path().join("proc");
+    let p = proc_root.join("457");
+    std::fs::create_dir_all(p.join("fd")).unwrap();
+    std::fs::write(p.join("fd/3"), b"not a link").unwrap();
+    let seen = procscan::scan_in(&proc_root, fsx::euid(), procscan::FD_CAP, &no_origin());
+    assert!(!seen.complete);
+    assert!(
+        seen.unread.iter().any(|u| u.contains("457/fd")),
+        "{:?}",
+        seen.unread
+    );
+}
+
+#[test]
+fn uses_matches_a_folder_named_through_a_link_on_either_side() {
+    // Review finding 8.
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let real = base.join("real/wt");
+    std::fs::create_dir_all(real.join("target")).unwrap();
+    let link = base.join("link");
+    symlink(base.join("real"), &link).unwrap();
+    let seen = procscan::InUse {
+        complete: true,
+        paths: vec![real.join("target/x")],
+        ..procscan::InUse::default()
+    };
+    assert!(
+        seen.uses(&link.join("wt/target")),
+        "a folder given through a link"
+    );
+    let proc_root = base.join("proc");
+    let p = proc_root.join("458");
+    std::fs::create_dir_all(&p).unwrap();
+    let arg = format!("--manifest-path={}/wt/Cargo.toml", link.display());
+    std::fs::write(p.join("cmdline"), format!("cargo\0{arg}\0")).unwrap();
+    let seen = procscan::scan_in(&proc_root, fsx::euid(), procscan::FD_CAP, &no_origin());
+    assert!(seen.complete, "{:?}", seen.unread);
+    assert!(seen.uses(&real), "an argument naming it through a link");
+    assert!(!seen.uses(&base.join("real/other")));
 }
 
 #[test]
@@ -940,6 +1160,7 @@ fn ctx_in(base: &Path, p: &Parts) -> Ctx {
         floor: 20 << 30,
         roots: Vec::new(),
         dog: Watchdog::new(),
+        recheck: false,
     }
 }
 
@@ -1148,6 +1369,7 @@ fn an_entry_whose_dev_ino_no_longer_match_is_dropped_without_deleting() {
             dev: real.dev,
             ino: real.ino + 1,
             time: 1,
+            restore: None,
         },
     )
     .unwrap();
@@ -1162,6 +1384,7 @@ fn an_entry_whose_dev_ino_no_longer_match_is_dropped_without_deleting() {
             dev: pe.dev,
             ino: pe.ino,
             time: 1,
+            restore: None,
         },
     )
     .unwrap();
@@ -1215,6 +1438,189 @@ fn a_stopped_drain_stays_listed_and_the_next_run_finishes_it() {
     assert!(fsx::trash_read(&state).unwrap().is_empty());
 }
 
+fn ino(p: &Path) -> u64 {
+    Expect::of(p).unwrap().ino
+}
+
+/// A fake mount id no real mount has.
+const OTHER_MOUNT: u64 = u64::MAX - 7;
+
+#[test]
+fn walk_does_not_enter_a_bind_mount_of_the_same_file_system() {
+    // Review finding 3. A real bind mount needs root or a user namespace (refused here:
+    // `unshare -rm` → uid_map EPERM), so the seam gives `a` another mount id.
+    fsx::seam::clear();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("r");
+    std::fs::create_dir_all(root.join("a/b")).unwrap();
+    std::fs::write(root.join("a/b/f"), b"x").unwrap();
+    std::fs::write(root.join("top"), b"x").unwrap();
+    fsx::seam::fake_mount(ino(&root.join("a")), OTHER_MOUNT);
+    let sum = fsx::walk(&root, &WalkOpts::default(), &mut Unpaced).unwrap();
+    fsx::seam::clear();
+    // `top` and the mountpoint `a` itself; nothing below it.
+    assert_eq!(sum.entries, 2, "{sum:?}");
+    assert!(sum.partial);
+}
+
+#[test]
+fn drain_stops_at_a_bind_mount_and_removes_nothing_beyond_it() {
+    // Review finding 3 (USER-8): the bind source's files must survive.
+    fsx::seam::clear();
+    let dir = tempfile::tempdir().unwrap();
+    let state = state_in(dir.path());
+    let proj = dir.path().join("proj");
+    let v = victim(&proj, dir.path());
+    let aside = fsx::aside(
+        &state,
+        &proj,
+        v.file_name().unwrap(),
+        Expect::of(&v).unwrap(),
+    )
+    .unwrap();
+    fsx::seam::fake_mount(ino(&aside.join("pkg")), OTHER_MOUNT);
+    let done = fsx::finish_pending(&state, &mut Unpaced).unwrap();
+    fsx::seam::clear();
+    assert!(
+        matches!(&done[..], [Pending::Left(_, Drained::Failed { why, .. })] if why == "another mount inside"),
+        "{done:?}"
+    );
+    assert!(aside.join("pkg/lib/a.js").exists());
+    assert!(aside.join("pkg/index.js").exists());
+}
+
+#[test]
+fn a_folder_swapped_between_the_check_and_the_rename_is_moved_back() {
+    // Review finding 4.
+    fsx::seam::clear();
+    let dir = tempfile::tempdir().unwrap();
+    let state = state_in(dir.path());
+    let proj = dir.path().join("proj");
+    let v = victim(&proj, dir.path());
+    let expect = Expect::of(&v).unwrap();
+    let (v2, moved) = (v.clone(), proj.join("moved"));
+    fsx::seam::set_hook(move |step| {
+        if step == fsx::seam::Step::AsideChecked {
+            std::fs::rename(&v2, &moved).unwrap();
+            std::fs::create_dir(&v2).unwrap();
+            std::fs::write(v2.join("fresh"), b"n").unwrap();
+        }
+    });
+    let e = fsx::aside(&state, &proj, v.file_name().unwrap(), expect).unwrap_err();
+    fsx::seam::clear();
+    assert!(e.to_string().contains("moved back"), "{e}");
+    assert!(
+        v.join("fresh").exists(),
+        "the fresh folder is back at its name"
+    );
+    assert!(proj.join("moved/pkg/index.js").exists());
+    let names: Vec<String> = std::fs::read_dir(&proj)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        names.iter().all(|n| !n.starts_with(fsx::ASIDE_PREFIX)),
+        "{names:?}"
+    );
+    assert!(
+        fsx::trash_read(&state).unwrap().is_empty(),
+        "nothing listed"
+    );
+}
+
+#[test]
+fn a_swapped_folder_that_cannot_go_back_at_once_is_moved_back_by_the_next_pass() {
+    // Review finding 4: the rename back fails (the name is taken again); a marked entry
+    // makes the next pass move it back, never drain it.
+    fsx::seam::clear();
+    let dir = tempfile::tempdir().unwrap();
+    let state = state_in(dir.path());
+    let proj = dir.path().join("proj");
+    let v = victim(&proj, dir.path());
+    let expect = Expect::of(&v).unwrap();
+    let (v2, moved) = (v.clone(), proj.join("moved"));
+    fsx::seam::set_hook(move |step| match step {
+        fsx::seam::Step::AsideChecked => {
+            std::fs::rename(&v2, &moved).unwrap();
+            std::fs::create_dir(&v2).unwrap();
+            std::fs::write(v2.join("fresh"), b"n").unwrap();
+        }
+        fsx::seam::Step::AsideRenamed => std::fs::create_dir(&v2).unwrap(),
+        fsx::seam::Step::DrainRootChecked => {}
+    });
+    let e = fsx::aside(&state, &proj, v.file_name().unwrap(), expect).unwrap_err();
+    fsx::seam::clear();
+    assert!(e.to_string().contains("listed to move back"), "{e}");
+    let listed = fsx::trash_read(&state).unwrap();
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert_eq!(listed[0].restore.as_deref(), Some(v.file_name().unwrap()));
+    assert!(listed[0].path.join("fresh").exists());
+    // Still taken: left for later, nothing removed.
+    let done = fsx::finish_pending(&state, &mut Unpaced).unwrap();
+    assert!(matches!(&done[..], [Pending::Left(..)]), "{done:?}");
+    assert!(listed[0].path.join("fresh").exists());
+    std::fs::remove_dir(&v).unwrap();
+    let done = fsx::finish_pending(&state, &mut Unpaced).unwrap();
+    assert!(matches!(&done[..], [Pending::Restored(_)]), "{done:?}");
+    assert!(v.join("fresh").exists(), "moved back to its name");
+    assert!(fsx::trash_read(&state).unwrap().is_empty());
+}
+
+#[test]
+fn drain_checks_the_inode_of_the_folder_it_opens() {
+    // Review finding 6: the aside folder is swapped between its check and its open.
+    fsx::seam::clear();
+    let dir = tempfile::tempdir().unwrap();
+    let state = state_in(dir.path());
+    let proj = dir.path().join("proj");
+    let v = victim(&proj, dir.path());
+    let expect = Expect::of(&v).unwrap();
+    let aside = fsx::aside(&state, &proj, v.file_name().unwrap(), expect).unwrap();
+    let (a2, away) = (aside.clone(), proj.join("away"));
+    fsx::seam::set_hook(move |step| {
+        if step == fsx::seam::Step::DrainRootChecked {
+            std::fs::rename(&a2, &away).unwrap();
+            std::fs::create_dir(&a2).unwrap();
+            std::fs::write(a2.join("fresh"), b"n").unwrap();
+        }
+    });
+    let d = fsx::drain(&aside, expect.dev, expect.ino, &mut Unpaced);
+    fsx::seam::clear();
+    assert!(matches!(d, Drained::Failed { unlinked: 0, .. }), "{d:?}");
+    assert!(
+        aside.join("fresh").exists(),
+        "the swapped-in folder is untouched"
+    );
+}
+
+#[test]
+fn drain_opens_own_folders_without_read_permission() {
+    // Review finding 9: 0o000 and 0o300 folders are drained, not retried on every pass.
+    let dir = tempfile::tempdir().unwrap();
+    let state = state_in(dir.path());
+    let proj = dir.path().join("proj");
+    let v = proj.join("target");
+    for (sub, mode) in [("none", 0o000), ("wx", 0o300)] {
+        std::fs::create_dir_all(v.join(sub).join("inner")).unwrap();
+        std::fs::write(v.join(sub).join("inner/f"), b"f").unwrap();
+        std::fs::set_permissions(v.join(sub), std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+    let aside = fsx::aside(
+        &state,
+        &proj,
+        v.file_name().unwrap(),
+        Expect::of(&v).unwrap(),
+    )
+    .unwrap();
+    let done = fsx::finish_pending(&state, &mut Unpaced).unwrap();
+    assert!(
+        matches!(&done[..], [Pending::Finished(_, Drained::Done { .. })]),
+        "{done:?}"
+    );
+    assert!(!aside.exists());
+}
+
 // ---- lock, log, registry ----------------------------------------------------------------------
 
 #[test]
@@ -1229,7 +1635,9 @@ fn one_pass_holds_the_run_lock_at_a_time() {
         "{owner}"
     );
     drop(first);
-    assert!(lock::RunLock::try_take(&s).unwrap().is_some());
+    assert!(eventually(|| lock::RunLock::try_take(&s)
+        .unwrap()
+        .is_some()));
     let mode = std::fs::metadata(s.join(lock::RUN_LOCK))
         .unwrap()
         .permissions()
@@ -1282,10 +1690,9 @@ fn the_registry_lists_live_windows_roots_and_drops_dead_ones() {
     registry::write_entry(&s, 111, &[PathBuf::from("/home/u/a"), odd.clone()]).unwrap();
     registry::write_entry(&s, 222, &[PathBuf::from("/home/u/b")]).unwrap();
     let alive = |pid: u32| pid == 111;
-    assert_eq!(
-        registry::open_roots(&s, &alive),
-        [PathBuf::from("/home/u/a"), odd]
-    );
+    let open = registry::open_roots(&s, &alive);
+    assert!(open.complete);
+    assert_eq!(open.roots, [PathBuf::from("/home/u/a"), odd]);
     assert!(
         !s.join(registry::OPEN_DIR).join("222").exists(),
         "dead entry removed"
@@ -1297,6 +1704,75 @@ fn the_registry_lists_live_windows_roots_and_drops_dead_ones() {
     assert_eq!(mode & 0o777, 0o600);
     assert!(registry::pid_alive(std::process::id()));
     assert!(!registry::pid_alive(0));
+}
+
+#[test]
+fn a_registry_that_cannot_be_read_in_full_holds_every_project_item() {
+    // Review finding 5 (SEC-C5): fail closed.
+    let dir = tempfile::tempdir().unwrap();
+    let s = state_in(dir.path());
+    let live = |_: u32| true;
+    let none = registry::open_roots(&s, &live);
+    assert!(none.complete, "no registry yet: nothing open, complete");
+    assert!(!none.holds(Path::new("/home/u/x/target")));
+    registry::write_entry(&s, 111, &[PathBuf::from("/home/u/a")]).unwrap();
+    let ok = registry::open_roots(&s, &live);
+    assert!(ok.holds(Path::new("/home/u/a/target")), "inside a root");
+    assert!(ok.holds(Path::new("/home/u")), "around a root");
+    assert!(!ok.holds(Path::new("/home/u/b/target")));
+    // An entry that cannot be read (another window's, mode 000 here).
+    let entry = s.join(registry::OPEN_DIR).join("222");
+    std::fs::write(&entry, b"").unwrap();
+    std::fs::set_permissions(&entry, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let bad = registry::open_roots(&s, &live);
+    std::fs::set_permissions(&entry, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(!bad.complete);
+    assert!(bad.holds(Path::new("/home/u/b/target")), "every item held");
+    // A damaged entry, and one that left roots out.
+    std::fs::write(&entry, b"zz\n").unwrap();
+    assert!(!registry::open_roots(&s, &live).complete, "damaged");
+    let many: Vec<PathBuf> = (0..=registry::MAX_ROOTS)
+        .map(|i| PathBuf::from(format!("/r/{i}")))
+        .collect();
+    registry::write_entry(&s, 222, &many).unwrap();
+    assert!(!registry::open_roots(&s, &live).complete, "roots left out");
+    // The registry folder itself cannot be listed.
+    let open = s.join(registry::OPEN_DIR);
+    std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let unlisted = registry::open_roots(&s, &live);
+    std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(!unlisted.complete);
+}
+
+#[test]
+fn a_registry_entry_that_failed_to_write_is_written_again() {
+    // Review finding 5: a full disk (here: a file where the registry folder goes) must not
+    // leave the window unlisted for good.
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("proj");
+    std::fs::create_dir_all(&root).unwrap();
+    let state = state_in(dir.path());
+    let blocker = state.join(DIR).join(registry::OPEN_DIR);
+    std::fs::create_dir_all(state.join(DIR)).unwrap();
+    std::fs::write(&blocker, b"in the way").unwrap();
+    let (mut app, _, _) = tick_app(&root, &state);
+    app.settings.cleanup.team = vr_config::CleanupMode::Off;
+    let t0 = Instant::now();
+    tick(&mut app, t0);
+    settle(&mut app, t0);
+    assert!(app.cleanup.registry_roots.is_none(), "not written");
+    std::fs::remove_file(&blocker).unwrap();
+    tick(&mut app, t0 + Duration::from_secs(1));
+    assert!(
+        app.cleanup.registry_job.is_none(),
+        "the retry waits {REGISTRY_RETRY:?}"
+    );
+    let later = t0 + REGISTRY_RETRY;
+    tick(&mut app, later);
+    settle(&mut app, later);
+    let entry = blocker.join(std::process::id().to_string());
+    assert!(entry.exists(), "written on the retry");
+    assert!(app.cleanup.registry_roots.is_some());
 }
 
 // ---- gate and tick ----------------------------------------------------------------------------
@@ -1341,7 +1817,10 @@ fn tick_app(root: &Path, state: &Path) -> (App, Arc<FakeProbes>, Arc<FakeClock>)
 /// Ticks until the running pass reported (real time, at most 10 s).
 fn settle(app: &mut App, now: Instant) {
     let until = Instant::now() + Duration::from_secs(10);
-    while app.cleanup.busy() || app.cleanup.registry_job.is_some() {
+    while app.cleanup.busy()
+        || app.cleanup.registry_job.is_some()
+        || app.cleanup.stamp_job.is_some()
+    {
         tick(app, now);
         assert!(Instant::now() < until, "the pass ended");
         std::thread::sleep(Duration::from_millis(5));
@@ -1428,6 +1907,135 @@ fn a_busy_heavy_slot_brings_the_next_look_to_30_s() {
         !state.join(DIR).join(lock::RUN_LOCK).exists(),
         "held before any write"
     );
+}
+
+static BODY_RUNS: AtomicUsize = AtomicUsize::new(0);
+
+fn counting_body(_: &Ctx, _: &mut Throttle, _: &mut log::Log) {
+    BODY_RUNS.fetch_add(1, Ordering::SeqCst);
+}
+
+#[test]
+fn a_recheck_that_finds_the_heavy_slot_busy_runs_no_full_pass() {
+    // Review finding 2: while a slot stays busy the 30 s rechecks only probe; the full pass
+    // runs at the first look that finds it free.
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("proj");
+    std::fs::create_dir_all(&root).unwrap();
+    let state = state_in(dir.path());
+    let (mut app, probes, _) = tick_app(&root, &state);
+    app.cleanup.janitor_body = counting_body;
+    *probes.heavy.lock().unwrap() = Some(true);
+    let t0 = Instant::now();
+    tick(&mut app, t0);
+    let first = t0 + JANITOR_IDLE;
+    tick(&mut app, first);
+    settle(&mut app, first);
+    let r = app.cleanup.last_report.clone().unwrap();
+    assert!(r.ran, "the first look runs in full: {r:?}");
+    assert_eq!(BODY_RUNS.load(Ordering::SeqCst), 1);
+    assert_eq!(app.cleanup.janitor_next(), Some(first + HEAVY_RECHECK));
+    let log_of = || {
+        std::fs::read_dir(state.join(DIR))
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("log-"))
+            .map(|e| std::fs::read_to_string(e.path()).unwrap())
+            .collect::<String>()
+    };
+    let lines = log_of().lines().count();
+    let mut now = first;
+    for _ in 0..3 {
+        now += HEAVY_RECHECK;
+        tick(&mut app, now);
+        settle(&mut app, now);
+        let r = app.cleanup.last_report.clone().unwrap();
+        assert_eq!(r.held, Some(Hold::HeavyBusy), "{r:?}");
+        assert!(!r.ran);
+        assert_eq!(app.cleanup.janitor_next(), Some(now + HEAVY_RECHECK));
+    }
+    assert_eq!(
+        BODY_RUNS.load(Ordering::SeqCst),
+        1,
+        "no full pass while busy"
+    );
+    assert_eq!(log_of().lines().count(), lines, "not even a log line");
+    *probes.heavy.lock().unwrap() = Some(false);
+    now += HEAVY_RECHECK;
+    tick(&mut app, now);
+    settle(&mut app, now);
+    let r = app.cleanup.last_report.clone().unwrap();
+    assert!(r.ran, "busy → free starts the full pass: {r:?}");
+    assert_eq!(BODY_RUNS.load(Ordering::SeqCst), 2);
+    assert_eq!(app.cleanup.janitor_next(), Some(now + JANITOR_EVERY));
+}
+
+#[test]
+fn input_writes_the_shared_stamp_off_the_ui_thread_at_most_once_a_second() {
+    // Review finding 11.
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("proj");
+    std::fs::create_dir_all(&root).unwrap();
+    let state = state_in(dir.path());
+    let (mut app, _, _) = tick_app(&root, &state);
+    app.settings.cleanup.team = vr_config::CleanupMode::Off;
+    let stamp = state.join(DIR).join(throttle::INPUT_STAMP);
+    let t0 = Instant::now();
+    tick(&mut app, t0);
+    settle(&mut app, t0);
+    assert!(!stamp.exists(), "no input, no stamp");
+    app.input_count += 1;
+    tick(&mut app, t0);
+    settle(&mut app, t0);
+    let first = std::fs::read_to_string(&stamp).unwrap();
+    app.input_count += 1;
+    let soon = t0 + Duration::from_millis(500);
+    tick(&mut app, soon);
+    settle(&mut app, soon);
+    assert_eq!(
+        std::fs::read_to_string(&stamp).unwrap(),
+        first,
+        "once a second"
+    );
+    let later = t0 + throttle::STAMP_EVERY;
+    tick(&mut app, later);
+    settle(&mut app, later);
+    assert_ne!(
+        std::fs::read_to_string(&stamp).unwrap(),
+        first,
+        "the input of 500 ms is written after the second"
+    );
+    let mode = std::fs::metadata(&stamp).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+}
+
+#[test]
+fn typing_in_another_window_pauses_the_pass() {
+    // Review finding 11: another window rewrites the stamp; this pass pauses 2 s.
+    let dir = tempfile::tempdir().unwrap();
+    let state = state_in(dir.path()).join(DIR);
+    let clock = FakeClock::new();
+    let p = parts(clock.clone());
+    let mut th = throttle(&p, clock.now() + Duration::from_secs(60), psi(1.0, 5.0))
+        .shared_input(state.join(throttle::INPUT_STAMP));
+    let t = clock.now();
+    assert_eq!(th.batch(), Gate::Go);
+    assert_eq!(clock.now(), t, "no stamp: no pause");
+    throttle::touch_input_stamp(&state).unwrap();
+    clock.advance(throttle::PAUSE_STEP);
+    let t = clock.now();
+    assert_eq!(th.batch(), Gate::Go);
+    assert!(
+        clock.now() - t >= throttle::INPUT_QUIET,
+        "paused {:?}",
+        clock.now() - t
+    );
+    // A pass that starts right after another window's key press waits too.
+    let mut fresh = throttle(&p, clock.now() + Duration::from_secs(60), psi(1.0, 5.0))
+        .shared_input(state.join(throttle::INPUT_STAMP));
+    let t = clock.now();
+    assert_eq!(fresh.batch(), Gate::Go);
+    assert!(clock.now() - t >= throttle::INPUT_QUIET);
 }
 
 #[test]
