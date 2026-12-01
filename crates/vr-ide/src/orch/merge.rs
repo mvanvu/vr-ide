@@ -254,7 +254,7 @@ pub struct Prepared {
 }
 
 /// The last `max` bytes of `text`, from a character boundary.
-fn tail_of(text: &str, max: usize) -> String {
+pub(crate) fn tail_of(text: &str, max: usize) -> String {
     if text.len() <= max {
         return text.to_owned();
     }

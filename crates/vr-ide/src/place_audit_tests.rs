@@ -156,6 +156,10 @@ const LOCAL_STATE: &[&str] = &[
     // The monitor collector reads the local claude history and the repo's team files (fd-based,
     // no-follow and owner checks of its own, SEC-M2); the monitor never runs remote (AC-M14).
     "orch/mon_collect.rs",
+    // M7a: the D1 work clone (`<state>/team/work` or the user-level `team.plugin_work`, an
+    // absolute local path) and the plugin's check run on a temp checkout under `<state>/team`;
+    // git goes through vr-git-write. The monitor never runs for a remote window (AC-M14).
+    "orch/mon_apply.rs",
     // P4-3: the state-folder migration takes a `LocalPath` only (made by `At::local`), and the
     // team start refuses remote windows before it; no-follow checks of its own.
     "orch/migrate.rs",

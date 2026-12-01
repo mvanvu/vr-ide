@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use super::spawn::{self, StartMode};
 use crate::app::App;
+use crate::places::PlaceId;
 
 /// One row of the first step.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,12 +46,26 @@ impl FolderStep {
     /// The step for `tool` on `account` over the workspace's folders now; the folder `prefer`
     /// (where the session would start) is preselected when it is one of them.
     pub fn build(app: &App, tool: &str, account: Option<&str>, prefer: &Path) -> Self {
-        let roots: Vec<(String, PathBuf)> = app
-            .workspace
-            .roots()
-            .iter()
-            .map(|r| (r.name.clone(), r.path.clone()))
-            .collect();
+        FolderStep::build_in(app, PlaceId::LOCAL, tool, account, prefer)
+    }
+
+    /// [`FolderStep::build`] over the folders of `place` only (S8a: a session starts in a
+    /// folder of its own place, never another place's).
+    pub fn build_in(
+        app: &App,
+        place: PlaceId,
+        tool: &str,
+        account: Option<&str>,
+        prefer: &Path,
+    ) -> Self {
+        let roots: Vec<(String, PathBuf)> = super::place_ws(app, place)
+            .map(|ws| {
+                ws.roots()
+                    .iter()
+                    .map(|r| (r.name.clone(), r.path.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
         let selected = roots.iter().position(|(_, p)| p == prefer).unwrap_or(0);
         FolderStep {
             tool: tool.to_string(),
@@ -74,7 +89,12 @@ impl FolderStep {
 
 /// The folder step is asked when the workspace does not have exactly one folder (AC-5).
 pub fn asks_folder(app: &App) -> bool {
-    app.workspace.len() != 1
+    asks_folder_in(app, PlaceId::LOCAL)
+}
+
+/// [`asks_folder`] for a session of `place`: its own folders count.
+pub fn asks_folder_in(app: &App, place: PlaceId) -> bool {
+    super::place_ws(app, place).map_or(0, |ws| ws.len()) != 1
 }
 
 /// The second step for the chosen tool and account.
@@ -88,7 +108,11 @@ pub struct Second {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Picker {
-    /// Where the session starts: the active file's workspace folder (canonical when it exists).
+    /// The place the session starts on, decided by code when the picker opened
+    /// ([`super::new_place`]): moving the focus meanwhile does not change it.
+    pub place: PlaceId,
+    /// Where the session starts: the active file's workspace folder (canonical when it exists),
+    /// a folder of `place`.
     pub folder: PathBuf,
     pub rows: Vec<Row>,
     /// Tools of `ai_tools` not found on `PATH`, by name.
@@ -144,7 +168,8 @@ impl Picker {
         Picker::build_for(app, folder, prefer, back, false)
     }
 
-    /// [`Picker::build`]; `team`: the team picker, which lists only claude.
+    /// [`Picker::build`]; `team`: the team picker, which lists only claude. On the window's
+    /// own place (LOCAL; until S10a the old remote window's).
     pub fn build_for(
         app: &App,
         folder: PathBuf,
@@ -152,8 +177,21 @@ impl Picker {
         back: Option<usize>,
         team: bool,
     ) -> Picker {
-        if app.is_remote() {
-            return Picker::build_remote(app, folder, prefer, back);
+        Picker::build_in(app, PlaceId::LOCAL, folder, prefer, back, team)
+    }
+
+    /// [`Picker::build_for`] for sessions of `place`: an SSH place lists its server's tools.
+    pub fn build_in(
+        app: &App,
+        place: PlaceId,
+        folder: PathBuf,
+        prefer: Option<(&str, Option<&str>)>,
+        back: Option<usize>,
+        team: bool,
+    ) -> Picker {
+        let place = crate::commands::terminal::start_place(app, place);
+        if !place.is_local() {
+            return Picker::build_remote(app, place, folder, prefer, back);
         }
         // Taken before the rows are read: a change made meanwhile is seen by the next [`sync`].
         let stamp = store_stamp(app.ai.state_dir.as_deref());
@@ -170,11 +208,13 @@ impl Picker {
                 missing.push(tool.name.clone());
                 continue;
             }
+            // Sessions of this place only: a server session is not this machine's tool.
             let open = |account: Option<&str>| {
                 app.ai
                     .sessions
                     .iter()
                     .filter(|s| s.tool == tool.name && s.account.as_deref() == account)
+                    .filter(|s| super::session_place(app, s) == place)
                     .count()
             };
             let named = if supports_accounts(&tool.name) {
@@ -230,6 +270,7 @@ impl Picker {
             })
             .unwrap_or(first);
         Picker {
+            place,
             folder,
             rows,
             missing,
@@ -251,17 +292,18 @@ impl Picker {
         }
     }
 
-    /// The rows of an SSH workspace (R25, AC-R10): one row per tool the server has, from the
-    /// last answer of the server's lookup ([`super::remote::Lookup`]), on the server's own login
+    /// The rows of SSH place `place` (R25, AC-R10): one row per tool its server has, from the
+    /// last answer of that server's lookup ([`super::remote::Lookup`]), on the server's own login
     /// (no account rows, no `+ Add account…`, D36 Q4). Nothing of this machine is looked up:
     /// neither its `PATH` nor its account store.
     fn build_remote(
         app: &App,
+        place: PlaceId,
         folder: PathBuf,
         prefer: Option<(&str, Option<&str>)>,
         back: Option<usize>,
     ) -> Picker {
-        let lookup = &app.ai.remote_tools;
+        let lookup = super::remote::lookup(app, place);
         let mut rows = Vec::new();
         let mut missing = Vec::new();
         for tool in &app.settings.ai_tools {
@@ -273,7 +315,7 @@ impl Picker {
                 .ai
                 .sessions
                 .iter()
-                .filter(|s| s.tool == tool.name)
+                .filter(|s| s.tool == tool.name && super::session_place(app, s) == place)
                 .count();
             rows.push(Row::Choice {
                 tool: tool.name.clone(),
@@ -289,6 +331,7 @@ impl Picker {
             })
             .unwrap_or(0);
         Picker {
+            place,
             folder,
             rows,
             missing,
@@ -406,31 +449,32 @@ pub fn store_stamp(state: Option<&Path>) -> StoreStamp {
 /// Rows read before the login shell's `PATH` was known are read again once it is (A5).
 /// True when the rows changed.
 pub fn sync(app: &mut App, now: Instant) -> bool {
-    // An SSH workspace has no local account store to watch: its rows change when the server's
-    // tool lookup answers (R25).
-    if app.is_remote() {
-        if !super::remote::poll(app) {
-            return false;
-        }
-        if app.ai.picker.is_some() {
+    // Every SSH place's lookup that answered is taken in, picker open or not (a waiting
+    // `/ai <tool>` starts then).
+    let answered = super::remote::poll(app);
+    // A picker of an SSH place has no local account store to watch: its rows change when its
+    // server's tool lookup answers (R25).
+    let place = app.ai.picker.as_ref().map(|p| p.place);
+    if place.is_some_and(|p| !crate::commands::terminal::start_place(app, p).is_local()) {
+        if answered {
             rebuild(app, now);
         }
-        return true;
+        return answered;
     }
     let Some(p) = app.ai.picker.as_mut() else {
-        return false;
+        return answered;
     };
     if p.checked
         .is_some_and(|t| now.saturating_duration_since(t) < STORE_CHECK)
     {
-        return false;
+        return answered;
     }
     p.checked = Some(now);
     let path_known = p.path_pending && app.ai.login_path.try_get().is_some();
     if !path_known && store_stamp(app.ai.state_dir.as_deref()) == p.stamp {
-        return false;
+        return answered;
     }
-    rebuild(app, now)
+    rebuild(app, now) || answered
 }
 
 /// Reads the open picker's rows again, keeping its selection, open steps and the tab to go back
@@ -439,7 +483,7 @@ fn rebuild(app: &mut App, now: Instant) -> bool {
     let Some(old) = app.ai.picker.take() else {
         return false;
     };
-    let mut new = Picker::build_for(app, old.folder.clone(), None, old.back, old.team);
+    let mut new = Picker::build_in(app, old.place, old.folder.clone(), None, old.back, old.team);
     let same = |r: &Row| match (r, old.rows.get(old.selected)) {
         (
             Row::Choice { tool, account, .. },

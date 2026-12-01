@@ -222,6 +222,8 @@ pub fn show(app: &mut App) {
     if app.is_remote() {
         return close(app);
     }
+    // The active-place refusal lives in the `team.board` / `team.agent` commands: session
+    // restore also calls this and must reopen the saved view whatever place is active.
     let repo = super::start_folder(app);
     super::reveal(app);
     match &mut app.ai.board {

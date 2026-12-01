@@ -7,10 +7,12 @@
 //! capture of this machine is read, written or sent, and of the environment only vr-remote's
 //! locale and colour allow-list crosses ([`wire_env`]).
 //!
-//! Which tools the server has is asked off the UI thread ([`ask`]); the picker shows the last
-//! answer and is read again when a new one arrives ([`poll`], run by the picker's sync on every
-//! loop pass). `/ai <tool>` starts at once on a tool the server is known to have, else waits for
-//! a fresh answer.
+//! Which tools the server has is asked off the UI thread ([`ask`]), once per SSH place (each
+//! place is its own server, S8a); the picker shows the last answer of its place and is read
+//! again when a new one arrives ([`poll`], run by the picker's sync on every loop pass).
+//! `/ai <tool>` starts at once on a tool the server is known to have, else waits for a fresh
+//! answer. Every function names the place it acts on: the connection, the shown name and the
+//! session's tab are that place's, never another's (SEC-S1, SEC-S8).
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
@@ -26,6 +28,7 @@ use vr_term::{SpawnExtras, Terminal};
 use super::spawn::{self, StartMode};
 use crate::app::App;
 use crate::commands::terminal::{self as term, TermTab};
+use crate::places::PlaceId;
 
 /// The tools the helper may run (SEC-R18), in the order they are asked for.
 const AGENTS: [&str; 2] = ["claude", "codex"];
@@ -65,7 +68,7 @@ pub(crate) fn wire_env(
 /// The server's answer: whether it has claude and codex; `Err`: why the call failed.
 type Answer = Result<[bool; 2], String>;
 
-/// The server's tools as last asked (one per window).
+/// A server's tools as last asked (one per SSH place: [`super::AiPanel::remote_tools`]).
 #[derive(Default)]
 pub(crate) struct Lookup {
     answer: Option<Answer>,
@@ -153,24 +156,42 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// The server as notices name it: the validated ssh target, else the host the server reported
-/// (sanitized: never raw server text, SEC-R10/SEC-R21).
-pub(crate) fn host(app: &App) -> String {
-    match (app.remote_target(), app.remote()) {
-        (Some(t), _) => t.to_string(),
+/// The last answer of `place`'s server (an empty lookup when it was never asked).
+pub(crate) fn lookup(app: &App, place: PlaceId) -> &Lookup {
+    static NONE: std::sync::LazyLock<Lookup> = std::sync::LazyLock::new(Lookup::default);
+    app.ai.remote_tools.get(&place).unwrap_or(&NONE)
+}
+
+/// The connection of SSH place `place`, while it has one.
+fn remote_of(app: &App, place: PlaceId) -> Option<&vr_remote::remote::Remote> {
+    app.places.ssh(place)?.live().map(|l| &l.remote)
+}
+
+/// The server of `place` as notices name it: its validated ssh target, else the host the
+/// server reported (sanitized: never raw server text, SEC-R10/SEC-R21/SEC-S8).
+pub(crate) fn host(app: &App, place: PlaceId) -> String {
+    let target = app
+        .places
+        .ssh(place)
+        .map(|s| s.target.as_str())
+        .filter(|t| *t != crate::places::NO_TARGET);
+    match (target, remote_of(app, place)) {
+        (Some(t), _) => crate::ui::safe_text::sanitize(t),
         (None, Some(r)) => crate::ui::safe_text::sanitize(&r.info().host),
         (None, None) => "?".to_string(),
     }
 }
 
-/// Asks the server which of claude and codex it has, off the UI thread; a call already under
-/// way is not asked again. The loop's wake flag is set when the answer is in.
-pub(crate) fn ask(app: &mut App) {
-    let l = &app.ai.remote_tools;
+/// Asks the server of `place` which of claude and codex it has, off the UI thread; a call
+/// already under way is not asked again. The loop's wake flag is set when the answer is in.
+pub(crate) fn ask(app: &mut App, place: PlaceId) {
+    let l = lookup(app, place);
     if l.fixed || l.asking.is_some() {
         return;
     }
-    let Some(remote) = app.remote().cloned() else {
+    let Some(remote) = remote_of(app, place).cloned() else {
+        // A place without a connection: its picker says so instead of looking up forever.
+        app.ai.remote_tools.entry(place).or_default().answer = Some(Err("not connected".into()));
         return;
     };
     let slot = Arc::new(Mutex::new(None));
@@ -186,56 +207,64 @@ pub(crate) fn ask(app: &mut App) {
             *lock(&filled) = Some(answer);
             wake.store(true, Ordering::Release);
         });
+    let l = app.ai.remote_tools.entry(place).or_default();
     match spawned {
-        Ok(_) => app.ai.remote_tools.asking = Some(slot),
-        Err(e) => app.ai.remote_tools.answer = Some(Err(e.to_string())),
+        Ok(_) => l.asking = Some(slot),
+        Err(e) => l.answer = Some(Err(e.to_string())),
     }
 }
 
-/// Takes in an answer that arrived (run on every loop pass): a waiting `/ai <tool>` starts or
-/// says why not, and an open picker names the tools the server lacks. True when it did.
+/// Takes in every answer that arrived (run on every loop pass): a waiting `/ai <tool>` starts
+/// on its place or says why not, and an open picker of that place names the tools its server
+/// lacks. True when one did.
 pub(crate) fn poll(app: &mut App) -> bool {
-    let l = &mut app.ai.remote_tools;
-    let Some(slot) = &l.asking else {
-        return false;
-    };
-    let Some(answer) = lock(slot).take() else {
-        return false;
-    };
-    l.asking = None;
-    l.answer = Some(answer);
-    if let Some(name) = l.then.take()
-        && let Err(e) = act(app, &name)
-    {
-        app.warn(e);
+    let mut arrived = Vec::new();
+    for (place, l) in app.ai.remote_tools.iter_mut() {
+        let Some(slot) = &l.asking else {
+            continue;
+        };
+        let Some(answer) = lock(slot).take() else {
+            continue;
+        };
+        l.asking = None;
+        l.answer = Some(answer);
+        arrived.push((*place, l.then.take()));
     }
-    if app.ai.picker.is_some() {
-        notice_missing(app);
+    for (place, then) in &arrived {
+        if let Some(name) = then
+            && let Err(e) = act(app, *place, name)
+        {
+            app.warn(e);
+        }
+        if app.ai.picker.as_ref().is_some_and(|p| p.place == *place) {
+            notice_missing(app, *place);
+        }
     }
-    true
+    !arrived.is_empty()
 }
 
-/// One notice per tool and window for each `ai_tools` entry the server cannot run: a tool it
-/// lacks names the host (AC-R10), any other tool says only claude and codex run there.
-pub(crate) fn notice_missing(app: &mut App) {
-    if app.ai.remote_tools.answer.is_none() {
+/// One notice per tool and place for each `ai_tools` entry the server of `place` cannot run: a
+/// tool it lacks names the host (AC-R10), any other tool says only claude and codex run there.
+pub(crate) fn notice_missing(app: &mut App, place: PlaceId) {
+    if lookup(app, place).answer.is_none() {
         return;
     }
     let tools = app.settings.ai_tools.clone();
     for tool in &tools {
-        let text = match app.ai.remote_tools.found(tool) {
-            Found::No => not_installed(app, &tool.name),
+        let text = match lookup(app, place).found(tool) {
+            Found::No => not_installed(app, place, &tool.name),
             Found::NotAgent => not_agent(app, &tool.name),
             Found::Yes | Found::Unknown | Found::Failed(_) => continue,
         };
-        if app.ai.remote_tools.noticed.insert(tool.name.clone()) {
+        let l = app.ai.remote_tools.entry(place).or_default();
+        if l.noticed.insert(tool.name.clone()) {
             app.warn(text);
         }
     }
 }
 
-fn not_installed(app: &App, tool: &str) -> String {
-    let host = host(app);
+fn not_installed(app: &App, place: PlaceId, tool: &str) -> String {
+    let host = host(app, place);
     app.tf(
         "remote_ai.not_installed",
         &[("tool", &tool), ("host", &host)],
@@ -247,56 +276,62 @@ fn not_agent(app: &App, tool: &str) -> String {
     app.tf("remote_ai.not_agent", &[("tool", &tool)])
 }
 
-/// `/ai <tool>` in a remote window: never an account (the server's own login, D36 Q4). Starts
-/// at once on a tool the server is known to have; otherwise asks the server again and acts on
-/// the answer ([`poll`]).
-pub(crate) fn open_tool(app: &mut App, name: &str) -> Result<(), String> {
+/// `/ai <tool>` on SSH place `place`: never an account (the server's own login, D36 Q4).
+/// Starts at once on a tool the server is known to have; otherwise asks the server again and
+/// acts on the answer ([`poll`]).
+pub(crate) fn open_tool(app: &mut App, place: PlaceId, name: &str) -> Result<(), String> {
     let tool = super::find_tool(app, name)?;
-    match app.ai.remote_tools.found(&tool) {
+    let (found, fixed) = {
+        let l = lookup(app, place);
+        (l.found(&tool), l.fixed)
+    };
+    match found {
         Found::NotAgent => return Err(not_agent(app, &tool.name)),
-        Found::Yes => return act(app, &tool.name),
-        _ if app.ai.remote_tools.fixed => return act(app, &tool.name),
+        Found::Yes => return act(app, place, &tool.name),
+        _ if fixed => return act(app, place, &tool.name),
         _ => {}
     }
-    app.ai.remote_tools.then = Some(tool.name.clone());
-    ask(app);
+    app.ai.remote_tools.entry(place).or_default().then = Some(tool.name.clone());
+    ask(app, place);
     Ok(())
 }
 
-/// Starts `name` as a New session after the server's answer, or says why not.
-fn act(app: &mut App, name: &str) -> Result<(), String> {
+/// Starts `name` as a New session on `place` after its server's answer, or says why not.
+fn act(app: &mut App, place: PlaceId, name: &str) -> Result<(), String> {
     let tool = super::find_tool(app, name)?;
-    match app.ai.remote_tools.found(&tool) {
+    match lookup(app, place).found(&tool) {
         Found::Yes => {}
         Found::No => {
-            app.ai.remote_tools.noticed.insert(tool.name.clone());
-            return Err(not_installed(app, &tool.name));
+            let l = app.ai.remote_tools.entry(place).or_default();
+            l.noticed.insert(tool.name.clone());
+            return Err(not_installed(app, place, &tool.name));
         }
         Found::NotAgent => return Err(not_agent(app, &tool.name)),
         Found::Failed(why) => {
-            let host = host(app);
+            let host = host(app, place);
             return Err(app.tf(
                 "remote_ai.lookup_failed",
                 &[("host", &host), ("reason", &why)],
             ));
         }
         Found::Unknown => {
-            let host = host(app);
+            let host = host(app, place);
             return Err(app.tf("remote_ai.looking", &[("host", &host)]));
         }
     }
-    let folder = super::start_folder(app);
-    // Two or more workspace folders, or none: the picker asks for the folder (AC-5).
-    if super::picker::asks_folder(app) {
-        super::open_picker(app);
-        let mut step = super::picker::FolderStep::build(app, &tool.name, None, &folder);
+    let folder = super::start_at(app, place);
+    // Two or more folders of the place, or none: the picker asks for the folder (AC-5).
+    if super::picker::asks_folder_in(app, place) {
+        super::open_picker_in(app, place);
+        let mut step = super::picker::FolderStep::build_in(app, place, &tool.name, None, &folder);
         step.new_only = true;
         if let Some(p) = &mut app.ai.picker {
             p.folders = Some(step);
         }
         return Ok(());
     }
-    super::spawn_session(app, &tool, None, StartMode::New, &folder, None)?;
+    let start = spawn::Start::Mode(StartMode::New);
+    spawn(app, place, &tool, None, start, &folder, None, false)?;
     app.ai.picker = None;
     app.ai.active = app.ai.sessions.len() - 1;
     super::reveal(app);
@@ -312,18 +347,20 @@ fn server_mode(start: spawn::Start<'_>) -> StartMode {
     }
 }
 
-/// Starts `tool` on the server in server folder `root`; returns at once with the tab's
-/// terminal, its title program and output flag (the server is asked off the UI thread).
+/// Starts `tool` on the server of SSH place `place` in its server folder `root`; returns at
+/// once with the tab's terminal, its title program and output flag (the server is asked off
+/// the UI thread). Only that place's connection is used (SEC-S1).
 fn start(
     app: &App,
+    place: PlaceId,
     tool: &AiTool,
     mode: StartMode,
     root: &Path,
 ) -> Result<(Terminal, PathBuf, Arc<AtomicBool>), String> {
     let program = program(tool, mode).ok_or_else(|| not_agent(app, &tool.name))?;
-    let host = host(app);
+    let host = host(app, place);
     let not_connected = || app.tf("remote_ai.not_connected", &[("host", &host)]);
-    let Some(r) = app.remote() else {
+    let Some(r) = remote_of(app, place) else {
         return Err(not_connected());
     };
     let output = Arc::new(AtomicBool::new(false));
@@ -351,11 +388,14 @@ fn start(
     }
 }
 
-/// A new session of `tool` on the server in `root` (the remote half of
-/// [`super::spawn_kind`]): no account, no team copy, no change tracker, no usage files, no
-/// account switch.
+/// A new session of `tool` on the server of SSH place `place` in its folder `root` (the
+/// remote half of [`super::spawn_kind_in`]): no account, no team copy, no plugin snapshot, no
+/// workspace grant, no change tracker, no usage files, no account switch. Its tab is that
+/// place's from the start.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn(
     app: &mut App,
+    place: PlaceId,
     tool: &AiTool,
     account: Option<&str>,
     start_as: spawn::Start<'_>,
@@ -373,9 +413,9 @@ pub(crate) fn spawn(
         return Err(crate::place::not_available(app.lang(), "The AI team"));
     }
     let mode = server_mode(start_as);
-    let (t, program, output) = start(app, tool, mode, root)?;
+    let (t, program, output) = start(app, place, tool, mode, root)?;
     let mut tab = TermTab::new(t, program, output);
-    tab.set_remote();
+    tab.set_place(place);
     tab.cwd = Some(root.to_path_buf());
     let mut session = super::AiSession::new(tab, &tool.name, None, root.to_path_buf(), mode);
     session.name = name;
@@ -386,23 +426,24 @@ pub(crate) fn spawn(
     Ok(())
 }
 
-/// Enter on session `i` that ended or lost its link (AC-R15): its tool again on the server in
-/// its folder, with the continue words when the tool has them; while the link is down one
-/// notice says so and nothing starts.
+/// Enter on session `i` that ended or lost its link (AC-R15): its tool again on its own place's
+/// server in its folder, with the continue words when the tool has them; while the link is
+/// down one notice says so and nothing starts.
 pub(crate) fn restart(app: &mut App, i: usize) {
     let Some(s) = app.ai.sessions.get(i) else {
         return;
     };
+    let place = super::session_place(app, s);
     let (name, root) = (s.tool.clone(), s.root.clone());
     let result = super::find_tool(app, &name).and_then(|tool| {
         let mode = spawn::again_mode(&tool);
-        start(app, &tool, mode, &root).map(|r| (r, mode))
+        start(app, place, &tool, mode, &root).map(|r| (r, mode))
     });
     match result {
         Ok(((t, program, output), mode)) => {
             if let Some(s) = app.ai.sessions.get_mut(i) {
                 s.tab.replace(t, program, output);
-                s.tab.set_remote();
+                s.tab.set_place(place);
                 s.mode = mode;
                 s.limit_seen = false;
                 s.started(spawn::Start::Mode(mode));

@@ -1141,6 +1141,25 @@ plugin_install_reason_shape = "có cấu trúc không như mong đợi"
 plugin_install_reason_marketplace = "ghi tên marketplace mà vr-ide không dùng được"
 plugin_install_reason_too_many = "ghi hơn {max} bản cài"
 
+# M7a (D118-3, D119-5): the monitor's D1 landing in the ai-dev-team work clone (own section; keep other tasks' keys out).
+[mon_apply]
+work_unusable = "Monitor: không dùng được bản clone làm việc ai-dev-team {dir} ({error}); đề xuất {id} vẫn chờ"
+work_dirty = "Monitor: bản clone làm việc ai-dev-team {dir} có thay đổi chưa commit; đề xuất {id} vẫn chờ đến khi thư mục sạch"
+work_branch = "Monitor: bản clone làm việc ai-dev-team {dir} đang ở {found}, không phải {branch}; đề xuất {id} vẫn chờ"
+work_ahead = "Monitor: {branch} trong bản clone làm việc ai-dev-team {dir} có commit chưa có trên kho plugin; đề xuất {id} vẫn chờ đến khi chúng được push hoặc bỏ đi"
+fetch_failed = "Monitor: không fetch được {branch} từ kho plugin ({error}); đề xuất {id} vẫn chờ"
+branch_exists = "Monitor: {branch} đã có trong bản clone làm việc ai-dev-team; đề xuất {id} vẫn chờ"
+not_applied = "Monitor: đề xuất {id} chưa được áp dụng ({error}); đề xuất vẫn chờ"
+stale = "Monitor: đề xuất {id} đã cũ: {targets} đã đổi trên kho plugin; cần duyệt lại"
+gate_failed = "Monitor: bước kiểm tra ai-dev-team không qua với đề xuất {id}; không có gì được push"
+push_failed = "Monitor: đề xuất {id} đã được commit và kiểm tra, nhưng push lên kho plugin thất bại ({error}); bản clone làm việc đã về lại nhánh của kho"
+push_failed_kept = "Monitor: đề xuất {id} đã được commit và kiểm tra, nhưng push lên kho plugin thất bại ({error}); nhánh của bản clone làm việc chưa đưa về được và vẫn giữ commit này, vr-ide sẽ bỏ nó khi thư mục sạch"
+merged = "Monitor: đề xuất {id} đã vào {branch} của kho plugin ({commit})"
+merged_unchecked = "Monitor: đề xuất {id} đã vào {branch} của kho plugin ({commit}); commit không có {script} nên không có bước kiểm tra nào chạy"
+reconcile_merged = "Monitor: MR-{mr} (đề xuất {id}) đã vào kho trước khi khởi động lại ({commit})"
+reconcile_aborted = "Monitor: MR-{mr} (đề xuất {id}) bị gián đoạn và đã được hoàn tác; đề xuất chờ duyệt lại"
+unsettled = "Monitor: chưa đối chiếu được MR-{mr} (đề xuất {id}) với kho plugin ({error}); sẽ kiểm tra lại ở lần khởi động sau"
+
 # P4-6: the workspace grant of local claude sessions (D137: this task's own block).
 [ai_roots]
 grant_failed = "claude: không cấp được quyền vào các thư mục của workspace cho phiên này; phiên sẽ hỏi trước khi đọc hoặc sửa tệp ở đó."
@@ -1148,3 +1167,12 @@ sync_failed = "claude: không cập nhật được danh sách thư mục worksp
 old_claude = "claude: các phiên AI khởi động mà không có quyền vào các thư mục workspace vì bản claude này cũ hơn {version} hoặc không rõ phiên bản; phiên sẽ hỏi trước khi đọc hoặc sửa tệp ở đó."
 restart_stuck = "{session} vẫn còn quyền vào một thư mục workspace đã bị gỡ (nó hiện việc mà vr-ide không biết đã xong chưa); hãy tự khởi động lại khi nó xong"
 restart_failed = "{session} không dừng; nó vẫn còn quyền vào một thư mục workspace đã bị gỡ (hãy tự khởi động lại)"
+
+# S8a: AI sessions per place (D137: this task's own block).
+[ai_place]
+not_local = "phiên của một workspace SSH chạy trên máy chủ của nó, không bao giờ chạy như một chương trình trên máy này"
+add_folder_in_section = "AI: hãy thêm thư mục trên {target} từ mục SSH của nó trong explorer trước, rồi mở phiên ở đó"
+
+# S8b: away mode per place (D137: this task's own block).
+[away_place]
+waiting = "Treo máy: đang chờ workspace SSH kết nối lại: {sessions}; vr-ide không gửi gì cho các phiên này cho tới lúc đó"

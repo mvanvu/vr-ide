@@ -104,6 +104,11 @@ pub(crate) struct PluginCall<'a> {
     pub args: &'a [&'a OsStr],
     pub stdin: Option<&'a [u8]>,
     pub timeout: Duration,
+    /// A private index file (`GIT_INDEX_FILE`, absolute) instead of the repository's own.
+    pub index: Option<&'a Path>,
+    /// Config added after [`PLUGIN_CONFIG`] for this call only: the work clone's commit
+    /// identity, and for `plugin_push` alone the user's `credential.*` entries.
+    pub extra: &'a [(String, String)],
 }
 
 const STDERR_CAP: usize = 64 << 10;
@@ -214,6 +219,7 @@ impl Runner {
             .iter()
             .chain(PLUGIN_CONFIG.iter())
             .copied()
+            .chain(call.extra.iter().map(|(k, v)| (k.as_str(), v.as_str())))
             .collect();
         let mut vars: Vec<(OsString, OsString)> =
             vec![("GIT_CONFIG_COUNT".into(), config.len().to_string().into())];
@@ -226,6 +232,9 @@ impl Runner {
         vars.push(("GIT_ALLOW_PROTOCOL".into(), call.protocol.into()));
         if let Some(dir) = call.git_dir {
             vars.push(("GIT_DIR".into(), dir.into()));
+        }
+        if let Some(index) = call.index {
+            vars.push(("GIT_INDEX_FILE".into(), index.into()));
         }
         cmd.arg("--no-pager").arg("--literal-pathspecs");
         cmd.args(call.args);

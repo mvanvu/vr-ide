@@ -581,7 +581,8 @@ fn reload_records_only_commands_of_local_tabs() {
         Foreground::Recorded(_)
     ));
     // The same tab as a server PTY of an SSH place.
-    f.app.terminal.tabs[1].set_remote();
+    let server = f.app.places.test_add("devbox");
+    f.app.terminal.tabs[1].set_place(server);
     assert_eq!(
         reload::foreground_command(&f.app.terminal.tabs[1]),
         Foreground::Idle,
