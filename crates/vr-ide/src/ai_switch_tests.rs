@@ -316,6 +316,26 @@ fn count(text: &str, what: &str) -> usize {
     text.matches(what).count()
 }
 
+/// QC S8b (task 2): the same as below on a LIVE SSH place with a local window, so the place being
+/// reachable never lets a local account switch happen for a server session.
+#[test]
+fn s8b_limit_on_a_live_ssh_place_switches_nothing_local() {
+    let mut e = setup(&["work", "personal"]);
+    let i = e.open(Some("work"), Some(ID));
+    let server = e.app.places.test_add("bob@devbox");
+    let _guards = e.app.places.test_set_live(server);
+    e.app.ai.sessions[i].tab.set_place(server);
+    let before = e.known();
+    e.limit(i);
+    e.step(1100);
+    e.step(1100);
+    assert_eq!(e.account(i), Some("work"), "no switch");
+    assert!(!e.app.ai.sessions[i].limit_seen);
+    assert!(!e.notices().iter().any(|n| n.contains("limit")));
+    assert_eq!(e.known(), before, "nothing recorded");
+    assert!(!e.log().iter().any(|l| l == "start personal"));
+}
+
 /// S8b, USER-13: limits follow the session's own place. A session of an SSH workspace beside
 /// this local window that shows a limit is never switched, recorded or noticed from here (it
 /// runs on its server's own login); back on this machine the same tab switches as usual.

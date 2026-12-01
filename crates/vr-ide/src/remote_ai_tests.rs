@@ -1382,6 +1382,26 @@ fn remote_ai_board_refused_while_ssh_place_active() {
     assert_eq!(count(&app, &want), 1, "{}", notices(&app));
 }
 
+/// S8b review: `Team: Show Agent` is refused the same way while an SSH place is active (the
+/// refusal sits in the command, so session restore is not affected), and opens with a local
+/// document active.
+#[test]
+fn remote_ai_agent_refused_while_ssh_place_active() {
+    let (_l, local) = project();
+    let (_d, server) = project();
+    let (mut app, _s, id) = local_ai_app_with_place(&local, &[&server]);
+    open_doc_in_place(&mut app, &server.join("a.txt"), id);
+    assert_eq!(app.active_place(), id);
+    app.run_command("team.agent", crate::commands::CmdArgs::None);
+    assert!(app.ai.board.is_none());
+    let want = crate::place::not_available(Lang::En, "The team agent view");
+    assert_eq!(count(&app, &want), 1, "{}", notices(&app));
+    open_doc_in_place(&mut app, &local.join("b.txt"), PlaceId::LOCAL);
+    app.run_command("team.agent", crate::commands::CmdArgs::None);
+    assert!(app.ai.board.is_some(), "{}", notices(&app));
+    assert_eq!(count(&app, &want), 1, "{}", notices(&app));
+}
+
 // ---- QC S8a: argv/cwd/env logger helpers --------------------------------------------------------
 
 /// A fake claude that appends its argv, cwd and whole environment to `<bin>/claude.log`.

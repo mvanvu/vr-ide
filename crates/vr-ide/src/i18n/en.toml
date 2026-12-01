@@ -1160,4 +1160,4 @@ add_folder_in_section = "AI: add folders on {target} from its SSH section in the
 
 # S8b: away mode per place (D137: this task's own block).
 [away_place]
-waiting = "Away mode: {sessions} wait for their SSH workspace to reconnect; nothing is sent to them until it is connected again"
+waiting = "Away mode: waiting for the SSH workspace to reconnect: {sessions}; nothing is sent to them until then"

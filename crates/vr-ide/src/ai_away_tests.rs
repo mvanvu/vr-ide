@@ -11,7 +11,7 @@ use crate::ai::spawn::StartMode;
 use crate::ai_tests::{WAIT, ai_app, canonical, pass, script, tool, wait_for};
 use crate::app::App;
 use crate::commands::CmdArgs;
-use crate::places::{Live, PlaceId, SshState};
+use crate::places::SshState;
 
 /// An app on a temp project with a private state folder and a stand-in statusLine helper.
 fn away_app() -> (tempfile::TempDir, App) {
@@ -613,28 +613,6 @@ fn without_away_the_prompt_is_left_to_the_user() {
     assert_eq!(app.away.denied, 0);
 }
 
-/// The live state of SSH place `id` over the testkit helper (no ssh, no network), and what keeps
-/// that helper running.
-fn live_state(
-    id: PlaceId,
-) -> (
-    SshState,
-    tempfile::TempDir,
-    vr_remote::testkit::ServerHandle,
-) {
-    let install = tempfile::tempdir().unwrap();
-    let (remote, handle) = vr_remote::testkit::remote(install.path());
-    let fs = vr_remote::fs::RemoteFs::new(remote.clone());
-    let live = Live {
-        remote,
-        fs: vr_fs::PlaceFs::remote(id, std::sync::Arc::new(fs.clone())).expect("a server fs"),
-        server: Some(fs),
-        link: None,
-        life: None,
-    };
-    (SshState::Live(Box::new(live)), install, handle)
-}
-
 /// A session of a live SSH workspace (the tab runs on the server): no settings file can be
 /// reached, the screen fallback still answers, and one notice says so.
 #[test]
@@ -644,8 +622,7 @@ fn a_remote_session_gets_the_screen_fallback_and_a_place_notice() {
     let t = app.settings.ai_tools[0].clone();
     start(&mut app, &d, &t);
     let server = app.places.test_add("devbox");
-    let (live, _install, _handle) = live_state(server);
-    app.places.ssh_mut(server).unwrap().state = live;
+    let _guards = app.places.test_set_live(server);
     let s = &mut app.ai.sessions[0];
     s.tab.set_place(server);
     // As remote::spawn makes them: no usage files.
@@ -698,8 +675,7 @@ fn away_skips_place_not_live() {
         "listed once, by its label"
     );
     // Live again: the fallback answers the prompt still on its screen.
-    let (live, _install, _handle) = live_state(server);
-    app.places.ssh_mut(server).unwrap().state = live;
+    let first = app.places.test_set_live(server);
     let got = pass_until(&mut app, &input, &answer());
     assert_eq!(
         String::from_utf8_lossy(&got),
@@ -710,6 +686,32 @@ fn away_skips_place_not_live() {
         notices(&app).iter().filter(|n| **n == waiting).count(),
         1,
         "not listed again while live"
+    );
+    // A later drop is said again, once: the session left the waiting set when it was live.
+    app.places.ssh_mut(server).unwrap().state = SshState::Disconnected { gave_up: false };
+    drop(first);
+    let t1 = Instant::now();
+    for k in 0..10 {
+        pass(&mut app, t1 + ms(300 * k));
+    }
+    assert_eq!(
+        notices(&app).iter().filter(|n| **n == waiting).count(),
+        2,
+        "the second drop is listed once more, not once per pass"
+    );
+    // Live again: the session is watched and answered as usual (the answer already given is not
+    // sent twice), and nothing more is said.
+    let _second = app.places.test_set_live(server);
+    let t2 = Instant::now();
+    for k in 0..10 {
+        pass(&mut app, t2 + ms(300 * k));
+    }
+    assert_eq!(std::fs::read(&input).unwrap_or_default(), answer());
+    assert_eq!(app.away.denied, 1);
+    assert_eq!(
+        notices(&app).iter().filter(|n| **n == waiting).count(),
+        2,
+        "nothing listed while live again"
     );
 }
 
@@ -1109,4 +1111,49 @@ fn a_restart_waits_for_the_conversation_id() {
     }
     assert_eq!(app.ai.sessions[0].tab.pid(), pid);
     assert!(app.ai.sessions[0].running());
+}
+
+/// QC S8b (task 1): a local and an SSH session both show the permission prompt, the SSH place
+/// drops; the local one is answered, the SSH one gets nothing and one waiting notice, and after
+/// the reconnect it is answered too.
+#[test]
+fn s8b_away_drop_and_reconnect_beside_a_local_session() {
+    let (d, mut app, input_local) = prompt_app();
+    away::set(&mut app, true);
+    let t = app.settings.ai_tools[0].clone();
+    start(&mut app, &d, &t);
+    let agent2 = script(&d.path().join(".bin"), "claude2", PROMPT_AGENT);
+    app.settings.ai_tools[0] = tool("claude", &agent2, false);
+    let input_ssh = PathBuf::from(format!("{}.in", agent2.display()));
+    let t2 = app.settings.ai_tools[0].clone();
+    start(&mut app, &d, &t2);
+    let server = app.places.test_add("devbox");
+    // A place added by the test is not live: the same state as after a drop.
+    assert!(!matches!(
+        app.places.ssh_mut(server).unwrap().state,
+        SshState::Live(_)
+    ));
+    let s = &mut app.ai.sessions[1];
+    s.tab.set_place(server);
+    s.usage_files = None;
+    let label = app.ai.label(1);
+    wait_for(&app, 0, |s| s.contains("Do you want to proceed?"));
+    wait_for(&app, 1, |s| s.contains("Do you want to proceed?"));
+    let got = pass_until(&mut app, &input_local, &answer());
+    assert_eq!(got, answer(), "the local session is still answered");
+    let t0 = Instant::now();
+    for k in 0..20 {
+        pass(&mut app, t0 + ms(300 * k));
+        std::thread::sleep(ms(10));
+    }
+    assert!(
+        std::fs::read(&input_ssh).unwrap_or_default().is_empty(),
+        "nothing is sent to the dropped SSH session"
+    );
+    let waiting = app.tf("away_place.waiting", &[("sessions", &label)]);
+    assert_eq!(notices(&app).iter().filter(|n| **n == waiting).count(), 1);
+    let _guards = app.places.test_set_live(server);
+    let got = pass_until(&mut app, &input_ssh, &answer());
+    assert_eq!(got, answer(), "answered after the reconnect");
+    assert_eq!(app.away.denied, 2);
 }

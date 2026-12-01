@@ -38,14 +38,37 @@ const PROMPT_QUESTION: usize = 300;
 /// (`team.board`) refuses it in a remote window with the one "not available in an SSH
 /// workspace" notice before this runs.
 fn board(app: &mut App, _: CmdArgs) -> CmdResult {
+    if refused_while_ssh_active(app, "team.board") {
+        crate::ai::board_tab::close(app);
+        return Ok(());
+    }
     crate::ai::board_tab::show(app);
     Ok(())
 }
 
 /// `Team: Show Agent` (P2-13): one worker's stream in the AI panel. Local-only like the board.
 fn agent(app: &mut App, _: CmdArgs) -> CmdResult {
+    if refused_while_ssh_active(app, "team.agent") {
+        crate::ai::board_tab::close(app);
+        return Ok(());
+    }
     crate::ai::agent_tab::show(app);
     Ok(())
+}
+
+/// The team is local-only (plan ssh-ws §3): while an SSH place is the active one (its document,
+/// terminal or AI session) the command is refused with the place table's own notice, so the view
+/// never sits over a server session. Only commands ask: session restore reopens a saved view
+/// without this check.
+fn refused_while_ssh_active(app: &mut App, command: &str) -> bool {
+    let rule = crate::place_table::command(command);
+    if let crate::place_table::Where::LocalOnly(feature) = rule
+        && !crate::place::allowed_at(rule, app.active_place())
+    {
+        app.warn(crate::place::not_available(app.lang(), feature));
+        return true;
+    }
+    false
 }
 
 /// `Team: Import Board` (AC-O1): imports the markdown boards of `.ai-dev-team/workspace/` into
