@@ -681,6 +681,7 @@ mod tests {
                     branch: "team/rules-1".into(),
                     phase: MrPhase::GateFailed,
                     gate_log: "check-team.py: 1 error".into(),
+                    commit: None,
                 });
                 m.seq = Seq {
                     finding: 1,

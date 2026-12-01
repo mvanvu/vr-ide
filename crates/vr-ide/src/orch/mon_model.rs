@@ -260,6 +260,9 @@ pub enum ProposalState {
     GateFailed,
     Stale,
     Merged,
+    /// D1: the commit was gated but the push failed twice (or failed for a reason a retry
+    /// cannot fix); the work clone is back on `origin/<branch>`.
+    PushFailed,
     Override,
     Task,
     Rejected,
@@ -308,17 +311,41 @@ pub struct MonitorState {
     pub cursors: Cursor,
 }
 
-/// Progress of a D1 landing (AC-M10).
+/// Progress of a D1 landing (AC-M10; P4: commit in the ai-dev-team work clone, gate, push).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum MrPhase {
     Branch,
     Written,
+    /// `team-rules/<n>` names the commit.
     Committed,
+    /// The plugin's check runs on the commit.
     Gates,
+    /// The local branch was fast-forwarded to the commit and the push runs.
+    Pushing,
+    /// `origin/<branch>` contains the commit.
     Merged,
     GateFailed,
+    /// A target changed on `origin/<branch>` before the retry (re-approval needed).
+    Stale,
+    PushFailed,
     Failed,
+    /// Settled by `mon_apply::reconcile` after an interrupted landing: the proposal waits again.
+    Aborted,
+}
+
+impl MrPhase {
+    /// A landing in this phase was interrupted if it is still recorded at start.
+    pub fn in_progress(self) -> bool {
+        matches!(
+            self,
+            MrPhase::Branch
+                | MrPhase::Written
+                | MrPhase::Committed
+                | MrPhase::Gates
+                | MrPhase::Pushing
+        )
+    }
 }
 
 /// `MR-<n>`: a D1 landing, a store record (no board row, no markdown).
@@ -327,12 +354,16 @@ pub struct MrRecord {
     pub n: u32,
     /// Proposal id.
     pub proposal: String,
-    /// `team/rules-<n>`.
+    /// `team-rules/<n>` in the work clone.
     pub branch: String,
     pub phase: MrPhase,
-    /// Tail of the gate output.
+    /// Tail of the gate output, or why the landing stopped.
     #[serde(default)]
     pub gate_log: String,
+    /// The commit `team-rules/<n>` names (set from `Committed` on): `reconcile` takes the
+    /// landing as merged when `origin/<branch>` contains it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
 }
 
 /// Next numbers the store hands out.
