@@ -53,6 +53,7 @@ use crate::commands::file::CANCEL;
 use crate::commands::registry::{CmdArgs, CmdResult, CommandSpec};
 use crate::commands::terminal::{self as term, Selection, TermTab};
 use crate::event_loop::chord_from_key;
+use crate::orch::mon_override;
 use crate::places::PlaceId;
 use crate::ui::dialog::{ConfirmDialog, DialogWidget};
 use picker::Picker;
@@ -1276,16 +1277,31 @@ fn start_run(
         g.exempt.extend(handoff.iter().cloned());
         g
     });
+    // M7b (AC-M12, SEC-M7): a native leader gets the user-level overrides the index vouches for,
+    // as a 0400 snapshot beside its config (read-allowed in its settings, named in its env) and
+    // as the same text in its system prompt. A prose leader gets none of it.
+    let overrides = match &grant {
+        Some(g) => leader_overrides(app, g),
+        None => mon_override::ForLeader::default(),
+    };
+    let leader = grant.is_some().then_some(overrides.snapshot);
     // SEC-22, SEC-32: two argv elements, before the tool's own arguments.
-    let usage_files = usage_files(app, tool, grant.is_some(), &plugins_off, granted.as_ref());
+    let mut usage_files = usage_files(app, tool, leader, &plugins_off, granted.as_ref());
     if grant.is_some() && usage_files.is_none() {
         // Without the settings file the allow-list is missing: all three or none.
         team_start::retire(app, grant.take());
         let why = team_start::Prose::Failed("no settings file".into());
         team_start::prose_notice(app, &why);
+        // The prose start keeps its own settings (plugin off-list, statusLine).
+        usage_files = self::usage_files(app, tool, None, &plugins_off, granted.as_ref());
     }
     if let Some(g) = &grant {
         spawn::native_args(&tool.name, kind, g.config(), &mut args);
+        // One flag with one value in front of `--mcp-config`, which `--plugin-dir` still closes.
+        if let Some(text) = overrides.prompt {
+            let flag = OsString::from(mon_override::SYSTEM_PROMPT_FLAG);
+            args.splice(0..0, [flag, OsString::from(text)]);
+        }
     }
     if let Some(f) = &usage_files {
         args.splice(0..0, f.args.iter().cloned());
@@ -1318,6 +1334,19 @@ fn start_run(
         env.push((OsString::from(spawn::NATIVE_ENV), OsString::from("1")));
     } else {
         env_remove.push(OsString::from(spawn::NATIVE_ENV));
+    }
+    // Only a native leader's own snapshot; an inherited value is removed here
+    // (`spawn::internal_vars`, which every child spawn shares) and set again only for that leader.
+    let snapshot = grant
+        .as_ref()
+        .and(usage_files.as_ref())
+        .and_then(|f| f.overrides.as_ref());
+    match snapshot {
+        Some(s) => env.push((
+            OsString::from(mon_override::ENV),
+            s.path().as_os_str().to_owned(),
+        )),
+        None => env_remove.push(OsString::from(mon_override::ENV)),
     }
     if let Some(p) = &handoff {
         env.push((
@@ -1363,6 +1392,26 @@ fn start_run(
     Ok((t, program, output, usage_files, grant))
 }
 
+/// The overrides of a native leader starting with `g` (M7b, AC-M12): its snapshot is
+/// `<run>/<sid>-overrides.md`, `<run>/<sid>.json` being the grant's config. Entries left out are
+/// logged here and listed by the Monitor view ([`mon_override::list`]).
+fn leader_overrides(app: &App, g: &team_start::Grant) -> mon_override::ForLeader {
+    let config = g.config();
+    let sid = config.file_stem().and_then(|s| s.to_str());
+    let (Some(state), Some(run), Some(sid)) = (app.ai.state_dir.as_deref(), config.parent(), sid)
+    else {
+        return mon_override::ForLeader::default();
+    };
+    let f = mon_override::for_leader(state, run, sid);
+    for d in &f.dropped {
+        tracing::warn!("overrides: {:?} left out ({})", d.heading, d.reason.text());
+    }
+    if let Some(e) = &f.error {
+        tracing::warn!("overrides: {e}");
+    }
+    f
+}
+
 /// A native leader runs (P4-2a, spec Track T item 5): every worker this leader (its grant
 /// `token`) starts uses this run's pinned snapshot, named by the snapshot folder
 /// (`snap/<commit>`); another leader's workers keep their own run.
@@ -1388,26 +1437,25 @@ fn pin_workers(app: &mut App, token: &crate::orch::mcp::Token, kind: spawn::Kind
 /// (AC-8, SEC-32) its conversation id through the notify helper; the first one of a run sweeps
 /// what ended windows left. A path the helper cannot be named by gives one notice per run and a
 /// start without it.
+/// `leader`: a native leader's start, with its overrides snapshot when it has one.
 fn usage_files(
     app: &mut App,
     tool: &AiTool,
-    leader: bool,
+    leader: Option<Option<mon_override::SnapshotFile>>,
     plugins_off: &[String],
     granted: Option<&roots::Grant>,
 ) -> Option<usage::SessionFiles> {
-    // P2-9, SEC-O9: a native leader's settings allow only the team server's tools.
-    let allow: &[&str] = if leader { &[spawn::TEAM_ALLOW] } else { &[] };
     let claude = match tool.name.as_str() {
         "claude" => true,
         "codex" => false,
         _ => return None,
     };
-    let prepare = |s: &Path, e: &Path| {
-        if claude {
-            usage::prepare_claude_granted(s, e, allow, plugins_off, granted)
-        } else {
-            usage::prepare_codex(s, e)
-        }
+    // P2-9, SEC-O9, M7b SEC-M7: a native leader's settings allow only the team server's tools
+    // (and its snapshot) and deny writes under `<state>/team`.
+    let prepare = |s: &Path, e: &Path| match (claude, leader) {
+        (true, Some(snapshot)) => usage::prepare_leader(s, e, plugins_off, snapshot),
+        (true, None) => usage::prepare_claude_granted(s, e, &[], plugins_off, granted),
+        (false, _) => usage::prepare_codex(s, e),
     };
     let state = app.ai.state_dir.clone()?;
     if !app.ai.usage_swept {
@@ -1473,7 +1521,7 @@ pub(crate) fn read_usage(app: &mut App, now: std::time::Instant) -> bool {
     let secs = usage::now_secs();
     for &i in &reported {
         limits::on_report(app, i);
-        usage::warn_high(app, i, secs);
+        usage::warn_high(app, i, secs, now);
     }
     !reported.is_empty()
 }

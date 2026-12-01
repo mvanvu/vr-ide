@@ -15,6 +15,7 @@
 //!
 //! A remote window does nothing here: no thread, no file, no process (LocalOnly).
 
+pub mod cat;
 pub mod fsx;
 pub mod janitor;
 pub mod lock;
@@ -208,7 +209,7 @@ pub enum Event {
     Janitor(PassReport),
 }
 
-fn now_secs() -> i64 {
+pub(crate) fn now_secs() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64)
