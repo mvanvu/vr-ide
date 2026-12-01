@@ -1521,7 +1521,7 @@ pub(crate) fn read_usage(app: &mut App, now: std::time::Instant) -> bool {
     let secs = usage::now_secs();
     for &i in &reported {
         limits::on_report(app, i);
-        usage::warn_high(app, i, secs);
+        usage::warn_high(app, i, secs, now);
     }
     !reported.is_empty()
 }
