@@ -1402,6 +1402,64 @@ fn remote_ai_agent_refused_while_ssh_place_active() {
     assert_eq!(count(&app, &want), 1, "{}", notices(&app));
 }
 
+const QC_BOARD: &str = "# Task board\n\n| ID | Title | Owner | Status | Rounds |\n|---|---|---|---|---|\n| T1 | a | be | done | 1 |\n";
+
+/// QC R1 AC6: an all-done board in an SSH place root gets no report (neither by the tick nor by
+/// `/team report` and Team: Run Report while the SSH place is active); the local root's board is
+/// the control and does get one.
+#[test]
+fn ssh_place_gets_no_report() {
+    use std::time::Instant;
+    let (_l, local) = project();
+    let (_d, server) = project();
+    for r in [&local, &server] {
+        std::fs::create_dir_all(r.join(".ai-dev-team/workspace")).unwrap();
+        std::fs::write(r.join(".ai-dev-team/workspace/02_tasks.md"), QC_BOARD).unwrap();
+    }
+    let (mut app, _s, id) = local_ai_app_with_place(&local, &[&server]);
+    // Control: the tick writes the local one.
+    let mut t = Instant::now();
+    for _ in 0..3 {
+        t += crate::ai::run_report::POLL;
+        crate::event_loop::background_pass(&mut app, t);
+    }
+    assert!(local.join(".ai-dev-team/workspace/run-report.md").exists());
+    assert!(!server.join(".ai-dev-team/workspace/run-report.md").exists());
+    // Only the SSH board: remove the local report and board.
+    std::fs::remove_file(local.join(".ai-dev-team/workspace/run-report.md")).unwrap();
+    std::fs::remove_file(local.join(".ai-dev-team/workspace/02_tasks.md")).unwrap();
+    open_doc_in_place(&mut app, &server.join("a.txt"), id);
+    assert_eq!(app.active_place(), id);
+    for _ in 0..3 {
+        t += crate::ai::run_report::POLL;
+        crate::event_loop::background_pass(&mut app, t);
+    }
+    app.run_command("team.report", crate::commands::CmdArgs::None);
+    let (c, arg) = crate::commands::slash::parse(Lang::En, "/team report").unwrap();
+    let _ = (c.run)(&mut app, &arg);
+    assert!(!server.join(".ai-dev-team/workspace/run-report.md").exists());
+    assert!(!local.join(".ai-dev-team/workspace/run-report.md").exists());
+}
+
+/// QC R1 AC6: a window that is itself remote does nothing for the report.
+#[test]
+fn remote_window_gets_no_report() {
+    use std::time::Instant;
+    let (_d, root) = project();
+    std::fs::create_dir_all(root.join(".ai-dev-team/workspace")).unwrap();
+    std::fs::write(root.join(".ai-dev-team/workspace/02_tasks.md"), QC_BOARD).unwrap();
+    let (mut app, _s) = remote_ai_app(&root);
+    let mut t = Instant::now();
+    for _ in 0..3 {
+        t += crate::ai::run_report::POLL;
+        crate::event_loop::background_pass(&mut app, t);
+    }
+    app.run_command("team.report", crate::commands::CmdArgs::None);
+    let (c, arg) = crate::commands::slash::parse(Lang::En, "/team report").unwrap();
+    let _ = (c.run)(&mut app, &arg);
+    assert!(!root.join(".ai-dev-team/workspace/run-report.md").exists());
+}
+
 // ---- QC S8a: argv/cwd/env logger helpers --------------------------------------------------------
 
 /// A fake claude that appends its argv, cwd and whole environment to `<bin>/claude.log`.

@@ -276,7 +276,7 @@ fn run_report_shows_row_times_and_what_waits_for_the_user() {
     for want in [
         "| Started | Merged at |",
         "| merged abcdef0 | 2027-01-15 08:00 | 2027-01-15 09:00 |",
-        "## Waiting for you\n\n- 3 prompts were refused while you were away",
+        "## Waiting for you\n\n- Prompts refused while you were away: 3",
         "- T2 — Write the report — blocked",
     ] {
         assert!(text.contains(want), "missing {want:?} in\n{text}");
