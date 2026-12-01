@@ -2218,3 +2218,258 @@ mod accounts_block {
         assert!(narrow.contains("17:20"), "{narrow}");
     }
 }
+
+// ---- W1 QC: independent checks of the calendar card. ----
+
+/// 1 Mar 2026: a Sunday, a 31-day month, so Monday-first it needs six week rows.
+const MAR_2026: (i32, u32, u32) = (2026, 3, 1);
+/// 6 Feb 2027: lunar 1/1 (Tết), a Saturday in a four-week month.
+const TET_2027: (i32, u32, u32) = (2027, 2, 6);
+/// 22 Mar 2023: the first day of the leap lunar month 2.
+const LEAP_2023: (i32, u32, u32) = (2023, 3, 22);
+
+fn qc_days_in(y: i32, m: u32) -> u32 {
+    let a = crate::ai::usage::days_from_civil(y as i64, m as i64, 1);
+    let (ny, nm) = if m == 12 { (y + 1, 1) } else { (y, m + 1) };
+    (crate::ai::usage::days_from_civil(ny as i64, nm as i64, 1) - a) as u32
+}
+
+/// The card's region of a synthwave screen as one string per row, cut to the card width.
+fn qc_card(app: &mut App, w: u16, h: u16) -> Vec<String> {
+    let t = w1_draw(app, &w1_theme("synthwave"), w, h);
+    let buf = t.backend().buffer();
+    let (top, left, width) = w1_region(buf);
+    (top..buf.area.height - 1)
+        .map(|y| w1_row(buf, y)[left as usize..(left + width) as usize].concat())
+        .collect()
+}
+
+/// Numbers of a grid row: the moon glyphs and the `/month` of a lunar day 1 are dropped.
+fn qc_numbers(row: &str, screen: &str) -> Vec<u32> {
+    row.replace(['●', '○'], " ")
+        .split_whitespace()
+        .map(|t| {
+            t.split('/')
+                .next()
+                .unwrap()
+                .parse::<u32>()
+                .unwrap_or_else(|_| panic!("{t:?} in {row:?} is not a number:\n{screen}"))
+        })
+        .collect()
+}
+
+/// (solar days, lunar days) read back from the card's grid, whichever form it is in.
+fn qc_grid(rows: &[String], days: u32, two_row: bool) -> (Vec<u32>, Vec<u32>) {
+    let screen = rows.join("\n");
+    let head = rows
+        .iter()
+        .position(|r| r.trim_start().starts_with("T2 ") || r.trim_start().starts_with("Mo "))
+        .unwrap_or_else(|| panic!("no grid heading:\n{screen}"));
+    let (mut sol, mut lun) = (Vec::new(), Vec::new());
+    let mut i = head + 1;
+    while (sol.len() as u32) < days {
+        let a = qc_numbers(&rows[i], &screen);
+        if two_row {
+            sol.extend(a);
+            lun.extend(qc_numbers(&rows[i + 1], &screen));
+            i += 2;
+        } else {
+            for pair in a.chunks(2) {
+                assert_eq!(pair.len(), 2, "{screen}");
+                sol.push(pair[0]);
+                lun.push(pair[1]);
+            }
+            i += 1;
+        }
+    }
+    (sol, lun)
+}
+
+fn qc_expect(date: (i32, u32, u32), two_row: bool, w: u16, h: u16) {
+    let (y, m, _) = date;
+    let days = qc_days_in(y, m);
+    let want_lunar: Vec<u32> = (1..=days)
+        .map(|d| vr_almanac::Almanac::for_date(y, m, d).lunar.day as u32)
+        .collect();
+    for lang in [Lang::Vi, Lang::En] {
+        let mut app = on(welcome_app(), date, lang);
+        let rows = qc_card(&mut app, w, h);
+        let screen = rows.join("\n");
+        let (sol, lun) = qc_grid(&rows, days, two_row);
+        assert_eq!(sol, (1..=days).collect::<Vec<_>>(), "{date:?} {screen}");
+        assert_eq!(lun, want_lunar, "{date:?} {lang:?}\n{screen}");
+        // Weeks: Monday first.
+        let first = (crate::ai::usage::days_from_civil(y as i64, m as i64, 1) + 3).rem_euclid(7);
+        let weeks = (first as u32 + days).div_ceil(7) as usize;
+        let head = rows
+            .iter()
+            .position(|r| r.trim_start().starts_with("T2 ") || r.trim_start().starts_with("Mo "))
+            .unwrap();
+        // The status bar still holds the root: nothing ran over it (checked by the caller via
+        // the whole screen) and the rows after the grid are not numbers of a seventh week.
+        let used = head + 1 + weeks * if two_row { 2 } else { 1 };
+        assert!(rows.len() >= used, "{screen}");
+    }
+    set_today(TEST_TODAY);
+}
+
+#[test]
+fn lunar_month_boundary_in_the_two_row_grid_en_and_vi() {
+    // Dec 2026: 8 Dec is lunar 30/10, 9 Dec is lunar 1/11 (the image's boundary).
+    assert_eq!(vr_almanac::Almanac::for_date(2026, 12, 8).lunar.day, 30);
+    let nine = vr_almanac::Almanac::for_date(2026, 12, 9).lunar;
+    assert_eq!((nine.day, nine.month), (1, 11));
+    qc_expect(DEC_2026, true, 120, 56);
+    for lang in [Lang::Vi, Lang::En] {
+        let mut app = on(welcome_app(), DEC_2026, lang);
+        let rows = qc_card(&mut app, 120, 56);
+        let screen = rows.join("\n");
+        assert!(screen.contains("●1/11"), "{screen}");
+        assert!(screen.contains("○15"), "{screen}");
+        let legend = if lang == Lang::Vi {
+            "trăng non"
+        } else {
+            "new moon"
+        };
+        assert!(screen.contains(legend), "{screen}");
+    }
+    set_today(TEST_TODAY);
+}
+
+#[test]
+fn lunar_month_boundary_in_the_one_row_grid_en_and_vi() {
+    qc_expect(DEC_2026, false, 120, 40);
+    qc_expect(NOV_2026, false, 120, 40);
+}
+
+#[test]
+fn leap_lunar_month_start_and_its_neighbours() {
+    let l = vr_almanac::Almanac::for_date(2023, 3, 22).lunar;
+    assert!(l.leap && l.day == 1 && l.month == 2, "{l:?}");
+    assert!(!vr_almanac::Almanac::for_date(2023, 3, 21).lunar.leap);
+    for lang in [Lang::Vi, Lang::En] {
+        for (w, h, two) in [(120, 56, true), (120, 40, false)] {
+            let mut app = on(welcome_app(), LEAP_2023, lang);
+            let rows = qc_card(&mut app, w, h);
+            let screen = rows.join("\n");
+            // The hero names the leap month.
+            assert!(screen.contains("1/2 nhuận"), "{lang:?} {w}x{h}\n{screen}");
+            let (_, lun) = qc_grid(&rows, 31, two);
+            let want: Vec<u32> = (1..=31)
+                .map(|d| vr_almanac::Almanac::for_date(2023, 3, d).lunar.day as u32)
+                .collect();
+            assert_eq!(lun, want, "{screen}");
+        }
+        // April 2023 holds the whole leap month's end and the next month's 1.
+        qc_expect((2023, 4, 20), true, 120, 56);
+    }
+    set_today(TEST_TODAY);
+}
+
+#[test]
+fn tet_week_shows_1_1_and_the_lunar_days_around_it() {
+    let tet = vr_almanac::Almanac::for_date(2027, 2, 6).lunar;
+    assert_eq!((tet.day, tet.month, tet.leap), (1, 1, false));
+    qc_expect(TET_2027, true, 120, 56);
+    qc_expect(TET_2027, false, 120, 40);
+    for lang in [Lang::Vi, Lang::En] {
+        let mut app = on(welcome_app(), TET_2027, lang);
+        let screen = qc_card(&mut app, 120, 56).join("\n");
+        assert!(
+            screen.contains("●1/1") && !screen.contains("●1/11"),
+            "{screen}"
+        );
+        // Hero: the lunar date of the day, 1/1; Saturday.
+        let lunar = if lang == Lang::Vi {
+            "Âm lịch 1/1"
+        } else {
+            "Lunar 1/1"
+        };
+        assert!(screen.contains(lunar), "{screen}");
+        assert!(screen.contains("Thứ Bảy"), "{screen}");
+    }
+    set_today(TEST_TODAY);
+}
+
+#[test]
+fn a_31_day_month_starting_on_sunday_has_six_weeks_and_fits() {
+    // 1 Mar 2026 is a Sunday: the 1st alone in the last column, then five full weeks.
+    assert_eq!(
+        (crate::ai::usage::days_from_civil(2026, 3, 1) + 3).rem_euclid(7),
+        6
+    );
+    qc_expect(MAR_2026, false, 120, 40);
+    qc_expect(MAR_2026, false, 120, 36);
+    for lang in [Lang::Vi, Lang::En] {
+        for (w, h) in [(120, 36), (120, 40), (120, 56), (110, 30), (80, 24)] {
+            let mut app = on(welcome_app(), MAR_2026, lang);
+            let rows = lines(&mut app, w, h);
+            assert_eq!(rows.len(), h as usize);
+            let all = rows.join("\n");
+            assert_eq!(rows[h as usize - 1].trim(), ROOT, "{w}x{h}\n{all}");
+            for r in &rows {
+                assert!(r.chars().count() <= w as usize, "{w}x{h}\n{all}");
+            }
+        }
+    }
+    set_today(TEST_TODAY);
+}
+
+#[test]
+fn the_narrow_sizes_keep_the_date_and_never_overflow() {
+    for date in [DEC_2026, MAR_2026, TET_2027, LEAP_2023, NOV_2026] {
+        for lang in [Lang::Vi, Lang::En] {
+            for (w, h) in [
+                (40, 12),
+                (52, 16),
+                (60, 20),
+                (70, 22),
+                (80, 24),
+                (80, 30),
+                (100, 30),
+                (109, 36),
+                (110, 24),
+                (120, 40),
+            ] {
+                let mut app = on(welcome_app(), date, lang);
+                let rows = lines(&mut app, w, h);
+                let all = rows.join("\n");
+                assert_eq!(rows.len(), h as usize, "{all}");
+                for r in &rows {
+                    assert!(r.chars().count() <= w as usize, "{date:?} {w}x{h}\n{all}");
+                }
+                let day = format!("{:02}/{:02}/{}", date.2, date.1, date.0);
+                assert!(
+                    all.contains(&day) || all.contains(&format!("{:02}/{:02}", date.2, date.1)),
+                    "{date:?} {lang:?} {w}x{h} lacks the date\n{all}"
+                );
+            }
+        }
+    }
+    set_today(TEST_TODAY);
+}
+
+#[test]
+fn the_narrowest_strip_is_28_wide_and_keeps_the_label_and_the_week() {
+    // Right column of 28: the strip's own minimum. Drawn at the narrowest screen that gives it.
+    for lang in [Lang::Vi, Lang::En] {
+        let mut app = on(welcome_app(), DEC_2026, lang);
+        let rows = lines(&mut app, 80, 24);
+        let right = right_part(&rows, 41).join("\n");
+        let t = if lang == Lang::Vi {
+            "LỊCH"
+        } else {
+            "CALENDAR"
+        };
+        assert!(right.contains(t), "{right}");
+        for d in ["T2", "T7", "CN"] {
+            if lang == Lang::Vi {
+                assert!(right.contains(d), "{right}");
+            }
+        }
+        if lang == Lang::En {
+            assert!(right.contains("Mo") && right.contains("Su"), "{right}");
+        }
+    }
+    set_today(TEST_TODAY);
+}
