@@ -63,6 +63,15 @@ fn with_state(mut r: Roots, state: &Path) -> Roots {
     r
 }
 
+/// The roots file of a session started as `l` logged: `r` with vr-ide's state folder `state`,
+/// and the run's own hand-off file as one more exempt path (auto-clear writes it).
+fn session_roots(r: Roots, state: &Path, l: &Logged) -> Roots {
+    let mut r = with_state(r, state);
+    assert!(Path::new(&l.handoff).is_absolute(), "{l:?}");
+    r.exempt.push(PathBuf::from(&l.handoff));
+    r
+}
+
 /// A shell call of `tool` running `cmd` in `cwd`.
 fn sh(tool: &str, cmd: &str, cwd: &Path) -> Vec<u8> {
     call(tool, json!({ "command": cmd }), Some(cwd))
@@ -604,9 +613,9 @@ fn a_shell_command_into_a_removed_root_is_denied() {
 // ---- vr-ide's own folders (D143) -------------------------------------------------------------
 
 /// No session may change vr-ide's state or config folder, its roots file included: the edit
-/// tools and shell commands naming them are refused; reads pass, and so do claude's account
-/// folders and the plugin snapshots (claude keeps its memory there, sessions run plugin
-/// scripts).
+/// tools and every shell command naming them (a read too: code cannot tell a read-only command)
+/// are refused; the read tools pass, and so do claude's account folders and the plugin snapshots
+/// (claude keeps its memory there, sessions run plugin scripts).
 #[test]
 fn writes_into_vr_ides_own_folders_are_denied() {
     let (t, a, _, _) = three();
@@ -629,12 +638,16 @@ fn writes_into_vr_ides_own_folders_are_denied() {
             };
             assert_eq!(decide(&input, Some(&r)), want, "{tool} {}", p.display());
         }
-        let cmd = format!("echo + > {}", p.display());
-        assert_eq!(
-            decide(&sh("Bash", &cmd, &a), Some(&r)),
-            Decision::Deny(OWN),
-            "{cmd}"
-        );
+        for cmd in [
+            format!("echo + > {}", p.display()),
+            format!("cat {}", p.display()),
+        ] {
+            assert_eq!(
+                decide(&sh("Bash", &cmd, &a), Some(&r)),
+                Decision::Deny(OWN),
+                "{cmd}"
+            );
+        }
     }
     // Through a link in a root.
     symlink(&state, a.join("st")).unwrap();
@@ -809,7 +822,8 @@ fn allow_rules_cover_each_usable_root_and_never_dot_claude() {
 
 // ---- sessions --------------------------------------------------------------------------------
 
-/// Logs its argv (`\x1f` between words), `SET|<settings>` and `END`, made in a file of its own
+/// Logs its argv (`\x1f` between words), `SET|<settings>`, `HANDOFF|<its hand-off file>` and
+/// `END`, made in a file of its own
 /// and added to the log in one write (two sessions' lines never interleave), then shows
 /// claude's idle input box and waits.
 const CLAUDE: &str = "#!/bin/sh\n\
@@ -821,6 +835,7 @@ done\n\
 {\n\
 printf 'ARGV|'; printf '%s\\037' \"$@\"; echo\n\
 if [ -n \"$set\" ]; then printf 'SET|'; tr -d '\\n' < \"$set\"; echo; fi\n\
+printf 'HANDOFF|%s\\n' \"$VR_IDE_HANDOFF\"\n\
 echo END\n\
 } > \"$LOG.$$\"\n\
 cat \"$LOG.$$\" >> \"$LOG\"\n\
@@ -848,6 +863,8 @@ struct Env {
 struct Logged {
     argv: Vec<String>,
     settings: Value,
+    /// `VR_IDE_HANDOFF` as the run got it (empty: none).
+    handoff: String,
 }
 
 impl Env {
@@ -959,9 +976,12 @@ fn logged(text: &str) -> Vec<Logged> {
             out.push(Logged {
                 argv,
                 settings: Value::Null,
+                handoff: String::new(),
             });
         } else if let Some(rest) = line.strip_prefix("SET|") {
             out.last_mut().unwrap().settings = serde_json::from_str(rest).unwrap();
+        } else if let Some(rest) = line.strip_prefix("HANDOFF|") {
+            out.last_mut().unwrap().handoff = rest.to_string();
         }
     }
     out
@@ -1054,7 +1074,7 @@ fn a_new_claude_tab_gets_every_local_root() {
     let state = e.app.ai.state_dir.clone().unwrap();
     assert_eq!(
         read_roots(&file),
-        Some(with_state(roots(&[&e.a, &b], &[]), &state)),
+        Some(session_roots(roots(&[&e.a, &b], &[]), &state, l)),
         "{}",
         std::fs::read_to_string(&file).unwrap()
     );
@@ -1108,6 +1128,54 @@ fn a_root_holding_vr_ides_state_is_not_granted() {
     assert!(read_roots(&file).unwrap().revoked.is_empty());
 }
 
+/// Auto-clear (HU-0) with the grant: a session may write its own hand-off file, with the edit
+/// tools and from the shell, also after the roots file is rewritten; another session's hand-off
+/// file and the rest of vr-ide's state folder stay refused.
+#[test]
+fn a_session_may_write_only_its_own_hand_off_file() {
+    let mut e = Env::new();
+    let b = e.add("b");
+    e.start(0);
+    e.start(0);
+    let l = e.starts(2);
+    let (file, own) = (hook_file(&l[0].settings), PathBuf::from(&l[0].handoff));
+    let other = PathBuf::from(&l[1].handoff);
+    let state = e.app.ai.state_dir.clone().unwrap();
+    assert!(
+        own.starts_with(&state) && other.starts_with(&state),
+        "{l:?}"
+    );
+    assert_ne!(own, other);
+    let a = e.a.clone();
+    let check = |file: &Path| {
+        let r = read_roots(file);
+        for tool in EDITS {
+            assert_eq!(hook(file, tool, &own), Decision::Silent, "{tool}");
+            assert_eq!(hook(file, tool, &other), Decision::Deny(OWN), "{tool}");
+            assert_eq!(
+                hook(file, tool, &state.join("ai-away")),
+                Decision::Deny(OWN),
+                "{tool}"
+            );
+        }
+        let echo = |p: &Path| sh("Bash", &format!("echo done > {}", p.display()), &a);
+        assert_eq!(decide(&echo(&own), r.as_ref()), Decision::Silent);
+        assert_eq!(decide(&echo(&other), r.as_ref()), Decision::Deny(OWN));
+        assert_eq!(
+            decide(&echo(&state.join("ai-away")), r.as_ref()),
+            Decision::Deny(OWN)
+        );
+    };
+    check(&file);
+    // The second session's file names its own hand-off, not the first one's.
+    let second = hook_file(&l[1].settings);
+    assert_eq!(hook(&second, "Write", &own), Decision::Deny(OWN));
+    assert_eq!(hook(&second, "Write", &other), Decision::Silent);
+    // A root change rewrites the file; the exception stays.
+    e.remove(&b);
+    check(&file);
+}
+
 /// AC-T14 and D132: a running session loses a root the moment it leaves the workspace, keeps
 /// the others, gets it back when it is added again; a root added while it runs is current too
 /// and is taken back the same way.
@@ -1116,7 +1184,8 @@ fn removing_a_root_revokes_it_at_once_and_adding_it_back_restores_it() {
     let mut e = Env::new();
     let b = e.add("b");
     e.start(0);
-    let file = hook_file(&e.starts(1)[0].settings);
+    let started = e.starts(1).remove(0);
+    let file = hook_file(&started.settings);
     let in_b = b.join("f.txt");
     let in_a = e.a.join("f.txt");
     assert_eq!(hook(&file, "Edit", &in_b), Decision::Silent);
@@ -1129,7 +1198,7 @@ fn removing_a_root_revokes_it_at_once_and_adding_it_back_restores_it() {
     let state = e.app.ai.state_dir.clone().unwrap();
     assert_eq!(
         read_roots(&file),
-        Some(with_state(roots(&[&e.a], &[&b]), &state))
+        Some(session_roots(roots(&[&e.a], &[&b]), &state, &started))
     );
     // The shell too (D141).
     let rm = sh("Bash", &format!("rm -rf {}", in_b.display()), &e.a);
@@ -1143,7 +1212,7 @@ fn removing_a_root_revokes_it_at_once_and_adding_it_back_restores_it() {
     assert_eq!(hook(&file, "Edit", &in_b), Decision::Silent);
     assert_eq!(
         read_roots(&file),
-        Some(with_state(roots(&[&e.a, &b], &[]), &state))
+        Some(session_roots(roots(&[&e.a, &b], &[]), &state, &started))
     );
     assert_eq!(decide(&rm, read_roots(&file).as_ref()), Decision::Silent);
 

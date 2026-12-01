@@ -1150,6 +1150,22 @@ fn start_run(
         roots::for_session(app, tool)
     };
     let granted = granted.filter(|_| roots::claude_supported(app, &program));
+    // HU-0: a claude run's hand-off file, new for every run (an inherited one was removed with
+    // the other VR_IDE_ variables).
+    let handoff = if tool.name == spawn::TEAM_TOOL {
+        let ai = &mut app.ai;
+        ai.state_dir
+            .as_deref()
+            .and_then(|state| ai.auto_clear.new_path(state))
+    } else {
+        None
+    };
+    // The grant's hook keeps vr-ide's state folder unwritable; this run's own hand-off file is
+    // the one exception (auto-clear), never another session's.
+    let granted = granted.map(|mut g| {
+        g.exempt.extend(handoff.iter().cloned());
+        g
+    });
     // SEC-22, SEC-32: two argv elements, before the tool's own arguments.
     let usage_files = usage_files(app, tool, grant.is_some(), &plugins_off, granted.as_ref());
     if grant.is_some() && usage_files.is_none() {
@@ -1193,16 +1209,6 @@ fn start_run(
     } else {
         env_remove.push(OsString::from(spawn::NATIVE_ENV));
     }
-    // HU-0: a claude run's hand-off file, new for every run (an inherited one was removed with
-    // the other VR_IDE_ variables).
-    let handoff = if tool.name == spawn::TEAM_TOOL {
-        let ai = &mut app.ai;
-        ai.state_dir
-            .as_deref()
-            .and_then(|state| ai.auto_clear.new_path(state))
-    } else {
-        None
-    };
     if let Some(p) = &handoff {
         env.push((
             OsString::from(spawn::HANDOFF_ENV),

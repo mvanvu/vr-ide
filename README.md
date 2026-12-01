@@ -736,7 +736,10 @@ refused, but claude asks for it until the session is restarted.
   left to claude, which asks as usual.
 - Never granted: your home folder itself, a folder holding vr-ide's state or config folder, and a
   folder whose name has a line break. No session may write into vr-ide's state or config folder
-  (claude's account folders and the plugin snapshots under the state folder excepted).
+  (claude's account folders, the plugin snapshots under the state folder and the session's own
+  auto-clear hand-off file excepted). Shell commands that name vr-ide's state or config folder
+  are refused, reads included, since vr-ide cannot tell a read-only command reliably; the `Read`
+  tool may read those folders.
 - The grant needs claude 2.1.295 or later (its `onFailure: "block"` makes a failed hook refuse
   the call); with an older claude, or one whose version vr-ide cannot read from claude's
   `versions/` folder, sessions start without it and vr-ide says so once.
