@@ -1556,8 +1556,19 @@ pub(crate) fn check(app: &mut App, now: Instant) -> bool {
     if let Some(state) = app.ai.state_dir.as_deref() {
         app.ai.state_writes.flush(state);
     }
+    // Each session by its own place (S8b): one of an SSH workspace beside this local window uses
+    // its server's login too, so its screen never moves a local account.
+    let local: Vec<bool> = app
+        .ai
+        .sessions
+        .iter()
+        .map(|s| super::session_place(app, s).is_local())
+        .collect();
     let mut seen = Vec::new();
     for (i, s) in app.ai.sessions.iter_mut().enumerate() {
+        if !local[i] {
+            continue;
+        }
         let w = &mut s.limit_watch;
         if std::mem::take(&mut w.output) {
             w.output_at = Some(now);

@@ -466,7 +466,9 @@ fn look(app: &App, i: usize, now: Instant) -> (Facts, Option<Vec<String>>) {
     let w = &s.limit_watch;
     let mut f = Facts {
         on: app.settings.ai_auto_clear,
-        local: !app.is_remote() && !s.tab.is_remote(),
+        // The session's own place (S8b): a session of an SSH workspace beside a local window
+        // runs on its server and is never cleared from here.
+        local: super::session_place(app, s).is_local(),
         claude: s.tool == spawn::TEAM_TOOL,
         running: s.running(),
         busy: tab.is_some_and(|t| t.clearing.is_some()) || s.switch.busy(),
@@ -505,6 +507,13 @@ pub(crate) fn tick(app: &mut App, now: Instant) -> bool {
     prune(app);
     let mut changed = false;
     for i in 0..app.ai.sessions.len() {
+        // Each session by its own place: one of an SSH workspace is never looked at here, not
+        // even its hand-off path (that would be a path on this disk).
+        if !super::session_place(app, &app.ai.sessions[i]).is_local() {
+            let serial = app.ai.sessions[i].serial;
+            app.ai.auto_clear.tabs.remove(&serial);
+            continue;
+        }
         changed |= step(app, i, now);
     }
     changed

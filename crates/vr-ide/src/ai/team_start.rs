@@ -188,6 +188,14 @@ pub fn start(app: &mut App, arg: &str) -> Result<(), String> {
     if app.is_remote() {
         return Err(crate::place::not_available(app.lang(), "The AI team"));
     }
+    // The team runs on this machine only (plan ssh-ws §3): refused while an SSH workspace is
+    // the active place, with the table's own notice, before any picker or check.
+    let rule = crate::place_table::command("ai.start_team");
+    if let crate::place_table::Where::LocalOnly(feature) = rule
+        && !crate::place::allowed_at(rule, app.active_place())
+    {
+        return Err(crate::place::not_available(app.lang(), feature));
+    }
     let mut words = arg.split_whitespace();
     let account = words.next();
     if words.next().is_some() {

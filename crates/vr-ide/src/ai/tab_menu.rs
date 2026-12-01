@@ -203,8 +203,9 @@ pub fn open(app: &mut App, i: usize, at: (u16, u16)) {
     let zone = Zone::local();
     let mut rows = Vec::new();
     // An SSH workspace runs the agent on the server's own login (D36 Q4): this machine's
-    // accounts, their usage and the switch are not listed, nor read (SEC-R19).
-    let remote = app.is_remote();
+    // accounts, their usage and the switch are not listed, nor read (SEC-R19). Decided by the
+    // session's own place (S8b), not the window's.
+    let remote = !super::session_place(app, s).is_local();
     if remote {
         rows.push(Row::Info(app.t("remote_ai.menu_not_available").to_string()));
     }

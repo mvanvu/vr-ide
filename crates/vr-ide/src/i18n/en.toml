@@ -1157,3 +1157,7 @@ restart_failed = "{session} did not end; it still has access to a removed worksp
 [ai_place]
 not_local = "a session of an SSH workspace runs on its server, never as a program on this machine"
 add_folder_in_section = "AI: add folders on {target} from its SSH section in the explorer first, then start the session there"
+
+# S8b: away mode per place (D137: this task's own block).
+[away_place]
+waiting = "Away mode: {sessions} wait for their SSH workspace to reconnect; nothing is sent to them until it is connected again"

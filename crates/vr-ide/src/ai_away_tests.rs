@@ -11,6 +11,7 @@ use crate::ai::spawn::StartMode;
 use crate::ai_tests::{WAIT, ai_app, canonical, pass, script, tool, wait_for};
 use crate::app::App;
 use crate::commands::CmdArgs;
+use crate::places::{Live, PlaceId, SshState};
 
 /// An app on a temp project with a private state folder and a stand-in statusLine helper.
 fn away_app() -> (tempfile::TempDir, App) {
@@ -612,8 +613,30 @@ fn without_away_the_prompt_is_left_to_the_user() {
     assert_eq!(app.away.denied, 0);
 }
 
-/// A remote window's session (the tab runs on the server): no settings file can be reached, the
-/// screen fallback still answers, and one notice says so.
+/// The live state of SSH place `id` over the testkit helper (no ssh, no network), and what keeps
+/// that helper running.
+fn live_state(
+    id: PlaceId,
+) -> (
+    SshState,
+    tempfile::TempDir,
+    vr_remote::testkit::ServerHandle,
+) {
+    let install = tempfile::tempdir().unwrap();
+    let (remote, handle) = vr_remote::testkit::remote(install.path());
+    let fs = vr_remote::fs::RemoteFs::new(remote.clone());
+    let live = Live {
+        remote,
+        fs: vr_fs::PlaceFs::remote(id, std::sync::Arc::new(fs.clone())).expect("a server fs"),
+        server: Some(fs),
+        link: None,
+        life: None,
+    };
+    (SshState::Live(Box::new(live)), install, handle)
+}
+
+/// A session of a live SSH workspace (the tab runs on the server): no settings file can be
+/// reached, the screen fallback still answers, and one notice says so.
 #[test]
 fn a_remote_session_gets_the_screen_fallback_and_a_place_notice() {
     let (d, mut app, input) = prompt_app();
@@ -621,6 +644,8 @@ fn a_remote_session_gets_the_screen_fallback_and_a_place_notice() {
     let t = app.settings.ai_tools[0].clone();
     start(&mut app, &d, &t);
     let server = app.places.test_add("devbox");
+    let (live, _install, _handle) = live_state(server);
+    app.places.ssh_mut(server).unwrap().state = live;
     let s = &mut app.ai.sessions[0];
     s.tab.set_place(server);
     // As remote::spawn makes them: no usage files.
@@ -633,6 +658,59 @@ fn a_remote_session_gets_the_screen_fallback_and_a_place_notice() {
         .filter(|n| n.contains("on the server"))
         .collect();
     assert_eq!(remote.len(), 1, "{:?}", notices(&app));
+}
+
+/// Plan ssh-ws m5, USER-13: away mode sends nothing to a session whose SSH workspace is not live
+/// (restored, or the reconnects gave up); one notice lists it as waiting for the reconnect, and
+/// once the place is live again the prompt on its screen is refused as usual. Code decides this
+/// from the tab's own place, while a local window stays local.
+#[test]
+fn away_skips_place_not_live() {
+    let (d, mut app, input) = prompt_app();
+    away::set(&mut app, true);
+    let t = app.settings.ai_tools[0].clone();
+    start(&mut app, &d, &t);
+    let server = app.places.test_add("devbox");
+    assert!(!app.is_remote(), "the window itself stays local");
+    let s = &mut app.ai.sessions[0];
+    s.tab.set_place(server);
+    s.usage_files = None;
+    let label = app.ai.label(0);
+    wait_for(&app, 0, |s| s.contains("Do you want to proceed?"));
+    let t0 = Instant::now();
+    for k in 0..20 {
+        pass(&mut app, t0 + ms(300 * k));
+        std::thread::sleep(ms(10));
+    }
+    assert!(
+        std::fs::read(&input).unwrap_or_default().is_empty(),
+        "nothing is sent to a session of a place that is not live"
+    );
+    assert_eq!(app.away.denied, 0);
+    let waiting = app.tf("away_place.waiting", &[("sessions", &label)]);
+    let said: Vec<String> = notices(&app)
+        .into_iter()
+        .filter(|n| n.contains("reconnect"))
+        .collect();
+    assert_eq!(
+        said,
+        std::slice::from_ref(&waiting),
+        "listed once, by its label"
+    );
+    // Live again: the fallback answers the prompt still on its screen.
+    let (live, _install, _handle) = live_state(server);
+    app.places.ssh_mut(server).unwrap().state = live;
+    let got = pass_until(&mut app, &input, &answer());
+    assert_eq!(
+        String::from_utf8_lossy(&got),
+        String::from_utf8_lossy(&answer())
+    );
+    assert_eq!(app.away.denied, 1);
+    assert_eq!(
+        notices(&app).iter().filter(|n| **n == waiting).count(),
+        1,
+        "not listed again while live"
+    );
 }
 
 /// A remote window (SEC-R19): away mode lives in its memory only; the state file is neither

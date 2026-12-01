@@ -532,6 +532,40 @@ fn team_start_in_a_remote_window_is_refused_and_grants_nothing() {
     assert!(!e.log.exists(), "nothing ran locally");
 }
 
+/// S8b, plan ssh-ws §3, USER-13: the team runs on this machine only. While an SSH workspace
+/// beside the local window is the active place, a team start is refused with the place table's
+/// notice before any picker or check, and nothing runs; the local team's runtime keeps running.
+/// With this machine active again the start goes on.
+#[test]
+fn team_refused_when_ssh_active() {
+    use crate::app::Focus;
+    use crate::places::PlaceId;
+    let mut e = Env::new(true);
+    assert!(e.app.orch.get().is_some());
+    let ssh = e.app.places.test_add("bob@devbox");
+    e.app.focus = Focus::Ai;
+    e.app.places.last = ssh;
+    assert_eq!(e.app.active_place(), ssh);
+    assert!(!e.app.is_remote(), "the window itself stays local");
+    let got = super::start(&mut e.app, "");
+    let want = crate::place::not_available(e.app.lang(), "The AI team");
+    assert_eq!(got, Err(want));
+    assert!(e.app.ai.team_start.is_empty(), "no check waits");
+    assert!(e.app.ai.picker.is_none(), "no picker opened");
+    e.step();
+    assert!(
+        e.app.orch.get().is_some(),
+        "an SSH place beside the window never stops the local team's runtime"
+    );
+    assert!(e.configs().is_empty());
+    assert!(!e.log.exists(), "nothing ran");
+    // This machine active again: the same start runs.
+    e.app.places.last = PlaceId::LOCAL;
+    super::start(&mut e.app, "").unwrap();
+    e.settle();
+    assert_eq!(e.starts(1).len(), 1);
+}
+
 /// `--mcp-config` goes in front of `--plugin-dir`, for a claude team session only.
 #[test]
 fn team_start_native_args_only_for_a_claude_team_session() {

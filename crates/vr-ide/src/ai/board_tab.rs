@@ -222,6 +222,16 @@ pub fn show(app: &mut App) {
     if app.is_remote() {
         return close(app);
     }
+    // The team is local-only (plan ssh-ws §3): beside an active SSH workspace (its document,
+    // terminal or AI session) the board is refused with the table's own notice, so it never
+    // sits over a server session.
+    let rule = crate::place_table::command("team.board");
+    if let crate::place_table::Where::LocalOnly(feature) = rule
+        && !crate::place::allowed_at(rule, app.active_place())
+    {
+        app.warn(crate::place::not_available(app.lang(), feature));
+        return close(app);
+    }
     let repo = super::start_folder(app);
     super::reveal(app);
     match &mut app.ai.board {

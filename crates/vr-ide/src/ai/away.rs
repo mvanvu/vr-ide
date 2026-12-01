@@ -40,6 +40,7 @@ use serde_json::{Value, json};
 use crate::app::App;
 use crate::cli::AI_AWAY_HOOK_FLAG;
 use crate::commands::registry::{CmdArgs, CmdResult, CommandSpec};
+use crate::places::{PlaceId, SshWorkspace};
 
 pub const COMMANDS: &[CommandSpec] = &[CommandSpec {
     name: "ai.away",
@@ -102,6 +103,10 @@ pub struct Away {
     noticed: bool,
     /// The remote-session notice of this away period was shown.
     remote_noticed: bool,
+    /// Serials of the sessions already listed as waiting for their SSH workspace to reconnect
+    /// (plan ssh-ws m5); a session leaves the set once its place is live again, so a later drop
+    /// is said again.
+    waiting: BTreeSet<u64>,
     /// Settings files whose tool started with away's keys in them: claude keeps `dontAsk` for
     /// the whole run, so those runs are restarted once away mode is off.
     started_away: BTreeSet<PathBuf>,
@@ -688,6 +693,7 @@ fn load(app: &mut App) -> bool {
         app.away.watches.clear();
         app.away.noticed = false;
         app.away.remote_noticed = false;
+        app.away.waiting.clear();
         if on {
             app.away.restarts.retain(|_, r| r.roots);
         } else {
@@ -835,6 +841,7 @@ pub fn set(app: &mut App, on: bool) {
     app.away.watches.clear();
     app.away.noticed = false;
     app.away.remote_noticed = false;
+    app.away.waiting.clear();
     sync_settings(app);
     if on {
         // Back away before they restarted: they still hold the away settings. A restart for a
@@ -1238,15 +1245,38 @@ fn start_again(app: &mut App, i: usize) {
     }
 }
 
+/// Whether the program of a tab on `place` can be reached now: LOCAL always; an SSH place only
+/// while it is live (connected, or reconnecting under its supervisor). A place no longer in the
+/// window is not.
+fn place_live(app: &App, place: PlaceId) -> bool {
+    place.is_local() || app.places.ssh(place).is_some_and(SshWorkspace::is_live)
+}
+
 /// Reads each running claude session's screen (at most every [`READ_GAP`]) and answers a dialog
-/// that waits on the user.
+/// that waits on the user. A session whose SSH workspace is not live gets nothing (its screen is
+/// what the link last drew, not what waits now): it is listed once as waiting for the reconnect
+/// and is answered again once its place is live (plan ssh-ws m5).
 fn fallback(app: &mut App, now: Instant) -> bool {
     let serials: Vec<u64> = app.ai.sessions.iter().map(|s| s.serial).collect();
     app.away.watches.retain(|k, _| serials.contains(k));
+    // Decided by code from each tab's own place, before the loop takes the sessions.
+    let live: Vec<bool> = app
+        .ai
+        .sessions
+        .iter()
+        .map(|s| place_live(app, s.tab.place()))
+        .collect();
     let mut refused = Vec::new();
+    let mut waiting = Vec::new();
     let mut remote = false;
     for (i, s) in app.ai.sessions.iter().enumerate() {
         if s.tool != "claude" || !s.running() {
+            continue;
+        }
+        if !live[i] {
+            // What was under way starts over once the place is back.
+            app.away.watches.remove(&s.serial);
+            waiting.push((i, s.serial));
             continue;
         }
         remote |= s.tab.is_remote();
@@ -1297,6 +1327,7 @@ fn fallback(app: &mut App, now: Instant) -> bool {
         app.warn(app.t("away.remote"));
         dirty = true;
     }
+    dirty |= note_waiting(app, &waiting);
     if refused.is_empty() {
         return dirty;
     }
@@ -1306,6 +1337,24 @@ fn fallback(app: &mut App, now: Instant) -> bool {
         let label = app.ai.label(refused[0]);
         app.warn(app.tf("away.refused", &[("session", &label)]));
     }
+    true
+}
+
+/// One notice listing the sessions (index, serial) that newly wait for their SSH workspace to
+/// reconnect; the ones live again leave the list. True when a notice was shown.
+fn note_waiting(app: &mut App, waiting: &[(usize, u64)]) -> bool {
+    let new: Vec<usize> = waiting
+        .iter()
+        .filter(|(_, serial)| !app.away.waiting.contains(serial))
+        .map(|(i, _)| *i)
+        .collect();
+    app.away.waiting = waiting.iter().map(|(_, serial)| *serial).collect();
+    if new.is_empty() {
+        return false;
+    }
+    let labels: Vec<String> = new.iter().map(|i| app.ai.label(*i)).collect();
+    let text = app.tf("away_place.waiting", &[("sessions", &labels.join(", "))]);
+    app.warn(text);
     true
 }
 

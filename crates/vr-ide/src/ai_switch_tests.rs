@@ -316,6 +316,41 @@ fn count(text: &str, what: &str) -> usize {
     text.matches(what).count()
 }
 
+/// S8b, USER-13: limits follow the session's own place. A session of an SSH workspace beside
+/// this local window that shows a limit is never switched, recorded or noticed from here (it
+/// runs on its server's own login); back on this machine the same tab switches as usual.
+#[test]
+fn limits_skip_a_session_of_an_ssh_place() {
+    let mut e = setup(&["work", "personal"]);
+    let i = e.open(Some("work"), Some(ID));
+    let server = e.app.places.test_add("bob@devbox");
+    e.app.ai.sessions[i].tab.set_place(server);
+    assert!(!e.app.is_remote(), "the window itself stays local");
+    let before = e.known();
+    e.limit(i);
+    e.step(1100);
+    e.step(1100);
+    assert_eq!(e.account(i), Some("work"), "no switch");
+    assert!(!e.app.ai.sessions[i].limit_seen);
+    assert!(
+        !e.notices().iter().any(|n| n.contains("limit")),
+        "{:?}",
+        e.notices()
+    );
+    assert_eq!(e.known(), before, "nothing recorded");
+    assert!(
+        !e.log().iter().any(|l| l == "start personal"),
+        "{:?}",
+        e.log()
+    );
+    // The same tab on this machine: the limit switches it.
+    e.app.ai.sessions[i]
+        .tab
+        .set_place(crate::places::PlaceId::LOCAL);
+    e.limit(i);
+    e.switched(i, Some("personal"));
+}
+
 /// AC-6: the limit screen ends the run on `work`, the same tab runs `personal` with `--resume`
 /// and the session's own id, the notice names both, and the continue prompt is typed once.
 #[test]
