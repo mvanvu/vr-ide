@@ -259,6 +259,10 @@ pub fn background_pass(app: &mut App, now: Instant) {
     app.drain_ws_job();
     app.tick(now);
     crate::orch::runtime::tick(app, now);
+    // Disk cleanup: the team janitor and the open-roots registry, off the UI thread.
+    if crate::cleanup::tick(app, now) {
+        app.dirty = true;
+    }
     // A slow folder in the folder picker answered.
     if app.folder_picker.as_mut().is_some_and(|(p, _)| p.poll()) {
         app.dirty = true;

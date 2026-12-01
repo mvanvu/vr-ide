@@ -3,6 +3,7 @@
 //! Built-in defaults are compiled in (`defaults/*.toml`); user files under [`config_dir`] override them.
 //! Nothing here panics on bad user input: problems come back as [`ConfigWarning`]s for a startup notice.
 
+mod cleanup;
 mod keymap;
 mod keys;
 mod languages;
@@ -14,6 +15,9 @@ mod workspace_file;
 
 use std::path::PathBuf;
 
+pub use cleanup::{
+    CLEANUP_CATEGORIES, CleanupMode, CleanupSettings, MAX_AGE_DAYS, MAX_DISK_FLOOR_GB,
+};
 pub use keymap::{Context, DEFAULT_KEYMAP, Keymap, RESERVED_COMMANDS};
 pub use keys::{KeyChord, KeyCode, KeyParseError, Mods};
 pub use languages::{LANGUAGES_FILE, LanguageDef, Languages};

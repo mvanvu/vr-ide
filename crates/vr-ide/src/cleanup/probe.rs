@@ -1,0 +1,232 @@
+//! What the cleanup engine reads about the machine: time, free space, load, pressure, battery
+//! and whether a heavy-command slot is held. Everything goes through [`Clock`] and [`Probes`] so
+//! the time boxes, pauses and gates are tested on fake time and fake numbers; the real
+//! implementations read `/proc` and `/sys` only (no child process, no lock taken).
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+/// Time as the engine sees it.
+pub trait Clock: Send + Sync {
+    fn now(&self) -> Instant;
+    fn sleep(&self, d: Duration);
+}
+
+/// The real clock.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct RealClock;
+
+impl Clock for RealClock {
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+    fn sleep(&self, d: Duration) {
+        std::thread::sleep(d);
+    }
+}
+
+/// `some avg10` of /proc/pressure/{io,cpu}, 0..=100; None when not readable.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Psi {
+    pub io: Option<f32>,
+    pub cpu: Option<f32>,
+}
+
+/// The battery state; None from [`Probes::battery`] means no battery (mains only).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Battery {
+    pub discharging: bool,
+    /// Lowest charge of the batteries found, 0..=100.
+    pub percent: u8,
+}
+
+/// The machine readings the engine needs.
+pub trait Probes: Send + Sync {
+    /// Free bytes for an unprivileged writer on the filesystem of `path`.
+    fn free_bytes(&self, path: &Path) -> Option<u64>;
+    /// One-minute load average.
+    fn load1(&self) -> Option<f32>;
+    /// CPUs this process may use.
+    fn cores(&self) -> usize;
+    /// Pressure stall numbers; cpu falls back to the load per core when PSI is missing.
+    fn psi(&self) -> Psi;
+    fn battery(&self) -> Option<Battery>;
+    /// Whether a heavy-command slot (run-heavy.sh, `orch/heavy.rs`) is held now; None when
+    /// /proc/locks cannot be read.
+    fn heavy_busy(&self) -> Option<bool>;
+}
+
+/// The real readings: `/proc` and `/sys`.
+#[derive(Debug, Clone)]
+pub struct SysProbes {
+    pub proc_root: PathBuf,
+    pub sys_root: PathBuf,
+    /// The slot lock files, from [`heavy_lock_paths`].
+    pub heavy_locks: Vec<PathBuf>,
+}
+
+impl SysProbes {
+    /// The probes of this machine; the heavy lock paths come from this process's environment.
+    pub fn new() -> SysProbes {
+        SysProbes {
+            proc_root: PathBuf::from("/proc"),
+            sys_root: PathBuf::from("/sys"),
+            heavy_locks: heavy_lock_paths(|k| std::env::var(k).ok()),
+        }
+    }
+
+    fn read(&self, rel: &str) -> Option<String> {
+        std::fs::read_to_string(self.proc_root.join(rel)).ok()
+    }
+}
+
+impl Default for SysProbes {
+    fn default() -> Self {
+        SysProbes::new()
+    }
+}
+
+impl Probes for SysProbes {
+    fn free_bytes(&self, path: &Path) -> Option<u64> {
+        crate::monitor::disk_usage(path).map(|d| d.free)
+    }
+
+    fn load1(&self) -> Option<f32> {
+        crate::monitor::parse_loadavg(&self.read("loadavg")?).map(|l| l[0])
+    }
+
+    fn cores(&self) -> usize {
+        std::thread::available_parallelism().map_or(1, |n| n.get())
+    }
+
+    fn psi(&self) -> Psi {
+        let some = |name: &str| parse_psi_some(&self.read(&format!("pressure/{name}"))?);
+        let cpu = some("cpu").or_else(|| {
+            let per_core = self.load1()? / self.cores().max(1) as f32;
+            Some((per_core * 100.0).clamp(0.0, 100.0))
+        });
+        Psi {
+            io: some("io"),
+            cpu,
+        }
+    }
+
+    fn battery(&self) -> Option<Battery> {
+        read_battery(&self.sys_root.join("class/power_supply"))
+    }
+
+    fn heavy_busy(&self) -> Option<bool> {
+        let locks = self.read("locks")?;
+        Some(self.heavy_locks.iter().any(|p| file_locked(&locks, p)))
+    }
+}
+
+/// `avg10` of the `some` line of a /proc/pressure file.
+pub fn parse_psi_some(text: &str) -> Option<f32> {
+    let line = text.lines().find(|l| l.starts_with("some "))?;
+    let v: f32 = line
+        .split_whitespace()
+        .find_map(|f| f.strip_prefix("avg10="))?
+        .parse()
+        .ok()?;
+    (v.is_finite() && v >= 0.0).then_some(v.min(100.0))
+}
+
+/// The batteries under `dir` (`/sys/class/power_supply`): discharging when any is, the lowest
+/// capacity. None without a battery.
+pub fn read_battery(dir: &Path) -> Option<Battery> {
+    let mut found: Option<Battery> = None;
+    for entry in std::fs::read_dir(dir).ok()?.flatten() {
+        let p = entry.path();
+        let read = |n: &str| std::fs::read_to_string(p.join(n)).map(|s| s.trim().to_string());
+        if read("type").ok().as_deref() != Some("Battery") {
+            continue;
+        }
+        let Some(percent) = read("capacity").ok().and_then(|c| c.parse::<u8>().ok()) else {
+            continue;
+        };
+        let discharging = read("status").ok().as_deref() == Some("Discharging");
+        let b = found.get_or_insert(Battery {
+            discharging,
+            percent,
+        });
+        b.discharging |= discharging;
+        b.percent = b.percent.min(percent);
+    }
+    found
+}
+
+/// Whether /proc/locks text holds a FLOCK on the file at `path` (m10): the device is
+/// `MAJ:MIN` in hex, matched with the inode against the file's st_dev and st_ino. A missing
+/// file is free; `->` lines (waiters) are ignored.
+pub fn file_locked(locks: &str, path: &Path) -> bool {
+    let Ok(st) = rustix::fs::lstat(path) else {
+        return false;
+    };
+    let dev = st.st_dev;
+    lock_line_matches(
+        locks,
+        rustix::fs::major(dev),
+        rustix::fs::minor(dev),
+        st.st_ino,
+    )
+}
+
+/// The parse behind [`file_locked`].
+pub fn lock_line_matches(locks: &str, major: u32, minor: u32, ino: u64) -> bool {
+    locks.lines().any(|l| {
+        let mut f = l.split_whitespace();
+        // "1:" then, for a waiter, "->".
+        if f.next().is_none() {
+            return false;
+        }
+        let Some(kind) = f.next() else { return false };
+        if kind != "FLOCK" {
+            return false;
+        }
+        // ADVISORY, WRITE|READ, pid, then MAJ:MIN:INODE.
+        let Some(id) = f.nth(3) else { return false };
+        let mut parts = id.split(':');
+        let (Some(maj), Some(min), Some(i), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return false;
+        };
+        u32::from_str_radix(maj, 16).ok() == Some(major)
+            && u32::from_str_radix(min, 16).ok() == Some(minor)
+            && i.parse::<u64>().ok() == Some(ino)
+    })
+}
+
+/// Highest slot number looked at: slots above it never exist in practice.
+pub const MAX_HEAVY_SLOTS: usize = 64;
+
+/// The slot lock files run-heavy.sh and `orch/heavy.rs` use: `AI_DEV_TEAM_LOCK`, else
+/// `$TMPDIR` (or /tmp) + `ai-dev-team-heavy.lock`, and `<lock>.N` above slot 1. Every possible
+/// slot is listed (the configured count needs `nproc` or git); a file that does not exist is a
+/// free slot.
+pub fn heavy_lock_paths(env: impl Fn(&str) -> Option<String>) -> Vec<PathBuf> {
+    let set = |k: &str| env(k).filter(|v| !v.is_empty());
+    let lock = set("AI_DEV_TEAM_LOCK")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(set("TMPDIR").unwrap_or_else(|| "/tmp".into())).join(HEAVY_LOCK_NAME)
+        });
+    (1..=MAX_HEAVY_SLOTS)
+        .map(|n| {
+            if n == 1 {
+                lock.clone()
+            } else {
+                let mut s = lock.clone().into_os_string();
+                s.push(format!(".{n}"));
+                PathBuf::from(s)
+            }
+        })
+        .collect()
+}
+
+/// run-heavy.sh's lock file name (orch/heavy.rs `LOCK_NAME`; a test keeps them equal).
+pub const HEAVY_LOCK_NAME: &str = "ai-dev-team-heavy.lock";
+
+/// How long [`Probes::psi`] readings are reused by the throttle.
+pub const PSI_EVERY: Duration = Duration::from_millis(250);

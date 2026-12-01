@@ -1641,7 +1641,15 @@ mod qc_s8a {
             "a server session touched local state:\n{}",
             ours.join("\n")
         );
-        subs.retain(|s| !s.is_empty() && s != "team" && s != "ai-away" && !s.starts_with(".tmp"));
+        // `cleanup` is the local janitor's own folder: the window is local and its janitor serves
+        // local roots only (D153), so its folder is expected here.
+        subs.retain(|s| {
+            !s.is_empty()
+                && s != "team"
+                && s != "ai-away"
+                && s != "cleanup"
+                && !s.starts_with(".tmp")
+        });
         assert!(
             subs.is_empty(),
             "unexpected state subfolders in the SSH window: {subs:?}"
