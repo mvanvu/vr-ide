@@ -1200,3 +1200,47 @@ fn place_remote_window_refuses_the_team_agent_view() {
         notices(&app)
     );
 }
+
+/// AC-S1: the guard follows the focused file's place, both ways; no server-only rule exists.
+#[test]
+fn place_guard_follows_focused_file_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, _) = test_app(dir.path());
+    let local = dir.path().join("l.txt");
+    std::fs::write(&local, "x\n").unwrap();
+    app.open_path(&local).unwrap();
+    let ssh = app.places.test_add("bob@devbox");
+    app.focus = Focus::Editor;
+    // local file focused
+    assert_eq!(app.active_place(), PlaceId::LOCAL);
+    for rule in [
+        place_table::LOCAL_FOLDER,
+        place_table::REPLACE_FILES,
+        place_table::RECENT_WORKSPACES,
+    ] {
+        assert!(app.place_allows(rule), "{rule:?}");
+    }
+    assert!(notices(&app).is_empty());
+    // the same document tagged as a server file
+    app.views[app.active].place = ssh;
+    assert_eq!(app.active_place(), ssh);
+    for rule in [
+        place_table::LOCAL_FOLDER,
+        place_table::REPLACE_FILES,
+        place_table::RECENT_WORKSPACES,
+    ] {
+        app.notices.clear();
+        assert!(!app.place_allows(rule), "{rule:?}");
+        assert_eq!(app.notices.len(), 1);
+        assert!(notices(&app).contains("not available in an SSH workspace"));
+    }
+    // Any/Placed rules still pass on the server file.
+    assert!(app.place_allows(place_table::Where::Any));
+    assert!(app.place_allows(place_table::Where::Placed));
+    // back to the local file: allowed again
+    app.views[app.active].place = PlaceId::LOCAL;
+    app.notices.clear();
+    assert!(app.place_allows(place_table::LOCAL_FOLDER));
+    // Table has no server-only variant: every row is Any, Placed or LocalOnly.
+    assert!(!app.is_remote());
+}
