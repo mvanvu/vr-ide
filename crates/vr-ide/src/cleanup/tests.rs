@@ -840,11 +840,20 @@ fn a_child_past_the_deadline_gets_term_then_kill_and_is_reaped_within_3_s() {
         .trim()
         .parse()
         .unwrap();
-    let st = proc_stat(&format!("/proc/{pid}/stat"));
-    assert!(
-        st.is_none_or(|s| stat_field(&s, 3).as_deref() == Some("Z")),
-        "the child is gone"
-    );
+    // The leader's exit queues a SIGKILL for the rest of its group; the signal is delivered, not
+    // yet acted on, when `run` returns, so a loaded machine can still show the shell running
+    // for a moment. It must be gone (or a zombie) soon, within a hang-detector deadline.
+    let end = Instant::now() + Duration::from_secs(10);
+    let gone = |st: &Option<String>| {
+        st.as_ref()
+            .is_none_or(|s| stat_field(s, 3).as_deref() == Some("Z"))
+    };
+    let mut st = proc_stat(&format!("/proc/{pid}/stat"));
+    while !gone(&st) && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(10));
+        st = proc_stat(&format!("/proc/{pid}/stat"));
+    }
+    assert!(gone(&st), "the child is gone: {st:?}");
     assert!(dog.tracked().is_empty());
 }
 
