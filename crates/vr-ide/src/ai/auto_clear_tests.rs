@@ -878,6 +878,70 @@ fn an_ended_run_loses_its_handoff_file() {
     assert!(e.app.ai.auto_clear.path_for(pid).is_none());
 }
 
+/// QC S8b (task 2): a LIVE SSH place, a hand-off file and a notice-free state folder: nothing is
+/// read, taken or written by auto-clear for the server session.
+#[test]
+fn s8b_auto_clear_never_hands_off_a_live_ssh_session() {
+    let mut e = Env::new();
+    let i = e.open();
+    let path = e.handoff(i);
+    let server = e.app.places.test_add("bob@devbox");
+    let _guards = e.app.places.test_set_live(server);
+    e.app.ai.sessions[i].tab.set_place(server);
+    std::fs::write(&path, "Resume the task").unwrap();
+    for _ in 0..5 {
+        e.idle();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(e.log().is_empty(), "nothing typed: {:?}", e.log());
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "Resume the task",
+        "the local hand-off file is untouched"
+    );
+}
+
+/// S8b, USER-13: auto-clear follows the session's own place. A session of an SSH workspace
+/// beside this local window is never looked at (not even its hand-off path), typed into or
+/// cleared, and the command refuses it with one notice; the same session back on this machine is
+/// cleared as usual.
+#[test]
+fn auto_clear_follows_the_session_place() {
+    let mut e = Env::new();
+    let i = e.open();
+    let serial = e.app.ai.sessions[i].serial;
+    let path = e.handoff(i);
+    let server = e.app.places.test_add("bob@devbox");
+    e.app.ai.sessions[i].tab.set_place(server);
+    assert!(!e.app.is_remote(), "the window itself stays local");
+    std::fs::write(&path, "Resume the task").unwrap();
+    for _ in 0..3 {
+        e.idle();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(e.log().is_empty(), "nothing typed: {:?}", e.log());
+    assert!(path.exists(), "the hand-off is left alone");
+    assert!(
+        !e.app.ai.auto_clear.tabs.contains_key(&serial),
+        "the session is not looked at"
+    );
+    e.t = Instant::now();
+    e.app.run_command("ai.clear_context", CmdArgs::None);
+    let who = who(&e.app.ai.sessions[i]);
+    let refused = e.app.tf("auto_clear.cmd_remote", &[("who", &who)]);
+    assert!(e.notices().contains(&refused), "{:?}", e.notices());
+    assert!(!e.app.ai.auto_clear.clearing(serial));
+    assert!(e.log().is_empty(), "nothing typed: {:?}", e.log());
+    // Back on this machine: the hand-off is taken and the clear runs.
+    e.app.ai.sessions[i]
+        .tab
+        .set_place(crate::places::PlaceId::LOCAL);
+    e.idle_until("the hand-off is taken", |_| {
+        path.symlink_metadata().is_err()
+    });
+    e.finish_clear(i, "Resume the task");
+}
+
 /// In a remote window nothing is cleared and the command is refused by the place table.
 #[test]
 fn a_remote_window_is_refused() {
