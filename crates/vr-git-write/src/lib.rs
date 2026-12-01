@@ -2,8 +2,10 @@
 //!
 //! The only API that changes a repo: a fixed set of verbs, each building its own argv from
 //! validated values. There is no way to pass git options, `-c` config or environment from a
-//! caller, and nothing here pushes, resets or adds everything. Hooks run as configured, except
-//! for the state folder move ([`GitWriter::move_dir`], D138), whose commit renames blobs HEAD
+//! caller, and nothing here resets a project repo or adds everything. The one push is
+//! [`WorkClone::plugin_push`] (D118-3): the ai-dev-team work clone's branch to the configured
+//! plugin URL, never forced; it and the clone's `reset --keep` touch only that clone. Hooks
+//! run as configured, except for the state folder move ([`GitWriter::move_dir`], D138), whose commit renames blobs HEAD
 //! already has and is built with plumbing that runs none. vr-git stays the read-only side and
 //! does not depend on this crate.
 //!
@@ -23,6 +25,7 @@ mod cmd;
 mod plugin;
 mod sign;
 mod validate;
+mod work;
 
 use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
@@ -30,6 +33,7 @@ use std::path::{Component, Path, PathBuf};
 pub use cmd::Options;
 pub use plugin::{Fetched, PluginRepo, PluginUrl, TreeEntry};
 pub use validate::{Branch, MainBranch, Oid};
+pub use work::{RULES_BRANCH_PREFIX, WorkClone, WorkStatus};
 
 use cmd::{Output, Runner};
 
