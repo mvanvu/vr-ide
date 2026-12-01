@@ -181,6 +181,10 @@ const LOCAL_STATE: &[&str] = &[
     "cleanup/procscan.rs",
     "cleanup/registry.rs",
     "cleanup/throttle.rs",
+    // DC3: the category layer resolves tool programs on PATH (metadata, canonicalize) and runs
+    // them through `prio`; docker checks its local socket. Reached only from a cleanup pass.
+    "cleanup/cat/mod.rs",
+    "cleanup/cat/docker.rs",
 ];
 
 /// A line whose `//` comment (never a string literal), or the comment block right above it,
