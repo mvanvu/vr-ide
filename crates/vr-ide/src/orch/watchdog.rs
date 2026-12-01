@@ -522,6 +522,10 @@ pub(crate) mod tests {
     #[test]
     fn stall_tick_kills_only_the_silent_child_and_leaves_others() {
         let dog = Watchdog::new();
+        // The tick clock is the test's own: `before` is no later than any child's start (a
+        // tick at it sees no silence at all, however long the spawns take under load) and
+        // `t0` no earlier than any (so `later` is 150 ms past every child's last output).
+        let before = Instant::now();
         let silent = dog
             .spawn(&mut sh("exec sleep 30"), opts(Some(100), 100))
             .unwrap();
@@ -530,7 +534,7 @@ pub(crate) mod tests {
             .unwrap();
         let mut unrelated = Command::new("sleep").arg("30").spawn().unwrap();
         let t0 = Instant::now();
-        assert!(dog.tick(t0).is_empty());
+        assert!(dog.tick(before).is_empty());
         let later = t0 + Duration::from_millis(150);
         assert_eq!(dog.tick(later), vec![silent.pid()]);
         assert!(silent.tracker().is_stalled());
