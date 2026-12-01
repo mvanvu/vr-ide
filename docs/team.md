@@ -76,8 +76,10 @@ How it is pulled:
   next download. Snapshots of earlier commits stay on disk, and a commit a team run pinned stays
   usable. Until the new clone exists no snapshot is handed out, not even an old one: a new
   session waits up to 20 seconds for it and, if it fails, starts without the plugin (a team start
-  says ai-dev-team is not available). A damaged clone behaves the same until it is downloaded
-  again.
+  says ai-dev-team is not available).
+- A clone with damaged objects is downloaded again at the next due fetch. Meanwhile sessions keep
+  the verified snapshot they have; a snapshot that would have to be written from the damaged clone
+  is not handed out.
 - Your own git configuration (URL rewrites, credential helpers, hooks) is not used for these
   downloads.
 
@@ -125,8 +127,8 @@ snapshot:
 
 ## Offline
 
-A missing network never blocks a session while the clone matches the settings and is intact (a
-changed `team.plugin_repo` or `team.plugin_branch`, or a damaged clone, is the exception: see
+A missing network never blocks a session while the clone matches the settings (a changed
+`team.plugin_repo` or `team.plugin_branch` is the exception: see
 [Getting the plugin](#getting-the-plugin)):
 
 - When a fetch fails (offline, timeout, a refused or rewritten branch), sessions keep using the
