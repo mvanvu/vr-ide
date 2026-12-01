@@ -297,6 +297,8 @@ pub struct App {
     pub remote_ui: crate::remote::RemoteUi,
     /// The team orchestrator (P2-0): started by the event loop tick, stopped on drop.
     pub orch: crate::orch::runtime::Runtime,
+    /// Disk cleanup engine (02_plan-cleanup.md): the team janitor and the registry entry.
+    pub cleanup: crate::cleanup::Cleanup,
 }
 
 /// What the welcome screen shows of one root besides its name.
@@ -417,6 +419,7 @@ impl App {
             places: Default::default(),
             remote_ui: Default::default(),
             orch: Default::default(),
+            cleanup: Default::default(),
         }
     }
 
