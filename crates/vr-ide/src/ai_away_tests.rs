@@ -672,9 +672,22 @@ fn two_windows_share_the_count_and_never_undo_a_toggle() {
     assert!(away::is_on(&mut b));
     away::add_denied(&mut a, 1);
     away::add_denied(&mut b, 2);
+    // A write that finds the lock busy (a process forked by a parallel test holds a copy of
+    // it for an instant) waits for a later tick: tick until the file has both counts.
+    let deadline = Instant::now() + WAIT;
+    while away::read_state(&state_file(&a)) != Some((true, 3)) && Instant::now() < deadline {
+        pass(&mut a, Instant::now());
+        pass(&mut b, Instant::now());
+        std::thread::sleep(ms(5));
+    }
     assert_eq!(away::read_state(&state_file(&a)), Some((true, 3)));
     // A turns it off: the summary counts both windows.
     away::set(&mut a, false);
+    let deadline = Instant::now() + WAIT;
+    while away::read_state(&state_file(&a)).is_some_and(|(on, _)| on) && Instant::now() < deadline {
+        pass(&mut a, Instant::now());
+        std::thread::sleep(ms(5));
+    }
     assert!(
         notices(&a)
             .iter()
@@ -687,7 +700,8 @@ fn two_windows_share_the_count_and_never_undo_a_toggle() {
     away::add_denied(&mut b, 1);
     let (on, _) = away::read_state(&state_file(&a)).unwrap();
     assert!(!on, "a refusal never writes `on`");
-    pass(&mut b, Instant::now());
+    // B's next file sync (B already ticked above, within the sync gap).
+    pass(&mut b, Instant::now() + away::SYNC_GAP * 2);
     assert!(!b.away.on, "B follows the file");
 }
 
@@ -705,7 +719,11 @@ fn a_refusal_never_writes_on_and_a_busy_lock_waits_for_a_later_tick() {
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "{not json");
     assert!(app.away.on);
     away::write_state(&file, true, 5).unwrap();
-    pass(&mut app, Instant::now());
+    let deadline = Instant::now() + WAIT;
+    while away::read_state(&file) != Some((true, 7)) && Instant::now() < deadline {
+        pass(&mut app, Instant::now());
+        std::thread::sleep(ms(5));
+    }
     assert_eq!(away::read_state(&file), Some((true, 7)));
 
     let lock = std::fs::OpenOptions::new()
@@ -725,9 +743,51 @@ fn a_refusal_never_writes_on_and_a_busy_lock_waits_for_a_later_tick() {
     pass(&mut app, Instant::now());
     assert!(!app.away.on, "its own toggle wins until it is written");
     drop(lock);
-    pass(&mut app, Instant::now());
+    // The write may meet a lock another test's forked child still holds for an instant.
+    let deadline = Instant::now() + WAIT;
+    while away::read_state(&file) != Some((false, 7)) && Instant::now() < deadline {
+        pass(&mut app, Instant::now());
+        std::thread::sleep(ms(5));
+    }
     assert_eq!(away::read_state(&file), Some((false, 7)));
     assert!(!app.away.on);
+}
+
+/// The off notice counts every window even when the lock is busy and the toggle waits: the
+/// count is read from the file without the lock, plus what this window still owes.
+#[test]
+fn the_off_summary_counts_the_file_when_the_lock_is_busy() {
+    let (d, mut a) = away_app();
+    let (mut b, _) = crate::app_tests::test_app(d.path());
+    b.ai.state_dir = a.ai.state_dir.clone();
+    away::set(&mut a, true);
+    away::add_denied(&mut a, 1);
+    assert!(away::is_on(&mut b));
+    away::add_denied(&mut b, 2);
+    let file = state_file(&a);
+    // A write that finds the lock busy waits for a later tick: tick until both counts are in.
+    let deadline = Instant::now() + WAIT;
+    while away::read_state(&file) != Some((true, 3)) && Instant::now() < deadline {
+        pass(&mut a, Instant::now());
+        pass(&mut b, Instant::now());
+        std::thread::sleep(ms(5));
+    }
+    assert_eq!(away::read_state(&file), Some((true, 3)));
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(file.with_file_name("ai-away.lock"))
+        .unwrap();
+    rustix::fs::flock(&lock, rustix::fs::FlockOperation::LockExclusive).unwrap();
+    away::set(&mut a, false);
+    assert!(
+        notices(&a)
+            .iter()
+            .any(|n| n == "Away mode off: 3 prompts were refused while you were away"),
+        "{:?}",
+        notices(&a)
+    );
+    drop(lock);
 }
 
 /// A state write that fails is retried every tick but said at most once per ten minutes.
