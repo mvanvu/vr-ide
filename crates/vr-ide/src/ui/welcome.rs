@@ -66,11 +66,6 @@ fn ai_session_action(app: &App) -> Action {
 /// The action list shown without a folder, one button per row in this order. Rows suit any
 /// width (40 columns too); the layout below keeps room for three of them at 80x24 and 40x12.
 fn actions(app: &App) -> Vec<Action> {
-    // A remote window opens no local folder and has nothing to connect to (SEC-R8): its
-    // Add workspace button would raise the local picker, so neither entry is drawn or hit.
-    if app.is_remote() {
-        return vec![ai_session_action(app)];
-    }
     vec![
         Action {
             face: add_workspace_face(app),

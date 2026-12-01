@@ -2175,35 +2175,6 @@ fn a_window_without_a_state_folder_or_roots_writes_nothing() {
     assert!(!state.join(DIR).exists());
 }
 
-#[test]
-fn a_remote_window_tick_does_nothing() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().join("proj");
-    std::fs::create_dir_all(&root).unwrap();
-    let state = state_in(dir.path());
-    let (mut app, probes, _) = tick_app(&root, &state);
-    let install = tempfile::tempdir().unwrap();
-    let (remote, _server) = vr_remote::testkit::remote(install.path());
-    let fs: Arc<dyn vr_fs::WorkspaceFs> =
-        Arc::new(crate::place_tests::ServerFs(vr_fs::LocalFs::new()));
-    app.become_remote(crate::place::RemotePlace::new(remote, fs))
-        .expect("a local window turns remote");
-    assert!(app.is_remote());
-    let t0 = Instant::now();
-    app.input_count += 1;
-    for later in [0, 31, 3600] {
-        assert!(!tick(&mut app, t0 + Duration::from_secs(later)));
-    }
-    assert!(!app.cleanup.busy(), "no janitor pass");
-    assert!(app.cleanup.registry_job.is_none(), "no registry entry");
-    assert_eq!(
-        app.cleanup.seen_input, 0,
-        "the input count is not even copied"
-    );
-    assert!(probes.calls.lock().unwrap().is_empty(), "no probe read");
-    assert!(!state.join(DIR).exists(), "no file written");
-}
-
 // ---- QC DC1 (adopted) ------------------------------------------------------------------------
 
 fn listed_entry(path: &Path, dev: u64, ino: u64, restore: Option<&str>) -> TrashEntry {

@@ -415,7 +415,7 @@ fn remote_connect_opens_a_visible_login_and_a_cancelled_login_leaves_the_window_
         vec!["SSH bob@h:2222: login cancelled or failed; the window is unchanged".to_string()]
     );
     wait_for(|| fake.closes.load(Ordering::Relaxed) == 1);
-    assert!(!app.is_remote());
+    assert!(app.places.all().is_empty(), "no SSH place");
     assert_eq!(app.workspace.roots(), &roots_before[..]);
     assert!(
         fake.connects.lock().unwrap().is_empty(),

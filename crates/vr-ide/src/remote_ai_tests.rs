@@ -27,7 +27,6 @@ use crate::app_tests::test_app;
 use crate::commands::terminal::TermTab;
 use crate::folder_picker::PickFor;
 use crate::i18n::Lang;
-use crate::place::RemotePlace;
 use crate::places::{Live, PlaceId, SshState, SshWorkspace};
 use crate::slash_tests::notices;
 use vr_fs::PlaceFs;
@@ -97,11 +96,14 @@ fn remote_ai_app_after(root: &Path, before: impl FnOnce(&mut App)) -> (App, Serv
     let install = tempfile::tempdir().unwrap();
     let (remote, handle) = testkit::remote(install.path());
     let fs = RemoteFs::new(remote.clone());
-    let place = RemotePlace::new(remote.clone(), Arc::new(fs.clone()))
-        .with_target(TARGET)
-        .with_server(fs.clone());
-    app.become_remote(place)
-        .expect("a local window turns remote");
+    // The folders `before` left in LOCAL become the SSH place's (the testkit server serves this
+    // machine's paths); LOCAL keeps none.
+    let roots = std::mem::replace(&mut app.workspace, crate::workspace::Workspace::empty()).paths();
+    app.roots_changed();
+    for r in &roots {
+        fs.open_root(r).expect("the helper opens the folder");
+    }
+    crate::app_tests::ssh_place(&mut app, TARGET, remote.clone(), fs.clone(), roots);
     (
         app,
         Server {
@@ -198,10 +200,22 @@ fn count(app: &App, text: &str) -> usize {
     app.notices.iter().filter(|n| n.text.contains(text)).count()
 }
 
-/// The server lookup of the old remote window's place answers `l` (never asked).
+/// The SSH place of [`remote_ai_app`] (the first one of the window).
+fn server_place(app: &App) -> PlaceId {
+    app.places.all().first().expect("an SSH place").id()
+}
+
+/// A fake session of the SSH place of [`remote_ai_app`].
+fn fake_server_session(app: &mut App, root: &Path, status: TermStatus) {
+    let place = server_place(app);
+    fake_session(app, root, status);
+    let i = app.ai.sessions.len() - 1;
+    app.ai.sessions[i].tab.set_place(place);
+}
+
+/// The server lookup of the SSH place answers `l` (never asked).
 fn fix(app: &mut App, l: rai::Lookup) {
-    let place = app.window_place();
-    assert!(!place.is_local(), "a remote window");
+    let place = server_place(app);
     app.ai.remote_tools.insert(place, l);
 }
 
@@ -304,17 +318,34 @@ fn remote_ai_slash_ai_names_tools_the_server_cannot_run() {
     assert!(app.ai.sessions.is_empty());
 }
 
-/// The completion of `/ai claude @` lists no local account in a remote window.
+/// The completion of `/ai claude @` lists no local account while an SSH place is active (D36
+/// Q4); with LOCAL active it does. S10a2: the window's own welcome panel (LOCAL's) may still
+/// name LOCAL's accounts, so the completion rows are what is checked.
 #[test]
 fn remote_ai_completion_offers_no_local_account() {
     let (_d, root) = project();
     let (mut app, _s) = remote_ai_app(&root);
     let state = local_accounts();
     app.ai.state_dir = Some(state.path().to_path_buf());
+    // The argument rows show only after Tab; before it the window lists the command row.
     crate::slash_tests::slash(&mut app, "/ai claude @");
-    let text = crate::terminal_tests::frame_text(&crate::terminal_tests::draw(&mut app, 120, 40));
-    assert!(!text.contains("@work"), "{text}");
-    assert!(!text.contains("@alt"), "{text}");
+    press(&mut app, KeyCode::Tab);
+    let rows = crate::slash_tests::titles(&app);
+    assert!(
+        !rows
+            .iter()
+            .any(|t| t.contains("@work") || t.contains("@alt")),
+        "{rows:?}"
+    );
+    assert_eq!(crate::slash_tests::input(&app), "/ai claude @");
+    press(&mut app, KeyCode::Esc);
+    app.places.last = PlaceId::LOCAL;
+    assert!(app.active_place().is_local());
+    crate::slash_tests::slash(&mut app, "/ai claude @");
+    press(&mut app, KeyCode::Tab);
+    press(&mut app, KeyCode::Tab);
+    let rows = crate::slash_tests::titles(&app);
+    assert_eq!(rows, ["@alt", "@work"], "LOCAL offers them");
 }
 
 // ---- SEC-R19: nothing local crosses the wire -------------------------------------------------
@@ -366,7 +397,7 @@ fn remote_ai_request_carries_no_local_env_account_or_path() {
 fn remote_ai_changes_click_is_refused() {
     let (_d, root) = project();
     let (mut app, _s) = remote_ai_app(&root);
-    fake_session(&mut app, &root, TermStatus::Running);
+    fake_server_session(&mut app, &root, TermStatus::Running);
     crate::ai::bar_action(&mut app, BarHit::Changes);
     assert!(app.ai.list.is_none(), "no change list opens");
     assert!(
@@ -384,7 +415,7 @@ fn remote_ai_tab_menu_says_accounts_are_not_available() {
     let (mut app, _s) = remote_ai_app(&root);
     let state = local_accounts();
     app.ai.state_dir = Some(state.path().to_path_buf());
-    fake_session(&mut app, &root, TermStatus::Running);
+    fake_server_session(&mut app, &root, TermStatus::Running);
     crate::ai::tab_menu::open(&mut app, 0, (2, 1));
     let menu = app.ai.menu.as_ref().expect("the menu");
     use crate::ai::tab_menu::Row as M;
@@ -413,7 +444,7 @@ fn remote_ai_tab_menu_says_accounts_are_not_available() {
 fn remote_ai_lost_session_says_so_and_enter_waits_for_the_link() {
     let (_d, root) = project();
     let (mut app, s) = remote_ai_app(&root);
-    fake_session(&mut app, &root, TermStatus::ConnectionLost);
+    fake_server_session(&mut app, &root, TermStatus::ConnectionLost);
     let lines = crate::ui::ai_view::exited_lines(&app, &app.ai.sessions[0], 200).join(" ");
     assert!(
         lines.contains("[ended: connection lost] — Enter to restart (claude --base --continue)"),
@@ -433,13 +464,12 @@ fn remote_ai_lost_session_says_so_and_enter_waits_for_the_link() {
 
 // ---- AC-T11 (P4-2a): no ai-dev-team snapshot for a session on a server -----------------------
 
-/// AC-T11 in the old remote window (kept until S10a removes that window, B5; the place model
-/// is `remote_ai_sessions_get_no_plugin_dir`): a window on a server has no plugin source even
-/// when the local one had one, so no claude start there waits for a snapshot or gets
-/// `--plugin-dir`: Enter on an exited server claude tab goes straight to the server's restart.
-/// (The local start's refusal of a non-LOCAL place is a second guard no remote path reaches.)
+/// AC-T11 with an SSH place active (the per-session model is
+/// `remote_ai_sessions_get_no_plugin_dir`): Enter on an exited server claude tab goes straight
+/// to the server's restart, with no snapshot check, and Start Team there is refused with the
+/// translated place notice, also without one.
 #[test]
-fn remote_ai_old_window_sessions_get_no_plugin_dir() {
+fn remote_ai_ssh_place_sessions_get_no_plugin_dir() {
     let (_d, root) = project();
     let local = tempfile::tempdir().unwrap();
     let state = local.path().canonicalize().unwrap().join("state");
@@ -451,13 +481,7 @@ fn remote_ai_old_window_sessions_get_no_plugin_dir() {
         crate::ai::plugin_fixture::install(app, &state);
         assert!(crate::ai::team_start::needs_check(app, "claude", false));
     });
-    assert!(crate::ai::team_start::plugin_source(&mut app).is_none());
-    for team in [false, true] {
-        assert!(!crate::ai::team_start::needs_check(
-            &mut app, "claude", team
-        ));
-    }
-    fake_session(&mut app, &root, TermStatus::ConnectionLost);
+    fake_server_session(&mut app, &root, TermStatus::ConnectionLost);
     s.handle.kill();
     wait_until("the link down", || s.remote.state() != LinkState::Connected);
     press(&mut app, KeyCode::Enter);
@@ -488,44 +512,6 @@ fn remote_ai_old_window_sessions_get_no_plugin_dir() {
     assert!(!state.join("team").exists());
 }
 
-/// D118-6 on a server: no local account's ai-dev-team installs are read for a session there,
-/// even when asked with a snapshot kind and an unusable local file (no `enabledPlugins`, no
-/// notice).
-#[test]
-fn remote_ai_sessions_scan_no_local_plugin_installs() {
-    let (_d, root) = project();
-    let local = tempfile::tempdir().unwrap();
-    let config = local.path().canonicalize().unwrap().join(".claude");
-    std::fs::create_dir_all(config.join("projects")).unwrap();
-    std::fs::create_dir_all(config.join("plugins")).unwrap();
-    std::fs::write(config.join("plugins/installed_plugins.json"), "not json").unwrap();
-    let (mut app, _s) = remote_ai_app_after(&root, |app| {
-        app.ai
-            .history_dirs
-            .insert("claude".into(), config.join("projects"));
-        assert_eq!(
-            crate::ai::plugin_installs::config_dir(app, None).as_deref(),
-            Some(config.as_path())
-        );
-    });
-    let claude = vr_config::AiTool {
-        name: "claude".into(),
-        command: "claude".into(),
-        args: vec![],
-        continue_args: vec![],
-        resume_args: vec![],
-    };
-    let snap = local.path().join("snap");
-    let kind = crate::ai::spawn::Kind::Plugin { plugin_dir: &snap };
-    app.notices.clear();
-    assert!(crate::ai::plugin_installs::for_session(&mut app, &claude, None, kind).is_empty());
-    assert!(
-        !notices(&app).contains("could not be checked"),
-        "{}",
-        notices(&app)
-    );
-}
-
 /// P4-6, D131: a session of an SSH workspace gets no workspace grant (no `--add-dir`, allows,
 /// hook or roots file), with the setting on and a local state folder there; a root change in
 /// that window writes no roots file either.
@@ -542,10 +528,11 @@ fn remote_ai_sessions_get_no_workspace_grant() {
         // The product default (test_app turns it off for the older tests).
         app.settings.ai_edit_all_workspaces = true;
     });
-    let claude = tools().into_iter().find(|t| t.name == "claude").unwrap();
-    assert_eq!(crate::ai::roots::for_session(&app, &claude), None);
+    // S10a2: the window is LOCAL's, so `roots::for_session` answers for LOCAL starts only;
+    // an SSH place's session never asks it (`ai::start_program` refuses the place, the server
+    // start is `ai::remote::spawn`). The server folders are never LOCAL's roots.
     assert!(crate::ai::roots::local_roots(&app).is_empty());
-    fake_session(&mut app, &root, TermStatus::Running);
+    fake_server_session(&mut app, &root, TermStatus::Running);
     app.notices.clear();
     crate::ai::roots::sync(&mut app);
     assert!(app.notices.is_empty());
@@ -590,7 +577,8 @@ fn remote_ai_add_folder_opens_the_server_picker() {
         *why,
         PickFor::AiAddFolder {
             tool: "claude".into(),
-            account: None
+            account: None,
+            place: server_place(&app),
         }
     );
     assert_eq!(picker.title(), "Add Folder on devbox");
@@ -732,6 +720,74 @@ fn remote_ai_server_session_reads_no_local_account_state() {
     );
 }
 
+/// D159, SEC-R19: a window whose only session is an SSH place's never reads the local away
+/// state file; the first LOCAL session makes the next pass read it.
+#[test]
+fn remote_ai_away_check_skips_the_state_file_without_a_local_session() {
+    let (_d, root) = project();
+    let (mut app, _s) = remote_ai_app(&root);
+    let state = tempfile::tempdir().unwrap();
+    app.ai.state_dir = Some(state.path().to_path_buf());
+    let file = state.path().join(crate::ai::away::STATE_FILE);
+    crate::ai::away::write_state(&file, true, 0).unwrap();
+    // Ended sessions: the away fallback reads no screen of these fake tabs.
+    fake_server_session(&mut app, &root, TermStatus::Exited(0));
+    crate::ai::away::tick(&mut app, Instant::now());
+    assert!(!app.away.on, "an SSH-only window read the file");
+    fake_session(&mut app, &root, TermStatus::Exited(0));
+    crate::ai::away::tick(&mut app, Instant::now());
+    assert!(app.away.on, "a LOCAL session reads the away state");
+}
+
+/// D160, SEC-R19: away mode toggled in a window that holds an SSH place and no LOCAL session
+/// lives in its memory only: nothing under the local state folder is written.
+#[test]
+fn remote_ai_away_toggle_writes_no_state_file_without_a_local_session() {
+    let (_d, root) = project();
+    let (mut app, _s) = remote_ai_app(&root);
+    let state = tempfile::tempdir().unwrap();
+    app.ai.state_dir = Some(state.path().to_path_buf());
+    app.run_command("ai.away", crate::commands::CmdArgs::None);
+    assert!(app.away.on, "the toggle holds in this window");
+    let left: Vec<_> = std::fs::read_dir(state.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert!(left.is_empty(), "an SSH-only window wrote {left:?}");
+}
+
+/// D160: the plugin's start cleanup and prefetch wait while the window holds an SSH place and
+/// no LOCAL session (no local state work); the first pass with a LOCAL session runs both.
+#[test]
+fn remote_ai_plugin_tick_waits_for_a_local_session() {
+    let (_d, root) = project();
+    let (mut app, _s) = remote_ai_app(&root);
+    let state = tempfile::tempdir().unwrap();
+    app.ai.state_dir = Some(state.path().to_path_buf());
+    crate::ai::plugin_fixture::install(&mut app, state.path());
+    app.ai.plugin.started = false;
+    fake_server_session(&mut app, &root, TermStatus::Exited(0));
+    crate::ai::team_start::poll(&mut app);
+    assert!(
+        !app.ai.plugin.started,
+        "an SSH-only window ran the start cleanup"
+    );
+    assert!(
+        app.ai.plugin.next_prefetch.is_none(),
+        "an SSH-only window prefetched the plugin"
+    );
+    fake_session(&mut app, &root, TermStatus::Exited(0));
+    crate::ai::team_start::poll(&mut app);
+    assert!(
+        app.ai.plugin.started,
+        "a LOCAL session runs the start cleanup"
+    );
+    assert!(
+        app.ai.plugin.next_prefetch.is_some(),
+        "a LOCAL session prefetches the plugin"
+    );
+}
+
 /// AC-R10, AC-R15: the agent runs on the server and restarts with its continue arguments after
 /// the link dropped and came back.
 #[test]
@@ -802,10 +858,8 @@ fn remote_ai_child_server_session_flow() {
         crate::terminal_tests::draw(&mut app, 120, 40);
         std::thread::sleep(Duration::from_millis(50));
     }
-    // The welcome screen (its accounts block) with the panel hidden.
-    crate::ai::hide(&mut app);
-    let text = crate::terminal_tests::frame_text(&crate::terminal_tests::draw(&mut app, 120, 40));
-    assert!(!text.contains("claude@work"), "{text}");
+    // S10a2: the welcome screen and its accounts block are LOCAL's (the window is always
+    // local, D151), so they are no part of the SSH place's flow and are not drawn here.
     crate::ai::shutdown(&mut app);
     println!("R25-CHILD-OK");
 }
@@ -909,9 +963,7 @@ fn remote_ai_session_file_keeps_no_server_session() {
     let (_d, root) = project();
     let (mut app, _s) = remote_ai_app(&root);
     fake_session(&mut app, &root, TermStatus::Running);
-    fake_session(&mut app, Path::new("/srv/u/proj"), TermStatus::Running);
-    let server = app.window_place();
-    app.ai.sessions[1].tab.set_place(server);
+    fake_server_session(&mut app, Path::new("/srv/u/proj"), TermStatus::Running);
     let section = crate::ai::restore::capture(&app);
     let folders: Vec<PathBuf> = section.sessions.iter().map(|s| s.folder.clone()).collect();
     assert_eq!(
@@ -937,9 +989,8 @@ fn remote_ai_status_uses_the_server_home_and_hides_local_paths() {
             i.home = PathBuf::from("/srv/u")
         });
     let fs = RemoteFs::new(remote.clone());
-    app.become_remote(RemotePlace::new(remote, Arc::new(fs)).with_target(TARGET))
-        .unwrap();
-    fake_session(
+    crate::app_tests::ssh_place(&mut app, TARGET, remote, fs, Vec::new());
+    fake_server_session(
         &mut app,
         Path::new("/srv/u/proj"),
         TermStatus::ConnectionLost,
@@ -992,7 +1043,6 @@ fn local_ai_app_with_place(local: &Path, folders: &[&Path]) -> (App, Server, Pla
         ws.ws.add_checked(f.to_path_buf()).unwrap();
     }
     app.places.insert(ws).unwrap();
-    assert!(!app.is_remote(), "the window itself stays local");
     let s = Server {
         install,
         handle,

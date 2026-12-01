@@ -46,15 +46,18 @@ pub const DEFAULT_TITLE: &str = "Open Folder";
 pub enum PickFor {
     /// Welcome "Add workspace": the folder opens as the workspace (`/ws open` rules).
     OpenWorkspace,
-    /// The AI picker's `+ Add folder…` (AC-8): the folder is added (`/ws add` rules), then a
-    /// New session of `tool` on `account` starts there.
+    /// The AI picker's `+ Add folder…` (AC-8): the folder is added to `place` (`/ws add`
+    /// rules), then a New session of `tool` on `account` starts there.
     AiAddFolder {
         tool: String,
         account: Option<String>,
+        place: vr_core::place::PlaceId,
     },
-    /// Add Folder in a remote window (R28e): the server folder picked is added with the
-    /// `/ws add` rules, the D31 question included.
-    AddFolder,
+    /// Add Folder on SSH place `.0` (R28e): the server folder picked is added to that place's
+    /// section, checked by its helper.
+    AddFolder(vr_core::place::PlaceId),
+    /// Open on SSH place `.0`: the server folder picked becomes that place's only folder.
+    OpenServerFolder(vr_core::place::PlaceId),
     /// The SSH connect (R28, AC-R5): a folder of the server, read through the helper; picking
     /// opens it as the window's remote workspace, Esc ends the connect.
     RemoteConnect,

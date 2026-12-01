@@ -76,11 +76,7 @@ fn refused_while_ssh_active(app: &mut App, command: &str) -> bool {
 /// Only the orchestrating vr-ide writes boards: a second instance on the repo (read-only
 /// viewer, AC-O12) refuses with one notice and writes nothing.
 fn import_board(app: &mut App, _: CmdArgs) -> CmdResult {
-    // place: local-only (SEC-O13): the place table refuses `team.import_board` in a remote
-    // window with its one notice before this runs; a window that turned remote has no runtime.
-    if app.is_remote() {
-        return Ok(());
-    }
+    // place: local-only (SEC-O13).
     // The team is local-only (plan ssh-ws §3): refused while an SSH place is the active one,
     // with the table's own notice, before the board store is touched.
     let rule = crate::place_table::command("team.import_board");

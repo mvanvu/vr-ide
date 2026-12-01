@@ -217,11 +217,7 @@ impl BoardTab {
 
 /// Opens the view (or refreshes the open one) and gives the panel the keys.
 pub fn show(app: &mut App) {
-    // The board is read from the local store (SEC-O13); the place table refuses `team.board`
-    // in a remote window, and this keeps any other caller (the Agent pane) from reading it.
-    if app.is_remote() {
-        return close(app);
-    }
+    // The board is read from the local store (SEC-O13), for a LOCAL folder (`start_folder`).
     // The active-place refusal lives in the `team.board` / `team.agent` commands: session
     // restore also calls this and must reopen the saved view whatever place is active.
     let repo = super::start_folder(app);
@@ -269,11 +265,6 @@ pub fn set_ask(app: &mut App, text: Option<&str>) {
 /// UI tick: re-reads the board while the view is shown. True when it must be redrawn.
 pub fn poll(app: &mut App, now: Instant) -> bool {
     sync(app);
-    if app.is_remote() && app.ai.board.is_some() {
-        // A view left over from before the window became remote reads nothing more.
-        close(app);
-        return true;
-    }
     if !app.ai.visible {
         return false;
     }

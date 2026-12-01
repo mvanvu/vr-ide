@@ -457,10 +457,8 @@ fn local_roots(app: &App) -> Vec<PathBuf> {
 /// The event loop's call (`event_loop::background_pass`). No file I/O here: work goes to
 /// threads. Returns whether something on screen changed.
 pub fn tick(app: &mut App, now: Instant) -> bool {
-    // LocalOnly: a remote window never starts a pass or writes a registry entry.
-    if app.is_remote() {
-        return false;
-    }
+    // The window is LOCAL's: its janitor serves local roots only (D127, D153); an SSH place
+    // never starts a pass or gets a registry entry.
     // Tests and windows without a state folder keep nothing.
     let Some(state) = app.ai.state_dir.clone() else {
         return false;

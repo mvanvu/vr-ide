@@ -174,11 +174,9 @@ pub fn grantable(root: &Path, home: Option<&Path>, own: &[PathBuf]) -> bool {
     !is_home && !holds_own
 }
 
-/// The local roots of the window's workspace that may be granted (none in a remote window).
+/// The local roots of the window's workspace that may be granted (`App.workspace` holds
+/// LOCAL's folders only; an SSH place's folders are never granted).
 pub fn local_roots(app: &App) -> Vec<PathBuf> {
-    if app.is_remote() {
-        return Vec::new();
-    }
     let (own, _) = own_folders(app.ai.state_dir.as_deref(), app.config_dir.as_deref());
     let home = std::env::var_os("HOME").map(PathBuf::from);
     app.workspace
@@ -191,12 +189,10 @@ pub fn local_roots(app: &App) -> Vec<PathBuf> {
 }
 
 /// What a new session of `tool` is granted, or `None` when it gets no grant: the setting is
-/// off, the window is remote, or the tool is not claude.
+/// off or the tool is not claude. Only a local session's start asks (`ai::start_program`
+/// refuses another place first).
 pub fn for_session(app: &App, tool: &AiTool) -> Option<Grant> {
-    if !app.settings.ai_edit_all_workspaces
-        || app.is_remote()
-        || tool.name != super::spawn::TEAM_TOOL
-    {
+    if !app.settings.ai_edit_all_workspaces || tool.name != super::spawn::TEAM_TOOL {
         return None;
     }
     let (own, exempt) = own_folders(app.ai.state_dir.as_deref(), app.config_dir.as_deref());
@@ -388,9 +384,7 @@ impl Drop for RootsFile {
 /// user is told once per window. A session started with a root that is gone, or whose file was
 /// removed, is restarted at its next idle point (D141).
 pub fn sync(app: &mut App) {
-    if app.is_remote() {
-        return;
-    }
+    // Only local sessions have a roots file (an SSH place's session gets no grant).
     let current = local_roots(app);
     let mut failed = false;
     let mut restart = Vec::new();

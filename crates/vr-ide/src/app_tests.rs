@@ -26,6 +26,38 @@ pub(crate) fn test_app(root: &Path) -> (App, MemoryClipboard) {
     (app, clip)
 }
 
+/// A window with no LOCAL folder (the welcome state) and no clipboard of interest.
+pub(crate) fn empty_app() -> App {
+    let mut app = App::with_workspace(
+        crate::workspace::Workspace::empty(),
+        Keymap::load(None).0,
+        Settings::default(),
+        Box::new(MemoryClipboard::new()),
+    );
+    app.enter_settle = std::time::Duration::ZERO;
+    app.enter_repeat_gap = std::time::Duration::ZERO;
+    app.settings.ai_edit_all_workspaces = false;
+    app
+}
+
+/// SSH place `target` over `remote` holding the server folders `folders`, added as a connect
+/// adds one ([`App::add_server_place`]) and made the active place (the editor focused; with no
+/// document the place last added is active). The tests' replacement for the old remote window.
+pub(crate) fn ssh_place(
+    app: &mut App,
+    target: &str,
+    remote: vr_remote::remote::Remote,
+    fs: vr_remote::fs::RemoteFs,
+    folders: Vec<PathBuf>,
+) -> crate::places::PlaceId {
+    let place = app
+        .add_server_place(target, remote, fs, folders)
+        .expect("an SSH place");
+    app.focus = crate::app::Focus::Editor;
+    app.places.last = place;
+    place
+}
+
 /// Read mode's edit key (D30): ctrl+i, as the window (or a kitty-protocol terminal) sends it.
 pub(crate) fn ctrl_i(app: &mut App) {
     app.handle_key(key(KeyCode::Char('i'), KeyModifiers::CONTROL));

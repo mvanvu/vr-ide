@@ -176,10 +176,8 @@ fn defer(app: &mut App, what: String, keys: Vec<At>, start: impl FnOnce(&mut App
     app.dirty = true;
 }
 
-/// Runs `work` and gives its result to `then`, for the place the window's explorer shows
-/// ([`App::window_place`]). Local window: both at once. Remote window: `work` on a thread;
-/// `Some(then's answer)` when it finished within [`JOB_WAIT`], else `None` and `then` runs
-/// later from [`drain`] (with [`When::Late`]).
+/// Runs `work` and gives its result to `then`, for the place the window's own tree shows
+/// (LOCAL): both at once. (An SSH place's work runs on a thread; see [`run_on`].)
 pub fn run<T, R>(
     app: &mut App,
     what: String,
@@ -190,8 +188,7 @@ where
     T: Send + 'static,
     R: 'static,
 {
-    let place = app.window_place();
-    run_on(app, place, Vec::new(), what, work, then)
+    run_on(app, PlaceId::LOCAL, Vec::new(), what, work, then)
 }
 
 /// [`run`] for an explorer operation on the server paths `keys` (files or folders, with the
@@ -199,7 +196,7 @@ where
 /// applied, and a later file job there waits for it. So a late save never recreates a file the
 /// explorer deleted or renamed meanwhile, and a save asked after the operation goes to the
 /// path the tab has by then. A queued operation's answer always comes with [`When::Late`].
-/// The paths are the window's explorer place's ([`App::window_place`]).
+/// The paths are the window's own tree's (LOCAL's; S10a3 routes a section's by its place).
 pub fn run_paths<T, R>(
     app: &mut App,
     keys: Vec<PathBuf>,
@@ -211,7 +208,7 @@ where
     T: Send + 'static,
     R: 'static,
 {
-    let place = app.window_place();
+    let place = PlaceId::LOCAL;
     let keys: Vec<At> = keys.into_iter().map(|k| At::new(place, k)).collect();
     if !blocked(app, &keys) {
         return run_on(app, place, keys, what, work, then);
@@ -355,16 +352,19 @@ fn shown(app: &App, p: &Path) -> String {
     sanitize(&app.display_path(p))
 }
 
-/// Whether `place` can take a call now: LOCAL always; the old remote window's place while its
-/// link is up (as before); another SSH place while it is live and connected.
+/// [`shown`] relative to `place`'s own folders (a path string only, nothing is read).
+fn shown_at(app: &App, place: PlaceId, p: &Path) -> String {
+    match workspace_of(app, place) {
+        Some(ws) => sanitize(&ws.display_path(p)),
+        None => sanitize(&p.display().to_string()),
+    }
+}
+
+/// Whether `place` can take a call now: LOCAL always; an SSH place while it is live and
+/// connected.
 fn connected(app: &App, place: PlaceId) -> bool {
     if place.is_local() {
         return true;
-    }
-    if place == app.window_place() {
-        return app
-            .remote()
-            .is_none_or(|r| matches!(r.state(), LinkState::Connected));
     }
     app.places
         .ssh(place)
@@ -386,15 +386,11 @@ fn place_gone() -> DocError {
     ))
 }
 
-/// The folders of `place` as the window knows them: the old single-place window's
-/// `App.workspace` for its own place, an SSH place's own folders, `None` for LOCAL while the
-/// window is the old remote window (its `App.workspace` holds the server's folders then).
+/// The folders of `place` as the window knows them: LOCAL's `App.workspace`, an SSH place's
+/// own folders; `None` for a place not in the window.
 pub(crate) fn workspace_of(app: &App, place: PlaceId) -> Option<&crate::workspace::Workspace> {
-    if place == app.window_place() {
-        return Some(&app.workspace);
-    }
     if place.is_local() {
-        return None;
+        return Some(&app.workspace);
     }
     app.places.ssh(place).map(|s| &s.ws)
 }
@@ -472,22 +468,12 @@ fn apply_fresh(doc: &mut Document, fresh: Document) {
 
 // ---- open -----------------------------------------------------------------------------------------
 
-/// Opens the server file `path` in a new tab. `allow_outside`: the user said yes to reading
-/// through this link out of the workspace folder (recorded for the link by `RemoteFs`).
-/// `Some(Err(text))` when the answer came in time and the file could not be opened (the caller
-/// shows it), `Some(Ok)` when it opened or a question opened instead, `None` while it runs.
-pub fn open_remote(
-    app: &mut App,
-    path: PathBuf,
-    allow_outside: bool,
-) -> Option<Result<(), String>> {
-    // The old single-place window's file (its explorer, search results, the link question).
-    let place = app.window_place();
-    open_at(app, place, path, allow_outside)
-}
-
-/// [`open_remote`] of the file `path` of `place`, fixed now: the open's job, its tab and the
+/// Opens the file `path` of `place` in a new tab, fixed now: the open's job, its tab and the
 /// tab's later saves stay on that place whatever is focused when the answer comes.
+/// `allow_outside`: the user said yes to reading through this link out of the workspace
+/// folder (recorded for the link by `RemoteFs`). `Some(Err(text))` when the answer came in
+/// time and the file could not be opened (the caller shows it), `Some(Ok)` when it opened or a
+/// question opened instead, `None` while it runs.
 pub fn open_at(
     app: &mut App,
     place: PlaceId,
@@ -554,14 +540,26 @@ pub fn hold(app: &mut App, keys: Vec<At>) {
     defer(app, "hold".into(), keys, |_| {});
 }
 
-/// Shows `doc`, just read from `place`, in a new active tab of that place. The old window's
-/// own place keeps `App::add_doc` (its watcher, as before); another place's tab gets no local
-/// recent entry and no watch of the window's watcher (its own watcher comes with S10a).
+/// Shows `doc`, just read from `place`, in a new active tab of that place. LOCAL keeps
+/// `App::add_doc` (its watcher and recent list); an SSH place's tab gets no local recent
+/// entry and is watched by that place's own watches only (SEC-S1); a watch that cannot start
+/// is named once, made safe to show.
 fn add_doc_at(app: &mut App, place: PlaceId, mut doc: Document, path: &Path) {
-    if place == app.window_place() {
+    if place.is_local() {
         return app.add_doc(doc, path);
     }
     doc.buffer.set_options(app.buffer_options());
+    let mut failed = None;
+    if let Some(w) = app.watcher_of(place) {
+        doc.set_own_writes(w.own_writes());
+        // place: fenced (the place's own watches take only its paths)
+        if let Err(e) = w.watch(path) {
+            failed = Some(sanitize(&e.to_string()));
+        }
+    }
+    if let Some(e) = failed {
+        app.warn(app.tf("app.watch_failed", &[("error", &e)]));
+    }
     app.docs.push(doc);
     app.views.push(crate::app::View {
         follow_cursor: true,
@@ -601,13 +599,10 @@ fn finish_open(
         Err(e) => e,
     };
     let name = shown(app, path);
-    // The link question's answer reopens on the old window's place (its dialog action holds a
-    // path only), so it is asked for that place's files only; another place's link out of
-    // its folder is refused with the error below.
-    if let Some(FsFailure::OutsideRoot { target, .. }) = doc_failure(&e)
-        && place == app.window_place()
-    {
-        ask_outside(app, path, target);
+    // The link question's answer reopens the file on its own place (the dialog action holds
+    // the place).
+    if let Some(FsFailure::OutsideRoot { target, .. }) = doc_failure(&e) {
+        ask_outside(app, place, path, target);
         return Ok(());
     }
     let msg = match &e {
@@ -640,7 +635,7 @@ const TARGET_MAX: usize = 120;
 
 /// "This link leads out of the workspace folder: open it?" (SEC-R12). `target` is the link
 /// text the server reported: shown made visible and cut, never logged (SEC-R26).
-fn ask_outside(app: &mut App, path: &Path, target: &[u8]) {
+fn ask_outside(app: &mut App, place: PlaceId, path: &Path, target: &[u8]) {
     let mut target = sanitize(&String::from_utf8_lossy(target));
     if target.chars().count() > TARGET_MAX {
         target = target.chars().take(TARGET_MAX - 1).collect();
@@ -649,11 +644,11 @@ fn ask_outside(app: &mut App, path: &Path, target: &[u8]) {
     if target.is_empty() {
         target = "?".to_string();
     }
-    let host = crate::commands::explorer::host(app).unwrap_or_default();
+    let host = crate::ai::remote::host(app, place);
     let message = app.tf(
         "rfile.outside_ask",
         &[
-            ("name", &shown(app, path)),
+            ("name", &shown_at(app, place, path)),
             ("target", &target),
             ("host", &host),
         ],
@@ -666,7 +661,7 @@ fn ask_outside(app: &mut App, path: &Path, target: &[u8]) {
     dialog.selected = 1;
     app.open_dialog(
         DialogWidget::Confirm(dialog),
-        DialogAction::OpenOutside(path.to_path_buf()),
+        DialogAction::OpenOutside(place, path.to_path_buf()),
     );
 }
 
@@ -856,9 +851,9 @@ fn finish_save(
         Ok(()) => {
             let old = app.docs[i].path.clone();
             let place = place_of(app, i);
-            // The window's watcher and explorer are the old single-place window's: another
-            // place's paths never go to them (its own watcher and section come with S10a/S3).
-            let window = place == app.window_place();
+            // The window's own tree is LOCAL's: another place's paths never go to it (S10a3
+            // notes a section's write by `At`). The watches are the place's own.
+            let window = place.is_local();
             if old.as_deref() != Some(target) {
                 // Save As: the tab takes the new path. Another tab on it closes, unless it was
                 // edited while the save ran: then it stays under a free "(conflict)" name, so
@@ -882,9 +877,7 @@ fn finish_save(
                         app.docs[j].path = Some(free.clone());
                         app.docs[j].set_disk_state(DiskState::InSync);
                         kept.push(format!("{name} → {}", shown(app, &free)));
-                        if window {
-                            app.rewatch(Some(target), &free);
-                        }
+                        app.rewatch(place, Some(target), &free);
                     } else {
                         app.close_doc(j);
                     }
@@ -892,9 +885,7 @@ fn finish_save(
                 if !kept.is_empty() {
                     app.warn(app.tf("rfile.kept_changed", &[("list", &kept.join(", "))]));
                 }
-                if window {
-                    app.rewatch(old.as_deref(), target);
-                }
+                app.rewatch(place, old.as_deref(), target);
             }
             let Some(i) = doc_ref.find(app) else {
                 return SaveOutcome::Saved;
@@ -1325,22 +1316,15 @@ pub fn reload_remote(app: &mut App, i: usize) {
     );
 }
 
-/// The disk check of the open server file `path` (a watcher event, or a re-check after a
-/// reconnect): an unmodified tab takes the new version, a modified one is marked and asks
+/// The disk check of `place`'s open server file `path` (a watcher event of that place, or a
+/// re-check after its reconnect): only that place's tab is checked, against that place's file
+/// system. An unmodified tab takes the new version, a modified one is marked and asks
 /// (`quiet`: only marked; the caller names the files in one notice).
 ///
 /// The mark of a modified tab is cleared only by taking the server's bytes (reload) or by a
 /// save the user confirmed, never by a later check: a read the tab did not take (typed into
 /// while it ran) leaves `RemoteFs` expecting a version the tab never held, and a check then
 /// finds the file "in sync" with that.
-pub fn recheck_remote(app: &mut App, path: &Path, quiet: bool) {
-    // The old single-place window's watcher and supervisor report its own place's files.
-    let place = app.window_place();
-    recheck_at(app, place, path, quiet);
-}
-
-/// [`recheck_remote`] of `place`'s file `path`: only that place's tab is checked, against that
-/// place's file system.
 pub fn recheck_at(app: &mut App, place: PlaceId, path: &Path, quiet: bool) {
     let Some(i) = find(app, place, path) else {
         return;
@@ -1432,11 +1416,10 @@ pub fn recheck_at(app: &mut App, place: PlaceId, path: &Path, quiet: bool) {
     );
 }
 
-/// Files that changed on the server while the link was down (the supervisor's list after a
-/// reconnect, AC-R14): each open one is re-checked, and one notice names them.
-pub fn files_changed(app: &mut App, paths: Vec<PathBuf>) {
-    // The old single-place window's supervisor: the paths are its own place's.
-    let place = app.window_place();
+/// Files that changed on SSH place `place`'s server while its link was down (the place's
+/// supervisor's list after a reconnect, AC-R14): each open tab of that place on one of them
+/// is re-checked, and one notice names them.
+pub fn files_changed(app: &mut App, place: PlaceId, paths: Vec<PathBuf>) {
     let open: Vec<PathBuf> = paths
         .into_iter()
         .filter(|p| find(app, place, p).is_some())

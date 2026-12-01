@@ -141,7 +141,8 @@ pub fn open(app: &mut App, column: u16, row: u16) {
     }
     // A row of another place's section: only Copy, Cut and Paste are offered (the other
     // file commands act on the window's own folders for now; paste checks the place).
-    let here = ex.cursor_place() == ex.place;
+    let row_place = ex.cursor_place();
+    let here = row_place == ex.place;
     let rename = here && ex.current().is_some_and(|r| r.depth > 0);
     let (paths, _) = super::explorer::targets(app);
     let paste = !ex.copied.is_empty();
@@ -170,8 +171,9 @@ pub fn open(app: &mut App, column: u16, row: u16) {
                 label,
                 command,
                 key: app.display_key(command).unwrap_or_default(),
-                // Replace in Folder is local only for now (place table): dimmed on a server.
-                enabled: !(app.is_remote() && command == "explorer.replace_folder"),
+                // Replace in Folder is local only for now (place table): dimmed on a server
+                // folder (a row of an SSH section).
+                enabled: !(!row_place.is_local() && command == "explorer.replace_folder"),
             });
         }
     }

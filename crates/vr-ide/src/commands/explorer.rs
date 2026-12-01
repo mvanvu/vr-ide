@@ -283,8 +283,8 @@ const ROOT_CHECK_WAIT: Duration = vr_remote::fs_cache::LIST_WAIT;
 pub struct Explorer {
     /// Where folders are listed: the local disk or the server (remote window).
     pub fs: ExplorerFs,
-    /// The place these folders are on: the window's own ([`App::window_place`]) for the
-    /// window's tree, the SSH place for a section's tree.
+    /// The place these folders are on: LOCAL for the window's own tree, the SSH place for a
+    /// section's tree.
     pub place: PlaceId,
     /// A section's tree lists through its place's `PlaceFs` instead of `fs`.
     section: Option<SectionFs>,
@@ -554,7 +554,8 @@ impl Explorer {
         Ok(Vec::new())
     }
 
-    /// The explorer lists a server's files (a remote window).
+    /// This tree lists a server's files: it is an SSH place's section, or its own file system
+    /// is a server's. The window itself is always LOCAL's.
     pub fn is_remote(&self) -> bool {
         self.section.is_some() || self.fs.0.kind() == PlaceKind::Remote
     }
@@ -988,43 +989,79 @@ pub fn sync_places(app: &mut App) {
     }
 }
 
-/// The explorer lists through the window's file system: when the window became remote, what
-/// was read from the local disk is dropped and read again from the server (SEC-R8). The other
-/// SSH places follow as sections ([`sync_places`]).
+/// The window's own tree lists LOCAL's folders through LOCAL's file system; the SSH places
+/// follow as sections ([`sync_places`]).
 pub(crate) fn attach(app: &mut App) {
-    let place = app.window_place();
-    let fs = app.fs();
-    if fs.kind() == app.explorer.fs.0.kind() && place == app.explorer.place {
-        sync_places(app);
-        return;
+    sync_places(app);
+}
+
+/// Watches each live section's shown folders (its roots and expanded folders) with its
+/// place's own watches, and ends the watches of folders no longer shown. A folder that cannot
+/// be watched is named once (the server's text sanitized) and counted as done.
+pub(crate) fn sync_section_watches(app: &mut App) {
+    let places: Vec<PlaceId> = app.explorer.sections.iter().map(|s| s.place).collect();
+    let mut failed = Vec::new();
+    for place in places {
+        let Some(s) = app.explorer.sections.iter().find(|s| s.place == place) else {
+            continue;
+        };
+        let tree = &s.tree;
+        let shown: HashSet<PathBuf> = if s.live && tree.loaded {
+            tree.roots
+                .iter()
+                .filter(|r| !r.missing)
+                .map(|r| r.path.clone())
+                .chain(tree.expanded.iter().cloned())
+                .collect()
+        } else {
+            HashSet::new()
+        };
+        let gone: Vec<PathBuf> = tree.watched.difference(&shown).cloned().collect();
+        let new: Vec<PathBuf> = shown.difference(&tree.watched).cloned().collect();
+        if gone.is_empty() && new.is_empty() {
+            continue;
+        }
+        let mut done = Vec::new();
+        if let Some(w) = app.watcher_of(place) {
+            for p in &gone {
+                w.unwatch_dir(p);
+            }
+            for p in new {
+                // place: guarded (the place's own watches, its own section's folders)
+                if let Err(e) = w.watch_dir(&p) {
+                    failed.push(e.to_string());
+                }
+                done.push(p);
+            }
+        }
+        if let Some(s) = app.explorer.section_mut(place) {
+            for p in &gone {
+                s.tree.watched.remove(p);
+            }
+            s.tree.watched.extend(done);
+        }
     }
-    let remote = app.remote().cloned();
-    let ex = &mut app.explorer;
-    ex.place = place;
-    ex.fs = ExplorerFs(fs, remote);
-    ex.children.clear();
-    ex.expanded.clear();
-    ex.pending.clear();
-    ex.announced.clear();
-    ex.filtered.clear();
-    ex.dirty.clear();
-    ex.selected.clear();
-    ex.sel_place = None;
-    ex.copied.clear();
-    ex.copied_place = None;
-    ex.cut = false;
-    for r in &mut ex.roots {
-        r.missing = false;
+    for e in failed {
+        let e = crate::ui::safe_text::sanitize(&e);
+        app.warn(app.tf("app.explorer_watch", &[("error", &e)]));
     }
-    // The server's watches announce late listings: they start with the remote explorer,
-    // whether or not a local watcher runs.
-    app.ensure_place_watcher();
-    let ex = &mut app.explorer;
-    if ex.loaded {
-        ex.loaded = false;
-        ensure_loaded(app);
-    } else {
-        sync_places(app);
+}
+
+/// SSH place `place`'s watches ended (its connection went): its section's folders are watched
+/// again when it is live again.
+pub(crate) fn forget_section_watches(app: &mut App, place: PlaceId) {
+    if let Some(s) = app.explorer.section_mut(place) {
+        s.tree.watched.clear();
+    }
+}
+
+/// An event of SSH place `place`'s watches: its section notes the folders it touched (a late
+/// listing announced included); [`flush`] re-reads them. Another place's tree never hears it.
+pub fn on_place_event(app: &mut App, place: PlaceId, ev: &vr_core::FsEvent) {
+    if let Some(s) = app.explorer.section_mut(place)
+        && s.live
+    {
+        s.tree.note_event(ev);
     }
 }
 
@@ -1579,8 +1616,18 @@ fn is_ignore_file(ev: &vr_core::FsEvent) -> bool {
 /// Notes the expanded folders a watcher event touched; [`flush`] re-reads them (once per
 /// batch of events). Content changes of listed files cost nothing.
 pub fn on_fs_event(app: &mut App, ev: &vr_core::FsEvent) {
+    app.explorer.note_event(ev);
+}
+
+impl Explorer {
+    /// [`on_fs_event`] for this tree (the window's own, or a section's with its place's event).
+    fn note_event(&mut self, ev: &vr_core::FsEvent) {
+        note_event(self, ev);
+    }
+}
+
+fn note_event(ex: &mut Explorer, ev: &vr_core::FsEvent) {
     use vr_core::FsEvent;
-    let ex = &mut app.explorer;
     if !ex.loaded {
         return;
     }
@@ -1640,16 +1687,32 @@ pub fn on_fs_event(app: &mut App, ev: &vr_core::FsEvent) {
 pub fn flush(app: &mut App) {
     attach(app);
     let ex = &mut app.explorer;
-    if ex.dirty.is_empty() {
+    let sections = ex.sections.iter().any(|s| !s.tree.dirty.is_empty());
+    if ex.dirty.is_empty() && !sections {
         return;
     }
-    let mut dirs: Vec<PathBuf> = ex.dirty.drain().collect();
-    dirs.sort_by_key(|p| p.components().count());
-    for d in dirs {
-        ex.reload(&d);
+    ex.flush_dirty();
+    // A section's folders are re-read through its own place's file system only.
+    for s in &mut ex.sections {
+        if s.live {
+            s.tree.flush_dirty();
+        } else {
+            s.tree.dirty.clear();
+        }
     }
     ex.rebuild();
     app.dirty = true;
+}
+
+impl Explorer {
+    /// Re-reads this tree's noted folders, parents first.
+    fn flush_dirty(&mut self) {
+        let mut dirs: Vec<PathBuf> = self.dirty.drain().collect();
+        dirs.sort_by_key(|p| p.components().count());
+        for d in dirs {
+            self.reload(&d);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1721,11 +1784,10 @@ fn within(app: &App, p: &Path) -> Result<PathBuf, String> {
     vr_fs::ensure_within(&root_for(app, p), p).map_err(|e| describe(app, &e))
 }
 
-/// The window's own folders are on this machine: decided by the tree's place, with the old
-/// single-place guard on top (a remote window is never local). Every local stat and resolve
-/// of the file commands is behind it.
+/// The window's own folders are on this machine: decided by the tree's place. Every local stat
+/// and resolve of the file commands is behind it.
 fn local_tree(app: &App) -> bool {
-    app.explorer.place.is_local() && !app.is_remote()
+    app.explorer.place.is_local()
 }
 
 /// Explorer moves never cross workspace roots (spec W); a copy does.
@@ -1904,8 +1966,8 @@ pub fn answer_new(app: &mut App, widget: DialogWidget, dir: PathBuf, folder: boo
         Ok(p) => p,
         Err(e) => return reopen_with_error(app, widget, action, e),
     };
-    // On a place job: a server call never holds the UI (D93).
-    let fs = app.fs();
+    // On a place job (D93); the window's own tree is LOCAL's (S10a3 routes sections).
+    let fs = app.local_fs();
     let p = path.clone();
     let what = op_job(app);
     crate::place_jobs::run_paths(
@@ -2071,7 +2133,7 @@ pub fn rename_then<R: 'static>(
     if from == to {
         return Some(then(app, Ok(None), crate::place_jobs::When::Now));
     }
-    let fs = app.fs();
+    let fs = app.local_fs();
     let (f, t) = (from.clone(), to.clone());
     let what = op_job(app);
     crate::place_jobs::run_paths(
@@ -2129,7 +2191,14 @@ fn retarget(app: &mut App, from: &Path, to: &Path) {
         })
     };
     let mut moved = Vec::new();
-    for doc in &mut app.docs {
+    // The window's own tree renames LOCAL's files: a server tab of the same path is another
+    // file and keeps its path (SEC-S2).
+    for (doc, _) in app
+        .docs
+        .iter_mut()
+        .zip(&app.views)
+        .filter(|(_, v)| v.place.is_local())
+    {
         let Some(old) = doc.path.clone() else {
             continue;
         };
@@ -2140,7 +2209,7 @@ fn retarget(app: &mut App, from: &Path, to: &Path) {
         moved.push((old, new));
     }
     for (old, new) in &moved {
-        app.rewatch(Some(old), new);
+        app.rewatch(PlaceId::LOCAL, Some(old), new);
         app.git.forget_doc(old);
         app.git.forget_doc(new);
     }
@@ -2333,7 +2402,7 @@ fn paste(app: &mut App, _: CmdArgs) -> CmdResult {
         }
     }
     let root = root_for(app, &dest);
-    let fs = app.fs();
+    let fs = app.local_fs();
     let d = dest.clone();
     let what = op_job(app);
     // The copies read their sources and land in `dest`.
@@ -2477,7 +2546,7 @@ fn move_and_finish(
     reopen: Option<(DialogWidget, DialogAction)>,
 ) {
     let (todo, mut errors) = plan_moves(app, paths, &dest);
-    let fs = app.fs();
+    let fs = app.local_fs();
     let d = dest.clone();
     let check = reopen.is_some();
     let what = op_job(app);
@@ -2654,14 +2723,16 @@ fn tabs_under(app: &App, paths: &[PathBuf]) -> Vec<usize> {
         .collect()
 }
 
-/// The server as the delete dialog and its notices name it, in a remote window: the ssh target
-/// the user connected to (checked by the one target validator); the server's own host word
-/// only for a place made without the connect flow.
+/// The server as the delete dialog and its notices name it, for the window's own tree's place:
+/// `None` for LOCAL (the window's tree is always LOCAL's; S10a3 names a section's place), else
+/// the ssh target the user connected to (checked by the one target validator), the server's
+/// own host word only for a place made without the connect flow.
 pub(crate) fn host(app: &App) -> Option<String> {
-    if let Some(target) = app.remote_target() {
-        return Some(host_label(target));
+    let place = app.explorer.place;
+    if place.is_local() {
+        return None;
     }
-    app.remote().map(|r| host_label(&r.info().host))
+    Some(host_label(&crate::ai::remote::host(app, place)))
 }
 
 /// Characters of a host name the delete dialog and its notices show.
@@ -2770,7 +2841,7 @@ pub fn answer_trash(app: &mut App, paths: &[PathBuf]) {
     let host = host(app);
     if host.is_some() {
         // Permanent, after "Delete permanently on {host}?" (D35), on a place job (D93).
-        let fs = app.fs();
+        let fs = app.local_fs();
         let what = op_job(app);
         crate::place_jobs::run_paths(
             app,

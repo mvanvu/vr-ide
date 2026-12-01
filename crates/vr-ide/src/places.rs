@@ -6,11 +6,8 @@
 //! explorer row's, else the active document's [`crate::app::View::place`], else the place last
 //! active ([`Places::last`]).
 //!
-//! Transition (until S10a): the window still runs the old single-place mode of
-//! [`crate::place`] — one remote window at a time, its roots in `App.workspace`, the command
-//! guard deciding by `App::is_remote`. [`App::become_remote`] maps that remote window onto one
-//! SSH place here ([`Places::window`]) and [`App::become_local`] removes it, so the code that
-//! already routes by place sees the same place the old mode acts on.
+//! The window itself is always LOCAL's: `App.workspace` holds this machine's folders, and
+//! each SSH place keeps its own folders, watches and git in its [`SshWorkspace`].
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -18,7 +15,7 @@ use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 
 use vr_core::FsEvent;
-use vr_fs::{LocalFs, PlaceFs, PlaceWatch};
+use vr_fs::{LocalFs, PlaceFs};
 use vr_remote::fs::RemoteFs;
 use vr_remote::remote::Remote;
 
@@ -49,8 +46,8 @@ pub struct Live {
     /// The typed server file system for helper calls (open a server folder as a root, the
     /// server folder picker); `None` for a place made without the connect flow (tests).
     pub server: Option<RemoteFs>,
-    /// The ssh link and the reconnect supervisor. `None` while the window runs the old
-    /// single-place mode, where `RemoteUi.link` / `RemoteUi.life` hold them (S10a moves them).
+    /// The ssh link and the reconnect supervisor; `None` for a place made without the connect
+    /// flow ([`App::add_server_place`], tests and the guard harness).
     pub link: Option<crate::remote::connect::Link>,
     pub life: Option<crate::remote::lifecycle::Life>,
 }
@@ -68,17 +65,21 @@ pub struct SshWorkspace {
     pub host: String,
     pub install_id: [u8; 16],
     pub state: SshState,
-    /// The place's folders (`ws.place() == id`). Empty while the window runs the old
-    /// single-place mode, where `App.workspace` holds the server folders (S10a moves them).
+    /// The place's folders (`ws.place() == id`), server paths only.
     pub ws: Workspace,
     /// The connect's ssh login, hidden and owned by the place (`ControlPersist=no` ties the
     /// master to it), and the serial of its `SSH: <host>` server tab. Filled by S10a.
     pub login_tab: Option<TermTab>,
     pub main_tab: Option<u64>,
-    /// The place's git context (S6) and its server watches with their own receiver (S10a).
+    /// The place's git context (S6).
     pub git: crate::git::GitState,
-    pub watch: Option<PlaceWatch>,
+    /// The place's folder and document watches on the server ([`App::ensure_place_watches`]),
+    /// which take only this place's paths, with their own receiver: late listings of the
+    /// place's section are announced there too. `watch_failed`: starting them failed once
+    /// (named once; tried again only on the next connection).
+    pub(crate) watch: Option<crate::git::PlaceGitWatch>,
     pub watch_rx: Option<Receiver<FsEvent>>,
+    pub watch_failed: bool,
     /// Explorer folders shown expanded, and saved folders missing on the server (S11).
     pub expanded: BTreeSet<PathBuf>,
     pub missing: Vec<PathBuf>,
@@ -105,6 +106,7 @@ impl SshWorkspace {
             git: Default::default(),
             watch: None,
             watch_rx: None,
+            watch_failed: false,
             expanded: BTreeSet::new(),
             missing: Vec::new(),
         }
@@ -146,6 +148,9 @@ pub enum InsertError {
 pub struct Places {
     /// This machine's file system.
     pub local: PlaceFs,
+    /// The same file system untyped, for the code that takes LOCAL's paths as plain paths
+    /// (the window's own explorer tree, LOCAL's documents): [`App::local_fs`].
+    disk: Arc<LocalFs>,
     /// Private: places come in only through [`Places::insert`] (read with [`Places::all`],
     /// [`Places::ssh`], [`Places::ssh_mut`]).
     ssh: Vec<SshWorkspace>,
@@ -156,20 +161,19 @@ pub struct Places {
     /// Ids handed out by [`Places::reserve_id`] and not yet used: [`Places::insert`] takes an
     /// id out of here, so each id is used by at most one place for the life of the process.
     reserved: BTreeSet<PlaceId>,
-    /// The SSH place the old single-place remote window maps onto (until S10a).
-    window: Option<PlaceId>,
 }
 
 impl Default for Places {
     fn default() -> Places {
+        // place: local (this machine's file system, the LOCAL place's own)
+        let disk = Arc::new(LocalFs::new());
         Places {
-            // place: local (this machine's file system, the LOCAL place's own)
-            local: PlaceFs::Local(Arc::new(LocalFs::new())),
+            local: PlaceFs::Local(disk.clone()),
+            disk,
             ssh: Vec::new(),
             last: PlaceId::LOCAL,
             next: 1,
             reserved: BTreeSet::new(),
-            window: None,
         }
     }
 }
@@ -207,9 +211,6 @@ impl Places {
         if self.last == id {
             self.last = PlaceId::LOCAL;
         }
-        if self.window == Some(id) {
-            self.window = None;
-        }
         Some(self.ssh.remove(i))
     }
 
@@ -224,6 +225,11 @@ impl Places {
 
     pub fn ssh_mut(&mut self, id: PlaceId) -> Option<&mut SshWorkspace> {
         self.ssh.iter_mut().find(|s| s.id == id)
+    }
+
+    /// Every SSH place, to change (their ids stay fixed: [`SshWorkspace::id`]).
+    pub(crate) fn ssh_all_mut(&mut self) -> impl Iterator<Item = &mut SshWorkspace> {
+        self.ssh.iter_mut()
     }
 
     /// Whether `id` is a place of this window (LOCAL always is).
@@ -245,11 +251,6 @@ impl Places {
         std::iter::once(PlaceId::LOCAL)
             .chain(self.ssh.iter().map(|s| s.id))
             .collect()
-    }
-
-    /// The SSH place the old single-place remote window maps onto.
-    pub fn window(&self) -> Option<PlaceId> {
-        self.window
     }
 
     /// A disconnected SSH place on `target` (tests: no connection, no I/O).
@@ -303,6 +304,11 @@ pub(crate) struct NewSsh {
 }
 
 impl App {
+    /// LOCAL's file system, taking plain paths: only ever this machine's disk.
+    pub fn local_fs(&self) -> Arc<dyn vr_fs::WorkspaceFs> {
+        self.places.disk.clone()
+    }
+
     /// A connect finished (plan ssh-ws §2 Connect): the window stays local and gains SSH place
     /// `id` — (1) the place with its explorer section `SSH: <target>`, (2) the login tab kept
     /// out of view by the place, (3) its git and its link with the reconnect supervisor, and
@@ -347,6 +353,10 @@ impl App {
         ws.login_tab = new.login_tab;
         self.places.last = id;
         crate::commands::explorer::sync_places(self);
+        // The section's folders are watched on the server from the start: late listings and
+        // changes made there reach the section and the place's open files.
+        self.ensure_place_watches();
+        self.sync_explorer_watches();
         crate::git::roots_changed(self);
         let dir = first.map(|p| vr_core::place::At::new(id, p));
         crate::commands::terminal::add_ssh_main_tab(self, id, dir, label);
@@ -354,54 +364,67 @@ impl App {
         Ok(id)
     }
 
-    /// The old single-place remote window becomes SSH place `id`'s: [`App::become_remote`]
-    /// calls it with the connection it took, and the place becomes the active one.
-    pub(crate) fn map_window_place(
+    /// An SSH place over `remote` without the connect flow (no ssh link, no supervisor, no
+    /// login tab): the tests' and the guard harness's way to put a server's folders in the
+    /// window as a section, the same way a connect does ([`App::add_ssh`]). `None`: `server`
+    /// is not a server's file system.
+    pub fn add_server_place(
         &mut self,
-        target: Option<&str>,
-        remote: &Remote,
-        fs: Arc<dyn vr_fs::WorkspaceFs>,
-        server: Option<RemoteFs>,
+        target: &str,
+        remote: Remote,
+        server: RemoteFs,
+        folders: Vec<PathBuf>,
     ) -> Option<PlaceId> {
-        let id = self.places.reserve_id();
-        // `become_remote` checked the kind, so the server's file system takes this id.
-        let fs = PlaceFs::remote(id, fs)?;
-        let info = remote.info();
-        let live = Live {
-            remote: remote.clone(),
-            fs,
+        let new = NewSsh {
+            target: target.to_string(),
+            remote,
             server,
             link: None,
             life: None,
+            login_tab: None,
+            folders,
         };
-        let ws = SshWorkspace::new(
-            id,
-            // The shown name is the validated target only (SEC-S8), never the server's host.
-            target.unwrap_or(NO_TARGET),
-            info.host.clone(),
-            info.install_id,
-            SshState::Live(Box::new(live)),
-        );
-        let id = self.places.insert(ws).ok()?;
-        self.places.window = Some(id);
-        self.places.last = id;
-        Some(id)
+        self.add_ssh(new).ok()
     }
 
-    /// [`App::become_local`]: the old remote window's place goes; LOCAL is active again.
-    pub(crate) fn unmap_window_place(&mut self) {
-        if let Some(id) = self.places.window {
-            self.places.remove(id);
+    /// Starts the watches of every live SSH place that has none, each on a receiver of its
+    /// own ([`App::drain_fs_events`] reads them by place). A place whose watches cannot start
+    /// is named once (the server's text sanitized) and tried again only after a new
+    /// connection. A place without a connection has none: its section's folders are watched
+    /// again once it is live.
+    pub(crate) fn ensure_place_watches(&mut self) {
+        let mut failed = Vec::new();
+        let mut offline = Vec::new();
+        for s in self.places.ssh_all_mut() {
+            let Some(fs) = s.live().map(|l| l.fs.clone()) else {
+                if s.watch.is_some() || s.watch_failed {
+                    s.watch = None;
+                    s.watch_rx = None;
+                    s.watch_failed = false;
+                    offline.push(s.id());
+                }
+                continue;
+            };
+            if s.watch.is_some() || s.watch_failed {
+                continue;
+            }
+            let (tx, rx) = std::sync::mpsc::channel();
+            match fs.watcher(tx) {
+                Ok(w) => {
+                    s.watch = Some(crate::git::PlaceGitWatch(w));
+                    s.watch_rx = Some(rx);
+                }
+                Err(e) => {
+                    s.watch_failed = true;
+                    failed.push(crate::ui::safe_text::sanitize(&e.to_string()));
+                }
+            }
         }
-        self.places.last = PlaceId::LOCAL;
-    }
-
-    /// The place the old single-place window acts on: its SSH place while it is remote, else
-    /// LOCAL.
-    pub fn window_place(&self) -> PlaceId {
-        match self.places.window {
-            Some(id) if self.is_remote() => id,
-            _ => PlaceId::LOCAL,
+        for id in offline {
+            crate::commands::explorer::forget_section_watches(self, id);
+        }
+        for error in failed {
+            self.warn(self.tf("app.watch_off", &[("error", &error)]));
         }
     }
 
@@ -430,12 +453,8 @@ impl App {
                 .active_session()
                 .map(|s| crate::ai::session_place(self, s)),
             // The cursor row's place: a row (or header) of an `SSH: <target>` section is that
-            // place's; a row of the window's own tree, or no row, is the window's (the old
-            // remote window's tree may not be re-listed yet, so its own place is asked for).
-            Focus::Explorer => Some(match self.explorer.cursor_place() {
-                p if p == self.explorer.place => self.window_place(),
-                p => p,
-            }),
+            // place's; a row of the window's own tree, or no row, is LOCAL's.
+            Focus::Explorer => Some(self.explorer.cursor_place()),
             Focus::Editor | Focus::FindBar | Focus::Search | Focus::Palette => self.doc_place(),
         };
         found

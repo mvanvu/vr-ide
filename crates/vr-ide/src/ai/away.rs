@@ -529,10 +529,11 @@ pub fn hook_answer(input: &[u8]) -> Option<String> {
 
 // ---- the state file -----------------------------------------------------------------------------
 
-/// The state file; `None` in a remote window, which reads nothing under the local state folder
-/// (SEC-R19): there away mode lives in that window's memory only.
+/// The state file under the local state folder (the window is LOCAL's; away mode is the
+/// window's, never an SSH place's). `None` while the window holds an SSH place and no LOCAL
+/// session (D160, SEC-R19): away mode then lives in its memory only.
 fn state_path(app: &App) -> Option<PathBuf> {
-    if app.is_remote() {
+    if !super::uses_local_state(app) {
         return None;
     }
     app.ai.state_dir.as_ref().map(|d| d.join(STATE_FILE))
@@ -1021,11 +1022,14 @@ pub fn tick(app: &mut App, now: Instant) -> bool {
     if app.away.owed_toggle.is_some() || app.away.owed_denied > 0 {
         flush(app);
     }
-    if !app.away.loaded
-        || app
-            .away
-            .synced_at
-            .is_none_or(|t| now.saturating_duration_since(t) >= SYNC_GAP)
+    // The state file is read on the first pass after a LOCAL session is there.
+    let reads = super::uses_local_state(app);
+    if reads
+        && (!app.away.loaded
+            || app
+                .away
+                .synced_at
+                .is_none_or(|t| now.saturating_duration_since(t) >= SYNC_GAP))
     {
         app.away.synced_at = Some(now);
         dirty |= load(app);

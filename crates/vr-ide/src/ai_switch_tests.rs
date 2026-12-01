@@ -380,7 +380,6 @@ fn limits_skip_a_session_of_an_ssh_place() {
     let i = e.open(Some("work"), Some(ID));
     let server = e.app.places.test_add("bob@devbox");
     e.app.ai.sessions[i].tab.set_place(server);
-    assert!(!e.app.is_remote(), "the window itself stays local");
     let before = e.known();
     e.limit(i);
     e.step(1100);

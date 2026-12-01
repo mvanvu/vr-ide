@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
 use std::time::Duration;
 
+use vr_core::place::PlaceId;
 use vr_core::{DiskVersion, Document};
 use vr_remote::fs::RemoteFs;
 
@@ -43,10 +44,11 @@ fn open_server_root(fs: &RemoteFs, path: &Path) -> Result<PathBuf, WorkspaceErro
     Ok(real)
 }
 
-/// A remote window made without the connect flow has no helper to ask: refused like any
-/// command that is not available there.
-fn no_server(app: &App) -> WorkspaceError {
-    WorkspaceError::File(crate::place::not_available(app.lang(), "This command"))
+/// An SSH place without a live connection (or made without the connect flow) has no helper
+/// to ask: refused with one notice naming the place.
+fn no_server(app: &App, place: PlaceId) -> WorkspaceError {
+    let target = crate::ai::remote::host(app, place);
+    WorkspaceError::File(app.tf("ai_place.not_connected", &[("target", &target)]))
 }
 
 /// What a workspace job found.
@@ -68,9 +70,12 @@ pub struct WsJob {
     /// The answer, kept while a dialog or the palette is open (applying it then would
     /// replace what the user is doing).
     held: Option<JobDone>,
-    /// A remote Add Folder: the server path asked for, so the path the helper resolved can be
+    /// A server Add Folder: the server path asked for, so the path the helper resolved can be
     /// matched to it when the answer comes late (an AI add waiting for its folder).
     asked: Option<PathBuf>,
+    /// The SSH place whose section a server folder job adds to (`replace`: the folder becomes
+    /// the place's only one, Open); `None` for LOCAL's own jobs.
+    server: Option<(PlaceId, bool)>,
 }
 
 #[cfg(test)]
@@ -119,7 +124,7 @@ impl App {
     /// Shows `picker` as the modal folder picker popup (the palette and the explorer menu
     /// close); `why` says what the pick does.
     pub(crate) fn show_folder_picker(&mut self, picker: FolderPicker, why: PickFor) {
-        let adds = matches!(why, PickFor::AddFolder | PickFor::AiAddFolder { .. });
+        let adds = matches!(why, PickFor::AddFolder(_) | PickFor::AiAddFolder { .. });
         let picker = picker.adding(adds);
         commands::palette::close(self);
         self.explorer.menu = None;
@@ -159,14 +164,23 @@ impl App {
                     self.error(self.tf("ws.add_failed", &[("error", &e.message(self.lang()))]));
                 }
             }
-            PickFor::AiAddFolder { tool, account } => {
-                crate::ai::add_folder_picked(self, tool, account, path);
+            PickFor::AiAddFolder {
+                tool,
+                account,
+                place,
+            } => {
+                crate::ai::add_folder_picked(self, place, tool, account, path);
             }
-            PickFor::AddFolder => {
-                if let Some(Err(e)) = self.add_root_checked(&path) {
+            PickFor::AddFolder(place) => {
+                if let Some(Err(e)) = self.add_server_root(place, &path, false) {
                     self.error(
                         self.tf("ws.add_folder_error", &[("error", &e.message(self.lang()))]),
                     );
+                }
+            }
+            PickFor::OpenServerFolder(place) => {
+                if let Some(Err(e)) = self.add_server_root(place, &path, true) {
+                    self.error(self.tf("ws.add_failed", &[("error", &e.message(self.lang()))]));
                 }
             }
             PickFor::RemoteConnect => {}
@@ -209,6 +223,7 @@ impl App {
                     rx,
                     held: None,
                     asked: None,
+                    server: None,
                 });
                 None
             }
@@ -240,10 +255,10 @@ impl App {
         if busy {
             return;
         }
-        let Some((done, asked)) = self
+        let Some((done, asked, server)) = self
             .ws_job
             .take()
-            .and_then(|j| j.held.map(|d| (d, j.asked)))
+            .and_then(|j| j.held.map(|d| (d, j.asked, j.server)))
         else {
             return;
         };
@@ -252,7 +267,10 @@ impl App {
                 if let (Some(asked), Ok(real)) = (&asked, &r) {
                     crate::ai::folder_resolved(self, asked, real);
                 }
-                self.finish_add(r).map(|_| ())
+                match server {
+                    Some((place, replace)) => self.finish_server_add(place, r, replace).map(|_| ()),
+                    None => self.finish_add(r).map(|_| ()),
+                }
             }
             JobDone::Open(r) => self.finish_open(r),
         };
@@ -266,10 +284,7 @@ impl App {
     /// `None` while they still run (the result comes as a notice) or while the Replace
     /// question for a nested folder is open (D31).
     pub fn add_root_checked(&mut self, path: &Path) -> Option<Result<RootId, WorkspaceError>> {
-        // A remote window's folders are server folders: its helper checks them (SEC-R8).
-        if self.is_remote() {
-            return self.add_server_root(path);
-        }
+        // LOCAL's folders (`App.workspace`); an SSH place's go through `add_server_root`.
         let roots = self.workspace.named_paths();
         let target = path.to_path_buf();
         #[cfg(test)]
@@ -290,12 +305,23 @@ impl App {
         }
     }
 
-    /// Add Folder in a remote window: the helper opens the server folder `path` off the UI
-    /// thread (a missing folder or a file is refused by the server); the folder it resolved
-    /// then goes through [`App::finish_add`], with the D31 question on server paths.
-    fn add_server_root(&mut self, path: &Path) -> Option<Result<RootId, WorkspaceError>> {
-        let Some(fs) = self.server_fs() else {
-            return Some(Err(no_server(self)));
+    /// Add Folder (or Open, `replace`) on SSH place `place`: its helper opens the server folder
+    /// `path` off the UI thread (a missing folder or a file is refused by the server); the
+    /// folder it resolved then goes to the place's own section ([`App::finish_server_add`]).
+    /// Nothing is looked up on this disk and `App.workspace` (LOCAL's) is never touched.
+    pub(crate) fn add_server_root(
+        &mut self,
+        place: PlaceId,
+        path: &Path,
+        replace: bool,
+    ) -> Option<Result<RootId, WorkspaceError>> {
+        let fs = self
+            .places
+            .ssh(place)
+            .and_then(|s| s.live())
+            .and_then(|l| l.server.clone());
+        let Some(fs) = fs else {
+            return Some(Err(no_server(self, place)));
         };
         let target = path.to_path_buf();
         let done = self.run_ws_job(
@@ -303,9 +329,11 @@ impl App {
             move || JobDone::Add(open_server_root(&fs, &target)),
         );
         let Some(done) = done else {
-            // Still checked: the late answer is matched to this path (`drain_ws_job`).
+            // Still checked: the late answer is matched to this path and this place
+            // (`drain_ws_job`).
             if let Some(job) = &mut self.ws_job {
                 job.asked = Some(path.to_path_buf());
+                job.server = Some((place, replace));
             }
             return None;
         };
@@ -314,30 +342,74 @@ impl App {
                 if let Ok(real) = &r {
                     crate::ai::folder_resolved(self, path, real);
                 }
-                self.finish_add(r).transpose()
+                self.finish_server_add(place, r, replace).transpose()
             }
             JobDone::Open(_) => None,
         }
     }
 
-    /// `text` as a notice may show it: in a remote window it holds server-named paths and names,
-    /// made safe to show (SEC-R10); a local window shows it as it is.
-    fn server_safe(&self, text: String) -> String {
-        if self.is_remote() {
-            crate::ui::safe_text::sanitize(&text)
+    /// Adds the server folder the helper resolved to SSH place `place`'s section (`replace`:
+    /// as its only folder). Compared with the place's stored folders only; a folder nested in
+    /// (or holding) one of them, or already there, is refused with one notice (no Replace
+    /// question for a section). Server-named text is made safe to show (SEC-R10). Then the
+    /// section, its watches and its git follow, and an AI add waiting for the folder starts.
+    fn finish_server_add(
+        &mut self,
+        place: PlaceId,
+        checked: Result<PathBuf, WorkspaceError>,
+        replace: bool,
+    ) -> Result<Option<RootId>, WorkspaceError> {
+        let lang = self.lang();
+        let safe = |e: WorkspaceError| {
+            WorkspaceError::File(crate::ui::safe_text::sanitize(&e.message(lang)))
+        };
+        let canon = checked.map_err(safe)?;
+        let Some(s) = self.places.ssh_mut(place) else {
+            return Err(no_server(self, place));
+        };
+        let mut next = if replace {
+            Workspace::empty_in(place)
         } else {
-            text
+            s.ws.clone()
+        };
+        let id = next.add_checked(canon).map_err(safe)?;
+        let name = next.get(id).map(|r| r.name.clone()).unwrap_or_default();
+        let paths = next.paths();
+        let old = std::mem::replace(&mut s.ws, next).paths();
+        // The place's folders go first in the recent remote list (never the local one,
+        // AC-R20, SEC-R27), under the validated target only.
+        let target = s.target.clone();
+        if target != crate::places::NO_TARGET {
+            self.remote_ui.record_recent(&target, paths);
         }
+        // Folders an Open replaced are closed on the place's helper.
+        crate::remote::lifecycle::release_place_roots(self, place, old);
+        self.place_roots_changed();
+        let msg = crate::ui::safe_text::sanitize(&self.tf("ws.added", &[("name", &name)]));
+        self.info(msg);
+        Ok(Some(id))
     }
 
-    /// An add or open refusal whose text names server paths: in a remote window its message,
-    /// made safe to show, replaces it (its `Display` and `message` then agree).
+    /// An SSH place's folders changed: its section is listed again, its folders are watched on
+    /// the server, its git follows them and an AI add waiting for one of them starts.
+    pub(crate) fn place_roots_changed(&mut self) {
+        commands::explorer::sync_places(self);
+        self.ensure_place_watches();
+        self.sync_explorer_watches();
+        crate::git::roots_changed(self);
+        crate::ai::roots_changed(self);
+        self.dirty = true;
+    }
+
+    /// `text` as a notice may show it: LOCAL's folders are named as they are (the window holds
+    /// no server folder in `App.workspace`).
+    fn server_safe(&self, text: String) -> String {
+        text
+    }
+
+    /// An add or open refusal of LOCAL's folders, as it is.
     fn server_safe_err(&self, e: WorkspaceError) -> WorkspaceError {
-        if self.is_remote() {
-            WorkspaceError::File(crate::ui::safe_text::sanitize(&e.message(self.lang())))
-        } else {
-            e
-        }
+        e
     }
 
     /// Adds the checked folder. One nested in (or holding) roots is not refused: the Replace
@@ -605,7 +677,6 @@ impl App {
         }
         self.workspace = next;
         self.roots_changed();
-        crate::remote::lifecycle::release_roots(self, gone_paths.clone());
         self.sync_mode();
         self.remember_workspace();
         // Built (or rebuilt by the last session's close) while the old roots were in place.
@@ -664,11 +735,8 @@ impl App {
     /// roots; anything else is refused. Checked off the UI thread like
     /// [`App::open_workspace_from`].
     pub fn open_folder_or_workspace(&mut self, path: PathBuf) -> Result<(), WorkspaceError> {
-        // A server folder (remote window): opened by the helper; the local checks below never
-        // see a server path (SEC-R8).
-        if self.is_remote() {
-            return self.open_server_folder(path);
-        }
+        // LOCAL's folders only: an SSH place's Open goes through its own server picker
+        // (`PickFor::OpenServerFolder`).
         // The picker does not list the accounts folder; typing its path must not open it (SEC-16).
         if crate::commands::slash::in_accounts(self, &path) {
             return Err(WorkspaceError::Private(path));
@@ -676,26 +744,6 @@ impl App {
         let what = self.tf("ws.job_open_file", &[("path", &path.display())]);
         let Some(done) = self.run_ws_job(what, move || {
             JobDone::Open(Workspace::from_folder_or_file(&path))
-        }) else {
-            return Ok(());
-        };
-        match done {
-            JobDone::Open(r) => self.finish_open(r),
-            JobDone::Add(_) => Ok(()),
-        }
-    }
-
-    /// `/ws open` in a remote window: the server folder becomes the only root (the window
-    /// stays the same server's); a workspace file on the server is not opened.
-    fn open_server_folder(&mut self, path: PathBuf) -> Result<(), WorkspaceError> {
-        let Some(fs) = self.server_fs() else {
-            return Err(no_server(self));
-        };
-        let what = self.tf("ws.job_open_file", &[("path", &path.display())]);
-        let Some(done) = self.run_ws_job(what, move || {
-            JobDone::Open(
-                open_server_root(&fs, &path).map(|real| (Workspace::single(real), Vec::new())),
-            )
         }) else {
             return Ok(());
         };
@@ -734,12 +782,7 @@ impl App {
             .map(|r| RootInfo {
                 path: r.path.clone(),
                 branch: self.git.branch_of_root(&r.path),
-                // A server folder: the explorer's answer from the server, not a local stat.
-                missing: if self.is_remote() {
-                    self.root_missing(&r.path)
-                } else {
-                    r.missing()
-                },
+                missing: r.missing(),
             })
             .collect();
     }
@@ -785,7 +828,6 @@ impl App {
     pub fn remove_root(&mut self, id: RootId) -> Result<Root, WorkspaceError> {
         let root = self.workspace.remove(id)?;
         self.roots_changed();
-        crate::remote::lifecycle::release_roots(self, vec![root.path.clone()]);
         Ok(root)
     }
 
@@ -797,7 +839,6 @@ impl App {
     /// Refused while a project replace writes files.
     pub fn open_workspace(&mut self, ws: Workspace) {
         if !self.replace_allows_switch(self.t("ws.open_title")) {
-            crate::remote::lifecycle::release_roots(self, ws.paths());
             return;
         }
         if let Some(message) = self.sessions_closing_message() {
@@ -853,7 +894,6 @@ impl App {
     /// open): the unsaved-files question, then the switch.
     pub(crate) fn open_workspace_closing_sessions(&mut self, ws: Workspace) {
         if !self.replace_allows_switch(self.t("ws.open_title")) {
-            crate::remote::lifecycle::release_roots(self, ws.paths());
             return;
         }
         let unsaved: Vec<String> = self
@@ -894,15 +934,12 @@ impl App {
     /// buffers are in the recovery folder; when that write fails nothing is discarded.
     pub(crate) fn answer_open_workspace(&mut self, ws: Workspace, button: usize) {
         if !self.replace_allows_switch(self.t("ws.open_title")) {
-            // A `/ws open` of server folders that does not switch: the helper closes them.
-            crate::remote::lifecycle::release_roots(self, ws.paths());
             return;
         }
         match button {
             0 => {
                 for i in 0..self.docs.len() {
                     if self.docs[i].is_modified() && save_doc(self, i) != SaveOutcome::Saved {
-                        crate::remote::lifecycle::release_roots(self, ws.paths());
                         return;
                     }
                 }
@@ -919,10 +956,7 @@ impl App {
                             self.info(self.tf("quit.kept", &[("files", &list.join(", "))]));
                         }
                     }
-                    Err(e) => {
-                        crate::remote::lifecycle::release_roots(self, ws.paths());
-                        self.error(e)
-                    }
+                    Err(e) => self.error(e),
                 }
             }
             _ => {}
@@ -938,14 +972,8 @@ impl App {
         path: &Path,
         seen: Option<&DiskVersion>,
     ) -> Result<(), String> {
-        // The file is written on this disk (SEC-R8): refused in a remote window here, not only
-        // by the command guard.
-        if self.is_remote() {
-            return Err(crate::place::not_available(
-                self.lang(),
-                "Saving a workspace file",
-            ));
-        }
+        // LOCAL's folders to a file on this disk: the command guard refuses `/ws save` while an
+        // SSH place is active, and `App.workspace` never holds a server folder.
         let shown = path.display();
         if let Some(p) = self.workspace.non_utf8_root() {
             return Err(self.tf(
@@ -963,13 +991,13 @@ impl App {
         let seen = match seen {
             Some(v) => v,
             None => {
-                // place: guarded (a remote window returned at the top)
+                // place: guarded (a local path: LOCAL's workspace file, see the top)
                 if path.symlink_metadata().is_ok() {
                     return Err(format!(
                         "{shown} exists; /ws save does not replace another file"
                     ));
                 }
-                // place: guarded (a remote window returned at the top)
+                // place: guarded (a local path: LOCAL's workspace file, see the top)
                 // An absent file is a version too: one created meanwhile is refused.
                 fresh = DiskVersion::of_path(path).map_err(|e| format!("{shown}: {e}"))?;
                 &fresh
@@ -980,18 +1008,18 @@ impl App {
         let base = path
             .parent()
             .filter(|d| !d.as_os_str().is_empty())
-            // place: guarded (a remote window returned at the top)
+            // place: guarded (a local path: LOCAL's workspace file, see the top)
             .and_then(|d| d.canonicalize().ok())
             .zip(path.file_name())
             .map_or_else(|| path.to_path_buf(), |(d, n)| d.join(n));
         let mut doc = Document::untitled();
         doc.buffer.insert_text(&self.workspace.to_toml(&base));
-        // place: guarded (a remote window returned at the top)
+        // place: guarded (a local path: LOCAL's workspace file, see the top)
         doc.save_as_seen(path, seen)
             .map_err(|e| format!("{shown}: {e}"))?;
-        // place: guarded (a remote window returned at the top)
+        // place: guarded (a local path: LOCAL's workspace file, see the top)
         let file = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-        // place: guarded (a remote window returned at the top)
+        // place: guarded (a local path: LOCAL's workspace file, see the top)
         // What was just written is the version the next save onto this file may replace.
         // (A write landing between the save and this read would be taken as ours.)
         let version = DiskVersion::of_path(path).ok();
@@ -1008,16 +1036,8 @@ impl App {
         if self.workspace.is_empty() {
             return;
         }
-        // A remote window's roots are server folders: they never go to the local list (AC-R20,
-        // SEC-R27). They go first in the recent remote list instead, as a local `/ws open` goes
-        // first in the local one (R28e: `/ws open`, a D31 replace).
-        if self.is_remote() {
-            if let Some(target) = self.remote_target().map(str::to_string) {
-                self.remote_ui
-                    .record_recent(&target, self.workspace.paths());
-            }
-            return;
-        }
+        // `App.workspace` is LOCAL's: a server folder never goes to the local list (AC-R20,
+        // SEC-R27).
         // TOML cannot hold such a path: the entry would fail the whole list's write (or
         // come back as another, missing folder), so this workspace is not listed.
         if let Some(p) = self.workspace.non_utf8_root() {
@@ -1080,11 +1100,8 @@ impl App {
         }
         // Late answers are about files of the folder left: none lands in the new workspace.
         self.place_jobs.clear();
-        let old = self.workspace.paths();
         self.workspace = ws;
         self.roots_changed();
-        // `/ws open` in a remote window: the server folders left are closed on the helper.
-        crate::remote::lifecycle::release_roots(self, old);
         // Results of the old workspace that were not searched again over the new one.
         commands::search::clear_stale(self);
         self.sync_mode();
@@ -1108,24 +1125,6 @@ impl App {
         for i in (0..self.terminal.tabs.len()).rev() {
             commands::terminal::close_tab(self, i);
         }
-    }
-
-    /// `remote.disconnect` after its question (R29): every terminal, AI session and tab closes
-    /// (unsaved text was saved or kept in the recovery folder by the question), late answers
-    /// and a pending folder check are dropped, and the window has no folder. The caller then
-    /// ends the link and turns the window local.
-    pub(crate) fn empty_for_disconnect(&mut self) {
-        self.close_sessions();
-        for i in (0..self.docs.len()).rev() {
-            self.close_doc(i);
-        }
-        self.place_jobs.clear();
-        // A late Add Folder answer would name a server folder in a window turning local.
-        self.ws_job = None;
-        self.workspace = Workspace::empty();
-        self.roots_changed();
-        commands::search::clear_stale(self);
-        self.sync_mode();
     }
 
     /// Roots are not replaced while a project replace writes files: the tabs it hands

@@ -6,25 +6,19 @@
 //! AC-S2 test of row S6 (one git per place).
 
 use std::ffi::OsStr;
-use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use vr_core::{DiskState, DocError, Document, FsEvent, OwnWrites, Saved, WatchError};
-use vr_fs::ops::{BatchResult, FsOpError};
-use vr_fs::{Node, PlaceKind, SaveHow, Seen, WatchSet, WorkspaceFs};
 use vr_git::{GitError, GitExec, Limits, Output, PathProbe};
 use vr_remote::fs::RemoteFs;
 use vr_remote::remote::Remote;
 
 use crate::app::{App, NoticeLevel};
 use crate::app_tests::test_app;
-use crate::git_tests::{Fixture, wait, wait_marks};
-use crate::place::RemotePlace;
+use crate::git_tests::{Fixture, wait};
 use crate::places::{Live, SshState, SshWorkspace};
 use crate::workspace::Workspace;
 use vr_core::place::{At, PlaceId};
@@ -89,106 +83,6 @@ impl GitExec for NoGit {
     fn shutdown(&self) {}
 }
 
-/// The window's remote file system; counts the watches asked for under a `.git` folder, so a
-/// test tells a watch through the window's `WatchSet` from a local one on the same path.
-struct Counted {
-    inner: RemoteFs,
-    git_watches: Arc<AtomicUsize>,
-}
-
-impl WorkspaceFs for Counted {
-    fn kind(&self) -> PlaceKind {
-        self.inner.kind()
-    }
-    fn open_doc(&self, path: &Path, max: u64, outside: bool) -> Result<Document, DocError> {
-        self.inner.open_doc(path, max, outside)
-    }
-    fn save_doc(&self, doc: &mut Document, how: SaveHow<'_>) -> Result<Saved, DocError> {
-        self.inner.save_doc(doc, how)
-    }
-    fn seen(&self, path: &Path) -> Result<Seen, DocError> {
-        self.inner.seen(path)
-    }
-    fn reload_doc(&self, doc: &mut Document) -> Result<(), DocError> {
-        self.inner.reload_doc(doc)
-    }
-    fn check_doc(&self, doc: &mut Document) -> DiskState {
-        self.inner.check_doc(doc)
-    }
-    fn children(&self, root: &Path, dir: &Path, h: bool, i: bool) -> io::Result<Vec<Node>> {
-        self.inner.children(root, dir, h, i)
-    }
-    fn is_dir(&self, p: &Path) -> bool {
-        self.inner.is_dir(p)
-    }
-    fn create_file(&self, p: &Path) -> Result<(), FsOpError> {
-        self.inner.create_file(p)
-    }
-    fn create_dir(&self, p: &Path) -> Result<(), FsOpError> {
-        self.inner.create_dir(p)
-    }
-    fn rename(&self, from: &Path, to: &Path) -> Result<(), FsOpError> {
-        self.inner.rename(from, to)
-    }
-    fn copy(&self, from: &Path, to: &Path) -> Result<(), FsOpError> {
-        self.inner.copy(from, to)
-    }
-    fn move_to(&self, from: &Path, dest_dir: &Path) -> Result<PathBuf, FsOpError> {
-        self.inner.move_to(from, dest_dir)
-    }
-    fn delete(&self, paths: &[PathBuf]) -> BatchResult {
-        self.inner.delete(paths)
-    }
-    fn watcher(&self, tx: Sender<FsEvent>) -> Result<Box<dyn WatchSet>, WatchError> {
-        Ok(Box::new(CountedSet {
-            inner: self.inner.watcher(tx)?,
-            git_watches: self.git_watches.clone(),
-        }))
-    }
-}
-
-struct CountedSet {
-    inner: Box<dyn WatchSet>,
-    git_watches: Arc<AtomicUsize>,
-}
-
-impl CountedSet {
-    fn count(&self, p: &Path) {
-        if p.components().any(|c| c.as_os_str() == ".git") {
-            self.git_watches.fetch_add(1, Ordering::SeqCst);
-        }
-    }
-}
-
-impl WatchSet for CountedSet {
-    fn watch(&mut self, p: &Path) -> Result<(), WatchError> {
-        self.count(p);
-        self.inner.watch(p)
-    }
-    fn unwatch(&mut self, p: &Path) {
-        self.inner.unwatch(p)
-    }
-    fn watch_dir(&mut self, dir: &Path) -> Result<(), WatchError> {
-        self.count(dir);
-        self.inner.watch_dir(dir)
-    }
-    fn unwatch_dir(&mut self, dir: &Path) {
-        self.inner.unwatch_dir(dir)
-    }
-    fn watch_dirs(&mut self, dirs: &[PathBuf]) -> Vec<(PathBuf, WatchError)> {
-        for d in dirs {
-            self.count(d);
-        }
-        self.inner.watch_dirs(dirs)
-    }
-    fn unwatch_dirs(&mut self, dirs: &[PathBuf]) {
-        self.inner.unwatch_dirs(dirs)
-    }
-    fn own_writes(&self) -> OwnWrites {
-        self.inner.own_writes()
-    }
-}
-
 /// The in-process helper; it must outlive the window's use of the link.
 struct Server {
     _install: tempfile::TempDir,
@@ -215,25 +109,31 @@ fn window(ws: Workspace) -> (App, Server) {
     )
 }
 
-/// Turns `app` remote on `server`, with git run through `exec` (one fresh exec per call).
+/// Moves `app`'s LOCAL folders to a new SSH place on `server` (LOCAL keeps none), with the
+/// place's git run through `exec` (one fresh exec per call); the place is made active and its
+/// git started. The S10a2 form of the old "window turns remote".
 fn go_remote(
     app: &mut App,
     server: &Server,
     exec: impl Fn() -> Arc<dyn GitExec> + Send + Sync + 'static,
-) -> Arc<AtomicUsize> {
+) -> PlaceId {
+    let roots = std::mem::replace(&mut app.workspace, Workspace::empty()).paths();
+    app.roots_changed();
+    let (first, rest) = roots.split_first().expect("a folder");
+    let id = add_place(app, server, first, true, exec);
     let fs = RemoteFs::new(server.remote.clone());
-    for p in app.workspace.paths() {
-        fs.open_root(&p).expect("the helper opens the root");
+    let s = app.places.ssh_mut(id).unwrap();
+    for r in rest {
+        fs.open_root(r).expect("the helper opens the root");
+        s.ws.add_checked(r.clone()).unwrap();
     }
-    let git_watches = Arc::new(AtomicUsize::new(0));
-    let fs: Arc<dyn WorkspaceFs> = Arc::new(Counted {
-        inner: fs,
-        git_watches: git_watches.clone(),
-    });
-    app.git.test_exec = Some(Arc::new(exec));
-    app.become_remote(RemotePlace::new(server.remote.clone(), fs))
-        .expect("a local window turns remote");
-    git_watches
+    s.git.debounce = Duration::ZERO;
+    s.git.rest = Duration::ZERO;
+    app.places.last = id;
+    app.focus = crate::app::Focus::Editor;
+    app.start_git();
+    crate::git::roots_changed(app);
+    id
 }
 
 /// The server's own exec behind a spy: `runs` counts the git commands sent to the helper.
@@ -250,15 +150,36 @@ fn server_exec(
     }
 }
 
-/// A remote window on `root`, git started through the helper.
-/// Also returns the git commands sent to the helper and the `.git` watches asked of the
-/// window's file system.
-fn remote_single(root: &Path) -> (App, Server, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+/// An SSH place on `root`, git started through the helper, LOCAL without a folder. Also
+/// returns the git commands sent to the helper.
+fn remote_single(root: &Path) -> (App, Server, Arc<AtomicUsize>, PlaceId) {
     let (mut app, server) = window(Workspace::single(root.to_path_buf()));
     let runs = Arc::new(AtomicUsize::new(0));
-    let watches = go_remote(&mut app, &server, server_exec(&server, &runs));
-    app.start_git();
-    (app, server, runs, watches)
+    let id = go_remote(&mut app, &server, server_exec(&server, &runs));
+    (app, server, runs, id)
+}
+
+/// SSH place `id`'s own git.
+fn place_git(app: &App, id: PlaceId) -> &crate::git::GitState {
+    crate::git::git_of(app, id).expect("the place's git")
+}
+
+/// The marks of the active document (a file of place `id`) for its current text.
+fn wait_place_marks(app: &mut App, id: PlaceId) -> Vec<vr_git::LineChange> {
+    let mut got = None;
+    wait(app, "gutter marks", |a| {
+        let Some(doc) = a.active_doc() else {
+            return false;
+        };
+        let Some(path) = doc.path.clone() else {
+            return false;
+        };
+        got = crate::git::marks_for_at(a, &At::new(id, path))
+            .filter(|(v, _)| *v == doc.buffer.version())
+            .map(|(_, m)| m.to_vec());
+        got.is_some()
+    });
+    got.unwrap()
 }
 
 fn status_text(app: &App) -> String {
@@ -286,21 +207,18 @@ fn remote_git_branch_and_ahead_behind_come_from_the_server_and_follow_its_git_fo
     f.git(&["checkout", "-q", "up"]);
     f.commit("b.txt", "b\n", "c4");
     f.git(&["checkout", "-q", "main"]);
-    let (mut app, _server, runs, watches) = remote_single(&f.dir);
-    app.open_path(&p).unwrap();
+    let (mut app, _server, runs, id) = remote_single(&f.dir);
+    open_in_place(&mut app, id, &p);
     wait(&mut app, "branch", |a| status_text(a) == "main ↑2 ↓1");
     assert!(
         runs.load(Ordering::SeqCst) > 0,
         "git ran through the helper"
     );
-    assert!(
-        watches.load(Ordering::SeqCst) >= 2,
-        "the git folder and refs are watched through the window's WatchSet"
-    );
-    assert_eq!(app.git.repo_count(), 1);
+    assert_eq!(place_git(&app, id).repo_count(), 1);
+    assert_eq!(app.git.repo_count(), 0, "LOCAL's git holds nothing");
 
-    // A commit and a branch made on the server: only the `.git` watch through the window's
-    // WatchSet tells the window (nothing in the editor changed).
+    // A commit and a branch made on the server: only the place's `.git` watch tells the
+    // window (nothing in the editor changed).
     f.git(&["commit", "-q", "--allow-empty", "-m", "c5"]);
     wait(&mut app, "ahead 3", |a| status_text(a) == "main ↑3 ↓1");
     f.git(&["checkout", "-q", "-b", "feature"]);
@@ -313,11 +231,14 @@ fn remote_git_gutter_and_blame_come_from_the_server() {
     let f = Fixture::new();
     let p = f.commit("a.txt", "alpha\nbeta\n", "Add alpha");
     let when = f.last_time();
-    let (mut app, _server, runs, _) = remote_single(&f.dir);
+    let (mut app, _server, runs, id) = remote_single(&f.dir);
+    // A place's git takes LOCAL's settings when it is bound to its link (`settings_of`), so
+    // the clock goes on both.
     app.git.now_secs = Some(when + 2 * 86_400);
+    app.places.ssh_mut(id).unwrap().git.now_secs = Some(when + 2 * 86_400);
     app.settings.git_inline_blame = true;
-    app.open_path(&p).unwrap();
-    assert_eq!(wait_marks(&mut app), vec![]);
+    open_in_place(&mut app, id, &p);
+    assert_eq!(wait_place_marks(&mut app, id), vec![]);
     wait(&mut app, "inline blame", |a| {
         crate::git::inline_text(a).is_some()
     });
@@ -330,28 +251,9 @@ fn remote_git_gutter_and_blame_come_from_the_server() {
     for c in "x".chars() {
         app.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
     }
-    let marks = wait_marks(&mut app);
+    let marks = wait_place_marks(&mut app, id);
     assert_eq!(marks.len(), 1, "{marks:?}");
     assert!(runs.load(Ordering::SeqCst) > 0);
-}
-
-#[test]
-fn remote_git_local_repos_go_when_the_window_turns_remote() {
-    let f = Fixture::new();
-    f.commit("a.txt", "1\n", "c1");
-    let (mut app, server) = window(Workspace::single(f.dir.clone()));
-    app.git.options = f.options();
-    app.start_git();
-    wait(&mut app, "local branch", |a| status_text(a) == "main");
-    let runs = Arc::new(AtomicUsize::new(0));
-    go_remote(&mut app, &server, server_exec(&server, &runs));
-    f.git(&["checkout", "-q", "-b", "on-server"]);
-    wait(&mut app, "server branch", |a| status_text(a) == "on-server");
-    assert!(
-        runs.load(Ordering::SeqCst) > 0,
-        "found again through the helper"
-    );
-    assert_eq!(app.git.repo_count(), 1, "the local repo was dropped");
 }
 
 // ---- AC-R12: no git on the host ------------------------------------------------------------
@@ -367,11 +269,10 @@ fn remote_git_without_git_on_the_host_gives_one_notice_and_the_rest_works() {
     let (mut app, server) = window(ws);
     let runs = Arc::new(AtomicUsize::new(0));
     let r = runs.clone();
-    go_remote(&mut app, &server, move || -> Arc<dyn GitExec> {
+    let id = go_remote(&mut app, &server, move || -> Arc<dyn GitExec> {
         Arc::new(NoGit { runs: r.clone() })
     });
-    app.start_git();
-    wait(&mut app, "discovery", |x| !x.git.discovering());
+    wait(&mut app, "discovery", |x| !place_git(x, id).discovering());
     let t = Instant::now();
     for i in 0..5 {
         app.tick(t + Duration::from_millis(400 * i));
@@ -381,20 +282,27 @@ fn remote_git_without_git_on_the_host_gives_one_notice_and_the_rest_works() {
     assert_eq!(
         warnings(&app),
         vec![crate::git::no_git_notice(crate::i18n::Lang::En, &host)],
-        "one notice for the window, not one per root"
+        "one notice for the place, not one per root"
     );
     assert!(warnings(&app)[0].contains(&host));
     // Everything else works: the file opens and edits, nothing git is drawn.
-    app.open_path(&pa).unwrap();
+    open_in_place(&mut app, id, &pa);
     assert_eq!(app.active_doc().unwrap().path.as_deref(), Some(&*pa));
     assert_eq!(crate::git::status_label(&app), None);
-    assert_eq!(app.git.marks_for(&pa), None);
-    assert_eq!(app.git.repo_count(), 0);
+    assert_eq!(
+        crate::git::marks_for_at(&app, &At::new(id, pa.clone())),
+        None
+    );
+    assert_eq!(place_git(&app, id).repo_count(), 0);
     // A root added later does not repeat it.
     let c = Fixture::new();
-    app.workspace.add(&c.dir).unwrap();
+    RemoteFs::new(server.remote.clone())
+        .open_root(&c.dir)
+        .unwrap();
+    let s = app.places.ssh_mut(id).unwrap();
+    s.ws.add_checked(c.dir.clone()).unwrap();
     crate::git::roots_changed(&mut app);
-    wait(&mut app, "discovery", |x| !x.git.discovering());
+    wait(&mut app, "discovery", |x| !place_git(x, id).discovering());
     app.tick(Instant::now());
     assert_eq!(warnings(&app).len(), 1, "{:?}", warnings(&app));
 }
@@ -467,8 +375,6 @@ fn remote_git_parent_repo_label_uses_the_server_home_not_the_local_one() {
     let (mut app, _) = test_app(&root);
     app.workspace = Workspace::single(root.clone());
     app.roots_changed();
-    app.git.debounce = Duration::ZERO;
-    app.git.rest = Duration::ZERO;
     let install = tempfile::tempdir().unwrap();
     let home = f.base.clone();
     let (remote, _handle) = vr_remote::testkit::remote_with_info(
@@ -488,9 +394,8 @@ fn remote_git_parent_repo_label_uses_the_server_home_not_the_local_one() {
         remote,
     };
     let runs = Arc::new(AtomicUsize::new(0));
-    go_remote(&mut app, &server, server_exec(&server, &runs));
-    app.start_git();
-    app.open_path(&root.join("a.txt")).unwrap();
+    let id = go_remote(&mut app, &server, server_exec(&server, &runs));
+    open_in_place(&mut app, id, &root.join("a.txt"));
     wait(&mut app, "parent label", |a| {
         status_text(a).contains("parent repo")
     });
@@ -524,9 +429,8 @@ fn remote_git_hello_without_git_gives_the_no_git_notice_once() {
         remote,
     };
     let runs = Arc::new(AtomicUsize::new(0));
-    go_remote(&mut app, &server, server_exec(&server, &runs));
-    app.start_git();
-    wait(&mut app, "discovery", |x| !x.git.discovering());
+    let id = go_remote(&mut app, &server, server_exec(&server, &runs));
+    wait(&mut app, "discovery", |x| !place_git(x, id).discovering());
     let t = Instant::now();
     for i in 0..5 {
         app.tick(t + Duration::from_millis(400 * i));
@@ -550,10 +454,13 @@ fn remote_git_hostile_blame_author_and_summary_are_drawn_sanitized() {
         &["commit", "-q", "--cleanup=verbatim", "-m", "Fix\x1b[2Jme"],
     );
     let when = f.last_time();
-    let (mut app, _server, _runs, _) = remote_single(&f.dir);
+    let (mut app, _server, _runs, id) = remote_single(&f.dir);
+    // A place's git takes LOCAL's settings when it is bound to its link (`settings_of`), so
+    // the clock goes on both.
     app.git.now_secs = Some(when + 2 * 86_400);
+    app.places.ssh_mut(id).unwrap().git.now_secs = Some(when + 2 * 86_400);
     app.settings.git_inline_blame = true;
-    app.open_path(&p).unwrap();
+    open_in_place(&mut app, id, &p);
     wait(&mut app, "inline blame", |a| {
         crate::git::inline_text(a).is_some()
     });
@@ -878,31 +785,6 @@ fn remote_git_watcher_refuses_another_places_file_system() {
         "its own place's file system"
     );
     assert!(!crate::git::watcher_made(a, &server.remote, of_b));
-}
-
-/// B5: in the old single-place remote window a tab still tagged LOCAL (a `/keys` or AI-diff
-/// tab given a server path by Save As) is the window's, as every document there was before
-/// places: its gutter and its blame come from the window's git.
-#[test]
-fn remote_git_local_tagged_tab_in_the_old_window_is_the_window_place() {
-    let f = Fixture::new();
-    let p = f.commit("a.txt", "alpha\nbeta\n", "Add alpha");
-    let when = f.last_time();
-    let (mut app, _server, runs, _) = remote_single(&f.dir);
-    app.git.now_secs = Some(when + 2 * 86_400);
-    app.settings.git_inline_blame = true;
-    app.open_path(&p).unwrap();
-    let i = app.active;
-    app.views[i].place = PlaceId::LOCAL;
-    wait(&mut app, "inline blame", |a| {
-        crate::git::inline_text(a).is_some()
-    });
-    assert_eq!(status_text(&app), "main");
-    crate::app_tests::ctrl_i(&mut app);
-    app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
-    let marks = wait_marks(&mut app);
-    assert_eq!(marks.len(), 1, "{marks:?}");
-    assert!(runs.load(Ordering::SeqCst) > 0);
 }
 
 // ---- QC S6: same path on two places, an unlinked place over a decoy repo ------------------
