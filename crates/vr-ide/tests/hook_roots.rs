@@ -573,3 +573,173 @@ fn no_grant_gives_none_of_it() {
         assert!(!n.contains(".roots"), "{n}");
     }
 }
+
+// ---- QC P4-6 re-check (D141-D143) -------------------------------------------------------------
+
+fn sh(tool: &str, cmd: &str, cwd: &Path) -> Vec<u8> {
+    call(tool, json!({ "command": cmd }), Some(cwd))
+}
+
+/// A session in `state` granted `roots`, its own hand-off file (when given) exempt as `start_run`
+/// does; returns its files and its settings' hook command.
+fn granted(
+    state: &Path,
+    roots: &[PathBuf],
+    handoff: Option<&Path>,
+) -> (usage::SessionFiles, String) {
+    let (own, mut exempt) = roots::own_folders(Some(state), None);
+    exempt.extend(handoff.map(Path::to_path_buf));
+    let grant = Grant {
+        roots: roots.to_vec(),
+        own,
+        exempt,
+    };
+    let files =
+        usage::prepare_claude_granted(state, Path::new(BIN), &[], &[], Some(&grant)).unwrap();
+    let settings: Value = serde_json::from_slice(&std::fs::read(&files.settings).unwrap()).unwrap();
+    let pre = settings["hooks"]["PreToolUse"].as_array().unwrap();
+    let ours = pre.iter().find(|e| e["matcher"] == MATCHER).unwrap();
+    let cmd = ours["hooks"][0]["command"].as_str().unwrap().to_string();
+    (files, cmd)
+}
+
+/// D141 / D143 through the real binary: shell commands naming a removed root are denied (Bash,
+/// PowerShell, Monitor), live roots and outside paths are not, a session may write its own
+/// hand-off file and no other session's.
+#[test]
+fn the_real_hook_guards_shell_commands_and_hand_off_files() {
+    let s = Session::new();
+    let outside = tempfile::tempdir().unwrap();
+    let out_dir = outside.path().canonicalize().unwrap();
+    let (a, b) = (s.a.clone(), s.b.clone());
+    let handoffs = [
+        s.state.join("ai/handoff/1-aaaa"),
+        s.state.join("ai/handoff/2-bbbb"),
+    ];
+    let mut sessions: Vec<_> = handoffs
+        .iter()
+        .map(|h| granted(&s.state, &[a.clone(), b.clone()], Some(h)))
+        .collect();
+    let cmd = sessions[0].1.clone();
+    let (own, other) = (handoffs[0].clone(), handoffs[1].clone());
+    let (da, db) = (a.display(), b.display());
+    let cmds = [
+        format!("rm -rf {db}/f.txt"),
+        format!("sed -i s/x/y/ {db}/f.txt"),
+        format!("echo hi > {db}/f.txt"),
+        format!("cp {da}/f.txt {db}/g.txt"),
+        format!("cd {db} && ls"),
+        format!("cd {db} && rm f.txt"),
+        format!("cd {db}\nrm f.txt"),
+        format!("echo hi >> '{db}/f.txt'"),
+    ];
+    // While b is a root: the hook has no opinion on any of them.
+    for c in &cmds {
+        silent(&s.run(&cmd, &sh("Bash", c, &a)), &format!("before: {c}"));
+    }
+    for (files, _) in &mut sessions {
+        files
+            .roots
+            .as_mut()
+            .unwrap()
+            .update(std::slice::from_ref(&a))
+            .unwrap();
+    }
+    for c in &cmds {
+        let o = s.run(&cmd, &sh("Bash", c, &a));
+        denied(&o, &format!("after: {c}"));
+        assert!(
+            o.err.contains("removed from the workspace"),
+            "{c}: {}",
+            o.err
+        );
+    }
+    for t in ["PowerShell", "Monitor"] {
+        denied(&s.run(&cmd, &sh(t, &format!("rm {db}/f.txt"), &a)), t);
+    }
+    // cwd inside the removed root
+    denied(&s.run(&cmd, &sh("Bash", "ls", &b)), "cwd in removed root");
+    // live root and outside paths stay silent
+    for c in [
+        format!("rm {da}/f.txt"),
+        format!("echo hi > {da}/new.txt"),
+        format!("sed -i s/x/y/ {da}/f.txt"),
+        format!("cp {da}/f.txt {}/g.txt", out_dir.display()),
+        "ls".to_string(),
+    ] {
+        silent(&s.run(&cmd, &sh("Bash", &c, &a)), &format!("live: {c}"));
+    }
+    // own hand-off file: writable; another session's and vr-ide's state: denied
+    let echo = |p: &Path| sh("Bash", &format!("echo done > {}", p.display()), &a);
+    silent(&s.run(&cmd, &echo(&own)), "own hand-off, shell");
+    denied(&s.run(&cmd, &echo(&other)), "other hand-off, shell");
+    denied(
+        &s.run(&cmd, &echo(&s.state.join("ai-away"))),
+        "ai-away, shell",
+    );
+    for t in ["Write", "Edit", "MultiEdit", "NotebookEdit"] {
+        let key = if t == "NotebookEdit" {
+            "notebook_path"
+        } else {
+            "file_path"
+        };
+        let call_on = |p: &Path| call(t, json!({ key: p }), None);
+        silent(&s.run(&cmd, &call_on(&own)), &format!("own via {t}"));
+        denied(&s.run(&cmd, &call_on(&other)), &format!("other via {t}"));
+        denied(
+            &s.run(&cmd, &call_on(&s.state.join("ai-usage/x.roots"))),
+            &format!("state via {t}"),
+        );
+    }
+    // the Read tool may read the other session's file (only shell reads are refused)
+    silent(
+        &s.run(&cmd, &call("Read", json!({ "file_path": other }), None)),
+        "Read tool on other hand-off",
+    );
+}
+
+/// D141: the run restarted after a removal is not told about the removed root at all (its roots
+/// file names only `a`; the App-side half of the restart is `the_session_restarts_without_the_
+/// removed_root` in src/ai/roots_tests.rs): the real hook is silent, claude's own prompt applies.
+#[test]
+fn a_restarted_run_is_silent_about_the_removed_root() {
+    let s = Session::new();
+    let (files, cmd) = granted(&s.state, std::slice::from_ref(&s.a), None);
+    let roots_file = files.roots.as_ref().unwrap().path.clone();
+    let now = roots::read_roots(&roots_file).unwrap();
+    assert_eq!((now.current, now.revoked), (vec![s.a.clone()], vec![]));
+    silent(
+        &s.run(
+            &cmd,
+            &sh("Bash", &format!("rm {}/f.txt", s.b.display()), &s.a),
+        ),
+        "restarted run, removed root: hook silent",
+    );
+}
+
+/// A hook that hangs (stdin never closes) is refused (exit 2) by its own watchdog, well before
+/// claude's 10 s timeout: here on a session's real roots file, within 3 to 8 s.
+#[test]
+fn a_hung_hook_is_refused_within_about_five_seconds() {
+    let s = Session::new();
+    let file = s.roots_file();
+    let t = Instant::now();
+    let mut child = Command::new(BIN)
+        .arg("hook-roots")
+        .arg(&file)
+        .env("HOME", &s.home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stdin = child.stdin.take().unwrap(); // held open, nothing written
+    let out = bounded(child);
+    let took = t.elapsed();
+    drop(stdin);
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(
+        took >= Duration::from_secs(3) && took <= Duration::from_secs(8),
+        "{took:?}"
+    );
+}

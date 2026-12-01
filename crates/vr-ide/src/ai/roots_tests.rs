@@ -1524,3 +1524,76 @@ fn no_roots_file_means_no_grant() {
         e.app.notices
     );
 }
+
+/// D141: after a root is removed the session restarts without it, on its conversation. (The
+/// restarted run's real hook is checked with the built binary in tests/hook_roots.rs,
+/// `a_restarted_run_is_silent_about_the_removed_root`: an integration test is the only place
+/// cargo provides the binary's path.)
+#[test]
+fn the_session_restarts_without_the_removed_root() {
+    let mut e = Env::new();
+    let b = e.add("b");
+    e.start(0);
+    let first = e.starts(1).remove(0);
+    let old_file = hook_file(&first.settings);
+    e.idle(0);
+    let pid = e.app.ai.sessions[0].tab.pid();
+    e.remove(&b);
+    let l = e.pass_until_starts(2);
+    let second = &l[1];
+    let bs = b.to_str().unwrap();
+    assert!(first.argv.iter().any(|w| w == bs));
+    assert!(!second.argv.iter().any(|w| w == bs), "{:?}", second.argv);
+    assert!(!allows(&second.settings).iter().any(|r| r.contains(bs)));
+    let at = second.argv.iter().position(|w| w == "--resume").unwrap();
+    assert_eq!(second.argv[at + 1], ID);
+    assert_ne!(e.app.ai.sessions[0].tab.pid(), pid);
+    let new_file = hook_file(&second.settings);
+    assert_ne!(new_file, old_file);
+    assert!(
+        !old_file.exists(),
+        "old roots file removed with the old run"
+    );
+    let now = read_roots(&new_file).unwrap();
+    assert_eq!((now.current, now.revoked), (vec![e.a.clone()], vec![]));
+}
+
+/// The version gate: older than 2.1.295 or unknown: no grant and one notice; 2.1.295 and
+/// newer: granted, no notice.
+#[test]
+fn the_version_gate_boundaries() {
+    for (version, granted) in [
+        (Some("2.1.294"), false),
+        (Some("2.0.99"), false),
+        (None, false),
+        (Some("2.1.295"), true),
+        (Some("2.1.296"), true),
+        (Some("2.2.0"), true),
+        (Some("3.0.0"), true),
+    ] {
+        let mut e = Env::new();
+        e.add("b");
+        let real = e.d.path().join("versions/2.1.332");
+        let link = e.d.path().join("claude");
+        std::fs::remove_file(&link).unwrap();
+        match version {
+            None => std::fs::rename(&real, &link).unwrap(),
+            Some(v) => {
+                let new = e.d.path().join("versions").join(v);
+                std::fs::rename(&real, &new).unwrap();
+                symlink(&new, &link).unwrap();
+            }
+        }
+        e.start(0);
+        e.start(0);
+        let l = e.starts(2);
+        for s in &l {
+            let has = s.argv.iter().any(|w| w == "--add-dir");
+            assert_eq!(has, granted, "{version:?} {:?}", s.argv);
+            assert_eq!(s.settings.get("hooks").is_some(), granted, "{version:?}");
+        }
+        let warn = e.app.tf("ai_roots.old_claude", &[("version", &"2.1.295")]);
+        let n = e.app.notices.iter().filter(|n| n.text == warn).count();
+        assert_eq!(n, usize::from(!granted), "{version:?}: {:?}", e.app.notices);
+    }
+}
