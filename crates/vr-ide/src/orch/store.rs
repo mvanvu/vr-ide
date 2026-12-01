@@ -1327,6 +1327,45 @@ pub fn append_team_file(repo: &Path, name: &str, text: &str) -> Result<()> {
     Ok(())
 }
 
+/// Size and modification time of `.ai-dev-team/workspace/<name>`, no link followed at any step;
+/// `None` when it is missing, not a regular file, or the folders cannot be opened. For the run
+/// report (R1): whether the board changed since the last look, and whether the report is older.
+pub fn team_file_stamp(repo: &Path, name: &str) -> Option<(u64, i64, i64)> {
+    if name.is_empty() || name.contains('/') || name.starts_with('.') {
+        return None;
+    }
+    let team = open_team_dir(repo).ok()?;
+    let ws = open_workspace(&team, repo, TEAM_DIR, false).ok()?;
+    let st = rustix::fs::statat(&ws, name, AtFlags::SYMLINK_NOFOLLOW).ok()?;
+    (FileType::from_raw_mode(st.st_mode) == FileType::RegularFile).then_some((
+        st.st_size as u64,
+        st.st_mtime as i64,
+        st.st_mtime_nsec as i64,
+    ))
+}
+
+/// Replaces `.ai-dev-team/workspace/<name>` with `body` (0644), no link followed at any step: a
+/// temp file renamed into place under the workspace flock, so a reader never sees half of it and
+/// a link at `name` is replaced, never written through. Capped like a board file. For the run
+/// report (R1), which vr-ide rebuilds whole each time.
+pub fn write_team_file(repo: &Path, name: &str, body: &[u8]) -> Result<()> {
+    if name.is_empty() || name.contains('/') || name.starts_with('.') {
+        return Err(StoreError::NotARegularFile(name.to_owned()));
+    }
+    if body.len() as u64 > MAX_FILE {
+        return Err(StoreError::TooLarge(name.to_owned()));
+    }
+    let team = open_team_dir(repo)?;
+    let ws = open_workspace(&team, repo, TEAM_DIR, false)?;
+    rustix::fs::flock(&ws, FlockOperation::LockExclusive)?;
+    let tmp = write_temp(&ws, name, body, Mode::from_raw_mode(0o644))?;
+    if let Err(e) = rustix::fs::renameat(&ws, tmp.as_str(), &ws, name) {
+        let _ = rustix::fs::unlinkat(&ws, tmp.as_str(), AtFlags::empty());
+        return Err(e.into());
+    }
+    Ok(())
+}
+
 /// Writes `body` to a fresh temp file beside `name` (O_EXCL, no-follow, fsynced) and returns
 /// the temp name; the caller renames it into place or unlinks it.
 fn write_temp(dir: &OwnedFd, name: &str, body: &[u8], mode: Mode) -> Result<String> {

@@ -568,6 +568,25 @@ impl TeamAccounts {
                 }
                 self.current_shared = to_shared;
                 self.current = to.clone();
+                if !resumed.is_empty() && from != to {
+                    // R1: the team's switch goes into vr-ide's run log, for the run report.
+                    let ev = crate::ai::run_log::Event::Switch {
+                        at: now,
+                        tool: TOOL.to_string(),
+                        from: from.clone(),
+                        to: to.clone(),
+                        reason: crate::ai::run_log::Reason::Limit,
+                        team: true,
+                        away: false,
+                        limited_until: None,
+                        from_five_hour: None,
+                        from_seven_day: None,
+                    };
+                    if let Err(e) = crate::ai::run_log::append(&self.cfg.state, &ev) {
+                        self.notices
+                            .push(format!("AI team: the switch was not logged ({e})"));
+                    }
+                }
                 self.release(team);
                 self.paused.store(false, Ordering::SeqCst);
                 self.notices.push(format!(
