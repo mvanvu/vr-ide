@@ -3013,7 +3013,9 @@ fn both_switches_of_a_run_reach_the_run_log_and_the_report() {
     let before = usage::now_secs();
     e.limit(i);
     e.switched(i, Some("personal"));
-    e.settle(i, "ACCT:personal");
+    // The first switch is over once the new run got its continue prompt; a menu choice before
+    // that would land on a switch still under way.
+    e.until_screen(i, &format!("GOT:{PROMPT}"));
     menu_choose(&mut e, i, Some("work"));
     e.switched(i, Some("work"));
     let after = usage::now_secs();

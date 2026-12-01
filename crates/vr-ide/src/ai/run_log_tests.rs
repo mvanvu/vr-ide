@@ -145,6 +145,16 @@ fn run_log_refuses_links_and_out_of_bounds_events() {
     // An event that fails its own bounds is never written.
     let bad = usage(T0, Some("Work!"), 1.0);
     assert!(append(&state, &bad).is_err());
+    // A team start carries a folder key, never a path or anything else.
+    let run = |repo: &str| Event::Run {
+        at: T0,
+        repo: repo.into(),
+    };
+    for repo in ["/home/u/repo", "0123456789ABCDEF", "0123456789abcde", ""] {
+        assert!(!run(repo).valid(), "{repo:?}");
+        assert!(append(&state, &run(repo)).is_err(), "{repo:?}");
+    }
+    assert!(run("0123456789abcdef").valid());
     assert!(
         !state.join(DIR).exists(),
         "nothing created for a refused event"

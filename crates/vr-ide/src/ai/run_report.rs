@@ -7,12 +7,19 @@
 //!   viewer (`Access::ReadOnly`: its markdown, plus the runtime fields vr-ide keeps in its JSON
 //!   when it orchestrated: verdicts and merges), and the run log of vr-ide's own state folder
 //!   ([`super::run_log`]). Nothing of an account's folder or another program's store is read.
+//! - **This run only (D154).** The log is one per machine, so the report keeps the events from
+//!   the latest [`Event::Run`] vr-ide logged when `/team` started in this folder; without one,
+//!   from the first task start on the board; without that, every event, and it says so. It
+//!   always says how far back the log goes, so a start the size cap rotated out shows.
 //! - **Trigger.** [`tick`] looks at the main board of each local workspace folder at most once
 //!   per [`POLL`] (two `stat`s); when its files changed and every row is finished
-//!   ([`all_done`]), and the report is missing or older than the board, the report is written
-//!   and a notice names it. A board finished while vr-ide was closed gets its report at the next
-//!   start. `/team report` and "Team: Run Report" ([`command`]) rebuild it on demand and open it
-//!   in a tab.
+//!   ([`all_done`]), and the report is missing or older than the board, the report is written.
+//!   A notice names it only when the board has just become all done (or was found so at the
+//!   first look: finished while vr-ide was closed); a later change of a finished board rewrites
+//!   it quietly. `/team report` and "Team: Run Report" ([`command`]) rebuild it on demand and
+//!   open it in a tab.
+//! - **No local paths in the report.** It is a file in the repository; why the log could not be
+//!   read (which may name the user's folders) goes into a notice only.
 //! - **Local only.** A remote window does nothing here; the place table refuses the command
 //!   there (`team.report`, and `/team` as a whole).
 
@@ -25,6 +32,7 @@ use crate::app::App;
 use crate::i18n::{self, Lang};
 use crate::orch::board::{Board, Row, Status};
 use crate::orch::board_md::escape_cell;
+use crate::orch::merge::PHASE_MERGED;
 use crate::orch::store::{self, Access, BoardStore, MAIN_FEATURE};
 
 use super::limits::Zone;
@@ -45,6 +53,8 @@ pub struct Watch {
     polled: Option<Instant>,
     /// The board files' stamps per workspace folder at the last look.
     seen: BTreeMap<PathBuf, Stamp>,
+    /// Whether the board of each workspace folder was all done at the last look.
+    done: BTreeMap<PathBuf, bool>,
     /// A run-log write failed and got its notice (once per window).
     pub(crate) log_warned: bool,
 }
@@ -108,38 +118,101 @@ fn peak(a: Option<f64>, b: Option<f64>) -> Option<f64> {
     }
 }
 
-/// The report's markdown, in `lang`. `board`: the main board, or why there is none; `log`: the
-/// run log, or why it could not be read; `now` and `zone` for the times shown.
-pub fn build(
-    lang: Lang,
-    board: Result<&Board, String>,
-    log: Result<&Log, String>,
-    now: i64,
-    zone: &Zone,
-) -> String {
+/// What a report is built from.
+pub struct Input<'a> {
+    /// The main board, or why there is none.
+    pub board: Result<&'a Board, String>,
+    /// The run log; `None` when it could not be read (why goes into a notice, never into the
+    /// report: it may name the user's folders).
+    pub log: Option<&'a Log>,
+    /// The workspace folder's key ([`crate::orch::mon_store::repo_key`]), which its
+    /// [`Event::Run`]s carry.
+    pub repo: Option<&'a str>,
+    /// Prompts refused in the away period under way.
+    pub refused: u32,
+    /// When the report is built.
+    pub now: i64,
+}
+
+/// From when the report takes the log's events.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Since {
+    /// The latest team start of this folder.
+    Run(i64),
+    /// No team start of it is in the log: the first task start on the board.
+    Board(i64),
+    /// No start time is known: every event.
+    All,
+}
+
+fn since(log: &Log, repo: Option<&str>, board: Option<&Board>) -> Since {
+    let run = repo.and_then(|key| {
+        log.events
+            .iter()
+            .filter_map(|e| match e {
+                Event::Run { at, repo } if repo == key => Some(*at),
+                _ => None,
+            })
+            .max()
+    });
+    if let Some(at) = run {
+        return Since::Run(at);
+    }
+    let started = board
+        .and_then(|b| b.rows.iter().filter_map(|r| r.runtime.started_at).min())
+        .and_then(|t| i64::try_from(t).ok());
+    started.map_or(Since::All, Since::Board)
+}
+
+/// The report's markdown, in `lang`, times in `zone`.
+pub fn build(lang: Lang, input: &Input<'_>, zone: &Zone) -> String {
     let mut out = String::new();
+    let board = input.board.as_ref().map(|b| *b).map_err(String::as_str);
     let _ = writeln!(out, "# {}\n", i18n::t(lang, "run_report.title"));
     let _ = writeln!(
         out,
         "{}\n",
-        i18n::tf(lang, "run_report.generated", &[("when", &when(now, zone))])
+        i18n::tf(
+            lang,
+            "run_report.generated",
+            &[("when", &when(input.now, zone))]
+        )
     );
-    tasks(&mut out, lang, board);
-    let log = match log {
-        Ok(log) => log,
-        Err(e) => {
-            let e = escape_cell(&e);
-            let _ = writeln!(
-                out,
-                "## {}\n\n{}\n",
-                i18n::t(lang, "run_report.usage_title"),
-                i18n::tf(lang, "run_report.log_unreadable", &[("error", &e)])
-            );
-            return out;
-        }
+    let events: Option<Vec<&Event>> = input.log.map(|log| {
+        let from = since(log, input.repo, board.ok());
+        let scope = match from {
+            Since::Run(at) => i18n::tf(lang, "run_report.scope_run", &[("when", &when(at, zone))]),
+            Since::Board(at) => {
+                i18n::tf(lang, "run_report.scope_board", &[("when", &when(at, zone))])
+            }
+            Since::All => i18n::t(lang, "run_report.scope_all").to_string(),
+        };
+        let held = match log.events.iter().map(Event::at).min() {
+            Some(at) => i18n::tf(lang, "run_report.log_from", &[("when", &when(at, zone))]),
+            None => i18n::t(lang, "run_report.log_empty").to_string(),
+        };
+        let _ = writeln!(out, "{scope} {held}\n");
+        log.events
+            .iter()
+            .filter(|e| match from {
+                Since::Run(t) | Since::Board(t) => e.at() >= t,
+                Since::All => true,
+            })
+            .collect()
+    });
+    tasks(&mut out, lang, board, zone);
+    waiting(&mut out, lang, board.ok(), input.refused);
+    let (Some(log), Some(events)) = (input.log, events) else {
+        let _ = writeln!(
+            out,
+            "## {}\n\n{}\n",
+            i18n::t(lang, "run_report.usage_title"),
+            i18n::t(lang, "run_report.log_unreadable")
+        );
+        return out;
     };
-    usage_table(&mut out, lang, log, zone);
-    switches(&mut out, lang, log, zone);
+    usage_table(&mut out, lang, &events, zone);
+    switches(&mut out, lang, &events, zone);
     if log.skipped > 0 {
         let _ = writeln!(
             out,
@@ -150,11 +223,42 @@ pub fn build(
     out
 }
 
-fn tasks(out: &mut String, lang: Lang, board: Result<&Board, String>) {
+/// What waits for the user: the prompts refused while away and the blocked rows.
+fn waiting(out: &mut String, lang: Lang, board: Option<&Board>, refused: u32) {
+    let _ = writeln!(out, "## {}\n", i18n::t(lang, "run_report.waiting_title"));
+    let mut any = false;
+    if refused > 0 {
+        let _ = writeln!(
+            out,
+            "- {}",
+            i18n::tf(lang, "run_report.waiting_refused", &[("n", &refused)])
+        );
+        any = true;
+    }
+    for r in board.iter().flat_map(|b| &b.rows) {
+        if r.status_kind() == Some(Status::Blocked) {
+            let _ = writeln!(
+                out,
+                "- {} — {} — {}",
+                escape_cell(&r.id),
+                escape_cell(&r.task),
+                escape_cell(&r.status)
+            );
+            any = true;
+        }
+    }
+    if any {
+        out.push('\n');
+    } else {
+        let _ = writeln!(out, "{}\n", i18n::t(lang, "run_report.waiting_none"));
+    }
+}
+
+fn tasks(out: &mut String, lang: Lang, board: Result<&Board, &str>, zone: &Zone) {
     let board = match board {
         Ok(b) => b,
         Err(e) => {
-            let e = escape_cell(&e);
+            let e = escape_cell(e);
             let _ = writeln!(
                 out,
                 "## {}\n\n{}\n",
@@ -201,15 +305,22 @@ fn tasks(out: &mut String, lang: Lang, board: Result<&Board, String>) {
         i18n::t(lang, "run_report.col_review"),
         i18n::t(lang, "run_report.col_qc"),
         i18n::t(lang, "run_report.col_merge"),
+        i18n::t(lang, "run_report.col_started"),
+        i18n::t(lang, "run_report.col_finished"),
     ];
     table_head(out, &head);
+    let at = |t: Option<u64>| {
+        t.and_then(|t| i64::try_from(t).ok())
+            .map_or_else(String::new, |t| when(t, zone))
+    };
     for r in &board.rows {
         let rt = &r.runtime;
         let verdict = |v: &Option<crate::orch::board::Verdict>| {
             v.as_ref().map_or_else(String::new, |v| v.verdict.clone())
         };
+        let merged = rt.merge.as_ref().filter(|m| m.phase == PHASE_MERGED);
         let merge = match (&rt.merge, &rt.commit) {
-            (Some(m), _) if m.phase == "merged" => {
+            (Some(m), _) if m.phase == PHASE_MERGED => {
                 format!(
                     "{} {}",
                     m.phase,
@@ -230,6 +341,9 @@ fn tasks(out: &mut String, lang: Lang, board: Result<&Board, String>) {
                 verdict(&rt.review),
                 verdict(&rt.qc),
                 merge,
+                at(rt.started_at),
+                // A row is done for vr-ide when its gated merge landed.
+                at(merged.map(|m| m.at)),
             ],
         );
     }
@@ -250,10 +364,10 @@ fn tasks(out: &mut String, lang: Lang, board: Result<&Board, String>) {
     }
 }
 
-fn usage_table(out: &mut String, lang: Lang, log: &Log, zone: &Zone) {
+fn usage_table(out: &mut String, lang: Lang, events: &[&Event], zone: &Zone) {
     let _ = writeln!(out, "## {}\n", i18n::t(lang, "run_report.usage_title"));
     let mut by: BTreeMap<String, Use> = BTreeMap::new();
-    for ev in &log.events {
+    for ev in events {
         let Event::Usage {
             at,
             tool,
@@ -311,10 +425,10 @@ fn usage_table(out: &mut String, lang: Lang, log: &Log, zone: &Zone) {
     out.push('\n');
 }
 
-fn switches(out: &mut String, lang: Lang, log: &Log, zone: &Zone) {
+fn switches(out: &mut String, lang: Lang, events: &[&Event], zone: &Zone) {
     let _ = writeln!(out, "## {}\n", i18n::t(lang, "run_report.switch_title"));
     let mut any = false;
-    for ev in &log.events {
+    for ev in events {
         let Event::Switch {
             at,
             tool,
@@ -408,31 +522,59 @@ fn read_board(repo: &Path) -> Result<Board, String> {
         .ok_or_else(|| "no task board".to_string())
 }
 
+/// A report written.
+#[derive(Debug)]
+pub struct Written {
+    pub path: PathBuf,
+    /// Why the run log could not be read (for a notice; the report only says that it could not).
+    pub log_error: Option<String>,
+}
+
 /// Builds the report of `repo` from its board and the run log of `state` and writes it.
+/// `refused`: prompts refused in the away period under way.
 pub fn write(
     repo: &Path,
     state: Option<&Path>,
     lang: Lang,
+    refused: u32,
     now: i64,
     zone: &Zone,
-) -> Result<PathBuf, String> {
+) -> Result<Written, String> {
     let board = read_board(repo);
     let log = match state {
         Some(state) => run_log::read(state),
         None => Ok(Log::default()),
     };
+    let key = crate::orch::mon_store::repo_key(repo).ok();
     let text = build(
         lang,
-        board.as_ref().map_err(Clone::clone),
-        log.as_ref().map_err(Clone::clone),
-        now,
+        &Input {
+            board: board.as_ref().map_err(Clone::clone),
+            log: log.as_ref().ok(),
+            repo: key.as_deref(),
+            refused,
+            now,
+        },
         zone,
     );
     store::write_team_file(repo, REPORT, text.as_bytes()).map_err(|e| e.to_string())?;
-    Ok(repo
-        .join(store::TEAM_DIR)
-        .join(store::WORKSPACE_DIR)
-        .join(REPORT))
+    Ok(Written {
+        path: repo
+            .join(store::TEAM_DIR)
+            .join(store::WORKSPACE_DIR)
+            .join(REPORT),
+        log_error: log.err(),
+    })
+}
+
+/// Prompts refused in the away period under way (none while away mode is off: turning it off
+/// already said how many were refused).
+fn refused_now(app: &mut App) -> u32 {
+    if super::away::is_on(app) {
+        app.away.denied
+    } else {
+        0
+    }
 }
 
 /// The local workspace folders, the start folder first, each once.
@@ -469,23 +611,28 @@ pub fn command(app: &mut App) -> Result<(), String> {
         .find(|r| board_stamp(r).iter().any(Option::is_some))
         .ok_or_else(|| app.t("run_report.no_team_board").to_string())?;
     let state = app.ai.state_dir.clone();
-    let path = write(
+    let refused = refused_now(app);
+    let w = write(
         &repo,
         state.as_deref(),
         app.lang(),
+        refused,
         usage::now_secs(),
         Zone::local(),
     )
     .map_err(|e| app.tf("run_report.write_failed", &[("error", &e)]))?;
-    app.open_path(&path).map_err(|e| e.to_string())?;
-    app.info(app.tf("run_report.written", &[("path", &path.display())]));
+    app.open_path(&w.path).map_err(|e| e.to_string())?;
+    app.info(app.tf("run_report.written", &[("path", &w.path.display())]));
+    if let Some(e) = w.log_error {
+        app.warn(app.tf("run_report.log_read_failed", &[("error", &e)]));
+    }
     app.dirty = true;
     Ok(())
 }
 
 /// The UI tick: at most once per [`POLL`], each local workspace folder whose main board changed
-/// and is all done gets its report when it has none newer than the board. True when a notice
-/// was added.
+/// and is all done gets its report when it has none newer than the board; the notice comes only
+/// when the board has just become all done. True when a notice was added.
 pub fn tick(app: &mut App, now: Instant) -> bool {
     if app.is_remote() {
         return false;
@@ -507,28 +654,44 @@ pub fn tick(app: &mut App, now: Instant) -> bool {
             continue;
         }
         app.ai.run_report.seen.insert(repo.clone(), stamp);
+        let done = read_board(&repo).is_ok_and(|b| all_done(&b));
+        let was = app.ai.run_report.done.insert(repo.clone(), done);
+        if !done {
+            continue;
+        }
         let newest = stamp.iter().flatten().map(|s| (s.1, s.2)).max();
         let report = store::team_file_stamp(&repo, REPORT).map(|s| (s.1, s.2));
         if report.is_some() && report >= newest {
             continue;
         }
-        if !read_board(&repo).is_ok_and(|b| all_done(&b)) {
-            continue;
-        }
+        // A finished board changed again (a runtime field, the leader's last edit): the report
+        // follows it without another notice.
+        let became = was != Some(true);
         let state = app.ai.state_dir.clone();
-        let text = match write(
+        let refused = refused_now(app);
+        let mut texts = Vec::new();
+        match write(
             &repo,
             state.as_deref(),
             app.lang(),
+            refused,
             usage::now_secs(),
             Zone::local(),
         ) {
-            Ok(path) => app.tf("run_report.done_written", &[("path", &path.display())]),
-            Err(e) => app.tf("run_report.write_failed", &[("error", &e)]),
-        };
-        // Not an info notice: the user may be away, and it must still be there after.
-        app.warn(text);
-        changed = true;
+            Ok(w) if became => {
+                texts.push(app.tf("run_report.done_written", &[("path", &w.path.display())]));
+                if let Some(e) = w.log_error {
+                    texts.push(app.tf("run_report.log_read_failed", &[("error", &e)]));
+                }
+            }
+            Ok(_) => {}
+            Err(e) => texts.push(app.tf("run_report.write_failed", &[("error", &e)])),
+        }
+        for text in texts {
+            // Not an info notice: the user may be away, and it must still be there after.
+            app.warn(text);
+            changed = true;
+        }
     }
     changed
 }
@@ -544,6 +707,20 @@ pub(crate) fn record(app: &mut App, ev: &Event) {
         app.ai.run_report.log_warned = true;
         app.warn(app.tf("run_report.log_failed", &[("error", &e)]));
     }
+}
+
+/// Logs that vr-ide started a team for the local folder `root` (D154): the run report of that
+/// folder covers the events from here on.
+pub(crate) fn record_run(app: &mut App, root: &Path) {
+    // place: local-only (`/team` is refused in a remote window and while an SSH place is active)
+    let Ok(repo) = crate::orch::mon_store::repo_key(root) else {
+        return;
+    };
+    let ev = Event::Run {
+        at: usage::now_secs(),
+        repo,
+    };
+    record(app, &ev);
 }
 
 #[cfg(test)]

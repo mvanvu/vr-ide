@@ -52,6 +52,28 @@ fn sample(at: i64, account: &str, five: f64, week: f64) -> Event {
     }
 }
 
+/// A report input with no repo key and nothing refused.
+fn input<'a>(board: Result<&'a Board, String>, log: Option<&'a Log>, now: i64) -> Input<'a> {
+    Input {
+        board,
+        log,
+        repo: None,
+        refused: 0,
+        now,
+    }
+}
+
+fn run(at: i64, repo: &str) -> Event {
+    Event::Run {
+        at,
+        repo: repo.into(),
+    }
+}
+
+/// A repo key (16 hex digits).
+const KEY: &str = "0123456789abcdef";
+const OTHER: &str = "fedcba9876543210";
+
 /// A fake run: `work` read twice and limited, a switch to `home` at the limit, a reading on
 /// `home`, then the user's own switch back to `work`.
 fn fake_log() -> Log {
@@ -75,10 +97,14 @@ fn run_report_lists_every_row_the_usage_and_both_switches_with_times_and_reasons
         ("T3", "Old idea", "dropped"),
     ]))
     .unwrap();
-    let text = build(Lang::En, Ok(&board), Ok(&fake_log()), T0 + 3600, &utc());
+    let log = fake_log();
+    let text = build(Lang::En, &input(Ok(&board), Some(&log), T0 + 3600), &utc());
     for want in [
         "# Run report",
         "Built by vr-ide at 2027-01-15 09:00",
+        "No start time of this run is known; this report lists every event in the log",
+        "The log holds data from 2027-01-15 08:00.",
+        "## Waiting for you\n\nNothing waits for you.",
         "3 tasks: 1 done, 1 left.",
         "| T1 | Build the log | done | 1 |",
         "| T2 | Write the report | in progress | 1 |",
@@ -100,9 +126,10 @@ fn run_report_lists_every_row_the_usage_and_both_switches_with_times_and_reasons
     );
 
     // In Vietnamese, the same facts.
-    let vi = build(Lang::Vi, Ok(&board), Ok(&fake_log()), T0 + 3600, &utc());
+    let vi = build(Lang::Vi, &input(Ok(&board), Some(&log), T0 + 3600), &utc());
     for want in [
         "# Báo cáo tổng kết",
+        "Nhật ký có dữ liệu từ 2027-01-15 08:00.",
         "## Việc còn lại",
         "hết hạn mức (tới 2027-01-15 12:00)",
         "người dùng tự chọn",
@@ -115,16 +142,12 @@ fn run_report_lists_every_row_the_usage_and_both_switches_with_times_and_reasons
 #[test]
 fn run_report_says_what_is_missing_and_escapes_board_text() {
     let board = board_md::parse(&board_md(&[("T1", "a \\| b", "done")])).unwrap();
-    let text = build(
-        Lang::En,
-        Ok(&board),
-        Ok(&Log {
-            events: Vec::new(),
-            skipped: 2,
-        }),
-        T0,
-        &utc(),
-    );
+    let log = Log {
+        events: Vec::new(),
+        skipped: 2,
+    };
+    let text = build(Lang::En, &input(Ok(&board), Some(&log), T0), &utc());
+    assert!(text.contains("The log holds no data yet."), "{text}");
     assert!(text.contains("Nothing: every task is finished."), "{text}");
     assert!(text.contains("No usage was recorded."), "{text}");
     assert!(text.contains("No account switch was recorded."), "{text}");
@@ -137,18 +160,136 @@ fn run_report_says_what_is_missing_and_escapes_board_text() {
         "the cell stays one cell: {text}"
     );
 
-    let text = build(
-        Lang::En,
-        Err("gone".into()),
-        Err("bad log".into()),
-        T0,
-        &utc(),
-    );
+    let text = build(Lang::En, &input(Err("gone".into()), None, T0), &utc());
     assert!(
         text.contains("No task board could be read (gone)."),
         "{text}"
     );
-    assert!(text.contains("could not be read (bad log)."), "{text}");
+    assert!(
+        text.contains(
+            "vr-ide's usage and switch log could not be read; a notice in vr-ide says why."
+        ),
+        "{text}"
+    );
+}
+
+/// D154: the report covers this run only: the events from the latest team start of this folder
+/// (not another folder's, not an earlier run's); without one, from the first task start on the
+/// board; without that, every event, and it says so. It always says how far back the log goes.
+#[test]
+fn run_report_covers_the_events_from_this_folders_latest_team_start() {
+    let board = board_md::parse(&board_md(&[("T1", "Build the log", "done")])).unwrap();
+    let day = 86_400;
+    // A run of a day before (this folder), another folder's run, then this run.
+    let mut events = vec![
+        run(T0 - day, KEY),
+        sample(T0 - day + 60, "old", 70.0, 30.0),
+        switch(T0 - day + 120, "old", "work", Reason::User, None),
+        run(T0 - 300, OTHER),
+        sample(T0 - 200, "elsewhere", 10.0, 1.0),
+        run(T0, KEY),
+    ];
+    events.extend(fake_log().events);
+    let log = Log { events, skipped: 0 };
+    let text = build(
+        Lang::En,
+        &Input {
+            repo: Some(KEY),
+            ..input(Ok(&board), Some(&log), T0 + 3600)
+        },
+        &utc(),
+    );
+    for want in [
+        "This report covers the team run started at 2027-01-15 08:00.",
+        "The log holds data from 2027-01-14 08:00.",
+        "| claude@work | 2 |",
+        "| claude@work | claude@home | usage limit (until ",
+        "| claude@home | claude@work | chosen by the user |",
+    ] {
+        assert!(text.contains(want), "missing {want:?} in\n{text}");
+    }
+    for gone in ["claude@old", "claude@elsewhere"] {
+        assert!(!text.contains(gone), "{gone} is another run's:\n{text}");
+    }
+
+    // No team start of this folder in the log: from the board's first task start.
+    let mut started = board.clone();
+    started.rows[0].runtime.started_at = Some((T0 - 250) as u64);
+    let text = build(
+        Lang::En,
+        &Input {
+            repo: Some("aaaaaaaaaaaaaaaa"),
+            ..input(Ok(&started), Some(&log), T0 + 3600)
+        },
+        &utc(),
+    );
+    assert!(
+        text.contains(
+            "No team start of this folder is in the log; this report covers the events since \
+             the first task started, 2027-01-15 07:55."
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains("claude@elsewhere") && !text.contains("claude@old"),
+        "{text}"
+    );
+
+    // Neither: every event, and the report says so.
+    let text = build(Lang::En, &input(Ok(&board), Some(&log), T0 + 3600), &utc());
+    assert!(
+        text.contains("No start time of this run is known; this report lists every event"),
+        "{text}"
+    );
+    assert!(
+        text.contains("claude@old") && text.contains("claude@elsewhere"),
+        "{text}"
+    );
+}
+
+/// Spec item 13: each row's start and merge times (when vr-ide orchestrated it), and what waits
+/// for the user: prompts refused while away and blocked rows.
+#[test]
+fn run_report_shows_row_times_and_what_waits_for_the_user() {
+    let mut board = board_md::parse(&board_md(&[
+        ("T1", "Build the log", "done"),
+        ("T2", "Write the report", "blocked"),
+    ]))
+    .unwrap();
+    board.rows[0].runtime.started_at = Some(T0 as u64);
+    board.rows[0].runtime.merge = Some(crate::orch::board::MergeState {
+        phase: PHASE_MERGED.into(),
+        tip: "1234567890".into(),
+        gated: Some("abcdef0123".into()),
+        at: (T0 + 3600) as u64,
+        ..Default::default()
+    });
+    let log = fake_log();
+    let text = build(
+        Lang::En,
+        &Input {
+            refused: 3,
+            ..input(Ok(&board), Some(&log), T0 + 7200)
+        },
+        &utc(),
+    );
+    for want in [
+        "| Started | Merged at |",
+        "| merged abcdef0 | 2027-01-15 08:00 | 2027-01-15 09:00 |",
+        "## Waiting for you\n\n- 3 prompts were refused while you were away",
+        "- T2 — Write the report — blocked",
+    ] {
+        assert!(text.contains(want), "missing {want:?} in\n{text}");
+    }
+    let vi = build(
+        Lang::Vi,
+        &Input {
+            refused: 3,
+            ..input(Ok(&board), Some(&log), T0 + 7200)
+        },
+        &utc(),
+    );
+    assert!(vi.contains("## Đang chờ bạn"), "{vi}");
 }
 
 #[test]
@@ -292,6 +433,108 @@ fn run_report_is_written_by_code_when_the_board_becomes_all_done() {
     std::fs::write(&path, "again").unwrap();
     assert!(e.app.run_command("team.report", CmdArgs::None));
     assert!(e.report().unwrap().contains("# Run report"));
+}
+
+/// Sets the modification time of `path` to `t` seconds after the epoch (a test cannot rely on
+/// two writes in a row getting different times).
+fn set_mtime(path: &Path, t: u64) {
+    let f = std::fs::File::options().write(true).open(path).unwrap();
+    f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(t))
+        .unwrap();
+}
+
+fn done_notices(e: &Env) -> usize {
+    e.notices()
+        .iter()
+        .filter(|n| n.starts_with("Every task on the board is finished"))
+        .count()
+}
+
+/// Review R1 (minor): the notice comes when the board becomes all done, not again when a
+/// finished board changes later (the report then follows quietly); a board that is reopened and
+/// finished again says so again. A board changed but older than the report leaves it alone.
+#[test]
+fn run_report_notice_comes_only_when_the_board_becomes_all_done() {
+    let mut e = Env::new();
+    let md = e.repo.join(".ai-dev-team/workspace/02_tasks.md");
+    let path = e.repo.join(".ai-dev-team/workspace").join(REPORT);
+    e.board(&[("T1", "a", "done")]);
+    set_mtime(&md, 1_900_000_000);
+    e.pass();
+    assert_eq!(done_notices(&e), 1, "{:?}", e.notices());
+    set_mtime(&path, 1_900_000_010);
+
+    // The finished board changes (newer than the report): rewritten, no second notice.
+    e.board(&[("T1", "a changed", "done")]);
+    set_mtime(&md, 1_900_000_020);
+    e.pass();
+    assert!(e.report().unwrap().contains("| T1 | a changed | done |"));
+    assert_eq!(done_notices(&e), 1, "{:?}", e.notices());
+
+    // The report >= board branch: the board changes but is older than the report.
+    std::fs::write(&path, "kept").unwrap();
+    set_mtime(&path, 1_900_000_040);
+    e.board(&[("T1", "a changed again", "done")]);
+    set_mtime(&md, 1_900_000_030);
+    e.pass();
+    assert_eq!(e.report().as_deref(), Some("kept"));
+
+    // Reopened, then finished again: a new notice.
+    e.board(&[("T1", "a", "done"), ("T2", "b", "in progress")]);
+    set_mtime(&md, 1_900_000_050);
+    e.pass();
+    e.board(&[("T1", "a", "done"), ("T2", "b", "done")]);
+    set_mtime(&md, 1_900_000_060);
+    e.pass();
+    assert!(e.report().unwrap().contains("| T2 | b | done |"));
+    assert_eq!(done_notices(&e), 2, "{:?}", e.notices());
+}
+
+/// Review R1 (minor): a log that cannot be read (here a group-writable state folder) never puts
+/// its reason, which names the user's folders, into the report in the repository; the notice
+/// carries it.
+#[test]
+fn run_report_keeps_local_paths_out_of_the_report() {
+    let mut e = Env::new();
+    run_log::append(state(&e), &sample(T0, "work", 1.0, 1.0)).unwrap();
+    std::fs::set_permissions(state(&e), std::fs::Permissions::from_mode(0o770)).unwrap();
+    e.board(&[("T1", "a", "done")]);
+    e.pass();
+    let text = e.report().expect("written");
+    let state_path = state(&e).display().to_string();
+    assert!(
+        text.contains(
+            "vr-ide's usage and switch log could not be read; a notice in vr-ide says why."
+        ),
+        "{text}"
+    );
+    assert!(!text.contains(&state_path), "{text}");
+    let parent = state(&e).parent().unwrap().display().to_string();
+    assert!(!text.contains(&parent), "{text}");
+    assert!(
+        e.notices()
+            .iter()
+            .any(|n| n.starts_with("The run report has no usage or account switches")),
+        "{:?}",
+        e.notices()
+    );
+}
+
+/// D154: `/team` logs a team start of its folder, under the folder's key, never its path.
+#[test]
+fn run_report_record_run_logs_the_folders_key() {
+    let mut e = Env::new();
+    let repo = e.repo.clone();
+    record_run(&mut e.app, &repo);
+    let log = run_log::read(state(&e)).unwrap();
+    let key = crate::orch::mon_store::repo_key(&repo).unwrap();
+    assert!(
+        matches!(&log.events[..], [Event::Run { repo, .. }] if *repo == key),
+        "{:?}",
+        log.events
+    );
+    let raw = std::fs::read_to_string(state(&e).join(run_log::DIR).join(run_log::FILE)).unwrap();
+    assert!(!raw.contains(&repo.display().to_string()), "{raw}");
 }
 
 /// A board finished while vr-ide was closed gets its report at the first look; a workspace

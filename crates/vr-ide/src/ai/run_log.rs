@@ -1,5 +1,6 @@
 //! Run log (R1, spec item 13, AC-T15): vr-ide's own append-only record of the account usage it
-//! read and the account switches it made, for the run report ([`super::run_report`]).
+//! read, the account switches it made and the team runs it started, for the run report
+//! ([`super::run_report`]).
 //!
 //! - **Where.** `<state>/ai-run-log/events.jsonl`, one JSON object per line ([`Event`]), under
 //!   vr-ide's own state folder (the same root checks as `<state>/team`, SEC-T2). Nothing here
@@ -88,13 +89,23 @@ pub enum Event {
         #[serde(default)]
         from_seven_day: Option<f64>,
     },
+    /// vr-ide started a team for a workspace folder (`/team`): the run report of that folder
+    /// covers the events from here on.
+    Run {
+        at: i64,
+        /// The folder's key ([`crate::orch::mon_store::repo_key`]), never its path.
+        repo: String,
+    },
 }
+
+/// Hex digits of a [`Event::Run`] key.
+const REPO_KEY_LEN: usize = 16;
 
 impl Event {
     /// When it happened.
     pub fn at(&self) -> i64 {
         match self {
-            Event::Usage { at, .. } | Event::Switch { at, .. } => *at,
+            Event::Usage { at, .. } | Event::Switch { at, .. } | Event::Run { at, .. } => *at,
         }
     }
 
@@ -132,6 +143,13 @@ impl Event {
                     && limited_until.is_none_or(time)
                     && pct(*from_five_hour)
                     && pct(*from_seven_day)
+            }
+            Event::Run { at, repo } => {
+                time(*at)
+                    && repo.len() == REPO_KEY_LEN
+                    && repo
+                        .bytes()
+                        .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
             }
         }
     }

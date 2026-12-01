@@ -2520,4 +2520,34 @@ mod tests {
         }
         assert_eq!(body.lines().count(), 120);
     }
+
+    /// R1 (review minor): a link at `run-report.md` pointing out of the repo is replaced by the
+    /// report, and its target stays as it was; a linked workspace folder is refused and nothing
+    /// is written where it points.
+    #[test]
+    fn write_team_file_replaces_a_link_and_refuses_a_linked_workspace() {
+        let dir = repo();
+        let root = dir.path();
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("victim");
+        fs::write(&target, "untouched").unwrap();
+        let report = root.join(".ai-dev-team/workspace/run-report.md");
+        symlink(&target, &report).unwrap();
+        write_team_file(root, "run-report.md", b"# Run report\n").unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "untouched");
+        assert!(!fs::symlink_metadata(&report).unwrap().is_symlink());
+        assert_eq!(fs::read_to_string(&report).unwrap(), "# Run report\n");
+        assert!(team_file_stamp(root, "run-report.md").is_some());
+
+        // The workspace folder itself is a link elsewhere: refused, nothing written there.
+        let linked = repo();
+        let ws = linked.path().join(".ai-dev-team/workspace");
+        fs::remove_dir(&ws).unwrap();
+        let elsewhere = outside.path().join("ws");
+        fs::create_dir(&elsewhere).unwrap();
+        symlink(&elsewhere, &ws).unwrap();
+        assert!(write_team_file(linked.path(), "run-report.md", b"x").is_err());
+        assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);
+        assert_eq!(team_file_stamp(linked.path(), "run-report.md"), None);
+    }
 }

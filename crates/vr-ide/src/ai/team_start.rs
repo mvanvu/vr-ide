@@ -806,6 +806,10 @@ fn start_new(
             app.ai.picker = None;
             app.ai.active = app.ai.sessions.len() - 1;
             super::reveal(app);
+            if team {
+                // R1, D154: the run report of this folder covers the events from here on.
+                super::run_report::record_run(app, &root);
+            }
         }
         Err(e) => {
             if team {
