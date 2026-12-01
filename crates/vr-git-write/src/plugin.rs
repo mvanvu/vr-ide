@@ -196,7 +196,7 @@ impl PluginRepo {
     }
 
     /// The keys of the clone's own config, lower case, in file order.
-    fn local_keys(&self) -> Result<Vec<String>> {
+    pub(crate) fn local_keys(&self) -> Result<Vec<String>> {
         let out = self.call(
             &self.dir,
             true,
@@ -776,24 +776,97 @@ impl PluginRepo {
         stdin: Option<&[u8]>,
         deadline: Instant,
     ) -> Result<Output> {
+        self.call_with(
+            CallSpec {
+                cwd,
+                in_repo,
+                protocol,
+                index: None,
+                extra: &[],
+            },
+            args,
+            stdin,
+            deadline,
+        )
+    }
+
+    pub(crate) fn call_with(
+        &self,
+        spec: CallSpec<'_>,
+        args: &[&OsStr],
+        stdin: Option<&[u8]>,
+        deadline: Instant,
+    ) -> Result<Output> {
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
             let name = args.first().map(|a| a.to_string_lossy().into_owned());
             return Err(WriteError::Timeout(name.unwrap_or_default()));
         }
         self.runner.git_plugin(PluginCall {
-            cwd,
-            git_dir: in_repo.then_some(self.dir.as_path()),
-            protocol,
+            cwd: spec.cwd,
+            git_dir: spec.in_repo.then_some(self.dir.as_path()),
+            protocol: spec.protocol,
             args,
             stdin,
             timeout: left.max(Duration::from_millis(1)),
+            index: spec.index,
+            extra: spec.extra,
         })
+    }
+
+    /// A repo over the git dir `dir` of a non-bare clone (the D1 work clone), with the same
+    /// runner rules; the caller has checked `dir`.
+    pub(crate) fn for_git_dir(
+        dir: PathBuf,
+        url: PluginUrl,
+        branch: MainBranch,
+        opts: Options,
+    ) -> Result<PluginRepo> {
+        Ok(PluginRepo {
+            dir,
+            url,
+            branch,
+            runner: Runner::new(opts)?,
+        })
+    }
+
+    pub(crate) fn url(&self) -> &PluginUrl {
+        &self.url
+    }
+
+    pub(crate) fn branch(&self) -> &MainBranch {
+        &self.branch
+    }
+
+    pub(crate) fn runner(&self) -> &Runner {
+        &self.runner
+    }
+
+    pub(crate) fn deadline_now(&self) -> Instant {
+        self.deadline()
+    }
+
+    pub(crate) fn resolve_ref(&self, r: &str) -> Result<Oid> {
+        self.resolve(r, self.deadline())
+    }
+
+    pub(crate) fn is_ancestor(&self, a: &Oid, b: &Oid) -> Result<bool> {
+        self.ancestor(a, b, self.deadline())
     }
 }
 
+/// Where and how one [`PluginRepo::call_with`] runs.
+pub(crate) struct CallSpec<'a> {
+    pub cwd: &'a Path,
+    /// `GIT_DIR` = the repo's dir (else git finds the repo from `cwd`).
+    pub in_repo: bool,
+    pub protocol: &'a str,
+    pub index: Option<&'a Path>,
+    pub extra: &'a [(String, String)],
+}
+
 /// `dir` must be absolute and plain; returns its parent and last component.
-fn split_dir(dir: &Path) -> Result<(PathBuf, std::ffi::OsString)> {
+pub(crate) fn split_dir(dir: &Path) -> Result<(PathBuf, std::ffi::OsString)> {
     let plain = dir
         .components()
         .all(|c| matches!(c, Component::RootDir | Component::Normal(_)));
@@ -805,7 +878,7 @@ fn split_dir(dir: &Path) -> Result<(PathBuf, std::ffi::OsString)> {
     }
 }
 
-fn rename_noreplace(parent: &Path, from: &Path, to: &OsStr) -> std::io::Result<()> {
+pub(crate) fn rename_noreplace(parent: &Path, from: &Path, to: &OsStr) -> std::io::Result<()> {
     use rustix::fs::{CWD, RenameFlags};
     let target = parent.join(to);
     match rustix::fs::renameat_with(CWD, from, CWD, &target, RenameFlags::NOREPLACE) {
