@@ -1212,3 +1212,6 @@ fn every_notice_has_english_and_vietnamese_text_with_its_values() {
         }
     }
 }
+
+#[path = "mon_apply_m7a_tests.rs"]
+mod m7a_landing;

@@ -715,3 +715,271 @@ fn a_clone_is_refused_over_an_existing_path() {
     let again = WorkClone::clone_into(&fx.work_dir(), fx.url(), main_branch(), fx.opts());
     assert!(matches!(again, Err(WriteError::Refused(_))));
 }
+
+fn git(home: &Path, cwd: &Path, args: &[&str]) -> String {
+    let (ok, out, err) = git_try(home, cwd, args);
+    assert!(ok, "git {args:?}: {err}");
+    out
+}
+
+fn git_try(home: &Path, cwd: &Path, args: &[&str]) -> (bool, String, String) {
+    let out = Command::new("git")
+        .current_dir(cwd)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("LC_ALL", "C")
+        .args(args)
+        .output()
+        .unwrap();
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout).trim().to_string(),
+        String::from_utf8_lossy(&out.stderr).trim().to_string(),
+    )
+}
+
+fn refs(home: &Path, bare: &Path) -> String {
+    git(
+        home,
+        bare,
+        &["for-each-ref", "--format=%(refname) %(objectname)"],
+    )
+}
+
+fn commit(w: &WorkClone, base: &Oid, text: &str) -> Oid {
+    let c = w
+        .commit_files(
+            base,
+            &[("agents/dev.md".into(), text.as_bytes().to_vec())],
+            "commit",
+        )
+        .unwrap();
+    w.fast_forward(&c).unwrap();
+    c
+}
+
+#[test]
+fn every_redirect_attempt_is_refused_and_the_decoys_stay_empty() {
+    let dir = tempfile::Builder::new()
+        .prefix("vr-git-write-redir-")
+        .tempdir()
+        .unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let home = root.join("home");
+    write(
+        &home,
+        ".gitconfig",
+        "[user]\n\tname = Rules Bot\n\temail = rules@example.invalid\n",
+    );
+    let bare = |name: &str| {
+        let p = root.join(name);
+        git(
+            &home,
+            &root,
+            &["init", "-q", "--bare", "-b", "main", p.to_str().unwrap()],
+        );
+        p
+    };
+    let origin = bare("origin.git");
+    let decoy = bare("decoy.git");
+    let seed = root.join("seed");
+    std::fs::create_dir_all(&seed).unwrap();
+    git(&home, &seed, &["init", "-q", "-b", "main"]);
+    write(&seed, "agents/dev.md", "dev\n");
+    git(&home, &seed, &["add", "."]);
+    git(&home, &seed, &["commit", "-q", "-m", "first"]);
+    git(
+        &home,
+        &seed,
+        &["push", "-q", origin.to_str().unwrap(), "main:main"],
+    );
+    // A decoy with a branch of its own, so a redirected read is visible.
+    git(&home, &seed, &["checkout", "-q", "-b", "decoyonly"]);
+    git(
+        &home,
+        &seed,
+        &["push", "-q", decoy.to_str().unwrap(), "decoyonly:decoyonly"],
+    );
+    let decoy_before = refs(&home, &decoy);
+    let o = origin.to_str().unwrap().to_string();
+    let d = decoy.to_str().unwrap().to_string();
+    let opts = || Options {
+        env: Some(vec![
+            ("PATH".into(), std::env::var_os("PATH").unwrap_or_default()),
+            ("HOME".into(), home.clone().into()),
+            ("XDG_CONFIG_HOME".into(), home.join(".config").into()),
+        ]),
+        timeout: Duration::from_secs(20),
+        ..Options::default()
+    };
+    std::fs::create_dir_all(root.join("state")).unwrap();
+    let work = root.join("state/work");
+    let w =
+        WorkClone::clone_into(&work, PluginUrl::new(&o).unwrap(), main_branch(), opts()).unwrap();
+    let base = w.fetch().unwrap();
+    let c = commit(&w, &base, "mine\n");
+    let origin_before = refs(&home, &origin);
+
+    // Each attempt: (name, the git config calls that set it up, then a plain-git control of
+    // whether it would redirect, the marker file that must not appear).
+    struct Attempt {
+        name: &'static str,
+        set: Vec<Vec<String>>,
+        key: String,
+        control_redirects: Option<Vec<String>>,
+        marker: Option<PathBuf>,
+    }
+    let cfg = |args: &[&str]| args.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let m_alt = root.join("marker-altrefs");
+    let m_gpg = root.join("marker-gpg");
+    std::fs::create_dir_all(root.join("alt")).unwrap();
+    let attempts = vec![
+        Attempt {
+            name: "remote.<url>.url",
+            set: vec![cfg(&["config", &format!("remote.{o}.url"), &d])],
+            key: format!("remote.{o}.url"),
+            // No control here: git only reads a remote named by the URL for non-path URLs
+            // (the https control is in the other test).
+            control_redirects: None,
+            marker: None,
+        },
+        Attempt {
+            name: "remote.<url>.pushurl",
+            set: vec![cfg(&["config", &format!("remote.{o}.pushurl"), &d])],
+            key: format!("remote.{o}.pushurl"),
+            control_redirects: None,
+            marker: None,
+        },
+        Attempt {
+            name: "insteadOf in config.worktree",
+            set: vec![
+                cfg(&["config", "extensions.worktreeConfig", "true"]),
+                cfg(&["config", "--worktree", &format!("url.{d}.insteadOf"), &o]),
+            ],
+            key: format!("url.{d}.insteadof"),
+            control_redirects: Some(cfg(&["ls-remote", &o])),
+            marker: None,
+        },
+        Attempt {
+            name: "url.* in the clone config",
+            set: vec![cfg(&["config", &format!("url.{d}.insteadOf"), &o])],
+            key: format!("url.{d}.insteadof"),
+            control_redirects: Some(cfg(&["ls-remote", &o])),
+            marker: None,
+        },
+        Attempt {
+            name: "core.alternateRefsCommand",
+            set: vec![cfg(&[
+                "config",
+                "core.alternateRefsCommand",
+                &format!("touch {}", m_alt.display()),
+            ])],
+            key: "core.alternaterefscommand".into(),
+            control_redirects: None,
+            marker: Some(m_alt.clone()),
+        },
+        Attempt {
+            name: "gpg.program + push.gpgSign",
+            set: vec![
+                cfg(&[
+                    "config",
+                    "gpg.program",
+                    &format!("touch {}", m_gpg.display()),
+                ]),
+                cfg(&["config", "push.gpgSign", "true"]),
+            ],
+            key: "gpg.program".into(),
+            control_redirects: None,
+            marker: Some(m_gpg.clone()),
+        },
+    ];
+    let copy = root.join("control");
+    for a in &attempts {
+        // The control: the same key on a plain copy of the clone, read by raw git.
+        if let Some(args) = &a.control_redirects {
+            let st = Command::new("cp")
+                .arg("-a")
+                .arg(&work)
+                .arg(&copy)
+                .status()
+                .unwrap();
+            assert!(st.success());
+            for s in &a.set {
+                let v: Vec<&str> = s.iter().map(|x| x.as_str()).collect();
+                git(&home, &copy, &v);
+            }
+            let v: Vec<&str> = args.iter().map(|x| x.as_str()).collect();
+            let seen = git(&home, &copy, &v);
+            eprintln!(
+                "control {}: plain git sees {:?}",
+                a.name,
+                seen.lines().next()
+            );
+            assert!(
+                seen.contains("decoyonly"),
+                "control: {} would not redirect plain git, the attempt proves nothing: {seen}",
+                a.name
+            );
+            std::fs::remove_dir_all(&copy).unwrap();
+        }
+        for s in &a.set {
+            let v: Vec<&str> = s.iter().map(|x| x.as_str()).collect();
+            git(&home, w.dir(), &v);
+        }
+        let found = w.foreign_config().unwrap().unwrap_or_default();
+        assert!(
+            found.eq_ignore_ascii_case(&a.key),
+            "{}: found {found:?}",
+            a.name
+        );
+        assert!(
+            matches!(w.fetch(), Err(WriteError::Refused(_))),
+            "fetch {}",
+            a.name
+        );
+        assert!(
+            matches!(w.plugin_push(), Err(WriteError::Refused(_))),
+            "push {}",
+            a.name
+        );
+        assert_eq!(
+            refs(&home, &decoy),
+            decoy_before,
+            "decoy touched by {}",
+            a.name
+        );
+        assert_eq!(
+            refs(&home, &origin),
+            origin_before,
+            "origin pushed by {}",
+            a.name
+        );
+        if let Some(m) = &a.marker {
+            assert!(!m.exists(), "{} ran its program", a.name);
+        }
+        // Back to a clean clone for the next attempt.
+        for s in a.set.iter().rev() {
+            if s[1] == "config" || s[0] == "config" {
+                let k = s.iter().rev().nth(1).unwrap().clone();
+                let (_, _, _) = git_try(&home, w.dir(), &["config", "--unset-all", &k]);
+                let (_, _, _) =
+                    git_try(&home, w.dir(), &["config", "--worktree", "--unset-all", &k]);
+            }
+        }
+        let (_, _, _) = git_try(
+            &home,
+            w.dir(),
+            &["config", "--unset", "extensions.worktreeConfig"],
+        );
+        let _ = std::fs::remove_file(work.join(".git/config.worktree"));
+        assert_eq!(w.foreign_config().unwrap(), None, "reset after {}", a.name);
+    }
+    // After all refusals the push itself still works, to the configured URL only.
+    w.plugin_push().unwrap();
+    assert_eq!(git(&home, &origin, &["rev-parse", "main"]), c.as_str());
+    assert_eq!(refs(&home, &decoy), decoy_before);
+}
