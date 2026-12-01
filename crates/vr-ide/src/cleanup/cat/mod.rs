@@ -435,6 +435,21 @@ fn read_capped(mut r: impl Read, cap: usize) -> (Vec<u8>, bool) {
     (kept, over)
 }
 
+/// The reader's result after the child exited. A process the child left behind may hold the
+/// pipe open: the reader gets `grace` from the exit (so output of a probe that ended just
+/// before its limit is kept), bounded only by the pass `deadline`, then is left behind.
+fn collect(
+    rx: &std::sync::mpsc::Receiver<(Vec<u8>, bool)>,
+    deadline: Instant,
+    grace: Duration,
+) -> (Vec<u8>, bool, bool) {
+    let until = deadline.min(Instant::now() + grace);
+    match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
+        Ok((out, over)) => (out, over, false),
+        Err(_) => (Vec::new(), false, true),
+    }
+}
+
 /// Runs `argv` (see [`command`]) for at most `limit`, never past `deadline` (the pass's box,
 /// SIGKILL included), ending it on Stop. A probe's stdout is captured up to [`OUT_CAP`], an
 /// action's stderr up to [`ERR_CAP`].
@@ -471,13 +486,7 @@ pub fn exec(
     });
     // The command holds the pipe's write end: dropping it lets the reader see the end.
     drop(cmd);
-    // A process the child left behind may hold the pipe open: the reader gets at most
-    // TERM_GRACE and never time past the child's wall, then is left behind.
-    let until = (now + wall).min(Instant::now() + prio::TERM_GRACE);
-    let (out, over, open) = match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
-        Ok((out, over)) => (out, over, false),
-        Err(_) => (Vec::new(), false, true),
-    };
+    let (out, over, open) = collect(&rx, deadline, prio::TERM_GRACE);
     Ok(Ran {
         end: end.map_err(|e| e.to_string())?,
         out,
@@ -784,6 +793,27 @@ mod tests {
         assert!(check_argv(&[OsString::from("/usr/bin/sudo"), "x".into()]).is_err());
         assert!(check_argv(&[OsString::from("/usr/bin/env"), "sudo".into()]).is_err());
         assert!(check_argv(&[OsString::from("/usr/bin/docker"), "ps".into()]).is_ok());
+    }
+
+    #[test]
+    fn a_reader_gets_the_grace_from_the_exit_bounded_only_by_the_pass_deadline() {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            let _ = tx.send((b"late".to_vec(), false));
+        });
+        // The child's own wall is long gone; the pass deadline is far: the late output is kept.
+        let far = Instant::now() + Duration::from_secs(60);
+        let got = collect(&rx, far, Duration::from_secs(5));
+        assert_eq!(got, (b"late".to_vec(), false, false));
+        t.join().unwrap();
+        // The deadline still bounds the wait.
+        let (_tx, rx) = std::sync::mpsc::sync_channel::<(Vec<u8>, bool)>(1);
+        let t0 = Instant::now();
+        let soon = Instant::now() + Duration::from_millis(100);
+        let got = collect(&rx, soon, Duration::from_secs(5));
+        assert_eq!(got, (Vec::new(), false, true));
+        assert!(t0.elapsed() < Duration::from_secs(2));
     }
 
     #[test]

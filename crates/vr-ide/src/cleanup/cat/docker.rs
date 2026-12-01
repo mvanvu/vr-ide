@@ -2398,8 +2398,9 @@ exit 0
             .docker
             .clean(&rig.cx(), &tagged, &mut th, &mut rig.log());
         let took = t.elapsed();
-        assert!(took < Duration::from_secs(15), "{took:?}");
-        assert!(matches!(o, Outcome::NoTime | Outcome::Failed(_)), "{o:?}");
+        // deadline (4 s) + TERM_GRACE + margin
+        assert!(took < Duration::from_secs(9), "{took:?}");
+        assert!(matches!(o, Outcome::NoTime), "{o:?}");
         assert!(rig.ctx.dog.tracked().is_empty());
         for f in ["pid", "cpid"] {
             let pid = std::fs::read_to_string(rig.rec.join(f))
