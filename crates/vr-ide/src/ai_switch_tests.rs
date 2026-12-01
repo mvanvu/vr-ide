@@ -462,7 +462,7 @@ fn switches_to_next_working_account_and_resumes() {
         }),
         ..Default::default()
     });
-    usage::warn_high(&mut e.app, i, usage::now_secs());
+    usage::warn_high(&mut e.app, i, usage::now_secs(), Instant::now());
     assert!(!e.app.ai.sessions[i].high_warned.none());
 
     e.limit(i);

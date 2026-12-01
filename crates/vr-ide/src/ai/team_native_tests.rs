@@ -248,9 +248,15 @@ fn assert_native(e: &Env, l: &Logged, token: &Token, config: &Path) {
     );
     assert_eq!(s["env"], serde_json::json!({ TOKEN_ENV: token.hex() }));
     let settings = l.settings.as_ref().expect("settings read");
+    // M7b (SEC-M7): no overrides here, so no snapshot read; writes under `<state>/team` denied.
+    let team = e.state.join("team");
+    let team = team.display();
     assert_eq!(
         settings["permissions"],
-        serde_json::json!({ "allow": [spawn::TEAM_ALLOW] })
+        serde_json::json!({
+            "allow": [spawn::TEAM_ALLOW],
+            "deny": [format!("Edit(/{team}/**)"), format!("Write(/{team}/**)")],
+        })
     );
     assert!(settings["statusLine"]["command"].is_string());
 }

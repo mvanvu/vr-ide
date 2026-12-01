@@ -468,10 +468,15 @@ impl LoginPath {
 
 /// vr-ide's own variables in `vars`: an agent never gets them. The team's worker marker is one
 /// (`orch::worker::WORKER_ENV`): only a worker's own settings set it, so the leader and every
-/// other session never carry an inherited one (review_P2-10 F1).
+/// other session never carry an inherited one (review_P2-10 F1). So is the overrides snapshot
+/// path (`mon_override::ENV`): only a native leader's own start sets it, after this removal.
 pub fn internal_vars(vars: impl Iterator<Item = (OsString, OsString)>) -> Vec<OsString> {
     vars.map(|(k, _)| k)
-        .filter(|k| k.as_bytes().starts_with(b"VR_IDE_") || k == crate::orch::worker::WORKER_ENV)
+        .filter(|k| {
+            k.as_bytes().starts_with(b"VR_IDE_")
+                || k == crate::orch::worker::WORKER_ENV
+                || k == crate::orch::mon_override::ENV
+        })
         .collect()
 }
 
@@ -570,6 +575,8 @@ mod tests {
             ("VR_IDE_", "x"),
             ("AI_DEV_TEAM_WORKER", "1"),
             ("AI_DEV_TEAM_WORKERS", "kept"),
+            ("VR_TEAM_OVERRIDES", "/inherited/overrides.md"),
+            ("VR_TEAM_OVERRIDES_X", "kept"),
         ]
         .map(|(k, v)| (OsString::from(k), OsString::from(v)));
         assert_eq!(
@@ -577,7 +584,8 @@ mod tests {
             [
                 OsString::from("VR_IDE_LOG"),
                 OsString::from("VR_IDE_"),
-                OsString::from("AI_DEV_TEAM_WORKER")
+                OsString::from("AI_DEV_TEAM_WORKER"),
+                OsString::from("VR_TEAM_OVERRIDES")
             ]
         );
     }
