@@ -16,13 +16,14 @@
 //! npm and pnpm drop only unreferenced data and start checked; whole-cache wipes (go, pip,
 //! yarn) and cargo gc start unchecked (D128). Nothing runs before the user's confirm (D129).
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::ffi::{OsStr, OsString};
 use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::Ordering;
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 use super::{
@@ -99,6 +100,9 @@ struct Tool {
     whole: bool,
     /// Programs that block the item while they run.
     busy: &'static [&'static str],
+    /// The tool prints a `<root>/v<n>` folder but its command removes `<root>` (yarn's `cache
+    /// dir` names the versioned folder, `cache clean` unlinks the cache root above it).
+    versioned: bool,
 }
 
 const TOOLS: [Tool; 6] = [
@@ -110,6 +114,7 @@ const TOOLS: [Tool; 6] = [
         action: &["clean", "gc"],
         whole: false,
         busy: &["cargo", "rustc"],
+        versioned: false,
     },
     Tool {
         id: GO_CACHE,
@@ -119,6 +124,7 @@ const TOOLS: [Tool; 6] = [
         action: &["clean", "-cache"],
         whole: true,
         busy: &["go"],
+        versioned: false,
     },
     Tool {
         id: PIP_CACHE,
@@ -128,6 +134,7 @@ const TOOLS: [Tool; 6] = [
         action: &["cache", "purge"],
         whole: true,
         busy: &["pip", "pip3"],
+        versioned: false,
     },
     Tool {
         id: NPM_CACHE,
@@ -137,6 +144,7 @@ const TOOLS: [Tool; 6] = [
         action: &["cache", "verify"],
         whole: false,
         busy: &["npm"],
+        versioned: false,
     },
     Tool {
         id: PNPM_STORE,
@@ -146,6 +154,7 @@ const TOOLS: [Tool; 6] = [
         action: &["store", "prune"],
         whole: false,
         busy: &["pnpm"],
+        versioned: false,
     },
     Tool {
         id: YARN_CACHE,
@@ -155,6 +164,7 @@ const TOOLS: [Tool; 6] = [
         action: &["cache", "clean"],
         whole: true,
         busy: &["yarn"],
+        versioned: true,
     },
 ];
 
@@ -223,6 +233,92 @@ pub fn parse_dir(out: &[u8]) -> Result<PathBuf, String> {
             display(&String::from_utf8_lossy(line))
         ))
     }
+}
+
+/// `v<digits>`: one of yarn's versioned cache folders.
+fn is_version(name: &OsStr) -> bool {
+    let b = name.as_bytes();
+    b.len() > 1 && b[0] == b'v' && b[1..].iter().all(u8::is_ascii_digit)
+}
+
+/// The folder the tool's command removes or prunes, from the folder it printed: its `sub`
+/// folder, or for a versioned cache the parent of the printed `v<n>` folder.
+fn target(t: &Tool, named: PathBuf) -> Result<PathBuf, String> {
+    let dir = match t.sub {
+        Some(s) => named.join(s),
+        None => named,
+    };
+    if !t.versioned {
+        return Ok(dir);
+    }
+    match (dir.file_name(), dir.parent()) {
+        (Some(n), Some(root)) if is_version(n) => Ok(root.to_path_buf()),
+        _ => Err(format!(
+            "{} is not a versioned cache folder (v<n>)",
+            dir.display()
+        )),
+    }
+}
+
+/// Entries a versioned cache root may hold, at most.
+const ROOT_ENTRIES_MAX: usize = 1024;
+
+/// A versioned cache root holds only its `v<n>` folders (and `.tmp`): anything else would go
+/// with it.
+fn only_versions(root: &Path) -> Result<(), String> {
+    let rd = std::fs::read_dir(root).map_err(|e| format!("{}: {e}", root.display()))?;
+    for (i, e) in rd.enumerate() {
+        let e = e.map_err(|e| format!("{}: {e}", root.display()))?;
+        if i >= ROOT_ENTRIES_MAX {
+            return Err(format!(
+                "{} holds more than {ROOT_ENTRIES_MAX} entries",
+                root.display()
+            ));
+        }
+        let name = e.file_name();
+        let own = name == ".tmp" || (is_version(&name) && e.file_type().is_ok_and(|t| t.is_dir()));
+        if !own {
+            return Err(format!(
+                "{} holds {} besides the tool's own folders",
+                root.display(),
+                name.to_string_lossy()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// `dir` resolved (followed when it is a link, as the tool would) and checked: not `/`, not
+/// the home folder or above it (an unset or relative `HOME` refuses every folder), a folder,
+/// and for a versioned cache only its own folders inside. None when it does not exist.
+fn place(cx: &Cx, dir: &Path, versioned: bool) -> Result<Option<PathBuf>, String> {
+    let Some(home) = cx
+        .env
+        .get("HOME")
+        .map(Path::new)
+        .filter(|h| h.is_absolute())
+    else {
+        return Err("HOME is not an absolute folder: the home folder cannot be kept out".into());
+    };
+    let real = match dir.canonicalize() {
+        Ok(r) => r,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{}: {e}", dir.display())),
+    };
+    let home = home.canonicalize().unwrap_or_else(|_| home.to_path_buf());
+    if real.parent().is_none() || home.starts_with(&real) {
+        return Err(format!(
+            "{} is the home folder or above it, not a cache",
+            real.display()
+        ));
+    }
+    if !real.is_dir() {
+        return Err(format!("{} is not a folder", real.display()));
+    }
+    if versioned {
+        only_versions(&real)?;
+    }
+    Ok(Some(real))
 }
 
 /// `<n> file(s)` / `<n> director(y|ies)` of a cargo summary.
@@ -335,6 +431,15 @@ pub fn read_procs(root: &Path, uid: u32) -> Result<Vec<Proc>, String> {
 /// [`read_procs`] on its own thread, waited for at most `wait` (a read of a process stuck in D
 /// state can block); a late answer is incomplete.
 fn procs_within(root: &Path, uid: u32, wait: Duration) -> Result<Vec<Proc>, String> {
+    spawn_reader(root, uid)?
+        .recv_timeout(wait)
+        .unwrap_or_else(|_| Err(format!("no answer within {wait:?}")))
+}
+
+type ProcAnswer = Receiver<Result<Vec<Proc>, String>>;
+
+/// [`read_procs`] started on its own thread; the answer arrives on the receiver.
+fn spawn_reader(root: &Path, uid: u32) -> Result<ProcAnswer, String> {
     let root = root.to_path_buf();
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     std::thread::Builder::new()
@@ -343,8 +448,66 @@ fn procs_within(root: &Path, uid: u32, wait: Duration) -> Result<Vec<Proc>, Stri
             let _ = tx.send(read_procs(&root, uid));
         })
         .map_err(|e| e.to_string())?;
-    rx.recv_timeout(wait)
-        .unwrap_or_else(|_| Err(format!("no answer within {wait:?}")))
+    Ok(rx)
+}
+
+/// Rev 2.1 m9: looks for a build that starts while `cargo clean gc` runs, at most once per
+/// `every`, without waiting: one /proc reader at most is in flight (a read stuck on a process
+/// in D state must not pile up threads), and a look while it is still reading is skipped.
+struct BuildWatch {
+    root: PathBuf,
+    uid: u32,
+    every: Duration,
+    looked: Instant,
+    pending: Option<ProcAnswer>,
+    /// Readers started, for the one-in-flight check.
+    spawned: usize,
+    /// The program that started; once set it stays.
+    started: Option<String>,
+}
+
+impl BuildWatch {
+    fn new(root: PathBuf, uid: u32, every: Duration) -> BuildWatch {
+        BuildWatch {
+            root,
+            uid,
+            every,
+            looked: Instant::now(),
+            pending: None,
+            spawned: 0,
+            started: None,
+        }
+    }
+
+    /// True once one of `busy` runs (a process running exactly `own` aside).
+    fn look(&mut self, busy: &[&str], own: &[&str]) -> bool {
+        if self.started.is_some() {
+            return true;
+        }
+        if let Some(rx) = &self.pending {
+            match rx.try_recv() {
+                Err(TryRecvError::Empty) => return false,
+                Ok(answer) => {
+                    self.pending = None;
+                    // An incomplete answer does not end the command: the next look decides.
+                    if let Ok(p) = answer {
+                        self.started = busy_with(&p, busy, Some(own));
+                    }
+                    return self.started.is_some();
+                }
+                Err(TryRecvError::Disconnected) => self.pending = None,
+            }
+        }
+        if self.looked.elapsed() < self.every {
+            return false;
+        }
+        self.looked = Instant::now();
+        if let Ok(rx) = spawn_reader(&self.root, self.uid) {
+            self.spawned += 1;
+            self.pending = Some(rx);
+        }
+        false
+    }
 }
 
 /// The file name of `a` without a script extension and a `-cli` suffix (`npm-cli.js` → `npm`).
@@ -362,7 +525,8 @@ fn stem(a: &OsStr) -> String {
 
 /// The program names a process runs as: its comm, the first word of a process title
 /// (`npm install`), its program's file name and, under an interpreter (node, python, bun,
-/// deno), its script's.
+/// deno), its script's or the module of `python -m`. corepack counts as the package manager it
+/// runs (`corepack yarn install`), npx as npm.
 fn names_of(p: &Proc) -> Vec<String> {
     let mut v = vec![p.comm.clone()];
     if let Some(w) = p.comm.split_whitespace().next() {
@@ -373,10 +537,28 @@ fn names_of(p: &Proc) -> Vec<String> {
         let interp = ["node", "python", "bun", "deno"]
             .iter()
             .any(|i| prog.starts_with(i));
-        if let (true, Some(script)) = (interp, p.args.get(1)) {
-            v.push(stem(script));
+        // The argument that names what runs: the program, an interpreter's script, or the
+        // module after `-m`.
+        let at = match (interp, p.args.get(1)) {
+            (false, _) => 0,
+            (true, Some(a)) if a == "-m" => 2,
+            (true, _) => 1,
+        };
+        let runs = if at == 0 {
+            Some(prog.clone())
+        } else {
+            p.args.get(at).map(|a| stem(a))
+        };
+        if let (true, Some(r)) = (at > 0, &runs) {
+            v.push(r.clone());
+        }
+        if let (Some("corepack"), Some(next)) = (runs.as_deref(), p.args.get(at + 1)) {
+            v.push(stem(next));
         }
         v.push(prog);
+    }
+    if v.iter().any(|n| n == "npx") {
+        v.push("npm".into());
     }
     v
 }
@@ -453,31 +635,34 @@ fn unavailable(id: &str) -> impl Fn(String) -> Row + '_ {
     move |e| Row::Unavailable(format!("{id}: {e}"))
 }
 
+/// The label of a tool row: the folder its command works on, and how its size reads.
+fn label(t: &Tool, folder: Option<&Path>, partial: bool) -> String {
+    let mut label = folder
+        .map(|f| f.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if t.whole {
+        label.push_str(" (whole cache)");
+    }
+    if partial {
+        label.push_str(" (counted in part)");
+    }
+    display(&label)
+}
+
 impl Caches {
-    /// The size of `dir` (followed when it is a link, as the tool would); None when it does not
-    /// exist. A folder that is the home folder or above it is refused.
-    fn size(&self, cx: &Cx, th: &mut Throttle, id: &str, dir: &Path) -> Result<Option<Sized>, Row> {
-        let real = match dir.canonicalize() {
-            Ok(r) => r,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => {
-                return Err(unavailable(id)(display(&format!("{}: {e}", dir.display()))));
-            }
+    /// The size of `dir` as [`place`] resolves and checks it; None when it does not exist.
+    fn size(
+        &self,
+        cx: &Cx,
+        th: &mut Throttle,
+        id: &str,
+        dir: &Path,
+        versioned: bool,
+    ) -> Result<Option<Sized>, Row> {
+        let Some(real) = place(cx, dir, versioned).map_err(|e| unavailable(id)(display(&e)))?
+        else {
+            return Ok(None);
         };
-        let home = cx.env.get("HOME").map(Path::new);
-        let home = home.map(|h| h.canonicalize().unwrap_or_else(|_| h.to_path_buf()));
-        if real.parent().is_none() || home.is_some_and(|h| h.starts_with(&real)) {
-            return Err(unavailable(id)(display(&format!(
-                "{} is the home folder or above it, not a cache",
-                real.display()
-            ))));
-        }
-        if !real.is_dir() {
-            return Err(unavailable(id)(display(&format!(
-                "{} is not a folder",
-                real.display()
-            ))));
-        }
         let opts = WalkOpts {
             max_entries: self.walk_max,
             skip: None,
@@ -517,12 +702,9 @@ impl Caches {
         }
         let out = probe_for(cx, &argv, self.probe_limit, deadline).map_err(ProbeErr::row)?;
         let named = parse_dir(&out).map_err(unavailable(t.id))?;
-        let dir = match t.sub {
-            Some(s) => named.join(s),
-            None => named,
-        };
+        let dir = target(t, named).map_err(|e| unavailable(t.id)(display(&e)))?;
         Ok(self
-            .size(cx, th, t.id, &dir)?
+            .size(cx, th, t.id, &dir, t.versioned)?
             .filter(|s| s.bytes > 0)
             .map(|s| Measured {
                 prog,
@@ -545,20 +727,10 @@ impl Caches {
             argv.is_none()
                 .then(|| "no command for this item".to_string())
         });
-        let mut label = m
-            .folder
-            .map(|f| f.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        if t.whole {
-            label.push_str(" (whole cache)");
-        }
-        if m.partial {
-            label.push_str(" (counted in part)");
-        }
         Item {
             category: t.id,
             key: WHOLE.into(),
-            label: display(&label),
+            label: label(t, m.folder.as_deref(), m.partial),
             count: 1,
             bytes: m.bytes,
             up_to: !t.whole,
@@ -583,7 +755,7 @@ impl Caches {
         let Some(home) = home else {
             return Row::Unavailable("gradle: no GRADLE_USER_HOME or HOME".into());
         };
-        match self.size(cx, th, GRADLE, &home.join("caches")) {
+        match self.size(cx, th, GRADLE, &home.join("caches"), false) {
             Err(row) => row,
             Ok(Some(s)) if s.bytes > 0 => {
                 let mut label = s.dir.to_string_lossy().into_owned();
@@ -714,6 +886,31 @@ impl Category for Caches {
         if let Err(why) = argv_safe(&argv) {
             return refuse(log, why);
         }
+        // The tool is asked again where its cache is: a folder that moved since the scan (a new
+        // YARN_CACHE_FOLDER, an edited config) or no longer passes the scan's checks is not what
+        // the user confirmed. cargo names no folder.
+        if t.id != CARGO_REGISTRY {
+            let out = match probe_for(cx, &os(&prog, t.probe), self.probe_limit, deadline) {
+                Ok(o) => o,
+                Err(ProbeErr::Cut) => return cut(),
+                Err(ProbeErr::Failed(why) | ProbeErr::TimedOut(why)) => return refuse(log, why),
+            };
+            let now = parse_dir(&out)
+                .and_then(|n| target(t, n))
+                .and_then(|d| place(cx, &d, t.versioned));
+            match now {
+                Err(why) => return refuse(log, display(&why)),
+                Ok(None) => return refuse(log, "the cache folder is gone".into()),
+                Ok(Some(f)) => {
+                    let same = [false, true]
+                        .into_iter()
+                        .any(|partial| label(t, Some(&f), partial) == item.label);
+                    if !same {
+                        return refuse(log, "the cache folder changed since the scan".into());
+                    }
+                }
+            }
+        }
         match self.procs() {
             Err(e) => {
                 return refuse(
@@ -747,27 +944,14 @@ impl Category for Caches {
         let free = || fs.as_deref().and_then(|p| cx.ctx.probes.free_bytes(p));
         let before = free();
         // Rev 2.1 m9: cargo gc gives way to a build that starts while it runs.
-        let started: RefCell<Option<String>> = RefCell::new(None);
-        let looked = Cell::new(Instant::now());
-        let watch = || {
-            if started.borrow().is_some() {
-                return true;
-            }
-            if t.id != CARGO_REGISTRY || looked.get().elapsed() < self.watch_every {
-                return false;
-            }
-            looked.set(Instant::now());
-            // An incomplete answer does not end the command: the next look decides.
-            let hit = self
-                .procs()
-                .ok()
-                .and_then(|p| busy_with(&p, t.busy, Some(t.action)));
-            let found = hit.is_some();
-            *started.borrow_mut() = hit;
-            found
-        };
+        let builds = RefCell::new(BuildWatch::new(
+            self.proc_root.clone(),
+            fsx::euid(),
+            self.watch_every,
+        ));
+        let watch = || t.id == CARGO_REGISTRY && builds.borrow_mut().look(t.busy, t.action);
         let end = act_halting(cx, &argv, ITEM_CACHE, deadline, &watch);
-        let end = match (end, started.into_inner()) {
+        let end = match (end, builds.into_inner().started) {
             (Outcome::Stopped, Some(n)) if !cx.ctx.stop.load(Ordering::Relaxed) => Outcome::Failed(
                 format!("ended: {n} started (the cache is regenerable; clean it again later)"),
             ),
@@ -813,7 +997,7 @@ case "$*" in
   "clean gc --dry-run"|"env GOCACHE"|"cache dir"|"config get cache"|"store path") r=probe ;;
   *) r=action ;;
 esac
-if [ -f "$R/$T.$r.sleep" ]; then sleep "$(cat "$R/$T.$r.sleep")"; fi
+if [ -f "$R/$T.$r.sleep" ]; then cat /proc/$$/stat > "$R/$T.$r.stat"; sleep "$(cat "$R/$T.$r.sleep")"; fi
 if [ -f "$R/$T.$r.out" ]; then cat "$R/$T.$r.out"; fi
 if [ -f "$R/$T.$r.err" ]; then cat "$R/$T.$r.err" >&2; fi
 if [ -f "$R/$T.$r.code" ]; then exit "$(cat "$R/$T.$r.code")"; fi
@@ -943,18 +1127,18 @@ exit 0
             rig
         }
 
-        /// Caches of every tool (4 files of 10 kB each) and the probes' answers.
+        /// Caches of every tool (4 files of 10 kB each) and the probes' answers. yarn prints its
+        /// versioned folder `<root>/v6`.
         fn fixtures(&self) {
-            for (tool, sub) in [
-                ("go", "go"),
-                ("pip", "pip"),
-                ("npm", "npm/_cacache"),
-                ("pnpm", "pnpm"),
-                ("yarn", "yarn"),
+            for (tool, filled, named) in [
+                ("go", "go", "go"),
+                ("pip", "pip", "pip"),
+                ("npm", "npm/_cacache", "npm"),
+                ("pnpm", "pnpm", "pnpm"),
+                ("yarn", "yarn/v6", "yarn/v6"),
             ] {
-                let d = self.caches.join(sub);
-                Self::fill(&d);
-                let named = self.caches.join(tool);
+                Self::fill(&self.caches.join(filled));
+                let named = self.caches.join(named);
                 self.set(tool, "probe.out", &format!("{}\n", named.display()));
             }
             Self::fill(&self.home.join(".gradle/caches/modules-2"));
@@ -1457,6 +1641,64 @@ exit 0
         rig.process(105, "go", &["go", "build", "./..."]);
         assert_eq!(rig.clean(&go), Outcome::Refused("go is running".into()));
         assert!(rig.actions().is_empty());
+        // Modules, runners and corepack: each blocks only the item of the tool it runs.
+        let cases: [(&str, &[&str], &str, &str); 6] = [
+            (
+                "python3",
+                &["/usr/bin/python3", "-m", "pip", "install", "x"],
+                PIP_CACHE,
+                "pip",
+            ),
+            ("npx", &["npx", "create-x"], NPM_CACHE, "npm"),
+            (
+                "node",
+                &[
+                    "/usr/bin/node",
+                    "/usr/lib/node_modules/npm/bin/npx-cli.js",
+                    "x",
+                ],
+                NPM_CACHE,
+                "npm",
+            ),
+            (
+                "corepack",
+                &["corepack", "yarn", "install"],
+                YARN_CACHE,
+                "yarn",
+            ),
+            (
+                "node",
+                &[
+                    "/usr/bin/node",
+                    "/usr/lib/node_modules/corepack/dist/corepack.js",
+                    "pnpm",
+                    "add",
+                ],
+                PNPM_STORE,
+                "pnpm",
+            ),
+            ("python3", &["python3", "-m", "http.server"], "", ""),
+        ];
+        for (comm, args, id, who) in cases {
+            let rig = Rig::new();
+            rig.fixtures();
+            let before = rig.scan();
+            rig.process(110, comm, args);
+            let l = rig.scan();
+            for t in &TOOLS {
+                let it = one(&l, t.id);
+                let want = (t.id == id).then(|| format!("{who} is running"));
+                assert_eq!(it.blocked, want, "{args:?}: {}", t.id);
+            }
+            if !id.is_empty() {
+                assert_eq!(
+                    rig.clean(one(&before, id)),
+                    Outcome::Refused(format!("{who} is running")),
+                    "{args:?} at confirm"
+                );
+            }
+            assert!(rig.actions().is_empty(), "{args:?}");
+        }
     }
 
     #[test]
@@ -1520,6 +1762,69 @@ exit 0
         assert!(took < Duration::from_secs(8), "{took:?}");
         assert_eq!(rig.actions(), ["cargo clean gc"]);
         assert!(rig.log_text().contains("rustc started"));
+        // The fake's whole group is gone, its `sleep 20` included.
+        let stat = std::fs::read_to_string(rig.rec.join("cargo.action.stat")).unwrap();
+        let pgid: u32 = field_after_comm(&stat, 2).parse().unwrap();
+        assert_ne!(pgid, std::process::id(), "the child has its own group");
+        let gone_by = Instant::now() + Duration::from_secs(3);
+        let mut left = group_members(pgid);
+        while !left.is_empty() && Instant::now() < gone_by {
+            std::thread::sleep(Duration::from_millis(50));
+            left = group_members(pgid);
+        }
+        assert!(left.is_empty(), "group {pgid} still runs {left:?}");
+    }
+
+    /// Field `n` after the `(comm)` of a /proc stat line (0 = state, 2 = pgrp).
+    fn field_after_comm(stat: &str, n: usize) -> String {
+        let rest = &stat[stat.rfind(')').unwrap() + 1..];
+        rest.split_whitespace().nth(n).unwrap().to_string()
+    }
+
+    /// Live (not zombie) processes of group `pgid` on this machine.
+    fn group_members(pgid: u32) -> Vec<String> {
+        let mut out = Vec::new();
+        for e in std::fs::read_dir("/proc").unwrap().flatten() {
+            let Ok(stat) = std::fs::read_to_string(e.path().join("stat")) else {
+                continue;
+            };
+            if !stat.contains(')') {
+                continue;
+            }
+            let pg = field_after_comm(&stat, 2);
+            if pg == pgid.to_string() && field_after_comm(&stat, 0) != "Z" {
+                out.push(stat);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn the_build_watch_keeps_one_proc_reader_in_flight() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = tmp.path().join("1");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("cmdline"), b"rustc\0").unwrap();
+        // A comm nobody writes yet: the reader blocks on it as on a process stuck in D state.
+        let fifo = std::ffi::CString::new(d.join("comm").as_os_str().as_bytes()).unwrap();
+        // SAFETY: mkfifo only reads the NUL-terminated path it is given.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        let mut w = BuildWatch::new(tmp.path().to_path_buf(), fsx::euid(), Duration::ZERO);
+        let own = ["clean", "gc"];
+        for _ in 0..20 {
+            assert!(!w.look(&["rustc"], &own));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(w.spawned, 1, "a look while the reader is stuck is skipped");
+        // The writer's open pairs with the stuck reader's.
+        std::fs::write(d.join("comm"), "rustc\n").unwrap();
+        let until = Instant::now() + Duration::from_secs(5);
+        while !w.look(&["rustc"], &own) {
+            assert!(Instant::now() < until, "the answer never arrived");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(w.spawned, 1);
+        assert_eq!(w.started.as_deref(), Some("rustc"));
     }
 
     // ---- probes ---------------------------------------------------------------------------
@@ -1559,6 +1864,127 @@ exit 0
     }
 
     #[test]
+    fn yarn_is_sized_and_checked_at_the_root_its_clean_removes() {
+        let rig = Rig::new();
+        rig.fixtures();
+        let root = rig.caches.join("yarn").canonicalize().unwrap();
+        std::fs::create_dir_all(root.join(".tmp")).unwrap();
+        Rig::fill(&root.join("v4"));
+        let l = rig.scan();
+        let y = one(&l, YARN_CACHE);
+        assert_eq!(y.label, format!("{} (whole cache)", root.display()));
+        assert!(y.bytes >= 80_000, "v4 and v6 both go: {y:?}");
+        // What yarn would unlink is never the home folder, nor a folder holding anything else.
+        Rig::fill(&rig.home.join("v6"));
+        Rig::fill(&rig.home.join(".cache/v6"));
+        Rig::fill(&rig.home.join(".cache/pip"));
+        std::fs::write(rig.caches.join("loose"), "x").unwrap();
+        Rig::fill(&rig.caches.join("plain/cache"));
+        std::fs::create_dir_all(rig.caches.join("filev")).unwrap();
+        std::fs::write(rig.caches.join("filev/v7"), "x").unwrap();
+        for (printed, why) in [
+            (rig.home.join("v6"), "home folder"),
+            (rig.home.join(".cache/v6"), "pip besides"),
+            (PathBuf::from("/v6"), "home folder or above"),
+            (rig.caches.join("v6"), "besides the tool's own folders"),
+            (
+                rig.caches.join("plain/cache"),
+                "not a versioned cache folder",
+            ),
+            (rig.caches.join("filev/v6"), "v7 besides"),
+        ] {
+            rig.set("yarn", "probe.out", &format!("{}\n", printed.display()));
+            let l = rig.scan();
+            let got = unavailable(&l, YARN_CACHE);
+            assert!(got.contains(why), "{}: {got}", printed.display());
+        }
+        assert!(rig.actions().is_empty());
+    }
+
+    #[test]
+    fn a_cache_folder_that_changed_since_the_scan_is_refused() {
+        let rig = Rig::new();
+        rig.fixtures();
+        let l = rig.scan();
+        let yarn = one(&l, YARN_CACHE).clone();
+        let go = one(&l, GO_CACHE).clone();
+        // Another yarn root since the scan (a new YARN_CACHE_FOLDER): a valid one, but not the
+        // folder the user confirmed.
+        Rig::fill(&rig.caches.join("other/v6"));
+        let other = rig.caches.join("other/v6");
+        rig.set("yarn", "probe.out", &format!("{}\n", other.display()));
+        assert_eq!(
+            rig.clean(&yarn),
+            Outcome::Refused("the cache folder changed since the scan".into())
+        );
+        // The same root, which now holds something else.
+        let named = rig.caches.join("yarn/v6");
+        rig.set("yarn", "probe.out", &format!("{}\n", named.display()));
+        Rig::fill(&rig.caches.join("yarn/notes"));
+        assert!(
+            matches!(rig.clean(&yarn), Outcome::Refused(w) if w.contains("notes besides")),
+            "{:?}",
+            rig.log_text()
+        );
+        // Every tool is asked again, not only yarn.
+        rig.set(
+            "go",
+            "probe.out",
+            &format!("{}\n", rig.caches.join("pip").display()),
+        );
+        assert_eq!(
+            rig.clean(&go),
+            Outcome::Refused("the cache folder changed since the scan".into())
+        );
+        assert!(rig.actions().is_empty(), "{:?}", rig.actions());
+        // Unchanged: it runs.
+        rig.set(
+            "go",
+            "probe.out",
+            &format!("{}\n", rig.caches.join("go").display()),
+        );
+        assert_eq!(rig.clean(&go), Outcome::Done);
+        assert_eq!(rig.actions(), ["go clean -cache"]);
+    }
+
+    #[test]
+    fn no_absolute_home_refuses_every_cache_folder() {
+        let rig = Rig::new();
+        rig.fixtures();
+        let ok = rig.scan();
+        let go = one(&ok, GO_CACHE).clone();
+        let path = rig.env.get("PATH").unwrap().to_owned();
+        for home in [None, Some("home")] {
+            let mut vars = vec![(OsString::from("PATH"), path.clone())];
+            if let Some(h) = home {
+                vars.push((OsString::from("HOME"), OsString::from(h)));
+            }
+            let env = ToolEnv::from_vars(vars);
+            let cx = Cx {
+                ctx: &rig.ctx,
+                env: &env,
+            };
+            let mut th = rig.throttle(Instant::now() + SCAN_BOX);
+            let l = rig.tools.scan(&cx, &mut th, &mut rig.log());
+            for id in [GO_CACHE, PIP_CACHE, NPM_CACHE, PNPM_STORE, YARN_CACHE] {
+                let got = match row(&l, id) {
+                    Row::Unavailable(w) => w.clone(),
+                    other => panic!("{home:?} {id}: {other:?}"),
+                };
+                assert!(
+                    got.contains("HOME is not an absolute folder"),
+                    "{id}: {got}"
+                );
+            }
+            assert!(
+                matches!(rig.clean_in(&cx, &go), Outcome::Refused(w) if w.contains("HOME")),
+                "{home:?}"
+            );
+        }
+        assert!(rig.actions().is_empty(), "{:?}", rig.actions());
+    }
+
+    #[test]
     fn empty_or_missing_caches_list_nothing_and_a_capped_walk_says_so() {
         let mut rig = Rig::new();
         rig.fixtures();
@@ -1571,7 +1997,7 @@ exit 0
         rig.set(
             "yarn",
             "probe.out",
-            &format!("{}\n", rig.caches.join("empty").display()),
+            &format!("{}\n", rig.caches.join("empty/v6").display()),
         );
         rig.set("cargo", "probe.err", "     Summary 0 files\n");
         rig.tools.walk_max = 2;
