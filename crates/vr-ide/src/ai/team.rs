@@ -449,6 +449,27 @@ pub(crate) fn cleanup_with(
     now: u64,
     alive: &dyn Fn(i32) -> bool,
 ) -> Cleaned {
+    let mut remove =
+        |team: BorrowedFd, _: &Path, name: &str| remove_tree(team, name.as_bytes(), 0).is_ok();
+    cleanup_by(state_dir, running, now, alive, &|_| true, &mut remove)
+}
+
+/// How long the janitor's cleanup may hold the lock exclusive, scan included, before it leaves
+/// the rest for its next pass: a launch arriving meanwhile still gets the lock within
+/// [`LOCK_WAIT`], since each removal under the lock is a single rename.
+pub(crate) const ASIDE_HOLD: std::time::Duration = std::time::Duration::from_millis(1750);
+
+/// [`cleanup_with`] where `remove_one(team fd, team path, name)` takes one name away and says
+/// whether it went. Before each removal `go` gets how long the lock has been held so far;
+/// false keeps that name and every later one for the next cleanup.
+pub(crate) fn cleanup_by(
+    state_dir: &Path,
+    running: Scan,
+    now: u64,
+    alive: &dyn Fn(i32) -> bool,
+    go: &dyn Fn(std::time::Duration) -> bool,
+    remove_one: &mut dyn FnMut(BorrowedFd, &Path, &str) -> bool,
+) -> Cleaned {
     let mut done = Cleaned::default();
     let team = match open_state(state_dir, false).and_then(|s| open_team(&s, state_dir, false)) {
         Ok(Some(t)) => t,
@@ -458,10 +479,13 @@ pub(crate) fn cleanup_with(
             return done;
         }
     };
-    let Some(_lock) = TeamLock::exclusive(team.as_fd(), &state_dir.join(TEAM_DIR)) else {
+    let team_path = state_dir.join(TEAM_DIR);
+    let Some(_lock) = TeamLock::exclusive(team.as_fd(), &team_path) else {
         tracing::info!("team cleanup skipped: a team launch holds the lock");
         return done;
     };
+    let held = std::time::Instant::now();
+    let mut going = true;
     let Some(running) = scan(running) else {
         tracing::warn!("team cleanup skipped: the process scan did not finish in time");
         return done;
@@ -480,7 +504,8 @@ pub(crate) fn cleanup_with(
             Kind::Bad(secs) => secs.is_some_and(|s| now.saturating_sub(s) > BAD_KEEP_SECS),
             Kind::Tmp(pid) => pid.is_some_and(|p| p != std::process::id() as i32 && !alive(p)),
         };
-        if remove && remove_tree(team.as_fd(), name.as_bytes(), 0).is_ok() {
+        going = going && (!remove || go(held.elapsed()));
+        if remove && going && remove_one(team.as_fd(), &team_path, &name) {
             done.removed.push(name);
         } else {
             done.kept.push(name);

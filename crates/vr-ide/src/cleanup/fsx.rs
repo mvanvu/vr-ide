@@ -140,6 +140,15 @@ pub fn euid() -> u32 {
     rustix::process::geteuid().as_raw()
 }
 
+/// The owner uid of `st` (tests may fake it per inode: a chown needs root).
+pub fn owner(st: &Stat) -> u32 {
+    #[cfg(test)]
+    if let Some(uid) = seam::OWNERS.with(|m| m.borrow().get(&st.st_ino).copied()) {
+        return uid;
+    }
+    st.st_uid
+}
+
 fn names(fd: BorrowedFd) -> rustix::io::Result<Vec<Vec<u8>>> {
     let mut out = Vec::new();
     for entry in Dir::read_from(fd)? {
@@ -295,7 +304,7 @@ fn read_level(
             .saturating_add((st.st_blocks as u64).saturating_mul(512));
         let mtime = st.st_mtime;
         sum.newest = Some(sum.newest.map_or(mtime, |n| n.max(mtime)));
-        if st.st_uid != me {
+        if owner(&st) != me {
             sum.foreign = true;
         }
         if is_dir {
@@ -394,12 +403,7 @@ pub fn aside(state: &Path, parent: &Path, name: &OsStr, expect: Expect) -> io::R
         Mode::empty(),
     )?;
     let st = rustix::fs::statat(&pfd, name, AtFlags::SYMLINK_NOFOLLOW)?;
-    #[cfg(test)]
-    let owner = seam::OWNERS
-        .with(|m| m.borrow().get(&(st.st_ino as u64)).copied())
-        .unwrap_or(st.st_uid);
-    #[cfg(not(test))]
-    let owner = st.st_uid;
+    let owner = owner(&st);
     // Only our own items are moved: a foreign owner is refused even when the scan saw the same.
     if owner != euid() {
         return Err(io::Error::other(format!(
@@ -541,8 +545,8 @@ struct DrainFrame {
 }
 
 /// Empties and removes the folder at `path` when it is still `(dev, ino)`, without recursion
-/// and without following a link: files and links are unlinked, folders of this uid get u+rwx
-/// first, everything else stops the drain. [`Pace::batch`] before every [`BATCH`] entries,
+/// and without following a link: files and links of this uid are unlinked, folders of this
+/// uid get u+rwx first, everything else (another user's entry included) stops the drain. [`Pace::batch`] before every [`BATCH`] entries,
 /// [`Pace::unlinked`] after each unlink.
 pub fn drain(path: &Path, dev: u64, ino: u64, pace: &mut dyn Pace) -> Drained {
     let mut unlinked = 0usize;
@@ -582,7 +586,7 @@ pub fn drain(path: &Path, dev: u64, ino: u64, pace: &mut dyn Pace) -> Drained {
         if mount_id(fd.as_fd()).map_err(|e| e.to_string())? != mnt {
             return Err("another mount inside".into());
         }
-        if st.st_uid != me {
+        if owner(&st) != me {
             return Err("a folder of another user inside".into());
         }
         if (st.st_mode as u32) & 0o700 != 0o700 {
@@ -658,6 +662,11 @@ pub fn drain(path: &Path, dev: u64, ino: u64, pace: &mut dyn Pace) -> Drained {
                 left,
             });
             continue;
+        }
+        // Our folder may hold a file another user wrote (a container's output): it stays, and
+        // so does the folder, reported as left (DC1 QC note).
+        if owner(&st) != me {
+            return failed(unlinked, "a file of another user inside".into());
         }
         match rustix::fs::unlinkat(&top.fd, entry.as_slice(), AtFlags::empty()) {
             Ok(()) | Err(Errno::NOENT) => unlinked += 1,
@@ -869,6 +878,21 @@ fn drop_entries(state: &Path, gone: &[TrashEntry]) -> io::Result<()> {
         f.sync_data()?;
     }
     std::fs::rename(&tmp, state.join(TRASH_LIST))
+}
+
+/// Drops the list entries of the aside folder `path` once it is gone (a drain that finished);
+/// while it is still there nothing is dropped.
+pub fn unlist(state: &Path, path: &Path) -> io::Result<()> {
+    match rustix::fs::lstat(path) {
+        Err(Errno::NOENT) => {}
+        Ok(_) => return Ok(()),
+        Err(e) => return Err(e.into()),
+    }
+    let gone: Vec<TrashEntry> = trash_read(state)?
+        .into_iter()
+        .filter(|e| e.path == path)
+        .collect();
+    drop_entries(state, &gone)
 }
 
 /// What [`finish_pending`] did with one entry.

@@ -181,6 +181,9 @@ const LOCAL_STATE: &[&str] = &[
     "cleanup/procscan.rs",
     "cleanup/registry.rs",
     "cleanup/throttle.rs",
+    // DC2: the team janitor works only on the window's LOCAL roots (`app.workspace`, never an
+    // SSH place, D153) inside team repos, plus vr-ide's own `<state>/team` leftovers.
+    "cleanup/janitor.rs",
 ];
 
 /// A line whose `//` comment (never a string literal), or the comment block right above it,
