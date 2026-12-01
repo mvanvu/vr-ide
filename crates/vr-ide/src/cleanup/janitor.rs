@@ -646,6 +646,7 @@ impl Pass<'_, '_> {
             other => return Err(format!("merge check failed ({})", ended(&other))),
         }
         self.head_log_held(repo, &admin)?;
+        self.own_refs_none(&wt.path)?;
         let bytes = quiet(&wt.path, &admin, self.th)?;
         if let Some(why) = self.busy(&wt.path) {
             return Err(why.into());
@@ -669,6 +670,25 @@ impl Pass<'_, '_> {
             Ok((0, _)) => Err("its HEAD log names a commit no branch or tag holds".into()),
             other => Err(format!(
                 "the check of its HEAD log failed ({})",
+                ended(&other)
+            )),
+        }
+    }
+
+    /// The worktree has no ref of its own (`refs/worktree`, `refs/bisect`): `git worktree
+    /// remove` deletes its admin folder and those refs with it.
+    fn own_refs_none(&mut self, wt: &Path) -> Result<(), String> {
+        match self.git(&[
+            os("-C"),
+            os(wt),
+            os("for-each-ref"),
+            os("refs/worktree"),
+            os("refs/bisect"),
+        ]) {
+            Ok((0, o)) if o.iter().all(u8::is_ascii_whitespace) => Ok(()),
+            Ok((0, _)) => Err("it holds a ref of its own (refs/worktree or refs/bisect)".into()),
+            other => Err(format!(
+                "the check of its own refs failed ({})",
                 ended(&other)
             )),
         }
