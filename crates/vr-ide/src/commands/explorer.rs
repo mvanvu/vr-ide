@@ -180,7 +180,7 @@ impl Row {
     }
 }
 
-/// The file system the explorer lists: the window's [`App::fs`], kept in step by [`attach`].
+/// The file system the explorer lists: LOCAL's [`crate::places::Places::local_fs`], kept in step by [`attach`].
 #[derive(Clone)]
 pub struct ExplorerFs(
     pub Arc<dyn WorkspaceFs>,
@@ -281,7 +281,7 @@ const ROOT_CHECK_WAIT: Duration = vr_remote::fs_cache::LIST_WAIT;
 /// the selection. Folders are read only when expanded (huge trees cost nothing until then).
 #[derive(Debug, Clone)]
 pub struct Explorer {
-    /// Where LOCAL's own tree is listed (the window's [`App::fs`]); a section lists through its
+    /// Where LOCAL's own tree is listed ([`crate::places::Places::local_fs`]); a section lists through its
     /// place instead (`section`).
     pub fs: ExplorerFs,
     /// The place these folders are on: LOCAL for the window's own tree, the SSH place for a
