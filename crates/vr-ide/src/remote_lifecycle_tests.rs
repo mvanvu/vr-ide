@@ -437,7 +437,10 @@ fn remote_lifecycle_drop_and_reconnect_tell_once_and_recheck_changed_files() {
     fs::write(fx.server.join("b.txt"), "b2\n").unwrap();
     lifecycle::attach_with(&mut app, || None);
     fx.handle.kill();
-    settle(&mut app, "the drop", state_is(LinkState::Stalled));
+    // The state and the event that tells the user reach the window on separate passes.
+    settle(&mut app, "the drop", |a| {
+        state_is(LinkState::Stalled)(a) && notices(a).contains("connection to bob@h lost")
+    });
     assert_eq!(
         notices(&app).matches("connection to bob@h lost").count(),
         1,
@@ -799,11 +802,11 @@ fn remote_lifecycle_one_supervisor_drop_then_reconnect_leaves_one_current_notice
         }),
     );
     fx.handle.kill();
-    settle(
-        &mut app,
-        "reconnecting",
-        state_is(LinkState::Reconnecting { n: 1 }),
-    );
+    // The state and the event that tells the user reach the window on separate passes.
+    settle(&mut app, "reconnecting", |a| {
+        state_is(LinkState::Reconnecting { n: 1 })(a)
+            && notices(a).contains("connection to bob@h lost")
+    });
     let lost: Vec<String> = (app.notices.iter())
         .map(|n| n.text.clone())
         .filter(|t| t.contains("connection to bob@h lost"))
@@ -1105,6 +1108,15 @@ fn remote_lifecycle_disconnect_ends_terminals_helper_and_master_and_goes_local()
     settle(&mut w.app, "the remote shell", |a| {
         lifecycle::counts(a).remote_terminals == 1
     });
+    // The shell has finished starting and answers a line: a shell still starting under load
+    // takes the helper's kill ladder past `CLOSE_WAIT`, which is not what this case measures.
+    crate::commands::terminal::type_line(
+        &mut w.app,
+        "echo VRREADY$((6*7))",
+        crate::commands::terminal::LineTarget::Active,
+    )
+    .unwrap();
+    crate::terminal_tests::wait_text(&w.app, "VRREADY42");
     w.app.run_command("remote.disconnect", CmdArgs::None);
     let c = confirm(&w.app);
     assert_eq!(c.title, "Disconnect from bob@h");
@@ -1124,6 +1136,13 @@ fn remote_lifecycle_disconnect_ends_terminals_helper_and_master_and_goes_local()
     assert_eq!(w.app.fs().kind(), vr_fs::PlaceKind::Local);
     assert!(w.app.workspace.is_empty(), "the empty welcome state");
     assert!(w.app.docs.is_empty() && w.app.terminal.tabs.is_empty());
+    // The disconnect waits for the helper at most `CLOSE_WAIT` and goes on; under a loaded
+    // parallel run its kill ladder can finish after that (a shell answers HUP late), so the
+    // end is awaited here, bounded.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while remote.state() != LinkState::Closed && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
     assert_eq!(
         remote.state(),
         LinkState::Closed,

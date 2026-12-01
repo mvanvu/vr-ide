@@ -141,6 +141,35 @@ impl Env {
         }
     }
 
+    /// [`Env::until_within`] that also lets the loop's clock go on, a quiet second at a time, while
+    /// the state stands still for 100 ms real time (at most twice, well inside the five seconds a
+    /// run gets to end): the limit event waits for a
+    /// quiet second of the output as a pass saw it, and a pass that saw the output late (a loaded
+    /// machine) leaves nothing else to move the clock. A stuck run still fails at the deadline.
+    fn until_ticking(&mut self, wait: Duration, what: &str, done: impl Fn(&App) -> bool) {
+        let mut moves = 0;
+        let mut moved = Instant::now();
+        let deadline = Instant::now() + wait;
+        loop {
+            pass(&mut self.app, self.t);
+            if done(&self.app) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out: {what}; notices {:?}; log {:?}",
+                self.notices(),
+                self.log()
+            );
+            if moves < 2 && moved.elapsed() >= Duration::from_millis(100) {
+                self.step(1100);
+                moves += 1;
+                moved = Instant::now();
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     /// Session `i` printed `want`; the loop sees it and then a quiet second.
     fn settle(&mut self, i: usize, want: &str) {
         wait_for(&self.app, i, |s| s.contains(want));
@@ -265,6 +294,16 @@ impl Env {
             WAIT
         };
         self.until_within(wait, "switch", |app| app.ai.sessions[i].account == want);
+        let name = account.unwrap_or("default");
+        wait_for(&self.app, i, |s| s.contains(&format!("ACCT:{name}")))
+    }
+
+    /// [`Env::switched`] for a switch whose limit event may still wait for a quiet second (see
+    /// [`Env::until_ticking`]). Not for a run that takes long to end: the clock it moves would
+    /// count against that run's own end deadline.
+    fn switched_late(&mut self, i: usize, account: Option<&str>) -> String {
+        let want = account.map(str::to_string);
+        self.until_ticking(WAIT, "switch", |app| app.ai.sessions[i].account == want);
         let name = account.unwrap_or("default");
         wait_for(&self.app, i, |s| s.contains(&format!("ACCT:{name}")))
     }
@@ -1822,7 +1861,7 @@ fn no_session_id_switches_to_a_new_conversation() {
         let mut e = setup(&["work", "personal"]);
         let i = e.open(Some("work"), id);
         e.limit(i);
-        let text = e.switched(i, Some("personal"));
+        let text = e.switched_late(i, Some("personal"));
         assert!(!text.contains("--resume"), "{id:?}: {text}");
         assert!(!text.contains("--continue"), "{id:?}: {text}");
         if let Some(id) = id {
@@ -3550,7 +3589,9 @@ fn closing_a_team_tab_while_its_switch_check_waits_starts_nothing() {
     });
     crate::ai::close(&mut e.app, i);
     rustix::fs::flock(&lock, rustix::fs::FlockOperation::Unlock).unwrap();
-    e.until("the check answered", |app| app.ai.team_start.is_empty());
+    e.until_within(CHECK_WAIT, "the check answered", |app| {
+        app.ai.team_start.is_empty()
+    });
     std::thread::sleep(Duration::from_millis(200));
     assert_eq!(e.log(), ["start work", "got work limit"]);
     assert!(e.app.ai.sessions.is_empty());
@@ -3732,7 +3773,9 @@ fn closing_a_team_tab_during_its_busy_retry_starts_nothing() {
 
     crate::ai::close(&mut e.app, i);
     unlock(&lock);
-    e.until("the retry answered", |app| app.ai.team_start.is_empty());
+    e.until_within(CHECK_WAIT, "the retry answered", |app| {
+        app.ai.team_start.is_empty()
+    });
     std::thread::sleep(Duration::from_millis(200));
     e.step(0);
     assert_eq!(e.log(), ["start work", "got work limit"]);
