@@ -1036,7 +1036,7 @@ pub fn prepare_claude(
 }
 
 /// [`prepare_claude`] with the workspace grant (P4-6) when `roots` is given: a roots file
-/// holding them next to the settings file, `Read`/`Edit` allows for them
+/// holding it next to the settings file, `Read`/`Edit` allows for its roots
 /// ([`super::roots::allow_rules`]) and the PreToolUse hook `'<exe>' hook-roots '<roots file>'`
 /// in the same settings file. A roots file that cannot be made leaves all three out
 /// (`grant_failed`).
@@ -1045,7 +1045,7 @@ pub fn prepare_claude_granted(
     exe: &Path,
     allow: &[&str],
     plugins_off: &[String],
-    roots: Option<&[PathBuf]>,
+    roots: Option<&super::roots::Grant>,
 ) -> Result<SessionFiles, &'static str> {
     prepare_channel(state, exe, Channel::StatusLine, allow, plugins_off, roots)
 }
@@ -1077,7 +1077,7 @@ fn prepare_channel(
     channel: Channel,
     allow: &[&str],
     plugins_off: &[String],
-    roots: Option<&[PathBuf]>,
+    roots: Option<&super::roots::Grant>,
 ) -> Result<SessionFiles, &'static str> {
     let exe_text = command_path(exe)?;
     if exe_text.ends_with(" (deleted)") || !std::fs::metadata(exe).is_ok_and(|m| m.is_file()) {

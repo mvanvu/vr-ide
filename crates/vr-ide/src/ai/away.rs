@@ -132,6 +132,9 @@ pub(crate) struct Restart {
     planned: Option<Instant>,
     /// The "restart it yourself" notice was shown ([`RESTART_NOTICE`]).
     noticed: bool,
+    /// Planned because a workspace root it was started with is gone (P4-6): kept when away
+    /// mode goes on again.
+    pub(crate) roots: bool,
 }
 
 /// What one session's fallback did last.
@@ -686,7 +689,7 @@ fn load(app: &mut App) -> bool {
         app.away.noticed = false;
         app.away.remote_noticed = false;
         if on {
-            app.away.restarts.clear();
+            app.away.restarts.retain(|_, r| r.roots);
         } else {
             // Another window turned it off: this window's runs started away restart too.
             let restarting = plan_restarts(app);
@@ -824,8 +827,9 @@ pub fn set(app: &mut App, on: bool) {
     app.away.remote_noticed = false;
     sync_settings(app);
     if on {
-        // Back away before they restarted: they still hold the away settings.
-        app.away.restarts.clear();
+        // Back away before they restarted: they still hold the away settings. A restart for a
+        // removed workspace root (P4-6) is still due.
+        app.away.restarts.retain(|_, r| r.roots);
         app.info(app.t("away.on"));
     } else {
         let restarting = plan_restarts(app);
@@ -928,28 +932,45 @@ pub fn on_prepared(app: &mut App, files: &super::usage::SessionFiles) {
     }
 }
 
-/// The session of `settings` got away mode's settings before its tool started.
-pub(crate) fn started_away(app: &App, settings: &Path) -> bool {
-    app.away.started_away.contains(settings)
-}
-
 /// Away mode went off: every running local session whose tool started with the away settings
 /// is to be restarted at its next idle point ([`restarts`]). Returns how many.
 fn plan_restarts(app: &mut App) -> usize {
     let away = &mut app.away;
+    let mut n = 0;
     for s in &app.ai.sessions {
         let started_away = s
             .usage_files
             .as_ref()
             .is_some_and(|f| away.started_away.contains(&f.settings));
         if started_away && s.running() && !s.tab.is_remote() {
+            n += 1;
             away.restarts.entry(s.serial).or_insert_with(|| Restart {
                 planned: Some(Instant::now()),
                 ..Restart::default()
             });
         }
     }
-    away.restarts.len()
+    n
+}
+
+/// Session `serial` was started with a workspace root that is gone (P4-6, D141): it is
+/// restarted on its conversation at its next idle point ([`restarts`]), so its new argv and
+/// settings no longer name that root. A remote or ended session is left alone.
+pub(crate) fn plan_roots_restart(app: &mut App, serial: u64) {
+    let Some(s) = app.ai.sessions.iter().find(|s| s.serial == serial) else {
+        return;
+    };
+    if !s.running() || s.tab.is_remote() {
+        return;
+    }
+    app.away
+        .restarts
+        .entry(serial)
+        .or_insert_with(|| Restart {
+            planned: Some(Instant::now()),
+            ..Restart::default()
+        })
+        .roots = true;
 }
 
 /// Every open session's settings file holds the current state (a file never written by away
@@ -1143,7 +1164,7 @@ fn restarts(app: &mut App, now: Instant) -> bool {
                         .is_some_and(|t| now.saturating_duration_since(t) >= RESTART_NOTICE);
                     if late && !r.noticed {
                         r.noticed = true;
-                        stuck.push(i);
+                        stuck.push((i, r.roots));
                     }
                     continue;
                 }
@@ -1163,17 +1184,28 @@ fn restarts(app: &mut App, now: Instant) -> bool {
             }
             Some((_, Some(at))) => {
                 if now.saturating_duration_since(at) >= KILL_WAIT {
+                    let roots = r.roots;
                     app.away.restarts.remove(&serial);
                     let label = app.ai.label(i);
-                    app.warn(app.tf("away.restart_failed", &[("session", &label)]));
+                    let text = if roots {
+                        app.tf("ai_roots.restart_failed", &[("session", &label)])
+                    } else {
+                        app.tf("away.restart_failed", &[("session", &label)])
+                    };
+                    app.warn(text);
                     dirty = true;
                 }
             }
         }
     }
-    for i in stuck {
+    for (i, roots) in stuck {
         let label = app.ai.label(i);
-        app.warn(app.tf("away.restart_stuck", &[("session", &label)]));
+        let text = if roots {
+            app.tf("ai_roots.restart_stuck", &[("session", &label)])
+        } else {
+            app.tf("away.restart_stuck", &[("session", &label)])
+        };
+        app.warn(text);
         dirty = true;
     }
     dirty

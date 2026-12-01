@@ -270,10 +270,15 @@ fn assert_prose(l: &Logged) {
 }
 
 /// A new team start: native argv, env, config 0600 with the token in the bridge's env only,
-/// allow-list; the leader's process is the token's root; no notice.
+/// allow-list; the leader's process is the token's root; no notice. With the workspace grant on
+/// (the product default, P4-6) the leader still gets exactly the team allow-list and no
+/// `--add-dir` or roots hook (D142, SEC-O9); an ordinary claude next to it gets the grant.
 #[test]
 fn team_start_native_leader_gets_config_allow_and_env() {
     let mut e = Env::new(true);
+    e.app.settings.ai_edit_all_workspaces = true;
+    let leader = std::path::PathBuf::from(&e.app.settings.ai_tools[0].command);
+    crate::ai::roots::tests::versioned(&leader);
     assert!(
         e.app.orch.orchestrates(e.d.path()),
         "runtime holds the lock"
@@ -286,6 +291,11 @@ fn team_start_native_leader_gets_config_allow_and_env() {
     let g = e.grant(0);
     assert!(g.bound, "the leader's tree has the leader role");
     assert_native(&e, &l[0], g.token(), g.config());
+    assert!(!l[0].argv.contains("--add-dir"), "{}", l[0].argv);
+    assert!(
+        l[0].settings.as_ref().unwrap().get("hooks").is_none(),
+        "no roots hook"
+    );
     assert_eq!(e.configs(), [g.config().to_path_buf()]);
     assert!(e.team_notices().is_empty(), "{:?}", e.team_notices());
     // P4-2a: the workers of this run use the leader's pinned snapshot.
@@ -294,14 +304,31 @@ fn team_start_native_leader_gets_config_allow_and_env() {
         pinned.map(|p| p.commit),
         Some(crate::ai::plugin_fixture::head(&e.state))
     );
+    // A root outside the project (the project holds the state folder: never granted, D143).
+    // Added after the team start: with two folders `/team` and `/ai` open the folder picker,
+    // so the ordinary claude starts as the picker's folder choice does.
+    let other = tempfile::tempdir().unwrap();
+    let r2 = canonical(&other);
+    e.app.add_root(&r2).unwrap();
     // An ordinary claude in the same window gets none of it but the current snapshot.
-    crate::ai::open_tool(&mut e.app, "claude").unwrap();
+    let root = e.root.clone();
+    crate::ai::start_new_in(&mut e.app, "claude", None, &root, false);
     e.settle();
     let l = e.starts(2);
     assert!(!l[1].argv.contains("--mcp-config") && l[1].argv.contains("--plugin-dir"));
     assert!(!l[1].argv.contains("dev-team"), "{}", l[1].argv);
     assert_eq!(l[1].native, "unset");
-    assert!(l[1].settings.as_ref().unwrap().get("permissions").is_none());
+    let r2 = r2.display();
+    assert!(
+        l[1].argv
+            .starts_with(&format!("--add-dir {r2} --settings ")),
+        "{}",
+        l[1].argv
+    );
+    assert_eq!(
+        l[1].settings.as_ref().unwrap()["permissions"],
+        serde_json::json!({ "allow": [format!("Read(/{r2}/**)"), format!("Edit(/{r2}/**)")] })
+    );
     assert!(e.app.ai.sessions[1].team_grant.is_none());
     // Closing the team tab revokes its token and removes its config.
     let token = e.grant(0).token().clone();

@@ -350,6 +350,9 @@ pub struct AiPanel {
     /// A session started without its workspace grant and got the notice (P4-6, once per
     /// window).
     pub(crate) grant_warned: bool,
+    /// A session started without its workspace grant because its claude is too old or of an
+    /// unknown version, and got the notice (P4-6, once per window).
+    pub(crate) version_warned: bool,
     /// `tool@account` whose "history not shared" warning was shown (once per account per run:
     /// every start and switch attempt on it would repeat it).
     pub(crate) history_warned: std::collections::BTreeSet<String>,
@@ -432,6 +435,7 @@ impl AiPanel {
             claude_config_env: false,
             roots_warned: false,
             grant_warned: false,
+            version_warned: false,
             history_warned: Default::default(),
             state_writes: Default::default(),
             usage_reads: 0,
@@ -1137,10 +1141,17 @@ fn start_run(
     // D118-6, AC-T9: the account's own ai-dev-team installs, turned off in the settings file
     // (read-only scan, on every start: a switch is a start on the new account).
     let plugins_off = plugin_installs::for_session(app, tool, account, kind);
-    // P4-6 (D130–D132): every local root, granted in the same settings file.
-    let granted = roots::for_session(app, tool);
+    // P4-6 (D130–D132): every local root, granted in the same settings file; never to the
+    // native leader, whose allow list holds only the team tools (D142, SEC-O9), nor through a
+    // claude whose failed hook would not block (D141).
+    let granted = if grant.is_some() {
+        None
+    } else {
+        roots::for_session(app, tool)
+    };
+    let granted = granted.filter(|_| roots::claude_supported(app, &program));
     // SEC-22, SEC-32: two argv elements, before the tool's own arguments.
-    let usage_files = usage_files(app, tool, grant.is_some(), &plugins_off, granted.as_deref());
+    let usage_files = usage_files(app, tool, grant.is_some(), &plugins_off, granted.as_ref());
     if grant.is_some() && usage_files.is_none() {
         // Without the settings file the allow-list is missing: all three or none.
         team_start::retire(app, grant.take());
@@ -1151,21 +1162,16 @@ fn start_run(
         spawn::native_args(&tool.name, kind, g.config(), &mut args);
     }
     if let Some(f) = &usage_files {
-        // P4-6: right after `--settings <file>`, which stays first. A session that starts with
-        // away mode's settings keeps its `dontAsk` (an argv mode would override it).
+        args.splice(0..0, f.args.iter().cloned());
+        // P4-6: before `--settings <file>`, a flag with one value, which ends claude's variadic
+        // `--add-dir` whatever follows. No permission mode (D141): claude's own applies.
         if let Some(r) = &f.roots {
-            let mode = if away::started_away(app, &f.settings) {
-                away::AWAY_MODE
-            } else {
-                roots::ACCEPT_EDITS
-            };
-            args.splice(0..0, roots::start_args(&r.start, mode));
+            args.splice(0..0, roots::start_args(&r.start));
         } else if f.grant_failed && !app.ai.grant_warned {
             app.ai.grant_warned = true;
             let text = app.t("ai_roots.grant_failed");
             app.warn(text);
         }
-        args.splice(0..0, f.args.iter().cloned());
     }
     let mut env = Vec::new();
     if let Some(p) = &path {
@@ -1271,7 +1277,7 @@ fn usage_files(
     tool: &AiTool,
     leader: bool,
     plugins_off: &[String],
-    granted: Option<&[PathBuf]>,
+    granted: Option<&roots::Grant>,
 ) -> Option<usage::SessionFiles> {
     // P2-9, SEC-O9: a native leader's settings allow only the team server's tools.
     let allow: &[&str] = if leader { &[spawn::TEAM_ALLOW] } else { &[] };

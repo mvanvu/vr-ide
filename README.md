@@ -721,18 +721,28 @@ there. No hand-off within 15 minutes: one notice, nothing else.
   processes at the next claude start.
 
 Workspace access: a claude session vr-ide starts in a local window may read, create and edit
-files in every folder of the open workspace without asking. vr-ide passes `--add-dir <folder>` for
-each folder and `--permission-mode acceptEdits` (`dontAsk` when the session starts in away mode),
-and its own per-session settings file allows `Read` and `Edit` on those folders. When you remove
-a folder from the workspace, every running session loses it at once: a PreToolUse hook
-(`vr-ide hook-roots`) reads the session's current folder list on each file tool call and refuses
-calls into a removed folder. A folder added while a session runs is not refused, but claude asks
-for it until the session is restarted.
+files in every folder of that window's workspace without asking. vr-ide passes
+`--add-dir <folder>` for each folder, and its own per-session settings file allows `Read` and
+`Edit` on those folders. No permission mode is set: claude's own mode applies (`dontAsk` in away
+mode). When you remove a folder from the workspace, every running session loses it at once: a
+PreToolUse hook (`vr-ide hook-roots`) reads the session's current folder list on each file tool
+call and shell command (Bash, PowerShell, Monitor) and refuses a call that names a path in a
+removed folder or runs in one. The session is then restarted on its conversation at its next idle
+point, so its new start no longer names that folder. A folder added while a session runs is not
+refused, but claude asks for it until the session is restarted.
 
-- Shell commands still ask. Files under a `.claude/` folder always ask (the team's
+- Shell commands still ask. Edits under a `.claude/` folder always ask (the team's
   `.claude/worktrees/<name>/` folders count as ordinary folders). Files outside the workspace are
   left to claude, which asks as usual.
-- If the hook cannot read its input or the folder list, it refuses the call.
+- Never granted: your home folder itself, a folder holding vr-ide's state or config folder, and a
+  folder whose name has a line break. No session may write into vr-ide's state or config folder
+  (claude's account folders and the plugin snapshots under the state folder excepted).
+- The grant needs claude 2.1.295 or later (its `onFailure: "block"` makes a failed hook refuse
+  the call); with an older claude, or one whose version vr-ide cannot read from claude's
+  `versions/` folder, sessions start without it and vr-ide says so once.
+- If the hook cannot read its input or the folder list, panics, or has not answered within 5
+  seconds, it refuses the call.
+- The native team leader never gets it: its allow list holds only the team tools.
 - `ai_edit_all_workspaces = false` in `settings.toml` turns all of this off for new sessions.
 - SSH workspace sessions are never changed.
 

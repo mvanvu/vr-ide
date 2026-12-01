@@ -1,28 +1,34 @@
-//! The workspace grant (P4-6; spec Track T item 12, AC-T13, AC-T14; D130–D132): a local claude
-//! session vr-ide starts may read and edit every open local workspace root without a prompt,
-//! and loses a root the moment it leaves the workspace. vr-ide code does all of it; nothing is
-//! asked of the model:
+//! The workspace grant (P4-6; spec Track T item 12, AC-T13, AC-T14; D130–D132, D140–D143): a
+//! local claude session vr-ide starts may read and edit every open local workspace root of its
+//! window without a prompt, and loses a root the moment it leaves the workspace. vr-ide code
+//! does all of it; nothing is asked of the model:
 //!
-//! 1. Start ([`for_session`], [`start_args`], [`allow_rules`], [`hook_entry`]): after
-//!    `--settings <file>` claude gets `--add-dir <root>` per local root and `--permission-mode
-//!    acceptEdits` (away mode's `dontAsk` when the session starts away, so the argv never
-//!    overrides it); the one code-written settings file (P4-2c) gets `Read(//<root>/**)` and
-//!    `Edit(//<root>/**)` allows (claude's docs: Read rules cover Glob and Grep, Edit rules
-//!    every tool that edits files) and a PreToolUse hook, `vr-ide hook-roots <roots file>`.
-//!    Bash keeps its prompts; nothing under `.claude/` is ever allowed.
+//! 1. Start ([`for_session`], [`start_args`], [`allow_rules`], [`hook_entry`]): claude gets
+//!    `--add-dir <root>` per grantable local root, before `--settings <file>` (a flag with one
+//!    value, so claude's variadic `--add-dir` ends there whatever follows); the one
+//!    code-written settings file (P4-2c) gets `Read(//<root>/**)` and `Edit(//<root>/**)`
+//!    allows (claude's docs: Read rules cover Glob and Grep, Edit rules every tool that edits
+//!    files) and a PreToolUse hook, `vr-ide hook-roots <roots file>`. No permission mode is set
+//!    (D141): claude's own mode applies (away mode's `dontAsk` from the same settings file), so
+//!    shell commands keep their prompts. Not granted: the native team leader (D142, SEC-O9), a
+//!    claude older than [`MIN_CLAUDE`] (its hook failures do not block, one notice), and a root
+//!    that is `$HOME`, holds vr-ide's state or config folder, or has a line break (D143).
 //! 2. The roots file `<state>/ai-usage/<stem>.roots` (0600, next to the settings file, gone
-//!    with it): the current local roots and the ones taken back from this session. vr-ide
-//!    rewrites it atomically on every root change ([`sync`]); one it cannot rewrite is removed,
-//!    which makes the hook refuse every file tool (fail closed).
-//! 3. The hook ([`run_hook`], [`decide`]), on every Read/Glob/Grep/Edit/Write/MultiEdit/
-//!    NotebookEdit call: a path in a taken-back root and in no current root is denied (exit 2,
-//!    the reason on stderr: claude's docs say this blocks the call before its permission rules,
-//!    allows and `--add-dir` included); a `.claude` path inside a current root is "ask"; the
-//!    rest is left to claude's own rules (a file outside every root still prompts). A path is
-//!    checked as written, with `..` folded, and with every link resolved; input or a roots
-//!    file it cannot read refuses the call. claude does not re-read a `--settings` file
-//!    (ai/away.rs), so the roots file is what changes while a session runs; a root added then
-//!    is current (no deny) and claude's own prompt applies to it.
+//!    with it): the current roots, the ones taken back from this session, and vr-ide's own
+//!    folders. vr-ide rewrites it atomically on every root change ([`sync`]); one it cannot
+//!    rewrite is removed, which makes the hook refuse every call it checks (fail closed). A
+//!    session that lost a root it was started with, or its file, is restarted on its
+//!    conversation at its next idle point (away mode's restart path), so its argv and allows
+//!    no longer name that root.
+//! 3. The hook ([`run_hook`], [`decide`]) on every file tool and every shell command
+//!    (Bash, PowerShell, Monitor): a path in a taken-back root and in no current root is denied
+//!    (exit 2, the reason on stderr: claude's docs say this blocks the call before its
+//!    permission rules); so is a write into vr-ide's own state or config folder; a `.claude`
+//!    path inside a current root is "ask" for the edit tools; the rest is left to claude's own
+//!    rules. A file path is checked as written, with `..` folded, and with every link resolved;
+//!    a command is split into shell words and every word that can name a path is checked the
+//!    same way, globs included. Input or a roots file it cannot read, a panic, or no answer
+//!    within [`WATCHDOG`] refuses the call.
 //!
 //! A remote window's sessions run on the server and never get any of it (D131).
 
@@ -32,6 +38,7 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
 
 use rustix::fs::{FileType, Mode, OFlags};
 use serde_json::{Value, json};
@@ -40,7 +47,7 @@ use vr_config::AiTool;
 use crate::app::App;
 
 /// The tools the hook checks; claude runs it for these only.
-pub const TOOLS: [&str; 7] = [
+pub const TOOLS: [&str; 10] = [
     "Read",
     "Glob",
     "Grep",
@@ -48,19 +55,33 @@ pub const TOOLS: [&str; 7] = [
     "Write",
     "MultiEdit",
     "NotebookEdit",
+    "Bash",
+    "PowerShell",
+    "Monitor",
 ];
+/// The tools of [`TOOLS`] that change files.
+const EDIT_TOOLS: [&str; 4] = ["Edit", "Write", "MultiEdit", "NotebookEdit"];
+/// The tools of [`TOOLS`] that run a command.
+const SHELL_TOOLS: [&str; 3] = ["Bash", "PowerShell", "Monitor"];
 /// The PreToolUse matcher naming [`TOOLS`] (claude: a `|` list of exact names).
-pub const MATCHER: &str = "Read|Glob|Grep|Edit|Write|MultiEdit|NotebookEdit";
+pub const MATCHER: &str =
+    "Read|Glob|Grep|Edit|Write|MultiEdit|NotebookEdit|Bash|PowerShell|Monitor";
 /// Seconds claude gives the hook; a timeout blocks the call (`onFailure: "block"`).
 pub const HOOK_TIMEOUT: u64 = 10;
-/// The permission mode of a granted session.
-pub const ACCEPT_EDITS: &str = "acceptEdits";
+/// The hook refuses the call itself when it has not answered by then, well before claude's
+/// [`HOOK_TIMEOUT`] (a claude that ignores `onFailure` lets a timed-out call go ahead).
+pub const WATCHDOG: Duration = Duration::from_secs(5);
+/// The first claude whose `onFailure: "block"` makes a hook that crashes, hangs or cannot
+/// start block the call (claude's hooks docs: "Requires Claude Code v2.1.295 or later").
+pub const MIN_CLAUDE: (u32, u32, u32) = (2, 1, 295);
 /// The roots file's name ends so (the stem is the settings file's).
 pub const ROOTS_EXT: &str = ".roots";
 /// Bytes of the hook's input read at most.
 pub const INPUT_MAX: u64 = 1024 * 1024;
 /// Bytes of a roots file read at most.
 pub const FILE_MAX: u64 = 1024 * 1024;
+/// Distinct paths one command may name before the hook gives up on it (refused).
+pub const SHELL_PATHS_MAX: usize = 20_000;
 /// Links followed while resolving one path, at most (Linux's own limit).
 const HOPS_MAX: u32 = 40;
 const HEADER: &str = "vr-ide-roots 1";
@@ -72,14 +93,21 @@ pub const REVOKED: &str = "vr-ide: this folder was removed from the workspace, s
 /// What claude is told when the hook cannot check a call (fail closed).
 pub const BROKEN: &str = "vr-ide: the workspace access check could not read this call or the \
     session's folder list, so the call is refused.";
+/// What claude is told when a call would change vr-ide's own state or settings.
+pub const OWN: &str = "vr-ide: this path is in vr-ide's own state or settings folder, which AI \
+    sessions may not change.";
 /// Why a `.claude` path is put to the user.
 pub const PROTECTED: &str = "vr-ide never pre-approves files under .claude/: the user decides.";
 
-/// The current roots of a session and the ones taken back from it.
+/// The current roots of a session, the ones taken back from it, and vr-ide's own folders
+/// (`own`, no writes) with the parts of them sessions use (`exempt`: claude's account folders,
+/// the plugin snapshots).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Roots {
     pub current: Vec<PathBuf>,
     pub revoked: Vec<PathBuf>,
+    pub own: Vec<PathBuf>,
+    pub exempt: Vec<PathBuf>,
 }
 
 /// The hook's answer.
@@ -93,49 +121,135 @@ pub enum Decision {
     Deny(&'static str),
 }
 
+/// What a new session is granted.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Grant {
+    /// The roots given at start (`--add-dir`, allows).
+    pub roots: Vec<PathBuf>,
+    /// vr-ide's own folders and their exempt parts ([`Roots`]).
+    pub own: Vec<PathBuf>,
+    pub exempt: Vec<PathBuf>,
+}
+
 // ---- start --------------------------------------------------------------------------------------
 
-/// The local roots of the window's workspace (none in a remote window).
+/// vr-ide's own folders (`state`, `config`) and the parts of the state folder sessions use:
+/// each account's claude folder (claude keeps its memory there) and the plugin snapshots
+/// (sessions run their scripts).
+pub fn own_folders(state: Option<&Path>, config: Option<&Path>) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let own: Vec<PathBuf> = [state, config]
+        .into_iter()
+        .flatten()
+        .filter(|p| p.is_absolute())
+        .map(Path::to_path_buf)
+        .collect();
+    let exempt = state
+        .filter(|p| p.is_absolute())
+        .map(|s| {
+            vec![
+                s.join(super::accounts::ACCOUNTS_DIR),
+                s.join(super::team::TEAM_DIR).join(super::plugin_src::SNAP),
+            ]
+        })
+        .unwrap_or_default();
+    (own, exempt)
+}
+
+/// `root` may be granted (D143): absolute, no line break (the roots file could not name it),
+/// not `home`, and holding none of `own` (vr-ide's state and config folders), each compared as
+/// written and resolved.
+pub fn grantable(root: &Path, home: Option<&Path>, own: &[PathBuf]) -> bool {
+    if !root.is_absolute() || root.as_os_str().as_bytes().contains(&b'\n') {
+        return false;
+    }
+    let forms = forms_of(&[root.to_path_buf()]);
+    let is_home = home.filter(|h| h.is_absolute()).is_some_and(|h| {
+        forms_of(&[h.to_path_buf()])
+            .iter()
+            .any(|h| forms.contains(h))
+    });
+    let holds_own = forms_of(own)
+        .iter()
+        .any(|o| forms.iter().any(|r| o.starts_with(r)));
+    !is_home && !holds_own
+}
+
+/// The local roots of the window's workspace that may be granted (none in a remote window).
 pub fn local_roots(app: &App) -> Vec<PathBuf> {
     if app.is_remote() {
         return Vec::new();
     }
+    let (own, _) = own_folders(app.ai.state_dir.as_deref(), app.config_dir.as_deref());
+    let home = std::env::var_os("HOME").map(PathBuf::from);
     app.workspace
         .roots()
         .iter()
         .filter_map(|r| r.local())
         .map(|l| l.as_path().to_path_buf())
+        .filter(|p| grantable(p, home.as_deref(), &own))
         .collect()
 }
 
-/// The roots a new session of `tool` is granted, or `None` when it gets no grant: the setting
-/// is off, the window is remote, or the tool is not claude.
-pub fn for_session(app: &App, tool: &AiTool) -> Option<Vec<PathBuf>> {
+/// What a new session of `tool` is granted, or `None` when it gets no grant: the setting is
+/// off, the window is remote, or the tool is not claude.
+pub fn for_session(app: &App, tool: &AiTool) -> Option<Grant> {
     if !app.settings.ai_edit_all_workspaces
         || app.is_remote()
         || tool.name != super::spawn::TEAM_TOOL
     {
         return None;
     }
+    let (own, exempt) = own_folders(app.ai.state_dir.as_deref(), app.config_dir.as_deref());
     // place: guarded (local window only): `--add-dir` of a folder that is gone fails claude.
-    Some(
-        local_roots(app)
-            .into_iter()
-            .filter(|p| p.is_dir())
-            .collect(),
-    )
+    let roots = local_roots(app)
+        .into_iter()
+        .filter(|p| p.is_dir())
+        .collect();
+    Some(Grant { roots, own, exempt })
 }
 
-/// The argv after `--settings <file>`: `--add-dir <root>` each, then `--permission-mode
-/// <mode>`, a flag, so whatever follows is never taken as one more folder.
-pub fn start_args(roots: &[PathBuf], mode: &str) -> Vec<OsString> {
-    let mut out = Vec::with_capacity(roots.len() * 2 + 2);
+/// The claude version of `program`: claude's own installer keeps each version as
+/// `…/versions/<x.y.z>` and links the command to it (ai/limits.rs reads the same folder).
+pub fn claude_version(program: &Path) -> Option<(u32, u32, u32)> {
+    let real = program.canonicalize().ok()?;
+    if real.parent()?.file_name()? != "versions" {
+        return None;
+    }
+    let name = real.file_name()?.to_str()?;
+    let mut parts = name.split('.').map(|p| {
+        (!p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| p.parse::<u32>().ok())
+            .flatten()
+    });
+    let v = (parts.next()??, parts.next()??, parts.next()??);
+    parts.next().is_none().then_some(v)
+}
+
+/// `program` is a claude that blocks a call when its hook fails ([`MIN_CLAUDE`]); else the
+/// window is told once that its sessions start without the grant.
+pub fn claude_supported(app: &mut App, program: &Path) -> bool {
+    if claude_version(program).is_some_and(|v| v >= MIN_CLAUDE) {
+        return true;
+    }
+    if !app.ai.version_warned {
+        app.ai.version_warned = true;
+        let (a, b, c) = MIN_CLAUDE;
+        let text = app.tf(
+            "ai_roots.old_claude",
+            &[("version", &format!("{a}.{b}.{c}"))],
+        );
+        app.warn(text);
+    }
+    false
+}
+
+/// The argv put before `--settings <file>`: `--add-dir <root>` each.
+pub fn start_args(roots: &[PathBuf]) -> Vec<OsString> {
+    let mut out = Vec::with_capacity(roots.len() * 2);
     for r in roots {
         out.push(OsString::from("--add-dir"));
         out.push(r.clone().into_os_string());
     }
-    out.push(OsString::from("--permission-mode"));
-    out.push(OsString::from(mode));
     out
 }
 
@@ -163,7 +277,7 @@ pub fn allow_rules(roots: &[PathBuf]) -> Vec<String> {
     out
 }
 
-/// The settings' PreToolUse entry running `command` for every file tool.
+/// The settings' PreToolUse entry running `command` for every tool of [`TOOLS`].
 pub fn hook_entry(command: &str) -> Value {
     json!({
         "matcher": MATCHER,
@@ -186,30 +300,34 @@ thread_local! {
 #[derive(Debug)]
 pub struct RootsFile {
     pub path: PathBuf,
-    /// The roots given at start (`--add-dir`).
+    /// The roots given at start (`--add-dir`, allows).
     pub start: Vec<PathBuf>,
     /// Every root that was current for this session at some point.
     granted: BTreeSet<PathBuf>,
+    own: Vec<PathBuf>,
+    exempt: Vec<PathBuf>,
     /// The file could not be kept current and was removed: it is never made again.
     pub(crate) broken: bool,
 }
 
 impl RootsFile {
     /// Makes the file `name` in the usage folder `dir` (new, 0600, no link followed) holding
-    /// `roots` as current.
+    /// `grant`.
     pub(crate) fn create(
         dir: &std::os::fd::OwnedFd,
         dir_path: &Path,
         name: &str,
-        roots: &[PathBuf],
+        grant: &Grant,
     ) -> io::Result<RootsFile> {
         #[cfg(test)]
         if FAIL_NEXT_CREATE.with(|f| f.replace(false)) {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         let body = render(&Roots {
-            current: roots.to_vec(),
+            current: grant.roots.clone(),
             revoked: Vec::new(),
+            own: grant.own.clone(),
+            exempt: grant.exempt.clone(),
         });
         let flags =
             OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
@@ -224,15 +342,17 @@ impl RootsFile {
         }
         Ok(RootsFile {
             path,
-            start: roots.to_vec(),
-            granted: roots.iter().cloned().collect(),
+            start: grant.roots.clone(),
+            granted: grant.roots.iter().cloned().collect(),
+            own: grant.own.clone(),
+            exempt: grant.exempt.clone(),
             broken: false,
         })
     }
 
     /// The file now holds `current`; every root granted before and not in `current` is
     /// revoked.
-    fn write(&mut self, current: &[PathBuf]) -> io::Result<()> {
+    pub fn update(&mut self, current: &[PathBuf]) -> io::Result<()> {
         self.granted.extend(current.iter().cloned());
         let revoked = self
             .granted
@@ -243,8 +363,16 @@ impl RootsFile {
         let body = render(&Roots {
             current: current.to_vec(),
             revoked,
+            own: self.own.clone(),
+            exempt: self.exempt.clone(),
         });
         super::usage::rewrite_roots(&self.path, &body)
+    }
+
+    /// A root the session was started with is not in `current`: its argv and allows still
+    /// name it.
+    fn outdated(&self, current: &[PathBuf]) -> bool {
+        self.start.iter().any(|r| !current.contains(r))
     }
 }
 
@@ -256,14 +384,16 @@ impl Drop for RootsFile {
 }
 
 /// Every running session's roots file follows the workspace (called on every root change). A
-/// file that cannot be rewritten is removed (its hook then refuses every file tool) and the
-/// user is told once per window.
+/// file that cannot be rewritten is removed (its hook then refuses every call it checks) and the
+/// user is told once per window. A session started with a root that is gone, or whose file was
+/// removed, is restarted at its next idle point (D141).
 pub fn sync(app: &mut App) {
     if app.is_remote() {
         return;
     }
     let current = local_roots(app);
     let mut failed = false;
+    let mut restart = Vec::new();
     for s in &mut app.ai.sessions {
         let Some(f) = s.usage_files.as_mut().and_then(|u| u.roots.as_mut()) else {
             continue;
@@ -271,12 +401,18 @@ pub fn sync(app: &mut App) {
         if f.broken {
             continue;
         }
-        if f.write(&current).is_err() {
+        if f.update(&current).is_err() {
             f.broken = true;
             failed = true;
             // remove_file never follows a link.
             let _ = std::fs::remove_file(&f.path);
         }
+        if f.broken || f.outdated(&current) {
+            restart.push(s.serial);
+        }
+    }
+    for serial in restart {
+        super::away::plan_roots_restart(app, serial);
     }
     if failed && !app.ai.roots_warned {
         app.ai.roots_warned = true;
@@ -287,13 +423,20 @@ pub fn sync(app: &mut App) {
 
 // ---- the roots file -----------------------------------------------------------------------------
 
-/// The file's text: [`HEADER`], `+<path>` per current root, `-<path>` per revoked one, [`END`].
-/// A path that is not absolute or holds a line break is left out (it is never granted either).
+/// The file's text: [`HEADER`], `+<path>` per current root, `-<path>` per revoked one,
+/// `=<path>` per own folder, `%<path>` per exempt part, [`END`]. A path that is not absolute or
+/// holds a line break is left out (such a root is never granted either).
 pub fn render(r: &Roots) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(HEADER.as_bytes());
     out.push(b'\n');
-    for (mark, list) in [(b'+', &r.current), (b'-', &r.revoked)] {
+    let lists = [
+        (b'+', &r.current),
+        (b'-', &r.revoked),
+        (b'=', &r.own),
+        (b'%', &r.exempt),
+    ];
+    for (mark, list) in lists {
         for p in list {
             let bytes = p.as_os_str().as_bytes();
             if !p.is_absolute() || bytes.contains(&b'\n') {
@@ -334,6 +477,8 @@ pub fn parse(bytes: &[u8]) -> Option<Roots> {
         match mark {
             b'+' => r.current.push(path),
             b'-' => r.revoked.push(path),
+            b'=' => r.own.push(path),
+            b'%' => r.exempt.push(path),
             _ => return None,
         }
     }
@@ -360,11 +505,34 @@ pub fn read_roots(path: &Path) -> Option<Roots> {
     parse(&bytes)
 }
 
+/// The state folder a roots file at `file` lives in (`<state>/ai-usage/<stem>.roots`).
+fn state_of_file(file: &Path) -> Option<&Path> {
+    let usage = file.parent()?;
+    (usage.file_name()? == super::usage::DIR).then_some(usage.parent()?)
+}
+
 // ---- the hook -----------------------------------------------------------------------------------
+
+/// Refuses the call: the reason on stderr, exit 2.
+fn refuse_now() -> ! {
+    let _ = std::io::stderr().write_all(BROKEN.as_bytes());
+    std::process::exit(2)
+}
+
+/// The hook fails closed by itself (a claude older than 2.1.295 lets a failed hook's call go
+/// ahead): a panic refuses the call, and so does no answer within `after`.
+pub fn guard(after: Duration) {
+    std::panic::set_hook(Box::new(|_| refuse_now()));
+    std::thread::spawn(move || {
+        std::thread::sleep(after);
+        refuse_now()
+    });
+}
 
 /// `vr-ide hook-roots <file>`: claude's PreToolUse input on stdin, the answer on stdout /
 /// stderr, the exit code claude reads.
 pub fn run_hook(file: &Path) -> i32 {
+    guard(WATCHDOG);
     let mut input = Vec::new();
     let read = std::io::stdin()
         .take(INPUT_MAX + 1)
@@ -372,7 +540,16 @@ pub fn run_hook(file: &Path) -> i32 {
         .is_ok()
         && input.len() as u64 <= INPUT_MAX;
     let decision = if read {
-        decide(&input, read_roots(file).as_ref())
+        let roots = read_roots(file).map(|mut r| {
+            // The state folder holding the file is vr-ide's own, whatever the file says.
+            if let Some(state) = state_of_file(file) {
+                let (own, exempt) = own_folders(Some(state), None);
+                r.own.extend(own);
+                r.exempt.extend(exempt);
+            }
+            r
+        });
+        decide(&input, roots.as_ref())
     } else {
         Decision::Deny(BROKEN)
     };
@@ -404,6 +581,36 @@ pub fn answer(d: &Decision, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     }
 }
 
+/// The folders of a [`Roots`], each as written (with `..` folded) and resolved.
+struct Sets {
+    current: Vec<PathBuf>,
+    revoked: Vec<PathBuf>,
+    own: Vec<PathBuf>,
+    exempt: Vec<PathBuf>,
+}
+
+impl Sets {
+    fn of(r: &Roots) -> Sets {
+        Sets {
+            current: forms_of(&r.current),
+            revoked: forms_of(&r.revoked),
+            own: forms_of(&r.own),
+            exempt: forms_of(&r.exempt),
+        }
+    }
+
+    /// `f` is in a taken-back root and in no current one.
+    fn revoked(&self, f: &Path) -> bool {
+        !self.current.iter().any(|r| f.starts_with(r))
+            && self.revoked.iter().any(|r| f.starts_with(r))
+    }
+
+    /// `f` is in vr-ide's own folders, outside their exempt parts.
+    fn own(&self, f: &Path) -> bool {
+        self.own.iter().any(|o| f.starts_with(o)) && !self.exempt.iter().any(|x| f.starts_with(x))
+    }
+}
+
 /// The answer for claude's PreToolUse `input` given the session's `roots` (`None`: the roots
 /// file could not be read).
 pub fn decide(input: &[u8], roots: Option<&Roots>) -> Decision {
@@ -416,25 +623,35 @@ pub fn decide(input: &[u8], roots: Option<&Roots>) -> Decision {
     if !TOOLS.contains(&tool) {
         return Decision::Silent;
     }
-    let (Some(roots), Some(paths)) = (roots, paths_of(tool, &v)) else {
+    let Some(roots) = roots else {
         return Decision::Deny(BROKEN);
     };
-    let current = forms_of(&roots.current);
-    let revoked = forms_of(&roots.revoked);
+    let sets = Sets::of(roots);
+    if SHELL_TOOLS.contains(&tool) {
+        return shell(&v, &sets);
+    }
+    let Some(paths) = paths_of(tool, &v) else {
+        return Decision::Deny(BROKEN);
+    };
+    let write = EDIT_TOOLS.contains(&tool);
     let mut ask = false;
     for p in paths {
         let Some(forms) = path_forms(&p) else {
             return Decision::Deny(BROKEN);
         };
         for f in &forms {
-            let under: Vec<&PathBuf> = current.iter().filter(|r| f.starts_with(r)).collect();
-            if under.is_empty() {
-                if revoked.iter().any(|r| f.starts_with(r)) {
-                    return Decision::Deny(REVOKED);
-                }
-                continue;
+            if sets.revoked(f) {
+                return Decision::Deny(REVOKED);
             }
-            ask |= under.iter().any(|r| f.strip_prefix(r).is_ok_and(protected));
+            if write && sets.own(f) {
+                return Decision::Deny(OWN);
+            }
+            if write {
+                ask |= sets
+                    .current
+                    .iter()
+                    .any(|r| f.strip_prefix(r).is_ok_and(protected));
+            }
         }
     }
     if ask {
@@ -442,6 +659,197 @@ pub fn decide(input: &[u8], roots: Option<&Roots>) -> Decision {
     } else {
         Decision::Silent
     }
+}
+
+/// A shell command (Bash, PowerShell, Monitor's `command`): denied when its working folder or a
+/// word of it names a path in a taken-back root or in vr-ide's own folders; else no opinion
+/// (claude's own prompt). A Monitor WebSocket watch has no command and is not checked.
+fn shell(v: &Value, sets: &Sets) -> Decision {
+    let Some(input) = v.get("tool_input").and_then(Value::as_object) else {
+        return Decision::Deny(BROKEN);
+    };
+    let cmd = match input.get("command") {
+        None | Some(Value::Null) => return Decision::Silent,
+        Some(c) => match c.as_str() {
+            Some(s) => s,
+            None => return Decision::Deny(BROKEN),
+        },
+    };
+    let cwd = match v.get("cwd") {
+        None | Some(Value::Null) => None,
+        Some(c) => match c.as_str().map(PathBuf::from).filter(|c| c.is_absolute()) {
+            Some(c) => Some(c),
+            None => return Decision::Deny(BROKEN),
+        },
+    };
+    if sets.revoked.is_empty() && sets.own.is_empty() {
+        return Decision::Silent;
+    }
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|h| h.is_absolute());
+    let words = words(cmd);
+    // Relative words are read from the working folder and from every folder the command
+    // changes to.
+    let mut bases: Vec<PathBuf> = cwd.iter().cloned().collect();
+    let mut texts: BTreeSet<String> = BTreeSet::new();
+    let mut dir_next = false;
+    for w in &words {
+        let ps = pieces(w, home.as_deref(), cwd.as_deref());
+        if dir_next && let Some(p) = ps.first().filter(|p| p.starts_with('/')) {
+            bases.push(PathBuf::from(p));
+        }
+        dir_next = matches!(
+            w.as_str(),
+            "cd" | "pushd" | "Set-Location" | "Push-Location" | "sl" | "-C" | "--directory"
+        );
+        texts.extend(ps);
+    }
+    let mut paths: BTreeSet<PathBuf> = cwd.iter().cloned().collect();
+    for t in &texts {
+        if t.starts_with('/') {
+            paths.insert(PathBuf::from(t));
+        } else {
+            paths.extend(bases.iter().map(|b| b.join(t)));
+        }
+        if paths.len() > SHELL_PATHS_MAX {
+            return Decision::Deny(BROKEN);
+        }
+    }
+    for p in &paths {
+        if let Some(d) = shell_path(p, sets) {
+            return d;
+        }
+    }
+    Decision::Silent
+}
+
+/// The answer for one path a command names, `None` when it reaches nothing checked. A path
+/// with a glob character stands for every path its pattern can match: its fixed folder, and
+/// every taken-back root below that folder whose next name the pattern's fixed start allows.
+fn shell_path(p: &Path, sets: &Sets) -> Option<Decision> {
+    let text = p.as_os_str().as_bytes();
+    let (fixed, start) = match text.iter().position(|b| b"*?[{".contains(b)) {
+        None => (p.to_path_buf(), None),
+        Some(i) => {
+            let head = &text[..i];
+            let cut = head.iter().rposition(|b| *b == b'/').unwrap_or(0);
+            let folder = PathBuf::from(OsStr::from_bytes(&head[..=cut]));
+            (folder, Some(OsStr::from_bytes(&head[cut + 1..])))
+        }
+    };
+    let forms = loose_forms(&fixed);
+    for f in &forms {
+        if sets.revoked(f) {
+            return Some(Decision::Deny(REVOKED));
+        }
+        if sets.own(f) {
+            return Some(Decision::Deny(OWN));
+        }
+    }
+    let start = start?;
+    for f in &forms {
+        for r in &sets.revoked {
+            let Ok(below) = r.strip_prefix(f) else {
+                continue;
+            };
+            let next = below.components().next();
+            if next.is_some_and(|n| n.as_os_str().as_bytes().starts_with(start.as_bytes())) {
+                return Some(Decision::Deny(REVOKED));
+            }
+        }
+    }
+    None
+}
+
+/// `cmd` split into shell words: quotes removed (`'…'`, `"…"` with its backslash escapes), a
+/// backslash keeps the next character, and blanks and the operators `; | & < > ( )` and the
+/// backquote end a word.
+fn words(cmd: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut chars = cmd.chars().peekable();
+    let flush = |cur: &mut String, out: &mut Vec<String>| {
+        if !cur.is_empty() {
+            out.push(std::mem::take(cur));
+        }
+    };
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' => {
+                for d in chars.by_ref() {
+                    if d == '\'' {
+                        break;
+                    }
+                    cur.push(d);
+                }
+            }
+            '"' => {
+                while let Some(d) = chars.next() {
+                    match d {
+                        '"' => break,
+                        '\\' => match chars.peek() {
+                            Some(&e) if matches!(e, '"' | '\\' | '$' | '`') => {
+                                chars.next();
+                                cur.push(e);
+                            }
+                            Some('\n') => {
+                                chars.next();
+                            }
+                            _ => cur.push('\\'),
+                        },
+                        _ => cur.push(d),
+                    }
+                }
+            }
+            '\\' => {
+                if let Some(e) = chars.next()
+                    && e != '\n'
+                {
+                    cur.push(e);
+                }
+            }
+            c if c.is_whitespace() || ";|&<>()`".contains(c) => flush(&mut cur, &mut out),
+            c => cur.push(c),
+        }
+    }
+    flush(&mut cur, &mut out);
+    out
+}
+
+/// The texts in shell word `w` that may name a path: the word, what follows each `=` and `:`
+/// (`--file=…`, `if=…`, `a:b`), and what follows its first `/` (`-C/x`); `$HOME`, `${HOME}`,
+/// `$PWD`, `${PWD}` and a leading `~` expanded.
+fn pieces(w: &str, home: Option<&Path>, cwd: Option<&Path>) -> Vec<String> {
+    let mut w = w.to_string();
+    for (var, val) in [("HOME", home), ("PWD", cwd)] {
+        let Some(val) = val.and_then(Path::to_str) else {
+            continue;
+        };
+        w = w
+            .replace(&format!("${{{var}}}"), val)
+            .replace(&format!("${var}"), val);
+    }
+    let mut out = vec![w.clone()];
+    for (i, _) in w.match_indices(['=', ':']) {
+        out.push(w[i + 1..].to_string());
+    }
+    if let Some(i) = w.find('/')
+        && i > 0
+    {
+        out.push(w[i..].to_string());
+    }
+    out.into_iter()
+        .map(
+            |p| match (p.strip_prefix('~'), home.and_then(Path::to_str)) {
+                (Some(rest), Some(h)) if rest.is_empty() || rest.starts_with('/') => {
+                    format!("{h}{rest}")
+                }
+                _ => p,
+            },
+        )
+        .filter(|p| !p.is_empty())
+        .collect()
 }
 
 /// Every path the call reaches, absolute: the file of a file tool; the folder of a search
@@ -577,6 +985,20 @@ fn path_forms(p: &Path) -> Option<Vec<PathBuf>> {
     Some(vec![resolve(p)?, resolve(&folded)?, folded])
 }
 
+/// [`path_forms`] for a word of a command, which may be no path at all: the forms that can be
+/// worked out (the shell cannot reach through a link loop or an unreadable folder either).
+fn loose_forms(p: &Path) -> Vec<PathBuf> {
+    let Some(folded) = lexical(p) else {
+        return Vec::new();
+    };
+    let mut out: Vec<PathBuf> = [resolve(p), resolve(&folded)]
+        .into_iter()
+        .flatten()
+        .collect();
+    out.push(folded);
+    out
+}
+
 /// `p` with `.` dropped and `..` taking off the folder before it, as text.
 fn lexical(p: &Path) -> Option<PathBuf> {
     if !p.is_absolute() {
@@ -660,4 +1082,4 @@ fn walk(at: PathBuf, rest: &Path, hops: &mut u32) -> Option<(PathBuf, bool)> {
 
 #[cfg(test)]
 #[path = "roots_tests.rs"]
-mod tests;
+pub(crate) mod tests;
