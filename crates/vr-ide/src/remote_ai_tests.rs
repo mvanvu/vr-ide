@@ -1326,6 +1326,82 @@ fn remote_ai_team_refusal_is_translated() {
     assert!(vi.contains("Nhóm AI"), "{vi}");
 }
 
+// ---- S8b: the rest of the AI features per place (USER-13, SEC-S3) -----------------------------
+
+/// S8b, USER-13: the tab menu follows the session's own place. Beside a local window, a session
+/// of the SSH workspace lists none of this machine's accounts or usage (one row says so); a local
+/// session of the same window lists them.
+#[test]
+fn remote_ai_tab_menu_follows_the_session_place() {
+    use crate::ai::tab_menu::Row as M;
+    let (_l, local) = project();
+    let (_d, server) = project();
+    let (mut app, _s, id) = local_ai_app_with_place(&local, &[&server]);
+    let state = local_accounts();
+    app.ai.state_dir = Some(state.path().to_path_buf());
+    fake_session(&mut app, &local, TermStatus::Running);
+    fake_session_on(&mut app, &server, TermStatus::Running, id);
+    let not_here = M::Info("Accounts and usage: not available in an SSH workspace".into());
+    crate::ai::tab_menu::open(&mut app, 1, (2, 1));
+    let rows = app.ai.menu.take().expect("the menu").rows;
+    assert_eq!(rows.first(), Some(&not_here), "{rows:?}");
+    assert!(
+        !rows
+            .iter()
+            .any(|r| matches!(r, M::Account { .. } | M::Remove | M::RemoveAccount(_))),
+        "{rows:?}"
+    );
+    crate::ai::tab_menu::open(&mut app, 0, (2, 1));
+    let rows = app.ai.menu.take().expect("the menu").rows;
+    assert!(!rows.contains(&not_here), "{rows:?}");
+    assert!(
+        rows.iter()
+            .any(|r| matches!(r, M::Account { name, .. } if name == "work")),
+        "{rows:?}"
+    );
+}
+
+/// S8b, SEC-S3: the team board is this machine's. With a document of the SSH workspace active
+/// beside a local window, `Team: Show Board` is refused with the table's notice and no view
+/// opens; with a local document active it opens.
+#[test]
+fn remote_ai_board_refused_while_ssh_place_active() {
+    let (_l, local) = project();
+    let (_d, server) = project();
+    let (mut app, _s, id) = local_ai_app_with_place(&local, &[&server]);
+    open_doc_in_place(&mut app, &server.join("a.txt"), id);
+    assert_eq!(app.active_place(), id);
+    app.run_command("team.board", crate::commands::CmdArgs::None);
+    assert!(app.ai.board.is_none());
+    let want = crate::place::not_available(Lang::En, "The team board");
+    assert_eq!(count(&app, &want), 1, "{}", notices(&app));
+    open_doc_in_place(&mut app, &local.join("b.txt"), PlaceId::LOCAL);
+    assert_eq!(app.active_place(), PlaceId::LOCAL);
+    app.run_command("team.board", crate::commands::CmdArgs::None);
+    assert!(app.ai.board.is_some(), "{}", notices(&app));
+    assert_eq!(count(&app, &want), 1, "{}", notices(&app));
+}
+
+/// S8b review: `Team: Show Agent` is refused the same way while an SSH place is active (the
+/// refusal sits in the command, so session restore is not affected), and opens with a local
+/// document active.
+#[test]
+fn remote_ai_agent_refused_while_ssh_place_active() {
+    let (_l, local) = project();
+    let (_d, server) = project();
+    let (mut app, _s, id) = local_ai_app_with_place(&local, &[&server]);
+    open_doc_in_place(&mut app, &server.join("a.txt"), id);
+    assert_eq!(app.active_place(), id);
+    app.run_command("team.agent", crate::commands::CmdArgs::None);
+    assert!(app.ai.board.is_none());
+    let want = crate::place::not_available(Lang::En, "The team agent view");
+    assert_eq!(count(&app, &want), 1, "{}", notices(&app));
+    open_doc_in_place(&mut app, &local.join("b.txt"), PlaceId::LOCAL);
+    app.run_command("team.agent", crate::commands::CmdArgs::None);
+    assert!(app.ai.board.is_some(), "{}", notices(&app));
+    assert_eq!(count(&app, &want), 1, "{}", notices(&app));
+}
+
 // ---- QC S8a: argv/cwd/env logger helpers --------------------------------------------------------
 
 /// A fake claude that appends its argv, cwd and whole environment to `<bin>/claude.log`.

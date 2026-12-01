@@ -141,6 +141,50 @@ fn session_view_missing_task_opens_the_board_with_one_notice() {
     assert!(notes[0].contains("team view"), "{notes:?}");
 }
 
+/// A "team view gone" or "team board not available" notice (an active SSH place adds notices of
+/// its own about the AI tools).
+fn view_notice(app: &App) -> bool {
+    texts(app)
+        .iter()
+        .any(|t| t.contains("team view") || t.contains("team board"))
+}
+
+/// S8b: the team commands are refused while an SSH place is active, but session restore reopens
+/// the saved Board / Agent view whatever place is active: no "view gone" notice, and the view is
+/// kept for the next save.
+#[test]
+fn session_view_restore_keeps_the_view_while_an_ssh_place_is_active() {
+    let t = tree(true);
+    let mut app = launch(&t);
+    board_tab::show(&mut app);
+    let id = first_task(&app);
+    board_tab::close(&mut app);
+    assert!(!board_tab::shown(&app));
+    let server = app.places.test_add("bob@devbox");
+    let doc = t.repo.join("a.txt");
+    std::fs::write(&doc, "x\n").unwrap();
+    app.open_path(&doc).unwrap();
+    let a = app.active;
+    app.views[a].place = server;
+    app.focus = crate::app::Focus::Editor;
+    assert_eq!(app.active_place(), server);
+    let board = TeamView {
+        kind: session::VIEW_BOARD.into(),
+        task: String::new(),
+    };
+    crate::ai::restore::restore_view(&mut app, &board);
+    assert!(board_tab::shown(&app), "{:?}", texts(&app));
+    assert!(!view_notice(&app), "{:?}", texts(&app));
+    assert_eq!(crate::ai::restore::capture_view(&app), Some(board));
+    let agent = TeamView {
+        kind: session::VIEW_AGENT.into(),
+        task: id,
+    };
+    crate::ai::restore::restore_view(&mut app, &agent);
+    assert!(!view_notice(&app), "{:?}", texts(&app));
+    assert_eq!(crate::ai::restore::capture_view(&app), Some(agent));
+}
+
 #[test]
 fn session_view_missing_board_opens_the_board_with_one_notice() {
     let t = tree(false);
