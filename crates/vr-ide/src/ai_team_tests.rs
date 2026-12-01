@@ -10,7 +10,7 @@ use std::time::Instant;
 use crossterm::event::KeyCode;
 
 use crate::ai::spawn::{self, Kind, Start, StartMode};
-use crate::ai_tests::{WAIT, ai_app, canonical, pass, press, tool, wait_for};
+use crate::ai_tests::{CHECK_WAIT, WAIT, ai_app, canonical, pass, press, tool, wait_for};
 use crate::app::App;
 use crate::commands::CmdArgs;
 
@@ -175,7 +175,7 @@ fn notices(app: &App) -> Vec<String> {
 
 /// Loop passes until the copy check answered.
 fn settle(app: &mut App) {
-    let deadline = Instant::now() + WAIT;
+    let deadline = Instant::now() + CHECK_WAIT;
     while !app.ai.team_start.is_empty() {
         assert!(Instant::now() < deadline, "the team start never answered");
         pass(app, Instant::now());
@@ -1231,7 +1231,7 @@ fn a_new_run_whose_tab_never_starts_leaves_no_record() {
             .unwrap_or(0)
     };
     let until = |want: usize, what: &str| {
-        let deadline = Instant::now() + WAIT;
+        let deadline = Instant::now() + CHECK_WAIT;
         while records() != want {
             assert!(Instant::now() < deadline, "{what}: {} records", records());
             std::thread::sleep(std::time::Duration::from_millis(10));
@@ -1304,7 +1304,7 @@ fn dropping_the_waiting_checks_frees_the_team_lock() {
     app.ai.team_start.clear();
     release(&lock);
     drop(lock);
-    let deadline = Instant::now() + WAIT;
+    let deadline = Instant::now() + CHECK_WAIT;
     // The copy is written under the lock; once it is there and the lock is free, the worker
     // has let it go.
     while !(copy_dir(&state).join(".claude-plugin").is_dir() && lock_free(&state)) {
@@ -1382,7 +1382,7 @@ fn a_saved_team_tab_whose_check_stays_busy_is_kept_for_the_next_start() {
             sessions: vec![entry.clone()],
         },
     );
-    let deadline = Instant::now() + WAIT;
+    let deadline = Instant::now() + CHECK_WAIT;
     while !app.ai.team_start.is_empty() {
         assert!(Instant::now() < deadline, "the checks never answered");
         pass(&mut app, Instant::now());
@@ -1426,7 +1426,7 @@ fn a_saved_team_tab_reopens_when_its_second_check_is_no_longer_busy() {
             .iter()
             .any(|p| matches!(&p.then, crate::ai::team_start::Then::Restore(j) if j.tries == 1))
     };
-    let deadline = Instant::now() + WAIT;
+    let deadline = Instant::now() + CHECK_WAIT;
     while !retried(&app) {
         assert!(Instant::now() < deadline, "no second check");
         pass(&mut app, Instant::now());
