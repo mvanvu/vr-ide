@@ -2989,6 +2989,94 @@ fn menu_choose(e: &mut Env, i: usize, account: Option<&str>) {
     e.app.handle_key_at(enter, e.t);
 }
 
+/// R1, AC-T15: a fake run with two switches, one at a limit and one by the user. Each goes into
+/// vr-ide's run log with its time, from, to and reason (the limit one with the account's reset
+/// and last usage), and the report written once the board is all done lists both.
+#[test]
+fn both_switches_of_a_run_reach_the_run_log_and_the_report() {
+    use crate::ai::run_log::{self, Event, Reason};
+    let mut e = setup(&["work", "personal"]);
+    // vr-ide's own state folder is private (as `recovery::create_private_dir` makes it).
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&e.state, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let i = e.open(Some("work"), Some(ID));
+    e.app.ai.account_usage.insert(
+        "claude/work".into(),
+        usage::Usage {
+            five_hour: Some(usage::Window {
+                used_percentage: 97.0,
+                resets_at: Some(usage::now_secs() + 3600),
+            }),
+            ..Default::default()
+        },
+    );
+    let before = usage::now_secs();
+    e.limit(i);
+    e.switched(i, Some("personal"));
+    // The first switch is over once the new run got its continue prompt; a menu choice before
+    // that would land on a switch still under way.
+    e.until_screen(i, &format!("GOT:{PROMPT}"));
+    menu_choose(&mut e, i, Some("work"));
+    e.switched(i, Some("work"));
+    let after = usage::now_secs();
+
+    let log = run_log::read(&e.state).unwrap();
+    let switches: Vec<&Event> = log
+        .events
+        .iter()
+        .filter(|ev| matches!(ev, Event::Switch { .. }))
+        .collect();
+    assert_eq!(switches.len(), 2, "{:?}", log.events);
+    let until = e.known()["claude/work"].limited_until;
+    let Event::Switch {
+        at,
+        tool,
+        from,
+        to,
+        reason,
+        limited_until,
+        from_five_hour,
+        ..
+    } = switches[0]
+    else {
+        unreachable!()
+    };
+    assert!((before..=after).contains(at));
+    assert_eq!(
+        (tool.as_str(), from.as_deref(), to.as_deref(), *reason),
+        ("claude", Some("work"), Some("personal"), Reason::Limit)
+    );
+    assert_eq!(*limited_until, until);
+    assert_eq!(*from_five_hour, Some(97.0));
+    let Event::Switch {
+        from, to, reason, ..
+    } = switches[1]
+    else {
+        unreachable!()
+    };
+    assert_eq!(
+        (from.as_deref(), to.as_deref(), *reason),
+        (Some("personal"), Some("work"), Reason::User)
+    );
+
+    let ws = canonical(&e.d).join(".ai-dev-team/workspace");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(
+        ws.join("02_tasks.md"),
+        "| ID | Title | Status |\n|---|---|---|\n| T1 | the run | done |\n",
+    )
+    .unwrap();
+    e.step(10_000);
+    let report = std::fs::read_to_string(ws.join("run-report.md")).unwrap();
+    for want in [
+        "| T1 | the run | done |",
+        "| claude@work | claude@personal | usage limit (until ",
+        "| claude@personal | claude@work | chosen by the user |",
+    ] {
+        assert!(report.contains(want), "missing {want:?} in\n{report}");
+    }
+}
+
 /// AC-12: an idle tab moves to the chosen account through the switch's steps: the old run ends,
 /// the same tab resumes its own conversation by id on the new account, the label names it, the
 /// holds follow; the other tab is untouched and nothing is typed into the new run.

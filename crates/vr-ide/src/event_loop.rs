@@ -319,6 +319,10 @@ pub fn background_pass(app: &mut App, now: Instant) {
     if crate::ai::auto_clear::tick(app, now) {
         app.dirty = true;
     }
+    // A team board that became all done gets its run report (R1).
+    if crate::ai::run_report::tick(app, now) {
+        app.dirty = true;
+    }
 }
 
 /// What [`step`] tells its caller.

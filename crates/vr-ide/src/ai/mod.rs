@@ -25,7 +25,9 @@ pub mod remote;
 pub mod restore;
 pub mod review;
 pub mod roots;
+pub mod run_log;
 pub mod run_record;
+pub mod run_report;
 pub mod spawn;
 pub mod switch;
 pub mod tab_menu;
@@ -390,6 +392,8 @@ pub struct AiPanel {
     pub(crate) auto_clear: auto_clear::Book,
     /// The ai-dev-team source of this window and its timer (P4-2a).
     pub(crate) plugin: team_start::PluginSlot,
+    /// The run report's trigger (R1).
+    pub(crate) run_report: run_report::Watch,
 }
 
 /// What `+ Add folder…` starts once its folder is added.
@@ -450,6 +454,7 @@ impl AiPanel {
             remote_tools: Default::default(),
             auto_clear: Default::default(),
             plugin: Default::default(),
+            run_report: Default::default(),
         }
     }
 

@@ -259,7 +259,7 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         "team",
         "[@account]",
         ArgKind::OptionalText,
-        "Start the AI team: claude with the ai-dev-team plugin, in the workspace folder",
+        "Start the AI team: claude with the ai-dev-team plugin, in the workspace folder; /team report: the run report",
         team,
     ),
     cmd(
@@ -1248,6 +1248,11 @@ fn ai(app: &mut App, arg: &str) -> Result<(), String> {
 /// `/team [@account]` is "AI: Start Team" (T4a): the account as for `/ai claude`.
 fn team(app: &mut App, arg: &str) -> Result<(), String> {
     one_line(app, "team", arg)?;
+    // R1: `/team report` rebuilds the run report and opens it; an account named `report` is
+    // still reached as `/team @report`.
+    if arg.trim() == "report" {
+        return crate::ai::run_report::command(app);
+    }
     crate::ai::team_start::start(app, arg)
 }
 
