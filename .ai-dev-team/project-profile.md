@@ -11,6 +11,8 @@ mockup_dir: none
 tests: cargo test
 lint: cargo clippy
 typecheck: cargo check
+check: CARGO_TARGET_DIR=$TEAM_WS/qa-artifacts/TASK/target CARGO_PROFILE_DEV_DEBUG=0 $TEAM_BIN/run-heavy.sh cargo check --workspace --all-targets
+build_mode: batch   # user 2026-12-02 14:35 (USER-20 + "áp dụng quy tắc mới"): code + one queued check per task; one build+test gate per batch
 max_agents: 5
 max_verifiers: 4
 test_isolation: per-crate   # crates compile separately; concurrent tasks only in different crates
@@ -47,3 +49,4 @@ Toolchain: rustup stable (1.100.0 on 2026-11-24); `PATH` needs `$HOME/.cargo/bin
 |---|---|
 | `crates/<c>/**` | `cargo test -p <c>` + `cargo clippy -p <c> --all-targets -- -D warnings` |
 | `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml` | full guard + `cargo build --workspace` |
+| `crates/vr-ide/**` (merge check of a row only, D173) | `cargo test -p vr-ide --test remote_guard` (meta test: no local-state call in an SSH-only window) |

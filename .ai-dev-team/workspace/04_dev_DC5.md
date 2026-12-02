@@ -103,3 +103,27 @@ Decision for the leader (D-DC5-2): plan §2 names a 5k-entry age budget over `de
 | D125 | pass | temp dirs, temp repos, fake /proc and fake git only; no real project folder read |
 Counts: pass 6, n-a 0.
 Nothing left running: every background cargo run ended (notifications received); no server, watcher or browser started.
+
+## Finish
+Worktree `.claude/worktrees/dc5`, branch team/dc5 at 9870d74 (no new commit by me). Logs in `.ai-dev-team/workspace/qa-artifacts/DC5/fin/`.
+- Adoption of the 8 QC tests was already in 9870d74 (crates/vr-ide/src/cleanup/cat/projects_tests.rs); they run in the full lib run below.
+- first_word (procscan.rs): comm and argv[0] file name keep only their first word. Test `a_process_retitled_by_node_still_counts_as_the_build_tool`.
+- Red proof: first_word returns the whole name -> that test FAILED (names ["npm install","npm install"] vs ["npm","npm"]; red-firstword.log). Restored from backup, cmp empty.
+- Gate: guard (`cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings`) via run-heavy: clean (guard.log). Full `cargo test -p vr-ide --lib`: 2859 passed, 8 failed, 15 ignored (gate.log); `--test hook_roots --test no_vr_team` did not run because the lib step failed first (the run-heavy exit code was 0 anyway, not trusted).
+- The 8 failures are environmental and identical on master 26aa7fa (master.log, same filter): `cleanup::tests::procscan_sees_a_process_whose_cwd_is_under_a_folder` (a foreign non-dumpable `vr-telex` process, pid 7782, cannot be read), `remote_ai_tests::*` (child test processes exit at 0.00 s), `remote_file_tests::remote_file_link_prompt_in_vietnamese_at_80x24` (snapshot wraps differently, host name length), `recovery::tests::deferred_panics...`/`worker_panic...` (flaky, a different one each run). None touches DC5 code. They passed in fix round 1 (2793 passed), so the machine state changed.
+- hook_roots 9 passed, no_vr_team 2 passed (run separately).
+- grep `|| true` / `&& false` over added lines of 275eff4..HEAD: no match.
+- Own target removed, stray `.snap.new` removed.
+
+## Rule compliance (finish)
+| ID | Result | Evidence |
+|---|---|---|
+| AC-C1', AC-C3 | pass | QC tests adopted and green in full lib run |
+| D147 | pass | retitled build tools still block |
+| USER-13 | pass | decision in code |
+| D125 | pass | temp dirs and fake /proc only |
+| D171, D173 | pass | red proof targeted only, full lib once, remote_guard not run |
+| BASE-51 | pass | cmp against backup empty |
+| USER-16 | pass | own target, DEBUG=0 |
+Counts: pass 8 groups, n-a: all other BASE-1..55 / COST-1..34 / USER IDs not exercised.
+Nothing left running.

@@ -58,3 +58,33 @@ Counts: pass 9, partial 1, n-a 1.
 ## Progress
 - read mon_model, mon_store, mon_validate (render_diff, SafetyLine), board_tab / orch_board pattern, place_table, place_audit_tests.
 - design: `ai/monitor_tab.rs` (Watch = read-only store reader + notice book, MonitorTab = view state), `ui/orch_monitor.rs` (render + detail lines), commands `team.monitor`, `team.monitor_toggle` (Owner store only through the orchestrator's lock), place row "The team monitor" (local-only).
+
+## Fix round 1
+Base ba52316; WIP ef6c8c7 finished. Logs in qa-artifacts/M8/ (fix1-*.log, mut_*.log, mut-summary.log, mut.sh).
+
+Findings and tests (each red under a mutant, green on the fix; mutant applied to a copy-aside file, restored with cp, cmp clean):
+| Finding | Fix | Test | Red proof (mutant -> FAILED) |
+|---|---|---|---|
+| major: toggle owner handle stale after runtime restart | `Watch.owner` keyed on `Arc<OrchestratorLock>` (ptr_eq + `held()`), reopened otherwise; Viewer = no lock | `monitor_tab_toggle_flips_again_after_the_team_runtime_restarts` | handle never reopened -> FAILED (mut_owner) |
+| minor: `^J` in rows | `row_text` turns breaks into spaces before sanitize | `orch_monitor_a_multi_line_finding_is_one_row_with_spaces_not_escaped_breaks` | sanitize only -> FAILED (mut_rowtext) |
+| minor: header cut at 80x24 | short `scan HH:MM -> HH:MM` format, dots only when it fits | `orch_monitor_header_shows_the_switch_the_last_scan_and_when_the_next_is_due` | fallback removed -> FAILED (mut_header) |
+| minor: mid-word wrap | `wrap` breaks at spaces, hard cut only for a token longer than the line | `orch_monitor_detail_text_wraps_at_words_and_cuts_only_a_token_longer_than_the_line` | space split off -> FAILED (mut_wrap2; mut_wrap `ww<=w` was an equivalent mutant, survived) |
+| minor: safety band scrolls away | band lines pinned above the scrolling body | `orch_monitor_the_safety_band_stays_on_screen_at_every_scroll_position` | pinning off -> FAILED (mut_pin) |
+| red proof: finding_state threshold | existing `monitor_tab_finding_states_are_decided_by_code_from_the_record` | `>=` -> `>` FAILED (mut_threshold) |
+| red proof: seen.insert removed | existing `monitor_tab_notice_comes_once_per_new_waiting_proposal` | insert replaced by contains-only -> FAILED (mut_seen) |
+Also fixed: `commands/team.rs` test strings for the new header ("Monitor on/off"); rustfmt applied to the 3 changed test/ui files only (fmt --check exit 0).
+
+Snapshots: the WIP already regenerated the 10 snapshots; no pending .snap.new; safety detail dark 80x24 inspected (header whole, band at the top, `◀ safety` on the removed line).
+
+QC adoption: NOT DONE. The 9 QC tests (qa-artifacts/M8/qc/src/.../monitor_tab_qc_tests.rs, orch_monitor_qc_tests.rs, team_qc_tests.rs) do not exist on disk (no qa-artifacts/M8 folder in the main repo or anywhere, none in git history); the leader must restore that folder or re-ask QC. Adoption is wiring only (3 mod lines).
+
+Gate:
+- related `-- orch_monitor monitor_tab team place_audit`: 185 passed, 1 failed (stale header string in team.rs, fixed) -> rerun inside the full lib.
+- clippy --workspace --all-targets -D warnings: exit 0 (fix1-clippy.log).
+- full `-p vr-ide --lib`: 2829 passed, 7 failed, all outside M8 and deterministic on this host: remote_ai_tests x6 (assert no codex binary; host has ~/.local/bin/codex), remote_file_tests::remote_file_link_prompt_in_vietnamese_at_80x24, cleanup::tests::procscan_sees_a_process_whose_cwd_is_under_a_folder (a `vr-telex` non-dumpable process on the host). No M8 test fails. Not proven on base ba52316 (no second build).
+- `--test hook_roots --test no_vr_team`: 9 + 2 passed.
+- grep `|| true` / `&& false` on the diff: none.
+- BLOCKED-STEP: reading project-profile.md for the guard command was denied by the classifier (USER-17: dropped); guard run as the previous round's clippy + fmt + guards.
+Nothing left running.
+
+Rule compliance (changed vs round 0 table): BASE, COST, REAL, COMPACT, AC-M1, AC-M8, AC-M14, SEC-M3, SEC-M10, USER-2 as above (pass; USER-2 partial: no real --tui render); USER-5 n-a. Counts: pass 9, partial 1, n-a 1.

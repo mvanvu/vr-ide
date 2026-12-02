@@ -3209,3 +3209,302 @@ Verdict: QC_PASS M5b.
 | AC-M1, AC-M8, AC-M14, SEC-M3, SEC-M10 | pass | as above |
 | USER-2 | pass (test backend) | renders attached |
 Verdict: QC_PASS M8.
+
+## M5b (round 2) — QC_FAIL (commit cdfac3c)
+- Targeted run (own target dir, qa-artifacts/M5b/qc/targeted.log): `-- orch::tools::monitor orch::mon_override orch::worker::tests::a_monitor_gets orch::stream`: 44 passed, 0 failed. No full lib (D173).
+- Real CLI: claude 2.1.334, vr-ide's monitor argv (worker.rs `monitor_claude_args`), fresh CLAUDE_CONFIG_DIR/HOME under qa-artifacts/M5b/qc/cli, fake stdio MCP server named vr-ide-team serving `report_findings` (the real bridge needs a running vr-ide). Scripts: cli/run.sh, capture cli/out1.jsonl.
+- Init event (real): tools = [Glob, Grep, Read, mcp__vr-ide-team__report_findings] (exact, no Bash/Write/Edit/Agent/Skill listed); agents = claude, Explore, general-purpose, Plan, statusline-setup (no ai-dev-team); plugins = FIVE built-ins: cc-plugin-agents-md, -telemetry, -privacy, -plugin-authoring, -verbs (path "builtin", source `...@builtin`). `check_monitor_init` (monitor.rs:113) refuses any non-empty plugins, so EVERY real monitor stage would be refused.
+- Auth: the fresh config dir gives `Not logged in` (apiKeySource none, api_error no_credential); nothing copied from the real config. So the SEC-M1 denial sessions (Write/Bash attempt, credentials read) are QC_BLOCKED; only the init-time tool list was proven. 1 session used.
+- QC tests: the 8 old QC tests map to dev tests (dev notes table), all in the 44 green. New proposed test: qa-artifacts/M5b/qc/monitor_qc_tests.rs (real init event through parse_line + check_monitor_init; fails today). Adopt: append its content to crates/vr-ide/src/orch/tools/monitor_tests.rs (imports Event, parse_line already there). Not compiled or run (no edits to the worktree).
+### Rule check M5b
+| Rule | Result | Evidence |
+|---|---|---|
+| AC-M6 | pass | monitor tests: once per stage, routing, untrusted wrapper, no user item, merge routing, escapes (44 green) |
+| AC-M12 | pass | override baseline tests (the_override_baseline_is_the_listing..., before_the_store_came x2, mon_override) green; F4 call-site wiring in ai/mod.rs still open (leader) |
+| AC-M13 | pass | landed-note test green |
+| SEC-M1 denials | blocked | not authenticated in fresh config dir |
+| SEC-M1 init event | fail | built-in plugins in real init, check refuses all plugins |
+| fix-round behaviors | pass | routing, baseline order, fail-closed init, escapes: dedicated tests green |
+### Defects
+- major (blocker for M6b): monitor.rs:113 plugin check vs real init (5 `@builtin` plugins). Fix: ignore entries whose path is "builtin" / source ends `@builtin` (Init.plugins needs to keep source/path, stream.rs:216), still refuse any other plugin; D-M5b-7's claim that init.plugins is empty is false on 2.1.334.
+
+## Merge check M8
+Commit tested: 14ed510 (master merged into team/m8), worktree .claude/worktrees/m8.
+- (1) cargo test -p vr-ide --lib: 2895 passed, 10 failed, 15 ignored. 7 of the failures are on the known-red list (remote_ai_tests x5 plus qc_s8a child, remote_file link prompt, procscan cwd).
+- NEW failures, rerun once, still red: ui::tests::orch_monitor_tests::orch_monitor_snapshots_the_list_in_both_themes_and_sizes, ..._the_safety_proposal_detail_in_both_themes_and_sizes, ..._the_gate_and_finding_details (dark_120x40 snapshots). Cause: the M8 snapshots embed the old welcome calendar block; master commit 34a62bd redid the calendar (new layout: "CALENDAR ── Month 1 · 2025", big weekday digits, new-moon/full-moon legend, Trực/Năm lines), so the 120x40 orch_monitor snapshots differ in the calendar pane rows 17-26.
+- (2) and (3) not run, since (1) already fails the gate.
+- Verdict: MERGE_FAIL. Fix: regenerate the three 120x40 orch_monitor snapshots against the merged calendar (review the diff is calendar-only), then re-run the merge check.
+
+## Merge check DC5
+Commit tested: 51ed375 (worktree dc5, master 26aa7fa merged in).
+- vr-ide --lib: 2886 passed, 7 failed, 15 ignored; all 7 on the known-red list (remote_ai_tests x5, remote_file_link_prompt_in_vietnamese_at_80x24, procscan_sees_a_process_whose_cwd_is_under_a_folder).
+- remote_guard 9 passed, hook_roots 2 passed, no_vr_team 15 passed; 0 failed.
+- cargo fmt --check and clippy --workspace --all-targets -D warnings: clean.
+Verdict: MERGE_OK.
+
+## M5b (round 3)
+Commit tested: 90434ff (worktree m5b). Engine: real claude 2.1.334 CLI plus targeted cargo tests.
+
+- Real CLI, vr-ide monitor argv, fresh config dir/HOME/cwd, fake vr-ide-team MCP, one session: init event captured in qa-artifacts/M5b/qc3/out1.jsonl. plugins = the same five built-ins as the adopted constant (cc-plugin-agents-md, -telemetry, -privacy, -plugin-authoring, -verbs; path "builtin", source "<name>@builtin"); tools = Glob, Grep, Read, mcp__vr-ide-team__report_findings. (CLI exits 1 after init as in round 2, no login in the fresh dir; the init event is what is checked.)
+- `qc_the_real_monitor_init_event_passes_the_init_check`: ok (init check returns Ok on the real event).
+- `the_init_check_refuses_every_plugin_the_cli_does_not_ship_built_in`: ok (marketplace plugin, mismatched source/path/name, missing fields all refused).
+- The fresh event was compared field by field with the test constant (identical plugin list); no separate Rust harness, as the check is crate-internal and the project tree is not editable.
+- SEC-M1 live denials not retried (held, D178).
+
+## Rule check M5b
+| Rule | Result | Evidence |
+|---|---|---|
+| init check accepts the CLI built-in plugins | pass | qc_the_real_monitor_init_event_passes_the_init_check + qc3/out1.jsonl |
+| non-builtin plugin entries refused | pass | the_init_check_refuses_every_plugin_the_cli_does_not_ship_built_in |
+| SEC-M1 live denials | n-o | held for the user (D178) |
+
+## FL11
+Commit tested: a069de9 (worktree .claude/worktrees/fl11). Verdict: QC_PASS.
+- Targeted modules (remote_ai_tests, remote_file_tests, remote_terminal_tests, cleanup::tests, recovery::tests, ai::accounts::login_tests) x2: 189 passed, 0 failed, 4 ignored, both runs.
+- Oracles: spot mutations of recovery.rs product (drop not counted, cap+1, keep order) each failed deferred_panics_are_bounded_and_the_rest_counted; file restored, cmp identical. Fallback branch still checks len == cap+1, tail form, count >= 5.
+- login_tests retry: matches only Err("its login window is open"), bounded 10 s, any other result unwrapped; earlier refusal asserts untouched.
+- in_clean_home: child exit status asserted, "1 passed" asserted on an exact-name filter (0 passed would fail), child returns false via VR_RT_CLEAN_HOME so the body runs; no vacuous pass.
+- remote_file host name fixed at 31 chars (matches blessed snapshot); remote_ai PATH has no claude/codex/gemini; procscan keeps own-child and fail-closed asserts.
+- ai::changes_tests::sec12_revert_races_a_writer_in_place_on_a_link alone x3: 1 pass, 2 FAIL (panic at changes_tests.rs:1429); 2 more alone runs both failed. Flaky even alone, unrelated to FL11 files (not fixed).
+
+## Rule check FL11
+| Rule | Status | Evidence |
+|---|---|---|
+| BASE-10 | pass | related modules only |
+| BASE-14 | pass | run-heavy foreground, no polling |
+| BASE-15 | pass | nothing left running |
+| BASE-50 | pass | product mutation restored (cmp identical), git status clean |
+| COST-9 | pass | no processes left |
+n-a: all other rules (test-only task)
+
+## AW-2
+Commit tested: 8e10b3b (worktree .claude/worktrees/aw2, diff vs c6f37ae). Engine: cargo tests + black-box run of the built binary (fresh temp HOME/state under qa-artifacts/AW-2/qc/bb).
+
+- AC A (auto-away on idle, first input ends it, setting in vr-config): `cargo test -p vr-ide --lib -- away` 52 passed (ai_away_auto_tests: auto away, two windows, nudge cap); `cargo test -p vr-config` 45+32+8 passed (`ai_auto_away_defaults_and_range`).
+- AC B (dialog answerer, all shapes, deny by default, whole-word): ai_away_dialog_tests (15 shapes, negatives, chrome e2e) inside the 52 passed.
+- AC C (Stop hook): `--test away_hook` 4 passed. Black-box, binary, crafted Stop JSON:
+  - no state file / away off + English question -> no output (allows)
+  - away on + EN question -> block JSON with reason; VI question ("Anh chọn phương án nào?", "Bạn có muốn ... không") -> block; "Would you like me ...?", "Let me know if you want me to proceed." -> block; plain statement -> allows
+  - transcript_path only (no last_assistant_message) -> block
+  - same session: blocks 3x then allows (cap 3, STOPS file records 3 stamps); other session blocks independently; state counters stopped=6 passed=3 consistent
+  - malformed, empty, truncated, random binary, 2.2 MB and 1.1 MB inputs, wrong event, non-string message, missing/bad transcript path -> exit 0, no output, no crash; 500 KB message ending in a question -> block.
+- Minor observations (not defects): a one-line message with a mid-text question followed by statements ("Should I continue? ... All done.") still blocks (false positive, bounded by the cap); "Reply with 1, 2 or 3." is not detected (false negative, PTY fallback nudge covers).
+- No new tests needed; no project files touched. Known load flakes not hit.
+
+## Rule check AW-2
+| Rule | Result | Evidence |
+|---|---|---|
+| USER-19 (A) auto-away idle, off on first input | pass | away tests 52 ok, vr-config tests ok |
+| USER-19 (B) every dialog shape, deny default, whole word | pass | ai_away_dialog_tests ok |
+| USER-19 (C) Stop hook en+vi, cap, fail-safe | pass | away_hook 4 ok, black-box above |
+| BASE-14/15/17/50 | pass | foreground heavy runs, only own temp dir, no project edits |
+
+QC_PASS AW-2
+
+## S10a3
+Commit tested: 494802f (worktree .claude/worktrees/s10a3, diff vs 3d24fe4). Engine: cargo tests (fake server + same-path local decoy), no browser.
+- Lib `-- explorer place slash remote_explorer`: 438 passed, 2 failed, 3 ignored; the 4 FAILED lines (2 in-process, 2 child) are remote_ai_tests (starts_in_session_place, qc_s8a places_flow/places_child, child_session_place) matched only by the "place" filter, known FL11 reds, outside this task's code. All remote_explorer and slash cases pass (18 remote_explorer ok).
+- remote_guard `--exact remote_guard_explorer_actions_reach_the_server_only remote_guard_home_overlap_explorer_commands`: 2 passed (36.85 s).
+- AC evidence: new/rename/delete/copy/move/move-to on SSH change only the server, decoy snapshot unchanged (remote_explorer_operations_change_the_server_and_never_the_decoy, delete case, guard test); /rename per place (slash_tests same_path_decoys); open/go to file/picker (remote_explorer_goto_file_lists_the_servers_files, section_file_click_and_enter_open..., Picker::build_in); disconnected place/header refused with one notice (explorer_tests section_header..., `usable`, `op_fs` Err before I/O).
+- GAP: no test switches the active place while a dialog is open, nor disconnects the place with a dialog open. Code reads fixed: DialogAction carries the place, answered via op_fs. Proposed test (not run, project tree is read-only for QC): qa-artifacts/S10a3/qc/remote_explorer_dialog_place_tests.rs.proposed (append to remote_explorer_tests.rs).
+
+## Rule check S10a3
+| Rule | Status | Evidence |
+|---|---|---|
+| AC-R17 | pass | guard test ok |
+| SEC-S1 | pass | decoy snapshot equal after ops |
+| SEC-S2 | pass | per-place op_fs/usable; picker build_in |
+| BASE-9 | pass | disconnected/header refused, no I/O |
+| BASE-15 | pass | only own background task, finished |
+| BASE-50 | pass | no project file edited; proposal in qa-artifacts |
+| COST-13 | pass | scratch in qa-artifacts/S10a3/qc |
+| BASE-19 | pass | results written as checked |
+
+## S11
+Commit tested: a570135 (worktree .claude/worktrees/s11), own target qa-artifacts/S11/target. Logs: qa-artifacts/S11/qc/.
+Runs: `-p vr-ide --lib -- session reload explorer`: 312 passed, 2 failed (remote_ai_tests child_session_place / child_server_session_flow, plus 2 parents): host has /usr/bin/codex, assertion `Some("/usr/bin/codex") == None` at remote_ai_tests.rs:603, host dependent, no S11 code. `--test remote_guard --exact` (2 tests): 2 passed.
+Evidence per AC: save writes only `[[ssh]]`, no `[remote]`, server paths only in entry, ssh <= 8 (remote_guard saves test, old_remote_section_migrates cap=MAX_SSH); restart = disconnected place, no spawn, no tab (ssh_restored_disconnected_no_spawn, guard test); Enter on header reconnect via fake backend reopens folders and tab (ssh_enter_reconnects_reopens_folders_and_tab, explorer header test); missing folder shown missing, not created (missing_server_folder_shown_missing, asserts path absent on fake server); old [remote] migrates to one disconnected place (old_remote_section_migrates, reload test); hostile: bad target `-oProxyCommand=x`, relative folders, 12 entries, duplicates, bad `[remote]` host sanitised; `../` is refused by Entry::new/folder_ok (code-read, covered by remote_recent tests); wrong types fall to Loaded::Corrupt (kept as bad file). Gaps: `../` folder and 50 entries not asserted in session tests; proposed qa-artifacts/S11/qc/qc_s11_hostile.rs.txt (not run).
+## Rule check S11
+| Rule | Result |
+|---|---|
+| AC save/restore/reconnect/missing/migrate/hostile | pass |
+| BASE-14/15/50, COST-13 | pass (targeted runs, nothing killed, no project edits) |
+
+## S10a3 quick pass
+Commit tested: de3969d (worktree s10a3, diff 494802f..de3969d). Non-test `cargo build -p vr-ide` clean.
+
+- Minor 1 (new_file usable check): closed; test `remote_explorer_new_file_on_a_disconnected_place_is_refused_before_the_prompt` passes.
+- Minor 2 (op_fs before path checks in answer_new_at, rename_then, answer_move_at): closed in code.
+- Minor 3: `place_of_path`, `answer_new`, `answer_move`, `answer_trash`, `rename_in` are `#[cfg(test)]`; every remaining caller is a test or another cfg(test) fn; the non-test build compiles.
+- Adopted test: asserts equal the proposal (only rustfmt wrapping differs) plus one `KeyCode::Left` before Enter. Correct fix, not a weakening: the delete confirmation defaults to Cancel, and the existing test at remote_explorer_tests.rs:417 does the same. Without it Enter cancels and the assert on "no I/O" would pass vacuously, so the added line makes the test stricter.
+- Runs: `-- explorer remote_explorer` 135 passed; remote_guard 2 exact tests 2 passed.
+- Mutation (scratch copy, not the project tree): `op_fs` returns `OpFs::Local` when `places.fs(place)` is None, instead of the place_offline error. Result: `-- explorer remote_explorer` 135 passed, remote_guard 2 passed. NO test turns red.
+
+FINDING [minor-to-major, test gap]: the fail-closed fallback of `op_fs` (disconnected place must never run on local) is not caught by the adopted test, `remote_explorer_operations_change_the_server_and_never_the_decoy`, or the two guard tests. All of them pass with the fallback to local. A test is needed that disconnects the place and runs an op (rename/new/move) on a path that also exists locally, asserting the decoy is unchanged AND the place_offline notice appears. Note the adopted test already asserts the notice contains "devbox" after delete, so the mutation survives probably because the path is refused by `below_root` first or the notice comes from `usable`/`answer_trash_at` elsewhere; the developer should check which step masks it.
+
+## Rule check S10a3
+| Rule | Result | Evidence |
+|---|---|---|
+| BASE-3 | fail | mutation "op_fs falls back to local" survives all targeted tests |
+| BASE-10 | pass | targeted runs only: 135 passed, guard 2 passed |
+| BASE-16 | pass | no duplicated logic added |
+| BASE-50 | pass | mutation done in scratchpad copy, project tree untouched |
+| USER-13 | pass | place fixed by code; dropped place refused by code |
+
+## FL12
+Commit tested: 3cd7774 (diff 39dce2b..3cd7774). Verify mode, targeted runs only.
+- Loops alone, 20x each: sec12_revert_races_a_writer_in_place_on_a_link 0/20 fail, pid_reuse_between_connect_and_token_is_refused 0/20, the_roots_file_is_never_torn_while_rewritten 0/20.
+- orch/mcp.rs: all 2 hunks of the diff are inside the #[cfg(test)] mod tests (starts line 1149); no product code changed.
+- Mutation (a): in ai/changes.rs swap_out, swap-back branch made unconditional (deletes the newest version): sec12 link tests fail at changes_tests.rs:1422 ("Revert unlinked ... not shown"): rename-on-a-link 5/5 runs, in-place-on-a-link 2/5 runs (probabilistic race, not caught every run). Restored, cmp OK.
+- Mutation (b): usage::write_at changed to truncate+write in place (two halves): roots-torn test fails 6/6 ("torn reads"). Unparseable bytes and NotFound still count as bad; only other I/O errors are skipped (the loop is bounded by stop, rewrites are fixed at 120). Restored, cmp OK.
+- Mutation (c): grant_for Reused check skipped: test fails 3/3 (auth "ok" vs "refused"). Restored, cmp OK.
+- Worktree clean after all mutations.
+
+## Rule check FL12
+| Rule | Status | Note |
+|---|---|---|
+| BASE-14 | pass | background runs, no polling |
+| BASE-15 | pass | nothing killed |
+| BASE-17 | n-a | no data probes |
+| BASE-50 | pass | mutations restored with cp+cmp, project tree clean |
+| Oracle strength | pass | all three oracles still fail under mutation |
+| All other rule IDs | n-a | test-only change |
+
+## M5c
+Commit tested: 14b7838 (worktree .claude/worktrees/m5c, diff vs e1d47dc). Engine: cargo test, targeted (`-- qc_ override_baseline early_return unreadable_override`: 18 passed, 0 failed). Probe copy (scratch, monitor_status widened to pub(crate)): `$TEAM_WS/qa-artifacts/M5c/qc/team_native_tests.proposed.rs` (proposed probe tests qc_*; not applied to the project tree).
+- Dev's 3 tests pass: team_start_native_leader_override_baseline_is_its_prompt_listing, team_leader_view_starts_on_the_early_return_path_with_the_prompt_keys, team_start_with_an_unreadable_override_listing_keeps_an_empty_baseline.
+- Probes pass: override appended between listing and pin is listed NEW by monitor_status (1 entry); unreadable (oversize) file -> after readable, P-1 listed (baseline empty); early-return path: baseline == prompt keys, P-2 NEW; revoked token -> start_leader_view false, no baseline recorded.
+- Gap noted: the proposed probes use a pub(crate) widening of monitor_status; adopting them needs that one-word change.
+
+## Rule check M5c
+| Rule | Status | Evidence |
+|---|---|---|
+| AC baseline = prompt listing | pass | dev test + qc_override_appended_before_pin_is_new_in_monitor_status |
+| AC failed listing -> Some(empty) | pass | dev test + qc_unreadable_listing_lists_override_once_readable |
+| AC early-return starts view | pass | dev test + qc_early_return_view_has_prompt_keys_and_lists_new |
+| AC unknown/revoked token -> false | pass | qc_start_leader_view_unknown_or_revoked_token_is_false |
+| BASE-50 | pass | mutations/probes only in scratch copy |
+
+## S11 quick pass
+Commit tested: 5c63f3c (worktree team/s11, diff a570135..HEAD).
+- Reviewer minor (one refused folder dropped the whole place): closed. `ssh_sections` now retains per folder via `Entry::new`; `missing_server_folder_shown_missing` covers `relative/bad` (snapshot keeps [proj, gone]).
+- Adopted `qc_s11_hostile_ssh_entries`: asserts identical to the proposal (only reformatted).
+- Mutation (a), `..` refusal removed from `folder_ok` (scratch copy): `qc_s11_hostile_ssh_entries` and `old_remote_section_migrates` went red. Caught.
+- Mutation (b), `Target::parse` dropped in `Connect::start` (scratch copy): `remote_connect_tests::remote_connect_a_bad_target_starts_nothing` went red. Caught. No session test covers it, but the connect test does.
+- Targeted: `-- session reload` 189 passed, 2 failed (known host-dependent `remote_ai_*`, /usr/bin/codex present); remote_guard 2 session tests `--exact`: 2 passed.
+- Unkilled mutations: none.
+
+## Rule check S11
+| Rule | Result | Evidence |
+|---|---|---|
+| BASE-9 | pass | `..`/option-like target refused at sanitize and at `Connect::start`; both mutations turned tests red |
+| BASE-23 | pass | session and reload paths covered by the `session reload` run |
+| BASE-35 | pass | folder drop and place drop decided in code |
+| BASE-50 | pass | mutations only in qa-artifacts/S11/scratch; project tree untouched |
+
+## S10a3 quick pass 2
+Commit tested: c9123df (diff de3969d..HEAD: remote_explorer_tests.rs only, 3 dropped-place tests with a local decoy).
+- Mutation (scratch copy, op_fs -> OpFs::Local when places.fs(place) is None): the 3 new tests (rename, new_file, delete after the place dropped) FAIL; `-- explorer remote_explorer` 135 passed, 3 failed. Previous finding closed.
+- Unmutated (scratch copy and worktree are byte-identical, `diff -rq crates` identical, worktree clean): the 3 tests pass; `-- explorer remote_explorer` 138 passed, 0 failed; the 2 remote_guard tests passed (36.86 s).
+- Note: one worktree run right after the mutated run reported the 3 tests red because cargo reused the stale mutated build in the shared target dir; a rebuild showed the unmutated source passes. Not a product defect.
+
+## Rule check S10a3 (quick pass 2)
+| Rule | Result | Evidence |
+|---|---|---|
+| BASE-3 | pass | the mutation turns the 3 new tests red |
+| BASE-10 | pass | targeted runs only: 138 passed, guard 2 passed |
+| BASE-50 | pass | mutation only in the scratchpad copy |
+
+## AW-2 (final)
+Commit tested: eaa0a52 (HEAD of .claude/worktrees/aw2), fresh debug build in qa-artifacts/AW-2/target; temp HOME/state under qa-artifacts/AW-2/qc/bb2 and bb3 (scripts probe2.sh, dedup.sh, age.py, msg.py there; log probe2.log).
+- Tests: `cargo test -p vr-ide --lib -- away remote_ai_tests` 88 passed, 4 ignored, 0 failed; `--test away_hook` 4 passed.
+- Black-box `--ai-away-stop-hook`, crafted Stop JSON, away on:
+  - ALLOW (all 7 round-1 lines + extras): "Tôi đã chạy lại test và xác nhận build xanh.", "Test xác nhận lỗi đã hết.", "Đã thêm tính năng bạn muốn ...", "Không cần chờ bạn, tôi đã merge.", "I updated your call to parse() ...", "I was not sure which one to use, so I picked the newer API.", "Done. I picked option 2:\n1. Faster\n2. Simpler", "Done. All tests pass.", "Should I worry? No, it is fine." -> all allowed.
+  - BLOCK: "Ready to merge once you confirm.", "Please advise.", "Cho tôi biết nếu cần sửa gì.", "What would you like me to do next", plus the earlier EN/VI cases (Which option do you prefer, Bạn muốn tôi làm tiếp phần nào?, Anh chọn phương án nào?, Would you like me to ...) -> all blocked.
+  - Cap: session d1 blocked 3 times (stamps 6 s apart, aged by a script), then allowed on calls 4-5; record shows passed set. Other sessions counted independently.
+  - Fail-safe: malformed, empty, binary, 2.2 MB input, away off -> exit 0, no output.
+  - Same-stop dedup within 5 s: covered by unit test `the_cap_counts_each_session_once_whoever_acts` (Verdict::Again, in the 88 passed). Black-box: two concurrent invocations for one session id (4 runs) left stopped=1 and one stamp each time, so a stop is counted once. Caveat: the host load average was ~50, so each hook run took 10-20 s (fsync under the lock); because of that sequential calls could not fall inside 5 s, and in the concurrent runs the second process hit the 0.5 s lock wait and let the turn end (no output) instead of re-blocking. That is the documented fail-open on a busy lock, not a count error; not reproduced as a defect on an idle host.
+- No project files touched. Verdict: QC_PASS AW-2
+
+## M5c quick pass
+Commit abfc434 (diff vs 14b7838: ai/mod.rs, ai/team_native_tests.rs, orch/tools/monitor.rs). Targeted `-- ai::team_start orch::tools::monitor orch::runtime`.
+- Final assert: the new `assert_ne!(baseline(key), Some(keys))` plus `assert!(!start_leader_view(revoked, ..))` strengthens the old always-true line; the baseline of the revoked session stays unchanged (the refused start leaves no view).
+- Mutation (scratch copy; `key_of(token).unwrap_or(0)` so a revoked token is accepted; grant key starts at 0): RED, `qc_start_leader_view_unknown_or_revoked_token_is_false` FAILED at `assert!(!o.start_leader_view(..))`; 78 others passed (including the 3 other adopted probes and the 3 dev tests).
+- Reviewer minor closed: pin_workers early-return path now logs "no snapshot to pin ... monitor view started" or "... session ended before its monitor view started"; the pin path keeps its "session ended before its snapshot was pinned" warning.
+- monitor.rs diff: only `pub(super)` -> `pub(crate)` on monitor_status.
+
+## Rule check M5c quick pass
+| Rule | Status | Evidence |
+|---|---|---|
+| Adopted probes intent kept | pass | assert_ne + !start_leader_view |
+| Revoked-token mutation red | pass | scratch2 run, 1 FAILED |
+| Reviewer minor (logs) | pass | ai/mod.rs pin_workers |
+| monitor_status visibility only | pass | diff 1 line |
+| BASE-50 | pass | mutation in scratch copy only |
+
+## S12
+Commit tested: 5b1f5c6 (worktree .claude/worktrees/s12), target qa-artifacts/S12-qc/target. Verdict QC_PASS.
+- `grep -rn "fence::check" crates/` outside vr-ide: no hit. Crate suites (`-p vr-core -p vr-fs -p vr-git -p vr-search -p vr-term`): all result lines ok, 0 failed (log qa-artifacts/S12-qc/crates.log).
+- Red proofs rerun in scratch copy (git archive, qa-artifacts/S12-qc/scratch): vr-fs `own()` uses at.place() -> 3 FAILED; vr-git exec canonicalize+probe local -> 2 FAILED; vr-search replace root check off -> 1 FAILED (replace_refuses_a_file_whose_link_now_leads_out_of_the_root). Log red.log.
+- remote_guard `--exact` remote_guard_alarms_catch_local_writes_spawns_and_children, remote_guard_reports_late_effects_of_a_step: 2 passed (60s).
+- Fence-case table: every row names an existing per-place test (suites green); rows with a vr-ide place half (search place, term spawn cwd, git trap panic) were not rerun by me (outside the targeted scope).
+- Untested former cases: none found; noted gaps: the term decoy-cwd trap and git trap-panic halves live only in vr-ide guard tests (S13a).
+
+## Rule check S12
+| Rule | Result | Evidence |
+|---|---|---|
+| BASE-3 | pass | 3 mutations red in scratch |
+| BASE-20 | pass | no fence::check outside vr-ide |
+| BASE-50 | pass | project tree untouched, mutations in scratch |
+
+## W1b
+Commit tested: d63ad79 (worktree .claude/worktrees/w1b; a scratch copy with only my dump tests added is at qa-artifacts/W1b/qc/scratch, nothing added to the project tree). Engine: the real welcome screen through the test harness render (`render_with` into a TestBackend), text and per-cell style dumps. Dumps: qa-artifacts/W1b/qc/dumps/ (`screen_<theme>_<WxH>.txt`, `styles_<theme>_<WxH>.txt` for synthwave/dark/light at 120x71, 120x56, 120x40, 80x24; `heights.txt` = card rows at 120 wide heights 20-74 and 80 wide heights 16-45; `screen_mid_*`). Logs: qc/targeted.log, qc/dump_run.log.
+
+Runs
+- `cargo test -p vr-ide --lib -- welcome i18n_view calendar` (scratch = worktree + my 3 dump tests): 121 passed, 0 failed (120 of the project + `qcw1_dump_all`); the same filter on the worktree itself failed only on my test, absent there.
+- Resize: one terminal resized through 120x71, 120x56, 120x40, 80x24, 40x10, 20x5, 1x1, 54x20, 53x30, 60x19, 120x20 and back, redrawn each time, in 3 themes, plus every height 1..75 at widths 1,10,20,40,53,54,55,80,100,120,140: no panic.
+
+Verified against the image (synthwave 120x71, all rows asserted by reading the dump and style map)
+- Order and Vietnamese texts: header, hero (Thứ Ba / Dương lịch 01/12/2026 / Âm lịch 23/10; Ngày Kỷ Dậu / Tháng Kỷ Hợi / Năm Bính Ngọ), T2..CN, 5 weeks 2 rows each, legend, rule, Tiết/Trực, Ngày/Xung tuổi (wrapped), Sao, Hỷ thần/Tài thần, Giờ tốt, 6 boxes, Nên (wrapped), Kiêng, rule, italic proverb: same as the image.
+- Colours: CALENDAR cyan bold, month muted, numeral and CN/Sunday dates/Kiêng the same pink, today block dark bold on pink (both rows), Hắc Đạo and (xấu) orange, Nên cyan, labels muted, values bright, box fill own background (bright name, muted range), moon marks purple with bold muted `1/11`, proverb purple italic. Dark and light themes: same text byte for byte, pink = Red, header cyan/blue, distinct Nên/Kiêng.
+- Grid: weekday labels at cells 2,10,...,50 (step 8); blank rows under the header (2), under the hero (2), under the weekday heading, between weeks, over the legend, around the rule, over Giờ tốt/Nên, 3 before the last rule: as the image. Hour boxes: half block, text row, half block = 2 rows of fill, one blank row between box rows, one cell between boxes.
+- Order and leaving: at 120 wide heights 35-74 the visible parts are always a prefix of the page order (script over heights.txt, 0 violations); the strip at 80 wide (16-45) keeps the order head, Tháng/Năm, week, Tiết, Ngày, Sao, Hỷ thần, Giờ tốt, Nên, Kiêng, proverb and drops only from the bottom (80x24: title, head, Tháng/Năm, week 3 rows, Tiết).
+- Not listed limits seen but accepted: numeral drops to the 3-row small font at 120x56 and 120x40 (the tall form is a rank that leaves first, D183); boxes 53 of 54 cells wide (54 is not divisible by 3 boxes + 2 gaps; notes list it); card is 54 cells where the image is 55.7 (page column width).
+
+Findings (mismatch with the image, both already named in D186)
+1. 120x40 (screen_synthwave_120x40.txt, styles_synthwave_120x40.txt): the today block has `▀▀▀▀▀▀` under it but no `▄▄▄▄▄▄` over it (the block's top edge is cut), so it is 3 rows with a bottom edge only; at 120x56 and 120x71 both edges show. Image: the block is a rounded block, symmetric.
+2. 80x24 (screen_synthwave_80x24.txt): the strip shows `Tháng Kỷ Hợi · Năm Bính Ngọ` but not `Ngày Kỷ Dậu`, which is first in the image's can chi column; the day's can chi is not on the 80x24 screen at all.
+Not reproducible with 1 Dec 2026: the strip's moon glyph placement (the week of 1 Dec has no moon mark), so D186's third minor was not checked on the render.
+Observation, not a finding of this task: at 120 wide the calendar vanishes at heights 28-29 (title-only at 30-33) because the right column's system panels take the rows (heights.txt), before the page shows from 34.
+
+## Rule check W1b
+| Rule | Status | Evidence |
+|---|---|---|
+| REAL-10 / REAL-11 / REAL-13 | pass | per-cell dumps: no clipping or overflow of the card at any size; no panic at tiny sizes |
+| REAL-12 | pass | real almanac day (Dec 2026), no placeholder |
+| BASE-14 | pass | cargo runs in the foreground through run-heavy within the limit, no sleep loop |
+| BASE-15 | pass | nothing killed |
+| BASE-50 | pass | harness only in qa-artifacts/W1b/qc/scratch, project tree untouched (git status clean in the worktree) |
+| USER-2 | pass | render dumps are plain text, readable with cat |
+| design match (D177/D183) | fail | findings 1 and 2 above |
+n-a: all other BASE/COST/USER rules, not exercised by this QC.
+
+## M11
+Commit 7b0cf3b, engine: cargo tests (no browser; TUI rendered via TestBackend).
+- AC1 PASS: `session_view_monitor_round_trips_kind_only_and_rereads_the_store_live` — `[view]` has exactly one key `kind = "monitor"`; no finding text, `.ai-dev-team`, `monitor.json`.
+- AC2 PASS: same test — finding written while down appears after restart (header counts + F-9 row).
+- AC3 PASS: `session_view_monitor_unknown_kind_is_ignored_without_failing_the_restore` (monitor2, Monitor, monitor-old, empty): no tab, roots still restored.
+- AC4 PASS: scratch-only test (committed tests have none): monitor + 100k-char task + extra keys + path value; kind = "/etc/passwd/monitor"; 100k-char kind — no crash, only the first opens Monitor, re-saved file keeps no long value, path or extra key. Proposed for the project suite.
+- AC5 PASS: `cargo test -p vr-ide --lib -- session restore monitor`: 254 passed, 0 failed, 2 ignored.
+- Mutation (scratch copy): restore_view no longer calls monitor_tab::show -> the round-trip test and the hostile test FAIL (killed). Mutant `task: self.task` in sanitized() survives, but is equivalent (capture_view builds the view with an empty task, so a stored task never reaches the file or the restore).
+- Note: the worktree has an uncommitted change to session_view_tests.rs (a remote-window monitor test) beyond 7b0cf3b; not verified here.
+
+## Rule check M11
+| Rule | Result |
+|---|---|
+| AC-M15 (view kind only, restore by kind) | PASS |
+| Session file holds no finding text/paths/store names | PASS |
+| Unknown kinds ignored, restore continues | PASS |
+| Hostile hand-edited session: no crash/leak | PASS (scratch test) |
+| BASE-50 no project-tree edits by QC | PASS (scratch copy only) |
+| Regression filter run | PASS 254/0 |
