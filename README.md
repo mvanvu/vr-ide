@@ -19,6 +19,9 @@ Contents: [Requirements](#requirements) · [Install](#install) · [Quick start](
   (X11/Wayland) or the terminal (`--tui`, SSH, console); IME input (IBus, Fcitx) for Vietnamese;
   window font settings; `--install-desktop` ([Install](#install), [Window and terminal](#window-and-terminal),
   [Window font](#window-font)).
+- **Install:** a Debian package for Ubuntu 24.04+ (amd64) from the GitHub releases, one command
+  to install, then updated by `sudo apt upgrade` (or `vr-ide-update`), signed with the release key;
+  or from source with `scripts/install.sh` ([Install](#install)).
 - **Editing:** tabs, open by path, fuzzy Go to File, new file, Save / Save As, reload; read mode by
   default (`ctrl+i` to edit, `esc` back); undo/redo, selection, long lines, large files; one find
   and replace box for File or Project; command palette and slash commands; tree-sitter syntax
@@ -77,17 +80,98 @@ Contents: [Requirements](#requirements) · [Install](#install) · [Quick start](
 
 ## Install
 
-From source:
+### From the latest release (Ubuntu 24.04+, amd64)
+
+Run as your own user, without `sudo`:
+
+```sh
+wget -qO- https://github.com/mvanvu/vr-ide/releases/latest/download/vr-ide-install.sh | sh
+```
+
+The package comes with each published GitHub release of vr-ide; until the first release is out
+this command finds nothing to download, and you install [from source](#from-source) instead.
+
+The script is piped into `sh`. To read it first, download it with
+`wget -qO vr-ide-install.sh https://github.com/mvanvu/vr-ide/releases/latest/download/vr-ide-install.sh`
+and run `sh vr-ide-install.sh`.
+
+The script downloads the latest release's `SHA256SUMS`, its signature `SHA256SUMS.asc` and the
+`.deb` into a private temp folder, checks the signature against the release key built into the
+script (fingerprint `2C30E91F97E5A566BEFF373736C30B9165329B85`, also in this repository at
+`packaging/apt/vr-ide.asc`; vr-ide and vr-telex share this key) and the `.deb`'s SHA-256, and
+stops before `sudo` if any check fails. Then it runs `sudo apt install -y` on the `.deb` (sudo
+asks for your password) and removes the temp folder. It refuses to run as root.
+
+The first run does not check the script itself: `vr-ide-install.sh` is trusted on HTTPS alone,
+and the signature only protects the steps after it (the `.deb`, and later `vr-ide-update`). To
+check it by hand first, download `vr-ide-install.sh`, `SHA256SUMS` and `SHA256SUMS.asc` from the
+release page and `packaging/apt/vr-ide.asc` from this repository, then run
+`gpg --import vr-ide.asc`, `gpg --verify SHA256SUMS.asc SHA256SUMS` (check that it reports the key
+`2C30E91F97E5A566BEFF373736C30B9165329B85`) and `sha256sum -c --ignore-missing SHA256SUMS`.
+
+The package installs `/usr/bin/vr-ide`, `/usr/bin/vr-ide-update`, the remote helpers under
+`/usr/share/vr-ide/server/` (uploaded to a server when you open an
+[SSH workspace](#remote-workspace-over-ssh)), an app-menu entry and icon, this README under
+`/usr/share/doc/vr-ide/`, the release key as `/usr/share/keyrings/vr-ide.gpg` and the apt source
+`/etc/apt/sources.list.d/vr-ide.sources` (see Update). It starts no service. Start vr-ide from the
+app menu or with `vr-ide`. If you ran `vr-ide --install-desktop` before, run
+`vr-ide --uninstall-desktop` once so the menu starts the packaged vr-ide; if you installed it from
+source before, run `cargo uninstall vr-ide` so the `vr-ide` in `~/.cargo/bin` does not come first
+on your `PATH`.
+
+**Update:** new releases come with the system updates:
+
+```sh
+sudo apt update && sudo apt upgrade
+```
+
+The package's apt source points at the apt repository published with each GitHub release (the
+latest one only), and apt checks it with the release key above, used for this source only. Run
+`sudo apt update` right before `sudo apt upgrade`, as above: once a newer release is out, package
+lists read before it can make the download fail (`404 Not Found` or a hash mismatch), and another
+`sudo apt update` fixes that. The upgrade does not touch a vr-ide that is running: restart open
+vr-ide windows afterwards, since until then they cannot connect to an SSH workspace (the helper
+beside them changed).
+
+To stop apt from updating vr-ide, add the line `Enabled: no` to
+`/etc/apt/sources.list.d/vr-ide.sources`; the package keeps a file you edited.
+
+Alternatively, update without apt by running the install script the package installs:
+
+```sh
+vr-ide-update
+```
+
+It checks the latest release the same way as the install command, prints `already up to date`
+when you have it, and otherwise installs the new version.
+
+**Remove:**
+
+```sh
+sudo apt remove vr-ide
+```
+
+This also removes the apt source and the release key, so `apt update` stops checking for vr-ide.
+Your settings and keymap (`~/.config/vr-ide`) and the recovery files (`~/.local/state/vr-ide`)
+stay; delete them yourself if you want them gone.
+
+### From source
+
+Needs Rust and git ([Requirements](#requirements)). With
+[zig](https://ziglang.org/download/) and `cargo-zigbuild` (`cargo install --locked cargo-zigbuild`)
+on your `PATH`, `scripts/install.sh` also builds the remote helper for SSH workspaces; without
+them it installs the app alone (see [Remote workspace over SSH](#remote-workspace-over-ssh)):
 
 ```
 git clone https://github.com/mvanvu/vr-ide.git
 cd vr-ide
-cargo install --path crates/vr-ide
+scripts/install.sh
 ```
 
-The binary is installed to `~/.cargo/bin/vr-ide` (or `$CARGO_HOME/bin`), so it is on your `PATH` when
-`cargo` is. To install somewhere else, add `--root <dir>`: the binary lands in `<dir>/bin/vr-ide`
-and you add that `bin` folder to your `PATH`.
+It never uses `sudo`. The binary is installed to `~/.cargo/bin/vr-ide` (or `$CARGO_HOME/bin`), so
+it is on your `PATH` when `cargo` is, and the helpers to `~/.cargo/share/vr-ide/server/`. To install
+somewhere else, add `--root <dir>`: the binary lands in `<dir>/bin/vr-ide` and you add that `bin`
+folder to your `PATH`. `cargo install --path crates/vr-ide` installs the app alone.
 
 Build without installing:
 
@@ -107,21 +191,22 @@ An entry that an older vr-ide wrote (GNOME Terminal, or the launcher's own termi
 the direct form the first time the window build starts as that same binary, with a notice. An entry
 you edited by hand, or one that starts another binary, is left alone.
 
-Update: pull the new source and install again; `cargo install` replaces the old binary.
+Update: pull the new source and install again; the old binary and helpers are replaced.
 
 ```
 cd vr-ide
 git pull
-cargo install --path crates/vr-ide
+scripts/install.sh
 ```
 
 Uninstall:
 
 ```
 cargo uninstall vr-ide        # add --root <dir> if you installed with --root
+rm -rf ~/.cargo/share/vr-ide  # the helpers (<dir>/share/vr-ide with --root)
 ```
 
-This removes only the binary. Your settings and keymap (`~/.config/vr-ide`) and the recovery files
+This removes only the program. Your settings and keymap (`~/.config/vr-ide`) and the recovery files
 (`~/.local/state/vr-ide`) stay; delete them yourself if you want them gone.
 
 ## Quick start

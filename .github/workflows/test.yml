@@ -1,0 +1,109 @@
+name: test
+
+# Every push to master and every pull request; release.yml calls it too
+# (workflow_call), so a tag is published only when this whole set passed on
+# the tagged commit.
+#
+# Three jobs run side by side, each on its own runner:
+#   lint          rustfmt, clippy, shellcheck, the install script and apt
+#                 repository tests (shell only, no Rust build of their own)
+#   test          cargo test for the whole workspace except the remote_guard
+#                 sweep
+#   remote-guard  the remote_guard sweep alone: its cases share one process
+#                 lock and run one after the other (about 15-30 minutes), so on
+#                 its own runner it no longer adds to the rest of the suite
+#
+# The package test (tests/deb/run.sh) needs a built .deb and runs in
+# release.yml only.
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  # github.workflow is the caller's name when release.yml calls this file, so
+  # a release never cancels, or waits for, a master or pull request run.
+  group: test-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_TERM_COLOR: never
+  RUST_BACKTRACE: 1
+
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      # gpg, gpgv, wget, curl: tests/get/run.sh. apt-utils (apt-ftparchive):
+      # tests/apt/run.sh. python3 and perl come with the runner image.
+      - name: Install tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends gpg gpgv shellcheck wget curl apt-utils
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy --no-self-update
+
+      - name: Format and lint
+        run: |
+          cargo fmt --all --check
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          shellcheck -x packaging/get/vr-ide-install.sh packaging/get/embed-key.sh packaging/apt/build-flat-repo.sh \
+            packaging/deb/postinst packaging/deb/postrm tests/get/run.sh tests/deb/run.sh tests/apt/run.sh \
+            scripts/install.sh scripts/build-server.sh scripts/bench-startup.sh
+
+      - name: Install script test
+        run: bash tests/get/run.sh
+
+      - name: Apt repository test
+        run: bash tests/apt/run.sh
+
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      # strace: vr-server's conn tests and vr-ide's remote AI tests trace the
+      # helper to prove it opens no socket or FIFO (they fail without it).
+      # desktop-file-utils: the menu entry test validates its file with it.
+      - name: Install tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends strace desktop-file-utils
+          rustup toolchain install stable --profile minimal --no-self-update
+
+      # Every remote_guard case is named remote_guard_*; no other test is.
+      - name: Unit and integration tests (without the remote_guard sweep)
+        run: cargo test --workspace --locked -- --skip remote_guard_
+
+  remote-guard:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Install tools
+        run: rustup toolchain install stable --profile minimal --no-self-update
+
+      - name: Same-path guard sweep (remote_guard)
+        run: cargo test -p vr-ide --test remote_guard --locked
