@@ -432,7 +432,9 @@ fn drop_fakes_inner_killed_mid_test() {
     let server = h.child.as_ref().expect("helper").id();
     let mut out = std::io::stdout();
     let tmp = h.tmp.path().display().to_string();
-    writeln!(out, "VR-INNER-READY {server} {tmp}").expect("ready line");
+    // With --nocapture the harness has just printed "test <name> ... " without a newline; the
+    // parent matches the line's start, so the marker begins a line of its own.
+    writeln!(out, "\nVR-INNER-READY {server} {tmp}").expect("ready line");
     out.flush().expect("flush");
     thread::sleep(WAIT);
 }
