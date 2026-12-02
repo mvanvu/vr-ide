@@ -1,0 +1,10 @@
+# Written by the vr-ide package so that `sudo apt update && sudo apt upgrade`
+# installs new vr-ide releases: the flat apt repository published with each
+# GitHub Release, signed with the key in /usr/share/keyrings/vr-ide.gpg.
+# To stop updates from it, add the line "Enabled: no"; the package keeps an
+# edited file. `sudo apt remove vr-ide` removes this file.
+Types: deb
+URIs: https://github.com/mvanvu/vr-ide/releases/latest/download/
+Suites: ./
+Architectures: amd64
+Signed-By: /usr/share/keyrings/vr-ide.gpg
