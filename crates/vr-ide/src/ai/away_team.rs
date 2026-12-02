@@ -21,8 +21,8 @@
 //! - The user typing `/ai-dev-team:hangs-up` / `/hangs-up` as the whole line of an AI tab marks
 //!   that tab told and makes away mode pending on it: away goes on once the turn the line
 //!   started is over (output since the line, quiet, no dialog, no turn running, the input box on
-//!   screen; the footer is not judged), or [`PENDING_MAX`] after the line once there was output
-//!   and no dialog is open, or earlier when away goes on another way (auto away). The plugin's
+//!   screen; the footer is not judged; from [`PENDING_MAX`] after the line on, the input box
+//!   is not required), or earlier when away goes on another way (auto away). The plugin's
 //!   one question round reaches the user; no refusal or nudge meets it.
 //!   `/ai-dev-team:iam-back` / `/iam-back` turns away off at once. Either line still goes to
 //!   claude and nothing is echoed back into that tab.
@@ -365,10 +365,11 @@ pub(crate) fn tick(app: &mut App, now: Instant) -> bool {
     false
 }
 
-/// The hand-off turn is over on session `s`: quiet, no dialog, no turn running, claude's input
-/// box on screen. The footer is not looked at: a background agent's or shell's pill, the
-/// auto-compact notice or a cut row stays there after the turn in a dev-team run.
-fn turn_over(s: &AiSession, now: Instant) -> bool {
+/// The hand-off turn is over on session `s`: quiet, no dialog, no turn running (`esc to
+/// interrupt`), and, with `boxed`, claude's input box on screen. The footer is not looked at: a
+/// background agent's or shell's pill, the auto-compact notice or a cut row stays there after
+/// the turn in a dev-team run.
+fn turn_over(s: &AiSession, now: Instant, boxed: bool) -> bool {
     if !s.limit_watch.quiet(now) {
         return false;
     }
@@ -376,17 +377,11 @@ fn turn_over(s: &AiSession, now: Instant) -> bool {
         return false;
     };
     let rows: Vec<&str> = rows.iter().map(String::as_str).collect();
-    super::away::dialog(&rows).is_none()
+    let box_ok = !boxed
+        || super::switch::start_screen(&s.tool, &rows, cols) == super::switch::Shown::Ready;
+    box_ok
+        && super::away::dialog(&rows).is_none()
         && !rows.iter().any(|r| r.contains("esc to interrupt"))
-        && super::switch::start_screen(&s.tool, &rows, cols) == super::switch::Shown::Ready
-}
-
-/// No dialog shows on session `s`'s screen (a scrolled-back screen is not judged).
-fn no_dialog(s: &AiSession) -> bool {
-    screen(s).is_some_and(|(rows, _)| {
-        let rows: Vec<&str> = rows.iter().map(String::as_str).collect();
-        super::away::dialog(&rows).is_none()
-    })
 }
 
 /// Session `s`'s screen rows and width, `None` while it is scrolled back.
@@ -400,13 +395,14 @@ fn screen(s: &AiSession) -> Option<(Vec<String>, usize)> {
     })
 }
 
-/// After a typed hang-up, away goes on at the latest this long after the line, once the
-/// session printed and no dialog is open (a turn-over the screen test cannot see).
+/// After a typed hang-up, the input box is no longer required this long after the line (a
+/// turn-over the box check cannot see): output since the line, quiet, no dialog and no turn
+/// running still are.
 pub const PENDING_MAX: Duration = Duration::from_secs(120);
 
-/// The typed hang-up's session printed since the line and its turn is over ([`turn_over`]),
-/// or [`PENDING_MAX`] passed with output and no dialog open: away goes on. A session that
-/// closed or ended drops it (auto away still covers the user leaving).
+/// The typed hang-up's session printed since the line and its turn is over ([`turn_over`];
+/// from [`PENDING_MAX`] on without the input box check): away goes on. A session that closed
+/// or ended drops it (auto away still covers the user leaving).
 fn pending_tick(app: &mut App, now: Instant) {
     let Some((serial, at)) = app.away.team.pending else {
         return;
@@ -425,7 +421,7 @@ fn pending_tick(app: &mut App, now: Instant) {
     }
     let turned = s.limit_watch.last_output().is_some_and(|t| t > at);
     let late = now.saturating_duration_since(at) >= PENDING_MAX;
-    if turned && (turn_over(s, now) || (late && no_dialog(s))) {
+    if turned && turn_over(s, now, !late) {
         app.away.team.pending = None;
         super::away::set(app, true);
     }

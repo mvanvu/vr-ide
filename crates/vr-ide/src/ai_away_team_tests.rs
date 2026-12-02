@@ -547,6 +547,25 @@ fn the_typed_hang_up_turns_away_on_by_the_timer() {
     assert!(app.away.on, "on by the timer");
 }
 
+/// D198: past [`away_team::PENDING_MAX`] a turn still running (`esc to interrupt`, as between
+/// two questions of the hand-off round) keeps the typed hang-up pending: the next question
+/// must not meet a refusal.
+#[test]
+fn a_running_turn_keeps_the_typed_hang_up_pending_past_the_timer() {
+    let (d, mut app) = team_app();
+    let working = format!("{WORKING}\\n");
+    start_script(&mut app, &d, "mine", &turn_agent(&working, SHORTCUTS), true);
+    focus(&mut app, 0);
+    type_line(&mut app, "/hangs-up");
+    wait_for(&app, 0, |s| s.contains("esc to interrupt"));
+    let mut clock = Instant::now();
+    drive(&mut app, &mut clock, 2);
+    clock += away_team::PENDING_MAX;
+    drive(&mut app, &mut clock, 2);
+    assert!(!app.away.on, "the hand-off turn still runs");
+    assert!(app.away.team.pending().is_some());
+}
+
 /// The user's own `/hangs-up` and `/ai-dev-team:iam-back` toggle away mode (the first after its
 /// turn); the line still goes to claude, and that tab is not told again by vr-ide.
 #[test]
