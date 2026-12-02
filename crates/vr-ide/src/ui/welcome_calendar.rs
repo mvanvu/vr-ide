@@ -1,8 +1,8 @@
 //! The calendar of the welcome screen (AC-18, D53, D54, D91), drawn as the card of the design
-//! (W1, 02_ui-spec-w1.md): a rule with the month, the day's hero (big numeral, dates, can chi),
-//! the month grid with solar and lunar days, then the almanac parts that fit, by priority. In the
-//! narrow right column the grid is a week strip. Everything is clipped to the column, never
-//! wrapped past it.
+//! (W1, 02_ui-spec-w1.md): the title with the month, the day's hero (big numeral, dates, can
+//! chi), the month grid with solar and lunar days, then the almanac parts in the image's order;
+//! what does not fit leaves from the bottom. In the narrow right column the grid is a week strip
+//! with the same order. Everything is clipped to the column, never wrapped past it.
 
 use ratatui::style::{Modifier, Style};
 
@@ -212,32 +212,6 @@ fn wrap_list(
     lines
 }
 
-/// `label  a, b, …` on one row: the whole items that fit `w`, a `…` when some are left out.
-fn cut_list(label: (&str, Style), items: &[String], w: u16, p: &Palette) -> Vec<CalLine> {
-    let mut line = CalLine::of(&[(&gutter(label.0, STRIP_COLS.list), label.1)]);
-    let mut shown = Vec::new();
-    for (i, item) in items.iter().enumerate() {
-        let rest = i + 1 < items.len();
-        let mut text = shown.clone();
-        text.push(item.as_str());
-        let joined = text.join(", ");
-        let tail = if rest { ", …" } else { "" };
-        if line.left_width() + text_width(&joined) + text_width(tail) > w {
-            break;
-        }
-        shown.push(item.as_str());
-    }
-    if shown.is_empty() {
-        return Vec::new();
-    }
-    let mut text = shown.join(", ");
-    if shown.len() < items.len() {
-        text.push_str(", …");
-    }
-    line.left.push((text, p.text));
-    vec![line]
-}
-
 /// Words of `s` wrapped at `w` (a word wider than `w` leaves the text unshown).
 fn wrap_words(s: &str, w: u16) -> Option<Vec<String>> {
     let mut lines: Vec<String> = Vec::new();
@@ -255,89 +229,6 @@ fn wrap_words(s: &str, w: u16) -> Option<Vec<String>> {
         }
     }
     Some(lines)
-}
-
-/// One part of the block, with its layouts from fewest rows to most.
-struct CalItem {
-    /// Lower is kept first when rows run out.
-    priority: u8,
-    /// A late part only gets rows after every other part has had its fullest form.
-    late: bool,
-    forms: Vec<Vec<CalLine>>,
-}
-
-impl CalItem {
-    /// Keeps only the forms whose every row fits `w`.
-    fn new(priority: u8, forms: Vec<Vec<CalLine>>, w: u16) -> CalItem {
-        let mut forms: Vec<Vec<CalLine>> = forms
-            .into_iter()
-            .filter(|f| !f.is_empty() && f.iter().all(|l| l.width() <= w))
-            .collect();
-        forms.sort_by_key(Vec::len);
-        CalItem {
-            priority,
-            late: false,
-            forms,
-        }
-    }
-
-    fn late(mut self) -> CalItem {
-        self.late = true;
-        self
-    }
-
-    /// The first of `forms` that fits `w`, as the only form (for parts whose forms differ in
-    /// layout, not in how much they show: a wider layout is never traded for more rows).
-    fn one_of(priority: u8, forms: Vec<Vec<CalLine>>, w: u16) -> CalItem {
-        let one = forms
-            .into_iter()
-            .find(|f| !f.is_empty() && f.iter().all(|l| l.width() <= w));
-        CalItem::new(priority, one.into_iter().collect(), w)
-    }
-}
-
-/// The form each item gets in `rows` rows. Per group (the regular parts, then the late ones):
-/// first every part its smallest form by priority (one that does not fit is left out), then
-/// the spare rows go to larger forms by priority.
-fn fit(items: &[CalItem], rows: usize) -> Vec<Option<usize>> {
-    let mut chosen = vec![None; items.len()];
-    let mut free = rows;
-    for late in [false, true] {
-        let mut order: Vec<usize> = (0..items.len())
-            .filter(|&i| items[i].late == late)
-            .collect();
-        order.sort_by_key(|&i| items[i].priority);
-        for &i in &order {
-            if let Some(first) = items[i].forms.first()
-                && first.len() <= free
-            {
-                chosen[i] = Some(0);
-                free -= first.len();
-            }
-        }
-        for &i in &order {
-            let Some(f) = chosen[i] else { continue };
-            let base = items[i].forms[f].len();
-            if let Some(g) = (f + 1..items[i].forms.len())
-                .rev()
-                .find(|&g| items[i].forms[g].len() - base <= free)
-            {
-                free -= items[i].forms[g].len() - base;
-                chosen[i] = Some(g);
-            }
-        }
-    }
-    chosen
-}
-
-/// The lines of the chosen forms, in display order.
-fn chosen_lines(items: Vec<CalItem>, chosen: Vec<Option<usize>>) -> Vec<CalLine> {
-    items
-        .into_iter()
-        .zip(chosen)
-        .filter_map(|(item, f)| f.map(|f| item.forms.into_iter().nth(f).unwrap()))
-        .flatten()
-        .collect()
 }
 
 /// "Thứ bảy" as "Thứ Bảy": each word capitalised, the way a wall calendar prints a weekday.
@@ -542,6 +433,74 @@ fn big_number(n: u32) -> [String; 3] {
     std::array::from_fn(|r| digits.iter().map(|d| d[r]).collect::<Vec<_>>().join(" "))
 }
 
+/// Digits of the tall numeral, the height of the image's (about four rows): four cells wide and
+/// eight half rows high, `#` filled.
+const TALL_DIGITS: [[&str; 8]; 10] = [
+    [
+        "####", "#..#", "#..#", "#..#", "#..#", "#..#", "#..#", "####",
+    ],
+    [
+        ".##.", "###.", ".##.", ".##.", ".##.", ".##.", ".##.", "####",
+    ],
+    [
+        "####", "...#", "...#", "####", "#...", "#...", "#...", "####",
+    ],
+    [
+        "####", "...#", "...#", ".###", "...#", "...#", "...#", "####",
+    ],
+    [
+        "#..#", "#..#", "#..#", "####", "...#", "...#", "...#", "...#",
+    ],
+    [
+        "####", "#...", "#...", "####", "...#", "...#", "...#", "####",
+    ],
+    [
+        "####", "#...", "#...", "####", "#..#", "#..#", "#..#", "####",
+    ],
+    [
+        "####", "...#", "...#", "...#", "...#", "...#", "...#", "...#",
+    ],
+    [
+        "####", "#..#", "#..#", "####", "#..#", "#..#", "#..#", "####",
+    ],
+    [
+        "####", "#..#", "#..#", "####", "...#", "...#", "...#", "####",
+    ],
+];
+
+/// The four rows of digit `d` of the tall numeral: two half rows per cell as `▀ ▄ █`.
+fn tall_digit(d: u32) -> [String; 4] {
+    let bits = TALL_DIGITS[d as usize % 10];
+    std::array::from_fn(|r| {
+        bits[2 * r]
+            .chars()
+            .zip(bits[2 * r + 1].chars())
+            .map(|pair| match pair {
+                ('#', '#') => '█',
+                ('#', _) => '▀',
+                (_, '#') => '▄',
+                _ => ' ',
+            })
+            .collect()
+    })
+}
+
+/// The rows of `n` in the tall font, its digits one cell apart.
+fn tall_number(n: u32) -> [String; 4] {
+    let digits: Vec<[String; 4]> = n
+        .to_string()
+        .chars()
+        .map(|c| tall_digit(c.to_digit(10).unwrap_or(0)))
+        .collect();
+    std::array::from_fn(|r| {
+        digits
+            .iter()
+            .map(|d| d[r].as_str())
+            .collect::<Vec<_>>()
+            .join(" ")
+    })
+}
+
 /// Cells of the hero's can chi column left of its values: the bar, a space, the label column
 /// (`Tháng` and two cells).
 const HERO_COLUMN_HEAD: u16 = 2 + 7;
@@ -551,16 +510,26 @@ const HERO_TEXT_X: u16 = 9;
 
 /// The day's head, as in the design: the numeral, then the weekday and both dates and, with
 /// `column`, a rule and the can chi of the day, month and year at the right edge. Without the
-/// column the day's can chi joins the lunar date when it fits. `None` when it does not fit `w`.
+/// column the day's can chi joins the lunar date when it fits. `tall` draws the image's form:
+/// a numeral four rows high, the weekday on its top row and the dates on its two lowest rows (the
+/// image's text spans the numeral's height), the bar along all four rows. `None` when it does
+/// not fit `w`.
 fn hero(
     day: &Day,
     date: Date,
     w: u16,
     column: bool,
+    tall: bool,
     lang: Lang,
     p: &Palette,
 ) -> Option<Vec<CalLine>> {
-    let digits = big_number(date.2);
+    let digits: Vec<String> = if tall {
+        tall_number(date.2).to_vec()
+    } else {
+        big_number(date.2).to_vec()
+    };
+    // The row of each of the three text lines.
+    let text_rows: [usize; 3] = if tall { [0, 2, 3] } else { [0, 1, 2] };
     // The image leaves nine cells for the numeral; the narrow strip keeps the tight gap.
     let tx = if w >= PAGE_MIN_WIDTH {
         (text_width(&digits[0]) + 3).max(HERO_TEXT_X)
@@ -606,17 +575,23 @@ fn hero(
             text[2] = with_day;
         }
     }
-    let rows: Vec<CalLine> = (0..3)
+    let rows: Vec<CalLine> = (0..digits.len())
         .map(|r| {
             let mut l = CalLine::default();
             l.push(digits[r].clone(), accent(p)).pad_to(tx);
-            l.left.extend(text[r].left.iter().cloned());
+            let line = text_rows.iter().position(|&t| t == r);
+            if let Some(i) = line {
+                l.left.extend(text[i].left.iter().cloned());
+            }
             if column {
-                let (label, value) = &can_chi[r];
-                l.pad_to(col_x).push("│", p.line).pad_to(col_x + 2);
-                l.push(*label, p.dim)
-                    .pad_to(col_x + 9)
-                    .push(value.clone(), p.text);
+                l.pad_to(col_x).push("│", p.line);
+                if let Some(i) = line {
+                    let (label, value) = &can_chi[i];
+                    l.pad_to(col_x + 2)
+                        .push(*label, p.dim)
+                        .pad_to(col_x + 9)
+                        .push(value.clone(), p.text);
+                }
             }
             l
         })
@@ -624,13 +599,10 @@ fn hero(
     rows.iter().all(|l| l.width() <= w).then_some(rows)
 }
 
-/// The style of a day number: today in the chip, a day of another month dim, Sundays in the
-/// alarm colour.
-fn day_style(date: Date, today: Date, in_month: bool, p: &Palette) -> Style {
+/// The style of a day number: today in the pink block, Sundays pink.
+fn day_style(date: Date, today: Date, p: &Palette) -> Style {
     if date == today {
-        p.button
-    } else if !in_month {
-        p.dim
+        p.today
     } else if weekday_index(date) == 6 {
         p.pink
     } else {
@@ -638,11 +610,27 @@ fn day_style(date: Date, today: Date, in_month: bool, p: &Palette) -> Style {
     }
 }
 
-/// The `i`-th of seven columns of a grid `w` cells wide: (first cell, cells), so the seven fill
-/// `w` exactly, as the image's columns fill the card.
-fn column_span(i: u16, w: u16) -> (u16, u16) {
-    let x = i * w / 7;
-    (x, (i + 1) * w / 7 - x)
+/// Cells of a grid column's text, the width of the today block.
+const GRID_CELL: u16 = 6;
+
+/// Where the seven grid columns of a grid `w` cells wide start, and their step: the image's
+/// equal step of 8 cells when it fits, else 7; what is left of `w` is split as margins, so each
+/// column, its label and the today block have one width. `None` when not even a step of 7 fits.
+fn grid_layout(w: u16) -> Option<(u16, u16)> {
+    [8u16, 7]
+        .into_iter()
+        .map(|step| (step, 6 * step + GRID_CELL))
+        .find(|&(_, span)| span <= w)
+        .map(|(step, span)| ((w - span) / 2, step))
+}
+
+/// A blank row carrying the today block's edge: `glyph` (`▄` above the block, `▀` under it)
+/// over its cells, so the block reaches into the blank rows as in the image.
+fn block_edge(x: u16, glyph: &str, p: &Palette) -> CalLine {
+    let mut l = CalLine::default();
+    l.pad_to(x)
+        .push(glyph.repeat(usize::from(GRID_CELL)), p.pink);
+    l
 }
 
 /// The mark and the number of the lunar day under a solar day in `w` cells: `●` and `1/11` on
@@ -666,31 +654,51 @@ fn lunar_parts((day, month): (u8, u8), w: u16) -> (&'static str, String) {
         .unwrap_or(("", String::new()))
 }
 
+/// The month grid of the image, in the pieces the page lays out.
+struct Grid {
+    /// The weekday heading.
+    head: CalLine,
+    /// The blank row under the heading (with the block's top edge when today is in week 1).
+    head_gap: CalLine,
+    /// The weeks, two rows each, a blank row between two weeks (with the block's edges).
+    weeks: Vec<CalLine>,
+    /// The blank row under the last week (with the block's bottom edge when today is in it).
+    tail_gap: CalLine,
+}
+
 /// The month grid of the image: the weekday heading, then per week the solar days and, under
-/// them, the lunar days, both centred in their column; today is a filled block over the two
-/// rows; Sunday's numbers are pink; the new and full moon marks sit before the lunar number.
-/// `week_gap` puts a blank row between weeks. Days of the other months stay empty. Empty when
-/// a column is too narrow.
-fn month_grid(date: Date, w: u16, week_gap: bool, lang: Lang, p: &Palette) -> Vec<CalLine> {
-    if w / 7 < 7 {
-        return Vec::new();
-    }
+/// them, the lunar days, both centred in their column; today is a pink block over the two rows
+/// whose edges reach into the blank rows around them; Sunday's numbers are pink; the new and
+/// full moon marks sit before the lunar number. Days of the other months stay empty. `None` when
+/// the columns do not fit `w`.
+fn month_grid(date: Date, w: u16, lang: Lang, p: &Palette) -> Option<Grid> {
+    let (x0, step) = grid_layout(w)?;
+    let col_x = |col: usize| x0 + col as u16 * step;
     let (y, m, _) = date;
     let mut head = CalLine::default();
     for (i, name) in weekday_names(lang).iter().enumerate() {
-        let (x, cw) = column_span(i as u16, w);
         let style = if i == 6 { p.pink } else { p.dim };
-        head.pad_to(x).push(center(name, cw - 1), style);
-    }
-    let mut rows = vec![head];
-    if week_gap {
-        rows.push(CalLine::default());
+        head.pad_to(col_x(i)).push(center(name, GRID_CELL), style);
     }
     let first = weekday_index((y, m, 1));
     let days = days_in_month(y, m) as usize;
-    for week in 0..usize::from(weeks_in(date)) {
-        if week > 0 && week_gap {
-            rows.push(CalLine::default());
+    let weeks = usize::from(weeks_in(date));
+    let slot_of_today = first + date.2 as usize - 1;
+    let (today_week, today_x) = (slot_of_today / 7, col_x(slot_of_today % 7));
+    // The blank row above week `week` (or under the last one at `weeks`).
+    let gap = |week: usize| {
+        if week == today_week {
+            block_edge(today_x, "▄", p)
+        } else if week == today_week + 1 {
+            block_edge(today_x, "▀", p)
+        } else {
+            CalLine::default()
+        }
+    };
+    let mut rows = Vec::new();
+    for week in 0..weeks {
+        if week > 0 {
+            rows.push(gap(week));
         }
         let (mut solar, mut lunar) = (CalLine::default(), CalLine::default());
         for col in 0..7 {
@@ -700,21 +708,22 @@ fn month_grid(date: Date, w: u16, week_gap: bool, lang: Lang, p: &Palette) -> Ve
             }
             let d = (slot - first + 1) as u32;
             let this = (y, m, d);
-            let (x, cw) = column_span(col as u16, w);
-            let cc = cw - 1;
+            let x = col_x(col);
             let today = this == date;
             let l = lunar_of(this);
-            let (mark, num) = l.map(|l| lunar_parts(l, cc)).unwrap_or(("", String::new()));
+            let (mark, num) = l
+                .map(|l| lunar_parts(l, GRID_CELL))
+                .unwrap_or(("", String::new()));
             let shown = text_width(mark) + text_width(&num);
-            let left = cc.saturating_sub(shown).div_ceil(2);
-            let right = cc.saturating_sub(shown + left);
+            let left = GRID_CELL.saturating_sub(shown).div_ceil(2);
+            let right = GRID_CELL.saturating_sub(shown + left);
             let ld = l.map_or(0, |l| l.0);
             solar
                 .pad_to(x)
-                .push(center(&d.to_string(), cc), day_style(this, date, true, p));
+                .push(center(&d.to_string(), GRID_CELL), day_style(this, date, p));
             lunar.pad_to(x);
             if today {
-                lunar.push(center(&format!("{mark}{num}"), cc), p.button);
+                lunar.push(center(&format!("{mark}{num}"), GRID_CELL), p.today);
             } else {
                 lunar.push(" ".repeat(usize::from(left)), Style::default());
                 if !mark.is_empty() {
@@ -727,7 +736,12 @@ fn month_grid(date: Date, w: u16, week_gap: bool, lang: Lang, p: &Palette) -> Ve
         rows.push(solar);
         rows.push(lunar);
     }
-    rows
+    Some(Grid {
+        head,
+        head_gap: gap(0),
+        weeks: rows,
+        tail_gap: gap(weeks),
+    })
 }
 
 /// The lunar style: dim, bold on the new and full moon (the design lifts them).
@@ -748,8 +762,9 @@ fn weekday_names(lang: Lang) -> Vec<&'static str> {
 }
 
 /// The week of `date` in cells of `cell` (4 or 5): the heading, the solar days with their moon
-/// mark and, `tall`, the lunar days under them. Days of the next or last month are dim.
-fn week_rows(date: Date, cell: u16, tall: bool, lang: Lang, p: &Palette) -> Vec<CalLine> {
+/// mark and the lunar days under them. Days of the next or last month stay empty, as on the
+/// page.
+fn week_rows(date: Date, cell: u16, lang: Lang, p: &Palette) -> Vec<CalLine> {
     let mut head = CalLine::default();
     for (i, name) in weekday_names(lang).iter().enumerate() {
         let style = if i == 6 { p.pink } else { p.dim };
@@ -760,13 +775,17 @@ fn week_rows(date: Date, cell: u16, tall: bool, lang: Lang, p: &Palette) -> Vec<
     let monday = epoch_days(date) - weekday_index(date) as i64;
     for k in 0..7 {
         let d = date_of_epoch_days(monday + k);
+        if d.1 != date.1 {
+            continue;
+        }
         let x = k as u16 * cell;
-        let style = day_style(d, date, d.1 == date.1, p);
         let l = lunar_of(d);
         let ld = l.map_or(0, |l| l.0);
-        solar.pad_to(x).push(format!("{:>3}", d.2), style);
+        solar
+            .pad_to(x)
+            .push(format!("{:>3}", d.2), day_style(d, date, p));
         if Moon::of_lunar_day(ld) != Moon::None {
-            solar.push(Moon::of_lunar_day(ld).glyph(), p.dim);
+            solar.push(Moon::of_lunar_day(ld).glyph(), p.accent);
         }
         let short = match l {
             Some((1, month)) if month < 10 => format!("1/{month}"),
@@ -774,54 +793,68 @@ fn week_rows(date: Date, cell: u16, tall: bool, lang: Lang, p: &Palette) -> Vec<
             None => String::new(),
         };
         let lstyle = if d == date {
-            p.button
+            p.today
         } else {
             lunar_style(ld, p)
         };
         lunar.pad_to(x).push(format!("{short:>3}"), lstyle);
     }
-    let mut rows = vec![head, solar];
-    if tall {
-        rows.push(lunar);
-    }
-    rows
+    vec![head, solar, lunar]
 }
 
-/// The good hours as boxes on the `surface` fill, three to a row (two below 38 cells), together
-/// as wide as `w`: the branch at the left, its hours at the right. A cell column of air between
-/// boxes stands for the image's gap. Empty when a box cannot hold its widest entry.
-fn hour_boxes(hours: &[(String, String)], w: u16, p: &Palette) -> Vec<CalLine> {
+/// Whether the week of `date` holds a new or full moon (its marks then need the legend).
+fn week_has_moon(date: Date) -> bool {
+    let monday = epoch_days(date) - weekday_index(date) as i64;
+    (0..7).any(|k| {
+        let d = date_of_epoch_days(monday + k);
+        d.1 == date.1 && lunar_of(d).is_some_and(|(day, _)| Moon::of_lunar_day(day) != Moon::None)
+    })
+}
+
+/// The good hours as boxes on the `surface` fill, three to a row (two below 38 cells), all of
+/// one width with a cell of air between them. A row of boxes is three lines: a row of `▄`
+/// (rounded by `▗ ▖`), the branch at the left and its hours at the right on the fill, a row of
+/// `▀` (`▝ ▘`), so each box shows two rows of fill as in the image, and two rows of boxes keep
+/// a row of air between them. Empty when a box cannot hold its widest entry.
+fn hour_boxes(hours: &[(String, String)], w: u16, p: &Palette) -> Vec<Vec<CalLine>> {
     let cols: u16 = if w >= 38 { 3 } else { 2 };
-    let room = w.saturating_sub(cols - 1);
+    let bw = w.saturating_sub(cols - 1) / cols;
     let need = hours
         .iter()
         .map(|(n, s)| 1 + text_width(n) + 1 + text_width(s) + 1)
         .max()
         .unwrap_or(0);
-    if hours.is_empty() || room / cols < need {
+    if hours.is_empty() || bw < need {
         return Vec::new();
     }
     let surface = p.surface;
+    let edge = Style {
+        fg: surface.bg,
+        ..Style::default()
+    };
     let name_style = p.text.patch(surface);
     let span_style = p.dim.patch(surface);
+    let inner = usize::from(bw - 2);
     hours
         .chunks(usize::from(cols))
         .map(|row| {
-            let mut l = CalLine::default();
+            let (mut top, mut mid, mut bottom) =
+                (CalLine::default(), CalLine::default(), CalLine::default());
             for (i, (name, span)) in row.iter().enumerate() {
-                let i = i as u16;
-                // The first boxes take the cells that do not divide evenly.
-                let x = i * (room / cols) + i.min(room % cols) + i;
-                let bw = room / cols + u16::from(i < room % cols);
+                let x = i as u16 * (bw + 1);
                 let gap = bw - 2 - text_width(name) - text_width(span);
-                l.pad_to(x)
+                top.pad_to(x).push(format!("▗{}▖", "▄".repeat(inner)), edge);
+                mid.pad_to(x)
                     .push(" ", surface)
                     .push(name.clone(), name_style)
                     .push(" ".repeat(usize::from(gap)), surface)
                     .push(span.clone(), span_style)
                     .push(" ", surface);
+                bottom
+                    .pad_to(x)
+                    .push(format!("▝{}▘", "▀".repeat(inner)), edge);
             }
-            l
+            vec![top, mid, bottom]
         })
         .collect()
 }
@@ -834,11 +867,10 @@ fn labelled(l: &mut CalLine, x: u16, gutter: u16, label: &str, value: (&str, Sty
 }
 
 /// The three layouts of a row of one or two label/value pairs, widest first: two columns, joined
-/// on one row (`Tiết X · Trực Y`), one pair per row. `joined` overrides the joined row.
+/// on one row (`Tiết X · Trực Y`), one pair per row. Every layout keeps each label.
 fn pair_forms(
     a: (&str, &str, Style),
     b: Option<(&str, &str, Style)>,
-    joined: Option<CalLine>,
     cols: Cols,
     p: &Palette,
 ) -> Vec<Vec<CalLine>> {
@@ -851,11 +883,11 @@ fn pair_forms(
     let x = cols.pair_x.max(columns.left_width() + 2);
     labelled(&mut columns, x, cols.pair, b.0, (b.1, b.2), p);
     let one = |l: &str, v: &str, s: Style| CalLine::of(&[(&format!("{l} "), p.dim), (v, s)]);
-    let joined = joined.unwrap_or_else(|| {
-        let mut j = one(a.0, a.1, a.2);
-        j.push(" · ", p.sep).left.extend(one(b.0, b.1, b.2).left);
-        j
-    });
+    let mut joined = one(a.0, a.1, a.2);
+    joined
+        .push(" · ", p.sep)
+        .left
+        .extend(one(b.0, b.1, b.2).left);
     vec![
         vec![columns],
         vec![joined],
@@ -880,172 +912,67 @@ fn rule_line(w: u16, p: &Palette) -> CalLine {
     CalLine::of(&[(&"─".repeat(usize::from(w)), p.line)])
 }
 
-/// The saying of the day under a rule, in quotes and italic. The almanac picks it from the
+/// The saying of the day in quotes and italic, wrapped at `w`. The almanac picks it from the
 /// date (its JDN), so the same day always shows the same saying (USER-13: code decides).
 fn proverb(day: &Day, w: u16, p: &Palette) -> Vec<CalLine> {
     let Some(rows) = wrap_words(&format!("“{}”", day.saying), w) else {
         return Vec::new();
     };
-    let mut lines = vec![rule_line(w, p)];
-    lines.extend(
-        rows.iter()
-            .map(|r| CalLine::of(&[(r, p.accent.add_modifier(Modifier::ITALIC))])),
-    );
-    lines
+    rows.iter()
+        .map(|r| CalLine::of(&[(r, p.accent.add_modifier(Modifier::ITALIC))]))
+        .collect()
 }
 
-/// Every part of the card for `day` at width `w`, in display order, with its forms and priority
-/// (02_ui-spec-w1.md). The first item is the head (hero or its one-row lunar form).
-fn card_items(day: &Day, date: Date, w: u16, cell: u16, lang: Lang, p: &Palette) -> Vec<CalItem> {
-    let (dc, mc, yc) = (
-        day.day_can_chi.to_string(),
-        day.month_can_chi.to_string(),
-        day.year_can_chi.to_string(),
-    );
-    let spirit = (
-        day.spirit.label(),
-        if day.is_hoang_dao() { p.ok } else { p.warn },
-    );
-    let good: Vec<&vr_almanac::Hour> = day.auspicious_hours().collect();
-    let names: Vec<String> = good
-        .iter()
-        .map(|h| h.can_chi.branch.name().to_string())
-        .collect();
-    let spans: Vec<String> = good
-        .iter()
-        .map(|h| format!("{} {}-{}", h.can_chi.branch.name(), h.start, h.end))
-        .collect();
-    let pairs: Vec<(String, String)> = good
-        .iter()
+/// The good hours of `day` as (branch, hours).
+fn good_hours(day: &Day) -> Vec<(String, String)> {
+    day.auspicious_hours()
         .map(|h| {
             (
                 h.can_chi.branch.name().to_string(),
                 format!("{}-{}", h.start, h.end),
             )
         })
-        .collect();
-    let hours_label = ("Giờ tốt", p.dim);
-    let mut boxes = vec![CalLine::of(&[hours_label])];
-    boxes.extend(hour_boxes(&pairs, w, p));
-    let boxes = if boxes.len() > 1 { boxes } else { Vec::new() };
-    let hours = vec![
-        wrap_list(hours_label, &names, " ", w, STRIP_COLS, p),
-        wrap_list(hours_label, &spans, ", ", w, STRIP_COLS, p),
-        boxes,
-    ];
-    let good_mansion = day.mansion.is_auspicious();
-    let mansion_style = if good_mansion { p.ok } else { p.warn };
-    let verdict = if good_mansion { " (tốt)" } else { " (xấu)" };
-    let full_star = format!("{}{verdict}", day.mansion.full_name());
-    let short_star = format!("{}{verdict}", day.mansion.name());
-    let mut star = pair_forms(
-        ("Sao", &full_star, mansion_style),
-        None,
-        None,
-        STRIP_COLS,
-        p,
-    );
-    star.push(vec![CalLine::of(&[
-        ("Sao ", p.dim),
-        (&short_star, mansion_style),
-    ])]);
-    let term = pair_forms(
-        ("Tiết", day.solar_term.name(), p.text),
-        Some(("Trực", day.officer.name(), p.text)),
-        None,
-        STRIP_COLS,
-        p,
-    );
-    let clash = CalLine::of(&[
-        (&spirit.0, spirit.1),
-        (" · ", p.sep),
-        ("Xung tuổi ", p.dim),
-        (day.clashing_branch.name(), p.text),
-    ]);
-    let spirit_forms = pair_forms(
-        ("Ngày", &spirit.0, spirit.1),
-        Some(("Xung tuổi", day.clashing_branch.name(), p.text)),
-        Some(clash),
-        STRIP_COLS,
-        p,
-    );
-    let gods = pair_forms(
-        ("Hỷ thần", day.joy_god.name(), p.text),
-        Some(("Tài thần", day.wealth_god.name(), p.text)),
-        None,
-        STRIP_COLS,
-        p,
-    );
-    let list = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-    let (good_for, avoid) = (list(day.good_for()), list(day.avoid()));
-    let good_label = ("Nên", p.head.remove_modifier(Modifier::BOLD));
-    let avoid_label = ("Kiêng", p.pink);
-    let good_for_forms = vec![
-        cut_list(good_label, &good_for, w, p),
-        wrap_list(good_label, &good_for, ", ", w, STRIP_COLS, p),
-    ];
-    let avoid_forms = vec![
-        cut_list(avoid_label, &avoid, w, p),
-        wrap_list(avoid_label, &avoid, ", ", w, STRIP_COLS, p),
-    ];
-    let mut items = Vec::new();
-    {
-        // The one-row head, the longest of its forms that fits: the hero's three rows in a line.
-        let lunar = [(true, true), (true, false), (false, false)]
-            .into_iter()
-            .map(|(with_weekday, with_day)| {
-                let mut line = CalLine::default();
-                if with_weekday {
-                    line.push(
-                        format!("{} ", weekday_title(day.weekday)),
-                        p.text.add_modifier(Modifier::BOLD),
-                    );
-                }
-                line.push(solar_text(date), p.dim)
-                    .push(" · ", p.sep)
-                    .push(format!("{} ", i18n::t(lang, "welcome.cal_lunar")), p.dim)
-                    .push(lunar_short(&day.lunar), p.text);
-                if with_day {
-                    line.push(" · ", p.sep)
-                        .push("Ngày ", p.dim)
-                        .push(dc.clone(), p.text);
-                }
-                line
-            })
-            .find(|l| l.width() <= w);
-        let big = hero(day, date, w, false, lang, p).unwrap_or_default();
-        items.push(CalItem::new(1, vec![lunar.into_iter().collect(), big], w));
-        let week = if cell > 0 {
-            vec![
-                week_rows(date, cell, false, lang, p),
-                week_rows(date, cell, true, lang, p),
-            ]
-        } else {
-            Vec::new()
-        };
-        items.push(CalItem::new(2, week, w));
+        .collect()
+}
+
+/// The day's spirit in green on a good day, orange on a bad one.
+fn spirit(day: &Day, p: &Palette) -> (String, Style) {
+    let style = if day.is_hoang_dao() { p.ok } else { p.warn };
+    (day.spirit.label(), style)
+}
+
+/// The day's star with its verdict, full name or short, green when good, orange when bad.
+fn star(day: &Day, full: bool, p: &Palette) -> (String, Style) {
+    let good = day.mansion.is_auspicious();
+    let name = if full {
+        day.mansion.full_name()
+    } else {
+        day.mansion.name()
+    };
+    let verdict = if good { " (tốt)" } else { " (xấu)" };
+    (format!("{name}{verdict}"), if good { p.ok } else { p.warn })
+}
+
+/// The two-column row with the second label broken after its first word onto the next row, as
+/// the image does when that label leaves less than two cells before its value (`Xung tuổi`).
+/// `None` when the label is one word or has the room.
+fn broken_pair(
+    a: (&str, &str, Style),
+    b: (&str, &str, Style),
+    cols: Cols,
+    p: &Palette,
+) -> Option<Vec<CalLine>> {
+    let (first, rest) = b.0.split_once(' ')?;
+    if text_width(b.0) + 2 <= cols.pair {
+        return None;
     }
-    items.push(CalItem::new(11, vec![vec![legend(w, lang, p)]], w).late());
-    let months = vec![
-        vec![CalLine::of(&[
-            ("Tháng ", p.dim),
-            (&mc, p.text),
-            (" · ", p.sep),
-            ("Năm ", p.dim),
-            (&yc, p.text),
-        ])],
-        vec![CalLine::of(&[("Tháng ", p.dim), (&mc, p.text)])],
-    ];
-    items.push(CalItem::one_of(6, months, w));
-    items.push(CalItem::one_of(4, term, w));
-    items.push(CalItem::one_of(5, spirit_forms, w));
-    items.push(CalItem::one_of(9, star, w));
-    items.push(CalItem::one_of(10, gods, w));
-    items.push(CalItem::new(3, hours, w));
-    items.push(CalItem::new(7, good_for_forms, w));
-    items.push(CalItem::new(8, avoid_forms, w));
-    items.push(CalItem::new(13, vec![proverb(day, w, p)], w).late());
-    items
+    let mut row = CalLine::default();
+    labelled(&mut row, 0, cols.list, a.0, (a.1, a.2), p);
+    let x = cols.pair_x.max(row.left_width() + 2);
+    labelled(&mut row, x, cols.pair, first, (b.1, b.2), p);
+    let mut next = CalLine::default();
+    next.pad_to(x).push(rest, p.dim);
+    Some(vec![row, next])
 }
 
 /// The strip's title row: the title at the left (no rule), `right` (the month) at the right
@@ -1062,20 +989,72 @@ fn header(pen: &mut Pen, row: u16, title: &str, right: Option<&str>, p: &Palette
 /// Narrowest column that holds the grid and a useful page.
 pub(super) const PAGE_MIN_WIDTH: u16 = 52;
 
-/// A part of the page with the blank row above it. `gap` is the rank of that blank row (0 none):
-/// when rows run short the highest rank goes first, then the blank rows between weeks, and only
-/// then do parts leave from the bottom.
+/// Build ranks of the page's optional rows (`rank_rows` turns them into the order they leave
+/// in): a row always shown; the image's base rhythm (one blank row between two sections); the
+/// rest of the image's rhythm (the second blank rows, the blank rows between the facts and
+/// between Nên and Kiêng, the four-row numeral, `Xung tuổi` on two rows).
+const ALWAYS: u8 = 0;
+const BASE: u8 = 1;
+const EXTRA: u8 = 2;
+
+/// A part of the page: its lines, the blank rows above it and, optionally, a taller form.
 struct Unit {
-    gap: u8,
+    /// The blank rows above the part with their rank (`ALWAYS` stays); a blank row can carry
+    /// the today block's edge.
+    gaps: Vec<(u8, CalLine)>,
     lines: Vec<CalLine>,
-    /// A part that only introduces the next one (a rule): never the last shown.
+    /// A taller form of the part, shown while its rank is kept.
+    rich: Option<(u8, Vec<CalLine>)>,
+    /// A part that only introduces the next one (a rule, a label): never the last shown.
     opener: bool,
 }
 
-/// Ranks of the blank rows, top to bottom: under the title, under the hero, under the grid, under
-/// the facts' rule, over the good hours, over the boxes, between the box rows, over Nên, over the
-/// last rule.
-const SECTION_GAPS: u8 = 9;
+impl Unit {
+    fn new(gaps: &[u8], lines: Vec<CalLine>) -> Unit {
+        Unit {
+            gaps: gaps.iter().map(|&g| (g, CalLine::default())).collect(),
+            lines,
+            rich: None,
+            opener: false,
+        }
+    }
+
+    fn opener(mut self) -> Unit {
+        self.opener = true;
+        self
+    }
+}
+
+/// Turns the build ranks into the order the optional rows leave in (the highest rank first):
+/// the rest of the image's rhythm before its base rhythm, and in each the lowest row on the
+/// page first. Returns the highest rank.
+fn rank_rows(units: &mut [Unit]) -> u8 {
+    // (build rank, unit, blank row index; `None` for the taller form), in page order.
+    let mut slots: Vec<(u8, usize, Option<usize>)> = Vec::new();
+    for (u, unit) in units.iter().enumerate() {
+        for (g, (rank, _)) in unit.gaps.iter().enumerate() {
+            if *rank != ALWAYS {
+                slots.push((*rank, u, Some(g)));
+            }
+        }
+        if let Some((rank, _)) = &unit.rich {
+            slots.push((*rank, u, None));
+        }
+    }
+    slots.sort_by_key(|s| s.0);
+    for (i, &(_, u, g)) in slots.iter().enumerate() {
+        let rank = u8::try_from(i + 1).unwrap_or(u8::MAX);
+        match g {
+            Some(g) => units[u].gaps[g].0 = rank,
+            None => {
+                if let Some(rich) = units[u].rich.as_mut() {
+                    rich.0 = rank;
+                }
+            }
+        }
+    }
+    u8::try_from(slots.len()).unwrap_or(u8::MAX)
+}
 
 /// The first of `forms` whose rows all fit `w`.
 fn first_fit(forms: Vec<Vec<CalLine>>, w: u16) -> Vec<CalLine> {
@@ -1085,127 +1064,133 @@ fn first_fit(forms: Vec<Vec<CalLine>>, w: u16) -> Vec<CalLine> {
         .unwrap_or_default()
 }
 
-/// The parts of the page of the design image, top to bottom, at width `w`: the title row, the
-/// hero, the month grid with its legend, a rule, the four rows of facts, the good hours, Nên and
-/// Kiêng, a rule and the proverb. `week_gap` keeps the blank row between weeks.
-fn page_units(day: &Day, date: Date, w: u16, week_gap: bool, lang: Lang, p: &Palette) -> Vec<Unit> {
-    let unit = |gap: u8, lines: Vec<CalLine>| Unit {
-        gap,
-        lines,
-        opener: false,
+/// The parts of the page of the design image, top to bottom, at width `w`, with the image's
+/// rhythm measured on it (one row is 29.5 px): the title; two blank rows; the hero (the numeral
+/// four rows high); two blank rows; the weekday heading; a blank row; the weeks with a blank row
+/// between two; a blank row; the legend; a blank row; a rule; a blank row; the four facts with a
+/// blank row between two (`Xung tuổi` on two rows); a blank row; the good hours; a blank row;
+/// Nên; a blank row; Kiêng; three blank rows; a rule; a blank row; the proverb. Returns the
+/// parts, how many of them end with the legend (the least page) and the highest rank of the
+/// optional rows.
+fn page_units(day: &Day, date: Date, w: u16, lang: Lang, p: &Palette) -> (Vec<Unit>, usize, u8) {
+    let Some(grid) = month_grid(date, w, lang, p) else {
+        return (Vec::new(), 0, 0);
     };
     let month = i18n::tf(lang, "welcome.cal_month", &[("m", &date.1), ("y", &date.0)]);
     let mut title = CalLine::of(&[(i18n::t(lang, "welcome.calendar"), p.head)]);
     title
         .pad_to(w.saturating_sub(text_width(&month)))
         .push(month, p.dim);
-    let mut units = vec![unit(0, vec![title])];
-    if let Some(hero) = hero(day, date, w, true, lang, p) {
-        units.push(unit(1, hero));
+    let mut units = vec![Unit::new(&[], vec![title])];
+    if let Some(short) = hero(day, date, w, true, false, lang, p) {
+        let mut u = Unit::new(&[BASE, EXTRA], short);
+        u.rich = hero(day, date, w, true, true, lang, p).map(|tall| (EXTRA, tall));
+        units.push(u);
     }
-    let mut grid = month_grid(date, w, week_gap, lang, p);
-    if week_gap {
-        grid.push(CalLine::default());
-    }
-    grid.push(legend(w, lang, p));
-    units.push(unit(2, grid));
+    units.push(Unit::new(&[BASE, EXTRA], vec![grid.head]));
     units.push(Unit {
-        gap: 3,
-        lines: vec![rule_line(w, p)],
-        opener: true,
+        gaps: vec![(BASE, grid.head_gap)],
+        lines: grid.weeks,
+        rich: None,
+        opener: false,
     });
-    let spirit_style = if day.is_hoang_dao() { p.ok } else { p.warn };
-    let spirit = day.spirit.label();
-    let good_mansion = day.mansion.is_auspicious();
-    let star = format!(
-        "{}{}",
-        day.mansion.full_name(),
-        if good_mansion { " (tốt)" } else { " (xấu)" }
-    );
-    let star_style = if good_mansion { p.ok } else { p.warn };
+    units.push(Unit {
+        gaps: vec![(BASE, grid.tail_gap)],
+        lines: vec![legend(w, lang, p)],
+        rich: None,
+        opener: false,
+    });
+    let grid_end = units.len();
+    units.push(Unit::new(&[BASE], vec![rule_line(w, p)]).opener());
     let c = PAGE_COLS;
-    let facts = [
-        pair_forms(
-            ("Tiết", day.solar_term.name(), p.text),
-            Some(("Trực", day.officer.name(), p.text)),
-            None,
-            c,
-            p,
-        ),
-        pair_forms(
-            ("Ngày", &spirit, spirit_style),
-            Some(("Xung tuổi", day.clashing_branch.name(), p.text)),
-            None,
-            c,
-            p,
-        ),
-        pair_forms(("Sao", &star, star_style), None, None, c, p),
-        pair_forms(
-            ("Hỷ thần", day.joy_god.name(), p.text),
-            Some(("Tài thần", day.wealth_god.name(), p.text)),
-            None,
-            c,
-            p,
-        ),
-    ];
-    for (i, forms) in facts.into_iter().enumerate() {
-        let lines = first_fit(forms, w);
-        if !lines.is_empty() {
-            units.push(unit(if i == 0 { 4 } else { 0 }, lines));
+    let mut push = |u: Unit| {
+        if !u.lines.is_empty() {
+            units.push(u);
         }
-    }
-    let good: Vec<&vr_almanac::Hour> = day.auspicious_hours().collect();
-    let pairs: Vec<(String, String)> = good
-        .iter()
-        .map(|h| {
-            (
-                h.can_chi.branch.name().to_string(),
-                format!("{}-{}", h.start, h.end),
-            )
-        })
-        .collect();
+    };
+    let term = pair_forms(
+        ("Tiết", day.solar_term.name(), p.text),
+        Some(("Trực", day.officer.name(), p.text)),
+        c,
+        p,
+    );
+    push(Unit::new(&[BASE], first_fit(term, w)));
+    let (spirit, spirit_style) = spirit(day, p);
+    let spirit_a = ("Ngày", spirit.as_str(), spirit_style);
+    let spirit_b = ("Xung tuổi", day.clashing_branch.name(), p.text);
+    let mut u = Unit::new(
+        &[EXTRA],
+        first_fit(pair_forms(spirit_a, Some(spirit_b), c, p), w),
+    );
+    u.rich = broken_pair(spirit_a, spirit_b, c, p)
+        .filter(|f| f.iter().all(|l| l.width() <= w))
+        .map(|f| (EXTRA, f));
+    push(u);
+    let (star, star_style) = star(day, true, p);
+    let star = pair_forms(("Sao", &star, star_style), None, c, p);
+    push(Unit::new(&[EXTRA], first_fit(star, w)));
+    let gods = pair_forms(
+        ("Hỷ thần", day.joy_god.name(), p.text),
+        Some(("Tài thần", day.wealth_god.name(), p.text)),
+        c,
+        p,
+    );
+    push(Unit::new(&[EXTRA], first_fit(gods, w)));
+    let pairs = good_hours(day);
     let label = ("Giờ tốt", p.dim);
     let boxes = hour_boxes(&pairs, w, p);
     if boxes.is_empty() {
         let names: Vec<String> = pairs.iter().map(|(n, _)| n.clone()).collect();
-        units.push(unit(5, wrap_list(label, &names, " ", w, c, p)));
+        push(Unit::new(&[BASE], wrap_list(label, &names, " ", w, c, p)));
     } else {
-        // The image keeps air between the label and the boxes and between the box rows.
-        units.push(unit(5, vec![CalLine::of(&[label])]));
-        for (i, row) in boxes.into_iter().enumerate() {
-            units.push(unit(if i == 0 { 6 } else { 7 }, vec![row]));
+        // The label leads its boxes: never shown without the first row of them.
+        push(Unit::new(&[BASE], vec![CalLine::of(&[label])]).opener());
+        for row in boxes {
+            push(Unit::new(&[], row));
         }
     }
     let list = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
     let nen = ("Nên", p.head.remove_modifier(Modifier::BOLD));
     let kieng = ("Kiêng", p.pink);
-    units.push(unit(
-        8,
+    push(Unit::new(
+        &[BASE],
         wrap_list(nen, &list(day.good_for()), ", ", w, c, p),
     ));
-    units.push(unit(0, wrap_list(kieng, &list(day.avoid()), ", ", w, c, p)));
+    push(Unit::new(
+        &[EXTRA],
+        wrap_list(kieng, &list(day.avoid()), ", ", w, c, p),
+    ));
     let saying = proverb(day, w, p);
     if !saying.is_empty() {
-        units.push(unit(9, saying));
+        push(Unit::new(&[BASE, EXTRA, EXTRA], vec![rule_line(w, p)]).opener());
+        push(Unit::new(&[BASE], saying));
     }
-    units
+    let top = rank_rows(&mut units);
+    (units, grid_end, top)
 }
 
-/// The rows of the page that fit `rows`, from the units' blank rows kept up to rank `keep`, and
-/// how many parts were shown.
+/// The rows of the page that fit `rows` with the optional rows of rank up to `keep`, and how
+/// many parts were shown.
 fn take_units(units: &[Unit], keep: u8, rows: usize) -> (usize, Vec<CalLine>) {
     let mut out: Vec<CalLine> = Vec::new();
     let mut marks: Vec<(usize, bool)> = Vec::new();
     for u in units {
-        let blank = u.gap != 0 && u.gap <= keep;
-        if out.len() + usize::from(blank) + u.lines.len() > rows {
+        let gaps: Vec<&CalLine> = u
+            .gaps
+            .iter()
+            .filter(|(rank, _)| *rank <= keep)
+            .map(|(_, l)| l)
+            .collect();
+        let lines = match &u.rich {
+            Some((rank, rich)) if *rank <= keep => rich,
+            _ => &u.lines,
+        };
+        if out.len() + gaps.len() + lines.len() > rows {
             break;
         }
         marks.push((out.len(), u.opener));
-        if blank {
-            out.push(CalLine::default());
-        }
-        out.extend(u.lines.iter().cloned());
+        out.extend(gaps.into_iter().cloned());
+        out.extend(lines.iter().cloned());
     }
     while let Some(&(len, true)) = marks.last() {
         out.truncate(len);
@@ -1214,39 +1199,36 @@ fn take_units(units: &[Unit], keep: u8, rows: usize) -> (usize, Vec<CalLine>) {
     (marks.len(), out)
 }
 
-/// The page in `rows` rows: all of it with every blank row when they allow; else the blank rows
-/// go first (the lowest on the page first), then the blank rows between weeks, and the parts
-/// leave from the bottom (proverb first). The grid is kept whole or not at all:
-/// empty when it does not fit.
+/// The page in `rows` rows: all of it with every row of the image's rhythm when they allow.
+/// Else the parts stay and the optional rows leave (the rest of the rhythm first, then the base
+/// blank rows, each from the bottom of the page up); when the parts alone do not fit, they leave
+/// from the bottom (the proverb first). The blank rows between weeks never leave (D183): the
+/// page shows from the title down to the legend with them, or not at all.
 fn page_lines(day: &Day, date: Date, w: u16, rows: usize, lang: Lang, p: &Palette) -> Vec<CalLine> {
-    // The title, the hero and the grid come first: fewer parts than that is no page.
-    const GRID_AT: usize = 3;
-    for week_gap in [true, false] {
-        let units = page_units(day, date, w, week_gap, lang, p);
-        let mut best: Option<(usize, Vec<CalLine>)> = None;
-        for keep in (0..=SECTION_GAPS).rev() {
-            let (n, lines) = take_units(&units, keep, rows);
-            if n >= GRID_AT && best.as_ref().is_none_or(|(b, _)| n > *b) {
-                best = Some((n, lines));
-            }
-        }
-        if let Some((_, lines)) = best {
-            return lines;
+    let (units, grid_end, top) = page_units(day, date, w, lang, p);
+    if units.is_empty() {
+        return Vec::new();
+    }
+    let mut best: Option<(usize, Vec<CalLine>)> = None;
+    for keep in (0..=top).rev() {
+        let (n, lines) = take_units(&units, keep, rows);
+        if n >= grid_end && best.as_ref().is_none_or(|(b, _)| n > *b) {
+            best = Some((n, lines));
         }
     }
-    Vec::new()
+    best.map(|(_, lines)| lines).unwrap_or_default()
 }
 
 /// Rows the page needs at least: the title, the hero, the weekday heading, two rows per week
-/// and the legend, with no blank row.
+/// with a blank row between two weeks, and the legend.
 fn page_rows_needed(date: Date) -> u16 {
-    1 + 3 + 1 + 2 * weeks_in(date) + 1
+    1 + 3 + 1 + 3 * weeks_in(date) - 1 + 1
 }
 
-/// Rows of the whole page of the design image, every blank row included, at width `w`.
+/// Rows of the whole page of the design image, every row of its rhythm included, at width `w`.
 fn page_full_rows(day: &Day, date: Date, w: u16, p: &Palette) -> u16 {
-    let units = page_units(day, date, w, true, Lang::Vi, p);
-    let (_, lines) = take_units(&units, SECTION_GAPS, usize::MAX);
+    let (units, _, top) = page_units(day, date, w, Lang::Vi, p);
+    let (_, lines) = take_units(&units, top, usize::MAX);
     lines.len() as u16
 }
 
@@ -1283,9 +1265,153 @@ pub(super) fn left_bottom(pen: &mut Pen, row: u16, lang: Lang, p: &Palette) -> b
     !lines.is_empty()
 }
 
-/// The narrow form: from `row` down a blank row, the rule, the day's head (the lunar row, or
-/// the hero when rows allow), the week strip and the almanac parts that fit by priority.
-/// Nothing is drawn when not even the head fits.
+/// The parts of the strip in the page's order, each in the first layout that fits `w`: the
+/// day's head (the hero with `hero_head`, else its one-row form; empty when it does not fit),
+/// then the month and year, the week, the legend when the week shows a moon mark, the facts,
+/// the good hours (the label with the first row of boxes, then each further row), Nên, Kiêng
+/// and the proverb under a rule. Parts that fit no layout of `w` are left out.
+fn strip_parts(
+    day: &Day,
+    date: Date,
+    w: u16,
+    cell: u16,
+    hero_head: bool,
+    lang: Lang,
+    p: &Palette,
+) -> Vec<Vec<CalLine>> {
+    let head = if hero_head {
+        hero(day, date, w, false, false, lang, p).unwrap_or_default()
+    } else {
+        // The one-row head, the longest of its forms that fits: the hero's three rows in a line.
+        [(true, true), (true, false), (false, false)]
+            .into_iter()
+            .map(|(with_weekday, with_day)| {
+                let mut line = CalLine::default();
+                if with_weekday {
+                    line.push(
+                        format!("{} ", weekday_title(day.weekday)),
+                        p.text.add_modifier(Modifier::BOLD),
+                    );
+                }
+                line.push(solar_text(date), p.dim)
+                    .push(" · ", p.sep)
+                    .push(format!("{} ", i18n::t(lang, "welcome.cal_lunar")), p.dim)
+                    .push(lunar_short(&day.lunar), p.text);
+                if with_day {
+                    line.push(" · ", p.sep)
+                        .push("Ngày ", p.dim)
+                        .push(day.day_can_chi.to_string(), p.text);
+                }
+                line
+            })
+            .find(|l| l.width() <= w)
+            .into_iter()
+            .collect()
+    };
+    let (mc, yc) = (day.month_can_chi.to_string(), day.year_can_chi.to_string());
+    let c = STRIP_COLS;
+    let mut rest: Vec<Vec<CalLine>> = vec![first_fit(
+        vec![
+            vec![CalLine::of(&[
+                ("Tháng ", p.dim),
+                (&mc, p.text),
+                (" · ", p.sep),
+                ("Năm ", p.dim),
+                (&yc, p.text),
+            ])],
+            vec![CalLine::of(&[("Tháng ", p.dim), (&mc, p.text)])],
+        ],
+        w,
+    )];
+    if cell > 0 {
+        rest.push(week_rows(date, cell, lang, p));
+        if week_has_moon(date) {
+            rest.push(vec![legend(w, lang, p)]);
+        }
+    }
+    rest.push(first_fit(
+        pair_forms(
+            ("Tiết", day.solar_term.name(), p.text),
+            Some(("Trực", day.officer.name(), p.text)),
+            c,
+            p,
+        ),
+        w,
+    ));
+    let (spirit, spirit_style) = spirit(day, p);
+    rest.push(first_fit(
+        pair_forms(
+            ("Ngày", &spirit, spirit_style),
+            Some(("Xung tuổi", day.clashing_branch.name(), p.text)),
+            c,
+            p,
+        ),
+        w,
+    ));
+    let (full_star, star_style) = star(day, true, p);
+    let (short_star, _) = star(day, false, p);
+    let mut stars = pair_forms(("Sao", &full_star, star_style), None, c, p);
+    stars.push(vec![CalLine::of(&[
+        ("Sao ", p.dim),
+        (&short_star, star_style),
+    ])]);
+    rest.push(first_fit(stars, w));
+    rest.push(first_fit(
+        pair_forms(
+            ("Hỷ thần", day.joy_god.name(), p.text),
+            Some(("Tài thần", day.wealth_god.name(), p.text)),
+            c,
+            p,
+        ),
+        w,
+    ));
+    let pairs = good_hours(day);
+    let label = ("Giờ tốt", p.dim);
+    let boxes = hour_boxes(&pairs, w, p);
+    if boxes.is_empty() {
+        let names: Vec<String> = pairs.iter().map(|(n, _)| n.clone()).collect();
+        let spans: Vec<String> = pairs.iter().map(|(n, s)| format!("{n} {s}")).collect();
+        rest.push(first_fit(
+            vec![
+                wrap_list(label, &spans, ", ", w, c, p),
+                wrap_list(label, &names, " ", w, c, p),
+            ],
+            w,
+        ));
+    } else {
+        for (i, row) in boxes.into_iter().enumerate() {
+            let mut part = if i == 0 {
+                vec![CalLine::of(&[label])]
+            } else {
+                Vec::new()
+            };
+            part.extend(row);
+            rest.push(part);
+        }
+    }
+    let list = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let nen = ("Nên", p.head.remove_modifier(Modifier::BOLD));
+    let kieng = ("Kiêng", p.pink);
+    rest.push(wrap_list(nen, &list(day.good_for()), ", ", w, c, p));
+    rest.push(wrap_list(kieng, &list(day.avoid()), ", ", w, c, p));
+    let saying = proverb(day, w, p);
+    if !saying.is_empty() {
+        let mut part = vec![rule_line(w, p)];
+        part.extend(saying);
+        rest.push(part);
+    }
+    let mut parts = vec![head];
+    parts.extend(
+        rest.into_iter()
+            .filter(|f| !f.is_empty() && f.iter().all(|l| l.width() <= w)),
+    );
+    parts
+}
+
+/// The narrow form: from `row` down a blank row, the title with the month, then the parts of
+/// `strip_parts` in the page's order; the first part that does not fit the rows left and every
+/// part under it leave (D183: from the bottom, never reordered). The hero heads it when every
+/// part fits under it, else the one-row head. Nothing is drawn when not even the head fits.
 pub(super) fn strip(pen: &mut Pen, row: u16, lang: Lang, p: &Palette) {
     let rule = row + 1;
     let rows = usize::from(pen.rows().saturating_sub(rule + 1));
@@ -1305,14 +1431,28 @@ pub(super) fn strip(pen: &mut Pen, row: u16, lang: Lang, p: &Palette) {
         28..=34 => 4,
         _ => 0,
     };
-    let items = card_items(&day, date, pen.width, cell, lang, p);
-    let chosen = fit(&items, rows);
-    if chosen[0].is_none() {
+    let tall = strip_parts(&day, date, pen.width, cell, true, lang, p);
+    let whole = |parts: &[Vec<CalLine>]| {
+        !parts[0].is_empty() && parts.iter().map(Vec::len).sum::<usize>() <= rows
+    };
+    let parts = if whole(&tall) {
+        tall
+    } else {
+        strip_parts(&day, date, pen.width, cell, false, lang, p)
+    };
+    if parts[0].is_empty() || parts[0].len() > rows {
         return;
+    }
+    let mut lines: Vec<CalLine> = Vec::new();
+    for part in &parts {
+        if lines.len() + part.len() > rows {
+            break;
+        }
+        lines.extend(part.iter().cloned());
     }
     let month = i18n::tf(lang, "welcome.cal_month", &[("m", &date.1), ("y", &date.0)]);
     header(pen, rule, title, Some(&month), p);
-    for (i, line) in chosen_lines(items, chosen).iter().enumerate() {
+    for (i, line) in lines.iter().enumerate() {
         cal_line(pen, rule + 1 + i as u16, line);
     }
 }
@@ -1360,6 +1500,13 @@ mod tests {
             MOON_NEW_FALLBACK,
             MOON_FULL_FALLBACK,
             "│",
+            // The edges of the hour boxes and the today block.
+            "▗",
+            "▖",
+            "▝",
+            "▘",
+            "▄",
+            "▀",
         ] {
             assert_eq!(render_width(g), 1, "{g}");
             #[cfg(feature = "window")]
@@ -1448,39 +1595,121 @@ mod tests {
     }
 
     #[test]
+    fn tall_numbers_are_four_rows_of_block_glyphs_one_cell_between_digits() {
+        assert_eq!(
+            tall_number(1),
+            ["▄██ ", " ██ ", " ██ ", "▄██▄"].map(String::from)
+        );
+        for d in 0..=31 {
+            let rows = tall_number(d);
+            let w = text_width(&rows[0]);
+            assert_eq!(w, if d < 10 { 4 } else { 9 }, "{d}");
+            for r in &rows {
+                assert_eq!(text_width(r), w, "{d}");
+                assert!(r.chars().all(|c| " ▀▄█".contains(c)), "{d}: {r}");
+            }
+            assert!(rows[0].trim() != "" && rows[3].trim() != "", "{d}");
+        }
+        let all: Vec<[String; 4]> = (0..10).map(tall_digit).collect();
+        for i in 0..10 {
+            for j in i + 1..10 {
+                assert_ne!(all[i], all[j], "{i} and {j}");
+            }
+        }
+    }
+
+    #[test]
     fn the_hero_puts_numeral_dates_and_can_chi_where_the_design_has_them() {
         let p = palette();
         let day = Almanac::for_date(2026, 12, 1);
-        let rows = hero(&day, (2026, 12, 1), 54, true, Lang::Vi, &p).unwrap();
-        let t: Vec<String> = rows.iter().map(text).collect();
-        assert!(t[0].starts_with("▄█       Thứ Ba"), "{t:?}");
-        assert!(t[1].contains("Dương lịch 01/12/2026"), "{t:?}");
-        assert!(t[2].contains("Âm lịch 23/10"), "{t:?}");
-        for (r, (label, value)) in [
+        let can_chi = [
             ("Ngày", day.day_can_chi.to_string()),
             ("Tháng", day.month_can_chi.to_string()),
             ("Năm", day.year_can_chi.to_string()),
-        ]
-        .iter()
-        .enumerate()
-        {
+        ];
+        // The short form: three rows, one text line on each.
+        let rows = hero(&day, (2026, 12, 1), 54, true, false, Lang::Vi, &p).unwrap();
+        let t: Vec<String> = rows.iter().map(text).collect();
+        assert_eq!(t.len(), 3);
+        assert!(t[0].starts_with("▄█       Thứ Ba"), "{t:?}");
+        assert!(t[1].contains("Dương lịch 01/12/2026"), "{t:?}");
+        assert!(t[2].contains("Âm lịch 23/10"), "{t:?}");
+        for (r, (label, value)) in can_chi.iter().enumerate() {
             let col = t[r].chars().skip(37).collect::<String>();
             assert!(col.starts_with("│ "), "{t:?}");
-            assert_eq!(col.chars().skip(2).collect::<String>().trim_end(), {
+            assert_eq!(
+                col.chars().skip(2).collect::<String>().trim_end(),
                 format!("{label:<7}{value}")
-            });
-            assert!(rows[r].width() <= 54);
+            );
         }
         // The longest can chi value ends at the card's edge, as in the image.
         assert_eq!(rows[2].width(), 54);
         assert_eq!(style_at(&rows[0], 1).fg, p.pink.fg);
         assert!(style_at(&rows[0], 1).add_modifier.contains(Modifier::BOLD));
+        // The image's form: the numeral four rows high, the weekday on its top row, the dates
+        // on its two lowest rows; the bar runs along all four rows, the can chi beside the text.
+        let tall = hero(&day, (2026, 12, 1), 54, true, true, Lang::Vi, &p).unwrap();
+        let t: Vec<String> = tall.iter().map(text).collect();
+        assert_eq!(t.len(), 4, "{t:?}");
+        assert!(t[0].starts_with("▄██      Thứ Ba"), "{t:?}");
+        assert!(!t[1].contains("Dương") && !t[1].contains("Âm"), "{t:?}");
+        assert!(t[2].contains("Dương lịch 01/12/2026"), "{t:?}");
+        assert!(t[3].starts_with("▄██▄     Âm lịch 23/10"), "{t:?}");
+        for (r, line) in t.iter().enumerate() {
+            assert_eq!(line.chars().nth(37), Some('│'), "row {r}: {t:?}");
+        }
+        for (r, (label, value)) in [0, 2, 3].into_iter().zip(&can_chi) {
+            let col: String = t[r].chars().skip(39).collect();
+            assert_eq!(col.trim_end(), format!("{label:<7}{value}"), "{t:?}");
+        }
+        assert_eq!(t[1].chars().skip(38).collect::<String>().trim(), "");
         // Without the column (a narrow strip) the day's can chi joins the lunar date.
-        let narrow = hero(&day, (2026, 12, 1), 36, false, Lang::Vi, &p).unwrap();
+        let narrow = hero(&day, (2026, 12, 1), 36, false, false, Lang::Vi, &p).unwrap();
         assert!(text(&narrow[2]).contains(&format!("Âm lịch 23/10 · Ngày {}", day.day_can_chi)));
         assert!(!narrow.iter().any(|l| text(l).contains('│')));
         // Too narrow for even the dates: no hero.
-        assert!(hero(&day, (2026, 12, 1), 20, false, Lang::Vi, &p).is_none());
+        assert!(hero(&day, (2026, 12, 1), 20, false, false, Lang::Vi, &p).is_none());
+    }
+
+    /// The x of each cell of `l` drawn in `style`'s background.
+    fn filled(l: &CalLine, bg: Option<ratatui::style::Color>) -> Vec<u16> {
+        (0..l.width())
+            .filter(|&x| style_at(l, x).bg == bg)
+            .collect()
+    }
+
+    #[test]
+    fn the_grid_columns_step_eight_cells_and_the_today_block_is_one_width() {
+        let p = palette();
+        // At the page's 54 cells: labels at 2, 10, .., 50, a margin of two cells on each side.
+        let grid = month_grid((2026, 12, 1), 54, Lang::Vi, &p).unwrap();
+        let head = text(&grid.head);
+        let xs: Vec<usize> = ["T2", "T3", "T4", "T5", "T6", "T7", "CN"]
+            .iter()
+            .map(|l| head.find(l).unwrap())
+            .collect();
+        assert_eq!(xs, [2, 10, 18, 26, 34, 42, 50], "{head:?}");
+        assert_eq!(head.trim_end().len(), 52);
+        // Today on each weekday of a week (Mon 7 .. Sun 13 Dec): a block of six cells at the
+        // column's start, the number centred on the label.
+        for (col, d) in (7..=13).enumerate() {
+            let g = month_grid((2026, 12, d), 54, Lang::Vi, &p).unwrap();
+            // Week 2 of December: rows 3 and 4 of the weeks (week 1, a gap, then week 2).
+            for row in [&g.weeks[3], &g.weeks[4]] {
+                let cells = filled(row, p.today.bg);
+                let x = 8 * col as u16;
+                assert_eq!(cells, (x..x + 6).collect::<Vec<_>>(), "{d} Dec");
+            }
+            let solar = text(&g.weeks[3]);
+            let at = solar.chars().take(8 * col + 6).collect::<String>();
+            assert!(at.trim_end().ends_with(&d.to_string()), "{solar:?}");
+        }
+        // A grid narrower than the page steps seven cells, centred in its width.
+        let narrow = month_grid((2026, 12, 1), 50, Lang::Vi, &p).unwrap();
+        let head = text(&narrow.head);
+        assert_eq!(head.find("T3").unwrap() - head.find("T2").unwrap(), 7);
+        assert_eq!(head.find("T2").unwrap(), 1 + 2);
+        assert!(month_grid((2026, 12, 1), 47, Lang::Vi, &p).is_none());
     }
 
     #[test]
@@ -1488,77 +1717,83 @@ mod tests {
         let p = palette();
         let date = (2026, 12, 1);
         let lunar = lunar_of_month(2026, 12);
-        // Two rows per week and a blank row between weeks and under the heading.
-        let grid = month_grid(date, 54, true, Lang::Vi, &p);
-        assert_eq!(grid.len(), 1 + 1 + 5 * 2 + 4);
-        assert_eq!(month_grid(date, 54, false, Lang::Vi, &p).len(), 1 + 5 * 2);
-        let head = text(&grid[0]);
+        let grid = month_grid(date, 54, Lang::Vi, &p).unwrap();
+        // Two rows per week and a blank row between two weeks.
+        assert_eq!(grid.weeks.len(), 5 * 2 + 4);
         assert_eq!(
-            head.split_whitespace().collect::<Vec<_>>(),
+            text(&grid.head).split_whitespace().collect::<Vec<_>>(),
             ["T2", "T3", "T4", "T5", "T6", "T7", "CN"]
         );
         // T2..T7 muted, CN pink, none bold.
-        assert_eq!(style_at(&grid[0], 10).fg, p.dim.fg);
-        assert_eq!(style_at(&grid[0], head.find("CN").unwrap() as u16), p.pink);
-        // Today (1 Dec, a Tuesday): a block of the button fill over both rows of column T3,
-        // dark bold text on it: the solar day over the lunar day.
-        for x in 7..14 {
-            assert_eq!(style_at(&grid[2], x), p.button, "solar {x}");
-            assert_eq!(style_at(&grid[3], x), p.button, "lunar {x}");
+        assert_eq!(style_at(&grid.head, 2).fg, p.dim.fg);
+        assert_eq!(style_at(&grid.head, 50), p.pink);
+        // Today (1 Dec, a Tuesday): the pink block over both rows of column T3 (cells 8..14),
+        // the solar day over the lunar day; its edges reach into the blank rows around it: `▄`
+        // in the row under the heading, `▀` in the row under the week.
+        for x in 8..14 {
+            assert_eq!(style_at(&grid.weeks[0], x), p.today, "solar {x}");
+            assert_eq!(style_at(&grid.weeks[1], x), p.today, "lunar {x}");
         }
-        assert_eq!(text(&grid[2])[7..14].trim(), "1");
+        assert_eq!(text(&grid.weeks[0])[8..14].trim(), "1");
         assert_eq!(
-            text(&grid[3])[7..14].trim(),
+            text(&grid.weeks[1])[8..14].trim(),
             lunar[0].unwrap().0.to_string()
         );
-        // The block stops at its column: the next cell is not filled.
-        assert_ne!(style_at(&grid[2], 14).bg, p.button.bg);
+        assert_ne!(style_at(&grid.weeks[0], 14).bg, p.today.bg);
+        assert_eq!(text(&grid.head_gap).trim(), "▄▄▄▄▄▄");
+        assert_eq!(text(&grid.head_gap).find('▄'), Some(8));
+        assert_eq!(style_at(&grid.head_gap, 8).fg, p.today.bg);
+        assert_eq!(style_at(&grid.head_gap, 8).bg, None);
+        assert_eq!(text(&grid.weeks[2]).trim(), "▀▀▀▀▀▀");
+        assert_eq!(text(&grid.weeks[2]).chars().position(|c| c == '▀'), Some(8));
+        assert!(grid.weeks[5].left.is_empty() && grid.tail_gap.left.is_empty());
+        // Today in the last week: the edge goes under it, into the row over the legend.
+        let last = month_grid((2026, 12, 31), 54, Lang::Vi, &p).unwrap();
+        assert_eq!(text(&last.tail_gap).trim(), "▀▀▀▀▀▀");
+        assert_eq!(text(&last.weeks[11]).trim(), "▄▄▄▄▄▄");
+        assert!(last.head_gap.left.is_empty());
         // Another day: bright solar number, muted lunar number under it.
-        let two = text(&grid[2]).find('2').unwrap() as u16;
-        assert_eq!(style_at(&grid[2], two).fg, p.text.fg);
-        assert_eq!(style_at(&grid[3], two).fg, p.dim.fg);
+        let two = text(&grid.weeks[0]).find('2').unwrap() as u16;
+        assert_eq!(style_at(&grid.weeks[0], two).fg, p.text.fg);
+        assert_eq!(style_at(&grid.weeks[1], two).fg, p.dim.fg);
         // Sunday's numbers are pink: 6 Dec.
-        assert_eq!(style_at(&grid[2], 49), p.pink);
+        assert_eq!(style_at(&grid.weeks[0], 51), p.pink);
         // The new moon (9 Dec, lunar 1/11) and the full moon (23 Dec, lunar 15) in the accent.
-        let new = text(&grid[6]);
+        let new = text(&grid.weeks[4]);
         assert!(new.contains("●1/11"), "{new:?}");
         let at = new.chars().position(|c| c == '●').unwrap() as u16;
-        assert_eq!(style_at(&grid[6], at), p.accent);
-        assert_eq!(style_at(&grid[6], at + 1).fg, p.dim.fg);
+        assert_eq!(style_at(&grid.weeks[4], at), p.accent);
+        assert_eq!(style_at(&grid.weeks[4], at + 1).fg, p.dim.fg);
         assert!(
-            style_at(&grid[6], at + 1)
+            style_at(&grid.weeks[4], at + 1)
                 .add_modifier
                 .contains(Modifier::BOLD)
         );
-        let full = text(&grid[12]);
+        let full = text(&grid.weeks[10]);
         assert!(full.contains("○15"), "{full:?}");
         let at = full.chars().position(|c| c == '○').unwrap() as u16;
-        assert_eq!(style_at(&grid[12], at), p.accent);
-        // The seven columns fill the grid's width: the last day of a week reaches the edge.
-        assert!(grid.iter().all(|l| l.width() <= 54));
-        // A column of six cells holds no block: no grid.
-        assert!(month_grid(date, 41, true, Lang::Vi, &p).is_empty());
+        assert_eq!(style_at(&grid.weeks[10], at), p.accent);
+        assert!(grid.weeks.iter().all(|l| l.width() <= 54));
     }
 
     #[test]
-    fn the_week_strip_shows_the_lunar_row_when_tall() {
+    fn the_week_strip_has_the_lunar_row_and_leaves_other_months_empty() {
         let p = palette();
-        let rows = week_rows((2026, 12, 1), 5, true, Lang::Vi, &p);
+        let rows = week_rows((2026, 12, 1), 5, Lang::Vi, &p);
         assert_eq!(rows.len(), 3);
-        // Monday 30 Nov (another month, dim), then today in the chip.
+        // Monday 30 Nov belongs to another month: empty, as on the page; today in the block.
         assert!(
-            text(&rows[1]).starts_with(" 30    1"),
+            text(&rows[1]).starts_with("       1    2"),
             "{:?}",
             text(&rows[1])
         );
-        assert_eq!(style_at(&rows[1], 1), p.dim);
-        assert_eq!(style_at(&rows[1], 7), p.button);
-        assert_eq!(style_at(&rows[2], 7), p.button);
-        assert_eq!(week_rows((2026, 12, 1), 5, false, Lang::Vi, &p).len(), 2);
+        assert!(!text(&rows[1]).contains("30"));
+        assert_eq!(style_at(&rows[1], 7), p.today);
+        assert_eq!(style_at(&rows[2], 7), p.today);
     }
 
     #[test]
-    fn good_hours_are_boxes_on_their_own_fill_name_left_hours_right() {
+    fn good_hours_are_boxes_two_rows_of_fill_a_row_of_air_between_box_rows() {
         let p = palette();
         let hours: Vec<(String, String)> = [
             ("Tý", "23-1"),
@@ -1576,22 +1811,40 @@ mod tests {
         let surface = p.surface.bg;
         assert!(surface.is_some());
         for r in &rows {
-            // Three boxes of 18, 17 and 17 cells with one cell of air between: 54 in all.
-            assert_eq!(r.width(), 54);
-            for x in (0..18).chain(19..36).chain(37..54) {
-                assert_eq!(style_at(r, x).bg, surface, "{x} in {:?}", text(r));
+            assert_eq!(r.len(), 3, "a row of boxes is three lines");
+            let (top, mid, bottom) = (text(&r[0]), text(&r[1]), text(&r[2]));
+            // Three boxes of 17 cells, one cell of air between them, the spare cell at the right.
+            for x0 in [0usize, 18, 36] {
+                let t: String = top.chars().skip(x0).take(17).collect();
+                let b: String = bottom.chars().skip(x0).take(17).collect();
+                assert_eq!(t, format!("▗{}▖", "▄".repeat(15)), "{top:?}");
+                assert_eq!(b, format!("▝{}▘", "▀".repeat(15)), "{bottom:?}");
+                for x in x0 as u16..x0 as u16 + 17 {
+                    assert_eq!(style_at(&r[1], x).bg, surface, "{x} in {mid:?}");
+                    assert_eq!(style_at(&r[0], x).fg, surface, "{x} in {top:?}");
+                    assert_eq!(style_at(&r[0], x).bg, None);
+                    assert_eq!(style_at(&r[2], x).fg, surface, "{x} in {bottom:?}");
+                }
             }
-            assert_eq!(style_at(r, 18).bg, None);
-            assert_eq!(style_at(r, 36).bg, None);
+            for x in [17, 35] {
+                assert_eq!(style_at(&r[1], x).bg, None);
+                assert_eq!(top.chars().nth(x as usize), Some(' '));
+            }
+            assert_eq!(r[1].width(), 53);
         }
-        assert!(text(&rows[0]).starts_with(" Tý"), "{:?}", text(&rows[0]));
-        assert!(text(&rows[0]).contains("23-1 "), "{:?}", text(&rows[0]));
-        // The name in the text colour, the hours muted.
-        assert_eq!(style_at(&rows[0], 1).fg, p.text.fg);
-        assert_eq!(style_at(&rows[0], 14).fg, p.dim.fg);
+        // Two rows of fill per box (the half blocks and the text row) and a row of air between
+        // the rows of boxes (the free halves of `▀` and `▄`): never merged.
+        assert!(text(&rows[0][2]).starts_with('▝') && text(&rows[1][0]).starts_with('▗'));
+        assert!(
+            text(&rows[0][1]).starts_with(" Tý"),
+            "{:?}",
+            text(&rows[0][1])
+        );
+        assert!(text(&rows[0][1]).contains("23-1 "));
+        assert_eq!(style_at(&rows[0][1], 1).fg, p.text.fg);
+        assert_eq!(style_at(&rows[0][1], 13).fg, p.dim.fg);
         // Narrower: two to a row.
         assert_eq!(hour_boxes(&hours, 36, &p).len(), 3);
-        // Too narrow for a box: none.
         assert!(hour_boxes(&hours, 20, &p).is_empty());
     }
 
@@ -1600,15 +1853,13 @@ mod tests {
         let p = palette();
         let a = Almanac::for_date(2026, 12, 1);
         let rows = proverb(&a, 54, &p);
-        assert!(text(&rows[0]).chars().all(|c| c == '─'));
-        let quote: String = rows[1..].iter().map(text).collect::<Vec<_>>().join(" ");
+        let quote: String = rows.iter().map(text).collect::<Vec<_>>().join(" ");
         assert_eq!(quote, format!("“{}”", a.saying));
         assert!(
-            style_at(&rows[1], 0)
+            style_at(&rows[0], 0)
                 .add_modifier
                 .contains(Modifier::ITALIC)
         );
-        // The same date always gives the same saying; the next day the almanac's next one.
         assert_eq!(Almanac::for_date(2026, 12, 1).saying, a.saying);
         let days: std::collections::HashSet<&str> = (1..=10)
             .map(|d| Almanac::for_date(2026, 12, d).saying)
@@ -1617,7 +1868,7 @@ mod tests {
     }
 
     #[test]
-    fn the_page_has_the_images_order_and_drops_blank_rows_then_parts_from_the_bottom() {
+    fn the_page_keeps_the_week_gaps_and_drops_its_rhythm_then_parts_from_the_bottom() {
         let p = palette();
         let date = (2026, 12, 1);
         let day = Almanac::for_date(2026, 12, 1);
@@ -1627,54 +1878,70 @@ mod tests {
                 .map(text)
                 .collect()
         };
-        // The whole image: 44 rows with every blank row.
-        assert_eq!(page_full_rows(&day, date, 54, &p), 44);
-        let all = lines_for(44);
-        assert_eq!(all.len(), 44);
-        let at = |needle: &str| all.iter().position(|l| l.contains(needle)).unwrap();
-        assert!(all[0].starts_with("CALENDAR") && all[0].ends_with("Tháng 12 · 2026"));
-        assert!(all[1].trim().is_empty());
-        assert!(all[2].contains("Thứ Ba"));
+        let blanks = |l: &[String]| {
+            l.iter()
+                .filter(|r| r.chars().all(|c| " ▄▀".contains(c)))
+                .count()
+        };
+        let has = |l: &[String], needle: &str| l.iter().any(|r| r.contains(needle));
+        // The whole image: 57 rows.
+        assert_eq!(page_full_rows(&day, date, 54, &p), 57);
+        let all = lines_for(57);
+        assert_eq!(all.len(), 57);
+        // Every part, no optional row: 37 rows, the only blank rows the four between weeks.
+        let parts = lines_for(37);
+        assert_eq!(parts.len(), 37, "{parts:#?}");
+        assert!(has(&parts, "“"), "{parts:#?}");
+        assert_eq!(blanks(&parts), 4, "{parts:#?}");
+        // One row more: the highest blank row of the base rhythm (under the title) comes back.
+        let more = lines_for(38);
+        assert!(
+            more[1].trim().is_empty() && more[2].contains("Thứ Ba"),
+            "{more:#?}"
+        );
+        // One row less than every part: the proverb leaves (with its rule), the rest stays and a
+        // freed row goes back to the rhythm.
+        let less = lines_for(36);
+        assert!(!has(&less, "“") && has(&less, "Kiêng"), "{less:#?}");
+        assert!(!less.last().unwrap().starts_with('─'), "{less:#?}");
+        // The order parts leave in is the page's, from the bottom: at each height the shown
+        // parts are a prefix of the whole page's.
         let order = [
-            at("Thứ Ba"),
-            at("T2"),
-            at("trăng non"),
-            at("Tiết"),
-            at("Xung tuổi"),
-            at("Sao "),
-            at("Hỷ thần"),
-            at("Giờ tốt"),
-            at("Nên"),
-            at("Kiêng"),
-            at("“"),
+            "CALENDAR",
+            "Thứ Ba",
+            "T2",
+            "trăng non",
+            "Tiết",
+            "Xung",
+            "Sao ",
+            "Hỷ thần",
+            "Giờ tốt",
+            "11-13",
+            "Nên",
+            "Kiêng",
+            "“",
         ];
-        assert!(order.windows(2).all(|w| w[0] < w[1]), "{order:?}\n{all:#?}");
-        // The blank row between two weeks, and none above the first.
-        let solar: Vec<usize> = (0..all.len())
-            .filter(|&i| all[i].contains(" 7 ") || all[i].contains(" 14 "))
-            .collect();
-        assert!(
-            solar.len() >= 2 && all[solar[0] + 2].trim().is_empty(),
-            "{all:#?}"
-        );
-        // One row less: the blank row over the last rule goes first, nothing leaves.
-        let less = lines_for(43);
-        assert!(less.iter().any(|l| l.contains('“')), "{less:#?}");
-        assert_eq!(less.iter().filter(|l| l.trim().is_empty()).count(), 14);
-        // 24 rows (120x40 under the START block): the blank rows between sections are gone, the
-        // weeks keep theirs, and the parts leave from the bottom.
-        let mid = lines_for(24);
-        assert_eq!(mid.len(), 24, "{mid:#?}");
-        assert!(mid.iter().any(|l| l.contains("Tiết")), "{mid:#?}");
-        assert!(
-            !mid.iter().any(|l| l.contains('“') || l.contains("Kiêng")),
-            "{mid:#?}"
-        );
-        // The least: no blank row at all, the grid whole.
+        for rows in 20..=57 {
+            let l = lines_for(rows);
+            let shown: Vec<bool> = order.iter().map(|n| has(&l, n)).collect();
+            let k = shown.iter().take_while(|s| **s).count();
+            assert!(shown[k..].iter().all(|s| !s), "{rows}: {shown:?}\n{l:#?}");
+            // The weeks keep their blank rows at every height (D183).
+            let first = l.iter().position(|r| r.contains(" 7 ")).unwrap();
+            assert!(
+                l[first - 1].chars().all(|c| " ▄▀".contains(c)),
+                "{rows}\n{l:#?}"
+            );
+            assert!(
+                l[first + 2].chars().all(|c| " ▄▀".contains(c)),
+                "{rows}\n{l:#?}"
+            );
+        }
+        // The least: title, hero, heading, the weeks with their blank rows, the legend.
         let least = lines_for(usize::from(page_rows_needed(date)));
-        assert_eq!(least.len(), 16, "{least:#?}");
-        assert!(least[15].contains("trăng non"), "{least:#?}");
-        // Less than that: no page.
-        assert!(lines_for(usize::from(page_rows_needed(date)) - 1).is_empty());
+        assert_eq!(least.len(), 20, "{least:#?}");
+        assert!(least[19].contains("trăng non"), "{least:#?}");
+        // Less than that: no page (the weeks are never pressed together).
+        assert!(lines_for(19).is_empty());
     }
 }

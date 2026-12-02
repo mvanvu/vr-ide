@@ -6,21 +6,20 @@ CALENDAR             Tháng 12 · 2026
 aaaaaaaa             bbbbb bb b bbbb
 Thứ Ba 01/12/2026 · Âm lịch 23/10   
 ccc cc bbbbbbbbbb d bb bbbb eeeee   
+Tháng Kỷ Hợi · Năm Bính Ngọ         
+bbbbb ee eee d bbb eeee eee         
  T2   T3   T4   T5   T6   T7   CN   
  bb   bb   bb   bb   bb   bb   ff   
- 30    1    2    3    4    5    6   
- bb  ggg    e    e    e    e    f   
+       1    2    3    4    5    6   
+     ggg    e    e    e    e    f   
+      23   24   25   26   27   28   
+     ggg   bb   bb   bb   bb   bb   
 Tiết Tiểu tuyết · Trực Khai         
 bbbb eeee eeeee d bbbb eeee         
-Chu Tước Hắc Đạo · Xung tuổi Mão    
-hhh hhhh hhh hhh d bbbb bbbb eee    
-Giờ tốt  Tý Dần Mão Ngọ Mùi Dậu     
-bbb bbb  ee eee eee eee eee eee     
 a = fg Blue bg Reset BOLD
 b = fg Indexed(243) bg Reset NONE
 c = fg Reset bg Reset BOLD
 d = fg Gray bg Reset NONE
 e = fg Reset bg Reset NONE
-f = fg Blue bg Reset NONE
-g = fg White bg Blue BOLD
-h = fg Indexed(130) bg Reset NONE
+f = fg Red bg Reset NONE
+g = fg White bg Red BOLD

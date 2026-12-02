@@ -137,8 +137,11 @@ struct Palette {
     warn: Style,
     crit: Style,
     button: Style,
-    /// The card's hot pink (today block, Sunday, big numeral, Kiêng): the selected button's fill as a text colour.
+    /// The card's hot pink (Sunday, CN, big numeral, Kiêng) as a text colour: never the header's
+    /// colour, as in the image.
     pink: Style,
+    /// The today block: the button's text on the card's pink.
+    today: Style,
     /// The card's purple accent (moon marks, legend marks, the proverb).
     accent: Style,
     /// Fill of the card's hour boxes: the popup surface, a step above the screen.
@@ -168,6 +171,14 @@ fn fg_only(s: Style) -> Style {
 impl Palette {
     fn new(t: &Theme) -> Palette {
         let bold = Modifier::BOLD;
+        // The image's pink differs from its cyan header (and Nên): the selected button's fill,
+        // unless the theme fills that button with the header's colour (dark, light); then the
+        // error colour.
+        let pink = t
+            .button_selected
+            .bg
+            .filter(|&c| Some(c) != t.info.fg)
+            .or(t.error.fg);
         Palette {
             name: fg_only(t.tab_active).add_modifier(bold),
             text: fg_only(t.text),
@@ -183,10 +194,13 @@ impl Palette {
             warn: fg_only(t.warning),
             crit: fg_only(t.error),
             button: t.button_selected.add_modifier(bold),
-            pink: t
-                .button_selected
-                .bg
-                .map_or(fg_only(t.error), |c| Style::default().fg(c)),
+            pink: pink.map_or(fg_only(t.error), |c| Style::default().fg(c)),
+            today: Style {
+                fg: t.button_selected.fg,
+                bg: pink,
+                ..Style::default()
+            }
+            .add_modifier(bold),
             accent: fg_only(t.syntax(Capture::VariableBuiltin)),
             surface: Style {
                 bg: t.popup.bg,
@@ -567,6 +581,34 @@ fn key_rows(pen: &mut Pen, row: u16, hints: &[Hint], p: &Palette) {
     }
 }
 
+/// Where the second column of the hints starts when they go two to a row (row by row in display
+/// order, keys aligned); `None` when two do not fit `width`.
+fn paired_keys_x(hints: &[Hint], width: u16) -> Option<u16> {
+    let kw = hints.iter().map(|h| text_width(&h.key)).max().unwrap_or(0);
+    let col = |odd: usize| {
+        hints
+            .iter()
+            .skip(odd)
+            .step_by(2)
+            .map(|h| kw + 2 + text_width(h.title))
+            .max()
+            .unwrap_or(0)
+    };
+    let x = col(0) + 3;
+    (x + col(1) <= width).then_some(x)
+}
+
+/// The hints two to a row, the second column at `x`; returns the rows used.
+fn key_rows_paired(pen: &mut Pen, row: u16, hints: &[Hint], x: u16, p: &Palette) -> u16 {
+    let kw = hints.iter().map(|h| text_width(&h.key)).max().unwrap_or(0);
+    for (i, h) in hints.iter().enumerate() {
+        let (r, hx) = (row + (i / 2) as u16, if i % 2 == 0 { 0 } else { x });
+        pen.put(hx, r, &h.key, p.head);
+        pen.put(hx + kw + 2, r, h.title, p.text);
+    }
+    hints.len().div_ceil(2) as u16
+}
+
 fn name_line(pen: &mut Pen, row: u16, p: &Palette) {
     let x = pen.put(0, row, "vr-ide", p.name);
     pen.put(x, row, concat!(" v", env!("CARGO_PKG_VERSION")), p.dim);
@@ -939,11 +981,25 @@ fn left_column(
         hits.extend(buttons);
         start += rows;
     }
-    key_rows(pen, start, &keys, p);
-    row = start + n + 1;
+    // D183: when the whole card does not fit under the START block, its hints go two to a row
+    // (every key stays, the AI button keeps its row) so the card shows as far down as it can;
+    // not when the card cannot show under them either (the strip goes right instead).
+    let (least, whole) = calendar::page_reserve(pen.width, p);
+    let rows = pen.rows();
+    let paired =
+        (least > 0 && rows < start + n + 1 + whole && rows >= start + n.div_ceil(2) + 1 + least)
+            .then(|| paired_keys_x(&keys, pen.width))
+            .flatten();
+    let key_n = match paired {
+        Some(x) => key_rows_paired(pen, start, &keys, x, p),
+        None => {
+            key_rows(pen, start, &keys, p);
+            n
+        }
+    };
+    row = start + key_n + 1;
     let workspaces = other_workspaces(app);
     let recent = app.recent.len();
-    let rows = pen.rows();
     // Where the lists end for the given caps: (recent shown, workspaces shown, end row). Rows
     // the workspaces block needs (rule, one entry, blank) stay free of the recent files.
     let place = |rcap: usize, wcap: usize| {
@@ -968,7 +1024,6 @@ fn left_column(
     // workspace (the numbers shown are its numbers); ctrl+p and ctrl+o reach every file.
     // D177: the page has priority over the recent files. The lists stay only when the whole page
     // still fits under them; else the recent files give way, as long as the page then fits at all.
-    let (least, whole) = calendar::page_reserve(pen.width, p);
     let fits = |end: u16, need: u16| rows.saturating_sub(end) >= need;
     let (shown_r, shown_w, end) = if least == 0 {
         place(cap, cap)
