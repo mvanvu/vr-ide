@@ -399,6 +399,16 @@ impl ToolEnv {
         d.view(&key);
     }
 
+    /// The override baseline of leader session `session`, as recorded (tests only).
+    #[cfg(test)]
+    pub(crate) fn override_baseline(&self, session: usize) -> Option<OverrideKeys> {
+        lock(&self.monitor.0)
+            .grants
+            .get(&leader_key(session))?
+            .overrides_at_start
+            .clone()
+    }
+
     /// The leader session `key` ended: its checkpoint count and baseline go with it.
     pub(super) fn end_leader_view(&self, key: &str) {
         lock(&self.monitor.0).grants.remove(key);
