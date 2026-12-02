@@ -3508,3 +3508,297 @@ Commit 7b0cf3b, engine: cargo tests (no browser; TUI rendered via TestBackend).
 | Hostile hand-edited session: no crash/leak | PASS (scratch test) |
 | BASE-50 no project-tree edits by QC | PASS (scratch copy only) |
 | Regression filter run | PASS 254/0 |
+
+## GATE1 (a68c8b2)
+All evidence ran on worktree `.claude/worktrees/batch` at a68c8b2 (BASE-46). Logs: `$TEAM_WS/qa-artifacts/gate1/` (fmt.log, build.log, rel_*.log, rg_results.txt, full.log, clippy.log, snap-new-created.txt).
+
+| Step | Command | Result | Time |
+|---|---|---|---|
+| 1 fmt | cargo fmt --all --check | FAIL, 51 hunks in 8 files (see below) | 4s |
+| 2 build | cargo build --workspace --all-targets | PASS | 3m45s |
+| 3 related | see below | many reds | ~35min incl. hangs |
+| 4 full | cargo test --workspace --no-fail-fast -- --skip <4 hung remote_guard tests> | 4476 passed, 57 failed | 10m52s |
+| 5 clippy | cargo clippy --workspace --all-targets -- -D warnings | FAIL, 1 error | 1m13s |
+
+### fmt files (not fixed)
+monitor_tab.rs (3), orch/runtime/monitor.rs (2), orch/runtime/monitor_tests.rs (5), orch/watchdog.rs (2), place_audit_tests.rs (1), remote_lifecycle_tests.rs (27), tests/remote_guard.rs (11), vr-term/tests/pty.rs (1) - all under crates/vr-ide/src (or tests/), plus crates/vr-term/tests/pty.rs.
+
+### clippy
+crates/vr-ide/tests/remote_guard.rs:2876:40 clippy::type_complexity ("very complex type used"). Compilation of that test target stopped; other targets not linted past it (build failed, waiting for other jobs) - re-run after the fix.
+
+### remote_guard hangs (real, not investigated, to the fix round)
+- `session_saves` (remote_guard_session_saves_the_server_folder_in_remote) alone: PASS 8s - NOT the hang (watchdog suspect was wrong).
+- Whole-binary run hung at remote_guard_mixed_window_sweep (>17 min, stopped); mixed_window_sweep alone under timeout 300: TIMEOUT (rc=124).
+- Second run (mixed sweep skipped) stalled at remote_guard_home_overlap_sweep (stopped).
+- Per-test loop (timeout 120 each, rg_results.txt): TIMEOUT = remote_guard_home_overlap_sweep, remote_guard_mixed_window_sweep, remote_guard_sweep_every_registered_command, remote_guard_sweep_every_slash_command. FAIL = remote_guard_spawn_cwd_per_place (tests/remote_guard.rs:3019: "terminal.new ... the other SSH place's content on screen: ... OTHER-PLACE"; failed again in full run -> real). Other 19 PASS.
+- These 4 tests are skipped in the full run, so their result is "hung/unknown".
+
+### Step 3 related sets (each run once; failures repeated in the full run = real, not flaky)
+- remote_guard: see above. lib place_audit: 21/22, FAIL place_audit_every_audited_line_is_marked (place_audit_tests.rs:751: remote/forget.rs:281,295 std::fs calls without marker). real.
+- lib remote_lifecycle: 25/27, FAIL enter_on_an_ended_login_tab_opens_the_place_login_again (remote_lifecycle_tests.rs:1044 "the place's login: " empty) and retry_on_a_closed_link_connects_again_into_the_same_place (remote_connect_wiring_tests.rs:71 "timed out waiting for the picker"). real (failed in both runs).
+- lib forget: 5 FAIL in remote_forget_tests (e.g. remote_forget_tests.rs:545 "index out of bounds: the len is 0 but the index is 0", :328, :599). real.
+- lib monitor_approve 16/16 PASS (quit-stops flake did not show); claude_screen 8/8 PASS; roots 61/61 PASS; run_log 8/8 PASS.
+- lib team_cmds: 2 FAIL ai_team_cmds_tests (473, 415): "ai-dev-team: update failed (state folder /tmp/.tmpXXXX/.state is writable by group or others)" - tempdir mode 0775 on this machine (umask), environment/test-assumption; likely env.
+- lib orch_monitor: 4 FAIL, snapshot diffs + hostile_text test (orch_monitor_tests.rs:386) - see snapshots.
+- vr-remote forget_uninstall: 4 FAIL in ssh/scripts.rs:557/:577: `left: (Some(42), false) right: (Some(47), true)` / `(Some(48), false)` - exit code 42 from the script instead of 47/48 (D213 rforget.helper_in_use area). real (failed twice).
+- vr-config 45+32+8 PASS; hook_roots 9/9 PASS.
+
+### Step 4 full workspace: 57 failures (4476 passed)
+1. Snapshots (expected reds, .snap.new): render_slash_mode, render_terminal_panel_right, render_palette_terminal_commands_80x24, render_empty_project, ai_view_tests (ai_account_screens, ai_hidden_notify, ai_panel_sessions, ai_picker, ai_picker_folder_step, ai_scroll_bar_snapshots, ai_tab_menu_lists_usage_and_accounts, ai_tab_menu_removes_an_account, ai_usage_label_sizes), orch_agent (snapshots_both_themes_and_sizes, hostile_stream_text...), orch_board snapshots, orch_monitor x4. 19 `.snap.new` files created; list in snap-new-created.txt (all dark_120x40 or 80x24 variants); deleted afterwards. Not compared against W1b-merge/snap-new.txt one by one.
+2. e2e needing a built helper (21 tests): e2e_drop_* (10), e2e_install_* (9... all), e2e_sshd_login_install_kill_of_the_master_and_relogin: "no built helper at dist/server/x86_64-unknown-linux-musl/vr-server; run scripts/build-server.sh first" - environment (helper not built), not a defect; D197 e2e_drop watcher bug could not be exercised. `run-heavy` reported a leaked `ssh-agent -s` it stopped (COST-39); the machine also holds ~400 old ssh-agent processes from earlier days (not mine, untouched).
+3. vr-server tests/drop.rs:510 drop_fakes_end_when_their_test_process_is_killed: "the child test never got ready: Err(Timeout)" (not rerun alone).
+4. i18n_tests::every_english_entry_is_used and every_key_a_call_site_names_has_an_english_entry: ai/monitor_tab.rs:689 "the key is not a string literal". real.
+5. place_audit, remote_lifecycle x2, remote_forget x5, team_cmds x2, forget_uninstall script x4, remote_guard_spawn_cwd_per_place: as in step 3.
+Not seen red: remote_ai_tests, remote_file_link_prompt_in_vietnamese, cleanup procscan, recovery panics, monitor_approve/FL13/FL14 races.
+
+Tree check: `git status --short` clean after deleting my 19 .snap.new files.
+
+QC_FAIL: 57 test failures + 4 hangs + fmt (8 files) + 1 clippy error. Grouped: (1) 4 remote_guard sweep tests hang (home_overlap_sweep, mixed_window_sweep, sweep_every_registered_command, sweep_every_slash_command); (2) remote_guard_spawn_cwd_per_place fails; (3) forget_uninstall_script x4 exit 42 vs 47/48; (4) remote_forget_tests x5; (5) remote_lifecycle x2; (6) place_audit unmarked fs in remote/forget.rs:281,295; (7) i18n x2 non-literal key monitor_tab.rs:689; (8) team_cmds x2 (env, tmp perms); (9) snapshot reds ~29 tests (expected); (10) 21 e2e blocked by missing built helper (env); (11) vr-server drop.rs:510 timeout; (12) clippy type_complexity remote_guard.rs:2876; (13) cargo fmt 51 hunks.
+
+## GATE1b (9610bb7)
+All evidence ran on worktree `.claude/worktrees/batch` at 9610bb7 (BASE-46), one heavy command at a time. Logs: `$TEAM_WS/qa-artifacts/gate1b/`.
+
+| Step | Command | Result | Time |
+|---|---|---|---|
+| 1 | cargo fmt --all --check | PASS (GATE1: 51 hunks) | 4s |
+| 2 | cargo build --workspace --all-targets | PASS (GATE1: pass) | 1m15s |
+| 3 | scripts/build-server.sh | PASS, x86_64 + aarch64 musl vr-server in dist/ ("compiled table" complaint did not occur) | 1s |
+| 4 | cargo test -p vr-ide --test remote_guard -- --test-threads=1 | 25 passed, 0 failed (GATE1: 4 hangs + 1 fail) | 13m02s (test time 727s) |
+| 5 | cargo test --workspace --no-fail-fast -- --skip remote_guard_ | 4516 passed, 0 failed, 27 ignored (GATE1: 4476 / 57 failed) | 6m46s |
+| 6 | cargo clippy --workspace --all-targets -- -D warnings | PASS (GATE1: 1 error) | 42s |
+
+No failures, so no reruns; none of the known flakes appeared. 21 e2e (helper present now), drop.rs:510, i18n, place_audit, forget/lifecycle/team_cmds/orch_monitor and snapshots are all green. Tree check: `git status --short` clean in the worktree, no `.snap.new` files.
+
+Rule check GATE1b: COST-38 pass (one gate), COST-21 pass (no probing), COST-23 pass (background runs, no polling), USER-20 pass (one heavy command at a time), BASE-46 pass (commit 9610bb7).
+
+QC_PASS
+
+## WALK1 (9610bb7)
+Build: binary from team/batch 9610bb7 (`qa-artifacts/gate1/target/debug/vr-ide`, not rebuilt, no cargo). Driven with `--tui` in a 120x40 pty (harness `qa-artifacts/walk1/h.py`, own VT screen model, screen text saved after each step), HOME/XDG dirs under `qa-artifacts/walk1/home`, project `walk1/proj`. The installed vr-ide was not touched.
+
+| Step | Result | What was done | Evidence (qa-artifacts/walk1/) |
+|---|---|---|---|
+| 1 LOCAL delete (trash) | pass | ctrl+e, cursor on `del_me.txt`, `delete` key: dialog "Delete: Move del_me.txt to the trash? [Move to Trash] [Cancel]" (Cancel default), file still on disk; Left + Enter: file gone from tree and `proj/`, present in `home/.local/share/Trash/files/del_me.txt` with `Trash/info/del_me.txt.trashinfo` (Path= original, DeletionDate). Restore (mv back per Path=) gave the file back with content `alpha`. | step1_a_before.txt, step1_b_prompt.txt, step1_c_after.txt, step1_d_trash.txt |
+| 2 LOCAL move prompt | pass | F1, "Explorer: Move", Enter on `move_me.txt`: prompt "Move: Folder to move move_me.txt into (relative to the project folder)", typed `sub`, Enter: `proj/sub/move_me.txt` exists, `proj/move_me.txt` gone, tree shows it under sub. | step2_a_before.txt, step2_b_palette.txt, step2_c_prompt.txt, step2_d_after.txt |
+| 3 LOCAL AI start in mixed window | pass | Real user-level sshd on 127.0.0.1:22987 (host key, key login, ssh shim in PATH, `SetEnv HOME` to a walk folder; real home not written), connected with ctrl+f1 `walk` + server folder `walk1/sshd/home/srvproj`: window shows `proj` (LOCAL) and `SSH: walk / srvproj` sections, status bar shows the local path (LOCAL active). AI tool `claude` in the walk settings.toml is a script that logs pwd and SSH_CONNECTION. Started with `ctrl+f12` + Enter and again with palette `/ai claude`: both ran locally, pwd = `walk1/proj`, `SSH_CONNECTION=<unset>`, tab "1 claude", status `AI claude . .../proj`, no server tab or notice; `fakeai.log` lines show `ssh=none`. | step3_a_hostlist.txt .. step3_e_explorer.txt, step3_f_ctrlf12.txt, step3_g_enter.txt, step3_h_cmd.txt, step3_i_ai_cmd.txt |
+
+Observations (not failures of the three steps):
+- After the connect, with LOCAL `proj` (parent repo `/home/rainy/DEV/vr-ide`) in the window, the notice "git: cannot watch /home/rainy/DEV/vr-ide/.git: ... is not inside an open remote folder; branch and marks refresh after edits only" appears and stays through the AI start (step3_d_opened.txt, step3_g_enter.txt). A LOCAL folder's own parent-repo watch seems to be checked against the SSH place. Minor; worth a look in the leader's next fix round (a possible watch-routing slip in the mixed window), no data effect seen.
+- Two `vr-server --stdio` helpers stayed alive (parent systemd) after the walk's vr-ide processes were closed by the pty hang-up and sshd was stopped; probably the helper's reconnect grace. Both were stopped by pid.
+- The server folder picker's `~` listing showed the real home folder's names (read only; the sshd `SetEnv HOME` only moved the helper install and shell). Nothing was written there (`~/.vr-ide-server` absent).
+
+Rule check WALK1
+| Rule | Result | Evidence |
+|---|---|---|
+| BASE-46 evidence names the commit | pass | every runtime check ran on the 9610bb7 binary (heading, build line) |
+| BASE-30 clean up test data | pass | sshd, its keys, host key, helper and server folder removed (`evidence-cleanup/cleanup.txt`, before: helper dir present, after: `sshd` gone); the trashed file restored; my sshd and both orphan helpers stopped (0 left by pid check); walk `home`/`proj` remain as evidence only |
+| S13a step 1 LOCAL delete to trash | pass | above |
+| S13a step 2 LOCAL move prompt | pass | above |
+| S13a step 3 LOCAL AI start keys, mixed | pass | above (live, real sshd) |
+
+QC_PASS WALK1
+
+## GATE2 (4e29df7)
+All evidence ran on worktree `.claude/worktrees/batch` at 4e29df7 (BASE-46), one heavy command at a time via run-heavy.sh, CARGO_PROFILE_DEV_DEBUG=0. Logs: `$TEAM_WS/qa-artifacts/gate2/` (s1..s8 .log).
+
+| Step | Command | Result | Time |
+|---|---|---|---|
+| 1 | cargo fmt --all --check | PASS | 4s |
+| 2 | cargo build --workspace --all-targets | PASS, 0 warnings | 1m02s |
+| 3 | scripts/build-server.sh | PASS (x86_64 + aarch64 musl; no "compiled table" complaint) | 44s |
+| 4 | cargo test -p vr-ide --test remote_guard -- --test-threads=1 | 25 passed, 0 failed | 12m19s (test time 733s) |
+| 5 | cargo test --workspace --no-fail-fast -- --skip remote_guard_ | 4524 passed, 24 failed, 28 ignored (all 24 in the vr-ide lib binary: 3014 passed) | 5m58s |
+| 6 | snapshot collection | 23 .snap.new collected (see below); tree cleaned | - |
+| 7 | cargo test --release -p vr-ide --test cleanup_latency -- --ignored --nocapture | FAIL (no latency numbers, see below) | 6m25s incl. release build |
+| 8 | cargo clippy --workspace --all-targets -- -D warnings | FAIL, 1 error | 30s |
+
+### Failures
+1. REAL (deterministic; rerun alone gave the same): `commands::cleanup::tests::cleanup_view_plan_line_shows_tool_text_safely` at cleanup_tests.rs:1077: `left: 3, right: 2`, "the crafted item and the api target". The test filter `starts_with("view: confirmed ")` also matches the summary line `view: confirmed run: 2 item(s), 2470654771 bytes listed`, so 3 lines match, not 2 (test filter vs the log's new "confirmed run:" line; the crafted text itself is logged escaped on one line). Not a snapshot issue.
+2. 23 snapshot tests (listed in step 6). Rerun not needed for flake: diffs are deterministic.
+3. REAL, step 7 (rerun once, same): `typing_latency_during_a_scan_and_a_busy_child_stays_within_the_gate` panics at tests/cleanup_latency.rs:374 "the typed keys did not reach the buffer: the test does not exercise the editor" at the idle run, before any measurement. So there are NO p50/p95/max numbers, no walk batches. Likely cause (not root-caused, COST-21): the harness app now starts on a screen where keys do not reach the editor (the welcome screen changed by DC6's Disk Cleanup button, or the Typist's focus path). DC7 AC-C4 is unverified.
+4. REAL, step 8: clippy `needless_borrows_for_generic_args` at crates/vr-ide/src/place_tests.rs:218:69: `&crate::workspace::test_local(&root.join("a.txt"))` -> `root.join("a.txt")` (S13c test code). Only this one error (lib test target).
+
+### Snapshot diffs (step 6)
+Collected: step 5 already wrote the `.snap.new` files (insta default) at this commit; I copied all 23 to `$TEAM_WS/qa-artifacts/gate2/snap-new/<relative path>` (find ... -name '*.snap.new' to list), then deleted them from the tree. `git status --short` is empty.
+Expected DC6 cleanup_view (4 of the 8 reported; the 80x24 variants did not diff or are not written separately): in `crates/vr-ide/src/commands/snapshots/`: cleanup_view_{confirm,empty,list,running}_120x40.snap.new. Diffs: header "up to 7.2 GiB", age "12 d old" on rows, empty state hides "Clean selected" and the selected count, running row shows a done mark. The 5th failing cleanup test is the plan_line test (failure 1), not a snapshot. Note: 80x24 cleanup_view snapshots did not fail, so check they exist and are current.
+UNEXPECTED outside DC6's cleanup_view (19), all one cause: the welcome/empty-project screen now has a "Disk Cleanup" line at row 9 (DC6's welcome button) in the middle column; the old snapshots lack it. Probably intended by DC6 but these snapshots were not regenerated:
+- src/snapshots/: slash_tests__render_slash_error_120x40, terminal_right_tests__render_terminal_panel_right_120x40, terminal_tests__render_terminal_panel_120x40
+- src/ui/snapshots/: ui__tests__render_empty_project_80x24
+- src/ui/tests/snapshots/: ai_view_tests__{ai_account_add, ai_hidden_notify, ai_panel, ai_picker, ai_picker_folder_step, ai_scroll_bar, ai_tab_menu, ai_tab_menu_remove, ai_usage}_120x40; orch_agent_tests__{orch_agent_dark, orch_agent_hostile_dark}_120x40; orch_board_tests__orch_board_dark_120x40; orch_monitor_tests__{finding_detail_dark, list_dark, safety_detail_dark}_120x40
+Failing tests for these: slash_tests::render_slash_mode, terminal_right_tests::render_terminal_panel_right, terminal_tests::render_terminal_panel, ai_view_tests::{ai_account_screens, ai_hidden_notify, ai_panel_sessions, ai_picker, ai_picker_folder_step, ai_scroll_bar_snapshots, ai_tab_menu_lists_usage_and_accounts, ai_tab_menu_removes_an_account, ai_usage_label_sizes}, orch_agent_tests::{orch_agent_hostile_stream_text_never_reaches_the_terminal, orch_agent_snapshots_both_themes_and_sizes}, orch_board_tests::orch_board_snapshots_both_themes_and_sizes, orch_monitor_tests::{snapshots_the_gate_and_finding_details, snapshots_the_list_in_both_themes_and_sizes, snapshots_the_safety_proposal_detail_in_both_themes_and_sizes}, ui::tests::render_empty_project. (Only the first diff line per file was inspected; confirm the rest of each diff is only that line before accepting.)
+
+### First-run tests (all passed unless listed above)
+DC6 cleanup_view_* (all pass except 5 above), welcome_disk_cleanup_button_shows_beside_the_disk_and_a_click_opens_the_view ok; age tests: docker rows_carry_the_age_docker_reports, the_age_filter_follows_the_setting, projects a_listed_target_carries_its_age, the_age_of_node_modules_follows..., tools walked_caches_carry_their_age_and_cargo_gc_has_none, two_folders_that_share_their_first_200_chars... ok; BUG-W1 remote_git_parent_repo_above_the_server_folder_gives_no_watch_warning ok (+2 label tests); S13c place_workspace_file_past_the_guard_is_not_local_on_an_ssh_place ok, distinct_folders_keeps_the_first_of_overlapping_server_folders ok; Q1 quit tests ok (20 listed names, incl. remote_file_quit_save_all_*, ssh_tests::ac_s6_sec_s17_quit..., a_quit_window_keeps_the_lock...); place_audit_* all ok (MARKED counts consistent). Known flakes monitor_approve_quit, procscan_*, recovery deferred_panics/worker_panic all passed; no flake appeared.
+
+### Step 7 machine state (no latency result, for completeness)
+Before 02:12:30: loadavg 1.13 1.50 1.27; PSI io some avg10 0.01, cpu some avg10 0.00. After 02:18:55: loadavg 3.97 2.99 2.05 (the release build); io some avg10 0.14, cpu some avg10 0.14. No during-run samples (background polling is guarded by BASE-14). Files: s7.psi, s7.log, s7rerun.log.
+
+Rule check GATE2: COST-38 pass (one gate; failures reported, no extra gate runs), COST-21 pass (one rerun each, no root-causing), COST-23 pass (long runs in background, no polling), USER-20 pass (one heavy command at a time), BASE-46 pass (commit 4e29df7). Tree clean at end.
+
+QC_FAIL: 4 — (1) cleanup_view_plan_line_shows_tool_text_safely counts 3 plan lines, not 2 (test filter matches the "confirmed run:" summary line); (2) 19 non-cleanup snapshots stale after DC6's welcome "Disk Cleanup" line, plus the 4 expected cleanup_view snapshots to regenerate; (3) cleanup_latency fails at the idle run (typed keys do not reach the buffer), DC7 AC-C4 numbers missing; (4) clippy needless_borrows_for_generic_args at place_tests.rs:218.
+
+## GATE2b (7fcfb4d)
+Worktree /home/rainy/DEV/vr-ide/.claude/worktrees/batch, commit 7fcfb4d, tree clean at end. Artifacts: $TEAM_WS/qa-artifacts/gate2b/ (logs, snap-new/, snap-new-step3/).
+
+| # | Step | Result | Duration |
+|---|------|--------|----------|
+| 1 | cargo fmt --all --check | pass | <1 min |
+| 2 | cargo build --workspace --all-targets | pass | 17 s |
+| 3 | cargo test --workspace --no-fail-fast -- --skip remote_guard_ | FAIL: 12 failed (vr-ide lib: 3026 passed, 12 failed, 15 ignored); all other targets ok | 347 s |
+| 3b | cargo test -p vr-ide --test remote_guard -- --test-threads=1 | pass 25/25 | 731 s |
+| 4 | snapshot sweep (INSTA_UPDATE=new INSTA_FORCE_PASS=1, --lib) | 3038 passed; 12 .snap.new collected, tree cleaned | 115 s |
+| 5 | cleanup_latency --release --ignored | FAIL, no numbers (rerun once, same) | 248 s incl. 4 min release build |
+| 6 | cargo clippy --workspace --all-targets -D warnings | pass | 28 s |
+
+### Step 3 failures (12, all deterministic: rerun of ai_picker and orch_board_tests alone failed again; real, not flaky)
+Four expected: cleanup_view_snapshots_{confirm_dialog, empty_state, list_and_a_blocked_row, running_progress} (the *_80x24 snapshots).
+Eight NOT expected (finding): ai_view_tests::{ai_hidden_notify, ai_picker, ai_scroll_bar_snapshots}, orch_agent_tests::{orch_agent_snapshots_both_themes_and_sizes, orch_agent_hostile_stream_text_never_reaches_the_terminal}, orch_board_tests::orch_board_snapshots_both_themes_and_sizes, orch_monitor_tests::{..._list_in_both_themes_and_sizes, ..._safety_proposal_detail_in_both_themes_and_sizes}. Cause: the welcome screen now shows a "  Disk Cleanup" line at row 10 (under "ctrl+p  Go to file") that the stored snapshots lack. GFX-A accepted other snapshots but these light/80x24/second-step ones were missed (insta stops at the first failing size, so they were hidden before).
+
+### Collected snapshots (step 4; step-3 set is byte-identical), first changed lines (old -> new)
+- commands/snapshots/..cleanup_view_confirm_80x24: line 3 "4 selected · 7.2 GiB" -> "4 selected · up to 7.2 GiB"; line 23 footer rule changed.
+- ..cleanup_view_empty_80x24: line 3 "0 selected · 0 B" -> header with no selection counter; line 24 buttons row changed.
+- ..cleanup_view_list_80x24: line 3 "2 selected · 6.3 GiB" -> "2 selected · up to 6.3 GiB"; line 12 (redis:6.2 row) changed.
+- ..cleanup_view_running_80x24: line 3 "freed so far 4.0 GiB" -> "freed so far up to 4.0 GiB" (throttled text truncated further); line 6 changed.
+- ui/tests/snapshots/..ai_view_tests__ai_hidden_notify_80x24, ai_picker_second_120x40, ai_scroll_bar_back_120x40, orch_agent_hostile_light_120x40, orch_agent_light_120x40, orch_board_light_120x40, orch_monitor_list_light_120x40, orch_monitor_safety_detail_light_120x40: each, line 10 only: blank cell after "ctrl+p  Go to file │" -> "  Disk Cleanup".
+The four cleanup diffs are new-wording/format changes from DC6/DC7 and need a reviewed accept; the eight UI diffs are a single added welcome line (looks intended, needs review accept).
+
+### Step 5 (AC-C4)
+Both runs panic at tests/cleanup_latency.rs:377 in the idle run: "the typed keys did not reach the buffer: the test does not exercise the editor" (assert that the screen contains "xxxxxxxx"). GFX-B's edit-mode fix (enter_edit_mode, edit_mode assert passes) is not enough. No idle/unpaced/throttled p50/p95/max, flow or batches exist; AC-C4 remains unverified. Not root-caused (COST-21).
+Machine: loadavg 2.19 1.58 1.49 before -> 3.45 2.37 1.79 after (included the release build). PSI before (run start of step 1): io some avg10 0.00, cpu some avg10 0.06; after: io some avg10 0.00 avg300 0.25, cpu some avg10 0.20 avg300 0.29.
+
+Rule check GATE2b: COST-38 pass (one gate pass, one rerun per failure), COST-21 pass (no root-causing), COST-23 pass (long runs in background, no polling), USER-20 pass (one heavy command at a time), BASE-46 pass (commit 7fcfb4d).
+
+QC_FAIL: 2 — (1) eight non-cleanup snapshots stale after the welcome "Disk Cleanup" line (list above; plus the four expected cleanup_view_*_80x24 to accept); (2) cleanup_latency still fails at the idle run (typed keys do not reach the buffer, tests/cleanup_latency.rs:377), AC-C4 numbers missing.
+
+## GATE2c (ccf4fa6)
+Worktree /home/rainy/DEV/vr-ide/.claude/worktrees/batch, commit ccf4fa6. Artifacts: $TEAM_WS/qa-artifacts/gate2c/.
+| Step | Result | Evidence |
+|---|---|---|
+| 1 fmt --check | pass | fmt.log |
+| 2 build --workspace --all-targets | pass | build.log |
+| 3 workspace test (skip remote_guard_) | pass: 4549 passed, 0 failed, 28 ignored | test.log |
+| 3 snapshots | only cleanup_view_running_80x24 changed (title row "2/3 · freed so far up to 4.0 GiB · throttled: system busy"), as expected; copy in snap-new/, removed from tree | snap-new/ |
+| 4 remote_guard | pass: 25 passed, 730.5 s | guard.log |
+| 5 cleanup_latency (AC-C4) | FAIL (twice, same) | latency.log, latency2.log |
+| 6 clippy -D warnings | pass | clippy.log |
+AC-C4 run 1: idle p50 2.211/p95 2.907/max 4.786 ms; unpaced p50 0.783/p95 0.849/max 1.401 ms, batches 11013 (9611 during keys), flow None; throttled p50 2.954/p95 4.168/max 5.885 ms, batches 1477 (1 during keys), flow Some(PausedInput). Panic at cleanup_latency.rs:447: "unpaced: the busy child was not ended by Stop (leak): Ok(Exited(101))". Stderr "error: Unrecognized option: 'parent'" x2: the busy child exits 101 by itself (looks like a re-invoked libtest binary rejecting an arg), so the latency numbers passed but the leak assertion fails. Pressure before/after: io some avg10 0.00/0.00, cpu some avg10 0.18/0.20; loadavg 0.44 0.76 1.10 / 3.24 2.10 1.54 (pressure.txt).
+Rule check: COST-38 pass, COST-21 pass (one rerun), COST-23 pass, USER-20 pass (one heavy command at a time), BASE-46 pass (ccf4fa6).
+Verdict: QC_FAIL
+
+## M12 QC (ccf4fa6)
+Build: debug binary of the gate, `qa-artifacts/gate1/target/debug/vr-ide` (team/batch ccf4fa6), not rebuilt; own HOME/XDG under `qa-artifacts/M12qc/home`; scratch bare plugin repo `M12qc/plugin.git` (clone of an ai-dev-team copy with `scripts/check-plugin.py`), work clone `M12qc/work`, scratch project `M12qc/proj`; `claude` is a fake script (`fakeai.sh`, logs argv, then `cat`); a scratch sshd on 127.0.0.1:2299 for step 10 (stopped, its vr-server stopped). No real account touched, no cargo, no installed vr-ide. TUI driven in my own pty (`lib.py`, `h.py`), text capture only (colours not captured). Evidence: `M12qc/ev/`.
+Seeding: no real model, so no live scan. Findings and proposals of steps 3-7 were seeded into the scratch `monitor.json` (`seed.py`, `seed2.py`, `seed3.py`, valid content hashes and blob oids); everything after that (view, dialogs, check, apply, store writes) is the real binary.
+
+| Step | What I did | Evidence | Result |
+|---|---|---|---|
+| 1 on/off, view, restart | palette `Team: Monitor On/Off`, `Team: Show Monitor`, restart, toggle again | ev/s1_01 (notice "Monitor on: it scans while the team works"), s1_02 (`Monitor on · no scan yet`, `Nothing yet: findings and proposals appear h…`), s1_03 (still on after restart), s1_04/s1_05 ("Monitor off", header `Monitor off`), monitor.json on true/false | pass. "A running scan stops, digest folder gone": not verified live (no scan could run) |
+| 2 scan after leads, header `scan <t> → <due>` | needs a real team run + model | - | not verified live (real model, native orchestration) |
+| 3 run-fix / ack / unacked | view of seeded rows: F-2 `open`, F-4 (effect push) `for you`, F-1 detail quotes `Evidence L1` | ev/s3_00, list_now | partly: states and quote shown pass; leader `monitor_status`/`monitor_ack` and `unacked!` not verified live (leader needs a model) |
+| 4 proposal notice and detail | seeded waiting proposal; detail shows diff, "Destination: ai-dev-team repository (D1)", evidence, safety line | ev/s3_01, s11_* | detail pass; the "proposal P-n is waiting" notice (produced by the draft stage) not verified live |
+| 5 D1 approve | `a`: "Monitor: checking P-1 on ai-dev-team repository (D1)…", dialog "Approve proposal P-1?" with destination, `agents/qc.md blob 18c0041a78af`, content hash, default focus Cancel; Left,Left,Enter | ev/s5_00, s5_01; `git -C plugin.git log` has `6358a2f Add QC note 1` (1 file); monitor.json P-1 `merged`, mr `team-rules/2` commit 6358a2f; later team start pinned snap `6358a2f…` | pass. Negative gate: P-3 with a dangling `references/` link -> `gate-failed`, gate tail "references/nonexistent-qc.md does not exist", nothing pushed, notice "the ai-dev-team check failed on proposal P-3; nothing was pushed" (ev/s5neg_final). Negative dirty clone: notice "work clone ... has local changes; proposal P-5 stays waiting until it is clean" (ev/s5dirty_final). Note: first attempt without git identity in the scratch HOME refused with "user.name is not set", proposal stayed waiting (correct refusal). Not verified: the exact "landed on <branch> ..." notice text (transient, state and commit verified), leader's `landed:` line |
+| 6 D2 override | `d` on P-5 switches destination (shows "checking P-5 on user-level override (D2)", detail "Destination: user-level override (D2)"); `a`, dialog with buttons Approve / Use repository (D1) / Cancel; approve | ev/s6_1, s6_4; state `override`; `team/overrides.md` OVR-1, `overrides.idx` hash 7a2b…, `team/proposals/…-P-5.md`; Overrides section row `OVR-1 active` (ev/s6_7); new team leader argv `--append-system-prompt "User-approved team rules (vr-ide overrides)… ## OVR-1 …"` and `VR_TEAM_OVERRIDES` set (fakeai.args); hand-edited overrides.md -> row `— left out dropped: hash not in index` (ev/s6_7 rerun); `x` + Remove -> row gone, `overrides.md` has no OVR-1 | pass. D2 without a running team: notice "no team run is pinned yet; the override destination needs the run's ai-dev-team snapshot" (ev/s6_final) |
+| 7 reject | `r`, reason "not needed by QC", Enter | ev/s7_1, monitor.json P-2 `rejected`, reject_reason stored | pass; "next draft digest lists it": not verified live (digest removed after scan) |
+| 8 code proposal | `a` on code proposal P-4 with no board | ev/s5neg_final: "Monitor: proposal P-4 changes code; vr-ide adds it as a task only on the board of a team this vr-ide runs on the ai-dev-team work clone …"; list row `code (becomes a task)` | refusal branch pass; task row + `monitor-code-<n>.md` on a board of a team on the work clone: not verified live (needs native orchestration) |
+| 9 worker denials (Write, Bash, credentials Read; init tools) | needs a monitor stage = `claude -p` with a model | - | not verified live (real model; no scan could be started). Static source only: developer notes cite worker.rs deny list |
+| 10 SSH place refusal | real `remote.connect` to scratch sshd (helper uploaded, place opened), then the three palette commands | ev/s10_2..4: each shows "The team monitor is not available in an SSH workspace yet", no view drawn; local monitor.json `on` unchanged (true) | pass |
+| 11 screens, `--tui` | list, proposal detail and approve dialog at 120x40 and 80x24, theme dark and light | ev/s11_{dark,light}_{120x40,80x24}_{list,detail,dialog}.txt (12 files) | layout pass: nothing overflows, dialog fits at 80x24, hint line and header readable (header `2 waiting · 6P · 4F`). Colour and contrast not judged (text capture only), window (GUI) not run (no display driver) |
+| 12 away | palette `away` -> "No matching commands"; `Hang Up` -> only `AI: Hang Up (ai-dev-team)` (`ai.team_hangs_up`) | ev/s12_away, s12_Hang_Up | no `ai.away` pass (D203). "Only types the plugin command": with the fake claude the command answered "claude's input line is not on screen" (ev/s12_hangup_typed); typing not verified live |
+
+### Rule check M12 (qc part)
+| Rule | Result | Evidence |
+|---|---|---|
+| AC-M1 on/off, local only, persisted | pass | step 1, step 10 (toggle refused in SSH place) |
+| AC-M2..M4 scan, leads, cadence | not-tested | needs a model and a team run |
+| AC-M5 worker tools / denials | not-tested | step 9 |
+| AC-M6 finding states | pass (display) / not-tested (ack, unacked!) | steps 3 |
+| AC-M7 proposal caps, diff view | pass (view, seeded) | steps 4, 5 |
+| AC-M8 Monitor view, states, hints | pass | steps 1, 3-7, 11 |
+| AC-M9 approve in memory, dialog, default Cancel, hash/blobs shown | pass | step 5 |
+| AC-M10 D1 (plugin repository, check, push) | pass | step 5 incl. gate-failed and dirty |
+| AC-M11 code proposal becomes a task | refusal branch pass, task creation not-tested | step 8 |
+| AC-M12 D2 override | pass | step 6 |
+| AC-M13 landed note to leader | not-tested | needs a leader |
+| AC-M14 SSH-place refusal of the three commands | pass | step 10 |
+| AC-M15 restore after restart | pass | step 1 restart, step 5 states persisted across restarts |
+| AC-M16 guard sentence | n-o (plugin side) | - |
+| AC-M17 this walk | partial (steps 1, 5-7, 10-12 pass; 2-4, 8-9 live parts not verified) | table above |
+| worker denials | not-tested | step 9 |
+| D203 no `ai.away` | pass | step 12 |
+| screens 120x40 / 80x24, light/dark, --tui | pass (layout) | step 11 |
+| BASE-46 commit named | pass | ccf4fa6 |
+Observations (not defects): AC-M1 "state in the board header" is not built (Monitor view only), as the developer notes say; the Monitor view in the AI panel is narrow at 120x40 (rows and one hint truncated with `…`), usable. Cleanup: sshd and its vr-server stopped, no vr-ide or fakeai process left, all files stay in `qa-artifacts/M12qc/`.
+Verdict: QC_PASS (with the not-verified-live list above: steps 2, 3 leader side, 4 notice, 8 task creation, 9, 12 typing — all need a real model or native orchestration).
+
+## GATE3 (8299bda)
+Build id: team/batch 8299bda, worktree .claude/worktrees/batch (BASE-46). Logs and snap.new copies: qa-artifacts/gate3/ (snap-new/, snapdiffs.txt, test.log, guard.log, clippy.log).
+
+| Step | Result |
+|---|---|
+| 1 fmt --check | FAIL: crates/vr-ide/src/ui/welcome_accounts.rs:199 (cell.push line needs wrapping) |
+| 2 build --workspace --all-targets | pass |
+| 3 test --workspace (skip remote_guard_) | lib: 3047 passed, 5 failed (see below); other crates all ok |
+| 4 remote_guard, --test-threads=1 | pass: 25 passed, 729 s |
+| 5 clippy -D warnings | FAIL: clippy::collapsible_if, crates/vr-ide/src/remote/forget.rs:258 |
+
+### Non-snapshot failures (each rerun alone once, still failing)
+1. welcome_tests::a_thanh_long_day_keeps_the_second_labels_in_one_column (welcome_tests.rs:1491): label row not found in the first 58 columns; the new snapshot layout puts the calendar facts differently.
+2. welcome_tests::the_today_chip_and_the_light_dim_follow_the_theme (:1364): "no chip", the pink chip cell is not found with the w1_pink colour.
+3. welcome_tests::the_page_shows_whenever_the_shortest_lists_fit (:1548): page first shows at 37 rows, test expects 39.
+4. welcome_tests::w1_every_element_wears_the_style_of_the_image_in_every_theme (:2002): dark numeral colour is Indexed(205), test expects Red.
+5. remote_git_tests::remote_git_worktree_git_dirs_follow_the_places_folders (git_tests.rs:175): timed out after 15 s waiting for the worktree's git dir watched (rerun alone: 15 s again, so not flaky).
+
+### Snapshot changes (41 + 1 new in snap-new/)
+Expected: orch_monitor_safety_detail_{dark,light}_{80x24,120x40} (wrap); welcome_cal_multi_root_{en,vi}_120x40 (layout, calendar now on the left); welcome_cal_nov2026_{en,vi}_120x40 (facts column spacing, line 39); welcome_accounts_vi_120x36 and multi_root_vi_120x36 ("→Dec 2 15:10" becomes "→2/12 15:10"); w1 styles dark_vi_{80x24,120x40,120x56} (Red becomes Indexed(205)), light_vi_120x56 (Indexed(243) becomes 240), light_vi_80x24 (separator/style key letters); new welcome_cal_thanh_long_vi_120x40 and welcome_compact_disk_cleanup_50x24.
+UNEXPECTED (not on the list): a "Disk Cleanup" row now shows at row 9 of the left welcome column at 80x24, shifting the rows below it down one, in: terminal_right_tests render_terminal_panel_right{,_editor}_80x24; ai_view_tests ai_{account_busy, account_remove, empty, exited, panel, panel_six, picker_folder_step, picker_folder_step_none, scroll_bar, scroll_bar_back, tab_menu, tab_menu_remove, usage}_80x24; orch_agent_tests orch_agent_{dark,light,hostile_dark,hostile_light}_80x24; orch_board_{dark,light}_80x24; orch_monitor list_{dark,light}, gate_detail_dark, safety_detail_{dark,light}_80x24. Likely the compact welcome Disk Cleanup button; the leader must confirm it is intended and accept these.
+All .snap.new copied to gate3/snap-new/ and deleted from the tree; git status --short is empty.
+
+### New tests first run
+Not individually confirmed from output, only via the lib run: all the new tests passed except the two named failures above (a_thanh_long_day_*, remote_git_worktree_git_dirs_follow_*). The remote_guard run is green.
+
+### Rule check GATE3
+| Rule | Result | Evidence |
+|---|---|---|
+| COST-38, COST-21, COST-23 | pass | heavy commands via run-heavy.sh one at a time; failing tests rerun once; no probes beyond that |
+| USER-20 | n-o | no user-facing prompt in this gate |
+| BASE-46 | pass | all runs on 8299bda |
+
+## GATE4 (7deb08c)
+Build id: team/batch 7deb08c, worktree .claude/worktrees/batch (BASE-46). Logs: qa-artifacts/gate4/ (fmt, build, test, rerun, guard, guard_rerun, clippy .log).
+
+| Step | Result |
+|---|---|
+| 1 fmt --check | pass |
+| 2 build --workspace --all-targets | pass |
+| 3 test --workspace (skip remote_guard_) | 1 failure: vr-ide lib 3051 passed, 1 failed, 15 ignored; all other crates ok; no .snap.new produced |
+| 4 remote_guard --test-threads=1 | 24 passed, 1 failed (735 s): remote_guard_spawn_cwd_per_place; rerun alone: pass (21.5 s), so order/load dependent |
+| 5 clippy -D warnings | pass |
+
+### Failures
+1. welcome_tests::w1_every_element_wears_the_style_of_the_image_in_every_theme (welcome_tests.rs:2116), rerun alone: still fails.
+   `assertion left == right failed: dark: spirit` left: Some(Indexed(208)) right: Some(Yellow). (GATE3 failure 4 is moved on from numeral Red to the "spirit" element; the test expectation still lags the new Indexed palette.) Other 4 GATE3 failures (a_thanh_long_day_*, the_today_chip_*, the_page_shows_whenever_*, remote_git_worktree_git_dirs_*) now pass.
+2. remote_guard_spawn_cwd_per_place (remote_guard.rs:2226, 3071), failed in the full guard run, passed alone:
+   `terminal.new [SSH active]: started in another place's folder: [("/tmp/.tmpJXsPN2/home/.local/state/vr-ide/host/b/tmp/.tmpJXsPN2/home/work/shop", "locale")]`
+   Recorded as flaky/order-dependent, not hidden: a terminal.new under an active SSH place started in place b's folder once in the sequential run.
+
+Snapshots: no .snap.new; git status --short empty.
+
+### Rule check GATE4
+| Rule | Result | Evidence |
+|---|---|---|
+| COST-38, COST-21, COST-23 | pass | run-heavy.sh, one at a time, failing tests rerun once, no extra probes |
+| USER-20 | n-o | no user prompt |
+| BASE-46 | pass | all runs on 7deb08c |
+
+QC_FAIL: 1 (w1_every_element_wears_the_style_of_the_image_in_every_theme: dark spirit Indexed(208) vs expected Yellow); plus flaky remote_guard_spawn_cwd_per_place (passes alone).
+
+## FLG4-QC (1347bbb) — QC_PASS
+- remote_guard_spawn_cwd_per_place x3 (--exact, threads=1): pass 52s (incl. build), pass 22s, pass 22s (test time 21.5-21.7s).
+- Full `cargo test -p vr-ide --test remote_guard -- --test-threads=1`: 25 passed, 0 failed, 733s.
+- Logs: qa-artifacts/flg4qc/run{1,2,3}.log, full.log
+
+## GATE5 (c94bf7d)
+- cargo fmt --all --check: pass
+- cargo test -p vr-ide --lib --no-fail-fast: 3052 passed, 0 failed, 15 ignored
+- cargo clippy --workspace --all-targets -D warnings: pass
+- Logs: qa-artifacts/gate5/
+- Verdict: QC_PASS
