@@ -41,8 +41,9 @@ use std::io::Read;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::mpsc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
 
 use vr_git_write::{
     MainBranch, Oid, Options, PluginUrl, RULES_BRANCH_PREFIX, TreeEntry, WorkClone,
@@ -65,6 +66,8 @@ pub const WORK_DIR: &str = "team/work";
 pub const CHECK_SCRIPT: &str = "scripts/check-plugin.py";
 /// Wall limit of the check.
 pub const CHECK_TIMEOUT: Duration = Duration::from_secs(600);
+/// How often a running check looks at its cancel flag.
+const CANCEL_POLL: Duration = Duration::from_millis(50);
 /// Wall limit of one git call on the work clone (clone, fetch and push included).
 const GIT_TIMEOUT: Duration = Duration::from_secs(300);
 /// Output kept from the check before its tail is taken.
@@ -205,6 +208,9 @@ pub struct PluginCheck {
     pub timeout: Duration,
     /// Environment the check takes `PATH`, `HOME` and `TMPDIR` from (`None` = this process's).
     pub env: Option<Vec<(OsString, OsString)>>,
+    /// Set when vr-ide quits: the check's process group is killed at once and the check fails
+    /// (nothing is pushed), instead of outliving vr-ide up to the wall limit.
+    pub cancel: Option<Arc<AtomicBool>>,
 }
 
 impl Default for PluginCheck {
@@ -212,6 +218,7 @@ impl Default for PluginCheck {
         PluginCheck {
             timeout: CHECK_TIMEOUT,
             env: None,
+            cancel: None,
         }
     }
 }
@@ -257,16 +264,34 @@ impl Gates for PluginCheck {
         std::thread::spawn(move || {
             let _ = tx.send(child.wait());
         });
-        let status = match rx.recv_timeout(self.timeout) {
-            Ok(Ok(s)) => s,
-            Ok(Err(e)) => return failed(format!("the check could not be waited for: {e}")),
-            Err(_) => {
-                let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
-                let _ = rx.recv_timeout(Duration::from_secs(2));
-                return failed(format!(
-                    "{CHECK_SCRIPT} ran over {} s and was stopped",
-                    self.timeout.as_secs()
-                ));
+        let kill = || rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
+        let deadline = Instant::now() + self.timeout;
+        let cancel = self.cancel.clone().unwrap_or_default();
+        let status = loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match rx.recv_timeout(left.min(CANCEL_POLL)) {
+                Ok(Ok(s)) => break s,
+                Ok(Err(e)) => return failed(format!("the check could not be waited for: {e}")),
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    let _ = kill();
+                    return failed("the check could not be waited for".into());
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    let stop = cancel.load(Ordering::SeqCst);
+                    if !stop && Instant::now() < deadline {
+                        continue;
+                    }
+                    let _ = kill();
+                    let _ = rx.recv_timeout(Duration::from_secs(2));
+                    return failed(if stop {
+                        format!("{CHECK_SCRIPT} was stopped: vr-ide is quitting")
+                    } else {
+                        format!(
+                            "{CHECK_SCRIPT} ran over {} s and was stopped",
+                            self.timeout.as_secs()
+                        )
+                    });
+                }
             }
         };
         let mut text = String::from_utf8_lossy(&collect(out)).into_owned();

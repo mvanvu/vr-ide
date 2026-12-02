@@ -44,6 +44,11 @@ pub const COMMANDS: &[CommandSpec] = &[
         title: "Team: Monitor On/Off",
         run: monitor_toggle,
     },
+    CommandSpec {
+        name: "team.monitor_destination",
+        title: "Team: Monitor Proposal Destination",
+        run: monitor_destination,
+    },
 ];
 
 /// `Team: Show Monitor` (M8, AC-M8): the read-only Monitor view in the AI panel. Local-only like
@@ -65,6 +70,17 @@ fn monitor_toggle(app: &mut App, _: CmdArgs) -> CmdResult {
         return Ok(());
     }
     crate::ai::monitor_tab::toggle(app);
+    Ok(())
+}
+
+/// `Team: Monitor Proposal Destination` (M9, AC-M12): switches the selected text proposal of the
+/// shown Monitor view between the ai-dev-team repository (D1) and a user-level override (D2); it
+/// is checked again on the other base and re-hashed before approve can run. Local-only (AC-M14).
+fn monitor_destination(app: &mut App, _: CmdArgs) -> CmdResult {
+    if refused_while_ssh_active(app, "team.monitor_destination") {
+        return Ok(());
+    }
+    crate::ai::monitor_tab::destination(app);
     Ok(())
 }
 

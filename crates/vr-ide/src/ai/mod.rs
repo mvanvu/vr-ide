@@ -2426,8 +2426,9 @@ pub fn snapshot_active(app: &mut App) {
     }
 }
 
-/// Ends every session and waits for them, in parallel.
+/// Stops the Monitor view's job, then ends every session and waits for them, in parallel.
 pub fn shutdown(app: &mut App) {
+    monitor_tab::shutdown(app);
     let sessions = std::mem::take(&mut app.ai.sessions);
     app.ai.visible = false;
     let handles: Vec<_> = sessions

@@ -1,17 +1,37 @@
-//! The read-only Monitor view of the AI panel (P3 M8, AC-M1, AC-M8, AC-M14, SEC-M10): the
-//! monitor store of the repo (`<state>/team/monitor/<repo key>/monitor.json`) read through a
+//! The Monitor view of the AI panel (P3 M8/M9, AC-M1, AC-M8..AC-M12, AC-M14, SEC-M4, SEC-M10):
+//! the monitor store of the repo (`<state>/team/monitor/<repo key>/monitor.json`) read through a
 //! viewer handle (`Access::ReadOnly`: nothing is written, created or moved on disk), shown as the
-//! state header, the findings and the proposals, with a detail pane per item.
+//! state header, the findings, the proposals and the user-level overrides, with a detail pane per
+//! item.
 //!
 //! Like the Board view it takes the place of the session grid while shown, the tab bar stays, and
 //! it steps aside when the panel moves on ([`sync`]). It is local-only: the place table refuses
-//! `team.monitor` and `team.monitor_toggle` in a remote window, the commands refuse while an SSH
-//! place is active, and every entry here returns first in a remote window.
+//! the `team.monitor*` commands in a remote window, the commands refuse while an SSH place is
+//! active, and every entry here returns first in a remote window.
 //!
-//! Nothing in the view changes the store: no key approves, rejects or toggles (M9 adds approval
-//! in its own dialog). The one writer is [`toggle`], the "Team: Monitor On/Off" command, which
-//! goes through an owner handle and only in the window that holds the orchestrator lock; a second
-//! vr-ide on the repo (the viewer, AC-O12) gets a notice and writes nothing.
+//! Writers (M9). Reading never writes; the user's keys in the view do, each through the one
+//! Owner store handle of the orchestrating runtime (`Orchestrator::monitor_store`, published only
+//! after the start reconcile), so a viewer window or a window without a team writes nothing:
+//! - `a` approves the selected proposal. Code first checks it again on its destination's base
+//!   (D1: `origin/<branch>` of the ai-dev-team work clone, fetched now; D2: the run's pinned
+//!   snapshot commit) and stores the re-hashed body; only then the confirm dialog opens, showing
+//!   the destination, the files with the blob oids they were checked against, the content hash
+//!   and the safety band. Its Approve button is the only place a [`UserApproval`] is built
+//!   ([`approve_confirmed`]): bound to exactly what the dialog showed, kept in memory, moved into
+//!   the landing thread and dropped there; never stored or serialized (AC-M9, SEC-M4). Away mode
+//!   refuses the key, the dialog and its answer: nothing approves while the user is away.
+//! - `d` (and the dialog's second button, and `team.monitor_destination`) switches a text
+//!   proposal between D1 and D2: checked again on the other base and re-hashed before approve can
+//!   run (one job at a time, so approve waits for the switch).
+//! - `r` rejects with an optional reason the next draft digest lists.
+//! - `x` removes an override entry (the next leader start no longer gets it).
+//!
+//! Git, the plugin's check and the push run on a thread of their own ([`Job`]); the UI tick takes
+//! its result ([`poll`]) and quitting stops and joins it ([`shutdown`]). A D1 landing is refused
+//! while an earlier one is not settled: only the runtime's start reconcile settles landings.
+//! Every decision (which base, which states may be approved, the MR number, the board of a code
+//! task, the MON-6 identifiers, shared with the scan) is made here in code, never asked of a
+//! model (USER-13).
 //!
 //! The notice (AC-M8): [`poll`] reads the store at most once per [`POLL`] while the view is shown
 //! or a team runtime exists for the window, and says once per proposal id when a proposal that
@@ -19,24 +39,53 @@
 //! were seen is data, never something the model is asked about.
 
 use std::cell::Cell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind as MK};
 
 use crate::app::{App, Focus};
-use crate::orch::mon_model::{AckOutcome, FindingClass, FindingRecord};
-use crate::orch::mon_model::{ProposalRecord, ProposalState};
-use crate::orch::mon_store::{MonStoreError, MonitorFile, MonitorStore};
+use crate::commands::dialog::DialogAction;
+use crate::i18n::{self, Lang};
+use crate::orch::mon_apply::{self, Landing, PluginCheck, WorkConfig};
+use crate::orch::mon_model::{AckOutcome, Destination, Finding, FindingClass, FindingRecord};
+use crate::orch::mon_model::{ProposalKind, ProposalRecord, ProposalState};
+use crate::orch::mon_override::{self, D2Apply, Dropped, Entry, Listing, OverrideError};
+use crate::orch::mon_store::{self, MonStoreError, MonitorFile, MonitorStore};
+use crate::orch::mon_validate::{self, ApprovalError, ProposalContext, SafetyLine, UserApproval};
+use crate::orch::runtime::{Orchestrator, Role};
 use crate::orch::store::{Access, OrchestratorLock};
+use crate::orch::worker::PinnedRun;
+use crate::ui::dialog::{ConfirmDialog, DialogWidget, PromptDialog};
 use crate::ui::safe_text::sanitize;
 
 /// Least time between two reads of the store.
 pub const POLL: Duration = Duration::from_secs(2);
 /// Leader checkpoints a run-fix may stay open before the view flags it (AC-M6).
 pub const UNACKED_AT: u32 = 2;
+/// States a proposal can be approved, rejected or switched from: waiting, and the ends a new
+/// approval retries (stale needs a fresh check, gate-failed and push-failed a new landing).
+pub const OPEN: [ProposalState; 4] = [
+    ProposalState::Waiting,
+    ProposalState::Stale,
+    ProposalState::GateFailed,
+    ProposalState::PushFailed,
+];
+/// Longest reject reason kept, in characters (the digest caps the reasons again).
+pub const REASON_MAX: usize = 500;
+/// Safety lines the confirm dialog lists, and their width.
+const SAFETY_SHOWN: usize = 6;
+const SAFETY_LINE: usize = 120;
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 // ---------------------------------------------------------------- what the store holds, as rows
 
@@ -45,6 +94,10 @@ pub const UNACKED_AT: u32 = 2;
 pub enum Item<'a> {
     Finding(&'a FindingRecord),
     Proposal(&'a ProposalRecord),
+    /// An override entry the next leader start gets (AC-M12).
+    Override(&'a Entry),
+    /// A block of `overrides.md` the next leader start leaves out, with why (never silently).
+    Dropped(&'a Dropped),
 }
 
 /// The rows of the view: the findings in store order, then the proposals, the waiting ones first
@@ -62,6 +115,15 @@ pub fn items(file: &MonitorFile) -> Vec<Item<'_>> {
                 .map(Item::Proposal),
         )
         .collect()
+}
+
+/// Every row the view lists: [`items`], then the overrides the next leader start gets, then the
+/// blocks it leaves out.
+pub fn rows(w: &Watch) -> Vec<Item<'_>> {
+    let mut out = items(&w.file);
+    out.extend(w.overrides.kept.iter().map(Item::Override));
+    out.extend(w.overrides.dropped.iter().map(Item::Dropped));
+    out
 }
 
 /// A finding's state as the view shows it, decided here from the record.
@@ -104,18 +166,20 @@ pub fn waiting(file: &MonitorFile) -> usize {
 
 // ---------------------------------------------------------------- the reader
 
-/// The monitor store as this window reads it, and the notice book. One per window
-/// (`AiPanel::mon_watch`); the view and the notice share it, so the file is read once per poll.
+/// The monitor store as this window reads it, the overrides, the notice book and the one job
+/// that checks or applies a proposal. One per window (`AiPanel::mon_watch`); the view and the
+/// notice share it, so the file is read once per poll.
 #[derive(Debug, Default)]
 pub struct Watch {
     /// Tests: the state folder to use instead of vr-ide's own.
     state: Option<PathBuf>,
     repo: Option<PathBuf>,
     store: Option<MonitorStore>,
-    /// The owner handle of [`toggle`] with the lock it was opened on. A second owner open resets
-    /// approvals (`mon_store`), so the toggle does not open one per call; but the handle is only
-    /// good while that lock is the runtime's current one and still held (a stopped and restarted
-    /// team runtime has another), so it is reopened when either changes.
+    /// The owner handle of [`toggle`] with the lock it was opened on, used only when the runtime
+    /// has no monitor store of its own (no monitor runs). A second owner open resets approvals
+    /// (`mon_store`), so the toggle does not open one per call; but the handle is only good while
+    /// that lock is the runtime's current one and still held, so it is reopened when either
+    /// changes.
     owner: Option<(Arc<OrchestratorLock>, MonitorStore)>,
     file: MonitorFile,
     /// Why the store could not be read (corrupt, unknown schema, foreign owner, a link).
@@ -124,7 +188,39 @@ pub struct Watch {
     /// for what was there before this window looked).
     seen: Option<BTreeSet<String>>,
     notes: Vec<String>,
-    polled: Option<Instant>,
+    pub(crate) polled: Option<Instant>,
+    /// `<state>/team/overrides.md` as the next leader start gets it.
+    overrides: Listing,
+    overrides_error: Option<String>,
+    /// The check or landing that runs now (one at a time).
+    job: Option<Job>,
+    /// Tests: the Owner store, work clone and pinned run the actions use instead of the
+    /// runtime's.
+    #[cfg(test)]
+    hooks: Option<Hooks>,
+}
+
+/// What a test hands the actions instead of an orchestrating runtime.
+#[cfg(test)]
+#[derive(Clone)]
+pub(crate) struct Hooks {
+    pub store: Arc<Mutex<MonitorStore>>,
+    pub work: WorkConfig,
+    pub pin: Option<PinnedRun>,
+    pub task_board: Option<(String, Arc<OrchestratorLock>)>,
+    /// The leader view's board the monitor's scan reads (its Files paths are MON-6
+    /// identifiers).
+    pub board: Option<crate::orch::board::Board>,
+}
+
+#[cfg(test)]
+impl fmt::Debug for Hooks {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Hooks")
+            .field("work", &self.work)
+            .field("pin", &self.pin.as_ref().map(|p| p.commit.as_str()))
+            .finish_non_exhaustive()
+    }
 }
 
 impl Watch {
@@ -139,7 +235,18 @@ impl Watch {
         self.file = file;
     }
 
-    fn state_dir(&self) -> PathBuf {
+    /// The override entries a view shows without a state folder (render tests).
+    #[cfg(test)]
+    pub(crate) fn set_overrides(&mut self, overrides: Listing) {
+        self.overrides = overrides;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_hooks(&mut self, hooks: Hooks) {
+        self.hooks = Some(hooks);
+    }
+
+    pub(crate) fn state_dir(&self) -> PathBuf {
         self.state.clone().unwrap_or_else(vr_config::state_dir)
     }
 
@@ -151,16 +258,34 @@ impl Watch {
         self.error.as_deref()
     }
 
-    /// Forgets the repo's store (the window went remote, the repo changed); keeps the test
-    /// state folder and the owner handle of another repo out of the way.
-    fn forget(&mut self) {
-        *self = Watch {
-            state: self.state.take(),
-            ..Watch::default()
-        };
+    pub fn overrides_error(&self) -> Option<&str> {
+        self.overrides_error.as_deref()
     }
 
-    /// Reads the store of `repo` (opens it the first time); true when what the view shows changed.
+    /// The proposal a job works on now, and what it does.
+    pub fn busy(&self) -> Option<(&str, JobKind)> {
+        self.job.as_ref().map(|j| (j.proposal.as_str(), j.kind))
+    }
+
+    /// Forgets the repo's store (the window went remote, the repo changed); keeps the test
+    /// state folder, the running job (its thread finishes and writes through its own handle)
+    /// and the test hooks.
+    fn forget(&mut self) {
+        let state = self.state.take();
+        let job = self.job.take();
+        #[cfg(test)]
+        let hooks = self.hooks.take();
+        *self = Watch::default();
+        self.state = state;
+        self.job = job;
+        #[cfg(test)]
+        {
+            self.hooks = hooks;
+        }
+    }
+
+    /// Reads the store of `repo` (opens it the first time) and the overrides; true when what the
+    /// view shows changed.
     fn read(&mut self, repo: &Path) -> bool {
         if self.repo.as_deref() != Some(repo) {
             let owner = self.owner.take();
@@ -169,7 +294,12 @@ impl Watch {
             self.repo = Some(repo.to_path_buf());
         }
         let state = self.state_dir();
-        let before = (std::mem::take(&mut self.file), self.error.take());
+        let before = (
+            std::mem::take(&mut self.file),
+            self.error.take(),
+            std::mem::take(&mut self.overrides),
+            self.overrides_error.take(),
+        );
         let result = match &mut self.store {
             // place: guarded (the callers return first in a remote window, SEC-M10)
             Some(s) => s.reload(),
@@ -189,7 +319,18 @@ impl Watch {
                 self.error = Some(e.to_string());
             }
         }
-        (self.file.clone(), self.error.clone()) != before
+        // The user-level overrides (AC-M12): read only, nothing is created.
+        match mon_override::list(&state) {
+            Ok(l) => self.overrides = l,
+            Err(e) => self.overrides_error = Some(e.to_string()),
+        }
+        let now = (
+            self.file.clone(),
+            self.error.clone(),
+            self.overrides.clone(),
+            self.overrides_error.clone(),
+        );
+        now != before
     }
 
     /// Ids of the proposals waiting now that were not there at the first read, once each.
@@ -225,7 +366,7 @@ impl Watch {
 #[derive(Debug)]
 pub struct MonitorTab {
     pub(crate) repo: PathBuf,
-    /// Index into [`items`] of the selected row.
+    /// Index into [`rows`] of the selected row.
     pub selected: usize,
     /// First list row drawn (set by the frame so the selection stays in view).
     pub(crate) scroll: Cell<usize>,
@@ -335,6 +476,24 @@ pub fn close(app: &mut App) {
     app.dirty = true;
 }
 
+/// Quit (COST-39): the window's job is told to stop (a running plugin check kills its process
+/// group and fails, so nothing is pushed) and its thread is joined within [`QUIT_WAIT`]. A job
+/// still in a git call then is left to end on its own; a landing it leaves `applying` is
+/// settled by the next start's reconcile.
+pub fn shutdown(app: &mut App) {
+    let Some(job) = app.ai.mon_watch.job.take() else {
+        return;
+    };
+    job.cancel.store(true, Ordering::SeqCst);
+    let ended = !matches!(
+        job.rx.recv_timeout(QUIT_WAIT),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    );
+    if ended {
+        let _ = job.thread.join();
+    }
+}
+
 /// Reads the store and says what is new: one notice per newly waiting proposal, and the store's
 /// own notices. True when the view's data changed.
 fn refresh(app: &mut App, repo: &Path) -> bool {
@@ -351,10 +510,20 @@ fn refresh(app: &mut App, repo: &Path) -> bool {
     changed
 }
 
-/// UI tick: reads the store while the view is shown or a team runtime exists for this window.
-/// True when the screen must be redrawn.
+/// Reads the store of the open view at once (after a write of the view's own).
+fn refresh_now(app: &mut App) {
+    let repo = app.ai.monitor.as_ref().map(|t| t.repo.clone());
+    if let Some(repo) = repo {
+        refresh(app, &repo);
+    }
+    app.dirty = true;
+}
+
+/// UI tick: takes the result of a finished job, and reads the store while the view is shown or
+/// a team runtime exists for this window. True when the screen must be redrawn.
 pub fn poll(app: &mut App, now: Instant) -> bool {
     sync(app);
+    let finished = finish_job(app);
     if app.is_remote() {
         // A view or reader left over from before the window became remote reads nothing more.
         let had = app.ai.monitor.is_some();
@@ -362,28 +531,36 @@ pub fn poll(app: &mut App, now: Instant) -> bool {
         if had {
             close(app);
         }
-        return had;
+        return had || finished;
     }
     let repo = match (&app.ai.monitor, app.orch.get()) {
         (Some(t), _) => t.repo.clone(),
         (None, Some(o)) => o.repo().to_path_buf(),
-        (None, None) => return false,
+        (None, None) => return finished,
     };
     let w = &mut app.ai.mon_watch;
     if w.polled
         .is_some_and(|t| now.saturating_duration_since(t) < POLL)
     {
-        return false;
+        return finished;
     }
     w.polled = Some(now);
     let changed = refresh(app, &repo);
-    changed && app.ai.visible && app.ai.monitor.is_some()
+    finished || (changed && app.ai.visible && app.ai.monitor.is_some())
 }
 
-/// Keys while the view is shown: Esc goes back (the detail, then the view), ↑↓ and the page keys
-/// move or scroll, Enter opens or closes the detail, the global keys of `team.*` commands run
-/// them; every other key is taken (the session behind is not typed into). No key changes the
-/// store.
+/// What a key in the view asks for (run once the view's borrow ends).
+enum Action {
+    Approve,
+    Reject,
+    Destination,
+    Remove,
+}
+
+/// Keys while the view is shown: Esc goes back (the detail, then the view), ↑↓ and the page
+/// keys move or scroll, Enter opens or closes the detail, `a` / `r` / `d` / `x` act on the
+/// selected item (see the module doc), the global keys of `team.*` commands run them; every
+/// other key is taken (the session behind is not typed into).
 pub fn handle_key(app: &mut App, key: &KeyEvent) -> bool {
     sync(app);
     if !shown(app) {
@@ -401,13 +578,14 @@ pub fn handle_key(app: &mut App, key: &KeyEvent) -> bool {
         app.dirty = true;
         return true;
     }
-    let len = items(app.ai.mon_watch.file()).len();
+    let len = rows(&app.ai.mon_watch).len();
     let Some(tab) = &mut app.ai.monitor else {
         return false;
     };
     let page = tab.page.get().max(1) as isize;
     let plain = key.modifiers.difference(KeyModifiers::SHIFT).is_empty();
     let mut closed = false;
+    let mut action = None;
     match key.code {
         KeyCode::Esc if tab.detail => tab.detail = false,
         KeyCode::Esc => closed = true,
@@ -421,10 +599,21 @@ pub fn handle_key(app: &mut App, key: &KeyEvent) -> bool {
         KeyCode::PageDown => tab.step(page, len),
         KeyCode::Home => tab.step(isize::MIN / 2, len),
         KeyCode::End => tab.step(isize::MAX / 2, len),
+        KeyCode::Char('a') if plain => action = Some(Action::Approve),
+        KeyCode::Char('r') if plain => action = Some(Action::Reject),
+        KeyCode::Char('d') if plain => action = Some(Action::Destination),
+        KeyCode::Char('x') if plain => action = Some(Action::Remove),
         _ => {}
     }
     if closed {
         close(app);
+    }
+    match action {
+        Some(Action::Approve) => approve_key(app),
+        Some(Action::Reject) => reject_key(app),
+        Some(Action::Destination) => destination_key(app),
+        Some(Action::Remove) => remove_key(app),
+        None => {}
     }
     app.dirty = true;
     true
@@ -441,7 +630,7 @@ pub fn handle_mouse(app: &mut App, ev: &MouseEvent) -> bool {
         close(app);
         return false;
     }
-    let len = items(app.ai.mon_watch.file()).len();
+    let len = rows(&app.ai.mon_watch).len();
     if let Some(tab) = &mut app.ai.monitor {
         match ev.kind {
             MK::ScrollUp => tab.step(-3, len),
@@ -456,24 +645,1234 @@ pub fn handle_mouse(app: &mut App, ev: &MouseEvent) -> bool {
     true
 }
 
+// ---------------------------------------------------------------- the selection
+
+/// The selected row, as the actions need it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Sel {
+    None,
+    Finding,
+    Proposal {
+        id: String,
+        state: ProposalState,
+        kind: ProposalKind,
+        destination: Destination,
+    },
+    Override(u32),
+    Dropped,
+}
+
+fn selected(app: &App) -> Sel {
+    let Some(tab) = &app.ai.monitor else {
+        return Sel::None;
+    };
+    let rows = rows(&app.ai.mon_watch);
+    if rows.is_empty() {
+        return Sel::None;
+    }
+    match rows[tab.selected.min(rows.len() - 1)] {
+        Item::Finding(_) => Sel::Finding,
+        Item::Proposal(p) => Sel::Proposal {
+            id: p.proposal.id.clone(),
+            state: p.state,
+            kind: p.proposal.kind,
+            destination: p.proposal.destination,
+        },
+        Item::Override(e) => Sel::Override(e.n),
+        Item::Dropped(_) => Sel::Dropped,
+    }
+}
+
+/// The footer's keys for the selected row: the action keys only where they can act (the window
+/// holds the runtime's Owner store), else the reading keys. A code proposal offers "create
+/// task" only where a task board exists for it.
+pub fn hint(app: &App, detail: bool) -> &'static str {
+    let t = |k: &'static str| app.t(k);
+    match selected(app) {
+        Sel::Proposal { state, kind, .. } if OPEN.contains(&state) && can_act(app) => {
+            let board = kind == ProposalKind::Code && has_task_board(app);
+            match (kind, detail) {
+                (ProposalKind::Text, false) => t("orch_monitor.hint_proposal"),
+                (ProposalKind::Text, true) => t("orch_monitor.hint_detail_proposal"),
+                (ProposalKind::Code, false) if board => t("orch_monitor.hint_task"),
+                (ProposalKind::Code, true) if board => t("orch_monitor.hint_detail_task"),
+                (ProposalKind::Code, false) => t("orch_monitor.hint_code"),
+                (ProposalKind::Code, true) => t("orch_monitor.hint_detail_code"),
+            }
+        }
+        Sel::Override(_) if detail => t("orch_monitor.hint_detail_override"),
+        Sel::Override(_) => t("orch_monitor.hint_override"),
+        _ if detail => t("orch_monitor.hint_detail"),
+        _ => t("orch_monitor.hint"),
+    }
+}
+
+/// The proposal actions can run in this window: it orchestrates the view's repo and the runtime
+/// published its Owner store (after the start reconcile).
+pub fn can_act(app: &App) -> bool {
+    #[cfg(test)]
+    if app.ai.mon_watch.hooks.is_some() {
+        return true;
+    }
+    let Some(tab) = &app.ai.monitor else {
+        return false;
+    };
+    !app.is_remote()
+        && app.orch.get().is_some_and(|o| {
+            o.role() == Role::Orchestrator && o.serves(&tab.repo) && o.monitor_store().is_some()
+        })
+}
+
+/// The board a code proposal's task row goes on, decided by code: the feature and the lock of
+/// the team this vr-ide runs on the ai-dev-team work clone `work_dir`, when it does (plan-p4:
+/// else no task row here).
+fn task_board(
+    app: &App,
+    o: &Orchestrator,
+    work_dir: &Path,
+) -> Option<(String, Arc<OrchestratorLock>)> {
+    if !app.orch.orchestrates(work_dir) {
+        return None;
+    }
+    let lock = o.lock().cloned()?;
+    o.boards()
+        .iter()
+        .find(|b| b.board().is_some())
+        .map(|b| (b.feature().to_owned(), lock))
+}
+
+/// A code proposal of the shown view can become a task in this window.
+fn has_task_board(app: &App) -> bool {
+    #[cfg(test)]
+    if let Some(h) = &app.ai.mon_watch.hooks {
+        return h.task_board.is_some();
+    }
+    let Some(o) = app.orch.get() else {
+        return false;
+    };
+    let work = WorkConfig::new(&app.ai.mon_watch.state_dir(), &app.settings.team);
+    task_board(app, o, &work.dir).is_some()
+}
+
+// ---------------------------------------------------------------- the job
+
+/// What the running job does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JobKind {
+    /// Checks the proposal on its destination's base again; the confirm dialog opens after.
+    Check,
+    /// Checks it on the other destination's base and stores it so; no dialog after.
+    Switch,
+    /// Lands it (D1), adds the override (D2) or the task (code).
+    Apply,
+}
+
+/// The one check or landing of a window, on a thread of its own. Its thread is joined at quit
+/// within [`QUIT_WAIT`] ([`shutdown`]).
+pub struct Job {
+    proposal: String,
+    kind: JobKind,
+    rx: Receiver<Done>,
+    thread: JoinHandle<()>,
+    /// Set at quit: the plugin's check of a landing kills its process group and fails.
+    cancel: Arc<AtomicBool>,
+}
+
+/// How long quitting waits for the window's job. Git calls end within their own timeout; a
+/// landing still running then stays `applying` and the next start's reconcile settles it.
+pub const QUIT_WAIT: Duration = Duration::from_secs(5);
+
+impl fmt::Debug for Job {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Job")
+            .field("proposal", &self.proposal)
+            .field("kind", &self.kind)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A job's result.
+enum Done {
+    Checked(Result<Checked, String>),
+    Applied(Vec<Note>),
+}
+
+struct Note {
+    warn: bool,
+    text: String,
+}
+
+fn info(text: String) -> Note {
+    Note { warn: false, text }
+}
+
+fn warn(text: String) -> Note {
+    Note { warn: true, text }
+}
+
+/// A proposal checked again and stored with its new hash: what the confirm dialog shows.
+#[derive(Debug, Clone)]
+struct Checked {
+    id: String,
+    hash: String,
+    destination: Destination,
+    kind: ProposalKind,
+    blobs: BTreeMap<String, String>,
+    safety: Vec<SafetyLine>,
+}
+
+/// What the actions use: the runtime's Owner store and the user's settings.
+#[derive(Clone)]
+struct Act {
+    store: Arc<Mutex<MonitorStore>>,
+    state: PathBuf,
+    repo: PathBuf,
+    work: WorkConfig,
+    pin: Option<PinnedRun>,
+    identifiers: Vec<String>,
+    lang: Lang,
+    /// The board a code proposal's task row goes on: the feature and the lock of the team this
+    /// vr-ide runs on the ai-dev-team work clone, when it does (plan-p4: else no task here).
+    task_board: Option<(String, Arc<OrchestratorLock>)>,
+}
+
+/// The actions' inputs, or the notice that says why this window cannot act: no view, no team, a
+/// viewer, another folder, or the monitor not running yet (its store is published only after the
+/// start reconcile, so nothing approves before).
+fn act(app: &App) -> Result<Act, String> {
+    let Some(tab) = &app.ai.monitor else {
+        return Err(app.t("orch_monitor.act_closed").into());
+    };
+    let state = app.ai.mon_watch.state_dir();
+    let lang = app.lang();
+    #[cfg(test)]
+    if let Some(h) = &app.ai.mon_watch.hooks {
+        return Ok(Act {
+            store: Arc::clone(&h.store),
+            state,
+            repo: tab.repo.clone(),
+            work: h.work.clone(),
+            pin: h.pin.clone(),
+            identifiers: crate::orch::runtime::mon6_identifiers(&tab.repo, h.board.as_ref()),
+            lang,
+            task_board: h.task_board.clone(),
+        });
+    }
+    let Some(o) = app.orch.get() else {
+        return Err(app.t("orch_monitor.act_none").into());
+    };
+    if o.role() == Role::Viewer {
+        return Err(app.t("orch_monitor.act_viewer").into());
+    }
+    if !o.serves(&tab.repo) {
+        return Err(app.t("orch_monitor.act_other").into());
+    }
+    let Some(store) = o.monitor_store() else {
+        return Err(app.t("orch_monitor.act_starting").into());
+    };
+    let work = WorkConfig::new(&state, &app.settings.team);
+    let task_board = task_board(app, o, &work.dir);
+    Ok(Act {
+        store,
+        state,
+        repo: o.repo().to_path_buf(),
+        pin: o.tools().and_then(|t| t.latest_pinned_run()),
+        // The scan's own set (the leader view's board): what the scan accepted is judged alike.
+        identifiers: o.monitor_identifiers(),
+        work,
+        lang,
+        task_board,
+    })
+}
+
+/// Starts `work` as the window's job on `id`; `work` gets the job's cancel flag.
+fn spawn_job(
+    app: &mut App,
+    id: &str,
+    kind: JobKind,
+    work: impl FnOnce(Arc<AtomicBool>) -> Done + Send + 'static,
+) -> bool {
+    let (tx, rx) = mpsc::channel();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&cancel);
+    let started = std::thread::Builder::new()
+        .name("vr-monitor-approve".into())
+        .spawn(move || {
+            let _ = tx.send(work(flag));
+        });
+    match started {
+        Ok(thread) => {
+            app.ai.mon_watch.job = Some(Job {
+                proposal: id.to_owned(),
+                kind,
+                rx,
+                thread,
+                cancel,
+            });
+            true
+        }
+        Err(e) => {
+            let note = app.tf(
+                "orch_monitor.store_failed",
+                &[("error", &sanitize(&e.to_string()))],
+            );
+            app.warn(note);
+            false
+        }
+    }
+}
+
+/// Takes the result of a finished job: opens the confirm dialog after a check, says what a switch
+/// or a landing did. True when a job ended.
+fn finish_job(app: &mut App) -> bool {
+    let done = match &app.ai.mon_watch.job {
+        None => return false,
+        Some(j) => match j.rx.try_recv() {
+            Ok(d) => Some(d),
+            Err(TryRecvError::Empty) => return false,
+            Err(TryRecvError::Disconnected) => None,
+        },
+    };
+    let Some(job) = app.ai.mon_watch.job.take() else {
+        return false;
+    };
+    let id = sanitize(&job.proposal);
+    match done {
+        None => {
+            let n = app.tf("orch_monitor.job_failed", &[("id", &id)]);
+            app.warn(n);
+        }
+        Some(Done::Checked(Err(e))) => app.warn(sanitize(&e)),
+        Some(Done::Checked(Ok(c))) => match job.kind {
+            JobKind::Switch => {
+                let n = app.tf(
+                    "orch_monitor.switched",
+                    &[
+                        ("id", &id),
+                        ("dest", &dest_label(app.lang(), c.destination)),
+                        ("hash", &short(&c.hash)),
+                    ],
+                );
+                app.info(n);
+            }
+            _ => open_confirm(app, c),
+        },
+        Some(Done::Applied(notes)) => {
+            for n in notes {
+                if n.warn {
+                    app.warn(sanitize(&n.text));
+                } else {
+                    app.info(sanitize(&n.text));
+                }
+            }
+        }
+    }
+    app.ai.mon_watch.polled = None;
+    app.dirty = true;
+    true
+}
+
+fn short(hash: &str) -> String {
+    hash.chars().take(12).collect()
+}
+
+fn dest_label(lang: Lang, d: Destination) -> &'static str {
+    match d {
+        Destination::Repo => i18n::t(lang, "orch_monitor.dest_repo"),
+        Destination::Override => i18n::t(lang, "orch_monitor.dest_override"),
+    }
+}
+
+fn other(d: Destination) -> Destination {
+    match d {
+        Destination::Repo => Destination::Override,
+        Destination::Override => Destination::Repo,
+    }
+}
+
+/// The wire name of a state (`gate-failed`, …).
+fn state_name(s: ProposalState) -> String {
+    serde_json::to_value(s)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_default()
+}
+
+/// One store write through the Owner handle, tried again once when another writer moved the
+/// file on (the handle then holds the newer state and `edit` runs on it).
+fn update(
+    store: &Mutex<MonitorStore>,
+    mut edit: impl FnMut(&mut MonitorFile),
+) -> Result<(), MonStoreError> {
+    let mut g = lock(store);
+    match g.update(&mut edit) {
+        Err(MonStoreError::Stale { .. }) => g.update(&mut edit).map(drop),
+        r => r.map(drop),
+    }
+}
+
+/// The ids of the `rules` findings accepted in scan `scan`.
+fn rules_of(f: &MonitorFile, scan: &str) -> Vec<String> {
+    f.findings
+        .iter()
+        .filter(|x| x.scan_id == scan && x.finding.class == FindingClass::Rules)
+        .map(|x| x.finding.id.clone())
+        .collect()
+}
+
+// ---------------------------------------------------------------- check (before the dialog)
+
+/// Starts the check of `id` on `dest`'s base (`None`: the stored destination). `Check` opens the
+/// confirm dialog after it, `Switch` only says what it stored.
+fn start_check(app: &mut App, id: &str, dest: Option<Destination>, kind: JobKind) {
+    let act = match act(app) {
+        Ok(a) => a,
+        Err(e) => return app.warn(e),
+    };
+    if let Some((busy, _)) = app.ai.mon_watch.busy() {
+        let n = app.tf("orch_monitor.busy", &[("id", &sanitize(busy))]);
+        return app.warn(n);
+    }
+    let shown_dest = {
+        let g = lock(&act.store);
+        let stored = g
+            .data()
+            .proposals
+            .iter()
+            .find(|p| p.proposal.id == id)
+            .map(|p| p.proposal.destination);
+        dest.or(stored).unwrap_or(Destination::Repo)
+    };
+    let job_id = id.to_owned();
+    let work = move |_: Arc<AtomicBool>| Done::Checked(check(&act, &job_id, dest));
+    if spawn_job(app, id, kind, work) {
+        let n = app.tf(
+            "orch_monitor.checking",
+            &[
+                ("id", &sanitize(id)),
+                ("dest", &dest_label(app.lang(), shown_dest)),
+            ],
+        );
+        app.info(n);
+    }
+}
+
+/// The check (job thread): the stored body validated again on `dest`'s base, fetched now, then
+/// stored with the destination, class, safety flag, blob oids and hash code computed; the
+/// proposal waits for the user again. Refused when the body changed in the store meanwhile.
+fn check(act: &Act, id: &str, dest: Option<Destination>) -> Result<Checked, String> {
+    let lang = act.lang;
+    let (stored, rules) = {
+        let g = lock(&act.store);
+        let f = g.data();
+        let Some(r) = f.proposals.iter().find(|p| p.proposal.id == id) else {
+            return Err(i18n::tf(lang, "orch_monitor.gone", &[("id", &id)]));
+        };
+        if !OPEN.contains(&r.state) {
+            return Err(i18n::tf(
+                lang,
+                "orch_monitor.not_open",
+                &[("id", &id), ("state", &state_name(r.state))],
+            ));
+        }
+        (r.proposal.clone(), rules_of(f, &r.scan_id))
+    };
+    let dest = dest.unwrap_or(stored.destination);
+    let ctx = ProposalContext {
+        destination: dest,
+        identifiers: &act.identifiers,
+        rules_findings: &rules,
+    };
+    let invalid = |e: &dyn fmt::Display| {
+        i18n::tf(
+            lang,
+            "orch_monitor.invalid",
+            &[
+                ("id", &id),
+                ("dest", &dest_label(lang, dest)),
+                ("error", &e.to_string()),
+            ],
+        )
+    };
+    let notice = |kind| {
+        mon_apply::Notice {
+            proposal: id.to_owned(),
+            kind,
+        }
+        .text(lang)
+    };
+    let v = match dest {
+        Destination::Repo => {
+            let work = mon_apply::open_work(&act.work).map_err(notice)?;
+            match mon_apply::validate_d1(&work, &stored, &ctx) {
+                Err(kind) => return Err(notice(kind)),
+                Ok(Err(r)) => return Err(invalid(&r)),
+                Ok(Ok(v)) => v,
+            }
+        }
+        Destination::Override => {
+            let Some(pin) = &act.pin else {
+                return Err(i18n::t(lang, "orch_monitor.no_pin").to_owned());
+            };
+            let base = mon_validate::d2_base(&pin.source, &pin.commit, &stored.targets).map_err(
+                |e| {
+                    i18n::tf(
+                        lang,
+                        "orch_monitor.base_failed",
+                        &[("id", &id), ("error", &e)],
+                    )
+                },
+            )?;
+            mon_validate::validate_proposal(&stored, &base, &ctx).map_err(|r| invalid(&r))?
+        }
+    };
+    let mut kept = false;
+    update(&act.store, |f| {
+        kept = false;
+        if let Some(r) = f.proposals.iter_mut().find(|p| p.proposal.id == id)
+            && OPEN.contains(&r.state)
+            && r.proposal == stored
+        {
+            r.proposal = v.proposal.clone();
+            r.state = ProposalState::Waiting;
+            kept = true;
+        }
+    })
+    .map_err(|e| {
+        i18n::tf(
+            lang,
+            "orch_monitor.store_failed",
+            &[("error", &e.to_string())],
+        )
+    })?;
+    if !kept {
+        return Err(i18n::tf(lang, "orch_monitor.changed", &[("id", &id)]));
+    }
+    Ok(Checked {
+        id: id.to_owned(),
+        hash: v.proposal.content_hash.clone(),
+        destination: v.proposal.destination,
+        kind: v.proposal.kind,
+        blobs: v.proposal.target_blobs.clone(),
+        safety: v.safety_lines,
+    })
+}
+
+// ---------------------------------------------------------------- the confirm dialog
+
+/// Opens the confirm dialog of a checked proposal: destination, files with their blob oids, the
+/// content hash and, when flagged, the safety band with the lines it concerns. Cancel is the
+/// button selected first. Not while away, not over another dialog, not when the view is gone.
+fn open_confirm(app: &mut App, c: Checked) {
+    let id = sanitize(&c.id);
+    if app.away.on {
+        let n = app.t("orch_monitor.away_refused");
+        return app.warn(n);
+    }
+    if !shown(app) || app.dialog.is_some() {
+        let n = app.tf("orch_monitor.ready", &[("id", &id)]);
+        return app.info(n);
+    }
+    let mut lines: Vec<String> = Vec::new();
+    if !c.safety.is_empty() {
+        lines.push(format!("⚠ {}", app.t("orch_monitor.band")));
+        for s in c.safety.iter().take(SAFETY_SHOWN) {
+            let text: String = s.text.trim().chars().take(SAFETY_LINE).collect();
+            lines.push(app.tf(
+                "orch_monitor.confirm_safety_line",
+                &[
+                    ("file", &sanitize(&s.target)),
+                    ("line", &s.line),
+                    ("text", &sanitize(&text)),
+                ],
+            ));
+        }
+        lines.push(String::new());
+    }
+    let (title, buttons, cancel) = match c.kind {
+        ProposalKind::Code => {
+            let act = match act(app) {
+                Ok(a) => a,
+                Err(e) => return app.warn(e),
+            };
+            let dir = sanitize(&act.work.dir.display().to_string());
+            if act.task_board.is_none() {
+                let n = app.tf("orch_monitor.code_no_board", &[("id", &id), ("dir", &dir)]);
+                return app.warn(n);
+            }
+            lines.push(app.tf("orch_monitor.confirm_task", &[("dir", &dir)]));
+            (
+                app.tf("orch_monitor.confirm_task_title", &[("id", &id)]),
+                vec![
+                    app.t("orch_monitor.btn_task"),
+                    app.t("orch_monitor.btn_cancel"),
+                ],
+                1,
+            )
+        }
+        ProposalKind::Text => {
+            lines.push(app.tf(
+                "orch_monitor.confirm_dest",
+                &[("dest", &dest_label(app.lang(), c.destination))],
+            ));
+            let switch = match c.destination {
+                Destination::Repo => app.t("orch_monitor.btn_to_override"),
+                Destination::Override => app.t("orch_monitor.btn_to_repo"),
+            };
+            (
+                app.tf("orch_monitor.confirm_title", &[("id", &id)]),
+                vec![
+                    app.t("orch_monitor.btn_approve"),
+                    switch,
+                    app.t("orch_monitor.btn_cancel"),
+                ],
+                2,
+            )
+        }
+    };
+    lines.push(app.t("orch_monitor.confirm_files").to_owned());
+    for (t, b) in &c.blobs {
+        lines.push(format!("  {}  blob {}", sanitize(t), short(b)));
+    }
+    lines.push(app.tf("orch_monitor.confirm_hash", &[("hash", &short(&c.hash))]));
+    let mut dialog = ConfirmDialog::new(title, lines.join("\n"), &buttons);
+    dialog.selected = cancel;
+    app.open_dialog(
+        DialogWidget::Confirm(dialog),
+        DialogAction::MonitorApprove {
+            id: c.id,
+            hash: c.hash,
+            destination: c.destination,
+            blobs: c.blobs,
+            kind: c.kind,
+        },
+    );
+}
+
+/// A button of the confirm dialog: 0 approves (creates the task for code), 1 of a text proposal
+/// switches the destination (checked again, then the dialog reopens), anything else cancels.
+pub fn answer_confirm(
+    app: &mut App,
+    id: &str,
+    hash: &str,
+    destination: Destination,
+    blobs: &BTreeMap<String, String>,
+    kind: ProposalKind,
+    button: usize,
+) {
+    match (kind, button) {
+        (_, 0) => approve_confirmed(app, id, hash, destination, blobs),
+        (ProposalKind::Text, 1) => {
+            start_check(app, id, Some(other(destination)), JobKind::Check);
+        }
+        _ => {}
+    }
+}
+
+/// The confirm dialog's Approve (the user's keypress and yes, AC-M9): the only place a
+/// [`UserApproval`] is built. It binds exactly the body the dialog showed (id, hash,
+/// destination, blobs, still waiting in the store); the proposal is marked `applying` in the same
+/// store write and the approval moves into the landing thread, where it ends with the landing.
+/// Refused while away, while a job runs, in a window that cannot act, and when the stored body
+/// moved on since the dialog opened (the user presses `a` again).
+pub fn approve_confirmed(
+    app: &mut App,
+    id: &str,
+    hash: &str,
+    destination: Destination,
+    blobs: &BTreeMap<String, String>,
+) {
+    if app.is_remote() {
+        return;
+    }
+    if app.away.on {
+        let n = app.t("orch_monitor.away_refused");
+        return app.warn(n);
+    }
+    if let Some((busy, _)) = app.ai.mon_watch.busy() {
+        let n = app.tf("orch_monitor.busy", &[("id", &sanitize(busy))]);
+        return app.warn(n);
+    }
+    let act = match act(app) {
+        Ok(a) => a,
+        Err(e) => return app.warn(e),
+    };
+    let lang = act.lang;
+    let has_board = act.task_board.is_some();
+    let mut approval: Option<UserApproval> = None;
+    let mut why: Option<String> = None;
+    let mut mr = 0;
+    let written = update(&act.store, |f| {
+        approval = None;
+        why = None;
+        let next_mr = f
+            .mrs
+            .iter()
+            .map(|m| m.n)
+            .max()
+            .unwrap_or(0)
+            .max(f.seq.mr)
+            .saturating_add(1);
+        // One D1 landing at a time on the work clone, and none while an earlier one is not
+        // settled: only the next start's reconcile settles it (AC-M9), never a landing.
+        let unsettled = f.mrs.iter().find(|m| m.phase.in_progress()).map(|m| m.n);
+        let landing = f
+            .proposals
+            .iter()
+            .find(|p| {
+                p.proposal.id != id
+                    && p.state == ProposalState::Applying
+                    && p.proposal.kind == ProposalKind::Text
+                    && p.proposal.destination == Destination::Repo
+            })
+            .map(|p| p.proposal.id.clone());
+        let Some(r) = f.proposals.iter_mut().find(|p| p.proposal.id == id) else {
+            why = Some(i18n::tf(lang, "orch_monitor.gone", &[("id", &id)]));
+            return;
+        };
+        let p = &r.proposal;
+        let same = r.state == ProposalState::Waiting
+            && p.content_hash == hash
+            && p.destination == destination
+            && &p.target_blobs == blobs
+            && mon_validate::content_hash(p) == p.content_hash;
+        if !same {
+            why = Some(i18n::tf(lang, "orch_monitor.changed", &[("id", &id)]));
+            return;
+        }
+        if p.kind == ProposalKind::Code && !has_board {
+            let dir = act.work.dir.display().to_string();
+            why = Some(i18n::tf(
+                lang,
+                "orch_monitor.code_no_board",
+                &[("id", &id), ("dir", &dir)],
+            ));
+            return;
+        }
+        if p.kind == ProposalKind::Text && destination == Destination::Repo {
+            if let Some(n) = unsettled {
+                why = Some(i18n::tf(
+                    lang,
+                    "orch_monitor.landing_unsettled",
+                    &[("id", &id), ("n", &n)],
+                ));
+                return;
+            }
+            if let Some(other) = &landing {
+                why = Some(i18n::tf(lang, "orch_monitor.busy", &[("id", other)]));
+                return;
+            }
+        }
+        approval = Some(UserApproval::from_confirm_dialog(p));
+        r.state = ProposalState::Applying;
+        if p.kind == ProposalKind::Text && destination == Destination::Repo {
+            f.seq.mr = next_mr;
+            mr = next_mr;
+        }
+    });
+    if let Err(e) = written {
+        let n = app.tf(
+            "orch_monitor.store_failed",
+            &[("error", &sanitize(&e.to_string()))],
+        );
+        return app.warn(n);
+    }
+    if let Some(why) = why {
+        refresh_now(app);
+        return app.warn(sanitize(&why));
+    }
+    let Some(approval) = approval else {
+        return;
+    };
+    let job_id = id.to_owned();
+    let job_act = act.clone();
+    if !spawn_job(app, id, JobKind::Apply, move |cancel| {
+        Done::Applied(apply(&job_act, approval, &job_id, mr, cancel))
+    }) {
+        // The approval died with the closure; the proposal waits again.
+        let _ = update(&act.store, |f| {
+            set_state(f, id, ProposalState::Applying, ProposalState::Waiting)
+        });
+    }
+    refresh_now(app);
+}
+
+/// Sets `id`'s state to `to` when it is `from`.
+fn set_state(f: &mut MonitorFile, id: &str, from: ProposalState, to: ProposalState) {
+    if let Some(r) = f
+        .proposals
+        .iter_mut()
+        .find(|p| p.proposal.id == id && p.state == from)
+    {
+        r.state = to;
+    }
+}
+
+fn now_unix() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// The landing (job thread), by class and approved destination. The approval is checked again
+/// against the stored body and the current base by each path (`check_approval`), so nothing the
+/// store holds is trusted on its own (SEC-M4, SEC-M12).
+fn apply(
+    act: &Act,
+    approval: UserApproval,
+    id: &str,
+    mr: u32,
+    cancel: Arc<AtomicBool>,
+) -> Vec<Note> {
+    let lang = act.lang;
+    let (stored, rules, findings) = {
+        let g = lock(&act.store);
+        let f = g.data();
+        match f.proposals.iter().find(|p| p.proposal.id == id) {
+            Some(r) if r.state == ProposalState::Applying => (
+                r.proposal.clone(),
+                rules_of(f, &r.scan_id),
+                f.findings
+                    .iter()
+                    .map(|x| x.finding.clone())
+                    .collect::<Vec<Finding>>(),
+            ),
+            _ => return vec![warn(i18n::tf(lang, "orch_monitor.gone", &[("id", &id)]))],
+        }
+    };
+    let ctx = ProposalContext {
+        destination: approval.destination(),
+        identifiers: &act.identifiers,
+        rules_findings: &rules,
+    };
+    let back = |to: ProposalState| {
+        let _ = update(&act.store, |f| {
+            set_state(f, id, ProposalState::Applying, to)
+        });
+    };
+    match (stored.kind, approval.destination()) {
+        (ProposalKind::Code, _) => {
+            let Some((feature, board_lock)) = &act.task_board else {
+                back(ProposalState::Waiting);
+                let dir = act.work.dir.display().to_string();
+                return vec![warn(i18n::tf(
+                    lang,
+                    "orch_monitor.code_no_board",
+                    &[("id", &id), ("dir", &dir)],
+                ))];
+            };
+            let made = crate::orch::mon_task::create_task(
+                &act.work.dir,
+                feature,
+                Access::Owner(Arc::clone(board_lock)),
+                &approval,
+                &stored,
+                &findings,
+                now_unix(),
+            );
+            match made {
+                Ok(c) => {
+                    back(ProposalState::Task);
+                    vec![info(i18n::tf(
+                        lang,
+                        "orch_monitor.task_added",
+                        &[("id", &id), ("row", &c.row_id), ("file", &c.data_file)],
+                    ))]
+                }
+                Err(e) => {
+                    back(ProposalState::Waiting);
+                    vec![warn(i18n::tf(
+                        lang,
+                        "orch_monitor.task_failed",
+                        &[("id", &id), ("error", &e.to_string())],
+                    ))]
+                }
+            }
+        }
+        (ProposalKind::Text, Destination::Repo) => {
+            apply_d1(act, &approval, &stored, ctx, mr, cancel)
+        }
+        (ProposalKind::Text, Destination::Override) => {
+            let Some(pin) = &act.pin else {
+                back(ProposalState::Waiting);
+                return vec![warn(i18n::t(lang, "orch_monitor.no_pin").to_owned())];
+            };
+            let base = match mon_validate::d2_base(&pin.source, &pin.commit, &stored.targets) {
+                Ok(b) => b,
+                Err(e) => {
+                    back(ProposalState::Waiting);
+                    return vec![warn(i18n::tf(
+                        lang,
+                        "orch_monitor.base_failed",
+                        &[("id", &id), ("error", &e)],
+                    ))];
+                }
+            };
+            let origin = match mon_store::repo_key(&act.repo) {
+                Ok(k) => k,
+                Err(e) => {
+                    back(ProposalState::Waiting);
+                    return vec![warn(i18n::tf(
+                        lang,
+                        "orch_monitor.override_failed",
+                        &[("id", &id), ("error", &e)],
+                    ))];
+                }
+            };
+            let at: String = crate::orch::mon_task::approved_time(now_unix())
+                .chars()
+                .take(16)
+                .collect();
+            let d2 = D2Apply {
+                approval: &approval,
+                stored: &stored,
+                base: &base,
+                ctx: &ctx,
+                findings: &findings,
+                at: &at,
+                origin: &origin,
+            };
+            match mon_override::apply_d2(&act.state, &d2) {
+                Ok(a) => {
+                    back(ProposalState::Override);
+                    let mut out = vec![info(i18n::tf(
+                        lang,
+                        "orch_monitor.override_added",
+                        &[("id", &id), ("n", &a.n)],
+                    ))];
+                    if let Err(e) = a.proposal_file {
+                        out.push(warn(i18n::tf(
+                            lang,
+                            "orch_monitor.override_file_failed",
+                            &[("n", &a.n), ("error", &e)],
+                        )));
+                    }
+                    out
+                }
+                Err(OverrideError::Approval(ApprovalError::Stale(t))) => {
+                    back(ProposalState::Stale);
+                    vec![warn(i18n::tf(
+                        lang,
+                        "orch_monitor.override_stale",
+                        &[("id", &id), ("targets", &t.join(", "))],
+                    ))]
+                }
+                Err(e) => {
+                    back(ProposalState::Waiting);
+                    vec![warn(i18n::tf(
+                        lang,
+                        "orch_monitor.override_failed",
+                        &[("id", &id), ("error", &e)],
+                    ))]
+                }
+            }
+        }
+    }
+}
+
+/// D1 (job thread): MR-`mr` lands through `mon_apply::apply_d1`; each phase is stored before
+/// the next step. Commits of earlier landings that ended without landing are dropped through
+/// `Landing::left`; nothing else is settled here (`reconcile` runs once, at the runtime's start:
+/// it fetches and removes `.vr-ide-gate-*` checkouts, which must not happen while another
+/// vr-ide's gate may use the shared scratch folder). `cancel` stops the plugin's check at quit.
+fn apply_d1(
+    act: &Act,
+    approval: &UserApproval,
+    stored: &crate::orch::mon_model::Proposal,
+    ctx: ProposalContext<'_>,
+    mr: u32,
+    cancel: Arc<AtomicBool>,
+) -> Vec<Note> {
+    let lang = act.lang;
+    let id = stored.id.as_str();
+    let mut out: Vec<Note> = Vec::new();
+    let work = match mon_apply::open_work(&act.work) {
+        Ok(w) => w,
+        Err(kind) => {
+            let _ = update(&act.store, |f| {
+                set_state(f, id, ProposalState::Applying, ProposalState::Waiting)
+            });
+            out.push(warn(
+                mon_apply::Notice {
+                    proposal: id.to_owned(),
+                    kind,
+                }
+                .text(lang),
+            ));
+            return out;
+        }
+    };
+    let left = mon_apply::abandoned(lock(&act.store).data());
+    let gate = PluginCheck {
+        cancel: Some(cancel),
+        ..PluginCheck::default()
+    };
+    let scratch = act.state.join(mon_override::TEAM_DIR);
+    let landing = Landing {
+        work: &work,
+        gate: &gate,
+        scratch: &scratch,
+        ctx,
+        left: &left,
+    };
+    let mut stored_phase = |rec: &crate::orch::mon_model::MrRecord| {
+        let _ = update(&act.store, |f| mon_apply::upsert(f, rec));
+    };
+    let applied = mon_apply::apply_d1(&landing, approval, stored, mr, &mut stored_phase);
+    if let Err(e) = update(&act.store, |f| mon_apply::record_applied(f, id, &applied)) {
+        out.push(warn(i18n::tf(
+            lang,
+            "orch_monitor.store_failed",
+            &[("error", &e.to_string())],
+        )));
+    }
+    let merged = matches!(applied.outcome, mon_apply::Outcome::Merged { .. });
+    let text = applied.notice.text(lang);
+    out.push(if merged { info(text) } else { warn(text) });
+    out
+}
+
+// ---------------------------------------------------------------- the keys
+
+fn pick_proposal(app: &mut App) {
+    let n = app.t("orch_monitor.pick_proposal");
+    app.info(n);
+}
+
+/// `a`: checks the selected proposal on its destination's base; the confirm dialog follows.
+fn approve_key(app: &mut App) {
+    let Sel::Proposal { id, state, kind, .. } = selected(app) else {
+        return pick_proposal(app);
+    };
+    if !OPEN.contains(&state) {
+        let n = app.tf(
+            "orch_monitor.not_open",
+            &[("id", &sanitize(&id)), ("state", &state_name(state))],
+        );
+        return app.info(n);
+    }
+    if app.away.on {
+        let n = app.t("orch_monitor.away_refused");
+        return app.warn(n);
+    }
+    // A code proposal with no task board here is refused before any fetch or check.
+    if kind == ProposalKind::Code && can_act(app) && !has_task_board(app) {
+        let dir = sanitize(&work_dir(app).display().to_string());
+        let n = app.tf(
+            "orch_monitor.code_no_board",
+            &[("id", &sanitize(&id)), ("dir", &dir)],
+        );
+        return app.warn(n);
+    }
+    start_check(app, &id, None, JobKind::Check);
+}
+
+/// The ai-dev-team work clone the actions use.
+fn work_dir(app: &App) -> PathBuf {
+    #[cfg(test)]
+    if let Some(h) = &app.ai.mon_watch.hooks {
+        return h.work.dir.clone();
+    }
+    WorkConfig::new(&app.ai.mon_watch.state_dir(), &app.settings.team).dir
+}
+
+/// `d` and `team.monitor_destination`: the selected text proposal checked on the other
+/// destination's base and stored so (AC-M12: re-validated and re-hashed before approve runs).
+fn destination_key(app: &mut App) {
+    let Sel::Proposal {
+        id,
+        state,
+        kind,
+        destination,
+    } = selected(app)
+    else {
+        return pick_proposal(app);
+    };
+    if kind != ProposalKind::Text {
+        let n = app.t("orch_monitor.pick_text");
+        return app.info(n);
+    }
+    if !OPEN.contains(&state) {
+        let n = app.tf(
+            "orch_monitor.not_open",
+            &[("id", &sanitize(&id)), ("state", &state_name(state))],
+        );
+        return app.info(n);
+    }
+    start_check(app, &id, Some(other(destination)), JobKind::Switch);
+}
+
+/// `team.monitor_destination`: [`destination_key`] on the shown view's selection.
+pub fn destination(app: &mut App) {
+    if app.is_remote() {
+        return;
+    }
+    if !shown(app) {
+        let n = app.t("orch_monitor.act_closed");
+        return app.info(n);
+    }
+    destination_key(app);
+}
+
+/// `r`: asks for the optional reason of a reject.
+fn reject_key(app: &mut App) {
+    let Sel::Proposal { id, state, .. } = selected(app) else {
+        return pick_proposal(app);
+    };
+    if !OPEN.contains(&state) {
+        let n = app.tf(
+            "orch_monitor.not_open",
+            &[("id", &sanitize(&id)), ("state", &state_name(state))],
+        );
+        return app.info(n);
+    }
+    if let Err(e) = act(app) {
+        return app.warn(e);
+    }
+    let title = app.tf("orch_monitor.reject_title", &[("id", &sanitize(&id))]);
+    let label = app.t("orch_monitor.reject_label");
+    app.open_dialog(
+        DialogWidget::Prompt(PromptDialog::new(title, label, "")),
+        DialogAction::MonitorReject { id },
+    );
+}
+
+/// The reject prompt was submitted (an empty text is no reason): the proposal is `rejected` with
+/// the reason, which the next draft digest lists (`mon_run`). Not for the proposal a job works on.
+pub fn reject_confirmed(app: &mut App, id: &str, text: &str) {
+    if app.is_remote() {
+        return;
+    }
+    let act = match act(app) {
+        Ok(a) => a,
+        Err(e) => return app.warn(e),
+    };
+    if app.ai.mon_watch.busy().is_some_and(|(p, _)| p == id) {
+        let n = app.tf("orch_monitor.busy", &[("id", &sanitize(id))]);
+        return app.warn(n);
+    }
+    let reason: String = text.trim().chars().take(REASON_MAX).collect();
+    let mut found = None;
+    let written = update(&act.store, |f| {
+        found = None;
+        if let Some(r) = f.proposals.iter_mut().find(|p| p.proposal.id == id) {
+            found = Some(r.state);
+            if OPEN.contains(&r.state) {
+                r.state = ProposalState::Rejected;
+                r.reject_reason = (!reason.is_empty()).then(|| reason.clone());
+            }
+        }
+    });
+    let id = sanitize(id);
+    match (written, found) {
+        (Err(e), _) => {
+            let n = app.tf(
+                "orch_monitor.store_failed",
+                &[("error", &sanitize(&e.to_string()))],
+            );
+            app.warn(n);
+        }
+        (Ok(()), None) => {
+            let n = app.tf("orch_monitor.gone", &[("id", &id)]);
+            app.warn(n);
+        }
+        (Ok(()), Some(s)) if !OPEN.contains(&s) => {
+            let n = app.tf(
+                "orch_monitor.not_open",
+                &[("id", &id), ("state", &state_name(s))],
+            );
+            app.warn(n);
+        }
+        (Ok(()), Some(_)) => {
+            let n = app.tf("orch_monitor.rejected", &[("id", &id)]);
+            app.info(n);
+        }
+    }
+    refresh_now(app);
+}
+
+/// `x`: asks before an override entry is removed.
+fn remove_key(app: &mut App) {
+    match selected(app) {
+        Sel::Override(n) => {
+            let title = app.tf("orch_monitor.remove_title", &[("n", &n)]);
+            let message = app.t("orch_monitor.remove_message");
+            let mut dialog = ConfirmDialog::new(
+                title,
+                message,
+                &[
+                    app.t("orch_monitor.btn_remove"),
+                    app.t("orch_monitor.btn_cancel"),
+                ],
+            );
+            dialog.selected = 1;
+            app.open_dialog(
+                DialogWidget::Confirm(dialog),
+                DialogAction::MonitorRemoveOverride { n },
+            );
+        }
+        Sel::Dropped => {
+            let file = app
+                .ai
+                .mon_watch
+                .state_dir()
+                .join(mon_override::TEAM_DIR)
+                .join(mon_override::OVERRIDES_FILE);
+            let n = app.tf(
+                "orch_monitor.dropped_note",
+                &[("file", &sanitize(&file.display().to_string()))],
+            );
+            app.info(n);
+        }
+        _ => {
+            let n = app.t("orch_monitor.pick_override");
+            app.info(n);
+        }
+    }
+}
+
+/// Remove was chosen: `OVR-<n>` and its index line go (the next leader start no longer gets it).
+pub fn remove_confirmed(app: &mut App, n: u32) {
+    if app.is_remote() {
+        return;
+    }
+    let state = app.ai.mon_watch.state_dir();
+    let note = match mon_override::remove(&state, n) {
+        Ok(true) => app.tf("orch_monitor.removed", &[("n", &n)]),
+        Ok(false) => app.tf("orch_monitor.remove_gone", &[("n", &n)]),
+        Err(e) => {
+            let n = app.tf(
+                "orch_monitor.remove_failed",
+                &[("n", &n), ("error", &sanitize(&e.to_string()))],
+            );
+            app.warn(n);
+            return refresh_now(app);
+        }
+    };
+    app.info(note);
+    refresh_now(app);
+}
+
 // ---------------------------------------------------------------- the switch
 
 /// `Team: Monitor On/Off` (AC-M1, SEC-M10): flips the repo's switch in the monitor store. Only
-/// the window that holds the orchestrator lock writes; a viewer window (another vr-ide
-/// orchestrates) and a window with no team runtime get a notice and write nothing. The command
-/// refuses a remote window and an active SSH place before this runs.
+/// the window that holds the orchestrator lock writes, through the runtime's one Owner handle
+/// when its monitor runs; a viewer window (another vr-ide orchestrates) and a window with no team
+/// runtime get a notice and write nothing. The command refuses a remote window and an active SSH
+/// place before this runs.
 pub fn toggle(app: &mut App) {
     if app.is_remote() {
         return;
     }
-    let (repo, lock) = match app.orch.get() {
+    let (repo, lock, runtime_store) = match app.orch.get() {
         None => {
             let note = app.t("orch_monitor.toggle_none");
             app.info(note);
             return;
         }
         Some(o) => match o.lock() {
-            Some(l) => (o.repo().to_path_buf(), l.clone()),
+            Some(l) => (o.repo().to_path_buf(), l.clone(), o.monitor_store()),
             // No lock: another vr-ide orchestrates this repo.
             None => {
                 let note = app.t("orch_monitor.toggle_viewer");
@@ -482,29 +1881,41 @@ pub fn toggle(app: &mut App) {
             }
         },
     };
-    let state = app.ai.mon_watch.state_dir();
-    let w = &mut app.ai.mon_watch;
-    if w.owner
-        .as_ref()
-        .is_none_or(|(held, _)| !Arc::ptr_eq(held, &lock) || !lock.held())
-    {
-        match MonitorStore::open(&state, &repo, Access::Owner(lock.clone())) {
-            Ok(s) => w.owner = Some((lock, s)),
-            Err(e) => {
-                w.owner = None;
-                return failed(app, &e);
+    let result = match runtime_store {
+        // The runtime's handle: no second Owner open (it would reset approvals).
+        Some(store) => {
+            let mut g = self::lock(&store);
+            match g.toggle() {
+                Err(MonStoreError::Stale { .. }) => g.toggle(),
+                r => r,
             }
         }
-    }
-    let Some((_, store)) = &mut w.owner else {
-        return;
+        None => {
+            let state = app.ai.mon_watch.state_dir();
+            let w = &mut app.ai.mon_watch;
+            if w.owner
+                .as_ref()
+                .is_none_or(|(held, _)| !Arc::ptr_eq(held, &lock) || !lock.held())
+            {
+                match MonitorStore::open(&state, &repo, Access::Owner(lock.clone())) {
+                    Ok(s) => w.owner = Some((lock, s)),
+                    Err(e) => {
+                        w.owner = None;
+                        return failed(app, &e);
+                    }
+                }
+            }
+            let Some((_, store)) = &mut w.owner else {
+                return;
+            };
+            // Another writer moved the file on since this handle read it: the handle holds the
+            // newer state now and the flip is made on that.
+            match store.toggle() {
+                Err(MonStoreError::Stale { .. }) => store.toggle(),
+                r => r,
+            }
+        }
     };
-    let mut result = store.toggle();
-    // Another writer moved the file on since this handle read it: the handle holds the newer
-    // state now and the flip is made on that.
-    if matches!(result, Err(MonStoreError::Stale { .. })) {
-        result = store.toggle();
-    }
     match result {
         Ok(on) => {
             let note = if on {
@@ -527,3 +1938,7 @@ fn failed(app: &mut App, e: &MonStoreError) {
     );
     app.warn(note);
 }
+
+#[cfg(test)]
+#[path = "monitor_approve_tests.rs"]
+mod approve_tests;

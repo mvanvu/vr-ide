@@ -56,7 +56,7 @@ const REAP_WAIT: Duration = Duration::from_secs(1);
 mod monitor;
 #[cfg(test)]
 mod monitor_tests;
-pub use monitor::{MON_TICK, MonitorSetup};
+pub use monitor::{MON_TICK, MonitorSetup, mon6_identifiers};
 
 /// Where the runtime keeps its sockets, logs and the workers' plugin copy.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -700,6 +700,16 @@ impl Orchestrator {
     /// None for a viewer, without a monitor, and during the reconcile.
     pub fn monitor_store(&self) -> Option<Arc<Mutex<super::mon_store::MonitorStore>>> {
         self.monitor.as_ref()?.store()
+    }
+
+    /// MON-6 identifiers of this repo's run as the monitor's scan uses them (the repo folder
+    /// name and the Files paths of the leader view's board), so the approve-time check of the
+    /// Monitor view judges a proposal against the same set the scan did.
+    pub fn monitor_identifiers(&self) -> Vec<String> {
+        match &self.monitor {
+            Some(m) => m.identifiers(&self.repo),
+            None => mon6_identifiers(&self.repo, None),
+        }
     }
 
     /// A monitor stage runs now.
