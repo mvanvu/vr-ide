@@ -596,15 +596,32 @@ pub(crate) mod tests {
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
     }
 
-    static PREVIOUS_CALLS: AtomicUsize = AtomicUsize::new(0);
+    /// Messages the "previous" hook was handed. The hook is process-wide, so a panic of any other
+    /// test thread lands here too: tests look only for their own marker text.
+    static PREVIOUS_MSGS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    fn previous_saw(marker: &str) -> usize {
+        let m = PREVIOUS_MSGS.lock().unwrap_or_else(|p| p.into_inner());
+        m.iter().filter(|s| s.contains(marker)).count()
+    }
+
+    fn kept_with(kept: &[String], marker: &str) -> usize {
+        kept.iter().filter(|s| s.contains(marker)).count()
+    }
     fn no_restore() {}
 
     /// Installs a counting "previous" hook and then ours; returns the state.
     fn counted_hook(dir: &Path) -> &'static RecoveryState {
         let rs = leaked_state();
-        PREVIOUS_CALLS.store(0, SeqCst);
-        std::panic::set_hook(Box::new(|_| {
-            PREVIOUS_CALLS.fetch_add(1, SeqCst);
+        PREVIOUS_MSGS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+        std::panic::set_hook(Box::new(|info| {
+            PREVIOUS_MSGS
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(info.to_string());
         }));
         install_hook_for(rs, dir.join("r"), no_restore, std::thread::current().id());
         rs
@@ -617,16 +634,23 @@ pub(crate) mod tests {
         let rs = counted_hook(state.path());
         // Without the TUI (before it starts, after it is restored) the previous hook prints.
         let _ = std::thread::spawn(|| panic!("early worker")).join();
-        assert_eq!(PREVIOUS_CALLS.load(SeqCst), 1);
-        assert!(rs.take_deferred().is_empty());
+        assert_eq!(previous_saw("early worker"), 1);
+        assert_eq!(kept_with(&rs.take_deferred(), "early worker"), 0);
         rs.set_tui_active(true);
         let _ = std::thread::spawn(|| panic!("highlighter exploded")).join();
         let _ = std::panic::take_hook();
-        assert_eq!(PREVIOUS_CALLS.load(SeqCst), 1, "printed over the TUI");
+        assert_eq!(
+            previous_saw("highlighter exploded"),
+            0,
+            "printed over the TUI"
+        );
         let kept = rs.take_deferred();
-        assert_eq!(kept.len(), 1, "{kept:?}");
-        assert!(kept[0].contains("highlighter exploded"), "{kept:?}");
-        assert!(rs.take_deferred().is_empty(), "taken once");
+        assert_eq!(kept_with(&kept, "highlighter exploded"), 1, "{kept:?}");
+        assert_eq!(
+            kept_with(&rs.take_deferred(), "highlighter exploded"),
+            0,
+            "taken once"
+        );
     }
 
     #[test]
@@ -641,12 +665,22 @@ pub(crate) mod tests {
         let _ = std::panic::take_hook();
         let kept = rs.take_deferred();
         assert_eq!(kept.len(), MAX_DEFERRED + 1, "{kept:?}");
-        assert!(kept[0].contains("again 0"));
-        assert!(
-            kept.last().unwrap().contains("and 5 more"),
-            "{:?}",
-            kept.last()
-        );
+        let tail = kept.last().unwrap();
+        // Panics of other test threads may take slots or add to the count; with none seen the
+        // result is exact.
+        let foreign = kept[..kept.len() - 1]
+            .iter()
+            .filter(|m| !m.contains("again "))
+            .count();
+        let more: usize = tail
+            .strip_prefix("and ")
+            .and_then(|r| r.strip_suffix(" more worker panics"))
+            .and_then(|n| n.parse().ok())
+            .unwrap_or_else(|| panic!("{kept:?}"));
+        assert!(more >= 5, "{tail:?}");
+        if foreign == 0 && more == 5 {
+            assert!(kept[0].contains("again 0"));
+        }
     }
 
     #[test]
@@ -657,11 +691,10 @@ pub(crate) mod tests {
         rs.set_tui_active(true);
         let main = std::panic::catch_unwind(|| panic!("main (expected by the test)"));
         assert!(main.is_err());
-        let before = PREVIOUS_CALLS.load(SeqCst);
         let _ = std::thread::spawn(|| panic!("late worker")).join();
         let _ = std::panic::take_hook();
-        assert_eq!(PREVIOUS_CALLS.load(SeqCst), before + 1, "late panic lost");
-        assert!(rs.take_deferred().is_empty());
+        assert_eq!(previous_saw("late worker"), 1, "late panic lost");
+        assert_eq!(kept_with(&rs.take_deferred(), "late worker"), 0);
     }
 
     /// A local window with one SSH place `bob@devbox` and two modified tabs of the same path

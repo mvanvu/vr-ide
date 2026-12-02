@@ -193,6 +193,10 @@ const LOCAL_STATE: &[&str] = &[
     // them through `prio`; docker checks its local socket. Reached only from a cleanup pass.
     "cleanup/cat/mod.rs",
     "cleanup/cat/docker.rs",
+    // DC5: the project search walks the LOCAL start folders (`cleanup.code_roots`, the recent
+    // workspace folders of `<state>/recent.toml` and this window's LOCAL roots) and removes
+    // confirmed items through `fsx`. Reached only from a cleanup pass.
+    "cleanup/cat/projects.rs",
     // DC4: the tool caches size the folder each tool names (walk, canonicalize) and read the
     // user's `/proc` entries for the busy check. Reached only from a cleanup pass.
     "cleanup/cat/tools.rs",
@@ -238,6 +242,7 @@ const MARKED: &[(&str, &str, usize)] = &[
     ("ai/board_tab.rs", "guarded", 1),
     ("ai/mod.rs", "guarded", 2),
     ("ai/mod.rs", "local-state", 2),
+    ("ai/monitor_tab.rs", "guarded", 1),
     ("ai/picker.rs", "local-state", 1),
     ("ai/restore.rs", "guarded", 2),
     ("ai/review.rs", "guarded", 1),

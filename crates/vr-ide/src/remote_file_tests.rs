@@ -78,6 +78,16 @@ fn write_all(dir: &Path, files: &[(&str, &[u8])]) {
 /// A remote window on `W` whose decoy holds `local_files` and whose server folder holds
 /// `remote_files`; the watcher runs (as `main` starts it).
 fn window(local_files: &[(&str, &[u8])], remote_files: &[(&str, &[u8])]) -> (App, Fixture) {
+    window_on_host(local_files, remote_files, None)
+}
+
+/// [`window`] whose server reports `host` as its name (the real one is the machine's, and a
+/// dialog wraps its text by that length).
+fn window_on_host(
+    local_files: &[(&str, &[u8])],
+    remote_files: &[(&str, &[u8])],
+    host: Option<&str>,
+) -> (App, Fixture) {
     let tmp = tempfile::tempdir().unwrap();
     let base = tmp.path().canonicalize().unwrap();
     let local = base.join("ws");
@@ -89,7 +99,16 @@ fn window(local_files: &[(&str, &[u8])], remote_files: &[(&str, &[u8])]) -> (App
     write_all(&local, local_files);
     write_all(&remote, remote_files);
     let install = tempfile::tempdir().unwrap();
-    let (r, handle) = vr_remote::testkit::remote_at(install.path(), &prefix);
+    let (r, handle) = vr_remote::testkit::remote_with_info(
+        install.path(),
+        Some(&prefix),
+        vr_remote::testkit::session_options(),
+        |info| {
+            if let Some(h) = host {
+                info.host = h.into();
+            }
+        },
+    );
     let rfs = RemoteFs::new(r.clone());
     assert_eq!(rfs.open_root(&local).unwrap(), local);
     let (mut app, _) = test_app(&local);
@@ -1244,7 +1263,8 @@ fn remote_file_quit_save_all_with_a_slow_save_stays_open_and_modified() {
 #[test]
 fn remote_file_link_prompt_in_vietnamese_at_80x24() {
     use ratatui::{Terminal, backend::TestBackend};
-    let (mut app, fx) = window(&[], &[]);
+    // 31 characters: the length of the host name the snapshot was blessed with.
+    let (mut app, fx) = window_on_host(&[], &[], Some("host-of-thirty-one-characters-x"));
     app.settings.language = crate::i18n::Lang::Vi;
     let outside = fx.remote.parent().unwrap().join("outside.txt");
     fs::write(&outside, "secret\n").unwrap();

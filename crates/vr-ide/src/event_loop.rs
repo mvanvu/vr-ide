@@ -299,6 +299,10 @@ pub fn background_pass(app: &mut App, now: Instant) {
     if crate::ai::board_tab::poll(app, now) {
         app.dirty = true;
     }
+    // The Monitor view re-reads the monitor store while shown, and the new-proposal notice (M8).
+    if crate::ai::monitor_tab::poll(app, now) {
+        app.dirty = true;
+    }
     // An "AI: Start Team" whose copy check answered starts its session.
     if crate::ai::team_start::poll(app) {
         app.dirty = true;
