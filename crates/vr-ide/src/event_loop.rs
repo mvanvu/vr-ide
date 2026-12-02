@@ -356,6 +356,10 @@ impl StepState {
 
 /// Hands one input event to the app.
 fn handle_event(app: &mut App, event: Event) {
+    // The user is at the machine: auto away mode ends and its idle clock starts over (AW-2).
+    if matches!(event, Event::Key(_) | Event::Paste(_) | Event::Mouse(_)) {
+        crate::ai::away::user_input(app, Instant::now());
+    }
     match event {
         Event::Key(k) => app.handle_key(k),
         Event::Paste(s) => app.handle_paste(&s),
