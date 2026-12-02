@@ -1080,11 +1080,11 @@ fn cleanup_view_plan_line_shows_tool_text_safely() {
         .find(|l| l.contains("docker_tagged"))
         .expect("the crafted item's plan line");
     assert!(
-        !line.contains('\u{202e}') && !line.contains('\u{1b}'),
+        !line.contains('\u{202e}') && !line.contains('\u{1b}') && !line.contains('\t'),
         "{line}"
     );
     assert!(
-        line.contains("<U+202E>") && line.contains("^J") && line.contains("^["),
+        line.contains("\\u{202e}") && line.contains("\\n") && line.contains("\\u{1b}"),
         "made visible: {line}"
     );
     assert!(

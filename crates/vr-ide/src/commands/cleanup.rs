@@ -1165,13 +1165,12 @@ fn run_pass(
         } else {
             let _ = tx.send(Msg::Start(i, th.flow()));
             // The plan line: what the user confirmed, before the category's own lines. Key,
-            // label and argv come from tools and paths: shown with control and direction
-            // characters made visible (CWE-117), never cut, so the argv stays exact.
-            let safe = crate::ui::safe_text::sanitize;
+            // label and argv come from tools and paths; `Log::line` escapes control and
+            // direction characters (CWE-117), so the argv stays exact and unambiguous.
             let what = if item.argv.is_empty() {
-                format!("move aside, then remove {}", safe(&item.label))
+                format!("move aside, then remove {}", item.label)
             } else {
-                safe(&log::quote_argv(&item.argv))
+                log::quote_argv(&item.argv)
             };
             log.line(
                 engine::now_secs(),
@@ -1179,7 +1178,7 @@ fn run_pass(
                     "view: confirmed {}/{n}: {}: {} ({} bytes): {what}",
                     i + 1,
                     item.category,
-                    safe(&item.key),
+                    item.key,
                     item.bytes
                 ),
             );
