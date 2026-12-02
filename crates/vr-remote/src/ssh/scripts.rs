@@ -413,6 +413,15 @@ mod tests {
             .unwrap();
     }
 
+    /// The temp folder as a home the scripts accept: `$HOME` writable by group or others is an
+    /// unsafe parent (42), and a temp folder made under a umask such as 002 is group-writable.
+    fn private_home(tmp: &tempfile::TempDir) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tmp.path().canonicalize().unwrap();
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
+        home
+    }
+
     /// The names in folder `p`, sorted.
     fn names(p: &Path) -> Vec<String> {
         let mut v: Vec<String> = std::fs::read_dir(p)
@@ -444,7 +453,7 @@ mod tests {
     fn forget_uninstall_script_removes_only_the_helper_files() {
         use std::fs;
         let tmp = tempfile::tempdir().unwrap();
-        let home = tmp.path().canonicalize().unwrap();
+        let home = private_home(&tmp);
         let d = InstallDir::default();
         let root = home.join(".vr-ide-server");
         let v = installed(&root);
@@ -515,7 +524,7 @@ mod tests {
     #[test]
     fn forget_uninstall_script_leaves_a_home_backup_folder_alone() {
         let tmp = tempfile::tempdir().unwrap();
-        let home = tmp.path().canonicalize().unwrap();
+        let home = private_home(&tmp);
         let d = InstallDir::Abs(home.to_str().unwrap().into());
         let backup = home.join("backup-202612011200");
         private_dir(&backup);
@@ -543,7 +552,7 @@ mod tests {
             }
         }
         let tmp = tempfile::tempdir().unwrap();
-        let home = tmp.path().canonicalize().unwrap();
+        let home = private_home(&tmp);
         let d = InstallDir::default();
         let v = installed(&home.join(".vr-ide-server"));
         let helper = Running(
@@ -569,13 +578,33 @@ mod tests {
     #[test]
     fn forget_uninstall_script_reports_what_it_could_not_remove() {
         let tmp = tempfile::tempdir().unwrap();
-        let home = tmp.path().canonicalize().unwrap();
+        let home = private_home(&tmp);
         let d = InstallDir::default();
         let v = installed(&home.join(".vr-ide-server"));
         private_dir(&v.join("log.d"));
         std::fs::write(v.join("log.d/z"), "y").unwrap();
         assert_eq!(run_uninstall(&home, &d, "ok"), (Some(EXIT_LEFT), false));
         assert_eq!(names(&v), ["log.d"]);
+    }
+
+    /// SEC-R1: a `$HOME` writable by group or others is an unsafe parent of the install folder:
+    /// the uninstall refuses it (42) and removes nothing, whatever the umask of the run.
+    #[test]
+    fn forget_uninstall_script_refuses_a_home_writable_by_others() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let home = private_home(&tmp);
+        let d = InstallDir::default();
+        let v = installed(&home.join(".vr-ide-server"));
+        for mode in [0o770, 0o707] {
+            std::fs::set_permissions(&home, std::fs::Permissions::from_mode(mode)).unwrap();
+            assert_eq!(
+                run_uninstall(&home, &d, "ok"),
+                (Some(EXIT_BAD_DIR), false),
+                "{mode:o}"
+            );
+            assert_eq!(names(&v), ["log", "log.1", "vr-server"], "{mode:o}");
+        }
     }
 
     #[test]

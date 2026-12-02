@@ -278,6 +278,7 @@ fn unmatched(app: &App, id: PlaceId) -> bool {
 /// The regular files of this user in `dir` (a link is never followed) whose name has an `@`
 /// and whose part before the first `@` passes `keep`, sorted.
 fn copies(dir: &Path, keep: &dyn Fn(&str) -> bool) -> Vec<PathBuf> {
+    // place: local-state (vr-ide's own recovery folder on this machine, never a server path)
     let Ok(rd) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
@@ -292,8 +293,10 @@ fn copies(dir: &Path, keep: &dyn Fn(&str) -> bool) -> Vec<PathBuf> {
         })
         .map(|e| e.path())
         .filter(|p| {
+            // place: local-state (a file of vr-ide's own recovery folder; a link is not followed)
             std::fs::symlink_metadata(p).is_ok_and(|m| {
                 use std::os::unix::fs::MetadataExt;
+                // place: local-state (the metadata just read)
                 m.file_type().is_file() && m.uid() == me
             })
         })
@@ -316,6 +319,7 @@ fn delete_recovery(app: &App, files: &[PathBuf]) -> (usize, Vec<String>) {
             failed.push(name);
             continue;
         }
+        // place: local-state (a listed copy in vr-ide's own recovery folder, checked above)
         match std::fs::remove_file(f) {
             Ok(()) => deleted += 1,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}

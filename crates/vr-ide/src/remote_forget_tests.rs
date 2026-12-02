@@ -118,6 +118,21 @@ fn copy_of(app: &App, id: PlaceId, dir: &Path, name: &str) -> PathBuf {
     p
 }
 
+/// The session file in `dir` as vr-ide writes it (0600): `session::start` ignores one that is
+/// writable by others, which a plain write under a umask such as 002 makes.
+fn write_session(dir: &Path, body: &str) {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(dir.join(crate::session::SESSION_FILE))
+        .unwrap()
+        .write_all(body.as_bytes())
+        .unwrap();
+}
+
 /// The place's close and the helper removal ran, and [`crate::remote::forget::tick`] told it.
 fn settle_forget(app: &mut App) {
     crate::remote::wait_closed(app);
@@ -169,12 +184,11 @@ fn ssh_lines(app: &App) -> Vec<String> {
 fn forget_removes_every_vr_ide_record_of_the_target() {
     let mut w = Tied(world(true, vec![Script::Ok]));
     let sess = tempfile::tempdir().unwrap();
-    fs::write(
-        sess.path().join(crate::session::SESSION_FILE),
+    write_session(
+        sess.path(),
         "[[ssh]]\ntarget = \"bob@h\"\nfolders = [\"/home/bob/proj\"]\n\
          [[ssh]]\ntarget = \"alice@h\"\nfolders = [\"/home/alice/web\"]\n",
-    )
-    .unwrap();
+    );
     let started = crate::session::start(sess.path());
     crate::session::restore(&mut w.app, started.restore);
     let ids: Vec<PlaceId> = w.app.places.all().iter().map(|s| s.id()).collect();
@@ -318,15 +332,60 @@ fn forget_leaves_dot_ssh_untouched() {
         "no new ssh run but the connect's"
     );
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/remote/forget.rs");
-    let code: String = fs::read_to_string(src)
-        .unwrap()
-        .lines()
-        .filter(|l| !l.trim_start().starts_with("//"))
-        .collect::<Vec<_>>()
-        .join("\n");
+    let code = forget_code(&fs::read_to_string(src).unwrap());
     for word in [".ssh", "known_hosts", "home_dir", "\"HOME\"", "ControlPath"] {
         assert!(!code.contains(word), "forget.rs names {word}");
     }
+}
+
+/// The code lines of `src` as [`forget_leaves_dot_ssh_untouched`] searches them: comments
+/// dropped, and the SSH-place accessors `Places::ssh` / `ssh_mut` (`app.places.ssh(id)`), which
+/// name no folder, masked so that `.ssh` is found only where code could name `~/.ssh`.
+fn forget_code(src: &str) -> String {
+    src.lines()
+        .filter(|l| !l.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n")
+        .replace("app.places.ssh(", "app.places#ssh(")
+        .replace("app.places.ssh_mut(", "app.places#ssh_mut(")
+}
+
+/// The mask of [`forget_code`] hides only the place accessors: every way code could name
+/// `~/.ssh` is still found.
+#[test]
+fn forget_code_scan_still_finds_a_dot_ssh_path() {
+    for line in [
+        "let d = home.join(\".ssh\");",
+        "let d = format!(\"{h}/.ssh/config\");",
+        "let d = PathBuf::from(\"~/.ssh\");",
+        "let d = app.places.ssh(id).map(|_| home.join(\".ssh\"));",
+    ] {
+        assert!(forget_code(line).contains(".ssh"), "{line}");
+    }
+    assert!(
+        !forget_code("let s = app.places.ssh(id); let m = app.places.ssh_mut(id);")
+            .contains(".ssh")
+    );
+    assert!(forget_code("// home.join(\".ssh\")").is_empty());
+}
+
+/// D213: the in-use notice names both reasons a helper can still run (another vr-ide, or this
+/// place's own helper still shutting down), in English and Vietnamese; it keeps the folder.
+#[test]
+fn forget_in_use_notice_names_both_reasons() {
+    use crate::i18n::{Lang, tf};
+    // A folder without "vr-ide" in it, so the reasons alone must name it.
+    let a: [(&str, &dyn std::fmt::Display); 2] = [("target", &"bob@h"), ("dir", &"/opt/h")];
+    assert_eq!(
+        tf(Lang::En, "rforget.helper_in_use", &a),
+        "bob@h: a vr-server is still running there: another vr-ide, or this place's helper \
+         still shutting down; the helper was left in place in /opt/h"
+    );
+    assert_eq!(
+        tf(Lang::Vi, "rforget.helper_in_use", &a),
+        "bob@h: vẫn còn một vr-server đang chạy ở đó: một vr-ide khác, hoặc chương trình trợ \
+         giúp của nơi này vẫn đang tắt; chương trình trợ giúp được giữ nguyên ở /opt/h"
+    );
 }
 
 /// AC-S7: the question comes before anything is removed and names the recovery copies (count
@@ -427,17 +486,18 @@ fn forget_live_place_disconnects_first_and_removes_helper() {
 fn forget_says_when_the_helper_is_in_use_or_not_removed() {
     use vr_remote::error::ConnectError;
     use vr_remote::ssh::install::Uninstalled;
-    let cases: [(Result<Uninstalled, ConnectError>, &str); 2] = [
-        (Ok(Uninstalled::InUse), "rforget.helper_in_use"),
+    // `true`: the in-use notice is expected, else the failed one.
+    let cases: [(Result<Uninstalled, ConnectError>, bool); 2] = [
+        (Ok(Uninstalled::InUse), true),
         (
             Err(ConnectError::Ssh {
                 code: Some(vr_remote::ssh::scripts::EXIT_LEFT),
                 tail: String::new(),
             }),
-            "rforget.helper_failed",
+            false,
         ),
     ];
-    for (outcome, key) in cases {
+    for (outcome, in_use) in cases {
         let mut w = Tied(world(true, vec![Script::Ok]));
         *w.fake.uninstall_answer.lock().unwrap() = Some(outcome);
         let id = connect_place(&mut w, "bob@h");
@@ -448,7 +508,12 @@ fn forget_says_when_the_helper_is_in_use_or_not_removed() {
         assert_eq!(w.fake.uninstalls.lock().unwrap().len(), 1);
         let a: [(&str, &dyn std::fmt::Display); 2] =
             [("target", &"bob@h"), ("dir", &"~/.vr-ide-server")];
-        let said = w.app.tf(key, &a);
+        // Literal keys, so the i18n call-site scan sees both.
+        let (key, said) = if in_use {
+            ("in_use", w.app.tf("rforget.helper_in_use", &a))
+        } else {
+            ("failed", w.app.tf("rforget.helper_failed", &a))
+        };
         let removed = w.app.tf("rforget.helper_removed", &[("target", &"bob@h")]);
         let all = notices(&w.app);
         assert!(
@@ -535,11 +600,10 @@ fn forget_keeps_the_helper_a_place_on_the_same_server_uses() {
 fn forget_a_disconnected_place_says_the_helper_stays() {
     let mut w = Tied(world(true, vec![]));
     let sess = tempfile::tempdir().unwrap();
-    fs::write(
-        sess.path().join(crate::session::SESSION_FILE),
+    write_session(
+        sess.path(),
         "[[ssh]]\ntarget = \"bob@h\"\nfolders = [\"/home/bob/proj\"]\n",
-    )
-    .unwrap();
+    );
     let started = crate::session::start(sess.path());
     crate::session::restore(&mut w.app, started.restore);
     let id = w.app.places.all()[0].id();
@@ -593,7 +657,7 @@ fn forget_finds_the_recovery_copies_of_a_saved_place_not_connected_yet() {
     };
     let mut w = Tied(world(true, vec![]));
     let sess = tempfile::tempdir().unwrap();
-    fs::write(sess.path().join(crate::session::SESSION_FILE), &saved).unwrap();
+    write_session(sess.path(), &saved);
     let started = crate::session::start(sess.path());
     crate::session::restore(&mut w.app, started.restore);
     let id = w.app.places.all()[0].id();
@@ -629,11 +693,10 @@ fn forget_finds_the_recovery_copies_of_a_saved_place_not_connected_yet() {
 fn forget_of_an_old_entry_says_its_recovery_copies_cannot_be_matched() {
     let mut w = Tied(world(true, vec![]));
     let sess = tempfile::tempdir().unwrap();
-    fs::write(
-        sess.path().join(crate::session::SESSION_FILE),
+    write_session(
+        sess.path(),
         "[[ssh]]\ntarget = \"bob@h\"\nfolders = [\"/home/bob/proj\"]\n",
-    )
-    .unwrap();
+    );
     let started = crate::session::start(sess.path());
     crate::session::restore(&mut w.app, started.restore);
     let id = w.app.places.all()[0].id();
