@@ -1226,7 +1226,10 @@ impl Job {
         }
     }
 
-    fn first_message(&self) -> String {
+    /// The first stdin message. A monitor stage's brief gets one more sentence naming the run's
+    /// pinned snapshot `snapshot` (its `--add-dir`), so the model reads the rule files there and
+    /// nowhere else (P3 M5b).
+    fn first_message(&self, snapshot: &Path) -> String {
         match self {
             Job::Task {
                 start: Start::New { brief },
@@ -1236,9 +1239,18 @@ impl Job {
                 start: Start::Resume,
                 ..
             } => RESUME_PROMPT.to_owned(),
-            Job::Monitor { brief, .. } => brief.clone(),
+            Job::Monitor { brief, .. } => monitor_brief(brief, snapshot),
         }
     }
+}
+
+/// `brief` plus the sentence that names the read-only snapshot folder of the rule files.
+pub fn monitor_brief(brief: &str, snapshot: &Path) -> String {
+    format!(
+        "{brief}\n\nThe ai-dev-team rule files are in the read-only snapshot folder {}; read rule \
+         files only there.",
+        snapshot.display()
+    )
 }
 
 fn supervise(
@@ -1420,7 +1432,7 @@ fn launch(
         drop(child); // kills the group and reaps it
         return Err(WorkerError::Bind(pid));
     }
-    Ok((child, job.first_message()))
+    Ok((child, job.first_message(&files.plugin_dir)))
 }
 
 /// Forwards stream-json lines; any output restarts the stall clock. A line longer than
@@ -2482,7 +2494,14 @@ esac
         assert!(!read(&fx, "env.1").contains(&token));
         assert!(!read(&fx, "env.1").contains("VR_IDE_"));
         let first: Value = serde_json::from_str(&read(&fx, "stdin.1")).unwrap();
-        assert_eq!(first["message"]["content"], MONITOR_BRIEF);
+        // M5b: the brief names the snapshot folder it was given as `--add-dir`.
+        assert_eq!(
+            first["message"]["content"],
+            format!(
+                "{MONITOR_BRIEF}\n\nThe ai-dev-team rule files are in the read-only snapshot \
+                 folder {copy_s}; read rule files only there."
+            )
+        );
 
         // One token for this stage, bound to the live pid before the brief, then revoked.
         let pid = w.pid();

@@ -11,6 +11,7 @@ pub mod folder_picker;
 pub mod layout;
 pub mod orch_agent;
 pub mod orch_board;
+pub mod orch_monitor;
 pub mod palette;
 pub mod remote_view;
 pub mod safe_text;
@@ -143,6 +144,7 @@ mod tests {
     mod i18n_view_tests;
     mod orch_agent_tests;
     mod orch_board_tests;
+    mod orch_monitor_tests;
     mod palette_detail;
     mod preview;
     mod welcome_tests;

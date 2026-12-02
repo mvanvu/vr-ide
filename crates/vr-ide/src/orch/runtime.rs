@@ -363,13 +363,25 @@ impl Orchestrator {
     /// pinned snapshot; another leader's workers keep their own run. False when the token is
     /// unknown (revoked) or the tools are off.
     pub fn pin_run(&self, token: &super::mcp::Token, run: worker::PinnedRun) -> bool {
+        self.pin_run_with_overrides(token, run, None)
+    }
+
+    /// [`Orchestrator::pin_run`] with the (number, proposal hash) of the overrides in the
+    /// leader's system prompt ([`super::mon_override::ForLeader::kept`]), its monitor_status
+    /// baseline.
+    pub fn pin_run_with_overrides(
+        &self,
+        token: &super::mcp::Token,
+        run: worker::PinnedRun,
+        prompt_overrides: Option<super::tools::OverrideKeys>,
+    ) -> bool {
         let (Some(t), Some(s)) = (&self.tools, &self.server) else {
             return false;
         };
         let Some(key) = s.key_of(token) else {
             return false;
         };
-        t.pin_run(key, run);
+        t.pin_run_with_overrides(key, run, prompt_overrides);
         true
     }
 
@@ -1813,6 +1825,8 @@ mod tests {
                 "commit_task",
                 "heavy_status",
                 "merge_task",
+                "monitor_ack",
+                "monitor_status",
                 "next_ready",
                 "report_verdict",
                 "run_heavy",
