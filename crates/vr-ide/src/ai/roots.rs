@@ -11,7 +11,8 @@
 //!    files) and a PreToolUse hook, `vr-ide hook-roots <roots file>`. No permission mode is set
 //!    (D141): claude's own mode applies, so shell commands keep their prompts. Not granted:
 //!    the native team leader (D142, SEC-O9), a claude older than [`MIN_CLAUDE`] (its hook
-//!    failures do not block, one notice), and a root that is `$HOME`, holds vr-ide's state or config folder, or has a line break (D143).
+//!    failures do not block, one notice), and a root that is `$HOME`, holds vr-ide's state or
+//!    config folder, or has a line break (D143).
 //! 2. The roots file `<state>/ai-usage/<stem>.roots` (0600, next to the settings file, gone
 //!    with it): the current roots, the ones taken back from this session, and vr-ide's own
 //!    folders. vr-ide rewrites it atomically on every root change ([`sync`]); one it cannot

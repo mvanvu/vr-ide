@@ -95,15 +95,16 @@ pub(crate) fn team_session(app: &App, s: &AiSession) -> bool {
     s.tool == spawn::TEAM_TOOL && !remote(app, s) && team_run(s)
 }
 
-/// The text in claude's input box on session `s`'s screen, when the box shows and no dialog
-/// does.
-fn input_line(s: &AiSession) -> Option<String> {
+/// The text on the prompt row of claude's input box on session `s`'s screen and whether the whole
+/// box is empty, when the box shows and no dialog does.
+fn input_line(s: &AiSession) -> Option<(String, bool)> {
     let (rows, _) = super::claude_screen::screen(s)?;
     let rows: Vec<&str> = rows.iter().map(String::as_str).collect();
     if super::claude_screen::dialog(&rows).is_some() {
         return None;
     }
-    super::claude_screen::input_text(&rows).map(str::to_owned)
+    let text = super::claude_screen::input_text(&rows)?.to_owned();
+    Some((text, super::claude_screen::input_empty(&rows)?))
 }
 
 /// Whether a shortcut may type into the active AI tab now: `Ok(index)` of the session, or why
@@ -116,8 +117,8 @@ pub fn check(app: &App) -> Result<usize, Refused> {
     }
     match input_line(s) {
         None => Err(Refused::NoInput),
-        Some(t) if !t.is_empty() => Err(Refused::Draft),
-        Some(_) => Ok(i),
+        Some((_, false)) => Err(Refused::Draft),
+        Some((_, true)) => Ok(i),
     }
 }
 
@@ -168,7 +169,7 @@ pub(crate) fn take_update(app: &mut App, bytes: &[u8]) -> bool {
     let Some(s) = app.ai.active_session() else {
         return false;
     };
-    if !team_session(app, s) || !input_line(s).is_some_and(|l| is_update(&l)) {
+    if !team_session(app, s) || !input_line(s).is_some_and(|(l, _)| is_update(&l)) {
         return false;
     }
     let _ = s.tab.write(b"\x05\x15");

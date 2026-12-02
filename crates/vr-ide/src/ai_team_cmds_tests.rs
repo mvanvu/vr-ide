@@ -253,8 +253,15 @@ fn a_draft_or_a_dialog_gets_a_notice_and_nothing() {
         "{:?}",
         notices(&app)
     );
+    // A draft whose first line is empty: its text goes on below the prompt row, so the box is
+    // not empty and nothing is typed into it.
+    let multi = start_agent(&mut app, &d, "multi", "", "\\n  fix the login test", false);
+    focus(&mut app, 2);
+    assert_eq!(team_cmds::check(&app), Err(Refused::Draft));
+    assert!(app.run_command(team_cmds::HANGS_UP_COMMAND, CmdArgs::None));
     assert_eq!(got(&draft), "");
     assert_eq!(got(&dialog), "");
+    assert_eq!(got(&multi), "");
 }
 
 /// vr-ide has no away mode: `/hangs-up` or `/ai-dev-team:iam-back` typed into a tab goes to

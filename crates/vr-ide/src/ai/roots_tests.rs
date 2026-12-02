@@ -1266,6 +1266,36 @@ fn a_session_that_lost_a_root_restarts_without_it() {
     assert!(e.app.ai.restarts.is_empty());
 }
 
+/// A draft whose first line is empty (its text on the row below the prompt) is a draft: the
+/// planned restart waits and the run is never hung up over it.
+#[test]
+fn a_planned_restart_waits_over_a_draft_below_an_empty_prompt_row() {
+    let mut e = Env::new();
+    let b = e.add("b");
+    let real = e.d.path().join("versions/2.1.332");
+    let text = std::fs::read_to_string(&real).unwrap();
+    let draft = text.replace(r"\342\235\257 \n", r"\342\235\257 \n  fix the login test\n");
+    assert_ne!(draft, text);
+    std::fs::write(&real, draft).unwrap();
+    e.start(0);
+    e.starts(1);
+    e.idle(0);
+    crate::ai_tests::wait_for(&e.app, 0, |s| s.contains("fix the login test"));
+    let (serial, pid) = (e.app.ai.sessions[0].serial, e.app.ai.sessions[0].tab.pid());
+    e.remove(&b);
+    assert!(e.app.ai.restarts.contains_key(&serial), "planned");
+    let t0 = Instant::now();
+    while t0.elapsed() < Duration::from_millis(2500) {
+        pass(&mut e.app, Instant::now());
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(e.app.ai.sessions[0].tab.pid(), pid);
+    assert!(e.app.ai.sessions[0].running());
+    assert!(e.app.ai.restarts.contains_key(&serial), "still planned");
+    let log = std::fs::read_to_string(&e.log).unwrap();
+    assert_eq!(log.lines().filter(|l| *l == "END").count(), 1, "{log}");
+}
+
 /// A restart (Enter on an ended session) gets the roots open now, with the grant on.
 #[test]
 fn a_restart_gets_the_roots_open_now() {

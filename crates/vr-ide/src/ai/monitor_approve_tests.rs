@@ -304,7 +304,13 @@ fn choose(app: &mut App, label: &str) {
 }
 
 /// What the open confirm dialog binds: id, hash, destination, blobs, kind.
-type Bound = (String, String, Destination, BTreeMap<String, String>, ProposalKind);
+type Bound = (
+    String,
+    String,
+    Destination,
+    BTreeMap<String, String>,
+    ProposalKind,
+);
 
 /// The values the open confirm dialog binds (what a forged answer would have to repeat).
 fn bound(app: &App) -> Bound {

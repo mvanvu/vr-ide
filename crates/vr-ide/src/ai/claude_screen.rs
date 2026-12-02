@@ -1,8 +1,8 @@
 //! What a claude session's screen shows, read from its terminal grid: a dialog that waits on the
-//! user ([`dialog`]), the text in claude's input box ([`input_text`]) and claude's idle point
-//! ([`idle`]: quiet, the idle input box empty, no dialog, no turn running, an idle footer). The
-//! planned restart ([`super::restart`]) waits for the idle point; the ai-dev-team shortcuts
-//! ([`super::team_cmds`]) never type over a draft or into a dialog.
+//! user ([`dialog`]), the text in claude's input box ([`input_text`], [`input_empty`]) and
+//! claude's idle point ([`idle`]: quiet, the idle input box empty, no dialog, no turn running,
+//! an idle footer). The planned restart ([`super::restart`]) waits for the idle point; the
+//! ai-dev-team shortcuts ([`super::team_cmds`]) never type over a draft or into a dialog.
 
 use std::time::Instant;
 
@@ -202,22 +202,40 @@ fn drawn<'a, 'b>(rows: &'b [&'a str]) -> &'b [&'a str] {
     &rows[..end]
 }
 
-/// The text in claude's input box (the prompt row right under a rule, a rule within four rows
-/// below it), if the box is on screen.
-pub fn input_text<'a>(rows: &[&'a str]) -> Option<&'a str> {
-    let rows = drawn(rows);
+/// claude's input box on screen: the prompt row (right under a rule) and its lower rule (within
+/// four rows below), searched from the bottom.
+fn input_box(rows: &[&str]) -> Option<(usize, usize)> {
     let first = rows.len().saturating_sub(super::limits::WINDOW);
     (first.max(1)..rows.len()).rev().find_map(|r| {
         let rest = super::limits::strip(rows[r])
             .1
             .strip_prefix(super::limits::PROMPTS)?;
-        let boxed = super::limits::is_rule(rows[r - 1])
-            && rows[r + 1..]
-                .iter()
-                .take(4)
-                .any(|row| super::limits::is_rule(row));
-        (boxed && (rest.is_empty() || rest.starts_with(' '))).then(|| rest.trim())
+        let lower = rows[r + 1..]
+            .iter()
+            .take(4)
+            .position(|row| super::limits::is_rule(row))?;
+        (super::limits::is_rule(rows[r - 1]) && (rest.is_empty() || rest.starts_with(' ')))
+            .then_some((r, r + 1 + lower))
     })
+}
+
+/// The text on the prompt row of claude's input box, if the box is on screen. A draft can go on
+/// below that row: [`input_empty`] says whether the whole box is empty.
+pub fn input_text<'a>(rows: &[&'a str]) -> Option<&'a str> {
+    let rows = drawn(rows);
+    let (r, _) = input_box(rows)?;
+    super::limits::strip(rows[r])
+        .1
+        .strip_prefix(super::limits::PROMPTS)
+        .map(str::trim)
+}
+
+/// Whether claude's input box holds nothing: the prompt row and every row down to the box's
+/// lower rule are blank. `None` when the box is not on screen.
+pub fn input_empty(rows: &[&str]) -> Option<bool> {
+    let rows = drawn(rows);
+    let (r, lower) = input_box(rows)?;
+    Some(input_text(rows) == Some("") && rows[r + 1..lower].iter().all(|row| blank(row)))
 }
 
 /// The session's screen as rows, or `None` while it is scrolled back (the rows are not the
@@ -246,7 +264,7 @@ pub(crate) fn idle(s: &super::AiSession, now: Instant) -> bool {
     dialog(&rows).is_none()
         && !rows.iter().any(|r| r.contains("esc to interrupt"))
         && super::switch::start_screen(&s.tool, &rows, cols) == super::switch::Shown::Ready
-        && input_text(&rows) == Some("")
+        && input_empty(&rows) == Some(true)
         && footer_idle(&rows, s.usage.as_ref())
 }
 

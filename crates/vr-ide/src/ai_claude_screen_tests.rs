@@ -495,6 +495,22 @@ fn the_input_box_text_is_read() {
     assert_eq!(screen::input_text(&rows(BASH_BOX)), None);
 }
 
+/// The input box is empty only when the prompt row and every row down to its lower rule are
+/// blank: a draft whose first line is empty still holds text.
+#[test]
+fn a_draft_below_an_empty_prompt_row_is_not_an_empty_box() {
+    let idle = "● Done.\n────────\n❯ \n────────\n  ? for shortcuts\n";
+    assert_eq!(screen::input_empty(&rows(idle)), Some(true));
+    let sides = "● Done.\n╭────────╮\n│ ❯      │\n│        │\n╰────────╯\n";
+    assert_eq!(screen::input_empty(&rows(sides)), Some(true));
+    let multi = "● Done.\n────────\n❯ \n  fix the login test\n────────\n  ? for shortcuts\n";
+    assert_eq!(screen::input_text(&rows(multi)), Some(""));
+    assert_eq!(screen::input_empty(&rows(multi)), Some(false));
+    let draft = "● Done.\n────────\n❯ half typed\n────────\n";
+    assert_eq!(screen::input_empty(&rows(draft)), Some(false));
+    assert_eq!(screen::input_empty(&rows(BASH_BOX)), None);
+}
+
 /// The footer allow-list: what an idle claude shows under its input box passes, anything else
 /// does not.
 #[test]

@@ -723,8 +723,8 @@ there. No hand-off within 15 minutes: one notice, nothing else.
 Workspace access: a claude session vr-ide starts in a local window may read, create and edit
 files in every folder of that window's workspace without asking. vr-ide passes
 `--add-dir <folder>` for each folder, and its own per-session settings file allows `Read` and
-`Edit` on those folders. No permission mode is set: claude's own mode applies (`dontAsk` in away
-mode). When you remove a folder from the workspace, every running session loses it at once: a
+`Edit` on those folders. No permission mode is set: claude's own mode applies. When
+you remove a folder from the workspace, every running session loses it at once: a
 PreToolUse hook (`vr-ide hook-roots`) reads the session's current folder list on each file tool
 call and shell command (Bash, PowerShell, Monitor) and refuses a call that names a path in a
 removed folder or runs in one. The session is then restarted on its conversation at its next idle
