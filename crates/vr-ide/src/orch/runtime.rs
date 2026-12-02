@@ -56,7 +56,7 @@ const REAP_WAIT: Duration = Duration::from_secs(1);
 mod monitor;
 #[cfg(test)]
 mod monitor_tests;
-pub use monitor::{MON_TICK, MonitorSetup};
+pub use monitor::{MON_TICK, MonitorSetup, reconcile_at_start};
 
 /// Where the runtime keeps its sockets, logs and the workers' plugin copy.
 #[derive(Debug, Clone, PartialEq, Eq)]

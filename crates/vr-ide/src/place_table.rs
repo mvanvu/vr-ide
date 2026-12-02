@@ -156,6 +156,7 @@ pub const COMMANDS: &[(&str, Where)] = &[
     ("team.report", TEAM_BOARD),
     // M8: the Monitor view reads the local monitor store; the switch writes it.
     ("team.monitor", TEAM_MONITOR),
+    ("team.monitor_destination", TEAM_MONITOR),
     ("team.monitor_toggle", TEAM_MONITOR),
 ];
 

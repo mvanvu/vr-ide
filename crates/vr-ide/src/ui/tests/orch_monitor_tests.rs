@@ -58,6 +58,7 @@ fn at(file: &MonitorFile, id: &str) -> usize {
         .position(|i| match i {
             Item::Finding(r) => r.finding.id == id,
             Item::Proposal(r) => r.proposal.id == id,
+            Item::Override(_) | Item::Dropped(_) => false,
         })
         .unwrap()
 }
