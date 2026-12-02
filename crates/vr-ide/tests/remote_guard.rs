@@ -3073,9 +3073,10 @@ fn remote_guard_spawn_cwd_per_place() {
 
 /// An unguarded mixed step ([`Sweep::mixed_window_any`]) still reports the second SSH place's
 /// mark while no tab of that place is open; with its tab opened on purpose, its bytes on the
-/// screen are that tab's and not reported.
+/// screen are that tab's and not reported. A guarded step ([`Sweep::mixed_window`]) reports
+/// them even from a tab of that place.
 #[test]
-fn remote_guard_unguarded_step_reports_the_other_mark_without_its_tab() {
+fn remote_guard_unguarded_step_reports_the_other_mark_by_guard_and_tab() {
     let _g = lock(&LOCK);
     let m = Machine::new(Layout::Plain);
     let host = Host::serving(&m);
@@ -3084,11 +3085,21 @@ fn remote_guard_unguarded_step_reports_the_other_mark_without_its_tab() {
     let shown = format!("shows {OTHER_MARK}");
     let without = sweep.step_in("no tab", None, &make, &|app| app.warn(shown.clone()));
     let file = m.decoy.join("a.txt");
-    let with = sweep.step_in("its tab", None, &make, &|app| {
+    let open_other = |app: &mut App| {
         let b = place_of(app, OTHER_TARGET);
         open_on(app, b, &file);
-    });
+    };
+    let with = sweep.step_in("its tab", None, &make, &open_other);
+    let guarded_make = || sweep.mixed_window(Active::Ssh);
+    let guarded = sweep.step_in("guarded, its tab", None, &guarded_make, &open_other);
     let end = sweep.finish();
+    assert!(
+        has(
+            &guarded,
+            "guarded, its tab: the other SSH place's content on screen"
+        ),
+        "{guarded:#?}"
+    );
     assert!(
         has(
             &without,
