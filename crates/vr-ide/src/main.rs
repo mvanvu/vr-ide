@@ -76,6 +76,9 @@ fn main() -> Result<()> {
             std::process::exit(2);
         }
     }
+    // The editor starts here: remember the binary's own file, so a remote connect after an
+    // upgrade replaced it says "restart" instead of blaming the newer packaged helper (PK4).
+    vr_remote::builds::note_exe_at_start();
     // The window process a launcher started (D95): it reports to the launcher until it shows.
     let detached = detach::take_child_flag(&mut args);
     if detached {

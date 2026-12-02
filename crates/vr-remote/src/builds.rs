@@ -8,6 +8,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Read;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use sha2::{Digest, Sha256};
@@ -101,7 +102,7 @@ pub fn cache_path(cache_dir: &Path, build: &CompiledBuild) -> PathBuf {
 /// Finds a verified helper for `triple`, in order: `<exe dir>/../share/vr-ide/server/<triple>/`,
 /// `<exe dir>/server/<triple>/`, in debug builds the workspace `dist/server/<triple>/`, then the
 /// download cache, then a download (release hashes only). A packaged file (the first two) that
-/// does not match refuses with `HelperFileMismatch`; a dev `dist/` or cached copy that does not
+/// does not match refuses (see [`packaged_mismatch`]); a dev `dist/` or cached copy that does not
 /// match is skipped. A path that is not there (or runs through a non-folder) is no candidate.
 pub fn helper_for(
     triple: &str,
@@ -115,6 +116,8 @@ pub fn helper_for(
         kind: MANIFEST_KIND,
         builds: COMPILED,
         dev_dist,
+        system_prefix: Path::new(SYSTEM_PREFIX),
+        exe_replaced: &exe_replaced,
     };
     lookup(
         &table,
@@ -134,6 +137,88 @@ struct Table<'a> {
     kind: ManifestKind,
     builds: &'a [CompiledBuild],
     dev_dist: Option<&'a Path>,
+    /// [`SYSTEM_PREFIX`]; a test root in tests.
+    system_prefix: &'a Path,
+    /// [`exe_replaced`]; asked only when a packaged helper does not match.
+    exe_replaced: &'a dyn Fn() -> bool,
+}
+
+/// Where the vr-ide package installs: `/usr/bin/vr-ide`, helpers in `/usr/share/vr-ide/server`.
+const SYSTEM_PREFIX: &str = "/usr";
+
+/// The refusal for a packaged helper that does not match the compiled hashes. When the running
+/// binary was replaced since start (an upgrade under an open window) the file is most likely the
+/// new build's helper, so the answer is a restart; otherwise the install is broken and the advice
+/// names the way it was installed (system package or scripts/install.sh).
+fn packaged_mismatch(table: &Table<'_>, opts: &HelperOptions) -> ConnectError {
+    if (table.exe_replaced)() {
+        ConnectError::ExeReplaced
+    } else if opts.exe_dir == table.system_prefix.join("bin") {
+        ConnectError::PackageHelperMismatch
+    } else {
+        ConnectError::HelperFileMismatch
+    }
+}
+
+/// What identifies the running binary's file: a replaced file (a package upgrade renames a new
+/// file over it) differs in inode or in size and modification time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ExeStamp {
+    dev: u64,
+    ino: u64,
+    size: u64,
+    mtime: i64,
+    mtime_nsec: i64,
+}
+
+static EXE_AT_START: OnceLock<Option<ExeStamp>> = OnceLock::new();
+
+/// Records the running binary's file as it is now, for [`exe_replaced`]. `main` calls it once at
+/// start; later calls change nothing.
+pub fn note_exe_at_start() {
+    EXE_AT_START.get_or_init(|| own_exe().and_then(|p| exe_stamp(&p)));
+}
+
+/// Whether the running binary's file was replaced or removed since start: the kernel names it
+/// `<path> (deleted)`, or the file at its path is no longer the one [`note_exe_at_start`] saw.
+pub fn exe_replaced() -> bool {
+    let link = std::env::current_exe().ok();
+    let now = own_exe().and_then(|p| exe_stamp(&p));
+    replaced(link.as_deref(), EXE_AT_START.get().copied().flatten(), now)
+}
+
+const DELETED: &str = " (deleted)";
+
+fn replaced(link: Option<&Path>, start: Option<ExeStamp>, now: Option<ExeStamp>) -> bool {
+    if link
+        .and_then(Path::to_str)
+        .is_some_and(|s| s.ends_with(DELETED))
+    {
+        return true;
+    }
+    // Nothing captured or nothing to compare with: no evidence, so the usual refusal stands.
+    matches!((start, now), (Some(a), Some(b)) if a != b)
+}
+
+/// The running binary's path without the kernel's ` (deleted)` mark.
+fn own_exe() -> Option<PathBuf> {
+    let p = std::env::current_exe().ok()?;
+    Some(match p.to_str().and_then(|s| s.strip_suffix(DELETED)) {
+        Some(s) => PathBuf::from(s),
+        None => p,
+    })
+}
+
+fn exe_stamp(p: &Path) -> Option<ExeStamp> {
+    use std::os::unix::fs::MetadataExt;
+    let m = fs::metadata(p).ok()?;
+    Some(ExeStamp {
+        dev: m.dev(),
+        ino: m.ino(),
+        size: m.size(),
+        mtime: m.mtime(),
+        mtime_nsec: m.mtime_nsec(),
+    })
 }
 
 fn lookup(
@@ -180,7 +265,7 @@ fn lookup(
         }
         match load(&path, &build.sha256, build.size) {
             Ok(_) => return Ok(found(path)),
-            Err(Bad::Mismatch) if packaged => return Err(ConnectError::HelperFileMismatch),
+            Err(Bad::Mismatch) if packaged => return Err(packaged_mismatch(table, opts)),
             Err(_) => {}
         }
     }
@@ -552,6 +637,12 @@ mod tests {
         opts: HelperOptions,
         build: CompiledBuild,
         bytes: Vec<u8>,
+        /// What the injected "running binary was replaced" probe answers.
+        replaced: Cell<bool>,
+        /// How often the lookup asked that probe.
+        asked: Cell<u32>,
+        /// The fixture root is the system prefix (`<root>/bin` is then the package's bin).
+        system: Cell<bool>,
     }
 
     impl Fixture {
@@ -576,6 +667,9 @@ mod tests {
                 opts,
                 build,
                 bytes,
+                replaced: Cell::new(false),
+                asked: Cell::new(0),
+                system: Cell::new(false),
             }
         }
 
@@ -616,10 +710,21 @@ mod tests {
             download: Downloader<'_>,
         ) -> Result<HelperFile, ConnectError> {
             let builds = [self.build];
+            let other_prefix = self.root.join("other-prefix");
+            let probe = || {
+                self.asked.set(self.asked.get() + 1);
+                self.replaced.get()
+            };
             let table = Table {
                 kind,
                 builds: &builds,
                 dev_dist,
+                system_prefix: if self.system.get() {
+                    &self.root
+                } else {
+                    &other_prefix
+                },
+                exe_replaced: &probe,
             };
             lookup(
                 &table,
@@ -744,6 +849,144 @@ mod tests {
         );
     }
 
+    // ---- a packaged mismatch: restart after an upgrade, reinstall advice by install kind ----
+
+    /// An upgrade under an open window: the packaged helper is the new build's.
+    fn newer_helper(f: &Fixture) -> Vec<u8> {
+        let mut newer = f.bytes.clone();
+        newer[5] ^= 1;
+        newer
+    }
+
+    #[test]
+    fn a_replaced_app_binary_turns_a_packaged_mismatch_into_restart() {
+        let f = Fixture::new(true);
+        let newer = newer_helper(&f);
+        f.put(&f.share(), &newer);
+        f.replaced.set(true);
+        assert_eq!(
+            f.run(ManifestKind::Release, None),
+            Err(ConnectError::ExeReplaced)
+        );
+        fs::remove_file(f.share()).unwrap();
+        f.put(&f.beside(), &newer);
+        assert_eq!(
+            f.run(ManifestKind::Release, None),
+            Err(ConnectError::ExeReplaced)
+        );
+        // The package path too: a restart, never "reinstall the package".
+        f.system.set(true);
+        assert_eq!(
+            f.run(ManifestKind::Release, None),
+            Err(ConnectError::ExeReplaced)
+        );
+        let text = ConnectError::ExeReplaced.to_string();
+        assert!(text.contains("restart vr-ide"), "{text}");
+        assert!(!text.contains("install"), "{text}");
+    }
+
+    #[test]
+    fn a_packaged_mismatch_without_a_replaced_binary_keeps_its_refusal() {
+        let f = Fixture::new(true);
+        f.put(&f.share(), &newer_helper(&f));
+        assert_eq!(
+            f.run(ManifestKind::Release, None),
+            Err(ConnectError::HelperFileMismatch)
+        );
+        assert_eq!(f.asked.get(), 1);
+        assert!(
+            ConnectError::HelperFileMismatch
+                .to_string()
+                .contains("scripts/install.sh")
+        );
+        // Installed as the system package (<prefix>/bin is the exe folder): apt advice.
+        f.system.set(true);
+        assert_eq!(
+            f.run(ManifestKind::Release, None),
+            Err(ConnectError::PackageHelperMismatch)
+        );
+        let text = ConnectError::PackageHelperMismatch.to_string();
+        assert!(
+            text.contains("sudo apt install --reinstall vr-ide"),
+            "{text}"
+        );
+        assert!(!text.contains("scripts/install.sh"), "{text}");
+    }
+
+    #[test]
+    fn the_replaced_probe_is_asked_only_for_a_packaged_mismatch() {
+        let f = Fixture::new(false);
+        f.replaced.set(true);
+        f.put(&f.share(), &f.bytes);
+        assert_eq!(f.run(ManifestKind::Dev, None).unwrap().path, f.share());
+        fs::remove_file(f.share()).unwrap();
+        let dist = f.root.join("dist/server");
+        f.put(&dist.join(X86).join("vr-server"), b"an older helper build");
+        f.put(&f.cache(), b"corrupt");
+        assert_eq!(
+            f.run(ManifestKind::Release, Some(&dist)),
+            Err(ConnectError::DownloadOff)
+        );
+        assert_eq!(
+            f.run(ManifestKind::Dev, Some(&dist)),
+            Err(ConnectError::NoHelperBuild)
+        );
+        assert_eq!(f.asked.get(), 0);
+    }
+
+    #[test]
+    fn replaced_reads_the_deleted_mark_and_the_file_identity() {
+        let a = ExeStamp {
+            dev: 1,
+            ino: 2,
+            size: 3,
+            mtime: 4,
+            mtime_nsec: 5,
+        };
+        let link = Path::new("/usr/bin/vr-ide");
+        assert!(!replaced(Some(link), Some(a), Some(a)));
+        let deleted = Path::new("/usr/bin/vr-ide (deleted)");
+        assert!(replaced(Some(deleted), Some(a), Some(a)));
+        assert!(replaced(Some(deleted), None, None));
+        for other in [
+            ExeStamp { ino: 9, ..a },
+            ExeStamp { dev: 9, ..a },
+            ExeStamp { size: 9, ..a },
+            ExeStamp { mtime: 9, ..a },
+            ExeStamp { mtime_nsec: 9, ..a },
+        ] {
+            assert!(replaced(Some(link), Some(a), Some(other)), "{other:?}");
+        }
+        // No capture at start, or the path cannot be read now: no evidence, no change.
+        assert!(!replaced(Some(link), None, Some(a)));
+        assert!(!replaced(Some(link), Some(a), None));
+        assert!(!replaced(None, None, None));
+    }
+
+    #[test]
+    fn a_file_renamed_over_the_path_has_another_stamp() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("vr-ide");
+        fs::write(&p, b"old build").unwrap();
+        let before = exe_stamp(&p).unwrap();
+        assert_eq!(exe_stamp(&p), Some(before));
+        // How dpkg replaces a file: a new one written beside it, renamed over it.
+        let new = d.path().join("vr-ide.dpkg-new");
+        fs::write(&new, b"old build").unwrap();
+        fs::rename(&new, &p).unwrap();
+        let after = exe_stamp(&p).unwrap();
+        assert_ne!(after, before);
+        assert!(replaced(Some(&p), Some(before), Some(after)));
+        assert_eq!(exe_stamp(&d.path().join("gone")), None);
+    }
+
+    #[test]
+    fn the_running_test_binary_is_not_reported_replaced() {
+        note_exe_at_start();
+        assert!(EXE_AT_START.get().copied().flatten().is_some());
+        assert!(!exe_replaced());
+    }
+
     #[test]
     fn non_regular_candidate_refuses_without_blocking() {
         let f = Fixture::new(false);
@@ -863,6 +1106,8 @@ mod tests {
             kind: ManifestKind::Release,
             builds: &builds,
             dev_dist: None,
+            system_prefix: Path::new(SYSTEM_PREFIX),
+            exe_replaced: &|| false,
         };
         let no_dl: Downloader<'_> = &|_, _, _, _| panic!("download not expected");
         let r = lookup(
@@ -878,6 +1123,8 @@ mod tests {
             kind: ManifestKind::Missing,
             builds: &[],
             dev_dist: None,
+            system_prefix: Path::new(SYSTEM_PREFIX),
+            exe_replaced: &|| false,
         };
         let r = lookup(
             &empty,
@@ -899,6 +1146,8 @@ mod tests {
             kind: ManifestKind::Release,
             builds: &builds,
             dev_dist: None,
+            system_prefix: Path::new(SYSTEM_PREFIX),
+            exe_replaced: &|| false,
         };
         let cancel = AtomicBool::new(false);
         cancel.store(true, Ordering::SeqCst);

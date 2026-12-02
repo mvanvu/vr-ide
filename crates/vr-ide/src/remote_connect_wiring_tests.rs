@@ -653,6 +653,8 @@ fn remote_connect_wiring_every_connect_error_has_a_catalog_text() {
     let all = [
         ConnectError::NoHelperBuild,
         ConnectError::HelperFileMismatch,
+        ConnectError::PackageHelperMismatch,
+        ConnectError::ExeReplaced,
         ConnectError::HelperFileChanged {
             path: PathBuf::from("/x/vr-server"),
         },
@@ -706,6 +708,31 @@ fn remote_connect_wiring_every_connect_error_has_a_catalog_text() {
         assert!(!en.is_empty() && !en.contains('{'), "{e:?}: {en}");
         assert!(!vi.contains('{'), "{e:?}: {vi}");
         assert_ne!(en, vi, "{e:?} has a Vietnamese text");
+    }
+}
+
+/// A window left open across an upgrade is told to restart, not to reinstall (PK4); a broken
+/// install keeps reinstall advice that names how vr-ide was installed.
+#[test]
+fn remote_connect_wiring_helper_mismatch_texts_say_restart_or_how_to_reinstall() {
+    use crate::i18n::Lang;
+    use crate::remote::connect::error_text;
+    let restart_en = error_text(Lang::En, &ConnectError::ExeReplaced);
+    assert!(restart_en.contains("restart vr-ide"), "{restart_en}");
+    assert!(restart_en.contains("/reload"), "{restart_en}");
+    assert!(!restart_en.contains("install"), "{restart_en}");
+    let restart_vi = error_text(Lang::Vi, &ConnectError::ExeReplaced);
+    assert!(restart_vi.contains("khởi động lại vr-ide"), "{restart_vi}");
+    assert!(!restart_vi.contains("install"), "{restart_vi}");
+    for lang in [Lang::En, Lang::Vi] {
+        let package = error_text(lang, &ConnectError::PackageHelperMismatch);
+        assert!(
+            package.contains("sudo apt install --reinstall vr-ide"),
+            "{package}"
+        );
+        assert!(!package.contains("scripts/install.sh"), "{package}");
+        let script = error_text(lang, &ConnectError::HelperFileMismatch);
+        assert!(script.contains("scripts/install.sh"), "{script}");
     }
 }
 
