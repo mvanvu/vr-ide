@@ -664,6 +664,16 @@ struct Grid {
     weeks: Vec<CalLine>,
     /// The blank row under the last week (with the block's bottom edge when today is in it).
     tail_gap: CalLine,
+    /// The row of `weeks` holding the edge whose other edge is in `head_gap` (`Head`) or
+    /// `tail_gap` (`Tail`), rows that can leave: the block shows both edges or neither.
+    tie: Option<(usize, Edge)>,
+}
+
+/// The optional blank row of the grid that holds one of the today block's edges.
+#[derive(Clone, Copy)]
+enum Edge {
+    Head,
+    Tail,
 }
 
 /// The month grid of the image: the weekday heading, then per week the solar days and, under
@@ -741,6 +751,15 @@ fn month_grid(date: Date, w: u16, lang: Lang, p: &Palette) -> Option<Grid> {
         head_gap: gap(0),
         weeks: rows,
         tail_gap: gap(weeks),
+        // Week `k` starts at row 3k - 1 (its blank row above it), so the gap above week k is
+        // row 3k - 1 and the gap under it row 3k + 2.
+        tie: if today_week == 0 && weeks > 1 {
+            Some((2, Edge::Head))
+        } else if today_week + 1 == weeks && today_week > 0 {
+            Some((3 * today_week - 1, Edge::Tail))
+        } else {
+            None
+        },
     })
 }
 
@@ -784,20 +803,24 @@ fn week_rows(date: Date, cell: u16, lang: Lang, p: &Palette) -> Vec<CalLine> {
         solar
             .pad_to(x)
             .push(format!("{:>3}", d.2), day_style(d, date, p));
-        if Moon::of_lunar_day(ld) != Moon::None {
-            solar.push(Moon::of_lunar_day(ld).glyph(), p.accent);
-        }
-        let short = match l {
-            Some((1, month)) if month < 10 => format!("1/{month}"),
-            Some((day, _)) => day.to_string(),
-            None => String::new(),
-        };
-        let lstyle = if d == date {
-            p.today
+        // As on the page: the moon mark right before the lunar number, a cell of air kept
+        // before the next column.
+        let (mark, num) = l
+            .map(|l| lunar_parts(l, cell - 1))
+            .unwrap_or(("", String::new()));
+        let pad = " ".repeat(usize::from(
+            3u16.saturating_sub(text_width(mark) + text_width(&num)),
+        ));
+        lunar.pad_to(x);
+        if d == date {
+            lunar.push(format!("{pad}{mark}{num}"), p.today);
         } else {
-            lunar_style(ld, p)
-        };
-        lunar.pad_to(x).push(format!("{short:>3}"), lstyle);
+            lunar.push(pad, Style::default());
+            if !mark.is_empty() {
+                lunar.push(mark, p.accent);
+            }
+            lunar.push(num, lunar_style(ld, p));
+        }
     }
     vec![head, solar, lunar]
 }
@@ -1007,6 +1030,9 @@ struct Unit {
     rich: Option<(u8, Vec<CalLine>)>,
     /// A part that only introduces the next one (a rule, a label): never the last shown.
     opener: bool,
+    /// (row of `lines`, unit, blank row of that unit): the row shows blank unless that blank
+    /// row shows too (the today block's two edges).
+    tie: Option<(usize, usize, usize)>,
 }
 
 impl Unit {
@@ -1016,6 +1042,7 @@ impl Unit {
             lines,
             rich: None,
             opener: false,
+            tie: None,
         }
     }
 
@@ -1088,17 +1115,23 @@ fn page_units(day: &Day, date: Date, w: u16, lang: Lang, p: &Palette) -> (Vec<Un
         units.push(u);
     }
     units.push(Unit::new(&[BASE, EXTRA], vec![grid.head]));
+    let weeks_unit = units.len();
     units.push(Unit {
         gaps: vec![(BASE, grid.head_gap)],
         lines: grid.weeks,
         rich: None,
         opener: false,
+        tie: grid.tie.map(|(row, edge)| match edge {
+            Edge::Head => (row, weeks_unit, 0),
+            Edge::Tail => (row, weeks_unit + 1, 0),
+        }),
     });
     units.push(Unit {
         gaps: vec![(BASE, grid.tail_gap)],
         lines: vec![legend(w, lang, p)],
         rich: None,
         opener: false,
+        tie: None,
     });
     let grid_end = units.len();
     units.push(Unit::new(&[BASE], vec![rule_line(w, p)]).opener());
@@ -1190,7 +1223,17 @@ fn take_units(units: &[Unit], keep: u8, rows: usize) -> (usize, Vec<CalLine>) {
         }
         marks.push((out.len(), u.opener));
         out.extend(gaps.into_iter().cloned());
+        let start = out.len();
         out.extend(lines.iter().cloned());
+        if let Some((row, unit, gap)) = u.tie {
+            let partner_shown = units
+                .get(unit)
+                .and_then(|p| p.gaps.get(gap))
+                .is_some_and(|(rank, _)| *rank <= keep);
+            if !partner_shown && row < lines.len() {
+                out[start + row] = CalLine::default();
+            }
+        }
     }
     while let Some(&(len, true)) = marks.last() {
         out.truncate(len);
@@ -1308,21 +1351,32 @@ fn strip_parts(
             .into_iter()
             .collect()
     };
-    let (mc, yc) = (day.month_can_chi.to_string(), day.year_can_chi.to_string());
+    // The can chi row in the hero's order (Ngày, Tháng, Năm), the day left out when the head
+    // holds it, cut from the end: the longest form that fits.
+    let head_has_day = head
+        .iter()
+        .any(|l| l.left.iter().any(|(s, _)| s == "Ngày "));
+    let can_chi = [
+        ("Ngày ", day.day_can_chi.to_string()),
+        ("Tháng ", day.month_can_chi.to_string()),
+        ("Năm ", day.year_can_chi.to_string()),
+    ];
+    let can_chi = &can_chi[usize::from(head_has_day)..];
+    let forms = (1..=can_chi.len())
+        .rev()
+        .map(|n| {
+            let mut line = CalLine::default();
+            for (i, (label, value)) in can_chi[..n].iter().enumerate() {
+                if i > 0 {
+                    line.push(" · ", p.sep);
+                }
+                line.push(*label, p.dim).push(value.clone(), p.text);
+            }
+            vec![line]
+        })
+        .collect();
     let c = STRIP_COLS;
-    let mut rest: Vec<Vec<CalLine>> = vec![first_fit(
-        vec![
-            vec![CalLine::of(&[
-                ("Tháng ", p.dim),
-                (&mc, p.text),
-                (" · ", p.sep),
-                ("Năm ", p.dim),
-                (&yc, p.text),
-            ])],
-            vec![CalLine::of(&[("Tháng ", p.dim), (&mc, p.text)])],
-        ],
-        w,
-    )];
+    let mut rest: Vec<Vec<CalLine>> = vec![first_fit(forms, w)];
     if cell > 0 {
         rest.push(week_rows(date, cell, lang, p));
         if week_has_moon(date) {

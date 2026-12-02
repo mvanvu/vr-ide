@@ -20,7 +20,7 @@ expression: t.backend()
 "                                        │                                       "
 "  GẦN ĐÂY · +2 mục khác ──────────────  │ CALENDAR              Tháng 2 · 2027  "
 "  src/main.rs                           │ Thứ Tư 10/02/2027 · Âm lịch 5/1       "
-"  src/app.rs                            │ Tháng Nhâm Dần · Năm Đinh Mùi         "
+"  src/app.rs                            │ Ngày Canh Thân · Tháng Nhâm Dần       "
 "  Cargo.toml                            │  T2   T3   T4   T5   T6   T7   CN     "
 "                                        │   8    9   10   11   12   13   14     "
 "                                        │   3    4    5    6    7    8    9     "

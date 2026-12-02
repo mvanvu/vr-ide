@@ -20,7 +20,7 @@ expression: t.backend()
 "  ctrl+`  Terminal                      │                                       "
 "  f12     AI panel                      │ CALENDAR              Month 1 · 2025  "
 "  ctrl+q  Quit                          │ Thứ Tư 01/01/2025 · Lunar 2/12        "
-"                                        │ Tháng Đinh Sửu · Năm Giáp Thìn        "
+"                                        │ Ngày Canh Ngọ · Tháng Đinh Sửu        "
 "  WORKSPACES ─────────────────────────  │  Mo   Tu   We   Th   Fr   Sa   Su     "
 "  2  team                               │             1    2    3    4    5     "
 "  3  blog                               │             2    3    4    5    6     "

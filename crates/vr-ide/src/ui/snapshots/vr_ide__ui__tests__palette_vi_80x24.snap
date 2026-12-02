@@ -20,7 +20,7 @@ expression: t.backend()
 "    └──────────────────────────────────────────────────────────────────────┘    "
 "  GẦN ĐÂY · +2 mục khác ──────────────  │ CALENDAR              Tháng 1 · 2025  "
 "  src/main.rs                           │ Thứ Tư 01/01/2025 · Âm lịch 2/12      "
-"  src/app.rs                            │ Tháng Đinh Sửu · Năm Giáp Thìn        "
+"  src/app.rs                            │ Ngày Canh Ngọ · Tháng Đinh Sửu        "
 "  Cargo.toml                            │  T2   T3   T4   T5   T6   T7   CN     "
 "                                        │             1    2    3    4    5     "
 "                                        │             2    3    4    5    6     "

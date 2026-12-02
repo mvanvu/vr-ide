@@ -2166,7 +2166,10 @@ fn w1_the_card_at_120x40_keeps_the_week_gaps_and_drops_from_the_bottom() {
             assert!(w1_blank(&rows[solar + 2]), "week {week}:\n{screen}");
         }
     }
-    assert_eq!(rows[8].trim(), "▀▀▀▀▀▀", "{screen}");
+    // The heading's blank row leaves, so the today block draws neither edge: both or none.
+    assert!(rows[8].trim().is_empty(), "{screen}");
+    let grid = rows[5..21].join("\n");
+    assert!(!grid.contains('▀') && !grid.contains('▄'), "{screen}");
     assert!(rows[20].trim_end().ends_with("trăng tròn"), "{screen}");
     assert!(rows[21].starts_with('─'), "{screen}");
     let facts: Vec<&str> = rows[22..26]
@@ -2219,7 +2222,7 @@ fn w1_the_strip_at_80x24_follows_the_page_order_and_styles() {
         let want = [
             vec!["CALENDAR".to_string(), month.to_string()],
             vec![format!("Thứ Ba 01/12/2026 · {lunar} 23/10")],
-            vec!["Tháng Kỷ Hợi · Năm Bính Ngọ".to_string()],
+            vec!["Ngày Kỷ Dậu · Tháng Kỷ Hợi".to_string()],
             vec![if lang == Lang::Vi { "T2" } else { "Mo" }.to_string()],
             vec!["1    2    3".to_string()],
             vec!["23   24   25".to_string()],
@@ -2235,6 +2238,9 @@ fn w1_the_strip_at_80x24_follows_the_page_order_and_styles() {
             }
         }
         let rest = right[top..].join("\n");
+        // The can chi row cuts from the bottom of the hero's order: Ngày, Tháng, then Năm.
+        assert!(!rest.contains("Năm Bính Ngọ"), "{rest}");
+        assert_eq!(rest.matches("Kỷ Dậu").count(), 1, "{rest}");
         assert!(
             !rest.contains("Giờ tốt") && !rest.contains("Hắc Đạo"),
             "{rest}"
@@ -2257,6 +2263,38 @@ fn w1_the_strip_at_80x24_follows_the_page_order_and_styles() {
             "no today block"
         );
     }
+    set_today(TEST_TODAY);
+}
+
+#[test]
+fn w1_the_strip_puts_the_moon_mark_before_the_lunar_day() {
+    // 28 Nov 2026: its week starts on 23 Nov, the full moon (15/10).
+    let mut app = on(welcome_app(), NOV_2026, Lang::Vi);
+    let rows = lines(&mut app, 120, 36);
+    let right = right_part(&rows, 59);
+    let head = right
+        .iter()
+        .position(|r| r.trim_start().starts_with("T2"))
+        .unwrap_or_else(|| panic!("no strip week:\n{}", right.join("\n")));
+    let (solar, lunar): (Vec<char>, Vec<char>) = (
+        right[head + 1].chars().collect(),
+        right[head + 2].chars().collect(),
+    );
+    let screen = right.join("\n");
+    assert!(!solar.contains(&'○') && !solar.contains(&'●'), "{screen}");
+    let words = |r: &[char]| {
+        r.iter()
+            .collect::<String>()
+            .split_whitespace()
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(words(&solar), ["23", "24", "25", "26", "27", "28", "29"]);
+    assert_eq!(words(&lunar), ["○15", "16", "17", "18", "19", "20", "21"]);
+    // The mark sits right before the lunar number, both under the solar day's column.
+    let x23 = solar.iter().position(|&c| c == '2').unwrap();
+    let x15 = lunar.iter().position(|&c| c == '○').unwrap();
+    assert_eq!(x15, x23 - 1, "{screen}");
     set_today(TEST_TODAY);
 }
 
