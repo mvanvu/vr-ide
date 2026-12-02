@@ -1,5 +1,6 @@
 ---
 source: crates/vr-ide/src/ui/tests/orch_monitor_tests.rs
+assertion_line: 105
 expression: "screen(&mut app, 120, 40).backend()"
 ---
 " /home/user/DEV/vr-ide                                                  │ AI                                            "
@@ -10,7 +11,7 @@ expression: "screen(&mut app, 120, 40).backend()"
 "                                    │ RAM ░░░░░░░░░░░░░░░░░░░░░ —    —  │ Leader answer: declined (not applicable)      "
 "  START ──────────────────────────  │ SWP ░░░░░░░░░░░░░░░░░░░░░ —    —  │                                               "
 "   + AI session   ctrl+f12          │ DSK ░░░░░░░░░░░░░░░░░░░░░ —    —  │ Evidence L3 (quoted from the digest)          "
-"  ctrl+p  Go to file                │                                   │ L3 10:00:00 leader bash: git add -A           "
+"  ctrl+p  Go to file                │  Disk Cleanup                     │ L3 10:00:00 leader bash: git add -A           "
 "  f1      Command palette           │ LOAD                           —  │                                               "
 "  ctrl+e  Explorer                  │ UP                             —  │ What the monitor saw                          "
 "  ctrl+o  Open file                 │                                   │ staged everything                             "

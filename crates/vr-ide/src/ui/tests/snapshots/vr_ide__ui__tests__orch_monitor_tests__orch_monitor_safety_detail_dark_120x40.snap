@@ -1,5 +1,6 @@
 ---
 source: crates/vr-ide/src/ui/tests/orch_monitor_tests.rs
+assertion_line: 86
 expression: t.backend()
 ---
 " /home/user/DEV/vr-ide                                                  │ AI                                            "
@@ -10,7 +11,7 @@ expression: t.backend()
 "                                    │ RAM ░░░░░░░░░░░░░░░░░░░░░ —    —  │ Destination: ai-dev-team repository (D1)      "
 "  START ──────────────────────────  │ SWP ░░░░░░░░░░░░░░░░░░░░░ —    —  │ Files: skills/dev-team/SKILL.md               "
 "   + AI session   ctrl+f12          │ DSK ░░░░░░░░░░░░░░░░░░░░░ —    —  │ Cites F-5                                     "
-"  ctrl+p  Go to file                │                                   │                                               "
+"  ctrl+p  Go to file                │  Disk Cleanup                     │                                               "
 "  f1      Command palette           │ LOAD                           —  │ Change (rendered by vr-ide from the validate… "
 "  ctrl+e  Explorer                  │ UP                             —  │ --- a/skills/dev-team/SKILL.md                "
 "  ctrl+o  Open file                 │                                   │ +++ b/skills/dev-team/SKILL.md                "

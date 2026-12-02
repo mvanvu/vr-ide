@@ -1,9 +1,10 @@
 ---
 source: crates/vr-ide/src/commands/cleanup_tests.rs
+assertion_line: 1238
 expression: t.backend()
 ---
 " /home/user/DEV/shop                                                                                                    "
-" Disk Cleanup                                                                                      4 selected · 7.2 GiB "
+" Disk Cleanup                                                                                4 selected · up to 7.2 GiB "
 " ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── "
 " Docker: dangling images                                                                                                "
 "  [x] 12 items                                                                                            up to 4.0 GiB "
@@ -12,12 +13,12 @@ expression: t.backend()
 "  [ ] web-old (nginx:1.19)                                                                                 size unknown "
 "      /usr/bin/docker container rm 3f2a9c1d0b7e                                                                         "
 " Docker: unused tagged images                                                                                           "
-"  [x] redis:6.2                                                                                               113.0 MiB "
+"  [x] redis:6.2                                                                                    12 d old · 113.0 MiB "
 "      /usr/bin/docker image rm sha256:aa11                                                                              "
 "  [ ] node:18-alpine                                                                                          176.0 MiB "
 "      /usr/bin/docker image rm sha256:bb22                                                                              "
 " Cargo build output (target/)                                                                                           "
-"  [x] /home/user/DEV/api/tar┌ Disk Cleanup ────────────────────────────────────────────────┐                    2.3 GiB "
+"  [x] /home/user/DEV/api/tar┌ Disk Cleanup ────────────────────────────────────────────────┐         30 d old · 2.3 GiB "
 "      move aside, then remov│ Remove 4 items (up to 7.2 GiB)? This cannot be undone.       │                            "
 "   -  /home/user/DEV/shop/ta│ Not checked by default, checked by you:                      │                    1.0 GiB "
 "      blocked: open in a vr-│ • Docker: unused tagged images: redis:6.2 (113.0 MiB)        │                            "

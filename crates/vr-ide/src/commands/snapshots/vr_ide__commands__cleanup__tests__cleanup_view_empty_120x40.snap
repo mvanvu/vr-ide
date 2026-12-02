@@ -1,9 +1,10 @@
 ---
 source: crates/vr-ide/src/commands/cleanup_tests.rs
+assertion_line: 1322
 expression: t.backend()
 ---
 " /home/user/DEV/shop                                                                                                    "
-" Disk Cleanup                                                                                          0 selected · 0 B "
+" Disk Cleanup                                                                                                           "
 " ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── "
 " Nothing to clean up: docker, build output and tool caches were checked.                                                "
 "                                                                                                                        "
@@ -40,5 +41,5 @@ expression: t.backend()
 "                                                                                                                        "
 "                                                                                                                        "
 " ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── "
-"  Clean selected…   Rescan   Close                        space check · a category · enter clean · r rescan · esc close "
+"  Rescan   Close                                                                                   r rescan · esc close "
 " /home/user/DEV/shop                                                                                                    "

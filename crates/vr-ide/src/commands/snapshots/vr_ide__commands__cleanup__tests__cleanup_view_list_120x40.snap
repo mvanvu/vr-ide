@@ -1,9 +1,10 @@
 ---
 source: crates/vr-ide/src/commands/cleanup_tests.rs
+assertion_line: 1196
 expression: t.backend()
 ---
 " /home/user/DEV/shop                                                                                                    "
-" Disk Cleanup                                                                                      2 selected · 6.3 GiB "
+" Disk Cleanup                                                                                2 selected · up to 6.3 GiB "
 " ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────── "
 " Docker: dangling images                                                                                                "
 "  [x] 12 items                                                                                            up to 4.0 GiB "
@@ -12,12 +13,12 @@ expression: t.backend()
 "  [ ] web-old (nginx:1.19)                                                                                 size unknown "
 "      /usr/bin/docker container rm 3f2a9c1d0b7e                                                                         "
 " Docker: unused tagged images                                                                                           "
-"  [ ] redis:6.2                                                                                               113.0 MiB "
+"  [ ] redis:6.2                                                                                    12 d old · 113.0 MiB "
 "      /usr/bin/docker image rm sha256:aa11                                                                              "
 "  [ ] node:18-alpine                                                                                          176.0 MiB "
 "      /usr/bin/docker image rm sha256:bb22                                                                              "
 " Cargo build output (target/)                                                                                           "
-"  [x] /home/user/DEV/api/target                                                                                 2.3 GiB "
+"  [x] /home/user/DEV/api/target                                                                      30 d old · 2.3 GiB "
 "      move aside, then remove /home/user/DEV/api/target                                                                 "
 "   -  /home/user/DEV/shop/target                                                                                1.0 GiB "
 "      blocked: open in a vr-ide window                                                                                  "

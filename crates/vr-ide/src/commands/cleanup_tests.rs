@@ -1070,8 +1070,9 @@ fn cleanup_view_plan_line_shows_tool_text_safely() {
     let plan: Vec<&str> = log
         .lines()
         .filter(|l| {
-            l.split_once(' ')
-                .is_some_and(|(_, t)| t.starts_with("view: confirmed "))
+            l.split_once(' ').is_some_and(|(_, t)| {
+                t.starts_with("view: confirmed ") && !t.starts_with("view: confirmed run:")
+            })
         })
         .collect();
     assert_eq!(plan.len(), 2, "the crafted item and the api target:\n{log}");

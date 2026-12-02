@@ -1,5 +1,6 @@
 ---
 source: crates/vr-ide/src/ui/tests/ai_view_tests.rs
+assertion_line: 123
 expression: t.backend()
 ---
 " /home/user/DEV/vr-ide                                                  │ 1 claude  2 claude@work ◆  3 new x            "
@@ -10,7 +11,7 @@ expression: t.backend()
 "                                    │ RAM ░░░░░░░░░░░░░░░░░░░░░ —    —  │   old-team                                new "
 "  START ──────────────────────────  │ SWP ░░░░░░░░░░░░░░░░░░░░░ —    —  │   work                                 1 open "
 "   + AI session   ctrl+f12          │ DSK ░░░░░░░░░░░░░░░░░░░░░ —    —  │   name personal▌                              "
-"  ctrl+p  Go to file                │                                   │   a-z 0-9 - _, for claude                     "
+"  ctrl+p  Go to file                │  Disk Cleanup                     │   a-z 0-9 - _, for claude                     "
 "  f1      Command palette           │ LOAD                           —  │ codex                                     new "
 "  ctrl+e  Explorer                  │ UP                             —  │   + Add account…                              "
 "  ctrl+o  Open file                 │                                   │ gemini                                    new "

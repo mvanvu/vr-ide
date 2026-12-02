@@ -215,7 +215,7 @@ fn place_far_caller_guards_hold_in_a_remote_window() {
     let ssh = app.active_place();
     assert!(!ssh.is_local());
     app.docs.push(
-        vr_core::Document::open_local(&crate::workspace::test_local(&root.join("a.txt")), u64::MAX)
+        vr_core::Document::open_local(&crate::workspace::test_local(root.join("a.txt")), u64::MAX)
             .unwrap(),
     );
     app.views.push(crate::app::View {
