@@ -311,6 +311,7 @@ fn procscan_sees_a_process_whose_cwd_is_under_a_folder() {
         .current_dir(busy.join("sub"))
         .spawn()
         .unwrap();
+    let pid = child.id();
     // A process that is exiting right then (no command line any more, entries hidden: seen
     // here from other tests' and other runs' children) makes one scan incomplete, as it
     // should; the janitor's next pass looks again, and so does this test, a few times.
@@ -327,15 +328,29 @@ fn procscan_sees_a_process_whose_cwd_is_under_a_folder() {
     }
     let _ = child.kill();
     let _ = child.wait();
+    // A foreign process of the host the kernel hides (non-dumpable, not ours to read) keeps the
+    // whole scan incomplete and fail-closed; this test is about the process it started.
+    let mine = format!("/proc/{pid}/");
     assert!(
-        seen.complete,
-        "every process of ours was read: {:?}",
+        !seen.unread.iter().any(|u| u.contains(&mine)),
+        "our own child was not read: {:?}",
         seen.unread
     );
-    assert!(seen.uses(&busy.canonicalize().unwrap()));
-    assert!(!seen.uses(&idle.canonicalize().unwrap()));
-    assert!(seen.runs("sleep"));
-    assert!(!seen.runs("no-such-comm-x"));
+    let busy = busy.canonicalize().unwrap();
+    let idle = idle.canonicalize().unwrap();
+    assert!(seen.paths.iter().any(|p| p.starts_with(&busy)));
+    assert!(!seen.paths.iter().any(|p| p.starts_with(&idle)));
+    assert!(seen.comms.iter().any(|c| c == "sleep"));
+    assert!(!seen.comms.iter().any(|c| c == "no-such-comm-x"));
+    if seen.complete {
+        assert!(seen.uses(&busy));
+        assert!(!seen.uses(&idle));
+        assert!(seen.runs("sleep"));
+        assert!(!seen.runs("no-such-comm-x"));
+    } else {
+        // Fail closed: an incomplete scan claims everything is used.
+        assert!(seen.uses(&idle));
+    }
 }
 
 #[test]
