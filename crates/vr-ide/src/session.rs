@@ -160,6 +160,8 @@ pub fn reload_file_name(pid: u32) -> PathBuf {
 pub const VIEW_BOARD: &str = "board";
 /// [`TeamView::kind`] of the Board view with the Agent pane open.
 pub const VIEW_AGENT: &str = "agent";
+/// [`TeamView::kind`] of the Monitor view; its data is read again from the monitor store.
+pub const VIEW_MONITOR: &str = "monitor";
 /// Longest task ID kept.
 const MAX_TASK_ID: usize = 64;
 
@@ -183,7 +185,7 @@ impl TeamView {
     /// The view as the file may keep it: a known kind, a plain task ID (agent only).
     fn sanitized(self) -> Option<TeamView> {
         match self.kind.as_str() {
-            VIEW_BOARD => Some(TeamView {
+            VIEW_BOARD | VIEW_MONITOR => Some(TeamView {
                 kind: self.kind,
                 task: String::new(),
             }),

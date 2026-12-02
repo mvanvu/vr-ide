@@ -517,3 +517,124 @@ fn session_view_held_never_overrides_a_view_the_user_opened() {
         "the saved Agent pane was put over the user's view"
     );
 }
+
+// ---- M11 (AC-M15): the Monitor view across a restart ----------------------------------------
+
+use crate::ai::monitor_tab;
+use crate::ai::monitor_tab_tests::{Fx, fx, sample};
+
+/// A window on the monitor fixture's repo whose session folder is `sess`, restored like a start.
+fn launch_monitor(f: &Fx, sess: &std::path::Path) -> App {
+    let mut started = session::start(sess);
+    if started.workspace.is_empty() {
+        started.workspace = Workspace::single(f.repo.clone());
+    }
+    let mut app = App::with_workspace(
+        started.workspace,
+        Keymap::load(None).0,
+        Settings::default(),
+        Box::new(MemoryClipboard::new()),
+    );
+    app.ai.mon_watch.set_state(f.state.clone());
+    session::restore(&mut app, started.restore);
+    crate::ai::restore::from_session(&mut app);
+    app
+}
+
+fn render_120x40(app: &mut App) -> String {
+    use ratatui::{Terminal, backend::TestBackend};
+    let mut t = Terminal::new(TestBackend::new(120, 40)).unwrap();
+    t.draw(|fr| crate::ui::render(fr, app)).unwrap();
+    let buf = t.backend().buffer();
+    (0..buf.area.height)
+        .map(|y| {
+            (0..buf.area.width)
+                .map(|x| buf[(x, y)].symbol().to_string())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn session_view_monitor_round_trips_kind_only_and_rereads_the_store_live() {
+    let f = fx();
+    let sess = f.state.parent().unwrap().join("sess");
+    let mut store = f.owner();
+    store.update(|file| *file = sample()).unwrap();
+    let mut app = launch_monitor(&f, &sess);
+    monitor_tab::show(&mut app);
+    assert!(monitor_tab::shown(&app));
+    session::save_on_quit(&mut app);
+    let body = std::fs::read_to_string(sess.join(SESSION_FILE)).unwrap();
+    assert!(body.contains("kind = \"monitor\""), "{body}");
+    // The kind only: no finding text, no run path, no store path, no task.
+    let view = body.split("[view]").nth(1).unwrap();
+    assert_eq!(
+        view.lines().filter(|l| l.contains('=')).count(),
+        1,
+        "{view}"
+    );
+    assert!(!body.contains("git add"), "{body}");
+    assert!(!body.contains("not applicable"), "{body}");
+    assert!(!body.contains(".ai-dev-team"), "{body}");
+    assert!(!body.contains("monitor.json"), "{body}");
+    drop(app);
+
+    // The restart reads the store again: a finding written meanwhile is on the restored tab.
+    store
+        .update(|file| {
+            let mut late = crate::ai::monitor_tab_tests::finding(
+                "F-9",
+                crate::orch::mon_model::FindingClass::RunFix,
+            );
+            late.finding.text = "written while vr-ide was down".into();
+            file.findings.push(late);
+        })
+        .unwrap();
+    let mut app = launch_monitor(&f, &sess);
+    assert!(monitor_tab::shown(&app));
+    assert!(app.ai.board.is_none());
+    assert_eq!(
+        crate::ai::restore::capture_view(&app).map(|v| v.kind),
+        Some(session::VIEW_MONITOR.to_string())
+    );
+    let screen = render_120x40(&mut app);
+    // Rows are cut at the panel width: the live read shows as the header counts and the new row.
+    assert!(
+        screen.contains("8 findings · 7 proposals (1 waiting)"),
+        "{screen}"
+    );
+    assert!(screen.contains("F-9   open"), "{screen}");
+}
+
+#[test]
+fn session_view_monitor_unknown_kind_is_ignored_without_failing_the_restore() {
+    let f = fx();
+    let sess = f.state.parent().unwrap().join("sess");
+    for kind in ["monitor2", "Monitor", "monitor-old", ""] {
+        let _ = std::fs::remove_dir_all(&sess);
+        std::fs::create_dir_all(&sess).unwrap();
+        session::create_private_dir_for_tests(&sess);
+        let body = format!(
+            "roots = [\"{}\"]\n[view]\nkind = \"{kind}\"\n",
+            f.repo.display()
+        );
+        std::fs::write(sess.join(SESSION_FILE), body).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(
+            sess.join(SESSION_FILE),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        let app = launch_monitor(&f, &sess);
+        assert!(!monitor_tab::shown(&app), "{kind}");
+        assert!(app.ai.monitor.is_none(), "{kind}");
+        assert!(app.ai.board.is_none(), "{kind}");
+        assert_eq!(
+            app.workspace.roots().len(),
+            1,
+            "{kind}: the restore went on"
+        );
+    }
+}
