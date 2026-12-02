@@ -638,3 +638,81 @@ fn session_view_monitor_unknown_kind_is_ignored_without_failing_the_restore() {
         );
     }
 }
+
+/// A view the user opens during the wait stays theirs: the saved view is not put over a Monitor
+/// view (`Mark.monitor` tells the two panels apart).
+#[test]
+fn session_view_held_is_dropped_when_the_user_opens_the_monitor_during_the_wait() {
+    let t = tree(true);
+    team_session_with_agent_view(&t);
+    let mut app = launch_with_team(&t);
+    assert!(app.ai.restore_view.is_some());
+    app.ai.mon_watch.set_state(t.state.join("mon-state"));
+    crate::ai::monitor_tab::show(&mut app);
+    assert_eq!(
+        crate::ai::restore::capture_view(&app).map(|v| v.kind),
+        Some(session::VIEW_MONITOR.to_string()),
+        "the held Agent view was kept over the user's Monitor view"
+    );
+    settle(&mut app);
+    assert!(app.ai.restore_view.is_none());
+    assert!(
+        app.ai.board.is_none(),
+        "the saved Agent pane was put over the user's Monitor view"
+    );
+}
+
+/// QC: a hostile session file (long or path values, extra keys) neither crashes the restore nor
+/// leaves a long value, a path or an extra key in the file saved again.
+#[test]
+fn session_view_monitor_hostile_values_are_dropped_and_not_saved_again() {
+    let f = fx();
+    let sess = f.state.parent().unwrap().join("sess");
+    let long = "z".repeat(100_000);
+    let cases = [
+        format!("kind = \"monitor\"\ntask = \"{long}\"\nextra = \"{long}\"\n"),
+        "kind = \"/etc/passwd\"\n".to_string(),
+        format!("kind = \"{long}\"\n"),
+    ];
+    for view in cases {
+        let _ = std::fs::remove_dir_all(&sess);
+        std::fs::create_dir_all(&sess).unwrap();
+        session::create_private_dir_for_tests(&sess);
+        let body = format!("roots = [\"{}\"]\n[view]\n{view}", f.repo.display());
+        std::fs::write(sess.join(SESSION_FILE), body).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(
+            sess.join(SESSION_FILE),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        let mut app = launch_monitor(&f, &sess);
+        session::save_on_quit(&mut app);
+        let out = std::fs::read_to_string(sess.join(SESSION_FILE)).unwrap();
+        assert!(!out.contains("zzzz"), "a long value was kept");
+        assert!(!out.contains("passwd"), "{out}");
+        assert!(!out.contains("extra"), "{out}");
+        assert!(!out.contains("task"), "{out}");
+    }
+}
+
+/// SEC-M10: a remote window never opens the Monitor view from a saved kind.
+#[test]
+fn session_view_monitor_kind_on_a_remote_window_opens_nothing() {
+    let t = tree(false);
+    let (mut app, _) = crate::app_tests::test_app(&t.repo);
+    let install = tempfile::tempdir().unwrap();
+    let (remote, _handle) = vr_remote::testkit::remote(install.path());
+    let fs = vr_remote::fs::RemoteFs::new(remote.clone());
+    app.become_remote(crate::place::RemotePlace::new(
+        remote,
+        std::sync::Arc::new(fs),
+    ))
+    .expect("a local window turns remote");
+    let view = TeamView {
+        kind: session::VIEW_MONITOR.into(),
+        task: String::new(),
+    };
+    crate::ai::restore::restore_view(&mut app, &view);
+    assert!(app.ai.monitor.is_none());
+}
