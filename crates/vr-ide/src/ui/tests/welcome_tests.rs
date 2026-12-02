@@ -163,7 +163,6 @@ fn welcome_shows_the_dashboard_parts_at_120x40() {
     for needle in [
         "SYSTEM",
         "START",
-        "RECENT",
         "VR-IDE",
         "CPU 37%",
         "58 s",
@@ -181,7 +180,6 @@ fn welcome_shows_the_dashboard_parts_at_120x40() {
         "48 MiB",
         "0.3% of RAM",
         "main · 1,284 files",
-        "src/main.rs",
         "ctrl+p",
         "Go to file",
         "f1",
@@ -195,6 +193,13 @@ fn welcome_shows_the_dashboard_parts_at_120x40() {
         assert!(screen.contains(needle), "{needle:?} missing:\n{screen}");
     }
     assert!(screen.contains("ctrl+o"), "ctrl+o missing:\n{screen}");
+    // The calendar page has priority over the recent files (D177): they show when the whole page
+    // still fits under the START block, so on a tall screen.
+    let tall = lines(&mut app, 120, 80).join("\n");
+    for needle in ["RECENT", "src/main.rs"] {
+        assert!(tall.contains(needle), "{needle:?} missing:\n{tall}");
+    }
+    assert!(!screen.contains("RECENT"), "{screen}");
 }
 
 #[test]
@@ -578,8 +583,9 @@ fn welcome_multi_root_snapshots() {
 
 #[test]
 fn welcome_lists_each_root_and_the_recent_workspaces() {
+    // Tall enough for every list and the whole card under them.
     let mut app = multi_root_app();
-    let screen = lines(&mut app, 120, 40).join("\n");
+    let screen = lines(&mut app, 120, 100).join("\n");
     for needle in [
         "PROJECT",
         "shop",
@@ -929,13 +935,12 @@ fn test_day() -> vr_almanac::Day {
 #[test]
 fn the_calendar_block_shows_the_day_by_priority_at_120x40() {
     set_today(TEST_TODAY);
-    for (i, mut app) in [welcome_app(), empty_welcome_app(), multi_root_app()]
-        .into_iter()
-        .enumerate()
-    {
-        let screen = lines(&mut app, 120, 40).join("\n");
+    for mut app in [welcome_app(), empty_welcome_app(), multi_root_app()] {
+        let rows = lines(&mut app, 120, 40);
+        let screen = rows.join("\n");
         let day = test_day();
-        // The hero, the grid and the good hours are kept longest (02_ui-spec-w1.md).
+        // The hero and the grid are kept longest; the good hours only in the strip form (the page
+        // drops parts from the bottom, 02_ui-spec-w1.md, D177).
         let mut want = vec![
             "CALENDAR".to_string(),
             "Month 1 · 2025".to_string(),
@@ -945,27 +950,12 @@ fn the_calendar_block_shows_the_day_by_priority_at_120x40() {
             "Ngày   Canh Ngọ".to_string(),
             "Tháng  Đinh Sửu".to_string(),
             "Năm    Giáp Thìn".to_string(),
-            "Giờ tốt".to_string(),
         ];
-        want.extend(
-            day.auspicious_hours()
-                .map(|h| h.can_chi.branch.name().to_string()),
-        );
-        // Several roots leave the page the fewest rows: only those parts. The others have the
-        // rows for the next ones by priority.
-        if i != 2 {
+        if !page_in_left(&rows) {
+            want.push("Giờ tốt".to_string());
             want.extend(
-                [
-                    "Tiết",
-                    "Đông chí",
-                    "Thiên Lao Hắc Đạo",
-                    "Xung tuổi",
-                    "Nên",
-                    "Kiêng",
-                    day.good_for()[0],
-                    day.avoid()[0],
-                ]
-                .map(String::from),
+                day.auspicious_hours()
+                    .map(|h| h.can_chi.branch.name().to_string()),
             );
         }
         for w in &want {
@@ -994,15 +984,18 @@ fn the_calendar_block_has_a_compact_form_at_80x24() {
         for w in [
             "CALENDAR",
             "Thứ Tư 01/01/2025",
-            "2/12",
-            "Ngày Canh Ngọ",
+            "Lunar 2/12",
+            "Tháng Đinh Sửu",
             "Tiết Đông chí",
-            "Thiên Lao Hắc Đạo",
-            "Giờ tốt",
-            "Xung tuổi Tý",
         ] {
             assert!(right.contains(w), "{w:?} missing:\n{right}");
         }
+        // The strip drops from the bottom in the page's order (D183): the day's spirit and the
+        // good hours come after Tiết, so they leave first.
+        assert!(
+            !right.contains("Giờ tốt") && !right.contains("Hắc Đạo"),
+            "{right}"
+        );
         for kept in ["SYSTEM", "DSK ", "LOAD", "VR-IDE", "RSS"] {
             assert!(right.contains(kept), "{kept:?} pushed off:\n{right}");
         }
@@ -1208,8 +1201,9 @@ fn calendar_snapshots_multi_root_narrow_form() {
 
 #[test]
 fn the_grid_starts_on_monday_ends_on_sunday_and_has_no_inner_divider() {
+    // A six-week month's page needs 23 rows with the blank rows between weeks: 120x40.
     let mut app = on(welcome_app(), NOV_2026, Lang::Vi);
-    let rows = lines(&mut app, 120, 36);
+    let rows = lines(&mut app, 120, 40);
     let head = rows
         .iter()
         .find(|r| r.contains("T2") && r.contains("CN"))
@@ -1225,10 +1219,22 @@ fn the_grid_starts_on_monday_ends_on_sunday_and_has_no_inner_divider() {
         let left: String = r.chars().take(58).collect();
         assert!(!left.contains('│'), "{}", rows.join("\n"));
     }
-    assert!(rows[head_row + 6].contains("30"), "{}", rows.join("\n"));
+    // Six weeks of two rows each, the last one holding the 30th (the blank rows between weeks,
+    // with or without the today block's edge, are skipped).
+    let weeks: Vec<&String> = rows[head_row + 1..]
+        .iter()
+        .filter(|r| !w1_blank(&r.chars().take(57).collect::<String>()))
+        .take(12)
+        .collect();
+    assert!(
+        weeks[8].chars().take(57).collect::<String>().contains("29")
+            && weeks[10].chars().take(57).collect::<String>().trim() == "30",
+        "{}",
+        rows.join("\n")
+    );
     // 1 Nov 2026 is a Sunday: the last column of the first week.
     assert!(
-        rows[head_row + 1].trim_start().starts_with('1'),
+        weeks[0].chars().take(57).collect::<String>().trim() == "1",
         "{}",
         rows.join("\n")
     );
@@ -1236,21 +1242,19 @@ fn the_grid_starts_on_monday_ends_on_sunday_and_has_no_inner_divider() {
 }
 
 #[test]
-fn a_six_week_month_never_clips_and_shortens_the_hours_instead() {
+fn a_six_week_month_never_clips_and_drops_parts_from_the_bottom() {
     let mut app = on(welcome_app(), NOV_2026, Lang::Vi);
-    let rows = lines(&mut app, 120, 36);
+    let rows = lines(&mut app, 120, 40);
     let screen = rows.join("\n");
-    for need in ["Giờ tốt", "Ngày", "Năm", "Âm lịch 20/10", "30 "] {
+    for need in ["Ngày", "Năm", "Âm lịch 20/10", "30"] {
         assert!(screen.contains(need), "{need:?} missing:\n{screen}");
     }
-    // The hours collapsed to their names (no spans), the grid is whole.
-    assert!(!screen.contains("23–1"), "{screen}");
     // Status bar (last row) untouched, rows inside the screen.
-    assert_eq!(rows.len(), 36);
-    assert_eq!(rows[35].trim(), ROOT, "{screen}");
-    // The rows of 120x40 bring the next parts by priority back.
-    let tall = lines(&mut app, 120, 40).join("\n");
-    for need in ["Tiết", "Nên", "Kiêng"] {
+    assert_eq!(rows.len(), 40);
+    assert_eq!(rows[39].trim(), ROOT, "{screen}");
+    // A tall screen brings the next parts back, from the top down.
+    let tall = lines(&mut app, 120, 74).join("\n");
+    for need in ["Tiết", "Giờ tốt", "Nên", "Kiêng"] {
         assert!(tall.contains(need), "{need:?} missing:\n{tall}");
     }
     set_today(TEST_TODAY);
@@ -1260,24 +1264,27 @@ fn a_six_week_month_never_clips_and_shortens_the_hours_instead() {
 fn a_four_week_month_leaves_no_dead_row_under_the_page() {
     let mut app = on(welcome_app(), FEB_2027, Lang::Vi);
     let rows = lines(&mut app, 120, 36);
-    let rule = rows.iter().position(|r| r.contains("LỊCH")).unwrap();
+    let rule = rows.iter().position(|r| r.contains("CALENDAR")).unwrap();
     let left = |r: &String| r.chars().take(57).collect::<String>();
-    // Rule, hero, heading and four weeks; the almanac lines follow with no blank row between.
-    for r in &rows[rule..rule + 10] {
+    // Blank rows are the image's rhythm, one at a time: never two in a row, and the block runs
+    // down to the status bar's row less one.
+    for pair in rows[rule..rows.len() - 1].windows(2) {
         assert!(
-            !left(r).trim().is_empty(),
-            "blank row inside the block:\n{}",
+            !(left(&pair[0]).trim().is_empty() && left(&pair[1]).trim().is_empty()),
+            "two blank rows in the block:\n{}",
             rows.join("\n")
         );
     }
     assert!(
-        left(&rows[rule + 4]).trim_start().starts_with("T2"),
+        rows[rule..]
+            .iter()
+            .any(|r| left(r).trim_start().starts_with("T2")),
         "{}",
         rows.join("\n")
     );
     assert!(
-        left(&rows[rule + 9]).contains("Giờ tốt") || left(&rows[rule + 9]).contains("Tiết"),
-        "{}",
+        !left(&rows[rows.len() - 2]).trim().is_empty(),
+        "dead row under the page:\n{}",
         rows.join("\n")
     );
     set_today(TEST_TODAY);
@@ -1287,7 +1294,7 @@ fn a_four_week_month_leaves_no_dead_row_under_the_page() {
 fn the_page_and_the_strip_carry_the_whole_date() {
     // Page (left-bottom): numeral, month and year, weekday, lunar day, can chi.
     let mut app = on(welcome_app(), NOV_2026, Lang::Vi);
-    let page = lines(&mut app, 120, 36).join("\n");
+    let page = lines(&mut app, 120, 40).join("\n");
     for need in [
         "Thứ Bảy",
         "Tháng 11 · 2026",
@@ -1357,7 +1364,7 @@ fn the_today_chip_and_the_light_dim_follow_the_theme() {
         let mut app = on(welcome_app(), NOV_2026, Lang::Vi);
         app.settings.theme = name.into();
         let theme = Theme::from_name(name);
-        let mut t = Terminal::new(TestBackend::new(120, 36)).unwrap();
+        let mut t = Terminal::new(TestBackend::new(120, 80)).unwrap();
         t.draw(|f| render_with(f, &mut app, &theme)).unwrap();
         let buf = t.backend().buffer();
         let row_of = |needle: &str| -> u16 {
@@ -1370,15 +1377,27 @@ fn the_today_chip_and_the_light_dim_follow_the_theme() {
                 })
                 .unwrap()
         };
-        // Today (28, lunar 20) in the grid wears the button chip.
-        let y = row_of("28 20");
-        let x = (0..58u16)
-            .find(|&x| (0..5).map(|i| buf[(x + i, y)].symbol()).collect::<String>() == "28 20")
-            .unwrap();
+        // Today (28, lunar 20) in the grid is a block of the card's pink over two rows: the
+        // solar number, then the lunar one under it.
+        let chip = w1_pink(&theme).unwrap();
+        let (x, y) = (0..buf.area.height)
+            .flat_map(|y| (0..58u16).map(move |x| (x, y)))
+            .find(|&(x, y)| {
+                buf[(x, y)].symbol() == "2"
+                    && buf[(x + 1, y)].symbol() == "8"
+                    && buf[(x, y)].bg == chip
+            })
+            .unwrap_or_else(|| panic!("{name}: no chip"));
+        for row in [y, y + 1] {
+            assert_eq!(
+                buf[(x, row)].bg,
+                w1_pink(&theme).unwrap(),
+                "{name} chip row {row}"
+            );
+        }
         assert_eq!(
-            buf[(x, y)].bg,
-            theme.button_selected.bg.unwrap(),
-            "{name} chip"
+            (buf[(x, y + 1)].symbol(), buf[(x + 1, y + 1)].symbol()),
+            ("2", "0")
         );
         // The dim label is readable on a white terminal (light) and unchanged (dark).
         let y = row_of("Giờ tốt");
@@ -1416,25 +1435,27 @@ fn page_in_left(rows: &[String]) -> bool {
 }
 
 #[test]
-fn five_workspaces_at_120x36_still_get_the_month_page() {
+fn five_workspaces_at_120x40_still_get_the_month_page() {
     for lang in [Lang::En, Lang::Vi] {
         let mut app = on(five_workspaces_app(), NOV_2026, lang);
-        let t = draw(&mut app, 120, 36);
+        let t = draw(&mut app, 120, 40);
         insta::assert_snapshot!(
-            format!("welcome_cal_five_workspaces_{}_120x36", lang_name(lang)),
+            format!("welcome_cal_five_workspaces_{}_120x40", lang_name(lang)),
             t.backend()
         );
-        let rows = lines(&mut app, 120, 36);
+        let rows = lines(&mut app, 120, 40);
         let head = if lang == Lang::Vi { "T2 " } else { "Mo " };
-        // Four workspaces and three recent files are left out: each rule says so.
-        let (more_w, more_r) = if lang == Lang::Vi {
-            ("KHÔNG GIAN LÀM VIỆC · +4 mục khác", "GẦN ĐÂY · +3 mục khác")
+        // The page has priority over the recent files (D177): they leave first, four workspaces
+        // are left out and the rule says so.
+        let more_w = if lang == Lang::Vi {
+            "KHÔNG GIAN LÀM VIỆC · +4 mục khác"
         } else {
-            ("WORKSPACES · +4 more", "RECENT · +3 more")
+            "WORKSPACES · +4 more"
         };
         let screen = rows.join("\n");
+        assert!(screen.contains(more_w), "{screen}");
         assert!(
-            screen.contains(more_w) && screen.contains(more_r),
+            !screen.contains("RECENT") && !screen.contains("GẦN ĐÂY"),
             "{screen}"
         );
         assert!(page_in_left(&rows), "{}", rows.join("\n"));
@@ -1470,10 +1491,11 @@ fn the_page_shows_whenever_the_shortest_lists_fit() {
             _ => {}
         }
     }
-    // Shortest lists: 3 recent files and 2 workspaces plus the 12 calendar rows fit in 36 rows,
-    // and a taller screen never loses the page.
+    // The page has priority (D177): the recent files give way and one workspace stays, so the
+    // 23 rows of a six-week month (the blank rows between weeks included) fit under the
+    // START block from 39 rows, and a taller screen never loses the page.
     let from = first_page.expect("the page never shows");
-    assert!(from <= 36, "the page needs {from} rows");
+    assert_eq!(from, 39, "the page needs {from} rows");
     set_today(TEST_TODAY);
 }
 
@@ -1481,11 +1503,19 @@ fn the_page_shows_whenever_the_shortest_lists_fit() {
 fn a_section_rule_shows_a_count_only_when_entries_are_hidden() {
     // Nothing hidden: five recent files fit their cap of five, no other workspaces.
     let mut app = on(welcome_app(), NOV_2026, Lang::En);
-    let screen = lines(&mut app, 120, 40).join("\n");
+    let screen = lines(&mut app, 120, 100).join("\n");
     assert!(screen.contains("RECENT ─"), "{screen}");
     assert!(!screen.contains(" · +"), "{screen}");
     set_today(TEST_TODAY);
 }
+
+/// The rows cut to the left column (the page), without the monitor beside it.
+fn page_rows(rows: &[String]) -> Vec<String> {
+    rows.iter().map(|r| r.chars().take(57).collect()).collect()
+}
+
+/// Cells from the left margin to the value column of the page's label rows (D177 image: 9.8 cells).
+const PAGE_VALUE_X: usize = 10;
 
 /// The x (counted from `from`) where the value of each of Giờ tốt / Nên / Kiêng starts.
 fn list_value_columns(rows: &[String], from: usize) -> Vec<(&'static str, usize)> {
@@ -1512,18 +1542,20 @@ fn list_value_columns(rows: &[String], from: usize) -> Vec<(&'static str, usize)
 
 #[test]
 fn gio_tot_nen_and_kieng_start_their_values_at_one_column() {
-    // Page form (left-bottom, 120x40, a five-week month): all three rows, one value column.
+    // Page form (left-bottom, the whole page): Nên and Kiêng share one value column, the one of
+    // the facts above them (Giờ tốt has its boxes under the label).
     let mut app = on(welcome_app(), DEC_2026, Lang::Vi);
-    let page = list_value_columns(&lines(&mut app, 120, 40)[..], 0)
+    let page = list_value_columns(&page_rows(&lines(&mut app, 120, 90)), 0)
         .into_iter()
         .collect::<Vec<_>>();
     let labels: Vec<_> = page.iter().map(|(l, _)| *l).collect();
-    assert_eq!(labels, ["Giờ tốt", "Nên", "Kiêng"], "{page:?}");
+    assert_eq!(labels, ["Nên", "Kiêng"], "{page:?}");
+    assert_eq!(page[0].1, 2 + PAGE_VALUE_X, "{page:?}");
     assert!(page.iter().all(|(_, x)| *x == page[0].1), "{page:?}");
-    // Strip form (80x24 shows Giờ tốt in a names row; a taller screen gives it the boxes under
-    // a label of its own and adds Nên and Kiêng): every inline value starts at the same column.
+    // Strip form (a tall right column: Giờ tốt with its boxes under a label of its own, then
+    // Nên and Kiêng): every inline value starts at the same column.
     let mut app = on(welcome_app(), NOV_2026, Lang::Vi);
-    for (w, h, inline_hours) in [(80, 24, true), (80, 40, false)] {
+    for (w, h, inline_hours) in [(80, 50, false), (80, 60, false)] {
         let rows = lines(&mut app, w, h);
         let strip = list_value_columns(&rows, 41);
         assert_eq!(
@@ -1547,30 +1579,42 @@ fn gio_tot_nen_and_kieng_start_their_values_at_one_column() {
 }
 
 #[test]
-fn the_card_never_takes_rows_from_the_recent_files_the_old_page_left() {
-    // Jan 2025 (the test day) has five weeks: the card asks no more rows than the old page did,
-    // so RECENT keeps what it showed before; the hero, heading and weeks come in that order.
+fn the_page_has_priority_over_the_recent_files() {
+    // D177: at 120x40 the recent files leave, so the card shows in full form: the hero, the
+    // heading and the weeks come in that order right under the title.
     set_today(TEST_TODAY);
     let mut app = multi_root_app();
     let rows = lines(&mut app, 120, 40);
     let screen = rows.join("\n");
     let rule = rows.iter().position(|r| r.contains("CALENDAR")).unwrap();
     let left = |r: &String| r.chars().take(57).collect::<String>();
-    assert!(left(&rows[rule + 1]).contains("Thứ Tư"), "{screen}");
-    assert!(
-        left(&rows[rule + 4]).trim_start().starts_with("Mo"),
-        "{screen}"
-    );
-    assert!(screen.contains("RECENT · +2 more"), "{screen}");
-    // A six-week month: six week rows under the heading, the last one holding the 30th.
+    assert!(page_in_left(&rows), "{screen}");
+    let hero = rows
+        .iter()
+        .position(|r| left(r).contains("Thứ Tư"))
+        .unwrap();
+    assert!((rule + 1..=rule + 2).contains(&hero), "{screen}");
+    let head = rows
+        .iter()
+        .position(|r| left(r).trim_start().starts_with("Mo"))
+        .unwrap();
+    assert!((hero + 3..=hero + 4).contains(&head), "{screen}");
+    assert!(!screen.contains("RECENT"), "{screen}");
+    // A six-week month: twelve week rows under the heading, the last one holding the 30th.
     let mut app = on(welcome_app(), NOV_2026, Lang::Vi);
-    let rows = lines(&mut app, 120, 36);
-    let rule = rows.iter().position(|r| r.contains("LỊCH")).unwrap();
-    assert!(
-        left(&rows[rule + 10]).trim_start().starts_with("30"),
-        "{}",
-        rows.join("\n")
-    );
+    let rows = lines(&mut app, 120, 40);
+    let head = rows
+        .iter()
+        .position(|r| left(r).trim_start().starts_with("T2"))
+        .unwrap();
+    let weeks: Vec<String> = rows[head + 1..]
+        .iter()
+        .map(left)
+        .filter(|r| !w1_blank(r))
+        .take(12)
+        .collect();
+    assert_eq!(weeks.len(), 12, "{}", rows.join("\n"));
+    assert_eq!(weeks[10].trim(), "30", "{}", rows.join("\n"));
     set_today(TEST_TODAY);
 }
 
@@ -1606,15 +1650,13 @@ fn w1_region(buf: &ratatui::buffer::Buffer) -> (u16, u16, u16) {
     for y in 0..buf.area.height {
         let cells = w1_row(buf, y);
         let text: String = cells.concat();
-        for label in ["LỊCH", "CALENDAR"] {
-            if let Some(i) = text.find(label) {
-                let x = text[..i].chars().count() as u16;
-                // The page fills the 54-cell left column of a wide screen; the strip runs to the
-                // right column's padding.
-                let page = buf.area.width >= 110 && x < 58;
-                let width = if page { 54 } else { buf.area.width - x - 2 };
-                return (y, x, width);
-            }
+        if let Some(i) = text.find("CALENDAR") {
+            let x = text[..i].chars().count() as u16;
+            // The page fills the 54-cell left column of a wide screen; the strip runs to the
+            // right column's padding.
+            let page = buf.area.width >= 110 && x < 58;
+            let width = if page { 54 } else { buf.area.width - x - 2 };
+            return (y, x, width);
         }
     }
     panic!("no calendar rule");
@@ -1656,11 +1698,33 @@ fn w1_styles(buf: &ratatui::buffer::Buffer) -> String {
     out
 }
 
+/// The card in the buffer (page or strip): (x, y) of the first cell of `needle` at or below the
+/// card's title row, inside the card's columns.
+fn w1_find(buf: &ratatui::buffer::Buffer, needle: &str) -> (u16, u16) {
+    let (top, left, width) = w1_region(buf);
+    for y in top..buf.area.height {
+        let cells = w1_row(buf, y);
+        let text: String = cells[left as usize..(left + width) as usize].concat();
+        if let Some(i) = text.find(needle) {
+            return (left + text[..i].chars().count() as u16, y);
+        }
+    }
+    panic!("{needle:?} not on the card");
+}
+
+/// The theme's dim as the welcome draws it (the light theme's grey is lifted for contrast).
+fn w1_dim(theme: &Theme) -> Option<Color> {
+    match theme.dim.fg {
+        Some(Color::Gray) => Some(Color::Indexed(243)),
+        other => other,
+    }
+}
+
 #[test]
-fn w1_card_snapshots_at_120x40_and_80x24() {
+fn w1_card_snapshots_at_120x56_120x40_and_80x24() {
     for lang in [Lang::Vi, Lang::En] {
         let mut app = on(welcome_app(), DEC_2026, lang);
-        for (w, h) in [(120, 40), (80, 24)] {
+        for (w, h) in [(120, 56), (120, 40), (80, 24)] {
             let t = w1_draw(&mut app, &w1_theme("synthwave"), w, h);
             insta::assert_snapshot!(
                 format!("welcome_w1_{}_{w}x{h}", lang_name(lang)),
@@ -1671,7 +1735,7 @@ fn w1_card_snapshots_at_120x40_and_80x24() {
     // Colours per theme: the dark default (the image's palette), the plain dark and the light.
     for name in ["synthwave", "dark", "light"] {
         let mut app = on(welcome_app(), DEC_2026, Lang::Vi);
-        for (w, h) in [(120, 40), (80, 24)] {
+        for (w, h) in [(120, 56), (120, 40), (80, 24)] {
             let t = w1_draw(&mut app, &w1_theme(name), w, h);
             insta::assert_snapshot!(
                 format!("welcome_w1_styles_{name}_vi_{w}x{h}"),
@@ -1682,181 +1746,610 @@ fn w1_card_snapshots_at_120x40_and_80x24() {
     set_today(TEST_TODAY);
 }
 
+/// Rows of a 120-column screen from which the card of a five-week month shows whole, every row of
+/// the image's rhythm included (measured by `w1_the_whole_card_shows_from_120x71`): the START
+/// block with its hints two to a row takes the rows above it.
+const W1_WHOLE_HEIGHT: u16 = 71;
+
+/// The card's rows, top to bottom, at the least height that shows all of the image.
+fn w1_whole_card(lang: Lang) -> Vec<String> {
+    let mut app = on(welcome_app(), DEC_2026, lang);
+    qc_card(&mut app, 120, W1_WHOLE_HEIGHT)
+}
+
+/// A row of the card with no text: blank, or only the today block's half-block edge.
+fn w1_blank(row: &str) -> bool {
+    row.chars().all(|c| " ▄▀".contains(c))
+}
+
+/// Rows of the card down to its last non-blank row.
+fn w1_used(rows: &[String]) -> usize {
+    rows.iter()
+        .rposition(|r| !r.trim().is_empty())
+        .map_or(0, |i| i + 1)
+}
+
 #[test]
-fn w1_the_page_carries_every_part_of_the_image_header() {
-    let day = vr_almanac::Almanac::for_date(2026, 12, 1);
+fn w1_the_whole_card_shows_from_120x71() {
+    // The whole image is 57 rows; at 70 rows the last of its blank rows leaves, at 71 all show.
     let mut app = on(welcome_app(), DEC_2026, Lang::Vi);
-    let rows = lines(&mut app, 120, 40);
-    let left: Vec<String> = rows.iter().map(|r| r.chars().take(57).collect()).collect();
-    let rule = left.iter().position(|r| r.contains("LỊCH")).unwrap();
-    let screen = left.join("\n");
+    let first = (40..=100u16)
+        .find(|&h| {
+            let rows = qc_card(&mut app, 120, h);
+            w1_used(&rows) == 57 && rows[56].starts_with('“')
+        })
+        .expect("the whole card never shows");
+    assert_eq!(first, W1_WHOLE_HEIGHT);
+    let short = qc_card(&mut app, 120, W1_WHOLE_HEIGHT - 1);
+    assert_eq!(w1_used(&short), 56, "{}", short.join("\n"));
+    assert!(short[55].starts_with('“'), "{}", short.join("\n"));
+    // The START block above it keeps every key, two to a row.
+    let screen = lines(&mut app, 120, W1_WHOLE_HEIGHT).join("\n");
     assert!(
-        left[rule].trim_end().ends_with("Tháng 12 · 2026"),
+        screen.contains("ctrl+p  Đi tới tệp    f1      Bảng lệnh"),
         "{screen}"
     );
-    // The hero: numeral rows, then the weekday and both dates, then the can chi column.
-    let hero = &left[rule + 1..rule + 4];
-    for (r, (text, label, value)) in [
-        ("Thứ Ba", "Ngày", day.day_can_chi.to_string()),
-        (
-            "Dương lịch 01/12/2026",
-            "Tháng",
-            day.month_can_chi.to_string(),
-        ),
-        ("Âm lịch 23/10", "Năm", day.year_can_chi.to_string()),
-    ]
-    .iter()
-    .enumerate()
-    {
-        assert!(hero[r].contains(text), "{screen}");
-        assert!(hero[r].contains('│'), "{screen}");
-        let col = hero[r].split('│').nth(1).unwrap();
-        assert!(
-            col.trim_start().starts_with(label) && col.trim_end().ends_with(value.as_str()),
-            "{screen}"
-        );
-    }
-    // The grid heading and the first week: 1 Dec is a Tuesday, lunar 23.
-    let head = &left[rule + 4];
-    assert!(
-        head.trim_start().starts_with("T2") && head.contains("CN"),
-        "{screen}"
-    );
-    assert!(left[rule + 5].contains(" 1 23"), "{screen}");
-    for need in [
-        "Tiết",
-        day.solar_term.name(),
-        "Trực",
-        day.officer.name(),
-        &day.spirit.label(),
-        "Xung tuổi",
-        day.clashing_branch.name(),
-        "Giờ tốt",
-        "Nên",
-        "Kiêng",
-    ] {
-        assert!(screen.contains(need), "{need:?} missing:\n{screen}");
-    }
-    // Nothing runs into the status bar.
-    assert_eq!(rows[39].trim(), ROOT, "{screen}");
+    assert!(screen.contains("+ Phiên AI"), "{screen}");
     set_today(TEST_TODAY);
 }
 
 #[test]
-fn w1_colours_follow_the_image_in_every_theme() {
+fn w1_the_whole_card_follows_the_image_row_by_row() {
+    let rows = w1_whole_card(Lang::Vi);
+    let screen = rows.join("\n");
+    insta::assert_snapshot!(format!("welcome_w1_whole_vi_120x{W1_WHOLE_HEIGHT}"), screen);
+    let day = vr_almanac::Almanac::for_date(2026, 12, 1);
+    assert_eq!(w1_used(&rows), 57, "{screen}");
+    let blank = |i: usize| rows[i].trim().is_empty();
+    // The cell column of `needle` in row `i`.
+    let col = |i: usize, needle: &str| {
+        let r = &rows[i];
+        r[..r
+            .find(needle)
+            .unwrap_or_else(|| panic!("{needle:?} not in row {i}:\n{screen}"))]
+            .chars()
+            .count()
+    };
+    // Row by row, as measured on the image (one row is 29.5 px from the header's centre).
+    // 0: header; 1-2: blank.
+    assert!(rows[0].starts_with("CALENDAR") && rows[0].trim_end().ends_with("Tháng 12 · 2026"));
+    assert!(blank(1) && blank(2), "{screen}");
+    // 3-6: the hero, the numeral four rows high, the weekday on its top row, the dates on its
+    // two lowest; the bar along all four rows with the can chi beside the text.
+    assert!(
+        rows[3].starts_with("▄██") && rows[3].contains("Thứ Ba"),
+        "{screen}"
+    );
+    assert!(
+        rows[4].starts_with(" ██") && rows[4].trim_end().ends_with('│'),
+        "{screen}"
+    );
+    assert!(rows[5].contains("Dương lịch 01/12/2026"), "{screen}");
+    assert!(
+        rows[6].starts_with("▄██▄") && rows[6].contains("Âm lịch 23/10"),
+        "{screen}"
+    );
+    for (r, (label, value)) in [
+        (3, ("Ngày", day.day_can_chi.to_string())),
+        (5, ("Tháng", day.month_can_chi.to_string())),
+        (6, ("Năm", day.year_can_chi.to_string())),
+    ] {
+        let side = rows[r].split('│').nth(1).expect("the bar");
+        assert!(side.trim_start().starts_with(label), "{screen}");
+        assert!(side.trim_end().ends_with(value.as_str()), "{screen}");
+    }
+    // 7-8: blank; 9: the weekday heading; 10: blank with the today block's top edge.
+    assert!(blank(7) && blank(8), "{screen}");
+    assert!(rows[9].trim_start().starts_with("T2") && rows[9].trim_end().ends_with("CN"));
+    assert_eq!((rows[10].trim(), col(10, "▄")), ("▄▄▄▄▄▄", 8), "{screen}");
+    // 11-24: five weeks of (solar, lunar), a blank row between two (13: the block's bottom edge).
+    for (week, first) in [(0, "1"), (1, "7"), (2, "14"), (3, "21"), (4, "28")] {
+        let solar = 11 + week * 3;
+        assert!(
+            rows[solar].split_whitespace().next() == Some(first),
+            "week {week}:\n{screen}"
+        );
+        assert!(!blank(solar + 1), "week {week}:\n{screen}");
+        if week < 4 {
+            assert!(w1_blank(&rows[solar + 2]), "week {week}:\n{screen}");
+        }
+    }
+    assert_eq!((rows[13].trim(), col(13, "▀")), ("▀▀▀▀▀▀", 8), "{screen}");
+    // 25: blank; 26: the legend at the right edge; 27: blank; 28: the rule; 29: blank.
+    assert!(
+        blank(25) && rows[26].trim_end().ends_with("trăng tròn"),
+        "{screen}"
+    );
+    assert!(blank(27) && rows[28].chars().all(|c| c == '─') && blank(29));
+    // 30-37: the facts, a blank row between two, `Xung tuổi` on two rows (32-33).
+    assert!(rows[30].starts_with("Tiết") && blank(31), "{screen}");
+    assert!(rows[32].starts_with("Ngày") && rows[32].contains("Chu Tước Hắc Đạo"));
+    assert_eq!((col(32, "Xung"), col(32, "Mão")), (29, 39), "{screen}");
+    assert!(!rows[32].contains("tuổi"), "{screen}");
+    assert_eq!((rows[33].trim(), col(33, "tuổi")), ("tuổi", 29), "{screen}");
+    assert!(
+        blank(34) && rows[35].starts_with("Sao") && blank(36),
+        "{screen}"
+    );
+    assert!(rows[37].starts_with("Hỷ thần") && blank(38), "{screen}");
+    // 39-45: Giờ tốt and two rows of boxes, each `▗▄…▖` / text / `▝▀…▘`.
+    assert_eq!(rows[39].trim(), "Giờ tốt", "{screen}");
+    for (top, name) in [(40, "Tý"), (43, "Ngọ")] {
+        assert!(rows[top].starts_with('▗'), "{screen}");
+        assert!(rows[top + 1].trim_start().starts_with(name), "{screen}");
+        assert!(rows[top + 2].starts_with('▝'), "{screen}");
+    }
+    // 46: blank; 47-48: Nên (wrapped); 49: blank; 50: Kiêng; 51-53: blank; 54: the rule;
+    // 55: blank; 56: the proverb.
+    assert!(blank(46) && rows[47].starts_with("Nên"), "{screen}");
+    assert!(rows[48].trim_start().starts_with("cưới hỏi"), "{screen}");
+    assert!(blank(49) && rows[50].starts_with("Kiêng"), "{screen}");
+    assert!(blank(51) && blank(52) && blank(53), "{screen}");
+    assert!(rows[54].chars().all(|c| c == '─') && blank(55), "{screen}");
+    assert!(rows[56].starts_with('“'), "{screen}");
+    // The values of the facts, Nên and Kiêng start at the image's value column; the second
+    // column of the facts: label at 29, value at 39.
+    for (i, needle) in [
+        (30, "Tiểu tuyết"),
+        (32, "Chu Tước"),
+        (35, "Chủy"),
+        (37, "Đông Bắc"),
+        (47, "khai trương"),
+        (50, "an táng"),
+    ] {
+        assert_eq!(col(i, needle), PAGE_VALUE_X, "{needle}:\n{screen}");
+    }
+    assert_eq!((col(30, "Trực"), col(30, "Khai")), (29, 39));
+    set_today(TEST_TODAY);
+}
+
+/// The card's pink in `theme` (the welcome palette's rule): the selected button's fill unless
+/// it is the header's colour, then the error colour.
+fn w1_pink(theme: &Theme) -> Option<Color> {
+    theme
+        .button_selected
+        .bg
+        .filter(|c| Some(*c) != theme.info.fg)
+        .or(theme.error.fg)
+}
+
+#[test]
+fn w1_every_element_wears_the_style_of_the_image_in_every_theme() {
+    use ratatui::style::Modifier;
+    use vr_syntax::Capture;
     for name in ["synthwave", "dark", "light"] {
         let theme = w1_theme(name);
         let mut app = on(welcome_app(), DEC_2026, Lang::Vi);
-        let t = w1_draw(&mut app, &theme, 120, 40);
+        let t = w1_draw(&mut app, &theme, 120, W1_WHOLE_HEIGHT);
         let buf = t.backend().buffer();
-        let (top, left, _) = w1_region(buf);
-        let accent = theme.button_selected.bg.unwrap();
-        // The big numeral wears the today chip's colour, bold.
-        let numeral = (left..left + 4)
-            .find(|&x| buf[(x, top + 1)].symbol() != " ")
-            .unwrap();
-        assert_eq!(buf[(numeral, top + 1)].fg, accent, "{name} numeral");
-        // Today (1, lunar 23) is a filled block of the chip colour.
-        let row = top + 5;
-        let cells = w1_row(buf, row);
-        let one = (left as usize..left as usize + 54)
-            .find(|&x| cells[x] == "1" && cells[x + 1] == " " && cells[x + 2] == "2")
-            .unwrap() as u16;
-        for x in one - 1..one + 5 {
-            assert_eq!(buf[(x, row)].bg, accent, "{name} chip at {x}");
-        }
-        // CN in the alarm colour; Nên in the heading colour, Kiêng in the alarm colour.
-        let find = |needle: &str| -> (u16, u16) {
-            for y in top..buf.area.height {
-                let text: String = w1_row(buf, y)[..58].concat();
-                if let Some(i) = text.find(needle) {
-                    return (text[..i].chars().count() as u16, y);
-                }
-            }
-            panic!("{needle} not found");
+        let cell = |needle: &str| {
+            let (x, y) = w1_find(buf, needle);
+            buf[(x, y)].clone()
         };
-        let (x, y) = find("CN");
-        assert_eq!(Some(buf[(x, y)].fg), theme.error.fg, "{name} CN");
-        let (x, y) = find("Nên");
-        assert_eq!(Some(buf[(x, y)].fg), theme.info.fg, "{name} Nên");
-        let (x, y) = find("Kiêng");
-        assert_eq!(Some(buf[(x, y)].fg), theme.error.fg, "{name} Kiêng");
-        // A Hắc Đạo day is in the warning colour.
-        let (x, y) = find("Hắc Đạo");
-        assert_eq!(Some(buf[(x, y)].fg), theme.warning.fg, "{name} spirit");
+        let dim = w1_dim(&theme);
+        let pink = w1_pink(&theme);
+        let accent = theme.syntax(Capture::VariableBuiltin).fg;
+        let text = theme.text.fg.or(Some(Color::Reset));
+        let bold = |c: &ratatui::buffer::Cell| c.modifier.contains(Modifier::BOLD);
+        let tag = |s: &str| format!("{name}: {s}");
+
+        // Header: CALENDAR in the info colour, bold; the month muted, not bold.
+        let c = cell("CALENDAR");
+        assert_eq!(
+            (Some(c.fg), bold(&c)),
+            (theme.info.fg, true),
+            "{}",
+            tag("title")
+        );
+        let head = c.fg;
+        let c = cell("Tháng 12 · 2026");
+        assert_eq!((Some(c.fg), bold(&c)), (dim, false), "{}", tag("month"));
+        // Hero: the numeral in pink, bold; the weekday bright and bold; both dates muted, the
+        // lunar value bright; the bar in the rule colour; the can chi labels muted, values bright.
+        let (x, y) = w1_find(buf, "Thứ Ba");
+        let numeral = (0..x).find(|&i| buf[(i, y)].symbol() != " ").unwrap();
+        let c = &buf[(numeral, y)];
+        assert_eq!((Some(c.fg), bold(c)), (pink, true), "{}", tag("numeral"));
+        let c = cell("Thứ Ba");
+        assert_eq!((Some(c.fg), bold(&c)), (text, true), "{}", tag("weekday"));
+        assert_eq!(
+            cell("Dương lịch").fg,
+            dim.unwrap(),
+            "{}",
+            tag("solar label")
+        );
+        assert_eq!(
+            cell("01/12/2026").fg,
+            dim.unwrap(),
+            "{}",
+            tag("solar value")
+        );
+        assert_eq!(cell("Âm lịch").fg, dim.unwrap(), "{}", tag("lunar label"));
+        assert_eq!(cell("23/10").fg, text.unwrap(), "{}", tag("lunar value"));
+        assert_eq!(Some(cell("│").fg), theme.selection.bg, "{}", tag("bar"));
+        assert_eq!(cell("Tháng  ").fg, dim.unwrap(), "{}", tag("can chi label"));
+        assert_eq!(cell("Kỷ Dậu").fg, text.unwrap(), "{}", tag("can chi value"));
+        // Grid: weekday heading muted, CN pink; solar bright over lunar muted; Sunday pink.
+        assert_eq!(cell("T2").fg, dim.unwrap(), "{}", tag("T2"));
+        let cn = cell("CN").fg;
+        assert_eq!(Some(cn), pink, "{}", tag("CN"));
+        let (x, y) = w1_find(buf, "T7");
+        let (cn_x, _) = w1_find(buf, "CN");
+        // Wednesday 2 Dec: bright over muted 24; Sunday 6 Dec: pink; 28 muted under it. The
+        // weeks start two rows under the heading (the blank row between).
+        let two = (x - 30..x)
+            .find(|&i| buf[(i, y + 2)].symbol() == "2")
+            .unwrap();
+        assert_eq!(Some(buf[(two, y + 2)].fg), text, "{}", tag("solar 2"));
+        // A one-digit day sits on the right cell of a two-digit lunar day centred in one column.
+        assert_eq!(
+            (buf[(two - 1, y + 3)].symbol(), buf[(two, y + 3)].symbol()),
+            ("2", "4")
+        );
+        assert_eq!(Some(buf[(two, y + 3)].fg), dim, "{}", tag("lunar 24"));
+        let six = (cn_x - 2..cn_x + 4)
+            .find(|&i| buf[(i, y + 2)].symbol() == "6")
+            .unwrap();
+        assert_eq!(Some(buf[(six, y + 2)].fg), pink, "{}", tag("Sunday 6"));
+        assert_eq!(Some(buf[(six, y + 3)].fg), dim, "{}", tag("lunar 28"));
+        // Today: a pink block six cells wide over both rows, the button's bold text on it, its
+        // edges (`▄` above, `▀` under) in pink in the blank rows around it.
+        let (tx, ty) = (0..buf.area.height)
+            .flat_map(|y| (0..58u16).map(move |x| (x, y)))
+            .find(|&(x, y)| {
+                buf[(x, y)].symbol() == "1"
+                    && buf[(x, y)].bg == pink.unwrap()
+                    && y > w1_region(buf).0 + 8
+            })
+            .unwrap_or_else(|| panic!("{}", tag("no today block")));
+        let today_bg = buf[(tx, ty)].bg;
+        for row in [ty, ty + 1] {
+            for dx in 0..6u16 {
+                assert_eq!(Some(buf[(tx - 3 + dx, row)].bg), pink, "{}", tag("block"));
+            }
+            assert_ne!(Some(buf[(tx + 3, row)].bg), pink, "{}", tag("block width"));
+            assert!(bold(&buf[(tx, row)]), "{}", tag("today bold"));
+        }
+        for dx in 0..6u16 {
+            let (up, down) = (&buf[(tx - 3 + dx, ty - 1)], &buf[(tx - 3 + dx, ty + 2)]);
+            assert_eq!(
+                (up.symbol(), Some(up.fg)),
+                ("▄", pink),
+                "{}",
+                tag("top edge")
+            );
+            assert_eq!(
+                (down.symbol(), Some(down.fg)),
+                ("▀", pink),
+                "{}",
+                tag("bottom edge")
+            );
+        }
+        assert_eq!(
+            (buf[(tx - 1, ty + 1)].symbol(), buf[(tx, ty + 1)].symbol()),
+            ("2", "3"),
+            "{}",
+            tag("lunar 23")
+        );
+        assert_ne!(buf[(tx, ty)].fg, pink.unwrap(), "{}", tag("today text"));
+        // Moon marks: purple accent marks, bold muted numbers.
+        for (mark, num) in [("●", "1/11"), ("○", "15")] {
+            let (mx, my) = w1_find(buf, mark);
+            assert_eq!(Some(buf[(mx, my)].fg), accent, "{}", tag(mark));
+            let n = &buf[(mx + 1, my)];
+            assert_eq!(n.symbol(), &num[..1], "{}", tag(num));
+            assert_eq!((Some(n.fg), bold(n)), (dim, true), "{}", tag(num));
+        }
+        // The legend: purple marks, muted words.
+        let (lx, ly) = w1_find(buf, "trăng non");
+        assert_eq!(Some(buf[(lx - 2, ly)].fg), accent, "{}", tag("legend ●"));
+        assert_eq!(Some(buf[(lx, ly)].fg), dim, "{}", tag("legend text"));
+        let (rx, ry) = w1_find(buf, "─");
+        assert_eq!(
+            Some(buf[(rx, ry)].fg),
+            theme.selection.bg,
+            "{}",
+            tag("rule")
+        );
+        // Facts: labels muted, values bright, the bad day and star in the warning colour.
+        assert_eq!(Some(cell("Tiết").fg), dim, "{}", tag("Tiết"));
+        assert_eq!(Some(cell("Tiểu tuyết").fg), text, "{}", tag("Tiểu tuyết"));
+        let warn = cell("Chu Tước Hắc Đạo").fg;
+        assert_eq!(Some(warn), theme.warning.fg, "{}", tag("spirit"));
+        assert_eq!(Some(cell("(xấu)").fg), theme.warning.fg, "{}", tag("star"));
+        assert_eq!(Some(cell("tuổi").fg), dim, "{}", tag("tuổi"));
+        assert_eq!(cell("Chính Nam").fg, text.unwrap(), "{}", tag("Chính Nam"));
+        // Good hours: a box of its own fill, the name bright, the hours muted; the half-block
+        // rows above and under the text in the fill's colour.
+        let box_bg = theme.popup.bg.unwrap();
+        let (bx, by) = w1_find(buf, "Tý");
+        assert_eq!(buf[(bx - 1, by)].bg, box_bg, "{}", tag("box fill"));
+        assert_eq!(buf[(bx, by)].fg, text.unwrap(), "{}", tag("hour name"));
+        assert_eq!(
+            (buf[(bx, by - 1)].symbol(), buf[(bx, by - 1)].fg),
+            ("▄", box_bg),
+            "{}",
+            tag("box top")
+        );
+        assert_eq!(
+            (buf[(bx, by + 1)].symbol(), buf[(bx, by + 1)].fg),
+            ("▀", box_bg),
+            "{}",
+            tag("box bottom")
+        );
+        let (hx, hy) = w1_find(buf, "23-1");
+        assert_eq!(
+            (buf[(hx, hy)].fg, buf[(hx, hy)].bg),
+            (dim.unwrap(), box_bg),
+            "{}",
+            tag("hours")
+        );
+        assert_ne!(
+            theme.popup.bg,
+            theme.text.bg,
+            "{}",
+            tag("box differs from the page")
+        );
+        // Nên in the info colour, Kiêng in pink, both not bold; the lists in the text colour.
+        let nen = cell("Nên");
+        assert_eq!(
+            (Some(nen.fg), bold(&nen)),
+            (theme.info.fg, false),
+            "{}",
+            tag("Nên")
+        );
+        let kieng = cell("Kiêng");
+        assert_eq!(
+            (Some(kieng.fg), bold(&kieng)),
+            (pink, false),
+            "{}",
+            tag("Kiêng")
+        );
+        assert_eq!(Some(cell("khai trương").fg), text, "{}", tag("Nên list"));
+        // The proverb: the purple accent, italic.
+        let c = cell("Ăn cây");
+        assert_eq!(Some(c.fg), accent, "{}", tag("proverb"));
+        assert!(c.modifier.contains(Modifier::ITALIC), "{}", tag("italic"));
+        // Where the image's colours differ, the theme's differ too: Kiêng (pink) against Nên
+        // (cyan), CN, today and the numeral (pink) against the header (cyan); the pink against
+        // the purple marks and the orange bad values. Where the image's are one, so are these.
+        assert_ne!(kieng.fg, nen.fg, "{}", tag("Kiêng vs Nên"));
+        assert_ne!(cn, head, "{}", tag("CN vs header"));
+        assert_ne!(today_bg, head, "{}", tag("today vs header"));
+        assert_ne!(buf[(numeral, y)].fg, head, "{}", tag("numeral vs header"));
+        assert_ne!(pink, accent, "{}", tag("pink vs purple"));
+        assert_ne!(Some(cn), Some(warn), "{}", tag("pink vs orange"));
+        assert_eq!(
+            (kieng.fg, cn, today_bg),
+            (cn, today_bg, cn),
+            "{}",
+            tag("one pink")
+        );
+        assert_eq!(nen.fg, head, "{}", tag("Nên is the header's cyan"));
     }
     set_today(TEST_TODAY);
 }
 
 #[test]
-fn w1_a_tall_screen_shows_the_two_row_grid_the_hour_boxes_and_the_proverb() {
-    let day = vr_almanac::Almanac::for_date(2026, 12, 1);
+fn w1_the_card_at_120x40_keeps_the_week_gaps_and_drops_from_the_bottom() {
+    use ratatui::style::Modifier;
     let theme = w1_theme("synthwave");
     let mut app = on(welcome_app(), DEC_2026, Lang::Vi);
-    let t = w1_draw(&mut app, &theme, 120, 56);
+    let t = w1_draw(&mut app, &theme, 120, 40);
     let buf = t.backend().buffer();
-    let (top, left, width) = w1_region(buf);
-    let rows: Vec<String> = (top..buf.area.height - 1)
-        .map(|y| w1_row(buf, y)[left as usize..(left + width) as usize].concat())
-        .collect();
+    let rows = qc_card(&mut app, 120, 40);
     let screen = rows.join("\n");
-    insta::assert_snapshot!("welcome_w1_tall_vi_120x56", screen);
-    // Two rows per week: the lunar 23 sits under the solar 1, the new moon shows 1/11.
-    let first = rows.iter().position(|r| r.trim().starts_with('1')).unwrap();
-    assert!(rows[first + 1].contains("23"), "{screen}");
-    assert!(screen.contains("1/11"), "{screen}");
+    // START compacts (hints two to a row) so the card shows down to the facts: 26 rows from
+    // the title to the status bar.
+    let all = lines(&mut app, 120, 40).join("\n");
     assert!(
-        screen.contains("trăng non") && screen.contains("trăng tròn"),
+        all.contains("ctrl+p  Đi tới tệp    f1      Bảng lệnh"),
+        "{all}"
+    );
+    assert_eq!(rows.len(), 26, "{screen}");
+    // Every part down to Hỷ thần, in the image's order; the blank rows between weeks kept; of
+    // the rest of the rhythm only the row under the title fits; Giờ tốt and below leave.
+    assert!(rows[0].starts_with("CALENDAR") && rows[0].trim_end().ends_with("Tháng 12 · 2026"));
+    assert!(
+        rows[1].trim().is_empty() && rows[2].contains("Thứ Ba"),
         "{screen}"
     );
-    // The good hours as filled boxes: name at the left, hours at the right.
-    let hours: Vec<_> = day.auspicious_hours().collect();
-    let h0 = &hours[0];
-    let label = format!("{}–{}", h0.start, h0.end);
-    let y = (top..buf.area.height)
-        .find(|&y| w1_row(buf, y).concat().contains(&label))
-        .unwrap();
-    let surface = theme.selection.bg.unwrap();
-    let cells = w1_row(buf, y);
-    let start = left as usize;
-    assert_eq!(buf[(left, y)].bg, surface, "{screen}");
+    assert!(rows[3].contains("Dương lịch 01/12/2026") && rows[4].contains("Âm lịch 23/10"));
+    assert!(rows[5].trim_start().starts_with("T2"), "{screen}");
+    for week in 0..5 {
+        let solar = 6 + week * 3;
+        assert!(
+            !w1_blank(&rows[solar]) && !w1_blank(&rows[solar + 1]),
+            "{screen}"
+        );
+        if week < 4 {
+            assert!(w1_blank(&rows[solar + 2]), "week {week}:\n{screen}");
+        }
+    }
+    // The heading's blank row leaves, so the today block draws neither edge: both or none.
+    assert!(rows[8].trim().is_empty(), "{screen}");
+    let grid = rows[5..21].join("\n");
+    assert!(!grid.contains('▀') && !grid.contains('▄'), "{screen}");
+    assert!(rows[20].trim_end().ends_with("trăng tròn"), "{screen}");
+    assert!(rows[21].starts_with('─'), "{screen}");
+    let facts: Vec<&str> = rows[22..26]
+        .iter()
+        .map(|r| r.split_whitespace().next().unwrap_or(""))
+        .collect();
+    assert_eq!(facts, ["Tiết", "Ngày", "Sao", "Hỷ"], "{screen}");
     assert!(
-        cells[start + 1..]
-            .concat()
-            .starts_with(h0.can_chi.branch.name()),
+        !screen.contains("Giờ tốt") && !screen.contains("Nên"),
         "{screen}"
     );
-    // The proverb of the day, in quotes.
-    assert!(
-        screen.contains(&format!("“{}", day.saying.split(' ').next().unwrap())),
-        "{screen}"
+    let (x, y) = w1_find(buf, "CALENDAR");
+    assert_eq!(
+        (
+            buf[(x, y)].fg,
+            buf[(x, y)].modifier.contains(Modifier::BOLD)
+        ),
+        (theme.info.fg.unwrap(), true)
     );
+    let (x, y) = w1_find(buf, "CN");
+    assert_eq!(Some(buf[(x, y)].fg), w1_pink(&theme));
+    let (x, y) = w1_find(buf, "Thứ Ba");
+    assert!(buf[(x, y)].modifier.contains(Modifier::BOLD));
     set_today(TEST_TODAY);
 }
 
 #[test]
-fn w1_the_strip_at_80x24_keeps_the_date_the_spirit_and_the_hours() {
-    let day = vr_almanac::Almanac::for_date(2026, 12, 1);
+fn w1_the_strip_at_80x24_follows_the_page_order_and_styles() {
+    use ratatui::style::Modifier;
+    let theme = w1_theme("synthwave");
     for lang in [Lang::Vi, Lang::En] {
         let mut app = on(welcome_app(), DEC_2026, lang);
+        let t = w1_draw(&mut app, &theme, 80, 24);
+        let buf = t.backend().buffer();
         let rows = lines(&mut app, 80, 24);
-        let right = right_part(&rows, 41).join("\n");
+        let right = right_part(&rows, 41);
+        let top = right.iter().position(|r| r.contains("CALENDAR")).unwrap();
         let lunar = if lang == Lang::Vi {
             "Âm lịch"
         } else {
             "Lunar"
         };
-        for need in [
-            "Thứ Ba 01/12/2026".to_string(),
-            format!("{lunar} 23/10/2026 · Ngày {}", day.day_can_chi),
-            format!("Tiết {}", day.solar_term.name()),
-            day.spirit.label(),
-            "Giờ tốt".to_string(),
-        ] {
-            assert!(right.contains(&need), "{need:?} missing:\n{right}");
+        let month = if lang == Lang::Vi {
+            "Tháng 12 · 2026"
+        } else {
+            "Month 12 · 2026"
+        };
+        // Title and month, the one-row head, the month and year, the week (heading, solar,
+        // lunar), Tiết: the page's order down to where the rows end; the rest leaves.
+        let want = [
+            vec!["CALENDAR".to_string(), month.to_string()],
+            vec![format!("Thứ Ba 01/12/2026 · {lunar} 23/10")],
+            vec!["Ngày Kỷ Dậu · Tháng Kỷ Hợi".to_string()],
+            vec![if lang == Lang::Vi { "T2" } else { "Mo" }.to_string()],
+            vec!["1    2    3".to_string()],
+            vec!["23   24   25".to_string()],
+            vec!["Tiết Tiểu tuyết · Trực Khai".to_string()],
+        ];
+        for (i, needles) in want.iter().enumerate() {
+            for n in needles {
+                assert!(
+                    right[top + i].contains(n.as_str()),
+                    "{n:?} not on row {i}:\n{}",
+                    right.join("\n")
+                );
+            }
         }
+        let rest = right[top..].join("\n");
+        // The can chi row cuts from the bottom of the hero's order: Ngày, Tháng, then Năm.
+        assert!(!rest.contains("Năm Bính Ngọ"), "{rest}");
+        assert_eq!(rest.matches("Kỷ Dậu").count(), 1, "{rest}");
+        assert!(
+            !rest.contains("Giờ tốt") && !rest.contains("Hắc Đạo"),
+            "{rest}"
+        );
         assert!(!rows[23].contains('│'), "{}", rows.join("\n"));
+        let (x, y) = w1_find(buf, "CALENDAR");
+        let c = &buf[(x, y)];
+        assert_eq!(
+            (Some(c.fg), c.modifier.contains(Modifier::BOLD)),
+            (theme.info.fg, true)
+        );
+        let (mx, my) = w1_find(buf, month);
+        assert_eq!(buf[(mx, my)].fg, w1_dim(&theme).unwrap());
+        let (x, y) = w1_find(buf, "Thứ Ba");
+        assert!(buf[(x, y)].modifier.contains(Modifier::BOLD));
+        let pink = w1_pink(&theme).unwrap();
+        let top = w1_region(buf).0;
+        assert!(
+            (top..buf.area.height).any(|y| (41..80).any(|x| buf[(x, y)].bg == pink)),
+            "no today block"
+        );
     }
+    set_today(TEST_TODAY);
+}
+
+#[test]
+fn w1_the_strip_puts_the_moon_mark_before_the_lunar_day() {
+    // 28 Nov 2026: its week starts on 23 Nov, the full moon (15/10).
+    let mut app = on(welcome_app(), NOV_2026, Lang::Vi);
+    let rows = lines(&mut app, 120, 36);
+    let right = right_part(&rows, 59);
+    let head = right
+        .iter()
+        .position(|r| r.trim_start().starts_with("T2"))
+        .unwrap_or_else(|| panic!("no strip week:\n{}", right.join("\n")));
+    let (solar, lunar): (Vec<char>, Vec<char>) = (
+        right[head + 1].chars().collect(),
+        right[head + 2].chars().collect(),
+    );
+    let screen = right.join("\n");
+    assert!(!solar.contains(&'○') && !solar.contains(&'●'), "{screen}");
+    let words = |r: &[char]| {
+        r.iter()
+            .collect::<String>()
+            .split_whitespace()
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(words(&solar), ["23", "24", "25", "26", "27", "28", "29"]);
+    assert_eq!(words(&lunar), ["○15", "16", "17", "18", "19", "20", "21"]);
+    // The mark sits right before the lunar number, both under the solar day's column.
+    let x23 = solar.iter().position(|&c| c == '2').unwrap();
+    let x15 = lunar.iter().position(|&c| c == '○').unwrap();
+    assert_eq!(x15, x23 - 1, "{screen}");
+    set_today(TEST_TODAY);
+}
+
+#[test]
+fn w1_the_strip_drops_from_the_bottom_in_page_order_and_keeps_the_ngay_label() {
+    let day = vr_almanac::Almanac::for_date(2026, 12, 1);
+    let spirit = day.spirit.label();
+    let order = [
+        "Tháng Kỷ Hợi",
+        "T2",
+        "Tiết",
+        "Xung tuổi",
+        "Sao ",
+        "Hỷ thần",
+        "Giờ tốt",
+        "Nên",
+        "Kiêng",
+        "“",
+    ];
+    let mut app = on(welcome_app(), DEC_2026, Lang::Vi);
+    let mut widest = 0;
+    for h in 24..=70u16 {
+        let rows = lines(&mut app, 80, h);
+        let right = right_part(&rows, 41);
+        let top = right.iter().position(|r| r.contains("CALENDAR")).unwrap();
+        let strip = &right[top..];
+        let shown: Vec<bool> = order
+            .iter()
+            .map(|n| strip.iter().any(|r| r.contains(n)))
+            .collect();
+        let k = shown.iter().take_while(|s| **s).count();
+        assert!(
+            shown[k..].iter().all(|s| !s),
+            "80x{h}: {shown:?}\n{}",
+            strip.join("\n")
+        );
+        assert!(k >= 3, "80x{h}\n{}", strip.join("\n"));
+        widest = widest.max(k);
+        // The day's spirit always under its `Ngày` label.
+        if let Some(r) = strip.iter().find(|r| r.contains(&spirit)) {
+            assert!(
+                r.trim_start().starts_with("Ngày"),
+                "80x{h}\n{}",
+                strip.join("\n")
+            );
+        }
+        // No day of another month in the week (30 Nov is the Monday).
+        let week = strip.iter().position(|r| r.contains("T2")).unwrap();
+        assert!(
+            !strip[week + 1].contains("30"),
+            "80x{h}\n{}",
+            strip.join("\n")
+        );
+    }
+    assert_eq!(widest, order.len(), "a tall strip shows every part");
     set_today(TEST_TODAY);
 }
 
@@ -2258,8 +2751,8 @@ fn qc_numbers(row: &str, screen: &str) -> Vec<u32> {
         .collect()
 }
 
-/// (solar days, lunar days) read back from the card's grid, whichever form it is in.
-fn qc_grid(rows: &[String], days: u32, two_row: bool) -> (Vec<u32>, Vec<u32>) {
+/// (solar days, lunar days) read back from the card's grid.
+fn qc_grid(rows: &[String], days: u32, _two_row: bool) -> (Vec<u32>, Vec<u32>) {
     let screen = rows.join("\n");
     let head = rows
         .iter()
@@ -2268,19 +2761,14 @@ fn qc_grid(rows: &[String], days: u32, two_row: bool) -> (Vec<u32>, Vec<u32>) {
     let (mut sol, mut lun) = (Vec::new(), Vec::new());
     let mut i = head + 1;
     while (sol.len() as u32) < days {
-        let a = qc_numbers(&rows[i], &screen);
-        if two_row {
-            sol.extend(a);
-            lun.extend(qc_numbers(&rows[i + 1], &screen));
-            i += 2;
-        } else {
-            for pair in a.chunks(2) {
-                assert_eq!(pair.len(), 2, "{screen}");
-                sol.push(pair[0]);
-                lun.push(pair[1]);
-            }
+        // A blank row separates two weeks.
+        if w1_blank(&rows[i]) {
             i += 1;
+            continue;
         }
+        sol.extend(qc_numbers(&rows[i], &screen));
+        lun.extend(qc_numbers(&rows[i + 1], &screen));
+        i += 2;
     }
     (sol, lun)
 }
@@ -2399,7 +2887,6 @@ fn a_31_day_month_starting_on_sunday_has_six_weeks_and_fits() {
         6
     );
     qc_expect(MAR_2026, false, 120, 40);
-    qc_expect(MAR_2026, false, 120, 36);
     for lang in [Lang::Vi, Lang::En] {
         for (w, h) in [(120, 36), (120, 40), (120, 56), (110, 30), (80, 24)] {
             let mut app = on(welcome_app(), MAR_2026, lang);
@@ -2456,12 +2943,7 @@ fn the_narrowest_strip_is_28_wide_and_keeps_the_label_and_the_week() {
         let mut app = on(welcome_app(), DEC_2026, lang);
         let rows = lines(&mut app, 80, 24);
         let right = right_part(&rows, 41).join("\n");
-        let t = if lang == Lang::Vi {
-            "LỊCH"
-        } else {
-            "CALENDAR"
-        };
-        assert!(right.contains(t), "{right}");
+        assert!(right.contains("CALENDAR"), "{right}");
         for d in ["T2", "T7", "CN"] {
             if lang == Lang::Vi {
                 assert!(right.contains(d), "{right}");
