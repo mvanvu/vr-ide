@@ -723,7 +723,8 @@ fn sync_places(app: &mut App) {
         if s.git.place != id {
             continue;
         }
-        let paths = s.ws.paths();
+        // place: own-place (the folders of the place's own git)
+        let paths = s.ws.on(id);
         if s.git.roots.iter().map(|r| &r.path).ne(paths.iter()) {
             with_git(app, id, |app, git| set_roots(app, git, paths));
         }
@@ -907,7 +908,7 @@ pub fn roots_changed(app: &mut App) {
     }
     // `App.workspace` holds the roots of `App.git`'s place (LOCAL's); an SSH place's git
     // follows the place's own folders ([`sync_places`]).
-    let paths = app.workspace.paths();
+    let paths = app.workspace.local_paths();
     let place = app.git.place;
     with_git(app, place, |app, git| set_roots(app, git, paths));
 }

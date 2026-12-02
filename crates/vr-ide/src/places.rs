@@ -339,7 +339,8 @@ impl App {
             // Compared as stored: a server path is never looked up on this disk.
             let _ = ws.ws.add_checked(folder.clone());
         }
-        let first = ws.ws.paths().into_iter().next();
+        // place: own-place (the place's first folder, for its own tabs)
+        let first = ws.ws.on(id).into_iter().next();
         let label = crate::commands::explorer::section_title(&ws.target);
         if self.places.insert(ws).is_err() {
             return Err(Box::new(new));
@@ -394,7 +395,8 @@ impl App {
         }
         ws.missing = missing;
         ws.watch_failed = false;
-        let first = ws.ws.paths().into_iter().next();
+        // place: own-place (the place's first folder, for its own tabs)
+        let first = ws.ws.on(id).into_iter().next();
         let label = crate::commands::explorer::section_title(&ws.target);
         ws.state = SshState::Live(Box::new(Live {
             remote: new.remote,

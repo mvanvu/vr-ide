@@ -748,7 +748,7 @@ impl App {
             .filter(|r| r.missing)
             .map(|r| &r.path)
             .collect();
-        let roots = self.workspace.paths();
+        let roots = self.workspace.local_paths();
         let shown = |p: &PathBuf| roots.contains(p) || ex.expanded.contains(p);
         let gone: Vec<PathBuf> = ex.watched.iter().filter(|p| !shown(p)).cloned().collect();
         let mut new: Vec<PathBuf> = ex

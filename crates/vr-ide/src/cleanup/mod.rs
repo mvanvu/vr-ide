@@ -460,7 +460,7 @@ impl Cleanup {
 
 /// LOCAL's workspace roots; an SSH place's folders are never among them.
 pub(crate) fn local_roots(app: &App) -> Vec<PathBuf> {
-    let mut v = app.workspace.paths();
+    let mut v = app.workspace.local_paths();
     v.sort();
     v.dedup();
     v

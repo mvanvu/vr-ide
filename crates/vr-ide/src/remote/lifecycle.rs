@@ -943,7 +943,8 @@ pub fn release_place_roots(app: &App, place: PlaceId, paths: Vec<PathBuf>) {
     let Some(fs) = s.live().and_then(|l| l.server.clone()) else {
         return;
     };
-    let roots = s.ws.paths();
+    // place: own-place (compared with the place's own folders, released on its helper)
+    let roots = s.ws.on(place);
     let gone: Vec<PathBuf> = paths.into_iter().filter(|p| !roots.contains(p)).collect();
     if gone.is_empty() {
         return;

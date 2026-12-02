@@ -860,6 +860,16 @@ struct PlaceView {
     missing: Vec<PathBuf>,
 }
 
+/// The folders of `ws` with their names when it is `place`'s workspace (an SSH section's),
+/// none for another place.
+fn named_roots(ws: &crate::workspace::Workspace, place: PlaceId) -> Vec<(PathBuf, String)> {
+    ws.roots()
+        .iter()
+        // place: own-place (the section lists them through the place's own file system)
+        .filter_map(|r| Some((r.on(place)?.to_path_buf(), r.name.clone())))
+        .collect()
+}
+
 /// One section per SSH place of the window other than the window's own (plan ssh-ws §1/§2),
 /// decided from `App.places` by code: a place added gets its section, a removed one loses
 /// it; a place that went offline drops its listings (its folders stay as names), one that is
@@ -885,7 +895,7 @@ pub fn sync_places(app: &mut App) {
             title: section_title(&s.target),
             fs: up.map(|l| l.fs.clone()),
             remote: up.map(|l| l.remote.clone()),
-            roots: s.ws.named_paths(),
+            roots: named_roots(&s.ws, s.id()),
             missing: s.missing.clone(),
         })
         .collect();

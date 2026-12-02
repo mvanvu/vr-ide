@@ -741,7 +741,7 @@ fn attach_all(mut app: App, hosts: &[(&Host, &str)]) -> App {
             let section = a
                 .places
                 .ssh(id)
-                .is_some_and(|s| s.ws.paths().contains(&root));
+                .is_some_and(|s| s.ws.on(id).contains(&root));
             section
                 && a.explorer
                     .rows
@@ -752,7 +752,7 @@ fn attach_all(mut app: App, hosts: &[(&Host, &str)]) -> App {
             listed,
             "{target}: the server folder is the section's, listed: {:?} {:?} rows {:?}",
             notices(&app),
-            app.places.ssh(id).map(|s| s.ws.paths()),
+            app.places.ssh(id).map(|s| s.ws.on(id)),
             app.explorer
                 .rows
                 .iter()
@@ -2746,7 +2746,7 @@ fn session_case(remote_rows: bool) {
                 assert_eq!(app.places.all().len(), 1);
                 assert_eq!(place.target, TARGET);
                 assert!(!place.is_live(), "restored disconnected");
-                assert_eq!(place.ws.paths(), vec![r.clone()]);
+                assert_eq!(place.ws.on(place.id()), vec![r.clone()]);
                 assert!(app.terminal.tabs.is_empty(), "nothing spawned");
                 assert!(app.remote_ui.connect.is_none(), "no connect started");
                 let first = app.remote_ui.recent.first().expect("a recent remote row");

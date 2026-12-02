@@ -737,7 +737,7 @@ fn restore_places(app: &mut App, entries: &[SshSection], recent: bool) {
 }
 
 fn restore_explorer(app: &mut App, expanded: &[PathBuf]) {
-    let roots = app.workspace.paths();
+    let roots = app.workspace.local_paths();
     let mut dirs: Vec<&PathBuf> = expanded
         .iter()
         .filter(|d| plain_absolute(d) && !roots.contains(d))
@@ -1262,7 +1262,7 @@ pub fn flush(app: &mut App) {
 pub fn snapshot(app: &App) -> Session {
     let roots = app
         .workspace
-        .paths()
+        .local_paths()
         .into_iter()
         .filter(|p| utf8(p))
         .take(MAX_ROOTS)
@@ -1361,7 +1361,7 @@ fn ssh_sections(app: &App) -> Vec<SshSection> {
         .all()
         .iter()
         .filter_map(|s| {
-            let mut folders = s.ws.paths();
+            let mut folders = s.ws.on(s.id());
             for m in &s.missing {
                 if !folders.contains(m) {
                     folders.push(m.clone());

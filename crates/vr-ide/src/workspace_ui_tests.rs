@@ -515,7 +515,8 @@ fn saving_a_workspace_through_a_linked_folder_keeps_relative_roots() {
     std::os::unix::fs::symlink(roots[0].parent().unwrap(), &link).unwrap();
     let mut app = ws_app(&roots);
     let file = link.join("team.vr-workspace");
-    app.save_workspace(&file, None).unwrap();
+    app.save_workspace(&crate::workspace::test_local(&file), None)
+        .unwrap();
     let text = std::fs::read_to_string(&file).unwrap();
     assert!(
         text.contains("\"api\"") && text.contains("\"web\""),
@@ -548,7 +549,10 @@ fn a_root_with_a_non_utf8_name_is_refused_for_files_and_lists() {
     let mut app = ws_app(&[roots[0].clone(), odd.clone()]);
     app.recent_workspaces_file = Some(d.path().join("recent.toml"));
     let err = app
-        .save_workspace(&d.path().join("x.vr-workspace"), None)
+        .save_workspace(
+            &crate::workspace::test_local(d.path().join("x.vr-workspace")),
+            None,
+        )
         .unwrap_err();
     assert!(err.contains("not UTF-8"), "{err}");
     assert!(!d.path().join("x.vr-workspace").exists());
