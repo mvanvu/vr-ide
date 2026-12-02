@@ -596,3 +596,46 @@ fn monitor_tab_commands_open_the_view_and_are_registered_with_both_titles() {
     assert!(monitor_tab::shown(&app));
     assert_eq!(app.focus, Focus::Ai);
 }
+
+/// The kept owner handle is keyed on the lock: a team runtime that stopped and started again
+/// has a new lock, and the next toggle works on it instead of failing on the released one.
+#[test]
+fn monitor_tab_toggle_flips_again_after_the_team_runtime_restarts() {
+    use crate::orch::runtime::{Paths, Role, Runtime};
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().canonicalize().unwrap();
+    let state = root.join("state");
+    std::fs::create_dir(&state).unwrap();
+    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let repo = root.join("repo");
+    std::fs::create_dir_all(repo.join(".ai-dev-team")).unwrap();
+    let (mut app, _) = test_app(&repo);
+    app.ai.mon_watch.set_state(state);
+    app.orch = Runtime::for_test(Paths {
+        run_dir: root.join("run"),
+        log_dir: root.join("logs"),
+        state_dir: root.join("orch-state"),
+    });
+    let start = |app: &mut App| {
+        app.orch.step(false, Some(&repo), Instant::now());
+        let o = app.orch.get().expect("the runtime started");
+        assert_eq!(o.role(), Role::Orchestrator);
+    };
+    start(&mut app);
+    monitor_tab::toggle(&mut app);
+    let first = app.ai.mon_watch.file().state.on;
+    monitor_tab::toggle(&mut app);
+    assert_eq!(app.ai.mon_watch.file().state.on, !first, "same runtime");
+    monitor_tab::toggle(&mut app);
+    let before = app.ai.mon_watch.file().state.on;
+    app.orch.stop();
+    start(&mut app);
+    monitor_tab::toggle(&mut app);
+    assert_eq!(
+        app.ai.mon_watch.file().state.on,
+        !before,
+        "flips after the restart: {}",
+        notices(&app)
+    );
+    assert!(!notices(&app).contains("Monitor On/Off:"), "{}", notices(&app));
+}

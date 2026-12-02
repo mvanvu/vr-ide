@@ -3,7 +3,7 @@ source: crates/vr-ide/src/ui/tests/orch_monitor_tests.rs
 expression: t.backend()
 ---
 " /home/user/DEV/vr-ide                                                  │ AI                                            "
-"                                    │                                   │ Monitor · on · last scan 12-01 10:04 · next d…"
+"                                    │                                   │ Monitor on · scan 10:04 → 10:34               "
 "  vr-ide v0.1.0                     │ SYSTEM ─────────────────────────  │ 7 findings · 7 proposals (1 waiting)          "
 "  /home/user/DEV/vr-ide             │ CPU                            —  │ Findings (7)                                  "
 "                                    │ CORE —                            │ F-1   open          run-fix · BASE-11 · ran g…"

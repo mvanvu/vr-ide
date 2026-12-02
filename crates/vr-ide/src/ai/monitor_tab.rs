@@ -21,6 +21,7 @@
 use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind as MK};
@@ -29,8 +30,7 @@ use crate::app::{App, Focus};
 use crate::orch::mon_model::{AckOutcome, FindingClass, FindingRecord};
 use crate::orch::mon_model::{ProposalRecord, ProposalState};
 use crate::orch::mon_store::{MonStoreError, MonitorFile, MonitorStore};
-use crate::orch::runtime::Role;
-use crate::orch::store::Access;
+use crate::orch::store::{Access, OrchestratorLock};
 use crate::ui::safe_text::sanitize;
 
 /// Least time between two reads of the store.
@@ -112,9 +112,11 @@ pub struct Watch {
     state: Option<PathBuf>,
     repo: Option<PathBuf>,
     store: Option<MonitorStore>,
-    /// The owner handle of [`toggle`], kept for the window's life: a second owner open resets
-    /// approvals (`mon_store`), so the toggle never opens one per call.
-    owner: Option<(PathBuf, MonitorStore)>,
+    /// The owner handle of [`toggle`] with the lock it was opened on. A second owner open resets
+    /// approvals (`mon_store`), so the toggle does not open one per call; but the handle is only
+    /// good while that lock is the runtime's current one and still held (a stopped and restarted
+    /// team runtime has another), so it is reopened when either changes.
+    owner: Option<(Arc<OrchestratorLock>, MonitorStore)>,
     file: MonitorFile,
     /// Why the store could not be read (corrupt, unknown schema, foreign owner, a link).
     error: Option<String>,
@@ -470,21 +472,24 @@ pub fn toggle(app: &mut App) {
             app.info(note);
             return;
         }
-        Some(o) if o.role() == Role::Viewer => {
-            let note = app.t("orch_monitor.toggle_viewer");
-            app.info(note);
-            return;
-        }
         Some(o) => match o.lock() {
             Some(l) => (o.repo().to_path_buf(), l.clone()),
-            None => return,
+            // No lock: another vr-ide orchestrates this repo.
+            None => {
+                let note = app.t("orch_monitor.toggle_viewer");
+                app.info(note);
+                return;
+            }
         },
     };
     let state = app.ai.mon_watch.state_dir();
     let w = &mut app.ai.mon_watch;
-    if w.owner.as_ref().is_none_or(|(r, _)| *r != repo) {
-        match MonitorStore::open(&state, &repo, Access::Owner(lock)) {
-            Ok(s) => w.owner = Some((repo.clone(), s)),
+    if w.owner
+        .as_ref()
+        .is_none_or(|(held, _)| !Arc::ptr_eq(held, &lock) || !lock.held())
+    {
+        match MonitorStore::open(&state, &repo, Access::Owner(lock.clone())) {
+            Ok(s) => w.owner = Some((lock, s)),
             Err(e) => {
                 w.owner = None;
                 return failed(app, &e);

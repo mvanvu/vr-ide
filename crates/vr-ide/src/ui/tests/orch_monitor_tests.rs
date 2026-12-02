@@ -109,13 +109,18 @@ fn orch_monitor_snapshots_the_gate_and_finding_details() {
 
 #[test]
 fn orch_monitor_header_shows_the_switch_the_last_scan_and_when_the_next_is_due() {
+    // At the 80x24 panel width both times are on screen.
+    let mut narrow = app_with(sample(), "dark");
+    let shown = text(&screen(&mut narrow, 80, 24));
+    let head = shown.lines().nth(1).unwrap();
+    assert!(head.contains("on"), "{head}");
+    assert!(head.contains("scan 10:04 → 10:34"), "{head}");
+    assert!(!head.contains('…'), "{head}");
     let mut app = app_with(sample(), "dark");
     let shown = text(&screen(&mut app, 240, 40));
     let head = shown.lines().nth(1).unwrap();
-    assert!(head.contains("Monitor · on"), "{head}");
-    assert!(head.contains("last scan 12-01 10:04"), "{head}");
-    // 30 minutes after the last scan (AC-M4 cadence).
-    assert!(head.contains("next due 12-01 10:34"), "{head}");
+    assert!(head.contains("Monitor on"), "{head}");
+    assert!(head.contains("scan 10:04 → 10:34"), "{head}");
     assert!(
         shown.contains("7 findings · 7 proposals (1 waiting)"),
         "{shown}"
@@ -129,9 +134,9 @@ fn orch_monitor_header_shows_the_switch_the_last_scan_and_when_the_next_is_due()
         .nth(1)
         .unwrap()
         .to_owned();
-    assert!(head.contains("Monitor · off"), "{head}");
-    assert!(head.contains("last scan"), "{head}");
-    assert!(!head.contains("next due"), "{head}");
+    assert!(head.contains("Monitor off"), "{head}");
+    assert!(head.contains("scan 10:04"), "{head}");
+    assert!(!head.contains("→"), "{head}");
 
     let mut never = MonitorFile::default();
     never.state.on = true;
@@ -387,7 +392,7 @@ fn orch_monitor_hostile_text_renders_escaped_in_the_list_and_every_detail() {
     for i in 0..n {
         open(&mut app, i);
         escaped += text(&screen(&mut app, 120, 60))
-            .matches("Rejected: <U+202E>rtl ^[[2J")
+            .matches("Rejected: <U+202E>rtl")
             .count();
         for (w, h) in [(120, 60), (80, 24)] {
             let shown = text(&screen(&mut app, w, h));
@@ -476,7 +481,7 @@ fn orch_monitor_vietnamese_labels() {
     let mut app = app_with(sample(), "dark");
     app.settings.language = crate::i18n::Lang::Vi;
     let shown = text(&screen(&mut app, 240, 40));
-    assert!(shown.contains("Giám sát · bật"), "{shown}");
+    assert!(shown.contains("Giám sát bật"), "{shown}");
     assert!(
         shown.contains("Phát hiện") && shown.contains("Đề xuất"),
         "{shown}"
@@ -526,4 +531,67 @@ fn orch_monitor_unacked_and_user_items_are_told_apart_from_plain_findings() {
         !note.contains("unacked") && !note.contains("open"),
         "{note}"
     );
+}
+
+#[test]
+fn orch_monitor_a_multi_line_finding_is_one_row_with_spaces_not_escaped_breaks() {
+    let mut f = sample();
+    f.findings[0].finding.text = "first line\nsecond line".into();
+    let mut app = app_with(f, "dark");
+    let shown = text(&screen(&mut app, 240, 40));
+    let row = shown.lines().find(|l| l.contains("F-1")).unwrap();
+    assert!(row.contains("first line second line"), "{row}");
+    assert!(!row.contains("^J"), "{row}");
+}
+
+#[test]
+fn orch_monitor_detail_text_wraps_at_words_and_cuts_only_a_token_longer_than_the_line() {
+    let mut f = sample();
+    f.findings[0].finding.text = "alpha bravo charlie delta echo foxtrot golf hotel india".into();
+    f.findings[0].finding.instruction = "x".repeat(70);
+    let mut app = app_with(f, "dark");
+    open(&mut app, 0);
+    let shown = text(&screen(&mut app, 80, 40));
+    // The panel is narrower than the text: every word is on one row whole.
+    for word in ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel", "india"] {
+        assert!(
+            shown.lines().any(|l| l.split(|c: char| !c.is_alphanumeric()).any(|w| w == word)),
+            "{word} was cut: {shown}"
+        );
+    }
+    assert!(
+        shown.lines().filter(|l| l.contains("xxxx")).count() >= 2,
+        "a token longer than the line is cut: {shown}"
+    );
+}
+
+#[test]
+fn orch_monitor_the_safety_band_stays_on_screen_at_every_scroll_position() {
+    let mut f = sample();
+    let i = at(&f, "P-1");
+    f.proposals.iter_mut().for_each(|r| {
+        if r.proposal.id == "P-1" {
+            r.proposal.rationale = (1..=40).map(|n| format!("why {n}\n")).collect();
+        }
+    });
+    let mut app = app_with(f, "dark");
+    open(&mut app, i);
+    let has_band = |t: &Terminal<TestBackend>| {
+        let s = text(t);
+        s.contains("This edit removes") && s.contains("a safety rule")
+    };
+    assert!(has_band(&screen(&mut app, 80, 24)));
+    for _ in 0..300 {
+        crate::ai::monitor_tab::handle_key(
+            &mut app,
+            &crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Down,
+                crossterm::event::KeyModifiers::NONE,
+            ),
+        );
+        let t = screen(&mut app, 80, 24);
+        assert!(has_band(&t), "{}", text(&t));
+    }
+    let shown = text(&screen(&mut app, 80, 24));
+    assert!(shown.contains("why 40"), "the body still reaches its end: {shown}");
 }

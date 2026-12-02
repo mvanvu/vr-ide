@@ -34,7 +34,14 @@ fn width_of(s: &str) -> usize {
     Span::raw(s).width()
 }
 
-/// `s` cut into pieces of at most `w` cells (an empty text is one empty piece).
+/// A text for one list cell: its line breaks are spaces first (a break escaped by `sanitize`
+/// would show as `^J`), then it is sanitized.
+fn row_text(s: &str) -> String {
+    sanitize(&s.replace('\n', " "))
+}
+
+/// `s` cut into pieces of at most `w` cells, at spaces; only a word longer than `w` is cut in
+/// the middle (an empty text is one empty piece).
 fn wrap(s: &str, w: usize) -> Vec<String> {
     if w == 0 {
         return Vec::new();
@@ -42,26 +49,65 @@ fn wrap(s: &str, w: usize) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut used = 0;
-    for c in s.chars() {
-        let cw = width_of(c.encode_utf8(&mut [0; 4]));
-        if used + cw > w && !cur.is_empty() {
-            out.push(std::mem::take(&mut cur));
-            used = 0;
+    // `pending` is the run of spaces before the next word, kept only when the word fits after it.
+    let mut pending = String::new();
+    let mut word = String::new();
+    let mut flush = |cur: &mut String, used: &mut usize, pending: &mut String, word: &mut String| {
+        if word.is_empty() {
+            return;
         }
-        cur.push(c);
-        used += cw;
+        let ww = width_of(word);
+        let pw = width_of(pending);
+        if *used + pw + ww <= w {
+            cur.push_str(pending);
+            cur.push_str(word);
+            *used += pw + ww;
+        } else {
+            if !cur.is_empty() {
+                out.push(std::mem::take(cur));
+            }
+            *used = 0;
+            if ww <= w {
+                cur.push_str(word);
+                *used = ww;
+            } else {
+                // A token longer than the line: the only hard cut.
+                for c in word.chars() {
+                    let cw = width_of(c.encode_utf8(&mut [0; 4]));
+                    if *used + cw > w && !cur.is_empty() {
+                        out.push(std::mem::take(cur));
+                        *used = 0;
+                    }
+                    cur.push(c);
+                    *used += cw;
+                }
+            }
+        }
+        pending.clear();
+        word.clear();
+    };
+    for c in s.chars() {
+        if c == ' ' {
+            flush(&mut cur, &mut used, &mut pending, &mut word);
+            pending.push(c);
+        } else {
+            word.push(c);
+        }
+    }
+    flush(&mut cur, &mut used, &mut pending, &mut word);
+    // Spaces left at the end of the text, or all of an empty-looking text, keep what fits.
+    if cur.is_empty() && !pending.is_empty() {
+        cur = pending.chars().take(w).collect();
     }
     out.push(cur);
     out
 }
 
-/// `MM-DD HH:MM` of a unix time in the zone vr-ide runs in.
-fn stamp(at: i64) -> String {
+/// `HH:MM` of a unix time in the zone vr-ide runs in (`UTC` after it when the zone is unknown).
+fn clock(at: i64) -> String {
     let zone = crate::ai::limits::Zone::local();
-    let local = at + zone.offset(at);
-    let (_, m, d) = crate::ai::usage::civil_from_days(local.div_euclid(86_400));
-    let hm = local.rem_euclid(86_400);
-    let mut s = format!("{m:02}-{d:02} {:02}:{:02}", hm / 3600, hm % 3600 / 60);
+    let hm = (at + zone.offset(at)).rem_euclid(86_400);
+    let mut s = format!("{:02}:{:02}", hm / 3600, hm % 3600 / 60);
     if !zone.known {
         s.push_str(" UTC");
     }
@@ -425,10 +471,11 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) {
     let file = watch.file();
     let last = area.y + area.height - 1;
 
-    // Header: the title and the switch, the last scan and when the next is due.
+    // Header: the title and the switch, then the last scan and when the next is due, as short as
+    // a narrow panel needs: with the dots between the parts when they fit, else without.
     let state = &file.state;
-    let mut head = format!(
-        " {} · {}",
+    let title = format!(
+        "{} {}",
         app.t("orch_monitor.title"),
         if state.on {
             app.t("orch_monitor.on")
@@ -436,17 +483,20 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) {
             app.t("orch_monitor.off")
         }
     );
-    match state.last_scan {
-        Some(at) => {
-            let s = app.tf("orch_monitor.last_scan", &[("at", &stamp(at))]);
-            head += &format!(" · {s}");
-            if state.on {
-                let due = at + crate::orch::mon_run::SCAN_EVERY;
-                let s = app.tf("orch_monitor.next_due", &[("at", &stamp(due))]);
-                head += &format!(" · {s}");
-            }
+    let scan = match state.last_scan {
+        Some(at) if state.on => {
+            let due = at + crate::orch::mon_run::SCAN_EVERY;
+            app.tf(
+                "orch_monitor.scan_next",
+                &[("at", &clock(at)), ("due", &clock(due))],
+            )
         }
-        None => head += &format!(" · {}", app.t("orch_monitor.no_scan")),
+        Some(at) => app.tf("orch_monitor.last_scan", &[("at", &clock(at))]),
+        None => app.t("orch_monitor.no_scan").to_string(),
+    };
+    let mut head = format!(" {title} · {scan}");
+    if width_of(&head) > w {
+        head = format!(" {title} {scan}");
     }
     put(
         buf,
@@ -646,8 +696,8 @@ fn draw_item(
                 format!(
                     "{} · {} · {}",
                     class_label(app, f.finding.class),
-                    sanitize(&f.finding.rule_ref),
-                    sanitize(&f.finding.text).replace('\n', " ")
+                    row_text(&f.finding.rule_ref),
+                    row_text(&f.finding.text)
                 ),
             )
         }
@@ -664,7 +714,7 @@ fn draw_item(
                 rest += &format!(" · {}!", app.t("orch_monitor.safety_flag"));
             }
             if let Some(t) = p.proposal.targets.first() {
-                rest += &format!(" · {}", sanitize(t));
+                rest += &format!(" · {}", row_text(t));
                 if p.proposal.targets.len() > 1 {
                     rest += &format!(" +{}", p.proposal.targets.len() - 1);
                 }
@@ -720,22 +770,37 @@ fn draw_detail(
         Item::Finding(f) => finding_lines(app, f),
         Item::Proposal(p) => proposal_lines(app, file, p),
     };
-    // Visual lines: sanitized, then wrapped or cut to the width.
+    // Visual lines: sanitized, then wrapped or cut to the width. The safety band is pinned above
+    // the scrolling body so it is on screen at every scroll position.
+    let mut pinned: Vec<(String, Look)> = Vec::new();
     let mut visual: Vec<(String, Look)> = Vec::new();
     for l in &lines {
         let text = sanitize(&l.text);
+        let into = if l.look == Look::Band {
+            &mut pinned
+        } else {
+            &mut visual
+        };
         if l.wrap {
-            visual.extend(wrap(&text, w).into_iter().map(|t| (t, l.look)));
+            into.extend(wrap(&text, w).into_iter().map(|t| (t, l.look)));
         } else {
             let room = w.saturating_sub(l.tail.chars().count());
-            visual.push((format!("{}{}", truncate(&text, room), l.tail), l.look));
+            into.push((format!("{}{}", truncate(&text, room), l.tail), l.look));
         }
     }
+    // At least one row stays for the body.
+    pinned.truncate(room.saturating_sub(1));
+    let room = room - pinned.len();
+    tab.page.set(room);
     tab.detail_len.set(visual.len());
     let max = visual.len().saturating_sub(room);
     let from = tab.detail_scroll.get().min(max);
     tab.detail_scroll.set(from);
-    for (n, (text, look)) in visual.iter().skip(from).take(room).enumerate() {
+    let rows = pinned
+        .iter()
+        .chain(visual.iter().skip(from).take(room))
+        .enumerate();
+    for (n, (text, look)) in rows {
         let y = y0 + n as u16;
         let style = style_of(*look, theme);
         if matches!(look, Look::Band | Look::Marked) {
