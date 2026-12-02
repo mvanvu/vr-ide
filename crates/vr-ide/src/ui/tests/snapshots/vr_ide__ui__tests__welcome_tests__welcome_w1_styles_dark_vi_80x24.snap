@@ -20,5 +20,5 @@ a = fg Cyan bg Reset BOLD
 b = fg DarkGray bg Reset NONE
 c = fg Reset bg Reset BOLD
 d = fg Reset bg Reset NONE
-e = fg Red bg Reset NONE
-f = fg Black bg Red BOLD
+e = fg Indexed(205) bg Reset NONE
+f = fg Black bg Indexed(205) BOLD

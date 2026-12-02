@@ -199,7 +199,10 @@ fn window(
         ),
     ];
     if let (true, Some(t)) = (resets, w.resets_at) {
-        cell.push((format!(" →{}", usage::reset_clock_lang(t, now, zone, lang)), p.text));
+        cell.push((
+            format!(" →{}", usage::reset_clock_lang(t, now, zone, lang)),
+            p.text,
+        ));
     }
     cell
 }

@@ -99,6 +99,6 @@ j = fg Indexed(243) bg Reset BOLD
 k = fg Indexed(130) bg Reset NONE
 l = fg Indexed(254) bg Reset NONE
 m = fg Reset bg Indexed(254) NONE
-n = fg Indexed(243) bg Indexed(254) NONE
+n = fg Indexed(240) bg Indexed(254) NONE
 o = fg Blue bg Reset NONE
 p = fg Magenta bg Reset ITALIC
