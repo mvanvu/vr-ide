@@ -818,38 +818,53 @@ fn threads_named(prefix: &str) -> usize {
 #[test]
 fn sec_s4_a_helper_outside_the_group_that_keeps_the_output_open_leaves_no_thread() {
     let d = tempfile::tempdir().unwrap();
-    let pid_file = d.path().join("helper.pid");
-    let ssh = script(
-        d.path(),
-        "ssh",
-        &format!(
-            "setsid sh -c 'echo $$ > {}; exec sleep 305' &\necho 'permitlocalcommand no'\nexit 0",
-            pid_file.display()
-        ),
-    );
-    let t0 = Instant::now();
-    assert_eq!(pr(&ssh, "h", Duration::from_millis(300)), Probe::Failed);
-    // The helper holds the output open for 305 s: ending near the 300 ms timeout is the point, a
-    // loaded machine only needs room, so the bound is far below the helper's life and far above load.
-    assert!(t0.elapsed() < Duration::from_secs(30), "{:?}", t0.elapsed());
-    let leaked = threads_named("vr-ssh-probe-r");
-    // The helper is this test's own process: end it by its pid (written once it started).
-    let deadline = Instant::now() + Duration::from_secs(60);
-    let pid = loop {
-        let text = std::fs::read_to_string(&pid_file).unwrap_or_default();
-        if let Some(pid) = text
-            .trim()
-            .parse()
-            .ok()
-            .and_then(rustix::process::Pid::from_raw)
-        {
-            break pid;
-        }
-        assert!(Instant::now() < deadline, "the helper never started");
-        std::thread::sleep(Duration::from_millis(20));
+    let helper_pid = |f: &Path| -> Option<rustix::process::Pid> {
+        let raw: i32 = std::fs::read_to_string(f).ok()?.trim().parse().ok()?;
+        rustix::process::Pid::from_raw(raw)
     };
-    let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
-    assert_eq!(leaked, 0);
+    // The script prints and exits only once the helper is outside its group and holds the
+    // output. A timeout that comes before that kills the helper's start with the group: such a
+    // run proves nothing, so it runs again with twice the time.
+    let mut timeout = Duration::from_millis(300);
+    for run in 0.. {
+        let dir = d.path().join(run.to_string());
+        std::fs::create_dir(&dir).unwrap();
+        let (pid_file, started) = (dir.join("helper.pid"), dir.join("started"));
+        let ssh = script(
+            &dir,
+            "ssh",
+            // The helper's wait ends with this test process, should the test fail before the kill.
+            &vr_core::testutil::tie_to_test(&format!(
+                "setsid sh -c 'echo $$ > {p}.tmp; mv {p}.tmp {p}; exec @TEST_WAIT@' &\n\
+                 while [ ! -s {p} ]; do sleep 0.01; done\n\
+                 : > {s}\necho 'permitlocalcommand no'\nexit 0",
+                p = pid_file.display(),
+                s = started.display()
+            )),
+        );
+        let t0 = Instant::now();
+        assert_eq!(pr(&ssh, "h", timeout), Probe::Failed);
+        // The helper holds the output open until it is killed below: the probe ending at all
+        // proves it gave up at its timeout. The bound only leaves room for load.
+        let took = t0.elapsed();
+        assert!(took < timeout + Duration::from_secs(30), "{took:?}");
+        let leaked = threads_named("vr-ssh-probe-r");
+        // The helper is this test's own process: end it by its pid.
+        let helper = helper_pid(&pid_file);
+        if let Some(pid) = helper {
+            let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+        }
+        if started.exists() {
+            assert!(helper.is_some(), "the helper wrote no pid");
+            assert_eq!(leaked, 0);
+            return;
+        }
+        assert!(
+            timeout < Duration::from_secs(10),
+            "the helper never got outside the group, last timeout {timeout:?}"
+        );
+        timeout *= 2;
+    }
 }
 
 /// SEC-38: the `ssh -G` probe runs the user's `Match exec` commands, so it drops the variables

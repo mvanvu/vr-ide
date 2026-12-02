@@ -833,10 +833,11 @@ fn a_child_past_the_deadline_gets_term_then_kill_and_is_reaped_within_3_s() {
     let dog = Watchdog::new();
     let dir = tempfile::tempdir().unwrap();
     let pidfile = dir.path().join("pid");
-    let script = format!(
-        "trap '' TERM; echo $$ > '{}'; sleep 30 & wait; sleep 30",
+    // Ignores SIGTERM; its waits end with this test process if the test fails before the KILL.
+    let script = vr_core::testutil::tie_to_test(&format!(
+        "trap '' TERM; echo $$ > '{}'; @TEST_WAIT@ & wait; @TEST_WAIT@",
         pidfile.display()
-    );
+    ));
     let mut cmd = prio::command(&os(&["sh", "-c", &script]), Duration::from_secs(60));
     cmd.stdin(Stdio::null());
     let begun = Instant::now();

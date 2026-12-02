@@ -132,11 +132,17 @@ impl RacingWriter {
     }
 
     /// Blocks until the writer has completed `n` versions; panics after `deadline`.
+    /// Also panics at once when the writer ended with fewer.
     pub fn wait_for_versions(&self, n: usize, deadline: Duration) {
         let until = Instant::now() + deadline;
-        while self.written.load(Ordering::SeqCst) < n {
+        loop {
+            // Read before the count: a writer that ended has stored its last count.
+            let ended = self.handle.is_finished();
+            if self.written.load(Ordering::SeqCst) >= n {
+                return;
+            }
             assert!(
-                Instant::now() < until,
+                !ended && Instant::now() < until,
                 "the racing writer wrote fewer than {n} versions"
             );
             thread::sleep(Duration::from_millis(1));
@@ -532,6 +538,37 @@ pub fn assert_versions_survive(initial: &[u8], found: &[Vec<u8>], versions: &[Wr
 /// the operation meets the writer at different points of its cycle.
 pub fn sweep_offsets(iterations: usize, step: Duration) -> impl Iterator<Item = Duration> {
     (0..iterations).map(move |i| step * i as u32)
+}
+
+// --- fake programs that never outlive their test ------------------------------------------------
+//
+// A fake that ignores SIGHUP/SIGTERM (to prove a kill ladder) survives its test when the test
+// fails before the ladder ran, or when the test process itself is killed. Its waits and loops are
+// therefore tied to the test process: they end when it is gone, whoever is still alive.
+
+/// Shell words for a single process that blocks until this test process has exited (`tail
+/// --pid`). It keeps any signal disposition it inherits, so a fake that ignores SIGHUP/SIGTERM
+/// before running it still needs SIGKILL while the test lives.
+pub fn sh_wait_test_end() -> String {
+    let tail = ["/usr/bin/tail", "/bin/tail"]
+        .into_iter()
+        .find(|p| Path::new(p).exists())
+        .unwrap_or("tail");
+    format!("{tail} -f --pid={} /dev/null", std::process::id())
+}
+
+/// A shell condition that holds while this test process lives, for a fake's endless loop
+/// (`while <cond>; do sleep 1; done`).
+pub fn sh_test_alive() -> String {
+    format!("kill -0 {} 2>/dev/null", std::process::id())
+}
+
+/// `script` with `@TEST_WAIT@` replaced by [`sh_wait_test_end`] and `@TEST_ALIVE@` by
+/// [`sh_test_alive`].
+pub fn tie_to_test(script: &str) -> String {
+    script
+        .replace("@TEST_WAIT@", &sh_wait_test_end())
+        .replace("@TEST_ALIVE@", &sh_test_alive())
 }
 
 #[cfg(test)]

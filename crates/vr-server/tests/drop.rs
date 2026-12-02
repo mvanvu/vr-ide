@@ -6,7 +6,7 @@
 //! Processes of a test are found by the marker each PTY gets in `LC_IDENTIFICATION`.
 
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 
 use rustix::fs::{FlockOperation, Mode, OFlags};
 use sha2::{Digest, Sha256};
+use vr_core::testutil::tie_to_test;
 use vr_proto::limits::MAX_DATA;
 use vr_proto::marker::{MARKER_LEN, Nonce, start_line, start_marker};
 use vr_proto::msg::{
@@ -26,10 +27,13 @@ use vr_proto::msg::{
 
 const WAIT: Duration = Duration::from_secs(60);
 
+/// The fake agent. Its long waits end with the test process (`@TEST_WAIT@`, see `tie_to_test`): a
+/// test that fails or is killed before the helper's kill ladder ran leaves nothing behind, while
+/// during the test `hold` still needs the ladder's SIGKILL.
 const FAKE_AGENT: &str = r#"#!/bin/sh
 case "$1" in
-hold) trap '' HUP TERM; printf 'READY\n'; while :; do sleep 1; done;;
-escape) setsid sleep 991 & (setsid sleep 992 &); printf 'READY\n'; exec sleep 1000;;
+hold) trap '' HUP TERM; printf 'READY\n'; exec @TEST_WAIT@;;
+escape) setsid @TEST_WAIT@ & (setsid @TEST_WAIT@ &); printf 'READY\n'; exec @TEST_WAIT@;;
 spew) exec yes vr-spew;;
 brief) printf 'READY\n'; sleep 1; exit 0;;
 esac
@@ -43,6 +47,8 @@ struct Helper {
     stdin: Option<ChildStdin>,
     rx: Receiver<Incoming>,
     next: u32,
+    /// Markers given to this helper's PTYs: `Drop` kills what still carries one.
+    markers: Vec<String>,
 }
 
 impl Helper {
@@ -60,7 +66,7 @@ impl Helper {
         let bin: PathBuf = tmp.path().join("bin");
         fs::create_dir(&bin).expect("bin");
         let agent = bin.join("claude");
-        fs::write(&agent, FAKE_AGENT).expect("agent");
+        fs::write(&agent, tie_to_test(FAKE_AGENT)).expect("agent");
         fs::set_permissions(&agent, fs::Permissions::from_mode(0o755)).expect("chmod");
 
         let mut cmd = Command::new(&exe);
@@ -98,6 +104,7 @@ impl Helper {
             stdin: Some(stdin),
             rx,
             next: 1,
+            markers: Vec::new(),
         };
         let id = h.req(Request::Hello {
             proto: vr_proto::PROTO,
@@ -141,6 +148,9 @@ impl Helper {
 
     /// Starts the fake agent in `mode`; returns (stream, pid) once it printed `ready` (if any).
     fn agent(&mut self, mode: &str, marker: &str, ready: Option<&str>) -> (u32, u32) {
+        if !self.markers.iter().any(|m| m == marker) {
+            self.markers.push(marker.to_string());
+        }
         let id = self.req(Request::PtyOpen {
             root: None,
             rel: Vec::new(),
@@ -202,10 +212,27 @@ impl Helper {
 
 impl Drop for Helper {
     fn drop(&mut self) {
+        // A failed test must not leave the helper's children behind. They go first: a killed
+        // helper runs no ladder, and some of them ignore SIGHUP/SIGTERM.
+        for m in &self.markers {
+            kill_marked(m);
+        }
         drop(self.stdin.take());
         if let Some(mut c) = self.child.take() {
             let _ = c.kill();
             let _ = c.wait();
+        }
+        for m in &self.markers {
+            kill_marked(m);
+        }
+    }
+}
+
+/// SIGKILL to every live process whose environment holds `marker`.
+fn kill_marked(marker: &str) {
+    for pid in with_marker(marker) {
+        if let Some(p) = rustix::process::Pid::from_raw(pid as i32) {
+            let _ = rustix::process::kill_process(p, rustix::process::Signal::KILL);
         }
     }
 }
@@ -296,34 +323,32 @@ fn drop_stops_reading_waits_the_grace_then_cleans_up_every_tree_and_exits() {
         stream: spew,
         bytes: u32::MAX,
     });
-    wait_written_grows(spew_pid, Duration::from_secs(30));
-    let alive = with_marker(&m).len();
-    assert!(
-        alive >= 5,
-        "hold + its sleep, escape + 2 sleeps, spew: {alive}"
-    );
+    wait_written_grows(spew_pid, WAIT);
+    // hold, escape and its two escaped waits, spew: each a single process.
+    wait_until("the five processes", || with_marker(&m).len() == 5);
+    let mut alive = with_marker(&m);
+    alive.sort_unstable();
 
     let t0 = Instant::now();
     h.hang_up();
-    // Stop reading: the PTY fills and the writer blocks.
-    wait_written_stops(spew_pid, Duration::from_millis(400), GRACE / 2);
-    // Grace: nothing is killed before it ends.
-    assert!(t0.elapsed() < GRACE * 9 / 10, "{:?}", t0.elapsed());
-    // (`hold` starts a new `sleep` every second, so the exact count may move by one.)
-    let during = with_marker(&m);
-    assert!(during.contains(&spew_pid), "children kept during the grace");
+    // Grace: nothing is killed before it ends. The helper sees the hang-up after `t0`, so a
+    // snapshot taken before `t0 + GRACE` lies inside the grace however loaded the machine is.
+    let mut during = with_marker(&m);
+    let seen = t0.elapsed();
+    during.sort_unstable();
+    assert!(seen < GRACE, "snapshot only after the grace: {seen:?}");
+    assert_eq!(during, alive, "children kept during the grace");
+    // Stop reading: the PTY fills and the writer blocks, while it still lives.
+    wait_written_stops(spew_pid, Duration::from_millis(400), WAIT);
     assert!(
-        during.len() + 1 >= alive,
-        "children kept during the grace: {during:?}"
+        with_marker(&m).contains(&spew_pid),
+        "the writer was ended before its output stopped being read"
     );
 
-    let st = h.wait_exit(Duration::from_secs(60));
+    let st = h.wait_exit(WAIT);
     let took = t0.elapsed();
     assert_eq!(st.code(), Some(0), "exit after a drop");
-    assert!(
-        took >= GRACE,
-        "exited before the grace: {took:?}"
-    );
+    assert!(took >= GRACE, "exited before the grace: {took:?}");
     // Grace + ladder (SIGKILL 5 s after it) + sweep: far inside the AC-R15 bound (60 + 10 s) even
     // with room for a loaded machine.
     assert!(took < GRACE + Duration::from_secs(20), "{took:?}");
@@ -333,14 +358,16 @@ fn drop_stops_reading_waits_the_grace_then_cleans_up_every_tree_and_exits() {
 
 #[test]
 fn drop_grace_ends_early_when_the_children_exit() {
-    let mut h = Helper::start(Some("30000"));
+    // A grace far longer than `brief` lives: an exit well before it ended is the early end.
+    const GRACE: Duration = Duration::from_secs(60);
+    let mut h = Helper::start(Some("60000"));
     let m = marker("early");
     h.agent("brief", &m, Some("READY"));
     let t0 = Instant::now();
     h.hang_up();
-    let st = h.wait_exit(Duration::from_secs(10));
+    let st = h.wait_exit(GRACE / 2);
     assert_eq!(st.code(), Some(0));
-    assert!(t0.elapsed() < Duration::from_secs(5), "{:?}", t0.elapsed());
+    assert!(t0.elapsed() < GRACE / 2, "{:?}", t0.elapsed());
     assert!(with_marker(&m).is_empty());
 }
 
@@ -351,7 +378,8 @@ fn drop_shutdown_cleans_up_at_once_inside_the_client_deadline() {
     let m = marker("shutdown");
     h.agent("hold", &m, Some("READY"));
     h.agent("escape", &m, Some("READY"));
-    thread::sleep(Duration::from_millis(200));
+    // hold, escape and its two escaped waits.
+    wait_until("the four processes", || with_marker(&m).len() == 4);
     let t0 = Instant::now();
     let id = h.req(Request::Shutdown);
     assert_eq!(h.until_res(id), Ok(Response::Ok));
@@ -362,6 +390,130 @@ fn drop_shutdown_cleans_up_at_once_inside_the_client_deadline() {
     assert_eq!(st.code(), Some(0));
     let left = with_marker(&m);
     assert!(left.is_empty(), "left after Shutdown: {left:?}");
+}
+
+// --- fakes never outlive their test ------------------------------------------------------------
+//
+// `hold` ignores SIGHUP/SIGTERM, so only SIGKILL ends it. A test that fails unwinds through
+// `Helper::drop`, which kills what carries the test's markers; a test process that is killed
+// outright runs no Drop, and then the fakes' waits end with it (`tie_to_test`).
+
+/// Set for the child test process that `drop_fakes_end_when_their_test_process_is_killed`
+/// starts and kills.
+const INNER: &str = "VR_DROP_TEST_INNER";
+
+#[test]
+fn drop_helper_drop_kills_children_that_ignore_the_ladder() {
+    let m = marker("guard");
+    {
+        let mut h = Helper::start(None);
+        h.agent("hold", &m, Some("READY"));
+        h.agent("escape", &m, Some("READY"));
+        wait_until("the four processes", || with_marker(&m).len() == 4);
+        // Dropped here as on a panic: no Shutdown, no ladder, the test process still alive.
+    }
+    wait_until("the children killed", || with_marker(&m).is_empty());
+}
+
+/// The child test of `drop_fakes_end_when_their_test_process_is_killed`: starts the fakes, says
+/// so with the helper's pid, then waits to be killed.
+#[test]
+#[ignore = "run and killed by drop_fakes_end_when_their_test_process_is_killed"]
+fn drop_fakes_inner_killed_mid_test() {
+    if std::env::var_os(INNER).is_none() {
+        return;
+    }
+    // A grace longer than the parent test waits: the helper's ladder cannot be what ends them.
+    let mut h = Helper::start(Some("30000"));
+    let m = marker("killed");
+    h.agent("hold", &m, Some("READY"));
+    h.agent("escape", &m, Some("READY"));
+    wait_until("the four processes", || with_marker(&m).len() == 4);
+    let server = h.child.as_ref().expect("helper").id();
+    let mut out = std::io::stdout();
+    writeln!(out, "VR-INNER-READY {server}").expect("ready line");
+    out.flush().expect("flush");
+    thread::sleep(WAIT);
+}
+
+/// Kills what the killed child test may still have running if this test fails part-way.
+struct Inner {
+    child: Child,
+    marker: String,
+    server: Option<u32>,
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        kill_marked(&self.marker);
+        if let Some(pid) = self.server {
+            let cmdline = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+            if cmdline.windows(9).any(|w| w == b"vr-server")
+                && let Some(p) = rustix::process::Pid::from_raw(pid as i32)
+            {
+                let _ = rustix::process::kill_process(p, rustix::process::Signal::KILL);
+            }
+        }
+    }
+}
+
+#[test]
+fn drop_fakes_end_when_their_test_process_is_killed() {
+    let child = Command::new(std::env::current_exe().expect("test binary"))
+        .args([
+            "--exact",
+            "drop_fakes_inner_killed_mid_test",
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(INNER, "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("child test");
+    let mut inner = Inner {
+        marker: format!("vrdrop-{}-killed", child.id()),
+        child,
+        server: None,
+    };
+    let out = inner.child.stdout.take().expect("stdout");
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        for line in BufReader::new(out).lines().map_while(Result::ok) {
+            if let Some(pid) = line.strip_prefix("VR-INNER-READY ") {
+                let _ = tx.send(pid.trim().parse::<u32>().ok());
+                return;
+            }
+        }
+        let _ = tx.send(None);
+    });
+    inner.server = match rx.recv_timeout(WAIT) {
+        Ok(Some(pid)) => Some(pid),
+        other => panic!("the child test never got ready: {other:?}"),
+    };
+    let fakes = with_marker(&inner.marker);
+    assert_eq!(fakes.len(), 4, "hold, escape and its two waits: {fakes:?}");
+
+    // Ended the way a timeout or the OOM killer ends a test: no unwinding, no Drop.
+    let _ = inner.child.kill();
+    let _ = inner.child.wait();
+    let t0 = Instant::now();
+    let limit = Duration::from_secs(20);
+    loop {
+        let left = with_marker(&inner.marker);
+        if left.is_empty() {
+            break;
+        }
+        assert!(
+            t0.elapsed() < limit,
+            "fakes outlived their test by {limit:?}: {left:?}"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
 }
 
 // --- saves running when the connection ends (R30-F1, SEC-R14) --------------------------------

@@ -25,7 +25,7 @@ use crate::i18n::Lang;
 use crate::place::RemotePlace;
 use crate::places::{Live, PlaceId, SshState, SshWorkspace};
 use crate::slash_tests::notices;
-use crate::terminal_tests::{frame_text, tab, wait_text};
+use crate::terminal_tests::{frame_text, tab, wait_screen, wait_text};
 
 const WAIT: Duration = Duration::from_secs(30);
 
@@ -768,14 +768,15 @@ fn new_tab_from(app: &mut App, focus: crate::app::Focus, last: PlaceId) {
 /// The active tab's `$PWD`, as its shell prints it.
 fn shell_pwd(app: &mut App, tag: &str) -> String {
     line(app, &format!("echo {tag}:$PWD:$((40+2))"));
-    let screen = wait_text(app, ":42");
-    let start = screen
-        .rfind(&format!("{tag}:/"))
-        .expect("the printed folder")
-        + tag.len()
-        + 1;
-    let rest = &screen[start..];
-    rest[..rest.find(":42").unwrap()].to_string()
+    // Waits for this command's own output: an earlier one on the same screen also ends in `:42`,
+    // and the echoed command line holds neither `{tag}:/` nor `:42`.
+    let printed = |s: &str| -> Option<String> {
+        let start = s.rfind(&format!("{tag}:/"))? + tag.len() + 1;
+        let rest = &s[start..];
+        Some(rest[..rest.find(":42")?].to_string())
+    };
+    let screen = wait_screen(app, tag, |s| printed(s).is_some());
+    printed(&screen).expect("the printed folder")
 }
 
 /// AC-S1: with an SSH place active, a new terminal is a server PTY of that place in its first

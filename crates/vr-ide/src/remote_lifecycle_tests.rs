@@ -106,7 +106,8 @@ fn notices(app: &App) -> String {
 }
 
 fn settle(app: &mut App, what: &str, done: impl Fn(&App) -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    // Only bounds a run that never settles: a loaded machine may need far more than usual.
+    let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         app.tick(Instant::now());
         // A workspace job's late answer, applied as the event loop does.

@@ -6,12 +6,18 @@ use std::ffi::OsString;
 use std::time::{Duration, Instant};
 
 use common::*;
+use vr_core::testutil::tie_to_test;
 use vr_term::{
     Color, CursorShape, KILL_GRACE, KeyCode, KeyEvent, MAX_PENDING_INPUT, Modes, SpawnOptions,
     TermError, TermStatus, Terminal, encode_key,
 };
 
 const T: Duration = Duration::from_secs(10);
+
+/// A child that ignores SIGHUP. Its loop ends with the test process, so a test that fails
+/// before the SIGKILL, or is killed itself, leaves nothing behind.
+const IGNORES_HUP: &str =
+    "trap '' HUP; echo ignoring; while @TEST_ALIVE@; do sleep 0.1; done";
 
 #[test]
 fn sgr_colours_reach_the_cells() {
@@ -294,7 +300,7 @@ fn drop_kills_reaps_and_returns_promptly() {
 
 #[test]
 fn a_child_ignoring_sighup_is_killed_after_the_grace_period() {
-    let (term, wake) = spawn("trap '' HUP; echo ignoring; while :; do sleep 0.1; done");
+    let (term, wake) = spawn(&tie_to_test(IGNORES_HUP));
     wait_for(&term, &wake, T, |g| has_text(g, "ignoring"));
     let pid = term.pid().unwrap();
     let t0 = Instant::now();
@@ -314,7 +320,7 @@ fn a_child_ignoring_sighup_is_killed_after_the_grace_period() {
 
 #[test]
 fn hang_up_and_force_kill_signal_the_group_without_waiting() {
-    let (term, wake) = spawn("trap '' HUP; echo ignoring; while :; do sleep 0.1; done");
+    let (term, wake) = spawn(&tie_to_test(IGNORES_HUP));
     wait_for(&term, &wake, T, |g| has_text(g, "ignoring"));
     let pid = term.pid().unwrap();
     let t0 = Instant::now();

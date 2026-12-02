@@ -302,6 +302,7 @@ pub(crate) mod tests {
     use crate::orch::watchdog::{SpawnOpts, Watchdog};
     use std::os::fd::{BorrowedFd, FromRawFd, OwnedFd};
     use std::process::Stdio;
+    use vr_core::testutil::tie_to_test;
 
     /// Test builds: run the test binary with only [`shim_entry`] selected. libtest prints its
     /// header on stdout before the entry runs, so the command's real stdout and stderr travel
@@ -534,7 +535,8 @@ pub(crate) mod tests {
     #[test]
     fn a_run_that_exits_normally_leaves_no_background_process() {
         // Review P2-0 F1: a `cmd &` left behind used to keep running unsupervised.
-        let (_dog, mut sup) = spawn(&["sh", "-c", "sleep 300 & echo $!; exit 0"], None, 200);
+        let script = tie_to_test("@TEST_WAIT@ & echo $!; exit 0");
+        let (_dog, mut sup) = spawn(&["sh", "-c", &script], None, 200);
         let sleeper: u32 = first_line(&mut sup).parse().unwrap();
         let (_, start) = proc_stat(sleeper).unwrap();
         let exit = sup.wait().unwrap();
@@ -555,11 +557,8 @@ pub(crate) mod tests {
 
     #[test]
     fn the_wall_limit_kills_grandchildren_that_ignore_sigterm() {
-        let (_dog, mut sup) = spawn(
-            &["sh", "-c", "trap '' TERM; sleep 300 & echo $!; wait"],
-            Some(200),
-            200,
-        );
+        let script = tie_to_test("trap '' TERM; @TEST_WAIT@ & echo $!; wait");
+        let (_dog, mut sup) = spawn(&["sh", "-c", &script], Some(200), 200);
         let sleeper: u32 = first_line(&mut sup).parse().unwrap();
         let (_, start) = proc_stat(sleeper).unwrap();
         let exit = sup.wait().unwrap();

@@ -1502,6 +1502,7 @@ mod tests {
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::process::Command;
+    use vr_core::testutil::tie_to_test;
 
     const FAKE_CLAUDE: &str = r#"#!/bin/sh
 [ "$1" = --probe ] && exit 0
@@ -1536,10 +1537,10 @@ mv "$d/stdin.tmp.$n" "$d/stdin.$n"
 echo '{"type":"system","subtype":"init"}'
 case "$FAKE_MODE" in
   hang)
-    sleep 300 &
+    @TEST_WAIT@ &
     echo $! > "$d/sleeper.$n"
     trap '' TERM
-    while :; do sleep 1; done ;;
+    while @TEST_ALIVE@; do sleep 1; done ;;
   echo)
     while IFS= read -r l; do echo "$l"; done
     exit 0 ;;
@@ -1629,7 +1630,8 @@ esac
             r#"{"permissions":{"allow":["Bash(*)","mcp__*"]},"hooks":{"PreToolUse":[]}}"#,
         )
         .unwrap();
-        script(&bin.join("claude"), FAKE_CLAUDE);
+        // `hang` ignores SIGTERM: its waits end with this test process (`tie_to_test`).
+        script(&bin.join("claude"), &tie_to_test(FAKE_CLAUDE));
         let rec = Arc::new(Rec {
             sock: run.join("1.sock"),
             fake: fake.clone(),

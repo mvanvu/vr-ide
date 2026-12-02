@@ -15,6 +15,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use vr_core::testutil::tie_to_test;
 use vr_proto::marker::{MARKER_LEN, Nonce, start_line, start_marker};
 use vr_proto::msg::{
     AgentTool, ClientMsg, Event, Program, PtySig, Request, Response, RpcError, ServerMsg,
@@ -22,21 +23,23 @@ use vr_proto::msg::{
 
 const WAIT: Duration = Duration::from_secs(10);
 
-/// The fake agent: what it does is chosen by its first argument.
+/// The fake agent: what it does is chosen by its first argument. Its long waits end with the test
+/// process (`@TEST_WAIT@`, see `tie_to_test`): a test that fails or is killed before the helper's
+/// kill ladder ran leaves nothing behind, while during the test `hold` still needs the SIGKILL.
 const FAKE_AGENT: &str = r#"#!/bin/sh
 case "$1" in
 args) shift; printf 'ARGS'; for a in "$@"; do printf '[%s]' "$a"; done; printf '\n'; exit 0;;
 env) printf 'ENV-START\n'; env; printf 'ENV-END\n'; exit 0;;
 fds) exec /bin/sh -c 'printf "FDS-START\n"; ls -l /proc/$$/fd; printf "FDS-END\n"';;
-hold) trap '' HUP TERM; printf 'READY\n'; while :; do sleep 1; done;;
-escape) setsid sleep 991 & (setsid sleep 992 &); printf 'READY\n'; exec sleep 1000;;
-flood) head -c 600000 /dev/zero | tr '\0' x; printf '\nDONE\n'; exec sleep 1000;;
-noread) printf 'READY\n'; exec sleep 1000;;
+hold) trap '' HUP TERM; printf 'READY\n'; exec @TEST_WAIT@;;
+escape) setsid @TEST_WAIT@ & (setsid @TEST_WAIT@ &); printf 'READY\n'; exec @TEST_WAIT@;;
+flood) head -c 600000 /dev/zero | tr '\0' x; printf '\nDONE\n'; exec @TEST_WAIT@;;
+noread) printf 'READY\n'; exec @TEST_WAIT@;;
 slowcat) stty raw -echo; printf 'READY\n'; sleep 1; exec cat;;
 drain) stty -echo; printf 'READY\n'; exec wc -c;;
 code) exit "$2";;
-orphan) (sleep 0.2 &); printf 'READY\n'; exec sleep 1000;;
-recorded) sh -c 'setsid sleep 993 & sleep 3' & printf 'READY\n'; exec sleep 1000;;
+orphan) (sleep 0.2 &); printf 'READY\n'; exec @TEST_WAIT@;;
+recorded) sh -c 'setsid @TEST_WAIT@ & sleep 3' & printf 'READY\n'; exec @TEST_WAIT@;;
 limits) : > "$LC_VRPROBE/umask-probe"; printf 'U[%s] C[%s] H[%s]\n' "$(umask)" "$(ulimit -c)" "$(ulimit -Hc)"; exit 0;;
 esac
 "#;
@@ -70,7 +73,7 @@ impl Place {
         fs::create_dir(tmp.path().join("home")).expect("home");
         let bin = tmp.path().join("bin");
         fs::create_dir(&bin).expect("bin");
-        write_exec(&bin.join("claude"), FAKE_AGENT);
+        write_exec(&bin.join("claude"), &tie_to_test(FAKE_AGENT));
         Place { tmp, exe }
     }
 
@@ -91,6 +94,8 @@ struct Helper {
     backlog: Vec<ServerMsg>,
     next: u32,
     welcome: Response,
+    /// Markers given to this helper's PTYs: `Drop` kills what still carries one.
+    markers: Vec<String>,
 }
 
 impl Helper {
@@ -153,6 +158,7 @@ impl Helper {
             backlog: Vec::new(),
             next: 1,
             welcome: Response::Ok,
+            markers: Vec::new(),
         };
         let id = h.req(Request::Hello {
             proto: vr_proto::PROTO,
@@ -237,6 +243,11 @@ impl Helper {
     }
 
     fn open(&mut self, program: Program, env: &[(&str, &str)]) -> (u32, u32) {
+        for (k, v) in env {
+            if *k == "LC_IDENTIFICATION" && !self.markers.iter().any(|m| m == v) {
+                self.markers.push((*v).to_string());
+            }
+        }
         let id = self.req(Request::PtyOpen {
             root: None,
             rel: Vec::new(),
@@ -304,11 +315,27 @@ impl Helper {
 
 impl Drop for Helper {
     fn drop(&mut self) {
-        // A failed test must not leave a helper (and its children) behind.
+        // A failed test must not leave a helper (and its children) behind. Its children go first:
+        // a killed helper runs no ladder, and some of them ignore SIGHUP/SIGTERM.
+        for m in &self.markers {
+            kill_marked(m);
+        }
         drop(self.stdin.take());
         if let Some(mut c) = self.child.take() {
             let _ = c.kill();
             let _ = c.wait();
+        }
+        for m in &self.markers {
+            kill_marked(m);
+        }
+    }
+}
+
+/// SIGKILL to every live process whose environment holds `marker`.
+fn kill_marked(marker: &str) {
+    for pid in with_marker(marker) {
+        if let Some(p) = rustix::process::Pid::from_raw(pid as i32) {
+            let _ = rustix::process::kill_process(p, rustix::process::Signal::KILL);
         }
     }
 }
@@ -681,7 +708,7 @@ fn pty_cancel_runs_the_ladder_on_the_whole_session() {
     let place = Place::new();
     let mut h = Helper::start(&place, &path_with_bin(&place), place.tmp.path(), &[]);
     let m = marker("ladder");
-    // Ignores SIGHUP and SIGTERM, and so do the `sleep`s it starts.
+    // Ignores SIGHUP and SIGTERM (its wait inherits that).
     let (id, _) = h.agent(&["hold"], &m);
     h.output_until(id, "READY", WAIT);
     assert!(!with_marker(&m).is_empty());
@@ -712,12 +739,12 @@ fn pty_kill_signal_ends_the_session_and_shutdown_sweeps_escaped_orphans() {
     let place = Place::new();
     let mut h = Helper::start(&place, &path_with_bin(&place), place.tmp.path(), &[]);
     let m = marker("escape");
-    // `setsid sleep 991 &` leaves the session under a live parent; `(setsid sleep 992 &)` leaves
-    // it and is orphaned at once (re-parented to the helper, a child subreaper).
+    // The first escaped wait leaves the session under a live parent; the second (`( … &)`)
+    // leaves it and is orphaned at once (re-parented to the helper, a child subreaper).
     let (id, _) = h.agent(&["escape"], &m);
     h.output_until(id, "READY", WAIT);
     thread::sleep(Duration::from_millis(300));
-    assert_eq!(with_marker(&m).len(), 3, "agent + two escaped sleeps");
+    assert_eq!(with_marker(&m).len(), 3, "agent + two escaped waits");
     let r = h.req(Request::PtySignal {
         pty: id,
         sig: PtySig::Kill,
@@ -1083,13 +1110,13 @@ fn pty_tab_close_ends_recorded_descendants_that_left_the_session() {
     let mut h = Helper::start(&place, &path_with_bin(&place), place.tmp.path(), &[]);
     let helper = h.child.as_ref().expect("helper").id();
     let m = marker("recorded");
-    // `sleep 993` leaves the session (setsid) under a parent that lives 3 s, long enough to be
+    // The escaped wait leaves the session (setsid) under a parent that lives 3 s, long enough to be
     // recorded; then it is orphaned and re-parented to the helper.
     let (id, _) = h.agent(&["recorded"], &m);
     h.output_until(id, "READY", WAIT);
     thread::sleep(Duration::from_millis(3500));
     let left = with_marker(&m);
-    assert_eq!(left.len(), 2, "agent's sleep + escaped sleep: {left:?}");
+    assert_eq!(left.len(), 2, "agent's wait + escaped wait: {left:?}");
     assert!(
         left.iter()
             .any(|p| stat_of(*p).is_some_and(|(_, pp)| pp == helper)),
