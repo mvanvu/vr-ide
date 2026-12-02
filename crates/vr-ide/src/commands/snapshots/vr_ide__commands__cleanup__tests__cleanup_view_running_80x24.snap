@@ -3,7 +3,7 @@ source: crates/vr-ide/src/commands/cleanup_tests.rs
 expression: t.backend()
 ---
 " /home/user/DEV/shop                                                            "
-" Disk Cleanup  2/3 docker image rm… · freed so far up to 4.0 GiB · throttled: … "
+" Disk Cleanup         2/3 · freed so far up to 4.0 GiB · throttled: system busy "
 " ────────────────────────────────────────────────────────────────────────────── "
 " Docker: dangling images                                                        "
 "   ✓  12 items                                                    up to 4.0 GiB "
