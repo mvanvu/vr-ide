@@ -6,11 +6,45 @@ replace, project search and a command palette. It opens its own window when a di
 available and runs in the terminal otherwise (see [Window and terminal](#window-and-terminal)).
 
 Contents: [Requirements](#requirements) · [Install](#install) · [Quick start](#quick-start) ·
-[Using vr-ide](#using-vr-ide) · [Dev team](#dev-team) · [Window and terminal](#window-and-terminal) ·
+[Using vr-ide](#using-vr-ide) · [Disk Cleanup](#disk-cleanup) · [Dev team](#dev-team) ·
+[Window and terminal](#window-and-terminal) ·
 [Configuration](#configuration) ·
 [Troubleshooting](#troubleshooting) · [Recovery](#recovery) · [Safety model](#safety-model) ·
 [Terminal notes](#terminal-notes) · [Scope and roadmap](#scope-and-roadmap) ·
 [Benchmark](#benchmark)
+
+## Features
+
+- **Platform:** Rust, non-modal, one key per command, small memory; Linux; a native window
+  (X11/Wayland) or the terminal (`--tui`, SSH, console); IME input (IBus, Fcitx) for Vietnamese;
+  window font settings; `--install-desktop` ([Install](#install), [Window and terminal](#window-and-terminal),
+  [Window font](#window-font)).
+- **Editing:** tabs, open by path, fuzzy Go to File, new file, Save / Save As, reload; read mode by
+  default (`ctrl+i` to edit, `esc` back); undo/redo, selection, long lines, large files; one find
+  and replace box for File or Project; command palette and slash commands; tree-sitter syntax
+  highlighting; your own keymap and settings ([Using vr-ide](#using-vr-ide),
+  [Syntax highlighting](#syntax-highlighting), [Configuration](#configuration)).
+- **Files and safety:** explorer with create, rename, copy, move and delete to the system trash;
+  several folders in a workspace, recent workspaces, session restore; external changes (reload by
+  itself, or ask when the tab has edits); one quit question; atomic saves with a check against the
+  disk version; recovery of unsaved text ([Explorer](#explorer), [External changes](#external-changes),
+  [Quit guard](#quit-guard), [Recovery](#recovery), [Safety model](#safety-model)).
+- **Terminal panel** (``ctrl+` ``): several tabs, every key reaches the shell ([Terminal](#terminal)).
+- **AI panel** (`f12`): claude, codex, gemini, aider, cursor-agent; several sessions with a folder
+  each; several accounts, usage, switching account at a limit, auto-clear of context, agent
+  notifications; the plugin's hang-up and back shortcuts ([AI panel](#ai-panel), [Dev team](#dev-team)).
+- **SSH places:** one window with LOCAL and several servers, each with its own link; files,
+  explorer, search, terminal and AI follow the active place; copy between places is refused; local-only
+  features are locked in an SSH place; recent servers; Forget SSH Target ([SSH sessions](#ssh-sessions),
+  [Remote workspace over SSH](#remote-workspace-over-ssh)).
+- **Git:** gutter marks, branch with `↑n ↓n`, inline blame and a blame column, also in SSH places
+  ([Git](#git)).
+- **Welcome screen:** the Vietnamese solar/lunar almanac card, CPU, RAM and disk meters, recent
+  files, AI accounts ([Quick start](#quick-start)).
+- **Disk Cleanup** ([Disk Cleanup](#disk-cleanup)).
+- **Dev team** (the ai-dev-team plugin): `/team`, the board and agent views, the team monitor
+  ([Dev team](#dev-team)).
+- **Not yet:** LSP ([Scope and roadmap](#scope-and-roadmap)).
 
 ## Requirements
 
@@ -120,6 +154,13 @@ vr-ide --session    # reopen the last session; the first time (or with none save
   as `df` shows it). A file system that cannot be read shows `—`; off Linux the dashboard
   has no monitor and says `monitor: Linux only` and `disk: n/a`. In a small terminal the disk
   figures shrink to one row (`DSK`, bar, free space, percentage).
+- Under the disk meter a **Disk Cleanup** button opens [Disk Cleanup](#disk-cleanup) (this machine
+  only; the compact layout draws it when it has a spare row). The screen also lists the recent
+  files and workspaces, the AI accounts with their usage, and a calendar card: the solar date, the
+  Vietnamese lunar date with its can chi, Hoàng Đạo and the good hours, a month grid and almanac
+  notes, in Vietnamese in every UI language. A narrow
+  window shows a week strip instead of the grid, and what does not fit is left out from the
+  bottom.
 - The **project root** is the folder the explorer shows and the one project search, "Go to File" and
   relative paths in prompts refer to (with several folders, see
   [Workspace](#workspace-several-folders)).
@@ -419,6 +460,14 @@ replace is still running, `ctrl+q` asks Quit anyway or Cancel (Cancel is the def
 programs run in the [terminal panel](#terminal) it asks "N terminals still running" with Quit anyway
 or Cancel (Cancel is the default); quitting hangs up every terminal's process group (SIGHUP, then
 SIGKILL for a program that ignores it).
+
+It is one question, never two in a row: running terminals, AI sessions or a running
+[Disk Cleanup](#disk-cleanup) and unsaved files are named together, with Save all, Discard and
+Cancel. When the question names running work it starts on **Cancel**, so one `Enter` never saves,
+quits and stops them. Quitting while a cleanup removes files stops it (the command in progress is
+ended), waits a few seconds for its results and prints the summary and the log path after the
+screen is restored. `IDE: Reload` is refused while a cleanup runs (press `s` in its view to stop it
+first), because a reload asks nothing.
 
 ### Terminal
 
@@ -933,7 +982,8 @@ The status row shows `SSH: host` while that place is the active one. Each place 
 connection: if one drops, its tabs keep their text and vr-ide reconnects on its own, and
 terminals and AI sessions on that server end and restart with Enter. The x of a section header
 (or **SSH: Disconnect**) closes one place; **SSH: Forget Target…** (the section's right-click menu)
-removes everything vr-ide keeps for a target and never touches `~/.ssh`. `vr-ide --session`
+removes everything vr-ide keeps for a target and never touches `~/.ssh`; recovery copies that
+another place on the same server may still use are kept and the question says so. `vr-ide --session`
 brings the places back disconnected; Enter on a header reconnects.
 
 What runs where: the editor and its screen run on your machine; files, terminals, AI tools
@@ -958,9 +1008,37 @@ cursor line once the cursor rests there. `shift+f2` (palette: "Toggle Blame Anno
 or hides a blame column left of the line numbers: author and commit date (UTC) on the first line
 of each run of lines from one commit, `Not committed yet` on lines not committed; it applies to
 every editor tab for the session, in read and edit mode, follows your edits and is read again on
-save. vr-ide only reads the repository: stage, commit, push,
+save. In a server place (SSH) the branch, `↑n ↓n`, gutter and blame come from the server's `git`
+([docs/remote.md](docs/remote.md)). When the repository's `.git` lies outside the folder you
+opened on the server (the folder is a sub-folder of the repository), vr-ide cannot watch it: one
+notice says so, and the branch and marks refresh after your edits in vr-ide only, not when git
+changes in a terminal. vr-ide only reads the repository: stage, commit, push,
 pull and history are done with git in a terminal tab. Recovery copies that older builds wrote
 under `~/.local/state/vr-ide/git-recovery` are no longer listed and can be deleted by hand.
+
+### Disk Cleanup
+
+vr-ide can list and remove what builds and tools leave on disk: Docker leftovers (dangling
+images, build cache, stopped containers, tagged images), Cargo `target/` folders and registry,
+`node_modules`, and the Gradle, Go, pip, npm, pnpm and Yarn caches.
+
+- Open it with **Disk Cleanup…** in the command palette (`F1`) or the **Disk Cleanup** button on the
+  welcome screen. It has no default key (bind `cleanup.open` in `keymap.toml`). It works on this
+  machine only, never in an SSH window.
+- It scans first and removes nothing until you confirm. Each category is `auto` (listed and
+  checked), `ask` (listed, unchecked) or `off` in the `[cleanup]` table of `settings.toml`.
+- Every row shows its age, its size (an estimate reads "up to …") and the exact command that
+  removes it; a folder that must not go now (open in a window, changed in the last 24 hours, …) is
+  shown `blocked` and cannot be checked.
+- **Clean selected…** opens a confirm dialog that names every item you checked yourself, with
+  **Cancel** selected. `s` (or **Stop**) ends the run at once. The run is low priority, slows down
+  while the system is busy and pauses while you type.
+- Every command is written to `~/.local/state/vr-ide/cleanup/log-YYYYMMDD.txt` before it runs,
+  followed by its result.
+- Quitting during a run: see [Quit guard](#quit-guard).
+
+Categories, settings, keys and the log: [docs/cleanup.md](docs/cleanup.md) and
+[docs/commands.md](docs/commands.md#disk-cleanup).
 
 ### Clipboard
 
@@ -1005,7 +1083,10 @@ Monitor** as a diff vr-ide rendered itself. Nothing is applied until you press `
 dialog: the change is then committed, checked and pushed to the plugin repository, or, if you
 choose `d` first, kept as a user-level override the next team leader gets. A proposal that
 changes code becomes a task on the board instead. `r` rejects with a reason. vr-ide has no away
-mode, so nothing answers or approves for you. Details: [The team
+mode, so nothing answers or approves for you; hang-up mode belongs to the plugin, and **AI: Hang
+Up (ai-dev-team)** and **AI: I'm Back (ai-dev-team)** (palette, or `/team hangs-up` and `/team
+iam-back`) only type the plugin's command into the active claude tab on this machine (nothing is
+typed over a draft or a dialog). Details: [The team
 monitor](docs/team.md#the-team-monitor).
 
 ## Window and terminal
@@ -1198,17 +1279,23 @@ has no such limits.
 
 ## Scope and roadmap
 
-Current scope (M1-M3): editor core (undo/redo, selection, long lines, large files), tabs, file
-explorer with create/rename/copy/move/delete, command palette, go to file, find and replace in the
-file, search and replace across the project, keymap and settings files.
+Built now:
 
-Roadmap:
+- The editor core (undo/redo, selection, long lines, large files), tabs, file explorer, command
+  palette, go to file, find and replace in the file and across the project, keymap and settings.
+- Syntax highlighting with tree-sitter ([Syntax highlighting](#syntax-highlighting)).
+- The terminal panel ([Terminal](#terminal)) and the AI panel with accounts, usage and
+  notifications ([AI panel](#ai-panel)).
+- Git: gutter, branch, inline blame and the blame column ([Git](#git)).
+- SSH places: a remote workspace next to the local folders ([Remote workspace over SSH](#remote-workspace-over-ssh)).
+- [Disk Cleanup](#disk-cleanup).
+- The dev team and its monitor ([Dev team](#dev-team)).
 
-- M4: syntax highlighting (tree-sitter)
-- M5: integrated terminal (in progress: the terminal panel works, see [Terminal](#terminal))
-- M6: AI agent console
-- M7: git (gutter signs, inline blame and the status bar branch, see [Git](#git))
-- M8: LSP (completion, hover, definition, references, diagnostics, rename, format, code actions)
+Not yet:
+
+- LSP (completion, hover, definition, references, diagnostics, rename, format, code actions).
+  There is no language-server client; `languages.toml` only records the server name of a
+  language.
 
 ## Benchmark
 
