@@ -1165,21 +1165,29 @@ fn auto_minutes(app: &App) -> u16 {
 /// The user pressed a key, pasted or used the mouse in this window at `now`: the idle clock
 /// starts over, other windows learn it through [`INPUT_MARK`], and away mode that vr-ide turned
 /// on by itself goes off (the user is back). Away mode the user turned on stays (USER-9).
+///
+/// An SSH workspace window marks too: the user typing there is at this machine. The mark is
+/// vr-ide's own empty file in the local state folder (inside the remote fence), never a path a
+/// server named, and only its mtime is used.
 pub fn user_input(app: &mut App, now: Instant) {
     app.away.input_at = Some(now);
-    if app.away.on && app.away.auto {
-        set_mode(app, false, false);
-    }
-    let due = app
-        .away
-        .marked_at
-        .is_none_or(|t| now.saturating_duration_since(t) >= INPUT_MARK_GAP);
-    if due && let Some(dir) = app.ai.state_dir.clone().filter(|_| !app.is_remote()) {
+    let back = app.away.on && app.away.auto;
+    // The mark goes before the state file says off: a window that reads "off" in between and
+    // found no new mark would see its own stale clock and turn auto away straight on again.
+    let due = back
+        || app
+            .away
+            .marked_at
+            .is_none_or(|t| now.saturating_duration_since(t) >= INPUT_MARK_GAP);
+    if due && let Some(dir) = app.ai.state_dir.clone() {
         app.away.marked_at = Some(now);
         let mark = dir.join(INPUT_MARK);
         if touch(&mark).is_ok() {
             app.away.mark_seen = mtime(&mark);
         }
+    }
+    if back {
+        set_mode(app, false, false);
     }
 }
 
@@ -1200,9 +1208,10 @@ fn mtime(p: &Path) -> Option<std::time::SystemTime> {
     std::fs::symlink_metadata(p).ok()?.modified().ok()
 }
 
-/// Another window wrote [`INPUT_MARK`] since this one last looked: the user is at the machine.
+/// Another window (local or SSH) wrote [`INPUT_MARK`] since this one last looked: the user is
+/// at the machine.
 fn input_elsewhere(app: &mut App) -> bool {
-    let Some(dir) = app.ai.state_dir.as_ref().filter(|_| !app.is_remote()) else {
+    let Some(dir) = app.ai.state_dir.as_ref() else {
         return false;
     };
     let now = mtime(&dir.join(INPUT_MARK));
@@ -1405,9 +1414,19 @@ pub fn tick(app: &mut App, now: Instant) -> bool {
             .is_none_or(|t| now.saturating_duration_since(t) >= SYNC_GAP)
     {
         app.away.synced_at = Some(now);
+        let was_on = app.away.on;
         dirty |= load(app);
-        if input_elsewhere(app) {
+        // Another window turned away off: the user is at the machine, even when its input mark
+        // is not seen (yet), so this window's stale clock cannot turn auto away straight on.
+        let elsewhere = input_elsewhere(app);
+        if elsewhere || (was_on && !app.away.on) {
             app.away.input_at = Some(now);
+        }
+        // Input in another window ends auto away here too: an SSH workspace window has no state
+        // file to turn it off in, only the mark.
+        if elsewhere && app.away.on && app.away.auto {
+            set_mode(app, false, false);
+            dirty = true;
         }
     }
     dirty |= auto_tick(app, now);
@@ -1659,6 +1678,21 @@ fn fallback(app: &mut App, now: Instant) -> bool {
                 .is_some_and(|f| app.away.started_away.contains(&f.settings))
         })
         .collect();
+    // The cap of a local session it knows the claude session id of is the one the Stop hook
+    // keeps (per id, in the state folder): should claude take the hook in after all, the two
+    // still share one cap of forced turns.
+    let state = state_path(app);
+    let ids: Vec<Option<String>> = app
+        .ai
+        .sessions
+        .iter()
+        .map(|s| {
+            s.usage
+                .as_ref()
+                .and_then(|u| u.session_id.clone())
+                .filter(|_| state.is_some() && !s.tab.is_remote())
+        })
+        .collect();
     let mut refused = Vec::new();
     let mut asked = Vec::new();
     let mut passed = 0;
@@ -1690,7 +1724,8 @@ fn fallback(app: &mut App, now: Instant) -> bool {
         let before = w.step;
         let Some(send) = next(w, shown, now) else {
             if before == Step::Idle && w.step == Step::Idle && !shown && !hooked[i] {
-                match ask_nudge(w, s, &rows, now) {
+                let shared = state.as_deref().zip(ids[i].as_deref());
+                match ask_nudge(w, s, &rows, now, shared) {
                     Some(Asked::Nudged) => {
                         let _ = s.tab.write(super::away_stop::NUDGE_STOP.as_bytes());
                         asked.push(i);
@@ -1779,8 +1814,19 @@ enum Asked {
 /// The screen fallback for a session idle at its prompt under a turn that asks the user (no
 /// Stop hook of its own): each asking turn once, at most [`ANSWER_GAP`] after the last step, at
 /// most [`super::away_stop::STOP_CAP`] nudges within [`super::away_stop::STOP_WINDOW`].
-fn ask_nudge(w: &mut Watch, s: &super::AiSession, rows: &[&str], now: Instant) -> Option<Asked> {
-    use super::away_stop::{STOP_CAP, STOP_WINDOW, asks_the_user, screen_turn};
+/// `shared` (the state file and the claude session id): the cap is the hook's, per id
+/// ([`super::away_stop::shared_decide`]); without it, or when that record cannot be kept, this
+/// window counts on its own.
+fn ask_nudge(
+    w: &mut Watch,
+    s: &super::AiSession,
+    rows: &[&str],
+    now: Instant,
+    shared: Option<(&Path, &str)>,
+) -> Option<Asked> {
+    use super::away_stop::{
+        STOP_CAP, STOP_WINDOW, Verdict, asks_the_user, screen_turn, shared_decide, turn_key,
+    };
     if w.at
         .is_some_and(|t| now.saturating_duration_since(t) < ANSWER_GAP)
     {
@@ -1791,16 +1837,27 @@ fn ask_nudge(w: &mut Watch, s: &super::AiSession, rows: &[&str], now: Instant) -
     if !idle(s, now) {
         return None;
     }
-    let hash = {
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        text.hash(&mut h);
-        h.finish()
-    };
+    let hash = turn_key(&text);
     if w.asked == Some(hash) {
         return None;
     }
     w.asked = Some(hash);
+    if let Some((state, id)) = shared {
+        let unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        match shared_decide(state, id, hash, unix, false) {
+            Some(Verdict::Block | Verdict::Again) => {
+                w.step = Step::Typed;
+                w.at = Some(now);
+                return Some(Asked::Nudged);
+            }
+            Some(Verdict::Pass) => return Some(Asked::Passed),
+            // The hook let this stop through and counted it already.
+            Some(Verdict::Passed) => return None,
+            None => {}
+        }
+    }
     for slot in &mut w.nudges {
         if slot.is_some_and(|t| now.saturating_duration_since(t) >= STOP_WINDOW) {
             *slot = None;

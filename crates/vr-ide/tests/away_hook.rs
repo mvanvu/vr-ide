@@ -124,8 +124,9 @@ fn the_hook_allows_everything_once_the_user_is_back() {
 }
 
 const NUDGE_STOP: &str = "The user is away (away mode). Do not ask the user and do not wait for \
-    an answer: decide by the recorded rules, write the decision to the run's decisions file, and \
-    continue with the next ready task now.";
+    an answer. Continue the work you were already given: decide open points by the recorded rules \
+    and write each decision where that work keeps its notes. If that work is finished, end your \
+    turn with a short report and no question; do not start new work.";
 
 fn stop(message: &str) -> String {
     serde_json::json!({

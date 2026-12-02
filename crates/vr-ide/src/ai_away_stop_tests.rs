@@ -46,6 +46,13 @@ fn turns_that_ask_the_user_are_found_in_english() {
             "Options:\n- A) Patch the parser\n- B) Rewrite it",
             Why::Options,
         ),
+        // A direct request to reply, with the options in the sentence.
+        ("Reply with 1, 2 or 3.", Why::Phrase("reply with")),
+        // A statement before the closing question does not hide it.
+        (
+            "All done. I checked it twice.\nShould I also tag the release?",
+            Why::Question,
+        ),
     ] {
         assert_eq!(away_stop::asks_the_user(text), Some(why), "{text}");
     }
@@ -110,6 +117,18 @@ fn turns_that_only_report_are_let_end() {
         "Các bước đã làm:\n1. Thêm hook\n2. Thêm test",
         // An ask phrase far above the end of a long report.
         "Should I worry? It was fine.\nl1\nl2\nl3\nl4\nl5\nl6\nAll done.",
+        // A question the text goes on past: only the closing sentence counts.
+        "Should I continue? I checked the logs. All done.",
+        // Plain reports that hold ask words (review AW-2): past tense, negation, a phrase that
+        // is not a request, a list of what was picked.
+        "Tôi đã chạy lại test và xác nhận build xanh.",
+        "Test xác nhận lỗi đã hết.",
+        "Đã thêm tính năng bạn muốn vào màn hình chính.",
+        "Không cần chờ bạn, tôi đã merge.",
+        "I updated your call to parse() and all tests pass.",
+        "I was not sure which one to use, so I picked the newer API.",
+        "Done. I picked option 2:\n1. Faster\n2. Simpler",
+        "I am not waiting for your review; it is merged.",
     ] {
         assert_eq!(away_stop::asks_the_user(text), None, "{text}");
     }
@@ -123,9 +142,11 @@ fn the_nudge_cannot_pick_a_choice_and_reads_as_away_mode() {
             .any(|b| b.is_ascii_digit() || b.is_ascii_control())
     );
     assert!(n.starts_with("The user is away (away mode)."));
-    assert!(n.contains("decide by the recorded rules"));
-    assert!(n.contains("write the decision"));
-    assert!(n.contains("continue"));
+    assert!(n.contains("decide open points by the recorded rules"));
+    assert!(n.contains("Continue the work you were already given"));
+    // A session with no task board is not pushed into new work.
+    assert!(n.contains("do not start new work"));
+    assert!(!n.contains("next ready task") && !n.contains("decisions file"));
     // The nudge itself never reads as a question.
     assert_eq!(away_stop::asks_the_user(n), None);
 }
@@ -219,24 +240,107 @@ fn the_cap_lets_a_session_stop_after_three_blocks_in_ten_minutes() {
     let mut stops = away_stop::Stops::new();
     let t = 1_000_000;
     for k in 0..3 {
-        assert_eq!(away_stop::decide(&mut stops, "a", t + k), Verdict::Block);
+        assert_eq!(
+            away_stop::decide(&mut stops, "a", k, t + 10 * k),
+            Verdict::Block
+        );
     }
-    assert_eq!(away_stop::decide(&mut stops, "a", t + 10), Verdict::Pass);
+    assert_eq!(away_stop::decide(&mut stops, "a", 9, t + 30), Verdict::Pass);
     // Another session has its own count.
-    assert_eq!(away_stop::decide(&mut stops, "b", t + 10), Verdict::Block);
+    assert_eq!(
+        away_stop::decide(&mut stops, "b", 9, t + 30),
+        Verdict::Block
+    );
     // Ten minutes after the first block it may be blocked again.
-    assert_eq!(away_stop::decide(&mut stops, "a", t + 600), Verdict::Block);
+    assert_eq!(
+        away_stop::decide(&mut stops, "a", 8, t + 600),
+        Verdict::Block
+    );
     // A time from the future (a clock set back) is dropped.
     let mut stops = away_stop::Stops::new();
-    stops.insert("a".into(), vec![t + 5000; 3]);
-    assert_eq!(away_stop::decide(&mut stops, "a", t), Verdict::Block);
+    stops.insert(
+        "a".into(),
+        away_stop::Record {
+            times: vec![t + 5000; 3],
+            ..Default::default()
+        },
+    );
+    assert_eq!(away_stop::decide(&mut stops, "a", 1, t), Verdict::Block);
     // At most 64 sessions are kept; the one blocked longest ago goes.
     let mut stops = away_stop::Stops::new();
     for k in 0..70u64 {
-        away_stop::decide(&mut stops, &format!("s{k}"), t + k);
+        away_stop::decide(&mut stops, &format!("s{k}"), 1, t + k);
     }
     assert_eq!(stops.len(), 64);
     assert!(!stops.contains_key("s0") && stops.contains_key("s69"));
+}
+
+/// The cap counts per claude session id, not per run of the hook: claude running the hook twice
+/// for one stop blocks twice but counts once, and a stop the hook let through is not counted
+/// again by the screen fallback that then sees the same idle turn.
+#[test]
+fn the_cap_counts_each_session_once_whoever_acts() {
+    let mut stops = away_stop::Stops::new();
+    let t = 2_000_000;
+    let turn = away_stop::turn_key("Should I merge?");
+    assert_eq!(away_stop::decide(&mut stops, "a", turn, t), Verdict::Block);
+    assert_eq!(
+        away_stop::decide(&mut stops, "a", turn, t + 1),
+        Verdict::Again
+    );
+    assert_eq!(stops["a"].times.len(), 1, "one block counted");
+    // The same text as a new turn later is a new block.
+    assert_eq!(
+        away_stop::decide(&mut stops, "a", turn, t + 60),
+        Verdict::Block
+    );
+    assert_eq!(
+        away_stop::decide(&mut stops, "a", 7, t + 70),
+        Verdict::Block
+    );
+    assert_eq!(away_stop::decide(&mut stops, "a", 8, t + 80), Verdict::Pass);
+    // The screen fallback sees the turn let through: no second count.
+    assert_eq!(
+        away_stop::decide(&mut stops, "a", 9, t + 85),
+        Verdict::Passed
+    );
+    assert_eq!(away_stop::turn_key("x"), away_stop::turn_key("x"));
+    assert_ne!(away_stop::turn_key("x"), away_stop::turn_key("y"));
+}
+
+/// The hook and a window's screen fallback share one record per session id in the state folder.
+#[test]
+fn the_hook_and_the_screen_share_one_cap_per_session() {
+    let d = tempfile::tempdir().unwrap();
+    let state = d.path().join(away::STATE_FILE);
+    on(&state);
+    let ask = stop_input("Tests pass. Should I merge?");
+    let id = "0f8e2c1a-7b3d-4e5f-9a1b-2c3d4e5f6a7b";
+    // Same stop, hook run twice: two blocks, one count.
+    assert!(away_stop::stop_answer(&ask, &state, 100).is_some());
+    assert!(away_stop::stop_answer(&ask, &state, 101).is_some());
+    assert_eq!(away::read_saved(&state).unwrap().stopped, 1);
+    // Two screen nudges for the same session reach the cap the hook started.
+    for k in 0..2 {
+        assert_eq!(
+            away_stop::shared_decide(&state, id, 50 + k, 200 + k, false),
+            Some(Verdict::Block)
+        );
+    }
+    let next = stop_input("Merged? No, should I merge now?");
+    assert_eq!(away_stop::stop_answer(&next, &state, 300), None, "cap");
+    let s = away::read_saved(&state).unwrap();
+    assert_eq!(
+        (s.stopped, s.passed),
+        (1, 1),
+        "the screen counts its own nudges"
+    );
+    assert_eq!(
+        away_stop::shared_decide(&state, id, 60, 310, false),
+        Some(Verdict::Passed)
+    );
+    // No usable id: no shared record.
+    assert_eq!(away_stop::shared_decide(&state, "../x", 1, 1, false), None);
 }
 
 // ---- the hook's answer --------------------------------------------------------------------------
@@ -291,9 +395,9 @@ fn the_hook_blocks_a_question_while_away_and_counts_it() {
     let mut again: Value = serde_json::from_slice(&ask).unwrap();
     again["stop_hook_active"] = json!(true);
     let again = again.to_string().into_bytes();
-    assert!(away_stop::stop_answer(&again, &state, 102).is_some());
-    assert!(away_stop::stop_answer(&again, &state, 103).is_some());
-    assert_eq!(away_stop::stop_answer(&again, &state, 104), None, "cap");
+    assert!(away_stop::stop_answer(&again, &state, 110).is_some());
+    assert!(away_stop::stop_answer(&again, &state, 120).is_some());
+    assert_eq!(away_stop::stop_answer(&again, &state, 130), None, "cap");
     let s = away::read_saved(&state).unwrap();
     assert_eq!((s.stopped, s.passed), (3, 1));
     // The record of blocks is private and next to the state.
@@ -341,9 +445,9 @@ fn an_unreadable_state_file_still_blocks_within_the_cap() {
     std::fs::write(&state, "{broken").unwrap();
     let ask = stop_input("Should I go on?");
     for k in 0..3 {
-        assert!(away_stop::stop_answer(&ask, &state, 10 + k).is_some());
+        assert!(away_stop::stop_answer(&ask, &state, 10 + 10 * k).is_some());
     }
-    assert_eq!(away_stop::stop_answer(&ask, &state, 20), None);
+    assert_eq!(away_stop::stop_answer(&ask, &state, 40), None);
     assert_eq!(std::fs::read_to_string(&state).unwrap(), "{broken");
 }
 

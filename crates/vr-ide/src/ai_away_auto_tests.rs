@@ -157,6 +157,68 @@ fn input_in_another_window_counts_and_ends_auto_away_there_too() {
     assert!(!a.away.on);
 }
 
+/// Auto away ended in another window is the user at the machine, even before that window's
+/// input mark is seen: this window's own stale clock does not turn auto away straight on again.
+#[test]
+fn auto_away_ended_elsewhere_is_not_turned_on_again_by_a_stale_clock() {
+    let (d, mut a) = auto_app();
+    start(&mut a, &d, 0);
+    wait_for(&a, 0, |s| s.contains("ARGV:"));
+    let t0 = Instant::now();
+    away::tick(&mut a, t0);
+    away::tick(&mut a, t0 + 10 * MIN);
+    assert!(a.away.on && a.away.auto);
+    // Another window wrote "off" and its mark is not there (yet).
+    let file = a.ai.state_dir.as_ref().unwrap().join(away::STATE_FILE);
+    std::thread::sleep(Duration::from_millis(20));
+    away::write_saved(&file, &away::Saved::default()).unwrap();
+    away::tick(&mut a, t0 + 11 * MIN);
+    assert!(!a.away.on);
+    away::tick(&mut a, t0 + 11 * MIN + Duration::from_secs(2));
+    assert!(!a.away.on, "not on again at once");
+    away::tick(&mut a, t0 + 21 * MIN + Duration::from_secs(2));
+    assert!(a.away.on, "ten more idle minutes");
+}
+
+/// Keys in an SSH workspace window count as the user at the machine: it touches the local
+/// input mark (and nothing else under the state folder), so a local window with a running
+/// session does not go away meanwhile.
+#[test]
+fn input_in_a_remote_window_counts_as_presence() {
+    let (d, mut a) = auto_app();
+    let (mut r, _) = crate::app_tests::test_app(d.path());
+    r.ai.state_dir = a.ai.state_dir.clone();
+    let install = tempfile::tempdir().unwrap();
+    let (remote, _handle) = vr_remote::testkit::remote(install.path());
+    let fs: std::sync::Arc<dyn vr_fs::WorkspaceFs> =
+        std::sync::Arc::new(crate::place_tests::ServerFs(vr_fs::LocalFs::new()));
+    r.become_remote(crate::place::RemotePlace::new(remote, fs))
+        .expect("the window turns remote");
+    start(&mut a, &d, 0);
+    wait_for(&a, 0, |s| s.contains("ARGV:"));
+    let t0 = Instant::now();
+    away::tick(&mut a, t0);
+    std::thread::sleep(Duration::from_millis(20));
+    away::user_input(&mut r, t0 + 8 * MIN);
+    let state = r.ai.state_dir.clone().unwrap();
+    assert!(state.join(away::INPUT_MARK).exists());
+    assert!(
+        !state.join(away::STATE_FILE).exists(),
+        "no state file from r"
+    );
+    away::tick(&mut a, t0 + 8 * MIN + Duration::from_secs(2));
+    away::tick(&mut a, t0 + 12 * MIN);
+    assert!(!a.away.on, "r's input counts for a");
+    away::tick(&mut a, t0 + 19 * MIN);
+    assert!(a.away.on && a.away.auto);
+    // r's next key ends a's auto away (r has no state file to write "off" in).
+    std::thread::sleep(Duration::from_millis(20));
+    away::user_input(&mut r, t0 + 20 * MIN);
+    away::tick(&mut a, t0 + 20 * MIN + Duration::from_secs(2));
+    assert!(!a.away.on);
+    assert!(!saved(&a).on);
+}
+
 // ---- the screen nudge ---------------------------------------------------------------------------
 
 /// A claude at its idle prompt under a reply that asks the user; each line it gets is kept in

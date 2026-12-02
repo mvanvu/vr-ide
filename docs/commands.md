@@ -246,18 +246,23 @@ sure no AI session waits on you:
   three Esc presses is left alone. One notice per away period says it happened. Dialogs whose Esc
   is no refusal (the folder trust dialog, where Esc exits claude) are left alone.
 - The same settings carry a Stop hook, `vr-ide --ai-away-stop-hook <state>/ai-away`: when a turn
-  ends with a question to you (the reply ends with `?`, asks "should I / do you want / let me
-  know / bạn muốn / chờ bạn / xác nhận …", or ends with numbered options to pick), the hook tells
-  claude not to stop and to decide by the recorded rules, write the decision down and go on. A
-  session that keeps asking is let stop after 3 such blocks within 10 minutes (one notice; never
-  a loop). Sessions that started before away mode (no Stop hook) get the same line typed at their
-  idle prompt, with the same cap.
+  ends with a question to you, the hook tells claude not to stop: go on with the work it was
+  already given, deciding open points by the recorded rules and writing each decision down, or,
+  when that work is finished, end with a short report and no question, starting nothing new.
+  Only the reply's closing sentence counts: it ends with `?`, asks or waits with "should I / do
+  you want / let me know / reply with / bạn muốn / chờ bạn / xác nhận giúp …" where that reads
+  as a request to you (not in a negation such as "không cần chờ bạn" or a report such as "đã xác
+  nhận", "I was not sure which one"), or the reply ends with numbered options to pick (not a list
+  of what was done or picked). A session that keeps asking is let stop after 3 such blocks within
+  10 minutes (one notice; never a loop). Sessions that started before away mode (no Stop hook)
+  get the same line typed at their idle prompt, with the same cap; the cap counts per claude
+  session, so a session that both reach still gets at most 3.
 - AI sessions of an SSH workspace run on the server, where vr-ide's settings file and hook do not
   reach: they get the screen answers only, and a notice says so.
 
 Away mode also turns on by itself when vr-ide got no key, paste or mouse input for
 `ai_auto_away_minutes` (10 by default) while an AI session runs; the status bar then shows
-`AWAY (auto)` and the next input in any window turns it off. `ai_auto_away = false` in
+`AWAY (auto)` and the next input in any window (an SSH workspace window too) turns it off. `ai_auto_away = false` in
 `settings.toml` turns this off. Away mode you turned on yourself stays until you turn it off.
 
 Turning away mode off restores the settings of every session and says how many prompts were

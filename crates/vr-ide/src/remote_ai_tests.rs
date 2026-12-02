@@ -1611,8 +1611,9 @@ mod qc_s8a {
                 .collect()
         };
         // The window's own background (the plugin snapshot refresh the fixture started, the
-        // away poll) touches `team` and `ai-away`; a server session must add nothing else:
-        // no settings file, roots file, account or login folder, `.claude` or `.codex`.
+        // away poll, the away input mark) touches `team` and `ai-away*`; a server session must
+        // add nothing else: no settings file, roots file, account or login folder, `.claude` or
+        // `.codex`.
         let prefix = format!("{state}/");
         let mut subs = std::collections::BTreeSet::new();
         for l in &lines[a..b] {
@@ -1647,6 +1648,7 @@ mod qc_s8a {
             !s.is_empty()
                 && s != "team"
                 && s != "ai-away"
+                && !s.starts_with("ai-away.")
                 && s != "cleanup"
                 && !s.starts_with(".tmp")
         });
