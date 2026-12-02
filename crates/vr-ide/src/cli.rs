@@ -159,6 +159,20 @@ pub fn ai_away_hook(args: &[OsString]) -> Option<PathBuf> {
     }
 }
 
+/// Away mode's Stop hook (AW-2): `vr-ide --ai-away-stop-hook <away state file>`, run by claude.
+pub const AI_AWAY_STOP_HOOK_FLAG: &str = "--ai-away-stop-hook";
+
+/// The away state file, only for exactly the two arguments `--ai-away-stop-hook <path>` with an
+/// absolute path.
+pub fn ai_away_stop_hook(args: &[OsString]) -> Option<PathBuf> {
+    match args {
+        [flag, state] if flag == AI_AWAY_STOP_HOOK_FLAG && Path::new(state).is_absolute() => {
+            Some(PathBuf::from(state))
+        }
+        _ => None,
+    }
+}
+
 /// codex's notify program (SEC-32): `vr-ide --ai-codex-notify <report> <json>`, run by codex.
 pub const AI_CODEX_NOTIFY_FLAG: &str = "--ai-codex-notify";
 

@@ -39,6 +39,10 @@ fn main() -> Result<()> {
     if let Some(state) = cli::ai_away_hook(&args) {
         std::process::exit(vr_ide::ai::away::run_hook(&state));
     }
+    // Away mode's Stop hook (AW-2): the same place, nothing else is loaded.
+    if let Some(state) = cli::ai_away_stop_hook(&args) {
+        std::process::exit(vr_ide::ai::away_stop::run_stop_hook(&state));
+    }
     // The workspace grant's PreToolUse hook (P4-6): the same place, nothing else is loaded.
     if let Some(roots) = cli::ai_roots_hook(&args) {
         std::process::exit(vr_ide::ai::roots::run_hook(&roots));

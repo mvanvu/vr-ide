@@ -9,6 +9,7 @@ pub mod agent_tab;
 pub mod attention;
 pub mod auto_clear;
 pub mod away;
+pub mod away_stop;
 pub mod board_tab;
 pub mod changes;
 #[cfg(test)]

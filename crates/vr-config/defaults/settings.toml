@@ -70,6 +70,15 @@ ai_auto_clear_context_left = 15
 # ask, and SSH workspace sessions are never changed. false: claude asks as it does on its own.
 ai_edit_all_workspaces = true
 
+# Away mode turns on by itself when vr-ide got no key, paste or mouse input for
+# `ai_auto_away_minutes` while an AI session runs, and off again at the next input: AI sessions
+# then refuse permission prompts and questions instead of waiting for you. Away mode you turn on
+# yourself ("treo máy", "AI: Away Mode") stays until you turn it off. false: never by itself.
+ai_auto_away = true
+
+# Minutes without input before away mode turns on by itself (1..=1440).
+ai_auto_away_minutes = 10
+
 # Font of the window frontend (ignored by the terminal one). An empty family is the system
 # monospace font; a family that is not installed falls back to it with a warning. Size is in
 # points (6..=72), line_height a multiple of the font size (1.0..=2.0). An invalid value is
