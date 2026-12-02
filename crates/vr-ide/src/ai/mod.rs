@@ -9,6 +9,7 @@ pub mod agent_tab;
 pub mod attention;
 pub mod auto_clear;
 pub mod away;
+pub mod away_stop;
 pub mod board_tab;
 pub mod changes;
 #[cfg(test)]
@@ -1396,7 +1397,9 @@ fn start_run(
             return start_run(app, tool, account, start, root, kind, false);
         }
         let token = g.token().clone();
-        pin_workers(app, &token, kind);
+        // AC-M12: the monitor_status baseline is the listing the prompt was built from, also
+        // when that listing failed (kept is then empty), never a later read.
+        pin_workers(app, &token, kind, overrides.kept.into_iter().collect());
     }
     Ok((t, program, output, usage_files, grant))
 }
@@ -1423,22 +1426,45 @@ fn leader_overrides(app: &App, g: &team_start::Grant) -> mon_override::ForLeader
 
 /// A native leader runs (P4-2a, spec Track T item 5): every worker this leader (its grant
 /// `token`) starts uses this run's pinned snapshot, named by the snapshot folder
-/// (`snap/<commit>`); another leader's workers keep their own run.
-fn pin_workers(app: &mut App, token: &crate::orch::mcp::Token, kind: spawn::Kind<'_>) {
-    let spawn::Kind::Team { plugin_dir } = kind else {
-        return;
+/// (`snap/<commit>`); another leader's workers keep their own run. `kept`: the overrides of the
+/// leader's system prompt, the baseline of its monitor view, which starts even without a pin.
+fn pin_workers(
+    app: &mut App,
+    token: &crate::orch::mcp::Token,
+    kind: spawn::Kind<'_>,
+    kept: crate::orch::tools::OverrideKeys,
+) {
+    let commit = match kind {
+        spawn::Kind::Team { plugin_dir } => plugin_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|n| vr_git_write::Oid::new(n).ok()),
+        _ => None,
     };
-    let commit = plugin_dir
-        .file_name()
-        .and_then(|n| n.to_str())
-        .and_then(|n| vr_git_write::Oid::new(n).ok());
     let source = team_start::plugin_source(app);
-    let (Some(commit), Some(source), Some(o)) = (commit, source, app.orch.get()) else {
+    let Some(o) = app.orch.get() else {
         tracing::warn!("plugin: the leader's snapshot was not pinned for its workers");
         return;
     };
-    if !o.pin_run(token, crate::orch::worker::PinnedRun { source, commit }) {
-        tracing::warn!("plugin: the leader's session ended before its snapshot was pinned");
+    match (commit, source) {
+        (Some(commit), Some(source)) => {
+            let run = crate::orch::worker::PinnedRun { source, commit };
+            if !o.pin_run_with_overrides(token, run, Some(kept)) {
+                tracing::warn!("plugin: the leader's session ended before its snapshot was pinned");
+            }
+        }
+        _ => {
+            if o.start_leader_view(token, Some(kept)) {
+                tracing::warn!(
+                    "plugin: no snapshot to pin for the leader's workers; its monitor view started"
+                );
+            } else {
+                tracing::warn!(
+                    "plugin: no snapshot to pin for the leader's workers, and its session ended \
+                     before its monitor view started"
+                );
+            }
+        }
     }
 }
 
