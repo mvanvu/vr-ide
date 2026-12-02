@@ -837,3 +837,50 @@ fn remote_explorer_new_file_on_a_disconnected_place_is_refused_before_the_prompt
     );
     assert_eq!(snapshot(&fx.local), before, "the decoy is untouched");
 }
+
+/// A dialog confirmed after its place dropped never falls back to this disk, even when the same
+/// path exists here: one `place_offline` notice, the decoy untouched, the server untouched.
+fn dropped_place_dialog(command: &str, answer: impl FnOnce(&mut App)) {
+    let (mut app, fx) = window(&[("a.txt", b"decoy a")], &[("a.txt", b"server a")]);
+    let before = snapshot(&fx.local);
+    show_until(&mut app, "  a.txt");
+    let id = app.places.last;
+    assert!(!id.is_local());
+    select(&mut app, &fx.local.join("a.txt"));
+    app.run_command(command, CmdArgs::None);
+    assert!(app.dialog.is_some(), "{}", notices(&app));
+    let server_before = snapshot(&fx.remote);
+    app.places.ssh_mut(id).unwrap().state =
+        crate::places::SshState::Disconnected { gave_up: false };
+    answer(&mut app);
+    assert_eq!(snapshot(&fx.local), before, "the decoy is untouched");
+    assert_eq!(
+        snapshot(&fx.remote),
+        server_before,
+        "the server is untouched"
+    );
+    // A prompt comes back with the refusal under its input; a confirmation says it as a notice.
+    let shown = match app.dialog.as_ref().map(|d| &d.widget) {
+        Some(DialogWidget::Prompt(p)) => p.error.clone().unwrap_or_default(),
+        _ => notices(&app),
+    };
+    assert!(shown.contains("is not connected"), "{shown}");
+}
+
+#[test]
+fn remote_explorer_rename_after_the_place_dropped_never_touches_the_local_decoy() {
+    dropped_place_dialog("explorer.rename", |app| submit(app, "b.txt"));
+}
+
+#[test]
+fn remote_explorer_new_file_after_the_place_dropped_never_touches_the_local_decoy() {
+    dropped_place_dialog("explorer.new_file", |app| submit(app, "n.txt"));
+}
+
+#[test]
+fn remote_explorer_delete_after_the_place_dropped_never_touches_the_local_decoy() {
+    dropped_place_dialog("explorer.delete", |app| {
+        app.handle_key(key(KeyCode::Left));
+        app.handle_key(key(KeyCode::Enter));
+    });
+}
