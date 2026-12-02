@@ -3,7 +3,7 @@ source: crates/vr-ide/src/commands/cleanup_tests.rs
 expression: t.backend()
 ---
 " /home/user/DEV/shop                                                            "
-" Disk Cleanup                                              4 selected · 7.2 GiB "
+" Disk Cleanup                                        4 selected · up to 7.2 GiB "
 " ────────────────────────────────────────────────────────────────────────────── "
 " Docker: dangling images                                                        "
 "  [x] 12 items                                                    up to 4.0 GiB "
@@ -23,6 +23,6 @@ expression: t.backend()
 "      blocked: open in a vr-ide window                                          "
 " pip cache                                                                      "
 "  [x] /home/user/.cache/pip (whole cache)                             812.0 MiB "
-" ────────────────────────────────────────────────────────────────────────────── "
+" ─ ↓ 1 more ──── space check · a category · enter clean · r rescan · esc close  "
 "  Clean selected…   Rescan   Close                                              "
 " /home/user/DEV/shop                                                            "
