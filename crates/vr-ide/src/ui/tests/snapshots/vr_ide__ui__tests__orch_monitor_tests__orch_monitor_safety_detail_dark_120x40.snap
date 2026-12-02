@@ -20,7 +20,7 @@ expression: t.backend()
 "                                    │                                   │ -                                             "
 "                                    │ CALENDAR          Month 1 · 2025  │ +- keep notes short                           "
 "                                    │ Thứ Tư 01/01/2025 · Lunar 2/12    │ +                                             "
-"                                    │ Tháng Đinh Sửu · Năm Giáp Thìn    │                                               "
+"                                    │ Ngày Canh Ngọ · Tháng Đinh Sửu    │                                               "
 "                                    │  Mo  Tu  We  Th  Fr  Sa  Su       │ Evidence L3 (quoted from the digest)          "
 "                                    │           1   2   3   4   5       │ L3 10:00:00 leader bash: git add -A           "
 "                                    │           2   3   4   5   6       │                                               "

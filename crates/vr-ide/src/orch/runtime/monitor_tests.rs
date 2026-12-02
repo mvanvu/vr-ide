@@ -462,7 +462,9 @@ fn leader_views_starting_while_stages_stop_never_deadlock_the_monitor() {
         turn_on_due(&o, &store, now);
         until("the stage", 30, || o.monitor_running());
         lock_within(&store, 15).set_on(false).unwrap();
-        until("the stage to stop (no deadlock)", 15, || !o.monitor_running());
+        until("the stage to stop (no deadlock)", 15, || {
+            !o.monitor_running()
+        });
     }
     quit.store(true, Ordering::SeqCst);
     done_rx
@@ -491,7 +493,11 @@ fn the_verifier_slot_is_reserved_when_a_stage_is_asked_for_and_freed_when_it_fai
         lines: Vec::new(),
     };
     let stage = spawner.spawn(&req).unwrap();
-    assert_eq!(env.caps().max_verifiers, cap - 1, "reserved before any launch");
+    assert_eq!(
+        env.caps().max_verifiers,
+        cap - 1,
+        "reserved before any launch"
+    );
     drop(stage);
     env.set_monitor_flags(false, false);
 
@@ -536,7 +542,10 @@ fn a_panicking_tick_gives_the_slot_back_and_posts_a_notice() {
     until("the slot back", 10, || env.caps().max_verifiers == cap);
     assert!(!o.monitor_running());
     let notes = m.take_notices();
-    assert!(notes.iter().any(|n| n.contains("internal error")), "{notes:?}");
+    assert!(
+        notes.iter().any(|n| n.contains("internal error")),
+        "{notes:?}"
+    );
     // The unwound state machine took its stage down with it.
     until("the fake to die", 10, || !alive(pid));
 }
@@ -550,7 +559,10 @@ fn draft_targets_match_the_rule_id_as_a_word_and_put_its_definition_first() {
         ("agents/c.md", "x BASE-1x y\n"),
         ("skills/d.md", "Uses BASE-1.\n"),
         ("skills/e.md", "also BASE-1\n"),
-        ("skills/rules.md", "| ID | Rule |\n|---|---|\n| BASE-1 | the rule |\n"),
+        (
+            "skills/rules.md",
+            "| ID | Rule |\n|---|---|\n| BASE-1 | the rule |\n",
+        ),
     ];
     let got = pick_targets(files.iter().copied(), &["BASE-1"]);
     assert_eq!(got, ["skills/rules.md", "agents/b.md", "skills/d.md"]);
@@ -561,7 +573,11 @@ fn draft_targets_match_the_rule_id_as_a_word_and_put_its_definition_first() {
     );
     assert_eq!(got, ["b.md", "a.md"]);
     let got = pick_targets(
-        [("a.md", "mention BASE-1"), ("b.md", "- **BASE-1**: scope\n")].into_iter(),
+        [
+            ("a.md", "mention BASE-1"),
+            ("b.md", "- **BASE-1**: scope\n"),
+        ]
+        .into_iter(),
         &["BASE-1"],
     );
     assert_eq!(got, ["b.md", "a.md"]);

@@ -20,7 +20,7 @@ expression: t.backend()
 "                                    │                                   │ P2-9   Launch wiring: leader g… queued        "
 "                                    │ CALENDAR          Month 1 · 2025  │ P2-10  Skill, rule and guard t… queued        "
 "                                    │ Thứ Tư 01/01/2025 · Lunar 2/12    │ P2-11  Board tab, read-only + … queued        "
-"                                    │ Tháng Đinh Sửu · Năm Giáp Thìn    │ P2-12a Worker supervisor and a… queued        "
+"                                    │ Ngày Canh Ngọ · Tháng Đinh Sửu    │ P2-12a Worker supervisor and a… queued        "
 "                                    │  Mo  Tu  We  Th  Fr  Sa  Su       │ P2-12b Stream-json parser and … queued        "
 "                                    │           1   2   3   4   5       │ P2-10b Step B agent text: agen… queued        "
 "                                    │           2   3   4   5   6       │ P2-13  Agent tab                queued        "

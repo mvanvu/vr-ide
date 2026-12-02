@@ -20,7 +20,7 @@ expression: t.backend()
 "                                    │                                   │                                              │"
 "                                    │ CALENDAR          Month 1 · 2025  │                                              │"
 "                                    │ Thứ Tư 01/01/2025 · Lunar 2/12    │                                              █"
-"                                    │ Tháng Đinh Sửu · Năm Giáp Thìn    │                                              █"
+"                                    │ Ngày Canh Ngọ · Tháng Đinh Sửu    │                                              █"
 "                                    │  Mo  Tu  We  Th  Fr  Sa  Su       │                                              █"
 "                                    │           1   2   3   4   5       │                                              █"
 "                                    │           2   3   4   5   6       │                                              █"

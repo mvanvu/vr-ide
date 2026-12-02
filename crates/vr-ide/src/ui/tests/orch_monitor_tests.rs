@@ -382,7 +382,7 @@ fn orch_monitor_hostile_text_renders_escaped_in_the_list_and_every_detail() {
             assert!(!shown.contains(c), "raw {c:?} reached the list: {shown}");
         }
     }
-    let shown = text(&screen(&mut app, 120, 40));
+    let shown = text(&screen(&mut app, 240, 40));
     assert!(
         shown.contains("^[[2J") && shown.contains("<U+202E>"),
         "{shown}"
