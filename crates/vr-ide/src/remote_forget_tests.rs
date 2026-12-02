@@ -346,8 +346,8 @@ fn forget_code(src: &str) -> String {
         .filter(|l| !l.trim_start().starts_with("//"))
         .collect::<Vec<_>>()
         .join("\n")
-        .replace("places.ssh(", "places#ssh(")
-        .replace("places.ssh_mut(", "places#ssh_mut(")
+        .replace("app.places.ssh(", "app.places#ssh(")
+        .replace("app.places.ssh_mut(", "app.places#ssh_mut(")
 }
 
 /// The mask of [`forget_code`] hides only the place accessors: every way code could name
@@ -374,19 +374,18 @@ fn forget_code_scan_still_finds_a_dot_ssh_path() {
 #[test]
 fn forget_in_use_notice_names_both_reasons() {
     use crate::i18n::{Lang, tf};
-    let a: [(&str, &dyn std::fmt::Display); 2] =
-        [("target", &"bob@h"), ("dir", &"~/.vr-ide-server")];
-    let en = tf(Lang::En, "rforget.helper_in_use", &a);
+    // A folder without "vr-ide" in it, so the reasons alone must name it.
+    let a: [(&str, &dyn std::fmt::Display); 2] = [("target", &"bob@h"), ("dir", &"/opt/h")];
     assert_eq!(
-        en,
+        tf(Lang::En, "rforget.helper_in_use", &a),
         "bob@h: a vr-server is still running there: another vr-ide, or this place's helper \
-         still shutting down; the helper was left in place in ~/.vr-ide-server"
+         still shutting down; the helper was left in place in /opt/h"
     );
-    let vi = tf(Lang::Vi, "rforget.helper_in_use", &a);
-    for part in ["bob@h", "vr-server", "vr-ide", "~/.vr-ide-server"] {
-        assert!(vi.contains(part), "{vi}");
-    }
-    assert_ne!(vi, en, "translated");
+    assert_eq!(
+        tf(Lang::Vi, "rforget.helper_in_use", &a),
+        "bob@h: vẫn còn một vr-server đang chạy ở đó: một vr-ide khác, hoặc chương trình trợ \
+         giúp của nơi này vẫn đang tắt; chương trình trợ giúp được giữ nguyên ở /opt/h"
+    );
 }
 
 /// AC-S7: the question comes before anything is removed and names the recovery copies (count
@@ -487,17 +486,18 @@ fn forget_live_place_disconnects_first_and_removes_helper() {
 fn forget_says_when_the_helper_is_in_use_or_not_removed() {
     use vr_remote::error::ConnectError;
     use vr_remote::ssh::install::Uninstalled;
-    let cases: [(Result<Uninstalled, ConnectError>, &str); 2] = [
-        (Ok(Uninstalled::InUse), "rforget.helper_in_use"),
+    // `true`: the in-use notice is expected, else the failed one.
+    let cases: [(Result<Uninstalled, ConnectError>, bool); 2] = [
+        (Ok(Uninstalled::InUse), true),
         (
             Err(ConnectError::Ssh {
                 code: Some(vr_remote::ssh::scripts::EXIT_LEFT),
                 tail: String::new(),
             }),
-            "rforget.helper_failed",
+            false,
         ),
     ];
-    for (outcome, key) in cases {
+    for (outcome, in_use) in cases {
         let mut w = Tied(world(true, vec![Script::Ok]));
         *w.fake.uninstall_answer.lock().unwrap() = Some(outcome);
         let id = connect_place(&mut w, "bob@h");
@@ -508,7 +508,12 @@ fn forget_says_when_the_helper_is_in_use_or_not_removed() {
         assert_eq!(w.fake.uninstalls.lock().unwrap().len(), 1);
         let a: [(&str, &dyn std::fmt::Display); 2] =
             [("target", &"bob@h"), ("dir", &"~/.vr-ide-server")];
-        let said = w.app.tf(key, &a);
+        // Literal keys, so the i18n call-site scan sees both.
+        let (key, said) = if in_use {
+            ("in_use", w.app.tf("rforget.helper_in_use", &a))
+        } else {
+            ("failed", w.app.tf("rforget.helper_failed", &a))
+        };
         let removed = w.app.tf("rforget.helper_removed", &[("target", &"bob@h")]);
         let all = notices(&w.app);
         assert!(
