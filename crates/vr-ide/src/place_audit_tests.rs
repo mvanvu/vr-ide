@@ -261,6 +261,8 @@ const MARKED: &[(&str, &str, usize)] = &[
     ("orch/tools.rs", "local-state", 1),
     // S10a2: an SSH place's tab is watched by that place's own watches only.
     ("place_jobs.rs", "fenced", 1),
+    // S11: a reconnected SSH place's tabs are watched by that place's own watches only.
+    ("places.rs", "fenced", 1),
     // The LOCAL place's own file system (`Places::local`).
     ("places.rs", "local", 1),
     ("ui/ai_changes.rs", "local-state", 1),

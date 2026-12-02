@@ -2160,6 +2160,8 @@ fn section_header_validated_target_only() {
 #[test]
 fn section_header_x_closes_and_enter_reconnects_its_place() {
     let (_d, mut app) = project();
+    // Reconnecting starts a connect (S11): over the fake backend, never ssh.
+    app.remote_ui.backend = crate::remote_connect_tests::Fake::new(true, Vec::new());
     let id = app.places.test_add("bob@devbox");
     let p = PathBuf::from("/nonexistent-s3/home/bob/p");
     let gone = PathBuf::from("/nonexistent-s3/home/bob/gone");

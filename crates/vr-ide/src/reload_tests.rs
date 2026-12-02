@@ -554,7 +554,9 @@ fn reload_of_a_remote_window_lists_its_workspace_to_reconnect() {
     let pid = 4_000_000_002;
     session::write_reload(&f.state.join(session::reload_file_name(pid)), &s).unwrap();
     let app = reloaded_app(&f.state, pid);
-    assert!(app.places.all().is_empty(), "nothing connects by itself");
+    // S11: the old `[remote]` comes back as one disconnected place.
+    assert_eq!(app.places.all().len(), 1);
+    assert!(!app.places.all()[0].is_live(), "nothing connects by itself");
     assert!(app.workspace.is_empty());
     let first = app.remote_ui.recent.first().expect("a recent remote row");
     assert_eq!(first.host, "bob@h");
