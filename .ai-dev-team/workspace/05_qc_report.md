@@ -3802,3 +3802,10 @@ QC_FAIL: 1 (w1_every_element_wears_the_style_of_the_image_in_every_theme: dark s
 - cargo clippy --workspace --all-targets -D warnings: pass
 - Logs: qa-artifacts/gate5/
 - Verdict: QC_PASS
+
+## GATE-U5 (34e3ec6, branch team/u5)
+- fmt: `cargo fmt --all --check` clean.
+- tests: `cargo test -p vr-ide --lib --no-fail-fast` 3052 passed, 0 failed, 15 ignored (no non-snapshot failures).
+- snapshots: 94 .snap.new collected in qa-artifacts/gateU5/snap-new/ (changed lines in all.diff), removed from tree. Every changed line is expected: Mo..Su -> T2..CN, "new moon/full moon" -> "trăng non/trăng tròn", "Month m" -> "Tháng m", Solar/Lunar -> Dương lịch/Âm lịch, "Thứ tư/bảy" -> "Thứ Tư/Bảy" in compact line. No other change.
+- clippy: `--workspace --all-targets -D warnings` clean.
+- worktree `git status --short` empty.

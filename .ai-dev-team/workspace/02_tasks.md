@@ -1679,3 +1679,9 @@ All agents stopped. Every worktree's uncommitted work is committed as a WIP comm
 - 04:57 FL-G4 re-check APPROVED (opus) + 1 minor: wait counts login shells, not one fresh shell per place — race narrowed, not closed (needs an old server shell to outlive the window). Not fixed now (qc run in progress on flg4; another round + run costs ~30 min) → Phase 6 report follow-up (D225).
 - 05:10 FLG4-QC PASS (spawn_cwd ×3 pass; full remote_guard 25/0) → FL-G4 merged into team/batch c94bf7d. GATE5 merge check (fmt, vr-ide lib, clippy) started; then batch → master, push, report.
 - 05:13 GATE5 QC_PASS on c94bf7d (fmt ✓, vr-ide lib 3052/0, clippy ✓; remote_guard 25/0 on the FL-G4 branch). master merged team/batch → 0775f56. Run done except: DC7 blocked (D222, AC-C4 busy-child part unverified), U-5 held for user, FL-G4 residual minor (D225), report follow-ups. Push master + team/* (approved 11:13).
+- 06:13 USER: U-5 (b), fix CLAUDE.md, kill old processes → CLAUDE.md committed; processes killed (490 old ssh-agents, 3 claude hold); U-5 task (sonnet, worktree u5 from master) + snapshot gate.
+- 06:15 USER: update README then push → README task (sonnet docs, worktree readme from master 30be58f) ∥ U-5 running.
+- 06:15 U-5 DONE (sonnet; en calendar values = vi, one key set, D226; compact line 'Thứ Tư'; check clean) → committed on team/u5 → GATE-U5 qc (tests + snapshot collection). README task running.
+- 06:18 README review APPROVED (sonnet, 20 claims checked, all anchors resolve). Push waits for U-5 (gate + snapshots) so the almanac sentence is true on master.
+- 06:20 GATE-U5 QC_PASS on 34e3ec6 (lib 3052/0, fmt, clippy; 94 snapshots all the expected almanac text) → snapshot accept (sonnet).
+- 06:21 U-5 (94 snapshots accepted, gate QC_PASS) and README (review APPROVED) merged into master; pushing master + team/u5, team/readme.
