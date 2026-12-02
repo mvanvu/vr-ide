@@ -696,6 +696,7 @@ write_failed = "Session not saved: cannot write {file}: {error}"
 [git]
 cannot_watch = "git: cannot watch .git ({error}); branch and marks refresh after edits only"
 watch_failed = "git: {error}; branch and marks refresh after edits only"
+parent_not_watched = "git: the repo's .git is outside the server folder and is not watched; branch and marks refresh after edits only"
 blame_on = "Blame annotations on"
 blame_off = "Blame annotations off"
 blame_not_utf8 = "Blame annotations: {name} is not UTF-8 text"

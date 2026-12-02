@@ -469,6 +469,15 @@ impl GitState {
         self.file_blame_sent
     }
 
+    /// The `.git` paths the repos' watches hold (tests).
+    #[cfg(test)]
+    pub(crate) fn watched_git_paths(&self) -> Vec<PathBuf> {
+        self.repos
+            .iter()
+            .flat_map(|e| e.flat_watches.iter().chain(&e.tree_watches).cloned())
+            .collect()
+    }
+
     /// The column holds an answer for `path` (tests).
     #[cfg(test)]
     pub(crate) fn has_file_blame(&self, path: &Path) -> bool {
@@ -1253,23 +1262,47 @@ fn unwatch_unborn(git: &mut GitState, root: &Path) {
     }
 }
 
+/// Whether `git`'s watch set can name `p`. An SSH place's watches name a path by the open
+/// folder it lies in (root id and relative path on the wire), so the `.git` of a repo above
+/// every folder of the place (a parent repo) cannot be watched there; LOCAL's watcher takes
+/// any path.
+fn watchable(git: &GitState, p: &Path) -> bool {
+    git.server.is_none() || git.roots.iter().any(|r| p.starts_with(&r.path))
+}
+
 fn watch_repo(git: &mut GitState, e: &mut RepoEntry) {
+    let dirs: Vec<PathBuf> = e
+        .git_dirs
+        .iter()
+        .filter(|d| watchable(git, d))
+        .cloned()
+        .collect();
+    let refs = Some(e.repo.common_dir().join("refs")).filter(|r| watchable(git, r));
+    if dirs.len() < e.git_dirs.len() || refs.is_none() {
+        // Known before asking: not a failure, so an info rather than a warning that stays.
+        let text = crate::i18n::t(git.lang, "git.parent_not_watched").to_string();
+        git.infos.push(text);
+    }
+    if dirs.is_empty() && refs.is_none() {
+        return;
+    }
     let Some(w) = git_watcher(git) else {
         return;
     };
     let mut failed = Vec::new();
-    for d in &e.git_dirs {
+    for d in &dirs {
         // place: guarded (`git_watcher` is this git's place's: a server place's PlaceWatch)
         match w.watch_dir(d) {
             Ok(()) => e.flat_watches.push(d.clone()),
             Err(err) => failed.push(err.to_string()),
         }
     }
-    let refs = e.repo.common_dir().join("refs");
-    // place: guarded (`git_watcher` is this git's place's: a server place's PlaceWatch)
-    match w.watch(&refs) {
-        Ok(()) => e.tree_watches.push(refs),
-        Err(err) => failed.push(err.to_string()),
+    if let Some(refs) = refs {
+        // place: guarded (`git_watcher` is this git's place's: a server place's PlaceWatch)
+        match w.watch(&refs) {
+            Ok(()) => e.tree_watches.push(refs),
+            Err(err) => failed.push(err.to_string()),
+        }
     }
     for f in failed {
         git.warnings.push(crate::i18n::tf(

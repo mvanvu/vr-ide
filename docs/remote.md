@@ -133,8 +133,7 @@ is active; make the local place active first.
   installed gives one notice naming the tool and the host, and the picker lists only what the
   server has. No local account, credential, account folder, path or API-key variable is sent and
   none is read: the tool uses the server's own login. Only plain locale and colour variables
-  cross the wire. Other AI tools do not run on a server. Away mode sends nothing to the sessions
-  of a place that is not connected and resumes when it is again.
+  cross the wire. Other AI tools do not run on a server.
 - **Search and go to file.** Project search runs in the place that was active when it started
   and streams its hits (a new query or `esc` cancels the old one); each result opens in its own
   place. Go to file lists that place's files. Path completion of typed paths reads the active

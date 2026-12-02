@@ -407,6 +407,71 @@ fn remote_git_parent_repo_label_uses_the_server_home_not_the_local_one() {
     );
 }
 
+/// BUG-W1 (WALK1): LOCAL on a folder of a parent repo and, beside it, an SSH place on a server
+/// folder below its repo's top. The place's watches name a path by an open folder of the
+/// place, so the server repo's `.git` (above that folder) is not asked of them: no sticky
+/// "cannot watch … is not inside an open remote folder" warning, one info instead. LOCAL's own
+/// parent-repo `.git` is still watched by LOCAL's git.
+#[test]
+fn remote_git_parent_repo_above_the_server_folder_gives_no_watch_warning() {
+    let local = Fixture::new();
+    let pl = local.commit("lsub/l.txt", "local\n", "l1");
+    let local_root = local.dir.join("lsub");
+    let srv = Fixture::new();
+    srv.commit("ssub/s.txt", "one\n", "s1");
+    srv.git(&["checkout", "-q", "-b", "on-server"]);
+    let srv_root = srv.dir.join("ssub");
+    let (mut app, server) = window(Workspace::single(local_root.clone()));
+    app.git.options = local.options();
+    app.start_git();
+    app.open_path(&pl).unwrap();
+    let local_at = At::new(PlaceId::LOCAL, local_root);
+    wait(&mut app, "the local branch", |a| {
+        crate::git::branch_at(a, &local_at).as_deref() == Some("main")
+    });
+
+    let runs = Arc::new(AtomicUsize::new(0));
+    let id = add_place(
+        &mut app,
+        &server,
+        &srv_root,
+        true,
+        server_exec(&server, &runs),
+    );
+    // Waited for first: an info fades after a few seconds, the branch may take longer.
+    let info = app.t("git.parent_not_watched");
+    wait(&mut app, "the parent-repo info", |a| {
+        a.notices
+            .iter()
+            .any(|n| n.level == NoticeLevel::Info && n.text == info)
+    });
+    let srv_at = At::new(id, srv_root);
+    wait(&mut app, "the place's parent repo", |a| {
+        crate::git::branch_at(a, &srv_at).as_deref() == Some("on-server")
+    });
+    app.tick(Instant::now());
+    assert_eq!(app.active_place(), PlaceId::LOCAL, "LOCAL stays active");
+
+    let w = warnings(&app);
+    assert!(
+        !w.iter()
+            .any(|t| t.contains("cannot watch") || t.contains("open remote folder")),
+        "no watch warning for the place's parent repo: {w:?}"
+    );
+    assert!(
+        place_git(&app, id).watched_git_paths().is_empty(),
+        "nothing outside the place's folders was asked of its watches"
+    );
+    let watched = app.git.watched_git_paths();
+    for p in [local.dir.join(".git"), local.dir.join(".git/refs")] {
+        assert!(
+            watched.contains(&p),
+            "LOCAL's parent-repo watch is armed: {} in {watched:?}",
+            p.display()
+        );
+    }
+}
+
 /// A helper that reports no git in its handshake gives the notice once, with no discovery
 /// that failed to find git behind it.
 #[test]

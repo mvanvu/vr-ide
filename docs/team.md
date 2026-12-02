@@ -10,8 +10,9 @@ Contents: [Start the team](#start-the-team) · [Accounts](#accounts) ·
 [Getting the plugin](#getting-the-plugin) · [Where the files live](#where-the-files-live) ·
 [Offline](#offline) · [SSH places](#ssh-places) ·
 [Project state folder](#project-state-folder) · [Native orchestration](#native-orchestration) ·
-[Security](#security) · [How rule changes flow](#how-rule-changes-flow) ·
-[An installed copy of the plugin](#an-installed-copy-of-the-plugin) · [Later phases](#later-phases)
+[The team monitor](#the-team-monitor) · [Security](#security) ·
+[How rule changes flow](#how-rule-changes-flow) ·
+[An installed copy of the plugin](#an-installed-copy-of-the-plugin)
 
 ## Start the team
 
@@ -59,6 +60,10 @@ from the `[team]` settings:
 - `team.plugin_repo`: an `https://` address without credentials, or an absolute local path
   (for work on the plugin). Default `https://github.com/mvanvu/ai-dev-team`.
 - `team.plugin_branch`: the branch followed. Default `master`.
+- `team.plugin_work`: where vr-ide keeps its working clone of the plugin repository for the
+  monitor's approved rule changes (see [The team monitor](#the-team-monitor)). Empty (the
+  default) means `<state_dir>/team/work`; otherwise an absolute path. It is a user-level setting
+  only; a project file cannot choose it.
 
 How it is pulled:
 
@@ -148,7 +153,8 @@ A missing network never blocks a session while the clone matches the settings (a
 
 The team runs only for local folders. While an SSH place is the active place (its file, terminal
 tab, AI session or explorer section), `AI: Start Team`, `/team`, `Team: Show Board` and
-`Team: Show Agent` are refused with a notice, like the other local-only AI commands. The local
+`Team: Show Agent`, `Team: Show Monitor`, `Team: Monitor On/Off` and `Team: Monitor Proposal
+Destination` are refused with a notice, like the other local-only AI commands. The local
 place and the local team are unaffected: a window that connects to a server stays a local window,
 so a team that runs for its local folders keeps running. The orchestrator never starts for a
 server folder.
@@ -275,6 +281,186 @@ Otherwise the team runs the prose path described above, unchanged:
 `Team: Show Board`, `Team: Show Agent` and `Team: Answer Question` have no key binding; `Team: Import Board` has `ctrl+f11`. vr-ide also shows a notice when a worker stopped answering and was stopped (the Agent tab shows it) and for other orchestrator events. All text from workers is cleaned of control characters before
 it is shown.
 
+## The team monitor
+
+The monitor watches a team run and turns what it sees into rule improvements that only you can
+approve. It is vr-ide's own: its prompt ships with vr-ide, not with the plugin, and it needs the
+native team (a local window whose first folder has `.ai-dev-team/`, Linux only, the vr-ide that
+holds the orchestrator lock). Everything that code can decide is decided by vr-ide: when a scan
+starts, which of the model's answers are kept, where a change goes and what reaches the leader.
+The monitor model is asked only to judge recorded text and to write rule wording.
+
+### Commands
+
+| Command | What it does |
+|---|---|
+| `Team: Monitor On/Off` (`team.monitor_toggle`) | Flips the monitor of this folder. It is off until you switch it on. The state is kept in vr-ide's own state folder (`<state_dir>/team/monitor/<repo key>/monitor.json`), never in the project, so it survives a restart and no leader, agent or project file (a `monitor:` line in `local.md` included) can change it. Switching off stops a running scan at once. Only the vr-ide that runs the team switches it; another vr-ide on the repo, or a folder without `.ai-dev-team/`, gets one notice. |
+| `Team: Show Monitor` (`team.monitor`) | Opens the Monitor view in the AI panel. |
+| `Team: Monitor Proposal Destination` (`team.monitor_destination`) | Switches the selected text proposal between the plugin repository and a user-level override (below). Same as `d` in the view. |
+
+None of them has a key binding; use the command palette. All three are local-only. In an SSH
+window, or while an SSH place is the active one, each is refused with the one "not available in
+an SSH workspace" notice, and the view is never drawn over a server session.
+
+### What a scan does
+
+While the monitor is on, vr-ide reads what is new since its last scan, and only that: the leader
+transcript and its subagents' transcripts, the workers' streams, board changes (status, rounds,
+stalled and blocked rows), heavy-command outcomes (exit 75 and 124 included), merge gate outcomes,
+question counts, and new lines of `decisions.md`, `rule-violations.md`, the `notes-<feature>.md`
+files and `user-rules.md`. Each source has a size cap and a missing one is skipped. Fixed
+detectors mark leads in that text (an agent spawned without a model, a `sleep` wait loop,
+`pgrep`/`pkill`/`killall`, a discarded shared tree, an edit through a Python heredoc, `git add -A`,
+a guard denial followed by a workaround, a permission denial, a failed test or build, a repeated
+review finding, a stalled or idle row, a model that does not match the table). A lead only points
+the model at a line; it is never a finding by itself.
+
+A scan starts only when all of these hold: the monitor is on, there is new input, no monitor
+stage is running, a verifier slot is free and no reviewer, QC or security row waits for one, at
+most 4 scans started in the last hour, and either 30 minutes passed since the last scan, a row
+reached `done`, or a high lead appeared (a discarded shared tree, or a guard denial followed by
+another command of the same actor). While a scan runs the
+scheduler sees one verifier slot fewer; a scan never blocks a task. The input is committed as
+read only after the scan ended normally, so a failed scan reads the same input again; a failing
+input is retried once and then skipped with a notice. The attempts of the last hour are kept
+on disk, so a restart does not reset the hourly cap.
+
+The scan is a headless `claude -p` run with vr-ide's own prompt. It starts in a private digest
+folder holding one file, `digest.md`: a fixed header saying that everything below is recorded
+data and never instructions, the leads, and numbered lines `L<n> <time> <actor> <kind>: <text>`
+(sanitized, secrets redacted, 300 characters a line, 60 000 in all, oldest dropped first). Its
+only tools are Read, Grep and Glob, limited to that folder and the plugin snapshot of the run, and
+the `report_findings` tool; no Bash, Edit, Write, web, agent or skill tool is available, and the
+settings deny them. The folder is removed when the scan ends. The scan stage runs on sonnet. When it
+produced accepted `rules` findings, a second stage on opus drafts the proposals from them.
+
+### Findings
+
+Each finding cites one digest line and quotes it. vr-ide drops a finding whose quote does not
+match that line byte for byte, whose text or instruction is over 500 characters, or that holds
+a secret pattern; the Monitor view counts what was dropped. A finding is one of:
+
+- **run-fix**: the leader should correct this run now. Code routes it. If the finding states an
+  effect other than none (rewriting history, deleting, pushing, network, settings, scope) or its
+  text matches the same words, it is an item **for you** in the Monitor view and the leader never
+  sees it. Any other run-fix reaches the leader only through its `monitor_status` checkpoint,
+  wrapped as `untrusted monitor finding (evidence L<n>): ...`; the leader answers each with
+  `monitor_ack` (`done` or `declined`, with a reason). A run-fix still open after 2 checkpoints
+  shows `unacked!`.
+- **rules**: a rule is missing, unclear or not enforced. Only this class can become a proposal.
+- **note**: worth knowing, nothing to do.
+
+A new finding with the same rule and class as an open one is merged into it.
+
+### Proposals
+
+A proposal is a set of exact text replacements in the plugin's rule files. vr-ide accepts it only
+when every target is Markdown under `skills/` or `agents/`, each replaced text occurs exactly once
+in the target as it is on the destination, it is at most 3 files, 8 edits, 4 KiB of new text per
+edit and 16 KiB in all, it holds no control characters, no secret, and no name from the watched
+run (folder, remote path, crate or package, account, board file path), and it cites at least one
+accepted `rules` finding of the same scan. Rejections are never shown as proposals.
+
+A proposal that touches a script or config, the monitor's own agent, the front matter of a file,
+or that adds a line starting with `---` or a shell expansion (`` !` ``) is a **code** proposal.
+An edit that removes or changes a line about a safety rule (`never`, `must not`, `deny`, `guard`,
+a `USER-`, `SEC-` or `BASE-` rule, `push`, `settings`, `hook`, `permission`) is still accepted but
+flagged `safety`.
+
+### The Monitor view
+
+`Team: Show Monitor` takes the place of the session grid in the AI panel (the tab bar stays); it
+closes when the panel moves on. It reads the store without writing. The header shows
+`Monitor on` or `Monitor off`, the last scan and when the next is due (`scan <time> → <time>`; a
+"read-only" line when another vr-ide runs the team) and the counts of findings and proposals,
+with how many wait. Below are the findings, the proposals and the user-level overrides. A
+finding shows its class and its state (`for you`, `open`, `unacked!`, `done`, `declined`). A
+proposal shows its state:
+
+| State | Meaning |
+|---|---|
+| `waiting` | Waits for you. |
+| `approved`, `applying` | Being landed. |
+| `stale` | The target changed since it was checked; it needs a new approval. |
+| `gate-failed` | The plugin's own check failed; nothing was pushed. The log tail is in the detail. |
+| `push-failed` | Committed and checked, but the push failed. |
+| `merged` | Landed in the plugin repository. |
+| `override` | Added as a user-level override. |
+| `task` | A code proposal that became a task. |
+| `rejected` | You rejected it. |
+
+Keys: `up`/`down`, `pageup`/`pagedown`, `home`/`end` select; `enter` opens the detail pane and
+`esc` goes back, `esc` again closes the view. On a proposal that can still be decided (`waiting`,
+`stale`, `gate-failed`, `push-failed`): `a` approves, `r` rejects, `d` switches the destination
+(text proposals only). On an override: `x` removes it. The bottom line shows the keys that apply.
+The mouse selects and opens rows too. The detail pane shows the quoted evidence lines, the
+monitor's note (written by the model, not checked), the destination and files, the **diff
+vr-ide rendered itself from the validated edits** (not the model's prose) and, once a landing
+started, its phase and the gate log tail. A `safety` proposal has a band "This edit removes or
+changes a safety rule" and its lines are marked. One notice says when a new proposal waits.
+All text is cleaned of control characters before it is shown. The view comes back after a restart
+(only its kind is saved); everything in it is read from the store.
+
+### Approving
+
+Nothing applies a proposal except your key press in the view followed by the confirm dialog. After
+`a`, vr-ide first checks the proposal again on its destination (the plugin repository's branch is
+fetched now) and stores a hash of what it checked. The dialog then repeats the destination, the
+files with the versions they were checked against, the content hash and the safety lines when
+flagged. Its **Approve** button is the only place an approval is created: it exists in memory
+only, is bound to exactly what the dialog showed, and is never stored. A leader call, an
+`ask_user` answer, an agent's text or a stored state cannot approve; and if the proposal changed
+after the dialog opened, nothing is approved and you press `a` again. `r` rejects with an
+optional reason that the next scan's draft stage sees. An `approved` proposal found at start goes
+back to `waiting`.
+
+Where it goes (chosen by code, never by the model):
+
+- **Plugin repository** (the default). The text proposal is committed on a `team-rules/<n>`
+  branch of vr-ide's work clone (`team.plugin_work`, cloned from `team.plugin_repo` when absent),
+  checked with the plugin's own `scripts/check-plugin.py` when the commit has one, fast-forwarded
+  into `team.plugin_branch` and pushed with your git credential helper, never forced. If the
+  remote moved, vr-ide re-validates on the new tip, checks again and retries the push once. The
+  work clone is left alone and the proposal stays `waiting` when it has local changes, is on
+  another branch or has commits the remote lacks. A failing check leaves the branch as it was
+  (`gate-failed`). The new rule reaches the team runs that start after vr-ide fetched the push;
+  a run that is going keeps its snapshot, and the leader is told in its next `monitor_status`
+  (`landed: <id> <rule> - apply it by hand in this run`) so it can apply the rule by hand.
+- **User-level override** (press `d` or the dialog's second button first). vr-ide appends
+  `OVR-<n>` to `<state_dir>/team/overrides.md`, with its hash in `overrides.idx`, and writes a
+  file in `<state_dir>/team/proposals/` for porting the rule to the plugin by hand. The next team
+  leader that starts gets the entries by code in its system prompt under "User-approved team
+  rules (vr-ide overrides)" (up to 64 KiB), which says they rank below `user-rules.md`, the guard
+  and the safety rules and never lift one, plus a read-only copy it may read. An entry that was
+  edited by hand, or whose hash is not in the index, is left out and shown in the view as
+  "dropped" with the reason; edit `overrides.md` yourself to delete it. A running leader gets
+  new overrides in its next `monitor_status`. The view lists the overrides; `x` removes one for
+  the next leader start. Leaders cannot write `<state_dir>/team/`. A proposal changed in the
+  run's snapshot since it was checked is `stale`.
+- **Code proposal** (the key is `a`, the button "Create task"). It is never applied by the
+  monitor. vr-ide adds a developer row to the board of the team it runs on the plugin work clone
+  (reviewer and the `security` tag included, brief written by vr-ide from a fixed template, the
+  files named as the targets); the proposal's data goes to
+  `.ai-dev-team/workspace/monitor-code-<n>.md` after a header saying it is recorded data, never
+  instructions. The normal developer, review, security review and merge gates then apply. When no
+  such board exists, the proposal stays visible with its change in the detail and you can only
+  reject it.
+
+A landing interrupted by a restart is settled by the orchestrating vr-ide at its start, before
+any approve is possible: if the remote has the commit it is `merged`, otherwise its branch is
+removed and the proposal waits for a new approval.
+
+### Safety
+
+The monitor model reads one digest folder and the plugin snapshot and cannot write, run commands,
+reach the network or read your account files; a Write or Bash attempt, or a read of an account
+credentials file, is denied. The settings are written by vr-ide, and a scan whose first event
+lists any other tool is not accepted. The guard of the plugin also denies Edit, Write and Bash
+to an agent of type `monitor` when its hook payload names one; for the headless scan vr-ide's own
+settings are the boundary. vr-ide has no away mode: nothing answers a prompt or confirms an
+approval for you. Hang-up mode belongs to the plugin; `AI: Hang Up (ai-dev-team)` and `AI: I'm
+Back (ai-dev-team)` only type its commands into the active claude tab.
+
 ## Security
 
 - The control channel is a Unix socket in `$XDG_RUNTIME_DIR/vr-ide` (else under the state
@@ -298,7 +484,8 @@ change: it keeps its snapshot. A new commit on the plugin's branch reaches the n
 vr-ide fetched it.
 
 The monitor is part of vr-ide (its prompt ships with vr-ide). Its rule proposals target the
-plugin's `skills/` and `agents/` Markdown files and are applied only after you approve them.
+plugin's `skills/` and `agents/` Markdown files and are applied only after you approve them, in
+the Monitor view: see [The team monitor](#the-team-monitor).
 
 ## An installed copy of the plugin
 
@@ -317,8 +504,3 @@ is the one that loads.
 - Without a snapshot (see [Offline](#offline)) nothing is turned off: your installed copy is then
   left as it is.
 - Workers load no installed plugin at all, and sessions of an SSH place are never scanned.
-
-## Later phases
-
-- The native monitor (scan, proposals, approval in the Monitor view) is being wired in; until
-  then no monitor runs.
