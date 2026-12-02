@@ -694,9 +694,14 @@ pub fn close_place_asking(app: &mut App, id: crate::places::PlaceId) {
     close_later(app, &target);
 }
 
-/// Reconnects SSH place `id` (plan ssh-ws §2 Drop: click or Enter on a dropped place): one
-/// more reconnect cycle of its own link ([`retry_place`]).
+/// Reconnects SSH place `id` (plan ssh-ws §2 Drop, Restore: click or Enter on its header):
+/// one more reconnect cycle of its own link ([`retry_place`]) while it has one, else a new
+/// connect with the visible login that fills the same place ([`super::reconnect`]).
 pub fn reconnect_place(app: &mut App, id: crate::places::PlaceId) {
+    if app.places.ssh(id).is_some_and(|s| !s.is_live()) {
+        super::reconnect(app, id);
+        return;
+    }
     retry_place(app, id);
 }
 

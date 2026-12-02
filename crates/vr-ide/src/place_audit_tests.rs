@@ -164,6 +164,10 @@ const LOCAL_STATE: &[&str] = &[
     // absolute local path) and the plugin's check run on a temp checkout under `<state>/team`;
     // git goes through vr-git-write. The monitor never runs for a remote window (AC-M14).
     "orch/mon_apply.rs",
+    // M7b: the D2 overrides, their index and proposal files under `<state>/team` and the leader's
+    // snapshot in the 0700 MCP run dir (fd-based, no-follow and owner checks of their own,
+    // SEC-M7); written only for a native leader, which a remote window never gets (SEC-O13).
+    "orch/mon_override.rs",
     // P4-3: the state-folder migration takes a `LocalPath` only (made by `At::local`), and the
     // team start refuses remote windows before it; no-follow checks of its own.
     "orch/migrate.rs",
@@ -185,6 +189,13 @@ const LOCAL_STATE: &[&str] = &[
     // them through `prio`; docker checks its local socket. Reached only from a cleanup pass.
     "cleanup/cat/mod.rs",
     "cleanup/cat/docker.rs",
+    // DC5: the project search walks the LOCAL start folders (`cleanup.code_roots`, the recent
+    // workspace folders of `<state>/recent.toml` and this window's LOCAL roots) and removes
+    // confirmed items through `fsx`. Reached only from a cleanup pass.
+    "cleanup/cat/projects.rs",
+    // DC4: the tool caches size the folder each tool names (walk, canonicalize) and read the
+    // user's `/proc` entries for the busy check. Reached only from a cleanup pass.
+    "cleanup/cat/tools.rs",
     // DC2: the team janitor works only on the window's LOCAL roots (`app.workspace`, never an
     // SSH place, D153) inside team repos, plus vr-ide's own `<state>/team` leftovers.
     "cleanup/janitor.rs",
@@ -227,6 +238,7 @@ const MARKED: &[(&str, &str, usize)] = &[
     ("ai/board_tab.rs", "guarded", 1),
     ("ai/mod.rs", "guarded", 2),
     ("ai/mod.rs", "local-state", 2),
+    ("ai/monitor_tab.rs", "guarded", 1),
     ("ai/picker.rs", "local-state", 1),
     ("ai/restore.rs", "guarded", 2),
     ("ai/review.rs", "guarded", 1),
@@ -261,6 +273,8 @@ const MARKED: &[(&str, &str, usize)] = &[
     ("orch/tools.rs", "local-state", 1),
     // S10a2: an SSH place's tab is watched by that place's own watches only.
     ("place_jobs.rs", "fenced", 1),
+    // S11: a reconnected SSH place's tabs are watched by that place's own watches only.
+    ("places.rs", "fenced", 1),
     // The LOCAL place's own file system (`Places::local`).
     ("places.rs", "local", 1),
     ("ui/ai_changes.rs", "local-state", 1),

@@ -1889,28 +1889,28 @@ fn remote_guard_home_overlap_explorer_commands() {
     assert!(!local.join("probe.txt").exists());
 }
 
-/// AC-R20, SEC-R9 (rider of R25's QC): a `--session` window that holds an SSH place with the
-/// server folder, a tab, an expanded folder, a server terminal and a server AI session saves
-/// session.toml with `roots`, tabs, expanded folders, terminal and AI folders empty, and the
-/// server folder nowhere but in `[remote]` (when there is one). The recent files hold nothing
-/// of it. Started again, the session opens no folder and nothing local. The `[remote]` section
-/// and the recent remote row are [`remote_guard_session_saves_the_server_folder_in_remote`]
-/// (S11).
+/// AC-R20, SEC-R9, SEC-S5 (rider of R25's QC): a `--session` window that holds an SSH place
+/// with the server folder, a tab, an expanded folder, a server terminal and a server AI
+/// session saves session.toml with `roots`, tabs, expanded folders, terminal and AI folders
+/// empty, and the server paths nowhere but in the place's own `[[ssh]]` entry. The recent files
+/// hold nothing of it. Started again, the session opens no folder and nothing local, and
+/// connects nothing. The `[[ssh]]` entry, the restored disconnected section and the recent
+/// remote row are [`remote_guard_session_saves_the_server_folder_in_remote`] (S11).
 #[test]
 fn remote_guard_session_keeps_the_server_folder_out_of_roots() {
     session_case(false);
 }
 
 /// The S11 half of [`remote_guard_session_keeps_the_server_folder_out_of_roots`]: the saved
-/// session holds the server folder once, in `[remote]` for its host, and the session started
-/// again lists it as a recent remote row.
+/// session holds the server folder and its expanded folder in the place's `[[ssh]]` entry for
+/// its target, and the session started again shows the place as a disconnected section with
+/// that folder and lists it as a recent remote row.
 #[test]
-#[ignore = "S11: per-place session save"]
 fn remote_guard_session_saves_the_server_folder_in_remote() {
     session_case(true);
 }
 
-/// The session case; `remote_rows` adds the `[remote]` and recent-row checks (S11).
+/// The session case; `remote_rows` adds the `[[ssh]]`, section and recent-row checks (S11).
 fn session_case(remote_rows: bool) {
     let _g = lock(&LOCK);
     let m = Machine::new(Layout::Plain);
@@ -1949,16 +1949,24 @@ fn session_case(remote_rows: bool) {
             assert!(saved.tabs.is_empty() && saved.expanded.is_empty(), "{text}");
             assert!(saved.terminal.folders.is_empty(), "{text}");
             assert!(saved.ai.sessions.is_empty(), "{text}");
-            // The server folder is written once at most, and only with a `[remote]` section.
+            // A server path is written only in an `[[ssh]]` entry: the text names the server
+            // folder exactly as often as those entries' folders and expanded folders do.
+            let in_entries = (saved.ssh.iter())
+                .flat_map(|e| e.folders.iter().chain(&e.expanded))
+                .filter(|p| p.starts_with(r))
+                .count();
             assert_eq!(
                 text.matches(r.to_str().unwrap()).count(),
-                usize::from(saved.remote.is_some()),
-                "the server folder in [remote] only: {text}"
+                in_entries,
+                "the server folder in [[ssh]] only: {text}"
             );
+            assert!(!text.contains("[remote]"), "{text}");
             if remote_rows {
-                let remote = saved.remote.as_ref().expect("[remote]");
-                assert_eq!(remote.host, TARGET);
-                assert_eq!(remote.folders, vec![r.clone()]);
+                let entry = saved.ssh.first().expect("[[ssh]]");
+                assert_eq!(saved.ssh.len(), 1, "{text}");
+                assert_eq!(entry.target, TARGET);
+                assert_eq!(entry.folders, vec![r.clone()]);
+                assert_eq!(entry.expanded, vec![r.join("src")]);
             }
             // The other stores AC-R20 names (review R35 F6): the recent files, in memory and
             // on disk, and the recent workspaces hold nothing of the server.
@@ -1978,6 +1986,14 @@ fn session_case(remote_rows: bool) {
             assert!(app.workspace.is_empty(), "no root from a remote session");
             assert!(app.docs.is_empty(), "the decoy file is not opened");
             if remote_rows {
+                // SEC-S5: the place is back as a disconnected section, nothing spawned for it.
+                let place = app.places.all().first().expect("the SSH place restored");
+                assert_eq!(app.places.all().len(), 1);
+                assert_eq!(place.target, TARGET);
+                assert!(!place.is_live(), "restored disconnected");
+                assert_eq!(place.ws.paths(), vec![r.clone()]);
+                assert!(app.terminal.tabs.is_empty(), "nothing spawned");
+                assert!(app.remote_ui.connect.is_none(), "no connect started");
                 let first = app.remote_ui.recent.first().expect("a recent remote row");
                 assert_eq!(first.host, TARGET);
                 assert_eq!(first.folders, vec![r.clone()]);

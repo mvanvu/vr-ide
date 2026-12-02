@@ -38,6 +38,9 @@ const AI_TEAM: Where = LocalOnly("The AI team");
 /// P2-11: the board is read through the local orchestrator store (SEC-O13).
 const TEAM_BOARD: Where = LocalOnly("The team board");
 const TEAM_AGENT: Where = LocalOnly("The team agent view");
+/// M8 (AC-M14, SEC-M10): the monitor store is in the local state folder and its switch belongs
+/// to the local orchestrator.
+const TEAM_MONITOR: Where = LocalOnly("The team monitor");
 /// HU-0: the hand-off files are on the local disk; a server session is never typed into.
 const AI_CLEAR: Where = LocalOnly("Clearing an AI session's context");
 
@@ -150,6 +153,9 @@ pub const COMMANDS: &[(&str, Where)] = &[
     ("team.answer", TEAM_BOARD),
     // R1: the report is built from the local board and vr-ide's own run log.
     ("team.report", TEAM_BOARD),
+    // M8: the Monitor view reads the local monitor store; the switch writes it.
+    ("team.monitor", TEAM_MONITOR),
+    ("team.monitor_toggle", TEAM_MONITOR),
 ];
 
 /// Every slash command name (without the slash).

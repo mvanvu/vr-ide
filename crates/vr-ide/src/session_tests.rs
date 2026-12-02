@@ -3,13 +3,22 @@
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use vr_config::{Keymap, Settings, TerminalPosition};
 
-use crate::app::{App, NoticeLevel};
+use crate::app::{App, Focus, NoticeLevel};
 use crate::clipboard::MemoryClipboard;
-use crate::session::{self, AiSection, AiSession, BAD_FILE, SESSION_FILE, Session, TabState};
+use crate::commands::terminal::TermRole;
+use crate::places::PlaceId;
+use crate::remote_connect_tests::{Fake, Script};
+use crate::remote_connect_wiring_tests::{run_until, world};
+use crate::session::{
+    self, AiSection, AiSession, BAD_FILE, RemoteSection, SESSION_FILE, Session, SshSection,
+    TabState,
+};
 use crate::workspace::Workspace;
 
 struct Tree {
@@ -1048,4 +1057,326 @@ fn the_ai_session_id_is_kept_only_as_a_canonical_uuid() {
     assert!(saved.contains(&format!("session_id = \"{ID}\"")), "{saved}");
     assert!(!saved.contains("dangerously"), "{saved}");
     close(app);
+}
+
+// ---- SSH places (S11: plan ssh-ws §2 Restore, Session format; SEC-S5, SEC-R9, AC-S5) ---------
+
+/// Restores the session kept in `state` into `app` (a window built elsewhere, e.g. over the
+/// fake ssh backend) and returns the SSH places it added.
+fn restore_into(app: &mut App, state: &Path) -> Vec<PlaceId> {
+    let before = app.places.all().len();
+    let started = session::start(state);
+    session::restore(app, started.restore);
+    app.places.all()[before..].iter().map(|s| s.id()).collect()
+}
+
+/// The explorer shown with the keys, its cursor on the header of `place`'s section, Enter.
+fn enter_on_header(app: &mut App, place: PlaceId) {
+    app.explorer.visible = true;
+    crate::commands::explorer::ensure_loaded(app);
+    let header = (app.explorer.rows.iter())
+        .position(|r| r.header && !r.status && r.place == place)
+        .expect("the section header");
+    assert!(app.explorer.rows[header].offline, "a disconnected header");
+    app.focus = Focus::Explorer;
+    app.explorer.cursor = header;
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+}
+
+fn ssh_tabs(app: &App, place: PlaceId) -> usize {
+    (app.terminal.tabs.iter())
+        .filter(|t| t.role() == TermRole::SshMain(place))
+        .count()
+}
+
+/// SEC-S5, SEC-R17, D118-4: an `[[ssh]]` entry comes back as a disconnected section beside
+/// LOCAL's own folders: its folders and expanded folders by name only. Nothing is connected,
+/// spawned or read until Enter on its header, neither on the server nor on this disk, where the
+/// same paths exist as a decoy a local read would list. Saved again, the entry is unchanged.
+#[test]
+fn ssh_restored_disconnected_no_spawn() {
+    let t = tree();
+    let (web, api) = (t.web.display(), t.api.display());
+    write_session(
+        &t.state,
+        &format!(
+            "roots = [\"{web}\"]\n[[ssh]]\ntarget = \"bob@devbox\"\nfolders = [\"{api}\"]\n\
+             expanded = [\"{api}/src\", \"/elsewhere/x\"]\n"
+        ),
+    );
+    let fake = Fake::new(true, Vec::new());
+    let started = session::start(&t.state);
+    let mut app = app_on(started.workspace);
+    app.remote_ui.backend = fake.clone();
+    app.remote_ui.load(&t.state);
+    session::restore(&mut app, started.restore);
+    app.explorer.visible = true;
+    crate::commands::explorer::ensure_loaded(&mut app);
+    for _ in 0..20 {
+        app.tick(Instant::now());
+    }
+    assert_eq!(app.workspace.paths(), std::slice::from_ref(&t.web));
+    let [place] = app.places.all() else {
+        panic!("one SSH place");
+    };
+    let id = place.id();
+    assert_eq!(place.target, "bob@devbox");
+    assert!(!place.is_live(), "restored disconnected");
+    assert_eq!(place.ws.paths(), std::slice::from_ref(&t.api));
+    let sec = app.explorer.section(id).expect("its section");
+    assert!(!sec.live);
+    assert!(sec.tree.children.is_empty(), "nothing listed");
+    assert_eq!(
+        sec.tree.expanded.iter().collect::<Vec<_>>(),
+        [&t.api.join("src")],
+        "expanded folders inside its folders only"
+    );
+    assert!(!app.explorer.expanded.contains(&t.api.join("src")));
+    // Nothing started: no ssh plan, no connect, no terminal, no tab; LOCAL stays active.
+    assert_eq!(fake.plans.load(Ordering::Relaxed), 0);
+    assert!(fake.connects.lock().unwrap().is_empty());
+    assert!(app.remote_ui.connect.is_none() && app.remote_ui.handover.is_none());
+    assert!(app.terminal.tabs.is_empty());
+    assert!(app.docs.is_empty());
+    assert_eq!(app.active_place(), PlaceId::LOCAL);
+    assert!(
+        !app.explorer
+            .rows
+            .iter()
+            .any(|r| r.place == id && r.depth > 0),
+        "no row under the section's folder"
+    );
+    let first = app.remote_ui.recent.first().expect("a recent remote row");
+    assert_eq!(
+        (first.host.as_str(), &first.folders[..]),
+        ("bob@devbox", std::slice::from_ref(&t.api))
+    );
+    let snap = session::snapshot(&app);
+    assert_eq!(
+        snap.ssh,
+        [SshSection {
+            target: "bob@devbox".into(),
+            folders: vec![t.api.clone()],
+            expanded: vec![t.api.join("src")],
+        }]
+    );
+    close(app);
+}
+
+/// D118-4: Enter on a restored place's header connects its target with the saved folders;
+/// the same place takes the connection (no second place), shows its folders and the folder
+/// that was expanded, and gets its `SSH: <target>` tab.
+#[test]
+fn ssh_enter_reconnects_reopens_folders_and_tab() {
+    let mut w = world(true, vec![Script::Ok]);
+    let state = tempfile::tempdir().unwrap();
+    write_session(
+        state.path(),
+        "[[ssh]]\ntarget = \"bob@h\"\nfolders = [\"/home/bob/proj\", \"/home/bob/other\"]\n\
+         expanded = [\"/home/bob/proj/src\"]\n",
+    );
+    let [id] = restore_into(&mut w.app, state.path())[..] else {
+        panic!("one SSH place");
+    };
+    assert_eq!(
+        w.fake.plans.load(Ordering::Relaxed),
+        0,
+        "nothing before Enter"
+    );
+    assert_eq!(ssh_tabs(&w.app, id), 0);
+    enter_on_header(&mut w.app, id);
+    run_until(&mut w.app, "the place connected", |a| {
+        a.places.ssh(id).is_some_and(|s| s.is_live())
+    });
+    assert_eq!(
+        w.app.places.all().len(),
+        1,
+        "the same place, not a second one"
+    );
+    let s = w.app.places.ssh(id).unwrap();
+    let (proj, other) = (
+        PathBuf::from("/home/bob/proj"),
+        PathBuf::from("/home/bob/other"),
+    );
+    assert_eq!(s.ws.paths(), [proj.clone(), other.clone()]);
+    assert!(s.missing.is_empty());
+    assert_eq!(ssh_tabs(&w.app, id), 1, "its SSH tab");
+    assert_eq!(w.app.places.last, id);
+    // Its folders are read now, the expanded one among them.
+    run_until(&mut w.app, "the section listed", |a| {
+        let rows = &a.explorer.rows;
+        rows.iter()
+            .any(|r| r.place == id && r.path == proj.join("main.rs"))
+            && rows
+                .iter()
+                .any(|r| r.place == id && r.path == proj.join("src"))
+    });
+    let sec = w.app.explorer.section(id).unwrap();
+    assert!(sec.live && sec.tree.expanded.contains(&proj.join("src")));
+    assert_eq!(w.fake.plans.load(Ordering::Relaxed), 1, "one connect");
+    crate::commands::terminal::shutdown(&mut w.app);
+}
+
+/// AC-S5 (m2): a saved folder missing on the server shows as missing and is never created; the
+/// others open. Saved again, it is kept, so the next start looks again. All missing: every one
+/// shown missing, and the SSH tab starts in the server home.
+#[test]
+fn missing_server_folder_shown_missing() {
+    let mut w = world(true, vec![Script::Ok]);
+    let state = tempfile::tempdir().unwrap();
+    write_session(
+        state.path(),
+        "[[ssh]]\ntarget = \"bob@h\"\nfolders = [\"/home/bob/proj\", \"/home/bob/gone\"]\n",
+    );
+    let [id] = restore_into(&mut w.app, state.path())[..] else {
+        panic!("one SSH place");
+    };
+    enter_on_header(&mut w.app, id);
+    run_until(&mut w.app, "the place connected", |a| {
+        a.places.ssh(id).is_some_and(|s| s.is_live())
+    });
+    let gone = PathBuf::from("/home/bob/gone");
+    let s = w.app.places.ssh(id).unwrap();
+    assert_eq!(s.ws.paths(), [PathBuf::from("/home/bob/proj")]);
+    assert_eq!(s.missing, std::slice::from_ref(&gone));
+    let row = (w.app.explorer.rows.iter())
+        .find(|r| r.place == id && r.path == gone)
+        .expect("the missing folder's row");
+    assert!(row.missing && row.depth == 0);
+    assert!(
+        !w.srv.path().join("home/bob/gone").exists(),
+        "never created"
+    );
+    assert_eq!(ssh_tabs(&w.app, id), 1);
+    assert_eq!(
+        session::snapshot(&w.app).ssh[0].folders,
+        [PathBuf::from("/home/bob/proj"), gone.clone()]
+    );
+    // A folder the list would refuse drops that folder only; the place and the rest stay.
+    w.app
+        .places
+        .ssh_mut(id)
+        .unwrap()
+        .missing
+        .push(PathBuf::from("relative/bad"));
+    assert_eq!(
+        session::snapshot(&w.app).ssh[0].folders,
+        [PathBuf::from("/home/bob/proj"), gone.clone()]
+    );
+    crate::commands::terminal::shutdown(&mut w.app);
+
+    // Every folder missing: the place still connects, all shown missing, its tab in the home.
+    let mut w = world(true, vec![Script::Ok]);
+    let state = tempfile::tempdir().unwrap();
+    write_session(
+        state.path(),
+        "[[ssh]]\ntarget = \"bob@h\"\nfolders = [\"/home/bob/gone\", \"/home/bob/gone2\"]\n",
+    );
+    let [id] = restore_into(&mut w.app, state.path())[..] else {
+        panic!("one SSH place");
+    };
+    enter_on_header(&mut w.app, id);
+    run_until(&mut w.app, "the place connected", |a| {
+        a.places.ssh(id).is_some_and(|s| s.is_live())
+    });
+    let s = w.app.places.ssh(id).unwrap();
+    assert!(s.ws.paths().is_empty());
+    assert_eq!(s.missing, [gone, PathBuf::from("/home/bob/gone2")]);
+    assert_eq!(ssh_tabs(&w.app, id), 1, "the SSH tab, in the server home");
+    assert!(!w.srv.path().join("home/bob/gone2").exists());
+    crate::commands::terminal::shutdown(&mut w.app);
+}
+
+/// Plan ssh-ws §2 Session format: an old file's `[remote]` is read as one `[[ssh]]` entry (its
+/// window had no local folder: the local fields stay empty) and never written again. Entries
+/// are checked as the recent remote list checks its rows, one per target, at most `MAX_SSH`.
+#[test]
+fn old_remote_section_migrates() {
+    let t = tree();
+    let api = t.api.display();
+    write_session(
+        &t.state,
+        &format!(
+            "roots = [\"{api}\"]\n[remote]\nhost = \"bob@devbox\"\nfolders = [\"/home/bob/p\"]\n"
+        ),
+    );
+    let mut app = launch_plain(&t.state);
+    assert!(
+        app.workspace.is_empty(),
+        "the old remote window had no local folder"
+    );
+    let [place] = app.places.all() else {
+        panic!("one SSH place");
+    };
+    assert_eq!(place.target, "bob@devbox");
+    assert!(!place.is_live());
+    assert_eq!(place.ws.paths(), [PathBuf::from("/home/bob/p")]);
+    session::save_on_quit(&mut app);
+    close(app);
+    let body = std::fs::read_to_string(t.state.join(SESSION_FILE)).unwrap();
+    assert!(!body.contains("[remote]"), "{body}");
+    let saved: Session = toml::from_str(&body).unwrap();
+    assert!(saved.remote.is_none());
+    assert_eq!(
+        saved.ssh,
+        [SshSection {
+            target: "bob@devbox".into(),
+            folders: vec![PathBuf::from("/home/bob/p")],
+            expanded: Vec::new(),
+        }]
+    );
+
+    let entry = |target: &str, folder: &str| SshSection {
+        target: target.into(),
+        folders: vec![PathBuf::from(folder)],
+        expanded: vec![
+            PathBuf::from("/etc"),
+            PathBuf::from(format!("{folder}/a/../b")),
+        ],
+    };
+    let mut ssh = vec![
+        entry("-oProxyCommand=x", "/home/bob/p"),
+        entry("bob@h1", "relative/p"),
+        entry("bob@h1", "/home/bob/first"),
+        entry("bob@h1", "/home/bob/second"),
+    ];
+    ssh.extend((2..=12).map(|n| entry(&format!("bob@h{n}"), "/home/bob/p")));
+    let s = session::sanitize(Session {
+        ssh,
+        remote: Some(RemoteSection {
+            host: "bad host;".into(),
+            folders: vec![PathBuf::from("/home/bob/p")],
+        }),
+        ..Default::default()
+    });
+    assert_eq!(s.ssh.len(), session::MAX_SSH);
+    assert_eq!(s.ssh[0].target, "bob@h1");
+    assert_eq!(s.ssh[0].folders, [PathBuf::from("/home/bob/first")]);
+    assert!(s.ssh.iter().all(|e| e.expanded.is_empty()), "{:?}", s.ssh);
+    assert!(s.remote.is_none());
+}
+
+/// Hostile `[[ssh]]` entries: `..` folders, an option-like target, a repeated target and more
+/// entries than the cap are dropped or capped on read.
+#[test]
+fn qc_s11_hostile_ssh_entries() {
+    let mk = |t: &str, f: &str| SshSection {
+        target: t.into(),
+        folders: vec![PathBuf::from(f)],
+        expanded: vec![],
+    };
+    let mut ssh = vec![mk("bob@h", "/home/../etc"), mk("-oProxyCommand=x", "/p")];
+    ssh.extend((0..50).map(|n| mk(&format!("bob@h{n}"), "/p")));
+    ssh.push(mk("bob@h0", "/dup"));
+    let s = session::sanitize(Session {
+        ssh,
+        ..Default::default()
+    });
+    assert_eq!(s.ssh.len(), session::MAX_SSH);
+    assert!(s.ssh.iter().all(|e| {
+        e.folders
+            .iter()
+            .all(|f| !f.to_string_lossy().contains(".."))
+    }));
+    assert!(s.ssh.iter().all(|e| !e.target.starts_with('-')));
 }
