@@ -764,3 +764,76 @@ fn remote_explorer_rename_prompt_shows_a_server_name_made_visible() {
     assert!(fx.remote.join("rtl\u{202e}txt.exe").exists());
     assert!(!fx.remote.join("rtl<U+202E>txt.exe").exists());
 }
+
+/// The place of a dialog is fixed when it opens: switching the active place while it is open
+/// does not redirect the command; a place that disconnected meanwhile refuses it, no I/O.
+#[test]
+fn remote_explorer_dialog_place_is_fixed_when_it_opens() {
+    let (mut app, fx) = window(&[("a.txt", b"decoy a")], &[("a.txt", b"server a")]);
+    let before = snapshot(&fx.local);
+    show_until(&mut app, "  a.txt");
+    let (w, s) = (fx.local.clone(), fx.remote.clone());
+    let id = app.places.last;
+    assert!(!id.is_local());
+
+    // Switch the active place to LOCAL while the rename prompt is open.
+    select(&mut app, &w.join("a.txt"));
+    app.run_command("explorer.rename", CmdArgs::None);
+    assert!(app.dialog.is_some());
+    app.places.last = crate::places::PlaceId::LOCAL;
+    submit(&mut app, "b.txt");
+    assert_eq!(
+        fs::read(s.join("b.txt")).unwrap(),
+        b"server a",
+        "{}",
+        notices(&app)
+    );
+    assert!(!s.join("a.txt").exists());
+    assert_eq!(snapshot(&fx.local), before, "the decoy is untouched");
+
+    // Disconnect the place while a delete confirmation is open: refused, nothing touched.
+    show(&mut app);
+    select(&mut app, &w.join("b.txt"));
+    app.run_command("explorer.delete", CmdArgs::None);
+    assert!(app.dialog.is_some());
+    let server_before = snapshot(&s);
+    app.places.ssh_mut(id).unwrap().state =
+        crate::places::SshState::Disconnected { gave_up: false };
+    // The default button is Cancel: pick Delete Permanently.
+    app.handle_key(key(KeyCode::Left));
+    app.handle_key(key(KeyCode::Enter));
+    assert_eq!(
+        snapshot(&s),
+        server_before,
+        "no I/O on a disconnected place"
+    );
+    assert_eq!(snapshot(&fx.local), before, "the decoy is untouched");
+    assert!(notices(&app).contains("devbox"), "{}", notices(&app));
+}
+
+/// ctrl+n in a server file's tab on a place that dropped: one notice names it and no name prompt
+/// opens (nothing to type into, nothing sent).
+#[test]
+fn remote_explorer_new_file_on_a_disconnected_place_is_refused_before_the_prompt() {
+    let (mut app, fx) = window(&[("a.txt", b"decoy a")], &[("a.txt", b"server a")]);
+    let before = snapshot(&fx.local);
+    show_until(&mut app, "  a.txt");
+    let id = app.places.last;
+    assert!(!id.is_local());
+    let opened = crate::place_jobs::open_at(&mut app, id, fx.local.join("a.txt"), false);
+    assert!(!matches!(opened, Some(Err(_))), "{}", notices(&app));
+    assert!(wait_for(&mut app, 10, |a| a
+        .active_doc()
+        .is_some_and(|d| d.path.is_some())));
+    app.focus = crate::app::Focus::Editor;
+    app.places.ssh_mut(id).unwrap().state =
+        crate::places::SshState::Disconnected { gave_up: false };
+    app.run_command("explorer.new_file", CmdArgs::None);
+    assert!(app.dialog.is_none(), "no name prompt on a dropped place");
+    assert!(
+        notices(&app).contains("devbox is not connected"),
+        "{}",
+        notices(&app)
+    );
+    assert_eq!(snapshot(&fx.local), before, "the decoy is untouched");
+}

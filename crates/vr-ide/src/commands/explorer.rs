@@ -1809,6 +1809,7 @@ fn tree_of_mut(app: &mut App, place: PlaceId) -> Option<&mut Explorer> {
 /// The place of `p` for a caller that names a path only (`/rename`, the path-only entry
 /// points): the tree whose roots hold it, the window's own first. The explorer's own
 /// commands never ask this: their place is the row they started from, fixed in the dialog.
+#[cfg(test)]
 pub(crate) fn place_of_path(app: &App, p: &Path) -> PlaceId {
     if app.explorer.root_of(p).is_some() {
         return app.explorer.place;
@@ -2097,6 +2098,9 @@ fn new_file(app: &mut App, _: CmdArgs) -> CmdResult {
     if app.needs_folder_at(place, app.t("explorer.what_new_file")) {
         return Ok(());
     }
+    if !usable(app, place, false) {
+        return Ok(());
+    }
     ensure_loaded(app);
     prompt_new_in(app, place, dir, false);
     Ok(())
@@ -2178,7 +2182,8 @@ pub fn prompt_new_in(app: &mut App, place: PlaceId, dir: PathBuf, folder: bool) 
     );
 }
 
-/// [`answer_new_at`] on the place whose folders hold `dir` (a caller naming a path only).
+/// [`answer_new_at`] on the place whose folders hold `dir` (tests naming a path only).
+#[cfg(test)]
 pub fn answer_new(app: &mut App, widget: DialogWidget, dir: PathBuf, folder: bool, text: &str) {
     attach(app);
     let place = place_of_path(app, &dir);
@@ -2199,15 +2204,16 @@ pub fn answer_new_at(
         dir: dir.clone(),
         folder,
     };
+    // The place first: a closed section or a dropped connection is named, not "no folder".
+    let fs = match op_fs(app, place) {
+        Ok(fs) => fs,
+        Err(e) => return reopen_with_error(app, widget, action, e),
+    };
     let path = match vr_fs::validate_name(text)
         .map_err(|e| describe(app, &e))
         .and_then(|()| within(app, place, &dir.join(text)))
     {
         Ok(p) => p,
-        Err(e) => return reopen_with_error(app, widget, action, e),
-    };
-    let fs = match op_fs(app, place) {
-        Ok(fs) => fs,
         Err(e) => return reopen_with_error(app, widget, action, e),
     };
     // On a place job (D93).
@@ -2385,6 +2391,7 @@ pub fn rename_then<R: 'static>(
     then: impl FnOnce(&mut App, Result<Option<PathBuf>, String>, crate::place_jobs::When) -> R + 'static,
 ) -> Option<R> {
     let checked = (|| {
+        let fs = op_fs(app, place)?;
         vr_fs::validate_name(text).map_err(|e| describe(app, &e))?;
         let from = below_root_of(app, place, root, path)?;
         let parent = from.parent().map(Path::to_path_buf).unwrap_or_default();
@@ -2392,7 +2399,6 @@ pub fn rename_then<R: 'static>(
         if from != to {
             check_tab_free(app, place, &from, &to)?;
         }
-        let fs = op_fs(app, place)?;
         Ok((from, to, fs))
     })();
     let (from, to, fs) = match checked {
@@ -2427,6 +2433,7 @@ pub fn rename_then<R: 'static>(
 /// Renames `path` (strictly below the workspace root `root`) to the name `text` in the same
 /// folder, with the explorer's checks: one valid name, inside the root, never over an
 /// existing path or a path an open tab holds. Open tabs follow. `Ok(None)`: the same name.
+#[cfg(test)]
 pub fn rename_in(
     app: &mut App,
     root: &Path,
@@ -2813,8 +2820,9 @@ fn move_selection(app: &mut App, _: CmdArgs) -> CmdResult {
     Ok(())
 }
 
-/// [`answer_move_at`] on the place whose folders hold the first path (a caller naming paths
+/// [`answer_move_at`] on the place whose folders hold the first path (tests naming paths
 /// only).
+#[cfg(test)]
 pub fn answer_move(app: &mut App, widget: DialogWidget, paths: Vec<PathBuf>, text: &str) {
     attach(app);
     let place = paths
@@ -2833,6 +2841,9 @@ pub fn answer_move_at(
     text: &str,
 ) {
     let action = DialogAction::MoveTo(place, paths.clone());
+    if let Err(e) = op_fs(app, place) {
+        return reopen_with_error(app, widget, action, e);
+    }
     let from_root = match paths.first() {
         Some(p) => root_for(app, place, p),
         None => tree_of(app, place).map_or_else(PathBuf::new, |t| t.root().to_path_buf()),
@@ -3168,8 +3179,9 @@ fn delete(app: &mut App, _: CmdArgs) -> CmdResult {
     Ok(())
 }
 
-/// [`answer_trash_at`] on the place whose folders hold the first path (a caller naming paths
+/// [`answer_trash_at`] on the place whose folders hold the first path (tests naming paths
 /// only).
+#[cfg(test)]
 pub fn answer_trash(app: &mut App, paths: &[PathBuf]) {
     attach(app);
     let place = paths
