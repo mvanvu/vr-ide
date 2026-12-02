@@ -193,6 +193,9 @@ const LOCAL_STATE: &[&str] = &[
     // workspace folders of `<state>/recent.toml` and this window's LOCAL roots) and removes
     // confirmed items through `fsx`. Reached only from a cleanup pass.
     "cleanup/cat/projects.rs",
+    // DC4: the tool caches size the folder each tool names (walk, canonicalize) and read the
+    // user's `/proc` entries for the busy check. Reached only from a cleanup pass.
+    "cleanup/cat/tools.rs",
     // DC2: the team janitor works only on the window's LOCAL roots (`app.workspace`, never an
     // SSH place, D153) inside team repos, plus vr-ide's own `<state>/team` leftovers.
     "cleanup/janitor.rs",
