@@ -1704,17 +1704,13 @@ mod tests {
     /// reuse looks like to the server.
     struct Reusable {
         reused: AtomicBool,
-        reads_of_me: AtomicUsize,
     }
 
     impl ProcTable for Reusable {
         fn stat(&self, pid: u32) -> Option<peer::ProcStat> {
             let mut st = LiveProcs.stat(pid)?;
-            if pid == me() {
-                self.reads_of_me.fetch_add(1, Ordering::SeqCst);
-                if self.reused.load(Ordering::SeqCst) {
-                    st.start += 1;
-                }
+            if pid == me() && self.reused.load(Ordering::SeqCst) {
+                st.start += 1;
             }
             Some(st)
         }
@@ -1758,17 +1754,17 @@ mod tests {
     fn pid_reuse_between_connect_and_token_is_refused() {
         let procs = Arc::new(Reusable {
             reused: AtomicBool::new(false),
-            reads_of_me: AtomicUsize::new(0),
         });
         let f = start_with(AUTH_TIMEOUT, procs.clone());
         let token = f.server.issue(Role::Leader).unwrap();
         assert!(f.server.bind_root(&token, me()));
-        let before = procs.reads_of_me.load(Ordering::SeqCst);
         let (mut r, mut w) = raw(f.server.socket_path());
-        // Wait until the server pinned the peer at accept, then "reuse" the pid.
+        // Wait until the server pinned the peer and classified its tree (it holds a tree slot
+        // then), and only then "reuse" the pid: a reuse during the classification is refused
+        // too, but with another reason.
         let t0 = Instant::now();
-        while procs.reads_of_me.load(Ordering::SeqCst) == before {
-            assert!(t0.elapsed() < Duration::from_secs(5), "never pinned");
+        while !lock(&f.server.shared.live).iter().any(|l| l.tree.is_some()) {
+            assert!(t0.elapsed() < Duration::from_secs(5), "never classified");
             thread::sleep(Duration::from_millis(5));
         }
         procs.reused.store(true, Ordering::SeqCst);

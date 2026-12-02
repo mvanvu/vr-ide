@@ -525,26 +525,40 @@ fn the_roots_file_is_never_torn_while_rewritten() {
     let file = s.roots_file();
     let c = s.home.join("w/c");
     std::fs::create_dir_all(&c).unwrap();
-    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let (s2, f2) = (stop.clone(), file.clone());
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    let reads = std::sync::Arc::new(AtomicU32::new(0));
+    let (s2, r2, f2) = (stop.clone(), reads.clone(), file.clone());
     let reader = std::thread::spawn(move || {
         let (mut ok, mut bad) = (0u32, 0u32);
-        while !s2.load(std::sync::atomic::Ordering::Relaxed) {
-            if roots::read_roots(&f2).is_some() {
-                ok += 1;
-            } else {
-                bad += 1;
+        while !s2.load(Relaxed) {
+            match std::fs::read(&f2) {
+                Ok(bytes) if roots::parse(&bytes).is_some() => ok += 1,
+                Ok(_) => bad += 1,
+                // A rename never leaves the path empty.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => bad += 1,
+                // The machine ran out of descriptors or memory for a moment (a loaded
+                // run): no file was seen, so none was torn.
+                Err(_) => {}
             }
+            r2.store(ok, Relaxed);
+            std::thread::yield_now();
         }
         (ok, bad)
     });
+    // The rewrites start once the reader has seen the file, so they are never all over
+    // before it ran.
+    let from = Instant::now();
+    while reads.load(Relaxed) == 0 && from.elapsed() < Duration::from_secs(10) {
+        std::thread::yield_now();
+    }
     let a = s.a.clone();
     let f = s.files().roots.as_mut().unwrap();
     for _ in 0..60 {
         f.update(&[a.clone(), c.clone()]).unwrap();
         f.update(std::slice::from_ref(&a)).unwrap();
     }
-    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    stop.store(true, Relaxed);
     let (ok, bad) = reader.join().unwrap();
     assert!(ok > 0);
     assert_eq!(bad, 0, "torn reads");
