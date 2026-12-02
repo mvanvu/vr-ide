@@ -824,9 +824,10 @@ fn expand_home(arg: &str) -> PathBuf {
     }
 }
 
-/// The folder `/ws add` and `/ws open` take: a path of the window's own workspace (LOCAL).
+/// The folder `/ws add` and `/ws open` take: a path of the place `/ws` names
+/// ([`arg_place`]: the window's own workspace, LOCAL).
 fn ws_path(app: &App, arg: &str) -> Result<PathBuf, String> {
-    resolve_arg_at(app, PlaceId::LOCAL, arg)
+    resolve_arg_at(app, arg_place(app, "ws"), arg)
 }
 
 /// The place the path argument of slash command `name` names, decided by code (USER-13):
@@ -1353,9 +1354,14 @@ fn changed_on_disk(app: &App, path: &Path) -> String {
 /// Open terminals and AI sessions, then unsaved files, ask first ([`App::open_workspace`]).
 fn ws_open(app: &mut App, arg: &str) -> Result<(), String> {
     let path = ws_path(app, arg)?;
+    // A path of the place `/ws` names: if that is ever a server's, it is `NotLocal` before any
+    // read, never opened as a path of this disk.
+    let file = At::new(arg_place(app, "ws"), &path)
+        .local()
+        .ok_or_else(|| format!("{}: {}", path.display(), vr_core::DocError::NotLocal))?;
     // Checked and read off the UI thread (W-2): a FIFO or a dead mount never hangs the window.
     let lang = app.lang();
-    app.open_folder_or_workspace(path)
+    app.open_folder_or_workspace(file)
         .map_err(|e| e.message(lang))
 }
 

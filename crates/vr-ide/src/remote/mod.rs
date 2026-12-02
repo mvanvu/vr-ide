@@ -880,12 +880,14 @@ fn poll_handover(app: &mut App) {
 
 /// The opened folders without the file system (they are server paths, compared as stored like
 /// `Workspace::add_checked`): a folder that repeats, sits in or holds an earlier one is left
-/// out. `None` without a folder. Never a `Workspace`: that would be LOCAL's, and its folders
-/// would come out as paths of this disk.
+/// out by the workspace's own nesting rule (`workspace::check_against`). `None` without a
+/// folder. Never a `Workspace`: that would be LOCAL's, and its folders would come out as
+/// paths of this disk.
 fn distinct_folders(paths: Vec<PathBuf>) -> Option<Vec<PathBuf>> {
     let mut kept: Vec<PathBuf> = Vec::new();
     for p in paths {
-        if !kept.iter().any(|k| p.starts_with(k) || k.starts_with(&p)) {
+        let earlier = kept.iter().map(|k| (k.clone(), ""));
+        if crate::workspace::check_against(&p, earlier).is_ok() {
             kept.push(p);
         }
     }
