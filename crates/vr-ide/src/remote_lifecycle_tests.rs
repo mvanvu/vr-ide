@@ -206,11 +206,18 @@ fn remote_lifecycle_disconnect_closes_the_command_place_only() {
         app.settings.language = lang;
         app.notices.clear();
         app.run_command("remote.disconnect", CmdArgs::None);
-        assert!(app.dialog.is_none(), "{lang:?}: nothing of the place is open");
+        assert!(
+            app.dialog.is_none(),
+            "{lang:?}: nothing of the place is open"
+        );
         assert!(app.places.ssh(fx.place).is_none(), "{lang:?}: closed");
         assert!(app.explorer.sections.is_empty(), "{lang:?}");
         let closed = app.tf("rleave.closed", &[("target", &TARGET)]);
-        assert!(notices(&app).contains(&closed), "{lang:?}: {}", notices(&app));
+        assert!(
+            notices(&app).contains(&closed),
+            "{lang:?}: {}",
+            notices(&app)
+        );
         let mut local = crate::app_tests::empty_app();
         local.settings.language = lang;
         local.run_command("remote.disconnect", CmdArgs::None);
@@ -339,7 +346,10 @@ fn remote_lifecycle_not_the_same_server_asks_about_its_place_only() {
     ));
     let (title, message, _, selected) = confirm(&app);
     assert_eq!(title, "Not the Same Server");
-    assert!(message.contains("bob@h") && !message.contains("alice@h"), "{message}");
+    assert!(
+        message.contains("bob@h") && !message.contains("alice@h"),
+        "{message}"
+    );
     assert_eq!(selected, 1, "Keep open first");
     answer(&mut app, 0);
     assert!(app.places.ssh(fx.place).is_none());
@@ -361,13 +371,22 @@ fn remote_lifecycle_a_given_up_place_shows_disconnected_and_retries() {
         live.life = Some(lifecycle::life_with(&live.remote, Some(sup)));
     }
     fx.handle.kill();
-    let reason = app.tf("rlife.why_gave_up", &[("n", &vr_remote::supervisor::MAX_TRIES)]);
+    let reason = app.tf(
+        "rlife.why_gave_up",
+        &[("n", &vr_remote::supervisor::MAX_TRIES)],
+    );
     let target = TARGET.to_string();
-    let gave_up = app.tf("rleave.failed_retry", &[("target", &target), ("reason", &reason)]);
+    let gave_up = app.tf(
+        "rleave.failed_retry",
+        &[("target", &target), ("reason", &reason)],
+    );
     settle(&mut app, "the give-up", |a| notices(a).contains(&gave_up));
     let section = app.explorer.section(fx.place).expect("the section stays");
     assert!(!section.live, "shown disconnected");
-    assert!(app.places.ssh(fx.place).is_some_and(|s| s.is_live()), "the link stays");
+    assert!(
+        app.places.ssh(fx.place).is_some_and(|s| s.is_live()),
+        "the link stays"
+    );
     app.notices.clear();
     app.run_command("remote.retry", CmdArgs::None);
     let retrying = app.tf("rleave.retrying", &[("target", &TARGET)]);
@@ -607,7 +626,9 @@ fn connect_place(w: &mut World, target: &str) -> PlaceId {
     crate::commands::remote::slash(&mut w.app, target).unwrap();
     run_until(&mut w.app, "the picker", |a| a.folder_picker.is_some());
     pick(&mut w.app, "/home/bob/proj");
-    run_until(&mut w.app, "the SSH place", |a| a.places.all().len() > before);
+    run_until(&mut w.app, "the SSH place", |a| {
+        a.places.all().len() > before
+    });
     w.app.places.all().last().unwrap().id()
 }
 
@@ -623,7 +644,9 @@ fn connect_with_login(w: &mut World, target: &str) -> PlaceId {
     w.fake.alive.store(true, Ordering::Relaxed);
     run_until(&mut w.app, "the picker", |a| a.folder_picker.is_some());
     pick(&mut w.app, "/home/bob/proj");
-    run_until(&mut w.app, "the SSH place", |a| a.places.all().len() > before);
+    run_until(&mut w.app, "the SSH place", |a| {
+        a.places.all().len() > before
+    });
     let id = w.app.places.all().last().unwrap().id();
     assert!(w.app.places.ssh(id).unwrap().login_tab.is_some());
     id
@@ -695,11 +718,19 @@ fn close_ssh_tab_disconnects_place_only() {
     let left: Vec<(PlaceId, bool)> = (w.app.terminal.tabs.iter())
         .map(|t| (t.place(), t.running()))
         .collect();
-    assert_eq!(left, vec![(PlaceId::LOCAL, true)], "the local shell runs on");
+    assert_eq!(
+        left,
+        vec![(PlaceId::LOCAL, true)],
+        "the local shell runs on"
+    );
     assert!(w.app.explorer.sections.is_empty(), "its section is gone");
     assert_eq!(w.app.workspace.paths(), roots, "the local folder stays");
     crate::remote::wait_closed(&mut w.app);
-    assert_eq!(w.fake.closes.load(Ordering::Relaxed), closes + 1, "its link closed");
+    assert_eq!(
+        w.fake.closes.load(Ordering::Relaxed),
+        closes + 1,
+        "its link closed"
+    );
     let closed = w.app.tf("rleave.closed", &[("target", &"bob@h")]);
     assert!(notices(&w.app).contains(&closed), "{}", notices(&w.app));
 }
@@ -718,7 +749,10 @@ fn disconnect_one_of_two_hosts_leaves_other() {
     let closes = w.fake.closes.load(Ordering::Relaxed);
     w.app.notices.clear();
     lifecycle::close_place_asking(&mut w.app, a);
-    assert!(w.app.dialog.is_none(), "nothing of bob@h is open: nothing is asked");
+    assert!(
+        w.app.dialog.is_none(),
+        "nothing of bob@h is open: nothing is asked"
+    );
     crate::remote::wait_closed(&mut w.app);
     assert_eq!(
         w.fake.closes.load(Ordering::Relaxed),
@@ -753,7 +787,11 @@ fn user_controlpath_no_o_exit() {
         let state = tmp.path().canonicalize().unwrap();
         let log = state.join("ssh.log");
         let shim = state.join("ssh");
-        fs::write(&shim, format!("#!/bin/sh\necho \"$@\" >> '{}'\n", log.display())).unwrap();
+        fs::write(
+            &shim,
+            format!("#!/bin/sh\necho \"$@\" >> '{}'\n", log.display()),
+        )
+        .unwrap();
         fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
         let cm = ControlMaster::plan(&state, None, !owned).unwrap();
         assert_eq!(cm.owned(), owned);
@@ -781,7 +819,14 @@ fn user_controlpath_no_o_exit() {
             vec![("PATH".into(), "/usr/bin:/bin".into())],
         )
         .expect("the login stand-in");
-        term::push_tab(&mut app, login, PathBuf::from("/bin/sh"), output, None, false);
+        term::push_tab(
+            &mut app,
+            login,
+            PathBuf::from("/bin/sh"),
+            output,
+            None,
+            false,
+        );
         let last = app.terminal.tabs.len() - 1;
         let login = term::take_tab(&mut app, last).unwrap();
         let pid = login.pid().expect("a pid");
@@ -798,7 +843,10 @@ fn user_controlpath_no_o_exit() {
         crate::remote::wait_closed(&mut app);
         let ran = fs::read_to_string(&log).unwrap_or_default();
         if owned {
-            assert!(ran.contains("-O exit bob@h"), "vr-ide's master gets -O exit: {ran:?}");
+            assert!(
+                ran.contains("-O exit bob@h"),
+                "vr-ide's master gets -O exit: {ran:?}"
+            );
             assert!(!socket_dir.unwrap().exists(), "its socket folder goes");
         } else {
             assert_eq!(ran, "", "nothing is sent to the user's master");
@@ -862,7 +910,9 @@ fn login_needed_opens_the_login_tab_of_its_place_once() {
     supervise(&mut w.app, a, Hold { first: true });
     w.app.notices.clear();
     w.fake.handles.lock().unwrap()[0].kill();
-    run_until(&mut w.app, "the login tab of bob@h", |app| relogin(app, a).is_some());
+    run_until(&mut w.app, "the login tab of bob@h", |app| {
+        relogin(app, a).is_some()
+    });
     assert_eq!(link_state(&w.app, a), Some(LinkState::LoginNeeded));
     let tab = relogin(&w.app, a).unwrap();
     assert_eq!(tab.title(), "SSH login: bob@h");
@@ -870,11 +920,21 @@ fn login_needed_opens_the_login_tab_of_its_place_once() {
     let opened = w.app.tf("rleave.login_opened", &[("target", &"bob@h")]);
     assert!(notices(&w.app).contains(&opened), "{}", notices(&w.app));
     // Asked again in the same cycle: no second tab.
-    lifecycle::apply(&mut w.app, a, RemoteEvent::StateChanged(LinkState::LoginNeeded));
-    let logins = (w.app.terminal.tabs.iter()).filter(|t| t.login_of == Some(a)).count();
+    lifecycle::apply(
+        &mut w.app,
+        a,
+        RemoteEvent::StateChanged(LinkState::LoginNeeded),
+    );
+    let logins = (w.app.terminal.tabs.iter())
+        .filter(|t| t.login_of == Some(a))
+        .count();
     assert_eq!(logins, 1);
     // The master answers again: the login goes out of view, kept by the place.
-    lifecycle::apply(&mut w.app, a, RemoteEvent::StateChanged(LinkState::Reconnecting { n: 2 }));
+    lifecycle::apply(
+        &mut w.app,
+        a,
+        RemoteEvent::StateChanged(LinkState::Reconnecting { n: 2 }),
+    );
     assert!(relogin(&w.app, a).is_none());
     let pid = login_pid(&w.app, a);
     assert!(alive(pid), "the place keeps its login running");
@@ -882,7 +942,10 @@ fn login_needed_opens_the_login_tab_of_its_place_once() {
     let reconnected = w.app.tf("rlife.reconnected", &[("target", &"bob@h")]);
     let said = notices(&w.app);
     assert!(said.contains(&reconnected), "{said}");
-    assert!(!said.contains(&opened), "the place's older notices go: {said}");
+    assert!(
+        !said.contains(&opened),
+        "the place's older notices go: {said}"
+    );
 }
 
 /// m3: a place's login needed while a connect to another host runs is queued (no second tab
@@ -899,8 +962,13 @@ fn reopen_login_queued_behind_connect() {
     });
     w.app.notices.clear();
     w.fake.handles.lock().unwrap()[0].kill();
-    run_until(&mut w.app, "the queued login", |app| app.remote_ui.pending_login.contains(&a));
-    assert!(relogin(&w.app, a).is_none(), "no login takes the keys from the connect");
+    run_until(&mut w.app, "the queued login", |app| {
+        app.remote_ui.pending_login.contains(&a)
+    });
+    assert!(
+        relogin(&w.app, a).is_none(),
+        "no login takes the keys from the connect"
+    );
     let needed = w.app.tf("rlife.login_needed", &[("target", &"bob@h")]);
     assert!(notices(&w.app).contains(&needed), "{}", notices(&w.app));
     w.app.handle_key(key(KeyCode::Esc));
@@ -928,7 +996,10 @@ fn a_dropped_place_is_filled_by_the_next_connect_of_its_target() {
     w.fake.handles.lock().unwrap()[0].kill();
     run_until(&mut w.app, "bob@h's login", |app| relogin(app, a).is_some());
     crate::commands::remote::slash(&mut w.app, "bob@h").unwrap();
-    assert!(w.app.remote_ui.connect.is_some(), "the dropped place does not block its target");
+    assert!(
+        w.app.remote_ui.connect.is_some(),
+        "the dropped place does not block its target"
+    );
     run_until(&mut w.app, "the picker", |app| app.folder_picker.is_some());
     pick(&mut w.app, "/home/bob/proj");
     run_until(&mut w.app, "the same place connected again", |app| {
@@ -938,7 +1009,9 @@ fn a_dropped_place_is_filled_by_the_next_connect_of_its_target() {
     assert_eq!(ids, vec![a], "one place on bob@h");
     assert_eq!(w.app.explorer.sections.len(), 1);
     assert!(relogin(&w.app, a).is_none(), "the old login tab went");
-    let mains = (w.app.terminal.tabs.iter()).filter(|t| t.role() == TermRole::SshMain(a)).count();
+    let mains = (w.app.terminal.tabs.iter())
+        .filter(|t| t.role() == TermRole::SshMain(a))
+        .count();
     assert_eq!(mains, 1, "one SSH tab");
     assert!(w.app.terminal.tabs[main_tab(&w.app, a)].running());
     crate::remote::wait_closed(&mut w.app);
@@ -1017,7 +1090,9 @@ fn enter_on_an_ended_login_tab_opens_the_place_login_again() {
     let a = connect_place(&mut w, "bob@h");
     supervise(&mut w.app, a, Hold { first: true });
     w.fake.handles.lock().unwrap()[0].kill();
-    run_until(&mut w.app, "the login tab of bob@h", |app| relogin(app, a).is_some());
+    run_until(&mut w.app, "the login tab of bob@h", |app| {
+        relogin(app, a).is_some()
+    });
     let old = relogin(&w.app, a).unwrap().pid().expect("a pid");
     relogin(&w.app, a).unwrap().hang_up();
     run_until(&mut w.app, "the login to end", |app| {
@@ -1041,7 +1116,16 @@ fn enter_on_an_ended_login_tab_opens_the_place_login_again() {
     assert_eq!(tab.title(), "SSH login: bob@h");
     let pid = tab.pid().expect("a pid");
     assert_ne!(pid, old);
-    assert!(cmdline(pid).contains("sleep 31"), "the place's login: {}", cmdline(pid));
+    // The login was forked a moment ago: until its exec is done, /proc shows no command line.
+    let end = Instant::now() + Duration::from_secs(10);
+    while !cmdline(pid).contains("sleep 31") && alive(pid) && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        cmdline(pid).contains("sleep 31"),
+        "the place's login: {}",
+        cmdline(pid)
+    );
 }
 
 /// D205: an ended login tab of a place whose link waits for no login (it came back by itself,
@@ -1069,9 +1153,15 @@ fn enter_on_an_ended_login_tab_of_a_place_not_waiting_only_closes_it() {
     assert!(
         relogin(&w.app, a).is_none(),
         "no login opens for a connected place: {:?}",
-        (w.app.terminal.tabs.iter()).map(|t| t.title()).collect::<Vec<_>>()
+        (w.app.terminal.tabs.iter())
+            .map(|t| t.title())
+            .collect::<Vec<_>>()
     );
-    assert_eq!(w.app.terminal.tabs.len(), before - 1, "the ended tab is closed");
+    assert_eq!(
+        w.app.terminal.tabs.len(),
+        before - 1,
+        "the ended tab is closed"
+    );
     assert_eq!(link_state(&w.app, a), Some(LinkState::Connected));
 }
 
@@ -1103,8 +1193,14 @@ fn window_close_on_a_hung_link_lets_go_of_watches_and_git_off_the_ui_thread() {
     let watch_left = app.places.ssh(fx.place).is_some_and(|s| s.watch.is_some());
     let git_left = crate::git::place_bound(&app, fx.place);
     fx.handle.heal();
-    assert!(!watch_left, "the place's watches went with its helper, on the worker");
-    assert!(!git_left, "the place's git went with its helper, on the worker");
+    assert!(
+        !watch_left,
+        "the place's watches went with its helper, on the worker"
+    );
+    assert!(
+        !git_left,
+        "the place's git went with its helper, on the worker"
+    );
     assert!(
         took < crate::remote::CLOSE_WAIT * 2,
         "the close held the UI thread for {took:?}"
@@ -1152,7 +1248,10 @@ fn closing_a_place_ends_its_ai_sessions_picker_and_pending_add_only() {
         } else {
             (other, fx.place)
         };
-        app.folder_picker = Some((picker(), crate::folder_picker::PickFor::AddFolder(picked_on)));
+        app.folder_picker = Some((
+            picker(),
+            crate::folder_picker::PickFor::AddFolder(picked_on),
+        ));
         app.ai.pending_add = Some(pending(added_on));
         lifecycle::disconnect_place(&mut app, fx.place);
         let left: Vec<PlaceId> = (app.ai.sessions.iter()).map(|s| s.tab.place()).collect();
@@ -1235,7 +1334,10 @@ fn a_hung_master_and_supervisor_do_not_hold_the_close() {
     crate::remote::shutdown(&mut w.app);
     let quit = started.elapsed();
     release.store(true, Ordering::Relaxed);
-    assert!(close < Duration::from_millis(500), "the close took {close:?}");
+    assert!(
+        close < Duration::from_millis(500),
+        "the close took {close:?}"
+    );
     assert!(
         quit <= crate::remote::CLOSE_WAIT * 5,
         "the window's close took {quit:?}"
@@ -1256,10 +1358,18 @@ fn save_all_closes_the_place_once_its_save_lands() {
     answer(&mut app, 0);
     assert!(crate::place_jobs::pending(&app) > 0, "the save is out");
     assert_eq!(app.remote_ui.leaving, Some(Leave::Place(fx.place)));
-    assert!(app.places.ssh(fx.place).is_some(), "the place waits for its save");
+    assert!(
+        app.places.ssh(fx.place).is_some(),
+        "the place waits for its save"
+    );
     fx.handle.heal();
-    settle(&mut app, "the close after the save", |a| a.places.ssh(fx.place).is_none());
-    assert_eq!(fs::read_to_string(fx.server.join("a.txt")).unwrap(), "a\nx\n");
+    settle(&mut app, "the close after the save", |a| {
+        a.places.ssh(fx.place).is_none()
+    });
+    assert_eq!(
+        fs::read_to_string(fx.server.join("a.txt")).unwrap(),
+        "a\nx\n"
+    );
     let closed = app.tf("rleave.closed", &[("target", &TARGET)]);
     assert!(notices(&app).contains(&closed), "{}", notices(&app));
 }
@@ -1280,7 +1390,10 @@ fn closing_a_place_ends_a_connect_to_its_target() {
     });
     lifecycle::close_place_asking(&mut w.app, a);
     assert!(w.app.places.ssh(a).is_none());
-    assert!(w.app.remote_ui.connect.is_none(), "the connect to bob@h ended");
+    assert!(
+        w.app.remote_ui.connect.is_none(),
+        "the connect to bob@h ended"
+    );
     assert!(w.app.remote_ui.handover.is_none());
     let fake = Arc::clone(&w.fake);
     run_until(&mut w.app, "the connect's worker to stop", |_| {
@@ -1303,11 +1416,19 @@ fn retry_on_a_closed_link_connects_again_into_the_same_place() {
     assert!(w.app.remote_ui.connect.is_some(), "{}", notices(&w.app));
     let again = w.app.tf("rleave.connecting_again", &[("target", &"bob@h")]);
     assert_eq!(notices(&w.app), again);
-    run_until(&mut w.app, "the picker", |app| app.folder_picker.is_some());
-    pick(&mut w.app, "/home/bob/proj");
+    // The connect carries the place's own folders (S11): it opens them, no picker asks again.
     run_until(&mut w.app, "the same place connected again", |app| {
+        assert!(
+            app.folder_picker.is_none(),
+            "the place's folder is asked again"
+        );
         app.remote_ui.handover.is_none() && link_state(app, a) == Some(LinkState::Connected)
     });
     let ids: Vec<PlaceId> = w.app.places.all().iter().map(|s| s.id()).collect();
     assert_eq!(ids, vec![a], "one place on bob@h");
+    assert_eq!(
+        w.app.places.ssh(a).unwrap().ws.paths(),
+        vec![PathBuf::from("/home/bob/proj")],
+        "the place keeps its folder"
+    );
 }
