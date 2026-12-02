@@ -246,6 +246,12 @@ impl MonitorLoop {
         }
     }
 
+    /// MON-6 identifiers of `repo`'s run as the scan uses them (the board set by
+    /// [`MonitorLoop::set_board`]).
+    pub fn identifiers(&self, repo: &Path) -> Vec<String> {
+        mon6_identifiers(repo, lock(&self.shared.view).board.as_ref())
+    }
+
     /// The claude session id of the leader tab (its transcript is collected).
     pub fn set_leader(&self, session: Option<String>) {
         lock(&self.shared.view).leader = session;
@@ -591,24 +597,28 @@ impl Ctx {
         }
     }
 
-    /// MON-6 identifiers of the watched run (code-chosen): the repo folder name and the Files
-    /// paths of the board's rows.
+    /// MON-6 identifiers of the watched run: [`mon6_identifiers`] on the leader view's board.
     fn identifiers(&self) -> Vec<String> {
-        let mut ids: Vec<String> = Vec::new();
-        if let Some(name) = self.repo.file_name().and_then(|n| n.to_str()) {
-            ids.push(name.to_owned());
-        }
-        if let Some(b) = &lock(&self.shared.view).board {
-            for r in &b.rows {
-                for f in &r.files {
-                    if !f.is_empty() && !ids.contains(f) {
-                        ids.push(f.clone());
-                    }
-                }
+        mon6_identifiers(&self.repo, lock(&self.shared.view).board.as_ref())
+    }
+}
+
+/// MON-6 identifiers of a watched run (code-chosen): the repo folder name and the Files paths
+/// of `board`'s rows (the leader view's board), each once. The one definition the scan's
+/// validation and the Monitor view's approve-time check share, so they cannot drift apart.
+pub fn mon6_identifiers(repo: &Path, board: Option<&Board>) -> Vec<String> {
+    let mut ids: Vec<String> = Vec::new();
+    if let Some(name) = repo.file_name().and_then(|n| n.to_str()) {
+        ids.push(name.to_owned());
+    }
+    for r in board.iter().flat_map(|b| &b.rows) {
+        for f in &r.files {
+            if !f.is_empty() && !ids.contains(f) {
+                ids.push(f.clone());
             }
         }
-        ids
     }
+    ids
 }
 
 /// One `MonRun::tick` with this runtime's inputs, the store handle held by the caller.

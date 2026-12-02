@@ -223,6 +223,7 @@ fn monitor_tab_items_list_findings_then_proposals_with_the_waiting_ones_first() 
         .map(|i| match i {
             Item::Finding(r) => r.finding.id.as_str(),
             Item::Proposal(r) => r.proposal.id.as_str(),
+            Item::Override(_) | Item::Dropped(_) => "",
         })
         .collect();
     assert_eq!(&ids[..7], ["F-1", "F-2", "F-3", "F-4", "F-5", "F-6", "F-7"]);

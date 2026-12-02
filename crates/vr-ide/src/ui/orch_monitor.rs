@@ -1,6 +1,7 @@
-//! The Monitor view of the AI panel (P3 M8, AC-M8): the state header, the findings and the
-//! proposals as one list, and a detail pane per item. State, data and keys live in
-//! `ai::monitor_tab`; this file only draws.
+//! The Monitor view of the AI panel (P3 M8/M9, AC-M8, AC-M12): the state header, the findings,
+//! the proposals and the user-level overrides as one list, and a detail pane per item. State,
+//! data, keys and the confirm dialog live in `ai::monitor_tab`; this file only draws (the footer
+//! names the action keys only where they can act).
 //!
 //! Every text drawn here is written by the monitor model, by agents or by hand (a finding's
 //! quote is a digest line, a rationale is model prose): it is data (SEC-M3) and goes through
@@ -12,11 +13,12 @@ use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::Span;
 
-use crate::ai::monitor_tab::{self, FindingState, Item, MonitorTab};
+use crate::ai::monitor_tab::{self, FindingState, Item, JobKind, MonitorTab};
 use crate::app::App;
 use crate::orch::mon_model::{
     FindingClass, FindingRecord, MrPhase, Proposal, ProposalKind, ProposalRecord, ProposalState,
 };
+use crate::orch::mon_override::{Dropped, Entry};
 use crate::orch::mon_store::MonitorFile;
 use crate::orch::mon_validate::{DiffKind, DiffLine, is_safety_line};
 use crate::theme::Theme;
@@ -446,6 +448,43 @@ fn proposal_lines(app: &App, file: &MonitorFile, r: &ProposalRecord) -> Vec<DLin
     out
 }
 
+fn override_lines(app: &App, e: &Entry) -> Vec<DLine> {
+    let mut out = vec![
+        dl(
+            Look::Title,
+            false,
+            app.tf("orch_monitor.d_override", &[("n", &e.n)]),
+        ),
+        dl(Look::Plain, false, ""),
+    ];
+    text_lines(&mut out, Look::Plain, e.text.trim_end());
+    out
+}
+
+fn dropped_lines(app: &App, d: &Dropped) -> Vec<DLine> {
+    vec![
+        dl(Look::Title, false, app.t("orch_monitor.d_dropped")),
+        dl(
+            Look::Plain,
+            true,
+            app.tf("orch_monitor.o_why", &[("reason", &d.reason.text())]),
+        ),
+        dl(Look::Plain, false, ""),
+        dl(Look::Dim, true, d.heading.clone()),
+    ]
+}
+
+/// The list text of an override: its `Target:` line, else its heading.
+fn override_rest(e: &Entry) -> String {
+    let line = e
+        .text
+        .lines()
+        .find(|l| l.starts_with("Target: "))
+        .or_else(|| e.text.lines().next())
+        .unwrap_or_default();
+    row_text(line)
+}
+
 fn style_of(look: Look, theme: &Theme) -> Style {
     match look {
         Look::Title => theme.text.add_modifier(Modifier::BOLD),
@@ -571,14 +610,39 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) {
             );
             y += 1;
         }
+        // The check or landing that runs now, and an overrides file that could not be read.
+        let busy = watch.busy().map(|(id, kind)| {
+            let id = sanitize(id);
+            match kind {
+                JobKind::Check => app.tf("orch_monitor.busy_check", &[("id", &id)]),
+                JobKind::Switch => app.tf("orch_monitor.busy_switch", &[("id", &id)]),
+                JobKind::Apply => app.tf("orch_monitor.busy_apply", &[("id", &id)]),
+            }
+        });
+        let unread = watch.overrides_error().map(|e| {
+            app.tf(
+                "orch_monitor.override_unreadable",
+                &[("error", &sanitize(e))],
+            )
+        });
+        for line in [busy, unread].into_iter().flatten() {
+            if y > last {
+                break;
+            }
+            put(
+                buf,
+                area.x + 1,
+                y,
+                &truncate(&line, w.saturating_sub(2)),
+                w,
+                theme.warning,
+            );
+            y += 1;
+        }
     }
 
-    // Footer: the keys.
-    let hint = if tab.detail {
-        app.t("orch_monitor.hint_detail")
-    } else {
-        app.t("orch_monitor.hint")
-    };
+    // Footer: the keys (the action keys only where they can act).
+    let hint = monitor_tab::hint(app, tab.detail);
     if last > y {
         put(
             buf,
@@ -608,7 +672,7 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) {
         );
         return;
     }
-    let items = monitor_tab::items(file);
+    let items = monitor_tab::rows(watch);
     if items.is_empty() {
         put(
             buf,
@@ -646,21 +710,33 @@ fn draw_list(
     theme: &Theme,
 ) {
     let w = usize::from(area.width);
-    let findings = items
+    // The id column fits the longest id (entry numbers grow, OVR-10 and on), within bounds.
+    let id_w = items
         .iter()
-        .filter(|i| matches!(i, Item::Finding(_)))
-        .count();
-    let proposals = items.len() - findings;
+        .map(|it| item_id(it).chars().count())
+        .max()
+        .unwrap_or(0)
+        .clamp(ID_MIN, ID_MAX);
+    // A heading opens each section: findings, proposals, overrides (kept and left out).
+    let section = |i: &Item<'_>| match i {
+        Item::Finding(_) => 0,
+        Item::Proposal(_) => 1,
+        Item::Override(_) | Item::Dropped(_) => 2,
+    };
     let mut rows: Vec<Row<'_>> = Vec::new();
-    if findings > 0 {
-        let title = app.t("orch_monitor.sec_findings");
-        rows.push(Row::Head(format!("{title} ({findings})")));
-    }
     let mut sel_row = 0;
+    let mut open = None;
     for (i, it) in items.iter().enumerate() {
-        if i == findings && proposals > 0 {
-            let title = app.t("orch_monitor.sec_proposals");
-            rows.push(Row::Head(format!("{title} ({proposals})")));
+        let s = section(it);
+        if open != Some(s) {
+            open = Some(s);
+            let n = items.iter().filter(|x| section(x) == s).count();
+            let title = match s {
+                0 => app.t("orch_monitor.sec_findings"),
+                1 => app.t("orch_monitor.sec_proposals"),
+                _ => app.t("orch_monitor.sec_overrides"),
+            };
+            rows.push(Row::Head(format!("{title} ({n})")));
         }
         if i == selected {
             sel_row = rows.len();
@@ -693,13 +769,29 @@ fn draw_list(
             }
             Row::Item(i, it) => {
                 let on = *i == selected;
-                draw_item(buf, area, y, app, it, on, theme);
+                draw_item(buf, area, y, app, it, on, id_w, theme);
             }
         }
     }
 }
 
-/// One list row: a margin, the id, the state, then the kind and what it is about.
+/// Narrowest and widest id column of the list.
+const ID_MIN: usize = 5;
+const ID_MAX: usize = 16;
+
+/// A row's id as the list shows it.
+fn item_id(it: &Item<'_>) -> String {
+    match it {
+        Item::Finding(f) => sanitize(&f.finding.id),
+        Item::Proposal(p) => sanitize(&p.proposal.id),
+        Item::Override(e) => format!("OVR-{}", e.n),
+        Item::Dropped(_) => "—".to_string(),
+    }
+}
+
+/// One list row: a margin, the id (in a column `id_w` wide), the state, then the kind and
+/// what it is about.
+#[allow(clippy::too_many_arguments)]
 fn draw_item(
     buf: &mut Buffer,
     area: Rect,
@@ -707,6 +799,7 @@ fn draw_item(
     app: &App,
     it: &Item<'_>,
     on: bool,
+    id_w: usize,
     theme: &Theme,
 ) {
     let w = usize::from(area.width);
@@ -718,7 +811,7 @@ fn draw_item(
         Item::Finding(f) => {
             let s = monitor_tab::finding_state(f);
             (
-                sanitize(&f.finding.id),
+                item_id(it),
                 finding_state(app, s).to_string(),
                 finding_style(s, theme),
                 format!(
@@ -748,14 +841,29 @@ fn draw_item(
                 }
             }
             (
-                sanitize(&p.proposal.id),
+                item_id(it),
                 proposal_state(app, p.state).to_string(),
                 proposal_style(p.state, theme),
                 rest,
             )
         }
+        Item::Override(e) => (
+            item_id(it),
+            app.t("orch_monitor.o_kept").to_string(),
+            theme.ok,
+            override_rest(e),
+        ),
+        Item::Dropped(d) => (
+            item_id(it),
+            app.t("orch_monitor.o_dropped").to_string(),
+            theme.warning,
+            format!(
+                "{} · {}",
+                app.tf("orch_monitor.o_why", &[("reason", &d.reason.text())]),
+                row_text(&d.heading)
+            ),
+        ),
     };
-    const ID_W: usize = 5;
     const STATE_W: usize = 13;
     let mut x = area.x + 1;
     let end = area.x + area.width;
@@ -770,7 +878,7 @@ fn draw_item(
     };
     cell(
         &id,
-        ID_W,
+        id_w,
         pick(theme.text.add_modifier(Modifier::BOLD)),
         &mut x,
     );
@@ -797,6 +905,8 @@ fn draw_detail(
     let lines = match item {
         Item::Finding(f) => finding_lines(app, f),
         Item::Proposal(p) => proposal_lines(app, file, p),
+        Item::Override(e) => override_lines(app, e),
+        Item::Dropped(d) => dropped_lines(app, d),
     };
     // Visual lines: sanitized, then wrapped or cut to the width. The safety band is pinned above
     // the scrolling body so it is on screen at every scroll position.

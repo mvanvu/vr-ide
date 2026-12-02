@@ -58,6 +58,7 @@ fn at(file: &MonitorFile, id: &str) -> usize {
         .position(|i| match i {
             Item::Finding(r) => r.finding.id == id,
             Item::Proposal(r) => r.proposal.id == id,
+            Item::Override(_) | Item::Dropped(_) => false,
         })
         .unwrap()
 }
@@ -626,4 +627,27 @@ fn orch_monitor_header_with_an_unknown_zone_keeps_both_times_at_80x24() {
     assert!(shown.contains("10:04 → 10:34 UTC"), "{shown}");
     let scan_rows: Vec<&str> = shown.lines().filter(|l| l.contains("scan")).collect();
     assert!(scan_rows.iter().all(|l| !l.contains('…')), "{shown}");
+}
+
+/// Entry numbers are never reused, so ids from OVR-10 on must stay whole: the id column fits
+/// the longest id.
+#[test]
+fn orch_monitor_override_ids_stay_whole_from_ovr_10_on() {
+    use crate::orch::mon_override::{Entry, Listing};
+    let mut app = app_with(sample(), "dark");
+    let entry = |n: u32| Entry {
+        n,
+        proposal_hash: format!("{n:064}"),
+        text: format!("## OVR-{n} · 2026-12-02 10:14\n"),
+    };
+    app.ai.mon_watch.set_overrides(Listing {
+        kept: vec![entry(9), entry(10), entry(11)],
+        dropped: Vec::new(),
+    });
+    let last = crate::ai::monitor_tab::rows(&app.ai.mon_watch).len() - 1;
+    app.ai.monitor.as_mut().unwrap().selected = last;
+    let t = text(&screen(&mut app, 120, 40));
+    for id in ["OVR-9 ", "OVR-10 ", "OVR-11 "] {
+        assert!(t.contains(id), "{id:?}:\n{t}");
+    }
 }

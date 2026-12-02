@@ -142,6 +142,20 @@ pub enum DialogAction {
     /// The answer to the open `ask_user` question `id` (P2-17, SEC-O12): it goes to that
     /// question's session only.
     TeamAnswer { id: String },
+    /// The Monitor view's confirm dialog of a checked proposal (M9, AC-M9, SEC-M4): Approve (or
+    /// Create task) / the other destination (text only) / Cancel, Cancel first. It carries what the
+    /// dialog showed; the answer approves only that body, still waiting in the store.
+    MonitorApprove {
+        id: String,
+        hash: String,
+        destination: crate::orch::mon_model::Destination,
+        blobs: std::collections::BTreeMap<String, String>,
+        kind: crate::orch::mon_model::ProposalKind,
+    },
+    /// The optional reason of a Monitor reject (M9): an empty text rejects without one.
+    MonitorReject { id: String },
+    /// Remove / Cancel for override entry `OVR-<n>` (M9, AC-M12), Cancel first.
+    MonitorRemoveOverride { n: u32 },
 }
 
 pub fn answer(app: &mut App, dialog: Dialog, outcome: Outcome) {
@@ -194,6 +208,22 @@ pub fn answer(app: &mut App, dialog: Dialog, outcome: Outcome) {
             } else {
                 super::team::submit_answer(app, &id, &text);
             }
+        }
+        (
+            DialogAction::MonitorApprove {
+                id,
+                hash,
+                destination,
+                blobs,
+                kind,
+            },
+            Outcome::Chosen(b),
+        ) => crate::ai::monitor_tab::answer_confirm(app, &id, &hash, destination, &blobs, kind, b),
+        (DialogAction::MonitorReject { id }, Outcome::Submitted(text)) => {
+            crate::ai::monitor_tab::reject_confirmed(app, &id, &text);
+        }
+        (DialogAction::MonitorRemoveOverride { n }, Outcome::Chosen(0)) => {
+            crate::ai::monitor_tab::remove_confirmed(app, n);
         }
         (DialogAction::GotoLine, Outcome::Submitted(text)) => {
             if let Err(e) = super::nav::goto(app, &text) {

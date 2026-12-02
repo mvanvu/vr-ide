@@ -744,7 +744,7 @@ fn rules_findings(file: &MonitorFile, scan_id: &str) -> Vec<Finding> {
 }
 
 /// The user's reasons for rejected proposals, oldest first.
-fn rejections(file: &MonitorFile) -> Vec<Rejection> {
+pub(crate) fn rejections(file: &MonitorFile) -> Vec<Rejection> {
     file.proposals
         .iter()
         .filter(|p| p.state == ProposalState::Rejected)
