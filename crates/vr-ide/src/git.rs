@@ -1290,14 +1290,24 @@ fn watchable(git: &GitState, p: &Path) -> bool {
 /// Watches `e`'s git dirs (flat) and `refs` (tree) that `git`'s watch set can name. `before`:
 /// the place's folders before they changed (a kept repo looked at again): watches that left
 /// them are taken off and only paths a new folder brought in are asked; a path reachable
-/// before keeps its watch (or its failure, already named).
+/// before through a folder that is still open keeps its watch (or its failure, already
+/// named), one held through a folder that went is watched again through its new folder.
 fn watch_repo(git: &mut GitState, e: &mut RepoEntry, before: Option<&[PathBuf]>) {
+    // Reachable before only through a folder that is still open: a watch held through a
+    // folder that went is named by that folder on the helper, so it is taken off and asked
+    // again through the folder that holds it now.
+    let kept: Vec<PathBuf> = (before.unwrap_or_default().iter())
+        .filter(|b| git.roots.iter().any(|r| &r.path == *b))
+        .cloned()
+        .collect();
+    let was = |p: &Path| kept.iter().any(|r| p.starts_with(r));
+    let stale = |git: &GitState, p: &Path| !watchable(git, p) || (before.is_some() && !was(p));
     let gone_flat: Vec<PathBuf> = (e.flat_watches.iter())
-        .filter(|d| !watchable(git, d))
+        .filter(|d| stale(git, d))
         .cloned()
         .collect();
     let gone_tree: Vec<PathBuf> = (e.tree_watches.iter())
-        .filter(|t| !watchable(git, t))
+        .filter(|t| stale(git, t))
         .cloned()
         .collect();
     if let Some(w) = &mut git.watcher {
@@ -1325,7 +1335,6 @@ fn watch_repo(git: &mut GitState, e: &mut RepoEntry, before: Option<&[PathBuf]>)
         let text = crate::i18n::t(git.lang, "git.parent_not_watched").to_string();
         git.infos.push(text);
     }
-    let was = |p: &Path| before.is_some_and(|b| b.iter().any(|r| p.starts_with(r)));
     let dirs: Vec<PathBuf> = dirs.into_iter().filter(|d| !was(d)).collect();
     let refs = refs.filter(|r| !was(r));
     if dirs.is_empty() && refs.is_none() {

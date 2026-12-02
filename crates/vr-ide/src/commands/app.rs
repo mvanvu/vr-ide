@@ -71,21 +71,25 @@ fn quit(app: &mut App, _: CmdArgs) -> CmdResult {
         "quit.unsaved",
         &[("n", &unsaved.len()), ("files", &unsaved.join(", "))],
     );
+    // USER-13: a question that ends running work (terminals, AI sessions, a cleanup run)
+    // starts on Cancel, so one Enter never saves, quits and stops them.
+    let ends_work = running.is_some();
     if let Some(running) = running {
         message = format!("{running} {message}");
     }
-    app.open_dialog(
-        DialogWidget::Confirm(ConfirmDialog::new(
-            app.t("quit.title"),
-            message,
-            &[
-                app.t("quit.save_all"),
-                app.t("dialog.discard"),
-                app.t("dialog.cancel"),
-            ],
-        )),
-        DialogAction::Quit,
+    let mut dialog = ConfirmDialog::new(
+        app.t("quit.title"),
+        message,
+        &[
+            app.t("quit.save_all"),
+            app.t("dialog.discard"),
+            app.t("dialog.cancel"),
+        ],
     );
+    if ends_work {
+        dialog.selected = 2;
+    }
+    app.open_dialog(DialogWidget::Confirm(dialog), DialogAction::Quit);
     Ok(())
 }
 

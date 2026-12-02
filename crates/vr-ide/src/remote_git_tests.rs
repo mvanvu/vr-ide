@@ -536,6 +536,97 @@ fn remote_git_worktree_git_dirs_follow_the_places_folders() {
     );
 }
 
+/// C-2 (P5-U): a folder replaced by its parent. The place holds a linked worktree and the main
+/// repo's folder, so the worktree's repo watches its git dir inside the main repo's `.git`.
+/// The parent of the main repo's folder then replaces that folder (released on the helper):
+/// the git dir is reachable before and after, but the watch held through the released folder
+/// is taken off and asked again through the parent.
+#[test]
+fn remote_git_watch_held_through_a_replaced_folder_moves_to_its_parent() {
+    let local = Fixture::new();
+    local.commit("l.txt", "l\n", "l1");
+    let srv = Fixture::new();
+    srv.commit("s.txt", "one\n", "s1");
+    // The worktree lies outside the main repo's parent, so it stays a folder of its own.
+    let elsewhere = Fixture::bare_dir("x");
+    let wt = elsewhere.base.join("wt");
+    srv.git(&["worktree", "add", "-b", "wtb", wt.to_str().unwrap()]);
+    let wt_git_dir = srv.dir.join(".git/worktrees/wt");
+    let (mut app, server) = window(Workspace::single(local.dir.clone()));
+    app.git.options = local.options();
+    app.start_git();
+
+    // The place's own file system, so the test sees every path it names on the helper.
+    let id = app.places.reserve_id();
+    let fs = Arc::new(RemoteFs::new(server.remote.clone()));
+    let located: Arc<std::sync::Mutex<Vec<PathBuf>>> = Arc::default();
+    let seen = located.clone();
+    fs.set_locate_hook(move |p| seen.lock().unwrap().push(p.to_path_buf()));
+    fs.open_root(&wt).expect("the helper opens the worktree");
+    let place_fs = PlaceFs::remote(id, fs.clone()).expect("a server file system");
+    let info = server.remote.info().clone();
+    let state = SshState::Live(Box::new(Live {
+        remote: server.remote.clone(),
+        fs: place_fs,
+        server: None,
+        link: None,
+        life: None,
+    }));
+    let mut ws = SshWorkspace::new(id, "bob@devbox", info.host, info.install_id, state);
+    ws.ws.add_checked(wt.clone()).unwrap();
+    let runs = Arc::new(AtomicUsize::new(0));
+    ws.git.test_exec = Some(Arc::new(server_exec(&server, &runs)));
+    let id = app.places.insert(ws).expect("a reserved id");
+    let wt_at = At::new(id, wt.clone());
+    wait(&mut app, "the worktree's branch", |a| {
+        crate::git::branch_at(a, &wt_at).as_deref() == Some("wtb")
+    });
+
+    // The main repo's folder joins the place: the worktree's git dir is watched through it.
+    fs.open_root(&srv.dir)
+        .expect("the helper opens the main repo");
+    (app.places.ssh_mut(id).unwrap().ws)
+        .add_checked(srv.dir.clone())
+        .unwrap();
+    wait(&mut app, "the worktree's git dir watched", |a| {
+        place_git(a, id).watched_git_paths().contains(&wt_git_dir)
+    });
+
+    // Its parent replaces it, and the main repo's folder is released on the helper.
+    fs.open_root(&srv.base)
+        .expect("the helper opens the parent");
+    located.lock().unwrap().clear();
+    (app.places.ssh_mut(id).unwrap().ws)
+        .replace_nested(srv.base.clone())
+        .unwrap();
+    fs.close_root(&srv.dir);
+    wait(
+        &mut app,
+        "the git dir asked again through the parent",
+        |a| {
+            located.lock().unwrap().contains(&wt_git_dir)
+                && place_git(a, id).watched_git_paths().contains(&wt_git_dir)
+        },
+    );
+    let roots: Vec<PathBuf> = fs.roots().into_iter().map(|r| r.path).collect();
+    assert!(
+        !roots.contains(&srv.dir),
+        "the replaced folder is released: {roots:?}"
+    );
+    let watched = place_git(&app, id).watched_git_paths();
+    assert_eq!(
+        watched.iter().filter(|p| **p == wt_git_dir).count(),
+        1,
+        "held once: {watched:?}"
+    );
+    let w = warnings(&app);
+    assert!(
+        !w.iter()
+            .any(|t| t.contains("cannot watch") || t.contains("open remote folder")),
+        "no watch warning: {w:?}"
+    );
+}
+
 /// C-3: the parent-repo info is given once per place and repo: a reconnect (a new link, the
 /// place's git made again from nothing) does not give it again.
 #[test]
