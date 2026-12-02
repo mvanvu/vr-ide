@@ -335,7 +335,9 @@ failing, the message names the ways to get the helper: install curl, enable
   place of their object; local-only ones refuse while an SSH place is active. A source scan
   requires every local file call to be marked as local, and guard tests run every command and
   slash command in a window with a local folder and servers (with decoys of the same path in the
-  other place) and check that nothing leaked either way. The earlier process-wide "fence" no
+  other place) and check that nothing leaked either way. The source scan, the mismatch trap
+  (which stops a path handed to the wrong place) and the sweep run in tests only; in the running
+  app the typed place APIs are what stop a wrong path. The earlier process-wide "fence" no
   longer exists.
 - **Refuses elevated starts.** The helper never runs with raised privileges (real and effective
   ids must match). It refuses to run as root (uid 0) unless vr-ide started it after your explicit

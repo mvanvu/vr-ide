@@ -8,7 +8,7 @@ monitor is vr-ide's own and is not part of the plugin.
 
 Contents: [Start the team](#start-the-team) · [Accounts](#accounts) ·
 [Getting the plugin](#getting-the-plugin) · [Where the files live](#where-the-files-live) ·
-[Offline](#offline) · [Remote windows](#remote-windows) ·
+[Offline](#offline) · [SSH places](#ssh-places) ·
 [Project state folder](#project-state-folder) · [Native orchestration](#native-orchestration) ·
 [Security](#security) · [How rule changes flow](#how-rule-changes-flow) ·
 [An installed copy of the plugin](#an-installed-copy-of-the-plugin) · [Later phases](#later-phases)
@@ -144,11 +144,14 @@ A missing network never blocks a session while the clone matches the settings (a
 - The snapshots and the clone are on disk, so once one clone has succeeded every later start works
   offline.
 
-## Remote windows
+## SSH places
 
-The team runs only in local windows. In a remote window `AI: Start Team`, `/team`, `Team: Show Board`
-and `Team: Show Agent` are refused with a notice, like the other local-only AI commands. The
-orchestrator never starts for a remote folder, and a window that becomes remote stops it.
+The team runs only for local folders. While an SSH place is the active place (its file, terminal
+tab, AI session or explorer section), `AI: Start Team`, `/team`, `Team: Show Board` and
+`Team: Show Agent` are refused with a notice, like the other local-only AI commands. The local
+place and the local team are unaffected: a window that connects to a server stays a local window,
+so a team that runs for its local folders keeps running. The orchestrator never starts for a
+server folder.
 
 **SSH sessions have no plugin.** The snapshot is a path on this computer, so a session in a remote
 (SSH) window never gets `--plugin-dir`, and no download or check of the plugin is made for it.
@@ -313,7 +316,7 @@ is the one that loads.
   naming the file and the `claude plugin uninstall` command that removes the installed copy.
 - Without a snapshot (see [Offline](#offline)) nothing is turned off: your installed copy is then
   left as it is.
-- Workers load no installed plugin at all, and sessions in remote windows are never scanned.
+- Workers load no installed plugin at all, and sessions of an SSH place are never scanned.
 
 ## Later phases
 
