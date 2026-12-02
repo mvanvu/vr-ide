@@ -104,15 +104,32 @@ fn wrap(s: &str, w: usize) -> Vec<String> {
     out
 }
 
-/// `HH:MM` of a unix time in the zone vr-ide runs in (`UTC` after it when the zone is unknown).
-fn clock(at: i64) -> String {
-    let zone = crate::ai::limits::Zone::local();
-    let hm = (at + zone.offset(at)).rem_euclid(86_400);
-    let mut s = format!("{:02}:{:02}", hm / 3600, hm % 3600 / 60);
-    if !zone.known {
-        s.push_str(" UTC");
+/// The zone the times are shown in; under test a flag makes it unknown.
+fn zone() -> &'static crate::ai::limits::Zone {
+    #[cfg(test)]
+    if tests_unknown_zone::get() {
+        static UNKNOWN: std::sync::OnceLock<crate::ai::limits::Zone> = std::sync::OnceLock::new();
+        return UNKNOWN.get_or_init(crate::ai::limits::Zone::unknown);
     }
-    s
+    crate::ai::limits::Zone::local()
+}
+
+#[cfg(test)]
+pub(crate) mod tests_unknown_zone {
+    use std::cell::Cell;
+    thread_local!(static UNKNOWN: Cell<bool> = const { Cell::new(false) });
+    pub fn get() -> bool {
+        UNKNOWN.with(|u| u.get())
+    }
+    pub fn set(v: bool) {
+        UNKNOWN.with(|u| u.set(v));
+    }
+}
+
+/// `HH:MM` of a unix time in the zone vr-ide runs in.
+fn clock(at: i64) -> String {
+    let hm = (at + zone().offset(at)).rem_euclid(86_400);
+    format!("{:02}:{:02}", hm / 3600, hm % 3600 / 60)
 }
 
 // ---------------------------------------------------------------- labels and styles
@@ -495,30 +512,40 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme) {
         Some(at) => app.tf("orch_monitor.last_scan", &[("at", &clock(at))]),
         None => app.t("orch_monitor.no_scan").to_string(),
     };
+    // An unknown zone is named once after the times, not after each.
+    let scan = if zone().known || state.last_scan.is_none() {
+        scan
+    } else {
+        format!("{scan} UTC")
+    };
     let mut head = format!(" {title} · {scan}");
     if width_of(&head) > w {
         head = format!(" {title} {scan}");
     }
-    put(
-        buf,
-        area.x,
-        area.y,
-        &truncate(&head, w),
-        w,
-        base.add_modifier(Modifier::BOLD),
-    );
-    let mut y = area.y + 1;
+    let bold = base.add_modifier(Modifier::BOLD);
+    let mut y = area.y;
+    if width_of(&head) > w {
+        // Still too wide: the scan times get their own row, whole.
+        put(buf, area.x, y, &truncate(&format!(" {title}"), w), w, bold);
+        y += 1;
+        put(buf, area.x, y, &truncate(&format!(" {scan}"), w), w, bold);
+    } else {
+        put(buf, area.x, y, &truncate(&head, w), w, bold);
+    }
+    y += 1;
 
     // Counts, and why the view cannot change anything when another vr-ide orchestrates.
     if y <= last {
-        let counts = app.tf(
-            "orch_monitor.counts",
-            &[
-                ("findings", &file.findings.len()),
-                ("proposals", &file.proposals.len()),
-                ("waiting", &monitor_tab::waiting(file)),
-            ],
-        );
+        let n: [(&str, &dyn std::fmt::Display); 3] = [
+            ("findings", &file.findings.len()),
+            ("proposals", &file.proposals.len()),
+            ("waiting", &monitor_tab::waiting(file)),
+        ];
+        let mut counts = app.tf("orch_monitor.counts", &n);
+        // The short form leads with the waiting number, so a narrow panel never hides it.
+        if width_of(&counts) > w.saturating_sub(2) {
+            counts = app.tf("orch_monitor.counts_short", &n);
+        }
         put(
             buf,
             area.x + 1,

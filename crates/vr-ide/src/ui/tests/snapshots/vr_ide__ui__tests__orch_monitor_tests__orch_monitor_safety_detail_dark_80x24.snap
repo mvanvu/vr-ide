@@ -4,7 +4,7 @@ expression: t.backend()
 ---
 " /home/user/DEV/vr-ide                          │ AI                            "
 " vr-ide v0.1.0                                  │ Monitor on scan 10:04 → 10:34 "
-" Thứ tư 01/01/2025  ÂL 2/12/2024                │ 7 findings · 7 proposals (1 … "
+" Thứ tư 01/01/2025  ÂL 2/12/2024                │ 1 waiting · 7P · 7F           "
 "  + AI session   ctrl+f12                       │ This edit removes or changes  "
 " CPU                                          — │ a safety rule                 "
 " RAM ░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░ —    — │ Proposal P-1 · waiting · text "

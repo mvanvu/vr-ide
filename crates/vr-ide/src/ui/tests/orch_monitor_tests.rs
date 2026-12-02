@@ -602,3 +602,28 @@ fn orch_monitor_the_safety_band_stays_on_screen_at_every_scroll_position() {
         "the body still reaches its end: {shown}"
     );
 }
+
+#[test]
+fn orch_monitor_counts_keep_the_waiting_number_at_80x24() {
+    let mut app = app_with(sample(), "dark");
+    let shown = text(&screen(&mut app, 80, 24));
+    assert!(shown.contains("1 waiting"), "{shown}");
+    assert!(!shown.contains("proposals (1 …"), "{shown}");
+    // Wide panel: the long form is kept.
+    let wide = text(&screen(&mut app, 240, 40));
+    assert!(
+        wide.contains("7 findings · 7 proposals (1 waiting)"),
+        "{wide}"
+    );
+}
+
+#[test]
+fn orch_monitor_header_with_an_unknown_zone_keeps_both_times_at_80x24() {
+    super::super::orch_monitor::tests_unknown_zone::set(true);
+    let mut app = app_with(sample(), "dark");
+    let shown = text(&screen(&mut app, 80, 24));
+    super::super::orch_monitor::tests_unknown_zone::set(false);
+    assert!(shown.contains("10:04 → 10:34 UTC"), "{shown}");
+    let scan_rows: Vec<&str> = shown.lines().filter(|l| l.contains("scan")).collect();
+    assert!(scan_rows.iter().all(|l| !l.contains('…')), "{shown}");
+}
