@@ -435,10 +435,11 @@ pub fn action_text(lang: Lang, item: &Item) -> String {
 }
 
 /// The short form of an item's action for the progress line: the program's name and its
-/// first words.
+/// first words, or "move aside" for a project folder (its row already shows the path, and a
+/// long path would crowd the freed size out of the title row).
 pub fn short_action(lang: Lang, item: &Item) -> String {
     if cat::owner(item.category) == Some(Owner::Projects) || item.argv.is_empty() {
-        return i18n::tf(lang, "cleanup.move_aside", &[("path", &item.label)]);
+        return i18n::t(lang, "cleanup.move_aside_short").to_string();
     }
     let mut words: Vec<String> = Vec::new();
     for (i, a) in item.argv.iter().enumerate().take(3) {

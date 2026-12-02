@@ -533,6 +533,16 @@ fn cleanup_view_row_texts_follow_d168_and_the_size_unknown_note() {
     assert_eq!(size_text(lang, &stopped[0]), "size unknown");
     assert_eq!(size_text(Lang::Vi, &stopped[0]), "chưa rõ dung lượng");
     assert_eq!(short_action(lang, &dangling[0]), "docker image prune");
+    let p = projects_fake();
+    let Row::Items(targets) = &p.listings[0].row else {
+        unreachable!()
+    };
+    assert_eq!(short_action(lang, &targets[0]), "move aside");
+    assert_eq!(short_action(Lang::Vi, &targets[0]), "dời sang bên");
+    assert_eq!(
+        action_text(lang, &targets[0]),
+        "move aside, then remove /home/user/DEV/api/target"
+    );
     // D218: the age column reads hours under two days, then days; none when unknown.
     let mut aged = stopped[0].clone();
     assert_eq!(
@@ -1294,6 +1304,106 @@ fn cleanup_view_snapshots_the_running_progress() {
             insta::assert_snapshot!(format!("cleanup_view_running_{w}x{h}"), t.backend());
         }
     }
+}
+
+/// Puts the view in a run over `keys`: the first removed, the second running, the rest
+/// waiting.
+fn mid_run(app: &mut App, keys: &[&str], flow: Flow) {
+    let v = app.cleanup_ui.view.as_mut().unwrap();
+    let run: Vec<(usize, usize)> = keys
+        .iter()
+        .map(|k| {
+            let n = v.entries().position(|e| e.item.key == *k).unwrap();
+            v.position(n).unwrap()
+        })
+        .collect();
+    for (i, &(g, e)) in run.iter().enumerate() {
+        let entry = &mut v.groups[g].entries[e];
+        entry.checked = i > 0;
+        entry.mark = Some(match i {
+            0 => Mark::Ended(Outcome::Done),
+            1 => Mark::Running,
+            _ => Mark::Waiting,
+        });
+    }
+    v.run = run;
+    v.phase = Phase::Running;
+    v.flow = flow;
+}
+
+/// The title row of an 80-column screen.
+fn title_row(app: &mut App) -> String {
+    text(app, 80, 24).lines().nth(1).unwrap().to_string()
+}
+
+/// AC-C1' at 80x24 in both languages: with a project folder running while throttled, the
+/// count, the freed size and the throttle reason all stay on the title row; the running
+/// item's action is what gives way. A project folder's action is the short "move aside" (its
+/// row shows the path), and an action cut to fit carries one "…", not two.
+#[test]
+fn cleanup_view_80x24_progress_keeps_the_freed_size_and_the_throttle_reason() {
+    const RUN: [&str; 2] = ["dangling", "2049:77:/home/user/DEV/api/target"];
+    let cases = [
+        (
+            Lang::En,
+            "2/2 · freed so far up to 4.0 GiB · throttled: system busy",
+            "2/2 move aside… · freed so far up to 4.0 GiB",
+        ),
+        (
+            Lang::Vi,
+            "2/2 · đã giải phóng tối đa 4.0 GiB · đang giảm tốc: máy bận",
+            "2/2 dời sang bên… · đã giải phóng tối đa 4.0 GiB",
+        ),
+    ];
+    for (lang, throttled, running) in cases {
+        let mut app = shown_view("dark");
+        app.settings.language = lang;
+        mid_run(&mut app, &RUN, Flow::Slowed);
+        let row = title_row(&mut app);
+        assert!(row.contains(throttled), "{lang:?} throttled:\n{row}");
+        app.cleanup_ui.view.as_mut().unwrap().flow = Flow::Running;
+        let row = title_row(&mut app);
+        assert!(row.contains(running), "{lang:?} running:\n{row}");
+        // At 120x40 the throttled line has room for the action too.
+        app.cleanup_ui.view.as_mut().unwrap().flow = Flow::Slowed;
+        let wide = text(&mut app, 120, 40);
+        let move_aside = i18n::t(lang, "cleanup.move_aside_short");
+        let throttle = i18n::t(lang, "cleanup.throttled");
+        assert!(
+            wide.contains(&format!("2/2 {move_aside}… · "))
+                && wide.contains(&format!(" · {throttle}")),
+            "{lang:?} 120x40:\n{wide}"
+        );
+    }
+    // A long action is cut inside itself, the freed size and the reason kept whole.
+    let mut app = shown_view("dark");
+    {
+        let v = app.cleanup_ui.view.as_mut().unwrap();
+        let n = v
+            .entries()
+            .position(|e| e.item.key == "sha256:aa11")
+            .unwrap();
+        let (g, e) = v.position(n).unwrap();
+        v.groups[g].entries[e].item.argv = [
+            "/usr/bin/docker",
+            "image",
+            "registry.example.com/team/backend-service-with-a-long-name:2024",
+        ]
+        .map(OsString::from)
+        .to_vec();
+    }
+    mid_run(&mut app, &["dangling", "sha256:aa11"], Flow::Running);
+    let row = title_row(&mut app);
+    assert!(row.contains("2/2 docker image registry"), "{row}");
+    assert!(row.contains("… · freed so far up to 4.0 GiB "), "{row}");
+    assert!(!row.contains("……"), "one ellipsis:\n{row}");
+    // Paused while you type, the action has too little room left and is left out.
+    app.cleanup_ui.view.as_mut().unwrap().flow = Flow::PausedInput;
+    let row = title_row(&mut app);
+    assert!(
+        row.contains("2/2 · freed so far up to 4.0 GiB · paused while you type"),
+        "{row}"
+    );
 }
 
 /// Nothing found: the empty state.
