@@ -1149,11 +1149,9 @@ fn q_bang_cancelled_leaves_no_discard_behind() {
     key(&mut app, KeyCode::Enter);
     key(&mut app, KeyCode::Enter); // Cancel
     assert!(app.dialog.is_none() && !app.quit);
-    // A later /q still asks about the unsaved file after Quit anyway.
+    // A later /q asks one question covering the terminal and the unsaved file (D199).
     app.run_command("app.palette", crate::commands::CmdArgs::None);
     typ(&mut app, "/q");
-    key(&mut app, KeyCode::Enter);
-    key(&mut app, KeyCode::Left);
     key(&mut app, KeyCode::Enter);
     assert!(!app.quit);
     assert!(matches!(

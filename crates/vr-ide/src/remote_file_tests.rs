@@ -1266,13 +1266,8 @@ fn remote_file_quit_save_all_with_a_slow_save_quits_once_it_lands() {
     append(&mut app, "b\n");
     fx.handle.cut();
     run(&mut app, "app.quit");
-    // The place's `SSH: devbox` server shell runs: Quit asks about it first (Quit anyway),
-    // then Save All.
-    assert!(matches!(
-        app.dialog.as_ref().map(|d| &d.action),
-        Some(DialogAction::QuitTerminals)
-    ));
-    answer(&mut app, Outcome::Chosen(0));
+    // The place's `SSH: devbox` server shell runs: one question covers it and the unsaved
+    // file (D199), so Save All answers it.
     assert!(matches!(
         app.dialog.as_ref().map(|d| &d.action),
         Some(DialogAction::Quit)
@@ -1297,7 +1292,6 @@ fn remote_file_quit_save_all_quits_after_the_server_save() {
     open(&mut app, &fx.local.join("a.txt"));
     append(&mut app, "b\n");
     run(&mut app, "app.quit");
-    answer(&mut app, Outcome::Chosen(0));
     assert!(matches!(
         app.dialog.as_ref().map(|d| &d.action),
         Some(DialogAction::Quit)
@@ -1322,7 +1316,6 @@ fn remote_file_quit_save_all_with_a_failed_server_save_stays_open() {
     fs::create_dir(fx.remote.join("a.txt")).unwrap();
     run(&mut app, "app.quit");
     answer(&mut app, Outcome::Chosen(0));
-    answer(&mut app, Outcome::Chosen(0));
     assert!(settle(&mut app, 10, |a| crate::place_jobs::pending(a) == 0));
     settle(&mut app, 1, |_| false);
     assert!(!app.quit, "{}", notices(&app));
@@ -1339,7 +1332,6 @@ fn remote_file_quit_save_all_failed_save_says_why_and_never_quits_later() {
     fs::remove_file(fx.remote.join("a.txt")).unwrap();
     fs::create_dir(fx.remote.join("a.txt")).unwrap();
     run(&mut app, "app.quit");
-    answer(&mut app, Outcome::Chosen(0));
     answer(&mut app, Outcome::Chosen(0));
     assert!(settle(&mut app, 10, |a| crate::place_jobs::pending(a) == 0));
     for _ in 0..3 {
@@ -1443,8 +1435,7 @@ fn save_all_on_quit_saves_a_local_tab_after_a_pending_server_save() {
     // The server's write hangs until healed: its save stays pending.
     fx.handle.cut();
     run(&mut app, "app.quit");
-    // The place's `SSH: devbox` server shell runs: Quit asks about it first (Quit anyway).
-    answer(&mut app, Outcome::Chosen(0));
+    // The place's `SSH: devbox` server shell runs: one question covers it and the unsaved files.
     answer(&mut app, Outcome::Chosen(0));
     assert_eq!(fs::read_to_string(&path).unwrap(), "decoy\nloc\n");
     assert!(!app.quit, "the server save is still on its way");
@@ -1495,9 +1486,7 @@ fn same_path_two_places_two_tabs_saves_each_place() {
     app.set_active(l);
     append(&mut app, "loc\n");
     run(&mut app, "app.quit");
-    // The place's `SSH: devbox` server shell runs: Quit asks about it first (Quit anyway).
-    assert_eq!(action(&app).as_deref(), Some("QuitTerminals"));
-    answer(&mut app, Outcome::Chosen(0));
+    // The place's `SSH: devbox` server shell runs: one question covers it and the unsaved files.
     assert_eq!(action(&app).as_deref(), Some("Quit"), "{}", notices(&app));
     answer(&mut app, Outcome::Chosen(0));
     // A server write slower than the job wait answers later (the window then stays open).

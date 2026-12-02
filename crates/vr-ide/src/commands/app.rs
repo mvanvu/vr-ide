@@ -39,24 +39,35 @@ fn quit(app: &mut App, _: CmdArgs) -> CmdResult {
     if !quit_unblocked(app) {
         return Ok(());
     }
-    // The terminals of every place (LOCAL's and each server's) are counted in this question.
-    if !super::terminal::quit_allowed(app) {
-        return Ok(());
-    }
     // Every place's unsaved files, each named in its own place: a server file by its target
     // and its path within that place's folders, never as a path of this machine.
     let unsaved: Vec<String> = (0..app.docs.len())
         .filter(|&i| app.docs[i].is_modified())
         .map(|i| crate::remote::lifecycle::doc_name(app, i, true))
         .collect();
-    if unsaved.is_empty() {
-        app.quit = true;
-        return Ok(());
+    // D199: running terminals and unsaved files are one question, never two in a row.
+    let running = if unsaved.is_empty() {
+        None
+    } else {
+        super::terminal::unconfirmed_running_message(app)
+    };
+    if running.is_none() {
+        // The terminals of every place (LOCAL's and each server's) are counted in this question.
+        if !super::terminal::quit_allowed(app) {
+            return Ok(());
+        }
+        if unsaved.is_empty() {
+            app.quit = true;
+            return Ok(());
+        }
     }
-    let message = app.tf(
+    let mut message = app.tf(
         "quit.unsaved",
         &[("n", &unsaved.len()), ("files", &unsaved.join(", "))],
     );
+    if let Some(running) = running {
+        message = format!("{running} {message}");
+    }
     app.open_dialog(
         DialogWidget::Confirm(ConfirmDialog::new(
             app.t("quit.title"),

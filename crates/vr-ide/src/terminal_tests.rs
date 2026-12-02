@@ -1114,22 +1114,25 @@ fn quit_guard_then_unsaved_files_still_ask() {
     ctrl_backtick(&mut app);
     leave(&mut app);
     key(&mut app, KeyCode::Char('q'), KeyModifiers::CONTROL);
-    key(&mut app, KeyCode::Left, KeyModifiers::NONE);
-    key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
-    // Quit anyway on the terminals leads to the unsaved-files question, not straight out.
+    // D199: one question covers the running terminal and the unsaved file.
     assert!(!app.quit);
-    let d = app.dialog.as_ref().expect("unsaved files dialog");
+    let d = app.dialog.as_ref().expect("one quit dialog");
     assert!(matches!(
         d.action,
         crate::commands::dialog::DialogAction::Quit
     ));
-    // Cancelling it and quitting again asks about the terminals again.
+    let text = format!("{:?}", d.widget);
+    assert!(
+        text.contains("terminal still running") && text.contains("unsaved"),
+        "{text}"
+    );
+    // Cancelling it and quitting again asks the same single question.
     key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
     key(&mut app, KeyCode::Char('q'), KeyModifiers::CONTROL);
-    let d = app.dialog.as_ref().expect("terminal quit guard again");
+    let d = app.dialog.as_ref().expect("quit question again");
     assert!(matches!(
         d.action,
-        crate::commands::dialog::DialogAction::QuitTerminals
+        crate::commands::dialog::DialogAction::Quit
     ));
 }
 
