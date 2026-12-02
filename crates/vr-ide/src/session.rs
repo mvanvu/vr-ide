@@ -1278,7 +1278,8 @@ pub fn snapshot(app: &App) -> Session {
 
 /// Each SSH place as its `[[ssh]]` entry, in the order they were added: its folders (those
 /// found missing on the server too, so the next start looks again) and its section's expanded
-/// folders. A place the recent remote list would refuse (no folder, no valid target) is left out.
+/// folders. A folder the recent remote list would refuse is dropped alone; a place left with no
+/// folder or with no valid target is left out.
 fn ssh_sections(app: &App) -> Vec<SshSection> {
     app.places
         .all()
@@ -1290,6 +1291,10 @@ fn ssh_sections(app: &App) -> Vec<SshSection> {
                     folders.push(m.clone());
                 }
             }
+            // One folder the list would refuse drops that folder only, not its place.
+            folders.retain(|f| {
+                crate::ssh::remote_recent::Entry::new(&s.target, vec![f.clone()]).is_some()
+            });
             let expanded: Vec<PathBuf> = app
                 .explorer
                 .section(s.id())

@@ -1252,6 +1252,17 @@ fn missing_server_folder_shown_missing() {
         session::snapshot(&w.app).ssh[0].folders,
         [PathBuf::from("/home/bob/proj"), gone.clone()]
     );
+    // A folder the list would refuse drops that folder only; the place and the rest stay.
+    w.app
+        .places
+        .ssh_mut(id)
+        .unwrap()
+        .missing
+        .push(PathBuf::from("relative/bad"));
+    assert_eq!(
+        session::snapshot(&w.app).ssh[0].folders,
+        [PathBuf::from("/home/bob/proj"), gone.clone()]
+    );
     crate::commands::terminal::shutdown(&mut w.app);
 
     // Every folder missing: the place still connects, all shown missing, its tab in the home.
@@ -1343,4 +1354,29 @@ fn old_remote_section_migrates() {
     assert_eq!(s.ssh[0].folders, [PathBuf::from("/home/bob/first")]);
     assert!(s.ssh.iter().all(|e| e.expanded.is_empty()), "{:?}", s.ssh);
     assert!(s.remote.is_none());
+}
+
+/// Hostile `[[ssh]]` entries: `..` folders, an option-like target, a repeated target and more
+/// entries than the cap are dropped or capped on read.
+#[test]
+fn qc_s11_hostile_ssh_entries() {
+    let mk = |t: &str, f: &str| SshSection {
+        target: t.into(),
+        folders: vec![PathBuf::from(f)],
+        expanded: vec![],
+    };
+    let mut ssh = vec![mk("bob@h", "/home/../etc"), mk("-oProxyCommand=x", "/p")];
+    ssh.extend((0..50).map(|n| mk(&format!("bob@h{n}"), "/p")));
+    ssh.push(mk("bob@h0", "/dup"));
+    let s = session::sanitize(Session {
+        ssh,
+        ..Default::default()
+    });
+    assert_eq!(s.ssh.len(), session::MAX_SSH);
+    assert!(s.ssh.iter().all(|e| {
+        e.folders
+            .iter()
+            .all(|f| !f.to_string_lossy().contains(".."))
+    }));
+    assert!(s.ssh.iter().all(|e| !e.target.starts_with('-')));
 }
