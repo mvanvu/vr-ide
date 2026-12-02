@@ -649,6 +649,25 @@ pub(crate) fn record(app: &mut App, text: &str, base: PathBuf) {
     }
 }
 
+/// Takes every recent line that runs ssh to `target` out of the list and its file (Forget SSH
+/// target, AC-S7). `false`: the file could not be rewritten (the lines are gone from this
+/// window's list all the same).
+pub(crate) fn forget_target(app: &mut App, target: &ssh::Target) -> bool {
+    app.ssh
+        .recent
+        .retain(|e| !ssh::recent::reaches(e, target));
+    let Some(file) = &app.ssh.recent_file else {
+        return true;
+    };
+    match ssh::recent::remove_target(file, target) {
+        Ok(list) => {
+            app.ssh.recent = list;
+            true
+        }
+        Err(_) => false,
+    }
+}
+
 /// Inherited variables ssh must not get: vr-ide's own (SEC-S15).
 fn withheld_env() -> Vec<OsString> {
     std::env::vars_os()

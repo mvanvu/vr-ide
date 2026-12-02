@@ -106,6 +106,28 @@ pub fn record(path: &Path, entry: &Entry) -> std::io::Result<Vec<Entry>> {
     list.retain(|e| e.text != entry.text);
     list.insert(0, entry.clone());
     list.truncate(MAX);
+    store(path, list)
+}
+
+/// Whether recent line `e` runs ssh to `target` ([`Line::reaches`]).
+pub fn reaches(e: &Entry, target: &super::Target) -> bool {
+    Line::parse(&e.text, None).is_ok_and(|l| l.reaches(target))
+}
+
+/// Takes every line that goes to `target` out of the list at `path` (Forget SSH target, AC-S7)
+/// and returns the new list. The file is rewritten (atomically, as [`record`] does) only when
+/// it held such a line.
+pub fn remove_target(path: &Path, target: &super::Target) -> std::io::Result<Vec<Entry>> {
+    let list = load(path);
+    if !list.iter().any(|e| reaches(e, target)) {
+        return Ok(list);
+    }
+    store(path, list.into_iter().filter(|e| !reaches(e, target)).collect())
+}
+
+/// Writes `list` to `path` (cut to fit [`MAX_BYTES`]) and returns what was written.
+fn store(path: &Path, list: Vec<Entry>) -> std::io::Result<Vec<Entry>> {
+    let mut list = list;
     let mut records: Vec<String> = list.iter().filter_map(Entry::to_record).collect();
     // Long lines could make the file larger than a load accepts: the oldest go first.
     while records.iter().map(|r| r.len() as u64 + 1).sum::<u64>() > MAX_BYTES {

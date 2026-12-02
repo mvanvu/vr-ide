@@ -1,0 +1,558 @@
+//! S15 (D126, spec P4 item 10, AC-S7): Forget SSH target. `remote.forget` and the section menu
+//! of an SSH place remove every vr-ide record of the target (its place and section, its
+//! `[[ssh]]` session entry, its `remote-recent` and `ssh-recent` entries, the recovery copies the
+//! question listed, and the helper on the server over the place's own link after the helper
+//! ended), after one question with Cancel selected; `~/.ssh` and every other place stay as
+//! they were.
+//!
+//! No test runs ssh or touches the real `~/.ssh`: the connect goes through the fake backend of
+//! `remote_connect_tests` (its `uninstall` and `close` are spies), the "home" is a temp folder,
+//! and every program a test starts ends with the test, failing or not ([`Tied`]).
+
+use std::fs;
+use std::ops::{Deref, DerefMut};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use vr_remote::fs::RemoteFs;
+use vr_remote::remote::LinkState;
+use vr_remote::testkit;
+
+use crate::app::{App, Focus};
+use crate::commands::CmdArgs;
+use crate::commands::dialog::DialogAction;
+use crate::commands::terminal as term;
+use crate::places::PlaceId;
+use crate::remote::lifecycle;
+use crate::remote_connect_tests::Script;
+use crate::remote_connect_wiring_tests::{World, pick, run_until, world};
+use crate::ssh::{Target, recent, remote_recent};
+use crate::ui::dialog::{DialogWidget, Outcome};
+
+/// A window of the fake connect backend whose programs end with the test (COST-39).
+struct Tied(World);
+
+impl Drop for Tied {
+    fn drop(&mut self) {
+        crate::remote::shutdown(&mut self.0.app);
+        term::shutdown(&mut self.0.app);
+    }
+}
+
+impl Deref for Tied {
+    type Target = World;
+    fn deref(&self) -> &World {
+        &self.0
+    }
+}
+
+impl DerefMut for Tied {
+    fn deref_mut(&mut self) -> &mut World {
+        &mut self.0
+    }
+}
+
+fn notices(app: &App) -> String {
+    app.notices
+        .iter()
+        .map(|n| n.text.clone())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// A connect to `target` through the fake (the master answers at once), the picked server
+/// folder `/home/bob/proj`; the new place.
+fn connect_place(w: &mut World, target: &str) -> PlaceId {
+    let before = w.app.places.all().len();
+    crate::commands::remote::slash(&mut w.app, target).unwrap();
+    run_until(&mut w.app, "the picker", |a| a.folder_picker.is_some());
+    pick(&mut w.app, "/home/bob/proj");
+    run_until(&mut w.app, "the SSH place", |a| a.places.all().len() > before);
+    w.app.places.all().last().unwrap().id()
+}
+
+/// Makes `id` the place a command without an object acts on (no document open: the place
+/// last made active).
+fn activate(app: &mut App, id: PlaceId) {
+    app.focus = Focus::Editor;
+    app.places.last = id;
+}
+
+/// The open confirm question: title, message, buttons and the selected one.
+fn confirm(app: &App) -> (String, String, Vec<String>, usize) {
+    match app.dialog.as_ref().map(|d| &d.widget) {
+        Some(DialogWidget::Confirm(c)) => (
+            c.title.clone(),
+            c.message.clone(),
+            c.buttons.clone(),
+            c.selected,
+        ),
+        _ => panic!("a confirm question; notices:\n{}", notices(app)),
+    }
+}
+
+/// The place the open forget question is about.
+fn forget_asked(app: &App) -> Option<PlaceId> {
+    match app.dialog.as_ref().map(|d| &d.action) {
+        Some(DialogAction::RemoteForget { place, .. }) => Some(*place),
+        _ => None,
+    }
+}
+
+/// Button `b` of the open question.
+fn answer(app: &mut App, b: usize) {
+    let d = app.dialog.take().expect("a question");
+    crate::commands::dialog::answer(app, d, Outcome::Chosen(b));
+}
+
+/// A recovery copy of an unsaved buffer of place `id` (named as `recovery` names it).
+fn copy_of(app: &App, id: PlaceId, dir: &Path, name: &str) -> PathBuf {
+    let prefix = app.places.ssh(id).expect("the place").recovery_prefix();
+    let p = dir.join(format!("20260101T000000Z-{prefix}@proj+{name}"));
+    fs::write(&p, "unsaved text").unwrap();
+    p
+}
+
+/// The place's close and the helper removal ran, and [`crate::remote::forget::tick`] told it.
+fn settle_forget(app: &mut App) {
+    crate::remote::wait_closed(app);
+    run_until(app, "the helper removal told", |a| {
+        a.remote_ui.removals.is_empty()
+    });
+}
+
+/// Every file and folder under `root` with its kind, mode, size, mtime and bytes.
+fn tree(root: &Path) -> Vec<(PathBuf, u32, u64, i64, i64, Vec<u8>)> {
+    let mut out = Vec::new();
+    let mut todo = vec![root.to_path_buf()];
+    while let Some(dir) = todo.pop() {
+        for e in fs::read_dir(&dir).unwrap() {
+            let p = e.unwrap().path();
+            let m = fs::symlink_metadata(&p).unwrap();
+            let bytes = if m.is_file() {
+                fs::read(&p).unwrap()
+            } else {
+                Vec::new()
+            };
+            if m.is_dir() {
+                todo.push(p.clone());
+            }
+            out.push((p, m.mode(), m.len(), m.mtime(), m.mtime_nsec(), bytes));
+        }
+    }
+    out.sort();
+    out
+}
+
+fn recent_hosts(app: &App) -> Vec<String> {
+    app.remote_ui.recent.iter().map(|e| e.host.clone()).collect()
+}
+
+fn ssh_lines(app: &App) -> Vec<String> {
+    app.ssh.recent.iter().map(|e| e.text.clone()).collect()
+}
+
+/// AC-S7: after the forget the section is gone, the session file has no entry, neither recent
+/// list (in memory or on disk) offers the target however it was written, its recovery copy is
+/// gone and its helper was removed; the other target's entries, its place, LOCAL's recovery
+/// copy and another server's copy stay.
+#[test]
+fn forget_removes_every_vr_ide_record_of_the_target() {
+    let mut w = Tied(world(true, vec![Script::Ok]));
+    let sess = tempfile::tempdir().unwrap();
+    fs::write(
+        sess.path().join(crate::session::SESSION_FILE),
+        "[[ssh]]\ntarget = \"bob@h\"\nfolders = [\"/home/bob/proj\"]\n\
+         [[ssh]]\ntarget = \"alice@h\"\nfolders = [\"/home/alice/web\"]\n",
+    )
+    .unwrap();
+    let started = crate::session::start(sess.path());
+    crate::session::restore(&mut w.app, started.restore);
+    let ids: Vec<PlaceId> = w.app.places.all().iter().map(|s| s.id()).collect();
+    let [bob, alice] = ids[..] else {
+        panic!("two restored places: {ids:?}");
+    };
+    assert_eq!(recent_hosts(&w.app), ["bob@h", "alice@h"]);
+    // bob@h connects again (the same place takes the link); alice@h stays disconnected.
+    lifecycle::reconnect_place(&mut w.app, bob);
+    run_until(&mut w.app, "bob@h live", |a| {
+        a.places.ssh(bob).is_some_and(|s| s.is_live())
+    });
+    let state = w.fake.state.path().to_path_buf();
+    w.app.ssh.recent_file = Some(state.join(recent::FILE));
+    let base = sess.path().to_path_buf();
+    for line in [
+        "alice@h",
+        "-p 2222 bob@h",
+        "-l bob h",
+        "ssh://bob@H:22",
+        "-p 22 bob@h uptime",
+        "bob@h",
+    ] {
+        crate::commands::ssh::record(&mut w.app, line, base.clone());
+    }
+    assert_eq!(ssh_lines(&w.app).len(), 6);
+    let rec = sess.path().join("recovery");
+    fs::create_dir_all(&rec).unwrap();
+    w.app.recovery_dir = Some(rec.clone());
+    let mine = copy_of(&w.app, bob, &rec, "main.rs");
+    let local = rec.join("20260101T000000Z-proj+a.txt");
+    let other = rec.join("20260101T000000Z-ssh-other-0123456789abcdef@proj+x.rs");
+    for f in [&local, &other] {
+        fs::write(f, "kept").unwrap();
+    }
+    activate(&mut w.app, bob);
+    w.app.run_command("remote.forget", CmdArgs::None);
+    assert_eq!(forget_asked(&w.app), Some(bob));
+    answer(&mut w.app, 0);
+    settle_forget(&mut w.app);
+
+    let ids: Vec<PlaceId> = w.app.places.all().iter().map(|s| s.id()).collect();
+    assert_eq!(ids, [alice], "the place is gone, the other stays");
+    let sections: Vec<PlaceId> = w.app.explorer.sections.iter().map(|s| s.place).collect();
+    assert_eq!(sections, [alice], "its section is gone");
+    assert_eq!(recent_hosts(&w.app), ["alice@h"]);
+    let on_disk: Vec<String> = remote_recent::load(&state.join(remote_recent::FILE))
+        .into_iter()
+        .map(|e| e.host)
+        .collect();
+    assert_eq!(on_disk, ["alice@h"]);
+    assert_eq!(ssh_lines(&w.app), ["-p 2222 bob@h", "alice@h"]);
+    let lines: Vec<String> = recent::load(&state.join(recent::FILE))
+        .into_iter()
+        .map(|e| e.text)
+        .collect();
+    assert_eq!(lines, ["-p 2222 bob@h", "alice@h"]);
+    crate::session::flush(&mut w.app);
+    let saved = fs::read_to_string(sess.path().join(crate::session::SESSION_FILE)).unwrap();
+    assert!(saved.contains("alice@h"), "{saved}");
+    assert!(!saved.contains("bob@h"), "the session entry is gone: {saved}");
+    assert!(!mine.exists(), "its recovery copy is gone");
+    assert!(local.exists() && other.exists(), "other copies stay");
+    let uninstalls = w.fake.uninstalls.lock().unwrap().clone();
+    assert_eq!(uninstalls.len(), 1, "{uninstalls:?}");
+    assert_eq!(uninstalls[0].0, "~/.vr-ide-server");
+    // The fake link uses the user's ControlPath: vr-ide made no control folder for it.
+    assert!(!state.join("cm").exists());
+    let said = notices(&w.app);
+    let done = w.app.tf("rforget.done", &[("target", &"bob@h")]);
+    let removed = w.app.tf("rforget.helper_removed", &[("target", &"bob@h")]);
+    assert!(said.contains(&done) && said.contains(&removed), "{said}");
+}
+
+/// AC-S7, USER-4: a home folder with `~/.ssh` (config, known_hosts naming the host, keys, a
+/// user ControlPath folder) and vr-ide's state folder inside it. Forgetting a live place
+/// changes only vr-ide's state folder: `~/.ssh` is byte-identical (contents, modes, times).
+/// No file of vr-ide's forget code names `~/.ssh` or a home folder at all.
+#[test]
+fn forget_leaves_dot_ssh_untouched() {
+    let mut w = Tied(world(true, vec![Script::Ok]));
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().canonicalize().unwrap();
+    let dot = home.join(".ssh");
+    fs::create_dir_all(dot.join("cm")).unwrap();
+    fs::write(dot.join("config"), "Host h\n  ControlPath ~/.ssh/cm/%r@%h:%p\n").unwrap();
+    fs::write(dot.join("known_hosts"), "h ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI\n").unwrap();
+    fs::write(dot.join("id_ed25519"), "-----BEGIN OPENSSH PRIVATE KEY-----\n").unwrap();
+    fs::write(dot.join("id_ed25519.pub"), "ssh-ed25519 AAAA bob@laptop\n").unwrap();
+    fs::write(dot.join("cm/bob@h:22"), "").unwrap();
+    let state = home.join(".local/state/vr-ide");
+    fs::create_dir_all(state.join("recovery")).unwrap();
+    w.app.remote_ui.load(&state);
+    w.app.ssh.recent_file = Some(state.join(recent::FILE));
+    w.app.recovery_dir = Some(state.join("recovery"));
+    let id = connect_place(&mut w, "bob@h");
+    crate::commands::ssh::record(&mut w.app, "bob@h", home.clone());
+    let copy = copy_of(&w.app, id, &state.join("recovery"), "a.rs");
+    let before = tree(&dot);
+    let state_before = tree(&state);
+    activate(&mut w.app, id);
+    w.app.run_command("remote.forget", CmdArgs::None);
+    let (_, message, _, _) = confirm(&w.app);
+    assert!(message.contains(w.app.t("rforget.ask_ssh")), "{message}");
+    answer(&mut w.app, 0);
+    settle_forget(&mut w.app);
+    assert!(w.app.places.ssh(id).is_none());
+    assert_eq!(tree(&dot), before, "~/.ssh is byte-identical");
+    assert_ne!(tree(&state), state_before, "vr-ide's own records changed");
+    assert!(!copy.exists());
+    assert_eq!(w.fake.plans.load(Ordering::Relaxed), 1, "no new ssh run but the connect's");
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/remote/forget.rs");
+    let code: String = fs::read_to_string(src)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for word in [".ssh", "known_hosts", "home_dir", "\"HOME\"", "ControlPath"] {
+        assert!(!code.contains(word), "forget.rs names {word}");
+    }
+}
+
+/// AC-S7: the question comes before anything is removed and names the recovery copies (count
+/// and names) with Cancel selected; Cancel removes nothing (the place stays live, the copy,
+/// the recent entry and the helper stay). Forget then deletes only the copies it listed: one
+/// written after the question stays.
+#[test]
+fn forget_asks_before_dropping_recovery() {
+    let mut w = Tied(world(true, vec![Script::Ok]));
+    let rec = w.fake.state.path().join("recovery");
+    fs::create_dir_all(&rec).unwrap();
+    w.app.recovery_dir = Some(rec.clone());
+    let id = connect_place(&mut w, "bob@h");
+    let copy = copy_of(&w.app, id, &rec, "main.rs");
+    activate(&mut w.app, id);
+    crate::remote::forget::forget(&mut w.app);
+    let (title, message, buttons, selected) = confirm(&w.app);
+    assert_eq!(title, "Forget bob@h");
+    let name = copy.file_name().unwrap().to_string_lossy().into_owned();
+    let a: [(&str, &dyn std::fmt::Display); 2] = [("n", &1), ("files", &name)];
+    let listed = w.app.tf("rforget.ask_recovery_one", &a);
+    assert!(message.contains(&listed), "{message}");
+    assert_eq!(buttons, ["Forget", "Cancel"]);
+    assert_eq!(selected, 1, "Cancel first");
+    answer(&mut w.app, 1);
+    crate::remote::wait_closed(&mut w.app);
+    assert!(w.app.places.ssh(id).is_some_and(|s| s.is_live()), "Cancel keeps the place");
+    assert!(copy.exists(), "Cancel keeps the copy");
+    assert_eq!(recent_hosts(&w.app), ["bob@h"]);
+    assert!(w.fake.uninstalls.lock().unwrap().is_empty());
+    // Asked again; a copy written while the question is open was never listed.
+    crate::remote::forget::forget(&mut w.app);
+    let late = copy_of(&w.app, id, &rec, "late.rs");
+    answer(&mut w.app, 0);
+    settle_forget(&mut w.app);
+    assert!(!copy.exists(), "the listed copy is deleted");
+    assert!(late.exists(), "a copy the question did not list stays");
+    let a: [(&str, &dyn std::fmt::Display); 2] = [("target", &"bob@h"), ("n", &1)];
+    let deleted = w.app.tf("rforget.recovery_done_one", &a);
+    assert!(notices(&w.app).contains(&deleted), "{}", notices(&w.app));
+}
+
+/// AC-S7, SEC-S4: a live place is disconnected first (it leaves the window at once; on the
+/// worker its helper ends), then its helper is removed over its own link from the folder its
+/// connect installed into, and only then the link closes.
+#[test]
+fn forget_live_place_disconnects_first_and_removes_helper() {
+    let mut w = Tied(world(true, vec![Script::Ok]));
+    let id = connect_place(&mut w, "bob@h");
+    let remote = w.app.places.ssh(id).unwrap().live().unwrap().remote.clone();
+    let seen: Arc<Mutex<Option<LinkState>>> = Arc::new(Mutex::new(None));
+    {
+        let seen = Arc::clone(&seen);
+        let remote = remote.clone();
+        *w.fake.on_uninstall.lock().unwrap() = Some(Arc::new(move || {
+            *seen.lock().unwrap() = Some(remote.state());
+        }));
+    }
+    let closes = w.fake.closes.load(Ordering::Relaxed);
+    activate(&mut w.app, id);
+    w.app.run_command("remote.forget", CmdArgs::None);
+    let (_, message, _, _) = confirm(&w.app);
+    assert!(message.contains(w.app.t("rforget.ask_helper")), "{message}");
+    answer(&mut w.app, 0);
+    assert!(w.app.places.ssh(id).is_none(), "the place left the window first");
+    assert!(w.app.explorer.section(id).is_none());
+    settle_forget(&mut w.app);
+    assert_eq!(
+        *seen.lock().unwrap(),
+        Some(LinkState::Closed),
+        "the helper had ended when its removal ran"
+    );
+    let uninstalls = w.fake.uninstalls.lock().unwrap().clone();
+    assert_eq!(
+        uninstalls,
+        [("~/.vr-ide-server".to_string(), closes)],
+        "removed once, before the link closed"
+    );
+    assert_eq!(w.fake.closes.load(Ordering::Relaxed), closes + 1, "then the link closed");
+    let removed = w.app.tf("rforget.helper_removed", &[("target", &"bob@h")]);
+    assert!(notices(&w.app).contains(&removed), "{}", notices(&w.app));
+}
+
+/// AC-S7 "a running vr-ide window of another place is untouched": forgetting bob@h leaves a
+/// place on another server live, with its section, recent entry and recovery copy; only one
+/// helper removal runs.
+#[test]
+fn forget_leaves_the_other_place_untouched() {
+    let install = tempfile::tempdir().unwrap();
+    let folder = tempfile::tempdir().unwrap();
+    let folder = folder.path().canonicalize().unwrap();
+    let (r, _handle) = testkit::remote_with_info(
+        install.path(),
+        None,
+        testkit::session_options(),
+        |_| {},
+    );
+    let mut w = Tied(world(true, vec![Script::Ok]));
+    let rec = w.fake.state.path().join("recovery");
+    fs::create_dir_all(&rec).unwrap();
+    w.app.recovery_dir = Some(rec.clone());
+    let bob = connect_place(&mut w, "bob@h");
+    let rfs = RemoteFs::new(r.clone());
+    let alice =
+        crate::app_tests::ssh_place(&mut w.app, "alice@h2", r.clone(), rfs, vec![folder.clone()]);
+    w.app.remote_ui.record_recent("alice@h2", vec![folder.clone()]);
+    let bob_copy = copy_of(&w.app, bob, &rec, "main.rs");
+    let alice_copy = copy_of(&w.app, alice, &rec, "web.rs");
+    activate(&mut w.app, bob);
+    w.app.run_command("remote.forget", CmdArgs::None);
+    answer(&mut w.app, 0);
+    settle_forget(&mut w.app);
+    assert!(w.app.places.ssh(bob).is_none());
+    assert!(w.app.places.ssh(alice).is_some_and(|s| s.is_live()));
+    assert_eq!(r.state(), LinkState::Connected, "the other helper runs on");
+    assert!(w.app.explorer.section(alice).is_some());
+    assert_eq!(recent_hosts(&w.app), ["alice@h2"]);
+    assert!(!bob_copy.exists());
+    assert!(alice_copy.exists(), "the other place's copy stays");
+    assert_eq!(w.fake.uninstalls.lock().unwrap().len(), 1);
+    assert!(!notices(&w.app).contains("alice@h2"), "{}", notices(&w.app));
+}
+
+/// Two targets reaching the same server (the same helper install id): forgetting one keeps the
+/// helper the other uses and that server's recovery copies (they cannot be told apart), and the
+/// question and a notice say why.
+#[test]
+fn forget_keeps_the_helper_a_place_on_the_same_server_uses() {
+    let mut w = Tied(world(true, vec![Script::Ok, Script::Ok]));
+    let rec = w.fake.state.path().join("recovery");
+    fs::create_dir_all(&rec).unwrap();
+    w.app.recovery_dir = Some(rec.clone());
+    let bob = connect_place(&mut w, "bob@h");
+    let alice = connect_place(&mut w, "alice@h");
+    let copy = copy_of(&w.app, bob, &rec, "main.rs");
+    activate(&mut w.app, bob);
+    w.app.run_command("remote.forget", CmdArgs::None);
+    let (_, message, _, _) = confirm(&w.app);
+    let shared = w.app.tf("rforget.ask_shared", &[("other", &"alice@h")]);
+    assert!(message.contains(&shared), "{message}");
+    answer(&mut w.app, 0);
+    settle_forget(&mut w.app);
+    assert!(w.app.places.ssh(bob).is_none());
+    assert!(w.app.places.ssh(alice).is_some_and(|s| s.is_live()));
+    assert!(w.fake.uninstalls.lock().unwrap().is_empty(), "the shared helper stays");
+    assert!(copy.exists(), "that server's copies stay");
+    let said = w.app.tf(
+        "rforget.helper_shared",
+        &[("target", &"bob@h"), ("other", &"alice@h")],
+    );
+    assert!(notices(&w.app).contains(&said), "{}", notices(&w.app));
+}
+
+/// A place without a connection (restored from the session) is forgotten all the same; its
+/// helper cannot be reached, which the question and one notice say, and nothing runs ssh.
+#[test]
+fn forget_a_disconnected_place_says_the_helper_stays() {
+    let mut w = Tied(world(true, vec![]));
+    let sess = tempfile::tempdir().unwrap();
+    fs::write(
+        sess.path().join(crate::session::SESSION_FILE),
+        "[[ssh]]\ntarget = \"bob@h\"\nfolders = [\"/home/bob/proj\"]\n",
+    )
+    .unwrap();
+    let started = crate::session::start(sess.path());
+    crate::session::restore(&mut w.app, started.restore);
+    let id = w.app.places.all()[0].id();
+    activate(&mut w.app, id);
+    w.app.run_command("remote.forget", CmdArgs::None);
+    let (_, message, _, _) = confirm(&w.app);
+    let stays = w.app.tf("rforget.ask_helper_stays", &[("target", &"bob@h")]);
+    assert!(message.contains(&stays), "{message}");
+    answer(&mut w.app, 0);
+    settle_forget(&mut w.app);
+    assert!(w.app.places.all().is_empty());
+    assert!(recent_hosts(&w.app).is_empty());
+    assert_eq!(w.fake.plans.load(Ordering::Relaxed), 0, "nothing ran ssh");
+    assert!(w.fake.uninstalls.lock().unwrap().is_empty());
+    let said = w.app.tf("rforget.helper_stays", &[("target", &"bob@h")]);
+    assert!(notices(&w.app).contains(&said), "{}", notices(&w.app));
+    crate::session::flush(&mut w.app);
+    let saved = fs::read_to_string(sess.path().join(crate::session::SESSION_FILE)).unwrap();
+    assert!(!saved.contains("bob@h"), "{saved}");
+}
+
+/// The section menu: a right click on an SSH section's header offers Forget SSH Target, which
+/// asks about that place; LOCAL's rows keep their own menu.
+#[test]
+fn forget_from_the_section_menu_of_an_ssh_header() {
+    let mut w = Tied(world(true, vec![Script::Ok]));
+    let id = connect_place(&mut w, "bob@h");
+    w.app.explorer.visible = true;
+    crate::commands::explorer::ensure_loaded(&mut w.app);
+    let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+    t.draw(|f| crate::ui::render(f, &mut w.app)).unwrap();
+    let header = (w.app.explorer.rows.iter())
+        .position(|r| r.header && r.place == id)
+        .expect("the section header");
+    let a = w.app.explorer.area;
+    let y = a.y + (header - w.app.explorer.drawn_top) as u16;
+    for kind in [
+        MouseEventKind::Down(MouseButton::Right),
+        MouseEventKind::Up(MouseButton::Right),
+    ] {
+        w.app.handle_mouse(MouseEvent {
+            kind,
+            column: a.x + 2,
+            row: y,
+            modifiers: KeyModifiers::NONE,
+        });
+    }
+    let items: Vec<(&str, &str)> = (w.app.explorer.menu.as_ref())
+        .expect("the section menu")
+        .items
+        .iter()
+        .map(|i| (i.label, i.command))
+        .collect();
+    assert_eq!(items, [(w.app.t("rforget.menu"), "remote.forget")]);
+    w.app
+        .handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_eq!(forget_asked(&w.app), Some(id));
+    answer(&mut w.app, 1);
+    assert!(w.app.places.ssh(id).is_some());
+}
+
+/// The recent lists drop a target however a line or entry wrote it (`ssh://`, `-l`, `-p 22`,
+/// the host's case), keep other ports and hosts, and leave a file without such an entry (or
+/// one that is not vr-ide's) as it was.
+#[test]
+fn forget_recent_entries_match_the_target_however_written() {
+    let d = tempfile::tempdir().unwrap();
+    let t = Target::parse("bob@h").unwrap();
+    let plain = d.path().join(recent::FILE);
+    let base = Some(d.path().to_path_buf());
+    for line in ["alice@h", "-p 2222 bob@h", "-l bob H", "ssh://bob@h:22", "bob@h ls"] {
+        let e = recent::Entry::new(line, base.clone()).unwrap();
+        recent::record(&plain, &e).unwrap();
+    }
+    let left: Vec<String> = recent::remove_target(&plain, &t)
+        .unwrap()
+        .into_iter()
+        .map(|e| e.text)
+        .collect();
+    assert_eq!(left, ["-p 2222 bob@h", "alice@h"]);
+    let remote = d.path().join(remote_recent::FILE);
+    for host in ["alice@h", "bob@h:2222", "ssh://bob@H", "bob@h"] {
+        let e = remote_recent::Entry::new(host, vec![PathBuf::from("/srv/p")]).unwrap();
+        remote_recent::record(&remote, &e).unwrap();
+    }
+    let left: Vec<String> = remote_recent::remove_target(&remote, &t)
+        .unwrap()
+        .into_iter()
+        .map(|e| e.host)
+        .collect();
+    assert_eq!(left, ["bob@h:2222", "alice@h"]);
+    // Nothing of the target: the file is not rewritten (its time stays).
+    let before = fs::metadata(&remote).unwrap().modified().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    remote_recent::remove_target(&remote, &t).unwrap();
+    assert_eq!(fs::metadata(&remote).unwrap().modified().unwrap(), before);
+    // A missing file stays missing.
+    let none = d.path().join("none");
+    assert!(remote_recent::remove_target(&none, &t).unwrap().is_empty());
+    assert!(recent::remove_target(&none, &t).unwrap().is_empty());
+    assert!(!none.exists());
+}

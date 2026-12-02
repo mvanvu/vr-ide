@@ -406,6 +406,26 @@ impl Line {
         &self.target
     }
 
+    /// Whether this line's ssh goes to `t` ([`Target::same_place`]): the destination's host,
+    /// its user (else the last `-l`), and the port of the last `-p` (else the destination's own,
+    /// else 22).
+    pub fn reaches(&self, t: &Target) -> bool {
+        let last = |letter: char| {
+            (self.opts.iter().rev())
+                .find(|o| o.letter == letter)
+                .and_then(|o| o.value.clone())
+        };
+        let port = last('p')
+            .and_then(|p| p.parse::<u16>().ok())
+            .or(self.target.port);
+        let dest = Target {
+            user: self.target.user.clone().or_else(|| last('l')),
+            port,
+            ..self.target.clone()
+        };
+        dest.same_place(t)
+    }
+
     /// The user's own words set what vr-ide's prefix would set, or make the session share a
     /// connection or only print something: the prefix is left out entirely (SEC-3).
     pub fn keeps_own_options(&self) -> bool {

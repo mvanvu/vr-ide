@@ -84,8 +84,25 @@ pub const LAUNCH: &str = concat!(
     r#"w "$D" || { [ $? = 3 ] && exit 43; exit 42; }; [ -e "$D" ] || [ -h "$D" ] || exit 40; c "$D" || exit 42; [ -e "$V" ] || [ -h "$V" ] || exit 40; c "$V" || exit 42; [ -h "$F" ] && exit 41; [ -f "$F" ] || exit 40; k || exit 44; s "$F" && [ "$S" = "$3" ] || exit 41; A=; [ "$4" = root=1 ] && A=--allow-root; exec "$F" --stdio $A"#
 );
 
+/// `UNINSTALL <dir>` (Forget SSH target, AC-S7): removes what vr-ide put in the install folder
+/// and nothing else, then the folder itself only when it is left empty. Only a version folder
+/// named `<version>-<12 hex>` that holds a `vr-server` file loses that file, its `log` and its
+/// upload temp files (then the folder, if empty); the helper's `install-id` and its temp files
+/// go. The same folder checks as every script: an unsafe install folder is refused (42) and
+/// nothing is removed; a missing folder is already uninstalled. A link is never followed.
+pub const UNINSTALL: &str = concat!(
+    prelude!(),
+    checks!(),
+    r#"w "$D" || { [ $? = 3 ] && { echo "vride1: ok"; exit 0; }; exit 42; }; [ -e "$D" ] || [ -h "$D" ] || { echo "vride1: ok"; exit 0; }; c "$D" || exit 42; set +f; set -- "$D"/*; set -f; for v; do [ -h "$v" ] && continue; c "$v" || continue; case ${v##*/} in *-????????????) ;; *) continue;; esac; [ -h "$v/vr-server" ] && continue; [ -f "$v/vr-server" ] || continue; rm -f -- "$v/vr-server" "$v/log"; set +f; rm -f -- "$v"/.vr-server.tmp.*; set -f; rmdir -- "$v" 2>/dev/null; done; [ -h "$D/install-id" ] || rm -f -- "$D/install-id"; set +f; rm -f -- "$D"/.install-id.*; set -f; rmdir -- "$D" 2>/dev/null; echo "vride1: ok""#
+);
+
 /// Every script, for the rule tests.
-pub const ALL: [(&str, &str); 3] = [("PROBE", PROBE), ("UPLOAD", UPLOAD), ("LAUNCH", LAUNCH)];
+pub const ALL: [(&str, &str); 4] = [
+    ("PROBE", PROBE),
+    ("UPLOAD", UPLOAD),
+    ("LAUNCH", LAUNCH),
+    ("UNINSTALL", UNINSTALL),
+];
 
 /// Whether a script obeys the character rules.
 pub fn script_ok(s: &str) -> bool {
@@ -175,6 +192,12 @@ pub fn launch(
         a.push("root=1".into());
     }
     RemoteCommand::new(LAUNCH, a)
+}
+
+/// The uninstall of the helper from `dir` ([`UNINSTALL`]): the install folder is its only
+/// argument.
+pub fn uninstall(dir: &InstallDir) -> Result<RemoteCommand, ConnectError> {
+    RemoteCommand::new(UNINSTALL, vec![dir.arg()])
 }
 
 /// The helper's install folder on the host, as `remote.install_dir` allows it (SEC-R1).
@@ -335,6 +358,70 @@ mod tests {
         }
         assert!(arg_ok(&"a".repeat(ARG_MAX)));
         assert!(!arg_ok(&"a".repeat(ARG_MAX + 1)));
+    }
+
+    /// Runs [`UNINSTALL`] with `/bin/sh` on this machine, `home` as `$HOME`; its exit code.
+    fn run_uninstall(home: &std::path::Path, dir: &InstallDir) -> Option<i32> {
+        let cmd = uninstall(dir).unwrap();
+        assert_eq!(cmd.args(), [dir.arg()]);
+        std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(cmd.script())
+            .arg("vr-ide")
+            .args(cmd.args())
+            .env("HOME", home)
+            .output()
+            .unwrap()
+            .status
+            .code()
+    }
+
+    /// AC-S7: the uninstall removes the helper, its log, its temp files and its install id, and
+    /// the install folder only once nothing else is left in it; a file or folder vr-ide did not
+    /// make stays, and an install folder that is a link is refused with nothing removed.
+    #[test]
+    fn forget_uninstall_script_removes_only_the_helper_files() {
+        use std::fs;
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let d = InstallDir::default();
+        let root = home.join(".vr-ide-server");
+        let make = |root: &std::path::Path| {
+            let v = root.join("0.1.0-abcdef012345");
+            fs::create_dir_all(&v).unwrap();
+            for f in ["vr-server", "log", ".vr-server.tmp.0123456789abcdef"] {
+                fs::write(v.join(f), "x").unwrap();
+            }
+            fs::write(root.join("install-id"), [7u8; 16]).unwrap();
+            fs::write(root.join(".install-id.ab12"), "x").unwrap();
+        };
+        // Only vr-ide's files: the whole folder goes.
+        make(&root);
+        assert_eq!(run_uninstall(&home, &d), Some(0));
+        assert!(!root.exists(), "the empty install folder goes");
+        // Already gone: nothing to do, still a success.
+        assert_eq!(run_uninstall(&home, &d), Some(0));
+        // Something of the user's in it: that stays, and so does the folder.
+        make(&root);
+        fs::write(root.join("notes.txt"), "mine").unwrap();
+        fs::create_dir(root.join("mine")).unwrap();
+        fs::write(root.join("mine/vr-server"), "mine").unwrap();
+        assert_eq!(run_uninstall(&home, &d), Some(0));
+        let mut left: Vec<String> = fs::read_dir(&root)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["mine", "notes.txt"]);
+        assert_eq!(fs::read_to_string(root.join("mine/vr-server")).unwrap(), "mine");
+        // A link as the install folder: refused, its target untouched.
+        let elsewhere = home.join("elsewhere");
+        fs::remove_dir_all(&root).unwrap();
+        make(&elsewhere);
+        std::os::unix::fs::symlink(&elsewhere, &root).unwrap();
+        assert_eq!(run_uninstall(&home, &d), Some(EXIT_BAD_DIR));
+        assert!(elsewhere.join("0.1.0-abcdef012345/vr-server").exists());
+        assert!(elsewhere.join("install-id").exists());
     }
 
     #[test]

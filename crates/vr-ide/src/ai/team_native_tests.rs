@@ -917,7 +917,10 @@ fn give_monitor_state(e: &Env) {
     let o = e.app.orch.get().unwrap();
     o.tools()
         .unwrap()
-        .set_monitor(Arc::new(std::sync::Mutex::new(store)), e.state.clone());
+        .set_monitor(
+            std::sync::Arc::new(std::sync::Mutex::new(store)),
+            e.state.clone(),
+        );
 }
 
 fn add_override(e: &Env, id: &str, text: &str) {

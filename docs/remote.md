@@ -148,6 +148,28 @@ ssh process of the window is left. **Disconnect** returns to the empty welcome s
 terminal or unsaved file remains the window says what to close first. A project replace in
 progress must end before disconnecting.
 
+## Forget an SSH target
+
+**SSH: Forget Target…** (`remote.forget` in the command list, or the right-click menu of an
+`SSH: <target>` section header) removes everything vr-ide keeps for that target, so the IDE no
+longer offers it. One question names what goes, with **Cancel** selected:
+
+- the SSH workspace and its section; a connected workspace is disconnected first, and its
+  terminals, AI sessions and open files close (unsaved changes are not kept, the question names
+  them);
+- its entry in the saved session (written at once) and its rows in `remote-recent` and
+  `ssh-recent`;
+- the recovery copies of its unsaved server files that the question lists (count and names);
+- when it is connected, the helper vr-ide installed on the server (the helper's files in
+  `remote.install_dir` and its install id; the folder itself only when nothing else is left in
+  it), removed over the existing connection after the helper ended and before the connection
+  closes. When it is not connected, a notice says the helper stays on the server.
+
+vr-ide never touches `~/.ssh` (keys, `known_hosts`, `config`) or your own ControlPath master, and
+keeps no passwords. Another SSH workspace on the same server (the same helper) keeps that server's
+helper and recovery copies, and other workspaces and windows are untouched. Connecting again later
+is a new connect: a typed target or a `Host` of `~/.ssh/config`.
+
 ## Session restore
 
 `vr-ide --session` after a remote window starts on the welcome screen, not connected. The

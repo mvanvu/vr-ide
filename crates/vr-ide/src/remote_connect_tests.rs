@@ -74,6 +74,10 @@ pub(crate) struct Fake {
     /// Runs inside each `close`, before it is counted (a test sees what is still alive at that
     /// moment, or holds the close as a hung `ssh -O exit` would).
     pub(crate) on_close: Mutex<Option<CloseHook>>,
+    /// The install folder of each `uninstall` call, and the closes counted when it ran.
+    pub(crate) uninstalls: Mutex<Vec<(String, usize)>>,
+    /// Runs inside each `uninstall`, before it is recorded.
+    pub(crate) on_uninstall: Mutex<Option<CloseHook>>,
 }
 
 /// What a test runs inside the [`Fake`] backend's `close`.
@@ -97,6 +101,8 @@ impl Fake {
             handles: Mutex::new(Vec::new()),
             state: tempfile::tempdir().unwrap(),
             on_close: Mutex::new(None),
+            uninstalls: Mutex::new(Vec::new()),
+            on_uninstall: Mutex::new(None),
         })
     }
 
@@ -222,6 +228,23 @@ impl Backend for Fake {
             hook();
         }
         self.closes.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn uninstall(
+        &self,
+        _link: &Link,
+        dir: &vr_remote::ssh::scripts::InstallDir,
+    ) -> Result<(), ConnectError> {
+        let hook = self.on_uninstall.lock().unwrap().clone();
+        if let Some(hook) = hook {
+            hook();
+        }
+        let closes = self.closes.load(Ordering::Relaxed);
+        self.uninstalls
+            .lock()
+            .unwrap()
+            .push((dir.display(), closes));
+        Ok(())
     }
 }
 

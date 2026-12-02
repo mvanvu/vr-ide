@@ -122,6 +122,24 @@ pub fn record(path: &Path, entry: &Entry) -> std::io::Result<Vec<Entry>> {
     list.retain(|e| e != entry);
     list.insert(0, entry.clone());
     list.truncate(MAX);
+    store(path, list)
+}
+
+/// Takes every entry of `target` out of the list at `path` (Forget SSH target, AC-S7; the same
+/// destination however it was written, [`Target::same_place`]) and returns the new list. The
+/// file is rewritten (atomically, as [`record`] does) only when it held such an entry.
+pub fn remove_target(path: &Path, target: &Target) -> std::io::Result<Vec<Entry>> {
+    let list = load(path);
+    let of_target = |e: &Entry| Target::parse(&e.host).is_some_and(|t| t.same_place(target));
+    if !list.iter().any(of_target) {
+        return Ok(list);
+    }
+    store(path, list.into_iter().filter(|e| !of_target(e)).collect())
+}
+
+/// Writes `list` to `path` (cut to fit [`MAX_BYTES`]) and returns what was written.
+fn store(path: &Path, list: Vec<Entry>) -> std::io::Result<Vec<Entry>> {
+    let mut list = list;
     let mut records: Vec<String> = list.iter().map(Entry::to_record).collect();
     // Long lines could make the file larger than a load accepts: the oldest go first.
     while records.iter().map(|r| r.len() as u64 + 1).sum::<u64>() > MAX_BYTES {

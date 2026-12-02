@@ -8,6 +8,7 @@
 //! what the window must do (login tab, switch of the window).
 
 pub mod connect;
+pub mod forget;
 pub mod lifecycle;
 
 use std::path::{Path, PathBuf};
@@ -27,6 +28,7 @@ use connect::{
 };
 use vr_remote::fs::RemoteFs;
 use vr_remote::remote::{LinkState, Remote};
+use vr_remote::ssh::scripts::InstallDir;
 
 use crate::commands::terminal::{self, TermTab};
 use crate::folder_picker::{FolderPicker, PickFor, ReadResult, Reader};
@@ -57,9 +59,14 @@ pub struct RemoteUi {
     /// SSH places whose link needs a new login while a connect runs (plan ssh-ws §2 m3): their
     /// login tab opens once that connect has ended, whichever way ([`lifecycle::tick`]).
     pub(crate) pending_login: Vec<crate::places::PlaceId>,
-    /// The ends of closed places still running on their workers ([`end_place_later`]): the
+    /// The ends of closed places still running on their workers ([`end_place_then`]): the
     /// window's close waits for them, so no `ssh -O exit` is cut off by the exit.
     closing: Vec<Receiver<()>>,
+    /// The install folder each SSH place's helper was started from (its connect's
+    /// `remote.install_dir`): what Forget SSH target removes on the server ([`forget`]).
+    pub(crate) helper_dirs: Vec<(crate::places::PlaceId, InstallDir)>,
+    /// Helper removals of forgotten targets still running on their workers ([`forget::tick`]).
+    pub(crate) removals: Vec<forget::Removal>,
 }
 
 impl Default for RemoteUi {
@@ -76,6 +83,8 @@ impl Default for RemoteUi {
             leaving: None,
             pending_login: Vec::new(),
             closing: Vec::new(),
+            helper_dirs: Vec::new(),
+            removals: Vec::new(),
         }
     }
 }
@@ -126,6 +135,25 @@ impl RemoteUi {
                 true
             }
             Err(_) => false,
+        }
+    }
+
+    /// Takes every entry of `target` out of the recent remote list, in memory and in its file
+    /// (Forget SSH target, AC-S7). `false`: the file could not be rewritten (the entries are
+    /// gone from this window's list all the same).
+    pub fn forget_recent(&mut self, target: &crate::ssh::Target) -> bool {
+        self.recent.retain(|e| {
+            !crate::ssh::Target::parse(&e.host).is_some_and(|t| t.same_place(target))
+        });
+        match &self.recent_file {
+            Some(file) => match remote_recent::remove_target(file, target) {
+                Ok(list) => {
+                    self.recent = list;
+                    true
+                }
+                Err(_) => false,
+            },
+            None => true,
         }
     }
 }
@@ -192,6 +220,7 @@ pub fn tick(app: &mut App, _now: Instant) {
         .closing
         .retain(|rx| matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
     lifecycle::tick(app);
+    forget::tick(app);
     let Some(c) = app.remote_ui.connect.as_mut() else {
         return;
     };
@@ -890,6 +919,7 @@ fn add_place(
     if let Some(id) = refill {
         retire_link(app, id);
     }
+    let helper_dir = h.reconnect.install_dir.clone();
     let connector = app.remote_ui.backend.connector(&h.link, h.reconnect);
     let life = lifecycle::life_of(&h.remote, h.fs.clone(), connector);
     let login_tab = app.remote_ui.login_tab.take();
@@ -907,7 +937,9 @@ fn add_place(
         None => app.add_ssh(new),
     };
     let refused = match added {
-        Ok(_) => {
+        Ok(id) => {
+            app.remote_ui.helper_dirs.retain(|(p, _)| *p != id);
+            app.remote_ui.helper_dirs.push((id, helper_dir));
             app.remote_ui.record_recent(&h.target, folders);
             return;
         }
@@ -970,6 +1002,9 @@ struct Ending {
     watch: Option<crate::git::PlaceGitWatch>,
     git: Option<crate::git::GitState>,
     login: Option<vr_term::Terminal>,
+    /// Forget SSH target: the helper is removed over the link once it ended, before the link
+    /// closes ([`forget`]).
+    uninstall: Option<forget::Uninstall>,
 }
 
 /// Takes the connection of a live place apart for [`end_later`].
@@ -982,15 +1017,18 @@ fn ending_of(live: crate::places::Live) -> Ending {
         watch: None,
         git: None,
         login: None,
+        uninstall: None,
     }
 }
 
 /// Ends a place's connection on a worker (plan ssh-ws §2 Close), in this order: the supervisor
 /// stops, the helper ends every process of the place (`remote.shutdown`), the watches and git
-/// let go (the session is closed: nothing waits on the server), the backend closes the link,
-/// which sends `ssh -O exit` only to a master vr-ide owns (with the user's own ControlPath
-/// nothing is sent, m1), and last vr-ide's login ssh is hung up. Each server step is bounded by
-/// [`CLOSE_WAIT`]; the window's close waits for the worker ([`shutdown`]).
+/// let go (the session is closed: nothing waits on the server), a forgotten target's helper is
+/// removed over the link (its own deadline; its outcome goes back to [`forget::tick`]), the
+/// backend closes the link, which sends `ssh -O exit` only to a master vr-ide owns (with the
+/// user's own ControlPath nothing is sent, m1), and last vr-ide's login ssh is hung up. Each
+/// other server step is bounded by [`CLOSE_WAIT`]; the window's close waits for the worker
+/// ([`shutdown`]).
 fn end_later(app: &mut App, end: Ending) {
     let backend = Arc::clone(&app.remote_ui.backend);
     let (tx, rx) = mpsc::channel();
@@ -1002,12 +1040,17 @@ fn end_later(app: &mut App, end: Ending) {
             watch,
             git,
             login,
+            uninstall,
         } = end;
         if let Some(sup) = supervisor {
             bounded(move || sup.stop());
         }
         bounded(move || remote.shutdown(true));
         bounded(move || drop((watch, git)));
+        if let (Some(u), Some(link)) = (uninstall, link.as_ref()) {
+            let removed = backend.uninstall(link, &u.dir).is_ok();
+            let _ = u.done.send(removed);
+        }
         if let Some(link) = link {
             close_now(&backend, link);
         }
@@ -1018,8 +1061,14 @@ fn end_later(app: &mut App, end: Ending) {
 }
 
 /// SSH place `ws`, already out of the window, ends: its connection, watches, git and vr-ide's
-/// own login ssh of it, all on a worker ([`end_later`]).
-pub(crate) fn end_place_later(app: &mut App, ws: crate::places::SshWorkspace) {
+/// own login ssh of it, all on a worker ([`end_later`]). With `then` (Forget SSH target) the
+/// place's helper is removed over its link once the helper ended; a place without a connection
+/// has no link to remove it over: `then` is dropped, which its receiver reads as "not removed".
+pub(crate) fn end_place_then(
+    app: &mut App,
+    ws: crate::places::SshWorkspace,
+    then: Option<forget::Uninstall>,
+) {
     let mut ws = ws;
     let login = ws.login_tab.take().and_then(TermTab::into_terminal);
     let watch = ws.watch.take();
@@ -1043,6 +1092,7 @@ pub(crate) fn end_place_later(app: &mut App, ws: crate::places::SshWorkspace) {
             watch,
             git: Some(git),
             login,
+            uninstall: then,
             ..end
         },
     );

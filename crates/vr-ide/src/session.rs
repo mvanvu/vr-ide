@@ -1175,6 +1175,21 @@ pub fn save_on_quit(app: &mut App) {
     }
 }
 
+/// Writes what is open now at once, off the UI thread, instead of after [`SAVE_DELAY`]: a
+/// change that must not wait for the next check (Forget SSH target takes the place's `[[ssh]]`
+/// entry out, AC-S7). Nothing in a window that does not save.
+pub fn save_now(app: &mut App) {
+    if !app.session.as_ref().is_some_and(Keeper::saves) {
+        return;
+    }
+    crate::ai::restore::report(app);
+    let snap = snapshot(app);
+    if let Some(k) = app.session.as_mut() {
+        k.pending = None;
+        k.send(snap);
+    }
+}
+
 /// Waits for every write sent so far (tests).
 pub fn flush(app: &mut App) {
     if let Some(k) = app.session.as_ref() {
