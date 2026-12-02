@@ -272,6 +272,12 @@ impl ToolEnv {
         self.monitor_busy.store(running, Ordering::SeqCst);
     }
 
+    /// Takes the monitor's verifier slot the moment its state machine asks for a stage, before
+    /// the stage is launched, so no scheduler call in between sees the full cap (AC-M4).
+    pub fn reserve_monitor_slot(&self) {
+        self.monitor_busy.store(true, Ordering::SeqCst);
+    }
+
     /// The caps the configuration gives, whatever the monitor does.
     pub fn configured_caps(&self) -> Caps {
         self.cfg.caps

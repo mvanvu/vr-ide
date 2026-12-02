@@ -3209,8 +3209,22 @@ while IFS= read -r l; do :; done
         drop(std::os::unix::net::UnixListener::bind(&stale).unwrap());
         let alive = dir.join(format!("{}.sock", live.id()));
         let _listener = std::os::unix::net::UnixListener::bind(&alive).unwrap();
+        // A grant's overrides snapshot: a dead owner's goes, a live or own one stays, and a
+        // dead owner's name on a link to a file outside the run dir is left, link and target.
+        let snap = |pid: u32, n: u32| format!("{pid}.leader-{n}-overrides.md");
+        for (pid, n) in [(dead, 4), (me, 5), (live.id(), 6)] {
+            fs::write(dir.join(snap(pid, n)), "# overrides").unwrap();
+        }
+        let outside = tempfile::tempdir().unwrap();
+        let foreign = outside.path().join("rules.md");
+        fs::write(&foreign, "keep").unwrap();
+        std::os::unix::fs::symlink(&foreign, dir.join(snap(dead, 7))).unwrap();
         let now = std::time::SystemTime::now();
-        assert_eq!(sweep_run_dir(dir, me, now), 4);
+        assert_eq!(sweep_run_dir(dir, me, now), 5);
+        assert!(!dir.join(snap(dead, 4)).exists());
+        assert!(dir.join(snap(me, 5)).exists() && dir.join(snap(live.id(), 6)).exists());
+        assert!(fs::symlink_metadata(dir.join(snap(dead, 7))).is_ok());
+        assert_eq!(fs::read_to_string(&foreign).unwrap(), "keep");
         let left = |n: &str| dir.join(n).exists();
         assert!(!left(&names[0]) && !left(&names[3]) && !left(&names[4]));
         assert!(!stale.exists());

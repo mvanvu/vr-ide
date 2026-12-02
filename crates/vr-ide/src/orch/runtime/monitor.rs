@@ -100,6 +100,9 @@ pub struct Shared {
     /// The runtime's one Owner store handle, published once the start reconcile ended.
     store: Mutex<Option<Arc<Mutex<MonitorStore>>>>,
     running: AtomicBool,
+    /// Tests: the next step panics.
+    #[cfg(test)]
+    pub(crate) panic_next: AtomicBool,
 }
 
 #[derive(Clone)]
@@ -302,14 +305,33 @@ enum Slot {
     Stopped,
 }
 
+/// Stages whose tools slot must be closed. `MonRun` polls and stops stages while the store
+/// handle is held, and closing takes the tools' monitor desk, which other callers take before
+/// the store (`start_leader_view`, `monitor_status`): so the close waits until the guard is
+/// gone, and desk then store stays the only order.
+type Closes = Rc<RefCell<Vec<(String, Stage)>>>;
+
 /// The real spawner: it queues the stage for [`Ctx::launch`].
-struct StageSpawner {
+pub(super) struct StageSpawner {
     queue: Rc<RefCell<Vec<Launch>>>,
+    closes: Closes,
     env: Arc<ToolEnv>,
+}
+
+impl StageSpawner {
+    pub(super) fn new(env: Arc<ToolEnv>) -> StageSpawner {
+        StageSpawner {
+            queue: Rc::default(),
+            closes: Rc::default(),
+            env,
+        }
+    }
 }
 
 impl Spawner for StageSpawner {
     fn spawn(&mut self, req: &StageRequest) -> Result<Box<dyn StageRun>, String> {
+        // The verifier slot is the monitor's from here on, not only once the launch ran.
+        self.env.reserve_monitor_slot();
         let slot = Arc::new(Mutex::new(Slot::Waiting));
         self.queue.borrow_mut().push(Launch {
             req: req.clone(),
@@ -317,7 +339,7 @@ impl Spawner for StageSpawner {
         });
         Ok(Box::new(MonStage {
             slot,
-            env: Arc::clone(&self.env),
+            closes: Rc::clone(&self.closes),
             scan_id: req.scan_id.clone(),
             stage: req.stage,
         }))
@@ -327,9 +349,16 @@ impl Spawner for StageSpawner {
 /// One stage as the state machine sees it.
 struct MonStage {
     slot: Arc<Mutex<Slot>>,
-    env: Arc<ToolEnv>,
+    closes: Closes,
     scan_id: String,
     stage: Stage,
+}
+
+impl MonStage {
+    /// Its report can no longer be taken: closed by [`Ctx::close_stages`] after the tick.
+    fn close(&self) {
+        self.closes.borrow_mut().push((self.scan_id.clone(), self.stage));
+    }
 }
 
 impl StageRun for MonStage {
@@ -341,8 +370,7 @@ impl StageRun for MonStage {
             Slot::Ended(e) => *e,
             Slot::Stopped => StageEnd::Failed(NOT_STARTED),
         };
-        // Its report can no longer be taken.
-        self.env.close_monitor_stage(&self.scan_id, self.stage);
+        self.close();
         *s = Slot::Ended(end);
         Some(end)
     }
@@ -353,8 +381,26 @@ impl StageRun for MonStage {
             // The whole group at once: the stage holds nothing worth a grace period.
             w.kill();
         }
-        self.env.close_monitor_stage(&self.scan_id, self.stage);
+        self.close();
         *s = Slot::Stopped;
+    }
+}
+
+/// Resets what the monitor thread published when it ends by a panic: without it the scheduler
+/// would keep one verifier slot less and the leader the checkpoint nudge until a restart.
+struct RunGuard {
+    env: Arc<ToolEnv>,
+    shared: Arc<Shared>,
+}
+
+impl Drop for RunGuard {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.env.set_monitor_flags(false, false);
+            self.shared.running.store(false, Ordering::SeqCst);
+            let why = "monitor: stopped after an internal error; restart vr-ide to resume it";
+            self.shared.notice(why.into());
+        }
     }
 }
 
@@ -379,11 +425,12 @@ impl Ctx {
             .set_monitor(Arc::clone(&self.store), self.setup.state.clone());
         *lock(&self.shared.store) = Some(Arc::clone(&self.store));
 
-        let queue: Rc<RefCell<Vec<Launch>>> = Rc::default();
-        let spawner = StageSpawner {
-            queue: Rc::clone(&queue),
+        let _guard = RunGuard {
             env: Arc::clone(&self.env),
+            shared: Arc::clone(&self.shared),
         };
+        let spawner = StageSpawner::new(Arc::clone(&self.env));
+        let (queue, closes) = (Rc::clone(&spawner.queue), Rc::clone(&spawner.closes));
         let run_dir = self.setup.workers.run_dir.clone();
         // The clock moves into the state machine; the setup keeps the wall clock in its place.
         let clock = BoxClock(std::mem::replace(
@@ -392,9 +439,10 @@ impl Ctx {
         ));
         let mut mon = MonRun::new(clock, spawner, run_dir);
         while let Err(RecvTimeoutError::Timeout) = stop.recv_timeout(self.setup.tick) {
-            self.step(&mut mon, &queue);
+            self.step(&mut mon, &queue, &closes);
         }
         mon.stop();
+        self.close_stages(&closes);
         for l in queue.borrow_mut().drain(..) {
             *lock(&l.slot) = Slot::Stopped;
         }
@@ -403,7 +451,16 @@ impl Ctx {
     }
 
     /// One tick of the state machine, then the launch of what it asked for.
-    fn step(&self, mon: &mut MonRun<BoxClock, StageSpawner>, queue: &Rc<RefCell<Vec<Launch>>>) {
+    fn step(
+        &self,
+        mon: &mut MonRun<BoxClock, StageSpawner>,
+        queue: &Rc<RefCell<Vec<Launch>>>,
+        closes: &Closes,
+    ) {
+        #[cfg(test)]
+        if self.shared.panic_next.swap(false, Ordering::SeqCst) {
+            panic!("monitor step: injected by a test");
+        }
         let pin = self.env.latest_pinned_run();
         // No leader bound yet: nothing to watch and no snapshot to read, so no stage starts. A
         // stage that runs is still polled (its leader may have ended) and off still stops.
@@ -417,15 +474,22 @@ impl Ctx {
             let mut g = lock(&self.store);
             run_tick(mon, &mut g, self, pin.as_ref(), &base);
         }
+        // The guard is gone: the tools' desk may be taken now (closes first, so an ended scan's
+        // slot is shut before its draft's opens).
+        self.close_stages(closes);
         for n in mon.take_notices() {
             self.shared.notice(n);
         }
         let launches: Vec<Launch> = queue.borrow_mut().drain(..).collect();
+        let mut started = true;
         for l in launches {
-            self.launch(l, pin.as_ref(), base.borrow_mut().take());
+            started &= self.launch(l, pin.as_ref(), base.borrow_mut().take());
         }
         let on = lock(&self.store).data().state.on;
-        self.flags(on, mon);
+        // A stage that did not start holds no slot, though the machine sees it until its poll.
+        let running = mon.running() && started;
+        self.env.set_monitor_flags(on, running);
+        self.shared.running.store(running, Ordering::SeqCst);
     }
 
     fn flags(&self, on: bool, mon: &MonRun<BoxClock, StageSpawner>) {
@@ -434,12 +498,21 @@ impl Ctx {
         self.shared.running.store(running, Ordering::SeqCst);
     }
 
+    /// Closes the tools slots of the stages the last tick ended or stopped; never called with
+    /// the store guard held.
+    fn close_stages(&self, closes: &Closes) {
+        let done: Vec<(String, Stage)> = closes.borrow_mut().drain(..).collect();
+        for (scan_id, stage) in done {
+            self.env.close_monitor_stage(&scan_id, stage);
+        }
+    }
+
     /// Opens the stage in the tools, then spawns its session (never the other way round: the
-    /// session's init event must land on the new slot).
-    fn launch(&self, l: Launch, pin: Option<&PinnedRun>, base: Option<Arc<TreeBase>>) {
+    /// session's init event must land on the new slot). False when it did not start.
+    fn launch(&self, l: Launch, pin: Option<&PinnedRun>, base: Option<Arc<TreeBase>>) -> bool {
         let mut slot = lock(&l.slot);
         if !matches!(*slot, Slot::Waiting) {
-            return;
+            return false;
         }
         let req = l.req;
         let fail = |slot: &mut Slot, why: String| {
@@ -449,6 +522,7 @@ impl Ctx {
                 req.scan_id
             ));
             *slot = Slot::Ended(StageEnd::Failed(NOT_STARTED));
+            false
         };
         let Some(pin) = pin else {
             return fail(&mut slot, "no team run is pinned".into());
@@ -508,10 +582,11 @@ impl Ctx {
                     return fail(&mut slot, format!("no reader thread: {e}"));
                 }
                 *slot = Slot::Running(w);
+                true
             }
             Err(e) => {
                 self.env.close_monitor_stage(&req.scan_id, req.stage);
-                fail(&mut slot, e.to_string());
+                fail(&mut slot, e.to_string())
             }
         }
     }
@@ -662,21 +737,64 @@ fn draft_base(pin: &PinnedRun, rules: &[Finding]) -> Result<(TreeBase, Vec<Strin
         .map(|f| f.rule_ref.trim())
         .filter(|r| !r.is_empty())
         .collect();
-    let mut picked: Vec<String> = md
+    let files: Vec<(&str, String)> = md
         .iter()
-        .filter(|t| {
-            all.file(t)
-                .is_some_and(|f| refs.iter().any(|r| f.text.contains(r)))
-        })
-        .take(MAX_DRAFT_TARGETS)
-        .cloned()
+        .filter_map(|t| Some((t.as_str(), all.file(t)?.text)))
         .collect();
+    let mut picked = pick_targets(files.iter().map(|(p, t)| (*p, t.as_str())), &refs);
     if picked.is_empty() && all.file(DEFAULT_TARGET).is_some() {
         picked.push(DEFAULT_TARGET.to_owned());
     }
     let base =
         mon_validate::d2_base(&pin.source, &pin.commit, &picked).map_err(|e| e.to_string())?;
     Ok((base, picked))
+}
+
+/// The draft's targets among `files` (path, text) in tree order: files that name one of `refs`
+/// as a whole word, those that define it (a heading, table row or list item starting with it)
+/// before those that only mention it, at most [`MAX_DRAFT_TARGETS`].
+pub(super) fn pick_targets<'a>(
+    files: impl Iterator<Item = (&'a str, &'a str)>,
+    refs: &[&str],
+) -> Vec<String> {
+    let mut defines = Vec::new();
+    let mut mentions = Vec::new();
+    for (path, text) in files {
+        if refs.iter().any(|r| defines_rule(text, r)) {
+            defines.push(path.to_owned());
+        } else if refs.iter().any(|r| names_rule(text, r)) {
+            mentions.push(path.to_owned());
+        }
+    }
+    defines.extend(mentions);
+    defines.truncate(MAX_DRAFT_TARGETS);
+    defines
+}
+
+fn is_word(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// `rule` in `text` with no word character right before or after it (BASE-1 is not BASE-12).
+fn names_rule(text: &str, rule: &str) -> bool {
+    text.match_indices(rule).any(|(i, _)| word_at(text, i, rule))
+}
+
+fn word_at(text: &str, i: usize, rule: &str) -> bool {
+    let before = text[..i].chars().next_back();
+    let after = text[i + rule.len()..].chars().next();
+    !before.is_some_and(is_word) && !after.is_some_and(is_word)
+}
+
+/// A line whose content, after Markdown heading, list or table marks and emphasis, starts with
+/// `rule` as a whole word.
+fn defines_rule(text: &str, rule: &str) -> bool {
+    text.lines().any(|line| {
+        let t = line.trim_start();
+        let marked = t.starts_with(['#', '|', '-', '*']);
+        let head = t.trim_start_matches(['#', '|', '-', '*', ' ', '`']);
+        marked && head.starts_with(rule) && word_at(head, 0, rule)
+    })
 }
 
 /// AC-M9: settles the landings an earlier instance left non-terminal (`mon_apply::reconcile`),

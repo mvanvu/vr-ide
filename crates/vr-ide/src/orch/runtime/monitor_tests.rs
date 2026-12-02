@@ -240,9 +240,7 @@ fn store_of(o: &Orchestrator) -> Arc<Mutex<MonitorStore>> {
 /// Monitoring on with a scan already due (the last one long ago) and one heavy outcome as new
 /// input.
 fn turn_on_due(o: &Orchestrator, store: &Arc<Mutex<MonitorStore>>, now: i64) {
-    store
-        .lock()
-        .unwrap()
+    lock_within(store, 15)
         .update(|f| {
             f.state.on = true;
             f.state.last_scan = Some(now - SCAN_EVERY - 1);
@@ -255,6 +253,22 @@ fn turn_on_due(o: &Orchestrator, store: &Arc<Mutex<MonitorStore>>, now: i64) {
             command: "cargo test".into(),
         },
     );
+}
+
+/// The store handle's guard, or a failed test when it stays taken (a deadlocked monitor thread
+/// holds it forever).
+fn lock_within(
+    store: &Arc<Mutex<MonitorStore>>,
+    secs: u64,
+) -> std::sync::MutexGuard<'_, MonitorStore> {
+    let end = Instant::now() + Duration::from_secs(secs);
+    loop {
+        if let Ok(g) = store.try_lock() {
+            return g;
+        }
+        assert!(Instant::now() < end, "the monitor store stayed locked");
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 /// The fake's runs, by the stage of their folder.
@@ -407,6 +421,147 @@ fn the_verifier_cap_drops_only_while_a_stage_runs_and_off_kills_its_group() {
     until("the folder to go", 10, || monitor_folders(&fx).is_empty());
     let file = store.lock().unwrap().data().clone();
     assert!(!file.state.cursors.sources.contains_key("mon_run:pending"));
+}
+
+/// Review M6b (blocker): the tools' monitor desk is taken before the store by leader views, so
+/// the monitor thread never takes the desk while it holds the store: stages stopped by off (and
+/// ended ones, the same close path) are closed after the tick let the store go.
+#[test]
+fn leader_views_starting_while_stages_stop_never_deadlock_the_monitor() {
+    use std::sync::atomic::AtomicBool;
+    let fx = fx();
+    let mut o = owner(&fx);
+    let _leader = pin_leader(&o, &fx);
+    let env = Arc::clone(o.tools().unwrap());
+    let clock = FakeClock::at(T0);
+    assert!(o.start_monitor_with(setup(&o, &fx, "hang", &clock, None)));
+    let store = store_of(&o);
+
+    // A leader tab starting over and over: desk, then the store (a new grant's baseline).
+    let quit = Arc::new(AtomicBool::new(false));
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let views = {
+        let (env, quit) = (Arc::clone(&env), Arc::clone(&quit));
+        std::thread::spawn(move || {
+            let mut n = 1000;
+            while !quit.load(Ordering::SeqCst) {
+                env.start_leader_view(n, None);
+                n += 1;
+            }
+            let _ = done_tx.send(());
+        })
+    };
+    for k in 1..=4 {
+        // An hour apart: the hourly cap and the probe gap never hold a cycle back.
+        let now = T0 + k * 3600;
+        clock.set(now);
+        turn_on_due(&o, &store, now);
+        until("the stage", 30, || o.monitor_running());
+        lock_within(&store, 15).set_on(false).unwrap();
+        until("the stage to stop (no deadlock)", 15, || !o.monitor_running());
+    }
+    quit.store(true, Ordering::SeqCst);
+    done_rx
+        .recv_timeout(Duration::from_secs(15))
+        .expect("the leader views deadlocked with the monitor thread");
+    views.join().unwrap();
+    until("the folders to go", 10, || monitor_folders(&fx).is_empty());
+}
+
+/// Review M6b (minor): the verifier slot is the monitor's as soon as its state machine asks
+/// for a stage, before the launch; a stage that does not start gives it back.
+#[test]
+fn the_verifier_slot_is_reserved_when_a_stage_is_asked_for_and_freed_when_it_fails_to_start() {
+    use crate::orch::mon_run::{Spawner, StageRequest};
+    let fx = fx();
+    let mut o = owner(&fx);
+    let _leader = pin_leader(&o, &fx);
+    let env = Arc::clone(o.tools().unwrap());
+    let cap = env.configured_caps().max_verifiers;
+    let mut spawner = super::monitor::StageSpawner::new(Arc::clone(&env));
+    let req = StageRequest {
+        scan_id: format!("s{T0}"),
+        stage: crate::orch::mon_model::Stage::Scan,
+        digest: fx.paths.run_dir.join(format!("monitor/s{T0}-scan")),
+        brief: "brief".into(),
+        lines: Vec::new(),
+    };
+    let stage = spawner.spawn(&req).unwrap();
+    assert_eq!(env.caps().max_verifiers, cap - 1, "reserved before any launch");
+    drop(stage);
+    env.set_monitor_flags(false, false);
+
+    // A stage whose session cannot be spawned (no claude there): the slot comes back.
+    let clock = FakeClock::at(T0);
+    let mut s = setup(&o, &fx, "hang", &clock, None);
+    s.workers.claude = fx.root.join("bin/missing-claude");
+    // Slow ticks: the counted failure stays readable until a retry could run.
+    s.tick = Duration::from_millis(400);
+    assert!(o.start_monitor_with(s));
+    let store = store_of(&o);
+    turn_on_due(&o, &store, T0);
+    // The failed attempt is counted (a launch refused or a session that died at once).
+    until("the counted failure", 30, || {
+        let g = store.lock().unwrap();
+        g.data().state.cursors.sources.get("mon_run:failures") == Some(&1)
+    });
+    until("the slot back", 10, || env.caps().max_verifiers == cap);
+    assert!(runs(&fx, "scan").is_empty());
+}
+
+/// Review M6b (minor): a panic in a tick resets what the monitor published (one verifier slot
+/// less, the checkpoint nudge) and says so.
+#[test]
+fn a_panicking_tick_gives_the_slot_back_and_posts_a_notice() {
+    let fx = fx();
+    let mut o = owner(&fx);
+    let _leader = pin_leader(&o, &fx);
+    let env = Arc::clone(o.tools().unwrap());
+    let cap = env.configured_caps().max_verifiers;
+    let clock = FakeClock::at(T0);
+    assert!(o.start_monitor_with(setup(&o, &fx, "hang", &clock, None)));
+    let store = store_of(&o);
+    turn_on_due(&o, &store, T0);
+    until("the stage", 30, || runs(&fx, "scan").len() == 1);
+    until("the running flag", 10, || o.monitor_running());
+    assert_eq!(env.caps().max_verifiers, cap - 1);
+    let pid = runs(&fx, "scan")[0]["pid"].as_u64().unwrap();
+
+    let m = o.monitor.as_ref().unwrap();
+    m.shared().panic_next.store(true, Ordering::SeqCst);
+    until("the slot back", 10, || env.caps().max_verifiers == cap);
+    assert!(!o.monitor_running());
+    let notes = m.take_notices();
+    assert!(notes.iter().any(|n| n.contains("internal error")), "{notes:?}");
+    // The unwound state machine took its stage down with it.
+    until("the fake to die", 10, || !alive(pid));
+}
+
+#[test]
+fn draft_targets_match_the_rule_id_as_a_word_and_put_its_definition_first() {
+    use super::monitor::pick_targets;
+    let files = [
+        ("agents/a.md", "See BASE-12 and BASE-10 here.\n"),
+        ("agents/b.md", "Mentions BASE-1, nothing more.\n"),
+        ("agents/c.md", "x BASE-1x y\n"),
+        ("skills/d.md", "Uses BASE-1.\n"),
+        ("skills/e.md", "also BASE-1\n"),
+        ("skills/rules.md", "| ID | Rule |\n|---|---|\n| BASE-1 | the rule |\n"),
+    ];
+    let got = pick_targets(files.iter().copied(), &["BASE-1"]);
+    assert_eq!(got, ["skills/rules.md", "agents/b.md", "skills/d.md"]);
+    // A heading or a list item defines the rule too.
+    let got = pick_targets(
+        [("a.md", "mention BASE-1"), ("b.md", "## BASE-1 Scope\n")].into_iter(),
+        &["BASE-1"],
+    );
+    assert_eq!(got, ["b.md", "a.md"]);
+    let got = pick_targets(
+        [("a.md", "mention BASE-1"), ("b.md", "- **BASE-1**: scope\n")].into_iter(),
+        &["BASE-1"],
+    );
+    assert_eq!(got, ["b.md", "a.md"]);
+    assert!(pick_targets([("a.md", "BASE-12 only")].into_iter(), &["BASE-1"]).is_empty());
 }
 
 #[test]
