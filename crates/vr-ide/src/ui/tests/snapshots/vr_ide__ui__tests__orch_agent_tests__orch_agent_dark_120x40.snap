@@ -1,5 +1,6 @@
 ---
 source: crates/vr-ide/src/ui/tests/orch_agent_tests.rs
+assertion_line: 86
 expression: t.backend()
 ---
 " /home/user/DEV/vr-ide                                                  │ AI                                            "
@@ -10,7 +11,7 @@ expression: t.backend()
 "                                    │ RAM ░░░░░░░░░░░░░░░░░░░░░ —    —  │ event  (thinking)                             "
 "  START ──────────────────────────  │ SWP ░░░░░░░░░░░░░░░░░░░░░ —    —  │ tool   Bash {"command":"cargo check -p vr-ide…"
 "   + AI session   ctrl+f12          │ DSK ░░░░░░░░░░░░░░░░░░░░░ —    —  │ result Checking vr-ide v0.1.0 Finished `dev` …"
-"  ctrl+p  Go to file                │                                   │ tool   mcp__vr-ide-team__run_heavy {"command"…"
+"  ctrl+p  Go to file                │  Disk Cleanup                     │ tool   mcp__vr-ide-team__run_heavy {"command"…"
 "  f1      Command palette           │ LOAD                           —  │ error  {"state":"done","exit":101}            "
 "  ctrl+e  Explorer                  │ UP                             —  │ say    One test failed; fixing it.            "
 "  ctrl+o  Open file                 │                                   │ result success: Fixed the failing test; all g…"
