@@ -1315,11 +1315,16 @@ fn remote_file_quit_save_all_with_a_failed_server_save_stays_open() {
     fs::remove_file(fx.remote.join("a.txt")).unwrap();
     fs::create_dir(fx.remote.join("a.txt")).unwrap();
     run(&mut app, "app.quit");
+    assert!(matches!(
+        app.dialog.as_ref().map(|d| &d.action),
+        Some(DialogAction::Quit)
+    ));
     answer(&mut app, Outcome::Chosen(0));
     assert!(settle(&mut app, 10, |a| crate::place_jobs::pending(a) == 0));
     settle(&mut app, 1, |_| false);
     assert!(!app.quit, "{}", notices(&app));
     assert!(app.active_doc().unwrap().is_modified());
+    assert!(!notices(&app).is_empty(), "no notice of the failed save");
 }
 
 /// After a failed server save under Quit's Save All the window says why and keeps staying open

@@ -2388,8 +2388,8 @@ pub fn confirm_quit(app: &mut App) {
     app.terminal.quit_confirmed = true;
 }
 
-/// The answer to [`quit_allowed`]'s question: Quit anyway goes on with the quit (unsaved files
-/// still ask).
+/// The answer to [`quit_allowed`]'s terminals-only question: Quit anyway goes on with the quit.
+/// With unsaved files the terminals share the one `Quit` question (D199) and never reach here.
 pub fn answer_quit(app: &mut App, button: usize) {
     if button == 0 {
         app.terminal.quit_confirmed = true;
