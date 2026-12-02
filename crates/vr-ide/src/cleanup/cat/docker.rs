@@ -797,7 +797,13 @@ case "$*" in
   "ps -a --format {{json .}}") r=all ;;
   *) r=action ;;
 esac
-if [ -f "$R/$r.linger" ]; then setsid sleep "$(cat "$R/$r.linger")" & echo $! > "$R/linger.pid"; fi
+if [ -f "$R/$r.linger" ]; then
+  # The holder writes its pid after it left this group, and the fake waits for that: a holder
+  # still in the group when the fake exits is killed with it and frees the pipe.
+  setsid /bin/sh -c 'echo $$ > "$1/linger.pid"; exec sleep "$2"' sh "$R" "$(cat "$R/$r.linger")" &
+  n=0
+  while [ ! -s "$R/linger.pid" ] && [ "$n" -lt 3000 ]; do sleep 0.01; n=$((n+1)); done
+fi
 if [ -f "$R/$r.sleep" ]; then sleep "$(cat "$R/$r.sleep")"; fi
 if [ -f "$R/$r.out" ]; then cat "$R/$r.out"; fi
 if [ -f "$R/$r.code" ]; then exit "$(cat "$R/$r.code")"; fi
@@ -1598,10 +1604,9 @@ exit 0
         {
             let _ = rustix::process::kill_process(p, rustix::process::Signal::KILL);
         }
-        assert!(
-            took < crate::cleanup::prio::TERM_GRACE + Duration::from_secs(4),
-            "{took:?}"
-        );
+        // The holder lingers 30 s; a scan that waited for the held pipe would take that long.
+        // The bound sits well under it and well over what a loaded machine needs.
+        assert!(took < Duration::from_secs(20), "{took:?}");
         assert!(unavailable(&l, DANGLING).contains("stayed open"), "{l:?}");
         assert_eq!(items(&l, STOPPED).len(), 2, "the rest is scanned");
     }

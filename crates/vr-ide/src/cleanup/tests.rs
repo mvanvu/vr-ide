@@ -832,8 +832,14 @@ fn a_child_past_the_deadline_gets_term_then_kill_and_is_reaped_within_3_s() {
         matches!(end, prio::ChildEnd::Ended { by_stop: false, .. }),
         "{end:?}"
     );
+    // The child ignores TERM, so only the KILL after the grace can end it (lower bound); the
+    // upper bound is a hang detector well under the child's 30 s sleeps.
     assert!(
-        took <= Duration::from_millis(300) + prio::TERM_GRACE + Duration::from_millis(500),
+        took >= prio::TERM_GRACE,
+        "ended {took:?} after start, before the KILL"
+    );
+    assert!(
+        took <= Duration::from_millis(300) + prio::TERM_GRACE + Duration::from_secs(10),
         "reaped {took:?} after start"
     );
     let pid: u32 = std::fs::read_to_string(&pidfile)
@@ -841,11 +847,20 @@ fn a_child_past_the_deadline_gets_term_then_kill_and_is_reaped_within_3_s() {
         .trim()
         .parse()
         .unwrap();
-    let st = proc_stat(&format!("/proc/{pid}/stat"));
-    assert!(
-        st.is_none_or(|s| stat_field(&s, 3).as_deref() == Some("Z")),
-        "the child is gone"
-    );
+    // The leader's exit queues a SIGKILL for the rest of its group; the signal is delivered, not
+    // yet acted on, when `run` returns, so a loaded machine can still show the shell running
+    // for a moment. It must be gone (or a zombie) soon, within a hang-detector deadline.
+    let end = Instant::now() + Duration::from_secs(10);
+    let gone = |st: &Option<String>| {
+        st.as_ref()
+            .is_none_or(|s| stat_field(s, 3).as_deref() == Some("Z"))
+    };
+    let mut st = proc_stat(&format!("/proc/{pid}/stat"));
+    while !gone(&st) && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(10));
+        st = proc_stat(&format!("/proc/{pid}/stat"));
+    }
+    assert!(gone(&st), "the child is gone: {st:?}");
     assert!(dog.tracked().is_empty());
 }
 

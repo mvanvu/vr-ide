@@ -813,15 +813,19 @@ fn git_never_runs_on_the_ui_thread() {
     let f = Fixture::new();
     let p = f.commit("a.txt", "a\n", "c1");
     let (mut app, _) = test_app(&f.dir);
-    // Every git command sleeps, then leaves a marker, then runs. A git call made on the UI
-    // thread would have to finish (marker present) before the tick that made it returned, so
-    // "no marker after the ticks" proves nothing waited for git, without reading a wall clock
-    // that a loaded machine stretches (a 1.5 s bound failed at 1.79 s and a 5 s one at 6 s).
+    // Every git command waits for a gate file this test opens only after the ticks, then leaves
+    // a marker, then runs (the wait is capped at 120 s so a stray shim can not linger). A git
+    // call made on the UI thread would have to finish (marker present) before the tick that
+    // made it returned, and it can not while the gate is shut, so "no marker after the ticks"
+    // proves nothing waited for git. No wall clock is read, and no worker can touch the marker
+    // on its own however long a loaded machine stretches the ticks.
     let done = f.base.join("git-finished");
+    let gate = f.base.join("git-gate");
     app.git.options = shim_git(
         &f,
         &format!(
-            "sleep 30\ntouch '{}'\nexec {{git}} \"$@\"\n",
+            "n=0\nwhile [ ! -e '{}' ] && [ $n -lt 2400 ]; do sleep 0.05; n=$((n+1)); done\ntouch '{}'\nexec {{git}} \"$@\"\n",
+            gate.display(),
             done.display()
         ),
     );
@@ -836,10 +840,9 @@ fn git_never_runs_on_the_ui_thread() {
         app.tick(Instant::now());
         let _ = draw(&mut app, 80, 24);
     }
-    assert!(
-        !done.exists(),
-        "the UI thread waited for a git command to finish"
-    );
+    let waited = done.exists();
+    std::fs::write(&gate, "").unwrap();
+    assert!(!waited, "the UI thread waited for a git command to finish");
     app.git.shutdown();
 }
 

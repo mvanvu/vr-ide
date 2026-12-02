@@ -164,6 +164,10 @@ const LOCAL_STATE: &[&str] = &[
     // absolute local path) and the plugin's check run on a temp checkout under `<state>/team`;
     // git goes through vr-git-write. The monitor never runs for a remote window (AC-M14).
     "orch/mon_apply.rs",
+    // M7b: the D2 overrides, their index and proposal files under `<state>/team` and the leader's
+    // snapshot in the 0700 MCP run dir (fd-based, no-follow and owner checks of their own,
+    // SEC-M7); written only for a native leader, which a remote window never gets (SEC-O13).
+    "orch/mon_override.rs",
     // P4-3: the state-folder migration takes a `LocalPath` only (made by `At::local`), and the
     // team start refuses remote windows before it; no-follow checks of its own.
     "orch/migrate.rs",
