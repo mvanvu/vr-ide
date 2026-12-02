@@ -1299,8 +1299,9 @@ fn ws_remove(app: &mut App, arg: &str) -> Result<(), String> {
 
 /// No name: the workspace's own file, replacing only the version opened or saved last (a
 /// later change is refused). A name gets the `.vr-workspace` extension when it has none;
-/// another existing file is never replaced.
-fn ws_save(app: &mut App, arg: &str) -> Result<(), String> {
+/// another existing file is never replaced. `pub(crate)` for the place test past the command
+/// guard.
+pub(crate) fn ws_save(app: &mut App, arg: &str) -> Result<(), String> {
     let own = app.workspace.file().map(Path::to_path_buf);
     let path = if arg.is_empty() {
         own.clone().ok_or(app.t("slash.ws_no_file"))?
@@ -1314,6 +1315,11 @@ fn ws_save(app: &mut App, arg: &str) -> Result<(), String> {
             PathBuf::from(s)
         }
     };
+    // The file is on the active place's disk: a server's is `NotLocal` before any I/O, also
+    // when this runs past the command guard (`/ws save` is local-only).
+    let local = At::new(app.active_place(), &path)
+        .local()
+        .ok_or_else(|| format!("{}: {}", path.display(), vr_core::DocError::NotLocal))?;
     // place: guarded (/ws save is LocalOnly)
     let is_own = own.is_some_and(|f| f == path || path.canonicalize().is_ok_and(|p| p == f));
     // Its own file: only the version read or written last is replaced (D244); a hand edit or
@@ -1328,7 +1334,7 @@ fn ws_save(app: &mut App, arg: &str) -> Result<(), String> {
     } else {
         None
     };
-    app.save_workspace(&path, seen.as_ref()).map_err(|e| {
+    app.save_workspace(&local, seen.as_ref()).map_err(|e| {
         if is_own && e.ends_with(&vr_core::DocError::ChangedOnDisk.to_string()) {
             changed
         } else {

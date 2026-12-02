@@ -264,14 +264,17 @@ const MARKED: &[(&str, &str, usize)] = &[
     ("app.rs", "local-state", 3),
     // S13b: the go-to-file index of a place lists that place's own folders.
     ("app.rs", "own-place", 1),
-    ("app_workspace.rs", "guarded", 6),
+    // S13c: `save_workspace` takes its file as a `LocalPath`; a server place's folders go back
+    // to its own recent list and helper (`Workspace::on`).
+    ("app_workspace.rs", "local", 6),
+    ("app_workspace.rs", "own-place", 2),
     ("commands/completion.rs", "guarded", 1),
     // S10a2: per-section watches of an SSH place (its own section's folders); S13a: the two
     // `Tree::new` lines (no I/O; listings go through the place's file system).
     ("commands/explorer.rs", "guarded", 11),
     // S13a: `list_on` and `OpFs::back` hand a place's answer back to that place; S13b: the
-    // first folder of a place for a new file there (`Root::on`).
-    ("commands/explorer.rs", "own-place", 3),
+    // first folder of a place for a new file there (`Root::on`); S13c: a section's named folders.
+    ("commands/explorer.rs", "own-place", 4),
     // S13a: the local save of a LOCAL document (`.save()`).
     ("commands/file.rs", "guarded", 8),
     // S13b: Save As of a LOCAL document takes its target as a `LocalPath` (version and write).
@@ -279,8 +282,9 @@ const MARKED: &[(&str, &str, usize)] = &[
     // S13b: a path typed for an SSH place starts from that place's first folder.
     ("commands/file.rs", "own-place", 1),
     ("commands/search.rs", "guarded", 7),
-    // S13b: the active workspace folder of a place scopes that place's search.
-    ("commands/search.rs", "own-place", 1),
+    // S13b: the active workspace folder of a place scopes that place's search; S13c: the
+    // lexical scope check against a server place's own folders and the roots its search walks.
+    ("commands/search.rs", "own-place", 3),
     ("commands/slash.rs", "guarded", 7),
     ("commands/slash.rs", "local-state", 3),
     // S13b: a place's folder as the base, rename root and relative path of its own files.
@@ -298,8 +302,8 @@ const MARKED: &[(&str, &str, usize)] = &[
     ("git.rs", "guarded", 9),
     ("git.rs", "local-state", 2),
     // S13a: marks, branch and forget asked of the place's own git (SEC-S2); S13b: the folder
-    // that git shows for an SSH place.
-    ("git.rs", "own-place", 5),
+    // that git shows for an SSH place; S13c: the folders of a place's own git.
+    ("git.rs", "own-place", 6),
     // local-only (SEC-O13)
     ("orch/mcp.rs", "local-state", 1),
     // local-only (SEC-O13)
@@ -312,10 +316,18 @@ const MARKED: &[(&str, &str, usize)] = &[
     ("places.rs", "guarded", 1),
     // The LOCAL place's own file system (`Places::local`).
     ("places.rs", "local", 1),
+    // S13c: a connected place's first folder, for its own server tab.
+    ("places.rs", "own-place", 2),
     // S15: Forget lists and deletes the place's copies in vr-ide's own recovery folder.
     ("remote/forget.rs", "local-state", 4),
+    // S13c: a place's folders compared with the ones released on its own helper.
+    ("remote/lifecycle.rs", "own-place", 1),
+    // S13c: the folders a place reconnects to on its own server.
+    ("remote/mod.rs", "own-place", 1),
     ("ui/ai_changes.rs", "local-state", 1),
-    ("workspace.rs", "guarded", 8),
+    ("workspace.rs", "guarded", 5),
+    // S13c: a workspace file and `/ws open`'s path read as a `LocalPath`.
+    ("workspace.rs", "local", 3),
 ];
 
 /// Unmarked lines in a file another running task owns, reviewed as safe and waiting for their

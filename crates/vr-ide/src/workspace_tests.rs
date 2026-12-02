@@ -384,7 +384,8 @@ fn save_workspace_round_trips_and_never_overwrites_an_unseen_version() {
     let mut app = ws_app(&roots);
     app.recent_workspaces_file = Some(state.path().join("recent.toml"));
     let file = d.path().canonicalize().unwrap().join("team.vr-workspace");
-    app.save_workspace(&file, None).unwrap();
+    app.save_workspace(&crate::workspace::test_local(&file), None)
+        .unwrap();
     let text = std::fs::read_to_string(&file).unwrap();
     assert!(text.contains("\"a\"") && text.contains("\"b\""), "{text}");
     assert_eq!(app.workspace.file(), Some(file.as_path()));
@@ -393,18 +394,22 @@ fn save_workspace_round_trips_and_never_overwrites_an_unseen_version() {
         app.recent_workspaces.entries[0].file.as_deref(),
         Some(file.as_path())
     );
-    let (back, _) = Workspace::from_file(&file).unwrap();
+    let (back, _) = Workspace::from_file(&crate::workspace::test_local(&file)).unwrap();
     assert_eq!(back.paths(), roots);
 
     // An existing file is replaced only over the version the user was shown.
-    let err = app.save_workspace(&file, None).unwrap_err();
+    let err = app
+        .save_workspace(&crate::workspace::test_local(&file), None)
+        .unwrap_err();
     assert!(err.contains("exists"), "{err}");
     let local = vr_core::place::At::new(vr_core::place::PlaceId::LOCAL, &file)
         .local()
         .unwrap();
     let seen = vr_core::DiskVersion::of_local(&local).unwrap();
     std::fs::write(&file, "roots = [\"someone else\"]\n").unwrap();
-    let err = app.save_workspace(&file, Some(&seen)).unwrap_err();
+    let err = app
+        .save_workspace(&crate::workspace::test_local(&file), Some(&seen))
+        .unwrap_err();
     assert!(err.contains("changed"), "{err}");
     assert_eq!(
         std::fs::read_to_string(&file).unwrap(),
@@ -412,7 +417,8 @@ fn save_workspace_round_trips_and_never_overwrites_an_unseen_version() {
         "a concurrent writer's version is never overwritten"
     );
     let seen = vr_core::DiskVersion::of_local(&local).unwrap();
-    app.save_workspace(&file, Some(&seen)).unwrap();
+    app.save_workspace(&crate::workspace::test_local(&file), Some(&seen))
+        .unwrap();
     assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
 }
 
@@ -538,4 +544,42 @@ fn roots_carry_the_place_of_their_workspace() {
     assert!(!server.roots()[0].missing());
     let local = Workspace::single(roots[0].join("inner"));
     assert!(local.roots()[0].missing());
+
+    // S13c (S13b review m2): the folder lists are typed like `Root`'s accessors. This disk's
+    // come only out of a LOCAL workspace; `on` gives a workspace's folders to its own place.
+    assert_eq!(app.workspace.local_paths(), roots);
+    assert_eq!(app.workspace.on(PlaceId::LOCAL), roots);
+    assert!(app.workspace.on(PlaceId(2)).is_empty());
+    let named: Vec<PathBuf> = app
+        .workspace
+        .local_named_paths()
+        .into_iter()
+        .map(|(p, _)| p)
+        .collect();
+    assert_eq!(named, roots);
+    let inner = vec![roots[0].join("inner")];
+    assert!(
+        server.local_paths().is_empty(),
+        "no server path as a local one"
+    );
+    assert!(server.local_named_paths().is_empty());
+    assert!(server.on(PlaceId::LOCAL).is_empty());
+    assert_eq!(server.on(PlaceId(2)), inner);
+    // The recent entry and the workspace file hold this disk's folders only.
+    assert!(server.recent_entry().roots.is_empty());
+    assert_eq!(local.recent_entry().roots, inner);
+}
+
+/// S13c (S13b review m2): a server folder whose name is not UTF-8 is no local root that would
+/// stop a local file or list write.
+#[test]
+fn non_utf8_root_names_only_a_folder_of_this_disk() {
+    use std::os::unix::ffi::OsStrExt;
+    use vr_core::place::PlaceId;
+    let odd = PathBuf::from(std::ffi::OsStr::from_bytes(b"/srv/caf\xe9"));
+    let mut server = Workspace::empty_in(PlaceId(2));
+    server.add_checked(odd.clone()).unwrap();
+    assert_eq!(server.non_utf8_root(), None);
+    let local = Workspace::single(odd.clone());
+    assert_eq!(local.non_utf8_root(), Some(odd.as_path()));
 }

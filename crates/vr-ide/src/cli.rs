@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 
 use crate::detach::FOREGROUND_FLAG as FG;
 use crate::workspace::{Workspace, WorkspaceError};
+use vr_core::place::{At, PlaceId};
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Launch {
@@ -303,7 +304,11 @@ pub fn resolve(args: &[OsString], cwd: &Path) -> Result<Launch, CliError> {
             if args.len() > 1 {
                 return Err(CliError::TooManyArgs);
             }
-            let (workspace, refused) = Workspace::from_file(&target)
+            // The command line names files of this machine.
+            let (workspace, refused) = At::new(PlaceId::LOCAL, &target)
+                .local()
+                .ok_or(WorkspaceError::NoFolder)
+                .and_then(|f| Workspace::from_file(&f))
                 .map_err(|e| CliError::Workspace(target.clone(), e))?;
             return Ok(Launch {
                 workspace,
