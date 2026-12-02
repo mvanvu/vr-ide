@@ -692,6 +692,7 @@ write_failed = "Không lưu phiên: không ghi được {file}: {error}"
 [git]
 cannot_watch = "git: không theo dõi được .git ({error}); nhánh và dấu chỉ làm mới sau khi sửa"
 watch_failed = "git: {error}; nhánh và dấu chỉ làm mới sau khi sửa"
+parent_not_watched = "git: .git của kho nằm trên thư mục máy chủ nên không được theo dõi; nhánh và dấu chỉ làm mới sau khi sửa"
 blame_on = "Đã bật chú thích blame"
 blame_off = "Đã tắt chú thích blame"
 blame_not_utf8 = "Chú thích blame: {name} không phải văn bản UTF-8"
