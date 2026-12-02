@@ -833,10 +833,11 @@ fn a_child_past_the_deadline_gets_term_then_kill_and_is_reaped_within_3_s() {
     let dog = Watchdog::new();
     let dir = tempfile::tempdir().unwrap();
     let pidfile = dir.path().join("pid");
-    let script = format!(
-        "trap '' TERM; echo $$ > '{}'; sleep 30 & wait; sleep 30",
+    // Ignores SIGTERM; its waits end with this test process, or after `FAKE_MAX_SECS` at most.
+    let script = vr_core::testutil::tie_to_test(&format!(
+        "trap '' TERM; echo $$ > '{}'; @TEST_WAIT_MAX@ & wait; @TEST_WAIT_MAX@",
         pidfile.display()
-    );
+    ));
     let mut cmd = prio::command(&os(&["sh", "-c", &script]), Duration::from_secs(60));
     cmd.stdin(Stdio::null());
     let begun = Instant::now();
@@ -848,7 +849,8 @@ fn a_child_past_the_deadline_gets_term_then_kill_and_is_reaped_within_3_s() {
         "{end:?}"
     );
     // The child ignores TERM, so only the KILL after the grace can end it (lower bound); the
-    // upper bound is a hang detector well under the child's 30 s sleeps.
+    // upper bound is a hang detector far below the child's own end (the test's end, or
+    // `FAKE_MAX_SECS`).
     assert!(
         took >= prio::TERM_GRACE,
         "ended {took:?} after start, before the KILL"
@@ -2206,35 +2208,6 @@ fn a_window_without_a_state_folder_or_roots_writes_nothing() {
     tick(&mut app, t0);
     assert!(app.cleanup.registry_job.is_none());
     assert!(!state.join(DIR).exists());
-}
-
-#[test]
-fn a_remote_window_tick_does_nothing() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().join("proj");
-    std::fs::create_dir_all(&root).unwrap();
-    let state = state_in(dir.path());
-    let (mut app, probes, _) = tick_app(&root, &state);
-    let install = tempfile::tempdir().unwrap();
-    let (remote, _server) = vr_remote::testkit::remote(install.path());
-    let fs: Arc<dyn vr_fs::WorkspaceFs> =
-        Arc::new(crate::place_tests::ServerFs(vr_fs::LocalFs::new()));
-    app.become_remote(crate::place::RemotePlace::new(remote, fs))
-        .expect("a local window turns remote");
-    assert!(app.is_remote());
-    let t0 = Instant::now();
-    app.input_count += 1;
-    for later in [0, 31, 3600] {
-        assert!(!tick(&mut app, t0 + Duration::from_secs(later)));
-    }
-    assert!(!app.cleanup.busy(), "no janitor pass");
-    assert!(app.cleanup.registry_job.is_none(), "no registry entry");
-    assert_eq!(
-        app.cleanup.seen_input, 0,
-        "the input count is not even copied"
-    );
-    assert!(probes.calls.lock().unwrap().is_empty(), "no probe read");
-    assert!(!state.join(DIR).exists(), "no file written");
 }
 
 // ---- QC DC1 (adopted) ------------------------------------------------------------------------

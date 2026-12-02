@@ -1,7 +1,8 @@
 ---
 source: crates/vr-ide/src/remote_file_tests.rs
-expression: "format!(\"{title}\\n{message}\\n{buttons:?} selected={selected}\").replace(fx.local.parent().unwrap().to_str().unwrap(),\n\"<tmp>\").replace(app.remote().unwrap().info().host.as_str(), \"<host>\")"
+assertion_line: 333
+expression: "format!(\"{title}\\n{message}\\n{buttons:?} selected={selected}\").replace(fx.local.parent().unwrap().to_str().unwrap(),\n\"<tmp>\").replace(info(&app).host.as_str(), \"<host>\")"
 ---
 Link Leaves the Workspace
-k is a link to ../outside.txt, outside the workspace folder on <host>. Open it from there? Saving through the link stays refused.
+k is a link to ../outside.txt, outside the workspace folder on devbox. Open it from there? Saving through the link stays refused.
 ["Open", "Cancel"] selected=1

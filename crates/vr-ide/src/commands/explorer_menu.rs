@@ -1,6 +1,7 @@
 //! The explorer's right-click menu (T23, D262): the explorer key actions for the row under
 //! the pointer. An item only runs the `explorer.*` command its key runs, on the row the
-//! right click selected, so the menu and the keys can never act differently. Drawn by
+//! right click selected, so the menu and the keys can never act differently. The header of an
+//! SSH place's section has its own menu: `remote.forget` on that place (S15). Drawn by
 //! `ui::explorer_menu`.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, MouseButton, MouseEvent, MouseEventKind};
@@ -136,17 +137,29 @@ fn screen(app: &App) -> Rect {
 pub fn open(app: &mut App, column: u16, row: u16) {
     let ex = &app.explorer;
     if ex.current().is_some_and(|r| r.header) {
-        // A section header has no menu: its x button and a click are its actions.
+        // The section menu of an SSH place: its x button and a click stay its other actions.
+        if !ex.cursor_place().is_local() {
+            let items = vec![Item {
+                label: app.t("rforget.menu"),
+                command: "remote.forget",
+                key: app.display_key("remote.forget").unwrap_or_default(),
+                enabled: true,
+            }];
+            show(app, items, column, row);
+        }
         return;
     }
-    // A row of another place's section: only Copy, Cut and Paste are offered (the other
-    // file commands act on the window's own folders for now; paste checks the place).
-    let here = ex.cursor_place() == ex.place;
-    let rename = here && ex.current().is_some_and(|r| r.depth > 0);
+    // Every file command acts on the row's own place; the rows of a disconnected section
+    // (its folder names only) take none, so they are dimmed there.
+    let row_place = ex.cursor_place();
+    let here = row_place == ex.place;
+    let live = here || ex.section(row_place).is_some_and(|s| s.live);
+    let rename = live && ex.current().is_some_and(|r| r.depth > 0);
     let (paths, _) = super::explorer::targets(app);
-    let paste = !ex.copied.is_empty();
+    let paste = live && !ex.copied.is_empty();
     // A root row of a workspace with several roots also takes that root out of the
-    // workspace (W-2); the last root stays (D241), so one root never offers it.
+    // workspace (W-2); the last root stays (D241), so one root never offers it. Only the
+    // window's own roots: a section's folders are its place's.
     let remove_root = here && ex.is_multi() && ex.current().is_some_and(|r| r.depth == 0);
     let mut items: Vec<Item> = ITEMS
         .iter()
@@ -155,11 +168,11 @@ pub fn open(app: &mut App, column: u16, row: u16) {
             command,
             key: app.display_key(command).unwrap_or_default(),
             enabled: match command {
-                "explorer.new" => here,
+                "explorer.new" => live,
                 "explorer.rename" => rename,
                 "explorer.paste" => paste,
                 "explorer.copy" | "explorer.cut" => !paths.is_empty(),
-                _ => here && !paths.is_empty(),
+                _ => live && !paths.is_empty(),
             },
         })
         .collect();
@@ -170,8 +183,9 @@ pub fn open(app: &mut App, column: u16, row: u16) {
                 label,
                 command,
                 key: app.display_key(command).unwrap_or_default(),
-                // Replace in Folder is local only for now (place table): dimmed on a server.
-                enabled: !(app.is_remote() && command == "explorer.replace_folder"),
+                // Replace in Folder is local only for now (place table): dimmed on a server
+                // folder (a row of an SSH section).
+                enabled: !(!row_place.is_local() && command == "explorer.replace_folder"),
             });
         }
     }
@@ -185,6 +199,11 @@ pub fn open(app: &mut App, column: u16, row: u16) {
             enabled: true,
         });
     }
+    show(app, items, column, row);
+}
+
+/// Puts the menu of `items` at the pointer cell (the first enabled item highlighted).
+fn show(app: &mut App, items: Vec<Item>, column: u16, row: u16) {
     let selected = items.iter().position(|i| i.enabled).unwrap_or(0);
     let mut menu = Menu {
         items,

@@ -238,7 +238,9 @@ pub(crate) fn for_session(
     account: Option<&str>,
     kind: Kind<'_>,
 ) -> Vec<String> {
-    if app.is_remote() || tool.name != spawn::TEAM_TOOL || kind.plugin_dir().is_none() {
+    // Only a local session gets here (`ai::start_program` refuses another place first), so the
+    // local config read is this machine's own session's (SEC-R19).
+    if tool.name != spawn::TEAM_TOOL || kind.plugin_dir().is_none() {
         return Vec::new();
     }
     let Some(config) = config_dir(app, account) else {

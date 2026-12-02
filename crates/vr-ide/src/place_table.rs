@@ -28,11 +28,10 @@ const WORKSPACE_FILE: Where = LocalOnly("Saving a workspace file");
 pub const RECENT_WORKSPACES: Where = LocalOnly("Opening a recent workspace");
 /// SEC-R8: the folder picker lists the local disk, so a remote window never opens it.
 pub const LOCAL_FOLDER: Where = LocalOnly("Opening a local folder");
-/// AC-R19: a remote window opens no plain `ssh` tab. A plain `ssh` tab runs on this machine
-/// and its folder is LOCAL (`commands::ssh` `active_base`), so with the old remote window gone
-/// it becomes `Any`; S10a makes that change when `place_allows` follows the active place (B5:
-/// until then `place_tests` keeps asserting this row).
-const PLAIN_SSH: Where = LocalOnly("A plain SSH tab");
+/// A plain `ssh` tab runs `ssh` on this machine and its folder is LOCAL (`commands::ssh`
+/// `active_base`), whatever place is active: with the old remote window gone (AC-R19 was
+/// about that window) it runs from every place.
+const PLAIN_SSH: Where = Any;
 /// T4a: the team copy and its `--plugin-dir` path are on the local disk; a server claude
 /// could not load them.
 const AI_TEAM: Where = LocalOnly("The AI team");
@@ -131,6 +130,9 @@ pub const COMMANDS: &[(&str, Where)] = &[
     // Act on the window's own link; a local window gets "not connected".
     ("remote.disconnect", Any),
     ("remote.retry", Any),
+    // S15: acts on the command's SSH place (the active one, else the window's only one) and
+    // vr-ide's own records of its target; no workspace path of any place is touched.
+    ("remote.forget", Any),
     ("ai.toggle", Placed),
     ("ai.new", Placed),
     ("ai.next", Any),
@@ -140,9 +142,12 @@ pub const COMMANDS: &[(&str, Where)] = &[
     ("ai.rename", Any),
     ("ai.close", Any),
     ("ai.start_team", AI_TEAM),
+    // AW-4: downloads into the local state folder's plugin clone and snapshots.
+    ("ai.team_update", AI_TEAM),
     ("ai.clear_context", AI_CLEAR),
-    // AW-1: a state flag of this vr-ide; a remote window's sessions get the screen fallback.
-    ("ai.away", Any),
+    // AW-5: types the plugin's command into the active claude tab of this machine only.
+    ("ai.team_hangs_up", AI_TEAM),
+    ("ai.team_iam_back", AI_TEAM),
     ("ai.changes", AI_CHANGES),
     ("ai.keep", AI_CHANGES),
     ("ai.revert", AI_CHANGES),
@@ -156,6 +161,7 @@ pub const COMMANDS: &[(&str, Where)] = &[
     ("team.report", TEAM_BOARD),
     // M8: the Monitor view reads the local monitor store; the switch writes it.
     ("team.monitor", TEAM_MONITOR),
+    ("team.monitor_destination", TEAM_MONITOR),
     ("team.monitor_toggle", TEAM_MONITOR),
 ];
 

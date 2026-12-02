@@ -626,7 +626,7 @@ fn writes_into_vr_ides_own_folders_are_denied() {
     r.own.push(config.clone());
     for p in [
         roots_file.clone(),
-        state.join("ai-away"),
+        state.join("ai-state"),
         config.join("settings.toml"),
         a.join("../state/ai-usage/y.json"),
     ] {
@@ -651,7 +651,7 @@ fn writes_into_vr_ides_own_folders_are_denied() {
     }
     // Through a link in a root.
     symlink(&state, a.join("st")).unwrap();
-    let input = call("Write", json!({ "file_path": a.join("st/ai-away") }), None);
+    let input = call("Write", json!({ "file_path": a.join("st/ai-state") }), None);
     assert_eq!(decide(&input, Some(&r)), Decision::Deny(OWN));
     // The exempt parts.
     for p in [
@@ -1153,7 +1153,7 @@ fn a_session_may_write_only_its_own_hand_off_file() {
             assert_eq!(hook(file, tool, &own), Decision::Silent, "{tool}");
             assert_eq!(hook(file, tool, &other), Decision::Deny(OWN), "{tool}");
             assert_eq!(
-                hook(file, tool, &state.join("ai-away")),
+                hook(file, tool, &state.join("ai-state")),
                 Decision::Deny(OWN),
                 "{tool}"
             );
@@ -1162,7 +1162,7 @@ fn a_session_may_write_only_its_own_hand_off_file() {
         assert_eq!(decide(&echo(&own), r.as_ref()), Decision::Silent);
         assert_eq!(decide(&echo(&other), r.as_ref()), Decision::Deny(OWN));
         assert_eq!(
-            decide(&echo(&state.join("ai-away")), r.as_ref()),
+            decide(&echo(&state.join("ai-state")), r.as_ref()),
             Decision::Deny(OWN)
         );
     };
@@ -1240,10 +1240,7 @@ fn a_session_that_lost_a_root_restarts_without_it() {
     e.idle(0);
     let (serial, pid) = (e.app.ai.sessions[0].serial, e.app.ai.sessions[0].tab.pid());
     e.remove(&b);
-    assert!(
-        e.app.away.restarts.get(&serial).is_some_and(|r| r.roots),
-        "planned"
-    );
+    assert!(e.app.ai.restarts.contains_key(&serial), "planned");
     let l = e.pass_until_starts(2);
     let second = &l[1];
     let bs = b.to_str().unwrap();
@@ -1261,12 +1258,42 @@ fn a_session_that_lost_a_root_restarts_without_it() {
     let now = read_roots(&file).unwrap();
     assert_eq!((now.current, now.revoked), (vec![e.a.clone()], vec![]));
     assert_ne!(e.app.ai.sessions[0].tab.pid(), pid);
-    assert!(e.app.away.restarts.is_empty());
+    assert!(e.app.ai.restarts.is_empty());
     // A root added while it runs needs no restart (the argv never named it).
     e.idle(0);
     let c = e.add("c");
     e.remove(&c);
-    assert!(e.app.away.restarts.is_empty());
+    assert!(e.app.ai.restarts.is_empty());
+}
+
+/// A draft whose first line is empty (its text on the row below the prompt) is a draft: the
+/// planned restart waits and the run is never hung up over it.
+#[test]
+fn a_planned_restart_waits_over_a_draft_below_an_empty_prompt_row() {
+    let mut e = Env::new();
+    let b = e.add("b");
+    let real = e.d.path().join("versions/2.1.332");
+    let text = std::fs::read_to_string(&real).unwrap();
+    let draft = text.replace(r"\342\235\257 \n", r"\342\235\257 \n  fix the login test\n");
+    assert_ne!(draft, text);
+    std::fs::write(&real, draft).unwrap();
+    e.start(0);
+    e.starts(1);
+    e.idle(0);
+    crate::ai_tests::wait_for(&e.app, 0, |s| s.contains("fix the login test"));
+    let (serial, pid) = (e.app.ai.sessions[0].serial, e.app.ai.sessions[0].tab.pid());
+    e.remove(&b);
+    assert!(e.app.ai.restarts.contains_key(&serial), "planned");
+    let t0 = Instant::now();
+    while t0.elapsed() < Duration::from_millis(2500) {
+        pass(&mut e.app, Instant::now());
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(e.app.ai.sessions[0].tab.pid(), pid);
+    assert!(e.app.ai.sessions[0].running());
+    assert!(e.app.ai.restarts.contains_key(&serial), "still planned");
+    let log = std::fs::read_to_string(&e.log).unwrap();
+    assert_eq!(log.lines().filter(|l| *l == "END").count(), 1, "{log}");
 }
 
 /// A restart (Enter on an ended session) gets the roots open now, with the grant on.
@@ -1379,50 +1406,6 @@ fn the_setting_off_grants_nothing() {
         .collect();
     assert!(!names.iter().any(|n| n.ends_with(".roots")), "{names:?}");
     assert_eq!(for_session(&e.app, &e.app.settings.ai_tools[0]), None);
-}
-
-/// A session started with away mode's settings keeps their `dontAsk` (D141: the grant sets no
-/// mode on the argv, which would override it); the allows stay. `dontAsk` runs only what needs
-/// no prompt and what an allow rule names, so it never runs `rm`/`mv`/`cp`/`sed` unasked.
-#[test]
-fn a_session_started_while_away_keeps_dont_ask() {
-    let mut e = Env::new();
-    crate::ai::away::set(&mut e.app, true);
-    assert!(crate::ai::away::is_on(&mut e.app));
-    e.start(0);
-    let l = &e.starts(1)[0];
-    assert!(
-        !l.argv.iter().any(|w| w == "--permission-mode"),
-        "{:?}",
-        l.argv
-    );
-    assert_eq!(l.settings["permissions"]["defaultMode"], "dontAsk");
-    assert!(!allows(&l.settings).is_empty());
-    // Away's hook and ours sit side by side.
-    hook_file(&l.settings);
-    assert_eq!(
-        l.settings["hooks"]["PreToolUse"].as_array().unwrap().len(),
-        2
-    );
-}
-
-/// Away mode rewriting a running session's settings keeps the roots hook and the allows.
-#[test]
-fn away_mode_edits_keep_the_roots_hook() {
-    let mut e = Env::new();
-    e.start(0);
-    let settings = e.starts(1)[0].settings.clone();
-    let on = crate::ai::away::edit_settings(
-        &settings,
-        Some(("'x' --ai-away-hook '/s'", "'x' --ai-away-stop-hook '/s'")),
-    )
-    .unwrap();
-    let off = crate::ai::away::edit_settings(&on, None).unwrap();
-    for v in [&on, &off] {
-        hook_file(v);
-        assert_eq!(allows(v), allows(&settings));
-    }
-    assert_eq!(off, settings);
 }
 
 /// The roots file goes with the session's other files; one the folder check refuses to

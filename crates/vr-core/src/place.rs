@@ -112,9 +112,10 @@ impl At {
     }
 
     /// The path when it is on `place`. Only a place's own file system calls it, with its own
-    /// id (vr-fs `PlaceFs`), and vr-ide's server shell start (`spawn_remote` in
-    /// `commands/terminal.rs`), with the id of the place it starts on, to send that place's
-    /// folder (a path of another place gives `None`: nothing is sent). Everything else goes
+    /// id (vr-fs `PlaceFs`). In vr-ide each call is a reviewed exception that hands the path
+    /// back to that same place only (its server shell start, its own git's lookups, its own
+    /// section's tree), marked `own-place` and counted by vr-ide's place audit
+    /// (`place_audit_tests.rs`); a path of another place gives `None`. Everything else goes
     /// through [`At::local`] or that file system.
     #[doc(hidden)]
     pub fn on(&self, place: PlaceId) -> Option<&Path> {

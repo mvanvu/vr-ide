@@ -688,8 +688,8 @@ fn the_real_hook_guards_shell_commands_and_hand_off_files() {
     silent(&s.run(&cmd, &echo(&own)), "own hand-off, shell");
     denied(&s.run(&cmd, &echo(&other)), "other hand-off, shell");
     denied(
-        &s.run(&cmd, &echo(&s.state.join("ai-away"))),
-        "ai-away, shell",
+        &s.run(&cmd, &echo(&s.state.join("ai-state"))),
+        "ai-state, shell",
     );
     for t in ["Write", "Edit", "MultiEdit", "NotebookEdit"] {
         let key = if t == "NotebookEdit" {

@@ -4,7 +4,6 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -22,12 +21,11 @@ use crate::app_tests::test_app;
 use crate::commands::CmdArgs;
 use crate::commands::terminal::{self as term, LineTarget, TermTab};
 use crate::i18n::Lang;
-use crate::place::RemotePlace;
 use crate::places::{Live, PlaceId, SshState, SshWorkspace};
 use crate::slash_tests::notices;
-use crate::terminal_tests::{frame_text, tab, wait_text};
+use crate::terminal_tests::{frame_text, tab, wait_screen, wait_text};
 
-const WAIT: Duration = Duration::from_secs(10);
+const WAIT: Duration = Duration::from_secs(30);
 
 /// A remote window over the testkit helper: the connection, its install folder and the
 /// window's place file system (for a supervisor).
@@ -52,8 +50,19 @@ fn remote_app_after(root: &Path, before: impl FnOnce(&mut App)) -> (App, Server)
     let install = tempfile::tempdir().unwrap();
     let (remote, handle) = testkit::remote(install.path());
     let fs = RemoteFs::new(remote.clone());
-    app.become_remote(RemotePlace::new(remote.clone(), Arc::new(fs.clone())))
-        .expect("a local window turns remote");
+    // The folders LOCAL had become the SSH place's (the testkit server serves this machine's
+    // paths); LOCAL keeps none.
+    let roots = std::mem::replace(&mut app.workspace, crate::workspace::Workspace::empty()).paths();
+    app.roots_changed();
+    for r in &roots {
+        fs.open_root(r).expect("the helper opens the folder");
+    }
+    let kept = app.terminal.tabs.len();
+    crate::app_tests::ssh_place(&mut app, "devbox", remote.clone(), fs.clone(), roots);
+    // The place's own SSH tab is not one of the cases' tabs; the tabs `before` made stay.
+    while app.terminal.tabs.len() > kept {
+        term::close_tab(&mut app, kept);
+    }
     (
         app,
         Server {
@@ -242,7 +251,9 @@ fn remote_terminal_without_a_folder_starts_in_the_servers_home() {
     }
     let (_d, root) = project();
     let (mut app, s) = remote_app(&root);
-    app.workspace = crate::workspace::Workspace::empty();
+    // The SSH place holds no folder (S10a2: the folders are the place's, not the window's).
+    let place = app.places.all()[0].id();
+    app.places.ssh_mut(place).unwrap().ws = crate::workspace::Workspace::empty();
     new_terminal(&mut app);
     assert_eq!(
         tab(&app).cwd,
@@ -441,31 +452,6 @@ fn remote_terminal_a_tab_closed_while_starting_leaves_no_shell_on_the_server() {
 // ---- AC-R15 (D32): a drop ends the tab, Enter restarts after the reconnect ------------------
 
 #[test]
-fn remote_terminal_restart_of_a_local_tab_sends_no_local_folder_to_the_server() {
-    let (_d, root) = project();
-    let (_l, local) = project();
-    let local_dir = local.join("only-here");
-    let (mut app, _s) = remote_app_after(&root, |app| {
-        // An exited local shell left from before the window turned remote.
-        let mut t = TermTab::fake(Grid::default(), "bash", TermStatus::Exited(0));
-        t.cwd = Some(local_dir.clone());
-        app.terminal.tabs.push(t);
-    });
-    focus_terminal(&mut app);
-    key(&mut app, KeyCode::Enter);
-    let t = tab(&app);
-    assert!(t.is_remote(), "{}", notices(&app));
-    assert_eq!(
-        t.cwd.as_deref(),
-        Some(root.as_path()),
-        "the server workspace folder, never the local {}",
-        local_dir.display()
-    );
-    line(&mut app, "echo qp:$PWD:$((2*21))");
-    wait_text(&app, &format!("qp:{}:42", root.display()));
-}
-
-#[test]
 fn remote_terminal_drop_shows_connection_lost_enter_says_not_connected_and_restarts_after_reconnect()
  {
     let (_d, root) = project();
@@ -561,7 +547,15 @@ fn remote_terminal_a_start_the_server_refuses_shows_why_in_the_tab() {
     let (_d, root) = project();
     let (mut app, _s) = remote_app(&root);
     let gone = root.join("gone");
-    assert!(term::add_tab_in(&mut app, &gone));
+    // A server tab of the SSH place in a folder its server does not have.
+    let place = app.places.all()[0].id();
+    let at = vr_core::place::At::new(place, gone.clone());
+    assert!(term::add_ssh_main_tab(
+        &mut app,
+        place,
+        Some(at),
+        "devbox".into()
+    ));
     wait_status(&app, TermStatus::Exited(vr_remote::pty::END_UNKNOWN));
     // The tab ends as soon as the reason is written to its pipe; the emulator may draw the
     // text a little later.
@@ -583,83 +577,7 @@ fn remote_terminal_while_disconnected_no_tab_is_started() {
 
 // ---- AC-R19: no plain ssh from a remote window ----------------------------------------------
 
-/// An `ssh` stand-in that logs each session start and fails its login.
-const FAILING_SSH: &str = r#"#!/bin/sh
-dir=$(dirname "$0")
-if [ "$1" = "-G" ]; then echo "permitlocalcommand no"; exit 0; fi
-printf 'S %s\n' "$*" >> "$dir/log"
-echo "Permission denied (publickey)."
-exit 255
-"#;
-
-#[test]
-fn remote_terminal_enter_on_an_ended_plain_ssh_tab_shows_the_guard_and_runs_no_ssh() {
-    let (_d, root) = project();
-    let fx = tempfile::tempdir().unwrap();
-    let shim = fx.path().join("ssh");
-    crate::ssh_tests::write_executable(&shim, FAILING_SSH);
-    let home = fx.path().join("home");
-    std::fs::create_dir_all(home.join(".ssh")).unwrap();
-    std::fs::write(home.join(".ssh/config"), "").unwrap();
-    let log = fx.path().join("log");
-    let starts = || {
-        std::fs::read_to_string(&log)
-            .unwrap_or_default()
-            .lines()
-            .count()
-    };
-    let (mut app, _s) = remote_app_after(&root, |app| {
-        app.ssh.bin = Some(shim.clone());
-        app.ssh.home = Some(home.clone());
-        app.ssh.recent_file = Some(fx.path().join("ssh-recent"));
-        crate::commands::ssh::connect(app, "web1").expect("a local plain ssh tab");
-        let deadline = Instant::now() + WAIT;
-        while !app
-            .terminal
-            .tabs
-            .first()
-            .is_some_and(|t| t.ssh.is_some() && t.status() == TermStatus::Exited(255))
-        {
-            assert!(Instant::now() < deadline, "the ssh tab ends");
-            term::refresh(app);
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    });
-    assert_eq!(starts(), 1);
-    focus_terminal(&mut app);
-    key(&mut app, KeyCode::Enter);
-    let refused = crate::place::not_available(Lang::En, "A plain SSH tab");
-    assert!(notices(&app).contains(&refused), "{}", notices(&app));
-    assert_eq!(app.terminal.tabs.len(), 1);
-    assert!(tab(&app).ssh.is_some() && !tab(&app).is_remote());
-    assert_eq!(tab(&app).status(), TermStatus::Exited(255));
-    std::thread::sleep(Duration::from_millis(200));
-    assert_eq!(starts(), 1, "no local ssh ran again");
-}
-
 // ---- SEC-R8: no local program, no local path ------------------------------------------------
-
-#[test]
-fn remote_terminal_spawn_sized_refuses_a_local_program_in_a_remote_window() {
-    let (_d, root) = project();
-    let (app, _s) = remote_app(&root);
-    let output = Arc::new(AtomicBool::new(false));
-    let marker = root.join("ran-locally");
-    let r = term::spawn_program(
-        &app,
-        &output,
-        Path::new("/bin/sh"),
-        vec!["-c".into(), format!("touch {}", marker.display()).into()],
-        &root,
-        vr_term::SpawnExtras::default(),
-    );
-    assert!(
-        r.is_err(),
-        "a local program never starts in an SSH workspace"
-    );
-    std::thread::sleep(Duration::from_millis(200));
-    assert!(!marker.exists());
-}
 
 #[test]
 fn remote_terminal_session_snapshot_keeps_no_server_folder() {
@@ -768,14 +686,15 @@ fn new_tab_from(app: &mut App, focus: crate::app::Focus, last: PlaceId) {
 /// The active tab's `$PWD`, as its shell prints it.
 fn shell_pwd(app: &mut App, tag: &str) -> String {
     line(app, &format!("echo {tag}:$PWD:$((40+2))"));
-    let screen = wait_text(app, ":42");
-    let start = screen
-        .rfind(&format!("{tag}:/"))
-        .expect("the printed folder")
-        + tag.len()
-        + 1;
-    let rest = &screen[start..];
-    rest[..rest.find(":42").unwrap()].to_string()
+    // Waits for this command's own output: an earlier one on the same screen also ends in `:42`,
+    // and the echoed command line holds neither `{tag}:/` nor `:42`.
+    let printed = |s: &str| -> Option<String> {
+        let start = s.rfind(&format!("{tag}:/"))? + tag.len() + 1;
+        let rest = &s[start..];
+        Some(rest[..rest.find(":42")?].to_string())
+    };
+    let screen = wait_screen(app, tag, |s| printed(s).is_some());
+    printed(&screen).expect("the printed folder")
 }
 
 /// AC-S1: with an SSH place active, a new terminal is a server PTY of that place in its first
@@ -783,11 +702,13 @@ fn shell_pwd(app: &mut App, tag: &str) -> String {
 /// starts on this machine; Enter on an ended tab starts it again on its own place.
 #[test]
 fn remote_terminal_new_terminal_in_ssh_place_starts_on_server() {
+    if in_clean_home("remote_terminal_new_terminal_in_ssh_place_starts_on_server") {
+        return;
+    }
     use crate::app::Focus;
     let (_l, local) = project();
     let (_d, server) = project();
     let (mut app, _s, id) = local_app_with_place(&local, &[&server]);
-    assert!(!app.is_remote(), "the window itself stays local");
 
     new_tab_from(&mut app, Focus::Editor, id);
     let t = tab(&app);

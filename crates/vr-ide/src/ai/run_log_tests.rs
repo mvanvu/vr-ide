@@ -33,7 +33,6 @@ fn switch(at: i64, from: Option<&str>, to: Option<&str>, reason: Reason) -> Even
         to: to.map(str::to_string),
         reason,
         team: false,
-        away: false,
         limited_until: None,
         from_five_hour: None,
         from_seven_day: None,
@@ -177,4 +176,33 @@ fn run_log_refuses_links_and_out_of_bounds_events() {
     std::os::unix::fs::symlink(&dir, state2.join(DIR)).unwrap();
     assert!(append(&state2, &usage(T0, None, 1.0)).is_err());
     assert!(std::fs::read_dir(&dir).unwrap().next().is_none());
+}
+
+/// A `switch` line written before vr-ide's away mode was removed carries `"away":true`: it still
+/// reads as that switch, not as a skipped line.
+#[test]
+fn an_old_switch_line_with_the_away_field_still_reads() {
+    use std::io::Write as _;
+    let (_d, state) = state();
+    append(&state, &usage(T0, Some("work"), 40.0)).unwrap();
+    let old = format!(
+        "{{\"kind\":\"switch\",\"at\":{},\"tool\":\"claude\",\"from\":\"work\",\"to\":\"home\",\
+         \"reason\":\"limit\",\"team\":false,\"away\":true}}\n",
+        T0 + 60
+    );
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(file(&state, FILE))
+        .unwrap()
+        .write_all(old.as_bytes())
+        .unwrap();
+    let log = read(&state).unwrap();
+    assert_eq!(log.skipped, 0, "{:?}", log.events);
+    assert_eq!(
+        log.events,
+        [
+            usage(T0, Some("work"), 40.0),
+            switch(T0 + 60, Some("work"), Some("home"), Reason::Limit),
+        ]
+    );
 }

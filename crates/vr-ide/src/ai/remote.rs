@@ -291,6 +291,13 @@ pub(crate) fn open_tool(app: &mut App, place: PlaceId, name: &str) -> Result<(),
         _ if fixed => return act(app, place, &tool.name),
         _ => {}
     }
+    if remote_of(app, place).is_none() {
+        // Nobody can answer a place without a connection: no start is left waiting (a later
+        // answer after a reconnect must not start what was asked now), and it says so at once.
+        app.ai.remote_tools.entry(place).or_default().then = None;
+        let host = host(app, place);
+        return Err(app.tf("remote_ai.not_connected", &[("host", &host)]));
+    }
     app.ai.remote_tools.entry(place).or_default().then = Some(tool.name.clone());
     ask(app, place);
     Ok(())

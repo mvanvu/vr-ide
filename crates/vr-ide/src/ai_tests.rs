@@ -1629,7 +1629,6 @@ fn group_writable_state_gets_no_log_write() {
         to: Some("b".into()),
         reason: Reason::User,
         team: false,
-        away: false,
         limited_until: None,
         from_five_hour: None,
         from_seven_day: None,
@@ -1714,7 +1713,6 @@ fn damaged_line_skipped_and_cap_holds_with_real_cap() {
         &repo,
         Some(&state),
         crate::i18n::Lang::En,
-        0,
         1_800_000_100,
         &crate::ai::limits::Zone::fixed("UTC", 0),
     )

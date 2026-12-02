@@ -128,8 +128,6 @@ pub struct Input<'a> {
     /// The workspace folder's key ([`crate::orch::mon_store::repo_key`]), which its
     /// [`Event::Run`]s carry.
     pub repo: Option<&'a str>,
-    /// Prompts refused in the away period under way.
-    pub refused: u32,
     /// When the report is built.
     pub now: i64,
 }
@@ -201,7 +199,7 @@ pub fn build(lang: Lang, input: &Input<'_>, zone: &Zone) -> String {
             .collect()
     });
     tasks(&mut out, lang, board, zone);
-    waiting(&mut out, lang, board.ok(), input.refused);
+    waiting(&mut out, lang, board.ok());
     let (Some(log), Some(events)) = (input.log, events) else {
         let _ = writeln!(
             out,
@@ -223,18 +221,10 @@ pub fn build(lang: Lang, input: &Input<'_>, zone: &Zone) -> String {
     out
 }
 
-/// What waits for the user: the prompts refused while away and the blocked rows.
-fn waiting(out: &mut String, lang: Lang, board: Option<&Board>, refused: u32) {
+/// What waits for the user: the blocked rows.
+fn waiting(out: &mut String, lang: Lang, board: Option<&Board>) {
     let _ = writeln!(out, "## {}\n", i18n::t(lang, "run_report.waiting_title"));
     let mut any = false;
-    if refused > 0 {
-        let _ = writeln!(
-            out,
-            "- {}",
-            i18n::tf(lang, "run_report.waiting_refused", &[("n", &refused)])
-        );
-        any = true;
-    }
     for r in board.iter().flat_map(|b| &b.rows) {
         if r.status_kind() == Some(Status::Blocked) {
             let _ = writeln!(
@@ -436,7 +426,6 @@ fn switches(out: &mut String, lang: Lang, events: &[&Event], zone: &Zone) {
             to,
             reason,
             team,
-            away,
             limited_until,
             from_five_hour,
             from_seven_day,
@@ -468,9 +457,6 @@ fn switches(out: &mut String, lang: Lang, events: &[&Event], zone: &Zone) {
         };
         if *team {
             let _ = write!(why, " ({})", i18n::t(lang, "run_report.team_workers"));
-        }
-        if *away {
-            let _ = write!(why, " ({})", i18n::t(lang, "run_report.while_away"));
         }
         let from_use = if from_five_hour.is_some() || from_seven_day.is_some() {
             i18n::tf(
@@ -531,12 +517,10 @@ pub struct Written {
 }
 
 /// Builds the report of `repo` from its board and the run log of `state` and writes it.
-/// `refused`: prompts refused in the away period under way.
 pub fn write(
     repo: &Path,
     state: Option<&Path>,
     lang: Lang,
-    refused: u32,
     now: i64,
     zone: &Zone,
 ) -> Result<Written, String> {
@@ -552,7 +536,6 @@ pub fn write(
             board: board.as_ref().map_err(Clone::clone),
             log: log.as_ref().ok(),
             repo: key.as_deref(),
-            refused,
             now,
         },
         zone,
@@ -565,16 +548,6 @@ pub fn write(
             .join(REPORT),
         log_error: log.err(),
     })
-}
-
-/// Prompts refused in the away period under way (none while away mode is off: turning it off
-/// already said how many were refused).
-fn refused_now(app: &mut App) -> u32 {
-    if super::away::is_on(app) {
-        app.away.denied
-    } else {
-        0
-    }
 }
 
 /// The local workspace folders, the start folder first, each once.
@@ -600,10 +573,18 @@ fn board_stamp(repo: &Path) -> Stamp {
     ]
 }
 
+/// Whether this window reports its local folders: not while an SSH place is active, nor in an
+/// SSH-only window (no local folder, no LOCAL session).
+fn reports_here(app: &App) -> bool {
+    app.active_place().is_local()
+        && (super::uses_local_state(app)
+            || app.workspace.roots().iter().any(|r| r.local().is_some()))
+}
+
 /// `/team report` and "Team: Run Report": rebuilds the report of the workspace folder that has
 /// a team board (the start folder first) and opens it in a tab.
 pub fn command(app: &mut App) -> Result<(), String> {
-    if app.is_remote() {
+    if !reports_here(app) {
         return Ok(());
     }
     let repo = local_repos(app)
@@ -611,12 +592,10 @@ pub fn command(app: &mut App) -> Result<(), String> {
         .find(|r| board_stamp(r).iter().any(Option::is_some))
         .ok_or_else(|| app.t("run_report.no_team_board").to_string())?;
     let state = app.ai.state_dir.clone();
-    let refused = refused_now(app);
     let w = write(
         &repo,
         state.as_deref(),
         app.lang(),
-        refused,
         usage::now_secs(),
         Zone::local(),
     )
@@ -634,7 +613,7 @@ pub fn command(app: &mut App) -> Result<(), String> {
 /// and is all done gets its report when it has none newer than the board; the notice comes only
 /// when the board has just become all done. True when a notice was added.
 pub fn tick(app: &mut App, now: Instant) -> bool {
-    if app.is_remote() {
+    if !reports_here(app) {
         return false;
     }
     let w = &mut app.ai.run_report;
@@ -668,13 +647,11 @@ pub fn tick(app: &mut App, now: Instant) -> bool {
         // follows it without another notice.
         let became = was != Some(true);
         let state = app.ai.state_dir.clone();
-        let refused = refused_now(app);
         let mut texts = Vec::new();
         match write(
             &repo,
             state.as_deref(),
             app.lang(),
-            refused,
             usage::now_secs(),
             Zone::local(),
         ) {

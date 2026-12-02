@@ -27,8 +27,7 @@
 //! only ever looked up under its own place ([`shown_marks_at`], [`branch_at`]), and a git of an
 //! SSH place without its server binding runs nothing (SEC-S1). The views (status bar, gutter,
 //! inline blame, blame column) show the active document's place, else the active place.
-//! Until S10a the old single-place remote window keeps its git in `App.git`, bound to the
-//! window's place by [`sync_place`] and reset by [`reset_place`] (B5).
+//! `App.git` serves LOCAL only.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -87,8 +86,9 @@ struct ServerGit {
 /// The `.git` watches of an SSH place's git: the place's own watch set, which refuses a path
 /// of any other place (SEC-S1). Git's paths are the place's by construction (its roots and
 /// the repos found under them on the server), so each is named as an `At` of that place;
-/// [`git_watcher`] makes one only from the file system of the git's own place.
-struct PlaceGitWatch(PlaceWatch);
+/// [`git_watcher`] makes one only from the file system of the git's own place. A place's
+/// folder and document watches use the same adapter ([`crate::places::SshWorkspace::watch`]).
+pub(crate) struct PlaceGitWatch(pub(crate) PlaceWatch);
 
 impl PlaceGitWatch {
     fn at(&self, p: &Path) -> At {
@@ -340,9 +340,8 @@ pub struct GitState {
     infos: Vec<String>,
     /// Messages for the notice line (a `.git` folder that cannot be watched), taken by tick.
     warnings: Vec<String>,
-    /// Set once this git is bound to an SSH place (the old remote window's, or a place of its
-    /// own); unset only with the whole state ([`reset_place`], the place going or dropping
-    /// its link).
+    /// Set once this git is bound to an SSH place of its own; unset only with the whole state
+    /// (the place going or dropping its link).
     server: Option<ServerGit>,
     /// The "git not found on the host" notice was given (once per place).
     no_git_noticed: bool,
@@ -621,31 +620,6 @@ pub fn start(app: &mut App) {
     roots_changed(app);
 }
 
-/// `remote.disconnect` (R29): git of the window starts over as in a fresh local window. Every
-/// worker, discovery, watch and answer of the server goes with the old state, the server
-/// binding included, so local repos are read on this disk again and a later connect binds the
-/// new link. Only the settings-like fields are carried over.
-pub(crate) fn reset_place(app: &mut App) {
-    let mut old = std::mem::take(&mut app.git);
-    let started = old.started;
-    old.shutdown();
-    let mut git = settings_of(&old);
-    carry_test_exec(&old, &mut git);
-    app.git = git;
-    if started {
-        start(app);
-    }
-}
-
-/// Which place the window's git (`App.git`) is bound to (tests of the disconnect): `None` for
-/// none (a local window), `Some(true)` when it is the window's own SSH place now.
-#[cfg(test)]
-pub(crate) fn server_binding(app: &App) -> Option<bool> {
-    let s = app.git.server.as_ref()?;
-    let window = app.window_place();
-    Some(!window.is_local() && s.fs.place() == window && app.git.place == window)
-}
-
 /// The server binding of SSH place `id`'s git: its helper's exec (`test` in tests), its
 /// place's file system and what its hello said.
 fn server_git(
@@ -690,51 +664,14 @@ fn test_exec_of(git: &GitState) -> Option<ExecFactory> {
     }
 }
 
-/// Follows the old single-place window's place (until S10a, B5): once it is an SSH workspace,
-/// `App.git` serves that place — every local repo, watch and answer goes and the roots are
-/// found again on the server (their paths are the server's now). Returns whether that
-/// happened.
-fn sync_place(app: &mut App) -> bool {
-    if app.git.server.is_some() {
-        return false;
-    }
-    let window = app.window_place();
-    if window.is_local() {
-        return false;
-    }
-    let (Some(remote), Some(fs)) = (app.remote().cloned(), app.places.fs(window)) else {
-        return false;
-    };
-    let server = server_git(&remote, fs, test_exec_of(&app.git));
-    let git = &mut app.git;
-    let started = git.started;
-    git.shutdown();
-    git.started = started;
-    git.place = window;
-    git.server = Some(server);
-    if git.server.as_ref().is_some_and(|s| s.no_git) {
-        notice_no_git(git);
-    }
-    app.dirty = true;
-    true
-}
-
-/// Keeps each SSH place's own git in step with the place (the old window's place excepted,
-/// whose git is `App.git` until S10a): bound to the place's link once it is live, started on
+/// Keeps each SSH place's own git in step with the place (`App.git` is LOCAL's): bound to the place's link once it is live, started on
 /// the place's folders and following them; a place that lost its link has its git dropped
 /// (every worker, discovery and watch ends) and bound again when it is live again. A place
 /// that goes takes its git with it ([`GitState`]'s drop shuts it down). A place whose live
 /// link was replaced between two ticks (a reconnect never seen disconnected) is bound again
 /// to the new link: the old binding's workers, discoveries and watches end with it.
 fn sync_places(app: &mut App) {
-    let window = app.places.window();
-    let ids: Vec<PlaceId> = app
-        .places
-        .all()
-        .iter()
-        .map(|s| s.id())
-        .filter(|id| Some(*id) != window)
-        .collect();
+    let ids: Vec<PlaceId> = app.places.all().iter().map(|s| s.id()).collect();
     for id in ids {
         let Some(s) = app.places.ssh_mut(id) else {
             continue;
@@ -911,36 +848,15 @@ pub(crate) fn watcher_made(
     made
 }
 
-/// The place git's views show: the active place. The old single-place remote window shows
-/// its own place whatever has the focus, as before places (B5, until S10a).
+/// The place git's views show: the active place.
 fn shown_place(app: &App) -> PlaceId {
-    let window = app.window_place();
-    if window.is_local() {
-        app.active_place()
-    } else {
-        window
-    }
-}
-
-/// The place whose git serves a view tagged `place`. In the old single-place remote window a
-/// view still tagged LOCAL (a `/keys` or AI-diff tab, kept LOCAL by a Save As) is the
-/// window's, as every document there was before places and as S4's `doc_place` counts it
-/// (B5; S10a drops this case). LOCAL has no git there.
-fn served_place(app: &App, place: PlaceId) -> PlaceId {
-    let window = app.window_place();
-    if place.is_local() && !window.is_local() {
-        window
-    } else {
-        place
-    }
+    app.active_place()
 }
 
 /// The place of the active tab's document; `None` without a document.
 fn active_doc_place(app: &App) -> Option<PlaceId> {
     app.active_doc()?;
-    app.views
-        .get(app.active)
-        .map(|v| served_place(app, v.place))
+    app.views.get(app.active).map(|v| v.place)
 }
 
 /// The active document when it is a file of `place` (git of another place never reads it).
@@ -954,7 +870,7 @@ fn open_in(app: &App, place: PlaceId, path: &Path) -> bool {
     app.docs
         .iter()
         .zip(&app.views)
-        .any(|(d, v)| served_place(app, v.place) == place && d.path.as_deref() == Some(path))
+        .any(|(d, v)| v.place == place && d.path.as_deref() == Some(path))
 }
 
 /// The "git not found on the host" notice of a remote place, once per place.
@@ -977,12 +893,11 @@ pub fn no_git_notice(lang: crate::i18n::Lang, host: &str) -> String {
 /// Brings the per-root repos in step with the workspace: new roots are discovered off the UI
 /// thread, removed ones end their worker (when no other root uses the repo).
 pub fn roots_changed(app: &mut App) {
-    sync_place(app);
     if !app.git.started {
         return;
     }
-    // `App.workspace` holds the roots of `App.git`'s place (LOCAL's, or the old remote
-    // window's); an SSH place's git follows the place's own folders ([`sync_places`]).
+    // `App.workspace` holds the roots of `App.git`'s place (LOCAL's); an SSH place's git
+    // follows the place's own folders ([`sync_places`]).
     let paths = app.workspace.paths();
     let place = app.git.place;
     with_git(app, place, |app, git| set_roots(app, git, paths));
@@ -1632,9 +1547,6 @@ pub fn tick(app: &mut App, now: Instant) {
     if !app.git.started {
         return;
     }
-    if sync_place(app) {
-        roots_changed(app);
-    }
     sync_places(app);
     for place in git_places(app) {
         with_git(app, place, |app, git| tick_git(app, git, now));
@@ -1956,18 +1868,21 @@ fn root_of(app: &App, place: PlaceId) -> Option<PathBuf> {
 /// same path on another place has marks of its own, or none.
 pub fn shown_marks_at<'a>(app: &'a App, at: &At) -> Option<&'a [LineChange]> {
     let place = at.place();
+    // place: own-place (a lookup in the place's own git)
     git_of(app, place)?.shown_marks(at.on(place)?)
 }
 
 /// [`GitState::marks_for`] of the file `at`, from its own place's git only.
 pub fn marks_for_at<'a>(app: &'a App, at: &At) -> Option<(u64, &'a [LineChange])> {
     let place = at.place();
+    // place: own-place (a lookup in the place's own git)
     git_of(app, place)?.marks_for(at.on(place)?)
 }
 
 /// [`GitState::branch_of_root`] of the folder `root`, from its own place's git only.
 pub fn branch_at(app: &App, root: &At) -> Option<String> {
     let place = root.place();
+    // place: own-place (a lookup in the place's own git)
     git_of(app, place)?.branch_of_root(root.on(place)?)
 }
 
@@ -1975,6 +1890,7 @@ pub fn branch_at(app: &App, root: &At) -> Option<String> {
 /// place's git only, so a tab of another place on the same path keeps its answers.
 pub fn forget_doc_at(app: &mut App, at: &At) {
     let place = at.place();
+    // place: own-place (told to the place's own git)
     if let (Some(git), Some(path)) = (git_of_mut(app, place), at.on(place)) {
         git.forget_doc(path);
     }
@@ -2248,11 +2164,7 @@ fn fix_last(rope: &Rope, lines: &mut Vec<Ann>) {
 /// Brings the active document's column in step with its text (called each tick and before
 /// drawing): the annotations move with their lines through the edits since.
 pub fn sync_annotations(app: &mut App) {
-    let Some(place) = app
-        .views
-        .get(app.active)
-        .map(|v| served_place(app, v.place))
-    else {
+    let Some(place) = app.views.get(app.active).map(|v| v.place) else {
         return;
     };
     // The git of the document's place (fields apart, so the document is read beside it).

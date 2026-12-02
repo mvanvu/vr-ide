@@ -6,13 +6,12 @@
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crossterm::event::KeyCode;
 use serde_json::Value;
 
-use super::{Grant, Prose};
+use super::Grant;
 use crate::ai::spawn::{self, Kind, Start, StartMode};
 use crate::ai_tests::{WAIT, ai_app, canonical, pass, press, script, tool, wait_exit};
 use crate::app::App;
@@ -430,6 +429,44 @@ fn team_start_account_switch_reissues_the_token() {
     assert_eq!(e.configs().len(), 1);
 }
 
+/// SEC-S1 per session (S10a2: no window-level remote check is left): the one way every AI
+/// program starts on this machine (`ai::start_program`, used by a start, a restart and an
+/// account switch) refuses a place other than LOCAL before anything runs: the fake claude logs
+/// no start, and LOCAL's start right after runs.
+#[test]
+fn start_program_refuses_an_ssh_place_and_starts_nothing_on_this_machine() {
+    let mut e = Env::new(false);
+    let ssh = e.app.places.test_add("devbox");
+    let tool = e.app.settings.ai_tools[0].clone();
+    let root = e.root.clone();
+    let got = crate::ai::start_program(
+        &mut e.app,
+        ssh,
+        &tool,
+        None,
+        Start::Mode(StartMode::New),
+        &root,
+        Kind::Ordinary,
+    );
+    let want = e.app.t("ai_place.not_local").to_string();
+    assert_eq!(got.err(), Some(want));
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(!e.log.exists(), "nothing ran on this machine");
+    // The same start on LOCAL runs: the refusal above is the place's, not the setup's.
+    let started = crate::ai::start_program(
+        &mut e.app,
+        crate::places::PlaceId::LOCAL,
+        &tool,
+        None,
+        Start::Mode(StartMode::New),
+        &root,
+        Kind::Ordinary,
+    );
+    let (term, program, output, ..) = started.expect("LOCAL starts");
+    e.starts(1);
+    crate::commands::terminal::TermTab::new(term, program, output).hang_up();
+}
+
 /// A saved team tab reopens natively with a fresh token; the session file holds no token, no
 /// config path and nothing of the grant.
 #[test]
@@ -509,39 +546,25 @@ fn team_start_without_a_runtime_runs_the_prose_path_with_one_notice() {
     assert!(said[0].contains("not running"), "{said:?}");
 }
 
-/// AC-O11, SEC-O13: a window that turned remote stops the runtime; a team start there is
-/// refused, and no grant or config is made.
+/// AC-O11, SEC-O13: with an SSH place active a team start is refused, and no config is made
+/// and nothing runs.
 #[test]
-fn team_start_in_a_remote_window_is_refused_and_grants_nothing() {
-    use crate::place::RemotePlace;
-    use vr_remote::fs::RemoteFs;
-    use vr_remote::testkit;
+fn team_start_with_an_ssh_place_active_is_refused_and_grants_nothing() {
     let mut e = Env::new(true);
-    assert!(e.app.orch.get().is_some());
-    let install = tempfile::tempdir().unwrap();
-    let (remote, _handle) = testkit::remote(install.path());
-    let fs = RemoteFs::new(remote.clone());
-    let place = RemotePlace::new(remote, Arc::new(fs.clone()))
-        .with_target("devbox")
-        .with_server(fs);
-    e.app.become_remote(place).expect("turns remote");
+    ssh_active(&mut e.app);
     e.step();
-    assert!(e.app.orch.get().is_none(), "the runtime stopped");
-    assert_eq!(super::leader_grant(&e.app, &e.root).err(), Some(Prose::Off));
-    let dir = e.d.path().join("copy");
-    let t = e.app.settings.ai_tools[0].clone();
-    let got = crate::ai::spawn_kind(
-        &mut e.app,
-        &t,
-        None,
-        Start::Mode(StartMode::New),
-        &e.root,
-        None,
-        Kind::Team { plugin_dir: &dir },
-    );
-    assert!(got.is_err(), "the team is not available in an SSH window");
+    assert!(super::start(&mut e.app, "").is_err());
+    e.step();
     assert!(e.configs().is_empty());
     assert!(!e.log.exists(), "nothing ran locally");
+}
+
+/// SSH place `devbox` made the active place (the AI panel focused, no session).
+fn ssh_active(app: &mut crate::app::App) {
+    let ssh = app.places.test_add("devbox");
+    app.focus = crate::app::Focus::Ai;
+    app.places.last = ssh;
+    assert_eq!(app.active_place(), ssh);
 }
 
 /// S8b, plan ssh-ws §3, USER-13: the team runs on this machine only. While an SSH workspace
@@ -558,7 +581,6 @@ fn team_refused_when_ssh_active() {
     e.app.focus = Focus::Ai;
     e.app.places.last = ssh;
     assert_eq!(e.app.active_place(), ssh);
-    assert!(!e.app.is_remote(), "the window itself stays local");
     let got = super::start(&mut e.app, "");
     let want = crate::place::not_available(e.app.lang(), "The AI team");
     assert_eq!(got, Err(want));
@@ -860,23 +882,15 @@ fn team_start_with_a_run_active_leaves_the_legacy_folder() {
     );
 }
 
-/// AC-T6, SEC-O13: a remote window never migrates (the start is refused first).
+/// AC-T6, SEC-O13: with an SSH place active nothing migrates (the start is refused first).
 #[test]
-fn team_start_in_a_remote_window_never_moves_the_legacy_folder() {
-    use crate::place::RemotePlace;
-    use vr_remote::fs::RemoteFs;
-    use vr_remote::testkit;
+fn team_start_with_an_ssh_place_active_never_moves_the_legacy_folder() {
     let mut e = Env::legacy(false);
-    let install = tempfile::tempdir().unwrap();
-    let (remote, _handle) = testkit::remote(install.path());
-    let fs = RemoteFs::new(remote.clone());
-    let place = RemotePlace::new(remote, Arc::new(fs.clone()))
-        .with_target("devbox")
-        .with_server(fs);
-    e.app.become_remote(place).expect("turns remote");
+    ssh_active(&mut e.app);
     e.step();
     assert!(super::start(&mut e.app, "").is_err());
-    assert!(super::local_repo(&e.app, &e.root).is_none());
+    // S10a2: the window's own folder stays LOCAL's (`local_repo` names it); the refused start
+    // is what keeps the legacy folder where it is.
     e.settle();
     assert_eq!(e.state_dirs(), (true, false));
 }
@@ -901,9 +915,10 @@ fn give_monitor_state(e: &Env) {
     )
     .unwrap();
     let o = e.app.orch.get().unwrap();
-    o.tools()
-        .unwrap()
-        .set_monitor(Arc::new(std::sync::Mutex::new(store)), e.state.clone());
+    o.tools().unwrap().set_monitor(
+        std::sync::Arc::new(std::sync::Mutex::new(store)),
+        e.state.clone(),
+    );
 }
 
 fn add_override(e: &Env, id: &str, text: &str) {
@@ -1367,21 +1382,12 @@ mod legacy_move {
         assert_eq!(files_below(&away), before);
     }
 
-    /// A remote window: the start is refused and nothing moves locally.
+    /// An SSH place active: the start is refused and nothing moves locally.
     #[test]
-    fn team_start_in_a_remote_window_leaves_the_git_repo_alone() {
-        use crate::place::RemotePlace;
-        use vr_remote::fs::RemoteFs;
-        use vr_remote::testkit;
+    fn team_start_with_an_ssh_place_active_leaves_the_git_repo_alone() {
         let mut e = Env::legacy(false);
         tracked(&e, false);
-        let install = tempfile::tempdir().unwrap();
-        let (remote, _handle) = testkit::remote(install.path());
-        let fs = RemoteFs::new(remote.clone());
-        let place = RemotePlace::new(remote, Arc::new(fs.clone()))
-            .with_target("devbox")
-            .with_server(fs);
-        e.app.become_remote(place).expect("turns remote");
+        super::ssh_active(&mut e.app);
         e.step();
         let head = git(&e.root, &["rev-parse", "HEAD"]);
         let r = super::super::start(&mut e.app, "");

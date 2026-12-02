@@ -35,13 +35,9 @@ fn main() -> Result<()> {
     if let Some(report) = cli::ai_statusline(&args) {
         std::process::exit(vr_ide::ai::usage::run_helper(&report));
     }
-    // Away mode's PreToolUse hook (AW-1): the same place, nothing else is loaded.
-    if let Some(state) = cli::ai_away_hook(&args) {
-        std::process::exit(vr_ide::ai::away::run_hook(&state));
-    }
-    // Away mode's Stop hook (AW-2): the same place, nothing else is loaded.
-    if let Some(state) = cli::ai_away_stop_hook(&args) {
-        std::process::exit(vr_ide::ai::away_stop::run_stop_hook(&state));
+    // A hook flag an older vr-ide wrote into a still running claude's settings: no answer.
+    if cli::retired_hook(&args) {
+        std::process::exit(0);
     }
     // The workspace grant's PreToolUse hook (P4-6): the same place, nothing else is loaded.
     if let Some(roots) = cli::ai_roots_hook(&args) {

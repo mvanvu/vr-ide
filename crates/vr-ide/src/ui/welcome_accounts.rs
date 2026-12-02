@@ -56,11 +56,6 @@ pub(super) fn rows(app: &App) -> (Vec<Row>, i64) {
         return t;
     }
     let now = usage::now_secs();
-    // An SSH workspace's agents use the server's own login (D36 Q4): this machine's accounts
-    // are neither read nor listed there (R25, SEC-R19).
-    if app.is_remote() {
-        return (Vec::new(), now);
-    }
     let Some(state) = app.ai.state_dir.as_deref() else {
         return (Vec::new(), now);
     };

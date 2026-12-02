@@ -5,16 +5,12 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use ratatui::Terminal;
-use ratatui::backend::TestBackend;
-use vr_fs::{LocalFs, WorkspaceFs};
-
 use crate::app::App;
 use crate::app_tests::test_app;
 use crate::commands::search::Status;
-use crate::place::RemotePlace;
-use crate::place_tests::ServerFs;
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
 
 struct Fixture {
     _tmp: tempfile::TempDir,
@@ -50,9 +46,10 @@ fn window(local_files: &[(&str, &str)], remote_files: &[(&str, &[u8])]) -> (App,
     }
     let install = tempfile::tempdir().unwrap();
     let (r, handle) = vr_remote::testkit::remote_at(install.path(), &prefix);
-    let fs: std::sync::Arc<dyn WorkspaceFs> = std::sync::Arc::new(ServerFs(LocalFs::new()));
+    let fs = vr_remote::fs::RemoteFs::new(r.clone());
+    // LOCAL holds the decoy `W` too: only the active SSH place's server is searched.
     let (mut app, _) = test_app(&local);
-    app.become_remote(RemotePlace::new(r, fs)).expect("remote");
+    crate::app_tests::ssh_place(&mut app, "devbox", r, fs, vec![local.clone()]);
     (
         app,
         Fixture {
@@ -80,6 +77,16 @@ fn wait_done(app: &mut App) {
         }
         assert!(Instant::now() < deadline, "the remote search did not end");
         std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// Runs the loop until the place jobs (a server open) are applied.
+fn jobs_done(app: &mut App) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while crate::place_jobs::pending(app) > 0 {
+        assert!(Instant::now() < deadline, "a place job never finished");
+        app.tick(Instant::now());
+        std::thread::sleep(Duration::from_millis(5));
     }
 }
 
@@ -183,7 +190,8 @@ fn remote_search_file_names_and_server_errors_are_shown_sanitized() {
     assert!(shown.contains("a^[[2Jb<U+202E>.txt"), "{shown}");
     // Errors the server sends reach the panel through the same filter.
     let (tx, rx) = std::sync::mpsc::channel();
-    crate::commands::search::attach(&mut app, rx, Default::default());
+    let place = app.active_place();
+    crate::commands::search::attach_at(&mut app, place, rx, Default::default());
     tx.send(vr_search::SearchMsg::Error("bad\u{1b}[31m\u{202e}".into()))
         .unwrap();
     tx.send(vr_search::SearchMsg::Done {
@@ -203,7 +211,8 @@ fn remote_search_a_folder_scope_inside_the_workspace_is_kept() {
     std::fs::create_dir_all(fx.remote.join("sub")).unwrap();
     std::fs::write(fx.remote.join("sub/a.txt"), b"needle\n").unwrap();
     let folder = fx.local.join("sub");
-    crate::commands::search::open_folder(&mut app, &folder, false);
+    let place = app.active_place();
+    crate::commands::search::open_folder_at(&mut app, place, &folder, false);
     app.search.input.set("needle");
     app.handle_key(key(KeyCode::Enter));
     wait_done(&mut app);
@@ -219,14 +228,21 @@ fn remote_search_enter_on_a_hit_opens_its_file_at_the_match() {
     std::fs::write(root.join("f.txt"), "one\ntwo needle\n").unwrap();
     let install = tempfile::tempdir().unwrap();
     let (r, _h) = vr_remote::testkit::remote(install.path());
-    let fs: std::sync::Arc<dyn WorkspaceFs> = std::sync::Arc::new(ServerFs(LocalFs::new()));
-    let (mut app, _) = test_app(&root);
-    app.become_remote(RemotePlace::new(r, fs)).unwrap();
+    let fs = vr_remote::fs::RemoteFs::new(r.clone());
+    // The server opens the folder, as a connect does.
+    fs.open_root(&root).expect("the server opens the folder");
+    let mut app = crate::app_tests::empty_app();
+    crate::app_tests::ssh_place(&mut app, "devbox", r, fs, vec![root.clone()]);
     type_query(&mut app, "needle");
     wait_done(&mut app);
     app.handle_key(key(KeyCode::Down));
     app.handle_key(key(KeyCode::Enter));
-    let path: &Path = app.active_doc().and_then(|d| d.path.as_deref()).unwrap();
+    jobs_done(&mut app);
+    let shown = crate::slash_tests::notices(&app);
+    let path: &Path = app
+        .active_doc()
+        .and_then(|d| d.path.as_deref())
+        .unwrap_or_else(|| panic!("no tab opened: {shown}"));
     assert_eq!(path, root.join("f.txt"));
 }
 
@@ -249,18 +265,11 @@ fn remote_search_a_hit_that_cannot_open_shows_its_name_sanitized() {
 #[test]
 fn remote_search_a_folder_scope_with_dot_dot_is_refused() {
     let (app, fx) = window(&[], &[]);
-    assert!(crate::commands::search::in_workspace(
-        &app,
-        &fx.local.join("sub")
-    ));
-    assert!(!crate::commands::search::in_workspace(
-        &app,
-        &fx.local.join("../x")
-    ));
-    assert!(!crate::commands::search::in_workspace(
-        &app,
-        &fx.local.join("sub/../../x")
-    ));
+    let place = app.active_place();
+    let inside = |p: &Path| crate::commands::search::in_workspace_at(&app, place, p);
+    assert!(inside(&fx.local.join("sub")));
+    assert!(!inside(&fx.local.join("../x")));
+    assert!(!inside(&fx.local.join("sub/../../x")));
 }
 
 #[test]
@@ -270,9 +279,11 @@ fn remote_search_opening_a_hit_selects_the_real_match_not_the_sanitized_width() 
     std::fs::write(root.join("f.txt"), "ab needle\tend xyz\n").unwrap();
     let install = tempfile::tempdir().unwrap();
     let (r, _h) = vr_remote::testkit::remote(install.path());
-    let fs: std::sync::Arc<dyn WorkspaceFs> = std::sync::Arc::new(ServerFs(LocalFs::new()));
-    let (mut app, _) = test_app(&root);
-    app.become_remote(RemotePlace::new(r, fs)).unwrap();
+    let fs = vr_remote::fs::RemoteFs::new(r.clone());
+    // The server opens the folder, as a connect does.
+    fs.open_root(&root).expect("the server opens the folder");
+    let mut app = crate::app_tests::empty_app();
+    crate::app_tests::ssh_place(&mut app, "devbox", r, fs, vec![root.clone()]);
     // The match holds a tab, which the display filter widens to spaces.
     type_query(&mut app, "/needle\\tend/");
     wait_done(&mut app);
@@ -280,6 +291,7 @@ fn remote_search_opening_a_hit_selects_the_real_match_not_the_sanitized_width() 
     assert!(m.match_range.1 - m.match_range.0 > "needle\tend".chars().count());
     app.handle_key(key(KeyCode::Down));
     app.handle_key(key(KeyCode::Enter));
+    jobs_done(&mut app);
     let doc = app.active_doc().unwrap();
     let sel = doc.buffer.selection().primary();
     let text = doc
@@ -309,13 +321,11 @@ use vr_core::place::{At, PlaceId};
 
 /// Folder `W` holds `local_files` on this disk (the decoy) and `remote_files` on the server,
 /// which serves the same path string through a real `RemoteFs`, so only a server read sees
-/// the server's bytes. `remote_window`: the old single-place remote window on `W`; otherwise
-/// a LOCAL window on `W` with a live SSH place `bob@devbox` whose folder is `W`. Returns the
-/// SSH place.
+/// the server's bytes: a LOCAL window on `W` with a live SSH place `bob@devbox` whose folder
+/// is `W`. Returns the SSH place.
 fn two_places(
     local_files: &[(&str, &str)],
     remote_files: &[(&str, &[u8])],
-    remote_window: bool,
 ) -> (App, PlaceId, Fixture) {
     use crate::places::{Live, SshState, SshWorkspace};
     let tmp = tempfile::tempdir().unwrap();
@@ -337,11 +347,7 @@ fn two_places(
     let rfs = vr_remote::fs::RemoteFs::new(r.clone());
     assert_eq!(rfs.open_root(&local).unwrap(), local);
     let (mut app, _) = test_app(&local);
-    let place = if remote_window {
-        app.become_remote(RemotePlace::new(r, std::sync::Arc::new(rfs)))
-            .expect("remote");
-        app.window_place()
-    } else {
+    let place = {
         let id = app.places.reserve_id();
         let fs = vr_fs::PlaceFs::remote(id, std::sync::Arc::new(rfs)).expect("a server fs");
         let live = Live {
@@ -417,7 +423,6 @@ fn remote_search_ssh_place_searches_its_server_and_opens_there() {
     let (mut app, ssh, fx) = two_places(
         &[("a.txt", "needle decoy\n")],
         &[("a.txt", b"needle server\n")],
-        false,
     );
     let path = fx.local.join("a.txt");
     // No document: the active place is the one focused last.
@@ -457,45 +462,6 @@ fn remote_search_ssh_place_searches_its_server_and_opens_there() {
     assert_eq!((app.active, app.docs.len()), (s, 2));
 }
 
-/// SEC-S2 in the old single-place remote window (B5): the search still walks the window's
-/// server whatever has the focus, and a row opened while this machine's tab of the same path
-/// is focused opens the server's file in a server tab, never that local tab. Its rows are
-/// drawn as before (no tag).
-#[test]
-fn remote_search_result_opens_on_the_server_while_a_local_tab_of_its_path_is_focused() {
-    let (mut app, place, fx) = two_places(
-        &[("a.txt", "needle decoy\n")],
-        &[("a.txt", b"needle server\n")],
-        true,
-    );
-    let path = fx.local.join("a.txt");
-    let l = local_tab(&mut app, &path);
-    assert_eq!(app.active_place(), PlaceId::LOCAL);
-    type_query(&mut app, "needle");
-    wait_done(&mut app);
-    assert_eq!(app.search.groups.len(), 1);
-    assert_eq!(app.search.groups[0].at(), At::new(place, path.clone()));
-    assert_eq!(app.search.groups[0].matches[0].line_text, "needle server");
-    crate::app_tests::run(&mut app, "search.next_result");
-    assert!(settle_jobs(&mut app));
-    let s = app.active;
-    assert_ne!(s, l, "{}", crate::slash_tests::notices(&app));
-    assert_eq!(app.views[s].place, place);
-    assert_eq!(active_text(&app), "needle server\n");
-    assert_eq!(app.docs[l].buffer.text().to_string(), "needle decoy\n");
-    // The find box only (the tab bar tags the mixed tabs, S4).
-    let mut t = Terminal::new(TestBackend::new(100, 24)).unwrap();
-    t.draw(|f| crate::ui::render(f, &mut app)).unwrap();
-    let a = app.layout.find_bar;
-    let buf = t.backend().buffer();
-    let panel: String = (a.y..a.y + a.height)
-        .flat_map(|y| (a.x..a.x + a.width).map(move |x| (x, y)))
-        .map(|(x, y)| buf[(x, y)].symbol().to_string())
-        .collect();
-    assert!(panel.contains("a.txt"), "{panel}");
-    assert!(!panel.contains("(ssh):"), "{panel}");
-}
-
 // ---- adopted from QC S7 ---------------------------------------------------------------------
 
 fn count(hay: &str, needle: &str) -> usize {
@@ -528,7 +494,6 @@ fn remote_search_ssh_active_finds_only_server_and_opens_server_file() {
             ("only_local.txt", "needle onlylocal\n"),
         ],
         &[("a.txt", b"needle SERVERCONTENT\n")],
-        false,
     );
     let path = fx.local.join("a.txt");
     local_tab(&mut app, &path);
@@ -582,7 +547,6 @@ fn remote_search_replace_on_server_results_refused_once_writes_nothing() {
     let (mut app, ssh, fx) = two_places(
         &[("a.txt", "needle LOCALDECOY\n")],
         &[("a.txt", b"needle SERVERCONTENT\n")],
-        false,
     );
     app.places.last = ssh;
     type_query(&mut app, "needle");
@@ -624,6 +588,9 @@ fn remote_search_disconnected_ssh_place_one_notice_no_results() {
     std::fs::write(root.join("a.txt"), "needle LOCALDECOY\n").unwrap();
     let (mut app, _) = test_app(&root);
     let ssh = app.places.test_add("bob@devbox");
+    // A place that dropped keeps its folders (only its link is gone).
+    let ws = &mut app.places.ssh_mut(ssh).unwrap().ws;
+    ws.add_checked(PathBuf::from("/srv/w")).unwrap();
     app.places.last = ssh;
     assert_eq!(app.active_place(), ssh);
     type_query(&mut app, "needle");

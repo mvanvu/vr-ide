@@ -116,6 +116,8 @@ pub struct StageRequest {
     /// `<run>/monitor/<scan id>-<stage>`, written before the spawn.
     pub digest: PathBuf,
     pub brief: String,
+    /// The numbered lines the digest holds: the stage's report is checked against them.
+    pub lines: Vec<super::mon_model::DigestLine>,
 }
 
 /// A started stage.
@@ -650,6 +652,7 @@ impl<C: Clock, S: Spawner> MonRun<C, S> {
             stage,
             digest: folder,
             brief: brief(scan_id, stage, rules),
+            lines: pass.lines.lines.clone(),
         };
         match self.spawner.spawn(&req) {
             Ok(run) => Ok(run),
@@ -741,7 +744,7 @@ fn rules_findings(file: &MonitorFile, scan_id: &str) -> Vec<Finding> {
 }
 
 /// The user's reasons for rejected proposals, oldest first.
-fn rejections(file: &MonitorFile) -> Vec<Rejection> {
+pub(crate) fn rejections(file: &MonitorFile) -> Vec<Rejection> {
     file.proposals
         .iter()
         .filter(|p| p.state == ProposalState::Rejected)

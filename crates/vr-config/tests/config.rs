@@ -82,8 +82,6 @@ const KEYSET_V2: &[(&str, &str, &str)] = &[
     ("global", "shift+f6", "ai.clear_context"),
     ("global", "ctrl+f11", "team.import_board"),
     ("global", "ctrl+f1", "remote.connect"),
-    // Away mode (AW-1).
-    ("global", "ctrl+f10", "ai.away"),
     ("ai", "ctrl+f8", "ai.grow"),
     ("ai", "ctrl+f9", "ai.shrink"),
     // Explorer focus. ctrl+n there asks File / Folder first (user change to the spec).
@@ -184,7 +182,6 @@ const KNOWN: &[&str] = &[
     "ai.clear_context",
     "team.import_board",
     "remote.connect",
-    "ai.away",
 ];
 
 #[test]
@@ -355,7 +352,6 @@ fn defaults_load_without_user_file() {
                 ("ctrl+f12", "ai.new"),
                 ("shift+f6", "ai.clear_context"),
                 ("ctrl+`", "terminal.toggle"),
-                ("ctrl+f10", "ai.away"),
             ]
             .iter()
             .any(|&(key, command)| chord(key) == *k && command == cmd);
@@ -874,7 +870,6 @@ fn ai_context_keeps_only_its_table() {
         ("ctrl+f9", "ai.shrink"),
         ("shift+f6", "ai.clear_context"),
         ("ctrl+`", "terminal.toggle"),
-        ("ctrl+f10", "ai.away"),
     ] {
         assert_eq!(km.command_for_in(Context::Ai, &chord(k)), Some(cmd), "{k}");
     }
@@ -991,29 +986,20 @@ fn ai_auto_clear_defaults_and_range() {
     }
 }
 
-/// AW-2: auto away mode is on by default after 10 minutes; the minutes stay in 1..=1440.
+/// D203: vr-ide has no away mode any more. Its old keys in a user's settings.toml are read
+/// without a warning, no setting of it is left in the defaults, and no key runs `ai.away` or the
+/// ai-dev-team shortcuts (palette only).
 #[test]
-fn ai_auto_away_defaults_and_range() {
-    let (s, w) = Settings::load(None);
-    assert!(w.is_empty(), "{w:?}");
-    assert!(s.ai_auto_away);
-    assert_eq!(s.ai_auto_away_minutes, 10);
-
+fn the_retired_away_settings_and_key_are_gone() {
     let (_d, path) = write_user("ai_auto_away = false\nai_auto_away_minutes = 1440\n");
-    let (s, w) = Settings::load(Some(&path));
+    let (_, w) = Settings::load(Some(&path));
     assert!(w.is_empty(), "{w:?}");
-    assert!(!s.ai_auto_away);
-    assert_eq!(s.ai_auto_away_minutes, 1440);
-
-    for bad in ["0", "1441", "-1", "\"10\""] {
-        let (_d, path) = write_user(&format!("ai_auto_away_minutes = {bad}\n"));
-        let (s, w) = Settings::load(Some(&path));
-        assert_eq!(s.ai_auto_away_minutes, 10, "{bad}");
-        assert!(
-            matches!(w.as_slice(), [ConfigWarning::InvalidValue { key, .. }] if key == "ai_auto_away_minutes"),
-            "{bad}: {w:?}"
-        );
+    assert!(!vr_config::DEFAULT_SETTINGS.contains("ai_auto_away"));
+    let (km, _) = Keymap::load(None);
+    for cmd in ["ai.away", "ai.team_hangs_up", "ai.team_iam_back"] {
+        assert!(km.keys_for(cmd).is_empty(), "{cmd}");
     }
+    assert!(km.bindings().all(|(_, _, c)| c != "ai.away"));
 }
 
 /// P4-6 (D130): AI sessions may edit every open local workspace by default; off restores the

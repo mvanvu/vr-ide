@@ -8,12 +8,11 @@ pub mod accounts;
 pub mod agent_tab;
 pub mod attention;
 pub mod auto_clear;
-pub mod away;
-pub mod away_stop;
 pub mod board_tab;
 pub mod changes;
 #[cfg(test)]
 mod changes_tests;
+pub mod claude_screen;
 pub mod history;
 pub mod limits;
 pub mod login;
@@ -26,6 +25,7 @@ pub(crate) mod plugin_fixture;
 pub mod plugin_installs;
 pub mod plugin_src;
 pub mod remote;
+pub mod restart;
 pub mod restore;
 pub mod review;
 pub mod roots;
@@ -36,7 +36,9 @@ pub mod spawn;
 pub mod switch;
 pub mod tab_menu;
 pub mod team;
+pub mod team_cmds;
 pub mod team_start;
+pub mod team_update;
 pub mod usage;
 
 use std::ffi::OsString;
@@ -108,6 +110,21 @@ pub const COMMANDS: &[CommandSpec] = &[
         name: "ai.start_team",
         title: "AI: Start Team",
         run: team_start::command,
+    },
+    CommandSpec {
+        name: team_update::COMMAND,
+        title: "AI: Update Team Plugin",
+        run: team_update::command,
+    },
+    CommandSpec {
+        name: team_cmds::HANGS_UP_COMMAND,
+        title: "AI: Hang Up (ai-dev-team)",
+        run: team_cmds::hangs_up_command,
+    },
+    CommandSpec {
+        name: team_cmds::IAM_BACK_COMMAND,
+        title: "AI: I'm Back (ai-dev-team)",
+        run: team_cmds::iam_back_command,
     },
     CommandSpec {
         name: "ai.clear_context",
@@ -401,6 +418,10 @@ pub struct AiPanel {
     pub(crate) auto_clear: auto_clear::Book,
     /// The ai-dev-team source of this window and its timer (P4-2a).
     pub(crate) plugin: team_start::PluginSlot,
+    /// "AI: Update Team Plugin" under way (AW-4).
+    pub(crate) team_update: team_update::Updating,
+    /// Sessions to restart at their idle point (a workspace root they started with is gone).
+    pub(crate) restarts: restart::Restarts,
     /// The run report's trigger (R1).
     pub(crate) run_report: run_report::Watch,
 }
@@ -414,6 +435,8 @@ pub(crate) struct PendingAdd {
     pub picked: PathBuf,
     /// Started from the team picker: a team start.
     pub team: bool,
+    /// The place the folder is added to and the session starts on.
+    pub place: PlaceId,
 }
 
 impl AiPanel {
@@ -465,6 +488,8 @@ impl AiPanel {
             remote_tools: Default::default(),
             auto_clear: Default::default(),
             plugin: Default::default(),
+            team_update: Default::default(),
+            restarts: Default::default(),
             run_report: Default::default(),
         }
     }
@@ -712,18 +737,29 @@ pub fn hide(app: &mut App) {
 // Code decides where a session runs (USER-13): a new one on the place commands act on when it
 // is asked for ([`new_place`]), kept by the picker that asks; from then on its tab's place
 // ([`session_place`]). A session of an SSH place runs on that server with no local account,
-// plugin snapshot or workspace grant; LOCAL ones start as before. Until S10a the old remote
-// window's LOCAL means that window's place ([`term::start_place`], B5).
+// plugin snapshot or workspace grant; LOCAL ones start as before.
 
 /// The place a new session starts on: the place commands act on now ([`App::active_place`]:
 /// the active document's, tab's or session's, else the place last active).
 pub(crate) fn new_place(app: &App) -> PlaceId {
-    term::start_place(app, app.active_place())
+    app.active_place()
 }
 
 /// The place session `s` runs on: its tab's, fixed when its program started.
-pub(crate) fn session_place(app: &App, s: &AiSession) -> PlaceId {
-    term::start_place(app, s.tab.place())
+pub(crate) fn session_place(_app: &App, s: &AiSession) -> PlaceId {
+    s.tab.place()
+}
+
+/// Whether this window does local AI state work (the away state file, the plugin's start
+/// cleanup and prefetch). D159, D160, SEC-R19: not while it holds an SSH place and no LOCAL
+/// session; a window without SSH places keeps it (other windows' toggles, a restart).
+pub(crate) fn uses_local_state(app: &App) -> bool {
+    app.places.all().is_empty()
+        || app
+            .ai
+            .sessions
+            .iter()
+            .any(|s| session_place(app, s).is_local())
 }
 
 /// The place of session `i` (LOCAL when there is none).
@@ -734,12 +770,10 @@ fn place_of(app: &App, i: usize) -> PlaceId {
         .map_or(PlaceId::LOCAL, |s| session_place(app, s))
 }
 
-/// The folders of `place` a session may start in: LOCAL's (and, until S10a, the old remote
-/// window's) are `App.workspace`; another SSH place's its own; `None` for a place not in the
-/// window.
+/// The folders of `place` a session may start in: LOCAL's are `App.workspace`; an SSH
+/// place's its own; `None` for a place not in the window.
 pub(crate) fn place_ws(app: &App, place: PlaceId) -> Option<&crate::workspace::Workspace> {
-    let place = term::start_place(app, place);
-    if place.is_local() || place == app.window_place() {
+    if place.is_local() {
         return Some(&app.workspace);
     }
     app.places.ssh(place).map(|s| &s.ws)
@@ -756,18 +790,10 @@ pub(crate) fn start_folder(app: &App) -> PathBuf {
 /// (SEC-R8, SEC-S6): the active file's root when the file is on that place, else its first
 /// root (empty without one: the picker then asks).
 pub(crate) fn start_at(app: &App, place: PlaceId) -> PathBuf {
-    let place = term::start_place(app, place);
     if place.is_local() {
         let dir = term::new_tab_dir(app);
-        // place: guarded (LOCAL after `start_place`: a remote window maps LOCAL to its place)
+        // place: guarded (LOCAL: a folder of this machine, `new_tab_dir`)
         return dir.canonicalize().unwrap_or(dir);
-    }
-    if place == app.window_place() {
-        return app
-            .active_root()
-            .or_else(|| app.workspace.roots().first())
-            .map(|r| r.path.clone())
-            .unwrap_or_default();
     }
     term::server_root(app, place)
         .map(|r| r.path.clone())
@@ -989,7 +1015,6 @@ pub(crate) fn open_new_in(
     mode: StartMode,
     root: &Path,
 ) -> Result<(), String> {
-    let place = term::start_place(app, place);
     if place.is_local() && team_start::needs_check(app, &tool.name, false) {
         let then = team_start::Then::New {
             tool: tool.name.clone(),
@@ -1113,7 +1138,6 @@ pub(crate) fn spawn_kind_in(
 ) -> Result<(), String> {
     // A session of an SSH place starts the agent on that server and touches no local account,
     // history, usage, change data, plugin snapshot or workspace grant (R25, AC-T11, D131).
-    let place = term::start_place(app, place);
     if !place.is_local() {
         let team = matches!(kind, spawn::Kind::Team { .. });
         return remote::spawn(
@@ -1219,7 +1243,7 @@ fn start_program(
     root: &Path,
     kind: spawn::Kind<'_>,
 ) -> Result<Started, String> {
-    if !term::start_place(app, place).is_local() {
+    if !place.is_local() {
         return Err(app.t("ai_place.not_local").to_string());
     }
     start_run(app, tool, account, start, root, kind, true)
@@ -1312,6 +1336,10 @@ fn start_run(
             let flag = OsString::from(mon_override::SYSTEM_PROMPT_FLAG);
             args.splice(0..0, [flag, OsString::from(text)]);
         }
+    }
+    if let Some(f) = &mut usage_files {
+        // AW-4: a typed `/ai-dev-team:update` is vr-ide's update only in a team run.
+        f.team_run = team_cmds::hears(kind);
     }
     if let Some(f) = &usage_files {
         args.splice(0..0, f.args.iter().cloned());
@@ -1502,10 +1530,7 @@ fn usage_files(
         None => std::env::current_exe().map_err(|_| "vr-ide path unusable"),
     };
     match exe.and_then(|e| prepare(&state, &e)) {
-        Ok(files) => {
-            away::on_prepared(app, &files);
-            Some(files)
-        }
+        Ok(files) => Some(files),
         Err(why) => {
             if !app.ai.usage_warned {
                 app.ai.usage_warned = true;
@@ -1656,7 +1681,7 @@ fn open_second(app: &mut App, tool: &str, account: &Option<String>) -> bool {
     };
     let place = app.ai.picker.as_ref().map_or(PlaceId::LOCAL, |p| p.place);
     // A server start offers New and Continue last only (R25).
-    let modes = if !term::start_place(app, place).is_local() {
+    let modes = if !place.is_local() {
         spawn::remote_modes(&t)
     } else {
         spawn::modes(&t)
@@ -1680,20 +1705,16 @@ fn open_second(app: &mut App, tool: &str, account: &Option<String>) -> bool {
 /// under it (Esc in the popup comes back to the folder step).
 pub(crate) fn add_folder(app: &mut App, tool: String, account: Option<String>) {
     app.ai.pending_add = None;
-    let why = crate::folder_picker::PickFor::AiAddFolder { tool, account };
     let place = app.ai.picker.as_ref().map_or(PlaceId::LOCAL, |p| p.place);
-    let place = term::start_place(app, place);
-    // A remote window adds a server folder: the picker lists the server, never this disk
-    // (AC-R5, SEC-R8).
-    if !place.is_local() && place == app.window_place() {
-        crate::commands::workspace::server_picker(app, why);
-        return;
-    }
-    // Another SSH place's folders are added from its own section (S10a gives it the server
-    // picker): never this disk's picker for a server session (SEC-S1).
+    let why = crate::folder_picker::PickFor::AiAddFolder {
+        tool,
+        account,
+        place,
+    };
+    // A server session adds a folder of its own place: that place's server picker, never this
+    // disk's (AC-R5, SEC-S1).
     if !place.is_local() {
-        let target = remote::host(app, place);
-        app.warn(app.tf("ai_place.add_folder_in_section", &[("target", &target)]));
+        crate::commands::workspace::server_picker(app, place, why);
         return;
     }
     app.open_folder_picker("Add Folder", why);
@@ -1704,6 +1725,7 @@ pub(crate) fn add_folder(app: &mut App, tool: String, account: Option<String>) {
 /// open, the session waits for that folder ([`roots_changed`]); a refused folder says why.
 pub(crate) fn add_folder_picked(
     app: &mut App,
+    place: PlaceId,
     tool: String,
     account: Option<String>,
     picked: PathBuf,
@@ -1715,15 +1737,21 @@ pub(crate) fn add_folder_picked(
         account: account.clone(),
         picked: picked.clone(),
         team,
+        place,
     };
-    // A server folder (remote window) waits before the check: the path the helper resolves (a
-    // link's target) replaces `picked` in it ([`folder_resolved`]), and the session starts when
-    // that folder becomes a root, whether the answer comes at once, late or after D31.
-    let remote = app.is_remote();
+    // A server folder waits before the check: the path the helper resolves (a link's target)
+    // replaces `picked` in it ([`folder_resolved`]), and the session starts when that folder
+    // becomes a root of its place, whether the answer comes at once or late.
+    let remote = !place.is_local();
     if remote {
         app.ai.pending_add = Some(wait.clone());
     }
-    match app.add_root_checked(&picked) {
+    let added = if remote {
+        app.add_server_root(place, &picked, false)
+    } else {
+        app.add_root_checked(&picked)
+    };
+    match added {
         // Remote: the roots change already started it in the resolved folder.
         Some(Ok(_)) if remote => {}
         Some(Ok(id)) => {
@@ -1765,21 +1793,27 @@ pub(crate) fn roots_changed(app: &mut App) {
     };
     // The picked folder passed the add check a moment ago, so resolving its links answers at
     // once; roots are stored resolved.
-    // A server folder (remote window) is never resolved on this disk (SEC-R8).
-    let canon = if app.is_remote() {
-        None
-    } else {
-        // place: guarded (local window only)
+    // A server folder is never resolved on this disk (SEC-S1): the helper's answer replaced it.
+    let canon = if wait.place.is_local() {
+        // place: guarded (a LOCAL folder only)
         wait.picked.canonicalize().ok()
+    } else {
+        None
     };
-    let root = app
-        .workspace
-        .roots()
-        .iter()
-        .find(|r| r.path == wait.picked || canon.as_ref() == Some(&r.path))
-        .map(|r| r.path.clone());
+    // Only a root of the wait's own place: a folder of the same path on another place is
+    // another folder (SEC-S2).
+    let root = place_ws(app, wait.place).and_then(|ws| {
+        ws.roots()
+            .iter()
+            .find(|r| r.path == wait.picked || canon.as_ref() == Some(&r.path))
+            .map(|r| r.path.clone())
+    });
     if let Some(root) = root {
-        start_new_in(app, &wait.tool, wait.account, &root, wait.team);
+        if wait.place.is_local() {
+            start_new_in(app, &wait.tool, wait.account, &root, wait.team);
+        } else {
+            start_new_at(app, wait.place, &wait.tool, wait.account, &root, wait.team);
+        }
     }
 }
 
@@ -1816,6 +1850,28 @@ fn refresh_folder_step(app: &mut App) {
 
 /// A New session of `tool` on `account` in `root`, in place of the picker; `team`: a team
 /// start (its copy is checked first, [`team_start::launch`]).
+/// [`start_new_in`] on SSH place `place`: a New session of `tool` on that server in `root` (a
+/// folder of that place). The AI team runs on this machine only: a team start is refused with
+/// the table's notice.
+fn start_new_at(
+    app: &mut App,
+    place: PlaceId,
+    tool: &str,
+    account: Option<String>,
+    root: &Path,
+    team: bool,
+) {
+    if team {
+        app.warn(crate::place::not_available(app.lang(), "The AI team"));
+        return;
+    }
+    let started = find_tool(app, tool)
+        .and_then(|t| open_new_in(app, place, &t, account, StartMode::New, root));
+    if let Err(e) = started {
+        app.error(format!("AI: {e}"));
+    }
+}
+
 fn start_new_in(app: &mut App, tool: &str, account: Option<String>, root: &Path, team: bool) {
     if team {
         team_start::launch(app, account, root.to_path_buf());
@@ -2240,7 +2296,7 @@ fn account_busy(app: &App, name: &str) -> Option<String> {
 fn ask_remove_picked(app: &mut App) {
     // The server's own login: no local account is listed or removed there (D36 Q4).
     let place = app.ai.picker.as_ref().map_or(PlaceId::LOCAL, |p| p.place);
-    if !term::start_place(app, place).is_local() {
+    if !place.is_local() {
         app.warn(crate::place::not_available(
             app.lang(),
             "AI accounts, usage and switching",
@@ -2345,7 +2401,8 @@ fn rebuild_picker(app: &mut App) {
         picker::Row::Header { .. } => None,
     });
     let prefer = tool.as_deref().map(|t| (t, None));
-    let picker = Picker::build_for(app, old.folder, prefer, old.back, old.team);
+    // On the picker's own place: an SSH place's picker lists its server's tools again.
+    let picker = Picker::build_in(app, old.place, old.folder, prefer, old.back, old.team);
     app.ai.picker = Some(picker);
     app.dirty = true;
 }
@@ -2402,8 +2459,9 @@ pub fn snapshot_active(app: &mut App) {
     }
 }
 
-/// Ends every session and waits for them, in parallel.
+/// Stops the Monitor view's job, then ends every session and waits for them, in parallel.
 pub fn shutdown(app: &mut App) {
+    monitor_tab::shutdown(app);
     let sessions = std::mem::take(&mut app.ai.sessions);
     app.ai.visible = false;
     let handles: Vec<_> = sessions
@@ -2599,6 +2657,11 @@ pub fn paste(app: &mut App, text: &str) {
 
 /// Keys or a paste for the active session: input that ends a limit event once answered.
 fn send_typed(app: &mut App, bytes: &[u8]) {
+    // AW-4: `/ai-dev-team:update` in a team tab is vr-ide's update, never sent to claude (nor
+    // recorded as a line sent).
+    if team_cmds::take_update(app, bytes) {
+        return;
+    }
     if let Some(s) = app.ai.active_session_mut() {
         s.limit_watch.typed_input(bytes);
         s.switch.typed = true;
@@ -2606,7 +2669,6 @@ fn send_typed(app: &mut App, bytes: &[u8]) {
         // HU-0: no auto-clear while the user works in the tab.
         app.ai.auto_clear.typed(serial, std::time::Instant::now());
     }
-    away::typed(app, bytes);
     send(app, bytes);
 }
 

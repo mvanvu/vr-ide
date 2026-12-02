@@ -1,5 +1,6 @@
 //! SSH workspace commands (R28: `remote.connect`, `/remote`; R29: `remote.disconnect`,
-//! `remote.retry`). Every command added here needs a row in [`crate::place_table`].
+//! `remote.retry`; S15: `remote.forget`). Every command added here needs a row in
+//! [`crate::place_table`].
 
 use super::registry::{CmdArgs, CmdResult, CommandSpec};
 use crate::app::App;
@@ -24,46 +25,41 @@ pub const COMMANDS: &[CommandSpec] = &[
         title: "SSH: Retry Connection",
         run: retry,
     },
+    CommandSpec {
+        name: "remote.forget",
+        title: "SSH: Forget Target…",
+        run: forget,
+    },
 ];
 
-/// `SSH: Disconnect` (AC-R16): one question naming what ends, then the window is local and
-/// empty again.
+/// `SSH: Forget Target…` (D126, AC-S7; also the section menu of an SSH place): asks once, then
+/// removes everything vr-ide keeps for the command's SSH place's target
+/// ([`crate::remote::forget`]); `~/.ssh` is never touched.
+fn forget(app: &mut App, _: CmdArgs) -> CmdResult {
+    crate::remote::forget::forget(app);
+    Ok(())
+}
+
+/// `SSH: Disconnect` (AC-R16, AC-S3): closes the active SSH place (or the window's only one),
+/// with one question naming what of it ends; LOCAL and every other place stay.
 fn disconnect(app: &mut App, _: CmdArgs) -> CmdResult {
     crate::remote::lifecycle::disconnect(app);
     Ok(())
 }
 
-/// `SSH: Retry Connection`: the Retry of the "failed" state (AC-R13).
+/// `SSH: Retry Connection`: the Retry of the "failed" state (AC-R13) on the active SSH place
+/// (or the window's only one); a place without a connection connects again.
 fn retry(app: &mut App, _: CmdArgs) -> CmdResult {
     crate::remote::lifecycle::retry(app);
     Ok(())
 }
 
-/// `SSH: Connect to Host…` (AC-R1): the command window with the host list. A remote window
-/// says it is connected already (one window, one place, D11).
+/// `SSH: Connect to Host…` (AC-R1): the command window with the host list. The window stays
+/// local and gains one SSH place per connect (a second connect to a live target is refused by
+/// the connect itself, SEC-S7).
 fn connect(app: &mut App, _: CmdArgs) -> CmdResult {
-    if let Some(text) = already(app) {
-        app.warn(text);
-        return Ok(());
-    }
     super::workspace::open_slash(app, SLASH);
     Ok(())
-}
-
-/// The notice of a connect asked for in a remote window.
-fn already(app: &App) -> Option<String> {
-    if !app.is_remote() {
-        return None;
-    }
-    let target = app
-        .remote_target()
-        .map(str::to_string)
-        .or_else(|| {
-            app.remote()
-                .map(|r| crate::ui::safe_text::sanitize(&r.info().host))
-        })
-        .unwrap_or_default();
-    Some(app.tf("rconnect.already", &[("target", &target)]))
 }
 
 /// The list rows of `/remote <typed>` as (value, label): the value is the target, or `#n` for
@@ -91,9 +87,6 @@ pub fn rows(app: &App, typed: &str, hosts: &[String]) -> Vec<(String, String)> {
 /// `/remote <target|#n>`: connects (the checks of the one target validator first; a bad
 /// target keeps the window open with the message).
 pub fn slash(app: &mut App, arg: &str) -> Result<(), String> {
-    if let Some(text) = already(app) {
-        return Err(text);
-    }
     let arg = arg.trim();
     let (target, folders) = match arg.strip_prefix('#') {
         Some(n) => {

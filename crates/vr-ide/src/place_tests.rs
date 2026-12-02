@@ -2,76 +2,20 @@
 //! on the local disk (SEC-R8, AC-R17, AC-R19, SEC-R27). Every test name starts with `place_`.
 
 use std::collections::HashSet;
-use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::mpsc::Sender;
 
 use crossterm::event::KeyCode;
-use vr_core::{DiskState, DocError, Document, FsEvent, Saved, WatchError};
-use vr_fs::ops::{BatchResult, FsOpError};
-use vr_fs::{LocalFs, Node, PlaceKind, SaveHow, Seen, WatchSet, WorkspaceFs};
+use vr_fs::PlaceKind;
 
 use crate::app::App;
 use crate::app_tests::test_app;
 use crate::commands::CmdArgs;
 use crate::commands::registry;
 use crate::commands::slash::SLASH_COMMANDS;
-use crate::place::{self, BecomeRemoteError, RemotePlace};
+use crate::place;
 use crate::place_table::{self, Where};
-use crate::slash_tests::{input, key, notices, set_input_and_enter, slash, titles};
-
-/// A file system that says it is the server's; the calls themselves are the local ones (the
-/// fence is never armed in unit tests, see `place::FENCE_ENABLED`).
-pub(crate) struct ServerFs(pub(crate) LocalFs);
-
-impl WorkspaceFs for ServerFs {
-    fn kind(&self) -> PlaceKind {
-        PlaceKind::Remote
-    }
-    fn open_doc(&self, path: &Path, max: u64, outside: bool) -> Result<Document, DocError> {
-        self.0.open_doc(path, max, outside)
-    }
-    fn save_doc(&self, doc: &mut Document, how: SaveHow<'_>) -> Result<Saved, DocError> {
-        self.0.save_doc(doc, how)
-    }
-    fn seen(&self, path: &Path) -> Result<Seen, DocError> {
-        self.0.seen(path)
-    }
-    fn reload_doc(&self, doc: &mut Document) -> Result<(), DocError> {
-        self.0.reload_doc(doc)
-    }
-    fn check_doc(&self, doc: &mut Document) -> DiskState {
-        self.0.check_doc(doc)
-    }
-    fn children(&self, root: &Path, dir: &Path, h: bool, i: bool) -> io::Result<Vec<Node>> {
-        self.0.children(root, dir, h, i)
-    }
-    fn is_dir(&self, p: &Path) -> bool {
-        self.0.is_dir(p)
-    }
-    fn create_file(&self, p: &Path) -> Result<(), FsOpError> {
-        self.0.create_file(p)
-    }
-    fn create_dir(&self, p: &Path) -> Result<(), FsOpError> {
-        self.0.create_dir(p)
-    }
-    fn rename(&self, from: &Path, to: &Path) -> Result<(), FsOpError> {
-        self.0.rename(from, to)
-    }
-    fn copy(&self, from: &Path, to: &Path) -> Result<(), FsOpError> {
-        self.0.copy(from, to)
-    }
-    fn move_to(&self, from: &Path, dest_dir: &Path) -> Result<PathBuf, FsOpError> {
-        self.0.move_to(from, dest_dir)
-    }
-    fn delete(&self, paths: &[PathBuf]) -> BatchResult {
-        self.0.delete(paths)
-    }
-    fn watcher(&self, tx: Sender<FsEvent>) -> Result<Box<dyn WatchSet>, WatchError> {
-        self.0.watcher(tx)
-    }
-}
+use crate::slash_tests::{input, key, notices, set_input_and_enter, slash};
 
 /// A connected in-process server; the handle must outlive the window's use of the link.
 struct Server {
@@ -79,12 +23,15 @@ struct Server {
     handle: vr_remote::testkit::ServerHandle,
 }
 
-fn server_place() -> (RemotePlace, Server) {
+/// SSH place `devbox` over a fresh in-process server, added to `app` as a connect adds one and
+/// made the active place.
+fn add_server(app: &mut App) -> (PlaceId, Server) {
     let install = tempfile::tempdir().unwrap();
     let (remote, handle) = vr_remote::testkit::remote(install.path());
-    let fs: Arc<dyn WorkspaceFs> = Arc::new(ServerFs(LocalFs::new()));
+    let fs = vr_remote::fs::RemoteFs::new(remote.clone());
+    let id = crate::app_tests::ssh_place(app, "devbox", remote, fs, Vec::new());
     (
-        RemotePlace::new(remote, fs),
+        id,
         Server {
             _install: install,
             handle,
@@ -92,17 +39,21 @@ fn server_place() -> (RemotePlace, Server) {
     )
 }
 
+/// A LOCAL window on `root` with SSH place `devbox` active.
 fn remote_app(root: &Path) -> (App, Server) {
     let (mut app, _) = test_app(root);
-    let (place, server) = server_place();
-    app.become_remote(place)
-        .expect("a local window turns remote");
+    let (_, server) = add_server(&mut app);
     (app, server)
 }
 
 fn refused(feature: &str) -> String {
     place::not_available(crate::i18n::Lang::En, feature)
 }
+
+/// The project replace refused on a server place's results (SEC-S2), named by the place's
+/// target (`devbox`, [`add_server`]).
+const SERVER_REPLACE_REFUSED: &str =
+    "Replace in Project: files of devbox cannot be replaced; open the results to edit them";
 
 // ---- the table ------------------------------------------------------------------------------
 
@@ -151,14 +102,13 @@ fn place_table_phase_one_local_only_rows() {
         "ai.keep",
         "ai.revert",
         "workspace.save_as",
-        "ssh.connect",
     ] {
         assert!(
             matches!(place_table::command(id), Where::LocalOnly(_)),
             "{id}"
         );
     }
-    for name in ["config", "keymap", "keys", "recent", "ssh", "ws save"] {
+    for name in ["config", "keymap", "keys", "recent", "ws save"] {
         assert!(
             matches!(place_table::slash(name, ""), Where::LocalOnly(_)),
             "/{name}"
@@ -256,24 +206,46 @@ fn place_far_caller_guards_hold_in_a_remote_window() {
         .unwrap_or_else(vr_config::state_dir);
     let accounts = crate::ai::accounts::accounts_dir(&state);
     std::fs::create_dir_all(&accounts).unwrap();
-    assert!(!crate::commands::slash::in_accounts(&app, &accounts));
+    // S10a2: the window is LOCAL's; a LOCAL path in the accounts folder is refused whatever
+    // place is active (SEC-16), and a server path is never asked here (SEC-S1).
+    assert!(crate::commands::slash::in_accounts(&app, &accounts));
 
-    let ws = dir.path().join("w.vr-workspace");
-    assert!(app.save_workspace(&ws, None).is_err());
-    assert!(!ws.exists());
-
+    // S10a2: a LOCAL tab's Save As is LOCAL's own; a tab of the SSH place never writes this
+    // disk through the local Save As, whoever calls it (SEC-R8).
+    let ssh = app.active_place();
+    assert!(!ssh.is_local());
+    app.docs
+        .push(vr_core::Document::open(&root.join("a.txt"), u64::MAX).unwrap());
+    app.views.push(crate::app::View {
+        follow_cursor: true,
+        place: ssh,
+        ..Default::default()
+    });
+    let server_tab = app.docs.len() - 1;
     let target = dir.path().join("copy.txt");
     assert!(matches!(
-        save_as_doc(&mut app, 0, &target, None),
+        save_as_doc(&mut app, server_tab, &target, None),
         Err(SaveAsError::Failed(_))
     ));
     assert!(!target.exists());
 
+    // Refused by the server place's own replace check first (S10a: its notice names the
+    // target), before the place guard. S10a2: the shown results are the SSH place's (the
+    // window has no old remote state that made every result a server's).
+    app.search.place = ssh;
     crate::commands::search::apply(&mut app);
-    assert!(notices(&app).contains(&refused("Replace in files")));
+    assert!(
+        notices(&app).contains(SERVER_REPLACE_REFUSED),
+        "{}",
+        notices(&app)
+    );
 
-    crate::ai::board_tab::show(&mut app);
+    // S10a2: the board is LOCAL's store and the window is LOCAL's; its far callers are LOCAL
+    // flows (a LOCAL session's restore, a LOCAL team agent's tab). With the SSH place active
+    // the command itself is refused by the place table (SEC-O13).
+    app.run_command("team.board", crate::commands::CmdArgs::None);
     assert!(app.ai.board.is_none());
+    assert!(notices(&app).contains(&refused("The team board")));
 }
 
 /// QC R28e: a picker that adds its pick says so on its button; one that opens keeps "Open".
@@ -282,15 +254,18 @@ fn place_add_folder_picker_uses_the_add_wording() {
     use crate::folder_picker::{FolderPicker, PickFor};
     let dir = tempfile::tempdir().unwrap();
     let (mut app, _) = test_app(dir.path());
+    let ssh = app.places.test_add("bob@devbox");
     for (why, adds) in [
-        (PickFor::AddFolder, true),
+        (PickFor::AddFolder(ssh), true),
         (
             PickFor::AiAddFolder {
                 tool: "claude".into(),
                 account: None,
+                place: ssh,
             },
             true,
         ),
+        (PickFor::OpenServerFolder(ssh), false),
         (PickFor::OpenWorkspace, false),
         (PickFor::RemoteConnect, false),
     ] {
@@ -308,55 +283,22 @@ fn place_add_folder_picker_uses_the_add_wording() {
     }
 }
 
-// ---- becoming remote ------------------------------------------------------------------------
+// ---- an SSH place keeps the window local ---------------------------------------------------------
 
+/// An SSH place added beside LOCAL leaves LOCAL's file system on this disk and its own on the
+/// server.
 #[test]
-fn place_window_starts_local_and_turns_remote_once() {
+fn place_ssh_place_keeps_local_on_this_disk() {
     let dir = tempfile::tempdir().unwrap();
     let (mut app, _) = test_app(dir.path());
-    assert!(!app.is_remote());
-    assert!(app.remote().is_none());
-    assert_eq!(app.fs().kind(), PlaceKind::Local);
-
-    let (place, _server) = server_place();
-    app.become_remote(place).unwrap();
-    assert!(app.is_remote());
-    assert!(app.remote().is_some());
-    assert_eq!(app.fs().kind(), PlaceKind::Remote);
-
-    let (again, _server2) = server_place();
-    assert_eq!(
-        app.become_remote(again).err(),
-        Some(BecomeRemoteError::AlreadyRemote)
+    assert_eq!(app.local_fs().kind(), PlaceKind::Local);
+    let (ssh, _server) = add_server(&mut app);
+    assert_eq!(app.active_place(), ssh);
+    assert_eq!(app.local_fs().kind(), PlaceKind::Local);
+    assert!(
+        matches!(app.places.fs(ssh), Some(vr_fs::place::PlaceFs::Remote(_))),
+        "the SSH place reads through its server"
     );
-}
-
-#[test]
-fn place_become_remote_refuses_a_local_file_system() {
-    let dir = tempfile::tempdir().unwrap();
-    let (mut app, _) = test_app(dir.path());
-    let (place, server) = server_place();
-    let remote = place.remote().clone();
-    let local = RemotePlace::new(remote, Arc::new(LocalFs::new()));
-    assert_eq!(
-        app.become_remote(local).err(),
-        Some(BecomeRemoteError::NotRemoteFs)
-    );
-    assert!(!app.is_remote());
-    drop((place, server));
-}
-
-#[test]
-fn place_unit_tests_never_arm_the_process_fence() {
-    const { assert!(!place::FENCE_ENABLED, "unit tests share one process") };
-    let dir = tempfile::tempdir().unwrap();
-    let (app, _server) = remote_app(dir.path());
-    assert!(app.is_remote());
-    assert!(!vr_core::fence::armed());
-    // What stays usable once armed: vr-ide's own folders.
-    let allowed = place::fence_allowed();
-    assert!(allowed.contains(&vr_config::config_dir()));
-    assert!(allowed.contains(&vr_config::state_dir()));
 }
 
 // ---- the guard in run_command ---------------------------------------------------------------
@@ -372,12 +314,32 @@ fn place_remote_window_refuses_local_only_commands_with_the_notice() {
         "{}",
         notices(&app)
     );
-    // AC-R19: no plain ssh tab from a remote window.
+    // S10a3: a plain ssh tab runs `ssh` on this machine in a LOCAL folder, so it is offered
+    // whatever place is active (the list opens; nothing starts before a line is chosen).
     let tabs = app.terminal.tabs.len();
     app.run_command("ssh.connect", CmdArgs::None);
-    assert!(!app.ran.iter().any(|n| n == "ssh.connect"));
+    assert!(app.ran.iter().any(|n| n == "ssh.connect"));
     assert_eq!(app.terminal.tabs.len(), tabs);
-    assert!(notices(&app).contains(&refused("A plain SSH tab")));
+    assert!(
+        !notices(&app).contains("SSH tab"),
+        "not refused: {}",
+        notices(&app)
+    );
+}
+
+/// S10a3: the plain ssh rows are `Any` (they were the old remote window's AC-R19 rule).
+#[test]
+fn place_plain_ssh_runs_from_every_place() {
+    use crate::place_table::{COMMANDS, SLASH, Where};
+    let row = |table: &[(&str, Where)], name: &str| {
+        table
+            .iter()
+            .find(|(n, _)| *n == name)
+            .map(|(_, w)| *w)
+            .expect("a row")
+    };
+    assert_eq!(row(COMMANDS, "ssh.connect"), Where::Any);
+    assert_eq!(row(SLASH, "ssh"), Where::Any);
 }
 
 #[test]
@@ -420,10 +382,8 @@ fn place_remote_window_refuses_local_only_slash_commands() {
     assert_eq!(app.docs.len(), docs, "settings.toml is not opened");
     assert!(notices(&app).contains(&refused("Editing settings.toml")));
 
-    let tabs = app.terminal.tabs.len();
-    set_input_and_enter(&mut app, "/ssh example.org");
-    assert_eq!(app.terminal.tabs.len(), tabs, "AC-R19");
-    assert!(notices(&app).contains(&refused("A plain SSH tab")));
+    // (`/ssh` is `Any` since S10a3: `place_plain_ssh_runs_from_every_place`; it is not typed
+    // here, where it would start ssh.)
 
     set_input_and_enter(&mut app, "/ai usage");
     assert!(notices(&app).contains(&refused("AI accounts, usage and switching")));
@@ -437,8 +397,7 @@ fn place_remote_window_runs_slash_commands_on_the_buffer() {
     let (mut app, _) = test_app(dir.path());
     app.open_path(&path).unwrap();
     crate::app_tests::ctrl_i(&mut app);
-    let (place, _server) = server_place();
-    app.become_remote(place).unwrap();
+    let (_ssh, _server) = add_server(&mut app);
     set_input_and_enter(&mut app, "/sort");
     assert_eq!(
         app.active_doc().unwrap().buffer.text().to_string(),
@@ -453,81 +412,57 @@ fn place_remote_window_runs_slash_commands_on_the_buffer() {
 
 // ---- completion, recents, the welcome monitor -----------------------------------------------
 
+/// USER-13 (S10a2): `/ws add` takes a LOCAL folder by code, so with an SSH place active it
+/// still completes this disk's names, never the server's (the server's folders are added
+/// through the place's own picker).
 #[test]
-fn place_remote_window_completes_no_local_path() {
+fn place_ws_add_completes_local_paths_with_an_ssh_place_active() {
     let dir = tempfile::tempdir().unwrap();
     for f in ["alpha", "alps"] {
         std::fs::create_dir_all(dir.path().join(f)).unwrap();
     }
     let project = dir.path().join("proj");
     std::fs::create_dir_all(&project).unwrap();
-
-    let (mut local, _) = test_app(&project);
-    slash(&mut local, "/ws add ../al");
-    key(&mut local, KeyCode::Tab);
-    assert_eq!(input(&local), "/ws add ../alp", "local: the common part");
-
     let (mut app, _server) = remote_app(&project);
     slash(&mut app, "/ws add ../al");
     key(&mut app, KeyCode::Tab);
-    assert_eq!(
-        input(&app),
-        "/ws add ../al",
-        "remote: nothing read on the local disk"
-    );
-    assert!(
-        !titles(&app).iter().any(|t| t.contains("alpha")),
-        "{:?}",
-        titles(&app)
-    );
+    assert_eq!(input(&app), "/ws add ../alp", "LOCAL's common part");
 }
 
+/// SEC-R27 per place: a server file opened in an SSH place's tab never enters this machine's
+/// recent-files list; a LOCAL file opened beside it does.
 #[test]
-fn place_remote_window_records_no_recent_file() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("a.txt");
+fn place_ssh_tab_records_no_recent_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    // The canonical path: the place's folder must be the served one (a temp folder may sit
+    // under a link).
+    let dir = tmp.path().canonicalize().unwrap();
+    let path = dir.join("a.txt");
     std::fs::write(&path, "x").unwrap();
-    let (mut app, _server) = remote_app(dir.path());
+    let (mut app, _) = test_app(&dir);
+    let install = tempfile::tempdir().unwrap();
+    let prefix = dir.join("srv");
+    let served = prefix.join(dir.strip_prefix("/").unwrap());
+    std::fs::create_dir_all(&served).unwrap();
+    std::fs::write(served.join("a.txt"), "server").unwrap();
+    let (remote, _handle) = vr_remote::testkit::remote_at(install.path(), &prefix);
+    let fs = vr_remote::fs::RemoteFs::new(remote.clone());
+    // The server opens the folder, as a connect does.
+    fs.open_root(&dir).expect("the server opens the folder");
+    let ssh = crate::app_tests::ssh_place(&mut app, "devbox", remote, fs, vec![dir.clone()]);
     let before = app.recent.clone();
+    let r = crate::place_jobs::open_at(&mut app, ssh, path.clone(), false);
+    assert!(!matches!(r, Some(Err(_))), "{r:?}");
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while crate::place_jobs::pending(&app) > 0 && std::time::Instant::now() < until {
+        app.tick(std::time::Instant::now());
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(app.views[app.active].place, ssh, "the server tab opened");
+    assert_eq!(app.recent, before, "no server path in the local list");
+    // The same path opened as LOCAL's file is recorded.
     app.open_path(&path).unwrap();
-    assert_eq!(
-        app.recent, before,
-        "SEC-R27: no server path in the local list"
-    );
-    app.recent_file_renamed(&path, &dir.path().join("b.txt"));
-    assert_eq!(app.recent, before);
-
-    // The same open in a local window is recorded.
-    let (mut local, _) = test_app(dir.path());
-    local.open_path(&path).unwrap();
-    assert_eq!(local.recent.first(), Some(&path));
-}
-
-#[test]
-fn place_remote_window_records_no_recent_workspace() {
-    let dir = tempfile::tempdir().unwrap();
-    let (mut app, _server) = remote_app(dir.path());
-    let before = app.recent_workspaces.entries.len();
-    app.remember_workspace();
-    assert_eq!(app.recent_workspaces.entries.len(), before);
-
-    let (mut local, _) = test_app(dir.path());
-    local.remember_workspace();
-    assert_eq!(local.recent_workspaces.entries.len(), before + 1);
-}
-
-#[test]
-fn place_remote_window_samples_no_local_disk_for_the_welcome() {
-    let dir = tempfile::tempdir().unwrap();
-    let (mut app, _server) = remote_app(dir.path());
-    let before = app.monitor.disk_path().to_path_buf();
-    app.tick(std::time::Instant::now());
-    assert_eq!(app.monitor.disk_path(), before.as_path());
-    assert_ne!(app.monitor.disk_path(), dir.path());
-
-    let (mut local, _) = test_app(dir.path());
-    local.tick(std::time::Instant::now());
-    assert_eq!(local.monitor.disk_path(), dir.path());
+    assert_eq!(app.recent.first(), Some(&path));
 }
 
 #[test]
@@ -536,11 +471,8 @@ fn place_remote_hooks_are_quiet_until_a_connect_runs() {
     let (app, server) = remote_app(dir.path());
     assert!(!crate::remote::busy(&app));
     // The host shown later in the status bar comes from the server's own report.
-    let place = match app.place.get() {
-        place::Place::Remote(r) => r,
-        place::Place::Local(_) => unreachable!(),
-    };
-    assert!(!place.host().is_empty());
+    let id = app.places.all()[0].id();
+    assert!(!server.handle_host(&app, id).is_empty());
     drop(app);
     server.handle.kill();
 }
@@ -567,8 +499,7 @@ fn place_remote_welcome_recent_row_opens_nothing_local() {
         file: None,
         roots: vec![local.clone()],
     });
-    let (place, _server) = server_place();
-    app.become_remote(place).unwrap();
+    let (_ssh, _server) = add_server(&mut app);
     let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
     t.draw(|f| crate::ui::render(f, &mut app)).unwrap();
     // The welcome draws the row in a remote window too; its click must refuse.
@@ -602,68 +533,18 @@ fn place_remote_welcome_recent_row_opens_nothing_local() {
 fn place_remote_replace_open_refuses_the_project_replace() {
     let dir = tempfile::tempdir().unwrap();
     let (mut app, _server) = remote_app(dir.path());
+    // The SSH place holds a folder, so the search itself is not refused for want of one.
+    let ssh = app.active_place();
+    let ws = &mut app.places.ssh_mut(ssh).unwrap().ws;
+    ws.add_checked(PathBuf::from("/srv/w")).unwrap();
     // No file open: ctrl+r is the project replace.
     app.run_command("find.replace_open", CmdArgs::None);
     assert!(!app.search.replace_mode, "no replace row in Project scope");
     assert!(
-        notices(&app).contains(&refused("Replace in files")),
+        notices(&app).contains(SERVER_REPLACE_REFUSED),
         "{}",
         notices(&app)
     );
-}
-
-#[test]
-fn place_remote_scope_switch_drops_the_file_replace_row() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("a.txt");
-    std::fs::write(&path, "a\n").unwrap();
-    let (mut app, _) = test_app(dir.path());
-    app.open_path(&path).unwrap();
-    crate::app_tests::ctrl_i(&mut app);
-    let (place, _server) = server_place();
-    app.become_remote(place).unwrap();
-    // File scope keeps its replace row: it edits the buffer only.
-    app.run_command("find.replace_open", CmdArgs::None);
-    assert!(app.find.replace_mode, "file-scope replace stays usable");
-    assert!(
-        !notices(&app).contains("SSH workspace"),
-        "{}",
-        notices(&app)
-    );
-    // ctrl+f in the box: Project scope, where the row would replace in files.
-    app.run_command("find.open", CmdArgs::None);
-    assert!(app.find.project(), "the scope switched");
-    assert!(
-        !app.search.replace_mode,
-        "the replace row does not carry over"
-    );
-    assert!(notices(&app).contains(&refused("Replace in files")));
-}
-
-#[test]
-fn place_become_remote_closes_an_open_project_replace() {
-    let dir = tempfile::tempdir().unwrap();
-    let file = dir.path().join("a.txt");
-    std::fs::write(&file, "foo\n").unwrap();
-    let (mut app, _) = test_app(dir.path());
-    // A local Replace in Project with its preview ready, as the window turns remote.
-    app.run_command("search.replace_project", CmdArgs::None);
-    assert!(app.search.replace_mode);
-    crate::slash_tests::typ(&mut app, "foo");
-    key(&mut app, KeyCode::Tab);
-    crate::slash_tests::typ(&mut app, "bar");
-    key(&mut app, KeyCode::Enter);
-    crate::search_tests::wait_search(&mut app);
-    assert!(app.search.preview.is_some(), "{}", notices(&app));
-
-    let (place, _server) = server_place();
-    app.become_remote(place).unwrap();
-    assert!(!app.search.replace_mode, "the replace row closes");
-    assert!(app.search.preview.is_none(), "the preview goes");
-    // Enter can no longer reach the confirm and the local write.
-    key(&mut app, KeyCode::Enter);
-    assert!(app.dialog.is_none());
-    assert_eq!(std::fs::read_to_string(&file).unwrap(), "foo\n");
 }
 
 /// P2-11 (SEC-O13): `team.board` reads the local store, so a remote window refuses it with the
@@ -790,7 +671,7 @@ fn fake_tab(place: PlaceId) -> crate::commands::terminal::TermTab {
 fn local_only_refused_when_ssh_active() {
     let dir = tempfile::tempdir().unwrap();
     let (mut app, _server) = remote_app(dir.path());
-    let ssh = app.window_place();
+    let ssh = app.places.all()[0].id();
     assert!(!ssh.is_local());
     assert_eq!(
         app.active_place(),
@@ -832,29 +713,90 @@ fn local_only_refused_when_ssh_active() {
     );
 }
 
-/// review_S0 B5: until S10a the guard still decides by the old remote window, so a focus that
-/// `active_place` reads as LOCAL (a local terminal tab, or no document with `last` LOCAL) does
-/// not let a local-only command through in that window.
+/// S10a: the guard decides by `active_place()` in a local window with an SSH place: the
+/// focused tab of the SSH place refuses a local-only command with the notice, a local tab of
+/// the same window lets it run (replaces B5's `old_remote_window_still_refuses_local_only`).
 #[test]
-fn old_remote_window_still_refuses_local_only() {
+fn place_allows_follows_the_active_place() {
     let dir = tempfile::tempdir().unwrap();
-    let (mut app, _server) = remote_app(dir.path());
+    let (mut app, _) = test_app(dir.path());
+    let id = app.places.test_add("bob@devbox");
+    app.terminal.tabs.push(fake_tab(id));
     app.terminal.tabs.push(fake_tab(PlaceId::LOCAL));
-    app.terminal.active = 0;
     app.focus = Focus::Terminal;
-    app.sync_mode();
-    assert_eq!(app.active_place(), PlaceId::LOCAL, "a local tab is LOCAL");
-    assert_eq!(app.places.last, PlaceId::LOCAL);
-    app.focus = Focus::Editor;
-    assert_eq!(app.active_place(), PlaceId::LOCAL, "no document: last");
-
+    app.terminal.active = 0;
+    assert_eq!(app.active_place(), id);
     assert!(!app.place_allows(place_table::LOCAL_FOLDER));
-    assert!(app.run_command("workspace.add_workspace", CmdArgs::None));
-    assert!(app.folder_picker.is_none());
     assert!(notices(&app).contains(&refused("Opening a local folder")));
     assert!(app.run_command("team.agent", CmdArgs::None));
     assert!(app.ai.board.is_none());
     assert!(notices(&app).contains(&refused("The team agent view")));
+    app.notices.clear();
+    app.terminal.active = 1;
+    assert_eq!(app.active_place(), PlaceId::LOCAL);
+    assert!(app.place_allows(place_table::LOCAL_FOLDER));
+    assert!(notices(&app).is_empty(), "{:?}", notices(&app));
+}
+
+/// Explorer focus: the active place is the cursor row's section (plan ssh-ws §1 table). A row
+/// of `SSH: bob@devbox` makes the SSH place active: local-only refused, a new terminal and a
+/// project search start there, and `last` follows. A local row gives LOCAL back.
+#[test]
+fn place_explorer_cursor_row_decides_the_active_place() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "a\n").unwrap();
+    let (mut app, _) = test_app(dir.path());
+    app.explorer.visible = true;
+    crate::commands::explorer::ensure_loaded(&mut app);
+    let id = app.places.test_add("bob@devbox");
+    app.places
+        .ssh_mut(id)
+        .unwrap()
+        .ws
+        .add_checked(PathBuf::from("/nonexistent-s10a/home/bob/p"))
+        .unwrap();
+    crate::commands::explorer::sync_places(&mut app);
+    let row_of = |app: &App, place: PlaceId| {
+        app.explorer
+            .rows
+            .iter()
+            .position(|r| r.place == place && !r.header)
+            .unwrap_or_else(|| panic!("no row of {place:?}"))
+    };
+    app.focus = Focus::Explorer;
+
+    app.explorer.cursor = row_of(&app, id);
+    app.sync_mode();
+    assert_eq!(app.active_place(), id);
+    assert_eq!(
+        app.places.last, id,
+        "note_active_place follows the cursor row"
+    );
+    assert_eq!(crate::commands::terminal::new_tab_place(&app), id);
+    assert_eq!(crate::commands::search::scope_place(&app), id);
+    assert!(!app.place_allows(place_table::LOCAL_FOLDER));
+    assert!(notices(&app).contains(&refused("Opening a local folder")));
+    app.notices.clear();
+    // The section's header row is in the place too.
+    app.explorer.cursor = app
+        .explorer
+        .rows
+        .iter()
+        .position(|r| r.header && r.place == id)
+        .unwrap();
+    assert_eq!(app.active_place(), id);
+
+    app.explorer.cursor = row_of(&app, PlaceId::LOCAL);
+    app.sync_mode();
+    assert_eq!(app.active_place(), PlaceId::LOCAL);
+    assert_eq!(app.places.last, PlaceId::LOCAL);
+    assert_eq!(
+        crate::commands::terminal::new_tab_place(&app),
+        PlaceId::LOCAL
+    );
+    assert_eq!(crate::commands::search::scope_place(&app), PlaceId::LOCAL);
+    assert!(app.place_allows(place_table::LOCAL_FOLDER));
+    assert!(notices(&app).is_empty(), "{:?}", notices(&app));
 }
 
 /// SSH ids come from a counter and are never reused; only a reserved, free id goes in.
@@ -901,49 +843,6 @@ fn places_ids_are_never_reused() {
         "a disconnected place has no file system"
     );
     assert!(places.fs(a).is_none(), "a removed place has none");
-}
-
-/// The old remote window maps onto one SSH place: its id, its file system under that id, the
-/// tabs already open, the recovery prefix; going local again removes it.
-#[test]
-fn place_become_remote_maps_the_window_onto_one_ssh_place() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().join("p");
-    std::fs::create_dir_all(&root).unwrap();
-    std::fs::write(root.join("a.txt"), "a\n").unwrap();
-    let (mut app, _) = test_app(&root);
-    app.open_path(&root.join("a.txt")).unwrap();
-    assert_eq!(app.views[0].place, PlaceId::LOCAL);
-    assert_eq!(app.window_place(), PlaceId::LOCAL);
-
-    let (place, _server) = server_place();
-    app.become_remote(place).unwrap();
-    let id = app.window_place();
-    assert_eq!(app.places.all().len(), 1);
-    assert_eq!(app.places.window(), Some(id));
-    assert_eq!(app.places.last, id, "become_remote makes its place last");
-    assert_eq!(app.views[0].place, id, "open tabs are the window's place");
-    let fs = app.places.fs(id).expect("a live place");
-    assert_eq!(fs.place(), id);
-    assert!(app.places.ssh(id).is_some_and(|s| s.is_live()));
-    assert_eq!(app.recovery_place_of(id), app.recovery_place());
-    assert!(app.recovery_place().is_some());
-    assert_eq!(app.recovery_place_of(PlaceId::LOCAL), None);
-
-    let (again, _s2) = server_place();
-    assert_eq!(
-        app.become_remote(again).err(),
-        Some(BecomeRemoteError::AlreadyRemote)
-    );
-    assert_eq!(app.places.all().len(), 1);
-
-    app.close_doc(0);
-    app.workspace = crate::workspace::Workspace::empty();
-    assert!(app.become_local());
-    assert!(app.places.all().is_empty());
-    assert_eq!(app.window_place(), PlaceId::LOCAL);
-    assert_eq!(app.places.last, PlaceId::LOCAL);
-    assert_eq!(app.places.window(), None);
 }
 
 /// USER-13: the active place is decided by code from the focus (plan ssh-ws §1 table).
@@ -995,21 +894,6 @@ fn place_active_place_follows_the_table() {
     app.focus = Focus::Editor;
     app.places.remove(ssh);
     assert_eq!(app.active_place(), PlaceId::LOCAL);
-}
-
-/// A server PTY tab and the AI sessions of the old remote window are its place's.
-#[test]
-fn place_active_place_of_remote_tabs_in_the_old_window() {
-    let dir = tempfile::tempdir().unwrap();
-    let (mut app, _server) = remote_app(dir.path());
-    let ssh = app.window_place();
-    app.places.last = PlaceId::LOCAL;
-    app.terminal.tabs.push(fake_tab(ssh));
-    app.terminal.active = 0;
-    app.focus = Focus::Terminal;
-    assert_eq!(app.active_place(), ssh);
-    app.focus = Focus::Explorer;
-    assert_eq!(app.active_place(), ssh);
 }
 
 /// Unsaved buffers kept on discard are named with their own place's prefix: LOCAL none, an
@@ -1074,84 +958,29 @@ fn place_watcher_and_index_are_routed_by_place() {
     assert!(app.file_index_of(ssh).is_none());
 }
 
-/// The thin place wrappers of the lifecycle: the old window's place gets `remote.retry`; any
-/// other id is told it names no SSH workspace and nothing else happens.
-#[test]
-fn place_lifecycle_wrappers_act_only_on_their_place() {
-    use crate::remote::lifecycle::{close_place_asking, reconnect_place, retry};
-    let dir = tempfile::tempdir().unwrap();
-    let (mut app, _server) = remote_app(dir.path());
-    let ssh = app.window_place();
-    retry(&mut app);
-    let by_retry = notices(&app);
-    app.notices.clear();
-    reconnect_place(&mut app, ssh);
-    assert_eq!(notices(&app), by_retry);
-
-    app.notices.clear();
-    let not_remote = crate::i18n::t(crate::i18n::Lang::En, "rleave.not_remote");
-    for id in [PlaceId::LOCAL, PlaceId(ssh.0 + 7)] {
-        close_place_asking(&mut app, id);
-        reconnect_place(&mut app, id);
-    }
-    assert_eq!(
-        notices(&app).matches(not_remote).count(),
-        4,
-        "{}",
-        notices(&app)
-    );
-    assert!(app.is_remote() && app.dialog.is_none());
-}
-
-/// `close_place_asking` on the old window's own place is `remote.disconnect`: two windows in
-/// the same state end in the same state, and that state is not the one they started in.
-#[test]
-fn place_close_place_asking_disconnects_its_own_place() {
-    use crate::remote::lifecycle::{close_place_asking, disconnect};
-    type Shot = (bool, bool, String, Vec<PathBuf>, usize);
-    let shot = |app: &App| -> Shot {
-        (
-            app.is_remote(),
-            app.dialog.is_some(),
-            notices(app),
-            app.workspace.paths(),
-            app.places.all().len(),
-        )
-    };
-    // With a folder open (asks first), and with an empty window (goes local at once).
-    for empty in [false, true] {
-        let dir = tempfile::tempdir().unwrap();
-        let (mut by_disconnect, _s1) = remote_app(dir.path());
-        let (mut by_close, _s2) = remote_app(dir.path());
-        if empty {
-            by_disconnect.workspace = crate::workspace::Workspace::empty();
-            by_close.workspace = crate::workspace::Workspace::empty();
-        }
-        let start = shot(&by_close);
-        disconnect(&mut by_disconnect);
-        let ssh = by_close.window_place();
-        close_place_asking(&mut by_close, ssh);
-        assert_eq!(shot(&by_close), shot(&by_disconnect), "empty: {empty}");
-        assert_ne!(shot(&by_close), start, "empty: {empty}: nothing happened");
-    }
-}
-
 /// SEC-S8: a place's shown name is the validated target only; without one it is a fixed
 /// placeholder, never what the server says about itself.
 #[test]
 fn place_target_is_the_validated_target_or_a_placeholder() {
     let dir = tempfile::tempdir().unwrap();
-    let (app, _server) = remote_app(dir.path());
-    let ssh = app.places.ssh(app.window_place()).unwrap();
-    let host = app.remote().unwrap().info().host.clone();
-    assert_eq!(ssh.target, crate::places::NO_TARGET);
-    assert_ne!(ssh.target, host);
-
     let (mut app, _) = test_app(dir.path());
-    let (place, _server) = server_place();
-    app.become_remote(place.with_target("bob@devbox")).unwrap();
-    let ssh = app.places.ssh(app.window_place()).unwrap();
-    assert_eq!(ssh.target, "bob@devbox");
+    let (id, server) = add_server(&mut app);
+    let host = server.handle_host(&app, id);
+    let ssh = app.places.ssh(id).unwrap();
+    assert_eq!(ssh.target, "devbox");
+    assert_ne!(ssh.target, host);
+    assert_eq!(
+        crate::commands::explorer::section_title(&ssh.target),
+        "SSH: devbox"
+    );
+}
+
+impl Server {
+    /// What the helper of place `id` says its host is.
+    fn handle_host(&self, app: &App, id: PlaceId) -> String {
+        let live = app.places.ssh(id).and_then(|s| s.live());
+        live.expect("a live place").remote.info().host.clone()
+    }
 }
 
 /// P2-13 (SEC-O13): `team.agent` reads local runs only, so a remote window refuses it too.
@@ -1170,4 +999,46 @@ fn place_remote_window_refuses_the_team_agent_view() {
         "{}",
         notices(&app)
     );
+}
+
+/// AC-S1: the guard follows the focused file's place, both ways; no server-only rule exists.
+#[test]
+fn place_guard_follows_focused_file_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, _) = test_app(dir.path());
+    let local = dir.path().join("l.txt");
+    std::fs::write(&local, "x\n").unwrap();
+    app.open_path(&local).unwrap();
+    let ssh = app.places.test_add("bob@devbox");
+    app.focus = Focus::Editor;
+    // local file focused
+    assert_eq!(app.active_place(), PlaceId::LOCAL);
+    for rule in [
+        place_table::LOCAL_FOLDER,
+        place_table::REPLACE_FILES,
+        place_table::RECENT_WORKSPACES,
+    ] {
+        assert!(app.place_allows(rule), "{rule:?}");
+    }
+    assert!(notices(&app).is_empty());
+    // the same document tagged as a server file
+    app.views[app.active].place = ssh;
+    assert_eq!(app.active_place(), ssh);
+    for rule in [
+        place_table::LOCAL_FOLDER,
+        place_table::REPLACE_FILES,
+        place_table::RECENT_WORKSPACES,
+    ] {
+        app.notices.clear();
+        assert!(!app.place_allows(rule), "{rule:?}");
+        assert_eq!(app.notices.len(), 1);
+        assert!(notices(&app).contains("not available in an SSH workspace"));
+    }
+    // Any/Placed rules still pass on the server file.
+    assert!(app.place_allows(place_table::Where::Any));
+    assert!(app.place_allows(place_table::Where::Placed));
+    // back to the local file: allowed again
+    app.views[app.active].place = PlaceId::LOCAL;
+    app.notices.clear();
+    assert!(app.place_allows(place_table::LOCAL_FOLDER));
 }

@@ -44,6 +44,11 @@ pub const COMMANDS: &[CommandSpec] = &[
         title: "Team: Monitor On/Off",
         run: monitor_toggle,
     },
+    CommandSpec {
+        name: "team.monitor_destination",
+        title: "Team: Monitor Proposal Destination",
+        run: monitor_destination,
+    },
 ];
 
 /// `Team: Show Monitor` (M8, AC-M8): the read-only Monitor view in the AI panel. Local-only like
@@ -65,6 +70,17 @@ fn monitor_toggle(app: &mut App, _: CmdArgs) -> CmdResult {
         return Ok(());
     }
     crate::ai::monitor_tab::toggle(app);
+    Ok(())
+}
+
+/// `Team: Monitor Proposal Destination` (M9, AC-M12): switches the selected text proposal of the
+/// shown Monitor view between the ai-dev-team repository (D1) and a user-level override (D2); it
+/// is checked again on the other base and re-hashed before approve can run. Local-only (AC-M14).
+fn monitor_destination(app: &mut App, _: CmdArgs) -> CmdResult {
+    if refused_while_ssh_active(app, "team.monitor_destination") {
+        return Ok(());
+    }
+    crate::ai::monitor_tab::destination(app);
     Ok(())
 }
 
@@ -126,11 +142,7 @@ fn refused_while_ssh_active(app: &mut App, command: &str) -> bool {
 /// Only the orchestrating vr-ide writes boards: a second instance on the repo (read-only
 /// viewer, AC-O12) refuses with one notice and writes nothing.
 fn import_board(app: &mut App, _: CmdArgs) -> CmdResult {
-    // place: local-only (SEC-O13): the place table refuses `team.import_board` in a remote
-    // window with its one notice before this runs; a window that turned remote has no runtime.
-    if app.is_remote() {
-        return Ok(());
-    }
+    // place: local-only (SEC-O13).
     // The team is local-only (plan ssh-ws §3): refused while an SSH place is the active one,
     // with the table's own notice, before the board store is touched.
     let rule = crate::place_table::command("team.import_board");

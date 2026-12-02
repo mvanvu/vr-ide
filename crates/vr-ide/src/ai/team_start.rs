@@ -185,9 +185,6 @@ pub(super) fn command(app: &mut App, _: CmdArgs) -> CmdResult {
 /// first. Otherwise the start goes straight to the copy check.
 pub fn start(app: &mut App, arg: &str) -> Result<(), String> {
     // place: local-only (SEC-O13); checked first, before the picker or any plugin source.
-    if app.is_remote() {
-        return Err(crate::place::not_available(app.lang(), "The AI team"));
-    }
     // The team runs on this machine only (plan ssh-ws §3): refused while an SSH workspace is
     // the active place, with the table's own notice, before any picker or check.
     let rule = crate::place_table::command("ai.start_team");
@@ -287,22 +284,20 @@ pub(crate) fn starting_new(app: &App) -> bool {
 
 /// A start of `tool` waits for a snapshot check before it runs: every local claude start of a
 /// team tab, and of an ordinary tab while this window has a plugin source. A session on a
-/// server never does (AC-T11), nor a tool other than claude.
+/// server never does (AC-T11: the callers ask for LOCAL starts only), nor a tool other than
+/// claude.
 pub(crate) fn needs_check(app: &mut App, tool: &str, team: bool) -> bool {
-    if app.is_remote() || tool != spawn::TEAM_TOOL {
+    if tool != spawn::TEAM_TOOL {
         return false;
     }
     team || plugin_source(app).is_some()
 }
 
 /// This window's plugin source, made from the settings' `[team]` values on first use and again
-/// when they change. `None` in a remote window, without a state folder, or when the settings
-/// are refused (one warning; sessions then start without the plugin).
+/// when they change. `None` without a state folder, or when the settings are refused (one
+/// warning; sessions then start without the plugin).
 #[cfg(not(test))]
 pub(crate) fn plugin_source(app: &mut App) -> Option<PluginSource> {
-    if app.is_remote() {
-        return None;
-    }
     let state = app.ai.state_dir.clone()?;
     let team = app.settings.team.clone();
     let key = (
@@ -329,15 +324,17 @@ pub(crate) fn plugin_source(app: &mut App) -> Option<PluginSource> {
 /// Tests: only the source a test installed ([`super::plugin_fixture`]); never the network.
 #[cfg(test)]
 pub(crate) fn plugin_source(app: &mut App) -> Option<PluginSource> {
-    if app.is_remote() {
-        return None;
-    }
     app.ai.plugin.source.clone()
 }
 
 /// The source's timer, on each pass of the loop: the start-time cleanup once, a due fetch every
 /// [`PREFETCH_EVERY`], and the notices a background fetch left. True when a notice was shown.
 fn plugin_tick(app: &mut App, now: Instant) -> bool {
+    // D160: no cleanup or download while the window holds an SSH place and no LOCAL session;
+    // both run on the first pass after a LOCAL session is there.
+    if !super::uses_local_state(app) {
+        return false;
+    }
     let Some(src) = plugin_source(app) else {
         return false;
     };
@@ -543,12 +540,9 @@ fn migrate_git_options() -> vr_git_write::Options {
     vr_git_write::Options::default()
 }
 
-/// The team folder `root` as a local path: `None` in a remote window or when `root` is not in a
-/// local workspace folder (a server folder is never migrated).
+/// The team folder `root` as a local path: `None` when `root` is not in a LOCAL workspace
+/// folder (a server folder is never migrated).
 fn local_repo(app: &App, root: &Path) -> Option<vr_core::place::LocalPath> {
-    if app.is_remote() {
-        return None;
-    }
     app.workspace.roots().iter().find_map(|r| {
         let rest = root.strip_prefix(&r.path).ok()?;
         Some(r.local()?.join(rest))
@@ -666,6 +660,7 @@ fn short(commit: &str) -> &str {
 /// long says so once. True when something changed.
 pub fn poll(app: &mut App) -> bool {
     let mut changed = plugin_tick(app, Instant::now());
+    changed |= super::team_update::poll(app);
     let mut i = 0;
     while i < app.ai.team_start.len() {
         let p = &mut app.ai.team_start[i];
@@ -883,14 +878,12 @@ pub(crate) enum Prose {
     Failed(String),
 }
 
-/// A grant for a team leader starting in `root` (canonical): only when this window is local and
-/// this process holds the orchestrator lock of that repo with its server running (AC-O10..12,
-/// SEC-O13). A fresh leader token on every call (start, restart, switch, restore).
-// place: local-only (SEC-O13): an SSH window never reaches the runtime.
+/// A grant for a team leader starting in `root` (canonical): only when this process holds the
+/// orchestrator lock of that repo with its server running (AC-O10..12, SEC-O13). A fresh
+/// leader token on every call (start, restart, switch, restore).
+// place: local-only (SEC-O13): only a LOCAL start asks (`ai::start_program` refuses another
+// place first), so an SSH place's session never reaches the runtime.
 pub(crate) fn leader_grant(app: &App, root: &Path) -> Result<Grant, Prose> {
-    if app.is_remote() {
-        return Err(Prose::Off);
-    }
     let Some(o) = app.orch.get() else {
         return Err(Prose::Off);
     };

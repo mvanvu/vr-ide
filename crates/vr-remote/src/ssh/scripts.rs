@@ -32,6 +32,10 @@ pub const EXIT_NO_PARENT: i32 = 43;
 pub const EXIT_NO_HASHER: i32 = 44;
 pub const EXIT_NO_SPACE: i32 = 45;
 pub const EXIT_NOT_WRITABLE: i32 = 46;
+/// [`UNINSTALL`]: a helper of the install folder runs; nothing was removed.
+pub const EXIT_IN_USE: i32 = 47;
+/// [`UNINSTALL`]: a file it removes is still there, or whether a helper runs cannot be told.
+pub const EXIT_LEFT: i32 = 48;
 pub const EXIT_NOEXEC: i32 = 126;
 
 /// Longest argument.
@@ -84,8 +88,43 @@ pub const LAUNCH: &str = concat!(
     r#"w "$D" || { [ $? = 3 ] && exit 43; exit 42; }; [ -e "$D" ] || [ -h "$D" ] || exit 40; c "$D" || exit 42; [ -e "$V" ] || [ -h "$V" ] || exit 40; c "$V" || exit 42; [ -h "$F" ] && exit 41; [ -f "$F" ] || exit 40; k || exit 44; s "$F" && [ "$S" = "$3" ] || exit 41; A=; [ "$4" = root=1 ] && A=--allow-root; exec "$F" --stdio $A"#
 );
 
+/// A version folder's name as [`crate::builds::version_id`] makes it, as a `case` pattern:
+/// `<x.y.z…>-` and exactly 12 lowercase hex digits.
+macro_rules! version_dir {
+    () => {
+        "[0-9]*.[0-9]*.[0-9]*-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]"
+    };
+}
+
+/// `UNINSTALL <dir>` (Forget SSH target, AC-S7): removes the helper vr-ide put in the install
+/// folder and nothing else. A `vr-server` of a version folder of `<dir>` that still runs
+/// (another vr-ide uses it; looked for three times a second apart, so the helper that just
+/// ended has time to go) leaves everything in place: `vride1: in-use`, exit [`EXIT_IN_USE`].
+/// Otherwise each version folder named `<version>-<12 hex>` that holds a `vr-server` file loses
+/// that file, its `log` and the rotated `log.*`, then the folder if it is left empty. The
+/// server's `install-id` (its identity marker, not a credential) and the upload temp files of
+/// an installer at work stay, so the install folder itself goes only when nothing is left in
+/// it. `vride1: ok` only when every file it removes is gone, else exit [`EXIT_LEFT`]; when
+/// whether a helper runs cannot be told (no usable `ps`) also [`EXIT_LEFT`], nothing removed.
+/// The same folder checks as every script: an unsafe install folder is refused (42) and nothing
+/// is removed; a missing folder is already uninstalled. A link is never followed.
+pub const UNINSTALL: &str = concat!(
+    prelude!(),
+    checks!(),
+    r#"w "$D" || { [ $? = 3 ] && { echo "vride1: ok"; exit 0; }; exit 42; }; [ -e "$D" ] || [ -h "$D" ] || { echo "vride1: ok"; exit 0; }; c "$D" || exit 42; p() { { ps -o args= -u "$U" 2>/dev/null || echo vride1-nops; } | ( r=1; while read -r a b; do case $a in vride1-nops) exit 2;; esac; case ${a#"$D"/} in "$a"|*/*/*) ;; "#,
+    version_dir!(),
+    r#"/vr-server) r=0;; esac; done; exit $r ); }; n=0; while :; do p; r=$?; [ $r = 1 ] && break; [ $r = 0 ] || exit 48; n=$((n+1)); [ $n -ge 3 ] && { echo "vride1: in-use"; exit 47; }; sleep 1; done; L=0; set +f; set -- "$D"/*; set -f; for v; do [ -h "$v" ] && continue; c "$v" || continue; case ${v##*/} in "#,
+    version_dir!(),
+    r#") ;; *) continue;; esac; [ -h "$v/vr-server" ] && continue; [ -f "$v/vr-server" ] || continue; rm -f -- "$v/vr-server" "$v/log" || L=1; set +f; for f in "$v"/log.*; do [ -e "$f" ] || [ -h "$f" ] || continue; rm -f -- "$f" || L=1; done; for f in "$v/vr-server" "$v/log" "$v"/log.*; do [ -e "$f" ] || [ -h "$f" ] && L=1; done; set -f; rmdir -- "$v" 2>/dev/null; done; rmdir -- "$D" 2>/dev/null; [ $L = 1 ] && exit 48; echo "vride1: ok""#
+);
+
 /// Every script, for the rule tests.
-pub const ALL: [(&str, &str); 3] = [("PROBE", PROBE), ("UPLOAD", UPLOAD), ("LAUNCH", LAUNCH)];
+pub const ALL: [(&str, &str); 4] = [
+    ("PROBE", PROBE),
+    ("UPLOAD", UPLOAD),
+    ("LAUNCH", LAUNCH),
+    ("UNINSTALL", UNINSTALL),
+];
 
 /// Whether a script obeys the character rules.
 pub fn script_ok(s: &str) -> bool {
@@ -177,6 +216,12 @@ pub fn launch(
     RemoteCommand::new(LAUNCH, a)
 }
 
+/// The uninstall of the helper from `dir` ([`UNINSTALL`]): the install folder is its only
+/// argument.
+pub fn uninstall(dir: &InstallDir) -> Result<RemoteCommand, ConnectError> {
+    RemoteCommand::new(UNINSTALL, vec![dir.arg()])
+}
+
 /// The helper's install folder on the host, as `remote.install_dir` allows it (SEC-R1).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InstallDir {
@@ -247,6 +292,8 @@ impl InstallDir {
 
 #[cfg(test)]
 mod tests {
+    use std::path::{Path, PathBuf};
+
     use super::*;
 
     fn build() -> CompiledBuild {
@@ -335,6 +382,229 @@ mod tests {
         }
         assert!(arg_ok(&"a".repeat(ARG_MAX)));
         assert!(!arg_ok(&"a".repeat(ARG_MAX + 1)));
+    }
+
+    /// Runs [`UNINSTALL`] with `/bin/sh` on this machine, `home` as `$HOME`; its exit code and
+    /// whether it answered `vride1: <answer>`.
+    fn run_uninstall(home: &Path, dir: &InstallDir, answer: &str) -> (Option<i32>, bool) {
+        let cmd = uninstall(dir).unwrap();
+        assert_eq!(cmd.args(), [dir.arg()]);
+        let out = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(cmd.script())
+            .arg("vr-ide")
+            .args(cmd.args())
+            .env("HOME", home)
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .any(|l| l == format!("vride1: {answer}"));
+        (out.status.code(), said)
+    }
+
+    /// A private folder as the installer makes it (umask 077), whatever the test's umask.
+    fn private_dir(p: &Path) {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(p)
+            .unwrap();
+    }
+
+    /// The temp folder as a home the scripts accept: `$HOME` writable by group or others is an
+    /// unsafe parent (42), and a temp folder made under a umask such as 002 is group-writable.
+    fn private_home(tmp: &tempfile::TempDir) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tmp.path().canonicalize().unwrap();
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
+        home
+    }
+
+    /// The names in folder `p`, sorted.
+    fn names(p: &Path) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(p)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        v.sort();
+        v
+    }
+
+    /// An installed helper under `root`: its version folder with `vr-server`, `log` and the
+    /// rotated `log.1`, and the server's `install-id`.
+    fn installed(root: &Path) -> PathBuf {
+        let v = root.join("0.1.0-abcdef012345");
+        private_dir(&v);
+        for f in ["vr-server", "log", "log.1"] {
+            std::fs::write(v.join(f), "x").unwrap();
+        }
+        std::fs::write(root.join("install-id"), [7u8; 16]).unwrap();
+        v
+    }
+
+    /// AC-S7: the uninstall removes the helper, its log and the rotated logs, and the version
+    /// folder once it is empty; the server's `install-id` and an installer's upload temp file
+    /// stay (another client of the account still uses them). A folder that is not named
+    /// `<version>-<12 lowercase hex>`, or a file vr-ide did not make, stays; an install folder
+    /// that is a link is refused with nothing removed.
+    #[test]
+    fn forget_uninstall_script_removes_only_the_helper_files() {
+        use std::fs;
+        let tmp = tempfile::tempdir().unwrap();
+        let home = private_home(&tmp);
+        let d = InstallDir::default();
+        let root = home.join(".vr-ide-server");
+        let v = installed(&root);
+        assert_eq!(run_uninstall(&home, &d, "ok"), (Some(0), true));
+        assert_eq!(
+            names(&root),
+            ["install-id"],
+            "only the identity marker stays"
+        );
+        assert_eq!(fs::read(root.join("install-id")).unwrap(), [7u8; 16]);
+        // Nothing left to remove: still a success; a missing install folder too.
+        assert_eq!(run_uninstall(&home, &d, "ok"), (Some(0), true));
+        let gone = InstallDir::Home("never-made".into());
+        assert_eq!(run_uninstall(&home, &gone, "ok"), (Some(0), true));
+        // An installer at work: its temp file and so its version folder stay.
+        installed(&root);
+        fs::write(v.join(".vr-server.tmp.0123456789abcdef"), "part").unwrap();
+        assert_eq!(run_uninstall(&home, &d, "ok"), (Some(0), true));
+        assert_eq!(names(&v), [".vr-server.tmp.0123456789abcdef"]);
+        fs::remove_dir_all(&v).unwrap();
+        // Something of the user's: a file, a folder, folders named almost like a version.
+        installed(&root);
+        fs::write(root.join("notes.txt"), "mine").unwrap();
+        for f in [
+            "mine",
+            "0.1.0-ABCDEF012345",
+            "0.1.0-abcdef0123456",
+            "x-abcdef012345",
+        ] {
+            private_dir(&root.join(f));
+            fs::write(root.join(f).join("vr-server"), "mine").unwrap();
+            fs::write(root.join(f).join("log"), "mine").unwrap();
+        }
+        assert_eq!(run_uninstall(&home, &d, "ok"), (Some(0), true));
+        assert_eq!(
+            names(&root),
+            [
+                "0.1.0-ABCDEF012345",
+                "0.1.0-abcdef0123456",
+                "install-id",
+                "mine",
+                "notes.txt",
+                "x-abcdef012345"
+            ]
+        );
+        for f in [
+            "mine",
+            "0.1.0-ABCDEF012345",
+            "0.1.0-abcdef0123456",
+            "x-abcdef012345",
+        ] {
+            assert_eq!(names(&root.join(f)), ["log", "vr-server"], "{f}");
+        }
+        // A link as the install folder: refused, its target untouched.
+        let elsewhere = home.join("elsewhere");
+        fs::remove_dir_all(&root).unwrap();
+        installed(&elsewhere);
+        std::os::unix::fs::symlink(&elsewhere, &root).unwrap();
+        assert_eq!(run_uninstall(&home, &d, "ok"), (Some(EXIT_BAD_DIR), false));
+        assert_eq!(
+            names(&elsewhere.join("0.1.0-abcdef012345")),
+            ["log", "log.1", "vr-server"]
+        );
+    }
+
+    /// AC-S7: with the home folder itself as the install folder, a user folder such as
+    /// `~/backup-202612011200/` (12 digits after a `-`) keeps its `vr-server` and `log`.
+    #[test]
+    fn forget_uninstall_script_leaves_a_home_backup_folder_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = private_home(&tmp);
+        let d = InstallDir::Abs(home.to_str().unwrap().into());
+        let backup = home.join("backup-202612011200");
+        private_dir(&backup);
+        std::fs::write(backup.join("vr-server"), "mine").unwrap();
+        std::fs::write(backup.join("log"), "mine").unwrap();
+        let v = installed(&home);
+        assert_eq!(run_uninstall(&home, &d, "ok"), (Some(0), true));
+        assert!(!v.exists());
+        assert_eq!(names(&backup), ["log", "vr-server"]);
+        assert_eq!(std::fs::read_to_string(backup.join("log")).unwrap(), "mine");
+    }
+
+    /// A `vr-server` of the install folder still runs (another vr-ide uses it): the uninstall
+    /// answers `in-use` with [`EXIT_IN_USE`] and removes nothing; once it ended, the helper
+    /// goes. The stand-in is `/bin/sh` named as the helper, waiting on its stdin, and it ends
+    /// with the test (COST-39).
+    #[test]
+    fn forget_uninstall_script_keeps_a_helper_in_use() {
+        use std::os::unix::process::CommandExt;
+        struct Running(std::process::Child);
+        impl Drop for Running {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let home = private_home(&tmp);
+        let d = InstallDir::default();
+        let v = installed(&home.join(".vr-ide-server"));
+        let helper = Running(
+            std::process::Command::new("/bin/sh")
+                .arg0(v.join("vr-server"))
+                .args(["-c", "read x"])
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        assert_eq!(
+            run_uninstall(&home, &d, "in-use"),
+            (Some(EXIT_IN_USE), true)
+        );
+        assert_eq!(names(&v), ["log", "log.1", "vr-server"]);
+        drop(helper);
+        assert_eq!(run_uninstall(&home, &d, "ok"), (Some(0), true));
+        assert!(!v.exists());
+    }
+
+    /// A file the uninstall removes that cannot go (here a `log.d` folder): no `ok`, exit
+    /// [`EXIT_LEFT`], so vr-ide says the helper could not be removed.
+    #[test]
+    fn forget_uninstall_script_reports_what_it_could_not_remove() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = private_home(&tmp);
+        let d = InstallDir::default();
+        let v = installed(&home.join(".vr-ide-server"));
+        private_dir(&v.join("log.d"));
+        std::fs::write(v.join("log.d/z"), "y").unwrap();
+        assert_eq!(run_uninstall(&home, &d, "ok"), (Some(EXIT_LEFT), false));
+        assert_eq!(names(&v), ["log.d"]);
+    }
+
+    /// SEC-R1: a `$HOME` writable by group or others is an unsafe parent of the install folder:
+    /// the uninstall refuses it (42) and removes nothing, whatever the umask of the run.
+    #[test]
+    fn forget_uninstall_script_refuses_a_home_writable_by_others() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let home = private_home(&tmp);
+        let d = InstallDir::default();
+        let v = installed(&home.join(".vr-ide-server"));
+        for mode in [0o770, 0o707] {
+            std::fs::set_permissions(&home, std::fs::Permissions::from_mode(mode)).unwrap();
+            assert_eq!(
+                run_uninstall(&home, &d, "ok"),
+                (Some(EXIT_BAD_DIR), false),
+                "{mode:o}"
+            );
+            assert_eq!(names(&v), ["log", "log.1", "vr-server"], "{mode:o}");
+        }
     }
 
     #[test]
