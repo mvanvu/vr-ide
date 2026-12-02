@@ -81,8 +81,8 @@ pub enum Stand {
     Free,
     /// After a waiting word in the clause ([`WAITS`]: "I need your decision on …") or at the
     /// end of the clause ("Ready, pending your approval."); elsewhere, or after a citing word
-    /// ([`CITES`]) in a clause before the last one, it cites a past step of the user's ("Merged
-    /// after your approval this morning.", "Per your approval, I merged.").
+    /// ([`CITES`]) and no waiting word in a clause before the last one, it cites a past step of
+    /// the user's ("Merged after your approval this morning.", "Per your approval, I merged.").
     Wait,
     /// At the start of the clause, right after one of the first words ("để bạn quyết"), right
     /// before one of the second ("xác nhận giúp"), or in a sentence that reads as a Vietnamese
@@ -204,7 +204,8 @@ const WAITS: &[&str] = &[
 ];
 
 /// Words before a [`Stand::Wait`] phrase in a clause before the last one of its sentence that make
-/// it cite a past step of the user's ("Based on your decision, I kept …").
+/// it cite a past step of the user's ("Based on your decision, I kept …"), unless a [`WAITS`] word
+/// stands before it too ("Given that I need your decision, I paused here.").
 const CITES: &[&str] = &[
     "based",
     "per",
@@ -368,7 +369,13 @@ fn stands(words: &[&str], phrase: &str, stand: Stand, question: bool, last: bool
             Stand::Lead => lead,
             Stand::Tail => after.is_empty(),
             Stand::Free => true,
-            Stand::Wait if !last && before.iter().any(|w| CITES.contains(w)) => false,
+            Stand::Wait
+                if !last
+                    && before.iter().any(|w| CITES.contains(w))
+                    && !before.iter().any(|w| WAITS.contains(w)) =>
+            {
+                false
+            }
             Stand::Wait => after.is_empty() || before.iter().any(|w| WAITS.contains(w)),
             Stand::Ask(prev, next) => {
                 lead || question

@@ -79,6 +79,15 @@ fn turns_that_ask_the_user_are_found_in_english() {
             "The PR needs your approval before merge.",
             Why::Phrase("your approval"),
         ),
+        // A clause that waits still waits after a citing word.
+        (
+            "Given that I need your decision, I paused here.",
+            Why::Phrase("your decision"),
+        ),
+        (
+            "With the migration pending your approval, I stopped here.",
+            Why::Phrase("your approval"),
+        ),
         (
             "Tell me if you want the old behaviour back.",
             Why::Phrase("tell me if"),
