@@ -1159,7 +1159,7 @@ fn calendar_snapshots_four_week_month() {
 }
 
 #[test]
-fn calendar_snapshots_multi_root_narrow_form() {
+fn calendar_snapshots_multi_root_page_form() {
     for lang in [Lang::En, Lang::Vi] {
         let mut app = on(multi_root_app(), NOV_2026, lang);
         for (w, h) in [(120, 36), (120, 40)] {
@@ -1450,6 +1450,82 @@ fn five_workspaces_at_120x40_still_get_the_month_page() {
         );
     }
     set_today(TEST_TODAY);
+}
+
+/// D183 F2 (P5-W U-2): a multi-root window with other workspaces, a six-week month at 120x40:
+/// the card is on the left under the START block and nothing of it lands in the right column.
+#[test]
+fn multi_root_with_other_workspaces_keeps_the_card_on_the_left_at_120x40() {
+    for lang in [Lang::En, Lang::Vi] {
+        let mut app = on(multi_root_app(), NOV_2026, lang);
+        app.recent_workspaces.entries = five_workspaces_app().recent_workspaces.entries;
+        let rows = lines(&mut app, 120, 40);
+        let screen = rows.join("\n");
+        assert!(page_in_left(&rows), "{screen}");
+        let right = right_part(&rows, 59).join("\n");
+        assert!(
+            !right.contains("CALENDAR") && !right.contains("LỊCH"),
+            "card squeezed into the right column:\n{screen}"
+        );
+        assert!(
+            !screen.contains("RECENT") && !screen.contains("GẦN ĐÂY"),
+            "{screen}"
+        );
+    }
+    set_today(TEST_TODAY);
+}
+
+/// P5-W U-6: on a Thanh Long day the second label of Trực, Xung tuổi and Tài thần share a column.
+#[test]
+fn a_thanh_long_day_keeps_the_second_labels_in_one_column() {
+    let mut app = on(welcome_app(), NOV_2026, Lang::Vi);
+    let t = draw(&mut app, 120, 40);
+    insta::assert_snapshot!("welcome_cal_thanh_long_vi_120x40", t.backend());
+    let rows = lines(&mut app, 120, 40);
+    let screen = rows.join("\n");
+    assert!(screen.contains("Thanh Long Hoàng Đạo"), "{screen}");
+    let col = |label: &str| {
+        let r = rows
+            .iter()
+            .find(|r| r.chars().take(58).collect::<String>().contains(label))
+            .unwrap_or_else(|| panic!("no {label} row:\n{screen}"));
+        let left: String = r.chars().take(58).collect();
+        left.find(label).map(|b| left[..b].chars().count())
+    };
+    assert_eq!(col("Trực"), col("Xung tuổi"), "{screen}");
+    assert_eq!(col("Trực"), col("Tài thần"), "{screen}");
+    set_today(TEST_TODAY);
+}
+
+/// P5-W U-9: the compact welcome draws the Disk Cleanup button under DSK (LOCAL, a row free).
+#[test]
+fn compact_welcome_has_the_disk_cleanup_button_when_rows_allow() {
+    let mut app = cleanup_safe_welcome_app();
+    let t = draw(&mut app, 50, 24);
+    insta::assert_snapshot!("welcome_compact_disk_cleanup_50x24", t.backend());
+    let screen = lines(&mut app, 50, 24);
+    let dsk = screen.iter().position(|l| l.contains("DSK")).unwrap();
+    assert!(
+        screen[dsk + 1].contains(" Disk Cleanup "),
+        "{}",
+        screen.join("\n")
+    );
+    let hit = app
+        .welcome_hits
+        .iter()
+        .find(|(_, h)| *h == crate::ui::welcome::WelcomeHit::DiskCleanup)
+        .expect("no Disk Cleanup hit")
+        .0;
+    assert_eq!(hit.y as usize, dsk + 1);
+    for title in [
+        "Go to file",
+        "Command palette",
+        "Explorer",
+        "Open file",
+        "Quit",
+    ] {
+        assert!(screen.join("\n").contains(title), "{title}");
+    }
 }
 
 #[test]
