@@ -366,7 +366,7 @@ impl Explorer {
             copied_place: None,
             pending: HashSet::new(),
             announced: HashSet::new(),
-            // place: fenced (Tree names the root; listings go through the window's fs)
+            // place: guarded (`Tree::new` reads nothing; listings use the place's fs)
             tree: Tree::new(root, show_hidden, show_ignored),
             roots: vec![ExplorerRoot {
                 path: root.to_path_buf(),
@@ -468,7 +468,7 @@ impl Explorer {
     /// shared hidden / ignored toggles.
     pub fn tree_for(&self, p: &Path) -> Option<Tree> {
         self.root_of(p)
-            // place: fenced (Tree names the root; listings go through the window's fs)
+            // place: guarded (`Tree::new` reads nothing; listings use the place's fs)
             .map(|r| Tree::new(&r.path, self.tree.show_hidden(), self.tree.show_ignored()))
     }
 
@@ -827,6 +827,7 @@ fn list_on(
         .into_iter()
         .filter_map(|n| {
             Some(Node {
+                // place: own-place (a listed path back into `place`'s own section tree)
                 path: n.at.on(place)?.to_path_buf(),
                 kind: n.kind,
                 ignored: n.ignored,
@@ -1871,6 +1872,7 @@ impl OpFs {
 
     /// `at` back as a path of this place (a path of another place names nothing here).
     fn back(fs: &PlaceFs, at: &At, asked: &Path) -> Result<PathBuf, vr_fs::FsOpError> {
+        // place: own-place (an operation's answer back as a plain path of the same `fs`)
         at.on(fs.place())
             .map(Path::to_path_buf)
             .ok_or_else(|| vr_fs::FsOpError::Io {

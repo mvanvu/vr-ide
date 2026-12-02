@@ -1868,18 +1868,21 @@ fn root_of(app: &App, place: PlaceId) -> Option<PathBuf> {
 /// same path on another place has marks of its own, or none.
 pub fn shown_marks_at<'a>(app: &'a App, at: &At) -> Option<&'a [LineChange]> {
     let place = at.place();
+    // place: own-place (a lookup in the place's own git)
     git_of(app, place)?.shown_marks(at.on(place)?)
 }
 
 /// [`GitState::marks_for`] of the file `at`, from its own place's git only.
 pub fn marks_for_at<'a>(app: &'a App, at: &At) -> Option<(u64, &'a [LineChange])> {
     let place = at.place();
+    // place: own-place (a lookup in the place's own git)
     git_of(app, place)?.marks_for(at.on(place)?)
 }
 
 /// [`GitState::branch_of_root`] of the folder `root`, from its own place's git only.
 pub fn branch_at(app: &App, root: &At) -> Option<String> {
     let place = root.place();
+    // place: own-place (a lookup in the place's own git)
     git_of(app, place)?.branch_of_root(root.on(place)?)
 }
 
@@ -1887,6 +1890,7 @@ pub fn branch_at(app: &App, root: &At) -> Option<String> {
 /// place's git only, so a tab of another place on the same path keeps its answers.
 pub fn forget_doc_at(app: &mut App, at: &At) {
     let place = at.place();
+    // place: own-place (told to the place's own git)
     if let (Some(git), Some(path)) = (git_of_mut(app, place), at.on(place)) {
         git.forget_doc(path);
     }

@@ -553,7 +553,7 @@ fn add_doc_at(app: &mut App, place: PlaceId, mut doc: Document, path: &Path) {
     let mut failed = None;
     if let Some(w) = app.watcher_of(place) {
         doc.set_own_writes(w.own_writes());
-        // place: fenced (the place's own watches take only its paths)
+        // place: guarded (`watcher_of(place)`: the document's own place's watches)
         if let Err(e) = w.watch(path) {
             failed = Some(sanitize(&e.to_string()));
         }

@@ -117,9 +117,7 @@ fn open_queued_logins(app: &mut App) {
         return;
     }
     for id in std::mem::take(&mut app.remote_ui.pending_login) {
-        let waiting = (app.places.ssh(id).and_then(|s| s.live()))
-            .is_some_and(|l| l.remote.state() == LinkState::LoginNeeded);
-        if !waiting {
+        if !super::waits_for_login(app, id) {
             continue;
         }
         if super::reopen_login(app, id) == super::Reopen::Opened {

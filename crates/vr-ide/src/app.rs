@@ -977,7 +977,7 @@ impl App {
         if let Some(p) = drop_old {
             w.unwatch(&p);
         }
-        // place: fenced (`watcher_of(place)`: the place's own watches take only its paths)
+        // place: guarded (`watcher_of(place)`: the document's own place's watches)
         if let Err(e) = w.watch(new) {
             let e = crate::ui::safe_text::sanitize(&e.to_string());
             let msg = self.tf("app.watch_failed", &[("error", &e)]);

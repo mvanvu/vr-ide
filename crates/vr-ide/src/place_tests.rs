@@ -301,19 +301,6 @@ fn place_ssh_place_keeps_local_on_this_disk() {
     );
 }
 
-/// S10a: vr-ide arms the process fence nowhere (typed places replace it); adding an SSH place
-/// arms nothing either.
-#[test]
-fn place_no_window_arms_the_process_fence() {
-    let dir = tempfile::tempdir().unwrap();
-    let (_app, _server) = remote_app(dir.path());
-    assert!(!vr_core::fence::armed());
-    // What stays usable once armed: vr-ide's own folders.
-    let allowed = place::fence_allowed();
-    assert!(allowed.contains(&vr_config::config_dir()));
-    assert!(allowed.contains(&vr_config::state_dir()));
-}
-
 // ---- the guard in run_command ---------------------------------------------------------------
 
 #[test]

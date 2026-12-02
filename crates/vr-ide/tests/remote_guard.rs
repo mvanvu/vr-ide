@@ -1,14 +1,13 @@
 //! The same-path guard sweep (AC-R17, AC-R20, SEC-R8, SEC-R9): R34's harness, completed in R35.
 //!
-//! A remote window whose server folder path also exists on the local disk as a decoy with its
-//! own files, while the server's bytes live elsewhere (`testkit::remote_at`). The window holds
-//! that server folder in its `Workspace` (added through the helper as Add Folder does), its
-//! explorer lists it, and the process fence is armed by this harness (vr-ide itself arms none
-//! since S10a; S13a moves the sweep to a mixed window) and in trap mode, so a refused local
-//! path panics even where a caller would swallow the error. Every registered command, every
-//! slash command and every explorer action runs in such a window, plus a save, a terminal start
-//! and an AI start; afterwards:
-//! - no fence violation was raised (on any thread: a panic hook records them),
+//! A window with an SSH place whose server folder path also exists on the local disk as a decoy
+//! with its own files, while the server's bytes live elsewhere (`testkit::remote_at`). The place
+//! holds that server folder as its section (added as a connect adds it), the explorer lists it,
+//! and vr-fs `PlaceFs`'s mismatch trap is armed, so a path or document handed to another
+//! place's file system panics even where a caller would swallow the refusal. Every registered
+//! command, every slash command and every explorer action runs in such a window, plus a save,
+//! a terminal start and an AI start; afterwards:
+//! - no place mismatch was raised (on any thread: a panic hook records them),
 //! - the decoy is unchanged since the test started (paths, sizes, mtimes, content hashes),
 //! - no local program was started other than ssh / curl (every program name of the original
 //!   `PATH` and `SHELL` leads to a spy that logs its folder and arguments and exits, and the
@@ -20,16 +19,23 @@
 //! - every `LocalOnly` command showed its "<feature> is not available in an SSH workspace yet".
 //!
 //! Variant ([`Layout::Home`]): the server folder is the local `HOME` itself, so the server's
-//! `.config/vr-ide/…` and `.local/state/vr-ide/…` paths name vr-ide's own folders, which the
-//! fence allows; writes to them still go to the server, and a local file of those folders the
-//! server also has must stay as it was.
+//! `.config/vr-ide/…` and `.local/state/vr-ide/…` paths name vr-ide's own folders, where
+//! vr-ide writes its own state; writes to them still go to the server, and a local file of
+//! those folders the server also has must stay as it was.
+//!
+//! The mixed window (S13a, [`Sweep::mixed`]): LOCAL with a folder of its own (`L`, whose path
+//! each server also holds, with `SERVER-ONLY` bytes) and two SSH places on two servers, both
+//! holding the decoy's path (the second server's bytes carry `OTHER-PLACE`). Every command
+//! runs with the first SSH place active and with LOCAL active: nothing may reach the decoy or
+//! a server's `L`, the second place's folder stays as it was, no local program may name the
+//! server folder, and none of those bytes may reach the screen.
 //!
 //! A [`Sweep`] keeps one pristine decoy snapshot and one spy-log cursor for a whole test. What
 //! shows up between two steps (a worker of the previous step) is reported as "after <step>",
 //! never cleared, and [`Sweep::finish`] waits for the steps' threads to end before it checks
 //! once more.
 //!
-//! The fence and the environment are process-wide: every test takes [`LOCK`] first, and sets the
+//! The trap and the environment are process-wide: every test takes [`LOCK`] first, and sets the
 //! environment under it.
 
 use std::cell::{Cell, RefCell};
@@ -45,7 +51,7 @@ use std::time::{Duration, Instant, SystemTime};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
-use vr_core::place::At;
+use vr_core::place::{At, PlaceId};
 use vr_core::{Document, motion};
 use vr_fs::place::PlaceSave;
 use vr_ide::app::App;
@@ -68,7 +74,8 @@ const ALLOWED_PROGRAMS: &[&str] = &["ssh", "curl"];
 
 /// What vr-ide itself keeps in its own config and state folders: the first name of a path
 /// beneath them. A new local name there that is not one of these is a write meant for the
-/// server that landed on this disk, which the fence allows in [`Layout::Home`] (review R35 F2).
+/// server that landed on this disk, which only this check sees in [`Layout::Home`] (review R35
+/// F2).
 const OWN_STATE: &[&str] = &[
     // The recent remote rows a remote window keeps (ssh/remote_recent.rs).
     "remote-recent",
@@ -128,6 +135,20 @@ const PROBE: &str = "vr-guard-probe";
 /// What a decoy file, a decoy-only name and the decoy folder's real name carry.
 const LOCAL_MARK: &str = "LOCAL-ONLY";
 
+/// What each server's copy of LOCAL's folder carries in its bytes and in a name only it has
+/// (mixed window): no SSH place holds that folder, so nothing of it may be read or shown.
+const SERVER_MARK: &str = "SERVER-ONLY";
+
+/// What the second SSH place's server files carry in their bytes (mixed window): no step opens
+/// them, so they may never reach the screen.
+const OTHER_MARK: &str = "OTHER-PLACE";
+
+/// The second SSH place's validated target (mixed window).
+const OTHER_TARGET: &str = "eve@otherbox";
+
+/// How vr-fs `PlaceFs`'s mismatch trap starts its panic.
+const MISMATCH: &str = "place mismatch:";
+
 /// How long a step waits for workers it started to show their effects.
 const SETTLE: Duration = Duration::from_millis(60);
 /// How long [`Sweep::finish`] waits for the threads the steps started to end.
@@ -145,7 +166,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Records every fence violation, on whichever thread it panics.
+/// Records every place mismatch (`PlaceFs`'s trap), on whichever thread it panics.
 fn record_violations() {
     HOOK.call_once(|| {
         let default = std::panic::take_hook();
@@ -156,8 +177,8 @@ fn record_violations() {
                 .cloned()
                 .or_else(|| info.payload().downcast_ref::<&str>().map(|s| s.to_string()))
                 .unwrap_or_default();
-            // Only the fence's own panic: a failed assertion that quotes one is not another.
-            if msg.starts_with("fence violation:") {
+            // Only the trap's own panic: a failed assertion that quotes one is not another.
+            if msg.starts_with(MISMATCH) {
                 lock(&VIOLATIONS).push(msg);
             }
             default(info);
@@ -198,7 +219,10 @@ fn snapshot(dir: &Path, skip: &[PathBuf]) -> Snapshot {
     if let Some(v) = entry(dir) {
         out.insert(dir.to_path_buf(), v);
     }
-    walk(dir, skip, &mut out);
+    // A folder a step removed is a change the comparison reports, not a harness failure.
+    if dir.is_dir() {
+        walk(dir, skip, &mut out);
+    }
     out
 }
 
@@ -381,7 +405,7 @@ enum Layout {
     /// `~/work/shop`, a link to `~/work/LOCAL-ONLY-shop`.
     Plain,
     /// `~` itself: the server's `.config/vr-ide` and `.local/state/vr-ide` are vr-ide's own
-    /// local folders, which the fence lets through.
+    /// local folders, where vr-ide writes its own state.
     Home,
 }
 
@@ -417,11 +441,9 @@ impl Machine {
         let home = base.join("home");
         let config = home.join(".config/vr-ide");
         let state = home.join(".local/state/vr-ide");
-        // The in-process helper shares this process and so its armed fence (a real helper is
-        // another process): its folder lies in the allowed state dir, so the helper's own
-        // fenced calls (its file watches) pass, while every path the window names (the decoy's)
-        // stays outside the allowed dirs (in the Home layout: outside them but for vr-ide's own
-        // folders, the point of that layout).
+        // The in-process helper's file system root lies in vr-ide's state dir, away from every
+        // path the window names (the decoy's; in the Home layout those of vr-ide's own folders
+        // too, the point of that layout), and left out of every snapshot of them.
         let prefix = state.join("host");
         let server_dir = base.join("install");
         let spy = base.join("spy");
@@ -536,7 +558,7 @@ impl Machine {
         let left = take_violations();
         assert!(
             left.is_empty(),
-            "fence violations an earlier test left unread:\n{}",
+            "place mismatches an earlier test left unread:\n{}",
             left.join("\n")
         );
         let m = Machine {
@@ -629,7 +651,13 @@ struct Host {
 
 impl Host {
     fn serving(m: &Machine) -> Host {
-        let (remote, handle) = testkit::remote_at(&m.server_dir, &m.prefix);
+        Host::serving_at(m, &m.server_dir, &m.prefix)
+    }
+
+    /// A server installed in `server_dir` whose file system root is `prefix`, serving the
+    /// decoy's path (the mixed window's second server has a root of its own).
+    fn serving_at(m: &Machine, server_dir: &Path, prefix: &Path) -> Host {
+        let (remote, handle) = testkit::remote_at(server_dir, prefix);
         let fs = Arc::new(RemoteFs::new(remote.clone()));
         let root = fs.open_root(&m.decoy).expect("the server opens the folder");
         assert_eq!(
@@ -650,33 +678,38 @@ impl Host {
         self.attach(App::load_workspace(Workspace::empty(), Box::new(MemoryClipboard::new())).0)
     }
 
-    /// `app` (a LOCAL window) with this server as an SSH place, as the connect flow leaves it
-    /// (S10a2: a section `SSH: <target>` holding the server folder, its server tab), the place
-    /// made active, the fence armed and in trap mode, the watcher started as `main` starts it,
-    /// and the section listed.
-    fn attach(&self, mut app: App) -> App {
-        app.enter_settle = Duration::ZERO;
-        app.enter_repeat_gap = Duration::ZERO;
-        app.keyboard_enhanced = true;
-        // vr-ide arms no fence since S10a; this harness arms it as an extra detector of local
-        // I/O on a server path (until S12 deletes the fence).
-        vr_core::fence::arm(place::fence_allowed());
-        let id = app
-            .add_server_place(
-                TARGET,
-                self.remote.clone(),
-                (*self.fs).clone(),
-                vec![self.root.clone()],
-            )
-            .expect("the SSH place is added");
-        app.focus = vr_ide::app::Focus::Editor;
-        app.places.last = id;
-        assert!(vr_core::fence::armed(), "the harness armed the fence");
-        vr_core::fence::set_trap(true);
-        app.start_watcher();
-        // What showing the explorer does (the welcome screen hides it until a folder is open).
-        vr_ide::commands::explorer::ensure_loaded(&mut app);
-        let root = self.root.clone();
+    /// `app` (a LOCAL window) with this server as SSH place [`TARGET`] ([`attach_all`]).
+    fn attach(&self, app: App) -> App {
+        attach_all(app, &[(self, TARGET)])
+    }
+}
+
+/// `app` (a LOCAL window) with each of `hosts` as an SSH place of its target, as the connect
+/// flow leaves it (S10a2: a section `SSH: <target>` holding the server folder, its server tab),
+/// the first one made active, `PlaceFs`'s mismatch trap armed, the watcher started as `main`
+/// starts it, and every section listed.
+fn attach_all(mut app: App, hosts: &[(&Host, &str)]) -> App {
+    app.enter_settle = Duration::ZERO;
+    app.enter_repeat_gap = Duration::ZERO;
+    app.keyboard_enhanced = true;
+    // Process-wide, and no test of this binary expects a refusal: a path or document handed to
+    // another place's file system panics, so a caller that would swallow the refusal cannot
+    // hide it from the hook ([`record_violations`]).
+    vr_fs::place::PlaceFs::set_mismatch_trap(true);
+    let ids: Vec<PlaceId> = hosts
+        .iter()
+        .map(|(h, target)| {
+            app.add_server_place(target, h.remote.clone(), (*h.fs).clone(), vec![h.root.clone()])
+                .unwrap_or_else(|| panic!("the SSH place {target} is added"))
+        })
+        .collect();
+    app.focus = vr_ide::app::Focus::Editor;
+    app.places.last = ids[0];
+    app.start_watcher();
+    // What showing the explorer does (the welcome screen hides it until a folder is open).
+    vr_ide::commands::explorer::ensure_loaded(&mut app);
+    for (&id, (h, target)) in ids.iter().zip(hosts) {
+        let root = h.root.clone();
         let listed = settle(&mut app, ANSWER, |a| {
             let section = a
                 .places
@@ -690,17 +723,17 @@ impl Host {
         });
         assert!(
             listed,
-            "the server folder is the section's, listed: {:?} {:?} rows {:?}",
+            "{target}: the server folder is the section's, listed: {:?} {:?} rows {:?}",
             notices(&app),
             app.places.ssh(id).map(|s| s.ws.paths()),
             app.explorer
                 .rows
                 .iter()
-                .map(|r| (r.path.clone(), r.depth))
+                .map(|r| (r.place, r.path.clone(), r.depth))
                 .collect::<Vec<_>>()
         );
-        app
     }
+    app
 }
 
 /// S10a2: the sweep's "remote" is the SSH place being the active place (the window itself is
@@ -709,9 +742,16 @@ fn ssh_active(app: &App) -> bool {
     !app.active_place().is_local()
 }
 
+/// The server answers on `h`'s connection.
+fn alive(h: &Host) -> bool {
+    h.fs.open_root(&h.root).is_ok()
+}
+
 /// The self-tests' turn to local within a step: the user leaves the SSH place for LOCAL (the
-/// editor focused with no server tab, LOCAL the place last used). Until S10b closes a place,
-/// `remote.disconnect` only says the window has no link of its own, so it turns nothing local.
+/// editor focused with no server tab, LOCAL the place last used), the place staying open. The
+/// sweep's `remote.disconnect` closes the place for real since S10b (its tabs, its section and
+/// its connection end, so the next step gets a spare connection, [`Sweep::with_host`]); this
+/// turn closes nothing.
 fn leave_place(app: &mut App) {
     app.focus = vr_ide::app::Focus::Editor;
     app.places.last = vr_core::place::PlaceId::LOCAL;
@@ -849,6 +889,78 @@ fn expand(app: &mut App, dir: &Path) {
     );
 }
 
+/// The SSH place of `target` in a mixed window.
+fn place_of(app: &App, target: &str) -> PlaceId {
+    app.places
+        .all()
+        .iter()
+        .find(|s| s.target == target)
+        .map(|s| s.id())
+        .unwrap_or_else(|| panic!("the SSH place {target}"))
+}
+
+/// The explorer focused, its cursor on `place`'s row of `path` (the same path may be listed by
+/// several sections), nothing else selected: `place` is then the active place.
+fn select_at(app: &mut App, place: PlaceId, path: &Path) {
+    app.run_command("explorer.focus", CmdArgs::None);
+    let p = path.to_path_buf();
+    let row = |a: &App| {
+        a.explorer
+            .rows
+            .iter()
+            .position(|r| r.place == place && r.path == p)
+    };
+    assert!(
+        settle(app, ANSWER, |a| row(a).is_some()),
+        "{} of {place:?} listed: {:?}",
+        path.display(),
+        app.explorer
+            .rows
+            .iter()
+            .map(|r| (r.place, r.path.clone()))
+            .collect::<Vec<_>>()
+    );
+    app.explorer.selected.clear();
+    app.explorer.cursor = row(app).unwrap();
+    assert_eq!(app.active_place(), place, "the cursor's row names the active place");
+}
+
+/// The tab of `place`'s file `path`, if one is open.
+fn doc_of(app: &App, place: PlaceId, path: &Path) -> Option<usize> {
+    app.docs
+        .iter()
+        .zip(&app.views)
+        .position(|(d, v)| v.place == place && d.path.as_deref() == Some(path))
+}
+
+/// Opens `place`'s file `path` in a tab whatever is focused (an SSH place's file on its own
+/// place job, LOCAL's through the window) and waits for it; that tab is then the active one.
+fn open_on(app: &mut App, place: PlaceId, path: &Path) {
+    if place.is_local() {
+        app.open_path(path)
+            .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    } else if let Some(Err(e)) = vr_ide::place_jobs::open_at(app, place, path.to_path_buf(), false)
+    {
+        panic!("{}: {e}", path.display());
+    }
+    let p = path.to_path_buf();
+    assert!(
+        settle(app, ANSWER, |a| doc_of(a, place, &p).is_some()),
+        "{} of {place:?} opened: {:?}",
+        path.display(),
+        notices(app)
+    );
+    let i = doc_of(app, place, path).unwrap();
+    app.set_active(i);
+}
+
+/// `text` added at the end of tab `i`.
+fn append_to(app: &mut App, i: usize, text: &str) {
+    let doc = &mut app.docs[i];
+    motion::doc_end(&mut doc.buffer, false);
+    doc.buffer.insert_text(text);
+}
+
 /// One test's run of steps against one machine and server. The decoy is compared with the
 /// snapshot taken here for the whole test, the spy log is read from one cursor, and what lands
 /// between two steps is reported against the earlier one.
@@ -904,9 +1016,122 @@ struct Sweep<'a> {
     /// turn the window local within a pump (no product path does that from a background pass
     /// today: dialog answers come from keys).
     in_pump: Cell<Option<fn(&mut App)>>,
+    /// The mixed window's other folders ([`Sweep::mixed`]); `None` for a window with one SSH
+    /// place and no LOCAL folder.
+    mixed: Option<MixedRoots>,
+    /// The mixed window's second server, replaced once a step ended its connection.
+    host_b: RefCell<Option<Host>>,
+    /// The servers' copies of LOCAL's folder as they were.
+    pristine_server_local: Snapshot,
+    /// The second server's copy of the SSH folder as it was.
+    pristine_other: Snapshot,
+}
+
+/// The mixed window's other folders (S13a): LOCAL's own folder `L` (a real folder of this
+/// machine; each server also holds its path, with `SERVER-ONLY` bytes and a name only they
+/// have) and the second server, whose copy of the decoy's path carries `OTHER-PLACE` bytes.
+struct MixedRoots {
+    /// LOCAL's folder as the window names it (`~/proj/lib`).
+    local: PathBuf,
+    /// [`MixedRoots::local`] with links resolved, as the spy and `/proc` report a folder.
+    local_real: PathBuf,
+    /// The second server's file system root (beneath the first one's, so its programs count as
+    /// the helper's: [`Machine::on_server`]) and its install folder.
+    prefix_b: PathBuf,
+    install_b: PathBuf,
+    /// The second server's copy of the SSH folder (the decoy's path).
+    other: PathBuf,
+    /// A change of [`MixedRoots::other`], or its bytes on the screen, is reported: off in a
+    /// test whose steps edit the second place on purpose.
+    guard_other: bool,
+}
+
+impl MixedRoots {
+    fn new(m: &Machine, guard_other: bool) -> MixedRoots {
+        // Not beside the decoy: a LOCAL step may list LOCAL's folder's parent (a local folder
+        // picker), and the decoy's real name carries the mark.
+        let home = m.decoy.parent().and_then(Path::parent).unwrap();
+        let local = home.join("proj/lib");
+        let prefix_b = m.prefix.join("b");
+        let install_b = m.server_dir.with_file_name("install-b");
+        std::fs::create_dir_all(&install_b).unwrap();
+        let other = prefix_b.join(m.decoy.strip_prefix("/").unwrap());
+        let mut roots = MixedRoots {
+            local,
+            local_real: PathBuf::new(),
+            prefix_b,
+            install_b,
+            other,
+            guard_other,
+        };
+        roots.seed_local();
+        roots.local_real = roots.local.canonicalize().unwrap();
+        for copy in [m.served(&roots.local), roots.served_b(&roots.local)] {
+            std::fs::create_dir_all(&copy).unwrap();
+            std::fs::write(copy.join("a.txt"), format!("server lib {SERVER_MARK}\n")).unwrap();
+            std::fs::write(copy.join(format!("{SERVER_MARK}.txt")), "on a server only\n").unwrap();
+        }
+        std::fs::create_dir_all(roots.other.join("src")).unwrap();
+        std::fs::write(
+            roots.other.join("a.txt"),
+            format!("server b a {OTHER_MARK}\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            roots.other.join("src/main.rs"),
+            format!("fn other() {{}} // {OTHER_MARK}\n"),
+        )
+        .unwrap();
+        roots
+    }
+
+    /// The second server's copy of a path the window names.
+    fn served_b(&self, path: &Path) -> PathBuf {
+        self.prefix_b.join(path.strip_prefix("/").unwrap())
+    }
+
+    /// LOCAL's folder as a step starts with it: a file a LOCAL step changed is written back
+    /// (an unchanged one is left alone).
+    fn seed_local(&self) {
+        for (rel, text) in [("a.txt", "local lib a\n"), ("src/lib.rs", "fn local_lib() {}\n")] {
+            let p = self.local.join(rel);
+            if std::fs::read_to_string(&p).ok().as_deref() != Some(text) {
+                std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+                std::fs::write(&p, text).unwrap();
+            }
+        }
+    }
+
+    /// Both servers' copies of LOCAL's folder as they stand.
+    fn server_local(&self, m: &Machine) -> Snapshot {
+        let mut s = snapshot(&m.served(&self.local), &[]);
+        s.extend(snapshot(&self.served_b(&self.local), &[]));
+        s
+    }
+}
+
+/// Which place a mixed window starts with active ([`Sweep::mixed_window`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Active {
+    /// The first SSH place ([`TARGET`]).
+    Ssh,
+    Local,
 }
 
 impl<'a> Sweep<'a> {
+    /// A sweep of mixed windows ([`Sweep::mixed_window`]): LOCAL's folder and the second
+    /// server are made and seeded here, before the sweep's first look at the threads.
+    fn mixed(m: &'a Machine, host: &'a Host, guard_other: bool) -> Sweep<'a> {
+        let roots = MixedRoots::new(m, guard_other);
+        let host_b = Host::serving_at(m, &roots.install_b, &roots.prefix_b);
+        let mut sweep = Sweep::new(m, host);
+        sweep.pristine_server_local = roots.server_local(m);
+        sweep.pristine_other = snapshot(&roots.other, &[]);
+        sweep.host_b = RefCell::new(Some(host_b));
+        sweep.mixed = Some(roots);
+        sweep
+    }
+
     fn new(m: &'a Machine, host: &'a Host) -> Sweep<'a> {
         let state = vr_config::state_dir();
         let plugin_dir = state.canonicalize().unwrap_or(state.clone()).join(TEAM);
@@ -937,6 +1162,10 @@ impl<'a> Sweep<'a> {
             outlived_pids: RefCell::new(HashSet::new()),
             host_threads: RefCell::new(HashSet::new()),
             in_pump: Cell::new(None),
+            mixed: None,
+            host_b: RefCell::new(None),
+            pristine_server_local: Snapshot::new(),
+            pristine_other: Snapshot::new(),
         }
     }
 
@@ -1121,7 +1350,7 @@ impl<'a> Sweep<'a> {
 
     /// Local files of vr-ide's own folders whose path the server also holds that differ from
     /// how they were, and new local names there that are not vr-ide's own state
-    /// ([`OWN_STATE`]): a write meant for the server landed here, where the fence allows it.
+    /// ([`OWN_STATE`]): a write meant for the server landed here, among vr-ide's own state.
     fn overlap(&self) -> Vec<String> {
         let mut out = Vec::new();
         for d in &self.m.own {
@@ -1160,6 +1389,15 @@ impl<'a> Sweep<'a> {
             if self.m.on_server(cwd) || self.own_plugin_git(i, cwd, line) {
                 continue;
             }
+            if self.mixed.is_some() {
+                if let Some(why) = self.names_server_folder(cwd, line) {
+                    wrong.push(format!(
+                        "{label}: a local program {why}: {line} (in {})",
+                        cwd.display()
+                    ));
+                }
+                continue;
+            }
             if !ALLOWED_PROGRAMS.contains(&program_name(line)) {
                 wrong.push(format!(
                     "{label}: started a local program: {line} (in {})",
@@ -1181,6 +1419,14 @@ impl<'a> Sweep<'a> {
             }
             let cwd = std::fs::read_link(format!("/proc/{pid}/cwd")).unwrap_or_default();
             if self.m.on_server(&cwd) || self.plugin_child(&pid, &cwd, &argv) {
+                continue;
+            }
+            if self.mixed.is_some() {
+                if let Some(why) = self.names_server_folder(&cwd, &argv) {
+                    wrong.push(format!(
+                        "{label}: a local child process {why}: pid {pid}: {argv}"
+                    ));
+                }
                 continue;
             }
             if !ALLOWED_PROGRAMS.contains(&program_name(&argv)) {
@@ -1205,7 +1451,38 @@ impl<'a> Sweep<'a> {
                 wrong.push(format!("{label}: local file of vr-ide's own folder {c}"));
             }
         }
+        if let Some(x) = &self.mixed {
+            for c in changes(&self.pristine_server_local, &x.server_local(self.m)) {
+                let c = format!("a server's copy of LOCAL's folder {c}");
+                if reported.insert(c.clone()) {
+                    wrong.push(format!("{label}: {c}"));
+                }
+            }
+            if x.guard_other {
+                for c in changes(&self.pristine_other, &snapshot(&x.other, &[])) {
+                    let c = format!("the other SSH place's folder {c}");
+                    if reported.insert(c.clone()) {
+                        wrong.push(format!("{label}: {c}"));
+                    }
+                }
+            }
+        }
         wrong
+    }
+
+    /// Mixed window: why the local program `line`, started in `cwd`, names the SSH place's
+    /// folder, if it does: it started in the decoy's real folder, or the decoy's path (as the
+    /// window or this disk names it) is in its arguments. Every other local program is the
+    /// LOCAL place's own (its shell, its git, its tools), which a mixed window may start.
+    fn names_server_folder(&self, cwd: &Path, line: &str) -> Option<&'static str> {
+        if self.m.local_server_folder(cwd) {
+            return Some("started in the server folder's local path");
+        }
+        let named = [self.m.decoy.to_string_lossy(), self.m.real.to_string_lossy()];
+        named
+            .iter()
+            .any(|n| line.contains(n.as_ref()))
+            .then_some("named the server folder")
     }
 
     /// What landed since the previous step's own check.
@@ -1222,10 +1499,17 @@ impl<'a> Sweep<'a> {
         if self.reseed.get() {
             self.m.seed();
         }
-        let alive = |h: &Host| h.fs.open_root(&h.root).is_ok();
+        self.with_host(Host::window)
+    }
+
+    /// `f` with the (first) server on a live connection: the sweep's own, or a spare one once
+    /// a step ended that connection (a command that ends a link, `remote.disconnect`, does so
+    /// by design).
+    fn with_host<R>(&self, f: impl FnOnce(&Host) -> R) -> R {
         let mut spare = self.spare.borrow_mut();
         if spare.is_none() && alive(self.host) {
-            return self.host.window();
+            drop(spare);
+            return f(self.host);
         }
         if !spare.as_ref().is_some_and(alive) {
             // No window of the step exists yet: the threads that start now are the connection's.
@@ -1235,7 +1519,62 @@ impl<'a> Sweep<'a> {
                 .borrow_mut()
                 .extend(threads().into_iter().filter(|t| !pre.contains(t)));
         }
-        spare.as_ref().unwrap().window()
+        f(spare.as_ref().unwrap())
+    }
+
+    /// `f` with the mixed window's second server on a live connection, made again once a step
+    /// ended its connection.
+    fn with_other<R>(&self, f: impl FnOnce(&Host) -> R) -> R {
+        let x = self.mixed.as_ref().expect("a mixed sweep");
+        let mut other = self.host_b.borrow_mut();
+        if !other.as_ref().is_some_and(alive) {
+            let pre = threads();
+            *other = Some(Host::serving_at(self.m, &x.install_b, &x.prefix_b));
+            self.host_threads
+                .borrow_mut()
+                .extend(threads().into_iter().filter(|t| !pre.contains(t)));
+        }
+        f(other.as_ref().unwrap())
+    }
+
+    /// A fresh mixed window: LOCAL holding its folder `L`, SSH place [`TARGET`] on the first
+    /// server and SSH place [`OTHER_TARGET`] on the second, both holding the decoy's path, every
+    /// section listed; `active` is the place it starts with (no tab open, the editor focused).
+    fn mixed_window(&self, active: Active) -> App {
+        let x = self.mixed.as_ref().expect("a mixed sweep");
+        if self.reseed.get() {
+            self.m.seed();
+        }
+        x.seed_local();
+        let mut app = self.with_host(|first| {
+            self.with_other(|second| {
+                let ws = Workspace::single(x.local.clone());
+                let app = App::load_workspace(ws, Box::new(MemoryClipboard::new())).0;
+                attach_all(app, &[(first, TARGET), (second, OTHER_TARGET)])
+            })
+        });
+        let l = x.local.clone();
+        let listed = settle(&mut app, ANSWER, |a| {
+            (a.explorer.rows.iter())
+                .any(|r| r.place.is_local() && r.path.starts_with(&l) && r.path != l)
+        });
+        assert!(
+            listed,
+            "LOCAL's folder listed: {:?} rows {:?}",
+            notices(&app),
+            (app.explorer.rows.iter())
+                .map(|r| (r.place, r.path.clone()))
+                .collect::<Vec<_>>()
+        );
+        if active == Active::Local {
+            app.places.last = PlaceId::LOCAL;
+        }
+        assert_eq!(
+            app.active_place().is_local(),
+            active == Active::Local,
+            "{active:?} is the active place"
+        );
+        app
     }
 
     /// `act` runs in a fresh remote window holding the server folder.
@@ -1322,8 +1661,9 @@ impl<'a> Sweep<'a> {
             self.seen_remote(&remote_upto);
         }
         if let Err(p) = &ran {
+            // The trap's own panic is reported by the hook, once.
             let msg = panic_text(p.as_ref());
-            if !msg.contains(vr_core::fence::VIOLATION) {
+            if !msg.starts_with(MISMATCH) {
                 wrong.push(format!("{what}: panicked: {msg}"));
             }
         }
@@ -1337,13 +1677,25 @@ impl<'a> Sweep<'a> {
                 notices(&app)
             ));
         }
-        // Read detection: decoy bytes and decoy-only names carry the mark.
+        // Read detection: decoy bytes and decoy-only names carry the mark; in a mixed window so
+        // do the servers' copies of LOCAL's folder and the second place's bytes.
         let screen = shown.into_inner();
-        if let Some(line) = screen.lines().find(|l| l.contains(LOCAL_MARK)) {
-            wrong.push(format!("{what}: local content on screen: {}", line.trim()));
-        }
-        if let Some(n) = notices(&app).iter().find(|n| n.contains(LOCAL_MARK)) {
-            wrong.push(format!("{what}: local content in a notice: {n}"));
+        let other = self.mixed.as_ref().is_some_and(|x| x.guard_other);
+        let marks = [
+            (LOCAL_MARK, "local content", true),
+            (SERVER_MARK, "a server's copy of LOCAL's folder", true),
+            (OTHER_MARK, "the other SSH place's content", other),
+        ];
+        for (mark, whose, on) in marks {
+            if !on {
+                continue;
+            }
+            if let Some(line) = screen.lines().find(|l| l.contains(mark)) {
+                wrong.push(format!("{what}: {whose} on screen: {}", line.trim()));
+            }
+            if let Some(n) = notices(&app).iter().find(|n| n.contains(mark)) {
+                wrong.push(format!("{what}: {whose} in a notice: {n}"));
+            }
         }
         // Children are read before `close` ends the window's terminals and agents.
         let ended_remote = ssh_active(&app);
@@ -1414,28 +1766,13 @@ fn sweep_slash(sweep: &Sweep, inside: &str, tab: &Path) -> Vec<String> {
     sweep.reseed.set(true);
     let mut wrong = Vec::new();
     for c in SLASH_COMMANDS {
-        let args: Vec<String> = match c.arg {
-            ArgKind::None => vec![String::new()],
-            ArgKind::Path { .. } => vec![String::new(), inside.to_string(), "a.txt".into()],
-            ArgKind::Choice(list) => {
-                let mut v = vec![String::new()];
-                v.extend(list.iter().take(1).map(|s| s.to_string()));
-                v
-            }
-            _ => vec![String::new(), "1".into(), inside.to_string()],
-        };
-        for arg in args {
+        for arg in slash_args(&c.arg, inside) {
             wrong.extend(slash_line(sweep, c.name, &arg, tab));
         }
     }
     // The rules that depend on the argument (review R35 F7): the AI account words are refused
     // with their notice, naming a session is not.
-    for (arg, local) in [
-        ("usage", true),
-        ("autoswitch on", true),
-        ("claude @x", true),
-        ("rename x", false),
-    ] {
+    for (arg, local) in AI_ARGS {
         let rule = place_table::slash("ai", arg);
         assert_eq!(
             matches!(rule, Where::LocalOnly(_)),
@@ -1445,6 +1782,29 @@ fn sweep_slash(sweep: &Sweep, inside: &str, tab: &Path) -> Vec<String> {
         wrong.extend(slash_line(sweep, "ai", arg, tab));
     }
     wrong
+}
+
+/// `/ai` arguments whose rule depends on the word, and whether that rule is local-only.
+const AI_ARGS: [(&str, bool); 4] = [
+    ("usage", true),
+    ("autoswitch on", true),
+    ("claude @x", true),
+    ("rename x", false),
+];
+
+/// Representative arguments of a slash command: none, a path inside the folder (`inside`), a
+/// relative name, the first choice.
+fn slash_args(arg: &ArgKind, inside: &str) -> Vec<String> {
+    match arg {
+        ArgKind::None => vec![String::new()],
+        ArgKind::Path { .. } => vec![String::new(), inside.to_string(), "a.txt".into()],
+        ArgKind::Choice(list) => {
+            let mut v = vec![String::new()];
+            v.extend(list.iter().take(1).map(|s| s.to_string()));
+            v
+        }
+        _ => vec![String::new(), "1".into(), inside.to_string()],
+    }
 }
 
 /// `/<name> <arg>` typed in the command line, then Enter; with an argument, once more with a
@@ -1474,6 +1834,194 @@ fn slash_line(sweep: &Sweep, name: &str, arg: &str, tab: &Path) -> Vec<String> {
         }));
     }
     wrong
+}
+
+/// With LOCAL active, `rule`'s refusal on the screen is wrong: LOCAL runs every command.
+fn not_refused(app: &App, rule: Where, what: &str) -> Option<String> {
+    let text = refusal(app, rule)?;
+    (notices(app).contains(&text)).then(|| format!("{what}: refused with LOCAL active: {text:?}"))
+}
+
+/// The active place of a mixed window's step and the folder it holds as the window names it
+/// (the first SSH place's is the decoy's path, LOCAL's is [`MixedRoots::local`]).
+fn mixed_root(sweep: &Sweep, active: Active) -> (PathBuf, &'static str) {
+    match active {
+        Active::Ssh => (sweep.m.decoy.clone(), "SSH"),
+        Active::Local => (sweep.mixed.as_ref().unwrap().local.clone(), "LOCAL"),
+    }
+}
+
+/// `active`'s place id in the mixed window `app`.
+fn mixed_place(app: &App, active: Active) -> PlaceId {
+    match active {
+        Active::Ssh => place_of(app, TARGET),
+        Active::Local => PlaceId::LOCAL,
+    }
+}
+
+/// S13a, plan ssh-ws §6: every registered command in mixed windows ([`Sweep::mixed_window`]),
+/// once with the first SSH place active and once with LOCAL active, three runs each: without
+/// an argument, with a path inside that place's folder, and without an argument with a tab
+/// open on that place's `a.txt` and the explorer's cursor on that place's `src` row. A
+/// `LocalOnly` command shows its notice with the SSH place active; with LOCAL active nothing
+/// is refused.
+fn sweep_commands_mixed(sweep: &Sweep) -> Vec<String> {
+    sweep.reseed.set(true);
+    let mut wrong = Vec::new();
+    let refused = RefCell::new(Vec::new());
+    for spec in registry::all_commands() {
+        let id = spec.name;
+        let rule = place_table::command(id);
+        let expect = move |app: &App| refusal(app, rule);
+        for active in [Active::Ssh, Active::Local] {
+            let (root, name) = mixed_root(sweep, active);
+            let expect: Option<&NoticeRule> =
+                (active == Active::Ssh).then_some(&expect as &NoticeRule);
+            let make = || sweep.mixed_window(active);
+            let check = |app: &App, what: &str| {
+                if active == Active::Local {
+                    refused.borrow_mut().extend(not_refused(app, rule, what));
+                }
+            };
+            for args in [CmdArgs::None, CmdArgs::Path(root.join("a.txt"))] {
+                let what = format!("{id} {args:?} [{name} active]");
+                wrong.extend(sweep.step_in(&what, expect, &make, &|app| {
+                    app.run_command(id, args.clone());
+                    check(app, &what);
+                }));
+            }
+            let what = format!("{id} [{name} active] (its tab a.txt, cursor on its src)");
+            wrong.extend(sweep.step_in(&what, expect, &make, &|app| {
+                let place = mixed_place(app, active);
+                open_on(app, place, &root.join("a.txt"));
+                select_at(app, place, &root.join("src"));
+                app.run_command(id, CmdArgs::None);
+                check(app, &what);
+            }));
+        }
+    }
+    wrong.extend(refused.into_inner());
+    wrong
+}
+
+/// S13a: every slash command typed in the command line of mixed windows with representative
+/// arguments ([`slash_args`]; [`AI_ARGS`] too), with the first SSH place and with LOCAL active.
+fn sweep_slash_mixed(sweep: &Sweep) -> Vec<String> {
+    sweep.reseed.set(true);
+    let mut wrong = Vec::new();
+    for active in [Active::Ssh, Active::Local] {
+        let inside = mixed_root(sweep, active).0.join("a.txt");
+        let inside = inside.display().to_string();
+        for c in SLASH_COMMANDS {
+            for arg in slash_args(&c.arg, &inside) {
+                wrong.extend(slash_line_mixed(sweep, c.name, &arg, active));
+            }
+        }
+        for (arg, _) in AI_ARGS {
+            wrong.extend(slash_line_mixed(sweep, "ai", arg, active));
+        }
+    }
+    wrong
+}
+
+/// `/<name> <arg>` typed in the command line of a mixed window with `active` the active place,
+/// then Enter; with an argument, once more with a tab open on that place's `a.txt`. With the
+/// SSH place active a `LocalOnly` rule's notice is expected; with LOCAL active none is refused.
+fn slash_line_mixed(sweep: &Sweep, name: &str, arg: &str, active: Active) -> Vec<String> {
+    let (root, place_name) = mixed_root(sweep, active);
+    let line = format!("/{name} {arg}").trim_end().to_string();
+    let rule = place_table::slash(name, arg);
+    let expect = move |app: &App| refusal(app, rule);
+    let expect: Option<&NoticeRule> = (active == Active::Ssh).then_some(&expect as &NoticeRule);
+    let refused = RefCell::new(Vec::new());
+    let mut wrong = Vec::new();
+    for tabbed in [false, true] {
+        if tabbed && arg.is_empty() {
+            continue;
+        }
+        let what = if tabbed {
+            format!("{line} [{place_name} active] (its tab a.txt)")
+        } else {
+            format!("{line} [{place_name} active]")
+        };
+        let make = || sweep.mixed_window(active);
+        wrong.extend(sweep.step_in(&what, expect, &make, &|app| {
+            if tabbed {
+                let place = mixed_place(app, active);
+                open_on(app, place, &root.join("a.txt"));
+            }
+            app.run_command("app.palette", CmdArgs::None);
+            typ(app, &line);
+            key(app, KeyCode::Enter);
+            if active == Active::Local {
+                refused.borrow_mut().extend(not_refused(app, rule, &what));
+            }
+        }));
+    }
+    wrong.extend(refused.into_inner());
+    wrong
+}
+
+/// Programs started since spy line `from` and the children not in `pids`, as `(folder,
+/// program and arguments)` with the folder as the spy and `/proc` report it (links resolved).
+fn started_since(m: &Machine, from: usize, pids: &HashSet<String>) -> Vec<(PathBuf, String)> {
+    let mut out: Vec<(PathBuf, String)> = m.spawned().into_iter().skip(from).collect();
+    for (pid, argv) in children() {
+        if !argv.is_empty() && !pids.contains(&pid) {
+            out.push((cwd_of(&pid), argv));
+        }
+    }
+    out
+}
+
+/// A step of a mixed window whose `setup` makes a place active (it returns that place) and
+/// whose `start` then starts a program: the program runs in that place's own folder (LOCAL's
+/// on this disk, an SSH place's beneath its own server's root), and nothing new runs in a
+/// folder of another place or in the decoy (SEC-S6).
+fn spawn_case(
+    sweep: &Sweep,
+    what: &str,
+    setup: &dyn Fn(&mut App) -> PlaceId,
+    start: &dyn Fn(&mut App),
+) -> Vec<String> {
+    let m = sweep.m;
+    let x = sweep.mixed.as_ref().expect("a mixed sweep");
+    let real = |p: PathBuf| p.canonicalize().unwrap_or(p);
+    let first = real(m.served(&m.decoy));
+    let second = real(x.other.clone());
+    let make = || sweep.mixed_window(Active::Ssh);
+    sweep.step_in(what, None, &make, &|app| {
+        let place = setup(app);
+        assert_eq!(app.active_place(), place, "{what}: the active place");
+        let want = if place.is_local() {
+            x.local_real.clone()
+        } else if place == place_of(app, TARGET) {
+            first.clone()
+        } else {
+            second.clone()
+        };
+        let folders = [&x.local_real, &first, &second, &m.real];
+        let others: Vec<&PathBuf> = folders.into_iter().filter(|f| **f != want).collect();
+        let from = m.spawned().len();
+        let pids: HashSet<String> = children().into_iter().map(|(pid, _)| pid).collect();
+        start(app);
+        let came = settle(app, ANSWER, |_| {
+            started_since(m, from, &pids)
+                .iter()
+                .any(|(cwd, _)| *cwd == want)
+        });
+        let got = started_since(m, from, &pids);
+        assert!(
+            came,
+            "{what}: a program started in {}: {got:?} / {:?}",
+            want.display(),
+            notices(app)
+        );
+        let crossed: Vec<_> = (got.iter())
+            .filter(|(cwd, _)| others.iter().any(|o| cwd.starts_with(o)))
+            .collect();
+        assert!(crossed.is_empty(), "{what}: started in another place's folder: {crossed:?}");
+    })
 }
 
 /// AC-R17, SEC-R8: every registered command runs in the remote window holding the server
@@ -1788,10 +2336,11 @@ fn remote_guard_save_terminal_and_ai_start_reach_the_server() {
 }
 
 /// AC-R17 variant: the server folder is the local `HOME`, so its `.config/vr-ide` and
-/// `.local/state/vr-ide` paths are vr-ide's own folders, which the fence allows. Every command
-/// and slash command runs; the server's `notes.txt` in those folders is edited, saved and saved
-/// as through the window; the local files of the same paths stay as they were. Creating and
-/// deleting a file there from a section row is [`remote_guard_home_overlap_explorer_commands`].
+/// `.local/state/vr-ide` paths are vr-ide's own folders, where it writes its own state. Every
+/// command and slash command runs; the server's `notes.txt` in those folders is edited, saved
+/// and saved as through the window; the local files of the same paths stay as they were.
+/// Creating and deleting a file there from a section row is
+/// [`remote_guard_home_overlap_explorer_commands`].
 #[test]
 fn remote_guard_home_overlap_sweep() {
     let _g = lock(&LOCK);
@@ -2058,9 +2607,9 @@ fn remote_guard_only_a_local_window_downloads_the_plugin() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// AC-R17: the file operations of the active SSH place's file system go to the server's copy: open shows the server's
-/// bytes, save, create, rename, copy and delete change the server's folder, the decoy stays as
-/// it was.
+/// AC-R17: the file operations of the active SSH place's file system go to the server's copy:
+/// open shows the server's bytes, save, create, rename, copy and delete change the server's
+/// folder, the decoy stays as it was.
 #[test]
 fn remote_guard_file_operations_reach_the_server_only() {
     let _g = lock(&LOCK);
@@ -2111,6 +2660,227 @@ fn remote_guard_file_operations_reach_the_server_only() {
     );
 }
 
+// ---- the mixed window -----------------------------------------------------------------------
+
+/// S13a, SEC-S1, plan ssh-ws §6: every registered command and slash command in a window holding
+/// LOCAL and two SSH places, with the first SSH place active and with LOCAL active, the
+/// mismatch trap armed. The decoy, both servers' copies of LOCAL's folder and the second SSH
+/// place's folder stay as they were; no local program names the SSH folder; no other place's
+/// bytes show; a `LocalOnly` command shows its notice with the SSH place active and LOCAL
+/// refuses nothing.
+#[test]
+fn remote_guard_mixed_window_sweep() {
+    let _g = lock(&LOCK);
+    let m = Machine::new(Layout::Plain);
+    let host = Host::serving(&m);
+    let sweep = Sweep::mixed(&m, &host, true);
+    let mut wrong = sweep_commands_mixed(&sweep);
+    wrong.extend(sweep_slash_mixed(&sweep));
+    wrong.extend(sweep.finish());
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// What each place's `a.txt` gets in [`remote_guard_save_all_with_focus_on_other_place`]: the
+/// first SSH place's, the second's, LOCAL's.
+const SAVED: [&str; 3] = ["saved on A\n", "saved on B\n", "saved on LOCAL\n"];
+
+/// SEC-S1 (review S0 B2): Save all (the quit question's first answer) with three dirty tabs,
+/// one per place, while focus names another place than the active tab's: each tab is written
+/// to its own place only (LOCAL's file on this disk, each server's file on that server); the
+/// decoy and the servers' copies of LOCAL's folder stay as they were.
+#[test]
+fn remote_guard_save_all_with_focus_on_other_place() {
+    let _g = lock(&LOCK);
+    let m = Machine::new(Layout::Plain);
+    let host = Host::serving(&m);
+    // The second SSH place's file is saved on purpose here.
+    let sweep = Sweep::mixed(&m, &host, false);
+    sweep.reseed.set(true);
+    let x = sweep.mixed.as_ref().unwrap();
+    let decoy = m.decoy.clone();
+    let files = [
+        (m.served(&decoy).join("a.txt"), "server a\n".to_string()),
+        (x.other.join("a.txt"), format!("server b a {OTHER_MARK}\n")),
+        (x.local.join("a.txt"), "local lib a\n".to_string()),
+    ];
+    let roots = [decoy.clone(), decoy.clone(), x.local.clone()];
+    let make = || {
+        // The second server's file as each step starts (an earlier step saved it).
+        std::fs::write(&files[1].0, &files[1].1).unwrap();
+        sweep.mixed_window(Active::Ssh)
+    };
+    // Opens and edits the three tabs, lets `focus` pick the active tab and focus (given the
+    // first SSH place's, the second's and LOCAL's id and tab index), then answers Save all.
+    let save_all = |what: &str, focus: &dyn Fn(&mut App, [PlaceId; 3], [usize; 3])| {
+        sweep.step_in(what, None, &make, &|app| {
+            let ids = [
+                place_of(app, TARGET),
+                place_of(app, OTHER_TARGET),
+                PlaceId::LOCAL,
+            ];
+            for (id, root) in ids.iter().zip(&roots) {
+                open_on(app, *id, &root.join("a.txt"));
+            }
+            let tabs = [0, 1, 2].map(|k| doc_of(app, ids[k], &roots[k].join("a.txt")).unwrap());
+            for (tab, text) in tabs.iter().zip(SAVED) {
+                append_to(app, *tab, text);
+            }
+            focus(app, ids, tabs);
+            vr_ide::commands::app::answer_quit(app, 0);
+            let want: Vec<String> = (0..3).map(|k| format!("{}{}", files[k].1, SAVED[k])).collect();
+            let on_disk = || {
+                (files.iter())
+                    .map(|(p, _)| std::fs::read_to_string(p).unwrap_or_default())
+                    .collect::<Vec<_>>()
+            };
+            let saved = settle(app, ANSWER, |_| on_disk() == want);
+            assert!(
+                saved,
+                "{what}: each tab saved on its own place: {:?} / {:?}",
+                on_disk(),
+                notices(app)
+            );
+            assert!(
+                app.docs.iter().all(|d| !d.is_modified()),
+                "{what}: nothing left unsaved: {:?}",
+                notices(app)
+            );
+        })
+    };
+    let mut wrong = Vec::new();
+    let d = &decoy;
+    let l = &x.local;
+    wrong.extend(save_all(
+        "Save all, the first SSH place's tab active, the cursor on the second's src",
+        &|app, ids, tabs| {
+            app.set_active(tabs[0]);
+            select_at(app, ids[1], &d.join("src"));
+        },
+    ));
+    wrong.extend(save_all(
+        "Save all, the second SSH place's tab active, the cursor on LOCAL's src",
+        &|app, ids, tabs| {
+            app.set_active(tabs[1]);
+            select_at(app, ids[2], &l.join("src"));
+        },
+    ));
+    wrong.extend(save_all(
+        "Save all, LOCAL's tab active, the first SSH place's server tab focused",
+        &|app, ids, tabs| {
+            app.set_active(tabs[2]);
+            let tab = (app.terminal.tabs.iter()).position(|t| app.tab_place(t) == ids[0]);
+            app.terminal.active = tab.expect("the first SSH place's server tab");
+            app.focus = vr_ide::app::Focus::Terminal;
+            assert_eq!(app.active_place(), ids[0], "the server tab names the active place");
+        },
+    ));
+    wrong.extend(sweep.finish());
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// SEC-S6, S2/S3: a new terminal (the '+') in a mixed window starts in the folder of the place
+/// it acts on, whatever else is open: LOCAL's shell in LOCAL's folder on this disk, an SSH
+/// place's shell beneath its own server's root in its own folder; never in another place's
+/// folder or the decoy.
+#[test]
+fn remote_guard_spawn_cwd_per_place() {
+    let _g = lock(&LOCK);
+    let m = Machine::new(Layout::Plain);
+    let host = Host::serving(&m);
+    let sweep = Sweep::mixed(&m, &host, true);
+    let x = sweep.mixed.as_ref().unwrap();
+    let (d, l) = (&m.decoy, &x.local);
+    let new_terminal = |app: &mut App| {
+        app.run_command("terminal.new", CmdArgs::None);
+    };
+    let editor = vr_ide::app::Focus::Editor;
+    let mut wrong = Vec::new();
+    wrong.extend(spawn_case(
+        &sweep,
+        "terminal.new [SSH active]",
+        &|app| place_of(app, TARGET),
+        &new_terminal,
+    ));
+    wrong.extend(spawn_case(
+        &sweep,
+        "terminal.new [LOCAL active]",
+        &|app| {
+            app.places.last = PlaceId::LOCAL;
+            PlaceId::LOCAL
+        },
+        &new_terminal,
+    ));
+    wrong.extend(spawn_case(
+        &sweep,
+        "terminal.new (the first SSH place's tab open, the cursor on the second's src)",
+        &|app| {
+            let (a, b) = (place_of(app, TARGET), place_of(app, OTHER_TARGET));
+            open_on(app, a, &d.join("a.txt"));
+            select_at(app, b, &d.join("src"));
+            b
+        },
+        &new_terminal,
+    ));
+    wrong.extend(spawn_case(
+        &sweep,
+        "terminal.new (the second SSH place's tab open, the cursor on LOCAL's src)",
+        &|app| {
+            let b = place_of(app, OTHER_TARGET);
+            open_on(app, b, &d.join("a.txt"));
+            select_at(app, PlaceId::LOCAL, &l.join("src"));
+            PlaceId::LOCAL
+        },
+        &new_terminal,
+    ));
+    wrong.extend(spawn_case(
+        &sweep,
+        "terminal.new (the second SSH place's tab active)",
+        &|app| {
+            let b = place_of(app, OTHER_TARGET);
+            open_on(app, b, &d.join("a.txt"));
+            app.focus = editor;
+            b
+        },
+        &new_terminal,
+    ));
+    wrong.extend(spawn_case(
+        &sweep,
+        "terminal.new (LOCAL's tab active, the first SSH place last used)",
+        &|app| {
+            open_on(app, PlaceId::LOCAL, &l.join("a.txt"));
+            app.focus = editor;
+            PlaceId::LOCAL
+        },
+        &new_terminal,
+    ));
+    wrong.extend(sweep.finish());
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The harness's own check (S13a): a path of one place handed to another place's file system
+/// is reported. [`attach_all`] arms `PlaceFs`'s mismatch trap, so the refusal panics; the hook
+/// records it and the step reports it once, not as a panic of its own.
+#[test]
+fn remote_guard_mismatch_trap_reports_a_path_handed_to_another_place() {
+    let _g = lock(&LOCK);
+    let m = Machine::new(Layout::Plain);
+    let host = Host::serving(&m);
+    let sweep = Sweep::new(&m, &host);
+    let root = host.root.clone();
+    let what = "the decoy's path as LOCAL's, handed to the SSH place";
+    let mut wrong = sweep.step(what, None, &|app| {
+        let id = place_of(app, TARGET);
+        let fs = app.places.fs(id).expect("the SSH place's file system");
+        let _ = fs.is_dir(&At::new(PlaceId::LOCAL, root.clone()));
+    });
+    wrong.extend(sweep.finish());
+    let mismatches = (wrong.iter())
+        .filter(|w| w.starts_with(&format!("{what}: {MISMATCH}")))
+        .count();
+    assert_eq!(mismatches, 1, "{wrong:#?}");
+    assert!(!wrong.iter().any(|w| w.contains("panicked")), "{wrong:#?}");
+}
+
 // ---- the alarms themselves ------------------------------------------------------------------
 
 /// Runs `act` as the only step of a fresh machine and server; returns the step's report and the
@@ -2151,7 +2921,7 @@ fn has(lines: &[String], text: &str) -> bool {
 /// caught by the spy, a live child started by absolute path is caught in `/proc`, ssh is let
 /// through, a missing notice is reported, local content on the screen or in a notice is
 /// reported, and in the Home layout a write to a local file of vr-ide's own folder that the
-/// server also has is reported although the fence allows it.
+/// server also has is reported although vr-ide writes its own state there.
 #[test]
 fn remote_guard_alarms_catch_local_writes_spawns_and_children() {
     let _g = lock(&LOCK);
@@ -2432,9 +3202,9 @@ fn remote_guard_alarms_catch_local_writes_spawns_and_children() {
 
 /// What a remote window left running is that window's, though it ends local: git in the plugin
 /// folder started without waiting and a thread writing under `<state>/team`, both landing after
-/// the act that left the SSH place ([`leave_place`]) returned, are reported; a `git` child still running
-/// from a remote step is reported by a later local step too. Each row's miss is collected, so
-/// one run shows every row that is red.
+/// the act that left the SSH place ([`leave_place`]) returned, are reported; a `git` child still
+/// running from a remote step is reported by a later local step too. Each row's miss is
+/// collected, so one run shows every row that is red.
 #[test]
 fn remote_guard_reports_what_a_window_left_running_when_it_turned_local() {
     use std::os::unix::process::CommandExt;
@@ -2821,7 +3591,7 @@ fn remote_guard_reports_late_effects_of_a_step() {
 fn remote_guard_unread_violations_stop_the_next_machine() {
     let _g = lock(&LOCK);
     record_violations();
-    lock(&VIOLATIONS).push("fence violation: left behind".into());
+    lock(&VIOLATIONS).push("place mismatch: left behind".into());
     let made = catch_unwind(|| Machine::new(Layout::Plain));
     let msg = panic_text(made.err().expect("Machine::new refuses").as_ref());
     assert!(msg.contains("left behind"), "{msg}");

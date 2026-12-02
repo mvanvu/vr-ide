@@ -154,6 +154,7 @@ pub fn save_doc(app: &mut App, i: usize) -> SaveOutcome {
     own_save(app, path.as_deref(), true);
     let doc = &mut app.docs[i];
     doc.buffer.break_undo_group();
+    // place: guarded (a server document returned above; its `Backing::External` writes nothing)
     let result = doc.save();
     if matches!(result, Err(DocError::ChangedOnDisk)) {
         own_save(app, path.as_deref(), false);

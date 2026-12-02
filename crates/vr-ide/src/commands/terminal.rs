@@ -1379,8 +1379,9 @@ fn spawn_remote(
         return Err(not_connected(&crate::ui::safe_text::sanitize(&ssh.target)));
     };
     let host = crate::ui::safe_text::sanitize(&r.info().host);
-    // The place's own path only: the one call that reads a server path out of an `At` here,
-    // with the id of the place the shell starts on (the use `At::on`'s contract names).
+    // The place's own path only, with the id of the place the shell starts on: a folder of
+    // another place gives `None` and the shell starts in the home there.
+    // place: own-place (sent only to `place`'s own server)
     let dir = dir.and_then(|d| d.on(place)).map(Path::to_path_buf);
     let p = &app.terminal;
     let mut env = child_env(&p.env, crate::theme::ColorDepth::detect());
@@ -1731,10 +1732,13 @@ pub fn handle_key(app: &mut App, key: &KeyEvent) -> bool {
             .is_some_and(|c| app.keymap.keys_for("file.close").contains(c));
         if key.code == K::Enter && key.modifiers.is_empty() {
             if let Some(place) = tab.login_of {
-                // An ended login of an SSH place opens that place's login again; a local shell
-                // in its tab would pass for it.
+                // An ended login of an SSH place goes; a local shell in its tab would pass for
+                // it. A new login opens only while that place's link still waits for one (a
+                // link that came back or failed needs none).
                 close_tab(app, app.terminal.active);
-                crate::remote::reopen_login(app, place);
+                if crate::remote::waits_for_login(app, place) {
+                    crate::remote::reopen_login(app, place);
+                }
             } else if tab.ssh.is_some() {
                 // A plain ssh tab is a LOCAL program (`ssh` on this machine): it reconnects
                 // from every place.
