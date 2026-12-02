@@ -438,6 +438,13 @@ fn remote_git_parent_repo_above_the_server_folder_gives_no_watch_warning() {
         true,
         server_exec(&server, &runs),
     );
+    // Waited for first: an info fades after a few seconds, the branch may take longer.
+    let info = app.t("git.parent_not_watched");
+    wait(&mut app, "the parent-repo info", |a| {
+        a.notices
+            .iter()
+            .any(|n| n.level == NoticeLevel::Info && n.text == info)
+    });
     let srv_at = At::new(id, srv_root);
     wait(&mut app, "the place's parent repo", |a| {
         crate::git::branch_at(a, &srv_at).as_deref() == Some("on-server")
@@ -450,13 +457,6 @@ fn remote_git_parent_repo_above_the_server_folder_gives_no_watch_warning() {
         !w.iter()
             .any(|t| t.contains("cannot watch") || t.contains("open remote folder")),
         "no watch warning for the place's parent repo: {w:?}"
-    );
-    let info = app.t("git.parent_not_watched");
-    assert!(
-        app.notices
-            .iter()
-            .any(|n| n.level == NoticeLevel::Info && n.text == info),
-        "one info says the parent repo is not watched"
     );
     assert!(
         place_git(&app, id).watched_git_paths().is_empty(),
