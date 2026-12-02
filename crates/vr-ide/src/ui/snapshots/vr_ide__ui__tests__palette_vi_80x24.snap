@@ -5,7 +5,7 @@ expression: t.backend()
 " /home/user/DEV/shop                                                            "
 "    ┌ Bảng lệnh ───────────────────────────────────────────────────────────┐    "
 "  vr│>                                                                     │──  "
-"  /h│ AI: Chế độ treo máy  ai.away                                ctrl+f10 │7%  "
+"  /h│ AI: Cập nhật plugin nhóm  ai.team_update                             │7%  "
 "  ma│ AI: Đổi tên phiên…  ai.rename                                        │    "
 "    │ AI: Đóng phiên  ai.close                                             │1%  "
 "  BẮ│ AI: Giảm chiều rộng khung  ai.shrink                         ctrl+f9 │5%  "

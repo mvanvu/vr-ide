@@ -582,13 +582,6 @@ impl TeamAccounts {
                         to: to.clone(),
                         reason: crate::ai::run_log::Reason::Limit,
                         team: true,
-                        // This thread has no window: away mode as vr-ide's state file holds it.
-                        away: matches!(
-                            crate::ai::away::state_of(
-                                &self.cfg.state.join(crate::ai::away::STATE_FILE)
-                            ),
-                            crate::ai::away::StateRead::Read(true, _)
-                        ),
                         limited_until,
                         from_five_hour: None,
                         from_seven_day: None,
@@ -1133,15 +1126,12 @@ mod tests {
     }
 
     /// R1 (review minor): the team's move after a limit goes into vr-ide's run log with the
-    /// reset the limit gave and whether away mode was on; without a reset, none is logged.
+    /// reset the limit gave; without a reset, none is logged.
     #[test]
-    fn a_team_switch_is_logged_with_its_reset_and_away_mode() {
-        use crate::ai::away;
+    fn a_team_switch_is_logged_with_its_reset() {
         use crate::ai::run_log::{self, Event, Reason};
         let f = fx(&["a", "b", "c"]);
         let now = usage::now_secs();
-        let away_file = f.state.join(away::STATE_FILE);
-        away::write_state(&away_file, true, 0).unwrap();
         let mut accts = TeamAccounts::new(f.cfg(), Some("a".into())).unwrap();
         let t1 = worker("T1", "agent-1");
         start(&mut accts, &t1.handle);
@@ -1149,19 +1139,17 @@ mod tests {
         let out = accts.handle_limit(&team, &limit_event(&t1, Some(now + 900)), now);
         assert!(matches!(out, Outcome::Switched { .. }), "{out:?}");
 
-        away::write_state(&away_file, false, 0).unwrap();
         let moved = team.handle_of("T1");
         let out = accts.handle_limit(&team, &limit_event(&moved, None), now + 60);
         assert!(matches!(out, Outcome::Switched { .. }), "{out:?}");
 
-        let switch = |at, from: &str, to: &str, away, until| Event::Switch {
+        let switch = |at, from: &str, to: &str, until| Event::Switch {
             at,
             tool: TOOL.into(),
             from: Some(from.into()),
             to: Some(to.into()),
             reason: Reason::Limit,
             team: true,
-            away,
             limited_until: until,
             from_five_hour: None,
             from_seven_day: None,
@@ -1169,8 +1157,8 @@ mod tests {
         assert_eq!(
             run_log::read(&f.state).unwrap().events,
             [
-                switch(now, "a", "b", true, Some(now + 900)),
-                switch(now + 60, "b", "c", false, None),
+                switch(now, "a", "b", Some(now + 900)),
+                switch(now + 60, "b", "c", None),
             ]
         );
     }

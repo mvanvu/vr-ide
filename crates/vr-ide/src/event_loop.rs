@@ -311,8 +311,8 @@ pub fn background_pass(app: &mut App, now: Instant) {
     if crate::ai::login_path_notice(app) {
         app.dirty = true;
     }
-    // Away mode (AW-1): other windows' toggles, settings files, prompts refused on screen.
-    if crate::ai::away::tick(app, now) {
+    // A session that lost a workspace root restarts at its idle point (P4-6).
+    if crate::ai::restart::tick(app, now) {
         app.dirty = true;
     }
     // A limit event moves a session to another account; a switch under way goes on (AC-6).
@@ -360,10 +360,6 @@ impl StepState {
 
 /// Hands one input event to the app.
 fn handle_event(app: &mut App, event: Event) {
-    // The user is at the machine: auto away mode ends and its idle clock starts over (AW-2).
-    if matches!(event, Event::Key(_) | Event::Paste(_) | Event::Mouse(_)) {
-        crate::ai::away::user_input(app, Instant::now());
-    }
     match event {
         Event::Key(k) => app.handle_key(k),
         Event::Paste(s) => app.handle_paste(&s),

@@ -33,7 +33,6 @@ fn switch(at: i64, from: Option<&str>, to: Option<&str>, reason: Reason) -> Even
         to: to.map(str::to_string),
         reason,
         team: false,
-        away: false,
         limited_until: None,
         from_five_hour: None,
         from_seven_day: None,

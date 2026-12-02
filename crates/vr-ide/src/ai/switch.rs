@@ -1201,7 +1201,6 @@ fn logged(app: &App, tool: &str, p: &Pending, to: Option<&str>) -> super::run_lo
             super::run_log::Reason::Limit
         },
         team: false,
-        away: app.away.on,
         limited_until: p.until,
         from_five_hour: last.as_ref().and_then(|u| pct(u.five_hour)),
         from_seven_day: last.as_ref().and_then(|u| pct(u.seven_day)),

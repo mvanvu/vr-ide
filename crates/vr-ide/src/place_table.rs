@@ -143,8 +143,9 @@ pub const COMMANDS: &[(&str, Where)] = &[
     // AW-4: downloads into the local state folder's plugin clone and snapshots.
     ("ai.team_update", AI_TEAM),
     ("ai.clear_context", AI_CLEAR),
-    // AW-1: a state flag of this vr-ide; a remote window's sessions get the screen fallback.
-    ("ai.away", Any),
+    // AW-5: types the plugin's command into the active claude tab of this machine only.
+    ("ai.team_hangs_up", AI_TEAM),
+    ("ai.team_iam_back", AI_TEAM),
     ("ai.changes", AI_CHANGES),
     ("ai.keep", AI_CHANGES),
     ("ai.revert", AI_CHANGES),

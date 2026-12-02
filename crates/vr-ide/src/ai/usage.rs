@@ -677,49 +677,6 @@ pub(crate) fn write_at(dir: &OwnedFd, name: &str, body: &[u8]) -> io::Result<()>
     res
 }
 
-/// The settings file of an open session, read and replaced in place by away mode (AW-1): `path`
-/// must be `<state>/ai-usage/<stem>.json` in the private folder and still a regular file (a
-/// closed session's file is never made again). `edit` gets its JSON and returns the new one, or
-/// `None` to leave it as it is. True when the file was written.
-pub(crate) fn rewrite_settings(
-    path: &Path,
-    edit: impl FnOnce(&Value) -> Option<Value>,
-) -> io::Result<bool> {
-    let refused = || io::Error::from(io::ErrorKind::PermissionDenied);
-    let name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(refused)?;
-    let stem = name.strip_suffix(SETTINGS_EXT).ok_or_else(refused)?;
-    let parent = path.parent().ok_or_else(refused)?;
-    if !path.is_absolute()
-        || !is_stem(stem)
-        || parent.file_name().and_then(|n| n.to_str()) != Some(DIR)
-    {
-        return Err(refused());
-    }
-    let dir = open_private_dir(parent)?;
-    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
-    let fd = rustix::fs::openat(&dir, name, flags, Mode::empty())?;
-    if FileType::from_raw_mode(rustix::fs::fstat(&fd)?.st_mode) != FileType::RegularFile {
-        return Err(refused());
-    }
-    let mut bytes = Vec::new();
-    File::from(fd)
-        .take(MAX_STATUS as u64 + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > MAX_STATUS {
-        return Err(io::ErrorKind::InvalidData.into());
-    }
-    let current: Value =
-        serde_json::from_slice(&bytes).map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?;
-    let Some(next) = edit(&current) else {
-        return Ok(false);
-    };
-    write_at(&dir, name, next.to_string().as_bytes())?;
-    Ok(true)
-}
-
 /// Replaces an open session's roots file (P4-6) with `body`, atomically: `path` must be
 /// `<state>/ai-usage/<stem>.roots` in the private folder, and the session's settings file must
 /// still be there (a closed session's roots file is never made again).
@@ -989,8 +946,8 @@ pub struct SessionFiles {
     /// A native leader's overrides snapshot (M7b, AC-M12), the one file its settings allow it
     /// to read; removed with the session's other files.
     pub overrides: Option<crate::orch::mon_override::SnapshotFile>,
-    /// The run is a team run ("AI: Start Team", `--plugin-dir <snapshot>`): away mode tells it
-    /// the plugin's hang-up and return commands (AW-4, D195).
+    /// The run is a team run ("AI: Start Team", `--plugin-dir <snapshot>`): a typed
+    /// `/ai-dev-team:update` in it is vr-ide's own update (AW-4).
     pub team_run: bool,
 }
 
