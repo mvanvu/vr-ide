@@ -17,9 +17,15 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use super::*;
 use crate::ai::monitor_tab_tests::{Fx, finding, fx};
+use crate::app::NoticeLevel;
+use crate::orch::board::Board;
 use crate::orch::mon_digest::{self, Digest, Rejection};
 use crate::orch::mon_model::{ChangesRow, Edit, MrPhase, MrRecord, Proposal, Stage};
-use crate::orch::mon_validate::git_blob_oid;
+use crate::orch::mon_validate::{BaseFile, Reject, git_blob_oid};
+use crate::orch::runtime::{Paths, Runtime, mon6_identifiers};
+
+/// A code proposal's task board: the feature and the orchestrator lock of its team.
+type TaskBoard = (String, Arc<OrchestratorLock>);
 
 const SKILL: &str = "skills/dev-team/SKILL.md";
 /// The target on D1's origin; the plugin fixture's snapshot (D2) holds `dev-team skill\n`.
@@ -32,6 +38,7 @@ const NEW: &str = "dev-team skill, dated";
 struct World {
     fx: Fx,
     _git: tempfile::TempDir,
+    root: PathBuf,
     home: PathBuf,
     seed: PathBuf,
     origin: PathBuf,
@@ -106,6 +113,11 @@ fn text_proposal(id: &str, new: &str) -> ProposalRecord {
 /// The view's repo with rules finding F-1 and waiting proposal P-1 in the runtime's Owner store,
 /// D1's origin (one commit) and, with `pin`, the plugin fixture's pinned run for D2.
 fn world(pin: bool) -> World {
+    world_with(pin, None)
+}
+
+/// [`world`] with `check` as origin's `scripts/check-plugin.py` (the landing's gate).
+fn world_with(pin: bool, check: Option<&str>) -> World {
     let fx = fx();
     let git = tempfile::Builder::new()
         .prefix("vr-ide-m9-")
@@ -123,6 +135,9 @@ fn world(pin: bool) -> World {
     std::fs::create_dir_all(&seed).unwrap();
     git_in(&home, &seed, &["init", "-q", "-b", "main"]);
     put(&seed, SKILL, D1_TEXT);
+    if let Some(script) = check {
+        put(&seed, mon_apply::CHECK_SCRIPT, script);
+    }
     git_in(&home, &seed, &["add", "."]);
     git_in(&home, &seed, &["commit", "-q", "-m", "first"]);
     let o = origin.to_str().unwrap();
@@ -154,6 +169,7 @@ fn world(pin: bool) -> World {
     World {
         fx,
         _git: git,
+        root,
         home,
         seed,
         origin,
@@ -167,12 +183,19 @@ impl World {
     /// A window on the repo whose actions use this world's store, work clone and pinned run, with
     /// the view shown and `P-1` selected.
     fn app(&self) -> App {
+        self.app_with(None, None)
+    }
+
+    /// [`World::app`] with the leader view's `board` (MON-6) and the `task_board` of code
+    /// proposals.
+    fn app_with(&self, board: Option<Board>, task_board: Option<TaskBoard>) -> App {
         let mut app = self.fx.app();
         app.ai.mon_watch.set_hooks(Hooks {
             store: Arc::clone(&self.store),
             work: self.work.clone(),
             pin: self.pin.clone(),
-            task_board: None,
+            task_board,
+            board,
         });
         show(&mut app);
         select(&mut app, "P-1");
@@ -846,4 +869,270 @@ fn monitor_approve_user_approval_is_built_only_by_the_dialogs_approve_and_never_
             "{name} names UserApproval: it would be stored or carried by a dialog"
         );
     }
+}
+
+// ---------------------------------------------------------------- fix round 1
+
+/// An MR record as an earlier landing left it.
+fn earlier_mr(phase: MrPhase, commit: Option<String>) -> MrRecord {
+    MrRecord {
+        n: 1,
+        proposal: "P-0".into(),
+        branch: "team-rules/1".into(),
+        phase,
+        gate_log: String::new(),
+        commit,
+    }
+}
+
+/// A notice with exactly `text` at warning level.
+fn warned(app: &App, text: &str) -> bool {
+    app.notices
+        .iter()
+        .any(|n| n.text == text && n.level == NoticeLevel::Warning)
+}
+
+#[test]
+fn monitor_approve_a_landing_leaves_another_checkouts_gate_folder_alone() {
+    let w = world(false);
+    // A landing that ended without landing: its commit is only dropped through `Landing::left`.
+    let left = "ab".repeat(20);
+    w.edit(|f| f.mrs.push(earlier_mr(MrPhase::GateFailed, Some(left))));
+    let mut app = w.app();
+    checked(&mut app);
+    // Another vr-ide's gate checkout in the shared scratch folder, running now.
+    let other = w.fx.state.join("team/.vr-ide-gate-other/tree");
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::write(other.join("running.txt"), "check in progress\n").unwrap();
+    let label = app.t("orch_monitor.btn_approve");
+    choose(&mut app, label);
+    settle(&mut app);
+    assert_eq!(w.rec("P-1").state, ProposalState::Merged);
+    assert!(
+        other.join("running.txt").is_file(),
+        "a landing never removes another checkout's gate folder"
+    );
+    let mrs = w.mrs();
+    assert_eq!(mrs.len(), 2, "{mrs:?}");
+    assert_eq!(
+        mrs[0].phase,
+        MrPhase::GateFailed,
+        "the earlier record stays as it was"
+    );
+    assert_eq!((mrs[1].n, mrs[1].phase), (2, MrPhase::Merged));
+}
+
+#[test]
+fn monitor_approve_an_unsettled_landing_refuses_the_approve_with_a_notice() {
+    let w = world(false);
+    w.edit(|f| f.mrs.push(earlier_mr(MrPhase::Pushing, None)));
+    let mut app = w.app();
+    checked(&mut app);
+    app.notices.clear();
+    let label = app.t("orch_monitor.btn_approve");
+    choose(&mut app, label);
+    let expected = app.tf(
+        "orch_monitor.landing_unsettled",
+        &[("id", &"P-1"), ("n", &1)],
+    );
+    assert!(warned(&app, &expected), "{:?}", app.notices);
+    assert!(
+        app.ai.mon_watch.busy().is_none(),
+        "nothing lands or settles here"
+    );
+    assert_eq!(w.rec("P-1").state, ProposalState::Waiting);
+    let mrs = w.mrs();
+    assert_eq!(mrs.len(), 1, "{mrs:?}");
+    assert_eq!(
+        mrs[0].phase,
+        MrPhase::Pushing,
+        "only the next start settles it"
+    );
+    assert_eq!(w.on_origin(), D1_TEXT.trim_end());
+}
+
+const BOARD: &str =
+    "| ID | Task | Files | Status |\n|---|---|---|---|\n| X1 | t | `src/shop.rs` | queued |\n";
+
+#[test]
+fn monitor_approve_the_scan_and_the_approve_check_share_the_identifiers() {
+    let w = world(false);
+    let board = crate::orch::board_md::parse(BOARD).unwrap();
+    let ids = mon6_identifiers(&w.fx.repo, Some(&board));
+    assert_eq!(ids, ["repo", "src/shop.rs"]);
+    // P-1 names a Files path of the leader view's board: the scan's validation refuses it…
+    let names = "Seen next to src/shop.rs.";
+    w.edit(|f| f.proposals[0].proposal.rationale = names.into());
+    let p = w.rec("P-1").proposal;
+    let mut base = BTreeMap::new();
+    base.insert(
+        SKILL.to_string(),
+        BaseFile {
+            text: D1_TEXT.into(),
+            blob: git_blob_oid(D1_TEXT.as_bytes()),
+            executable: false,
+        },
+    );
+    let rules = vec!["F-1".to_string()];
+    let ctx = ProposalContext {
+        destination: Destination::Repo,
+        identifiers: &ids,
+        rules_findings: &rules,
+    };
+    let scan = mon_validate::validate_proposal(&p, &base, &ctx).err();
+    assert_eq!(scan, Some(Reject::Identifier("src/shop.rs".into())));
+    // …and so does `a` with the same board: no dialog, nothing stored.
+    let mut app = w.app_with(Some(board), None);
+    key(&mut app, 'a');
+    settle(&mut app);
+    assert!(
+        app.dialog.is_none(),
+        "the approve check refuses what the scan refused"
+    );
+    assert_eq!(w.rec("P-1").proposal.content_hash, "");
+    // Without the board neither refuses.
+    let mut plain = w.app();
+    checked(&mut plain);
+
+    // One definition, called by the scan and by the view.
+    let src = shipped_source();
+    let defs: Vec<&String> = src
+        .iter()
+        .filter(|(_, t)| t.contains("fn mon6_identifiers("))
+        .map(|(n, _)| n)
+        .collect();
+    assert_eq!(defs, ["orch/runtime/monitor.rs"]);
+    let runtime = file_of(&src, "orch/runtime/monitor.rs");
+    let body = &runtime[runtime.find("fn identifiers(&self)").unwrap()..];
+    let body = &body[..body.find("\n    }").unwrap()];
+    assert!(body.contains("mon6_identifiers("), "{body}");
+    let view = file_of(&src, "ai/monitor_tab.rs");
+    assert!(view.contains("mon6_identifiers("));
+    assert!(view.contains("o.monitor_identifiers()"));
+    assert!(
+        !view.contains("r.files"),
+        "no second copy of the identifier loop"
+    );
+}
+
+#[test]
+fn monitor_approve_quit_stops_the_check_and_joins_the_landing() {
+    // The plugin's check would run far longer than quitting may wait.
+    let w = world_with(false, Some("import time\ntime.sleep(60)\n"));
+    let mut app = w.app();
+    checked(&mut app);
+    let label = app.t("orch_monitor.btn_approve");
+    choose(&mut app, label);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !w.mrs().iter().any(|m| m.phase == MrPhase::Gates) {
+        assert!(Instant::now() < deadline, "no check started: {:?}", w.mrs());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let t0 = Instant::now();
+    crate::ai::shutdown(&mut app);
+    assert!(t0.elapsed() < QUIT_WAIT, "quit waited {:?}", t0.elapsed());
+    assert!(app.ai.mon_watch.job.is_none(), "the job thread was joined");
+    // The check's process group was killed: the landing failed its gate and pushed nothing,
+    // and the gate's checkout was removed.
+    assert_eq!(w.rec("P-1").state, ProposalState::GateFailed);
+    assert_eq!(w.on_origin(), D1_TEXT.trim_end());
+    let gates: Vec<String> = std::fs::read_dir(w.fx.state.join("team"))
+        .unwrap()
+        .filter_map(|e| e.ok()?.file_name().into_string().ok())
+        .filter(|n| n.starts_with(".vr-ide-gate-"))
+        .collect();
+    assert!(gates.is_empty(), "{gates:?}");
+}
+
+#[test]
+fn monitor_approve_a_code_proposal_offers_create_task_only_with_a_task_board() {
+    let w = world(false);
+    w.edit(|f| f.proposals[0].proposal.kind = ProposalKind::Code);
+    let mut app = w.app();
+    assert_eq!(hint(&app, false), app.t("orch_monitor.hint_code"));
+    app.ai.monitor.as_mut().unwrap().detail = true;
+    assert_eq!(hint(&app, true), app.t("orch_monitor.hint_detail_code"));
+    app.ai.monitor.as_mut().unwrap().detail = false;
+    // `a` is refused before any fetch or check.
+    app.notices.clear();
+    key(&mut app, 'a');
+    assert!(app.ai.mon_watch.busy().is_none() && app.dialog.is_none());
+    let dir = w.work.dir.display().to_string();
+    let expected = app.tf(
+        "orch_monitor.code_no_board",
+        &[("id", &"P-1"), ("dir", &dir)],
+    );
+    assert!(warned(&app, &expected), "{:?}", app.notices);
+    assert_eq!(
+        w.rec("P-1").proposal.content_hash,
+        "",
+        "nothing was checked"
+    );
+
+    // With a task board here the footer offers the task.
+    let team = w.root.join("board-team");
+    std::fs::create_dir_all(team.join(".ai-dev-team")).unwrap();
+    let lock = OrchestratorLock::try_acquire(&team).unwrap().unwrap();
+    let app = w.app_with(None, Some(("feature".into(), Arc::new(lock))));
+    assert_eq!(hint(&app, false), app.t("orch_monitor.hint_task"));
+}
+
+/// Every action of the view in `app` is refused with `why` and writes nothing.
+fn refused_everywhere(w: &World, app: &mut App, why: &str) {
+    assert!(!can_act(app));
+    assert_eq!(hint(app, false), app.t("orch_monitor.hint"));
+    let actions: [fn(&mut App); 5] = [
+        |a: &mut App| key(a, 'a'),
+        |a: &mut App| key(a, 'r'),
+        |a: &mut App| key(a, 'd'),
+        |a: &mut App| approve_confirmed(a, "P-1", "h", Destination::Repo, &BTreeMap::new()),
+        |a: &mut App| reject_confirmed(a, "P-1", "no"),
+    ];
+    for (i, act) in actions.iter().enumerate() {
+        app.notices.clear();
+        act(app);
+        assert!(warned(app, why), "action {i}: {:?}", app.notices);
+        assert!(app.dialog.is_none() && app.ai.mon_watch.busy().is_none());
+    }
+    assert_eq!(w.rec("P-1").state, ProposalState::Waiting);
+    assert!(w.mrs().is_empty());
+}
+
+fn runtime_paths(root: &Path, name: &str) -> Paths {
+    Paths {
+        run_dir: root.join(format!("{name}-run")),
+        log_dir: root.join(format!("{name}-logs")),
+        state_dir: root.join(format!("{name}-state")),
+    }
+}
+
+#[test]
+fn monitor_approve_a_viewer_window_and_a_window_on_another_folder_write_nothing() {
+    let w = world(false);
+    // A viewer: the fixture holds the repo's orchestrator lock, as another vr-ide would.
+    let mut app = w.fx.app();
+    app.orch = Runtime::for_test(runtime_paths(&w.root, "viewer"));
+    app.orch.step(false, Some(&w.fx.repo), Instant::now());
+    assert_eq!(app.orch.get().map(Orchestrator::role), Some(Role::Viewer));
+    show(&mut app);
+    select(&mut app, "P-1");
+    let why = app.t("orch_monitor.act_viewer");
+    refused_everywhere(&w, &mut app, why);
+    app.orch.stop();
+
+    // The team this vr-ide runs is on another folder than the view.
+    let other = w.root.join("other");
+    std::fs::create_dir_all(other.join(".ai-dev-team")).unwrap();
+    let mut app = w.fx.app();
+    app.orch = Runtime::for_test(runtime_paths(&w.root, "other"));
+    app.orch.step(false, Some(&other), Instant::now());
+    assert_eq!(
+        app.orch.get().map(Orchestrator::role),
+        Some(Role::Orchestrator)
+    );
+    show(&mut app);
+    select(&mut app, "P-1");
+    let why = app.t("orch_monitor.act_other");
+    refused_everywhere(&w, &mut app, why);
+    app.orch.stop();
 }

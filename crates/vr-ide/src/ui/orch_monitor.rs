@@ -710,6 +710,13 @@ fn draw_list(
     theme: &Theme,
 ) {
     let w = usize::from(area.width);
+    // The id column fits the longest id (entry numbers grow, OVR-10 and on), within bounds.
+    let id_w = items
+        .iter()
+        .map(|it| item_id(it).chars().count())
+        .max()
+        .unwrap_or(0)
+        .clamp(ID_MIN, ID_MAX);
     // A heading opens each section: findings, proposals, overrides (kept and left out).
     let section = |i: &Item<'_>| match i {
         Item::Finding(_) => 0,
@@ -762,13 +769,29 @@ fn draw_list(
             }
             Row::Item(i, it) => {
                 let on = *i == selected;
-                draw_item(buf, area, y, app, it, on, theme);
+                draw_item(buf, area, y, app, it, on, id_w, theme);
             }
         }
     }
 }
 
-/// One list row: a margin, the id, the state, then the kind and what it is about.
+/// Narrowest and widest id column of the list.
+const ID_MIN: usize = 5;
+const ID_MAX: usize = 16;
+
+/// A row's id as the list shows it.
+fn item_id(it: &Item<'_>) -> String {
+    match it {
+        Item::Finding(f) => sanitize(&f.finding.id),
+        Item::Proposal(p) => sanitize(&p.proposal.id),
+        Item::Override(e) => format!("OVR-{}", e.n),
+        Item::Dropped(_) => "—".to_string(),
+    }
+}
+
+/// One list row: a margin, the id (in a column `id_w` wide), the state, then the kind and
+/// what it is about.
+#[allow(clippy::too_many_arguments)]
 fn draw_item(
     buf: &mut Buffer,
     area: Rect,
@@ -776,6 +799,7 @@ fn draw_item(
     app: &App,
     it: &Item<'_>,
     on: bool,
+    id_w: usize,
     theme: &Theme,
 ) {
     let w = usize::from(area.width);
@@ -787,7 +811,7 @@ fn draw_item(
         Item::Finding(f) => {
             let s = monitor_tab::finding_state(f);
             (
-                sanitize(&f.finding.id),
+                item_id(it),
                 finding_state(app, s).to_string(),
                 finding_style(s, theme),
                 format!(
@@ -817,20 +841,20 @@ fn draw_item(
                 }
             }
             (
-                sanitize(&p.proposal.id),
+                item_id(it),
                 proposal_state(app, p.state).to_string(),
                 proposal_style(p.state, theme),
                 rest,
             )
         }
         Item::Override(e) => (
-            format!("OVR-{}", e.n),
+            item_id(it),
             app.t("orch_monitor.o_kept").to_string(),
             theme.ok,
             override_rest(e),
         ),
         Item::Dropped(d) => (
-            "—".to_string(),
+            item_id(it),
             app.t("orch_monitor.o_dropped").to_string(),
             theme.warning,
             format!(
@@ -840,7 +864,6 @@ fn draw_item(
             ),
         ),
     };
-    const ID_W: usize = 5;
     const STATE_W: usize = 13;
     let mut x = area.x + 1;
     let end = area.x + area.width;
@@ -855,7 +878,7 @@ fn draw_item(
     };
     cell(
         &id,
-        ID_W,
+        id_w,
         pick(theme.text.add_modifier(Modifier::BOLD)),
         &mut x,
     );

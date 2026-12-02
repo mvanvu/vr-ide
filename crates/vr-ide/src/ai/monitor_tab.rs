@@ -27,8 +27,11 @@
 //! - `x` removes an override entry (the next leader start no longer gets it).
 //!
 //! Git, the plugin's check and the push run on a thread of their own ([`Job`]); the UI tick takes
-//! its result ([`poll`]). Every decision (which base, which states may be approved, the MR
-//! number, the board of a code task) is made here in code, never asked of a model (USER-13).
+//! its result ([`poll`]) and quitting stops and joins it ([`shutdown`]). A D1 landing is refused
+//! while an earlier one is not settled: only the runtime's start reconcile settles landings.
+//! Every decision (which base, which states may be approved, the MR number, the board of a code
+//! task, the MON-6 identifiers, shared with the scan) is made here in code, never asked of a
+//! model (USER-13).
 //!
 //! The notice (AC-M8): [`poll`] reads the store at most once per [`POLL`] while the view is shown
 //! or a team runtime exists for the window, and says once per proposal id when a proposal that
@@ -39,8 +42,10 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind as MK};
@@ -54,8 +59,8 @@ use crate::orch::mon_model::{ProposalKind, ProposalRecord, ProposalState};
 use crate::orch::mon_override::{self, D2Apply, Dropped, Entry, Listing, OverrideError};
 use crate::orch::mon_store::{self, MonStoreError, MonitorFile, MonitorStore};
 use crate::orch::mon_validate::{self, ApprovalError, ProposalContext, SafetyLine, UserApproval};
-use crate::orch::runtime::Role;
-use crate::orch::store::{Access, BoardStore, OrchestratorLock};
+use crate::orch::runtime::{Orchestrator, Role};
+use crate::orch::store::{Access, OrchestratorLock};
 use crate::orch::worker::PinnedRun;
 use crate::ui::dialog::{ConfirmDialog, DialogWidget, PromptDialog};
 use crate::ui::safe_text::sanitize;
@@ -203,6 +208,9 @@ pub(crate) struct Hooks {
     pub work: WorkConfig,
     pub pin: Option<PinnedRun>,
     pub task_board: Option<(String, Arc<OrchestratorLock>)>,
+    /// The leader view's board the monitor's scan reads (its Files paths are MON-6
+    /// identifiers).
+    pub board: Option<crate::orch::board::Board>,
 }
 
 #[cfg(test)]
@@ -225,6 +233,12 @@ impl Watch {
     #[cfg(test)]
     pub(crate) fn set_file(&mut self, file: MonitorFile) {
         self.file = file;
+    }
+
+    /// The override entries a view shows without a state folder (render tests).
+    #[cfg(test)]
+    pub(crate) fn set_overrides(&mut self, overrides: Listing) {
+        self.overrides = overrides;
     }
 
     #[cfg(test)]
@@ -462,6 +476,24 @@ pub fn close(app: &mut App) {
     app.dirty = true;
 }
 
+/// Quit (COST-39): the window's job is told to stop (a running plugin check kills its process
+/// group and fails, so nothing is pushed) and its thread is joined within [`QUIT_WAIT`]. A job
+/// still in a git call then is left to end on its own; a landing it leaves `applying` is
+/// settled by the next start's reconcile.
+pub fn shutdown(app: &mut App) {
+    let Some(job) = app.ai.mon_watch.job.take() else {
+        return;
+    };
+    job.cancel.store(true, Ordering::SeqCst);
+    let ended = !matches!(
+        job.rx.recv_timeout(QUIT_WAIT),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    );
+    if ended {
+        let _ = job.thread.join();
+    }
+}
+
 /// Reads the store and says what is new: one notice per newly waiting proposal, and the store's
 /// own notices. True when the view's data changed.
 fn refresh(app: &mut App, repo: &Path) -> bool {
@@ -652,16 +684,20 @@ fn selected(app: &App) -> Sel {
 }
 
 /// The footer's keys for the selected row: the action keys only where they can act (the window
-/// holds the runtime's Owner store), else the reading keys.
+/// holds the runtime's Owner store), else the reading keys. A code proposal offers "create
+/// task" only where a task board exists for it.
 pub fn hint(app: &App, detail: bool) -> &'static str {
     let t = |k: &'static str| app.t(k);
     match selected(app) {
         Sel::Proposal { state, kind, .. } if OPEN.contains(&state) && can_act(app) => {
+            let board = kind == ProposalKind::Code && has_task_board(app);
             match (kind, detail) {
                 (ProposalKind::Text, false) => t("orch_monitor.hint_proposal"),
                 (ProposalKind::Text, true) => t("orch_monitor.hint_detail_proposal"),
-                (ProposalKind::Code, false) => t("orch_monitor.hint_task"),
-                (ProposalKind::Code, true) => t("orch_monitor.hint_detail_task"),
+                (ProposalKind::Code, false) if board => t("orch_monitor.hint_task"),
+                (ProposalKind::Code, true) if board => t("orch_monitor.hint_detail_task"),
+                (ProposalKind::Code, false) => t("orch_monitor.hint_code"),
+                (ProposalKind::Code, true) => t("orch_monitor.hint_detail_code"),
             }
         }
         Sel::Override(_) if detail => t("orch_monitor.hint_detail_override"),
@@ -687,6 +723,37 @@ pub fn can_act(app: &App) -> bool {
         })
 }
 
+/// The board a code proposal's task row goes on, decided by code: the feature and the lock of
+/// the team this vr-ide runs on the ai-dev-team work clone `work_dir`, when it does (plan-p4:
+/// else no task row here).
+fn task_board(
+    app: &App,
+    o: &Orchestrator,
+    work_dir: &Path,
+) -> Option<(String, Arc<OrchestratorLock>)> {
+    if !app.orch.orchestrates(work_dir) {
+        return None;
+    }
+    let lock = o.lock().cloned()?;
+    o.boards()
+        .iter()
+        .find(|b| b.board().is_some())
+        .map(|b| (b.feature().to_owned(), lock))
+}
+
+/// A code proposal of the shown view can become a task in this window.
+fn has_task_board(app: &App) -> bool {
+    #[cfg(test)]
+    if let Some(h) = &app.ai.mon_watch.hooks {
+        return h.task_board.is_some();
+    }
+    let Some(o) = app.orch.get() else {
+        return false;
+    };
+    let work = WorkConfig::new(&app.ai.mon_watch.state_dir(), &app.settings.team);
+    task_board(app, o, &work.dir).is_some()
+}
+
 // ---------------------------------------------------------------- the job
 
 /// What the running job does.
@@ -700,12 +767,20 @@ pub enum JobKind {
     Apply,
 }
 
-/// The one check or landing of a window, on a thread of its own.
+/// The one check or landing of a window, on a thread of its own. Its thread is joined at quit
+/// within [`QUIT_WAIT`] ([`shutdown`]).
 pub struct Job {
     proposal: String,
     kind: JobKind,
     rx: Receiver<Done>,
+    thread: JoinHandle<()>,
+    /// Set at quit: the plugin's check of a landing kills its process group and fails.
+    cancel: Arc<AtomicBool>,
 }
+
+/// How long quitting waits for the window's job. Git calls end within their own timeout; a
+/// landing still running then stays `applying` and the next start's reconcile settles it.
+pub const QUIT_WAIT: Duration = Duration::from_secs(5);
 
 impl fmt::Debug for Job {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -761,25 +836,6 @@ struct Act {
     task_board: Option<(String, Arc<OrchestratorLock>)>,
 }
 
-/// MON-6 identifiers of the watched run, chosen by code as the monitor runtime does: the repo
-/// folder name and the Files paths of the open boards.
-fn identifiers(repo: &Path, boards: &[BoardStore]) -> Vec<String> {
-    let mut ids: Vec<String> = Vec::new();
-    if let Some(name) = repo.file_name().and_then(|n| n.to_str()) {
-        ids.push(name.to_owned());
-    }
-    for b in boards.iter().filter_map(BoardStore::board) {
-        for r in &b.rows {
-            for f in &r.files {
-                if !f.is_empty() && !ids.contains(f) {
-                    ids.push(f.clone());
-                }
-            }
-        }
-    }
-    ids
-}
-
 /// The actions' inputs, or the notice that says why this window cannot act: no view, no team, a
 /// viewer, another folder, or the monitor not running yet (its store is published only after the
 /// start reconcile, so nothing approves before).
@@ -797,7 +853,7 @@ fn act(app: &App) -> Result<Act, String> {
             repo: tab.repo.clone(),
             work: h.work.clone(),
             pin: h.pin.clone(),
-            identifiers: identifiers(&tab.repo, &[]),
+            identifiers: crate::orch::runtime::mon6_identifiers(&tab.repo, h.board.as_ref()),
             lang,
             task_board: h.task_board.clone(),
         });
@@ -815,47 +871,43 @@ fn act(app: &App) -> Result<Act, String> {
         return Err(app.t("orch_monitor.act_starting").into());
     };
     let work = WorkConfig::new(&state, &app.settings.team);
-    let task_board = if app.orch.orchestrates(&work.dir) {
-        o.lock().cloned().and_then(|l| {
-            o.boards()
-                .iter()
-                .find(|b| b.board().is_some())
-                .map(|b| (b.feature().to_owned(), l))
-        })
-    } else {
-        None
-    };
+    let task_board = task_board(app, o, &work.dir);
     Ok(Act {
         store,
         state,
         repo: o.repo().to_path_buf(),
         pin: o.tools().and_then(|t| t.latest_pinned_run()),
-        identifiers: identifiers(o.repo(), o.boards()),
+        // The scan's own set (the leader view's board): what the scan accepted is judged alike.
+        identifiers: o.monitor_identifiers(),
         work,
         lang,
         task_board,
     })
 }
 
-/// Starts `work` as the window's job on `id`.
+/// Starts `work` as the window's job on `id`; `work` gets the job's cancel flag.
 fn spawn_job(
     app: &mut App,
     id: &str,
     kind: JobKind,
-    work: impl FnOnce() -> Done + Send + 'static,
+    work: impl FnOnce(Arc<AtomicBool>) -> Done + Send + 'static,
 ) -> bool {
     let (tx, rx) = mpsc::channel();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&cancel);
     let started = std::thread::Builder::new()
         .name("vr-monitor-approve".into())
         .spawn(move || {
-            let _ = tx.send(work());
+            let _ = tx.send(work(flag));
         });
     match started {
-        Ok(_) => {
+        Ok(thread) => {
             app.ai.mon_watch.job = Some(Job {
                 proposal: id.to_owned(),
                 kind,
                 rx,
+                thread,
+                cancel,
             });
             true
         }
@@ -992,7 +1044,8 @@ fn start_check(app: &mut App, id: &str, dest: Option<Destination>, kind: JobKind
         dest.or(stored).unwrap_or(Destination::Repo)
     };
     let job_id = id.to_owned();
-    if spawn_job(app, id, kind, move || Done::Checked(check(&act, &job_id, dest))) {
+    let work = move |_: Arc<AtomicBool>| Done::Checked(check(&act, &job_id, dest));
+    if spawn_job(app, id, kind, work) {
         let n = app.tf(
             "orch_monitor.checking",
             &[
@@ -1260,6 +1313,19 @@ pub fn approve_confirmed(
             .unwrap_or(0)
             .max(f.seq.mr)
             .saturating_add(1);
+        // One D1 landing at a time on the work clone, and none while an earlier one is not
+        // settled: only the next start's reconcile settles it (AC-M9), never a landing.
+        let unsettled = f.mrs.iter().find(|m| m.phase.in_progress()).map(|m| m.n);
+        let landing = f
+            .proposals
+            .iter()
+            .find(|p| {
+                p.proposal.id != id
+                    && p.state == ProposalState::Applying
+                    && p.proposal.kind == ProposalKind::Text
+                    && p.proposal.destination == Destination::Repo
+            })
+            .map(|p| p.proposal.id.clone());
         let Some(r) = f.proposals.iter_mut().find(|p| p.proposal.id == id) else {
             why = Some(i18n::tf(lang, "orch_monitor.gone", &[("id", &id)]));
             return;
@@ -1282,6 +1348,20 @@ pub fn approve_confirmed(
                 &[("id", &id), ("dir", &dir)],
             ));
             return;
+        }
+        if p.kind == ProposalKind::Text && destination == Destination::Repo {
+            if let Some(n) = unsettled {
+                why = Some(i18n::tf(
+                    lang,
+                    "orch_monitor.landing_unsettled",
+                    &[("id", &id), ("n", &n)],
+                ));
+                return;
+            }
+            if let Some(other) = &landing {
+                why = Some(i18n::tf(lang, "orch_monitor.busy", &[("id", other)]));
+                return;
+            }
         }
         approval = Some(UserApproval::from_confirm_dialog(p));
         r.state = ProposalState::Applying;
@@ -1306,8 +1386,8 @@ pub fn approve_confirmed(
     };
     let job_id = id.to_owned();
     let job_act = act.clone();
-    if !spawn_job(app, id, JobKind::Apply, move || {
-        Done::Applied(apply(&job_act, approval, &job_id, mr))
+    if !spawn_job(app, id, JobKind::Apply, move |cancel| {
+        Done::Applied(apply(&job_act, approval, &job_id, mr, cancel))
     }) {
         // The approval died with the closure; the proposal waits again.
         let _ = update(&act.store, |f| {
@@ -1338,7 +1418,13 @@ fn now_unix() -> i64 {
 /// The landing (job thread), by class and approved destination. The approval is checked again
 /// against the stored body and the current base by each path (`check_approval`), so nothing the
 /// store holds is trusted on its own (SEC-M4, SEC-M12).
-fn apply(act: &Act, approval: UserApproval, id: &str, mr: u32) -> Vec<Note> {
+fn apply(
+    act: &Act,
+    approval: UserApproval,
+    id: &str,
+    mr: u32,
+    cancel: Arc<AtomicBool>,
+) -> Vec<Note> {
     let lang = act.lang;
     let (stored, rules, findings) = {
         let g = lock(&act.store);
@@ -1404,7 +1490,9 @@ fn apply(act: &Act, approval: UserApproval, id: &str, mr: u32) -> Vec<Note> {
                 }
             }
         }
-        (ProposalKind::Text, Destination::Repo) => apply_d1(act, &approval, &stored, ctx, mr),
+        (ProposalKind::Text, Destination::Repo) => {
+            apply_d1(act, &approval, &stored, ctx, mr, cancel)
+        }
         (ProposalKind::Text, Destination::Override) => {
             let Some(pin) = &act.pin else {
                 back(ProposalState::Waiting);
@@ -1483,27 +1571,22 @@ fn apply(act: &Act, approval: UserApproval, id: &str, mr: u32) -> Vec<Note> {
     }
 }
 
-/// D1 (job thread): earlier landings left unsettled are settled first (`reconcile`, so an
-/// unsettled push does not hold this one on `work_ahead`), then MR-`mr` lands through
-/// `mon_apply::apply_d1`; each phase is stored before the next step.
+/// D1 (job thread): MR-`mr` lands through `mon_apply::apply_d1`; each phase is stored before
+/// the next step. Commits of earlier landings that ended without landing are dropped through
+/// `Landing::left`; nothing else is settled here (`reconcile` runs once, at the runtime's start:
+/// it fetches and removes `.vr-ide-gate-*` checkouts, which must not happen while another
+/// vr-ide's gate may use the shared scratch folder). `cancel` stops the plugin's check at quit.
 fn apply_d1(
     act: &Act,
     approval: &UserApproval,
     stored: &crate::orch::mon_model::Proposal,
     ctx: ProposalContext<'_>,
     mr: u32,
+    cancel: Arc<AtomicBool>,
 ) -> Vec<Note> {
     let lang = act.lang;
     let id = stored.id.as_str();
-    let mut out: Vec<Note> = crate::orch::runtime::reconcile_at_start(
-        &act.store,
-        Some(&act.work),
-        &act.state,
-        lang,
-    )
-    .into_iter()
-    .map(info)
-    .collect();
+    let mut out: Vec<Note> = Vec::new();
     let work = match mon_apply::open_work(&act.work) {
         Ok(w) => w,
         Err(kind) => {
@@ -1521,7 +1604,10 @@ fn apply_d1(
         }
     };
     let left = mon_apply::abandoned(lock(&act.store).data());
-    let gate = PluginCheck::default();
+    let gate = PluginCheck {
+        cancel: Some(cancel),
+        ..PluginCheck::default()
+    };
     let scratch = act.state.join(mon_override::TEAM_DIR);
     let landing = Landing {
         work: &work,
@@ -1556,7 +1642,7 @@ fn pick_proposal(app: &mut App) {
 
 /// `a`: checks the selected proposal on its destination's base; the confirm dialog follows.
 fn approve_key(app: &mut App) {
-    let Sel::Proposal { id, state, .. } = selected(app) else {
+    let Sel::Proposal { id, state, kind, .. } = selected(app) else {
         return pick_proposal(app);
     };
     if !OPEN.contains(&state) {
@@ -1570,7 +1656,25 @@ fn approve_key(app: &mut App) {
         let n = app.t("orch_monitor.away_refused");
         return app.warn(n);
     }
+    // A code proposal with no task board here is refused before any fetch or check.
+    if kind == ProposalKind::Code && can_act(app) && !has_task_board(app) {
+        let dir = sanitize(&work_dir(app).display().to_string());
+        let n = app.tf(
+            "orch_monitor.code_no_board",
+            &[("id", &sanitize(&id)), ("dir", &dir)],
+        );
+        return app.warn(n);
+    }
     start_check(app, &id, None, JobKind::Check);
+}
+
+/// The ai-dev-team work clone the actions use.
+fn work_dir(app: &App) -> PathBuf {
+    #[cfg(test)]
+    if let Some(h) = &app.ai.mon_watch.hooks {
+        return h.work.dir.clone();
+    }
+    WorkConfig::new(&app.ai.mon_watch.state_dir(), &app.settings.team).dir
 }
 
 /// `d` and `team.monitor_destination`: the selected text proposal checked on the other
