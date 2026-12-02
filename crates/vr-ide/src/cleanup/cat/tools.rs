@@ -659,6 +659,8 @@ impl Caches {
 /// A cache the scan sized.
 struct Measured {
     prog: PathBuf,
+    /// The newest change below the folder sized (None for cargo, which sizes itself).
+    newest: Option<i64>,
     /// The folder sized (none for cargo, which sizes itself).
     folder: Option<PathBuf>,
     bytes: u64,
@@ -671,10 +673,18 @@ struct Sized {
     dir: PathBuf,
     bytes: u64,
     partial: bool,
+    /// The newest change below the folder (None when the walk stopped early).
+    newest: Option<i64>,
 }
 
 fn unavailable(id: &str) -> impl Fn(String) -> Row + '_ {
     move |e| Row::Unavailable(format!("{id}: {e}"))
+}
+
+/// Seconds since a cache's newest change (the view's age column, D218); a time ahead of the
+/// clock reads as 0.
+fn age_of(newest: Option<i64>) -> Option<u64> {
+    newest.map(|n| u64::try_from(now_secs().saturating_sub(n)).unwrap_or(0))
 }
 
 /// The label of a tool row: the folder its command works on, and how its size reads.
@@ -718,6 +728,7 @@ impl Caches {
             dir: real,
             bytes: sum.bytes,
             partial: sum.partial,
+            newest: if sum.partial { None } else { sum.newest_change },
         }))
     }
 
@@ -740,6 +751,7 @@ impl Caches {
                 folder: None,
                 bytes,
                 partial: false,
+                newest: None,
             }));
         }
         let out = probe_for(cx, &argv, self.probe_limit, deadline).map_err(ProbeErr::row)?;
@@ -753,6 +765,7 @@ impl Caches {
                 folder: Some(s.dir),
                 bytes: s.bytes,
                 partial: s.partial,
+                newest: s.newest,
             }))
     }
 
@@ -776,6 +789,7 @@ impl Caches {
             count: 1,
             bytes: m.bytes,
             up_to: !t.whole,
+            age: age_of(m.newest),
             selected: blocked.is_none() && preselected(cx.ctx.settings.mode(t.id)),
             argv: if blocked.is_none() {
                 argv.unwrap_or_default()
@@ -811,6 +825,7 @@ impl Caches {
                     count: 1,
                     bytes: s.bytes,
                     up_to: false,
+                    age: age_of(s.newest),
                     argv: Vec::new(),
                     selected: false,
                     blocked: Some(GRADLE_INFO.into()),
@@ -1379,6 +1394,25 @@ exit 0
         assert!(rig.actions().is_empty());
         let log = rig.log_text();
         assert!(log.contains("npm_cache: scan: 1 item(s)"), "{log}");
+    }
+
+    /// D218 (the view's age column): a walked cache carries the age of its newest change (the
+    /// fixture wrote it just now); cargo's registry, sized by `cargo clean gc`, has none.
+    #[test]
+    fn walked_caches_carry_their_age_and_cargo_gc_has_none() {
+        let rig = Rig::new();
+        rig.fixtures();
+        let l = rig.scan();
+        for id in [
+            GO_CACHE, PIP_CACHE, NPM_CACHE, PNPM_STORE, YARN_CACHE, GRADLE,
+        ] {
+            let age = one(&l, id).age;
+            assert!(
+                age.is_some_and(|a| a < 3_600),
+                "{id}: written by the fixture just now, age {age:?}"
+            );
+        }
+        assert_eq!(one(&l, CARGO_REGISTRY).age, None);
     }
 
     #[test]

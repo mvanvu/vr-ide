@@ -2929,3 +2929,101 @@ fn the_narrowest_strip_is_28_wide_and_keeps_the_label_and_the_week() {
     }
     set_today(TEST_TODAY);
 }
+
+/// A welcome app whose Disk Cleanup scan has no category and no state folder, so a click on
+/// the button opens the view and starts nothing on this machine.
+fn cleanup_safe_welcome_app() -> App {
+    let mut app = welcome_app();
+    app.cleanup_ui.seams = Some(crate::commands::cleanup::Seams {
+        cats: Vec::new(),
+        env: crate::cleanup::cat::ToolEnv::from_vars([("PATH", "/nonexistent")]),
+        clock: std::sync::Arc::clone(&app.cleanup.clock),
+        probes: std::sync::Arc::clone(&app.cleanup.probes),
+        state: None,
+    });
+    app
+}
+
+/// BASE-23 (02_plan-cleanup.md §3): with LOCAL active, the two-column welcome shows the Disk
+/// Cleanup button on the row under the disk meter, and a click on it runs `cleanup.open` (the
+/// same command as the palette entry); the compact layout has no button.
+#[test]
+fn welcome_disk_cleanup_button_shows_beside_the_disk_and_a_click_opens_the_view() {
+    for (w, h) in [(120, 40), (80, 24)] {
+        let mut app = cleanup_safe_welcome_app();
+        let screen = lines(&mut app, w, h);
+        let dsk = screen
+            .iter()
+            .position(|l| l.contains("DSK"))
+            .unwrap_or_else(|| panic!("{w}x{h}: no DSK row"));
+        assert!(
+            screen[dsk + 1].contains(" Disk Cleanup "),
+            "{w}x{h}:\n{}",
+            screen.join("\n")
+        );
+        let hit = app
+            .welcome_hits
+            .iter()
+            .find(|(_, h)| *h == crate::ui::welcome::WelcomeHit::DiskCleanup)
+            .unwrap_or_else(|| panic!("no Disk Cleanup hit at {w}x{h}"))
+            .0;
+        assert_eq!(hit.y as usize, dsk + 1, "{w}x{h}");
+        click_at(&mut app, hit.x + 2, hit.y);
+        assert!(
+            app.cleanup_ui.view.is_some(),
+            "{w}x{h}: the click opened no view"
+        );
+        assert!(crate::commands::cleanup::shown(&app), "{w}x{h}");
+        assert!(
+            matches!(
+                app.cleanup_ui.view.as_ref().map(|v| &v.phase),
+                Some(crate::commands::cleanup::Phase::Failed(_))
+            ),
+            "{w}x{h}: without a state folder nothing runs"
+        );
+    }
+    let mut app = cleanup_safe_welcome_app();
+    let screen = lines(&mut app, 40, 12).join("\n");
+    assert!(!screen.contains("Disk Cleanup"), "40x12:\n{screen}");
+    assert!(
+        app.welcome_hits
+            .iter()
+            .all(|(_, h)| *h != crate::ui::welcome::WelcomeHit::DiskCleanup)
+    );
+    // Vietnamese face, same place.
+    let mut app = cleanup_safe_welcome_app();
+    app.settings.language = vr_config::UiLanguage::Vi;
+    let screen = lines(&mut app, 120, 40).join("\n");
+    assert!(
+        screen.contains(&format!(
+            " {} ",
+            crate::i18n::t(Lang::Vi, "cleanup.welcome_button")
+        )),
+        "{screen}"
+    );
+}
+
+/// LocalOnly (place_table.rs): with an SSH place active the welcome screen shows no Disk
+/// Cleanup button and has no hit for it, at every size.
+#[test]
+fn welcome_ssh_active_has_no_disk_cleanup_button() {
+    let mut app = cleanup_safe_welcome_app();
+    let ssh = app.places.test_add("bob@devbox");
+    app.places.last = ssh;
+    assert!(!app.active_place().is_local());
+    for (w, h) in [(120, 40), (80, 24), (40, 12)] {
+        let t = draw(&mut app, w, h);
+        let screen = format!("{}", t.backend());
+        assert!(!screen.contains("Disk Cleanup"), "{w}x{h}:\n{screen}");
+        assert!(
+            app.welcome_hits
+                .iter()
+                .all(|(_, h)| *h != crate::ui::welcome::WelcomeHit::DiskCleanup),
+            "{w}x{h}"
+        );
+        if (w, h) != (40, 12) {
+            insta::assert_snapshot!(format!("welcome_ssh_active_{w}x{h}"), t.backend());
+        }
+    }
+    assert!(app.cleanup_ui.view.is_none());
+}

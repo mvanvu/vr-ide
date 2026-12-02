@@ -10,7 +10,7 @@ expression: t.backend()
 "  shop  main · 1,284 files              │ RAM ████████░░░░░░ 9.4/15.5 GiB  61%  "
 "  web   feature/login · 312 files       │ SWP ██░░░░░░░░░░░░  0.3/2.0 GiB  15%  "
 "  docs  missing                         │ DSK ███░░░░░░░░ 120.0/465.8 GiB  26%  "
-"                                        │                       345.8 GiB free  "
+"                                        │  Disk Cleanup         345.8 GiB free  "
 "  START ──────────────────────────────  │ LOAD                  1.42 1.18 0.97  "
 "   + AI session   ctrl+f12              │ UP                             3d 4h  "
 "  ctrl+p  Go to file                    │                                       "

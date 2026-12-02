@@ -21,7 +21,7 @@ expression: t.backend()
 "  f12     AI panel                                        │ RAM ██████████████████████░░░░░░░░░░░░░░ 9.4/15.5 GiB  61%  "
 "  ctrl+q  Quit                                            │ SWP █████░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░  0.3/2.0 GiB  15%  "
 "                                                          │ DSK █████████░░░░░░░░░░░░░░░░░░░░░░░░ 120.0/465.8 GiB  26%  "
-"  RECENT ───────────────────────────────────────────────  │                                             345.8 GiB free  "
+"  RECENT ───────────────────────────────────────────────  │  Disk Cleanup                               345.8 GiB free  "
 "  shop/src/main.rs                                        │                                                             "
 "  shop/src/app.rs                                         │ LOAD 1.42 1.18 0.97                               UP 3d 4h  "
 "  shop/Cargo.toml                                         │                                                             "

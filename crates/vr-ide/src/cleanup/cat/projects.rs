@@ -588,6 +588,7 @@ fn item(
         count: 1,
         bytes: seen.bytes,
         up_to: false,
+        age: seen.age.map(|a| u64::try_from(a).unwrap_or(0)),
         argv: Vec::new(),
         selected: blocked.is_none() && preselected(cx.ctx.settings.mode(id)),
         blocked,
