@@ -116,6 +116,11 @@ pub struct Settings {
     /// A local claude session may read and edit every open local workspace root without a
     /// prompt and loses a root the moment it leaves the workspace (P4-6, D130–D132).
     pub ai_edit_all_workspaces: bool,
+    /// vr-ide turns away mode on by itself after `ai_auto_away_minutes` without input while an
+    /// AI session runs, and off again at the next input (AW-2, USER-19).
+    pub ai_auto_away: bool,
+    /// Minutes without input before auto away mode, 1..=1440.
+    pub ai_auto_away_minutes: u16,
     /// Font family of the window frontend; empty = the system monospace font. One line, at most
     /// 100 characters.
     pub font_family: String,
@@ -625,6 +630,9 @@ fn parse(table: toml::Table) -> Result<Settings, String> {
     }
     if s.ai_auto_clear_context_left > 50 {
         return Err("ai_auto_clear_context_left must be between 0 and 50".into());
+    }
+    if !(1..=1440).contains(&s.ai_auto_away_minutes) {
+        return Err("ai_auto_away_minutes must be between 1 and 1440".into());
     }
     let family = &s.font_family;
     if family.chars().count() > 100 || family.chars().any(char::is_control) {
