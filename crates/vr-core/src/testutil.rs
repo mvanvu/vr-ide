@@ -1018,7 +1018,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let own = dir.path().join("doc.txt");
             fs::write(&own, b"initial\n").unwrap();
-            let mut doc = Document::open(&own, u64::MAX).unwrap();
+            let mut doc = Document::open_path(&own, u64::MAX).unwrap();
             doc.buffer.insert_text("X");
             let p = match target {
                 Target::Own => own.clone(),
@@ -1038,8 +1038,8 @@ mod tests {
             }
             let result = match target {
                 Target::Own => doc.save(),
-                Target::Unprompted => doc.save_as(&p),
-                _ => doc.save_as_seen(&p, &seen),
+                Target::Unprompted => doc.save_as_path(&p),
+                _ => doc.save_as_seen_path(&p, &seen),
             };
             // Whatever did not fire must not reach the next run of this thread.
             crate::document::hook::fire(crate::document::hook::Stage::BeforeSwap);
@@ -1099,7 +1099,7 @@ mod tests {
                 let dir = tempfile::tempdir().unwrap();
                 let own = dir.path().join("doc.txt");
                 fs::write(&own, b"initial\n").unwrap();
-                let mut doc = Document::open(&own, u64::MAX).unwrap();
+                let mut doc = Document::open_path(&own, u64::MAX).unwrap();
                 doc.buffer.insert_text("X");
                 let ours = b"Xinitial\n".to_vec();
                 let (p, initial) = match target {
@@ -1125,8 +1125,8 @@ mod tests {
                 let (result, run) = timed(
                     || match target {
                         Target::Own => doc.save(),
-                        Target::Unprompted => doc.save_as(&p),
-                        _ => doc.save_as_seen(&p, &seen),
+                        Target::Unprompted => doc.save_as_path(&p),
+                        _ => doc.save_as_seen_path(&p, &seen),
                     },
                     |r| r.is_ok(),
                 );
@@ -1305,7 +1305,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("doc.txt");
         fs::write(&p, "initial\n").unwrap();
-        let mut doc = Document::open(&p, u64::MAX).unwrap();
+        let mut doc = Document::open_path(&p, u64::MAX).unwrap();
         doc.buffer.insert_text("X");
         let (_, run) = timed(|| doc.save(), |r| r.is_ok());
         assert!(run.ok);

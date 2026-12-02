@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
 use std::time::Duration;
 
-use vr_core::place::PlaceId;
+use vr_core::place::{At, LocalPath, PlaceId};
 use vr_core::{DiskVersion, Document};
 use vr_remote::fs::RemoteFs;
 
@@ -109,7 +109,7 @@ impl App {
         commands::palette::close(self);
         self.explorer.menu = None;
         let home = crate::session::home_dir().unwrap_or_else(|| PathBuf::from("/"));
-        let start = start_dir(&home, self.active_root().map(|r| r.path.as_path()));
+        let start = start_dir(&home, self.active_root().and_then(|r| r.local_path()));
         // Nothing in the AI accounts folder is listed, not even names (SEC-16).
         let state = self
             .ai
@@ -160,7 +160,11 @@ impl App {
             // The `/ws open` code path: the open-sessions and unsaved-files questions, the
             // recent list and the index start are all its own.
             PickFor::OpenWorkspace => {
-                if let Err(e) = self.open_folder_or_workspace(path) {
+                // The Open picker lists LOCAL's folders: its pick is a path of this disk.
+                let Some(file) = At::new(PlaceId::LOCAL, path).local() else {
+                    return;
+                };
+                if let Err(e) = self.open_folder_or_workspace(file) {
                     self.error(self.tf("ws.add_failed", &[("error", &e.message(self.lang()))]));
                 }
             }
@@ -285,7 +289,7 @@ impl App {
     /// question for a nested folder is open (D31).
     pub fn add_root_checked(&mut self, path: &Path) -> Option<Result<RootId, WorkspaceError>> {
         // LOCAL's folders (`App.workspace`); an SSH place's go through `add_server_root`.
-        let roots = self.workspace.named_paths();
+        let roots = self.workspace.local_named_paths();
         let target = path.to_path_buf();
         #[cfg(test)]
         let gate = self.ws_check_gate.take();
@@ -374,8 +378,10 @@ impl App {
         };
         let id = next.add_checked(canon).map_err(safe)?;
         let name = next.get(id).map(|r| r.name.clone()).unwrap_or_default();
-        let paths = next.paths();
-        let old = std::mem::replace(&mut s.ws, next).paths();
+        // place: own-place (the place's recent list, under its own target)
+        let paths = next.on(place);
+        // place: own-place (released on the place's own helper)
+        let old = std::mem::replace(&mut s.ws, next).on(place);
         // The place's folders go first in the recent remote list (never the local one,
         // AC-R20, SEC-R27), under the validated target only.
         let target = s.target.clone();
@@ -434,7 +440,7 @@ impl App {
             .workspace
             .overlapping(&new)
             .iter()
-            .map(|r| (r.name.clone(), r.path.clone()))
+            .filter_map(|r| Some((r.name.clone(), r.local_path()?.to_path_buf())))
             .collect();
         let shown = new.display();
         let message = match gone.as_slice() {
@@ -468,7 +474,8 @@ impl App {
         self.workspace
             .overlapping(new)
             .iter()
-            .map(|r| r.path.clone())
+            .filter_map(|r| r.local_path())
+            .map(Path::to_path_buf)
             .collect()
     }
 
@@ -702,8 +709,30 @@ impl App {
         if !self.place_allows(crate::place_table::RECENT_WORKSPACES) {
             return Ok(());
         }
+        self.open_workspace_read(file, roots)
+    }
+
+    /// The read of [`App::open_workspace_from`] past its command guard. `file` and `roots` are
+    /// paths of the active place: the file becomes a `LocalPath` here, so while an SSH place
+    /// is active it is `NotLocal` and nothing is read, whoever calls.
+    pub(crate) fn open_workspace_read(
+        &mut self,
+        file: Option<PathBuf>,
+        roots: Vec<PathBuf>,
+    ) -> Result<(), WorkspaceError> {
+        let place = self.active_place();
+        let not_local = |p: &Path| {
+            WorkspaceError::File(format!("{}: {}", p.display(), vr_core::DocError::NotLocal))
+        };
+        let file = match file {
+            Some(f) => Some(At::new(place, &f).local().ok_or_else(|| not_local(&f))?),
+            None => None,
+        };
+        if let Some(r) = roots.first().filter(|_| !place.is_local()) {
+            return Err(not_local(r));
+        }
         let what = match &file {
-            Some(f) => self.tf("ws.job_open_file", &[("path", &f.display())]),
+            Some(f) => self.tf("ws.job_open_file", &[("path", &f.as_path().display())]),
             None => self.t("ws.job_open").to_string(),
         };
         let Some(done) = self.run_ws_job(what, move || {
@@ -722,17 +751,19 @@ impl App {
 
     /// `/ws open <path>`: a folder becomes the only root, a `.vr-workspace` file opens its
     /// roots; anything else is refused. Checked off the UI thread like
-    /// [`App::open_workspace_from`].
-    pub fn open_folder_or_workspace(&mut self, path: PathBuf) -> Result<(), WorkspaceError> {
+    /// [`App::open_workspace_from`]. `file` is already a path of this disk: the caller decides
+    /// its place (`/ws open` by `slash::arg_place`, the Open picker lists LOCAL's folders), so
+    /// nothing here assumes one.
+    pub fn open_folder_or_workspace(&mut self, file: LocalPath) -> Result<(), WorkspaceError> {
         // LOCAL's folders only: an SSH place's Open goes through its own server picker
         // (`PickFor::OpenServerFolder`).
         // The picker does not list the accounts folder; typing its path must not open it (SEC-16).
-        if crate::commands::slash::in_accounts(self, &path) {
-            return Err(WorkspaceError::Private(path));
+        if crate::commands::slash::in_accounts(self, file.as_path()) {
+            return Err(WorkspaceError::Private(file.as_path().to_path_buf()));
         }
-        let what = self.tf("ws.job_open_file", &[("path", &path.display())]);
+        let what = self.tf("ws.job_open_file", &[("path", &file.as_path().display())]);
         let Some(done) = self.run_ws_job(what, move || {
-            JobDone::Open(Workspace::from_folder_or_file(&path))
+            JobDone::Open(Workspace::from_folder_or_file(&file))
         }) else {
             return Ok(());
         };
@@ -752,7 +783,7 @@ impl App {
         }
         // The same folders and no file to read again: switching would only close the tabs.
         // A workspace file is still reopened, which takes its current version for /ws save.
-        if ws.file().is_none() && ws.paths() == self.workspace.paths() {
+        if ws.file().is_none() && ws.local_paths() == self.workspace.local_paths() {
             let msg = self.tf("ws.already_open", &[("label", &ws.label())]);
             self.info(msg);
             return Ok(());
@@ -768,10 +799,13 @@ impl App {
             .workspace
             .roots()
             .iter()
-            .map(|r| RootInfo {
-                path: r.path.clone(),
-                branch: self.git.branch_of_root(&r.path),
-                missing: r.missing(),
+            .filter_map(|r| {
+                let path = r.local_path()?;
+                Some(RootInfo {
+                    path: path.to_path_buf(),
+                    branch: self.git.branch_of_root(path),
+                    missing: r.missing(),
+                })
             })
             .collect();
     }
@@ -953,16 +987,18 @@ impl App {
     }
 
     /// Writes the roots to the workspace file `path`. `seen`: the version of the file the
-    /// user agreed to replace (take it with `DiskVersion::of_path` when asking); `None`
+    /// user agreed to replace (take it with `DiskVersion::of_local` when asking); `None`
     /// creates the file and refuses an existing one. A file changed since `seen` is never
-    /// overwritten (vr-core's freshness-checked Save As does the write).
+    /// overwritten (vr-core's freshness-checked Save As does the write). `local`: the caller
+    /// made it for the place the path was given on (`/ws save`: the active place), so a
+    /// server's path never gets here.
     pub fn save_workspace(
         &mut self,
-        path: &Path,
+        local: &LocalPath,
         seen: Option<&DiskVersion>,
     ) -> Result<(), String> {
-        // LOCAL's folders to a file on this disk: the command guard refuses `/ws save` while an
-        // SSH place is active, and `App.workspace` never holds a server folder.
+        // LOCAL's folders (`App.workspace` never holds a server folder) to a file on this disk.
+        let path = local.as_path();
         let shown = path.display();
         if let Some(p) = self.workspace.non_utf8_root() {
             return Err(self.tf(
@@ -980,15 +1016,15 @@ impl App {
         let seen = match seen {
             Some(v) => v,
             None => {
-                // place: guarded (a local path: LOCAL's workspace file, see the top)
+                // place: local (a LocalPath: the workspace file on this disk)
                 if path.symlink_metadata().is_ok() {
                     return Err(format!(
                         "{shown} exists; /ws save does not replace another file"
                     ));
                 }
-                // place: guarded (a local path: LOCAL's workspace file, see the top)
+                // place: local (a LocalPath: the workspace file on this disk)
                 // An absent file is a version too: one created meanwhile is refused.
-                fresh = DiskVersion::of_path(path).map_err(|e| format!("{shown}: {e}"))?;
+                fresh = DiskVersion::of_local(local).map_err(|e| format!("{shown}: {e}"))?;
                 &fresh
             }
         };
@@ -997,21 +1033,21 @@ impl App {
         let base = path
             .parent()
             .filter(|d| !d.as_os_str().is_empty())
-            // place: guarded (a local path: LOCAL's workspace file, see the top)
+            // place: local (a LocalPath: the workspace file on this disk)
             .and_then(|d| d.canonicalize().ok())
             .zip(path.file_name())
             .map_or_else(|| path.to_path_buf(), |(d, n)| d.join(n));
         let mut doc = Document::untitled();
         doc.buffer.insert_text(&self.workspace.to_toml(&base));
-        // place: guarded (a local path: LOCAL's workspace file, see the top)
-        doc.save_as_seen(path, seen)
+        // place: local (a LocalPath: the workspace file on this disk)
+        doc.save_as_seen_local(local, seen)
             .map_err(|e| format!("{shown}: {e}"))?;
-        // place: guarded (a local path: LOCAL's workspace file, see the top)
+        // place: local (a LocalPath: the workspace file on this disk)
         let file = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-        // place: guarded (a local path: LOCAL's workspace file, see the top)
+        // place: local (a LocalPath: the workspace file on this disk)
         // What was just written is the version the next save onto this file may replace.
         // (A write landing between the save and this read would be taken as ours.)
-        let version = DiskVersion::of_path(path).ok();
+        let version = DiskVersion::of_local(local).ok();
         self.workspace.set_file_with_version(file, version);
         self.remember_workspace();
         self.dirty = true;
@@ -1076,7 +1112,7 @@ impl App {
         crate::git::roots_changed(self);
         self.root_files.clear();
         // Branches and missing marks of new roots come with the next monitor sample.
-        let paths = self.workspace.paths();
+        let paths = self.workspace.local_paths();
         self.root_info.retain(|i| paths.contains(&i.path));
         crate::ai::roots_changed(self);
         self.dirty = true;

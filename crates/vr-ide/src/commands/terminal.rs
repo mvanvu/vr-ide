@@ -688,7 +688,7 @@ pub(crate) fn line_place(app: &App) -> PlaceId {
 /// without one. Only folders of `place` itself: never a local root or another server's
 /// (SEC-S6), and nothing is looked up on the local disk (SEC-R8).
 fn server_tab_dir(app: &App, place: PlaceId) -> Option<At> {
-    server_root(app, place).map(|r| At::new(place, r.path.clone()))
+    server_root(app, place).map(crate::workspace::Root::at)
 }
 
 /// The root of SSH place `place` a program of it starts in ([`server_tab_dir`]; an AI session
@@ -704,7 +704,11 @@ pub(crate) fn server_root(app: &App, place: PlaceId) -> Option<&crate::workspace
         .and_then(|d| d.path.as_deref())
         .filter(|_| on_place);
     match app.places.ssh(place) {
-        Some(s) if !s.ws.is_empty() => s.ws.active_root_by(file, |r| s.missing.contains(&r.path)),
+        Some(s) if !s.ws.is_empty() => s.ws.active_root_by(file, |r| {
+            // place: own-place (matched against that same place's missing folders)
+            r.on(place)
+                .is_some_and(|p| s.missing.iter().any(|m| m == p))
+        }),
         _ => None,
     }
 }
@@ -2332,6 +2336,32 @@ pub fn quit_allowed_for(app: &mut App, action: DialogAction) -> bool {
     if std::mem::take(&mut app.terminal.quit_confirmed) {
         return true;
     }
+    let Some(message) = running_message(app) else {
+        return true;
+    };
+    let mut dialog = ConfirmDialog::new(
+        app.t("quit.title"),
+        message,
+        &[app.t("quit.anyway"), app.t("dialog.cancel")],
+    );
+    dialog.selected = 1;
+    app.open_dialog(DialogWidget::Confirm(dialog), action);
+    false
+}
+
+/// [`running_message`] unless the terminals were already agreed to (Quit anyway, one shot).
+pub fn unconfirmed_running_message(app: &App) -> Option<String> {
+    if app.terminal.quit_confirmed {
+        None
+    } else {
+        running_message(app)
+    }
+}
+
+/// What a quit would end: every place's terminals and the AI sessions, named by count, and a
+/// Disk Cleanup run (also while an SSH place hides its view); `None` when nothing runs.
+/// Shared by the terminals-only question and the one that also covers unsaved files (D199).
+pub fn running_message(app: &App) -> Option<String> {
     // Local tabs left from before the window turned remote are named as local terminals.
     let remote = (app.terminal.tabs.iter())
         .filter(|t| t.is_remote() && t.running())
@@ -2353,18 +2383,11 @@ pub fn quit_allowed_for(app: &mut App, action: DialogAction) -> bool {
         1 => parts.push(app.t("terminal.quit_ai_one").to_string()),
         n => parts.push(app.tf("terminal.quit_ai_many", &[("n", &n)])),
     }
-    if parts.is_empty() {
-        return true;
+    // Quit anyway stops it and waits for its results in the log (exit sequence).
+    if super::cleanup::running(app) {
+        parts.push(app.t("quit.cleanup_running").to_string());
     }
-    let message = parts.join(" ");
-    let mut dialog = ConfirmDialog::new(
-        app.t("quit.title"),
-        message,
-        &[app.t("quit.anyway"), app.t("dialog.cancel")],
-    );
-    dialog.selected = 1;
-    app.open_dialog(DialogWidget::Confirm(dialog), action);
-    false
+    (!parts.is_empty()).then(|| parts.join(" "))
 }
 
 /// Quit anyway was chosen: the next quit does not ask about the terminals
@@ -2373,8 +2396,8 @@ pub fn confirm_quit(app: &mut App) {
     app.terminal.quit_confirmed = true;
 }
 
-/// The answer to [`quit_allowed`]'s question: Quit anyway goes on with the quit (unsaved files
-/// still ask).
+/// The answer to [`quit_allowed`]'s terminals-only question: Quit anyway goes on with the quit.
+/// With unsaved files the terminals share the one `Quit` question (D199) and never reach here.
 pub fn answer_quit(app: &mut App, button: usize) {
     if button == 0 {
         app.terminal.quit_confirmed = true;

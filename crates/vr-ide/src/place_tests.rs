@@ -214,8 +214,10 @@ fn place_far_caller_guards_hold_in_a_remote_window() {
     // disk through the local Save As, whoever calls it (SEC-R8).
     let ssh = app.active_place();
     assert!(!ssh.is_local());
-    app.docs
-        .push(vr_core::Document::open(&root.join("a.txt"), u64::MAX).unwrap());
+    app.docs.push(
+        vr_core::Document::open_local(&crate::workspace::test_local(root.join("a.txt")), u64::MAX)
+            .unwrap(),
+    );
     app.views.push(crate::app::View {
         follow_cursor: true,
         place: ssh,
@@ -246,6 +248,45 @@ fn place_far_caller_guards_hold_in_a_remote_window() {
     app.run_command("team.board", crate::commands::CmdArgs::None);
     assert!(app.ai.board.is_none());
     assert!(notices(&app).contains(&refused("The team board")));
+}
+
+/// S13c (S13b review m1): `/ws save` and the read of a recent workspace make their
+/// `LocalPath` for the active place, so past the command guard an SSH place's path is
+/// `NotLocal`: nothing is written or read, the workspace and its file stay as they were.
+#[test]
+fn place_workspace_file_past_the_guard_is_not_local_on_an_ssh_place() {
+    use crate::workspace::{Workspace, WorkspaceError};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("p");
+    std::fs::create_dir_all(&root).unwrap();
+    let (mut app, _server) = remote_app(&root);
+    assert!(!app.active_place().is_local());
+    let not_local = vr_core::DocError::NotLocal.to_string();
+    let roots = app.workspace.paths();
+    let file = app.workspace.file().map(Path::to_path_buf);
+
+    let target = dir.path().join("team.vr-workspace");
+    let err = crate::commands::slash::ws_save(&mut app, target.to_str().unwrap()).unwrap_err();
+    assert!(err.contains(&not_local), "{err}");
+    assert!(!target.exists(), "nothing written");
+    assert_eq!(app.workspace.file().map(Path::to_path_buf), file);
+
+    // A real workspace file and folder of this disk: refused before the read.
+    let other = dir.path().join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::write(&target, Workspace::single(other.clone()).to_toml(&target)).unwrap();
+    for (f, r) in [
+        (Some(target.clone()), Vec::new()),
+        (None, vec![other.clone()]),
+    ] {
+        let err = app.open_workspace_read(f, r).unwrap_err();
+        assert!(
+            matches!(&err, WorkspaceError::File(m) if m.contains(&not_local)),
+            "{err:?}"
+        );
+        assert_eq!(app.workspace.paths(), roots, "nothing opened");
+        assert_eq!(app.workspace.file().map(Path::to_path_buf), file);
+    }
 }
 
 /// QC R28e: a picker that adds its pick says so on its button; one that opens keeps "Open".

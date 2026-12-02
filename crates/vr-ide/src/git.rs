@@ -345,6 +345,10 @@ pub struct GitState {
     server: Option<ServerGit>,
     /// The "git not found on the host" notice was given (once per place).
     no_git_noticed: bool,
+    /// Repos (by workdir) whose `.git` outside the place's folders was already named
+    /// (`git.parent_not_watched`): once per place and repo, carried to the place's git made
+    /// again on a reconnect ([`sync_places`]).
+    parent_noticed: HashSet<PathBuf>,
     /// Tests: the exec a remote window uses instead of `Remote::git_exec`.
     #[cfg(test)]
     pub(crate) test_exec: Option<ExecFactory>,
@@ -388,6 +392,7 @@ impl Default for GitState {
             warnings: Vec::new(),
             server: None,
             no_git_noticed: false,
+            parent_noticed: HashSet::new(),
             #[cfg(test)]
             test_exec: None,
         }
@@ -467,6 +472,15 @@ impl GitState {
     /// Blame column reads sent so far (tests check that edits do not ask again).
     pub fn file_blame_requests(&self) -> u64 {
         self.file_blame_sent
+    }
+
+    /// The `.git` paths the repos' watches hold (tests).
+    #[cfg(test)]
+    pub(crate) fn watched_git_paths(&self) -> Vec<PathBuf> {
+        self.repos
+            .iter()
+            .flat_map(|e| e.flat_watches.iter().chain(&e.tree_watches).cloned())
+            .collect()
     }
 
     /// The column holds an answer for `path` (tests).
@@ -695,6 +709,7 @@ fn sync_places(app: &mut App) {
                 }
                 if let Some(s) = app.places.ssh_mut(id) {
                     carry_test_exec(&s.git, &mut git);
+                    git.parent_noticed = std::mem::take(&mut s.git.parent_noticed);
                     s.git = git;
                 }
                 app.dirty = true;
@@ -702,6 +717,7 @@ fn sync_places(app: &mut App) {
             (true, None) => {
                 let mut git = GitState::default();
                 carry_test_exec(&s.git, &mut git);
+                git.parent_noticed = std::mem::take(&mut s.git.parent_noticed);
                 s.git = git;
                 app.dirty = true;
                 continue;
@@ -714,7 +730,8 @@ fn sync_places(app: &mut App) {
         if s.git.place != id {
             continue;
         }
-        let paths = s.ws.paths();
+        // place: own-place (the folders of the place's own git)
+        let paths = s.ws.on(id);
         if s.git.roots.iter().map(|r| &r.path).ne(paths.iter()) {
             with_git(app, id, |app, git| set_roots(app, git, paths));
         }
@@ -898,7 +915,7 @@ pub fn roots_changed(app: &mut App) {
     }
     // `App.workspace` holds the roots of `App.git`'s place (LOCAL's); an SSH place's git
     // follows the place's own folders ([`sync_places`]).
-    let paths = app.workspace.paths();
+    let paths = app.workspace.local_paths();
     let place = app.git.place;
     with_git(app, place, |app, git| set_roots(app, git, paths));
 }
@@ -908,6 +925,7 @@ fn set_roots(app: &mut App, git: &mut GitState, paths: Vec<PathBuf>) {
     if !git.started {
         return;
     }
+    let before: Vec<PathBuf> = git.roots.iter().map(|r| r.path.clone()).collect();
     let mut old = std::mem::take(&mut git.roots);
     for p in paths {
         if let Some(i) = old.iter().position(|r| r.path == p) {
@@ -925,6 +943,15 @@ fn set_roots(app: &mut App, git: &mut GitState, paths: Vec<PathBuf>) {
         unwatch_unborn(git, &r.path);
     }
     drop_unused_repos(git);
+    // A server place's watches can name only paths below its folders: a kept repo whose
+    // `.git` a new folder now holds is watched, one whose folder went is unwatched.
+    if git.server.is_some() && git.roots.iter().map(|r| &r.path).ne(before.iter()) {
+        let mut repos = std::mem::take(&mut git.repos);
+        for e in &mut repos {
+            watch_repo(git, e, Some(before.as_slice()));
+        }
+        git.repos = repos;
+    }
     app.dirty = true;
 }
 
@@ -1173,7 +1200,7 @@ fn add_repo(git: &mut GitState, repo: Repo) -> u64 {
         ahead: None,
         pending: HashMap::new(),
     };
-    watch_repo(git, &mut entry);
+    watch_repo(git, &mut entry, None);
     git.repos.push(entry);
     git.request(serial, Request::Head, Pending::Head);
     git.request(serial, Request::AheadBehind, Pending::AheadBehind);
@@ -1252,23 +1279,84 @@ fn unwatch_unborn(git: &mut GitState, root: &Path) {
     }
 }
 
-fn watch_repo(git: &mut GitState, e: &mut RepoEntry) {
+/// Whether `git`'s watch set can name `p`. An SSH place's watches name a path by the open
+/// folder it lies in (root id and relative path on the wire), so the `.git` of a repo above
+/// every folder of the place (a parent repo) cannot be watched there; LOCAL's watcher takes
+/// any path.
+fn watchable(git: &GitState, p: &Path) -> bool {
+    git.server.is_none() || git.roots.iter().any(|r| p.starts_with(&r.path))
+}
+
+/// Watches `e`'s git dirs (flat) and `refs` (tree) that `git`'s watch set can name. `before`:
+/// the place's folders before they changed (a kept repo looked at again): watches that left
+/// them are taken off and only paths a new folder brought in are asked; a path reachable
+/// before through a folder that is still open keeps its watch (or its failure, already
+/// named), one held through a folder that went is watched again through its new folder.
+fn watch_repo(git: &mut GitState, e: &mut RepoEntry, before: Option<&[PathBuf]>) {
+    // Reachable before only through a folder that is still open: a watch held through a
+    // folder that went is named by that folder on the helper, so it is taken off and asked
+    // again through the folder that holds it now.
+    let kept: Vec<PathBuf> = (before.unwrap_or_default().iter())
+        .filter(|b| git.roots.iter().any(|r| &r.path == *b))
+        .cloned()
+        .collect();
+    let was = |p: &Path| kept.iter().any(|r| p.starts_with(r));
+    let stale = |git: &GitState, p: &Path| !watchable(git, p) || (before.is_some() && !was(p));
+    let gone_flat: Vec<PathBuf> = (e.flat_watches.iter())
+        .filter(|d| stale(git, d))
+        .cloned()
+        .collect();
+    let gone_tree: Vec<PathBuf> = (e.tree_watches.iter())
+        .filter(|t| stale(git, t))
+        .cloned()
+        .collect();
+    if let Some(w) = &mut git.watcher {
+        for d in &gone_flat {
+            w.unwatch_dir(d);
+        }
+        for t in &gone_tree {
+            w.unwatch(t);
+        }
+    }
+    e.flat_watches.retain(|d| !gone_flat.contains(d));
+    e.tree_watches.retain(|t| !gone_tree.contains(t));
+    let dirs: Vec<PathBuf> = e
+        .git_dirs
+        .iter()
+        .filter(|d| watchable(git, d))
+        .cloned()
+        .collect();
+    let refs = Some(e.repo.common_dir().join("refs")).filter(|r| watchable(git, r));
+    // Once per place and repo: a reconnect or a folder change never repeats it.
+    if (dirs.len() < e.git_dirs.len() || refs.is_none())
+        && git.parent_noticed.insert(e.repo.workdir().to_path_buf())
+    {
+        // Known before asking: not a failure, so an info rather than a warning that stays.
+        let text = crate::i18n::t(git.lang, "git.parent_not_watched").to_string();
+        git.infos.push(text);
+    }
+    let dirs: Vec<PathBuf> = dirs.into_iter().filter(|d| !was(d)).collect();
+    let refs = refs.filter(|r| !was(r));
+    if dirs.is_empty() && refs.is_none() {
+        return;
+    }
     let Some(w) = git_watcher(git) else {
         return;
     };
     let mut failed = Vec::new();
-    for d in &e.git_dirs {
+    for d in &dirs {
         // place: guarded (`git_watcher` is this git's place's: a server place's PlaceWatch)
         match w.watch_dir(d) {
             Ok(()) => e.flat_watches.push(d.clone()),
             Err(err) => failed.push(err.to_string()),
         }
     }
-    let refs = e.repo.common_dir().join("refs");
-    // place: guarded (`git_watcher` is this git's place's: a server place's PlaceWatch)
-    match w.watch(&refs) {
-        Ok(()) => e.tree_watches.push(refs),
-        Err(err) => failed.push(err.to_string()),
+    if let Some(refs) = refs {
+        // place: guarded (`git_watcher` is this git's place's: a server place's PlaceWatch)
+        match w.watch(&refs) {
+            Ok(()) => e.tree_watches.push(refs),
+            Err(err) => failed.push(err.to_string()),
+        }
     }
     for f in failed {
         git.warnings.push(crate::i18n::tf(
@@ -1859,9 +1947,11 @@ fn cut(s: &str, max: usize) -> String {
 /// window's) active root, an SSH place's first folder.
 fn root_of(app: &App, place: PlaceId) -> Option<PathBuf> {
     if place == app.git.place {
-        return Some(app.active_root()?.path.clone());
+        return Some(app.active_root()?.local_path()?.to_path_buf());
     }
-    Some(app.places.ssh(place)?.ws.primary()?.path.clone())
+    let first = app.places.ssh(place)?.ws.primary()?;
+    // place: own-place (the folder of that place's own git)
+    Some(first.on(place)?.to_path_buf())
 }
 
 /// Gutter marks to draw for the file `at`, from its own place's git only (SEC-S2): the

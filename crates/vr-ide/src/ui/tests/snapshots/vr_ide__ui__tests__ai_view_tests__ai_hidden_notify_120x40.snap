@@ -1,5 +1,6 @@
 ---
 source: crates/vr-ide/src/ui/tests/ai_view_tests.rs
+assertion_line: 426
 expression: t.backend()
 ---
 " /home/user/DEV/vr-ide                                                                                                  "
@@ -18,7 +19,7 @@ expression: t.backend()
 "  CALENDAR                                Month 1 · 2025  │ RAM ░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░ —    —  "
 "  ▄█       Thứ Tư                     │ Ngày   Canh Ngọ   │ SWP ░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░ —    —  "
 "   █       Solar 01/01/2025           │ Tháng  Đinh Sửu   │ DSK ░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░ —    —  "
-"  ▄█▄      Lunar 2/12                 │ Năm    Giáp Thìn  │                                                             "
+"  ▄█▄      Lunar 2/12                 │ Năm    Giáp Thìn  │  Disk Cleanup                                               "
 "    Mo      Tu      We      Th      Fr      Sa      Su    │                                                             "
 "                     1       2       3       4       5    │ LOAD —                                                UP —  "
 "                     2       3       4       5       6    │                                                             "

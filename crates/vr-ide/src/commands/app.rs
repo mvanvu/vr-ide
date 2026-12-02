@@ -26,7 +26,13 @@ pub const COMMANDS: &[CommandSpec] = &[
 ];
 
 /// D116: closes this vr-ide and starts the installed one again on the same window state.
+/// Refused while a Disk Cleanup run removes files: a reload asks nothing, so it would stop
+/// the run unseen; Stop in the view, then reload.
 fn reload_ide(app: &mut App, _: CmdArgs) -> CmdResult {
+    if super::cleanup::running(app) {
+        app.warn(app.t("reload.cleanup_running"));
+        return Ok(());
+    }
     crate::reload::request(app);
     Ok(())
 }
@@ -39,36 +45,51 @@ fn quit(app: &mut App, _: CmdArgs) -> CmdResult {
     if !quit_unblocked(app) {
         return Ok(());
     }
-    // The terminals of every place (LOCAL's and each server's) are counted in this question.
-    if !super::terminal::quit_allowed(app) {
-        return Ok(());
-    }
     // Every place's unsaved files, each named in its own place: a server file by its target
     // and its path within that place's folders, never as a path of this machine.
     let unsaved: Vec<String> = (0..app.docs.len())
         .filter(|&i| app.docs[i].is_modified())
         .map(|i| crate::remote::lifecycle::doc_name(app, i, true))
         .collect();
-    if unsaved.is_empty() {
-        app.quit = true;
-        return Ok(());
+    // D199: running terminals and unsaved files are one question, never two in a row.
+    let running = if unsaved.is_empty() {
+        None
+    } else {
+        super::terminal::unconfirmed_running_message(app)
+    };
+    if running.is_none() {
+        // The terminals of every place (LOCAL's and each server's) are counted in this question.
+        if !super::terminal::quit_allowed(app) {
+            return Ok(());
+        }
+        if unsaved.is_empty() {
+            app.quit = true;
+            return Ok(());
+        }
     }
-    let message = app.tf(
+    let mut message = app.tf(
         "quit.unsaved",
         &[("n", &unsaved.len()), ("files", &unsaved.join(", "))],
     );
-    app.open_dialog(
-        DialogWidget::Confirm(ConfirmDialog::new(
-            app.t("quit.title"),
-            message,
-            &[
-                app.t("quit.save_all"),
-                app.t("dialog.discard"),
-                app.t("dialog.cancel"),
-            ],
-        )),
-        DialogAction::Quit,
+    // USER-13: a question that ends running work (terminals, AI sessions, a cleanup run)
+    // starts on Cancel, so one Enter never saves, quits and stops them.
+    let ends_work = running.is_some();
+    if let Some(running) = running {
+        message = format!("{running} {message}");
+    }
+    let mut dialog = ConfirmDialog::new(
+        app.t("quit.title"),
+        message,
+        &[
+            app.t("quit.save_all"),
+            app.t("dialog.discard"),
+            app.t("dialog.cancel"),
+        ],
     );
+    if ends_work {
+        dialog.selected = 2;
+    }
+    app.open_dialog(DialogWidget::Confirm(dialog), DialogAction::Quit);
     Ok(())
 }
 

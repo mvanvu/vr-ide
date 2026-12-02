@@ -10,7 +10,7 @@ expression: t.backend()
 "                                        │ RAM ████████░░░░░░ 9.4/15.5 GiB  61%  "
 "  START ──────────────────────────────  │ SWP ██░░░░░░░░░░░░  0.3/2.0 GiB  15%  "
 "   + AI session   ctrl+f12              │ DSK ███░░░░░░░░ 120.0/465.8 GiB  26%  "
-"  ctrl+p  Go to file                    │                       345.8 GiB free  "
+"  ctrl+p  Go to file                    │  Disk Cleanup         345.8 GiB free  "
 "  f1      Command palette               │ LOAD                  1.42 1.18 0.97  "
 "  ctrl+e  Explorer                      │ UP                             3d 4h  "
 "  ctrl+o  Open file                     │                                       "

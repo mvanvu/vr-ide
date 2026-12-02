@@ -1,5 +1,6 @@
 ---
 source: crates/vr-ide/src/ui/tests/orch_monitor_tests.rs
+assertion_line: 72
 expression: t.backend()
 ---
 " /home/user/DEV/vr-ide                                                  │ AI                                            "
@@ -10,7 +11,7 @@ expression: t.backend()
 "                                    │ RAM ░░░░░░░░░░░░░░░░░░░░░ —    —  │ F-2   done          run-fix · BASE-11 · stage…"
 "  START ──────────────────────────  │ SWP ░░░░░░░░░░░░░░░░░░░░░ —    —  │ F-3   declined      run-fix · BASE-11 · stage…"
 "   + AI session   ctrl+f12          │ DSK ░░░░░░░░░░░░░░░░░░░░░ —    —  │ F-4   for you       run-fix · BASE-11 · stage…"
-"  ctrl+p  Go to file                │                                   │ F-5                 rules · BASE-11 · staged …"
+"  ctrl+p  Go to file                │  Disk Cleanup                     │ F-5                 rules · BASE-11 · staged …"
 "  f1      Command palette           │ LOAD                           —  │ F-6   unacked!      run-fix · BASE-11 · stage…"
 "  ctrl+e  Explorer                  │ UP                             —  │ F-7                 note · BASE-11 · staged e…"
 "  ctrl+o  Open file                 │                                   │ Proposals (7)                                 "

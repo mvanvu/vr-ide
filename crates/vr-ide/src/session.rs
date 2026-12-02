@@ -737,7 +737,7 @@ fn restore_places(app: &mut App, entries: &[SshSection], recent: bool) {
 }
 
 fn restore_explorer(app: &mut App, expanded: &[PathBuf]) {
-    let roots = app.workspace.paths();
+    let roots = app.workspace.local_paths();
     let mut dirs: Vec<&PathBuf> = expanded
         .iter()
         .filter(|d| plain_absolute(d) && !roots.contains(d))
@@ -799,7 +799,7 @@ fn tab_file(app: &App, p: &Path) -> Option<PathBuf> {
     }
     let root = app.workspace.root_of(p)?;
     let canon = p.canonicalize().ok()?;
-    if !canon.starts_with(&root.path) {
+    if !root.local_path().is_some_and(|r| canon.starts_with(r)) {
         return None;
     }
     std::fs::metadata(&canon)
@@ -880,9 +880,13 @@ fn terminal_dir(app: &App, f: &Path) -> PathBuf {
     app.workspace
         .roots()
         .iter()
-        .map(|r| r.path.clone())
+        .filter_map(|r| r.local_path())
+        .map(Path::to_path_buf)
         .find(|p| p.is_dir())
-        .or_else(|| app.workspace.primary().map(|r| r.path.clone()))
+        .or_else(|| {
+            let first = app.workspace.primary()?.local_path()?;
+            Some(first.to_path_buf())
+        })
         .unwrap_or_else(|| app.work_dir())
 }
 
@@ -1258,7 +1262,7 @@ pub fn flush(app: &mut App) {
 pub fn snapshot(app: &App) -> Session {
     let roots = app
         .workspace
-        .paths()
+        .local_paths()
         .into_iter()
         .filter(|p| utf8(p))
         .take(MAX_ROOTS)
@@ -1357,7 +1361,7 @@ fn ssh_sections(app: &App) -> Vec<SshSection> {
         .all()
         .iter()
         .filter_map(|s| {
-            let mut folders = s.ws.paths();
+            let mut folders = s.ws.on(s.id());
             for m in &s.missing {
                 if !folders.contains(m) {
                     folders.push(m.clone());

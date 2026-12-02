@@ -21,7 +21,7 @@ expression: t.backend()
 "  CALENDAR                               Month 11 · 2026  │ RAM ██████████████████████░░░░░░░░░░░░░░ 9.4/15.5 GiB  61%  "
 "  ▀▀█ █▀█   Thứ Bảy                    │ Ngày   Bính Ngọ  │ SWP █████░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░  0.3/2.0 GiB  15%  "
 "  ▄▀▀ █▀█   Solar 28/11/2026           │ Tháng  Kỷ Hợi    │ DSK █████████░░░░░░░░░░░░░░░░░░░░░░░░ 120.0/465.8 GiB  26%  "
-"  ▀▀▀ ▀▀▀   Lunar 20/10                │ Năm    Bính Ngọ  │                                             345.8 GiB free  "
+"  ▀▀▀ ▀▀▀   Lunar 20/10                │ Năm    Bính Ngọ  │  Disk Cleanup                               345.8 GiB free  "
 "    Mo      Tu      We      Th      Fr      Sa      Su    │                                                             "
 "                                                     1    │ LOAD 1.42 1.18 0.97                               UP 3d 4h  "
 "                                                    23    │                                                             "

@@ -92,7 +92,7 @@ struct Server {
 
 /// A local window on `ws` (not started) and a connected helper with `ws`'s roots open.
 fn window(ws: Workspace) -> (App, Server) {
-    let (mut app, _) = test_app(&ws.primary().unwrap().path.clone());
+    let (mut app, _) = test_app(ws.primary().unwrap().local_path().unwrap());
     app.workspace = ws;
     app.roots_changed();
     app.git.debounce = Duration::ZERO;
@@ -407,6 +407,303 @@ fn remote_git_parent_repo_label_uses_the_server_home_not_the_local_one() {
     );
 }
 
+/// BUG-W1 (WALK1): LOCAL on a folder of a parent repo and, beside it, an SSH place on a server
+/// folder below its repo's top. The place's watches name a path by an open folder of the
+/// place, so the server repo's `.git` (above that folder) is not asked of them: no sticky
+/// "cannot watch … is not inside an open remote folder" warning, one info instead. LOCAL's own
+/// parent-repo `.git` is still watched by LOCAL's git.
+#[test]
+fn remote_git_parent_repo_above_the_server_folder_gives_no_watch_warning() {
+    let local = Fixture::new();
+    let pl = local.commit("lsub/l.txt", "local\n", "l1");
+    let local_root = local.dir.join("lsub");
+    let srv = Fixture::new();
+    srv.commit("ssub/s.txt", "one\n", "s1");
+    srv.git(&["checkout", "-q", "-b", "on-server"]);
+    let srv_root = srv.dir.join("ssub");
+    let (mut app, server) = window(Workspace::single(local_root.clone()));
+    app.git.options = local.options();
+    app.start_git();
+    app.open_path(&pl).unwrap();
+    let local_at = At::new(PlaceId::LOCAL, local_root);
+    wait(&mut app, "the local branch", |a| {
+        crate::git::branch_at(a, &local_at).as_deref() == Some("main")
+    });
+
+    let runs = Arc::new(AtomicUsize::new(0));
+    let id = add_place(
+        &mut app,
+        &server,
+        &srv_root,
+        true,
+        server_exec(&server, &runs),
+    );
+    // Waited for first: an info fades after a few seconds, the branch may take longer.
+    let info = app.t("git.parent_not_watched");
+    wait(&mut app, "the parent-repo info", |a| {
+        a.notices
+            .iter()
+            .any(|n| n.level == NoticeLevel::Info && n.text == info)
+    });
+    let srv_at = At::new(id, srv_root);
+    wait(&mut app, "the place's parent repo", |a| {
+        crate::git::branch_at(a, &srv_at).as_deref() == Some("on-server")
+    });
+    app.tick(Instant::now());
+    assert_eq!(app.active_place(), PlaceId::LOCAL, "LOCAL stays active");
+
+    let w = warnings(&app);
+    assert!(
+        !w.iter()
+            .any(|t| t.contains("cannot watch") || t.contains("open remote folder")),
+        "no watch warning for the place's parent repo: {w:?}"
+    );
+    assert!(
+        place_git(&app, id).watched_git_paths().is_empty(),
+        "nothing outside the place's folders was asked of its watches"
+    );
+    let watched = app.git.watched_git_paths();
+    for p in [local.dir.join(".git"), local.dir.join(".git/refs")] {
+        assert!(
+            watched.contains(&p),
+            "LOCAL's parent-repo watch is armed: {} in {watched:?}",
+            p.display()
+        );
+    }
+}
+
+/// C-2: a kept repo is looked at again when its place's folders change. A linked worktree on
+/// the server keeps its git dirs in the main repo's `.git`, outside the worktree's folder, so
+/// they are not watched at first. The main repo's folder added to the place brings them in
+/// reach: the worktree's repo watches them now. That folder removed again takes every watch
+/// through it off.
+#[test]
+fn remote_git_worktree_git_dirs_follow_the_places_folders() {
+    let local = Fixture::new();
+    local.commit("l.txt", "l\n", "l1");
+    let srv = Fixture::new();
+    srv.commit("s.txt", "one\n", "s1");
+    let wt = srv.base.join("wt");
+    srv.git(&["worktree", "add", "-b", "wtb", wt.to_str().unwrap()]);
+    let (mut app, server) = window(Workspace::single(local.dir.clone()));
+    app.git.options = local.options();
+    app.start_git();
+    let runs = Arc::new(AtomicUsize::new(0));
+    let (id, fs) = live_place(&mut app, &server, &wt, server_exec(&server, &runs));
+    let wt_at = At::new(id, wt.clone());
+    wait(&mut app, "the worktree's branch", |a| {
+        crate::git::branch_at(a, &wt_at).as_deref() == Some("wtb")
+    });
+    // Only the worktree's repo watches its own git dir (the main repo's watches `.git`).
+    let wt_git_dir = |a: &App| {
+        (place_git(a, id).watched_git_paths().iter()).any(|p| p.ends_with(".git/worktrees/wt"))
+    };
+    app.tick(Instant::now());
+    assert!(
+        !wt_git_dir(&app),
+        "the worktree's git dir is outside the place's folder"
+    );
+
+    // The main repo's folder joins the place, opened on the place's own helper file system as
+    // Add Folder does: a watch names its path by a folder open there.
+    fs.open_root(&srv.dir).expect("the helper opens the root");
+    (app.places.ssh_mut(id).unwrap().ws)
+        .add_checked(srv.dir.clone())
+        .unwrap();
+    wait_watched(&mut app, id, &fs, "the worktree's git dir watched", |a| {
+        wt_git_dir(a)
+    });
+    let watched = place_git(&app, id).watched_git_paths();
+    for p in [srv.dir.join(".git"), srv.dir.join(".git/refs")] {
+        assert!(watched.contains(&p), "{} in {watched:?}", p.display());
+    }
+
+    // And leaves it again.
+    {
+        let s = app.places.ssh_mut(id).unwrap();
+        let rid = s.ws.root_of(&srv.dir).unwrap().id;
+        s.ws.remove(rid).unwrap();
+    }
+    wait_watched(
+        &mut app,
+        id,
+        &fs,
+        "no watch through the removed folder",
+        |a| place_git(a, id).watched_git_paths().is_empty(),
+    );
+    let w = warnings(&app);
+    assert!(
+        !w.iter()
+            .any(|t| t.contains("cannot watch") || t.contains("open remote folder")),
+        "no watch warning: {w:?}"
+    );
+}
+
+/// C-2 (P5-U): a folder replaced by its parent. The place holds a linked worktree and the main
+/// repo's folder, so the worktree's repo watches its git dir inside the main repo's `.git`.
+/// The parent of the main repo's folder then replaces that folder (released on the helper):
+/// the git dir is reachable before and after, but the watch held through the released folder
+/// is taken off and asked again through the parent.
+#[test]
+fn remote_git_watch_held_through_a_replaced_folder_moves_to_its_parent() {
+    let local = Fixture::new();
+    local.commit("l.txt", "l\n", "l1");
+    let srv = Fixture::new();
+    srv.commit("s.txt", "one\n", "s1");
+    // The worktree lies outside the main repo's parent, so it stays a folder of its own.
+    let elsewhere = Fixture::bare_dir("x");
+    let wt = elsewhere.base.join("wt");
+    srv.git(&["worktree", "add", "-b", "wtb", wt.to_str().unwrap()]);
+    let wt_git_dir = srv.dir.join(".git/worktrees/wt");
+    let (mut app, server) = window(Workspace::single(local.dir.clone()));
+    app.git.options = local.options();
+    app.start_git();
+
+    // The place's own file system, so the test sees every path it names on the helper.
+    let id = app.places.reserve_id();
+    let fs = Arc::new(RemoteFs::new(server.remote.clone()));
+    let located: Arc<std::sync::Mutex<Vec<PathBuf>>> = Arc::default();
+    let seen = located.clone();
+    fs.set_locate_hook(move |p| seen.lock().unwrap().push(p.to_path_buf()));
+    fs.open_root(&wt).expect("the helper opens the worktree");
+    let place_fs = PlaceFs::remote(id, fs.clone()).expect("a server file system");
+    let info = server.remote.info().clone();
+    let state = SshState::Live(Box::new(Live {
+        remote: server.remote.clone(),
+        fs: place_fs,
+        server: None,
+        link: None,
+        life: None,
+    }));
+    let mut ws = SshWorkspace::new(id, "bob@devbox", info.host, info.install_id, state);
+    ws.ws.add_checked(wt.clone()).unwrap();
+    let runs = Arc::new(AtomicUsize::new(0));
+    ws.git.test_exec = Some(Arc::new(server_exec(&server, &runs)));
+    let id = app.places.insert(ws).expect("a reserved id");
+    let wt_at = At::new(id, wt.clone());
+    wait(&mut app, "the worktree's branch", |a| {
+        crate::git::branch_at(a, &wt_at).as_deref() == Some("wtb")
+    });
+
+    // The main repo's folder joins the place: the worktree's git dir is watched through it.
+    fs.open_root(&srv.dir)
+        .expect("the helper opens the main repo");
+    (app.places.ssh_mut(id).unwrap().ws)
+        .add_checked(srv.dir.clone())
+        .unwrap();
+    wait_watched(&mut app, id, &fs, "the worktree's git dir watched", |a| {
+        place_git(a, id).watched_git_paths().contains(&wt_git_dir)
+    });
+
+    // Its parent replaces it, and the main repo's folder is released on the helper.
+    fs.open_root(&srv.base)
+        .expect("the helper opens the parent");
+    located.lock().unwrap().clear();
+    (app.places.ssh_mut(id).unwrap().ws)
+        .replace_nested(srv.base.clone())
+        .unwrap();
+    fs.close_root(&srv.dir);
+    wait_watched(
+        &mut app,
+        id,
+        &fs,
+        "the git dir asked again through the parent",
+        |a| {
+            located.lock().unwrap().contains(&wt_git_dir)
+                && place_git(a, id).watched_git_paths().contains(&wt_git_dir)
+        },
+    );
+    let roots: Vec<PathBuf> = fs.roots().into_iter().map(|r| r.path).collect();
+    assert!(
+        !roots.contains(&srv.dir),
+        "the replaced folder is released: {roots:?}"
+    );
+    let watched = place_git(&app, id).watched_git_paths();
+    assert_eq!(
+        watched.iter().filter(|p| **p == wt_git_dir).count(),
+        1,
+        "held once: {watched:?}"
+    );
+    let w = warnings(&app);
+    assert!(
+        !w.iter()
+            .any(|t| t.contains("cannot watch") || t.contains("open remote folder")),
+        "no watch warning: {w:?}"
+    );
+}
+
+/// C-3: the parent-repo info is given once per place and repo: a reconnect (a new link, the
+/// place's git made again from nothing) does not give it again.
+#[test]
+fn remote_git_parent_repo_info_is_not_repeated_on_a_reconnect() {
+    let local = Fixture::new();
+    local.commit("l.txt", "l\n", "l1");
+    let srv = Fixture::new();
+    srv.commit("ssub/s.txt", "one\n", "s1");
+    srv.git(&["checkout", "-q", "-b", "on-server"]);
+    let srv_root = srv.dir.join("ssub");
+    let (mut app, server) = window(Workspace::single(local.dir.clone()));
+    app.git.options = local.options();
+    app.start_git();
+    let runs = Arc::new(AtomicUsize::new(0));
+    let id = add_place(
+        &mut app,
+        &server,
+        &srv_root,
+        true,
+        server_exec(&server, &runs),
+    );
+    let info = app.t("git.parent_not_watched").to_string();
+    let infos = |a: &App| {
+        (a.notices.iter())
+            .filter(|n| n.level == NoticeLevel::Info && n.text == info)
+            .count()
+    };
+    wait(&mut app, "the parent-repo info", |a| infos(a) == 1);
+    let srv_at = At::new(id, srv_root.clone());
+    wait(&mut app, "the place's parent repo", |a| {
+        crate::git::branch_at(a, &srv_at).as_deref() == Some("on-server")
+    });
+
+    // A new link to the same folder: the place's git is made again.
+    let install = tempfile::tempdir().unwrap();
+    let (remote, _handle) = vr_remote::testkit::remote(install.path());
+    let fs = RemoteFs::new(remote.clone());
+    fs.open_root(&srv_root)
+        .expect("the new helper opens the root");
+    let fs = PlaceFs::remote(id, Arc::new(fs)).expect("a server file system");
+    let runs2 = Arc::new(AtomicUsize::new(0));
+    app.notices.clear();
+    {
+        let s = app.places.ssh_mut(id).expect("the place");
+        s.state = SshState::Live(Box::new(Live {
+            remote: remote.clone(),
+            fs,
+            server: None,
+            link: None,
+            life: None,
+        }));
+        let r2 = runs2.clone();
+        s.git.test_exec = Some(Arc::new(move || -> Arc<dyn GitExec> {
+            Arc::new(Spy {
+                inner: remote.git_exec(),
+                runs: r2.clone(),
+            })
+        }));
+    }
+    wait(&mut app, "the repo through the new link", |a| {
+        runs2.load(Ordering::SeqCst) > 0
+            && crate::git::branch_at(a, &srv_at).as_deref() == Some("on-server")
+    });
+    app.tick(Instant::now());
+    assert_eq!(infos(&app), 0, "the info is not given again: {:?}", {
+        app.notices
+            .iter()
+            .map(|n| n.text.clone())
+            .collect::<Vec<_>>()
+    });
+}
+
 /// A helper that reports no git in its handshake gives the notice once, with no discovery
 /// that failed to find git behind it.
 #[test]
@@ -513,26 +810,77 @@ fn add_place(
     live: bool,
     exec: impl Fn() -> Arc<dyn GitExec> + Send + Sync + 'static,
 ) -> PlaceId {
+    if live {
+        return live_place(app, server, root, exec).0;
+    }
     let id = app.places.reserve_id();
     let info = server.remote.info().clone();
-    let state = if live {
-        let fs = RemoteFs::new(server.remote.clone());
-        fs.open_root(root).expect("the helper opens the root");
-        let fs = PlaceFs::remote(id, Arc::new(fs)).expect("a server file system");
-        SshState::Live(Box::new(Live {
-            remote: server.remote.clone(),
-            fs,
-            server: None,
-            link: None,
-            life: None,
-        }))
-    } else {
-        SshState::Disconnected { gave_up: false }
-    };
+    let state = SshState::Disconnected { gave_up: false };
     let mut ws = SshWorkspace::new(id, "bob@devbox", info.host, info.install_id, state);
     ws.ws.add_checked(root.to_path_buf()).unwrap();
     ws.git.test_exec = Some(Arc::new(exec));
     app.places.insert(ws).expect("a reserved id")
+}
+
+/// A live [`add_place`] and the helper file system its place watches and reads through: a
+/// folder the test adds to the place is opened there first, as Add Folder does.
+fn live_place(
+    app: &mut App,
+    server: &Server,
+    root: &Path,
+    exec: impl Fn() -> Arc<dyn GitExec> + Send + Sync + 'static,
+) -> (PlaceId, Arc<RemoteFs>) {
+    let id = app.places.reserve_id();
+    let info = server.remote.info().clone();
+    let remote_fs = Arc::new(RemoteFs::new(server.remote.clone()));
+    remote_fs
+        .open_root(root)
+        .expect("the helper opens the root");
+    let fs = PlaceFs::remote(id, remote_fs.clone()).expect("a server file system");
+    let state = SshState::Live(Box::new(Live {
+        remote: server.remote.clone(),
+        fs,
+        server: None,
+        link: None,
+        life: None,
+    }));
+    let mut ws = SshWorkspace::new(id, "bob@devbox", info.host, info.install_id, state);
+    ws.ws.add_checked(root.to_path_buf()).unwrap();
+    ws.git.test_exec = Some(Arc::new(exec));
+    let id = app.places.insert(ws).expect("a reserved id");
+    (id, remote_fs)
+}
+
+/// [`wait`] for a condition on place `id`'s git watches; a timeout names what the place's git
+/// watches, the place's open folders, the folders open on its helper file system `fs` and the
+/// warnings given, so the reason shows in the failure itself.
+fn wait_watched(
+    app: &mut App,
+    id: PlaceId,
+    fs: &RemoteFs,
+    what: &str,
+    mut cond: impl FnMut(&App) -> bool,
+) {
+    let end = Instant::now() + Duration::from_secs(15);
+    loop {
+        app.tick(Instant::now());
+        if cond(app) {
+            return;
+        }
+        if Instant::now() >= end {
+            let watched = place_git(app, id).watched_git_paths();
+            let folders = (app.places.ssh(id))
+                .map(|s| s.ws.on(id))
+                .unwrap_or_default();
+            let helper: Vec<PathBuf> = fs.roots().into_iter().map(|r| r.path).collect();
+            panic!(
+                "timed out waiting for {what}: watched {watched:?}, the place's folders \
+                 {folders:?}, open on the helper {helper:?}, warnings {:?}",
+                warnings(app)
+            );
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// Opens the server file `path` of place `id` through the place's own file system in a new,

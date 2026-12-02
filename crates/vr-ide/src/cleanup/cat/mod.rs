@@ -108,6 +108,10 @@ pub struct Item {
     pub bytes: u64,
     /// `bytes` is an estimate ("up to").
     pub up_to: bool,
+    /// Seconds since it was last used or made, when the category knows it (the view's age
+    /// column, D218): docker's CreatedAt, a project's newest change, a walked cache's newest
+    /// change. None when nothing reliable says.
+    pub age: Option<u64>,
     /// The exact command that removes it; empty when it is blocked.
     pub argv: Vec<OsString>,
     /// Checked when the view opens.

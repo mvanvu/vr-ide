@@ -860,6 +860,16 @@ struct PlaceView {
     missing: Vec<PathBuf>,
 }
 
+/// The folders of `ws` with their names when it is `place`'s workspace (an SSH section's),
+/// none for another place.
+fn named_roots(ws: &crate::workspace::Workspace, place: PlaceId) -> Vec<(PathBuf, String)> {
+    ws.roots()
+        .iter()
+        // place: own-place (the section lists them through the place's own file system)
+        .filter_map(|r| Some((r.on(place)?.to_path_buf(), r.name.clone())))
+        .collect()
+}
+
 /// One section per SSH place of the window other than the window's own (plan ssh-ws §1/§2),
 /// decided from `App.places` by code: a place added gets its section, a removed one loses
 /// it; a place that went offline drops its listings (its folders stay as names), one that is
@@ -885,7 +895,7 @@ pub fn sync_places(app: &mut App) {
             title: section_title(&s.target),
             fs: up.map(|l| l.fs.clone()),
             remote: up.map(|l| l.remote.clone()),
-            roots: s.ws.named_paths(),
+            roots: named_roots(&s.ws, s.id()),
             missing: s.missing.clone(),
         })
         .collect();
@@ -1148,7 +1158,7 @@ pub fn sync_roots(app: &mut App) {
         .workspace
         .roots()
         .iter()
-        .map(|r| (r.path.clone(), r.name.clone()))
+        .filter_map(|r| Some((r.local_path()?.to_path_buf(), r.name.clone())))
         .collect();
     let added = app.explorer.set_roots(&roots);
     if app.explorer.loaded {
@@ -2093,13 +2103,15 @@ fn new_file(app: &mut App, _: CmdArgs) -> CmdResult {
                 (place, target_dir(app))
             } else {
                 let place = app.active_place();
-                let root = crate::place_jobs::workspace_of(app, place)
-                    .and_then(|ws| ws.roots().first().map(|r| r.path.clone()));
                 let root = if place.is_local() {
-                    app.active_root().map(|r| r.path.clone())
+                    app.active_root().and_then(|r| r.local_path())
                 } else {
-                    root
+                    crate::place_jobs::workspace_of(app, place)
+                        .and_then(|ws| ws.roots().first())
+                        // place: own-place (the new file goes on that same place)
+                        .and_then(|r| r.on(place))
                 };
+                let root = root.map(Path::to_path_buf);
                 (
                     place,
                     root.unwrap_or_else(|| app.explorer.root().to_path_buf()),

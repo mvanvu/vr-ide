@@ -32,7 +32,6 @@ use vr_remote::ssh::scripts::InstallDir;
 
 use crate::commands::terminal::{self, TermTab};
 use crate::folder_picker::{FolderPicker, PickFor, ReadResult, Reader};
-use crate::workspace::Workspace;
 
 /// What the remote side of the UI shows besides the workspace (progress popup, link state),
 /// kept on `App::remote_ui`.
@@ -484,7 +483,8 @@ pub(crate) fn reconnect(app: &mut App, id: crate::places::PlaceId) -> bool {
     let Some(s) = app.places.ssh(id) else {
         return false;
     };
-    let mut folders = s.ws.paths();
+    // place: own-place (the folders the place reconnects to on its server)
+    let mut folders = s.ws.on(id);
     for m in &s.missing {
         if !folders.contains(m) {
             folders.push(m.clone());
@@ -855,7 +855,7 @@ fn poll_handover(app: &mut App) {
             });
             match opened {
                 Ok(o) => {
-                    let folders = workspace_of(o.folders).map(|ws| ws.paths());
+                    let folders = distinct_folders(o.folders);
                     let missing = o.missing.into_iter().map(|(p, _)| p).collect();
                     match (refill, folders) {
                         (Some(id), folders) => {
@@ -878,15 +878,20 @@ fn poll_handover(app: &mut App) {
     }
 }
 
-/// The opened folders as a workspace, without the file system (they are server paths); a
-/// folder nested in an earlier one is left out.
-fn workspace_of(paths: Vec<PathBuf>) -> Option<Workspace> {
-    let mut it = paths.into_iter();
-    let mut ws = Workspace::single(it.next()?);
-    for p in it {
-        let _ = ws.add_checked(p);
+/// The opened folders without the file system (they are server paths, compared as stored like
+/// `Workspace::add_checked`): a folder that repeats, sits in or holds an earlier one is left
+/// out by the workspace's own nesting rule (`workspace::check_against`). `None` without a
+/// folder. Never a `Workspace`: that would be LOCAL's, and its folders would come out as
+/// paths of this disk.
+fn distinct_folders(paths: Vec<PathBuf>) -> Option<Vec<PathBuf>> {
+    let mut kept: Vec<PathBuf> = Vec::new();
+    for p in paths {
+        let earlier = kept.iter().map(|k| (k.clone(), ""));
+        if crate::workspace::check_against(&p, earlier).is_ok() {
+            kept.push(p);
+        }
     }
-    Some(ws)
+    (!kept.is_empty()).then_some(kept)
 }
 
 /// Ends a handover that did not reach the window: the master closes (on a worker), the login
@@ -1214,5 +1219,34 @@ pub fn shutdown(app: &mut App) {
     }
     for link in links {
         close_now(&backend, link);
+    }
+}
+
+#[cfg(test)]
+mod distinct_folders_tests {
+    use super::*;
+
+    /// S13c: the opened server folders are deduplicated as stored, like `add_checked`: a
+    /// repeat, a folder inside and a folder holding an earlier one are left out.
+    #[test]
+    fn distinct_folders_keeps_the_first_of_overlapping_server_folders() {
+        let p = |s: &str| PathBuf::from(s);
+        let got = distinct_folders(vec![
+            p("/home/bob/proj"),
+            p("/home/bob/proj/src"),
+            p("/home/bob/web"),
+            p("/home/bob/proj"),
+            p("/home/bob"),
+            p("/home/bob/projects"),
+        ]);
+        assert_eq!(
+            got,
+            Some(vec![
+                p("/home/bob/proj"),
+                p("/home/bob/web"),
+                p("/home/bob/projects")
+            ])
+        );
+        assert_eq!(distinct_folders(Vec::new()), None);
     }
 }

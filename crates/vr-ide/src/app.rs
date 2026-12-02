@@ -292,6 +292,8 @@ pub struct App {
     pub orch: crate::orch::runtime::Runtime,
     /// Disk cleanup engine (02_plan-cleanup.md): the team janitor and the registry entry.
     pub cleanup: crate::cleanup::Cleanup,
+    /// The Disk Cleanup view (DC6) and its once-per-session low space notice.
+    pub cleanup_ui: commands::cleanup::CleanupUi,
 }
 
 /// What the welcome screen shows of one root besides its name.
@@ -322,13 +324,14 @@ impl App {
         // Without a folder the tree has no root: `set_roots` below leaves the explorer empty.
         let first = workspace
             .primary()
-            .map(|r| r.path.clone())
+            .and_then(|r| r.local_path())
+            .map(Path::to_path_buf)
             .unwrap_or_default();
         let mut explorer = Explorer::new(&first, settings.show_hidden, settings.show_ignored);
         let roots: Vec<(PathBuf, String)> = workspace
             .roots()
             .iter()
-            .map(|r| (r.path.clone(), r.name.clone()))
+            .filter_map(|r| Some((r.local_path()?.to_path_buf(), r.name.clone())))
             .collect();
         explorer.set_roots(&roots);
         let mut terminal = commands::terminal::TerminalPanel::new(
@@ -410,6 +413,7 @@ impl App {
             remote_ui: Default::default(),
             orch: Default::default(),
             cleanup: Default::default(),
+            cleanup_ui: Default::default(),
         }
     }
 
@@ -506,7 +510,7 @@ impl App {
     /// The first root: the explorer's tree (one root: the project root); `None` without a
     /// folder.
     pub fn root(&self) -> Option<&Path> {
-        self.workspace.primary().map(|r| r.path.as_path())
+        self.workspace.primary().and_then(|r| r.local_path())
     }
 
     /// The root of the active file, else the first root (spec W): where a new terminal
@@ -529,7 +533,8 @@ impl App {
     /// relative path): the active root, else the home folder, else `/` (AC-3).
     pub fn work_dir(&self) -> PathBuf {
         self.active_root()
-            .map(|r| r.path.clone())
+            .and_then(|r| r.local_path())
+            .map(Path::to_path_buf)
             .or_else(crate::session::home_dir)
             .unwrap_or_else(|| PathBuf::from("/"))
     }
@@ -743,7 +748,7 @@ impl App {
             .filter(|r| r.missing)
             .map(|r| &r.path)
             .collect();
-        let roots = self.workspace.paths();
+        let roots = self.workspace.local_paths();
         let shown = |p: &PathBuf| roots.contains(p) || ex.expanded.contains(p);
         let gone: Vec<PathBuf> = ex.watched.iter().filter(|p| !shown(p)).cloned().collect();
         let mut new: Vec<PathBuf> = ex
@@ -1384,7 +1389,7 @@ impl App {
         // No folder open (empty workspace): the home folder's filesystem.
         // Only while the welcome is drawn: nothing reads the figure otherwise.
         if welcome_drawn {
-            let root = self.active_root().map(|r| r.path.as_path());
+            let root = self.active_root().and_then(|r| r.local_path());
             if let Some(dir) = root
                 && self.monitor.disk_path() != dir
             {
@@ -1400,13 +1405,16 @@ impl App {
         if self.monitor.tick(now, welcome_drawn) {
             let branch = self
                 .active_root()
-                .and_then(|r| self.git.branch_of_root(&r.path));
+                .and_then(|r| self.git.branch_of_root(r.local_path()?));
             self.monitor.branch = branch;
             if self.workspace.is_multi() {
                 self.refresh_root_info();
             }
             self.dirty = true;
         }
+        // Disk Cleanup: the view's pass results and the low free space notice (after the
+        // monitor's sample, which that notice reads).
+        commands::cleanup::poll(self);
         // Terminal full screen (f11, SSH) draws no notice row (D325). The row shows the front notice, so a timed
         // notice at place k keeps k+1 whole TTLs: once the IDE layout is back, each one is in
         // front for at least a TTL before it goes.
@@ -1673,6 +1681,11 @@ impl App {
         if self.focus == Focus::Search && commands::search::handle_key(self, &key) {
             return;
         }
+        // The Disk Cleanup view over the editor takes its keys (ctrl/alt chords and F-keys go on
+        // to the keymap).
+        if commands::cleanup::handle_key(self, &key) {
+            return;
+        }
         // The key that leaves edit mode (Esc) does that before it dismisses a notice: the
         // user is typing, the notice can wait for the next press.
         if self.focus == Focus::Editor && self.edit_mode() {
@@ -1755,6 +1768,8 @@ impl App {
             Focus::Search => commands::search::paste(self, text),
             // Nothing in the explorer takes text.
             Focus::Explorer => {}
+            // Nothing pastes into the document under the Disk Cleanup view.
+            Focus::Editor if commands::cleanup::shown(self) => {}
             Focus::Editor => commands::edit::insert_pasted(self, text),
             Focus::Terminal => commands::terminal::paste(self, text),
             Focus::Ai => crate::ai::paste(self, text),
@@ -1850,6 +1865,10 @@ impl App {
         {
             self.focus = Focus::Editor;
         }
+        // The Disk Cleanup view covers the editor area: clicks and the wheel there are its own.
+        if inside(l.editor) && commands::cleanup::handle_mouse(self, &ev) {
+            return;
+        }
         match ev.kind {
             MouseEventKind::Down(MouseButton::Left) => {
                 if inside(l.tabs) {
@@ -1896,6 +1915,13 @@ impl App {
                         Some(WelcomeHit::RemoteConnect) => {
                             self.run_command(
                                 crate::ui::welcome::REMOTE_CONNECT_COMMAND,
+                                CmdArgs::None,
+                            );
+                        }
+                        // The same command as the palette entry, through the place guard.
+                        Some(WelcomeHit::DiskCleanup) => {
+                            self.run_command(
+                                crate::ui::welcome::DISK_CLEANUP_COMMAND,
                                 CmdArgs::None,
                             );
                         }
@@ -2167,7 +2193,8 @@ impl App {
         let roots = ws
             .roots()
             .iter()
-            .map(|r| (r.path.clone(), r.name.clone()))
+            // place: own-place (the folders of `place`, listed by that same place below)
+            .filter_map(|r| Some((r.on(place)?.to_path_buf(), r.name.clone())))
             .collect();
         let (tx, rx) = mpsc::channel();
         if place.is_local() {

@@ -394,6 +394,17 @@ fn blocked_why(l: &[Listing], id: &str, path: &Path) -> String {
 
 // ---- AC-C1' (cargo) -------------------------------------------------------------------------
 
+/// D218 (the view's age column): a listed target carries its age, the newest change under it
+/// (the rig dates the whole tree 30 days back).
+#[test]
+fn a_listed_target_carries_its_age() {
+    let rig = Rig::new();
+    let t = rig.cargo("app");
+    let l = rig.scan();
+    let age = one(&l, CARGO, &t).age.expect("a listed target has an age");
+    assert_eq!(age / 86_400, 30, "age {age} s");
+}
+
 #[test]
 fn a_stale_target_of_a_closed_repo_is_listed_checked_and_removed_only_after_confirm() {
     let rig = Rig::new();

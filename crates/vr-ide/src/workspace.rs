@@ -31,8 +31,10 @@ impl RootId {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Root {
     pub id: RootId,
-    /// Absolute; canonical when the folder existed when it was added. On the root's place.
-    pub path: PathBuf,
+    /// Absolute; canonical when the folder existed when it was added. On the root's place, so
+    /// never read as a bare path of any place: [`Root::at`], [`Root::local`] /
+    /// [`Root::local_path`] (this machine) or [`Root::on`] (handed back to its own place).
+    path: PathBuf,
     /// Display name (`api`, or `api (work)` when another root is also called `api`).
     pub name: String,
 }
@@ -46,6 +48,20 @@ impl Root {
     /// The folder as a local disk path; `None` for a server folder.
     pub fn local(&self) -> Option<LocalPath> {
         self.at().local()
+    }
+
+    /// [`Root::local`] without the copy: the folder on this machine's disk, `None` for a
+    /// server folder.
+    pub fn local_path(&self) -> Option<&Path> {
+        self.id.place.is_local().then_some(self.path.as_path())
+    }
+
+    /// The folder's path when the root is on `place`, `None` for a root of another place
+    /// ([`At::on`] without the copy). Only to hand the folder back to that same place (its
+    /// server, its git, its section), so each call in vr-ide is an `own-place` exception of
+    /// the place audit like `At::on`.
+    pub fn on(&self, place: PlaceId) -> Option<&Path> {
+        (self.id.place == place).then_some(self.path.as_path())
     }
 
     /// The folder is gone (deleted or unmounted since it was added); it stays listed and
@@ -244,15 +260,17 @@ impl Workspace {
         Ok((ws, refused))
     }
 
-    /// Roots of the workspace file `file` (see [`Workspace::from_paths`]).
-    pub fn from_file(file: &Path) -> Result<(Workspace, Vec<WorkspaceError>), WorkspaceError> {
-        // place: guarded (a local workspace file; open_workspace_from refuses a remote window)
+    /// Roots of the workspace file `file` (see [`Workspace::from_paths`]). A `LocalPath`: the
+    /// caller, which knows the place the path was given for, decides it is on this disk.
+    pub fn from_file(file: &LocalPath) -> Result<(Workspace, Vec<WorkspaceError>), WorkspaceError> {
+        // place: local (a LocalPath, made where the path's place is known)
         // Taken before the read: a change after it is a later version, and a save refuses it.
-        let version = DiskVersion::of_path(file).ok();
+        let version = DiskVersion::of_local(file).ok();
+        let path = file.as_path();
         let paths =
-            vr_config::read_workspace(file).map_err(|e| WorkspaceError::File(e.to_string()))?;
+            vr_config::read_workspace(path).map_err(|e| WorkspaceError::File(e.to_string()))?;
         let (mut ws, refused) = Workspace::from_paths(&paths)?;
-        ws.file = Some(real(file));
+        ws.file = Some(real(path));
         ws.file_version = version;
         Ok((ws, refused))
     }
@@ -261,17 +279,18 @@ impl Workspace {
     /// the roots of a `.vr-workspace` file. Anything else is refused. It stats: run it off
     /// the UI thread.
     pub fn from_folder_or_file(
-        path: &Path,
+        file: &LocalPath,
     ) -> Result<(Workspace, Vec<WorkspaceError>), WorkspaceError> {
-        // place: guarded (/ws open goes to the helper in a remote window)
+        let path = file.as_path();
+        // place: local (a LocalPath: /ws open names a folder of this disk)
         match std::fs::metadata(path) {
-            // place: guarded (/ws open goes to the helper in a remote window)
+            // place: local (a LocalPath: /ws open names a folder of this disk)
             Ok(m) if m.is_dir() => {
                 let canon = Workspace::check_folder(path, &[])?;
                 Ok((Workspace::single(canon), Vec::new()))
             }
             // The workspace-file read keeps its own refusals (missing, FIFO, too big, bad TOML).
-            _ if vr_config::is_workspace_file(path) => Workspace::from_file(path),
+            _ if vr_config::is_workspace_file(path) => Workspace::from_file(file),
             Ok(_) => Err(WorkspaceError::NotAWorkspace(path.to_path_buf())),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 Err(WorkspaceError::NotFound(path.to_path_buf()))
@@ -328,22 +347,45 @@ impl Workspace {
         self.roots.iter().find(|r| r.id == id)
     }
 
-    /// The root folders, in order.
+    /// The root folders in order, whatever the place: tests only. Code takes
+    /// [`Workspace::local_paths`] (this disk) or [`Workspace::on`] (handed back to its place).
+    #[cfg(test)]
     pub fn paths(&self) -> Vec<PathBuf> {
+        self.roots.iter().map(|r| r.path.clone()).collect()
+    }
+
+    /// The root folders in order as paths of this disk ([`Root::local_path`] of each): a
+    /// server workspace gives none, so a server path never comes out of it as a local one.
+    pub fn local_paths(&self) -> Vec<PathBuf> {
+        self.roots
+            .iter()
+            .filter_map(|r| r.local_path().map(Path::to_path_buf))
+            .collect()
+    }
+
+    /// The root folders in order when the workspace is `place`'s, none for another place
+    /// ([`Root::on`] of each). Only to hand them back to that same place (its server, its
+    /// git, its section, a lexical check against its own paths): like `At::on`, each call in
+    /// vr-ide is a counted `own-place` exception of the place audit.
+    pub fn on(&self, place: PlaceId) -> Vec<PathBuf> {
+        if self.place != place {
+            return Vec::new();
+        }
         self.roots.iter().map(|r| r.path.clone()).collect()
     }
 
     /// Adds the existing folder `path` (links resolved) as the last root.
     pub fn add(&mut self, path: &Path) -> Result<RootId, WorkspaceError> {
-        let canon = Workspace::check_folder(path, &self.named_paths())?;
+        let canon = Workspace::check_folder(path, &self.local_named_paths())?;
         self.add_checked(canon)
     }
 
-    /// The roots as `(path, name)`, for [`Workspace::check_folder`] on another thread.
-    pub fn named_paths(&self) -> Vec<(PathBuf, String)> {
+    /// The roots of this disk as `(path, name)`, for [`Workspace::check_folder`] on another
+    /// thread; a server workspace gives none (its adds are checked by its server).
+    pub fn local_named_paths(&self) -> Vec<(PathBuf, String)> {
         self.roots
             .iter()
-            .map(|r| (r.path.clone(), r.name.clone()))
+            .filter_map(|r| Some((r.local_path()?.to_path_buf(), r.name.clone())))
             .collect()
     }
 
@@ -430,12 +472,13 @@ impl Workspace {
         Ok(id)
     }
 
-    /// The first root whose path is not valid UTF-8: a workspace file or the recent list
-    /// cannot hold it (TOML strings are UTF-8).
+    /// The first root of this disk whose path is not valid UTF-8: a local workspace file or
+    /// the local recent list cannot hold it (TOML strings are UTF-8). A server workspace
+    /// gives none (it is never written to either).
     pub fn non_utf8_root(&self) -> Option<&Path> {
         self.roots
             .iter()
-            .map(|r| r.path.as_path())
+            .filter_map(Root::local_path)
             .find(|p| p.to_str().is_none())
     }
 
@@ -520,13 +563,13 @@ impl Workspace {
     pub fn recent_entry(&self) -> RecentWorkspace {
         RecentWorkspace {
             file: self.file.clone(),
-            roots: self.paths(),
+            roots: self.local_paths(),
         }
     }
 
-    /// The text of a `.vr-workspace` file at `file` listing the roots.
+    /// The text of a `.vr-workspace` file at `file` listing the roots (of this disk).
     pub fn to_toml(&self, file: &Path) -> String {
-        vr_config::format_workspace(file, &self.paths())
+        vr_config::format_workspace(file, &self.local_paths())
     }
 
     /// Refuses `path` (canonical) when it repeats, sits in or holds a root.
@@ -608,8 +651,9 @@ pub fn normalize(p: &Path) -> PathBuf {
 }
 
 /// Refuses `path` when it is one of `roots` (`(path, name)`, compared as given), sits in
-/// one or holds one.
-fn check_against<'a>(
+/// one or holds one. Also the rule for an SSH place's opened folders
+/// (`remote::distinct_folders`), which are server paths and never canonicalized here.
+pub(crate) fn check_against<'a>(
     path: &Path,
     roots: impl Iterator<Item = (PathBuf, &'a str)>,
 ) -> Result<(), WorkspaceError> {
@@ -641,6 +685,13 @@ fn check_against<'a>(
 fn real(p: &Path) -> PathBuf {
     // place: guarded (local workspaces only)
     p.canonicalize().unwrap_or_else(|_| p.to_path_buf())
+}
+
+/// `p` as a path of this disk: tests that make local files and documents directly (vr-core's
+/// typed `Document::open_local` and `DiskVersion::of_local` take nothing else).
+#[cfg(test)]
+pub(crate) fn test_local(p: impl Into<PathBuf>) -> LocalPath {
+    At::new(PlaceId::LOCAL, p).local().unwrap()
 }
 
 #[cfg(test)]
@@ -789,7 +840,7 @@ mod tests {
             text.contains("\"a\"") && text.contains("\"gone\""),
             "{text}"
         );
-        let (back, refused) = Workspace::from_file(&file).unwrap();
+        let (back, refused) = Workspace::from_file(&test_local(&file)).unwrap();
         assert!(refused.is_empty());
         assert_eq!(back.paths(), ws.paths());
         assert_eq!(back.file(), Some(file.as_path()));
@@ -801,7 +852,7 @@ mod tests {
                 roots: vec![a, gone]
             }
         );
-        assert!(Workspace::from_file(&base.join("none.vr-workspace")).is_err());
+        assert!(Workspace::from_file(&test_local(base.join("none.vr-workspace"))).is_err());
     }
 
     /// D31: a nested folder takes its root's place, a holding one replaces every root in it

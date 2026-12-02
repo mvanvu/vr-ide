@@ -741,7 +741,7 @@ fn attach_all(mut app: App, hosts: &[(&Host, &str)]) -> App {
             let section = a
                 .places
                 .ssh(id)
-                .is_some_and(|s| s.ws.paths().contains(&root));
+                .is_some_and(|s| s.ws.on(id).contains(&root));
             section
                 && a.explorer
                     .rows
@@ -752,7 +752,7 @@ fn attach_all(mut app: App, hosts: &[(&Host, &str)]) -> App {
             listed,
             "{target}: the server folder is the section's, listed: {:?} {:?} rows {:?}",
             notices(&app),
-            app.places.ssh(id).map(|s| s.ws.paths()),
+            app.places.ssh(id).map(|s| s.ws.on(id)),
             app.explorer
                 .rows
                 .iter()
@@ -2177,6 +2177,52 @@ fn started_since(m: &Machine, from: usize, pids: &HashSet<String>) -> Vec<(PathB
     out
 }
 
+/// Login shells of the test's servers write their pid to the returned log once their startup
+/// files have run: `~/.profile` is read last at login (after `/etc/profile` and its `profile.d`
+/// scripts). Builtins only, as `PATH` is the spy folder; no spy line. Plain layout only: in the
+/// Home layout the home is the decoy, which must not change.
+fn mark_shells_ready(m: &Machine) -> PathBuf {
+    assert!(
+        m.layout == Layout::Plain,
+        "a spawn case runs in the Plain layout"
+    );
+    let base = m.spy_log.parent().expect("the spy log's folder");
+    let log = base.join("shells-ready.log");
+    std::fs::write(
+        base.join("home/.profile"),
+        format!("printf '%s\\n' \"$$\" >> '{}'\n", log.display()),
+    )
+    .unwrap();
+    log
+}
+
+/// Waits up to [`ANSWER`] until each SSH place of `app` has its server login shell running and
+/// every such shell has finished its startup files ([`mark_shells_ready`]): what they start
+/// meanwhile (a profile script's `locale`, in their own place's folder) is the window's, never
+/// taken for what the step starts. A shell that does not get there fails the step.
+fn wait_shells_ready(app: &mut App, m: &Machine, log: &Path, what: &str) {
+    let places = app.places.all().len();
+    let shells = || -> Vec<String> {
+        (children().into_iter())
+            .filter(|(pid, argv)| {
+                argv.starts_with('-') && !exited(pid) && m.on_server(&cwd_of(pid))
+            })
+            .map(|(pid, _)| pid)
+            .collect()
+    };
+    let ready = || std::fs::read_to_string(log).unwrap_or_default();
+    let done = settle(app, ANSWER, |_| {
+        let (up, r) = (shells(), ready());
+        up.len() >= places && up.iter().all(|p| r.lines().any(|l| l == p))
+    });
+    assert!(
+        done,
+        "{what}: the window's server shells finished starting: shells {:?}, ready {:?}",
+        shells(),
+        ready()
+    );
+}
+
 /// A step of a mixed window whose `setup` makes a place active (it returns that place) and
 /// whose `start` then starts a program: the program runs in that place's own folder (LOCAL's
 /// on this disk, an SSH place's beneath its own server's root), and nothing new runs in a
@@ -2193,6 +2239,7 @@ fn spawn_case(
     let first = real(m.served(&m.decoy));
     let second = real(x.other.clone());
     let make = || sweep.mixed_window_any();
+    let ready = mark_shells_ready(m);
     sweep.step_in(what, None, &make, &|app| {
         let place = setup(app);
         assert_eq!(app.active_place(), place, "{what}: the active place");
@@ -2205,6 +2252,7 @@ fn spawn_case(
         };
         let folders = [&x.local_real, &first, &second, &m.real];
         let others: Vec<&PathBuf> = folders.into_iter().filter(|f| **f != want).collect();
+        wait_shells_ready(app, m, &ready, what);
         let from = m.spawned().len();
         let pids: HashSet<String> = children().into_iter().map(|(pid, _)| pid).collect();
         start(app);
@@ -2746,7 +2794,7 @@ fn session_case(remote_rows: bool) {
                 assert_eq!(app.places.all().len(), 1);
                 assert_eq!(place.target, TARGET);
                 assert!(!place.is_live(), "restored disconnected");
-                assert_eq!(place.ws.paths(), vec![r.clone()]);
+                assert_eq!(place.ws.on(place.id()), vec![r.clone()]);
                 assert!(app.terminal.tabs.is_empty(), "nothing spawned");
                 assert!(app.remote_ui.connect.is_none(), "no connect started");
                 let first = app.remote_ui.recent.first().expect("a recent remote row");

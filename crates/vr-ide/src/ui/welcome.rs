@@ -42,6 +42,9 @@ pub const REMOTE_CONNECT_COMMAND: &str = "remote.connect";
 /// The command the welcome screen's AI button runs (AC-9, D6): the AI picker, as `ctrl+f12`.
 pub const AI_SESSION_COMMAND: &str = "ai.new";
 
+/// The command the welcome screen's Disk Cleanup button runs (02_plan-cleanup.md §3).
+pub const DISK_CLEANUP_COMMAND: &str = crate::commands::cleanup::OPEN;
+
 /// One button of the welcome screen's action list: its face, the command whose key is shown
 /// beside it, and what a click on it reaches.
 pub struct Action {
@@ -98,6 +101,9 @@ pub enum WelcomeHit {
     AiSession,
     /// The SSH entry: `remote.connect` (AC-R1).
     RemoteConnect,
+    /// The Disk Cleanup button beside the free space (`cleanup.open`); never shown while an
+    /// SSH place is active (LocalOnly).
+    DiskCleanup,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -130,6 +136,11 @@ struct Palette {
     line: Style,
     ok: Style,
     warn: Style,
+    /// The card's orange (bad day values) and the hour boxes' time range: the ANSI Yellow / Red
+    /// and the dim grey of the plain themes fall under 4.5:1 there, so they get 256-colour
+    /// stand-ins; palettes that set their own colours keep them.
+    orange: Style,
+    hour_span: Style,
     crit: Style,
     button: Style,
     /// The card's hot pink (Sunday, CN, big numeral, Kiêng) as a text colour: never the header's
@@ -174,19 +185,39 @@ impl Palette {
             .bg
             .filter(|&c| Some(c) != t.info.fg)
             .or(t.error.fg);
+        let dark_ansi = t.dim.fg == Some(Color::DarkGray);
+        let pink = match pink {
+            Some(Color::Red) if dark_ansi => Some(Color::Indexed(205)),
+            other => other,
+        };
+        let orange = match t.warning.fg {
+            Some(Color::Yellow) if dark_ansi => Style::default().fg(Color::Indexed(208)),
+            _ => fg_only(t.warning),
+        };
+        let hour_span = match t.dim.fg {
+            Some(Color::DarkGray) => Style::default().fg(Color::Indexed(248)),
+            Some(Color::Gray) => Style::default().fg(Color::Indexed(240)),
+            _ => welcome_dim(t),
+        };
         Palette {
             name: fg_only(t.tab_active).add_modifier(bold),
             text: fg_only(t.text),
             dim: welcome_dim(t),
             head: fg_only(t.info).add_modifier(bold),
             own_head: fg_only(t.syntax(Capture::VariableBuiltin)).add_modifier(bold),
-            sep: fg_only(t.gutter),
+            sep: match t.gutter.fg {
+                // Index 7 is ~1.2:1 on the light page; the welcome's dim is 4.5:1.
+                Some(Color::Gray) => welcome_dim(t),
+                _ => fg_only(t.gutter),
+            },
             line: Style {
                 fg: t.selection.bg,
                 ..Style::default()
             },
             ok: fg_only(t.ok),
             warn: fg_only(t.warning),
+            orange,
+            hour_span,
             crit: fg_only(t.error),
             button: t.button_selected.add_modifier(bold),
             pink: pink.map_or(fg_only(t.error), |c| Style::default().fg(c)),
@@ -719,7 +750,10 @@ fn root_rows(pen: &mut Pen, row: u16, app: &App, cap: usize, p: &Palette) -> u16
         let name = clip_left(&r.name, name_w);
         pen.put(0, y, &name, p.text);
         let mut x = name_w + 2;
-        let info = app.root_info.iter().find(|i| i.path == r.path);
+        let info = app
+            .root_info
+            .iter()
+            .find(|i| r.local_path() == Some(i.path.as_path()));
         if info.is_some_and(|i| i.missing) {
             pen.put(x, y, app.t("welcome.missing"), p.warn);
             continue;
@@ -880,8 +914,24 @@ fn compact(buf: &mut Buffer, area: Rect, app: &App, p: &Palette) -> Vec<(Rect, W
         pen.put(0, row + 1, app.t("welcome.disk_na"), p.dim);
         row += 2;
     }
+    let mut hits = hits;
+    let all_hints = hints(app);
+    // The Disk Cleanup button (LOCAL only) goes under DSK only when every hint still keeps its
+    // row; the hints give way to nothing here.
+    if m.supported()
+        && app.active_place().is_local()
+        && usize::from(pen.rows().saturating_sub(row)) > all_hints.len()
+    {
+        let face = format!(" {} ", app.t("cleanup.welcome_button"));
+        let end = pen.put(0, row, &face, p.button);
+        hits.push((
+            Rect::new(pen.left, pen.top + row, end, 1),
+            WelcomeHit::DiskCleanup,
+        ));
+        row += 1;
+    }
     let free = usize::from(pen.rows().saturating_sub(row));
-    key_rows(&mut pen, row, &keep(hints(app), free), p);
+    key_rows(&mut pen, row, &keep(all_hints, free), p);
     hits
 }
 
@@ -927,7 +977,8 @@ fn columns(
         top: area.y + 1,
         bottom,
     };
-    let end = right_column(&mut right, app, p, mode, !page);
+    let mut hits = hits;
+    let end = right_column(&mut right, app, p, mode, !page, &mut hits);
     if page {
         // The calendar took the left bottom: the accounts go under the monitor, after a blank row.
         accounts::draw(&mut right, end + 1, &accounts, app.lang(), now, zone, p);
@@ -1010,6 +1061,10 @@ fn left_column(
         }
         let room = usize::from(rows.saturating_sub(end + 1));
         let w = wcap.min(room).min(workspaces);
+        // A block that is never drawn reserves no rule and no blank row.
+        if w == 0 {
+            return (r, 0, end);
+        }
         (r, w, end + 1 + w as u16 + 1)
     };
     let cap = if full { 5 } else { 3 };
@@ -1070,7 +1125,14 @@ fn section_rule(pen: &mut Pen, row: u16, app: &App, label: &str, hidden: usize, 
 }
 
 /// Draws the right column; returns the row after its last line.
-fn right_column(pen: &mut Pen, app: &App, p: &Palette, mode: Mode, strip: bool) -> u16 {
+fn right_column(
+    pen: &mut Pen,
+    app: &App,
+    p: &Palette,
+    mode: Mode,
+    strip: bool,
+    hits: &mut Vec<(Rect, WelcomeHit)>,
+) -> u16 {
     pen.rule(0, app.t("welcome.section_system"), p.head, p.line);
     let m = &app.monitor;
     if !m.supported() {
@@ -1125,8 +1187,23 @@ fn right_column(pen: &mut Pen, app: &App, p: &Palette, mode: Mode, strip: bool) 
         mem_w.max(text_width(&figures)),
         p,
     );
-    if d.is_some() {
-        pen.put_right(row + 3, &free_text(app.lang(), d), disk_style(d, p));
+    // The row under the disk meter: the Disk Cleanup button on the left (LOCAL only), the free
+    // space on the right when both fit.
+    let free = d.map(|_| free_text(app.lang(), d));
+    let mut free_room = pen.width;
+    if app.active_place().is_local() && row + 3 < pen.rows() {
+        let face = format!(" {} ", app.t("cleanup.welcome_button"));
+        let end = pen.put(0, row + 3, &face, p.button);
+        hits.push((
+            Rect::new(pen.left, pen.top + row + 3, end, 1),
+            WelcomeHit::DiskCleanup,
+        ));
+        free_room = pen.width.saturating_sub(end + 1);
+    }
+    if let Some(free) = free
+        && text_width(&free) <= free_room
+    {
+        pen.put_right(row + 3, &free, disk_style(d, p));
     }
     row += 4;
     let load = match r.load {

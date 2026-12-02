@@ -1114,23 +1114,56 @@ fn quit_guard_then_unsaved_files_still_ask() {
     ctrl_backtick(&mut app);
     leave(&mut app);
     key(&mut app, KeyCode::Char('q'), KeyModifiers::CONTROL);
-    key(&mut app, KeyCode::Left, KeyModifiers::NONE);
-    key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
-    // Quit anyway on the terminals leads to the unsaved-files question, not straight out.
+    // D199: one question covers the running terminal and the unsaved file.
     assert!(!app.quit);
-    let d = app.dialog.as_ref().expect("unsaved files dialog");
+    let d = app.dialog.as_ref().expect("one quit dialog");
     assert!(matches!(
         d.action,
         crate::commands::dialog::DialogAction::Quit
     ));
-    // Cancelling it and quitting again asks about the terminals again.
+    let text = format!("{:?}", d.widget);
+    assert!(
+        text.contains("terminal still running") && text.contains("unsaved"),
+        "{text}"
+    );
+    // Cancelling it and quitting again asks the same single question.
     key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
     key(&mut app, KeyCode::Char('q'), KeyModifiers::CONTROL);
-    let d = app.dialog.as_ref().expect("terminal quit guard again");
+    let d = app.dialog.as_ref().expect("quit question again");
     assert!(matches!(
         d.action,
-        crate::commands::dialog::DialogAction::QuitTerminals
+        crate::commands::dialog::DialogAction::Quit
     ));
+}
+
+/// USER-13: the one quit question that names a running terminal starts on Cancel, so a single
+/// Enter neither saves the files nor quits (which would end the terminal).
+#[test]
+fn quit_question_naming_a_running_terminal_starts_on_cancel() {
+    let (_d, path, mut app, _) = app_with_file("abc\n");
+    use_sh(&mut app);
+    app.keyboard_enhanced = true;
+    typ(&mut app, "x");
+    ctrl_backtick(&mut app);
+    leave(&mut app);
+    key(&mut app, KeyCode::Char('q'), KeyModifiers::CONTROL);
+    let text = format!(
+        "{:?}",
+        app.dialog.as_ref().expect("the quit question").widget
+    );
+    assert!(
+        text.contains("terminal still running") && text.contains("unsaved"),
+        "{text}"
+    );
+    key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(!app.quit, "one Enter does not quit");
+    assert!(app.dialog.is_none(), "Enter chose Cancel");
+    assert!(
+        app.docs.iter().any(|d| d.is_modified()),
+        "the file stays unsaved"
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "abc\n");
+    assert!(!app.terminal.tabs.is_empty(), "the terminal is still there");
 }
 
 // ---- status bar, mouse -----------------------------------------------------------------------

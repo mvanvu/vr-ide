@@ -1159,7 +1159,7 @@ fn calendar_snapshots_four_week_month() {
 }
 
 #[test]
-fn calendar_snapshots_multi_root_narrow_form() {
+fn calendar_snapshots_multi_root_page_form() {
     for lang in [Lang::En, Lang::Vi] {
         let mut app = on(multi_root_app(), NOV_2026, lang);
         for (w, h) in [(120, 36), (120, 40)] {
@@ -1452,6 +1452,83 @@ fn five_workspaces_at_120x40_still_get_the_month_page() {
     set_today(TEST_TODAY);
 }
 
+/// D183 F2 (P5-W U-2): a multi-root window with other workspaces, a six-week month at 120x40:
+/// the card is on the left under the START block and nothing of it lands in the right column.
+#[test]
+fn multi_root_with_other_workspaces_keeps_the_card_on_the_left_at_120x40() {
+    for lang in [Lang::En, Lang::Vi] {
+        let mut app = on(multi_root_app(), NOV_2026, lang);
+        app.recent_workspaces.entries = five_workspaces_app().recent_workspaces.entries;
+        let rows = lines(&mut app, 120, 40);
+        let screen = rows.join("\n");
+        assert!(page_in_left(&rows), "{screen}");
+        let right = right_part(&rows, 59).join("\n");
+        assert!(
+            !right.contains("CALENDAR") && !right.contains("LỊCH"),
+            "card squeezed into the right column:\n{screen}"
+        );
+        assert!(
+            !screen.contains("RECENT") && !screen.contains("GẦN ĐÂY"),
+            "{screen}"
+        );
+    }
+    set_today(TEST_TODAY);
+}
+
+/// P5-W U-6: on a Thanh Long day the second label of Trực, Xung tuổi and Tài thần share a column.
+#[test]
+fn a_thanh_long_day_keeps_the_second_labels_in_one_column() {
+    let mut app = on(welcome_app(), NOV_2026, Lang::Vi);
+    let t = draw(&mut app, 120, 40);
+    insta::assert_snapshot!("welcome_cal_thanh_long_vi_120x40", t.backend());
+    // The Tài thần row is an extra one the 40-row snapshot drops; a taller screen draws it.
+    let rows = lines(&mut app, 120, 60);
+    let screen = rows.join("\n");
+    assert!(screen.contains("Thanh Long Hoàng Đạo"), "{screen}");
+    let col = |label: &str| {
+        let r = rows
+            .iter()
+            .find(|r| r.chars().take(58).collect::<String>().contains(label))
+            .unwrap_or_else(|| panic!("no {label} row:\n{screen}"));
+        let left: String = r.chars().take(58).collect();
+        left.find(label).map(|b| left[..b].chars().count())
+    };
+    assert_eq!(col("Trực"), col("Xung tuổi"), "{screen}");
+    assert_eq!(col("Trực"), col("Tài thần"), "{screen}");
+    set_today(TEST_TODAY);
+}
+
+/// P5-W U-9: the compact welcome draws the Disk Cleanup button under DSK (LOCAL, a row free).
+#[test]
+fn compact_welcome_has_the_disk_cleanup_button_when_rows_allow() {
+    let mut app = cleanup_safe_welcome_app();
+    let t = draw(&mut app, 50, 24);
+    insta::assert_snapshot!("welcome_compact_disk_cleanup_50x24", t.backend());
+    let screen = lines(&mut app, 50, 24);
+    let dsk = screen.iter().position(|l| l.contains("DSK")).unwrap();
+    assert!(
+        screen[dsk + 1].contains(" Disk Cleanup "),
+        "{}",
+        screen.join("\n")
+    );
+    let hit = app
+        .welcome_hits
+        .iter()
+        .find(|(_, h)| *h == crate::ui::welcome::WelcomeHit::DiskCleanup)
+        .expect("no Disk Cleanup hit")
+        .0;
+    assert_eq!(hit.y as usize, dsk + 1);
+    for title in [
+        "Go to file",
+        "Command palette",
+        "Explorer",
+        "Open file",
+        "Quit",
+    ] {
+        assert!(screen.join("\n").contains(title), "{title}");
+    }
+}
+
 #[test]
 fn the_page_shows_whenever_the_shortest_lists_fit() {
     let mut app = on(five_workspaces_app(), NOV_2026, Lang::En);
@@ -1469,7 +1546,9 @@ fn the_page_shows_whenever_the_shortest_lists_fit() {
     // 23 rows of a six-week month (the blank rows between weeks included) fit under the
     // START block from 39 rows, and a taller screen never loses the page.
     let from = first_page.expect("the page never shows");
-    assert_eq!(from, 39, "the page needs {from} rows");
+    // P5-W U-2: a block that is never drawn no longer reserves its rule and blank row, so the
+    // page fits 2 rows earlier (37).
+    assert_eq!(from, 37, "the page needs {from} rows");
     set_today(TEST_TODAY);
 }
 
@@ -1880,11 +1959,33 @@ fn w1_the_whole_card_follows_the_image_row_by_row() {
 /// The card's pink in `theme` (the welcome palette's rule): the selected button's fill unless
 /// it is the header's colour, then the error colour.
 fn w1_pink(theme: &Theme) -> Option<Color> {
-    theme
+    let pink = theme
         .button_selected
         .bg
         .filter(|c| Some(*c) != theme.info.fg)
-        .or(theme.error.fg)
+        .or(theme.error.fg);
+    // P5-W U-7: the dark ANSI theme (dim DarkGray) draws its pink as index 205, not red.
+    match pink {
+        Some(Color::Red) if theme.dim.fg == Some(Color::DarkGray) => Some(Color::Indexed(205)),
+        other => other,
+    }
+}
+
+/// The card's orange in `theme`: the warning colour, index 208 on the dark ANSI theme (U-7).
+fn w1_orange(theme: &Theme) -> Option<Color> {
+    match theme.warning.fg {
+        Some(Color::Yellow) if theme.dim.fg == Some(Color::DarkGray) => Some(Color::Indexed(208)),
+        other => other,
+    }
+}
+
+/// The good-hours range colour (U-7): 248 on the dark ANSI theme, 240 on the light one.
+fn w1_hour_span(theme: &Theme) -> Option<Color> {
+    match theme.dim.fg {
+        Some(Color::DarkGray) => Some(Color::Indexed(248)),
+        Some(Color::Gray) => Some(Color::Indexed(240)),
+        _ => w1_dim(theme),
+    }
 }
 
 #[test]
@@ -2029,8 +2130,8 @@ fn w1_every_element_wears_the_style_of_the_image_in_every_theme() {
         assert_eq!(Some(cell("Tiết").fg), dim, "{}", tag("Tiết"));
         assert_eq!(Some(cell("Tiểu tuyết").fg), text, "{}", tag("Tiểu tuyết"));
         let warn = cell("Chu Tước Hắc Đạo").fg;
-        assert_eq!(Some(warn), theme.warning.fg, "{}", tag("spirit"));
-        assert_eq!(Some(cell("(xấu)").fg), theme.warning.fg, "{}", tag("star"));
+        assert_eq!(Some(warn), w1_orange(&theme), "{}", tag("spirit"));
+        assert_eq!(Some(cell("(xấu)").fg), w1_orange(&theme), "{}", tag("star"));
         assert_eq!(Some(cell("tuổi").fg), dim, "{}", tag("tuổi"));
         assert_eq!(cell("Chính Nam").fg, text.unwrap(), "{}", tag("Chính Nam"));
         // Good hours: a box of its own fill, the name bright, the hours muted; the half-block
@@ -2054,7 +2155,7 @@ fn w1_every_element_wears_the_style_of_the_image_in_every_theme() {
         let (hx, hy) = w1_find(buf, "23-1");
         assert_eq!(
             (buf[(hx, hy)].fg, buf[(hx, hy)].bg),
-            (dim.unwrap(), box_bg),
+            (w1_hour_span(&theme).unwrap(), box_bg),
             "{}",
             tag("hours")
         );
@@ -2928,4 +3029,102 @@ fn the_narrowest_strip_is_28_wide_and_keeps_the_label_and_the_week() {
         }
     }
     set_today(TEST_TODAY);
+}
+
+/// A welcome app whose Disk Cleanup scan has no category and no state folder, so a click on
+/// the button opens the view and starts nothing on this machine.
+fn cleanup_safe_welcome_app() -> App {
+    let mut app = welcome_app();
+    app.cleanup_ui.seams = Some(crate::commands::cleanup::Seams {
+        cats: Vec::new(),
+        env: crate::cleanup::cat::ToolEnv::from_vars([("PATH", "/nonexistent")]),
+        clock: std::sync::Arc::clone(&app.cleanup.clock),
+        probes: std::sync::Arc::clone(&app.cleanup.probes),
+        state: None,
+    });
+    app
+}
+
+/// BASE-23 (02_plan-cleanup.md §3): with LOCAL active, the two-column welcome shows the Disk
+/// Cleanup button on the row under the disk meter, and a click on it runs `cleanup.open` (the
+/// same command as the palette entry); the compact layout has no button.
+#[test]
+fn welcome_disk_cleanup_button_shows_beside_the_disk_and_a_click_opens_the_view() {
+    for (w, h) in [(120, 40), (80, 24)] {
+        let mut app = cleanup_safe_welcome_app();
+        let screen = lines(&mut app, w, h);
+        let dsk = screen
+            .iter()
+            .position(|l| l.contains("DSK"))
+            .unwrap_or_else(|| panic!("{w}x{h}: no DSK row"));
+        assert!(
+            screen[dsk + 1].contains(" Disk Cleanup "),
+            "{w}x{h}:\n{}",
+            screen.join("\n")
+        );
+        let hit = app
+            .welcome_hits
+            .iter()
+            .find(|(_, h)| *h == crate::ui::welcome::WelcomeHit::DiskCleanup)
+            .unwrap_or_else(|| panic!("no Disk Cleanup hit at {w}x{h}"))
+            .0;
+        assert_eq!(hit.y as usize, dsk + 1, "{w}x{h}");
+        click_at(&mut app, hit.x + 2, hit.y);
+        assert!(
+            app.cleanup_ui.view.is_some(),
+            "{w}x{h}: the click opened no view"
+        );
+        assert!(crate::commands::cleanup::shown(&app), "{w}x{h}");
+        assert!(
+            matches!(
+                app.cleanup_ui.view.as_ref().map(|v| &v.phase),
+                Some(crate::commands::cleanup::Phase::Failed(_))
+            ),
+            "{w}x{h}: without a state folder nothing runs"
+        );
+    }
+    let mut app = cleanup_safe_welcome_app();
+    let screen = lines(&mut app, 40, 12).join("\n");
+    assert!(!screen.contains("Disk Cleanup"), "40x12:\n{screen}");
+    assert!(
+        app.welcome_hits
+            .iter()
+            .all(|(_, h)| *h != crate::ui::welcome::WelcomeHit::DiskCleanup)
+    );
+    // Vietnamese face, same place.
+    let mut app = cleanup_safe_welcome_app();
+    app.settings.language = vr_config::UiLanguage::Vi;
+    let screen = lines(&mut app, 120, 40).join("\n");
+    assert!(
+        screen.contains(&format!(
+            " {} ",
+            crate::i18n::t(Lang::Vi, "cleanup.welcome_button")
+        )),
+        "{screen}"
+    );
+}
+
+/// LocalOnly (place_table.rs): with an SSH place active the welcome screen shows no Disk
+/// Cleanup button and has no hit for it, at every size.
+#[test]
+fn welcome_ssh_active_has_no_disk_cleanup_button() {
+    let mut app = cleanup_safe_welcome_app();
+    let ssh = app.places.test_add("bob@devbox");
+    app.places.last = ssh;
+    assert!(!app.active_place().is_local());
+    for (w, h) in [(120, 40), (80, 24), (40, 12)] {
+        let t = draw(&mut app, w, h);
+        let screen = format!("{}", t.backend());
+        assert!(!screen.contains("Disk Cleanup"), "{w}x{h}:\n{screen}");
+        assert!(
+            app.welcome_hits
+                .iter()
+                .all(|(_, h)| *h != crate::ui::welcome::WelcomeHit::DiskCleanup),
+            "{w}x{h}"
+        );
+        if (w, h) != (40, 12) {
+            insta::assert_snapshot!(format!("welcome_ssh_active_{w}x{h}"), t.backend());
+        }
+    }
+    assert!(app.cleanup_ui.view.is_none());
 }

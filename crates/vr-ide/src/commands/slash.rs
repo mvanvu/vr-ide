@@ -554,9 +554,9 @@ fn candidates(app: &App, c: &SlashCommand, arg: &str) -> Vec<(String, String)> {
             .roots()
             .iter()
             .filter(|r| r.name.starts_with(arg))
-            .map(|r| {
-                let label = format!("{}  {}", r.name, r.path.display());
-                (r.name.clone(), label)
+            .filter_map(|r| {
+                let label = format!("{}  {}", r.name, r.local_path()?.display());
+                Some((r.name.clone(), label))
             })
             .collect(),
         ArgKind::Recent => app
@@ -824,9 +824,10 @@ fn expand_home(arg: &str) -> PathBuf {
     }
 }
 
-/// The folder `/ws add` and `/ws open` take: a path of the window's own workspace (LOCAL).
+/// The folder `/ws add` and `/ws open` take: a path of the place `/ws` names
+/// ([`arg_place`]: the window's own workspace, LOCAL).
 fn ws_path(app: &App, arg: &str) -> Result<PathBuf, String> {
-    resolve_arg_at(app, PlaceId::LOCAL, arg)
+    resolve_arg_at(app, arg_place(app, "ws"), arg)
 }
 
 /// The place the path argument of slash command `name` names, decided by code (USER-13):
@@ -881,7 +882,9 @@ pub(crate) fn place_base(app: &App, place: PlaceId) -> PathBuf {
         .filter(|_| on_place);
     crate::place_jobs::workspace_of(app, place)
         .and_then(|ws| file.and_then(|f| ws.root_of(f)).or_else(|| ws.primary()))
-        .map(|r| r.path.clone())
+        // place: own-place (the base of a path typed for that same place)
+        .and_then(|r| r.on(place))
+        .map(Path::to_path_buf)
         .or_else(|| home_of(app, place))
         .unwrap_or_else(|| PathBuf::from("/"))
 }
@@ -1286,7 +1289,7 @@ fn ws_remove(app: &mut App, arg: &str) -> Result<(), String> {
         app.workspace
             .roots()
             .iter()
-            .find(|r| r.name == arg || r.path == path)
+            .find(|r| r.name == arg || r.local_path() == Some(path.as_path()))
             .map(|r| r.id)
             .ok_or_else(|| app.tf("slash.ws_remove_none", &[("arg", &arg)]))?
     };
@@ -1297,8 +1300,9 @@ fn ws_remove(app: &mut App, arg: &str) -> Result<(), String> {
 
 /// No name: the workspace's own file, replacing only the version opened or saved last (a
 /// later change is refused). A name gets the `.vr-workspace` extension when it has none;
-/// another existing file is never replaced.
-fn ws_save(app: &mut App, arg: &str) -> Result<(), String> {
+/// another existing file is never replaced. `pub(crate)` for the place test past the command
+/// guard.
+pub(crate) fn ws_save(app: &mut App, arg: &str) -> Result<(), String> {
     let own = app.workspace.file().map(Path::to_path_buf);
     let path = if arg.is_empty() {
         own.clone().ok_or(app.t("slash.ws_no_file"))?
@@ -1312,6 +1316,11 @@ fn ws_save(app: &mut App, arg: &str) -> Result<(), String> {
             PathBuf::from(s)
         }
     };
+    // The file is on the active place's disk: a server's is `NotLocal` before any I/O, also
+    // when this runs past the command guard (`/ws save` is local-only).
+    let local = At::new(app.active_place(), &path)
+        .local()
+        .ok_or_else(|| format!("{}: {}", path.display(), vr_core::DocError::NotLocal))?;
     // place: guarded (/ws save is LocalOnly)
     let is_own = own.is_some_and(|f| f == path || path.canonicalize().is_ok_and(|p| p == f));
     // Its own file: only the version read or written last is replaced (D244); a hand edit or
@@ -1326,7 +1335,7 @@ fn ws_save(app: &mut App, arg: &str) -> Result<(), String> {
     } else {
         None
     };
-    app.save_workspace(&path, seen.as_ref()).map_err(|e| {
+    app.save_workspace(&local, seen.as_ref()).map_err(|e| {
         if is_own && e.ends_with(&vr_core::DocError::ChangedOnDisk.to_string()) {
             changed
         } else {
@@ -1345,9 +1354,14 @@ fn changed_on_disk(app: &App, path: &Path) -> String {
 /// Open terminals and AI sessions, then unsaved files, ask first ([`App::open_workspace`]).
 fn ws_open(app: &mut App, arg: &str) -> Result<(), String> {
     let path = ws_path(app, arg)?;
+    // A path of the place `/ws` names: if that is ever a server's, it is `NotLocal` before any
+    // read, never opened as a path of this disk.
+    let file = At::new(arg_place(app, "ws"), &path)
+        .local()
+        .ok_or_else(|| format!("{}: {}", path.display(), vr_core::DocError::NotLocal))?;
     // Checked and read off the UI thread (W-2): a FIFO or a dead mount never hangs the window.
     let lang = app.lang();
-    app.open_folder_or_workspace(path)
+    app.open_folder_or_workspace(file)
         .map_err(|e| e.message(lang))
 }
 
@@ -1435,7 +1449,9 @@ fn rename(app: &mut App, name: &str) -> Result<(), String> {
     let place = active_file_place(app).unwrap_or(PlaceId::LOCAL);
     let root = crate::place_jobs::workspace_of(app, place)
         .and_then(|ws| ws.root_of(&path))
-        .map(|r| r.path.clone())
+        // place: own-place (the rename runs on that same place's file system)
+        .and_then(|r| r.on(place))
+        .map(Path::to_path_buf)
         .ok_or_else(|| app.tf("slash.rename_outside", &[("path", &path.display())]))?;
     // `rename_in_at` moves the recent-files entry too (LOCAL's files only).
     if let Some(to) = super::explorer::rename_in_at(app, place, &root, &path, name)? {
@@ -1468,7 +1484,8 @@ fn copy_relpath(app: &mut App, _: &str) -> Result<(), String> {
     let place = active_file_place(app).unwrap_or(PlaceId::LOCAL);
     let rel = crate::place_jobs::workspace_of(app, place)
         .and_then(|ws| ws.root_of(&path))
-        .and_then(|r| path.strip_prefix(&r.path).ok())
+        // place: own-place (the file's path relative to its own place's folder; text only)
+        .and_then(|r| path.strip_prefix(r.on(place)?).ok())
         .map(|p| p.display().to_string())
         .ok_or_else(|| app.tf("slash.not_in_root", &[("path", &path.display())]))?;
     copy_text(app, rel)

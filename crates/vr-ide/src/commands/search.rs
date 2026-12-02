@@ -773,7 +773,8 @@ pub(crate) fn in_workspace_at(app: &App, place: PlaceId, folder: &Path) -> bool 
     };
     // A server folder is not on this disk: only the lexical check applies (the server confines the walk).
     if !place.is_local() {
-        return ws.paths().iter().any(|r| folder.starts_with(r))
+        // place: own-place (a lexical check against the place's own folders)
+        return ws.on(place).iter().any(|r| folder.starts_with(r))
             && !folder
                 .components()
                 .any(|c| matches!(c, std::path::Component::ParentDir));
@@ -782,7 +783,7 @@ pub(crate) fn in_workspace_at(app: &App, place: PlaceId, folder: &Path) -> bool 
     let Ok(canon) = folder.canonicalize() else {
         return false;
     };
-    ws.paths()
+    ws.local_paths()
         .iter()
         // place: guarded (a server place returned above)
         .filter_map(|r| r.canonicalize().ok())
@@ -814,7 +815,8 @@ fn scope_roots(app: &App, place: PlaceId) -> Vec<PathBuf> {
     match &app.search.folder {
         Some(f) => vec![f.clone()],
         None => crate::place_jobs::workspace_of(app, place)
-            .map(crate::workspace::Workspace::paths)
+            // place: own-place (walked by the search of that same place)
+            .map(|ws| ws.on(place))
             .unwrap_or_default(),
     }
 }
@@ -1118,9 +1120,9 @@ fn replace_allowed(app: &mut App, place: PlaceId) -> bool {
 /// folder).
 pub(crate) fn active_workspace_folder(app: &App) -> Option<(PlaceId, PathBuf)> {
     let root_in = |place: PlaceId, p: &Path| {
-        crate::place_jobs::workspace_of(app, place)?
-            .root_of(p)
-            .map(|r| (place, r.path.clone()))
+        let root = crate::place_jobs::workspace_of(app, place)?.root_of(p)?;
+        // place: own-place (the search scope of that same place)
+        Some((place, root.on(place)?.to_path_buf()))
     };
     let file = app.active_doc().and_then(|d| d.path.as_deref());
     file.and_then(|p| root_in(super::file::doc_place(app, app.active), p))
@@ -2773,8 +2775,9 @@ mod gate_tests {
             in_tabs: 0,
         });
         let ssh = app.places.test_add("bob@devbox");
-        app.docs
-            .push(vr_core::Document::open(&f, u64::MAX).unwrap());
+        app.docs.push(
+            vr_core::Document::open_local(&crate::workspace::test_local(&f), u64::MAX).unwrap(),
+        );
         app.views.push(crate::app::View {
             follow_cursor: true,
             place: ssh,

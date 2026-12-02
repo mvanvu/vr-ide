@@ -848,7 +848,8 @@ fn sec9_a_write_right_after_an_own_save_is_not_taken_for_the_save() {
     let c = Changes::manual(cfg).unwrap();
     c.scan();
     // The editor saves the file ...
-    let mut doc = vr_core::Document::open(&p, u64::MAX).unwrap();
+    let mut doc =
+        vr_core::Document::open_local(&crate::workspace::test_local(&p), u64::MAX).unwrap();
     doc.set_own_writes(own.clone());
     doc.buffer = vr_core::Buffer::from_str("mine\n");
     doc.save().unwrap();
@@ -1897,7 +1898,8 @@ fn sec9_the_version_before_an_own_save_is_not_what_revert_writes_back() {
     c.scan();
     // The editor saves the file, and the agent writes before the save's event is looked at:
     // nothing shows any more that there was a save.
-    let mut doc = vr_core::Document::open(&p, u64::MAX).unwrap();
+    let mut doc =
+        vr_core::Document::open_local(&crate::workspace::test_local(&p), u64::MAX).unwrap();
     doc.set_own_writes(own.clone());
     doc.buffer = vr_core::Buffer::from_str("mine\n");
     c.own_save(&p, true);
@@ -1974,7 +1976,8 @@ fn sec9_a_second_save_that_wrote_nothing_keeps_the_first_saves_mark() {
     std::thread::sleep(MARGIN * 2);
     let c = Changes::manual(cfg).unwrap();
     c.scan();
-    let mut doc = vr_core::Document::open(&p, u64::MAX).unwrap();
+    let mut doc =
+        vr_core::Document::open_local(&crate::workspace::test_local(&p), u64::MAX).unwrap();
     doc.set_own_writes(own.clone());
     doc.buffer = vr_core::Buffer::from_str("mine\n");
     c.own_save(&p, true);

@@ -1,0 +1,28 @@
+---
+source: crates/vr-ide/src/commands/cleanup_tests.rs
+expression: t.backend()
+---
+" /home/user/DEV/shop                                                            "
+" Disk Cleanup                                                                   "
+" ────────────────────────────────────────────────────────────────────────────── "
+" Nothing to clean up: docker, build output and tool caches were checked.        "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+" ────────────────────────────────────────────────────────────────────────────── "
+"  Rescan   Close                                           r rescan · esc close "
+" /home/user/DEV/shop                                                            "

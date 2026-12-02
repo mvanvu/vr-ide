@@ -796,7 +796,9 @@ pub(crate) fn start_at(app: &App, place: PlaceId) -> PathBuf {
         return dir.canonicalize().unwrap_or(dir);
     }
     term::server_root(app, place)
-        .map(|r| r.path.clone())
+        // place: own-place (the session starts in that folder on the place's own server)
+        .and_then(|r| r.on(place))
+        .map(Path::to_path_buf)
         .unwrap_or_default()
 }
 
@@ -1755,7 +1757,8 @@ pub(crate) fn add_folder_picked(
         // Remote: the roots change already started it in the resolved folder.
         Some(Ok(_)) if remote => {}
         Some(Ok(id)) => {
-            let Some(root) = app.workspace.get(id).map(|r| r.path.clone()) else {
+            let root = app.workspace.get(id).and_then(|r| r.local_path());
+            let Some(root) = root.map(Path::to_path_buf) else {
                 return;
             };
             start_new_in(app, &tool, account, &root, team);
@@ -1803,10 +1806,11 @@ pub(crate) fn roots_changed(app: &mut App) {
     // Only a root of the wait's own place: a folder of the same path on another place is
     // another folder (SEC-S2).
     let root = place_ws(app, wait.place).and_then(|ws| {
-        ws.roots()
-            .iter()
-            .find(|r| r.path == wait.picked || canon.as_ref() == Some(&r.path))
-            .map(|r| r.path.clone())
+        ws.roots().iter().find_map(|r| {
+            // place: own-place (a root of the wait's place, started on that same place)
+            let p = r.on(wait.place)?;
+            (p == wait.picked.as_path() || canon.as_deref() == Some(p)).then(|| p.to_path_buf())
+        })
     });
     if let Some(root) = root {
         if wait.place.is_local() {
