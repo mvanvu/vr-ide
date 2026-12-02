@@ -282,6 +282,9 @@ impl Typist {
             Box::new(MemoryClipboard::new()),
         );
         app.open_path(file).unwrap();
+        // A file tab opens in read mode, where a letter edits nothing (D145).
+        app.enter_edit_mode();
+        assert!(app.edit_mode(), "the opened file is not in edit mode");
         let mut t = Typist {
             terminal: Terminal::new(TestBackend::new(120, 40)).unwrap(),
             frontend: NullFrontend,
