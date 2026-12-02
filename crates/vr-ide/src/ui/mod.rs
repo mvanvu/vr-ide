@@ -2,6 +2,7 @@
 
 pub mod ai_changes;
 pub mod ai_view;
+pub mod cleanup_view;
 pub mod dialog;
 pub mod editor_view;
 pub mod explorer;
@@ -100,6 +101,10 @@ pub fn render_with(frame: &mut Frame, app: &mut App, theme: &Theme) {
     find_bar::render(frame, layout.find_bar, app, theme);
     ai_changes::render_diff_head(frame.buffer_mut(), layout.diff_head, app, theme);
     editor_view::render(frame, layout.editor, app, theme);
+    // Disk Cleanup covers the editor area while it is open and LOCAL is active (LocalOnly).
+    if crate::commands::cleanup::shown(app) {
+        cleanup_view::render(frame.buffer_mut(), layout.editor, app, theme);
+    }
     terminal_view::render(frame, layout.terminal, app, theme);
     terminal_view::render_separator(frame.buffer_mut(), layout.terminal_sep, app, theme);
     ai_view::render(frame, layout.ai, app, theme);

@@ -10,7 +10,7 @@ expression: t.backend()
 "   + Phiên AI   ctrl+f12                │ RAM ████████░░░░░░ 9.4/15.5 GiB  61%  "
 "   SSH: Kết nối tới máy chủ…   ctrl+f1  │ SWP ██░░░░░░░░░░░░  0.3/2.0 GiB  15%  "
 "                                        │ DSK ███░░░░░░░░ 120.0/465.8 GiB  26%  "
-"  BẮT ĐẦU ────────────────────────────  │                  còn trống 345.8 GiB  "
+"  BẮT ĐẦU ────────────────────────────  │  Dọn ổ đĩa       còn trống 345.8 GiB  "
 "  ctrl+p  Đi tới tệp                    │ LOAD                  1.42 1.18 0.97  "
 "  f1      Bảng lệnh                     │ UP                             3d 4h  "
 "  ctrl+e  Cây thư mục                   │                                       "

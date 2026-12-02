@@ -252,3 +252,19 @@ keeps the commit it started with. Pressing Enter in a team tab whose input box s
 `/ai-dev-team:update` or `/update` (and no dialog) runs this command instead (the plugin's own
 update does not apply to vr-ide's copy): vr-ide clears the input line and does not send it to
 claude. Not available in an SSH workspace.
+
+## Disk Cleanup
+
+"Disk Cleanup…" (`cleanup.open`) in the command palette, or the **Disk Cleanup** button on the row
+under the `DSK` meter of the welcome screen (the two-column layouts; the compact screen has none),
+opens the Disk Cleanup view over the editor area. It has no default key; bind one in keymap.toml
+if you want it. It works on this machine only: with an SSH workspace active the palette entry
+shows the not-available notice and the welcome screen has no button.
+
+The view scans first (docker, build output, tool caches) and removes nothing until you confirm.
+In the list: `up` / `down`, `PageUp` / `PageDown`, `Home` / `End` move, `space` checks a row,
+`a` checks or clears the whole category, `Enter` (or **Clean selected…**) asks to remove the
+checked rows, `r` scans again, `Esc` closes. While the removal runs, `s` (or **Stop**) stops it
+after the item in progress. The mouse works on the rows and the buttons. Keys with `ctrl` or
+`alt` and the function keys keep their usual meaning. What each category is, the confirm and the
+log are in [cleanup.md](cleanup.md).

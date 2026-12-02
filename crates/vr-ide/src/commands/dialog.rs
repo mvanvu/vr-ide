@@ -170,6 +170,9 @@ pub enum DialogAction {
     MonitorReject { id: String },
     /// Remove / Cancel for override entry `OVR-<n>` (M9, AC-M12), Cancel first.
     MonitorRemoveOverride { n: u32 },
+    /// Disk Cleanup's Remove / Cancel, Cancel first (D129): Remove runs exactly the items the
+    /// dialog listed.
+    CleanupRun(Vec<crate::cleanup::cat::Item>),
 }
 
 pub fn answer(app: &mut App, dialog: Dialog, outcome: Outcome) {
@@ -222,6 +225,9 @@ pub fn answer(app: &mut App, dialog: Dialog, outcome: Outcome) {
         }
         (DialogAction::MonitorRemoveOverride { n }, Outcome::Chosen(0)) => {
             crate::ai::monitor_tab::remove_confirmed(app, n);
+        }
+        (DialogAction::CleanupRun(items), Outcome::Chosen(0)) => {
+            super::cleanup::confirmed(app, items);
         }
         (DialogAction::GotoLine, Outcome::Submitted(text)) => {
             if let Err(e) = super::nav::goto(app, &text) {

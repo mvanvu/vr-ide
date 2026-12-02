@@ -21,7 +21,7 @@ expression: t.backend()
 "  RECENT ───────────────────────────────────────────────  │ RAM ██████████████████████░░░░░░░░░░░░░░ 9.4/15.5 GiB  61%  "
 "  shop/src/main.rs                                        │ SWP █████░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░  0.3/2.0 GiB  15%  "
 "  shop/src/app.rs                                         │ DSK █████████░░░░░░░░░░░░░░░░░░░░░░░░ 120.0/465.8 GiB  26%  "
-"  shop/Cargo.toml                                         │                                             345.8 GiB free  "
+"  shop/Cargo.toml                                         │  Disk Cleanup                               345.8 GiB free  "
 "  shop/README.md                                          │                                                             "
 "  shop/src/ui/editor_view.rs                              │ LOAD 1.42 1.18 0.97                               UP 3d 4h  "
 "                                                          │                                                             "
