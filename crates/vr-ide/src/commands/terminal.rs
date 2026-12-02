@@ -1206,10 +1206,11 @@ fn restart(app: &mut App) {
     }
 }
 
-/// Closes the active terminal (its process group is hung up); the last one hides the panel.
+/// Closes the active terminal as its tab's x does ([`close_tab_asking`]): an `SSH:` tab closes
+/// its place, running or exited.
 fn close_active(app: &mut App) {
     let i = app.terminal.active;
-    close_tab(app, i);
+    close_tab_asking(app, i);
 }
 
 /// Drops a terminal off the UI thread: vr-term's Drop waits up to a grace period for a child
@@ -1729,7 +1730,12 @@ pub fn handle_key(app: &mut App, key: &KeyEvent) -> bool {
             .as_ref()
             .is_some_and(|c| app.keymap.keys_for("file.close").contains(c));
         if key.code == K::Enter && key.modifiers.is_empty() {
-            if tab.ssh.is_some() {
+            if let Some(place) = tab.login_of {
+                // An ended login of an SSH place opens that place's login again; a local shell
+                // in its tab would pass for it.
+                close_tab(app, app.terminal.active);
+                crate::remote::reopen_login(app, place);
+            } else if tab.ssh.is_some() {
                 // A plain ssh tab is a LOCAL program (`ssh` on this machine): it reconnects
                 // from every place.
                 super::ssh::reconnect(app, app.terminal.active);

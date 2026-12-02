@@ -447,12 +447,13 @@ pub struct Opened {
     missing: Vec<(PathBuf, String)>,
 }
 
-/// Reconnects SSH place `id`, which has no connection (restored from a session, or its
-/// reconnects gave up): a new connect to its target with its folders (those found missing
-/// before too), the visible login first; when it finishes the same place takes the connection
-/// (plan ssh-ws §2 Restore, D118-4). `false`: nothing started (one notice says why).
+/// Reconnects SSH place `id`, which has no connection (restored from a session) or whose link
+/// cannot come back ([`lifecycle::reconnect_place`] decides): a new connect to its target with
+/// its folders (those found missing before too), the visible login first; when it finishes the
+/// same place takes the connection (plan ssh-ws §2 Restore, D118-4). `false`: nothing started
+/// (one notice says why).
 pub(crate) fn reconnect(app: &mut App, id: crate::places::PlaceId) -> bool {
-    let Some(s) = app.places.ssh(id).filter(|s| !s.is_live()) else {
+    let Some(s) = app.places.ssh(id) else {
         return false;
     };
     let mut folders = s.ws.paths();
@@ -958,11 +959,17 @@ fn close_now(backend: &Arc<dyn Backend>, link: Link) {
 }
 
 /// What ends with a place's connection, taken out of it on the UI thread: its supervisor, its
-/// `Remote` (the helper and every process of the place) and its ssh link.
+/// `Remote` (the helper and every process of the place), its ssh link, its watches and git
+/// (each release on a live link is a server call, so they go only once the helper is gone) and
+/// vr-ide's own login ssh of it (with vr-ide's master that ssh is the master: it is hung up
+/// last, after the helper's shutdown and `-O exit` went over it, SEC-S4).
 struct Ending {
     supervisor: Option<vr_remote::supervisor::Supervisor>,
     remote: Remote,
     link: Option<Link>,
+    watch: Option<crate::git::PlaceGitWatch>,
+    git: Option<crate::git::GitState>,
+    login: Option<vr_term::Terminal>,
 }
 
 /// Takes the connection of a live place apart for [`end_later`].
@@ -972,14 +979,18 @@ fn ending_of(live: crate::places::Live) -> Ending {
         supervisor: live.life.take().and_then(|mut l| l.take_supervisor()),
         remote: live.remote.clone(),
         link: live.link.take(),
+        watch: None,
+        git: None,
+        login: None,
     }
 }
 
-/// Ends a place's connection on a worker (plan ssh-ws §2 Close): the supervisor stops, the
-/// helper ends every process of the place (`remote.shutdown`), then the backend closes the
-/// link, which sends `ssh -O exit` only to a master vr-ide owns (with the user's own
-/// ControlPath nothing is sent, m1). Each step is bounded by [`CLOSE_WAIT`]; the window's close
-/// waits for the worker ([`shutdown`]).
+/// Ends a place's connection on a worker (plan ssh-ws §2 Close), in this order: the supervisor
+/// stops, the helper ends every process of the place (`remote.shutdown`), the watches and git
+/// let go (the session is closed: nothing waits on the server), the backend closes the link,
+/// which sends `ssh -O exit` only to a master vr-ide owns (with the user's own ControlPath
+/// nothing is sent, m1), and last vr-ide's login ssh is hung up. Each server step is bounded by
+/// [`CLOSE_WAIT`]; the window's close waits for the worker ([`shutdown`]).
 fn end_later(app: &mut App, end: Ending) {
     let backend = Arc::clone(&app.remote_ui.backend);
     let (tx, rx) = mpsc::channel();
@@ -988,40 +999,66 @@ fn end_later(app: &mut App, end: Ending) {
             supervisor,
             remote,
             link,
+            watch,
+            git,
+            login,
         } = end;
         if let Some(sup) = supervisor {
             bounded(move || sup.stop());
         }
         bounded(move || remote.shutdown(true));
+        bounded(move || drop((watch, git)));
         if let Some(link) = link {
             close_now(&backend, link);
         }
         let _ = tx.send(());
+        drop(login);
     });
     app.remote_ui.closing.push(rx);
 }
 
-/// SSH place `ws`, already out of the window, ends: its connection on a worker
-/// ([`end_later`]) and vr-ide's own login ssh of it (hung up off the UI thread).
+/// SSH place `ws`, already out of the window, ends: its connection, watches, git and vr-ide's
+/// own login ssh of it, all on a worker ([`end_later`]).
 pub(crate) fn end_place_later(app: &mut App, ws: crate::places::SshWorkspace) {
     let mut ws = ws;
-    let login = ws.login_tab.take();
+    let login = ws.login_tab.take().and_then(TermTab::into_terminal);
+    let watch = ws.watch.take();
+    ws.watch_rx = None;
+    let git = std::mem::take(&mut ws.git);
     let state = std::mem::replace(
         &mut ws.state,
         crate::places::SshState::Disconnected { gave_up: false },
     );
-    if let crate::places::SshState::Live(live) = state {
-        end_later(app, ending_of(*live));
-    }
-    if let Some(tab) = login {
-        tab.close_later();
-    }
+    let end = match state {
+        crate::places::SshState::Live(live) => ending_of(*live),
+        // No connection: only what it still holds goes, off the UI thread all the same.
+        crate::places::SshState::Disconnected { .. } => {
+            drop_later((watch, git, login));
+            return;
+        }
+    };
+    end_later(
+        app,
+        Ending {
+            watch,
+            git: Some(git),
+            login,
+            ..end
+        },
+    );
+}
+
+/// Drops `held` on a thread of its own (a watch release or a terminal's reaping must not hold
+/// the UI thread).
+fn drop_later(held: impl Send + 'static) {
+    std::thread::spawn(move || drop(held));
 }
 
 /// SSH place `id` is about to take a new connection to its target: the link it still holds
-/// (dropped, needing a login, or back by itself) ends, with its watches, the login tab opened
-/// again for it and its old `SSH:` tab (a server PTY is never reattached after a drop, D32; the
-/// new connection opens the place's tab again), so one place never has two connections.
+/// (dropped, needing a login, or back by itself) ends, with its watches (released on the
+/// worker, started again on the new link), the login tab opened again for it and its old `SSH:`
+/// tab (a server PTY is never reattached after a drop, D32; the new connection opens the
+/// place's tab again), so one place never has two connections.
 fn retire_link(app: &mut App, id: crate::places::PlaceId) {
     app.remote_ui.pending_login.retain(|p| *p != id);
     for i in (0..app.terminal.tabs.len()).rev() {
@@ -1040,11 +1077,12 @@ fn retire_link(app: &mut App, id: crate::places::PlaceId) {
     let crate::places::SshState::Live(live) = state else {
         return;
     };
-    ws.watch = None;
+    let watch = ws.watch.take();
     ws.watch_rx = None;
     ws.watch_failed = false;
     crate::commands::explorer::forget_section_watches(app, id);
-    end_later(app, ending_of(*live));
+    let end = ending_of(*live);
+    end_later(app, Ending { watch, ..end });
 }
 
 /// The window closes with SSH places open (plan ssh-ws §2, SEC-R20, SEC-R24): each place's

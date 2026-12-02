@@ -943,3 +943,303 @@ fn a_dropped_place_is_filled_by_the_next_connect_of_its_target() {
     crate::remote::wait_closed(&mut w.app);
     assert_eq!(old.state(), LinkState::Closed, "the old link ended");
 }
+
+// ---- fix round 1 (review S10b) ----------------------------------------------------------------
+
+/// The command line of process `pid`, its arguments joined by spaces.
+fn cmdline(pid: u32) -> String {
+    fs::read(format!("/proc/{pid}/cmdline"))
+        .map(|b| String::from_utf8_lossy(&b).replace('\0', " "))
+        .unwrap_or_default()
+}
+
+/// SEC-S4: the place's login ssh (with vr-ide's own master, the master itself) is hung up only
+/// after the helper ended and the link was closed over it: when the backend closes the link
+/// the login still runs and the helper is already gone.
+#[test]
+fn close_hangs_up_the_login_after_the_helper_and_the_master() {
+    let mut w = Tied(world(false, vec![Script::Ok]));
+    sleeping_login(&w);
+    let a = connect_with_login(&mut w, "bob@h");
+    let pid = login_pid(&w.app, a);
+    let remote = remote_of(&w.app, a);
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let spy = Arc::clone(&seen);
+    *w.fake.on_close.lock().unwrap() = Some(Arc::new(move || {
+        spy.lock()
+            .unwrap()
+            .push((alive(pid), remote.state() == LinkState::Closed));
+    }));
+    lifecycle::close_place_asking(&mut w.app, a);
+    assert!(w.app.places.ssh(a).is_none());
+    crate::remote::wait_closed(&mut w.app);
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [(true, true)],
+        "one close, the login still running and the helper already ended"
+    );
+    wait_until("the login ssh to end after the close", || !alive(pid));
+}
+
+/// Closing a place whose link hangs never waits on the server from the UI thread: its open
+/// file's watch and the place's watches go with the place, released on the worker once the
+/// helper is gone.
+#[test]
+fn closing_a_place_on_a_hung_link_does_not_hold_the_window() {
+    let (app, fx) = window(&[("a.txt", "a\n")]);
+    let mut app = TiedApp(app);
+    open(&mut app, &fx.local.join("a.txt"));
+    assert!(
+        app.places.ssh(fx.place).is_some_and(|s| s.watch.is_some()),
+        "the place watches its file"
+    );
+    fx.handle.cut();
+    let started = Instant::now();
+    lifecycle::close_place_asking(&mut app, fx.place);
+    let took = started.elapsed();
+    fx.handle.heal();
+    assert!(app.dialog.is_none(), "nothing unsaved: nothing asked");
+    assert!(app.places.ssh(fx.place).is_none(), "closed");
+    assert!(app.docs.is_empty());
+    assert!(
+        took < crate::remote::CLOSE_WAIT,
+        "the close took {took:?} on the UI thread"
+    );
+}
+
+/// An ended login tab of a place (wrong password, ctrl+c): Enter opens that place's login
+/// again, never a local shell that would pass for it.
+#[test]
+fn enter_on_an_ended_login_tab_opens_the_place_login_again() {
+    let mut w = Tied(world(true, vec![Script::Ok]));
+    sleeping_login(&w);
+    let a = connect_place(&mut w, "bob@h");
+    supervise(&mut w.app, a, Hold { first: true });
+    w.fake.handles.lock().unwrap()[0].kill();
+    run_until(&mut w.app, "the login tab of bob@h", |app| relogin(app, a).is_some());
+    let old = relogin(&w.app, a).unwrap().pid().expect("a pid");
+    relogin(&w.app, a).unwrap().hang_up();
+    run_until(&mut w.app, "the login to end", |app| {
+        relogin(app, a).is_some_and(|t| !t.running())
+    });
+    *w.fake.login_cmd.lock().unwrap() = Some((
+        PathBuf::from("/bin/sh"),
+        vec!["-c".into(), "sleep 31".into()],
+    ));
+    w.app.focus = Focus::Terminal;
+    w.app.terminal.active = (w.app.terminal.tabs.iter())
+        .position(|t| t.login_of == Some(a))
+        .unwrap();
+    w.app.handle_key(key(KeyCode::Enter));
+    let logins: Vec<&TermTab> = (w.app.terminal.tabs.iter())
+        .filter(|t| t.login_of == Some(a))
+        .collect();
+    assert_eq!(logins.len(), 1, "one login tab of bob@h");
+    let tab = logins[0];
+    assert!(tab.running());
+    assert_eq!(tab.title(), "SSH login: bob@h");
+    let pid = tab.pid().expect("a pid");
+    assert_ne!(pid, old);
+    assert!(cmdline(pid).contains("sleep 31"), "the place's login: {}", cmdline(pid));
+}
+
+/// Closing a place ends its AI sessions, its folder picker and its pending AI add; another
+/// place's and LOCAL's stay.
+#[test]
+fn closing_a_place_ends_its_ai_sessions_picker_and_pending_add_only() {
+    fn session(app: &mut App, place: PlaceId) {
+        let grid = vr_term::Grid {
+            rows: 10,
+            cols: 80,
+            ..vr_term::Grid::default()
+        };
+        let mut tab = TermTab::fake(grid, "claude", TermStatus::Running);
+        tab.set_place(place);
+        let root = PathBuf::from("/home/bob/proj");
+        let mode = crate::ai::spawn::StartMode::New;
+        let s = crate::ai::AiSession::new(tab, "claude", None, root, mode);
+        app.ai.sessions.push(s);
+    }
+    fn pending(place: PlaceId) -> crate::ai::PendingAdd {
+        crate::ai::PendingAdd {
+            tool: "claude".into(),
+            account: None,
+            picked: PathBuf::from("/home/bob/other"),
+            team: false,
+            place,
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let start = dir.path().canonicalize().unwrap();
+    let picker = || crate::folder_picker::FolderPicker::new(&start, &start, Vec::new());
+    for closed_has_picker in [false, true] {
+        let (app, fx) = window(&[]);
+        let mut app = TiedApp(app);
+        let other = app.places.test_add("alice@h");
+        for place in [fx.place, other, PlaceId::LOCAL] {
+            session(&mut app, place);
+        }
+        let (picked_on, added_on) = if closed_has_picker {
+            (fx.place, other)
+        } else {
+            (other, fx.place)
+        };
+        app.folder_picker = Some((picker(), crate::folder_picker::PickFor::AddFolder(picked_on)));
+        app.ai.pending_add = Some(pending(added_on));
+        lifecycle::disconnect_place(&mut app, fx.place);
+        let left: Vec<PlaceId> = (app.ai.sessions.iter()).map(|s| s.tab.place()).collect();
+        assert_eq!(left, vec![other, PlaceId::LOCAL], "{closed_has_picker}");
+        assert_eq!(app.folder_picker.is_some(), !closed_has_picker);
+        assert_eq!(app.ai.pending_add.is_some(), closed_has_picker);
+    }
+}
+
+/// The closed place's queued login goes; another place's stays queued.
+#[test]
+fn closing_a_place_drops_its_queued_login_only() {
+    let (app, fx) = window(&[]);
+    let mut app = TiedApp(app);
+    let other = app.places.test_add("alice@h");
+    app.remote_ui.pending_login = vec![fx.place, other];
+    lifecycle::disconnect_place(&mut app, fx.place);
+    assert_eq!(app.remote_ui.pending_login, vec![other]);
+}
+
+/// The ssh master answers no more and hangs on its check.
+struct Stuck {
+    entered: Arc<AtomicBool>,
+    release: Arc<AtomicBool>,
+}
+
+impl Connector for Stuck {
+    fn master_alive(&mut self) -> bool {
+        self.entered.store(true, Ordering::Relaxed);
+        let end = Instant::now() + Duration::from_secs(30);
+        while !self.release.load(Ordering::Relaxed) && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        false
+    }
+    fn launch(&mut self, _: bool, _: &Stop) -> Attempt {
+        Attempt {
+            result: Err(ConnectError::MasterGone),
+            installed: false,
+        }
+    }
+}
+
+/// A supervisor that does not stop and an `ssh -O exit` that hangs never hold the close (it
+/// returns at once) and the window's close waits for them only within its bound.
+#[test]
+fn a_hung_master_and_supervisor_do_not_hold_the_close() {
+    let mut w = Tied(world(true, vec![Script::Ok]));
+    let a = connect_place(&mut w, "bob@h");
+    let entered = Arc::new(AtomicBool::new(false));
+    let release = Arc::new(AtomicBool::new(false));
+    {
+        let SshState::Live(live) = &mut w.app.places.ssh_mut(a).unwrap().state else {
+            panic!("live");
+        };
+        let stuck = Stuck {
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+        };
+        let fs = live.server.clone().unwrap();
+        let sup = Supervisor::start(fs, Box::new(stuck), Box::new(Hold { first: true }));
+        live.life = Some(lifecycle::life_with(&live.remote, Some(sup)));
+    }
+    let held = Arc::clone(&release);
+    *w.fake.on_close.lock().unwrap() = Some(Arc::new(move || {
+        let end = Instant::now() + Duration::from_secs(30);
+        while !held.load(Ordering::Relaxed) && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }));
+    w.fake.handles.lock().unwrap()[0].kill();
+    wait_until("the supervisor to hang on the master", || {
+        entered.load(Ordering::Relaxed)
+    });
+    let started = Instant::now();
+    lifecycle::close_place_asking(&mut w.app, a);
+    let close = started.elapsed();
+    assert!(w.app.places.ssh(a).is_none());
+    let started = Instant::now();
+    crate::remote::shutdown(&mut w.app);
+    let quit = started.elapsed();
+    release.store(true, Ordering::Relaxed);
+    assert!(close < Duration::from_millis(500), "the close took {close:?}");
+    assert!(
+        quit <= crate::remote::CLOSE_WAIT * 5,
+        "the window's close took {quit:?}"
+    );
+}
+
+/// Save all with a server save still out: the place closes once the save lands, with the
+/// text on the server.
+#[test]
+fn save_all_closes_the_place_once_its_save_lands() {
+    let (app, fx) = window(&[("a.txt", "a\n")]);
+    let mut app = TiedApp(app);
+    open(&mut app, &fx.local.join("a.txt"));
+    append(&mut app, "x\n");
+    fx.handle.cut();
+    lifecycle::close_place_asking(&mut app, fx.place);
+    assert_eq!(leave_asked(&app), Some(Leave::Place(fx.place)));
+    answer(&mut app, 0);
+    assert!(crate::place_jobs::pending(&app) > 0, "the save is out");
+    assert_eq!(app.remote_ui.leaving, Some(Leave::Place(fx.place)));
+    assert!(app.places.ssh(fx.place).is_some(), "the place waits for its save");
+    fx.handle.heal();
+    settle(&mut app, "the close after the save", |a| a.places.ssh(fx.place).is_none());
+    assert_eq!(fs::read_to_string(fx.server.join("a.txt")).unwrap(), "a\nx\n");
+    let closed = app.tf("rleave.closed", &[("target", &TARGET)]);
+    assert!(notices(&app).contains(&closed), "{}", notices(&app));
+}
+
+/// Closing a place while a connect to its target runs (Enter on its header, then its x) ends
+/// that connect too: it would bring the place back.
+#[test]
+fn closing_a_place_ends_a_connect_to_its_target() {
+    let mut w = Tied(world(true, vec![Script::Ok, Script::UntilCancelled]));
+    sleeping_login(&w);
+    let a = connect_place(&mut w, "bob@h");
+    supervise(&mut w.app, a, Hold { first: true });
+    w.fake.handles.lock().unwrap()[0].kill();
+    run_until(&mut w.app, "bob@h's login", |app| relogin(app, a).is_some());
+    crate::commands::remote::slash(&mut w.app, "bob@h").unwrap();
+    run_until(&mut w.app, "the connect to bob@h", |app| {
+        stage_is(app, |s| matches!(s, Stage::Progress(_)))
+    });
+    lifecycle::close_place_asking(&mut w.app, a);
+    assert!(w.app.places.ssh(a).is_none());
+    assert!(w.app.remote_ui.connect.is_none(), "the connect to bob@h ended");
+    assert!(w.app.remote_ui.handover.is_none());
+    let fake = Arc::clone(&w.fake);
+    run_until(&mut w.app, "the connect's worker to stop", |_| {
+        fake.cancelled_seen.load(Ordering::Relaxed)
+    });
+    assert!(w.app.places.all().is_empty(), "no place came back");
+}
+
+/// USER-13: Retry on a place whose link closed for good connects again by itself (no "disconnect
+/// and connect again") and the same place takes the new link.
+#[test]
+fn retry_on_a_closed_link_connects_again_into_the_same_place() {
+    let mut w = Tied(world(true, vec![Script::Ok, Script::Ok]));
+    let a = connect_place(&mut w, "bob@h");
+    let old = remote_of(&w.app, a);
+    old.shutdown(true);
+    assert_eq!(link_state(&w.app, a), Some(LinkState::Closed));
+    w.app.notices.clear();
+    lifecycle::reconnect_place(&mut w.app, a);
+    assert!(w.app.remote_ui.connect.is_some(), "{}", notices(&w.app));
+    let again = w.app.tf("rleave.connecting_again", &[("target", &"bob@h")]);
+    assert_eq!(notices(&w.app), again);
+    run_until(&mut w.app, "the picker", |app| app.folder_picker.is_some());
+    pick(&mut w.app, "/home/bob/proj");
+    run_until(&mut w.app, "the same place connected again", |app| {
+        app.remote_ui.handover.is_none() && link_state(app, a) == Some(LinkState::Connected)
+    });
+    let ids: Vec<PlaceId> = w.app.places.all().iter().map(|s| s.id()).collect();
+    assert_eq!(ids, vec![a], "one place on bob@h");
+}
