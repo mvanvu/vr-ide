@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 
 use vr_remote::remote::LinkState;
+use vr_remote::ssh::install::Uninstalled;
 use vr_remote::ssh::scripts::InstallDir;
 
 use crate::app::App;
@@ -31,10 +32,10 @@ use super::lifecycle::{self, Leave};
 const LISTED: usize = 10;
 
 /// The helper removal a forget asks of the place's close ([`super::end_place_then`]): the
-/// install folder, and where its outcome goes (`true`: removed).
+/// install folder, and where its outcome goes (`None`: it failed).
 pub(crate) struct Uninstall {
     pub(crate) dir: InstallDir,
-    pub(crate) done: Sender<bool>,
+    pub(crate) done: Sender<Option<Uninstalled>>,
 }
 
 /// A helper removal still running on the close's worker; [`tick`] says how it ended.
@@ -43,7 +44,7 @@ pub(crate) struct Removal {
     target: String,
     /// The install folder, as the user wrote it (`~/.vr-ide-server`).
     dir: String,
-    rx: Receiver<bool>,
+    rx: Receiver<Option<Uninstalled>>,
 }
 
 /// What happens to the helper vr-ide installed on the place's server, decided by code.
@@ -97,6 +98,9 @@ pub(crate) fn ask(app: &mut App, id: PlaceId) {
             app.tf("rforget.ask_recovery_many", &a),
         ));
     }
+    if unmatched(app, id) {
+        parts.push(app.tf("rforget.ask_unmatched", &[("target", &target)]));
+    }
     parts.push(app.t("rforget.ask_ssh").to_string());
     let title = app.tf("rforget.title", &[("target", &target)]);
     let buttons = [app.t("rforget.forget"), app.t("dialog.cancel")];
@@ -132,6 +136,7 @@ pub fn answer(app: &mut App, id: PlaceId, files: &[PathBuf]) {
     };
     let target = crate::ai::remote::host(app, id);
     let helper = helper_plan(app, id);
+    let copies_unmatched = unmatched(app, id);
     let (then, removal) = match &helper {
         Helper::Remove(dir) => {
             let (tx, rx) = mpsc::channel();
@@ -198,6 +203,10 @@ pub fn answer(app: &mut App, id: PlaceId, files: &[PathBuf]) {
         let text = app.tf("rforget.recent_failed", &[("target", &target)]);
         app.warn(text);
     }
+    if copies_unmatched {
+        let text = app.tf("rforget.recovery_unmatched", &[("target", &target)]);
+        app.warn(text);
+    }
 }
 
 /// The helper of SSH place `id` (see [`Helper`]): removed only over the place's own link while
@@ -228,8 +237,9 @@ fn helper_plan(app: &App, id: PlaceId) -> Helper {
     }
 }
 
-/// Whether place `s` has connected in this run, so its server's host name and helper install
-/// id (its recovery prefix) are known; a place restored from the session has neither yet.
+/// Whether place `s`'s server host name and helper install id (its recovery prefix) are known:
+/// it connected in this run, or its session entry kept them. A place restored from an entry
+/// written before they were kept has neither until it connects.
 fn known_server(s: &crate::places::SshWorkspace) -> bool {
     !(s.host.is_empty() && s.install_id == [0; 16])
 }
@@ -251,18 +261,34 @@ pub(crate) fn recovery_files(app: &App, id: PlaceId) -> Vec<PathBuf> {
 /// The files of `dir` named `<…>-<prefix>@<…>` that are regular files of this user (a link
 /// is never followed).
 fn copies_with_prefix(dir: &Path, prefix: &str) -> Vec<PathBuf> {
+    let tail = format!("-{prefix}");
+    copies(dir, &|head| head.ends_with(&tail))
+}
+
+/// Whether SSH place `id`'s recovery copies cannot be told apart from other places': its
+/// server is not known ([`known_server`]) while the recovery folder holds copies of some SSH
+/// place. The question and a notice then say to connect and Forget again.
+fn unmatched(app: &App, id: PlaceId) -> bool {
+    let (Some(dir), Some(s)) = (app.recovery_dir.as_deref(), app.places.ssh(id)) else {
+        return false;
+    };
+    !known_server(s) && !copies(dir, &|head| head.contains("-ssh-")).is_empty()
+}
+
+/// The regular files of this user in `dir` (a link is never followed) whose name has an `@`
+/// and whose part before the first `@` passes `keep`, sorted.
+fn copies(dir: &Path, keep: &dyn Fn(&str) -> bool) -> Vec<PathBuf> {
     let Ok(rd) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
     let me = rustix::process::getuid().as_raw();
-    let tail = format!("-{prefix}");
     let mut out: Vec<PathBuf> = rd
         .flatten()
         .filter(|e| {
             e.file_name()
                 .to_str()
                 .and_then(|n| n.split_once('@'))
-                .is_some_and(|(head, _)| head.ends_with(&tail))
+                .is_some_and(|(head, _)| keep(head))
         })
         .map(|e| e.path())
         .filter(|p| {
@@ -306,26 +332,36 @@ pub fn tick(app: &mut App) {
     }
     let mut ended = Vec::new();
     app.remote_ui.removals.retain(|r| match r.rx.try_recv() {
-        Ok(removed) => {
-            ended.push((r.target.clone(), r.dir.clone(), removed));
+        Ok(outcome) => {
+            ended.push((r.target.clone(), r.dir.clone(), outcome));
             false
         }
         Err(mpsc::TryRecvError::Empty) => true,
         Err(mpsc::TryRecvError::Disconnected) => {
-            ended.push((r.target.clone(), r.dir.clone(), false));
+            ended.push((r.target.clone(), r.dir.clone(), None));
             false
         }
     });
-    for (target, dir, removed) in ended {
-        if removed {
-            let text = app.tf("rforget.helper_removed", &[("target", &target)]);
-            app.info(text);
-        } else {
-            let text = app.tf(
-                "rforget.helper_failed",
-                &[("target", &target), ("dir", &dir)],
-            );
-            app.warn(text);
+    for (target, dir, outcome) in ended {
+        match outcome {
+            Some(Uninstalled::Removed) => {
+                let text = app.tf("rforget.helper_removed", &[("target", &target)]);
+                app.info(text);
+            }
+            Some(Uninstalled::InUse) => {
+                let text = app.tf(
+                    "rforget.helper_in_use",
+                    &[("target", &target), ("dir", &dir)],
+                );
+                app.info(text);
+            }
+            None => {
+                let text = app.tf(
+                    "rforget.helper_failed",
+                    &[("target", &target), ("dir", &dir)],
+                );
+                app.warn(text);
+            }
         }
         app.dirty = true;
     }

@@ -222,6 +222,15 @@ pub struct SshSection {
     pub target: String,
     pub folders: Vec<PathBuf>,
     pub expanded: Vec<PathBuf>,
+    /// The host name the server reported, saved once the place has connected (empty: not
+    /// known, as in entries written before it was kept). With `install_id` it names the
+    /// place's recovery copies ([`crate::recovery::place_prefix`]), so Forget finds them
+    /// before the place connects again.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub host: String,
+    /// The helper's install id on that server, 32 lowercase hex digits (empty: not known).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub install_id: String,
 }
 
 impl SshSection {
@@ -246,8 +255,52 @@ impl SshSection {
             target: e.host,
             folders: e.folders,
             expanded: kept,
+            ..Default::default()
         })
     }
+
+    /// The entry with the server it names: `host` and `install_id` as the place has them, kept
+    /// only when the id is 32 lowercase hex digits (not all zero) and the host is at most 255
+    /// bytes without control characters; else neither is kept.
+    fn with_server(mut self, host: &str, install_id: &str) -> SshSection {
+        if parse_install_id(install_id).is_some() && host_ok(host) {
+            self.host = host.to_string();
+            self.install_id = install_id.to_string();
+        }
+        self
+    }
+
+    /// The server's host name and helper install id, when the entry keeps them.
+    pub fn server(&self) -> Option<(String, [u8; 16])> {
+        let id = parse_install_id(&self.install_id)?;
+        host_ok(&self.host).then(|| (self.host.clone(), id))
+    }
+}
+
+/// A server host name an entry may keep: at most 255 bytes, no control character.
+fn host_ok(host: &str) -> bool {
+    host.len() <= 255 && !host.chars().any(char::is_control)
+}
+
+/// An install id written as 32 lowercase hex digits, not all zero (zero means not known).
+fn parse_install_id(s: &str) -> Option<[u8; 16]> {
+    if s.len() != 32
+        || !s
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return None;
+    }
+    let mut id = [0u8; 16];
+    for (i, b) in id.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).ok()?;
+    }
+    (id != [0; 16]).then_some(id)
+}
+
+/// `id` as 32 lowercase hex digits.
+fn install_id_hex(id: &[u8; 16]) -> String {
+    id.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// A file tab. Lines and columns count from 0, columns in characters.
@@ -644,12 +697,14 @@ fn restore_places(app: &mut App, entries: &[SshSection], recent: bool) {
             continue;
         }
         let id = app.places.reserve_id();
-        // The server's own host name and install id come with the connection.
+        // The server's host name and install id as saved (S15); an older entry has neither,
+        // and the connection brings them.
+        let (host, install_id) = e.server().unwrap_or_default();
         let mut ws = SshWorkspace::new(
             id,
             e.target.clone(),
-            String::new(),
-            [0; 16],
+            host,
+            install_id,
             SshState::Disconnected { gave_up: false },
         );
         for f in &e.folders {
@@ -1316,6 +1371,7 @@ fn ssh_sections(app: &App) -> Vec<SshSection> {
                 .map(|sec| sec.tree.expanded.iter().cloned().collect())
                 .unwrap_or_default();
             SshSection::checked(&s.target, folders, &expanded)
+                .map(|e| e.with_server(&s.host, &install_id_hex(&s.install_id)))
         })
         .take(MAX_SSH)
         .collect()
@@ -1357,7 +1413,7 @@ pub fn sanitize(mut s: Session) -> Session {
             SshSection {
                 target: r.host,
                 folders: r.folders,
-                expanded: Vec::new(),
+                ..Default::default()
             },
         );
     }
@@ -1366,7 +1422,10 @@ pub fn sanitize(mut s: Session) -> Session {
     let mut targets: Vec<String> = Vec::new();
     s.ssh = std::mem::take(&mut s.ssh)
         .into_iter()
-        .filter_map(|e| SshSection::checked(&e.target, e.folders, &e.expanded))
+        .filter_map(|e| {
+            SshSection::checked(&e.target, e.folders, &e.expanded)
+                .map(|c| c.with_server(&e.host, &e.install_id))
+        })
         .filter(|e| {
             let new = !targets.contains(&e.target);
             targets.push(e.target.clone());

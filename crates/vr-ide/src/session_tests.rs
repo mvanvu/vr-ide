@@ -1158,6 +1158,7 @@ fn ssh_restored_disconnected_no_spawn() {
             target: "bob@devbox".into(),
             folders: vec![t.api.clone()],
             expanded: vec![t.api.join("src")],
+            ..Default::default()
         }]
     );
     close(app);
@@ -1323,6 +1324,7 @@ fn old_remote_section_migrates() {
             target: "bob@devbox".into(),
             folders: vec![PathBuf::from("/home/bob/p")],
             expanded: Vec::new(),
+            ..Default::default()
         }]
     );
 
@@ -1333,6 +1335,7 @@ fn old_remote_section_migrates() {
             PathBuf::from("/etc"),
             PathBuf::from(format!("{folder}/a/../b")),
         ],
+        ..Default::default()
     };
     let mut ssh = vec![
         entry("-oProxyCommand=x", "/home/bob/p"),
@@ -1364,6 +1367,7 @@ fn qc_s11_hostile_ssh_entries() {
         target: t.into(),
         folders: vec![PathBuf::from(f)],
         expanded: vec![],
+        ..Default::default()
     };
     let mut ssh = vec![mk("bob@h", "/home/../etc"), mk("-oProxyCommand=x", "/p")];
     ssh.extend((0..50).map(|n| mk(&format!("bob@h{n}"), "/p")));

@@ -17,5 +17,5 @@ pub mod scripts;
 
 pub use argv::SshEndpoint;
 pub use control::ControlMaster;
-pub use install::{ConnectOptions, connect, uninstall};
+pub use install::{ConnectOptions, Uninstalled, connect, uninstall};
 pub use scripts::InstallDir;

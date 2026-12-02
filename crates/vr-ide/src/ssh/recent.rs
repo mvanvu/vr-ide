@@ -122,7 +122,10 @@ pub fn remove_target(path: &Path, target: &super::Target) -> std::io::Result<Vec
     if !list.iter().any(|e| reaches(e, target)) {
         return Ok(list);
     }
-    store(path, list.into_iter().filter(|e| !reaches(e, target)).collect())
+    store(
+        path,
+        list.into_iter().filter(|e| !reaches(e, target)).collect(),
+    )
 }
 
 /// Writes `list` to `path` (cut to fit [`MAX_BYTES`]) and returns what was written.

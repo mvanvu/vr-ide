@@ -26,7 +26,7 @@ use vr_remote::error::{ConnectError, Step};
 use vr_remote::remote::Remote;
 use vr_remote::ssh::argv::{SshEndpoint, clean_path, find_ssh};
 use vr_remote::ssh::control::{ControlMaster, user_config};
-use vr_remote::ssh::install::{self, ConnectOptions};
+use vr_remote::ssh::install::{self, ConnectOptions, Uninstalled};
 use vr_remote::ssh::scripts::InstallDir;
 use vr_remote::supervisor::{Connector, SshConnector};
 
@@ -87,8 +87,8 @@ pub trait Backend: Send + Sync {
     fn close(&self, link: &Link);
     /// Removes the helper vr-ide installed in `dir` on the host, over the link's master (no new
     /// login); Forget SSH target (AC-S7) calls it after the place's helper ended and before the
-    /// master closes.
-    fn uninstall(&self, link: &Link, dir: &InstallDir) -> Result<(), ConnectError>;
+    /// master closes. `InUse`: another vr-ide still runs that helper, so it was left in place.
+    fn uninstall(&self, link: &Link, dir: &InstallDir) -> Result<Uninstalled, ConnectError>;
     /// What the reconnect supervisor of a remote window runs after a drop: the same endpoint,
     /// master and options as the connect the user started (SEC-R17, SEC-R25). `None`: no
     /// reconnect (a test backend without one).
@@ -142,7 +142,7 @@ impl Backend for SshBackend {
         link.cm.close(&link.ep);
     }
 
-    fn uninstall(&self, link: &Link, dir: &InstallDir) -> Result<(), ConnectError> {
+    fn uninstall(&self, link: &Link, dir: &InstallDir) -> Result<Uninstalled, ConnectError> {
         install::uninstall(&link.ep, &link.cm, dir)
     }
 

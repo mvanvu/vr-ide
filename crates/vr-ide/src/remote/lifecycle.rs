@@ -440,7 +440,10 @@ fn ask_not_same(app: &mut App, id: PlaceId, why: &FailReason) {
         &[app.t("rleave.disconnect"), app.t("rleave.keep_open")],
     );
     dialog.selected = 1;
-    app.open_dialog(DialogWidget::Confirm(dialog), DialogAction::RemoteNotSame(id));
+    app.open_dialog(
+        DialogWidget::Confirm(dialog),
+        DialogAction::RemoteNotSame(id),
+    );
 }
 
 /// The SSH place a command without an object acts on (`remote.disconnect`, `remote.retry`),
@@ -735,8 +738,7 @@ pub fn answer_leave(app: &mut App, leave: Leave, button: usize) {
         (true, 1) => match app.keep_discarded(&mine) {
             Ok(files) => {
                 if !files.is_empty() {
-                    let list: Vec<String> =
-                        files.iter().map(|f| f.display().to_string()).collect();
+                    let list: Vec<String> = files.iter().map(|f| f.display().to_string()).collect();
                     let text = app.tf("quit.kept", &[("files", &list.join(", "))]);
                     match leave {
                         Leave::Quit => app.exit_messages.push(text),
@@ -762,8 +764,7 @@ fn leave_when_saved(app: &mut App) {
         return;
     }
     app.remote_ui.leaving = None;
-    let unsaved =
-        (0..app.docs.len()).any(|i| in_leave(app, i, leave) && app.docs[i].is_modified());
+    let unsaved = (0..app.docs.len()).any(|i| in_leave(app, i, leave) && app.docs[i].is_modified());
     if unsaved {
         let text = app.t("rleave.not_saved").to_string();
         app.warn(text);
@@ -909,7 +910,10 @@ pub fn reconnect_place(app: &mut App, id: PlaceId) {
             super::reconnect(app, id);
         }
         Some((LinkState::Failed(why), _))
-            if matches!(why, FailReason::DifferentServer | FailReason::DifferentFolder) =>
+            if matches!(
+                why,
+                FailReason::DifferentServer | FailReason::DifferentFolder
+            ) =>
         {
             ask_not_same(app, id, &why);
         }

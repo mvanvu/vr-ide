@@ -142,9 +142,8 @@ impl RemoteUi {
     /// (Forget SSH target, AC-S7). `false`: the file could not be rewritten (the entries are
     /// gone from this window's list all the same).
     pub fn forget_recent(&mut self, target: &crate::ssh::Target) -> bool {
-        self.recent.retain(|e| {
-            !crate::ssh::Target::parse(&e.host).is_some_and(|t| t.same_place(target))
-        });
+        self.recent
+            .retain(|e| !crate::ssh::Target::parse(&e.host).is_some_and(|t| t.same_place(target)));
         match &self.recent_file {
             Some(file) => match remote_recent::remove_target(file, target) {
                 Ok(list) => {
@@ -1048,8 +1047,7 @@ fn end_later(app: &mut App, end: Ending) {
         bounded(move || remote.shutdown(true));
         bounded(move || drop((watch, git)));
         if let (Some(u), Some(link)) = (uninstall, link.as_ref()) {
-            let removed = backend.uninstall(link, &u.dir).is_ok();
-            let _ = u.done.send(removed);
+            let _ = u.done.send(backend.uninstall(link, &u.dir).ok());
         }
         if let Some(link) = link {
             close_now(&backend, link);

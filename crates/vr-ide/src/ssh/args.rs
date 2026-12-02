@@ -227,6 +227,8 @@ struct Parsed {
     opts: Vec<Opt>,
     /// Index of the destination word.
     dest: Option<usize>,
+    /// How many of `opts` come before the destination word.
+    before: usize,
 }
 
 /// Where a walk over the words ended: the state the next word would be read in.
@@ -247,6 +249,7 @@ enum Next {
 fn walk(words: &[&str]) -> (Result<Parsed, LineError>, Next) {
     let mut opts = Vec::new();
     let mut dest = None;
+    let mut before = 0;
     let mut terminated = false;
     let mut i = 0;
     let n = words.len();
@@ -291,6 +294,7 @@ fn walk(words: &[&str]) -> (Result<Parsed, LineError>, Next) {
         }
         if dest.is_none() && i < n {
             dest = Some(i);
+            before = opts.len();
             i += 1;
             if !terminated && i < n {
                 continue;
@@ -305,7 +309,7 @@ fn walk(words: &[&str]) -> (Result<Parsed, LineError>, Next) {
         (Some(_), false) if i < n => Next::Command,
         (Some(_), false) => Next::Option { dest_seen: true },
     };
-    (Ok(Parsed { opts, dest }), next)
+    (Ok(Parsed { opts, dest, before }), next)
 }
 
 /// The destination word as ssh takes it: `[user@]host`, `[user@]v6-address` or
@@ -343,6 +347,8 @@ pub struct Line {
     words: Vec<String>,
     target: Target,
     opts: Vec<Opt>,
+    /// How many of `opts` come before the destination word.
+    before: usize,
 }
 
 impl Line {
@@ -364,6 +370,7 @@ impl Line {
             words,
             target,
             opts: parsed.opts,
+            before: parsed.before,
         })
     }
 
@@ -406,20 +413,32 @@ impl Line {
         &self.target
     }
 
-    /// Whether this line's ssh goes to `t` ([`Target::same_place`]): the destination's host,
-    /// its user (else the last `-l`), and the port of the last `-p` (else the destination's own,
-    /// else 22).
+    /// Whether this line's ssh goes to `t` ([`Target::same_place`]). The first value wins, as
+    /// in OpenSSH: a `-l` / `-p` before the destination word beats the destination's own user /
+    /// port, which beats one after it; with none, port 22.
     pub fn reaches(&self, t: &Target) -> bool {
-        let last = |letter: char| {
-            (self.opts.iter().rev())
-                .find(|o| o.letter == letter)
-                .and_then(|o| o.value.clone())
+        let (head, tail) = self.opts.split_at(self.before.min(self.opts.len()));
+        let first = |opts: &[Opt], letter: char| {
+            (opts.iter().find(|o| o.letter == letter)).and_then(|o| o.value.clone())
         };
-        let port = last('p')
-            .and_then(|p| p.parse::<u16>().ok())
-            .or(self.target.port);
+        let user = (first(head, 'l'))
+            .or_else(|| self.target.user.clone())
+            .or_else(|| first(tail, 'l'));
+        let port = match first(head, 'p') {
+            Some(p) => Some(p),
+            None if self.target.port.is_some() => None,
+            None => first(tail, 'p'),
+        };
+        let port = match port {
+            Some(p) => match p.parse::<u16>() {
+                Ok(p) => Some(p),
+                // ssh refuses the line: it reaches nothing.
+                Err(_) => return false,
+            },
+            None => self.target.port,
+        };
         let dest = Target {
-            user: self.target.user.clone().or_else(|| last('l')),
+            user,
             port,
             ..self.target.clone()
         };

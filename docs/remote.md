@@ -159,11 +159,21 @@ longer offers it. One question names what goes, with **Cancel** selected:
   them);
 - its entry in the saved session (written at once) and its rows in `remote-recent` and
   `ssh-recent`;
-- the recovery copies of its unsaved server files that the question lists (count and names);
-- when it is connected, the helper vr-ide installed on the server (the helper's files in
-  `remote.install_dir` and its install id; the folder itself only when nothing else is left in
-  it), removed over the existing connection after the helper ended and before the connection
-  closes. When it is not connected, a notice says the helper stays on the server.
+- the recovery copies of its unsaved server files that the question lists (count and names).
+  The saved session keeps the server's host name and helper install id once the workspace has
+  connected, so the copies are found even before it connects again. An entry saved before vr-ide
+  kept them has neither: the question and a notice then say its copies cannot be matched and are
+  kept; connect to it, then Forget it again to delete them;
+- its control socket folder under `<state>/cm/` (vr-ide's own master only);
+- when it is connected, the helper vr-ide installed on the server, removed over the existing
+  connection after the helper ended and before the connection closes: in each version folder of
+  `remote.install_dir` (named `<version>-<12 hex digits>`) the `vr-server` file, its `log` and
+  rotated `log.*`, then the version folder if it is empty. The server's `install-id` file (its
+  identity marker, not a credential) and the temp file of an upload in progress stay, so other
+  vr-ide windows or machines on that account still recognise the server; the install folder goes
+  only when nothing else is left in it. When another vr-ide still runs that helper, nothing is
+  removed and a notice says it was left in place; when a file cannot be removed, a notice says the
+  helper stays. When the workspace is not connected, a notice says the helper stays on the server.
 
 vr-ide never touches `~/.ssh` (keys, `known_hosts`, `config`) or your own ControlPath master, and
 keeps no passwords. Another SSH workspace on the same server (the same helper) keeps that server's

@@ -653,9 +653,7 @@ pub(crate) fn record(app: &mut App, text: &str, base: PathBuf) {
 /// target, AC-S7). `false`: the file could not be rewritten (the lines are gone from this
 /// window's list all the same).
 pub(crate) fn forget_target(app: &mut App, target: &ssh::Target) -> bool {
-    app.ssh
-        .recent
-        .retain(|e| !ssh::recent::reaches(e, target));
+    app.ssh.recent.retain(|e| !ssh::recent::reaches(e, target));
     let Some(file) = &app.ssh.recent_file else {
         return true;
     };
