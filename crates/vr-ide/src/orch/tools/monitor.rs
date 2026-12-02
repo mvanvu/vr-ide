@@ -20,8 +20,8 @@
 //! - `monitor_ack` (leader only): `done` (with what was done) or `declined` (with why) for one
 //!   open run-fix the leader can see; anything else is answered as unknown.
 //! - [`check_monitor_init`]: the monitor session's init event must list exactly Read, Grep, Glob
-//!   and report_findings and no plugin; [`ToolEnv::monitor_init`] also refuses that stage's report
-//!   when it does not.
+//!   and report_findings and no plugin; a stage's report is taken only after
+//!   [`ToolEnv::monitor_init`] returned Ok for it (fail closed), and never after an Err.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
@@ -148,16 +148,70 @@ struct Slot {
     reported: bool,
     /// The init event was not the monitor's: its report is refused.
     refused: Option<String>,
+    /// The init event passed [`check_monitor_init`]; until then the report is refused.
+    init_ok: bool,
 }
+
+impl Slot {
+    /// A failed check sticks: a later good init event does not clear it.
+    fn note_init(&mut self, r: &Result<(), String>) {
+        match r {
+            Ok(()) => self.init_ok = self.refused.is_none(),
+            Err(why) => {
+                self.refused = Some(why.clone());
+                self.init_ok = false;
+            }
+        }
+    }
+}
+
+/// The (number, proposal hash) of override entries.
+pub type OverrideKeys = HashSet<(u32, String)>;
 
 /// What one leader grant has already been told.
 #[derive(Default)]
 struct GrantView {
     checkpoints: u32,
-    /// Overrides (number, proposal hash) the grant had when it started: in its system prompt.
-    overrides_at_start: HashSet<(u32, String)>,
+    /// Overrides the grant had when it started (its system prompt); None until a baseline could
+    /// be taken (no state dir yet, or the listing could not be read).
+    overrides_at_start: Option<OverrideKeys>,
     /// Proposals whose `landed:` note this grant got, or that had landed when it started.
     landed_known: HashSet<String>,
+    /// The landings of the store were taken into `landed_known` (false until a store is set).
+    landed_baselined: bool,
+}
+
+impl GrantView {
+    /// Takes what the grant is missing of its baseline from what is there now; a part already
+    /// taken is kept, so the call order of pin, set_monitor and monitor_status does not matter.
+    fn fill_baseline(&mut self, state: Option<&PathBuf>, store: Option<&Arc<Mutex<MonitorStore>>>) {
+        if self.overrides_at_start.is_none()
+            && let Some(state) = state
+            && let Ok(listing) = mon_override::list(state)
+        {
+            self.overrides_at_start = Some(
+                listing
+                    .kept
+                    .into_iter()
+                    .map(|e| (e.n, e.proposal_hash))
+                    .collect(),
+            );
+        }
+        if !self.landed_baselined
+            && let Some(store) = store
+        {
+            // The handle's data, not a reload: no file lock is taken on the caller's thread.
+            let s = lock(store);
+            self.landed_known.extend(
+                s.data()
+                    .proposals
+                    .iter()
+                    .filter(|p| landed(p.state))
+                    .map(|p| p.proposal.id.clone()),
+            );
+            self.landed_baselined = true;
+        }
+    }
 }
 
 #[derive(Default)]
@@ -165,7 +219,24 @@ struct Desk {
     store: Option<Arc<Mutex<MonitorStore>>>,
     state: Option<PathBuf>,
     stages: Vec<Slot>,
+    /// Init results of stages the runtime had not opened yet; the slot takes them when opened.
+    early_inits: Vec<(String, Result<(), String>)>,
     grants: HashMap<String, GrantView>,
+}
+
+impl Desk {
+    /// The view of `grant`, made now (baselined with what exists) when it has none.
+    fn view(&mut self, grant: &str) -> &mut GrantView {
+        let Desk {
+            store,
+            state,
+            grants,
+            ..
+        } = self;
+        let v = grants.entry(grant.to_owned()).or_default();
+        v.fill_baseline(state.as_ref(), store.as_ref());
+        v
+    }
 }
 
 /// The monitor part of [`ToolEnv`].
@@ -214,50 +285,94 @@ impl ToolEnv {
         let mut d = lock(&self.monitor.0);
         d.store = Some(store);
         d.state = Some(state);
+        // Grants that started before the handle came get the baseline they could not take.
+        let Desk {
+            store,
+            state,
+            grants,
+            ..
+        } = &mut *d;
+        for v in grants.values_mut() {
+            v.fill_baseline(state.as_ref(), store.as_ref());
+        }
     }
 
-    /// The runtime started a stage (M6b): its token's report is checked against `input`.
+    /// The runtime started a stage (M6b): its token's report is checked against `input`, and
+    /// taken only once its init event passed [`ToolEnv::monitor_init`].
     pub fn open_monitor_stage(&self, scan_id: &str, stage: Stage, input: StageInput) {
         let key = monitor_key(scan_id, stage);
         let mut d = lock(&self.monitor.0);
-        d.stages.retain(|s| s.key != key);
-        if d.stages.len() >= MAX_STAGES {
-            d.stages.remove(0);
-        }
-        d.stages.push(Slot {
-            key,
+        let mut slot = Slot {
+            key: key.clone(),
             input: Arc::new(input),
             reported: false,
             refused: None,
-        });
+            init_ok: false,
+        };
+        // Opened again: the session's init result stays.
+        if let Some(i) = d.stages.iter().position(|s| s.key == key) {
+            let old = d.stages.remove(i);
+            (slot.refused, slot.init_ok) = (old.refused, old.init_ok);
+        }
+        if let Some(i) = d.early_inits.iter().position(|(k, _)| *k == key) {
+            let (_, r) = d.early_inits.remove(i);
+            slot.note_init(&r);
+        }
+        if d.stages.len() >= MAX_STAGES {
+            d.stages.remove(0);
+        }
+        d.stages.push(slot);
     }
 
     /// The stage ended: its report can no longer be taken.
     pub fn close_monitor_stage(&self, scan_id: &str, stage: Stage) {
         let key = monitor_key(scan_id, stage);
-        lock(&self.monitor.0).stages.retain(|s| s.key != key);
+        let mut d = lock(&self.monitor.0);
+        d.stages.retain(|s| s.key != key);
+        d.early_inits.retain(|(k, _)| *k != key);
     }
 
-    /// Checks the stage's init event ([`check_monitor_init`]); on Err its report is refused from
-    /// now on and the runtime stops the stage.
+    /// Checks the stage's init event ([`check_monitor_init`]); only after Ok is its report taken,
+    /// on Err it is refused from now on and the runtime stops the stage. An init that comes
+    /// before the stage was opened is kept for it (a failed one sticks).
     pub fn monitor_init(&self, scan_id: &str, stage: Stage, init: &Init) -> Result<(), String> {
         let r = check_monitor_init(init);
-        if let Err(why) = &r {
-            let key = monitor_key(scan_id, stage);
-            let mut d = lock(&self.monitor.0);
-            if let Some(s) = d.stages.iter_mut().find(|s| s.key == key) {
-                s.refused = Some(why.clone());
-            }
+        let key = monitor_key(scan_id, stage);
+        let mut d = lock(&self.monitor.0);
+        if let Some(s) = d.stages.iter_mut().find(|s| s.key == key) {
+            s.note_init(&r);
+            return r;
         }
+        let kept = match d.early_inits.iter().position(|(k, _)| *k == key) {
+            Some(i) => {
+                let (_, old) = d.early_inits.remove(i);
+                if old.is_err() { old } else { r.clone() }
+            }
+            None => r.clone(),
+        };
+        // Bounded; an init dropped here leaves its stage without one, so its report is refused.
+        if d.early_inits.len() >= MAX_STAGES {
+            d.early_inits.drain(..1);
+        }
+        d.early_inits.push((key, kept));
         r
     }
 
     /// A leader grant starts (its run is pinned): what it already has, the overrides of its
-    /// system prompt and the landings before it, is never repeated to it.
-    pub fn start_leader_view(&self, session: usize) {
+    /// system prompt and the landings before it, is never repeated to it. `prompt_overrides`:
+    /// the (number, proposal hash) of the overrides its system prompt was built from
+    /// ([`mon_override::ForLeader::kept`]); None takes the listing as it is now.
+    pub fn start_leader_view(&self, session: usize, prompt_overrides: Option<OverrideKeys>) {
         let mut d = lock(&self.monitor.0);
-        let view = baseline(&d);
-        d.grants.insert(leader_key(session), view);
+        let key = leader_key(session);
+        d.grants.insert(
+            key.clone(),
+            GrantView {
+                overrides_at_start: prompt_overrides,
+                ..GrantView::default()
+            },
+        );
+        d.view(&key);
     }
 
     /// The leader session `key` ended: its checkpoint count and baseline go with it.
@@ -296,6 +411,13 @@ impl ToolEnv {
             };
             if let Some(why) = &slot.refused {
                 return Err(format!("{why}; nothing was stored"));
+            }
+            if !slot.init_ok {
+                return Err(
+                    "this session's init event was not checked as the monitor's; nothing was \
+                     stored"
+                        .into(),
+                );
             }
             if slot.reported {
                 return Err("this stage already reported; a stage reports once. Stop now.".into());
@@ -394,16 +516,12 @@ impl ToolEnv {
         let grant = leader_key(ctx.session);
         let (store, state, checkpoint) = {
             let mut d = lock(&self.monitor.0);
-            if !d.grants.contains_key(&grant) {
-                // No start was recorded (the run was not pinned): what exists now is taken as
-                // what the grant started with.
-                let view = baseline(&d);
-                d.grants.insert(grant.clone(), view);
-            }
-            let (store, state) = (d.store.clone(), d.state.clone());
-            let v = d.grants.entry(grant.clone()).or_default();
+            // No start recorded (the run was not pinned) or a part of it missing: what exists
+            // now is taken as what the grant started with.
+            let v = d.view(&grant);
             v.checkpoints = v.checkpoints.saturating_add(1);
-            (store, state, v.checkpoints)
+            let checkpoint = v.checkpoints;
+            (d.store.clone(), d.state.clone(), checkpoint)
         };
         let Some(store) = store else {
             return Ok(json!({
@@ -476,11 +594,18 @@ impl ToolEnv {
         };
         let listing = mon_override::list(&state).map_err(|e| e.to_string())?;
         let d = lock(&self.monitor.0);
-        let start = d.grants.get(grant).map(|v| &v.overrides_at_start);
+        // Without a baseline nothing is known to be new: listing all would repeat the prompt.
+        let Some(start) = d
+            .grants
+            .get(grant)
+            .and_then(|v| v.overrides_at_start.as_ref())
+        else {
+            return Ok(Vec::new());
+        };
         Ok(listing
             .kept
             .iter()
-            .filter(|e| start.is_none_or(|s| !s.contains(&(e.n, e.proposal_hash.clone()))))
+            .filter(|e| !start.contains(&(e.n, e.proposal_hash.clone())))
             .map(|e| json!({"entry": format!("OVR-{}", e.n), "text": e.text}))
             .collect())
     }
@@ -538,33 +663,6 @@ impl ToolEnv {
             "stored": true,
         }))
     }
-}
-
-/// What a grant starting now already has: the kept overrides (its system prompt) and the
-/// proposals that already landed.
-fn baseline(d: &Desk) -> GrantView {
-    let mut v = GrantView::default();
-    if let Some(state) = &d.state
-        && let Ok(listing) = mon_override::list(state)
-    {
-        v.overrides_at_start = listing
-            .kept
-            .into_iter()
-            .map(|e| (e.n, e.proposal_hash))
-            .collect();
-    }
-    if let Some(store) = &d.store {
-        // The handle's data, not a reload: no file lock is taken on the caller's thread.
-        let s = lock(store);
-        v.landed_known = s
-            .data()
-            .proposals
-            .iter()
-            .filter(|p| landed(p.state))
-            .map(|p| p.proposal.id.clone())
-            .collect();
-    }
-    v
 }
 
 /// The run-fix as the leader sees it: one line of data under the untrusted wrapper.
@@ -717,9 +815,10 @@ fn parse_proposal(v: &Value) -> Result<Proposal, String> {
 }
 
 /// Stores the accepted findings: a duplicate (same rule_ref and class as an open one) is merged
-/// into it, the rest numbered `F-<n>`. An open run-fix is any not yet acknowledged; rules and
-/// note findings merge only within their scan, so each scan's rules findings stay its own
-/// (its draft cites them).
+/// into it, the rest numbered `F-<n>`. A run-fix merges only into an open run-fix routed the
+/// same way (a leader one never vanishes into a user item, nor the reverse); rules and note
+/// findings merge only within their scan, so each scan's rules findings stay its own (its draft
+/// cites them).
 fn store_findings(
     file: &mut MonitorFile,
     scan_id: &str,
@@ -732,7 +831,7 @@ fn store_findings(
                 let r = &file.findings[k];
                 r.ack.is_none()
                     && if a.finding.class == FindingClass::RunFix {
-                        r.finding.class == FindingClass::RunFix
+                        r.finding.class == FindingClass::RunFix && r.user_item == a.user_item
                     } else {
                         r.scan_id == scan_id
                     }

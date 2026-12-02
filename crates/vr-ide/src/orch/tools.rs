@@ -64,7 +64,8 @@ use super::worker::{
 
 mod monitor;
 pub use monitor::{
-    FLAG_AFTER, StageInput, UNTRUSTED, check_monitor_init, monitor_tools, run_fix_flagged,
+    FLAG_AFTER, OverrideKeys, StageInput, UNTRUSTED, check_monitor_init, monitor_tools,
+    run_fix_flagged,
 };
 
 /// The longest a call waits for a run or an answer before it returns a handle; below the
@@ -2496,8 +2497,20 @@ impl ToolEnv {
     /// The pin is the grant's start for the monitor tools too: what it already has (overrides,
     /// landings) is never repeated by monitor_status ([`ToolEnv::start_leader_view`]).
     pub fn pin_run(&self, session: usize, run: super::worker::PinnedRun) {
+        self.pin_run_with_overrides(session, run, None);
+    }
+
+    /// [`ToolEnv::pin_run`] with the overrides the leader's system prompt was built from
+    /// ([`super::mon_override::ForLeader::kept`]): monitor_status lists only overrides beyond
+    /// them, so none added between the prompt and the pin is lost.
+    pub fn pin_run_with_overrides(
+        &self,
+        session: usize,
+        run: super::worker::PinnedRun,
+        prompt_overrides: Option<OverrideKeys>,
+    ) {
         lock(&self.pins).insert(super::mcp::leader_key(session), run);
-        self.start_leader_view(session);
+        self.start_leader_view(session, prompt_overrides);
     }
 
     /// The leader session `key` ([`super::mcp::leader_key`]) ended: its pin and its monitor

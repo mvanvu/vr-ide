@@ -37,6 +37,13 @@ struct Fx {
 }
 
 fn fixture() -> Fx {
+    let fx = fixture_without_store();
+    fx.env.set_monitor(fx.store.clone(), fx.state.clone());
+    fx
+}
+
+/// The runtime has not handed over its store handle yet ([`ToolEnv::set_monitor`]).
+fn fixture_without_store() -> Fx {
     let tmp = tempfile::Builder::new()
         .prefix("vr-m5b-tools-")
         .tempdir()
@@ -68,7 +75,6 @@ fn fixture() -> Fx {
     let store = Arc::new(Mutex::new(
         MonitorStore::open(&state, &repo, Access::Owner(lock)).unwrap(),
     ));
-    env.set_monitor(store.clone(), state.clone());
     Fx {
         env,
         store,
@@ -108,20 +114,30 @@ fn base() -> BTreeMap<String, BaseFile> {
     m
 }
 
-fn open_scan(fx: &Fx) {
-    fx.env.open_monitor_stage(
-        SCAN,
-        Stage::Scan,
-        StageInput {
-            lines: lines(),
-            base: None,
-            identifiers: Vec::new(),
-        },
+/// Opens a stage as the runtime does and passes its session's init event (the monitor's).
+fn open_stage(fx: &Fx, scan_id: &str, stage: Stage, input: StageInput) {
+    fx.env.open_monitor_stage(scan_id, stage, input);
+    assert_eq!(
+        fx.env.monitor_init(scan_id, stage, &init(EXACT, json!([]))),
+        Ok(())
     );
 }
 
+fn scan_input() -> StageInput {
+    StageInput {
+        lines: lines(),
+        base: None,
+        identifiers: Vec::new(),
+    }
+}
+
+fn open_scan(fx: &Fx) {
+    open_stage(fx, SCAN, Stage::Scan, scan_input());
+}
+
 fn open_draft(fx: &Fx) {
-    fx.env.open_monitor_stage(
+    open_stage(
+        fx,
         SCAN,
         Stage::Draft,
         StageInput {
@@ -355,15 +371,7 @@ fn a_duplicate_finding_merges_into_the_open_one() {
         scan_id: "s200".into(),
         stage: Stage::Scan,
     };
-    fx.env.open_monitor_stage(
-        "s200",
-        Stage::Scan,
-        StageInput {
-            lines: lines(),
-            base: None,
-            identifiers: Vec::new(),
-        },
-    );
+    open_stage(&fx, "s200", Stage::Scan, scan_input());
     let v = ok(call(
         &fx.env,
         Kind::ReportFindings,
@@ -508,15 +516,7 @@ fn the_leader_acks_done_or_declined_once() {
         scan_id: "s300".into(),
         stage: Stage::Scan,
     };
-    fx.env.open_monitor_stage(
-        "s300",
-        Stage::Scan,
-        StageInput {
-            lines: lines(),
-            base: None,
-            identifiers: Vec::new(),
-        },
-    );
+    open_stage(&fx, "s300", Stage::Scan, scan_input());
     ok(call(
         &fx.env,
         Kind::ReportFindings,
@@ -572,45 +572,47 @@ fn a_run_fix_unacknowledged_after_two_checkpoints_is_flagged() {
     assert_eq!(status(&fx)["checkpoint"], 1);
 }
 
+/// Stores proposal `id` as landed in `state` (Merged or Override).
+fn landed_before(fx: &Fx, id: &str, state: ProposalState) {
+    let p = crate::orch::mon_model::Proposal {
+        id: id.into(),
+        findings: vec!["F-1".into()],
+        kind: crate::orch::mon_model::ProposalKind::Text,
+        destination: crate::orch::mon_model::Destination::Override,
+        targets: vec![SKILL.into()],
+        edits: Vec::new(),
+        changes_row: crate::orch::mon_model::ChangesRow {
+            change: format!("Rule of {id}\nsecond line"),
+            target: SKILL.into(),
+            reason: "F-1".into(),
+        },
+        commit_message: String::new(),
+        rationale: String::new(),
+        content_hash: String::new(),
+        target_blobs: BTreeMap::new(),
+        safety: false,
+    };
+    fx.store
+        .lock()
+        .unwrap()
+        .update(|f| {
+            f.proposals.push(crate::orch::mon_model::ProposalRecord {
+                proposal: p,
+                scan_id: SCAN.into(),
+                state,
+                reject_reason: None,
+            })
+        })
+        .unwrap();
+}
+
 #[test]
 fn only_overrides_and_landings_newer_than_the_grant_start_are_listed() {
     let fx = fixture();
     let old = crate::orch::mon_override::tests::add(&fx.state, "P-1", "Read the board twice.");
     // A proposal that landed before the grant started.
-    let landed_before = |fx: &Fx, id: &str, state: ProposalState| {
-        let p = crate::orch::mon_model::Proposal {
-            id: id.into(),
-            findings: vec!["F-1".into()],
-            kind: crate::orch::mon_model::ProposalKind::Text,
-            destination: crate::orch::mon_model::Destination::Override,
-            targets: vec![SKILL.into()],
-            edits: Vec::new(),
-            changes_row: crate::orch::mon_model::ChangesRow {
-                change: format!("Rule of {id}\nsecond line"),
-                target: SKILL.into(),
-                reason: "F-1".into(),
-            },
-            commit_message: String::new(),
-            rationale: String::new(),
-            content_hash: String::new(),
-            target_blobs: BTreeMap::new(),
-            safety: false,
-        };
-        fx.store
-            .lock()
-            .unwrap()
-            .update(|f| {
-                f.proposals.push(crate::orch::mon_model::ProposalRecord {
-                    proposal: p,
-                    scan_id: SCAN.into(),
-                    state,
-                    reject_reason: None,
-                })
-            })
-            .unwrap();
-    };
     landed_before(&fx, "P-1", ProposalState::Override);
-    fx.env.start_leader_view(7);
+    fx.env.start_leader_view(7, None);
     let new = crate::orch::mon_override::tests::add(&fx.state, "P-2", "Read the board slowly.");
     assert!(new.n > old.n);
     landed_before(&fx, "P-2", ProposalState::Override);
@@ -641,7 +643,7 @@ fn only_overrides_and_landings_newer_than_the_grant_start_are_listed() {
     assert_eq!(s["overrides"].as_array().unwrap().len(), 1);
 
     // A grant started now has both overrides already (its system prompt) and both landings.
-    fx.env.start_leader_view(9);
+    fx.env.start_leader_view(9, None);
     let s = ok(call_as(
         &fx.env,
         Kind::MonitorStatus,
@@ -846,4 +848,220 @@ fn without_the_runtime_store_nothing_is_stored_and_status_says_so() {
     let s = ok(call(&bare, Kind::MonitorStatus, &Role::Leader, json!({})));
     assert_eq!(s["monitor"], "not running in this window");
     assert!(s["run_fixes"].as_array().unwrap().is_empty());
+}
+
+// ---------------------------------------------------------------- fix round 1
+
+const QUOTE1: &str = "spawn_agent developer T1 without the related tests";
+const QUOTE2: &str = "merge_task T1 while qc was still running";
+
+/// A leader run-fix (effect none) and a user item (effect push) under the same rule_ref.
+fn leader_fix(n: u32, quote: &str) -> Value {
+    run_fix(
+        n,
+        quote,
+        "BASE-10",
+        "Leader fix.",
+        "Re-brief with the tests.",
+        "none",
+    )
+}
+
+fn user_fix(n: u32, quote: &str) -> Value {
+    run_fix(
+        n,
+        quote,
+        "BASE-10",
+        "User item.",
+        "Push the branch.",
+        "push",
+    )
+}
+
+/// Reports `first` in scan s1 and `second` in scan s2; returns the second reply's kept row.
+fn two_scans(fx: &Fx, first: Value, second: Value) -> Value {
+    for (scan, f) in [("s1", first), ("s2", second)] {
+        open_stage(fx, scan, Stage::Scan, scan_input());
+        let v = ok(call(
+            &fx.env,
+            Kind::ReportFindings,
+            &Role::Monitor {
+                scan_id: scan.into(),
+                stage: Stage::Scan,
+            },
+            json!({"scan_id": scan, "stage": "scan", "findings": [f]}),
+        ));
+        if scan == "s2" {
+            return v["findings"]["kept"][0].clone();
+        }
+    }
+    unreachable!()
+}
+
+#[test]
+fn a_leader_run_fix_never_merges_into_an_open_user_item() {
+    let fx = fixture();
+    let kept = two_scans(&fx, user_fix(1, QUOTE1), leader_fix(2, QUOTE2));
+    assert_eq!(kept, json!({"index": 0, "id": "F-2", "to": "leader"}));
+    let f = stored(&fx);
+    assert_eq!(f.findings.len(), 2);
+    assert_eq!(f.findings[0].merged, 0);
+    // The leader sees its run-fix; the user item stays the user's.
+    let s = status(&fx);
+    assert_eq!(s["run_fixes"].as_array().unwrap().len(), 1, "{s}");
+    assert_eq!(s["run_fixes"][0]["finding"], "F-2");
+    assert_eq!(s["counts"]["user_items"], 1);
+}
+
+#[test]
+fn a_user_item_never_merges_into_an_open_leader_run_fix() {
+    let fx = fixture();
+    let kept = two_scans(&fx, leader_fix(1, QUOTE1), user_fix(2, QUOTE2));
+    assert_eq!(kept, json!({"index": 0, "id": "F-2", "to": "user"}));
+    let f = stored(&fx);
+    assert_eq!(f.findings.len(), 2);
+    assert!(f.findings[1].user_item);
+    assert_eq!(f.findings[0].merged, 0);
+    let s = status(&fx);
+    assert!(!s.to_string().contains("User item"), "{s}");
+    assert_eq!(s["counts"]["user_items"], 1);
+    // Routed the same way, they still merge.
+    let fx = fixture();
+    let kept = two_scans(&fx, user_fix(1, QUOTE1), user_fix(2, QUOTE2));
+    assert_eq!(kept["merged_into"], "F-1", "{kept}");
+}
+
+/// What existed before the grant started: one override (old) and one landing (P-1). After the
+/// runtime's handle came: one more of each, which the grant must be told about.
+fn old_and_new(fx: &Fx, between: impl FnOnce(&Fx)) {
+    crate::orch::mon_override::tests::add(&fx.state, "P-1", "Read the board twice.");
+    landed_before(fx, "P-1", ProposalState::Override);
+    between(fx);
+    fx.env.set_monitor(fx.store.clone(), fx.state.clone());
+    let new = crate::orch::mon_override::tests::add(&fx.state, "P-2", "Read the board slowly.");
+    landed_before(fx, "P-2", ProposalState::Merged);
+    let s = status(fx);
+    let overrides = s["overrides"].as_array().unwrap();
+    assert_eq!(overrides.len(), 1, "{s}");
+    assert_eq!(overrides[0]["entry"], format!("OVR-{}", new.n));
+    let landed = s["landed"].as_array().unwrap();
+    assert_eq!(landed.len(), 1, "{s}");
+    assert!(
+        landed[0].as_str().unwrap().starts_with("landed: P-2 "),
+        "{s}"
+    );
+}
+
+#[test]
+fn a_grant_pinned_before_the_store_came_keeps_its_baseline() {
+    let fx = fixture_without_store();
+    old_and_new(&fx, |fx| fx.env.start_leader_view(7, None));
+}
+
+#[test]
+fn a_grant_that_asked_for_status_before_the_store_came_keeps_its_baseline() {
+    let fx = fixture_without_store();
+    old_and_new(&fx, |fx| {
+        assert_eq!(status(fx)["monitor"], "not running in this window");
+    });
+}
+
+#[test]
+fn the_override_baseline_is_the_listing_the_prompt_was_built_from() {
+    let fx = fixture();
+    let old = crate::orch::mon_override::tests::add(&fx.state, "P-1", "Read the board twice.");
+    let in_prompt = crate::orch::mon_override::list(&fx.state).unwrap();
+    // Leader 7's prompt was built before `old` was added; leader 8's with it.
+    fx.env.start_leader_view(7, Some(OverrideKeys::new()));
+    let keys: OverrideKeys = in_prompt
+        .kept
+        .iter()
+        .map(|e| (e.n, e.proposal_hash.clone()))
+        .collect();
+    fx.env.start_leader_view(8, Some(keys));
+    let s = status(&fx);
+    let overrides = s["overrides"].as_array().unwrap();
+    assert_eq!(overrides.len(), 1, "{s}");
+    assert_eq!(overrides[0]["entry"], format!("OVR-{}", old.n));
+    let s = ok(call_as(
+        &fx.env,
+        Kind::MonitorStatus,
+        &Role::Leader,
+        8,
+        json!({}),
+    ));
+    assert!(s["overrides"].as_array().unwrap().is_empty(), "{s}");
+}
+
+fn report_scan(fx: &Fx) -> ToolResult {
+    report(
+        fx,
+        Stage::Scan,
+        json!([rules_finding(2, QUOTE2)]),
+        json!([]),
+    )
+}
+
+#[test]
+fn a_report_before_a_checked_init_is_refused() {
+    let fx = fixture();
+    fx.env.open_monitor_stage(SCAN, Stage::Scan, scan_input());
+    let t = refused(report_scan(&fx));
+    assert!(
+        t.contains("init event was not checked") && t.contains("nothing was stored"),
+        "{t}"
+    );
+    assert!(stored(&fx).findings.is_empty());
+    // The refusal did not use up the stage: once its init passed, it reports.
+    assert!(
+        fx.env
+            .monitor_init(SCAN, Stage::Scan, &init(EXACT, json!([])))
+            .is_ok()
+    );
+    ok(report_scan(&fx));
+    assert_eq!(stored(&fx).findings.len(), 1);
+}
+
+#[test]
+fn an_init_before_the_stage_opened_counts_and_a_bad_one_sticks() {
+    let fx = fixture();
+    let mut extra = EXACT.to_vec();
+    extra.push("Bash");
+    // A bad init before the runtime opened the stage: refused once it is opened, and a later
+    // good init does not clear it.
+    assert!(
+        fx.env
+            .monitor_init(SCAN, Stage::Scan, &init(&extra, json!([])))
+            .is_err()
+    );
+    fx.env.open_monitor_stage(SCAN, Stage::Scan, scan_input());
+    let t = refused(report_scan(&fx));
+    assert!(t.contains("beyond") && t.contains("Bash"), "{t}");
+    assert!(
+        fx.env
+            .monitor_init(SCAN, Stage::Scan, &init(EXACT, json!([])))
+            .is_ok()
+    );
+    assert!(refused(report_scan(&fx)).contains("beyond"));
+    // Opened again for the same session: the refusal stays.
+    fx.env.open_monitor_stage(SCAN, Stage::Scan, scan_input());
+    assert!(refused(report_scan(&fx)).contains("beyond"));
+    assert!(stored(&fx).findings.is_empty());
+
+    // A good init before the stage opened lets it report.
+    assert!(
+        fx.env
+            .monitor_init(SCAN, Stage::Draft, &init(EXACT, json!([])))
+            .is_ok()
+    );
+    fx.env.open_monitor_stage(
+        SCAN,
+        Stage::Draft,
+        StageInput {
+            lines: lines(),
+            base: Some(Arc::new(base())),
+            identifiers: Vec::new(),
+        },
+    );
+    ok(report(&fx, Stage::Draft, json!([]), json!([])));
 }
