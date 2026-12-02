@@ -153,8 +153,8 @@ place and the local team are unaffected: a window that connects to a server stay
 so a team that runs for its local folders keeps running. The orchestrator never starts for a
 server folder.
 
-**SSH sessions have no plugin.** The snapshot is a path on this computer, so a session in a remote
-(SSH) window never gets `--plugin-dir`, and no download or check of the plugin is made for it.
+**SSH sessions have no plugin.** The snapshot is a path on this computer, so a session of an SSH
+place never gets `--plugin-dir`, and no download or check of the plugin is made for it.
 Your sessions on the server run as they would without vr-ide's plugin.
 
 ## Project state folder
@@ -255,7 +255,7 @@ Otherwise the team runs the prose path described above, unchanged:
   leaders start without the tools, and it says so once ("another vr-ide runs this repo's team").
 - A window without a `.ai-dev-team/` folder, or whose socket could not start, also starts leaders
   without the tools, with one notice.
-- A remote (SSH) window is refused, as above.
+- An active SSH place is refused, as above.
 - A plain `claude` session, or one started by an older vr-ide, uses the prose path too.
 
 ### Tabs and commands
