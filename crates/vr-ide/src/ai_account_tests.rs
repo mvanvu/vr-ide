@@ -448,7 +448,10 @@ fn sessions_on_accounts_get_their_own_variable_only() {
         "a link is not listed"
     );
     let claude = e.app.settings.ai_tools[0].clone();
-    let root = e.app.workspace.roots()[0].path.clone();
+    let root = e.app.workspace.roots()[0]
+        .local_path()
+        .unwrap()
+        .to_path_buf();
     let started = crate::ai::spawn_session(
         &mut e.app,
         &claude,
@@ -573,7 +576,11 @@ fn remove_account_asks_refuses_while_in_use_and_deletes_only_it() {
 #[test]
 fn restore_reopens_on_the_same_account_or_not_at_all() {
     let mut e = setup();
-    let root = e.app.workspace.roots()[0].path.canonicalize().unwrap();
+    let root = e.app.workspace.roots()[0]
+        .local_path()
+        .unwrap()
+        .canonicalize()
+        .unwrap();
     let work = accounts::create(&e.state, "claude", "work").unwrap();
     let alt = accounts::create(&e.state, "claude", "alt").unwrap();
     accounts::create(&e.state, "codex", "cx").unwrap();

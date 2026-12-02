@@ -62,7 +62,8 @@ impl FolderStep {
             .map(|ws| {
                 ws.roots()
                     .iter()
-                    .map(|r| (r.name.clone(), r.path.clone()))
+                    // place: own-place (the folders of `place`, picked to start on that place)
+                    .filter_map(|r| Some((r.name.clone(), r.on(place)?.to_path_buf())))
                     .collect()
             })
             .unwrap_or_default();

@@ -8,7 +8,7 @@ mod place {
     use std::path::{Path, PathBuf};
     use std::sync::mpsc;
 
-    use vr_core::{DiskVersion, Document, Watcher, motion};
+    use vr_core::{At, DiskVersion, Document, LocalPath, PlaceId, Watcher, motion};
     use vr_fs::ops::{self, FakeTrash, Trash};
     use vr_fs::{LocalFs, SaveHow, Tree, WatchSet, WorkspaceFs};
 
@@ -37,6 +37,11 @@ mod place {
             b,
             trash,
         }
+    }
+
+    /// `p` (a temp folder of this machine) as a local path, the way a local window makes one.
+    fn lp(p: &Path) -> LocalPath {
+        At::new(PlaceId::LOCAL, p).local().unwrap()
     }
 
     /// Relative paths, kinds, modes and contents under `root`.
@@ -99,7 +104,7 @@ mod place {
             ("x.txt", 2),
             ("x.txt", 3),
         ] {
-            let mut direct = Document::open(&t.a.join(rel), 1 << 20).unwrap();
+            let mut direct = Document::open_local(&lp(&t.a.join(rel)), 1 << 20).unwrap();
             let mut through = place.open_doc(&t.b.join(rel), 1 << 20, false).unwrap();
             type_at_end(&mut direct, "added\r\n");
             type_at_end(&mut through, "added\r\n");
@@ -110,7 +115,7 @@ mod place {
                 ),
                 1 => {
                     let (va, vb) = (
-                        DiskVersion::of_path(&t.a.join(rel)).unwrap(),
+                        DiskVersion::of_local(&lp(&t.a.join(rel))).unwrap(),
                         place.seen(&t.b.join(rel)).unwrap(),
                     );
                     (
@@ -119,16 +124,16 @@ mod place {
                     )
                 }
                 2 => (
-                    direct.save_as(&t.a.join("y.txt")),
+                    direct.save_as_local(&lp(&t.a.join("y.txt"))),
                     place.save_doc(&mut through, SaveHow::As(&t.b.join("y.txt"))),
                 ),
                 _ => {
                     let (va, vb) = (
-                        DiskVersion::of_path(&t.a.join("z.txt")).unwrap(),
+                        DiskVersion::of_local(&lp(&t.a.join("z.txt"))).unwrap(),
                         place.seen(&t.b.join("z.txt")).unwrap(),
                     );
                     (
-                        direct.save_as_seen(&t.a.join("z.txt"), &va),
+                        direct.save_as_seen_local(&lp(&t.a.join("z.txt")), &va),
                         place.save_doc(&mut through, SaveHow::AsSeen(&t.b.join("z.txt"), &vb)),
                     )
                 }
@@ -144,7 +149,7 @@ mod place {
     fn local_conflicts_answer_as_document_does() {
         let t = twins(&[("x.txt", b"mine\n")]);
         let place = LocalFs::new();
-        let mut direct = Document::open(&t.a.join("x.txt"), 1 << 20).unwrap();
+        let mut direct = Document::open_local(&lp(&t.a.join("x.txt")), 1 << 20).unwrap();
         let mut through = place.open_doc(&t.b.join("x.txt"), 1 << 20, false).unwrap();
         for root in [&t.a, &t.b] {
             fs::write(root.join("x.txt"), "theirs, longer\n").unwrap();

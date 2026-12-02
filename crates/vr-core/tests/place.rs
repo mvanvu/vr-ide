@@ -86,8 +86,10 @@ fn refuses_every_disk_method(doc: &mut Document, targets: &[PathBuf], seen: &Dis
     not_local(doc.reload());
     not_local(doc.disk_version());
     for t in targets {
-        not_local(doc.save_as(t));
-        not_local(doc.save_as_seen(t, seen));
+        // Typed as this disk's path: the document's backing alone refuses it.
+        let t = At::new(PlaceId::LOCAL, t).local().unwrap();
+        not_local(doc.save_as_local(&t));
+        not_local(doc.save_as_seen_local(&t, seen));
     }
     // check_disk keeps the state the server side set instead of reading the local twin.
     doc.set_disk_state(DiskState::ChangedOnDisk);

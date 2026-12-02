@@ -1604,8 +1604,13 @@ fn closing_a_tab_keeps_the_watch_of_another_tab_on_the_path() {
     app.start_watcher();
     app.open_path(&p).unwrap();
     // Two tabs on one path cannot be made through the UI any more; build the state.
-    app.docs
-        .push(vr_core::Document::open(&p, app.settings.max_highlight_bytes).unwrap());
+    app.docs.push(
+        vr_core::Document::open_local(
+            &crate::workspace::test_local(&p),
+            app.settings.max_highlight_bytes,
+        )
+        .unwrap(),
+    );
     app.views.push(crate::app::View::default());
     app.close_doc(1);
     fs::write(&p, "# changed\n").unwrap();

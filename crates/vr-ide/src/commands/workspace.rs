@@ -97,7 +97,7 @@ fn remove_folder(app: &mut App, _: CmdArgs) -> CmdResult {
         .workspace
         .roots()
         .iter()
-        .find(|r| r.path == path)
+        .find(|r| r.local_path() == Some(path.as_path()))
         .map(|r| r.id)
     else {
         return Ok(());
@@ -145,7 +145,10 @@ pub(crate) fn server_picker(app: &mut App, place: PlaceId, why: PickFor) -> bool
         app.warn(app.tf("ai_place.not_connected", &[("target", &target)]));
         return false;
     };
-    let active = crate::commands::terminal::server_root(app, place).map(|r| r.path.clone());
+    let active = crate::commands::terminal::server_root(app, place)
+        // place: own-place (the picker lists that same place's folders)
+        .and_then(|r| r.on(place))
+        .map(Path::to_path_buf);
     let start = start_dir(&home, active.as_deref());
     let title = match why {
         PickFor::AddFolder(_) | PickFor::AiAddFolder { .. } => {

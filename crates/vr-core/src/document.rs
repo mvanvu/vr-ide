@@ -420,7 +420,9 @@ impl Document {
         }
     }
 
-    pub fn open(path: &Path, max_size_highlight: u64) -> Result<Self, DocError> {
+    /// [`Document::open_local`] on a bare path: crate-internal, so no other crate can hand a
+    /// server path to this disk (SEC-S1).
+    pub(crate) fn open_path(path: &Path, max_size_highlight: u64) -> Result<Self, DocError> {
         let loaded = load(path)?;
         let buffer = Buffer::from_str(&loaded.text);
         Ok(Self {
@@ -566,8 +568,9 @@ impl Document {
     /// `.` or a symlink) is a `save`, with its changed-on-disk check. Another path replaces
     /// the version that is there when the call begins, and only that one: a version written
     /// during the save is never replaced (`Err(ChangedOnDisk)`), D89. A prompt uses
-    /// `save_as_seen` with the version the user was shown.
-    pub fn save_as(&mut self, p: &Path) -> Result<Saved, DocError> {
+    /// `save_as_seen` with the version the user was shown. Crate-internal: other crates call
+    /// [`Document::save_as_local`].
+    pub(crate) fn save_as_path(&mut self, p: &Path) -> Result<Saved, DocError> {
         self.local()?;
         if self.read_only {
             return Err(DocError::NotUtf8ReadOnly);
@@ -578,7 +581,7 @@ impl Document {
         let now = DiskVersion::of_path(p)?;
         hook::version_taken(&now);
         hook::fire(hook::Stage::SaveAsVersionTaken);
-        self.save_as_seen(p, &now)
+        self.save_as_seen_path(p, &now)
     }
 
     /// Save As that writes to `p` only if it still is the version `seen`
@@ -593,7 +596,13 @@ impl Document {
     /// sets `disk_state = ChangedOnDisk` and means the file differs from what the document
     /// last loaded or saved: a fresh version does not help. The UI shows the external-change
     /// prompt instead (Keep mine → `save_overwrite_seen`, or Reload; D81).
-    pub fn save_as_seen(&mut self, p: &Path, seen: &DiskVersion) -> Result<Saved, DocError> {
+    ///
+    /// Crate-internal: other crates call [`Document::save_as_seen_local`].
+    pub(crate) fn save_as_seen_path(
+        &mut self,
+        p: &Path,
+        seen: &DiskVersion,
+    ) -> Result<Saved, DocError> {
         self.local()?;
         if self.read_only {
             return Err(DocError::NotUtf8ReadOnly);
@@ -781,23 +790,29 @@ impl Document {
 }
 
 /// Local disk I/O typed by place (SEC-S1): the path must come from `At::local`, so a server
-/// path cannot reach this machine's disk. Same behaviour as the `&Path` functions, which stay
-/// until their callers move over.
+/// path cannot reach this machine's disk. The only way to open or Save As a file of this disk
+/// from another crate; the `&Path` forms behind them are crate-internal.
 impl Document {
+    /// Reads the file at `path` (BOM, UTF-16 and non-UTF-8 read-only, binary refused);
+    /// highlighting is off above `max_size_highlight` bytes.
     pub fn open_local(path: &LocalPath, max_size_highlight: u64) -> Result<Self, DocError> {
-        Self::open(path.as_path(), max_size_highlight)
+        Self::open_path(path.as_path(), max_size_highlight)
     }
 
+    /// Save As to `p`, replacing only the version found when the write begins (D89); the
+    /// document's own path is a `save`.
     pub fn save_as_local(&mut self, p: &LocalPath) -> Result<Saved, DocError> {
-        self.save_as(p.as_path())
+        self.save_as_path(p.as_path())
     }
 
+    /// Save As to `p` only while it still is the version `seen` the user was shown
+    /// ([`DiskVersion::of_local`], an absent file included).
     pub fn save_as_seen_local(
         &mut self,
         p: &LocalPath,
         seen: &DiskVersion,
     ) -> Result<Saved, DocError> {
-        self.save_as_seen(p.as_path(), seen)
+        self.save_as_seen_path(p.as_path(), seen)
     }
 }
 
@@ -1013,8 +1028,9 @@ impl DiskVersion {
     /// The version of whatever is at `path` now (links followed); an absent file is a version
     /// too (D74). Take it when the user is shown the target, e.g. the Replace prompt of Save
     /// As, or at submit for a name that does not exist, and pass it to
-    /// `Document::save_as_seen`.
-    pub fn of_path(path: &Path) -> Result<DiskVersion, DocError> {
+    /// `Document::save_as_seen_local`. Crate-internal: other crates call
+    /// [`DiskVersion::of_local`].
+    pub(crate) fn of_path(path: &Path) -> Result<DiskVersion, DocError> {
         // A stamp and a hash taken around a write would describe two different versions, and
         // the save would then accept the later one as "seen": read until the file held still.
         for _ in 0..DISK_VERSION_TRIES {
@@ -1049,7 +1065,10 @@ impl DiskVersion {
         )))
     }
 
-    /// [`DiskVersion::of_path`] for a path proven local.
+    /// The version of whatever is at `path` now (links followed); an absent file is a version
+    /// too (D74). Take it when the user is shown the target (the Replace prompt of Save As, or
+    /// at submit for a name that does not exist) and pass it to
+    /// [`Document::save_as_seen_local`].
     pub fn of_local(path: &LocalPath) -> Result<DiskVersion, DocError> {
         Self::of_path(path.as_path())
     }
@@ -1292,7 +1311,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("a.txt");
         fs::write(&p, "hello\nxin chào\n").unwrap();
-        let doc = Document::open(&p, 1 << 20).unwrap();
+        let doc = Document::open_path(&p, 1 << 20).unwrap();
         assert_eq!(doc.buffer.text().to_string(), "hello\nxin chào\n");
         assert_eq!(doc.line_ending, LineEnding::Lf);
         assert_eq!(doc.encoding, Encoding::Utf8);
@@ -1306,11 +1325,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("w.txt");
         fs::write(&p, "a\r\nb\n").unwrap();
-        let doc = Document::open(&p, 3).unwrap();
+        let doc = Document::open_path(&p, 3).unwrap();
         assert_eq!(doc.line_ending, LineEnding::CrLf, "first break wins");
         assert!(!doc.highlight, "5 bytes > 3-byte highlight limit");
         fs::write(&p, "a\rb").unwrap();
-        assert_eq!(Document::open(&p, 10).unwrap().line_ending, LineEnding::Cr);
+        assert_eq!(
+            Document::open_path(&p, 10).unwrap().line_ending,
+            LineEnding::Cr
+        );
     }
 
     #[test]
@@ -1319,7 +1341,7 @@ mod tests {
         let p = dir.path().join("latin1.txt");
         let bytes = b"caf\xe9 cr\xe8me\n".to_vec();
         fs::write(&p, &bytes).unwrap();
-        let mut doc = Document::open(&p, 1 << 20).unwrap();
+        let mut doc = Document::open_path(&p, 1 << 20).unwrap();
         assert!(doc.read_only);
         assert!(matches!(doc.encoding, Encoding::Other(_)));
         assert_eq!(doc.buffer.text().to_string(), "café crème\n");
@@ -1331,7 +1353,7 @@ mod tests {
         ));
         let other = dir.path().join("copy.txt");
         assert!(matches!(
-            doc.save_as(&other),
+            doc.save_as_path(&other),
             Err(DocError::NotUtf8ReadOnly)
         ));
         assert_eq!(fs::read(&p).unwrap(), bytes, "original bytes untouched");
@@ -1347,7 +1369,7 @@ mod tests {
             bytes.extend_from_slice(&u.to_le_bytes());
         }
         fs::write(&p, &bytes).unwrap();
-        let doc = Document::open(&p, 1 << 20).unwrap();
+        let doc = Document::open_path(&p, 1 << 20).unwrap();
         assert!(doc.read_only);
         assert_eq!(doc.encoding, Encoding::Other("UTF-16LE".into()));
         assert_eq!(doc.buffer.text().to_string(), "hi\n");
@@ -1358,19 +1380,22 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("a.bin");
         fs::write(&p, b"\x7fELF\x02\x01\x00\x00abc").unwrap();
-        assert!(matches!(Document::open(&p, 1 << 20), Err(DocError::Binary)));
+        assert!(matches!(
+            Document::open_path(&p, 1 << 20),
+            Err(DocError::Binary)
+        ));
         // A NUL past the sniff window is not looked at.
         let mut late = vec![b'a'; BINARY_SNIFF_LEN];
         late.push(0);
         fs::write(&p, &late).unwrap();
-        assert!(Document::open(&p, 1 << 20).is_ok());
+        assert!(Document::open_path(&p, 1 << 20).is_ok());
     }
 
     #[test]
     fn open_missing_and_unreadable() {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("nope.txt");
-        match Document::open(&p, 0) {
+        match Document::open_path(&p, 0) {
             Err(DocError::Io(e)) => assert_eq!(e.kind(), io::ErrorKind::NotFound),
             other => panic!("expected NotFound, got {other:?}"),
         }
@@ -1379,7 +1404,7 @@ mod tests {
         }
         fs::write(&p, "secret").unwrap();
         fs::set_permissions(&p, fs::Permissions::from_mode(0o000)).unwrap();
-        match Document::open(&p, 0) {
+        match Document::open_path(&p, 0) {
             Err(DocError::PermissionDenied(q)) => assert_eq!(q, p),
             other => panic!("expected PermissionDenied, got {other:?}"),
         }
@@ -1391,7 +1416,7 @@ mod tests {
         let p = dir.path().join("crlf.txt");
         // Mixed endings are written back exactly; new lines typed via Enter use the file's break.
         fs::write(&p, "one\r\ntwo\nthree\r\n").unwrap();
-        let mut doc = Document::open(&p, 1 << 20).unwrap();
+        let mut doc = Document::open_path(&p, 1 << 20).unwrap();
         assert_eq!(doc.line_ending, LineEnding::CrLf);
         type_at_end(&mut doc, "four");
         doc.save().unwrap();
@@ -1403,7 +1428,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("nonl.txt");
         fs::write(&p, "a\nb").unwrap();
-        let mut doc = Document::open(&p, 1 << 20).unwrap();
+        let mut doc = Document::open_path(&p, 1 << 20).unwrap();
         type_at_end(&mut doc, "c");
         doc.save().unwrap();
         assert_eq!(fs::read(&p).unwrap(), b"a\nbc");
@@ -1414,7 +1439,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("bom.txt");
         fs::write(&p, b"\xEF\xBB\xBFhi\n").unwrap();
-        let mut doc = Document::open(&p, 1 << 20).unwrap();
+        let mut doc = Document::open_path(&p, 1 << 20).unwrap();
         assert_eq!(doc.encoding, Encoding::Utf8Bom);
         assert_eq!(
             doc.buffer.text().to_string(),
@@ -1433,7 +1458,7 @@ mod tests {
         fs::write(&p, "#!/bin/sh\n").unwrap();
         fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
         let ino_before = std::os::unix::fs::MetadataExt::ino(&fs::metadata(&p).unwrap());
-        let mut doc = Document::open(&p, 1 << 20).unwrap();
+        let mut doc = Document::open_path(&p, 1 << 20).unwrap();
         type_at_end(&mut doc, "echo hi\n");
         doc.save().unwrap();
         let meta = fs::metadata(&p).unwrap();
@@ -1459,7 +1484,7 @@ mod tests {
         fs::create_dir(&sub).unwrap();
         let p = sub.join("f.txt");
         fs::write(&p, "keep").unwrap();
-        let mut doc = Document::open(&p, 1 << 20).unwrap();
+        let mut doc = Document::open_path(&p, 1 << 20).unwrap();
         type_at_end(&mut doc, "!");
         fs::set_permissions(&sub, fs::Permissions::from_mode(0o555)).unwrap();
         let r = doc.save();
@@ -1479,7 +1504,7 @@ mod tests {
         let p = dir.path().join("ro.txt");
         fs::write(&p, "keep").unwrap();
         fs::set_permissions(&p, fs::Permissions::from_mode(0o444)).unwrap();
-        let mut doc = Document::open(&p, 1 << 20).unwrap();
+        let mut doc = Document::open_path(&p, 1 << 20).unwrap();
         type_at_end(&mut doc, "!");
         // The directory is writable, so only an explicit check stops rename from replacing it.
         assert!(matches!(doc.save(), Err(DocError::PermissionDenied(_))));
@@ -1505,7 +1530,7 @@ mod tests {
         let mut doc = Document::untitled();
         doc.buffer.insert_text("x");
         // Opening a FIFO for writing would block without a reader; it must fail fast instead.
-        assert!(matches!(doc.save_as(&fifo), Err(DocError::Io(_))));
+        assert!(matches!(doc.save_as_path(&fifo), Err(DocError::Io(_))));
         assert_eq!(dir_names(dir.path()), vec!["pipe"]);
     }
 
@@ -1514,7 +1539,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("a.txt");
         fs::write(&p, "x").unwrap();
-        let mut doc = Document::open(&p, 1 << 20).unwrap();
+        let mut doc = Document::open_path(&p, 1 << 20).unwrap();
         type_at_end(&mut doc, "y");
         let swap = p.clone();
         // After the temp file is written, the target turns into a non-empty directory, so
@@ -1541,9 +1566,9 @@ mod tests {
         let target = dir.path().join("taken");
         fs::create_dir(&target).unwrap();
         fs::write(target.join("child"), "c").unwrap();
-        let mut doc = Document::open(&p, 1 << 20).unwrap();
+        let mut doc = Document::open_path(&p, 1 << 20).unwrap();
         // A directory is never replaced; refused before any temp file exists.
-        assert!(doc.save_as(&target).is_err());
+        assert!(doc.save_as_path(&target).is_err());
         assert_eq!(dir_names(dir.path()), vec!["a.txt", "taken"]);
         assert_eq!(
             doc.path.as_deref(),
@@ -1561,7 +1586,7 @@ mod tests {
         fs::write(&target, "a\n").unwrap();
         let link = dir.path().join("link.txt");
         symlink("real/t.txt", &link).unwrap();
-        let mut doc = Document::open(&link, 1 << 20).unwrap();
+        let mut doc = Document::open_path(&link, 1 << 20).unwrap();
         type_at_end(&mut doc, "b");
         doc.save().unwrap();
         assert!(
@@ -1580,7 +1605,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("a.txt");
         fs::write(&p, "mine\n").unwrap();
-        let mut doc = Document::open(&p, 1 << 20).unwrap();
+        let mut doc = Document::open_path(&p, 1 << 20).unwrap();
         type_at_end(&mut doc, "edit");
         fs::write(&p, "written by an agent\n").unwrap();
         assert!(matches!(doc.save(), Err(DocError::ChangedOnDisk)));
@@ -1600,7 +1625,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("a.txt");
         fs::write(&p, "same\n").unwrap();
-        let mut doc = Document::open(&p, 1 << 20).unwrap();
+        let mut doc = Document::open_path(&p, 1 << 20).unwrap();
         std::thread::sleep(Duration::from_millis(20));
         fs::write(&p, "same\n").unwrap();
         type_at_end(&mut doc, "x");
@@ -1613,7 +1638,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("a.txt");
         fs::write(&p, "a").unwrap();
-        let mut doc = Document::open(&p, 1 << 20).unwrap();
+        let mut doc = Document::open_path(&p, 1 << 20).unwrap();
         fs::remove_file(&p).unwrap();
         assert_eq!(doc.check_disk(), DiskState::DeletedOnDisk);
         assert_eq!(doc.buffer.text().to_string(), "a", "buffer kept");
@@ -1631,7 +1656,7 @@ mod tests {
         assert!(doc.is_modified());
         assert!(matches!(doc.save(), Err(DocError::NoPath)));
         let p = dir.path().join("new.txt");
-        doc.save_as(&p).unwrap();
+        doc.save_as_path(&p).unwrap();
         assert_eq!(fs::read_to_string(&p).unwrap(), "new");
         assert_eq!(doc.path.as_deref(), Some(p.as_path()));
         assert!(!doc.is_modified());
@@ -1650,7 +1675,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("a.txt");
         fs::write(&p, "ab").unwrap();
-        let mut doc = Document::open(&p, 1 << 20).unwrap();
+        let mut doc = Document::open_path(&p, 1 << 20).unwrap();
         type_at_end(&mut doc, "c");
         assert!(doc.is_modified());
         doc.buffer.undo();
@@ -1674,7 +1699,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("a.txt");
         fs::write(&p, "0123456789").unwrap();
-        let mut doc = Document::open(&p, 1 << 20).unwrap();
+        let mut doc = Document::open_path(&p, 1 << 20).unwrap();
         doc.buffer.set_selection(Selection::point(8));
         fs::write(&p, "abc\r\n").unwrap();
         assert_eq!(doc.check_disk(), DiskState::ChangedOnDisk);
@@ -1699,7 +1724,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("a.txt");
         fs::write(&p, "a").unwrap();
-        let mut doc = Document::open(&p, 1 << 20).unwrap();
+        let mut doc = Document::open_path(&p, 1 << 20).unwrap();
         assert_eq!(doc.check_disk(), DiskState::InSync);
         type_at_end(&mut doc, "b");
         doc.save().unwrap();
@@ -1729,7 +1754,7 @@ mod tests {
         fs::write(&p, "keep").unwrap();
         // Group may write, the owner (us) may not: not `readonly()`, yet not writable by us.
         fs::set_permissions(&p, fs::Permissions::from_mode(0o464)).unwrap();
-        let mut doc = Document::open(&p, 1 << 20).unwrap();
+        let mut doc = Document::open_path(&p, 1 << 20).unwrap();
         type_at_end(&mut doc, "!");
         assert!(matches!(doc.save(), Err(DocError::PermissionDenied(_))));
         assert!(matches!(
@@ -1756,7 +1781,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("a.txt");
         fs::write(&p, "mine\n").unwrap();
-        let mut doc = Document::open(&p, 1 << 20).unwrap();
+        let mut doc = Document::open_path(&p, 1 << 20).unwrap();
         type_at_end(&mut doc, "edit");
         let tool = p.clone();
         // A backup/sync tool touches only metadata (ctime changes, content does not).
@@ -1775,7 +1800,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("a.txt");
         fs::write(&p, "mine\n").unwrap();
-        let mut doc = Document::open(&p, 1 << 20).unwrap();
+        let mut doc = Document::open_path(&p, 1 << 20).unwrap();
         type_at_end(&mut doc, "edit");
         let at = p.clone();
         hook::set(hook::Stage::BeforeSwap, move || writer(&at));
@@ -1811,7 +1836,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("a.txt");
         fs::write(&p, "mine").unwrap();
-        let mut doc = Document::open(&p, 1 << 20).unwrap();
+        let mut doc = Document::open_path(&p, 1 << 20).unwrap();
         fs::remove_file(&p).unwrap();
         let at = p.clone();
         hook::set(hook::Stage::BeforeSwap, move || {
@@ -1827,7 +1852,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("a.txt");
         fs::write(&p, "mine\n").unwrap();
-        let mut doc = Document::open(&p, 1 << 20).unwrap();
+        let mut doc = Document::open_path(&p, 1 << 20).unwrap();
         type_at_end(&mut doc, "edit");
         fs::write(&p, "agent v1\n").unwrap();
         assert!(matches!(doc.save(), Err(DocError::ChangedOnDisk)));
@@ -1855,7 +1880,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("a.txt");
         fs::write(&p, "mine\n").unwrap();
-        let mut doc = Document::open(&p, 1 << 20).unwrap();
+        let mut doc = Document::open_path(&p, 1 << 20).unwrap();
         type_at_end(&mut doc, "edit");
         let (first, second) = (p.clone(), p.clone());
         hook::set(hook::Stage::BeforeSwap, move || {
@@ -1887,7 +1912,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("a.txt");
         fs::write(&p, "agent v1\n").unwrap();
-        let doc = Document::open(&p, 1 << 20).unwrap();
+        let doc = Document::open_path(&p, 1 << 20).unwrap();
         // Written after the stamp was taken and before the content is read, with a new length
         // so the stamp moves however coarse the timestamp tick is (a same-length write inside
         // one tick is `disk_version_in_one_tick_is_of_the_bytes_on_disk`).
@@ -1904,7 +1929,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("a.txt");
         fs::write(&p, "agent v0\n").unwrap();
-        let doc = Document::open(&p, 1 << 20).unwrap();
+        let doc = Document::open_path(&p, 1 << 20).unwrap();
         // A new length on every write: the stamp moves even when the timestamp tick (1 ms
         // jiffies, NFS, FAT) outlasts all five writes. Same-length writes inside one tick are
         // `disk_version_in_one_tick_is_of_the_bytes_on_disk`.
@@ -1953,7 +1978,7 @@ mod tests {
         let tick = freeze_clock_near_window_end();
         hook::no_exchange();
         fs::write(&p, "mine\n").unwrap();
-        let mut doc = Document::open(&p, 1 << 20).unwrap();
+        let mut doc = Document::open_path(&p, 1 << 20).unwrap();
         type_at_end(&mut doc, "edit");
         fs::write(&p, "agent v1\n").unwrap();
         assert_racy_now(&p);
@@ -1975,7 +2000,7 @@ mod tests {
         assert_racy_now(&other);
         rewrite_during_read(hook::Stage::DiskVersionRead, &other, "theirs v2\n", tick);
         let seen = DiskVersion::of_path(&other).unwrap();
-        let r = doc.save_as_seen(&other, &seen);
+        let r = doc.save_as_seen_path(&other, &seen);
         assert!(matches!(r, Err(DocError::ChangedOnDisk)), "{r:?}");
         assert_eq!(fs::read_to_string(&other).unwrap(), "theirs v2\n");
         assert_untouched_doc(&doc, &p);
@@ -1989,7 +2014,7 @@ mod tests {
         let tick = freeze_clock_near_window_end();
         hook::no_exchange();
         fs::write(&p, "agent v1\n").unwrap();
-        let mut doc = Document::open(&p, 1 << 20).unwrap();
+        let mut doc = Document::open_path(&p, 1 << 20).unwrap();
         type_at_end(&mut doc, "edit");
         assert_racy_now(&p);
         rewrite_during_read(hook::Stage::SnapshotCompared, &p, "agent v2\n", tick);
@@ -2006,7 +2031,7 @@ mod tests {
         let tick = freeze_clock_near_window_end();
         hook::no_exchange();
         fs::write(&p, "agent v1\n").unwrap();
-        let mut doc = Document::open(&p, 1 << 20).unwrap();
+        let mut doc = Document::open_path(&p, 1 << 20).unwrap();
         type_at_end(&mut doc, "edit");
         assert_racy_now(&p);
         rewrite_during_read(hook::Stage::SnapshotCompared, &p, "agent v2\n", tick);
@@ -2027,7 +2052,7 @@ mod tests {
         fs::write(&p, "agent v1\n").unwrap();
         assert_racy_now(&p);
         rewrite_during_read(hook::Stage::LoadRead, &p, "agent v2\n", tick);
-        let mut doc = Document::open(&p, 1 << 20).unwrap();
+        let mut doc = Document::open_path(&p, 1 << 20).unwrap();
         assert_eq!(doc.buffer.text().to_string(), "agent v1\n");
         assert_eq!(doc.check_disk(), DiskState::ChangedOnDisk);
         type_at_end(&mut doc, "edit");
@@ -2043,7 +2068,7 @@ mod tests {
         hook::freeze_clock();
         hook::no_exchange();
         fs::write(&p, "mine\n").unwrap();
-        let mut doc = Document::open(&p, 1 << 20).unwrap();
+        let mut doc = Document::open_path(&p, 1 << 20).unwrap();
         type_at_end(&mut doc, "edit");
         fs::write(&p, "agent v1\n").unwrap();
         // Same length, same tick, after the stamp was taken and before the content is read:
@@ -2069,7 +2094,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("a.txt");
         fs::write(&p, "mine\n").unwrap();
-        let mut doc = Document::open(&p, 1 << 20).unwrap();
+        let mut doc = Document::open_path(&p, 1 << 20).unwrap();
         type_at_end(&mut doc, "edit");
         fs::write(&p, "agent v1\n").unwrap();
         let seen = doc.disk_version().unwrap();
@@ -2092,7 +2117,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("a.txt");
         fs::write(&p, "mine\n").unwrap();
-        let mut doc = Document::open(&p, 1 << 20).unwrap();
+        let mut doc = Document::open_path(&p, 1 << 20).unwrap();
         type_at_end(&mut doc, "edit");
         fs::remove_file(&p).unwrap();
         // The prompt said "deleted on disk"; a file created since then is not replaced.
@@ -2138,7 +2163,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let p = dir.path().join("a.txt");
             fs::write(&p, "mine\n").unwrap();
-            let mut doc = Document::open(&p, 1 << 20).unwrap();
+            let mut doc = Document::open_path(&p, 1 << 20).unwrap();
             type_at_end(&mut doc, "edit");
             hook::freeze_clock();
             if !exchange {
@@ -2172,7 +2197,7 @@ mod tests {
                 hook::no_exchange();
             }
             fs::write(&p, "agent v1\n").unwrap();
-            let mut doc = Document::open(&p, 1 << 20).unwrap();
+            let mut doc = Document::open_path(&p, 1 << 20).unwrap();
             type_at_end(&mut doc, "edit");
             // Before the check: the snapshot is racy, so the content is compared.
             rewrite_in_same_tick(&p, "agent v2\n");
@@ -2212,7 +2237,7 @@ mod tests {
             // The Replace prompt shows v1; the agent writes v2 before the clock ticks.
             let seen = DiskVersion::of_path(&other).unwrap();
             rewrite_in_same_tick(&other, "theirs v2\n");
-            let r = doc.save_as_seen(&other, &seen);
+            let r = doc.save_as_seen_path(&other, &seen);
             assert!(
                 matches!(r, Err(DocError::ChangedOnDisk)),
                 "{exchange} {r:?}"
@@ -2229,7 +2254,7 @@ mod tests {
                 "{exchange}"
             );
             rewrite_in_same_tick(&other, "theirs v1\n");
-            doc.save_as_seen(&other, &seen).unwrap();
+            doc.save_as_seen_path(&other, &seen).unwrap();
             assert_eq!(
                 fs::read_to_string(&other).unwrap(),
                 "mine\nedit",
@@ -2250,7 +2275,7 @@ mod tests {
         fs::write(&p, "agent v2\n").unwrap();
         assert_ne!(DiskVersion::of_path(&p).unwrap(), v1);
         // The document's own version is the version of its path.
-        let doc = Document::open(&p, 1 << 20).unwrap();
+        let doc = Document::open_path(&p, 1 << 20).unwrap();
         assert_eq!(
             doc.disk_version().unwrap(),
             DiskVersion::of_path(&p).unwrap()
@@ -2262,7 +2287,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("a.txt");
         fs::write(&p, "mine\n").unwrap();
-        let mut doc = Document::open(&p, 1 << 20).unwrap();
+        let mut doc = Document::open_path(&p, 1 << 20).unwrap();
         type_at_end(&mut doc, "edit");
         let other = dir.path().join("other.txt");
         fs::write(&other, "theirs v1\n").unwrap();
@@ -2282,7 +2307,7 @@ mod tests {
         // The Replace prompt shows v1; the agent writes v2 before the user answers.
         let seen = DiskVersion::of_path(&other).unwrap();
         fs::write(&other, "theirs v2\n").unwrap();
-        let r = doc.save_as_seen(&other, &seen);
+        let r = doc.save_as_seen_path(&other, &seen);
         assert!(matches!(r, Err(DocError::ChangedOnDisk)), "{r:?}");
         assert_eq!(fs::read_to_string(&other).unwrap(), "theirs v2\n");
         assert_untouched_doc(&doc, &p);
@@ -2291,7 +2316,7 @@ mod tests {
         for stage in [hook::Stage::BeforeRename, hook::Stage::BeforeSwap] {
             let at = other.clone();
             hook::set(stage, move || fs::write(&at, "theirs v3\n").unwrap());
-            let r = doc.save_as_seen(&other, &seen);
+            let r = doc.save_as_seen_path(&other, &seen);
             assert!(matches!(r, Err(DocError::ChangedOnDisk)), "{stage:?} {r:?}");
             assert_eq!(fs::read_to_string(&other).unwrap(), "theirs v3\n");
             assert_untouched_doc(&doc, &p);
@@ -2300,7 +2325,7 @@ mod tests {
         assert_eq!(dir_names(dir.path()), vec!["a.txt", "other.txt"]);
         // The version the user confirmed is replaced and becomes the document's file.
         let seen = DiskVersion::of_path(&other).unwrap();
-        doc.save_as_seen(&other, &seen).unwrap();
+        doc.save_as_seen_path(&other, &seen).unwrap();
         assert_eq!(fs::read_to_string(&other).unwrap(), "mine\nedit");
         assert_eq!(fs::read_to_string(&p).unwrap(), "mine\n");
         assert_eq!(doc.path.as_deref(), Some(other.as_path()));
@@ -2314,7 +2339,7 @@ mod tests {
         let new = dir.path().join("new.txt");
         let seen = DiskVersion::of_path(&new).unwrap();
         fs::write(&new, "agent\n").unwrap();
-        let r = doc.save_as_seen(&new, &seen);
+        let r = doc.save_as_seen_path(&new, &seen);
         assert!(matches!(r, Err(DocError::ChangedOnDisk)), "{r:?}");
         assert_eq!(fs::read_to_string(&new).unwrap(), "agent\n");
         assert_untouched_doc(&doc, &p);
@@ -2323,14 +2348,14 @@ mod tests {
         for stage in [hook::Stage::BeforeRename, hook::Stage::BeforeSwap] {
             let at = new.clone();
             hook::set(stage, move || fs::write(&at, "agent\n").unwrap());
-            let r = doc.save_as_seen(&new, &seen);
+            let r = doc.save_as_seen_path(&new, &seen);
             assert!(matches!(r, Err(DocError::ChangedOnDisk)), "{stage:?} {r:?}");
             assert_eq!(fs::read_to_string(&new).unwrap(), "agent\n");
             assert_untouched_doc(&doc, &p);
             fs::remove_file(&new).unwrap();
         }
         assert_eq!(dir_names(dir.path()), vec!["a.txt", "other.txt"]);
-        doc.save_as_seen(&new, &seen).unwrap();
+        doc.save_as_seen_path(&new, &seen).unwrap();
         assert_eq!(fs::read_to_string(&new).unwrap(), "mine\nedit");
         assert_eq!(doc.path.as_deref(), Some(new.as_path()));
     }
@@ -2344,10 +2369,10 @@ mod tests {
         let same = dir.path().join(".").join("a.txt");
         for path in [p.clone(), same] {
             let seen = DiskVersion::of_path(&path).unwrap();
-            let r = doc.save_as_seen(&path, &seen);
+            let r = doc.save_as_seen_path(&path, &seen);
             assert!(matches!(r, Err(DocError::ChangedOnDisk)), "{r:?}");
             assert_eq!(fs::read_to_string(&p).unwrap(), "agent\n");
-            let r = doc.save_as(&path);
+            let r = doc.save_as_path(&path);
             assert!(matches!(r, Err(DocError::ChangedOnDisk)), "{r:?}");
             assert_eq!(fs::read_to_string(&p).unwrap(), "agent\n");
             assert_eq!(doc.disk_state, DiskState::ChangedOnDisk);
@@ -2361,10 +2386,10 @@ mod tests {
     fn save_as_to_the_own_path_saves_an_unchanged_file() {
         let (_dir, mut doc, p, _) = doc_and_other();
         let seen = DiskVersion::of_path(&p).unwrap();
-        doc.save_as_seen(&p, &seen).unwrap();
+        doc.save_as_seen_path(&p, &seen).unwrap();
         assert_eq!(fs::read_to_string(&p).unwrap(), "mine\nedit");
         type_at_end(&mut doc, "2");
-        doc.save_as(&p).unwrap();
+        doc.save_as_path(&p).unwrap();
         assert_eq!(fs::read_to_string(&p).unwrap(), "mine\nedit2");
         assert!(!doc.is_modified());
         // A version seen before another writer's change is not the one on disk.
@@ -2372,7 +2397,7 @@ mod tests {
         fs::write(&p, "agent\n").unwrap();
         doc.reload().unwrap();
         type_at_end(&mut doc, "3");
-        let r = doc.save_as_seen(&p, &seen);
+        let r = doc.save_as_seen_path(&p, &seen);
         assert!(matches!(r, Err(DocError::ChangedOnDisk)), "{r:?}");
         assert_eq!(fs::read_to_string(&p).unwrap(), "agent\n");
     }
@@ -2431,7 +2456,7 @@ mod tests {
         fs::remove_file(&target).unwrap();
         mkfifo(&target);
         let (r, doc) = within_2s(move || {
-            let r = doc.save_as_seen(&target, &seen);
+            let r = doc.save_as_seen_path(&target, &seen);
             (r, doc)
         });
         assert!(r.is_err(), "{r:?}");
@@ -2443,7 +2468,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("a.txt");
         fs::write(&p, "mine\n").unwrap();
-        let mut doc = Document::open(&p, 1 << 20).unwrap();
+        let mut doc = Document::open_path(&p, 1 << 20).unwrap();
         type_at_end(&mut doc, "edit");
         let agent = p.clone();
         // The agent writes while our temp file is being written and fsynced.
@@ -2462,7 +2487,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("a.txt");
         fs::write(&p, "mine").unwrap();
-        let mut doc = Document::open(&p, 1 << 20).unwrap();
+        let mut doc = Document::open_path(&p, 1 << 20).unwrap();
         fs::remove_file(&p).unwrap();
         let agent = p.clone();
         hook::set(hook::Stage::BeforeRename, move || {
@@ -2477,7 +2502,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("a.txt");
         fs::write(&p, "a").unwrap();
-        let mut doc = Document::open(&p, 1 << 20).unwrap();
+        let mut doc = Document::open_path(&p, 1 << 20).unwrap();
         type_at_end(&mut doc, "b");
         let agent = p.clone();
         // Same-length in-place rewrite of our freshly renamed inode.
@@ -2511,7 +2536,7 @@ mod tests {
             ..racy
         };
         assert!(snapshot_matches(&settled, &p, stamp).unwrap());
-        let doc = Document::open(&p, 0).unwrap();
+        let doc = Document::open_path(&p, 0).unwrap();
         assert!(doc.disk.unwrap().racy, "a file written just now is racy");
     }
 
@@ -2522,7 +2547,7 @@ mod tests {
         let other = dir.path().join("backup.txt");
         fs::write(&p, "a").unwrap();
         fs::hard_link(&p, &other).unwrap();
-        let mut doc = Document::open(&p, 1 << 20).unwrap();
+        let mut doc = Document::open_path(&p, 1 << 20).unwrap();
         type_at_end(&mut doc, "b");
         assert_eq!(doc.save().unwrap().other_hard_links, 1);
         assert_eq!(fs::read_to_string(&p).unwrap(), "ab");
@@ -2556,7 +2581,7 @@ mod tests {
         for (i, bytes) in SAMPLES.iter().enumerate() {
             let p = dir.path().join(format!("s{i}"));
             fs::write(&p, bytes).unwrap();
-            let local = Document::open(&p, 4).unwrap();
+            let local = Document::open_path(&p, 4).unwrap();
             let remote = Document::from_bytes(Path::new("/srv/x"), bytes.to_vec(), 4).unwrap();
             assert_eq!(remote.buffer.text(), local.buffer.text(), "sample {i}");
             assert_eq!(remote.encoding, local.encoding, "sample {i}");
@@ -2607,7 +2632,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("l1");
         fs::write(&p, b"caf\xE9").unwrap();
-        let local = Document::open(&p, 1 << 20).unwrap();
+        let local = Document::open_path(&p, 1 << 20).unwrap();
         assert!(matches!(local.to_bytes(), Err(DocError::NotUtf8ReadOnly)));
     }
 
@@ -2617,7 +2642,7 @@ mod tests {
         for (i, bytes) in SAMPLES.iter().take(6).enumerate() {
             let p = dir.path().join(format!("s{i}"));
             fs::write(&p, bytes).unwrap();
-            let mut doc = Document::open(&p, 1 << 20).unwrap();
+            let mut doc = Document::open_path(&p, 1 << 20).unwrap();
             type_at_end(&mut doc, "é\r\nz");
             doc.save().unwrap();
             assert_eq!(doc.to_bytes().unwrap(), fs::read(&p).unwrap(), "sample {i}");
@@ -2670,14 +2695,14 @@ mod tests {
             doc.save_overwrite_seen(&seen),
             Err(DocError::NotLocal)
         ));
-        assert!(matches!(doc.save_as(&p), Err(DocError::NotLocal)));
-        assert!(matches!(doc.save_as(&other), Err(DocError::NotLocal)));
+        assert!(matches!(doc.save_as_path(&p), Err(DocError::NotLocal)));
+        assert!(matches!(doc.save_as_path(&other), Err(DocError::NotLocal)));
         assert!(matches!(
-            doc.save_as_seen(&p, &seen),
+            doc.save_as_seen_path(&p, &seen),
             Err(DocError::NotLocal)
         ));
         assert!(matches!(
-            doc.save_as_seen(&other, &absent),
+            doc.save_as_seen_path(&other, &absent),
             Err(DocError::NotLocal)
         ));
         assert!(matches!(doc.reload(), Err(DocError::NotLocal)));
@@ -2725,7 +2750,7 @@ mod tests {
         let n = 100 * 1024 * 1024 / line.len() + 1;
         fs::write(&p, line.repeat(n)).unwrap();
         let t = Instant::now();
-        let doc = Document::open(&p, 1 << 20).unwrap();
+        let doc = Document::open_path(&p, 1 << 20).unwrap();
         let took = t.elapsed();
         assert!(!doc.highlight);
         assert_eq!(doc.buffer.text().len_lines(), n + 1);

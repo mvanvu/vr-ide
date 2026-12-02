@@ -939,7 +939,7 @@ impl Env {
             .workspace
             .roots()
             .iter()
-            .find(|r| r.path == p)
+            .find(|r| r.local_path() == Some(p))
             .unwrap()
             .id;
         self.app.remove_root(id).unwrap();
@@ -1121,7 +1121,7 @@ fn a_root_holding_vr_ides_state_is_not_granted() {
         .workspace
         .roots()
         .iter()
-        .find(|r| r.path == holder)
+        .find(|r| r.local_path() == Some(holder.as_path()))
         .unwrap()
         .id;
     e.app.remove_root(id).unwrap();

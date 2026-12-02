@@ -467,7 +467,10 @@ fn terminal_and_relative_paths_skip_a_missing_first_root() {
     let gone = d.path().canonicalize().unwrap().join("gone");
     let app = ws_app(&[gone.clone(), roots[0].clone()]);
     assert_eq!(app.workspace.paths(), [gone, roots[0].clone()]);
-    assert_eq!(app.active_root().unwrap().path, roots[0]);
+    assert_eq!(
+        app.active_root().unwrap().local_path(),
+        Some(roots[0].as_path())
+    );
 }
 
 // ---- W-1 review follow-ups --------------------------------------------------------------------
