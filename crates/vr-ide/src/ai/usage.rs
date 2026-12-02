@@ -989,9 +989,9 @@ pub struct SessionFiles {
     /// A native leader's overrides snapshot (M7b, AC-M12), the one file its settings allow it
     /// to read; removed with the session's other files.
     pub overrides: Option<crate::orch::mon_override::SnapshotFile>,
-    /// The run was started with `--plugin-dir <snapshot>` (vr-ide's ai-dev-team copy, AW-4):
-    /// the plugin's commands exist in it.
-    pub plugin: bool,
+    /// The run is a team run ("AI: Start Team", `--plugin-dir <snapshot>`): away mode tells it
+    /// the plugin's hang-up and return commands (AW-4, D195).
+    pub team_run: bool,
 }
 
 impl Drop for SessionFiles {
@@ -1237,7 +1237,7 @@ fn prepare_channel(
         roots: roots_file,
         grant_failed,
         overrides: None,
-        plugin: false,
+        team_run: false,
     };
     rustix::fs::fchmod(&fd, Mode::RUSR | Mode::WUSR).map_err(|_| DIR_UNUSABLE)?;
     File::from(fd)

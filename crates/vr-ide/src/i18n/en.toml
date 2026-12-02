@@ -1325,7 +1325,7 @@ log_failed = "vr-ide could not record account usage and switches for the run rep
 
 # AW-4 (D187): away mode and the ai-dev-team commands, the plugin update (own section; keep other tasks' keys out).
 [away_team]
-remote = "Away mode: AI sessions on the server are not told /ai-dev-team:hangs-up (vr-ide types it only into local sessions that load its ai-dev-team copy)"
+remote = "Away mode: AI sessions on the server are not told /ai-dev-team:hangs-up (vr-ide types it only into team sessions on this machine)"
 update_moved = "ai-dev-team: {old} → {new}"
 update_newest = "ai-dev-team: {commit} is the newest"
 update_failed = "ai-dev-team: update failed ({reason})"

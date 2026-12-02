@@ -31,7 +31,7 @@
 //!    blocks a turn ending with a question to the user; sessions without it get the question
 //!    nudge on screen ([`ask_nudge`]). Both count in the state file (`stopped`, `passed`).
 //!
-//! 6. The ai-dev-team commands (AW-4, [`super::away_team`]): the plugin sessions get
+//! 6. The ai-dev-team commands (AW-4, [`super::away_team`]): the team sessions get
 //!    `/ai-dev-team:hangs-up` at their idle prompt when away goes on and `/ai-dev-team:iam-back`
 //!    when it goes off; the user typing either command toggles away mode.
 //!
@@ -148,7 +148,7 @@ pub struct Away {
     mark_seen: Option<std::time::SystemTime>,
     /// [`INPUT_MARK`] was looked at once.
     mark_looked: bool,
-    /// The ai-dev-team commands typed into plugin sessions (AW-4).
+    /// The ai-dev-team commands typed into team sessions (AW-4).
     pub(crate) team: super::away_team::Book,
 }
 
@@ -1290,11 +1290,6 @@ pub fn typed(app: &mut App, bytes: &[u8]) {
             super::away_team::typed_line(app, serial, &l);
         }
     }
-}
-
-/// The line being typed into an AI tab, as far as it is known (before the key now handled).
-pub(crate) fn line(app: &App) -> &str {
-    &app.away.line
 }
 
 /// The screen fallback has nothing under way on session `serial` (no Esc, line or Enter of

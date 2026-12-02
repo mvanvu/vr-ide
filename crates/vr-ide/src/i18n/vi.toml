@@ -1321,7 +1321,7 @@ log_failed = "vr-ide không ghi lại được mức dùng và các lần chuy�
 
 # AW-4 (D187): away mode and the ai-dev-team commands, the plugin update (own section; keep other tasks' keys out).
 [away_team]
-remote = "Treo máy: phiên AI trên máy chủ không được gõ /ai-dev-team:hangs-up (vr-ide chỉ gõ vào phiên trên máy này dùng bản ai-dev-team của nó)"
+remote = "Treo máy: phiên AI trên máy chủ không được gõ /ai-dev-team:hangs-up (vr-ide chỉ gõ vào phiên nhóm trên máy này)"
 update_moved = "ai-dev-team: {old} → {new}"
 update_newest = "ai-dev-team: {commit} là bản mới nhất"
 update_failed = "ai-dev-team: cập nhật thất bại ({reason})"

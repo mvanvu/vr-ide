@@ -1,7 +1,8 @@
-//! Away mode and the ai-dev-team commands (AW-4, D187): vr-ide types `/ai-dev-team:hangs-up`
-//! and `/ai-dev-team:iam-back` into its local plugin sessions at their idle prompt, the user's own
-//! typed commands toggle away mode, and `/ai-dev-team:update` runs vr-ide's plugin update. Fake
-//! claude scripts, fake PTYs, temp state and a local plugin origin only.
+//! Away mode and the ai-dev-team commands (AW-4, D187, D195): vr-ide types
+//! `/ai-dev-team:hangs-up` and `/ai-dev-team:iam-back` into its local team sessions at their idle
+//! prompt, the user's own typed commands toggle away mode, and `/ai-dev-team:update` runs
+//! vr-ide's plugin update. Fake claude scripts, fake PTYs, temp state and a local plugin origin
+//! only.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -9,7 +10,7 @@ use std::time::{Duration, Instant};
 use crossterm::event::KeyCode;
 
 use crate::ai::away;
-use crate::ai::away_team::{self, Book, Cmd};
+use crate::ai::away_team::{self, Book, Cmd, Facts, Wait};
 use crate::ai::plugin_src::Update;
 use crate::ai::spawn::StartMode;
 use crate::ai_tests::{CHECK_WAIT, ai_app, canonical, pass, press, script, tool, wait_for};
@@ -21,6 +22,14 @@ const HANGS_UP: &str = "/ai-dev-team:hangs-up\r";
 const IAM_BACK: &str = "/ai-dev-team:iam-back\r";
 /// claude's working row (a turn runs).
 const WORKING: &str = "\\342\\234\\273 Working\\342\\200\\246 (esc to interrupt)";
+/// claude's rule above and under its input box.
+const RULE: &str = "\\342\\224\\200\\342\\224\\200\\342\\224\\200\\342\\224\\200";
+/// The AskUserQuestion widget, as printf text.
+const WIDGET: &str = " Which approach should we take?\\n\\n \\342\\235\\257 1. Small patch\\n   \
+    2. Rewrite\\n   3. Type something.\\n\\n Enter to select \\302\\267 Esc to cancel\\n";
+/// Two claude conversation ids.
+const ID_A: &str = "0f8e2c1a-7b3d-4e5f-9a1b-2c3d4e5f6a7b";
+const ID_B: &str = "1f8e2c1a-7b3d-4e5f-9a1b-2c3d4e5f6a7b";
 
 /// An app with a private state folder, a stand-in statusLine helper and auto away off.
 fn team_app() -> (tempfile::TempDir, App) {
@@ -40,26 +49,50 @@ fn team_app() -> (tempfile::TempDir, App) {
 /// A claude that draws `above`, its input box holding `input`, and the idle footer, then takes
 /// the terminal raw and keeps every byte it gets in `<script>.in`.
 fn agent_text(above: &str, input: &str) -> String {
-    let rule = "\\342\\224\\200\\342\\224\\200\\342\\224\\200\\342\\224\\200";
     format!(
-        "#!/bin/sh\nprintf '{above}\\n{rule}\\n\\342\\235\\257 {input}\\n{rule}\\n  ? for shortcuts\\n'\n\
+        "#!/bin/sh\nprintf '{above}\\n{RULE}\\n\\342\\235\\257 {input}\\n{RULE}\\n  ? for shortcuts\\n'\n\
          stty raw -echo\nexec cat >> \"$0.in\"\n"
     )
 }
 
+/// A claude that runs a turn for each line it gets: the line goes to `<script>.in` (with `\r`),
+/// then it draws its idle input box again, or `first` (a widget) after the first line.
+fn turn_agent(first: &str) -> String {
+    let idle = format!(
+        "printf '\\033[2J\\033[H\\n{RULE}\\n\\342\\235\\257 \\n{RULE}\\n  ? for shortcuts\\n'"
+    );
+    format!(
+        "#!/bin/sh\nstty -echo\n{idle}\nn=0\nwhile IFS= read -r line; do\n\
+         printf '%s\\r' \"$line\" >> \"$0.in\"\nn=$((n+1))\n\
+         if [ $n -eq 1 ] && [ -n '{first}' ]; then printf '\\033[2J\\033[H{first}'; else {idle}; fi\n\
+         done\n"
+    )
+}
+
 /// Starts a claude session on the agent above (its own script folder `sub`), marks whether
-/// its run loaded vr-ide's plugin snapshot, and returns the file of its input.
+/// its run is a team run, and returns the file of its input.
 fn start_agent(
     app: &mut App,
     d: &tempfile::TempDir,
     sub: &str,
     above: &str,
     input: &str,
-    plugin: bool,
+    team: bool,
+) -> PathBuf {
+    start_script(app, d, sub, &agent_text(above, input), team)
+}
+
+/// [`start_agent`] on the script `text`.
+fn start_script(
+    app: &mut App,
+    d: &tempfile::TempDir,
+    sub: &str,
+    text: &str,
+    team: bool,
 ) -> PathBuf {
     let dir = d.path().join(".bin").join(sub);
     std::fs::create_dir_all(&dir).unwrap();
-    let agent = script(&dir, "claude", &agent_text(above, input));
+    let agent = script(&dir, "claude", text);
     app.settings.ai_tools[0] = tool("claude", &agent, true);
     let t = app.settings.ai_tools[0].clone();
     crate::ai::spawn_session(app, &t, None, StartMode::New, &canonical(d), None).unwrap();
@@ -69,8 +102,15 @@ fn start_agent(
         .usage_files
         .as_mut()
         .expect("settings file")
-        .plugin = plugin;
+        .team_run = team;
     PathBuf::from(format!("{}.in", agent.display()))
+}
+
+fn set_id(app: &mut App, i: usize, id: &str) {
+    app.ai.sessions[i]
+        .usage
+        .get_or_insert_with(Default::default)
+        .session_id = Some(id.to_string());
 }
 
 /// Loop passes over `secs` seconds of a clock that only moves forward, with short real sleeps
@@ -123,8 +163,77 @@ fn the_user_commands_are_read_from_whole_lines_only() {
     }
     assert!(away_team::is_update("/ai-dev-team:update"));
     assert!(away_team::is_update(" /ai-dev-team:update "));
-    assert!(!away_team::is_update("/update"));
+    assert!(away_team::is_update("/update"));
     assert!(!away_team::is_update("/ai-dev-team:update now"));
+    assert!(!away_team::is_update("/updates"));
+}
+
+/// Only a team start ("AI: Start Team", `/team`) is told about away mode; an ordinary tab that
+/// loads the plugin is not.
+#[test]
+fn only_team_starts_are_told() {
+    use crate::ai::spawn::Kind;
+    let dir = Path::new("/state/team/snap/abc");
+    assert!(away_team::hears(Kind::Team { plugin_dir: dir }));
+    assert!(!away_team::hears(Kind::Plugin { plugin_dir: dir }));
+    assert!(!away_team::hears(Kind::Ordinary));
+}
+
+/// Each guard holds the command on its own; with none and an idle prompt it may be typed.
+#[test]
+fn each_ready_guard_holds_the_command() {
+    let idle = Facts {
+        idle: true,
+        ..Facts::default()
+    };
+    assert_eq!(away_team::wait(&idle), None);
+    for (f, want) in [
+        (
+            Facts {
+                switching: true,
+                ..idle
+            },
+            Wait::Switch,
+        ),
+        (
+            Facts {
+                restarting: true,
+                ..idle
+            },
+            Wait::Restart,
+        ),
+        (
+            Facts {
+                fallback: true,
+                ..idle
+            },
+            Wait::Fallback,
+        ),
+        (
+            Facts {
+                clearing: true,
+                ..idle
+            },
+            Wait::Clearing,
+        ),
+        (
+            Facts {
+                asked: true,
+                ..idle
+            },
+            Wait::Asked,
+        ),
+        (
+            Facts {
+                typed: true,
+                ..idle
+            },
+            Wait::Typed,
+        ),
+        (Facts::default(), Wait::NotIdle),
+    ] {
+        assert_eq!(away_team::wait(&f), Some(want), "{f:?}");
+    }
 }
 
 // ---- the period book ---------------------------------------------------------------------------
@@ -141,7 +250,7 @@ fn the_book_bounds_flapping_to_one_pair_per_period() {
     b.follow(true);
     assert_eq!(b.want(1), Some(Cmd::HangsUp));
     assert_eq!(b.want(2), Some(Cmd::HangsUp));
-    b.typed(1, Cmd::HangsUp);
+    b.typed(1, Cmd::HangsUp, None);
     assert_eq!(b.want(1), None, "typed once");
     b.follow(false);
     assert_eq!(b.want(1), Some(Cmd::IamBack));
@@ -153,7 +262,7 @@ fn the_book_bounds_flapping_to_one_pair_per_period() {
     b.follow(false);
     assert_eq!(b.want(1), Some(Cmd::IamBack));
     assert_eq!(b.want(2), None);
-    b.typed(1, Cmd::IamBack);
+    b.typed(1, Cmd::IamBack, None);
     b.follow(false);
     assert_eq!(b.want(1), None);
     // A new period: told again once.
@@ -167,12 +276,48 @@ fn the_book_bounds_flapping_to_one_pair_per_period() {
     assert_eq!(b.want(4), None);
     // The user typed the command in a tab: it counts as told, nothing is echoed back.
     b.follow(true);
-    b.user_typed(4, true);
+    b.user_typed(4, true, None);
     assert_eq!(b.want(4), None);
     b.follow(false);
     assert_eq!(b.want(4), Some(Cmd::IamBack));
-    b.user_typed(4, false);
+    b.user_typed(4, false, None);
     assert_eq!(b.want(4), None);
+}
+
+/// The told state belongs to one claude conversation: a new one while away is told again,
+/// while back the tab is forgotten (nothing to take back); an id learned late is kept.
+#[test]
+fn the_book_follows_the_session_id() {
+    let mut b = Book::default();
+    b.follow(true);
+    b.track(1, true);
+    b.typed(1, Cmd::HangsUp, Some("a"));
+    b.seen_id(1, Some("a"));
+    b.seen_id(1, None);
+    assert_eq!(b.want(1), None, "same conversation");
+    b.seen_id(1, Some("b"));
+    assert_eq!(
+        b.want(1),
+        Some(Cmd::HangsUp),
+        "a new conversation while away"
+    );
+    b.typed(1, Cmd::HangsUp, Some("b"));
+    b.follow(false);
+    assert_eq!(b.want(1), Some(Cmd::IamBack));
+    b.seen_id(1, Some("c"));
+    assert_eq!(b.want(1), None, "while back: forgotten, no iam-back");
+    b.track(1, false);
+    assert_eq!(b.want(1), None);
+    // Told before its id was known: the first id seen is taken as its own.
+    b.follow(true);
+    b.track(2, true);
+    b.user_typed(2, true, None);
+    b.seen_id(2, Some("x"));
+    assert_eq!(b.want(2), None);
+    b.seen_id(2, Some("y"));
+    assert_eq!(b.want(2), Some(Cmd::HangsUp));
+    // Away on by any path ends a typed hang-up's wait.
+    assert_eq!(b.pending(), None);
 }
 
 // ---- typing into sessions ----------------------------------------------------------------------
@@ -220,8 +365,9 @@ fn iam_back_goes_only_to_sessions_that_got_hangs_up() {
     assert_eq!(got(&busy), "", "never told: no iam-back");
 }
 
+/// A tab that is no team run (an ordinary tab, with or without the plugin) gets nothing.
 #[test]
-fn a_session_without_the_plugin_is_left_alone() {
+fn an_ordinary_tab_is_left_alone() {
     let (d, mut app) = team_app();
     let plain = start_agent(&mut app, &d, "plain", "", "", false);
     let mut clock = Instant::now();
@@ -260,17 +406,102 @@ fn a_remote_session_is_not_typed_into_and_one_notice_says_so() {
     assert_eq!(got(&remote), "");
 }
 
-/// The user's own `/hangs-up` and `/ai-dev-team:iam-back` toggle away mode; the line still goes
-/// to claude, and that tab is not told again by vr-ide.
+/// A user key in the tab within `auto_clear::IDLE` holds the command (it would be mixed into
+/// what the user types); once the tab is quiet that long it is typed.
+#[test]
+fn a_recent_key_in_the_tab_holds_iam_back() {
+    let (d, mut app) = team_app();
+    let a = start_agent(&mut app, &d, "a", "", "", true);
+    let mut clock = Instant::now();
+    away::set(&mut app, true);
+    drive(&mut app, &mut clock, 8);
+    assert_eq!(got(&a), HANGS_UP);
+    // The user's first key on return, in the same pass as away going off.
+    let serial = app.ai.sessions[0].serial;
+    app.ai.auto_clear.typed(serial, clock);
+    away::set(&mut app, false);
+    drive(&mut app, &mut clock, 8);
+    assert_eq!(got(&a), HANGS_UP, "nothing typed into the user's typing");
+    drive(&mut app, &mut clock, 16);
+    assert_eq!(got(&a), format!("{HANGS_UP}{IAM_BACK}"));
+}
+
+/// A restart planned for the session (a removed workspace root) holds the command.
+#[test]
+fn a_planned_restart_holds_hangs_up() {
+    let (d, mut app) = team_app();
+    let a = start_agent(&mut app, &d, "a", "", "", true);
+    let serial = app.ai.sessions[0].serial;
+    away::plan_roots_restart(&mut app, serial);
+    let mut clock = Instant::now();
+    away::set(&mut app, true);
+    drive(&mut app, &mut clock, 8);
+    assert_eq!(got(&a), "");
+}
+
+/// A new conversation in the tab (`/clear`, a new run) while away is not in hang-up mode: it
+/// is told again; the iam-back then goes to it.
+#[test]
+fn a_new_conversation_while_away_is_told_again() {
+    let (d, mut app) = team_app();
+    let a = start_agent(&mut app, &d, "a", "", "", true);
+    set_id(&mut app, 0, ID_A);
+    let mut clock = Instant::now();
+    away::set(&mut app, true);
+    drive(&mut app, &mut clock, 8);
+    assert_eq!(got(&a), HANGS_UP);
+    drive(&mut app, &mut clock, 6);
+    assert_eq!(got(&a), HANGS_UP, "same conversation: once");
+    set_id(&mut app, 0, ID_B);
+    drive(&mut app, &mut clock, 8);
+    assert_eq!(got(&a), format!("{HANGS_UP}{HANGS_UP}"));
+    away::set(&mut app, false);
+    drive(&mut app, &mut clock, 8);
+    assert_eq!(got(&a), format!("{HANGS_UP}{HANGS_UP}{IAM_BACK}"));
+}
+
+/// D195: a typed `/hangs-up` leaves away off while its hand-off turn asks the user (no Esc, no
+/// nudge on the question widget); away goes on once that session is idle again, and the tab is
+/// not told again.
+#[test]
+fn a_typed_hangs_up_waits_for_the_hand_off_turn() {
+    let (d, mut app) = team_app();
+    let mine = start_script(&mut app, &d, "mine", &turn_agent(WIDGET), true);
+    focus(&mut app, 0);
+    type_line(&mut app, "/hangs-up");
+    assert!(!app.away.on, "pending on the hand-off turn");
+    assert_eq!(app.away.team.pending(), Some(app.ai.sessions[0].serial));
+    wait_for(&app, 0, |s| s.contains("Type something."));
+    let mut clock = Instant::now();
+    drive(&mut app, &mut clock, 6);
+    assert!(!app.away.on, "the question round is the user's");
+    assert_eq!(got(&mine), "/hangs-up\r", "no Esc, no nudge");
+    // The user answers; the turn ends at the idle prompt.
+    let _ = app.ai.sessions[0].tab.write(b"1\r");
+    wait_for(&app, 0, |s| !s.contains("Type something."));
+    drive(&mut app, &mut clock, 4);
+    assert!(app.away.on, "on once the hand-off turn ended");
+    drive(&mut app, &mut clock, 8);
+    assert_eq!(
+        got(&mine),
+        "/hangs-up\r1\r",
+        "told already: nothing typed back"
+    );
+}
+
+/// The user's own `/hangs-up` and `/ai-dev-team:iam-back` toggle away mode (the first after its
+/// turn); the line still goes to claude, and that tab is not told again by vr-ide.
 #[test]
 fn the_typed_commands_toggle_away_and_are_not_echoed() {
     let (d, mut app) = team_app();
-    let mine = start_agent(&mut app, &d, "mine", "", "", true);
-    let other = start_agent(&mut app, &d, "other", "", "", true);
+    let mine = start_script(&mut app, &d, "mine", &turn_agent(""), true);
+    let other = start_script(&mut app, &d, "other", &turn_agent(""), true);
     focus(&mut app, 0);
     type_line(&mut app, "/hangs-up");
-    assert!(app.away.on);
+    assert!(!app.away.on, "pending on the hand-off turn");
     let mut clock = Instant::now();
+    drive(&mut app, &mut clock, 4);
+    assert!(app.away.on, "the turn ended");
     drive(&mut app, &mut clock, 8);
     assert_eq!(got(&mine), "/hangs-up\r", "sent to claude, not echoed");
     assert_eq!(got(&other), HANGS_UP);
@@ -363,23 +594,36 @@ fn the_update_lines_name_a_rewritten_branch_and_a_missing_source() {
     );
 }
 
-/// `/ai-dev-team:update` typed into a vr-ide plugin tab runs vr-ide's update instead: the input
-/// line is cleared (ctrl+u), Enter never reaches claude. In a tab without the plugin the line is
-/// sent as typed.
+/// Enter while a team tab's input box shows `/ai-dev-team:update` (or `/update`; recalled from
+/// history counts too) runs vr-ide's update instead: the line is cleared (ctrl+e, ctrl+u) and
+/// Enter never reaches claude. A tab that is no team run, or whose box does not show the line
+/// (only vr-ide's key buffer has it), gets the Enter.
 #[test]
 fn a_typed_update_runs_the_command_instead_of_being_sent() {
     let (d, mut app) = team_app();
-    let plugin = start_agent(&mut app, &d, "plugin", "", "", true);
-    let plain = start_agent(&mut app, &d, "plain", "", "", false);
+    let team = start_agent(&mut app, &d, "team", "", "/ai-dev-team:update", true);
+    let short_form = start_agent(&mut app, &d, "short", "", "/update", true);
+    let plain = start_agent(&mut app, &d, "plain", "", "/ai-dev-team:update", false);
+    let blank = start_agent(&mut app, &d, "blank", "", "", true);
     install(&mut app);
     focus(&mut app, 0);
-    type_line(&mut app, "/ai-dev-team:update");
+    press(&mut app, KeyCode::Enter);
     let n = notice_until(&mut app, |n| n.starts_with("ai-dev-team:"));
     assert!(n.contains('→'), "{n}");
     std::thread::sleep(Duration::from_millis(200));
-    assert_eq!(got(&plugin), "/ai-dev-team:update\u{15}");
+    assert_eq!(got(&team), "\u{5}\u{15}");
+    app.notices.clear();
     focus(&mut app, 1);
+    press(&mut app, KeyCode::Enter);
+    let n = notice_until(&mut app, |n| n.starts_with("ai-dev-team:"));
+    assert!(n.ends_with("is the newest"), "{n}");
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(got(&short_form), "\u{5}\u{15}");
+    focus(&mut app, 2);
+    press(&mut app, KeyCode::Enter);
+    focus(&mut app, 3);
     type_line(&mut app, "/ai-dev-team:update");
     std::thread::sleep(Duration::from_millis(200));
-    assert_eq!(got(&plain), "/ai-dev-team:update\r");
+    assert_eq!(got(&plain), "\r");
+    assert_eq!(got(&blank), "/ai-dev-team:update\r");
 }

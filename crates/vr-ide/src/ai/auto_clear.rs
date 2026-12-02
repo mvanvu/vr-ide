@@ -134,14 +134,12 @@ impl Book {
         self.tabs.get(&serial).is_some_and(|t| t.clearing.is_some())
     }
 
-    /// The user's last input in tab `serial` (tests).
-    #[cfg(test)]
+    /// The user's last key, paste or click in tab `serial`.
     pub(crate) fn typed_at(&self, serial: u64) -> Option<Instant> {
         self.tabs.get(&serial).and_then(|t| t.typed_at)
     }
 
-    /// Tab `serial` waits for the hand-off it was asked for (tests).
-    #[cfg(test)]
+    /// Tab `serial` waits for the hand-off it was asked for.
     pub(crate) fn asked(&self, serial: u64) -> bool {
         self.tabs.get(&serial).is_some_and(|t| t.asked.is_some())
     }
