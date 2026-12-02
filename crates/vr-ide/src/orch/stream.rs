@@ -100,12 +100,24 @@ pub struct Init {
     pub agents: Vec<String>,
     pub model: String,
     pub tools: Vec<String>,
-    /// The names of the plugins the session loaded (`plugins[].name`; a plain string is taken
-    /// as the name): the monitor must load none (P3 M5b, SEC-M1).
-    pub plugins: Vec<String>,
+    /// The plugins the session loaded, as claude lists them: the monitor may load only the
+    /// CLI's own built-ins (P3 M5b, SEC-M1).
+    pub plugins: Vec<InitPlugin>,
     pub cwd: String,
     pub permission_mode: String,
     pub version: String,
+}
+
+/// One entry of the init event's `plugins` list. A plain string entry has only a name; an
+/// entry or list whose shape is unknown is kept as an entry with neither path nor source, so a
+/// loaded plugin is never missed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InitPlugin {
+    pub name: String,
+    /// `"builtin"` for a plugin shipped inside the CLI, else its install folder.
+    pub path: Option<String>,
+    /// `<name>@<marketplace>`; `<name>@builtin` for a built-in.
+    pub source: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -210,21 +222,38 @@ fn strings(v: &Value, key: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// The init event's plugin names: `{"name": …}` objects or plain strings; an entry with neither
-/// still counts (as an empty name), so a loaded plugin is never missed.
-fn plugin_names(v: &Value) -> Vec<String> {
-    v.get("plugins")
-        .and_then(Value::as_array)
-        .map(|a| {
-            a.iter()
+/// The init event's plugins: `{"name", "path", "source"}` objects or plain strings (name only).
+/// No `plugins` field means none. Any other shape, and the entries past [`MAX_ITEMS`], become
+/// one entry with neither path nor source, so whoever checks the list fails closed.
+fn plugins(v: &Value) -> Vec<InitPlugin> {
+    let unknown = |what: &str| InitPlugin {
+        name: what.to_owned(),
+        path: None,
+        source: None,
+    };
+    let field = |p: &Value, key: &str| p.get(key).and_then(Value::as_str).map(|s| clip(s, 256));
+    match v.get("plugins") {
+        None => Vec::new(),
+        Some(Value::Array(a)) => {
+            let mut out: Vec<InitPlugin> = a
+                .iter()
                 .take(MAX_ITEMS)
-                .map(|p| {
-                    let name = p.as_str().or_else(|| p.get("name").and_then(Value::as_str));
-                    clip(name.unwrap_or_default(), 256)
+                .map(|p| match p.as_str() {
+                    Some(name) => unknown(&clip(name, 256)),
+                    None => InitPlugin {
+                        name: field(p, "name").unwrap_or_default(),
+                        path: field(p, "path"),
+                        source: field(p, "source"),
+                    },
                 })
-                .collect()
-        })
-        .unwrap_or_default()
+                .collect();
+            if a.len() > MAX_ITEMS {
+                out.push(unknown(&format!("({} more plugins)", a.len() - MAX_ITEMS)));
+            }
+            out
+        }
+        Some(_) => vec![unknown("(plugins is not a list)")],
+    }
 }
 
 fn usage(v: Option<&Value>) -> Usage {
@@ -297,7 +326,7 @@ fn init(v: &Value) -> Init {
         agents: strings(v, "agents"),
         model: clip(&text(v, "model"), 128),
         tools: strings(v, "tools"),
-        plugins: plugin_names(v),
+        plugins: plugins(v),
         cwd: clip(&text(v, "cwd"), 4096),
         permission_mode: clip(&text(v, "permissionMode"), 64),
         version: clip(&text(v, "claude_code_version"), 64),

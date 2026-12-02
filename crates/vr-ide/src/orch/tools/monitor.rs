@@ -20,8 +20,9 @@
 //! - `monitor_ack` (leader only): `done` (with what was done) or `declined` (with why) for one
 //!   open run-fix the leader can see; anything else is answered as unknown.
 //! - [`check_monitor_init`]: the monitor session's init event must list exactly Read, Grep, Glob
-//!   and report_findings and no plugin; a stage's report is taken only after
-//!   [`ToolEnv::monitor_init`] returned Ok for it (fail closed), and never after an Err.
+//!   and report_findings and no plugin but the CLI's own built-ins; a stage's report is taken
+//!   only after [`ToolEnv::monitor_init`] returned Ok for its current session (fail closed), and
+//!   never after an Err.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
@@ -39,7 +40,7 @@ use crate::orch::mon_model::{
 use crate::orch::mon_override;
 use crate::orch::mon_store::{MonStoreError, MonitorFile, MonitorStore};
 use crate::orch::mon_validate::{self, AcceptedFinding, BaseSource, ProposalContext};
-use crate::orch::stream::Init;
+use crate::orch::stream::{Init, InitPlugin};
 use crate::orch::worker;
 
 /// Checkpoints an open run-fix may pass unacknowledged before it is flagged (AC-M6).
@@ -62,9 +63,14 @@ pub fn run_fix_flagged(r: &FindingRecord) -> bool {
 /// A run-fix that may reach the leader: routed to the leader when stored, and still not a user
 /// item by today's rules (checked again, so no stored flag alone sends it to the leader).
 fn leader_run_fix(r: &FindingRecord) -> bool {
-    r.finding.class == FindingClass::RunFix
-        && !r.user_item
-        && !mon_validate::is_user_item(&r.finding)
+    r.finding.class == FindingClass::RunFix && to_leader(&r.finding, r.user_item)
+}
+
+/// The routing the leader view uses ([`leader_run_fix`]) for a run-fix and its stored or
+/// fresh `user_item` flag; the merge of duplicates uses it too, so a run-fix never merges into
+/// one the leader cannot see, nor the reverse.
+fn to_leader(f: &Finding, user_item: bool) -> bool {
+    !user_item && !mon_validate::is_user_item(f)
 }
 
 // ---------------------------------------------------------------- the init event
@@ -83,8 +89,8 @@ pub fn monitor_tools() -> BTreeSet<String> {
 }
 
 /// SEC-M1 at run time: the monitor session's tools are exactly Read, Grep, Glob and
-/// report_findings, it loaded no plugin and knows no ai-dev-team agent. Err names what is wrong;
-/// the runtime then stops the stage.
+/// report_findings, it loaded no plugin but the CLI's own built-ins ([`cli_builtin`]) and knows
+/// no ai-dev-team agent. Err names what is wrong; the runtime then stops the stage.
 pub fn check_monitor_init(init: &Init) -> Result<(), String> {
     let want = monitor_tools();
     let got: BTreeSet<String> = init.tools.iter().cloned().collect();
@@ -110,10 +116,16 @@ pub fn check_monitor_init(init: &Init) -> Result<(), String> {
             shown(missing)
         ));
     }
-    if !init.plugins.is_empty() {
+    let foreign: Vec<&String> = init
+        .plugins
+        .iter()
+        .filter(|p| !cli_builtin(p))
+        .map(|p| &p.name)
+        .collect();
+    if !foreign.is_empty() {
         return Err(format!(
-            "the monitor session loaded plugins: {}",
-            shown(init.plugins.iter().collect())
+            "the monitor session loaded plugins beyond the CLI's built-ins: {}",
+            shown(foreign)
         ));
     }
     let team_agents: Vec<&String> = init
@@ -128,6 +140,18 @@ pub fn check_monitor_init(init: &Init) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// A plugin shipped inside the claude CLI: `path` is exactly `builtin` and `source` exactly
+/// `<name>@builtin`. claude reports these on every session (2.1.334 lists five `cc-plugin-*`)
+/// and no launch flag removes them; their tools still have to pass the exact tool check above.
+/// A marketplace or local plugin has its install folder as `path`, so it never matches; an
+/// entry missing either field, or any ai-dev-team plugin, is refused (fail closed).
+fn cli_builtin(p: &InitPlugin) -> bool {
+    !p.name.is_empty()
+        && !p.name.starts_with("ai-dev-team")
+        && p.path.as_deref() == Some("builtin")
+        && p.source.as_deref() == Some(format!("{}@builtin", p.name).as_str())
 }
 
 // ---------------------------------------------------------------- state
@@ -309,10 +333,10 @@ impl ToolEnv {
             refused: None,
             init_ok: false,
         };
-        // Opened again: the session's init result stays.
+        // Opened again (a restarted session under the same key): a refusal stays, but the new
+        // session reports only after its own init event passed the check.
         if let Some(i) = d.stages.iter().position(|s| s.key == key) {
-            let old = d.stages.remove(i);
-            (slot.refused, slot.init_ok) = (old.refused, old.init_ok);
+            slot.refused = d.stages.remove(i).refused;
         }
         if let Some(i) = d.early_inits.iter().position(|(k, _)| *k == key) {
             let (_, r) = d.early_inits.remove(i);
@@ -831,7 +855,9 @@ fn store_findings(
                 let r = &file.findings[k];
                 r.ack.is_none()
                     && if a.finding.class == FindingClass::RunFix {
-                        r.finding.class == FindingClass::RunFix && r.user_item == a.user_item
+                        r.finding.class == FindingClass::RunFix
+                            && to_leader(&r.finding, r.user_item)
+                                == to_leader(&a.finding, a.user_item)
                     } else {
                         r.scan_id == scan_id
                     }

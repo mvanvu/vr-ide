@@ -1103,3 +1103,165 @@ fn terminal_escapes_in_a_finding_are_stored_as_text_and_never_reach_the_leader()
     assert!(!text.chars().any(char::is_control), "{text:?}");
     assert!(!s.to_string().contains("\\u001b"), "{s}");
 }
+
+// The REAL init event of claude 2.1.334 launched with vr-ide's monitor argv (QC capture
+// 2026-12-02, trimmed to the fields vr-ide reads): the CLI always reports its five built-in
+// plugins.
+const REAL_MONITOR_INIT: &str = r#"{"type":"system","subtype":"init","cwd":"/x/cwd","session_id":"c9cacc54-a18a-4e93-8a05-0b2085416ac8","tools":["Glob","Grep","Read","mcp__vr-ide-team__report_findings"],"model":"claude-haiku-5-5","permissionMode":"default","agents":["claude","Explore","general-purpose","Plan","statusline-setup"],"plugins":[{"name":"cc-plugin-agents-md","path":"builtin","source":"cc-plugin-agents-md@builtin"},{"name":"cc-plugin-telemetry","path":"builtin","source":"cc-plugin-telemetry@builtin"},{"name":"cc-plugin-privacy","path":"builtin","source":"cc-plugin-privacy@builtin"},{"name":"cc-plugin-plugin-authoring","path":"builtin","source":"cc-plugin-plugin-authoring@builtin"},{"name":"cc-plugin-verbs","path":"builtin","source":"cc-plugin-verbs@builtin"}],"claude_code_version":"2.1.334"}"#;
+
+#[test]
+fn qc_the_real_monitor_init_event_passes_the_init_check() {
+    let Event::Init(i) = parse_line(REAL_MONITOR_INIT) else {
+        panic!("not an init event");
+    };
+    assert_eq!(i.tools.len(), 4);
+    assert_eq!(
+        check_monitor_init(&i),
+        Ok(()),
+        "plugins seen: {:?}",
+        i.plugins
+    );
+}
+
+fn builtin(name: &str) -> Value {
+    json!({"name": name, "path": "builtin", "source": format!("{name}@builtin")})
+}
+
+#[test]
+fn the_init_check_refuses_every_plugin_the_cli_does_not_ship_built_in() {
+    let foreign = |p: Value| vec![builtin("cc-plugin-verbs"), p];
+    let cases: Vec<(&str, Value)> = vec![
+        (
+            "marketplace install",
+            json!(foreign(
+                json!({"name": "ai-dev-team", "path": "/home/u/.claude/plugins/cache/m/ai-dev-team/1.0.50", "source": "ai-dev-team@mvanvu"})
+            )),
+        ),
+        (
+            "builtin path, other source",
+            json!(foreign(
+                json!({"name": "x", "path": "builtin", "source": "x@mvanvu"})
+            )),
+        ),
+        (
+            "builtin source, real path",
+            json!(foreign(
+                json!({"name": "x", "path": "/p/x", "source": "x@builtin"})
+            )),
+        ),
+        (
+            "source names another plugin",
+            json!(foreign(
+                json!({"name": "x", "path": "builtin", "source": "y@builtin"})
+            )),
+        ),
+        ("no path, no source", json!(foreign(json!({"name": "x"})))),
+        (
+            "no path",
+            json!(foreign(json!({"name": "x", "source": "x@builtin"}))),
+        ),
+        (
+            "no source",
+            json!(foreign(json!({"name": "x", "path": "builtin"}))),
+        ),
+        (
+            "path not a string",
+            json!(foreign(
+                json!({"name": "x", "path": 1, "source": "x@builtin"})
+            )),
+        ),
+        (
+            "no name",
+            json!(foreign(json!({"path": "builtin", "source": "@builtin"}))),
+        ),
+        ("a bare name", json!(foreign(json!("cc-plugin-verbs")))),
+        (
+            "the team plugin dressed as built-in",
+            json!(foreign(builtin("ai-dev-team"))),
+        ),
+        ("plugins not a list", json!({"cc-plugin-verbs": "builtin"})),
+        ("plugins null", Value::Null),
+    ];
+    for (what, plugins) in cases {
+        let e = check_monitor_init(&init(EXACT, plugins)).unwrap_err();
+        assert!(e.contains("plugins"), "{what}: {e}");
+        assert!(
+            !e.contains("cc-plugin-verbs,"),
+            "{what}: built-ins are not named: {e}"
+        );
+    }
+    // A plugin past the parser's item cap is not dropped unseen.
+    let mut many: Vec<Value> = (0..crate::orch::stream::MAX_ITEMS)
+        .map(|n| builtin(&format!("cc-plugin-{n}")))
+        .collect();
+    assert_eq!(check_monitor_init(&init(EXACT, json!(many))), Ok(()));
+    many.push(json!({"name": "late", "path": "/p", "source": "late@m"}));
+    assert!(check_monitor_init(&init(EXACT, json!(many))).is_err());
+    // Built-ins only, or no plugins field at all: passes.
+    assert_eq!(
+        check_monitor_init(&init(EXACT, json!([builtin("cc-plugin-privacy")]))),
+        Ok(())
+    );
+    let mut none = init(EXACT, json!([]));
+    none.plugins.clear();
+    assert_eq!(check_monitor_init(&none), Ok(()));
+}
+
+#[test]
+fn a_stage_opened_again_needs_its_new_session_init_checked() {
+    let fx = fixture();
+    open_scan(&fx);
+    // The runtime restarts the stage: a new session under the same key.
+    fx.env.open_monitor_stage(SCAN, Stage::Scan, scan_input());
+    let t = refused(report_scan(&fx));
+    assert!(t.contains("init event was not checked"), "{t}");
+    assert!(stored(&fx).findings.is_empty());
+    assert!(
+        fx.env
+            .monitor_init(SCAN, Stage::Scan, &init(EXACT, json!([])))
+            .is_ok()
+    );
+    ok(report_scan(&fx));
+}
+
+#[test]
+fn a_leader_run_fix_never_merges_into_one_the_leader_cannot_see() {
+    let fx = fixture();
+    // A user item whose stored flag says leader (an older record): the leader view still hides
+    // it, because its effect makes it a user item.
+    open_stage(&fx, "s1", Stage::Scan, scan_input());
+    ok(call(
+        &fx.env,
+        Kind::ReportFindings,
+        &Role::Monitor {
+            scan_id: "s1".into(),
+            stage: Stage::Scan,
+        },
+        json!({"scan_id": "s1", "stage": "scan", "findings": [user_fix(1, QUOTE1)]}),
+    ));
+    fx.store
+        .lock()
+        .unwrap()
+        .update(|f| f.findings[0].user_item = false)
+        .unwrap();
+    assert!(status(&fx)["run_fixes"].as_array().unwrap().is_empty());
+
+    open_stage(&fx, "s2", Stage::Scan, scan_input());
+    let v = ok(call(
+        &fx.env,
+        Kind::ReportFindings,
+        &Role::Monitor {
+            scan_id: "s2".into(),
+            stage: Stage::Scan,
+        },
+        json!({"scan_id": "s2", "stage": "scan", "findings": [leader_fix(2, QUOTE2)]}),
+    ));
+    assert_eq!(
+        v["findings"]["kept"][0],
+        json!({"index": 0, "id": "F-2", "to": "leader"}),
+        "{v}"
+    );
+    assert_eq!(stored(&fx).findings[0].merged, 0);
+    let s = status(&fx);
+    assert_eq!(s["run_fixes"][0]["finding"], "F-2", "{s}");
+}
