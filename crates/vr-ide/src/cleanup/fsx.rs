@@ -47,6 +47,15 @@ pub(crate) mod seam {
         pub(crate) static MOUNTS: RefCell<HashMap<u64, u64>> = RefCell::new(HashMap::new());
         /// inode → fake owner uid (a chown needs root).
         pub(crate) static OWNERS: RefCell<HashMap<u64, u32>> = RefCell::new(HashMap::new());
+        /// [`super::changed_at`] counts the ctime. Off by default in tests: a fixture can set
+        /// an mtime back but never a ctime, so every fixture would look changed just now.
+        pub(crate) static REAL_CTIME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// Makes [`super::changed_at`] count the ctime on this thread (as it always does outside
+    /// tests).
+    pub(crate) fn real_ctime(on: bool) {
+        REAL_CTIME.with(|c| c.set(on));
     }
 
     /// Makes the item with inode `ino` look owned by `uid` to [`super::aside`].
@@ -62,6 +71,7 @@ pub(crate) mod seam {
         HOOK.with(|c| *c.borrow_mut() = None);
         MOUNTS.with(|m| m.borrow_mut().clear());
         OWNERS.with(|m| m.borrow_mut().clear());
+        REAL_CTIME.with(|c| c.set(false));
     }
 
     pub(crate) fn at(step: Step) {
@@ -101,6 +111,16 @@ enum Step {
 
 #[cfg(test)]
 use seam::Step;
+
+/// When an entry last changed: the later of its mtime and ctime. A copy that keeps times
+/// (`cp -a`, `rsync -a`) or a `touch -d` sets the mtime back, never the ctime.
+pub fn changed_at(mtime: i64, ctime: i64) -> i64 {
+    #[cfg(test)]
+    if !seam::REAL_CTIME.with(|c| c.get()) {
+        return mtime;
+    }
+    mtime.max(ctime)
+}
 
 /// The mount id of the folder `fd` (statx `STATX_MNT_ID`): a bind mount of the same file
 /// system has the same `st_dev` but another mount id (SEC-C4, USER-8).
@@ -171,6 +191,9 @@ pub struct WalkSum {
     pub entries: usize,
     /// Newest mtime (seconds) of any entry below the root, the root excluded.
     pub newest: Option<i64>,
+    /// Newest [`changed_at`] (the later of mtime and ctime) of any entry below the root, the
+    /// root excluded.
+    pub newest_change: Option<i64>,
     /// Some entry is owned by another uid.
     pub foreign: bool,
     /// The walk stopped early (budget, depth, Stop or deadline): the sums are a lower bound
@@ -304,6 +327,8 @@ fn read_level(
             .saturating_add((st.st_blocks as u64).saturating_mul(512));
         let mtime = st.st_mtime;
         sum.newest = Some(sum.newest.map_or(mtime, |n| n.max(mtime)));
+        let change = changed_at(mtime, st.st_ctime);
+        sum.newest_change = Some(sum.newest_change.map_or(change, |n| n.max(change)));
         if owner(&st) != me {
             sum.foreign = true;
         }

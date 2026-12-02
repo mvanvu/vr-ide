@@ -62,6 +62,18 @@ pub struct InUse {
     /// (set-id, capabilities, non-dumpable: ssh-agent, `systemd --user`, gpg-agent); at most
     /// [`MAX_REASONS`] `<pid> <comm> (<mark>)` lines, for the log.
     pub protected: Vec<String>,
+    /// Per process: its names and its cwd, so a build tool started in a project (whose cwd
+    /// is not inside the build output yet) can be found ([`InUse::tool_in`]).
+    pub workdirs: Vec<Workdir>,
+}
+
+/// One process's names and working folder.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Workdir {
+    /// `comm` and the file name of `argv[0]`, those that could be read.
+    pub names: Vec<String>,
+    /// The cwd; None when it exists but could not be read (a kernel-marked process).
+    pub cwd: Option<PathBuf>,
 }
 
 /// Reasons kept in [`InUse::unread`].
@@ -98,6 +110,29 @@ impl InUse {
     /// says yes.
     pub fn runs(&self, comm: &str) -> bool {
         !self.complete || self.comms.iter().any(|c| c == comm)
+    }
+
+    /// Whether a process named one of `tools` (or whose name could not be read) works at or
+    /// below `dir`, or hides its cwd. `dir` is compared as given and resolved through links.
+    /// An incomplete scan says yes.
+    pub fn tool_in(&self, dir: &Path, tools: &[&str]) -> bool {
+        if !self.complete {
+            return true;
+        }
+        let mut forms = vec![dir.to_path_buf()];
+        if let Ok(real) = dir.canonicalize()
+            && real != dir
+        {
+            forms.push(real);
+        }
+        self.workdirs.iter().any(|w| {
+            let unknown = w.names.is_empty();
+            let tool = unknown || w.names.iter().any(|n| tools.contains(&n.as_str()));
+            match &w.cwd {
+                None => tool,
+                Some(cwd) => tool && forms.iter().any(|d| cwd.starts_with(d)),
+            }
+        })
     }
 }
 
@@ -323,12 +358,25 @@ fn read_process(dir: &Path, uid: u32, origin: &Origin, out: &mut InUse, fds_left
             note(out, format!("{}/{what}: {e}", dir.display()));
         }
     };
+    // Some(None): the cwd exists but could not be read; None: no cwd (a zombie, or gone).
+    let mut cwd: Option<Option<PathBuf>> = None;
     for link in ["cwd", "root", "exe"] {
         match std::fs::read_link(dir.join(link)) {
-            Ok(p) => out.paths.push(clean(p)),
+            Ok(p) => {
+                let p = clean(p);
+                if link == "cwd" {
+                    cwd = Some(Some(p.clone()));
+                }
+                out.paths.push(p);
+            }
             // A kernel thread has no exe; a zombie no cwd.
             Err(e) if gone(&e) => {}
-            Err(e) => failed(out, link, e),
+            Err(e) => {
+                if link == "cwd" {
+                    cwd = Some(None);
+                }
+                failed(out, link, e);
+            }
         }
     }
     match std::fs::read(dir.join("cmdline")) {
@@ -350,10 +398,21 @@ fn read_process(dir: &Path, uid: u32, origin: &Origin, out: &mut InUse, fds_left
         Err(e) if gone(&e) => {}
         Err(e) => failed(out, "cmdline", e),
     }
+    let mut names: Vec<String> = Vec::new();
     match std::fs::read_to_string(dir.join("comm")) {
-        Ok(c) => out.comms.push(c.trim_end_matches('\n').to_string()),
+        Ok(c) => {
+            let c = c.trim_end_matches('\n').to_string();
+            names.push(c.clone());
+            out.comms.push(c);
+        }
         Err(e) if gone(&e) => {}
         Err(e) => failed(out, "comm", e),
+    }
+    if let Some(first) = args.first().and_then(|a| Path::new(a).file_name()) {
+        names.push(first.to_string_lossy().into_owned());
+    }
+    if let Some(cwd) = cwd {
+        out.workdirs.push(Workdir { names, cwd });
     }
     match std::fs::read_dir(dir.join("fd")) {
         Ok(rd) => {

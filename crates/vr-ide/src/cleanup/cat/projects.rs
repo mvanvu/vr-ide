@@ -6,18 +6,24 @@
 //! [`DEPTH`] levels down, without following a link or leaving the start's file system:
 //!
 //! - `cargo_targets`: a folder holding `.git`, `Cargo.toml` and a real `target/` folder with a
-//!   `CACHEDIR.TAG`; its age is the newest mtime under `target/*/deps` and
-//!   `target/*/.fingerprint/*` ([`AGE_BUDGET`] entries at most; more is "unknown");
+//!   `CACHEDIR.TAG`; its age is the newest change (mtime or ctime) of `target/` and anything
+//!   below it, read by the size walk ([`SIZE_BUDGET`] entries; a walk that cannot finish
+//!   blocks the item). Cargo's layout changes between versions (`deps/` and `.fingerprint/`,
+//!   or `build/<pkg>/<hash>/{fingerprint,out}`), so no folder of it is relied on;
 //! - `node_modules`: a folder holding `package.json` and a real `node_modules/` folder inside a
-//!   git repo; its age is the newest of `package.json`, the lockfiles, npm's or pnpm's own
-//!   record in `node_modules/` and the repo's `.git/index`.
+//!   git repo; its age is the newest change of `package.json`, the lockfiles, npm's or pnpm's
+//!   own record in `node_modules/` and the repo's `.git/index`.
+//!
+//! Times are [`fsx::changed_at`]: the later of mtime and ctime, so a project copied with its
+//! times kept (`cp -a`, `rsync -a`) does not look old.
 //!
 //! vr-ide code decides every step (USER-13). An item in or around a folder open in any vr-ide
 //! window is never listed (both ways). An item is listed but blocked (never checkable) when it
 //! is younger than the age setting or its age is unknown, holds anything changed within
 //! [`FRESH`], is owned by another user or holds a file of another user, sits on another mount
-//! than its project, is not ignored by git or holds tracked files, is too large to check, or a
-//! running process uses it (an incomplete process scan uses everything).
+//! than its project, is not ignored by git or holds tracked files, is too large to check, a
+//! running process uses it, or one of [`BUILD_TOOLS`] works in its project or hides its cwd
+//! (an incomplete process scan uses everything).
 //!
 //! A confirmed item is removed by vr-ide itself, never by a tool: every check above runs again
 //! right before the removal, the item must still be the folder the scan saw (dev/ino in its
@@ -57,9 +63,8 @@ pub const IDS: [&str; 2] = [CARGO, NODE];
 pub const DEPTH: usize = 4;
 /// Entries the project search looks at over every start folder; past it the search ends.
 pub const FIND_BUDGET: usize = 200_000;
-/// Entries a target's age is read from; more is "age unknown" (02_plan-cleanup.md §2).
-pub const AGE_BUDGET: usize = 5_000;
-/// Entries sized below one item; more blocks it ("too large to check").
+/// Entries sized (and, for a cargo target, dated) below one item; more blocks it ("too large
+/// to check").
 pub const SIZE_BUDGET: usize = 2_000_000;
 /// Nothing in an item may have changed within this (the quiet window of project items).
 pub const FRESH: Duration = Duration::from_secs(24 * 3600);
@@ -76,6 +81,10 @@ pub const LOCKFILES: [&str; 6] = [
 ];
 /// Records npm and pnpm keep inside `node_modules` of the last install.
 pub const NODE_RECORDS: [&str; 2] = [".package-lock.json", ".modules.yaml"];
+/// Programs that write build output: one whose cwd is at or below a project keeps its items
+/// (a build just started may hold no file in `target/` yet), and so does one whose cwd cannot
+/// be read.
+pub const BUILD_TOOLS: [&str; 6] = ["cargo", "rustc", "npm", "pnpm", "node", "yarn"];
 
 const DAY: i64 = 86_400;
 
@@ -141,8 +150,9 @@ fn sys_env<'a>(cx: &Cx, in_use: &'a InUseFn, open: &'a OpenFn<'a>) -> Env<'a> {
 // ---- start folders and the project search ------------------------------------------------------
 
 /// The folders the search starts from: `code_roots` when set, else every recent and open
-/// workspace folder and its parent. Each is resolved through links and must be a folder; `/`
-/// and the home folder never are one. Sorted, without repeats.
+/// workspace folder and its parent. Each is resolved through links and must be a folder; `/`,
+/// the home folder and every folder above it never are one (a search from `/home` would walk
+/// the whole home folder). Sorted, without repeats.
 pub(crate) fn starts(
     code_roots: &[String],
     recent: &[PathBuf],
@@ -164,7 +174,9 @@ pub(crate) fn starts(
         .into_iter()
         .filter(|p| p.is_absolute())
         .filter_map(|p| p.canonicalize().ok())
-        .filter(|p| p.parent().is_some() && Some(p) != home.as_ref() && p.is_dir())
+        .filter(|p| {
+            p.parent().is_some() && !home.as_ref().is_some_and(|h| h.starts_with(p)) && p.is_dir()
+        })
         .collect();
     out.sort();
     out.dedup();
@@ -321,44 +333,8 @@ fn plain_abs(p: &Path) -> bool {
     c.next() == Some(Component::RootDir) && c.all(|c| matches!(c, Component::Normal(_)))
 }
 
-/// The newest mtime under `target/*/deps` and `target/*/.fingerprint/*`; None when there is
-/// none or more than [`AGE_BUDGET`] entries to look at.
-pub(crate) fn cargo_age(target: &Path) -> Option<i64> {
-    let mut newest: Option<i64> = None;
-    let mut left = AGE_BUDGET;
-    let mut look = |dir: &Path, newest: &mut Option<i64>| -> Option<()> {
-        let Ok(rd) = std::fs::read_dir(dir) else {
-            return Some(());
-        };
-        for e in rd.flatten() {
-            left = left.checked_sub(1)?;
-            if let Ok(m) = std::fs::symlink_metadata(e.path()) {
-                *newest = Some(newest.map_or(m.mtime(), |n| n.max(m.mtime())));
-            }
-        }
-        Some(())
-    };
-    let rd = std::fs::read_dir(target).ok()?;
-    for profile in rd.flatten() {
-        if !profile.file_type().is_ok_and(|t| t.is_dir()) {
-            continue;
-        }
-        let p = profile.path();
-        look(&p.join("deps"), &mut newest)?;
-        let Ok(fps) = std::fs::read_dir(p.join(".fingerprint")) else {
-            continue;
-        };
-        for fp in fps.flatten() {
-            if fp.file_type().is_ok_and(|t| t.is_dir()) {
-                look(&fp.path(), &mut newest)?;
-            }
-        }
-    }
-    newest
-}
-
-/// The newest mtime of `package.json`, the lockfiles, the install records in `node_modules`
-/// and the repo's `.git/index`.
+/// The newest change ([`fsx::changed_at`]) of `package.json`, the lockfiles, the install
+/// records in `node_modules` and the repo's `.git/index`.
 pub(crate) fn node_age(project: &Path, repo: &Path) -> Option<i64> {
     let files = std::iter::once(project.join("package.json"))
         .chain(LOCKFILES.iter().map(|f| project.join(f)))
@@ -367,7 +343,7 @@ pub(crate) fn node_age(project: &Path, repo: &Path) -> Option<i64> {
     files
         .filter_map(|f| std::fs::symlink_metadata(f).ok())
         .filter(|m| m.is_file())
-        .map(|m| m.mtime())
+        .map(|m| fsx::changed_at(m.mtime(), m.ctime()))
         .max()
 }
 
@@ -452,7 +428,7 @@ fn git_ok(cx: &Cx, deadline: Instant, repo: &Path, rel: &Path) -> Result<(), Not
 
 /// Every check of item `path` of category `id` (02_plan-cleanup.md §2 per-item blocks), the
 /// open windows and the process scan read now, in this order: shape, link, open windows,
-/// owner, mount, git repo, size walk, age, quiet window, git, processes.
+/// owner, mount, git repo, size walk, quiet window, age, git, processes, build tools.
 pub(crate) fn check(
     cx: &Cx,
     env: &Env,
@@ -531,8 +507,15 @@ pub(crate) fn check(
         return Err(block(seen, "too large to check"));
     }
     let now = now_secs();
+    // The whole item, its own folder included (an entry added or removed changes it).
+    let changed = sum
+        .newest_change
+        .max(Some(fsx::changed_at(st.st_mtime, st.st_ctime)));
+    if now.saturating_sub(changed.unwrap_or(now)) < FRESH.as_secs() as i64 {
+        return Err(block(seen, "something in it changed within 24 h"));
+    }
     let (newest, days) = if id == CARGO {
-        (cargo_age(path), cx.ctx.settings.target_age_days)
+        (changed, cx.ctx.settings.target_age_days)
     } else {
         (
             node_age(project, &repo),
@@ -550,10 +533,6 @@ pub(crate) fn check(
             format!("used {} d ago; stale after {days} d", age.max(0) / DAY),
         ));
     }
-    let changed = sum.newest.max(Some(st.st_mtime)).unwrap_or(now);
-    if now.saturating_sub(changed) < FRESH.as_secs() as i64 {
-        return Err(block(seen, "something in it changed within 24 h"));
-    }
     let rel = path.strip_prefix(&repo).unwrap_or(path);
     match git_ok(cx, th.deadline(), &repo, rel) {
         Ok(()) => {}
@@ -569,6 +548,12 @@ pub(crate) fn check(
     }
     if procs.uses(path) {
         return Err(block(seen, "in use by a running process"));
+    }
+    if procs.tool_in(project, &BUILD_TOOLS) {
+        return Err(block(
+            seen,
+            "a build tool works in its project (or hides where it works)",
+        ));
     }
     Ok(seen)
 }
