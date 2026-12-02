@@ -137,6 +137,12 @@ struct Palette {
     warn: Style,
     crit: Style,
     button: Style,
+    /// The card's hot pink (today block, Sunday, big numeral, Kiêng): the selected button's fill as a text colour.
+    pink: Style,
+    /// The card's purple accent (moon marks, legend marks, the proverb).
+    accent: Style,
+    /// Fill of the card's hour boxes: the popup surface, a step above the screen.
+    surface: Style,
 }
 
 /// The theme's dim, except where it is too pale for the labels and day numbers drawn in it: the
@@ -177,6 +183,15 @@ impl Palette {
             warn: fg_only(t.warning),
             crit: fg_only(t.error),
             button: t.button_selected.add_modifier(bold),
+            pink: t
+                .button_selected
+                .bg
+                .map_or(fg_only(t.error), |c| Style::default().fg(c)),
+            accent: fg_only(t.syntax(Capture::VariableBuiltin)),
+            surface: Style {
+                bg: t.popup.bg,
+                ..Style::default()
+            },
         }
     }
 
@@ -951,12 +966,25 @@ fn left_column(
     // (workspaces first, then recent files, down to two recent files and one workspace) before the calendar gives way to the week strip.
     // The hidden entries stay reachable: `/ws recent` and the open-recent command list every
     // workspace (the numbers shown are its numbers); ctrl+p and ctrl+o reach every file.
-    let reserve = calendar::page_reserve(pen.width);
-    let (shown_r, shown_w, end) = [(cap, cap), (cap, 3), (cap, 2), (3, 2), (2, 2), (2, 1)]
-        .into_iter()
-        .map(|(r, w)| place(r.min(cap), w.min(cap)))
-        .find(|&(_, _, end)| reserve == 0 || rows.saturating_sub(end) >= reserve)
-        .unwrap_or_else(|| place(cap, cap));
+    // D177: the page has priority over the recent files. The lists stay only when the whole page
+    // still fits under them; else the recent files give way, as long as the page then fits at all.
+    let (least, whole) = calendar::page_reserve(pen.width, p);
+    let fits = |end: u16, need: u16| rows.saturating_sub(end) >= need;
+    let (shown_r, shown_w, end) = if least == 0 {
+        place(cap, cap)
+    } else {
+        [(cap, cap), (cap, 3), (cap, 2), (3, 2), (2, 2), (2, 1)]
+            .into_iter()
+            .map(|(r, w)| place(r.min(cap), w.min(cap)))
+            .find(|&(_, _, end)| fits(end, whole))
+            .unwrap_or_else(|| {
+                // The recent files go; one other workspace stays (its row is clickable).
+                [place(0, 1), place(0, 0)]
+                    .into_iter()
+                    .find(|&(_, _, end)| fits(end, least))
+                    .unwrap_or_else(|| place(cap, cap))
+            })
+    };
     // No rule over an empty block.
     if shown_r > 0 {
         let hidden = recent.saturating_sub(shown_r);
@@ -964,7 +992,7 @@ fn left_column(
         recent_rows(pen, row + 1, app, shown_r, p);
         row += 1 + shown_r as u16 + 1;
     }
-    if workspaces == 0 || row + 1 >= rows {
+    if workspaces == 0 || shown_w == 0 || row + 1 >= rows {
         return (hits, row);
     }
     let hidden = workspaces.saturating_sub(shown_w);

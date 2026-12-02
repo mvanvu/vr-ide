@@ -2,25 +2,25 @@
 source: crates/vr-ide/src/ui/tests/welcome_tests.rs
 expression: w1_styles(t.backend().buffer())
 ---
-LỊCH · Thứ Ba 01/12/2026 ───────────
-aaaa a aaa aa aaaaaaaaaa bbbbbbbbbbb
-Âm lịch 23/10/2026 · Ngày Kỷ Dậu    
-cc cccc dddddddddd e cccc dd ddd    
+CALENDAR             Tháng 12 · 2026
+aaaaaaaa             bbbbb bb b bbbb
+Thứ Ba 01/12/2026 · Âm lịch 23/10   
+ccc cc bbbbbbbbbb d bb bbbb eeeee   
  T2   T3   T4   T5   T6   T7   CN   
- cc   cc   cc   cc   cc   cc   ff   
+ bb   bb   bb   bb   bb   bb   ff   
  30    1    2    3    4    5    6   
- cc  ggg    d    d    d    d    f   
+ bb  ggg    e    e    e    e    f   
 Tiết Tiểu tuyết · Trực Khai         
-cccc dddd ddddd e cccc dddd         
+bbbb eeee eeeee d bbbb eeee         
 Chu Tước Hắc Đạo · Xung tuổi Mão    
-hhh hhhh hhh hhh e cccc cccc ddd    
+hhh hhhh hhh hhh d bbbb bbbb eee    
 Giờ tốt  Tý Dần Mão Ngọ Mùi Dậu     
-ccc ccc  dd ddd ddd ddd ddd ddd     
+bbb bbb  ee eee eee eee eee eee     
 a = fg Rgb(45, 226, 230) bg Rgb(26, 16, 40) BOLD
-b = fg Rgb(67, 41, 106) bg Rgb(26, 16, 40) NONE
-c = fg Rgb(185, 166, 230) bg Rgb(26, 16, 40) NONE
-d = fg Rgb(246, 238, 252) bg Rgb(26, 16, 40) NONE
-e = fg Rgb(128, 104, 176) bg Rgb(26, 16, 40) NONE
-f = fg Rgb(255, 110, 127) bg Rgb(26, 16, 40) NONE
+b = fg Rgb(185, 166, 230) bg Rgb(26, 16, 40) NONE
+c = fg Rgb(246, 238, 252) bg Rgb(26, 16, 40) BOLD
+d = fg Rgb(128, 104, 176) bg Rgb(26, 16, 40) NONE
+e = fg Rgb(246, 238, 252) bg Rgb(26, 16, 40) NONE
+f = fg Rgb(255, 46, 151) bg Rgb(26, 16, 40) NONE
 g = fg Rgb(26, 16, 40) bg Rgb(255, 46, 151) BOLD
 h = fg Rgb(255, 157, 60) bg Rgb(26, 16, 40) NONE
