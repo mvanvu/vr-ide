@@ -554,9 +554,9 @@ fn candidates(app: &App, c: &SlashCommand, arg: &str) -> Vec<(String, String)> {
             .roots()
             .iter()
             .filter(|r| r.name.starts_with(arg))
-            .map(|r| {
-                let label = format!("{}  {}", r.name, r.path.display());
-                (r.name.clone(), label)
+            .filter_map(|r| {
+                let label = format!("{}  {}", r.name, r.local_path()?.display());
+                Some((r.name.clone(), label))
             })
             .collect(),
         ArgKind::Recent => app
@@ -881,7 +881,9 @@ pub(crate) fn place_base(app: &App, place: PlaceId) -> PathBuf {
         .filter(|_| on_place);
     crate::place_jobs::workspace_of(app, place)
         .and_then(|ws| file.and_then(|f| ws.root_of(f)).or_else(|| ws.primary()))
-        .map(|r| r.path.clone())
+        // place: own-place (the base of a path typed for that same place)
+        .and_then(|r| r.on(place))
+        .map(Path::to_path_buf)
         .or_else(|| home_of(app, place))
         .unwrap_or_else(|| PathBuf::from("/"))
 }
@@ -1286,7 +1288,7 @@ fn ws_remove(app: &mut App, arg: &str) -> Result<(), String> {
         app.workspace
             .roots()
             .iter()
-            .find(|r| r.name == arg || r.path == path)
+            .find(|r| r.name == arg || r.local_path() == Some(path.as_path()))
             .map(|r| r.id)
             .ok_or_else(|| app.tf("slash.ws_remove_none", &[("arg", &arg)]))?
     };
@@ -1435,7 +1437,9 @@ fn rename(app: &mut App, name: &str) -> Result<(), String> {
     let place = active_file_place(app).unwrap_or(PlaceId::LOCAL);
     let root = crate::place_jobs::workspace_of(app, place)
         .and_then(|ws| ws.root_of(&path))
-        .map(|r| r.path.clone())
+        // place: own-place (the rename runs on that same place's file system)
+        .and_then(|r| r.on(place))
+        .map(Path::to_path_buf)
         .ok_or_else(|| app.tf("slash.rename_outside", &[("path", &path.display())]))?;
     // `rename_in_at` moves the recent-files entry too (LOCAL's files only).
     if let Some(to) = super::explorer::rename_in_at(app, place, &root, &path, name)? {
@@ -1468,7 +1472,8 @@ fn copy_relpath(app: &mut App, _: &str) -> Result<(), String> {
     let place = active_file_place(app).unwrap_or(PlaceId::LOCAL);
     let rel = crate::place_jobs::workspace_of(app, place)
         .and_then(|ws| ws.root_of(&path))
-        .and_then(|r| path.strip_prefix(&r.path).ok())
+        // place: own-place (the file's path relative to its own place's folder; text only)
+        .and_then(|r| path.strip_prefix(r.on(place)?).ok())
         .map(|p| p.display().to_string())
         .ok_or_else(|| app.tf("slash.not_in_root", &[("path", &path.display())]))?;
     copy_text(app, rel)

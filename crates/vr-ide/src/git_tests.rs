@@ -145,7 +145,7 @@ fn git_app(f: &Fixture, ws: Workspace) -> App {
 }
 
 fn git_app_with(ws: Workspace, options: vr_git::Options) -> App {
-    let (mut app, _) = test_app(&ws.primary().unwrap().path.clone());
+    let (mut app, _) = test_app(ws.primary().unwrap().local_path().unwrap());
     app.workspace = ws;
     app.roots_changed();
     app.git.options = options;

@@ -468,9 +468,9 @@ pub(crate) mod tests {
         std::fs::write(&a, "fn main() {}\r\n").unwrap();
         let b = project.path().join("clean.txt");
         std::fs::write(&b, "untouched").unwrap();
-        let mut da = Document::open(&a, u64::MAX).unwrap();
+        let mut da = Document::open_local(&crate::workspace::test_local(&a), u64::MAX).unwrap();
         da.buffer.insert_text("// Xin chào 👋\r\n");
-        let db = Document::open(&b, u64::MAX).unwrap();
+        let db = Document::open_local(&crate::workspace::test_local(&b), u64::MAX).unwrap();
 
         let rs = RecoveryState::new();
         rs.publish(&[da, db]);

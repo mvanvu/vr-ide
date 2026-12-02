@@ -507,7 +507,8 @@ fn workspace_root(app: &App, root: &Path) -> Option<PathBuf> {
     app.workspace
         .roots()
         .iter()
+        .filter_map(|r| r.local_path())
         // place: guarded (start-up restore, local window)
-        .any(|r| r.path == root || r.path.canonicalize().is_ok_and(|p| p == canonical))
+        .any(|r| r == root || r.canonicalize().is_ok_and(|p| p == canonical))
         .then_some(canonical)
 }

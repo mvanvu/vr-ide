@@ -1118,9 +1118,9 @@ fn replace_allowed(app: &mut App, place: PlaceId) -> bool {
 /// folder).
 pub(crate) fn active_workspace_folder(app: &App) -> Option<(PlaceId, PathBuf)> {
     let root_in = |place: PlaceId, p: &Path| {
-        crate::place_jobs::workspace_of(app, place)?
-            .root_of(p)
-            .map(|r| (place, r.path.clone()))
+        let root = crate::place_jobs::workspace_of(app, place)?.root_of(p)?;
+        // place: own-place (the search scope of that same place)
+        Some((place, root.on(place)?.to_path_buf()))
     };
     let file = app.active_doc().and_then(|d| d.path.as_deref());
     file.and_then(|p| root_in(super::file::doc_place(app, app.active), p))
@@ -2773,8 +2773,9 @@ mod gate_tests {
             in_tabs: 0,
         });
         let ssh = app.places.test_add("bob@devbox");
-        app.docs
-            .push(vr_core::Document::open(&f, u64::MAX).unwrap());
+        app.docs.push(
+            vr_core::Document::open_local(&crate::workspace::test_local(&f), u64::MAX).unwrap(),
+        );
         app.views.push(crate::app::View {
             follow_cursor: true,
             place: ssh,

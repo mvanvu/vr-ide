@@ -324,13 +324,14 @@ impl App {
         // Without a folder the tree has no root: `set_roots` below leaves the explorer empty.
         let first = workspace
             .primary()
-            .map(|r| r.path.clone())
+            .and_then(|r| r.local_path())
+            .map(Path::to_path_buf)
             .unwrap_or_default();
         let mut explorer = Explorer::new(&first, settings.show_hidden, settings.show_ignored);
         let roots: Vec<(PathBuf, String)> = workspace
             .roots()
             .iter()
-            .map(|r| (r.path.clone(), r.name.clone()))
+            .filter_map(|r| Some((r.local_path()?.to_path_buf(), r.name.clone())))
             .collect();
         explorer.set_roots(&roots);
         let mut terminal = commands::terminal::TerminalPanel::new(
@@ -509,7 +510,7 @@ impl App {
     /// The first root: the explorer's tree (one root: the project root); `None` without a
     /// folder.
     pub fn root(&self) -> Option<&Path> {
-        self.workspace.primary().map(|r| r.path.as_path())
+        self.workspace.primary().and_then(|r| r.local_path())
     }
 
     /// The root of the active file, else the first root (spec W): where a new terminal
@@ -532,7 +533,8 @@ impl App {
     /// relative path): the active root, else the home folder, else `/` (AC-3).
     pub fn work_dir(&self) -> PathBuf {
         self.active_root()
-            .map(|r| r.path.clone())
+            .and_then(|r| r.local_path())
+            .map(Path::to_path_buf)
             .or_else(crate::session::home_dir)
             .unwrap_or_else(|| PathBuf::from("/"))
     }
@@ -1387,7 +1389,7 @@ impl App {
         // No folder open (empty workspace): the home folder's filesystem.
         // Only while the welcome is drawn: nothing reads the figure otherwise.
         if welcome_drawn {
-            let root = self.active_root().map(|r| r.path.as_path());
+            let root = self.active_root().and_then(|r| r.local_path());
             if let Some(dir) = root
                 && self.monitor.disk_path() != dir
             {
@@ -1403,7 +1405,7 @@ impl App {
         if self.monitor.tick(now, welcome_drawn) {
             let branch = self
                 .active_root()
-                .and_then(|r| self.git.branch_of_root(&r.path));
+                .and_then(|r| self.git.branch_of_root(r.local_path()?));
             self.monitor.branch = branch;
             if self.workspace.is_multi() {
                 self.refresh_root_info();
@@ -2191,7 +2193,8 @@ impl App {
         let roots = ws
             .roots()
             .iter()
-            .map(|r| (r.path.clone(), r.name.clone()))
+            // place: own-place (the folders of `place`, listed by that same place below)
+            .filter_map(|r| Some((r.on(place)?.to_path_buf(), r.name.clone())))
             .collect();
         let (tx, rx) = mpsc::channel();
         if place.is_local() {

@@ -1148,7 +1148,7 @@ pub fn sync_roots(app: &mut App) {
         .workspace
         .roots()
         .iter()
-        .map(|r| (r.path.clone(), r.name.clone()))
+        .filter_map(|r| Some((r.local_path()?.to_path_buf(), r.name.clone())))
         .collect();
     let added = app.explorer.set_roots(&roots);
     if app.explorer.loaded {
@@ -2093,13 +2093,15 @@ fn new_file(app: &mut App, _: CmdArgs) -> CmdResult {
                 (place, target_dir(app))
             } else {
                 let place = app.active_place();
-                let root = crate::place_jobs::workspace_of(app, place)
-                    .and_then(|ws| ws.roots().first().map(|r| r.path.clone()));
                 let root = if place.is_local() {
-                    app.active_root().map(|r| r.path.clone())
+                    app.active_root().and_then(|r| r.local_path())
                 } else {
-                    root
+                    crate::place_jobs::workspace_of(app, place)
+                        .and_then(|ws| ws.roots().first())
+                        // place: own-place (the new file goes on that same place)
+                        .and_then(|r| r.on(place))
                 };
+                let root = root.map(Path::to_path_buf);
                 (
                     place,
                     root.unwrap_or_else(|| app.explorer.root().to_path_buf()),

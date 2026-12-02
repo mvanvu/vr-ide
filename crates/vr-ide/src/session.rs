@@ -799,7 +799,7 @@ fn tab_file(app: &App, p: &Path) -> Option<PathBuf> {
     }
     let root = app.workspace.root_of(p)?;
     let canon = p.canonicalize().ok()?;
-    if !canon.starts_with(&root.path) {
+    if !root.local_path().is_some_and(|r| canon.starts_with(r)) {
         return None;
     }
     std::fs::metadata(&canon)
@@ -880,9 +880,13 @@ fn terminal_dir(app: &App, f: &Path) -> PathBuf {
     app.workspace
         .roots()
         .iter()
-        .map(|r| r.path.clone())
+        .filter_map(|r| r.local_path())
+        .map(Path::to_path_buf)
         .find(|p| p.is_dir())
-        .or_else(|| app.workspace.primary().map(|r| r.path.clone()))
+        .or_else(|| {
+            let first = app.workspace.primary()?.local_path()?;
+            Some(first.to_path_buf())
+        })
         .unwrap_or_else(|| app.work_dir())
 }
 
