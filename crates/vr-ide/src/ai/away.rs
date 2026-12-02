@@ -1847,15 +1847,21 @@ fn ask_nudge(
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
         match shared_decide(state, id, hash, unix, false) {
-            Some(Verdict::Block | Verdict::Again) => {
+            // Another process holds the state lock: the UI thread does not wait for it; this
+            // turn is looked at again on a later tick.
+            Err(_) => {
+                w.asked = None;
+                return None;
+            }
+            Ok(Some(Verdict::Block | Verdict::Again)) => {
                 w.step = Step::Typed;
                 w.at = Some(now);
                 return Some(Asked::Nudged);
             }
-            Some(Verdict::Pass) => return Some(Asked::Passed),
+            Ok(Some(Verdict::Pass)) => return Some(Asked::Passed),
             // The hook let this stop through and counted it already.
-            Some(Verdict::Passed) => return None,
-            None => {}
+            Ok(Some(Verdict::Passed)) => return None,
+            Ok(None) => {}
         }
     }
     for slot in &mut w.nudges {

@@ -99,6 +99,18 @@ pub const ASK_EN: &[(&str, Stand)] = &[
     ("awaiting your", Stand::Free),
     ("want me to", Stand::Free),
     ("your call", Stand::Tail),
+    // Waits on a step of the user's, wherever they stand in the closing sentence.
+    ("once you confirm", Stand::Free),
+    ("after you confirm", Stand::Free),
+    ("when you confirm", Stand::Free),
+    ("waiting on your", Stand::Free),
+    ("waiting on you", Stand::Free),
+    ("your decision", Stand::Free),
+    ("your approval", Stand::Free),
+    ("your go ahead", Stand::Free),
+    ("please advise", Stand::Free),
+    ("tell me if", Stand::Free),
+    ("tell me whether", Stand::Free),
 ];
 
 /// Vietnamese phrases that ask the user or wait on them (lower case, whole words, with their
@@ -131,6 +143,12 @@ pub const ASK_VI: &[(&str, Stand)] = &[
     ("bạn có đồng ý", Stand::Ask(&[], &[])),
     ("bạn thấy sao", Stand::Ask(&[], &[])),
     ("bạn thấy thế nào", Stand::Ask(&[], &[])),
+    // Asks to be told back, last: a sentence that also holds one of the above is named by it.
+    ("cho tôi biết", Stand::Free),
+    ("cho mình biết", Stand::Free),
+    ("báo lại", Stand::Free),
+    ("báo mình", Stand::Free),
+    ("báo tôi", Stand::Free),
 ];
 
 /// Words that may open a clause before a [`Stand::Lead`] phrase.
@@ -160,6 +178,12 @@ const FILLERS: &[&str] = &[
     "lòng",
     "xin",
     "hãy",
+    // A question word may open the clause before "would you like" / "do you want".
+    "what",
+    "how",
+    "which",
+    "where",
+    "when",
 ];
 
 /// Words before a phrase in its clause that make it a negation or a report of the past ("no
@@ -198,7 +222,11 @@ const PICKED: &[&str] = &[
     "decided",
     "implemented",
     "applied",
-    "đã",
+    "đã chọn",
+    "đã dùng",
+    "đã lấy",
+    "đã áp dụng",
+    "đã quyết định",
 ];
 
 /// Why a text asks the user.
@@ -664,20 +692,23 @@ fn session_key(v: &Value) -> String {
 /// The cap's decision for claude session `session`'s turn `turn` at unix second `now`, read and
 /// recorded in [`STOPS_FILE`] next to the away state file `state` under the state lock.
 /// `hook`: the Stop hook, which also lets the stop through once away is off and counts the
-/// decision in the state file (a window's screen fallback counts its own). `None`: let it stop
-/// (away is off) or no record could be kept, so no block.
+/// decision in the state file (a window's screen fallback counts its own). The hook process
+/// waits for a busy lock ([`LOCK_TRIES`]); the screen fallback runs on the UI thread and tries
+/// once. `Ok(None)`: let it stop (away is off) or no record could be kept, so no block;
+/// `Err(Busy)`: the lock stayed busy, nothing was decided.
 pub fn shared_decide(
     state: &Path,
     session: &str,
     turn: u64,
     now: u64,
     hook: bool,
-) -> Option<Verdict> {
+) -> Result<Option<Verdict>, Busy> {
     if !valid_key(session) {
-        return None;
+        return Ok(None);
     }
     let stops_path = state.with_file_name(STOPS_FILE);
-    for _ in 0..LOCK_TRIES {
+    let tries = if hook { LOCK_TRIES } else { 1 };
+    for k in 0..tries {
         let done = away::with_lock(state, || {
             let saved = away::saved_of(state);
             if hook
@@ -712,14 +743,19 @@ pub fn shared_decide(
             Some(verdict)
         });
         match done {
-            Ok(Some(verdict)) => return verdict,
-            Ok(None) => std::thread::sleep(LOCK_PAUSE),
+            Ok(Some(verdict)) => return Ok(verdict),
+            Ok(None) if k + 1 < tries => std::thread::sleep(LOCK_PAUSE),
+            Ok(None) => {}
             // The lock file cannot be opened: no record, so no block.
-            Err(_) => return None,
+            Err(_) => return Ok(None),
         }
     }
-    None
+    Err(Busy)
 }
+
+/// The state lock stayed busy for every try of [`shared_decide`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Busy;
 
 // ---- the hook -----------------------------------------------------------------------------------
 
@@ -746,7 +782,7 @@ pub fn stop_answer(input: &[u8], state: &Path, now: u64) -> Option<String> {
         None => last_assistant_text(Path::new(v["transcript_path"].as_str()?))?,
     };
     asks_the_user(&text)?;
-    let verdict = shared_decide(state, &session_key(&v), turn_key(&text), now, true)?;
+    let verdict = shared_decide(state, &session_key(&v), turn_key(&text), now, true).ok()??;
     matches!(verdict, Verdict::Block | Verdict::Again)
         .then(|| json!({"decision": "block", "reason": NUDGE_STOP}).to_string())
 }

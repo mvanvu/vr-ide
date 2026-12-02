@@ -741,9 +741,16 @@ fn remote_ai_server_session_reads_no_local_account_state() {
     let state = dirs.state.display().to_string();
     let claude_home = dirs.home.join(".claude").display().to_string();
     let codex_home = dirs.home.join(".codex").display().to_string();
+    // The one state path a remote window may use is away mode's input mark (AW-2): an empty
+    // local file whose mtime says the user typed; nothing of it goes to the server.
+    let mark = format!("\"{state}/ai-away.input\"");
     let hits: Vec<&str> = trace
         .lines()
-        .filter(|l| l.contains(&state) || l.contains(&claude_home) || l.contains(&codex_home))
+        .filter(|l| {
+            l.replace(&mark, "").contains(&state)
+                || l.contains(&claude_home)
+                || l.contains(&codex_home)
+        })
         .collect();
     assert!(
         hits.is_empty(),
@@ -1631,7 +1638,8 @@ mod qc_s8a {
                 .collect()
         };
         // The window's own background (the plugin snapshot refresh the fixture started, the
-        // away poll, the away input mark) touches `team` and `ai-away*`; a server session must
+        // away poll and its input mark) touches `team`, `ai-away` and `ai-away.input`, and
+        // nothing else of away mode (no lock, block record or temp file); a server session must
         // add nothing else: no settings file, roots file, account or login folder, `.claude` or
         // `.codex`.
         let prefix = format!("{state}/");
@@ -1668,7 +1676,7 @@ mod qc_s8a {
             !s.is_empty()
                 && s != "team"
                 && s != "ai-away"
-                && !s.starts_with("ai-away.")
+                && s != "ai-away.input"
                 && s != "cleanup"
                 && !s.starts_with(".tmp")
         });

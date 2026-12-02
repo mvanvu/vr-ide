@@ -48,6 +48,32 @@ fn turns_that_ask_the_user_are_found_in_english() {
         ),
         // A direct request to reply, with the options in the sentence.
         ("Reply with 1, 2 or 3.", Why::Phrase("reply with")),
+        // Closers that wait on a step of the user's (review AW-2 round 2).
+        (
+            "Ready to merge once you confirm.",
+            Why::Phrase("once you confirm"),
+        ),
+        (
+            "Waiting on your review before merging.",
+            Why::Phrase("waiting on your"),
+        ),
+        (
+            "I need your decision on the schema before I continue.",
+            Why::Phrase("your decision"),
+        ),
+        (
+            "Tell me if you want the old behaviour back.",
+            Why::Phrase("tell me if"),
+        ),
+        ("Please advise.", Why::Phrase("please advise")),
+        (
+            "What would you like me to do next",
+            Why::Phrase("would you like"),
+        ),
+        (
+            "Merged it. Waiting for your go-ahead to deploy.",
+            Why::Phrase("waiting for your"),
+        ),
         // A statement before the closing question does not hide it.
         (
             "All done. I checked it twice.\nShould I also tag the release?",
@@ -86,6 +112,13 @@ fn turns_that_ask_the_user_are_found_in_vietnamese() {
         ("Bạn có muốn tách test", Why::Phrase("có muốn")),
         (
             "Có hai phương án:\n1. Giữ API cũ\n2. Bỏ API cũ",
+            Why::Options,
+        ),
+        ("Cho tôi biết nếu cần sửa gì.", Why::Phrase("cho tôi biết")),
+        ("Bạn xem rồi báo lại giúp mình nhé.", Why::Phrase("báo lại")),
+        // "đã" in the line above the list is no report of a pick.
+        (
+            "Hai phương án đã sẵn sàng, bạn chọn một:\n1. Giữ\n2. Bỏ",
             Why::Options,
         ),
         // Upper case reads the same.
@@ -129,6 +162,8 @@ fn turns_that_only_report_are_let_end() {
         "I was not sure which one to use, so I picked the newer API.",
         "Done. I picked option 2:\n1. Faster\n2. Simpler",
         "I am not waiting for your review; it is merged.",
+        "Tôi đã hỏi bạn hôm qua.",
+        "Tôi đã chọn phương án 2:\n1. Nhanh hơn\n2. Gọn hơn",
     ] {
         assert_eq!(away_stop::asks_the_user(text), None, "{text}");
     }
@@ -308,6 +343,21 @@ fn the_cap_counts_each_session_once_whoever_acts() {
     assert_ne!(away_stop::turn_key("x"), away_stop::turn_key("y"));
 }
 
+/// The screen path's decision as later ticks reach it: it tries the lock once, and a process
+/// forked by a parallel test may hold a copy of the lock for an instant.
+fn screen_decide(state: &Path, id: &str, turn: u64, now: u64) -> Option<Verdict> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        match away_stop::shared_decide(state, id, turn, now, false) {
+            Ok(v) => return v,
+            Err(_) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(_) => panic!("the state lock stayed busy"),
+        }
+    }
+}
+
 /// The hook and a window's screen fallback share one record per session id in the state folder.
 #[test]
 fn the_hook_and_the_screen_share_one_cap_per_session() {
@@ -323,7 +373,7 @@ fn the_hook_and_the_screen_share_one_cap_per_session() {
     // Two screen nudges for the same session reach the cap the hook started.
     for k in 0..2 {
         assert_eq!(
-            away_stop::shared_decide(&state, id, 50 + k, 200 + k, false),
+            screen_decide(&state, id, 50 + k, 200 + k),
             Some(Verdict::Block)
         );
     }
@@ -335,12 +385,26 @@ fn the_hook_and_the_screen_share_one_cap_per_session() {
         (1, 1),
         "the screen counts its own nudges"
     );
-    assert_eq!(
-        away_stop::shared_decide(&state, id, 60, 310, false),
-        Some(Verdict::Passed)
-    );
+    assert_eq!(screen_decide(&state, id, 60, 310), Some(Verdict::Passed));
     // No usable id: no shared record.
-    assert_eq!(away_stop::shared_decide(&state, "../x", 1, 1, false), None);
+    assert_eq!(screen_decide(&state, "../x", 1, 1), None);
+    // The screen path tries the lock once: held by another process, it decides nothing.
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(d.path().join(format!("{}.lock", away::STATE_FILE)))
+        .unwrap();
+    rustix::fs::flock(&held, rustix::fs::FlockOperation::NonBlockingLockExclusive).unwrap();
+    let t = std::time::Instant::now();
+    assert_eq!(
+        away_stop::shared_decide(&state, id, 70, 320, false),
+        Err(away_stop::Busy)
+    );
+    assert!(
+        t.elapsed() < std::time::Duration::from_millis(100),
+        "no wait"
+    );
+    drop(held);
 }
 
 // ---- the hook's answer --------------------------------------------------------------------------
