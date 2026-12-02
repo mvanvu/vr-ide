@@ -1,5 +1,6 @@
 //! SSH workspace commands (R28: `remote.connect`, `/remote`; R29: `remote.disconnect`,
-//! `remote.retry`). Every command added here needs a row in [`crate::place_table`].
+//! `remote.retry`; S15: `remote.forget`). Every command added here needs a row in
+//! [`crate::place_table`].
 
 use super::registry::{CmdArgs, CmdResult, CommandSpec};
 use crate::app::App;
@@ -24,7 +25,20 @@ pub const COMMANDS: &[CommandSpec] = &[
         title: "SSH: Retry Connection",
         run: retry,
     },
+    CommandSpec {
+        name: "remote.forget",
+        title: "SSH: Forget Target…",
+        run: forget,
+    },
 ];
+
+/// `SSH: Forget Target…` (D126, AC-S7; also the section menu of an SSH place): asks once, then
+/// removes everything vr-ide keeps for the command's SSH place's target
+/// ([`crate::remote::forget`]); `~/.ssh` is never touched.
+fn forget(app: &mut App, _: CmdArgs) -> CmdResult {
+    crate::remote::forget::forget(app);
+    Ok(())
+}
 
 /// `SSH: Disconnect` (AC-R16, AC-S3): closes the active SSH place (or the window's only one),
 /// with one question naming what of it ends; LOCAL and every other place stay.

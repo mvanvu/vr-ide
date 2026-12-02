@@ -147,6 +147,12 @@ pub enum DialogAction {
     /// The reconnect of SSH place `.0` reached another server or folder (AC-R18): Disconnect
     /// (that place) / Keep open, Keep open first.
     RemoteNotSame(crate::places::PlaceId),
+    /// Forget SSH target (AC-S7) of SSH place `place`: Forget / Cancel, Cancel first. `files`
+    /// are the place's recovery copies the question listed: only those are deleted.
+    RemoteForget {
+        place: crate::places::PlaceId,
+        files: Vec<std::path::PathBuf>,
+    },
     /// The answer to the open `ask_user` question `id` (P2-17, SEC-O12): it goes to that
     /// question's session only.
     TeamAnswer { id: String },
@@ -271,6 +277,9 @@ pub fn answer(app: &mut App, dialog: Dialog, outcome: Outcome) {
         }
         (DialogAction::RemoteNotSame(place), Outcome::Chosen(0)) => {
             crate::remote::lifecycle::close_place_asking(app, place)
+        }
+        (DialogAction::RemoteForget { place, files }, Outcome::Chosen(0)) => {
+            crate::remote::forget::answer(app, place, &files)
         }
         _ => {}
     }

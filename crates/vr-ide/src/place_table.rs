@@ -130,6 +130,9 @@ pub const COMMANDS: &[(&str, Where)] = &[
     // Act on the window's own link; a local window gets "not connected".
     ("remote.disconnect", Any),
     ("remote.retry", Any),
+    // S15: acts on the command's SSH place (the active one, else the window's only one) and
+    // vr-ide's own records of its target; no workspace path of any place is touched.
+    ("remote.forget", Any),
     ("ai.toggle", Placed),
     ("ai.new", Placed),
     ("ai.next", Any),

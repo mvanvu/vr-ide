@@ -190,10 +190,9 @@ fn input_in_a_remote_window_counts_as_presence() {
     r.ai.state_dir = a.ai.state_dir.clone();
     let install = tempfile::tempdir().unwrap();
     let (remote, _handle) = vr_remote::testkit::remote(install.path());
-    let fs: std::sync::Arc<dyn vr_fs::WorkspaceFs> =
-        std::sync::Arc::new(crate::place_tests::ServerFs(vr_fs::LocalFs::new()));
-    r.become_remote(crate::place::RemotePlace::new(remote, fs))
-        .expect("the window turns remote");
+    let server = vr_remote::fs::RemoteFs::new(remote.clone());
+    let folder = install.path().to_path_buf();
+    crate::app_tests::ssh_place(&mut r, "bob@h", remote, server, vec![folder]);
     start(&mut a, &d, 0);
     wait_for(&a, 0, |s| s.contains("ARGV:"));
     let t0 = Instant::now();

@@ -440,13 +440,16 @@ fn ask_not_same(app: &mut App, id: PlaceId, why: &FailReason) {
         &[app.t("rleave.disconnect"), app.t("rleave.keep_open")],
     );
     dialog.selected = 1;
-    app.open_dialog(DialogWidget::Confirm(dialog), DialogAction::RemoteNotSame(id));
+    app.open_dialog(
+        DialogWidget::Confirm(dialog),
+        DialogAction::RemoteNotSame(id),
+    );
 }
 
 /// The SSH place a command without an object acts on (`remote.disconnect`, `remote.retry`),
 /// decided by code: the active place when it is an SSH place, else the window's only SSH
 /// place. With none, or with several while LOCAL is active, one notice says why and `None`.
-fn command_place(app: &mut App) -> Option<PlaceId> {
+pub(crate) fn command_place(app: &mut App) -> Option<PlaceId> {
     let active = app.active_place();
     if !active.is_local() {
         return Some(active);
@@ -735,8 +738,7 @@ pub fn answer_leave(app: &mut App, leave: Leave, button: usize) {
         (true, 1) => match app.keep_discarded(&mine) {
             Ok(files) => {
                 if !files.is_empty() {
-                    let list: Vec<String> =
-                        files.iter().map(|f| f.display().to_string()).collect();
+                    let list: Vec<String> = files.iter().map(|f| f.display().to_string()).collect();
                     let text = app.tf("quit.kept", &[("files", &list.join(", "))]);
                     match leave {
                         Leave::Quit => app.exit_messages.push(text),
@@ -762,8 +764,7 @@ fn leave_when_saved(app: &mut App) {
         return;
     }
     app.remote_ui.leaving = None;
-    let unsaved =
-        (0..app.docs.len()).any(|i| in_leave(app, i, leave) && app.docs[i].is_modified());
+    let unsaved = (0..app.docs.len()).any(|i| in_leave(app, i, leave) && app.docs[i].is_modified());
     if unsaved {
         let text = app.t("rleave.not_saved").to_string();
         app.warn(text);
@@ -807,12 +808,32 @@ pub fn close_place_asking(app: &mut App, id: PlaceId) {
 /// master gets `-O exit` when vr-ide owns it (never the user's own ControlPath) and vr-ide's
 /// login ssh of it is hung up; (5) its section goes. LOCAL and every other place are untouched.
 pub fn disconnect_place(app: &mut App, id: PlaceId) {
-    let Some(raw_target) = app.places.ssh(id).map(|s| s.target.clone()) else {
-        return;
-    };
+    // Named before the place leaves the window: its target goes with it.
     let target = host(app, id);
+    if end_place(app, id, None) {
+        let text = app.tf("rleave.closed", &[("target", &target)]);
+        app.info(text);
+    }
+}
+
+/// [`disconnect_place`] for Forget SSH target: the same close of the place, its helper removed
+/// over its link after it ended (`then`), and no notice of its own (the forget says what it
+/// did). `false`: the place was not in the window.
+pub(crate) fn disconnect_place_then(
+    app: &mut App,
+    id: PlaceId,
+    then: Option<super::forget::Uninstall>,
+) -> bool {
+    end_place(app, id, then)
+}
+
+/// The close of [`disconnect_place`]; `false` when place `id` was not in the window.
+fn end_place(app: &mut App, id: PlaceId, then: Option<super::forget::Uninstall>) -> bool {
+    let Some(raw_target) = app.places.ssh(id).map(|s| s.target.clone()) else {
+        return false;
+    };
     let Some(ws) = app.places.remove(id) else {
-        return;
+        return false;
     };
     if app
         .remote_ui
@@ -861,12 +882,12 @@ pub fn disconnect_place(app: &mut App, id: PlaceId) {
         app.remote_ui.leaving = None;
     }
     crate::commands::explorer::forget_section_watches(app, id);
-    super::end_place_later(app, ws);
+    app.remote_ui.helper_dirs.retain(|(p, _)| *p != id);
+    super::end_place_then(app, ws, then);
     crate::commands::explorer::sync_places(app);
     crate::git::roots_changed(app);
-    let text = app.tf("rleave.closed", &[("target", &target)]);
-    app.info(text);
     app.dirty = true;
+    true
 }
 
 /// Reconnects SSH place `id` (plan ssh-ws §2 Drop, Restore: click or Enter on its header, or
@@ -889,7 +910,10 @@ pub fn reconnect_place(app: &mut App, id: PlaceId) {
             super::reconnect(app, id);
         }
         Some((LinkState::Failed(why), _))
-            if matches!(why, FailReason::DifferentServer | FailReason::DifferentFolder) =>
+            if matches!(
+                why,
+                FailReason::DifferentServer | FailReason::DifferentFolder
+            ) =>
         {
             ask_not_same(app, id, &why);
         }
