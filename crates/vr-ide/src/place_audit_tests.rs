@@ -292,6 +292,8 @@ const MARKED: &[(&str, &str, usize)] = &[
     ("places.rs", "guarded", 1),
     // The LOCAL place's own file system (`Places::local`).
     ("places.rs", "local", 1),
+    // S15: Forget lists and deletes the place's copies in vr-ide's own recovery folder.
+    ("remote/forget.rs", "local-state", 4),
     ("ui/ai_changes.rs", "local-state", 1),
     ("workspace.rs", "guarded", 8),
 ];
@@ -1146,7 +1148,11 @@ fn place_audit_scanner_finds_every_pattern() {
         assert_eq!(patterns_of(line), vec![want], "{line}");
     }
     // `.on()` without an argument, and other names ending in `on`, are no `At::on`.
-    for line in ["let mut s = f.on();", "let v = x.json(p);", "let b = s.on_change(f);"] {
+    for line in [
+        "let mut s = f.on();",
+        "let v = x.json(p);",
+        "let b = s.on_change(f);",
+    ] {
         assert!(patterns_of(line).is_empty(), "{line}");
     }
 }
