@@ -205,6 +205,29 @@ fn remote_lifecycle_disconnect_names_the_connected_place_and_closes_nothing() {
     }
 }
 
+/// Close on a section (the per-place entry) names the place in en and vi and leaves it
+/// connected.
+#[test]
+fn remote_lifecycle_close_place_asking_names_the_place_and_keeps_it_connected() {
+    for lang in [crate::i18n::Lang::En, crate::i18n::Lang::Vi] {
+        let (mut app, fx) = window(&[]);
+        app.settings.language = lang;
+        app.notices.clear();
+        lifecycle::close_place_asking(&mut app, fx.place);
+        let said = notices(&app);
+        let later = app.tf("rleave.close_later", &[("target", &TARGET)]);
+        assert!(
+            said.contains(&later) && said.contains(TARGET),
+            "{lang:?}: {said}"
+        );
+        assert!(
+            !said.contains(app.t("rleave.not_remote")),
+            "{lang:?}: {said}"
+        );
+        assert!(app.places.ssh(fx.place).is_some_and(|s| s.is_live()));
+    }
+}
+
 // ---- the loop stays awake for server calls (R23 rider) ----------------------------------------
 
 #[test]

@@ -29,7 +29,25 @@ pub const COMMANDS: &[CommandSpec] = &[
         title: "Team: Answer Question",
         run: answer,
     },
+    CommandSpec {
+        name: "team.report",
+        title: "Team: Run Report",
+        run: report,
+    },
 ];
+
+/// `Team: Run Report` (R1, AC-T15): rebuilds `.ai-dev-team/workspace/run-report.md` from the
+/// board and vr-ide's own run log and opens it. Local-only: the place table refuses it in a
+/// remote window and while an SSH place is active.
+fn report(app: &mut App, _: CmdArgs) -> CmdResult {
+    if refused_while_ssh_active(app, "team.report") {
+        return Ok(());
+    }
+    if let Err(e) = crate::ai::run_report::command(app) {
+        app.warn(e);
+    }
+    Ok(())
+}
 
 /// Longest question text shown in the answer prompt (the Board tab shows it whole).
 const PROMPT_QUESTION: usize = 300;

@@ -216,7 +216,7 @@ fn lock_free(state: &Path) -> bool {
 /// pair before the tool's words and the prompt once, last; the lock is gone once it started.
 #[test]
 fn slash_team_starts_claude_with_the_plugin_dir_and_the_prompt_once() {
-    let (_d, mut app, state) = team_app();
+    let (d, mut app, state) = team_app();
     typed(&mut app, "/team");
     assert!(
         !app.ai.team_start.is_empty(),
@@ -251,6 +251,14 @@ fn slash_team_starts_claude_with_the_plugin_dir_and_the_prompt_once() {
     );
     let saved = crate::ai::restore::capture(&app);
     assert_eq!(saved.sessions[0].run, run.as_str());
+    // R1, D154: the start is in vr-ide's run log under the folder's key, for the run report.
+    let key = crate::orch::mon_store::repo_key(&canonical(&d)).unwrap();
+    let log = crate::ai::run_log::read(&state).unwrap();
+    assert!(
+        matches!(&log.events[..], [crate::ai::run_log::Event::Run { repo, .. }] if *repo == key),
+        "{:?}",
+        log.events
+    );
 }
 
 /// AC-T1, AC-T7, SEC-T10 (P4-2a): `/ai claude` with the same state folder gets the current

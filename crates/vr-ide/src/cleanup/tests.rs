@@ -840,11 +840,20 @@ fn a_child_past_the_deadline_gets_term_then_kill_and_is_reaped_within_3_s() {
         .trim()
         .parse()
         .unwrap();
-    let st = proc_stat(&format!("/proc/{pid}/stat"));
-    assert!(
-        st.is_none_or(|s| stat_field(&s, 3).as_deref() == Some("Z")),
-        "the child is gone"
-    );
+    // The leader's exit queues a SIGKILL for the rest of its group; the signal is delivered, not
+    // yet acted on, when `run` returns, so a loaded machine can still show the shell running
+    // for a moment. It must be gone (or a zombie) soon, within a hang-detector deadline.
+    let end = Instant::now() + Duration::from_secs(10);
+    let gone = |st: &Option<String>| {
+        st.as_ref()
+            .is_none_or(|s| stat_field(s, 3).as_deref() == Some("Z"))
+    };
+    let mut st = proc_stat(&format!("/proc/{pid}/stat"));
+    while !gone(&st) && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(10));
+        st = proc_stat(&format!("/proc/{pid}/stat"));
+    }
+    assert!(gone(&st), "the child is gone: {st:?}");
     assert!(dog.tracked().is_empty());
 }
 
@@ -1167,10 +1176,11 @@ fn a_janitor_pass_ends_at_its_60_s_box_on_fake_time() {
     let clock = FakeClock::new();
     let p = parts(clock.clone());
     let ctx = ctx_in(dir.path(), &p);
-    fn endless(ctx: &Ctx, th: &mut Throttle, _: &mut log::Log) {
+    fn endless(ctx: &Ctx, th: &mut Throttle, _: &mut log::Log) -> janitor::Done {
         while th.batch() == Gate::Go {
             ctx.clock.sleep(Duration::from_millis(250));
         }
+        janitor::Done::default()
     }
     let t0 = clock.now();
     let r = janitor_pass(&ctx, endless);
@@ -2002,8 +2012,9 @@ fn a_busy_heavy_slot_brings_the_next_look_to_30_s() {
 
 static BODY_RUNS: AtomicUsize = AtomicUsize::new(0);
 
-fn counting_body(_: &Ctx, _: &mut Throttle, _: &mut log::Log) {
+fn counting_body(_: &Ctx, _: &mut Throttle, _: &mut log::Log) -> janitor::Done {
     BODY_RUNS.fetch_add(1, Ordering::SeqCst);
+    janitor::Done::default()
 }
 
 #[test]

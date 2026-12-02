@@ -1316,6 +1316,27 @@ fn remote_file_quit_save_all_with_a_failed_server_save_stays_open() {
     assert!(app.active_doc().unwrap().is_modified());
 }
 
+/// After a failed server save under Quit's Save All the window says why and keeps staying open
+/// through further passes.
+#[test]
+fn remote_file_quit_save_all_failed_save_says_why_and_never_quits_later() {
+    let (mut app, fx) = window(&[], &[("a.txt", b"a\n")]);
+    open(&mut app, &fx.local.join("a.txt"));
+    append(&mut app, "b\n");
+    fs::remove_file(fx.remote.join("a.txt")).unwrap();
+    fs::create_dir(fx.remote.join("a.txt")).unwrap();
+    run(&mut app, "app.quit");
+    answer(&mut app, Outcome::Chosen(0));
+    answer(&mut app, Outcome::Chosen(0));
+    assert!(settle(&mut app, 10, |a| crate::place_jobs::pending(a) == 0));
+    for _ in 0..3 {
+        settle(&mut app, 1, |a| a.quit);
+        assert!(!app.quit, "{}", notices(&app));
+    }
+    assert!(app.active_doc().unwrap().is_modified());
+    assert!(!notices(&app).is_empty(), "no notice of the failed save");
+}
+
 #[test]
 fn remote_file_link_prompt_in_vietnamese_at_80x24() {
     use ratatui::{Terminal, backend::TestBackend};

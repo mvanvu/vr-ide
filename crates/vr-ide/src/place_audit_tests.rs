@@ -116,6 +116,10 @@ const LOCAL_STATE: &[&str] = &[
     // the test-only fixture origin next to a test's state folder.
     "ai/run_record.rs",
     "ai/plugin_fixture.rs",
+    // R1: the run log `<state>/ai-run-log/` (fd-based, the same root checks as `<state>/team`);
+    // written only for local sessions' reports and switches (a remote window's sessions report
+    // nothing local and never switch accounts, S8b).
+    "ai/run_log.rs",
     // P4-2c (D118-6): a read-only look at a local claude account's `settings.json` and
     // `plugins/installed_plugins.json` (`<state>/accounts/<n>` or the default config folder).
     // `for_session` returns first in a remote window and for a start without the snapshot;
@@ -177,6 +181,13 @@ const LOCAL_STATE: &[&str] = &[
     "cleanup/procscan.rs",
     "cleanup/registry.rs",
     "cleanup/throttle.rs",
+    // DC3: the category layer resolves tool programs on PATH (metadata, canonicalize) and runs
+    // them through `prio`; docker checks its local socket. Reached only from a cleanup pass.
+    "cleanup/cat/mod.rs",
+    "cleanup/cat/docker.rs",
+    // DC2: the team janitor works only on the window's LOCAL roots (`app.workspace`, never an
+    // SSH place, D153) inside team repos, plus vr-ide's own `<state>/team` leftovers.
+    "cleanup/janitor.rs",
 ];
 
 /// A line whose `//` comment (never a string literal), or the comment block right above it,

@@ -783,6 +783,32 @@ fn remote_ai_away_toggle_in_an_ssh_only_window_survives_until_a_local_session() 
     );
 }
 
+/// An OFF toggle made in an SSH-only window also waits across several passes and lands once a
+/// LOCAL session is there, over an older file value of on.
+#[test]
+fn remote_ai_away_off_toggle_waits_across_passes_then_lands() {
+    use crate::ai::away::{STATE_FILE, StateRead, state_of, tick, write_state};
+    let (_d, root) = project();
+    let (mut app, _s) = remote_ai_app(&root);
+    let state = tempfile::tempdir().unwrap();
+    app.ai.state_dir = Some(state.path().to_path_buf());
+    let file = state.path().join(STATE_FILE);
+    write_state(&file, true, 0).unwrap();
+    fake_server_session(&mut app, &root, TermStatus::Exited(0));
+    app.away.on = true;
+    app.run_command("ai.away", crate::commands::CmdArgs::None);
+    assert!(!app.away.on);
+    for _ in 0..3 {
+        tick(&mut app, Instant::now());
+        assert_eq!(state_of(&file), StateRead::Read(true, 0), "written early");
+        assert!(!app.away.on);
+    }
+    fake_session(&mut app, &root, TermStatus::Exited(0));
+    tick(&mut app, Instant::now());
+    assert!(!app.away.on, "the older file value replaced the toggle");
+    assert!(matches!(state_of(&file), StateRead::Read(false, _)));
+}
+
 /// D160: the plugin's start cleanup and prefetch wait while the window holds an SSH place and
 /// no LOCAL session (no local state work); the first pass with a LOCAL session runs both.
 #[test]
@@ -1477,6 +1503,64 @@ fn remote_ai_agent_refused_while_ssh_place_active() {
     app.run_command("team.agent", crate::commands::CmdArgs::None);
     assert!(app.ai.board.is_some(), "{}", notices(&app));
     assert_eq!(count(&app, &want), 1, "{}", notices(&app));
+}
+
+const QC_BOARD: &str = "# Task board\n\n| ID | Title | Owner | Status | Rounds |\n|---|---|---|---|---|\n| T1 | a | be | done | 1 |\n";
+
+/// QC R1 AC6: an all-done board in an SSH place root gets no report (neither by the tick nor by
+/// `/team report` and Team: Run Report while the SSH place is active); the local root's board is
+/// the control and does get one.
+#[test]
+fn ssh_place_gets_no_report() {
+    use std::time::Instant;
+    let (_l, local) = project();
+    let (_d, server) = project();
+    for r in [&local, &server] {
+        std::fs::create_dir_all(r.join(".ai-dev-team/workspace")).unwrap();
+        std::fs::write(r.join(".ai-dev-team/workspace/02_tasks.md"), QC_BOARD).unwrap();
+    }
+    let (mut app, _s, id) = local_ai_app_with_place(&local, &[&server]);
+    // Control: the tick writes the local one.
+    let mut t = Instant::now();
+    for _ in 0..3 {
+        t += crate::ai::run_report::POLL;
+        crate::event_loop::background_pass(&mut app, t);
+    }
+    assert!(local.join(".ai-dev-team/workspace/run-report.md").exists());
+    assert!(!server.join(".ai-dev-team/workspace/run-report.md").exists());
+    // Only the SSH board: remove the local report and board.
+    std::fs::remove_file(local.join(".ai-dev-team/workspace/run-report.md")).unwrap();
+    std::fs::remove_file(local.join(".ai-dev-team/workspace/02_tasks.md")).unwrap();
+    open_doc_in_place(&mut app, &server.join("a.txt"), id);
+    assert_eq!(app.active_place(), id);
+    for _ in 0..3 {
+        t += crate::ai::run_report::POLL;
+        crate::event_loop::background_pass(&mut app, t);
+    }
+    app.run_command("team.report", crate::commands::CmdArgs::None);
+    let (c, arg) = crate::commands::slash::parse(Lang::En, "/team report").unwrap();
+    let _ = (c.run)(&mut app, &arg);
+    assert!(!server.join(".ai-dev-team/workspace/run-report.md").exists());
+    assert!(!local.join(".ai-dev-team/workspace/run-report.md").exists());
+}
+
+/// QC R1 AC6: a window that is itself remote does nothing for the report.
+#[test]
+fn remote_window_gets_no_report() {
+    use std::time::Instant;
+    let (_d, root) = project();
+    std::fs::create_dir_all(root.join(".ai-dev-team/workspace")).unwrap();
+    std::fs::write(root.join(".ai-dev-team/workspace/02_tasks.md"), QC_BOARD).unwrap();
+    let (mut app, _s) = remote_ai_app(&root);
+    let mut t = Instant::now();
+    for _ in 0..3 {
+        t += crate::ai::run_report::POLL;
+        crate::event_loop::background_pass(&mut app, t);
+    }
+    app.run_command("team.report", crate::commands::CmdArgs::None);
+    let (c, arg) = crate::commands::slash::parse(Lang::En, "/team report").unwrap();
+    let _ = (c.run)(&mut app, &arg);
+    assert!(!root.join(".ai-dev-team/workspace/run-report.md").exists());
 }
 
 // ---- QC S8a: argv/cwd/env logger helpers --------------------------------------------------------

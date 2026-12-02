@@ -727,11 +727,6 @@ fn removing_a_root_and_exit_shut_the_git_workers_down() {
 
 // ---- AC-1 / AC-16e: nothing blocks the UI thread -----------------------------------------------
 
-/// A `git` that sleeps 2 s before every command.
-fn slow_git(f: &Fixture) -> vr_git::Options {
-    shim_git(f, "sleep 2\nexec {git} \"$@\"\n")
-}
-
 /// Options whose `git` is the shell script `body` (`{git}` = the real git), first in PATH.
 pub(crate) fn shim_git(f: &Fixture, body: &str) -> vr_git::Options {
     let bin = f.base.join("slowbin");
@@ -818,24 +813,36 @@ fn git_never_runs_on_the_ui_thread() {
     let f = Fixture::new();
     let p = f.commit("a.txt", "a\n", "c1");
     let (mut app, _) = test_app(&f.dir);
-    app.git.options = slow_git(&f);
+    // Every git command waits for a gate file this test opens only after the ticks, then leaves
+    // a marker, then runs (the wait is capped at 120 s so a stray shim can not linger). A git
+    // call made on the UI thread would have to finish (marker present) before the tick that
+    // made it returned, and it can not while the gate is shut, so "no marker after the ticks"
+    // proves nothing waited for git. No wall clock is read, and no worker can touch the marker
+    // on its own however long a loaded machine stretches the ticks.
+    let done = f.base.join("git-finished");
+    let gate = f.base.join("git-gate");
+    app.git.options = shim_git(
+        &f,
+        &format!(
+            "n=0\nwhile [ ! -e '{}' ] && [ $n -lt 2400 ]; do sleep 0.05; n=$((n+1)); done\ntouch '{}'\nexec {{git}} \"$@\"\n",
+            gate.display(),
+            done.display()
+        ),
+    );
     app.git.debounce = Duration::ZERO;
     app.settings.git_inline_blame = true;
     // Nothing starts before start_git (main calls it after the first frame).
     app.tick(Instant::now());
     assert!(!app.git.discovering() && app.git.repo_count() == 0);
-    let t = Instant::now();
     app.start_git();
     app.open_path(&p).unwrap();
     for _ in 0..20 {
         app.tick(Instant::now());
         let _ = draw(&mut app, 80, 24);
     }
-    assert!(
-        t.elapsed() < Duration::from_millis(1500),
-        "the UI thread waited for git: {:?}",
-        t.elapsed()
-    );
+    let waited = done.exists();
+    std::fs::write(&gate, "").unwrap();
+    assert!(!waited, "the UI thread waited for a git command to finish");
     app.git.shutdown();
 }
 
