@@ -5,9 +5,6 @@
 
 pub mod document;
 pub mod edit_ops;
-// Retired (S12): a switch the vr-ide guard harness still names; S13a deletes it.
-#[doc(hidden)]
-pub mod fence;
 pub mod history;
 pub mod motion;
 pub mod place;

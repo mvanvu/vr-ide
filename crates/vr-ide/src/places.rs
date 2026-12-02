@@ -31,10 +31,14 @@ pub const NO_TARGET: &str = "(ssh)";
 
 /// Whether an SSH workspace has a connection.
 pub enum SshState {
-    /// Connected (or reconnecting under its supervisor).
+    /// Connected, reconnecting under its supervisor, or given up: a place whose reconnects
+    /// gave up stays `Live` and only its link has given up (`Remote::state` is Failed or
+    /// Closed, `lifecycle::link_given_up`); its section shows it disconnected, its documents
+    /// and held saves stay, and Enter or Retry connects again into the same place.
     Live(Box<Live>),
-    /// No connection: restored from a session, or the reconnects gave up (`gave_up`). Its
-    /// documents and held saves stay; Enter or a click reconnects.
+    /// No connection at all: restored from a session (SEC-S5), or the connection already taken
+    /// out to end on a worker or to be replaced by a new one. Every path sets `gave_up` to
+    /// false: a give-up is the `Live` case above. Enter or a click connects.
     Disconnected { gave_up: bool },
 }
 
@@ -435,7 +439,7 @@ impl App {
         };
         let own = w.own_writes();
         for (_, p) in &tabs {
-            // place: fenced (the place's own watches take only its paths)
+            // place: guarded (`watcher_of(id)`: the reconnected place's own watches, its tabs)
             let _ = w.watch(p);
         }
         for (i, _) in tabs {

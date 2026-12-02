@@ -1,7 +1,9 @@
 //! R34/R35: source audit of local disk and process calls in vr-ide (SEC-R8, AC-R17, plan "Missed
-//! local path" layer 4). A remote window must reach the disk only through `App::fs()` and the
-//! fenced entry points of the lower crates; a direct `std::fs` call in vr-ide is caught here, not
-//! at run time. Every test name starts with `place_audit`.
+//! local path" layer 4). An SSH place's paths must reach a disk only through that place's own
+//! file system (vr-fs `PlaceFs`) and LOCAL's through `LocalPath` or the LOCAL workspace; a direct
+//! `std::fs` call in vr-ide is caught here, not at run time. `At::on` (a plain path out of a
+//! place-typed one) belongs to vr-fs: each call in vr-ide is a counted `own-place` exception.
+//! Every test name starts with `place_audit`.
 //!
 //! Strict (R35): no audited line may stand unmarked. A line is allowed only when its file is on
 //! [`LOCAL_STATE`] (vr-ide's own state, each with a runtime check of its own) or when its `//`
@@ -10,8 +12,9 @@
 //! `std::fs` function, a renamed `std::process` item) is refused even when marked.
 //!
 //! Not patterns: `FileType::is_symlink` (on metadata already read, whose call is the audited
-//! line) and the fenced lower-crate internals (vr-core watch/document, vr-fs file_index/tree,
-//! vr-search) below the entry points listed in [`PATTERNS`]; the run-time fence covers those.
+//! line) and the lower-crate internals (vr-core watch/document, vr-fs file_index/tree,
+//! vr-search) below the entry points listed in [`PATTERNS`]; the `PlaceFs` types and the guard
+//! harness (`tests/remote_guard.rs`, mismatch trap armed) cover those.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -56,6 +59,12 @@ const PATTERNS: &[&str] = &[
     // Path methods that stat.
     ".read_link()",
     ".try_exists()",
+    // S13a (SEC-S1, B2): the save of a document's own path on this disk, and the plain path
+    // out of an `At` as a method or a path call (vr-fs's alone; see the `own-place` marker).
+    ".save()",
+    "Document::save",
+    ".on(",
+    "At::on(",
 ];
 
 /// A pattern that means another, local-only call in the files beneath a prefix: `(pattern,
@@ -212,13 +221,14 @@ const LOCAL_STATE: &[&str] = &[
 /// - `local`: its path is on this machine by type (a `LocalPath`, the LOCAL workspace or the
 ///   LOCAL place's file system), never a server's;
 /// - `guarded`: the command guard or a place check before it keeps a server path away;
-/// - `fenced`: it goes through a fenced entry point. Transitional: the fence stays armed until
-///   S12 deletes it; each row moves its own `fenced` lines to `local` (or `guarded`) as it
-///   routes them by place, and S13a drops the word.
+/// - `own-place`: an `At::on(place)` whose plain path goes back to that same place only (its
+///   own file system, git, section tree or server), never to a local call; only `.on(` lines
+///   take it ([`place_audit_at_on_lines_and_own_place_marks_match`]).
 ///
 /// The word must be followed by the end of the comment, a space or `(`, so `local-only`,
-/// `local_state` and `local2` are not `local`.
-const MARKERS: &[&str] = &["local-state", "local", "guarded", "fenced"];
+/// `local_state` and `local2` are not `local`. `fenced` (the retired process fence) is no
+/// marker any more.
+const MARKERS: &[&str] = &["local-state", "local", "guarded", "own-place"];
 
 /// The marker word of a `//` comment (see [`MARKERS`]).
 fn marker_of(comment: &str) -> Option<&'static str> {
@@ -247,18 +257,20 @@ const MARKED: &[(&str, &str, usize)] = &[
     ("ai/restore.rs", "guarded", 2),
     ("ai/review.rs", "guarded", 1),
     ("ai/spawn.rs", "guarded", 2),
-    // S10a2: the old window's server watcher is gone; LOCAL's watcher is local-state, an SSH
-    // tab's place watches are fenced, the go-to-file index lists LOCAL's folders.
-    ("app.rs", "fenced", 1),
-    ("app.rs", "guarded", 4),
+    // S10a2: LOCAL's watcher is local-state, a tab's watch is its own place's (guarded, S13a),
+    // the go-to-file index lists LOCAL's folders.
+    ("app.rs", "guarded", 5),
     ("app.rs", "local", 1),
     ("app.rs", "local-state", 3),
     ("app_workspace.rs", "guarded", 6),
     ("commands/completion.rs", "guarded", 1),
-    ("commands/explorer.rs", "fenced", 2),
-    // S10a2: per-section watches of an SSH place (its own section's folders).
-    ("commands/explorer.rs", "guarded", 9),
-    ("commands/file.rs", "guarded", 10),
+    // S10a2: per-section watches of an SSH place (its own section's folders); S13a: the two
+    // `Tree::new` lines (no I/O; listings go through the place's file system).
+    ("commands/explorer.rs", "guarded", 11),
+    // S13a: `list_on` and `OpFs::back` hand a place's answer back to that place.
+    ("commands/explorer.rs", "own-place", 2),
+    // S13a: the local save of a LOCAL document (`.save()`).
+    ("commands/file.rs", "guarded", 11),
     ("commands/search.rs", "guarded", 7),
     ("commands/slash.rs", "guarded", 7),
     ("commands/slash.rs", "local-state", 3),
@@ -266,9 +278,13 @@ const MARKED: &[(&str, &str, usize)] = &[
     ("commands/terminal.rs", "guarded", 2),
     // The new local shell's folder is a `LocalPath` (S5, SEC-S6).
     ("commands/terminal.rs", "local", 2),
+    // S13a: `spawn_remote` sends the place's own folder to that place's server (SEC-S6).
+    ("commands/terminal.rs", "own-place", 1),
     ("folder_picker.rs", "guarded", 5),
     ("git.rs", "guarded", 9),
     ("git.rs", "local-state", 2),
+    // S13a: marks, branch and forget asked of the place's own git (SEC-S2).
+    ("git.rs", "own-place", 4),
     // local-only (SEC-O13)
     ("orch/mcp.rs", "local-state", 1),
     // local-only (SEC-O13)
@@ -276,9 +292,9 @@ const MARKED: &[(&str, &str, usize)] = &[
     // local-only (SEC-O13)
     ("orch/tools.rs", "local-state", 1),
     // S10a2: an SSH place's tab is watched by that place's own watches only.
-    ("place_jobs.rs", "fenced", 1),
+    ("place_jobs.rs", "guarded", 1),
     // S11: a reconnected SSH place's tabs are watched by that place's own watches only.
-    ("places.rs", "fenced", 1),
+    ("places.rs", "guarded", 1),
     // The LOCAL place's own file system (`Places::local`).
     ("places.rs", "local", 1),
     ("ui/ai_changes.rs", "local-state", 1),
@@ -446,6 +462,10 @@ fn has(code: &str, pattern: &str) -> bool {
             None => rest.chars().next().is_some_and(char::is_uppercase),
         };
         let unix_trait = pattern == "fs::" && code[..at].ends_with("unix::") && traits;
+        // `.on()` without an argument is another method (a switch, a builder), never `At::on`.
+        if pattern == ".on(" {
+            return !rest.starts_with(')');
+        }
         !matches!(pattern, "fs::" | "File::")
             || (code[..at].chars().next_back().is_none_or(|c| !ident(c))
                 && !(pattern == "fs::" && code[..at].ends_with("vr_remote::"))
@@ -735,9 +755,10 @@ fn place_audit_every_audited_line_is_marked() {
     let lines = unmarked(&found);
     assert!(
         lines.is_empty(),
-        "local disk or process calls without a marker. Reach the disk through `App::fs()` or a \
-         fenced entry point, or mark a line that is safe in a remote window with \
-         `// place: local-state | local | guarded | fenced` (and count it in MARKED).\n{}\n\n\
+        "local disk or process calls without a marker. Reach a disk through the place's own \
+         `PlaceFs` or a `LocalPath`, or mark a line that is safe while SSH places are open \
+         with `// place: local-state | local | guarded | own-place` (and count it in \
+         MARKED).\n{}\n\n\
          current marked counts:\n{}",
         lines.join("\n"),
         table(&found)
@@ -765,6 +786,76 @@ fn place_audit_no_import_hides_a_local_call() {
         "imports that hide later calls from the audit; spell the calls out \
          (`std::fs::write`, `Command::new`):\n{}",
         found.join("\n")
+    );
+}
+
+/// S13a: `.on(` (a plain path out of an `At`, vr-fs's alone) stands in vr-ide only as an
+/// `own-place` exception, and `own-place` marks nothing but such a line, so the word cannot
+/// pass another local call.
+#[test]
+fn place_audit_at_on_lines_and_own_place_marks_match() {
+    let found = audit();
+    let mut wrong = Vec::new();
+    for (rel, hits) in &found {
+        for h in hits {
+            if let Some(why) = own_place_wrong(rel, h) {
+                wrong.push(format!(
+                    "    {rel}:{} [{}] marker `{}` ({why}): {}",
+                    h.line, h.pattern, h.marker, h.text
+                ));
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "an `At::on` call in vr-ide must carry `// place: own-place (why)` (the path goes back \
+         to that same place only), and `own-place` only such a call:\n{}",
+        wrong.join("\n")
+    );
+}
+
+/// The patterns of an `At::on` call: the method and the path call.
+const AT_ON: [&str; 2] = [".on(", "At::on("];
+
+/// What breaks the `own-place` rule on hit `h` of file `rel`, if anything: a line with an
+/// `At::on` call must carry `own-place`, and an `own-place` line may hold no audited call but
+/// that one (every pattern on the line counts, not only the first the scan kept).
+fn own_place_wrong(rel: &str, h: &Hit) -> Option<&'static str> {
+    let (code, _) = code_of(&h.text, &mut Carry::Code);
+    let all: Vec<&str> = (PATTERNS.iter().copied())
+        .filter(|p| !other_meaning(rel, p) && has(&code, p))
+        .collect();
+    let on = all.iter().any(|p| AT_ON.contains(p));
+    let own = h.marker == "own-place";
+    if on && !own {
+        Some("an `At::on` call without `own-place`")
+    } else if own && !on {
+        Some("`own-place` without an `At::on` call")
+    } else if own && all.iter().any(|p| !AT_ON.contains(p)) {
+        Some("`own-place` on a line with another audited call")
+    } else {
+        None
+    }
+}
+
+#[test]
+fn place_audit_own_place_passes_nothing_but_its_at_on_call() {
+    let one = |line: &str| {
+        let hits = scan(line);
+        assert_eq!(hits.len(), 1, "{line}");
+        own_place_wrong("x.rs", &hits[0])
+    };
+    assert_eq!(one("let p = at.on(place)?; // place: own-place (x)"), None);
+    assert_eq!(
+        one("let p = At::on(&at, place)?; // place: own-place (x)"),
+        None
+    );
+    assert!(one("let p = at.on(place)?;").is_some());
+    assert!(one("let p = At::on(&at, place)?; // place: guarded (x)").is_some());
+    assert!(one("let b = std::fs::read(p)?; // place: own-place (x)").is_some());
+    assert_eq!(
+        one("let b = std::fs::read(at.on(p)?)?; // place: own-place (x)"),
+        Some("`own-place` on a line with another audited call")
     );
 }
 
@@ -1050,9 +1141,18 @@ fn place_audit_scanner_finds_every_pattern() {
         ("let _ = w.watch_dir(d);", ".watch_dir("),
         ("let t = p.read_link()?;", ".read_link()"),
         ("if p.try_exists()? {}", ".try_exists()"),
+        ("let r = doc.save();", ".save()"),
+        ("let r = Document::save(&mut doc);", "Document::save"),
+        ("let p = at.on(place)?;", ".on("),
+        ("dir.and_then(|d| d.on(place))", ".on("),
+        ("let p = At::on(&at, place)?;", "At::on("),
     ];
     for (line, want) in samples {
         assert_eq!(patterns_of(line), vec![want], "{line}");
+    }
+    // `.on()` without an argument, and other names ending in `on`, are no `At::on`.
+    for line in ["let mut s = f.on();", "let v = x.json(p);", "let b = s.on_change(f);"] {
+        assert!(patterns_of(line).is_empty(), "{line}");
     }
 }
 
@@ -1097,7 +1197,7 @@ fn place_audit_scanner_skips_cfg_test_items_and_marked_lines() {
     let src = "\
 fn real() {
     let a = std::fs::read(p); // place: local-state
-    let b = vr_fs::ops::create_file(p); // place: fenced
+    let b = vr_fs::ops::create_file(p); // place: local
     if p.exists() {} // place: guarded
 }
 #[cfg(test)]
@@ -1168,7 +1268,7 @@ fn place_audit_hiding_imports_are_found() {
 
 #[test]
 fn place_audit_marker_inside_a_string_exempts_nothing() {
-    let src = "notice(\"done // place: fenced\"); std::fs::write(p, b);\n";
+    let src = "notice(\"done // place: guarded\"); std::fs::write(p, b);\n";
     let hits = scan(src);
     assert_eq!(hits.len(), 1, "{hits:?}");
     assert!(!hits[0].marked, "{hits:?}");
@@ -1183,7 +1283,7 @@ fn place_audit_marked_lines_are_reported_as_marked() {
 }
 
 /// S2: `MARKED` counts each marker word on its own; `local` is a word of its own, not a prefix
-/// of `local-state` or `local-only`.
+/// of `local-state` or `local-only`. S13a: `fenced` (the retired fence) exempts nothing.
 #[test]
 fn place_audit_marker_words_are_exact() {
     let src = "\
@@ -1198,6 +1298,7 @@ let g = File::open(p); // place: local_state
 let h = File::open(p); // place: local2
 let i = File::open(p); // place: guarded(why)
 let j = File::open(p); // place: local, typed
+let k = at.on(place); // place: own-place (its own git)
 ";
     let hits = scan(src);
     let words: Vec<(usize, &str)> = hits.iter().map(|h| (h.line, h.marker)).collect();
@@ -1207,21 +1308,22 @@ let j = File::open(p); // place: local, typed
             (1, "local-state"),
             (2, "local"),
             (3, ""),
-            (4, "fenced"),
+            (4, ""),
             (6, "local"),
             (7, ""),
             (8, ""),
             (9, ""),
             (10, "guarded"),
-            (11, "")
+            (11, ""),
+            (12, "own-place")
         ],
         "{hits:?}"
     );
     let found: BTreeMap<String, Vec<Hit>> = [("x.rs".to_string(), hits)].into_iter().collect();
     assert_eq!(
         table(&found),
-        "    (\"x.rs\", \"fenced\", 1),\n    (\"x.rs\", \"guarded\", 1),\n    \
-         (\"x.rs\", \"local\", 2),\n    (\"x.rs\", \"local-state\", 1),\n"
+        "    (\"x.rs\", \"guarded\", 1),\n    (\"x.rs\", \"local\", 2),\n    \
+         (\"x.rs\", \"local-state\", 1),\n    (\"x.rs\", \"own-place\", 1),\n"
     );
 }
 

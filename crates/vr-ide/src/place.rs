@@ -2,11 +2,9 @@
 //!
 //! A connect adds an SSH place to the window, which stays local ([`App::add_ssh`]); the
 //! command guard ([`App::place_allows`]) refuses a local-only feature while the active place
-//! is an SSH place. vr-ide does not arm the process fence of `vr_core::fence`: typed
-//! per-place paths (`At`, `LocalPath`, `PlaceFs`) keep server paths off local I/O (S12
-//! deletes the fence).
-
-use std::path::PathBuf;
+//! is an SSH place. Typed per-place paths (`At`, `LocalPath`, `PlaceFs`) keep server paths
+//! off local I/O; the guard harness (`tests/remote_guard.rs`) arms `PlaceFs`'s mismatch trap
+//! to catch a refusal a caller would swallow.
 
 use crate::app::App;
 use crate::place_table::Where;
@@ -45,14 +43,6 @@ pub fn allowed_at(rule: Where, active: vr_core::place::PlaceId) -> bool {
         Where::LocalOnly(_) => active.is_local(),
         Where::Any | Where::Placed => true,
     }
-}
-
-/// What stays usable on the local disk while the fence is armed: vr-ide's own config and
-/// state folders (settings, keymap, themes, recovery, recent lists, the ssh login tab's cwd).
-/// vr-ide itself never arms the fence; the guard harness (`tests/remote_guard.rs`) arms it
-/// with this list as an extra detector until S12 deletes the fence.
-pub fn fence_allowed() -> Vec<PathBuf> {
-    vec![vr_config::config_dir(), vr_config::state_dir()]
 }
 
 impl App {

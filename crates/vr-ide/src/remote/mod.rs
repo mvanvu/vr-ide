@@ -641,6 +641,13 @@ pub(crate) enum Reopen {
     Not,
 }
 
+/// Whether SSH place `id`'s link waits for a new login now (LinkState::LoginNeeded): only then
+/// does a login of it open again (a queued one, or Enter on its ended login tab).
+pub(crate) fn waits_for_login(app: &App, id: crate::places::PlaceId) -> bool {
+    (app.places.ssh(id).and_then(|s| s.live()))
+        .is_some_and(|l| l.remote.state() == LinkState::LoginNeeded)
+}
+
 /// The link of SSH place `id` needs a new login (LoginNeeded, once per reconnect cycle): its
 /// login tab opens again with the same ssh, master and options as its connect, and the user
 /// answers ssh there (AC-R13). While a connect runs the login is queued behind it (plan ssh-ws
@@ -1134,9 +1141,11 @@ fn retire_link(app: &mut App, id: crate::places::PlaceId) {
 }
 
 /// The window closes with SSH places open (plan ssh-ws §2, SEC-R20, SEC-R24): each place's
-/// supervisor stops and is waited for, its helper ends every process of the place, and its
-/// hidden login tab goes to the panel so the terminal shutdown hangs it up and reaps it. Each
-/// step is bounded by [`CLOSE_WAIT`]. Returns the places' links for `ssh -O exit`.
+/// supervisor stops and is waited for, its helper ends every process of the place, then its
+/// watches and git let go on that same worker (each release on a live link is a server call,
+/// so none runs on the UI thread or before the helper is gone), and its hidden login tab goes
+/// to the panel so the terminal shutdown hangs it up and reaps it. Each step is bounded by
+/// [`CLOSE_WAIT`]. Returns the places' links for `ssh -O exit`.
 fn end_places(app: &mut App) -> Vec<Link> {
     let mut links = Vec::new();
     let mut logins = Vec::new();
@@ -1145,14 +1154,21 @@ fn end_places(app: &mut App) -> Vec<Link> {
             continue;
         };
         logins.extend(ws.login_tab.take());
+        let watch = ws.watch.take();
+        ws.watch_rx = None;
+        let git = std::mem::take(&mut ws.git);
         let crate::places::SshState::Live(live) = &mut ws.state else {
+            bounded(move || drop((watch, git)));
             continue;
         };
         if let Some(sup) = live.life.take().and_then(|mut l| l.take_supervisor()) {
             bounded(move || sup.stop());
         }
         let remote = live.remote.clone();
-        bounded(move || remote.shutdown(true));
+        bounded(move || {
+            remote.shutdown(true);
+            drop((watch, git));
+        });
         links.extend(live.link.take());
     }
     app.terminal.tabs.extend(logins);
