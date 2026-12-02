@@ -2358,9 +2358,9 @@ pub fn unconfirmed_running_message(app: &App) -> Option<String> {
     }
 }
 
-/// What a quit would end: every place's terminals and the AI sessions, named by count; `None`
-/// when nothing runs. Shared by the terminals-only question and the one that also covers
-/// unsaved files (D199).
+/// What a quit would end: every place's terminals and the AI sessions, named by count, and a
+/// Disk Cleanup run (also while an SSH place hides its view); `None` when nothing runs.
+/// Shared by the terminals-only question and the one that also covers unsaved files (D199).
 pub fn running_message(app: &App) -> Option<String> {
     // Local tabs left from before the window turned remote are named as local terminals.
     let remote = (app.terminal.tabs.iter())
@@ -2382,6 +2382,10 @@ pub fn running_message(app: &App) -> Option<String> {
         0 => {}
         1 => parts.push(app.t("terminal.quit_ai_one").to_string()),
         n => parts.push(app.tf("terminal.quit_ai_many", &[("n", &n)])),
+    }
+    // Quit anyway stops it and waits for its results in the log (exit sequence).
+    if super::cleanup::running(app) {
+        parts.push(app.t("quit.cleanup_running").to_string());
     }
     (!parts.is_empty()).then(|| parts.join(" "))
 }

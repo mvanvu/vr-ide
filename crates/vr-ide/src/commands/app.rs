@@ -26,7 +26,13 @@ pub const COMMANDS: &[CommandSpec] = &[
 ];
 
 /// D116: closes this vr-ide and starts the installed one again on the same window state.
+/// Refused while a Disk Cleanup run removes files: a reload asks nothing, so it would stop
+/// the run unseen; Stop in the view, then reload.
 fn reload_ide(app: &mut App, _: CmdArgs) -> CmdResult {
+    if super::cleanup::running(app) {
+        app.warn(app.t("reload.cleanup_running"));
+        return Ok(());
+    }
     crate::reload::request(app);
     Ok(())
 }

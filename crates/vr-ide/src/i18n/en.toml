@@ -441,6 +441,11 @@ unsaved = "{n} unsaved file(s): {files}. Discard keeps a copy in the recovery fo
 save_all = "Save all"
 kept = "unsaved changes were kept in the recovery folder: {files}"
 replace_running = "Quit: a replace is running; Esc in the find box cancels it"
+cleanup_running = "Disk Cleanup is removing files; quitting stops it and waits for its results."
+cleanup_stopping = "stopping Disk Cleanup (waiting up to {secs} s)…"
+cleanup_stopped = "Quit stopped Disk Cleanup. {summary}"
+cleanup_no_result = "The cleanup run ended without a result."
+cleanup_unfinished = "Disk Cleanup did not stop within {secs} s; its next run finishes what it moved aside. Logs: {dir}"
 
 [nav]
 no_file = "Go to Line: no file is open"
@@ -1253,6 +1258,7 @@ cannot_start = "Cannot reload: {path} cannot be started ({error}); vr-ide keeps 
 write_failed = "Cannot reload: {file} could not be written ({error}); vr-ide keeps running"
 no_state = "Cannot reload: vr-ide has no state folder; vr-ide keeps running"
 replace_running = "Cannot reload while a project replace writes files"
+cleanup_running = "Cannot reload while Disk Cleanup removes files; press s in its view to stop it first"
 
 # P4-2c (D118-6): an account's own ai-dev-team install (own section; keep other tasks' keys out).
 [ai]
