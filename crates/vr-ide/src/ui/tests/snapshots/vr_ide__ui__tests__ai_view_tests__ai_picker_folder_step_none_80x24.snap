@@ -4,7 +4,7 @@ expression: t.backend()
 ---
 " /home/user/DEV/vr-ide                          │ 1  2 ◆  3  4 new              "
 " vr-ide v0.1.0                                  │                               "
-" Thứ tư 01/01/2025  ÂL 2/12/2024                │ Choose a folder               "
+" Thứ Tư 01/01/2025  ÂL 2/12/2024                │ Choose a folder               "
 "  + AI session   ctrl+f12                       │                               "
 " CPU                                          — │ claude@work                   "
 " RAM ░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░ —    — │   + Add folder…               "

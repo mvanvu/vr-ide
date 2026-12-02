@@ -1,6 +1,5 @@
 ---
 source: crates/vr-ide/src/slash_tests.rs
-assertion_line: 1092
 expression: t.backend()
 ---
 " /home/user/DEV/shop                                                                                                    "
@@ -16,12 +15,12 @@ expression: t.backend()
 "  ctrl+`  Terminal     f12     AI panel                   │                                                             "
 "  ctrl+q  Quit                                            │ CORE —                                                      "
 "                                                          │                                                             "
-"  CALENDAR                                Month 1 · 2025  │ RAM ░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░ —    —  "
+"  CALENDAR                                Tháng 1 · 2025  │ RAM ░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░ —    —  "
 "                                                          │ SWP ░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░ —    —  "
 "  ▄█       Thứ Tư                     │ Ngày   Canh Ngọ   │ DSK ░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░ —    —  "
-"   █       Solar 01/01/2025           │ Tháng  Đinh Sửu   │  Disk Cleanup                                               "
-"  ▄█▄      Lunar 2/12                 │ Năm    Giáp Thìn  │                                                             "
-"    Mo      Tu      We      Th      Fr      Sa      Su    │ LOAD —                                                UP —  "
+"   █       Dương lịch 01/01/2025      │ Tháng  Đinh Sửu   │  Disk Cleanup                                               "
+"  ▄█▄      Âm lịch 2/12               │ Năm    Giáp Thìn  │                                                             "
+"    T2      T3      T4      T5      T6      T7      CN    │ LOAD —                                                UP —  "
 "                     1       2       3       4       5    │                                                             "
 "                     2       3       4       5       6    │ VR-IDE ───────────────────────────────────────────────────  "
 "                                                          │ CPU                                                      —  "
@@ -36,7 +35,7 @@ expression: t.backend()
 "                                                          │                                                             "
 "    27      28      29      30      31                    │                                                             "
 "    28      29     ●1/1      2       3                    │                                                             "
-"                                 ● new moon  ○ full moon  │                                                             "
+"                               ● trăng non  ○ trăng tròn  │                                                             "
 "  ──────────────────────────────────────────────────────  │                                                             "
 "  Tiết      Đông chí           Trực      Phá              │                                                             "
 "  Ngày      Thiên Lao Hắc Đạo  Xung tuổi Tý               │                                                             "

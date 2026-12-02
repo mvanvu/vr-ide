@@ -4,7 +4,7 @@ expression: t.backend()
 ---
 " /home/user/DEV/vr-ide                          │ 1 claude x                  + "
 " vr-ide v0.1.0                                  │> restore has to skip tabs who│"
-" Thứ tư 01/01/2025  ÂL 2/12/2024                │  file is gone, with one notic│"
+" Thứ Tư 01/01/2025  ÂL 2/12/2024                │  file is gone, with one notic│"
 "  + AI session   ctrl+f12                       │                              │"
 " CPU                                          — │● Read(src/session.rs)        │"
 " RAM ░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░ —    — │  └ 64 lines                  │"
