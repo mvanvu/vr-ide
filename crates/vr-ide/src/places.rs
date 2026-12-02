@@ -351,6 +351,66 @@ impl App {
             life: new.life,
         }));
         ws.login_tab = new.login_tab;
+        self.place_up(id, first, label);
+        Ok(id)
+    }
+
+    /// A connect to the target of SSH place `id`, which has no connection (restored from a
+    /// session, or its reconnects gave up), finished (plan ssh-ws §2 Restore, Drop): the same
+    /// place takes the connection, `new.folders` as its folders and `missing` as the saved
+    /// folders the server does not have (shown `name (missing)`, never created); its open
+    /// server tabs are watched again, and its `SSH: <target>` tab starts in the first folder
+    /// (the server home when none opened). `Err`: the place is gone, live again or on another
+    /// target, or the file system was refused; nothing changed and the connection comes back
+    /// whole for the caller to end.
+    pub(crate) fn refill_ssh(
+        &mut self,
+        id: PlaceId,
+        new: NewSsh,
+        missing: Vec<PathBuf>,
+    ) -> Result<PlaceId, Box<NewSsh>> {
+        let Some(fs) = PlaceFs::remote(id, Arc::new(new.server.clone())) else {
+            return Err(Box::new(new));
+        };
+        let info = new.remote.info();
+        let (host, install_id) = (info.host.clone(), info.install_id);
+        let Some(ws) = self
+            .places
+            .ssh_mut(id)
+            .filter(|s| !s.is_live() && s.target == new.target)
+        else {
+            return Err(Box::new(new));
+        };
+        ws.host = host;
+        ws.install_id = install_id;
+        ws.ws = Workspace::empty_in(id);
+        for folder in &new.folders {
+            // Compared as stored: a server path is never looked up on this disk.
+            let _ = ws.ws.add_checked(folder.clone());
+        }
+        ws.missing = missing;
+        ws.watch_failed = false;
+        let first = ws.ws.paths().into_iter().next();
+        let label = crate::commands::explorer::section_title(&ws.target);
+        ws.state = SshState::Live(Box::new(Live {
+            remote: new.remote,
+            fs,
+            server: Some(new.server),
+            link: new.link,
+            life: new.life,
+        }));
+        if let Some(old) = std::mem::replace(&mut ws.login_tab, new.login_tab) {
+            old.close_later();
+        }
+        self.place_up(id, first, label);
+        self.rewatch_place_tabs(id);
+        Ok(id)
+    }
+
+    /// SSH place `id` has its connection: it becomes the place last active, its section and
+    /// watches follow, its git reads its folders, and its `SSH: <target>` server tab starts in
+    /// `first` (the server home without one), active.
+    fn place_up(&mut self, id: PlaceId, first: Option<PathBuf>, label: String) {
         self.places.last = id;
         crate::commands::explorer::sync_places(self);
         // The section's folders are watched on the server from the start: late listings and
@@ -361,7 +421,28 @@ impl App {
         let dir = first.map(|p| vr_core::place::At::new(id, p));
         crate::commands::terminal::add_ssh_main_tab(self, id, dir, label);
         self.dirty = true;
-        Ok(id)
+    }
+
+    /// The open file tabs of SSH place `id` are watched by its new watches (R23), as a tab
+    /// opened there is: a place that lost its connection lost its watches with it.
+    fn rewatch_place_tabs(&mut self, id: PlaceId) {
+        let tabs: Vec<(usize, PathBuf)> = (self.docs.iter().zip(&self.views).enumerate())
+            .filter(|(_, (_, v))| v.place == id && v.title.is_none())
+            .filter_map(|(i, (d, _))| d.path.clone().map(|p| (i, p)))
+            .collect();
+        let Some(w) = self.watcher_of(id) else {
+            return;
+        };
+        let own = w.own_writes();
+        for (_, p) in &tabs {
+            // place: fenced (the place's own watches take only its paths)
+            let _ = w.watch(p);
+        }
+        for (i, _) in tabs {
+            if let Some(d) = self.docs.get_mut(i) {
+                d.set_own_writes(own.clone());
+            }
+        }
     }
 
     /// An SSH place over `remote` without the connect flow (no ssh link, no supervisor, no

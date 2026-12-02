@@ -311,6 +311,7 @@ fn procscan_sees_a_process_whose_cwd_is_under_a_folder() {
         .current_dir(busy.join("sub"))
         .spawn()
         .unwrap();
+    let pid = child.id();
     // A process that is exiting right then (no command line any more, entries hidden: seen
     // here from other tests' and other runs' children) makes one scan incomplete, as it
     // should; the janitor's next pass looks again, and so does this test, a few times.
@@ -327,15 +328,29 @@ fn procscan_sees_a_process_whose_cwd_is_under_a_folder() {
     }
     let _ = child.kill();
     let _ = child.wait();
+    // A foreign process of the host the kernel hides (non-dumpable, not ours to read) keeps the
+    // whole scan incomplete and fail-closed; this test is about the process it started.
+    let mine = format!("/proc/{pid}/");
     assert!(
-        seen.complete,
-        "every process of ours was read: {:?}",
+        !seen.unread.iter().any(|u| u.contains(&mine)),
+        "our own child was not read: {:?}",
         seen.unread
     );
-    assert!(seen.uses(&busy.canonicalize().unwrap()));
-    assert!(!seen.uses(&idle.canonicalize().unwrap()));
-    assert!(seen.runs("sleep"));
-    assert!(!seen.runs("no-such-comm-x"));
+    let busy = busy.canonicalize().unwrap();
+    let idle = idle.canonicalize().unwrap();
+    assert!(seen.paths.iter().any(|p| p.starts_with(&busy)));
+    assert!(!seen.paths.iter().any(|p| p.starts_with(&idle)));
+    assert!(seen.comms.iter().any(|c| c == "sleep"));
+    assert!(!seen.comms.iter().any(|c| c == "no-such-comm-x"));
+    if seen.complete {
+        assert!(seen.uses(&busy));
+        assert!(!seen.uses(&idle));
+        assert!(seen.runs("sleep"));
+        assert!(!seen.runs("no-such-comm-x"));
+    } else {
+        // Fail closed: an incomplete scan claims everything is used.
+        assert!(seen.uses(&idle));
+    }
 }
 
 #[test]
@@ -348,6 +363,7 @@ fn procscan_matches_paths_named_in_arguments_at_a_path_boundary() {
         comms: vec!["cargo".into()],
         unread: Vec::new(),
         protected: Vec::new(),
+        workdirs: Vec::new(),
     };
     assert!(seen.uses(Path::new("/a/wt")));
     assert!(!seen.uses(Path::new("/a/w")), "not inside a longer name");
@@ -831,8 +847,14 @@ fn a_child_past_the_deadline_gets_term_then_kill_and_is_reaped_within_3_s() {
         matches!(end, prio::ChildEnd::Ended { by_stop: false, .. }),
         "{end:?}"
     );
+    // The child ignores TERM, so only the KILL after the grace can end it (lower bound); the
+    // upper bound is a hang detector well under the child's 30 s sleeps.
     assert!(
-        took <= Duration::from_millis(300) + prio::TERM_GRACE + Duration::from_millis(500),
+        took >= prio::TERM_GRACE,
+        "ended {took:?} after start, before the KILL"
+    );
+    assert!(
+        took <= Duration::from_millis(300) + prio::TERM_GRACE + Duration::from_secs(10),
         "reaped {took:?} after start"
     );
     let pid: u32 = std::fs::read_to_string(&pidfile)

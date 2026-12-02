@@ -2160,6 +2160,8 @@ fn section_header_validated_target_only() {
 #[test]
 fn section_header_x_closes_and_enter_reconnects_its_place() {
     let (_d, mut app) = project();
+    // Reconnecting starts a connect (S11): over the fake backend, never ssh.
+    app.remote_ui.backend = crate::remote_connect_tests::Fake::new(true, Vec::new());
     let id = app.places.test_add("bob@devbox");
     let p = PathBuf::from("/nonexistent-s3/home/bob/p");
     let gone = PathBuf::from("/nonexistent-s3/home/bob/gone");
@@ -2199,6 +2201,13 @@ fn section_header_x_closes_and_enter_reconnects_its_place() {
     // Enter on the header reconnects; the window's own place is never the one acted on.
     app.explorer.cursor = header;
     app.handle_key(key(KeyCode::Enter));
+    // A place without a connection reconnects with a new connect (S11); each one is ended so
+    // its popup takes none of the clicks below.
+    assert!(
+        app.remote_ui.connect.is_some(),
+        "Enter on the header starts a connect"
+    );
+    crate::remote::abort(&mut app);
     // A click on the title reconnects too; one on the x closes the place.
     draw(&mut app, 80, 24);
     let a = app.explorer.area;
@@ -2212,6 +2221,7 @@ fn section_header_x_closes_and_enter_reconnects_its_place() {
             row,
             modifiers: KeyModifiers::NONE,
         });
+        crate::remote::abort(&mut app);
     }
     assert!(app.explorer.rows[header + 1].status);
     use explorer::PlaceAction::{Close, Reconnect};

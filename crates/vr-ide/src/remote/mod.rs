@@ -431,7 +431,43 @@ pub enum Phase {
     Picking,
     /// The folders are being opened on the helper (off the UI thread); once open they become
     /// a new SSH place of the window (`add_place`).
-    Opening(Receiver<Result<Vec<PathBuf>, String>>),
+    Opening(Receiver<Result<Opened, String>>),
+}
+
+/// What the helper made of a connect's folders: those it opened (their real paths), and those
+/// the server does not have (never created), each with its error text.
+pub struct Opened {
+    folders: Vec<PathBuf>,
+    missing: Vec<(PathBuf, String)>,
+}
+
+/// Reconnects SSH place `id`, which has no connection (restored from a session, or its
+/// reconnects gave up): a new connect to its target with its folders (those found missing
+/// before too), the visible login first; when it finishes the same place takes the connection
+/// (plan ssh-ws §2 Restore, D118-4). `false`: nothing started (one notice says why).
+pub(crate) fn reconnect(app: &mut App, id: crate::places::PlaceId) -> bool {
+    let Some(s) = app.places.ssh(id).filter(|s| !s.is_live()) else {
+        return false;
+    };
+    let mut folders = s.ws.paths();
+    for m in &s.missing {
+        if !folders.contains(m) {
+            folders.push(m.clone());
+        }
+    }
+    let target = s.target.clone();
+    let req = request_for(app, &target, folders);
+    start(app, req)
+}
+
+/// The SSH place on `target` that has no connection: a connect to that target fills it again
+/// instead of adding a second place (one place per target, SEC-S7).
+fn offline_place_of(app: &App, target: &str) -> Option<crate::places::PlaceId> {
+    app.places
+        .all()
+        .iter()
+        .find(|s| s.target == target && !s.is_live())
+        .map(|s| s.id())
 }
 
 /// `remote.connect` / `/remote`: the request for `target` (a recent row's `folders`, else the
@@ -664,26 +700,45 @@ fn open_folders(app: &mut App, folders: Vec<PathBuf>) {
     let (tx, rx) = mpsc::channel();
     let fs = h.fs.clone();
     std::thread::spawn(move || {
-        let opened: Result<Vec<PathBuf>, String> = folders
-            .iter()
-            .map(|f| {
-                fs.open_root(f).map_err(|e| {
-                    format!(
-                        "{}: {}",
-                        crate::ui::safe_text::sanitize(&f.to_string_lossy()),
-                        crate::ui::safe_text::sanitize(&e.to_string())
-                    )
-                })
-            })
-            .collect();
-        let _ = tx.send(opened);
+        let _ = tx.send(open_each(&fs, &folders));
     });
     h.phase = Phase::Opening(rx);
     app.dirty = true;
 }
 
-/// The opened folders go to `App::open_workspace` (its open-sessions and unsaved questions);
-/// a switch the user cancelled there ends the connect.
+/// Opens each folder on the helper (a worker's call): a folder the server does not have (not
+/// found, or not a folder) is set aside as missing and never created; any other error ends
+/// the opening with its text (made safe to show).
+fn open_each(fs: &RemoteFs, folders: &[PathBuf]) -> Result<Opened, String> {
+    use vr_proto::msg::RpcError;
+    use vr_remote::error::RemoteError;
+    let mut out = Opened {
+        folders: Vec::new(),
+        missing: Vec::new(),
+    };
+    for f in folders {
+        match fs.open_root(f) {
+            Ok(real) => out.folders.push(real),
+            Err(e) => {
+                let text = format!(
+                    "{}: {}",
+                    crate::ui::safe_text::sanitize(&f.to_string_lossy()),
+                    crate::ui::safe_text::sanitize(&e.to_string())
+                );
+                if !matches!(e, RemoteError::Rpc(RpcError::NotFound | RpcError::NotDir)) {
+                    return Err(text);
+                }
+                out.missing.push((f.clone(), text));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The opened folders become the SSH place (`add_place`). A connect that fills a place
+/// without a connection again keeps going with the folders the server has, the others shown
+/// missing (none at all: the place's tab starts in the server home); a new place needs every
+/// folder, else the connect ends with the first missing one named.
 fn poll_handover(app: &mut App) {
     let lang = app.lang();
     let Some(h) = app.remote_ui.handover.as_mut() else {
@@ -699,11 +754,25 @@ fn poll_handover(app: &mut App) {
                     Err(crate::i18n::t(lang, "rconnect.err_worker").to_string())
                 }
             };
-            match opened.map(workspace_of) {
-                Ok(Some(ws)) => add_place(app, ws.paths()),
-                Ok(None) => end_handover(app, false),
+            let target = h.target.clone();
+            let refill = offline_place_of(app, &target);
+            let opened = opened.and_then(|o| match (refill, o.missing.first()) {
+                (None, Some((_, e))) => Err(e.clone()),
+                _ => Ok(o),
+            });
+            match opened {
+                Ok(o) => {
+                    let folders = workspace_of(o.folders).map(|ws| ws.paths());
+                    let missing = o.missing.into_iter().map(|(p, _)| p).collect();
+                    match (refill, folders) {
+                        (Some(id), folders) => {
+                            add_place(app, Some(id), folders.unwrap_or_default(), missing)
+                        }
+                        (None, Some(folders)) => add_place(app, None, folders, missing),
+                        (None, None) => end_handover(app, false),
+                    }
+                }
                 Err(e) => {
-                    let target = h.target.clone();
                     let text = app.tf(
                         "rconnect.open_failed",
                         &[("target", &target), ("error", &e)],
@@ -748,8 +817,15 @@ fn end_handover(app: &mut App, cancelled: bool) {
 /// local and gains an SSH place for the target ([`App::add_ssh`]) with these folders, the
 /// hidden login tab, the link and its reconnect supervisor, and its `SSH: <target>` tab; the
 /// folders go first in the recent remote list (AC-S1, AC-R20). No question is asked: the local
-/// workspace and its tabs are untouched.
-fn add_place(app: &mut App, folders: Vec<PathBuf>) {
+/// workspace and its tabs are untouched. `refill`: the place on this target without a
+/// connection takes it instead ([`App::refill_ssh`]), with `missing` as its folders the server
+/// does not have.
+fn add_place(
+    app: &mut App,
+    refill: Option<crate::places::PlaceId>,
+    folders: Vec<PathBuf>,
+    missing: Vec<PathBuf>,
+) {
     let Some(h) = app.remote_ui.handover.take() else {
         return;
     };
@@ -765,7 +841,11 @@ fn add_place(app: &mut App, folders: Vec<PathBuf>) {
         login_tab,
         folders: folders.clone(),
     };
-    let refused = match app.add_ssh(new) {
+    let added = match refill {
+        Some(id) => app.refill_ssh(id, new, missing),
+        None => app.add_ssh(new),
+    };
+    let refused = match added {
         Ok(_) => {
             app.remote_ui.record_recent(&h.target, folders);
             return;

@@ -1,0 +1,36 @@
+ /home/user/DEV/shop                                                                                                    
+                                                          │                                                             
+  vr-ide v0.1.0                                           │ SYSTEM ───────────────────────────────────────────────────  
+  /home/user/DEV/shop                                     │ CPU 37%                                               58 s  
+  main · 1,284 files                                      │                                                             
+                                                          │                                                             
+  START ────────────────────────────────────────────────  │ ▇▁▂     ▅   ▇   ▁    ▁   ▇   ▅     ▂▁▇  ▇   ▅▇ ▂  ▂ ▇▅   ▇  
+   + AI session   ctrl+f12                                │ ███ ▃   █▃ ▄█▃  █    █  ▃█▄ ▃█   ▃ ███  █   ██ █▃▃█ ██   █  
+  ctrl+p  Go to file                                      │ ███ █▄▃███████▆██▄  ▄██▆███████▃▄█ ███▆ █ █ ██▃████▃██ █ █  
+  f1      Command palette                                 │ ███▅██████████████▅▅██████████████▅████▅█▆█▅██████████▅█▆█  
+  ctrl+e  Explorer                                        │                                                             
+  ctrl+o  Open file                                       │ C0 ████████░░░░░░░░░░░░  42%  C1 ████░░░░░░░░░░░░░░░░  18%  
+  ctrl+`  Terminal                                        │ C2 █████████████░░░░░░░  63%  C3 ██░░░░░░░░░░░░░░░░░░   9%  
+  f12     AI panel                                        │ C4 ██████████████████░░  88%  C5 ██████░░░░░░░░░░░░░░  31%  
+  ctrl+q  Quit                                            │ C6 ████░░░░░░░░░░░░░░░░  22%  C7 ███████░░░░░░░░░░░░░  37%  
+                                                          │                                                             
+  RECENT ───────────────────────────────────────────────  │ RAM ██████████████████████░░░░░░░░░░░░░░ 9.4/15.5 GiB  61%  
+  src/main.rs                                             │ SWP █████░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░  0.3/2.0 GiB  15%  
+  src/app.rs                                              │ DSK █████████░░░░░░░░░░░░░░░░░░░░░░░░ 120.0/465.8 GiB  26%  
+  Cargo.toml                                              │                                             345.8 GiB free  
+  README.md                                               │                                                             
+  src/ui/editor_view.rs                                   │ LOAD 1.42 1.18 0.97                               UP 3d 4h  
+                                                          │                                                             
+  LỊCH · Tháng 11 năm 2026 ─ nhỏ: âm lịch ● mùng 1 ○ rằm  │ VR-IDE ───────────────────────────────────────────────────  
+     CN     T2     T3     T4     T5     T6     T7         │ CPU ▃▅▃▂▂▃▅▃▃▄▅▄▃▄▅▃▃▃▄▂▅▅▅▃▂▅▂▃▂▅▅▃▅▄▄▅▃▅▅▂▃▂▅▂▃▅▅▅  1.2%  
+     1 23   2 24   3 25   4 26   5 27   6 28   7 29       │ RSS                                    48 MiB  0.3% of RAM  
+     8 30   9 1●  10 2   11 3   12 4   13 5   14 6                                                                      
+    15 7   16 8   17 9   18 10  19 11  20 12  21 13         ACCOUNTS ─────────────────────────────────────────────── 4  
+    22 14  23 15○ 24 16  25 17  26 18  27 19  28 20         ▶ claude          5h 63% →15:00   7d 41% →Dec 3 15:00       
+    29 21  30 22                                            · claude@work     limited until 17:20                       
+  Ngày Bính Ngọ · Tháng Kỷ Hợi · Năm Bính Ngọ               · codex           signed in · usage not reported            
+  Tiết Tiểu tuyết · Hoàng Đạo Thanh Long · Xung tuổi Tý     · codex@team      login needed                              
+  Giờ tốt  Tý Sửu Mão Ngọ Thân Dậu                                                                                      
+  Nên  cúng tế, tu sửa nhỏ                                                                                              
+  Kiêng  leo cao, đi thuyền, đi xa, việc mạo hiểm                                                                       
+ /home/user/DEV/shop                                                                                                    

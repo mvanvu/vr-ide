@@ -560,6 +560,47 @@ fn place_remote_window_refuses_the_team_board() {
     );
 }
 
+/// M8 (AC-M14, SEC-M10): the Monitor view reads and the switch writes the local monitor store, so
+/// a remote window refuses both commands with the one notice, opens no view and touches no state
+/// folder; the direct entry points return first too.
+#[test]
+fn team_monitor_remote_window_refuses_view_and_toggle() {
+    for id in ["team.monitor", "team.monitor_toggle"] {
+        let dir = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let (mut app, _server) = remote_app(dir.path());
+        app.ai.mon_watch.set_state(state.path().to_path_buf());
+        assert!(app.run_command(id, CmdArgs::None));
+        assert!(!app.ran.iter().any(|n| n == id), "{id}");
+        assert!(app.ai.monitor.is_none(), "{id}");
+        assert_eq!(
+            notices(&app).matches(&refused("The team monitor")).count(),
+            1,
+            "{id}: {}",
+            notices(&app)
+        );
+        // The direct callers (restore, a stale view) return first as well.
+        crate::ai::monitor_tab::show(&mut app);
+        crate::ai::monitor_tab::toggle(&mut app);
+        assert!(app.ai.monitor.is_none(), "{id}");
+        assert!(
+            std::fs::read_dir(state.path()).unwrap().next().is_none(),
+            "{id}: the state folder was touched"
+        );
+    }
+    // A view left over from before the window turned remote closes at the next tick.
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, _server) = remote_app(dir.path());
+    app.ai.monitor = Some(crate::ai::monitor_tab::MonitorTab::new(
+        dir.path().to_path_buf(),
+    ));
+    assert!(crate::ai::monitor_tab::poll(
+        &mut app,
+        std::time::Instant::now()
+    ));
+    assert!(app.ai.monitor.is_none());
+}
+
 /// P2-17 (SEC-O13): `team.import_board` writes the local board store and `team.answer` reaches
 /// the local orchestrator's questions: a remote window refuses each with the one notice, and its
 /// key does the same.
