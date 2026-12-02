@@ -179,7 +179,8 @@ fn ssh_lines(app: &App) -> Vec<String> {
 /// AC-S7: after the forget the section is gone, the session file has no entry, neither recent
 /// list (in memory or on disk) offers the target however it was written, its recovery copy is
 /// gone and its helper was removed; the other target's entries, its place, LOCAL's recovery
-/// copy and another server's copy stay.
+/// copy and another server's copy stay. alice@h's entry names its server (another one), so
+/// bob@h's copies are told apart from its.
 #[test]
 fn forget_removes_every_vr_ide_record_of_the_target() {
     let mut w = Tied(world(true, vec![Script::Ok]));
@@ -187,7 +188,8 @@ fn forget_removes_every_vr_ide_record_of_the_target() {
     write_session(
         sess.path(),
         "[[ssh]]\ntarget = \"bob@h\"\nfolders = [\"/home/bob/proj\"]\n\
-         [[ssh]]\ntarget = \"alice@h\"\nfolders = [\"/home/alice/web\"]\n",
+         [[ssh]]\ntarget = \"alice@h\"\nfolders = [\"/home/alice/web\"]\n\
+         host = \"web\"\ninstall_id = \"fedcba9876543210fedcba9876543210\"\n",
     );
     let started = crate::session::start(sess.path());
     crate::session::restore(&mut w.app, started.restore);
@@ -592,6 +594,113 @@ fn forget_keeps_the_helper_a_place_on_the_same_server_uses() {
         &[("target", &"bob@h"), ("other", &"alice@h")],
     );
     assert!(notices(&w.app).contains(&said), "{}", notices(&w.app));
+}
+
+/// P5-S S-1 (data loss): alice@h, restored from an entry that does not name its server, may be
+/// on bob@h's server, so bob@h's recovery copies cannot be told apart from hers. The question
+/// lists none and says why; whether alice@h stays unknown or connects (to the same server)
+/// while the question is open, Forget deletes no copy, and a notice says why when she is
+/// still unknown.
+#[test]
+fn forget_keeps_copies_a_place_with_an_unknown_server_may_use() {
+    for connects in [false, true] {
+        let mut w = Tied(world(true, vec![Script::Ok, Script::Ok]));
+        let sess = tempfile::tempdir().unwrap();
+        write_session(
+            sess.path(),
+            "[[ssh]]\ntarget = \"bob@h\"\nfolders = [\"/home/bob/proj\"]\n\
+             [[ssh]]\ntarget = \"alice@h\"\nfolders = [\"/home/alice/web\"]\n",
+        );
+        let started = crate::session::start(sess.path());
+        crate::session::restore(&mut w.app, started.restore);
+        let ids: Vec<PlaceId> = w.app.places.all().iter().map(|s| s.id()).collect();
+        let [bob, alice] = ids[..] else {
+            panic!("two restored places: {ids:?}");
+        };
+        lifecycle::reconnect_place(&mut w.app, bob);
+        run_until(&mut w.app, "bob@h live", |a| {
+            a.places.ssh(bob).is_some_and(|s| s.is_live())
+        });
+        let rec = sess.path().join("recovery");
+        fs::create_dir_all(&rec).unwrap();
+        w.app.recovery_dir = Some(rec.clone());
+        let copy = copy_of(&w.app, bob, &rec, "main.rs");
+        activate(&mut w.app, bob);
+        w.app.run_command("remote.forget", CmdArgs::None);
+        let (_, message, _, _) = confirm(&w.app);
+        let name = copy.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(
+            !message.contains(&name),
+            "{connects}: not listed: {message}"
+        );
+        let why = w.app.tf(
+            "rforget.ask_unmatched_other",
+            &[("target", &"bob@h"), ("other", &"alice@h")],
+        );
+        assert!(message.contains(&why), "{connects}: {message}");
+        let question = w.app.dialog.take().expect("the question");
+        if connects {
+            lifecycle::reconnect_place(&mut w.app, alice);
+            run_until(&mut w.app, "alice@h live", |a| {
+                a.places.ssh(alice).is_some_and(|s| s.is_live())
+            });
+        }
+        crate::commands::dialog::answer(&mut w.app, question, Outcome::Chosen(0));
+        settle_forget(&mut w.app);
+        assert!(w.app.places.ssh(bob).is_none(), "{connects}: forgotten");
+        assert!(w.app.places.ssh(alice).is_some(), "{connects}");
+        assert!(copy.exists(), "{connects}: the copy alice@h may need stays");
+        let kept = w.app.tf(
+            "rforget.recovery_kept",
+            &[("target", &"bob@h"), ("other", &"alice@h")],
+        );
+        let shared = w.app.tf(
+            "rforget.helper_shared",
+            &[("target", &"bob@h"), ("other", &"alice@h")],
+        );
+        let all = notices(&w.app);
+        if connects {
+            assert!(all.contains(&shared), "{all}");
+        } else {
+            assert!(all.contains(&kept), "{all}");
+        }
+    }
+}
+
+/// P5-S S-1, CWE-367: the copies the question listed are checked again when they are deleted.
+/// alice@h connects to bob@h's server while the question is open, so the listed copy is hers
+/// too by then: it stays, and a notice says why instead of "deleted".
+#[test]
+fn forget_rechecks_at_deletion_who_may_use_the_listed_copies() {
+    let mut w = Tied(world(true, vec![Script::Ok, Script::Ok]));
+    let rec = w.fake.state.path().join("recovery");
+    fs::create_dir_all(&rec).unwrap();
+    w.app.recovery_dir = Some(rec.clone());
+    let bob = connect_place(&mut w, "bob@h");
+    let copy = copy_of(&w.app, bob, &rec, "main.rs");
+    activate(&mut w.app, bob);
+    w.app.run_command("remote.forget", CmdArgs::None);
+    let (_, message, _, _) = confirm(&w.app);
+    let name = copy.file_name().unwrap().to_string_lossy().into_owned();
+    assert!(message.contains(&name), "listed at the question: {message}");
+    let question = w.app.dialog.take().expect("the question");
+    let alice = connect_place(&mut w, "alice@h");
+    crate::commands::dialog::answer(&mut w.app, question, Outcome::Chosen(0));
+    settle_forget(&mut w.app);
+    assert!(w.app.places.ssh(bob).is_none());
+    assert!(w.app.places.ssh(alice).is_some_and(|s| s.is_live()));
+    assert!(
+        copy.exists(),
+        "alice@h is on the same server now: the copy stays"
+    );
+    let all = notices(&w.app);
+    let kept = w.app.tf(
+        "rforget.recovery_kept",
+        &[("target", &"bob@h"), ("other", &"alice@h")],
+    );
+    let a: [(&str, &dyn std::fmt::Display); 2] = [("target", &"bob@h"), ("n", &1)];
+    let deleted = w.app.tf("rforget.recovery_done_one", &a);
+    assert!(all.contains(&kept) && !all.contains(&deleted), "{all}");
 }
 
 /// A place without a connection (restored from the session) is forgotten all the same; its
