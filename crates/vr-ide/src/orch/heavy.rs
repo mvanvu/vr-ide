@@ -1199,12 +1199,11 @@ mod tests {
         let h = heavy(root, cfg(root, 1));
         let mut unrelated = Command::new("sleep").arg("30").spawn().unwrap();
         // The forked sleeper ignores SIGTERM (inherited), so the group SIGKILL must reach it.
+        let script =
+            vr_core::testutil::tie_to_test("trap '' TERM; @TEST_WAIT_MAX@ & echo $!; wait");
         let id = h
             .run(
-                cmd(
-                    root,
-                    &["sh", "-c", "trap '' TERM; sleep 300 & echo $!; wait"],
-                ),
+                cmd(root, &["sh", "-c", &script]),
                 WallLimit::After(Duration::from_millis(300)),
             )
             .unwrap();

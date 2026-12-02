@@ -425,6 +425,7 @@ pub(crate) mod tests {
     use super::*;
     use std::io::{BufRead, BufReader};
     use std::process::Stdio;
+    use vr_core::testutil::tie_to_test;
 
     /// (state, start time) of `pid` from /proc; None when it no longer exists.
     pub(crate) fn proc_stat(pid: u32) -> Option<(char, u64)> {
@@ -500,7 +501,7 @@ pub(crate) mod tests {
         // The sleeper inherits the ignored SIGTERM, so only the SIGKILL to the group stops it.
         let mut sup = dog
             .spawn(
-                &mut sh("trap '' TERM; sleep 300 & echo $!; wait"),
+                &mut sh(&tie_to_test("trap '' TERM; @TEST_WAIT_MAX@ & echo $!; wait")),
                 opts(None, 100),
             )
             .unwrap();
@@ -578,7 +579,7 @@ pub(crate) mod tests {
         let dog = Watchdog::new();
         let mut a = dog
             .spawn(
-                &mut sh("trap '' TERM; sleep 300 & echo $!; wait"),
+                &mut sh(&tie_to_test("trap '' TERM; @TEST_WAIT_MAX@ & echo $!; wait")),
                 opts(None, 100),
             )
             .unwrap();
@@ -616,7 +617,10 @@ pub(crate) mod tests {
     fn dropping_an_unwaited_child_kills_its_group() {
         let dog = Watchdog::new();
         let mut sup = dog
-            .spawn(&mut sh("sleep 300 & echo $!; wait"), opts(None, 100))
+            .spawn(
+                &mut sh(&tie_to_test("@TEST_WAIT_MAX@ & echo $!; wait")),
+                opts(None, 100),
+            )
             .unwrap();
         let sleeper: u32 = first_line(&mut sup).parse().unwrap();
         let (_, start) = proc_stat(sleeper).unwrap();

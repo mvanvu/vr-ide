@@ -32,3 +32,5 @@ tracing.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+# Fakes tied to the test process (`testutil::tie_to_test`).
+vr-core = { workspace = true, features = ["test-util"] }

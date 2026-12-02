@@ -302,6 +302,7 @@ pub(crate) mod tests {
     use crate::orch::watchdog::{SpawnOpts, Watchdog};
     use std::os::fd::{BorrowedFd, FromRawFd, OwnedFd};
     use std::process::Stdio;
+    use vr_core::testutil::tie_to_test;
 
     /// Test builds: run the test binary with only [`shim_entry`] selected. libtest prints its
     /// header on stdout before the entry runs, so the command's real stdout and stderr travel
@@ -534,7 +535,8 @@ pub(crate) mod tests {
     #[test]
     fn a_run_that_exits_normally_leaves_no_background_process() {
         // Review P2-0 F1: a `cmd &` left behind used to keep running unsupervised.
-        let (_dog, mut sup) = spawn(&["sh", "-c", "sleep 300 & echo $!; exit 0"], None, 200);
+        let script = tie_to_test("@TEST_WAIT_MAX@ & echo $!; exit 0");
+        let (_dog, mut sup) = spawn(&["sh", "-c", &script], None, 200);
         let sleeper: u32 = first_line(&mut sup).parse().unwrap();
         let (_, start) = proc_stat(sleeper).unwrap();
         let exit = sup.wait().unwrap();
@@ -555,11 +557,8 @@ pub(crate) mod tests {
 
     #[test]
     fn the_wall_limit_kills_grandchildren_that_ignore_sigterm() {
-        let (_dog, mut sup) = spawn(
-            &["sh", "-c", "trap '' TERM; sleep 300 & echo $!; wait"],
-            Some(200),
-            200,
-        );
+        let script = tie_to_test("trap '' TERM; @TEST_WAIT_MAX@ & echo $!; wait");
+        let (_dog, mut sup) = spawn(&["sh", "-c", &script], Some(200), 200);
         let sleeper: u32 = first_line(&mut sup).parse().unwrap();
         let (_, start) = proc_stat(sleeper).unwrap();
         let exit = sup.wait().unwrap();
@@ -577,6 +576,7 @@ pub(crate) mod tests {
     }
 
     const HELPER_ENV: &str = "VR_IDE_P2_0_SHIM_HELPER_PARENT";
+    const HELPER_TEST_PID_ENV: &str = "VR_IDE_P2_0_SHIM_HELPER_TEST_PID";
 
     /// Run only as the helper parent of `a_sigkilled_parent_leaves_no_grandchild`: starts a
     /// command below the shim whose forked sleeper writes its pid, then waits to be SIGKILLed
@@ -589,9 +589,18 @@ pub(crate) mod tests {
         };
         let dir = std::path::PathBuf::from(dir);
         let dog = Watchdog::new();
-        let script = format!(
-            "sleep 300 & echo $! > '{}/gc.tmp'; mv '{0}/gc.tmp' '{0}/gc'; wait",
-            dir.display()
+        // The sleeper waits for the outer test, not for this process: only the shim's kill can
+        // end it while the outer test watches, and it never outlives the outer test.
+        let outer: u32 = std::env::var(HELPER_TEST_PID_ENV)
+            .ok()
+            .and_then(|p| p.parse().ok())
+            .expect("the outer test's pid");
+        let script = vr_core::testutil::tie_to_pid(
+            &format!(
+                "@TEST_WAIT_MAX@ & echo $! > '{}/gc.tmp'; mv '{0}/gc.tmp' '{0}/gc'; wait",
+                dir.display()
+            ),
+            outer,
         );
         let mut cmd = Watchdog::command(&os(&["sh", "-c", &script]), None, Duration::from_secs(30));
         cmd.stdin(Stdio::null());
@@ -612,6 +621,7 @@ pub(crate) mod tests {
                 "--test-threads=1",
             ])
             .env(HELPER_ENV, dir.path())
+            .env(HELPER_TEST_PID_ENV, std::process::id().to_string())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())

@@ -106,7 +106,8 @@ fn notices(app: &App) -> String {
 }
 
 fn settle(app: &mut App, what: &str, done: impl Fn(&App) -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    // Only bounds a run that never settles: a loaded machine may need far more than usual.
+    let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         app.tick(Instant::now());
         // A workspace job's late answer, applied as the event loop does.
@@ -954,11 +955,12 @@ fn remote_lifecycle_retry_after_the_tries_ran_out_runs_one_more_cycle() {
         Box::new(Hold { free: 99 }),
     );
     fx.handle.kill();
-    settle(
-        &mut app,
-        "gave up",
-        state_is(LinkState::Failed(FailReason::GaveUp)),
-    );
+    // The supervisor's state flips before its event reaches the window, so the notice is waited
+    // for as well.
+    settle(&mut app, "gave up", |a| {
+        state_is(LinkState::Failed(FailReason::GaveUp))(a)
+            && notices(a).contains("could not reconnect after 10 tries")
+    });
     assert_eq!(launches.load(std::sync::atomic::Ordering::SeqCst), 10);
     assert!(
         notices(&app).contains(

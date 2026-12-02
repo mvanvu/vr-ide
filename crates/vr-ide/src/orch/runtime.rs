@@ -2223,7 +2223,8 @@ mod tests {
 
     /// Replays a recorded stream: on account `a` the usage limit (and then ignores SIGTERM, so
     /// the switch is under way for the stop grace), elsewhere the normal run; logs its account,
-    /// argv and first input line per process.
+    /// argv and first input line per process. Its endless loop ends with the test process
+    /// (`tie_to_test`).
     const FAKE_LIMITED_WORKER: &str = r#"#!/bin/sh
 [ "$1" = --probe ] && exit 0
 d="$FAKE_DIR"
@@ -2235,7 +2236,7 @@ mv "$d/run.$$.tmp" "$d/run.$$"
 if [ "$acct" = a ]; then
   trap '' TERM
   cat "$FAKE_STREAMS/usage_limit.jsonl"
-  while :; do sleep 0.1; done
+  while @TEST_ALIVE@; do sleep 0.1; done
 fi
 cat "$FAKE_STREAMS/normal.jsonl"
 while IFS= read -r l; do :; done
@@ -2337,7 +2338,8 @@ while IFS= read -r l; do :; done
         fs::create_dir_all(&fake).unwrap();
         let bin = root.join("bin");
         fs::create_dir_all(&bin).unwrap();
-        let claude = crate::ai_tests::script(&bin, "claude", FAKE_LIMITED_WORKER);
+        let fake_worker = vr_core::testutil::tie_to_test(FAKE_LIMITED_WORKER);
+        let claude = crate::ai_tests::script(&bin, "claude", &fake_worker);
         let streams = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/orch/testdata/streams");
         env.set_workers(WorkerEnv {
             repo: repo.clone(),
@@ -2550,7 +2552,10 @@ while IFS= read -r l; do :; done
         let e = env();
         let o = owner(&e, Instant::now());
         let dog = Arc::clone(o.watchdog());
-        let argv: Vec<OsString> = ["sh", "-c", "trap '' TERM; sleep 300 & echo $!; wait"]
+        // The sleeper ignores SIGTERM; it ends with this test process if the test fails first.
+        let script =
+            vr_core::testutil::tie_to_test("trap '' TERM; @TEST_WAIT_MAX@ & echo $!; wait");
+        let argv: Vec<OsString> = ["sh", "-c", script.as_str()]
             .iter()
             .map(OsString::from)
             .collect();

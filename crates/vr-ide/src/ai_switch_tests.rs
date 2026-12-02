@@ -72,7 +72,7 @@ while read cmd; do
     busy) printf "  \342\216\277  You've hit your 5-hour limit \302\267 resets 9:30pm (Asia/Ho_Chi_Minh)\n"
       printf "     /upgrade to increase your usage limit.\n\n"; rule; printf " What do you want to do?\n\n"
       printf " \342\235\257 1. Stop and wait for limit to reset\n   2. Upgrade your plan\n\n Enter to confirm\n"
-      ( n=0; while :; do n=$((n+1)); printf '\r \342\234\273 2 background tasks %s' "$n"; sleep 0.1; done ) & ;;
+      ( n=0; while kill -0 $$ 2>/dev/null; do n=$((n+1)); printf '\r \342\234\273 2 background tasks %s' "$n"; sleep 0.1; done ) & ;;
     bare) printf "  \342\216\277  You've hit your 5-hour limit\n"; rule; printf '\342\235\257 \n'; rule;;
     esc) printf "  \342\216\277  You've hit your 5-hour limit\n     /upgrade to increase your usage limit.\n\n"; rule
       printf " What do you want to do?\n\n \342\235\257 1. Stop and wait for limit to reset\n   2. Upgrade your plan\n\n Enter to confirm\n"
