@@ -438,6 +438,11 @@ unsaved = "{n} tệp chưa lưu: {files}. Không lưu sẽ giữ một bản sao
 save_all = "Lưu tất cả"
 kept = "đã giữ thay đổi chưa lưu trong thư mục khôi phục: {files}"
 replace_running = "Thoát: đang thay thế; Esc trong ô tìm kiếm để hủy"
+cleanup_running = "Dọn ổ đĩa đang xoá tệp; thoát sẽ dừng nó và chờ kết quả."
+cleanup_stopping = "đang dừng Dọn ổ đĩa (chờ tối đa {secs} giây)…"
+cleanup_stopped = "Thoát đã dừng Dọn ổ đĩa. {summary}"
+cleanup_no_result = "Lượt dọn dẹp kết thúc mà không có kết quả."
+cleanup_unfinished = "Dọn ổ đĩa không dừng trong {secs} giây; lượt chạy sau sẽ xoá nốt những gì nó đã chuyển sang chỗ khác. Nhật ký: {dir}"
 
 [nav]
 no_file = "Đi tới dòng: chưa mở tệp nào"
@@ -1249,6 +1254,7 @@ cannot_start = "Không khởi động lại được: không chạy được {pa
 write_failed = "Không khởi động lại được: không ghi được {file} ({error}); vr-ide vẫn chạy tiếp"
 no_state = "Không khởi động lại được: vr-ide không có thư mục trạng thái; vr-ide vẫn chạy tiếp"
 replace_running = "Không khởi động lại được khi việc thay thế trong dự án đang ghi tệp"
+cleanup_running = "Không khởi động lại được khi Dọn ổ đĩa đang xoá tệp; nhấn s trong khung của nó để dừng trước"
 
 # P4-2c (D118-6): an account's own ai-dev-team install (own section; keep other tasks' keys out).
 [ai]

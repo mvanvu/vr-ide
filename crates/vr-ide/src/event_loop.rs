@@ -125,7 +125,8 @@ pub fn finish(result: anyhow::Result<()>, app: &App, dir: &std::path::Path) -> a
 }
 
 /// The exit sequence after [`run`]: `restore_terminal`, [`finish`] (recovery), then the
-/// project replace's bounded wait (`wait`), then the exit messages on stderr.
+/// project replace's bounded wait (`wait`) and a Disk Cleanup run's
+/// ([`crate::commands::cleanup::EXIT_WAIT`]), then the exit messages on stderr.
 pub fn exit(
     result: anyhow::Result<()>,
     app: &mut App,
@@ -153,6 +154,9 @@ pub fn exit_with(
     crate::recovery::GLOBAL.set_tui_active(false);
     let result = finish(result, app, dir);
     after_recovery();
+    // A Disk Cleanup run starts stopping now (its child gets TERM) and is waited for below,
+    // while the terminals end meanwhile.
+    crate::commands::cleanup::stop(app);
     // A file opened just before quitting is still queued for the recent-files list.
     app.close_recent_files(Duration::from_millis(500));
     // Before the terminals go: their shells name the folders the session keeps.
@@ -177,6 +181,16 @@ pub fn exit_with(
         ));
     }
     crate::commands::search::shutdown_within(app, wait);
+    // The run writes each item's result and "run ends" to its log before vr-ide exits.
+    let cleanup_wait = crate::commands::cleanup::EXIT_WAIT;
+    if crate::commands::cleanup::running(app) {
+        let text = app.tf(
+            "quit.cleanup_stopping",
+            &[("secs", &cleanup_wait.as_secs())],
+        );
+        note(format_args!("{text}"));
+    }
+    crate::commands::cleanup::shutdown_within(app, cleanup_wait);
     for m in &app.exit_messages {
         note(format_args!("{m}"));
     }

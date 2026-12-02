@@ -837,6 +837,108 @@ fn cleanup_view_stop_ends_the_run_and_starts_nothing_more() {
     assert!(r.app.cleanup_ui.view.is_none());
 }
 
+/// A confirmed run whose first item holds until Stop, started and running.
+fn held_run() -> Rig {
+    let docker = docker_fake();
+    docker.hold.store(true, Ordering::SeqCst);
+    let mut r = rig_with(docker, projects_fake(), tools_fake());
+    listed(&mut r.app);
+    key(&mut r.app, KeyCode::Enter);
+    answer(&mut r.app, Answer::Chosen(0));
+    assert!(settle(&mut r.app, |_| docker
+        .started
+        .load(Ordering::SeqCst)));
+    assert_eq!(phase(&r.app), Some(Phase::Running));
+    r
+}
+
+/// ctrl+q opens the one Quit question (D199); it must name the running cleanup.
+fn quit_question_names_the_run(app: &mut App) {
+    app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL));
+    let running = app.t("quit.cleanup_running").to_string();
+    let d = app.dialog.as_ref().expect("the quit question");
+    assert!(
+        matches!(d.action, DialogAction::QuitTerminals),
+        "{:?}",
+        d.action
+    );
+    let DialogWidget::Confirm(w) = &d.widget else {
+        panic!("not a confirm dialog");
+    };
+    assert!(w.message.contains(&running), "{}", w.message);
+}
+
+/// C-1 (D199, DC6 "a running removal is never left behind unseen"): ctrl+q during a confirmed
+/// run asks the one Quit question, which names the run, also while an SSH place hides the
+/// view; Cancel leaves the run going. After Quit anyway the exit sequence stops the run and
+/// waits for it: the log holds every item's Stopped result and "run ends", and the exit
+/// messages say what the run did.
+#[test]
+fn cleanup_view_quit_during_a_run_names_it_once_and_stops_it_with_its_log() {
+    let mut r = held_run();
+    quit_question_names_the_run(&mut r.app);
+    answer(&mut r.app, Answer::Chosen(1));
+    assert!(!r.app.quit);
+    assert!(r.app.dialog.is_none());
+    assert_eq!(phase(&r.app), Some(Phase::Running), "Cancel stops nothing");
+
+    // An SSH place hides the view: the question still names the run.
+    let ssh = r.app.places.test_add("bob@devbox");
+    r.app.places.last = ssh;
+    assert!(!shown(&r.app));
+    quit_question_names_the_run(&mut r.app);
+    answer(&mut r.app, Answer::Chosen(0));
+    assert!(r.app.quit, "Quit anyway quits");
+    assert!(r.app.dialog.is_none(), "one question, never a second");
+    assert_eq!(phase(&r.app), Some(Phase::Running));
+
+    r.app.places.last = vr_core::place::PlaceId::LOCAL;
+    let recovery = r.state.path().join("recovery");
+    let t0 = Instant::now();
+    let res = crate::event_loop::exit(Ok(()), &mut r.app, &recovery, &mut || {}, Duration::ZERO);
+    assert!(res.is_ok());
+    assert!(
+        t0.elapsed() < EXIT_WAIT,
+        "the stopped run was joined in time"
+    );
+    assert!(
+        r.projects.cleaned().is_empty(),
+        "nothing started after Stop"
+    );
+    let log = log_text(r.state.path());
+    for line in [
+        "view: result 1/2: Stopped",
+        "view: result 2/2: Stopped",
+        "view: run ends",
+    ] {
+        assert!(log.contains(line), "{line:?} in {log}");
+    }
+    let said = r.app.tf("quit.cleanup_stopped", &[("summary", &"")]);
+    assert!(
+        r.app
+            .exit_messages
+            .iter()
+            .any(|m| m.starts_with(said.trim_end()) && m.len() > said.trim_end().len()),
+        "{:?}",
+        r.app.exit_messages
+    );
+}
+
+/// C-1 (D116): a reload asks nothing, so during a confirmed run it is refused with a warning
+/// and the run goes on.
+#[test]
+fn cleanup_view_reload_during_a_run_is_refused_and_the_run_goes_on() {
+    let mut r = held_run();
+    r.app.run_command("ide.reload", CmdArgs::None);
+    assert!(!r.app.quit);
+    assert!(r.app.reload.is_none());
+    let want = r.app.t("reload.cleanup_running").to_string();
+    assert!(notices(&r.app).contains(&want), "{:?}", notices(&r.app));
+    assert_eq!(phase(&r.app), Some(Phase::Running));
+    stop(&mut r.app);
+    assert!(settle(&mut r.app, |a| phase(a) == Some(Phase::Done)));
+}
+
 /// SEC-C5: another pass holds the run lock: the scan says so and runs nothing; a run started
 /// while it is held removes nothing and warns once.
 #[test]

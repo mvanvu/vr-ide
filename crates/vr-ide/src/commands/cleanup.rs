@@ -196,7 +196,8 @@ pub struct View {
 
 impl Drop for View {
     fn drop(&mut self) {
-        // A pass ends at its next batch; a running child gets TERM. Nobody waits for it.
+        // A pass ends at its next batch; a running child gets TERM. Only quitting waits for a
+        // run ([`shutdown_within`]); a scan reads only, nobody waits for it.
         if let Some(w) = &self.worker {
             w.stop.store(true, Ordering::Relaxed);
         }
@@ -708,6 +709,79 @@ pub fn stop(app: &mut App) {
     if let Some(v) = &app.cleanup_ui.view {
         v.stop();
     }
+}
+
+/// A confirmed run is removing files, whether the view shows or is hidden behind an active
+/// SSH place. The one Quit question names it (D199); a reload is refused meanwhile.
+pub fn running(app: &App) -> bool {
+    app.cleanup_ui
+        .view
+        .as_ref()
+        .is_some_and(|v| v.phase == Phase::Running)
+}
+
+/// How long quitting waits for a stopped run: the running child's TERM grace, then time for
+/// the run to write each item's result and its last log line.
+pub const EXIT_WAIT: Duration = Duration::from_secs(prio::TERM_GRACE.as_secs() + 2);
+
+/// Quitting during a confirmed run: Stop, then wait up to `bound` for the worker so the
+/// running child gets TERM and the log holds every item's result and "run ends" (a running
+/// removal is never left behind unseen). What the run did goes to `exit_messages`; a worker
+/// that has not ended by then is named there with the cleanup folder. A scan only reads and
+/// is left to the view's Drop.
+pub fn shutdown_within(app: &mut App, bound: Duration) {
+    if !running(app) {
+        return;
+    }
+    let lang = app.lang();
+    let Some(view) = app.cleanup_ui.view.as_mut() else {
+        return;
+    };
+    view.stop();
+    let Some(mut worker) = view.worker.take() else {
+        return;
+    };
+    let end = std::time::Instant::now() + bound;
+    let ended = loop {
+        if worker.handle.as_ref().is_none_or(|h| h.is_finished()) {
+            break true;
+        }
+        if std::time::Instant::now() >= end {
+            break false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    if !ended {
+        let dir = view
+            .seams
+            .state
+            .as_ref()
+            .map(|s| s.join(engine::DIR).display().to_string())
+            .unwrap_or_default();
+        // Kept so the view's Drop still finds the stop flag of a worker that goes on.
+        view.worker = Some(worker);
+        app.exit_messages.push(i18n::tf(
+            lang,
+            "quit.cleanup_unfinished",
+            &[("secs", &bound.as_secs()), ("dir", &dir)],
+        ));
+        return;
+    }
+    if let Some(h) = worker.handle.take() {
+        let _ = h.join();
+    }
+    let mut said = None;
+    for m in worker.rx.try_iter() {
+        if let Some((_, text)) = apply_to(view, lang, m) {
+            said = Some(text);
+        }
+    }
+    let summary = said.unwrap_or_else(|| i18n::t(lang, "quit.cleanup_no_result").to_string());
+    app.exit_messages.push(i18n::tf(
+        lang,
+        "quit.cleanup_stopped",
+        &[("summary", &summary)],
+    ));
 }
 
 // ---- the UI thread's poll ---------------------------------------------------------------------
