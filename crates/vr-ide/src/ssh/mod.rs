@@ -143,6 +143,16 @@ impl Target {
     pub fn is_alias(&self) -> bool {
         self.user.is_none() && self.port.is_none() && !self.v6
     }
+
+    /// Whether `self` and `other` name the same ssh destination however they were written
+    /// (`ssh://bob@H` and `bob@h`, `h:22` and `h`): the same user, the host without regard to
+    /// case, the same port (none is 22). Forget SSH target removes every record of it.
+    pub fn same_place(&self, other: &Target) -> bool {
+        self.user == other.user
+            && self.v6 == other.v6
+            && self.host.eq_ignore_ascii_case(&other.host)
+            && self.port.unwrap_or(22) == other.port.unwrap_or(22)
+    }
 }
 
 impl std::fmt::Display for Target {

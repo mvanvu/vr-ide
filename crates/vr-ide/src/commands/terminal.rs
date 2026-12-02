@@ -105,7 +105,8 @@ const FALLBACK_SHELL: &str = "/bin/sh";
 pub enum TermRole {
     /// A terminal like any other: closing it ends only its program.
     Plain,
-    /// The `SSH: <host>` tab of SSH place `id`: closing it closes that place (S10b).
+    /// The `SSH: <host>` tab of SSH place `id`: closing it closes that place
+    /// ([`crate::remote::lifecycle::close_place_asking`]).
     SshMain(PlaceId),
 }
 
@@ -139,6 +140,12 @@ pub struct TermTab {
     /// The visible ssh login of an SSH workspace connect (R28), titled with this label (built
     /// from the validated target only); the connect finds its tab by it.
     pub connect_login: Option<String>,
+    /// The SSH place whose link this login was opened again for (a reconnect that needs a new
+    /// login, AC-R13); `None` for the login of a connect and for every other tab.
+    pub(crate) login_of: Option<PlaceId>,
+    /// The fixed `SSH: <target>` label of an SSH workspace's own tab (built from the validated
+    /// target only, SEC-S8): the server's title never replaces it.
+    main_label: Option<String>,
 }
 
 impl TermTab {
@@ -158,6 +165,8 @@ impl TermTab {
             place: PlaceId::LOCAL,
             role: TermRole::Plain,
             connect_login: None,
+            main_label: None,
+            login_of: None,
         }
     }
 
@@ -309,7 +318,7 @@ impl TermTab {
     /// never from what the remote side sends, SEC-S12); else the program's title (OSC 0/2)
     /// with control and direction-changing characters made visible, else the shell's name.
     pub fn title(&self) -> String {
-        if let Some(label) = &self.connect_login {
+        if let Some(label) = self.connect_login.as_ref().or(self.main_label.as_ref()) {
             return label.clone();
         }
         if let Some(session) = &self.ssh {
@@ -371,6 +380,8 @@ impl TermTab {
             place: PlaceId::LOCAL,
             role: TermRole::Plain,
             connect_login: None,
+            main_label: None,
+            login_of: None,
         }
     }
 
@@ -618,10 +629,6 @@ fn close_cmd(app: &mut App, _: CmdArgs) -> CmdResult {
 /// exists; the active root when none does (the start then fails with a notice). One stat per
 /// click. Without a folder: the home folder (AC-3).
 pub(crate) fn new_tab_dir(app: &App) -> PathBuf {
-    // A server folder is not checked on this disk (SEC-R8); the server shell starts there.
-    if app.is_remote() {
-        return app.work_dir();
-    }
     local_tab_dir(app).as_path().to_path_buf()
 }
 
@@ -657,10 +664,9 @@ fn local_at(path: PathBuf) -> LocalPath {
 }
 
 /// The place a new terminal starts on: the place commands act on now ([`App::active_place`]:
-/// the active tab's, the active document's, the place last active), as [`start_place`] maps
-/// it.
+/// the active tab's, the active document's, the place last active).
 pub(crate) fn new_tab_place(app: &App) -> PlaceId {
-    start_place(app, app.active_place())
+    app.active_place()
 }
 
 /// The place a line typed by [`type_line`] with [`LineTarget::Active`] (`/run`) runs on, by
@@ -672,20 +678,8 @@ pub(crate) fn line_place(app: &App) -> PlaceId {
         .active_tab()
         .filter(|t| t.term.is_some() && t.running() && t.shell_in_foreground());
     match reused {
-        Some(tab) => start_place(app, app.tab_place(tab)),
+        Some(tab) => app.tab_place(tab),
         None => new_tab_place(app),
-    }
-}
-
-/// The place a program meant for `place` starts on. Until S10a the old remote window starts
-/// no program on this machine ([`spawn_sized`] refuses): there LOCAL, which is also the place
-/// its server folders are listed under in `App.workspace`, means the window's SSH place, as
-/// before. Every other place is its own. AI sessions start by the same rule (S8a).
-pub(crate) fn start_place(app: &App, place: PlaceId) -> PlaceId {
-    if place.is_local() {
-        app.window_place()
-    } else {
-        place
     }
 }
 
@@ -711,8 +705,6 @@ pub(crate) fn server_root(app: &App, place: PlaceId) -> Option<&crate::workspace
         .filter(|_| on_place);
     match app.places.ssh(place) {
         Some(s) if !s.ws.is_empty() => s.ws.active_root_by(file, |r| s.missing.contains(&r.path)),
-        // Until S10a the old remote window's server folders are `App.workspace`'s.
-        Some(_) if place == app.window_place() => app.active_root(),
         _ => None,
     }
 }
@@ -721,10 +713,19 @@ pub(crate) fn server_root(app: &App, place: PlaceId) -> Option<&crate::workspace
 /// up) at once, unless a program other than the shell holds its foreground: then "Close
 /// terminal?" asks first, Cancel selected. When the foreground cannot be told on a running
 /// terminal it asks too, naming "A program"; an exited terminal closes at once.
+///
+/// The `SSH: <host>` tab of an SSH place closes that place instead (plan ssh-ws §2 Close),
+/// running or exited: its own question names what else of the place ends.
 pub fn close_tab_asking(app: &mut App, i: usize) {
     let Some(tab) = app.terminal.tabs.get(i) else {
         return;
     };
+    if let TermRole::SshMain(place) = tab.role()
+        && app.places.ssh(place).is_some()
+    {
+        crate::remote::lifecycle::close_place_asking(app, place);
+        return;
+    }
     if !tab.running() || tab.shell_in_foreground() {
         close_tab(app, i);
         return;
@@ -1056,14 +1057,10 @@ fn add_tab(app: &mut App) -> bool {
     add_server_tab(app, place, dir)
 }
 
-/// A new terminal tab whose shell starts in `cwd`, a folder of the window's place as the
-/// session restores it ([`start_place`] of LOCAL).
+/// A new local terminal tab whose shell starts in `cwd`, a LOCAL folder as the session
+/// restores it.
 pub(crate) fn add_tab_in(app: &mut App, cwd: &Path) -> bool {
-    let place = start_place(app, PlaceId::LOCAL);
-    if place.is_local() {
-        return add_local_tab(app, &local_at(cwd.to_path_buf()));
-    }
-    add_server_tab(app, place, Some(At::new(place, cwd)))
+    add_local_tab(app, &local_at(cwd.to_path_buf()))
 }
 
 /// A new local shell in `cwd`, made active. False when nothing started (one notice says why).
@@ -1104,6 +1101,27 @@ fn add_server_tab(app: &mut App, place: PlaceId, dir: Option<At>) -> bool {
     }
 }
 
+/// The `SSH: <target>` tab of SSH place `place` (plan ssh-ws §2 Connect step 5): its server
+/// shell in `dir` (`None`: the home there), active and shown, labelled `label` (built from
+/// the validated target only, SEC-S8), with the role that ties its close to the place (S10b).
+/// False when nothing started (one notice says why).
+pub(crate) fn add_ssh_main_tab(
+    app: &mut App,
+    place: PlaceId,
+    dir: Option<At>,
+    label: String,
+) -> bool {
+    if !add_server_tab(app, place, dir) {
+        return false;
+    }
+    if let Some(t) = app.terminal.tabs.last_mut() {
+        t.role = TermRole::SshMain(place);
+        t.main_label = Some(label);
+    }
+    reveal(app);
+    true
+}
+
 /// Adds a tab for a started program; `activate`: it becomes the active tab.
 pub(crate) fn push_tab(
     app: &mut App,
@@ -1128,6 +1146,8 @@ pub(crate) fn push_tab(
         place: PlaceId::LOCAL,
         role: TermRole::Plain,
         connect_login: None,
+        main_label: None,
+        login_of: None,
     });
     if !activate {
         return;
@@ -1161,18 +1181,12 @@ fn restart(app: &mut App) {
     let Some(tab) = app.terminal.tabs.get(i) else {
         return;
     };
-    // The tab's own place (as [`start_place`] maps it).
-    let place = start_place(app, tab.place());
+    // The tab's own place.
+    let place = tab.place();
     let output = Arc::new(AtomicBool::new(false));
     if !place.is_local() {
-        // A server tab restarts in its own start folder there (AC-R15). A tab of another
-        // place (a local tab left from before the window turned remote) holds no folder of
-        // this one, and its own is never sent: it starts where a new server tab would.
-        let dir = if tab.place() == place {
-            tab.cwd.as_ref().map(|c| At::new(place, c))
-        } else {
-            server_tab_dir(app, place)
-        };
+        // A server tab restarts in its own start folder there (AC-R15).
+        let dir = tab.cwd.as_ref().map(|c| At::new(place, c));
         match spawn_remote(app, place, &output, dir.as_ref()) {
             Ok((term, shell, dir)) => {
                 replace_term(app, i, term, shell, output);
@@ -1192,10 +1206,11 @@ fn restart(app: &mut App) {
     }
 }
 
-/// Closes the active terminal (its process group is hung up); the last one hides the panel.
+/// Closes the active terminal as its tab's x does ([`close_tab_asking`]): an `SSH:` tab closes
+/// its place, running or exited.
 fn close_active(app: &mut App) {
     let i = app.terminal.active;
-    close_tab(app, i);
+    close_tab_asking(app, i);
 }
 
 /// Drops a terminal off the UI thread: vr-term's Drop waits up to a grace period for a child
@@ -1279,14 +1294,7 @@ pub(crate) fn spawn_sized(
     env: Vec<(OsString, OsString)>,
     (cols, rows): (u16, u16),
 ) -> Result<Terminal, TermError> {
-    // The place switch (SEC-R8): an SSH workspace starts nothing on this machine; its
-    // programs run on the server ([`spawn_remote`]).
-    if app.is_remote() {
-        return Err(TermError::Spawn {
-            shell: program.display().to_string(),
-            reason: app.t("remote_term.local_refused").into(),
-        });
-    }
+    // A program of this machine: an SSH place's programs run on the server ([`spawn_remote`]).
     spawn_here(app, output, program, args, cwd, extras, env, (cols, rows))
 }
 
@@ -1371,8 +1379,9 @@ fn spawn_remote(
         return Err(not_connected(&crate::ui::safe_text::sanitize(&ssh.target)));
     };
     let host = crate::ui::safe_text::sanitize(&r.info().host);
-    // The place's own path only: the one call that reads a server path out of an `At` here,
-    // with the id of the place the shell starts on (the use `At::on`'s contract names).
+    // The place's own path only, with the id of the place the shell starts on: a folder of
+    // another place gives `None` and the shell starts in the home there.
+    // place: own-place (sent only to `place`'s own server)
     let dir = dir.and_then(|d| d.on(place)).map(Path::to_path_buf);
     let p = &app.terminal;
     let mut env = child_env(&p.env, crate::theme::ColorDepth::detect());
@@ -1722,11 +1731,18 @@ pub fn handle_key(app: &mut App, key: &KeyEvent) -> bool {
             .as_ref()
             .is_some_and(|c| app.keymap.keys_for("file.close").contains(c));
         if key.code == K::Enter && key.modifiers.is_empty() {
-            if tab.ssh.is_some() {
-                // A plain ssh tab left from before the window turned remote stays ended (AC-R19).
-                if app.place_allows(crate::place_table::Where::LocalOnly("A plain SSH tab")) {
-                    super::ssh::reconnect(app, app.terminal.active);
+            if let Some(place) = tab.login_of {
+                // An ended login of an SSH place goes; a local shell in its tab would pass for
+                // it. A new login opens only while that place's link still waits for one (a
+                // link that came back or failed needs none).
+                close_tab(app, app.terminal.active);
+                if crate::remote::waits_for_login(app, place) {
+                    crate::remote::reopen_login(app, place);
                 }
+            } else if tab.ssh.is_some() {
+                // A plain ssh tab is a LOCAL program (`ssh` on this machine): it reconnects
+                // from every place.
+                super::ssh::reconnect(app, app.terminal.active);
             } else {
                 restart(app);
             }

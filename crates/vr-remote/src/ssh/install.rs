@@ -101,6 +101,50 @@ pub fn connect_with(
     Ok(Remote::new(started.session, started.info))
 }
 
+/// Deadline of one uninstall (a few `rm` over the existing master).
+pub const UNINSTALL_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// What [`uninstall`] did on the host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Uninstalled {
+    /// Every helper file is gone.
+    Removed,
+    /// A helper of that install folder still runs (another vr-ide uses it): nothing removed.
+    InUse,
+}
+
+/// Removes the helper from `dir` on the host ([`scripts::UNINSTALL`]) over the master of `cm`
+/// (`ControlMaster=no`, `BatchMode=yes`: never a new login). Forget SSH target (AC-S7) runs it
+/// once the place's helper has ended; a remote failure (also a file left behind) is a fixed error.
+pub fn uninstall(
+    ep: &SshEndpoint,
+    cm: &ControlMaster,
+    dir: &InstallDir,
+) -> Result<Uninstalled, ConnectError> {
+    if !ep.ssh.is_absolute() {
+        return Err(ConnectError::NoSsh);
+    }
+    let cancel = Arc::new(AtomicBool::new(false));
+    let run = Runner {
+        ep,
+        cm,
+        dir,
+        cancel: &cancel,
+    };
+    let cmd = scripts::uninstall(dir)?;
+    let out = run.run(&cmd, None, UNINSTALL_TIMEOUT, Step::Probing, &|_| {})?;
+    let said = |answer: &str| {
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .any(|l| l.trim_end_matches('\r').strip_prefix(scripts::TAG) == Some(answer))
+    };
+    match out.code {
+        Some(0) if said(" ok") => Ok(Uninstalled::Removed),
+        Some(scripts::EXIT_IN_USE) if said(" in-use") => Ok(Uninstalled::InUse),
+        code => Err(run.exit_error(code, &out.stderr)),
+    }
+}
+
 /// A helper [`start_helper`] started.
 pub(crate) struct Started {
     pub(crate) session: Session,

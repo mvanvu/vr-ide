@@ -5,7 +5,6 @@
 
 pub mod document;
 pub mod edit_ops;
-pub mod fence;
 pub mod history;
 pub mod motion;
 pub mod place;

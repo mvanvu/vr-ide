@@ -288,10 +288,6 @@ fn path_cands(
     filter: Filter,
     style: Style,
 ) -> Vec<Cand> {
-    // A remote window completes no path: the local disk is not its workspace (AC-R17).
-    if app.is_remote() {
-        return Vec::new();
-    }
     let typed = match style {
         Style::Plain => word.to_string(),
         Style::Word => unescape(word),
@@ -428,11 +424,10 @@ fn find(app: &mut App, input: &str) -> Option<Found> {
                 // `/ai` refuses (D63). Names come from the validated listing only.
                 let word = rest.trim_start();
                 let plain = word.is_empty() || word.starts_with('@');
-                // An SSH workspace names no local account (D36 Q4): none is read while the
-                // window is remote or an SSH place is the active one.
+                // An SSH workspace names no local account (D36 Q4): none is read while an SSH
+                // place is the active one.
                 if word.contains(char::is_whitespace)
                     || !plain
-                    || app.is_remote()
                     || !app.active_place().is_local()
                     || !crate::ai::picker::supports_accounts(tool)
                     || !ai_tool_names(app).iter().any(|t| t == tool)
@@ -532,9 +527,9 @@ fn ssh_base(app: &App, arg: &str) -> Option<PathBuf> {
 }
 
 fn ssh_found(app: &mut App, head: &str, arg: &str) -> Option<Found> {
-    // A remote window starts no plain `/ssh` (AC-R19), and its folders are server folders:
-    // nothing is resolved on this disk (SEC-R8).
-    if app.is_remote() {
+    // A plain `/ssh` is LOCAL's: nothing is resolved on this disk while an SSH place is the
+    // active one (SEC-S3).
+    if !app.active_place().is_local() {
         return None;
     }
     let base = ssh_base(app, arg)?;

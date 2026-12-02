@@ -75,9 +75,9 @@ pub(crate) fn hears(kind: spawn::Kind<'_>) -> bool {
     matches!(kind, spawn::Kind::Team { .. })
 }
 
-/// The session runs on a server (an SSH workspace, or this whole window is remote).
+/// The session runs on a server (an SSH workspace).
 fn remote(app: &App, s: &AiSession) -> bool {
-    app.is_remote() || s.tab.is_remote() || !super::session_place(app, s).is_local()
+    s.tab.is_remote() || !super::session_place(app, s).is_local()
 }
 
 /// The session's current run is a team run on vr-ide's snapshot.

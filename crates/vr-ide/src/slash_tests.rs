@@ -1509,8 +1509,8 @@ fn server_dir_of(w: &Path) -> PathBuf {
         .join(w.strip_prefix("/").unwrap())
 }
 
-/// SEC-S1: `/rename` of a server file never renames the local file of the same path; it is
-/// refused, naming the place, before anything is read on either side.
+/// SEC-S1: `/rename` of a server file goes to its server only: a path the server does not
+/// have fails there, and the local file of the same path is never renamed.
 #[test]
 fn rename_of_a_server_file_renames_nothing_on_this_disk() {
     let mut f = placed();
@@ -1520,8 +1520,7 @@ fn rename_of_a_server_file_renames_nothing_on_this_disk() {
     on_place(app, f.ssh);
     slash(app, "/rename x.txt");
     key(app, KeyCode::Enter);
-    let want = app.tf("explorer.other_place", &[("place", &"SSH: bob@devbox")]);
-    assert_eq!(error(app), Some(want));
+    assert!(error(app).is_some(), "the server has no local-only.txt");
     assert!(f.w.join("local-only.txt").exists(), "the local file stays");
     assert!(!f.w.join("x.txt").exists());
     assert!(!server.join("x.txt").exists());
@@ -1636,11 +1635,11 @@ fn copy_relpath_of_a_server_file_uses_the_server_root() {
     assert_eq!(clip.contents().unwrap(), "m.rs");
 }
 
-/// D133, the declared B5 exception (SEC-R8): in the old remote window `/save-as` takes the
-/// typed path as the server's: `~` is the server home, `~user` is refused, and a relative path
-/// with no server folder open starts from the server home, never from this machine's.
+/// D133 (SEC-R8): `/save-as` of a document of an SSH place takes the typed path as that
+/// server's: `~` is the server home, `~user` is refused, and a relative path with no server
+/// folder open starts from the server home, never from this machine's.
 #[test]
-fn old_remote_window_save_as_takes_tilde_and_base_from_the_server_home() {
+fn ssh_place_save_as_takes_tilde_and_base_from_the_server_home() {
     let mut app = App::with_workspace(
         crate::workspace::Workspace::empty(),
         vr_config::Keymap::load(None).0,
@@ -1662,13 +1661,15 @@ fn old_remote_window_save_as_takes_tilde_and_base_from_the_server_home() {
         move |i| i.home = home,
     );
     let fs = vr_remote::fs::RemoteFs::new(remote.clone());
-    app.become_remote(crate::place::RemotePlace::new(
-        remote,
-        std::sync::Arc::new(fs),
-    ))
-    .unwrap();
-    let place = app.window_place();
+    let doc = app.active;
+    let place = app
+        .add_server_place("bob@h", remote, fs, Vec::new())
+        .expect("an SSH place");
     assert!(!place.is_local());
+    // The untitled document belongs to the SSH place.
+    app.active = doc;
+    app.views[doc].place = place;
+    app.focus = crate::app::Focus::Editor;
     assert_eq!(slash::arg_place(&app, "save-as"), place);
     let at = |app: &App, arg: &str| slash::resolve_arg_at(app, place, arg);
     assert_eq!(at(&app, "~/x").unwrap(), server_home.join("x"));
@@ -1735,29 +1736,40 @@ mod same_path_decoys {
         let mut f = decoyed();
         let server = server_dir_of(&f.w);
         open_dup_on_server(&mut f);
-        let before = snap(&[&f.w, &f.other, &server]);
+        let local_before = snap(&[&f.w, &f.other]);
         slash(&mut f.app, "/rename renamed.txt");
         key(&mut f.app, KeyCode::Enter);
-        let want = f
-            .app
-            .tf("explorer.other_place", &[("place", &"SSH: bob@devbox")]);
-        assert_eq!(error(&f.app), Some(want));
-        assert_eq!(snap(&[&f.w, &f.other, &server]), before);
+        // The server's file is renamed there, with the server's bytes; this disk is untouched.
+        assert_eq!(error(&f.app), None);
+        assert_eq!(snap(&[&f.w, &f.other]), local_before);
+        assert_eq!(
+            std::fs::read_to_string(server.join("renamed.txt")).unwrap(),
+            "SERVER-DUP\n"
+        );
+        assert!(!server.join("dup.txt").exists());
         assert_eq!(
             std::fs::read_to_string(f.w.join("dup.txt")).unwrap(),
             "LOCAL-DUP\n"
         );
+        // The tab follows on its place.
         assert_eq!(
-            std::fs::read_to_string(server.join("dup.txt")).unwrap(),
-            "SERVER-DUP\n"
+            f.app.active_doc().unwrap().path.as_deref(),
+            Some(f.w.join("renamed.txt").as_path())
         );
-        // The same tab as a LOCAL file still renames (not over-blocked).
-        on_place(&mut f.app, PlaceId::LOCAL);
+        // A LOCAL tab of the same path renames the local file only.
         key(&mut f.app, KeyCode::Esc);
-        slash(&mut f.app, "/rename renamed.txt");
+        f.app.open_path(&f.w.join("dup.txt")).unwrap();
+        assert!(f.app.views[f.app.active].place.is_local());
+        slash(&mut f.app, "/rename local.txt");
         key(&mut f.app, KeyCode::Enter);
-        assert!(f.w.join("renamed.txt").exists(), "{:?}", error(&f.app));
-        assert!(server.join("dup.txt").exists(), "server side untouched");
+        assert!(f.w.join("local.txt").exists(), "{:?}", error(&f.app));
+        assert!(!f.w.join("dup.txt").exists());
+        assert_eq!(
+            std::fs::read_to_string(server.join("renamed.txt")).unwrap(),
+            "SERVER-DUP\n",
+            "server side untouched"
+        );
+        assert!(!server.join("local.txt").exists());
     }
 
     #[test]

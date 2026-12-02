@@ -12,6 +12,7 @@
 use std::path::{Path, PathBuf};
 
 use vr_config::{ConfigWarning, Keymap, Settings};
+use vr_core::place::PlaceId;
 
 use crate::app::App;
 use crate::workspace::normalize;
@@ -50,23 +51,19 @@ impl App {
         self.config_dir.as_ref().map(|d| normalize(&d.join(name)))
     }
 
-    /// `p` is settings.toml or keymap.toml of the configuration folder, by any name (a symlink
-    /// or its target).
-    pub(crate) fn is_config_file(&self, p: &Path) -> bool {
-        self.config_kind(p).is_some()
+    /// `p`, a path of `place`, is settings.toml or keymap.toml of the configuration folder, by
+    /// any name (a symlink or its target). Never for an SSH place's path.
+    pub(crate) fn is_config_file(&self, place: PlaceId, p: &Path) -> bool {
+        self.config_kind(place, p).is_some()
     }
 
-    /// Which configuration file `p` is, compared by the file it names: the watcher keys files
-    /// by their real path, so a tab on a symlink's target reports events under that path.
-    fn config_kind(&self, p: &Path) -> Option<&'static str> {
-        // In an SSH workspace a tab or a server watch names a server path: it is never resolved
-        // on this disk (SEC-R8). It can only be a configuration file when it is one of their own
-        // local paths, which come from the local watcher (keyed by the real path) or `/config`.
-        if self.is_remote() {
-            return [SETTINGS_FILE, KEYMAP_FILE].into_iter().find(|n| {
-                self.config_file(n)
-                    .is_some_and(|c| c.as_path() == p || identity(&c) == p)
-            });
+    /// Which configuration file `p` (a path of `place`) is, compared by the file it names: the
+    /// watcher keys files by their real path, so a tab on a symlink's target reports events
+    /// under that path. An SSH place's path is never one and is never resolved on this disk
+    /// (SEC-S1): the configuration files are LOCAL's.
+    fn config_kind(&self, place: PlaceId, p: &Path) -> Option<&'static str> {
+        if !place.is_local() {
+            return None;
         }
         let p = identity(p);
         [SETTINGS_FILE, KEYMAP_FILE]
@@ -92,12 +89,12 @@ impl App {
         }
     }
 
-    /// After a save of ours (`saved`) or a watcher event for `p`: a configuration file is read
-    /// again. "Nothing changed" is said only after a save of ours: a watcher event can be the
-    /// file `/config` just made, or a touch.
+    /// After a save of ours (`saved`) of a LOCAL file or a LOCAL watcher event for `p`: a
+    /// configuration file is read again. "Nothing changed" is said only after a save of ours: a
+    /// watcher event can be the file `/config` just made, or a touch.
     pub(crate) fn config_file_changed(&mut self, p: &Path, saved: bool) {
         let p = normalize(p);
-        let Some(kind) = self.config_kind(&p) else {
+        let Some(kind) = self.config_kind(PlaceId::LOCAL, &p) else {
             return;
         };
         // Gone for a moment (an editor's save) or deleted: the values in use stay. Empty after

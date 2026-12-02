@@ -440,7 +440,7 @@ impl MonitorTab {
 pub fn show(app: &mut App) {
     // The store is read from the local state folder (SEC-M10); the commands refuse a remote
     // window with the place table's notice, and this keeps any other caller out.
-    if app.is_remote() {
+    if !app.active_place().is_local() {
         return close(app);
     }
     let repo = super::start_folder(app);
@@ -523,7 +523,7 @@ fn refresh_now(app: &mut App) {
 pub fn poll(app: &mut App, now: Instant) -> bool {
     sync(app);
     let finished = finish_job(app);
-    if app.is_remote() {
+    if !app.active_place().is_local() {
         // A view or reader left over from before the window became remote reads nothing more.
         let had = app.ai.monitor.is_some();
         app.ai.mon_watch.forget();
@@ -716,7 +716,7 @@ pub fn can_act(app: &App) -> bool {
     let Some(tab) = &app.ai.monitor else {
         return false;
     };
-    !app.is_remote()
+    app.active_place().is_local()
         && app.orch.get().is_some_and(|o| {
             o.role() == Role::Orchestrator && o.serves(&tab.repo) && o.monitor_store().is_some()
         })
@@ -1277,7 +1277,7 @@ pub fn approve_confirmed(
     destination: Destination,
     blobs: &BTreeMap<String, String>,
 ) {
-    if app.is_remote() {
+    if !app.active_place().is_local() {
         return;
     }
     if let Some((busy, _)) = app.ai.mon_watch.busy() {
@@ -1692,7 +1692,7 @@ fn destination_key(app: &mut App) {
 
 /// `team.monitor_destination`: [`destination_key`] on the shown view's selection.
 pub fn destination(app: &mut App) {
-    if app.is_remote() {
+    if !app.active_place().is_local() {
         return;
     }
     if !shown(app) {
@@ -1728,7 +1728,7 @@ fn reject_key(app: &mut App) {
 /// The reject prompt was submitted (an empty text is no reason): the proposal is `rejected` with
 /// the reason, which the next draft digest lists (`mon_run`). Not for the proposal a job works on.
 pub fn reject_confirmed(app: &mut App, id: &str, text: &str) {
-    if app.is_remote() {
+    if !app.active_place().is_local() {
         return;
     }
     let act = match act(app) {
@@ -1821,7 +1821,7 @@ fn remove_key(app: &mut App) {
 
 /// Remove was chosen: `OVR-<n>` and its index line go (the next leader start no longer gets it).
 pub fn remove_confirmed(app: &mut App, n: u32) {
-    if app.is_remote() {
+    if !app.active_place().is_local() {
         return;
     }
     let state = app.ai.mon_watch.state_dir();
@@ -1849,7 +1849,7 @@ pub fn remove_confirmed(app: &mut App, n: u32) {
 /// runtime get a notice and write nothing. The command refuses a remote window and an active SSH
 /// place before this runs.
 pub fn toggle(app: &mut App) {
-    if app.is_remote() {
+    if !app.active_place().is_local() {
         return;
     }
     let (repo, lock, runtime_store) = match app.orch.get() {

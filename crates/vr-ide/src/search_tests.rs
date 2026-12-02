@@ -1546,7 +1546,11 @@ fn result_opens_in_its_place_after_focus_change() {
     assert_eq!((app.active, app.docs.len()), (l, 2));
 
     // A search started with the SSH place active is that place's: not connected, so nothing
-    // is walked and the local file of the same path is no result.
+    // is walked and the local file of the same path is no result. A place that dropped keeps
+    // its folders (only its link is gone).
+    let ws = &mut app.places.ssh_mut(ssh).unwrap().ws;
+    ws.add_checked(path.parent().unwrap().to_path_buf())
+        .unwrap();
     app.set_active(s);
     app.focus = Focus::Editor;
     crate::app_tests::run(&mut app, "search.project");

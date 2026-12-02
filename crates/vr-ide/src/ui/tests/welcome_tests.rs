@@ -825,46 +825,20 @@ fn welcome_keeps_both_entries_and_a_local_disk_with_an_ssh_place_active() {
     assert_eq!(app.monitor.disk_path(), home.as_path());
 }
 
-/// SEC-R8: a remote window has no Add workspace button (it would raise the local picker) and
-/// no SSH entry; a click where the button was opens nothing.
+/// SEC-R8: with an SSH place active the local folder picker never opens, by the key
+/// (shift+f1), the palette command or the welcome click arm; each shows the one refusal notice.
 #[test]
-fn welcome_in_a_remote_window_draws_no_local_picker_button() {
-    let install = tempfile::tempdir().unwrap();
-    let (remote, _handle) = vr_remote::testkit::remote(install.path());
-    let fs: std::sync::Arc<dyn vr_fs::WorkspaceFs> =
-        std::sync::Arc::new(crate::place_tests::ServerFs(vr_fs::LocalFs::new()));
-    let mut app = empty_welcome_app();
-    app.become_remote(crate::place::RemotePlace::new(remote, fs))
-        .expect("a local window turns remote");
-    for (w, h) in [(120, 40), (80, 24), (40, 12)] {
-        let screen = lines(&mut app, w, h).join("\n");
-        assert!(!screen.contains("Add workspace"), "{w}x{h}:\n{screen}");
-        assert!(!screen.contains("SSH: Connect"), "{w}x{h}:\n{screen}");
-        assert!(
-            app.welcome_hits.iter().all(|(_, h)| !matches!(
-                h,
-                crate::ui::welcome::WelcomeHit::AddWorkspace
-                    | crate::ui::welcome::WelcomeHit::RemoteConnect
-            )),
-            "{w}x{h}"
-        );
-        click_at(&mut app, 2, 2);
-        assert!(app.folder_picker.is_none(), "{w}x{h}");
-    }
-}
-
-/// SEC-R8: a remote window never opens the local folder picker, by the key (shift+f1), the
-/// palette command or the welcome click arm; each shows the one refusal notice.
-#[test]
-fn remote_window_add_workspace_never_opens_the_local_picker() {
+fn ssh_place_active_add_workspace_never_opens_the_local_picker() {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     let install = tempfile::tempdir().unwrap();
     let (remote, _handle) = vr_remote::testkit::remote(install.path());
-    let fs: std::sync::Arc<dyn vr_fs::WorkspaceFs> =
-        std::sync::Arc::new(crate::place_tests::ServerFs(vr_fs::LocalFs::new()));
+    let fs = vr_remote::fs::RemoteFs::new(remote.clone());
     let mut app = empty_welcome_app();
-    app.become_remote(crate::place::RemotePlace::new(remote, fs))
-        .expect("a local window turns remote");
+    let place = app
+        .add_server_place("devbox", remote, fs, Vec::new())
+        .expect("an SSH place");
+    app.focus = crate::app::Focus::Editor;
+    assert_eq!(app.active_place(), place);
     let want = crate::place::not_available(crate::i18n::Lang::En, "Opening a local folder");
     assert!(want.contains("SSH workspace"), "{want}");
     let seen = |app: &App| app.notices.iter().any(|n| n.text == want);

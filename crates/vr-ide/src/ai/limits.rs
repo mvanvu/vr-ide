@@ -1547,11 +1547,6 @@ struct Seen {
 /// a limit or login screen. Called on every loop pass
 /// with its time. True when a notice was shown.
 pub(crate) fn check(app: &mut App, now: Instant) -> bool {
-    // An SSH workspace's agents use the server's own login: no local account state is read,
-    // recorded or switched (R25, D36 Q4).
-    if app.is_remote() {
-        return false;
-    }
     // Records kept while the lock was busy land once the back-off is over (D90).
     if let Some(state) = app.ai.state_dir.as_deref() {
         app.ai.state_writes.flush(state);

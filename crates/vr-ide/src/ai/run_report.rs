@@ -573,10 +573,18 @@ fn board_stamp(repo: &Path) -> Stamp {
     ]
 }
 
+/// Whether this window reports its local folders: not while an SSH place is active, nor in an
+/// SSH-only window (no local folder, no LOCAL session).
+fn reports_here(app: &App) -> bool {
+    app.active_place().is_local()
+        && (super::uses_local_state(app)
+            || app.workspace.roots().iter().any(|r| r.local().is_some()))
+}
+
 /// `/team report` and "Team: Run Report": rebuilds the report of the workspace folder that has
 /// a team board (the start folder first) and opens it in a tab.
 pub fn command(app: &mut App) -> Result<(), String> {
-    if app.is_remote() {
+    if !reports_here(app) {
         return Ok(());
     }
     let repo = local_repos(app)
@@ -605,7 +613,7 @@ pub fn command(app: &mut App) -> Result<(), String> {
 /// and is all done gets its report when it has none newer than the board; the notice comes only
 /// when the board has just become all done. True when a notice was added.
 pub fn tick(app: &mut App, now: Instant) -> bool {
-    if app.is_remote() {
+    if !reports_here(app) {
         return false;
     }
     let w = &mut app.ai.run_report;

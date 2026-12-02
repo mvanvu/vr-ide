@@ -164,10 +164,6 @@ pub struct SpawnOptions {
 pub enum TermError {
     #[error("working directory {0} is not a directory")]
     BadCwd(PathBuf),
-    /// The working directory is refused by the remote fence (`vr_core::fence`); the path is not
-    /// shown, it may come from the server.
-    #[error("working directory refused: {0}")]
-    Fenced(std::io::Error),
     #[error("could not open a pty: {0}")]
     Pty(String),
     #[error("could not start {shell}: {reason}")]

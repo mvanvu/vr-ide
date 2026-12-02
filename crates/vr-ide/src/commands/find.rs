@@ -370,7 +370,9 @@ fn open_bar(app: &mut App, replace: bool) {
 /// Opens the box in Project scope (the project replace when `replace`) and gives it the
 /// keys. The open file keeps showing the query's matches.
 pub fn open_project(app: &mut App, replace: bool) {
-    if app.needs_folder(app.t("what.search_project")) {
+    // The folders of the place the search runs on (USER-13: code picks it).
+    let place = super::search::scope_place(app);
+    if app.needs_folder_at(place, app.t("what.search_project")) {
         return;
     }
     super::search::show(app, replace);
@@ -399,7 +401,8 @@ pub(crate) fn mirror_project_fields(app: &mut App) {
 fn switch_scope(app: &mut App) {
     match app.find.scope {
         Scope::File => {
-            if app.needs_folder(app.t("what.search_project")) {
+            let place = super::search::scope_place(app);
+            if app.needs_folder_at(place, app.t("what.search_project")) {
                 return;
             }
             // A remote window replaces in no files yet (SEC-R8): the row stays in File scope.

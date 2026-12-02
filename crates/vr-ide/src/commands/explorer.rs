@@ -180,7 +180,7 @@ impl Row {
     }
 }
 
-/// The file system the explorer lists: the window's [`App::fs`], kept in step by [`attach`].
+/// The file system the explorer lists: LOCAL's [`crate::places::Places::local_fs`], kept in step by [`attach`].
 #[derive(Clone)]
 pub struct ExplorerFs(
     pub Arc<dyn WorkspaceFs>,
@@ -281,10 +281,11 @@ const ROOT_CHECK_WAIT: Duration = vr_remote::fs_cache::LIST_WAIT;
 /// the selection. Folders are read only when expanded (huge trees cost nothing until then).
 #[derive(Debug, Clone)]
 pub struct Explorer {
-    /// Where folders are listed: the local disk or the server (remote window).
+    /// Where LOCAL's own tree is listed ([`crate::places::Places::local_fs`]); a section lists through its
+    /// place instead (`section`).
     pub fs: ExplorerFs,
-    /// The place these folders are on: the window's own ([`App::window_place`]) for the
-    /// window's tree, the SSH place for a section's tree.
+    /// The place these folders are on: LOCAL for the window's own tree, the SSH place for a
+    /// section's tree.
     pub place: PlaceId,
     /// A section's tree lists through its place's `PlaceFs` instead of `fs`.
     section: Option<SectionFs>,
@@ -365,7 +366,7 @@ impl Explorer {
             copied_place: None,
             pending: HashSet::new(),
             announced: HashSet::new(),
-            // place: fenced (Tree names the root; listings go through the window's fs)
+            // place: guarded (`Tree::new` reads nothing; listings use the place's fs)
             tree: Tree::new(root, show_hidden, show_ignored),
             roots: vec![ExplorerRoot {
                 path: root.to_path_buf(),
@@ -467,7 +468,7 @@ impl Explorer {
     /// shared hidden / ignored toggles.
     pub fn tree_for(&self, p: &Path) -> Option<Tree> {
         self.root_of(p)
-            // place: fenced (Tree names the root; listings go through the window's fs)
+            // place: guarded (`Tree::new` reads nothing; listings use the place's fs)
             .map(|r| Tree::new(&r.path, self.tree.show_hidden(), self.tree.show_ignored()))
     }
 
@@ -554,7 +555,8 @@ impl Explorer {
         Ok(Vec::new())
     }
 
-    /// The explorer lists a server's files (a remote window).
+    /// This tree lists a server's files: it is an SSH place's section, or its own file system
+    /// is a server's. The window itself is always LOCAL's.
     pub fn is_remote(&self) -> bool {
         self.section.is_some() || self.fs.0.kind() == PlaceKind::Remote
     }
@@ -825,6 +827,7 @@ fn list_on(
         .into_iter()
         .filter_map(|n| {
             Some(Node {
+                // place: own-place (a listed path back into `place`'s own section tree)
                 path: n.at.on(place)?.to_path_buf(),
                 kind: n.kind,
                 ignored: n.ignored,
@@ -869,11 +872,19 @@ pub fn sync_places(app: &mut App) {
         .all()
         .iter()
         .filter(|s| s.id() != primary)
-        .map(|s| PlaceView {
+        .map(|s| {
+            // A link whose reconnects gave up (or was closed) shows its section disconnected;
+            // Enter on the header retries it.
+            let up = s
+                .live()
+                .filter(|l| !crate::remote::lifecycle::link_given_up(&l.remote.state()));
+            (s, up)
+        })
+        .map(|(s, up)| PlaceView {
             place: s.id(),
             title: section_title(&s.target),
-            fs: s.live().map(|l| l.fs.clone()),
-            remote: s.live().map(|l| l.remote.clone()),
+            fs: up.map(|l| l.fs.clone()),
+            remote: up.map(|l| l.remote.clone()),
             roots: s.ws.named_paths(),
             missing: s.missing.clone(),
         })
@@ -988,43 +999,79 @@ pub fn sync_places(app: &mut App) {
     }
 }
 
-/// The explorer lists through the window's file system: when the window became remote, what
-/// was read from the local disk is dropped and read again from the server (SEC-R8). The other
-/// SSH places follow as sections ([`sync_places`]).
+/// The window's own tree lists LOCAL's folders through LOCAL's file system; the SSH places
+/// follow as sections ([`sync_places`]).
 pub(crate) fn attach(app: &mut App) {
-    let place = app.window_place();
-    let fs = app.fs();
-    if fs.kind() == app.explorer.fs.0.kind() && place == app.explorer.place {
-        sync_places(app);
-        return;
+    sync_places(app);
+}
+
+/// Watches each live section's shown folders (its roots and expanded folders) with its
+/// place's own watches, and ends the watches of folders no longer shown. A folder that cannot
+/// be watched is named once (the server's text sanitized) and counted as done.
+pub(crate) fn sync_section_watches(app: &mut App) {
+    let places: Vec<PlaceId> = app.explorer.sections.iter().map(|s| s.place).collect();
+    let mut failed = Vec::new();
+    for place in places {
+        let Some(s) = app.explorer.sections.iter().find(|s| s.place == place) else {
+            continue;
+        };
+        let tree = &s.tree;
+        let shown: HashSet<PathBuf> = if s.live && tree.loaded {
+            tree.roots
+                .iter()
+                .filter(|r| !r.missing)
+                .map(|r| r.path.clone())
+                .chain(tree.expanded.iter().cloned())
+                .collect()
+        } else {
+            HashSet::new()
+        };
+        let gone: Vec<PathBuf> = tree.watched.difference(&shown).cloned().collect();
+        let new: Vec<PathBuf> = shown.difference(&tree.watched).cloned().collect();
+        if gone.is_empty() && new.is_empty() {
+            continue;
+        }
+        let mut done = Vec::new();
+        if let Some(w) = app.watcher_of(place) {
+            for p in &gone {
+                w.unwatch_dir(p);
+            }
+            for p in new {
+                // place: guarded (the place's own watches, its own section's folders)
+                if let Err(e) = w.watch_dir(&p) {
+                    failed.push(e.to_string());
+                }
+                done.push(p);
+            }
+        }
+        if let Some(s) = app.explorer.section_mut(place) {
+            for p in &gone {
+                s.tree.watched.remove(p);
+            }
+            s.tree.watched.extend(done);
+        }
     }
-    let remote = app.remote().cloned();
-    let ex = &mut app.explorer;
-    ex.place = place;
-    ex.fs = ExplorerFs(fs, remote);
-    ex.children.clear();
-    ex.expanded.clear();
-    ex.pending.clear();
-    ex.announced.clear();
-    ex.filtered.clear();
-    ex.dirty.clear();
-    ex.selected.clear();
-    ex.sel_place = None;
-    ex.copied.clear();
-    ex.copied_place = None;
-    ex.cut = false;
-    for r in &mut ex.roots {
-        r.missing = false;
+    for e in failed {
+        let e = crate::ui::safe_text::sanitize(&e);
+        app.warn(app.tf("app.explorer_watch", &[("error", &e)]));
     }
-    // The server's watches announce late listings: they start with the remote explorer,
-    // whether or not a local watcher runs.
-    app.ensure_place_watcher();
-    let ex = &mut app.explorer;
-    if ex.loaded {
-        ex.loaded = false;
-        ensure_loaded(app);
-    } else {
-        sync_places(app);
+}
+
+/// SSH place `place`'s watches ended (its connection went): its section's folders are watched
+/// again when it is live again.
+pub(crate) fn forget_section_watches(app: &mut App, place: PlaceId) {
+    if let Some(s) = app.explorer.section_mut(place) {
+        s.tree.watched.clear();
+    }
+}
+
+/// An event of SSH place `place`'s watches: its section notes the folders it touched (a late
+/// listing announced included); [`flush`] re-reads them. Another place's tree never hears it.
+pub fn on_place_event(app: &mut App, place: PlaceId, ev: &vr_core::FsEvent) {
+    if let Some(s) = app.explorer.section_mut(place)
+        && s.live
+    {
+        s.tree.note_event(ev);
     }
 }
 
@@ -1197,27 +1244,47 @@ fn activate(app: &mut App, to_editor: bool) {
         }
         return;
     }
-    if row.place != app.explorer.place {
-        // A section's folder opens and closes in its own tree; its files do not open from
-        // here yet (the file commands still act on the window's own place).
-        if row.expandable() && !row.link {
-            toggle_row(app, &row);
-        } else {
-            let name = app
-                .explorer
-                .section(row.place)
-                .map_or_else(|| section_title(""), |s| s.title.clone());
-            app.warn(app.tf("explorer.other_place_open", &[("place", &name)]));
-        }
-        return;
-    }
     if row.link {
         // What a server link leads to is the helper's call (SEC-R12): it is never followed
         // from the tree.
         app.info(app.tf(
             "rexplorer.link_not_opened",
-            &[("path", &shown(app, &row.path))],
+            &[("path", &shown_in(app, row.place, &row.path))],
         ));
+        return;
+    }
+    if row.place != app.explorer.place {
+        // A section's folder opens and closes in its own tree; its file opens through its
+        // own place (never this disk's file of the same path).
+        if row.expandable() {
+            toggle_row(app, &row);
+            return;
+        }
+        if !usable(app, row.place, false) {
+            return;
+        }
+        match row.kind {
+            NodeKind::File | NodeKind::Symlink(vr_fs::SymlinkTarget::File) => {
+                let opened = crate::place_jobs::open_at_then(
+                    app,
+                    row.place,
+                    row.path.clone(),
+                    false,
+                    move |app, open| {
+                        if open && to_editor {
+                            app.focus = Focus::Editor;
+                        }
+                    },
+                );
+                if let Some(Err(e)) = opened {
+                    app.error(e);
+                }
+            }
+            _ => app.warn(app.tf(
+                "explorer.broken_link",
+                &[("path", &shown_in(app, row.place, &row.path))],
+            )),
+        }
         return;
     }
     if row.expandable() {
@@ -1282,11 +1349,24 @@ fn expand_row(app: &mut App, row: &Row) {
         ));
         return;
     }
-    let listed = s.tree.expand(&row.path);
+    expand_in(app, row.place, &row.path);
+}
+
+/// Opens `dir` in `place`'s tree (the window's own, or a live section's), reporting a
+/// folder that cannot be read; a disconnected section reads nothing.
+fn expand_in(app: &mut App, place: PlaceId, dir: &Path) {
+    if place == app.explorer.place {
+        expand_dir(app, dir);
+        return;
+    }
+    let Some(s) = app.explorer.section_mut(place).filter(|s| s.live) else {
+        return;
+    };
+    let listed = s.tree.expand(dir);
     app.explorer.rebuild();
     if let Err(e) = listed {
         // A server path: shown as listed, made visible (never made relative to a local root).
-        let path = crate::ui::safe_text::sanitize(&row.path.display().to_string());
+        let path = crate::ui::safe_text::sanitize(&dir.display().to_string());
         let error = crate::ui::safe_text::sanitize(&e.to_string());
         let msg = app.tf(
             "explorer.cannot_open_folder",
@@ -1352,24 +1432,12 @@ fn place_action(app: &mut App, action: PlaceAction, place: PlaceId) {
     app.dirty = true;
 }
 
-/// The file commands act on the window's own folders only for now: a row of another place's
-/// section is refused with one notice naming that place, before anything is read or written.
+/// A command that acts on the window's own folders only (Workspace: Remove Folder) on a row
+/// of another place's section: refused with one notice naming that place, before anything is
+/// read or written.
 pub(crate) fn refuse_other_place(app: &mut App, place: PlaceId) {
-    let name = app
-        .explorer
-        .section(place)
-        .map_or_else(|| section_title(""), |s| s.title.clone());
+    let name = place_name(app, place);
     app.warn(app.tf("explorer.other_place", &[("place", &name)]));
-}
-
-/// The cursor row is on another place's section: refused with [`refuse_other_place`].
-fn on_other_place(app: &mut App) -> bool {
-    let place = app.explorer.cursor_place();
-    if place == app.explorer.place {
-        return false;
-    }
-    refuse_other_place(app, place);
-    true
 }
 
 /// Built-in explorer keys (arrows, shift+Up/Down, Enter, Home/End, PageUp/PageDown, Esc);
@@ -1465,8 +1533,10 @@ pub fn handle_mouse(app: &mut App, ev: &MouseEvent) {
                 .get(i)
                 .is_some_and(|r| app.explorer.is_selected(r));
             if app.explorer.rows.get(i).is_some_and(|r| r.header) {
-                // A section header has no menu: its x and a click are its actions.
+                // A section header opens its place's section menu (Forget SSH Target, S15);
+                // its x and a click stay its other actions.
                 move_cursor(app, i as isize, false);
+                super::explorer_menu::open(app, ev.column, ev.row);
                 app.dirty = true;
                 return;
             }
@@ -1525,15 +1595,7 @@ pub fn handle_mouse(app: &mut App, ev: &MouseEvent) {
                 move_cursor(app, i as isize, true);
             } else {
                 move_cursor(app, i as isize, false);
-                // Another place's file does not open from here yet: a click only puts the
-                // cursor on it (Enter says why), so clicking around raises no notice.
-                let ex = &app.explorer;
-                let elsewhere = ex
-                    .current()
-                    .is_some_and(|r| r.place != ex.place && !(r.expandable() && !r.link));
-                if !elsewhere {
-                    activate(app, false);
-                }
+                activate(app, false);
             }
         }
         MouseEventKind::ScrollDown => {
@@ -1579,8 +1641,18 @@ fn is_ignore_file(ev: &vr_core::FsEvent) -> bool {
 /// Notes the expanded folders a watcher event touched; [`flush`] re-reads them (once per
 /// batch of events). Content changes of listed files cost nothing.
 pub fn on_fs_event(app: &mut App, ev: &vr_core::FsEvent) {
+    app.explorer.note_event(ev);
+}
+
+impl Explorer {
+    /// [`on_fs_event`] for this tree (the window's own, or a section's with its place's event).
+    fn note_event(&mut self, ev: &vr_core::FsEvent) {
+        note_event(self, ev);
+    }
+}
+
+fn note_event(ex: &mut Explorer, ev: &vr_core::FsEvent) {
     use vr_core::FsEvent;
-    let ex = &mut app.explorer;
     if !ex.loaded {
         return;
     }
@@ -1640,16 +1712,32 @@ pub fn on_fs_event(app: &mut App, ev: &vr_core::FsEvent) {
 pub fn flush(app: &mut App) {
     attach(app);
     let ex = &mut app.explorer;
-    if ex.dirty.is_empty() {
+    let sections = ex.sections.iter().any(|s| !s.tree.dirty.is_empty());
+    if ex.dirty.is_empty() && !sections {
         return;
     }
-    let mut dirs: Vec<PathBuf> = ex.dirty.drain().collect();
-    dirs.sort_by_key(|p| p.components().count());
-    for d in dirs {
-        ex.reload(&d);
+    ex.flush_dirty();
+    // A section's folders are re-read through its own place's file system only.
+    for s in &mut ex.sections {
+        if s.live {
+            s.tree.flush_dirty();
+        } else {
+            s.tree.dirty.clear();
+        }
     }
     ex.rebuild();
     app.dirty = true;
+}
+
+impl Explorer {
+    /// Re-reads this tree's noted folders, parents first.
+    fn flush_dirty(&mut self) {
+        let mut dirs: Vec<PathBuf> = self.dirty.drain().collect();
+        dirs.sort_by_key(|p| p.components().count());
+        for d in dirs {
+            self.reload(&d);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1668,8 +1756,17 @@ pub fn reload_count() -> usize {
 /// deleted on disk) would never get its row: the shown folder holding it is re-read when
 /// its listing lacks the file. Content saves of listed files cost nothing.
 pub fn note_written(app: &mut App, path: &Path) {
+    let place = app.explorer.place;
+    note_written_at(app, place, path);
+}
+
+/// [`note_written`] for a save of `place`: its own tree (the window's, or that place's
+/// section) is the one re-read; a file of another place on the same path is another file.
+pub fn note_written_at(app: &mut App, place: PlaceId, path: &Path) {
     attach(app);
-    let ex = &mut app.explorer;
+    let Some(ex) = tree_of_mut(app, place) else {
+        return;
+    };
     if is_ignore_file_name(path) {
         ex.filtered.clear();
     }
@@ -1692,7 +1789,8 @@ pub fn note_written(app: &mut App, path: &Path) {
         if !now_listed {
             ex.filtered.insert(path.to_path_buf());
         }
-        ex.rebuild();
+        // A section's rows are part of the window's list: that list is rebuilt.
+        app.explorer.rebuild();
         app.dirty = true;
     }
 }
@@ -1704,28 +1802,200 @@ pub fn note_written(app: &mut App, path: &Path) {
 // `..`). The root itself is never renamed, moved or trashed. Writes happen only through
 // `vr_fs::ops`, which never replace an existing path.
 
-/// The workspace root `p` is in (W-2: each operation is confined to its own root, D109);
-/// the first root for a path in none (then `ensure_within` refuses it).
-fn root_for(app: &App, p: &Path) -> PathBuf {
-    app.explorer
-        .root_of(p)
-        .map_or_else(|| app.explorer.root().to_path_buf(), |r| r.path.clone())
+/// The tree listing `place`'s folders: the window's own, or that place's section's.
+fn tree_of(app: &App, place: PlaceId) -> Option<&Explorer> {
+    if place == app.explorer.place {
+        return Some(&app.explorer);
+    }
+    app.explorer.section(place).map(|s| &s.tree)
 }
 
-/// `p` confined to its workspace root, as the path to act on.
-fn within(app: &App, p: &Path) -> Result<PathBuf, String> {
+fn tree_of_mut(app: &mut App, place: PlaceId) -> Option<&mut Explorer> {
+    if place == app.explorer.place {
+        return Some(&mut app.explorer);
+    }
+    app.explorer.section_mut(place).map(|s| &mut s.tree)
+}
+
+/// The place of `p` for a caller that names a path only (`/rename`, the path-only entry
+/// points): the tree whose roots hold it, the window's own first. The explorer's own
+/// commands never ask this: their place is the row they started from, fixed in the dialog.
+#[cfg(test)]
+pub(crate) fn place_of_path(app: &App, p: &Path) -> PlaceId {
+    if app.explorer.root_of(p).is_some() {
+        return app.explorer.place;
+    }
+    app.explorer
+        .sections
+        .iter()
+        .find(|s| s.tree.root_of(p).is_some())
+        .map_or(app.explorer.place, |s| s.place)
+}
+
+/// The workspace root of `place` that `p` is in (W-2: each operation is confined to its own
+/// root, D109); that place's first root for a path in none (then `ensure_within` refuses it).
+fn root_for(app: &App, place: PlaceId, p: &Path) -> PathBuf {
+    let Some(tree) = tree_of(app, place) else {
+        return PathBuf::new();
+    };
+    tree.root_of(p)
+        .map_or_else(|| tree.root().to_path_buf(), |r| r.path.clone())
+}
+
+/// `p` confined to its workspace root of `place`, as the path to act on.
+fn within(app: &App, place: PlaceId, p: &Path) -> Result<PathBuf, String> {
     // No folder: nothing to confine to, so nothing is touched (the tree root is empty).
-    if app.explorer.roots.is_empty() {
+    if tree_of(app, place).is_none_or(|t| t.roots.is_empty()) {
         return Err(app.t("app.no_folder").to_string());
     }
-    vr_fs::ensure_within(&root_for(app, p), p).map_err(|e| describe(app, &e))
+    vr_fs::ensure_within(&root_for(app, place, p), p).map_err(|e| describe(app, &e))
 }
 
-/// The window's own folders are on this machine: decided by the tree's place, with the old
-/// single-place guard on top (a remote window is never local). Every local stat and resolve
-/// of the file commands is behind it.
-fn local_tree(app: &App) -> bool {
-    app.explorer.place.is_local() && !app.is_remote()
+/// The section title naming `place` in a notice (`SSH: <target>`).
+fn place_name(app: &App, place: PlaceId) -> String {
+    app.explorer
+        .section(place)
+        .map_or_else(|| section_title(""), |s| s.title.clone())
+}
+
+/// The file system an operation of `place` runs on, taking plain paths of that place: LOCAL's
+/// disk ([`App::local_fs`]) or the SSH place's own `PlaceFs` (the paths go out as its `At`s,
+/// so nothing of it can reach this disk).
+#[derive(Clone)]
+enum OpFs {
+    Local(Arc<dyn WorkspaceFs>),
+    Place(PlaceFs),
+}
+
+impl OpFs {
+    fn at(fs: &PlaceFs, p: &Path) -> At {
+        At::new(fs.place(), p)
+    }
+
+    /// `at` back as a path of this place (a path of another place names nothing here).
+    fn back(fs: &PlaceFs, at: &At, asked: &Path) -> Result<PathBuf, vr_fs::FsOpError> {
+        // place: own-place (an operation's answer back as a plain path of the same `fs`)
+        at.on(fs.place())
+            .map(Path::to_path_buf)
+            .ok_or_else(|| vr_fs::FsOpError::Io {
+                path: asked.to_path_buf(),
+                source: io::Error::new(io::ErrorKind::Unsupported, "path of another place"),
+            })
+    }
+
+    fn is_dir(&self, p: &Path) -> bool {
+        match self {
+            OpFs::Local(f) => f.is_dir(p),
+            OpFs::Place(f) => f.is_dir(&Self::at(f, p)),
+        }
+    }
+
+    fn create_file(&self, p: &Path) -> Result<(), vr_fs::FsOpError> {
+        match self {
+            OpFs::Local(f) => f.create_file(p),
+            OpFs::Place(f) => f.create_file(&Self::at(f, p)),
+        }
+    }
+
+    fn create_dir(&self, p: &Path) -> Result<(), vr_fs::FsOpError> {
+        match self {
+            OpFs::Local(f) => f.create_dir(p),
+            OpFs::Place(f) => f.create_dir(&Self::at(f, p)),
+        }
+    }
+
+    fn rename(&self, from: &Path, to: &Path) -> Result<(), vr_fs::FsOpError> {
+        match self {
+            OpFs::Local(f) => f.rename(from, to),
+            OpFs::Place(f) => f.rename(&Self::at(f, from), &Self::at(f, to)),
+        }
+    }
+
+    fn copy(&self, from: &Path, to: &Path) -> Result<(), vr_fs::FsOpError> {
+        match self {
+            OpFs::Local(f) => f.copy(from, to),
+            OpFs::Place(f) => f.copy(&Self::at(f, from), &Self::at(f, to)),
+        }
+    }
+
+    fn move_to(&self, from: &Path, dest: &Path) -> Result<PathBuf, vr_fs::FsOpError> {
+        match self {
+            OpFs::Local(f) => f.move_to(from, dest),
+            OpFs::Place(f) => {
+                let to = f.move_to(&Self::at(f, from), &Self::at(f, dest))?;
+                Self::back(f, &to, from)
+            }
+        }
+    }
+
+    fn delete(&self, paths: &[PathBuf]) -> vr_fs::BatchResult {
+        match self {
+            OpFs::Local(f) => f.delete(paths),
+            OpFs::Place(f) => {
+                let ats: Vec<At> = paths.iter().map(|p| Self::at(f, p)).collect();
+                f.delete(&ats)
+                    .into_iter()
+                    .zip(paths)
+                    .map(|((at, r), asked)| match Self::back(f, &at, asked) {
+                        Ok(p) => (p, r),
+                        Err(e) => (asked.clone(), Err(e)),
+                    })
+                    .collect()
+            }
+        }
+    }
+}
+
+/// The file system of `place` for an operation; a place that is disconnected (or gone) has
+/// none: `Err` with the notice naming it, and nothing is read or written.
+fn op_fs(app: &App, place: PlaceId) -> Result<OpFs, String> {
+    if place.is_local() {
+        return Ok(OpFs::Local(app.local_fs()));
+    }
+    app.places.fs(place).map(OpFs::Place).ok_or_else(|| {
+        app.tf(
+            "explorer.place_offline",
+            &[("place", &place_name(app, place))],
+        )
+    })
+}
+
+/// Whether the rows of `place` take a file command now: the window's own always; a section's
+/// while its place is live, never on its header (no folder). Otherwise one notice names the
+/// place and nothing is read or written.
+fn usable(app: &mut App, place: PlaceId, header: bool) -> bool {
+    if place == app.explorer.place {
+        return true;
+    }
+    let live =
+        app.explorer.section(place).is_some_and(|s| s.live) && app.places.fs(place).is_some();
+    let name = place_name(app, place);
+    if !live {
+        app.warn(app.tf("explorer.place_offline", &[("place", &name)]));
+        return false;
+    }
+    if header {
+        app.warn(app.tf("explorer.on_header", &[("place", &name)]));
+        return false;
+    }
+    true
+}
+
+/// [`usable`] for the cursor row.
+fn cursor_usable(app: &mut App) -> Option<PlaceId> {
+    let (place, header) = app
+        .explorer
+        .current()
+        .map_or((app.explorer.place, false), |r| (r.place, r.header));
+    usable(app, place, header).then_some(place)
+}
+
+/// [`usable`] for what a multi-item command acts on (the selection, else the cursor row).
+fn targets_usable(app: &mut App) -> Option<PlaceId> {
+    let place = targets_place(app);
+    let header =
+        app.explorer.selected.is_empty() && app.explorer.current().is_some_and(|r| r.header);
+    usable(app, place, header).then_some(place)
 }
 
 /// Explorer moves never cross workspace roots (spec W); a copy does.
@@ -1736,9 +2006,9 @@ fn cross_root(app: &App, from: &Path) -> String {
 /// `dest` (lexically in `root`) resolves into another workspace root, e.g. through a
 /// folder link `api/link -> ../web/sub`. A path that cannot be resolved, or that leads
 /// outside every root, is left to the existing checks (D109).
-fn really_in_another_root(app: &App, dest: &Path, root: &Path) -> bool {
+fn really_in_another_root(app: &App, place: PlaceId, dest: &Path, root: &Path) -> bool {
     // A server path is resolved by the helper inside its own root (SEC-R12); nothing local.
-    if !local_tree(app) {
+    if !place.is_local() {
         return false;
     }
     // place: guarded (local window only)
@@ -1761,14 +2031,24 @@ fn target_dir(app: &App) -> PathBuf {
         Some(r) => r
             .path
             .parent()
-            .map_or_else(|| root_for(app, &r.path), Path::to_path_buf),
+            .map_or_else(|| root_for(app, r.place, &r.path), Path::to_path_buf),
         None => app.explorer.root().to_path_buf(),
     }
 }
 
+/// `p` relative to `place`'s own folders, made visible (a server's names, SEC-R10).
+pub(crate) fn shown_in(app: &App, place: PlaceId, p: &Path) -> String {
+    if place.is_local() {
+        return shown(app, p);
+    }
+    let text = crate::place_jobs::workspace_of(app, place)
+        .map_or_else(|| p.display().to_string(), |ws| ws.display_path(p));
+    crate::ui::safe_text::sanitize(&text)
+}
+
 /// "in src/Controller" / "in the project folder", for prompt labels.
-fn place(app: &App, dir: &Path) -> String {
-    let rel = shown(app, dir);
+fn in_dir_label(app: &App, place: PlaceId, dir: &Path) -> String {
+    let rel = shown_in(app, place, dir);
     if rel.is_empty() {
         app.t("explorer.in_project").to_string()
     } else {
@@ -1776,9 +2056,8 @@ fn place(app: &App, dir: &Path) -> String {
     }
 }
 
-/// Puts the cursor on `path` when it is shown (selection = that row).
-fn select_path(app: &mut App, path: &Path) {
-    let place = app.explorer.place;
+/// Puts the cursor on `place`'s `path` when it is shown (selection = that row).
+fn select_path(app: &mut App, place: PlaceId, path: &Path) {
     if let Some(i) = app
         .explorer
         .rows
@@ -1796,29 +2075,46 @@ fn select_path(app: &mut App, path: &Path) {
 /// New File (global ctrl+n, D22): in the explorer its selection's folder; elsewhere the active
 /// file's folder, else the explorer's selected folder, else the active root.
 fn new_file(app: &mut App, _: CmdArgs) -> CmdResult {
-    if app.needs_folder(app.t("explorer.what_new_file")) {
+    // The active file's folder, on that file's own place (a server file of a path LOCAL also
+    // has is never taken for LOCAL's).
+    let file_dir = app.active_doc().and_then(|d| d.path.clone()).and_then(|p| {
+        let place = super::file::doc_place(app, app.active);
+        crate::place_jobs::workspace_of(app, place)?.root_of(&p)?;
+        Some((place, p.parent()?.to_path_buf()))
+    });
+    let (place, dir) = match file_dir {
+        Some(pd) if app.focus != Focus::Explorer => pd,
+        _ => {
+            ensure_loaded(app);
+            if app.explorer.current().is_some() {
+                let Some(place) = cursor_usable(app) else {
+                    return Ok(());
+                };
+                (place, target_dir(app))
+            } else {
+                let place = app.active_place();
+                let root = crate::place_jobs::workspace_of(app, place)
+                    .and_then(|ws| ws.roots().first().map(|r| r.path.clone()));
+                let root = if place.is_local() {
+                    app.active_root().map(|r| r.path.clone())
+                } else {
+                    root
+                };
+                (
+                    place,
+                    root.unwrap_or_else(|| app.explorer.root().to_path_buf()),
+                )
+            }
+        }
+    };
+    if app.needs_folder_at(place, app.t("explorer.what_new_file")) {
+        return Ok(());
+    }
+    if !usable(app, place, false) {
         return Ok(());
     }
     ensure_loaded(app);
-    let file_dir = app
-        .active_doc()
-        .and_then(|d| d.path.as_deref())
-        .filter(|p| app.workspace.root_of(p).is_some())
-        .and_then(Path::parent)
-        .map(Path::to_path_buf);
-    let dir = match file_dir {
-        Some(dir) if app.focus != Focus::Explorer => dir,
-        _ if app.explorer.current().is_some() => {
-            if on_other_place(app) {
-                return Ok(());
-            }
-            target_dir(app)
-        }
-        _ => app
-            .active_root()
-            .map_or_else(|| app.explorer.root().to_path_buf(), |r| r.path.clone()),
-    };
-    prompt_new_in(app, dir, false);
+    prompt_new_in(app, place, dir, false);
     Ok(())
 }
 
@@ -1827,17 +2123,21 @@ fn new_folder(app: &mut App, _: CmdArgs) -> CmdResult {
     Ok(())
 }
 
-/// ctrl+n in the explorer: File / Folder (File first), then the name prompt.
+/// ctrl+n in the explorer: File / Folder (File first), then the name prompt, on the cursor
+/// row's place.
 fn new_entry(app: &mut App, _: CmdArgs) -> CmdResult {
-    if app.needs_folder(app.t("explorer.what_new")) {
-        return Ok(());
-    }
     ensure_loaded(app);
-    if on_other_place(app) {
+    let Some(place) = cursor_usable(app) else {
+        return Ok(());
+    };
+    if app.needs_folder_at(place, app.t("explorer.what_new")) {
         return Ok(());
     }
     let dir = target_dir(app);
-    let message = app.tf("explorer.create_what", &[("place", &place(app, &dir))]);
+    let message = app.tf(
+        "explorer.create_what",
+        &[("place", &in_dir_label(app, place, &dir))],
+    );
     app.open_dialog(
         DialogWidget::Confirm(ConfirmDialog::new(
             app.t("explorer.new_title"),
@@ -1847,29 +2147,32 @@ fn new_entry(app: &mut App, _: CmdArgs) -> CmdResult {
                 app.t("explorer.button_folder"),
             ],
         )),
-        DialogAction::NewKind { dir },
+        DialogAction::NewKind { place, dir },
     );
     Ok(())
 }
 
 fn prompt_new(app: &mut App, folder: bool) {
-    if app.needs_folder(if folder {
-        app.t("explorer.what_new_folder")
-    } else {
-        app.t("explorer.what_new_file")
-    }) {
-        return;
-    }
     ensure_loaded(app);
-    if on_other_place(app) {
+    let Some(place) = cursor_usable(app) else {
+        return;
+    };
+    if app.needs_folder_at(
+        place,
+        if folder {
+            app.t("explorer.what_new_folder")
+        } else {
+            app.t("explorer.what_new_file")
+        },
+    ) {
         return;
     }
     let dir = target_dir(app);
-    prompt_new_in(app, dir, folder);
+    prompt_new_in(app, place, dir, folder);
 }
 
-/// The name prompt for a new file or folder in `dir`.
-pub fn prompt_new_in(app: &mut App, dir: PathBuf, folder: bool) {
+/// The name prompt for a new file or folder in `dir` of `place`.
+pub fn prompt_new_in(app: &mut App, place: PlaceId, dir: PathBuf, folder: bool) {
     let (title, what) = if folder {
         (
             app.t("explorer.new_folder_title"),
@@ -1883,33 +2186,54 @@ pub fn prompt_new_in(app: &mut App, dir: PathBuf, folder: bool) {
     };
     let label = app.tf(
         "explorer.name_label",
-        &[("what", &what), ("place", &place(app, &dir))],
+        &[("what", &what), ("place", &in_dir_label(app, place, &dir))],
     );
     app.open_dialog(
         DialogWidget::Prompt(PromptDialog::new(title, label, "")),
-        DialogAction::NewEntry { dir, folder },
+        DialogAction::NewEntry { place, dir, folder },
     );
 }
 
-/// Creates the typed file (then opens it) or folder in `dir`.
+/// [`answer_new_at`] on the place whose folders hold `dir` (tests naming a path only).
+#[cfg(test)]
 pub fn answer_new(app: &mut App, widget: DialogWidget, dir: PathBuf, folder: bool, text: &str) {
+    attach(app);
+    let place = place_of_path(app, &dir);
+    answer_new_at(app, place, widget, dir, folder, text);
+}
+
+/// Creates the typed file (then opens it) or folder in `dir` of `place`.
+pub fn answer_new_at(
+    app: &mut App,
+    place: PlaceId,
+    widget: DialogWidget,
+    dir: PathBuf,
+    folder: bool,
+    text: &str,
+) {
     let action = DialogAction::NewEntry {
+        place,
         dir: dir.clone(),
         folder,
     };
+    // The place first: a closed section or a dropped connection is named, not "no folder".
+    let fs = match op_fs(app, place) {
+        Ok(fs) => fs,
+        Err(e) => return reopen_with_error(app, widget, action, e),
+    };
     let path = match vr_fs::validate_name(text)
         .map_err(|e| describe(app, &e))
-        .and_then(|()| within(app, &dir.join(text)))
+        .and_then(|()| within(app, place, &dir.join(text)))
     {
         Ok(p) => p,
         Err(e) => return reopen_with_error(app, widget, action, e),
     };
-    // On a place job: a server call never holds the UI (D93).
-    let fs = app.fs();
+    // On a place job (D93).
     let p = path.clone();
-    let what = op_job(app);
+    let what = op_job(app, place);
     crate::place_jobs::run_paths(
         app,
+        place,
         vec![path.clone()],
         what,
         move || {
@@ -1924,27 +2248,31 @@ pub fn answer_new(app: &mut App, widget: DialogWidget, dir: PathBuf, folder: boo
                 let msg = describe(app, &e);
                 reopen_with_error(app, widget, action, msg);
             }
-            Ok(()) => created(app, &dir, &path, folder),
+            Ok(()) => created(app, place, &dir, &path, folder),
         },
     );
 }
 
-/// The name of a place job of the explorer.
-fn op_job(app: &App) -> String {
+/// The name of a place job of the explorer on `place`.
+fn op_job(app: &App, place: PlaceId) -> String {
     app.tf(
         "rfile.job_op",
-        &[("host", &host(app).unwrap_or_else(|| "localhost".into()))],
+        &[(
+            "host",
+            &host(app, place).unwrap_or_else(|| "localhost".into()),
+        )],
     )
 }
 
-/// After a new entry was made: shown and selected; a new file opens in edit mode.
-fn created(app: &mut App, dir: &Path, path: &Path, folder: bool) {
+/// After a new entry was made on `place`: shown and selected; a new file opens (through its
+/// place) in edit mode.
+fn created(app: &mut App, place: PlaceId, dir: &Path, path: &Path, folder: bool) {
     let (dir, path) = (dir.to_path_buf(), path.to_path_buf());
-    expand_dir(app, &dir);
-    select_path(app, &path);
+    expand_in(app, place, &dir);
+    select_path(app, place, &path);
     if folder {
         app.focus = Focus::Explorer;
-    } else {
+    } else if place.is_local() {
         match app.open_path(&path) {
             // A new file is made to be written: it opens in edit mode (D145, ctrl+n).
             Ok(()) => {
@@ -1953,6 +2281,16 @@ fn created(app: &mut App, dir: &Path, path: &Path, folder: bool) {
             }
             Err(e) => super::search::report_open_error(app, &e),
         }
+    } else {
+        let opened = crate::place_jobs::open_at_then(app, place, path, false, |app, open| {
+            if open {
+                app.focus = Focus::Editor;
+                app.enter_edit_mode();
+            }
+        });
+        if let Some(Err(e)) = opened {
+            app.error(e);
+        }
     }
 }
 
@@ -1960,14 +2298,14 @@ fn created(app: &mut App, dir: &Path, path: &Path, folder: bool) {
 /// act on. `ensure_within` is lexical, so a path inside a linked folder that leads outside
 /// the project passes it; those are refused here (D109), the link itself is not (its folder
 /// is inside).
-fn below_root(app: &App, path: &Path) -> Result<PathBuf, String> {
-    below_root_of(app, &root_for(app, path), path)
+fn below_root(app: &App, place: PlaceId, path: &Path) -> Result<PathBuf, String> {
+    below_root_of(app, place, &root_for(app, place, path), path)
 }
 
-/// [`below_root`] for the workspace root `root` (`/rename` of a file in any root).
-fn below_root_of(app: &App, root: &Path, path: &Path) -> Result<PathBuf, String> {
+/// [`below_root`] for the workspace root `root` of `place` (`/rename` of a file in any root).
+fn below_root_of(app: &App, place: PlaceId, root: &Path, path: &Path) -> Result<PathBuf, String> {
     // No folder: nothing may be renamed, moved or trashed, whatever root the caller names.
-    if app.explorer.roots.is_empty() {
+    if tree_of(app, place).is_none_or(|t| t.roots.is_empty()) {
         return Err(app.t("app.no_folder").to_string());
     }
     let within = |p: &Path| vr_fs::ensure_within(root, p).map_err(|e| describe(app, &e));
@@ -1976,9 +2314,9 @@ fn below_root_of(app: &App, root: &Path, path: &Path) -> Result<PathBuf, String>
     if p == root {
         return Err(app.t("explorer.root_refused").to_string());
     }
-    // A remote window: whether the path really lies inside the root is the helper's check
+    // A server place: whether the path really lies inside the root is the helper's check
     // after resolution (SEC-R12); a local canonicalize would read this disk.
-    if !local_tree(app) {
+    if !place.is_local() {
         return Ok(p);
     }
     if let Some(parent) = p.parent()
@@ -2006,14 +2344,17 @@ fn rename(app: &mut App, _: CmdArgs) -> CmdResult {
     if row.reading {
         return Ok(());
     }
-    if on_other_place(app) {
+    if !usable(app, row.place, row.header) {
         return Ok(());
     }
     if row.depth == 0 {
         app.warn(app.t("explorer.root_refused"));
         return Ok(());
     }
-    let label = app.tf("explorer.rename_label", &[("path", &shown(app, &row.path))]);
+    let label = app.tf(
+        "explorer.rename_label",
+        &[("path", &shown_in(app, row.place, &row.path))],
+    );
     app.open_dialog(
         DialogWidget::Prompt(PromptDialog::new(
             app.t("explorer.rename_title"),
@@ -2022,13 +2363,19 @@ fn rename(app: &mut App, _: CmdArgs) -> CmdResult {
             // unchanged keeps the real name ([`answer_rename`]).
             &crate::ui::safe_text::sanitize(&row.name()),
         )),
-        DialogAction::Rename(row.path),
+        DialogAction::Rename(row.place, row.path),
     );
     Ok(())
 }
 
-/// Renames `path` to the typed name in the same folder; open tabs follow.
-pub fn answer_rename(app: &mut App, widget: DialogWidget, path: PathBuf, text: &str) {
+/// Renames `place`'s `path` to the typed name in the same folder; open tabs follow.
+pub fn answer_rename(
+    app: &mut App,
+    widget: DialogWidget,
+    place: PlaceId,
+    path: PathBuf,
+    text: &str,
+) {
     // The name as the prompt showed it, unchanged: nothing to do (the real name may differ).
     let as_shown = path
         .file_name()
@@ -2036,46 +2383,48 @@ pub fn answer_rename(app: &mut App, widget: DialogWidget, path: PathBuf, text: &
     if as_shown.as_deref() == Some(text) {
         return;
     }
-    let action = DialogAction::Rename(path.clone());
-    let root = root_for(app, &path);
-    rename_then(app, &root, &path, text, move |app, r, _| match r {
-        Ok(Some(to)) => select_path(app, &to),
+    let action = DialogAction::Rename(place, path.clone());
+    let root = root_for(app, place, &path);
+    rename_then(app, place, &root, &path, text, move |app, r, _| match r {
+        Ok(Some(to)) => select_path(app, place, &to),
         Ok(None) => {}
         Err(e) => reopen_with_error(app, widget, action, e),
     });
 }
 
-/// [`rename_in`] whose answer goes to `then` (with [`crate::place_jobs::When`]): in a remote
-/// window the server's rename runs on a place job (D93).
+/// [`rename_in`] of `place` whose answer goes to `then` (with [`crate::place_jobs::When`]): a
+/// server's rename runs on a place job (D93).
 pub fn rename_then<R: 'static>(
     app: &mut App,
+    place: PlaceId,
     root: &Path,
     path: &Path,
     text: &str,
     then: impl FnOnce(&mut App, Result<Option<PathBuf>, String>, crate::place_jobs::When) -> R + 'static,
 ) -> Option<R> {
     let checked = (|| {
+        let fs = op_fs(app, place)?;
         vr_fs::validate_name(text).map_err(|e| describe(app, &e))?;
-        let from = below_root_of(app, root, path)?;
+        let from = below_root_of(app, place, root, path)?;
         let parent = from.parent().map(Path::to_path_buf).unwrap_or_default();
         let to = vr_fs::ensure_within(root, &parent.join(text)).map_err(|e| describe(app, &e))?;
         if from != to {
-            check_tab_free(app, &from, &to)?;
+            check_tab_free(app, place, &from, &to)?;
         }
-        Ok((from, to))
+        Ok((from, to, fs))
     })();
-    let (from, to) = match checked {
+    let (from, to, fs) = match checked {
         Ok(ft) => ft,
         Err(e) => return Some(then(app, Err(e), crate::place_jobs::When::Now)),
     };
     if from == to {
         return Some(then(app, Ok(None), crate::place_jobs::When::Now));
     }
-    let fs = app.fs();
     let (f, t) = (from.clone(), to.clone());
-    let what = op_job(app);
+    let what = op_job(app, place);
     crate::place_jobs::run_paths(
         app,
+        place,
         vec![from.clone(), to.clone()],
         what,
         move || fs.rename(&f, &t),
@@ -2083,8 +2432,8 @@ pub fn rename_then<R: 'static>(
             let r = match r {
                 Err(e) => Err(describe(app, &e)),
                 Ok(()) => {
-                    retarget(app, &from, &to);
-                    refresh_after(app, &[&from, &to]);
+                    retarget(app, place, &from, &to);
+                    refresh_after(app, place, &[&from, &to]);
                     Ok(Some(to))
                 }
             };
@@ -2096,15 +2445,29 @@ pub fn rename_then<R: 'static>(
 /// Renames `path` (strictly below the workspace root `root`) to the name `text` in the same
 /// folder, with the explorer's checks: one valid name, inside the root, never over an
 /// existing path or a path an open tab holds. Open tabs follow. `Ok(None)`: the same name.
+#[cfg(test)]
 pub fn rename_in(
     app: &mut App,
     root: &Path,
     path: &Path,
     text: &str,
 ) -> Result<Option<PathBuf>, String> {
+    attach(app);
+    let place = place_of_path(app, path);
+    rename_in_at(app, place, root, path, text)
+}
+
+/// [`rename_in`] of `place`'s `path` (`/rename` of the active file, on that file's own place).
+pub fn rename_in_at(
+    app: &mut App,
+    place: PlaceId,
+    root: &Path,
+    path: &Path,
+    text: &str,
+) -> Result<Option<PathBuf>, String> {
     // A server answer later than the UI budget is applied when it comes, its error as a
     // notice; until then this says nothing was renamed yet.
-    rename_then(app, root, path, text, |app, r, when| {
+    rename_then(app, place, root, path, text, |app, r, when| {
         if when == crate::place_jobs::When::Late
             && let Err(e) = &r
         {
@@ -2119,7 +2482,7 @@ pub fn rename_in(
 /// included, and the watcher and the project search results follow them; so do the
 /// recent-files list and the git marks (the old path's are dropped, the new path asks
 /// afresh). Every rename and move (F2, the menu, `/rename`, cut + paste, Move to) ends here.
-fn retarget(app: &mut App, from: &Path, to: &Path) {
+fn retarget(app: &mut App, place: PlaceId, from: &Path, to: &Path) {
     let moved_path = |old: &Path| -> Option<PathBuf> {
         let rest = old.strip_prefix(from).ok()?;
         Some(if rest.as_os_str().is_empty() {
@@ -2129,7 +2492,14 @@ fn retarget(app: &mut App, from: &Path, to: &Path) {
         })
     };
     let mut moved = Vec::new();
-    for doc in &mut app.docs {
+    // Only `place`'s tabs follow: a tab of another place on the same path is another file and
+    // keeps its path (SEC-S2).
+    for (doc, _) in app
+        .docs
+        .iter_mut()
+        .zip(&app.views)
+        .filter(|(_, v)| v.place == place)
+    {
         let Some(old) = doc.path.clone() else {
             continue;
         };
@@ -2140,55 +2510,67 @@ fn retarget(app: &mut App, from: &Path, to: &Path) {
         moved.push((old, new));
     }
     for (old, new) in &moved {
-        app.rewatch(Some(old), new);
-        app.git.forget_doc(old);
-        app.git.forget_doc(new);
+        app.rewatch(place, Some(old), new);
+        if place.is_local() {
+            app.git.forget_doc(old);
+            app.git.forget_doc(new);
+        }
     }
-    // Oldest first, so the moved entries keep their order at the front of the list.
-    let recent: Vec<(PathBuf, PathBuf)> = app
-        .recent_files
-        .entries
-        .iter()
-        .rev()
-        .filter_map(|old| moved_path(old).map(|new| (old.clone(), new)))
-        .collect();
-    for (old, new) in recent {
-        app.recent_file_renamed(&old, &new);
+    // The recent-files list holds LOCAL's files only (AC-R20).
+    if place.is_local() {
+        // Oldest first, so the moved entries keep their order at the front of the list.
+        let recent: Vec<(PathBuf, PathBuf)> = app
+            .recent_files
+            .entries
+            .iter()
+            .rev()
+            .filter_map(|old| moved_path(old).map(|new| (old.clone(), new)))
+            .collect();
+        for (old, new) in recent {
+            app.recent_file_renamed(&old, &new);
+        }
     }
-    super::search::paths_moved(app, from, to);
+    super::search::paths_moved(app, place, from, to);
     app.dirty = true;
 }
 
-/// Refuses moving `from` to `to` while a tab not under `from` holds `to` or a path under it
-/// (a tab whose file was deleted on disk keeps its path, D82): one path never gets two tabs
-/// (D95), as Save As refuses too.
-fn check_tab_free(app: &App, from: &Path, to: &Path) -> Result<(), String> {
+/// Refuses moving `from` to `to` of `place` while a tab of that place not under `from` holds
+/// `to` or a path under it (a tab whose file was deleted on disk keeps its path, D82): one
+/// path never gets two tabs (D95), as Save As refuses too.
+fn check_tab_free(app: &App, place: PlaceId, from: &Path, to: &Path) -> Result<(), String> {
     // An existing `to` is refused by vr-fs as taken; only a name free on disk can still be
     // held by a tab.
-    // (A remote window has no local stat: the tabs are checked in every case.)
+    // (A server place has no local stat: the tabs are checked in every case.)
     // place: guarded (local window only)
-    if local_tree(app) && to.symlink_metadata().is_ok() {
+    if place.is_local() && to.symlink_metadata().is_ok() {
         return Ok(());
     }
     let held = app
         .docs
         .iter()
-        .filter_map(|d| d.path.as_deref())
+        .zip(&app.views)
+        .filter(|(_, v)| v.place == place)
+        .filter_map(|(d, _)| d.path.as_deref())
         .find(|p| p.starts_with(to) && !p.starts_with(from));
     match held {
-        Some(p) => Err(app.tf("explorer.open_in_tab", &[("path", &shown(app, p))])),
+        Some(p) => Err(app.tf(
+            "explorer.open_in_tab",
+            &[("path", &shown_in(app, place, p))],
+        )),
         None => Ok(()),
     }
 }
 
-/// Re-reads the shown folders holding `paths` after an operation of ours.
-fn refresh_after(app: &mut App, paths: &[&Path]) {
+/// Re-reads the shown folders of `place` holding `paths` after an operation of ours.
+fn refresh_after(app: &mut App, place: PlaceId, paths: &[&Path]) {
     attach(app);
-    for p in paths {
-        if let Some(parent) = p.parent() {
-            app.explorer.reload(parent);
+    if let Some(tree) = tree_of_mut(app, place) {
+        for p in paths {
+            if let Some(parent) = p.parent() {
+                tree.reload(parent);
+            }
+            tree.reload(p);
         }
-        app.explorer.reload(p);
     }
     app.explorer.rebuild();
 }
@@ -2219,7 +2601,7 @@ fn remember(app: &mut App, cut: bool) {
         return;
     }
     let args: [(&str, &dyn std::fmt::Display); 2] = [
-        ("list", &list(app, &paths)),
+        ("list", &list(app, targets_place(app), &paths)),
         ("key", &app.key_hint("explorer.paste")),
     ];
     let msg = if cut {
@@ -2261,7 +2643,7 @@ enum CopyFail {
 /// name is never replaced (vr-fs refuses it atomically), the next "copy" name is tried instead.
 /// Runs on a place job in a remote window (D93), so it touches nothing of the `App`.
 fn copy_free(
-    fs: &dyn vr_fs::WorkspaceFs,
+    fs: &OpFs,
     root: &Path,
     from: &Path,
     name: &str,
@@ -2303,28 +2685,37 @@ fn paste(app: &mut App, _: CmdArgs) -> CmdResult {
         app.warn(app.t("explorer.cross_place"));
         return Ok(());
     }
-    if on_other_place(app) {
+    let Some(place) = cursor_usable(app) else {
         return Ok(());
-    }
-    let dest = match within(app, &target_dir(app)) {
+    };
+    let dest = match within(app, place, &target_dir(app)) {
         Ok(d) => d,
+        Err(e) => anyhow::bail!(e),
+    };
+    let fs = match op_fs(app, place) {
+        Ok(fs) => fs,
         Err(e) => anyhow::bail!(e),
     };
     if app.explorer.cut {
         // A cut is pasted once; whatever did not move stays where it was.
         let paths = std::mem::take(&mut app.explorer.copied);
         app.explorer.cut = false;
-        move_and_finish(app, paths, dest, None);
+        move_and_finish(app, place, paths, dest, None);
         return Ok(());
     }
     let mut items = Vec::new();
     let mut errors = Vec::new();
     for src in app.explorer.copied.clone() {
-        let named = within(app, &src).and_then(|from| {
+        let named = within(app, place, &src).and_then(|from| {
             let name = from
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
-                .ok_or_else(|| app.tf("explorer.no_file_name", &[("path", &shown(app, &from))]))?;
+                .ok_or_else(|| {
+                    app.tf(
+                        "explorer.no_file_name",
+                        &[("path", &shown_in(app, place, &from))],
+                    )
+                })?;
             Ok((from, name))
         });
         match named {
@@ -2332,21 +2723,21 @@ fn paste(app: &mut App, _: CmdArgs) -> CmdResult {
             Err(e) => errors.push(e),
         }
     }
-    let root = root_for(app, &dest);
-    let fs = app.fs();
+    let root = root_for(app, place, &dest);
     let d = dest.clone();
-    let what = op_job(app);
+    let what = op_job(app, place);
     // The copies read their sources and land in `dest`.
     let mut keys: Vec<PathBuf> = items.iter().map(|(from, _)| from.clone()).collect();
     keys.push(dest.clone());
     crate::place_jobs::run_paths(
         app,
+        place,
         keys,
         what,
         move || {
             items
                 .into_iter()
-                .map(|(from, name)| copy_free(&*fs, &root, &from, &name, &d))
+                .map(|(from, name)| copy_free(&fs, &root, &from, &name, &d))
                 .collect::<Vec<_>>()
         },
         move |app, results, _| {
@@ -2360,21 +2751,28 @@ fn paste(app: &mut App, _: CmdArgs) -> CmdResult {
                     }
                 }
             }
-            finish_batch(app, &dest, &made, &errors, false);
+            finish_batch(app, place, &dest, &made, &errors, false);
         },
     );
     Ok(())
 }
 
-/// After a paste or move: re-read `dest`, show it open with the first new item selected,
-/// and report what worked and each failure.
-fn finish_batch(app: &mut App, dest: &Path, made: &[PathBuf], errors: &[String], moved: bool) {
+/// After a paste or move on `place`: re-read `dest`, show it open with the first new item
+/// selected, and report what worked and each failure.
+fn finish_batch(
+    app: &mut App,
+    place: PlaceId,
+    dest: &Path,
+    made: &[PathBuf],
+    errors: &[String],
+    moved: bool,
+) {
     attach(app);
     app.explorer.reload_all();
     if !made.is_empty() {
-        expand_dir(app, dest);
-        select_path(app, &made[0]);
-        let args: [(&str, &dyn std::fmt::Display); 1] = [("list", &list(app, made))];
+        expand_in(app, place, dest);
+        select_path(app, place, &made[0]);
+        let args: [(&str, &dyn std::fmt::Display); 1] = [("list", &list(app, place, made))];
         let msg = if moved {
             app.tf("explorer.moved", &args)
         } else {
@@ -2395,9 +2793,9 @@ fn finish_batch(app: &mut App, dest: &Path, made: &[PathBuf], errors: &[String],
 /// Asks for the folder to move the selection into.
 fn move_selection(app: &mut App, _: CmdArgs) -> CmdResult {
     ensure_loaded(app);
-    if targets_elsewhere(app) {
+    let Some(place) = targets_usable(app) else {
         return Ok(());
-    }
+    };
     let (paths, had_root) = targets(app);
     if paths.is_empty() {
         if had_root {
@@ -2406,32 +2804,65 @@ fn move_selection(app: &mut App, _: CmdArgs) -> CmdResult {
         return Ok(());
     }
     let from_dir = paths[0].parent().map(Path::to_path_buf).unwrap_or_default();
-    let label = if app.explorer.is_multi() {
-        app.tf("explorer.move_label_multi", &[("list", &list(app, &paths))])
+    let multi = tree_of(app, place).is_some_and(Explorer::is_multi);
+    let label = if multi {
+        app.tf(
+            "explorer.move_label_multi",
+            &[("list", &list(app, place, &paths))],
+        )
     } else {
-        app.tf("explorer.move_label", &[("list", &list(app, &paths))])
+        app.tf(
+            "explorer.move_label",
+            &[("list", &list(app, place, &paths))],
+        )
     };
-    let initial = app.display_path(&from_dir);
+    let initial = if place.is_local() {
+        app.display_path(&from_dir)
+    } else {
+        shown_in(app, place, &from_dir)
+    };
     app.open_dialog(
         DialogWidget::Prompt(PromptDialog::new(
             app.t("explorer.move_title"),
             label,
             &initial,
         )),
-        DialogAction::MoveTo(paths),
+        DialogAction::MoveTo(place, paths),
     );
     Ok(())
 }
 
-/// Moves each path into the typed folder (never over an existing name); tabs follow.
+/// [`answer_move_at`] on the place whose folders hold the first path (tests naming paths
+/// only).
+#[cfg(test)]
 pub fn answer_move(app: &mut App, widget: DialogWidget, paths: Vec<PathBuf>, text: &str) {
-    let action = DialogAction::MoveTo(paths.clone());
-    let from_root = paths
+    attach(app);
+    let place = paths
         .first()
-        .map_or_else(|| app.explorer.root().to_path_buf(), |p| root_for(app, p));
-    let typed = typed_folder(app, text, &from_root);
-    let dest = match within(app, &typed) {
-        Ok(d) if root_for(app, &d) != from_root => {
+        .map_or(app.explorer.place, |p| place_of_path(app, p));
+    answer_move_at(app, place, widget, paths, text);
+}
+
+/// Moves each path of `place` into the typed folder (never over an existing name); tabs
+/// follow.
+pub fn answer_move_at(
+    app: &mut App,
+    place: PlaceId,
+    widget: DialogWidget,
+    paths: Vec<PathBuf>,
+    text: &str,
+) {
+    let action = DialogAction::MoveTo(place, paths.clone());
+    if let Err(e) = op_fs(app, place) {
+        return reopen_with_error(app, widget, action, e);
+    }
+    let from_root = match paths.first() {
+        Some(p) => root_for(app, place, p),
+        None => tree_of(app, place).map_or_else(PathBuf::new, |t| t.root().to_path_buf()),
+    };
+    let typed = typed_folder(app, place, text, &from_root);
+    let dest = match within(app, place, &typed) {
+        Ok(d) if root_for(app, place, &d) != from_root => {
             let msg = cross_root(app, &paths[0]);
             return reopen_with_error(app, widget, action, msg);
         }
@@ -2439,22 +2870,21 @@ pub fn answer_move(app: &mut App, widget: DialogWidget, paths: Vec<PathBuf>, tex
         Err(e) => return reopen_with_error(app, widget, action, e),
     };
     // Whether it is a folder is asked in the same place job as the moves.
-    move_and_finish(app, paths, dest, Some((widget, action)));
+    move_and_finish(app, place, paths, dest, Some((widget, action)));
 }
 
 /// A folder typed in the Move prompt as the explorer shows paths: relative to the project
 /// folder with one root; with several, `root-name/path` (a path that does not start with a
 /// root name stays in `from_root`). Absolute paths are taken as typed.
-fn typed_folder(app: &App, text: &str, from_root: &Path) -> PathBuf {
+fn typed_folder(app: &App, place: PlaceId, text: &str, from_root: &Path) -> PathBuf {
     let typed = Path::new(text);
     if typed.is_absolute() {
         return typed.to_path_buf();
     }
-    if app.explorer.is_multi() {
+    if let Some(tree) = tree_of(app, place).filter(|t| t.is_multi()) {
         let mut parts = typed.components();
         if let Some(first) = parts.next()
-            && let Some(r) = app
-                .explorer
+            && let Some(r) = tree
                 .roots
                 .iter()
                 .find(|r| first.as_os_str() == r.name.as_str())
@@ -2472,15 +2902,25 @@ fn typed_folder(app: &App, text: &str, from_root: &Path) -> PathBuf {
 /// same place job as the moves, D93).
 fn move_and_finish(
     app: &mut App,
+    place: PlaceId,
     paths: Vec<PathBuf>,
     dest: PathBuf,
     reopen: Option<(DialogWidget, DialogAction)>,
 ) {
-    let (todo, mut errors) = plan_moves(app, paths, &dest);
-    let fs = app.fs();
+    let fs = match op_fs(app, place) {
+        Ok(fs) => fs,
+        Err(e) => {
+            match reopen {
+                Some((widget, action)) => reopen_with_error(app, widget, action, e),
+                None => app.warn(e),
+            }
+            return;
+        }
+    };
+    let (todo, mut errors) = plan_moves(app, place, paths, &dest);
     let d = dest.clone();
     let check = reopen.is_some();
-    let what = op_job(app);
+    let what = op_job(app, place);
     // Each moved path and the name it takes in `dest`.
     let keys = todo
         .iter()
@@ -2493,6 +2933,7 @@ fn move_and_finish(
         .collect();
     crate::place_jobs::run_paths(
         app,
+        place,
         keys,
         what,
         move || {
@@ -2510,7 +2951,10 @@ fn move_and_finish(
         },
         move |app, done, _| {
             let Some(done) = done else {
-                let msg = app.tf("explorer.not_a_folder", &[("path", &shown(app, &dest))]);
+                let msg = app.tf(
+                    "explorer.not_a_folder",
+                    &[("path", &shown_in(app, place, &dest))],
+                );
                 if let Some((widget, action)) = reopen {
                     reopen_with_error(app, widget, action, msg);
                 }
@@ -2520,40 +2964,45 @@ fn move_and_finish(
             for (from, r) in done {
                 match r {
                     Ok(to) => {
-                        retarget(app, &from, &to);
+                        retarget(app, place, &from, &to);
                         moved.push(to);
                     }
                     Err(e) => errors.push(describe(app, &e)),
                 }
             }
-            finish_batch(app, &dest, &moved, &errors, true);
+            finish_batch(app, place, &dest, &moved, &errors, true);
         },
     );
 }
 
-/// The checks of a move into `dest`, before any file call: the paths to move and one message
-/// per path refused.
-fn plan_moves(app: &App, paths: Vec<PathBuf>, dest: &Path) -> (Vec<PathBuf>, Vec<String>) {
+/// The checks of a move into `dest` of `place`, before any file call: the paths to move and
+/// one message per path refused.
+fn plan_moves(
+    app: &App,
+    place: PlaceId,
+    paths: Vec<PathBuf>,
+    dest: &Path,
+) -> (Vec<PathBuf>, Vec<String>) {
     let mut moved = Vec::new();
     let mut errors = Vec::new();
-    let dest_root = root_for(app, dest);
+    let dest_root = root_for(app, place, dest);
     // `dest` is lexical: a folder link inside this root can lead into another root, where
     // the move would land (D292). One canonicalize per batch.
-    if really_in_another_root(app, dest, &dest_root) {
+    if really_in_another_root(app, place, dest, &dest_root) {
         for p in &paths {
             errors.push(cross_root(app, p));
         }
         return (moved, errors);
     }
     for p in paths {
-        let from = match below_root(app, &p) {
+        let from = match below_root(app, place, &p) {
             Ok(f) => f,
             Err(e) => {
                 errors.push(e);
                 continue;
             }
         };
-        if root_for(app, &from) != dest_root {
+        if root_for(app, place, &from) != dest_root {
             errors.push(cross_root(app, &from));
             continue;
         }
@@ -2561,7 +3010,7 @@ fn plan_moves(app: &App, paths: Vec<PathBuf>, dest: &Path) -> (Vec<PathBuf>, Vec
             continue;
         }
         if let Some(name) = from.file_name()
-            && let Err(e) = check_tab_free(app, &from, &dest.join(name))
+            && let Err(e) = check_tab_free(app, place, &from, &dest.join(name))
         {
             errors.push(e);
             continue;
@@ -2623,45 +3072,41 @@ pub(crate) fn targets_place(app: &App) -> PlaceId {
     }
 }
 
-/// [`targets`] are on another place's section: refused with one notice naming it.
-fn targets_elsewhere(app: &mut App) -> bool {
-    let place = targets_place(app);
-    if place == app.explorer.place {
-        return false;
-    }
-    refuse_other_place(app, place);
-    true
-}
-
-/// "a.txt, src/b.rs and 3 more".
-fn list(app: &App, paths: &[PathBuf]) -> String {
-    let mut names: Vec<String> = paths.iter().take(LIST_MAX).map(|p| shown(app, p)).collect();
+/// "a.txt, src/b.rs and 3 more" (paths of `place`).
+fn list(app: &App, place: PlaceId, paths: &[PathBuf]) -> String {
+    let mut names: Vec<String> = paths
+        .iter()
+        .take(LIST_MAX)
+        .map(|p| shown_in(app, place, p))
+        .collect();
     if paths.len() > LIST_MAX {
         names.push(app.tf("explorer.and_more", &[("n", &(paths.len() - LIST_MAX))]));
     }
     names.join(", ")
 }
 
-/// Open tabs of `path` or of files under it.
-fn tabs_under(app: &App, paths: &[PathBuf]) -> Vec<usize> {
+/// Open tabs of `place` on `path` or on files under it (a tab of another place on the same
+/// path is another file).
+fn tabs_under(app: &App, place: PlaceId, paths: &[PathBuf]) -> Vec<usize> {
     (0..app.docs.len())
         .filter(|&i| {
-            app.docs[i]
-                .path
-                .as_deref()
-                .is_some_and(|d| paths.iter().any(|p| d.starts_with(p)))
+            app.views.get(i).is_some_and(|v| v.place == place)
+                && app.docs[i]
+                    .path
+                    .as_deref()
+                    .is_some_and(|d| paths.iter().any(|p| d.starts_with(p)))
         })
         .collect()
 }
 
-/// The server as the delete dialog and its notices name it, in a remote window: the ssh target
-/// the user connected to (checked by the one target validator); the server's own host word
-/// only for a place made without the connect flow.
-pub(crate) fn host(app: &App) -> Option<String> {
-    if let Some(target) = app.remote_target() {
-        return Some(host_label(target));
+/// The server as the delete dialog and its notices name it, for `place`: `None` for LOCAL,
+/// else the ssh target the user connected to (checked by the one target validator), the
+/// server's own host word only for a place made without the connect flow.
+pub(crate) fn host(app: &App, place: PlaceId) -> Option<String> {
+    if place.is_local() {
+        return None;
     }
-    app.remote().map(|r| host_label(&r.info().host))
+    Some(host_label(&crate::ai::remote::host(app, place)))
 }
 
 /// Characters of a host name the delete dialog and its notices show.
@@ -2684,9 +3129,9 @@ pub(crate) fn host_label(raw: &str) -> String {
 /// permanently on the server (D35: no trash there); Cancel is the default button.
 fn delete(app: &mut App, _: CmdArgs) -> CmdResult {
     ensure_loaded(app);
-    if targets_elsewhere(app) {
+    let Some(place) = targets_usable(app) else {
         return Ok(());
-    }
+    };
     let (paths, had_root) = targets(app);
     if paths.is_empty() {
         if had_root {
@@ -2695,26 +3140,29 @@ fn delete(app: &mut App, _: CmdArgs) -> CmdResult {
         return Ok(());
     }
     let what = if paths.len() == 1 {
-        shown(app, &paths[0])
+        shown_in(app, place, &paths[0])
     } else {
         app.tf(
             "explorer.n_items",
-            &[("n", &paths.len()), ("list", &list(app, &paths))],
+            &[("n", &paths.len()), ("list", &list(app, place, &paths))],
         )
     };
-    let host = host(app);
+    let host = host(app, place);
     let mut msg = match &host {
         // No trash on the server (D35): the words say it is gone for good.
         Some(_) => app.tf("rexplorer.delete_ask", &[("what", &what)]),
         None => app.tf("explorer.trash_ask", &[("what", &what)]),
     };
-    let unsaved: Vec<PathBuf> = tabs_under(app, &paths)
+    let unsaved: Vec<PathBuf> = tabs_under(app, place, &paths)
         .into_iter()
         .filter(|&i| app.docs[i].is_modified())
         .filter_map(|i| app.docs[i].path.clone())
         .collect();
     if !unsaved.is_empty() {
-        msg.push_str(&app.tf("explorer.trash_unsaved", &[("list", &list(app, &unsaved))]));
+        msg.push_str(&app.tf(
+            "explorer.trash_unsaved",
+            &[("list", &list(app, place, &unsaved))],
+        ));
     }
     if had_root {
         msg.push_str(if host.is_some() {
@@ -2736,23 +3184,42 @@ fn delete(app: &mut App, _: CmdArgs) -> CmdResult {
         ),
     };
     dialog.selected = 1;
-    app.open_dialog(DialogWidget::Confirm(dialog), DialogAction::Trash(paths));
+    app.open_dialog(
+        DialogWidget::Confirm(dialog),
+        DialogAction::Trash(place, paths),
+    );
     Ok(())
 }
 
-/// Move to Trash (Delete Permanently in a remote window): unsaved buffers of the paths go to recovery first (nothing is trashed
-/// when that fails); then each path is trashed and reported on its own. `paths` come from
-/// `targets`, nested paths already dropped.
+/// [`answer_trash_at`] on the place whose folders hold the first path (tests naming paths
+/// only).
+#[cfg(test)]
 pub fn answer_trash(app: &mut App, paths: &[PathBuf]) {
+    attach(app);
+    let place = paths
+        .first()
+        .map_or(app.explorer.place, |p| place_of_path(app, p));
+    answer_trash_at(app, place, paths);
+}
+
+/// Move to Trash on LOCAL, Delete Permanently on a server place: unsaved buffers of the paths
+/// go to recovery first (nothing is deleted when that fails); then each path is deleted and
+/// reported on its own. `paths` come from `targets`, nested paths already dropped.
+pub fn answer_trash_at(app: &mut App, place: PlaceId, paths: &[PathBuf]) {
+    // A disconnected place deletes nothing (and keeps every tab): one notice names it.
+    let fs = match op_fs(app, place) {
+        Ok(fs) => fs,
+        Err(e) => return app.warn(e),
+    };
     let mut errors = Vec::new();
     let mut checked = Vec::new();
     for p in paths {
-        match below_root(app, p) {
+        match below_root(app, place, p) {
             Ok(c) => checked.push(c),
             Err(e) => errors.push(e),
         }
     }
-    let open = tabs_under(app, &checked);
+    let open = tabs_under(app, place, &checked);
     let kept = match app.keep_discarded(&open) {
         Ok(files) => files,
         Err(e) => {
@@ -2767,21 +3234,21 @@ pub fn answer_trash(app: &mut App, paths: &[PathBuf]) {
         .filter_map(|&i| app.docs.get(i))
         .map(|d| (d.id(), d.buffer.revision()))
         .collect();
-    let host = host(app);
+    let host = host(app, place);
     if host.is_some() {
         // Permanent, after "Delete permanently on {host}?" (D35), on a place job (D93).
-        let fs = app.fs();
-        let what = op_job(app);
+        let what = op_job(app, place);
         crate::place_jobs::run_paths(
             app,
+            place,
             checked.clone(),
             what,
             move || fs.delete(&checked),
-            move |app, results, _| finish_trash(app, results, errors, kept, host, &snap),
+            move |app, results, _| finish_trash(app, place, results, errors, kept, host, &snap),
         );
     } else {
         let results = app.trash.trash(&checked);
-        finish_trash(app, results, errors, kept, host, &snap);
+        finish_trash(app, place, results, errors, kept, host, &snap);
     }
 }
 
@@ -2789,6 +3256,7 @@ pub fn answer_trash(app: &mut App, paths: &[PathBuf]) {
 /// what went and one names each failure.
 fn finish_trash(
     app: &mut App,
+    place: PlaceId,
     results: vr_fs::BatchResult,
     mut errors: Vec<String>,
     kept: Vec<PathBuf>,
@@ -2803,12 +3271,12 @@ fn finish_trash(
         }
     }
     let mut edited = Vec::new();
-    let mut close = tabs_under(app, &done);
+    let mut close = tabs_under(app, place, &done);
     close.sort_unstable();
     for i in close.into_iter().rev() {
         let d = &app.docs[i];
         if d.is_modified() && !snap.contains(&(d.id(), d.buffer.revision())) {
-            let name = shown(app, d.path.as_deref().unwrap_or(Path::new("")));
+            let name = shown_in(app, place, d.path.as_deref().unwrap_or(Path::new("")));
             app.docs[i].set_disk_state(vr_core::DiskState::DeletedOnDisk);
             edited.push(name);
         } else {
@@ -2820,14 +3288,14 @@ fn finish_trash(
         app.warn(app.tf("rfile.kept_deleted", &[("list", &edited.join(", "))]));
     }
     let refs: Vec<&Path> = done.iter().map(PathBuf::as_path).collect();
-    refresh_after(app, &refs);
+    refresh_after(app, place, &refs);
     if !done.is_empty() {
         let mut msg = match &host {
             Some(h) => app.tf(
                 "rexplorer.deleted",
-                &[("list", &list(app, &done)), ("host", h)],
+                &[("list", &list(app, place, &done)), ("host", h)],
             ),
-            None => app.tf("explorer.trashed", &[("list", &list(app, &done))]),
+            None => app.tf("explorer.trashed", &[("list", &list(app, place, &done))]),
         };
         if !kept.is_empty() {
             let files: Vec<String> = kept.iter().map(|f| f.display().to_string()).collect();
@@ -2906,18 +3374,30 @@ fn reveal(app: &mut App, _: CmdArgs) -> CmdResult {
     let Some(path) = app.active_doc().and_then(|d| d.path.clone()) else {
         return Ok(());
     };
-    reveal_path(app, &path);
+    // In the tree of the file's own place: a server file is shown in its section.
+    let place = super::file::doc_place(app, app.active);
+    if !usable(app, place, false) {
+        return Ok(());
+    }
+    reveal_at(app, place, &path);
     Ok(())
 }
 
 /// Expands every folder between the root and `path` and selects `path` when it is shown.
 pub fn reveal_path(app: &mut App, path: &Path) {
-    let root = root_for(app, path);
+    reveal_at(app, app.explorer.place, path);
+}
+
+/// [`reveal_path`] in the tree of `place`.
+fn reveal_at(app: &mut App, place: PlaceId, path: &Path) {
+    let root = root_for(app, place, path);
     if !path.starts_with(&root) {
         let msg = app.tf("explorer.outside_project", &[("path", &path.display())]);
         app.info(msg);
         return;
     }
+    let expanded =
+        |app: &App, dir: &Path| tree_of(app, place).is_some_and(|t| t.expanded.contains(dir));
     // Root first: each step must be listed in its parent before the next folder is opened,
     // so a folder the tree hides is never expanded (nor watched).
     let mut steps: Vec<&Path> = path
@@ -2929,40 +3409,42 @@ pub fn reveal_path(app: &mut App, path: &Path) {
         let Some(parent) = step.parent() else {
             return;
         };
-        if !app.explorer.expanded.contains(parent) {
-            expand_dir(app, parent);
-            if !app.explorer.expanded.contains(parent) {
-                // Unreadable: expand_dir said so.
+        if !expanded(app, parent) {
+            expand_in(app, place, parent);
+            if !expanded(app, parent) {
+                // Unreadable: expand_in said so.
                 return;
             }
         }
-        if !listed(app, parent, step) {
+        if !listed(app, place, parent, step) {
             // The listing may predate the file; read it once more before giving up.
-            app.explorer.reload(parent);
+            if let Some(tree) = tree_of_mut(app, place) {
+                tree.reload(parent);
+            }
             app.explorer.rebuild();
         }
-        if !listed(app, parent, step) {
-            let msg = not_shown_reason(app, path);
+        if !listed(app, place, parent, step) {
+            let msg = not_shown_reason(app, place, path);
             app.info(msg);
             return;
         }
     }
-    select_path(app, path);
+    select_path(app, place, path);
 }
 
-/// `child` is in the listing of the expanded folder `dir`.
-fn listed(app: &App, dir: &Path, child: &Path) -> bool {
-    app.explorer
-        .children
-        .get(dir)
+/// `child` is in the listing of `place`'s expanded folder `dir`.
+fn listed(app: &App, place: PlaceId, dir: &Path, child: &Path) -> bool {
+    tree_of(app, place)
+        .and_then(|t| t.children.get(dir))
         .is_some_and(|nodes| nodes.iter().any(|n| n.path == child))
 }
 
-/// Why `path` has no row, and how to show it (reveal never turns a filter off itself).
-fn not_shown_reason(app: &App, path: &Path) -> String {
-    let rel = shown(app, path);
+/// Why `place`'s `path` has no row, and how to show it (reveal never turns a filter off
+/// itself).
+fn not_shown_reason(app: &App, place: PlaceId, path: &Path) -> String {
+    let rel = shown_in(app, place, path);
     let names: Vec<String> = path
-        .strip_prefix(root_for(app, path))
+        .strip_prefix(root_for(app, place, path))
         .unwrap_or(path)
         .components()
         .map(|c| c.as_os_str().to_string_lossy().into_owned())
@@ -2977,7 +3459,7 @@ fn not_shown_reason(app: &App, path: &Path) -> String {
     if names.iter().any(|n| n == ".git") {
         app.tf("explorer.nr_git", &[("path", &rel)])
     // place: guarded (local window only)
-    } else if local_tree(app) && path.symlink_metadata().is_err() {
+    } else if place.is_local() && path.symlink_metadata().is_err() {
         app.tf("explorer.nr_missing", &[("path", &rel)])
     } else if !app.explorer.tree.show_hidden() && names.iter().any(|n| n.starts_with('.')) {
         app.tf(
@@ -3007,19 +3489,22 @@ fn toggle_ignored(app: &mut App, _: CmdArgs) -> CmdResult {
 }
 
 /// The folder row under the cursor (a root or a folder; never a file, a link or a root whose
-/// folder is gone), as a canonical path for the search scope.
+/// folder is gone), as a path for the search scope of the row's place: canonical on LOCAL, as
+/// listed on a live server place (its helper confines the search).
 pub fn folder_under_cursor(app: &App) -> Option<PathBuf> {
     let row = app.explorer.current()?;
-    // Search scopes the window's own folders only: another place's row (or a header) is no
-    // folder of theirs, even when a path of the same name is.
-    if row.kind != NodeKind::Dir || row.missing || row.header || row.place != app.explorer.place {
+    // A header is no folder; a folder of another place is searched only in that place, even
+    // when a path of the same name is LOCAL's.
+    if row.kind != NodeKind::Dir || row.missing || row.header {
         return None;
     }
-    if !local_tree(app) {
-        // No local canonicalize: the server path as listed (its helper confines the search).
-        return super::search::in_workspace(app, &row.path).then(|| row.path.clone());
+    if !row.place.is_local() {
+        let live = app.explorer.section(row.place).is_some_and(|s| s.live);
+        // No local canonicalize: the server path as listed.
+        return (live && super::search::in_workspace_at(app, row.place, &row.path))
+            .then(|| row.path.clone());
     }
-    // place: guarded (a remote window returned above)
+    // place: guarded (a server row returned above)
     let canon = row.path.canonicalize().ok()?;
     // A child of an expanded link can resolve outside the workspace.
     super::search::in_workspace(app, &canon).then_some(canon)
@@ -3027,11 +3512,11 @@ pub fn folder_under_cursor(app: &App) -> Option<PathBuf> {
 
 fn folder_search(app: &mut App, replace: bool) -> CmdResult {
     ensure_loaded(app);
-    if on_other_place(app) {
+    let Some(place) = cursor_usable(app) else {
         return Ok(());
-    }
+    };
     match folder_under_cursor(app) {
-        Some(f) => super::search::open_folder(app, &f, replace),
+        Some(f) => super::search::open_folder_at(app, place, &f, replace),
         None => app.info(app.t("explorer.select_folder")),
     }
     Ok(())
@@ -3112,7 +3597,7 @@ pub fn is_leftover(path: &Path) -> bool {
 /// copy of someone's data, so they are never deleted automatically.
 fn report_leftovers(app: &mut App, dir: &Path) {
     // Keyed on the window's place (review R35 note 9), not the explorer's fs kind.
-    let entries: Vec<PathBuf> = if !local_tree(app) || app.explorer.is_remote() {
+    let entries: Vec<PathBuf> = if !app.explorer.place.is_local() || app.explorer.is_remote() {
         // The listing just read from the server; never this disk (SEC-R8).
         app.explorer
             .children
@@ -3137,7 +3622,7 @@ fn report_leftovers(app: &mut App, dir: &Path) {
     let msg = format!(
         "leftover files from interrupted or refused saves and moves (not deleted; check and \
          remove them yourself): {}",
-        list(app, &found)
+        list(app, app.explorer.place, &found)
     );
     app.explorer.reported_leftovers.extend(found);
     app.warn(msg);

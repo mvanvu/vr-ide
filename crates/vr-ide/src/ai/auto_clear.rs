@@ -495,15 +495,8 @@ fn look(app: &App, i: usize, now: Instant) -> (Facts, Option<Vec<String>>) {
 /// The event loop's hook, after the limit check: hand-off files and context fill of every
 /// session, and the clears under way. True when a notice was shown.
 pub(crate) fn tick(app: &mut App, now: Instant) -> bool {
-    // place: local-only — the hand-off folder and the runs are on this machine; a remote
-    // window's sessions run on the server and are never typed into from here.
-    if app.is_remote() {
-        for t in app.ai.auto_clear.tabs.values_mut() {
-            t.clearing = None;
-            t.asked = None;
-        }
-        return false;
-    }
+    // place: local-only — the hand-off folder and the runs are on this machine; an SSH place's
+    // sessions run on the server and are skipped below, each by its own place.
     prune(app);
     let mut changed = false;
     for i in 0..app.ai.sessions.len() {
@@ -760,10 +753,8 @@ fn resume(app: &mut App, i: usize, now: Instant) -> bool {
 /// its hand-off line, else the default line; the setting, idle time and the rate limit do not
 /// apply, claude's idle input box and (for a team leader) no running workers do.
 pub fn command(app: &mut App, _: CmdArgs) -> CmdResult {
-    // place: local-only — the place table refuses `ai.clear_context` in a remote window first.
-    if app.is_remote() {
-        return Ok(());
-    }
+    // place: local-only — the place table refuses `ai.clear_context` while an SSH place is
+    // active, and a session of an SSH place is refused below (`Block::Remote`).
     let now = Instant::now();
     let i = app.ai.active;
     if app.ai.active_session().is_none() {

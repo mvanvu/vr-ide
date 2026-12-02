@@ -2160,6 +2160,8 @@ fn section_header_validated_target_only() {
 #[test]
 fn section_header_x_closes_and_enter_reconnects_its_place() {
     let (_d, mut app) = project();
+    // Reconnecting starts a connect (S11): over the fake backend, never ssh.
+    app.remote_ui.backend = crate::remote_connect_tests::Fake::new(true, Vec::new());
     let id = app.places.test_add("bob@devbox");
     let p = PathBuf::from("/nonexistent-s3/home/bob/p");
     let gone = PathBuf::from("/nonexistent-s3/home/bob/gone");
@@ -2199,47 +2201,65 @@ fn section_header_x_closes_and_enter_reconnects_its_place() {
     // Enter on the header reconnects; the window's own place is never the one acted on.
     app.explorer.cursor = header;
     app.handle_key(key(KeyCode::Enter));
-    // A click on the title reconnects too; one on the x closes the place.
+    // A place without a connection reconnects with a new connect (S11); each one is ended so
+    // its popup takes none of the clicks below.
+    assert!(
+        app.remote_ui.connect.is_some(),
+        "Enter on the header starts a connect"
+    );
+    crate::remote::abort(&mut app);
+    // A click on the title reconnects too, and so does the state line under it, wherever it is
+    // clicked (it has no x).
     draw(&mut app, 80, 24);
     let a = app.explorer.area;
     let y = a.y + (header - app.explorer.top) as u16;
     let x = crate::ui::explorer::close_x(a).unwrap();
-    // The state line under it reconnects too, wherever it is clicked (it has no x).
-    for (column, row) in [(a.x + 2, y), (x, y), (x, y + 1)] {
+    let click = |app: &mut App, column: u16, row: u16| {
         app.handle_mouse(crossterm::event::MouseEvent {
             kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
             column,
             row,
             modifiers: KeyModifiers::NONE,
         });
-    }
+        crate::remote::abort(app);
+    };
+    click(&mut app, a.x + 2, y);
+    click(&mut app, x, y + 1);
     assert!(app.explorer.rows[header + 1].status);
+    // A disconnected place takes no file command: one notice each names it, nothing is read.
+    app.explorer.cursor = header;
+    app.notices.clear();
+    app.run_command("explorer.delete", crate::commands::CmdArgs::None);
+    app.run_command("explorer.rename", crate::commands::CmdArgs::None);
+    let n: Vec<String> = app.notices.iter().map(|n| n.text.clone()).collect();
+    let offline = app.tf("explorer.place_offline", &[("place", &"SSH: bob@devbox")]);
+    assert_eq!(n, [offline.clone(), offline]);
+    assert!(app.dialog.is_none());
+    // The x closes the place (S10b): nothing of it is open, so nothing is asked; its section
+    // goes and one notice names it.
+    let target = crate::ai::remote::host(&app, id);
+    app.notices.clear();
+    click(&mut app, x, y);
     use explorer::PlaceAction::{Close, Reconnect};
     assert_eq!(
         explorer::place_actions()[before..],
         [
             (Reconnect, id),
             (Reconnect, id),
-            (Close, id),
-            (Reconnect, id)
+            (Reconnect, id),
+            (Close, id)
         ]
     );
-    // Until S10b the lifecycle acts only on the old remote window's place: this one is told so.
-    let n: Vec<String> = app.notices.iter().map(|n| n.text.clone()).collect();
-    assert!(n.contains(&app.t("rleave.not_remote").to_string()), "{n:?}");
-    // The header is no folder: no menu, no file command acts on it.
-    app.explorer.cursor = header;
-    app.notices.clear();
-    app.run_command("explorer.delete", crate::commands::CmdArgs::None);
-    app.run_command("explorer.rename", crate::commands::CmdArgs::None);
-    let n: Vec<String> = app.notices.iter().map(|n| n.text.clone()).collect();
-    let other = app.tf("explorer.other_place", &[("place", &"SSH: bob@devbox")]);
-    assert_eq!(n, [other.clone(), other]);
     assert!(app.dialog.is_none());
+    assert!(app.places.ssh(id).is_none(), "the place is closed");
+    assert!(app.explorer.section(id).is_none(), "its section is gone");
+    let n: Vec<String> = app.notices.iter().map(|n| n.text.clone()).collect();
+    let closed = app.tf("rleave.closed", &[("target", &target)]);
+    assert!(n.contains(&closed), "{n:?}");
 }
 
 #[test]
-fn live_section_clicks_on_its_title_do_not_reconnect_and_its_rows_get_no_file_commands() {
+fn live_section_clicks_on_its_title_do_not_reconnect_and_its_rows_take_file_commands_there() {
     let mut t = two_places("bob@devbox", "devbox");
     let (app, ssh, w) = (&mut t.app, t.ssh, t.local.clone());
     let server_before = tree_of(&t.server);
@@ -2258,36 +2278,67 @@ fn live_section_clicks_on_its_title_do_not_reconnect_and_its_rows_get_no_file_co
         before,
         "a live title click does nothing"
     );
-    // File commands on another place's rows are refused before any I/O (one notice each).
-    let other = app.tf("explorer.other_place", &[("place", &"SSH: bob@devbox")]);
+    // The header of a live place is no folder: a file command there names it and does nothing.
+    app.explorer.cursor = header;
+    app.notices.clear();
+    app.run_command("explorer.rename", crate::commands::CmdArgs::None);
+    let on_header = app.tf("explorer.on_header", &[("place", &"SSH: bob@devbox")]);
+    assert_eq!(notice_texts(app), [on_header]);
+    assert!(app.dialog.is_none());
+    // A file command on a row of the section opens its dialog fixed to that row's place;
+    // nothing is read or written before it is answered.
+    use crate::commands::dialog::DialogAction;
     for cmd in [
         "explorer.new_folder",
         "explorer.rename",
         "explorer.delete",
         "explorer.move",
-        "explorer.search_folder",
     ] {
         cursor_to(app, ssh, &w.join("server-only.txt"));
-        if cmd == "explorer.search_folder" {
-            cursor_to(app, ssh, &w.join("src"));
-        }
         app.notices.clear();
         app.run_command(cmd, crate::commands::CmdArgs::None);
-        let n: Vec<String> = app.notices.iter().map(|n| n.text.clone()).collect();
-        assert_eq!(n, std::slice::from_ref(&other), "{cmd}");
+        assert!(notice_texts(app).is_empty(), "{cmd}");
+        let place = match app.dialog.as_ref().map(|d| &d.action) {
+            Some(DialogAction::NewEntry { place, .. })
+            | Some(DialogAction::Rename(place, _))
+            | Some(DialogAction::MoveTo(place, _))
+            | Some(DialogAction::Trash(place, _)) => *place,
+            other => panic!("{cmd}: {other:?}"),
+        };
+        assert_eq!(place, ssh, "{cmd}");
+        app.handle_key(key(KeyCode::Esc));
         assert!(app.dialog.is_none(), "{cmd}");
     }
-    // Enter on a server file of another place does not open it from here.
-    cursor_to(app, ssh, &w.join("server-only.txt"));
+    // Search in Folder scopes the search to the section's folder on its own place.
+    cursor_to(app, ssh, &w.join("src"));
+    app.run_command("explorer.search_folder", crate::commands::CmdArgs::None);
+    assert!(notice_texts(app).is_empty());
+    assert_eq!(app.search.place, ssh);
+    assert_eq!(app.search.folder.as_deref(), Some(w.join("src").as_path()));
     app.focus = Focus::Explorer;
+    // Enter on a server file opens the server's bytes in a tab of that place, never the local
+    // disk's file of the same path.
+    cursor_to(app, ssh, &w.join("server-only.txt"));
     app.handle_key(key(KeyCode::Enter));
+    assert!(jobs_done(app));
+    assert_eq!(
+        tab_text(app, ssh, &w.join("server-only.txt")),
+        "server-only.txt"
+    );
     assert!(
         app.docs
             .iter()
-            .all(|d| d.path.as_deref() != Some(&w.join("server-only.txt")))
+            .zip(&app.views)
+            .all(|(d, v)| v.place == ssh || d.path.as_deref() != Some(&w.join("server-only.txt")))
     );
-    // Its menu offers only Copy, Cut and Paste.
+    // Its menu offers the file commands of a live place (Paste once something is copied).
+    app.focus = Focus::Explorer;
     crate::commands::explorer_menu::open(app, a.x + 2, a.y + 2);
+    assert_eq!(
+        app.explorer.cursor_place(),
+        ssh,
+        "the menu is a section row's"
+    );
     let enabled: Vec<&str> = app
         .explorer
         .menu
@@ -2298,7 +2349,15 @@ fn live_section_clicks_on_its_title_do_not_reconnect_and_its_rows_get_no_file_co
         .filter(|i| i.enabled)
         .map(|i| i.command)
         .collect();
-    assert_eq!(enabled, ["explorer.copy", "explorer.cut"]);
+    for cmd in [
+        "explorer.new",
+        "explorer.copy",
+        "explorer.cut",
+        "explorer.delete",
+    ] {
+        assert!(enabled.contains(&cmd), "{cmd}: {enabled:?}");
+    }
+    assert!(!enabled.contains(&"explorer.paste"), "{enabled:?}");
     assert_eq!(tree_of(&t.server), server_before);
 }
 
@@ -2491,14 +2550,14 @@ fn disconnected_section_state_line_shows_at_both_sizes_and_reads_in_light() {
 }
 
 #[test]
-fn section_file_click_is_quiet_and_enter_names_opening() {
+fn section_file_click_and_enter_open_the_servers_file_in_its_place() {
     let mut t = two_places("bob@devbox", "devbox");
     let (app, ssh, w) = (&mut t.app, t.ssh, t.local.clone());
     let file = w.join("server-only.txt");
     app.focus = Focus::Explorer;
     draw(app, 80, 24);
     app.notices.clear();
-    // A plain click only puts the cursor there, every time.
+    // A click opens the server's file as a click on a local row does, quietly.
     let i = app
         .explorer
         .rows
@@ -2506,17 +2565,23 @@ fn section_file_click_is_quiet_and_enter_names_opening() {
         .position(|r| r.place == ssh && r.path == file)
         .unwrap();
     click_row_at(app, i);
-    click_row_at(app, i);
+    assert!(jobs_done(app));
     assert_eq!(app.explorer.cursor, i);
     assert!(notice_texts(app).is_empty());
-    // Enter asks to open it: the notice names that refused action.
+    assert_eq!(tab_text(app, ssh, &file), "server-only.txt");
+    // Enter on it again keeps that one tab of the place: no second tab, no local file.
+    app.focus = Focus::Explorer;
     app.handle_key(key(KeyCode::Enter));
-    let open = app.tf(
-        "explorer.other_place_open",
-        &[("place", &"SSH: bob@devbox")],
-    );
-    assert_eq!(notice_texts(app), [open]);
-    assert!(app.docs.iter().all(|d| d.path.as_deref() != Some(&file)));
+    assert!(jobs_done(app));
+    assert!(notice_texts(app).is_empty());
+    let tabs: Vec<PlaceId> = app
+        .docs
+        .iter()
+        .zip(&app.views)
+        .filter(|(d, _)| d.path.as_deref() == Some(&file))
+        .map(|(_, v)| v.place)
+        .collect();
+    assert_eq!(tabs, [ssh]);
 }
 
 #[test]
@@ -2562,4 +2627,179 @@ fn workspace_folder_scope_takes_the_explorer_rows_place() {
     );
     cursor_to(app, ssh, &w.join("src"));
     assert_eq!(crate::commands::search::active_workspace_folder(app), None);
+}
+
+// ---- S10a2: watches, session and renames per place (SEC-S1, SEC-S2, SEC-R9) -----------------
+
+/// Runs the loop's background work until no place job is left; false after 20 s.
+fn jobs_done(app: &mut App) -> bool {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        app.drain_fs_events();
+        app.tick(std::time::Instant::now());
+        if crate::place_jobs::pending(app) == 0 {
+            return true;
+        }
+        if std::time::Instant::now() > until {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+/// Opens `path` of `place` in a tab the way the product does ([`crate::place_jobs::open_at`]).
+fn open_tab_at(app: &mut App, place: PlaceId, path: &Path) {
+    let before = app.docs.len();
+    let r = crate::place_jobs::open_at(app, place, path.to_path_buf(), false);
+    assert!(!matches!(r, Some(Err(_))), "{r:?}");
+    assert!(jobs_done(app), "the open finished");
+    assert_eq!(app.docs.len(), before + 1, "a new tab of {place:?}");
+    assert_eq!(app.views[app.active].place, place);
+}
+
+/// The text of the tab of `place` on `path`.
+fn tab_text(app: &App, place: PlaceId, path: &Path) -> String {
+    let i = app
+        .docs
+        .iter()
+        .zip(&app.views)
+        .position(|(d, v)| v.place == place && d.path.as_deref() == Some(path))
+        .unwrap_or_else(|| panic!("no tab {path:?} of {place:?}"));
+    app.docs[i].buffer.text().to_string()
+}
+
+/// A second live SSH place `target` whose server (its own testkit helper, under `srv2`) holds
+/// the same folder path string `w` as the first one.
+fn second_place(
+    t: &mut TwoPlaces,
+    target: &str,
+) -> (
+    PlaceId,
+    PathBuf,
+    tempfile::TempDir,
+    vr_remote::testkit::ServerHandle,
+) {
+    let base = t.local.parent().unwrap().to_path_buf();
+    let prefix = base.join("srv2");
+    let server = prefix.join(t.local.strip_prefix("/").unwrap());
+    fs::create_dir_all(server.join("src")).unwrap();
+    let install = tempfile::tempdir().unwrap();
+    let (remote, handle) = vr_remote::testkit::remote_at(install.path(), &prefix);
+    let rfs = vr_remote::fs::RemoteFs::new(remote.clone());
+    assert_eq!(rfs.open_root(&t.local).unwrap(), t.local);
+    let id = t.app.places.reserve_id();
+    let live = Live {
+        remote,
+        fs: vr_fs::PlaceFs::remote(id, std::sync::Arc::new(rfs)).unwrap(),
+        server: None,
+        link: None,
+        life: None,
+    };
+    let mut ws = SshWorkspace::new(id, target, "other", [1; 16], SshState::Live(Box::new(live)));
+    ws.ws.add_checked(t.local.clone()).unwrap();
+    t.app.places.insert(ws).unwrap();
+    explorer::sync_places(&mut t.app);
+    (id, server, install, handle)
+}
+
+/// An event of place A's watches reaches only place A: its tab of `W/src/a.rs` takes the
+/// server's new text, while place B's tab of the same path string (changed on B's server
+/// too) and LOCAL's tab stay as they were until B's own watches say so.
+#[test]
+fn place_watch_event_reaches_only_its_own_place() {
+    let mut t = two_places("bob@devbox", "devbox");
+    let a = t.ssh;
+    let (b, b_server, _b_install, _b_handle) = second_place(&mut t, "ann@other");
+    let file = t.local.join("src/a.rs");
+    fs::write(t.server.join("src/a.rs"), "a old\n").unwrap();
+    fs::write(b_server.join("src/a.rs"), "b old\n").unwrap();
+    let app = &mut t.app;
+    app.open_path(&file).unwrap();
+    open_tab_at(app, a, &file);
+    open_tab_at(app, b, &file);
+    assert_eq!(tab_text(app, a, &file), "a old\n");
+    assert_eq!(tab_text(app, b, &file), "b old\n");
+    // Both servers change the file (sizes differ from the old ones).
+    fs::write(t.server.join("src/a.rs"), "a changed on server A\n").unwrap();
+    fs::write(b_server.join("src/a.rs"), "b changed on server B\n").unwrap();
+    // Only A's watches announce it, through A's own receiver.
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.places.ssh_mut(a).unwrap().watch_rx = Some(rx);
+    tx.send(vr_core::FsEvent::Modified(file.clone())).unwrap();
+    app.drain_fs_events();
+    assert!(jobs_done(app), "the recheck finished");
+    assert_eq!(tab_text(app, a, &file), "a changed on server A\n");
+    assert_eq!(
+        tab_text(app, b, &file),
+        "b old\n",
+        "B never heard A's event"
+    );
+    assert_eq!(tab_text(app, PlaceId::LOCAL, &file), "src/a.rs");
+    // B's own event reloads B's tab: the check above was not B's tab ignoring every event.
+    app.apply_place_event(b, vr_core::FsEvent::Modified(file.clone()));
+    assert!(jobs_done(app), "B's recheck finished");
+    assert_eq!(tab_text(app, b, &file), "b changed on server B\n");
+    assert_eq!(tab_text(app, PlaceId::LOCAL, &file), "src/a.rs");
+}
+
+/// SEC-R9/SEC-S1: the session keeps LOCAL's tabs only; a tab of an SSH place (its path a
+/// server's) is never written as a tab of this machine, whichever tab is active.
+#[test]
+fn session_never_saves_an_ssh_tab_as_a_local_tab() {
+    let mut t = two_places("bob@devbox", "devbox");
+    let (ssh, w) = (t.ssh, t.local.clone());
+    let app = &mut t.app;
+    app.open_path(&w.join("local-only.txt")).unwrap();
+    open_tab_at(app, ssh, &w.join("server-only.txt"));
+    open_tab_at(app, ssh, &w.join("src/b.rs"));
+    let kept = crate::session::snapshot(app);
+    let paths: Vec<PathBuf> = kept.tabs.iter().map(|s| s.path.clone()).collect();
+    assert_eq!(paths, [w.join("local-only.txt")]);
+    assert_eq!(kept.active_tab, 0);
+    // The same with the LOCAL tab active.
+    let local = app
+        .views
+        .iter()
+        .position(|v| v.place == PlaceId::LOCAL)
+        .unwrap();
+    app.set_active(local);
+    let kept = crate::session::snapshot(app);
+    let paths: Vec<PathBuf> = kept.tabs.iter().map(|s| s.path.clone()).collect();
+    assert_eq!(paths, [w.join("local-only.txt")]);
+}
+
+/// SEC-S2: a rename in the window's own tree moves LOCAL's tabs only; an SSH place's tab of
+/// the same path string is another file and keeps its path, and the server's file stays.
+#[test]
+fn explorer_rename_in_the_local_tree_moves_only_local_tabs() {
+    let mut t = two_places("bob@devbox", "devbox");
+    let (ssh, w) = (t.ssh, t.local.clone());
+    fs::write(t.server.join("src/a.rs"), "server a\n").unwrap();
+    let server_before = tree_of(&t.server);
+    let app = &mut t.app;
+    let file = w.join("src/a.rs");
+    app.open_path(&file).unwrap();
+    open_tab_at(app, ssh, &file);
+    app.explorer.expand(&w.join("src")).unwrap();
+    explorer::flush(app);
+    cursor_to(app, PlaceId::LOCAL, &file);
+    app.focus = Focus::Explorer;
+    app.handle_key(key(KeyCode::F(2)));
+    assert_eq!(prompt(app).expect("the rename prompt").0, "a.rs");
+    submit(app, "c.rs");
+    assert!(jobs_done(app), "the rename finished");
+    assert!(app.dialog.is_none(), "{:?}", prompt(app));
+    assert!(w.join("src/c.rs").exists() && !file.exists());
+    let tabs: Vec<(PlaceId, PathBuf)> = app
+        .docs
+        .iter()
+        .zip(&app.views)
+        .map(|(d, v)| (v.place, d.path.clone().unwrap()))
+        .collect();
+    assert_eq!(
+        tabs,
+        [(PlaceId::LOCAL, w.join("src/c.rs")), (ssh, file.clone())]
+    );
+    assert_eq!(tab_text(app, ssh, &file), "server a\n");
+    assert_eq!(tree_of(&t.server), server_before, "the server is untouched");
 }

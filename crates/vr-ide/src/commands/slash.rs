@@ -750,19 +750,16 @@ pub const READ_LIMIT: usize = 1000;
 
 /// `dir` is, or is under, the accounts folder: nothing in it is listed, not even names (SEC-16).
 pub(crate) fn in_accounts(app: &App, dir: &Path) -> bool {
-    // A server path is never in this disk's accounts folder; it is not resolved here (SEC-R8).
-    if app.is_remote() {
-        return false;
-    }
+    // A LOCAL path only: a server path is never asked here (the callers read LOCAL only).
     let state = app
         .ai
         .state_dir
         .clone()
         .unwrap_or_else(vr_config::state_dir);
     let (Ok(accounts), Ok(dir)) = (
-        // place: guarded (a remote window returned above)
+        // place: guarded (a LOCAL path, see above)
         crate::ai::accounts::accounts_dir(&state).canonicalize(),
-        // place: guarded (a remote window returned above)
+        // place: guarded (a LOCAL path, see above)
         dir.canonicalize(),
     ) else {
         return false;
@@ -772,12 +769,8 @@ pub(crate) fn in_accounts(app: &App, dir: &Path) -> bool {
 
 /// The one way path completion reads a folder `base` of `place`: this disk for LOCAL (never
 /// the accounts folder), the server for an SSH place through that place's own file system,
-/// never the other place's (SEC-S1). The old remote window completes nothing: its folders are
-/// server folders listed by the explorer (AC-R17).
+/// never the other place's (SEC-S1).
 fn read_listing(app: &App, place: PlaceId, base: &Path) -> DirListing {
-    if app.is_remote() {
-        return DirListing::empty(place, base);
-    }
     if !place.is_local() {
         return DirListing::read_on(app, place, base);
     }
@@ -831,10 +824,9 @@ fn expand_home(arg: &str) -> PathBuf {
     }
 }
 
-/// The folder `/ws add` and `/ws open` take: a path of the window's own workspace (LOCAL), or
-/// in the old remote window a server path (R28e) that the server's helper checks.
+/// The folder `/ws add` and `/ws open` take: a path of the window's own workspace (LOCAL).
 fn ws_path(app: &App, arg: &str) -> Result<PathBuf, String> {
-    resolve_arg_at(app, app.window_place(), arg)
+    resolve_arg_at(app, PlaceId::LOCAL, arg)
 }
 
 /// The place the path argument of slash command `name` names, decided by code (USER-13):
@@ -845,7 +837,7 @@ pub(crate) fn arg_place(app: &App, name: &str) -> PlaceId {
     match name {
         "save-as" => super::file::typed_place(app),
         "run" => super::terminal::line_place(app),
-        _ => app.window_place(),
+        _ => PlaceId::LOCAL,
     }
 }
 
@@ -880,17 +872,8 @@ fn place_name(app: &App, place: PlaceId) -> String {
 /// never picks the folder: its path names nothing on `place` (SEC-S1).
 pub(crate) fn place_base(app: &App, place: PlaceId) -> PathBuf {
     let on_place = active_file_place(app).is_none_or(|p| p == place);
-    if place == app.window_place() && on_place {
-        if place.is_local() {
-            return app.work_dir();
-        }
-        // The old remote window: the active root by the server's last answer, never a stat
-        // of this disk.
-        return app
-            .active_root()
-            .map(|r| r.path.clone())
-            .or_else(|| home_of(app, place))
-            .unwrap_or_else(|| PathBuf::from("/"));
+    if place.is_local() && on_place {
+        return app.work_dir();
     }
     let file = app
         .active_doc()
@@ -940,7 +923,7 @@ pub(crate) fn resolve_arg_at(app: &App, place: PlaceId, arg: &str) -> Result<Pat
 /// never picks a local folder, SEC-S1).
 pub fn resolve_arg(app: &App, arg: &str) -> PathBuf {
     let path = expand_home(arg);
-    if path.is_absolute() || app.is_remote() {
+    if path.is_absolute() {
         return app.resolve(&path);
     }
     crate::workspace::normalize(&place_base(app, PlaceId::LOCAL).join(path))
@@ -1154,7 +1137,7 @@ fn save_as(app: &mut App, arg: &str) -> Result<(), String> {
     let place = arg_place(app, "save-as");
     let target = resolve_arg_at(app, place, arg)?;
     // place: guarded (LOCAL place only)
-    if place.is_local() && !app.is_remote() && target.is_dir() {
+    if place.is_local() && target.is_dir() {
         return Err(app.tf("file.is_folder", &[("name", &app.display_path(&target))]));
     }
     // The Save As prompt's own path: an existing file asks before it is replaced, and a
@@ -1289,7 +1272,7 @@ fn ws_remove(app: &mut App, arg: &str) -> Result<(), String> {
     let id = if arg.is_empty() {
         // The active file's root only when the file is the window's own: a server file's
         // path never picks a local folder of the same path (SEC-S2).
-        if let Some(p) = active_file_place(app).filter(|p| *p != app.window_place()) {
+        if let Some(p) = active_file_place(app).filter(|p| !p.is_local()) {
             return Err(app.tf(
                 "slash.ws_remove_other_place",
                 &[("place", &place_name(app, p))],
@@ -1444,23 +1427,19 @@ fn active_file(app: &App) -> Result<PathBuf, String> {
         .ok_or_else(|| app.t("slash.no_name_yet").to_string())
 }
 
-/// The explorer's rename (same checks, open tabs follow) for the active file, in the
-/// workspace folder that holds it.
+/// The explorer's rename (same checks, open tabs follow) for the active file, on that file's
+/// own place, in the workspace folder of that place that holds it: a server file is renamed
+/// on its server, never the local file of the same path (SEC-S1).
 fn rename(app: &mut App, name: &str) -> Result<(), String> {
-    // Until S10a routes a rename per place, only a file of the window's own place is renamed:
-    // a server file's path names nothing on this disk (SEC-S1).
-    if let Some(p) = active_file_place(app).filter(|p| *p != app.window_place()) {
-        return Err(app.tf("explorer.other_place", &[("place", &place_name(app, p))]));
-    }
     let path = active_file(app)?;
-    let root = app
-        .workspace
-        .root_of(&path)
+    let place = active_file_place(app).unwrap_or(PlaceId::LOCAL);
+    let root = crate::place_jobs::workspace_of(app, place)
+        .and_then(|ws| ws.root_of(&path))
         .map(|r| r.path.clone())
         .ok_or_else(|| app.tf("slash.rename_outside", &[("path", &path.display())]))?;
-    // `rename_in` moves the recent-files entry too.
-    if let Some(to) = super::explorer::rename_in(app, &root, &path, name)? {
-        let shown = app.display_path(&to);
+    // `rename_in_at` moves the recent-files entry too (LOCAL's files only).
+    if let Some(to) = super::explorer::rename_in_at(app, place, &root, &path, name)? {
+        let shown = super::explorer::shown_in(app, place, &to);
         app.info(app.tf("slash.renamed", &[("name", &shown)]));
     }
     Ok(())
@@ -1486,7 +1465,7 @@ fn copy_path(app: &mut App, _: &str) -> Result<(), String> {
 /// the folders of the file's own place: a server file never takes a local root's path.
 fn copy_relpath(app: &mut App, _: &str) -> Result<(), String> {
     let path = active_file(app)?;
-    let place = active_file_place(app).unwrap_or_else(|| app.window_place());
+    let place = active_file_place(app).unwrap_or(PlaceId::LOCAL);
     let rel = crate::place_jobs::workspace_of(app, place)
         .and_then(|ws| ws.root_of(&path))
         .and_then(|r| path.strip_prefix(&r.path).ok())

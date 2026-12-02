@@ -252,7 +252,11 @@ fn without_a_folder_search_replace_and_new_file_ask_for_one() {
 
 fn new_file_dir(app: &App) -> PathBuf {
     match app.dialog.as_ref().map(|d| &d.action) {
-        Some(DialogAction::NewEntry { dir, folder: false }) => dir.clone(),
+        Some(DialogAction::NewEntry {
+            place: crate::places::PlaceId::LOCAL,
+            dir,
+            folder: false,
+        }) => dir.clone(),
         other => panic!("not the New File prompt: {other:?}"),
     }
 }
@@ -293,7 +297,10 @@ fn ctrl_n_in_the_explorer_still_asks_file_or_folder_there() {
     select_in_explorer(&mut app, &roots[1].join("docs"));
     app.handle_key(ctrl('n'));
     match app.dialog.as_ref().map(|d| &d.action) {
-        Some(DialogAction::NewKind { dir }) => assert_eq!(dir, &roots[1].join("docs")),
+        Some(DialogAction::NewKind {
+            place: crate::places::PlaceId::LOCAL,
+            dir,
+        }) => assert_eq!(dir, &roots[1].join("docs")),
         other => panic!("{other:?}"),
     }
 }

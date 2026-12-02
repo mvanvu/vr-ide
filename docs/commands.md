@@ -102,6 +102,12 @@ window then works on the server until it closes; `remote.install_dir` and
 `remote.helper_download` in settings.toml say where the helper goes and whether it may be
 downloaded.
 
+SSH: Forget Target… (`remote.forget`, also the right-click menu of an `SSH: <target>` section
+header) removes everything vr-ide keeps for that target after one question (Cancel selected):
+the section, its session entry, its recent entries, the recovery copies the question lists and,
+when connected, the helper vr-ide installed on the server. `~/.ssh` is never touched; see
+"Forget an SSH target" in docs/remote.md.
+
 Git (read only): in a folder that is a git repository (or inside one) the gutter marks the lines
 of the active file that differ from the git index, unsaved changes included: a bar for added and
 changed lines, a low or high bar where lines were removed. The status bar shows the branch (or

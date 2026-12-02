@@ -292,7 +292,8 @@ fn folder_rows_take_clicks() {
         why,
         &PickFor::AiAddFolder {
             tool: "gemini".into(),
-            account: None
+            account: None,
+            place: vr_core::PlaceId::LOCAL,
         }
     );
     // Esc in the popup comes back to the folder step.
@@ -362,7 +363,13 @@ fn add_folder_adds_then_starts_and_a_refused_folder_says_why() {
     assert_eq!(app.ai.sessions[0].root, base.join("docs"));
     assert_eq!(app.ai.sessions[0].tool, "gemini");
     // Already a root: refused with the add's reason, nothing starts.
-    crate::ai::add_folder_picked(&mut app, "gemini".into(), None, base.join("api"));
+    crate::ai::add_folder_picked(
+        &mut app,
+        vr_core::PlaceId::LOCAL,
+        "gemini".into(),
+        None,
+        base.join("api"),
+    );
     assert_eq!(app.ai.sessions.len(), 1);
     assert!(
         notices(&app)
@@ -383,7 +390,13 @@ fn add_folder_waits_for_a_slow_check() {
     let (tx, rx) = std::sync::mpsc::channel();
     app.ws_check_gate = Some(rx);
     app.ws_job_wait = Duration::from_millis(10);
-    crate::ai::add_folder_picked(&mut app, "gemini".into(), None, base.join("docs"));
+    crate::ai::add_folder_picked(
+        &mut app,
+        vr_core::PlaceId::LOCAL,
+        "gemini".into(),
+        None,
+        base.join("docs"),
+    );
     assert!(app.ai.sessions.is_empty());
     assert!(app.ai.pending_add.is_some());
     tx.send(()).unwrap();
@@ -407,7 +420,13 @@ fn add_folder_inside_a_root_starts_after_replace_and_never_after_cancel() {
     let (_d, base, mut app) = app_with(&["api", "web"]);
     let inner = base.join("api").join("inner");
     std::fs::create_dir(&inner).unwrap();
-    crate::ai::add_folder_picked(&mut app, "gemini".into(), None, inner.clone());
+    crate::ai::add_folder_picked(
+        &mut app,
+        vr_core::PlaceId::LOCAL,
+        "gemini".into(),
+        None,
+        inner.clone(),
+    );
     assert!(app.dialog.is_some(), "the Replace question");
     assert!(app.ai.sessions.is_empty());
     // Replace is the first button; Cancel is selected first.
@@ -425,7 +444,13 @@ fn add_folder_inside_a_root_starts_after_replace_and_never_after_cancel() {
     let (_d, base, mut app) = app_with(&["api", "web"]);
     let inner = base.join("api").join("inner");
     std::fs::create_dir(&inner).unwrap();
-    crate::ai::add_folder_picked(&mut app, "gemini".into(), None, inner);
+    crate::ai::add_folder_picked(
+        &mut app,
+        vr_core::PlaceId::LOCAL,
+        "gemini".into(),
+        None,
+        inner,
+    );
     key(&mut app, KeyCode::Esc);
     assert!(app.dialog.is_none());
     app.add_root(&base.join("docs")).unwrap();
@@ -560,12 +585,24 @@ fn a_cancelled_replace_drops_the_waiting_session() {
     let (_d, base, mut app) = app_with(&["api", "web"]);
     let inner = base.join("api").join("inner");
     std::fs::create_dir(&inner).unwrap();
-    crate::ai::add_folder_picked(&mut app, "gemini".into(), None, inner.clone());
+    crate::ai::add_folder_picked(
+        &mut app,
+        vr_core::PlaceId::LOCAL,
+        "gemini".into(),
+        None,
+        inner.clone(),
+    );
     assert!(app.dialog.is_some() && app.ai.pending_add.is_some());
     key(&mut app, KeyCode::Esc);
     assert!(app.ai.pending_add.is_none(), "Esc drops the wait");
     // The Cancel button too.
-    crate::ai::add_folder_picked(&mut app, "gemini".into(), None, inner.clone());
+    crate::ai::add_folder_picked(
+        &mut app,
+        vr_core::PlaceId::LOCAL,
+        "gemini".into(),
+        None,
+        inner.clone(),
+    );
     key(&mut app, KeyCode::Enter);
     assert!(app.dialog.is_none());
     assert!(app.ai.pending_add.is_none(), "Cancel drops the wait");

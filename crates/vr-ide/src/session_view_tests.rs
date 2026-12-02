@@ -704,11 +704,8 @@ fn session_view_monitor_kind_on_a_remote_window_opens_nothing() {
     let install = tempfile::tempdir().unwrap();
     let (remote, _handle) = vr_remote::testkit::remote(install.path());
     let fs = vr_remote::fs::RemoteFs::new(remote.clone());
-    app.become_remote(crate::place::RemotePlace::new(
-        remote,
-        std::sync::Arc::new(fs),
-    ))
-    .expect("a local window turns remote");
+    let folder = t.repo.clone();
+    crate::app_tests::ssh_place(&mut app, "bob@h", remote, fs, vec![folder]);
     let view = TeamView {
         kind: session::VIEW_MONITOR.into(),
         task: String::new(),

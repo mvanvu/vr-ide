@@ -1,5 +1,6 @@
 ---
 source: crates/vr-ide/src/explorer_tests.rs
+assertion_line: 2326
 expression: term.backend()
 ---
 "▾ w                │ a.rs x                                                     "
@@ -25,4 +26,4 @@ expression: term.backend()
 "                   │                                                            "
 "                   │                                                            "
 "                   │                                                            "
-" READ src/a.rs · Ln 1, Col 1 · LF · UTF-8                                       "
+" SSH: bob@devbox  READ src/a.rs · Ln 1, Col 1 · LF · UTF-8                      "

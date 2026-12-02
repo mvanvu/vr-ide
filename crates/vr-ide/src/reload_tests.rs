@@ -17,9 +17,7 @@ use crate::app_tests::test_app;
 use crate::clipboard::MemoryClipboard;
 use crate::commands::CmdArgs;
 use crate::reload::{self, Foreground, Launcher, Mode, Plan};
-use crate::session::{
-    self, AiSection, AiSession, ReloadSection, RemoteSection, Session, TerminalCommand,
-};
+use crate::session::{self, AiSection, AiSession, ReloadSection, Session, TerminalCommand};
 use crate::terminal_tests::{ctrl_backtick, draw, typ};
 use crate::workspace::Workspace;
 
@@ -544,17 +542,20 @@ fn reload_of_a_plain_window_reopens_its_ai_sessions() {
 fn reload_of_a_remote_window_lists_its_workspace_to_reconnect() {
     let f = fx();
     let s = Session {
-        remote: Some(RemoteSection {
-            host: "bob@h".into(),
-            folders: vec![PathBuf::from("/home/bob/proj")],
-        }),
         reload: Some(ReloadSection::default()),
         ..Session::default()
     };
     let pid = 4_000_000_002;
-    session::write_reload(&f.state.join(session::reload_file_name(pid)), &s).unwrap();
+    let file = f.state.join(session::reload_file_name(pid));
+    session::write_reload(&file, &s).unwrap();
+    // `[remote]` is never written any more: an older vr-ide's section, added by hand.
+    let mut body = std::fs::read_to_string(&file).unwrap();
+    body.push_str("[remote]\nhost = \"bob@h\"\nfolders = [\"/home/bob/proj\"]\n");
+    std::fs::write(&file, body).unwrap();
     let app = reloaded_app(&f.state, pid);
-    assert!(!app.is_remote(), "nothing connects by itself");
+    // S11: the old `[remote]` comes back as one disconnected place.
+    assert_eq!(app.places.all().len(), 1);
+    assert!(!app.places.all()[0].is_live(), "nothing connects by itself");
     assert!(app.workspace.is_empty());
     let first = app.remote_ui.recent.first().expect("a recent remote row");
     assert_eq!(first.host, "bob@h");
@@ -602,35 +603,6 @@ fn reload_records_only_commands_of_local_tabs() {
         s.contains("sleep 30")
     });
     crate::commands::terminal::shutdown(&mut app);
-}
-
-/// A remote window keeps no terminal in its snapshot, so its reload records no command, not
-/// even of a LOCAL tab left from before the window turned remote.
-#[test]
-fn reload_of_a_remote_window_records_no_terminal_command() {
-    let mut f = fx();
-    first_terminal(&mut f.app);
-    start_job(&mut f.app, "sleep 30", "sleep", 1);
-    let install = tempfile::tempdir().unwrap();
-    let (remote, _handle) = vr_remote::testkit::remote(install.path());
-    let fs = vr_remote::fs::RemoteFs::new(remote.clone());
-    f.app
-        .become_remote(crate::place::RemotePlace::new(
-            remote,
-            std::sync::Arc::new(fs),
-        ))
-        .expect("a local window turns remote");
-    assert!(matches!(
-        reload::foreground_command(&f.app.terminal.tabs[0]),
-        Foreground::Recorded(_)
-    ));
-    reload::request_with(&mut f.app, Ok(f.exe.clone()));
-    let plan = f.app.reload.clone().expect("a plan");
-    assert_eq!((plan.commands, plan.skipped), (0, 0), "{:?}", texts(&f.app));
-    let s: Session = toml::from_str(&std::fs::read_to_string(&plan.file).unwrap()).unwrap();
-    assert!(s.terminal.folders.is_empty());
-    assert!(s.reload.expect("a reload section").commands.is_empty());
-    crate::commands::terminal::shutdown(&mut f.app);
 }
 
 #[test]

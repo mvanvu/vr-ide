@@ -189,7 +189,6 @@ impl Picker {
         back: Option<usize>,
         team: bool,
     ) -> Picker {
-        let place = crate::commands::terminal::start_place(app, place);
         if !place.is_local() {
             return Picker::build_remote(app, place, folder, prefer, back);
         }
@@ -455,7 +454,7 @@ pub fn sync(app: &mut App, now: Instant) -> bool {
     // A picker of an SSH place has no local account store to watch: its rows change when its
     // server's tool lookup answers (R25).
     let place = app.ai.picker.as_ref().map(|p| p.place);
-    if place.is_some_and(|p| !crate::commands::terminal::start_place(app, p).is_local()) {
+    if place.is_some_and(|p| !p.is_local()) {
         if answered {
             rebuild(app, now);
         }

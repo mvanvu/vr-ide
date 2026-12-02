@@ -2,11 +2,14 @@
 //! `state_dir()/session.toml` and restored by the next `--session` launch (the desktop
 //! launcher). Every other launch never reads or writes it.
 //!
-//! - A remote window (R29, SEC-R9, AC-R20) is kept as its `[remote]` section only (the
-//!   validated target and the server folders); roots, tabs, expanded folders, terminal folders
-//!   and AI sessions are written empty, so no server path ever lands in a field a later local
-//!   start would open on the local disk. Its restore connects to nothing (D36 Q3): the
-//!   workspace goes first in the recent remote list and the window starts on the welcome screen.
+//! - Each SSH place (plan ssh-ws §2, SEC-R9, SEC-S5, AC-R20) is kept in its own `[[ssh]]`
+//!   entry only: the validated target, its server folders and its expanded folders, at most
+//!   [`MAX_SSH`] places. Roots, tabs, terminal folders and AI sessions are LOCAL's only, so no
+//!   server path ever lands in a field a later start would open on the local disk; no server
+//!   file tab or server terminal is kept. The restore connects to nothing (D36 Q3, D118-4):
+//!   each entry comes back as a disconnected section that spawns and reads nothing until
+//!   Enter or a click on its header connects with the visible login. The `[remote]` section
+//!   of the old single-place remote window is read as one entry and never written.
 //! - Kept: workspace roots, file tabs (cursor, scroll, read/edit mode), the active tab, the
 //!   explorer's expanded folders, the terminal panel's layout and each terminal's folder, and
 //!   the AI panel's own section ([`AiSection`]). Never kept: buffer text, terminal input,
@@ -89,8 +92,12 @@ pub struct Session {
     pub tabs: Vec<TabState>,
     pub terminal: TerminalLayout,
     pub ai: AiSection,
-    /// The SSH workspace the window had; when present every local path field above is empty.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// The SSH places of the window, each with its own folders (server paths only).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ssh: Vec<SshSection>,
+    /// The old remote window's section: read from older files only, moved into `ssh` on load
+    /// (every local path field is then emptied, as that window had none), never written.
+    #[serde(skip_serializing)]
     pub remote: Option<RemoteSection>,
     /// The team Board or Agent view the AI panel showed (P2-15, AC-O9): kind and task ID only.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -195,13 +202,107 @@ impl TeamView {
     }
 }
 
-/// `[remote]`: the validated ssh target and the server folders of a remote window. Never read
-/// as local paths; restored only as a recent remote row.
+/// `[remote]` of an older file: the validated ssh target and the server folders of the old
+/// remote window. Never read as local paths; loaded as one [`SshSection`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RemoteSection {
     pub host: String,
     pub folders: Vec<PathBuf>,
+}
+
+/// Most SSH places a session keeps.
+pub const MAX_SSH: usize = 8;
+
+/// `[[ssh]]`: one SSH place. Every path is a server path: never read on this disk, restored
+/// only as the place's section. Checked on load and save by the recent remote list's own rules
+/// (a valid target, one to a few plain absolute folders); `expanded` keeps only folders inside
+/// them.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SshSection {
+    pub target: String,
+    pub folders: Vec<PathBuf>,
+    pub expanded: Vec<PathBuf>,
+    /// The host name the server reported, saved once the place has connected (empty: not
+    /// known, as in entries written before it was kept). With `install_id` it names the
+    /// place's recovery copies ([`crate::recovery::place_prefix`]), so Forget finds them
+    /// before the place connects again.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub host: String,
+    /// The helper's install id on that server, 32 lowercase hex digits (empty: not known).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub install_id: String,
+}
+
+impl SshSection {
+    /// The entry as the file may keep it, or `None` when the recent remote list would refuse
+    /// its target or folders. Expanded folders outside the folders, the folders themselves,
+    /// repeats and paths that list would refuse are dropped, the rest sorted and capped.
+    fn checked(target: &str, folders: Vec<PathBuf>, expanded: &[PathBuf]) -> Option<SshSection> {
+        let e = crate::ssh::remote_recent::Entry::new(target, folders)?;
+        let mut kept: Vec<PathBuf> = expanded
+            .iter()
+            .filter(|p| !e.folders.contains(p) && e.folders.iter().any(|f| p.starts_with(f)))
+            // The same rules as a folder of the list (plain, absolute, nothing hidden).
+            .filter(|p| {
+                crate::ssh::remote_recent::Entry::new(&e.host, vec![(*p).clone()]).is_some()
+            })
+            .cloned()
+            .collect();
+        kept.sort();
+        kept.dedup();
+        kept.truncate(MAX_EXPANDED);
+        Some(SshSection {
+            target: e.host,
+            folders: e.folders,
+            expanded: kept,
+            ..Default::default()
+        })
+    }
+
+    /// The entry with the server it names: `host` and `install_id` as the place has them, kept
+    /// only when the id is 32 lowercase hex digits (not all zero) and the host is at most 255
+    /// bytes without control characters; else neither is kept.
+    fn with_server(mut self, host: &str, install_id: &str) -> SshSection {
+        if parse_install_id(install_id).is_some() && host_ok(host) {
+            self.host = host.to_string();
+            self.install_id = install_id.to_string();
+        }
+        self
+    }
+
+    /// The server's host name and helper install id, when the entry keeps them.
+    pub fn server(&self) -> Option<(String, [u8; 16])> {
+        let id = parse_install_id(&self.install_id)?;
+        host_ok(&self.host).then(|| (self.host.clone(), id))
+    }
+}
+
+/// A server host name an entry may keep: at most 255 bytes, no control character.
+fn host_ok(host: &str) -> bool {
+    host.len() <= 255 && !host.chars().any(char::is_control)
+}
+
+/// An install id written as 32 lowercase hex digits, not all zero (zero means not known).
+fn parse_install_id(s: &str) -> Option<[u8; 16]> {
+    if s.len() != 32
+        || !s
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return None;
+    }
+    let mut id = [0u8; 16];
+    for (i, b) in id.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).ok()?;
+    }
+    (id != [0; 16]).then_some(id)
+}
+
+/// `id` as 32 lowercase hex digits.
+fn install_id_hex(id: &[u8; 16]) -> String {
+    id.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// A file tab. Lines and columns count from 0, columns in characters.
@@ -466,9 +567,7 @@ pub(crate) fn keeps(app: &App) -> bool {
 pub(crate) fn snapshot_for_reload(app: &mut App) -> Session {
     crate::ai::restore::report(app);
     let mut s = snapshot(app);
-    if !app.is_remote() {
-        s.ai = crate::ai::restore::capture(app);
-    }
+    s.ai = crate::ai::restore::capture(app);
     s
 }
 
@@ -524,16 +623,8 @@ fn restore_session(
     let Some(s) = session else {
         return;
     };
-    // A remote window's session: a recent remote row, nothing opened, nothing connected.
-    if let Some(r) = &s.remote {
-        if keeper_saves(app) || reloaded {
-            app.remote_ui.record_recent(&r.host, r.folders.clone());
-        }
-        if let Some(reload) = &s.reload {
-            reload_notice(app, 0, reload);
-        }
-        return;
-    }
+    let recent = keeper_saves(app) || reloaded;
+    restore_places(app, &s.ssh, recent);
     restore_explorer(app, &s.expanded);
     let skipped = restore_tabs(app, &s);
     let commands = s.reload.as_ref().map_or(&[][..], |r| &r.commands[..]);
@@ -593,6 +684,56 @@ pub fn set_ai(app: &mut App, ai: AiSection) {
     if let Some(k) = app.session.as_mut() {
         k.ai = sanitize_ai(ai);
     }
+}
+
+/// Each saved SSH place comes back disconnected (SEC-S5, SEC-R17, D118-4): its section shows
+/// its folders and keeps its expanded folders, and nothing is connected, started or read (on
+/// this disk or the server) until Enter or a click on its header connects it with the visible
+/// login. A target already in the window is not added twice. `recent`: the places go first in
+/// the recent remote list too (the window that keeps the session, or a reload).
+fn restore_places(app: &mut App, entries: &[SshSection], recent: bool) {
+    use crate::places::{SshState, SshWorkspace};
+    let mut added = Vec::new();
+    for e in entries {
+        if app.places.all().iter().any(|s| s.target == e.target) {
+            continue;
+        }
+        let id = app.places.reserve_id();
+        // The server's host name and install id as saved (S15); an older entry has neither,
+        // and the connection brings them.
+        let (host, install_id) = e.server().unwrap_or_default();
+        let mut ws = SshWorkspace::new(
+            id,
+            e.target.clone(),
+            host,
+            install_id,
+            SshState::Disconnected { gave_up: false },
+        );
+        for f in &e.folders {
+            // Compared as stored: a server path is never looked up on this disk.
+            let _ = ws.ws.add_checked(f.clone());
+        }
+        if app.places.insert(ws).is_ok() {
+            added.push((id, &e.expanded));
+        }
+    }
+    if added.is_empty() {
+        return;
+    }
+    crate::commands::explorer::sync_places(app);
+    for (id, expanded) in added {
+        // Only names: the folders are read once the place is connected.
+        if let Some(s) = app.explorer.sections.iter_mut().find(|s| s.place == id) {
+            s.tree.expanded.extend(expanded.iter().cloned());
+        }
+    }
+    if recent {
+        // Last first, so the first place saved ends up first in the list.
+        for e in entries.iter().rev() {
+            app.remote_ui.record_recent(&e.target, e.folders.clone());
+        }
+    }
+    app.dirty = true;
 }
 
 fn restore_explorer(app: &mut App, expanded: &[PathBuf]) {
@@ -1091,6 +1232,21 @@ pub fn save_on_quit(app: &mut App) {
     }
 }
 
+/// Writes what is open now at once, off the UI thread, instead of after [`SAVE_DELAY`]: a
+/// change that must not wait for the next check (Forget SSH target takes the place's `[[ssh]]`
+/// entry out, AC-S7). Nothing in a window that does not save.
+pub fn save_now(app: &mut App) {
+    if !app.session.as_ref().is_some_and(Keeper::saves) {
+        return;
+    }
+    crate::ai::restore::report(app);
+    let snap = snapshot(app);
+    if let Some(k) = app.session.as_mut() {
+        k.pending = None;
+        k.send(snap);
+    }
+}
+
 /// Waits for every write sent so far (tests).
 pub fn flush(app: &mut App) {
     if let Some(k) = app.session.as_ref() {
@@ -1100,9 +1256,6 @@ pub fn flush(app: &mut App) {
 
 /// What the window has open now, as it would be saved.
 pub fn snapshot(app: &App) -> Session {
-    if app.is_remote() {
-        return remote_snapshot(app);
-    }
     let roots = app
         .workspace
         .paths()
@@ -1118,7 +1271,9 @@ pub fn snapshot(app: &App) -> Session {
         let Some(path) = doc.path.as_ref().filter(|p| utf8(p)) else {
             continue;
         };
-        if view.title.is_some() || tabs.len() == MAX_TABS {
+        // A server file's path is never kept as a local tab (SEC-R9, SEC-S1; S11 keeps an SSH
+        // place's tabs in its own section).
+        if view.title.is_some() || !view.place.is_local() || tabs.len() == MAX_TABS {
             continue;
         }
         if i == app.active {
@@ -1186,10 +1341,42 @@ pub fn snapshot(app: &App) -> Session {
             .as_ref()
             .map(|k| k.ai.clone())
             .unwrap_or_default(),
+        ssh: ssh_sections(app),
         remote: None,
         view: crate::ai::restore::capture_view(app),
         reload: None,
     }
+}
+
+/// Each SSH place as its `[[ssh]]` entry, in the order they were added: its folders (those
+/// found missing on the server too, so the next start looks again) and its section's expanded
+/// folders. A folder the recent remote list would refuse is dropped alone; a place left with no
+/// folder or with no valid target is left out.
+fn ssh_sections(app: &App) -> Vec<SshSection> {
+    app.places
+        .all()
+        .iter()
+        .filter_map(|s| {
+            let mut folders = s.ws.paths();
+            for m in &s.missing {
+                if !folders.contains(m) {
+                    folders.push(m.clone());
+                }
+            }
+            // One folder the list would refuse drops that folder only, not its place.
+            folders.retain(|f| {
+                crate::ssh::remote_recent::Entry::new(&s.target, vec![f.clone()]).is_some()
+            });
+            let expanded: Vec<PathBuf> = app
+                .explorer
+                .section(s.id())
+                .map(|sec| sec.tree.expanded.iter().cloned().collect())
+                .unwrap_or_default();
+            SshSection::checked(&s.target, folders, &expanded)
+                .map(|e| e.with_server(&s.host, &install_id_hex(&s.install_id)))
+        })
+        .take(MAX_SSH)
+        .collect()
 }
 
 /// The terminal tabs the session keeps, in order (their places in
@@ -1208,46 +1395,11 @@ pub(crate) fn kept_terminals(app: &App) -> Vec<usize> {
         .collect()
 }
 
-/// A remote window as saved (SEC-R9): the `[remote]` section and the panel layout; every
-/// field that holds a path is empty. A window without a validated target (tests) keeps no
-/// section either.
-fn remote_snapshot(app: &App) -> Session {
-    let p = &app.terminal;
-    let ai = app.session.as_ref().map(|k| &k.ai);
-    let remote = app.remote_target().and_then(|host| {
-        let folders: Vec<PathBuf> = (app.workspace.paths().into_iter())
-            .filter(|f| utf8(f))
-            .take(MAX_ROOTS)
-            .collect();
-        crate::ssh::remote_recent::Entry::new(host, folders.clone()).map(|_| RemoteSection {
-            host: host.to_string(),
-            folders,
-        })
-    });
-    Session {
-        terminal: TerminalLayout {
-            shown: false,
-            position: Some(p.position),
-            height_percent: Some(p.height_percent),
-            width_percent: Some(p.width_percent),
-            folders: Vec::new(),
-            active: 0,
-        },
-        ai: AiSection {
-            shown: false,
-            width: ai.and_then(|a| a.width),
-            sessions: Vec::new(),
-        },
-        remote,
-        ..Session::default()
-    }
-}
-
 /// Caps counts and clamps numbers of a session read from the file (SEC-6). Paths are checked
 /// where they are used.
 pub fn sanitize(mut s: Session) -> Session {
-    // `[remote]` present: the local path fields are empty, whatever the file says (SEC-R9);
-    // a section the recent remote list would refuse (bad target or folders) is dropped.
+    // An old file's `[remote]`: that window had no local folder, so the local path fields are
+    // empty whatever the file says (SEC-R9), and the section becomes the first SSH entry.
     if let Some(r) = s.remote.take() {
         s.roots.clear();
         s.tabs.clear();
@@ -1258,13 +1410,31 @@ pub fn sanitize(mut s: Session) -> Session {
         s.terminal.shown = false;
         s.ai.sessions.clear();
         s.view = None;
-        s.remote = crate::ssh::remote_recent::Entry::new(&r.host, r.folders.clone()).map(|e| {
-            RemoteSection {
-                host: e.host,
-                folders: e.folders,
-            }
-        });
+        s.ssh.insert(
+            0,
+            SshSection {
+                target: r.host,
+                folders: r.folders,
+                ..Default::default()
+            },
+        );
     }
+    // An entry the recent remote list would refuse (bad target or folders) is dropped; one
+    // place per target (SEC-S7), the first kept.
+    let mut targets: Vec<String> = Vec::new();
+    s.ssh = std::mem::take(&mut s.ssh)
+        .into_iter()
+        .filter_map(|e| {
+            SshSection::checked(&e.target, e.folders, &e.expanded)
+                .map(|c| c.with_server(&e.host, &e.install_id))
+        })
+        .filter(|e| {
+            let new = !targets.contains(&e.target);
+            targets.push(e.target.clone());
+            new
+        })
+        .take(MAX_SSH)
+        .collect();
     s.roots.retain(|p| plain_absolute(p));
     s.roots.truncate(MAX_ROOTS);
     s.tabs.truncate(MAX_TABS);

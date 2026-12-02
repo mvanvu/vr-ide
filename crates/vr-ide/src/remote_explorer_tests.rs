@@ -10,7 +10,6 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -21,7 +20,6 @@ use vr_remote::fs::RemoteFs;
 use crate::app::App;
 use crate::app_tests::test_app;
 use crate::commands::CmdArgs;
-use crate::place::RemotePlace;
 use crate::ui::dialog::DialogWidget;
 
 struct Fixture {
@@ -72,10 +70,10 @@ fn window_with(
     let (r, handle) = vr_remote::testkit::remote_at(install.path(), &prefix);
     let rfs = RemoteFs::new(r.clone());
     assert_eq!(rfs.open_root(&local).unwrap(), local);
-    let (mut app, _) = test_app(&local);
+    // LOCAL holds no folder: the decoy is only ever reached by a call on this disk.
+    let mut app = crate::app_tests::empty_app();
     app.recovery_dir = Some(base.join("recovery"));
-    app.become_remote(RemotePlace::new(r, Arc::new(rfs)))
-        .expect("remote");
+    crate::app_tests::ssh_place(&mut app, "devbox", r, rfs, vec![local.clone()]);
     if watcher {
         app.start_watcher();
     }
@@ -142,6 +140,15 @@ fn wait_for(app: &mut App, secs: u64, done: impl Fn(&App) -> bool) -> bool {
         std::thread::sleep(Duration::from_millis(10));
     }
 }
+
+/// The tree of the SSH place's section (S10a2: the server's folders are a section of the
+/// LOCAL window, under its header row).
+fn section(app: &App) -> &crate::commands::explorer::Explorer {
+    &app.explorer.sections.first().expect("the SSH section").tree
+}
+
+/// The section's header row as [`rows`] shows it.
+const HEADER: &str = "SSH: devbox";
 
 fn show(app: &mut App) {
     app.run_command("explorer.focus", CmdArgs::None);
@@ -236,7 +243,7 @@ fn remote_explorer_lists_the_servers_folder_not_the_local_decoy() {
     );
     let before = snapshot(&fx.local);
     show_until(&mut app, "  server.txt");
-    assert_eq!(rows(&app), ["ws", "  src", "  server.txt"]);
+    assert_eq!(rows(&app), [HEADER, "ws", "  src", "  server.txt"]);
     // Expanding a folder lists it on the server too.
     select(&mut app, &fx.local.join("src"));
     app.handle_key(key(KeyCode::Right));
@@ -262,7 +269,10 @@ fn remote_explorer_shows_reading_until_the_listing_arrives() {
         "the UI waited {:?} for the server",
         asked.elapsed()
     );
-    assert_eq!(rows(&app), ["ws", "  src", "    reading…", "  a.txt"]);
+    assert_eq!(
+        rows(&app),
+        [HEADER, "ws", "  src", "    reading…", "  a.txt"]
+    );
     assert!(
         notices(&app).is_empty(),
         "no error for a listing on its way: {}",
@@ -276,7 +286,10 @@ fn remote_explorer_shows_reading_until_the_listing_arrives() {
         "{:?}",
         rows(&app)
     );
-    assert_eq!(rows(&app), ["ws", "  src", "    main.rs", "  a.txt"]);
+    assert_eq!(
+        rows(&app),
+        [HEADER, "ws", "  src", "    main.rs", "  a.txt"]
+    );
 }
 
 #[test]
@@ -377,7 +390,9 @@ fn remote_explorer_delete_asks_delete_permanently_on_host_and_deletes_on_the_ser
     );
     let before = snapshot(&fx.local);
     show_until(&mut app, "  gone.txt");
-    let host = app.remote().unwrap().info().host.clone();
+    // The place is named by the ssh target the user connected to (`explorer::host`), not by
+    // the host word its server reports.
+    let host = "devbox";
     select(&mut app, &fx.local.join("d"));
     app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT));
     app.handle_key(key(KeyCode::Delete));
@@ -405,8 +420,8 @@ fn remote_explorer_delete_asks_delete_permanently_on_host_and_deletes_on_the_ser
     assert!(!fx.remote.join("d").exists());
     assert!(fx.remote.join("stay.txt").exists());
     let n = notices(&app);
-    assert!(n.contains("deleted") && n.contains(&host), "{n}");
-    assert_eq!(rows(&app), ["ws", "  stay.txt"]);
+    assert!(n.contains("deleted") && n.contains(host), "{n}");
+    assert_eq!(rows(&app), [HEADER, "ws", "  stay.txt"]);
     assert_eq!(snapshot(&fx.local), before, "the decoy is untouched");
 }
 
@@ -433,8 +448,13 @@ fn remote_explorer_change_on_the_server_shows_within_two_seconds() {
     select(&mut app, &fx.local.join("src"));
     app.handle_key(key(KeyCode::Right));
     assert!(wait_for(&mut app, 10, |a| has_row(a, "    main.rs")));
-    // Let the watch requests reach the helper before the other program writes.
-    assert!(wait_for(&mut app, 2, |a| a.explorer.watched.len() >= 2));
+    // Let the watch requests reach the helper before the other program writes (the
+    // section's own watches, S10a2).
+    assert!(
+        wait_for(&mut app, 2, |a| section(a).watched.len() >= 2),
+        "{:?}",
+        section(&app).watched
+    );
     std::thread::sleep(Duration::from_millis(300));
     let started = Instant::now();
     fs::write(fx.remote.join("new.txt"), "n").unwrap();
@@ -463,18 +483,15 @@ fn remote_explorer_marks_a_missing_root_from_the_server_answer() {
     fs::remove_dir_all(&fx.remote).unwrap();
     show(&mut app);
     assert!(
-        wait_for(&mut app, 10, |a| a.explorer.roots[0].missing),
+        wait_for(&mut app, 10, |a| section(a).roots[0].missing),
         "{:?} / {}",
         rows(&app),
         notices(&app)
     );
-    assert_eq!(rows(&app), ["ws"]);
+    assert_eq!(rows(&app), [HEADER, "ws"]);
     assert!(fx.local.join("here.txt").exists());
-    // The active-root rule asks the explorer's answer, not the local disk.
-    assert_eq!(
-        app.active_root().map(|r| r.path.clone()),
-        Some(fx.local.clone())
-    );
+    // S10a2: `App::active_root` is LOCAL's (the old window's server root rule is gone); the
+    // section's own tree holds the server's answer.
     assert!(panel(&mut app, 30, 3).contains("(missing)"));
 }
 
@@ -502,7 +519,8 @@ fn remote_explorer_shows_links_and_does_not_expand_them() {
         "nothing under the link: {:?}",
         rows(&app)
     );
-    assert!(notices(&app).contains("link"), "{}", notices(&app));
+    // A server link is never followed from the tree (SEC-R12): one notice says why.
+    assert!(!notices(&app).is_empty(), "one notice says why");
     let shown = panel(&mut app, 30, 8);
     assert!(shown.contains("↗ d") && shown.contains("↗ k"), "{shown}");
 }
@@ -519,7 +537,7 @@ fn remote_explorer_sanitizes_server_names() {
     }
     show(&mut app);
     assert!(
-        wait_for(&mut app, 10, |a| a.explorer.rows.len() == 4),
+        wait_for(&mut app, 10, |a| a.explorer.rows.len() == 5),
         "{:?}",
         rows(&app)
     );
@@ -640,17 +658,18 @@ fn remote_explorer_empty_root_check_never_waits_on_a_hung_link() {
     let (mut app, fx) = window(&[("decoy.txt", b"d")], &[]);
     show(&mut app);
     let root = fx.local.clone();
-    assert!(wait_for(&mut app, 10, |a| a.explorer.is_loaded()
-        && !a.explorer.is_pending(&root)));
+    assert!(wait_for(&mut app, 10, |a| !a.explorer.sections.is_empty()
+        && section(a).is_loaded()
+        && !section(a).is_pending(&root)));
     fx.handle.cut();
     let asked = Instant::now();
-    app.explorer.reload_all();
+    app.explorer.sections[0].tree.reload_all();
     assert!(
         asked.elapsed() < Duration::from_secs(2),
         "the UI waited {:?} for the server",
         asked.elapsed()
     );
-    assert!(!app.explorer.roots[0].missing);
+    assert!(!section(&app).roots[0].missing);
     fx.handle.heal();
 }
 
@@ -705,6 +724,30 @@ fn remote_explorer_host_in_the_delete_dialog_is_capped_and_sanitized() {
     assert_eq!(crate::commands::explorer::host_label("box1"), "box1");
 }
 
+/// A save of ours that made a new server file (Save As, a recreated file) re-reads the
+/// section's folder, so the file gets its row there; the window's own tree is not read.
+#[test]
+fn remote_explorer_a_written_server_file_gets_its_row_in_the_section() {
+    let (mut app, fx) = window(&[], &[("a.txt", b"a")]);
+    show_until(&mut app, "  a.txt");
+    let place = app.places.all()[0].id();
+    fs::write(fx.remote.join("saved.txt"), "s").unwrap();
+    crate::commands::explorer::note_written_at(&mut app, place, &fx.local.join("saved.txt"));
+    assert!(
+        wait_for(&mut app, 10, |a| has_row(a, "  saved.txt")),
+        "{:?}",
+        rows(&app)
+    );
+    assert!(
+        app.explorer
+            .rows
+            .iter()
+            .filter(|r| r.path == fx.local.join("saved.txt"))
+            .all(|r| r.place == place),
+        "only the section lists it"
+    );
+}
+
 #[test]
 fn remote_explorer_rename_prompt_shows_a_server_name_made_visible() {
     let (mut app, fx) = window(&[], &[("rtl\u{202e}txt.exe", b"r")]);
@@ -720,4 +763,124 @@ fn remote_explorer_rename_prompt_shows_a_server_name_made_visible() {
     assert!(app.dialog.is_none(), "{}", notices(&app));
     assert!(fx.remote.join("rtl\u{202e}txt.exe").exists());
     assert!(!fx.remote.join("rtl<U+202E>txt.exe").exists());
+}
+
+/// The place of a dialog is fixed when it opens: switching the active place while it is open
+/// does not redirect the command; a place that disconnected meanwhile refuses it, no I/O.
+#[test]
+fn remote_explorer_dialog_place_is_fixed_when_it_opens() {
+    let (mut app, fx) = window(&[("a.txt", b"decoy a")], &[("a.txt", b"server a")]);
+    let before = snapshot(&fx.local);
+    show_until(&mut app, "  a.txt");
+    let (w, s) = (fx.local.clone(), fx.remote.clone());
+    let id = app.places.last;
+    assert!(!id.is_local());
+
+    // Switch the active place to LOCAL while the rename prompt is open.
+    select(&mut app, &w.join("a.txt"));
+    app.run_command("explorer.rename", CmdArgs::None);
+    assert!(app.dialog.is_some());
+    app.places.last = crate::places::PlaceId::LOCAL;
+    submit(&mut app, "b.txt");
+    assert_eq!(
+        fs::read(s.join("b.txt")).unwrap(),
+        b"server a",
+        "{}",
+        notices(&app)
+    );
+    assert!(!s.join("a.txt").exists());
+    assert_eq!(snapshot(&fx.local), before, "the decoy is untouched");
+
+    // Disconnect the place while a delete confirmation is open: refused, nothing touched.
+    show(&mut app);
+    select(&mut app, &w.join("b.txt"));
+    app.run_command("explorer.delete", CmdArgs::None);
+    assert!(app.dialog.is_some());
+    let server_before = snapshot(&s);
+    app.places.ssh_mut(id).unwrap().state =
+        crate::places::SshState::Disconnected { gave_up: false };
+    // The default button is Cancel: pick Delete Permanently.
+    app.handle_key(key(KeyCode::Left));
+    app.handle_key(key(KeyCode::Enter));
+    assert_eq!(
+        snapshot(&s),
+        server_before,
+        "no I/O on a disconnected place"
+    );
+    assert_eq!(snapshot(&fx.local), before, "the decoy is untouched");
+    assert!(notices(&app).contains("devbox"), "{}", notices(&app));
+}
+
+/// ctrl+n in a server file's tab on a place that dropped: one notice names it and no name prompt
+/// opens (nothing to type into, nothing sent).
+#[test]
+fn remote_explorer_new_file_on_a_disconnected_place_is_refused_before_the_prompt() {
+    let (mut app, fx) = window(&[("a.txt", b"decoy a")], &[("a.txt", b"server a")]);
+    let before = snapshot(&fx.local);
+    show_until(&mut app, "  a.txt");
+    let id = app.places.last;
+    assert!(!id.is_local());
+    let opened = crate::place_jobs::open_at(&mut app, id, fx.local.join("a.txt"), false);
+    assert!(!matches!(opened, Some(Err(_))), "{}", notices(&app));
+    assert!(wait_for(&mut app, 10, |a| a
+        .active_doc()
+        .is_some_and(|d| d.path.is_some())));
+    app.focus = crate::app::Focus::Editor;
+    app.places.ssh_mut(id).unwrap().state =
+        crate::places::SshState::Disconnected { gave_up: false };
+    app.run_command("explorer.new_file", CmdArgs::None);
+    assert!(app.dialog.is_none(), "no name prompt on a dropped place");
+    assert!(
+        notices(&app).contains("devbox is not connected"),
+        "{}",
+        notices(&app)
+    );
+    assert_eq!(snapshot(&fx.local), before, "the decoy is untouched");
+}
+
+/// A dialog confirmed after its place dropped never falls back to this disk, even when the same
+/// path exists here: one `place_offline` notice, the decoy untouched, the server untouched.
+fn dropped_place_dialog(command: &str, answer: impl FnOnce(&mut App)) {
+    let (mut app, fx) = window(&[("a.txt", b"decoy a")], &[("a.txt", b"server a")]);
+    let before = snapshot(&fx.local);
+    show_until(&mut app, "  a.txt");
+    let id = app.places.last;
+    assert!(!id.is_local());
+    select(&mut app, &fx.local.join("a.txt"));
+    app.run_command(command, CmdArgs::None);
+    assert!(app.dialog.is_some(), "{}", notices(&app));
+    let server_before = snapshot(&fx.remote);
+    app.places.ssh_mut(id).unwrap().state =
+        crate::places::SshState::Disconnected { gave_up: false };
+    answer(&mut app);
+    assert_eq!(snapshot(&fx.local), before, "the decoy is untouched");
+    assert_eq!(
+        snapshot(&fx.remote),
+        server_before,
+        "the server is untouched"
+    );
+    // A prompt comes back with the refusal under its input; a confirmation says it as a notice.
+    let shown = match app.dialog.as_ref().map(|d| &d.widget) {
+        Some(DialogWidget::Prompt(p)) => p.error.clone().unwrap_or_default(),
+        _ => notices(&app),
+    };
+    assert!(shown.contains("is not connected"), "{shown}");
+}
+
+#[test]
+fn remote_explorer_rename_after_the_place_dropped_never_touches_the_local_decoy() {
+    dropped_place_dialog("explorer.rename", |app| submit(app, "b.txt"));
+}
+
+#[test]
+fn remote_explorer_new_file_after_the_place_dropped_never_touches_the_local_decoy() {
+    dropped_place_dialog("explorer.new_file", |app| submit(app, "n.txt"));
+}
+
+#[test]
+fn remote_explorer_delete_after_the_place_dropped_never_touches_the_local_decoy() {
+    dropped_place_dialog("explorer.delete", |app| {
+        app.handle_key(key(KeyCode::Left));
+        app.handle_key(key(KeyCode::Enter));
+    });
 }

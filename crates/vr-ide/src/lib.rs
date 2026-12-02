@@ -108,6 +108,8 @@ mod remote_explorer_tests;
 #[cfg(test)]
 mod remote_file_tests;
 #[cfg(test)]
+mod remote_forget_tests;
+#[cfg(test)]
 mod remote_git_tests;
 #[cfg(test)]
 mod remote_lifecycle_tests;

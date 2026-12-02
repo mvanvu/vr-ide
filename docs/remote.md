@@ -148,6 +148,38 @@ ssh process of the window is left. **Disconnect** returns to the empty welcome s
 terminal or unsaved file remains the window says what to close first. A project replace in
 progress must end before disconnecting.
 
+## Forget an SSH target
+
+**SSH: Forget Target…** (`remote.forget` in the command list, or the right-click menu of an
+`SSH: <target>` section header) removes everything vr-ide keeps for that target, so the IDE no
+longer offers it. One question names what goes, with **Cancel** selected:
+
+- the SSH workspace and its section; a connected workspace is disconnected first, and its
+  terminals, AI sessions and open files close (unsaved changes are not kept, the question names
+  them);
+- its entry in the saved session (written at once) and its rows in `remote-recent` and
+  `ssh-recent`;
+- the recovery copies of its unsaved server files that the question lists (count and names).
+  The saved session keeps the server's host name and helper install id once the workspace has
+  connected, so the copies are found even before it connects again. An entry saved before vr-ide
+  kept them has neither: the question and a notice then say its copies cannot be matched and are
+  kept; connect to it, then Forget it again to delete them;
+- its control socket folder under `<state>/cm/` (vr-ide's own master only);
+- when it is connected, the helper vr-ide installed on the server, removed over the existing
+  connection after the helper ended and before the connection closes: in each version folder of
+  `remote.install_dir` (named `<version>-<12 hex digits>`) the `vr-server` file, its `log` and
+  rotated `log.*`, then the version folder if it is empty. The server's `install-id` file (its
+  identity marker, not a credential) and the temp file of an upload in progress stay, so other
+  vr-ide windows or machines on that account still recognise the server; the install folder goes
+  only when nothing else is left in it. When another vr-ide still runs that helper, nothing is
+  removed and a notice says it was left in place; when a file cannot be removed, a notice says the
+  helper stays. When the workspace is not connected, a notice says the helper stays on the server.
+
+vr-ide never touches `~/.ssh` (keys, `known_hosts`, `config`) or your own ControlPath master, and
+keeps no passwords. Another SSH workspace on the same server (the same helper) keeps that server's
+helper and recovery copies, and other workspaces and windows are untouched. Connecting again later
+is a new connect: a typed target or a `Host` of `~/.ssh/config`.
+
 ## Session restore
 
 `vr-ide --session` after a remote window starts on the welcome screen, not connected. The

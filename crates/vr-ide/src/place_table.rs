@@ -28,11 +28,10 @@ const WORKSPACE_FILE: Where = LocalOnly("Saving a workspace file");
 pub const RECENT_WORKSPACES: Where = LocalOnly("Opening a recent workspace");
 /// SEC-R8: the folder picker lists the local disk, so a remote window never opens it.
 pub const LOCAL_FOLDER: Where = LocalOnly("Opening a local folder");
-/// AC-R19: a remote window opens no plain `ssh` tab. A plain `ssh` tab runs on this machine
-/// and its folder is LOCAL (`commands::ssh` `active_base`), so with the old remote window gone
-/// it becomes `Any`; S10a makes that change when `place_allows` follows the active place (B5:
-/// until then `place_tests` keeps asserting this row).
-const PLAIN_SSH: Where = LocalOnly("A plain SSH tab");
+/// A plain `ssh` tab runs `ssh` on this machine and its folder is LOCAL (`commands::ssh`
+/// `active_base`), whatever place is active: with the old remote window gone (AC-R19 was
+/// about that window) it runs from every place.
+const PLAIN_SSH: Where = Any;
 /// T4a: the team copy and its `--plugin-dir` path are on the local disk; a server claude
 /// could not load them.
 const AI_TEAM: Where = LocalOnly("The AI team");
@@ -131,6 +130,9 @@ pub const COMMANDS: &[(&str, Where)] = &[
     // Act on the window's own link; a local window gets "not connected".
     ("remote.disconnect", Any),
     ("remote.retry", Any),
+    // S15: acts on the command's SSH place (the active one, else the window's only one) and
+    // vr-ide's own records of its target; no workspace path of any place is touched.
+    ("remote.forget", Any),
     ("ai.toggle", Placed),
     ("ai.new", Placed),
     ("ai.next", Any),

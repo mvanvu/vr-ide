@@ -3,6 +3,8 @@
 
 use std::path::PathBuf;
 
+use vr_core::place::PlaceId;
+
 use crate::app::{App, Dialog};
 use crate::ui::dialog::{DialogWidget, Outcome};
 
@@ -70,8 +72,8 @@ pub enum DialogAction {
     Deleted(DocRef),
     /// A remote file is a link that leads out of the workspace folder (SEC-R12): Open / Cancel,
     /// Cancel first. Open reads it through the link and the answer counts for that link for the
-    /// rest of the session.
-    OpenOutside(PathBuf),
+    /// rest of the session. The file of SSH place `.0`, reopened on that place only.
+    OpenOutside(vr_core::place::PlaceId, PathBuf),
     /// [`DialogAction::ExternalChange`] of a remote file: `seen` is the server version the
     /// prompt is about (a token); Keep mine replaces only that one, a newer one asks again.
     RemoteChange {
@@ -85,16 +87,22 @@ pub enum DialogAction {
         target: PathBuf,
         seen: Option<vr_fs::Seen>,
     },
-    /// Explorer: name of a new file or folder in `dir`.
-    NewEntry { dir: PathBuf, folder: bool },
-    /// Explorer: File / Folder for a new entry in `dir` (ctrl+n in the explorer).
-    NewKind { dir: PathBuf },
-    /// Explorer: new name for `path`.
-    Rename(PathBuf),
-    /// Explorer: folder to move `paths` into.
-    MoveTo(Vec<PathBuf>),
-    /// Explorer: Move to Trash / Cancel for `paths` (D9).
-    Trash(Vec<PathBuf>),
+    /// Explorer: name of a new file or folder in `dir` of `place` (the place of the row the
+    /// command started from, fixed here: whatever is focused when it is answered).
+    NewEntry {
+        place: PlaceId,
+        dir: PathBuf,
+        folder: bool,
+    },
+    /// Explorer: File / Folder for a new entry in `dir` of `place` (ctrl+n in the explorer).
+    NewKind { place: PlaceId, dir: PathBuf },
+    /// Explorer: new name for `place`'s `path`.
+    Rename(PlaceId, PathBuf),
+    /// Explorer: folder of `place` to move its `paths` into.
+    MoveTo(PlaceId, Vec<PathBuf>),
+    /// Explorer: Move to Trash (Delete Permanently on a server place) / Cancel for `place`'s
+    /// `paths` (D9, D35).
+    Trash(PlaceId, Vec<PathBuf>),
     /// Search panel: Replace / Cancel for the checked files of the replace preview (AC-12).
     ReplaceInFiles,
     /// Quit while a cancelled project replace has not stopped (its worker is blocked in
@@ -133,12 +141,18 @@ pub enum DialogAction {
     ReplaceNested(std::path::PathBuf),
     /// Unsaved files that close with that replace: Save all / Discard / Cancel.
     ReplaceNestedUnsaved(std::path::PathBuf),
-    /// The one question before a remote window closes or disconnects (AC-R16): Save all /
+    /// The one question before the window quits or an SSH place closes (AC-R16): Save all /
     /// Discard / Cancel with unsaved files, else Close (Disconnect) / Cancel; Cancel first.
     RemoteLeave(crate::remote::lifecycle::Leave),
-    /// The reconnect reached another server or folder (AC-R18): Disconnect / Keep open, Keep
-    /// open first.
-    RemoteNotSame,
+    /// The reconnect of SSH place `.0` reached another server or folder (AC-R18): Disconnect
+    /// (that place) / Keep open, Keep open first.
+    RemoteNotSame(crate::places::PlaceId),
+    /// Forget SSH target (AC-S7) of SSH place `place`: Forget / Cancel, Cancel first. `files`
+    /// are the place's recovery copies the question listed: only those are deleted.
+    RemoteForget {
+        place: crate::places::PlaceId,
+        files: Vec<std::path::PathBuf>,
+    },
     /// The answer to the open `ask_user` question `id` (P2-17, SEC-O12): it goes to that
     /// question's session only.
     TeamAnswer { id: String },
@@ -173,22 +187,6 @@ pub fn answer(app: &mut App, dialog: Dialog, outcome: Outcome) {
     };
     if refused {
         app.ai.pending_add = None;
-        // The folder the helper opened for the question is not a root: it is closed there.
-        if let DialogAction::ReplaceNested(p) | DialogAction::ReplaceNestedUnsaved(p) = &action {
-            crate::remote::lifecycle::release_roots(app, vec![p.clone()]);
-        }
-    }
-    // `/ws open` of a server folder cancelled at a switch question: the same for its folders.
-    let switch_refused = match (&action, &outcome) {
-        (DialogAction::OpenWorkspace(ws), Outcome::Chosen(2) | Outcome::Cancelled)
-        | (DialogAction::OpenWorkspaceSessions(ws), Outcome::Cancelled) => Some(ws.paths()),
-        (DialogAction::OpenWorkspaceSessions(ws), Outcome::Chosen(b)) if *b != 0 => {
-            Some(ws.paths())
-        }
-        _ => None,
-    };
-    if let Some(paths) = switch_refused {
-        crate::remote::lifecycle::release_roots(app, paths);
     }
     match (action, outcome) {
         (_, Outcome::Pending) => {}
@@ -249,8 +247,8 @@ pub fn answer(app: &mut App, dialog: Dialog, outcome: Outcome) {
         (DialogAction::Deleted(doc), Outcome::Chosen(b)) => {
             super::file::answer_deleted(app, &doc, b)
         }
-        (DialogAction::OpenOutside(path), Outcome::Chosen(0)) => {
-            crate::place_jobs::open_remote(app, path, true);
+        (DialogAction::OpenOutside(place, path), Outcome::Chosen(0)) => {
+            crate::place_jobs::open_at(app, place, path, true);
         }
         (DialogAction::RemoteChange { doc, seen, on_save }, Outcome::Chosen(b)) => {
             crate::place_jobs::answer_change(app, &doc, seen, on_save, b)
@@ -258,20 +256,20 @@ pub fn answer(app: &mut App, dialog: Dialog, outcome: Outcome) {
         (DialogAction::RemoteReplace { doc, target, seen }, Outcome::Chosen(0)) => {
             crate::place_jobs::answer_replace(app, &doc, target, seen)
         }
-        (DialogAction::NewKind { dir }, Outcome::Chosen(b)) => {
-            super::explorer::prompt_new_in(app, dir, b == 1);
+        (DialogAction::NewKind { place, dir }, Outcome::Chosen(b)) => {
+            super::explorer::prompt_new_in(app, place, dir, b == 1);
         }
-        (DialogAction::NewEntry { dir, folder }, Outcome::Submitted(text)) => {
-            super::explorer::answer_new(app, widget, dir, folder, &text);
+        (DialogAction::NewEntry { place, dir, folder }, Outcome::Submitted(text)) => {
+            super::explorer::answer_new_at(app, place, widget, dir, folder, &text);
         }
-        (DialogAction::Rename(path), Outcome::Submitted(text)) => {
-            super::explorer::answer_rename(app, widget, path, &text);
+        (DialogAction::Rename(place, path), Outcome::Submitted(text)) => {
+            super::explorer::answer_rename(app, widget, place, path, &text);
         }
-        (DialogAction::MoveTo(paths), Outcome::Submitted(text)) => {
-            super::explorer::answer_move(app, widget, paths, &text);
+        (DialogAction::MoveTo(place, paths), Outcome::Submitted(text)) => {
+            super::explorer::answer_move_at(app, place, widget, paths, &text);
         }
-        (DialogAction::Trash(paths), Outcome::Chosen(0)) => {
-            super::explorer::answer_trash(app, &paths);
+        (DialogAction::Trash(place, paths), Outcome::Chosen(0)) => {
+            super::explorer::answer_trash_at(app, place, &paths);
         }
         (DialogAction::ReplaceInFiles, Outcome::Chosen(0)) => super::search::apply(app),
         (DialogAction::QuitStuckReplace, Outcome::Chosen(0)) => super::app::answer_quit_stuck(app),
@@ -307,8 +305,11 @@ pub fn answer(app: &mut App, dialog: Dialog, outcome: Outcome) {
         (DialogAction::RemoteLeave(leave), Outcome::Chosen(b)) => {
             crate::remote::lifecycle::answer_leave(app, leave, b)
         }
-        (DialogAction::RemoteNotSame, Outcome::Chosen(0)) => {
-            crate::remote::lifecycle::disconnect(app)
+        (DialogAction::RemoteNotSame(place), Outcome::Chosen(0)) => {
+            crate::remote::lifecycle::close_place_asking(app, place)
+        }
+        (DialogAction::RemoteForget { place, files }, Outcome::Chosen(0)) => {
+            crate::remote::forget::answer(app, place, &files)
         }
         _ => {}
     }

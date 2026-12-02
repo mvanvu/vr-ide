@@ -22,7 +22,7 @@ use vr_remote::error::{ConnectError, Step};
 use vr_remote::remote::Remote;
 use vr_remote::ssh::argv::SshEndpoint;
 use vr_remote::ssh::control::ControlMaster;
-use vr_remote::ssh::install::ConnectOptions;
+use vr_remote::ssh::install::{ConnectOptions, Uninstalled};
 
 use crate::app::App;
 use crate::app_tests::test_app;
@@ -71,7 +71,21 @@ pub(crate) struct Fake {
     pub(crate) install: tempfile::TempDir,
     pub(crate) handles: Mutex<Vec<vr_remote::testkit::ServerHandle>>,
     pub(crate) state: tempfile::TempDir,
+    /// Runs inside each `close`, before it is counted (a test sees what is still alive at that
+    /// moment, or holds the close as a hung `ssh -O exit` would).
+    pub(crate) on_close: Mutex<Option<CloseHook>>,
+    /// The install folder of each `uninstall` call, and the closes counted when it ran.
+    pub(crate) uninstalls: Mutex<Vec<(String, usize)>>,
+    /// Runs inside each `uninstall`, before it is recorded.
+    pub(crate) on_uninstall: Mutex<Option<CloseHook>>,
+    /// What each `uninstall` answers; `None`: the helper was removed.
+    pub(crate) uninstall_answer: Mutex<Option<Result<Uninstalled, ConnectError>>>,
+    /// `plan` makes a control folder vr-ide owns under the state folder (no user ControlPath).
+    pub(crate) owned_cm: AtomicBool,
 }
+
+/// What a test runs inside the [`Fake`] backend's `close`.
+pub(crate) type CloseHook = Arc<dyn Fn() + Send + Sync>;
 
 impl Fake {
     pub(crate) fn new(alive: bool, scripts: Vec<Script>) -> Arc<Fake> {
@@ -90,6 +104,11 @@ impl Fake {
             install: tempfile::tempdir().unwrap(),
             handles: Mutex::new(Vec::new()),
             state: tempfile::tempdir().unwrap(),
+            on_close: Mutex::new(None),
+            uninstalls: Mutex::new(Vec::new()),
+            on_uninstall: Mutex::new(None),
+            uninstall_answer: Mutex::new(None),
+            owned_cm: AtomicBool::new(false),
         })
     }
 
@@ -172,8 +191,9 @@ impl Backend for Fake {
                 env_remove: req.env_remove.clone(),
                 cwd: req.state_dir.clone(),
             },
-            // The user's own ControlPath: no folder is made.
-            cm: ControlMaster::plan(&req.state_dir, None, true).unwrap(),
+            // By default the user's own ControlPath: no folder is made.
+            cm: ControlMaster::plan(&req.state_dir, None, !self.owned_cm.load(Ordering::Relaxed))
+                .unwrap(),
             forward_agent: false,
         })
     }
@@ -209,8 +229,33 @@ impl Backend for Fake {
         self.run(script, &opts, &progress, &cancel)
     }
 
-    fn close(&self, _link: &Link) {
+    fn close(&self, link: &Link) {
+        let hook = self.on_close.lock().unwrap().clone();
+        if let Some(hook) = hook {
+            hook();
+        }
+        // What `ControlMaster::close` does after `ssh -O exit`, which a test never runs.
+        if let Some(dir) = link.cm.socket().and_then(Path::parent) {
+            let _ = std::fs::remove_dir(dir);
+        }
         self.closes.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn uninstall(
+        &self,
+        _link: &Link,
+        dir: &vr_remote::ssh::scripts::InstallDir,
+    ) -> Result<Uninstalled, ConnectError> {
+        let hook = self.on_uninstall.lock().unwrap().clone();
+        if let Some(hook) = hook {
+            hook();
+        }
+        let closes = self.closes.load(Ordering::Relaxed);
+        self.uninstalls
+            .lock()
+            .unwrap()
+            .push((dir.display(), closes));
+        (self.uninstall_answer.lock().unwrap().clone()).unwrap_or(Ok(Uninstalled::Removed))
     }
 }
 
@@ -415,7 +460,7 @@ fn remote_connect_opens_a_visible_login_and_a_cancelled_login_leaves_the_window_
         vec!["SSH bob@h:2222: login cancelled or failed; the window is unchanged".to_string()]
     );
     wait_for(|| fake.closes.load(Ordering::Relaxed) == 1);
-    assert!(!app.is_remote());
+    assert!(app.places.all().is_empty(), "no SSH place");
     assert_eq!(app.workspace.roots(), &roots_before[..]);
     assert!(
         fake.connects.lock().unwrap().is_empty(),
