@@ -1813,6 +1813,8 @@ mod tests {
                 "commit_task",
                 "heavy_status",
                 "merge_task",
+                "monitor_ack",
+                "monitor_status",
                 "next_ready",
                 "report_verdict",
                 "run_heavy",

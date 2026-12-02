@@ -100,6 +100,9 @@ pub struct Init {
     pub agents: Vec<String>,
     pub model: String,
     pub tools: Vec<String>,
+    /// The names of the plugins the session loaded (`plugins[].name`; a plain string is taken
+    /// as the name): the monitor must load none (P3 M5b, SEC-M1).
+    pub plugins: Vec<String>,
     pub cwd: String,
     pub permission_mode: String,
     pub version: String,
@@ -207,6 +210,23 @@ fn strings(v: &Value, key: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// The init event's plugin names: `{"name": …}` objects or plain strings; an entry with neither
+/// still counts (as an empty name), so a loaded plugin is never missed.
+fn plugin_names(v: &Value) -> Vec<String> {
+    v.get("plugins")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .take(MAX_ITEMS)
+                .map(|p| {
+                    let name = p.as_str().or_else(|| p.get("name").and_then(Value::as_str));
+                    clip(name.unwrap_or_default(), 256)
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn usage(v: Option<&Value>) -> Usage {
     let Some(v) = v else {
         return Usage::default();
@@ -277,6 +297,7 @@ fn init(v: &Value) -> Init {
         agents: strings(v, "agents"),
         model: clip(&text(v, "model"), 128),
         tools: strings(v, "tools"),
+        plugins: plugin_names(v),
         cwd: clip(&text(v, "cwd"), 4096),
         permission_mode: clip(&text(v, "permissionMode"), 64),
         version: clip(&text(v, "claude_code_version"), 64),
