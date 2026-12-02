@@ -52,40 +52,41 @@ fn wrap(s: &str, w: usize) -> Vec<String> {
     // `pending` is the run of spaces before the next word, kept only when the word fits after it.
     let mut pending = String::new();
     let mut word = String::new();
-    let mut flush = |cur: &mut String, used: &mut usize, pending: &mut String, word: &mut String| {
-        if word.is_empty() {
-            return;
-        }
-        let ww = width_of(word);
-        let pw = width_of(pending);
-        if *used + pw + ww <= w {
-            cur.push_str(pending);
-            cur.push_str(word);
-            *used += pw + ww;
-        } else {
-            if !cur.is_empty() {
-                out.push(std::mem::take(cur));
+    let mut flush =
+        |cur: &mut String, used: &mut usize, pending: &mut String, word: &mut String| {
+            if word.is_empty() {
+                return;
             }
-            *used = 0;
-            if ww <= w {
+            let ww = width_of(word);
+            let pw = width_of(pending);
+            if *used + pw + ww <= w {
+                cur.push_str(pending);
                 cur.push_str(word);
-                *used = ww;
+                *used += pw + ww;
             } else {
-                // A token longer than the line: the only hard cut.
-                for c in word.chars() {
-                    let cw = width_of(c.encode_utf8(&mut [0; 4]));
-                    if *used + cw > w && !cur.is_empty() {
-                        out.push(std::mem::take(cur));
-                        *used = 0;
+                if !cur.is_empty() {
+                    out.push(std::mem::take(cur));
+                }
+                *used = 0;
+                if ww <= w {
+                    cur.push_str(word);
+                    *used = ww;
+                } else {
+                    // A token longer than the line: the only hard cut.
+                    for c in word.chars() {
+                        let cw = width_of(c.encode_utf8(&mut [0; 4]));
+                        if *used + cw > w && !cur.is_empty() {
+                            out.push(std::mem::take(cur));
+                            *used = 0;
+                        }
+                        cur.push(c);
+                        *used += cw;
                     }
-                    cur.push(c);
-                    *used += cw;
                 }
             }
-        }
-        pending.clear();
-        word.clear();
-    };
+            pending.clear();
+            word.clear();
+        };
     for c in s.chars() {
         if c == ' ' {
             flush(&mut cur, &mut used, &mut pending, &mut word);

@@ -553,9 +553,13 @@ fn orch_monitor_detail_text_wraps_at_words_and_cuts_only_a_token_longer_than_the
     open(&mut app, 0);
     let shown = text(&screen(&mut app, 80, 40));
     // The panel is narrower than the text: every word is on one row whole.
-    for word in ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel", "india"] {
+    for word in [
+        "alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel", "india",
+    ] {
         assert!(
-            shown.lines().any(|l| l.split(|c: char| !c.is_alphanumeric()).any(|w| w == word)),
+            shown
+                .lines()
+                .any(|l| l.split(|c: char| !c.is_alphanumeric()).any(|w| w == word)),
             "{word} was cut: {shown}"
         );
     }
@@ -593,5 +597,8 @@ fn orch_monitor_the_safety_band_stays_on_screen_at_every_scroll_position() {
         assert!(has_band(&t), "{}", text(&t));
     }
     let shown = text(&screen(&mut app, 80, 24));
-    assert!(shown.contains("why 40"), "the body still reaches its end: {shown}");
+    assert!(
+        shown.contains("why 40"),
+        "the body still reaches its end: {shown}"
+    );
 }

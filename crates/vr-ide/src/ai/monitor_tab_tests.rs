@@ -637,5 +637,9 @@ fn monitor_tab_toggle_flips_again_after_the_team_runtime_restarts() {
         "flips after the restart: {}",
         notices(&app)
     );
-    assert!(!notices(&app).contains("Monitor On/Off:"), "{}", notices(&app));
+    assert!(
+        !notices(&app).contains("Monitor On/Off:"),
+        "{}",
+        notices(&app)
+    );
 }

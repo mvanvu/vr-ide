@@ -594,7 +594,7 @@ mod tests {
         );
         // The view reads the new state at once.
         assert!(t.app.run_command("team.monitor", CmdArgs::None));
-        assert!(screen(&mut t.app).contains("Monitor · on"));
+        assert!(screen(&mut t.app).contains("Monitor on"));
         assert!(t.app.run_command("team.monitor_toggle", CmdArgs::None));
         assert_eq!(monitor_on(&state, &t.root), Some(false));
         assert!(
@@ -602,7 +602,7 @@ mod tests {
             "{}",
             notices(&t.app)
         );
-        assert!(screen(&mut t.app).contains("Monitor · off"));
+        assert!(screen(&mut t.app).contains("Monitor off"));
         // Not under the repo: the switch lives in vr-ide's state (SEC-M10).
         assert!(!t.root.join(".ai-dev-team").join("monitor.json").exists());
     }
