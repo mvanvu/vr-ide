@@ -108,9 +108,6 @@
 # AI team (P2-17): import the markdown boards of .ai-dev-team/workspace even while rows are in
 # progress (only the vr-ide that runs the repo's team; refused in an SSH window).
 "ctrl+f11" = "team.import_board"
-# Away mode (AW-1): on, no AI session waits on you (prompts are refused); off again. Typing
-# "treo máy" / "ngưng treo máy" / "tôi quay lại" / "tôi ở máy" into an AI tab does the same.
-"ctrl+f10" = "ai.away"
 
 [editor]
 # Read mode / edit mode (D145): a file opens in read mode; ctrl+i edits, escape goes back to
@@ -198,4 +195,3 @@
 "ctrl+f8" = "ai.grow"
 "ctrl+f9" = "ai.shrink"
 "ctrl+`" = "terminal.toggle"
-"ctrl+f10" = "ai.away"

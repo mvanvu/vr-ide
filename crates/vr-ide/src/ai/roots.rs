@@ -9,16 +9,16 @@
 //!    code-written settings file (P4-2c) gets `Read(//<root>/**)` and `Edit(//<root>/**)`
 //!    allows (claude's docs: Read rules cover Glob and Grep, Edit rules every tool that edits
 //!    files) and a PreToolUse hook, `vr-ide hook-roots <roots file>`. No permission mode is set
-//!    (D141): claude's own mode applies (away mode's `dontAsk` from the same settings file), so
-//!    shell commands keep their prompts. Not granted: the native team leader (D142, SEC-O9), a
-//!    claude older than [`MIN_CLAUDE`] (its hook failures do not block, one notice), and a root
-//!    that is `$HOME`, holds vr-ide's state or config folder, or has a line break (D143).
+//!    (D141): claude's own mode applies, so shell commands keep their prompts. Not granted:
+//!    the native team leader (D142, SEC-O9), a claude older than [`MIN_CLAUDE`] (its hook
+//!    failures do not block, one notice), and a root that is `$HOME`, holds vr-ide's state or
+//!    config folder, or has a line break (D143).
 //! 2. The roots file `<state>/ai-usage/<stem>.roots` (0600, next to the settings file, gone
 //!    with it): the current roots, the ones taken back from this session, and vr-ide's own
 //!    folders. vr-ide rewrites it atomically on every root change ([`sync`]); one it cannot
 //!    rewrite is removed, which makes the hook refuse every call it checks (fail closed). A
 //!    session that lost a root it was started with, or its file, is restarted on its
-//!    conversation at its next idle point (away mode's restart path), so its argv and allows
+//!    conversation at its next idle point ([`super::restart`]), so its argv and allows
 //!    no longer name that root.
 //! 3. The hook ([`run_hook`], [`decide`]) on every file tool and every shell command
 //!    (Bash, PowerShell, Monitor): a path in a taken-back root and in no current root is denied
@@ -412,7 +412,7 @@ pub fn sync(app: &mut App) {
         }
     }
     for serial in restart {
-        super::away::plan_roots_restart(app, serial);
+        super::restart::plan_roots_restart(app, serial);
     }
     if failed && !app.ai.roots_warned {
         app.ai.roots_warned = true;

@@ -35,7 +35,6 @@ fn switch(at: i64, from: &str, to: &str, reason: Reason, until: Option<i64>) -> 
         to: Some(to.into()),
         reason,
         team: false,
-        away: false,
         limited_until: until,
         from_five_hour: Some(100.0),
         from_seven_day: Some(41.0),
@@ -52,13 +51,12 @@ fn sample(at: i64, account: &str, five: f64, week: f64) -> Event {
     }
 }
 
-/// A report input with no repo key and nothing refused.
+/// A report input with no repo key.
 fn input<'a>(board: Result<&'a Board, String>, log: Option<&'a Log>, now: i64) -> Input<'a> {
     Input {
         board,
         log,
         repo: None,
-        refused: 0,
         now,
     }
 }
@@ -248,7 +246,7 @@ fn run_report_covers_the_events_from_this_folders_latest_team_start() {
 }
 
 /// Spec item 13: each row's start and merge times (when vr-ide orchestrated it), and what waits
-/// for the user: prompts refused while away and blocked rows.
+/// for the user: the blocked rows.
 #[test]
 fn run_report_shows_row_times_and_what_waits_for_the_user() {
     let mut board = board_md::parse(&board_md(&[
@@ -265,30 +263,15 @@ fn run_report_shows_row_times_and_what_waits_for_the_user() {
         ..Default::default()
     });
     let log = fake_log();
-    let text = build(
-        Lang::En,
-        &Input {
-            refused: 3,
-            ..input(Ok(&board), Some(&log), T0 + 7200)
-        },
-        &utc(),
-    );
+    let text = build(Lang::En, &input(Ok(&board), Some(&log), T0 + 7200), &utc());
     for want in [
         "| Started | Merged at |",
         "| merged abcdef0 | 2027-01-15 08:00 | 2027-01-15 09:00 |",
-        "## Waiting for you\n\n- Prompts refused while you were away: 3",
-        "- T2 — Write the report — blocked",
+        "## Waiting for you\n\n- T2 — Write the report — blocked",
     ] {
         assert!(text.contains(want), "missing {want:?} in\n{text}");
     }
-    let vi = build(
-        Lang::Vi,
-        &Input {
-            refused: 3,
-            ..input(Ok(&board), Some(&log), T0 + 7200)
-        },
-        &utc(),
-    );
+    let vi = build(Lang::Vi, &input(Ok(&board), Some(&log), T0 + 7200), &utc());
     assert!(vi.contains("## Đang chờ bạn"), "{vi}");
 }
 

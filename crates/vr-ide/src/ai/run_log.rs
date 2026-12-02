@@ -77,9 +77,6 @@ pub enum Event {
         /// The team's workers moved (orch), not one tab.
         #[serde(default)]
         team: bool,
-        /// Away mode was on.
-        #[serde(default)]
-        away: bool,
         /// Until when `from` is limited, when known.
         #[serde(default)]
         limited_until: Option<i64>,

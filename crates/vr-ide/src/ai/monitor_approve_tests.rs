@@ -1,7 +1,7 @@
 //! M9: the Monitor view's writers (AC-M9..AC-M12, SEC-M4, USER-2, USER-5): approve through the
 //! confirm dialog only, the stale path and its re-approval, the destination switch re-hashing
 //! before approve, the reject reason reaching the next draft digest, the override entry and its
-//! removal, nothing approved while away, and `UserApproval` built only by the dialog's Approve.
+//! removal, and `UserApproval` built only by the dialog's Approve.
 //! Temp git repos on the local file transport only: a bare origin (the ai-dev-team repository of
 //! D1), a seed clone that commits "elsewhere", the plugin fixture's pinned run (D2), and `HOME`
 //! a temp folder with a git identity. Every job thread ends inside its test ([`settle`]).
@@ -304,7 +304,13 @@ fn choose(app: &mut App, label: &str) {
 }
 
 /// What the open confirm dialog binds: id, hash, destination, blobs, kind.
-type Bound = (String, String, Destination, BTreeMap<String, String>, ProposalKind);
+type Bound = (
+    String,
+    String,
+    Destination,
+    BTreeMap<String, String>,
+    ProposalKind,
+);
 
 /// The values the open confirm dialog binds (what a forged answer would have to repeat).
 fn bound(app: &App) -> Bound {
@@ -672,37 +678,6 @@ fn monitor_approve_nothing_approves_without_the_dialogs_yes() {
     assert!(app.ai.mon_watch.busy().is_none());
     assert!(w.mrs().is_empty());
     assert_eq!(w.on_origin(), untouched);
-}
-
-#[test]
-fn monitor_approve_nothing_approves_while_away() {
-    let w = world(false);
-    let mut app = w.app();
-    // The key is refused: no check runs.
-    app.away.on = true;
-    key(&mut app, 'a');
-    assert!(app.ai.mon_watch.busy().is_none() && app.dialog.is_none());
-
-    // Away turned on while the check runs: no dialog opens.
-    app.away.on = false;
-    key(&mut app, 'a');
-    app.away.on = true;
-    settle(&mut app);
-    assert!(app.dialog.is_none(), "no confirm dialog while away");
-    assert_eq!(w.rec("P-1").state, ProposalState::Waiting);
-
-    // A dialog opened before away: its answer is refused.
-    app.away.on = false;
-    checked(&mut app);
-    let (id, hash, destination, blobs, kind) = bound(&app);
-    app.dialog = None;
-    app.away.on = true;
-    answer_confirm(&mut app, &id, &hash, destination, &blobs, kind, 0);
-    approve_confirmed(&mut app, &id, &hash, destination, &blobs);
-    assert!(app.ai.mon_watch.busy().is_none());
-    assert_eq!(w.rec("P-1").state, ProposalState::Waiting);
-    assert!(w.mrs().is_empty());
-    assert_eq!(w.on_origin(), D1_TEXT.trim_end());
 }
 
 #[test]

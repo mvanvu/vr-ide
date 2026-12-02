@@ -145,32 +145,15 @@ pub fn ai_roots_hook(args: &[OsString]) -> Option<PathBuf> {
     }
 }
 
-/// Away mode's PreToolUse hook (AW-1): `vr-ide --ai-away-hook <away state file>`, run by claude.
-pub const AI_AWAY_HOOK_FLAG: &str = "--ai-away-hook";
+/// Hook flags an older vr-ide wrote into the settings of the claude runs it started (D203: vr-ide
+/// no longer has an away mode). A run that outlives that vr-ide still calls them: they answer
+/// nothing and exit 0, so claude goes on as without the hook.
+pub const RETIRED_HOOK_FLAGS: &[&str] = &["--ai-away-hook", "--ai-away-stop-hook"];
 
-/// The away state file, only for exactly the two arguments `--ai-away-hook <path>` with an
-/// absolute path.
-pub fn ai_away_hook(args: &[OsString]) -> Option<PathBuf> {
-    match args {
-        [flag, state] if flag == AI_AWAY_HOOK_FLAG && Path::new(state).is_absolute() => {
-            Some(PathBuf::from(state))
-        }
-        _ => None,
-    }
-}
-
-/// Away mode's Stop hook (AW-2): `vr-ide --ai-away-stop-hook <away state file>`, run by claude.
-pub const AI_AWAY_STOP_HOOK_FLAG: &str = "--ai-away-stop-hook";
-
-/// The away state file, only for exactly the two arguments `--ai-away-stop-hook <path>` with an
-/// absolute path.
-pub fn ai_away_stop_hook(args: &[OsString]) -> Option<PathBuf> {
-    match args {
-        [flag, state] if flag == AI_AWAY_STOP_HOOK_FLAG && Path::new(state).is_absolute() => {
-            Some(PathBuf::from(state))
-        }
-        _ => None,
-    }
+/// Exactly the two arguments `<retired flag> <absolute path>`.
+pub fn retired_hook(args: &[OsString]) -> bool {
+    matches!(args, [flag, path]
+        if RETIRED_HOOK_FLAGS.iter().any(|f| flag == f) && Path::new(path).is_absolute())
 }
 
 /// codex's notify program (SEC-32): `vr-ide --ai-codex-notify <report> <json>`, run by codex.

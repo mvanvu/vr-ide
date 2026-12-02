@@ -40,23 +40,17 @@ pub mod workspace;
 #[cfg(test)]
 mod ai_account_tests;
 #[cfg(test)]
-mod ai_away_auto_tests;
-#[cfg(test)]
-mod ai_away_dialog_tests;
-#[cfg(test)]
-mod ai_away_stop_tests;
-#[cfg(test)]
-mod ai_away_tests;
-#[cfg(test)]
-mod ai_away_team_tests;
-#[cfg(test)]
 mod ai_changes_tests;
+#[cfg(test)]
+mod ai_claude_screen_tests;
 #[cfg(test)]
 mod ai_folder_tests;
 #[cfg(test)]
 mod ai_path_tests;
 #[cfg(test)]
 mod ai_switch_tests;
+#[cfg(test)]
+mod ai_team_cmds_tests;
 #[cfg(test)]
 mod ai_team_tests;
 #[cfg(test)]

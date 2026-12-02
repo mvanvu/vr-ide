@@ -8,13 +8,11 @@ pub mod accounts;
 pub mod agent_tab;
 pub mod attention;
 pub mod auto_clear;
-pub mod away;
-pub mod away_team;
-pub mod away_stop;
 pub mod board_tab;
 pub mod changes;
 #[cfg(test)]
 mod changes_tests;
+pub mod claude_screen;
 pub mod history;
 pub mod limits;
 pub mod login;
@@ -27,6 +25,7 @@ pub(crate) mod plugin_fixture;
 pub mod plugin_installs;
 pub mod plugin_src;
 pub mod remote;
+pub mod restart;
 pub mod restore;
 pub mod review;
 pub mod roots;
@@ -37,6 +36,7 @@ pub mod spawn;
 pub mod switch;
 pub mod tab_menu;
 pub mod team;
+pub mod team_cmds;
 pub mod team_start;
 pub mod team_update;
 pub mod usage;
@@ -115,6 +115,16 @@ pub const COMMANDS: &[CommandSpec] = &[
         name: team_update::COMMAND,
         title: "AI: Update Team Plugin",
         run: team_update::command,
+    },
+    CommandSpec {
+        name: team_cmds::HANGS_UP_COMMAND,
+        title: "AI: Hang Up (ai-dev-team)",
+        run: team_cmds::hangs_up_command,
+    },
+    CommandSpec {
+        name: team_cmds::IAM_BACK_COMMAND,
+        title: "AI: I'm Back (ai-dev-team)",
+        run: team_cmds::iam_back_command,
     },
     CommandSpec {
         name: "ai.clear_context",
@@ -410,6 +420,8 @@ pub struct AiPanel {
     pub(crate) plugin: team_start::PluginSlot,
     /// "AI: Update Team Plugin" under way (AW-4).
     pub(crate) team_update: team_update::Updating,
+    /// Sessions to restart at their idle point (a workspace root they started with is gone).
+    pub(crate) restarts: restart::Restarts,
     /// The run report's trigger (R1).
     pub(crate) run_report: run_report::Watch,
 }
@@ -475,6 +487,7 @@ impl AiPanel {
             auto_clear: Default::default(),
             plugin: Default::default(),
             team_update: Default::default(),
+            restarts: Default::default(),
             run_report: Default::default(),
         }
     }
@@ -1324,8 +1337,8 @@ fn start_run(
         }
     }
     if let Some(f) = &mut usage_files {
-        // AW-4 (D195): away mode types the plugin's commands only into team runs.
-        f.team_run = away_team::hears(kind);
+        // AW-4: a typed `/ai-dev-team:update` is vr-ide's update only in a team run.
+        f.team_run = team_cmds::hears(kind);
     }
     if let Some(f) = &usage_files {
         args.splice(0..0, f.args.iter().cloned());
@@ -1516,10 +1529,7 @@ fn usage_files(
         None => std::env::current_exe().map_err(|_| "vr-ide path unusable"),
     };
     match exe.and_then(|e| prepare(&state, &e)) {
-        Ok(files) => {
-            away::on_prepared(app, &files);
-            Some(files)
-        }
+        Ok(files) => Some(files),
         Err(why) => {
             if !app.ai.usage_warned {
                 app.ai.usage_warned = true;
@@ -2616,7 +2626,7 @@ pub fn paste(app: &mut App, text: &str) {
 fn send_typed(app: &mut App, bytes: &[u8]) {
     // AW-4: `/ai-dev-team:update` in a team tab is vr-ide's update, never sent to claude (nor
     // recorded as a line sent).
-    if away_team::take_update(app, bytes) {
+    if team_cmds::take_update(app, bytes) {
         return;
     }
     if let Some(s) = app.ai.active_session_mut() {
@@ -2626,7 +2636,6 @@ fn send_typed(app: &mut App, bytes: &[u8]) {
         // HU-0: no auto-clear while the user works in the tab.
         app.ai.auto_clear.typed(serial, std::time::Instant::now());
     }
-    away::typed(app, bytes);
     send(app, bytes);
 }
 

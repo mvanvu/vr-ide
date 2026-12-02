@@ -259,7 +259,7 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         "team",
         "[@account]",
         ArgKind::OptionalText,
-        "Start the AI team: claude with the ai-dev-team plugin, in the workspace folder; /team report: the run report; /team update: download the newest ai-dev-team now",
+        "Start the AI team: claude with the ai-dev-team plugin, in the workspace folder; /team report: the run report; /team update: download the newest ai-dev-team now; /team hangs-up, /team iam-back: type the plugin's command into the active claude tab",
         team,
     ),
     cmd(
@@ -1257,6 +1257,18 @@ fn team(app: &mut App, arg: &str) -> Result<(), String> {
     if arg.trim() == "update" {
         crate::ai::team_update::run(app);
         return Ok(());
+    }
+    // AW-5: shortcuts that type the plugin's command into the active claude tab.
+    match arg.trim() {
+        "hangs-up" => {
+            crate::ai::team_cmds::send(app, crate::ai::team_cmds::Cmd::HangsUp);
+            return Ok(());
+        }
+        "iam-back" => {
+            crate::ai::team_cmds::send(app, crate::ai::team_cmds::Cmd::IamBack);
+            return Ok(());
+        }
+        _ => {}
     }
     crate::ai::team_start::start(app, arg)
 }

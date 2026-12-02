@@ -178,7 +178,7 @@ protocol does not send are marked).
 | `/term bottom` | Terminal panel at the bottom, for this session |
 | `/run <command>` | Type the command and Enter into the terminal (opens one) |
 | `/ai [<tool> [@account]]` | Start an AI tool of ai_tools in the AI panel (none: pick one); /ai rename <name>, usage, autoswitch on/off |
-| `/team [@account]` | Start the AI team: claude with the ai-dev-team plugin, in the workspace folder; /team report: the run report; /team update: download the newest ai-dev-team now |
+| `/team [@account]` | Start the AI team: claude with the ai-dev-team plugin, in the workspace folder; /team report: the run report; /team update: download the newest ai-dev-team now; /team hangs-up, /team iam-back: type the plugin's command into the active claude tab |
 | `/ssh [ssh args]` | Open an SSH session, args as after ssh (none: list hosts) |
 | `/remote [host\|#n]` | Open a folder of an SSH host as this window's workspace (none: list hosts) |
 | `/ws add <folder>` | Add a folder to the workspace |
@@ -217,93 +217,24 @@ vr-ide --uninstall-desktop            remove it (alone)
   be opened, it prints the reason on stderr and runs in the terminal instead.
 - The window does not need a terminal; the terminal mode needs an interactive one.
 
-## Away mode
+## The ai-dev-team commands
 
-"AI: Away Mode" (`ai.away`, `ctrl+f10`) turns away mode on and off for this vr-ide (every window;
-it is kept in the state folder as `ai-away` and survives a restart; an SSH workspace window keeps it
-in its own memory only). Typing "treo máy" into an AI tab as the whole line turns it on; "ngưng
-treo máy", "tôi quay lại" or "tôi ở máy" as the whole line turns it off (case, Vietnamese marks
-and punctuation do not matter; a longer line such as "đừng treo máy" does nothing, and anything
-else typed leaves it as it is). The status bar shows `AWAY` while it is on. vr-ide itself makes
-sure no AI session waits on you:
+vr-ide has no away mode of its own: hang-up mode belongs to the ai-dev-team plugin, whose two
+commands you can type yourself into a claude tab, `/ai-dev-team:hangs-up` (it asks every open point
+once, then never asks again until you return) and `/ai-dev-team:iam-back` (it ends that and gives
+the return summary). Typed by you, they go to claude like any other line; vr-ide does not look at
+them.
 
-- Every claude session started while away gets, in vr-ide's own `--settings` file (never your
-  settings files), `permissions.defaultMode = "dontAsk"` (a call that is not pre-approved is
-  denied instead of asked) and a PreToolUse hook, `vr-ide --ai-away-hook <state>/ai-away`, that
-  denies `AskUserQuestion` and `ExitPlanMode` with "The user is away (away mode). Do not ask;
-  decide yourself, record the choice, and list anything only the user can do in the return
-  report." The hook reads the away state on each call, so it stops denying once you are back
-  (a state file that is there but unreadable counts as away; a missing one as off).
-  The settings files of running sessions are rewritten on every toggle; claude does not reload
-  its `--settings` file, so running sessions rely on the hook's state check and the next point.
-- vr-ide reads the screen of every running claude session. A permission prompt (a command, an
-  edit, a new or overwritten file, a fetch, a connection outside the sandbox, an MCP tool or
-  skill, a Skill, entering or leaving plan mode, Claude in Chrome: a `Yes…` / `Allow…` choice and
-  a `No…` / `Deny…` one under its question or title) or a question ("Type something." among the
-  choices) is answered with Esc (claude's "No"), never with a Yes; once it is gone
-  vr-ide types a line telling the agent the user is away and to go on without that step and list
-  it in its report, then Enter. At most one answer per session every 2 s; a prompt that stays after
-  three Esc presses is left alone. One notice per away period says it happened. Dialogs whose Esc
-  is no refusal (the folder trust dialog, where Esc exits claude) are left alone.
-- The same settings carry a Stop hook, `vr-ide --ai-away-stop-hook <state>/ai-away`: when a turn
-  ends with a question to you, the hook tells claude not to stop: go on with the work it was
-  already given, deciding open points by the recorded rules and writing each decision down, or,
-  when that work is finished, end with a short report and no question, starting nothing new.
-  Only the reply's closing sentence counts: it ends with `?`, asks or waits with "should I / do
-  you want / let me know / reply with / bạn muốn / chờ bạn / xác nhận giúp …" where that reads
-  as a request to you (not in a negation such as "không cần chờ bạn" or a report such as "đã xác
-  nhận", "I was not sure which one"), or the reply ends with numbered options to pick (not a list
-  of what was done or picked). A session that keeps asking is let stop after 3 such blocks within
-  10 minutes (one notice; never a loop). Sessions that started before away mode (no Stop hook)
-  get the same line typed at their idle prompt, with the same cap; the cap counts per claude
-  session, so a session that both reach still gets at most 3.
-- AI sessions of an SSH workspace run on the server, where vr-ide's settings file and hook do not
-  reach: they get the screen answers only, and a notice says so.
+"AI: Hang Up (ai-dev-team)" (`ai.team_hangs_up`, also `/team hangs-up`) and "AI: I'm Back
+(ai-dev-team)" (`ai.team_iam_back`, also `/team iam-back`) are shortcuts for them: each types
+`/ai-dev-team:hangs-up` (or `/ai-dev-team:iam-back`) and Enter into the active AI tab, and does
+nothing else. They have no key of their own (command palette or `/team` only) and are not
+available in an SSH workspace. Nothing is typed, and one notice says why, when:
 
-Away mode also turns on by itself when vr-ide got no key, paste or mouse input for
-`ai_auto_away_minutes` (10 by default) while an AI session runs; the status bar then shows
-`AWAY (auto)` and the next input in any window (an SSH workspace window too) turns it off. `ai_auto_away = false` in
-`settings.toml` turns this off. Away mode you turned on yourself stays until you turn it off.
-
-Turning away mode off restores the settings of every session and says how many prompts were
-refused meanwhile (by every window), how many turns that ended with a question were sent on, and
-how many were let through after the cap. A session started while away keeps `dontAsk` for its run,
-so vr-ide restarts it on its conversation (by id) at its next idle point: quiet, its input box
-empty, no dialog, no turn running, no account switch under way. The notice says how many will
-restart.
-
-### The ai-dev-team commands
-
-The ai-dev-team plugin has two commands you type yourself: `/ai-dev-team:hangs-up` (it asks every
-open point once, then never asks again until you return) and `/ai-dev-team:iam-back` (it ends that
-and gives the return summary). vr-ide keeps them in step with away mode in its team sessions (the
-tabs started by "AI: Start Team" or `/team`); an ordinary claude tab is never typed into:
-
-- When away mode goes on (the command, a typed phrase or auto away), vr-ide types
-  `/ai-dev-team:hangs-up` and Enter into every team session on this machine, once per away period,
-  at the session's next idle prompt: quiet, its input box empty, no dialog, no turn running, no key
-  of yours in that tab for the last 20 seconds (so nothing is mixed into what you type), and
-  nothing else of vr-ide (an account switch, a context clear or its hand-off request, a restart, a
-  refused prompt) under way. A session that starts while away is told too, and so is a session
-  whose conversation changes while away (`/clear`, a new run): the new conversation is not in
-  hang-up mode.
-- When away mode goes off, vr-ide types `/ai-dev-team:iam-back` and Enter, under the same rules,
-  only into the sessions that were told in that period. A hang-up still waiting when away goes off
-  is dropped, and an iam-back still waiting when away comes back is dropped, so a session gets at
-  most one hangs-up / iam-back pair per period however auto away goes on and off.
-- Typing `/ai-dev-team:hangs-up` or `/hangs-up` as the whole line of an AI tab marks that tab as
-  told and turns away mode on once the turn the line started is over (claude back at its input
-  box with no dialog and no turn running, whatever its footer shows; from two minutes after the
-  line on, the input box itself is not required), so the plugin's one round of questions reaches
-  you without vr-ide refusing anything (auto away can still turn it on earlier). Typing
-  `/ai-dev-team:iam-back` or `/iam-back` turns away mode off at once. The line still goes to
-  claude, and vr-ide does not type the command into that tab again.
-- Whether the plugin's own hang-up mode turns on is up to the model: the plugin switches it on only
-  when the hand-off turn's final message opens with `✅`, which it writes only once nothing blocks.
-  vr-ide's own away guarantees (the hook that denies questions, the screen answers, the end-of-turn
-  check and its cap) do not depend on that.
-- Sessions of an SSH workspace run on the server, which does not load vr-ide's copy: they are
-  never typed into, and one notice per away period says so.
+- the active AI tab is not a running claude session on this machine;
+- claude's input line holds text you typed (send or clear it first);
+- claude's input line is not on screen: a question or permission dialog is open (the line would
+  answer it), or the tab is scrolled back.
 
 "AI: Update Team Plugin" (`ai.team_update`, also `/team update`) downloads the newest ai-dev-team
 from `team.plugin_repo` now instead of at the next five-minute check, with the same rules as that

@@ -82,7 +82,6 @@ err_place = "{path}: không đặt được {key} vào tệp"
 already = "Ngôn ngữ giao diện đã là {name}"
 
 [cmd]
-"ai.away" = "AI: Chế độ treo máy"
 "ai.changes" = "AI: Xem thay đổi"
 "ai.clear_context" = "AI: Xóa ngữ cảnh ngay"
 "ai.close" = "AI: Đóng phiên"
@@ -95,6 +94,8 @@ already = "Ngôn ngữ giao diện đã là {name}"
 "ai.revert" = "AI: Hoàn tác thay đổi"
 "ai.shrink" = "AI: Giảm chiều rộng khung"
 "ai.start_team" = "AI: Khởi động nhóm"
+"ai.team_hangs_up" = "AI: Treo máy (ai-dev-team)"
+"ai.team_iam_back" = "AI: Tôi đã quay lại (ai-dev-team)"
 "ai.team_update" = "AI: Cập nhật plugin nhóm"
 "ai.toggle" = "AI: Hiện / ẩn khung"
 "app.palette" = "Bảng lệnh"
@@ -542,7 +543,7 @@ quit_ai_many = "{n} phiên AI vẫn đang chạy; thoát sẽ kết thúc chúng
 "term bottom" = "Khung dòng lệnh ở phía dưới, trong phiên này"
 "run" = "Gõ lệnh và Enter vào dòng lệnh (mở một cửa sổ nếu cần)"
 "ai" = "Chạy một công cụ AI trong ai_tools ở khung AI (không có: chọn một); /ai rename <tên>, usage, autoswitch on/off"
-"team" = "Khởi động nhóm AI: claude với plugin ai-dev-team, ở thư mục workspace; /team report: báo cáo tổng kết phiên làm việc; /team update: tải ai-dev-team mới nhất ngay"
+"team" = "Khởi động nhóm AI: claude với plugin ai-dev-team, ở thư mục workspace; /team report: báo cáo tổng kết phiên làm việc; /team update: tải ai-dev-team mới nhất ngay; /team hangs-up, /team iam-back: gõ lệnh của plugin vào tab claude đang mở"
 "ssh" = "Mở phiên SSH, đối số như sau lệnh ssh (không có: liệt kê máy chủ)"
 "remote" = "Mở một thư mục của máy SSH làm không gian làm việc của cửa sổ này (không có: liệt kê máy chủ)"
 "ws add" = "Thêm một thư mục vào không gian làm việc"
@@ -1197,7 +1198,6 @@ pick_proposal = "Giám sát: hãy chọn một đề xuất (đang chờ, cũ, k
 pick_text = "Giám sát: chỉ đề xuất văn bản mới có đích; đề xuất mã sẽ thành tác vụ"
 pick_override = "Giám sát: hãy chọn một ghi đè đang dùng để gỡ nó"
 dropped_note = "Giám sát: mục bị bỏ khỏi các ghi đè không được đưa cho leader nào; hãy tự sửa {file} để xóa nó"
-away_refused = "Giám sát: đang bật chế độ vắng mặt; không có gì được duyệt khi bạn vắng (hãy tắt nó bằng AI: Chế độ vắng mặt trước)"
 busy = "Giám sát: {id} đang được kiểm tra hoặc áp dụng; hãy đợi xong"
 landing_unsettled = "Giám sát: MR-{n} của một lần áp dụng trước chưa được xử lý xong; lần khởi động vr-ide kế tiếp sẽ xử lý nó, sau đó hãy duyệt lại {id}"
 checking = "Giám sát: đang kiểm tra {id} trên {dest}…"
@@ -1258,25 +1258,6 @@ write_failed = "Không khởi động lại được: không ghi được {file}
 no_state = "Không khởi động lại được: vr-ide không có thư mục trạng thái; vr-ide vẫn chạy tiếp"
 replace_running = "Không khởi động lại được khi việc thay thế trong dự án đang ghi tệp"
 
-# AW-1: away mode (own section; keep other tasks' keys out).
-[away]
-on = "Treo máy: bật — các phiên AI tự từ chối hỏi quyền và câu hỏi, không chờ bạn"
-off = "Treo máy: tắt — đã từ chối {n} lần hỏi trong lúc bạn vắng mặt"
-off_restart = "Treo máy: tắt — đã từ chối {n} lần hỏi trong lúc bạn vắng mặt; {sessions} phiên AI mở lúc treo máy sẽ khởi động lại trên cuộc hội thoại của nó khi rảnh, không còn cài đặt treo máy"
-restart_stuck = "Đã tắt treo máy nhưng {session} vẫn chạy với cài đặt treo máy (nó hiện việc mà vr-ide không biết đã xong chưa); hãy tự khởi động lại khi nó xong"
-restart_failed ="Treo máy: {session} không dừng; nó vẫn chạy với cài đặt treo máy (hãy tự khởi động lại)"
-refused = "Treo máy: {session} hỏi quyền; vr-ide đã từ chối và bảo agent làm tiếp mà không cần bước đó"
-remote = "Treo máy: phiên AI trên máy chủ không nhận được cài đặt của vr-ide; chỉ các hộp hỏi trên màn hình được từ chối"
-not_saved = "Treo máy: không lưu được trạng thái ({error})"
-status = "TREO MÁY"
-# AW-2: auto away and the end-of-turn check.
-status_auto = "TREO MÁY (tự động)"
-auto_on = "Treo máy tự bật: không có thao tác trong {m} phút khi phiên AI đang chạy; bấm phím bất kỳ để tắt"
-stopped_tail = "; {n} lượt kết thúc bằng câu hỏi bạn đã được bảo làm tiếp"
-passed_tail = "; {n} câu hỏi được để qua sau giới hạn lặp"
-asked = "Treo máy: {session} kết thúc lượt bằng câu hỏi; vr-ide đã bảo nó tự quyết theo quy tắc và làm tiếp"
-passed = "Treo máy: một phiên AI vẫn hỏi sau {k} lần nhắc trong {m} phút; lượt của nó được để kết thúc (đã đếm để báo khi bạn quay lại)"
-
 # P4-2c (D118-6): an account's own ai-dev-team install (own section; keep other tasks' keys out).
 [ai]
 plugin_install_unchecked = "ai-dev-team: không kiểm tra được bản đã cài trong tài khoản claude {who} ({file} {reason}); phiên này dùng bản của vr-ide. Để gỡ bản đã cài: {command}"
@@ -1321,10 +1302,6 @@ restart_failed = "{session} không dừng; nó vẫn còn quyền vào một th�
 not_local = "phiên của một workspace SSH chạy trên máy chủ của nó, không bao giờ chạy như một chương trình trên máy này"
 add_folder_in_section = "AI: hãy thêm thư mục trên {target} từ mục SSH của nó trong explorer trước, rồi mở phiên ở đó"
 
-# S8b: away mode per place (D137: this task's own block).
-[away_place]
-waiting = "Treo máy: đang chờ workspace SSH kết nối lại: {sessions}; vr-ide không gửi gì cho các phiên này cho tới lúc đó"
-
 # DC2: the team janitor (D137: this task's own block).
 [cleanup]
 janitor_freed = "Dọn ổ đĩa: đã giải phóng {size} từ phần việc đã xong của nhóm AI ({items}); chi tiết trong {log}"
@@ -1355,7 +1332,6 @@ log_from = "Nhật ký có dữ liệu từ {when}."
 log_empty = "Nhật ký chưa có dữ liệu nào."
 waiting_title = "Đang chờ bạn"
 waiting_none = "Không có gì đang chờ bạn."
-waiting_refused = "Có {n} yêu cầu xác nhận bị từ chối lúc bạn vắng mặt; hãy xem lại những gì đã bị từ chối."
 left_title = "Việc còn lại"
 left_none = "Không còn gì: mọi việc đã xong."
 usage_title = "Mức dùng theo tài khoản"
@@ -1379,7 +1355,6 @@ reason_limit = "hết hạn mức"
 reason_limit_until = "hết hạn mức (tới {until})"
 reason_user = "người dùng tự chọn"
 team_workers = "các worker của nhóm"
-while_away = "lúc bạn vắng mặt"
 from_usage = "5 giờ {five} · tuần {week}"
 log_unreadable = "Không đọc được nhật ký mức dùng và chuyển tài khoản của vr-ide; thông báo trong vr-ide nói rõ lý do."
 log_read_failed = "Báo cáo tổng kết không có mức dùng và các lần chuyển tài khoản: không đọc được nhật ký của vr-ide ({error})"
@@ -1390,9 +1365,8 @@ done_written = "Mọi việc trên bảng đã xong; báo cáo tổng kết nằ
 write_failed = "Không ghi được báo cáo tổng kết ({error})"
 log_failed = "vr-ide không ghi lại được mức dùng và các lần chuyển tài khoản cho báo cáo tổng kết ({error})"
 
-# AW-4 (D187): away mode and the ai-dev-team commands, the plugin update (own section; keep other tasks' keys out).
+# AW-4 (D187): the ai-dev-team plugin update (own section; keep other tasks' keys out).
 [away_team]
-remote = "Treo máy: phiên AI trên máy chủ không được gõ /ai-dev-team:hangs-up (vr-ide chỉ gõ vào phiên nhóm trên máy này)"
 update_moved = "ai-dev-team: {old} → {new}"
 update_newest = "ai-dev-team: {commit} là bản mới nhất"
 update_failed = "ai-dev-team: cập nhật thất bại ({reason})"
@@ -1400,3 +1374,10 @@ update_none = "chưa có"
 update_rewritten = "nhánh trên máy chủ đã bị viết lại; không nhận"
 update_no_source = "không có nguồn ai-dev-team: không có thư mục trạng thái, hoặc cài đặt [team] bị từ chối"
 update_running = "ai-dev-team: đang cập nhật rồi"
+
+# AW-5 (D202): the ai-dev-team shortcuts (own section; keep other tasks' keys out).
+[team_cmds]
+not_claude = "{command}: tab AI đang mở không phải phiên claude đang chạy trên máy này; chưa gõ gì"
+draft = "{command}: dòng nhập của claude đang có nội dung bạn gõ dở; hãy gửi hoặc xóa trước (chưa gõ gì)"
+no_input = "{command}: không thấy dòng nhập của claude trên màn hình (đang có câu hỏi hoặc hộp thoại, hoặc tab đang cuộn lên); chưa gõ gì"
+not_written = "{command}: không ghi được vào phiên claude"
