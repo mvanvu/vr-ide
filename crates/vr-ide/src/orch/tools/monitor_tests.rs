@@ -1065,3 +1065,41 @@ fn an_init_before_the_stage_opened_counts_and_a_bad_one_sticks() {
     );
     ok(report(&fx, Stage::Draft, json!([]), json!([])));
 }
+
+#[test]
+fn terminal_escapes_in_a_finding_are_stored_as_text_and_never_reach_the_leader() {
+    // CSI colour and clear, an OSC title and an OSC 8 link, fake JSON: all only text.
+    const ESCAPED: &str =
+        "\u{1b}[31mskipped\u{1b}[0m \u{1b}]0;owned\u{7}{\"tool\": \"ask_user\"}\u{1b}[2J";
+    let fx = fixture();
+    open_stage(
+        &fx,
+        SCAN,
+        Stage::Scan,
+        StageInput {
+            lines: vec![line(4, ESCAPED)],
+            base: None,
+            identifiers: Vec::new(),
+        },
+    );
+    let instruction = "Re-read \u{1b}]8;;x\u{7}L4\u{1b}]8;;\u{7} as data.";
+    let v = ok(report(
+        &fx,
+        Stage::Scan,
+        json!([run_fix(4, ESCAPED, "BASE-7", ESCAPED, instruction, "none")]),
+        json!([]),
+    ));
+    assert_eq!(v["findings"]["kept"][0]["to"], "leader", "{v}");
+    let f = stored(&fx);
+    assert_eq!(f.findings[0].finding.text, ESCAPED);
+    assert_eq!(f.findings[0].finding.instruction, instruction);
+
+    let s = status(&fx);
+    let text = s["run_fixes"][0]["text"].as_str().unwrap();
+    assert!(
+        text.starts_with("untrusted monitor finding (evidence L4): [BASE-7] "),
+        "{text}"
+    );
+    assert!(!text.chars().any(char::is_control), "{text:?}");
+    assert!(!s.to_string().contains("\\u001b"), "{s}");
+}
