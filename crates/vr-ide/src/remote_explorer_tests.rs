@@ -390,13 +390,9 @@ fn remote_explorer_delete_asks_delete_permanently_on_host_and_deletes_on_the_ser
     );
     let before = snapshot(&fx.local);
     show_until(&mut app, "  gone.txt");
-    let host = app.places.all()[0]
-        .live()
-        .unwrap()
-        .remote
-        .info()
-        .host
-        .clone();
+    // The place is named by the ssh target the user connected to (`explorer::host`), not by
+    // the host word its server reports.
+    let host = "devbox";
     select(&mut app, &fx.local.join("d"));
     app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT));
     app.handle_key(key(KeyCode::Delete));
@@ -424,8 +420,8 @@ fn remote_explorer_delete_asks_delete_permanently_on_host_and_deletes_on_the_ser
     assert!(!fx.remote.join("d").exists());
     assert!(fx.remote.join("stay.txt").exists());
     let n = notices(&app);
-    assert!(n.contains("deleted") && n.contains(&host), "{n}");
-    assert_eq!(rows(&app), ["ws", "  stay.txt"]);
+    assert!(n.contains("deleted") && n.contains(host), "{n}");
+    assert_eq!(rows(&app), [HEADER, "ws", "  stay.txt"]);
     assert_eq!(snapshot(&fx.local), before, "the decoy is untouched");
 }
 
@@ -523,8 +519,7 @@ fn remote_explorer_shows_links_and_does_not_expand_them() {
         "nothing under the link: {:?}",
         rows(&app)
     );
-    // S10a2: Enter on a section's file or link row opens nothing yet (one notice); S10a3 brings
-    // the per-place file commands and the link notice back to sections.
+    // A server link is never followed from the tree (SEC-R12): one notice says why.
     assert!(!notices(&app).is_empty(), "one notice says why");
     let shown = panel(&mut app, 30, 8);
     assert!(shown.contains("↗ d") && shown.contains("↗ k"), "{shown}");
@@ -727,6 +722,30 @@ fn remote_explorer_host_in_the_delete_dialog_is_capped_and_sanitized() {
     assert_eq!(shown.chars().count(), 64, "{shown}");
     assert!(shown.ends_with('…') && !shown.contains('\u{1b}'), "{shown}");
     assert_eq!(crate::commands::explorer::host_label("box1"), "box1");
+}
+
+/// A save of ours that made a new server file (Save As, a recreated file) re-reads the
+/// section's folder, so the file gets its row there; the window's own tree is not read.
+#[test]
+fn remote_explorer_a_written_server_file_gets_its_row_in_the_section() {
+    let (mut app, fx) = window(&[], &[("a.txt", b"a")]);
+    show_until(&mut app, "  a.txt");
+    let place = app.places.all()[0].id();
+    fs::write(fx.remote.join("saved.txt"), "s").unwrap();
+    crate::commands::explorer::note_written_at(&mut app, place, &fx.local.join("saved.txt"));
+    assert!(
+        wait_for(&mut app, 10, |a| has_row(a, "  saved.txt")),
+        "{:?}",
+        rows(&app)
+    );
+    assert!(
+        app.explorer
+            .rows
+            .iter()
+            .filter(|r| r.path == fx.local.join("saved.txt"))
+            .all(|r| r.place == place),
+        "only the section lists it"
+    );
 }
 
 #[test]

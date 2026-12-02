@@ -1410,23 +1410,19 @@ fn active_file(app: &App) -> Result<PathBuf, String> {
         .ok_or_else(|| app.t("slash.no_name_yet").to_string())
 }
 
-/// The explorer's rename (same checks, open tabs follow) for the active file, in the
-/// workspace folder that holds it.
+/// The explorer's rename (same checks, open tabs follow) for the active file, on that file's
+/// own place, in the workspace folder of that place that holds it: a server file is renamed
+/// on its server, never the local file of the same path (SEC-S1).
 fn rename(app: &mut App, name: &str) -> Result<(), String> {
-    // Until S10a3 routes a rename per place, only a LOCAL file is renamed: a server file's
-    // path names nothing on this disk (SEC-S1).
-    if let Some(p) = active_file_place(app).filter(|p| !p.is_local()) {
-        return Err(app.tf("explorer.other_place", &[("place", &place_name(app, p))]));
-    }
     let path = active_file(app)?;
-    let root = app
-        .workspace
-        .root_of(&path)
+    let place = active_file_place(app).unwrap_or(PlaceId::LOCAL);
+    let root = crate::place_jobs::workspace_of(app, place)
+        .and_then(|ws| ws.root_of(&path))
         .map(|r| r.path.clone())
         .ok_or_else(|| app.tf("slash.rename_outside", &[("path", &path.display())]))?;
-    // `rename_in` moves the recent-files entry too.
-    if let Some(to) = super::explorer::rename_in(app, &root, &path, name)? {
-        let shown = app.display_path(&to);
+    // `rename_in_at` moves the recent-files entry too (LOCAL's files only).
+    if let Some(to) = super::explorer::rename_in_at(app, place, &root, &path, name)? {
+        let shown = super::explorer::shown_in(app, place, &to);
         app.info(app.tf("slash.renamed", &[("name", &shown)]));
     }
     Ok(())

@@ -1745,8 +1745,17 @@ pub fn reload_count() -> usize {
 /// deleted on disk) would never get its row: the shown folder holding it is re-read when
 /// its listing lacks the file. Content saves of listed files cost nothing.
 pub fn note_written(app: &mut App, path: &Path) {
+    let place = app.explorer.place;
+    note_written_at(app, place, path);
+}
+
+/// [`note_written`] for a save of `place`: its own tree (the window's, or that place's
+/// section) is the one re-read; a file of another place on the same path is another file.
+pub fn note_written_at(app: &mut App, place: PlaceId, path: &Path) {
     attach(app);
-    let ex = &mut app.explorer;
+    let Some(ex) = tree_of_mut(app, place) else {
+        return;
+    };
     if is_ignore_file_name(path) {
         ex.filtered.clear();
     }
@@ -1769,7 +1778,8 @@ pub fn note_written(app: &mut App, path: &Path) {
         if !now_listed {
             ex.filtered.insert(path.to_path_buf());
         }
-        ex.rebuild();
+        // A section's rows are part of the window's list: that list is rebuilt.
+        app.explorer.rebuild();
         app.dirty = true;
     }
 }
@@ -1929,10 +1939,12 @@ fn op_fs(app: &App, place: PlaceId) -> Result<OpFs, String> {
     if place.is_local() {
         return Ok(OpFs::Local(app.local_fs()));
     }
-    app.places
-        .fs(place)
-        .map(OpFs::Place)
-        .ok_or_else(|| app.tf("explorer.place_offline", &[("place", &place_name(app, place))]))
+    app.places.fs(place).map(OpFs::Place).ok_or_else(|| {
+        app.tf(
+            "explorer.place_offline",
+            &[("place", &place_name(app, place))],
+        )
+    })
 }
 
 /// Whether the rows of `place` take a file command now: the window's own always; a section's
@@ -1942,7 +1954,8 @@ fn usable(app: &mut App, place: PlaceId, header: bool) -> bool {
     if place == app.explorer.place {
         return true;
     }
-    let live = app.explorer.section(place).is_some_and(|s| s.live) && app.places.fs(place).is_some();
+    let live =
+        app.explorer.section(place).is_some_and(|s| s.live) && app.places.fs(place).is_some();
     let name = place_name(app, place);
     if !live {
         app.warn(app.tf("explorer.place_offline", &[("place", &name)]));
@@ -1967,7 +1980,8 @@ fn cursor_usable(app: &mut App) -> Option<PlaceId> {
 /// [`usable`] for what a multi-item command acts on (the selection, else the cursor row).
 fn targets_usable(app: &mut App) -> Option<PlaceId> {
     let place = targets_place(app);
-    let header = app.explorer.selected.is_empty() && app.explorer.current().is_some_and(|r| r.header);
+    let header =
+        app.explorer.selected.is_empty() && app.explorer.current().is_some_and(|r| r.header);
     usable(app, place, header).then_some(place)
 }
 
@@ -2010,7 +2024,7 @@ fn target_dir(app: &App) -> PathBuf {
 }
 
 /// `p` relative to `place`'s own folders, made visible (a server's names, SEC-R10).
-fn shown_in(app: &App, place: PlaceId, p: &Path) -> String {
+pub(crate) fn shown_in(app: &App, place: PlaceId, p: &Path) -> String {
     if place.is_local() {
         return shown(app, p);
     }
@@ -2073,7 +2087,10 @@ fn new_file(app: &mut App, _: CmdArgs) -> CmdResult {
                 } else {
                     root
                 };
-                (place, root.unwrap_or_else(|| app.explorer.root().to_path_buf()))
+                (
+                    place,
+                    root.unwrap_or_else(|| app.explorer.root().to_path_buf()),
+                )
             }
         }
     };
@@ -2418,6 +2435,17 @@ pub fn rename_in(
 ) -> Result<Option<PathBuf>, String> {
     attach(app);
     let place = place_of_path(app, path);
+    rename_in_at(app, place, root, path, text)
+}
+
+/// [`rename_in`] of `place`'s `path` (`/rename` of the active file, on that file's own place).
+pub fn rename_in_at(
+    app: &mut App,
+    place: PlaceId,
+    root: &Path,
+    path: &Path,
+    text: &str,
+) -> Result<Option<PathBuf>, String> {
     // A server answer later than the UI budget is applied when it comes, its error as a
     // notice; until then this says nothing was renamed yet.
     rename_then(app, place, root, path, text, |app, r, when| {
@@ -2764,7 +2792,10 @@ fn move_selection(app: &mut App, _: CmdArgs) -> CmdResult {
             &[("list", &list(app, place, &paths))],
         )
     } else {
-        app.tf("explorer.move_label", &[("list", &list(app, place, &paths))])
+        app.tf(
+            "explorer.move_label",
+            &[("list", &list(app, place, &paths))],
+        )
     };
     let initial = if place.is_local() {
         app.display_path(&from_dir)

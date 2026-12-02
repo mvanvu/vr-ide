@@ -852,9 +852,8 @@ fn finish_save(
         Ok(()) => {
             let old = app.docs[i].path.clone();
             let place = place_of(app, i);
-            // The window's own tree is LOCAL's: another place's paths never go to it (S10a3
-            // notes a section's write by `At`). The watches are the place's own.
-            let window = place.is_local();
+            // The watches and the tree noted below are the place's own: another place's paths
+            // never go to them.
             if old.as_deref() != Some(target) {
                 // Save As: the tab takes the new path. Another tab on it closes, unless it was
                 // edited while the save ran: then it stays under a free "(conflict)" name, so
@@ -892,9 +891,7 @@ fn finish_save(
                 return SaveOutcome::Saved;
             };
             app.docs[i].mark_saved_at(rev);
-            if window {
-                crate::commands::explorer::note_written(app, target);
-            }
+            crate::commands::explorer::note_written_at(app, place, target);
             app.dirty = true;
             if after == AfterSave::Close {
                 // Text typed after the bytes went out is in no file yet: the tab stays.

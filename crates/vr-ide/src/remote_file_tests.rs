@@ -1174,14 +1174,16 @@ fn remote_file_save_then_move_or_copy_on_a_slow_link_carries_the_saved_text() {
         vec![a.clone()],
         "d",
     );
-    app.explorer.copied = vec![c.clone()];
-    app.explorer.cut = false;
     app.explorer.cursor = app
         .explorer
         .rows
         .iter()
         .position(|r| r.path == d)
         .expect("d shown");
+    // Copied on the server's place, as the copy command records it.
+    app.explorer.copied = vec![c.clone()];
+    app.explorer.copied_place = Some(app.explorer.cursor_place());
+    app.explorer.cut = false;
     run(&mut app, "explorer.paste");
     assert_eq!(crate::place_jobs::pending(&app), 4, "{}", notices(&app));
     fx.handle.heal();

@@ -102,14 +102,13 @@ fn place_table_phase_one_local_only_rows() {
         "ai.keep",
         "ai.revert",
         "workspace.save_as",
-        "ssh.connect",
     ] {
         assert!(
             matches!(place_table::command(id), Where::LocalOnly(_)),
             "{id}"
         );
     }
-    for name in ["config", "keymap", "keys", "recent", "ssh", "ws save"] {
+    for name in ["config", "keymap", "keys", "recent", "ws save"] {
         assert!(
             matches!(place_table::slash(name, ""), Where::LocalOnly(_)),
             "/{name}"
