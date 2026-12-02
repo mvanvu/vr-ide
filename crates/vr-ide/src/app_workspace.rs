@@ -666,14 +666,17 @@ impl App {
         self.sync_mode();
         self.remember_workspace();
         // Built (or rebuilt by the last session's close) while the old roots were in place.
+        // These are LOCAL's roots: an SSH place's picker names a server folder, which a LOCAL
+        // root of the same path never replaces (SEC-S2).
         if let Some(p) = &self.ai.picker
+            && p.place.is_local()
             && leaves_with(&p.folder, &gone_paths, &new)
         {
-            let (back, team) = (p.back, p.team);
+            let (place, back, team) = (p.place, p.back, p.team);
             let folder = crate::ai::start_folder(self);
             // A team picker stays one: Enter there still starts the team.
-            self.ai.picker = Some(crate::ai::picker::Picker::build_for(
-                self, folder, None, back, team,
+            self.ai.picker = Some(crate::ai::picker::Picker::build_in(
+                self, place, folder, None, back, team,
             ));
         }
         if let Some(r) = self.workspace.get(id) {

@@ -2351,7 +2351,8 @@ fn rebuild_picker(app: &mut App) {
         picker::Row::Header { .. } => None,
     });
     let prefer = tool.as_deref().map(|t| (t, None));
-    let picker = Picker::build_for(app, old.folder, prefer, old.back, old.team);
+    // On the picker's own place: an SSH place's picker lists its server's tools again.
+    let picker = Picker::build_in(app, old.place, old.folder, prefer, old.back, old.team);
     app.ai.picker = Some(picker);
     app.dirty = true;
 }

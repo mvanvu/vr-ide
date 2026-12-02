@@ -3,6 +3,8 @@
 
 use std::path::PathBuf;
 
+use vr_core::place::PlaceId;
+
 use crate::app::{App, Dialog};
 use crate::ui::dialog::{DialogWidget, Outcome};
 
@@ -85,16 +87,22 @@ pub enum DialogAction {
         target: PathBuf,
         seen: Option<vr_fs::Seen>,
     },
-    /// Explorer: name of a new file or folder in `dir`.
-    NewEntry { dir: PathBuf, folder: bool },
-    /// Explorer: File / Folder for a new entry in `dir` (ctrl+n in the explorer).
-    NewKind { dir: PathBuf },
-    /// Explorer: new name for `path`.
-    Rename(PathBuf),
-    /// Explorer: folder to move `paths` into.
-    MoveTo(Vec<PathBuf>),
-    /// Explorer: Move to Trash / Cancel for `paths` (D9).
-    Trash(Vec<PathBuf>),
+    /// Explorer: name of a new file or folder in `dir` of `place` (the place of the row the
+    /// command started from, fixed here: whatever is focused when it is answered).
+    NewEntry {
+        place: PlaceId,
+        dir: PathBuf,
+        folder: bool,
+    },
+    /// Explorer: File / Folder for a new entry in `dir` of `place` (ctrl+n in the explorer).
+    NewKind { place: PlaceId, dir: PathBuf },
+    /// Explorer: new name for `place`'s `path`.
+    Rename(PlaceId, PathBuf),
+    /// Explorer: folder of `place` to move its `paths` into.
+    MoveTo(PlaceId, Vec<PathBuf>),
+    /// Explorer: Move to Trash (Delete Permanently on a server place) / Cancel for `place`'s
+    /// `paths` (D9, D35).
+    Trash(PlaceId, Vec<PathBuf>),
     /// Search panel: Replace / Cancel for the checked files of the replace preview (AC-12).
     ReplaceInFiles,
     /// Quit while a cancelled project replace has not stopped (its worker is blocked in
@@ -212,20 +220,20 @@ pub fn answer(app: &mut App, dialog: Dialog, outcome: Outcome) {
         (DialogAction::RemoteReplace { doc, target, seen }, Outcome::Chosen(0)) => {
             crate::place_jobs::answer_replace(app, &doc, target, seen)
         }
-        (DialogAction::NewKind { dir }, Outcome::Chosen(b)) => {
-            super::explorer::prompt_new_in(app, dir, b == 1);
+        (DialogAction::NewKind { place, dir }, Outcome::Chosen(b)) => {
+            super::explorer::prompt_new_in(app, place, dir, b == 1);
         }
-        (DialogAction::NewEntry { dir, folder }, Outcome::Submitted(text)) => {
-            super::explorer::answer_new(app, widget, dir, folder, &text);
+        (DialogAction::NewEntry { place, dir, folder }, Outcome::Submitted(text)) => {
+            super::explorer::answer_new_at(app, place, widget, dir, folder, &text);
         }
-        (DialogAction::Rename(path), Outcome::Submitted(text)) => {
-            super::explorer::answer_rename(app, widget, path, &text);
+        (DialogAction::Rename(place, path), Outcome::Submitted(text)) => {
+            super::explorer::answer_rename(app, widget, place, path, &text);
         }
-        (DialogAction::MoveTo(paths), Outcome::Submitted(text)) => {
-            super::explorer::answer_move(app, widget, paths, &text);
+        (DialogAction::MoveTo(place, paths), Outcome::Submitted(text)) => {
+            super::explorer::answer_move_at(app, place, widget, paths, &text);
         }
-        (DialogAction::Trash(paths), Outcome::Chosen(0)) => {
-            super::explorer::answer_trash(app, &paths);
+        (DialogAction::Trash(place, paths), Outcome::Chosen(0)) => {
+            super::explorer::answer_trash_at(app, place, &paths);
         }
         (DialogAction::ReplaceInFiles, Outcome::Chosen(0)) => super::search::apply(app),
         (DialogAction::QuitStuckReplace, Outcome::Chosen(0)) => super::app::answer_quit_stuck(app),

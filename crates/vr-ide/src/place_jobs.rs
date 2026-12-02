@@ -191,14 +191,16 @@ where
     run_on(app, PlaceId::LOCAL, Vec::new(), what, work, then)
 }
 
-/// [`run`] for an explorer operation on the server paths `keys` (files or folders, with the
-/// paths it creates): it starts only after the earlier jobs on those paths and below them were
-/// applied, and a later file job there waits for it. So a late save never recreates a file the
-/// explorer deleted or renamed meanwhile, and a save asked after the operation goes to the
-/// path the tab has by then. A queued operation's answer always comes with [`When::Late`].
-/// The paths are the window's own tree's (LOCAL's; S10a3 routes a section's by its place).
+/// [`run`] for an explorer operation of `place` on its paths `keys` (files or folders, with
+/// the paths it creates): it starts only after the earlier jobs on those paths and below them
+/// were applied, and a later file job there waits for it. So a late save never recreates a
+/// file the explorer deleted or renamed meanwhile, and a save asked after the operation goes
+/// to the path the tab has by then. A queued operation's answer always comes with
+/// [`When::Late`]. The keys are `place`'s `At`s: the same path of another place is another
+/// file and never orders this job.
 pub fn run_paths<T, R>(
     app: &mut App,
+    place: PlaceId,
     keys: Vec<PathBuf>,
     what: String,
     work: impl FnOnce() -> T + Send + 'static,
@@ -208,7 +210,6 @@ where
     T: Send + 'static,
     R: 'static,
 {
-    let place = PlaceId::LOCAL;
     let keys: Vec<At> = keys.into_iter().map(|k| At::new(place, k)).collect();
     if !blocked(app, &keys) {
         return run_on(app, place, keys, what, work, then);
@@ -851,9 +852,8 @@ fn finish_save(
         Ok(()) => {
             let old = app.docs[i].path.clone();
             let place = place_of(app, i);
-            // The window's own tree is LOCAL's: another place's paths never go to it (S10a3
-            // notes a section's write by `At`). The watches are the place's own.
-            let window = place.is_local();
+            // The watches and the tree noted below are the place's own: another place's paths
+            // never go to them.
             if old.as_deref() != Some(target) {
                 // Save As: the tab takes the new path. Another tab on it closes, unless it was
                 // edited while the save ran: then it stays under a free "(conflict)" name, so
@@ -891,9 +891,7 @@ fn finish_save(
                 return SaveOutcome::Saved;
             };
             app.docs[i].mark_saved_at(rev);
-            if window {
-                crate::commands::explorer::note_written(app, target);
-            }
+            crate::commands::explorer::note_written_at(app, place, target);
             app.dirty = true;
             if after == AfterSave::Close {
                 // Text typed after the bytes went out is in no file yet: the tab stays.

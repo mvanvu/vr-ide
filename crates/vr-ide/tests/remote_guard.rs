@@ -1513,7 +1513,6 @@ fn remote_guard_sweep_every_slash_command() {
 /// dialog answered), acts on the server's folder: the server's copy holds every change and
 /// the decoy none.
 #[test]
-#[ignore = "S10a3 (D151): explorer file commands on a section"]
 fn remote_guard_explorer_actions_reach_the_server_only() {
     let _g = lock(&LOCK);
     let m = Machine::new(Layout::Plain);
@@ -1792,8 +1791,7 @@ fn remote_guard_save_terminal_and_ai_start_reach_the_server() {
 /// `.local/state/vr-ide` paths are vr-ide's own folders, which the fence allows. Every command
 /// and slash command runs; the server's `notes.txt` in those folders is edited, saved and saved
 /// as through the window; the local files of the same paths stay as they were. Creating and
-/// deleting a file there from a section row is [`remote_guard_home_overlap_explorer_commands`]
-/// (S10a3).
+/// deleting a file there from a section row is [`remote_guard_home_overlap_explorer_commands`].
 #[test]
 fn remote_guard_home_overlap_sweep() {
     let _g = lock(&LOCK);
@@ -1846,9 +1844,8 @@ fn remote_guard_home_overlap_sweep() {
 
 /// The explorer half of the home-overlap case: from a section row, a new file is made in the
 /// server's `.config/vr-ide` and the server's `notes.txt` there is deleted; the local files of
-/// the same paths stay as they were. A section's rows take no file command before S10a3.
+/// the same paths stay as they were.
 #[test]
-#[ignore = "S10a3 (D151): explorer file commands on a section"]
 fn remote_guard_home_overlap_explorer_commands() {
     let _g = lock(&LOCK);
     let m = Machine::new(Layout::Home);

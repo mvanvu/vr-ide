@@ -247,9 +247,18 @@ pub fn accept(app: &mut App) {
                 .file_index
                 .as_ref()
                 .map_or_else(|| rel.clone(), |index| index.absolute(&rel));
-            match app.open_path(&path) {
-                Ok(()) => app.refocus_editor_in_read_mode(),
-                Err(e) => super::search::report_open_error(app, &e),
+            // The file of the place the index lists: a server's opens through that place.
+            let place = app.index_place;
+            if place.is_local() {
+                match app.open_path(&path) {
+                    Ok(()) => app.refocus_editor_in_read_mode(),
+                    Err(e) => super::search::report_open_error(app, &e),
+                }
+            } else {
+                match crate::place_jobs::open_at(app, place, path, false) {
+                    Some(Err(e)) => app.error(e),
+                    _ => app.refocus_editor_in_read_mode(),
+                }
             }
         }
         None => {

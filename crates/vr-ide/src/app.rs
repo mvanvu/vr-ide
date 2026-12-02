@@ -1517,9 +1517,13 @@ impl App {
         let mut written = Vec::new();
         for (place, docs) in &by_place {
             let prefix = self.recovery_place_of(*place);
+            // Each place's files are named relative to that place's own folders (a server
+            // file is never named after a LOCAL root of the same path).
+            let empty = crate::workspace::Workspace::empty();
+            let ws = crate::place_jobs::workspace_of(self, *place).unwrap_or(&empty);
             written.extend(crate::recovery::write_docs_at(
                 docs,
-                &self.workspace,
+                ws,
                 prefix.as_deref(),
                 &dir,
             ));
@@ -2145,25 +2149,47 @@ impl App {
         commands::search::drain(self);
     }
 
-    /// Builds the go-to-file index on a background thread; [`App::drain_index`] takes it.
-    /// A build already running is kept. Without a folder there is nothing to list.
+    /// Builds the go-to-file index of the active place on a background thread;
+    /// [`App::drain_index`] takes it. A build of that place already running is kept; a list
+    /// of another place is dropped first (never offered for this one). Without a folder, or on
+    /// a place that is not connected, there is nothing to list.
     pub fn start_index(&mut self) {
         self.index_wanted = true;
-        if self.index_rx.is_some() || self.workspace.is_empty() {
+        let place = self.active_place();
+        if self.index_place != place {
+            // Dropping the receiver stops a build of the other place.
+            self.file_index = None;
+            self.index_rx = None;
+        }
+        let Some(ws) = crate::place_jobs::workspace_of(self, place) else {
+            return;
+        };
+        if self.index_rx.is_some() || ws.is_empty() {
             return;
         }
-        let (tx, rx) = mpsc::channel();
-        let roots = self
-            .workspace
+        let roots = ws
             .roots()
             .iter()
             .map(|r| (r.path.clone(), r.name.clone()))
             .collect();
-        // The index lists LOCAL's folders (`App.workspace`) and says so.
-        // Detached: the walk ends when it is done or when `index_rx` is dropped.
-        // place: local (LOCAL's folders)
-        drop(vr_fs::FileIndex::build_roots(roots, tx));
-        self.index_place = vr_core::place::PlaceId::LOCAL;
+        let (tx, rx) = mpsc::channel();
+        if place.is_local() {
+            // Detached: the walk ends when it is done or when `index_rx` is dropped.
+            // place: local (LOCAL's folders)
+            drop(vr_fs::FileIndex::build_roots(roots, tx));
+        } else {
+            // The server lists its own files (SEC-R8): this disk is never walked.
+            let Some(remote) = self
+                .places
+                .ssh(place)
+                .and_then(|s| s.live())
+                .map(|l| l.remote.clone())
+            else {
+                return;
+            };
+            remote.file_list(roots, tx);
+        }
+        self.index_place = place;
         self.index_rx = Some(rx);
     }
 

@@ -20,7 +20,6 @@ pub fn not_available(lang: crate::i18n::Lang, feature: &str) -> String {
         "AI change review" => t(lang, "place.f_ai_changes"),
         "Saving a workspace file" => t(lang, "place.f_workspace_file"),
         "Opening a recent workspace" => t(lang, "place.f_recent_workspace"),
-        "A plain SSH tab" => t(lang, "place.f_plain_ssh"),
         "Replace in folder" => t(lang, "place.f_replace_folder"),
         "Opening a recent file" => t(lang, "place.f_recent_file"),
         "Opening a local folder" => t(lang, "place.f_local_folder"),

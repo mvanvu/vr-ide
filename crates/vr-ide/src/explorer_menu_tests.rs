@@ -210,7 +210,9 @@ fn arrows_skip_dimmed_items_and_enter_runs_the_command() {
     assert!(app.explorer.menu.is_none());
     // The same confirmation as the delete key, for the row right-clicked.
     match &app.dialog.as_ref().expect("delete asks first").action {
-        DialogAction::Trash(paths) => assert_eq!(paths, &[d.path().join("README.md")]),
+        DialogAction::Trash(crate::places::PlaceId::LOCAL, paths) => {
+            assert_eq!(paths, &[d.path().join("README.md")])
+        }
         other => panic!("{other:?}"),
     }
 }
@@ -222,7 +224,9 @@ fn rename_and_new_open_the_same_prompts_as_their_keys() {
     let (x, y) = item_cell(&app, "Rename…");
     left_click(&mut app, x, y);
     match &app.dialog.as_ref().expect("rename prompt").action {
-        DialogAction::Rename(p) => assert_eq!(p, &d.path().join("src")),
+        DialogAction::Rename(crate::places::PlaceId::LOCAL, p) => {
+            assert_eq!(p, &d.path().join("src"))
+        }
         other => panic!("{other:?}"),
     }
     key(&mut app, KeyCode::Esc);
@@ -232,7 +236,10 @@ fn rename_and_new_open_the_same_prompts_as_their_keys() {
     let (x, y) = item_cell(&app, "New…");
     left_click(&mut app, x, y);
     match &app.dialog.as_ref().expect("File / Folder").action {
-        DialogAction::NewKind { dir } => assert_eq!(dir, &d.path().join("src")),
+        DialogAction::NewKind {
+            place: crate::places::PlaceId::LOCAL,
+            dir,
+        } => assert_eq!(dir, &d.path().join("src")),
         other => panic!("{other:?}"),
     }
     assert_eq!(app.ran.last().map(String::as_str), Some("explorer.new"));
@@ -306,7 +313,7 @@ fn right_click_inside_a_multi_selection_keeps_it() {
     let (x, y) = item_cell(&app, "Delete");
     left_click(&mut app, x, y);
     match &app.dialog.as_ref().expect("delete asks first").action {
-        DialogAction::Trash(paths) => {
+        DialogAction::Trash(crate::places::PlaceId::LOCAL, paths) => {
             assert_eq!(paths, &[d.path().join("tests"), d.path().join("README.md")])
         }
         other => panic!("{other:?}"),
@@ -816,7 +823,12 @@ fn renaming_the_scoped_folder_moves_the_scope_with_it() {
     let (d, mut app) = needle_project();
     let root = d.path().canonicalize().unwrap();
     choose_with_mouse(&mut app, "src", SEARCH_IN);
-    crate::commands::search::paths_moved(&mut app, &root.join("src"), &root.join("lib"));
+    crate::commands::search::paths_moved(
+        &mut app,
+        crate::places::PlaceId::LOCAL,
+        &root.join("src"),
+        &root.join("lib"),
+    );
     assert_eq!(
         app.search.folder.as_deref(),
         Some(root.join("lib").as_path())
