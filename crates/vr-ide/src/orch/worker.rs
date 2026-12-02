@@ -847,6 +847,28 @@ pub fn validate_monitor(
         ));
     }
     mcp::check_run_dir(&env.run_dir).map_err(|e| WorkerError::Invalid(format!("{e}")))?;
+    // Only the digest folder mon_digest writes for this stage: `<run>/monitor/<scan id>-<stage>`
+    // under this environment's checked run dir, the `monitor` folder a real 0700 folder of this
+    // user. No caller can point the monitor's cwd and read scope at another private folder.
+    let monitor = std::fs::canonicalize(&env.run_dir)
+        .ok()
+        .map(|r| r.join(super::mon_digest::MONITOR_DIR));
+    let parent = spec.digest.parent();
+    let parent_private = parent
+        .and_then(|p| std::fs::symlink_metadata(p).ok())
+        .is_some_and(|m| {
+            use std::os::unix::fs::MetadataExt;
+            m.is_dir() && m.uid() == super::peer::euid() && m.mode() & 0o777 == 0o700
+        });
+    let name = super::mon_digest::folder_name(&spec.scan_id, spec.stage).ok();
+    let named = name.as_deref() == spec.digest.file_name().and_then(|n| n.to_str());
+    if monitor.as_deref() != parent || !parent_private || !named {
+        return bad(format!(
+            "{} is not this stage's digest folder <run>/{}/<scan id>-<stage>",
+            spec.digest.display(),
+            super::mon_digest::MONITOR_DIR
+        ));
+    }
     Ok(())
 }
 
@@ -2372,19 +2394,23 @@ esac
 
     // ---- the monitor worker (M5a)
 
-    /// A digest folder `<root>/mon/<name>` (0700), the monitor's cwd.
+    /// A digest folder `<run>/monitor/<name>` (both 0700), the monitor's cwd, as mon_digest
+    /// writes it.
     fn digest(fx: &Fx, name: &str) -> PathBuf {
-        let d = fx.root.join("mon").join(name);
+        let mon = fx.env.run_dir.join(crate::orch::mon_digest::MONITOR_DIR);
+        let d = mon.join(name);
         fs::create_dir_all(&d).unwrap();
+        fs::set_permissions(&mon, fs::Permissions::from_mode(0o700)).unwrap();
         fs::set_permissions(&d, fs::Permissions::from_mode(0o700)).unwrap();
         d
     }
 
     fn monitor_spec(fx: &Fx, stage: Stage) -> MonitorSpec {
+        let name = crate::orch::mon_digest::folder_name("S1", stage).unwrap();
         MonitorSpec {
             scan_id: "S1".into(),
             stage,
-            digest: digest(fx, "S1-scan"),
+            digest: digest(fx, &name),
             session: SessionId::generate().unwrap(),
         }
     }
@@ -2581,7 +2607,7 @@ esac
         let good = monitor_spec(&fx, Stage::Scan);
         let open = digest(&fx, "open");
         fs::set_permissions(&open, fs::Permissions::from_mode(0o755)).unwrap();
-        let link = fx.root.join("mon/link");
+        let link = fx.env.run_dir.join("monitor/link");
         std::os::unix::fs::symlink(&good.digest, &link).unwrap();
         let glob = digest(&fx, "a*b");
         let cases = [
@@ -2633,6 +2659,52 @@ esac
             ..fx.env.clone()
         };
         refused(&rel, &good, MONITOR_BRIEF);
+        assert!(lock(&fx.rec.log).is_empty());
+        assert!(!fx.fake.join("count").exists());
+        assert!(run_files_left(&fx).is_empty());
+    }
+
+    /// M6b (from the M5a review): the monitor's cwd and read scope is only this stage's digest
+    /// folder `<run>/monitor/<scan id>-<stage>`; any other private 0700 folder is refused.
+    #[test]
+    fn a_monitor_digest_folder_is_pinned_to_this_stages_folder_under_the_run_dir() {
+        let fx = fixture("exit");
+        let pinned =
+            |spec: &MonitorSpec| match Worker::spawn_monitor(&fx.env, spec, MONITOR_BRIEF.into()) {
+                Err(WorkerError::Invalid(m)) => {
+                    assert!(m.contains("is not this stage's digest folder"), "{m}");
+                }
+                other => panic!("{other:?}"),
+            };
+        let good = monitor_spec(&fx, Stage::Scan);
+        let private = |p: PathBuf| {
+            fs::create_dir_all(&p).unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o700)).unwrap();
+            p
+        };
+        // A private folder of the same name outside the run dir, and beside `monitor`.
+        pinned(&MonitorSpec {
+            digest: private(fx.root.join("mon/S1-scan")),
+            ..good.clone()
+        });
+        pinned(&MonitorSpec {
+            digest: private(fx.env.run_dir.join("other/S1-scan")),
+            ..good.clone()
+        });
+        // Another scan's folder, and the draft's folder for the scan stage.
+        pinned(&MonitorSpec {
+            digest: digest(&fx, "S2-scan"),
+            ..good.clone()
+        });
+        pinned(&MonitorSpec {
+            digest: digest(&fx, "S1-draft"),
+            ..good.clone()
+        });
+        // The monitor folder open to others.
+        let mon = fx.env.run_dir.join("monitor");
+        fs::set_permissions(&mon, fs::Permissions::from_mode(0o755)).unwrap();
+        pinned(&good);
+        fs::set_permissions(&mon, fs::Permissions::from_mode(0o700)).unwrap();
         assert!(lock(&fx.rec.log).is_empty());
         assert!(!fx.fake.join("count").exists());
         assert!(run_files_left(&fx).is_empty());
