@@ -148,6 +148,9 @@ const LOCAL_STATE: &[&str] = &[
     // The runtime refuses remote windows before any local call; the shim is the re-executed
     // vr-ide that supervises those local children (SEC-O8, SEC-O13).
     "orch/runtime.rs",
+    // M6b: the runtime's monitor thread (started only by an orchestrator, never for a remote
+    // window): the D1 work clone's presence before the start reconcile.
+    "orch/runtime/monitor.rs",
     "orch/shim.rs",
     // The team account switch reads the local AI accounts folder (local-only, SEC-O13).
     "orch/accounts.rs",

@@ -53,6 +53,11 @@ pub const STALE_RUN_FILE: Duration = Duration::from_secs(worker::DEFAULT_WALL.as
 /// after the children were stopped.
 const REAP_WAIT: Duration = Duration::from_secs(1);
 
+mod monitor;
+#[cfg(test)]
+mod monitor_tests;
+pub use monitor::{MON_TICK, MonitorSetup};
+
 /// Where the runtime keeps its sockets, logs and the workers' plugin copy.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Paths {
@@ -211,6 +216,10 @@ pub struct Orchestrator {
     #[cfg(test)]
     after_reload: Option<Box<dyn FnMut()>>,
     lock: Option<Arc<OrchestratorLock>>,
+    /// The monitor thread (P3 M6b); only an orchestrator with tools has one.
+    monitor: Option<monitor::MonitorLoop>,
+    /// The worker environment the tools got, for the monitor's stages.
+    workers: Option<WorkerEnv>,
 }
 
 impl std::fmt::Debug for Orchestrator {
@@ -274,6 +283,8 @@ impl Orchestrator {
             #[cfg(test)]
             after_reload: None,
             lock,
+            monitor: None,
+            workers: None,
         };
         if o.lock.is_none() {
             o.open_boards();
@@ -338,7 +349,10 @@ impl Orchestrator {
         env.asks().set_events(qtx);
         o.ask_events = Some(qrx);
         match worker_env(repo, paths, &server, &dog) {
-            Ok(w) => env.set_workers(w),
+            Ok(w) => {
+                o.workers = Some(w.clone());
+                env.set_workers(w);
+            }
             // spawn_agent refuses; every other tool works.
             Err(why) => tracing::warn!(%why, "team workers are off"),
         }
@@ -608,6 +622,72 @@ impl Orchestrator {
         std::mem::take(&mut self.stalled)
     }
 
+    /// Starts the monitor of this repo (P3 M6b) with the user's team settings: the work clone
+    /// the start reconcile settles is theirs (`team.plugin_work`, never a project file). Only an
+    /// orchestrator with tools and workers starts one (a viewer never: AC-O12, AC-M9); false
+    /// otherwise or when one runs.
+    pub fn start_monitor(
+        &mut self,
+        team: &vr_config::TeamSettings,
+        lang: crate::i18n::Lang,
+    ) -> bool {
+        let Some(workers) = self.workers.clone() else {
+            return false;
+        };
+        let state = workers.state_dir.clone();
+        self.start_monitor_with(MonitorSetup {
+            workers,
+            work: Some(super::mon_apply::WorkConfig::new(&state, team)),
+            state,
+            lang,
+            tick: MON_TICK,
+            clock: Box::new(super::mon_run::SystemClock),
+        })
+    }
+
+    /// [`Orchestrator::start_monitor`] with every input given (tests: a fake claude, a fake
+    /// clock, a local work clone).
+    pub(crate) fn start_monitor_with(&mut self, setup: MonitorSetup) -> bool {
+        // place: local-only (SEC-O13, AC-M14): the runtime never runs for a remote window.
+        let (Some(lock), Some(env)) = (&self.lock, &self.tools) else {
+            return false;
+        };
+        if self.monitor.is_some() {
+            return false;
+        }
+        match monitor::MonitorLoop::start(&self.repo, lock, env, setup) {
+            Ok(m) => {
+                self.monitor = Some(m);
+                true
+            }
+            Err(e) => {
+                self.notices.push(e);
+                false
+            }
+        }
+    }
+
+    /// The runtime's one Owner monitor store handle (P3 M6b), once the start reconcile settled
+    /// interrupted landings: the approve path takes it from here, so nothing approves before.
+    /// None for a viewer, without a monitor, and during the reconcile.
+    pub fn monitor_store(&self) -> Option<Arc<Mutex<super::mon_store::MonitorStore>>> {
+        self.monitor.as_ref()?.store()
+    }
+
+    /// A monitor stage runs now.
+    pub fn monitor_running(&self) -> bool {
+        self.monitor
+            .as_ref()
+            .is_some_and(monitor::MonitorLoop::running)
+    }
+
+    /// The claude session id of this repo's team leader tab: the transcript the monitor reads.
+    pub fn set_monitor_leader(&self, session: Option<String>) {
+        if let Some(m) = &self.monitor {
+            m.set_leader(session);
+        }
+    }
+
     /// Opens boards not open yet; as orchestrator, reconciles each one once (rows left running
     /// with no live agent → paused). Opening waits for the workspace lock: accepted once per
     /// board (at start, or when a new board appears), unlike the periodic reload.
@@ -728,11 +808,20 @@ impl Orchestrator {
         // Questions: the events say one was asked; the book says which are still open (a
         // question also goes when its session ends, with no event).
         if let Some(rx) = &self.ask_events {
-            while rx.try_recv().is_ok() {
+            while let Ok(ev) = rx.try_recv() {
+                // The monitor counts questions (AC-M2): one outcome event each.
+                if let Some(m) = &self.monitor {
+                    m.asked(&ev);
+                }
                 changed = true;
             }
         }
         changed |= self.refresh_ask();
+        if let Some(m) = &self.monitor {
+            let n = m.take_notices();
+            changed |= !n.is_empty();
+            self.notices.extend(n);
+        }
         let stalled = self.dog.tick(now);
         changed |= !stalled.is_empty();
         self.stalls += u64::from(!stalled.is_empty());
@@ -780,6 +869,15 @@ impl Orchestrator {
                 self.notices.extend(b.take_notices());
             }
             changed |= self.notices.len() != before;
+            if let Some(m) = &self.monitor {
+                // The run's board: the main one, else the first open.
+                let b = self
+                    .boards
+                    .iter()
+                    .find(|b| b.feature() == store::MAIN_FEATURE)
+                    .or_else(|| self.boards.first());
+                m.set_board(b.and_then(BoardStore::board), b.map(BoardStore::feature));
+            }
         }
         changed
     }
@@ -828,6 +926,9 @@ fn board_stamp(repo: &Path, b: &BoardStore) -> (FileStamp, FileStamp) {
 
 impl Drop for Orchestrator {
     fn drop(&mut self) {
+        // The monitor first (shutdown, re-exec): its thread kills a running stage's group and
+        // removes its folder; its stored state resumes on the next start.
+        self.monitor = None;
         // No new tool call may start a child once the children are being stopped. The server
         // is ours alone (the workers hold it weakly), so this stops it now.
         self.server = None;
@@ -896,7 +997,10 @@ pub(crate) fn sweep_run_dir(dir: &Path, own_pid: u32, now: std::time::SystemTime
                 && mcp::clear_stale(&path).is_ok()
                 && fs::symlink_metadata(&path).is_err()
         } else if let Some((pid, rest)) = name.split_once(".leader-") {
-            ft.is_file() && rest.ends_with(".json") && dead(pid) && fs::remove_file(&path).is_ok()
+            // The grant's config and its overrides snapshot (`<pid>.leader-<n>-overrides.md`).
+            let ours =
+                rest.ends_with(".json") || rest.ends_with(super::mon_override::SNAPSHOT_SUFFIX);
+            ft.is_file() && ours && dead(pid) && fs::remove_file(&path).is_ok()
         } else if let Some(rest) = name.strip_prefix("worker-")
             && (rest.ends_with(".mcp.json") || rest.ends_with(".settings.json"))
         {
@@ -1079,6 +1183,9 @@ pub struct Runtime {
     /// [`Orchestrator::serial`] at the end of the last [`tick`]: a change means the runtime that
     /// issued the leaders' grants is gone ([`orphan_leaders`]).
     serial_seen: Option<u64>,
+    /// The user's team settings and language as [`tick`] last saw them: an orchestrator started
+    /// here starts its monitor with them (P3 M6b). None: no monitor (unit tests).
+    monitor_cfg: Option<(vr_config::TeamSettings, crate::i18n::Lang)>,
 }
 
 // Derivable only in test builds, where `enabled` is false.
@@ -1092,6 +1199,7 @@ impl Default for Runtime {
             probed: None,
             ask_seen: None,
             serial_seen: None,
+            monitor_cfg: None,
         }
     }
 }
@@ -1107,7 +1215,21 @@ impl Runtime {
             probed: None,
             ask_seen: None,
             serial_seen: None,
+            monitor_cfg: None,
         }
+    }
+
+    /// An orchestrator this runtime starts runs its monitor with these settings (P3 M6b).
+    pub fn set_monitor_cfg(&mut self, team: vr_config::TeamSettings, lang: crate::i18n::Lang) {
+        self.monitor_cfg = Some((team, lang));
+    }
+
+    /// Starts the monitor of a newly started orchestrator (a viewer gets none).
+    fn with_monitor(&self, mut o: Orchestrator) -> Orchestrator {
+        if let Some((team, lang)) = &self.monitor_cfg {
+            o.start_monitor(team, *lang);
+        }
+        o
     }
 
     /// The started runtime, if any.
@@ -1176,7 +1298,7 @@ impl Runtime {
             match Orchestrator::start(root, &paths, now) {
                 Ok(o) => {
                     tracing::info!(repo = %root.display(), role = ?o.role(), "team runtime started");
-                    self.orch = Some(o);
+                    self.orch = Some(self.with_monitor(o));
                     return true;
                 }
                 Err(e) => {
@@ -1205,7 +1327,7 @@ impl Runtime {
                     "the other vr-ide on this repo closed: this window now runs the team".into(),
                 );
                 tracing::info!(repo = %root.display(), "team runtime took over the lock");
-                self.orch = Some(o);
+                self.orch = Some(self.with_monitor(o));
                 return true;
             }
         }
@@ -1220,8 +1342,20 @@ pub fn tick(app: &mut crate::app::App, now: Instant) {
     // window is the active place (S8b: the local team keeps running there).
     let remote = !app.window_place().is_local();
     let root = app.root().map(Path::to_path_buf);
+    let (team, lang) = (app.settings.team.clone(), app.lang());
+    app.orch.set_monitor_cfg(team, lang);
     if app.orch.step(remote, root.as_deref(), now) {
         app.dirty = true;
+    }
+    if let Some(o) = app.orch.get() {
+        // The transcript the monitor reads: this repo's team leader tab, by its claude session id.
+        let leader = app
+            .ai
+            .sessions
+            .iter()
+            .filter(|s| s.team && s.team_grant.is_some() && o.serves(&s.root))
+            .find_map(|s| s.usage.as_ref().and_then(|u| u.session_id.clone()));
+        o.set_monitor_leader(leader);
     }
     let serial = app.orch.get().map(Orchestrator::serial);
     if app.orch.serial_seen.is_some() && serial != app.orch.serial_seen {

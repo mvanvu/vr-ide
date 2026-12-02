@@ -150,6 +150,37 @@ impl ToolConfig {
 /// The team's accounts and their pause flag (read without the accounts lock).
 type AccountsGate = (Arc<Mutex<TeamAccounts>>, Arc<AtomicBool>);
 
+/// What the tools tell the monitor's collector (P3 M6b, AC-M2), as it happens: every worker
+/// stream line and the outcome of each heavy run and merge. The runtime's monitor sets it; the
+/// collector reads it from its bounded taps, never from a file an agent can write.
+pub trait MonitorFeed: Send + Sync {
+    /// One raw stream-json line of the worker of row `row`.
+    fn stream_line(&self, row: &str, line: &str);
+    /// A run outcome; `actor` is `leader`, a row id or `merge`.
+    fn outcome(&self, actor: &str, outcome: super::mon_collect::Outcome);
+}
+
+/// The checkpoint nudge (P3 M6b, USER-13): while monitoring is on, the leader's agent_status
+/// and wait_agents replies carry it, so its checkpoint reaches monitor_status by code, not by
+/// the leader remembering the monitor.
+pub const CHECKPOINT_NUDGE: &str = "Monitoring is on: at this checkpoint call monitor_status \
+    (open run-fixes, landed rule changes, new overrides) and answer each run-fix with monitor_ack.";
+
+/// The actor a run outcome names: `leader` for every leader grant, the row id of a worker, the
+/// key itself otherwise.
+fn feed_actor(key: &str) -> String {
+    if key.starts_with("leader:") {
+        return "leader".into();
+    }
+    match key
+        .strip_prefix("worker:")
+        .and_then(|r| r.split(':').next())
+    {
+        Some(row) => row.to_owned(),
+        None => key.to_owned(),
+    }
+}
+
 /// Shared state of all tools of one server.
 pub struct ToolEnv {
     cfg: ToolConfig,
@@ -178,6 +209,12 @@ pub struct ToolEnv {
     merge: Mutex<Option<Arc<MergeJob>>>,
     /// The monitor tools' store handle, open stages and leader grant views (P3 M5b).
     monitor: monitor::MonitorDesk,
+    /// The runtime monitor's collector feed (P3 M6b); None: nothing is tapped.
+    monitor_feed: Mutex<Option<Arc<dyn MonitorFeed>>>,
+    /// Monitoring is on for this repo (the checkpoint nudge).
+    monitor_on: AtomicBool,
+    /// A monitor stage runs: the scheduler sees one verifier slot less (AC-M4).
+    monitor_busy: AtomicBool,
 }
 
 impl std::fmt::Debug for ToolEnv {
@@ -213,7 +250,49 @@ impl ToolEnv {
             merge_git: Mutex::new(None),
             merge: Mutex::new(None),
             monitor: monitor::MonitorDesk::default(),
+            monitor_feed: Mutex::new(None),
+            monitor_on: AtomicBool::new(false),
+            monitor_busy: AtomicBool::new(false),
         })
+    }
+
+    /// Lets the runtime's monitor tap worker streams and run outcomes (P3 M6b).
+    pub fn set_monitor_feed(&self, feed: Arc<dyn MonitorFeed>) {
+        *lock(&self.monitor_feed) = Some(feed);
+    }
+
+    fn monitor_feed(&self) -> Option<Arc<dyn MonitorFeed>> {
+        lock(&self.monitor_feed).clone()
+    }
+
+    /// What the runtime's monitor last saw (P3 M6b): monitoring `on` (the checkpoint nudge) and
+    /// a stage `running` (one verifier slot less for the scheduler, AC-M4).
+    pub fn set_monitor_flags(&self, on: bool, running: bool) {
+        self.monitor_on.store(on, Ordering::SeqCst);
+        self.monitor_busy.store(running, Ordering::SeqCst);
+    }
+
+    /// The caps the configuration gives, whatever the monitor does.
+    pub fn configured_caps(&self) -> Caps {
+        self.cfg.caps
+    }
+
+    /// The caps the scheduler uses now: `max_verifiers - 1` while a monitor stage runs (the
+    /// monitor worker holds a verifier slot; sched.rs is unchanged).
+    pub fn caps(&self) -> Caps {
+        let mut caps = self.cfg.caps;
+        if self.monitor_busy.load(Ordering::SeqCst) {
+            caps.max_verifiers = caps.max_verifiers.saturating_sub(1);
+        }
+        caps
+    }
+
+    /// `v` with the checkpoint nudge while monitoring is on.
+    fn with_checkpoint(&self, mut v: Value) -> Value {
+        if self.monitor_on.load(Ordering::SeqCst) && v.is_object() {
+            v["checkpoint"] = json!(CHECKPOINT_NUDGE);
+        }
+        v
     }
 
     /// The questions sessions asked; the UI (ask_user) and the leader's agent tools
@@ -1157,7 +1236,7 @@ impl ToolEnv {
             runs.next += 1;
             let id = runs.next;
             let run = Arc::new(Run {
-                owner: session,
+                owner: session.clone(),
                 display,
                 steps: cmds.len(),
                 state: Mutex::new(RunState {
@@ -1173,9 +1252,17 @@ impl ToolEnv {
             (id, run)
         };
         let (heavy, r) = (self.heavy.clone(), run.clone());
+        let feed = self.monitor_feed().map(|f| (f, feed_actor(&session)));
         if let Err(e) = std::thread::Builder::new()
             .name(format!("vr-tool-heavy-{id}"))
-            .spawn(move || drive(heavy, r, cmds))
+            .spawn(move || {
+                drive(heavy, Arc::clone(&r), cmds);
+                let exit = lock(&r.state).done.as_ref().map(|d| d.exit);
+                if let (Some((f, actor)), Some(exit)) = (feed, exit) {
+                    let command = r.display.clone();
+                    f.outcome(&actor, super::mon_collect::Outcome::Heavy { exit, command });
+                }
+            })
         {
             run.finish(RunDone {
                 exit: 126,
@@ -1602,7 +1689,7 @@ impl ToolEnv {
             external_done: self.cfg.external_done.clone(),
             threat_model,
         };
-        let caps = self.cfg.caps;
+        let caps = self.caps();
         let ((revision, schedule, running), notices) = self.with_store(&feature, |s| {
             s.reload().map_err(Failure::store)?;
             let b = s
@@ -2011,6 +2098,19 @@ impl ToolEnv {
                         .map(|m| merge_json(&job2.feature, m))
                         .map_err(Failure::lifecycle)
                 });
+                if let Some(f) = env2.monitor_feed() {
+                    let (passed, detail) = match &r {
+                        Ok(v) => (
+                            v["status"] == "done",
+                            v["reason"].as_str().unwrap_or("merged").to_owned(),
+                        ),
+                        Err(e) => (false, e.text.lines().next().unwrap_or("").to_owned()),
+                    };
+                    f.outcome(
+                        &job2.id,
+                        super::mon_collect::Outcome::Merge { passed, detail },
+                    );
+                }
                 job2.finish(r);
             });
         if let Err(e) = spawned {
@@ -2527,6 +2627,19 @@ impl ToolEnv {
             .cloned()
     }
 
+    /// The pinned run of the newest bound leader grant (P3 M6b): the run the monitor watches
+    /// and whose snapshot its stages read; None until a native leader is bound.
+    pub fn latest_pinned_run(&self) -> Option<super::worker::PinnedRun> {
+        lock(&self.pins)
+            .iter()
+            .filter_map(|(k, run)| {
+                let n: usize = k.strip_prefix("leader:")?.parse().ok()?;
+                Some((n, run))
+            })
+            .max_by_key(|(n, _)| *n)
+            .map(|(_, run)| run.clone())
+    }
+
     /// Whether spawn_agent may start workers ([`ToolEnv::set_workers`] was called).
     pub fn has_workers(&self) -> bool {
         lock(&self.workers).is_some()
@@ -2913,7 +3026,11 @@ impl ToolEnv {
     /// Reads one worker's stream until it ends, then records its exit. No lock is held while
     /// it waits for a line.
     fn pump(&self, e: &AgentEntry, lines: &std::sync::mpsc::Receiver<String>) {
+        let feed = self.monitor_feed();
         while let Ok(line) = lines.recv() {
+            if let Some(f) = &feed {
+                f.stream_line(&e.task_id, &line);
+            }
             let signals = lock(&e.run).tracker.push_line(&line);
             for s in signals {
                 self.on_signal(e, s);
@@ -3599,9 +3716,13 @@ impl Tool for TeamTool {
             Kind::StartTask => board(env.start_task(&args)),
             Kind::CommitTask => board(env.commit_task(&args)),
             Kind::SpawnAgent => board(ToolEnv::spawn_agent(env, ctx.session, &args)),
-            Kind::AgentStatus => plain_result(env.agent_status(&args)),
+            Kind::AgentStatus => {
+                plain_result(env.agent_status(&args).map(|v| env.with_checkpoint(v)))
+            }
             Kind::AgentSend => plain_result(env.agent_send(&args)),
-            Kind::WaitAgents => plain_result(env.wait_agents(&args)),
+            Kind::WaitAgents => {
+                plain_result(env.wait_agents(&args).map(|v| env.with_checkpoint(v)))
+            }
             Kind::ReportDone => plain_result(env.report_done(ctx, &args)),
             Kind::ReportVerdict => board(env.report_verdict(&args)),
             Kind::MergeTask => match ToolEnv::merge_task(env, &args) {
@@ -5895,6 +6016,20 @@ exit 0
             assert_eq!(v["running"], json!([slow]));
             assert_eq!(v["finished"][0]["handle"], quick);
             assert_eq!(v["finished"][0]["state"], "done");
+            assert!(v.get("checkpoint").is_none(), "monitoring is off");
+            // While monitoring is on the leader's checkpoint reply names monitor_status.
+            let wait = || {
+                ok(call(
+                    &fx.env,
+                    Kind::WaitAgents,
+                    &Role::Leader,
+                    json!({"handles": [quick], "timeout_ms": 10}),
+                ))
+            };
+            fx.env.set_monitor_flags(true, false);
+            assert_eq!(wait()["checkpoint"], json!(CHECKPOINT_NUDGE));
+            fx.env.set_monitor_flags(false, false);
+            assert!(wait().get("checkpoint").is_none());
             // The schema caps the wait at 45 s and the handles at 16; others are refused.
             for args in [
                 json!({"handles": [slow], "timeout_ms": 45001}),
