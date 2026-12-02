@@ -1344,6 +1344,36 @@ pub fn team_file_stamp(repo: &Path, name: &str) -> Option<(u64, i64, i64)> {
     ))
 }
 
+/// Whether `rel` (`/`-separated, relative) names a regular file under `repo`, each step looked up
+/// without following a link. A stat only: the file is never opened. For the monitor's code→task
+/// path (M7c), whose targets must be files of the work clone.
+pub(crate) fn is_regular_file_in(repo: &Path, rel: &str) -> bool {
+    // A lookup by name only walks down: no empty, `.` or `..` segment and no absolute path.
+    if rel.is_empty() || rel.split('/').any(|s| matches!(s, "" | "." | "..")) {
+        return false;
+    }
+    let dir_flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let Ok(root) = rustix::fs::open(
+        repo,
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) else {
+        return false;
+    };
+    let (dirs, name) = rel.rsplit_once('/').unwrap_or(("", rel));
+    let mut dir: Option<OwnedFd> = None;
+    for seg in dirs.split('/').filter(|s| !s.is_empty()) {
+        let parent = dir.as_ref().unwrap_or(&root);
+        match rustix::fs::openat(parent, seg, dir_flags, Mode::empty()) {
+            Ok(fd) => dir = Some(fd),
+            Err(_) => return false,
+        }
+    }
+    let at = dir.as_ref().unwrap_or(&root);
+    rustix::fs::statat(at, name, AtFlags::SYMLINK_NOFOLLOW)
+        .is_ok_and(|st| FileType::from_raw_mode(st.st_mode) == FileType::RegularFile)
+}
+
 /// Replaces `.ai-dev-team/workspace/<name>` with `body` (0644), no link followed at any step: a
 /// temp file renamed into place under the workspace flock, so a reader never sees half of it and
 /// a link at `name` is replaced, never written through. Capped like a board file. For the run
@@ -2549,5 +2579,38 @@ mod tests {
         assert!(write_team_file(linked.path(), "run-report.md", b"x").is_err());
         assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);
         assert_eq!(team_file_stamp(linked.path(), "run-report.md"), None);
+    }
+
+    #[test]
+    fn is_regular_file_in_refuses_dot_empty_and_absolute_names() {
+        let repo = repo();
+        let outside = tempfile::tempdir().unwrap();
+        fs::create_dir_all(repo.path().join("sub")).unwrap();
+        fs::write(repo.path().join("a.txt"), "a").unwrap();
+        fs::write(repo.path().join("sub/b.txt"), "b").unwrap();
+        fs::write(outside.path().join("o.txt"), "o").unwrap();
+        assert!(is_regular_file_in(repo.path(), "a.txt"));
+        assert!(is_regular_file_in(repo.path(), "sub/b.txt"));
+        let escape = format!(
+            "../{}/o.txt",
+            outside.path().file_name().unwrap().to_string_lossy()
+        );
+        let abs = outside.path().join("o.txt").to_string_lossy().into_owned();
+        for bad in [
+            "",
+            ".",
+            "..",
+            "sub/../a.txt",
+            "./a.txt",
+            "sub/./b.txt",
+            "sub//b.txt",
+            "a.txt/",
+            "/a.txt",
+            "sub/../../x",
+            escape.as_str(),
+            abs.as_str(),
+        ] {
+            assert!(!is_regular_file_in(repo.path(), bad), "{bad:?}");
+        }
     }
 }
